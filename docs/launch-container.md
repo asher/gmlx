@@ -26,13 +26,13 @@ which counts against the Mac's memory alongside the model server.
 
 ## The first launch
 
-Install Apple container 1.5 or newer, as
-[Installation](installation.md#apple-container) shows. Then run the client
-with `--container` from the project folder it should work in:
+Install Apple container 1.5 or newer (see
+[Installation](installation.md#apple-container)). Then run the client with
+`--container` from the project folder it should work in:
 
 ```sh
 cd ~/src/my-project
-gmlx launch claude-code --container --model qwen3.8-27b-ud-q6
+gmlx launch claude-code --container --model qwen3.8-27b
 ```
 
 The first launch takes a few minutes:
@@ -81,13 +81,14 @@ internet and your local network. Set
 
 Inside the container, the client sees:
 
-- the project folder, read-write, at the same path as on the Mac;
-- its [private home](container-access.md#the-private-home), which keeps its settings and
-  history;
-- the gmlx server, for inference only;
-- any extra [shares](container-access.md#shares), [volumes](container-access.md#volumes) and
-  [forwarded ports](container-access.md#forwarded-ports) you set up;
-- files you [paste or drag](container-access.md#pasting-files-and-images) into the terminal.
+- the project folder, read-write, at the same path as on the Mac
+- its [private home](container-access.md#the-private-home), which keeps its
+  settings and history
+- the gmlx server, for inference only
+- any extra [shares](container-access.md#shares), [volumes](container-access.md#volumes)
+  and [forwarded ports](container-access.md#forwarded-ports) you configure
+- files you [paste or drag](container-access.md#pasting-files-and-images)
+  into the terminal
 
 Your home folder, keychain, SSH keys and other projects stay out of reach.
 
@@ -165,17 +166,17 @@ private home. Three clients change further:
 | `open-webui` | Opens as a [browser app](#browser-apps). Its chats are separate from the app on the Mac. |
 | `dsh` | The `gmlx` and `web` profiles open as browser apps. `headless` and your own profiles run in the terminal. |
 
-A dsh profile of your own must exist under `~/.dsh/profiles` in the private
-home. Create it from the shell that `gmlx launch dsh --shell` opens, then
-launch it with `--dsh-profile NAME`.
+A custom dsh profile must live under `~/.dsh/profiles` in the private home.
+Create it from the shell that `gmlx launch dsh --shell` opens, then launch
+it with `--dsh-profile NAME`.
 
 Environment variables you export on the Mac do not reach the container. Add
 the ones a client needs, such as `CLAUDE_CODE_MAX_CONTEXT_TOKENS` or Open
 WebUI's `WEBUI_AUTH`, to [`env`](config.md#launchcontainerenv).
 
 [Container recipes](container-recipes.md) adds pi packages, dsh plugins,
-tool servers and web search. To run a program of your own in a container,
-see [Custom agents](launch-agents.md).
+tool servers and web search. To run your own program in a container, see
+[Custom agents](launch-agents.md).
 
 ## The dry run
 

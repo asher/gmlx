@@ -39,31 +39,30 @@ through the loader's `server_url` input, then `GMLX_BASE_URL`, then
 `gmlx status` reports, which is the port in your gmlx config when no
 server runs, then `http://127.0.0.1:8080`.
 
-A new loader's `server_url` shows the address found this way. The example
-workflows carry `http://127.0.0.1:8080`, the default. With the default or
-an empty `server_url`, the loaders use the gmlx server found without it,
-then the default, and only a server that answers the gmlx handshake: a
-workflow saved on a Mac whose server uses another port still runs, and
-llama-server on port 8080 is not taken for gmlx. When the loaders leave
-the default for another address, `gmlx Server Status` and any error say
-which address they use. Any other address is used as it is. When nothing
-answers there, the run stops if `start_server` is off; with it on, the
-loaders first start `gmlx serve` on this Mac and wait for that address.
+A new loader's `server_url` shows the discovered address. The example
+workflows store `http://127.0.0.1:8080` as the default. When `server_url`
+is empty or left at the default, the loaders try the discovered gmlx server
+first and fall back to the default, accepting only a server that answers
+the gmlx handshake. That lets workflows saved on a different port run
+unchanged and avoids mistaking llama-server on port 8080 for gmlx. If the
+loaders switch away from the default address, `gmlx Server Status` and any
+error message report the active address. Any non-default address is used as
+written. When nothing answers at the chosen address, the run stops if
+`start_server` is off. If `start_server` is on, the loaders start
+`gmlx serve` locally and wait for it to listen.
 
-With their `start_server` input on, the default, the loaders start
-`gmlx serve` when no server answers. While the server loads, they wait.
-When it stops before it answers, the run stops with what `gmlx serve`
-printed and the end of the server's log. Cancel in ComfyUI stops the wait
-for the server.
+With `start_server` enabled (the default), the loaders start `gmlx serve`
+when no server answers and wait while it loads. If the server exits before
+becoming ready, the error includes `gmlx serve` output and the tail of the
+server log. Canceling in ComfyUI stops the wait.
 
-The `model_name` list holds the image and video models of the server at
-the address found, else the image models that `gmlx list --image` prints,
-with the default image model first. With none, it holds only the default
-model's name. The nodes read the list in the background, so the list
-updates within a few seconds of a refresh. A loader whose model the server
-does not have stops with the `gmlx pull` command that adds it, or, when
-the server has that model under another id, with the id to pick. A video
-model the server does not have stops with its `gmlx video pull` command.
+The `model_name` dropdown lists the image and video models on the
+discovered server, or the image models from `gmlx list --image` if no
+server is running, with the default image model first (or only the default
+model's name if none are configured). The list refreshes in the background
+within a few seconds. Selecting a model the server does not have fails with
+the `gmlx pull` (or `gmlx video pull`) command to add it, or suggests the
+existing id if the model is registered under another name.
 
 Desktop starts ComfyUI without your shell's `PATH`, so the nodes run the
 `gmlx` command whose path `gmlx comfyui install` recorded. After you
@@ -106,29 +105,27 @@ when it finds one.
 
 ## The model loader's int8
 
-`gmlx Model Loader` has an `int8` input for MiniMax-H3 and
-MiniMax-H3-Image: `entry`, the default, `off`, `attention`, `linears` or
-`all`. `entry` runs each step at the entry's `defaults.int8`, of a
-[video](config.md#video_modelsdefaults) or an
-[image](config.md#image_modelsdefaults) entry, and sends nothing. Any
-other value goes with each step, and the server runs that step at it, as
+`gmlx Model Loader` exposes an `int8` input for MiniMax-H3 and
+MiniMax-H3-Image: `entry` (default), `off`, `attention`, `linears` or
+`all`. `entry` uses the entry's `defaults.int8` from its
+[video](config.md#video_modelsdefaults) or
+[image](config.md#image_modelsdefaults) config without sending a
+per-step override. Any other value is sent with each step. It is lossy,
+requires an M5 or newer, and `fasth3` accepts `off` and `linears` only (see
 [Faster clips with int8](video.md#faster-clips-with-int8) and
-[Faster images with int8](images.md#faster-images-with-int8) describe:
-it is lossy, needs an M5 or newer, and `fasth3` runs at `off` and
-`linears` only.
+[Faster images with int8](images.md#faster-images-with-int8)).
 
-The loader refuses a value that changes the entry's linear layers, as
-[In serve and ComfyUI](video.md#in-serve-and-comfyui) explains. A server
-that cannot run a value refuses the first step with an error that names
-`int8`, and the error shows on the sampler. A value other than `entry` or
-`off` is refused on another image model, and a gmlx server from before
-the setting runs the entry's in its place, with one warning in ComfyUI's
-log for each model.
+Because linear layers are quantized at load time, passing a value that
+changes the entry's linear setting is rejected on the first step with an
+error on the sampler (see [In serve and ComfyUI](video.md#in-serve-and-comfyui)).
+Values other than `entry` or `off` are rejected on other image models. An
+older gmlx server that predates the setting falls back to the entry's
+default with a one-time warning in ComfyUI's log.
 
 ## What the gmlx nodes refuse
 
-Anything that would run inside the DiT in ComfyUI is refused with an error
-that names it:
+Anything that would run inside the DiT in ComfyUI is rejected with an error
+naming the unsupported node or feature:
 
 - Model patches and block replacements, such as `FreeU`,
   `PatchModelAddDownscale`, `SkipLayerGuidanceDiT`,
@@ -137,23 +134,21 @@ that names it:
   and diffusion model wrappers.
 - ControlNet.
 - Hook keyframes and scheduled CLIP hooks.
-- A quantized Qwen-Image 2.1 prefix cache: `QwenImage21Cache` with a dtype
-  other than the default.
-- A MOSS-Image conditioning that masks some of its text rows, such as one
-  from a text encoder other than `gmlx CLIP Loader`.
-- A FLUX.2 klein reference method other than `index`, such as `offset`
-  from `FluxKontextMultiReferenceLatentMethod`, but for the
-  `index_timestep_zero` method that `Flux KV Cache` sets.
+- Quantized Qwen-Image 2.1 prefix cache (`QwenImage21Cache` with a
+  non-default dtype).
+- MOSS-Image conditioning that masks text rows (for example from a text
+  encoder other than `gmlx CLIP Loader`).
+- Any FLUX.2 klein reference method other than `index` (such as `offset`
+  from `FluxKontextMultiReferenceLatentMethod`), except `index_timestep_zero`
+  set by `Flux KV Cache`.
 - LoHa, LoKr, GLoRA, OFT, BOFT and DoRA files, LoRAs with a mid tensor,
   model merges, and any node that scales the model's own weights.
-- Saving a gmlx model, text encoder or VAE with the checkpoint save nodes,
-  since ComfyUI holds no weights for them.
-- On MiniMax-H3: the references of `MiniMax H3 Reference to Video`, the
-  Fun ControlNet (`Apply MiniMax H3 Fun ControlNet`), a noise mask on the
-  latent, such as one from `Set Latent Noise Mask`, and on FastH3 a first
-  or last frame of `MiniMax H3 Image to Video` or
-  `gmlx MiniMax-H3 Image to Video`, or a guide from
-  `Add Guide for MiniMax H3`.
+- Saving a gmlx model, text encoder or VAE with checkpoint save nodes,
+  since ComfyUI holds no local weights for them.
+- On MiniMax-H3: `MiniMax H3 Reference to Video`, `Apply MiniMax H3 Fun
+  ControlNet`, latent noise masks (`Set Latent Noise Mask`), and on FastH3
+  any keyframes (`MiniMax H3 Image to Video` / `gmlx MiniMax-H3 Image to
+  Video`) or guides (`Add Guide for MiniMax H3`).
 
 On FastH3, a run on its trained noise levels, or on a part of them as a
 split schedule samples, stops at shifts other than the `fasth3` recipe's

@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+import types
 from collections.abc import Callable
 from typing import Any
 
@@ -1199,9 +1200,8 @@ def _plain_ckpt_init(batch) -> None:
     if (
         manager is None
         or mode != "exact"
-        or len(meta_list) != 1
-        or meta_list[0] is None
-        or len(batch.uids) != 1
+        or len(meta_list) != len(batch.uids)
+        or not batch.uids
         or batch._right_pad_per_row is not None
         or batch._inputs_embeds is None
     ):
@@ -1209,7 +1209,78 @@ def _plain_ckpt_init(batch) -> None:
     bs = int(manager.block_size)
     if not _ckpt_active(batch.model, mode, bs):
         return
+    if len(batch.uids) > 1:
+        # Contiguous cold burst on a checkpoint-tier model: suppress stock
+        # exact-tier harvest and arm per-row retirement stashes so each row
+        # still publishes its checkpoint when generation finishes.
+        from gmlx.cache.kv_cache import (
+            BatchKVCache,
+            BatchRotatingKVCache,
+            KVCache,
+            RotatingKVCache,
+        )
+        from gmlx.serve.short_rows import all_short_lived
+        from gmlx.spec.engine import _LAYOUT_UNSUPPORTED
+
+        if all_short_lived(meta_list):
+            return
+        if any(m is None or int(m.get("prefix_len") or 0) for m in meta_list):
+            return
+        # Check single-row compatibility by unwrapping known unquantized batch
+        # containers while keeping quantized/unsupported live caches intact so
+        # _ckpt_layout_live rejects them.
+        live = getattr(batch, "prompt_cache", None) or ()
+        sample_layers = []
+        for c in live:
+            if getattr(c, "holds_row_caches", False) and getattr(c, "rows", None):
+                sample_layers.append(c.rows[0])
+            elif type(c) is BatchKVCache:
+                sample_layers.append(KVCache())
+            elif type(c) is BatchRotatingKVCache:
+                sample_layers.append(RotatingKVCache(max_size=c.max_size))
+            else:
+                sample_layers.append(c)
+        probe = types.SimpleNamespace(
+            prompt_cache=sample_layers,
+            prefill_step_size=getattr(batch, "prefill_step_size", 0),
+        )
+        tags = _ckpt_layout_live(probe, bs)
+        if not tags or tags == _LAYOUT_UNSUPPORTED:
+            batch._apc_harvest_enabled = False
+            return
+        batch._apc_harvest_enabled = False
+        stashes = {}
+        snap_kw = _snap_fields(probe, manager)
+        snap_kw["layout"] = tags
+        snap_kw["snap_ok"] = True
+        from gmlx.cache.retire_key import lookup_render_ctx
+
+        for uid, meta in zip(batch.uids, meta_list):
+            meta["checkpoint_len"] = 0
+            meta["checkpoint_lengths"] = []
+            meta["checkpoint_done"] = True
+            if meta.get("short_lived") or _SPEC_APC_RETIRE_DISABLED:
+                continue
+            ids_list = [int(t) for t in meta["full_input_ids"]]
+            if len(ids_list) < 2:
+                continue
+            stashes[uid] = {
+                "full_ids": ids_list,
+                "extra_hash": as_salt(meta.get("extra_hash", 0)),
+                "mode": "ckpt",
+                "checkpoint_len": 0,
+                "apc_meta": meta,
+                "render_ctx": lookup_render_ctx(ids_list),
+                "manager": manager,
+                "gen": [],
+                **snap_kw,
+            }
+        if stashes and batch.prompt_cache:
+            batch.prompt_cache[0]._kq_apc_retire_multi = stashes
+        return
     if not _ckpt_live_ok(batch, bs):
+        return
+    if meta_list[0] is None:
         return
     meta = meta_list[0]
     if int(meta.get("prefix_len") or 0):
@@ -1433,11 +1504,18 @@ def _retire_rows(gb) -> dict:
 
 
 def _lift_cache_stash(gb) -> None:
-    if not getattr(gb, "prompt_cache", None) or len(gb.uids) != 1:
+    if not getattr(gb, "prompt_cache", None):
         return
-    stash = getattr(gb.prompt_cache[0], "_kq_apc_retire", None)
+    c0 = gb.prompt_cache[0]
+    multi = getattr(c0, "_kq_apc_retire_multi", None)
+    if multi is not None:
+        c0._kq_apc_retire_multi = None
+        _retire_rows(gb).update(multi)
+    if len(gb.uids) != 1:
+        return
+    stash = getattr(c0, "_kq_apc_retire", None)
     if stash is not None:
-        gb.prompt_cache[0]._kq_apc_retire = None
+        c0._kq_apc_retire = None
         _retire_rows(gb)[gb.uids[0]] = stash
 
 

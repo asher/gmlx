@@ -243,4 +243,8 @@ def test_windows_the_kernel_does_not_serve_keep_the_ops(tails):
     assert tails == []
     layer.eval()
     _prefill(layer, [2301], cache=False)
-    assert tails == [(1, 2301, 575)]
+    # Split-regime eval prefill slices off the causal prefix before indexing.
+    exp_q = (2301 - layer._split_causal(0, 2301)
+             if (q4._qsa_split_rows() and q4._kq_rows_prefill()
+                 and q4._kq_paged_rows() is not None) else 2301)
+    assert tails == [(1, exp_q, 575)]

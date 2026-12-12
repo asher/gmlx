@@ -1,19 +1,19 @@
 # Voice chat
 
-`gmlx talk` is a voice client for the models that the gmlx server serves. It
+`gmlx talk` is a voice client for models running on the gmlx server. It
 listens for a wake phrase, sends what you say to the model and speaks the
-reply as it streams. You can interrupt a reply, change the client's settings
-and run the client from a script.
+reply as it streams. You can interrupt a reply, change settings live or run
+the client from a script.
 
 ```sh
-gmlx talk                                # the default model; say "hey assistant", then speak
-gmlx talk qwen3.8-27b-ud-q6 --mode ptt   # a named model; press Space to speak
+gmlx talk                            # default model, wake phrase "hey assistant"
+gmlx talk qwen3.8-27b --mode ptt     # specific model, press Space to speak
 ```
 
 Speech recognition, speech synthesis and the model all run in the server,
-so the server needs its speech services first, as
-[Setting up](#setting-up) describes. With a remote server, that machine
-does the work while the microphone and speakers stay on your Mac.
+so configure the server's speech services first (see
+[Setting up](#setting-up)). With a remote server, that machine handles all
+inference while the microphone and speakers stay on your Mac.
 
 - [Setting up](#setting-up)
 - [One model for the whole turn](#one-model-for-the-whole-turn)
@@ -50,12 +50,12 @@ does the work while the microphone and speakers stay on your Mac.
 3. Run `gmlx restart` so that the server starts the services, and then run
    `gmlx talk`.
 
-A served model that hears audio, such as
+A served model that accepts audio input, such as
 [Nemotron 3.5 Transcribe](nemotron-transcribe.md#a-voice-session-on-one-model),
-can hear you and answer you in one model. The server then needs only
-`tts`, because `server.stt` left unset picks that model. A model that
-also speaks needs neither service, as
-[One model for the whole turn](#one-model-for-the-whole-turn) shows.
+can listen and answer in one model. The server then needs only `tts`,
+because an unset `server.stt` routes audio directly to that model. A model
+that also speaks needs neither service. See
+[One model for the whole turn](#one-model-for-the-whole-turn).
 
 The first session downloads two small models, for the wake phrase and for
 speech detection, into the cache folder that
@@ -79,43 +79,44 @@ gmlx talk lfm3-omni-2b
 The server needs no `stt` and no `tts` service (the client still needs the
 `talk` extra for microphone capture and wake-phrase detection, which
 Homebrew includes). The model transcribes what you say, hears the recording
-itself, and speaks its reply as it writes it. talk picks this mode when the
-model's entry in `/v1/models` lists both `audio` and `speech`.
+directly, and speaks its reply as it generates it. `gmlx talk` selects this
+mode automatically when the model's `/v1/models` entry lists both `audio`
+and `speech`.
 
 A session differs from the two-service pipeline in these ways:
 
 | Setting | In this mode |
 |---------|--------------|
-| Voice | The model's own voices, `female` and `male`. A configured voice of a speech service is not used, and talk says so at start. |
+| Voice | Uses the model's own voices, `female` and `male`. A configured voice from a speech service is ignored, with a notice at startup. |
 | `male` voice | The model writes each reply first and then speaks it, so a long reply starts later. |
-| Speed | The model speaks at one speed. `--speed` and `/speed` are not used. |
-| Language | `--language` or `talk.language` names the language you speak. Without it, the model decides. |
+| Speed | Fixed speed. `--speed` and `/speed` are ignored. |
+| Language | `--language` or `talk.language` sets the spoken language. When unset, the model detects it. |
 | [The assistant](#the-assistant-by-voice) | With tools, the model writes each reply first and then speaks it. |
 
 ## A session
 
-`gmlx talk` starts the server if it is down, and then asks it to keep the
-model loaded until the session ends. With no model named, it uses
-[`talk.model`](config.md#talkmodel), then the server's default model,
-then the only model that the server serves. The first line names the
-model, the voice and the mode:
+`gmlx talk` starts the server if it is down, and asks it to keep the model
+loaded until the session ends. Without a model argument, it uses
+[`talk.model`](config.md#talkmodel), then the server's default model, then
+the server's only configured model. The startup line prints the model,
+voice and mode:
 
 ```text
-[talk] qwen3.8-27b-ud-q6, voice default, mode wake, say "hey assistant"  (q quits, / commands)
+[talk] qwen3.8-27b, voice default, mode wake, say "hey assistant"  (q quits, / commands)
 you: what's a good name for a gray cat?
   How about Ash?
   It suits a gray coat, and it is short enough for the cat to learn.
 ```
 
-Each thing you say prints after `you:`, and each part of the reply prints
-indented as it is spoken. A status line at the bottom shows whether the
-session is idle, listening, capturing, transcribing, thinking, speaking or
-muted. A rising chime means that the microphone is open, and a falling
-chime means that it has closed.
+Your transcribed speech prints after `you:`, and each part of the reply
+prints indented as it is spoken. A status line at the bottom shows whether
+the session is idle, listening, capturing, transcribing, thinking, speaking
+or muted. A rising chime means the microphone is open, and a falling chime
+means it has closed.
 
-To type a message instead, start typing. The first key opens a line
-editor, Enter sends the line, and the reply is spoken as usual. A line
-that you type while the model is still answering is dropped.
+To type a message instead, start typing. The first key opens a line editor,
+Enter sends the line, and the reply is spoken as usual. Lines typed while
+the model is still answering are dropped.
 
 ## Listening modes
 
@@ -221,20 +222,19 @@ answers questions through `/v1/systemone`, and
 [Granite Switch](granite-switch.md#a-voice-assistant-that-decides) can
 hear, answer and decide in one model.
 
-During a turn, the status line names each tool as the assistant uses it,
-and only the answer is spoken. After the turn, the assistant stores what it
-learned in the background, so memory does not delay the spoken reply. When
-you interrupt a tool call, the conversation keeps what you heard and drops
-the unfinished call.
+During a turn, the status line shows each tool as the assistant runs it,
+and only the final answer is spoken. After the turn, the assistant stores
+what it learned in the background, so memory does not delay the spoken
+reply. When you interrupt a tool call, the conversation keeps what you
+heard and drops the unfinished call.
 
 ## Settings
 
 The [`talk`](config.md#voice) block of the configuration file sets the
-model, the voice, the mode, the wake phrase and the speech detection
-thresholds. Most of its keys have a flag under
-[`gmlx talk`](cli.md#gmlx-talk), and a flag wins over the file. The
-[menu bar app](menubar.md#voice-sessions) runs the same session without a
-terminal and adds a tap-to-talk hotkey.
+model, voice, mode, wake phrase and speech detection thresholds. Most of
+its keys have matching flags under [`gmlx talk`](cli.md#gmlx-talk), which
+override the file. The [menu bar app](menubar.md#voice-sessions) runs the
+same session without a terminal and adds a tap-to-talk hotkey.
 
 To shorten the wait for a reply, change these settings:
 

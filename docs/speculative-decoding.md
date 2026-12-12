@@ -198,36 +198,34 @@ because longer drafts cost more than they gain. `--draft-block-size` sets
 another size. The 1B's drafter decodes slower than the 1B alone, so gmlx
 never pairs it. Pass it with `--draft-gguf` to try it.
 
-Hy4 drafts with Tencent's DFly2 drafter, which reads the cached keys of
-five of the target's own layers instead of keeping a cache of its own.
-Pass it with `--draft-gguf`, or keep it in the model's folder. A round
-drafts up to 6 tokens and ends the block where the product of the
-chances that the drafter's confidence head gives each draft falls under
-0.5. A drafter file with no confidence head ends it where the product of
-its pick probabilities falls under 0.3. With the head, the target
-verifies ahead of that cut as many drafts as the last round kept, and
-the drafter drafts only those. Code output gains the most. On
-chat prose the target accepts about one draft in four, and decode runs
-slower than without the drafter. The drafter and its head copy hold
-4.6 GB, which puts Hy4 past its stream budget on a 256 GB Mac. The experts
-stay in memory beside the drafter while the memory free now holds both,
-because streamed experts would be read once for every row a round
-verifies. When it holds only Hy4, a drafter in the folder is left out, and
-one that `--draft-gguf` names streams the experts.
-[When a MoE streams its experts](streaming.md#when-a-moe-streams-its-experts)
-has the lines each case prints.
+### Hy4 and Hy4-flash (DFly2)
 
-Hy4-flash drafts with its DFly2 drafter, a `dflash` GGUF passed with
-`--draft-gguf`. A model id the scan resolves, in `gmlx serve` or
-`gmlx run`, also pairs one found in the model's folder or its `MTP/`
-folder; a `.gguf` path drafts only with `--draft-gguf`. Its three layers
-read the cached keys of three of the target's layers, each through the
-keys that layer's indexer picked. A round drafts up to 5 tokens and ends
-the block where the product of their pick probabilities falls under 0.3,
-so the target verifies fewer rows where drafts are unlikely to hold.
-Code output gains the most, about a third faster on an M5 Ultra at the
-model's sampler settings. Chat gains a little, and agent harness turns
-decode a little slower than without the drafter.
+Hy4 uses Tencent's DFly2 drafter, which reads cached keys from five target
+layers rather than keeping its own KV cache. Pass it with `--draft-gguf` or
+place it in the model folder:
+
+- Each round drafts up to 6 tokens and stops early when the cumulative
+  confidence-head score drops below 0.5 (or 0.3 on the product of token
+  probabilities if the drafter has no confidence head). With a confidence
+  head, the target verifies up to the previous round's accepted length
+  ahead of that cutoff.
+- Code benefits the most. On chat prose, acceptance drops to roughly one in
+  four drafts and decode runs slower than without the drafter.
+- The drafter and its head copy use 4.6 GB, which pushes Hy4 over its
+  stream budget on a 256 GB Mac. Experts stay resident while free memory
+  fits both (streaming experts would re-read them for every verified row).
+  If only Hy4 fits, an auto-discovered drafter in the folder is skipped,
+  while an explicit `--draft-gguf` streams experts (see
+  [When a MoE streams its experts](streaming.md#when-a-moe-streams-its-experts)).
+
+Hy4-flash pairs with its own `dflash` DFly2 drafter via `--draft-gguf`, or
+automatically from the model folder or its `MTP/` subfolder when loaded by
+config id in `gmlx serve` or `gmlx run` (a bare `.gguf` path drafts only
+with `--draft-gguf`). Its three layers read cached keys from three target
+layers via each layer's indexer, drafting up to 5 tokens per round with a
+0.3 cumulative probability cutoff. Code speeds up by roughly a third on an
+M5 Ultra at default sampling settings, chat gains slightly, and agent
+harness turns run slightly slower than without the drafter.
 
 ## Context copy
 
@@ -260,21 +258,18 @@ turns copying off. A native head that drafts 2 or 3 tokens therefore has
 no copy length that keeps the output identical, other than no copies at
 all.
 
-When the model rejects most of a copy, or a copy round makes tokens more
-slowly than the drafter's rounds, copying pauses for a while, longer after
-each such round in a row. At temperature 0, a copy starts at 8 tokens (7 on
-Qwen4), or at one less than twice the tokens of an average drafter round
-when that is more, and doubles each time the model accepts one whole, up to
-that limit. So a copy round can add at least twice the tokens of an average
-drafter round, and a drafter that already predicts the text well keeps its
-rounds. When
-sampling, the model keeps a copied token only as often as it would pick
-that token, so the copy length follows the chance that a copied token is
-kept. A copy stops where that chance gets low, and a copy runs only when
-the tokens it is expected to add beat a drafter round by half. That chance
-comes from the request's recent copies and from how far back the generated
-text already repeats the prompt, so text that the output repeats word for
-word still copies beside a strong drafter.
+If the model rejects most of a copy, or a copy round produces tokens more
+slowly than normal drafter rounds, copying backs off with an increasing
+cooldown.
+
+- At temperature 0, a copy starts at 8 tokens (7 on Qwen4), or `2 * avg - 1`
+  when the drafter's average round is longer, and doubles on each fully
+  accepted copy up to the cap. That ensures a copy round beats an active
+  drafter by at least 2x before replacing it.
+- Under sampling, each copied token is accepted only at its sampled
+  probability, so copy length adapts to recent acceptance rates and how
+  deeply the current output matches the prompt. Copying stops when
+  expected tokens per round fall below 1.5x a normal drafter round.
 
 On the server, a request copies when it starts while no other request
 decodes, and stops copying when another request joins it.

@@ -153,8 +153,8 @@ Each step that runs for hours can continue where it stopped:
   `--ckpt-dir`, `./ckpt` by default.
 
 A step refuses to resume when its settings or inputs changed since the
-first run, and says so. A new `train` run also refuses a `--ckpt-dir`
-that already holds checkpoints, so give each run its own directory.
+first run. A new `train` run also refuses a `--ckpt-dir` that already
+contains checkpoints, so give each run its own folder.
 
 ## Train on plain text or a behavior
 

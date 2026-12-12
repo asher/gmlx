@@ -28,66 +28,64 @@ curl -s localhost:8080/v1/images/generations \
 | `POST /v1/images/variations` | Multipart form | Images like the one given |
 | `GET /v1/images/files/{name}` | None | An image that a request with `response_format: url` wrote |
 
-Each route also answers without the `/v1` prefix. In `/v1/models` an image
-model has `"image": true`, its `family` and `variant`, and `edit: true` when
-it edits from reference images: FLUX.2 klein and FLUX.3 klein always, and
-Qwen-Image 2.1 and MiniMax-H3-Image when the entry has its encoder's vision
-tower. It carries
-`resident`, `pinned` and `default`, where `default` marks the default image
-model, and no context figures.
+Each route also works without the `/v1` prefix. In `/v1/models`, an image
+model includes `"image": true`, `family`, `variant`, and `edit: true` when
+it supports reference-image edits (always for FLUX.2 klein and FLUX.3
+klein, and for Qwen-Image 2.1 and MiniMax-H3-Image when `encoder_mmproj` is
+configured). Image models include `resident`, `pinned` and `default` (for
+the default image model), and omit context-window fields.
 
 ## Request fields
 
 | Field | Meaning |
 |-------|---------|
-| `prompt` | What to make. Required on generations and edits. |
-| `model` | An image model id. `default`, no model, and a name that starts with `gpt-image-`, `dall-e-` or `chatgpt-image` take the default image model. |
-| `n` | Images to make, 1 to 10, at seeds `seed`, `seed` plus 1 and so on. |
-| `size` | `WxH` or `auto` for the entry's default. Sides are multiples of the size step, up to 4096 and 2048x2048 pixels (models can override, see below). |
-| `quality` | `low`, `medium`, `high` or `auto`, each a step count. `standard` reads as `medium`, and `hd` as `high`. |
-| `steps` | [Steps](glossary.md#steps), 1 to 200, in place of `quality`. `sigmas` hold at most 201 values, for the same 200 steps. |
-| `sigmas` | Noise levels, first to last, as `[1, 0.9230769, 0]`, in place of `quality` and `steps`. Unset, a LoRA's [schedule](images.md#adapter-schedules) or the model's. |
-| `int8` | `off`, `attention`, `linears` or `all`: the MiniMax-H3-Image DiT parts run in int8 on an M5 or newer; others take `off`. Unset, `defaults.int8`, else `off`. |
-| `seed` | The seed of the first image, random without it. |
-| `guidance` | [Guidance](glossary.md#guidance), 1 to 30. 1 turns it off. |
-| `negative_prompt` | What to steer away from, read when `guidance` is above 1. It is never rewritten. |
-| `prompt_upsampling` | `false` runs the prompt as typed on an entry with an [upsampler](images.md#prompt-upsampling), and `true` rewrites it on one with `upsample: false`. |
+| `prompt` | Text prompt. Required for generations and edits. |
+| `model` | Image model id. `default`, an omitted model, or a name starting with `gpt-image-`, `dall-e-` or `chatgpt-image` selects the default image model. |
+| `n` | Number of images to generate, 1 to 10, using seeds `seed`, `seed + 1` and so on. |
+| `size` | `WxH` or `auto` for the entry's default. Multiples of the size step, up to 4096 per side and 2048x2048 pixels (models can override, see below). |
+| `quality` | `low`, `medium`, `high` or `auto`, mapped to a step count. `standard` maps to `medium`, and `hd` maps to `high`. |
+| `steps` | [Steps](glossary.md#steps), 1 to 200, instead of `quality`. `sigmas` accepts up to 201 values (200 steps). |
+| `sigmas` | Noise schedule (`[1, 0.9230769, 0]`) instead of `quality`/`steps`. Defaults to a LoRA [schedule](images.md#adapter-schedules) or the model default. |
+| `int8` | `off`, `attention`, `linears` or `all` for MiniMax-H3-Image on M5 or newer (other models accept `off` only). Defaults to `defaults.int8`, or `off`. |
+| `seed` | Seed for the first image, chosen at random if omitted. |
+| `guidance` | [Guidance](glossary.md#guidance), 1 to 30. Set to 1 to disable. |
+| `negative_prompt` | Text to steer away from when `guidance` is above 1. Never rewritten by an upsampler. |
+| `prompt_upsampling` | `false` skips rewriting on an entry with an [upsampler](images.md#prompt-upsampling). `true` enables rewriting on an entry with `upsample: false`. |
 | `sampler` | [Sampler](glossary.md#sampler), `euler` or `uni_pc_bh2`. |
-| `scheduler` | `default` only, the model's own schedule. |
-| `strength` | How far an edit or a variation departs from its image, from 0.01 to 1. |
-| `adapters` | LoRAs for this request, as a list of `{"id", "strength"}`, as [Use a LoRA](images.md#use-a-lora) describes. |
-| `background` | `transparent`, `opaque` or `auto`. Transparency needs Qwen-Image 2.1 and png or webp. |
-| `output_format` | `png`, the default, `jpeg` or `webp`. |
-| `output_compression` | The jpeg and webp quality, 0 to 100, 100 by default. A png ignores it. |
-| `response_format` | `b64_json`, the default, or `url`. |
-| `stream` | Send the result as server-sent events. Takes `n` of 1. |
-| `partial_images` | 0 to 3 images of the work in progress before the final one, in a stream. |
-| `image`, `image[]`, `images` | The images of an edit or a variation. |
-| `mask` | An image with an alpha channel. An edit changes the pixels whose alpha is below 128. |
+| `scheduler` | `default` only (the model's own schedule). |
+| `strength` | How far an edit or variation departs from the source image, 0.01 to 1. |
+| `adapters` | Per-request LoRAs as a list of `{"id", "strength"}` objects (see [Use a LoRA](images.md#use-a-lora)). |
+| `background` | `transparent`, `opaque` or `auto`. Transparency requires Qwen-Image 2.1 with `png` or `webp`. |
+| `output_format` | `png` (default), `jpeg` or `webp`. |
+| `output_compression` | JPEG and WebP quality, 0 to 100 (default 100). Ignored for PNG. |
+| `response_format` | `b64_json` (default) or `url`. |
+| `stream` | Stream progress as server-sent events. Requires `n` of 1. |
+| `partial_images` | 0 to 3 intermediate preview images sent before the final image when streaming. |
+| `image`, `image[]`, `images` | Input images for edits or variations. |
+| `mask` | Image with an alpha channel. Edits modify pixels whose alpha is below 128. |
 
-A model with size limits of its own takes them in place of the `size`
-limits: MiniMax-H3-Image takes 655,360 to 20,000,000 pixels, a side of at
-most 7712 and shapes from 1:3 to 3:1. A size under its least pixels gets
-400 naming the smallest size of that shape.
+Models with custom size limits use their own bounds instead of the defaults
+above. MiniMax-H3-Image accepts 655,360 to 20,000,000 pixels, sides up to
+7712, and aspect ratios from 1:3 to 3:1. A size below the minimum pixel
+count returns HTTP 400 with the smallest valid size at that aspect ratio.
 
-The default image model is the one that
-[`server.defaults.image_model`](config.md#serverdefaultsimage_model) names,
-or the only one. Another name that is no image model gets 404. A `quality`
-of `high` runs the model's own steps, and `auto` the steps of the entry's
-`defaults`, or else the model's own. FLUX.2 klein and FLUX.3 klein run
-their default steps at every `quality`.
+The default image model is set by
+[`server.defaults.image_model`](config.md#serverdefaultsimage_model), or
+falls back to the only configured image model. An unknown id returns HTTP
+404. `quality: "high"` uses the model's default step count, and `auto` uses
+`defaults.steps` if set or the model's default. FLUX.2 klein and FLUX.3
+klein always run their default steps regardless of `quality`.
 
-`moderation`, `style`, `input_fidelity` and `user` are accepted and
-ignored, and the log names them in a warning. The server writes no file
-that a request names, so `output_path`, `output_dir` and `response_format:
-"path"` get 400.
+`moderation`, `style`, `input_fidelity` and `user` are accepted and ignored
+with a log warning. The server never writes to client-supplied paths, so
+`output_path`, `output_dir` and `response_format: "path"` return HTTP 400.
 
-On an entry with an [upsampler](images.md#prompt-upsampling), each
-image of the answer carries the caption the prompt was rewritten to as
-`revised_prompt`, as does a stream's `completed` event. Edits and
-variations run their prompt as typed and ignore `prompt_upsampling`, except
-on MiniMax-H3-Image edits, which rewrite the prompt with its prompt
-expander and reference images unless `prompt_upsampling` is `false`.
+When an entry has an [upsampler](images.md#prompt-upsampling), each
+returned image includes the expanded caption in `revised_prompt` (and in
+the `completed` event when streaming). Edits and variations keep the prompt
+as typed and ignore `prompt_upsampling`, except MiniMax-H3-Image edits,
+which rewrite the prompt using its prompt expander and reference images
+unless `prompt_upsampling` is `false`.
 
 ## Edits and variations
 
@@ -106,40 +104,36 @@ GIF.
 | FLUX.3 klein | Up to 10 reference images, with no vision tower | The image as a reference, with an instruction to make a variation of it |
 | MiniMax-H3-Image | Up to 16 reference images, when the entry has `encoder_mmproj` | The image as a reference, with an instruction to make a variation of it |
 
-Without `size`, the result takes the size of the first image, cut down to
-the model's size step and the size limits, its model's own where it has
-them. A first image that a model's own limits refuse gets 400 asking for
-a size. With a `mask`, the edit starts from the first
-image at `strength` 1 and changes only the masked region.
+When `size` is omitted, the output matches the first input image, clamped
+to the model's size step and size limits. If the first image violates a
+model's own limits, the server returns HTTP 400 asking for an explicit
+`size`. With a `mask`, the edit starts from the first image at `strength`
+1 and modifies only the masked region.
 
-FLUX.3 klein scales a single reference down to at most the area of
-2048x2048 pixels, and pads it out to sides that are multiples of 16. Of
-several, it scales each down to at most the area of 1024x1024 and crops it
-to sides that are multiples of 16. Without `size` the result has the size
-of the first reference as prepared, and the result of a single reference is
-cropped back to the scaled image. A size past the limits of 4096 pixels a
-side and 2048x2048 pixels is scaled into them at its shape, so a first
-reference of 8192x128 pixels among several gives a 4096x64 result. When a
-side scales to less than 16 pixels, as from a first reference of 20000x30
-pixels among several, the request gets 400 and needs a `size`.
+Reference-image scaling differs by family:
 
-FLUX.2 klein scales a single reference down to at most the area of
-2024x2024 pixels, and each of several to at most the area of 1024x1024.
-It then crops each to sides that are multiples of 16, around the center.
-A reference needs sides of at least 64 pixels, and neither side more than
-8 times the other. Without `size` the result has the size of the first
-reference as prepared, scaled into the same limits, and is not cropped
-back. A 500x300 image gives a 496x288 result, and an 8000x1000 image,
-prepared at 5712x704, gives a 4096x496 result.
-
-MiniMax-H3-Image prepares each reference as ComfyUI's
-`MiniMaxH3ImageConditioning` node does. The VAE encodes a copy whose short
-side is scaled into 1024 to 2048 pixels, and the prompt reads a copy
-whose short side is scaled to 1024, each side rounded to a multiple of
-32. The prompt names them as Picture 1, Picture 2 and on, in the order of
-the images. Without `size` the result has the size of the first image's
-VAE copy, so a 640x480 image gives a 1376x1024 result. An image outside
-1:3 to 3:1 gets 400 naming it.
+- FLUX.3 klein: Scales a single reference to at most 2048x2048 pixels
+  and pads sides to multiples of 16. With multiple references, scales each
+  to at most 1024x1024 pixels and crops sides to multiples of 16. When
+  `size` is omitted, the output matches the prepared first reference
+  (cropped back to the scaled dimensions for a single reference), scaled to
+  fit within 4096 pixels per side and 2048x2048 total pixels (for example,
+  8192x128 becomes 4096x64). If a side would shrink below 16 pixels, the
+  request returns HTTP 400 and requires an explicit `size`.
+- FLUX.2 klein: Scales a single reference to at most 2024x2024 pixels,
+  or each of multiple references to at most 1024x1024, then center-crops
+  sides to multiples of 16. References must be at least 64 pixels per side
+  with aspect ratio within 8:1. Without `size`, the output uses the
+  prepared first reference clamped to the size limits and is not cropped
+  back (500x300 produces 496x288, and 8000x1000 produces 4096x496).
+- MiniMax-H3-Image: Prepares each reference to match ComfyUI's
+  `MiniMaxH3ImageConditioning` node. The VAE encodes a copy with its short
+  side scaled into 1024 to 2048 pixels, and the prompt reads a copy with
+  its short side scaled to 1024, with sides rounded to multiples of 32.
+  Refer to images in the prompt as Picture 1, Picture 2 and so on in input
+  order. Without `size`, the output matches the first image's VAE copy (so
+  640x480 produces 1376x1024). Any image outside 1:3 to 3:1 returns HTTP
+  400.
 
 ## URL responses
 
@@ -172,28 +166,28 @@ for event in stream:
 
 | Condition | Response |
 |-----------|----------|
-| No image model in the configuration | 404 `model_not_found` |
-| A chat model id on an image route | 400 `wrong_model_kind` |
-| The model's file is gone | 404 `model_file_missing` |
-| The entry's VAE, encoder or mmproj is of another model | 400 `image_model_mismatch` |
-| A size that does not fit in memory beside the loaded models | 400 naming the largest size of its shape that fits, or that none its model takes fits and its smallest |
-| More reference images than fit in memory | 400 naming the count and the reference size that fit |
-| An edit image whose decode, priced from its header beside the body and the images before it, needs more than the memory free | 413 naming the image's pixels and both figures, before it decodes |
-| The request's `adapters` need more memory than the budget leaves beside the model, its shared encoder and the pinned models | 413 naming the GB they need and the room |
-| The request's `adapters` need memory that is not free now | 503 `server_overloaded` with `Retry-After` and what to wait for or free ([A LoRA is refused for memory](troubleshooting.md#a-lora-is-refused-for-memory)) |
-| A request LoRA over a set [`image.adapter_cache_mb`](config.md#serverimageadapter_cache_mb) | 400 naming that key |
-| LoRAs whose [schedules](images.md#adapter-schedules) disagree, a sidecar that does not read or is another file's, or a schedule's size a request could not give | 400 naming them |
-| `sigmas` whose step count differs from `steps`, more than 200 steps, or more steps than MiniMax-H3-Image has step heads | 400 naming them |
-| An `int8` off the list, one whose linears differ from the entry's, or one this Mac or install cannot run | 400 naming `int8`, as in [Int8 refusals](troubleshooting.md#int8-refusals) |
-| One of several FLUX.3 klein references is under 16 pixels on a side | 400 naming the image |
-| A FLUX.2 klein reference is under 64 pixels on a side, or one side is more than 8 times the other | 400 naming the image |
-| `prompt_upsampling: true` on an entry without an upsampler | 400 naming the `upsampler` setting |
-| The upsampler writes an empty caption, or a reply its family's parser finds no caption in | 500 `server_error` |
-| The entry's `upsample_prompt` file is missing, or a Qwen-Image 2.1 entry with an upsampler has none | 500 `server_error` saying where to get the file |
-| The upsampler's context has no room for its system prompt and caption | 500 `server_error` naming the upsampler |
-| More requests waiting than [`image.max_queue`](config.md#image-requests) | 429 with `Retry-After` |
-| The client disconnects | The job stops at its next step, and the log marks the request `cancelled` |
-| The job waits for its turn, or for one step, longer than [`token_queue_timeout_s`](config.md#servertoken_queue_timeout_s) | 504, and the log marks the request `timeout` |
+| No image model configured | 404 `model_not_found` |
+| Chat model id sent to an image route | 400 `wrong_model_kind` |
+| Model file missing on disk | 404 `model_file_missing` |
+| Entry VAE, encoder or mmproj belongs to a different model | 400 `image_model_mismatch` |
+| Requested size does not fit in memory alongside loaded models | 400 with the largest size at that aspect ratio that fits (or the model's minimum size if none fits) |
+| Too many reference images to fit in memory | 400 with the maximum count and reference size that fit |
+| Edit image decode estimated from header exceeds free memory | 413 with pixel count, needed memory and free memory, before decoding |
+| Request `adapters` need more memory than the budget allows beside the model, shared encoder and pinned models | 413 with required and available GB |
+| Request `adapters` need memory currently held by active models | 503 `server_overloaded` with `Retry-After` and recovery hints (see [A LoRA is refused for memory](troubleshooting.md#a-lora-is-refused-for-memory)) |
+| Request LoRA exceeds [`image.adapter_cache_mb`](config.md#serverimageadapter_cache_mb) | 400 naming that key |
+| Conflicting LoRA [schedules](images.md#adapter-schedules), unreadable or mismatched sidecar, or invalid schedule size | 400 with details |
+| `sigmas` length disagrees with `steps`, over 200 steps, or more steps than MiniMax-H3-Image step heads | 400 with details |
+| Invalid `int8` value, linear setting mismatch with the entry, or unsupported chip/install | 400 naming `int8` (see [Int8 refusals](troubleshooting.md#int8-refusals)) |
+| FLUX.3 klein multi-reference image under 16 pixels on a side | 400 naming the image |
+| FLUX.2 klein reference under 64 pixels on a side or aspect ratio over 8:1 | 400 naming the image |
+| `prompt_upsampling: true` on an entry with no upsampler | 400 naming `upsampler` |
+| Upsampler returns an empty caption or unparseable reply | 500 `server_error` |
+| Missing `upsample_prompt` file (including Qwen-Image 2.1 with an upsampler) | 500 `server_error` with instructions to fetch the file |
+| Upsampler context too small for its system prompt and caption | 500 `server_error` naming the upsampler |
+| Queue exceeds [`image.max_queue`](config.md#image-requests) | 429 with `Retry-After` |
+| Client disconnects | Job stops at the next step and logs `cancelled` |
+| Job wait or single step exceeds [`token_queue_timeout_s`](config.md#servertoken_queue_timeout_s) | 504 and logs `timeout` |
 
 [Troubleshooting](troubleshooting.md#image-generation) has the fix for
 each message. The Responses route does not run the `image_generation`
