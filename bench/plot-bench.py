@@ -74,7 +74,7 @@ class Svg:
         self.parts.append(s)
 
     def text(self, x, y, s, size, fill, anchor="start", weight=None,
-             opacity=None, rotate=None, tabular=False):
+             opacity=None, rotate=None, tabular=False, halo=None):
         a = ['x="%.1f"' % x, 'y="%.1f"' % y, 'font-size="%.1f"' % size,
              'fill="%s"' % fill]
         if anchor != "start":
@@ -85,6 +85,9 @@ class Svg:
             a.append('opacity="%.2f"' % opacity)
         if rotate is not None:
             a.append('transform="rotate(%.1f %.1f %.1f)"' % (rotate, x, y))
+        if halo:
+            a.append('stroke="%s" stroke-width="3.5" stroke-linejoin="round" '
+                     'paint-order="stroke"' % halo)
         if tabular:
             a.append('style="font-variant-numeric: tabular-nums"')
         self.parts.append("<text %s>%s</text>" % (" ".join(a), esc(s)))
@@ -414,13 +417,19 @@ def draw_grid_y(fig, px0, py0, px1, py1, ticks, to_f, fmt=fmt_tick):
 
 
 def draw_marker(svg, cx, cy, r, shape, color, stroke, sw=2):
-    """Filled marker: 'triangle' (area-matched to the circle, centroid on cy)
-    or 'circle' (default). Shape is a redundant channel alongside color."""
+    """Filled marker: 'triangle' (area-matched to the circle, centroid on cy),
+    'diamond', or 'circle' (default). Shape is a redundant channel alongside
+    color."""
     if shape == "triangle":
         rr = r * 1.5
         svg.path("M %.1f,%.1f L %.1f,%.1f L %.1f,%.1f Z" % (
             cx, cy - rr, cx + rr * 0.92, cy + rr * 0.5, cx - rr * 0.92,
             cy + rr * 0.5), fill=color, stroke=stroke, width=sw * 0.75)
+    elif shape == "diamond":
+        rr = r * 1.25
+        svg.path("M %.1f,%.1f L %.1f,%.1f L %.1f,%.1f L %.1f,%.1f Z" % (
+            cx, cy - rr, cx + rr, cy, cx, cy + rr, cx - rr, cy),
+            fill=color, stroke=stroke, width=sw * 0.75)
     else:
         svg.circle(cx, cy, r, color, stroke=stroke, sw=sw)
 
@@ -876,6 +885,409 @@ def chart_batch_scaling(args):
     fig.save()
 
 
+def _fmt_comma_int(v):
+    return "{:,}".format(int(round(v)))
+
+
+def _fmt_k_tick(v, use_k=True):
+    if v == 0:
+        return "0"
+    if use_k and v >= 1000 and abs(v % 1000) < 1e-6:
+        return "%dk" % int(round(v / 1000.0))
+    return _fmt_comma_int(v)
+
+
+def _qm_depth_colors(t):
+    # Okabe-Ito colorblind-safe: blue (1k), emerald (64k), amber (128k).
+    return {
+        "1k": t["series"][0],
+        "64k": t["series"][2],
+        "128k": t["series"][1],
+    }
+
+
+def _qm_depth_color(t, dlbl, idx):
+    dcols = _qm_depth_colors(t)
+    return dcols.get(dlbl, t["series"][idx % len(t["series"])])
+
+
+def _qm_axis_scale(quants_data, quant_order, depths, base_key, peak_key,
+                   min_max, n_ticks=6):
+    """Choose a clean upper bound >= min_max and nice x-axis ticks."""
+    vals = [float(min_max)]
+    for qname in quant_order:
+        qobj = quants_data.get(qname)
+        if not isinstance(qobj, dict):
+            continue
+        for row in qobj.get("rows") or ():
+            if row.get("depth_label") not in depths:
+                continue
+            v = row.get(base_key)
+            if v is not None:
+                vals.append(float(v))
+            if peak_key and row.get(peak_key) is not None:
+                vals.append(float(row[peak_key]))
+    hi = max(vals)
+    # Pad slightly only if data exceeds min_max so bars never clamp.
+    if hi > float(min_max):
+        hi *= 1.05
+    ticks = [tv for tv in nice_ticks(0.0, hi, n=n_ticks) if tv >= 0.0]
+    x_max = max(hi, ticks[-1] if ticks else hi, 1.0)
+    return x_max, ticks
+
+
+def _qm_row_val(quants_data, qname, dlbl, key):
+    qobj = quants_data.get(qname)
+    if not isinstance(qobj, dict):
+        return None
+    for row in qobj.get("rows") or ():
+        if row.get("depth_label") == dlbl:
+            v = row.get(key)
+            return float(v) if v is not None else None
+    return None
+
+
+def _qm_draw_panel(svg, t, box, title, subnote, quant_order, quants_data,
+                   depths, base_key, peak_key, x_max, ticks,
+                   ref_x=None, label_fn=None, compact=False):
+    """Draw a horizontal grouped-bar panel with optional peak cap + diamond."""
+    x0, y0, x1, y1 = box
+    dark = _is_dark(t)
+    band_fill = "#ffffff" if dark else "#000000"
+    band_op = 0.03 if dark else 0.025
+
+    tfs = 13.0 if compact else 14.5
+    sfs = 10.5 if compact else 11.5
+    qfs = 11.5 if compact else 13.0
+    subfs = 9.5 if compact else 10.5
+    vfs = 10.2 if compact else 11.2
+    lpad = 114.0 if compact else 144.0
+    rpad = 88.0 if compact else 166.0
+
+    svg.text(x0, y0 + tfs, title, tfs, t["ink"], weight="600")
+    if subnote:
+        svg.text(x1, y0 + tfs, subnote, sfs, t["muted"], anchor="end")
+
+    px0 = x0 + lpad
+    px1 = x1 - rpad
+    py0 = y0 + (26.0 if compact else 30.0)
+    py1 = y1 - (24.0 if compact else 28.0)
+    pw = max(px1 - px0, 1.0)
+    ph = max(py1 - py0, 1.0)
+
+    def fx(v):
+        return px0 + (max(0.0, min(float(v), x_max)) / x_max) * pw
+
+    # Vertical gridlines + x-axis ticks
+    use_k = x_max >= 2000.0
+    for tv in ticks:
+        tx = fx(tv)
+        svg.line(tx, py0, tx, py1, t["grid"], width=1.0)
+        svg.text(tx, py1 + (15.0 if compact else 17.0),
+                 _fmt_k_tick(tv, use_k=use_k),
+                 sfs, t["muted"], anchor="middle", tabular=True)
+    if ref_x is not None and 0 < ref_x <= x_max:
+        rx = fx(ref_x)
+        svg.line(rx, py0, rx, py1, t["muted"], width=1.1, dash="4,4",
+                 opacity=0.6)
+    svg.line(px0, py0, px0, py1, t["axis"], width=1.2)
+    svg.line(px0, py1, px1, py1, t["axis"], width=1.2)
+
+    n_q = len(quant_order)
+    n_d = len(depths)
+    row_h = ph / max(n_q, 1)
+    bar_gap = (2.5 if compact else 3.5) if n_d == 3 else 4.0
+    max_bar = (11.0 if compact else 13.5) if n_d == 3 else 15.0
+    bar_h = max(2.0, min(max_bar,
+                         (row_h - 10.0 - bar_gap * (n_d - 1)) / max(n_d, 1)))
+    group_h = n_d * bar_h + (n_d - 1) * bar_gap
+
+    for qi, qname in enumerate(quant_order):
+        qobj = need(quants_data, qname, "quants")
+        rows = need(qobj, "rows", "quant %s" % qname)
+        by_depth = {r["depth_label"]: r for r in rows if "depth_label" in r}
+        ry0 = py0 + qi * row_h
+        if qi % 2 == 1:
+            svg.rect(x0, ry0 + 1.0, x1 - x0, max(row_h - 2.0, 1.0),
+                     band_fill, rx=4, opacity=band_op)
+        mid_y = ry0 + row_h * 0.5
+        svg.text(px0 - 10.0, mid_y - 1.0, qname, qfs, t["ink"],
+                 anchor="end", weight="600")
+        size_gib = qobj.get("size_gib")
+        if size_gib is not None:
+            svg.text(px0 - 10.0, mid_y + (11.5 if compact else 13.0),
+                     "%.1f GiB" % float(size_gib),
+                     subfs, t["muted"], anchor="end", tabular=True)
+
+        gy0 = mid_y - group_h * 0.5
+        for di, dlbl in enumerate(depths):
+            row = by_depth.get(dlbl)
+            if not row or row.get(base_key) is None:
+                continue
+            val = float(row[base_key])
+            pk = (float(row[peak_key])
+                  if peak_key and row.get(peak_key) is not None else None)
+            by = gy0 + di * (bar_h + bar_gap)
+            cy = by + bar_h * 0.5
+            col = _qm_depth_color(t, dlbl, di)
+            vx = fx(val)
+            svg.rect(px0, by, max(vx - px0, 1.0), bar_h, col, rx=2.2)
+            end_x = vx
+            if pk is not None and pk > val:
+                pkx = fx(pk)
+                svg.rect(vx, by, max(pkx - vx, 1.0), bar_h, col, rx=1.5,
+                         opacity=0.28)
+                draw_marker(svg, pkx, cy, 3.6 if compact else 4.2, "diamond",
+                            col, t["surface"], sw=1.4)
+                end_x = pkx
+            elif pk is not None:
+                draw_marker(svg, vx, cy, 3.6 if compact else 4.2, "diamond",
+                            col, t["surface"], sw=1.4)
+            txt, txt_col, txt_w = (
+                label_fn(qname, dlbl, row, val, pk)
+                if label_fn else (_fmt_comma_int(val), t["ink2"], None)
+            )
+            lx = end_x + (7.5 if pk is not None else 6.0)
+            svg.text(lx, cy + vfs * 0.34, txt, vfs, txt_col, anchor="start",
+                     weight=txt_w, tabular=True, halo=t["surface"])
+
+
+def chart_quant_matrix(args):
+    """Multi-quant comparison chart from docs/benchmarks.json."""
+    data = load_json(args.inputs[0])
+    sec = need(data, args.section, args.inputs[0])
+    quants = need(sec, "quants", args.section)
+    order = need(sec, "order", args.section)
+    if not order:
+        die("empty 'order' list in %s" % args.section)
+    for qname in order:
+        need(quants, qname, "%s.quants" % args.section)
+    builds = sec.get("builds", {})
+    meth = sec.get("methodology", {})
+    hw = sec.get("hardware", "")
+    model = sec.get("model", args.section)
+    rounds = meth.get("rounds", 2)
+    decode_batch = meth.get("decode_batch", 16)
+
+    t = THEMES[args.theme]
+    view = args.view
+    w = args.width if args.width > 0 else (
+        1200 if view == "consecutive" else 1360)
+    h = args.height if args.height > 0 else (
+        810 if view == "consecutive" else 890)
+    svg = Svg(w, h, t)
+    pad_x = 34.0
+
+    bparts = []
+    if builds.get("gmlx"):
+        bparts.append("gmlx %s" % builds["gmlx"])
+    if builds.get("mlx-kquant"):
+        bparts.append("mlx-kquant %s" % builds["mlx-kquant"])
+    bstr = " / ".join(bparts)
+    head_meta = ", ".join(p for p in (hw, bstr, "%d mirrored rounds" % rounds)
+                          if p)
+    if view == "consecutive":
+        default_title = ("%s: cold prefill and pure consecutive c=%d decode"
+                         % (model, decode_batch))
+        default_sub = (
+            "%s. Consecutive decode excludes prefill and drain tail."
+            % head_meta
+        )
+    else:
+        default_title = "%s across %d quants" % (model, len(order))
+        default_sub = "%s. Context depths: 1k, 64k and 128k." % head_meta
+    title = args.title if args.title is not None else default_title
+    subtitle = args.subtitle if args.subtitle is not None else default_sub
+
+    svg.text(pad_x, 42.0, title, 21.0, t["ink"], weight="700")
+    svg.text(pad_x, 64.0, subtitle, 12.8, t["ink2"])
+
+    # Legend strip
+    ly = 90.0
+    lx = pad_x
+    for idx, (dlbl, txt) in enumerate((("1k", "1k depth"),
+                                       ("64k", "64k depth"),
+                                       ("128k", "128k depth"))):
+        svg.rect(lx, ly - 9.5, 13.0, 11.0, _qm_depth_color(t, dlbl, idx),
+                 rx=2.5)
+        svg.text(lx + 18.0, ly, txt, 12.2, t["ink2"])
+        lx += 18.0 + est_w(txt, 12.2) + 20.0
+    # Solid bar + peak diamond legend
+    svg.rect(lx, ly - 9.0, 20.0, 10.0, t["ink2"], rx=2.0, opacity=0.75)
+    settled_lbl = ("settled full-batch" if view == "consecutive"
+                   else "rec (c=1) / settled (c=8, c=16)")
+    svg.text(lx + 26.0, ly, settled_lbl, 12.2, t["ink2"])
+    lx += 26.0 + est_w(settled_lbl, 12.2) + 20.0
+    svg.rect(lx, ly - 9.0, 18.0, 10.0, t["ink2"], rx=2.0, opacity=0.25)
+    draw_marker(svg, lx + 18.0, ly - 4.0, 4.2, "diamond", t["ink2"],
+                t["surface"], sw=1.4)
+    peak_lbl = ("1.0s rolling peak" if view == "consecutive"
+                else "greedy (c=1) / 1.0s peak (c=8, c=16)")
+    svg.text(lx + 28.0, ly, peak_lbl, 12.2, t["ink2"])
+
+    if view == "consecutive":
+        # Derive vertical panel layout from canvas height so --height works.
+        body_top = 112.0
+        body_bot = h - 38.0
+        div_gap = 24.0
+        avail_h = max(body_bot - body_top - div_gap, 160.0)
+        top_h = avail_h * 0.43
+        top_y1 = body_top + top_h
+        div_y = top_y1 + div_gap * 0.5
+        bot_y0 = top_y1 + div_gap
+
+        pre_order = sorted(
+            order,
+            key=lambda q: _qm_row_val(quants, q, "64k",
+                                      "cold_prefill_tps") or 0.0,
+            reverse=True,
+        )
+        q8_64 = _qm_row_val(quants, "Q8_0", "64k", "cold_prefill_tps")
+        q8_128 = _qm_row_val(quants, "Q8_0", "128k", "cold_prefill_tps")
+        tok64 = _qm_row_val(quants, order[0], "64k", "prompt_tokens")
+        tok128 = _qm_row_val(quants, order[0], "128k", "prompt_tokens")
+        pre_sub = (
+            "64k = %s tok, 128k = %s tok (TTFT in parentheses)"
+            % (_fmt_comma_int(tok64), _fmt_comma_int(tok128))
+            if tok64 and tok128 else "median tok/s (TTFT in parentheses)"
+        )
+
+        def pre_lbl(qname, dlbl, row, val, _pk):
+            ttft = row.get("cold_prefill_ttft_s")
+            base = ("%s (%.1fs)" % (_fmt_comma_int(val), float(ttft))
+                    if ttft is not None else _fmt_comma_int(val))
+            if qname == "Planar-I8":
+                ref = q8_64 if dlbl == "64k" else q8_128
+                if ref and ref > 0:
+                    pct = (val / ref - 1.0) * 100.0
+                    return ("%s  +%.0f%% vs Q8_0" % (base, pct),
+                            t["ink"], "600")
+            return (base, t["ink2"], None)
+
+        pre_max, pre_ticks = _qm_axis_scale(
+            quants, pre_order, ("64k", "128k"),
+            "cold_prefill_tps", None, 14000.0, n_ticks=7)
+        _qm_draw_panel(
+            svg, t, (pad_x, body_top, w - pad_x, top_y1),
+            "Pure cold prefill (c=1, --no-prompt-cache, median tok/s)",
+            pre_sub, pre_order, quants, ("64k", "128k"),
+            "cold_prefill_tps", None, pre_max, pre_ticks,
+            label_fn=pre_lbl, compact=False,
+        )
+
+        svg.line(pad_x, div_y, w - pad_x, div_y, t["grid"], width=1.0)
+
+        dec_order = sorted(
+            order,
+            key=lambda q: _qm_row_val(quants, q, "1k",
+                                      "c16_settled_tps") or 0.0,
+            reverse=True,
+        )
+
+        def c16_lbl(qname, dlbl, _row, val, pk):
+            txt = ("%s (%s pk)" % (_fmt_comma_int(val), _fmt_comma_int(pk))
+                   if pk is not None else _fmt_comma_int(val))
+            if qname == dec_order[0] and dlbl == "1k":
+                return (txt, t["ink"], "600")
+            return (txt, t["ink2"], None)
+
+        c16_max, c16_ticks = _qm_axis_scale(
+            quants, dec_order, ("1k", "64k", "128k"),
+            "c16_settled_tps", "c16_peak_1s_tps", 1060.0, n_ticks=6)
+        _qm_draw_panel(
+            svg, t, (pad_x, bot_y0, w - pad_x, body_bot),
+            "Pure consecutive c=%d decode (settled full-batch tok/s and "
+            "1.0s peak)" % decode_batch,
+            "window: (max(t_first)+0.5s, min(t_last)] at full c=%d overlap"
+            % decode_batch,
+            dec_order, quants, ("1k", "64k", "128k"),
+            "c16_settled_tps", "c16_peak_1s_tps", c16_max, c16_ticks,
+            ref_x=1000.0, label_fn=c16_lbl, compact=False,
+        )
+
+        foot = (
+            "Source: docs/benchmarks.json (%s). Measured via gmlx serve HTTP "
+            "SSE with decode batch %d." % (args.section, decode_batch)
+        )
+        svg.text(pad_x, h - 16.0, foot, 11.0, t["muted"])
+    else:
+        gap_x = 34.0
+        gap_y = 26.0
+        col_w = (w - 2 * pad_x - gap_x) * 0.5
+        row_h = (h - 114.0 - 34.0 - gap_y) * 0.5
+        lx0, lx1 = pad_x, pad_x + col_w
+        rx0, rx1 = lx1 + gap_x, w - pad_x
+        ty0, ty1 = 112.0, 112.0 + row_h
+        by0, by1 = ty1 + gap_y, ty1 + gap_y + row_h
+
+        def pair_lbl(_q, _d, _r, val, pk):
+            if pk is not None:
+                return ("%s (%s)" % (_fmt_comma_int(val), _fmt_comma_int(pk)),
+                        t["ink2"], None)
+            return (_fmt_comma_int(val), t["ink2"], None)
+
+        d_all = ("1k", "64k", "128k")
+        p_max, p_ticks = _qm_axis_scale(
+            quants, order, d_all, "cold_prefill_tps", None, 14500.0, n_ticks=5)
+        m_max, m_ticks = _qm_axis_scale(
+            quants, order, d_all, "c1_mtp_rec_tps", "c1_mtp_greedy_tps",
+            275.0, n_ticks=6)
+        c8_max, c8_ticks = _qm_axis_scale(
+            quants, order, d_all, "c8_settled_tps", "c8_peak_1s_tps",
+            720.0, n_ticks=4)
+        c16_max, c16_ticks = _qm_axis_scale(
+            quants, order, d_all, "c16_settled_tps", "c16_peak_1s_tps",
+            1080.0, n_ticks=6)
+
+        _qm_draw_panel(
+            svg, t, (lx0, ty0, lx1, ty1),
+            "Pure cold prefill (c=1, --no-prompt-cache)",
+            "median tok/s",
+            order, quants, d_all,
+            "cold_prefill_tps", None, p_max, p_ticks,
+            label_fn=pair_lbl, compact=True,
+        )
+        _qm_draw_panel(
+            svg, t, (rx0, ty0, rx1, ty1),
+            "Single-stream c=1 decode (native MTP)",
+            "rec (bar) and greedy (diamond)",
+            order, quants, d_all,
+            "c1_mtp_rec_tps", "c1_mtp_greedy_tps", m_max, m_ticks,
+            label_fn=pair_lbl, compact=True,
+        )
+        _qm_draw_panel(
+            svg, t, (lx0, by0, lx1, by1),
+            "Pure consecutive c=8 decode",
+            "settled (bar) and 1.0s peak (diamond)",
+            order, quants, d_all,
+            "c8_settled_tps", "c8_peak_1s_tps", c8_max, c8_ticks,
+            label_fn=pair_lbl, compact=True,
+        )
+        _qm_draw_panel(
+            svg, t, (rx0, by0, rx1, by1),
+            "Pure consecutive c=%d decode" % decode_batch,
+            "settled (bar) and 1.0s peak (diamond)",
+            order, quants, d_all,
+            "c16_settled_tps", "c16_peak_1s_tps", c16_max, c16_ticks,
+            ref_x=1000.0, label_fn=pair_lbl, compact=True,
+        )
+
+        foot = (
+            "Source: docs/benchmarks.json (%s). c=1 rec uses temp 0.6, top_p "
+            "0.95, top_k 20 (n=10). c=8 and c=%d use pure overlap windows "
+            "with zero prefill or drain tail." % (args.section, decode_batch)
+        )
+        svg.text(pad_x, h - 14.0, foot, 11.0, t["muted"])
+
+    out = args.out
+    d = os.path.dirname(out)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    with open(out, "w") as f:
+        f.write(svg.render())
+    print("wrote %s" % out)
+
+
 # ---------------------------------------------------------------- cli
 
 def lbl_pair(s):
@@ -963,10 +1375,28 @@ def main():
                    help="legend suffix for --ref series")
     p.set_defaults(fn=chart_batch_scaling)
 
+    p = sub.add_parser("quant-matrix",
+                       help="multi-quant comparison (cold prefill, c=1 MTP, "
+                            "pure consecutive c=8/c=16) from benchmarks.json")
+    p.add_argument("inputs", nargs=1, help="docs/benchmarks.json path")
+    p.add_argument("--section", default="qwen4_35b_a3b_m5_ultra",
+                   help="top-level section key (default qwen4_35b_a3b_m5_ultra)")
+    p.add_argument("--view", choices=("consecutive", "overview"),
+                   default="consecutive", help="chart layout (default consecutive)")
+    p.add_argument("--out", required=True, help="output .svg path")
+    p.add_argument("--title", help="chart title override")
+    p.add_argument("--subtitle", help="subtitle override")
+    p.add_argument("--width", type=int, default=0, help="px (0 = view default)")
+    p.add_argument("--height", type=int, default=0, help="px (0 = view default)")
+    p.add_argument("--theme", choices=("light", "dark"), default="light",
+                   help="default light")
+    p.set_defaults(fn=chart_quant_matrix)
+
     args = ap.parse_args()
     _DROP_DEPTHS.update(getattr(args, "drop_depth", []) or [])
-    if args.palette:
-        for c in args.palette.split(","):
+    palette = getattr(args, "palette", None)
+    if palette:
+        for c in palette.split(","):
             cc = c.lstrip("#")
             if len(cc) not in (3, 6) or any(x not in "0123456789abcdefABCDEF"
                                             for x in cc):

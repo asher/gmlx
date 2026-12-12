@@ -111,6 +111,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Unloading a model with streamed experts no longer leaves its decode arena
+  pinned by a finishing read-pool thread.
+- Raising a server generator's prefill width after an earlier clamp to 1 no
+  longer keeps cold-burst admission clamped.
 - `gmlx capture` now resolves deferred Qwen4 hyper-connection combines so
   block means and rows include the FFN output.
 - `gmlx kld --reference` no longer refuses two GGUFs with the same vocabulary
