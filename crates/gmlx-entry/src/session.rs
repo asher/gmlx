@@ -995,11 +995,10 @@ mod tests {
         assert_eq!(code("kill -TERM $$"), 128 + libc::SIGTERM);
     }
 
-    /// Waits up to 10 s for the child `pid` to stop or exit, and leaves
-    /// that state for `reap` to collect. False when it did neither, so a
-    /// client left suspended fails the test instead of hanging it.
-    fn wait_change(pid: libc::pid_t) -> bool {
-        let end = Instant::now() + Duration::from_secs(10);
+    /// Waits up to `limit` for the child `pid` to stop or exit, and leaves
+    /// that state for `reap` to collect. False when it did neither.
+    fn wait_change(pid: libc::pid_t, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
         loop {
             let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
             // SAFETY: info is valid for the call.
@@ -1014,9 +1013,15 @@ mod tests {
             if Instant::now() >= end {
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
+
+    /// The wait between SIGCHLDs in the stop tests. On macOS a stop shows
+    /// before the kernel suspends the child, and a SIGCONT sent in between
+    /// is lost, as it is in the entry; the entry's next SIGCHLD resends it,
+    /// and so does each tick of a test.
+    const TICK: Duration = Duration::from_millis(100);
 
     /// Kills the child `pid` and collects it, for a test that gives up.
     fn kill_child(pid: libc::pid_t) {
@@ -1037,18 +1042,13 @@ mod tests {
             .process_group(0).spawn().unwrap();
         let pid = child.id() as libc::pid_t;
         let mut code = None;
-        for _ in 0..10 {
-            if !wait_change(pid) {
-                break;
-            }
-            code = reap(pid, false);
-            if code.is_some() {
-                break;
-            }
+        let end = Instant::now() + Duration::from_secs(10);
+        while code.is_none() && Instant::now() < end {
+            let changed = wait_change(pid, TICK);
+            code = reap(pid, !changed);
         }
         if code.is_none() {
-            forward(pid, libc::SIGKILL);
-            reap(pid, false);
+            kill_child(pid);
         }
         assert_eq!(code, Some(7));
         assert!(RESUMED.load(std::sync::atomic::Ordering::Relaxed));
@@ -1059,33 +1059,36 @@ mod tests {
     #[allow(clippy::zombie_processes)]
     fn a_sigchld_resumes_again_a_client_whose_resume_was_lost() {
         // On macOS, a reap can see a stop before the kernel suspends the
-        // client, and its SIGCONT is then lost. The test takes the second
-        // stop itself, as such a reap would, and the SIGCHLD that follows
-        // must resume the client.
+        // client, and its SIGCONT is then lost. The test makes that state:
+        // it takes the client's stop itself and marks the client resumed, as
+        // such a reap would have. Each SIGCHLD from there must resume it.
         let _forks = test_forks().write().unwrap_or_else(|e| e.into_inner());
         use std::os::unix::process::CommandExt;
-        let child = Command::new("sh").arg("-c").arg("kill -STOP $$; kill -STOP $$; exit 7")
+        let child = Command::new("sh").arg("-c").arg("kill -STOP $$; exit 7")
             .process_group(0).spawn().unwrap();
         let pid = child.id() as libc::pid_t;
-        let stopped_twice = wait_change(pid) && reap(pid, false).is_none() && wait_change(pid);
+        let end = Instant::now() + Duration::from_secs(10);
         let mut status = 0;
-        if stopped_twice {
+        let mut got = 0;
+        while got == 0 && Instant::now() < end {
             // SAFETY: status is valid for the call.
-            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) };
+            got = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) };
+            std::thread::sleep(Duration::from_millis(1));
         }
-        if !stopped_twice || !libc::WIFSTOPPED(status) {
+        if got != pid || !libc::WIFSTOPPED(status) {
             kill_child(pid);
-            panic!("the client did not stop twice");
+            panic!("the client did not stop");
         }
+        RESUMED_PIDS.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
         let mut code = reap(pid, true);
         let end = Instant::now() + Duration::from_secs(10);
         while code.is_none() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(10));
-            code = reap(pid, false);
+            std::thread::sleep(TICK);
+            code = reap(pid, true);
         }
         if code.is_none() {
-            forward(pid, libc::SIGKILL);
-            reap(pid, false);
+            kill_child(pid);
+            RESUMED_PIDS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&p| p != pid);
         }
         assert_eq!(code, Some(7), "the client stayed stopped");
     }
