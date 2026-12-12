@@ -726,6 +726,33 @@ def test_the_bound_address_is_never_probed(monkeypatch):
     assert [a[0] for a in asked] == ["::1"]
 
 
+def test_any_port_passes_over_a_port_whose_other_address_is_taken(monkeypatch):
+    """Port 0 asks for any port: one whose other loopback address another
+    program holds, such as a parallel test, is passed over for the next."""
+    asked = []
+
+    def answering(addr):
+        asked.append(addr)
+        return len(asked) == 1
+
+    monkeypatch.setattr(relay, "answering", answering)
+    sock = relay.listen_socket(("::1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    assert [a[0] for a in asked] == ["127.0.0.1", "127.0.0.1"]
+    assert asked[1][1] == port
+
+
+def test_a_fixed_port_whose_other_address_is_taken_still_fails(monkeypatch):
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    monkeypatch.setattr(relay, "answering", lambda addr: addr[0] == "::1")
+    with pytest.raises(OSError, match="another program answers on"):
+        relay.listen_socket(("127.0.0.1", port))
+
+
 def _silent_server():
     """A server that accepts, never speaks first and echoes what it gets,
     with an event that its first accept sets and one that a connection
