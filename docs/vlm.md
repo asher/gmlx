@@ -146,7 +146,7 @@ gmlx pull hf:openbmb/MiniCPM-V-4.7-1B-gguf \
 ```
 
 The 1B's DSpark drafter decodes slower than the model alone on Apple
-silicon, so gmlx leaves it off, and `--draft-gguf` still loads it.
+Silicon, so gmlx leaves it off, and `--draft-gguf` still loads it.
 
 On DeepSeek-V4-Flash-Vision-Exp, image turns need a KV cache without
 quantization, so `--kv-bits` applies to text turns only, and the server

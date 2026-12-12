@@ -1,20 +1,21 @@
 # Installation
 
 gmlx needs an Apple Silicon Mac with macOS 26.2 or newer. It does not run on
-Intel Macs or Linux. [Image generation](images.md) needs an M3 chip or
-newer, and [video generation](video.md) needs an M3 chip or newer and at
-least 32 GB of memory. Install gmlx with Homebrew:
+Intel Macs or Linux. Install it with Homebrew:
 
 ```sh
 brew install asher/gmlx/gmlx
 ```
 
-The formula installs gmlx with every optional feature, plus ffmpeg for voice,
-audio and video, in an environment of its own. There is no Python setup to do.
+The formula installs gmlx in its own environment with every optional feature
+and ffmpeg for speech, audio and video, so no Python setup is needed.
+[Image generation](images.md) needs an M3 chip or newer (16 GB of memory, or
+32 GB for MiniMax-H3-Image), and [video generation](video.md) needs an M3
+chip or newer and 32 GB of memory.
 
-Each model takes several GB of disk space, and the model you can run depends
-on your Mac's memory, as [Choosing a model](quickstart.md#choosing-a-model)
-shows. Next, follow the [Quickstart](quickstart.md).
+Each model takes several GB of disk space, and the size you can run depends
+on your Mac's memory. See [Choosing a model](quickstart.md#choosing-a-model)
+for recommendations, then follow the [Quickstart](quickstart.md).
 
 - [uv](#uv)
 - [pip](#pip)
@@ -63,8 +64,9 @@ terminal cannot find it, see
 ## Optional features
 
 The core install serves models, loads vision models, computes embeddings,
-runs the menu bar app and has the prompts of `gmlx chat`, `gmlx init` and
-`gmlx pull`. The extras add the rest:
+runs the menu bar app and provides the interactive terminal UI for
+`gmlx chat`, `gmlx init` and `gmlx pull`. Optional extras add the remaining
+features:
 
 | Extra | Adds |
 |-------|------|
@@ -120,9 +122,9 @@ For bash, add `eval "$(gmlx completion bash)"` to `~/.bashrc`. For fish, add
 | uv | `uv tool upgrade gmlx` |
 | pip | `pip install -U gmlx pillow` in its environment (add `opencv-python` if you installed `gmlx[video]`) |
 
-The pip command also names pillow (and opencv-python when the `video` extra
-is installed), the image and video decoders that the server runs on files
-clients send, because `pip install -U gmlx` keeps their installed versions.
+The pip command includes `pillow` (and `opencv-python` if you installed the
+`video` extra) because `pip install -U gmlx` does not upgrade existing
+decoders on its own.
 
 Before you upgrade, read the Changed, Removed and Security sections of each
 newer release in the
@@ -136,9 +138,10 @@ ComfyUI loads them when you restart it. Update ffmpeg with
 
 ## Removing gmlx
 
-1. If you used container mode, remove its images, volumes and private homes
-   as [Removing container data](launch-container.md#removing-container-data)
-   describes. Do this first, because those steps run gmlx commands.
+1. If you used container mode, follow
+   [Removing container data](launch-container.md#removing-container-data)
+   first to remove its images, volumes and private homes, because those
+   steps run gmlx commands.
 2. If you installed the login item, run `gmlx service uninstall`.
 3. If you put the gmlx nodes into ComfyUI, run `gmlx comfyui uninstall`.
 4. Uninstall the package: `brew uninstall gmlx`, `uv tool uninstall gmlx`,
@@ -150,7 +153,7 @@ ComfyUI loads them when you restart it. Update ffmpeg with
 Steps 2 to 4 leave your configuration, caches and models in place, so a
 later install finds them again.
 
-If you uninstalled gmlx before step 3, the gmlx nodes in ComfyUI say that
-gmlx is not installed. Delete the two paths they name: the `comfyui-gmlx`
-link in the `custom_nodes` folder of each ComfyUI, and
+If you uninstalled gmlx before step 3, the gmlx nodes in ComfyUI report that
+gmlx is not installed and print the two paths to delete: the `comfyui-gmlx`
+link in the `custom_nodes` folder of each ComfyUI install, and
 `~/.local/share/gmlx/comfyui`.

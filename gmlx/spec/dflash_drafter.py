@@ -309,6 +309,18 @@ def head_rows(head, x: mx.array, lo: int, hi: int) -> Optional[mx.array]:
             y = kq.quantized_matmul(x, w[a:b], mod["scales"], mod.kquant_type,
                                     transpose=True, **kw)
             return y if bias is None else y + bias[a:b]
+    elif kind in ("KQuantInt8Linear", "KQuantInt8Embedding"):
+        import mlx_kquant as kq
+
+        pi8_mm = getattr(kq, "planar_int8_matmul", None)
+        if names - {"weight", "qscale", "bias"} or pi8_mm is None:
+            return None
+        qs, bias = mod["qscale"], mod.get("bias")
+        x_in = x.astype(mx.bfloat16) if x.dtype == mx.float32 else x
+
+        def run(a, b):  # pyright: ignore[reportRedeclaration]
+            y = pi8_mm(x_in, w[a:b], qs[a:b])
+            return y if bias is None else y + bias[a:b]
     elif kind in ("QuantizedLinear", "QuantizedEmbedding"):
         if names - {"weight", "scales", "biases", "bias"}:
             return None

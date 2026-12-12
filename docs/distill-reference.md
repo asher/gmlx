@@ -84,7 +84,7 @@ every position.
 |------|---------|---------|
 | `--teacher GGUF` | Required unless `--validate` | Run this teacher GGUF, which may be sharded. |
 | `--corpus PATH_OR_ID` | Required unless `--validate` | Read this jsonl file, folder of text files, or Hugging Face dataset id, `id[@config]`. |
-| `--out DIR` | Required unless `--validate` | Write the cache to this directory. |
+| `--out DIR` | Required unless `--validate` | Write the cache to this folder. |
 | `--validate DIR` | None | Check an existing cache and exit, without loading a teacher. |
 | `--top-k N` | `256` | Keep this many next-token candidates per position. |
 | `--max-len N` | `2048` | Cut rows into windows of at most this many teacher tokens. |

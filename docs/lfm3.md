@@ -66,10 +66,10 @@ prints:
 
 | Command | Effect |
 |---------|--------|
-| `/speak on` | Plays each reply on the default output device. It needs the `talk` extra. |
-| `/speak save DIR` | Writes each reply to the next `reply-NNN.wav` in `DIR`. It works with or without `/speak on`. |
-| `/speak off` | Goes back to text replies |
-| `/speak` | Shows the setting |
+| `/speak on` | Plays each reply on the default output device (needs the `talk` extra). |
+| `/speak save DIR` | Saves each reply as `reply-NNN.wav` in `DIR` (works with or without `/speak on`). |
+| `/speak off` | Returns to text-only replies. |
+| `/speak` | Prints the current setting. |
 
 The conversation keeps each spoken reply as its text. `/image` and
 `/audio` attach a file to your next message, as in any multimodal chat.
@@ -88,7 +88,8 @@ The sky is blue because the atmosphere scatters blue light from the sun more tha
 Speech: 5.76 s saved to reply.wav
 ```
 
-With `--tts`, the model reads the prompt aloud and gives no answer:
+With `--tts`, the model reads the prompt aloud without generating an
+answer:
 
 ```sh
 gmlx run lfm3-omni-2b --tts --speech-out morning.wav --voice male --prompt "Good morning."
@@ -103,11 +104,11 @@ gmlx run lfm3-omni-2b --image chart.png --prompt "What does this chart show?"
 gmlx run lfm3-omni-2b --audio memo.wav --prompt "What does the speaker ask for?"
 ```
 
-On the server, the models read `image_url`, `video_url` and `input_audio`
-parts on `/v1/chat/completions`, as
-[Media in requests](api.md#media-in-requests) shows. Each video and each
-clip goes where its message put it. Of a video, the model reads the
-frames and not the sound.
+On the server, the models accept `image_url`, `video_url` and `input_audio`
+parts on `/v1/chat/completions` (see
+[Media in requests](api.md#media-in-requests)). Each video and audio clip
+stays where its message placed it. For video, the model reads frames only
+and ignores audio.
 
 To transcribe a clip with `run`, give the model card's instruction as the
 system prompt, name the language, and send an empty prompt:
@@ -118,8 +119,8 @@ gmlx run lfm3-omni-2b --audio memo.wav --system-prompt "Perform ASR in English."
 
 ## Speech on the server
 
-A server that serves `lfm3-omni-2b` or `lfm3-audio-2b` answers
-`/v1/audio/speech` with it. It says so at start:
+A server running `lfm3-omni-2b` or `lfm3-audio-2b` handles
+`/v1/audio/speech` directly and logs it at startup:
 
 ```text
 [server] tts: lfm3-omni-2b  (POST /v1/audio/speech, the served model itself)
@@ -132,12 +133,12 @@ curl localhost:8080/v1/audio/speech -H 'content-type: application/json' \
 
 | Name | Default | Meaning |
 |------|---------|---------|
-| `input` | Required | The text to speak. The server removes markdown and emoji first. |
-| `voice` | `female` | `female` or `male` |
-| `language` | Read from the text | The language of the text, as a code or a name such as `fr` or `French` |
-| `response_format` | `mp3` | `mp3`, `wav`, `flac`, `opus` or `pcm`. Every format except `wav` and `pcm` needs ffmpeg. |
-| `stream_format` | `audio` | `sse` streams OpenAI `speech.audio.delta` events of 16-bit PCM at 24 kHz |
-| `seed` | None | An integer that makes the speech repeat |
+| `input` | Required | Text to speak (markdown and emoji are stripped first). |
+| `voice` | `female` | `female` or `male`. |
+| `language` | Detected from text | Spoken language code or name such as `fr` or `French`. |
+| `response_format` | `mp3` | `mp3`, `wav`, `flac`, `opus` or `pcm` (formats other than `wav` and `pcm` require ffmpeg). |
+| `stream_format` | `audio` | `sse` streams OpenAI `speech.audio.delta` events of 16-bit PCM at 24 kHz. |
+| `seed` | None | Integer seed for repeatable speech output. |
 
 [`server.tts`](services.md#a-served-model-that-speaks) decides which
 model answers when the server has more than one.
@@ -178,18 +179,18 @@ The model speaks in one of two ways:
   reply as text first and then speaks it. `content` holds the text, and
   the audio starts after the text ends. A tool call has no audio.
 
-A reply that speaks as it writes counts its speech toward `max_tokens`,
-at 12.5 tokens for each second. In a reply written first, `max_tokens`
-limits the text, and the whole text is spoken.
-`completion_tokens_details.audio_tokens` reports the speech. To continue the
-conversation, send the earlier reply back as its `audio.id`, which the
-server keeps for an hour, or as its transcript. `/v1/responses` returns
-text only.
+A reply that speaks as it generates counts speech tokens toward
+`max_tokens` at 12.5 tokens per second. In a text-first reply, `max_tokens`
+limits the text and the entire text is spoken afterward.
+`completion_tokens_details.audio_tokens` reports the speech tokens. To
+continue the conversation, send the earlier reply back by its `audio.id`
+(cached for one hour) or by its transcript. `/v1/responses` returns text
+only.
 
 ## Transcription and translation
 
-The same two models answer the OpenAI speech-to-text routes. The server
-needs ffmpeg on its PATH (`brew install ffmpeg`) to decode the upload.
+The same two models handle the OpenAI speech-to-text routes. The server
+needs ffmpeg on its PATH (`brew install ffmpeg`) to decode uploads.
 
 ```sh
 curl localhost:8080/v1/audio/transcriptions -F file=@memo.wav -F model=whisper-1 -F language=en
@@ -197,51 +198,50 @@ curl localhost:8080/v1/audio/transcriptions -F file=@memo.wav -F model=whisper-1
 curl localhost:8080/v1/audio/translations -F file=@memo-fr.wav -F model=whisper-1
 ```
 
-Without `language`, the model finds the language itself. A translation
-is always into English.
+Without `language`, the model detects the language automatically.
+Translations always target English.
 
-`response_format` is `json` or `text`. These models give no word times
-and no speakers, so the other formats, `timestamp_granularities[]` and
-`diarization` get a 400. [`server.stt`](services.md#a-served-model-that-hears-audio)
-decides which model answers when the server has more than one.
+`response_format` accepts `json` or `text`. These models do not return word
+timestamps or speaker labels, so other formats, `timestamp_granularities[]`
+and `diarization` return HTTP 400.
+[`server.stt`](services.md#a-served-model-that-hears-audio) selects which
+model handles the route when multiple audio models are configured.
 
 ## Voices and languages
 
 The voices are `female` and `male`.
 
-A request can name the language of the text to speak with one of these
-codes, or with the language's English name: `ar`, `da`, `de`, `el`, `en`,
-`en-gb`, `en-us`, `es`, `fi`, `fr`, `he`, `it`, `ja`, `ko`, `nl`, `pl`,
-`pt`, `sv`, `tr`, `zh`. Without one, the model reads the language from the
-text.
+Specify the spoken language using one of these codes or its English name:
+`ar`, `da`, `de`, `el`, `en`, `en-gb`, `en-us`, `es`, `fi`, `fr`, `he`,
+`it`, `ja`, `ko`, `nl`, `pl`, `pt`, `sv`, `tr`, `zh`. If omitted, the
+model infers the language from the text.
 
-LFM3-Omni-2B lists 23 languages, and LFM3-Audio-2B 18. A transcription
-request with a `language` that the model does not list gets a 400 that
-names the ones it does.
+LFM3-Omni-2B supports 23 languages, and LFM3-Audio-2B supports 18. A
+transcription request with an unsupported `language` returns HTTP 400
+listing the supported ones.
 
 ## Memory
 
 On every Mac, each quality tier of `lfm3-omni-2b` and `lfm3-audio-2b`
-holds the full 32,768-token context for one request at a time.
+fits the full 32,768-token context for one request at a time.
 
-On an 8 GB Mac, `gmlx pull lfm3-omni-2b` picks the `balanced` tier, which
-also leaves room for an image or a spoken reply beside a full context.
-The `xhigh` tier fits there with almost none. From 16 GB, the pull picks
-`xhigh`.
+On an 8 GB Mac, `gmlx pull lfm3-omni-2b` picks the `balanced` tier so
+there is headroom for images or spoken replies alongside a full context
+(`xhigh` leaves almost none). On 16 GB and up, `pull` picks `xhigh`.
 
-`gmlx pull <name> --list` shows the room each tier leaves on your Mac.
-On an M1 or M2, the pull takes the projector in F16 and not BF16, because
-those chips have no native bfloat16.
+`gmlx pull <name> --list` shows the headroom each tier leaves on your Mac.
+On an M1 or M2, `pull` fetches the F16 projector instead of BF16 because
+those chips lack native bfloat16.
 
 ## Limits
 
 | Limit | Value |
 |-------|-------|
 | Context of `lfm3-omni-2b` and `lfm3-audio-2b` | 32,768 tokens |
-| Audio input | 12.5 tokens for each second, so 43 minutes fill the context |
-| An image | At most 4,096 tokens |
-| A video | Two frames for each second: 4 to 384 frames on `lfm3-omni-2b`, 4 to 768 on `lfm3-vl-2b`. The model reads no sound. |
-| Speech output | 24 kHz mono, 12.5 tokens for each second |
-| Speech with other features | No speculative decoding, no `logprobs` and no `response_format` |
+| Audio input | 12.5 tokens per second (43 minutes fills the context) |
+| Image | Up to 4,096 tokens |
+| Video | 2 frames per second: 4 to 384 frames on `lfm3-omni-2b`, 4 to 768 on `lfm3-vl-2b` (frames only, no audio) |
+| Speech output | 24 kHz mono, 12.5 tokens per second |
+| Speech with other features | No speculative decoding, `logprobs` or `response_format` |
 
 Speech speed on an 8 GB M1 or M2 is not measured.

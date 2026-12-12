@@ -5,7 +5,7 @@ sets the tool up to use the server, starts the server if it is not running,
 and runs the tool:
 
 ```sh
-gmlx launch pi --model qwen3.8-27b-ud-q6    # the pi coding agent on a local model
+gmlx launch pi --model qwen3.8-27b           # the pi coding agent on a local model
 gmlx launch opencode                         # the server's default model
 gmlx launch open-webui                       # a chat app in the browser
 ```
@@ -247,17 +247,23 @@ sending feedback conversations to DeepSeek.
 ### comfyui
 
 ComfyUI is a node editor for image and video workflows, and the gmlx node
-pack runs the server's image and video models in its graphs. `launch` runs ComfyUI from the
-folder `--comfyui-dir` names, else the folder it used last, else
-`~/ComfyUI`, else the ComfyUI it finds, on that folder's own Python
-environment, and passes it the server's address, API key and image model.
-Before the server starts, it puts the gmlx nodes into that ComfyUI as
-`gmlx comfyui install` does. With no ComfyUI on the Mac, it prints how to
-get one and exits with 69, as for any client that is not installed. A
-ComfyUI older than the gmlx nodes need exits with 1 and the steps that
-update it. With several ComfyUI installs and no `--comfyui-dir`, it lists
-them and exits with 2. ComfyUI runs on the Mac, where it uses the GPU, so
-`launch` refuses `--container` and the other container flags for it.
-[ComfyUI](comfyui.md) covers the install, Comfy Desktop and the graphs,
-and the [ComfyUI reference](comfyui-reference.md) the launch options and
-what the nodes refuse.
+pack runs the server's image and video models inside ComfyUI graphs.
+
+`launch` looks for ComfyUI in this order: `--comfyui-dir`, the folder used
+in the last launch, `~/ComfyUI`, or any install detected on the Mac. It
+installs or updates the gmlx nodes (the same as `gmlx comfyui install`),
+runs ComfyUI in that folder's Python environment, and passes the server
+address, API key and default image model.
+
+- If ComfyUI is not installed, `launch` prints install instructions and
+  exits with 69.
+- If the install is older than the node pack supports, it prints update
+  steps and exits with 1.
+- If several installs are found and `--comfyui-dir` is omitted, it lists
+  them and exits with 2.
+- ComfyUI runs natively on the Mac so it can use the GPU, so `--container`
+  and other container flags are refused.
+
+See [ComfyUI](comfyui.md) for installation, Comfy Desktop and example
+workflows, and [ComfyUI reference](comfyui-reference.md) for launch options
+and node rules.

@@ -70,7 +70,8 @@ def _streams(shape, D, seed=1):
                                    (1, 8), (9, 1), (16, 1)])
 @pytest.mark.parametrize("dims", [(256, 32), (512, 64), (2048, 256),
                                   (2560, 320)])
-def test_the_kernels_give_the_bits_of_the_kq_op(shape, dims):
+def test_the_kernels_give_the_bits_of_the_kq_op(monkeypatch, shape, dims):
+    monkeypatch.setenv("KQ_HC_MIX_FN", "0")
     m = _mixer(*dims)
     h = _streams(shape, dims[0])
     got = hj.hc_jit_mix(h, *_args(m))
@@ -83,7 +84,8 @@ def test_the_kernels_give_the_bits_of_the_kq_op(shape, dims):
 
 @pytest.mark.parametrize("gain", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("up", [mx.bfloat16, mx.float16])
-def test_either_half_type_of_the_gain_and_the_up_rows(gain, up):
+def test_either_half_type_of_the_gain_and_the_up_rows(monkeypatch, gain, up):
+    monkeypatch.setenv("KQ_HC_MIX_FN", "0")
     m = _mixer(512, 64, gain, up)
     h = _streams((4, 1), 512)
     assert _same(hj.hc_jit_mix(h, *_args(m)),
@@ -187,10 +189,13 @@ def test_the_mixer_module_takes_the_kernels_with_the_op_s_output(
         monkeypatch, shape):
     m = _mixer(512, 64)
     h = _streams(shape, 512)
+    want_jit = shape == (1, 1) or not q4._kq_hc_mix_can_combine()
+    if want_jit:
+        monkeypatch.setenv("KQ_HC_MIX_FN", "0")
     want = kq.hc_lowrank_mix(h, *_args(m), **_TYPES)
     calls = _spies(monkeypatch)
     assert _same(m(h), want)
-    assert calls == {"jit": 1, "kq": 0}
+    assert calls == ({"jit": 1, "kq": 0} if want_jit else {"jit": 0, "kq": 1})
     # Readers that cast: the row comes back in the gain's type.
     m.__dict__["_hcmix_readers"] = (q4._VERIFY_EPOCH, True)
     if q4._hc_mix_narrow():
@@ -198,7 +203,7 @@ def test_the_mixer_module_takes_the_kernels_with_the_op_s_output(
         assert got[0].dtype == mx.bfloat16
         assert _same(got, kq.hc_lowrank_mix(h, *_args(m),
                                             mixed_dtype=mx.bfloat16, **_TYPES))
-        assert calls == {"jit": 2, "kq": 0}
+        assert calls == ({"jit": 2, "kq": 0} if want_jit else {"jit": 0, "kq": 2})
 
 
 def test_the_mixer_module_keeps_the_op_for_other_weights(monkeypatch):
@@ -219,13 +224,18 @@ def test_the_mixer_module_keeps_the_op_for_other_weights(monkeypatch):
 def test_the_mixer_module_appends_the_16_bit_copy(monkeypatch, shape):
     m = _mixer(512, 64)
     h = _streams(shape, 512)
+    want_jit = shape == (1, 1) or not q4._kq_hc_mix_can_combine()
     want = m(h)
     calls = _spies(monkeypatch)
     x16: list = []
     assert _same(m(h, x16=x16), want)
-    assert calls == {"jit": 1, "kq": 0}
-    assert len(x16) == 1 and x16[0].dtype == mx.bfloat16
-    assert mx.array_equal(x16[0], want[0].astype(mx.bfloat16)).item()
+    if want_jit:
+        assert calls == {"jit": 1, "kq": 0}
+        assert len(x16) == 1 and x16[0].dtype == mx.bfloat16
+        assert mx.array_equal(x16[0], want[0].astype(mx.bfloat16)).item()
+    else:
+        assert calls == {"jit": 0, "kq": 1}
+        assert x16 == []
 
 
 def test_the_mixer_module_appends_nothing_where_no_kernel_writes_the_copy():
@@ -260,7 +270,8 @@ def _gdn_decoder_layer():
 
 
 @pytest.mark.parametrize("shape,lever,served", [
-    ((1, 1), None, True), ((8, 1), None, True),
+    ((1, 1), None, True),
+    ((8, 1), None, not q4._kq_hc_mix_can_combine()),
     ((1, 4), None, False),      # a verify block or a prefill
     ((2, 1), "0", False),
 ])

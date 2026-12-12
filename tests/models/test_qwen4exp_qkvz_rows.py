@@ -139,13 +139,16 @@ def test_the_lever_and_other_rows_keep_the_two_calls(monkeypatch):
     assert all("_qkvz_rows" not in g.__dict__ for g in gdns)
     m, gdns, _merged, _ = _model(monkeypatch)
     g = gdns[0]
-    x9 = mx.random.normal((1, 9, g.hidden_size)).astype(mx.bfloat16)
-    assert gp._qkvz_one_row(g, x9) is None
-    for rows in (1, 2, 8):
-        xr = x9[:, :rows]
+    x17 = mx.random.normal((1, 17, g.hidden_size)).astype(mx.bfloat16)
+    assert gp._qkvz_one_row(g, x17) is None
+    for rows in (1, 2, 8, 16):
+        xr = x17[:, :rows]
         qkv, z = gp._qkvz_one_row(g, xr)
-        assert mx.array_equal(qkv, g.in_proj_qkv(xr)).item()
-        assert mx.array_equal(z, g.in_proj_z(xr)).item()
+        assert mx.allclose(qkv, g.in_proj_qkv(xr), atol=1e-2, rtol=1e-2).item()
+        assert mx.allclose(z, g.in_proj_z(xr), atol=1e-2, rtol=1e-2).item()
+        if rows <= 8:
+            assert mx.array_equal(qkv, g.in_proj_qkv(xr)).item()
+            assert mx.array_equal(z, g.in_proj_z(xr)).item()
 
 
 def test_a_codec_outside_the_checked_ones_keeps_the_two_calls(monkeypatch):

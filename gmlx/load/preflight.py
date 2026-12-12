@@ -209,6 +209,7 @@ def preflight(gguf_path: str, *, arch: str | None = None,
 
     hist: dict[str, int] = {}
     unsupported: dict[str, int] = {}
+    tensor_types: dict[str, str] = {}
     n_params = 0
     for i, shard in enumerate(shards):
         scan = scan0 if i == 0 else scan_gguf(shard)
@@ -220,12 +221,41 @@ def preflight(gguf_path: str, *, arch: str | None = None,
         for t in scan.tensors:
             tname = t.type_name
             hist[tname] = hist.get(tname, 0) + 1
+            tensor_types[t.name] = tname
             n_params += math.prod(t.shape)
             if not loadable_type(tname):
                 unsupported[tname] = unsupported.get(tname, 0) + 1
 
     if unsupported:
         raise UnsupportedCodecError(detected, unsupported)
+    int8_layout = scan0.kv.get("quantization.int8.layout")
+    if int8_layout is not None:
+        int8_ver = scan0.kv.get("quantization.int8.version")
+        if int8_layout != "planar" or int8_ver != 1:
+            raise ValueError(
+                f"GGUF (arch={detected!r}) has unsupported int8 layout "
+                f"{int8_layout!r} v{int8_ver}; expected layout 'planar' v1."
+            )
+        missing_qscale = [
+            name for name, tname in tensor_types.items()
+            if tname == "I8" and name.endswith(".weight")
+            and (name[: -len(".weight")] + ".qscale") not in tensor_types
+        ]
+        if missing_qscale:
+            raise ValueError(
+                f"Planar INT8 GGUF missing .qscale for {len(missing_qscale)} "
+                f"I8 weight(s), e.g. {missing_qscale[0]!r}."
+            )
+        bad_qscale = [
+            name for name, tname in tensor_types.items()
+            if name.endswith(".qscale")
+            and tname not in ("F32", "F16", "BF16")
+        ]
+        if bad_qscale:
+            raise ValueError(
+                f"Planar INT8 .qscale tensor {bad_qscale[0]!r} has unsupported "
+                f"dtype {tensor_types[bad_qscale[0]]!r}; expected F32, F16 or BF16."
+            )
     fold_err = hadamard_fold_error(
         detected, scan0.kv.get("prism.hadamard.version"))
     if fold_err:

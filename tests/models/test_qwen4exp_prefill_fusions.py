@@ -185,3 +185,356 @@ def test_sparse_moe_router_topk_matches_eager(monkeypatch, norm_topk):
     y_fast = block(x)
     mx.eval(y_eager, y_fast)
     assert _rel(y_fast, y_eager) < 1e-2
+
+
+@pytest.mark.skipif(not GPU_AVAILABLE, reason="Metal kernels run on GPU only.")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("T", [25, 130])
+def test_hc_prefill_nax_epilogue_and_sig_inj_parity(monkeypatch, dtype, T):
+    """HyperConnection prefill NAX epilogue and SIG_INJ match GMLX_Q4_HC_EPI_NAX=0."""
+    import mlx_kquant as kq
+    from mlx_kquant.nn import KQuantLinear
+
+    if not qm._kq_hc_epi_has_nax():
+        pytest.skip("requires mlx-kquant with NAX hc_lowrank_epilogue")
+
+    B, hc, D, lr = 1, 4, 1024, 64
+    K = hc * D
+    rng = np.random.default_rng(500 + T)
+    mod = qm.HyperConnection(hidden=D, lowrank=lr, hc=hc, eps=1e-6)
+    mod.norm.weight = mx.array(
+        (rng.standard_normal((K,)) * 0.2 + 1.0).astype(np.float32)
+    ).astype(dtype)
+    down = KQuantLinear(K, lr, bias=False, codec="q8_0")
+    down.weight = kq.quantize(
+        mx.array((rng.standard_normal((lr, K)) * 0.05).astype(np.float32)), "q8_0"
+    )[0]
+    up = KQuantLinear(lr, K, bias=False, codec="q8_0")
+    up.weight = kq.quantize(
+        mx.array((rng.standard_normal((K, lr)) * 0.05).astype(np.float32)), "q8_0"
+    )[0]
+    mod.down, mod.up = down, up
+    mod.inject.weight = mx.array(
+        (rng.standard_normal((hc, K)) * 0.05).astype(np.float32)
+    )
+    mod.eval()
+
+    h = mx.array((rng.standard_normal((B, T, hc, D)) * 0.5).astype(np.float32)).astype(dtype)
+    out = mx.array((rng.standard_normal((B, T, D)) * 0.5).astype(np.float32)).astype(dtype)
+    prev_inj = mx.array(rng.uniform(0.1, 1.9, size=(B, T, hc)).astype(np.float32))
+    mx.eval(h, out, prev_inj, mod.parameters())
+
+    # SIG_INJ parity on both fused norm+inject kernels.
+    ni_raw = qm._hc_norm_inject_kern(
+        h, mod.norm.weight, mod.norm.eps, mod.inject.weight, sig_inj=False
+    )
+    ni_sig = qm._hc_norm_inject_kern(
+        h, mod.norm.weight, mod.norm.eps, mod.inject.weight, sig_inj=True
+    )
+    assert ni_raw is not None and ni_sig is not None
+    mx.eval(ni_raw[0], ni_raw[1], ni_sig[0], ni_sig[1])
+    assert mx.array_equal(ni_raw[0], ni_sig[0]).item()
+    assert _rel(ni_sig[1], 2.0 * mx.sigmoid(ni_raw[1] * 0.25)) < 1e-5
+
+    cni_raw = qm._hc_combine_norm_inject_kern(
+        h, out, prev_inj, mod.norm.weight, mod.norm.eps, mod.inject.weight, sig_inj=False
+    )
+    cni_sig = qm._hc_combine_norm_inject_kern(
+        h, out, prev_inj, mod.norm.weight, mod.norm.eps, mod.inject.weight, sig_inj=True
+    )
+    assert cni_raw is not None and cni_sig is not None
+    mx.eval(cni_raw[0], cni_raw[1], cni_raw[2], cni_sig[0], cni_sig[1], cni_sig[2])
+    assert mx.array_equal(cni_raw[0], cni_sig[0]).item()
+    assert mx.array_equal(cni_raw[1], cni_sig[1]).item()
+    assert _rel(cni_sig[2], 2.0 * mx.sigmoid(cni_raw[2] * 0.25)) < 1e-5
+
+    # End-to-end HyperConnection.__call__ and fold_prefill parity (NAX vs non-NAX).
+    monkeypatch.setenv("GMLX_Q4_HC_EPI_NAX", "0")
+    assert not mod._hcepi_nax_ok(dtype)
+    mix_off, inj_off = mod(h)
+    fold_off = mod.fold_prefill(h, out, prev_inj)
+    assert fold_off is not None
+
+    monkeypatch.setenv("GMLX_Q4_HC_EPI_NAX", "1")
+    assert mod._hcepi_nax_ok(dtype)
+    mix_on, inj_on = mod(h)
+    fold_on = mod.fold_prefill(h, out, prev_inj)
+    assert fold_on is not None
+    mx.eval(mix_off, inj_off, *fold_off, mix_on, inj_on, *fold_on)
+
+    tol = 2.5e-2 if dtype == mx.bfloat16 else 5e-3
+    assert _rel(mix_on, mix_off) < tol
+    assert _rel(inj_on, inj_off) < 1e-2
+    assert mx.array_equal(fold_on[0], fold_off[0]).item()
+    assert _rel(fold_on[1], fold_off[1]) < tol
+    assert _rel(fold_on[2], fold_off[2]) < 1e-2
+
+    # Guard checks: float32 streams, non-64-aligned D or LR, and non-q8_0 up.
+    assert not mod._hcepi_nax_ok(mx.float32)
+    mod_plain = qm.HyperConnection(hidden=D, lowrank=lr, hc=hc, eps=1e-6)
+    assert not mod_plain._hcepi_nax_ok(dtype)
+
+
+@pytest.mark.parametrize("ratio", [4, 8])
+@pytest.mark.parametrize("offset_s,Ls,key_len", [(64, 33, 97), (256, 70, 326), (0, 29, 29)])
+def test_qsa_sparse_bool_mask_exact_vs_token_mask(ratio, offset_s, Ls, key_len):
+    """_qsa_sparse_bool_mask matches _qsa_token_mask bit-for-bit on GPU and CPU,
+    including non-contiguous B=2 slices."""
+    rng = np.random.default_rng(600 + offset_s + Ls + ratio)
+    nb = key_len // ratio
+    topk = max(1, min(8, nb))
+    if offset_s == 0:
+        # Ensure all queries are sparse (complete > topk_check=0 in sparse helper).
+        offset_s = topk * ratio + ratio
+        key_len = offset_s + Ls
+        nb = key_len // ratio
+    B = 2
+    sel_np = np.zeros((B, Ls + 4, topk), dtype=np.int32)
+    for b in range(B):
+        for r in range(Ls):
+            comp = (offset_s + r + 1) // ratio
+            hi = max(1, min(comp, nb))
+            sel_np[b, r + 2] = rng.integers(0, hi, size=(topk,), dtype=np.int32)
+    # Non-contiguous slice along axis=1 exercises ensure_row_contiguous=True.
+    sel = mx.array(sel_np)[:, 2 : 2 + Ls, :]
+    mx.eval(sel)
+
+    got = qm._qsa_sparse_bool_mask(sel, offset_s, key_len, ratio)
+    complete = qm._complete_blocks(offset_s, Ls, ratio)
+    ref = qm._qsa_token_mask(sel, complete, offset_s, Ls, key_len, ratio, 0)
+    mx.eval(got, ref)
+    assert got.shape == (B, 1, Ls, key_len) and got.dtype == mx.bool_
+    assert mx.array_equal(got, ref).item()
+
+
+@pytest.mark.skipif(not GPU_AVAILABLE, reason="Metal kernels run on GPU only.")
+def test_qsa_attention_bool_mask_prefill_parity_and_guards(monkeypatch):
+    """QSA Attention bool-mask sparse prefill matches sdpa_paged_rows / dense
+    reference across both _split_regime_prefill and all_sparse chunked prefill."""
+    args = qm.ModelArgs(
+        hidden_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        partial_rotary_factor=0.5,
+        indexer_n_heads=4,
+        indexer_head_dim=128,
+        indexer_budget=64,
+        compress_ratios=[4],
+        rms_norm_eps=1e-6,
+    )
+    attn = qm.Attention(args, layer_idx=0)
+    attn.eval()
+    rng = np.random.default_rng(701)
+
+    # 1. Mixed causal/sparse window (_split_regime_prefill): ratio=4, topk=16
+    # -> causal prefix c = 4*(16+1)-1 = 67, sparse tail = 265 (>= 256).
+    L1 = 332
+    x1 = mx.array((rng.standard_normal((1, L1, 128)) * 0.25).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    # 2. All-sparse chunked prefill continuation (_attend all_sparse, L2=260).
+    L2 = 260
+    x2 = mx.array((rng.standard_normal((1, L2, 128)) * 0.25).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    mx.eval(x1, x2, attn.parameters())
+
+    def _run(max_k: str):
+        monkeypatch.setenv("GMLX_Q4_QSA_BOOL_MASK_MAX_K", max_k)
+        c = qm.QSAKVCache(ratio=4)
+        y1 = attn(x1, mask="causal", cache=c)
+        y2 = attn(x2, mask="causal", cache=c)
+        mx.eval(y1, y2)
+        return y1, y2
+
+    y1_off, y2_off = _run("0")
+    y1_on, y2_on = _run("6144")
+    assert _rel(y1_on, y1_off) < 2e-2
+    assert _rel(y2_on, y2_off) < 2e-2
+
+    # Guard checks on _bool_mask_sparse_ok.
+    q_d = mx.zeros((1, 4, 256, 64), dtype=mx.bfloat16)
+    k_d = mx.zeros((1, 2, 256, 64), dtype=mx.bfloat16)
+    v_d = mx.zeros((1, 2, 256, 64), dtype=mx.bfloat16)
+    monkeypatch.setenv("GMLX_Q4_QSA_BOOL_MASK_MAX_K", "0")
+    assert not attn._bool_mask_sparse_ok(q_d, k_d, v_d, 256, 256)
+    monkeypatch.setenv("GMLX_Q4_QSA_BOOL_MASK_MAX_K", "6144")
+    assert not attn._bool_mask_sparse_ok(q_d, k_d, v_d, 255, 256)  # n_sparse < 256
+    assert not attn._bool_mask_sparse_ok(q_d, k_d, v_d, 256, 6145)  # key_len > max_k
+    assert not attn._bool_mask_sparse_ok(q_d, k_d, v_d, 256, 257)  # > 4*topk*r=256
+    assert not attn._bool_mask_sparse_ok(q_d.astype(mx.float32), k_d, v_d, 256, 256)
+
+
+@pytest.mark.skipif(not GPU_AVAILABLE, reason="Metal kernels run on GPU only.")
+@pytest.mark.parametrize("B", [1, 4])
+@pytest.mark.parametrize("state_dt", [mx.bfloat16, mx.float32], ids=["bf16_cs", "f32_cs"])
+def test_gdn_qkvz_packed_decode_parity(B, state_dt):
+    """GDN split decode with QKVZ_PACKED matches separate qkv/z at B=1, B>1,
+    and when conv_state.dtype != qkv.dtype."""
+    from gmlx.cache.kv_cache import ArraysCache
+    from gmlx.upstream import gdn_patches as gp
+
+    if gp._gdn_split_decode_kernels is None:
+        pytest.skip("split GDN decode kernels unavailable")
+
+    args = qm.ModelArgs(
+        hidden_size=128,
+        num_hidden_layers=1,
+        layer_types=["linear_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_conv_kernel_dim=4,
+        rms_norm_eps=1e-6,
+    )
+    gdn = qm.GatedDeltaNet(args)
+    gdn.eval()
+    # Wire _qkvz_rows from concatenated in_proj_qkv + in_proj_z weights.
+    w_qkv = gdn.in_proj_qkv.weight.astype(mx.bfloat16)
+    w_z = gdn.in_proj_z.weight.astype(mx.bfloat16)
+    gdn.in_proj_qkv.weight = w_qkv
+    gdn.in_proj_z.weight = w_z
+    gdn.conv1d.weight = gdn.conv1d.weight.astype(mx.bfloat16)
+    gdn.norm.weight = gdn.norm.weight.astype(mx.bfloat16)
+    gdn.out_proj.weight = gdn.out_proj.weight.astype(mx.bfloat16)
+    fused = nn.Linear(128, w_qkv.shape[0] + w_z.shape[0], bias=False)
+    fused.weight = mx.concatenate([w_qkv, w_z], axis=0)
+
+    rng = np.random.default_rng(800 + B + (1 if state_dt == mx.float32 else 0))
+    x = mx.array((rng.standard_normal((B, 1, 128)) * 0.25).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    c0 = mx.array(
+        (rng.standard_normal((B, 3, gdn.conv_dim)) * 0.2).astype(np.float32)
+    ).astype(state_dt)
+    s0 = mx.array(
+        (rng.standard_normal((B, 4, 32, 32)) * 0.1).astype(np.float32)
+    )
+    mx.eval(x, c0, s0, gdn.parameters(), fused.parameters())
+
+    # Reference without _qkvz_rows (separate projections, QKVZ_PACKED=0).
+    cache_ref = ArraysCache(size=2)
+    cache_ref[0] = mx.array(c0)
+    cache_ref[1] = mx.array(s0)
+    y_ref = gp._gdn_fused_decode_body(gdn, x, cache_ref)
+    mx.eval(y_ref, cache_ref[0], cache_ref[1])
+
+    # Packed _qkvz_rows path (QKVZ_PACKED=1).
+    gdn.__dict__["_qkvz_rows"] = (
+        fused, gdn.conv_dim, gdn.in_proj_qkv, gdn.in_proj_z, w_qkv, w_z
+    )
+    cache_got = ArraysCache(size=2)
+    cache_got[0] = mx.array(c0)
+    cache_got[1] = mx.array(s0)
+    y_got = gp._gdn_fused_decode_body(gdn, x, cache_got)
+    mx.eval(y_got, cache_got[0], cache_got[1])
+
+    assert _rel(y_got, y_ref) < 2e-2
+    assert _rel(cache_got[0], cache_ref[0]) < 2e-2
+    assert _rel(cache_got[1], cache_ref[1]) < 2e-2
+
+
+@pytest.mark.skipif(not GPU_AVAILABLE, reason="Metal kernels run on GPU only.")
+def test_hc_fold_kq_half_streams_and_fused_qsa_verify():
+    """HyperConnection.fold_kq runs on half-float streams, rejects mismatched
+    (half h, f32 out), and _fused_qsa_verify with pend=True matches DecoderLayer."""
+    import mlx_kquant as kq
+    from mlx_kquant.nn import KQuantLinear
+
+    if not qm._kq_hc_mix_can_combine_half():
+        pytest.skip("requires mlx-kquant with half-float combine hc_lowrank_mix")
+
+    B, T, hc, D, lr = 5, 2, 4, 256, 64
+    K = hc * D
+    rng = np.random.default_rng(901)
+    mod = qm.HyperConnection(hidden=D, lowrank=lr, hc=hc, eps=1e-6)
+    mod.norm.weight = mx.array(
+        (rng.standard_normal((K,)) * 0.2 + 1.0).astype(np.float32)
+    ).astype(mx.bfloat16)
+    down = KQuantLinear(K, lr, bias=False, codec="q8_0")
+    down.weight = kq.quantize(
+        mx.array((rng.standard_normal((lr, K)) * 0.05).astype(np.float32)), "q8_0"
+    )[0]
+    up = KQuantLinear(lr, K, bias=False, codec="q8_0")
+    up.weight = kq.quantize(
+        mx.array((rng.standard_normal((K, lr)) * 0.05).astype(np.float32)), "q8_0"
+    )[0]
+    mod.down, mod.up = down, up
+    mod.inject.weight = mx.array(
+        (rng.standard_normal((hc, K)) * 0.05).astype(np.float32)
+    )
+    mod.eval()
+
+    h = mx.array((rng.standard_normal((B, T, hc, D)) * 0.4).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    out = mx.array((rng.standard_normal((B, T, D)) * 0.4).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    prev_inj = mx.array(rng.uniform(0.1, 1.9, size=(B, T, hc)).astype(np.float32))
+    mx.eval(h, out, prev_inj, mod.parameters())
+
+    # Half-float streams decline fold_kq for rows <= 8 (matching _hc_combine_ops)
+    # and for mismatched (half h, float32 out).
+    assert mod.fold_kq(h[:2], out[:2], prev_inj[:2]) is None
+    assert mod.fold_kq(h, out.astype(mx.float32), prev_inj) is None
+
+    # Half-float streams fold_kq for 9 <= rows <= 16 matches _hc_combine_kern + mod.
+    got = mod.fold_kq(h, out, prev_inj)
+    assert got is not None
+    hn_g, mix_g, inj_g = got
+    hn_r = qm._hc_combine(h, out, prev_inj, kern=True)
+    mix_r, inj_r = mod(hn_r)
+    mx.eval(hn_g, mix_g, inj_g, hn_r, mix_r, inj_r)
+    assert hn_g.dtype == mx.bfloat16 and mix_g.dtype == mx.bfloat16
+    assert _rel(hn_g, hn_r) < 1e-2
+    assert _rel(mix_g, mix_r) < 2e-2
+    assert _rel(inj_g, inj_r) < 1e-2
+
+    # _fused_qsa_verify with pending combine (pend is not None) matches DecoderLayer.
+    args = qm.ModelArgs(
+        hidden_size=D,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        rms_norm_eps=1e-6,
+        vocab_size=64,
+        layer_types=["full_attention"],
+        hc_count=hc,
+        hc_lowrank=lr,
+        num_experts=0,
+        compress_ratios=[4],
+        indexer_n_heads=2,
+        indexer_head_dim=64,
+        indexer_budget=16,
+    )
+    layer = qm.DecoderLayer(args, layer_idx=0)
+    layer.hc_attn = mod
+    layer.eval()
+    mx.eval(layer.parameters())
+
+    c_ref = qm.QSAKVCache(4)
+    c_got = qm.QSAKVCache(4)
+    h1 = h[:1].astype(mx.float32)
+    out1 = out[:1]
+    inj1 = prev_inj[:1]
+    # 1st call warms table[key]=False, 2nd records, 3rd replays.
+    for step_i in range(3):
+        hn_in = qm._hc_combine(h1, out1, inj1)
+        y_ref = layer(hn_in, None, mask="causal", cache=c_ref)
+        y_got = qm._fused_qsa_verify(
+            layer, qm._Pending(h1, out1, inj1), c_got, "causal", None,
+            pend=True, kq_fold=True,
+        )
+        if step_i == 0:
+            assert y_got is None
+            y_got = layer(hn_in, None, mask="causal", cache=c_got)
+        else:
+            assert isinstance(y_got, qm._Pending)
+            y_got = y_got.resolve()
+        mx.eval(y_ref, y_got)
+        assert _rel(y_got, y_ref) < 3e-2, f"step={step_i}"

@@ -70,7 +70,14 @@ def _read_mode() -> int:
     return int(env_bool("GMLX_SPEC_VERIFY_BOUND", True))
 
 
+def _read_decode_mode() -> int:
+    """GMLX_Q4_DECODE_BOUND (on by default when GMLX_Q4_DECODE_FUSED runs
+    with a kq build that exposes bound_call)."""
+    return int(env_bool("GMLX_Q4_DECODE_BOUND", True))
+
+
 _MODE = _read_mode()
+_DECODE_MODE = _read_decode_mode()
 _STATS = env_bool("GMLX_SPEC_VERIFY_BOUND_STATS", False)
 # Host seconds by piece in the stats (a harness sets it): the encodes, the
 # mlx submissions, the commits, the prepare pass.
@@ -127,6 +134,11 @@ def mode() -> int:
     return _MODE
 
 
+def decode_on() -> bool:
+    """Bound decode can run: the lever on and a kq with bound sessions."""
+    return _DECODE_MODE > 0 and bool(_kq())
+
+
 def on() -> bool:
     """The bound verify can run: the lever on and a kq with bound
     sessions."""
@@ -137,10 +149,10 @@ _bound_kw: list = [None]
 
 
 def record_kw() -> dict:
-    """Keywords for kq.fuse_graph of a verify record while the lever is
-    on: a record a session replays (kq lists more primitive types for it).
+    """Keywords for kq.fuse_graph of a verify or decode record while the lever
+    is on: a record a session replays (kq lists more primitive types for it).
     Empty with the lever off or a kq without them."""
-    if _MODE <= 0:
+    if _MODE <= 0 and _DECODE_MODE <= 0:
         return {}
     if _bound_kw[0] is None:
         try:
@@ -182,9 +194,9 @@ class Session:
     """One verify forward. ``call`` stands in for ``kq.fused_call``."""
 
     __slots__ = ("kq", "sid", "live", "open", "pending", "li", "bound",
-                 "lazy", "sent")
+                 "lazy", "sent", "pipelined")
 
-    def __init__(self, kq, sid: int):
+    def __init__(self, kq, sid: int, *, pipelined: bool = False):
         self.kq, self.sid = kq, sid
         self.live = True        # records still go to our buffers
         self.open = False       # our buffer holds calls not yet committed
@@ -193,11 +205,12 @@ class Session:
         self.bound = 0
         self.lazy = 0
         self.sent = False       # a buffer of ours was committed
+        self.pipelined = pipelined
 
     def layer(self, li: int) -> None:
         """The forward reached layer ``li``."""
         self.li = li
-        if self.open and li in _MARKS:
+        if not self.pipelined and self.open and li in _MARKS:
             self.flush()
 
     def flush(self) -> None:
@@ -285,6 +298,82 @@ class Session:
         self.bound += 1
         return r
 
+    def call_chain(
+        self,
+        handles: list,
+        init_carry: list,
+        step_extras: list,
+        out_carry_counts: list,
+        commit_before: list,
+    ):
+        """Encode a consecutive chain of direct records in one GIL-released C++
+        call (``kq.bound_call_chain``). On a lazy input (``rc == 3``), submits
+        the lazy step inputs through mlx once and resumes the remaining suffix.
+        Returns ``(completed, rc, carry, extras)``."""
+        if not self.live or not handles:
+            return 0, 1, init_carry, []
+        kq = self.kq
+        chain_fn = getattr(kq, "bound_call_chain", None)
+        if chain_fn is None:
+            return 0, 1, init_carry, []
+        n = len(handles)
+        pos = 0
+        carry = init_carry
+        all_extras: list = []
+        last_retry_pos = -1
+        while pos < n:
+            sub_h = handles[pos:]
+            sub_e = step_extras[pos:]
+            sub_c = out_carry_counts[pos:]
+            sub_m = [
+                bool(commit_before[pos + j]) if pos + j < len(commit_before) else False
+                for j in range(len(sub_h))
+            ]
+            # First step only commits if our buffer is already open.
+            if sub_m and sub_m[0] and not self.open:
+                sub_m[0] = False
+            try:
+                done, rc, carry, extras = chain_fn(
+                    self.sid, sub_h, carry, sub_e, sub_c, sub_m
+                )
+            except RuntimeError:
+                if self.live:
+                    self._failed()
+                raise
+            # bound_call_chain executes commit_before[i] before calling step i,
+            # so a failure at i == done already committed when sub_m[done] is True.
+            committed_at_stop = (
+                rc != 0 and done < len(sub_m) and sub_m[done]
+                and (done > 0 or self.open)
+            )
+            n_commits = (
+                sum(1 for j in range(done) if sub_m[j]) + int(committed_at_stop)
+            )
+            if n_commits:
+                self.sent = True
+                stats["commits"] += n_commits
+            if done > 0:
+                self.open = not committed_at_stop
+                self.bound += done
+                all_extras.extend(extras)
+                pos += done
+            elif committed_at_stop:
+                self.open = False
+            if rc == 0:
+                return pos, 0, carry, all_extras
+            if rc == 3 and last_retry_pos != pos:
+                last_retry_pos = pos
+                # Submit lazy inputs of step `pos` and retry from `pos`.
+                try:
+                    self.submit(list(carry) + list(step_extras[pos]))
+                except RuntimeError:
+                    if self.live:
+                        self._failed()
+                    raise
+                continue
+            return pos, rc, carry, all_extras
+        return pos, 0, carry, all_extras
+
     def copy(self, arrays: list):
         """Copies of ``arrays`` on our buffer (kq ``bound_copy``), or None
         where kq cannot (a lazy array): the caller copies through mlx."""
@@ -317,6 +406,33 @@ def current():
     return getattr(_local, "session", None)
 
 
+def begin_decode(B: int):
+    """A bound session for a 1-token decode forward (1 <= B <= 16), or None."""
+    if (
+        _DECODE_MODE <= 0
+        or not 1 <= B <= 16
+        or mx.default_device() != mx.gpu
+    ):
+        return None
+    kq = _kq()
+    if not kq or current() is not None:
+        return None
+    # Wait only if a non-pipelined verify left unchecked buffers; for pipelined
+    # decode, poll completed buffers without stalling in-flight work.
+    if getattr(_local, "unchecked", None) is not None:
+        check()
+    else:
+        poll()
+    held = getattr(_local, "sid", None)
+    if held is None or held.kq is not kq:
+        held = _local.sid = _Held(kq, kq.bound_session())
+    s = Session(kq, held.sid, pipelined=True)
+    _local.session = s
+    if _TRACE_PATH:
+        _trace("begin_decode", -1)
+    return s
+
+
 def begin(B: int):
     """A session for a verify forward, or None: the lever is off, the
     caller did not ask, the batch is not 1."""
@@ -331,9 +447,9 @@ def begin(B: int):
     held = getattr(_local, "sid", None)
     if held is None or held.kq is not kq:
         held = _local.sid = _Held(kq, kq.bound_session())
-        # Step counts the records read as they are (gdn_patches), on this
-        # thread while it holds a session.
-        _gdn.host_steps(True)
+    # Step counts the records read as they are (gdn_patches), on this
+    # thread while it holds a session.
+    _gdn.host_steps(True)
     s = Session(kq, held.sid)
     _local.session = s
     if _TRACE_PATH:
@@ -350,7 +466,30 @@ def end(s: Session) -> None:
         _local.session = None
         held = getattr(_local, "sid", None)
         if s.sent and held is not None and held.sid == s.sid:
-            _local.unchecked = held
+            if s.pipelined:
+                _local.unchecked_decode = held
+            else:
+                _local.unchecked = held
+
+
+def poll() -> None:
+    """Non-blocking reap and error check for pipelined decode buffers. Does not
+    wait for in-flight command buffers from the next overlapping step."""
+    if current() is not None:
+        return
+    held = getattr(_local, "unchecked_decode", None)
+    if held is None or not held.kq:
+        return
+    try:
+        held.kq.bound_commit(held.sid)
+    except RuntimeError:
+        _drop()
+        raise
+    info_fn = getattr(held.kq, "bound_session_info", None)
+    if info_fn is not None:
+        info = info_fn(held.sid)
+        if info.get("open_calls", 0) == 0 and info.get("in_flight", 1) == 0:
+            _local.unchecked_decode = None
 
 
 def check() -> None:
@@ -360,8 +499,11 @@ def check() -> None:
     failed, worded as mlx words its own. The session is then closed."""
     held = getattr(_local, "unchecked", None)
     if held is None:
+        held = getattr(_local, "unchecked_decode", None)
+    if held is None:
         return
     _local.unchecked = None
+    _local.unchecked_decode = None
     if not held.kq:
         return
     try:
@@ -377,6 +519,7 @@ def _drop() -> None:
     held = getattr(_local, "sid", None)
     _local.sid = None
     _local.unchecked = None
+    _local.unchecked_decode = None
     _gdn.host_steps(False)
     if held is not None:
         held.close()
@@ -432,7 +575,7 @@ def _report() -> None:
     print("[q4] verify bound:", stats, file=sys.stderr, flush=True)
 
 
-if _STATS and _MODE > 0:
+if _STATS and (_MODE > 0 or _DECODE_MODE > 0):
     atexit.register(_report)
-if _TRACE_PATH and _MODE > 0:
+if _TRACE_PATH and (_MODE > 0 or _DECODE_MODE > 0):
     atexit.register(_trace_flush)

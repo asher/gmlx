@@ -76,6 +76,10 @@ def eval_cache(cache) -> None:
         if getattr(c, "holds_row_caches", False):
             stack.extend(c.rows)
             continue
+        pool_fn = getattr(c, "pool_eval_arrays", None)
+        if pool_fn is not None:
+            arrays.extend(pool_fn())
+            continue
         for v in (getattr(c, "__dict__", None) or {}).values():
             if isinstance(v, mx.array):
                 arrays.append(v)

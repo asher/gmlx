@@ -106,6 +106,32 @@ rules:
   mixed build.
 - Use a mixed low-bit build only when memory requires it.
 
+On M5 and later GPUs, you can also convert a float or K-quant GGUF into a
+planar INT8 GGUF (`GGML_TYPE_I8` weights with separate `.qscale` tensors)
+with `mlx-kquant`:
+
+```sh
+python -m mlx_kquant.convert_int8 model-Q8_0.gguf model-Planar-I8.gguf
+```
+
+Pass the first shard path when converting a split GGUF, and pass
+`--group-size 128` for grouped scales instead of the default per-channel
+scales (`--group-size 0`). The file loads zero-copy in gmlx and feeds
+native INT8 neural-accelerator kernels during prefill, at a slightly smaller
+footprint than `Q8_0`. The trade-off depends on the workload:
+
+- For prompt-heavy work at 8-bit precision, planar INT8 prefills faster than
+  both `Q8_0` and 4-bit K-quants. On Qwen4-35B-A3B served on an M5 Ultra at
+  2K to 3.8K cold prompts, planar INT8 (`--group-size 0`, 54.0 GiB) reached
+  12.0K to 13.2K tok/s prefill compared to 9.8K to 10.7K tok/s on `Q8_0`
+  (55.9 GiB) and 9.9K to 10.9K tok/s on `UD-Q4_K_S` (31.8 GiB).
+- For decode, `Q8_0` stays 1 to 5% faster than planar INT8 across 1 to 16
+  streams (178 to 877 tok/s versus 177 to 838 tok/s), and a 4-bit build
+  such as `UD-Q4_K_S` leads `Q8_0` by 17 to 21% at 4 to 16 streams (up to
+  1,049 tok/s at 16 streams) because it reads fewer weight bytes per step.
+- Planar INT8 GGUFs are specific to gmlx and mlx-kquant and are not readable
+  by stock llama.cpp.
+
 ## Sparse attention at depth
 
 At a deep context, decode attention reads the whole KV cache for each

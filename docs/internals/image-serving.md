@@ -1,8 +1,9 @@
-# Image serving
+# Image and video serving
 
-This page describes how `gmlx serve` runs image jobs beside chat replies
-and plans their memory. The user side is in
-[Image generation](../images.md) and the [Image API](../image-api.md).
+This page explains how `gmlx serve` runs image and video jobs alongside
+chat replies and plans their memory. For usage, see
+[Image generation](../images.md), [Video generation](../video.md),
+[Image API](../image-api.md) and [Video API](../video-api.md).
 
 ## Image jobs beside chat
 
@@ -57,23 +58,21 @@ samples the clip and decodes it into the MP4. A guide video is read
 through ffmpeg a few seconds at a time when its whole encode does not
 fit, each part priced before it is read.
 
-Chat replies keep streaming while a clip runs. The sampler pauses for
-chat after each attention and each MLP chunk of a step, and the decode
-after each piece it decodes, about 250 times in a step of a 768x768
-clip. Each pause waits through chat steps until one ends past the
-share's budget, and through one step at least. At the default share the
-budget sets the wait, and the wait runs on to the end of the chat step
-in flight, about 29 ms a pause against about 24 ms of clip work. At
-[`GMLX_IMAGE_CHAT_SHARE`](../env-vars.md#server) `0` the one step is the
-whole wait, about 9 ms. Beside a chat reply that streams without a
-break, a 768x768 clip's steps take about 2.7 times as long as alone at
-the default share, with the pauses 55% of the denoise, and about 1.6
-times at `0`, with the pauses 29%.
+Chat replies keep streaming while a clip runs. The sampler pauses for chat
+after each attention and MLP chunk of a step, and the decoder pauses after
+each decoded segment (about 250 pauses per step on a 768x768 clip). Each
+pause yields to chat until at least one chat step finishes and the share
+budget is met. At the default share, pauses average about 29 ms against
+about 24 ms of clip work. With
+[`GMLX_IMAGE_CHAT_SHARE`](../env-vars.md#server) set to `0`, each pause
+waits for a single chat step (about 9 ms). Alongside a continuous chat
+stream, a 768x768 clip's steps take roughly 2.7x longer at the default
+share (pauses are 55% of denoising) and 1.6x longer at `0` (29%).
 
-With no chat reply in progress, a pause only checks for a cancel. The
-sampler evaluates on the row budget `gmlx video generate` uses, which is
-at each pause on a clip of 32,768 rows a step or more and every few
-pauses on a smaller clip.
+When no chat reply is active, pauses only check for cancellation. The
+sampler evaluates on the same row budget as `gmlx video generate`: every
+pause on clips of 32,768 rows per step or more, and every few pauses on
+smaller clips.
 
 The request that queues a job plans its clip from the model's file
 headers against the memory the pinned models leave, and books nothing.

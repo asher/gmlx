@@ -1,8 +1,9 @@
 # Benchmarks
 
-Server throughput measurements for gmlx on Apple Silicon, at context depths
-from 512 to 500K tokens. Each model table gives median prefill and decode
-tokens per second, with the lowest and highest sample in parentheses.
+These tables report server throughput for gmlx on Apple Silicon across
+context depths from 512 to 500K tokens. Each model table gives median
+prefill and decode tokens per second, with the lowest and highest sample in
+parentheses.
 
 Speculative decoding is measured where the model has a
 [native head](glossary.md#native-head) or a companion drafter. The

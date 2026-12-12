@@ -246,6 +246,7 @@ def gates_supported(q, v, ba, A_log, dt_bias) -> bool:
 
 _KQ_GDN_UNSET = object()
 _kq_gdn_gates = _KQ_GDN_UNSET
+_kq_gdn_out_gate = _KQ_GDN_UNSET
 
 
 def _chunk_gates_fn():
@@ -253,18 +254,21 @@ def _chunk_gates_fn():
         return None
     if mx.default_device() != mx.gpu:
         return None
-    global _kq_gdn_gates
+    global _kq_gdn_gates, _kq_gdn_out_gate
     if _kq_gdn_gates is _KQ_GDN_UNSET:
         fn = None
+        og = False
         try:
             import mlx_kquant as kq
             if (hasattr(kq, "gdn_chunk_gates")
                     and hasattr(kq, "nax_available")
                     and kq.nax_available()):
                 fn = kq.gdn_chunk_gates
+                og = "norm_weight" in (getattr(fn, "__doc__", None) or "")
         except ImportError:
             pass
         _kq_gdn_gates = fn
+        _kq_gdn_out_gate = og
     return _kq_gdn_gates
 
 
@@ -280,6 +284,24 @@ def scan_staged_gates(q, k, v, ba, A_log, dt_bias, state, tiled=True):
             and (fn := _chunk_gates_fn()) is not None):
         return fn(q, k, v, ba, A_log, dt_bias, state, tiled=tiled)
     return _launch(_kernel(tiled, raw=True), q, k, v, [ba, A_log, dt_bias], state)
+
+
+def scan_staged_gates_out(q, k, v, ba, A_log, dt_bias, state, z, norm_weight,
+                          norm_eps, tiled=True):
+    """Chunked NAX scan with Stage-3 fused rms_norm(y, norm_weight) * sigmoid(z),
+    or None when the fused output epilogue is not available for this shape."""
+    fn = _chunk_gates_fn()
+    if (fn is None or not _kq_gdn_out_gate
+            or q.shape[0] != 1 or q.shape[1] < 128 or q.shape[-1] != 128
+            or v.shape[-1] != 128
+            or q.dtype not in (mx.bfloat16, mx.float16)
+            or k.dtype != q.dtype or v.dtype != q.dtype
+            or ba.dtype != q.dtype or state.dtype != mx.float32
+            or z.shape != v.shape or z.dtype != q.dtype
+            or norm_weight.shape != (128,) or norm_weight.dtype != q.dtype):
+        return None
+    return fn(q, k, v, ba, A_log, dt_bias, state, tiled=tiled,
+              z=z, norm_weight=norm_weight, norm_eps=float(norm_eps))
 
 
 def enabled() -> bool:

@@ -101,7 +101,9 @@ def _defer_max_s() -> float:
 
 
 def _candidate_uids(gen) -> list:
-    n = min(admit_width(gen), len(gen._unprocessed_sequences))
+    cbs = getattr(gen, "completion_batch_size", None)
+    cap = max(0, cbs - batch_rows(gen)) if cbs is not None else len(gen._unprocessed_sequences)
+    n = min(admit_width(gen), cap, len(gen._unprocessed_sequences))
     return [s[0] for s in gen._unprocessed_sequences[:n]]
 
 
@@ -131,7 +133,7 @@ def _should_decline(gen) -> bool:
     if not pending or gen._prompt_batch is not None:
         return False
     num_to_add = gen.completion_batch_size - batch_rows(gen)
-    if num_to_add < gen.prefill_batch_size:
+    if num_to_add <= 0:
         return False
     # Before any pricing: the group is what the stock body takes.
     admit_group(gen)

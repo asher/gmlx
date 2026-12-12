@@ -132,10 +132,10 @@ M5-class GPUs multiply float32 matrices at TF32 precision, which keeps 10
 of the 23 mantissa bits. A test that compares float32 output with a
 float32 reference at a tight tolerance passes on an M3 and fails on an M5.
 Decorate it with `@f32_exact` from `tests/f32_exact.py`. On a GPU with
-TF32 it reruns in a child process with `MLX_ENABLE_TF32=0`; elsewhere it
-runs in place.
+TF32 it reruns in a child process with `MLX_ENABLE_TF32=0`, and elsewhere
+it runs in place.
 
-To find tests whose coverage a neighbour already has:
+To find tests whose coverage a neighbor already has:
 
 ```sh
 python scripts/redundant_tests.py tests/image
@@ -292,47 +292,36 @@ attention and feed-forward modules. An update row, output minus input,
 would inherit the residual stream's bfloat16 rounding and hide the same
 error.
 
-Checks 3 and 7 read one denoise step through three gates, which
-`tests/image/block_gates.py` holds for both. The exact gate proves the
-structure: the model in the oracle's float32 arithmetic, with exact
-float32 products, every K-quant product on its dequantized weight and the
-stock ops, matches the oracle on every row and branch row at `5e-5`, and
-each listed wrong model or wrong adapter table fails it. A kernel route
-left in force fails it too. Check 7 also runs it with
-`GMLX_IMAGE_LORA_PLACEMENT=split`, where a K-quant product runs once per
-output band past its module's call. The product gate proves the result
-of the path a request takes: the block rows, the free-running blocks and
-the velocity are within the manifest's tolerances, each twice the
-oracle's own bfloat16 against float32 gap at that point. A kernel route
-of `gmlx.image.ops.kq_routes` rounds at other points than the oracle's
-bfloat16 run, so on a build with routes the block rows and the
-free-running blocks are read on the stock ops and the velocity on the
-routes. The site gate proves the arithmetic of each op on the path a
-request takes: the output of every op between a block's input and its
-output is within a relative L2 of `2 n u` of the stock op in float32 on
-the same input, where `u = 2^-8` is one bfloat16 rounding and `n` counts
-the roundings to bfloat16 on the path the site ran. On the stock ops that
-is the outputs the ops write in bfloat16. A site on a kernel is held to
-the kernel's own count, 1 for the q and k norm with RoPE, 4 for the
-feed-forward gate product and 3 for a layer with its LoRA delta on the
-low-rank op, and not to the count of the ops it replaces. The stock ops
-of a layer under a delta are three sites, and the addmm of one rounding
-among them sees a strength a tenth off that the one site of the op does
-not; the exact gate and the route's own tests hold the strength.
-A relative L2 over all rows does not see a fault in one row of a few
-thousand, so a site on a kernel is also held to the same gate on every
-row of its output, and the q and k site on every head of every row. MLX
-reads `MLX_ENABLE_TF32` once per process, so the exact and the site
-tests rerun themselves in a child process with `MLX_ENABLE_TF32=0`, the
-exact tests with the image ops on the stock path and the site tests on
-the kernel routes the build has.
-The oracle dequantizes GGUF blocks in float32
-arithmetic, as ggml does. Stock diffusers keeps the block scales in
-float16, which moves K-quant weights by about 8e-4 in relative L2, and
-`probe_load.py` reports that gap for each codec. In the bfloat16 run each
-linear layer multiplies the bfloat16 operands in a float32 GEMM and rounds
-the result once to bfloat16, because torch's CPU bfloat16 GEMM is too slow
-for a DiT. The manifest records both modes.
+Checks 3 and 7 validate one denoise step through three gates defined in
+`tests/image/block_gates.py`:
+
+- Exact gate (structure): runs the model in the oracle's float32 arithmetic
+  with dequantized K-quant weights and stock ops, checking every row and
+  branch row to `5e-5`. Every listed wrong model or adapter table (and any
+  active kernel route) must fail it. Check 7 also tests
+  `GMLX_IMAGE_LORA_PLACEMENT=split`, where K-quant products run per output
+  band.
+- Product gate (end-to-end serving path): checks block rows, free-running
+  blocks and final velocity within twice the oracle's bfloat16-vs-float32
+  gap. Because `gmlx.image.ops.kq_routes` rounds at different points than
+  the oracle's bfloat16 run, builds with routes check block rows on stock
+  ops and final velocity on the routes.
+- Site gate (per-op arithmetic): checks each op inside a block within
+  relative L2 `2 n u` of the float32 stock op (`u = 2^-8` for bfloat16,
+  `n` = bfloat16 roundings on that op: 1 for q/k norm with RoPE, 4 for
+  feed-forward gate product, 3 for a LoRA low-rank op). Fused kernel sites
+  are also checked per row (and per head for q/k) so a single bad row
+  cannot hide in the aggregate L2. (For LoRA strength accuracy across fused
+  sites, the exact gate and route-level tests cover the gap.)
+
+Because MLX reads `MLX_ENABLE_TF32` once per process, the exact and site
+tests rerun in a child process with `MLX_ENABLE_TF32=0` (exact tests on
+stock ops, site tests on active kernel routes). The oracle dequantizes
+GGUF blocks in float32 matching ggml (stock diffusers uses float16 block
+scales, shifting K-quant weights by ~8e-4 relative L2, which
+`probe_load.py` reports). In bfloat16 mode, each linear layer runs float32
+GEMM and rounds once to bfloat16 because PyTorch's CPU bfloat16 GEMM is
+too slow for a DiT. The manifest records both modes.
 
 `check3_z_image.py --self-test` writes a tiny random Z-Image model and its
 fixture. With only `GMLX_IMAGE_FIXTURES` set, `tests/image/test_image_check3.py`
@@ -442,7 +431,7 @@ python -m gmlx comfyui install --comfyui-dir ~/ComfyUI
 
 `python -m gmlx` from the checkout copies this tree's pack, not the one of
 an installed gmlx. `--pack` tests the pack through the link that `install`
-made; without it the suites load the source in `gmlx/comfyui_pack`. The
+made, while omitting it loads the source in `gmlx/comfyui_pack`. The
 `comfyui-pack` job in CI runs the same on the schedule, on a release tag
 and when the pack, its tests or its install change. It runs on the pinned
 ComfyUI commit, the oldest ComfyUI release the pack supports and the

@@ -56,14 +56,27 @@ def coalesce_split_experts(
         members = [by_xid[e] for e in range(n_exp)]
         stacked = mx.stack([arrays[n] for n in members], axis=0)
         codec = kquant_meta.get(members[0])
+        from .planar_int8 import PLANAR_INT8_CODEC
+
+        qs_members = (
+            [arrays[n[: -len(".weight")] + ".qscale"] for n in members]
+            if codec == PLANAR_INT8_CODEC
+            else None
+        )
         for n in members:
             arrays.pop(n, None)
             arrays.pop(n[: -len(".weight")] + ".scales", None)
+            arrays.pop(n[: -len(".weight")] + ".qscale", None)
             kquant_meta.pop(n, None)
         new_name = f"blk.{bid}.ffn_{proj}_exps.weight"
         arrays[new_name] = stacked
-        arrays[new_name[: -len(".weight")] + ".scales"] = mx.zeros(
-            (1,), dtype=mx.uint8)
+        if qs_members is not None:
+            arrays[new_name[: -len(".weight")] + ".qscale"] = mx.stack(
+                qs_members, axis=0
+            )
+        else:
+            arrays[new_name[: -len(".weight")] + ".scales"] = mx.zeros(
+                (1,), dtype=mx.uint8)
         if codec is not None:
             kquant_meta[new_name] = codec
     return arrays, kquant_meta, len(groups)
@@ -123,14 +136,30 @@ def fuse_shexp_gate_up(
                 f"widths differ ({codec_g} {tuple(gate.shape)} vs {codec_u} "
                 f"{tuple(up.shape)}) - cannot fuse losslessly")
         fused = mx.concatenate([gate, up], axis=0)
+        from .planar_int8 import PLANAR_INT8_CODEC
+
+        fused_qs = None
+        if codec_g == PLANAR_INT8_CODEC:
+            qs_g = arrays[gate_n[: -len(".weight")] + ".qscale"]
+            qs_u = arrays[up_n[: -len(".weight")] + ".qscale"]
+            if qs_g.dtype != qs_u.dtype or qs_g.shape[1:] != qs_u.shape[1:]:
+                raise ValueError(
+                    f"fuse_shexp_gate_up: layer {bid} gate/up shexp qscale "
+                    f"shapes or dtypes differ ({qs_g.dtype} {tuple(qs_g.shape)} "
+                    f"vs {qs_u.dtype} {tuple(qs_u.shape)})")
+            fused_qs = mx.concatenate([qs_g, qs_u], axis=0)
         for n in (gate_n, up_n):
             arrays.pop(n, None)
             arrays.pop(n[: -len(".weight")] + ".scales", None)
+            arrays.pop(n[: -len(".weight")] + ".qscale", None)
             kquant_meta.pop(n, None)
         new_name = f"blk.{bid}.ffn_gate_up_shexp.weight"
         arrays[new_name] = fused
-        arrays[new_name[: -len(".weight")] + ".scales"] = mx.zeros(
-            (1,), dtype=mx.uint8)
+        if fused_qs is not None:
+            arrays[new_name[: -len(".weight")] + ".qscale"] = fused_qs
+        else:
+            arrays[new_name[: -len(".weight")] + ".scales"] = mx.zeros(
+                (1,), dtype=mx.uint8)
         if codec_g is not None:
             kquant_meta[new_name] = codec_g
     return arrays, kquant_meta, len(pairs)

@@ -134,6 +134,9 @@ def test_a_plain_kvcache_batches(child):
 @pytest.mark.parametrize("name", SUBJECTS)
 def test_batch_constructor_refuses(child, name):
     got = child[name]["batch"]
+    if name == "QSAKVCache":
+        assert got == {"ok": ["BatchQSAKVCache"]}
+        return
     assert got["raises"] == "ValueError"
     assert name in got["msg"] and "does not yet support batching" in got["msg"]
 

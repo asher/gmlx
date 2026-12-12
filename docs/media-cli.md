@@ -86,128 +86,106 @@ A guidance other than 1 runs the DiT twice in each step, on the prompt and on
 the negative prompt. With no `--negative-prompt` it guides against the
 empty prompt, which is encoded like any other prompt.
 
-`--ref` gives Qwen-Image 2.1 a reference image to edit from. Repeat the
-flag for several, up to 10, and the prompt can name them in that order, as
-the first picture and the second. Each reference is resized to about
-`--ref-size` pixels on a side at its own aspect ratio, with each side a
-multiple of 32, and a reference keeps its alpha channel. The text encoder
-reads the references through its vision tower, which `--encoder-mmproj`
-loads from the encoder's mmproj GGUF, and the VAE encodes them. `--size`
-sets the size of the output, which defaults to the entry's `defaults.size`
-or the variant's, and not to a reference's. The fit check counts the
-references, and a request that does not fit is refused before any model
-loads. Z-Image, Krea 2 and MOSS-Image take no reference images, and
-`--ref` exits 2 on them.
+`--ref` passes reference images to edit from:
 
-`--ref` gives FLUX.3 klein up to 10 reference images too. Its text encoder
-reads the prompt alone, so it needs no `--encoder-mmproj`, and the VAE
-encodes the references for the DiT. A single reference is scaled down to
-at most the area of 2048x2048 pixels and padded out to sides that are
-multiples of 16. Of several, each is scaled down to at most the area of
-1024x1024 and cropped to sides that are multiples of 16. Without `--size`
-the output has the first reference's size as prepared, scaled into 4096
-pixels a side and 2048x2048 pixels at its shape when it is past them, and
-the output of a single reference is cropped back to the scaled image.
-FLUX.3 klein sizes its references by this rule, and `--ref-size` exits 2
-on it.
+- Qwen-Image 2.1 (up to 10 references): Refer to them in order in the
+  prompt. Each reference scales to roughly `--ref-size` pixels per side at
+  its original aspect ratio (rounded to multiples of 32), preserving alpha.
+  The text encoder reads them through `--encoder-mmproj` while the VAE
+  encodes them. Output size comes from `--size`, `defaults.size`, or the
+  variant default rather than the references.
+- FLUX.3 klein (up to 10 references, no `--encoder-mmproj`): Scales a
+  single reference to at most 2048x2048 pixels and pads sides to multiples
+  of 16, or scales multiple references to at most 1024x1024 and crops sides
+  to multiples of 16. Without `--size`, the output uses the prepared first
+  reference clamped to 4096 pixels per side and 2048x2048 total pixels
+  (cropped back for a single reference). `--ref-size` exits 2.
+- MiniMax-H3-Image (up to 16 references, with `--encoder-mmproj`): The
+  first image is the picture to edit, referred to in the prompt as Picture
+  1, Picture 2 and so on. Matching ComfyUI's `MiniMax H3 Image
+  Conditioning` node, each reference produces a VAE copy (short side scaled
+  to 1024 to 2048) and a vision copy (short side 1024), sides rounded to
+  multiples of 32 with alpha dropped. References outside 1:3 to 3:1 exit 2.
+  Without `--size`, the output matches the first reference's VAE copy.
+  `--ref-size` exits 2.
+- FLUX.2 klein (up to 10 references, no `--encoder-mmproj`): Scales a
+  single reference to at most 2024x2024 pixels, or multiple references to
+  at most 1024x1024, then center-crops sides to multiples of 16. References
+  need at least 64 pixels per side and aspect ratio within 8:1. Without
+  `--size`, the output uses the prepared first reference clamped to the
+  size limits without cropping back (for example, 8000x1000 produces
+  4096x496). `--ref-size` exits 2.
 
-`--ref` gives MiniMax-H3-Image up to 16 reference images, the first the
-picture to edit, and the prompt names them as Picture 1, Picture 2 and so
-on. Each reference has two copies, as ComfyUI's MiniMax H3 Image
-Conditioning node makes them: the VAE's, its short side scaled into 1024
-to 2048 pixels, and the vision tower's, its short side scaled to 1024,
-each side a multiple of 32, and an alpha channel is dropped. The text
-encoder reads the vision copies through its vision tower, which
-`--encoder-mmproj` loads (`gmlx pull minimax-h3-image` fetches it), and
-the VAE encodes the VAE copies. A reference outside 1:3 to 3:1 exits 2.
-Without `--size` the output has the first reference's VAE copy's size.
-MiniMax-H3-Image sizes its references by this rule, and `--ref-size`
-exits 2 on it.
+Z-Image, Krea 2 and MOSS-Image do not support reference images and exit 2
+if `--ref` is passed. The memory preflight includes all references and
+rejects requests that do not fit before loading weights.
 
-`--ref` gives FLUX.2 klein up to 10 reference images as well, read as
-FLUX.3 klein reads them, with no `--encoder-mmproj`. A single reference is
-scaled down to at most the area of 2024x2024 pixels, and each of several
-to at most the area of 1024x1024. Each is then cropped to sides that are
-multiples of 16, around the center. A reference needs sides of at least 64
-pixels, and neither side more than 8 times the other. Without `--size` the
-output has the first reference's size as prepared, scaled into the same
-limits, and it is not cropped back, so an 8000x1000 reference, prepared at
-5712x704, gives a 4096x496 output. `--ref-size` exits 2 on FLUX.2 klein
-too.
+`--adapter` applies a LoRA safetensors file live alongside the quantized
+DiT weights without merging. It accepts kohya, diffusers, PEFT and
+OneTrainer key layouts, including MiniMax-H3-Image files using either
+MiniMax names (`blocks.0.attn.qkv_proj`) or diffusers names
+(`transformer_blocks.0.attn.to_q`, bare or under `transformer.`). Rank and
+alpha in a diffusers PEFT header scale pairs the same way diffusers does,
+including rank-stabilized LoRA (gmlx warns because ComfyUI ignores that
+header and applies a different strength).
 
-`--adapter` applies a LoRA safetensors file to the DiT, live beside the
-quantized weights, so the file is read once and nothing is merged. The
-kohya, diffusers, PEFT and OneTrainer key spellings are read. A
-MiniMax-H3-Image file may name MiniMax's modules, such as
-`blocks.0.attn.qkv_proj`, or diffusers' modules, such as
-`transformer_blocks.0.attn.to_q`, bare or under `transformer.`. The rank and
-alpha in a diffusers file's PEFT header scale each pair as the diffusers
-loader scales it, rank-stabilized LoRA included. ComfyUI does not read that
-header, so such a file runs at another strength there, and gmlx warns of
-it. The strength follows the path after a colon and defaults to 1, and it
-may be negative. Repeat the flag to stack adapters, whose deltas add. A
-LoHa, LoKr, DoRA, full-weight or Tucker LoCon file is refused by name from
-its header, before any model loads. So is a file for another model family or one with keys
-that match no module of the DiT, which its GGUF header names. An adapter's
-text encoder pairs are applied to the text encoder at the same strength.
+Append `:STRENGTH` after the path (defaults to 1, may be negative) and
+repeat `--adapter` to stack adapters additively. Text encoder LoRA pairs
+apply at the same strength. Unsupported formats (LoHa, LoKr, DoRA,
+full-weight, Tucker LoCon), adapters for another model family, and files
+whose keys match no DiT module are rejected from the header before any
+model loads.
 
-An adapter can bring the schedule it was trained on, from its entry in the
-config, its sidecar or gmlx's table of known adapters, as
-[Adapter schedules](images.md#adapter-schedules) describes. The command
-then prints a line that names the adapter and what it sets.
-`--sigmas`, `--steps` and `--size` win over it. Adapters that set
-different values exit 2 and name the flag that chooses, as does a sidecar
-that does not read or was written for another file.
+An adapter can also provide its trained schedule from the config entry, its
+sidecar file, or gmlx's built-in table (see
+[Adapter schedules](images.md#adapter-schedules)). Explicit `--sigmas`,
+`--steps` and `--size` flags override the adapter schedule. Conflicting
+adapter schedules or unreadable/mismatched sidecars exit 2.
 
-A PNG holds a text chunk keyed `gmlx` with the prompt, seed, steps, size,
-sampler, scheduler, guidance, adapters, file names and gmlx version, unless
-`--no-metadata` is set, with the `sigmas` and `heads` of a schedule
-other than the model's. Each adapter is recorded with its file name, its
-strength, the `sha256` of the file, and `rows_sha256`, a digest of the
-LoRA pairs gmlx applied and the layers it applied them to. Each reference
-is recorded with its file name, the size it ran at and the `sha256` of the
-file. The size is that of the image written. An image cropped back from the
-canvas of one reference also records `canvas`, the size it was sampled at,
-and `crop`, the left, top, right and bottom of the image in it.
+Unless `--no-metadata` is set, saved PNGs embed a `gmlx` text chunk
+recording the prompt, seed, steps, size, sampler, scheduler, guidance,
+adapters (`sha256` and `rows_sha256`), references (`sha256` and size),
+custom `sigmas`/`heads`, and gmlx version. When an image is cropped back
+from a single-reference canvas, `canvas` and `crop` are recorded too.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `MODEL`, positional | Required | Sample with this DiT GGUF, or with the `image_models` entry of this id, which supplies the encoder, mmproj, VAE and adapters. |
-| `--config FILE` | The first default location | Read the `image_models` entry that `MODEL` names from this config. |
-| `--variant NAME` | From the weights, or the entry's `variant` | Run the DiT as this variant, such as `turbo`, when its weights match no known variant. A Krea 2 file of unknown weights needs `--variant turbo`. |
-| `--encoder GGUF` | Required with a DiT GGUF | Encode the prompt with this text encoder. |
-| `--encoder-mmproj GGUF` | None | Read the `--ref` images with this mmproj GGUF of the text encoder. Qwen-Image 2.1 needs it with `--ref`, and it is not loaded without it. |
-| `--vae PATH` | Required with a DiT GGUF | Decode with this VAE, a GGUF or safetensors file. |
-| `--prompt TEXT` | Required, or `--prompt-file` | Generate from this prompt. |
-| `--prompt-file FILE` | None | Read the prompt from this file. |
-| `--negative-prompt TEXT` | Empty | Guide away from this prompt, or from the empty prompt without it. It is unused when `--guidance` is 1. |
-| `--upsampler GGUF` | The entry's `upsampler` | Rewrite the prompt with this chat model, a GGUF or a `models` id, as [Prompt upsampling](images.md#prompt-upsampling) describes. |
-| `--no-upsample` | Off | Run the prompt as typed, without the upsampler. |
-| `--upsample-prompt FILE` | The entry's `upsample_prompt` | Take the upsampler's system prompt from this file. Qwen-Image 2.1 ships none and needs one; MiniMax-H3-Image reads MiniMax's `prompt/manifest.json`. |
-| `--upsampler-mmproj GGUF` | The `mmproj` of the upsampler's `models` entry | Read the `--ref` images with this vision tower of `--upsampler`. MiniMax-H3-Image's upsampler sees the references, and needs it with `--ref`. |
-| `--size WxH` | The init image's, else the first `--ref`'s, as above, else `defaults.size`, else a LoRA's [schedule](images.md#adapter-schedules), else the variant's | Set the width and height, each a multiple of 32 on Qwen-Image 2.1 and MiniMax-H3-Image and of 16 on the others. Another size exits 2 and names the multiple. |
-| `--steps N` | The variant's | Sample for N steps on the variant's schedule, in place of an adapter's. |
-| `--sigmas LIST` | An adapter's [schedule](images.md#adapter-schedules), else the variant's | Sample on these noise levels, such as `1,12/13,0`, one step between each two. On MiniMax-H3-Image step i reads step head i. |
-| `--save-adapter-schedule` | Off | Write `--sigmas` and `--size` to the sidecar of the one `--adapter` file, `<file>.gmlx.json`, then generate. Exits 2 when the folder is not writable. |
-| `--seed N` | Random, and printed | Seed the first image. |
-| `--guidance CFG` | The variant's | Set classifier-free guidance. 1 turns it off. |
-| `--sampler NAME` | `euler` | Sample with `euler` or `uni_pc_bh2`. |
-| `--init-image PATH` | None | Start from this image, resized to `--size` (img2img). |
-| `--mask PATH` | None | Change only where this mask is white (inpainting). It needs `--init-image`. |
-| `--strength F` | `0.6`, or `1` with `--mask` | Set how far img2img moves from the init image, from 0.01 to 1. |
-| `--ref PATH` | None | Edit from this reference image, on Qwen-Image 2.1, FLUX.2 klein, FLUX.3 klein and MiniMax-H3-Image. Repeat it for each image, in the prompt's order. |
-| `--ref-size N` | `1024` | On Qwen-Image 2.1, resize each reference to about N x N pixels at its own aspect ratio, from 256 to 1024. It needs `--ref`. |
-| `--count N` | `1` | Generate N images. |
-| `--output PATH` | `./gmlx-<time>-<seed>.<ext>` | Write to this file, directory or template with `{seed}` and `{index}`. |
-| `--format png/jpeg/webp` | From `--output`, else `png` | Encode the images in this format. |
-| `--quality N` | `90` | Set the jpeg and webp quality, from 1 to 100. |
-| `--no-metadata` | Off | Leave out the PNG text chunk. |
-| `--background opaque/transparent` | `opaque` | `transparent` writes the alpha channel that Qwen-Image 2.1 decodes, as a png or a webp. It exits 2 with jpeg, and on a model that decodes no alpha channel. |
-| `--save-latent PATH` | None | Also write the final latents and seeds to this `.npz` file. |
-| `--adapter PATH[:STRENGTH]` | None | Apply this LoRA safetensors file at this strength, 1 when left out. Repeat the flag to stack adapters. |
-| `--int8 {off,attention,linears,all}` | The entry's `defaults.int8`, else `off` | Run the DiT's attention, its linears or both in int8 on an M5 or newer, for MiniMax-H3-Image, with any `--adapter`. Lossy; `linears` and `all` hold more memory. |
-| `--encoder-release auto/always/never` | `auto` | Release the text encoder after encoding when the memory plan needs it, always, or never. `never` exits 2 when the plan needs it. |
-| `--json` | Off | Print a JSON record on stdout, and progress on stderr. |
+| `MODEL`, positional | Required | DiT GGUF path, or an `image_models` config id (which supplies encoder, mmproj, VAE and adapters). |
+| `--config FILE` | First default location | Config file to read the `image_models` entry for `MODEL` from. |
+| `--variant NAME` | Auto-detected, or entry `variant` | Override DiT variant (such as `turbo`) when weights match no known variant. Unrecognized Krea 2 weights require `--variant turbo`. |
+| `--encoder GGUF` | Required with a DiT GGUF | Text encoder GGUF for prompt encoding. |
+| `--encoder-mmproj GGUF` | None | Vision tower mmproj GGUF for `--ref` images (required with `--ref` on Qwen-Image 2.1). |
+| `--vae PATH` | Required with a DiT GGUF | VAE file (GGUF or safetensors) for decoding. |
+| `--prompt TEXT` | Required, or `--prompt-file` | Generation prompt. |
+| `--prompt-file FILE` | None | Read the prompt from a text file. |
+| `--negative-prompt TEXT` | Empty | Negative prompt when `--guidance` is above 1 (unused at guidance 1). |
+| `--upsampler GGUF` | Entry `upsampler` | Chat model (GGUF or `models` id) for [prompt upsampling](images.md#prompt-upsampling). |
+| `--no-upsample` | Off | Send the prompt as typed without upsampling. |
+| `--upsample-prompt FILE` | Entry `upsample_prompt` | System prompt file for the upsampler. Qwen-Image 2.1 requires a downloaded file, and MiniMax-H3-Image uses `prompt/manifest.json`. |
+| `--upsampler-mmproj GGUF` | Upsampler entry `mmproj` | Vision tower for `--upsampler` when editing with `--ref` on MiniMax-H3-Image. |
+| `--size WxH` | First set of: init image, first `--ref`, `defaults.size`, LoRA [schedule](images.md#adapter-schedules), or variant default | Width and height, multiples of 32 on Qwen-Image 2.1 and MiniMax-H3-Image and 16 on other families. Invalid sizes exit 2. |
+| `--steps N` | Variant default | Run N steps on the variant schedule, overriding any adapter schedule. |
+| `--sigmas LIST` | Adapter [schedule](images.md#adapter-schedules) or variant default | Explicit noise levels such as `1,12/13,0` (one step between adjacent values). On MiniMax-H3-Image, step i reads step head i. |
+| `--save-adapter-schedule` | Off | Write `--sigmas` and `--size` to `<adapter>.gmlx.json` for a single `--adapter`, then generate. Exits 2 if the folder is not writable. |
+| `--seed N` | Random (printed) | Seed for the first image. |
+| `--guidance CFG` | Variant default | Classifier-free guidance scale (1 disables guidance). |
+| `--sampler NAME` | `euler` | Sampler: `euler` or `uni_pc_bh2`. |
+| `--init-image PATH` | None | Starting image for img2img, resized to `--size`. |
+| `--mask PATH` | None | Inpainting mask (modifies white pixels). Requires `--init-image`. |
+| `--strength F` | `0.6` (`1` with `--mask`) | Denoising strength for img2img, 0.01 to 1. |
+| `--ref PATH` | None | Reference image for Qwen-Image 2.1, FLUX.2 klein, FLUX.3 klein and MiniMax-H3-Image. Repeat in prompt order. |
+| `--ref-size N` | `1024` | Target side length (256 to 1024) for Qwen-Image 2.1 `--ref` images. Requires `--ref`. |
+| `--count N` | `1` | Number of images to generate. |
+| `--output PATH` | `./gmlx-<time>-<seed>.<ext>` | Output file, folder, or template using `{seed}` and `{index}`. |
+| `--format png/jpeg/webp` | Inferred from `--output`, or `png` | Output image format. |
+| `--quality N` | `90` | JPEG/WebP quality, 1 to 100. |
+| `--no-metadata` | Off | Omit the `gmlx` PNG text chunk. |
+| `--background opaque/transparent` | `opaque` | `transparent` writes Qwen-Image 2.1's alpha channel to PNG or WebP. Exits 2 with JPEG or unsupported models. |
+| `--save-latent PATH` | None | Also save final latents and seeds to an `.npz` file. |
+| `--adapter PATH[:STRENGTH]` | None | Apply a LoRA safetensors file (default strength 1). Repeat to stack adapters. |
+| `--int8 {off,attention,linears,all}` | Entry `defaults.int8`, or `off` | Run MiniMax-H3-Image attention, linears, or both in int8 on M5 or newer (works with `--adapter`). Lossy, and `linears`/`all` use more memory. |
+| `--encoder-release auto/always/never` | `auto` | Release the text encoder after encoding when memory planning needs it (`auto`), always, or never (`never` exits 2 if required). |
+| `--json` | Off | Print JSON metadata on stdout and progress on stderr. |
 
 With several images, a `--output` file gains `-<seed>` before its
 extension.
@@ -230,16 +208,16 @@ the other phases.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `MODEL`, positional | Required | Time this DiT GGUF, or the `image_models` entry of this id. |
-| `--config FILE` | The first default location | Read the `image_models` entry that `MODEL` names from this config. |
-| `--variant NAME` | From the weights, or the entry's `variant` | Run the DiT as this variant, such as `turbo`, when its weights match no known variant. A Krea 2 file of unknown weights needs `--variant turbo`. |
-| `--encoder GGUF` | Required with a DiT GGUF | Encode the prompt with this text encoder. |
-| `--vae PATH` | Required with a DiT GGUF | Decode with this VAE. |
-| `--adapter PATH[:STRENGTH]` | None | Time with this LoRA safetensors file applied, as in `generate`. Repeat the flag to stack adapters. |
-| `--int8 {off,attention,linears,all}` | The entry's `defaults.int8`, else `off` | Time the DiT at this int8 setting, as in `generate`. |
-| `--prompt TEXT` | A fixed bench prompt | Generate from this prompt. |
-| `--ref PATH` | None | Time an edit from this reference image, as in `generate`. Repeat the flag for several. FLUX.2 klein and FLUX.3 klein only, without `--via-steps`. |
-| `--sizes LIST` | The entry's `defaults.size`, else the variant's size, or the size the references give an edit | Time each of these comma-separated sizes, such as `1024x1024,2048x2048`. |
+| `MODEL`, positional | Required | DiT GGUF path, or an `image_models` config id. |
+| `--config FILE` | First default location | Config file to read the `image_models` entry for `MODEL` from. |
+| `--variant NAME` | Auto-detected, or entry `variant` | Override DiT variant (such as `turbo`) when weights match no known variant. Unrecognized Krea 2 weights require `--variant turbo`. |
+| `--encoder GGUF` | Required with a DiT GGUF | Text encoder GGUF for prompt encoding. |
+| `--vae PATH` | Required with a DiT GGUF | VAE file for decoding. |
+| `--adapter PATH[:STRENGTH]` | None | Benchmark with this LoRA applied (repeat to stack adapters). |
+| `--int8 {off,attention,linears,all}` | Entry `defaults.int8`, or `off` | Benchmark the DiT at this int8 setting. |
+| `--prompt TEXT` | Fixed bench prompt | Prompt to encode. |
+| `--ref PATH` | None | Benchmark an edit with reference images (repeat for multiple). FLUX.2 klein and FLUX.3 klein only, without `--via-steps`. |
+| `--sizes LIST` | Entry `defaults.size`, variant default, or edit reference size | Comma-separated sizes to benchmark, such as `1024x1024,2048x2048`. |
 | `--steps N` | The variant's | Sample for N steps. |
 | `--guidance CFG` | The variant's | Set classifier-free guidance. |
 | `--sampler NAME` | `euler` | Sample with `euler` or `uni_pc_bh2`. |
@@ -267,26 +245,25 @@ official names, in torch layout and their source dtype, so the file is
 lossless and other GGUF readers can use it. It then reads the GGUF back
 and compares every tensor bit for bit before the file replaces `--out`.
 
-It packs the VAE of each image family: the FLUX.1 autoencoder for
-`z_image`, the Qwen-Image 2.1 autoencoder for `qwen_image21`, whose
-official file is F32 and stays F32, the Qwen-Image autoencoder for
-`krea2`, whose file is BF16, the MOSS-Image autoencoder for `moss_image`,
-whose file is F32, and the FLUX.2 autoencoder for `flux3_klein`,
-`flux2_klein` and `flux2_klein_9b`. BFL's FLUX.2 klein 4B file of that
-autoencoder is BF16 with its config, and the Comfy-Org
-`flux2-vae.safetensors` is F32 and needs no config. It packs from that
-layout or from the original one of BFL's `ae.safetensors`. The family
-follows from the tensor names and shapes. A pack of the FLUX.2
-autoencoder without `--family` is labeled `flux3_klein`, and a pack of it
-serves every klein family whichever one it names. A file that fills none
-of them is refused with what it holds, for example another family's VAE
-under `--family`, or a video VAE of the same layout.
+`pack-vae` supports each image family's VAE:
 
-A Qwen-Image 2.1 file may leave out its `time_conv` tensors, which one
-image never reads. The places where the video layout halves time come
-from the official config, so a `time_conv` tensor anywhere else is
-refused by name. So is a `--source-config` whose `temperal_downsample`,
-`latents_mean` or `latents_std` differs from the official one.
+- FLUX.1 autoencoder for `z_image`
+- Qwen-Image 2.1 autoencoder for `qwen_image21` (F32)
+- Qwen-Image autoencoder for `krea2` (BF16)
+- MOSS-Image autoencoder for `moss_image` (F32)
+- FLUX.2 autoencoder for `flux3_klein`, `flux2_klein` and `flux2_klein_9b`
+  (BFL's BF16 `flux2-klein-4B` file with config, Comfy-Org's F32
+  `flux2-vae.safetensors`, or BFL's `ae.safetensors`)
+
+The family is inferred from tensor names and shapes. A FLUX.2 autoencoder
+packed without `--family` is labeled `flux3_klein` and works across all
+klein families regardless of label. Files that match no supported VAE (or a
+different family than `--family`, such as a video VAE) are rejected.
+
+Qwen-Image 2.1 VAEs may omit unused `time_conv` tensors. Any `time_conv`
+outside the official temporal downsample positions, or a `--source-config`
+whose `temperal_downsample`, `latents_mean` or `latents_std` diverges from
+the official config, is rejected.
 
 A VAE config names its Autoencoder class in `_class_name`, as diffusers
 writes it. A `config.json` beside `SRC` that is not one, such as the
@@ -371,53 +348,51 @@ brew install ffmpeg
 
 Without ffmpeg, pass `--frames-dir` to get PNG frames and `audio.wav`.
 
-A clip has 17 k + 5 frames, so `--seconds` rounds up, as
-[Clip length, size and memory](video.md#clip-length-size-and-memory)
-shows. The step count and the shift come from the entry, else from the
-DiT's variant.
+Clips have `17k + 5` frames, so `--seconds` rounds up (see
+[Clip length, size and memory](video.md#clip-length-size-and-memory)). Step
+count and flow shift come from the config entry, or from the DiT variant.
 
-`--first-frame` and `--last-frame` start or end the clip at an image,
-which the prompt also reads. `--guide` anchors an image, or a video with
-its sound, at a frame, and `--guide-audio` anchors a sound alone. ffmpeg
-reads guide videos and sounds, and the images too when it is installed.
-FRAME is `0` when none is given, a negative frame counts from the end,
-and only an integer after the last `@` is a frame. A guide video keeps
-the frames that [Keyframes and guides](video.md#keyframes-and-guides)
-gives, counted from its start, and they must fit in the clip from FRAME.
-The anchors are encoded after the text encoder is released, one VAE at a
-time.
+`--first-frame` and `--last-frame` anchor the start or end of a clip to an
+image (also read by the prompt). `--guide` anchors an image or a video with
+audio at a frame, and `--guide-audio` anchors audio alone. ffmpeg reads
+guide videos and audio, plus images when installed. `FRAME` defaults to `0`,
+negative frames count from the end, and only an integer after the last `@`
+is parsed as a frame index. Guide videos keep the frame counts described in
+[Keyframes and guides](video.md#keyframes-and-guides) and must fit within
+the clip starting at `FRAME`. Anchors are encoded one VAE at a time after
+the text encoder is released.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `MODEL`, positional | Required | Generate with the `video_models` entry of this id, or this DiT GGUF. |
-| `--config FILE` | The first default location | Read the `video_models` entry that `MODEL` names from this config. |
-| `--variant NAME` | The entry's `variant`, else from the weights | Run the DiT as this variant, such as `fl2va-turbo4` for a merged Turbo file gmlx does not know. |
-| `--int8 {off,attention,linears,all}` | The entry's, else `off` | Run parts of the DiT in int8, as [Faster clips with int8](video.md#faster-clips-with-int8) says. Lossy, on an M5 or newer. |
-| `--prompt TEXT` | Required, or `--prompt-file` | Generate from this prompt. |
-| `--prompt-file FILE` | None | Read the prompt from this file. |
-| `--seconds S` | The entry's, else `5` | Make a clip this long, rounded up to whole frames as above. |
-| `--frames N` | None | Make a clip of exactly N frames, 17 k + 5 from 5 to 362. |
-| `--size WxH` | The entry's, else `1344x768` | Set the width and height, multiples of 32. |
-| `--steps N` | The entry's, else the variant's | Sample for N steps. |
-| `--seed N` | Random, and printed | Seed the noise with an integer under 2^64. |
-| `--shift S` | The entry's, else the variant's | Set the video flow shift. |
-| `--adapter PATH[:STRENGTH]` | The entry's | Apply this LoRA safetensors file after the entry's. Repeat the flag to stack adapters. |
-| `--first-frame IMAGE` | None | Start the clip at this image, stretched to the canvas. |
-| `--last-frame IMAGE` | None | End the clip at this image, cropped about its center to the canvas's aspect. |
-| `--guide PATH[@FRAME]` | None | Anchor this image, or this video with its sound, at FRAME, cropped about its center to the canvas's aspect. Repeat the flag for more. |
-| `--guide-audio AUDIO[@FRAME]` | None | Anchor the sound of this file at FRAME, cut to the clip's sound from there. Repeat the flag for more. |
-| `--guide-no-audio` | Off | Anchor `--guide` videos without their sound. |
-| `--output PATH` | `./gmlx-<time>-<seed>.mp4`, or none with `--frames-dir` alone | Write the MP4 here. An existing file is replaced. |
-| `--frames-dir DIR` | None | Write PNG frames and `audio.wav` here, in place of an earlier clip's, after a run writing there ends. Alone, it needs ffmpeg only for a guide video or sound. |
-| `--preview [TAEH3]` | Off | Decode with TAEH3, the small preview decoder: the entry's file, or this one. |
-| `--save-latent PATH` | None | Also write the final latents to this `.npz` file. |
-| `--encoder GGUF` | The entry's | Encode the prompt with this text encoder. |
-| `--mmproj GGUF` | The entry's `encoder_mmproj` | Read `--first-frame` and `--last-frame` with this vision tower of the text encoder. Required with them when `MODEL` is a DiT GGUF. |
-| `--upsampler GGUF` | The entry's `upsampler` | Rewrite the prompt with this chat model, a GGUF or a `models` id, as [Prompt upsampling](video.md#prompt-upsampling) describes. |
-| `--no-upsample` | Off | Run the prompt as typed, without the upsampler. |
-| `--upsample-prompt FILE` | The entry's `upsample_prompt` | The upsampler reads this prompt guide in place of the entry's. |
-| `--vae PATH` | The entry's | Decode the frames with this video VAE, and encode the keyframes and guides. Required with `--preview` and a keyframe or a guide image or video. |
-| `--audio-vae PATH` | The entry's | Decode the sound with this audio VAE, and encode the guides' sound. |
+| `MODEL`, positional | Required | `video_models` config id, or a DiT GGUF path. |
+| `--config FILE` | First default location | Config file to read the `video_models` entry for `MODEL` from. |
+| `--variant NAME` | Entry `variant`, or auto-detected | Override DiT variant (such as `fl2va-turbo4` for an unrecognized merged Turbo file). |
+| `--int8 {off,attention,linears,all}` | Entry default, or `off` | Run parts of the DiT in int8 on M5 or newer. Lossy. See [Faster clips with int8](video.md#faster-clips-with-int8). |
+| `--prompt TEXT` | Required, or `--prompt-file` | Generation prompt. |
+| `--prompt-file FILE` | None | Read the prompt from a text file. |
+| `--seconds S` | Entry default, or `5` | Target clip duration in seconds, rounded up to whole frames. |
+| `--frames N` | None | Exact frame count (`17k + 5`, from 5 to 362). |
+| `--size WxH` | Entry default, or `1344x768` | Output width and height in multiples of 32. |
+| `--steps N` | Entry or variant default | Denoising steps. |
+| `--seed N` | Random (printed) | Noise seed (integer under 2^64). |
+| `--shift S` | Entry or variant default | Video flow shift. |
+| `--adapter PATH[:STRENGTH]` | Entry adapters | Apply a LoRA safetensors file after the entry's adapters (repeat to stack). |
+| `--first-frame IMAGE` | None | Starting frame image, stretched to the canvas. |
+| `--last-frame IMAGE` | None | Ending frame image, center-cropped to the canvas aspect ratio. |
+| `--guide PATH[@FRAME]` | None | Anchor an image or video (with audio) at `FRAME`, center-cropped to canvas aspect. Repeat for more. |
+| `--guide-audio AUDIO[@FRAME]` | None | Anchor an audio file at `FRAME`, trimmed to clip length. Repeat for more. |
+| `--guide-no-audio` | Off | Ignore audio tracks on `--guide` videos. |
+| `--output PATH` | `./gmlx-<time>-<seed>.mp4` (omitted if only `--frames-dir` is set) | Output MP4 path (replaces existing file). |
+| `--frames-dir DIR` | None | Write PNG frames and `audio.wav` to this folder (replacing any earlier clip). Alone, requires ffmpeg only for guide videos or audio. |
+| `--preview [TAEH3]` | Off | Decode with the TAEH3 preview decoder (using the entry's file or the specified path). |
+| `--save-latent PATH` | None | Also save final latents to an `.npz` file. |
+| `--encoder GGUF` | Entry default | Text encoder GGUF for prompt encoding. |
+| `--mmproj GGUF` | Entry `encoder_mmproj` | Vision tower for `--first-frame` and `--last-frame` (required with keyframes when `MODEL` is a DiT path). |
+| `--upsampler GGUF` | Entry `upsampler` | Chat model (GGUF or `models` id) for [prompt upsampling](video.md#prompt-upsampling). |
+| `--no-upsample` | Off | Send the prompt as typed without upsampling. |
+| `--upsample-prompt FILE` | Entry `upsample_prompt` | Custom prompt guide file for the upsampler. |
+| `--vae PATH` | Entry default | Video VAE for frame decoding and keyframe/guide encoding (required with `--preview` when using image or video anchors). |
+| `--audio-vae PATH` | Entry default | Audio VAE for audio decoding and guide encoding. |
 | `--json` | Off | Print a JSON record of the run on stdout. |
 
 ### video bench
@@ -454,14 +429,14 @@ shapes that ran still get their records, each with an `error` field.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `MODEL`, positional | Required | Bench the `video_models` entry of this id, or this DiT GGUF. |
-| `--config FILE` | The first default location | Read the `video_models` entry that `MODEL` names from this config. |
-| `--variant NAME` | The entry's `variant`, else from the weights | Run the DiT as this variant. |
-| `--int8 {off,attention,linears,all}` | The entry's, else `off` | Run the DiT at this int8 setting, as `generate` does. |
-| `--shapes LIST` | `512x512x22,768x768x124,1344x768x124` | Bench these shapes, each `WxHxF` with F frames. |
-| `--steps N` | `3` | Sample each shape for N steps. |
-| `--seed N` | `0` | Seed every shape. |
-| `--shift S` | The entry's, else the variant's | Set the video flow shift. |
+| `MODEL`, positional | Required | `video_models` config id, or a DiT GGUF path. |
+| `--config FILE` | First default location | Config file to read the `video_models` entry for `MODEL` from. |
+| `--variant NAME` | Entry `variant`, or auto-detected | Override DiT variant. |
+| `--int8 {off,attention,linears,all}` | Entry default, or `off` | Benchmark the DiT at this int8 setting. |
+| `--shapes LIST` | `512x512x22,768x768x124,1344x768x124` | Comma-separated `WxHxF` shapes to benchmark. |
+| `--steps N` | `3` | Denoising steps per shape. |
+| `--seed N` | `0` | Noise seed for each shape. |
+| `--shift S` | Entry or variant default | Video flow shift. |
 | `--adapter PATH[:STRENGTH]` | The entry's | Apply this LoRA after the entry's. Repeat the flag to stack adapters. |
 | `--prompt TEXT` | A fixed bench prompt | Encode this prompt. |
 | `--no-decode` | Off | Skip the sound and frame decodes and the mux, so no VAE loads. |

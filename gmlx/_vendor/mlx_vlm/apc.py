@@ -2925,7 +2925,8 @@ class DiskBlockStore:
                     metadata[f"{prefix}_module"] = module_name
                     metadata[f"{prefix}_qualname"] = qualname
             metadata[f"{prefix}_size"] = str(len(c.cache))
-            for j, state in enumerate(c.cache):
+            # gmlx: read c.state so pooled ArraysCache exports its live slots.
+            for j, state in enumerate(c.state):
                 if state is None:
                     metadata[f"{prefix}_s{j}_none"] = "1"
                 else:

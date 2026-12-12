@@ -185,3 +185,148 @@ def test_a_drafter_with_a_narrower_vocab_shares_the_penalties():
         sampler=greedy, logits_processors=procs())]
     assert spec == plain
     assert len(set(plain)) == len(plain) and max(plain) >= 56
+
+
+def test_batch_step_keeps_output_penalty_async_without_pre_eval_sync(monkeypatch):
+    """OutputPenalty advances lazily on GPU inside GenerationBatch._step so
+    mx.async_eval submits the next step before _emit syncs inputs.tolist()."""
+    order = []
+    orig_async = mx.async_eval
+
+    def spy_async(*args, **kwargs):
+        order.append("async_eval")
+        return orig_async(*args, **kwargs)
+
+    monkeypatch.setattr(mx, "async_eval", spy_async)
+
+    class _RowLM:
+        def __call__(self, x, cache=None):
+            b = x.shape[0]
+            base = mx.arange(V, 0, -1, dtype=mx.float32)[None, None, :]
+            return SimpleNamespace(logits=mx.broadcast_to(base, (b, 1, V)))
+
+    prompts = [[3, 0, 1, 2], [5, 1]]
+    procs = [
+        lm_sampling.make_logits_processors(
+            presence_penalty=100.0, frequency_penalty=10.0)
+        for _ in prompts
+    ]
+    lm = _RowLM()
+    first = lm(mx.zeros((2, 1))).logits[:, -1, :]
+    firsts = []
+    for r, prompt in enumerate(prompts):
+        row = first[r:r + 1]
+        for proc in procs[r]:
+            row = proc(mx.array(prompt), row)
+        firsts.append(int(mx.argmax(row, axis=-1).item()))
+
+    batch = ar.GenerationBatch(
+        lm, uids=[0, 1], inputs=mx.array(firsts), prompt_cache=[],
+        sampler=lambda lp: mx.argmax(lp, axis=-1), stop_criteria=None,
+        max_tokens=[32, 32], token_context=[list(p) for p in prompts],
+        logits_processors=procs)
+    orig_emit = batch._emit
+
+    def spy_emit(*args, **kwargs):
+        order.append("emit")
+        return orig_emit(*args, **kwargs)
+
+    monkeypatch.setattr(batch, "_emit", spy_emit)
+
+    out = [batch._step()[0] for _ in range(10)]
+    assert [t[0] for t in out] == list(range(10))
+    assert [t[1] for t in out] == list(range(10))
+    # Every step submits async_eval before _emit runs inputs.tolist().
+    assert order == ["async_eval", "emit"] * 10
+    # token_context stays synchronized after _emit for future non-lazy rows.
+    assert batch.token_context[0] == prompts[0] + list(range(10))
+    # Rollback via __call__ still works cleanly after lazy steps.
+    ref = lm_sampling.make_presence_penalty(100.0)
+    full_hist = mx.array(batch.token_context[0], dtype=mx.int32)
+    ref(mx.array(prompts[0], dtype=mx.int32), mx.zeros((1, V)))
+    want = ref(full_hist[:len(prompts[0]) + 4], mx.zeros((1, V)))
+    got = procs[0][0](full_hist[:len(prompts[0]) + 4], mx.zeros((1, V)))
+    assert mx.array_equal(got, want).item()
+
+
+def test_output_penalty_resumed_preserves_counts_after_lazy_step_and_rollback():
+    """resumed(committed) -> step_array() -> _roll() rollback must retain
+    committed counts when rebuilding from self._hist is None."""
+    from gmlx.gen.penalties import OutputPenalty
+
+    committed = [7, 11, 7]
+    base_prompt = [1, 2, 3]
+    replay_ctx = base_prompt + committed
+    pen = OutputPenalty(2.0, frequency=True).resumed(committed)
+    zeros = mx.zeros((1, V), dtype=mx.float32)
+
+    # First call sets _base = len(replay_ctx) and scores token after replay.
+    y0 = pen(mx.array(replay_ctx, dtype=mx.int32), zeros)
+    assert float(y0[0, 7].item()) == -4.0
+    assert float(y0[0, 11].item()) == -2.0
+
+    # Advance lazily with step_array (clears _hist to None).
+    y1, c1 = pen.step_array(mx.array([15], dtype=mx.int32), zeros)
+    y2, c2 = pen.step_array(mx.array([19], dtype=mx.int32), zeros)
+    mx.eval(y1, c1, y2, c2)
+    assert float(y2[0, 7].item()) == -4.0
+    assert float(y2[0, 15].item()) == -2.0
+    assert float(y2[0, 19].item()) == -2.0
+
+    # Rollback to replay_ctx + [15] (drops 19, must keep committed [7, 11, 7]).
+    rolled = pen(mx.array(replay_ctx + [15], dtype=mx.int32), zeros)
+    mx.eval(rolled)
+    assert float(rolled[0, 7].item()) == -4.0
+    assert float(rolled[0, 11].item()) == -2.0
+    assert float(rolled[0, 15].item()) == -2.0
+    assert float(rolled[0, 19].item()) == 0.0
+
+
+def test_batch_step_owed_retry_preserves_lazy_token_context_mirroring(monkeypatch):
+    """If _emit() raises after a lazy penalty step, the _kq_owed retry on the
+    next _step() (including after filter()) still mirrors tokens into
+    token_context."""
+    class _RowLM:
+        def __call__(self, x, cache=None):
+            b = x.shape[0]
+            base = mx.arange(V, 0, -1, dtype=mx.float32)[None, None, :]
+            return SimpleNamespace(logits=mx.broadcast_to(base, (b, 1, V)))
+
+    prompts = [[3, 0], [5, 1]]
+    procs = [lm_sampling.make_logits_processors(presence_penalty=50.0) for _ in prompts]
+    lm = _RowLM()
+    first = lm(mx.zeros((2, 1))).logits[:, -1, :]
+    firsts = []
+    for r, p in enumerate(prompts):
+        row = procs[r][0](mx.array(p), first[r:r + 1])
+        firsts.append(int(mx.argmax(row, axis=-1).item()))
+
+    batch = ar.GenerationBatch(
+        lm, uids=[10, 11], inputs=mx.array(firsts), prompt_cache=[],
+        sampler=lambda lp: mx.argmax(lp, axis=-1), stop_criteria=None,
+        max_tokens=[16, 16], token_context=[list(p) for p in prompts],
+        logits_processors=procs)
+
+    orig_emit = batch._emit
+    fail_once = [True]
+
+    def flaky_emit(*args, **kwargs):
+        if fail_once[0]:
+            fail_once[0] = False
+            raise RuntimeError("transient emit failure")
+        return orig_emit(*args, **kwargs)
+
+    monkeypatch.setattr(batch, "_emit", flaky_emit)
+
+    with pytest.raises(RuntimeError, match="transient emit failure"):
+        batch._step()
+    assert batch._kq_owed is not None
+    # Filter down to row 1 while _kq_owed is pending, then retry _step().
+    batch.filter([1])
+    emitted = batch._step()[0]
+    assert emitted == [firsts[1]]
+    assert batch.token_context == [prompts[1] + [firsts[1]]]
+    # Next normal step continues cleanly without dropping history.
+    emitted2 = batch._step()[0]
+    assert emitted2[0] != firsts[1]
+    assert batch.token_context == [prompts[1] + [firsts[1], emitted2[0]]]

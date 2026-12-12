@@ -8,6 +8,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Zero-copy planar INT8 GGUF loading (`GGML_TYPE_I8` + `.qscale`), including
+  fused MoE decode and prefill, `attn_qkv_gate` views, and MTP/DFlash 2 heads.
 - `scripts/check_static.py` runs the CI static suite locally (ruff, vendor
   checks, docs, test timing, coverage, and pyright, with optional `--docs`
   and `--tests` modes), and `scripts/gate.py run` runs the static checks
@@ -19,6 +21,26 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `gmlx serve` holds Qwen4 and Qwen3.8-Flash-Next per-layer embedding tables
+  in memory whenever they fit the budget, without requiring the file to be
+  warm in the OS page cache first.
+- Served decode with presence or frequency penalties stays asynchronous on the
+  GPU without host synchronization stalls, and streaming plain-text SSE replies
+  use an async bridge queue with lightweight JSON framing.
+- Concurrent cold prompt bursts on Qwen4-35B-A3B and other models prefill
+  together through left-padded batched QSA caches and admit into partial free
+  decode slots without waiting for a full prefill batch width to open.
+- Qwen4-35B-A3B prefills faster on Apple Silicon with `logits_to_keep`, NAX
+  hyper-connection epilogues, block-mask-skipping sparse QSA attention, causal
+  indexer prefix slicing, GDN Stage-3 fused output gating, and fused planar
+  INT8 segmented and shared-expert GLU projections.
+- Concurrent batched Qwen4-35B-A3B decode uses fixed-slot ping-pong
+  `ArraysCache` pools, GQA-shared dense attention, and GIL-released bound
+  decode chains at wide batches (`B >= 12`), improving continuous-churn
+  throughput and lowering cache memory overhead.
+- Qwen4-35B-A3B and flat bfloat16 GGUF models fuse hyper-connection combines on
+  both float32 and half-float streams, `in_proj_qkv` and `in_proj_z` row views,
+  contiguous GDN conv weights, and single-threadgroup GDN decode.
 - MoE models with K-quant routed experts and bfloat16 or float16 shared
   experts (such as Qwen4-35B-A3B UD-Q8_K_XL) fold their shared experts into
   the fused MoE gathers and avoid per-batch weight rereads in verify

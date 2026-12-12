@@ -33,7 +33,7 @@ time until an idle model unloads. Select a model to unload it.
 | Reload config | Makes the server read its configuration file again |
 | Edit config | Opens the server's configuration file in an editor panel |
 | Copy server URL | Copies the server's address |
-| Open logs | Shows recent log lines from the server and the app, also while the server is down |
+| Open logs | Shows recent log lines from the server and the app, even while the server is down |
 | Talk to ... / Talk in a terminal | Starts a voice session in the app or in a terminal (shown when speech services are active) |
 | Tap-to-talk with `<key>` + Space | Enables the global push-to-talk shortcut (needs the `talk` extra) |
 | Quit | Quits the app. The server keeps running. |
@@ -64,8 +64,8 @@ Edit config opens the server's configuration file in a panel:
 
 - Validate checks the draft the way `gmlx serve` would, including model
   paths.
-- Save writes the file, as [Changing the file](config.md#changing-the-file)
-  describes.
+- Save writes the file safely (see
+  [Changing the file](config.md#changing-the-file)).
 - Save & Reload saves the draft and makes the server read it.
 - Revert discards the draft.
 - Open in Editor opens the file in your default text editor.
@@ -121,4 +121,4 @@ talk:
 The hotkey needs the Accessibility permission, which the app asks for when
 you turn the hotkey on. It goes to the same app as the microphone, under
 Privacy & Security, Accessibility. If the item then says to quit and
-reopen the menu bar, do that.
+reopen the menu bar app, do that.

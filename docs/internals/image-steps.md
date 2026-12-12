@@ -1,10 +1,10 @@
 # Image step routes
 
-The step routes let a sampler that runs in another program, such as the
-[ComfyUI node pack](../comfyui.md), call an image model one step at a time.
-The server holds the weights, encodes prompts, and runs each DiT forward
-and the VAE. The client keeps the noise, the schedule, the guidance and the
-sampler. The user side is in [ComfyUI](../comfyui.md).
+The step routes let an external sampler, such as the
+[ComfyUI node pack](../comfyui.md), drive image and video models one step
+at a time. The server holds the weights, encodes prompts, and runs each
+DiT forward pass and VAE call, while the client manages noise, schedules,
+guidance and sampling. See [ComfyUI](../comfyui.md) for the user guide.
 
 ## The contract
 
@@ -55,32 +55,32 @@ that the body hashes to the name in the path.
 | Route | Purpose |
 |-------|---------|
 | `GET capabilities` | The contract version, families, wire dtypes and limits |
-| `GET models`, `GET models/{model}/status`, `GET models/{model}/manifest` | The image models and the default one; one model's family, latent format, memory and sampling; its DiT tensor names and shapes |
+| `GET models`, `GET models/{model}/status`, `GET models/{model}/manifest` | Configured image/video models and default, per-model family/latent/memory/sampling status, and DiT tensor names/shapes |
 | `POST models/load`, `POST models/unload` | Load or unload a model |
-| `POST encode` | A prompt, with reference images for an edit, as a conditioning; the server keeps its tensors by hash |
-| `HEAD tensors/{hash}`, `PUT tensors/{hash}` | Ask whether the server holds a tensor, or upload it |
-| `HEAD adapters/{hash}`, `PUT adapters/{hash}` | Ask whether the server holds a LoRA matrix, or upload it |
-| `POST adapters/register` | Read a LoRA file under a model folder of the server |
-| `PUT patch-tables/{id}?model=ID` | Define a set of LoRA patches; its id is the sha256 of its JSON with sorted keys and no spaces |
-| `POST step` | The model output for latents at a timestep, one row per conditioning |
-| `POST vae/decode`, `POST vae/encode` | VAE decode and encode in the VAE's own latent space |
-| `POST runs/begin`, `POST runs/{run}/end`, `POST interrupt` | Hold a model for a sampling run, end the run, stop its step in flight |
+| `POST encode` | Encode a prompt (and edit references) into conditioning tensors stored by hash |
+| `HEAD tensors/{hash}`, `PUT tensors/{hash}` | Check whether a tensor is cached, or upload it |
+| `HEAD adapters/{hash}`, `PUT adapters/{hash}` | Check whether a LoRA matrix is cached, or upload it |
+| `POST adapters/register` | Register a LoRA file from a server model folder |
+| `PUT patch-tables/{id}?model=ID` | Define a LoRA patch set (`id` is the sha256 of its canonical compact JSON) |
+| `POST step` | Run one model forward step for latents at a timestep, one row per conditioning |
+| `POST vae/decode`, `POST vae/encode` | VAE decode and encode in the VAE's native latent space |
+| `POST runs/begin`, `POST runs/{run}/end`, `POST interrupt` | Pin a model for a sampling run, release it, or cancel an in-flight step |
 
-A model's status gives, under `sampling.schedule`, the rule and the
-constants of its schedule when that schedule follows the image size,
-as on FLUX.2 klein and Qwen-Image 2.1, and null on any other.
+A model's status includes `sampling.schedule` (rule and constants) for
+resolution-dependent schedules such as FLUX.2 klein and Qwen-Image 2.1,
+and `null` otherwise.
 
 ## Bodies and hashes
 
-Tensors travel as a safetensors container with content type
-`application/vnd.gmlx.tensors+safetensors`, in F32, F16, BF16, U8 or
-BOOL, and the request fields of a container travel as JSON under
-`__metadata__["gmlx"]`. Other bodies are JSON.
+Tensors travel as safetensors containers with content type
+`application/vnd.gmlx.tensors+safetensors` (F32, F16, BF16, U8 or BOOL),
+with JSON request fields stored under `__metadata__["gmlx"]`. Other routes
+use plain JSON bodies.
 
-A tensor's hash is the sha256 of three parts in order: its safetensors
-dtype name, such as `F32`; its shape as a JSON list with a space after each
-comma, such as `[1, 16, 128]`; and its bytes. A client uploads a
-conditioning or a LoRA matrix once by that hash.
+A tensor hash is the sha256 of three concatenated parts: its safetensors
+dtype name (such as `F32`), its shape formatted as JSON with spaces after
+commas (such as `[1, 16, 128]`), and its raw bytes. Clients upload each
+conditioning or LoRA matrix once by hash.
 
 ## Conditionings and references
 
@@ -96,21 +96,17 @@ with sides a multiple of 32, and an image outside that area gets 400. An
 encode with `refs: false` leaves out the VAE latents of its reference
 images, for a client that encodes them with a VAE of its own.
 
-MiniMax-H3-Image takes up to 16 reference images. Its encode takes each
-image at the size of its vision copy, as ComfyUI's
-`MiniMaxH3ImageConditioning` gives its encoder, and answers `spans`, the
-[start, stop) rows of each picture's vision block with its markers,
-beside `image_slots`, the block's rows without them. A step row on it
-names those rows in `image_slots`, and names in `ref_noise` one tensor
-for each of its reference latents: the noise its DiT mixes into that
-reference's rows, (h / 2 x w / 2, 96) float32 for latents (24, h, w),
-which ComfyUI's forward draws from a CPU generator restarted at the
-run's seed for each reference. A row with reference latents and no
-`ref_noise`, noise of another shape, or an image slot whose end marker
-is past the cond gets 400. Its status names under `vae.encode_seed` the
-seed ComfyUI's VAE samples an encode with, 42, and a `vae/encode` with
-`noise` in the shape of the latents samples with that noise instead of
-taking the mean. A server whose features list `ref_noise` takes both.
+MiniMax-H3-Image accepts up to 16 reference images. `POST encode` takes
+each image at its vision-copy size (matching ComfyUI's
+`MiniMaxH3ImageConditioning`) and returns both `spans` (`[start, stop)`
+rows including markers) and `image_slots` (rows without markers). Each
+step row passes `image_slots` and `ref_noise` (one `(h/2 x w/2, 96)`
+float32 tensor per `(24, h, w)` reference latent, drawn by ComfyUI's CPU
+generator seeded per reference). Missing or misshapen `ref_noise`, or an
+image slot extending past the conditioning, returns HTTP 400. Model status
+exposes `vae.encode_seed` (42), and `POST vae/encode` accepts an optional
+`noise` tensor matching latent shape to sample instead of taking the mean.
+Servers advertising `ref_noise` in `capabilities` support both.
 
 An encode that upsamples the prompt returns the caption as
 `revised_prompt` and its conditioning as `cond`, and the prompt as typed
@@ -187,48 +183,40 @@ nothing.
 
 ## Limits
 
-A step, a VAE decode and a VAE encode take the size limits of the OpenAI
-routes: an image over 2048x2048 pixels or with a side over 4096 gets 413,
-as does a VAE pass of more than 16 images. A model with size limits of its
-own takes those instead: MiniMax-H3-Image gets 413 past 20,000,000 pixels
-or a side over 7712, and a denoise step under 655,360 pixels or outside
-1:3 to 3:1 gets 400, while a VAE pass may take any size under its upper
-limits. One whose memory plan does not
-fit beside the models loaded gets 400, and so does the encode of a prompt
-on a video model, priced by its rows. The message of a step names the
-largest term of its plan and, where the plan keeps the keys and values of
-the reference latents, how many of them fit. A patch table or a step
-whose LoRA bytes do not fit beside its model and the pinned models gets
-413 when it arrives, and so does an adapter upload whose bytes do not fit
-beside the pinned models. The 413 names the GB the LoRAs need and the
-room. The server books the other LoRA bytes on the image thread, at
-the turn of the job that reads or builds them. The turn drops idle LoRA
-bytes and idle uploads, unloads idle models as a cold load does, and
-books what the job needs. A turn whose bytes, such as a step's factors,
-need more than the budget leaves beside the model, the encoder its job
-holds and the pinned models gets 413 in the same words. A turn left
-short gets 503 with `Retry-After`, naming the GB its LoRAs need and one
-of: the model the server is loading; the GB free beside the models in
-use whose memory goes once they are idle; the GB free with none of them
-in use, to unload a model or retry; or the GB free in the working set
-macOS measures, to retry when the models in use finish or, with none in
-use, to close other apps or unload a model. While a chat model in use
-holds the memory, the turn waits for it up to those seconds first. An
-upload that does not fit takes a turn of its own. One the image thread
-does not start within those seconds gets the 503 of what is short then,
-the budget or the working set, or with neither short, a 503 naming the
-models the image thread is busy with. A turn that a model load or
-unload holds up past those seconds with neither short gets a 503 that
-says so. A model load does not count the uploads the routes hold, and
-the next turn drops idle ones when memory runs short. A step whose
-table's LoRA pairs and matrices the server let go for memory gets 409
-with their GB, and the client sends them again.
-The VAE routes decode and encode the images of a batch one at a time. `capabilities` gives the largest tensor upload, which is the
-[`image.tensor_cache_mb`](../config.md#serverimagetensor_cache_mb) cache,
-and the largest adapter upload, which is the smaller of
-[`image.adapter_cache_mb`](../config.md#serverimageadapter_cache_mb) and
-1 GiB. Each image model books the tensor
-cache while the step routes are on.
+Size and batch limits follow the OpenAI media routes:
+
+- Steps and VAE calls reject images over 2048x2048 pixels or 4096 pixels
+  per side (and VAE batches over 16 images) with HTTP 413.
+- MiniMax-H3-Image uses its own bounds: HTTP 413 over 20,000,000 pixels or
+  7712 pixels per side, and HTTP 400 on denoise steps below 655,360 pixels
+  or outside 1:3 to 3:1 (VAE passes allow any size under the upper limits).
+- Steps or video prompt encodes whose memory plan does not fit alongside
+  loaded models return HTTP 400, naming the largest plan term (and how
+  many reference latents fit when KV caching is active).
+- VAE routes process batch items one at a time. `capabilities` reports the
+  maximum tensor upload
+  ([`image.tensor_cache_mb`](../config.md#serverimagetensor_cache_mb)) and
+  maximum adapter upload (the smaller of
+  [`image.adapter_cache_mb`](../config.md#serverimageadapter_cache_mb) and
+  1 GiB). Each loaded image model reserves the tensor cache while step
+  routes are enabled.
+
+LoRA memory is reserved in two stages:
+
+- Immediate budget check: patch tables, steps, or adapter uploads whose
+  LoRA bytes cannot fit beside the model and pinned models return HTTP 413
+  immediately with required and available GB.
+- Image-thread reservation: remaining LoRA bytes are reserved on the image
+  thread when the job runs, after evicting idle LoRA data, idle uploads
+  and idle models. If required bytes still exceed the budget beside the
+  model, its encoder and pinned models, the server returns HTTP 413.
+- Transient contention (HTTP 503 with `Retry-After`): if memory is
+  temporarily held by an in-flight model load, active chat models, or
+  macOS working-set pressure, the turn waits briefly for active chat models
+  and then returns HTTP 503 naming the cause (active model load, busy
+  models, or working-set shortfall). If an eviction dropped LoRA pairs or
+  matrices for an active patch table, the next step returns HTTP 409 with
+  the size so the client re-uploads them.
 
 ## Access
 

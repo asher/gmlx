@@ -55,7 +55,7 @@ prints the answer:
 4. Launch it from the project folder:
 
    ```sh
-   gmlx launch research-bot --model qwen3.8-27b-ud-q6@instruct
+   gmlx launch research-bot --model qwen3.8-27b@instruct
    ```
 
 The first launch builds the agent image and installs the project, which

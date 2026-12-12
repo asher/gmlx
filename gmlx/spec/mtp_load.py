@@ -533,7 +533,7 @@ def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
         out = orig_bind(target_model)
         head = getattr(drafter, head_attr, None)
         w = getattr(head, "weight", None)
-        if w is None or w.dtype == mx.uint8:
+        if w is None or not mx.issubdtype(w.dtype, mx.floating):
             _mtp_dbg(f"[mtp] drafter head: skip (head={type(head).__name__}, "
                      f"w={'none' if w is None else w.dtype})")
             return out
