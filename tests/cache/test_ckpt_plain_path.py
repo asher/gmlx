@@ -672,3 +672,68 @@ def test_render_memo_preprocess_failure_is_safe():
 
     ctx["preprocess"] = dead
     assert retire_key.next_turn_lcp(ctx, [1, 2, 3], [3]) is None
+
+
+def test_batched_ckpt_retire_skips_row_snapshot_when_suppressed(monkeypatch):
+    # When a leaving batched ckpt row has next_turn_lcp < len(seq) and no
+    # qualifying decode snapshot, retirement is suppressed before calling
+    # row_snapshot so multi-GB row caches are never copied and discarded.
+    import gmlx.cache.snapshot as cs
+    from gmlx._vendor.mlx_vlm.generate.ar import GenerationBatch
+
+    ckpt._install_plain_ckpt_decode()
+    extract_calls = []
+    orig_extract = cs.row_snapshot
+    monkeypatch.setattr(
+        cs, "row_snapshot",
+        lambda c, i: (extract_calls.append(i), orig_extract(c, i))[1],
+    )
+    monkeypatch.setattr(retire_key, "next_turn_lcp", lambda ctx, seq, gen: 20)
+
+    man = APCManager(num_blocks=64, block_size=16)
+    stash = {
+        "full_ids": list(range(700, 724)),
+        "extra_hash": 0,
+        "mode": "ckpt",
+        "manager": man,
+        "render_ctx": {"messages": []},
+        "snap_ok": True,
+        "gen": list(range(970, 986)),
+    }
+    gb = GenerationBatch.empty(model=None, sampler=None, stop_criteria=None)
+    gb.uids = [7, 8]
+    gb.max_tokens = [64, 64]
+    gb._num_tokens = [0, 0]
+    gb.prompt_cache = _batched_hybrid_cache([48, 40], 48)
+    gb._kq_apc_retire_rows = {8: stash}
+    gb.filter([0])
+    assert extract_calls == []
+    assert cs.ckpt_stats_snapshot(man).get("retire_fallback_suppressed", 0) == 1
+
+    # When lcp covers the full sequence, row_snapshot still runs normally and
+    # next_turn_lcp is computed only once via _precomputed_lcp reuse.
+    lcp_calls = []
+
+    def full_lcp(ctx, seq, gen):
+        lcp_calls.append(len(seq))
+        return len(seq)
+
+    monkeypatch.setattr(retire_key, "next_turn_lcp", full_lcp)
+    stash2 = {
+        "full_ids": list(range(700, 724)),
+        "extra_hash": 0,
+        "mode": "ckpt",
+        "manager": man,
+        "render_ctx": {"messages": []},
+        "snap_ok": True,
+        "gen": list(range(970, 986)),
+    }
+    gb2 = GenerationBatch.empty(model=None, sampler=None, stop_criteria=None)
+    gb2.uids = [7, 8]
+    gb2.max_tokens = [64, 64]
+    gb2._num_tokens = [0, 0]
+    gb2.prompt_cache = _batched_hybrid_cache([48, 40], 48)
+    gb2._kq_apc_retire_rows = {8: stash2}
+    gb2.filter([0])
+    assert extract_calls == [1]
+    assert lcp_calls == [40]

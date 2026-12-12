@@ -118,6 +118,8 @@ These pages are the starting points:
 
 - [Performance tuning](performance.md): What makes a model fast, measuring,
   and choosing a quant.
+- [Planar INT8 GGUFs](planar-int8.md): Converting and running planar INT8
+  GGUFs for faster 8-bit prefill on M5 and later GPUs.
 - [Speculative decoding](speculative-decoding.md): Faster decoding with a
   drafter, with the same output.
 - [Prompt cache](prompt-cache.md): Skipping prefill for prompts the server has

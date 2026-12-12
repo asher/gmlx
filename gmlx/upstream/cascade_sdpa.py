@@ -470,8 +470,27 @@ def _make_stamped_extend_cache(orig):
             for ca, cb in zip(a, b)
         ]
         out = orig(a, b)
+        # All layers of one batch normally share the same token-byte stamps;
+        # compute the merged prefix once per distinct stamp pair.
+        memo: dict = {}
         for oc, (sa, sb) in zip(out, stamps):
-            merged = _cascade_merge(sa, sb)
+            if sa is None or sb is None:
+                merged = None
+            else:
+                ta = sa.get("tok")
+                tb = sb.get("tok")
+                key = (
+                    sa.get("P"),
+                    tuple(id(r) for r in ta) if ta else (),
+                    sb.get("P"),
+                    tuple(id(r) for r in tb) if tb else (),
+                )
+                if key in memo:
+                    cached = memo[key]
+                    merged = None if cached is None else dict(cached)
+                else:
+                    merged = _cascade_merge(sa, sb)
+                    memo[key] = merged
             if merged is None:
                 oc.__dict__.pop("_gmlx_cascade", None)
             else:
