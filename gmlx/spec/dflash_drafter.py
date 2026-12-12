@@ -312,13 +312,14 @@ def head_rows(head, x: mx.array, lo: int, hi: int) -> Optional[mx.array]:
     elif kind in ("KQuantInt8Linear", "KQuantInt8Embedding"):
         import mlx_kquant as kq
 
-        if names - {"weight", "qscale", "bias"} or not hasattr(kq, "planar_int8_matmul"):
+        pi8_mm = getattr(kq, "planar_int8_matmul", None)
+        if names - {"weight", "qscale", "bias"} or pi8_mm is None:
             return None
         qs, bias = mod["qscale"], mod.get("bias")
         x_in = x.astype(mx.bfloat16) if x.dtype == mx.float32 else x
 
         def run(a, b):  # pyright: ignore[reportRedeclaration]
-            y = kq.planar_int8_matmul(x_in, w[a:b], qs[a:b])
+            y = pi8_mm(x_in, w[a:b], qs[a:b])
             return y if bias is None else y + bias[a:b]
     elif kind in ("QuantizedLinear", "QuantizedEmbedding"):
         if names - {"weight", "scales", "biases", "bias"}:

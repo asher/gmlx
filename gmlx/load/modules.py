@@ -3925,7 +3925,7 @@ def dequantize_unattachable_leaves(model: nn.Module,
                 qs_key = (f"{path}.qscale" if attr == "weight" and path
                           else f"{weight_key}.qscale")
                 qs = hf_weights.pop(qs_key)
-                deq = pi8_kq.planar_int8_dequantize(
+                deq = getattr(pi8_kq, "planar_int8_dequantize")(
                     hf_weights[weight_key], qs, dtype=mx.float32)
             else:
                 # Wire scales for ``X.weight`` live at ``X.scales``; for any
