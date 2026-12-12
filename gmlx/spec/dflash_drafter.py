@@ -346,6 +346,7 @@ def head_rows(head, x: mx.array, lo: int, hi: int) -> Optional[mx.array]:
 
 
 _KQ_BOUNDS: list = []
+_KQ_BOUNDS_WIN: list = []
 
 
 def _kq_bounds():
@@ -363,6 +364,23 @@ def _kq_bounds():
             fn = None
         _KQ_BOUNDS.append(fn)
     return _KQ_BOUNDS[0]
+
+
+def _kq_bounds_window() -> bool:
+    """Whether kq.sdpa_fa_verify accepts a causal sliding window."""
+    if not _KQ_BOUNDS_WIN:
+        ok = False
+        fn = _kq_bounds()
+        if fn is not None:
+            try:
+                z = mx.zeros((1, 1, 2, 64), dtype=mx.float16)
+                b = mx.array([0], dtype=mx.int32)
+                fn(z, z, z, 1.0, 2, starts=b, ends=b, window=2)
+                ok = True
+            except (TypeError, ValueError, RuntimeError):
+                ok = False
+        _KQ_BOUNDS_WIN.append(ok)
+    return _KQ_BOUNDS_WIN[0]
 
 
 def _in_place_ready() -> bool:
@@ -383,19 +401,27 @@ def _bounded_ok(q: mx.array, k: mx.array, v: mx.array) -> bool:
             and (hq // kv) * L <= 64 and _in_place_ready())
 
 
-def _bounded_sdpa(q, k, v, scale: float, starts: mx.array,
-                  ends: mx.array) -> mx.array:
+def _bounded_sdpa(q, k, v, scale: float, starts: Optional[mx.array],
+                  ends: Optional[mx.array], window: int = 0) -> mx.array:
     """Attention of ``q`` [1, Hq, L, D] over keys ``[starts, ends)`` of
     ``k``/``v``, causal at the end: row ``i`` sees keys below
-    ``ends - L + 1 + i``."""
+    ``ends - L + 1 + i``, optionally clamped below by ``window``."""
     B, hq, L, D = q.shape
     kv = int(k.shape[1])
     qf = mx.contiguous(q).reshape(B, kv, (hq // kv) * L, D)
-    o = _kq_bounds()(qf, k, v, scale, L, starts=starts, ends=ends)
+    kw: dict[str, Any] = {}
+    if starts is not None:
+        kw["starts"] = starts
+    if ends is not None:
+        kw["ends"] = ends
+    if window > 0:
+        kw["window"] = int(window)
+    o = _kq_bounds()(qf, k, v, scale, L, **kw)
     return o.reshape(B, hq, L, D)
 
 
 _PLACES: list = [None]
+_CAUSAL_PLACES: list = [None]
 
 
 def _counted_places(counted, idx: int, L: int, w1: int) -> tuple:
@@ -412,6 +438,28 @@ def _counted_places(counted, idx: int, L: int, w1: int) -> tuple:
     rows = (live - w1) + mx.arange(L - 2, -1, -1, dtype=mx.int32)
     out = (live, rows, most - d, (w1 + most + L) - d)
     _PLACES[0] = (dead, key, out)
+    return out
+
+
+def _counted_causal_places(counted, idx: int, L: int, w1: int,
+                           short: bool) -> tuple:
+    """GPU scalars of a causal counted draft's in-place layout, shared across
+    layers: ``(live, starts, ends)``."""
+    dead, most = counted
+    key = (idx, L, w1, most, short)
+    m = _CAUSAL_PLACES[0]
+    if m is not None and m[0] is dead and m[1] == key:
+        return m[2]
+    d = mx.array(dead).astype(mx.int32).reshape(1)
+    live = idx - d
+    if short:
+        starts = mx.zeros((1,), dtype=mx.int32)
+        ends = live + L
+    else:
+        starts = most - d
+        ends = (w1 + most + L) - d
+    out = (live, starts, ends)
+    _CAUSAL_PLACES[0] = (dead, key, out)
     return out
 
 
@@ -785,6 +833,54 @@ class CandidateSelector(nn.Module):
         succ = self.successor_codebook(cands).astype(unary.dtype)          # [L, k, r]
         pred0 = self.predecessor_codebook(anchor.reshape(1)).astype(unary.dtype)
         return cands, unary, hp, succ, pred0
+
+    def walk_batch_greedy(self, hidden: mx.array, logits: mx.array,
+                          anchors: mx.array, skip: Optional[tuple] = None):
+        """Batched greedy selector walk across ``B`` rows [B, L, H] /
+        [B, L, V_eff] / anchors [B]. Batches top-k, hidden projection and
+        codebook lookups once, then runs the walk kernel per row. Returns
+        tokens [B, L], or None when the per-row path must run."""
+        kerns = _lattice_walk_kernels() if _WALK_KERNEL and _LATTICE_WALK else None
+        B, L = int(logits.shape[0]), int(logits.shape[1])
+        k = self.top_k
+        if (kerns is None or B < 2 or L < 2 or not 2 <= k <= 64
+                or logits.dtype not in _CONV_DTYPES):
+            return None
+        flat_logits = logits.reshape(B * L, -1)
+        if _LATTICE_TOPK and flat_logits.shape[-1] >= topk.HIER_MIN_V:
+            cols = topk.topk_ids(flat_logits, k)
+        else:
+            cols = mx.argpartition(flat_logits, -k, axis=-1)[..., -k:]
+        unary = mx.take_along_axis(flat_logits, cols, axis=-1).reshape(B, L, k)
+        cands = cols
+        if skip is not None:
+            lo, hi = skip
+            cands = cols + (cols >= lo).astype(cols.dtype) * (hi - lo)
+        cands = cands.reshape(B, L, k)
+        hp = self.hidden_projection(hidden).astype(unary.dtype)
+        rank = int(hp.shape[-1])
+        if rank > _LWALK_MAX_RANK:
+            return None
+        succ = self.successor_codebook(cands).astype(unary.dtype)
+        pred0 = self.predecessor_codebook(anchors.reshape(B)).astype(unary.dtype)
+        preds = self.predecessor_codebook(cands[:, :-1]).astype(unary.dtype)
+        par = mx.array([1.0, 0.0, 0.0, -math.inf, self.score_cap],
+                       dtype=mx.float32)
+        shapes: list[tuple[int, ...]] = [(L,), (L,), (L,), (1,)]
+        dtypes = [cands.dtype, mx.int32, mx.float32, mx.int32]
+        tmpl = [("T", unary.dtype), ("L", L), ("K", k), ("R", rank),
+                ("TOPK", 0), ("TG", _LWALK_TG)]
+        kern = kerns[False]  # pyright: ignore[reportIndexIssue]
+        toks = []
+        for r in range(B):
+            out = kern(  # pyright: ignore[reportCallIssue]
+                inputs=[unary[r], hp[r], succ[r], pred0[r:r + 1], preds[r],
+                        cands[r], par],
+                template=tmpl,
+                grid=(_LWALK_TG, 1, 1), threadgroup=(_LWALK_TG, 1, 1),
+                output_shapes=shapes, output_dtypes=dtypes)
+            toks.append(out[0])
+        return mx.stack(toks, axis=0)
 
     def walk(self, hidden: mx.array, logits: mx.array, anchor: mx.array,
              skip: Optional[tuple] = None, floor: float = 0.0, proposal=None):
@@ -1352,10 +1448,27 @@ class DFlashAttention(nn.Module):
                     cache.values[..., a:b, :], "causal", True)
         if idx + L > cap:
             return None
+        if (self.is_causal and window is not None and L > 1 and sinks is None
+                and self.context_window is None
+                and int(window) >= L
+                and idx + L - 1 >= int(window)
+                and _bounded_ok(q, k, v) and _kq_bounds_window()):
+            cache.keys[..., idx:idx + L, :] = k
+            cache.values[..., idx:idx + L, :] = v
+            lo_c = max(0, lo)
+            return (q, cache.keys[..., lo_c:idx + L, :],
+                    cache.values[..., lo_c:idx + L, :],
+                    (None, None, int(window)), False)
         cache.keys[..., idx:idx + L, :] = k
         cache.values[..., idx:idx + L, :] = v
-        mask = block_attention_mask(idx, L, window, self.is_causal,
-                                    self.context_window)
+        open_window = window is None or idx + L - 1 < int(window)
+        open_context = (self.context_window is None
+                        or idx <= int(self.context_window))
+        if self.is_causal and open_window and open_context:
+            mask: Any = "causal"
+        else:
+            mask = block_attention_mask(idx, L, window, self.is_causal,
+                                        self.context_window)
         return (q, cache.keys[..., :idx + L, :], cache.values[..., :idx + L, :],
                 mask, False)
 
@@ -1397,12 +1510,26 @@ class DFlashAttention(nn.Module):
             return None
         if idx - most - w1 < 0:
             # A ring shorter than the window (GMLX_DFLASH_COUNTED_SHORT):
-            # the plain draft's keys in its order, every ring row then the
-            # block, with the ``dead`` rows before the block masked out.
-            # The plain draft has ``dead`` keys fewer, so this equals it to
-            # rounding only. The ring is not written.
+            # causal blocks write only L rows at live and attend in place with
+            # kq.sdpa_fa_verify when supported; otherwise fall back to the
+            # masked form.
             if not _COUNTED_SHORT:
                 return None
+            if (self.is_causal and _COUNTED_GATHER and L > 1
+                    and idx + L <= int(cache.keys.shape[2])
+                    and _bounded_ok(q, k, v)
+                    and (idx + L - 1 < w1 + 1
+                         or (w1 >= L - 1 and _kq_bounds_window()))):
+                live, starts, ends = _counted_causal_places(
+                    counted, idx, L, w1, True)
+                for name, blk in (("keys", k), ("values", v)):
+                    buf = getattr(cache, name)
+                    setattr(cache, name,
+                            mx.slice_update(buf, blk, live, axes=(2,)))
+                win = (w1 + 1) if idx + L - 1 >= w1 + 1 else 0
+                return (q, cache.keys[..., :idx + L, :],
+                        cache.values[..., :idx + L, :],
+                        (starts, ends, win), False)
             live = idx - dead
             col = mx.arange(idx + L)[None, :]
             row = mx.arange(L)[:, None]
@@ -1413,6 +1540,18 @@ class DFlashAttention(nn.Module):
             return (q, mx.concatenate([cache.keys[..., :idx, :], k], axis=2),
                     mx.concatenate([cache.values[..., :idx, :], v], axis=2),
                     mask, False)
+        if (self.is_causal and _COUNTED_GATHER and L > 1
+                and w1 >= L - 1
+                and idx + L <= int(cache.keys.shape[2])
+                and _bounded_ok(q, k, v) and _kq_bounds_window()):
+            live, starts, ends = _counted_causal_places(
+                counted, idx, L, w1, False)
+            for name, blk in (("keys", k), ("values", v)):
+                buf = getattr(cache, name)
+                setattr(cache, name, mx.slice_update(buf, blk, live, axes=(2,)))
+            a, b = idx - most - w1, idx + L
+            return (q, cache.keys[..., a:b, :], cache.values[..., a:b, :],
+                    (starts, ends, w1 + 1), False)
         gather = _COUNTED_GATHER and not self.is_causal
         if (gather and L > 1 and w1 >= L - 1
                 and idx + 2 * L - 1 <= int(cache.keys.shape[2])
@@ -1532,8 +1671,15 @@ class DFlashAttention(nn.Module):
                 ctx_len = int(ck.shape[2])
                 k = mx.concatenate([ck, k], axis=2)
                 v = mx.concatenate([cv, v], axis=2)
-            mask = block_attention_mask(ctx_len, L, self.sliding_window,
-                                        self.is_causal, self.context_window)
+            open_window = (self.sliding_window is None
+                           or ctx_len + L - 1 < int(self.sliding_window))
+            open_context = (self.context_window is None
+                            or ctx_len <= int(self.context_window))
+            if self.is_causal and open_window and open_context:
+                mask = "causal"
+            else:
+                mask = block_attention_mask(ctx_len, L, self.sliding_window,
+                                            self.is_causal, self.context_window)
         if isinstance(mask, tuple):
             o = _bounded_sdpa(q, k, v, self.scale, *mask)
         else:
@@ -2414,6 +2560,10 @@ class DFlash2Drafter(DFlashDrafter):
         h = self.norm(h)[:, 1:]
         skip = self._head_skip_rows(rows)
         logits, skip = self._draft_logits(h, skip, use_skip=True)
+        batched = self.candidate_selector.walk_batch_greedy(
+            h, logits, block[:, 0], skip)
+        if batched is not None:
+            return batched
         out = [
             self._walk_greedy((h[r], logits[r], block[r, 0], skip), 0.0)[0]
             for r in range(B)

@@ -21,6 +21,14 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Qwen4-35B-A3B speculative verify and wide MoE prefill run faster on Apple
+  Silicon with planar INT8 NAX verify kernels, tiled hyper-connection folds up
+  to 32 rows, and fused `moe_pack_tiles` routing across planar INT8 and K-quant
+  expert stores.
+- DFlash 2 causal sliding-window drafters attend in place through
+  `kq.sdpa_fa_verify` without ring copies or float32 fallback masks, batch
+  greedy selector walks across rows, and keep bound GDN decode chains active
+  when speculative batches park to plain decode.
 - `gmlx serve` holds Qwen4 and Qwen3.8-Flash-Next per-layer embedding tables
   in memory whenever they fit the budget, without requiring the file to be
   warm in the OS page cache first.

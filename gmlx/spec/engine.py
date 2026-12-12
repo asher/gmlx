@@ -192,6 +192,11 @@ def _install_apc_manager_stash() -> None:
         except Exception:
             _log.warning("one-row cache probe failed; continuing",
                          exc_info=True)
+        # Drafters that keep each row on its own cache refuse left-padded
+        # multi-row prompt captures; prefill one request at a time.
+        draft = getattr(self, "draft_model", kwargs.get("draft_model"))
+        if getattr(draft, "keeps_rows_apart", False):
+            self.prefill_batch_size = 1
         pbs = getattr(self, "prefill_batch_size", None)
         cbs = getattr(self, "completion_batch_size", None)
         if pbs is not None and cbs is not None:
