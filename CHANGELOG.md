@@ -9,7 +9,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Zero-copy planar INT8 GGUF loading (`GGML_TYPE_I8` + `.qscale`), including
-  fused MoE decode and prefill, `attn_qkv_gate` views, and MTP/DFlash 2 heads.
+  fused MoE decode and prefill, `attn_qkv_gate` views, MTP/DFlash 2 heads, and
+  a user guide in `docs/planar-int8.md`.
 - `scripts/check_static.py` runs the CI static suite locally (ruff, vendor
   checks, docs, test timing, coverage, and pyright, with optional `--docs`
   and `--tests` modes), and `scripts/gate.py run` runs the static checks
@@ -21,6 +22,17 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Deep-context concurrent serving admits and retires requests faster by avoiding
+  redundant full-prompt re-tokenization, prefix scans, and suppressed retirement
+  cache copies.
+- Qwen4-35B-A3B speculative verify and wide MoE prefill run faster on Apple
+  Silicon with planar INT8 NAX verify kernels, tiled hyper-connection folds up
+  to 32 rows, and fused `moe_pack_tiles` routing across planar INT8 and K-quant
+  expert stores.
+- DFlash 2 causal sliding-window drafters attend in place through
+  `kq.sdpa_fa_verify` without ring copies or float32 fallback masks, batch
+  greedy selector walks across rows, and keep bound GDN decode chains active
+  when speculative batches park to plain decode.
 - `gmlx serve` holds Qwen4 and Qwen3.8-Flash-Next per-layer embedding tables
   in memory whenever they fit the budget, without requiring the file to be
   warm in the OS page cache first.

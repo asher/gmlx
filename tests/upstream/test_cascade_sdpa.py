@@ -691,3 +691,57 @@ def test_a_restore_under_another_row_s_stamp_stamps_nothing():
     ids = _SHARED + list(range(700, 740))
     restored = _restore_row(ids, stamp_row=_SHARED + list(range(800, 840)))
     assert all("_gmlx_cascade" not in c.__dict__ for c in restored)
+
+
+def test_cascade_lcp_matches_commonprefix_and_extend_memoizes(monkeypatch):
+    import os
+    from types import SimpleNamespace
+    from gmlx.cache import kv_cache as owned
+
+    cases = [
+        [],
+        [b""],
+        [b"ab", b"ab"],
+        [b"abcd" * 5, b"abcd" * 5],
+        [b"abcd" * 100 + b"1234", b"abcd" * 100 + b"1235"],
+        [b"abcd" * 100 + b"1234", b"abcd" * 100 + b"5678"],
+        [b"xxxx" * 8, b"yyyy" * 8],
+        [b"abcd" * 20 + b"1234", b"abcd" * 15 + b"9999", b"abcd" * 12 + b"8888"],
+        [b"abcd" * 3 + b"xy", b"abcd" * 3 + b"xz"],
+    ]
+    for rows in cases:
+        want = 0 if (not rows or any(not r for r in rows)) else (
+            len(os.path.commonprefix(rows)) // 4
+        )
+        assert owned._cascade_lcp(rows) == want
+
+    # Memoize _cascade_merge across layers sharing identical stamps in one extend.
+    calls = []
+    orig_merge = cs._cascade_merge
+
+    def spy_merge(sa, sb):
+        calls.append(1)
+        return orig_merge(sa, sb)
+
+    monkeypatch.setattr(cs, "_cascade_merge", spy_merge)
+    tok_a = (cs._row_bytes(list(range(64))),)
+    tok_b = (cs._row_bytes(list(range(50)) + [999] * 14),)
+    a = [SimpleNamespace(_gmlx_cascade={"P": 64, "tok": tok_a}) for _ in range(8)]
+    b = [SimpleNamespace(_gmlx_cascade={"P": 64, "tok": tok_b}) for _ in range(8)]
+    wrapped = cs._make_stamped_extend_cache(lambda x, y: list(x))
+    out = wrapped(a, b)
+    assert len(calls) == 1
+    assert all(c._gmlx_cascade["P"] == 50 for c in out)
+    # Distinct dicts per layer so a later per-layer update cannot alias peers.
+    assert len({id(c._gmlx_cascade) for c in out}) == 8
+
+    # Per-layer tuple wrappers (as _cascade_filter produces) still hit the memo
+    # because the underlying row byte objects are shared across layers.
+    calls.clear()
+    row_a = tok_a[0]
+    row_b = tok_b[0]
+    a_filt = [SimpleNamespace(_gmlx_cascade={"P": 64, "tok": (row_a,)}) for _ in range(8)]
+    b_filt = [SimpleNamespace(_gmlx_cascade={"P": 64, "tok": (row_b,)}) for _ in range(8)]
+    out2 = wrapped(a_filt, b_filt)
+    assert len(calls) == 1
+    assert all(c._gmlx_cascade["P"] == 50 for c in out2)

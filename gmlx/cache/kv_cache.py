@@ -2376,7 +2376,31 @@ def _cascade_lcp(rows) -> int:
     """The common prefix length, in tokens, of packed int32 token rows."""
     if not rows or any(not r for r in rows):
         return 0
-    return len(os.path.commonprefix(list(rows))) // 4
+    if not all(isinstance(r, (bytes, bytearray)) for r in rows):
+        return len(os.path.commonprefix(list(rows))) // 4
+    # gmlx: binary search on 4-byte token boundaries via C memcmp instead of
+    # os.path.commonprefix's byte-by-byte Python loop over deep prompts.
+    first = rows[0]
+    hi = len(first) // 4
+    if hi == 0:
+        return 0
+    for row in rows[1:]:
+        hi = min(hi, len(row) // 4)
+        if hi == 0:
+            return 0
+        if first[: hi * 4] == row[: hi * 4]:
+            continue
+        lo = 0
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if first[: mid * 4] == row[: mid * 4]:
+                lo = mid
+            else:
+                hi = mid - 1
+        hi = lo
+        if hi == 0:
+            return 0
+    return hi
 
 
 def _cascade_merge(a, b):

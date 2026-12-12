@@ -1129,7 +1129,107 @@ def test_causal_flag_adds_the_block_triangle(monkeypatch):
     _drafter(lm, window=8, n_layers=1)._draft_hidden(mx.array([[3, 7, 7, 7]]))
     _drafter(lm, window=8, n_layers=1, is_causal=True)._draft_hidden(mx.array([[3, 7, 7, 7]]))
     assert masks[0] is None
-    assert (np.array(masks[1]) == np.tri(4, dtype=bool)).all()
+    assert masks[1] == "causal"
+
+
+@pytest.mark.parametrize("ctx_len", [16, 29, 43])
+def test_causal_sliding_window_bounded_matches_array_mask(monkeypatch, ctx_len):
+    """Causal sliding-window _ring_in_place and _ring_counted through
+    kq.sdpa_fa_verify(..., window=...) match the array-masked reference across
+    short (ctx < window), straddling, and full (ctx >= window) rings."""
+    if not (dd._in_place_ready() and dd._kq_bounds_window()):
+        pytest.skip("kq.sdpa_fa_verify with window needs GPU and current kq")
+    calls = []
+    real = dd._bounded_sdpa
+    monkeypatch.setattr(
+        dd, "_bounded_sdpa", lambda *a: calls.append(a) or real(*a)
+    )
+    lm = _target()
+    lm.set_dtype(mx.bfloat16)
+    cfg = dataclasses.replace(
+        _config(_tcfg(), window=32, is_causal=True), head_dim=128
+    )
+    drafter = DFlash2Drafter(cfg)
+    drafter.set_dtype(mx.bfloat16)
+    mx.eval(lm.parameters(), drafter.parameters())
+    lm.set_dflash_capture(CAPTURE)
+    drafter.reset(lm)
+    hidden = int(drafter._hidden) * (1 + drafter._n_targets)
+    mx.random.seed(11 + ctx_len)
+    drafter.append_context(
+        drafter._captures(mx.random.normal((1, ctx_len, hidden)).astype(mx.bfloat16))
+    )
+    block = mx.array([[5] + [int(drafter.config.mask_token_id)] * (BLOCK - 1)])
+
+    # Plain in-place (fp32 softmax inside kq.sdpa_fa_verify) vs array-masked
+    # fallback (bf16 softmax in stock SDPA -> slightly larger tolerance across
+    # 2 layers, ~3e-2; counted vs plain below checks tight 2e-2 agreement).
+    calls.clear()
+    got_plain = drafter._draft_hidden(block)
+    mx.eval(got_plain)
+    if ctx_len + BLOCK - 1 >= 32:
+        assert len(calls) > 0
+    monkeypatch.setattr(dd, "_COUNTED_IN_PLACE", False)
+    want_plain = drafter._draft_hidden(block)
+    mx.eval(want_plain)
+    monkeypatch.setattr(dd, "_COUNTED_IN_PLACE", True)
+    assert np.allclose(
+        np.array(got_plain.astype(mx.float32)),
+        np.array(want_plain.astype(mx.float32)),
+        rtol=5e-2,
+        atol=5e-2,
+    )
+
+    # Counted in-place vs trimmed plain for every dead count
+    rows = mx.random.normal((1, BLOCK, hidden)).astype(mx.bfloat16)
+    most = BLOCK - 1
+    mark = drafter.accept_mark(BLOCK)
+    assert mark is not None and drafter.counted_ok(BLOCK, most, BLOCK)
+    for dead in range(BLOCK):
+        drafter.append_context(drafter._captures(rows))
+        calls.clear()
+        got = drafter._draft_hidden(block, (mx.array(dead), most))
+        mx.eval(got)
+        assert len(calls) > 0
+        kept = drafter.accept_trim(mark, dead)
+        want = drafter._draft_hidden(block)
+        mx.eval(want)
+        assert np.allclose(
+            np.array(got.astype(mx.float32)),
+            np.array(want.astype(mx.float32)),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        drafter.accept_undo(kept)
+
+
+@_NEEDS_GPU
+@pytest.mark.parametrize("skip,score_cap", [(None, 0.0), ((16, 48), 5.0)])
+def test_walk_batch_greedy_matches_per_row(skip, score_cap):
+    """Batched CandidateSelector.walk_batch_greedy produces the exact token
+    ids of per-row _walk_greedy across B=4 rows, with or without skip range
+    and score softcap."""
+    lm = _target()
+    drafter = _drafter(lm, window=16, n_layers=1)
+    sel = drafter.candidate_selector
+    object.__setattr__(sel, "score_cap", score_cap)
+    B, L, H, V = 4, 4, drafter.config.hidden_size, drafter.config.vocab_size
+    V_eff = V - (skip[1] - skip[0]) if skip is not None else V
+    mx.random.seed(19)
+    h = mx.random.normal((B, L, H)).astype(mx.bfloat16)
+    logits = mx.random.normal((B, L, V_eff)).astype(mx.bfloat16)
+    anchors = mx.array([2, 5, 9, 13], dtype=mx.int32)
+    mx.eval(h, logits, anchors)
+    got = sel.walk_batch_greedy(h, logits, anchors, skip)
+    if got is None:
+        pytest.skip("no Metal kernels on this device")
+    want = mx.concatenate(
+        [drafter._walk_greedy((h[r], logits[r], anchors[r], skip), 0.0)[0]
+         for r in range(B)],
+        axis=0,
+    )
+    mx.eval(got, want)
+    assert np.array_equal(np.array(got), np.array(want))
 
 
 # --- NoPE layers and the context window ---------------------------------------

@@ -231,11 +231,17 @@ def test_a_mixer_narrows_the_mixed_row_of_float32_streams(monkeypatch, rows):
     assert g(h)[0].dtype == mx.float32
 
 
-@pytest.mark.parametrize("shape", [(17, 1), (1, 17), (3, 6)])
-def test_wider_batches_and_verify_blocks_keep_their_path(monkeypatch, shape):
+@pytest.mark.parametrize("kind", ["batch", "seq", "grid"])
+def test_wider_batches_and_verify_blocks_keep_their_path(monkeypatch, kind):
     m = _mixer(128, 32, mx.bfloat16, mx.float32)
     if q4._kq_hc_mix() is None or m._hcmix_types(mx.bfloat16) is None:
         pytest.skip("needs the kq one-op mixer for float weights")
+    cap = q4._kq_hc_mix_max_rows()
+    shape = (
+        (cap + 1, 1)
+        if kind == "batch"
+        else ((1, cap + 1) if kind == "seq" else (3, cap // 3 + 1))
+    )
     shapes = _spy_one_op(monkeypatch)
     mixed, _ = m(mx.random.normal((*shape, 4, 128)).astype(mx.bfloat16))
     mx.eval(mixed)

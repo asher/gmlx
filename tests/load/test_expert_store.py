@@ -1018,3 +1018,36 @@ def test_qwen4exp_wide_gate_up_run_as_one_kernel_with_the_same_bits(
     want = [_f32(b(x)) for b in m.layers]
     assert calls == ["iq4_xs"]
     assert all(np.array_equal(g, w) for g, w in zip(got, want))
+
+
+def test_wide_pack_tiles_matches_argsort_fallback(monkeypatch):
+    """_wide_sorted with kq.moe_pack_tiles matches the argsort + expert_tile_map
+    fallback bit-for-bit across both wide_glu and wide_combine (4-arg path)."""
+    import mlx_kquant as kq
+
+    codec = "q5_0"
+    if not (hasattr(kq, "moe_pack_tiles")
+            and getattr(kq, "moe_store_seg_supported", lambda *a: False)(codec, D)):
+        pytest.skip("requires moe_pack_tiles and moe_store_seg_supported")
+    monkeypatch.setenv("GMLX_MOE_EXPERT_STORE", "full")
+    monkeypatch.setenv("GMLX_MOE_EXPERT_STORE_WIDE_ROWS", "24")
+    m = _Two(_q4_block(0, codec, codec), _q4_block(10, codec, codec))
+    modules.install_fused_moe_glu(m)
+    if any(type(b).__name__ != "_FusedKQuantMoeBlock" for b in m.layers):
+        pytest.skip("the fused MoE block is not installable in this build")
+    mx.eval(m.parameters())
+    assert es.build_at_load(m) == 2
+
+    x = _x(40)
+    got_block = [_f32(b(x)) for b in m.layers]
+    # Also exercise wide_glu directly with the precomputed inv path.
+    blk = m.layers[0]
+    inds = mx.argmax(blk.gate(x), axis=-1, keepdims=True)
+    inds = mx.broadcast_to(inds, (1, 40, K))
+    got_glu = _f32(es.wide_glu(blk.switch_mlp, x, inds))
+
+    monkeypatch.delattr(kq, "moe_pack_tiles")
+    want_block = [_f32(b(x)) for b in m.layers]
+    want_glu = _f32(es.wide_glu(blk.switch_mlp, x, inds))
+    assert all(np.array_equal(g, w) for g, w in zip(got_block, want_block))
+    assert np.array_equal(got_glu, want_glu)
