@@ -69,11 +69,14 @@ def test_one_row_of_batching_qsa_takes_its_batch_class():
 
 
 @pytest.mark.parametrize("left_padding", [[0, 0], [2]])
-def test_rows_that_keep_their_state_take_no_prompt_batch(left_padding):
+@pytest.mark.parametrize("at", [1, 2, 3, 4])
+def test_rows_that_keep_their_state_take_no_prompt_batch(left_padding, at):
     """A prompt batch of such a model holds one row with no padding
-    (apc_pooling.refuses_prompt_batch); anything else still raises."""
+    (apc_pooling.refuses_prompt_batch); anything else still raises, for
+    each such layer alone among plain ones."""
+    stack = [KVCache(), _row_state_stack()[at], KVCache()]
     with pytest.raises(ValueError, match="does not yet support batching"):
-        _build(_row_state_stack(), left_padding)
+        _build(stack, left_padding)
 
 
 def test_a_list_without_row_state_takes_the_layer_flag():
