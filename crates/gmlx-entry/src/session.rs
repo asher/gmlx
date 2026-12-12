@@ -1029,6 +1029,7 @@ mod tests {
         let mut status = 0;
         // SAFETY: status is valid for the call.
         unsafe { libc::waitpid(pid, &mut status, 0) };
+        RESUMED_PIDS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&p| p != pid);
     }
 
     #[test]
@@ -1060,14 +1061,50 @@ mod tests {
     fn a_sigchld_resumes_again_a_client_whose_resume_was_lost() {
         // On macOS, a reap can see a stop before the kernel suspends the
         // client, and its SIGCONT is then lost. The test makes that state:
-        // it takes the client's stop itself and marks the client resumed, as
-        // such a reap would have. Each SIGCHLD from there must resume it.
+        // reap resumes a first stop and keeps the client as resumed, the
+        // test takes a second stop itself, as such a reap would have, and
+        // each SIGCHLD from there must resume the client.
         let _forks = test_forks().write().unwrap_or_else(|e| e.into_inner());
+        use std::io::BufRead;
         use std::os::unix::process::CommandExt;
-        let child = Command::new("sh").arg("-c").arg("kill -STOP $$; exit 7")
-            .process_group(0).spawn().unwrap();
+        use std::process::Stdio;
+        let mut child = Command::new("sh").arg("-c").arg("kill -STOP $$; echo up; read x; exit 7")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).process_group(0).spawn().unwrap();
         let pid = child.id() as libc::pid_t;
+        let fail = |why: &str| -> ! {
+            kill_child(pid);
+            panic!("{why}");
+        };
         let end = Instant::now() + Duration::from_secs(10);
+        let tracked = || RESUMED_PIDS.lock().unwrap_or_else(|e| e.into_inner()).contains(&pid);
+        while !tracked() && Instant::now() < end {
+            reap(pid, false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if !tracked() {
+            fail("reap did not keep the client as resumed");
+        }
+        // The client says it runs; until then each tick stands for a SIGCHLD.
+        let out = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(out).read_line(&mut line);
+            let _ = tx.send(line);
+        });
+        let mut up = None;
+        while up.is_none() && Instant::now() < end {
+            match rx.recv_timeout(TICK) {
+                Ok(line) => up = Some(line),
+                Err(_) => {
+                    reap(pid, true);
+                }
+            }
+        }
+        if up.as_deref() != Some("up\n") {
+            fail("the client did not resume from its first stop");
+        }
+        forward(pid, libc::SIGSTOP);
         let mut status = 0;
         let mut got = 0;
         while got == 0 && Instant::now() < end {
@@ -1076,10 +1113,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         if got != pid || !libc::WIFSTOPPED(status) {
-            kill_child(pid);
-            panic!("the client did not stop");
+            fail("the client did not stop");
         }
-        RESUMED_PIDS.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
+        // Its stdin ends, so the client exits once it runs again.
+        drop(child.stdin.take());
         let mut code = reap(pid, true);
         let end = Instant::now() + Duration::from_secs(10);
         while code.is_none() && Instant::now() < end {
@@ -1088,7 +1125,6 @@ mod tests {
         }
         if code.is_none() {
             kill_child(pid);
-            RESUMED_PIDS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&p| p != pid);
         }
         assert_eq!(code, Some(7), "the client stayed stopped");
     }
