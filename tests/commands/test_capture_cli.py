@@ -422,6 +422,323 @@ def test_an_adapter_file_that_is_missing_or_named_twice_is_refused(tiny, capsys)
     assert rc == 2 and "is given twice" in io.err
 
 
+def test_sites_capture_matches_in_at_wt_and_streams_to_safetensors(
+        tiny, capsys):
+    from gguf import GGUFReader
+
+    path, files, tmp = tiny
+    out_f32 = str(tmp / "sites-f32.safetensors")
+    out_f16 = str(tmp / "sites-f16.safetensors")
+    common = [path, "--prompts", f"harmful={files['harmful']}",
+              "--prompts", f"harmless={files['harmless']}",
+              "--rows", "harmless", "--sites", "ffn_down,attn_output",
+              "--layers", "0-1", "--positions", "2", "--json"]
+    rc, io = _run(common + ["--f32", "--out", out_f32], capsys)
+    assert rc == 0, io.err
+    res = json.loads(io.out.splitlines()[-1])
+    want_sites = ["blk.0.attn_output", "blk.0.ffn_down",
+                  "blk.1.attn_output", "blk.1.ffn_down"]
+    assert res["sites"] == want_sites
+
+    rc16, io16 = _run(common + ["--out", out_f16], capsys)
+    assert rc16 == 0, io16.err
+
+    arr32, meta32 = mx.load(out_f32, format="safetensors", return_metadata=True)
+    arr16, meta16 = mx.load(out_f16, format="safetensors", return_metadata=True)
+    assert json.loads(meta32["sites"]) == want_sites
+    assert meta32["site_dtype"] == "F32" and meta16["site_dtype"] == "F16"
+    # Verify --rows streaming layout matches harmless.mean.
+    for arr in (arr32, arr16):
+        rows = np.array(arr["harmless.rows"], dtype=np.float32)
+        assert rows.shape == (2, len(_SETS["harmless"]), _HID)
+        assert arr["harmless.rows"].dtype == mx.float16
+        np.testing.assert_allclose(
+            rows.mean(axis=1), np.array(arr["harmless.mean"], dtype=np.float32),
+            rtol=2e-3, atol=2e-3)
+    weights = {t.name: np.array(t.data, dtype=np.float64)
+               for t in GGUFReader(path).tensors}
+    for sname, prompts in _SETS.items():
+        assert arr32[f"{sname}.mean"].shape == (2, _HID)
+        np.testing.assert_array_equal(
+            np.array(arr16[f"{sname}.mean"]), np.array(arr32[f"{sname}.mean"]))
+        for site in want_sites:
+            for side in ("in", "out"):
+                k = f"{sname}.{site}.{side}"
+                assert arr32[k].dtype == mx.float32 and arr16[k].dtype == mx.float16
+                np.testing.assert_array_equal(
+                    np.array(arr16[k]),
+                    np.array(arr32[k], dtype=np.float32).astype(np.float16))
+            x = np.array(arr32[f"{sname}.{site}.in"], dtype=np.float64)
+            y = np.array(arr32[f"{sname}.{site}.out"], dtype=np.float64)
+            assert x.shape[0] == len(prompts) and y.shape == (len(prompts), _HID)
+            w = weights[f"{site}.weight"]
+            rel = np.linalg.norm(x @ w.T - y) / np.linalg.norm(y)
+            assert rel < 2e-3, f"{sname}.{site}: rel err {rel:.2e}"
+
+
+def test_sites_layers_and_adapter_delta(tiny, adapter, capsys):
+    from gguf import GGUFReader
+
+    path, files, tmp = tiny
+    lora, deltas = adapter
+    out = str(tmp / "adapted-sites.safetensors")
+    rc, io = _run([path, "--prompts", f"harmless={files['harmless']}",
+                   "--sites", "ffn_down", "--layers", "0",
+                   "--adapter", f"{lora}:0.5", "--f32", "--out", out], capsys)
+    assert rc == 0, io.err
+    arrays, meta = mx.load(out, format="safetensors", return_metadata=True)
+    assert json.loads(meta["sites"]) == ["blk.0.ffn_down"]
+    assert "harmless.blk.1.ffn_down.in" not in arrays
+    w = {t.name: np.array(t.data, dtype=np.float64)
+         for t in GGUFReader(path).tensors}["blk.0.ffn_down.weight"]
+    w_eff = w + 0.5 * deltas["blk.0.ffn_down.weight"]
+    x = np.array(arrays["harmless.blk.0.ffn_down.in"], dtype=np.float64)
+    y = np.array(arrays["harmless.blk.0.ffn_down.out"], dtype=np.float64)
+    assert np.linalg.norm(x @ w_eff.T - y) / np.linalg.norm(y) < 2e-3
+
+
+def test_sites_argument_and_guard_refusals(tiny, capsys, monkeypatch):
+    from gmlx.commands.capture import (
+        _MmapSafetensors,
+        _check_site_f16,
+        plan_sites,
+        resolve_sites,
+    )
+    from mlx_kquant.nn import KQuantSwitchLinear
+
+    path, files, tmp = tiny
+    base = [path, "--prompts", f"a={files['harmful']}", "--out", str(tmp / "o")]
+    for bad, msg in [
+        (["--layers", "0"], "--layers requires --sites"),
+        (["--f32"], "--f32 requires --sites"),
+        (["--sites", ","], "names no tensor kind"),
+        (["--sites", "ffn_down", "--layers", "2-1"], "start > end"),
+        (["--sites", "ffn_down", "--layers", "abc"], "bad layer index"),
+    ]:
+        with pytest.raises(SystemExit) as e:
+            _run(base + bad, capsys)
+        assert e.value.code == 2 and msg in capsys.readouterr().err
+
+    # Header-only refusals fail before loading the model.
+    rc, io = _run(base + ["--sites", "no_such_site"], capsys)
+    assert rc == 2 and "no tensor of kind 'no_such_site'" in io.err
+    rc, io = _run(base + ["--sites", "attn_q"], capsys)
+    assert rc == 2 and "qk_permute" in io.err
+    rc, io = _run(base + ["--sites", "output_norm"], capsys)
+    assert rc == 2 and "not a block tensor" in io.err
+    rc, io = _run(base + ["--sites", "token_embd"], capsys)
+    assert rc == 2 and "not a block tensor" in io.err
+    rc, io = _run(base + ["--sites", "ffn_down", "--layers", "99"], capsys)
+    assert rc == 2 and "no tensors matched" in io.err
+
+    # Merged-tensor and untied output.weight refusals via plan_sites.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "gmlx.load.adapter.base_tensor_names",
+            lambda _p: {
+                "blk.0.attn_qkv_gate.weight": (("blk.0.attn_qkv.weight", 8),),
+                "output.weight": (("output.weight", 8),),
+            },
+        )
+        with pytest.raises(ValueError, match="merged tensor"):
+            plan_sites(path, "qwen35", ["attn_qkv_gate"])
+        with pytest.raises(ValueError, match="not a block tensor"):
+            plan_sites(path, "llama", ["output"])
+
+    # Non-linear module, routed expert stack and Hadamard-folded refusals.
+    model, _proc, _cfg = _loaded(path)
+    with pytest.raises(ValueError, match="not a supported linear module"):
+        resolve_sites(model, path, "llama", ["attn_norm"], layers={0}, n_layer=2)
+
+    down = model.language_model._model.model.layers[0].mlp.down_proj
+    object.__setattr__(down, "_hadamard", object())
+    with pytest.raises(ValueError, match="Hadamard-folded"):
+        resolve_sites(model, path, "llama", ["ffn_down"], layers={0}, n_layer=2)
+    del down.__dict__["_hadamard"]
+
+    class _FakeSwitch(KQuantSwitchLinear):
+        def __init__(self):
+            pass
+
+    model.language_model._model.model.layers[0].mlp.down_proj = _FakeSwitch()
+    with pytest.raises(ValueError, match="not a SwitchGLU"):
+        resolve_sites(model, path, "llama", ["ffn_down"], layers={0}, n_layer=2)
+
+    # Non-down_proj routed stack and streamed _CPUOffload SwitchGLU are refused.
+    from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
+
+    sw = SwitchGLU(_HID, _HID, 4)
+    model.language_model._model.model.layers[0].mlp.gate_proj = sw.gate_proj
+    with pytest.raises(ValueError, match="only down_proj routed expert sites"):
+        resolve_sites(model, path, "llama", ["ffn_gate"], layers={0}, n_layer=2)
+
+    class _CPUOffloadSwitchGLU(SwitchGLU):
+        pass
+
+    off_sw = _CPUOffloadSwitchGLU(_HID, _HID, 4)
+    object.__setattr__(off_sw, "_kq_cpu_only", True)
+    model.language_model._model.model.layers[0].mlp = off_sw
+    with pytest.raises(ValueError, match="streamed experts"):
+        resolve_sites(model, path, "llama", ["ffn_down"], layers={0}, n_layer=2)
+
+    # Resident _CPUOffload wrapper (no _kq_cpu_only / feeders) resolves cleanly.
+    res_sw = _CPUOffloadSwitchGLU(_HID, _HID, 4)
+    object.__setattr__(res_sw, "_kq_gpu_tokens_default", 1)
+    model.language_model._model.model.layers[0].mlp = res_sw
+    resolved_res = resolve_sites(model, path, "llama", ["ffn_down"], layers={0}, n_layer=2)
+    from gmlx.tune.capture import ExpertSite
+
+    assert isinstance(resolved_res["blk.0.ffn_down"], ExpertSite)
+    assert resolved_res["blk.0.ffn_down"].num_experts == 4
+
+    # Valid SwitchGLU.down_proj resolves to ExpertSite and streams 3D + I32 tensors.
+    good_sw = SwitchGLU(_HID, _HID, 4)
+    model.language_model._model.model.layers[0].mlp = good_sw
+    resolved = resolve_sites(model, path, "llama", ["ffn_down"], layers={0}, n_layer=2)
+
+    assert isinstance(resolved["blk.0.ffn_down"], ExpertSite)
+    assert resolved["blk.0.ffn_down"].num_experts == 4
+
+    out_exp = str(tmp / "expert-stream.safetensors")
+    w_exp = _MmapSafetensors(
+        out_exp,
+        {
+            "a.mean": ("F32", (1, 4)),
+            "a.blk.0.ffn_down_exps.in": ("F16", (2, 2, 3)),
+            "a.blk.0.ffn_down_exps.out": ("F16", (2, 2, 4)),
+            "a.blk.0.ffn_down_exps.experts": ("I32", (2, 2)),
+        },
+        {"expert_sites": json.dumps({"blk.0.ffn_down_exps": 4})},
+    )
+    w_exp.write_array("a.mean", np.zeros((1, 4), dtype=np.float32))
+    w_exp.write_row("a.blk.0.ffn_down_exps.in", 0, np.ones((2, 3), dtype=np.float16))
+    w_exp.write_row("a.blk.0.ffn_down_exps.in", 1, np.full((2, 3), 2.0, dtype=np.float16))
+    w_exp.write_row("a.blk.0.ffn_down_exps.out", 0, np.ones((2, 4), dtype=np.float16))
+    w_exp.write_row("a.blk.0.ffn_down_exps.out", 1, np.full((2, 4), 3.0, dtype=np.float16))
+    w_exp.write_row("a.blk.0.ffn_down_exps.experts", 0, np.array([1, 3], dtype=np.int32))
+    w_exp.write_row("a.blk.0.ffn_down_exps.experts", 1, np.array([0, 2], dtype=np.int32))
+    w_exp.commit()
+    loaded_exp, meta_exp = mx.load(out_exp, format="safetensors", return_metadata=True)
+    assert loaded_exp["a.blk.0.ffn_down_exps.in"].shape == (2, 2, 3)
+    assert loaded_exp["a.blk.0.ffn_down_exps.experts"].dtype == mx.int32
+    np.testing.assert_array_equal(
+        np.array(loaded_exp["a.blk.0.ffn_down_exps.experts"]),
+        np.array([[1, 3], [0, 2]], dtype=np.int32),
+    )
+    assert json.loads(meta_exp["expert_sites"]) == {"blk.0.ffn_down_exps": 4}
+
+    # f16 site overflow guard and mmap bounds + abort cleanup.
+    with pytest.raises(RuntimeError, match="past the float16 range; pass --f32"):
+        _check_site_f16(np.array([70000.0], dtype=np.float32), "a", 1,
+                        "blk.0.ffn_down", "in")
+    out_abort = str(tmp / "abort.safetensors")
+    w = _MmapSafetensors(out_abort, {"a.mean": ("F32", (2, 4))}, {})
+    with pytest.raises(IndexError):
+        w.write_row("a.mean", 2, np.zeros((4,), dtype=np.float32))
+    tmp_file = w.tmp
+    w.abort()
+    assert not os.path.exists(tmp_file) and not os.path.exists(out_abort)
+
+
+def test_routed_expert_run_site_capture_end_to_end_gpu_and_cpu(tmp_path):
+    """End-to-end run_site_capture on a toy SwitchGLU MoE model covering both
+    unsorted (short prompt) and sorted (indices.size >= 64) SwitchGLU paths on
+    the active default device (Metal GPU on Mac, CPU under KQUANT_FORCE_CPU)."""
+    import mlx.nn as nn
+    from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
+    from gmlx.commands.capture import _Emitter, run_site_capture
+    from gmlx.models.vlm_text_only import TextOnlyModel
+    from gmlx.tune.capture import ExpertSite
+
+    dim, hid, n_exp, top_k = 16, 12, 6, 4
+
+    class _MoeLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.router = nn.Linear(dim, n_exp, bias=False)
+            self.switch_mlp = SwitchGLU(dim, hid, n_exp)
+
+        def __call__(self, x, mask=None, cache=None):
+            logits = self.router(x)
+            inds = mx.argpartition(logits, kth=-top_k, axis=-1)[..., -top_k:]
+            scores = mx.softmax(mx.take_along_axis(logits, inds, axis=-1), axis=-1)
+            y = self.switch_mlp(x, inds)
+            return x + (y * scores[..., None]).sum(axis=-2)
+
+    class _Trunk(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(32, dim)
+            self.layers = [_MoeLayer()]
+
+        def __call__(self, inputs, cache=None, keep_last=0):
+            h = self.embed_tokens(inputs)
+            for i, layer in enumerate(self.layers):
+                h = layer(h, cache=None if cache is None else cache[i])
+            return h
+
+    class _LM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _Trunk()
+
+        @property
+        def layers(self):
+            return self.model.layers
+
+        def __call__(self, inputs, cache=None):
+            return self.model(inputs, cache=cache)
+
+    mx.random.seed(19)
+    lm = _LM()
+    mx.eval(lm.parameters())
+    model = TextOnlyModel(lm, config={"model_type": "toy_moe"})
+    w_down = np.array(lm.layers[0].switch_mlp.down_proj.weight, dtype=np.float64)
+    es = ExpertSite(lm.layers[0].switch_mlp, lm.layers[0].switch_mlp.down_proj, n_exp)
+
+    # Short prompt (3 tokens -> 12 pairs < 64, unsorted) and long prompt (20 tokens -> 80 pairs >= 64, sorted).
+    prompts = {"short": [1, 2, 3], "long": list(range(1, 21))}
+    out = str(tmp_path / "moe-sites.safetensors")
+    meta = {
+        "format": "gmlx.capture",
+        "arch": "toy_moe",
+        "sites": json.dumps(["blk.0.ffn_down_exps"]),
+        "expert_sites": json.dumps({"blk.0.ffn_down_exps": n_exp}),
+        "site_dtype": "F32",
+    }
+    import gmlx.commands.capture as cap_mod
+
+    orig_ids = cap_mod.prompt_ids
+    orig_kw = cap_mod.template_kwargs
+    cap_mod.prompt_ids = lambda _m, _p, _c, text, _s, _kw: prompts[text]
+    cap_mod.template_kwargs = lambda _p, _t, _e, _ex: {}
+    try:
+        sizes, n_embd, n_layer = run_site_capture(
+            model, None, {}, [("harmful", ["short", "long"]), ("harmless", ["long", "short"])],
+            positions=1, rows=set(), system=None, think=False, n_layer=1,
+            emit=_Emitter(False), site_mods={"blk.0.ffn_down_exps": es},
+            out_path=out, metadata=meta, f32=True,
+        )
+    finally:
+        cap_mod.prompt_ids = orig_ids
+        cap_mod.template_kwargs = orig_kw
+
+    assert (sizes, n_embd, n_layer) == ({"harmful": 2, "harmless": 2}, dim, 1)
+    arr, got_meta = mx.load(out, format="safetensors", return_metadata=True)
+    assert json.loads(got_meta["expert_sites"]) == {"blk.0.ffn_down_exps": n_exp}
+    for sname in ("harmful", "harmless"):
+        x = np.array(arr[f"{sname}.blk.0.ffn_down_exps.in"], dtype=np.float64)
+        y = np.array(arr[f"{sname}.blk.0.ffn_down_exps.out"], dtype=np.float64)
+        eids = np.array(arr[f"{sname}.blk.0.ffn_down_exps.experts"], dtype=np.int32)
+        assert x.shape == (2, top_k, hid) and y.shape == (2, top_k, dim) and eids.shape == (2, top_k)
+        for pi in range(2):
+            for si in range(top_k):
+                e = int(eids[pi, si])
+                assert 0 <= e < n_exp
+                rel = np.linalg.norm(x[pi, si] @ w_down[e].T - y[pi, si]) / (np.linalg.norm(y[pi, si]) + 1e-12)
+                assert rel < 2e-3, f"{sname}[{pi},{si}] e={e}: rel err {rel:.2e}"
+
+
 @pytest.mark.integration
 def test_smoke_on_a_real_llama_gguf(gguf_index, tmp_path, capsys):
     from helpers import require_arch

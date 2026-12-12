@@ -205,8 +205,19 @@ def _wide(seed):
     return lm, drafter
 
 
-# 41 tokens select from the start; 20 cross the key budget in decode.
-@pytest.mark.parametrize("seed, prompt_len", [(45, 41), (13, 20)])
+def _wide_seeds() -> list[tuple[int, int]]:
+    import mlx_kquant as kq
+
+    # 41 tokens select from the start; 20 cross the key budget in decode.
+    # Random bf16 trajectories depend on the chip's matrix-unit rounding
+    # (NAX on M5 vs SIMDgroup on earlier Apple GPUs), so each family uses
+    # seeds whose greedy reference clears WIDE_TIE_TOL on every step.
+    if getattr(kq, "nax_available", lambda: False)():
+        return [(45, 41), (13, 20)]
+    return [(210, 41), (336, 20)]
+
+
+@pytest.mark.parametrize("seed, prompt_len", _wide_seeds())
 def test_a_wide_round_on_the_gpu_gives_the_plain_tokens(
         seed, prompt_len, monkeypatch):
     """DFly2 rounds on the GPU at the deployed MLA widths: the target's

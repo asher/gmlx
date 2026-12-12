@@ -214,6 +214,11 @@ class RMSNormGatedSigmoid(nn.Module):
 # Hyper-connections
 
 
+def _plain_hc_lin(mod) -> bool:
+    """True when ``mod`` exposes a raw ``weight`` and has no site capture hook."""
+    return "weight" in mod and "_gmlx_site_name" not in mod.__dict__
+
+
 class HyperConnection(nn.Module):
     """Low-rank sigmoid-gated stream mixer (+ optional per-stream inject)."""
 
@@ -236,8 +241,8 @@ class HyperConnection(nn.Module):
         # its own, so the kernels that read one fall back to calling it.
         down, up = self.down, self.up
         inject = self.inject if "inject" in self else None
-        plain = ("weight" in down and "weight" in up
-                 and (inject is None or "weight" in inject))
+        plain = (_plain_hc_lin(down) and _plain_hc_lin(up)
+                 and (inject is None or _plain_hc_lin(inject)))
         # The kernels have no backward: training takes the ops.
         kern = not self.training
         # Keep the one op up to _kq_hc_mix_max_rows() (16, or 32 with tiled
@@ -295,7 +300,7 @@ class HyperConnection(nn.Module):
                        and self._hcepi_nax_ok(h.dtype))
         ni = (_hc_norm_inject_kern(h, self.norm.weight, self.norm.eps,
                                    inject.weight, sig_inj=use_epi_nax)
-              if kern and inject is not None and "weight" in inject else None)
+              if kern and inject is not None and _plain_hc_lin(inject) else None)
         if ni is not None:
             xn, inj_out = ni
             xf = xn.reshape(B, T, hc * D)
@@ -318,7 +323,7 @@ class HyperConnection(nn.Module):
         if inject is None:
             return _hc_mix(up_out, xn)
         inj_out = (_hc_inject_kern(xf, inject.weight)
-                   if kern and "weight" in inject else None)
+                   if kern and _plain_hc_lin(inject) else None)
         if inj_out is None:
             inj_out = inject(xf)
         r = _hc_epi_kern(up_out, xn, inj_out) if kern else None
@@ -333,7 +338,7 @@ class HyperConnection(nn.Module):
         if (self.training or _hc_kerns() is None or hc != 4
                 or D % 1024 != 0 or not (1 <= D // 1024 <= 4)
                 or h_dtype not in (mx.float16, mx.bfloat16)
-                or "inject" not in self or "weight" not in self.inject):
+                or "inject" not in self or not _plain_hc_lin(self.inject)):
             return False
         w_inj = self.inject.weight
         return (w_inj.dtype == mx.float32
@@ -349,7 +354,7 @@ class HyperConnection(nn.Module):
             return False
         if (self.hc != 4 or h_dtype not in (mx.float16, mx.bfloat16)
                 or self.hidden % 64 != 0
-                or "weight" not in self.up or "weight" not in self.down
+                or not _plain_hc_lin(self.up) or not _plain_hc_lin(self.down)
                 or getattr(self.up, "kquant_type", None) != "q8_0"):
             return False
         if (getattr(self.down, "kquant_type", None) is None
@@ -366,7 +371,7 @@ class HyperConnection(nn.Module):
         if self.training or "inject" not in self:
             return None
         inject = self.inject
-        if "weight" not in inject:
+        if not _plain_hc_lin(inject):
             return None
         use_epi_nax = self._hcepi_nax_ok(h.dtype)
         r = _hc_combine_norm_inject_kern(
@@ -483,8 +488,12 @@ class HyperConnection(nn.Module):
         if c is None or c[0] is None or self.training:
             return None
         try:
-            w = (self["norm"]["weight"], self["down"]["weight"],
-                 self["inject"]["weight"], self["up"]["weight"])
+            down, inject, up = self["down"], self["inject"], self["up"]
+            if not (_plain_hc_lin(down) and _plain_hc_lin(inject)
+                    and _plain_hc_lin(up)):
+                return None
+            w = (self["norm"]["weight"], down["weight"],
+                 inject["weight"], up["weight"])
         except KeyError:
             return None
         cw = c[2]
@@ -512,8 +521,8 @@ class HyperConnection(nn.Module):
             return False
         down, up = self.down, self.up
         inject = self.inject if "inject" in self else None
-        if not ("weight" in down and "weight" in up
-                and inject is not None and "weight" in inject):
+        if not (_plain_hc_lin(down) and _plain_hc_lin(up)
+                and inject is not None and _plain_hc_lin(inject)):
             return False
         return self._hcmix_types(mx.float32) is not None
 
@@ -536,8 +545,8 @@ class HyperConnection(nn.Module):
             return None
         down, up = self.down, self.up
         inject = self.inject if "inject" in self else None
-        if not ("weight" in down and "weight" in up
-                and inject is not None and "weight" in inject):
+        if not (_plain_hc_lin(down) and _plain_hc_lin(up)
+                and inject is not None and _plain_hc_lin(inject)):
             return None
         types = self._hcmix_types(h.dtype)
         if types is None:
@@ -2337,6 +2346,7 @@ def _indexer_proj(lin, x: mx.array) -> mx.array:
     indexer only feeds the selection, under stop_gradient, so the kernel
     needs no vjp."""
     if (type(lin) is nn.Linear and "bias" not in lin
+            and "_gmlx_site_name" not in lin.__dict__
             and x.ndim >= 2 and x.shape[-2] <= 16 and x.shape[-1] % 4 == 0
             and (fn := _kq_skinny(x.dtype, lin.weight.dtype)) is not None):
         return fn(x, lin.weight)
@@ -2349,6 +2359,7 @@ def _indexer_proj_rows(lin, x: mx.array):
     not apply. The kernel computes each row as its one-row call does."""
     B, L, K = x.shape
     if (L != 1 or B > 16 or type(lin) is not nn.Linear or "bias" in lin
+            or "_gmlx_site_name" in lin.__dict__
             or K % 4 or (fn := _kq_skinny(x.dtype, lin.weight.dtype)) is None):
         return None
     return fn(x.reshape(1, B, K), lin.weight).reshape(B, 1, -1)
@@ -5095,7 +5106,8 @@ def _plain_moe_kern(block, x: mx.array):
     sw, se = block.switch_mlp, block.shared_expert
     mods = (sw.gate_proj, sw.up_proj, sw.down_proj, se.gate_proj,
             se.up_proj, se.down_proj, block.gate, block.shared_expert_gate)
-    if not all("weight" in m for m in mods):  # a LoRA wrapper has none
+    if (not all("weight" in m for m in mods)
+            or any("_gmlx_site_name" in m.__dict__ for m in mods)):  # a LoRA wrapper or site hook
         return None
     if (vars(type(sw)).get("_kq_offload_base") is not None
             and not sw._kq_plain_call(T)):
@@ -5583,7 +5595,9 @@ def _layer_has_lora(layer) -> bool:
     for m in layer.modules():
         if isinstance(m, (LoRAKQuantLinear, LoRAKQuantEmbedding)):
             return True
-        if getattr(m, "_kq_lora", None) is not None:
+        if (getattr(m, "_kq_lora", None) is not None
+                or "_gmlx_site_name" in m.__dict__
+                or "_gmlx_expert_site_name" in m.__dict__):
             return True
     return False
 
@@ -7490,7 +7504,9 @@ class Qwen4ExpModel(nn.Module):
         # Read once a forward, so the records off cost a layer one test; a
         # weight swap inside a layer call still turns them off at once.
         decode = (_DECODE_FUSED is not False and gdn_sink is None and T == 1
-                  and 1 <= B <= 16 and _decode_fused(B))
+                  and 1 <= B <= 16 and _decode_fused(B)
+                  and not any("_gmlx_capture_idx" in ly.__dict__
+                              for ly in self.layers))
         db = None
         if (vb is None and decode and not self.training
                 and not _prof_on(1) and not _VERIFY_BLOCKED):

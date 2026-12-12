@@ -250,8 +250,11 @@ def test_train_loads_flash_next_without_the_expert_store(monkeypatch, tmp_path):
     import gmlx.load.loadlog as loadlog
     import gmlx.load.preflight as preflight
 
-    if not hasattr(kq, "moe_store_pack"):
-        pytest.skip("this mlx-kquant has no expert store")
+    if not hasattr(kq, "moe_store_pack") or not (
+        kq.moe_store_supported("q4_k", "q4_k")
+        and kq.moe_store_supported("q8_0", "q8_0")
+    ):
+        pytest.skip("this GPU or mlx-kquant has no expert store for q4_k/q8_0")
     monkeypatch.delenv("GMLX_MOE_EXPERT_STORE", raising=False)
     # The store's process registry, for this test's loads only.
     for name, empty in (("_BLOCKS", []), ("_DONE", []), ("_GONE", set()),
