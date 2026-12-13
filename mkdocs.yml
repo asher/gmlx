@@ -141,6 +141,7 @@ nav:
           - streaming.md
           - long-context.md
           - lora.md
+          - capture.md
           - Model guides:
               - granite-switch.md
               - lfm3.md
