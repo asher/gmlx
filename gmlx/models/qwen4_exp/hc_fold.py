@@ -839,9 +839,17 @@ def fold_form():
     Metal) and the default device is the GPU, else None: the regrouped
     form where kq's would be its default on a GPU with the tensor-op units
     and ``GMLX_Q4_HC_REGROUP`` is not off, else kq_form(). Read once, by
-    the model's load (prepare_runtime) on the GPU, or at the first use on
-    the GPU of a model loaded off it."""
-    if _kernels() is None or mx.default_device().type != mx.DeviceType.gpu:
+    the model's load (prepare_runtime)."""
+    if mx.default_device().type != mx.DeviceType.gpu:
+        return None
+    return lever_form()
+
+
+def lever_form():
+    """fold_form's answer on the GPU, read from the levers as they stand
+    without asking the default device: what a load off the GPU keeps for
+    its first call on it."""
+    if _kernels() is None:
         return None
     from gmlx.envflags import env_bool
     form = kq_form()

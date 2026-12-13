@@ -66,6 +66,7 @@ from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU, SwitchLinear
 from . import verify_bound as _vb
 from .hc_jit import hc_jit_mix as _hc_jit_mix
 from .hc_fold import fold_form as _hc_fold_form
+from .hc_fold import lever_form as _hc_lever_form
 from .hc_fold import plan as _hc_fold_plan
 from .hc_fold import run as _hc_fold_run
 
@@ -474,9 +475,9 @@ class HyperConnection(nn.Module):
         return r[1]
 
     def arm_fold(self, form) -> None:
-        """Keep ``form`` (hc_fold.fold_form, read at load, or at the first
-        fold on the GPU for ``_FOLD_LATER``) for this mixer's fold; None
-        turns it off. The plan is built at the first fold, as
+        """Keep ``form`` (hc_fold.fold_form, read at load; a ``_FoldLater``
+        holds it until the first fold on the GPU) for this mixer's fold;
+        None turns it off. The plan is built at the first fold, as
         the readers' cast it depends on is (``_readers_cast``, kept for the
         verify epoch from its first read), and again only when the weights
         or the epoch change."""
@@ -507,11 +508,9 @@ class HyperConnection(nn.Module):
                 or cw[3] is not w[3]):
             if not _on_gpu():
                 return None
-            if c[0] is _FOLD_LATER:
-                c = (_hc_fold_form(), None, None, None)
+            if type(c[0]) is _FoldLater:
+                c = (c[0].form, None, None, None)
                 self.__dict__["_fold"] = c
-                if c[0] is None:
-                    return None
             plan = None
             if self._hcmix_types(mx.float32) is not None:
                 narrow = (w[0].dtype == mx.bfloat16
@@ -6247,21 +6246,21 @@ def _fused_qsa_whole_dense(layer, h, c, table):
     key = _whole_d_key(h.shape, h.dtype, c, cap)
     rec = table.get(key)
     if rec is None:
-        _vb.note(layer, "dense new layout")
         if not _on_gpu():
             return None
+        _vb.note(layer, "dense new layout")
         table[key] = "plain" if _layer_has_lora(layer) else False
         return None
     if rec == "plain":
         _vb.note(layer, "dense plain")
+        return None
+    if rec is False and not _on_gpu():
         return None
     _vb.note(layer, "dense whole" if rec is not False else "dense recorded")
     W.own(c)
     p = W.params(vals)
     ins = [h, c._kt, c._vt, c._it, c._kb, c._vb, p]
     if rec is False:
-        if not _on_gpu():
-            return None
         table[key] = "plain"
         try:
             outs = W.dense_graph(layer, h, c, p, vals, cap)
@@ -6317,21 +6316,21 @@ def _fused_qsa_whole(layer, h, c, mask, positions, table):
     key = _whole_key(h.shape, h.dtype, c, L)
     rec = table.get(key)
     if rec is None:
-        _vb.note(layer, "new layout")
         if not _on_gpu():
             return None
+        _vb.note(layer, "new layout")
         table[key] = "plain" if _layer_has_lora(layer) else False
         return None
     if rec == "plain":
         _vb.note(layer, "plain")
+        return None
+    if rec is False and not _on_gpu():
         return None
     _vb.note(layer, "whole" if rec is not False else "recorded")
     W.ensure_block_tail(c, vals[3])
     W.own(c)
     p = W.params(vals)
     if rec is False:
-        if not _on_gpu():
-            return None
         table[key] = "plain"
         try:
             outs = W.graph(layer, h, c, p, vals)
@@ -7253,19 +7252,32 @@ def prepare_runtime(model) -> dict:
 
 
 _UNSET = object()
-# The fold's form where the load ran off the GPU: the model and each mixer
-# read it at their first use on the GPU.
-_FOLD_LATER = object()
+
+
+class _FoldLater:
+    """The fold's form of a load off the GPU (hc_fold.lever_form, read at
+    load), which the model and each mixer take up at their first use on
+    the GPU."""
+
+    __slots__ = ("form",)
+
+    def __init__(self, form):
+        self.form = form
 
 
 def arm_fold(model, form=_UNSET) -> int:
     """Read the fold's form once (hc_fold.fold_form: ``GMLX_Q4_HC_FOLD``
     and kq's ``KQ_HC_*`` levers as they stand at load) and arm every
     one-row mixer of the model with it; ``form`` sets it instead (None
-    turns the fold off). A load off the GPU arms ``_FOLD_LATER``, so the
-    form is read at the first use on the GPU. Returns the mixers armed."""
+    turns the fold off). A load off the GPU reads the levers the same way
+    and holds the form in a ``_FoldLater`` until the first use on the GPU.
+    Returns the mixers armed on the GPU."""
     if form is _UNSET:
-        form = _hc_fold_form() if _on_gpu() else _FOLD_LATER
+        if _on_gpu():
+            form = _hc_fold_form()
+        else:
+            form = _hc_lever_form()
+            form = _FoldLater(form) if form is not None else None
     n = 0
     for m in model.modules():
         if isinstance(m, Qwen4ExpModel):
@@ -7274,7 +7286,7 @@ def arm_fold(model, form=_UNSET) -> int:
         elif isinstance(m, DecoderLayer):
             m.hc_attn.arm_fold(form)
             m.hc_ffn.arm_fold(form)
-            n += 2 if form is not None and form is not _FOLD_LATER else 0
+            n += 2 if form is not None and type(form) is not _FoldLater else 0
     return n
 
 
@@ -7517,12 +7529,12 @@ class Qwen4ExpModel(nn.Module):
         self._qsa_dense_batch = (bool(attn) and attn[0].ratio > 0
                                  and not self._all_qsa)
 
-    def _fold_form_later(self):
-        """The fold's form of a model loaded off the GPU: read and kept at
-        the first call on the GPU, None before it."""
+    def _fold_form_later(self, later):
+        """The fold's form of a model loaded off the GPU: kept from the
+        first call on the GPU, None before it."""
         if not _on_gpu():
             return None
-        form = _hc_fold_form()
+        form = later.form
         self.__dict__["_hc_fold"] = form
         self.__dict__.pop("_hc_fold_next", None)
         return form
@@ -7622,8 +7634,8 @@ class Qwen4ExpModel(nn.Module):
         fold = (self.__dict__.get("_hc_fold") if gdn_sink is None
                 and T == 1 and B == 1 and not pipeline
                 and not vpipe and not self.training else None)
-        if fold is _FOLD_LATER:
-            fold = self._fold_form_later()
+        if type(fold) is _FoldLater:
+            fold = self._fold_form_later(fold)
         nxt = self._fold_next() if fold is not None else None
         hc_max = _kq_hc_mix_max_rows()
         kq_fold = ((gdn_sink is None or B > 1) and 1 <= B * T <= hc_max
