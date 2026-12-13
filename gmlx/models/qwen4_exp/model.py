@@ -468,6 +468,8 @@ class HyperConnection(nn.Module):
             layer = layer() if layer is not None else None
             r = (_VERIFY_EPOCH,
                  layer is not None and _mixed_row_readers_cast(layer, which))
+            if not _on_gpu():
+                return r[1]
             self.__dict__["_hcmix_readers"] = r
         return r[1]
 
@@ -7492,6 +7494,8 @@ class Qwen4ExpModel(nn.Module):
             c = (_VERIFY_EPOCH, tuple(
                 i + 1 < len(ls) and "ple" not in ls[i + 1]
                 and ls[i + 1].hc_attn.foldable() for i in range(len(ls))))
+            if not _on_gpu():
+                return c[1]
             self.__dict__["_hc_fold_next"] = c
         return c[1]
 
@@ -7504,6 +7508,8 @@ class Qwen4ExpModel(nn.Module):
             c = (_VERIFY_EPOCH, tuple(
                 i + 1 < len(ls) and "ple" not in ls[i + 1]
                 and ls[i + 1].hc_attn.kq_foldable() for i in range(len(ls))))
+            if not _on_gpu():
+                return c[1]
             self.__dict__["_hc_kq_fold_next"] = c
         return c[1]
 

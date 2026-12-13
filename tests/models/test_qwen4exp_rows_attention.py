@@ -7,6 +7,8 @@ kernel does not serve keep the gathered path."""
 from __future__ import annotations
 
 import functools
+import weakref
+from types import SimpleNamespace
 
 import mlx.core as mx
 import pytest
@@ -262,9 +264,57 @@ def _kernel_choices(monkeypatch, cpu_first):
 
 @gpu_only
 def test_a_first_ask_off_the_gpu_turns_no_kernel_off(monkeypatch):
-    """A thread on the CPU that touches the model first, such as a
-    training step, leaves the GPU's kernel choices as a fresh process
-    makes them."""
+    """A forward on the CPU before the first on the GPU leaves the GPU's
+    kernel choices as a fresh process makes them."""
     want = _kernel_choices(monkeypatch, cpu_first=False)
     assert want[0] is not None and want[-1] is not None
     assert _kernel_choices(monkeypatch, cpu_first=True) == want
+
+
+class _Layer:
+    """The part of a decoder layer the fold tables read: no PLE block and
+    its attention mixer."""
+
+    def __init__(self, mixer):
+        self.hc_attn = mixer
+
+    def __contains__(self, name):
+        return False
+
+
+def _epoch_answers(cpu_first):
+    """A fresh mixer's readers cast and fold plan, and a two-layer model's
+    fold tables, asked on the GPU, after a first round on the CPU when
+    ``cpu_first``."""
+    m = _mixer()
+    owner = _Layer(m)
+    m.__dict__["_hcmix_owner"] = (weakref.ref(owner), "attn")
+    m.arm_fold("form")
+    model = SimpleNamespace(layers=[_Layer(_mixer()), owner])
+
+    def ask():
+        return (m._readers_cast(), m._fold_plan(),
+                q4.Qwen4ExpModel._fold_next(model),
+                q4.Qwen4ExpModel._kq_fold_next(model))
+
+    if cpu_first:
+        dev = mx.default_device()
+        mx.set_default_device(mx.cpu)
+        try:
+            ask()
+        finally:
+            mx.set_default_device(dev)
+    return ask()
+
+
+@gpu_only
+def test_the_epoch_caches_keep_no_answer_made_off_the_gpu(monkeypatch):
+    """A mixer's readers cast and fold plan and the model's fold tables
+    are kept for the verify epoch, and an answer made on the CPU first is
+    not among them."""
+    monkeypatch.setattr(q4, "_mixed_row_readers_cast",
+                        lambda layer, which: q4._on_gpu())
+    monkeypatch.setattr(q4, "_hc_fold_plan", lambda *a: "plan")
+    want = _epoch_answers(cpu_first=False)
+    assert want[:3] == (True, "plan", (True, False))
+    assert _epoch_answers(cpu_first=True) == want
