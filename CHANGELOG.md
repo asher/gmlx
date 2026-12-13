@@ -28,6 +28,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   together under a raised decode batch, where output varied.
 - Vision towers with attention heads of 72 or 80, as in SigLIP and Qwen2.5-VL,
   run the same attention kernel whatever ran first in the process.
+- Qwen4 Exp models keep their GPU kernels after the model first runs on the
+  CPU in the same process, where they fell back to slower paths.
 - Mamba-2 layers with a state size off a multiple of 32 decode right on the
   GPU, where the decode step dropped part of the state.
 - DeepSeek-V4.1 answers prompts that run 3 to 128 tokens past a multiple

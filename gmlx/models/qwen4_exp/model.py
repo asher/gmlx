@@ -1847,6 +1847,14 @@ class GatedDeltaNet(nn.Module):
 
 
 _KQ_TOPK_UNSET = object()
+
+
+def _on_gpu() -> bool:
+    """Whether the default device is the GPU. The kq ops below run there
+    only, so a resolver asked elsewhere answers None and keeps nothing: a
+    first use off the GPU must not turn a kernel off for the process."""
+    return mx.default_device().type == mx.DeviceType.gpu
+
 _kq_topk_fn = _KQ_TOPK_UNSET
 _kq_indexer_topk_fn = _KQ_TOPK_UNSET
 _kq_batch_sparse_fns = _KQ_TOPK_UNSET
@@ -1863,6 +1871,8 @@ def _kq_hc():
     None (eager op chain). ``GMLX_Q4_HC_FUSED=0`` disables."""
     global _kq_hc_fns
     if _kq_hc_fns is _KQ_TOPK_UNSET:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fns = None
         if env_bool("GMLX_Q4_HC_FUSED", True):
@@ -1887,6 +1897,8 @@ def _kq_hc_mix():
     disables."""
     global _kq_hc_mix_fn
     if _kq_hc_mix_fn is _KQ_TOPK_UNSET:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fn = None
         if _kq_hc() is not None and env_bool("GMLX_Q4_HC_MIX", True):
@@ -1909,6 +1921,8 @@ def _kq_hc_mix_max_rows() -> int:
     fold_prefill NAX wins from T=64), else 16."""
     global _kq_hc_mix_tiled
     if _kq_hc_mix_tiled is None:
+        if not _on_gpu():
+            return 16
         ok = False
         if _kq_hc_mix() is not None:
             import mlx_kquant as _kq
@@ -1921,6 +1935,8 @@ def _kq_hc_epi_has_nax() -> bool:
     """True when kq.hc_lowrank_epilogue includes the NAX prefill kernel."""
     global _kq_hc_epi_nax
     if _kq_hc_epi_nax is None:
+        if not _on_gpu():
+            return False
         ok = False
         if _kq_hc() is not None:
             import mlx_kquant as _kq
@@ -1936,6 +1952,8 @@ def _kq_hc_mix_can_combine() -> bool:
     includes the half-float front_fn/epilogue_mma fast paths)."""
     global _kq_hc_mix_combines
     if _kq_hc_mix_combines is None:
+        if not _on_gpu():
+            return False
         ok = False
         if _kq_hc_mix() is not None:
             import mlx_kquant as _kq
@@ -1949,6 +1967,8 @@ def _kq_hc_mix_can_combine_half() -> bool:
     half-float streams."""
     global _kq_hc_mix_combines_half
     if _kq_hc_mix_combines_half is None:
+        if not _on_gpu():
+            return False
         ok = False
         if _kq_hc_mix_can_combine():
             import mlx_kquant as _kq
@@ -2054,6 +2074,8 @@ def _kq_paged():
     (probed once with a dry call)."""
     global _kq_paged_fn
     if _kq_paged_fn is _KQ_TOPK_UNSET:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fn = None
         if env_bool("GMLX_Q4_QSA_PAGED_SDPA", True):
@@ -2081,6 +2103,8 @@ def _kq_bs_prefill():
     (dense-masked stock FA). ``GMLX_Q4_QSA_BS_PREFILL=0`` disables."""
     global _kq_bs_fn
     if _kq_bs_fn is _KQ_TOPK_UNSET:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fn = None
         if env_bool("GMLX_Q4_QSA_BS_PREFILL", True):
@@ -2104,6 +2128,8 @@ def _kq_paged_rows():
     gathered path). ``GMLX_Q4_QSA_ROWS_SDPA=0`` disables."""
     global _kq_rows_fn
     if _kq_rows_fn is _KQ_TOPK_UNSET:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fn = None
         if env_bool("GMLX_Q4_QSA_ROWS_SDPA", True):
@@ -2207,6 +2233,8 @@ def _kq_score_wide() -> bool:
     key tail in one call. Probed once with a call that builds no work."""
     global _kq_score_wide_ok
     if _kq_score_wide_ok is None:
+        if not _on_gpu():
+            return False
         ok = False
         try:
             import mlx_kquant as _kq
@@ -2228,6 +2256,8 @@ def _kq_topk():
     argpartition). ``GMLX_Q4_QSA_KQ_TOPK=0`` disables."""
     global _kq_topk_fn
     if _kq_topk_fn is _KQ_TOPK_UNSET:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fn = None
         if env_bool("GMLX_Q4_QSA_KQ_TOPK", True):
@@ -2292,6 +2322,8 @@ def _kq_score():
     shape check on the host validator)."""
     global _kq_score_fn
     if _kq_score_fn is _KQ_TOPK_UNSET:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fn = None
         if env_bool("GMLX_Q4_QSA_KQ_SCORE", True):
@@ -2321,6 +2353,8 @@ def _kq_skinny(xdt, wdt):
     ``GMLX_KQ_SKINNY=0`` disables."""
     key = (xdt, wdt)
     if key not in _kq_skinny_dtypes:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fn = None
         if (env_bool("GMLX_KQ_SKINNY", True)

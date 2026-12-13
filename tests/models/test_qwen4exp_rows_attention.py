@@ -195,3 +195,46 @@ def test_rows_kernel_prefill_matches_block_sparse(monkeypatch, dtype):
         a, b = a.astype(mx.float32), b.astype(mx.float32)
         rel = float(mx.sqrt(((a - b) ** 2).sum() / (b ** 2).sum()))
         assert rel < REL_BOUND[dtype], (n, rel)
+
+
+_RESOLVED = ("_kq_hc_fns", "_kq_hc_mix_fn", "_kq_paged_fn", "_kq_bs_fn",
+             "_kq_rows_fn", "_kq_topk_fn", "_kq_score_fn")
+_PROBED = ("_kq_hc_mix_tiled", "_kq_hc_epi_nax", "_kq_hc_mix_combines",
+           "_kq_hc_mix_combines_half", "_kq_score_wide_ok")
+
+
+def _kernel_choices(monkeypatch, cpu_first):
+    """What the kq resolvers answer on the GPU from a fresh process state,
+    after a first round of asks on the CPU when ``cpu_first``."""
+    for name in _RESOLVED:
+        monkeypatch.setattr(q4, name, q4._KQ_TOPK_UNSET)
+    for name in _PROBED:
+        monkeypatch.setattr(q4, name, None)
+    monkeypatch.setattr(q4, "_kq_skinny_dtypes", {})
+
+    def ask():
+        return [q4._kq_hc(), q4._kq_hc_mix(), q4._kq_paged(),
+                q4._kq_bs_prefill(), q4._kq_paged_rows(), q4._kq_topk(),
+                q4._kq_score(), q4._kq_skinny(mx.bfloat16, mx.bfloat16),
+                q4._kq_hc_mix_max_rows(), q4._kq_hc_epi_has_nax(),
+                q4._kq_hc_mix_can_combine(), q4._kq_hc_mix_can_combine_half(),
+                q4._kq_score_wide()]
+
+    if cpu_first:
+        dev = mx.default_device()
+        mx.set_default_device(mx.cpu)
+        try:
+            ask()
+        finally:
+            mx.set_default_device(dev)
+    return ask()
+
+
+@gpu_only
+def test_a_first_ask_off_the_gpu_turns_no_kernel_off(monkeypatch):
+    """A thread on the CPU that touches the model first, such as a
+    training step, leaves the GPU's kernel choices as a fresh process
+    makes them."""
+    want = _kernel_choices(monkeypatch, cpu_first=False)
+    assert want[0] is not None
+    assert _kernel_choices(monkeypatch, cpu_first=True) == want
