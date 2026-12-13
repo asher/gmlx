@@ -135,7 +135,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the page cache: its per-layer table stays in memory until room is needed.
 - Qwen4 decodes about 10% faster with one request and no drafter on an M5
   Ultra, and a near-tied token can differ from earlier releases on M5 GPUs.
-- Requires mlx-kquant 0.5.20.
+- Requires mlx-kquant 0.5.22.
 
 ### Fixed
 
