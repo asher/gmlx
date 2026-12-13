@@ -197,34 +197,64 @@ def test_rows_kernel_prefill_matches_block_sparse(monkeypatch, dtype):
         assert rel < REL_BOUND[dtype], (n, rel)
 
 
+
 _RESOLVED = ("_kq_hc_fns", "_kq_hc_mix_fn", "_kq_paged_fn", "_kq_bs_fn",
              "_kq_rows_fn", "_kq_topk_fn", "_kq_score_fn")
 _PROBED = ("_kq_hc_mix_tiled", "_kq_hc_epi_nax", "_kq_hc_mix_combines",
-           "_kq_hc_mix_combines_half", "_kq_score_wide_ok")
+           "_kq_hc_mix_combines_half", "_kq_score_wide_ok",
+           "_kq_hc_mix_narrows", "_hc_float_kerns_cache",
+           "_kv_gather_kernel", "_kv_gather_sel_kernel", "_norm_rope_kernel",
+           "_ple_hash_kernel")
+
+
+def _mixer():
+    """A bfloat16 HyperConnection the kq mixer reads, as a loaded layer
+    holds one."""
+    mx.random.seed(0)
+    m = q4.HyperConnection(128, 4, 32, 1e-6)
+    k = 512
+    m.norm.weight = (1.0 + 0.1 * mx.random.normal((k,))).astype(mx.bfloat16)
+    m.down.weight = (0.02 * mx.random.normal((32, k))).astype(mx.bfloat16)
+    m.up.weight = (0.05 * mx.random.normal((k, 32))).astype(mx.bfloat16)
+    m.inject.weight = (0.02 * mx.random.normal((4, k))).astype(mx.float32)
+    m.eval()
+    mx.eval(m.parameters())
+    return m
 
 
 def _kernel_choices(monkeypatch, cpu_first):
-    """What the kq resolvers answer on the GPU from a fresh process state,
-    after a first round of asks on the CPU when ``cpu_first``."""
+    """What the kq resolvers, the kernel caches and a mixer module answer
+    on the GPU from a fresh process state, after a first round of asks
+    and a mixer forward on the CPU when ``cpu_first``."""
     for name in _RESOLVED:
         monkeypatch.setattr(q4, name, q4._KQ_TOPK_UNSET)
     for name in _PROBED:
         monkeypatch.setattr(q4, name, None)
     monkeypatch.setattr(q4, "_kq_skinny_dtypes", {})
+    m = _mixer()
 
     def ask():
-        return [q4._kq_hc(), q4._kq_hc_mix(), q4._kq_paged(),
-                q4._kq_bs_prefill(), q4._kq_paged_rows(), q4._kq_topk(),
-                q4._kq_score(), q4._kq_skinny(mx.bfloat16, mx.bfloat16),
-                q4._kq_hc_mix_max_rows(), q4._kq_hc_epi_has_nax(),
-                q4._kq_hc_mix_can_combine(), q4._kq_hc_mix_can_combine_half(),
-                q4._kq_score_wide()]
+        found = [q4._kq_hc(), q4._kq_hc_mix(), q4._kq_paged(),
+                 q4._kq_bs_prefill(), q4._kq_paged_rows(), q4._kq_topk(),
+                 q4._kq_score(), q4._kq_skinny(mx.bfloat16, mx.bfloat16),
+                 q4._kq_hc_mix_max_rows(), q4._kq_hc_epi_has_nax(),
+                 q4._kq_hc_mix_can_combine(),
+                 q4._kq_hc_mix_can_combine_half(), q4._kq_score_wide(),
+                 q4._hc_mix_narrow()]
+        # A Metal kernel object is made anew in a fresh state: only
+        # whether there is one counts.
+        found += [k() is not None for k in (
+            q4._hc_float_kerns, q4._kv_gather, q4._kv_gather_sel,
+            q4._norm_rope, q4._ple_hash)]
+        found.append(m._hcmix_types(mx.float32))
+        return found
 
     if cpu_first:
         dev = mx.default_device()
         mx.set_default_device(mx.cpu)
         try:
             ask()
+            mx.eval(m(mx.random.normal((1, 1, 4, 128))))
         finally:
             mx.set_default_device(dev)
     return ask()
@@ -236,5 +266,5 @@ def test_a_first_ask_off_the_gpu_turns_no_kernel_off(monkeypatch):
     training step, leaves the GPU's kernel choices as a fresh process
     makes them."""
     want = _kernel_choices(monkeypatch, cpu_first=False)
-    assert want[0] is not None
+    assert want[0] is not None and want[-1] is not None
     assert _kernel_choices(monkeypatch, cpu_first=True) == want

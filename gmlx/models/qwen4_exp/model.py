@@ -425,6 +425,8 @@ class HyperConnection(nn.Module):
         per module like ``_hclr_ok``."""
         types = self.__dict__.get("_hcmix_cache")
         if types is None:
+            if not _on_gpu():
+                return None
             types = False
             codecs = _kq_hc_mix_codecs()
             half = self.norm.weight.dtype
@@ -500,6 +502,8 @@ class HyperConnection(nn.Module):
         if (c[1] != _VERIFY_EPOCH or cw is None or cw[0] is not w[0]
                 or cw[1] is not w[1] or cw[2] is not w[2]
                 or cw[3] is not w[3]):
+            if not _on_gpu():
+                return None
             plan = None
             if self._hcmix_types(mx.float32) is not None:
                 narrow = (w[0].dtype == mx.bfloat16
@@ -727,6 +731,8 @@ def _hc_float_kerns():
     """The decode-width float-weight HC kernels (front, epilogue), or None."""
     global _hc_float_kerns_cache
     if _hc_float_kerns_cache is None:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         if (env_bool("GMLX_Q4_HC_FLOAT_KERN", True)
                 and mx.metal.is_available()
@@ -1850,9 +1856,10 @@ _KQ_TOPK_UNSET = object()
 
 
 def _on_gpu() -> bool:
-    """Whether the default device is the GPU. The kq ops below run there
-    only, so a resolver asked elsewhere answers None and keeps nothing: a
-    first use off the GPU must not turn a kernel off for the process."""
+    """Whether the default device is the GPU. The kq ops and Metal kernels
+    of this model run there only, so a resolver or probe asked elsewhere
+    answers its fallback and keeps nothing: a first use off the GPU must
+    not turn a kernel off for the process or the module."""
     return mx.default_device().type == mx.DeviceType.gpu
 
 _kq_topk_fn = _KQ_TOPK_UNSET
@@ -1998,6 +2005,8 @@ def _hc_mix_narrow() -> bool:
     ``invalidate_verify_compile()``."""
     global _kq_hc_mix_narrows
     if _kq_hc_mix_narrows is None:
+        if not _on_gpu():
+            return False
         ok = False
         if _kq_hc_mix() is not None:
             import mlx_kquant as _kq
@@ -2724,6 +2733,8 @@ def _kv_gather_sel():
     ``GMLX_Q4_GATHER_SEL=0`` disables."""
     global _kv_gather_sel_kernel
     if _kv_gather_sel_kernel is None:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         if (mx.default_device().type == mx.DeviceType.gpu
                 and env_bool("GMLX_Q4_GATHER_SEL", True)):
@@ -2737,6 +2748,8 @@ def _kv_gather():
     """The fused two-segment gather kernel, or None (take and where)."""
     global _kv_gather_kernel
     if _kv_gather_kernel is None:
+        if not _on_gpu():
+            return None
         if mx.default_device().type == mx.DeviceType.gpu:
             _kv_gather_kernel = _make_kv_gather_kernel()
         else:
@@ -2894,6 +2907,8 @@ def _norm_rope():
     ``GMLX_Q4_QSA_NORM_ROPE=0`` disables."""
     global _norm_rope_kernel
     if _norm_rope_kernel is None:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         if (mx.default_device().type == mx.DeviceType.gpu
                 and env_bool("GMLX_Q4_QSA_NORM_ROPE", True)):
@@ -5336,6 +5351,8 @@ def _ple_hash():
     ``GMLX_Q4_PLE_FUSED_HASH=0`` disables."""
     global _ple_hash_kernel
     if _ple_hash_kernel is None:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         if (env_bool("GMLX_Q4_PLE_FUSED_HASH", True)
                 and mx.default_device().type == mx.DeviceType.gpu):
