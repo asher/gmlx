@@ -328,6 +328,7 @@ has a full procedure and the values that passed it on four models.
 | `--stream-experts` with `--speculative` | Works. Automatic speculation stays off under streaming. |
 | `stream` with `speculative` on a server entry | The model loads streamed, without speculation. |
 | A lossy setting with speculative decoding | Automatic speculation turns off. Chat refuses an explicit `--speculative`. |
+| `gmlx capture --sites` on streamed MoE | Works. Captures `ffn_down_exps` from the active stream. See [Activation capture](capture.md#routed-experts-on-moe-models). |
 
 ## Serving a streamed model
 

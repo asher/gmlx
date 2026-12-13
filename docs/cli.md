@@ -1102,7 +1102,9 @@ in the formats mlx-lm's trainer accepts.
 
 `gmlx capture` runs sets of prompts through a model and records the
 residual stream after each decoder block. Steering and interpretability
-tools read the output, a safetensors file.
+tools read the output, a safetensors file. See
+[Activation capture and steering](capture.md) for worked workflows on
+linear probing, closed-form LoRA editing and routed-expert capture.
 
 ```sh
 gmlx capture model.gguf --prompts harmful=harmful.jsonl \

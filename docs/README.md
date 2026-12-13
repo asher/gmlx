@@ -101,6 +101,8 @@ These pages are the starting points:
   context with rope scaling.
 - [LoRA adapters](lora.md): Training an adapter, serving several on one
   base model and mixing them per request.
+- [Activation capture and steering](capture.md): Residual probing,
+  closed-form LoRA editing on dense and MoE models, and KLD drift checks.
 - [Granite Switch](granite-switch.md): IBM's chat model with built-in
   safety and decision adapters, and audio through its speech companion.
 - [LFM3](lfm3.md): Liquid AI's small models that hear, see and speak, for
