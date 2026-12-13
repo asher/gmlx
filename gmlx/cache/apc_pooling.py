@@ -643,14 +643,25 @@ def install_batched_cachelist_admission() -> None:
             return cache_a
         # Imported here: a function this one closes over counts as a
         # wrapper of the name it replaces (gmlx.upstream.claims).
+        import mlx.core as mx
+
+        from gmlx._vendor.mlx_vlm.generate.ar import _collect_no_copy_eval
+
         from .kv_append import eval_cache
 
         extended = []
+        # Pooled ArraysCache and row-list caches do not allocate temporary
+        # whole-layer copies; evaluate them in one batch instead of syncing
+        # once per layer.
+        batched_eval = []
         for ca, cb in zip(cache_a, cache_b):
             ca = _promote(ca)
             ca.extend(_promote(cb))
-            eval_cache(ca)
+            if not _collect_no_copy_eval(ca, batched_eval):
+                eval_cache(ca)
             extended.append(ca)
+        if batched_eval:
+            mx.eval(batched_eval)
         return extended
 
     _extend_cache.__dict__["_kq_batched_cachelist"] = True

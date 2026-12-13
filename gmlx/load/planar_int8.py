@@ -317,12 +317,20 @@ def _pi8_seg_glu_down(
     t_tokens, top_k = inds.shape
     rows = t_tokens * top_k
 
-    inds_flat = inds.reshape(-1)
-    order = mx.argsort(inds_flat)
-    sorted_e = inds_flat[order].astype(mx.uint32)
-    x_rows = (order // top_k).astype(mx.uint32)
-    tr = 32 if t_tokens <= 512 else 64
-    tmap, cnt = kq.expert_tile_map(sorted_e, e, tile_rows=tr)
+    pack_fn = getattr(kq, "moe_pack_tiles", None)
+    if pack_fn is not None:
+        tr = 16 if t_tokens <= 256 else (32 if t_tokens <= 512 else 64)
+        idx_p = (inds if inds.dtype in (mx.uint32, mx.int32)
+                 else inds.astype(mx.uint32))
+        tmap, cnt, x_rows, inv_order = pack_fn(idx_p, e, tile_rows=tr)
+    else:
+        inds_flat = inds.reshape(-1)
+        order = mx.argsort(inds_flat)
+        sorted_e = inds_flat[order].astype(mx.uint32)
+        x_rows = (order // top_k).astype(mx.uint32)
+        tr = 32 if t_tokens <= 512 else 64
+        tmap, cnt = kq.expert_tile_map(sorted_e, e, tile_rows=tr)
+        inv_order = None
 
     # Quantize unique x rows once for gate+up (reusing caller's x8_u if given).
     gate_g = sg.shape[-1] if sg.ndim == 3 else 1
@@ -378,9 +386,10 @@ def _pi8_seg_glu_down(
         h = _apply_act(g, u, act)
 
     y_sorted = kq.planar_int8_gather_seg(h, wd, sd, tmap, cnt, tile_rows=tr)
-    inv_order = mx.argsort(order)
+    if inv_order is None:
+        inv_order = mx.argsort(order).astype(mx.uint32)
     if hasattr(kq, "gather_mix") and y_sorted.dtype in (mx.bfloat16, mx.float16) and y_sorted.shape[-1] % 4 == 0:
-        return kq.gather_mix(y_sorted, inv_order.astype(mx.uint32), scores[:, :top_k])
+        return kq.gather_mix(y_sorted, inv_order, scores[:, :top_k])
     y_tok = y_sorted[inv_order].reshape(t_tokens, top_k, -1)
     return (y_tok * scores[:, :top_k, None].astype(y_tok.dtype)).sum(axis=1)
 
@@ -506,7 +515,8 @@ def install_planar_int8_moe_fusion(model: nn.Module) -> int:
                         scores = top_scores
 
                 sm = self.switch_mlp
-                if t_tokens <= 16:
+                dedup_max_t = 32 if hasattr(kq, "moe_pack_tiles") else 16
+                if t_tokens <= dedup_max_t:
                     if with_shexp:
                         sh = self.shared_expert
                         h = kq.planar_int8_moe_glu_gather(

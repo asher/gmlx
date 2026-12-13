@@ -214,6 +214,11 @@ class RMSNormGatedSigmoid(nn.Module):
 # Hyper-connections
 
 
+def _plain_hc_lin(mod) -> bool:
+    """True when ``mod`` exposes a raw ``weight`` and has no site capture hook."""
+    return "weight" in mod and "_gmlx_site_name" not in mod.__dict__
+
+
 class HyperConnection(nn.Module):
     """Low-rank sigmoid-gated stream mixer (+ optional per-stream inject)."""
 
@@ -236,13 +241,13 @@ class HyperConnection(nn.Module):
         # its own, so the kernels that read one fall back to calling it.
         down, up = self.down, self.up
         inject = self.inject if "inject" in self else None
-        plain = ("weight" in down and "weight" in up
-                 and (inject is None or "weight" in inject))
+        plain = (_plain_hc_lin(down) and _plain_hc_lin(up)
+                 and (inject is None or _plain_hc_lin(inject)))
         # The kernels have no backward: training takes the ops.
         kern = not self.training
-        # Keep the one op up to 16 rows (plain batches and batched verify):
-        # at 9 to 16 rows it is faster than the prefill kernels below.
-        if kern and plain and B * T <= 16:
+        # Keep the one op up to _kq_hc_mix_max_rows() (16, or 32 with tiled
+        # MMA epilogue): faster than the prefill kernels below at those widths.
+        if kern and plain and B * T <= _kq_hc_mix_max_rows():
             types = self._hcmix_types(h.dtype)
             if types is not None:
                 narrow = (h.dtype == mx.float32
@@ -295,7 +300,7 @@ class HyperConnection(nn.Module):
                        and self._hcepi_nax_ok(h.dtype))
         ni = (_hc_norm_inject_kern(h, self.norm.weight, self.norm.eps,
                                    inject.weight, sig_inj=use_epi_nax)
-              if kern and inject is not None and "weight" in inject else None)
+              if kern and inject is not None and _plain_hc_lin(inject) else None)
         if ni is not None:
             xn, inj_out = ni
             xf = xn.reshape(B, T, hc * D)
@@ -318,7 +323,7 @@ class HyperConnection(nn.Module):
         if inject is None:
             return _hc_mix(up_out, xn)
         inj_out = (_hc_inject_kern(xf, inject.weight)
-                   if kern and "weight" in inject else None)
+                   if kern and _plain_hc_lin(inject) else None)
         if inj_out is None:
             inj_out = inject(xf)
         r = _hc_epi_kern(up_out, xn, inj_out) if kern else None
@@ -333,7 +338,7 @@ class HyperConnection(nn.Module):
         if (self.training or _hc_kerns() is None or hc != 4
                 or D % 1024 != 0 or not (1 <= D // 1024 <= 4)
                 or h_dtype not in (mx.float16, mx.bfloat16)
-                or "inject" not in self or "weight" not in self.inject):
+                or "inject" not in self or not _plain_hc_lin(self.inject)):
             return False
         w_inj = self.inject.weight
         return (w_inj.dtype == mx.float32
@@ -349,7 +354,7 @@ class HyperConnection(nn.Module):
             return False
         if (self.hc != 4 or h_dtype not in (mx.float16, mx.bfloat16)
                 or self.hidden % 64 != 0
-                or "weight" not in self.up or "weight" not in self.down
+                or not _plain_hc_lin(self.up) or not _plain_hc_lin(self.down)
                 or getattr(self.up, "kquant_type", None) != "q8_0"):
             return False
         if (getattr(self.down, "kquant_type", None) is None
@@ -366,7 +371,7 @@ class HyperConnection(nn.Module):
         if self.training or "inject" not in self:
             return None
         inject = self.inject
-        if "weight" not in inject:
+        if not _plain_hc_lin(inject):
             return None
         use_epi_nax = self._hcepi_nax_ok(h.dtype)
         r = _hc_combine_norm_inject_kern(
@@ -483,8 +488,12 @@ class HyperConnection(nn.Module):
         if c is None or c[0] is None or self.training:
             return None
         try:
-            w = (self["norm"]["weight"], self["down"]["weight"],
-                 self["inject"]["weight"], self["up"]["weight"])
+            down, inject, up = self["down"], self["inject"], self["up"]
+            if not (_plain_hc_lin(down) and _plain_hc_lin(inject)
+                    and _plain_hc_lin(up)):
+                return None
+            w = (self["norm"]["weight"], down["weight"],
+                 inject["weight"], up["weight"])
         except KeyError:
             return None
         cw = c[2]
@@ -507,19 +516,19 @@ class HyperConnection(nn.Module):
 
     def kq_foldable(self) -> bool:
         """Whether kq.hc_lowrank_mix can fold a preceding combine into this
-        mixer on float32 streams (any codec it reads, 1 to 16 rows)."""
+        mixer on float32 streams (any codec it reads, up to 32 rows)."""
         if self.training or not _kq_hc_mix_has_combine():
             return False
         down, up = self.down, self.up
         inject = self.inject if "inject" in self else None
-        if not ("weight" in down and "weight" in up
-                and inject is not None and "weight" in inject):
+        if not (_plain_hc_lin(down) and _plain_hc_lin(up)
+                and inject is not None and _plain_hc_lin(inject)):
             return False
         return self._hcmix_types(mx.float32) is not None
 
     def fold_kq(self, h: mx.array, out: mx.array, prev_inj: mx.array):
         """Combine ``h + out * prev_inj`` inside ``kq.hc_lowrank_mix`` for
-        1 to 16 rows on float32 or half-float streams: returns
+        up to 32 rows on float32 or half-float streams: returns
         ``(hn, mixed, inject)``, or None when ineligible."""
         B, T, hc, D = h.shape
         # Half-float streams stay half-float only when rows > 8 (matching
@@ -528,7 +537,7 @@ class HyperConnection(nn.Module):
                 or (B * T > 8 and _kq_hc_mix_can_combine_half()
                     and h.dtype == self.norm.weight.dtype))
         if (self.training or not _kq_hc_mix_has_combine()
-                or not (1 <= B * T <= 16)
+                or not (1 <= B * T <= _kq_hc_mix_max_rows())
                 or not h_ok
                 or prev_inj.dtype != mx.float32
                 or prev_inj.shape != (B, T, hc)
@@ -536,8 +545,8 @@ class HyperConnection(nn.Module):
             return None
         down, up = self.down, self.up
         inject = self.inject if "inject" in self else None
-        if not ("weight" in down and "weight" in up
-                and inject is not None and "weight" in inject):
+        if not (_plain_hc_lin(down) and _plain_hc_lin(up)
+                and inject is not None and _plain_hc_lin(inject)):
             return None
         types = self._hcmix_types(h.dtype)
         if types is None:
@@ -1283,7 +1292,7 @@ def _mix_after(hc, h: mx.array, out: mx.array, inject: mx.array,
     """(streams, mixed, inject) of ``hc(_hc_combine(h, out, inject))``.
     With ``form`` (the model's, from hc_fold.fold_form at load) one row
     folds the combine into the mixer (HyperConnection.fold); with ``kq_fold``
-    1 to 16 rows on float32 streams fold into ``kq.hc_lowrank_mix``
+    up to 32 rows fold into ``kq.hc_lowrank_mix``
     (HyperConnection.fold_kq); prefill rows fold combine + norm + inject in
     HyperConnection.fold_prefill."""
     rows = h.shape[0] * h.shape[1]
@@ -1291,7 +1300,7 @@ def _mix_after(hc, h: mx.array, out: mx.array, inject: mx.array,
         r = hc.fold(h, out, inject, x16)
         if r is not None:
             return r
-    if kq_fold and kern and 1 <= rows <= 16:
+    if kq_fold and kern and 1 <= rows <= _kq_hc_mix_max_rows():
         r = hc.fold_kq(h, out, inject)
         if r is not None:
             return r
@@ -1890,7 +1899,22 @@ def _kq_hc_mix():
 _kq_hc_mix_narrows = None
 _kq_hc_mix_combines = None
 _kq_hc_mix_combines_half = None
+_kq_hc_mix_tiled = None
 _kq_hc_epi_nax = None
+
+
+def _kq_hc_mix_max_rows() -> int:
+    """Row cap for kq.hc_lowrank_mix and its combine fold: 32 when kq's MMA
+    epilogue tiles past 16 rows (faster than fold_prefill at T=32, while
+    fold_prefill NAX wins from T=64), else 16."""
+    global _kq_hc_mix_tiled
+    if _kq_hc_mix_tiled is None:
+        ok = False
+        if _kq_hc_mix() is not None:
+            import mlx_kquant as _kq
+            ok = "rows <= 256" in (_kq.hc_lowrank_mix.__doc__ or "")
+        _kq_hc_mix_tiled = ok
+    return 32 if _kq_hc_mix_tiled else 16
 
 
 def _kq_hc_epi_has_nax() -> bool:
@@ -2322,6 +2346,7 @@ def _indexer_proj(lin, x: mx.array) -> mx.array:
     indexer only feeds the selection, under stop_gradient, so the kernel
     needs no vjp."""
     if (type(lin) is nn.Linear and "bias" not in lin
+            and "_gmlx_site_name" not in lin.__dict__
             and x.ndim >= 2 and x.shape[-2] <= 16 and x.shape[-1] % 4 == 0
             and (fn := _kq_skinny(x.dtype, lin.weight.dtype)) is not None):
         return fn(x, lin.weight)
@@ -2334,6 +2359,7 @@ def _indexer_proj_rows(lin, x: mx.array):
     not apply. The kernel computes each row as its one-row call does."""
     B, L, K = x.shape
     if (L != 1 or B > 16 or type(lin) is not nn.Linear or "bias" in lin
+            or "_gmlx_site_name" in lin.__dict__
             or K % 4 or (fn := _kq_skinny(x.dtype, lin.weight.dtype)) is None):
         return None
     return fn(x.reshape(1, B, K), lin.weight).reshape(B, 1, -1)
@@ -5080,7 +5106,8 @@ def _plain_moe_kern(block, x: mx.array):
     sw, se = block.switch_mlp, block.shared_expert
     mods = (sw.gate_proj, sw.up_proj, sw.down_proj, se.gate_proj,
             se.up_proj, se.down_proj, block.gate, block.shared_expert_gate)
-    if not all("weight" in m for m in mods):  # a LoRA wrapper has none
+    if (not all("weight" in m for m in mods)
+            or any("_gmlx_site_name" in m.__dict__ for m in mods)):  # a LoRA wrapper or site hook
         return None
     if (vars(type(sw)).get("_kq_offload_base") is not None
             and not sw._kq_plain_call(T)):
@@ -5505,6 +5532,13 @@ def _last_lazy() -> bool:
     return os.environ.get("GMLX_Q4_LAST_LAZY", "1") != "0"
 
 
+def _ple_f16_cast() -> bool:
+    """Whether a float16 PLE layer narrows a promoted value projection back
+    to float16 so BF16 PLE weights do not promote the rest of prefill to
+    float32. ``GMLX_Q4_PLE_F16_CAST=0`` keeps the promoted float32."""
+    return env_bool("GMLX_Q4_PLE_F16_CAST", True)
+
+
 def _ple_early() -> bool:
     """Whether a verify submits its table rows as its PLE layer is built,
     a prefill forward before its first layer, and a decode step the row
@@ -5561,7 +5595,9 @@ def _layer_has_lora(layer) -> bool:
     for m in layer.modules():
         if isinstance(m, (LoRAKQuantLinear, LoRAKQuantEmbedding)):
             return True
-        if getattr(m, "_kq_lora", None) is not None:
+        if (getattr(m, "_kq_lora", None) is not None
+                or "_gmlx_site_name" in m.__dict__
+                or "_gmlx_expert_site_name" in m.__dict__):
             return True
     return False
 
@@ -5815,7 +5851,8 @@ def _fused_steps(S: int, B: int) -> tuple:
     return steps
 
 
-def _fused_gdn_verify(layer, h, c, gdn_sink, *, pend: bool = False):
+def _fused_gdn_verify(layer, h, c, gdn_sink, *, pend: bool = False,
+                      kq_fold: bool = False):
     """One gated-delta layer of a verify through its recorded graph, or
     None where the plain call must run: the first use of a layout, a layer
     with a LoRA, a cache that holds a non-array, or a layer whose verify
@@ -5867,7 +5904,7 @@ def _fused_gdn_verify(layer, h, c, gdn_sink, *, pend: bool = False):
         cand += [rp[1], *rp[2], rp[3]]
     if cv is not None:
         cand += [cv[1], cv[2], cv[3]]
-    key = (is_pend_in, pend, rp is not None, cv is not None,
+    key = (is_pend_in, pend, bool(kq_fold), rp is not None, cv is not None,
            tuple((a.shape, a.dtype) for a in cand))
     rec = table.get(key)
     if rec is None:
@@ -5883,7 +5920,8 @@ def _fused_gdn_verify(layer, h, c, gdn_sink, *, pend: bool = False):
         kern = not layer.training
         if is_pend_in:
             hp, mixed, inject = _mix_after(
-                layer.hc_attn, h.h, h.out, h.inject, kern=kern)
+                layer.hc_attn, h.h, h.out, h.inject, kern=kern,
+                kq_fold=kq_fold)
         else:
             hp = h
             mixed, inject = layer.hc_attn(h)
@@ -5891,7 +5929,7 @@ def _fused_gdn_verify(layer, h, c, gdn_sink, *, pend: bool = False):
             mixed, mask=None, cache=c, gdn_sink=sink,
             stream_dtype=_gdn_stream(layer, hp, mixed))
         out, mixed, inject = _mix_after(layer.hc_ffn, hp, gout, inject,
-                                        kern=kern)
+                                        kern=kern, kq_fold=kq_fold)
         out = _mlp_combine(layer, out, mixed, inject, kern=kern, pend=pend)
         gdn_sink.extend(sink)
         e = sink[-1] if len(sink) == 1 else {}
@@ -6026,7 +6064,7 @@ def _fused_ple_verify(layer, ple, h, emb, cache):
         return None
     table = recs[1]
     key = ("ple", h.shape, h.dtype, emb.shape, emb.dtype, state.shape,
-           state.dtype)
+           state.dtype, h.dtype == mx.float16 and _ple_f16_cast())
     rec = table.get(key)
     if rec is None:
         table[key] = "plain" if _layer_has_lora(layer) else False
@@ -6717,6 +6755,13 @@ class PLELayer(nn.Module):
         if not self.embedding.reads_ahead(table):
             mx.async_eval(emb)
 
+    def _values(self, emb: mx.array, h_dtype) -> mx.array:
+        values = self.value_proj(emb)
+        if (h_dtype == mx.float16 and values.dtype != mx.float16
+                and _ple_f16_cast()):
+            values = values.astype(mx.float16)
+        return values
+
     def _math(self, h: mx.array, emb: mx.array, state: mx.array):
         """The block from its table rows on, as a function of the stream,
         the rows and the conv state alone (no mask): the output, the conv
@@ -6724,7 +6769,7 @@ class PLELayer(nn.Module):
         verify; the form a verify records (_fused_ple_verify)."""
         B, T, hc, D = h.shape
         keys = self.norm_key(self.key_proj(emb).reshape(B, T, hc, D))
-        values = self.value_proj(emb)
+        values = self._values(emb, h.dtype)
         queries = self.norm_query(h)
         gate = (keys.astype(mx.float32) * queries.astype(mx.float32)).sum(
             axis=-1, keepdims=True) * (1.0 / math.sqrt(D))
@@ -6799,7 +6844,7 @@ class PLELayer(nn.Module):
                 })
                 return got[0]
         keys = self.norm_key(self.key_proj(emb).reshape(B, T, hc, D))
-        values = self.value_proj(emb)
+        values = self._values(emb, h.dtype)
         queries = self.norm_query(h)
         gate = (keys.astype(mx.float32) * queries.astype(mx.float32)).sum(
             axis=-1, keepdims=True) * (1.0 / math.sqrt(D))
@@ -7276,23 +7321,24 @@ class DecoderLayer(nn.Module):
         _Pending, which the first mixer folds in. ``fold``: the form of
         hc_fold the model read for this forward of one row, or None for
         no fold. ``kq_fold``: fold combines into kq.hc_lowrank_mix for
-        1 to 16 rows. With ``pend`` this layer's last combine may come
+        up to 32 rows. With ``pend`` this layer's last combine may come
         back as a _Pending."""
         comb = None
+        hc_max = _kq_hc_mix_max_rows()
         if isinstance(h, _Pending):
             rows_p = h.h.shape[0] * h.h.shape[1]
-            prefill_pend = (
-                not self.training and not _prof_on(h.h.shape[1])
-                and rows_p > 16
-                and self.hc_attn.fold_prefill_ok(
-                    h.h.dtype, h.h.shape[2], h.h.shape[3]))
             kq_pend = (
                 kq_fold and not self.training and not _prof_on(h.h.shape[1])
-                and 1 <= rows_p <= 16
+                and 1 <= rows_p <= hc_max
                 and (h.h.dtype == mx.float32
                      or (rows_p > 8 and _kq_hc_mix_can_combine_half()
                          and h.h.dtype == self.hc_attn.norm.weight.dtype))
                 and self.hc_attn.kq_foldable())
+            prefill_pend = (
+                not kq_pend and not self.training and not _prof_on(h.h.shape[1])
+                and rows_p > 16
+                and self.hc_attn.fold_prefill_ok(
+                    h.h.dtype, h.h.shape[2], h.h.shape[3]))
             if ("ple" in self or self.training or _prof_on(h.h.shape[1])
                     or (fold is None and not kq_pend and not prefill_pend)):
                 h = h.resolve(kern=not self.training)
@@ -7338,7 +7384,7 @@ class DecoderLayer(nn.Module):
             return _mlp_combine(
                 self, h, mixed, inject, kern=not self.training,
                 pend=pend and (fold is not None
-                               or (kq_fold and 1 <= h.shape[0] * h.shape[1] <= 16
+                               or (kq_fold and 1 <= h.shape[0] * h.shape[1] <= hc_max
                                    and (h.dtype == mx.float32
                                         or (h.shape[0] * h.shape[1] > 8
                                             and _kq_hc_mix_can_combine_half()
@@ -7458,7 +7504,9 @@ class Qwen4ExpModel(nn.Module):
         # Read once a forward, so the records off cost a layer one test; a
         # weight swap inside a layer call still turns them off at once.
         decode = (_DECODE_FUSED is not False and gdn_sink is None and T == 1
-                  and 1 <= B <= 16 and _decode_fused(B))
+                  and 1 <= B <= 16 and _decode_fused(B)
+                  and not any("_gmlx_capture_idx" in ly.__dict__
+                              for ly in self.layers))
         db = None
         if (vb is None and decode and not self.training
                 and not _prof_on(1) and not _VERIFY_BLOCKED):
@@ -7474,8 +7522,9 @@ class Qwen4ExpModel(nn.Module):
                 and T == 1 and B == 1 and not pipeline
                 and not vpipe and not self.training else None)
         nxt = self._fold_next() if fold is not None else None
-        kq_fold = (gdn_sink is None and 1 <= B * T <= 16
-                   and not pipeline and not vpipe and not self.training
+        hc_max = _kq_hc_mix_max_rows()
+        kq_fold = ((gdn_sink is None or B > 1) and 1 <= B * T <= hc_max
+                   and not pipeline and not self.training
                    and _kq_hc_mix_has_combine())
         kq_nxt = self._kq_fold_next() if kq_fold else None
         from gmlx.upstream.gdn_patches import _mask_excludes_nothing as _gdn_noop
@@ -7484,7 +7533,7 @@ class Qwen4ExpModel(nn.Module):
             li = 0
             while li < n_layers:
                 if (db is not None and db.live and decode
-                        and not _VERIFY_BLOCKED and not cap_ids):
+                        and not _VERIFY_BLOCKED):
                     consumed, h = _try_bound_gdn_chain(
                         self, li, h, cache, ssm_mask, fold, nxt, kq_fold,
                         kq_nxt, cap_ids, db, _gdn_noop,
@@ -7527,8 +7576,20 @@ class Qwen4ExpModel(nn.Module):
                         and li not in cap_ids
                         and self.layers[li + 1].is_linear
                         and "ple" not in self.layers[li + 1]))
+                vpipe_cut = bool(
+                    vpipe and (li + 1) % vpipe == 0 and li + 1 < n_layers)
+                hook_on = (_VERIFY_LAYER_HOOK is not None and gdn_sink is not None
+                           and not (vb is not None and vb.live))
+                verify_pend = (
+                    kq_fold and bool(kq_nxt) and kq_nxt[li]
+                    and not vpipe_cut and not hook_on and li not in cap_ids
+                    and li + 1 < n_layers
+                    and "ple" not in self.layers[li + 1]
+                    and (self.layers[li + 1].is_linear
+                         or (type(cache[li + 1]) is BatchQSAKVCache
+                             and "indexer" in self.layers[li + 1].self_attn)))
                 if (gdn_sink is not None and layer.is_linear and ssm_ok
-                        and B * T <= 16 and "ple" in layer and _verify_fused()
+                        and B * T <= hc_max and "ple" in layer and _verify_fused()
                         and not _prof_on(T)):
                     if isinstance(h, _Pending):
                         h = h.resolve()
@@ -7541,7 +7602,9 @@ class Qwen4ExpModel(nn.Module):
                         h, inputs, c, table, mask, gdn_sink=gdn_sink,
                         record=(functools.partial(_fused_ple_verify, layer)
                                 if _fused_whole() and B == 1 else None))
-                    out = _fused_gdn_verify(layer, hp, c, gdn_sink)
+                    out = _fused_gdn_verify(
+                        layer, hp, c, gdn_sink, pend=verify_pend,
+                        kq_fold=kq_fold)
                     if out is None:
                         kern = not layer.training
                         mixed, inject = layer.hc_attn(hp)
@@ -7549,42 +7612,62 @@ class Qwen4ExpModel(nn.Module):
                             mixed, mask=None, cache=c, gdn_sink=gdn_sink,
                             stream_dtype=_gdn_stream(layer, hp, mixed))
                         out, mixed, inject = _mix_after(
-                            layer.hc_ffn, hp, gout, inject, kern=kern)
+                            layer.hc_ffn, hp, gout, inject, kern=kern,
+                            kq_fold=kq_fold)
                         out = _mlp_combine(layer, out, mixed, inject,
-                                           kern=kern)
+                                           kern=kern, pend=verify_pend)
                     h = out
                     if li in cap_ids:
+                        if isinstance(h, _Pending):
+                            h = h.resolve()
                         cap_sink.append(h.mean(axis=2))
-                    if vpipe and (li + 1) % vpipe == 0 and li + 1 < len(self.layers):
+                    if vpipe_cut:
+                        if isinstance(h, _Pending):
+                            h = h.resolve()
                         mx.async_eval(h, *(cap_sink or ()))
                     li += 1
                     continue
                 if (gdn_sink is not None and layer.is_linear and ssm_ok
-                        and B * T <= 16 and "ple" not in layer
+                        and B * T <= hc_max and "ple" not in layer
                         and _verify_fused()):
-                    if isinstance(h, _Pending):
+                    if isinstance(h, _Pending) and not kq_fold:
                         h = h.resolve()
-                    out = _fused_gdn_verify(layer, h, c, gdn_sink)
+                    out = _fused_gdn_verify(
+                        layer, h, c, gdn_sink, pend=verify_pend,
+                        kq_fold=kq_fold)
                     if out is not None:
                         h = out
                         if li in cap_ids:
+                            if isinstance(h, _Pending):
+                                h = h.resolve()
                             cap_sink.append(h.mean(axis=2))
-                        if vpipe and (li + 1) % vpipe == 0 and li + 1 < len(self.layers):
+                        if vpipe_cut:
+                            if isinstance(h, _Pending):
+                                h = h.resolve()
                             mx.async_eval(h, *(cap_sink or ()))
                         li += 1
                         continue
-                elif (gdn_sink is not None and not layer.is_linear and B * T <= 16
+                elif (gdn_sink is not None and not layer.is_linear
+                        and B * T <= hc_max
                         and "ple" not in layer
                         and type(c) in (QSAKVCache, BatchQSAKVCache)
                         and "indexer" in layer.self_attn and _verify_fused_qsa()):
-                    if isinstance(h, _Pending):
+                    qsa_kf = kq_fold and isinstance(c, BatchQSAKVCache)
+                    if isinstance(h, _Pending) and not qsa_kf:
                         h = h.resolve()
-                    out = _fused_qsa_verify(layer, h, c, mask, position_ids)
+                    out = _fused_qsa_verify(
+                        layer, h, c, mask, position_ids,
+                        pend=verify_pend if qsa_kf else False,
+                        kq_fold=qsa_kf)
                     if out is not None:
                         h = out
                         if li in cap_ids:
+                            if isinstance(h, _Pending):
+                                h = h.resolve()
                             cap_sink.append(h.mean(axis=2))
-                        if vpipe and (li + 1) % vpipe == 0 and li + 1 < len(self.layers):
+                        if vpipe_cut:
+                            if isinstance(h, _Pending):
+                                h = h.resolve()
                             mx.async_eval(h, *(cap_sink or ()))
                         li += 1
                         continue
@@ -7636,7 +7719,8 @@ class Qwen4ExpModel(nn.Module):
                         continue
                 h_cur = h.h if isinstance(h, _Pending) else h
                 prefill_pend = (
-                    gdn_sink is None and B * T > 16
+                    B * T > (hc_max if kq_fold else 16)
+                    and not vpipe_cut and not hook_on
                     and not self.training and not _prof_on(T)
                     and li + 1 < n_layers
                     and "ple" not in self.layers[li + 1]
@@ -7644,7 +7728,9 @@ class Qwen4ExpModel(nn.Module):
                     and self.layers[li + 1].hc_attn.fold_prefill_ok(
                         h_cur.dtype, h_cur.shape[2], h_cur.shape[3]))
                 pend = ((fold is not None and nxt[li] and li not in cap_ids)
-                        or (kq_fold and kq_nxt[li] and li not in cap_ids)
+                        or (verify_pend if gdn_sink is not None
+                            else (kq_fold and bool(kq_nxt) and kq_nxt[li]
+                                  and li not in cap_ids))
                         or prefill_pend)
                 h = layer(h, inputs, mask=mask, cache=c, ple_table=table,
                           gdn_sink=gdn_sink, positions=position_ids, fold=fold,

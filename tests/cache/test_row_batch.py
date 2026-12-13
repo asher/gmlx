@@ -192,3 +192,36 @@ def test_a_join_collects_the_arrays_of_list_rows_for_its_eval():
     held = {id(v) for v in vars(row.caches[0]).values()
             if isinstance(v, mx.array)}
     assert held and held <= {id(a) for a in out}
+
+
+def test_the_admission_join_collects_the_arrays_of_list_rows(monkeypatch):
+    """The installed admission join takes the arrays of a row that is a
+    cache list (Hy4) into its one eval, as the copied join does."""
+    from gmlx._vendor.mlx_vlm.generate import ar
+    from gmlx.cache.apc_pooling import install_batched_cachelist_admission
+
+    monkeypatch.delenv("GMLX_BATCHED_CACHELIST_ADMISSION", raising=False)
+    monkeypatch.setattr(ar, "_extend_cache", ar._extend_cache)
+    install_batched_cachelist_admission()
+    join = ar._extend_cache
+    assert join.__dict__.get("_kq_batched_cachelist")
+
+    k = mx.zeros((1, 2, 4, 8))
+    rows = []
+    for _ in range(2):
+        row = CacheList(KVCache(), KVCache())
+        row.caches[0].update_and_fetch(k, k)
+        rows.append(row)
+    seen: list = []
+    real = mx.eval
+
+    def spy(*args):
+        for a in args:
+            seen.extend(a if isinstance(a, (list, tuple)) else [a])
+        return real(*args)
+
+    monkeypatch.setattr(mx, "eval", spy)
+    join([RowBatchCache([rows[0]])], [RowBatchCache([rows[1]])])
+    held = {id(v) for row in rows for v in vars(row.caches[0]).values()
+            if isinstance(v, mx.array)}
+    assert held and held <= {id(a) for a in seen}

@@ -990,6 +990,7 @@ def _make_fused_gptoss_mlp(base_cls, caps):
                 and x.dtype in (mx.bfloat16, mx.float16)
                 and not self.training
                 and self.sharding_group is None
+                and "_gmlx_site_name" not in sw.down_proj.__dict__
                 and _kq_fused_device_ok(self, sw)
             ):
                 return super().__call__(x)
@@ -1421,6 +1422,9 @@ def _make_fused_kquant(base_cls, caps):
             experts in memory, the width on the GPU). Not another
             subclass's forward, and not a wrapper that stages, sheds or
             counts."""
+            if ("_gmlx_expert_site_name" in self.__dict__
+                    or "_gmlx_site_name" in self.down_proj.__dict__):
+                return False
             cls = type(self)
             if cls.__call__ is _FusedKQuantSwitchGLU.__call__:
                 return not getattr(self, "_kq_scores_sink", False)
@@ -2436,7 +2440,8 @@ def _make_fused_gemma_experts(base_cls, caps):
             d = x.shape[-1]
             t = x.size // d
             k = top_k_indices.shape[-1]
-            if self._kq_lora_on():
+            if (self._kq_lora_on()
+                    or "_gmlx_site_name" in self.switch_glu.down_proj.__dict__):
                 return super().__call__(x, top_k_indices, top_k_weights)
             if not (
                 _FUSED_MOE_ENABLED

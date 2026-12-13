@@ -339,34 +339,36 @@ class _ResidencyWorker:
                     except Exception:  # noqa: S110 - a stats line never fails a commit
                         pass
         except BaseException as e:
-            # The set's state is unknown. Erase every buffer a change
-            # removes before it can be freed, here, since a closing feeder
-            # leaves no other thread to do it. The arena holds the added
-            # ones, and a later swap erases them inline.
-            with self._cv:
-                self._failed = True
-                olds = [old for old, _ in ops + self._ops if old is not None]
-                jobs = jobs + self._jobs
-                ops, self._ops, self._jobs = [], [], []
             try:
+                err_repr = repr(e)
+            except BaseException:
+                err_repr = type(e).__name__
+        # Run recovery after the except block exits so sys.exc_info() and its
+        # traceback frames (which hold ops) are cleared before waking waiters.
+        with self._cv:
+            self._failed = True
+            olds = [old for old, _ in ops + self._ops if old is not None]
+            jobs = jobs + self._jobs
+            ops, self._ops, self._jobs = [], [], []
+        try:
+            try:
+                print(f"[stream] residency worker failed ({err_repr}), "
+                      "committing on the decode thread from here on")
+            except BaseException:  # noqa: S110
+                pass
+            _erase_or_park(kq, olds)
+            del olds
+            for job in jobs:  # wiring touches no residency set
                 try:
-                    print(f"[stream] residency worker failed ({e!r}), "
-                          "committing on the decode thread from here on")
+                    job()
                 except BaseException:  # noqa: S110
                     pass
-                _erase_or_park(kq, olds)
-                del olds
-                for job in jobs:  # wiring touches no residency set
-                    try:
-                        job()
-                    except BaseException:  # noqa: S110
-                        pass
-                del jobs
-            finally:
-                with self._cv:
-                    self.held = 0
-                    self._busy = False
-                    self._cv.notify_all()
+            del jobs
+        finally:
+            with self._cv:
+                self.held = 0
+                self._busy = False
+                self._cv.notify_all()
 
 
 # System memory pressure: the arena is wired, so the kernel can never

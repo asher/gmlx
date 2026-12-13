@@ -158,6 +158,7 @@ def proj_norm(proj, norm, x: mx.array) -> mx.array:
     if (
         got is None
         or type(proj) is not got[1]
+        or "_gmlx_site_name" in proj.__dict__
         or proj.kquant_type != "q8_0"
         or "bias" in proj
         or "out_scale" in proj
@@ -183,7 +184,8 @@ def _proj_norm_pair_op():
 
 
 def _plain_q8(proj, cls) -> bool:
-    return (type(proj) is cls and proj.kquant_type == "q8_0"
+    return (type(proj) is cls and "_gmlx_site_name" not in proj.__dict__
+            and proj.kquant_type == "q8_0"
             and "bias" not in proj and "out_scale" not in proj)
 
 

@@ -246,7 +246,10 @@ TALK_BRAINS = ("chat", "assistant")
 # The clients `gmlx launch` runs, in the order its help lists them. The
 # launch.container.clients keys must be one of these.
 LAUNCH_CLIENTS = ("opencode", "pi", "omp", "hermes", "goose", "claude-code",
-                  "aichat", "elia", "open-webui", "dsh")
+                  "codex", "aichat", "elia", "open-webui", "dsh")
+# Shipped clients whose Containerfile downloads a release asset verified by
+# SHA256. A version: override for one of these requires sha256: alongside it.
+LAUNCH_BINARY_CLIENTS = frozenset({"omp", "goose", "aichat"})
 LAUNCH_NETWORKS = ("default", "none")
 _LAUNCH_KEYS = frozenset({"container", "agents"})
 # Settings both levels take: the client value wins for a single value, and
@@ -256,14 +259,16 @@ _LAUNCH_SHARED_KEYS = frozenset({"enabled", "mount_cwd", "mounts", "volumes",
                                  "ssh_agent", "env", "open_browser", "paste_copy_max"})
 _LAUNCH_CONTAINER_KEYS = _LAUNCH_SHARED_KEYS | {"clients"}
 _LAUNCH_CLIENT_KEYS = _LAUNCH_SHARED_KEYS | {"image", "build", "command",
-                                             "packages", "seed", "assistants"}
+                                             "packages", "version", "sha256",
+                                             "seed", "assistants"}
 # An agent under launch.agents takes the client keys apart from enabled,
-# since it always runs in a container, and packages, since the runtime
-# image is shared, plus five keys of its own.
-_LAUNCH_AGENT_LEVEL_KEYS = _LAUNCH_CLIENT_KEYS - {"enabled", "packages"}
+# since it always runs in a container, packages, since the runtime image is
+# shared, and version/sha256, which pin a built-in client, plus five keys of
+# its own.
+_LAUNCH_AGENT_LEVEL_KEYS = _LAUNCH_CLIENT_KEYS - {"enabled", "packages", "version", "sha256"}
 _LAUNCH_AGENT_OWN_KEYS = frozenset({"runtime", "source", "api", "model", "web_port"})
 _LAUNCH_AGENT_KEYS = _LAUNCH_AGENT_LEVEL_KEYS | _LAUNCH_AGENT_OWN_KEYS
-LAUNCH_RUNTIMES = ("python",)
+LAUNCH_RUNTIMES = ("python", "node")
 LAUNCH_AGENT_APIS = ("openai", "anthropic", "none")
 # An agent name: lowercase letters, digits and single - or _ separators. The
 # length keeps every name launch derives from it, such as the container
@@ -346,6 +351,88 @@ AGENT_RUN_SCRIPT = " ".join((
     'if [ -n "$sync" ]; then uv sync --inexact; fi;',
     'export VIRTUAL_ENV="$UV_PROJECT_ENVIRONMENT" PATH="$UV_PROJECT_ENVIRONMENT/bin:$PATH";',
     'if [ -n "$python_file" ]; then set -- python "$@"; fi;',
+    'case $1 in',
+    '*/*) ;;',
+    '*)',
+        'if ! command -v "$1" >/dev/null; then',
+            "printf '[launch] %s cannot start, because the container has no command %s. "
+            "Check launch.agents.%s.command, and that the project installs it.\\n' "
+            '"$0" "$1" "$0" >&2;',
+            'exit 127;',
+        'fi ;;',
+    'esac;',
+    'exec "$@"'))
+# The run script for ``runtime: node`` agents. Installs package.json
+# dependencies into the dependency volume (/opt/agent/work) so Linux
+# node_modules never touches a shared Mac project folder, skips reinstall when
+# the manifest and lockfile hashes have not changed, and execs the command
+# directly so signals reach it once.
+AGENT_NODE_RUN_SCRIPT = " ".join((
+    "set -e;",
+    'f=$1;',
+    'case $f in',
+    '/*) ;;',
+    '*/* | *.[jJ][sS] | *.[mMcC][jJtT][sS] | *.[tT][sS])',
+        'if [ ! -e "$f" ] && [ -n "${GMLX_AGENT_SOURCE:-}" ] && [ -e "$GMLX_AGENT_SOURCE/$f" ]; then',
+            'shift; set -- "$GMLX_AGENT_SOURCE/$f" "$@";',
+        'fi ;;',
+    'esac;',
+    'case ${GMLX_NO_SYNC:-} in',
+    '1 | [yY] | [yY][eE][sS] | [tT] | [tT][rR][uU][eE] | [oO][nN]) sync= ;;',
+    '*) sync=1 ;;',
+    'esac;',
+    'case ${NPM_CONFIG_OFFLINE:-} in',
+    '1 | [yY] | [yY][eE][sS] | [tT] | [tT][rR][uU][eE] | [oO][nN]) offline=1 ;;',
+    '*) offline= ;;',
+    'esac;',
+    'node_file=;',
+    'case $1 in',
+    '*.[jJ][sS] | *.[mM][jJ][sS] | *.[cC][jJ][sS] | *.[tT][sS] | *.[mM][tT][sS] | *.[cC][tT][sS])',
+        'if [ -f "$1" ]; then node_file=1; fi ;;',
+    'esac;',
+    'work=/opt/agent/work;',
+    'if [ -n "$sync" ] && [ -n "${GMLX_AGENT_SOURCE:-}" ] && [ -f "$GMLX_AGENT_SOURCE/package.json" ]; then',
+        'mkdir -p "$work";',
+        'sum=$(sha256sum "$GMLX_AGENT_SOURCE/package.json"',
+            '"$GMLX_AGENT_SOURCE/pnpm-lock.yaml" "$GMLX_AGENT_SOURCE/package-lock.json"',
+            '"$GMLX_AGENT_SOURCE/npm-shrinkwrap.json" 2>/dev/null || true);',
+        'old=; [ -f "$work/.gmlx-manifest.sha256" ] && old=$(cat "$work/.gmlx-manifest.sha256");',
+        'if [ "$sum" != "$old" ] || [ ! -f "$work/.gmlx-manifest.sha256" ]; then',
+            'rm -f "$work/package.json" "$work/pnpm-lock.yaml" "$work/package-lock.json" "$work/npm-shrinkwrap.json";',
+            'cp "$GMLX_AGENT_SOURCE/package.json" "$work/package.json";',
+            'chmod u+w "$work/package.json";',
+            'if [ -f "$GMLX_AGENT_SOURCE/pnpm-lock.yaml" ]; then',
+                'cp "$GMLX_AGENT_SOURCE/pnpm-lock.yaml" "$work/pnpm-lock.yaml";',
+                '(cd "$work" && pnpm install --frozen-lockfile ${offline:+--offline});',
+            'elif [ -f "$GMLX_AGENT_SOURCE/package-lock.json" ] || [ -f "$GMLX_AGENT_SOURCE/npm-shrinkwrap.json" ]; then',
+                '[ -f "$GMLX_AGENT_SOURCE/package-lock.json" ] && cp "$GMLX_AGENT_SOURCE/package-lock.json" "$work/package-lock.json";',
+                '[ -f "$GMLX_AGENT_SOURCE/npm-shrinkwrap.json" ] && cp "$GMLX_AGENT_SOURCE/npm-shrinkwrap.json" "$work/npm-shrinkwrap.json";',
+                '(cd "$work" && npm ci --no-audit --no-fund);',
+            'else',
+                '(cd "$work" && npm install --no-audit --no-fund);',
+            'fi;',
+            'printf "%s" "$sum" > "$work/.gmlx-manifest.sha256";',
+        'fi;',
+    'fi;',
+    'if [ -d "$work/node_modules" ]; then',
+        'export NODE_PATH="$work/node_modules${NODE_PATH:+:$NODE_PATH}";',
+        'if [ -d "$work/node_modules/.bin" ]; then export PATH="$work/node_modules/.bin:$PATH"; fi;',
+        'if [ ! -f "$work/.gmlx-loader.mjs" ]; then',
+            "printf '%s\\n'"
+            " \"import { registerHooks } from 'node:module';\""
+            " \"import { pathToFileURL } from 'node:url';\""
+            " \"const base = pathToFileURL('/opt/agent/work/package.json').href;\""
+            " \"registerHooks({ resolve(spec, ctx, next) {\""
+            " \"  try { return next(spec, ctx); } catch (e) {\""
+            " \"    if (spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('node:') || spec.startsWith('file:')) throw e;\""
+            " \"    return next(spec, { ...ctx, parentURL: base });\""
+            " \"  }\""
+            " \"} });\""
+            ' > "$work/.gmlx-loader.mjs";',
+        'fi;',
+        'export NODE_OPTIONS="--import=$work/.gmlx-loader.mjs${NODE_OPTIONS:+ $NODE_OPTIONS}";',
+    'fi;',
+    'if [ -n "$node_file" ]; then set -- node "$@"; fi;',
     'case $1 in',
     '*/*) ;;',
     '*)',
@@ -876,6 +963,8 @@ class LaunchClientCfg:
     open_browser: bool | None = None
     paste_copy_max: str | None = None
     packages: list[str] = field(default_factory=list)   # Debian package names
+    version: str | None = None        # optional client version override for shipped image
+    sha256: str | None = None         # required with version for binary download clients
     seed: list[str] = field(default_factory=list)       # files under $HOME
     assistants: list[str] = field(default_factory=list)  # server assistant alias ids
 
@@ -909,13 +998,14 @@ class LaunchContainerCfg:
             raise KeyError(client)
         own = self.clients.get(client) or LaunchClientCfg()
         return self._merge(own, enabled=self._pick(own, "enabled"), command=own.command,
-                           packages=list(own.packages))
+                           packages=list(own.packages), version=own.version, sha256=own.sha256)
 
     def _pick(self, own, name):
         value = getattr(own, name)
         return getattr(self, name) if value is None else value
 
-    def _merge(self, own, *, enabled, command, packages) -> LaunchClientCfg:
+    def _merge(self, own, *, enabled, command, packages,
+               version: str | None = None, sha256: str | None = None) -> LaunchClientCfg:
         """A client or agent block merged with the global settings."""
         def join(name):
             return list(dict.fromkeys([*getattr(self, name), *getattr(own, name)]))
@@ -928,8 +1018,8 @@ class LaunchContainerCfg:
             forward=join("forward"), network=pick("network"), cpus=pick("cpus"),
             memory=pick("memory"), ssh_agent=pick("ssh_agent"), env=join("env"),
             open_browser=pick("open_browser"), paste_copy_max=pick("paste_copy_max"),
-            packages=packages, seed=list(own.seed),
-            assistants=list(own.assistants))
+            packages=packages, version=version, sha256=sha256,
+            seed=list(own.seed), assistants=list(own.assistants))
 
 
 @dataclass
@@ -991,10 +1081,11 @@ def config_key(key: str, field: str) -> str:
     return f"launch.container.clients.{key}.{field}"
 
 
-def agent_deps_volume(key: str) -> str:
+def agent_deps_volume(key: str, runtime: str | None = "python") -> str:
     """The volume entry that holds a runtime agent's dependencies, which
     ``for_target`` adds when the agent configures none at that path."""
-    return f"gmlx-{key}-uv:{AGENT_DEPS_TARGET}"
+    suffix = "node" if runtime == "node" else "uv"
+    return f"gmlx-{key}-{suffix}:{AGENT_DEPS_TARGET}"
 
 
 def normal_guest_target(target: str) -> str:
@@ -1047,11 +1138,12 @@ class LaunchCfg:
         own = self.agent(key)
         command = own.command
         if own.runtime and isinstance(command, list):
-            command = ["sh", "-c", AGENT_RUN_SCRIPT, agent_name(key), *command]
+            script = AGENT_NODE_RUN_SCRIPT if own.runtime == "node" else AGENT_RUN_SCRIPT
+            command = ["sh", "-c", script, agent_name(key), *command]
         view = self.container._merge(own, enabled=True, command=command, packages=[])
         if own.runtime and not any(_covers_deps_target(parse_volume_spec(v)[1]) == "at"
                                    for v in view.volumes):
-            view.volumes.append(agent_deps_volume(key))
+            view.volumes.append(agent_deps_volume(key, own.runtime))
         return view
 
 
@@ -3898,6 +3990,36 @@ LAUNCH_VOLUME_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 LAUNCH_VOLUME_NAME_MAX = 200
 # Debian package names; they reach a build argument, so nothing else passes.
 _LAUNCH_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
+# Client version pins reach a build argument and npm/pip/URL templates.
+_LAUNCH_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+_LAUNCH_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def validate_launch_env_entry(where: str, entry: str) -> str:
+    """Validate and normalize one ``NAME`` or ``NAME=VALUE`` container env entry."""
+    if not isinstance(entry, str) or not entry.strip():
+        raise ConfigError(f"{where}: expected NAME or NAME=VALUE, got {entry!r}")
+    if "\0" in entry:
+        raise ConfigError(f"{where}: {entry!r} holds a NUL character, which no "
+                          "environment entry can hold. Remove it.")
+    if "=" in entry:
+        name, eq, value = entry.partition("=")
+        name = name.strip()
+        normalized = name + eq + value
+    else:
+        name = normalized = entry.strip()
+    if not _LAUNCH_ENV_NAME.fullmatch(name):
+        raise ConfigError(f"{where}: {entry!r} is not NAME or NAME=VALUE")
+    if name in LAUNCH_RESERVED_ENV:
+        raise ConfigError(f"{where}: launch sets {name} in the "
+                          "container itself, so it cannot be configured")
+    prefix = next((p for p in LAUNCH_RESERVED_ENV_PREFIXES if name.startswith(p)), None)
+    if prefix is not None:
+        raise ConfigError(f"{where}: {name} starts with {prefix}, which "
+                          f"{LAUNCH_RESERVED_ENV_PREFIXES[prefix]} reads in the "
+                          "process that runs the container, so it cannot be "
+                          "configured")
+    return normalized
 # A size as Apple container parses it, with the unit required here, so that a
 # bare 4096 cannot mean 4096 bytes.
 _LAUNCH_SIZE = re.compile(r"\s*(\d+(?:\.\d+)?)\s*([kmgtp])(?:i?b)?\s*", re.I)
@@ -4066,19 +4188,9 @@ def _parse_launch_level(where: str, raw: dict, keys) -> dict:
             raise ConfigError(f"{where}.forward: expected a list of port "
                               f"numbers from 1 to 65535, got {ports!r}")
         out["forward"] = list(dict.fromkeys(ports))
-    for entry in out.get("env", []):
-        name = entry.split("=", 1)[0]
-        if not _LAUNCH_ENV_NAME.fullmatch(name):
-            raise ConfigError(f"{where}.env: {entry!r} is not NAME or NAME=VALUE")
-        if name in LAUNCH_RESERVED_ENV:
-            raise ConfigError(f"{where}.env: launch sets {name} in the "
-                              f"container itself, so it cannot be configured")
-        prefix = next((p for p in LAUNCH_RESERVED_ENV_PREFIXES if name.startswith(p)), None)
-        if prefix is not None:
-            raise ConfigError(f"{where}.env: {name} starts with {prefix}, which "
-                              f"{LAUNCH_RESERVED_ENV_PREFIXES[prefix]} reads in the "
-                              "process that runs the container, so it cannot be "
-                              "configured")
+    if "env" in out:
+        out["env"] = list(dict.fromkeys(
+            validate_launch_env_entry(f"{where}.env", entry) for entry in out["env"]))
     for spec in out.get("mounts", []):
         _check_launch_mount(f"{where}.mounts", spec)
     if "volumes" in out:
@@ -4087,6 +4199,23 @@ def _parse_launch_level(where: str, raw: dict, keys) -> dict:
         if not _LAUNCH_PACKAGE.fullmatch(name):
             raise ConfigError(f"{where}.packages: {name!r} is not a Debian "
                               f"package name")
+    if raw.get("version") is not None:
+        ver = raw["version"]
+        if isinstance(ver, bool) or not isinstance(ver, str) or not ver.strip():
+            raise ConfigError(f"{where}.version: expected an exact version string, got {ver!r}")
+        ver = ver.strip()
+        if ver.lower() == "latest":
+            raise ConfigError(f"{where}.version: write an exact version, not latest, so "
+                              "launch knows when to rebuild the image.")
+        if not _LAUNCH_VERSION.fullmatch(ver):
+            raise ConfigError(f"{where}.version: {ver!r} is not a valid version string")
+        out["version"] = ver
+    if raw.get("sha256") is not None:
+        digest = raw["sha256"]
+        if not isinstance(digest, str) or not _LAUNCH_SHA256.fullmatch(digest.strip()):
+            raise ConfigError(f"{where}.sha256: expected a 64-character lowercase hex sha256 "
+                              f"digest, got {digest!r}")
+        out["sha256"] = digest.strip()
     for key in ("image", "build"):
         if raw.get(key) is not None:
             value = raw[key]
@@ -4128,6 +4257,19 @@ def _parse_launch(raw) -> LaunchCfg:
         if client_values.get("image") and client_values.get("packages"):
             raise ConfigError(f"{where}: packages apply only to the image gmlx "
                               f"builds, not to image {client_values['image']!r}")
+        if client_values.get("image") and client_values.get("version"):
+            raise ConfigError(f"{where}: version applies only to the image gmlx "
+                              f"builds, not to image {client_values['image']!r}")
+        if client_values.get("sha256") and not client_values.get("version"):
+            raise ConfigError(f"{where}: sha256 requires version to be set too")
+        if client_values.get("version") and client in LAUNCH_BINARY_CLIENTS \
+                and not client_values.get("sha256"):
+            raise ConfigError(f"{where}: {client} installs a verified release binary, so "
+                              "version also requires sha256 from its GitHub release page")
+        if client_values.get("sha256") and client not in LAUNCH_BINARY_CLIENTS:
+            binary_names = ", ".join(sorted(LAUNCH_BINARY_CLIENTS))
+            raise ConfigError(f"{where}: sha256 applies only to release-binary clients "
+                              f"({binary_names}), not {client}")
         cfg.clients[client] = LaunchClientCfg(**client_values)
         _check_launch_volumes(f"{where}.volumes", cfg.for_client(client).volumes)
     # Global entries reach every target, so none may cover the folder that
@@ -4260,8 +4402,8 @@ def _parse_launch_agent(name, raw) -> LaunchAgentCfg:
                               "cannot share, because a share is written PATH:DST.")
         if values["runtime"] is None:
             raise ConfigError(f"{where}: source applies only with runtime, which installs "
-                              "the folder's dependencies. Set runtime: python, or remove "
-                              "source.")
+                              "the folder's dependencies. Set runtime: python or node, or "
+                              "remove source.")
     port = own.get("web_port")
     if port is not None:
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
@@ -4276,13 +4418,13 @@ def _parse_launch_agent(name, raw) -> LaunchAgentCfg:
         raise ConfigError(f"{where}: image and build cannot both be set. Keep one "
                           "of them.")
     if values["runtime"] is None and not (values.get("image") or values.get("build")):
-        raise ConfigError(f"{where}: set runtime: python, which installs the agent's "
-                          "dependencies with uv, or one of image and build, so that "
-                          "launch knows what to run.")
+        raise ConfigError(f"{where}: set runtime: python or node, which installs the agent's "
+                          "dependencies, or one of image and build, so that launch knows "
+                          "what to run.")
     if values["runtime"] is not None and values["command"] == "image":
         raise ConfigError(f"{where}: command: image cannot be used with runtime, because "
-                          "launch runs the command through uv. Write the command as a "
-                          "list.")
+                          "launch runs the command in the runtime environment. Write the "
+                          "command as a list.")
     _refuse_deps_target(where, values, at_most_one_volume=True)
     return LaunchAgentCfg(**{k: v for k, v in values.items() if v is not None})
 

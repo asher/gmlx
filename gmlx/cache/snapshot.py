@@ -96,7 +96,12 @@ def _held_state(cache: Any, eval_targets: list) -> Any:
 
     held = [None if a is None else mx.contiguous(a) for a in cache.state]
     eval_targets.extend(a for a in held if a is not None)
-    return type(cache).from_state(held, cache.meta_state)
+    out = type(cache).from_state(held, cache.meta_state)
+    if getattr(cache, "_pooled", False):
+        from .kv_cache import _arrays_pool_enabled
+        if _arrays_pool_enabled():
+            out._pooled = True
+    return out
 
 
 def _clone_row_faithful(cache: Any,
@@ -125,6 +130,10 @@ def _clone_row(cache: Any, *, rot_canonical: bool,
     targets: list[Any] = [] if eval_targets is None else eval_targets
     out = _apc._clone_cache_entry_for_apc(
         cache, min_capacity_tokens=None, eval_targets=targets)
+    if out is not None and getattr(cache, "_pooled", False):
+        from .kv_cache import _arrays_pool_enabled
+        if _arrays_pool_enabled():
+            out._pooled = True
     if eval_targets is None and targets:
         import mlx.core as mx
         mx.eval(*targets)

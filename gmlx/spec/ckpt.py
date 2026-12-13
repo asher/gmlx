@@ -1610,8 +1610,12 @@ def _plain_retire(stash: dict, prompt_cache: list) -> None:
             return
         lcp = None
         if os.environ.get("GMLX_APC_RETIRE_LCP") != "0":
-            from gmlx.cache.retire_key import next_turn_lcp
-            lcp = next_turn_lcp(stash.get("render_ctx"), seq, gen)
+            cached = stash.pop("_precomputed_lcp", None)
+            if cached is not None and cached[0] == len(seq):
+                lcp = cached[1]
+            else:
+                from gmlx.cache.retire_key import next_turn_lcp
+                lcp = next_turn_lcp(stash.get("render_ctx"), seq, gen)
         max_len = lcp if lcp is not None and lcp < len(seq) else None
         _log.info("APC retire: seq=%d ctx=%s lcp=%s cap=%s",
                   len(seq), stash.get("render_ctx") is not None,
@@ -1625,6 +1629,55 @@ def _plain_retire(stash: dict, prompt_cache: list) -> None:
             _log.info("APC retire store: tokens=%d", ok)
     except Exception:
         _log.warning("APC retire failed; continuing", exc_info=True)
+
+
+def _batched_ckpt_retire_suppressed(
+    stash: dict, prompt_cache: list, row: int
+) -> bool:
+    """Skip row_snapshot extraction for a leaving batched ckpt row when its
+    predicted next-turn LCP suppresses retirement and no decode snapshot sits
+    at or below that LCP. Bumps the same suppression counter and logs as
+    ``_plain_retire`` without copying multi-GB row caches."""
+    try:
+        if (stash.get("mode") or "ckpt") != "ckpt":
+            return False
+        manager = stash.get("manager")
+        ctx = stash.get("render_ctx")
+        if manager is None or ctx is None or os.environ.get("GMLX_APC_RETIRE_LCP") == "0":
+            return False
+        gen = [int(t) for t in stash.get("gen") or ()]
+        if not gen:
+            return True
+        seq = [int(t) for t in stash["full_ids"]] + gen
+        from gmlx.cache.snapshot import retirement_store, row_kv_len
+        offset = row_kv_len(prompt_cache, row)
+        if offset is None:
+            return False
+        if offset == len(seq) - 1:
+            seq = seq[:-1]
+        elif offset != len(seq):
+            return False
+        if len(seq) < 2:
+            return False
+        from gmlx.cache.retire_key import next_turn_lcp
+        lcp = next_turn_lcp(ctx, seq, gen)
+        stash["_precomputed_lcp"] = (len(seq), lcp)
+        if lcp is None or lcp >= len(seq):
+            return False
+        snaps = stash.get("snaps")
+        if any(2 <= p <= lcp for p, _ in (snaps or ())):
+            return False
+        _log.info("APC retire: seq=%d ctx=True lcp=%s cap=%s",
+                  len(seq), lcp, lcp)
+        retirement_store(
+            manager, "ckpt", seq, [],
+            row=0,
+            extra_hash=as_salt(stash.get("extra_hash", 0)), max_len=lcp,
+            decode_snaps=snaps, layout=stash.get("layout"))
+        return True
+    except Exception:
+        _log.debug("APC batched ckpt suppression check failed; falling back", exc_info=True)
+        return False
 
 
 def _retires_live(stash: dict, prompt_cache: list) -> bool:
@@ -1689,6 +1742,10 @@ def _install_plain_ckpt_decode() -> None:
                     if solo and _retires_live(stash, self.prompt_cache):
                         _plain_retire(stash, self.prompt_cache)
                     elif batched_ok:
+                        if _batched_ckpt_retire_suppressed(
+                            stash, self.prompt_cache, i
+                        ):
+                            continue
                         from gmlx.cache.snapshot import row_snapshot
                         rows = row_snapshot(self.prompt_cache, i)
                         if rows is None:

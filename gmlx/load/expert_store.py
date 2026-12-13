@@ -1222,26 +1222,42 @@ def _wide_pair_on(glu, g_codec: str) -> bool:
 
 
 def _wide_sorted(glu, x, indices):
-    """The sorted wide forward up to the down projection: ``(y, order)``
-    with y ``[pairs, N]`` in expert order and order the argsort of the
-    flat expert ids."""
+    """The sorted wide forward up to the down projection: ``(y, order, inv)``
+    with y ``[pairs, N]`` in expert order. When ``kq.moe_pack_tiles`` ran,
+    ``order`` is None and ``inv`` maps each original pair to its sorted row;
+    otherwise ``order`` is the argsort of the flat expert ids and ``inv`` is
+    None."""
     st = glu.__dict__["_kq_wide_store"]
     g_codec, d_codec, n_exp, inter, d_out = st.seg
     k = indices.shape[-1]
-    flat = indices.flatten()
-    order = mx.argsort(flat)
-    idx = flat[order]
-    if idx.dtype != mx.uint32:
-        idx = idx.astype(mx.uint32)
     d_in = x.shape[-1]
     xf = x.reshape(-1, d_in)
     if xf.dtype == mx.float32:
         # The in-place segment GEMM takes a float32 input as bfloat16.
         xf = xf.astype(mx.bfloat16)
-    rows = idx.size
+    rows = indices.size
     tr = kq.seg_tile_rows(rows, n_exp, d_in, g_codec)
-    maps = kq.expert_tile_map(idx, n_exp, tile_rows=tr)
-    xr = mlx_guards.floor_divide(order, k)
+    trd = kq.seg_tile_rows(rows, n_exp, inter, d_codec)
+    pack_fn = getattr(kq, "moe_pack_tiles", None)
+    if (pack_fn is not None and trd == tr and tr in (16, 32, 64, 128)
+            and mx.default_device() == mx.gpu):
+        idx2d = indices.reshape(-1, k)
+        if idx2d.dtype not in (mx.uint32, mx.int32):
+            idx2d = idx2d.astype(mx.uint32)
+        tmap, cnt, xr, inv = pack_fn(idx2d, n_exp, tile_rows=tr)
+        maps = maps_d = (tmap, cnt)
+        order = None
+    else:
+        flat = indices.flatten()
+        order = mx.argsort(flat)
+        idx = flat[order]
+        if idx.dtype != mx.uint32:
+            idx = idx.astype(mx.uint32)
+        maps = kq.expert_tile_map(idx, n_exp, tile_rows=tr)
+        maps_d = maps if trd == tr else kq.expert_tile_map(
+            idx, n_exp, tile_rows=trd)
+        xr = mlx_guards.floor_divide(order, k)
+        inv = None
     if _wide_pair_on(glu, g_codec):
         (h,) = _kq_store.moe_store_seg_pair(xf, st.g, st.u, g_codec, *maps,
                                      n_out=inter, tile_rows=tr, x_rows=xr,
@@ -1252,11 +1268,8 @@ def _wide_sorted(glu, x, indices):
         x_up = _kq_store.moe_store_seg(xf, st.u, g_codec, *maps, n_out=inter,
                                 tile_rows=tr, x_rows=xr)
         h = glu.activation(x_up, x_gate)
-    trd = kq.seg_tile_rows(rows, n_exp, inter, d_codec)
-    if trd != tr:
-        maps = kq.expert_tile_map(idx, n_exp, tile_rows=trd)
-    y = _kq_store.moe_store_seg(h, st.d, d_codec, *maps, n_out=d_out, tile_rows=trd)
-    return y, order
+    y = _kq_store.moe_store_seg(h, st.d, d_codec, *maps_d, n_out=d_out, tile_rows=trd)
+    return y, order, inv
 
 
 def wide_glu(glu, x, indices):
@@ -1270,8 +1283,13 @@ def wide_glu(glu, x, indices):
         return None
     from gmlx._vendor.mlx_lm.models.switch_layers import _scatter_unsort
 
-    y, order = _wide_sorted(glu, x, indices)
-    y = _scatter_unsort(y[:, None, :], mx.argsort(order), indices.shape)
+    y, order, inv = _wide_sorted(glu, x, indices)
+    if inv is not None:
+        inv_idx = inv
+    else:
+        assert order is not None
+        inv_idx = mx.argsort(order)
+    y = _scatter_unsort(y[:, None, :], inv_idx, indices.shape)
     return y.squeeze(-2)
 
 
@@ -1303,19 +1321,23 @@ def _wide_combine_on() -> bool:
     return os.environ.get("GMLX_MOE_WIDE_COMBINE", "1") != "0"
 
 
-def wide_combine(y, order, scores):
+def wide_combine(y, order, scores, inv=None):
     """``[t, N]``: the rows of y ``[t * k, N]`` (sorted pairs, ``order`` the
-    argsort that sorted them) mixed by scores ``[t, k]`` of y's dtype."""
+    argsort that sorted them, or ``inv`` already mapping each pair to its
+    sorted row) mixed by scores ``[t, k]`` of y's dtype."""
     global _wide_combine_kernel
     if _wide_combine_kernel is None:
         _wide_combine_kernel = cast(Callable[..., list[mx.array]], mx.fast.metal_kernel(
             name="moe_wide_combine", input_names=["y", "inv", "s"],
             output_names=["out"], source=_WIDE_COMBINE_SRC))
     t, k = scores.shape
-    pairs = t * k
-    inv = mx.put_along_axis(
-        mx.zeros((pairs,), dtype=mx.uint32), order.astype(mx.uint32),
-        mx.arange(pairs, dtype=mx.uint32), axis=0)
+    if inv is None:
+        pairs = t * k
+        inv = mx.put_along_axis(
+            mx.zeros((pairs,), dtype=mx.uint32), order.astype(mx.uint32),
+            mx.arange(pairs, dtype=mx.uint32), axis=0)
+    elif inv.dtype != mx.uint32:
+        inv = inv.astype(mx.uint32)
     d_out = y.shape[-1]
     return _wide_combine_kernel(
         inputs=[y, inv, scores],
@@ -1341,10 +1363,11 @@ def wide_glu_mixed(glu, x, indices, scores):
     fused_ok = getattr(glu, "_fused_ok", None)
     if fused_ok is not None and fused_ok(x, indices):
         return None
-    y, order = _wide_sorted(glu, x, indices)
+    y, order, inv = _wide_sorted(glu, x, indices)
     if y.dtype != scores.dtype:
         return None
-    out = wide_combine(y, order, scores.reshape(t, k))
+    out = (wide_combine(y, order, scores.reshape(t, k)) if inv is None
+           else wide_combine(y, order, scores.reshape(t, k), inv))
     return out.reshape(*indices.shape[:-1], y.shape[-1])
 
 

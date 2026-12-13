@@ -447,7 +447,7 @@ def test_no_comfyui_prints_the_two_ways_to_get_it(home, capsys):
     assert _install_cli() == 1
     err = capsys.readouterr().err
     assert "https://comfy.org/download" in err
-    assert "git clone https://github.com/comfyanonymous/ComfyUI ~/ComfyUI" in err
+    assert "git clone https://github.com/Comfy-Org/ComfyUI ~/ComfyUI" in err
     assert "uv venv --python 3.12 .venv" in err and "comfyui.html" in err
 
 

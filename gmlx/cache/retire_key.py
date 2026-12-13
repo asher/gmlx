@@ -35,6 +35,7 @@ import json
 import logging
 import re
 import threading
+from typing import Any
 import weakref
 
 _log = logging.getLogger(__name__)
@@ -75,9 +76,12 @@ def register_ids(prompt_text: str, ids, preprocess) -> None:
         ctx = _TEXT_MEMO.get(prompt_text)
         if ctx is None:
             return
+        ids_tuple = tuple(int(t) for t in ids)
         ctx = dict(ctx)
         ctx["preprocess"] = preprocess
-        _IDS_MEMO[tuple(int(t) for t in ids)] = ctx
+        ctx["prompt_text"] = prompt_text
+        ctx["prompt_ids"] = ids_tuple
+        _IDS_MEMO[ids_tuple] = ctx
         while len(_IDS_MEMO) > _IDS_MEMO_CAP:
             _IDS_MEMO.popitem(last=False)
 
@@ -336,6 +340,155 @@ def _lcp_len(seq, nxt) -> int:
     return lcp
 
 
+def _str_lcp(a: str, b: str) -> int:
+    """Character-level longest common prefix length via C string slice eq."""
+    hi = min(len(a), len(b))
+    if hi == 0:
+        return 0
+    if a[:hi] == b[:hi]:
+        return hi
+    # Most probe renders diverge near the end of the prompt.
+    if hi > 256 and a[: hi - 256] == b[: hi - 256]:
+        lo = hi - 256
+    else:
+        lo = 0
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[:mid] == b[:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _as_int_list(raw: Any) -> list[int] | None:
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    if not isinstance(raw, (list, tuple)):
+        return None
+    out: list[int] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int):
+            return None
+        out.append(item)
+    return out
+
+
+def _fast_render_lcp(ctx: dict, text: str, seq) -> int | None:
+    """Compute exact token LCP against ``seq`` by re-tokenizing only a
+    verified suffix window when ``text`` shares a deep prefix with the
+    original rendered prompt. Returns None on any mismatch so callers fall
+    back to full ``preprocess(text)`` tokenization."""
+    try:
+        prompt_text = ctx.get("prompt_text")
+        prompt_ids = ctx.get("prompt_ids")
+        if not isinstance(prompt_text, str) or not prompt_ids:
+            return None
+        base_n = len(prompt_ids)
+        if base_n < 128 or len(prompt_text) < 1024 or len(seq) < base_n:
+            return None
+        processor = ctx.get("processor")
+        tokenizer = getattr(processor, "tokenizer", processor)
+        encode: Any = getattr(tokenizer, "encode", None)
+        decode: Any = getattr(tokenizer, "decode", None)
+        if not callable(encode) or not callable(decode):
+            return None
+        base_list = ctx.get("_prompt_ids_list")
+        if base_list is None:
+            base_list = list(prompt_ids)
+            try:
+                ctx["_prompt_ids_list"] = base_list
+            except TypeError:
+                pass
+        if isinstance(seq, list):
+            if seq[:base_n] != base_list:
+                return None
+        elif tuple(int(t) for t in seq[:base_n]) != prompt_ids:
+            return None
+        if text == prompt_text:
+            return base_n
+        clcp = _str_lcp(prompt_text, text)
+        tail_diff = len(prompt_text) - clcp
+        if tail_diff > 16384 or clcp < 256:
+            return None
+        max_w = min(base_n - 1, 4096)
+        window = max(64, (tail_diff // 2) + 64)
+        for _ in range(4):
+            w = min(window, max_w)
+            k = base_n - w
+            if k < 1:
+                return None
+            tail_str = decode(base_list[k:base_n], skip_special_tokens=False)
+            if not isinstance(tail_str, str) or not tail_str:
+                return None
+            if not prompt_text.endswith(tail_str):
+                return None
+            cut = len(prompt_text) - len(tail_str)
+            if cut <= 0:
+                return None
+            if clcp - cut < 64:
+                if w >= max_w:
+                    return None
+                window *= 2
+                continue
+            re_base = _as_int_list(encode(tail_str, add_special_tokens=False))
+            if re_base is None:
+                return None
+            if len(re_base) != base_n - k:
+                if w >= max_w:
+                    return None
+                window *= 2
+                continue
+            anchor = min(16, (base_n - k) // 4)
+            if anchor < 4 or (base_n - k) <= anchor + 4:
+                return None
+            if re_base[anchor:] != base_list[k + anchor : base_n]:
+                return None
+            re_nxt = _as_int_list(encode(text[cut:], add_special_tokens=False))
+            if re_nxt is None:
+                return None
+            if (
+                len(re_nxt) < anchor + 4
+                or re_nxt[: anchor + 4] != re_base[: anchor + 4]
+            ):
+                if w >= max_w:
+                    return None
+                window *= 2
+                continue
+            return k + anchor + _lcp_len(seq[k + anchor :], re_nxt[anchor:])
+        return None
+    except Exception:
+        return None
+
+
+def _render_lcp(ctx: dict, msgs: list, seq) -> int | None:
+    """Render ``msgs`` and return the token LCP with ``seq``, using the
+    verified suffix-window fast path when the rendered string shares a deep
+    prefix with the original prompt."""
+    render = ctx.get("render")
+    preprocess = ctx.get("preprocess")
+    if render is None or preprocess is None:
+        return None
+    kw = dict(ctx.get("kw") or {})
+    kw["add_generation_prompt"] = False
+    text = render(ctx["processor"], ctx["config"], msgs, **kw)
+    if not isinstance(text, str):
+        return None
+    fast = _fast_render_lcp(ctx, text, seq)
+    if fast is not None:
+        return fast
+    raw = preprocess(text)
+    ids = raw["input_ids"] if isinstance(raw, dict) else raw
+    if hasattr(ids, "tolist"):
+        ids = ids.tolist()
+    if ids and isinstance(ids[0], list):
+        ids = ids[0]
+    nxt = [int(t) for t in ids]
+    if not nxt:
+        return None
+    return _lcp_len(seq, nxt)
+
+
 def _system_probe_key(ctx: dict, lead: list):
     """What shapes the probe renders: the template (render, processor,
     config), the leading system messages and the template kwargs. None
@@ -448,7 +601,7 @@ def prompt_stable_lcp(ctx: dict, prompt_ids) -> int | None:
     lcp = None
     try:
         if (ctx.get("kw") or {}).get("tools"):
-            nxt = predict_next_ids(ctx, None)
+            msgs = list(ctx["messages"])
         else:
             # Same demotion probe as next_turn_lcp: a toolless next
             # turn appends a user message, demoting the prompt's last
@@ -456,14 +609,8 @@ def prompt_stable_lcp(ctx: dict, prompt_ids) -> int | None:
             # it p_stable lands past think tokens the next render drops
             # (the 9B probe: every record diverged at the prior
             # assistant's think-open, position 358).
-            nxt = _render_ids(ctx, list(ctx["messages"]) + [
-                {"role": "user", "content": "0"}])
-        if nxt:
-            seq = [int(t) for t in prompt_ids]
-            n = min(len(seq), len(nxt))
-            lcp = 0
-            while lcp < n and seq[lcp] == nxt[lcp]:
-                lcp += 1
+            msgs = list(ctx["messages"]) + [{"role": "user", "content": "0"}]
+        lcp = _render_lcp(ctx, msgs, prompt_ids)
     except Exception:
         cfg = ctx.get("config")
         key = str(getattr(cfg, "model_type", None)
@@ -498,11 +645,13 @@ def reply_stable_lcp(ctx: dict | None, prompt_ids) -> int | None:
     lcp = None
     try:
         if not (ctx.get("kw") or {}).get("tools"):
-            nxt = _render_ids(ctx, list(ctx["messages"]) + [
-                {"role": "assistant", "content": "0"},
-                {"role": "user", "content": "0"}])
-            if nxt:
-                lcp = _lcp_len(prompt_ids, nxt)
+            lcp = _render_lcp(
+                ctx,
+                list(ctx["messages"])
+                + [{"role": "assistant", "content": "0"},
+                   {"role": "user", "content": "0"}],
+                prompt_ids,
+            )
     except Exception:
         _log.debug("reply-stable prediction failed", exc_info=True)
     try:
@@ -534,7 +683,7 @@ def next_turn_lcp(ctx: dict | None, seq: list[int], generated: list[int],
             full_text = _virtually_finish(ctx, full_text)
         msg = build_assistant_message(ctx, full_text)
         if (ctx.get("kw") or {}).get("tools"):
-            nxt = predict_next_ids(ctx, msg)
+            msgs = list(ctx["messages"]) + [msg]
         else:
             # No tools declared: the next message can only be a user
             # turn, and standard clients never resend reasoning fields
@@ -558,15 +707,9 @@ def next_turn_lcp(ctx: dict | None, seq: list[int], generated: list[int],
                 echo = {k: v for k, v in msg.items()
                         if k not in ("reasoning_content", "reasoning",
                                      "thinking")}
-            nxt = _render_ids(ctx, list(ctx["messages"]) + [
-                echo, {"role": "user", "content": "0"}])
-        if not nxt:
-            return None
-        n = min(len(seq), len(nxt))
-        lcp = 0
-        while lcp < n and seq[lcp] == nxt[lcp]:
-            lcp += 1
-        return lcp
+            msgs = list(ctx["messages"]) + [
+                echo, {"role": "user", "content": "0"}]
+        return _render_lcp(ctx, msgs, seq)
     except Exception:
         _log.warning("retire-key prediction failed; storing under the "
                      "forwarded key", exc_info=True)

@@ -919,7 +919,7 @@ the block.
 
 Keys under `launch.container` apply to every client. Each one also works
 under `launch.container.clients.<client>` for a single client, where the
-client's value wins and lists from both levels add up. Six keys exist only
+client's value wins and lists from both levels add up. Eight keys exist only
 under a client. Agents take most of these keys, plus five of their own.
 
 This block turns on container mode with more memory, gives Claude Code a
@@ -937,7 +937,7 @@ launch:
         volumes: [claude-pg:/var/lib/postgresql:8G]
         seed: [~/.claude/CLAUDE.md]
       open-webui:
-        image: ghcr.io/open-webui/open-webui:v0.11.4
+        image: ghcr.io/open-webui/open-webui:v0.14.0
         command: image
         assistants: [home]
   agents:
@@ -954,12 +954,12 @@ launch:
 | <a id="launchcontainermount_cwd"></a>`mount_cwd` | `true`, `false` for `open-webui` and `elia` | Share the current folder read-write at the same path, and start the client there. `--mount-cwd` and `--no-mount-cwd` override it. |
 | <a id="launchcontainermounts"></a>`mounts` | none | More folders to share, each `PATH[:DST][:ro]`. `PATH` is a full path or starts with `~`. `--mount` adds entries. |
 | <a id="launchcontainervolumes"></a>`volumes` | none | Named volumes, each `NAME:/path[:SIZE]`, created with `SIZE` when missing. The default size is `32G`. |
-| <a id="launchcontainerforward"></a>`forward` | none | Ports the container reaches on its own `127.0.0.1`, which lead to the same ports on the Mac's `127.0.0.1` |
+| <a id="launchcontainerforward"></a>`forward` | none | Ports the container reaches on its own `127.0.0.1`, which lead to the same ports on the Mac's `127.0.0.1`. `--forward` adds ports. |
 | <a id="launchcontainernetwork"></a>`network` | `default` | `default` reaches the internet and your local network. `none` reaches only the gmlx server and forwarded ports. `--network` overrides it. |
-| <a id="launchcontainercpus"></a>`cpus` | `4` | CPUs the container gets |
-| <a id="launchcontainermemory"></a>`memory` | `4G` | Memory the container gets, such as `6144M`. It counts against the memory the model server can use. |
+| <a id="launchcontainercpus"></a>`cpus` | `4` | CPUs the container gets. `--cpus` overrides it. |
+| <a id="launchcontainermemory"></a>`memory` | `4G` | Memory the container gets, such as `6144M`. It counts against the memory the model server can use. `--memory` overrides it. |
 | <a id="launchcontainerssh_agent"></a>`ssh_agent` | `false` | `true` lets the client use the SSH agent in `SSH_AUTH_SOCK`. A socket path gives it that agent instead. |
-| <a id="launchcontainerenv"></a>`env` | none | Variables for the container: `NAME` passes yours in, `NAME=VALUE` sets one. An entry can replace a client setting such as `OPENAI_API_KEY`. |
+| <a id="launchcontainerenv"></a>`env` | none | Variables for the container: `NAME` passes yours in, `NAME=VALUE` sets one. `--env` adds entries. |
 | <a id="launchcontaineropen_browser"></a>`open_browser` | `true` | Open a [browser app](launch-container.md#browser-apps) in the Mac's browser once it answers. `false` prints the address. |
 | <a id="launchcontainerpaste_copy_max"></a>`paste_copy_max` | `1G` | Largest pasted file that `launch` copies from another disk into the private home. A file on the same disk is cloned, with no limit. |
 
@@ -984,16 +984,18 @@ More on each key:
 
 ### `launch.container.clients`
 
-Settings for single clients, keyed by `claude-code`, `opencode`, `pi`,
+Settings for single clients, keyed by `claude-code`, `codex`, `opencode`, `pi`,
 `omp`, `hermes`, `goose`, `aichat`, `elia`, `open-webui` or `dsh`. Each
-client takes the keys above and these six:
+client takes the keys above and these eight:
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| <a id="launchcontainerclientsimage"></a>`image` | the image gmlx builds | Run this image, a local tag or a registry reference. Not with `build` or `packages`. |
+| <a id="launchcontainerclientsimage"></a>`image` | the image gmlx builds | Run this image, a local tag or a registry reference. Not with `build`, `packages` or `version`. |
 | <a id="launchcontainerclientsbuild"></a>`build` | the image gmlx builds | Build the image from this Containerfile, or from a folder with a `Containerfile` or `Dockerfile`. A full path or one that starts with `~`. |
 | <a id="launchcontainerclientscommand"></a>`command` | the client's own | A list replaces the client's command. `image` runs the image's own ENTRYPOINT and CMD. |
 | <a id="launchcontainerclientspackages"></a>`packages` | none | Debian packages added to the image gmlx builds. With `build`, only when the Containerfile starts from the client's `:base`. |
+| <a id="launchcontainerclientsversion"></a>`version` | the shipped pin | Pin a different exact client version in the shipped image. Never `latest`. With `build`, only when the Containerfile uses `:base`. |
+| <a id="launchcontainerclientssha256"></a>`sha256` | the shipped digest | 64-character lowercase hex sha256 digest of the release asset, required with `version` for `omp`, `goose` and `aichat`. |
 | <a id="launchcontainerclientsseed"></a>`seed` | none | Files and folders copied from your home folder into the private home, at the same path |
 | <a id="launchcontainerclientsassistants"></a>`assistants` | none | [Served assistants](#served-assistants) the client can use. The others stay hidden from it. |
 
@@ -1035,8 +1037,8 @@ the client keys `image`, `build`, `seed` and `assistants`. The table lists
 | Key | Default | Meaning |
 |-----|---------|---------|
 | <a id="launchagentscommand"></a>`command` | required | A list that starts the agent, or `image` for the image's own ENTRYPOINT and CMD. With `runtime`, the list runs in the project's environment. |
-| <a id="launchagentsruntime"></a>`runtime` | none | `python` installs the project's dependencies with uv before the command runs. Without it, the command runs as it is in the image. |
-| <a id="launchagentssource"></a>`source` | the current folder | The project folder that uv installs, shared read-only. A full path or one that starts with `~`. Only with `runtime`. |
+| <a id="launchagentsruntime"></a>`runtime` | none | `python` installs dependencies with uv, and `node` installs `package.json` dependencies with npm or pnpm. Without it, the command runs as written. |
+| <a id="launchagentssource"></a>`source` | the current folder | The project folder whose dependencies the runtime installs, shared read-only. A full path or one that starts with `~`. Only with `runtime`. |
 | <a id="launchagentsapi"></a>`api` | `openai` | `openai` sets the `OPENAI_` variables, `anthropic` the `ANTHROPIC_` ones, and `none` neither |
 | <a id="launchagentsmodel"></a>`model` | the server's default | The served model in `GMLX_MODEL`. `--model` overrides it. |
 | <a id="launchagentsweb_port"></a>`web_port` | none | Port of the agent's web app in the container, which makes it a browser app. Without it, the agent runs in the terminal. |

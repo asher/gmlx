@@ -1034,6 +1034,7 @@ class MoE(nn.Module):
                 or x.dtype not in (mx.bfloat16, mx.float16)
                 or not kqm._FUSED_MOE_ENABLED
                 or not kqm._FUSED_MOE_BLOCK_ENABLED
+                or "_gmlx_site_name" in sw.down_proj.__dict__
                 or kqm._kq_member_projs(sw) is None
                 or "bias" in sw.down_proj
                 or not hasattr(kq, "gather_qmv_mix_ns_kq")

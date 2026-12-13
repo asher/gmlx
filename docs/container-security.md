@@ -281,15 +281,14 @@ gmlx's own folders is refused too.
 - Credentials: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`,
   `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.password-store`,
   `~/Library/Keychains`, `~/.netrc`, `~/.config/gh`, `~/.npmrc`,
-  `~/.git-credentials`, `~/.config/gmlx`, `~/.cache/huggingface`,
-  `~/.codex`.
+  `~/.git-credentials`, `~/.config/gmlx`, `~/.cache/huggingface`.
 - Programs the Mac runs: `~/Library/LaunchAgents`, `~/.config/git`,
   `~/.local/bin`, `~/bin`, `~/Library/Application Support`, `~/.cargo`,
   `/opt/homebrew`, `/usr/local`, `~/.local/share/claude`.
 - Shell and editor settings: `~/.config/fish`, `~/.vim`, `~/.config/vim`,
   `~/.config/nvim`, `~/.local/share/nvim`, `~/.config/tmux`, `~/.emacs.d`,
   `~/.config/emacs`.
-- Client settings: `~/.claude`, `~/.pi`, `~/.omp`, `~/.hermes`,
+- Client settings: `~/.claude`, `~/.codex`, `~/.pi`, `~/.omp`, `~/.hermes`,
   `~/.open-webui`, `~/.dsh`, `~/.config/goose`, `~/.config/elia`,
   `~/.config/aichat`, `~/.config/opencode`, `~/.local/share/opencode`,
   `~/.cache/opencode`, `~/.opencode`,

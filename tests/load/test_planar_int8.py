@@ -573,7 +573,7 @@ def test_planar_int8_moe_prefill_fused_glu_and_fallback(monkeypatch, group_size)
     ref_blk.shared_expert.down_proj.weight = mx.array(swd_ref, dtype=mx.float32)
     ref_blk.eval()
 
-    # t=32 -> rows=256 (< 4096); t=512 -> rows=4096 (hits single-quant shared-x8 fast path).
+    # t=32 hits the deduped verify path (rows=256 < 4096); t=512 hits single-quant shared-x8.
     for t in (32, 512):
         x = mx.array(rng.standard_normal((1, t, d_hid)).astype(np.float32) * 0.4).astype(mx.bfloat16)
         mx.eval(x)
@@ -582,10 +582,25 @@ def test_planar_int8_moe_prefill_fused_glu_and_fallback(monkeypatch, group_size)
         mx.eval(got, ref)
         assert _rel(got, np.array(ref.astype(mx.float32))) < 4e-2, f"fused t={t}"
 
-    # Verify older-kq fallback when planar_int8_gather_seg_glu / glu_matmul are absent.
+    # Verify T=16 dedup, T=64/128 tile_rows=16 packing, and older-kq fallback
+    # when moe_pack_tiles / planar_int8_gather_seg_glu / glu_matmul are absent.
+    for t_ver in (16, 64, 128):
+        x_v = mx.array(
+            rng.standard_normal((1, t_ver, d_hid)).astype(np.float32) * 0.4
+        ).astype(mx.bfloat16)
+        mx.eval(x_v)
+        ref_v = ref_blk(x_v.astype(mx.float32))
+        got_v = blk(x_v)
+        mx.eval(got_v, ref_v)
+        assert _rel(got_v, np.array(ref_v.astype(mx.float32))) < 4e-2, f"t={t_ver}"
+
     x_fb = mx.array(rng.standard_normal((1, 64, d_hid)).astype(np.float32) * 0.4).astype(mx.bfloat16)
     mx.eval(x_fb)
     ref_fb = ref_blk(x_fb.astype(mx.float32))
+    monkeypatch.delattr(kq, "moe_pack_tiles", raising=False)
+    got_nopack = blk(x_fb)
+    mx.eval(got_nopack, ref_fb)
+    assert _rel(got_nopack, np.array(ref_fb.astype(mx.float32))) < 4e-2
     monkeypatch.delattr(kq, "planar_int8_gather_seg_glu", raising=False)
     monkeypatch.delattr(kq, "planar_int8_glu_matmul", raising=False)
     got_fb = blk(x_fb)

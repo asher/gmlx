@@ -98,3 +98,87 @@ def test_the_host_hash_reads_the_rows_the_model_reads(shape):
                  _real_apple_gpu())
     got = ple.host_hash()(np.concatenate([prev, ids], axis=1))
     assert got.shape == want.shape and (got == want).all()
+
+
+def _tiny_ple_layer():
+    import mlx.nn as nn
+
+    args = ModelArgs(
+        hidden_size=16,
+        hc_count=4,
+        rms_norm_eps=1e-6,
+        ple_ngram_size=2,
+        ple_heads_per_ngram=2,
+        ple_eos_token_id=0,
+        ple_embed_dim=8,
+        ple_conv_kernel=2,
+        ple_layer_multipliers=[13, 29],
+        ple_head_vocab_sizes=[17, 19],
+        ple_head_offsets=[0, 17],
+    )
+    layer = q4.PLELayer(args)
+    mx.random.seed(3)
+    layer.load_weights(
+        [(k, (mx.random.normal(v.shape) * 0.1).astype(v.dtype))
+         for k, v in nn.utils.tree_flatten(layer.parameters())],
+        strict=False,
+    )
+    table = nn.Embedding(36, 8)
+    table.weight = (mx.random.normal((36, 8)) * 0.1).astype(mx.float16)
+    return layer, table
+
+
+def test_ple_f16_cast_keeps_bf16_weights_in_float16_with_opt_out(monkeypatch):
+    """BF16 PLE weights in a float16 graph narrow values back to float16 by
+    default across both __call__ and _math; GMLX_Q4_PLE_F16_CAST=0 restores
+    the float32 promotion, while bfloat16 and float32 streams are untouched."""
+    layer, table = _tiny_ple_layer()
+    layer.set_dtype(mx.float16)
+    layer.key_proj.weight = layer.key_proj.weight.astype(mx.bfloat16)
+    layer.value_proj.weight = layer.value_proj.weight.astype(mx.bfloat16)
+    layer.eval()
+    mx.eval(layer.parameters(), table.parameters())
+
+    B, T, hc, D = 1, 6, 4, 16
+    mx.random.seed(4)
+    h_f16 = (mx.random.normal((B, T, hc, D)) * 0.2).astype(mx.float16)
+    ids = mx.array([[1, 2, 3, 4, 5, 6]], dtype=mx.int32)
+    emb = (mx.random.normal((B, T, 16)) * 0.2).astype(mx.float16)
+    state = mx.zeros((B, layer.conv_state_len, hc * D), dtype=mx.float16)
+
+    monkeypatch.delenv("GMLX_Q4_PLE_F16_CAST", raising=False)
+    out_call = layer(h_f16, ids, None, table)
+    out_math, _, _ = layer._math(h_f16, emb, state)
+    mx.eval(out_call, out_math)
+    assert out_call.dtype == mx.float16 and mx.isfinite(out_call).all().item()
+    assert out_math.dtype == mx.float16 and mx.isfinite(out_math).all().item()
+
+    monkeypatch.setenv("GMLX_Q4_PLE_F16_CAST", "0")
+    out_call_off = layer(h_f16, ids, None, table)
+    out_math_off, _, _ = layer._math(h_f16, emb, state)
+    mx.eval(out_call_off, out_math_off)
+    assert out_call_off.dtype == mx.float32
+    assert out_math_off.dtype == mx.float32
+    assert np.allclose(
+        np.array(out_call.astype(mx.float32)),
+        np.array(out_call_off),
+        rtol=2e-2, atol=2e-2,
+    )
+    assert np.allclose(
+        np.array(out_math.astype(mx.float32)),
+        np.array(out_math_off),
+        rtol=2e-2, atol=2e-2,
+    )
+
+    # bfloat16 and float32 streams are never narrowed by the float16 rule.
+    monkeypatch.delenv("GMLX_Q4_PLE_F16_CAST", raising=False)
+    layer_bf, table_bf = _tiny_ple_layer()
+    layer_bf.set_dtype(mx.bfloat16)
+    layer_bf.eval()
+    table_bf.weight = table_bf.weight.astype(mx.bfloat16)
+    mx.eval(layer_bf.parameters(), table_bf.parameters())
+    out_bf = layer_bf(h_f16.astype(mx.bfloat16), ids, None, table_bf)
+    out_f32 = layer(h_f16.astype(mx.float32), ids, None, table)
+    mx.eval(out_bf, out_f32)
+    assert out_bf.dtype == mx.bfloat16
+    assert out_f32.dtype == mx.float32

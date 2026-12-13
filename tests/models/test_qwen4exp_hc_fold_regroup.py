@@ -247,6 +247,10 @@ def test_the_dispatch_shapes(monkeypatch):
     D, LR = 2048, 256
     m = _mixer(D, LR)
     h0, out, inj = _inputs(D)
+    m.arm_fold(hf._REG)
+    # Run the one-time launch probe before spying on hf._kernels so the
+    # dispatch count does not depend on an earlier test populating _REG_OK.
+    assert m.foldable()
     real = hf._kernels()
     calls = []
 
@@ -262,7 +266,6 @@ def test_the_dispatch_shapes(monkeypatch):
     monkeypatch.setattr(hf, "_kernels", lambda: spies)
     monkeypatch.setattr(q4, "_kq_hc_mix",
                         lambda: lambda *a, **k: kq_calls.append(1) or op(*a, **k))
-    m.arm_fold(hf._REG)
     mx.eval(q4._mix_after(m, h0, out, inj, form=hf._REG))
     R, E = hf._RPT, hf._ESG
     assert calls == [(("reg", True), (32 * (LR // R + 1), 32, 1), (32, 8, 1)),
@@ -273,6 +276,10 @@ def test_the_dispatch_shapes(monkeypatch):
 def test_a_repeat_call_replays_the_kernels_without_building_them(
         monkeypatch):
     m = _mixer(512, 64)
+    m.arm_fold(hf._REG)
+    # Run the one-time launch probe before spying on hf._kernels so the
+    # build count does not depend on an earlier test populating _REG_OK.
+    assert m.foldable()
     real = hf._kernels()
     built = []
 
@@ -284,7 +291,6 @@ def test_a_repeat_call_replays_the_kernels_without_building_them(
 
     monkeypatch.setattr(hf, "_kernels",
                         lambda: {n: spy(k) for n, k in real.items()})
-    m.arm_fold(hf._REG)
     for seed in range(3):
         h0, out, inj = _inputs(512, seed=seed)
         got = m.fold(h0, out, inj)

@@ -142,6 +142,7 @@ nav:
           - cluster.md
           - long-context.md
           - lora.md
+          - capture.md
           - Model guides:
               - granite-switch.md
               - lfm3.md
@@ -152,6 +153,7 @@ nav:
               - distill-troubleshooting.md
       - Performance:
           - performance.md
+          - planar-int8.md
           - speculative-decoding.md
           - prompt-cache.md
           - concurrency.md

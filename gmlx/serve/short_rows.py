@@ -205,8 +205,11 @@ def admit_group(gen) -> int | None:
     ckpt_tier = bool(getattr(gen, "_kq_ckpt_tier", False))
     clamped_cold = (not ckpt_tier
                     and bool(getattr(gen, "_kq_pbs_clamped", False))
+                    and int(getattr(gen, "prefill_batch_size", 0) or 0) <= 1
                     and getattr(gen, "apc_manager", None) is None)
     if not ckpt_tier and not clamped_cold:
+        if getattr(gen, "_kq_admit_n", None) is not None:
+            gen._kq_admit_n = None
         return None
     gen._kq_admit_n = None
     pending = gen._unprocessed_sequences

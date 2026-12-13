@@ -713,6 +713,21 @@ def test_off_the_ckpt_tier_the_helper_leaves_admission_alone(monkeypatch):
     gen.close()
 
 
+def test_raising_prefill_batch_size_after_clamp_leaves_admission_alone(
+        monkeypatch):
+    gen = _site_gen(monkeypatch, _SEVEN, _kq_ckpt_tier=False)
+    gen._kq_pbs_clamped = True
+    gen.apc_manager = None
+    gen.prefill_batch_size = 1
+    assert sr.admit_group(gen) == 3
+    assert sr.admit_width(gen) == 3
+    gen.prefill_batch_size = 8
+    assert sr.admit_group(gen) is None
+    assert sr.admit_width(gen) == 8
+    assert _pending(gen) == list(range(7))
+    gen.close()
+
+
 # -- block and exact tiers ---------------------------------------------------
 
 def _llama(monkeypatch):
