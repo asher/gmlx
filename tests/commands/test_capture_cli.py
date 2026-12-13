@@ -564,8 +564,11 @@ def test_sites_argument_and_guard_refusals(tiny, capsys, monkeypatch):
     with pytest.raises(ValueError, match="not a SwitchGLU"):
         resolve_sites(model, path, "llama", ["ffn_down"], layers={0}, n_layer=2)
 
-    # Non-down_proj routed stack and streamed _CPUOffload SwitchGLU are refused.
+    # Non-down_proj routed stacks are refused. A streamed _CPUOffload SwitchGLU
+    # resolves even with unmapped placeholder weights (shape[0] preserves num_experts).
     from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
+    from gmlx.stream.stack_unmap import placeholder
+    from gmlx.tune.capture import ExpertSite
 
     sw = SwitchGLU(_HID, _HID, 4)
     model.language_model._model.model.layers[0].mlp.gate_proj = sw.gate_proj
@@ -577,16 +580,17 @@ def test_sites_argument_and_guard_refusals(tiny, capsys, monkeypatch):
 
     off_sw = _CPUOffloadSwitchGLU(_HID, _HID, 4)
     object.__setattr__(off_sw, "_kq_cpu_only", True)
+    off_sw.down_proj.weight = placeholder(off_sw.down_proj.weight)
     model.language_model._model.model.layers[0].mlp = off_sw
-    with pytest.raises(ValueError, match="streamed experts"):
-        resolve_sites(model, path, "llama", ["ffn_down"], layers={0}, n_layer=2)
+    resolved_off = resolve_sites(model, path, "llama", ["ffn_down"], layers={0}, n_layer=2)
+    assert isinstance(resolved_off["blk.0.ffn_down"], ExpertSite)
+    assert resolved_off["blk.0.ffn_down"].num_experts == 4
 
-    # Resident _CPUOffload wrapper (no _kq_cpu_only / feeders) resolves cleanly.
+    # Resident _CPUOffload wrapper resolves cleanly too.
     res_sw = _CPUOffloadSwitchGLU(_HID, _HID, 4)
     object.__setattr__(res_sw, "_kq_gpu_tokens_default", 1)
     model.language_model._model.model.layers[0].mlp = res_sw
     resolved_res = resolve_sites(model, path, "llama", ["ffn_down"], layers={0}, n_layer=2)
-    from gmlx.tune.capture import ExpertSite
 
     assert isinstance(resolved_res["blk.0.ffn_down"], ExpertSite)
     assert resolved_res["blk.0.ffn_down"].num_experts == 4
@@ -737,6 +741,39 @@ def test_routed_expert_run_site_capture_end_to_end_gpu_and_cpu(tmp_path):
                 assert 0 <= e < n_exp
                 rel = np.linalg.norm(x[pi, si] @ w_down[e].T - y[pi, si]) / (np.linalg.norm(y[pi, si]) + 1e-12)
                 assert rel < 2e-3, f"{sname}[{pi},{si}] e={e}: rel err {rel:.2e}"
+
+    # Streamed _CPUOffload wrapper produces the same routed expert rows end to end.
+    from gmlx.stream.expert_streaming import install_expert_streaming
+
+    n_wrapped, _ = install_expert_streaming(
+        lm.model, force_stream=True, feeder_prefill=False, feeder_decode=False)
+    assert n_wrapped == 1
+    out_stream = str(tmp_path / "moe-sites-streamed.safetensors")
+    cap_mod.prompt_ids = lambda _m, _p, _c, text, _s, _kw: prompts[text]
+    cap_mod.template_kwargs = lambda _p, _t, _e, _ex: {}
+    try:
+        run_site_capture(
+            model, None, {}, [("harmful", ["short", "long"]), ("harmless", ["long", "short"])],
+            positions=1, rows=set(), system=None, think=False, n_layer=1,
+            emit=_Emitter(False), site_mods={"blk.0.ffn_down_exps": es},
+            out_path=out_stream, metadata=meta, f32=True,
+        )
+    finally:
+        cap_mod.prompt_ids = orig_ids
+        cap_mod.template_kwargs = orig_kw
+    arr_s = mx.load(out_stream, format="safetensors")
+    for sname in ("harmful", "harmless"):
+        np.testing.assert_array_equal(
+            np.array(arr_s[f"{sname}.blk.0.ffn_down_exps.experts"]),
+            np.array(arr[f"{sname}.blk.0.ffn_down_exps.experts"]))
+        np.testing.assert_allclose(
+            np.array(arr_s[f"{sname}.blk.0.ffn_down_exps.in"], dtype=np.float64),
+            np.array(arr[f"{sname}.blk.0.ffn_down_exps.in"], dtype=np.float64),
+            rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(
+            np.array(arr_s[f"{sname}.blk.0.ffn_down_exps.out"], dtype=np.float64),
+            np.array(arr[f"{sname}.blk.0.ffn_down_exps.out"], dtype=np.float64),
+            rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.integration
