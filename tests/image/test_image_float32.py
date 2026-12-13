@@ -52,10 +52,34 @@ def test_the_product_checks_read_the_device(monkeypatch):
         cpu = str(mx.default_device())
         assert f32.f32_products_exact() is True
         assert f32.conv1d_exact(8, 8) is True
-    assert f32._EXACT == {cpu: True}
-    assert f32._CONV_EXACT == {(cpu, 8, 8, 1): True}
+    on = f32.tf32_on()
+    assert f32._EXACT == {(cpu, on): True}
+    assert f32._CONV_EXACT == {(cpu, on, 8, 8, 1): True}
     if tf32():
         assert f32.conv1d_exact(8, 8) is False
+
+
+@pytest.mark.parametrize("off_first", [True, False])
+def test_the_product_checks_follow_a_scoped_tf32_switch(monkeypatch, off_first):
+    """MLX reads its TF32 switch at each product, for the process or one
+    thread, so each check answers for the setting it is asked under,
+    whichever setting the process asked under first."""
+    if not tf32():
+        pytest.skip("the GPU multiplies float32 at float32")
+    monkeypatch.setattr(f32, "_EXACT", {})
+    monkeypatch.setattr(f32, "_CONV_EXACT", {})
+
+    def check(off):
+        if off:
+            with mx.config.scoped_update(MLX_ENABLE_TF32=0):
+                assert f32.f32_products_exact() is True
+                assert f32.conv1d_exact(8, 8) is True
+        else:
+            assert f32.f32_products_exact() is False
+            assert f32.conv1d_exact(8, 8) is False
+
+    check(off_first)
+    check(not off_first)
 
 
 def _gap(got, want: np.ndarray) -> float:

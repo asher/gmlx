@@ -512,7 +512,8 @@ def test_the_attention_check_reads_the_device(monkeypatch):
     with mx.stream(mx.cpu):
         assert vision_tap.sdpa_exact(8) and vision_tap.sdpa_exact(72)
         cpu = str(mx.default_device())
-    assert set(vision_tap._SDPA_EXACT) == {(cpu, 8), (cpu, 72)}
+    on = vision_tap.tf32_on()
+    assert set(vision_tap._SDPA_EXACT) == {(cpu, on, 8), (cpu, on, 72)}
 
 
 def test_the_split_layers_go_back_when_the_tower_raises(handle, monkeypatch):

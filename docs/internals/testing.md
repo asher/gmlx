@@ -314,9 +314,9 @@ Checks 3 and 7 validate one denoise step through three gates defined in
   cannot hide in the aggregate L2. (For LoRA strength accuracy across fused
   sites, the exact gate and route-level tests cover the gap.)
 
-Because MLX reads `MLX_ENABLE_TF32` once per process, the exact and site
-tests rerun in a child process with `MLX_ENABLE_TF32=0` (exact tests on
-stock ops, site tests on active kernel routes). The oracle dequantizes
+The exact and site tests rerun in a child process with
+`MLX_ENABLE_TF32=0` (exact tests on stock ops, site tests on active kernel
+routes). The oracle dequantizes
 GGUF blocks in float32 matching ggml (stock diffusers uses float16 block
 scales, shifting K-quant weights by ~8e-4 relative L2, which
 `probe_load.py` reports). In bfloat16 mode, each linear layer runs float32

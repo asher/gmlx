@@ -17,11 +17,11 @@ forward does.
 The tower's matrix products must be exact float32. Its residual stream
 reaches the thousands, and a product at TF32 precision, the default of an
 M5-class GPU, moves the image rows of the features by 5 to 10 percent of
-their norm and single rows to a cosine under 0.5. MLX reads its TF32
-switch once per process, so the tower cannot turn it off for itself. On a
-device that multiplies float32 at TF32 the tower's linear layers split
-each product while the tower runs: each operand into a part TF32 holds
-exactly and the rest, three products summed. That product is as exact as
+their norm and single rows to a cosine under 0.5. The tower leaves MLX's
+TF32 switch as the caller set it. On a device that multiplies float32 at
+TF32 the tower's linear layers split each product while the tower runs:
+each operand into a part TF32 holds exactly and the rest, three products
+summed. That product is as exact as
 a float32 one and leaves every other product of the process at TF32. The
 convolution of the patch embedding computes float32 exactly in either
 state, and the fused attention does at some head sizes only: where it
@@ -38,7 +38,7 @@ import mlx.nn as nn
 import numpy as np
 
 from gmlx.image.float32 import (exact_matmul, f32_products_exact,
-                                tf32_exact)
+                                tf32_exact, tf32_on)
 
 
 class ExactLinear(nn.Module):
@@ -74,17 +74,18 @@ class EvaluatedBlock(nn.Module):
         return out
 
 
-_SDPA_EXACT: dict = {}              # by default device and head size
+_SDPA_EXACT: dict = {}              # by device, TF32 setting, head size
 _SCOPE = threading.RLock()
 
 
 def sdpa_exact(head_dim: int) -> bool:
     """Whether the fused attention of the default device computes float32
     at float32 precision at ``head_dim``, padded as the tower pads it.
-    Each device and size is measured once against the CPU."""
+    Each device, TF32 setting and size is measured once against the
+    CPU."""
     from gmlx._vendor.mlx_vlm.models.base import ensure_fused_sdpa
 
-    key = (str(mx.default_device()), int(head_dim))
+    key = (str(mx.default_device()), tf32_on(), int(head_dim))
     hit = _SDPA_EXACT.get(key)
     if hit is None:
         q, k, v = (mx.random.normal((1, 2, 128, head_dim),
