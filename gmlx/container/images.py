@@ -1662,7 +1662,7 @@ def _used_names(launch_cfg: LaunchCfg, names: list[str]) -> set[str]:
     return used
 
 
-def installed_shipped_stages() -> list[str]:
+def local_shipped_stages() -> list[str]:
     """The shipped client and runtime stages that already have an image in
     the local image store, in a deterministic order."""
     known = (*LAUNCH_CLIENTS, *RUNTIME_STAGES.values())

@@ -2226,7 +2226,7 @@ def update_images(target: str | None, launch_cfg: LaunchCfg, *,
                         plans.append((target_label(t), plan))
                         seen_stages.update(plan.bases)
                 # Check all installed shipped client and runtime stages.
-                for stage in images.installed_shipped_stages():
+                for stage in images.local_shipped_stages():
                     if stage in seen_stages:
                         continue
                     if stage in LAUNCH_CLIENTS:
