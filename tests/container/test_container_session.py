@@ -2439,3 +2439,14 @@ def test_orphan_notices_name_the_agent_without_its_key(fake_container):
                                         "gmlx.launch.pid": "999999"})]
     [line] = session.orphan_notices("pi", "default", containers)
     assert line.startswith("[launch] gmlx-agent-bot-aaaaaa from an earlier bot launch is still")
+
+
+def test_agent_script_and_shell_start_handle_node_runtime_script(tmp_path):
+    from gmlx.config import AGENT_NODE_RUN_SCRIPT
+    script = tmp_path / "index.ts"
+    script.write_text("console.log('hi')\n")
+    cmd = ["sh", "-c", AGENT_NODE_RUN_SCRIPT, "jsbot", "index.ts", "--flag"]
+    shares = [{"host": str(tmp_path), "guest": str(tmp_path)}]
+    assert session.agent_script(cmd, str(tmp_path), shares, None) == str(script)
+    hint = session.shell_start({"command": cmd, "script": str(script)})
+    assert f"node {script} --flag" in hint and "AGENT_NODE_RUN_SCRIPT" not in hint

@@ -28,22 +28,24 @@ stock llama.cpp.
 Choose planar INT8 when you run 8-bit models on an M5 or newer Mac and your
 workload spends significant time in prefill or speculative verification:
 
-- Coding agents, RAG pipelines and long-context sessions (4K to 128K prompts)
-  see 21 to 24% faster cold prefill than both `Q8_0` and 4-bit K-quants.
+- Coding agents, RAG pipelines and long-context sessions (64K to 128K prompts)
+  see about 25% faster cold prefill than `Q8_0` and 4-bit K-quants, and 11 to
+  15% faster at 1K.
 - Single-stream speculative decoding with MTP or DFlash 2 uses tiled NAX verify
-  kernels on M5 and later GPUs, matching or slightly edging out `Q8_0`.
-- Pure plain decode without speculation favors `Q8_0` by 1 to 5% across 1 to 16
-  streams, and a 4-bit K-quant such as `UD-Q4_K_S` leads 8-bit quants at 4 to
-  16 streams because it reads fewer weight bytes per token.
+  kernels on M5 and later GPUs, running close to `Q8_0` at 1K and 2 to 7%
+  slower at long contexts (up to 12% slower on 128K greedy DFlash 2).
+- On batched decode across 8 and 16 streams, planar INT8 is 3 to 5% slower
+  than `Q8_0`, and a 4-bit K-quant such as `UD-Q4_K_S` leads 8-bit quants
+  because it reads fewer weight bytes per token.
 - On M1 through M4 GPUs without NAX units, stick to standard `Q8_0` or K-quant
   GGUFs.
 
 ## Converting a GGUF
 
-The converter lives in `mlx-kquant` (`mlx_kquant.convert_int8`, installed with
-gmlx) and requires `mlx-kquant` 0.5.22 or later. Convert from a float
-(`F16`, `BF16`, `F32`) or `Q8_0` GGUF rather than a 4-bit quant, because
-re-quantizing from a low-bit file cannot recover lost precision.
+The converter lives in `mlx-kquant` (`mlx_kquant.convert_int8`), which
+installs with gmlx. Convert from a float (`F16`, `BF16`, `F32`) or `Q8_0` GGUF
+rather than a 4-bit quant, because re-quantizing from a low-bit file cannot
+recover lost precision.
 
 ```sh
 # Single-file source GGUF.
@@ -99,7 +101,7 @@ A valid file lists `I8` alongside the kept control-tensor dtypes and ends with
 Use the converted file anywhere gmlx takes a GGUF path:
 
 ```sh
-gmlx run Qwen4-35B-A3B-Planar-I8.gguf -p "Explain Metal residency sets."
+gmlx run Qwen4-35B-A3B-Planar-I8.gguf --prompt "Explain Metal residency sets."
 gmlx serve Qwen4-35B-A3B-Planar-I8.gguf --speculative
 ```
 
@@ -142,18 +144,23 @@ Scoped measurements for Qwen4-35B-A3B served on an M5 Ultra (256 GB RAM,
 planar INT8 converted from `Q8_0` with `--group-size 0`, 54.0 GiB vs 55.9 GiB
 for `Q8_0` and 31.8 GiB for `UD-Q4_K_S`):
 
-| Workload | Planar INT8 (`g0`) | `Q8_0` | `UD-Q4_K_S` |
-|----------|--------------------|--------|-------------|
-| Cold prefill, 3.8K prompt | 13,236 tok/s | 10,723 tok/s | 10,887 tok/s |
-| Cold prefill, 64K prompt | 10,968 tok/s | 8,914 tok/s | not measured |
-| Cold prefill, 128K prompt | 12,611 tok/s | 10,203 tok/s | 10,137 tok/s |
-| Short-context plain decode, 1 stream | 177 tok/s | 178 tok/s | 189 tok/s |
-| Short-context plain decode, 8 streams | 563 tok/s | 587 tok/s | 709 tok/s |
-| Short-context plain decode, 16 streams | 838 tok/s | 877 tok/s | 1,049 tok/s |
-| 64K context MTP decode, 1 stream greedy | 197 tok/s | 194 tok/s | not measured |
+| Workload | Planar INT8 (`--group-size 0`) | `Q8_0` | `UD-Q4_K_S` |
+|----------|--------------------------------|--------|-------------|
+| Cold prefill, 1K prompt (1,043 tokens) | 7,154 tok/s | 6,201 tok/s | 6,458 tok/s |
+| Cold prefill, 64K prompt (65,094 tokens) | 13,312 tok/s | 10,545 tok/s | 10,646 tok/s |
+| Cold prefill, 128K prompt (130,240 tokens) | 12,774 tok/s | 10,240 tok/s | 10,324 tok/s |
+| 128K cold time to first token | 10.20 s | 12.72 s | 12.61 s |
+| 1 stream MTP decode, 1K (recommended) | 216 tok/s | 211 tok/s | 226 tok/s |
+| 1 stream MTP decode, 128K (recommended) | 166 tok/s | 174 tok/s | 176 tok/s |
+| 8 streams settled decode, 1K | 542 tok/s | 562 tok/s | 659 tok/s |
+| 16 streams settled decode, 1K | 782 tok/s | 826 tok/s | 977 tok/s |
+| 16 streams settled decode, 128K | 693 tok/s | 728 tok/s | 841 tok/s |
 
-At 128K cold prefill across seven Qwen4-35B-A3B quants (`UD-IQ3_XXS` through
-`UD-Q8_K_XL` and `Q8_0`), every non-planar quant clustered between 9,896 and
-10,203 tok/s while planar INT8 reached 12,611 tok/s (+23.6% over `Q8_0`,
-cutting 128K TTFT from 12.78 s to 10.34 s). See
-[Performance tuning](performance.md) for general quant selection across models.
+Across all five measured Qwen4-35B-A3B quants at 128K cold prefill
+(`UD-Q4_K_S` through `UD-Q8_K_XL` and `Q8_0`), the four standard quants
+clustered between 10,098 and 10,324 tok/s while planar INT8 reached
+12,774 tok/s (+24.7% over `Q8_0`, cutting 128K time to first token from
+12.72 s to 10.20 s). See
+[Benchmarks](benchmarks.md#qwen4-35b-a3b-on-m5-ultra) for the full five-quant
+matrix and charts, and [Performance tuning](performance.md) for general quant
+selection across models.

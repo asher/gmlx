@@ -2282,7 +2282,7 @@ def test_dsh_version_falls_back_to_the_cli(tmp_path):
 def test_check_dsh_version_floor(capsys):
     with pytest.raises(launch.LaunchError) as e:
         launch._check_dsh_version("0.1.6")
-    assert "npm install -g @deepseek-ai/dsh@next" in str(e.value)
+    assert "npm install -g @deepseek-ai/dsh" in str(e.value)
     launch._check_dsh_version("0.1.7-alpha.2")             # prerelease of the floor
     launch._check_dsh_version("0.2.0")
     launch._check_dsh_version("not a version")
@@ -3131,8 +3131,8 @@ def test_an_unknown_name_lists_the_clients_and_the_agents(tmp_path, monkeypatch,
     assert e.value.code == 2
     err = capsys.readouterr().err
     assert ("'no-such-harness' is not a client or a configured agent. The clients are "
-            "aichat, claude-code, comfyui, dsh, elia, goose, hermes, omp, open-webui, opencode, "
-            "pi. "
+            "aichat, claude-code, codex, comfyui, dsh, elia, goose, hermes, omp, open-webui, "
+            "opencode, pi. "
             "The agents, from launch.agents, are bot, ally.") in err
     _agent_home(tmp_path, monkeypatch, "server: {port: 8123}\n")
     with pytest.raises(SystemExit):
@@ -3173,8 +3173,8 @@ def test_an_agent_refuses_no_container_and_a_provider_id(tmp_path, monkeypatch, 
     with pytest.raises(SystemExit) as e:
         launch.cmd_launch(["bot", "--provider-id", "mine"])
     assert e.value.code == 2
-    assert ("--provider-id names the provider entry that opencode, pi and omp write, and the "
-            "agent bot gets no such entry") in capsys.readouterr().err
+    assert ("--provider-id names the provider entry that opencode, pi, omp and codex write, and "
+            "the agent bot gets no such entry") in capsys.readouterr().err
     with pytest.raises(SystemExit):
         launch.cmd_launch(["bot", "--dsh-profile", "x"])
     assert "--dsh-profile applies only to dsh" in capsys.readouterr().err
@@ -3290,3 +3290,111 @@ def test_the_launch_summary_reaches_a_pipe_before_the_client_replaces_gmlx(
                         lambda binary, argv, env: calls.append("exec"))
     launch._default_exec("client", ["client"], {})
     assert calls == ["stdout", "stderr", "exec"]
+
+
+def test_build_opencode_config_includes_limits_and_vlm_modalities():
+    models = [
+        {"id": "qwen3.8-27b", "context_length": 65536, "vlm": True},
+        {"id": "plain"},
+    ]
+    cfg = launch.build_opencode_config("http://127.0.0.1:8080/v1", models,
+                                       default_model="qwen3.8-27b")
+    m_map = cfg["provider"]["gmlx"]["models"]
+    assert m_map["qwen3.8-27b"]["limit"] == {"context": 65536, "output": 8192}
+    assert m_map["qwen3.8-27b"]["modalities"] == {"input": ["text", "image"], "output": ["text"]}
+    assert "limit" not in m_map["plain"] and "modalities" not in m_map["plain"]
+
+
+def test_build_omp_configs_writes_limits_vlm_compat_and_api_key(monkeypatch, tmp_path):
+    models = [{"id": "qwen3.8-27b", "context_length": 32768, "vlm": True}]
+    models_doc, _ = launch.build_omp_configs(
+        "http://127.0.0.1:8080/v1", models, default_model="qwen3.8-27b", api_key="sk-local")
+    prov = models_doc["providers"]["gmlx"]
+    assert prov["auth"] == "apiKey"
+    assert prov["apiKey"] == "GMLX_API_KEY"
+    assert prov["compat"] == launch._PI_AI_COMPAT
+    assert prov["models"][0]["contextWindow"] == 32768
+    assert prov["models"][0]["maxTokens"] == 8192
+    assert prov["models"][0]["input"] == ["text", "image"]
+
+    monkeypatch.setattr(launch, "probe_models", lambda base, api_key=None, client=None, **kw: models)
+    monkeypatch.setattr(launch.shutil, "which", lambda name: f"/usr/bin/{name}")
+    calls = {}
+    rc = launch._launch_omp(
+        _args(harness="omp", config_path=str(tmp_path / "omp"), api_key="sk-local"),
+        exec_fn=lambda binary, argv, env: calls.update(env=env) or 0)
+    assert rc == 0
+    assert calls["env"]["GMLX_API_KEY"] == "sk-local"
+
+
+def test_pi_model_entry_marks_vlm_image_input():
+    vlm = launch.pi_model_entry({"id": "gemma-vlm", "context_length": 32768, "vlm": True})
+    plain = launch.pi_model_entry({"id": "plain", "context_length": 32768})
+    assert vlm["input"] == ["text", "image"]
+    assert "input" not in plain
+
+
+def test_build_codex_config_and_launch(monkeypatch, tmp_path):
+    import tomllib
+
+    models = [{"id": "qwen3.8-27b", "context_length": 65536, "default": True}]
+    text = launch.build_codex_config(
+        "http://127.0.0.1:8080/v1", models, default_model="qwen3.8-27b",
+        disable_update_check=True)
+    doc = tomllib.loads(text)
+    assert doc["model_provider"] == "gmlx"
+    assert doc["model"] == "qwen3.8-27b"
+    assert doc["model_context_window"] == 65536
+    assert doc["check_for_update_on_startup"] is False
+    prov = doc["model_providers"]["gmlx"]
+    assert prov == {
+        "name": "gmlx (local)",
+        "base_url": "http://127.0.0.1:8080/v1",
+        "wire_api": "responses",
+        "env_key": "GMLX_API_KEY",
+        "requires_openai_auth": False,
+    }
+
+    monkeypatch.setattr(launch, "probe_models", lambda base, api_key=None, client=None, **kw: models)
+    monkeypatch.setattr(launch.shutil, "which", lambda name: f"/usr/bin/{name}")
+    calls = {}
+
+    def fake_exec(binary, argv, env):
+        calls.update(binary=binary, argv=argv, env=env)
+        return 0
+
+    cfg_dir = tmp_path / "codex-home"
+    rc = launch._launch_codex(
+        _args(harness="codex", config_path=str(cfg_dir), api_key="sk-test"),
+        exec_fn=fake_exec)
+    assert rc == 0
+    assert calls["binary"] == "/usr/bin/codex"
+    assert calls["argv"] == ["codex"]
+    assert calls["env"]["CODEX_HOME"] == str(cfg_dir)
+    assert calls["env"]["GMLX_API_KEY"] == "sk-test"
+    written = tomllib.loads((cfg_dir / "config.toml").read_text())
+    assert "check_for_update_on_startup" not in written
+    assert written["model"] == "qwen3.8-27b"
+
+    # Container mode writes ~/.codex/config.toml directly without CODEX_HOME so seeds work.
+    guest = tmp_path / "guest-home"
+    guest.mkdir()
+    monkeypatch.setenv("HOME", str(guest))
+    calls.clear()
+    ca = _args(harness="codex", api_key="sk-container")
+    ca.container_mode = True
+    rc = launch._launch_codex(ca, exec_fn=fake_exec)
+    assert rc == 0
+    assert "CODEX_HOME" not in calls["env"]
+    assert calls["env"]["GMLX_API_KEY"] == "sk-container"
+    assert tomllib.loads((guest / ".codex" / "config.toml").read_text())[
+        "check_for_update_on_startup"] is False
+
+
+@pytest.mark.parametrize("client", ["claude-code", "codex", "goose", "hermes", "dsh"])
+def test_needs_default_clients_pick_sole_chat_model(client):
+    sole = [{"id": "only-chat"}, {"id": "whisper-1", "stt": True}]
+    assert launch.check_model_choice(client, sole, None) == "only-chat"
+    two = [{"id": "a"}, {"id": "b"}]
+    with pytest.raises(launch.LaunchError, match="needs a default model"):
+        launch.check_model_choice(client, two, None)

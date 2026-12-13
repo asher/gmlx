@@ -31,6 +31,7 @@ different place:
 | Client | What it is | Where `launch` puts the settings |
 |--------|------------|----------------------------------|
 | `claude-code` | Anthropic's coding agent | `ANTHROPIC_*` environment variables |
+| `codex` | OpenAI's Codex CLI coding agent | `~/.config/gmlx/codex/config.toml`, through `CODEX_HOME` |
 | `opencode` | A coding agent | `~/.config/gmlx/opencode.json`, through `OPENCODE_CONFIG` |
 | `pi` | A coding agent | A provider added to `~/.pi/agent/models.json` and `settings.json` |
 | `omp` | oh-my-pi, a coding agent | A provider added to `~/.omp/agent/models.yml` and `config.yml` |
@@ -57,7 +58,7 @@ depends on the client:
 | Client | `--config-path` names |
 |--------|-----------------------|
 | `opencode`, `dsh` | The settings file |
-| `pi`, `omp`, `aichat` | The settings folder |
+| `codex`, `pi`, `omp`, `aichat` | The settings folder |
 | `goose` | goose's `config.yaml` |
 | `elia` | The `XDG_CONFIG_HOME` folder |
 | `open-webui` | Open WebUI's data folder, in place of `~/.open-webui` |
@@ -110,8 +111,9 @@ model stays kept after the tool exits, until `POST /unload`, a
 `POST /v1/keep` request with `{"keep": false}`, or a server restart.
 `--no-keep` turns this off, and `--config-only` never keeps a model.
 
-`claude-code`, `dsh`, `goose` and `hermes` need a model, so they need
-`--model` when the server has no default.
+`claude-code`, `codex`, `dsh`, `goose` and `hermes` need a model. When the
+server marks no default, they pick the server's sole chat model if there is
+only one, and otherwise need `--model`.
 
 ## Authentication
 
@@ -121,9 +123,8 @@ another one. A tool that needs a key gets a placeholder when the server has
 none.
 
 The key goes into the tool's own key setting, or into an environment
-variable for `claude-code` (`ANTHROPIC_AUTH_TOKEN`), `goose`, `open-webui`
-and `dsh`. omp has no key setting, so `launch` prints a note and you set it
-up in omp yourself.
+variable for `claude-code` (`ANTHROPIC_AUTH_TOKEN`), `codex` (`GMLX_API_KEY`),
+`omp` (`GMLX_API_KEY`), `goose`, `open-webui` and `dsh`.
 
 In a container, a tool never gets the server's key, as
 [What the client reaches on the server](container-security.md#what-the-client-reaches-on-the-server)
@@ -148,10 +149,19 @@ a turn goes to reading the prompt. Turn on the
 [prompt cache](config.md#prompt-cache), and prefer a model with fast
 prefill. `launch` prints a note when the cache is off for the model.
 
+### codex
+
+Codex uses the server's OpenAI Responses API (`/v1/responses`). `launch`
+writes `~/.config/gmlx/codex/config.toml` and sets `CODEX_HOME` and
+`GMLX_API_KEY`, so your own `~/.codex` folder is untouched. It sets
+`model_context_window` to the model's context window when the server reports
+one.
+
 ### opencode, pi and omp
 
 These coding agents get the server's models with the chosen model as the
-default. pi also gets each model's context window and output limit.
+default, along with each model's context window and output limit when the
+server reports them. Vision models are also marked as accepting images.
 
 ### hermes
 
@@ -215,7 +225,7 @@ change in its panel.
 ### dsh
 
 DeepSeek Harness is an agent app that runs in the browser. Install version
-0.1.7 or newer with `npm install -g @deepseek-ai/dsh@next`.
+0.1.7 or newer with `npm install -g @deepseek-ai/dsh`.
 
 `launch` runs dsh with its own profile, `gmlx`, which the first launch makes
 from dsh's `web` template. Your other dsh profiles are not changed. The app

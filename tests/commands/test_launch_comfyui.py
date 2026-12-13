@@ -158,7 +158,7 @@ def test_no_comfyui_prints_how_to_get_it_and_exits_69(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "no ComfyUI found in ~/ComfyUI," in err
     assert "https://comfy.org/download" in err
-    assert "git clone https://github.com/comfyanonymous/ComfyUI ~/ComfyUI" in err
+    assert "git clone https://github.com/Comfy-Org/ComfyUI ~/ComfyUI" in err
     assert "comfyui.html" in err
 
 

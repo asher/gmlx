@@ -621,9 +621,14 @@ gmlx launch claude-code -- --continue
 | `--mount-cwd`, `--no-mount-cwd` | The config's [`mount_cwd`](config.md#launchcontainermount_cwd) | Share the current folder with the container, or not. |
 | `--image REF` | The configured image | Run this image in the container, as [A ready-made image](container-images.md#a-ready-made-image) describes. |
 | `--rebuild` | Off | Rebuild the client's image, or pull an `image:` reference again. |
+| `--update` | Off | Update already-installed container images (or only the named client or agent) and start nothing. Combine with `--rebuild` or `--config-only`. |
 | `--reseed` | Off | Copy each [seed](config.md#launchcontainerclientsseed) into the [private home](glossary.md#private-home) again, over its old copy. |
 | `--seed-instructions` | Off | Also seed the client's instruction and skill files, as [Instructions and skills](container-access.md#instructions-and-skills) lists. |
 | `--network {default,none}` | The config's [`network`](config.md#launchcontainernetwork) | Set the container's network for this launch. |
+| `--cpus N` | The config's [`cpus`](config.md#launchcontainercpus) | Override the CPU count for the container VM for this launch. |
+| `--memory SIZE` | The config's [`memory`](config.md#launchcontainermemory) | Override the memory size for the container VM, such as `8G` or `6144M`. |
+| `--env NAME[=VALUE]` | None | Pass an environment variable into the container, beside [`env`](config.md#launchcontainerenv). Repeatable. |
+| `--forward PORT` | None | Forward a Mac loopback port into the container, beside [`forward`](config.md#launchcontainerforward). Repeatable. |
 | `--shell` | Off | Open a shell instead of the client, in the project's running session if any. |
 | `--remove-home` | Off | Ask, then remove the project's private home and the volumes only it uses, and start nothing. |
 | `--detach` | Off | Start the session of Open WebUI, a dsh web profile or a custom agent in the background. |
@@ -1441,7 +1446,7 @@ message that names the cause and the next step. A script can retry after
 
 | Code | Meaning |
 |------|---------|
-| 0 | `--config-only`, `--remove-home`, `--stop`, `--list` or `--forget-share` finished, or `--detach` started the session. |
+| 0 | `--config-only`, `--remove-home`, `--stop`, `--list`, `--update` or `--forget-share` finished, or `--detach` started the session. |
 | 1 | Launch refused, such as a folder it will not share, a flag that does not fit this launch or a ComfyUI too old for the gmlx nodes. |
 | 2 | A flag is unknown, abbreviated or refused, the command names a client it should not or none where it needs one, or several ComfyUI installs fit. |
 | 69 | Something launch needs is missing or does not answer: Apple container, its kernel, the client or ComfyUI's environment, the server or a model. |

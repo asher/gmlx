@@ -388,41 +388,27 @@ native-head run.
 
 ## Qwen4-35B-A3B on M5 Ultra
 
-Five quants of Qwen4-35B-A3B served through the HTTP SSE API on an Apple M5
-Ultra with 256 GB of unified memory (Mac Studio), on gmlx `0.5.12+#333`,
-mlx-kquant `0.5.21+#146` (shipped as `0.5.22`) and mlx `0.32.3`, with a decode
-batch of 16 across two mirrored rounds (forward order in round 0, reversed in
-round 1). Prompts come from a synthetic technical prefix corpus paired with
-coding task tails through the model chat template, with end-of-sequence
-ignored. All cells are in [benchmarks.json](benchmarks.json) under
-`qwen4_35b_a3b_m5_ultra` and render through `bench/plot-bench.py quant-matrix`.
+Five quants of Qwen4-35B-A3B were measured through the HTTP SSE API on an
+Apple M5 Ultra. Every cell lives in [benchmarks.json](benchmarks.json) under
+`qwen4_35b_a3b_m5_ultra` and renders through `bench/plot-bench.py quant-matrix`.
 
-Pure cold prefill ran single-stream with prompt caching disabled and no
-drafter, using unique-nonce cold prompts (1,043, 65,094 and 130,240 tokens),
-greedy sampling and 16 output tokens. Single-stream speculative decode ran on
-warm prompt-cache prefixes at 1k, 64k and 128k with the native MTP head or the
-Q8_0 DFlash 2 drafter, generating 192 tokens at 1k, 160 tokens at 64k and 128
-tokens at 128k across five coding prompts per round at recommended sampling
-(temperature 0.6, top-p 0.95, top-k 20, n=10) alongside greedy decoding
-(temperature 0.0, n=6 at 1k, n=4 at 64k and 128k). Pure consecutive batched
-decode at 8 and 16 streams ran with the native MTP head enabled (Qwen4
-speculates up to 8 streams and parks to plain decode past that width),
-recommended sampling (temperature 0.6, top-p 0.95, top-k 20), 288 output
-tokens per stream, cold 1k shared prefixes and pre-warmed 64k and 128k shared
-prefixes. It timed client-side SSE token arrivals strictly inside the
-full-batch overlap window after all streams finished prefill and before any
-stream finished decoding, skipping the first 0.5s after overlap start for the
-settled column and taking the maximum 1.0s rolling window inside the overlap
-for the peak column.
+| Item | Setting |
+|---|---|
+| Hardware | Apple M5 Ultra with 256 GB of unified memory (Mac Studio). |
+| Builds | gmlx `0.5.12+#333`, mlx-kquant `0.5.21+#146` (shipped as `0.5.22`) and mlx `0.32.3`. |
+| Rounds | Two mirrored rounds (forward quant order in round 0, reversed in round 1), decode batch 16. |
+| Prompt corpus | Synthetic technical prefix corpus with coding task tails through the chat template, end-of-sequence ignored. |
+| Sampling | Recommended (temperature 0.6, top-p 0.95, top-k 20) and greedy (temperature 0.0). |
+| Cold prefill | Single stream, prompt cache off, no drafter, unique-nonce prompts (1,043, 65,094 and 130,240 tokens), greedy, 16 output tokens. |
+| Single-stream speculative | Warm prompt-cache prefixes at 1k, 64k and 128k with native MTP or Q8_0 DFlash 2. Output 192, 160 and 128 tokens. |
+| Batched decode | 8 and 16 streams with native MTP (parks to plain decode past 8), recommended sampling, 288 output tokens per stream. |
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/perf/qwen4-35b-a3b-m5-ultra-consecutive-dark.svg">
-  <img src="assets/perf/qwen4-35b-a3b-m5-ultra-consecutive.svg" alt="Qwen4-35B-A3B on M5 Ultra cold prefill and pure consecutive c=16 decode across five quants">
-</picture>
+The overview chart compares cold prefill, single-stream MTP decode and batched
+decode at 8 and 16 streams across all five quants and three context depths.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/perf/qwen4-35b-a3b-m5-ultra-overview-dark.svg">
-  <img src="assets/perf/qwen4-35b-a3b-m5-ultra-overview.svg" alt="Qwen4-35B-A3B on M5 Ultra overview across cold prefill, c=1 MTP, c=8 and c=16 decode">
+  <img src="assets/perf/qwen4-35b-a3b-m5-ultra-overview.svg" alt="Qwen4-35B-A3B on M5 Ultra overview across cold prefill, single-stream MTP, and 8 and 16 stream decode">
 </picture>
 
 ### Quants and drafter
@@ -431,28 +417,38 @@ for the peak column.
 |---|--:|---|---|
 | UD-Q4_K_S | 31.8 GiB | `Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf` | [HF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
 | UD-Q6_K_XL | 48.6 GiB | `Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf` | [HF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
-| Planar-I8 | 54.0 GiB | `Qwen4-35B-A3B-Planar-I8-g0.gguf` | Converted from Q8_0 (`group-size 0`), see [Planar INT8 GGUFs](planar-int8.md) |
+| Planar-I8 | 54.0 GiB | `Qwen4-35B-A3B-Planar-I8-g0.gguf` | Converted from Q8_0 (`--group-size 0`), see [Planar INT8 GGUFs](planar-int8.md) |
 | Q8_0 | 55.9 GiB | `Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` | [HF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
 | UD-Q8_K_XL | 58.0 GiB | `Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf` | [HF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
 | DFlash 2 drafter | Q8_0 | `incoai-dflash2-Qwen4-35B-A3B-Q8_0.gguf` | [HF](https://huggingface.co/foobarbif/incoai-Qwen4-35B-A3B-DFlash2-GGUF) |
 
-### Pure cold prefill
+### Cold prefill
+
+The chart below pairs the two compute- and bandwidth-bound ends of the matrix:
+cold prefill throughput and 16-stream consecutive decode.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/perf/qwen4-35b-a3b-m5-ultra-consecutive-dark.svg">
+  <img src="assets/perf/qwen4-35b-a3b-m5-ultra-consecutive.svg" alt="Qwen4-35B-A3B on M5 Ultra cold prefill and 16-stream consecutive decode across five quants">
+</picture>
 
 Median prefill tokens per second with prompt caching disabled (lowest and
 highest sample in parentheses) and median 128k time to first token.
 
 | Quant | Size | 1k (1,043 tok) | 64k (65,094 tok) | 128k (130,240 tok) | 128k TTFT |
 |---|--:|--:|--:|--:|--:|
-| UD-Q4_K_S | 31.8 GiB | 6457.6 (6412.6-6502.5) | 10645.6 (10619.3-10671.8) | 10324.3 (10303.5-10345.2) | 12.61s |
-| UD-Q6_K_XL | 48.6 GiB | 6114.5 (6055.4-6173.5) | 10493.2 (10475.7-10510.8) | 10145.7 (10108.6-10182.8) | 12.84s |
-| Planar-I8 | 54.0 GiB | 7153.9 (7051.3-7256.5) | 13311.9 (13271.8-13352) | 12774 (12710.9-12837.2) | 10.20s |
-| Q8_0 | 55.9 GiB | 6200.7 (6109.4-6292) | 10545 (10486.8-10603.3) | 10239.8 (10195.6-10283.9) | 12.72s |
-| UD-Q8_K_XL | 58.0 GiB | 5835.6 (5781.9-5889.2) | 10444.4 (10431.7-10457.1) | 10097.6 (10077.5-10117.8) | 12.90s |
+| UD-Q4_K_S | 31.8 GiB | 6457.6 (6412.6-6502.5) | 10645.6 (10619.3-10671.8) | 10324.3 (10303.5-10345.2) | 12.61 s |
+| UD-Q6_K_XL | 48.6 GiB | 6114.5 (6055.4-6173.5) | 10493.2 (10475.7-10510.8) | 10145.7 (10108.6-10182.8) | 12.84 s |
+| Planar-I8 | 54.0 GiB | 7153.9 (7051.3-7256.5) | 13311.9 (13271.8-13352) | 12774 (12710.9-12837.2) | 10.20 s |
+| Q8_0 | 55.9 GiB | 6200.7 (6109.4-6292) | 10545 (10486.8-10603.3) | 10239.8 (10195.6-10283.9) | 12.72 s |
+| UD-Q8_K_XL | 58.0 GiB | 5835.6 (5781.9-5889.2) | 10444.4 (10431.7-10457.1) | 10097.6 (10077.5-10117.8) | 12.90 s |
 
-### Single-stream speculative decode (c=1)
+### Single-stream speculative decode
 
 Median decode tokens per second on a single stream (lowest and highest sample
 in parentheses) with the native MTP head and the Q8_0 DFlash 2 drafter.
+Recommended sampling ran five coding prompts per round (n=10), and greedy
+ran three prompts per round at 1k (n=6) and two at 64k and 128k (n=4).
 
 | Quant | Depth | MTP rec | MTP greedy | DFlash 2 rec | DFlash 2 greedy |
 |---|---|--:|--:|--:|--:|
@@ -472,13 +468,17 @@ in parentheses) with the native MTP head and the Q8_0 DFlash 2 drafter.
 | UD-Q8_K_XL | 64k | 161.9 (146-180.9) | 186.4 (174.6-200.3) | 155.9 (141.3-175.2) | 171.4 (168.5-177.1) |
 | UD-Q8_K_XL | 128k | 163.9 (140-178.3) | 164.9 (144-165.9) | 152.4 (135.8-178.3) | 161.9 (154.9-172.2) |
 
-### Pure consecutive batched decode (c=8 and c=16)
+### Batched decode at 8 and 16 streams
 
 Aggregate decode tokens per second across all active streams during full
-overlap, with no cold prefill and no drain tail (lowest and highest round in
-parentheses).
+overlap, excluding prefill and the drain tail (lowest and highest round in
+parentheses). Runs used cold 1k shared prefixes and pre-warmed 64k and 128k
+shared prefixes. Client-side SSE token arrivals were timed after all streams
+finished prefill and before any stream finished decoding, skipping the first
+0.5 s of overlap for the settled column and taking the maximum 1.0 s rolling
+window for the peak column.
 
-| Quant | Depth | c=8 settled | c=8 1.0s peak | c=16 settled | c=16 1.0s peak |
+| Quant | Depth | 8 streams settled | 8 streams peak | 16 streams settled | 16 streams peak |
 |---|---|--:|--:|--:|--:|
 | UD-Q4_K_S | 1k | 658.9 (658.3-659.6) | 683.8 (680.3-687.3) | 976.8 (976.1-977.5) | 1024.4 (1024.2-1024.7) |
 | UD-Q4_K_S | 64k | 597.8 (596.6-599) | 608.3 (608.3-608.3) | 881.1 (878.3-883.8) | 904.4 (896.6-912.2) |

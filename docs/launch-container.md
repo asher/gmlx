@@ -44,14 +44,21 @@ The first launch takes a few minutes:
 3. The client starts and takes over the terminal. Wait for its prompt before
    you type, because the container drops input that arrives before it starts.
 
-Later launches start in about a second. If a step fails, the message says
-what to do, and [Container and agent troubleshooting](container-troubleshooting.md) covers
+Later launches start in about a second. When a gmlx upgrade updates a
+client's shipped image and an earlier local image already exists, `launch`
+asks on a terminal whether to rebuild now or keep the current image for that
+session. To update all already-installed container images in one pass, run
+`gmlx launch --update`. If a step fails, the message says what to do, and
+[Container and agent troubleshooting](container-troubleshooting.md) covers
 the common causes.
 
-The image holds the client, Node.js, git, ripgrep, curl and ssh. Add the
-tools your project needs, such as `python3`, `make` or `cargo`, with
-[`packages`](container-images.md#extra-packages) before you let an agent run
-your tests.
+Node.js clients (`claude-code`, `codex`, `opencode`, `pi`, `dsh`) share a
+Node.js 26 base image with git, ripgrep, curl and ssh. Python and binary
+clients (`omp`, `goose`, `aichat`, `hermes`, `elia`, `open-webui`) share a
+Debian base image with the same tools, so Node.js updates do not rebuild
+them. Add the tools your project needs, such as `python3`, `make` or
+`cargo`, with [`packages`](container-images.md#extra-packages) before you
+let an agent run your tests.
 
 ## Turning on container mode
 
@@ -71,11 +78,13 @@ container mode by themselves.
 
 A container gets 4 CPUs and 4G of memory unless
 [`cpus`](config.md#launchcontainercpus) and
-[`memory`](config.md#launchcontainermemory) say otherwise. It can reach the
-internet and your local network. Set
+[`memory`](config.md#launchcontainermemory) (or `--cpus` and `--memory`) say
+otherwise. It can reach the internet and your local network. Set
 [`network: none`](config.md#launchcontainernetwork), or pass
 `--network none`, to leave it only the gmlx server and the
-[forwarded ports](container-access.md#forwarded-ports).
+[forwarded ports](container-access.md#forwarded-ports). `--env` and
+`--forward` add one-off environment variables and forwarded ports for a
+single launch.
 
 ## What the client sees
 
@@ -148,7 +157,7 @@ launch:
   container:
     clients:
       open-webui:
-        image: ghcr.io/open-webui/open-webui:v0.11.4
+        image: ghcr.io/open-webui/open-webui:v0.14.0
         command: image
 ```
 
@@ -158,11 +167,12 @@ Your own `command` for a browser app must listen on `127.0.0.1:$PORT`.
 ## Clients in a container
 
 Each client gets the same configuration as on the Mac, written into its
-private home. Three clients change further:
+private home. Four clients change further:
 
 | Client | In a container |
 |--------|----------------|
 | `claude-code` | `-- --dangerously-skip-permissions` works, and the auto-updater is off. |
+| `codex` | Startup update checks are turned off (`check_for_update_on_startup = false`). |
 | `open-webui` | Opens as a [browser app](#browser-apps). Its chats are separate from the app on the Mac. |
 | `dsh` | The `gmlx` and `web` profiles open as browser apps. `headless` and your own profiles run in the terminal. |
 

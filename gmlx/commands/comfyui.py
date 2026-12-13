@@ -45,7 +45,7 @@ PACK_SOURCE = Path(__file__).resolve().parent.parent / "comfyui_pack"
 LINK_NAME = "comfyui-gmlx"
 STAMP = "gmlx-stamp.json"
 DESKTOP_DOWNLOAD = "https://comfy.org/download"
-CLONE_URL = "https://github.com/comfyanonymous/ComfyUI"
+CLONE_URL = "https://github.com/Comfy-Org/ComfyUI"
 
 _ACTIONS = ("install", "uninstall", "status")
 _ACTION_DESC = {

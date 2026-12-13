@@ -2511,12 +2511,15 @@ def test_launches_that_record_shares_together_keep_both(home, monkeypatch):
 
 
 def test_new_sensitive_folders_are_refused_as_shares(home):
-    for rel in ("bin/tools", ".cargo/registry", ".cache/huggingface/hub", ".codex",
+    for rel in ("bin/tools", ".cargo/registry", ".cache/huggingface/hub",
                 "Library/LaunchAgents", ".config/git", ".local/bin",
                 "Library/Application Support/Code"):
         (home / rel).mkdir(parents=True, exist_ok=True)
         with pytest.raises(SettingsError, match="holds (credentials|files the Mac runs)"):
             _plan(home, cwd=str(home / rel))
+    (home / ".codex").mkdir(parents=True, exist_ok=True)
+    with pytest.raises(SettingsError, match="where codex keeps its settings and history"):
+        _plan(home, cwd=str(home / ".codex"))
     assert {"/opt/homebrew", "/usr/local"} <= set(settings.sensitive_paths(str(home)))
     # A folder that holds both kinds names both, and only those.
     (home / "Library" / "Keychains").mkdir(parents=True)
@@ -2605,7 +2608,7 @@ def test_a_dotfiles_folder_that_holds_the_settings_of_git_or_a_shell_is_never_sh
 
 @pytest.mark.parametrize("var, kind, what", [
     ("GNUPGHOME", "dir", "credentials"), ("GH_CONFIG_DIR", "dir", "credentials"),
-    ("HF_HOME", "dir", "credentials"), ("CODEX_HOME", "dir", "credentials"),
+    ("HF_HOME", "dir", "credentials"),
     ("DOCKER_CONFIG", "dir", "credentials"), ("CLOUDSDK_CONFIG", "dir", "credentials"),
     ("AWS_SHARED_CREDENTIALS_FILE", "file", "credentials"),
     ("NPM_CONFIG_USERCONFIG", "file", "credentials"), ("KUBECONFIG", "list", "credentials"),
@@ -2614,7 +2617,7 @@ def test_a_dotfiles_folder_that_holds_the_settings_of_git_or_a_shell_is_never_sh
     ("ZDOTDIR", "dir", "commands the Mac runs")])
 def test_a_sensitive_path_that_a_variable_moves_is_never_shared_by_default(
         home, monkeypatch, var, kind, what):
-    """gpg, gh, Hugging Face, codex, docker, gcloud, aws, npm and kubectl
+    """gpg, gh, Hugging Face, docker, gcloud, aws, npm and kubectl
     keep their credentials at the path the variable names. cargo runs its
     programs from CARGO_HOME, git reads GIT_CONFIG_GLOBAL in place of
     ~/.gitconfig, and zsh reads its startup files from ZDOTDIR."""
