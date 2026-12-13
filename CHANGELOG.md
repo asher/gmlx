@@ -6,6 +6,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.13] - 2026-12-12
+
 ### Added
 
 - `gmlx launch codex` connects OpenAI's Codex CLI to the server's
@@ -67,74 +69,59 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `kq.sdpa_fa_verify` without ring copies or float32 fallback masks, batch
   greedy selector walks across rows, and keep bound GDN decode chains active
   when speculative batches park to plain decode.
-- `gmlx serve` holds Qwen4 and Qwen3.8-Flash-Next per-layer embedding tables
-  in memory whenever they fit the budget, without requiring the file to be
-  warm in the OS page cache first.
+- Qwen4 and Qwen3.8-Flash-Next hold their per-layer embedding tables in memory
+  whenever they fit inside `budget_gb` (without requiring the file to be warm
+  in the OS page cache first), decoding 2 to 6% faster until room is needed.
 - Served decode with presence or frequency penalties stays asynchronous on the
   GPU without host synchronization stalls, and streaming plain-text SSE replies
   use an async bridge queue with lightweight JSON framing.
 - Concurrent cold prompt bursts on Qwen4-35B-A3B and other models prefill
   together through left-padded batched QSA caches and admit into partial free
   decode slots without waiting for a full prefill batch width to open.
-- Qwen4-35B-A3B prefills faster on Apple Silicon with `logits_to_keep`, NAX
-  hyper-connection epilogues, block-mask-skipping sparse QSA attention, causal
-  indexer prefix slicing, GDN Stage-3 fused output gating, and fused planar
-  INT8 segmented and shared-expert GLU projections.
-- Concurrent batched Qwen4-35B-A3B decode uses fixed-slot ping-pong
-  `ArraysCache` pools, GQA-shared dense attention, and GIL-released bound
-  decode chains at wide batches (`B >= 12`), improving continuous-churn
-  throughput and lowering cache memory overhead.
-- Qwen4-35B-A3B and flat bfloat16 GGUF models fuse hyper-connection combines on
-  both float32 and half-float streams, `in_proj_qkv` and `in_proj_z` row views,
-  contiguous GDN conv weights, and single-threadgroup GDN decode.
+- Qwen4-35B-A3B prefills faster and in bounded score memory on Apple Silicon
+  across short and long prompts, with `logits_to_keep`, NAX hyper-connection
+  epilogues, block-mask-skipping sparse QSA attention, causal indexer prefix
+  slicing, GDN Stage-3 fused output gating, and fused planar INT8 segmented
+  and shared-expert GLU projections.
+- Qwen4-35B-A3B decodes faster at single-stream (about 10% faster on an M5
+  Ultra) and concurrent batches up to 16 rows across plain, native MTP and
+  DFlash 2 modes, with pooled `ArraysCache` slots, GQA-shared dense attention,
+  bound decode chains at wide batches (`B >= 12`), and fused half-float
+  hyper-connection combines. On M5 GPUs, a near-tied token can differ from
+  earlier releases.
 - MoE models with K-quant routed experts and bfloat16 or float16 shared
   experts (such as Qwen4-35B-A3B UD-Q8_K_XL) fold their shared experts into
   the fused MoE gathers and avoid per-batch weight rereads in verify
   projections.
-- Qwen4-35B-A3B prefills long prompts faster and in bounded score memory on
-  Apple Silicon, with faster hyper-connection, GDN and streaming QSA indexing.
-- Qwen4-35B-A3B decodes faster at single-stream and concurrent batches up to 16
-  rows across plain, native MTP and DFlash 2 modes on Apple Silicon.
-- Qwen3.5, Qwen3.6 and other hybrid models reuse an identical prompt of 32
-  tokens or more from the prompt cache, where a prompt under 1024 tokens
-  prefilled again.
-- Qwen3.5 and Qwen3.6 reuse the conversation on the next turn of a chat
-  without tools under 2048 tokens, where they prefilled the whole chat again.
-- Hy4-flash decodes concurrent requests in one batch, including requests with
-  images, where two concurrent requests both failed.
-- DeepSeek-V4, DeepSeek-V4.1 and GLM-5.3-Flash prompts already in the disk
-  prompt cache (`APC_DISK_PATH`) miss once after the upgrade.
-- Hy4-flash prefills long prompts 20 to 38% faster and decodes 3% faster: it
-  holds its engram table in memory until another model or cache needs room.
-- Hy4-flash decodes about 7% faster with its DFly2 drafter and Hy4 3 to 4%
-  faster: a verify built while the GPU waits now runs as it is built.
-- Long prompts prefill faster with speculative decoding on a DFlash, DFly2
-  or gemma-4 assistant drafter.
-- Flint decodes a batched request or a prompt cache hit about 1% faster: its
-  sliding-window layers no longer move row positions on the GPU.
-- Hy4-flash decodes 1 to 4% faster with its DFly2 drafter: a verify after a
-  cut round waits for the draft's cut instead of guessing it and rebuilding.
-- A chat that comes back after several others still hits the prompt cache:
-  it keeps 16 whole-prompt copies (8 with `disk.path`), where it kept 4.
-- Hy4-flash decodes slightly faster: a decode step runs its query and key
-  projections in one dispatch.
-- Long prompts on MoE models with q4_k or q6_k experts prefill faster
-  (Hy4-flash by about 3.5%, gemma-4-26B-A4B UD-Q4_K_XL by about 1%).
-- Hy4-flash decodes slightly faster with its DFly2 drafter: while a round
-  waits for the draft, the verify's first layer is built for each width.
 - Qwen4 with a DFlash 2 drafter decodes about 25 to 30% faster with one
   request.
 - Qwen4 speculates for up to 8 requests at once with its MTP head, which
   decodes code up to 35% faster, and for up to 4 with a DFlash 2 drafter.
   A batch size where speculation cannot win decodes without it.
 - With `context_copy: true`, a model with a DFlash 2 drafter no longer
-  decodes 15 to 30% slower on text it does not copy.
-- With `context_copy: true`, Qwen4 decodes 20 to 40% faster on text that
-  repeats the prompt, such as code it edits.
-- Qwen4 decodes 2 to 6% faster when it fits inside `budget_gb` with its file in
-  the page cache: its per-layer table stays in memory until room is needed.
-- Qwen4 decodes about 10% faster with one request and no drafter on an M5
-  Ultra, and a near-tied token can differ from earlier releases on M5 GPUs.
+  decodes 15 to 30% slower on text it does not copy, and Qwen4 decodes 20 to
+  40% faster on text that repeats the prompt, such as code it edits.
+- Qwen3.5, Qwen3.6 and other hybrid models reuse an identical prompt of 32
+  tokens or more from the prompt cache, where a prompt under 1024 tokens
+  prefilled again.
+- Qwen3.5 and Qwen3.6 reuse the conversation on the next turn of a chat
+  without tools under 2048 tokens, where they prefilled the whole chat again.
+- A chat that comes back after several others still hits the prompt cache:
+  it keeps 16 whole-prompt copies (8 with `disk.path`), where it kept 4.
+- DeepSeek-V4, DeepSeek-V4.1 and GLM-5.3-Flash prompts already in the disk
+  prompt cache (`APC_DISK_PATH`) miss once after the upgrade.
+- Hy4-flash decodes concurrent requests in one batch, including requests with
+  images, where two concurrent requests both failed.
+- Hy4-flash prefills long prompts 20 to 38% faster and decodes faster: it
+  holds its engram table in memory until another model or cache needs room,
+  and runs decode query and key projections in one dispatch.
+- Hy4-flash decodes faster with its DFly2 drafter (about 7% from overlapping
+  verify builds and 1 to 4% after cut rounds) and Hy4 3 to 4% faster.
+- Long prompts prefill faster with speculative decoding on a DFlash, DFly2
+  or gemma-4 assistant drafter, and on MoE models with q4_k or q6_k experts
+  (Hy4-flash by about 3.5%, gemma-4-26B-A4B UD-Q4_K_XL by about 1%).
+- Flint decodes a batched request or a prompt cache hit about 1% faster: its
+  sliding-window layers no longer move row positions on the GPU.
 - Requires mlx-kquant 0.5.22.
 
 ### Fixed
