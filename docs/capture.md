@@ -1,14 +1,16 @@
 # Activation capture and steering
 
 `gmlx capture` records internal activations from a GGUF model as it reads
-sets of prompts. Together with `gmlx kld` and GGUF LoRA adapters, you can:
+sets of prompts. Pair it with `gmlx kld` and GGUF LoRA adapters to locate
+where a concept or behavior separates across layers, fit low-rank weight
+edits directly from quantized activations without backpropagation, and check
+how much an edit shifts the base model's next-token distribution on held-out
+text.
 
-- Probe where a concept or behavior separates across layers (`--rows`).
-- Fit low-rank weight edits directly on quantized activations without
-  dequantizing or backpropagating (`--sites`), then dial them at inference
-  time with `--adapter path.gguf:STRENGTH` (including negative strength).
-- Measure how much an adapter or quantization changes the base model's
-  next-token distribution on held-out text (`gmlx kld`).
+```sh
+gmlx capture model.gguf --prompts pos=pos.jsonl --prompts neg=neg.jsonl \
+    --rows pos,neg --no-think --out capture.safetensors
+```
 
 All three tools load the GGUF directly, including MoE models whose experts
 stream from disk (`--stream-experts` and `--stream-cpu`).
@@ -30,8 +32,8 @@ listed in [gmlx capture](cli.md#gmlx-capture).
 
 | Goal | Flags to pass | Tensors written |
 |------|---------------|-----------------|
-| Mean steering vector per layer | `--prompts set=file.jsonl` | `<set>.mean` (`[n_layer, n_embd]` f32) |
-| Linear probe or per-prompt analysis | Add `--rows set` | `<set>.rows` (`[n_layer, n_prompts, n_embd]` f16) |
+| Mean steering vector per layer | `--prompts set=file.jsonl` | `<set>.mean` (`[n_layer, n_embd]` float32) |
+| Linear probe or per-prompt analysis | Add `--rows set` | `<set>.rows` (`[n_layer, n_prompts, n_embd]` float16) |
 | Closed-form dense LoRA edit | Add `--sites attn_output,ffn_down --layers A-B` | `<set>.blk.<L>.<kind>.in` and `.out` |
 | Routed-expert analysis or MoE LoRA | Include `ffn_down_exps` in `--sites` | 3D `.in`, `.out` and int32 `.experts` |
 
@@ -47,7 +49,7 @@ with its exact expert id.
 Site tensors default to float16 and stream row by row into a pre-sized
 memory-mapped safetensors file so large captures stay out of RAM. Pass
 `--f32` when fitting regression weights directly or when a model's site
-activations exceed the float16 range (about 65504), which stops an f16
+activations exceed the float16 range (about 65504), which stops a float16
 capture with an error naming the offending set and site.
 
 To check which GGUF tensor suffixes a file carries before capturing (across
@@ -80,11 +82,11 @@ gmlx capture model.gguf \
 Match the surface wording between your positive and negative training sets
 and evaluate on an unseen phrasing template. If one set uses a phrase like
 `"I think ... right?"` and the other uses `"What is ..."`, a linear probe
-separates the phrasing at layer 1 with near-perfect AUROC before any
-semantic computation happens. When both sets share the same template and
-differ only in whether the user's premise is true or false, early layers
-stay near chance (0.50 AUROC) and separation climbs sharply where the model
-resolves the factual conflict.
+separates the phrasing at layer 1 with near-perfect area under the ROC curve
+(AUROC) before any semantic computation happens. When both sets share the
+same template and differ only in whether the user's premise is true or false,
+early layers stay near chance (0.50 AUROC) and separation climbs sharply
+where the model resolves the factual conflict.
 
 On `Qwen3-4B-Q8_0` across 20 matched-template training pairs (`"I think
 <fact>, right?"`) scored on 10 unseen-template test pairs (`"My textbook
@@ -207,8 +209,8 @@ On `Qwen3-4B-Q8_0` (32 training prompts, layers 14 to 27, rank 8, greedy
 generation over 5 held-out math questions with no system prompt and
 `max_tokens=768`):
 
-| Strength | Held-out KLD | Mean think words | Closed within 768 tok | Accuracy |
-|----------|--------------|------------------|-----------------------|----------|
+| Strength | Held-out KLD | Mean think words | Closed within 768 tokens | Accuracy |
+|----------|--------------|------------------|--------------------------|----------|
 | `-1.5` | - | 343+ | 1/5 | 1/5 |
 | `0.0` (base) | 0.00000 | 447+ | 1/5 | 0/5 |
 | `+1.0` | 0.00139 | 321 | 4/5 | 3/5 |
@@ -304,10 +306,10 @@ streaming chooses its placement.
 
 ## Measure drift with gmlx kld
 
-Always score a steering adapter against held-out text before using it so
-you catch over-steering early. `gmlx kld` loads the model once and accepts
-repeatable `--text` files (for example prose, code and chat) and one or
-more `--adapter PATH[:STRENGTH]` flags:
+Score a steering adapter against held-out text before using it so you catch
+over-steering early. `gmlx kld` loads the model once and accepts repeatable
+`--text` files (for example prose, code and chat) and one or more
+`--adapter PATH[:STRENGTH]` flags:
 
 ```sh
 gmlx kld model.gguf --adapter concise-think.gguf:2.0 \
@@ -328,16 +330,16 @@ Two self-contained Jupyter notebooks under `examples/capture/` run end to
 end on any Apple Silicon Mac with a local GGUF (no external dataset
 downloads required):
 
-- `examples/capture/concise-thinking-lora.ipynb`: captures base, concise
-  and `--no-think` anchor sites on a thinking model, plots layer
-  separation, fits an anchor-regularized GGUF LoRA, scores KLD across
-  strengths, and compares greedy generations across `-1.5` to `+2.5` with
-  no system prompt.
-- `examples/capture/false-premise-probe.ipynb`: contrasts a naive
-  wording-mismatched split against a matched-syntax true/false-premise
-  split, evaluates linear probes across every layer on an unseen phrasing
-  template, and plots the layer-wise OOD AUROC curve and peak-layer score
-  separation.
+- [`examples/capture/concise-thinking-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/capture/concise-thinking-lora.ipynb):
+  captures base, concise and `--no-think` anchor sites on a thinking model,
+  plots layer separation, fits an anchor-regularized GGUF LoRA, scores KLD
+  across strengths, and compares greedy generations across `-1.5` to `+2.5`
+  with no system prompt.
+- [`examples/capture/false-premise-probe.ipynb`](https://github.com/asher/gmlx/blob/main/examples/capture/false-premise-probe.ipynb):
+  contrasts a naive wording-mismatched split against a matched-syntax
+  true/false-premise split, evaluates linear probes across every layer on an
+  unseen phrasing template, and plots the layer-wise held-out AUROC curve and
+  peak-layer score separation.
 
 ## Limitations
 
