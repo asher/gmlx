@@ -621,9 +621,14 @@ gmlx launch claude-code -- --continue
 | `--mount-cwd`, `--no-mount-cwd` | The config's [`mount_cwd`](config.md#launchcontainermount_cwd) | Share the current folder with the container, or not. |
 | `--image REF` | The configured image | Run this image in the container, as [A ready-made image](container-images.md#a-ready-made-image) describes. |
 | `--rebuild` | Off | Rebuild the client's image, or pull an `image:` reference again. |
+| `--update` | Off | Update already-installed container images (or only the named client or agent) and start nothing. Combine with `--rebuild` or `--config-only`. |
 | `--reseed` | Off | Copy each [seed](config.md#launchcontainerclientsseed) into the [private home](glossary.md#private-home) again, over its old copy. |
 | `--seed-instructions` | Off | Also seed the client's instruction and skill files, as [Instructions and skills](container-access.md#instructions-and-skills) lists. |
 | `--network {default,none}` | The config's [`network`](config.md#launchcontainernetwork) | Set the container's network for this launch. |
+| `--cpus N` | The config's [`cpus`](config.md#launchcontainercpus) | Override the CPU count for the container VM for this launch. |
+| `--memory SIZE` | The config's [`memory`](config.md#launchcontainermemory) | Override the memory size for the container VM, such as `8G` or `6144M`. |
+| `--env NAME[=VALUE]` | None | Pass an environment variable into the container, beside [`env`](config.md#launchcontainerenv). Repeatable. |
+| `--forward PORT` | None | Forward a Mac loopback port into the container, beside [`forward`](config.md#launchcontainerforward). Repeatable. |
 | `--shell` | Off | Open a shell instead of the client, in the project's running session if any. |
 | `--remove-home` | Off | Ask, then remove the project's private home and the volumes only it uses, and start nothing. |
 | `--detach` | Off | Start the session of Open WebUI, a dsh web profile or a custom agent in the background. |
@@ -1102,7 +1107,9 @@ in the formats mlx-lm's trainer accepts.
 
 `gmlx capture` runs sets of prompts through a model and records the
 residual stream after each decoder block. Steering and interpretability
-tools read the output, a safetensors file.
+tools read the output, a safetensors file. See
+[Activation capture and steering](capture.md) for worked workflows on
+linear probing, closed-form LoRA editing and routed-expert capture.
 
 ```sh
 gmlx capture model.gguf --prompts harmful=harmful.jsonl \
@@ -1142,6 +1149,9 @@ count is the GGUF's block count less its nextn layers.
 | `--out FILE` | Required | Write the safetensors file here. |
 | `--positions N` | `1` | Average each block output over the last N prompt tokens. |
 | `--rows SET` | None | Also write the per-prompt rows of this set. Repeat the flag, or give a comma list. |
+| `--sites KIND[,KIND...]` | None | Record input and output pairs of linear and routed `down_proj` modules by GGUF suffix (such as `ffn_down,ffn_down_exps,attn_output`). |
+| `--layers SPEC` | Every trunk layer | With `--sites`, restrict block indices to these layers or inclusive ranges, such as `20-60` or `0,4-8`. |
+| `--f32` | Off | With `--sites`, store site inputs and outputs in float32 instead of float16. |
 | `--limit N` | All | Use only the first N prompts of each set. |
 | `--system TEXT` | None | Render each prompt after this system message. |
 | `--think`, `--no-think` | The template's default | Render with thinking on or off, through the variable the template reads. |
@@ -1162,6 +1172,17 @@ The file holds these tensors:
 |------|----------------|---------|
 | `<set>.mean` | `[n_layer, n_embd]` float32 | The mean over the set's prompts. Every set has one. |
 | `<set>.rows` | `[n_layer, n_prompts, n_embd]` float16 | One row for each prompt. Only the sets named in `--rows` have one. A value past the float16 range stops the run. |
+| `<set>.<tensor>.in` | `[n_prompts, n_in]` or `[n_prompts, S, n_in]` float16 or float32 | Module input for each `--sites` tensor (averaged over `--positions` for dense sites, or per-slot `S = positions * top_k` for routed experts). |
+| `<set>.<tensor>.out` | `[n_prompts, n_out]` or `[n_prompts, S, n_out]` float16 or float32 | Module output for each `--sites` tensor, including any `--adapter` delta (float16 overflow stops unless `--f32` is passed). |
+| `<set>.<tensor>.experts` | `[n_prompts, S]` int32 | Routed expert ids for routed-expert `down_proj` sites (`-1` for padded slots when a prompt is shorter than `--positions`). |
+
+With `--sites`, rows stream into a pre-sized memory-mapped safetensors file so
+large captures stay out of RAM. Streamed MoE models (`--stream-experts` and
+`--stream-cpu`) capture routed-expert sites directly from the active ring,
+arena or CPU stream without wiring the full stacks. Non-passthrough weight
+transforms, Hadamard-folded weights, merged tensors and non-`down_proj` routed
+expert stacks are refused. Every selected site must run once on the last
+prefill chunk.
 
 The file's metadata holds these keys, each a string:
 
@@ -1174,6 +1195,8 @@ The file's metadata holds these keys, each a string:
 | `positions` | The `--positions` value |
 | `think` | `on`, `off`, `default`, or the thinking mode of a config entry |
 | `adapters` | A JSON list with the `file` name, `strength` and loaded `sha256` of each adapter, or `[]` |
+| `sites`, `site_dtype` | With `--sites`, a JSON list of captured GGUF site names and their dtype (`F16` or `F32`) |
+| `expert_sites` | When `--sites` includes routed-expert `down_proj` sites, a JSON map from site name to expert count |
 | `gmlx_version` | The gmlx version that wrote the file |
 
 With `--json`, every line on stdout is a JSON object with an `event` key,
@@ -1241,7 +1264,7 @@ stops before any load.
 | `MODEL`, positional | Required | Score this GGUF, or this model id or alias from the config. |
 | `--reference FILE` | MODEL without adapters, with `--adapter` | Score MODEL against this GGUF or config id. |
 | `--adapter PATH[:STRENGTH]` | None | Score MODEL with this GGUF LoRA adapter at this strength, 1 when left out. Repeat for more points. |
-| `--text FILE` | Required | Score this UTF-8 text. One trailing newline is dropped, as llama.cpp does. |
+| `--text FILE` | Required | Score this UTF-8 text. One trailing newline is dropped, as llama.cpp does. Repeat to score several texts in one model load. |
 | `--ctx N` | `512` | Cut the text into chunks of N tokens. |
 | `--chunks N` | Every whole chunk | Score at most N chunks. |
 | `--json` | Off | Print JSON lines in place of the table. |
@@ -1298,6 +1321,7 @@ for each point comes last, in the order of the table:
 | `stage` | On a progress line, `reference` or `model`, the pass that scored the chunk. |
 | `chunk`, `chunks` | On a progress line, the chunk it scored and the chunk count. |
 | `model`, `reference` | The two GGUF paths. |
+| `text` | On a result line (and on a progress line when scoring several texts), the scored text path. |
 | `adapter`, `strength` | On a result line, the adapter path and strength of the point, or `null` for MODEL without adapters. |
 | `mean_kld`, `mean_kld_unc` | Mean KLD and its standard error. |
 | `same_top_p`, `same_top_p_unc` | Same top p and its standard error, as a fraction from 0 to 1. |
@@ -1422,7 +1446,7 @@ message that names the cause and the next step. A script can retry after
 
 | Code | Meaning |
 |------|---------|
-| 0 | `--config-only`, `--remove-home`, `--stop`, `--list` or `--forget-share` finished, or `--detach` started the session. |
+| 0 | `--config-only`, `--remove-home`, `--stop`, `--list`, `--update` or `--forget-share` finished, or `--detach` started the session. |
 | 1 | Launch refused, such as a folder it will not share, a flag that does not fit this launch or a ComfyUI too old for the gmlx nodes. |
 | 2 | A flag is unknown, abbreviated or refused, the command names a client it should not or none where it needs one, or several ComfyUI installs fit. |
 | 69 | Something launch needs is missing or does not answer: Apple container, its kernel, the client or ComfyUI's environment, the server or a model. |

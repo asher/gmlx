@@ -24,9 +24,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from gmlx.config import (AGENT_DEPS_TARGET, LaunchClientCfg, agent_name, config_key,
+from gmlx.config import (AGENT_DEPS_TARGET, ConfigError, LaunchClientCfg, agent_name, config_key,
                          normal_guest_target, parse_size_bytes, parse_volume_spec,
-                         target_label)
+                         target_label, validate_launch_env_entry)
 
 from . import notices
 from .notices import Once
@@ -56,7 +56,7 @@ _GMLX_TEMP_FOLDER = re.compile(r"^gmlx-(?:sessions|launch)-", re.IGNORECASE)
 CREDENTIAL_PATHS = (".ssh", ".gnupg", ".aws", ".azure", ".config/gcloud", ".kube",
                     ".docker", ".password-store", "Library/Keychains", ".netrc",
                     ".config/gh", ".npmrc", ".git-credentials", ".config/gmlx",
-                    ".cache/huggingface", ".codex")
+                    ".cache/huggingface")
 GMLX_DATA_PATHS = (".cache/gmlx", ".local/share/gmlx")
 RUN_PATHS = ("Library/LaunchAgents", ".config/git", ".local/bin", "bin",
              "Library/Application Support", ".cargo", "/opt/homebrew", "/usr/local",
@@ -113,7 +113,7 @@ SENSITIVE_PATH_VARS = (("GNUPGHOME", ".gnupg"), ("AWS_CONFIG_FILE", ".aws"),
                        ("DOCKER_CONFIG", ".docker"), ("PASSWORD_STORE_DIR", ".password-store"),
                        ("GH_CONFIG_DIR", ".config/gh"), ("NPM_CONFIG_USERCONFIG", ".npmrc"),
                        ("HF_HOME", ".cache/huggingface"),
-                       ("HF_TOKEN_PATH", ".cache/huggingface"), ("CODEX_HOME", ".codex"),
+                       ("HF_TOKEN_PATH", ".cache/huggingface"),
                        ("CARGO_HOME", ".cargo"), ("GIT_CONFIG_GLOBAL", ".gitconfig"),
                        ("ZDOTDIR", ".zshrc"))
 # The folders where each client keeps its settings, history and sign-in on
@@ -121,17 +121,19 @@ SENSITIVE_PATH_VARS = (("GNUPGHOME", ".gnupg"), ("AWS_CONFIG_FILE", ".aws"),
 # host-mode configs there hold the server key. Seeds may copy from them.
 # opencode installs its plugins in its cache folder and imports them from
 # there.
-CLIENT_PATHS = {".claude": "claude-code", ".pi": "pi", ".omp": "omp", ".hermes": "hermes",
-                ".open-webui": "open-webui", ".dsh": "dsh", ".config/goose": "goose",
-                ".config/opencode": "opencode", ".local/share/opencode": "opencode",
-                ".cache/opencode": "opencode", ".opencode": "opencode", ".config/elia": "elia",
+CLIENT_PATHS = {".claude": "claude-code", ".codex": "codex", ".pi": "pi", ".omp": "omp",
+                ".hermes": "hermes", ".open-webui": "open-webui", ".dsh": "dsh",
+                ".config/goose": "goose", ".config/opencode": "opencode",
+                ".local/share/opencode": "opencode", ".cache/opencode": "opencode",
+                ".opencode": "opencode", ".config/elia": "elia",
                 "Library/Application Support/aichat": "aichat", ".config/aichat": "aichat"}
 # The variables that move a client's folder, or a file of its settings, to
 # another path, each with the client. The client then reads its settings,
 # and the hooks, plugins and tools in them, from that path. aichat runs the
 # tools in its functions folder.
 CLIENT_PATH_VARS = (("HERMES_HOME", "hermes"), ("DSH_HOME", "dsh"),
-                    ("CLAUDE_CONFIG_DIR", "claude-code"), ("PI_CODING_AGENT_DIR", "pi"),
+                    ("CLAUDE_CONFIG_DIR", "claude-code"), ("CODEX_HOME", "codex"),
+                    ("PI_CODING_AGENT_DIR", "pi"),
                     ("OPENCODE_CONFIG_DIR", "opencode"), ("OPENCODE_CONFIG", "opencode"),
                     ("AICHAT_CONFIG_DIR", "aichat"),
                     ("AICHAT_CONFIG_FILE", "aichat"), ("AICHAT_ENV_FILE", "aichat"),
@@ -141,7 +143,7 @@ CLIENT_PATH_VARS = (("HERMES_HOME", "hermes"), ("DSH_HOME", "dsh"),
 CLIENT_XDG_VARS = {".config": "XDG_CONFIG_HOME", ".local/share": "XDG_DATA_HOME",
                    ".cache": "XDG_CACHE_HOME"}
 # Client files that hold a sign-in token. Seeding one gives it to the client.
-TOKEN_FILES = (".claude.json", ".claude/.credentials.json",
+TOKEN_FILES = (".claude.json", ".claude/.credentials.json", ".codex/auth.json",
                ".local/share/opencode/auth.json", ".config/goose/secrets.yaml",
                ".pi/agent/auth.json", ".omp/agent/agent.db", ".hermes/auth.json",
                ".hermes/.env")
@@ -253,10 +255,11 @@ class ContainerPlan:
     project: str = "default"          # the project id the session keys
     new_home: bool = False            # the private home did not exist before
     ssh_socket: str | None = None     # the agent socket that ssh_agent names
-    # A runtime agent's project folder in the guest, and whether the share
-    # that holds it is read-only.
+    # A runtime agent's project folder in the guest, its runtime kind
+    # ("python" or "node"), and whether the share that holds it is read-only.
     source_guest: str | None = None
     source_readonly: bool = False
+    runtime_kind: str | None = None
 
     @property
     def shares(self) -> list[Mount]:
@@ -2017,22 +2020,43 @@ def memory_warning(memory: str) -> str | None:
 
 
 def resolve_plan(client: str, cfg: LaunchClientCfg, *, cwd: str,
-                 mount_cwd: bool | None = None, cli_mounts: list[str] = (),
+                 mount_cwd: bool | None = None, cli_mounts: Sequence[str] = (),
                  network: str | None = None, api_port: int | None = None,
                  web_port: int | None = None,
                  build_folders: dict[str, str] | None = None,
                  project: str = PROJECT_DEFAULT,
                  project_volumes: Sequence[str] = (),
-                 source: str | None = None, runtime: bool = False) -> ContainerPlan:
+                 source: str | None = None, runtime: bool | str = False,
+                 cli_cpus: int | None = None, cli_memory: str | None = None,
+                 cli_env: Sequence[str] = (),
+                 cli_forward: Sequence[int] = ()) -> ContainerPlan:
     """The mounts, volumes and ports of one session, from the effective
     client config and the flags. ``build_folders`` maps each client to its
     configured ``build:`` path, and no read-write share may overlap one.
     The private home is the one of ``project``, which the plan names
     without creating it, and each volume entry in ``project_volumes`` gets
-    that project's name. ``runtime`` marks an agent whose dependencies uv
-    installs from ``source``, or from the current folder when ``source`` is
-    None. A source that no share holds is shared read-only at its own path,
-    and no share may use the dependency folder."""
+    that project's name. ``runtime`` marks an agent whose dependencies the
+    runtime installs from ``source``, or from the current folder when
+    ``source`` is None. A source that no share holds is shared read-only at
+    its own path, and no share may use the dependency folder."""
+    runtime_kind = ("python" if runtime is True else runtime if isinstance(runtime, str) else None)
+    if cli_cpus is not None and (isinstance(cli_cpus, bool) or cli_cpus < 1):
+        raise SettingsError(f"--cpus must be a whole number of at least 1, got {cli_cpus!r}.")
+    if cli_memory is not None:
+        cli_memory = cli_memory.strip()
+        if parse_size_bytes(cli_memory) is None:
+            raise SettingsError(f"--memory {cli_memory!r} is not a size such as 4G or 6144M.")
+    extra_env: list[str] = []
+    for entry in cli_env:
+        try:
+            extra_env.append(validate_launch_env_entry("--env", entry))
+        except ConfigError as e:
+            raise SettingsError(str(e)) from None
+    extra_forward: list[int] = []
+    for p in cli_forward:
+        if isinstance(p, bool) or not isinstance(p, int) or not 1 <= p <= 65535:
+            raise SettingsError(f"--forward expects a port number from 1 to 65535, got {p!r}.")
+        extra_forward.append(p)
     home = _host_home()
     warns: list[str] = []
     notes: list[str] = []
@@ -2093,37 +2117,43 @@ def resolve_plan(client: str, cfg: LaunchClientCfg, *, cwd: str,
     guest_cwd = guest_path(cwd_real, mounts)
     warns.extend(protected_folder_warnings(mounts, home))
     source_guest, source_readonly = None, False
-    if runtime:
-        _refuse_deps_folder_shares(mounts)
+    if runtime_kind:
+        _refuse_deps_folder_shares(mounts, runtime_kind)
         holder = holding_share(source_real, mounts)
         if holder is None:
+            tool = "the Node.js runtime" if runtime_kind == "node" else "uv"
             raise SettingsError(
-                "the current folder is not shared, so uv has no project to install. Launch "
-                f"with --mount-cwd, or set {config_key(client, 'source')} to the project "
-                "folder.")
+                f"the current folder is not shared, so {tool} has no project to install. "
+                f"Launch with --mount-cwd, or set {config_key(client, 'source')} to the "
+                "project folder.")
         source_guest, source_readonly = guest_path(source_real, mounts), holder.readonly
-    mem = memory_warning(cfg.memory or "4G")
+    effective_cpus = cli_cpus if cli_cpus is not None else (cfg.cpus or 4)
+    effective_memory = cli_memory or cfg.memory or "4G"
+    effective_env = list(dict.fromkeys([*cfg.env, *extra_env]))
+    effective_forward = list(dict.fromkeys([*cfg.forward, *extra_forward]))
+    mem = memory_warning(effective_memory)
     if mem:
         notes.append(mem)
     return ContainerPlan(
         client=client, home=guest_home, mounts=mounts,
         workdir=guest_cwd or str(guest_home), cwd_shared=guest_cwd is not None,
-        forward=forward_ports(list(cfg.forward), api_port=api_port, web_port=web_port),
-        network=network or cfg.network or "default", cpus=cfg.cpus or 4,
-        memory=cfg.memory or "4G", ssh_agent=bool(cfg.ssh_agent), env=list(cfg.env),
+        forward=forward_ports(effective_forward, api_port=api_port, web_port=web_port),
+        network=network or cfg.network or "default", cpus=effective_cpus,
+        memory=effective_memory, ssh_agent=bool(cfg.ssh_agent), env=effective_env,
         open_browser=cfg.open_browser is not False,
         paste_copy_max=parse_size_bytes(cfg.paste_copy_max or "1G") or 1 << 30,
         seed=list(cfg.seed), warnings=warns, notes=notes, project=project,
         new_home=new_home, ssh_socket=ssh_socket, source_guest=source_guest,
-        source_readonly=source_readonly)
+        source_readonly=source_readonly, runtime_kind=runtime_kind)
 
 
-def _refuse_deps_folder_shares(mounts: list[Mount]) -> None:
+def _refuse_deps_folder_shares(mounts: list[Mount], runtime_kind: str = "python") -> None:
     """A runtime agent's environment lives on the volume at the dependency
     folder, so no share may be there or inside it. A volume at the folder is
     the environment itself, and a share over the folder is refused already,
     since it would cover /opt/gmlx too."""
-    what = "where uv keeps the agent's environment"
+    what = ("where the Node.js runtime keeps the agent's dependencies"
+            if runtime_kind == "node" else "where uv keeps the agent's environment")
     for m in mounts:
         if m.kind == "volume":
             continue
@@ -2651,6 +2681,8 @@ _AGENTS_SKILLS = "~/.agents/skills"
 INSTRUCTION_SEEDS: dict[str, tuple[str, ...]] = {
     "claude-code": ("~/.claude/CLAUDE.md", "~/.claude/rules", "~/.claude/skills",
                     "~/.claude/commands", "~/.claude/agents", "~/.claude/output-styles"),
+    "codex": ("~/.codex/AGENTS.md", "~/.codex/AGENTS.override.md", "~/.codex/skills",
+              _AGENTS_SKILLS),
     "opencode": ("~/.config/opencode/AGENTS.md", "~/.claude/CLAUDE.md",
                  *(f"~/.config/opencode/{name}" for name in
                    ("skill", "skills", "command", "commands", "agent", "agents",

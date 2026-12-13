@@ -6,11 +6,11 @@ only. The pack's version is gmlx's version; a gmlx test fails when they
 differ.
 """
 
-__version__ = "0.5.12"
+__version__ = "0.5.13"
 
 # The oldest ComfyUI the pack loads on. `gmlx comfyui install` refuses an
 # older one.
 COMFYUI_FLOOR = "0.37.0"
 
 # The newest ComfyUI release this version was tested on.
-COMFYUI_TESTED = "0.45.4"
+COMFYUI_TESTED = "0.48.2"

@@ -284,7 +284,10 @@ an adapted block unfused.
 
 An expert adapter also works on a load that streams the experts from
 disk. Its tables stay in memory beside the streamed experts, and the
-memory budget counts them.
+memory budget counts them. You can also fit dense and routed-expert
+adapters directly from captured activations without gradient training, as
+[Activation capture and steering](capture.md#closed-form-lora-editing)
+describes.
 
 ## Limitations
 

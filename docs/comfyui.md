@@ -1,6 +1,6 @@
 # ComfyUI
 
-[ComfyUI](https://github.com/comfyanonymous/ComfyUI) is a free program for
+[ComfyUI](https://github.com/Comfy-Org/ComfyUI) is a free program for
 making images in a browser. A workflow in it is a graph of nodes, boxes
 that each do one part of the work, such as loading the model, running the
 [steps](glossary.md#steps) or saving the image. The gmlx nodes, a node pack
@@ -39,7 +39,7 @@ in `~/ComfyUI`, where `launch` looks for it, using
 
 ```sh
 brew install uv
-git clone https://github.com/comfyanonymous/ComfyUI ~/ComfyUI
+git clone https://github.com/Comfy-Org/ComfyUI ~/ComfyUI
 cd ~/ComfyUI
 uv venv --python 3.12 .venv
 uv pip install -r requirements.txt
@@ -111,7 +111,7 @@ gmlx launch comfyui
 is running, then starts ComfyUI. Among its lines it prints:
 
 ```text
-[launch] installed the gmlx nodes in ~/ComfyUI/custom_nodes/comfyui-gmlx (a ComfyUI folder, ComfyUI 0.45.4)
+[launch] installed the gmlx nodes in ~/ComfyUI/custom_nodes/comfyui-gmlx (a ComfyUI folder, ComfyUI 0.48.2)
 [launch] ComfyUI runs at http://localhost:8188, which you open in a browser, from /Users/you/ComfyUI.
 ```
 

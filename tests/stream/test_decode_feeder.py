@@ -2440,6 +2440,9 @@ def test_a_failure_in_the_collectors_close_frees_no_member(monkeypatch,
     arena before the last reference to it goes."""
     import gc
 
+    from gmlx.stream import decode_feeder as dfm
+
+    monkeypatch.setattr(dfm, "_PARKED", [])
     gate = threading.Event()
     gate.set()
     feeder, rs = _lent(monkeypatch, tmp_path, n_layers=2, gate=gate)
@@ -2457,10 +2460,56 @@ def test_a_failure_in_the_collectors_close_frees_no_member(monkeypatch,
     worker.join(10)
     assert not worker.is_alive()
     gc.collect()
-    assert "residency worker failed" in capsys.readouterr().out
-    assert [r() for r in arena] == [None] * len(arena)
+    assert "residency worker failed (RuntimeError('residency set is gone'))" \
+        in capsys.readouterr().out
+    assert [r() is None for r in arena] == [True] * len(arena)
     assert rs.members == set()
     assert rs.freed_live == []
+
+
+def test_daemon_pool_releases_callable_before_waking_waiter():
+    """A DaemonPool worker drops its reference to the submitted callable
+    before set_result wakes waiters, so a thread preempted during
+    completion cannot keep a closed feeder alive."""
+    from gmlx.stream.feeder_common import DaemonPool
+
+    start = threading.Event()
+    in_cb = threading.Event()
+    release = threading.Event()
+
+    class _Holder:
+        def work(self, payload):
+            assert start.wait(10)
+            return payload.value
+
+    class _Arg:
+        def __init__(self, value):
+            self.value = value
+
+    pool = DaemonPool(1)
+    try:
+        holder = _Holder()
+        arg = _Arg(42)
+        ref = weakref.ref(holder)
+        arg_ref = weakref.ref(arg)
+        fut = pool.submit(holder.work, arg)
+        del holder, arg
+
+        def _pause(_f):
+            in_cb.set()
+            release.wait(10)
+
+        fut.add_done_callback(_pause)
+        start.set()
+        assert in_cb.wait(10)
+        assert fut.result(timeout=10) == 42
+        gc.collect()
+        assert ref() is None
+        assert arg_ref() is None
+    finally:
+        start.set()
+        release.set()
+        pool.shutdown(wait=True)
 
 
 def test_lend_is_noop_while_the_kernel_has_the_room(monkeypatch, tmp_path):

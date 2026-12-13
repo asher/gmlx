@@ -1839,9 +1839,14 @@ class GenerationBatch:
             getattr(self, "_kq_owed", None),
         ]
         for c in self.prompt_cache:
-            # gmlx: avoid gather copies on pooled ArraysCache during extend/filter.
+            # gmlx: avoid gather copies on pooled ArraysCache and full-base
+            # folds on single-row QSAKVCache during extend/filter evals.
             if getattr(c, "is_pooled", False):
                 stack.append(c.pool_eval_arrays())
+                continue
+            lazy_fn = getattr(c, "lazy_arrays", None)
+            if callable(lazy_fn):
+                stack.append(lazy_fn())
                 continue
             try:
                 stack.append(c.state)
@@ -2933,7 +2938,12 @@ class PromptProcessingBatch:
             logits = output.logits if hasattr(output, "logits") else output
             for i in finished_rows:
                 self._finished_prompt_logits[i] = mx.contiguous(mx.array(logits[i, -1]))
-        eval_targets = [c.state for c in self.prompt_cache]
+        # gmlx: use lazy_arrays() when present so evaluating a QSAKVCache
+        # after a prefill chunk does not fold the tail into the whole base.
+        eval_targets = [
+            c.lazy_arrays() if callable(getattr(c, "lazy_arrays", None)) else c.state
+            for c in self.prompt_cache
+        ]
         eval_targets.extend(self._finished_prompt_logits[i] for i in finished_rows)
         mx.async_eval(eval_targets)
         # gmlx: the chunk's reads of a held table are submitted with the
@@ -3182,6 +3192,12 @@ class PromptProcessingBatch:
         # the first decode step does not inherit the full lazy prefill graph.
         cache_states = []
         for c in self.prompt_cache:
+            # gmlx: use lazy_arrays() when present so evaluating a QSAKVCache
+            # before decode does not fold a 1-token tail into the full base.
+            lazy_fn = getattr(c, "lazy_arrays", None)
+            if callable(lazy_fn):
+                cache_states.append(lazy_fn())
+                continue
             try:
                 cache_states.append(c.state)
             except (AttributeError, TypeError):

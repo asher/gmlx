@@ -489,6 +489,67 @@ def test_tokenizer_mismatch_reasons():
     assert "sizes" in cmd.tokenizer_mismatch(a, b, 9, 9, ids, ids)
 
 
+def test_tokenizer_mismatch_ignores_the_pad_choice_and_compares_every_id():
+    a, b = _tiny_tokenizer(False), _tiny_tokenizer(False)
+    ids = np.array([2, 3], dtype=np.int32)
+    b.pad_token = "x"
+    assert set(a.all_special_ids) != set(b.all_special_ids)
+    assert cmd.tokenizer_mismatch(a, b, 9, 9, ids, ids) is None
+    c = _tiny_tokenizer(False)
+    c.backend_tokenizer.model = type(c.backend_tokenizer.model)(
+        {"<s>": 0, "<|x|>": 1, "a": 2, "b": 3, "<": 4, "|": 5, "y": 6, ">": 7,
+         "[UNK]": 8}, unk_token="[UNK]")
+    assert "differ at id 6" in cmd.tokenizer_mismatch(a, c, 9, 9, ids, ids)
+
+
+@pytest.mark.parametrize("with_ref", [True, False])
+def test_multiple_texts_score_in_one_load(rig, capsys, monkeypatch, with_ref):
+    second = rig["tmp"] / "code.txt"
+    second.write_text("y" * 80 + "\n")
+    tokens_a = rig["tokens"].copy()
+    tokens_b = ((np.arange(80, dtype=np.int32) * 11) + 1) % V
+    monkeypatch.setattr(cmd, "tokenize", lambda tok, t: (
+        (tokens_a.copy(), 3) if t.startswith("x") else (tokens_b.copy(), 3)))
+    (a,) = _adapters(rig["tmp"], "a.gguf")
+    base_argv = list(rig["argv"]) if with_ref else _no_reference(rig)
+    rc, out, err = _run([*base_argv, "--text", str(second),
+                         "--adapter", f"{a}:0.5", "--json"], capsys)
+    assert rc == 0, err
+    progress, results = _results(out)
+    first_path = str(rig["tmp"] / "text.txt")
+    second_path = str(second)
+    assert all("text" in p for p in progress)
+    if with_ref:
+        assert rig["events"] == [("load", "ref.gguf"), ("unload",),
+                                 ("load", "model.gguf"),
+                                 ("slots", ["a.gguf"]), ("unload",)]
+        assert [(r["text"], r["adapter"]) for r in results] == [
+            (first_path, None), (first_path, a),
+            (second_path, None), (second_path, a)]
+        expected_shifts = [(tokens_a, 0.0, 0.5), (tokens_a, 0.0, 0.65),
+                           (tokens_b, 0.0, 0.5), (tokens_b, 0.0, 0.65)]
+    else:
+        assert rig["events"] == [("load", "model.gguf"),
+                                 ("slots", ["a.gguf"]), ("unload",)]
+        assert [(r["text"], r["adapter"]) for r in results] == [
+            (first_path, a), (second_path, a)]
+        expected_shifts = [(tokens_a, 0.5, 0.65), (tokens_b, 0.5, 0.65)]
+    for r, (toks, ref_s, mod_s) in zip(results, expected_shifts):
+        want = _expected(toks, len(toks) // N_CTX, 3, ref_s, mod_s)
+        assert r["mean_kld"] == pytest.approx(want.mean_kld()[0], rel=1e-12)
+        assert r["same_top_p"] == pytest.approx(want.same_top()[0])
+    assert not list(rig["tmp"].glob("gmlx-kld-*"))
+    table = cmd.format_table(results)
+    assert first_path in table and second_path in table
+
+
+def test_duplicate_text_refuses_before_any_load(rig, capsys):
+    first = str(rig["tmp"] / "text.txt")
+    rc, _, err = _run([*rig["argv"], "--text", first], capsys)
+    assert rc == 2 and "given twice" in err
+    assert rig["events"] == []
+
+
 def _kq_head(d: int, codec: str, fold: bool):
     import mlx.core as mx
     import mlx_kquant as kq

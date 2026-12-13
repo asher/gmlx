@@ -416,15 +416,24 @@ class DaemonPool:
             if item is None:
                 return
             fut, fn, args = item
+            # Drop the callable and args before waking the waiter: a thread
+            # preempted after set_result or blocked in get() would otherwise
+            # pin the feeder and its modules past unload.
+            del item
             if fut.set_running_or_notify_cancel():
                 try:
-                    fut.set_result(fn(*args))
+                    res = fn(*args)
                 except BaseException as exc:
+                    del fn, args
                     fut.set_exception(exc)
-            # A worker blocked in get() is a live frame: locals kept
-            # from the last item (the feeder's bound method, the
-            # future) would pin the feeder and its modules past unload.
-            del item, fut, fn, args
+                    del exc
+                else:
+                    del fn, args
+                    fut.set_result(res)
+                    del res
+            else:
+                del fn, args
+            del fut
 
     def submit(self, fn, *args) -> Future:
         fut: Future = Future()

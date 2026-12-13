@@ -61,9 +61,10 @@ def build_parser(prog: str = "gmlx kld") -> argparse.ArgumentParser:
                     help="The GGUF to score MODEL against, such as the BF16 "
                     "file of the same model. Without it, MODEL is the "
                     "reference and only the --adapter points are scored.")
-    ap.add_argument("--text", metavar="FILE", required=True,
-                    help="The UTF-8 text to score. It must hold at least "
-                    "2 x --ctx tokens.")
+    ap.add_argument("--text", action="append", metavar="FILE", required=True,
+                    help="A UTF-8 text to score. Each text must hold at least "
+                    "2 x --ctx tokens. Repeat to score several texts in one "
+                    "model load.")
     ap.add_argument("--ctx", type=int, default=512, metavar="N",
                     help="Tokens per chunk (default: 512). Each chunk scores "
                     "its positions from N/2 to N-2.")
@@ -209,21 +210,31 @@ def tokenize(tokenizer, text: str) -> tuple[np.ndarray, int | None]:
     return np.asarray(ids, dtype=np.int32), bos
 
 
-def tokenizer_mismatch(ref_tok, tok, ref_width: int, width: int,
-                       ref_ids: np.ndarray, ids: np.ndarray) -> str | None:
-    """Why two tokenizers cannot be compared on this text, or None."""
-    from gmlx.distill.tokens import specials_digest
-    from gmlx.load.tokenizer import hf_inner, vocab_map_hash
+def _vocab_mismatch(ref_tok, tok, ref_width: int, width: int) -> str | None:
+    """Why two tokenizers cannot be compared, independent of text, or None."""
+    from gmlx.load.tokenizer import hf_inner
 
     if ref_width != width:
         return f"the output widths differ ({ref_width} vs {width})"
-    if len(hf_inner(ref_tok)) != len(hf_inner(tok)):
-        return (f"the vocabulary sizes differ ({len(hf_inner(ref_tok))} vs "
-                f"{len(hf_inner(tok))})")
-    if vocab_map_hash(ref_tok) != vocab_map_hash(tok):
-        return "the vocabularies differ"
-    if specials_digest(ref_tok) != specials_digest(tok):
-        return "the special tokens differ"
+    ref_inner, inner = hf_inner(ref_tok), hf_inner(tok)
+    if len(ref_inner) != len(inner):
+        return (f"the vocabulary sizes differ ({len(ref_inner)} vs "
+                f"{len(inner)})")
+    # Every id, specials included: files may name different pad tokens.
+    every = list(range(len(inner)))
+    ref_map = ref_inner.convert_ids_to_tokens(every)
+    for tid, (a, b) in enumerate(zip(ref_map, inner.convert_ids_to_tokens(every))):
+        if a != b:
+            return f"the vocabularies differ at id {tid} ({a!r} vs {b!r})"
+    return None
+
+
+def tokenizer_mismatch(ref_tok, tok, ref_width: int, width: int,
+                       ref_ids: np.ndarray, ids: np.ndarray) -> str | None:
+    """Why two tokenizers cannot be compared on this text, or None."""
+    why = _vocab_mismatch(ref_tok, tok, ref_width, width)
+    if why is not None:
+        return why
     if ref_ids.shape != ids.shape or not np.array_equal(ref_ids, ids):
         return "the text tokenizes differently"
     return None
@@ -347,61 +358,83 @@ class Scorer:
 
 
 @dataclass
-class Plan:
-    """What both passes share: the ids, the chunking, the widths, the
-    adapter slots and the scored points."""
+class TextPlan:
+    """One text to score: its path, token ids, BOS and chunk count."""
 
+    path: str
     tokens: np.ndarray
     bos: int | None
-    n_ctx: int
     n_chunk: int
-    width: int
-    slots: list = field(default_factory=list)
-    points: list = field(default_factory=list)
 
     def groups(self, rows: int):
         for c0 in range(0, self.n_chunk, rows):
             yield list(range(c0, min(c0 + rows, self.n_chunk)))
 
-    def ids(self, chunks: list[int]) -> np.ndarray:
-        return np.stack([K.chunk_ids(self.tokens, c, self.n_ctx, self.bos)
+    def ids(self, chunks: list[int], n_ctx: int) -> np.ndarray:
+        return np.stack([K.chunk_ids(self.tokens, c, n_ctx, self.bos)
                          for c in chunks])
+
+
+@dataclass
+class Plan:
+    """What both passes share: the texts, the chunk width, the output width,
+    the adapter slots and the scored points."""
+
+    texts: list[TextPlan]
+    n_ctx: int
+    width: int
+    slots: list = field(default_factory=list)
+    points: list = field(default_factory=list)
+
+    @property
+    def tokens(self) -> np.ndarray:
+        return self.texts[0].tokens
+
+    @property
+    def bos(self) -> int | None:
+        return self.texts[0].bos
+
+    @property
+    def n_chunk(self) -> int:
+        return self.texts[0].n_chunk
 
 
 Progress = Callable[[str, int, int], None]
 
 
-def _slices(scorer: Scorer, plan: Plan, stage: str, progress: Progress):
+def _slices(scorer: Scorer, text: TextPlan, plan: Plan, stage: str,
+            progress: Progress):
     """Every scored position's logits in file order, in slices, with a
     progress call as each chunk completes."""
-    rows = rows_per_forward(scorer.n_scored, plan.width, plan.n_chunk)
+    rows = rows_per_forward(scorer.n_scored, plan.width, text.n_chunk)
     done = reported = 0
-    for chunks in plan.groups(rows):
-        for z in scorer.slices(plan.ids(chunks)):
+    for chunks in text.groups(rows):
+        for z in scorer.slices(text.ids(chunks, plan.n_ctx)):
             yield z
             done += len(z)
-            while reported < min(done // scorer.n_scored, plan.n_chunk):
+            while reported < min(done // scorer.n_scored, text.n_chunk):
                 reported += 1
-                progress(stage, reported, plan.n_chunk)
+                progress(stage, reported, text.n_chunk)
 
 
-def score_reference(scorer: Scorer, plan: Plan, f, progress: Progress) -> None:
-    """Write the reference file: the header, then each position's
-    record."""
-    K.write_reference_header(f, plan.n_ctx, plan.width, plan.n_chunk,
-                             plan.tokens)
-    for z in _slices(scorer, plan, "reference", progress):
+def score_reference(scorer: Scorer, text: TextPlan, plan: Plan, f,
+                    progress: Progress) -> None:
+    """Write the reference file for one text: the header, then each
+    position's record."""
+    K.write_reference_header(f, plan.n_ctx, plan.width, text.n_chunk,
+                             text.tokens)
+    for z in _slices(scorer, text, plan, "reference", progress):
         f.write(K.quantize_logprobs(z).tobytes())
 
 
-def score_points(scorer: Scorer, plan: Plan, f,
+def score_points(scorer: Scorer, text: TextPlan, plan: Plan, f,
                  progress: Progress) -> list[K.KldSums]:
-    """KL sums of each point against the reference file ``f``, in the
-    order of ``plan.points``. Chunk-major: the rows of one forward are
-    (chunk, point) pairs, chunk by chunk, as many as the budget holds."""
+    """KL sums of each point on one text against the reference file ``f``,
+    in the order of ``plan.points``. Chunk-major: the rows of one forward
+    are (chunk, point) pairs, chunk by chunk, as many as the budget holds."""
     n_ctx, width, n_chunk, tokens = K.read_reference_header(f)
-    if (n_ctx, width, n_chunk) != (plan.n_ctx, plan.width, plan.n_chunk) \
-            or not np.array_equal(tokens, plan.tokens[:n_ctx * n_chunk]):
+    if (n_ctx, width, n_chunk) != (plan.n_ctx, plan.width, text.n_chunk) \
+            or not np.array_equal(tokens, text.tokens[:n_ctx * n_chunk]):
         raise ValueError("the reference file does not match this run")
     points = plan.points
     n = scorer.n_scored
@@ -415,7 +448,7 @@ def score_points(scorer: Scorer, plan: Plan, f,
         for c, _j in group:
             if c not in records:
                 records[c] = K.read_reference_records(f, n, width)
-        ids = np.stack([K.chunk_ids(plan.tokens, c, n_ctx, plan.bos)
+        ids = np.stack([K.chunk_ids(text.tokens, c, n_ctx, text.bos)
                         for c, _j in group])
         pos = 0
         for z in scorer.slices(ids, [points[j].uid for _c, j in group]):
@@ -584,10 +617,21 @@ def prepare(args) -> tuple[Source, Source, Plan]:
             raise Refusal(f"--reference: no such file or config model: "
                           f"{args.reference}")
     model_path, ref_path = model.path, ref.path
-    try:
-        text = K.read_text(os.path.expanduser(args.text))
-    except (OSError, ValueError) as e:
-        raise Refusal(f"--text: {e}") from None
+    raw_texts = [args.text] if isinstance(args.text, str) else list(args.text)
+    text_paths: list[str] = []
+    seen_texts: set[str] = set()
+    for raw in raw_texts:
+        tp = os.path.abspath(os.path.expanduser(raw))
+        if tp in seen_texts:
+            raise Refusal(f"--text: {raw} is given twice")
+        seen_texts.add(tp)
+        text_paths.append(tp)
+    loaded_texts: list[tuple[str, str]] = []
+    for tp in text_paths:
+        try:
+            loaded_texts.append((tp, K.read_text(tp)))
+        except (OSError, ValueError) as e:
+            raise Refusal(f"--text: {e}") from None
     ref_tok = tokenizer_from_gguf(ref_path)
     tok = tokenizer_from_gguf(model_path)
     for label, t in (("--reference", ref_tok), ("MODEL", tok)):
@@ -596,24 +640,43 @@ def prepare(args) -> tuple[Source, Source, Plan]:
             raise Refusal(f"{label}: the vocabulary adds EOS to each text "
                           "(tokenizer.ggml.add_eos_token), which "
                           "llama-perplexity does not score")
-    ref_ids, bos = tokenize(ref_tok, text)
-    ids, _ = tokenize(tok, text)
     width = logits_width_from_gguf(ref_path)
-    why = tokenizer_mismatch(ref_tok, tok, width,
-                             logits_width_from_gguf(model_path), ref_ids, ids)
-    if why:
-        raise Refusal(f"the reference and MODEL tokenizers do not match: "
-                      f"{why}")
-    try:
-        n_chunk = K.chunk_count(len(ref_ids), args.ctx, args.chunks)
-    except ValueError as e:
-        raise Refusal(str(e)) from None
+    model_width = logits_width_from_gguf(model_path)
+    text_plans: list[TextPlan] = []
+    multi_text = len(loaded_texts) > 1
+    for idx, (tp, content) in enumerate(loaded_texts):
+        ref_ids, bos = tokenize(ref_tok, content)
+        ids, model_bos = tokenize(tok, content)
+        if idx == 0:
+            why = tokenizer_mismatch(ref_tok, tok, width, model_width,
+                                     ref_ids, ids)
+            if why is None and bos != model_bos:
+                why = f"the BOS tokens differ ({bos!r} vs {model_bos!r})"
+        elif ref_ids.shape != ids.shape or not np.array_equal(ref_ids, ids):
+            why = "the text tokenizes differently"
+        elif bos != model_bos:
+            why = f"the BOS tokens differ ({bos!r} vs {model_bos!r})"
+        else:
+            why = None
+        if why:
+            prefix = f"{os.path.basename(tp)}: " if multi_text else ""
+            raise Refusal(f"{prefix}the reference and MODEL tokenizers do not match: "
+                          f"{why}")
+        try:
+            n_chunk = K.chunk_count(len(ref_ids), args.ctx, args.chunks)
+        except ValueError as e:
+            prefix = f"{os.path.basename(tp)}: " if multi_text else ""
+            raise Refusal(f"{prefix}{e}") from None
+        text_plans.append(TextPlan(path=tp, tokens=ref_ids, bos=bos,
+                                   n_chunk=n_chunk))
     slots, points = adapter_points(args.adapter, model_path,
                                    with_bare=bool(args.reference))
-    plan = Plan(tokens=ref_ids, bos=bos, n_ctx=args.ctx, n_chunk=n_chunk,
-                width=width, slots=slots, points=points)
-    why = check_disk(tempfile.gettempdir(),
-                     K.reference_bytes(args.ctx, width, n_chunk))
+    plan = Plan(texts=text_plans, n_ctx=args.ctx, width=width, slots=slots,
+                points=points)
+    need_list = [K.reference_bytes(args.ctx, width, tp.n_chunk)
+                 for tp in text_plans]
+    need = sum(need_list) if args.reference else max(need_list)
+    why = check_disk(tempfile.gettempdir(), need)
     if why:
         raise Refusal(why)
     return model, ref, plan
@@ -621,52 +684,72 @@ def prepare(args) -> tuple[Source, Source, Plan]:
 
 def run(args, emit: Callable[[dict], None],
         log: Callable[[str], None]) -> list[dict]:
-    """Both passes. Returns one result record per point; raises Refusal
-    when the command refuses the run."""
+    """Both passes over every text. Returns one result record per (text,
+    point); raises Refusal when the command refuses the run."""
     from gmlx import lora_rows
 
     model_src, ref_src, plan = prepare(args)
     model_path, ref_path = model_src.path, ref_src.path
     separate = bool(args.reference)
-    n_chunk = plan.n_chunk
     tmpdir = tempfile.gettempdir()
+    multi = len(plan.texts) > 1
 
-    def progress(stage: str, chunk: int, total: int) -> None:
-        emit({"event": "progress", "stage": stage, "chunk": chunk,
-              "chunks": total})
+    def progress_for(tp: TextPlan) -> Progress:
+        def _progress(stage: str, chunk: int, total: int) -> None:
+            rec: dict[str, Any] = {"event": "progress", "stage": stage,
+                                   "chunk": chunk, "chunks": total}
+            if multi:
+                rec["text"] = tp.path
+            emit(rec)
+        return _progress
 
-    fd, ref_file = tempfile.mkstemp(prefix="gmlx-kld-", suffix=".logp",
-                                    dir=tmpdir)
-    os.close(fd)
+    ref_files: list[str] = []
+    n_files = len(plan.texts) if separate else 1
     try:
+        for _ in range(n_files):
+            fd, path = tempfile.mkstemp(prefix="gmlx-kld-", suffix=".logp",
+                                        dir=tmpdir)
+            os.close(fd)
+            ref_files.append(path)
         with lora_rows.bind(point_registry(plan.points)):
-            sums = _passes(args, plan, model_src, ref_src, separate, ref_file,
-                           progress, log)
+            all_sums = _passes(args, plan, model_src, ref_src, separate,
+                               ref_files, progress_for, log)
     finally:
-        with contextlib.suppress(OSError):
-            os.unlink(ref_file)
+        for path in ref_files:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
     out = []
-    for point, s in zip(plan.points, sums):
-        mean, mean_unc = s.mean_kld()
-        top, top_unc = s.same_top()
-        out.append({"event": "result", "model": model_path,
-                    "reference": ref_path, "adapter": point.adapter,
-                    "strength": point.strength, "mean_kld": mean,
-                    "mean_kld_unc": mean_unc, "same_top_p": top,
-                    "same_top_p_unc": top_unc, "positions": s.count,
-                    "chunks": n_chunk, "ctx": args.ctx})
+    for tp, sums in zip(plan.texts, all_sums):
+        for point, s in zip(plan.points, sums):
+            mean, mean_unc = s.mean_kld()
+            top, top_unc = s.same_top()
+            out.append({"event": "result", "model": model_path,
+                        "reference": ref_path, "text": tp.path,
+                        "adapter": point.adapter, "strength": point.strength,
+                        "mean_kld": mean, "mean_kld_unc": mean_unc,
+                        "same_top_p": top, "same_top_p_unc": top_unc,
+                        "positions": s.count, "chunks": tp.n_chunk,
+                        "ctx": args.ctx})
     return out
 
 
 def _passes(args, plan: Plan, model_src: Source, ref_src: Source,
-            separate: bool, ref_file: str, progress: Progress,
-            log: Callable[[str], None]) -> list[K.KldSums]:
-    """The reference pass into ``ref_file``, then the points. A separate
-    reference unloads before MODEL loads; otherwise MODEL bare scores the
-    reference in the load that scores the points."""
+            separate: bool, ref_files: list[str],
+            progress_for: Callable[[TextPlan], Progress],
+            log: Callable[[str], None]) -> list[list[K.KldSums]]:
+    """The reference pass into ``ref_files``, then the points, across every
+    text in ``plan.texts``. A separate reference unloads before MODEL loads;
+    otherwise MODEL bare scores each text's reference and points in one load
+    reusing one temporary file."""
     model_path, ref_path = model_src.path, ref_src.path
-    log(f"[kld] reference {os.path.basename(ref_path)}: {plan.n_chunk} "
-        f"chunks of {args.ctx} tokens")
+    if len(plan.texts) == 1:
+        log(f"[kld] reference {os.path.basename(ref_path)}: "
+            f"{plan.texts[0].n_chunk} chunks of {args.ctx} tokens")
+    else:
+        total_chunks = sum(tp.n_chunk for tp in plan.texts)
+        log(f"[kld] reference {os.path.basename(ref_path)}: "
+            f"{len(plan.texts)} texts, {total_chunks} chunks of {args.ctx} "
+            "tokens")
     model = scorer = None
     try:
         if separate:
@@ -674,8 +757,11 @@ def _passes(args, plan: Plan, model_src: Source, ref_src: Source,
             try:
                 scorer = Scorer(model, args.ctx)
                 _check_head(scorer, plan, "--reference")
-                with _resident_wire(model, ns), open(ref_file, "wb") as f:
-                    score_reference(scorer, plan, f, progress)
+                with _resident_wire(model, ns):
+                    for tp, ref_file in zip(plan.texts, ref_files):
+                        with open(ref_file, "wb") as f:
+                            score_reference(scorer, tp, plan, f,
+                                            progress_for(tp))
             finally:
                 scorer = None
                 _release(model, ref_path)
@@ -685,12 +771,17 @@ def _passes(args, plan: Plan, model_src: Source, ref_src: Source,
         model, ns = _load(model_src, args, plan.slots)
         scorer = Scorer(model, args.ctx)
         _check_head(scorer, plan, "MODEL")
+        out: list[list[K.KldSums]] = []
         with _resident_wire(model, ns):
-            if not separate:
-                with open(ref_file, "wb") as f:
-                    score_reference(scorer, plan, f, progress)
-            with open(ref_file, "rb") as f:
-                return score_points(scorer, plan, f, progress)
+            for i, tp in enumerate(plan.texts):
+                ref_file = ref_files[i] if separate else ref_files[0]
+                prog = progress_for(tp)
+                if not separate:
+                    with open(ref_file, "wb") as f:
+                        score_reference(scorer, tp, plan, f, prog)
+                with open(ref_file, "rb") as f:
+                    out.append(score_points(scorer, tp, plan, f, prog))
+        return out
     finally:
         scorer = None
         if model is not None:
@@ -707,20 +798,36 @@ def _label(result: dict) -> str:
 
 def format_table(results: list[dict]) -> str:
     first = results[0]
+    groups: list[tuple[str | None, list[dict]]] = []
+    for r in results:
+        t = r.get("text")
+        if not groups or groups[-1][0] != t:
+            groups.append((t, [r]))
+        else:
+            groups[-1][1].append(r)
     w = max(8, *(len(_label(r)) + 2 for r in results))
     lines = [
         f"model:      {first['model']}",
         f"reference:  {first['reference']}",
-        f"scored:     {first['positions']} positions in {first['chunks']} "
-        f"chunks of {first['ctx']} tokens",
-        "",
-        f"{'point':<{w}}{'Mean KLD':<23}Same top p",
     ]
-    for r in results:
-        lines.append(
-            f"{_label(r):<{w}}{r['mean_kld']:.6f} +/- {r['mean_kld_unc']:.6f}"
-            f"  {100 * r['same_top_p']:.3f} +/- "
-            f"{100 * r['same_top_p_unc']:.3f} %")
+    multi = len(groups) > 1
+    for idx, (text_path, rows) in enumerate(groups):
+        head = rows[0]
+        if multi:
+            if idx:
+                lines.append("")
+            lines.append(f"text:       {text_path}")
+        lines += [
+            f"scored:     {head['positions']} positions in {head['chunks']} "
+            f"chunks of {head['ctx']} tokens",
+            "",
+            f"{'point':<{w}}{'Mean KLD':<23}Same top p",
+        ]
+        for r in rows:
+            lines.append(
+                f"{_label(r):<{w}}{r['mean_kld']:.6f} +/- {r['mean_kld_unc']:.6f}"
+                f"  {100 * r['same_top_p']:.3f} +/- "
+                f"{100 * r['same_top_p_unc']:.3f} %")
     return "\n".join(lines)
 
 
@@ -744,7 +851,9 @@ def cmd_kld(argv: list[str], prog: str = "gmlx kld") -> int:
             out.write(json.dumps(rec) + "\n")
             out.flush()
         elif rec["event"] == "progress":
-            print(f"[kld] {rec['stage']}: chunk {rec['chunk']}/"
+            label = (f" ({os.path.basename(rec['text'])})"
+                     if "text" in rec else "")
+            print(f"[kld] {rec['stage']}{label}: chunk {rec['chunk']}/"
                   f"{rec['chunks']}", file=sys.stderr, flush=True)
 
     def log(msg: str) -> None:

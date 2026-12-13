@@ -18,10 +18,15 @@ import argparse
 import contextlib
 import importlib
 import json
+import mmap
 import os
 import re
+import shutil
+import struct
 import sys
 import types
+
+import numpy as np
 
 from .adapter_flag import add_adapter_flag, adapter_paths, duplicate_adapter
 
@@ -58,6 +63,19 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     ap.add_argument("--rows", action="append", default=[], metavar="SET",
                     help="Also write the per-prompt rows of this set, as "
                          "<set>.rows. Repeatable, or a comma list.")
+    ap.add_argument("--sites", action="append", default=[],
+                    metavar="KIND[,KIND...]",
+                    help="Also record input and output pairs of named linear "
+                         "and routed-expert down_proj modules by GGUF tensor "
+                         "suffix, such as ffn_down,ffn_down_exps,attn_output,"
+                         "ssm_out. Repeat or give a comma list.")
+    ap.add_argument("--layers", default=None, metavar="SPEC",
+                    help="With --sites, restrict block indices to these "
+                         "layers or inclusive ranges, such as 20-60 or "
+                         "0,4-8 (default: every trunk layer).")
+    ap.add_argument("--f32", action="store_true",
+                    help="With --sites, store site inputs and outputs in "
+                         "float32 instead of float16.")
     ap.add_argument("--limit", type=int, default=None, metavar="N",
                     help="Use only the first N prompts of each set.")
     ap.add_argument("--system", default=None, metavar="TEXT",
@@ -174,6 +192,320 @@ def think_label(think) -> str:
     if isinstance(think, bool):
         return "on" if think else "off"
     return think if isinstance(think, str) else json.dumps(think)
+
+
+def parse_layers(spec: str | None) -> set[int] | None:
+    """Inclusive layer indices from ``20-60`` or ``0,4-8``, or None."""
+    if spec is None:
+        return None
+    out: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, sep, hi_s = part.partition("-")
+            if not sep or "-" in hi_s or not lo_s.isdigit() or not hi_s.isdigit():
+                raise ValueError(f"--layers: bad range {part!r}; use N or A-B")
+            lo, hi = int(lo_s), int(hi_s)
+            if lo > hi:
+                raise ValueError(f"--layers: range {part!r} has start > end")
+            out.update(range(lo, hi + 1))
+        else:
+            if not part.isdigit():
+                raise ValueError(f"--layers: bad layer index {part!r}")
+            out.add(int(part))
+    if not out:
+        raise ValueError("--layers: empty layer specification")
+    return out
+
+
+def _site_text_root(model):
+    """Unwrap ``TextOnlyModel`` / ``LanguageModel`` and multimodal
+    ``language_model`` containers to the module whose paths match
+    ``parse_gguf_name``."""
+    from gmlx.models.vlm_text_only import LanguageModel
+
+    cur = model
+    lm = getattr(cur, "language_model", None)
+    if isinstance(lm, LanguageModel):
+        cur = lm._model
+    inner = getattr(cur, "language_model", None)
+    if inner is not None:
+        cur = inner
+    return cur
+
+
+def _split_block_tensor(stem: str) -> tuple[int | None, str]:
+    """``(layer_idx, kind)`` for ``blk.N.kind``, or ``(None, stem)``."""
+    if stem.startswith("blk."):
+        parts = stem.split(".", 2)
+        if len(parts) == 3 and parts[1].isdigit():
+            return int(parts[1]), parts[2]
+    return None, stem
+
+
+def plan_sites(gguf_path: str, arch: str, kinds: list[str],
+               layers: set[int] | None = None,
+               n_layer: int | None = None) -> list[tuple[str, str, str]]:
+    """Validate requested ``--sites`` against GGUF headers before loading the
+    model. Returns sorted ``[(stem, tensor_name, mod_path), ...]``."""
+    from gmlx.load.adapter import _FACTOR_PASSTHROUGH, base_tensor_names
+    from gmlx.load.gguf_layout import shared_input_parts
+    from gmlx.load.remap import RemapDecision, parse_gguf_name
+
+    if arch == "sensenova_loop":
+        raise ValueError(
+            "--sites: looped architectures (sensenova_loop) run physical "
+            "layers multiple times and are not supported")
+    base_names = base_tensor_names(gguf_path)
+    if any(loaded != file_name for file_name, parts in base_names.items()
+           for loaded, _ in parts if shared_input_parts(file_name) is None):
+        raise ValueError(
+            "--sites: looped or rewritten layer layouts are not supported")
+
+    kind_set = set(kinds)
+    found_anywhere: set[str] = set()
+    matched: list[tuple[int, str, str, str]] = []
+    for name in base_names:
+        if not name.endswith(".weight"):
+            continue
+        stem = name[: -len(".weight")]
+        layer_idx, kind = _split_block_tensor(stem)
+        if layer_idx is not None and n_layer is not None and layer_idx >= n_layer:
+            continue
+        if kind not in kind_set:
+            continue
+        if layer_idx is None:
+            raise ValueError(
+                f"--sites: {stem} is not a block tensor; only blk.<N>.<kind> "
+                "sites are supported")
+        found_anywhere.add(kind)
+        if layers is not None and layer_idx not in layers:
+            continue
+        matched.append((layer_idx, kind, name, stem))
+
+    missing = [k for k in kinds if k not in found_anywhere]
+    if missing:
+        raise ValueError(
+            f"--sites: no tensor of kind {', '.join(repr(k) for k in missing)} "
+            f"in {os.path.basename(gguf_path)}")
+    if not matched:
+        raise ValueError("--sites: no tensors matched in the selected --layers")
+    matched.sort(key=lambda item: (item[0], item[1], item[3]))
+
+    planned: list[tuple[str, str, str]] = []
+    for _layer_idx, _kind, name, stem in matched:
+        if shared_input_parts(name) is not None:
+            raise ValueError(
+                f"--sites: {name} is a merged tensor, which --sites does not "
+                "support")
+        dec = parse_gguf_name(arch, name)
+        if dec.kind != RemapDecision.KIND_MAP or not (dec.hf_name or "").endswith(".weight"):
+            raise ValueError(
+                f"--sites: {name} does not map to a module "
+                f"(arch {arch!r}, {dec.kind}: {dec.reason})")
+        if dec.transform not in _FACTOR_PASSTHROUGH:
+            raise ValueError(
+                f"--sites: {name} uses transform {dec.transform!r}; only "
+                "passthrough sites are supported")
+        planned.append((stem, name, dec.hf_name[: -len(".weight")]))
+    return planned
+
+
+def resolve_sites(model, gguf_path: str, arch: str, kinds: list[str],
+                  layers: set[int] | None = None,
+                  n_layer: int | None = None,
+                  planned: list[tuple[str, str, str]] | None = None) -> dict[str, object]:
+    """``{gguf_site_stem: module | ExpertSite}`` for linear and routed-expert
+    ``down_proj`` sites matching ``kinds`` and ``layers``. Refuses missing
+    kinds, non-block tensors, merged tensors, non-passthrough transforms,
+    Hadamard-folded weights, and non-``down_proj`` routed expert stacks."""
+    import mlx.nn as nn
+    from mlx_kquant.nn import KQuantLinear, KQuantSwitchLinear
+
+    from gmlx.load.modules import NativeFPSwitchLinear, switch_layer_types
+    from gmlx.tune.capture import ExpertSite
+
+    if planned is None:
+        planned = plan_sites(gguf_path, arch, kinds, layers=layers, n_layer=n_layer)
+
+    root = _site_text_root(model)
+    by_path = dict(root.named_modules())
+    switch_types, glu_types = switch_layer_types()
+    routed_types = tuple(switch_types) + (KQuantSwitchLinear, NativeFPSwitchLinear)
+    linear_types = (nn.Linear, nn.QuantizedLinear, KQuantLinear)
+
+    sites: dict[str, object] = {}
+    for stem, name, mod_path in planned:
+        resolved_path = mod_path
+        mod = by_path.get(resolved_path)
+        if mod is None and resolved_path.startswith("language_model."):
+            resolved_path = resolved_path[len("language_model."):]
+            mod = by_path.get(resolved_path)
+        if mod is None:
+            raise ValueError(
+                f"--sites: {name} maps to {mod_path!r}, which was not found "
+                "in the loaded model")
+        inner = getattr(mod, "base", mod)
+        if getattr(mod, "_hadamard", None) is not None or getattr(inner, "_hadamard", None) is not None:
+            raise ValueError(
+                f"--sites: {stem} is Hadamard-folded, which --sites does not "
+                "support")
+        if isinstance(inner, routed_types):
+            cpath, _, proj = resolved_path.rpartition(".")
+            if proj != "down_proj":
+                raise ValueError(
+                    f"--sites: {stem} is a routed expert stack ({resolved_path}); "
+                    "only down_proj routed expert sites are supported")
+            container = by_path.get(cpath)
+            if container is None or not isinstance(container, glu_types):
+                raise ValueError(
+                    f"--sites: {stem} is a routed expert stack whose owner "
+                    f"{type(container).__name__} is not a SwitchGLU")
+            sites[stem] = ExpertSite(container, mod, int(inner.weight.shape[0]))
+            continue
+        if not isinstance(inner, linear_types):
+            raise ValueError(
+                f"--sites: {stem} ({type(inner).__name__}) is not a supported "
+                "linear module")
+        sites[stem] = mod
+    return sites
+
+
+def _check_site_f16(arr: np.ndarray, set_name: str, prompt: int,
+                    site: str, side: str) -> np.ndarray:
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if not np.isfinite(peak) or peak > _F16_MAX:
+        raise RuntimeError(
+            f"set {set_name}, prompt {prompt}, site {site}.{side} holds "
+            f"value {peak:g} past the float16 range; pass --f32")
+    return arr.astype(np.float16)
+
+
+class _MmapSafetensors:
+    """Pre-sized safetensors writer backed by a memory-mapped temporary file,
+    so large site captures stream row by row without holding all arrays in
+    RAM."""
+
+    _NP_DTYPE = {"F32": np.dtype("<f4"), "F16": np.dtype("<f2"), "I32": np.dtype("<i4")}
+
+    def __init__(self, path: str, specs: dict[str, tuple[str, tuple[int, ...]]],
+                 metadata: dict[str, str]):
+        self.path = path
+        self.tmp = os.path.join(
+            os.path.dirname(os.path.abspath(path)),
+            f".{os.path.basename(path)}.{os.getpid()}.safetensors")
+        self._fh = None
+        self._mm = None
+        self._layout: dict[str, tuple[int, np.dtype, tuple[int, ...]]] = {}
+
+        header: dict[str, object] = {}
+        if metadata:
+            header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+        offset = 0
+        for name in sorted(specs):
+            dtype_tag, shape = specs[name]
+            dt = self._NP_DTYPE[dtype_tag]
+            nbytes = int(np.prod(shape, dtype=np.int64)) * dt.itemsize
+            header[name] = {
+                "dtype": dtype_tag,
+                "shape": [int(d) for d in shape],
+                "data_offsets": [offset, offset + nbytes],
+            }
+            self._layout[name] = (offset, dt, tuple(int(d) for d in shape))
+            offset += nbytes
+
+        raw_header = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        pad = (-len(raw_header)) % 8
+        header_bytes = raw_header + b" " * pad
+        self._data_start = 8 + len(header_bytes)
+        total_size = self._data_start + offset
+
+        parent = os.path.dirname(self.tmp) or "."
+        free = shutil.disk_usage(parent).free
+        need = total_size + (16 << 20)
+        if free < need:
+            raise RuntimeError(
+                f"not enough free space in {parent} for {os.path.basename(path)}: "
+                f"need {need / 1e9:.2f} GB, have {free / 1e9:.2f} GB")
+
+        try:
+            self._fh = open(self.tmp, "w+b")
+            self._fh.write(struct.pack("<Q", len(header_bytes)))
+            self._fh.write(header_bytes)
+            self._fh.truncate(total_size)
+            self._fh.flush()
+            if total_size > 0:
+                self._mm = mmap.mmap(self._fh.fileno(), 0)
+        except BaseException:
+            self.abort()
+            raise
+
+    def write_array(self, name: str, arr: np.ndarray) -> None:
+        off, dt, shape = self._layout[name]
+        buf = np.ascontiguousarray(arr, dtype=dt)
+        if buf.shape != shape:
+            raise ValueError(f"{name}: shape {buf.shape} != expected {shape}")
+        start = self._data_start + off
+        raw = buf.tobytes()
+        assert self._mm is not None
+        self._mm[start:start + len(raw)] = raw
+
+    def write_row(self, name: str, index: int, row: np.ndarray) -> None:
+        off, dt, shape = self._layout[name]
+        if not 0 <= index < shape[0]:
+            raise IndexError(f"{name}: row index {index} out of range 0..{shape[0] - 1}")
+        buf = np.ascontiguousarray(row, dtype=dt)
+        if buf.shape != shape[1:]:
+            raise ValueError(f"{name}[{index}]: shape {buf.shape} != expected {shape[1:]}")
+        row_bytes = buf.nbytes
+        start = self._data_start + off + index * row_bytes
+        assert self._mm is not None
+        self._mm[start:start + row_bytes] = buf.tobytes()
+
+    def write_layer_row(self, name: str, prompt_idx: int,
+                        layers_row: np.ndarray) -> None:
+        """Write ``[n_layer, n_embd]`` into ``<set>.rows`` of shape
+        ``[n_layer, n_prompts, n_embd]`` at column ``prompt_idx``."""
+        off, dt, shape = self._layout[name]
+        n_layer, n_prompts, n_embd = shape
+        if not 0 <= prompt_idx < n_prompts:
+            raise IndexError(
+                f"{name}: prompt index {prompt_idx} out of range 0..{n_prompts - 1}")
+        buf = np.ascontiguousarray(layers_row, dtype=dt)
+        if buf.shape != (n_layer, n_embd):
+            raise ValueError(
+                f"{name}[:, {prompt_idx}]: shape {buf.shape} != {(n_layer, n_embd)}")
+        row_bytes = n_embd * dt.itemsize
+        stride = n_prompts * row_bytes
+        assert self._mm is not None
+        for layer_i in range(n_layer):
+            start = self._data_start + off + layer_i * stride + prompt_idx * row_bytes
+            self._mm[start:start + row_bytes] = buf[layer_i].tobytes()
+
+    def commit(self) -> None:
+        if self._mm is not None:
+            self._mm.flush()
+            self._mm.close()
+            self._mm = None
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+        os.replace(self.tmp, self.path)
+
+    def abort(self) -> None:
+        if self._mm is not None:
+            with contextlib.suppress(Exception):
+                self._mm.close()
+            self._mm = None
+        if self._fh is not None:
+            with contextlib.suppress(Exception):
+                self._fh.close()
+            self._fh = None
+        if os.path.exists(self.tmp):
+            with contextlib.suppress(OSError):
+                os.unlink(self.tmp)
 
 
 def f16_rows(out, name: str, prompt: int):
@@ -364,6 +696,110 @@ def run_capture(model, processor, config, sets, *, positions: int,
     return arrays, sizes, n_embd, len(layers)
 
 
+def run_site_capture(model, processor, config, sets, *, positions: int,
+                     rows: set, system: str | None, think, n_layer: int | None,
+                     emit: _Emitter, site_mods: dict[str, object],
+                     out_path: str, metadata: dict[str, str],
+                     f32: bool = False, effort=None,
+                     template_extra: dict | None = None,
+                     strengths: tuple = ()):
+    """Stream residual means, optional rows, and per-site input/output pairs
+    into a memory-mapped safetensors file at ``out_path``. Returns
+    ``(sizes, n_embd, n_layer)``."""
+    import mlx.core as mx
+
+    from gmlx import lora_rows
+    from gmlx.gen.prefill_decay import _STOCK_BASE
+    from gmlx.serve import cb_phase
+    from gmlx.tune.capture import (block_outputs, capture_layers,
+                                   layer_capture, site_capture)
+
+    layers = capture_layers(model, n_layer)
+    if not layers:
+        raise RuntimeError("found no decoder layers to capture in this model")
+    if n_layer is not None and len(layers) != n_layer:
+        print(f"[capture] note: the model captures {len(layers)} layers, and the "
+              f"GGUF has {n_layer} without its nextn blocks; layer indices may not "
+              "match llama.cpp's", file=sys.stderr)
+    kwargs = template_kwargs(processor, think, effort, template_extra)
+    sizes = {name: len(prompts) for name, prompts in sets}
+    site_dtype = "F32" if f32 else "F16"
+    wired = contextlib.nullcontext()
+    if mx.default_device() == mx.gpu and mx.metal.is_available():
+        wired = importlib.import_module("gmlx._vendor.mlx_lm.generate").wired_limit(model)
+    before = cb_phase.snapshot()
+    cb_phase.flip("prefill", model)
+    writer: _MmapSafetensors | None = None
+    committed = False
+    n_embd = 0
+    try:
+        with wired, layer_capture(layers, positions) as rec, \
+                site_capture(site_mods, positions, model=model) as srec, \
+                adapter_scope(strengths) as reg:
+            for name, prompts in sets:
+                total = None
+                for i, text in enumerate(prompts):
+                    ids = prompt_ids(model, processor, config, text, system, kwargs)
+                    with lora_rows.published([0] if reg is not None else []):
+                        out = block_outputs(model, ids, rec, step=_STOCK_BASE)
+                    srows = srec.rows
+                    erows = srec.expert_rows
+                    if writer is None:
+                        n_embd = int(out.shape[1])
+                        specs: dict[str, tuple[str, tuple[int, ...]]] = {}
+                        for sname, sprompts in sets:
+                            cnt = len(sprompts)
+                            specs[f"{sname}.mean"] = ("F32", (len(layers), n_embd))
+                            if sname in rows:
+                                specs[f"{sname}.rows"] = ("F16", (len(layers), cnt, n_embd))
+                            for site, (sx, sy) in srows.items():
+                                specs[f"{sname}.{site}.in"] = (site_dtype, (cnt, int(sx.shape[0])))
+                                specs[f"{sname}.{site}.out"] = (site_dtype, (cnt, int(sy.shape[0])))
+                            for site, (hx, hy, eids) in erows.items():
+                                specs[f"{sname}.{site}.in"] = (
+                                    site_dtype, (cnt, int(hx.shape[0]), int(hx.shape[1])))
+                                specs[f"{sname}.{site}.out"] = (
+                                    site_dtype, (cnt, int(hy.shape[0]), int(hy.shape[1])))
+                                specs[f"{sname}.{site}.experts"] = ("I32", (cnt, int(eids.shape[0])))
+                        writer = _MmapSafetensors(out_path, specs, metadata)
+                    total = out if total is None else total + out
+                    if name in rows:
+                        r16 = f16_rows(out, name, i + 1)
+                        mx.eval(r16)
+                        writer.write_layer_row(f"{name}.rows", i, np.array(r16))
+                    for site, (sx, sy) in srows.items():
+                        nx = np.array(sx, dtype=np.float32)
+                        ny = np.array(sy, dtype=np.float32)
+                        if not f32:
+                            nx = _check_site_f16(nx, name, i + 1, site, "in")
+                            ny = _check_site_f16(ny, name, i + 1, site, "out")
+                        writer.write_row(f"{name}.{site}.in", i, nx)
+                        writer.write_row(f"{name}.{site}.out", i, ny)
+                    for site, (hx, hy, eids) in erows.items():
+                        nx = np.array(hx, dtype=np.float32)
+                        ny = np.array(hy, dtype=np.float32)
+                        if not f32:
+                            nx = _check_site_f16(nx, name, i + 1, site, "in")
+                            ny = _check_site_f16(ny, name, i + 1, site, "out")
+                        writer.write_row(f"{name}.{site}.in", i, nx)
+                        writer.write_row(f"{name}.{site}.out", i, ny)
+                        writer.write_row(f"{name}.{site}.experts", i, np.array(eids, dtype=np.int32))
+                    mx.eval(total)
+                    emit.progress(name, i + 1, len(prompts), len(ids))
+                assert writer is not None and total is not None
+                mean_arr = total / len(prompts)
+                mx.eval(mean_arr)
+                writer.write_array(f"{name}.mean", np.array(mean_arr, dtype=np.float32))
+        if writer is not None:
+            writer.commit()
+            committed = True
+    finally:
+        if writer is not None and not committed:
+            writer.abort()
+        cb_phase.restore(before)
+    return sizes, n_embd, len(layers)
+
+
 def adapter_metadata(model, items: list[tuple[str, float]] | None) -> list:
     """``file``, ``strength`` and the ``sha256`` of the bytes loaded, for
     each adapter in slot order."""
@@ -400,6 +836,22 @@ def cmd_capture(argv: list | None = None, prog: str = "gmlx capture") -> int:
     unknown = sorted(rows - set(names))
     if unknown:
         ap.error(f"--rows names no --prompts set: {', '.join(unknown)}")
+    site_kinds: list[str] = []
+    for spec in args.sites:
+        for item in spec.split(","):
+            item = item.strip()
+            if item and item not in site_kinds:
+                site_kinds.append(item)
+    if args.sites and not site_kinds:
+        ap.error("--sites names no tensor kind")
+    if args.layers is not None and not site_kinds:
+        ap.error("--layers requires --sites")
+    if args.f32 and not site_kinds:
+        ap.error("--f32 requires --sites")
+    try:
+        layer_filter = parse_layers(args.layers)
+    except ValueError as e:
+        ap.error(str(e))
     if args.positions < 1:
         ap.error("--positions must be at least 1")
     if args.limit is not None and args.limit < 1:
@@ -445,6 +897,15 @@ def cmd_capture(argv: list | None = None, prog: str = "gmlx capture") -> int:
             print(f"error: {e}", file=sys.stderr)
             return 2
         facts = gguf_facts(path)
+        planned_sites: list[tuple[str, str, str]] | None = None
+        if site_kinds:
+            try:
+                planned_sites = plan_sites(
+                    path, str(facts["arch"]), site_kinds,
+                    layers=layer_filter, n_layer=facts["n_layer"])
+            except ValueError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
         # The KV room is priced at the longest prompt, a token for each byte.
         longest = max(len(p.encode()) for _, ps in sets for p in ps)
         # Decided before the first fit, as run decides it.
@@ -453,28 +914,65 @@ def cmd_capture(argv: list | None = None, prog: str = "gmlx capture") -> int:
                            + _TEMPLATE_TOKENS)
         _ensure_stream_cb_caps(args)
         install_render_fixes()
-        model, processor, config = load(args)
-        arrays, sizes, n_embd, n_layer = run_capture(
-            model, processor, config, sets, positions=args.positions,
-            rows=rows, system=system, think=think,
-            n_layer=facts["n_layer"], emit=emit, effort=args.reasoning_effort,
-            template_extra=extra,
-            strengths=tuple(st for _p, st in args.adapter or ()))
+        if site_kinds:
+            from gmlx.load import expert_store
+
+            with expert_store.off("site capture"):
+                model, processor, config = load(args)
+        else:
+            model, processor, config = load(args)
         import gmlx
 
+        out = os.path.expanduser(args.out)
+        sizes_map = {name: len(prompts) for name, prompts in sets}
         metadata = {
             "format": "gmlx.capture",
             "arch": str(facts["arch"]),
             "file": facts["file"],
             "file_size": str(facts["file_size"]),
-            "sets": json.dumps(sizes),
+            "sets": json.dumps(sizes_map),
             "positions": str(args.positions),
             "think": think_label(think),
             "adapters": json.dumps(adapter_metadata(model, args.adapter)),
             "gmlx_version": gmlx.__version__,
         }
-        out = os.path.expanduser(args.out)
-        save(out, arrays, metadata)
-    emit.result({"out": out, "n_layer": n_layer, "n_embd": n_embd,
-                 "sets": sizes, "rows": sorted(rows)})
+        site_names: list[str] = []
+        if site_kinds:
+            try:
+                site_mods = resolve_sites(
+                    model, path, str(facts["arch"]), site_kinds,
+                    layers=layer_filter, n_layer=facts["n_layer"],
+                    planned=planned_sites)
+            except ValueError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
+            from gmlx.tune.capture import ExpertSite
+
+            site_names = list(site_mods)
+            metadata["sites"] = json.dumps(site_names)
+            metadata["site_dtype"] = "F32" if args.f32 else "F16"
+            expert_meta = {k: v.num_experts for k, v in site_mods.items() if isinstance(v, ExpertSite)}
+            if expert_meta:
+                metadata["expert_sites"] = json.dumps(expert_meta)
+            sizes, n_embd, n_layer = run_site_capture(
+                model, processor, config, sets, positions=args.positions,
+                rows=rows, system=system, think=think,
+                n_layer=facts["n_layer"], emit=emit, site_mods=site_mods,
+                out_path=out, metadata=metadata, f32=args.f32,
+                effort=args.reasoning_effort, template_extra=extra,
+                strengths=tuple(st for _p, st in args.adapter or ()))
+        else:
+            arrays, sizes, n_embd, n_layer = run_capture(
+                model, processor, config, sets, positions=args.positions,
+                rows=rows, system=system, think=think,
+                n_layer=facts["n_layer"], emit=emit,
+                effort=args.reasoning_effort, template_extra=extra,
+                strengths=tuple(st for _p, st in args.adapter or ()))
+            metadata["sets"] = json.dumps(sizes)
+            save(out, arrays, metadata)
+    result_body = {"out": out, "n_layer": n_layer, "n_embd": n_embd,
+                   "sets": sizes, "rows": sorted(rows)}
+    if site_names:
+        result_body["sites"] = site_names
+    emit.result(result_body)
     return 0

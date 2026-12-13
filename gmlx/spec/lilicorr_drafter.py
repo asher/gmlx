@@ -217,7 +217,7 @@ class LiLiCorrDrafter(DFlashDrafter):
 
     def append_context(self, captures: mx.array, cache=None) -> None:
         ring = self._cache if cache is None else cache
-        h_ctx = self.hidden_norm(self.fc(captures))
+        h_ctx = self._encode_context(captures)
         for layer, c in zip(self.layers, ring):
             layer.inject(h_ctx, self.rope, c)
         ring.anchor = h_ctx[0, -1]

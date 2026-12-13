@@ -6,89 +6,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Added
-
-- Zero-copy planar INT8 GGUF loading (`GGML_TYPE_I8` + `.qscale`), including
-  fused MoE decode and prefill, `attn_qkv_gate` views, and MTP/DFlash 2 heads.
-- `scripts/check_static.py` runs the CI static suite locally (ruff, vendor
-  checks, docs, test timing, coverage, and pyright, with optional `--docs`
-  and `--tests` modes), and `scripts/gate.py run` runs the static checks
-  before the GPU gate.
-- Hy4-flash drafts with its DFly2 drafter, from `--draft-gguf` or the
-  model's folder, which decodes code output about a third faster.
-- A model's `tables` key picks where its lookup tables live: `memory` holds
-  them when the model fits, `disk` reads them from the GGUF.
-
 ### Changed
 
-- `gmlx serve` holds Qwen4 and Qwen3.8-Flash-Next per-layer embedding tables
-  in memory whenever they fit the budget, without requiring the file to be
-  warm in the OS page cache first.
-- Served decode with presence or frequency penalties stays asynchronous on the
-  GPU without host synchronization stalls, and streaming plain-text SSE replies
-  use an async bridge queue with lightweight JSON framing.
-- Concurrent cold prompt bursts on Qwen4-35B-A3B and other models prefill
-  together through left-padded batched QSA caches and admit into partial free
-  decode slots without waiting for a full prefill batch width to open.
-- Qwen4-35B-A3B prefills faster on Apple Silicon with `logits_to_keep`, NAX
-  hyper-connection epilogues, block-mask-skipping sparse QSA attention, causal
-  indexer prefix slicing, GDN Stage-3 fused output gating, and fused planar
-  INT8 segmented and shared-expert GLU projections.
-- Concurrent batched Qwen4-35B-A3B decode uses fixed-slot ping-pong
-  `ArraysCache` pools, GQA-shared dense attention, and GIL-released bound
-  decode chains at wide batches (`B >= 12`), improving continuous-churn
-  throughput and lowering cache memory overhead.
-- Qwen4-35B-A3B and flat bfloat16 GGUF models fuse hyper-connection combines on
-  both float32 and half-float streams, `in_proj_qkv` and `in_proj_z` row views,
-  contiguous GDN conv weights, and single-threadgroup GDN decode.
-- MoE models with K-quant routed experts and bfloat16 or float16 shared
-  experts (such as Qwen4-35B-A3B UD-Q8_K_XL) fold their shared experts into
-  the fused MoE gathers and avoid per-batch weight rereads in verify
-  projections.
-- Qwen4-35B-A3B prefills long prompts faster and in bounded score memory on
-  Apple Silicon, with faster hyper-connection, GDN and streaming QSA indexing.
-- Qwen4-35B-A3B decodes faster at single-stream and concurrent batches up to 16
-  rows across plain, native MTP and DFlash 2 modes on Apple Silicon.
-- Qwen3.5, Qwen3.6 and other hybrid models reuse an identical prompt of 32
-  tokens or more from the prompt cache, where a prompt under 1024 tokens
-  prefilled again.
-- Qwen3.5 and Qwen3.6 reuse the conversation on the next turn of a chat
-  without tools under 2048 tokens, where they prefilled the whole chat again.
-- Hy4-flash decodes concurrent requests in one batch, including requests with
-  images, where two concurrent requests both failed.
-- DeepSeek-V4, DeepSeek-V4.1 and GLM-5.3-Flash prompts already in the disk
-  prompt cache (`APC_DISK_PATH`) miss once after the upgrade.
-- Hy4-flash prefills long prompts 20 to 38% faster and decodes 3% faster: it
-  holds its engram table in memory until another model or cache needs room.
-- Hy4-flash decodes about 7% faster with its DFly2 drafter and Hy4 3 to 4%
-  faster: a verify built while the GPU waits now runs as it is built.
-- Long prompts prefill faster with speculative decoding on a DFlash, DFly2
-  or gemma-4 assistant drafter.
-- Flint decodes a batched request or a prompt cache hit about 1% faster: its
-  sliding-window layers no longer move row positions on the GPU.
-- Hy4-flash decodes 1 to 4% faster with its DFly2 drafter: a verify after a
-  cut round waits for the draft's cut instead of guessing it and rebuilding.
-- A chat that comes back after several others still hits the prompt cache:
-  it keeps 16 whole-prompt copies (8 with `disk.path`), where it kept 4.
-- Hy4-flash decodes slightly faster: a decode step runs its query and key
-  projections in one dispatch.
-- Long prompts on MoE models with q4_k or q6_k experts prefill faster
-  (Hy4-flash by about 3.5%, gemma-4-26B-A4B UD-Q4_K_XL by about 1%).
-- Hy4-flash decodes slightly faster with its DFly2 drafter: while a round
-  waits for the draft, the verify's first layer is built for each width.
-- Qwen4 with a DFlash 2 drafter decodes about 25 to 30% faster with one
-  request.
-- Qwen4 speculates for up to 8 requests at once with its MTP head, which
-  decodes code up to 35% faster, and for up to 4 with a DFlash 2 drafter.
-  A batch size where speculation cannot win decodes without it.
-- With `context_copy: true`, a model with a DFlash 2 drafter no longer
-  decodes 15 to 30% slower on text it does not copy.
-- With `context_copy: true`, Qwen4 decodes 20 to 40% faster on text that
-  repeats the prompt, such as code it edits.
-- Qwen4 decodes 2 to 6% faster when it fits inside `budget_gb` with its file in
-  the page cache: its per-layer table stays in memory until room is needed.
-- Qwen4 decodes about 10% faster with one request and no drafter on an M5
-  Ultra, and a near-tied token can differ from earlier releases on M5 GPUs.
 - Llama 3 class models (head dim 128, grouped-query attention) decode faster
   at long context, alone or in a batch.
 - A prompt that prefills while another model decodes takes less memory when
@@ -97,56 +16,6 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- A seeded request that speculates beside other requests now samples by its
-  seed, as it does alone.
-- A seeded request with speculative decoding repeats its reply when run again
-  from the same prompt cache state.
-- `speculative_width_cap` no longer lets Qwen3.8-Flash-Next's MTP head
-  speculate for more than one request at a time.
-- `serve` logged Hy4-flash's engram table as offloaded to disk when it held
-  the table in memory; the log now says the table is held.
-- Hy4-flash and GLM-5.3-Flash replies on long prompts after a prompt cache hit
-  now match the same request without the cache.
-- Hy4-flash reuses its prompt cache on a repeated prompt or a later chat turn
-  served alone; it prefilled the whole prompt again.
-- A prompt cache hit whose caches cannot join a batch is counted
-  (`hits_dropped` in `/v1/cache/stats`) and logged, not dropped silently.
-- DeepSeek-V4.1 replies decoded beside another request now match the same
-  request alone.
-- DeepSeek-V4 requests decoded beside another request now pick the experts
-  they pick alone.
-- Qwen2-MoE, Qwen3-Next, Qwen3.5, Qwen3.6 MoE and Qwen3.8-Flash-Next rows
-  in a decode batch of 2 to 64 now pick the experts they pick alone.
-- Qwen3.8-Flash-Next prefill forwards of 17 to 64 tokens now route their
-  experts at float32, as decode does.
-- Nemotron-H, K2 Horizon, Flint and Beam requests decoded beside another
-  request now route their experts as they do alone.
-- K2 Horizon and Flint models that pick more than 16 experts a token no
-  longer fail at the first decoded token.
-- A Flint request on a cached prefix, or left alone in a batch, decodes past
-  1024 tokens of context as it does in-process.
-- Ripple and DeepSeek-V4 requests served that way now decode their
-  sliding-window layers as they do in-process.
-- A gemma-4 request left decoding alone when the requests beside it finish
-  now decodes its global layers on the mlx-kquant kernels, not stock SDPA.
-- GLM-5.3-Flash replies past its indexer width decoded beside another request
-  now match the same request alone, with no dense attention warning.
-- DeepSeek-V3.2 and GLM-DSA with `GMLX_DSV32_SPARSE=1` no longer fail when a
-  second request joins the decode.
-- Hy4 no longer fails when a second request decodes beside one past 2048
-  tokens.
-- Hy4, MiniMax-M3 and `qwen4exp` no longer fail when requests that arrive
-  together are served with `GMLX_DECODE_BATCH` above 8.
-- Hy4, Hy4-flash, MiniMax-M3 and Granite Switch prompts are now saved to the
-  disk prompt cache (`APC_DISK_PATH`), where every save failed with a warning.
-- Hy4 and Hy4-flash files whose FFN runs in float32 under 16-bit streams no
-  longer give garbled output.
-- A server no longer crashes (SIGSEGV) after a clean shutdown, which Hy4-flash
-  with its DFly2 drafter did on about one stop in three.
-- `gmlx serve stop` no longer drops the prompt cache blocks queued for disk,
-  unless an open request holds the server past the stop's 15 s.
-- A server no longer hangs on a model that reads its lookup table from the
-  GGUF after a reload, or beside another such model.
 - `--stream-cpu` no longer stops with a kernel error after 384 to 32768
   tokens on models such as gpt-oss, Llama 3 70B, Gemma 4 and Qwen3.5 122B.
 - Gemma 2 models batch concurrent requests of different lengths, where the
@@ -217,6 +86,188 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `gmlx validate` and a `discover` scan take a `qwen4exp-mtp` drafter GGUF as
   a drafter, where they called its arch unsupported.
 
+## [0.5.13] - 2026-12-12
+
+### Added
+
+- `gmlx launch codex` connects OpenAI's Codex CLI to the server's
+  `/v1/responses` endpoint, on the Mac or in a container.
+- Custom agents under `launch.agents` now accept `runtime: node` (Node.js 26
+  with npm and pnpm), installing `package.json` dependencies onto the agent's
+  volume without modifying the Mac project folder.
+- `gmlx launch` accepts `--cpus`, `--memory`, `--env` and `--forward` for
+  one-off container overrides, and `launch.container.clients.<client>`
+  accepts `version` (with `sha256` for verified release binaries) to pin a
+  different client version in the shipped image.
+- `gmlx launch --update` updates all already-installed shipped container
+  images (or a single named client or agent) in one builder session without
+  starting a server or client, and interactive launches now ask `[Y/n]`
+  before rebuilding when a gmlx upgrade moves an existing local image.
+- `scripts/check_container_pins.py` checks pinned base image digests, tools
+  and client versions in the shipped `Containerfile` against upstream
+  releases.
+- `gmlx capture --sites` records input and output pairs of named linear and
+  routed-expert `down_proj` modules (selected by GGUF tensor suffix and
+  optional `--layers` range), including streamed MoE models under
+  `--stream-experts` and `--stream-cpu`, written row by row into a
+  memory-mapped safetensors file for weight editing, low-rank fitting and
+  probe training, with `--f32` for float32 storage.
+- `gmlx kld --text` can be repeated to score several texts in one model load.
+- Zero-copy planar INT8 GGUF loading (`GGML_TYPE_I8` + `.qscale`), including
+  fused MoE decode and prefill, `attn_qkv_gate` views, MTP/DFlash 2 heads, and
+  a user guide in `docs/planar-int8.md`.
+- `scripts/check_static.py` runs the CI static suite locally (ruff, vendor
+  checks, docs, test timing, coverage, and pyright, with optional `--docs`
+  and `--tests` modes), and `scripts/gate.py run` runs the static checks
+  before the GPU gate.
+- Hy4-flash drafts with its DFly2 drafter, from `--draft-gguf` or the
+  model's folder, which decodes code output about a third faster.
+- A model's `tables` key picks where its lookup tables live: `memory` holds
+  them when the model fits, `disk` reads them from the GGUF.
+
+### Changed
+
+- Updated the shipped container image pins and split non-Node clients onto
+  `debian:trixie-slim` while Node.js clients use `node:26-trixie-slim`,
+  bumping `pip` 26.3.1, `uv` 0.13.14, `opencode-ai` 1.19.6, `claude-code`
+  2.1.341, `pi` 1.9.1, `omp` 19.5.0, `goose` 1.63.0, `dsh` 0.2.2-rc.5,
+  `open-webui` 0.14.0, CPU `torch` 2.15.0, OpenCode's Homebrew tap
+  (`anomalyco/tap/opencode`) and the tested ComfyUI release (`0.48.2`).
+- `gmlx launch opencode`, `gmlx launch pi` and `gmlx launch omp` now pass
+  vision modality for VLMs, `opencode` and `omp` pass each model's context
+  window and output limit, `omp` passes API keys through `GMLX_API_KEY`, and
+  every client that needs a default model falls back to the server's sole
+  chat model when no default is marked.
+- Deep-context concurrent serving admits and retires requests faster by avoiding
+  redundant full-prompt re-tokenization, prefix scans, and suppressed retirement
+  cache copies.
+- Qwen4-35B-A3B speculative verify and wide MoE prefill run faster on Apple
+  Silicon with planar INT8 NAX verify kernels, tiled hyper-connection folds up
+  to 32 rows, and fused `moe_pack_tiles` routing across planar INT8 and K-quant
+  expert stores.
+- DFlash 2 causal sliding-window drafters attend in place through
+  `kq.sdpa_fa_verify` without ring copies or float32 fallback masks, batch
+  greedy selector walks across rows, and keep bound GDN decode chains active
+  when speculative batches park to plain decode.
+- Qwen4 and Qwen3.8-Flash-Next hold their per-layer embedding tables in memory
+  whenever they fit inside `budget_gb` (without requiring the file to be warm
+  in the OS page cache first), decoding 2 to 6% faster until room is needed.
+- Served decode with presence or frequency penalties stays asynchronous on the
+  GPU without host synchronization stalls, and streaming plain-text SSE replies
+  use an async bridge queue with lightweight JSON framing.
+- Concurrent cold prompt bursts on Qwen4-35B-A3B and other models prefill
+  together through left-padded batched QSA caches and admit into partial free
+  decode slots without waiting for a full prefill batch width to open.
+- Qwen4-35B-A3B prefills faster and in bounded score memory on Apple Silicon
+  across short and long prompts, with `logits_to_keep`, NAX hyper-connection
+  epilogues, block-mask-skipping sparse QSA attention, causal indexer prefix
+  slicing, GDN Stage-3 fused output gating, and fused planar INT8 segmented
+  and shared-expert GLU projections.
+- Qwen4-35B-A3B decodes faster at single-stream (about 10% faster on an M5
+  Ultra) and concurrent batches up to 16 rows across plain, native MTP and
+  DFlash 2 modes, with pooled `ArraysCache` slots, GQA-shared dense attention,
+  bound decode chains at wide batches (`B >= 12`), and fused half-float
+  hyper-connection combines. On M5 GPUs, a near-tied token can differ from
+  earlier releases.
+- MoE models with K-quant routed experts and bfloat16 or float16 shared
+  experts (such as Qwen4-35B-A3B UD-Q8_K_XL) fold their shared experts into
+  the fused MoE gathers and avoid per-batch weight rereads in verify
+  projections.
+- Qwen4 with a DFlash 2 drafter decodes about 25 to 30% faster with one
+  request.
+- Qwen4 speculates for up to 8 requests at once with its MTP head, which
+  decodes code up to 35% faster, and for up to 4 with a DFlash 2 drafter.
+  A batch size where speculation cannot win decodes without it.
+- With `context_copy: true`, a model with a DFlash 2 drafter no longer
+  decodes 15 to 30% slower on text it does not copy, and Qwen4 decodes 20 to
+  40% faster on text that repeats the prompt, such as code it edits.
+- Qwen3.5, Qwen3.6 and other hybrid models reuse an identical prompt of 32
+  tokens or more from the prompt cache, where a prompt under 1024 tokens
+  prefilled again.
+- Qwen3.5 and Qwen3.6 reuse the conversation on the next turn of a chat
+  without tools under 2048 tokens, where they prefilled the whole chat again.
+- A chat that comes back after several others still hits the prompt cache:
+  it keeps 16 whole-prompt copies (8 with `disk.path`), where it kept 4.
+- DeepSeek-V4, DeepSeek-V4.1 and GLM-5.3-Flash prompts already in the disk
+  prompt cache (`APC_DISK_PATH`) miss once after the upgrade.
+- Hy4-flash decodes concurrent requests in one batch, including requests with
+  images, where two concurrent requests both failed.
+- Hy4-flash prefills long prompts 20 to 38% faster and decodes faster: it
+  holds its engram table in memory until another model or cache needs room,
+  and runs decode query and key projections in one dispatch.
+- Hy4-flash decodes faster with its DFly2 drafter (about 7% from overlapping
+  verify builds and 1 to 4% after cut rounds) and Hy4 3 to 4% faster.
+- Long prompts prefill faster with speculative decoding on a DFlash, DFly2
+  or gemma-4 assistant drafter, and on MoE models with q4_k or q6_k experts
+  (Hy4-flash by about 3.5%, gemma-4-26B-A4B UD-Q4_K_XL by about 1%).
+- Flint decodes a batched request or a prompt cache hit about 1% faster: its
+  sliding-window layers no longer move row positions on the GPU.
+- Requires mlx-kquant 0.5.22.
+
+### Fixed
+
+- Unloading a model with streamed experts no longer leaves its decode arena
+  pinned by a finishing read-pool thread.
+- Raising a server generator's prefill width after an earlier clamp to 1 no
+  longer keeps cold-burst admission clamped.
+- `gmlx capture` now resolves deferred Qwen4 hyper-connection combines so
+  block means and rows include the FFN output.
+- `gmlx kld --reference` no longer refuses two GGUFs with the same vocabulary
+  when they name different padding tokens.
+- DFlash 2 drafters now accept tokens under `float16` (`dtype: auto` on M1
+  and M2) instead of producing NaN drafts or failing the counted-draft guard.
+- Qwen4 models with BF16 PLE weights stay in `float16` through prefill on M1
+  and M2 (`GMLX_Q4_PLE_F16_CAST=0` restores the float32 promotion).
+- A seeded request that speculates beside other requests now samples by its
+  seed, as it does alone.
+- A seeded request with speculative decoding repeats its reply when run again
+  from the same prompt cache state.
+- `speculative_width_cap` no longer lets Qwen3.8-Flash-Next's MTP head
+  speculate for more than one request at a time.
+- `serve` logged Hy4-flash's engram table as offloaded to disk when it held
+  the table in memory; the log now says the table is held.
+- Hy4-flash and GLM-5.3-Flash replies on long prompts after a prompt cache hit
+  now match the same request without the cache.
+- Hy4-flash reuses its prompt cache on a repeated prompt or a later chat turn
+  served alone; it prefilled the whole prompt again.
+- A prompt cache hit whose caches cannot join a batch is counted
+  (`hits_dropped` in `/v1/cache/stats`) and logged, not dropped silently.
+- DeepSeek-V4.1 replies decoded beside another request now match the same
+  request alone.
+- DeepSeek-V4 requests decoded beside another request now pick the experts
+  they pick alone.
+- Qwen2-MoE, Qwen3-Next, Qwen3.5, Qwen3.6 MoE and Qwen3.8-Flash-Next rows
+  in a decode batch of 2 to 64 now pick the experts they pick alone.
+- Qwen3.8-Flash-Next prefill forwards of 17 to 64 tokens now route their
+  experts at float32, as decode does.
+- Nemotron-H, K2 Horizon, Flint and Beam requests decoded beside another
+  request now route their experts as they do alone.
+- K2 Horizon and Flint models that pick more than 16 experts a token no
+  longer fail at the first decoded token.
+- A Flint request on a cached prefix, or left alone in a batch, decodes past
+  1024 tokens of context as it does in-process.
+- Ripple and DeepSeek-V4 requests served that way now decode their
+  sliding-window layers as they do in-process.
+- A gemma-4 request left decoding alone when the requests beside it finish
+  now decodes its global layers on the mlx-kquant kernels, not stock SDPA.
+- GLM-5.3-Flash replies past its indexer width decoded beside another request
+  now match the same request alone, with no dense attention warning.
+- DeepSeek-V3.2 and GLM-DSA with `GMLX_DSV32_SPARSE=1` no longer fail when a
+  second request joins the decode.
+- Hy4 no longer fails when a second request decodes beside one past 2048
+  tokens.
+- Hy4, MiniMax-M3 and `qwen4exp` no longer fail when requests that arrive
+  together are served with `GMLX_DECODE_BATCH` above 8.
+- Hy4, Hy4-flash, MiniMax-M3 and Granite Switch prompts are now saved to the
+  disk prompt cache (`APC_DISK_PATH`), where every save failed with a warning.
+- Hy4 and Hy4-flash files whose FFN runs in float32 under 16-bit streams no
+  longer give garbled output.
+- A server no longer crashes (SIGSEGV) after a clean shutdown, which Hy4-flash
+  with its DFly2 drafter did on about one stop in three.
+- `gmlx serve stop` no longer drops the prompt cache blocks queued for disk,
+  unless an open request holds the server past the stop's 15 s.
+- A server no longer hangs on a model that reads its lookup table from the
+  GGUF after a reload, or beside another such model.
 
 ## [0.5.12] - 2026-12-06
 

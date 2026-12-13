@@ -660,3 +660,114 @@ def test_build_assistant_message_atem_reply_after_a_mid_header_prompt():
              "<|start|>assistant to=user<|message|>the answer")
     assert (msg["reasoning_content"], msg["content"]) == (
         "weigh it", "the answer")
+
+
+def test_fast_render_lcp_matches_full_preprocess_and_falls_back():
+    # Deterministic word-level tokenizer over a >1024-char prompt exercises the
+    # suffix-window fast path without calling full preprocess(text), and falls
+    # back cleanly when divergence occurs early or the tokenizer disagrees.
+    vocab: dict[str, int] = {}
+    rev: dict[int, str] = {}
+
+    class WordTok:
+        eos_token = "<eos>"
+
+        def encode(self, text: str, add_special_tokens: bool = False):
+            out = []
+            for tok in text.split(" "):
+                if not tok:
+                    continue
+                if tok not in vocab:
+                    tid = len(vocab) + 1
+                    vocab[tok] = tid
+                    rev[tid] = tok
+                out.append(vocab[tok])
+            return out
+
+        def decode(self, ids, skip_special_tokens: bool = False):
+            return " ".join(rev[int(i)] for i in ids)
+
+    class Proc:
+        tokenizer = WordTok()
+
+    tok = Proc.tokenizer
+    body = " ".join(f"word{i:04d}" for i in range(300))
+    prompt_text = f"<sys> {body} <user_end> <asst> <think>"
+    prompt_ids = tok.encode(prompt_text)
+    assert len(prompt_text) >= 1024 and len(prompt_ids) >= 128
+
+    def render(p, c, msgs, **kw):
+        if len(msgs) == 2 and msgs[-1]["role"] == "user":
+            return f"<sys> {body} <user_end> <u0>"
+        if len(msgs) == 3 and msgs[-2]["role"] == "assistant":
+            reply = msgs[-2]["content"]
+            return f"<sys> {body} <user_end> <asst> {reply} <u0>"
+        return prompt_text
+
+    pre_calls = []
+
+    def preprocess(text: str):
+        pre_calls.append(text)
+        return {"input_ids": [tok.encode(text)]}
+
+    rk.register_render(prompt_text, {
+        "messages": [{"role": "user", "content": body}],
+        "kw": {},
+        "processor": Proc(),
+        "config": {},
+        "render": render,
+        "media": False,
+    })
+    rk.register_ids(prompt_text, prompt_ids, preprocess)
+    ctx = rk.lookup_render_ctx(prompt_ids)
+    assert ctx is not None
+
+    # 1) prompt_stable_lcp and reply_stable_lcp hit the fast path (0 preprocess calls)
+    ps = rk.prompt_stable_lcp(ctx, prompt_ids)
+    rs = rk.reply_stable_lcp(ctx, prompt_ids)
+    want_ps = rk._lcp_len(prompt_ids, tok.encode(f"<sys> {body} <user_end> <u0>"))
+    want_rs = rk._lcp_len(prompt_ids, tok.encode(f"<sys> {body} <user_end> <asst> 0 <u0>"))
+    assert ps == want_ps and rs == want_rs
+    assert pre_calls == []
+
+    # 2) next_turn_lcp with generated tokens also hits the fast path
+    gen_ids = tok.encode("answer_a answer_b")
+    seq = list(prompt_ids) + gen_ids
+    nl = rk.next_turn_lcp(ctx, seq, gen_ids)
+    want_nl = rk._lcp_len(
+        seq, tok.encode(f"<sys> {body} <user_end> <asst> answer_a answer_b <u0>")
+    )
+    assert nl == want_nl
+    assert pre_calls == []
+
+    # 3) Early divergence (outside suffix window) falls back to preprocess
+    ctx_early = dict(ctx)
+    ctx_early["render"] = lambda p, c, msgs, **kw: "<changed> " + prompt_text[10:]
+    ctx_early.pop("_p_stable", None)
+    got_early = rk.prompt_stable_lcp(ctx_early, prompt_ids)
+    assert got_early == 0
+    assert len(pre_calls) == 1
+
+    # 4) Self-check rejects a tokenizer that disagrees with prompt_ids and falls back
+    class BadTok(WordTok):
+        def encode(self, text: str, add_special_tokens: bool = False):
+            return [999999 for _ in super().encode(text)]
+
+    ctx_bad = dict(ctx)
+    ctx_bad["processor"] = type("BadProc", (), {"tokenizer": BadTok()})()
+    ctx_bad.pop("_p_stable", None)
+    got_bad = rk.prompt_stable_lcp(ctx_bad, prompt_ids)
+    assert got_bad == want_ps
+    assert len(pre_calls) == 2
+
+    # 5) Tokenizers whose encode rejects add_special_tokens=False fall back cleanly
+    class NoKwTok(WordTok):
+        def encode(self, text: str):
+            return super().encode(text)
+
+    ctx_nokw = dict(ctx)
+    ctx_nokw["processor"] = type("NoKwProc", (), {"tokenizer": NoKwTok()})()
+    ctx_nokw.pop("_p_stable", None)
+    got_nokw = rk.prompt_stable_lcp(ctx_nokw, prompt_ids)
+    assert got_nokw == want_ps
+    assert len(pre_calls) == 3

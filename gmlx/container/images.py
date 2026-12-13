@@ -32,8 +32,8 @@ from pathlib import Path
 from typing import Callable
 
 from gmlx import DOCS_URL
-from gmlx.config import (LAUNCH_CLIENTS, LaunchCfg, LaunchClientCfg, LaunchContainerCfg,
-                         agent_name, config_key, target_label)
+from gmlx.config import (LAUNCH_BINARY_CLIENTS, LAUNCH_CLIENTS, LaunchCfg, LaunchClientCfg,
+                         LaunchContainerCfg, agent_name, config_key, target_label)
 from gmlx.safe_path import NotRegular, TooLarge, read_regular
 
 from . import cli, ignore, notices
@@ -57,15 +57,16 @@ LAUNCH_LABELS = {cli.LAUNCH_LABEL: "1"}
 # The command each shipped image installs for its client.
 CLIENT_BINARY = {
     "opencode": "opencode", "pi": "pi", "omp": "omp", "hermes": "hermes",
-    "goose": "goose", "claude-code": "claude", "aichat": "aichat",
-    "elia": "elia", "open-webui": "open-webui", "dsh": "dsh",
+    "goose": "goose", "claude-code": "claude", "codex": "codex",
+    "aichat": "aichat", "elia": "elia", "open-webui": "open-webui",
+    "dsh": "dsh",
 }
 # The shipped stage that installs the tool of each agent runtime, the tool
 # it installs, and the name messages give the image. Every runtime agent
 # shares the stage's image, so the stage, not the agent, keys its claims.
-RUNTIME_STAGES = {"python": "runtime-python"}
-RUNTIME_BINARY = {"runtime-python": "uv"}
-RUNTIME_LABEL = {"runtime-python": "Python runtime"}
+RUNTIME_STAGES = {"python": "runtime-python", "node": "runtime-node"}
+RUNTIME_BINARY = {"runtime-python": "uv", "runtime-node": "pnpm"}
+RUNTIME_LABEL = {"runtime-python": "Python runtime", "runtime-node": "Node.js runtime"}
 
 
 def stage_for(launch_cfg: LaunchCfg, key: str) -> str | None:
@@ -175,10 +176,13 @@ class ImagePlan:
     client: str
     ref: str | None = None            # the image: or --image reference
     packages: list[str] = field(default_factory=list)
+    version: str | None = None
+    sha256: str | None = None
     containerfile: Path | None = None
     context: Path | None = None
     bases: list[str] = field(default_factory=list)   # clients whose :base it names
     base_packages: dict[str, list[str]] = field(default_factory=dict)
+    base_versions: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)
     notices: list[str] = field(default_factory=list)
 
 
@@ -218,6 +222,9 @@ def resolve_image(client: str, cfg: LaunchClientCfg, container: LaunchContainerC
         if cfg.packages:
             notices.append(f"[launch] --image replaces the {_label(client)} image, so its "
                            "packages list is not used.")
+        if cfg.version:
+            notices.append(f"[launch] --image replaces the {_label(client)} image, so its "
+                           "version pin is not used.")
         return ImagePlan("image", client, ref=image_override, notices=notices)
     if cfg.image:
         return ImagePlan("image", client, ref=cfg.image)
@@ -231,16 +238,27 @@ def resolve_image(client: str, cfg: LaunchClientCfg, container: LaunchContainerC
                 f"the {_label(client)} packages list reaches a build: image only through its "
                 f"own base. Start {file} with FROM {base_ref(client)}, or move the packages "
                 "into the Containerfile.")
-        # A runtime base installs no packages list.
+        if cfg.version and client not in bases:
+            raise ImageError(
+                f"the {_label(client)} version pin reaches a build: image only through its "
+                f"own base. Start {file} with FROM {base_ref(client)}, or install that "
+                "version in the Containerfile.")
+        # A runtime base installs no packages list or client version override.
         return ImagePlan("build", client, containerfile=file, context=context,
                          bases=bases, packages=list(cfg.packages),
+                         version=cfg.version, sha256=cfg.sha256,
                          base_packages={b: (container.for_client(b).packages
-                                            if b in LAUNCH_CLIENTS else []) for b in bases})
+                                            if b in LAUNCH_CLIENTS else []) for b in bases},
+                         base_versions={b: ((container.for_client(b).version,
+                                             container.for_client(b).sha256)
+                                            if b in LAUNCH_CLIENTS else (None, None))
+                                        for b in bases})
     if stage is None:
         raise ImageError(f"{_label(client)} names no image to run. Set "
                          f"{config_key(client, 'image')}, {config_key(client, 'build')} or "
                          f"{config_key(client, 'runtime')}.")
-    return ImagePlan("shipped", stage, packages=list(cfg.packages))
+    return ImagePlan("shipped", stage, packages=list(cfg.packages),
+                     version=cfg.version, sha256=cfg.sha256)
 
 
 def _refuse_writable_build(client: str, file: Path, context: Path,
@@ -350,33 +368,59 @@ def shipped_recipe(client: str) -> dict[str, str]:
 
 
 def shipped_version(client: str) -> str | None:
-    """The client version the shipped recipe pins, from the VERSION at the
-    top of the client's stage."""
+    """The client or runtime tool version the shipped recipe pins, from the
+    VERSION (or UV_VERSION / PNPM_VERSION) at the top of the stage."""
     _, named, _ = _stages(SHIPPED_CONTAINERFILE.read_text())
     for line in named.get(client, ("", []))[1]:
-        m = re.match(r"ARG\s+VERSION=(\S+)\s*$", line)
+        m = re.match(r"ARG\s+(?:UV_|PNPM_)?VERSION=(\S+)\s*$", line)
         if m:
             return m[1]
     return None
 
 
-def shipped_hash(client: str, packages: list[str]) -> str:
+def shipped_hash(client: str, packages: list[str], *,
+                 version: str | None = None, sha256: str | None = None) -> str:
     """The tag of a shipped image: the client's recipe and the build
     arguments, so a change to another client's stage leaves it alone."""
     h = hashlib.sha256(json.dumps(shipped_recipe(client), sort_keys=True).encode())
-    h.update(json.dumps(_shipped_args(client, packages), sort_keys=True).encode())
+    h.update(json.dumps(_shipped_args(client, packages, version=version, sha256=sha256),
+                        sort_keys=True).encode())
     return h.hexdigest()[:16]
 
 
-def _shipped_args(client: str, packages: list[str]) -> dict[str, str]:
+def _shipped_args(client: str, packages: list[str], *,
+                  version: str | None = None, sha256: str | None = None) -> dict[str, str]:
     # Sorted, so the same packages in another order use the same image.
-    return {"CLIENT": client, "EXTRA_PACKAGES": " ".join(sorted(set(packages)))}
+    args = {"CLIENT": client, "EXTRA_PACKAGES": " ".join(sorted(set(packages)))}
+    if version:
+        args["VERSION"] = version
+    if sha256:
+        args["SHA256"] = sha256
+    return args
+
+
+def _base_for(client: str) -> tuple[str, int]:
+    """The external base image that ``client`` builds from, and its download
+    size in MB for the first-build notice."""
+    _, named, _ = _stages(SHIPPED_CONTAINERFILE.read_text())
+    stage = client
+    seen: set[str] = set()
+    while stage in named and stage not in seen:
+        seen.add(stage)
+        stage = named[stage][0]
+    ref = stage if stage and stage not in named else ""
+    mb = cli.NODE_BASE_DOWNLOAD_MB if "node:" in ref else cli.DEBIAN_BASE_DOWNLOAD_MB
+    return ref, mb
 
 
 def _node_base() -> str:
-    """The base image the shipped Containerfile names."""
-    m = re.search(r"^FROM\s+(\S+)", SHIPPED_CONTAINERFILE.read_text(), re.M)
-    return m[1] if m else ""
+    """The Node base image the shipped Containerfile names."""
+    return _base_for("node")[0]
+
+
+def _debian_base() -> str:
+    """The Debian base image the shipped Containerfile names."""
+    return _base_for("common")[0]
 
 
 def _shown_base(ref: str) -> str:
@@ -398,8 +442,9 @@ def _registry_of(ref: str) -> str:
     return "docker.io"
 
 
-def shipped_tag(client: str, packages: list[str]) -> str:
-    return f"{recipe_repo(client)}:{shipped_hash(client, packages)}"
+def shipped_tag(client: str, packages: list[str], *,
+                version: str | None = None, sha256: str | None = None) -> str:
+    return f"{recipe_repo(client)}:{shipped_hash(client, packages, version=version, sha256=sha256)}"
 
 
 def context_files(context: Path, matcher: ignore.Matcher | None):
@@ -520,19 +565,85 @@ def _manifest_path(repo: str, kind: str = "context") -> Path:
 
 
 def _node_base_path() -> Path:
-    """Holds the base image of the last shipped build that completed."""
+    """Holds the base images of shipped builds that completed (one per line)."""
     return images_dir() / "node-base"
 
 
-def _recipe_manifest(client: str, packages: list[str]) -> dict:
-    return {**shipped_recipe(client), "version": shipped_version(client),
+def _downloaded_bases() -> set[str]:
+    try:
+        return {line.strip() for line in _node_base_path().read_text().splitlines()
+                if line.strip()}
+    except OSError:
+        return set()
+
+
+def _record_downloaded_base(ref: str) -> None:
+    if not ref:
+        return
+    bases = _downloaded_bases()
+    if ref not in bases:
+        bases.add(ref)
+        _write_private(_node_base_path(), "\n".join(sorted(bases)) + "\n")
+
+
+def _read_recipe(repo: str) -> dict | None:
+    try:
+        old = json.loads(_manifest_path(repo, "recipe").read_text())
+    except (OSError, ValueError, RecursionError):
+        return None
+    return old if isinstance(old, dict) else None
+
+
+# Optional per-client minimum version that can still be reused when a newer
+# shipped recipe is available. Add an entry here only when a config change in
+# launch.py cannot be read by an older client version.
+_MIN_REUSE_VERSION: dict[str, tuple[int, ...]] = {}
+
+
+def _version_tuple(text: str | None) -> tuple[int, ...] | None:
+    if not text:
+        return None
+    nums = [int(n) for n in re.findall(r"\d+", text)[:3]]
+    return tuple(nums) if nums else None
+
+
+def _can_reuse_existing(client: str, old: dict | None, recipe: dict,
+                        packages: list[str], version: str | None) -> bool:
+    """Whether an existing local shipped image can be offered as a keep option
+    when gmlx moved its shipped recipe. False when the user changed packages
+    or version/sha256 themselves, or when the existing client version is below
+    :data:`_MIN_REUSE_VERSION`."""
+    if old is not None:
+        if (old.get("packages") != recipe["packages"]
+                or old.get("version_override") != recipe["version_override"]
+                or old.get("sha256_override") != recipe["sha256_override"]):
+            return False
+    elif packages or version:
+        return False
+    floor = _MIN_REUSE_VERSION.get(client)
+    if floor is not None:
+        have = _version_tuple(old.get("version") if isinstance(old, dict) else None)
+        if have is None or have < floor:
+            return False
+    return True
+
+
+ConfirmRebuild = Callable[[str, str | None, str | None, str | None], bool]
+
+
+def _recipe_manifest(client: str, packages: list[str], *,
+                     version: str | None = None, sha256: str | None = None) -> dict:
+    return {**shipped_recipe(client),
+            "version": version or shipped_version(client),
+            "version_override": version,
+            "sha256_override": sha256,
             "packages": sorted(set(packages))}
 
 
 def _recipe_reason(repo: str, client: str, new: dict) -> str | None:
     """The line that says why the shipped image of ``client`` is built
-    again: its recipe or its packages changed since the last build, or that
-    image is gone from the image store. None for a first build."""
+    again: its recipe, version pin or packages changed since the last build,
+    or that image is gone from the image store. None for a first build."""
     try:
         old = json.loads(_manifest_path(repo, "recipe").read_text())
     except (OSError, ValueError, RecursionError):
@@ -548,7 +659,14 @@ def _recipe_reason(repo: str, client: str, new: dict) -> str | None:
         return None
     changed: list[str] = []
     moved = RUNTIME_BINARY.get(client, _label(client))
-    if old.get("client") != new["client"]:
+    if old.get("version_override") != new.get("version_override") \
+            or old.get("sha256_override") != new.get("sha256_override"):
+        if old.get("version") not in (None, new["version"]):
+            changed.append(f"the version of {moved} changed from {old['version']} to "
+                           f"{new['version']}")
+        else:
+            changed.append(f"the version pin for {moved} changed")
+    elif old.get("client") != new["client"]:
         if old.get("version") not in (None, new["version"]):
             changed.append(f"gmlx moved {moved} from {old['version']} to {new['version']}")
         else:
@@ -620,6 +738,7 @@ class ReadyImage:
     action: str                       # "built", "pulled" or "found"
     client: str = ""
     fetched: datetime | None = None   # when launch last built or pulled it
+    version: str | None = None        # effective version for a shipped image
 
 
 def _lock_path(repo: str) -> Path:
@@ -763,7 +882,12 @@ def _write_pin(ref: str, run_ref: str, *, fetched: bool, pulled: bool = False) -
         if not fetched and old is not None and old["pin"] == run_ref:
             return
         pulled = pulled or bool(old is not None and old.get("pulled"))
-        pins[ref] = {"pin": run_ref, "at": time.time(), **({"pulled": True} if pulled else {})}
+        at = time.time()
+        if not fetched:
+            earlier = [n["at"] for n in pins.values() if n["pin"] == run_ref]
+            if earlier:
+                at = min(earlier)
+        pins[ref] = {"pin": run_ref, "at": at, **({"pulled": True} if pulled else {})}
         _write_private(_pins_path(), json.dumps(pins, indent=1, sort_keys=True))
 
 
@@ -879,8 +1003,8 @@ def check_arch(info: ImageInfo, ref: str) -> None:
                          "runs Linux arm64 images only.")
 
 
-# The longest wait for a builder that is stopping. 1.4.1 refuses to build
-# while the builder stops.
+# The longest wait for a builder that is stopping. Apple container refuses to
+# build while the builder stops.
 BUILDER_STOP_WAIT = 60.0
 
 
@@ -954,8 +1078,8 @@ def _build(context: str, *, say: Say, announce: "_Announce", **kw) -> None:
     :func:`_settle_builder` stops it once no build uses it. When the query
     for that date gives no answer, the record holds the time of the build
     instead (see :func:`_build_time`). A builder that was already
-    running gets its own settings and colour variables passed back, so the
-    build never makes 1.4.1 create it again."""
+    running gets its own settings and color variables passed back, so the
+    build never makes Apple container create it again."""
     using = FileLock(images_dir() / "builder.lock", shared=True)
     # Earlier versions kept a marker file here.
     (images_dir() / "builder-started").unlink(missing_ok=True)
@@ -1131,26 +1255,77 @@ class _Announce:
 BUILD_FAILED_URL = f"{DOCS_URL}container-troubleshooting.html#the-image-build-fails"
 
 
-def _shipped_build_failure(client: str, packages: list[str], returncode: int) -> str:
+def _shipped_build_failure(client: str, packages: list[str], returncode: int, *,
+                           version: str | None = None) -> str:
     """The next step after a failed build of a shipped image."""
-    fix = (" When it names a package from packages, fix that entry. Otherwise launch again "
-           "with --rebuild." if packages else " Launch again with --rebuild.")
+    if packages and version:
+        ver_keys = "version and sha256" if client in LAUNCH_BINARY_CLIENTS else "version"
+        fix = (f" When it names a package from packages or the pinned version, fix that entry "
+               f"({ver_keys}). Otherwise launch again with --rebuild.")
+    elif packages:
+        fix = (" When it names a package from packages, fix that entry. Otherwise launch again "
+               "with --rebuild.")
+    elif version:
+        ver_keys = "version and sha256" if client in LAUNCH_BINARY_CLIENTS else "version"
+        fix = (f" When it failed to install the pinned version, check {ver_keys} in your config. "
+               "Otherwise launch again with --rebuild.")
+    else:
+        fix = " Launch again with --rebuild."
     return (f"the build of the {_label(client)} image failed (exit {returncode}). The build "
             "output "
             f"above shows the failing step.{fix}\nSee {BUILD_FAILED_URL}")
 
 
 def _ensure_shipped(client: str, packages: list[str], *, rebuild: bool,
-                    say: Say, announce: _Announce | None = None) -> ReadyImage:
+                    say: Say, announce: _Announce | None = None,
+                    version: str | None = None, sha256: str | None = None,
+                    confirm_rebuild: ConfirmRebuild | None = None) -> ReadyImage:
     announce = announce or _Announce(say, None)
-    repo, tag, base = recipe_repo(client), shipped_tag(client, packages), base_ref(client)
+    repo = recipe_repo(client)
+    tag = shipped_tag(client, packages, version=version, sha256=sha256)
+    base = base_ref(client)
+    recipe = _recipe_manifest(client, packages, version=version, sha256=sha256)
+
+    # Ask before acquiring repo_lock so an open prompt never blocks another
+    # launch or --update in a second terminal.
+    prompted = False
+    keep_existing = False
+    if not rebuild and confirm_rebuild is not None and _find(tag)[0] is None:
+        old = _read_recipe(repo)
+        if _can_reuse_existing(client, old, recipe, packages, version):
+            if cli.image_info(base) is not None:
+                old_ver = old.get("version") if isinstance(old, dict) else None
+                reason = _recipe_reason(repo, client, recipe)
+                prompted = True
+                keep_existing = not confirm_rebuild(client, reason, old_ver, recipe["version"])
+                # Drop any memoized image lookups from before the unlocked prompt.
+                cli._forget(images=True)
+
     with repo_lock(repo, say=say):
         info, pinned = (None, None) if rebuild else _find(tag)
         action = "found"
+        if info is None and keep_existing:
+            existing = cli.image_info(base)
+            if existing is not None:
+                old = _read_recipe(repo)
+                old_ver = old.get("version") if isinstance(old, dict) else None
+                run_ref = _pin_and_clean(
+                    base, repo, existing, client, pinned=None, keep={base},
+                    tags=False, say=say, fetched=False)
+                ver_note = f" ({old_ver})" if old_ver else ""
+                extra = " (and sha256)" if client in LAUNCH_BINARY_CLIENTS else ""
+                pin_hint = (f", or set {config_key(client, 'version')}: "
+                            f"{json.dumps(old_ver)}{extra} to stay on it"
+                            if client in LAUNCH_CLIENTS and old_ver
+                            and old_ver != recipe["version"] else "")
+                say(f"[launch] keeping the current {_label(client)} image{ver_note} "
+                    "for this session. Run gmlx launch --update or launch with "
+                    f"--rebuild to update{pin_hint}.")
+                return ReadyImage("shipped", base, existing, run_ref, "found", client,
+                                  _fetched(base), version=old_ver)
         if info is None:
-            node = _node_base()
-            recipe = _recipe_manifest(client, packages)
-            if not rebuild:
+            base_img, base_mb = _base_for(client)
+            if not rebuild and not prompted:
                 reason = _recipe_reason(repo, client, recipe)
                 if reason:
                     say(reason)
@@ -1158,17 +1333,19 @@ def _ensure_shipped(client: str, packages: list[str], *, rebuild: bool,
                      "launches reuse it.")
             # The builder keeps the base it downloaded, which never reaches
             # the image store, so a completed build records it.
-            if (node and _read_date(_node_base_path()) != node
-                    and cli.image_info(node) is None):
-                say(f"[launch] the build first downloads about {cli.NODE_BASE_DOWNLOAD_MB} MB "
-                    f"for the {_shown_base(node)} base image")
+            if (base_img and base_img not in _downloaded_bases()
+                    and cli.image_info(base_img) is None):
+                say(f"[launch] the build first downloads about {base_mb} MB "
+                    f"for the {_shown_base(base_img)} base image")
             try:
                 _build(str(SHIPPED_CONTAINERFILE.parent), say=say, announce=announce,
                        file=str(SHIPPED_CONTAINERFILE),
-                       tags=[tag, base], build_args=_shipped_args(client, packages),
+                       tags=[tag, base],
+                       build_args=_shipped_args(client, packages, version=version, sha256=sha256),
                        labels=LAUNCH_LABELS, no_cache=rebuild, pull=rebuild)
             except cli.BuildFailed as e:
-                raise ImageError(_shipped_build_failure(client, packages, e.returncode)) from None
+                raise ImageError(_shipped_build_failure(client, packages, e.returncode,
+                                                        version=version)) from None
             info, pinned = cli.image_info(tag), None
             if info is None:
                 raise ImageError(f"the build finished but {tag} is not in the image store. "
@@ -1176,7 +1353,7 @@ def _ensure_shipped(client: str, packages: list[str], *, rebuild: bool,
             action = "built"
             try:
                 _write_private(_manifest_path(repo, "recipe"), json.dumps(recipe, sort_keys=True))
-                _write_private(_node_base_path(), node + "\n")
+                _record_downloaded_base(base_img)
             except OSError as e:
                 say(f"[launch] warning: could not record the recipe of the build ({e}).")
         else:
@@ -1185,7 +1362,8 @@ def _ensure_shipped(client: str, packages: list[str], *, rebuild: bool,
                 cli.tag(tag, base)
         run_ref = _pin_and_clean(tag, repo, info, client, pinned=pinned, keep={tag, base},
                                  tags=True, say=say, fetched=action != "found")
-    return ReadyImage("shipped", tag, info, run_ref, action, client, _fetched(tag))
+    return ReadyImage("shipped", tag, info, run_ref, action, client, _fetched(tag),
+                      version=version)
 
 
 def _ensure_build(plan: ImagePlan, *, rebuild: bool, say: Say,
@@ -1194,8 +1372,10 @@ def _ensure_build(plan: ImagePlan, *, rebuild: bool, say: Say,
     rebuilt: set[str] = set()
     while True:
         for b in bases:
+            bver, bsha = plan.base_versions.get(b, (None, None))
             _ensure_shipped(b, plan.base_packages.get(b, []),
-                            rebuild=rebuild and b not in rebuilt, say=say, announce=announce)
+                            rebuild=rebuild and b not in rebuilt, say=say, announce=announce,
+                            version=bver, sha256=bsha)
             rebuilt.add(b)
         held: list[FileLock] = []
         try:
@@ -1203,7 +1383,9 @@ def _ensure_build(plan: ImagePlan, *, rebuild: bool, say: Say,
                 held.append(repo_lock(recipe_repo(b), shared=True, say=say))
             digests: dict[str, str] = {}
             for b in bases:
-                info, _ = _find(shipped_tag(b, plan.base_packages.get(b, [])))
+                bver, bsha = plan.base_versions.get(b, (None, None))
+                info, _ = _find(shipped_tag(b, plan.base_packages.get(b, []),
+                                            version=bver, sha256=bsha))
                 current = cli.image_info(base_ref(b))
                 if info is None or current is None or current.digest != info.digest:
                     break
@@ -1472,16 +1654,33 @@ def _used_names(launch_cfg: LaunchCfg, names: list[str]) -> set[str]:
         shipped = [plan.client] if plan.kind == "shipped" else plan.bases
         for b in shipped:
             packages = plan.packages if b == plan.client else plan.base_packages.get(b, [])
-            used |= {shipped_tag(b, packages), base_ref(b)}
+            bver, bsha = ((plan.version, plan.sha256) if b == plan.client
+                          else plan.base_versions.get(b, (None, None)))
+            used |= {shipped_tag(b, packages, version=bver, sha256=bsha), base_ref(b)}
         if plan.kind == "build":
             used |= {n for n in names if repository_of(n) == build_repo(client)}
     return used
 
 
+def local_shipped_stages() -> list[str]:
+    """The shipped client and runtime stages that already have an image in
+    the local image store, in a deterministic order."""
+    known = (*LAUNCH_CLIENTS, *RUNTIME_STAGES.values())
+    by_repo = {recipe_repo(s): s for s in known}
+    found = {by_repo[repo] for name, _ in cli.image_names()
+             if (repo := repository_of(name)) in by_repo}
+    return sorted(found)
+
+
 def ensure_image(plan: ImagePlan, *, rebuild: bool = False, say: Say = _say,
-                 step: str | None = None) -> ReadyImage:
+                 step: str | None = None,
+                 confirm_rebuild: ConfirmRebuild | None = None) -> ReadyImage:
     """Build, pull or find the planned image and pin it by digest. ``step``,
     such as ``"step 2 of 3"``, goes on the first build or pull line.
+
+    When ``confirm_rebuild`` is given for a shipped image whose recipe changed
+    since the last build, it is asked before rebuilding, and returning False
+    reuses the previous local image instead.
 
     An exception with a true ``ends_cleanup`` attribute skips the stop of
     the image builder, and the next launch stops it. Launch sets it on a
@@ -1493,7 +1692,8 @@ def ensure_image(plan: ImagePlan, *, rebuild: bool = False, say: Say = _say,
     try:
         if plan.kind == "shipped":
             return _ensure_shipped(plan.client, plan.packages, rebuild=rebuild, say=say,
-                                   announce=announce)
+                                   announce=announce, version=plan.version, sha256=plan.sha256,
+                                   confirm_rebuild=confirm_rebuild)
         if plan.kind == "build":
             return _ensure_build(plan, rebuild=rebuild, say=say, announce=announce)
         return _ensure_pulled(plan, rebuild=rebuild, say=say, announce=announce)
@@ -1512,6 +1712,46 @@ def ensure_image(plan: ImagePlan, *, rebuild: bool = False, say: Say = _say,
             finally:
                 if not settled:
                     _left_running(say)
+
+
+def ensure_images_batch(plans: Sequence[ImagePlan], *, rebuild: bool = False,
+                        say: Say = _say
+                        ) -> list[tuple[ImagePlan, ReadyImage | None, str | None]]:
+    """Ensure every image in ``plans`` in one builder session, settling the
+    builder once at the end. Returns ``(plan, ready, error)`` per plan so one
+    failure does not skip the remaining images."""
+    announce = _Announce(say, None)
+    results: list[tuple[ImagePlan, ReadyImage | None, str | None]] = []
+    settle = True
+    try:
+        for plan in plans:
+            try:
+                if plan.kind == "shipped":
+                    ready = _ensure_shipped(plan.client, plan.packages, rebuild=rebuild, say=say,
+                                            announce=announce, version=plan.version,
+                                            sha256=plan.sha256)
+                elif plan.kind == "build":
+                    ready = _ensure_build(plan, rebuild=rebuild, say=say, announce=announce)
+                else:
+                    ready = _ensure_pulled(plan, rebuild=rebuild, say=say, announce=announce)
+            except ContainerError as e:
+                results.append((plan, None, str(e)))
+            else:
+                results.append((plan, ready, None))
+    except BaseException as e:
+        settle = not getattr(e, "ends_cleanup", False)
+        raise
+    finally:
+        if announce.built:
+            settled = False
+            try:
+                if settle:
+                    _settle_builder(say)
+                    settled = True
+            finally:
+                if not settled:
+                    _left_running(say)
+    return results
 
 
 def _left_running(say: Say) -> None:
@@ -1533,10 +1773,13 @@ def pending_work(plan: ImagePlan, rebuild: bool) -> str | None:
     if rebuild:
         return "build"
     if plan.kind == "shipped":
-        return "build" if _find(shipped_tag(plan.client, plan.packages))[0] is None else None
+        return ("build" if _find(shipped_tag(plan.client, plan.packages,
+                                             version=plan.version, sha256=plan.sha256))[0] is None
+                else None)
     digests: dict[str, str] = {}
     for b in plan.bases:
-        info, _ = _find(shipped_tag(b, plan.base_packages.get(b, [])))
+        bver, bsha = plan.base_versions.get(b, (None, None))
+        info, _ = _find(shipped_tag(b, plan.base_packages.get(b, []), version=bver, sha256=bsha))
         if info is None:
             return "build"
         digests[b] = info.digest
@@ -1553,27 +1796,28 @@ def _checks_path() -> Path:
 _GENERIC_COMMAND_HINT = "or set launch.container.clients.<client>.command."
 
 
-def _command_hint(line: str, client: str, *, runtime: bool) -> str:
+def _command_hint(line: str, client: str, *, runtime: bool | str) -> str:
     """The guest's message with the config key of this target in place of
-    the placeholder. A runtime agent's uv and sh come from its runtime, not
-    from its command, so the hint names the runtime key."""
+    the placeholder. A runtime agent's runtime tools and sh come from its
+    runtime, not from its command, so the hint names the runtime key."""
     if not line.endswith(_GENERIC_COMMAND_HINT):
         return line
     head = line[:-len(_GENERIC_COMMAND_HINT)]
     if runtime:
-        return f"{head}or remove {config_key(client, 'runtime')}, so the command runs as written, without uv."
+        what = "the Node.js runtime" if runtime == "node" else "uv"
+        return f"{head}or remove {config_key(client, 'runtime')}, so the command runs as written, without {what}."
     return f"{head}or set {config_key(client, 'command')}."
 
 
 def check_command(ready: ReadyImage, word: str, runtime_dir: str, *, shell: bool,
-                  say: Say = _say, runtime: bool = False) -> None:
+                  say: Say = _say, runtime: bool | str = False) -> None:
     """Confirm once per image and command that the command exists in the
     image and can run, by running ``gmlx-entry --check`` in it with no
     network. A shipped image running its own client skips the check. Under
     ``--shell`` a missing command, or one without the execute bit, only
     warns. Only a passed check is remembered. ``runtime`` marks a runtime
-    agent, whose command needs uv and sh, which the shipped runtime image
-    has."""
+    agent (``"python"`` or ``"node"``), whose command needs its runtime
+    binary and sh, which the shipped runtime image has."""
     if ready.kind == "shipped" and (runtime or word in (CLIENT_BINARY.get(ready.client),
                                                         RUNTIME_BINARY.get(ready.client))):
         return
@@ -1652,8 +1896,10 @@ def _verb(ready: ReadyImage) -> str:
 def describe(ready: ReadyImage, now: datetime | None = None) -> str:
     """The summary line that names the image by its readable reference,
     and the client version a shipped image installs, or the tool version of
-    a runtime image, such as ``with uv 0.12.22``."""
-    version = shipped_version(ready.client) if ready.kind == "shipped" else None
+    a runtime image, such as ``with uv 0.13.14``."""
+    kept_base = ready.tag.endswith(":base") and ready.version is None
+    version = (None if kept_base else (ready.version or shipped_version(ready.client))
+               if ready.kind == "shipped" else None)
     tool = RUNTIME_BINARY.get(ready.client, ready.client)
     line = f"[launch] image {ready.tag}" + (f" with {tool} {version}" if version else "")
     days = _age_days(ready, now)

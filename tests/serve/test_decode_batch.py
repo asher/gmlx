@@ -84,3 +84,33 @@ def test_stash_wrapper_clamps_full_width_prefill_group(monkeypatch):
     gen = ar.BatchGenerator(SimpleNamespace(), None,
                             completion_batch_size=32)
     assert gen.prefill_batch_size == 8
+
+
+def test_stash_wrapper_prefills_one_row_for_rows_apart_drafter(monkeypatch):
+    # A drafter that keeps rows apart (Qwen4ExpMTPDrafter, DFlash2Drafter)
+    # refuses a left-padded multi-row prefill capture, so BatchGenerator must
+    # prefill one request at a time even when completion_batch_size >
+    # prefill_batch_size and APC is disabled.
+    from gmlx._vendor.mlx_vlm.generate import ar
+
+    import gmlx.spec.engine as engine
+
+    class _BG:
+        def __init__(self, model, processor, **kwargs):
+            self.completion_batch_size = kwargs.get(
+                "completion_batch_size", 16)
+            self.prefill_batch_size = kwargs.get("prefill_batch_size", 8)
+            self.draft_model = kwargs.get("draft_model")
+
+    monkeypatch.setattr(ar, "BatchGenerator", _BG)
+    engine._install_apc_manager_stash()
+
+    apart = SimpleNamespace(keeps_rows_apart=True)
+    gen_apart = ar.BatchGenerator(
+        SimpleNamespace(), None, completion_batch_size=16, draft_model=apart)
+    assert gen_apart.prefill_batch_size == 1
+
+    shared = SimpleNamespace(keeps_rows_apart=False)
+    gen_shared = ar.BatchGenerator(
+        SimpleNamespace(), None, completion_batch_size=16, draft_model=shared)
+    assert gen_shared.prefill_batch_size == 8

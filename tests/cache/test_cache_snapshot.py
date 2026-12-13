@@ -1188,5 +1188,39 @@ def test_owned_server_rounds_releases_request_state_on_finish(monkeypatch):
     gen.close()
 
 
+def test_held_state_and_clone_preserve_arrays_cache_pooled(monkeypatch):
+    from gmlx.cache import kv_cache as kvc
+    from gmlx.cache.kv_cache import ArraysCache
+    from gmlx.cache.snapshot import _clone_single_row, _held_state
+
+    monkeypatch.setattr(kvc, "_arrays_pool_enabled", lambda: True)
+    pooled = ArraysCache(size=2, pooled=True)
+    pooled[0] = mx.zeros((1, 2, 4))
+    pooled[1] = mx.zeros((1, 2, 4, 4))
+    mx.eval(pooled[0], pooled[1])
+
+    targets = []
+    held = _held_state(pooled, targets)
+    assert held._pooled is True
+    cloned = _clone_single_row(held)
+    assert cloned is not None and cloned._pooled is True
+
+    plain = ArraysCache(size=2, pooled=False)
+    plain[0] = mx.zeros((1, 2, 4))
+    plain[1] = mx.zeros((1, 2, 4, 4))
+    mx.eval(plain[0], plain[1])
+    held_plain = _held_state(plain, [])
+    assert held_plain._pooled is False
+    cloned_plain = _clone_single_row(held_plain)
+    assert cloned_plain is not None and cloned_plain._pooled is False
+
+    # When pooling is disabled, _held_state and _clone_single_row do not re-enable it.
+    monkeypatch.setattr(kvc, "_arrays_pool_enabled", lambda: False)
+    held_off = _held_state(pooled, [])
+    assert held_off._pooled is False
+    cloned_off = _clone_single_row(held)
+    assert cloned_off is not None and cloned_off._pooled is False
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

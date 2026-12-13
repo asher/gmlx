@@ -17,6 +17,7 @@ in [a JSON file](benchmarks.json), and the
 - [Methodology](#methodology)
 - [Model provenance](#model-provenance)
 - [Per-model detail](#per-model-detail)
+- [Qwen4-35B-A3B on M5 Ultra](#qwen4-35b-a3b-on-m5-ultra)
 - [Image generation](#image-generation)
 - [Serving measurements](#serving-measurements)
 - [KV cache fidelity](#kv-cache-fidelity)
@@ -384,6 +385,116 @@ native-head run.
 | 67k | 36.8 (36.4-37.6) | 51.4 (47.7-58.1) | 1.40x | 1447.8 (1408.1-1489.7) |
 | 110k | 31.7 (31-32.4) | 49.8 (46-55.4) | 1.57x | 1379.9 (1354.6-1461.2) |
 | 200k | 25.3 (25.3-25.6) | 46.8 (44.9-49.7) | 1.85x | 1250 (1234.9-1275.6) |
+
+## Qwen4-35B-A3B on M5 Ultra
+
+Five quants of Qwen4-35B-A3B were measured through the HTTP SSE API on an
+Apple M5 Ultra. Every cell lives in [benchmarks.json](benchmarks.json) under
+`qwen4_35b_a3b_m5_ultra` and renders through `bench/plot-bench.py quant-matrix`.
+
+| Item | Setting |
+|---|---|
+| Hardware | Apple M5 Ultra with 256 GB of unified memory (Mac Studio). |
+| Builds | gmlx `0.5.12+#333`, mlx-kquant `0.5.21+#146` (shipped as `0.5.22`) and mlx `0.32.3`. |
+| Rounds | Two mirrored rounds (forward quant order in round 0, reversed in round 1), decode batch 16. |
+| Prompt corpus | Synthetic technical prefix corpus with coding task tails through the chat template, end-of-sequence ignored. |
+| Sampling | Recommended (temperature 0.6, top-p 0.95, top-k 20) and greedy (temperature 0.0). |
+| Cold prefill | Single stream, prompt cache off, no drafter, unique-nonce prompts (1,043, 65,094 and 130,240 tokens), greedy, 16 output tokens. |
+| Single-stream speculative | Warm prompt-cache prefixes at 1k, 64k and 128k with native MTP or Q8_0 DFlash 2. Output 192, 160 and 128 tokens. |
+| Batched decode | 8 and 16 streams with native MTP (parks to plain decode past 8), recommended sampling, 288 output tokens per stream. |
+
+The overview chart compares cold prefill, single-stream MTP decode and batched
+decode at 8 and 16 streams across all five quants and three context depths.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/perf/qwen4-35b-a3b-m5-ultra-overview-dark.svg">
+  <img src="assets/perf/qwen4-35b-a3b-m5-ultra-overview.svg" alt="Qwen4-35B-A3B on M5 Ultra overview across cold prefill, single-stream MTP, and 8 and 16 stream decode">
+</picture>
+
+### Quants and drafter
+
+| Quant | Size | GGUF file | Source |
+|---|--:|---|---|
+| UD-Q4_K_S | 31.8 GiB | `Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf` | [HF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
+| UD-Q6_K_XL | 48.6 GiB | `Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf` | [HF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
+| Planar-I8 | 54.0 GiB | `Qwen4-35B-A3B-Planar-I8-g0.gguf` | Converted from Q8_0 (`--group-size 0`), see [Planar INT8 GGUFs](planar-int8.md) |
+| Q8_0 | 55.9 GiB | `Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` | [HF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
+| UD-Q8_K_XL | 58.0 GiB | `Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf` | [HF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
+| DFlash 2 drafter | Q8_0 | `incoai-dflash2-Qwen4-35B-A3B-Q8_0.gguf` | [HF](https://huggingface.co/foobarbif/incoai-Qwen4-35B-A3B-DFlash2-GGUF) |
+
+### Cold prefill
+
+The chart below pairs the two compute- and bandwidth-bound ends of the matrix:
+cold prefill throughput and 16-stream consecutive decode.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/perf/qwen4-35b-a3b-m5-ultra-consecutive-dark.svg">
+  <img src="assets/perf/qwen4-35b-a3b-m5-ultra-consecutive.svg" alt="Qwen4-35B-A3B on M5 Ultra cold prefill and 16-stream consecutive decode across five quants">
+</picture>
+
+Median prefill tokens per second with prompt caching disabled (lowest and
+highest sample in parentheses) and median 128k time to first token.
+
+| Quant | Size | 1k (1,043 tok) | 64k (65,094 tok) | 128k (130,240 tok) | 128k TTFT |
+|---|--:|--:|--:|--:|--:|
+| UD-Q4_K_S | 31.8 GiB | 6457.6 (6412.6-6502.5) | 10645.6 (10619.3-10671.8) | 10324.3 (10303.5-10345.2) | 12.61 s |
+| UD-Q6_K_XL | 48.6 GiB | 6114.5 (6055.4-6173.5) | 10493.2 (10475.7-10510.8) | 10145.7 (10108.6-10182.8) | 12.84 s |
+| Planar-I8 | 54.0 GiB | 7153.9 (7051.3-7256.5) | 13311.9 (13271.8-13352) | 12774 (12710.9-12837.2) | 10.20 s |
+| Q8_0 | 55.9 GiB | 6200.7 (6109.4-6292) | 10545 (10486.8-10603.3) | 10239.8 (10195.6-10283.9) | 12.72 s |
+| UD-Q8_K_XL | 58.0 GiB | 5835.6 (5781.9-5889.2) | 10444.4 (10431.7-10457.1) | 10097.6 (10077.5-10117.8) | 12.90 s |
+
+### Single-stream speculative decode
+
+Median decode tokens per second on a single stream (lowest and highest sample
+in parentheses) with the native MTP head and the Q8_0 DFlash 2 drafter.
+Recommended sampling ran five coding prompts per round (n=10), and greedy
+ran three prompts per round at 1k (n=6) and two at 64k and 128k (n=4).
+
+| Quant | Depth | MTP rec | MTP greedy | DFlash 2 rec | DFlash 2 greedy |
+|---|---|--:|--:|--:|--:|
+| UD-Q4_K_S | 1k | 225.9 (207.9-244.2) | 255.8 (235.4-259.4) | 218.1 (189.9-265.7) | 228.6 (220.2-244.8) |
+| UD-Q4_K_S | 64k | 192 (184.3-213.9) | 214.5 (207.9-217.6) | 189.4 (173.3-225.9) | 193.1 (175.3-209.2) |
+| UD-Q4_K_S | 128k | 175.5 (161.4-184.3) | 188 (172-193) | 173 (165.5-192.4) | 176.4 (169.4-191.1) |
+| UD-Q6_K_XL | 1k | 223.7 (200.2-237.5) | 246.3 (226.8-253.8) | 210.5 (192.3-236) | 234.5 (211.2-242) |
+| UD-Q6_K_XL | 64k | 182.8 (170.9-204.6) | 190.6 (178.8-213.7) | 186.2 (159.5-208.8) | 223.6 (186.7-228.1) |
+| UD-Q6_K_XL | 128k | 167.9 (152.5-190.5) | 176.7 (174.9-185.1) | 165 (147-175.3) | 174.5 (164.9-182.5) |
+| Planar-I8 | 1k | 216 (189.7-240.8) | 235 (220.3-253.5) | 199.5 (178.6-247.9) | 211 (193.9-249.6) |
+| Planar-I8 | 64k | 172.9 (148-202.2) | 187.6 (183.4-210.4) | 172.3 (158.8-191.9) | 191.7 (181.2-197.6) |
+| Planar-I8 | 128k | 165.7 (145.8-172.6) | 176.6 (162.5-190) | 160 (148.4-170.5) | 152.9 (149.1-158.2) |
+| Q8_0 | 1k | 211.1 (191.1-227.5) | 236.8 (216.7-254.6) | 205.7 (188.2-244) | 219.4 (208.7-254.2) |
+| Q8_0 | 64k | 186.6 (172.5-198.9) | 199.9 (194.9-207.1) | 175.9 (149.5-202.3) | 192.2 (185.7-209.5) |
+| Q8_0 | 128k | 173.8 (156.5-178.4) | 182.2 (173.6-202.5) | 164.5 (155.8-197.1) | 174.5 (170-180.7) |
+| UD-Q8_K_XL | 1k | 183.3 (163.9-202.1) | 195.2 (190-209.9) | 173.3 (159.3-197.3) | 186.6 (170.1-202.1) |
+| UD-Q8_K_XL | 64k | 161.9 (146-180.9) | 186.4 (174.6-200.3) | 155.9 (141.3-175.2) | 171.4 (168.5-177.1) |
+| UD-Q8_K_XL | 128k | 163.9 (140-178.3) | 164.9 (144-165.9) | 152.4 (135.8-178.3) | 161.9 (154.9-172.2) |
+
+### Batched decode at 8 and 16 streams
+
+Aggregate decode tokens per second across all active streams during full
+overlap, excluding prefill and the drain tail (lowest and highest round in
+parentheses). Runs used cold 1k shared prefixes and pre-warmed 64k and 128k
+shared prefixes. Client-side SSE token arrivals were timed after all streams
+finished prefill and before any stream finished decoding, skipping the first
+0.5 s of overlap for the settled column and taking the maximum 1.0 s rolling
+window for the peak column.
+
+| Quant | Depth | 8 streams settled | 8 streams peak | 16 streams settled | 16 streams peak |
+|---|---|--:|--:|--:|--:|
+| UD-Q4_K_S | 1k | 658.9 (658.3-659.6) | 683.8 (680.3-687.3) | 976.8 (976.1-977.5) | 1024.4 (1024.2-1024.7) |
+| UD-Q4_K_S | 64k | 597.8 (596.6-599) | 608.3 (608.3-608.3) | 881.1 (878.3-883.8) | 904.4 (896.6-912.2) |
+| UD-Q4_K_S | 128k | 554.6 (547.8-561.4) | 584.8 (584.5-585) | 841.1 (837.4-844.8) | 863.5 (863.4-863.6) |
+| UD-Q6_K_XL | 1k | 601.9 (600.1-603.6) | 624.5 (624-625) | 895.3 (895-895.6) | 944 (943.2-944.8) |
+| UD-Q6_K_XL | 64k | 552 (550.7-553.3) | 560.4 (560.2-560.5) | 812.6 (811.1-814.2) | 839.7 (832-847.4) |
+| UD-Q6_K_XL | 128k | 513.9 (509.4-518.3) | 540.4 (536.7-544) | 779.1 (775.2-783.1) | 808.3 (800.3-816.2) |
+| Planar-I8 | 1k | 542.3 (542.2-542.4) | 564.1 (560-568.2) | 782.3 (781.1-783.6) | 831.8 (831.5-832) |
+| Planar-I8 | 64k | 492.1 (488.7-495.6) | 510.6 (509.2-512) | 719.2 (718.9-719.5) | 752.4 (752-752.8) |
+| Planar-I8 | 128k | 466.9 (465.5-468.4) | 496.2 (496.2-496.2) | 693 (692.7-693.2) | 720.5 (720.2-720.8) |
+| Q8_0 | 1k | 561.5 (560.9-562.1) | 577.1 (576-578.3) | 826.2 (824.6-827.9) | 880 (880-880) |
+| Q8_0 | 64k | 514.6 (510.5-518.6) | 528.1 (528-528.2) | 758 (757.1-758.9) | 792.4 (784.7-800.2) |
+| Q8_0 | 128k | 479.2 (474.2-484.1) | 504.1 (504-504.2) | 727.5 (725.1-730) | 752.2 (752.2-752.3) |
+| UD-Q8_K_XL | 1k | 520.4 (517.6-523.2) | 536.4 (536-536.7) | 758.9 (757.5-760.3) | 808.1 (800.2-816) |
+| UD-Q8_K_XL | 64k | 476.7 (475-478.5) | 484.2 (480.2-488.2) | 594 (592.2-595.8) | 624.1 (624-624.1) |
+| UD-Q8_K_XL | 128k | 449.3 (443.1-455.4) | 472.3 (472.2-472.4) | 672.6 (671.3-674) | 699.9 (695.3-704.5) |
 
 ## Image generation
 

@@ -538,3 +538,221 @@ def test_hc_fold_kq_half_streams_and_fused_qsa_verify():
             y_got = y_got.resolve()
         mx.eval(y_ref, y_got)
         assert _rel(y_got, y_ref) < 3e-2, f"step={step_i}"
+
+
+@pytest.mark.skipif(not GPU_AVAILABLE, reason="Metal kernels run on GPU only.")
+def test_hc_tiled_32_rows_and_batched_gdn_verify_fold(monkeypatch):
+    """Tiled kq.hc_lowrank_mix (rows <= 32) enables HyperConnection.__call__,
+    fold_kq, and _fused_gdn_verify at B=8, T=4 (32 verify rows)."""
+    import mlx_kquant as kq
+    from mlx_kquant.nn import KQuantLinear
+    from gmlx.cache.kv_cache import ArraysCache
+
+    if qm._kq_hc_mix_max_rows() < 32:
+        pytest.skip("requires mlx-kquant with tiled hc_lowrank_mix (rows <= 256)")
+    monkeypatch.setattr(qm, "_VERIFY_BLOCKED", False)
+    monkeypatch.setattr(qm, "_FUSED_LIMITS", (4096, 256 << 20))
+
+    B, T, hc, D, lr = 8, 4, 4, 256, 64
+    K = hc * D
+    rng = np.random.default_rng(932)
+
+    def _mk_hc():
+        mod = qm.HyperConnection(hidden=D, lowrank=lr, hc=hc, eps=1e-6)
+        mod.norm.weight = mx.array(
+            (rng.standard_normal((K,)) * 0.2 + 1.0).astype(np.float32)
+        ).astype(mx.bfloat16)
+        down = KQuantLinear(K, lr, bias=False, codec="q8_0")
+        down.weight = kq.quantize(
+            mx.array((rng.standard_normal((lr, K)) * 0.05).astype(np.float32)), "q8_0"
+        )[0]
+        up = KQuantLinear(lr, K, bias=False, codec="q8_0")
+        up.weight = kq.quantize(
+            mx.array((rng.standard_normal((K, lr)) * 0.05).astype(np.float32)), "q8_0"
+        )[0]
+        mod.down, mod.up = down, up
+        mod.inject.weight = mx.array(
+            (rng.standard_normal((hc, K)) * 0.05).astype(np.float32)
+        )
+        mod.eval()
+        return mod
+
+    hc_mod = _mk_hc()
+    h = mx.array((rng.standard_normal((B, T, hc, D)) * 0.3).astype(np.float32))
+    out = mx.array((rng.standard_normal((B, T, D)) * 0.3).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    prev_inj = mx.array(rng.uniform(0.1, 1.9, size=(B, T, hc)).astype(np.float32))
+    mx.eval(h, out, prev_inj, hc_mod.parameters())
+
+    # fold_kq at B*T = 32 matches _hc_combine + plain HyperConnection.__call__
+    # on both float32 and bfloat16 streams.
+    for h_in in (h, h.astype(mx.bfloat16)):
+        got = hc_mod.fold_kq(h_in, out, prev_inj)
+        assert got is not None
+        hn_g, mix_g, inj_g = got
+        hn_r = qm._hc_combine(h_in, out, prev_inj, kern=True)
+        mix_r, inj_r = hc_mod(hn_r)
+        mx.eval(hn_g, mix_g, inj_g, hn_r, mix_r, inj_r)
+        assert _rel(hn_g, hn_r) < 1e-2
+        assert _rel(mix_g, mix_r) < 2e-2
+        assert _rel(inj_g, inj_r) < 1e-2
+
+    # _fused_gdn_verify at B=8, T=4 (32 rows) with pend=True + kq_fold=True.
+    args = qm.ModelArgs(
+        hidden_size=D,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        layer_types=["linear_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        rms_norm_eps=1e-6,
+        vocab_size=64,
+        hc_count=hc,
+        hc_lowrank=lr,
+        num_experts=0,
+    )
+    layer = qm.DecoderLayer(args, layer_idx=0)
+    layer.set_dtype(mx.bfloat16)
+    layer.hc_attn = hc_mod
+    layer.hc_ffn = _mk_hc()
+    layer.linear_attn._fused_verify = True
+    layer.linear_attn._verify_v2 = True
+    layer.eval()
+    mx.eval(layer.parameters())
+
+    c_ref = ArraysCache(size=2)
+    c_got = ArraysCache(size=2)
+    # Seed conv + recurrent state (verify only records once cache is populated).
+    seed_h = h[:, :1]
+    mx.eval(
+        layer(seed_h, None, mask=None, cache=c_ref),
+        layer(seed_h, None, mask=None, cache=c_got),
+    )
+    pend_hits = 0
+    for step_i in range(5):
+        sink_r, sink_g = [], []
+        hn_in = qm._hc_combine(h, out, prev_inj)
+        y_ref = layer(hn_in, None, mask=None, cache=c_ref, gdn_sink=sink_r)
+        y_got = qm._fused_gdn_verify(
+            layer, qm._Pending(h, out, prev_inj), c_got, sink_g,
+            pend=True, kq_fold=True,
+        )
+        if y_got is None:
+            y_got = layer(hn_in, None, mask=None, cache=c_got, gdn_sink=sink_g)
+        else:
+            assert isinstance(y_got, qm._Pending)
+            pend_hits += 1
+            y_got = y_got.resolve()
+        mx.eval(y_ref, y_got)
+        assert _rel(y_got, y_ref) < 3e-2, f"step={step_i}"
+    assert pend_hits >= 2
+    recs = vars(layer).get("_verify_fused")
+    assert recs is not None and any(isinstance(v, tuple) for v in recs[1].values())
+
+
+@pytest.mark.skipif(not GPU_AVAILABLE, reason="Metal kernels run on GPU only.")
+def test_bound_gdn_chain_runs_with_dflash_capture_ids(monkeypatch):
+    """Non-empty cap_ids (e.g. DFlash2 parked plain decode) still runs the
+    bound GDN chain on non-captured layers and preserves exact capture taps."""
+    import mlx_kquant as kq
+    from gmlx.cache.kv_cache import ArraysCache
+    from gmlx.models.qwen4_exp import verify_bound as vb
+
+    if not hasattr(kq, "bound_call_chain"):
+        pytest.skip("requires mlx-kquant with bound_call_chain")
+
+    args = qm.ModelArgs(
+        hidden_size=128,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        layer_types=[
+            "linear_attention",
+            "linear_attention",
+            "linear_attention",
+            "full_attention",
+        ],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        partial_rotary_factor=0.5,
+        mrope_section=[6, 5, 5],
+        indexer_n_heads=2,
+        indexer_head_dim=32,
+        indexer_budget=64,
+        compress_ratios=[0, 0, 0, 16],
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        rms_norm_eps=1e-6,
+        vocab_size=64,
+        hc_count=4,
+        hc_lowrank=32,
+        num_experts=0,
+    )
+    model = qm.Qwen4ExpModel(args)
+    model.set_dtype(mx.bfloat16)
+    for layer in model.layers:
+        if layer.is_linear:
+            layer.linear_attn._fused_decode = True
+            layer.linear_attn._fused_verify = True
+            layer.linear_attn._verify_v2 = True
+    model.eval()
+    mx.eval(model.parameters())
+
+    B = 4
+    c_ref = [
+        ArraysCache(size=2),
+        ArraysCache(size=2),
+        ArraysCache(size=2),
+        qm.BatchQSAKVCache([qm.QSAKVCache(ratio=16) for _ in range(B)]),
+    ]
+    c_got = [
+        ArraysCache(size=2),
+        ArraysCache(size=2),
+        ArraysCache(size=2),
+        qm.BatchQSAKVCache([qm.QSAKVCache(ratio=16) for _ in range(B)]),
+    ]
+    mx.random.seed(71)
+    toks0 = mx.random.randint(0, 64, (B, 4), dtype=mx.int32)
+    mx.eval(model(toks0, cache=c_ref), model(toks0, cache=c_got))
+
+    chain_consumed = []
+    real_chain = qm._try_bound_gdn_chain
+
+    def spy_chain(*a, **k):
+        res = real_chain(*a, **k)
+        chain_consumed.append(res[0])
+        return res
+
+    monkeypatch.setattr(qm, "_VERIFY_BLOCKED", False)
+    monkeypatch.setattr(qm, "_FUSED_LIMITS", (4096, 256 << 20))
+    monkeypatch.setattr(vb, "_kq_mod", [None])
+    monkeypatch.setattr(qm, "_try_bound_gdn_chain", spy_chain)
+    monkeypatch.setattr(vb, "_DECODE_MODE", 1)
+    monkeypatch.setenv("KQ_FUSED_DIRECT_ANY", "1")
+    cap_ids = frozenset({2, 3})
+    was_ec = kq.env_cache(True)
+    try:
+        for step in range(5):
+            tok = mx.random.randint(0, 64, (B, 1), dtype=mx.int32)
+            caps_ref, caps_got = [], []
+            monkeypatch.setattr(qm, "_DECODE_FUSED", False)
+            out_ref = model(tok, cache=c_ref, capture=(cap_ids, caps_ref))
+            monkeypatch.setattr(qm, "_DECODE_FUSED", True)
+            out_got = model(tok, cache=c_got, capture=(cap_ids, caps_got))
+            vb.wait()
+            mx.eval(out_ref, out_got, *caps_ref, *caps_got)
+            assert len(caps_ref) == 2 and len(caps_got) == 2
+            assert _rel(out_got, out_ref) < 2e-2, f"out step={step}"
+            for ci in range(2):
+                assert _rel(caps_got[ci], caps_ref[ci]) < 2e-2, f"cap={ci} step={step}"
+    finally:
+        vb.wait()
+        kq.env_cache(was_ec)
+    assert any(c >= 2 for c in chain_consumed)

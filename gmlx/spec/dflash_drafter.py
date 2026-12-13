@@ -346,6 +346,7 @@ def head_rows(head, x: mx.array, lo: int, hi: int) -> Optional[mx.array]:
 
 
 _KQ_BOUNDS: list = []
+_KQ_BOUNDS_WIN: list = []
 
 
 def _kq_bounds():
@@ -363,6 +364,23 @@ def _kq_bounds():
             fn = None
         _KQ_BOUNDS.append(fn)
     return _KQ_BOUNDS[0]
+
+
+def _kq_bounds_window() -> bool:
+    """Whether kq.sdpa_fa_verify accepts a causal sliding window."""
+    if not _KQ_BOUNDS_WIN:
+        ok = False
+        fn = _kq_bounds()
+        if fn is not None:
+            try:
+                z = mx.zeros((1, 1, 2, 64), dtype=mx.float16)
+                b = mx.array([0], dtype=mx.int32)
+                fn(z, z, z, 1.0, 2, starts=b, ends=b, window=2)
+                ok = True
+            except (TypeError, ValueError, RuntimeError):
+                ok = False
+        _KQ_BOUNDS_WIN.append(ok)
+    return _KQ_BOUNDS_WIN[0]
 
 
 def _in_place_ready() -> bool:
@@ -383,19 +401,27 @@ def _bounded_ok(q: mx.array, k: mx.array, v: mx.array) -> bool:
             and (hq // kv) * L <= 64 and _in_place_ready())
 
 
-def _bounded_sdpa(q, k, v, scale: float, starts: mx.array,
-                  ends: mx.array) -> mx.array:
+def _bounded_sdpa(q, k, v, scale: float, starts: Optional[mx.array],
+                  ends: Optional[mx.array], window: int = 0) -> mx.array:
     """Attention of ``q`` [1, Hq, L, D] over keys ``[starts, ends)`` of
     ``k``/``v``, causal at the end: row ``i`` sees keys below
-    ``ends - L + 1 + i``."""
+    ``ends - L + 1 + i``, optionally clamped below by ``window``."""
     B, hq, L, D = q.shape
     kv = int(k.shape[1])
     qf = mx.contiguous(q).reshape(B, kv, (hq // kv) * L, D)
-    o = _kq_bounds()(qf, k, v, scale, L, starts=starts, ends=ends)
+    kw: dict[str, Any] = {}
+    if starts is not None:
+        kw["starts"] = starts
+    if ends is not None:
+        kw["ends"] = ends
+    if window > 0:
+        kw["window"] = int(window)
+    o = _kq_bounds()(qf, k, v, scale, L, **kw)
     return o.reshape(B, hq, L, D)
 
 
 _PLACES: list = [None]
+_CAUSAL_PLACES: list = [None]
 
 
 def _counted_places(counted, idx: int, L: int, w1: int) -> tuple:
@@ -412,6 +438,28 @@ def _counted_places(counted, idx: int, L: int, w1: int) -> tuple:
     rows = (live - w1) + mx.arange(L - 2, -1, -1, dtype=mx.int32)
     out = (live, rows, most - d, (w1 + most + L) - d)
     _PLACES[0] = (dead, key, out)
+    return out
+
+
+def _counted_causal_places(counted, idx: int, L: int, w1: int,
+                           short: bool) -> tuple:
+    """GPU scalars of a causal counted draft's in-place layout, shared across
+    layers: ``(live, starts, ends)``."""
+    dead, most = counted
+    key = (idx, L, w1, most, short)
+    m = _CAUSAL_PLACES[0]
+    if m is not None and m[0] is dead and m[1] == key:
+        return m[2]
+    d = mx.array(dead).astype(mx.int32).reshape(1)
+    live = idx - d
+    if short:
+        starts = mx.zeros((1,), dtype=mx.int32)
+        ends = live + L
+    else:
+        starts = most - d
+        ends = (w1 + most + L) - d
+    out = (live, starts, ends)
+    _CAUSAL_PLACES[0] = (dead, key, out)
     return out
 
 
@@ -785,6 +833,54 @@ class CandidateSelector(nn.Module):
         succ = self.successor_codebook(cands).astype(unary.dtype)          # [L, k, r]
         pred0 = self.predecessor_codebook(anchor.reshape(1)).astype(unary.dtype)
         return cands, unary, hp, succ, pred0
+
+    def walk_batch_greedy(self, hidden: mx.array, logits: mx.array,
+                          anchors: mx.array, skip: Optional[tuple] = None):
+        """Batched greedy selector walk across ``B`` rows [B, L, H] /
+        [B, L, V_eff] / anchors [B]. Batches top-k, hidden projection and
+        codebook lookups once, then runs the walk kernel per row. Returns
+        tokens [B, L], or None when the per-row path must run."""
+        kerns = _lattice_walk_kernels() if _WALK_KERNEL and _LATTICE_WALK else None
+        B, L = int(logits.shape[0]), int(logits.shape[1])
+        k = self.top_k
+        if (kerns is None or B < 2 or L < 2 or not 2 <= k <= 64
+                or logits.dtype not in _CONV_DTYPES):
+            return None
+        flat_logits = logits.reshape(B * L, -1)
+        if _LATTICE_TOPK and flat_logits.shape[-1] >= topk.HIER_MIN_V:
+            cols = topk.topk_ids(flat_logits, k)
+        else:
+            cols = mx.argpartition(flat_logits, -k, axis=-1)[..., -k:]
+        unary = mx.take_along_axis(flat_logits, cols, axis=-1).reshape(B, L, k)
+        cands = cols
+        if skip is not None:
+            lo, hi = skip
+            cands = cols + (cols >= lo).astype(cols.dtype) * (hi - lo)
+        cands = cands.reshape(B, L, k)
+        hp = self.hidden_projection(hidden).astype(unary.dtype)
+        rank = int(hp.shape[-1])
+        if rank > _LWALK_MAX_RANK:
+            return None
+        succ = self.successor_codebook(cands).astype(unary.dtype)
+        pred0 = self.predecessor_codebook(anchors.reshape(B)).astype(unary.dtype)
+        preds = self.predecessor_codebook(cands[:, :-1]).astype(unary.dtype)
+        par = mx.array([1.0, 0.0, 0.0, -math.inf, self.score_cap],
+                       dtype=mx.float32)
+        shapes: list[tuple[int, ...]] = [(L,), (L,), (L,), (1,)]
+        dtypes = [cands.dtype, mx.int32, mx.float32, mx.int32]
+        tmpl = [("T", unary.dtype), ("L", L), ("K", k), ("R", rank),
+                ("TOPK", 0), ("TG", _LWALK_TG)]
+        kern = kerns[False]  # pyright: ignore[reportIndexIssue]
+        toks = []
+        for r in range(B):
+            out = kern(  # pyright: ignore[reportCallIssue]
+                inputs=[unary[r], hp[r], succ[r], pred0[r:r + 1], preds[r],
+                        cands[r], par],
+                template=tmpl,
+                grid=(_LWALK_TG, 1, 1), threadgroup=(_LWALK_TG, 1, 1),
+                output_shapes=shapes, output_dtypes=dtypes)
+            toks.append(out[0])
+        return mx.stack(toks, axis=0)
 
     def walk(self, hidden: mx.array, logits: mx.array, anchor: mx.array,
              skip: Optional[tuple] = None, floor: float = 0.0, proposal=None):
@@ -1352,10 +1448,27 @@ class DFlashAttention(nn.Module):
                     cache.values[..., a:b, :], "causal", True)
         if idx + L > cap:
             return None
+        if (self.is_causal and window is not None and L > 1 and sinks is None
+                and self.context_window is None
+                and int(window) >= L
+                and idx + L - 1 >= int(window)
+                and _bounded_ok(q, k, v) and _kq_bounds_window()):
+            cache.keys[..., idx:idx + L, :] = k
+            cache.values[..., idx:idx + L, :] = v
+            lo_c = max(0, lo)
+            return (q, cache.keys[..., lo_c:idx + L, :],
+                    cache.values[..., lo_c:idx + L, :],
+                    (None, None, int(window)), False)
         cache.keys[..., idx:idx + L, :] = k
         cache.values[..., idx:idx + L, :] = v
-        mask = block_attention_mask(idx, L, window, self.is_causal,
-                                    self.context_window)
+        open_window = window is None or idx + L - 1 < int(window)
+        open_context = (self.context_window is None
+                        or idx <= int(self.context_window))
+        if self.is_causal and open_window and open_context:
+            mask: Any = "causal"
+        else:
+            mask = block_attention_mask(idx, L, window, self.is_causal,
+                                        self.context_window)
         return (q, cache.keys[..., :idx + L, :], cache.values[..., :idx + L, :],
                 mask, False)
 
@@ -1368,6 +1481,10 @@ class DFlashAttention(nn.Module):
                 or cache.keep or cache.keys is None
                 or "sinks" in self or self.context_window is not None
                 or self.sliding_window is None):
+            return False
+        dt = self.k_norm.weight.dtype
+        if (dt in (mx.float16, mx.bfloat16)
+                and (cache.keys.dtype != dt or cache.values.dtype != dt)):
             return False
         idx, cap = int(cache._idx) + ahead, int(cache.keys.shape[2])
         if idx - most - (int(self.sliding_window) - 1) < 0:
@@ -1397,12 +1514,26 @@ class DFlashAttention(nn.Module):
             return None
         if idx - most - w1 < 0:
             # A ring shorter than the window (GMLX_DFLASH_COUNTED_SHORT):
-            # the plain draft's keys in its order, every ring row then the
-            # block, with the ``dead`` rows before the block masked out.
-            # The plain draft has ``dead`` keys fewer, so this equals it to
-            # rounding only. The ring is not written.
+            # causal blocks write only L rows at live and attend in place with
+            # kq.sdpa_fa_verify when supported; otherwise fall back to the
+            # masked form.
             if not _COUNTED_SHORT:
                 return None
+            if (self.is_causal and _COUNTED_GATHER and L > 1
+                    and idx + L <= int(cache.keys.shape[2])
+                    and _bounded_ok(q, k, v)
+                    and (idx + L - 1 < w1 + 1
+                         or (w1 >= L - 1 and _kq_bounds_window()))):
+                live, starts, ends = _counted_causal_places(
+                    counted, idx, L, w1, True)
+                for name, blk in (("keys", k), ("values", v)):
+                    buf = getattr(cache, name)
+                    setattr(cache, name,
+                            mx.slice_update(buf, blk, live, axes=(2,)))
+                win = (w1 + 1) if idx + L - 1 >= w1 + 1 else 0
+                return (q, cache.keys[..., :idx + L, :],
+                        cache.values[..., :idx + L, :],
+                        (starts, ends, win), False)
             live = idx - dead
             col = mx.arange(idx + L)[None, :]
             row = mx.arange(L)[:, None]
@@ -1413,6 +1544,18 @@ class DFlashAttention(nn.Module):
             return (q, mx.concatenate([cache.keys[..., :idx, :], k], axis=2),
                     mx.concatenate([cache.values[..., :idx, :], v], axis=2),
                     mask, False)
+        if (self.is_causal and _COUNTED_GATHER and L > 1
+                and w1 >= L - 1
+                and idx + L <= int(cache.keys.shape[2])
+                and _bounded_ok(q, k, v) and _kq_bounds_window()):
+            live, starts, ends = _counted_causal_places(
+                counted, idx, L, w1, False)
+            for name, blk in (("keys", k), ("values", v)):
+                buf = getattr(cache, name)
+                setattr(cache, name, mx.slice_update(buf, blk, live, axes=(2,)))
+            a, b = idx - most - w1, idx + L
+            return (q, cache.keys[..., a:b, :], cache.values[..., a:b, :],
+                    (starts, ends, w1 + 1), False)
         gather = _COUNTED_GATHER and not self.is_causal
         if (gather and L > 1 and w1 >= L - 1
                 and idx + 2 * L - 1 <= int(cache.keys.shape[2])
@@ -1532,8 +1675,15 @@ class DFlashAttention(nn.Module):
                 ctx_len = int(ck.shape[2])
                 k = mx.concatenate([ck, k], axis=2)
                 v = mx.concatenate([cv, v], axis=2)
-            mask = block_attention_mask(ctx_len, L, self.sliding_window,
-                                        self.is_causal, self.context_window)
+            open_window = (self.sliding_window is None
+                           or ctx_len + L - 1 < int(self.sliding_window))
+            open_context = (self.context_window is None
+                            or ctx_len <= int(self.context_window))
+            if self.is_causal and open_window and open_context:
+                mask = "causal"
+            else:
+                mask = block_attention_mask(ctx_len, L, self.sliding_window,
+                                            self.is_causal, self.context_window)
         if isinstance(mask, tuple):
             o = _bounded_sdpa(q, k, v, self.scale, *mask)
         else:
@@ -1553,8 +1703,11 @@ class Qwen3MLP(nn.Module):
         self.down_proj = nn.Linear(hidden_dim, dim, bias=False)
         self.up_proj = nn.Linear(dim, hidden_dim, bias=False)
 
-    def __call__(self, x: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, *, wide_out: bool = False) -> mx.array:
         gate, up = _shared_input((self.gate_proj, self.up_proj), x)
+        if wide_out:
+            return self.down_proj(
+                swiglu(gate.astype(mx.float32), up.astype(mx.float32)))
         return self.down_proj(swiglu(gate, up))
 
 
@@ -1586,6 +1739,35 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
             config.hidden_size, config.conv_kernel_size, config.conv_group_size)
         self.mlp_conv = GroupedDynamicConv(
             config.hidden_size, config.conv_kernel_size, config.conv_group_size)
+
+    def _wide(self, h: mx.array) -> bool:
+        """Float32 residual stream in a float16 graph: sublayers run float16,
+        while conv finishes, MLP swiglu/down_proj and the residual stay wide."""
+        return (h.dtype == mx.float32
+                and self.input_layernorm.weight.dtype == mx.float16)
+
+    def _front(self, h: mx.array):
+        n1 = self.input_layernorm(h)
+        if self._wide(h):
+            n1 = n1.astype(mx.float16)
+        x, kern = self.attention_conv.prepare(n1)
+        q, k, v = self.self_attn._block_qkv(x)
+        return q, k, v, kern, x.dtype
+
+    def _back(self, o: mx.array, kern: mx.array, h: mx.array) -> mx.array:
+        B, L = int(h.shape[0]), int(h.shape[1])
+        ao = self.self_attn.o_proj(o.transpose(0, 2, 1, 3).reshape(B, L, -1))
+        if self._wide(h):
+            h2 = self.attention_conv.finish(
+                ao.astype(mx.float32), kern.astype(mx.float32), h)
+            xm, mk = self.mlp_conv.prepare(
+                self.post_attention_layernorm(h2).astype(mx.float16))
+            mo = self.mlp(xm, wide_out=True)
+            return self.mlp_conv.finish(
+                mo.astype(mx.float32), mk.astype(mx.float32), h2)
+        h2 = self.attention_conv.finish(ao, kern, h)
+        xm, mk = self.mlp_conv.prepare(self.post_attention_layernorm(h2))
+        return self.mlp_conv.finish(self.mlp(xm), mk, h2)
 
     def _fused_pair(self, h: mx.array):
         """Cached (front_id, back_id) kq.fuse_graph records for ``h``'s shape
@@ -1636,27 +1818,21 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
             return None
         if rec is False:
             table[key] = "plain"
-            B, L, _ = h.shape
             f_id = None
             try:
                 h_in = mx.zeros_like(h)
-                x, kern = self.attention_conv.prepare(self.input_layernorm(h_in))
-                q, k, v = self.self_attn._block_qkv(x)
+                q, k, v, kern, x_dtype = self._front(h_in)
                 f_id = kq.fuse_graph([h_in], [q, k, v, kern], direct=True)
-                o_in = mx.zeros(q.shape, dtype=x.dtype)
+                o_in = mx.zeros(q.shape, dtype=x_dtype)
                 k_in = mx.zeros_like(kern)
                 h_in2 = mx.zeros_like(h)
-                ao = self.self_attn.o_proj(
-                    o_in.transpose(0, 2, 1, 3).reshape(B, L, -1))
-                h2 = self.attention_conv.finish(ao, k_in, h_in2)
-                xm, mk = self.mlp_conv.prepare(self.post_attention_layernorm(h2))
-                h_out = self.mlp_conv.finish(self.mlp(xm), mk, h2)
+                h_out = self._back(o_in, k_in, h_in2)
                 b_id = kq.fuse_graph([o_in, k_in, h_in2], [h_out], direct=True)
             except (ValueError, RuntimeError, TypeError):
                 if f_id is not None and hasattr(kq, "fuse_release"):
                     kq.fuse_release(f_id)
                 return None
-            rec = (f_id, b_id, x.dtype)
+            rec = (f_id, b_id, x_dtype)
             table[key] = rec
         return rec
 
@@ -1667,11 +1843,9 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
             q, k, v, kernel = kq.fused_call(pair[0], [h])
             o = self.self_attn._attend(q, k, v, rope, cache, counted, pair[2])
             return kq.fused_call(pair[1], [o, kernel, h])[0]
-        x, kernel = self.attention_conv.prepare(self.input_layernorm(h))
-        h = self.attention_conv.finish(
-            self.self_attn.draft(x, rope, cache, counted), kernel, h)
-        x, kernel = self.mlp_conv.prepare(self.post_attention_layernorm(h))
-        return self.mlp_conv.finish(self.mlp(x), kernel, h)
+        q, k, v, kernel, dt = self._front(h)
+        o = self.self_attn._attend(q, k, v, rope, cache, counted, dt)
+        return self._back(o, kernel, h)
 
     def draft_rows(self, h: mx.array, rope, caches: list) -> mx.array:
         pair = self._fused_pair(h)
@@ -1683,11 +1857,12 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
                                         rope, c, None, pair[2])
                  for r, c in enumerate(caches)], axis=0)
             return kq.fused_call(pair[1], [o, kernel, h])[0]
-        x, kernel = self.attention_conv.prepare(self.input_layernorm(h))
-        h = self.attention_conv.finish(
-            self.self_attn.draft_rows(x, rope, caches), kernel, h)
-        x, kernel = self.mlp_conv.prepare(self.post_attention_layernorm(h))
-        return self.mlp_conv.finish(self.mlp(x), kernel, h)
+        q, k, v, kernel, dt = self._front(h)
+        o = mx.concatenate(
+            [self.self_attn._attend(q[r:r + 1], k[r:r + 1], v[r:r + 1],
+                                    rope, c, None, dt)
+             for r, c in enumerate(caches)], axis=0)
+        return self._back(o, kernel, h)
 
 
 # --- drafters -----------------------------------------------------------------
@@ -1918,10 +2093,24 @@ class DFlashDrafter(nn.Module):
         # buffer directly and would otherwise see the packed strides.
         return mx.contiguous(packed[..., self._hidden:])
 
+    def _encode_context(self, captures: mx.array) -> mx.array:
+        """Encode target captures into the drafter's ring dtype.
+
+        A target whose decode path emits float32 captures would otherwise run
+        KQuantLinear fc/k/v in bfloat16 while float16 norms promote keys to
+        float32, leaving a mixed ring that disagrees with float16 draft blocks.
+        Normalizing before the cast keeps large target residuals out of float16.
+        """
+        h_ctx = self.hidden_norm(self.fc(captures))
+        dt = self.hidden_norm.weight.dtype
+        if dt in (mx.float16, mx.bfloat16) and h_ctx.dtype != dt:
+            h_ctx = h_ctx.astype(dt)
+        return h_ctx
+
     def append_context(self, captures: mx.array, cache=None) -> None:
         """Encode committed positions and inject their K/V into the ring.
         ``cache`` names a parked row's ring instead of the live one."""
-        h_ctx = self.hidden_norm(self.fc(captures))
+        h_ctx = self._encode_context(captures)
         kv = self._context_kv(h_ctx)
         for layer, c, pair in zip(self.layers, self._cache if cache is None else cache, kv):
             layer.inject(h_ctx, self.rope, c, pair)
@@ -1942,10 +2131,19 @@ class DFlashDrafter(nn.Module):
 
     def _draft_hidden(self, tokens: mx.array, counted=None) -> mx.array:
         h = self._embed_input_tokens(tokens)
+        # DFlash 2 residual streams pass float16's 65504 ceiling; keep the
+        # residual in float32 while sublayers and the ring stay float16.
+        wide = (h.dtype == mx.float16
+                and bool(self.layers)
+                and isinstance(self.layers[0], DFlash2DecoderLayer)
+                and self.norm.weight.dtype == mx.float16)
+        if wide:
+            h = h.astype(mx.float32)
         for layer, c in zip(self.layers, self._cache):
             h = (layer.draft(h, self.rope, c) if counted is None
                  else layer.draft(h, self.rope, c, counted))
-        return self.norm(h)
+        out = self.norm(h)
+        return out.astype(mx.float16) if wide else out
 
     def _block_tokens(self, last_bonus, block_size: int, token_dtype) -> mx.array:
         if block_size > self._native_block_size:
@@ -2409,11 +2607,21 @@ class DFlash2Drafter(DFlashDrafter):
         for ring, t in zip(rows, bonus):
             _note_tokens(ring, [t])
         h = self._embed_input_tokens(block)
+        wide = h.dtype == mx.float16 and self.norm.weight.dtype == mx.float16
+        if wide:
+            h = h.astype(mx.float32)
         for li, layer in enumerate(self.layers):
             h = layer.draft_rows(h, self.rope, [ring[li] for ring in rows])
-        h = self.norm(h)[:, 1:]
+        h = self.norm(h)
+        if wide:
+            h = h.astype(mx.float16)
+        h = h[:, 1:]
         skip = self._head_skip_rows(rows)
         logits, skip = self._draft_logits(h, skip, use_skip=True)
+        batched = self.candidate_selector.walk_batch_greedy(
+            h, logits, block[:, 0], skip)
+        if batched is not None:
+            return batched
         out = [
             self._walk_greedy((h[r], logits[r], block[r, 0], skip), 0.0)[0]
             for r in range(B)
@@ -2438,7 +2646,7 @@ class DFlash2Drafter(DFlashDrafter):
         if not rows:
             return
         n = max(acc) + 1
-        h_ctx = self.hidden_norm(self.fc(self._captures(verify_hidden[:, :n])))
+        h_ctx = self._encode_context(self._captures(verify_hidden[:, :n]))
         kv = self._context_kv(h_ctx)
         for r, ring in enumerate(rows):
             if new_tokens[r]:

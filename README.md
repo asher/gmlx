@@ -122,7 +122,7 @@ install method, upgrading and
 ### Agents and containers
 
 - One-command setup with [`gmlx launch`](https://asher.github.io/gmlx/launch.html)
-  for 11 clients: Claude Code, OpenCode, pi, oh-my-pi, hermes, Goose,
+  for 12 clients: Claude Code, Codex, OpenCode, pi, oh-my-pi, hermes, Goose,
   aichat, Elia, Open WebUI, DeepSeek Harness and ComfyUI.
 - [Apple container mode](https://asher.github.io/gmlx/launch-container.html)
   (`--container`) runs clients or your own
@@ -152,18 +152,22 @@ install method, upgrading and
   alongside the base model and mixed per request.
 - Offline [distillation](https://asher.github.io/gmlx/distill.html) from a
   larger teacher GGUF into a small student LoRA.
-- Remote fit and codec checks before download (`gmlx validate`), KL
-  divergence scoring (`gmlx kld`) and residual-stream capture
-  (`gmlx capture`). See the [CLI reference](https://asher.github.io/gmlx/cli.html).
+- [Activation capture and steering](https://asher.github.io/gmlx/capture.html)
+  for linear probing, closed-form LoRA editing on dense and MoE models, and
+  KL divergence drift checks (`gmlx capture`, `gmlx kld`), plus remote fit
+  and codec checks before download (`gmlx validate`). See the
+  [CLI reference](https://asher.github.io/gmlx/cli.html).
 
 ## Performance
 
 gmlx runs quantized weights directly on Metal kernels tuned for Apple
-Silicon, including the neural accelerators on M5 and newer chips.
-Speculative decoding (from a model's native MTP head or a companion
-drafter), the prompt cache, KV cache quantization and batched serving are
-described in [Performance tuning](https://asher.github.io/gmlx/performance.html),
-and per-model throughput measurements across context depths are in
+Silicon, including the neural accelerators on M5 and newer chips (with
+optional [planar INT8 GGUFs](https://asher.github.io/gmlx/planar-int8.html)
+for faster 8-bit prefill). Speculative decoding (from a model's native MTP
+head or a companion drafter), the prompt cache, KV cache quantization and
+batched serving are described in
+[Performance tuning](https://asher.github.io/gmlx/performance.html), and
+per-model throughput measurements across context depths are in
 [Benchmarks](https://asher.github.io/gmlx/benchmarks.html).
 
 Measure your own Mac with `gmlx run model.gguf --bench 128,512,2048`. A
