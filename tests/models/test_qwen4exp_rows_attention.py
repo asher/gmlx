@@ -318,3 +318,36 @@ def test_the_epoch_caches_keep_no_answer_made_off_the_gpu(monkeypatch):
     want = _epoch_answers(cpu_first=False)
     assert want[:3] == (True, "plan", (True, False))
     assert _epoch_answers(cpu_first=True) == want
+
+
+def _on_cpu(fn):
+    dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        return fn()
+    finally:
+        mx.set_default_device(dev)
+
+
+@gpu_only
+def test_a_verify_record_table_keeps_nothing_asked_off_the_gpu():
+    """A layout's first use marks it and its second records it. Calls off
+    the GPU take the plain code and leave the layer's table as it was."""
+    import mlx.nn as nn
+
+    layer, table = nn.Module(), {}
+    layer.__dict__["_verify_fused"] = (q4._VERIFY_EPOCH, table, [])
+    ple = SimpleNamespace(training=False)
+    h = mx.zeros((1, 3, 256), mx.bfloat16)
+    emb = mx.zeros((1, 3, 64), mx.bfloat16)
+    cache = [None, None, mx.zeros((1, 3, 256), mx.bfloat16)]
+
+    def call():
+        return q4._fused_ple_verify(layer, ple, h, emb, cache)
+
+    assert _on_cpu(call) is None
+    assert table == {}
+    assert call() is None
+    assert list(table.values()) == [False]
+    assert _on_cpu(call) is None
+    assert list(table.values()) == [False]

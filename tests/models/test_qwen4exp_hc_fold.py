@@ -476,6 +476,28 @@ def test_decode_steps_keep_the_streams(monkeypatch, narrow, ple_at, folds):
     assert all(_same(a, b) for a, b in zip(got, want))
 
 
+def test_a_load_off_the_gpu_folds_from_the_first_call_on_it(monkeypatch):
+    """A model armed off the GPU reads the fold's form at its first call on
+    the GPU, and folds as a model loaded there does."""
+    m = _model()
+    form = m.model.__dict__["_hc_fold"]
+    assert form is not None
+    n = _folds(monkeypatch)
+    want = _run(m, 1, 3)
+    folds = list(n)
+    n.clear()
+    dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        assert q4.arm_fold(m) == 0
+    finally:
+        mx.set_default_device(dev)
+    got = _run(m, 1, 3)
+    assert m.model.__dict__["_hc_fold"] == form
+    assert n == folds and folds
+    assert all(_same(a, b) for a, b in zip(got, want, strict=True))
+
+
 def test_a_tap_reads_the_combined_streams(monkeypatch):
     m = _model()
     sink_off, sink_on = [], []
