@@ -220,12 +220,17 @@ def _plain_hc_lin(mod) -> bool:
     return "weight" in mod and "_gmlx_site_name" not in mod.__dict__
 
 
+# Every live mixer by id, for _forget_gpu_choices to drop what each keeps.
+_MIXERS: "weakref.WeakValueDictionary" = weakref.WeakValueDictionary()
+
+
 class HyperConnection(nn.Module):
     """Low-rank sigmoid-gated stream mixer (+ optional per-stream inject)."""
 
     def __init__(self, hidden: int, hc: int, lowrank: int, eps: float,
                  inject: bool = True):
         super().__init__()
+        _MIXERS[id(self)] = self
         self.hc = hc
         self.hidden = hidden
         self.norm = GroupedRMSNorm(hc * hidden, eps)
@@ -1868,6 +1873,47 @@ def _on_gpu() -> bool:
     answers its fallback and keeps nothing: a first use off the GPU must
     not turn a kernel off for the process or the module."""
     return mx.default_device().type == mx.DeviceType.gpu
+
+# The resolvers and probes whose answer on the GPU is kept, with the
+# value of a fresh process: a call off the GPU after calls on it puts them
+# back (_forget_gpu_choices).
+_GPU_RESOLVED = ("_kq_hc_fns", "_kq_hc_mix_fn", "_kq_paged_fn", "_kq_bs_fn",
+                 "_kq_rows_fn", "_kq_topk_fn", "_kq_score_fn")
+_GPU_PROBED = ("_kq_hc_mix_tiled", "_kq_hc_epi_nax", "_kq_hc_mix_combines",
+               "_kq_hc_mix_combines_half", "_kq_score_wide_ok",
+               "_kq_hc_mix_narrows", "_hc_float_kerns_cache",
+               "_kv_gather_kernel", "_kv_gather_sel_kernel",
+               "_norm_rope_kernel", "_ple_hash_kernel")
+
+
+def _gpu_choices_kept() -> bool:
+    """Whether a resolver or probe keeps an answer made on the GPU. Every
+    forward on the GPU leaves one: each layer asks the mixer's."""
+    g = globals()
+    return (bool(_kq_skinny_dtypes)
+            or any(g[n] is not _KQ_TOPK_UNSET for n in _GPU_RESOLVED)
+            or any(g[n] is not None for n in _GPU_PROBED))
+
+
+def _forget_gpu_choices() -> None:
+    """Put the kernel choices kept on the GPU back to a fresh process's,
+    for a forward off the GPU after forwards on it (the default device
+    moved to the CPU: ``stream: cpu`` loaded beside the model). Every
+    resolver and probe then answers as on a first call off the GPU, which
+    keeps nothing, and the next call on the GPU makes them again. The
+    verify epoch moves on, so the fold plans, fold tables and recorded
+    graphs of the GPU are made again too, and every mixer drops its codec
+    kwargs."""
+    g = globals()
+    for name in _GPU_RESOLVED:
+        g[name] = _KQ_TOPK_UNSET
+    for name in _GPU_PROBED:
+        g[name] = None
+    _kq_skinny_dtypes.clear()
+    for m in list(_MIXERS.values()):
+        m.__dict__.pop("_hcmix_cache", None)
+    invalidate_verify_compile()
+
 
 _kq_topk_fn = _KQ_TOPK_UNSET
 _kq_indexer_topk_fn = _KQ_TOPK_UNSET
@@ -7576,6 +7622,10 @@ class Qwen4ExpModel(nn.Module):
         layer, averaged over its streams, is appended to ``sink`` (the
         DFlash drafter's taps, llama.cpp's hc_stream_mean)."""
         cap_ids, cap_sink = capture if capture is not None else ((), None)
+        # One device read a forward: a forward off the GPU after calls on
+        # it drops the kernel choices they kept.
+        if not _on_gpu() and _gpu_choices_kept():
+            _forget_gpu_choices()
         h = input_embeddings if input_embeddings is not None else self.embed_tokens(inputs)
         B, T, D = h.shape
         h = mx.broadcast_to(h[:, :, None, :], (B, T, self.hc, D))

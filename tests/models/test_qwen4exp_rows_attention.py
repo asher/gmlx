@@ -351,3 +351,50 @@ def test_a_verify_record_table_keeps_nothing_asked_off_the_gpu():
     assert list(table.values()) == [False]
     assert _on_cpu(call) is None
     assert list(table.values()) == [False]
+
+
+def _tiny_model(kind):
+    """A bfloat16 Qwen4 Exp model of the synthesized config (QSA, PLE,
+    gated delta, no experts: the CPU's gather_mm takes float32 only), or
+    the four-layer one whose mixers fold their combines (``fold``)."""
+    if kind == "fold":
+        from test_qwen4exp_hc_fold import _model
+
+        return _model()
+    from test_qwen4exp_mtp import _args, _randomize
+
+    m = q4.Model(_args(num_experts=0, num_experts_per_tok=0))
+    _randomize(m)
+    m.set_dtype(mx.bfloat16)
+    m.eval()
+    return m
+
+
+def _decode(m):
+    """Last-row logits of a 9-token prefill and 5 one-row steps."""
+    ids = mx.array([[(i * 7 + 3) % 29 + 3 for i in range(14)]])
+    cache = m.make_cache()
+    outs = [m(ids[:, :9], cache=cache)[:, -1]]
+    for i in range(9, 14):
+        outs.append(m(ids[:, i:i + 1], cache=cache)[:, -1])
+    mx.eval(outs)
+    return outs
+
+
+@gpu_only
+@pytest.mark.parametrize("kind", ["qsa", "fold"])
+def test_a_model_run_on_the_gpu_then_the_cpu_runs_there(kind):
+    """The default device moves to the CPU after the model ran on the GPU
+    (a `stream: cpu` model loaded beside it). Its next run takes the code
+    a run off the GPU takes from the start, and back on the GPU it runs as
+    it did there."""
+    m = _tiny_model(kind)
+    first = _on_cpu(lambda: _decode(m))
+    _decode(m)
+    gpu = _decode(m)
+    assert q4._kq_hc() is not None
+    after = _on_cpu(lambda: _decode(m))
+    for a, b in zip(first, after, strict=True):
+        assert mx.array_equal(a, b)
+    for a, b in zip(gpu, _decode(m), strict=True):
+        assert mx.array_equal(a, b)
