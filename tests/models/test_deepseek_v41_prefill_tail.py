@@ -236,3 +236,30 @@ def test_arm_batch_ends_at_the_prompt_or_the_next_checkpoint():
     assert prefill_tail.arm_batch(_Batch(2, 10, depth=5)) is None
     assert prefill_tail.arm_batch(_Batch(1, 10, depth=5, draft=object())) is None
     assert prefill_tail.arm_prefill_tail([], 4) is None
+
+
+def test_a_prefill_left_after_a_tail_chunk_passes_nothing_to_the_next():
+    """A prefill left after a chunk that ran the tail: the next prefill to
+    the same end plans its chunks as a first prefill does, and within one
+    prefill a chunk after a tail chunk still runs the tail. Window 4, so
+    the last window starts at column 26."""
+    tm = _model_module()
+    model = tm.Model(tm._args())
+    entry = _Cache(0)
+
+    def plan(offset, rows, fused):
+        entry._gmlx_prefill_end = 30
+        return model.model._tail_plan(entry, offset, rows, 1, fused)
+
+    assert plan(0, 16, False) is not None
+    # Left there. The next prefill to column 30: a fused-width chunk, then
+    # one in the last window, take no tail.
+    assert plan(0, 16, True) is None
+    assert plan(16, 11, True) is None
+    assert plan(27, 3, True) is None
+    # One prefill: after a tail chunk, the chunks up to the end run it.
+    assert plan(0, 16, False) is not None
+    assert plan(16, 11, True) is not None
+    assert plan(27, 3, True) is not None
+    assert getattr(entry, "_gmlx_prefill_tail_ran", None) is None
+    assert entry._gmlx_prefill_end is None

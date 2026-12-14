@@ -1677,15 +1677,22 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
         runs the tail too, even one that starts in the last window or one
         narrow enough for the fused route, which it then leaves. Only the
         prompt's last row alone may leave it: every tail layer then holds
-        the window that row reads. (ds4 decoder suffix)"""
+        the window that row reads. (ds4 decoder suffix) The mark of a run
+        tail names the end and the column the next chunk of that prefill
+        starts at, so a prefill left after a tail chunk passes nothing to
+        the next one."""
         end = getattr(entry, "_gmlx_prefill_end", None)
         if end is None:
             return None
         end = int(end)
-        ran = getattr(entry, "_gmlx_prefill_tail_ran", None) == end
+        start = offset
+        if isinstance(start, mx.array):
+            start = int(start.item()) if start.size == 1 else None
+        ran = (start is not None
+               and getattr(entry, "_gmlx_prefill_tail_ran", None) == (end, start))
+        entry._gmlx_prefill_tail_ran = None
         if offset + L >= end:
             entry._gmlx_prefill_end = None
-            entry._gmlx_prefill_tail_ran = None
         hist = (self.args.sliding_window or 0) - 1
         sources = self.args.kv_source_layers
         must = ran and (L > 1 or offset + L < end)
@@ -1696,8 +1703,8 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
             or not _prefill_tail_on()
         ):
             return None
-        if offset + L < end:
-            entry._gmlx_prefill_tail_ran = end
+        if offset + L < end and start is not None:
+            entry._gmlx_prefill_tail_ran = (end, start + L)
         return end, max(sources), hist
 
     def _limit_feeder_pass(self, tail, offset, L):
@@ -1757,8 +1764,9 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
         mask_cache, _, _ = self._split_cache(0, cache[0], CacheList)
         offset = mask_cache.offset if mask_cache is not None else 0
         if isinstance(offset, mx.array):
-            # A batch cache advances its offset array in place, so layer 0
-            # would move the position every later layer reads.
+            # The step's position for every layer. Batch caches rebind
+            # their offset on update; the copy holds it even for a cache
+            # that adds to the array in place.
             offset = mx.array(offset)
 
         # Image tokens take no part in an n-gram and get no engram write.
