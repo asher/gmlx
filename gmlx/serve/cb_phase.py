@@ -274,10 +274,11 @@ def snapshot() -> tuple:
 
 def restore(saved: tuple) -> None:
     """Put back on this thread the phase and caps a :func:`snapshot`
-    recorded, or no caps of its own when it recorded none. A hold keeps
-    FINE."""
+    recorded, or no caps of its own when it recorded none, and the thread
+    in or out of its decode phase as the phase says. A hold keeps FINE."""
     ph, caps = saved
     if caps is not None:
+        _in_decode(ph == "decode" and not _tl.holds)
         _set(caps, ph)
     elif not _tl.holds:
         clear_thread()

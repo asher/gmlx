@@ -257,6 +257,33 @@ def test_a_prefill_moves_as_its_neighbor_starts_and_stops_decoding(phases):
                     split(PREFILL)]
 
 
+def test_an_engine_back_from_a_step_job_counts_as_decoding_again(phases):
+    """A step job runs between an engine's decode steps on its thread, on
+    the prefill caps. When the job's step ends the engine is back in its
+    decode phase, so a prefill beside it takes the beside caps."""
+    from gmlx.serve.engine_jobs import _step_scope
+
+    step = threading.Barrier(2)
+
+    def engine():
+        phases.flip("decode", _Marked(False))
+        with _step_scope(None):
+            job = commits()
+        step.wait(timeout=60)
+        step.wait(timeout=60)
+        return job, commits()
+
+    def prefill():
+        step.wait(timeout=60)
+        phases.flip("prefill", _Marked(False))
+        seen = commits()
+        step.wait(timeout=60)
+        return seen
+
+    assert _threads(engine, prefill) == [(split(PREFILL), ONE_BUFFER),
+                                         BESIDE]
+
+
 def test_a_prefill_drops_a_neighbor_whose_thread_ended_in_decode(phases):
     """The engine beside a prefill ends its thread in its decode phase,
     without leaving it. The prefill's next step is back on FINE."""
