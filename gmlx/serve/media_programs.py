@@ -236,6 +236,14 @@ def decode(source, field: str = "audio", sample_rate: int | None = None,
                    duration)
 
 
+def _streams(stdout: bytes):
+    """The "streams" entry of an ffprobe JSON body, or None when the body
+    is no object, as a list or a string is. ValueError when it is not
+    JSON."""
+    body = json.loads(stdout.decode(errors="replace") or "{}")
+    return body.get("streams") if isinstance(body, dict) else None
+
+
 def _tracks(ffprobe: str, path: str, streams: list):
     """The audio tracks of ``streams`` to decode in turn, with their index.
     Past the first, only those in which ffprobe counts packets: a track
@@ -250,7 +258,7 @@ def _tracks(ffprobe: str, path: str, streams: list):
     counted = None
     if probe.returncode == 0:
         try:
-            counted = json.loads(probe.stdout.decode(errors="replace") or "{}").get("streams")
+            counted = _streams(probe.stdout)
         except ValueError:
             counted = None
     if not isinstance(counted, list) or len(counted) != len(streams):
@@ -282,8 +290,8 @@ def _decode(path: str, shown: str, field: str, sample_rate: int | None,
                   "-select_streams", "a", "-i", path], None)
     if probe.returncode != 0:
         raise RuntimeError(f"ffprobe failed: {said(probe.stderr)}")
-    streams = json.loads(probe.stdout.decode(errors="replace") or "{}").get("streams")
-    if not streams:
+    streams = _streams(probe.stdout)
+    if not isinstance(streams, list) or not streams:
         raise RuntimeError("No audio streams found in file")
     code, errors = 0, b""
     for track, stream in _tracks(ffprobe, path, streams):

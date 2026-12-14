@@ -437,6 +437,19 @@ def test_ffmpeg_decodes_to_the_target_rate_and_channels(monkeypatch):
         media_programs.decode(b"x", nchannels=1)
 
 
+@pytest.mark.parametrize("body", [b"[]", b'"streams"', b"null", b"3"])
+def test_a_probe_body_that_is_no_object_reads_as_no_count(monkeypatch, body):
+    """A JSON body that is no object: the packet count reads as none, so
+    every track is tried, and the stream probe finds no audio streams."""
+    monkeypatch.setattr(media_programs, "_run", lambda argv, data: type(
+        "P", (), {"returncode": 0, "stderr": b"", "stdout": body})())
+    streams = [{"index": i} for i in range(3)]
+    assert [t for t, _ in media_programs._tracks("ffprobe", "x", streams)] == [0, 1, 2]
+    monkeypatch.setattr(media_programs, "program", lambda name: name)
+    with pytest.raises(RuntimeError, match="No audio streams found"):
+        media_programs.decode(b"x")
+
+
 def test_resampling_past_the_limit_is_refused_before_the_resample(installed,
                                                                   monkeypatch):
     import mlx_audio.utils as audio_utils
