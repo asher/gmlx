@@ -273,6 +273,7 @@ jobs:
     # the release job builds it and tested as is, without a VM.
     if: github.ref_type != 'tag'
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
