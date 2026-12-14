@@ -89,6 +89,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a drafter, where they called its arch unsupported.
 - Hy4 with the DFly2 drafter found beside it keeps its experts in memory when
   the pair fits, as with a named drafter, where serve streamed them.
+- A `discover` folder set to `speculative: true` serves DeepSeek-V4 with no
+  drafter plain, where its load refused it.
 
 ## [0.5.13] - 2026-12-12
 

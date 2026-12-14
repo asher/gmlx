@@ -1894,20 +1894,29 @@ def _emit_dir(classified, spec, used_ids, out, *, configured=None,
         # folder or an MTP/ in or beside it, a headless target's NextN
         # sidecar there or the one in a marked sibling repo. One in a quant
         # folder scanned without the repo's MTP/ pairs with that one, so
-        # the entry drafts where `gmlx run` on its file does.
+        # the entry drafts where `gmlx run` on its file does. So does a
+        # companion-only model whose header names a head it does not draft
+        # with: with none found it stays on under auto, for the build to
+        # find one, and is plain under `speculative: true`, whose load
+        # would refuse it.
         for mc, c in all_made:
-            dr = None if mc.speculative else _load_companion(mc, c)
+            headed = (mc.speculative and not mc.draft_gguf
+                      and _header_head_unused(c))
+            dr = (None if mc.speculative and not headed
+                  else _load_companion(mc, c))
             if dr is not None:
                 mc.draft_gguf = dr.path
                 mc.speculative = True
                 drafter_kinds.setdefault(dr.path, dr.drafter_kind)
                 unpaired = [d for d in unpaired if d.path != dr.path]
+            elif headed and spec.speculative is True:
+                mc.speculative = False
         # A configured model the scan walked past that names no drafter
         # gets the same one, as a pair the caller writes, where the passes
         # above found none for it.
         for ap in walked:
             mc = configured.get(ap)
-            if mc is None or mc.draft_gguf:
+            if mc is None or mc.draft_gguf or mc.native_mtp:
                 continue
             c = classify_gguf(ap)
             dr = (_load_companion(mc, c)
@@ -2307,6 +2316,13 @@ def _drafter_fits(dr: ClassifiedGguf, mc, c: ClassifiedGguf) -> bool:
             and _arch_table.container_serves(dr.container, c.arch)
             and not (dr.n_embd and c.n_embd and dr.n_embd != c.n_embd)
             and not _head_beats_drafter(dr, c))
+
+
+def _header_head_unused(c: ClassifiedGguf) -> bool:
+    """Whether the model ``c`` declares a head in its header that its load
+    does not draft with: a companion-only family (``companion_only``)."""
+    return c.mtp and companion_only(
+        GGUF_ARCH_TO_MODEL_TYPE.get(c.arch or ""), c.path)
 
 
 def _load_companion(mc, c: ClassifiedGguf) -> ClassifiedGguf | None:

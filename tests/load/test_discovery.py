@@ -793,10 +793,10 @@ def _qwen35(path):
 def test_the_load_companion_leaves_other_entries_as_they_were(
         tmp_path, real_headers, layout):
     """Muse Glimmer pairs its DFlash drafter beside it; DeepSeek-V4 pairs
-    the DSpark one beside it, and with a declared head and no drafter in
-    the scan stays speculative with none, for the build to find its
-    companion; Qwen3.5 drafts with its own head, whatever drafter sits in
-    the repo's MTP/."""
+    the DSpark one beside it or in the repo's MTP/, and with a declared
+    head and no drafter found stays speculative with none, for the build
+    to find its companion; Qwen3.5 drafts with its own head, whatever
+    drafter sits in the repo's MTP/."""
     repo = tmp_path / "repo-GGUF"
     want_draft = None
     scan_dir = repo
@@ -815,8 +815,9 @@ def test_the_load_companion_leaves_other_entries_as_they_were(
         scan_dir = repo / "Q4_K_M"
         if layout == "dsv4-head-quant-folder":
             target = _dsv4(scan_dir / "DeepSeek-V4-Flash-Q4_K_M.gguf")
-            _gguf(repo / "MTP" / "DeepSeek-V4-Flash-DSpark-Q8_0.gguf",
-                  "deepseek4-dspark", {"deepseek4-dspark.embedding_length": 4096})
+            want_draft = _gguf(
+                repo / "MTP" / "DeepSeek-V4-Flash-DSpark-Q8_0.gguf",
+                "deepseek4-dspark", {"deepseek4-dspark.embedding_length": 4096})
         else:
             target = _qwen35(scan_dir / "Qwen3.5-9B-Q4_K_M.gguf")
             _gguf(repo / "MTP" / "dflash-Qwen3.5-9B-Q8_0.gguf", "dflash",
@@ -824,6 +825,40 @@ def test_the_load_companion_leaves_other_entries_as_they_were(
     for recursive in (False, True):
         assert _entry(_scan(scan_dir, recursive=recursive), target) == (
             True, True, want_draft)
+
+
+@pytest.mark.parametrize("companion", [False, True])
+def test_a_folder_set_to_speculative_true_leaves_a_dsv4_with_no_drafter_plain(
+        tmp_path, real_headers, companion):
+    """DeepSeek-V4 declares a head it never drafts with. Under a folder's
+    `speculative: true` it drafts with the DSpark drafter its load finds
+    in the repo's MTP/, and with none it is plain, where its entry asked
+    for speculative decoding that its load refused."""
+    repo = tmp_path / "repo-GGUF"
+    target = _dsv4(repo / "Q4_K_M" / "DeepSeek-V4-Flash-Q4_K_M.gguf")
+    draft = (_gguf(repo / "MTP" / "DeepSeek-V4-Flash-DSpark-Q8_0.gguf",
+                   "deepseek4-dspark",
+                   {"deepseek4-dspark.embedding_length": 4096})
+             if companion else None)
+    models = _scan(repo / "Q4_K_M", speculative=True)
+    assert _entry(models, target) == (companion, False, draft)
+
+
+def test_a_configured_native_mtp_entry_takes_no_companion(tmp_path,
+                                                          real_headers):
+    """sync-models --add-companions over a Flash-Next quant whose entry
+    drafts with its own head (`native_mtp: true`) writes it no drafter,
+    which its load would not take."""
+    quant, target = _flash_next_quant(tmp_path)
+    _nextn_sidecar(quant.parent / "MTP" / "mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf",
+                   "qwen4exp")
+    known = {target: ModelCfg(id="fn-iq4", path=target, native_mtp=True)}
+    stats = {}
+    spec = DiscoverSpec(dir=str(quant), recursive=False, pair_mmproj=True,
+                        speculative="auto")
+    assert disc.scan_dirs([spec], [str(quant)], known_paths=set(known),
+                          known_models=known, stats=stats) == []
+    assert stats["draft_pairs"] == {}
 
 
 def _nextn_sidecar(path, arch, n_embd=4096):
