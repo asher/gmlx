@@ -494,23 +494,26 @@ def blocked_waits(event) -> list:
 def device_beside(monkeypatch, target, name, run, times=4):
     """The default device the main thread reads each time ``run``, on
     another thread, calls ``target.name``: the other thread waits there
-    while it is read."""
+    while it is read. With ``name`` None, ``target`` lists the
+    ``(target, name)`` pairs to wait at."""
     import threading
 
     import mlx.core as mx
 
-    real = getattr(target, name)
     at, back = threading.Event(), threading.Event()
     worker = []
 
-    def hook(*a, **k):
-        if worker and threading.get_ident() == worker[0]:
-            at.set()
-            assert back.wait(30)
-            back.clear()
-        return real(*a, **k)
+    def hooked(real):
+        def hook(*a, **k):
+            if worker and threading.get_ident() == worker[0]:
+                at.set()
+                assert back.wait(30)
+                back.clear()
+            return real(*a, **k)
+        return hook
 
-    monkeypatch.setattr(target, name, hook)
+    for t, n in ([(target, name)] if name is not None else target):
+        monkeypatch.setattr(t, n, hooked(getattr(t, n)))
     failed = []
 
     def work():

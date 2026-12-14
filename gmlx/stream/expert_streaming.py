@@ -628,6 +628,114 @@ def _relu2_on_cpu(x):
     return mx.square(mx.maximum(x, 0, stream=_CPU), stream=_CPU)
 
 
+# The activations of the streamed MoE families below, each traced op on the
+# CPU stream, compiled where the model's own form is and as it is, so the
+# CPU kernel and its bits are the ones the CPU default device gave.
+
+
+def _gelu_approx_ops(x):
+    """``nn.gelu_approx``'s ops on the CPU stream."""
+    t = mx.clip(x, -10, 10, stream=_CPU)
+    cube = mx.multiply(0.044715, mx.power(t, 3, stream=_CPU), stream=_CPU)
+    inner = mx.multiply(math.sqrt(2 / math.pi), mx.add(t, cube, stream=_CPU),
+                        stream=_CPU)
+    u = mx.add(1, mx.tanh(inner, stream=_CPU), stream=_CPU)
+    v = mx.stop_gradient(u, stream=_CPU)
+    return mx.add(
+        mx.multiply(mx.multiply(0.5, x, stream=_CPU), v, stream=_CPU),
+        mx.multiply(mx.multiply(0.5, t, stream=_CPU),
+                    mx.subtract(u, v, stream=_CPU), stream=_CPU),
+        stream=_CPU)
+
+
+_gelu_approx_on_cpu = partial(mx.compile, shapeless=True)(_gelu_approx_ops)
+
+
+@partial(mx.compile, shapeless=True)
+def _gelu_fast_on_cpu(x):
+    """``nn.gelu_fast_approx`` on the CPU stream."""
+    return mx.multiply(x, mx.sigmoid(mx.multiply(1.702, x, stream=_CPU), stream=_CPU),
+                       stream=_CPU)
+
+
+@partial(mx.compile, shapeless=True)
+def _geglu_on_cpu(gate, x):
+    """gemma4's ``geglu``: ``nn.gelu_approx(gate) * x``."""
+    return mx.multiply(_gelu_approx_ops(gate), x, stream=_CPU)
+
+
+@mx.compile
+def _limited_swiglu_on_cpu(gate, up, limit):
+    """deepseek-v4's ``_limited_swiglu`` (LimitedSwiGLU)."""
+    if limit and limit > 0:
+        gate = mx.minimum(gate, limit, stream=_CPU)
+        up = mx.clip(up, -limit, limit, stream=_CPU)
+    silu = mx.multiply(gate, mx.sigmoid(gate, stream=_CPU), stream=_CPU)
+    return mx.multiply(silu, up, stream=_CPU)
+
+
+def _swiglu_oai_on_cpu(x_gate, x_up, alpha, limit):
+    """minimax-m3's ``swiglu_oai`` (SwiGLUOAI), uncompiled as it is."""
+    gate = mx.minimum(x_gate, limit, stream=_CPU)
+    up = mx.clip(x_up, -limit, limit, stream=_CPU)
+    sig = mx.sigmoid(mx.multiply(gate, alpha, stream=_CPU), stream=_CPU)
+    return mx.multiply(mx.add(up, 1.0, stream=_CPU),
+                       mx.multiply(gate, sig, stream=_CPU), stream=_CPU)
+
+
+@partial(mx.compile, shapeless=True)
+def _situ_on_cpu(gate, up, beta, lb):
+    """kimi-k3's ``_situ`` (SituActivation)."""
+    a = mx.multiply(
+        mx.multiply(beta, mx.tanh(mx.divide(gate, beta, stream=_CPU), stream=_CPU),
+                    stream=_CPU),
+        mx.sigmoid(gate, stream=_CPU), stream=_CPU)
+    if lb > 0.0:
+        up = mx.multiply(lb, mx.tanh(mx.divide(up, lb, stream=_CPU), stream=_CPU),
+                         stream=_CPU)
+    return mx.multiply(a, up, stream=_CPU)
+
+
+@partial(mx.compile, shapeless=True)
+def _oai_swiglu_on_cpu(x_linear, x_glu, alpha: float = 1.702, limit: float = 7.0):
+    """gpt-oss's ``swiglu`` (its SwiGLU module)."""
+    x_glu = mx.clip(x_glu, a_min=None, a_max=limit, stream=_CPU)
+    x_linear = mx.clip(x_linear, a_min=-limit, a_max=limit, stream=_CPU)
+    sig = mx.sigmoid(mx.multiply(alpha, x_glu, stream=_CPU), stream=_CPU)
+    out_glu = mx.multiply(x_glu, sig, stream=_CPU)
+    return mx.multiply(out_glu, mx.add(x_linear, 1, stream=_CPU), stream=_CPU)
+
+
+def _limited(act):
+    return lambda x, gate: _limited_swiglu_on_cpu(gate, x, act.limit)
+
+
+def _geglu(act):
+    return lambda x, gate: _geglu_on_cpu(gate, x)
+
+
+def _oai_swiglu(act):
+    return lambda x, gate: _oai_swiglu_on_cpu(x, gate)
+
+
+# The GLU activation classes with a form above, by module and name, which
+# names the module code each form copies.
+_GLU_FORMS = {
+    ("gmlx.models.deepseek_v4.model", "LimitedSwiGLU"): _limited,
+    ("gmlx._vendor.mlx_vlm.models.deepseek_v4.language", "LimitedSwiGLU"): _limited,
+    ("gmlx.models.minimax_m3", "SwiGLUOAI"):
+        lambda act: lambda x_up, x_gate: _swiglu_oai_on_cpu(
+            x_gate, x_up, act.alpha, act.limit),
+    ("gmlx.models.gemma4.language", "GeGLU"): _geglu,
+    ("gmlx._vendor.mlx_vlm.models.gemma4_text.language", "GeGLU"): _geglu,
+    ("gmlx.models.kimi_k3", "SituActivation"):
+        lambda act: lambda x_up, x_gate: _situ_on_cpu(
+            x_gate, x_up, act._beta, act._lb),
+    ("gmlx._vendor.mlx_lm.models.gpt_oss", "SwiGLU"): _oai_swiglu,
+    ("gmlx._vendor.mlx_vlm.models.gpt_oss.language", "SwiGLU"): _oai_swiglu,
+}
+
+
 @functools.cache
 def _cpu_kinds():
     """The module types and forwards the CPU forwards below have a form of:
@@ -667,12 +775,22 @@ def _cpu_activation(act, glu: bool):
     as the module is. An activation with no such form here runs as itself,
     under the CPU default device."""
     kind = type(act)
-    if glu and kind in _cpu_kinds()[0]:
-        return _swiglu_call
-    if not glu and kind is nn.ReLU2:
+    if glu:
+        if kind in _cpu_kinds()[0]:
+            return _swiglu_call
+        form = _GLU_FORMS.get((kind.__module__, kind.__name__))
+        if form is not None:
+            return form(act)
+    elif kind is nn.ReLU2:
         return _relu2_on_cpu
-    if not glu and kind is nn.GELU and getattr(act, "_approx", None) == "none":
-        return _gelu_on_cpu
+    elif kind is nn.GELU:
+        approx = getattr(act, "_approx", None)
+        if approx == "none":
+            return _gelu_on_cpu
+        if approx in ("precise", "tanh"):
+            return _gelu_approx_on_cpu
+        if approx == "fast":
+            return _gelu_fast_on_cpu
     return partial(_in_cpu_scope, act)
 
 
@@ -715,10 +833,11 @@ def _half_glu_stacks(module) -> bool:
         for p in (module.gate_proj, module.up_proj, module.down_proj))
 
 
-def _switch_glu_cpu(module, x, indices, act):
+def _switch_glu_cpu(module, x, indices, act, lora=False):
     """A stock SwitchGLU forward on the CPU stream for BF16/F16 stacks,
     as ``_switch_mlp_cpu``: the routed experts' slices upcast and the
-    gathers over local slice ids. Output in x's dtype."""
+    gathers over local slice ids. Output in x's dtype. With ``lora``, the
+    delta of the expert LoRA stamps on the down stack added at float32."""
     ids, indices = _valid_expert_ids(module, indices)
     uniq, local = np.unique(ids, return_inverse=True)
     sel = mx.array(uniq.astype(np.uint32))
@@ -735,7 +854,13 @@ def _switch_glu_cpu(module, x, indices, act):
                        stream=_CPU)
         return y
 
-    y = lin(module.down_proj, act(lin(module.up_proj, h), lin(module.gate_proj, h)))
+    h = act(lin(module.up_proj, h), lin(module.gate_proj, h))
+    y = lin(module.down_proj, h)
+    if lora:
+        from gmlx.load.modules import expert_lora_delta
+
+        d = expert_lora_delta(module.down_proj, h, indices, indices, stream=_CPU)
+        y = mx.add(y, d.reshape(y.shape, stream=_CPU), stream=_CPU)
     return mx.squeeze(y, -2, stream=_CPU).astype(x.dtype, stream=_CPU)
 
 
@@ -784,8 +909,9 @@ def _switch_proj_cpu(p, x, indices, sort=False):
     CPU default device."""
     _, kq_lin, affine, native, plain, *_ = _cpu_kinds()
     kind = type(p)
-    # Stamps are instance attributes: a dict read skips Module.__getattr__.
-    if kind is kq_lin and p.__dict__.get("_kq_lora") is None:
+    # An expert LoRA stamp (_kq_lora) is no part of the leaf's own call: the
+    # container adds its delta.
+    if kind is kq_lin:
         if sort and _kq_segment_loop(p, x, indices):
             y = _kq_segments_cpu(p, x, indices)
         else:
@@ -811,6 +937,76 @@ def _switch_proj_cpu(p, x, indices, sort=False):
     return y
 
 
+def _sort_cpu(h, indices):
+    """mlx-lm's _gather_sort on the CPU stream: the rows of ``h`` sorted by
+    expert, the sorted ids, the inverse order and the order."""
+    k = indices.shape[-1]
+    # The array methods: mx.flatten costs some 10 us more a call.
+    flat = indices.flatten(stream=_CPU)
+    order = mx.argsort(flat, stream=_CPU)
+    inv = mx.argsort(order, stream=_CPU)
+    rows = mx.take(h.flatten(0, -3, stream=_CPU),
+                   mx.floor_divide(order, k, stream=_CPU), axis=0, stream=_CPU)
+    return rows, mx.take(flat, order, axis=0, stream=_CPU), inv, order
+
+
+def _unsort_cpu(y, inv, indices):
+    return mx.unflatten(mx.take(y, inv, axis=0, stream=_CPU), 0, indices.shape,
+                        stream=_CPU)
+
+
+def _mix_cpu(y, scores):
+    """The routed sum over the expert axis, weighted by ``scores``."""
+    w = mx.expand_dims(scores, -1, stream=_CPU).astype(y.dtype, stream=_CPU)
+    return mx.sum(mx.multiply(y, w, stream=_CPU), -2, stream=_CPU)
+
+
+def _lora_glu_cpu(module, base, x, indices, args, mlp_types):
+    """gmlx's expert LoRA SwitchGLU forward (``_LoRASwitchGLU``) on the CPU
+    stream as it runs off the GPU: with no adapter slot on, its base's
+    forward; else the stock branch, its sort and the adapters' delta on
+    the down projection, or on BF16/F16 stacks the upcast forward and
+    the delta."""
+    import gmlx.lora_rows as lora_rows
+    from gmlx.load.modules import expert_lora_delta, stock_glu_calls
+
+    down = module.down_proj
+    lo = down.__dict__.get("_kq_lora")
+    extra = down.__dict__.get("_kq_lora_extra") or ()
+    stamps = (lo,) + tuple(extra) if lo is not None else ()
+    scores = args[0] if args else None
+    on = any(not lora_rows.slot_off(e.slot) for e in stamps)
+    stock = base._kq_lora_base.__call__ in stock_glu_calls()
+    if not on:
+        fused = hasattr(module, "_fused_ok")
+        return _stock_cpu_forward(module, base._kq_lora_base, x, indices,
+                                  args if fused else (), {}, mlp_types, stock)
+    act = _cpu_activation(module.activation, glu=True)
+    if stock and _half_glu_stacks(module):
+        # MLX's CPU gather_mm is float32-only: the stock branch has no CPU
+        # form on BF16/F16 stacks, so the upcast one adds the delta.
+        return _switch_glu_cpu(module, x, indices, act, lora=True)
+    h = mx.expand_dims(x, (-2, -3), stream=_CPU)
+    sort = (indices.size >= 64
+            and not module.__dict__.get("_kq_arena_rows", False))
+    idx, inv, order = indices, None, None
+    if sort:
+        h, idx, inv, order = _sort_cpu(h, indices)
+    up = _switch_proj_cpu(module.up_proj, h, idx, sort)
+    gate = _switch_proj_cpu(module.gate_proj, h, idx, sort)
+    h = act(up, gate)
+    y = _switch_proj_cpu(down, h, idx, sort)
+    d = expert_lora_delta(down, h, idx, indices, order, stream=_CPU)
+    y = mx.add(y, d.reshape(y.shape, stream=_CPU).astype(y.dtype, stream=_CPU),
+               stream=_CPU)
+    if sort:
+        y = _unsort_cpu(y, inv, indices)
+    y = mx.squeeze(y, -2, stream=_CPU)
+    if scores is not None and y.ndim == scores.ndim + 1:
+        y = _mix_cpu(y, scores)
+    return y
+
+
 def _expert_body_cpu(projs, act, x, indices, sort):
     """mlx-lm's SwitchGLU (up, gate, down) or SwitchMLP (fc1, fc2) body on
     the CPU stream. With ``sort``, the rows sorted by expert as its
@@ -819,14 +1015,7 @@ def _expert_body_cpu(projs, act, x, indices, sort):
     h = mx.expand_dims(x, (-2, -3), stream=_CPU)
     idx, inv = indices, None
     if sort:
-        k = indices.shape[-1]
-        # The array methods: mx.flatten costs some 10 us more a call.
-        flat = indices.flatten(stream=_CPU)
-        order = mx.argsort(flat, stream=_CPU)
-        inv = mx.argsort(order, stream=_CPU)
-        h = mx.take(h.flatten(0, -3, stream=_CPU),
-                    mx.floor_divide(order, k, stream=_CPU), axis=0, stream=_CPU)
-        idx = mx.take(flat, order, axis=0, stream=_CPU)
+        h, idx, inv, _ = _sort_cpu(h, indices)
     if len(projs) == 2:
         y = _switch_proj_cpu(projs[0], h, idx, sort)
         y = _switch_proj_cpu(projs[1], act(y), idx, sort)
@@ -844,14 +1033,16 @@ def _stock_cpu_forward(module, base, x, indices, args, kwargs, mlp_types,
     caller runs it under the CPU default device. Covered: the BF16/F16
     stacks of ``_switch_mlp_cpu`` and ``_switch_glu_cpu``, mlx-lm's
     SwitchGLU and SwitchMLP bodies, mlx-vlm's off its per-position decode,
-    and the fused kquant SwitchGLU, whose forward off the GPU is that body
-    with its score mix, sorted or not."""
+    the fused kquant SwitchGLU, whose forward off the GPU is that body
+    with its score mix, sorted or not, and gmlx's expert LoRA SwitchGLU."""
     *_, lm_glu, vlm_glu, stock_mlps, vlm_block = _cpu_kinds()
     if isinstance(module, mlp_types):
         if module.fc1.weight.dtype in (mx.bfloat16, mx.float16):
             return _switch_mlp_cpu(module, x, indices,
                                    _cpu_activation(module.activation, glu=False))
-    elif stock_body and _half_glu_stacks(module):
+    elif (stock_body or base.__call__ is vlm_glu) and _half_glu_stacks(module):
+        # MLX's CPU gather_mm is float32-only, which the stock bodies of
+        # BF16/F16 stacks would run into.
         return _switch_glu_cpu(module, x, indices,
                                _cpu_activation(module.activation, glu=True))
     call = base.__call__
@@ -865,6 +1056,10 @@ def _stock_cpu_forward(module, base, x, indices, args, kwargs, mlp_types,
         if args or call not in stock_mlps:
             return None
         projs = (module.fc1, module.fc2)
+    elif getattr(call, "_kq_lora_forward", False):
+        if len(args) > 1:
+            return None
+        return _lora_glu_cpu(module, base, x, indices, args, mlp_types)
     else:
         fused = getattr(call, "_kq_stock_on_cpu", False)
         if fused:
@@ -893,14 +1088,12 @@ def _stock_cpu_forward(module, base, x, indices, args, kwargs, mlp_types,
                               mx.reshape(scores, (rows // k, k), stream=_CPU),
                               stream=_CPU)
             return mx.reshape(y, (*indices.shape[:-1], -1), stream=_CPU)
-        y = mx.unflatten(mx.take(y, inv, axis=0, stream=_CPU), 0, indices.shape,
-                         stream=_CPU)
+        y = _unsort_cpu(y, inv, indices)
     y = mx.squeeze(y, -2, stream=_CPU)
     if scores is not None and y.ndim == scores.ndim + 1:
         if getattr(module, "_kq_shexp_mod", None) is not None:
             return y
-        w = mx.expand_dims(scores, -1, stream=_CPU).astype(y.dtype, stream=_CPU)
-        y = mx.sum(mx.multiply(y, w, stream=_CPU), -2, stream=_CPU)
+        y = _mix_cpu(y, scores)
     return y
 
 

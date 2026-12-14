@@ -3207,10 +3207,12 @@ class ExpertLoRA:
         self.owner = None
         self._tables = {}
 
-    def tables(self, dtype):
+    def tables(self, dtype, stream=None):
         t = self._tables.get(dtype)
         if t is None:
-            t = (self.a_t.astype(dtype), (self.b_t * self.scale).astype(dtype))
+            t = (self.a_t.astype(dtype, stream=stream),
+                 mx.multiply(self.b_t, self.scale, stream=stream).astype(
+                     dtype, stream=stream))
             mx.eval(t)
             self._tables[dtype] = t
         return t
@@ -3297,29 +3299,32 @@ def _lora_on_cpu() -> bool:
     return "cpu" in str(mx.default_device()).lower()
 
 
-def lora_expert_ids(lo: ExpertLoRA, ids):
+def lora_expert_ids(lo: ExpertLoRA, ids, stream=None):
     """The expert ids behind ``ids`` and a per-row float32 mask. In-RAM the
     ids are expert ids already (mask ``None``). Under a streaming swap
     (``lo.owner`` set) they are arena slot ids: map each through the owner
     table, and mask the rows whose slot is empty or zeroed (negative owner:
-    the slot's weights are zeros, so its delta must be too)."""
+    the slot's weights are zeros, so its delta must be too). ``stream``,
+    here and in the helpers below, is the stream each op names: the CPU
+    one for a streamed model's CPU forward."""
     if lo.owner is None:
         return ids, None
     own = np.asarray(lo.owner())
     valid = own >= 0
     table = mx.array(np.where(valid, own, 0).astype(np.uint32))
     mask = mx.array(valid.astype(np.float32))
-    return table[ids], mask[ids]
+    return (mx.take(table, ids, axis=0, stream=stream),
+            mx.take(mask, ids, axis=0, stream=stream))
 
 
-def _mask_rows(s_rows, mask):
+def _mask_rows(s_rows, mask, stream=None):
     if mask is None:
         return s_rows
-    mask = mask.reshape(-1, 1, 1)
-    return mask if s_rows is None else s_rows * mask
+    mask = mask.reshape(-1, 1, 1, stream=stream)
+    return mask if s_rows is None else mx.multiply(s_rows, mask, stream=stream)
 
 
-def expert_delta(lo: ExpertLoRA, h_rows, idx_flat, s_rows=None):
+def expert_delta(lo: ExpertLoRA, h_rows, idx_flat, s_rows=None, stream=None):
     """The routed LoRA delta on flat rows: ``h_rows (R, 1, in)`` against the
     expert each row routed to (``idx_flat (R,)``, expert ids), scaled per
     row by ``lo.scale`` (folded into the tables) times ``s_rows`` (a ``(R,)``
@@ -3327,20 +3332,24 @@ def expert_delta(lo: ExpertLoRA, h_rows, idx_flat, s_rows=None):
     activation dtype. ``gather_mm`` never materialises ``a_t[idx]``; the
     factor rides the rank-r intermediate, cast to its dtype, so nothing
     promotes to f32. The CPU GatherMM is float32-only (``--stream-cpu``
-    placement, CI): that device computes at f32."""
-    dt = mx.float32 if mx.default_device() == mx.cpu else h_rows.dtype
-    a_t, b_t = lo.tables(dt)
+    placement, CI): that device computes at f32, as does a call on the
+    CPU ``stream``."""
+    cpu = (mx.default_device() == mx.cpu if stream is None
+           else stream == mx.cpu or getattr(stream, "device", None) == mx.cpu)
+    dt = mx.float32 if cpu else h_rows.dtype
+    a_t, b_t = lo.tables(dt, stream)
     r = h_rows.shape[0]
-    lhs = _rows_arange(r)
-    idx = idx_flat if idx_flat.dtype == mx.uint32 else idx_flat.astype(mx.uint32)
+    lhs = _rows_arange(r, stream)
+    idx = (idx_flat if idx_flat.dtype == mx.uint32
+           else idx_flat.astype(mx.uint32, stream=stream))
     if h_rows.dtype != dt:
-        h_rows = h_rows.astype(dt)
-    z = mx.gather_mm(h_rows, a_t, lhs, idx)                 # (R, 1, r)
+        h_rows = h_rows.astype(dt, stream=stream)
+    z = mx.gather_mm(h_rows, a_t, lhs, idx, stream=stream)  # (R, 1, r)
     if s_rows is not None:
         if s_rows.dtype != dt:
-            s_rows = s_rows.astype(dt)
-        z = z * s_rows.reshape(r, 1, 1)
-    return mx.gather_mm(z, b_t, lhs, idx)                   # (R, 1, out)
+            s_rows = s_rows.astype(dt, stream=stream)
+        z = mx.multiply(z, s_rows.reshape(r, 1, 1, stream=stream), stream=stream)
+    return mx.gather_mm(z, b_t, lhs, idx, stream=stream)    # (R, 1, out)
 
 
 def _extra_expert_delta(extra, h_rows, idx, indices, dtype, order=None):
@@ -3359,7 +3368,7 @@ def _extra_expert_delta(extra, h_rows, idx, indices, dtype, order=None):
     return d
 
 
-def expert_lora_delta(down, h, idx, indices, order=None):
+def expert_lora_delta(down, h, idx, indices, order=None, stream=None):
     """The summed delta of every expert stamp on ``down`` whose slot is
     on, as ``(R, 1, out)`` at ``h``'s dtype, or None when there is none.
     ``h`` holds one row per routed id in ``idx``, in ``idx``'s order;
@@ -3368,39 +3377,41 @@ def expert_lora_delta(down, h, idx, indices, order=None):
     lo = getattr(down, "_kq_lora", None)
     if lo is None:
         return None
-    h_rows = h.reshape(idx.size, 1, h.shape[-1])
+    h_rows = h.reshape(idx.size, 1, h.shape[-1], stream=stream)
     d = None
     for e in (lo,) + tuple(getattr(down, "_kq_lora_extra", None) or ()):
         if lora_rows.slot_off(e.slot):
             continue
-        ef, mask = lora_expert_ids(e, idx.reshape(-1))
+        ef, mask = lora_expert_ids(e, idx.reshape(-1, stream=stream), stream)
         s_rows = _mask_rows(
-            _lora_flat_row_scales(e.slot, indices, h.dtype, order), mask)
-        d2 = expert_delta(e, h_rows, ef, s_rows)
-        d = d2 if d is None else d + d2
+            _lora_flat_row_scales(e.slot, indices, h.dtype, order, stream), mask,
+            stream)
+        d2 = expert_delta(e, h_rows, ef, s_rows, stream)
+        d = d2 if d is None else mx.add(d, d2, stream=stream)
     return d
 
 
-def _lora_flat_row_scales(slot: int, indices, dtype, order=None):
+def _lora_flat_row_scales(slot: int, indices, dtype, order=None, stream=None):
     """Per-flat-row factor ``(R, 1, 1)`` for ``indices (B, ..., k)``: the
     published (B,) row vector expanded over the token axis and ``k``
     (``order`` from the sorted stock path permutes it the way
     ``_gather_sort`` permuted the rows), cast to ``dtype``. ``None`` when
     nothing is published (static mode: scale 1.0)."""
-    if lora_rows.row_scales(slot) is None:
+    if lora_rows.row_scales(slot, stream) is None:
         return None
     lora_rows.check_rows(indices.shape[0])
     k = indices.shape[-1]
-    return lora_rows.flat_row_factor(slot, indices.size // k, k, dtype, order)
+    return lora_rows.flat_row_factor(slot, indices.size // k, k, dtype, order,
+                                     stream)
 
 
 _ARANGE_CACHE: dict = {}
 
 
-def _rows_arange(n: int) -> mx.array:
+def _rows_arange(n: int, stream=None) -> mx.array:
     a = _ARANGE_CACHE.get(n)
     if a is None:
-        a = _ARANGE_CACHE[n] = mx.arange(n, dtype=mx.uint32)
+        a = _ARANGE_CACHE[n] = mx.arange(n, dtype=mx.uint32, stream=stream)
         mx.eval(a)
     return a
 
@@ -3510,6 +3521,10 @@ def _make_lora_switch_glu(base_cls, caps=None):
                 y = (y * scores[..., None].astype(y.dtype)).sum(-2)
             return y
 
+    # Expert streaming builds this forward on the CPU stream op by op off
+    # the GPU: the base forward with no slot on, else the stock branch.
+    _LoRASwitchGLU.__call__._kq_lora_forward = True
+    _LoRASwitchGLU._kq_lora_base = base_cls
     _LoRASwitchGLU.__name__ = "_LoRASwitchGLU"
     return _LoRASwitchGLU
 

@@ -36,6 +36,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   track that plays, where the request failed.
 - Models served beside a `stream: experts` model or a MiniMax-H3 video job keep
   their work on the GPU, where steps ran slower or failed with a kernel error.
+- A `stream: experts` model with BF16 or F16 experts runs as a vision model or
+  with an expert LoRA adapter, where it failed with a GatherMM float32 error.
 - Mamba-2 layers with a state size off a multiple of 32 decode right on the
   GPU, where the decode step dropped part of the state.
 - DeepSeek-V4.1 answers prompts that run 3 to 128 tokens past a multiple

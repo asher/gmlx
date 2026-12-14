@@ -6,6 +6,7 @@ engine on another thread built its ops on the CPU. The forwards built op
 by op give the bits the scope gave."""
 from __future__ import annotations
 
+import contextlib
 import os
 
 import mlx.core as mx
@@ -62,9 +63,75 @@ def _kq_stacks(glu, codec="q4_k"):
     return glu
 
 
+def _fused(codec="q8_0", act="silu", activation=None):
+    """The fused kquant SwitchGLU the load installs. q8_0 stacks take the
+    sorted row map at sorting widths."""
+    import gmlx.load.modules as modules
+
+    kw = {} if activation is None else {"activation": activation}
+    glu = _kq_stacks(SwitchGLU(D, INTER, E, **kw), codec)
+    glu.__class__ = modules._make_fused_kquant(SwitchGLU, modules._FusedMoeCaps())
+    object.__setattr__(glu, "_kq_glu_act", act)
+    return glu
+
+
+def _act(kind):
+    """The activation of each streamed MoE family, at its shipped
+    parameters."""
+    if kind.startswith("limited"):
+        from gmlx.models.deepseek_v4.model import LimitedSwiGLU
+
+        # 10 in deepseek-v4 and glm5-next GGUFs, 0 where a hy-v4 config
+        # sets none.
+        return LimitedSwiGLU(0.0 if kind == "limited-0" else 10.0)
+    if kind == "swiglu-oai":
+        from gmlx.models.minimax_m3 import SwiGLUOAI
+
+        return SwiGLUOAI(1.702, 7.0)
+    if kind == "geglu":
+        from gmlx.models.gemma4.language import GeGLU
+
+        return GeGLU()
+    if kind == "situ":
+        from gmlx.models.kimi_k3 import SituActivation
+
+        return SituActivation(4.0, 25.0)
+    from gmlx._vendor.mlx_lm.models.gpt_oss import SwiGLU
+
+    return SwiGLU()
+
+
+def _lora(glu, slots=1):
+    """``glu`` carrying expert LoRA stamps on its down stack, one a slot,
+    on gmlx's expert LoRA SwitchGLU."""
+    import gmlx.load.modules as modules
+
+    los = [modules.ExpertLoRA(
+        mx.random.normal((E, INTER, 4), key=mx.random.key(21 + s)) * 0.05,
+        mx.random.normal((E, 4, D), key=mx.random.key(31 + s)) * 0.05, 2.0, s)
+        for s in range(slots)]
+    mx.eval([(lo.a_t, lo.b_t) for lo in los])
+    object.__setattr__(glu.down_proj, "_kq_lora", los[0])
+    object.__setattr__(glu.down_proj, "_kq_lora_extra", los[1:])
+    glu.__class__ = modules._make_lora_switch_glu(type(glu))
+    return glu
+
+
 def _glu(kind):
     mx.random.seed(5)
-    if kind in ("affine", "vlm-affine"):
+    if kind in ACT_KINDS:
+        if kind == "limited":
+            glu = _fused(activation=_act(kind), act="silu_limit")
+        else:
+            glu = _kq_stacks(SwitchGLU(D, INTER, E, activation=_act(kind)))
+    elif kind in ("mlp-gelu-tanh", "mlp-gelu-fast"):
+        glu = SwitchMLP(D, INTER, E, activation=nn.GELU(approx=kind[9:]))
+        for p in ("fc1", "fc2"):
+            setattr(glu, p, getattr(glu, p).to_quantized(group_size=64, bits=4))
+    elif kind.startswith("lora"):
+        glu = _lora(_fused() if kind != "lora-kquant" else _kq_stacks(
+            SwitchGLU(D, INTER, E)), 2 if kind == "lora-two" else 1)
+    elif kind in ("affine", "vlm-affine"):
         cls = SwitchGLU
         if kind == "vlm-affine":
             from gmlx._vendor.mlx_vlm.models.switch_layers import SwitchGLU as cls
@@ -74,20 +141,17 @@ def _glu(kind):
     elif kind == "kquant":
         glu = _kq_stacks(SwitchGLU(D, INTER, E))
     elif kind == "fused":
-        # The fused kquant forward the load installs. q8_0 stacks take the
-        # sorted row map at sorting widths.
-        import gmlx.load.modules as modules
-
-        glu = _kq_stacks(SwitchGLU(D, INTER, E), "q8_0")
-        glu.__class__ = modules._make_fused_kquant(SwitchGLU, modules._FusedMoeCaps())
-        object.__setattr__(glu, "_kq_glu_act", "silu")
+        glu = _fused()
     elif kind == "mlp-gelu-precise":
         # SwitchMLP's own activation, which has no CPU-stream form here.
         glu = SwitchMLP(D, INTER, E)
         for p in ("fc1", "fc2"):
             setattr(glu, p, getattr(glu, p).to_quantized(group_size=64, bits=4))
-    elif kind == "half":
-        glu = SwitchGLU(D, INTER, E, bias=True)
+    elif kind in ("half", "half-vlm"):
+        cls = SwitchGLU
+        if kind == "half-vlm":
+            from gmlx._vendor.mlx_vlm.models.switch_layers import SwitchGLU as cls
+        glu = cls(D, INTER, E, bias=True)
         glu.set_dtype(mx.float16)
     elif kind == "mlp-relu2":
         glu = SwitchMLP(D, INTER, E, activation=nn.ReLU2())
@@ -116,36 +180,69 @@ def _inputs(rows, kind="affine"):
         x, inds = x.reshape(rows, 1, D), inds.reshape(rows, 1, TOPK)
     if kind == "mlp-gelu":
         x = x.astype(mx.bfloat16)
-    return x, inds, (scores,) if kind == "fused" else ()
+    if kind in ACT_KINDS or kind.startswith("mlp-gelu-"):
+        # bfloat16 as the models run, and wide enough that the clamps of
+        # the activations bind.
+        x = (x * 16).astype(mx.bfloat16)
+        scores = scores.astype(mx.bfloat16)
+    fused = kind in ("fused", "limited") or (
+        kind.startswith("lora") and kind != "lora-kquant")
+    return x, inds, (scores,) if fused else ()
 
 
-KINDS = ["affine", "kquant", "fused", "vlm-affine", "half", "mlp-relu2", "mlp-gelu",
-         "mlp-gelu-precise"]
+# The activations of the streamed MoE families: deepseek-v4, glm5-next and
+# hy-v4 (LimitedSwiGLU), minimax-m3, gemma4, kimi-k3 and gpt-oss.
+ACT_KINDS = ["limited", "limited-0", "swiglu-oai", "geglu", "situ", "gpt-oss"]
+# gmlx's expert LoRA SwitchGLU: on the fused stacks with the scale 1 of no
+# published rows, a published scale, two adapters, every slot off, and on
+# plain K-quant stacks.
+LORA_KINDS = ["lora", "lora-rows", "lora-two", "lora-off", "lora-kquant"]
+KINDS = ["affine", "kquant", "fused", "vlm-affine", "half", "half-vlm", "mlp-relu2",
+         "mlp-gelu", "mlp-gelu-precise", "mlp-gelu-tanh", "mlp-gelu-fast",
+         *ACT_KINDS, *LORA_KINDS]
 
 
-# Rows of two experts each: under the sort, at its width (64 pairs) and
-# past it, and past the 512 rows from which a K-quant stack's sorted call
-# loops over its expert segments.
+@contextlib.contextmanager
+def _published(kind):
+    """The adapter rows a LoRA kind's forward runs under."""
+    from gmlx import lora_rows
+
+    scales = {"lora-rows": (0.5,), "lora-two": (0.5, 2.0), "lora-off": (0.0,)}
+    if kind not in scales:
+        yield
+        return
+    lora_rows.configure("rows", len(scales[kind]))
+    try:
+        lora_rows.publish_tuple(scales[kind], 1)
+        yield
+    finally:
+        lora_rows.configure("static")
+
+
+# Rows of two experts each: under the sort, a batched decode of 8 pairs,
+# the sort's width (64 pairs) and past it, and past the 512 rows from which
+# a K-quant stack's sorted call loops over its expert segments.
 @pytest.mark.parametrize("kind", KINDS)
-@pytest.mark.parametrize("rows", [1, 3, 32, 64, 300])
+@pytest.mark.parametrize("rows", [1, 3, 4, 32, 64, 300])
 def test_the_cpu_expert_forward_gives_the_bits_of_the_cpu_scope(monkeypatch, kind,
                                                                 rows):
     glu = _glu(kind)
     x, inds, scores = _inputs(rows, kind)
     want = []
-    if kind in ("half", "mlp-gelu"):
-        # The half stacks took their own forward in the scope already.
+    if kind in ("half", "half-vlm", "mlp-gelu"):
+        # The half stacks took their own forward in the scope already, but
+        # mlx-vlm's, which failed there: MLX's CPU gather_mm is float32-only.
         _streamed(monkeypatch, glu)
         with mx.stream(mx.cpu):
             body = es._switch_mlp_cpu if kind == "mlp-gelu" else es._switch_glu_cpu
             want = body(glu, x, inds, glu.activation)
             mx.eval(want)
     else:
-        with mx.stream(mx.cpu):
+        with _published(kind), mx.stream(mx.cpu):
             want = glu(x, inds, *scores)
             mx.eval(want)
         _streamed(monkeypatch, glu)
-    built = []
+    built, scoped = [], []
     real = es._stock_cpu_forward
 
     def spy(*a, **k):
@@ -154,10 +251,54 @@ def test_the_cpu_expert_forward_gives_the_bits_of_the_cpu_scope(monkeypatch, kin
         return y
 
     monkeypatch.setattr(es, "_stock_cpu_forward", spy)
-    got = glu(x, inds, *scores)
-    mx.eval(got)
-    assert built == [True]
+    real_scope = es._in_cpu_scope
+    monkeypatch.setattr(es, "_in_cpu_scope",
+                        lambda fn, *a, **k: scoped.append(fn) or real_scope(fn, *a, **k))
+    with _published(kind):
+        got = glu(x, inds, *scores)
+        mx.eval(got)
+    # The LoRA forward with every slot off is its base's forward.
+    assert built == [True] * (2 if kind == "lora-off" else 1)
+    assert not scoped
     assert got.dtype == want.dtype and mx.array_equal(got, want)
+
+
+@pytest.mark.parametrize("on", [True, False])
+@pytest.mark.parametrize("rows", [1, 32, 300])
+def test_a_streamed_expert_lora_on_half_stacks_runs_at_float32(monkeypatch, rows, on):
+    """MLX's CPU gather_mm is float32-only: on BF16 stacks the forward
+    upcasts the routed slices, as the stock SwitchGLU at float32 does."""
+    from mlx.utils import tree_map
+
+    mx.random.seed(5)
+    ref = SwitchGLU(D, INTER, E, bias=True)
+    glu = SwitchGLU(D, INTER, E, bias=True)
+    glu.update(tree_map(lambda a: a.astype(mx.bfloat16), ref.parameters()))
+    ref.update(tree_map(lambda a: a.astype(mx.float32), glu.parameters()))
+    mx.eval(ref.parameters(), glu.parameters())
+    ref.eval()
+    glu = _lora(glu.eval())
+    for name in ("_kq_lora", "_kq_lora_extra"):
+        object.__setattr__(ref.down_proj, name, glu.down_proj.__dict__[name])
+    ref.__class__ = type(glu)
+    x, inds, _ = _inputs(rows, "mlp-gelu")
+    kind = "lora" if on else "lora-off"
+    with _published(kind), mx.stream(mx.cpu):
+        want = ref(x.astype(mx.float32), inds).astype(x.dtype)
+        mx.eval(want)
+    _streamed(monkeypatch, glu)
+    with _published(kind):
+        got = glu(x, inds)
+        mx.eval(got)
+    assert got.dtype == want.dtype and mx.array_equal(got, want)
+
+
+def test_each_activation_form_names_a_class_of_its_module():
+    import importlib
+
+    for (mod, name), form in es._GLU_FORMS.items():
+        cls = getattr(importlib.import_module(mod), name)
+        assert isinstance(cls, type) and issubclass(cls, nn.Module), (mod, name)
 
 
 @gpu_only
@@ -175,6 +316,53 @@ def test_a_gpu_thread_beside_a_streamed_cpu_expert_forward_keeps_the_gpu(monkeyp
     # where it does not sort.
     seen = _device_beside(monkeypatch, mx, "argsort" if rows > 1 else "expand_dims",
                           lambda: mx.eval(glu(x, inds, *scores)))
+    assert all(d == mx.gpu for d in seen), seen
+
+
+def _act_sites(kind):
+    """Where each forward runs ``kind``'s activation or adapter delta: the
+    module's own function, which runs under a CPU scope where it runs, and
+    the CPU-stream form, where this tree has one."""
+    if kind.startswith("lora"):
+        return [("gmlx.load.modules", "expert_delta")]
+    return {
+        "limited": [("gmlx.models.deepseek_v4.model", "_limited_swiglu"),
+                    ("gmlx.stream.expert_streaming", "_limited_swiglu_on_cpu")],
+        "swiglu-oai": [("gmlx.models.minimax_m3", "swiglu_oai"),
+                       ("gmlx.stream.expert_streaming", "_swiglu_oai_on_cpu")],
+        "geglu": [("gmlx.models.gemma4.language", "geglu"),
+                  ("gmlx.stream.expert_streaming", "_geglu_on_cpu")],
+        "situ": [("gmlx.models.kimi_k3", "_situ"),
+                 ("gmlx.stream.expert_streaming", "_situ_on_cpu")],
+        "gpt-oss": [("gmlx._vendor.mlx_lm.models.gpt_oss", "swiglu"),
+                    ("gmlx.stream.expert_streaming", "_oai_swiglu_on_cpu")],
+        "mlp-gelu-tanh": [("mlx.nn.layers.activations", "gelu_approx"),
+                          ("gmlx.stream.expert_streaming", "_gelu_approx_on_cpu")],
+        "mlp-gelu-fast": [("mlx.nn.layers.activations", "gelu_fast_approx"),
+                          ("gmlx.stream.expert_streaming", "_gelu_fast_on_cpu")],
+    }[kind]
+
+
+@gpu_only
+@pytest.mark.parametrize("kind", ["limited", "swiglu-oai", "geglu", "situ", "gpt-oss",
+                                  "mlp-gelu-tanh", "mlp-gelu-fast", "lora", "lora-rows",
+                                  "lora-kquant"])
+@pytest.mark.parametrize("rows", [1, 32])
+def test_a_gpu_thread_beside_a_streamed_activation_or_adapter_keeps_the_gpu(
+        monkeypatch, kind, rows):
+    import importlib
+
+    glu = _streamed(monkeypatch, _glu(kind))
+    x, inds, scores = _inputs(rows, kind)
+    mx.eval(x, inds, scores)
+    sites = [(importlib.import_module(m), n) for m, n in _act_sites(kind)]
+    sites = [(m, n) for m, n in sites if hasattr(m, n)]
+
+    def run():
+        with _published(kind):
+            mx.eval(glu(x, inds, *scores))
+
+    seen = _device_beside(monkeypatch, sites, None, run)
     assert all(d == mx.gpu for d in seen), seen
 
 

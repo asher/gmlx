@@ -134,10 +134,11 @@ def clear_rows() -> None:
     set_rows(None)
 
 
-def row_scales(slot: int = 0):
+def row_scales(slot: int = 0, stream=None):
     """The ``(B,)`` float32 factor for ``slot`` in the forward in flight, or
     ``None`` in ``static`` mode with nothing published (meaning scale 1.0).
-    Raises in ``rows`` mode when nothing is published."""
+    Raises in ``rows`` mode when nothing is published. ``stream`` is the
+    stream the slice names."""
     current = _local.current
     if current is None:
         if _mode == "rows":
@@ -145,7 +146,9 @@ def row_scales(slot: int = 0):
                 "no LoRA row vector published for this forward (rows mode); "
                 "the model call path is missing a lora_rows publish")
         return None
-    return current[:, slot]
+    if stream is None:
+        return current[:, slot]
+    return mx.take(current, slot, axis=1, stream=stream)
 
 
 def row_factor(slot: int, dtype, shape) -> mx.array | None:
@@ -189,13 +192,15 @@ def dense_row_factor(slot: int, lead: tuple, dtype) -> mx.array | None:
     return arr
 
 
-def flat_row_factor(slot: int, tokens: int, k: int, dtype, order=None):
+def flat_row_factor(slot: int, tokens: int, k: int, dtype, order=None,
+                    stream=None):
     """Per-flat-row factor for ``tokens * k`` rows of ``B`` batch rows in
     ``(B, tokens // B, k)`` order, cast to ``dtype`` and shaped ``(R, 1, 1)``
     for the rank-r intermediate (``order`` from the sorted stock path permutes
     it the way ``_gather_sort`` permuted the rows; not cached). ``None`` when
-    nothing is published."""
-    rows = row_scales(slot)
+    nothing is published. ``stream`` is the stream each op names: the CPU
+    one for a streamed model's CPU forward."""
+    rows = row_scales(slot, stream)
     if rows is None:
         return None
     b = rows.shape[0]
@@ -205,14 +210,19 @@ def flat_row_factor(slot: int, tokens: int, k: int, dtype, order=None):
             f"published LoRA row vector has {b} rows, forward has {tokens} "
             f"tokens (not a multiple)")
     if order is not None:
-        s_tok = mx.repeat(rows, tokens // b)
-        return s_tok[mlx_guards.floor_divide(order, k)].astype(dtype).reshape(-1, 1, 1)
+        s_tok = mx.repeat(rows, tokens // b, stream=stream)
+        tok = (mlx_guards.floor_divide(order, k) if stream is None
+               else mx.floor_divide(order, k, stream=stream))
+        return mx.take(s_tok, tok, axis=0, stream=stream).astype(
+            dtype, stream=stream).reshape(-1, 1, 1, stream=stream)
     key = ("flat", int(slot), int(tokens), int(k), dtype)
     derived = _local.derived
     arr = derived.get(key)
     if arr is None:
         arr = mx.contiguous(
-            mx.repeat(rows, tokens // b * k).astype(dtype).reshape(-1, 1, 1)
+            mx.repeat(rows, tokens // b * k, stream=stream).astype(
+                dtype, stream=stream).reshape(-1, 1, 1, stream=stream),
+            stream=stream,
         )
         derived[key] = arr
     return arr
