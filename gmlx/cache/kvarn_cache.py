@@ -121,8 +121,8 @@ def kvarn_unsupported(model) -> str | None:
     """Reason string when the kvarn scheme cannot serve this model, else
     None. Coverage is partial by design (sliding windows and recurrent
     layers stay fp16); the reason fires only when zero layers are
-    eligible. Model shape and activation dtype only -- the policy
-    resolver owns the width, tail and window checks."""
+    eligible. It reads the model shape and activation dtype only: the
+    policy resolver owns the width, tail and window checks."""
     from gmlx.envflags import env_bool
 
     if not env_bool("GMLX_KVARN", True):

@@ -39,21 +39,13 @@ back to FINE when the last one stops, and the cap follows the memory
 free at each step. A prefill alone keeps FINE.
 
 The size cap trades the decode beside a prefill against the prefill's
-transient memory. Dolphin 8B, which decoded at about 75 tokens per
-second alone, decoded at these while Qwen3.8-27B prefilled 8192 tokens
-beside it, two rounds a cap: 3.11 and 3.41 at 256 MB, 4.43 and 4.43 at
-512, 5.90 and 6.00 at 1024, 8.64 and 8.72 at 2048, and 7.65 and 7.66
-with no size cap. The prefill took 11.6 to 13.1 s at each. A 32768-token
-Qwen3.8-27B prefill in 2048-token chunks peaked over FINE by 0.79 GiB at
-128 MB, 1.78 at 256, 4.18 at 512, 8.82 at 1024, 19.06 at 2048 and 48.46
-with no size cap. At 2048 the decode is fastest, with less than half the
-transients of no size cap. Over 8192 and 32768-token prompts in 512 and
-2048-token chunks, the transient over FINE was at most 10.18 times the
-cap on Gemma 4 26B-A4B Q6_K (a MoE), 9.8 on Qwen3.8-27B Q4_K_S, 8.19 on
-Qwen3.5-9B Q8_0 (a hybrid) and 6.95 on Qwen3-8B Q8_0, and the pricing
-takes 12. Smaller chunks shrank it far less than smaller caps on the 27B
-at 32768 tokens (15.08 GiB at 2048 MB in 512-token chunks), so the
-pricing steps the cap down and leaves the chunk be.
+transient memory: a smaller cap slows the decode and shrinks the
+transient. Beside the prefill of a 27B dense model in RAM, 2048 MB gave
+the fastest decode, with less than half the transients of no size cap.
+The pricing takes the transient over FINE as 12 times the cap, above the
+most measured on MoE, hybrid and dense models. Smaller chunks shrink the
+transient far less than smaller caps, so the pricing steps the cap down
+and leaves the chunk size alone.
 
 A thread is in its decode phase from its decode flip until it flips to
 prefill, its engine goes idle (idle), its `gmlx run` or `gmlx chat` reply
@@ -86,8 +78,8 @@ only threads with no caps of their own, so a thread drops its own
 
 A served image or video job runs its forwards on its own worker thread,
 beside the engines, on thousands of rows at once: an encode, a DiT step,
-a VAE pass. A MiniMax-H3-Image edit's encode on the decode caps held
-43 GB more than on FINE. The job runs under hold, which keeps FINE on its
+a VAE pass. On the decode caps, such a forward keeps every layer's
+transients live at once. The job runs under hold, which keeps FINE on its
 thread until it ends.
 """
 
@@ -102,24 +94,16 @@ from gmlx.envflags import env_int
 
 COARSE = (400, 100000)
 FINE = (50, 50)  # the MLX device defaults on a Max or Ultra chip
-# Decode caps of a model in RAM. FINE_DECODE, 50 ops with no size cap,
-# decodes within spread of COARSE on M3 Max and M5 Max and 4 to 8 pct
-# slower on M1 Ultra, so every chip decodes on COARSE.
+# Decode caps of a model in RAM. GMLX_CB_FINE_DECODE=1 takes FINE_DECODE,
+# 50 ops with no size cap, instead.
 RAM_DECODE = COARSE
 FINE_DECODE = (50, 100000)
-# Decode caps of a model whose experts stream from the drive. On DeepSeek
-# V4.1 Flash served streamed, (50, 50) decoded 0.63 ms per token faster
-# than (400, 100000), output identical.
+# Decode and prefill caps of a model whose experts stream from the drive.
 STREAMED_DECODE = FINE
-# Prefill caps of a model whose experts stream from the drive. On DeepSeek
-# V4.1 Flash served streamed, an 8k prompt on (400, 100000) wired 13 GiB
-# within a quarter second and left 5.4 GB of pages free.
 STREAMED_PREFILL = FINE
 # The buffer size cap, in MB, of a prefill of a model in RAM beside a
 # decode, unless GMLX_CB_BESIDE_MB sets another. The module docstring has
-# the decode beside a prefill and the prefill's transients by cap. A
-# 32768-token prefill of Qwen3.8-27B in RAM, in 2048-token chunks, peaked
-# at 19.77 GiB on FINE, 38.83 on (400, 2048) and 68.23 on RAM_DECODE.
+# what it trades.
 BESIDE_DECODE_MB = 2048
 
 _FLAG = "_gmlx_cb_phase"
