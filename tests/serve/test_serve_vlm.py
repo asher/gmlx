@@ -369,13 +369,17 @@ def test_a_failed_load_ends_the_streaming_caps_lift(monkeypatch, make_error,
 
 
 @pytest.mark.parametrize("case", ["config", "after the cli lift", "resident",
-                                  "pinned", "phase off"])
+                                  "pinned", "phase off", "for memory"])
 def test_a_streamed_build_loads_on_the_lift(monkeypatch, case):
     """A streamed build in a running server loads on the coarse caps, as
-    the CLI's streamed loads do: from a config placement, or after the
-    lift of `serve --stream-experts` ended with an earlier install. The
-    load's end puts the global caps back. A resident build, the user's
-    pin and GMLX_CB_PHASE=0 load on the caps they find."""
+    the CLI's streamed loads do: from a config placement, after the lift
+    of `serve --stream-experts` ended with an earlier install, or with no
+    placement when the check before the load streams the experts for want
+    of memory. The load's end puts the global caps back. A resident
+    build, the user's pin and GMLX_CB_PHASE=0 load on the caps they
+    find."""
+    from gmlx.stream.table_stream import stream_experts_for_memory
+
     import importlib
 
     import gmlx.serve.cb_phase as cb_phase
@@ -408,13 +412,16 @@ def test_a_streamed_build_loads_on_the_lift(monkeypatch, case):
                         raising=False)
     monkeypatch.setattr(serving, "load_serveable_model", load)
     serving.install_gguf_server_bridge()
-    stream = None if case == "resident" else "experts"
+    stream = None if case in ("resident", "for memory") else "experts"
     serving.set_build_spec(types.SimpleNamespace(stream=stream))
+    if case == "for memory":
+        stream_experts_for_memory("/m/text.gguf", "memory")
     try:
         gen.load_model_resources("/m/text.gguf")
     finally:
         serving.set_build_spec(None)
-    lifted = case in ("config", "after the cli lift")
+        stream_experts_for_memory("/m/text.gguf")
+    lifted = case in ("config", "after the cli lift", "for memory")
     assert seen == [cb_phase.COARSE if lifted else before[-1]]
     assert fake.globals == (before + [cb_phase.COARSE, before[-1]] if lifted
                             else before)

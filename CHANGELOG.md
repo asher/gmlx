@@ -42,8 +42,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   speculative rounds' command buffer caps.
 - Falcon-H1, DeepSeek-V4.1 and Hy4 with its vision model take a request that
   arrives while another decodes, where every request in flight failed.
-- `gmlx serve` loads a streamed model from its config, or after an earlier
-  streamed model, on the coarse command buffer caps `gmlx run` loads on.
+- `gmlx serve` loads a model it streams, from config, after another or to fit
+  memory, on the coarse command buffer caps `gmlx run` loads on.
 - Qwen3.8-Flash-Next with the prompt cache on serves short prompts that arrive
   together with a reply cap of 16 tokens or less, where every request failed.
 - MiniMax-M3 keeps its sparse attention on a request that joins others in

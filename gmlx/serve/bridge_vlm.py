@@ -1212,11 +1212,14 @@ def install_gguf_server_bridge() -> None:
 
     def load_model_resources(model_path, adapter_path=None):
         from gmlx.serve.cb_phase import end_lift, lift_load
+        from gmlx.stream.table_stream import experts_stream_for_memory
 
         # A streamed build loads on the coarse caps, as the CLI's streamed
         # loads do, on this thread: the engine worker that runs the load.
-        streamed = getattr(get_build_spec(), "stream", None) in ("cpu",
-                                                                "experts")
+        # So does a build the check before it streams for want of memory.
+        streamed = (getattr(get_build_spec(), "stream", None) in ("cpu",
+                                                                 "experts")
+                    or bool(experts_stream_for_memory(model_path)))
         if streamed:
             lift_load()
         try:
