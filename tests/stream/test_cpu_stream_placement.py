@@ -181,7 +181,11 @@ def _mixed(kind):
     glu = _kq_stacks(cls(D, INTER, E))
     if kind == "mixed-gate":
         return _half(glu, ["gate_proj", "up_proj"], mx.float16)
-    return _half(glu, ["down_proj"], mx.bfloat16)
+    glu = _half(glu, ["down_proj"], mx.bfloat16)
+    if kind == "mixed-f32-bias":
+        # A float32 bias promotes the stack's BF16 output to float32.
+        glu.down_proj.bias = glu.down_proj.bias.astype(mx.float32)
+    return glu
 
 
 def _glu(kind):
@@ -287,7 +291,7 @@ def _inputs(rows, kind="affine"):
         mx.float16)
     if kind.startswith("vlm"):
         x, inds = x.reshape(rows, 1, D), inds.reshape(rows, 1, TOPK)
-    if kind == "mlp-gelu":
+    if kind in ("mlp-gelu", "mixed-f32-bias"):
         x = x.astype(mx.bfloat16)
     if kind in ACT_KINDS or kind.startswith("mlp-gelu-"):
         # bfloat16 as the models run, and wide enough that the clamps of
@@ -315,7 +319,7 @@ LOAD_KINDS = ["routed-kquant", "routed-half", "planar", "planar-leaf"]
 # mlx-vlm's SwitchGLU, its short sequences take its per-position decode.
 # lora-mixed: the expert LoRA SwitchGLU on the first.
 MIXED_KINDS = ["mixed-down", "mixed-gate", "mixed-vlm", "mlp-half-fc1",
-               "mlp-half-fc2"]
+               "mlp-half-fc2", "mixed-f32-bias"]
 KINDS = ["affine", "kquant", "fused", "vlm-affine", "half", "half-vlm", "mlp-relu2",
          "mlp-gelu", "mlp-gelu-precise", "mlp-gelu-tanh", "mlp-gelu-fast",
          *ACT_KINDS, *LORA_KINDS, *LOAD_KINDS, *MIXED_KINDS, "lora-mixed"]
@@ -335,11 +339,12 @@ def _upcast(glu):
         if (type(p) not in (SwitchLinear, vlm_sl.SwitchLinear)
                 or p.weight.dtype not in (mx.bfloat16, mx.float16)):
             continue
-        dt = p.weight.dtype
+        dt, bdt = p.weight.dtype, p.bias.dtype
 
         class _Up(type(p)):
-            def __call__(self, x, indices, sorted_indices=False, dt=dt):
+            def __call__(self, x, indices, sorted_indices=False, dt=dt, bdt=bdt):
                 out = x.dtype if x.dtype == dt else mx.float32
+                out = out if bdt == out else mx.float32
                 return super().__call__(x.astype(mx.float32), indices,
                                         sorted_indices=sorted_indices).astype(out)
 
@@ -486,6 +491,33 @@ def test_the_lora_forward_on_half_stacks_mixes_the_scores_as_its_module_does(row
                                modules.switch_mlp_types())
         mx.eval(want, got)
     assert got.dtype == want.dtype and mx.array_equal(got, want)
+
+
+@pytest.mark.parametrize("swap", ["setattr", "update_modules"])
+def test_a_stack_set_on_a_streamed_glu_takes_the_form_of_its_stacks(monkeypatch, swap):
+    """The read of which stacks are BF16/F16 is the container's, taken at
+    its first forward. A stack set on it later (an adapter's, a
+    re-publish's) drops the read, so the next forward takes the form of
+    the stacks it then has."""
+    glu = _streamed(monkeypatch, _glu("kquant"))
+    x, inds, _ = _inputs(4, "kquant")
+    mx.eval(glu(x, inds))
+    assert glu.__dict__["_kq_half"] == 0
+    leaf = _mixed("mixed-down").down_proj
+    if swap == "setattr":
+        glu.down_proj = leaf
+    else:
+        glu.update_modules({"down_proj": leaf})
+    assert "_kq_half" not in glu.__dict__
+    halves, scoped = [], []
+    real_half, real_scope = es._half_proj_cpu, es._in_cpu_scope
+    monkeypatch.setattr(es, "_half_proj_cpu",
+                        lambda p, *a: halves.append(p) or real_half(p, *a))
+    monkeypatch.setattr(es, "_in_cpu_scope",
+                        lambda fn, *a, **k: scoped.append(fn) or real_scope(fn, *a, **k))
+    mx.eval(glu(x, inds))
+    assert glu.__dict__["_kq_half"] == 1
+    assert halves == [leaf] and not scoped
 
 
 def test_the_stock_forwards_read_under_a_capture_wrap_are_the_stock_ones(monkeypatch):

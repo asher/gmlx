@@ -842,6 +842,60 @@ def test_streamed_expert_capture_cpu_stream_half_and_remapped(monkeypatch):
         np.testing.assert_allclose(hy1[j], want1, rtol=1e-4, atol=1e-4)
 
 
+def test_streamed_expert_capture_mixed_half_and_quantized_stacks():
+    """A streamed SwitchGLU with BF16 gate/up stacks beside a K-quant down
+    stack, at BF16 activations, under site capture: the forward runs where
+    the CPU scope's float32-only gather_mm failed, gives the block outputs
+    of the forward with no capture, captures the down stack's rows, and
+    every hook comes back."""
+    import mlx_kquant as kq
+    from mlx_kquant.nn import KQuantSwitchLinear
+
+    from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
+    from gmlx.stream import expert_streaming
+    from gmlx.tune.capture import ExpertSite, site_capture
+
+    mx.random.seed(37)
+    block = _ToySwitchMoeBlock(num_experts=6, top_k=2, hidden=64)
+    sw = block.switch_mlp
+    for proj in (sw.gate_proj, sw.up_proj):
+        proj.weight = proj.weight.astype(mx.bfloat16)
+    down = KQuantSwitchLinear(6, _D, 64, False, "q8_0")
+    w = kq.quantize(mx.random.normal((6 * _D, 64)) * 0.1, "q8_0")[0]
+    down.weight = w.reshape(6, _D, w.shape[-1])
+    sw.down_proj = down
+    trunk = _Trunk([block])
+    trunk.embed = trunk.embed.astype(mx.bfloat16)
+    mx.eval(block.parameters(), trunk.embed)
+    model = _wrap(trunk)
+    n_wrapped, _ = expert_streaming.install_expert_streaming(
+        trunk, force_stream=True, feeder_prefill=False, feeder_decode=False)
+    assert n_wrapped == 1
+
+    with layer_capture(capture_layers(model), 2) as rec:
+        want = block_outputs(model, _IDS, rec)
+    orig_base_call = SwitchGLU.__call__
+    orig_mixed = expert_streaming._mixed_body_cpu
+    sites = {"blk.0.ffn_down_exps": ExpertSite(sw, sw.down_proj, 6)}
+    with layer_capture(capture_layers(model), 2) as rec, \
+            site_capture(sites, 2, model=model) as srec:
+        got = block_outputs(model, _IDS, rec)
+        hx, hy, e = (np.array(a) for a in srec.expert_rows["blk.0.ffn_down_exps"])
+
+    assert mx.array_equal(got, want)
+    assert SwitchGLU.__call__ is orig_base_call
+    assert expert_streaming._mixed_body_cpu is orig_mixed
+    assert hx.shape == (4, 64) and hy.shape == (4, _D) and e.shape == (4,)
+    for j in range(4):
+        idx = int(e[j])
+        assert 0 <= idx < 6
+        y = kq.quantized_matmul(mx.array(hx[j:j + 1]).astype(mx.bfloat16),
+                                down.weight[idx], down["scales"], "q8_0",
+                                transpose=True)
+        np.testing.assert_allclose(hy[j], np.array(y.astype(mx.float32))[0],
+                                   rtol=1e-2, atol=1e-2)
+
+
 def test_streamed_expert_capture_ring_arena_split_lora_and_restore():
     """Streamed _CPUOffload on Metal GPU across prefill ring (full and partial,
     with slot overwrite immediately after swap exit), decode arena with

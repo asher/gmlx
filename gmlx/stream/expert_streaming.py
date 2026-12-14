@@ -37,6 +37,7 @@ from gmlx.load.loader import (
     _switch_num_experts,
     moe_streaming_active,
 )
+from gmlx.upstream.patching import root
 
 from .budget import (_decode_arena_bytes, _prefill_ring_reason,
                      _ram_floor_bytes, arena_ceiling_bytes,
@@ -831,6 +832,23 @@ def _half_glu_stacks(module) -> bool:
                for p in (module.gate_proj, module.up_proj, module.down_proj))
 
 
+# The keys of an expert container's stacks: SwitchGLU's, then SwitchMLP's.
+_STACK_KEYS = ("gate_proj", "up_proj", "down_proj", "fc1", "fc2")
+
+
+def _half_state(module) -> int:
+    """How many of an expert container's stacks are BF16/F16 SwitchLinear:
+    0 none, 1 some, 2 all. Read once into the container; setting one of
+    its stacks (``_CPUOffload.__setitem__``) drops it."""
+    state = module.__dict__.get("_kq_half")
+    if state is None:
+        projs = [module[k] for k in _STACK_KEYS if k in module]
+        n = sum(map(_half_leaf, projs))
+        state = 2 if n == len(projs) else int(n > 0)
+        module.__dict__["_kq_half"] = state
+    return state
+
+
 def _switch_glu_cpu(module, x, indices, act, lora=False):
     """A stock SwitchGLU forward on the CPU stream for BF16/F16 stacks,
     as ``_switch_mlp_cpu``: the routed experts' slices upcast and the
@@ -946,7 +964,7 @@ def _half_proj_cpu(p, x, indices, sort):
     of the same expert forward: as ``_switch_glu_cpu``'s projections, the
     routed experts' slices upcast and gathered over local slice ids, which
     keep a sorted call sorted. Output in the dtype the stack's own forward
-    gives, x's and the weight's promoted."""
+    gives, x's, the weight's and the bias's promoted."""
     w = p["weight"]
     uniq, local = np.unique(np.array(indices), return_inverse=True)
     sel = mx.array(uniq.astype(np.uint32))
@@ -955,12 +973,14 @@ def _half_proj_cpu(p, x, indices, sort):
     y = mx.gather_mm(x.astype(mx.float32, stream=_CPU),
                      mx.swapaxes(ws, -1, -2, stream=_CPU), rhs_indices=local,
                      sorted_indices=sort, stream=_CPU)
-    if "bias" in p:
-        b = _take_rows(p["bias"], sel).astype(mx.float32, stream=_CPU)
-        y = mx.add(y, mx.expand_dims(_take_rows(b, local), -2, stream=_CPU),
-                   stream=_CPU)
     # MLX promotes BF16 with F16, and either with float32, to float32.
     out = x.dtype if x.dtype == w.dtype else mx.float32
+    if "bias" in p:
+        bias = p["bias"]
+        out = out if bias.dtype == out else mx.float32
+        b = _take_rows(bias, sel).astype(mx.float32, stream=_CPU)
+        y = mx.add(y, mx.expand_dims(_take_rows(b, local), -2, stream=_CPU),
+                   stream=_CPU)
     return y.astype(out, stream=_CPU)
 
 
@@ -1032,14 +1052,15 @@ def _lora_glu_cpu(module, base, x, indices, args, mlp_types):
         return _stock_cpu_forward(module, base._kq_lora_base, x, indices,
                                   args if fused else (), {}, mlp_types, stock)
     act = _cpu_activation(module.activation, glu=True)
-    if _half_glu_stacks(module):
+    half = _half_state(module)
+    if half == 2:
         # MLX's CPU gather_mm is float32-only: the stock branch has no CPU
         # form on BF16/F16 stacks, so the upcast one adds the delta.
         y = _switch_glu_cpu(module, x, indices, act, lora=True)
         if scores is not None and y.ndim == scores.ndim + 1:
             y = _mix_cpu(y, scores)
         return y
-    if any(map(_half_leaf, (module.gate_proj, module.up_proj, down))):
+    if half:
         _, indices = _valid_expert_ids(module, indices)
     h = mx.expand_dims(x, (-2, -3), stream=_CPU)
     sort = (indices.size >= 64
@@ -1081,6 +1102,35 @@ def _expert_body_cpu(projs, act, x, indices, sort):
     return y, inv
 
 
+def _mixed_body_cpu(module, x, indices, act, per_position):
+    """mlx-lm's SwitchGLU or SwitchMLP body on the CPU stream for stacks of
+    which some are BF16/F16 (``_half_proj_cpu``) and some quantized, with
+    mlx-vlm's per-position decode its body a position at a time (its
+    tokenwise route there). Expert site capture wraps this."""
+    if "fc1" in module:
+        projs = (module.fc1, module.fc2)
+    else:
+        projs = (module.up_proj, module.gate_proj, module.down_proj)
+    # The host ids the upcast stacks take their slices by.
+    _, indices = _valid_expert_ids(module, indices)
+    if per_position:
+        t = x.shape[1]
+        xs = mx.split(x, t, axis=1, stream=_CPU)
+        ids = mx.split(indices, t, axis=1, stream=_CPU)
+    else:
+        xs, ids = (x,), (indices,)
+    ys = []
+    for xi, ii in zip(xs, ids):
+        if per_position:
+            xi = mx.contiguous(xi, stream=_CPU)
+            ii = mx.contiguous(ii, stream=_CPU)
+        y, inv = _expert_body_cpu(projs, act, xi, ii, ii.size >= 64)
+        if inv is not None:
+            y = _unsort_cpu(y, inv, ii)
+        ys.append(mx.squeeze(y, -2, stream=_CPU))
+    return mx.concatenate(ys, axis=1, stream=_CPU) if per_position else ys[0]
+
+
 def _stock_cpu_forward(module, base, x, indices, args, kwargs, mlp_types,
                        stock_body):
     """The forward that ``base.__call__`` runs off the GPU, built on the
@@ -1097,23 +1147,40 @@ def _stock_cpu_forward(module, base, x, indices, args, kwargs, mlp_types,
     LoRA SwitchGLU."""
     *_, lm_glu, vlm_glu, stock_mlps, vlm_block = _cpu_kinds()
     call = base.__call__
-    if isinstance(module, mlp_types):
-        if _half_leaf(module.fc1) and _half_leaf(module.fc2):
+    half = module.__dict__.get("_kq_half")
+    if half is None:
+        half = _half_state(module)
+    if half:
+        mlp = isinstance(module, mlp_types)
+        if half == 2 and mlp:
             return _switch_mlp_cpu(module, x, indices,
                                    _cpu_activation(module.activation, glu=False))
-    elif (stock_body or not (args or kwargs) and (
-            call is vlm_glu or getattr(call, "_kq_glu_body_on_cpu", False))) \
-            and _half_glu_stacks(module):
-        # MLX's CPU gather_mm is float32-only, which the stock bodies of
-        # BF16/F16 stacks would run into.
-        return _switch_glu_cpu(module, x, indices,
-                               _cpu_activation(module.activation, glu=True))
+        if half == 2 and (stock_body or not (args or kwargs) and (
+                call is vlm_glu or getattr(call, "_kq_glu_body_on_cpu", False))):
+            # MLX's CPU gather_mm is float32-only, which the stock bodies
+            # of BF16/F16 stacks would run into.
+            return _switch_glu_cpu(module, x, indices,
+                                   _cpu_activation(module.activation, glu=True))
+        if half == 1 and not (args or kwargs):
+            # The body under any wrap (a capture's, which hooks this
+            # helper) and in training, as for BF16/F16 stacks above: under
+            # the CPU default device its BF16/F16 stacks would run into
+            # the same gather_mm.
+            f = root(call)
+            if (f in stock_mlps if mlp else (
+                    f is lm_glu or f is vlm_glu
+                    or getattr(f, "_kq_glu_body_on_cpu", False))):
+                per_position = (f is vlm_glu and x.ndim == 3
+                                and 1 < x.shape[1] <= vlm_block)
+                return _mixed_body_cpu(
+                    module, x, indices,
+                    _cpu_activation(module.activation, glu=not mlp), per_position)
     # A wrapped forward (a capture tool's) runs as itself.
     if (kwargs or module.training or hasattr(call, "_gmlx_orig")
             or hasattr(call, "__wrapped__")):
         return None
     sort = indices.size >= 64
-    fused = per_position = False
+    fused = False
     if isinstance(module, mlp_types):
         if args or call not in stock_mlps:
             return None
@@ -1136,29 +1203,10 @@ def _stock_cpu_forward(module, base, x, indices, args, kwargs, mlp_types,
         elif args or (call not in (lm_glu, vlm_glu)
                       and not getattr(call, "_kq_glu_body_on_cpu", False)):
             return None
+        elif call is vlm_glu and x.ndim == 3 and 1 < x.shape[1] <= vlm_block:
+            return None             # mlx-vlm's per-position decode
         projs = (module.up_proj, module.gate_proj, module.down_proj)
-        if call is vlm_glu and x.ndim == 3 and 1 < x.shape[1] <= vlm_block:
-            # mlx-vlm's per-position decode. With a BF16/F16 stack it is
-            # its body a position at a time (its tokenwise route).
-            if not any(map(_half_leaf, projs)):
-                return None
-            per_position = True
-    if any(map(_half_leaf, projs)):
-        # The host ids the upcast stacks take their slices by.
-        _, indices = _valid_expert_ids(module, indices)
     act = _cpu_activation(module.activation, glu=len(projs) == 3)
-    if per_position:
-        t = x.shape[1]
-        ys = []
-        for xi, ii in zip(mx.split(x, t, axis=1, stream=_CPU),
-                          mx.split(indices, t, axis=1, stream=_CPU)):
-            xi = mx.contiguous(xi, stream=_CPU)
-            ii = mx.contiguous(ii, stream=_CPU)
-            y, inv = _expert_body_cpu(projs, act, xi, ii, ii.size >= 64)
-            if inv is not None:
-                y = _unsort_cpu(y, inv, ii)
-            ys.append(mx.squeeze(y, -2, stream=_CPU))
-        return mx.concatenate(ys, axis=1, stream=_CPU)
     y, inv = _expert_body_cpu(projs, act, x, indices, sort)
     scores = args[0] if args else None
     if inv is not None:
@@ -1511,6 +1559,13 @@ def install_expert_streaming(
                 _kq_scores_sink = True
                 # The class whose forward this one wraps.
                 _kq_offload_base = cls
+
+                def __setitem__(self, key, value):
+                    # A stack swapped in (an adapter's, a re-publish's)
+                    # drops the read of which stacks are BF16/F16.
+                    super().__setitem__(key, value)
+                    if key in _STACK_KEYS:
+                        self.__dict__.pop("_kq_half", None)
 
                 def _kq_plain_call(self, n_tokens: int) -> bool:
                     """Whether a call of ``n_tokens`` does nothing here but

@@ -308,13 +308,25 @@ def _summarize_expert_slice(
     *,
     slot_owner=None,
     cpu_half: bool = False,
+    cpu_mixed: bool = False,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Compute ``(in_rows [S, d_in], out_rows [S, d_out], expert_ids [S])``
     for a single ``[1, t_slice, D]`` / ``[1, t_slice, k]`` slice against the
     weights currently bound on ``container``."""
     t_slice = int(x_slice.shape[1])
     k = int(idx_slice.shape[-1])
-    if cpu_half:
+    if cpu_mixed:
+        from gmlx.stream import expert_streaming as es
+
+        # BF16/F16 stacks beside quantized ones, each projection as
+        # _mixed_body_cpu runs it on the CPU stream.
+        _, idx_slice = es._valid_expert_ids(container, idx_slice)
+        xe = mx.expand_dims(x_slice, (-2, -3))
+        x_up = es._switch_proj_cpu(container.up_proj, xe, idx_slice)
+        x_gate = es._switch_proj_cpu(container.gate_proj, xe, idx_slice)
+        h_tail = es._cpu_activation(container.activation, glu=True)(x_up, x_gate)
+        y_tail = es._switch_proj_cpu(container.down_proj, h_tail, idx_slice)
+    elif cpu_half:
         from gmlx.stream.expert_streaming import _valid_expert_ids
 
         # MLX's CPU gather_mm supports float32 only, so upcast only the routed
@@ -486,6 +498,7 @@ def _capture_offload_leaf(
     indices: mx.array,
     *,
     cpu_half: bool = False,
+    cpu_mixed: bool = False,
 ) -> None:
     """Capture the tail overlap of one inner leaf call while swapped or
     remapped weights are bound, evaluating immediately before the ring or
@@ -508,6 +521,7 @@ def _capture_offload_leaf(
         idx3[:, ov_lo:ov_hi],
         slot_owner=rec.slot_owner_for(container),
         cpu_half=cpu_half,
+        cpu_mixed=cpu_mixed,
     )
     if (getattr(container, "_kq_weights_swapped", False)
             or getattr(container, "_kq_cpu_only", False)):
@@ -604,7 +618,7 @@ def _wrap_expert_site(fn):
     return link(captured, fn, _EXPERT_SITE_FLAG)
 
 
-def _wrap_offload_helper(fn, *, cpu_half: bool):
+def _wrap_offload_helper(fn, *, cpu_half: bool, cpu_mixed: bool = False):
     def captured(glu, x, indices, *args, **kwargs):
         rec = _SITE_RECORDER.get()
         if rec is None:
@@ -616,7 +630,8 @@ def _wrap_offload_helper(fn, *, cpu_half: bool):
         state.in_leaf = True
         try:
             y = fn(glu, x, indices, *args, **kwargs)
-            _capture_offload_leaf(rec, state, glu, x, indices, cpu_half=cpu_half)
+            _capture_offload_leaf(rec, state, glu, x, indices, cpu_half=cpu_half,
+                                  cpu_mixed=cpu_mixed)
         finally:
             state.in_leaf = False
         return y
@@ -830,6 +845,13 @@ def site_capture(sites: Mapping[str, object], positions: int, model=None):
                 expert_streaming._switch_glu_cpu = wrapped_c
                 mod_wrapped.append(
                     (expert_streaming, "_switch_glu_cpu", wrapped_c, orig_cpu))
+            orig_mixed = expert_streaming._mixed_body_cpu
+            if not wrapped_with(orig_mixed, _EXPERT_HELPER_FLAG):
+                wrapped_m = _wrap_offload_helper(orig_mixed, cpu_half=False,
+                                                 cpu_mixed=True)
+                expert_streaming._mixed_body_cpu = wrapped_m
+                mod_wrapped.append(
+                    (expert_streaming, "_mixed_body_cpu", wrapped_m, orig_mixed))
         rec = SiteRecorder(names, positions)
         tok = _SITE_RECORDER.set(rec)
         yield rec
