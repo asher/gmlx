@@ -488,6 +488,28 @@ def test_the_lora_forward_on_half_stacks_mixes_the_scores_as_its_module_does(row
     assert got.dtype == want.dtype and mx.array_equal(got, want)
 
 
+def test_the_stock_forwards_read_under_a_capture_wrap_are_the_stock_ones(monkeypatch):
+    """A capture wraps SwitchGLU's forward on the class. The CPU forwards
+    that first read the stock forwards under that wrap still name the
+    stock ones once it is gone, so a streamed model's next forward runs
+    on the CPU stream and not under the CPU scope."""
+    from gmlx.upstream.patching import link
+
+    stock = SwitchGLU.__call__
+
+    def captured(self, *a, **k):
+        return stock(self, *a, **k)
+
+    es._cpu_kinds.cache_clear()
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(SwitchGLU, "__call__", link(captured, stock, "_capture_flag"))
+            kinds = es._cpu_kinds()
+        assert kinds[5] is SwitchGLU.__call__ is stock
+    finally:
+        es._cpu_kinds.cache_clear()
+
+
 def test_each_activation_form_names_a_class_of_its_module():
     import importlib
 

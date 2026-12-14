@@ -116,16 +116,19 @@ def switch_cpu_kinds() -> tuple:
     CPU-stream forwards have a form of: (SwiGLU types, the affine
     QuantizedSwitchLinear types, SwitchLinear types, mlx-lm SwitchGLU
     forward, mlx-vlm SwitchGLU forward, SwitchMLP forwards, the widest
-    mlx-vlm per-position decode)."""
+    mlx-vlm per-position decode). Each forward is the stock one under any
+    wrap a capture holds on the class while this runs."""
     from gmlx._vendor.mlx_lm.models import switch_layers as lm_sl
     from gmlx._vendor.mlx_vlm.models import switch_layers as vlm_sl
     from gmlx._vendor.mlx_vlm.models.linear import DECODE_BLOCK_SIZE
+    from gmlx.upstream.patching import root
 
     return ((lm_sl.SwiGLU, vlm_sl.SwiGLU),
             (lm_sl.QuantizedSwitchLinear, vlm_sl.QuantizedSwitchLinear),
             (lm_sl.SwitchLinear, vlm_sl.SwitchLinear),
-            lm_sl.SwitchGLU.__call__, vlm_sl.SwitchGLU.__call__,
-            (lm_sl.SwitchMLP.__call__, vlm_sl.SwitchMLP.__call__), DECODE_BLOCK_SIZE)
+            root(lm_sl.SwitchGLU.__call__), root(vlm_sl.SwitchGLU.__call__),
+            (root(lm_sl.SwitchMLP.__call__), root(vlm_sl.SwitchMLP.__call__)),
+            DECODE_BLOCK_SIZE)
 
 
 def stock_glu_calls() -> tuple:
