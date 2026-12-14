@@ -978,7 +978,7 @@ def install_expert_streaming(
 
     Wraps each ``SwitchGLU`` in the first ``n_layers`` decoder layers (all
     layers when None) so its forward - the expert gather matmuls - executes
-    under ``mx.stream(mx.cpu)`` at decode shapes, and on the default (GPU)
+    on the CPU stream at decode shapes, and on the default (GPU)
     stream for prefill-sized calls (see the staging note above). Per-instance
     ``__class__`` swap; routers, shared experts, attention, and the KV cache
     stay on the default (GPU) stream. Returns ``(n_wrapped, offloaded_bytes)``.
