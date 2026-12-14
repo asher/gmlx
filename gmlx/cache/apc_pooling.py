@@ -470,7 +470,7 @@ def _model_refuses_prompt_batch(model) -> bool:
     """``refuses_prompt_batch`` on the model's ``make_cache()``, memoized on
     the model. A model without ``make_cache`` gets BatchKVCache layers from
     the constructor, and a stack that cannot be built gates nothing and is
-    tried again at the next batch."""
+    built again when the next batch engine is made."""
     cached = getattr(model, "_kq_one_row_prompts", None)
     if cached is not None:
         return cached

@@ -72,14 +72,14 @@ A prefill beside another thread's decode runs on larger command buffers
 (``gmlx.serve.cb_phase.beside_caps``), and its transient grows with their
 size cap. beside_cap_mb prices that transient at BESIDE_TRANSIENT_PER_CAP
 times the cap, above the most measured on MoE, dense and hybrid models,
-and halves the cap, down to BESIDE_FLOOR_MB, until it fits half this Mac's free working set less the score transient cap, so two
-prefills beside a decode, each with its own score transient, fit the room
-together. When none fits, the prefill takes its own prefill caps. The room
-leaves out the held tables and the open build credit the headroom counts:
-nothing drops them before a step spends it. Under the wired cap, where
-the headroom counts MLX's buffer cache as used, the pricing reads the cache
-as room: a step's transient goes back to it, and the next step reuses those
-buffers.
+and halves the cap, down to BESIDE_FLOOR_MB, until it fits half this Mac's
+free working set less the score transient cap, so two prefills beside a
+decode, each with its own score transient, fit the room together. When
+none fits, the prefill takes its own prefill caps. The room leaves out the
+held tables and the open build credit the headroom counts: nothing drops
+them before a step spends it. Under the wired cap, where the headroom
+counts MLX's buffer cache as used, the pricing reads the cache as room: a
+step's transient goes back to it, and the next step reuses those buffers.
 
 Knobs:
     GMLX_PREFILL_DECAY=0        kill switch, both terms (default on)

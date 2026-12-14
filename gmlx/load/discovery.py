@@ -1356,8 +1356,8 @@ def scan_hf_cache(*, known_ids=frozenset(), known_refs=frozenset(),
 
     Scans every cached *model* repo's preferred revision (``main`` when present),
     classifies each GGUF header (model / mmproj / drafter), pairs mmproj and drafter
-    files, and synthesizes ids - the same pipeline as :func:`scan_dirs`, but emitting
-    hf refs, for the model and its companions, by the file's path in the repo.
+    files, and synthesizes ids, as :func:`scan_dirs` does, but emits hf refs,
+    for the model and its companions, by the file's path in the repo.
     ``known_ids`` / ``known_refs`` (from a configured ``models:``) are skipped/deduped."""
     try:
         from huggingface_hub import scan_cache_dir
