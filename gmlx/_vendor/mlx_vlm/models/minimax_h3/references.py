@@ -15,8 +15,11 @@ from .constants import (
     MINIMAX_H3_ROPE_FRAMES_PER_LATENT,
     MINIMAX_H3_VIDEO_TAG,
 )
+# The float64 layout names the CPU stream on each op, as packing's does.
 from .packing import (
+    _CPU,
     MiniMaxH3PackedSequence,
+    _edge,
     _frame_position_grid,
     _temporal_position_grid,
 )
@@ -157,33 +160,39 @@ def _audio_positions(
     rotary_time: float,
     width_grid: mx.array,
 ) -> mx.array:
-    time = mx.array(rotary_time, dtype=mx.float64) + mx.arange(
-        num_audio_latents,
-        dtype=mx.float64,
+    time = mx.add(
+        mx.array(rotary_time, dtype=mx.float64),
+        mx.arange(num_audio_latents, dtype=mx.float64, stream=_CPU),
+        stream=_CPU,
     )
     return mx.stack(
         [
-            mx.tile(time, MINIMAX_H3_AUDIO_CHANNELS),
+            mx.tile(time, MINIMAX_H3_AUDIO_CHANNELS, stream=_CPU),
             mx.zeros(
                 (num_audio_latents * MINIMAX_H3_AUDIO_CHANNELS,),
                 dtype=mx.float64,
+                stream=_CPU,
             ),
             mx.concatenate(
                 [
                     mx.full(
                         (num_audio_latents,),
-                        width_grid[0],
+                        _edge(width_grid, 0),
                         dtype=mx.float64,
+                        stream=_CPU,
                     ),
                     mx.full(
                         (num_audio_latents,),
-                        width_grid[-1],
+                        _edge(width_grid, -1),
                         dtype=mx.float64,
+                        stream=_CPU,
                     ),
-                ]
+                ],
+                stream=_CPU,
             ),
         ],
         axis=-1,
+        stream=_CPU,
     )
 
 
@@ -195,10 +204,12 @@ def _video_positions(
     frame_time = _temporal_position_grid(num_latent_frames, rotary_time)
     return mx.concatenate(
         [
-            mx.repeat(frame_time, int(frame_grid.shape[0])).reshape(-1, 1),
-            mx.tile(frame_grid, (num_latent_frames, 1)),
+            mx.repeat(frame_time, int(frame_grid.shape[0]), stream=_CPU).reshape(
+                -1, 1, stream=_CPU),
+            mx.tile(frame_grid, (num_latent_frames, 1), stream=_CPU),
         ],
         axis=-1,
+        stream=_CPU,
     )
 
 
@@ -223,14 +234,15 @@ def _build_ref2va_packed_sequence(
     positions = [
         mx.stack(
             [
-                mx.arange(num_text_tokens, dtype=mx.float64),
-                mx.zeros((num_text_tokens,), dtype=mx.float64),
-                mx.zeros((num_text_tokens,), dtype=mx.float64),
+                mx.arange(num_text_tokens, dtype=mx.float64, stream=_CPU),
+                mx.zeros((num_text_tokens,), dtype=mx.float64, stream=_CPU),
+                mx.zeros((num_text_tokens,), dtype=mx.float64, stream=_CPU),
             ],
             axis=-1,
+            stream=_CPU,
         )
     ]
-    tags = [text_token_tags.astype(mx.int32)]
+    tags = [text_token_tags.astype(mx.int32, stream=_CPU)]
     video_indices = []
     audio_indices = []
     cursor = num_text_tokens
@@ -250,10 +262,12 @@ def _build_ref2va_packed_sequence(
                         (reference.num_video_rows, 1),
                         mx.array(rotary_time, dtype=mx.float64),
                         dtype=mx.float64,
+                        stream=_CPU,
                     ),
                     frame_grid,
                 ],
                 axis=-1,
+                stream=_CPU,
             )
             positions.append(block)
             tags.append(
@@ -261,10 +275,13 @@ def _build_ref2va_packed_sequence(
                     (reference.num_video_rows,),
                     MINIMAX_H3_VIDEO_TAG,
                     dtype=mx.int32,
+                    stream=_CPU,
                 )
             )
             video_indices.append(
-                mx.arange(cursor, cursor + reference.num_video_rows, dtype=mx.int32)
+                mx.arange(
+                    cursor, cursor + reference.num_video_rows, dtype=mx.int32, stream=_CPU
+                )
             )
             cursor += reference.num_video_rows
             rotary_time += 1.0
@@ -280,10 +297,13 @@ def _build_ref2va_packed_sequence(
                     (reference.num_audio_rows,),
                     MINIMAX_H3_AUDIO_TAG,
                     dtype=mx.int32,
+                    stream=_CPU,
                 )
             )
             audio_indices.append(
-                mx.arange(cursor, cursor + reference.num_audio_rows, dtype=mx.int32)
+                mx.arange(
+                    cursor, cursor + reference.num_audio_rows, dtype=mx.int32, stream=_CPU
+                )
             )
             cursor += reference.num_audio_rows
             rotary_time += float(reference.num_audio_latents)
@@ -305,10 +325,13 @@ def _build_ref2va_packed_sequence(
                     (reference.num_audio_rows,),
                     MINIMAX_H3_AUDIO_TAG,
                     dtype=mx.int32,
+                    stream=_CPU,
                 )
             )
             audio_indices.append(
-                mx.arange(cursor, cursor + reference.num_audio_rows, dtype=mx.int32)
+                mx.arange(
+                    cursor, cursor + reference.num_audio_rows, dtype=mx.int32, stream=_CPU
+                )
             )
             cursor += reference.num_audio_rows
 
@@ -323,10 +346,13 @@ def _build_ref2va_packed_sequence(
                     (reference.num_video_rows,),
                     MINIMAX_H3_VIDEO_TAG,
                     dtype=mx.int32,
+                    stream=_CPU,
                 )
             )
             video_indices.append(
-                mx.arange(cursor, cursor + reference.num_video_rows, dtype=mx.int32)
+                mx.arange(
+                    cursor, cursor + reference.num_video_rows, dtype=mx.int32, stream=_CPU
+                )
             )
             cursor += reference.num_video_rows
             rotary_time += max(
@@ -348,9 +374,14 @@ def _build_ref2va_packed_sequence(
             (target_audio_rows,),
             MINIMAX_H3_AUDIO_TAG,
             dtype=mx.int32,
+            stream=_CPU,
         )
     )
-    audio_indices.append(mx.arange(cursor, cursor + target_audio_rows, dtype=mx.int32))
+    audio_indices.append(
+        mx.arange(
+            cursor, cursor + target_audio_rows, dtype=mx.int32, stream=_CPU
+        )
+    )
     cursor += target_audio_rows
 
     target_video_positions = _video_positions(
@@ -364,10 +395,13 @@ def _build_ref2va_packed_sequence(
             (target_video_positions.shape[0],),
             MINIMAX_H3_VIDEO_TAG,
             dtype=mx.int32,
+            stream=_CPU,
         )
     )
     video_indices.append(
-        mx.arange(cursor, cursor + target_video_positions.shape[0], dtype=mx.int32)
+        mx.arange(
+            cursor, cursor + target_video_positions.shape[0], dtype=mx.int32, stream=_CPU
+        )
     )
     cursor += target_video_positions.shape[0]
 
@@ -379,11 +413,11 @@ def _build_ref2va_packed_sequence(
     num_condition_audio_rows = sum(reference.num_audio_rows for reference in references)
     return MiniMaxH3PackedSequence(
         sequence_length=cursor,
-        position_ids=mx.concatenate(positions, axis=0),
-        token_tags=mx.concatenate(tags, axis=0),
-        video_indices=mx.concatenate(video_indices),
-        audio_indices=mx.concatenate(audio_indices),
-        text_indices=mx.arange(num_text_tokens, dtype=mx.int32),
+        position_ids=mx.concatenate(positions, axis=0, stream=_CPU),
+        token_tags=mx.concatenate(tags, axis=0, stream=_CPU),
+        video_indices=mx.concatenate(video_indices, stream=_CPU),
+        audio_indices=mx.concatenate(audio_indices, stream=_CPU),
+        text_indices=mx.arange(num_text_tokens, dtype=mx.int32, stream=_CPU),
         num_condition_video_rows=num_condition_video_rows,
         num_condition_audio_rows=num_condition_audio_rows,
     )
@@ -398,23 +432,22 @@ def build_ref2va_packed_sequence(
     num_audio_latents: int,
     patch_size: tuple[int, int, int],
 ) -> MiniMaxH3PackedSequence:
-    with mx.stream(mx.cpu):
-        layout = _build_ref2va_packed_sequence(
-            text_token_tags,
-            references,
-            num_latent_frames,
-            latent_height,
-            latent_width,
-            num_audio_latents,
-            patch_size,
-        )
-        mx.eval(
-            layout.position_ids,
-            layout.token_tags,
-            layout.video_indices,
-            layout.audio_indices,
-            layout.text_indices,
-        )
+    layout = _build_ref2va_packed_sequence(
+        text_token_tags,
+        references,
+        num_latent_frames,
+        latent_height,
+        latent_width,
+        num_audio_latents,
+        patch_size,
+    )
+    mx.eval(
+        layout.position_ids,
+        layout.token_tags,
+        layout.video_indices,
+        layout.audio_indices,
+        layout.text_indices,
+    )
     return layout
 
 

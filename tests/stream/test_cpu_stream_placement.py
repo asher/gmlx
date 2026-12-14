@@ -7,7 +7,6 @@ by op give the bits the scope gave."""
 from __future__ import annotations
 
 import os
-import threading
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -17,6 +16,7 @@ import pytest
 import gmlx.stream.expert_streaming as es
 from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU, SwitchMLP
 from helpers import _real_apple_gpu
+from helpers import device_beside as _device_beside
 
 gpu_only = pytest.mark.skipif(
     not _real_apple_gpu(), reason="a GPU default device to keep")
@@ -158,46 +158,6 @@ def test_the_cpu_expert_forward_gives_the_bits_of_the_cpu_scope(monkeypatch, kin
     mx.eval(got)
     assert built == [True]
     assert got.dtype == want.dtype and mx.array_equal(got, want)
-
-
-def _device_beside(monkeypatch, target, name, run, times=4):
-    """The default device the main thread reads each time ``run``, on
-    another thread, calls ``target.name``: the other thread waits there
-    while it is read."""
-    real = getattr(target, name)
-    at, back = threading.Event(), threading.Event()
-    worker = []
-
-    def hook(*a, **k):
-        if worker and threading.get_ident() == worker[0]:
-            at.set()
-            assert back.wait(30)
-            back.clear()
-        return real(*a, **k)
-
-    monkeypatch.setattr(target, name, hook)
-    failed = []
-
-    def work():
-        worker.append(threading.get_ident())
-        try:
-            for _ in range(times):
-                run()
-        except BaseException as exc:  # noqa: BLE001
-            failed.append(exc)
-
-    seen = []
-    t = threading.Thread(target=work)
-    t.start()
-    while t.is_alive():
-        if at.wait(0.05):
-            at.clear()
-            seen.append(mx.default_device())
-            back.set()
-    t.join()
-    assert not failed, failed
-    assert seen
-    return seen
 
 
 @gpu_only

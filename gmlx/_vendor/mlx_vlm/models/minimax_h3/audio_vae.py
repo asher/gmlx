@@ -146,38 +146,53 @@ def kaiser_sinc_filter1d(
     else:
         beta = 0.0
 
+    # Float64 runs on the CPU only. Each op names the CPU stream: a scope
+    # would move the default device of the whole process, and with it
+    # other threads' work.
+    cpu = mx.cpu
+
     def bessel_i0(values: mx.array) -> mx.array:
-        argument = values * values / 4.0
-        result = mx.ones_like(argument)
-        term = mx.ones_like(argument)
+        argument = mx.divide(mx.multiply(values, values, stream=cpu), 4.0, stream=cpu)
+        result = mx.ones_like(argument, stream=cpu)
+        term = mx.ones_like(argument, stream=cpu)
         # The H3 filters have beta below 8; this converges to float64 precision
         # with ample margin while keeping the construction entirely in MLX.
         for index in range(1, 33):
-            term = term * argument / (index * index)
-            result = result + term
+            term = mx.divide(mx.multiply(term, argument, stream=cpu), index * index,
+                             stream=cpu)
+            result = mx.add(result, term, stream=cpu)
         return result
 
-    with mx.stream(mx.cpu):
-        positions = mx.arange(kernel_size, dtype=mx.float64)
-        normalized = 2.0 * positions / (kernel_size - 1) - 1.0
-        beta_value = mx.array(beta, dtype=mx.float64)
-        window = bessel_i0(beta_value * mx.sqrt(1.0 - normalized * normalized))
-        window = window / bessel_i0(beta_value)
-        if kernel_size % 2 == 0:
-            time = mx.arange(-half_size, half_size, dtype=mx.float64) + 0.5
-        else:
-            time = mx.arange(kernel_size, dtype=mx.float64) - half_size
-        sinc_argument = 2 * cutoff * time
-        pi_argument = math.pi * sinc_argument
-        sinc = mx.where(
-            mx.abs(pi_argument) < 1e-12,
-            1.0,
-            mx.sin(pi_argument) / pi_argument,
-        )
-        filter_values = 2 * cutoff * window * sinc
-        filter_values = filter_values / mx.sum(filter_values)
-        filter_values = filter_values.astype(mx.float32).reshape(1, 1, kernel_size)
-        mx.eval(filter_values)
+    positions = mx.arange(kernel_size, dtype=mx.float64, stream=cpu)
+    normalized = mx.subtract(
+        mx.divide(mx.multiply(2.0, positions, stream=cpu), kernel_size - 1, stream=cpu),
+        1.0, stream=cpu)
+    beta_value = mx.array(beta, dtype=mx.float64)
+    root = mx.sqrt(mx.subtract(1.0, mx.multiply(normalized, normalized, stream=cpu),
+                               stream=cpu), stream=cpu)
+    window = bessel_i0(mx.multiply(beta_value, root, stream=cpu))
+    window = mx.divide(window, bessel_i0(beta_value), stream=cpu)
+    if kernel_size % 2 == 0:
+        time = mx.add(mx.arange(-half_size, half_size, dtype=mx.float64, stream=cpu),
+                      0.5, stream=cpu)
+    else:
+        time = mx.subtract(mx.arange(kernel_size, dtype=mx.float64, stream=cpu),
+                           half_size, stream=cpu)
+    sinc_argument = mx.multiply(2 * cutoff, time, stream=cpu)
+    pi_argument = mx.multiply(math.pi, sinc_argument, stream=cpu)
+    sinc = mx.where(
+        mx.less(mx.abs(pi_argument, stream=cpu), 1e-12, stream=cpu),
+        1.0,
+        mx.divide(mx.sin(pi_argument, stream=cpu), pi_argument, stream=cpu),
+        stream=cpu,
+    )
+    filter_values = mx.multiply(mx.multiply(2 * cutoff, window, stream=cpu), sinc,
+                                stream=cpu)
+    filter_values = mx.divide(filter_values, mx.sum(filter_values, stream=cpu),
+                              stream=cpu)
+    filter_values = filter_values.astype(mx.float32, stream=cpu).reshape(
+        1, 1, kernel_size, stream=cpu)
+    mx.eval(filter_values)
     return filter_values
 
 
