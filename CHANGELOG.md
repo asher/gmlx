@@ -32,6 +32,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   CPU in the same process, where they fell back to slower paths.
 - Qwen4 Exp models run on the CPU after a `stream: cpu` model loads beside
   them in `gmlx serve`, where they failed with a kernel error.
+- Audio whose first track is of a codec ffmpeg lacks decodes from the next
+  track that plays, where the request failed.
 - Mamba-2 layers with a state size off a multiple of 32 decode right on the
   GPU, where the decode step dropped part of the state.
 - DeepSeek-V4.1 answers prompts that run 3 to 128 tokens past a multiple

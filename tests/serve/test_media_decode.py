@@ -808,7 +808,7 @@ def ffmpeg_reader():
         pytest.skip("no ffmpeg and ffprobe on PATH")
 
 
-@pytest.mark.parametrize("path, want", _torchcodec_clips())
+@pytest.mark.parametrize("path, want", list(_torchcodec_clips()))
 def test_ffmpeg_reads_what_torchcodec_gives_transformers(path, want, ffmpeg_reader):
     """The frame count, rate and duration of torchcodec's exact mode, the
     shown size, and the same frames, recorded by
@@ -1096,6 +1096,55 @@ def test_the_first_audio_track_that_holds_samples_is_decoded(tmp_path, ffmpeg_re
     assert rate == 48000 and got.shape == (48000, 2)
     spectrum = np.abs(np.fft.rfft(got[:, 0]))
     assert np.fft.rfftfreq(len(got), 1 / rate)[np.argmax(spectrum)] == pytest.approx(800)
+
+
+def test_audio_tracks_that_hold_no_packets_are_passed_over(tmp_path, ffmpeg_reader,
+                                                          monkeypatch):
+    """Eight tracks of no samples, then a second of 800 Hz: ffmpeg decodes
+    the first track and the last, and passes over the six between, which
+    ffprobe counts no packets in."""
+    fc = "[0:a]atrim=end_sample=0,asplit=8" + "".join(f"[e{i}]" for i in range(8))
+    maps = [a for i in range(8) for a in ("-map", f"[e{i}]")]
+    path = tmp_path / "tracks.mka"
+    _ffmpeg_writes(path, "-f", "lavfi", "-i", "sine=frequency=400:sample_rate=16000:duration=1",
+                   "-f", "lavfi", "-i", "sine=frequency=800:sample_rate=16000:duration=1",
+                   "-filter_complex", fc, *maps, "-map", "1:a", "-c:a", "pcm_s16le")
+    decodes = []
+    run = media_programs._run_bounded
+
+    def counted(argv, *args, **kwargs):
+        decodes.append(argv[argv.index("-map") + 1])
+        return run(argv, *args, **kwargs)
+    monkeypatch.setattr(media_programs, "_run_bounded", counted)
+    got, rate = md.read_audio(str(path), dtype="float32")
+    assert decodes == ["0:a:0", "0:a:8"]
+    assert rate == 16000 and got.shape == (16000,)
+    spectrum = np.abs(np.fft.rfft(got))
+    assert np.fft.rfftfreq(len(got), 1 / rate)[np.argmax(spectrum)] == pytest.approx(800)
+
+
+def test_an_audio_track_of_a_codec_ffmpeg_lacks_is_passed_over(tmp_path, ffmpeg_reader):
+    """An M4A whose first track names a codec no ffmpeg has, which ffprobe
+    reads 0 channels in, then an AAC track of 800 Hz: the AAC track
+    decodes, where the read failed on the first."""
+    path = tmp_path / "two.m4a"
+    data = bytearray(_ffmpeg_writes(
+        path, "-f", "lavfi", "-i", "sine=frequency=400:sample_rate=16000:duration=1",
+        "-f", "lavfi", "-i", "sine=frequency=800:sample_rate=16000:duration=1",
+        "-map", "0:a", "-map", "1:a", "-c:a", "aac"))
+    # The first track's sample entry: its codec, its channel count and its
+    # rate, and the AAC config after it.
+    at = data.index(b"mp4a")
+    data[at:at + 4] = b"zzzz"
+    data[at + 20:at + 22] = b"\0\0"
+    data[at + 28:at + 32] = b"\0\0\0\0"
+    esds = data.index(b"esds", at)
+    data[esds:esds + 4] = b"zzzz"
+    got, rate = md.read_audio(io.BytesIO(bytes(data)), dtype="float32")
+    assert rate == 16000 and got.ndim == 1 and abs(len(got) - 16000) <= 1024
+    spectrum = np.abs(np.fft.rfft(got))
+    assert np.fft.rfftfreq(len(got), 1 / rate)[np.argmax(spectrum)] == pytest.approx(
+        800, abs=2)
 
 
 def test_audio_that_decodes_to_no_samples_is_refused(installed, tmp_path, ffmpeg_reader):

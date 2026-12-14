@@ -236,6 +236,36 @@ def decode(source, field: str = "audio", sample_rate: int | None = None,
                    duration)
 
 
+def _tracks(ffprobe: str, path: str, streams: list):
+    """The audio tracks of ``streams`` to decode in turn, with their index.
+    Past the first, only those in which ffprobe counts packets: a track
+    with none gives no samples, and a file can hold up to ffprobe's stream
+    limit of them. When ffprobe cannot count, every track."""
+    yield 0, streams[0]
+    if len(streams) < 2:
+        return
+    probe = _run([ffprobe, "-v", "quiet", "-print_format", "json", "-count_packets",
+                  "-show_entries", "stream=index,nb_read_packets", "-select_streams", "a",
+                  "-i", path], None)
+    counted = None
+    if probe.returncode == 0:
+        try:
+            counted = json.loads(probe.stdout.decode(errors="replace") or "{}").get("streams")
+        except ValueError:
+            counted = None
+    if not isinstance(counted, list) or len(counted) != len(streams):
+        counted = None
+    for track in range(1, len(streams)):
+        if counted is not None:
+            # The JSON leaves out a count of none.
+            try:
+                if int(counted[track].get("nb_read_packets", 0)) <= 0:
+                    continue
+            except (TypeError, ValueError, AttributeError):
+                pass
+        yield track, streams[track]
+
+
 def _decode(path: str, shown: str, field: str, sample_rate: int | None,
             nchannels: int | None, max_seconds: float | None,
             duration: float | None) -> tuple:
@@ -256,13 +286,18 @@ def _decode(path: str, shown: str, field: str, sample_rate: int | None,
     if not streams:
         raise RuntimeError("No audio streams found in file")
     code, errors = 0, b""
-    for track, stream in enumerate(streams):
-        rate = int(stream.get("sample_rate", 44100))
-        channels = int(stream.get("channels", 2))
-        if not 0 < rate <= mg.AUDIO_MAX_RATE:
+    for track, stream in _tracks(ffprobe, path, streams):
+        try:
+            rate = int(stream.get("sample_rate", 44100))
+            channels = int(stream.get("channels", 2))
+        except (TypeError, ValueError):
+            continue
+        # A track the probe reads no rate or channels in, as one of a codec
+        # ffmpeg lacks, gives no samples.
+        if rate <= 0 or channels <= 0:
+            continue
+        if rate > mg.AUDIO_MAX_RATE:
             raise mg.audio_rate_refusal(field, rate)
-        if channels <= 0:
-            raise RuntimeError(f"ffprobe reads {channels} channels")
         rate, channels = sample_rate or rate, nchannels or channels
         if rate > mg.AUDIO_MAX_RATE:
             raise mg.audio_rate_refusal(field, rate)
