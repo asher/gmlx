@@ -1194,11 +1194,15 @@ def test_ffmpeg_errors_name_inline_audio_by_its_field(monkeypatch):
         media_programs.decode(b"x", "input_audio")
 
 
-@pytest.mark.parametrize("second", [(0, b""), (1, b"track 1 broke")],
-                         ids=["then-no-samples", "then-another-error"])
-def test_the_first_audio_track_that_fails_says_why(monkeypatch, second):
-    """Two audio tracks and no samples from either: the error is the first
-    failing track's, where the last track's status hid it."""
+@pytest.mark.parametrize("second, error, match", [
+    ((0, b""), MediaRefused,
+     r"^input_audio decodes to no audio samples\. .* ffmpeg said: track 0 broke$"),
+    ((1, b"track 1 broke"), RuntimeError, r"^ffmpeg decoding failed: track 0 broke$"),
+], ids=["then-no-samples", "then-another-error"])
+def test_the_first_audio_track_that_fails_says_why(monkeypatch, second, error, match):
+    """Two audio tracks and no samples from either. When each fails, the
+    error is the first track's ffmpeg error. When one ends clean, the clip
+    is refused, with the first track's ffmpeg error in the refusal."""
     def run(argv, data, limit, keep=False):
         track = argv[argv.index("-map") + 1]
         return (1, bytearray(), b"track 0 broke") if track == "0:a:0" else (
@@ -1209,8 +1213,9 @@ def test_the_first_audio_track_that_fails_says_why(monkeypatch, second):
     probe = json.dumps({"streams": [stream, stream]}).encode()
     monkeypatch.setattr(media_programs, "_run", lambda argv, data: type(
         "P", (), {"returncode": 0, "stderr": b"", "stdout": probe})())
-    with pytest.raises(RuntimeError, match=r"^ffmpeg decoding failed: track 0 broke$"):
+    with pytest.raises(error, match=match) as got:
         media_programs.decode(b"x", "input_audio")
+    assert type(got.value) is error
 
 
 def test_ffmpeg_mode_mixes_stereo_down_as_ffmpeg_does():

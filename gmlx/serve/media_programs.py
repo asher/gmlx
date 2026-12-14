@@ -293,7 +293,7 @@ def _decode(path: str, shown: str, field: str, sample_rate: int | None,
     streams = _streams(probe.stdout)
     if not isinstance(streams, list) or not streams:
         raise RuntimeError("No audio streams found in file")
-    failed = None
+    failed, empty = None, False
     for track, stream in _tracks(ffprobe, path, streams):
         try:
             rate = int(stream.get("sample_rate", 44100))
@@ -353,14 +353,19 @@ def _decode(path: str, shown: str, field: str, sample_rate: int | None,
             if frames is not None:
                 samples = samples[:frames * channels]
             return samples, rate, channels
-        if code != 0 and failed is None:
-            failed = errors
-    # No track gave samples: the first that failed says why.
-    if failed is not None:
+        if code != 0:
+            failed = errors if failed is None else failed
+        else:
+            empty = True
+    # No track gave samples. When each failed, the first says why.
+    if failed is not None and not empty:
         raise RuntimeError(f"ffmpeg decoding failed: {said(failed)}")
     # ffmpeg can end with status 0 and no samples, as for a track that holds
     # none.
-    raise mg.MediaRefused(_NO_SAMPLES.format(field=field))
+    refusal = _NO_SAMPLES.format(field=field)
+    if failed is not None:
+        refusal += f" ffmpeg said: {said(failed).strip()}"
+    raise mg.MediaRefused(refusal)
 
 
 def decode_mono(path: str, rate: int, field: str = "audio"):
