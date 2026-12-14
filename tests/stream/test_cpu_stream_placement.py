@@ -520,6 +520,36 @@ def test_a_stack_set_on_a_streamed_glu_takes_the_form_of_its_stacks(monkeypatch,
     assert halves == [leaf] and not scoped
 
 
+def _capture_glu(kind):
+    """A SwitchGLU for an expert site capture: BF16 or F16 stacks, with an
+    expert LoRA or without, K-quant stacks beside a BF16 down stack, or
+    K-quant stacks, each with an expert LoRA."""
+    if kind.endswith("half-bf16"):
+        glu = _glu("half")
+        glu.set_dtype(mx.bfloat16)
+    else:
+        glu = _glu({"lora-half": "half", "lora-kq": "kquant"}.get(kind, kind))
+    if kind.startswith("lora") and kind != "lora-mixed":
+        glu = _lora(glu)
+    mx.eval(glu.parameters())
+    return glu
+
+
+@contextlib.contextmanager
+def _capture_adapter():
+    """The adapter scope ``gmlx capture --adapter`` runs its forwards in."""
+    from gmlx import lora_rows
+
+    reg = lora_rows.UidRegistry()
+    reg.register(0, (2.0,))
+    lora_rows.configure("rows", 1)
+    try:
+        with lora_rows.bind(reg), lora_rows.published([0]):
+            yield
+    finally:
+        lora_rows.configure("static")
+
+
 @pytest.mark.parametrize("kind", ["lora-mixed", "lora-half-bf16", "lora-half"])
 @pytest.mark.parametrize("rows", [3, 32])
 def test_a_capture_of_a_streamed_expert_lora_runs_on_the_cpu_stream(monkeypatch, kind,
@@ -529,23 +559,16 @@ def test_a_capture_of_a_streamed_expert_lora_runs_on_the_cpu_stream(monkeypatch,
     stream with no scope, gives the bits and dtype of the forward with no
     capture, and the rows it records out of the down stack hold the
     adapter's delta, as the adapter's forward gives that site."""
-    from gmlx import lora_rows
     from gmlx.tune.capture import ExpertSite, site_capture
 
-    if kind == "lora-half-bf16":
-        glu = _glu("half")
-        glu.set_dtype(mx.bfloat16)
-        glu = _lora(glu)
-    elif kind == "lora-half":
-        glu = _lora(_glu("half"))
-    else:
-        glu = _glu(kind)
-    mx.eval(glu.parameters())
+    glu = _capture_glu(kind)
     x, inds, _ = _inputs(rows, "kquant")
     x = x.astype(mx.bfloat16)
-    # The h the down stack takes, from the module's own stacks.
+    # The h the down stack takes, from the module's own stacks: at float32
+    # on the half stacks, as the CPU forward computes it there.
+    half = kind != "lora-mixed"
     with _upcast(glu), mx.stream(mx.cpu):
-        xe = mx.expand_dims(x, (-2, -3))
+        xe = mx.expand_dims(x.astype(mx.float32) if half else x, (-2, -3))
         h_ref = glu.activation(glu.up_proj(xe, inds), glu.gate_proj(xe, inds))
         mx.eval(h_ref)
     _streamed(monkeypatch, glu)
@@ -556,26 +579,22 @@ def test_a_capture_of_a_streamed_expert_lora_runs_on_the_cpu_stream(monkeypatch,
     monkeypatch.setattr(es, "_in_cpu_scope",
                         lambda fn, *a, **k: scoped.append(fn) or real_scope(fn, *a, **k))
     site = "blk.0.ffn_down_exps"
-    reg = lora_rows.UidRegistry()
-    reg.register(0, (2.0,))
-    lora_rows.configure("rows", 1)
-    try:
-        with lora_rows.bind(reg), lora_rows.published([0]):
-            want = glu(x, inds)
-            mx.eval(want)
-            with site_capture({site: ExpertSite(glu, glu.down_proj, E)}, rows) as srec:
-                srec.begin(rows)
-                got = glu(x, inds)
-                mx.eval(got)
-                hx, hy, eids = (np.array(a) for a in srec.expert_rows[site])
-    finally:
-        lora_rows.configure("static")
+    with _capture_adapter():
+        want = glu(x, inds)
+        mx.eval(want)
+        with site_capture({site: ExpertSite(glu, glu.down_proj, E)}, rows) as srec:
+            srec.begin(rows)
+            got = glu(x, inds)
+            mx.eval(got)
+            hx, hy, eids = (np.array(a) for a in srec.expert_rows[site])
     assert not scoped
     assert got.dtype == want.dtype == mx.bfloat16 and mx.array_equal(got, want)
     assert offload_base.__call__ is orig_base_call and es._lora_glu_cpu is orig_lora
     np.testing.assert_array_equal(eids, np.array(inds).reshape(-1))
+    # The mixed form's down stack gives BF16 rows; the half form's, float32.
     np.testing.assert_allclose(
-        hx, np.array(h_ref.astype(mx.float32)).reshape(hx.shape), rtol=2e-2, atol=2e-2)
+        hx, np.array(h_ref.astype(mx.float32)).reshape(hx.shape), rtol=1e-6, atol=1e-6)
+    tol = 1e-5 if half else 5e-3
     down, lo = glu.down_proj, glu.down_proj._kq_lora
     w = np.array(down.weight.astype(mx.float32), dtype=np.float64)
     b = np.array(down.bias.astype(mx.float32), dtype=np.float64)
@@ -587,7 +606,38 @@ def test_a_capture_of_a_streamed_expert_lora_runs_on_the_cpu_stream(monkeypatch,
         delta = lo.scale * 2.0 * ((h @ a_t[e]) @ b_t[e])
         assert np.linalg.norm(delta) > 0.1 * np.linalg.norm(base)
         rel = np.linalg.norm(hy[j] - base - delta) / np.linalg.norm(base + delta)
-        assert rel < 1e-2, f"row {j}: rel err {rel:.2e}"
+        assert rel < tol, f"row {j}: rel err {rel:.2e}"
+
+
+@pytest.mark.parametrize("kind", ["half-bf16", "lora-half-bf16", "lora-mixed", "lora-kq"])
+def test_an_expert_site_capture_of_a_streamed_model_reads_its_stacks_on_the_cpu(
+        monkeypatch, kind):
+    """The capture's summary of a streamed model's CPU expert forward, its
+    LoRA delta included, takes and gathers on the CPU stream, as the
+    forward does: with no stream named, a take would read the whole
+    file-backed stack on the GPU."""
+    from gmlx.tune.capture import ExpertSite, site_capture
+
+    glu = _capture_glu(kind)
+    x, inds, _ = _inputs(3, "kquant")
+    x = x.astype(mx.bfloat16)
+    _streamed(monkeypatch, glu)
+    devices = []
+    for name in ("take", "gather_mm"):
+        def spy(*a, _real=getattr(mx, name), _name=name, **k):
+            s = k.get("stream")
+            dev = mx.default_device() if s is None else getattr(s, "device", s)
+            devices.append((_name, dev))
+            return _real(*a, **k)
+        monkeypatch.setattr(mx, name, spy)
+    with _capture_adapter(), \
+            site_capture({"blk.0.ffn_down_exps": ExpertSite(glu, glu.down_proj, E)},
+                         3) as srec:
+        srec.begin(3)
+        mx.eval(glu(x, inds))
+        assert srec.expert_rows["blk.0.ffn_down_exps"][1].shape == (3 * TOPK, D)
+    assert {n for n, _ in devices} >= {"take", "gather_mm"}
+    assert [(n, d) for n, d in devices if d != mx.cpu] == []
 
 
 def test_a_streamed_vlm_glu_in_training_takes_its_body_and_not_its_decode(monkeypatch):

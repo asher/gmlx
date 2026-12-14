@@ -315,39 +315,45 @@ def _summarize_expert_slice(
     weights currently bound on ``container``."""
     t_slice = int(x_slice.shape[1])
     k = int(idx_slice.shape[-1])
-    if cpu_mixed:
+    # The CPU forms (a streamed model's CPU expert forward) summarize on the
+    # CPU stream: with no stream named, a take would read the file-backed
+    # stack on the GPU.
+    st = None
+    if cpu_mixed or cpu_half:
         from gmlx.stream import expert_streaming as es
 
+        st = es._CPU
+    if cpu_mixed:
         # BF16/F16 stacks beside quantized ones, each projection as
         # _mixed_body_cpu runs it on the CPU stream.
         _, idx_slice = es._valid_expert_ids(container, idx_slice)
-        xe = mx.expand_dims(x_slice, (-2, -3))
+        xe = mx.expand_dims(x_slice, (-2, -3), stream=st)
         x_up = es._switch_proj_cpu(container.up_proj, xe, idx_slice)
         x_gate = es._switch_proj_cpu(container.gate_proj, xe, idx_slice)
         h_tail = es._cpu_activation(container.activation, glu=True)(x_up, x_gate)
         y_tail = es._switch_proj_cpu(container.down_proj, h_tail, idx_slice)
     elif cpu_half:
-        from gmlx.stream.expert_streaming import _valid_expert_ids
-
         # MLX's CPU gather_mm supports float32 only, so upcast only the routed
         # expert slices as _switch_glu_cpu does.
-        ids, idx_slice = _valid_expert_ids(container, idx_slice)
+        ids, idx_slice = es._valid_expert_ids(container, idx_slice)
         uniq, local = np.unique(ids, return_inverse=True)
         sel = mx.array(uniq.astype(np.uint32))
         local_idx = mx.array(local.reshape(ids.shape).astype(np.uint32))
-        xe = mx.expand_dims(x_slice, (-2, -3)).astype(mx.float32)
+        xe = mx.expand_dims(x_slice, (-2, -3), stream=st).astype(mx.float32, stream=st)
 
         def _lin(p, v):
-            w = mx.take(p["weight"], sel, axis=0).astype(mx.float32)
-            out = mx.gather_mm(v, w.swapaxes(-1, -2), rhs_indices=local_idx)
+            w = mx.take(p["weight"], sel, axis=0, stream=st).astype(mx.float32, stream=st)
+            out = mx.gather_mm(v, mx.swapaxes(w, -1, -2, stream=st),
+                               rhs_indices=local_idx, stream=st)
             if "bias" in p:
-                b = mx.take(p["bias"], sel, axis=0).astype(mx.float32)
-                out = out + mx.expand_dims(b[local_idx], -2)
+                b = mx.take(p["bias"], sel, axis=0, stream=st).astype(mx.float32, stream=st)
+                b = mx.take(b, local_idx, axis=0, stream=st)
+                out = mx.add(out, mx.expand_dims(b, -2, stream=st), stream=st)
             return out
 
         x_up = _lin(container.up_proj, xe)
         x_gate = _lin(container.gate_proj, xe)
-        h_tail = container.activation(x_up, x_gate)
+        h_tail = es._cpu_activation(container.activation, glu=True)(x_up, x_gate)
         y_tail = _lin(container.down_proj, h_tail)
     else:
         xe = mx.expand_dims(x_slice, (-2, -3))
@@ -358,18 +364,21 @@ def _summarize_expert_slice(
     if getattr(container.down_proj, "_kq_lora", None) is not None:
         from gmlx.load.modules import expert_lora_delta
 
-        delta = expert_lora_delta(container.down_proj, h_tail, idx_slice, idx_slice, None)
+        delta = expert_lora_delta(container.down_proj, h_tail, idx_slice, idx_slice, None,
+                                  stream=st)
         if delta is not None:
-            y_tail = y_tail + delta.reshape(y_tail.shape).astype(y_tail.dtype)
-    h_flat = h_tail.reshape(t_slice * k, -1).astype(mx.float32)
-    y_flat = y_tail.reshape(t_slice * k, -1).astype(mx.float32)
+            y_tail = mx.add(y_tail, delta.reshape(y_tail.shape, stream=st).astype(
+                y_tail.dtype, stream=st), stream=st)
+    h_flat = h_tail.reshape(t_slice * k, -1, stream=st).astype(mx.float32, stream=st)
+    y_flat = y_tail.reshape(t_slice * k, -1, stream=st).astype(mx.float32, stream=st)
+    flat_idx = idx_slice.reshape(t_slice * k, stream=st)
     if slot_owner is not None:
         own = np.asarray(slot_owner(), dtype=np.int32)
         own = np.where(own >= 0, own, -1).astype(np.int32)
         e_table = mx.array(own, dtype=mx.int32)
-        e_flat = e_table[idx_slice.reshape(t_slice * k).astype(mx.uint32)]
+        e_flat = mx.take(e_table, flat_idx.astype(mx.uint32, stream=st), axis=0, stream=st)
     else:
-        e_flat = idx_slice.reshape(t_slice * k).astype(mx.int32)
+        e_flat = flat_idx.astype(mx.int32, stream=st)
     return h_flat, y_flat, e_flat
 
 
@@ -515,10 +524,14 @@ def _capture_offload_leaf(
     ov_hi = min(state.tokens, end) - start
     if ov_lo >= ov_hi:
         return
+    if ov_lo or ov_hi != t_leaf:
+        st = mx.cpu if cpu_half or cpu_mixed else None
+        x3 = mx.split(x3, [ov_lo, ov_hi], axis=1, stream=st)[1]
+        idx3 = mx.split(idx3, [ov_lo, ov_hi], axis=1, stream=st)[1]
     h_part, y_part, e_part = _summarize_expert_slice(
         container,
-        x3[:, ov_lo:ov_hi],
-        idx3[:, ov_lo:ov_hi],
+        x3,
+        idx3,
         slot_owner=rec.slot_owner_for(container),
         cpu_half=cpu_half,
         cpu_mixed=cpu_mixed,
