@@ -95,7 +95,10 @@ _EVERY_CHUNK = {0: 30, 1: 30, 2: 30, 3: 30}
     ((8, 8, 10, 3), _EVERY_CHUNK),
     ((8, 8, 12, 1), _EVERY_CHUNK),
     ((12, 4, 10, 3), {0: 16, 1: 16, 2: 30, 3: 30}),
-], ids=["last-2", "last-3", "last-1", "checkpoint-4"])
+    ((8, 8, 10, 1, 2), {0: 30, 1: 30, 2: 30, 3: 30, 4: 30}),
+    ((8, 8, 9, 1, 3), {0: 30, 1: 30, 2: 30, 3: 30, 4: 30}),
+], ids=["last-2", "last-3", "last-1", "checkpoint-4", "one-row-then-2",
+        "one-row-then-3"])
 def test_a_short_chunk_after_the_tail_ran_matches_the_full_pass(chunks, ends):
     """The serve path arms the end before every chunk. A chunk that starts
     in the last window (4 rows here) after one that ran the tail meets
@@ -122,7 +125,11 @@ def test_a_short_chunk_after_the_tail_ran_matches_the_full_pass(chunks, ends):
     ((16, 10, 3), {0: 30, 1: 30, 2: 30}),
     ((16, 6, 7), {0: 30, 1: 30, 2: 30}),
     ((12, 4, 10, 3), {0: 16, 1: 16, 2: 30, 3: 30}),
-], ids=["last-2", "last-3", "mid-6", "checkpoint-4"])
+    ((16, 9, 1, 3), {0: 30, 1: 30, 2: 30, 3: 30}),
+    ((16, 10, 1, 2), {0: 30, 1: 30, 2: 30, 3: 30}),
+    ((16, 12, 1), {0: 30, 1: 30, 2: 30}),
+], ids=["last-2", "last-3", "mid-6", "checkpoint-4", "one-row-then-3",
+        "one-row-then-2", "one-row-then-last"])
 def test_a_fused_width_chunk_after_the_tail_ran_runs_the_tail(chunks, ends,
                                                             monkeypatch):
     """On the GPU a bf16 chunk of 8 rows or fewer, 1024 wide, takes the
