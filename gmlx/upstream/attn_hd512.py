@@ -146,36 +146,20 @@ _HD256_VERIFY = env_bool("GMLX_HD256_VERIFY", True)
 # stock with no mask, 1.07-1.13x from 1k keys at 8, 1.01-1.12x to 16k and
 # 1.09-1.14x at 64-128k at 10. One row with no mask takes it from
 # GMLX_GQA_SDPA_MINKV128_MID keys at a group of 5 to 7 (40/8, 48/8, 56/8)
-# and from GMLX_GQA_SDPA_MINKV128_MASK keys at 2 to 4 (32/16, 24/8, 32/8).
-# Timed in a serial chain on mlx 0.32.5, each query the previous call's
-# output as in a decode step, the kernel against stock at 4096 keys: 0.0563
-# against 0.0577 ms at 32/16, 0.0373 against 0.0375 at 24/8, 0.0409 against
-# 0.0409 at 32/8 (Llama 3 class), 0.040 to 0.046 against 0.047 to 0.067 at
-# groups 5 to 7; at 67000 keys 0.961 against 1.032, 0.509 against 0.622,
-# 0.507 against 0.575, and 0.511 to 0.518 against 0.678 to 0.711. At 2048
-# keys the kernel beat stock at groups 5 to 7 (0.0327 against 0.0362,
-# 0.0384 against 0.0516, 0.0344 against 0.0471), matched it at 32/8 and
-# lost at 24/8 (0.0295 against 0.0280); at 1024 keys it lost at 40/8
-# (0.0287 against 0.0281). Stock at 32/8 and 67000 keys took 0.575 ms a
-# call on mlx 0.32.5 against 0.530 on 0.32.3. Calls with no data dependency
-# overlap on the GPU and hide that gap, so a timing of this route chains
-# each query on the previous output.
-# Served decode passes the batch cache's bool mask, one row included, and
-# mlx 0.32.5's two-pass vector kernel reads the mask inside its key loop
-# (mlx #4596). Per call (pipelined) at 32/8 on 0.32.5, the kernel with the
-# mask's row starts against stock with the mask: 0.028 ms against 0.047 at
-# 4k keys, 0.134 against 0.162 at 17k, 0.475 against 0.720 at 67k, and at
-# 67k 0.841 against 1.262 over 2 rows and 1.945 against 3.512 over 4.
-# Stock with no mask read 0.032, 0.125 and 0.513 ms at one row. In a serial
-# chain at one row and 2048 keys, the kernel with the row starts against
-# stock with the mask took 0.0284 against 0.0427 ms at 40/8, 0.0260 against
-# 0.0397 at 48/8 and 0.0264 against 0.0423 at 56/8, and it led at groups 4
-# to 7 at every depth from 1024 to 4096 keys, with left padding or none. So
-# a decode mask whose row starts its batch cache recorded takes the kernel
-# at a group of 2 to 8 or 10 and any batch, from GMLX_GQA_SDPA_MINKV128_MASK
-# keys, or at one row from the floor of its group with no mask, where the
-# kernel already matched or beat stock with no mask. Any other array mask
-# stays stock.
+# and from GMLX_GQA_SDPA_MINKV128_MASK keys at 2 to 4 (32/16, 24/8, 32/8):
+# from those floors the kernel matches or beats stock, and below them stock
+# can win. A timing of this route chains each query on the previous call's
+# output, as a decode step does: calls with no data dependency overlap on the
+# GPU and hide what a decode step waits for.
+# Served decode passes the batch cache's bool mask, one row included, and mlx
+# 0.32.5's two-pass vector kernel reads the mask inside its key loop (mlx
+# #4596), so stock with the mask runs slower than stock without one, and the
+# kernel with the mask's row starts beats it, over one row or several, with
+# left padding or none. So a decode mask whose row starts its batch cache
+# recorded takes the kernel at a group of 2 to 8 or 10 and any batch, from
+# GMLX_GQA_SDPA_MINKV128_MASK keys, or at one row from the floor of its group
+# with no mask, where the kernel already matched or beat stock with no mask.
+# Any other array mask stays stock.
 _GQA_DECODE = env_bool("GMLX_GQA_SDPA", True)
 _GQA_MIN_KV = env_int("GMLX_GQA_SDPA_MINKV", 4096)
 _GQA_MIN_KV_128 = env_int("GMLX_GQA_SDPA_MINKV128", 1024)

@@ -244,8 +244,8 @@ def test_batch_decode_all_tail():
 @needs_kvarn_ops
 def test_a_prefill_mask_is_not_held_by_the_memo():
     """Only decode routes read the memo. A prefill chunk's mask, (B, 1, N,
-    offset + N), is 268 MB at N = 2048 and 128k keys: recorded, an idle
-    engine thread kept its last ones until the thread ended."""
+    offset + N), is large at depth, and recorded, an idle engine thread
+    would keep its last ones until the thread ends."""
     from gmlx.cache import attention
 
     c = BatchKVarNKVCache([0, 5, 9])

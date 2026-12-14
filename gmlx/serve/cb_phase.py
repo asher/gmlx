@@ -40,10 +40,9 @@ free at each step. A prefill alone keeps FINE.
 
 The size cap trades the decode beside a prefill against the prefill's
 transient memory: a smaller cap slows the decode and shrinks the
-transient. Beside the prefill of a 27B dense model in RAM, 2048 MB gave
-the fastest decode, with less than half the transients of no size cap.
-The pricing takes the transient over FINE as 12 times the cap, above the
-most measured on MoE, hybrid and dense models. Smaller chunks shrink the
+transient. BESIDE_DECODE_MB is the cap whose decode ran fastest, with far
+smaller transients than no size cap. The pricing takes the transient over
+FINE as BESIDE_TRANSIENT_PER_CAP times the cap. Smaller chunks shrink the
 transient far less than smaller caps, so the pricing steps the cap down
 and leaves the chunk size alone.
 

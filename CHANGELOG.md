@@ -102,7 +102,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `gmlx serve` and `sync-models --add-companions` give a model the drafter
   `gmlx run` finds outside the scanned folder, where serve ran the model plain.
 - Hugging Face cache configs name each GGUF by `hf:` ref, where a model in a
-  subfolder never loaded and sync-models removed it, and a prune lost its drafter.
+  subfolder never loaded and sync-models removed it, and a prune lost its
+  drafter.
 - A Hugging Face cache config names a drafter cached only at another commit
   by an `hf:` ref pinned to that commit, where it held the snapshot path.
 - `gmlx validate` and a `discover` scan take a `qwen4exp-mtp` drafter GGUF as

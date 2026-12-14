@@ -35,9 +35,9 @@ The indexer runs only when the GGUF (or an indexer sidecar - see
 loader.load_model) carries the indexer tensors and the cache is an
 ``MSAKVCache`` (which additionally stores the indexer key stream). A decode
 batch holds one MSAKVCache per row (``BatchMSAKVCache``), and each row runs
-the single-row MSA path on its own stream. Anything else - indexless GGUFs
-or quantized caches - falls back to dense attention with a one-time quality
-warning, mirroring llama.cpp's fallback. ``GMLX_MSA_DISABLE=1`` forces
+the single-row MSA path on its own stream. Indexless GGUFs and quantized
+caches fall back to dense attention with a one-time quality warning,
+mirroring llama.cpp's fallback. ``GMLX_MSA_DISABLE=1`` forces
 dense for A/B comparison.
 """
 

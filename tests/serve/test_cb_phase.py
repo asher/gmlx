@@ -473,7 +473,7 @@ def test_a_reply_the_collector_ends_inside_the_decode_lock_hangs_nothing(where):
 def test_a_prefill_beside_a_decode_keeps_its_buffers_bounded(fake_kq):
     """Beside another engine's decode, a prefill of a model in RAM takes
     the decode ops count with buffers of at most BESIDE_DECODE_MB; with no
-    size cap a deep prefill's transients grew 48 GiB over FINE."""
+    size cap a deep prefill's transients grow far past FINE's."""
     import gmlx.serve.cb_phase as cb_phase
 
     decoding, done = threading.Event(), threading.Event()
