@@ -41,7 +41,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `stream: experts` model whose MoE layers keep some expert tensors at BF16
   or F16 beside quantized ones runs, where it failed with the same error.
 - `gmlx capture` of expert sites on a `stream: experts` model with BF16 or F16
-  experts runs with an expert LoRA adapter, where it failed with the same error.
+  experts runs on a vision model or with an expert LoRA adapter, where it
+  failed with the same error.
 - `gmlx capture` of expert sites on a `stream: experts` model reads only the
   routed BF16 or F16 experts on the CPU, where it read whole stacks on the GPU.
 - Mamba-2 layers with a state size off a multiple of 32 decode right on the

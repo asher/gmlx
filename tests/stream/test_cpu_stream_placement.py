@@ -609,6 +609,19 @@ def test_a_capture_of_a_streamed_expert_lora_runs_on_the_cpu_stream(monkeypatch,
         assert rel < tol, f"row {j}: rel err {rel:.2e}"
 
 
+def _op_devices(monkeypatch):
+    """The device of each take and gather_mm built from here on, by name."""
+    devices = []
+    for name in ("take", "gather_mm"):
+        def spy(*a, _real=getattr(mx, name), _name=name, **k):
+            s = k.get("stream")
+            dev = mx.default_device() if s is None else getattr(s, "device", s)
+            devices.append((_name, dev))
+            return _real(*a, **k)
+        monkeypatch.setattr(mx, name, spy)
+    return devices
+
+
 @pytest.mark.parametrize("kind", ["half-bf16", "lora-half-bf16", "lora-mixed", "lora-kq"])
 def test_an_expert_site_capture_of_a_streamed_model_reads_its_stacks_on_the_cpu(
         monkeypatch, kind):
@@ -622,14 +635,7 @@ def test_an_expert_site_capture_of_a_streamed_model_reads_its_stacks_on_the_cpu(
     x, inds, _ = _inputs(3, "kquant")
     x = x.astype(mx.bfloat16)
     _streamed(monkeypatch, glu)
-    devices = []
-    for name in ("take", "gather_mm"):
-        def spy(*a, _real=getattr(mx, name), _name=name, **k):
-            s = k.get("stream")
-            dev = mx.default_device() if s is None else getattr(s, "device", s)
-            devices.append((_name, dev))
-            return _real(*a, **k)
-        monkeypatch.setattr(mx, name, spy)
+    devices = _op_devices(monkeypatch)
     with _capture_adapter(), \
             site_capture({"blk.0.ffn_down_exps": ExpertSite(glu, glu.down_proj, E)},
                          3) as srec:
@@ -638,6 +644,72 @@ def test_an_expert_site_capture_of_a_streamed_model_reads_its_stacks_on_the_cpu(
         assert srec.expert_rows["blk.0.ffn_down_exps"][1].shape == (3 * TOPK, D)
     assert {n for n, _ in devices} >= {"take", "gather_mm"}
     assert [(n, d) for n, d in devices if d != mx.cpu] == []
+
+
+@pytest.mark.parametrize("kind", ["half-vlm", "routed-half"])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("rows", [3, 32])
+def test_a_capture_of_a_streamed_vlm_glu_on_half_stacks_runs_on_the_cpu_stream(
+        monkeypatch, kind, dtype, rows):
+    """An expert site capture of a streamed mlx-vlm SwitchGLU, plain or
+    block-routed as the load leaves it, on BF16/F16 stacks: under the
+    capture's wrap the forward takes its CPU form, where the CPU scope
+    ran into MLX's float32-only CPU gather_mm. It gives the bits of the
+    forward with no capture and, within half precision, those of the
+    module on the GPU; the rows it records once are the module's, and
+    its takes and gathers run on the CPU."""
+    from gmlx._vendor.mlx_vlm.models.switch_layers import SwitchGLU as VlmGLU
+    from gmlx.tune.capture import ExpertSite, site_capture
+
+    mx.random.seed(5)
+    glu = VlmGLU(D, INTER, E, bias=True)
+    glu.set_dtype(dtype)
+    if kind == "routed-half":
+        glu = _routed(glu)
+    mx.eval(glu.parameters())
+    glu.eval()
+    x, inds, _ = _inputs(rows, "kquant")
+    x = x.astype(dtype)
+    with _upcast(glu), mx.stream(mx.cpu):
+        xe = mx.expand_dims(x.astype(mx.float32), (-2, -3))
+        h_ref = glu.activation(glu.up_proj(xe, inds), glu.gate_proj(xe, inds))
+        mx.eval(h_ref)
+    on_gpu = None
+    if _real_apple_gpu() and not os.environ.get("KQUANT_FORCE_CPU"):
+        with mx.stream(mx.gpu):
+            on_gpu = glu(x, inds)
+            mx.eval(on_gpu)
+    _streamed(monkeypatch, glu)
+    want = glu(x, inds)
+    mx.eval(want)
+    scoped = []
+    real_scope = es._in_cpu_scope
+    monkeypatch.setattr(es, "_in_cpu_scope",
+                        lambda fn, *a, **k: scoped.append(fn) or real_scope(fn, *a, **k))
+    devices = _op_devices(monkeypatch)
+    site = "blk.0.ffn_down_exps"
+    with site_capture({site: ExpertSite(glu, glu.down_proj, E)}, rows) as srec:
+        srec.begin(rows)
+        got = glu(x, inds)
+        mx.eval(got)
+        hx, hy, eids = (np.array(a) for a in srec.expert_rows[site])
+    assert not scoped
+    assert [(n, d) for n, d in devices if d != mx.cpu] == []
+    assert got.dtype == want.dtype == dtype and mx.array_equal(got, want)
+    if on_gpu is not None:
+        np.testing.assert_allclose(np.array(got.astype(mx.float32)),
+                                   np.array(on_gpu.astype(mx.float32)),
+                                   rtol=3e-2, atol=3e-2)
+    assert hx.shape == (rows * TOPK, INTER) and hy.shape == (rows * TOPK, D)
+    np.testing.assert_array_equal(eids, np.array(inds).reshape(-1))
+    np.testing.assert_allclose(
+        hx, np.array(h_ref).reshape(hx.shape), rtol=1e-6, atol=1e-6)
+    w = np.array(glu.down_proj.weight.astype(mx.float32), dtype=np.float64)
+    b = np.array(glu.down_proj.bias.astype(mx.float32), dtype=np.float64)
+    for j, e in enumerate(eids):
+        ref = hx[j].astype(np.float64) @ w[e].T + b[e]
+        rel = np.linalg.norm(hy[j] - ref) / np.linalg.norm(ref)
+        assert rel < 1e-5, f"row {j}: rel err {rel:.2e}"
 
 
 def test_a_streamed_vlm_glu_in_training_takes_its_body_and_not_its_decode(monkeypatch):
