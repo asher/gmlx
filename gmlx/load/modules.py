@@ -905,7 +905,7 @@ def _make_fused_nativefp(base_cls, caps):
 
         # Off the GPU this forward is mlx-lm's SwitchGLU body: expert
         # streaming builds that on the CPU stream op by op.
-        __call__._kq_glu_body_on_cpu = True
+        setattr(__call__, "_kq_glu_body_on_cpu", True)
 
     _FusedNativeFPSwitchGLU.__name__ = "_FusedNativeFPSwitchGLU"
     return _FusedNativeFPSwitchGLU
@@ -1370,7 +1370,7 @@ def _make_fused_kquant(base_cls, caps):
         # Off the GPU, at widths under the sort and with no absent ids,
         # this forward is mlx-lm's SwitchGLU body and the score mix after
         # it: expert streaming builds that on the CPU stream op by op.
-        __call__._kq_stock_on_cpu = True
+        setattr(__call__, "_kq_stock_on_cpu", True)
 
         def _kq_prefill_gate_up(self, x, indices, scores=None):
             """Sorted-prefill widths: one gather over the concatenated
@@ -2935,7 +2935,7 @@ def install_switch_glu_block_routing(model) -> int:
             # With no weights, shared or residual this forward is mlx-lm's
             # SwitchGLU body: expert streaming builds that on the CPU
             # stream op by op.
-            __call__._kq_glu_body_on_cpu = True
+            setattr(__call__, "_kq_glu_body_on_cpu", True)
 
         routed = _BLOCK_ROUTED_CLASSES[base] = _BlockRoutedSwitchGLU
     n = 0
@@ -3532,7 +3532,7 @@ def _make_lora_switch_glu(base_cls, caps=None):
 
     # Expert streaming builds this forward on the CPU stream op by op off
     # the GPU: the base forward with no slot on, else the stock branch.
-    _LoRASwitchGLU.__call__._kq_lora_forward = True
+    setattr(_LoRASwitchGLU.__call__, "_kq_lora_forward", True)
     _LoRASwitchGLU._kq_lora_base = base_cls
     _LoRASwitchGLU.__name__ = "_LoRASwitchGLU"
     return _LoRASwitchGLU

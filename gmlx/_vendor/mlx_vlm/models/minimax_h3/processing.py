@@ -623,7 +623,7 @@ def _sinc_resample_kernel(
     base_freq = min(orig, new) * rolloff
     width = math.ceil(lowpass_filter_width * orig / base_freq)
 
-    # Float64 runs on the CPU only. Each op names the CPU stream: a scope
+    # gmlx: float64 runs on the CPU only. Each op names the CPU stream: a scope
     # would move the default device of the whole process, and with it
     # other threads' work.
     cpu = mx.cpu

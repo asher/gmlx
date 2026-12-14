@@ -15,7 +15,8 @@ from .constants import (
     MINIMAX_H3_ROPE_FRAMES_PER_LATENT,
     MINIMAX_H3_VIDEO_TAG,
 )
-# The float64 layout names the CPU stream on each op, as packing's does.
+# gmlx: the float64 layout names the CPU stream on each op, as packing's
+# does.
 from .packing import (
     _CPU,
     MiniMaxH3PackedSequence,

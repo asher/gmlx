@@ -152,7 +152,7 @@ keeps running. `gmlx sync-models` removes such entries.
 | <a id="modelsadapter"></a>`adapter` | none | Shorthand for one `adapters` entry at strength 1. Set `adapter` or `adapters`, not both. |
 | <a id="modelspin"></a>`pin` | `false` | Load at start and stay loaded. Only `POST /unload` unloads a pinned model. |
 | <a id="modelsttl_s"></a>`ttl_s` | `server.defaults.ttl_s` | Seconds without a request before the model unloads. `null` or `0` turns off the timeout. |
-| <a id="modelsstream"></a>`stream` | none | Run a model larger than memory. `experts` streams the routed experts from disk, `cpu` runs the whole model on the CPU. Loading a `cpu` model moves the default device of the whole server to the CPU until the server restarts, so other models the server serves run some or all of their work on the CPU. |
+| <a id="modelsstream"></a>`stream` | none | Run a model larger than memory. `experts` streams the routed experts from disk, `cpu` runs the whole model on the CPU. |
 | <a id="modelstables"></a>`tables` | `auto` | Where lookup tables such as engram live: `memory`, `disk` or `auto`, as the paragraph under this table describes. |
 
 `tables: memory` keeps a model's lookup tables in RAM whenever the full
@@ -163,6 +163,10 @@ Qwen4 and Qwen3.8-Flash-Next, stays within [`budget_gb`](#serverbudget_gb)),
 while other models stream tables from disk. A table kept under `auto`
 yields to another model load or the prompt cache and streams from the GGUF
 thereafter.
+
+Loading a `stream: cpu` model moves the default device of the whole server
+to the CPU until the server restarts, so other models the server serves run
+some or all of their work on the CPU.
 
 Each drafter has its own default `speculative_width_cap`, which
 [Several requests at once](speculative-decoding.md#several-requests-at-once)

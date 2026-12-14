@@ -255,6 +255,7 @@ def test_a_prefill_mask_is_not_held_by_the_memo():
     assert attention._registered_starts(c.make_mask(1)) is not None
 
 
+@needs_kvarn_ops
 def test_unregistered_mask_falls_back():
     # A foreign array mask carries nothing the batch route needs: the
     # geometry comes off the cache, so the result matches the reference

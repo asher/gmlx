@@ -155,7 +155,7 @@ def unpack_audio_tokens(rows: mx.array, num_audio_latents: int) -> mx.array:
     return rows.transpose(0, 2, 1)
 
 
-# H3's shared A/V clock needs float64, which runs on the CPU only. The
+# gmlx: H3's shared A/V clock needs float64, which runs on the CPU only. The
 # structural layout below names the CPU stream on each op: a scope would
 # move the default device of the whole process, and with it other threads'
 # work.

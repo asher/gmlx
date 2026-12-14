@@ -692,7 +692,7 @@ def install_planar_int8_moe_fusion(model: nn.Module) -> int:
 
             # Off the GPU this forward is mlx-lm's SwitchGLU body: expert
             # streaming builds that on the CPU stream op by op.
-            __call__._kq_glu_body_on_cpu = True
+            setattr(__call__, "_kq_glu_body_on_cpu", True)
 
         _FusedPlanarInt8SwitchGLU.__name__ = f"FusedPlanarInt8{base.__name__}"
         glu_cache[key] = _FusedPlanarInt8SwitchGLU

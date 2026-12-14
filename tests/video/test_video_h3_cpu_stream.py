@@ -5,7 +5,8 @@ position cast run in float64, which only the CPU runs. A ``with
 mx.stream(mx.cpu)`` scope around them set MLX's default device, which is
 one for the whole process, so a GPU engine served beside a video job built
 its ops on the CPU while the scope was held. The digests are of what the
-scoped forms gave, at shipped shapes.
+scoped forms gave, at shipped shapes; the rope's, whose own ops run on the
+default device, is compared with the scoped cast on that device.
 """
 from __future__ import annotations
 
@@ -105,10 +106,19 @@ def test_the_resampling_kernels_have_the_bits_of_the_scoped_form():
                    16000: "01e39bc056780e81"}
 
 
-@apple_math
 def test_the_rope_has_the_bits_of_the_scoped_cast():
-    cos, sin = transformer.MiniMaxH3RotaryPosEmbed(16, 10000.0)(_t2va().position_ids)
-    assert _digest(cos, sin) == "a4641c5a7167aa71"
+    """Only the float64 cast is the CPU's: the rope's own ops run on the
+    default device, in both forms."""
+    rope = transformer.MiniMaxH3RotaryPosEmbed(16, 10000.0)
+    positions = _t2va().position_ids
+    assert positions.dtype == mx.float64
+    with mx.stream(mx.cpu):
+        cast = positions.astype(mx.float32)
+        mx.eval(cast)
+    want = rope(cast)
+    got = rope(positions)
+    assert all(g.dtype == w.dtype and mx.array_equal(g, w)
+               for g, w in zip(got, want))
 
 
 SITES = {
