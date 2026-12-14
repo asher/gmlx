@@ -1034,7 +1034,8 @@ def _stock_cpu_forward(module, base, x, indices, args, kwargs, mlp_types,
     stacks of ``_switch_mlp_cpu`` and ``_switch_glu_cpu``, mlx-lm's
     SwitchGLU and SwitchMLP bodies, mlx-vlm's off its per-position decode,
     the fused kquant SwitchGLU, whose forward off the GPU is that body
-    with its score mix, sorted or not, and gmlx's expert LoRA SwitchGLU."""
+    with its score mix, sorted or not, the fused native-FP one, whose
+    forward there is that body, and gmlx's expert LoRA SwitchGLU."""
     *_, lm_glu, vlm_glu, stock_mlps, vlm_block = _cpu_kinds()
     if isinstance(module, mlp_types):
         if module.fc1.weight.dtype in (mx.bfloat16, mx.float16):
@@ -1071,7 +1072,8 @@ def _stock_cpu_forward(module, base, x, indices, args, kwargs, mlp_types,
                 return None
             # The arena's multi-token calls run unsorted at every width.
             sort = sort and not stamps.get("_kq_arena_rows", False)
-        elif args or call not in (lm_glu, vlm_glu):
+        elif args or (call not in (lm_glu, vlm_glu)
+                      and not getattr(call, "_kq_glu_body_on_cpu", False)):
             return None
         elif call is vlm_glu and x.ndim == 3 and 1 < x.shape[1] <= vlm_block:
             return None             # mlx-vlm's per-position decode

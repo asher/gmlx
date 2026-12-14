@@ -119,7 +119,7 @@ def _lora(glu, slots=1):
 
 def _glu(kind):
     mx.random.seed(5)
-    if kind in ACT_KINDS:
+    if kind in _KQ_ACT_KINDS:
         if kind == "limited":
             glu = _fused(activation=_act(kind), act="silu_limit")
         else:
@@ -131,6 +131,25 @@ def _glu(kind):
     elif kind.startswith("lora"):
         glu = _lora(_fused() if kind != "lora-kquant" else _kq_stacks(
             SwitchGLU(D, INTER, E)), 2 if kind == "lora-two" else 1)
+    elif kind == "nativefp-packed":
+        # gpt-oss on mxfp4 stacks under GMLX_NATIVE_FP=packed: the fused
+        # native-FP SwitchGLU.
+        import gmlx.load.modules as modules
+
+        glu = SwitchGLU(D, INTER, E, bias=True, activation=_act("gpt-oss"))
+        for i, (name, (o, k)) in enumerate((
+                ("gate_proj", (INTER, D)), ("up_proj", (INTER, D)),
+                ("down_proj", (D, INTER)))):
+            p = modules.NativeFPSwitchLinear(E, o, k, True, "mxfp4")
+            w, sc = mx.quantize(
+                mx.random.normal((E, o, k), key=mx.random.key(11 + i)) * 0.05,
+                group_size=32, bits=4, mode="mxfp4")
+            p.weight, p.scales = w, sc
+            p.bias = mx.random.normal((E, o), key=mx.random.key(41 + i)) * 0.1
+            setattr(glu, name, p)
+        glu.__class__ = modules._make_fused_nativefp(SwitchGLU, modules._FusedMoeCaps())
+        object.__setattr__(glu, "_kq_glu_alpha", 1.702)
+        object.__setattr__(glu, "_kq_glu_limit", 7.0)
     elif kind in ("affine", "vlm-affine"):
         cls = SwitchGLU
         if kind == "vlm-affine":
@@ -192,7 +211,9 @@ def _inputs(rows, kind="affine"):
 
 # The activations of the streamed MoE families: deepseek-v4, glm5-next and
 # hy-v4 (LimitedSwiGLU), minimax-m3, gemma4, kimi-k3 and gpt-oss.
-ACT_KINDS = ["limited", "limited-0", "swiglu-oai", "geglu", "situ", "gpt-oss"]
+ACT_KINDS = ["limited", "limited-0", "swiglu-oai", "geglu", "situ", "gpt-oss",
+             "nativefp-packed"]
+_KQ_ACT_KINDS = ACT_KINDS[:-1]
 # gmlx's expert LoRA SwitchGLU: on the fused stacks with the scale 1 of no
 # published rows, a published scale, two adapters, every slot off, and on
 # plain K-quant stacks.
@@ -330,6 +351,8 @@ def _act_sites(kind):
     the CPU-stream form, where this tree has one."""
     if kind.startswith("lora"):
         return [("gmlx.load.modules", "expert_delta")]
+    if kind == "nativefp-packed":
+        kind = "gpt-oss"
     return {
         "limited": [("gmlx.models.deepseek_v4.model", "_limited_swiglu"),
                     ("gmlx.stream.expert_streaming", "_limited_swiglu_on_cpu")],
@@ -350,8 +373,8 @@ def _act_sites(kind):
 
 @gpu_only
 @pytest.mark.parametrize("kind", ["limited", "swiglu-oai", "geglu", "situ", "gpt-oss",
-                                  "mlp-gelu-tanh", "mlp-gelu-fast", "lora", "lora-rows",
-                                  "lora-kquant"])
+                                  "nativefp-packed", "mlp-gelu-tanh", "mlp-gelu-fast",
+                                  "lora", "lora-rows", "lora-kquant"])
 @pytest.mark.parametrize("rows", [1, 32])
 def test_a_gpu_thread_beside_a_streamed_activation_or_adapter_keeps_the_gpu(
         monkeypatch, kind, rows):

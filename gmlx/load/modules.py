@@ -903,6 +903,10 @@ def _make_fused_nativefp(base_cls, caps):
                 return y.reshape(*indices.shape, y.shape[-1])
             return _glu_block_call(self, x, indices)
 
+        # Off the GPU this forward is mlx-lm's SwitchGLU body: expert
+        # streaming builds that on the CPU stream op by op.
+        __call__._kq_glu_body_on_cpu = True
+
     _FusedNativeFPSwitchGLU.__name__ = "_FusedNativeFPSwitchGLU"
     return _FusedNativeFPSwitchGLU
 
