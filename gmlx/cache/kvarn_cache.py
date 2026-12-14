@@ -1853,16 +1853,18 @@ class BatchKVarNKVCache(_KVarNStorage):
 
     def make_mask(self, N, return_array=False, **kwargs):
         """The stack's shared mask, in the shadow geometry the fp16 layers
-        hold. A plain call registers this cache's physical geometry after
-        the pending update for the mask memo; the kvarn route itself reads
-        the geometry off the cache."""
+        hold. A plain decode call (N == 1) registers this cache's physical
+        geometry after the pending update for the mask memo, which only
+        decode routes read; a wider mask is not recorded, so no thread
+        holds a prefill mask in the memo once its step ends. The kvarn
+        route itself reads the geometry off the cache."""
         del return_array
         from gmlx.cache.kv_cache import create_causal_mask
 
         mask = create_causal_mask(
             N, offset=self._idx, left_padding=self.left_padding, **kwargs
         )
-        if not any(v is not None for v in kwargs.values()):
+        if N == 1 and not any(v is not None for v in kwargs.values()):
             from gmlx.cache.attention import _register_starts
 
             _register_starts(
