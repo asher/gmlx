@@ -199,12 +199,15 @@ def test_the_admission_join_collects_the_arrays_of_list_rows(monkeypatch):
     cache list (Hy4) into its one eval, as the copied join does."""
     from gmlx._vendor.mlx_vlm.generate import ar
     from gmlx.cache.apc_pooling import install_batched_cachelist_admission
+    from gmlx.upstream.patching import wrapped_with
 
     monkeypatch.delenv("GMLX_BATCHED_CACHELIST_ADMISSION", raising=False)
     monkeypatch.setattr(ar, "_extend_cache", ar._extend_cache)
     install_batched_cachelist_admission()
     join = ar._extend_cache
-    assert join.__dict__.get("_kq_batched_cachelist")
+    # A load earlier in the process may have put the cascade stamp's wrap
+    # over it: the join is somewhere in the chain.
+    assert wrapped_with(join, "_kq_batched_cachelist")
 
     k = mx.zeros((1, 2, 4, 8))
     rows = []
