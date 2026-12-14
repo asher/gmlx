@@ -1409,8 +1409,23 @@ def scan_hf_cache(*, known_ids=frozenset(), known_refs=frozenset(),
         if mc.mmproj:
             mc.mmproj = ref_by_path.get(mc.mmproj, mc.mmproj)
         if mc.draft_gguf:
-            mc.draft_gguf = ref_by_path.get(mc.draft_gguf, mc.draft_gguf)
+            mc.draft_gguf = (ref_by_path.get(mc.draft_gguf)
+                             or _hf_cache_ref(mc.draft_gguf) or mc.draft_gguf)
     return out
+
+
+def _hf_cache_ref(path: str) -> str | None:
+    """The ``hf:`` ref, pinned to its commit, of a file in a Hugging Face
+    cache snapshot the scan did not read (a drafter the load finds at
+    another commit), or None."""
+    parts = os.path.normpath(path).split(os.sep)
+    for i in range(len(parts) - 4, -1, -1):
+        if parts[i].startswith("models--") and parts[i + 1] == "snapshots":
+            repo = parts[i][len("models--"):].replace("--", "/", 1)
+            if "/" not in repo:
+                return None
+            return f"hf:{repo}/{'/'.join(parts[i + 3:])}@{parts[i + 2]}"
+    return None
 
 
 def _classify_each(paths, *, progress):

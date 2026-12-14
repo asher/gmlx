@@ -2102,6 +2102,27 @@ def test_run_loads_main_of_a_sibling_drafter_cached_at_two_commits(
     assert os.path.realpath(resolve_path(mc.draft_gguf, [])) == os.path.realpath(new)
 
 
+def test_an_hf_cache_scan_pins_a_drafter_cached_only_at_another_commit(
+        real_headers, scratch_hf_cache):
+    """A LiLiCorr drafter cached only at a commit main does not name is
+    written as an `hf:` ref pinned to that commit, the file `gmlx run`
+    loads, so the entry does not hold a snapshot path."""
+    from gmlx.commands import cli
+    from gmlx.config import resolve_path
+
+    target = _cached_bolt()
+    old = _cached_bolt_drafter("1" * 40)
+    newer = _cache_snapshot(_BOLT_SIB, "f" * 40)
+    newer.mkdir(parents=True)
+    (newer / "README.md").write_text("x")
+    ref = f"hf:{_BOLT_SIB}/{_BOLT_DRAFTER}@{'1' * 40}"
+    (mc,) = disc.scan_hf_cache()
+    assert (mc.draft_gguf, mc.speculative) == (ref, True)
+    assert disc.model_to_entry(mc, [])["draft_gguf"] == ref
+    assert cli._companion_drafter(target) == old
+    assert os.path.realpath(resolve_path(ref, [])) == os.path.realpath(old)
+
+
 # header_meta - the two-tier (memo + JSON) header cache behind family
 # detection and run/chat MTP auto-detection.
 @pytest.fixture()
