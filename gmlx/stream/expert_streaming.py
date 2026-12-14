@@ -1031,12 +1031,12 @@ def _mix_cpu(y, scores):
     return mx.sum(mx.multiply(y, w, stream=_CPU), -2, stream=_CPU)
 
 
-def _lora_glu_cpu(module, base, x, indices, args, mlp_types):
+def _lora_glu_cpu(module, x, indices, base, args, mlp_types):
     """gmlx's expert LoRA SwitchGLU forward (``_LoRASwitchGLU``) on the CPU
     stream as it runs off the GPU: with no adapter slot on, its base's
     forward; else the stock branch, its sort and the adapters' delta on
     the down projection, or on BF16/F16 stacks the upcast forward and
-    the delta; then its score mix."""
+    the delta; then its score mix. Expert site capture wraps this."""
     import gmlx.lora_rows as lora_rows
     from gmlx.load.modules import expert_lora_delta, stock_glu_calls
 
@@ -1170,15 +1170,19 @@ def _stock_cpu_forward(module, base, x, indices, args, kwargs, mlp_types,
             if (f in stock_mlps if mlp else (
                     f is lm_glu or f is vlm_glu
                     or getattr(f, "_kq_glu_body_on_cpu", False))):
-                per_position = (f is vlm_glu and x.ndim == 3
-                                and 1 < x.shape[1] <= vlm_block)
+                per_position = (f is vlm_glu and not module.training
+                                and x.ndim == 3 and 1 < x.shape[1] <= vlm_block)
                 return _mixed_body_cpu(
                     module, x, indices,
                     _cpu_activation(module.activation, glu=not mlp), per_position)
-    # A wrapped forward (a capture tool's) runs as itself.
-    if (kwargs or module.training or hasattr(call, "_gmlx_orig")
-            or hasattr(call, "__wrapped__")):
+    if kwargs or module.training:
         return None
+    if hasattr(call, "_gmlx_orig") or hasattr(call, "__wrapped__"):
+        # A wrapped forward (a capture tool's) runs as itself, but for
+        # the expert LoRA forward, whose CPU form capture hooks.
+        if len(args) > 1 or not getattr(root(call), "_kq_lora_forward", False):
+            return None
+        return _lora_glu_cpu(module, x, indices, base, args, mlp_types)
     sort = indices.size >= 64
     fused = False
     if isinstance(module, mlp_types):
@@ -1188,7 +1192,7 @@ def _stock_cpu_forward(module, base, x, indices, args, kwargs, mlp_types,
     elif getattr(call, "_kq_lora_forward", False):
         if len(args) > 1:
             return None
-        return _lora_glu_cpu(module, base, x, indices, args, mlp_types)
+        return _lora_glu_cpu(module, x, indices, base, args, mlp_types)
     else:
         fused = getattr(call, "_kq_stock_on_cpu", False)
         if fused:

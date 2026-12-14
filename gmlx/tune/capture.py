@@ -618,7 +618,13 @@ def _wrap_expert_site(fn):
     return link(captured, fn, _EXPERT_SITE_FLAG)
 
 
-def _wrap_offload_helper(fn, *, cpu_half: bool, cpu_mixed: bool = False):
+def _wrap_offload_helper(fn, *, cpu_half: bool, cpu_mixed: bool = False,
+                         by_stacks: bool = False):
+    """``fn``, an expert forward of expert_streaming on the CPU stream,
+    with its rows captured as it computes them: upcast at float32 on
+    BF16/F16 stacks (``cpu_half``), each projection in its CPU-stream form
+    (``cpu_mixed``), or with ``by_stacks`` (the expert LoRA forward) as
+    the container's stacks have it."""
     def captured(glu, x, indices, *args, **kwargs):
         rec = _SITE_RECORDER.get()
         if rec is None:
@@ -630,8 +636,14 @@ def _wrap_offload_helper(fn, *, cpu_half: bool, cpu_mixed: bool = False):
         state.in_leaf = True
         try:
             y = fn(glu, x, indices, *args, **kwargs)
-            _capture_offload_leaf(rec, state, glu, x, indices, cpu_half=cpu_half,
-                                  cpu_mixed=cpu_mixed)
+            half, mixed = cpu_half, cpu_mixed
+            if by_stacks:
+                from gmlx.stream.expert_streaming import _half_state
+
+                half = _half_state(glu) == 2
+                mixed = not half
+            _capture_offload_leaf(rec, state, glu, x, indices, cpu_half=half,
+                                  cpu_mixed=mixed)
         finally:
             state.in_leaf = False
         return y
@@ -852,6 +864,13 @@ def site_capture(sites: Mapping[str, object], positions: int, model=None):
                 expert_streaming._mixed_body_cpu = wrapped_m
                 mod_wrapped.append(
                     (expert_streaming, "_mixed_body_cpu", wrapped_m, orig_mixed))
+            orig_lora = expert_streaming._lora_glu_cpu
+            if not wrapped_with(orig_lora, _EXPERT_HELPER_FLAG):
+                wrapped_l = _wrap_offload_helper(orig_lora, cpu_half=False,
+                                                 by_stacks=True)
+                expert_streaming._lora_glu_cpu = wrapped_l
+                mod_wrapped.append(
+                    (expert_streaming, "_lora_glu_cpu", wrapped_l, orig_lora))
         rec = SiteRecorder(names, positions)
         tok = _SITE_RECORDER.set(rec)
         yield rec

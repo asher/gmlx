@@ -487,7 +487,7 @@ def test_the_lora_forward_on_half_stacks_mixes_the_scores_as_its_module_does(row
     with mx.stream(mx.cpu):
         y = ref(x.astype(mx.float32), inds).astype(x.dtype)
         want = (y * scores[..., None].astype(y.dtype)).sum(-2)
-        got = es._lora_glu_cpu(glu, type(glu), x, inds, (scores,),
+        got = es._lora_glu_cpu(glu, x, inds, type(glu), (scores,),
                                modules.switch_mlp_types())
         mx.eval(want, got)
     assert got.dtype == want.dtype and mx.array_equal(got, want)
@@ -518,6 +518,102 @@ def test_a_stack_set_on_a_streamed_glu_takes_the_form_of_its_stacks(monkeypatch,
     mx.eval(glu(x, inds))
     assert glu.__dict__["_kq_half"] == 1
     assert halves == [leaf] and not scoped
+
+
+@pytest.mark.parametrize("kind", ["lora-mixed", "lora-half-bf16", "lora-half"])
+@pytest.mark.parametrize("rows", [3, 32])
+def test_a_capture_of_a_streamed_expert_lora_runs_on_the_cpu_stream(monkeypatch, kind,
+                                                                    rows):
+    """An expert site capture with an expert LoRA on a streamed model, on
+    BF16/F16 stacks at BF16 activations: the forward runs on the CPU
+    stream with no scope, gives the bits and dtype of the forward with no
+    capture, and the rows it records out of the down stack hold the
+    adapter's delta, as the adapter's forward gives that site."""
+    from gmlx import lora_rows
+    from gmlx.tune.capture import ExpertSite, site_capture
+
+    if kind == "lora-half-bf16":
+        glu = _glu("half")
+        glu.set_dtype(mx.bfloat16)
+        glu = _lora(glu)
+    elif kind == "lora-half":
+        glu = _lora(_glu("half"))
+    else:
+        glu = _glu(kind)
+    mx.eval(glu.parameters())
+    x, inds, _ = _inputs(rows, "kquant")
+    x = x.astype(mx.bfloat16)
+    # The h the down stack takes, from the module's own stacks.
+    with _upcast(glu), mx.stream(mx.cpu):
+        xe = mx.expand_dims(x, (-2, -3))
+        h_ref = glu.activation(glu.up_proj(xe, inds), glu.gate_proj(xe, inds))
+        mx.eval(h_ref)
+    _streamed(monkeypatch, glu)
+    offload_base = type(glu)._kq_offload_base
+    orig_base_call, orig_lora = offload_base.__call__, es._lora_glu_cpu
+    scoped = []
+    real_scope = es._in_cpu_scope
+    monkeypatch.setattr(es, "_in_cpu_scope",
+                        lambda fn, *a, **k: scoped.append(fn) or real_scope(fn, *a, **k))
+    site = "blk.0.ffn_down_exps"
+    reg = lora_rows.UidRegistry()
+    reg.register(0, (2.0,))
+    lora_rows.configure("rows", 1)
+    try:
+        with lora_rows.bind(reg), lora_rows.published([0]):
+            want = glu(x, inds)
+            mx.eval(want)
+            with site_capture({site: ExpertSite(glu, glu.down_proj, E)}, rows) as srec:
+                srec.begin(rows)
+                got = glu(x, inds)
+                mx.eval(got)
+                hx, hy, eids = (np.array(a) for a in srec.expert_rows[site])
+    finally:
+        lora_rows.configure("static")
+    assert not scoped
+    assert got.dtype == want.dtype == mx.bfloat16 and mx.array_equal(got, want)
+    assert offload_base.__call__ is orig_base_call and es._lora_glu_cpu is orig_lora
+    np.testing.assert_array_equal(eids, np.array(inds).reshape(-1))
+    np.testing.assert_allclose(
+        hx, np.array(h_ref.astype(mx.float32)).reshape(hx.shape), rtol=2e-2, atol=2e-2)
+    down, lo = glu.down_proj, glu.down_proj._kq_lora
+    w = np.array(down.weight.astype(mx.float32), dtype=np.float64)
+    b = np.array(down.bias.astype(mx.float32), dtype=np.float64)
+    a_t = np.array(lo.a_t, dtype=np.float64)
+    b_t = np.array(lo.b_t, dtype=np.float64)
+    for j, e in enumerate(eids):
+        h = hx[j].astype(np.float64)
+        base = h @ w[e].T + b[e]
+        delta = lo.scale * 2.0 * ((h @ a_t[e]) @ b_t[e])
+        assert np.linalg.norm(delta) > 0.1 * np.linalg.norm(base)
+        rel = np.linalg.norm(hy[j] - base - delta) / np.linalg.norm(base + delta)
+        assert rel < 1e-2, f"row {j}: rel err {rel:.2e}"
+
+
+def test_a_streamed_vlm_glu_in_training_takes_its_body_and_not_its_decode(monkeypatch):
+    """mlx-vlm's SwitchGLU runs a short sequence position by position only
+    out of training. A streamed one on stacks of two precisions in training
+    takes its body, as the module does, and gives the module's bits."""
+    glu = _glu("mixed-vlm")
+    b, t, k = 8, 8, 2
+    rng = np.random.default_rng(88)
+    x = mx.array(rng.standard_normal((b, t, D)).astype(np.float32)).astype(mx.bfloat16)
+    ids = np.stack([rng.permutation(E)[:k] for _ in range(b * t)]).reshape(b, t, k)
+    inds = mx.array(ids.astype(np.uint32))
+    glu.train()
+    with _upcast(glu), mx.stream(mx.cpu):
+        want = glu(x, inds)
+        mx.eval(want)
+    _streamed(monkeypatch, glu)
+    glu.train()
+    per_position = []
+    real = es._mixed_body_cpu
+    monkeypatch.setattr(es, "_mixed_body_cpu",
+                        lambda *a: per_position.append(a[-1]) or real(*a))
+    got = glu(x, inds)
+    mx.eval(got)
+    assert per_position == [False]
+    assert got.dtype == want.dtype and mx.array_equal(got, want)
 
 
 def test_the_stock_forwards_read_under_a_capture_wrap_are_the_stock_ones(monkeypatch):
