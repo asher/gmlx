@@ -982,7 +982,7 @@ def _lora_glu_cpu(module, base, x, indices, args, mlp_types):
         return _stock_cpu_forward(module, base._kq_lora_base, x, indices,
                                   args if fused else (), {}, mlp_types, stock)
     act = _cpu_activation(module.activation, glu=True)
-    if stock and _half_glu_stacks(module):
+    if _half_glu_stacks(module):
         # MLX's CPU gather_mm is float32-only: the stock branch has no CPU
         # form on BF16/F16 stacks, so the upcast one adds the delta.
         return _switch_glu_cpu(module, x, indices, act, lora=True)

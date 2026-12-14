@@ -263,16 +263,21 @@ def test_the_cpu_expert_forward_gives_the_bits_of_the_cpu_scope(monkeypatch, kin
     assert got.dtype == want.dtype and mx.array_equal(got, want)
 
 
+@pytest.mark.parametrize("vlm", [False, True])
 @pytest.mark.parametrize("on", [True, False])
-@pytest.mark.parametrize("rows", [1, 32, 300])
-def test_a_streamed_expert_lora_on_half_stacks_runs_at_float32(monkeypatch, rows, on):
+@pytest.mark.parametrize("rows", [1, 4, 32, 300])
+def test_a_streamed_expert_lora_on_half_stacks_runs_at_float32(monkeypatch, rows, on,
+                                                               vlm):
     """MLX's CPU gather_mm is float32-only: on BF16 stacks the forward
     upcasts the routed slices, as the stock SwitchGLU at float32 does."""
     from mlx.utils import tree_map
 
+    cls = SwitchGLU
+    if vlm:
+        from gmlx._vendor.mlx_vlm.models.switch_layers import SwitchGLU as cls
     mx.random.seed(5)
-    ref = SwitchGLU(D, INTER, E, bias=True)
-    glu = SwitchGLU(D, INTER, E, bias=True)
+    ref = cls(D, INTER, E, bias=True)
+    glu = cls(D, INTER, E, bias=True)
     glu.update(tree_map(lambda a: a.astype(mx.bfloat16), ref.parameters()))
     ref.update(tree_map(lambda a: a.astype(mx.float32), glu.parameters()))
     mx.eval(ref.parameters(), glu.parameters())
