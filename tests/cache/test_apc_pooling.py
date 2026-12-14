@@ -676,6 +676,29 @@ def test_prefill_gate_leaves_non_pooled_alone(monkeypatch):
     assert g.prefill_batch_size == DEFAULT_PREFILL_B
 
 
+def test_a_stack_that_fails_to_build_is_tried_again_at_the_next_batch():
+    """A make_cache that raises gates nothing for that batch, and the next
+    batch builds the stack again, so a stack that refuses prompt batches
+    still gets one row at a time."""
+    from gmlx.cache.apc_pooling import _model_refuses_prompt_batch
+    from gmlx.cache.kv_cache import KVCache
+    from gmlx.models.minimax_m3 import MSAKVCache
+
+    calls = []
+
+    def make():
+        calls.append(None)
+        if len(calls) == 1:
+            raise RuntimeError("not ready")
+        return [KVCache(), MSAKVCache()]
+
+    model = SimpleNamespace(make_cache=make)
+    assert _model_refuses_prompt_batch(model) is False
+    assert _model_refuses_prompt_batch(model) is True
+    assert _model_refuses_prompt_batch(model) is True
+    assert len(calls) == 2
+
+
 def _stacks():
     """Cache stacks as the model families build them, and entries that
     reach the constructor's last arm."""
