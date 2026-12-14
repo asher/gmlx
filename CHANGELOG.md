@@ -40,11 +40,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with an expert LoRA adapter, where it failed with a GatherMM float32 error.
 - A `stream: experts` model whose MoE layers keep some expert tensors at BF16
   or F16 beside quantized ones runs, where it failed with the same error.
-- `gmlx capture` of expert sites on a `stream: experts` model with BF16 or F16
-  experts runs on a vision model or with an expert LoRA adapter, where it
-  failed with the same error.
+- `gmlx capture` of a `stream: experts` vision model or expert LoRA with BF16
+  or F16 experts runs, where it failed with the same error.
 - `gmlx capture` of expert sites on a `stream: experts` model reads only the
   routed BF16 or F16 experts on the CPU, where it read whole stacks on the GPU.
+- `gmlx capture --adapter PATH:0` of a `stream: experts` model records each
+  expert site once, where it stopped with an exceeded chunk error.
 - Mamba-2 layers with a state size off a multiple of 32 decode right on the
   GPU, where the decode step dropped part of the state.
 - DeepSeek-V4.1 answers prompts that run 3 to 128 tokens past a multiple

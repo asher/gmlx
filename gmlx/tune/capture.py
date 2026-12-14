@@ -649,6 +649,11 @@ def _wrap_offload_helper(fn, *, cpu_half: bool, cpu_mixed: bool = False,
         state.in_leaf = True
         try:
             y = fn(glu, x, indices, *args, **kwargs)
+            if y is None:
+                # No CPU form (the LoRA forward with every slot off, on a
+                # base that has none): the caller runs the forward under
+                # the CPU scope, and the site's own wrap records it.
+                return y
             half, mixed = cpu_half, cpu_mixed
             if by_stacks:
                 from gmlx.stream.expert_streaming import _half_state

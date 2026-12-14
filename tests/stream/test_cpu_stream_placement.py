@@ -536,12 +536,12 @@ def _capture_glu(kind):
 
 
 @contextlib.contextmanager
-def _capture_adapter():
+def _capture_adapter(strength=2.0):
     """The adapter scope ``gmlx capture --adapter`` runs its forwards in."""
     from gmlx import lora_rows
 
     reg = lora_rows.UidRegistry()
-    reg.register(0, (2.0,))
+    reg.register(0, (strength,))
     lora_rows.configure("rows", 1)
     try:
         with lora_rows.bind(reg), lora_rows.published([0]):
@@ -701,6 +701,91 @@ def test_a_capture_of_a_streamed_vlm_glu_on_half_stacks_runs_on_the_cpu_stream(
                                    np.array(on_gpu.astype(mx.float32)),
                                    rtol=3e-2, atol=3e-2)
     assert hx.shape == (rows * TOPK, INTER) and hy.shape == (rows * TOPK, D)
+    np.testing.assert_array_equal(eids, np.array(inds).reshape(-1))
+    np.testing.assert_allclose(
+        hx, np.array(h_ref).reshape(hx.shape), rtol=1e-6, atol=1e-6)
+    w = np.array(glu.down_proj.weight.astype(mx.float32), dtype=np.float64)
+    b = np.array(glu.down_proj.bias.astype(mx.float32), dtype=np.float64)
+    for j, e in enumerate(eids):
+        ref = hx[j].astype(np.float64) @ w[e].T + b[e]
+        rel = np.linalg.norm(hy[j] - ref) / np.linalg.norm(ref)
+        assert rel < 1e-5, f"row {j}: rel err {rel:.2e}"
+
+
+@pytest.mark.parametrize("case, rows", [
+    ("vlm-decode", 2), ("vlm-decode", 8), ("plain-site", 3), ("plain-site", 32)])
+def test_a_capture_of_a_streamed_expert_lora_at_strength_0_records_its_rows_once(
+        monkeypatch, case, rows):
+    """An expert LoRA at strength 0 whose base has no CPU form for the
+    call: mlx-vlm's per-position decode on quantized stacks, or a base
+    whose class a plain site of the same capture wraps. The forward runs
+    under the CPU scope as with no capture, and the capture records the
+    site's rows once, the module's own."""
+    from gmlx.tune.capture import ExpertSite, site_capture
+
+    base = "vlm-affine" if case == "vlm-decode" else "kquant"
+    glu = _glu(base)
+    x, inds, _ = _inputs(rows, "kquant")
+    with mx.stream(mx.cpu):
+        xe = mx.expand_dims(x, (-2, -3))
+        h_ref = glu.activation(glu.up_proj(xe, inds), glu.gate_proj(xe, inds))
+        y_ref = glu.down_proj(h_ref, inds)
+        mx.eval(h_ref, y_ref)
+    glu = _streamed(monkeypatch, _lora(glu))
+    site = "blk.0.ffn_down_exps"
+    sites = {site: ExpertSite(glu, glu.down_proj, E)}
+    if case == "plain-site":
+        plain = _streamed(monkeypatch, _glu(base))
+        sites["blk.1.ffn_down_exps"] = ExpertSite(plain, plain.down_proj, E)
+    with _capture_adapter(0.0):
+        want = glu(x, inds)
+        mx.eval(want)
+        with site_capture(sites, rows) as srec:
+            srec.begin(rows)
+            got = glu(x, inds)
+            mx.eval(got)
+            hx, hy, eids = (np.array(a) for a in srec.expert_rows[site])
+    assert got.dtype == want.dtype and mx.array_equal(got, want)
+    assert hx.shape == (rows * TOPK, INTER) and hy.shape == (rows * TOPK, D)
+    np.testing.assert_array_equal(eids, np.array(inds).reshape(-1))
+    np.testing.assert_array_equal(hx, np.array(h_ref.astype(mx.float32)).reshape(hx.shape))
+    np.testing.assert_array_equal(hy, np.array(y_ref.astype(mx.float32)).reshape(hy.shape))
+
+
+def test_a_capture_of_a_streamed_expert_lora_at_strength_0_on_half_stacks_beside_a_plain_site(
+        monkeypatch):
+    """An expert LoRA at strength 0 on mlx-lm's SwitchGLU on BF16 stacks,
+    beside a plain site of the same class, whose wrap the capture puts on
+    SwitchGLU's forward: the LoRA forward's base still takes its CPU
+    form, and the rows recorded are the module's."""
+    from gmlx.tune.capture import ExpertSite, site_capture
+
+    glu = _capture_glu("lora-half-bf16")
+    x, inds, _ = _inputs(3, "kquant")
+    x = x.astype(mx.bfloat16)
+    with _upcast(glu), mx.stream(mx.cpu):
+        xe = mx.expand_dims(x.astype(mx.float32), (-2, -3))
+        h_ref = glu.activation(glu.up_proj(xe, inds), glu.gate_proj(xe, inds))
+        mx.eval(h_ref)
+    _streamed(monkeypatch, glu)
+    plain = _streamed(monkeypatch, _capture_glu("half-bf16"))
+    scoped = []
+    real_scope = es._in_cpu_scope
+    monkeypatch.setattr(es, "_in_cpu_scope",
+                        lambda fn, *a, **k: scoped.append(fn) or real_scope(fn, *a, **k))
+    site = "blk.0.ffn_down_exps"
+    sites = {site: ExpertSite(glu, glu.down_proj, E),
+             "blk.1.ffn_down_exps": ExpertSite(plain, plain.down_proj, E)}
+    with _capture_adapter(0.0):
+        want = glu(x, inds)
+        mx.eval(want)
+        with site_capture(sites, 3) as srec:
+            srec.begin(3)
+            got = glu(x, inds)
+            mx.eval(got)
+            hx, hy, eids = (np.array(a) for a in srec.expert_rows[site])
+    assert not scoped
+    assert got.dtype == want.dtype == mx.bfloat16 and mx.array_equal(got, want)
     np.testing.assert_array_equal(eids, np.array(inds).reshape(-1))
     np.testing.assert_allclose(
         hx, np.array(h_ref).reshape(hx.shape), rtol=1e-6, atol=1e-6)

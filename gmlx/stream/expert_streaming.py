@@ -1046,7 +1046,7 @@ def _lora_glu_cpu(module, x, indices, base, args, mlp_types):
     stamps = (lo,) + tuple(extra) if lo is not None else ()
     scores = args[0] if args else None
     on = any(not lora_rows.slot_off(e.slot) for e in stamps)
-    stock = root(base._kq_lora_base.__call__) in stock_glu_calls()
+    stock = root(base._kq_lora_base.__call__) in map(root, stock_glu_calls())
     if not on:
         fused = hasattr(module, "_fused_ok")
         return _stock_cpu_forward(module, base._kq_lora_base, x, indices,
@@ -1131,6 +1131,12 @@ def _mixed_body_cpu(module, x, indices, act, per_position):
     return mx.concatenate(ys, axis=1, stream=_CPU) if per_position else ys[0]
 
 
+def _glu_body(f, lm_glu, vlm_glu) -> bool:
+    """Whether the unwrapped forward ``f`` is a SwitchGLU body, which the
+    CPU forms of BF16/F16 stacks reproduce."""
+    return f is lm_glu or f is vlm_glu or getattr(f, "_kq_glu_body_on_cpu", False)
+
+
 def _stock_cpu_forward(module, base, x, indices, args, kwargs, mlp_types,
                        stock_body):
     """The forward that ``base.__call__`` runs off the GPU, built on the
@@ -1158,16 +1164,13 @@ def _stock_cpu_forward(module, base, x, indices, args, kwargs, mlp_types,
         # The body under any wrap (a capture's, which hooks these helpers)
         # and in training: under the CPU default device the BF16/F16
         # stacks would run into MLX's float32-only CPU gather_mm.
-        f = root(call)
-        if half == 2 and (stock_body or not (args or kwargs) and (
-                f is lm_glu or f is vlm_glu
-                or getattr(f, "_kq_glu_body_on_cpu", False))):
+        if half == 2 and (stock_body or not (args or kwargs) and _glu_body(
+                root(call), lm_glu, vlm_glu)):
             return _switch_glu_cpu(module, x, indices,
                                    _cpu_activation(module.activation, glu=True))
         if half == 1 and not (args or kwargs):
-            if (f in stock_mlps if mlp else (
-                    f is lm_glu or f is vlm_glu
-                    or getattr(f, "_kq_glu_body_on_cpu", False))):
+            f = root(call)
+            if (f in stock_mlps if mlp else _glu_body(f, lm_glu, vlm_glu)):
                 per_position = (f is vlm_glu and not module.training
                                 and x.ndim == 3 and 1 < x.shape[1] <= vlm_block)
                 return _mixed_body_cpu(
