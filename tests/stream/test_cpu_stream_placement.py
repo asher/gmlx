@@ -151,9 +151,46 @@ def _lora(glu, slots=1):
     return glu
 
 
+def _half(glu, names, dtype):
+    """``glu`` with the named stacks unquantized in ``dtype``, with biases,
+    as a load leaves a BF16/F16 expert tensor beside quantized ones."""
+    import importlib
+
+    cls = importlib.import_module(type(glu).__module__).SwitchLinear
+    for i, name in enumerate(names):
+        o, k = (D, INTER) if name in ("down_proj", "fc2") else (INTER, D)
+        p = cls(k, o, E)
+        p.bias = mx.random.normal((E, o), key=mx.random.key(61 + i)) * 0.1
+        p.set_dtype(dtype)
+        setattr(glu, name, p)
+    return glu
+
+
+def _mixed(kind):
+    """Expert stacks of two precisions: K-quant gate/up beside a BF16 down,
+    F16 gate/up beside a K-quant down, on mlx-vlm's SwitchGLU, and a
+    SwitchMLP with either of fc1 and fc2 BF16."""
+    if kind.startswith("mlp-"):
+        glu = SwitchMLP(D, INTER, E)
+        kq_glu = _kq_stacks(SwitchGLU(D, INTER, E))
+        glu.fc1, glu.fc2 = kq_glu.up_proj, kq_glu.down_proj
+        return _half(glu, [kind[-3:]], mx.bfloat16)
+    cls = SwitchGLU
+    if kind == "mixed-vlm":
+        from gmlx._vendor.mlx_vlm.models.switch_layers import SwitchGLU as cls
+    glu = _kq_stacks(cls(D, INTER, E))
+    if kind == "mixed-gate":
+        return _half(glu, ["gate_proj", "up_proj"], mx.float16)
+    return _half(glu, ["down_proj"], mx.bfloat16)
+
+
 def _glu(kind):
     mx.random.seed(5)
-    if kind in _KQ_ACT_KINDS:
+    if kind in MIXED_KINDS:
+        glu = _mixed(kind)
+    elif kind == "lora-mixed":
+        glu = _lora(_mixed("mixed-down"))
+    elif kind in _KQ_ACT_KINDS:
         if kind == "limited":
             glu = _fused(activation=_act(kind), act="silu_limit")
         else:
@@ -258,7 +295,7 @@ def _inputs(rows, kind="affine"):
         x = (x * 16).astype(mx.bfloat16)
         scores = scores.astype(mx.bfloat16)
     fused = kind in ("fused", "limited") or (
-        kind.startswith("lora") and kind != "lora-kquant")
+        kind.startswith("lora") and kind not in ("lora-kquant", "lora-mixed"))
     return x, inds, (scores,) if fused else ()
 
 
@@ -274,9 +311,51 @@ LORA_KINDS = ["lora", "lora-rows", "lora-two", "lora-off", "lora-kquant"]
 # The wrappers the load puts on a SwitchGLU: block routing on mlx-vlm's
 # off its quantized stacks, and the planar int8 fusion (and its stacks).
 LOAD_KINDS = ["routed-kquant", "routed-half", "planar", "planar-leaf"]
+# A BF16/F16 expert tensor beside quantized ones of the same MoE layer; on
+# mlx-vlm's SwitchGLU, its short sequences take its per-position decode.
+# lora-mixed: the expert LoRA SwitchGLU on the first.
+MIXED_KINDS = ["mixed-down", "mixed-gate", "mixed-vlm", "mlp-half-fc1",
+               "mlp-half-fc2"]
 KINDS = ["affine", "kquant", "fused", "vlm-affine", "half", "half-vlm", "mlp-relu2",
          "mlp-gelu", "mlp-gelu-precise", "mlp-gelu-tanh", "mlp-gelu-fast",
-         *ACT_KINDS, *LORA_KINDS, *LOAD_KINDS]
+         *ACT_KINDS, *LORA_KINDS, *LOAD_KINDS, *MIXED_KINDS, "lora-mixed"]
+
+
+@contextlib.contextmanager
+def _upcast(glu):
+    """``glu`` with each BF16/F16 stack the stock one at float32, its
+    output back in the dtype the stack gives: the math of the CPU scope,
+    whose gather_mm is float32-only, on those stacks."""
+    from gmlx._vendor.mlx_lm.models.switch_layers import SwitchLinear
+    from gmlx._vendor.mlx_vlm.models import switch_layers as vlm_sl
+
+    saved = {}
+    for name in ("gate_proj", "up_proj", "down_proj", "fc1", "fc2"):
+        p = glu.get(name)
+        if (type(p) not in (SwitchLinear, vlm_sl.SwitchLinear)
+                or p.weight.dtype not in (mx.bfloat16, mx.float16)):
+            continue
+        dt = p.weight.dtype
+
+        class _Up(type(p)):
+            def __call__(self, x, indices, sorted_indices=False, dt=dt):
+                out = x.dtype if x.dtype == dt else mx.float32
+                return super().__call__(x.astype(mx.float32), indices,
+                                        sorted_indices=sorted_indices).astype(out)
+
+        q = _Up(1, 1, 1)
+        q.weight = p.weight.astype(mx.float32)
+        q.bias = p.bias.astype(mx.float32)
+        for stamp in ("_kq_lora", "_kq_lora_extra"):
+            if stamp in p.__dict__:
+                object.__setattr__(q, stamp, p.__dict__[stamp])
+        saved[name] = p
+        setattr(glu, name, q)
+    try:
+        yield glu
+    finally:
+        for name, p in saved.items():
+            setattr(glu, name, p)
 
 
 @contextlib.contextmanager
@@ -315,7 +394,7 @@ def test_the_cpu_expert_forward_gives_the_bits_of_the_cpu_scope(monkeypatch, kin
             want = body(glu, x, inds, glu.activation)
             mx.eval(want)
     else:
-        with _published(kind), mx.stream(mx.cpu):
+        with _published(kind), _upcast(glu), mx.stream(mx.cpu):
             want = glu(x, inds, *scores)
             mx.eval(want)
         _streamed(monkeypatch, glu)
@@ -377,6 +456,38 @@ def test_a_streamed_expert_lora_on_half_stacks_runs_at_float32(monkeypatch, rows
     assert got.dtype == want.dtype and mx.array_equal(got, want)
 
 
+@pytest.mark.parametrize("rows", [1, 32])
+def test_the_lora_forward_on_half_stacks_mixes_the_scores_as_its_module_does(rows):
+    """The scores a fused base takes reach the CPU form of the expert LoRA
+    SwitchGLU: on BF16 stacks it mixes them into the upcast forward's
+    result, as the module mixes them into its stock branch's."""
+    from mlx.utils import tree_map
+
+    import gmlx.load.modules as modules
+
+    mx.random.seed(5)
+    ref = SwitchGLU(D, INTER, E, bias=True)
+    glu = SwitchGLU(D, INTER, E, bias=True)
+    glu.update(tree_map(lambda a: a.astype(mx.bfloat16), ref.parameters()))
+    ref.update(tree_map(lambda a: a.astype(mx.float32), glu.parameters()))
+    mx.eval(ref.parameters(), glu.parameters())
+    glu = _lora(glu.eval())
+    for name in ("_kq_lora", "_kq_lora_extra"):
+        object.__setattr__(ref.down_proj, name, glu.down_proj.__dict__[name])
+    ref.__class__ = type(glu)
+    ref.eval()
+    x, inds, _ = _inputs(rows, "mlp-gelu")
+    scores = mx.random.uniform(shape=inds.shape, key=mx.random.key(3)).astype(
+        mx.bfloat16)
+    with mx.stream(mx.cpu):
+        y = ref(x.astype(mx.float32), inds).astype(x.dtype)
+        want = (y * scores[..., None].astype(y.dtype)).sum(-2)
+        got = es._lora_glu_cpu(glu, type(glu), x, inds, (scores,),
+                               modules.switch_mlp_types())
+        mx.eval(want, got)
+    assert got.dtype == want.dtype and mx.array_equal(got, want)
+
+
 def test_each_activation_form_names_a_class_of_its_module():
     import importlib
 
@@ -389,7 +500,9 @@ def test_each_activation_form_names_a_class_of_its_module():
 @pytest.mark.parametrize("kind, rows", [
     ("kquant", 1), ("half", 1), ("kquant", 32), ("affine", 32), ("fused", 32),
     ("mlp-gelu-precise", 1), ("routed-kquant", 1), ("routed-kquant", 32),
-    ("routed-half", 1), ("planar", 1), ("planar", 32), ("planar-leaf", 1)])
+    ("routed-half", 1), ("planar", 1), ("planar", 32), ("planar-leaf", 1),
+    ("mixed-down", 1), ("mixed-gate", 32), ("mixed-vlm", 3), ("mlp-half-fc1", 32),
+    ("mlp-half-fc2", 1), ("lora-mixed", 32)])
 def test_a_gpu_thread_beside_a_streamed_cpu_expert_forward_keeps_the_gpu(monkeypatch,
                                                                           kind, rows):
     """At 32 rows of two experts, the 64 pairs of a batched decode of 8
@@ -401,7 +514,9 @@ def test_a_gpu_thread_beside_a_streamed_cpu_expert_forward_keeps_the_gpu(monkeyp
     mx.eval(x, inds, scores)
     # Each form of the forward sorts with argsort, and expands x first
     # where it does not sort. A planar int8 stack dequantizes its rows.
+    # A BF16/F16 stack beside quantized ones gathers its upcast slices.
     target, name = ((kq, "planar_int8_dequantize") if kind.startswith("planar")
+                    else (mx, "gather_mm") if "mixed" in kind or "half-fc" in kind
                     else (mx, "argsort" if rows > 1 else "expand_dims"))
     seen = _device_beside(monkeypatch, target, name,
                           lambda: mx.eval(glu(x, inds, *scores)))
