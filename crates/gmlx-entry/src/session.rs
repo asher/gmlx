@@ -1007,27 +1007,70 @@ mod tests {
         pid
     }
 
+    /// The client of the test entry, which the entry kills when its test is
+    /// gone.
+    static TEST_CLIENT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+    extern "C" fn orphaned(_: libc::c_int) {
+        let client = TEST_CLIENT.load(Ordering::SeqCst);
+        // SAFETY: kill and _exit are async-signal-safe.
+        unsafe {
+            if client > 0 {
+                libc::kill(client, libc::SIGKILL);
+            }
+            libc::_exit(99);
+        }
+    }
+
     /// Runs `entry` in a forked process with the entry's signals blocked, as
     /// the entry waits on them, beside a client that runs `script` in a
-    /// process group of its own with `stdin` as its standard input. `entry`
-    /// gets the client's pid and the descriptor to close for its stdin to
-    /// end, and gives the exit status the test checks. Waits for that exit
-    /// and returns the status.
+    /// process group of its own with `stdin` as its standard input and no
+    /// signal blocked, as `spawn` starts it. `entry` gets the client's pid
+    /// and the descriptor to close for its stdin to end, and gives the exit
+    /// status the test checks. Waits for that exit and returns the status.
+    /// The test holds a pipe open until then: its end, as when the test
+    /// binary is killed, sends the entry SIGIO, and the entry kills the
+    /// client and exits. No other test forks meanwhile, so no other process
+    /// holds the pipes.
     fn with_entry(script: &str, entry: impl FnOnce(libc::pid_t, RawFd) -> i32) -> i32 {
-        let _forks = forking();
+        let _forks = test_forks().write().unwrap_or_else(|e| e.into_inner());
         let sh = std::ffi::CString::new("/bin/sh").unwrap();
         let dash_c = std::ffi::CString::new("-c").unwrap();
         let script = std::ffi::CString::new(script).unwrap();
         let argv = [sh.as_ptr(), dash_c.as_ptr(), script.as_ptr(), ptr::null()];
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: fds has room for the two descriptors.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let (stdin, feed) = (fds[0], fds[1]);
+        let empty = sigset(&[]);
+        let io = sigset(&[libc::SIGIO]);
+        let mut fds = [0 as libc::c_int; 4];
+        // SAFETY: fds has room for two descriptors at each offset.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            assert_eq!(libc::pipe(fds.as_mut_ptr().add(2)), 0);
+        }
+        let (stdin, feed, alive, held) = (fds[0], fds[1], fds[2], fds[3]);
         let pid = fork_running(|| {
+            // SAFETY: the descriptors are open, and the handler makes only
+            // async-signal-safe calls.
+            unsafe {
+                libc::close(held);
+                libc::signal(
+                    libc::SIGIO,
+                    orphaned as extern "C" fn(libc::c_int) as libc::sighandler_t,
+                );
+                libc::fcntl(alive, libc::F_SETOWN, libc::getpid());
+                libc::fcntl(alive, libc::F_SETFL, libc::O_ASYNC | libc::O_NONBLOCK);
+                let mut byte = 0u8;
+                if libc::read(alive, (&mut byte as *mut u8).cast(), 1) == 0 {
+                    leave(99);
+                }
+                libc::pthread_sigmask(libc::SIG_BLOCK, &io, ptr::null_mut());
+            }
             block_signals();
             let client = fork_running(|| {
-                // SAFETY: the descriptors are open, and argv ends in null.
+                // SAFETY: the descriptors are open, the set was built before
+                // the fork, and argv ends in null.
                 unsafe {
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &empty, ptr::null_mut());
+                    libc::close(alive);
                     libc::setpgid(0, 0);
                     libc::dup2(stdin, 0);
                     libc::close(stdin);
@@ -1036,19 +1079,31 @@ mod tests {
                     libc::_exit(127);
                 }
             });
-            // SAFETY: the descriptor is open.
-            unsafe { libc::close(stdin) };
+            TEST_CLIENT.store(client, Ordering::SeqCst);
+            // SAFETY: the descriptor is open, and io is initialized.
+            unsafe {
+                libc::close(stdin);
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &io, ptr::null_mut());
+            }
             leave(entry(client, feed));
         });
         // SAFETY: the descriptors are open.
         unsafe {
             libc::close(stdin);
             libc::close(feed);
+            libc::close(alive);
         }
         let mut status = 0;
         // SAFETY: status is valid for the call.
-        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-        assert!(libc::WIFEXITED(status), "the entry got signal {}", libc::WTERMSIG(status));
+        let got = unsafe { libc::waitpid(pid, &mut status, 0) };
+        // SAFETY: the descriptor is open.
+        unsafe { libc::close(held) };
+        assert_eq!(got, pid);
+        assert!(
+            libc::WIFEXITED(status),
+            "the entry got signal {}",
+            libc::WTERMSIG(status)
+        );
         libc::WEXITSTATUS(status)
     }
 
@@ -1065,7 +1120,11 @@ mod tests {
         let code = with_entry("kill -TSTP 0; kill -STOP $$; exit 7", |client, _| loop {
             if next_signal() == libc::SIGCHLD {
                 if let Some(code) = reap(client, true) {
-                    leave(if RESUMED.load(Ordering::Relaxed) { code } else { 100 });
+                    leave(if RESUMED.load(Ordering::Relaxed) {
+                        code
+                    } else {
+                        100
+                    });
                 }
             }
         });
@@ -1083,7 +1142,10 @@ mod tests {
         // the SIGCHLD of that stop must resume the client. The client sends
         // SIGHUP once it runs after the first stop.
         let tracked = |client| {
-            RESUMED_PIDS.lock().unwrap_or_else(|e| e.into_inner()).contains(&client)
+            RESUMED_PIDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&client)
         };
         let script = "kill -STOP $$; kill -HUP $PPID; read x; exit 7";
         let code = with_entry(script, |client, feed| {
