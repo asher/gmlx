@@ -3019,20 +3019,17 @@ def _drafter_bytes(args, path: str) -> int:
 
 
 def _drafter_holds_experts(args, path: str) -> bool:
-    """Whether the drafter file a run loads beside the model keeps its
+    """Whether the drafter file a run loads beside the model, in the
+    load's order (``discovery.speculative_drafter_file``), keeps its
     experts in memory past the stream budget
     (``discovery.drafter_holds_experts``). False for the model's own head."""
-    draft = None if getattr(args, "native_mtp", False) else getattr(
-        args, "draft_gguf", None)
-    if not draft and (getattr(args, "native_mtp", False)
-                      or _has_native_mtp_head(path)):
+    if getattr(args, "native_mtp", False):
         return False
-    draft = draft or _companion_drafter(path)
-    if not draft:
-        return False
-    from gmlx.load.discovery import drafter_holds_experts
+    from gmlx.load.discovery import (drafter_holds_experts,
+                                     speculative_drafter_file)
 
-    return drafter_holds_experts(os.path.expanduser(draft))
+    return drafter_holds_experts(
+        speculative_drafter_file(path, getattr(args, "draft_gguf", None)))
 
 
 def _mtp_auto(args) -> bool:

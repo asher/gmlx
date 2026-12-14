@@ -91,7 +91,9 @@ class _ChatBuild:
         (``budget.check_wire_beside_drafter``). A check that fails logs its
         line. ``settle`` False judges the memory once, with no line."""
         from gmlx.device import stream_budget_bytes
-        from gmlx.load.discovery import drafter_holds_experts, text_tensor_bytes
+        from gmlx.load.discovery import (drafter_holds_experts,
+                                         speculative_drafter_file,
+                                         text_tensor_bytes)
         from gmlx.stream import budget as bmod
         from gmlx.stream.table_stream import stream_ple_env
 
@@ -115,7 +117,8 @@ class _ChatBuild:
         drafter = _drafter_bytes(model_path, build_spec)
         auto = bool(getattr(build_spec, "speculative_auto", False))
         hold = bool(drafter) and drafter_holds_experts(
-            getattr(build_spec, "draft_gguf", None) or "")
+            speculative_drafter_file(
+                model_path, getattr(build_spec, "draft_gguf", None)))
         held_tables = bool(tables) and bool(
             gathered_hold_bytes(model_path, env=env))
 

@@ -87,6 +87,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   subfolder never loaded and sync-models removed it, and a prune lost its drafter.
 - `gmlx validate` and a `discover` scan take a `qwen4exp-mtp` drafter GGUF as
   a drafter, where they called its arch unsupported.
+- Hy4 with the DFly2 drafter found beside it keeps its experts in memory when
+  the pair fits, as with a named drafter, where serve streamed them.
 
 ## [0.5.13] - 2026-12-12
 

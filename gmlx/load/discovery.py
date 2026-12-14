@@ -1595,10 +1595,11 @@ def drafter_derived_bytes(scan) -> int:
                          read_int(scan.kv, "dflash.vocab_size") or 0)
 
 
-def drafter_holds_experts(path: str) -> bool:
+def drafter_holds_experts(path: str | None) -> bool:
     """Whether the drafter at ``path`` keeps a MoE target's experts in
     memory past the stream budget when the pair fits the free RAM
-    (``arch_table.HELD_EXPERT_DRAFTER_ARCHES``). Header peek only."""
+    (``arch_table.HELD_EXPERT_DRAFTER_ARCHES``). Header peek only; False
+    for None, the model's own head."""
     meta = header_meta(path) if path else None
     return bool(meta) and meta.get("arch") in _arch_table.HELD_EXPERT_DRAFTER_ARCHES
 
@@ -1634,23 +1635,31 @@ def mtp_block_bytes(path: str) -> int:
     return sum(int(t.nbytes) for t in tensors if block_of(t.name) in mtp)
 
 
+def speculative_drafter_file(path: str, draft_gguf: str | None = None
+                             ) -> str | None:
+    """The drafter GGUF a speculative load of the model at ``path`` takes,
+    in the load's order: the ``draft_gguf`` file when one is named, else
+    None for the head a Qwen4 file carries, else the companion the load
+    finds (:func:`companion_drafter`). None when the load drafts with the
+    model's own head or blocks, or finds no file."""
+    if draft_gguf:
+        return os.path.expanduser(draft_gguf)
+    model_type = header_model_type(path)
+    if (model_type in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES
+            and not companion_only(model_type, path)):
+        return None
+    return companion_drafter(model_type, path)
+
+
 def speculative_drafter_bytes(path: str, draft_gguf: str | None = None) -> int:
     """Bytes of the drafter a speculative load of the model at ``path``
-    holds, taken in the load's order: the ``draft_gguf`` file when one is
-    named, else the head a Qwen4 file carries, else the companion the load
-    finds (:func:`companion_drafter`), else the model's own NextN blocks. A
-    companion-only family with no companion found prices 0, since its load
-    refuses."""
-    if draft_gguf:
-        return drafter_resident_bytes(os.path.expanduser(draft_gguf))
-    model_type = header_model_type(path)
-    only = companion_only(model_type, path)
-    if model_type in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES and not only:
-        return mtp_block_bytes(path)
-    found = companion_drafter(model_type, path)
+    holds: the file :func:`speculative_drafter_file` names, else the
+    model's own NextN blocks. A companion-only family with no companion
+    found prices 0, since its load refuses."""
+    found = speculative_drafter_file(path, draft_gguf)
     if found is not None:
         return drafter_resident_bytes(found)
-    if only:
+    if companion_only(header_model_type(path), path):
         return 0
     return mtp_block_bytes(path)
 

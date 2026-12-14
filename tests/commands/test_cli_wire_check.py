@@ -773,6 +773,22 @@ def test_a_hy4_dfly2_pair_past_the_budget_stays_in_memory_when_ram_holds_it(
             "GMLX_OVERCOMMIT=1")
 
 
+def test_a_dfly2_companion_holds_the_experts_whatever_head_the_header_names(
+        tmp_path, monkeypatch):
+    # A companion-only target whose header declares a head drafts with the
+    # companion the load finds, so that drafter is the one that decides.
+    import gmlx.load.discovery as discovery
+
+    drafter = _dfly2_file(tmp_path)
+    monkeypatch.setattr(cli, "_has_native_mtp_head", lambda p: True)
+    monkeypatch.setattr(discovery, "header_model_type", lambda p: "hy_v4")
+    monkeypatch.setattr(discovery, "companion_drafter",
+                        lambda model_type, p: drafter)
+    assert cli._drafter_holds_experts(_args("hy4.gguf"), "hy4.gguf") is True
+    assert cli._drafter_holds_experts(
+        _args("hy4.gguf", native_mtp=True), "hy4.gguf") is False
+
+
 @pytest.mark.parametrize("image", ["", "cat.png"])
 def test_a_vlm_run_counts_the_head_only_for_a_text_only_run(glm_head,
                                                              tmp_path, image):
