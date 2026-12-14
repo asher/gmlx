@@ -604,8 +604,10 @@ def _install_stream_placement(
     """
     if stream == "cpu":
         # The whole model runs on the CPU device, and this device change
-        # applies to the process. Use it for one over-RAM model. Do not mix
-        # it with GPU-resident models in one config-mode server.
+        # applies to the process until it exits: MLX keeps one default
+        # device for all threads, so the other models this server serves
+        # run some or all of their work on the CPU. Use it for one over-RAM
+        # model.
         from gmlx.stream.expert_streaming import configure_stream_cpu
         configure_stream_cpu(
             text_model, gguf_path=gguf_path,

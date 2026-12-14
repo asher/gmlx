@@ -107,7 +107,7 @@ the flag.
 | Placement | What stays on the GPU | Use it for |
 |-----------|-----------------------|------------|
 | `--stream-experts`, `stream: experts` | Attention, routers, shared experts and the KV cache | Most cases, including long contexts, chat and a server with other models |
-| `--stream-cpu`, `stream: cpu` | Nothing. The whole model runs on the CPU from the page cache. | A model on its own server. The decode feeder and its settings do not apply. |
+| `--stream-cpu`, `stream: cpu` | Nothing. The whole model runs on the CPU from the page cache. | A model on its own server. Loading a `stream: cpu` model moves the default device of the whole server to the CPU until the server restarts, so other models the same server serves run some or all of their work on the CPU. The decode feeder and its settings do not apply. |
 
 ## When a MoE streams its experts
 
