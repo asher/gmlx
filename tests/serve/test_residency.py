@@ -1900,10 +1900,10 @@ def _dsv4_beside_its_mtp_folder(tmp_path):
 
 def test_a_build_prices_the_drafter_its_load_finds_in_an_mtp_folder(
         monkeypatch, tmp_path, capsys):
-    """The default scan pairs no drafter with a DeepSeek-V4 whose drafter
-    sits in MTP/, and turns speculation on; the load takes the drafter it
-    finds there. The build prices that file, not the NextN blocks the
-    model does not carry."""
+    """The default scan pairs a DeepSeek-V4 with the drafter in its MTP/
+    folder, the one its load finds there with no drafter named. The build
+    prices that file either way, not the NextN blocks the model does not
+    carry."""
     from gmlx.config import DiscoverSpec, ServerCfg
     from gmlx.load import discovery
     from gmlx.serve.residency_footprint import _drafter_bytes
@@ -1915,9 +1915,10 @@ def test_a_build_prices_the_drafter_its_load_finds_in_an_mtp_folder(
     discovery.merge_discovered(cfg)
     capsys.readouterr()
     (m,) = cfg.models.values()
-    assert m.speculative and m.draft_gguf is None
-    spec = SimpleNamespace(speculative=True, draft_gguf=None)
-    assert _drafter_bytes(target, spec) == discovery.drafter_resident_bytes(drafter)
+    assert m.speculative and m.draft_gguf == drafter
+    for named in (None, m.draft_gguf):
+        spec = SimpleNamespace(speculative=True, draft_gguf=named)
+        assert _drafter_bytes(target, spec) == discovery.drafter_resident_bytes(drafter)
     assert discovery.drafter_resident_bytes(drafter) > 0
 
 
