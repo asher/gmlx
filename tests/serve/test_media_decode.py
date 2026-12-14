@@ -1194,6 +1194,25 @@ def test_ffmpeg_errors_name_inline_audio_by_its_field(monkeypatch):
         media_programs.decode(b"x", "input_audio")
 
 
+@pytest.mark.parametrize("second", [(0, b""), (1, b"track 1 broke")],
+                         ids=["then-no-samples", "then-another-error"])
+def test_the_first_audio_track_that_fails_says_why(monkeypatch, second):
+    """Two audio tracks and no samples from either: the error is the first
+    failing track's, where the last track's status hid it."""
+    def run(argv, data, limit, keep=False):
+        track = argv[argv.index("-map") + 1]
+        return (1, bytearray(), b"track 0 broke") if track == "0:a:0" else (
+            second[0], bytearray(), second[1])
+    monkeypatch.setattr(media_programs, "_run_bounded", run)
+    monkeypatch.setattr(media_programs, "program", lambda name: name)
+    stream = {"sample_rate": "16000", "channels": 1, "nb_read_packets": "4"}
+    probe = json.dumps({"streams": [stream, stream]}).encode()
+    monkeypatch.setattr(media_programs, "_run", lambda argv, data: type(
+        "P", (), {"returncode": 0, "stderr": b"", "stdout": probe})())
+    with pytest.raises(RuntimeError, match=r"^ffmpeg decoding failed: track 0 broke$"):
+        media_programs.decode(b"x", "input_audio")
+
+
 def test_ffmpeg_mode_mixes_stereo_down_as_ffmpeg_does():
     left = np.arange(-4000, 4000, 8, dtype=np.int64)
     clip = wav(np.stack([left, left // 2], axis=1).reshape(-1), 8000, channels=2)

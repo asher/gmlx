@@ -34,6 +34,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   them in `gmlx serve`, where they failed with a kernel error.
 - Audio whose first track is of a codec ffmpeg lacks decodes from the next
   track that plays, where the request failed.
+- Audio in which no track decodes reports the first track's ffmpeg error,
+  where it gave a later track's or said the clip held no samples.
 - Models served beside a `stream: experts` model or a MiniMax-H3 video job keep
   their work on the GPU, where steps ran slower or failed with a kernel error.
 - A `stream: experts` model with BF16 or F16 experts runs as a vision model or
