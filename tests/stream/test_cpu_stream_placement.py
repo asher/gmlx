@@ -64,12 +64,28 @@ def _kq_stacks(glu, codec="q4_k"):
 
 def _glu(kind):
     mx.random.seed(5)
-    if kind == "affine":
-        glu = SwitchGLU(D, INTER, E, bias=True)
+    if kind in ("affine", "vlm-affine"):
+        cls = SwitchGLU
+        if kind == "vlm-affine":
+            from gmlx._vendor.mlx_vlm.models.switch_layers import SwitchGLU as cls
+        glu = cls(D, INTER, E, bias=True)
         for p in ("gate_proj", "up_proj", "down_proj"):
             setattr(glu, p, getattr(glu, p).to_quantized(group_size=64, bits=4))
     elif kind == "kquant":
         glu = _kq_stacks(SwitchGLU(D, INTER, E))
+    elif kind == "fused":
+        # The fused kquant forward the load installs. q8_0 stacks take the
+        # sorted row map at sorting widths.
+        import gmlx.load.modules as modules
+
+        glu = _kq_stacks(SwitchGLU(D, INTER, E), "q8_0")
+        glu.__class__ = modules._make_fused_kquant(SwitchGLU, modules._FusedMoeCaps())
+        object.__setattr__(glu, "_kq_glu_act", "silu")
+    elif kind == "mlp-gelu-precise":
+        # SwitchMLP's own activation, which has no CPU-stream form here.
+        glu = SwitchMLP(D, INTER, E)
+        for p in ("fc1", "fc2"):
+            setattr(glu, p, getattr(glu, p).to_quantized(group_size=64, bits=4))
     elif kind == "half":
         glu = SwitchGLU(D, INTER, E, bias=True)
         glu.set_dtype(mx.float16)
@@ -85,22 +101,37 @@ def _glu(kind):
     return glu
 
 
-def _inputs(rows):
+def _inputs(rows, kind="affine"):
+    """``rows`` routed rows: one sequence of them, or for mlx-vlm's SwitchGLU,
+    whose own short sequences take a per-position loop, a batch of rows
+    of one token each. With the routing scores for the fused forward."""
     rng = np.random.default_rng(rows)
     x = mx.array(rng.standard_normal((1, rows, D)).astype(np.float32)).astype(
         mx.float16)
     ids = np.stack([rng.permutation(E)[:TOPK] for _ in range(rows)])
-    return x, mx.array(ids[None].astype(np.uint32))
+    inds = mx.array(ids[None].astype(np.uint32))
+    scores = mx.array(rng.uniform(size=(1, rows, TOPK)).astype(np.float32)).astype(
+        mx.float16)
+    if kind.startswith("vlm"):
+        x, inds = x.reshape(rows, 1, D), inds.reshape(rows, 1, TOPK)
+    if kind == "mlp-gelu":
+        x = x.astype(mx.bfloat16)
+    return x, inds, (scores,) if kind == "fused" else ()
 
 
-@pytest.mark.parametrize("kind", ["affine", "kquant", "half", "mlp-relu2", "mlp-gelu"])
-@pytest.mark.parametrize("rows", [1, 3])
+KINDS = ["affine", "kquant", "fused", "vlm-affine", "half", "mlp-relu2", "mlp-gelu",
+         "mlp-gelu-precise"]
+
+
+# Rows of two experts each: under the sort, at its width (64 pairs) and
+# past it, and past the 512 rows from which a K-quant stack's sorted call
+# loops over its expert segments.
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("rows", [1, 3, 32, 64, 300])
 def test_the_cpu_expert_forward_gives_the_bits_of_the_cpu_scope(monkeypatch, kind,
                                                                 rows):
     glu = _glu(kind)
-    x, inds = _inputs(rows)
-    if kind == "mlp-gelu":
-        x = x.astype(mx.bfloat16)
+    x, inds, scores = _inputs(rows, kind)
     want = []
     if kind in ("half", "mlp-gelu"):
         # The half stacks took their own forward in the scope already.
@@ -111,7 +142,7 @@ def test_the_cpu_expert_forward_gives_the_bits_of_the_cpu_scope(monkeypatch, kin
             mx.eval(want)
     else:
         with mx.stream(mx.cpu):
-            want = glu(x, inds)
+            want = glu(x, inds, *scores)
             mx.eval(want)
         _streamed(monkeypatch, glu)
     built = []
@@ -123,7 +154,7 @@ def test_the_cpu_expert_forward_gives_the_bits_of_the_cpu_scope(monkeypatch, kin
         return y
 
     monkeypatch.setattr(es, "_stock_cpu_forward", spy)
-    got = glu(x, inds)
+    got = glu(x, inds, *scores)
     mx.eval(got)
     assert built == [True]
     assert got.dtype == want.dtype and mx.array_equal(got, want)
@@ -170,14 +201,20 @@ def _device_beside(monkeypatch, target, name, run, times=4):
 
 
 @gpu_only
-@pytest.mark.parametrize("kind", ["kquant", "half"])
+@pytest.mark.parametrize("kind, rows", [
+    ("kquant", 1), ("half", 1), ("kquant", 32), ("affine", 32), ("fused", 32),
+    ("mlp-gelu-precise", 1)])
 def test_a_gpu_thread_beside_a_streamed_cpu_expert_forward_keeps_the_gpu(monkeypatch,
-                                                                          kind):
+                                                                          kind, rows):
+    """At 32 rows of two experts, the 64 pairs of a batched decode of 8
+    rows at top 8, the forward sorts the rows by expert."""
     glu = _streamed(monkeypatch, _glu(kind))
-    x, inds = _inputs(1)
-    mx.eval(x, inds)
-    seen = _device_beside(monkeypatch, mx, "expand_dims",
-                          lambda: mx.eval(glu(x, inds)))
+    x, inds, scores = _inputs(rows, kind)
+    mx.eval(x, inds, scores)
+    # Each form of the forward sorts with argsort, and expands x first
+    # where it does not sort.
+    seen = _device_beside(monkeypatch, mx, "argsort" if rows > 1 else "expand_dims",
+                          lambda: mx.eval(glu(x, inds, *scores)))
     assert all(d == mx.gpu for d in seen), seen
 
 

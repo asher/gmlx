@@ -630,19 +630,32 @@ def _relu2_on_cpu(x):
 
 @functools.cache
 def _cpu_kinds():
-    """The module types the CPU forwards below have a form of: (SwiGLU
-    types, KQuantSwitchLinear, affine quantized types, NativeFPSwitchLinear,
-    SwitchLinear types, mlx-lm SwitchGLU, mlx-lm SwitchMLP)."""
+    """The module types and forwards the CPU forwards below have a form of:
+    (SwiGLU types, KQuantSwitchLinear, affine quantized types,
+    NativeFPSwitchLinear, SwitchLinear types, mlx-lm SwitchGLU forward,
+    mlx-vlm SwitchGLU forward, SwitchMLP forwards, the widest mlx-vlm
+    per-position decode)."""
     from mlx_kquant.nn import KQuantSwitchLinear
 
     from gmlx._vendor.mlx_lm.models import switch_layers as lm_sl
     from gmlx._vendor.mlx_vlm.models import switch_layers as vlm_sl
+    from gmlx._vendor.mlx_vlm.models.linear import DECODE_BLOCK_SIZE
     from gmlx.load.modules import NativeFPSwitchLinear
 
     return ((lm_sl.SwiGLU, vlm_sl.SwiGLU), KQuantSwitchLinear,
             (lm_sl.QuantizedSwitchLinear, vlm_sl.QuantizedSwitchLinear),
             NativeFPSwitchLinear, (lm_sl.SwitchLinear, vlm_sl.SwitchLinear),
-            lm_sl.SwitchGLU, lm_sl.SwitchMLP)
+            lm_sl.SwitchGLU.__call__, vlm_sl.SwitchGLU.__call__,
+            (lm_sl.SwitchMLP.__call__, vlm_sl.SwitchMLP.__call__), DECODE_BLOCK_SIZE)
+
+
+def _in_cpu_scope(fn, *args, **kwargs):
+    """``fn(*args, **kwargs)`` under the CPU default device."""
+    # Module code with no CPU-stream form here names no stream on its ops:
+    # the scope moves the default device of the whole process while it
+    # builds them.
+    with mx.stream(mx.cpu):
+        return fn(*args, **kwargs)
 
 
 def _swiglu_call(x, gate):
@@ -651,15 +664,16 @@ def _swiglu_call(x, gate):
 
 def _cpu_activation(act, glu: bool):
     """The CPU-stream form of an expert stack's activation module, called
-    as the module is, or None for one with no such form here."""
+    as the module is. An activation with no such form here runs as itself,
+    under the CPU default device."""
     kind = type(act)
-    if glu:
-        return _swiglu_call if kind in _cpu_kinds()[0] else None
-    if kind is nn.ReLU2:
+    if glu and kind in _cpu_kinds()[0]:
+        return _swiglu_call
+    if not glu and kind is nn.ReLU2:
         return _relu2_on_cpu
-    if kind is nn.GELU and getattr(act, "_approx", None) == "none":
+    if not glu and kind is nn.GELU and getattr(act, "_approx", None) == "none":
         return _gelu_on_cpu
-    return None
+    return partial(_in_cpu_scope, act)
 
 
 def _take_rows(a, ids):
@@ -725,33 +739,102 @@ def _switch_glu_cpu(module, x, indices, act):
     return mx.squeeze(y, -2, stream=_CPU).astype(x.dtype, stream=_CPU)
 
 
-def _switch_proj_cpu(p, x, indices):
-    """An expert projection's unsorted gather on the CPU stream, the op
-    its own forward runs off the GPU, or None for a projection type with
-    no such form here (a wrapped or adapted one)."""
-    _, kq_lin, affine, native, plain, _, _ = _cpu_kinds()
+def _kq_segment_loop(p, x, indices) -> bool:
+    """Whether a sorted KQuantSwitchLinear call takes its loop of one
+    matmul per expert segment under the CPU default device: its segment
+    arm there starts at KQ_SWITCH_GEMM_MIN_ROWS rows when that is set,
+    else at 512, and yields to gather_qmm where the layer prefers that."""
+    rows = indices.size
+    if not (indices.ndim == 1 and x.ndim == 3 and x.shape[0] == rows
+            and x.shape[1] == 1):
+        return False
+    pinned = os.environ.get("KQ_SWITCH_GEMM_MIN_ROWS")
+    if pinned:
+        arm = int(pinned) > 0 and rows >= int(pinned)
+    else:
+        arm = rows >= 512
+    return arm and not p._nax_gather_preferred(rows, x.shape[-1])
+
+
+def _kq_segments_cpu(p, x, indices):
+    """KQuantSwitchLinear's segment loop on the CPU stream: the rows of
+    each expert, in sorted order, through that expert's matmul."""
+    w, s, codec, out_scale = p["weight"], p["scales"], p.kquant_type, p.get("out_scale")
+    xf = mx.reshape(x, (indices.size, x.shape[-1]), stream=_CPU)
+    counts = np.bincount(np.array(indices), minlength=w.shape[0])
+    experts = np.flatnonzero(counts)
+    cuts = np.cumsum(counts[experts])[:-1].tolist()
+    parts = mx.split(xf, cuts, axis=0, stream=_CPU) if cuts else [xf]
+    outs = []
+    for e, part in zip(experts.tolist(), parts):
+        os_e = out_scale
+        if out_scale is not None and out_scale.ndim != 1:
+            os_e = mx.take(out_scale, e, axis=0, stream=_CPU)
+        outs.append(kq.quantized_matmul(part, mx.take(w, e, axis=0, stream=_CPU), s,
+                                        codec, transpose=True, out_scale=os_e,
+                                        stream=_CPU))
+    y = mx.concatenate(outs, stream=_CPU) if len(outs) > 1 else outs[0]
+    return mx.expand_dims(y, 1, stream=_CPU)
+
+
+def _switch_proj_cpu(p, x, indices, sort=False):
+    """An expert projection's gather on the CPU stream, the op its own
+    forward runs off the GPU, sorted or not. A projection type with no
+    such form here (a wrapped or adapted one) runs as itself, under the
+    CPU default device."""
+    _, kq_lin, affine, native, plain, *_ = _cpu_kinds()
     kind = type(p)
-    if kind is kq_lin:
-        y = kq.gather_qmm(x, p["weight"], p["scales"], p.kquant_type,
-                          rhs_indices=indices, transpose=True, sorted_indices=False,
-                          out_scale=p.get("out_scale"), stream=_CPU)
+    # Stamps are instance attributes: a dict read skips Module.__getattr__.
+    if kind is kq_lin and p.__dict__.get("_kq_lora") is None:
+        if sort and _kq_segment_loop(p, x, indices):
+            y = _kq_segments_cpu(p, x, indices)
+        else:
+            y = kq.gather_qmm(x, p["weight"], p["scales"], p.kquant_type,
+                              rhs_indices=indices, transpose=True, sorted_indices=sort,
+                              out_scale=p.get("out_scale"), stream=_CPU)
     elif kind in affine:
         y = mx.gather_qmm(x, p["weight"], p["scales"], p.get("biases"),
                           rhs_indices=indices, transpose=True, group_size=p.group_size,
-                          bits=p.bits, mode=p.mode, sorted_indices=False, stream=_CPU)
+                          bits=p.bits, mode=p.mode, sorted_indices=sort, stream=_CPU)
     elif kind is native:
         y = mx.gather_qmm(x, p["weight"], p["scales"], rhs_indices=indices,
                           transpose=True, group_size=p.group_size, bits=p.bits,
-                          mode=p.mode, sorted_indices=False, stream=_CPU)
+                          mode=p.mode, sorted_indices=sort, stream=_CPU)
     elif kind in plain and p.weight.dtype == mx.float32:
         y = mx.gather_mm(x, mx.swapaxes(p["weight"], -1, -2, stream=_CPU),
-                         rhs_indices=indices, sorted_indices=False, stream=_CPU)
+                         rhs_indices=indices, sorted_indices=sort, stream=_CPU)
     else:
-        return None
+        return _in_cpu_scope(p, x, indices, sorted_indices=sort)
     if "bias" in p:
         y = mx.add(y, mx.expand_dims(_take_rows(p["bias"], indices), -2, stream=_CPU),
                    stream=_CPU)
     return y
+
+
+def _expert_body_cpu(projs, act, x, indices, sort):
+    """mlx-lm's SwitchGLU (up, gate, down) or SwitchMLP (fc1, fc2) body on
+    the CPU stream. With ``sort``, the rows sorted by expert as its
+    _gather_sort sorts them: the sorted result [pairs, 1, N] and the
+    inverse order. Else the result [..., k, 1, N] and None."""
+    h = mx.expand_dims(x, (-2, -3), stream=_CPU)
+    idx, inv = indices, None
+    if sort:
+        k = indices.shape[-1]
+        # The array methods: mx.flatten costs some 10 us more a call.
+        flat = indices.flatten(stream=_CPU)
+        order = mx.argsort(flat, stream=_CPU)
+        inv = mx.argsort(order, stream=_CPU)
+        h = mx.take(h.flatten(0, -3, stream=_CPU),
+                    mx.floor_divide(order, k, stream=_CPU), axis=0, stream=_CPU)
+        idx = mx.take(flat, order, axis=0, stream=_CPU)
+    if len(projs) == 2:
+        y = _switch_proj_cpu(projs[0], h, idx, sort)
+        y = _switch_proj_cpu(projs[1], act(y), idx, sort)
+    else:
+        up = _switch_proj_cpu(projs[0], h, idx, sort)
+        gate = _switch_proj_cpu(projs[1], h, idx, sort)
+        y = _switch_proj_cpu(projs[2], act(up, gate), idx, sort)
+    return y, inv
 
 
 def _stock_cpu_forward(module, base, x, indices, args, kwargs, mlp_types,
@@ -759,51 +842,60 @@ def _stock_cpu_forward(module, base, x, indices, args, kwargs, mlp_types,
     """The forward that ``base.__call__`` runs off the GPU, built on the
     CPU stream op by op, or None where this has no form of it: then the
     caller runs it under the CPU default device. Covered: the BF16/F16
-    stacks of ``_switch_mlp_cpu`` and ``_switch_glu_cpu``, and below the
-    sorting width, mlx-lm's SwitchGLU and SwitchMLP bodies and the fused
-    kquant SwitchGLU, whose forward off the GPU is that body and its score
-    mix, over the projections ``_switch_proj_cpu`` covers."""
-    *_, stock_glu, stock_mlp = _cpu_kinds()
+    stacks of ``_switch_mlp_cpu`` and ``_switch_glu_cpu``, mlx-lm's
+    SwitchGLU and SwitchMLP bodies, mlx-vlm's off its per-position decode,
+    and the fused kquant SwitchGLU, whose forward off the GPU is that body
+    with its score mix, sorted or not."""
+    *_, lm_glu, vlm_glu, stock_mlps, vlm_block = _cpu_kinds()
+    if isinstance(module, mlp_types):
+        if module.fc1.weight.dtype in (mx.bfloat16, mx.float16):
+            return _switch_mlp_cpu(module, x, indices,
+                                   _cpu_activation(module.activation, glu=False))
+    elif stock_body and _half_glu_stacks(module):
+        return _switch_glu_cpu(module, x, indices,
+                               _cpu_activation(module.activation, glu=True))
     call = base.__call__
     # A wrapped forward (a capture tool's) runs as itself.
     if (kwargs or module.training or hasattr(call, "_gmlx_orig")
             or hasattr(call, "__wrapped__")):
         return None
+    sort = indices.size >= 64
+    fused = False
     if isinstance(module, mlp_types):
-        act = _cpu_activation(module.activation, glu=False)
-        if act is None:
-            return None
-        if module.fc1.weight.dtype in (mx.bfloat16, mx.float16):
-            return _switch_mlp_cpu(module, x, indices, act)
-        if args or call is not stock_mlp.__call__ or indices.size >= 64:
+        if args or call not in stock_mlps:
             return None
         projs = (module.fc1, module.fc2)
     else:
-        act = _cpu_activation(module.activation, glu=True)
-        if act is None:
-            return None
-        if stock_body and _half_glu_stacks(module):
-            return _switch_glu_cpu(module, x, indices, act)
         fused = getattr(call, "_kq_stock_on_cpu", False)
-        if not (call is stock_glu.__call__ or fused) or indices.size >= 64:
+        if fused:
+            if len(args) > 1 or module.__dict__.get("_kq_wide_store") is not None:
+                return None
+            stamps = module.__dict__
+            if (stamps.get("_kq_gate_up") is not None
+                    or stamps.get("_kq_gate_up_pending", False)):
+                return None
+            # The arena's multi-token calls run unsorted at every width.
+            sort = sort and not stamps.get("_kq_arena_rows", False)
+        elif args or call not in (lm_glu, vlm_glu):
             return None
-        if args and not (fused and len(args) == 1):
-            return None
-        if fused and module.__dict__.get("_kq_wide_store") is not None:
-            return None
+        elif call is vlm_glu and x.ndim == 3 and 1 < x.shape[1] <= vlm_block:
+            return None             # mlx-vlm's per-position decode
         projs = (module.up_proj, module.gate_proj, module.down_proj)
-    h = mx.expand_dims(x, (-2, -3), stream=_CPU)
-    if len(projs) == 2:
-        h = _switch_proj_cpu(projs[0], h, indices)
-        h = None if h is None else _switch_proj_cpu(projs[1], act(h), indices)
-    else:
-        up = _switch_proj_cpu(projs[0], h, indices)
-        gate = None if up is None else _switch_proj_cpu(projs[1], h, indices)
-        h = None if gate is None else _switch_proj_cpu(projs[2], act(up, gate), indices)
-    if h is None:
-        return None
-    y = mx.squeeze(h, -2, stream=_CPU)
+    act = _cpu_activation(module.activation, glu=len(projs) == 3)
+    y, inv = _expert_body_cpu(projs, act, x, indices, sort)
     scores = args[0] if args else None
+    if inv is not None:
+        if fused and scores is not None and module._kq_mix_prefill_ok(indices, scores):
+            # The fused forward's sorted mix: the unsort and the score sum
+            # as one kernel.
+            k, rows = indices.shape[-1], y.shape[0]
+            y = kq.gather_mix(mx.reshape(y, (rows, -1), stream=_CPU), inv,
+                              mx.reshape(scores, (rows // k, k), stream=_CPU),
+                              stream=_CPU)
+            return mx.reshape(y, (*indices.shape[:-1], -1), stream=_CPU)
+        y = mx.unflatten(mx.take(y, inv, axis=0, stream=_CPU), 0, indices.shape,
+                         stream=_CPU)
+    y = mx.squeeze(y, -2, stream=_CPU)
     if scores is not None and y.ndim == scores.ndim + 1:
         if getattr(module, "_kq_shexp_mod", None) is not None:
             return y
@@ -1707,18 +1799,9 @@ def install_expert_streaming(
                                                kwargs, mlp_types, _stock_body)
                         if y is not None:
                             return y
-                        # The rest (a sorting width, a wrapped or adapted
-                        # projection, another activation) under the CPU
-                        # default device, for the whole process while held.
+                        # A wrapped or adapted forward names no stream:
+                        # the CPU default device, for the whole process.
                         with mx.stream(mx.cpu):
-                            if (isinstance(self, mlp_types)
-                                    and self.fc1.weight.dtype
-                                    in (mx.bfloat16, mx.float16)):
-                                return _switch_mlp_cpu(
-                                    self, x, indices, self.activation)
-                            if _stock_body and _half_glu_stacks(self):
-                                return _switch_glu_cpu(
-                                    self, x, indices, self.activation)
                             return super().__call__(
                                 x, indices, *args, **kwargs)
 
