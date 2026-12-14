@@ -77,28 +77,62 @@ def _fused(codec="q8_0", act="silu", activation=None):
 
 def _act(kind):
     """The activation of each streamed MoE family, at its shipped
-    parameters."""
-    if kind.startswith("limited"):
-        from gmlx.models.deepseek_v4.model import LimitedSwiGLU
+    parameters; a ``-vlm`` kind takes the mlx-vlm copy's class."""
+    import importlib
 
+    vlm = kind.endswith("-vlm")
+    if kind.startswith("limited"):
+        mod = ("gmlx._vendor.mlx_vlm.models.deepseek_v4.language" if vlm
+               else "gmlx.models.deepseek_v4.model")
         # 10 in deepseek-v4 and glm5-next GGUFs, 0 where a hy-v4 config
         # sets none.
-        return LimitedSwiGLU(0.0 if kind == "limited-0" else 10.0)
+        return importlib.import_module(mod).LimitedSwiGLU(
+            0.0 if kind == "limited-0" else 10.0)
     if kind == "swiglu-oai":
         from gmlx.models.minimax_m3 import SwiGLUOAI
 
         return SwiGLUOAI(1.702, 7.0)
-    if kind == "geglu":
-        from gmlx.models.gemma4.language import GeGLU
-
-        return GeGLU()
-    if kind == "situ":
+    if kind.startswith("geglu"):
+        mod = ("gmlx._vendor.mlx_vlm.models.gemma4_text.language" if vlm
+               else "gmlx.models.gemma4.language")
+        return importlib.import_module(mod).GeGLU()
+    if kind.startswith("situ"):
         from gmlx.models.kimi_k3 import SituActivation
 
-        return SituActivation(4.0, 25.0)
-    from gmlx._vendor.mlx_lm.models.gpt_oss import SwiGLU
+        # A linear beta of 0 leaves the up branch as it is.
+        return SituActivation(4.0, 0.0 if kind == "situ-0" else 25.0)
+    mod = ("gmlx._vendor.mlx_vlm.models.gpt_oss.language" if vlm
+           else "gmlx._vendor.mlx_lm.models.gpt_oss")
+    return importlib.import_module(mod).SwiGLU()
 
-    return SwiGLU()
+
+def _routed(glu):
+    """``glu``, an mlx-vlm SwitchGLU, as the load leaves it: block routing
+    swaps the class of one off mlx-vlm's quantized stacks."""
+    import gmlx.load.modules as modules
+
+    holder = nn.Module()
+    holder.glu = glu
+    assert modules.install_switch_glu_block_routing(holder) == 1
+    assert type(glu).__name__ == "_BlockRoutedSwitchGLU"
+    return glu
+
+
+def _pi8_stacks(glu):
+    """``glu`` on planar int8 stacks, per-channel float32 scales."""
+    from gmlx.load.planar_int8 import KQuantInt8SwitchLinear
+
+    for i, (name, (o, k)) in enumerate((
+            ("gate_proj", (INTER, D)), ("up_proj", (INTER, D)),
+            ("down_proj", (D, INTER)))):
+        w = mx.random.normal((E, o, k), key=mx.random.key(51 + i)) * 0.05
+        sc = mx.max(mx.abs(w), axis=-1) / 127
+        p = KQuantInt8SwitchLinear(E, o, k, False, qscale_shape=(E, o),
+                                   qscale_dtype=mx.float32)
+        p.weight = mx.clip(mx.round(w / sc[..., None]), -127, 127).astype(mx.int8)
+        p.qscale = sc
+        setattr(glu, name, p)
+    return glu
 
 
 def _lora(glu, slots=1):
@@ -128,6 +162,25 @@ def _glu(kind):
         glu = SwitchMLP(D, INTER, E, activation=nn.GELU(approx=kind[9:]))
         for p in ("fc1", "fc2"):
             setattr(glu, p, getattr(glu, p).to_quantized(group_size=64, bits=4))
+    elif kind == "routed-kquant":
+        from gmlx._vendor.mlx_vlm.models.switch_layers import SwitchGLU as cls
+
+        glu = _routed(_kq_stacks(cls(D, INTER, E)))
+    elif kind == "routed-half":
+        from gmlx._vendor.mlx_vlm.models.switch_layers import SwitchGLU as cls
+
+        glu = cls(D, INTER, E, bias=True)
+        glu.set_dtype(mx.float16)
+        glu = _routed(glu)
+    elif kind.startswith("planar"):
+        glu = _pi8_stacks(SwitchGLU(D, INTER, E))
+        if kind == "planar":
+            # The load's planar int8 SwitchGLU fusion.
+            from gmlx.load.planar_int8 import install_planar_int8_moe_fusion
+
+            holder = nn.Module()
+            holder.glu = glu
+            assert install_planar_int8_moe_fusion(holder) == 1
     elif kind.startswith("lora"):
         glu = _lora(_fused() if kind != "lora-kquant" else _kq_stacks(
             SwitchGLU(D, INTER, E)), 2 if kind == "lora-two" else 1)
@@ -162,7 +215,7 @@ def _glu(kind):
     elif kind == "fused":
         glu = _fused()
     elif kind == "mlp-gelu-precise":
-        # SwitchMLP's own activation, which has no CPU-stream form here.
+        # SwitchMLP's own activation, nn.GELU(approx="precise").
         glu = SwitchMLP(D, INTER, E)
         for p in ("fc1", "fc2"):
             setattr(glu, p, getattr(glu, p).to_quantized(group_size=64, bits=4))
@@ -211,16 +264,19 @@ def _inputs(rows, kind="affine"):
 
 # The activations of the streamed MoE families: deepseek-v4, glm5-next and
 # hy-v4 (LimitedSwiGLU), minimax-m3, gemma4, kimi-k3 and gpt-oss.
-ACT_KINDS = ["limited", "limited-0", "swiglu-oai", "geglu", "situ", "gpt-oss",
-             "nativefp-packed"]
+ACT_KINDS = ["limited", "limited-0", "swiglu-oai", "geglu", "situ", "situ-0",
+             "gpt-oss", "limited-vlm", "geglu-vlm", "gpt-oss-vlm", "nativefp-packed"]
 _KQ_ACT_KINDS = ACT_KINDS[:-1]
 # gmlx's expert LoRA SwitchGLU: on the fused stacks with the scale 1 of no
 # published rows, a published scale, two adapters, every slot off, and on
 # plain K-quant stacks.
 LORA_KINDS = ["lora", "lora-rows", "lora-two", "lora-off", "lora-kquant"]
+# The wrappers the load puts on a SwitchGLU: block routing on mlx-vlm's
+# off its quantized stacks, and the planar int8 fusion (and its stacks).
+LOAD_KINDS = ["routed-kquant", "routed-half", "planar", "planar-leaf"]
 KINDS = ["affine", "kquant", "fused", "vlm-affine", "half", "half-vlm", "mlp-relu2",
          "mlp-gelu", "mlp-gelu-precise", "mlp-gelu-tanh", "mlp-gelu-fast",
-         *ACT_KINDS, *LORA_KINDS]
+         *ACT_KINDS, *LORA_KINDS, *LOAD_KINDS]
 
 
 @contextlib.contextmanager
@@ -250,7 +306,7 @@ def test_the_cpu_expert_forward_gives_the_bits_of_the_cpu_scope(monkeypatch, kin
     glu = _glu(kind)
     x, inds, scores = _inputs(rows, kind)
     want = []
-    if kind in ("half", "half-vlm", "mlp-gelu"):
+    if kind in ("half", "half-vlm", "routed-half", "mlp-gelu"):
         # The half stacks took their own forward in the scope already, but
         # mlx-vlm's, which failed there: MLX's CPU gather_mm is float32-only.
         _streamed(monkeypatch, glu)
@@ -284,17 +340,17 @@ def test_the_cpu_expert_forward_gives_the_bits_of_the_cpu_scope(monkeypatch, kin
     assert got.dtype == want.dtype and mx.array_equal(got, want)
 
 
-@pytest.mark.parametrize("vlm", [False, True])
+@pytest.mark.parametrize("base", ["lm", "vlm", "vlm-routed"])
 @pytest.mark.parametrize("on", [True, False])
 @pytest.mark.parametrize("rows", [1, 4, 32, 300])
 def test_a_streamed_expert_lora_on_half_stacks_runs_at_float32(monkeypatch, rows, on,
-                                                               vlm):
+                                                               base):
     """MLX's CPU gather_mm is float32-only: on BF16 stacks the forward
     upcasts the routed slices, as the stock SwitchGLU at float32 does."""
     from mlx.utils import tree_map
 
     cls = SwitchGLU
-    if vlm:
+    if base != "lm":
         from gmlx._vendor.mlx_vlm.models.switch_layers import SwitchGLU as cls
     mx.random.seed(5)
     ref = cls(D, INTER, E, bias=True)
@@ -303,6 +359,8 @@ def test_a_streamed_expert_lora_on_half_stacks_runs_at_float32(monkeypatch, rows
     ref.update(tree_map(lambda a: a.astype(mx.float32), glu.parameters()))
     mx.eval(ref.parameters(), glu.parameters())
     ref.eval()
+    if base == "vlm-routed":
+        glu = _routed(glu)
     glu = _lora(glu.eval())
     for name in ("_kq_lora", "_kq_lora_extra"):
         object.__setattr__(ref.down_proj, name, glu.down_proj.__dict__[name])
@@ -330,17 +388,22 @@ def test_each_activation_form_names_a_class_of_its_module():
 @gpu_only
 @pytest.mark.parametrize("kind, rows", [
     ("kquant", 1), ("half", 1), ("kquant", 32), ("affine", 32), ("fused", 32),
-    ("mlp-gelu-precise", 1)])
+    ("mlp-gelu-precise", 1), ("routed-kquant", 1), ("routed-kquant", 32),
+    ("routed-half", 1), ("planar", 1), ("planar", 32), ("planar-leaf", 1)])
 def test_a_gpu_thread_beside_a_streamed_cpu_expert_forward_keeps_the_gpu(monkeypatch,
                                                                           kind, rows):
     """At 32 rows of two experts, the 64 pairs of a batched decode of 8
     rows at top 8, the forward sorts the rows by expert."""
+    import mlx_kquant as kq
+
     glu = _streamed(monkeypatch, _glu(kind))
     x, inds, scores = _inputs(rows, kind)
     mx.eval(x, inds, scores)
     # Each form of the forward sorts with argsort, and expands x first
-    # where it does not sort.
-    seen = _device_beside(monkeypatch, mx, "argsort" if rows > 1 else "expand_dims",
+    # where it does not sort. A planar int8 stack dequantizes its rows.
+    target, name = ((kq, "planar_int8_dequantize") if kind.startswith("planar")
+                    else (mx, "argsort" if rows > 1 else "expand_dims"))
+    seen = _device_beside(monkeypatch, target, name,
                           lambda: mx.eval(glu(x, inds, *scores)))
     assert all(d == mx.gpu for d in seen), seen
 

@@ -215,7 +215,9 @@ def flat_row_factor(slot: int, tokens: int, k: int, dtype, order=None,
                else mx.floor_divide(order, k, stream=stream))
         return mx.take(s_tok, tok, axis=0, stream=stream).astype(
             dtype, stream=stream).reshape(-1, 1, 1, stream=stream)
-    key = ("flat", int(slot), int(tokens), int(k), dtype)
+    # Keyed by stream too: a CPU forward that took the copy a GPU one built
+    # would wait on the GPU queue for it.
+    key = ("flat", int(slot), int(tokens), int(k), dtype, stream)
     derived = _local.derived
     arr = derived.get(key)
     if arr is None:

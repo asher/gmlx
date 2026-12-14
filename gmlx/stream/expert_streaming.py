@@ -740,7 +740,8 @@ _GLU_FORMS = {
 def _cpu_kinds():
     """The module types and forwards the CPU forwards below have a form of:
     (SwiGLU types, KQuantSwitchLinear, affine quantized types,
-    NativeFPSwitchLinear, SwitchLinear types, mlx-lm SwitchGLU forward,
+    (NativeFPSwitchLinear, the planar int8 KQuantInt8SwitchLinear),
+    SwitchLinear types, mlx-lm SwitchGLU forward,
     mlx-vlm SwitchGLU forward, SwitchMLP forwards, the widest mlx-vlm
     per-position decode)."""
     from mlx_kquant.nn import KQuantSwitchLinear
@@ -749,10 +750,12 @@ def _cpu_kinds():
     from gmlx._vendor.mlx_vlm.models import switch_layers as vlm_sl
     from gmlx._vendor.mlx_vlm.models.linear import DECODE_BLOCK_SIZE
     from gmlx.load.modules import NativeFPSwitchLinear
+    from gmlx.load.planar_int8 import KQuantInt8SwitchLinear
 
     return ((lm_sl.SwiGLU, vlm_sl.SwiGLU), KQuantSwitchLinear,
             (lm_sl.QuantizedSwitchLinear, vlm_sl.QuantizedSwitchLinear),
-            NativeFPSwitchLinear, (lm_sl.SwitchLinear, vlm_sl.SwitchLinear),
+            (NativeFPSwitchLinear, KQuantInt8SwitchLinear),
+            (lm_sl.SwitchLinear, vlm_sl.SwitchLinear),
             lm_sl.SwitchGLU.__call__, vlm_sl.SwitchGLU.__call__,
             (lm_sl.SwitchMLP.__call__, vlm_sl.SwitchMLP.__call__), DECODE_BLOCK_SIZE)
 
@@ -922,10 +925,14 @@ def _switch_proj_cpu(p, x, indices, sort=False):
         y = mx.gather_qmm(x, p["weight"], p["scales"], p.get("biases"),
                           rhs_indices=indices, transpose=True, group_size=p.group_size,
                           bits=p.bits, mode=p.mode, sorted_indices=sort, stream=_CPU)
-    elif kind is native:
+    elif kind is native[0]:
         y = mx.gather_qmm(x, p["weight"], p["scales"], rhs_indices=indices,
                           transpose=True, group_size=p.group_size, bits=p.bits,
                           mode=p.mode, sorted_indices=sort, stream=_CPU)
+    elif kind is native[1]:
+        y = _planar_int8_cpu(p, x, indices)
+        if y is None:
+            return _in_cpu_scope(p, x, indices, sorted_indices=sort)
     elif kind in plain and p.weight.dtype == mx.float32:
         y = mx.gather_mm(x, mx.swapaxes(p["weight"], -1, -2, stream=_CPU),
                          rhs_indices=indices, sorted_indices=sort, stream=_CPU)
@@ -935,6 +942,29 @@ def _switch_proj_cpu(p, x, indices, sort=False):
         y = mx.add(y, mx.expand_dims(_take_rows(p["bias"], indices), -2, stream=_CPU),
                    stream=_CPU)
     return y
+
+
+def _planar_int8_cpu(p, x, indices):
+    """KQuantInt8SwitchLinear's gather off the GPU: the routed experts'
+    rows dequantized and one matmul a row, on the CPU stream. None for a
+    call with no rows."""
+    w, qs = p["weight"], p["qscale"]
+    _, n, k = w.shape
+    lead = indices.shape
+    flat = indices.reshape(-1, stream=_CPU)
+    rows = int(flat.shape[0])
+    if rows == 0:
+        return None
+    if x.ndim >= 2 and x.shape[-2] == 1:
+        xb = mx.broadcast_to(x, (*lead, 1, k), stream=_CPU).reshape(rows, k,
+                                                                    stream=_CPU)
+    else:
+        xb = x.reshape(rows, k, stream=_CPU)
+    ws = kq.planar_int8_dequantize(_take_rows(w, flat), _take_rows(qs, flat),
+                                   dtype=xb.dtype, stream=_CPU)
+    y = mx.matmul(mx.expand_dims(xb, 1, stream=_CPU),
+                  mx.swapaxes(ws, -1, -2, stream=_CPU), stream=_CPU)
+    return mx.squeeze(y, -2, stream=_CPU).reshape(*lead, 1, n, stream=_CPU)
 
 
 def _sort_cpu(h, indices):
@@ -1034,19 +1064,23 @@ def _stock_cpu_forward(module, base, x, indices, args, kwargs, mlp_types,
     stacks of ``_switch_mlp_cpu`` and ``_switch_glu_cpu``, mlx-lm's
     SwitchGLU and SwitchMLP bodies, mlx-vlm's off its per-position decode,
     the fused kquant SwitchGLU, whose forward off the GPU is that body
-    with its score mix, sorted or not, the fused native-FP one, whose
-    forward there is that body, and gmlx's expert LoRA SwitchGLU."""
+    with its score mix, sorted or not, the forwards that are that body
+    there (``_kq_glu_body_on_cpu``: the fused native-FP and planar int8
+    SwitchGLUs, the load's block-routed mlx-vlm one), and gmlx's expert
+    LoRA SwitchGLU."""
     *_, lm_glu, vlm_glu, stock_mlps, vlm_block = _cpu_kinds()
+    call = base.__call__
     if isinstance(module, mlp_types):
         if module.fc1.weight.dtype in (mx.bfloat16, mx.float16):
             return _switch_mlp_cpu(module, x, indices,
                                    _cpu_activation(module.activation, glu=False))
-    elif (stock_body or base.__call__ is vlm_glu) and _half_glu_stacks(module):
+    elif (stock_body or not (args or kwargs) and (
+            call is vlm_glu or getattr(call, "_kq_glu_body_on_cpu", False))) \
+            and _half_glu_stacks(module):
         # MLX's CPU gather_mm is float32-only, which the stock bodies of
         # BF16/F16 stacks would run into.
         return _switch_glu_cpu(module, x, indices,
                                _cpu_activation(module.activation, glu=True))
-    call = base.__call__
     # A wrapped forward (a capture tool's) runs as itself.
     if (kwargs or module.training or hasattr(call, "_gmlx_orig")
             or hasattr(call, "__wrapped__")):

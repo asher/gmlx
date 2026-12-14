@@ -2932,6 +2932,11 @@ def install_switch_glu_block_routing(model) -> int:
                 return self._combine(_glu_block_call(self, x, indices),
                                      weights, shared, residual)
 
+            # With no weights, shared or residual this forward is mlx-lm's
+            # SwitchGLU body: expert streaming builds that on the CPU
+            # stream op by op.
+            __call__._kq_glu_body_on_cpu = True
+
         routed = _BLOCK_ROUTED_CLASSES[base] = _BlockRoutedSwitchGLU
     n = 0
     for _, m in model.named_modules():
