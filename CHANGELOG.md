@@ -34,6 +34,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   them in `gmlx serve`, where they failed with a kernel error.
 - Audio whose first track is of a codec ffmpeg lacks decodes from the next
   track that plays, where the request failed.
+- Models served beside a `stream: experts` model keep their work on the GPU
+  while its experts run on the CPU, where steps ran slower or failed with a
+  kernel error.
 - Mamba-2 layers with a state size off a multiple of 32 decode right on the
   GPU, where the decode step dropped part of the state.
 - DeepSeek-V4.1 answers prompts that run 3 to 128 tokens past a multiple

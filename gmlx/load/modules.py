@@ -1363,6 +1363,11 @@ def _make_fused_kquant(base_cls, caps):
                 y = (y * scores[..., None].astype(y.dtype)).sum(-2)
             return y
 
+        # Off the GPU, at widths under the sort and with no absent ids,
+        # this forward is mlx-lm's SwitchGLU body and the score mix after
+        # it: expert streaming builds that on the CPU stream op by op.
+        __call__._kq_stock_on_cpu = True
+
         def _kq_prefill_gate_up(self, x, indices, scores=None):
             """Sorted-prefill widths: one gather over the concatenated
             gate+up wire bytes (built here on the first eligible call,

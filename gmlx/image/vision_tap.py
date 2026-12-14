@@ -74,6 +74,23 @@ class EvaluatedBlock(nn.Module):
         return out
 
 
+@mx.compile
+def _fused_sdpa_on_cpu(q, k, v, scale):
+    """``ensure_fused_sdpa`` with the CPU stream named on each op, compiled
+    as it is: the bits it gives under the CPU default device. A ``with
+    mx.stream(mx.cpu)`` scope would set the default device of the whole
+    process, and a GPU engine on another thread would build its ops on the
+    CPU while it is held."""
+    cpu = mx.cpu
+    d = q.shape[-1]
+    target = next((t for t in (64, 80, 128) if d <= t), d)
+    if target != d:
+        pad = [(0, 0)] * (q.ndim - 1) + [(0, target - d)]
+        q, k, v = (mx.pad(t, pad, stream=cpu) for t in (q, k, v))
+    out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, stream=cpu)
+    return mx.split(out, [d], axis=-1, stream=cpu)[0]
+
+
 _SDPA_EXACT: dict = {}              # by device, TF32 setting, head size
 _SCOPE = threading.RLock()
 
@@ -92,8 +109,7 @@ def sdpa_exact(head_dim: int) -> bool:
                                     key=mx.random.key(i)) for i in range(3))
         scale = head_dim ** -0.5
         got = ensure_fused_sdpa(q, k, v, scale)
-        with mx.stream(mx.cpu):
-            want = ensure_fused_sdpa(q, k, v, scale)
+        want = _fused_sdpa_on_cpu(q, k, v, scale)
         gap = mx.linalg.norm(got - want) / mx.linalg.norm(want)
         hit = _SDPA_EXACT[key] = float(gap) < 1e-5
     return hit
