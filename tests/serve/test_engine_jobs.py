@@ -398,7 +398,7 @@ def test_a_step_leaves_rng_rope_state_and_buffer_caps_as_they_were(monkeypatch):
     # The job prefills on the fine caps and hands back the chat's decode caps.
     assert fake.writes == [cb_phase.RAM_DECODE, cb_phase.FINE,
                            cb_phase.RAM_DECODE]
-    assert cb_phase.snapshot() == ("decode", cb_phase.RAM_DECODE)
+    assert cb_phase.snapshot() == ("decode", cb_phase.RAM_DECODE, True)
     assert mx.array_equal(mx.random.state[0], before).item()
 
 

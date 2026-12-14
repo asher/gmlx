@@ -1287,7 +1287,7 @@ def test_clear_thread_drops_the_caps_and_the_record(fake_kq):
     cb_phase.flip("decode", model)
     cb_phase.clear_thread()
     assert fake_kq.get_cb_caps() == (50, 50)
-    assert cb_phase.snapshot() == (None, None)
+    assert cb_phase.snapshot() == (None, None, False)
     cb_phase.flip("decode", model)
     assert fake_kq.writes == [cb_phase.RAM_DECODE] * 2
     assert fake_kq.get_cb_caps() == cb_phase.RAM_DECODE
@@ -1323,7 +1323,7 @@ def test_a_block_puts_back_the_threads_caps_or_none(fake_kq):
         done.set()
         job.join(10)
     assert fake_kq._own[me] == cb_phase.FINE
-    assert cb_phase.snapshot() == ("prefill", cb_phase.FINE)
+    assert cb_phase.snapshot() == ("prefill", cb_phase.FINE, False)
 
 
 def test_a_block_in_a_hold_keeps_the_fine_caps(fake_kq):
@@ -1459,7 +1459,7 @@ def test_a_load_on_a_thread_that_flipped_runs_on_the_global_caps(
             rb._ChatBuild._build_chat(SimpleNamespace(), "k", "m.gguf", None,
                                       "chat", 0)
     seen.append(fake_kq.get_cb_caps())
-    assert seen[0] == cb_phase.COARSE and cb_phase.snapshot() == (None, None)
+    assert seen[0] == cb_phase.COARSE and cb_phase.snapshot() == (None, None, False)
 
 
 def test_an_engine_thread_drops_its_caps_on_exit(monkeypatch, fake_kq):

@@ -268,17 +268,23 @@ def idle() -> None:
 
 
 def snapshot() -> tuple:
-    """This thread's phase and caps, for :func:`restore`."""
-    return _tl.phase, _tl.caps
+    """This thread's phase and caps, and whether it is in its decode
+    phase, for :func:`restore`. An engine that went idle keeps the decode
+    phase and caps of its last step but is in no decode phase."""
+    me = threading.current_thread()
+    with _DECODE_LOCK:
+        _drain()
+        decoding = me in _state["decoders"]
+    return _tl.phase, _tl.caps, decoding
 
 
 def restore(saved: tuple) -> None:
     """Put back on this thread the phase and caps a :func:`snapshot`
     recorded, or no caps of its own when it recorded none, and the thread
-    in or out of its decode phase as the phase says. A hold keeps FINE."""
-    ph, caps = saved
+    in or out of its decode phase as it was then. A hold keeps FINE."""
+    ph, caps, decoding = saved
     if caps is not None:
-        _in_decode(ph == "decode" and not _tl.holds)
+        _in_decode(decoding and not _tl.holds)
         _set(caps, ph)
     elif not _tl.holds:
         clear_thread()
