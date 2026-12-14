@@ -826,12 +826,6 @@ def _half_leaf(p) -> bool:
             and p.weight.dtype in (mx.bfloat16, mx.float16))
 
 
-def _half_glu_stacks(module) -> bool:
-    """Whether a SwitchGLU's three stacks are unquantized BF16/F16."""
-    return all(_half_leaf(p)
-               for p in (module.gate_proj, module.up_proj, module.down_proj))
-
-
 # The keys of an expert container's stacks: SwitchGLU's, then SwitchMLP's.
 _STACK_KEYS = ("gate_proj", "up_proj", "down_proj", "fc1", "fc2")
 
