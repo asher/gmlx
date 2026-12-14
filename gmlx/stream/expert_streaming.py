@@ -746,18 +746,12 @@ def _cpu_kinds():
     per-position decode)."""
     from mlx_kquant.nn import KQuantSwitchLinear
 
-    from gmlx._vendor.mlx_lm.models import switch_layers as lm_sl
-    from gmlx._vendor.mlx_vlm.models import switch_layers as vlm_sl
-    from gmlx._vendor.mlx_vlm.models.linear import DECODE_BLOCK_SIZE
-    from gmlx.load.modules import NativeFPSwitchLinear
+    from gmlx.load.modules import NativeFPSwitchLinear, switch_cpu_kinds
     from gmlx.load.planar_int8 import KQuantInt8SwitchLinear
 
-    return ((lm_sl.SwiGLU, vlm_sl.SwiGLU), KQuantSwitchLinear,
-            (lm_sl.QuantizedSwitchLinear, vlm_sl.QuantizedSwitchLinear),
-            (NativeFPSwitchLinear, KQuantInt8SwitchLinear),
-            (lm_sl.SwitchLinear, vlm_sl.SwitchLinear),
-            lm_sl.SwitchGLU.__call__, vlm_sl.SwitchGLU.__call__,
-            (lm_sl.SwitchMLP.__call__, vlm_sl.SwitchMLP.__call__), DECODE_BLOCK_SIZE)
+    swiglu, affine, *rest = switch_cpu_kinds()
+    return (swiglu, KQuantSwitchLinear, affine,
+            (NativeFPSwitchLinear, KQuantInt8SwitchLinear), *rest)
 
 
 def _in_cpu_scope(fn, *args, **kwargs):

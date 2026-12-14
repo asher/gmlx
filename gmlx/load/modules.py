@@ -111,6 +111,23 @@ def switch_mlp_types() -> tuple[type, ...]:
     return _SWITCH_MLP_TYPES
 
 
+def switch_cpu_kinds() -> tuple:
+    """The vendored expert-layer types and forwards that expert streaming's
+    CPU-stream forwards have a form of: (SwiGLU types, the affine
+    QuantizedSwitchLinear types, SwitchLinear types, mlx-lm SwitchGLU
+    forward, mlx-vlm SwitchGLU forward, SwitchMLP forwards, the widest
+    mlx-vlm per-position decode)."""
+    from gmlx._vendor.mlx_lm.models import switch_layers as lm_sl
+    from gmlx._vendor.mlx_vlm.models import switch_layers as vlm_sl
+    from gmlx._vendor.mlx_vlm.models.linear import DECODE_BLOCK_SIZE
+
+    return ((lm_sl.SwiGLU, vlm_sl.SwiGLU),
+            (lm_sl.QuantizedSwitchLinear, vlm_sl.QuantizedSwitchLinear),
+            (lm_sl.SwitchLinear, vlm_sl.SwitchLinear),
+            lm_sl.SwitchGLU.__call__, vlm_sl.SwitchGLU.__call__,
+            (lm_sl.SwitchMLP.__call__, vlm_sl.SwitchMLP.__call__), DECODE_BLOCK_SIZE)
+
+
 def stock_glu_calls() -> tuple:
     """The SwitchGLU forwards that ``glu_unsorted_call`` reproduces."""
     from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
