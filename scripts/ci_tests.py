@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Run the CI test step, keep the flake record, and report suite growth.
 
-  python scripts/ci_tests.py run --select full|docs [--skip-numerics] [--nightly]
+  python scripts/ci_tests.py run --select full|docs [--skip-numerics | --only-numerics] [--nightly]
+  python scripts/ci_tests.py merge --in-dir shards [--junit junit.xml] [--flaky-out flaky.json]
   python scripts/ci_tests.py issues --flaky flaky.json --junit junit.xml [--count] [--daily]
   python scripts/ci_tests.py growth --junit junit.xml [--baseline main.xml]
+  python scripts/ci_tests.py verdict
 
 `run` runs pytest once with a junit report. When only tests failed, it
 reruns them alone, serially. A test that passes on the rerun is flaky: the
 step passes with a warning, and its id goes to flaky.json for `issues`.
+
+`merge` combines the per-shard junit.xml and flaky.json files under
+`--in-dir` into one report for `issues`, `growth` and the main baseline.
 
 `issues` opens or reopens one GitHub issue labelled `flaky` per flaky test.
 With `--count` it also counts, for each open issue, the runs where the test
@@ -17,6 +22,10 @@ run deselects nothing.
 
 `growth` writes the test count, total test time and the slowest tests to
 the job summary, with the change against the main baseline.
+
+`verdict` reads the results of the jobs a job needs, as JSON in $NEEDS
+(`toJSON(needs)`), and fails when any of them failed or was cancelled, so
+one required check covers every leg.
 
 Stdlib only; `issues` needs the gh CLI.
 """
@@ -47,13 +56,23 @@ _ID = re.compile(r"<!-- flaky-id: (.+?) -->")
 _STATE = re.compile(r"<!-- flaky-state: (\{.*?\}) -->")
 
 
-def selection(select: str, *, skip_numerics: bool, nightly: bool) -> list[str]:
+def selection(
+    select: str,
+    *,
+    skip_numerics: bool = False,
+    only_numerics: bool = False,
+    nightly: bool = False,
+) -> list[str]:
     """The pytest arguments that pick the tests, without output options."""
+    if skip_numerics and only_numerics:
+        raise ValueError("cannot combine --skip-numerics and --only-numerics")
     if select == "docs":
         return sorted(str(p.relative_to(ROOT)) for g in DOCS_TESTS for p in ROOT.glob(g))
     args = [] if nightly else ["-m", "not nightly"]
     if skip_numerics:
         args += [f"--ignore=tests/{d}" for d in NUMERICS]
+    elif only_numerics:
+        args += [f"tests/{d}" for d in NUMERICS]
     return args
 
 
@@ -116,7 +135,12 @@ def _pytest(args: list[str]) -> int:
 
 
 def run(a) -> int:
-    picked = selection(a.select, skip_numerics=a.skip_numerics, nightly=a.nightly)
+    picked = selection(
+        a.select,
+        skip_numerics=a.skip_numerics,
+        only_numerics=getattr(a, "only_numerics", False),
+        nightly=a.nightly,
+    )
     report = ["-q", "-rfE", "--durations=25"]
     LASTFAILED.unlink(missing_ok=True)
     code = _pytest([*report, "-n", "auto", "--dist", "worksteal", f"--junitxml={a.junit}", *picked])
@@ -248,6 +272,81 @@ def growth_report(cases: dict, base: dict | None, *, slowest: int = 25) -> tuple
     return "\n".join(lines), notice
 
 
+def merge_junit(paths: list[Path], out: Path) -> None:
+    """Combine test cases from ``paths`` into one junit XML report at ``out``."""
+    suites = ET.Element("testsuites")
+    suite = ET.SubElement(suites, "testsuite", name="pytest")
+    tests = errors = failures = skipped = 0
+    total_time = 0.0
+    for path in paths:
+        try:
+            tree = ET.parse(path)
+            parsed = []
+            for case in tree.iter("testcase"):
+                parsed.append((case, float(case.get("time") or 0)))
+        except (OSError, ET.ParseError, ValueError) as exc:
+            print(f"warning: skipping unreadable junit report {path}: {exc}", file=sys.stderr)
+            continue
+        for case, elapsed in parsed:
+            suite.append(case)
+            tests += 1
+            tags = {child.tag for child in case}
+            if "error" in tags:
+                errors += 1
+            elif "failure" in tags:
+                failures += 1
+            elif "skipped" in tags:
+                skipped += 1
+            total_time += elapsed
+    suite.set("tests", str(tests))
+    suite.set("errors", str(errors))
+    suite.set("failures", str(failures))
+    suite.set("skipped", str(skipped))
+    suite.set("time", f"{total_time:.3f}")
+    ET.ElementTree(suites).write(out, encoding="utf-8", xml_declaration=True)
+
+
+def merge_flaky(paths: list[Path], out: Path) -> None:
+    """Combine flaky test records from ``paths`` into one JSON file at ``out``."""
+    flaky: set[str] = set()
+    messages: dict[str, str] = {}
+    for path in paths:
+        try:
+            data = json.loads(path.read_text())
+            if not isinstance(data, dict):
+                raise TypeError(f"expected object, got {type(data).__name__}")
+            raw_flaky = data.get("flaky") or []
+            raw_msgs = data.get("messages") or {}
+            if not isinstance(raw_flaky, list) or not isinstance(raw_msgs, dict):
+                raise TypeError("flaky must be a list and messages a dict")
+            flaky.update(str(item) for item in raw_flaky)
+            for nodeid, msg in raw_msgs.items():
+                if msg:
+                    messages.setdefault(str(nodeid), str(msg))
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"warning: skipping unreadable flaky record {path}: {exc}", file=sys.stderr)
+            continue
+    out.write_text(json.dumps({"flaky": sorted(flaky), "messages": messages}))
+
+
+def merge(a) -> int:
+    in_dir = Path(a.in_dir)
+    out_junit = Path(a.junit)
+    out_flaky = Path(a.flaky_out)
+    skip = {out_junit.resolve(), out_flaky.resolve()}
+    junits = sorted(
+        p for p in in_dir.rglob("junit*.xml")
+        if not p.name.endswith(".rerun.xml") and p.resolve() not in skip
+    )
+    flakys = sorted(
+        p for p in in_dir.rglob("flaky*.json")
+        if p.resolve() not in skip
+    )
+    merge_junit(junits, out_junit)
+    merge_flaky(flakys, out_flaky)
+    return 0
+
+
 def growth(a) -> int:
     cases = read_junit(Path(a.junit))
     base = read_junit(Path(a.baseline)) if a.baseline and Path(a.baseline).exists() else None
@@ -258,15 +357,40 @@ def growth(a) -> int:
     return 0
 
 
+def verdict(a) -> int:
+    """Fail when a needed job failed or was cancelled."""
+    try:
+        needs = json.loads(os.environ.get("NEEDS") or "")
+    except ValueError:
+        needs = None
+    if not isinstance(needs, dict) or not needs:
+        print("::error title=Required jobs::no job results in NEEDS")
+        return 1
+    bad = []
+    for job, info in sorted(needs.items()):
+        result = info.get("result") if isinstance(info, dict) else None
+        print(f"{job}: {result}")
+        if result not in ("success", "skipped"):
+            bad.append(f"{job} {result}")
+    for line in bad:
+        print(f"::error title=Required jobs::{line}")
+    return 1 if bad else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--select", choices=["full", "docs"], default="full")
     r.add_argument("--skip-numerics", action="store_true")
+    r.add_argument("--only-numerics", action="store_true")
     r.add_argument("--nightly", action="store_true", help="also run the tests marked nightly")
     r.add_argument("--junit", default="junit.xml")
     r.add_argument("--flaky-out", default="flaky.json")
+    m = sub.add_parser("merge")
+    m.add_argument("--in-dir", required=True, help="folder holding per-shard junit and flaky files")
+    m.add_argument("--junit", default="junit.xml")
+    m.add_argument("--flaky-out", default="flaky.json")
     i = sub.add_parser("issues")
     i.add_argument("--flaky", default="flaky.json")
     i.add_argument("--junit", default="junit.xml")
@@ -276,8 +400,10 @@ def main(argv: list[str] | None = None) -> int:
     g = sub.add_parser("growth")
     g.add_argument("--junit", default="junit.xml")
     g.add_argument("--baseline", default="")
+    sub.add_parser("verdict")
     a = ap.parse_args(argv)
-    return {"run": run, "issues": issues, "growth": growth}[a.cmd](a)
+    return {"run": run, "merge": merge, "issues": issues, "growth": growth,
+            "verdict": verdict}[a.cmd](a)
 
 
 if __name__ == "__main__":
