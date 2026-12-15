@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the CI test step, keep the flake record, and report suite growth.
 
-  python scripts/ci_tests.py run --select full|docs [--skip-numerics | --only-numerics] [--shard K/N] [--nightly]
+  python scripts/ci_tests.py run --select full|docs [--skip-numerics | --only-numerics] [--nightly]
   python scripts/ci_tests.py merge --in-dir shards [--junit junit.xml] [--flaky-out flaky.json]
   python scripts/ci_tests.py issues --flaky flaky.json --junit junit.xml [--count] [--daily]
   python scripts/ci_tests.py growth --junit junit.xml [--baseline main.xml]
@@ -10,8 +10,6 @@
 `run` runs pytest once with a junit report. When only tests failed, it
 reruns them alone, serially. A test that passes on the rerun is flaky: the
 step passes with a warning, and its id goes to flaky.json for `issues`.
-`--shard K/N` partitions the selected test files into N size-balanced
-slices and runs slice K (1-indexed).
 
 `merge` combines the per-shard junit.xml and flaky.json files under
 `--in-dir` into one report for `issues`, `growth` and the main baseline.
@@ -56,68 +54,6 @@ NOTICE_SECONDS = 60.0
 LABEL = "flaky"
 _ID = re.compile(r"<!-- flaky-id: (.+?) -->")
 _STATE = re.compile(r"<!-- flaky-state: (\{.*?\}) -->")
-_NON_COLLECTED = frozenset({"e2e", "invariant_probes", "comfyui_pack", "fixtures"})
-
-
-def parse_shard(spec: str) -> tuple[int, int]:
-    """Parse a 1-indexed ``K/N`` shard specification."""
-    parts = spec.split("/")
-    if len(parts) != 2:
-        raise ValueError(f"invalid shard {spec!r}; expected K/N (for example 1/2)")
-    try:
-        idx, total = int(parts[0]), int(parts[1])
-    except ValueError as exc:
-        raise ValueError(f"invalid shard {spec!r}; expected integer K/N") from exc
-    if total < 1 or not (1 <= idx <= total):
-        raise ValueError(f"invalid shard {spec!r}; expected 1 <= K <= N")
-    return idx, total
-
-
-def _test_files(*, skip_numerics: bool, only_numerics: bool) -> list[str]:
-    """Sorted test file paths matching pytest's default file patterns."""
-    tests = ROOT / "tests"
-    patterns = ("test_*.py", "*_test.py")
-    if only_numerics:
-        roots = [tests / d for d in NUMERICS if (tests / d).is_dir()]
-        found = {
-            p.relative_to(ROOT).as_posix()
-            for folder in roots
-            for pat in patterns
-            for p in folder.rglob(pat)
-            if "__pycache__" not in p.parts
-        }
-        return sorted(found)
-    excluded = _NON_COLLECTED | (frozenset(NUMERICS) if skip_numerics else frozenset())
-    found = set()
-    for pat in patterns:
-        for p in tests.rglob(pat):
-            if "__pycache__" in p.parts:
-                continue
-            rel = p.relative_to(tests)
-            if len(rel.parts) > 1 and rel.parts[0] in excluded:
-                continue
-            found.add(p.relative_to(ROOT).as_posix())
-    return sorted(found)
-
-
-def _file_size(rel: str) -> int:
-    try:
-        return (ROOT / rel).stat().st_size
-    except OSError:
-        return 0
-
-
-def _shard_files(files: list[str], idx: int, total: int) -> list[str]:
-    """Greedy size-balanced partition of ``files`` into ``total`` disjoint
-    bins; returns bin ``idx`` (1-indexed) grouped by directory so each
-    directory's files stay consecutive."""
-    bins: list[list[str]] = [[] for _ in range(total)]
-    loads = [0] * total
-    for rel in sorted(files, key=lambda r: (-_file_size(r), r)):
-        slot = min(range(total), key=lambda i: (loads[i], i))
-        bins[slot].append(rel)
-        loads[slot] += _file_size(rel)
-    return sorted(bins[idx - 1], key=lambda r: (Path(r).parent.parts, r))
 
 
 def selection(
@@ -126,22 +62,13 @@ def selection(
     skip_numerics: bool = False,
     only_numerics: bool = False,
     nightly: bool = False,
-    shard: str = "",
 ) -> list[str]:
     """The pytest arguments that pick the tests, without output options."""
     if skip_numerics and only_numerics:
         raise ValueError("cannot combine --skip-numerics and --only-numerics")
     if select == "docs":
-        files = sorted(str(p.relative_to(ROOT)) for g in DOCS_TESTS for p in ROOT.glob(g))
-        if shard:
-            idx, total = parse_shard(shard)
-            files = _shard_files(files, idx, total)
-        return files
+        return sorted(str(p.relative_to(ROOT)) for g in DOCS_TESTS for p in ROOT.glob(g))
     args = [] if nightly else ["-m", "not nightly"]
-    if shard:
-        idx, total = parse_shard(shard)
-        files = _test_files(skip_numerics=skip_numerics, only_numerics=only_numerics)
-        return args + _shard_files(files, idx, total)
     if skip_numerics:
         args += [f"--ignore=tests/{d}" for d in NUMERICS]
     elif only_numerics:
@@ -208,19 +135,12 @@ def _pytest(args: list[str]) -> int:
 
 
 def run(a) -> int:
-    shard = getattr(a, "shard", "")
     picked = selection(
         a.select,
         skip_numerics=a.skip_numerics,
         only_numerics=getattr(a, "only_numerics", False),
         nightly=a.nightly,
-        shard=shard,
     )
-    if shard and not any(p.endswith(".py") for p in picked):
-        print(f"shard {shard}: no test files assigned", flush=True)
-        merge_junit([], Path(a.junit))
-        Path(a.flaky_out).write_text(json.dumps({"flaky": []}))
-        return 0
     report = ["-q", "-rfE", "--durations=25"]
     LASTFAILED.unlink(missing_ok=True)
     code = _pytest([*report, "-n", "auto", "--dist", "worksteal", f"--junitxml={a.junit}", *picked])
@@ -464,7 +384,6 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--select", choices=["full", "docs"], default="full")
     r.add_argument("--skip-numerics", action="store_true")
     r.add_argument("--only-numerics", action="store_true")
-    r.add_argument("--shard", default="", help="1-indexed K/N file slice to run")
     r.add_argument("--nightly", action="store_true", help="also run the tests marked nightly")
     r.add_argument("--junit", default="junit.xml")
     r.add_argument("--flaky-out", default="flaky.json")

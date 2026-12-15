@@ -69,39 +69,6 @@ def test_skip_and_only_numerics_cannot_combine():
         ct.selection("full", skip_numerics=True, only_numerics=True)
 
 
-@pytest.mark.parametrize("bad", ["", "1", "0/2", "3/2", "1/0", "a/b", "1/2/3"])
-def test_parse_shard_refuses_invalid_specs(bad):
-    with pytest.raises(ValueError):
-        ct.parse_shard(bad)
-
-
-def test_numerics_shards_partition_every_numerics_file_without_overlap():
-    s1 = ct.selection("full", only_numerics=True, shard="1/2")
-    s2 = ct.selection("full", only_numerics=True, shard="2/2")
-    assert s1[:2] == ["-m", "not nightly"] and s2[:2] == ["-m", "not nightly"]
-    f1, f2 = s1[2:], s2[2:]
-    assert f1 and f2
-    assert f1 == sorted(f1, key=lambda r: (Path(r).parent.parts, r))
-    assert f2 == sorted(f2, key=lambda r: (Path(r).parent.parts, r))
-    assert not (set(f1) & set(f2))
-    expected = ct._test_files(skip_numerics=False, only_numerics=True)
-    assert sorted(f1 + f2) == expected
-
-
-def test_empty_shard_skips_pytest_and_writes_empty_reports(tmp_path, monkeypatch):
-    calls = []
-    monkeypatch.setattr(ct, "_pytest", calls.append)
-    out_junit = tmp_path / "junit.xml"
-    out_flaky = tmp_path / "flaky.json"
-    a = SimpleNamespace(select="docs", skip_numerics=False, only_numerics=False,
-                        nightly=False, shard="99/99",
-                        junit=str(out_junit), flaky_out=str(out_flaky))
-    assert ct.run(a) == 0
-    assert calls == []
-    assert ct.read_junit(out_junit) == {}
-    assert json.loads(out_flaky.read_text()) == {"flaky": []}
-
-
 def _run(tmp_path, monkeypatch, codes, failed, junit=None):
     calls = []
     lastfailed = tmp_path / "lastfailed"
@@ -251,7 +218,7 @@ def test_growth_is_quiet_for_a_small_change():
 
 def test_merge_combines_shard_junits_and_flaky_records_ignoring_reruns(tmp_path):
     s1 = tmp_path / "shards" / "junit-3.14-logic"
-    s2 = tmp_path / "shards" / "junit-3.14-numerics-1"
+    s2 = tmp_path / "shards" / "junit-3.14-numerics"
     s1.mkdir(parents=True)
     s2.mkdir(parents=True)
     (s1 / "junit.xml").write_text(

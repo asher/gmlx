@@ -71,8 +71,8 @@ jobs:
       RUN: ${{ needs.changes.outputs.code == 'true' || (matrix.python-version == '3.14' && matrix.shard == 'logic') }}
       # Non-numerics legs run the container tests and build the guest entry.
       NEED_RUST: ${{ needs.changes.outputs.code == 'true' && (matrix.shard == 'logic' || matrix.shard == 'full') }}
-      # Packaging, coverage and stock checks run once per event: on 3.14
-      # logic for pull requests and pushes, and on 3.13 for daily runs.
+      # Packaging, coverage, stock and Rust crate tests run once per event:
+      # on 3.14 logic for pull requests and pushes, and on 3.13 for daily runs.
       CHECK_PKG: ${{ (matrix.python-version == '3.14' && matrix.shard == 'logic') || matrix.python-version == '3.13' }}
       # Code runs on 3.14 split across shards; test-summary merges their
       # reports for flake issues, suite growth and the junit-3.14 baseline.
@@ -124,7 +124,9 @@ jobs:
         working-directory: crates/gmlx-entry
         run: |
           rustup toolchain install stable --profile minimal --target aarch64-unknown-linux-musl
-          cargo test --locked
+          if [ "$CHECK_PKG" = true ]; then
+            cargo test --locked
+          fi
       - name: Install
         if: env.RUN == 'true'
         # uv installs into the setup-python interpreter, named by path, from
