@@ -325,3 +325,24 @@ def test_merge_skips_malformed_inputs_and_own_outputs(tmp_path):
                                     junit=str(out_junit), flaky_out=str(out_flaky))) == 0
     assert ct.read_junit(out_junit) == {("tests.a", "test_ok"): ("passed", 1.0)}
     assert json.loads(out_flaky.read_text()) == {"flaky": ["tests/a.py::test_f"], "messages": {}}
+
+
+@pytest.mark.parametrize("results, code", [
+    ({"changes": "success", "test": "success", "lint": "success"}, 0),
+    ({"changes": "success", "test": "success", "comfyui-pack": "skipped"}, 0),
+    ({"changes": "success", "test": "failure"}, 1),
+    ({"changes": "success", "test": "cancelled"}, 1),
+    ({"changes": "failure", "test": "skipped"}, 1),
+    ({}, 1),
+])
+def test_the_verdict_fails_when_a_needed_job_did_not_pass(monkeypatch, capsys, results, code):
+    monkeypatch.setenv("NEEDS", json.dumps({j: {"result": r, "outputs": {}}
+                                            for j, r in results.items()}))
+    assert ct.verdict(SimpleNamespace()) == code
+    if code:
+        assert "::error" in capsys.readouterr().out
+
+
+def test_the_verdict_fails_without_results(monkeypatch):
+    monkeypatch.delenv("NEEDS", raising=False)
+    assert ct.verdict(SimpleNamespace()) == 1

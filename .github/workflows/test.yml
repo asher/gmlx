@@ -71,9 +71,9 @@ jobs:
       RUN: ${{ needs.changes.outputs.code == 'true' || (matrix.python-version == '3.14' && matrix.shard == 'logic') }}
       # Non-numerics legs run the container tests and build the guest entry.
       NEED_RUST: ${{ needs.changes.outputs.code == 'true' && (matrix.shard == 'logic' || matrix.shard == 'full') }}
-      # Packaging and coverage checks run once per Python version, not on
-      # the numerics shard.
-      CHECK_PKG: ${{ matrix.shard == 'logic' || matrix.shard == 'full' }}
+      # Packaging, coverage and stock checks run once per event: on 3.14
+      # logic for pull requests and pushes, and on 3.13 for daily runs.
+      CHECK_PKG: ${{ (matrix.python-version == '3.14' && matrix.shard == 'logic') || matrix.python-version == '3.13' }}
       # Code runs on 3.14 split across shards; test-summary merges their
       # reports for flake issues, suite growth and the junit-3.14 baseline.
       SHARDED: ${{ needs.changes.outputs.code == 'true' && matrix.python-version == '3.14' }}
@@ -82,10 +82,24 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         if: env.RUN == 'true'
+        id: python
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: pyproject.toml
+      - name: Runner image
+        # Part of the uv cache key, so a new image starts a new cache.
+        id: image
+        if: env.RUN == 'true'
+        run: echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        # uv's wheel cache. A change of the pins or dependencies starts a new
+        # key while falling back to the latest cache for the same image and
+        # Python version. The last step prunes it before save.
+        if: env.RUN == 'true'
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ steps.image.outputs.image }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('pyproject.toml', '.github/workflows/test.yml') }}
+          restore-keys: |
+            uv-${{ steps.image.outputs.image }}-${{ steps.python.outputs.python-version }}-
       - name: Week of the year
         # Part of the Rust cache key, so a new stable release replaces the
         # cached toolchain within a week.
@@ -113,24 +127,26 @@ jobs:
           cargo test --locked
       - name: Install
         if: env.RUN == 'true'
+        # uv installs into the setup-python interpreter, named by path, from
+        # the wheel cache above when the pins have not changed.
         run: |
-          # --group needs pip 25.1 or newer.
-          python -m pip install --upgrade pip
-          pip install "mlx==0.32.5"
+          python -m pip install "uv==0.9.17"
+          py="$(python -c 'import sys; print(sys.executable)')"
+          uv pip install --python "$py" "mlx==0.32.5"
           # Wheel, not sdist. Must satisfy the pyproject floor or the
           # editable install upgrades it; tests/test_ci_pins.py gates that.
-          pip install "mlx-kquant==0.6.0"
+          uv pip install --python "$py" "mlx-kquant==0.6.0"
           # `all` brings the chat, voice and assistant extras, so their tests
           # run instead of skipping themselves away.
-          pip install -e ".[all]"
-          pip install --group test
+          uv pip install --python "$py" -e ".[all]"
+          uv pip install --python "$py" --group test
       - name: Import canary
         if: env.RUN == 'true'
         # A broken package import must fail the build loudly. The test files
         # importorskip only true optionals, never gmlx itself.
         run: python -c "import gmlx, gmlx.commands.cli, gmlx.serve.server, gmlx.serve.patches, gmlx.spec.engine, gmlx.spec.speculative"
       - name: Wheel completeness
-        if: env.RUN == 'true' && env.CHECK_PKG == 'true'
+        if: env.CODE == 'true' && env.CHECK_PKG == 'true'
         # The editable install above can't catch packaging drops: build the
         # wheel (via sdist, so a stale build/ dir can't leak deleted modules
         # into it) and require it to ship exactly the tracked package modules,
@@ -189,7 +205,7 @@ jobs:
         # surface does not vary by Python version.
         if: env.CODE == 'true' && matrix.python-version == '3.14' && matrix.shard == 'logic'
         run: |
-          pip install --group lint
+          uv pip install --python "$(python -c 'import sys; print(sys.executable)')" --group lint
           python scripts/check_static.py --typed
       - name: Build the guest entry
         # Once, before the tests, so their workers do not each build it.
@@ -275,30 +291,53 @@ jobs:
                 ", ".join(f"{p} {i['version']}"
                           for p, i in manifest["packages"].items()))
           EOF
+      - name: Prune the uv cache
+        # Drops what a rerun rebuilds faster than it restores, before the
+        # cache step saves the folder. Guarded in case an earlier step failed
+        # before Install installed uv.
+        if: always() && env.RUN == 'true'
+        run: |
+          if command -v uv >/dev/null 2>&1; then
+            uv cache prune --ci
+          fi
 
   test-summary:
-    # Merges the sharded 3.14 reports once the test legs end, updates flake
-    # issues, posts suite growth on pull requests, and uploads junit-3.14.
-    needs: [changes, test]
+    # The one CI check branch protection needs beside gate/gpu: it fails when
+    # a test leg, the guest entry, lint or the ComfyUI pack failed or was
+    # cancelled, so a docs-only change passes it too. With code changed, it
+    # also merges the sharded 3.14 reports, updates flake issues, posts suite
+    # growth on pull requests, and uploads junit-3.14. It runs even when the
+    # workflow is cancelled, since a skipped required check counts as passed.
+    needs: [changes, test, guest-entry, lint, comfyui-pack]
     if: >-
-      ${{ always() && !cancelled() && github.ref_type != 'tag'
-      && needs.changes.outputs.code == 'true'
+      ${{ always() && github.ref_type != 'tag'
       && (github.event_name == 'pull_request' || github.event_name == 'push') }}
     runs-on: ubuntu-latest
+    env:
+      # Merge, report and upload only when code changed and no upstream job
+      # was cancelled (step-level cancelled() can be false in a job started
+      # under always() after upstream cancellation).
+      REPORT: ${{ needs.changes.outputs.code == 'true' && !contains(needs.*.result, 'cancelled') }}
     permissions:
       contents: read
       issues: write
       actions: read
     steps:
       - uses: actions/checkout@v6
+        if: always()
       - uses: actions/download-artifact@v8
+        if: env.REPORT == 'true'
         with:
           pattern: junit-3.14-*
           path: shards
       - name: Merge shard reports
+        id: merge
+        if: env.REPORT == 'true'
         run: python3 scripts/ci_tests.py merge --in-dir shards --junit junit.xml --flaky-out flaky.json
       - name: Flake issues
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: >-
+          env.REPORT == 'true'
+          && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -309,7 +348,7 @@ jobs:
           if [ "$EVENT" = push ]; then args+=(--count); fi
           python3 scripts/ci_tests.py issues --run-url "$RUN_URL" "${args[@]}"
       - name: Suite growth
-        if: always() && github.event_name == 'pull_request'
+        if: ${{ always() && !cancelled() && steps.merge.outcome == 'success' && github.event_name == 'pull_request' }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -330,12 +369,18 @@ jobs:
           done
           python3 scripts/ci_tests.py growth --junit junit.xml --baseline baseline/junit.xml
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: ${{ always() && !cancelled() && steps.merge.outcome == 'success' }}
         with:
           name: junit-3.14
           path: junit.xml
           if-no-files-found: ignore
           overwrite: true
+      - name: Required jobs
+        # Last and always: each needed job passed or was skipped.
+        if: always()
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci_tests.py verdict
 
   guest-entry:
     # The static Linux binary `gmlx launch --container` ships, built the way
@@ -378,20 +423,29 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
+        id: python
         with:
           python-version: "3.14"
-          cache: pip
-          cache-dependency-path: pyproject.toml
+      - name: Runner image
+        id: image
+        run: echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ steps.image.outputs.image }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('pyproject.toml', '.github/workflows/test.yml') }}
+          restore-keys: |
+            uv-${{ steps.image.outputs.image }}-${{ steps.python.outputs.python-version }}-
       - name: Rust toolchain for the guest entry
         working-directory: crates/gmlx-entry
         run: rustup toolchain install stable --profile minimal --target aarch64-unknown-linux-musl
       - name: Install
         run: |
-          python -m pip install --upgrade pip
-          pip install "mlx==0.32.5"
-          pip install "mlx-kquant==0.6.0"
-          pip install -e ".[all]"
-          pip install --group test
+          python -m pip install "uv==0.9.17"
+          py="$(python -c 'import sys; print(sys.executable)')"
+          uv pip install --python "$py" "mlx==0.32.5"
+          uv pip install --python "$py" "mlx-kquant==0.6.0"
+          uv pip install --python "$py" -e ".[all]"
+          uv pip install --python "$py" --group test
       - name: Build the guest entry
         run: echo "GMLX_ENTRY_BIN=$(python scripts/build_guest_entry.py --native | tail -1)" >> "$GITHUB_ENV"
       - name: Stress
@@ -413,6 +467,12 @@ jobs:
           name: stress-out
           path: stress-out
           if-no-files-found: ignore
+      - name: Prune the uv cache
+        if: always()
+        run: |
+          if command -v uv >/dev/null 2>&1; then
+            uv cache prune --ci
+          fi
 
   lint:
     if: github.event_name != 'schedule' && github.ref_type != 'tag'

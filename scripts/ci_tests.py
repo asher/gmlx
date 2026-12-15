@@ -5,6 +5,7 @@
   python scripts/ci_tests.py merge --in-dir shards [--junit junit.xml] [--flaky-out flaky.json]
   python scripts/ci_tests.py issues --flaky flaky.json --junit junit.xml [--count] [--daily]
   python scripts/ci_tests.py growth --junit junit.xml [--baseline main.xml]
+  python scripts/ci_tests.py verdict
 
 `run` runs pytest once with a junit report. When only tests failed, it
 reruns them alone, serially. A test that passes on the rerun is flaky: the
@@ -23,6 +24,10 @@ run deselects nothing.
 
 `growth` writes the test count, total test time and the slowest tests to
 the job summary, with the change against the main baseline.
+
+`verdict` reads the results of the jobs a job needs, as JSON in $NEEDS
+(`toJSON(needs)`), and fails when any of them failed or was cancelled, so
+one required check covers every leg.
 
 Stdlib only; `issues` needs the gh CLI.
 """
@@ -432,6 +437,26 @@ def growth(a) -> int:
     return 0
 
 
+def verdict(a) -> int:
+    """Fail when a needed job failed or was cancelled."""
+    try:
+        needs = json.loads(os.environ.get("NEEDS") or "")
+    except ValueError:
+        needs = None
+    if not isinstance(needs, dict) or not needs:
+        print("::error title=Required jobs::no job results in NEEDS")
+        return 1
+    bad = []
+    for job, info in sorted(needs.items()):
+        result = info.get("result") if isinstance(info, dict) else None
+        print(f"{job}: {result}")
+        if result not in ("success", "skipped"):
+            bad.append(f"{job} {result}")
+    for line in bad:
+        print(f"::error title=Required jobs::{line}")
+    return 1 if bad else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -456,8 +481,10 @@ def main(argv: list[str] | None = None) -> int:
     g = sub.add_parser("growth")
     g.add_argument("--junit", default="junit.xml")
     g.add_argument("--baseline", default="")
+    sub.add_parser("verdict")
     a = ap.parse_args(argv)
-    return {"run": run, "merge": merge, "issues": issues, "growth": growth}[a.cmd](a)
+    return {"run": run, "merge": merge, "issues": issues, "growth": growth,
+            "verdict": verdict}[a.cmd](a)
 
 
 if __name__ == "__main__":

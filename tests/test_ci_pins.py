@@ -187,10 +187,34 @@ def _yaml(name: str) -> dict:
     return yaml.safe_load((_WORKFLOWS / name).read_text())
 
 
-def test_the_install_step_upgrades_pip_before_the_group_install():
-    """``pip install --group`` needs pip 25.1, newer than setup-python's on 3.11."""
-    run = _run("test", "Install")
-    assert run.index("pip install --upgrade pip") < run.index("--group test"), run
+@pytest.mark.parametrize("job", ["test", "stress"])
+def test_the_install_step_installs_through_a_pinned_uv(job):
+    """The step pins uv first, and every later install names the
+    setup-python interpreter, whatever PATH puts first."""
+    run = _run(job, "Install")
+    lines = [ln.strip() for ln in run.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    assert re.fullmatch(r'python -m pip install "uv==[\d.]+"', lines[0]), lines
+    assert lines[1] == "py=\"$(python -c 'import sys; print(sys.executable)')\"", lines
+    installs = [ln for ln in lines[2:] if "pip install" in ln]
+    assert installs and all(ln.startswith('uv pip install --python "$py" ') for ln in installs), lines
+    assert any("--group test" in ln for ln in installs), lines
+
+
+@pytest.mark.parametrize("job", ["test", "stress"])
+def test_the_uv_cache_is_keyed_on_the_image_with_fallback_and_guarded_prune(job):
+    """A new runner image starts a new uv cache with a prefix fallback, and
+    the last step prunes it only when uv is installed."""
+    steps = _yaml("test.yml")["jobs"][job]["steps"]
+    cache = next(s for s in steps if s.get("uses", "").startswith("actions/cache")
+                 and s["with"]["path"] == "~/.cache/uv")
+    prefix = "uv-${{ steps.image.outputs.image }}-${{ steps.python.outputs.python-version }}-"
+    assert cache["with"]["key"].startswith(prefix), cache
+    assert prefix in cache["with"].get("restore-keys", ""), cache
+    image = next(s for s in steps if s.get("id") == "image")
+    assert "$ImageOS-$ImageVersion" in image["run"], image
+    last = steps[-1]
+    assert last["if"].startswith("always()"), last
+    assert "command -v uv" in last["run"] and "uv cache prune --ci" in last["run"], last
 
 
 @pytest.mark.parametrize("name", ["test.yml", "gate.yml"])
@@ -260,7 +284,8 @@ def test_lint_group_pins_ruff_and_pyright_matching_workflow():
     assert "pyright" in lint and _exact(lint["pyright"]) is not None, lint
     assert _exact(_ci_pins()["ruff"]) == _exact(lint["ruff"])
     pyright_run = _run("test", "Type check (pyright)")
-    assert "--group lint" in pyright_run and "check_static.py --typed" in pyright_run
+    assert re.search(r"uv pip install --python \S.* --group lint", pyright_run), pyright_run
+    assert "check_static.py --typed" in pyright_run
     lint_run = _run("lint", "Static checks (deps-free)")
     assert "check_static.py --deps-free" in lint_run
 
@@ -279,7 +304,8 @@ def test_cpu_test_step_caps_native_worker_threads():
 def test_summary_job_merges_314_shards_and_uploads_baseline():
     """Sharded 3.14 runs merge their junit and flaky reports in test-summary,
     so flake issues, suite growth and the junit-3.14 baseline see every shard.
-    Both upload steps overwrite on re-runs so failed-job retries do not clash."""
+    Suite growth and artifact upload still run under always() if Flake issues
+    fails, and both upload steps overwrite on re-runs."""
     jobs = _yaml("test.yml")["jobs"]
     test_upload = next(
         s for s in jobs["test"]["steps"]
@@ -287,12 +313,40 @@ def test_summary_job_merges_314_shards_and_uploads_baseline():
     )
     assert test_upload["with"].get("overwrite") is True
     job = jobs["test-summary"]
-    assert job["needs"] == ["changes", "test"]
     assert job["permissions"] == {"contents": "read", "issues": "write",
                                   "actions": "read"}
     steps = job["steps"]
+    checkout = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout"))
+    assert checkout.get("if") == "always()", checkout
+    assert "contains(needs.*.result, 'cancelled')" in job["env"]["REPORT"], job["env"]
     merge = next(s for s in steps if s.get("name") == "Merge shard reports")
-    assert "scripts/ci_tests.py merge" in merge["run"]
+    assert merge.get("id") == "merge" and "scripts/ci_tests.py merge" in merge["run"]
+    growth = next(s for s in steps if s.get("name") == "Suite growth")
+    assert ("always()" in growth["if"] and "!cancelled()" in growth["if"]
+            and "steps.merge.outcome == 'success'" in growth["if"]), growth["if"]
     upload = next(s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact"))
+    assert ("always()" in upload["if"] and "!cancelled()" in upload["if"]
+            and "steps.merge.outcome == 'success'" in upload["if"]), upload["if"]
     assert upload["with"]["name"] == "junit-3.14"
     assert upload["with"].get("overwrite") is True
+
+
+def test_the_summary_job_is_the_one_required_check():
+    """test-summary needs every job a pull request or a push to main must
+    pass, runs whatever they ended with, and its last step fails unless
+    each passed or was skipped."""
+    jobs = _yaml("test.yml")["jobs"]
+    job = jobs["test-summary"]
+    required = {"changes", "test", "guest-entry", "lint", "comfyui-pack"}
+    assert set(job["needs"]) == required, job["needs"]
+    assert job["if"].strip().startswith("${{ always()"), job["if"]
+    assert "!cancelled()" not in job["if"], job["if"]
+    last = job["steps"][-1]
+    assert last["name"] == "Required jobs"
+    assert last["if"] == "always()"
+    assert last["env"]["NEEDS"] == "${{ toJSON(needs) }}"
+    assert "scripts/ci_tests.py verdict" in last["run"]
+    others = {name for name, j in jobs.items()
+              if name not in required | {"test-summary", "gate"}
+              and "github.event.schedule ==" not in str(j.get("if", ""))}
+    assert not others, others

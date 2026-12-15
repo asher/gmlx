@@ -11,6 +11,7 @@ tests on a Mac, recorded in git and pushed with the branch.
 - [The gate/gpu status](#the-gategpu-status)
 - [How results reach GitHub](#how-results-reach-github)
 - [What CI runs](#what-ci-runs)
+- [Required checks](#required-checks)
 - [Flaky tests](#flaky-tests)
 - [Nightly tests](#nightly-tests)
 - [Suite growth](#suite-growth)
@@ -157,7 +158,7 @@ this Mac and on GitHub.
 | Event | Test legs |
 |-------|-----------|
 | Pull request that changes code | `test (3.14, logic)` (pyright, wheel), `test (3.14, numerics)`, `test-summary` and `test (3.11, logic)` (non-numerics). |
-| Pull request that changes only docs | `test (3.14, logic)` runs the docs tests. The other test legs pass without running. |
+| Pull request that changes only docs | `test (3.14, logic)` runs the docs tests, then `test-summary`. The other test legs pass without running. |
 | Pull request that changes the ComfyUI pack | Adds `comfyui-pack (pin)`. |
 | Push to main | `test (3.14, logic)`, `test (3.14, numerics)` and `test-summary`. |
 | Daily | `test (3.12, full)` and `test (3.13, full)` with the nightly tests, and the stress run. |
@@ -167,6 +168,23 @@ this Mac and on GitHub.
 Docs are `docs/`, `overrides/`, `mkdocs.yml` and Markdown files outside
 `gmlx/` and `tests/`. Everything else counts as code.
 `scripts/changed_paths.py` holds this rule for CI and the gate.
+
+Installs on the macOS test legs go through uv, backed by a wheel cache keyed
+on the runner image, Python version and dependency files. The wheel
+completeness, arch coverage, pyright and no-stock checks run once per event
+on `test (3.14, logic)` (and on `test (3.13, full)` for daily runs, without
+pyright). Every test leg caps BLAS, OpenMP and mlx-kquant's CPU pool to one
+thread inside each xdist worker.
+
+## Required checks
+
+Branch protection needs two checks: `test-summary` and `gate/gpu`.
+`test-summary` waits for the test legs, `guest-entry`, `lint` and
+`comfyui-pack`, and fails when any of them failed or was cancelled. A job
+that did not run, such as `comfyui-pack` on a pull request that leaves the
+pack alone, counts as passed. A docs-only pull request passes it too once
+its docs tests pass. Name no matrix leg as required: the legs change with
+the event, and a required check that never reports blocks the merge.
 
 ## Flaky tests
 
