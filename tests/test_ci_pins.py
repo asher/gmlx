@@ -263,3 +263,36 @@ def test_lint_group_pins_ruff_and_pyright_matching_workflow():
     assert "--group lint" in pyright_run and "check_static.py --typed" in pyright_run
     lint_run = _run("lint", "Static checks (deps-free)")
     assert "check_static.py --deps-free" in lint_run
+
+
+def test_cpu_test_step_caps_native_worker_threads():
+    """xdist runs one worker per core, so BLAS, OpenMP and mlx-kquant's CPU
+    thread pool stay single-threaded inside each worker."""
+    steps = _yaml("test.yml")["jobs"]["test"]["steps"]
+    step = next(s for s in steps if s.get("name") == "Run CPU logic tests")
+    env = step["env"]
+    for key in ("OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
+                "OPENBLAS_NUM_THREADS", "KQ_CPU_THREADS"):
+        assert env.get(key) == "1", (key, env)
+
+
+def test_summary_job_merges_314_shards_and_uploads_baseline():
+    """Sharded 3.14 runs merge their junit and flaky reports in test-summary,
+    so flake issues, suite growth and the junit-3.14 baseline see every shard.
+    Both upload steps overwrite on re-runs so failed-job retries do not clash."""
+    jobs = _yaml("test.yml")["jobs"]
+    test_upload = next(
+        s for s in jobs["test"]["steps"]
+        if str(s.get("uses", "")).startswith("actions/upload-artifact")
+    )
+    assert test_upload["with"].get("overwrite") is True
+    job = jobs["test-summary"]
+    assert job["needs"] == ["changes", "test"]
+    assert job["permissions"] == {"contents": "read", "issues": "write",
+                                  "actions": "read"}
+    steps = job["steps"]
+    merge = next(s for s in steps if s.get("name") == "Merge shard reports")
+    assert "scripts/ci_tests.py merge" in merge["run"]
+    upload = next(s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact"))
+    assert upload["with"]["name"] == "junit-3.14"
+    assert upload["with"].get("overwrite") is True

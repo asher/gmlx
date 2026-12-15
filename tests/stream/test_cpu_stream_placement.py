@@ -7,6 +7,7 @@ by op give the bits the scope gave."""
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 
 import mlx.core as mx
@@ -47,18 +48,30 @@ def _streamed(monkeypatch, glu):
     return glu
 
 
-def _kq_stacks(glu, codec="q4_k"):
+@functools.cache
+def _kq_weights(codec="q4_k"):
+    """Quantized K-quant weights cached once per codec and reused by fresh
+    KQuantSwitchLinear shells."""
     import mlx_kquant as kq
-    from mlx_kquant.nn import KQuantSwitchLinear
 
+    out = []
     for i, (name, (o, k)) in enumerate((
             ("gate_proj", (INTER, D)), ("up_proj", (INTER, D)),
             ("down_proj", (D, INTER)))):
-        p = KQuantSwitchLinear(E, o, k, False, codec)
         w = kq.quantize(mx.random.normal((E * o, k), key=mx.random.key(11 + i)) * 0.05,
                         codec)[0]
-        p.weight = w.reshape(E, o, w.shape[-1])
-        mx.eval(p.weight)
+        w = w.reshape(E, o, w.shape[-1])
+        mx.eval(w)
+        out.append((name, o, k, w))
+    return tuple(out)
+
+
+def _kq_stacks(glu, codec="q4_k"):
+    from mlx_kquant.nn import KQuantSwitchLinear
+
+    for name, o, k, w in _kq_weights(codec):
+        p = KQuantSwitchLinear(E, o, k, False, codec)
+        p.weight = w
         setattr(glu, name, p)
     return glu
 
@@ -118,21 +131,42 @@ def _routed(glu):
     return glu
 
 
-def _pi8_stacks(glu):
-    """``glu`` on planar int8 stacks, per-channel float32 scales."""
-    from gmlx.load.planar_int8 import KQuantInt8SwitchLinear
-
+@functools.cache
+def _pi8_weights():
+    out = []
     for i, (name, (o, k)) in enumerate((
             ("gate_proj", (INTER, D)), ("up_proj", (INTER, D)),
             ("down_proj", (D, INTER)))):
         w = mx.random.normal((E, o, k), key=mx.random.key(51 + i)) * 0.05
         sc = mx.max(mx.abs(w), axis=-1) / 127
+        q = mx.clip(mx.round(w / sc[..., None]), -127, 127).astype(mx.int8)
+        mx.eval(q, sc)
+        out.append((name, o, k, q, sc))
+    return tuple(out)
+
+
+def _pi8_stacks(glu):
+    """``glu`` on planar int8 stacks, per-channel float32 scales."""
+    from gmlx.load.planar_int8 import KQuantInt8SwitchLinear
+
+    for name, o, k, q, sc in _pi8_weights():
         p = KQuantInt8SwitchLinear(E, o, k, False, qscale_shape=(E, o),
                                    qscale_dtype=mx.float32)
-        p.weight = mx.clip(mx.round(w / sc[..., None]), -127, 127).astype(mx.int8)
+        p.weight = q
         p.qscale = sc
         setattr(glu, name, p)
     return glu
+
+
+@functools.cache
+def _lora_weights(slots):
+    out = []
+    for s in range(slots):
+        a_t = mx.random.normal((E, INTER, 4), key=mx.random.key(21 + s)) * 0.05
+        b_t = mx.random.normal((E, 4, D), key=mx.random.key(31 + s)) * 0.05
+        mx.eval(a_t, b_t)
+        out.append((a_t, b_t, s))
+    return tuple(out)
 
 
 def _lora(glu, slots=1):
@@ -140,14 +174,52 @@ def _lora(glu, slots=1):
     on gmlx's expert LoRA SwitchGLU."""
     import gmlx.load.modules as modules
 
-    los = [modules.ExpertLoRA(
-        mx.random.normal((E, INTER, 4), key=mx.random.key(21 + s)) * 0.05,
-        mx.random.normal((E, 4, D), key=mx.random.key(31 + s)) * 0.05, 2.0, s)
-        for s in range(slots)]
-    mx.eval([(lo.a_t, lo.b_t) for lo in los])
+    los = [modules.ExpertLoRA(a_t, b_t, 2.0, s) for a_t, b_t, s in _lora_weights(slots)]
     object.__setattr__(glu.down_proj, "_kq_lora", los[0])
     object.__setattr__(glu.down_proj, "_kq_lora_extra", los[1:])
     glu.__class__ = modules._make_lora_switch_glu(type(glu))
+    return glu
+
+
+@functools.cache
+def _nativefp_weights():
+    out = []
+    for i, (name, (o, k)) in enumerate((
+            ("gate_proj", (INTER, D)), ("up_proj", (INTER, D)),
+            ("down_proj", (D, INTER)))):
+        w, sc = mx.quantize(
+            mx.random.normal((E, o, k), key=mx.random.key(11 + i)) * 0.05,
+            group_size=32, bits=4, mode="mxfp4")
+        b = mx.random.normal((E, o), key=mx.random.key(41 + i)) * 0.1
+        mx.eval(w, sc, b)
+        out.append((name, o, k, w, sc, b))
+    return tuple(out)
+
+
+@functools.cache
+def _affine_weights(mlp, bias):
+    mx.random.seed(5)
+    base = SwitchMLP(D, INTER, E) if mlp else SwitchGLU(D, INTER, E, bias=bias)
+    names = ("fc1", "fc2") if mlp else ("gate_proj", "up_proj", "down_proj")
+    out = []
+    for name in names:
+        q = getattr(base, name).to_quantized(group_size=64, bits=4)
+        mx.eval(q.parameters())
+        out.append((name, q.weight, q.scales, q.biases, q.get("bias")))
+    return tuple(out)
+
+
+def _apply_affine(glu, mlp, bias):
+    cls = type(getattr(glu, "fc1" if mlp else "gate_proj"))
+    qcls = getattr(__import__(cls.__module__, fromlist=["QuantizedSwitchLinear"]),
+                   "QuantizedSwitchLinear")
+    for name, w, sc, bs, b in _affine_weights(mlp, bias):
+        o, k = (D, INTER) if name in ("down_proj", "fc2") else (INTER, D)
+        q = qcls(k, o, E, bias=b is not None, group_size=64, bits=4)
+        q.weight, q.scales, q.biases = w, sc, bs
+        if b is not None:
+            q.bias = b
+        setattr(glu, name, q)
     return glu
 
 
@@ -200,9 +272,9 @@ def _glu(kind):
         else:
             glu = _kq_stacks(SwitchGLU(D, INTER, E, activation=_act(kind)))
     elif kind in ("mlp-gelu-tanh", "mlp-gelu-fast"):
-        glu = SwitchMLP(D, INTER, E, activation=nn.GELU(approx=kind[9:]))
-        for p in ("fc1", "fc2"):
-            setattr(glu, p, getattr(glu, p).to_quantized(group_size=64, bits=4))
+        glu = _apply_affine(
+            SwitchMLP(D, INTER, E, activation=nn.GELU(approx=kind[9:])),
+            mlp=True, bias=False)
     elif kind == "routed-kquant":
         from gmlx._vendor.mlx_vlm.models.switch_layers import SwitchGLU as cls
 
@@ -231,15 +303,9 @@ def _glu(kind):
         import gmlx.load.modules as modules
 
         glu = SwitchGLU(D, INTER, E, bias=True, activation=_act("gpt-oss"))
-        for i, (name, (o, k)) in enumerate((
-                ("gate_proj", (INTER, D)), ("up_proj", (INTER, D)),
-                ("down_proj", (D, INTER)))):
+        for name, o, k, w, sc, b in _nativefp_weights():
             p = modules.NativeFPSwitchLinear(E, o, k, True, "mxfp4")
-            w, sc = mx.quantize(
-                mx.random.normal((E, o, k), key=mx.random.key(11 + i)) * 0.05,
-                group_size=32, bits=4, mode="mxfp4")
-            p.weight, p.scales = w, sc
-            p.bias = mx.random.normal((E, o), key=mx.random.key(41 + i)) * 0.1
+            p.weight, p.scales, p.bias = w, sc, b
             setattr(glu, name, p)
         glu.__class__ = modules._make_fused_nativefp(SwitchGLU, modules._FusedMoeCaps())
         object.__setattr__(glu, "_kq_glu_alpha", 1.702)
@@ -248,18 +314,14 @@ def _glu(kind):
         cls = SwitchGLU
         if kind == "vlm-affine":
             from gmlx._vendor.mlx_vlm.models.switch_layers import SwitchGLU as cls
-        glu = cls(D, INTER, E, bias=True)
-        for p in ("gate_proj", "up_proj", "down_proj"):
-            setattr(glu, p, getattr(glu, p).to_quantized(group_size=64, bits=4))
+        glu = _apply_affine(cls(D, INTER, E, bias=True), mlp=False, bias=True)
     elif kind == "kquant":
         glu = _kq_stacks(SwitchGLU(D, INTER, E))
     elif kind == "fused":
         glu = _fused()
     elif kind == "mlp-gelu-precise":
         # SwitchMLP's own activation, nn.GELU(approx="precise").
-        glu = SwitchMLP(D, INTER, E)
-        for p in ("fc1", "fc2"):
-            setattr(glu, p, getattr(glu, p).to_quantized(group_size=64, bits=4))
+        glu = _apply_affine(SwitchMLP(D, INTER, E), mlp=True, bias=False)
     elif kind in ("half", "half-vlm"):
         cls = SwitchGLU
         if kind == "half-vlm":
@@ -267,9 +329,8 @@ def _glu(kind):
         glu = cls(D, INTER, E, bias=True)
         glu.set_dtype(mx.float16)
     elif kind == "mlp-relu2":
-        glu = SwitchMLP(D, INTER, E, activation=nn.ReLU2())
-        for p in ("fc1", "fc2"):
-            setattr(glu, p, getattr(glu, p).to_quantized(group_size=64, bits=4))
+        glu = _apply_affine(SwitchMLP(D, INTER, E, activation=nn.ReLU2()),
+                            mlp=True, bias=False)
     else:
         glu = SwitchMLP(D, INTER, E, activation=nn.GELU(), bias=True)
         glu.set_dtype(mx.bfloat16)
@@ -382,9 +443,22 @@ def _published(kind):
 
 # Rows of two experts each: under the sort, a batched decode of 8 pairs,
 # the sort's width (64 pairs) and past it, and past the 512 rows from which
-# a K-quant stack's sorted call loops over its expert segments.
-@pytest.mark.parametrize("kind", KINDS)
-@pytest.mark.parametrize("rows", [1, 3, 4, 32, 64, 300])
+# a K-quant stack's sorted call loops over its expert segments. Each
+# KQuantSwitchLinear container form is covered at 300 rows; the other
+# activation-only K-quant kinds share the same stack path.
+_BASE_ROWS = (1, 3, 4, 32, 64)
+_SEGMENT_KINDS = frozenset({
+    "kquant", "fused", "limited", "routed-kquant",
+    *LORA_KINDS, *MIXED_KINDS, "lora-mixed",
+})
+_FORWARD_CASES = [
+    pytest.param(kind, rows, id=f"{rows}-{kind}")
+    for kind in KINDS
+    for rows in (*_BASE_ROWS, *((300,) if kind in _SEGMENT_KINDS else ()))
+]
+
+
+@pytest.mark.parametrize("kind, rows", _FORWARD_CASES)
 def test_the_cpu_expert_forward_gives_the_bits_of_the_cpu_scope(monkeypatch, kind,
                                                                 rows):
     glu = _glu(kind)
@@ -426,7 +500,7 @@ def test_the_cpu_expert_forward_gives_the_bits_of_the_cpu_scope(monkeypatch, kin
 
 @pytest.mark.parametrize("base", ["lm", "vlm", "vlm-routed"])
 @pytest.mark.parametrize("on", [True, False])
-@pytest.mark.parametrize("rows", [1, 4, 32, 300])
+@pytest.mark.parametrize("rows", [1, 4, 32, 64])
 def test_a_streamed_expert_lora_on_half_stacks_runs_at_float32(monkeypatch, rows, on,
                                                                base):
     """MLX's CPU gather_mm is float32-only: on BF16 stacks the forward

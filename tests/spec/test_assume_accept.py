@@ -55,8 +55,42 @@ def _run(monkeypatch, on, **kw):
     return out
 
 
+_BASELINE_CACHE: dict = {}
+_DEFAULT_STOCH_DRAFT = sp._STOCH_DRAFT
+
+
+def _cached_baseline(key, fn):
+    """Cache an immutable reference walk per device in a clean monkeypatch
+    scope, so parametrized variants do not recompute the same baseline."""
+    full_key = (str(mx.default_device()), *key)
+    if full_key not in _BASELINE_CACHE:
+        import gmlx.spec.dflash_drafter as dd
+        import test_early_draft
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(sp, "_ACCEPT_COUNTED", False)
+            mp.setattr(sp, "_VERIFY_AHEAD", 0)
+            mp.setattr(sp, "_VERIFY_PREBUILT", 0)
+            mp.setattr(sp, "_AHEAD_PREDICT", 0)
+            mp.setattr(sp, "_PREBUILT_LATE_ROWS", 0)
+            mp.setattr(sp, "_prebuilt_seen", {})
+            mp.setattr(sp, "_STOCH_DRAFT", _DEFAULT_STOCH_DRAFT)
+            mp.setattr(dd, "_COUNTED_SHORT", False)
+            mp.setattr(test_early_draft, "_target", _target)
+            mp.setattr(test_early_draft, "_drafter", _drafter)
+            _BASELINE_CACHE[full_key] = fn(mp)
+    return _BASELINE_CACHE[full_key]
+
+
 def _run_hits(monkeypatch, on, **kw):
     return _run(monkeypatch, on, prompt=HIT_PROMPT, **kw)
+
+
+def _plain_hits(sampled, n=64):
+    return _cached_baseline(
+        ("hits0", sampled, n),
+        lambda mp: _run_hits(mp, False, n=n, floor=0.5, **_kw(mp, sampled)),
+    )
 
 
 def test_greedy_rounds_emit_the_plain_chain_on_hits_and_misses(monkeypatch):
@@ -73,8 +107,7 @@ def test_greedy_rounds_emit_the_plain_chain_on_hits_and_misses(monkeypatch):
 @pytest.mark.parametrize("sampled", MODES)
 @pytest.mark.parametrize("n", [24, 64])
 def test_long_runs_hit_and_miss_and_keep_the_plain_state(monkeypatch, sampled, n):
-    kw = _kw(monkeypatch, sampled)
-    plain = _run_hits(monkeypatch, False, n=n, floor=0.5, **kw)
+    plain = _plain_hits(sampled, n=n)
     kw = _kw(monkeypatch, sampled)
     on = _run_hits(monkeypatch, True, n=n, floor=0.5, **kw)
     _same(plain, on)
@@ -84,8 +117,7 @@ def test_long_runs_hit_and_miss_and_keep_the_plain_state(monkeypatch, sampled, n
 
 @pytest.mark.parametrize("sampled", MODES)
 def test_a_hit_submits_the_next_draft_before_its_round_goes_out(monkeypatch, sampled):
-    kw = _kw(monkeypatch, sampled)
-    plain = _run_hits(monkeypatch, False, n=64, floor=0.5, **kw)
+    plain = _plain_hits(sampled, n=64)
     kw = _kw(monkeypatch, sampled)
     on = _run_hits(monkeypatch, True, n=64, floor=0.5, **kw)
     # One more draft call per miss and per redraft; a hit's draft started
@@ -96,7 +128,10 @@ def test_a_hit_submits_the_next_draft_before_its_round_goes_out(monkeypatch, sam
 
 
 @pytest.mark.parametrize("sampled", MODES)
-@pytest.mark.parametrize("stop_after", range(1, 13))
+@pytest.mark.parametrize("stop_after", [
+    1, 2, 3, 4, 5,
+    *(pytest.param(s, marks=pytest.mark.nightly) for s in range(6, 13)),
+])
 def test_a_stop_inside_a_round_leaves_the_plain_order_state(
         monkeypatch, sampled, stop_after):
     kw = _kw(monkeypatch, sampled)
@@ -118,8 +153,7 @@ def test_a_bonus_in_the_skipped_range_redrafts_the_block(monkeypatch, sampled):
         calls.append(token)
         return len(calls) % 2 == 0
 
-    kw = _kw(monkeypatch, sampled)
-    plain = _run_hits(monkeypatch, False, n=64, floor=0.5, **kw)
+    plain = _plain_hits(sampled, n=64)
     monkeypatch.setattr(DFlash2Drafter, "note_bonus", note_bonus)
     kw = _kw(monkeypatch, sampled)
     on = _run_hits(monkeypatch, True, n=64, floor=0.5, **kw)
@@ -292,7 +326,10 @@ def test_counted_rounds_across_the_end_of_the_ring_buffer(monkeypatch, causal):
 
 
 @pytest.mark.parametrize("sampled", MODES)
-@pytest.mark.parametrize("stop_after", [1, 2, 3, 5, 8, 13, 21, 30, 31, 32, 33, 40])
+@pytest.mark.parametrize("stop_after", [
+    1, 3, 8, 13, 31, 40,
+    *(pytest.param(s, marks=pytest.mark.nightly) for s in (2, 5, 21, 30, 32, 33)),
+])
 def test_a_stop_inside_a_counted_round_leaves_the_plain_order_state(
         monkeypatch, sampled, stop_after):
     plain = _run_counted(monkeypatch, False, stop_after=stop_after, n=96,
@@ -573,31 +610,39 @@ def _cut_exact():
 
 
 @pytest.mark.parametrize("sampled", MODES)
-@pytest.mark.parametrize("level", [1, 2])
 @pytest.mark.parametrize("counted", [False, True])
 def test_a_verify_ahead_of_a_cut_that_keeps_every_row_is_the_plain_round(
-        monkeypatch, sampled, level, counted):
+        monkeypatch, sampled, counted):
     # A floor every path clears: the cut keeps the block, so the rounds are
     # the plain order's and the draws line up.
-    plain = _run_ahead(monkeypatch, 0, n=64, floor=1e-30,
-                       **_kw(monkeypatch, sampled))
-    on = _run_ahead(monkeypatch, level, counted, n=64, floor=1e-30,
-                    **_kw(monkeypatch, sampled))
-    (_close if counted else _same)(plain, on)
-    assert on["stats"]["ahead"] > 0 and on["stats"]["ahead_cut"] == 0
+    plain = _cached_baseline(
+        ("ahead0", sampled, 64, 1e-30, None),
+        lambda mp: _run_ahead(mp, 0, n=64, floor=1e-30, **_kw(mp, sampled)),
+    )
+    for level in (1, 2):
+        on = _run_ahead(monkeypatch, level, counted, n=64, floor=1e-30,
+                        **_kw(monkeypatch, sampled))
+        (_close if counted else _same)(plain, on)
+        assert on["stats"]["ahead"] > 0 and on["stats"]["ahead_cut"] == 0
 
 
-@pytest.mark.parametrize("level", [1, 2])
 @pytest.mark.parametrize("counted", [False, True])
-@pytest.mark.parametrize("stop_after", [None, 1, 4, 9, 17, 30])
+@pytest.mark.parametrize("stop_after", [
+    None, 1, 4, 17, 30,
+    pytest.param(9, marks=pytest.mark.nightly),
+])
 def test_greedy_rounds_ahead_of_the_cut_emit_the_plain_chain(
-        monkeypatch, level, counted, stop_after):
-    plain = _run_ahead(monkeypatch, 0, n=64, floor=0.5, stop_after=stop_after)
-    on = _run_ahead(monkeypatch, level, counted, n=64, floor=0.5,
-                    stop_after=stop_after)
-    _close(plain, on, exact=_cut_exact())
-    if stop_after is None:
-        assert on["stats"]["ahead"] > 0
+        monkeypatch, counted, stop_after):
+    plain = _cached_baseline(
+        ("ahead0", False, 64, 0.5, stop_after),
+        lambda mp: _run_ahead(mp, 0, n=64, floor=0.5, stop_after=stop_after),
+    )
+    for level in (1, 2):
+        on = _run_ahead(monkeypatch, level, counted, n=64, floor=0.5,
+                        stop_after=stop_after)
+        _close(plain, on, exact=_cut_exact())
+        if stop_after is None:
+            assert on["stats"]["ahead"] > 0
 
 
 @pytest.mark.parametrize("sampled", [True, "sharp"])
@@ -621,10 +666,13 @@ def _run_prebuilt(monkeypatch, on, level, counted, **kw):
 @pytest.mark.parametrize("sampled", MODES)
 @pytest.mark.parametrize("level", [1, 2])
 @pytest.mark.parametrize("counted", [False, True])
-@pytest.mark.parametrize("stop_after", [None, 3, 9, 17, 30, 41])
-@pytest.mark.parametrize("variants", [1, 3])
+@pytest.mark.parametrize("stop_after", [
+    None, 3, 17, 41,
+    pytest.param(9, marks=pytest.mark.nightly),
+    pytest.param(30, marks=pytest.mark.nightly),
+])
 def test_a_verify_built_ahead_leaves_the_rounds_and_state_as_they_were(
-        monkeypatch, sampled, level, counted, stop_after, variants):
+        monkeypatch, sampled, level, counted, stop_after):
     """Same rounds with and without the build ahead: tokens, target cache,
     ring and RNG key, over hits, misses and a stop inside a round, with the
     full accept built or the three counts seen most. A random target never
@@ -633,44 +681,46 @@ def test_a_verify_built_ahead_leaves_the_rounds_and_state_as_they_were(
     monkeypatch.setattr(sp, "_prebuilt_seen", {})
     off = _run_prebuilt(monkeypatch, 0, level, counted, n=64, floor=0.5,
                         stop_after=stop_after, **_kw(monkeypatch, sampled))
-    on = _run_prebuilt(monkeypatch, variants, level, counted, n=64, floor=0.5,
-                       stop_after=stop_after, **_kw(monkeypatch, sampled))
-    _same(off, on)
     assert off["stats"]["prebuilt"] == 0
-    if stop_after is None and level == 2 and counted and variants > 1:
-        assert on["stats"]["prebuilt"] > 0
-        assert on["stats"]["prebuilt_miss"] > 0
+    for variants in (1, 3):
+        monkeypatch.setattr(sp, "_prebuilt_seen", {})
+        on = _run_prebuilt(monkeypatch, variants, level, counted, n=64, floor=0.5,
+                           stop_after=stop_after, **_kw(monkeypatch, sampled))
+        _same(off, on)
+        if stop_after is None and level == 2 and counted and variants > 1:
+            assert on["stats"]["prebuilt"] > 0
+            assert on["stats"]["prebuilt_miss"] > 0
+
+
+def _prebuilt3_baseline(sampled):
+    return _cached_baseline(
+        ("prebuilt3", sampled),
+        lambda mp: _run_prebuilt(mp, 3, 2, True, n=64, floor=0.5,
+                                 **_kw(mp, sampled)),
+    )
 
 
 @pytest.mark.parametrize("sampled", MODES)
-@pytest.mark.parametrize("late", [1, 2])
 def test_builds_ahead_that_hold_their_rows_leave_the_rounds_as_they_were(
-        monkeypatch, sampled, late):
+        monkeypatch, sampled):
     """GMLX_SPEC_PREBUILT_LATE_ROWS: the model is told to hold the table
     rows around the builds for counts other than the full accept (1) or
     around every build (2), and never left holding; the rounds and the
     state are those of the lever off."""
-    monkeypatch.setattr(sp, "_prebuilt_seen", {})
-    off = _run_prebuilt(monkeypatch, 3, 2, True, n=64, floor=0.5,
-                        **_kw(monkeypatch, sampled))
-    calls = []
-    monkeypatch.setattr(type(_target()), "hold_verify_rows",
-                        lambda self, on: calls.append(on), raising=False)
-    monkeypatch.setattr(sp, "_PREBUILT_LATE_ROWS", late)
-    monkeypatch.setattr(sp, "_prebuilt_seen", {})
-    on = _run_prebuilt(monkeypatch, 3, 2, True, n=64, floor=0.5,
-                       **_kw(monkeypatch, sampled))
-    _same(off, on)
-    assert calls and calls[0::2] == [True] * (len(calls) // 2)
-    assert calls[1::2] == [False] * (len(calls) // 2) and len(calls) % 2 == 0
-    held = {1: [], 2: []}
-    for n in (1, 2):
+    off = _prebuilt3_baseline(sampled)
+    held: dict[int, list[bool]] = {1: [], 2: []}
+    for late in (1, 2):
+        calls = held[late]
         monkeypatch.setattr(type(_target()), "hold_verify_rows",
-                            lambda self, on, n=n: held[n].append(on), raising=False)
-        monkeypatch.setattr(sp, "_PREBUILT_LATE_ROWS", n)
+                            lambda self, on, calls=calls: calls.append(on),
+                            raising=False)
+        monkeypatch.setattr(sp, "_PREBUILT_LATE_ROWS", late)
         monkeypatch.setattr(sp, "_prebuilt_seen", {})
-        _run_prebuilt(monkeypatch, 3, 2, True, n=64, floor=0.5,
-                      **_kw(monkeypatch, sampled))
+        on = _run_prebuilt(monkeypatch, 3, 2, True, n=64, floor=0.5,
+                           **_kw(monkeypatch, sampled))
+        _same(off, on)
+        assert calls and calls[0::2] == [True] * (len(calls) // 2)
+        assert calls[1::2] == [False] * (len(calls) // 2) and len(calls) % 2 == 0
     assert len(held[2]) > len(held[1])
 
 
@@ -683,9 +733,7 @@ def test_the_model_keeps_the_rows_of_the_builds_ahead_until_the_next_ones(
     on with no build ahead. The rounds and the state are those of a model
     that does not offer it."""
     cls = type(_target())
-    monkeypatch.setattr(sp, "_prebuilt_seen", {})
-    off = _run_prebuilt(monkeypatch, 3, 2, True, n=64, floor=0.5,
-                        **_kw(monkeypatch, sampled))
+    off = _prebuilt3_baseline(sampled)
     events: list = []
     inner = cls.speculative_verify_hidden
 
@@ -758,20 +806,32 @@ def test_only_the_rounds_own_verify_is_built_as_submitted_at_once(
 
 # --- the verify ahead of the cut at the width the cut is expected to keep ---------
 
-@pytest.mark.parametrize("rows", [1, 2])
 @pytest.mark.parametrize("counted", [False, True])
 @pytest.mark.parametrize("prebuilt", [0, 3])
-@pytest.mark.parametrize("stop_after", [None, 4, 17, 30])
+@pytest.mark.parametrize("stop_after", [
+    None, 4, 30,
+    pytest.param(17, marks=pytest.mark.nightly),
+])
 def test_greedy_rounds_at_a_predicted_width_emit_the_plain_chain(
-        monkeypatch, rows, counted, prebuilt, stop_after):
-    plain = _run_ahead(monkeypatch, 0, n=64, floor=0.5, stop_after=stop_after)
-    monkeypatch.setattr(sp, "_AHEAD_PREDICT", rows)
-    monkeypatch.setattr(sp, "_prebuilt_seen", {})
-    on = _run_prebuilt(monkeypatch, prebuilt, 2, counted, n=64, floor=0.5,
-                       stop_after=stop_after)
-    _close(plain, on, exact=_cut_exact())
-    if stop_after is None:
-        assert on["stats"]["ahead"] > 0
+        monkeypatch, counted, prebuilt, stop_after):
+    import test_early_draft
+
+    plain = _cached_baseline(
+        ("ahead0", False, 64, 0.5, stop_after),
+        lambda mp: _run_ahead(mp, 0, n=64, floor=0.5, stop_after=stop_after),
+    )
+    # Match the short sliding window (window=8) that _run_ahead uses, for
+    # counted=False as well as counted=True.
+    monkeypatch.setattr(test_early_draft, "_drafter",
+                        lambda lm: _drafter(lm, window=8))
+    for rows in (1, 2):
+        monkeypatch.setattr(sp, "_AHEAD_PREDICT", rows)
+        monkeypatch.setattr(sp, "_prebuilt_seen", {})
+        on = _run_prebuilt(monkeypatch, prebuilt, 2, counted, n=64, floor=0.5,
+                           stop_after=stop_after)
+        _close(plain, on, exact=_cut_exact())
+        if stop_after is None:
+            assert on["stats"]["ahead"] > 0
 
 
 @pytest.mark.parametrize("sampled", MODES)

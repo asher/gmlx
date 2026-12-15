@@ -58,6 +58,50 @@ def test_a_daily_leg_runs_the_nightly_tests():
     assert ct.selection("full", skip_numerics=False, nightly=True) == []
 
 
+def test_only_numerics_selects_every_numerics_folder():
+    picked = ct.selection("full", only_numerics=True, nightly=False)
+    assert picked[:2] == ["-m", "not nightly"]
+    assert picked[2:] == [f"tests/{d}" for d in ct.NUMERICS]
+
+
+def test_skip_and_only_numerics_cannot_combine():
+    with pytest.raises(ValueError, match="combine"):
+        ct.selection("full", skip_numerics=True, only_numerics=True)
+
+
+@pytest.mark.parametrize("bad", ["", "1", "0/2", "3/2", "1/0", "a/b", "1/2/3"])
+def test_parse_shard_refuses_invalid_specs(bad):
+    with pytest.raises(ValueError):
+        ct.parse_shard(bad)
+
+
+def test_numerics_shards_partition_every_numerics_file_without_overlap():
+    s1 = ct.selection("full", only_numerics=True, shard="1/2")
+    s2 = ct.selection("full", only_numerics=True, shard="2/2")
+    assert s1[:2] == ["-m", "not nightly"] and s2[:2] == ["-m", "not nightly"]
+    f1, f2 = s1[2:], s2[2:]
+    assert f1 and f2
+    assert f1 == sorted(f1, key=lambda r: (Path(r).parent.parts, r))
+    assert f2 == sorted(f2, key=lambda r: (Path(r).parent.parts, r))
+    assert not (set(f1) & set(f2))
+    expected = ct._test_files(skip_numerics=False, only_numerics=True)
+    assert sorted(f1 + f2) == expected
+
+
+def test_empty_shard_skips_pytest_and_writes_empty_reports(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ct, "_pytest", calls.append)
+    out_junit = tmp_path / "junit.xml"
+    out_flaky = tmp_path / "flaky.json"
+    a = SimpleNamespace(select="docs", skip_numerics=False, only_numerics=False,
+                        nightly=False, shard="99/99",
+                        junit=str(out_junit), flaky_out=str(out_flaky))
+    assert ct.run(a) == 0
+    assert calls == []
+    assert ct.read_junit(out_junit) == {}
+    assert json.loads(out_flaky.read_text()) == {"flaky": []}
+
+
 def _run(tmp_path, monkeypatch, codes, failed, junit=None):
     calls = []
     lastfailed = tmp_path / "lastfailed"
@@ -203,3 +247,81 @@ def test_growth_is_quiet_for_a_small_change():
     base = _cases(10)
     text, notice = ct.growth_report({**base, **_cases(3, prefix="n")}, base)
     assert notice is None and "| tests | 10 | 13 | +3 |" in text
+
+
+def test_merge_combines_shard_junits_and_flaky_records_ignoring_reruns(tmp_path):
+    s1 = tmp_path / "shards" / "junit-3.14-logic"
+    s2 = tmp_path / "shards" / "junit-3.14-numerics-1"
+    s1.mkdir(parents=True)
+    s2.mkdir(parents=True)
+    (s1 / "junit.xml").write_text(
+        '<testsuites><testsuite><testcase classname="tests.a" name="test_ok" time="1.5"/>'
+        '<testcase classname="tests.a" name="test_flaky" time="2.0">'
+        '<failure message="boom">trace</failure></testcase></testsuite></testsuites>'
+    )
+    (s1 / "junit.rerun.xml").write_text(
+        '<testsuites><testsuite><testcase classname="tests.a" name="test_flaky" time="0.5"/>'
+        '</testsuite></testsuites>'
+    )
+    (s1 / "flaky.json").write_text(json.dumps({
+        "flaky": ["tests/a.py::test_flaky"],
+        "messages": {"tests/a.py::test_flaky": "boom"},
+    }))
+    (s2 / "junit.xml").write_text(
+        '<testsuites><testsuite><testcase classname="tests.models.b" name="test_m" time="3.25"/>'
+        '<testcase classname="tests.models.b" name="test_s" time="0.0"><skipped/></testcase>'
+        '</testsuite></testsuites>'
+    )
+    (s2 / "flaky.json").write_text(json.dumps({"flaky": []}))
+
+    out_junit = tmp_path / "junit.xml"
+    out_flaky = tmp_path / "flaky.json"
+    assert ct.merge(SimpleNamespace(in_dir=str(tmp_path / "shards"),
+                                    junit=str(out_junit), flaky_out=str(out_flaky))) == 0
+    cases = ct.read_junit(out_junit)
+    assert cases == {
+        ("tests.a", "test_ok"): ("passed", 1.5),
+        ("tests.a", "test_flaky"): ("failed", 2.0),
+        ("tests.models.b", "test_m"): ("passed", 3.25),
+        ("tests.models.b", "test_s"): ("skipped", 0.0),
+    }
+    assert json.loads(out_flaky.read_text()) == {
+        "flaky": ["tests/a.py::test_flaky"],
+        "messages": {"tests/a.py::test_flaky": "boom"},
+    }
+
+
+def test_merge_handles_missing_shard_dir(tmp_path):
+    out_junit = tmp_path / "junit.xml"
+    out_flaky = tmp_path / "flaky.json"
+    assert ct.merge(SimpleNamespace(in_dir=str(tmp_path / "missing"),
+                                    junit=str(out_junit), flaky_out=str(out_flaky))) == 0
+    assert ct.read_junit(out_junit) == {}
+    assert json.loads(out_flaky.read_text()) == {"flaky": [], "messages": {}}
+
+
+def test_merge_skips_malformed_inputs_and_own_outputs(tmp_path):
+    in_dir = tmp_path / "shards"
+    in_dir.mkdir()
+    (in_dir / "junit-good.xml").write_text(
+        '<testsuites><testsuite><testcase classname="tests.a" name="test_ok" time="1.0"/>'
+        '</testsuite></testsuites>'
+    )
+    (in_dir / "junit-bad-time.xml").write_text(
+        '<testsuites><testsuite><testcase classname="tests.a" name="test_bad" time="nan-x"/>'
+        '</testsuite></testsuites>'
+    )
+    (in_dir / "flaky-bad.json").write_text("null")
+    (in_dir / "flaky-good.json").write_text(json.dumps({"flaky": ["tests/a.py::test_f"]}))
+    out_junit = in_dir / "junit.xml"
+    out_flaky = in_dir / "flaky.json"
+    # Pre-existing outputs inside in_dir must not be ingested into themselves.
+    out_junit.write_text(
+        '<testsuites><testsuite><testcase classname="tests.old" name="test_stale" time="9.0"/>'
+        '</testsuite></testsuites>'
+    )
+    out_flaky.write_text(json.dumps({"flaky": ["tests/old.py::test_stale"]}))
+    assert ct.merge(SimpleNamespace(in_dir=str(in_dir),
+                                    junit=str(out_junit), flaky_out=str(out_flaky))) == 0
+    assert ct.read_junit(out_junit) == {("tests.a", "test_ok"): ("passed", 1.0)}
+    assert json.loads(out_flaky.read_text()) == {"flaky": ["tests/a.py::test_f"], "messages": {}}

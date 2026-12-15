@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """Run the CI test step, keep the flake record, and report suite growth.
 
-  python scripts/ci_tests.py run --select full|docs [--skip-numerics] [--nightly]
+  python scripts/ci_tests.py run --select full|docs [--skip-numerics | --only-numerics] [--shard K/N] [--nightly]
+  python scripts/ci_tests.py merge --in-dir shards [--junit junit.xml] [--flaky-out flaky.json]
   python scripts/ci_tests.py issues --flaky flaky.json --junit junit.xml [--count] [--daily]
   python scripts/ci_tests.py growth --junit junit.xml [--baseline main.xml]
 
 `run` runs pytest once with a junit report. When only tests failed, it
 reruns them alone, serially. A test that passes on the rerun is flaky: the
 step passes with a warning, and its id goes to flaky.json for `issues`.
+`--shard K/N` partitions the selected test files into N size-balanced
+slices and runs slice K (1-indexed).
+
+`merge` combines the per-shard junit.xml and flaky.json files under
+`--in-dir` into one report for `issues`, `growth` and the main baseline.
 
 `issues` opens or reopens one GitHub issue labelled `flaky` per flaky test.
 With `--count` it also counts, for each open issue, the runs where the test
@@ -45,15 +51,96 @@ NOTICE_SECONDS = 60.0
 LABEL = "flaky"
 _ID = re.compile(r"<!-- flaky-id: (.+?) -->")
 _STATE = re.compile(r"<!-- flaky-state: (\{.*?\}) -->")
+_NON_COLLECTED = frozenset({"e2e", "invariant_probes", "comfyui_pack", "fixtures"})
 
 
-def selection(select: str, *, skip_numerics: bool, nightly: bool) -> list[str]:
+def parse_shard(spec: str) -> tuple[int, int]:
+    """Parse a 1-indexed ``K/N`` shard specification."""
+    parts = spec.split("/")
+    if len(parts) != 2:
+        raise ValueError(f"invalid shard {spec!r}; expected K/N (for example 1/2)")
+    try:
+        idx, total = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise ValueError(f"invalid shard {spec!r}; expected integer K/N") from exc
+    if total < 1 or not (1 <= idx <= total):
+        raise ValueError(f"invalid shard {spec!r}; expected 1 <= K <= N")
+    return idx, total
+
+
+def _test_files(*, skip_numerics: bool, only_numerics: bool) -> list[str]:
+    """Sorted test file paths matching pytest's default file patterns."""
+    tests = ROOT / "tests"
+    patterns = ("test_*.py", "*_test.py")
+    if only_numerics:
+        roots = [tests / d for d in NUMERICS if (tests / d).is_dir()]
+        found = {
+            p.relative_to(ROOT).as_posix()
+            for folder in roots
+            for pat in patterns
+            for p in folder.rglob(pat)
+            if "__pycache__" not in p.parts
+        }
+        return sorted(found)
+    excluded = _NON_COLLECTED | (frozenset(NUMERICS) if skip_numerics else frozenset())
+    found = set()
+    for pat in patterns:
+        for p in tests.rglob(pat):
+            if "__pycache__" in p.parts:
+                continue
+            rel = p.relative_to(tests)
+            if len(rel.parts) > 1 and rel.parts[0] in excluded:
+                continue
+            found.add(p.relative_to(ROOT).as_posix())
+    return sorted(found)
+
+
+def _file_size(rel: str) -> int:
+    try:
+        return (ROOT / rel).stat().st_size
+    except OSError:
+        return 0
+
+
+def _shard_files(files: list[str], idx: int, total: int) -> list[str]:
+    """Greedy size-balanced partition of ``files`` into ``total`` disjoint
+    bins; returns bin ``idx`` (1-indexed) grouped by directory so each
+    directory's files stay consecutive."""
+    bins: list[list[str]] = [[] for _ in range(total)]
+    loads = [0] * total
+    for rel in sorted(files, key=lambda r: (-_file_size(r), r)):
+        slot = min(range(total), key=lambda i: (loads[i], i))
+        bins[slot].append(rel)
+        loads[slot] += _file_size(rel)
+    return sorted(bins[idx - 1], key=lambda r: (Path(r).parent.parts, r))
+
+
+def selection(
+    select: str,
+    *,
+    skip_numerics: bool = False,
+    only_numerics: bool = False,
+    nightly: bool = False,
+    shard: str = "",
+) -> list[str]:
     """The pytest arguments that pick the tests, without output options."""
+    if skip_numerics and only_numerics:
+        raise ValueError("cannot combine --skip-numerics and --only-numerics")
     if select == "docs":
-        return sorted(str(p.relative_to(ROOT)) for g in DOCS_TESTS for p in ROOT.glob(g))
+        files = sorted(str(p.relative_to(ROOT)) for g in DOCS_TESTS for p in ROOT.glob(g))
+        if shard:
+            idx, total = parse_shard(shard)
+            files = _shard_files(files, idx, total)
+        return files
     args = [] if nightly else ["-m", "not nightly"]
+    if shard:
+        idx, total = parse_shard(shard)
+        files = _test_files(skip_numerics=skip_numerics, only_numerics=only_numerics)
+        return args + _shard_files(files, idx, total)
     if skip_numerics:
         args += [f"--ignore=tests/{d}" for d in NUMERICS]
+    elif only_numerics:
+        args += [f"tests/{d}" for d in NUMERICS]
     return args
 
 
@@ -116,7 +203,19 @@ def _pytest(args: list[str]) -> int:
 
 
 def run(a) -> int:
-    picked = selection(a.select, skip_numerics=a.skip_numerics, nightly=a.nightly)
+    shard = getattr(a, "shard", "")
+    picked = selection(
+        a.select,
+        skip_numerics=a.skip_numerics,
+        only_numerics=getattr(a, "only_numerics", False),
+        nightly=a.nightly,
+        shard=shard,
+    )
+    if shard and not any(p.endswith(".py") for p in picked):
+        print(f"shard {shard}: no test files assigned", flush=True)
+        merge_junit([], Path(a.junit))
+        Path(a.flaky_out).write_text(json.dumps({"flaky": []}))
+        return 0
     report = ["-q", "-rfE", "--durations=25"]
     LASTFAILED.unlink(missing_ok=True)
     code = _pytest([*report, "-n", "auto", "--dist", "worksteal", f"--junitxml={a.junit}", *picked])
@@ -248,6 +347,81 @@ def growth_report(cases: dict, base: dict | None, *, slowest: int = 25) -> tuple
     return "\n".join(lines), notice
 
 
+def merge_junit(paths: list[Path], out: Path) -> None:
+    """Combine test cases from ``paths`` into one junit XML report at ``out``."""
+    suites = ET.Element("testsuites")
+    suite = ET.SubElement(suites, "testsuite", name="pytest")
+    tests = errors = failures = skipped = 0
+    total_time = 0.0
+    for path in paths:
+        try:
+            tree = ET.parse(path)
+            parsed = []
+            for case in tree.iter("testcase"):
+                parsed.append((case, float(case.get("time") or 0)))
+        except (OSError, ET.ParseError, ValueError) as exc:
+            print(f"warning: skipping unreadable junit report {path}: {exc}", file=sys.stderr)
+            continue
+        for case, elapsed in parsed:
+            suite.append(case)
+            tests += 1
+            tags = {child.tag for child in case}
+            if "error" in tags:
+                errors += 1
+            elif "failure" in tags:
+                failures += 1
+            elif "skipped" in tags:
+                skipped += 1
+            total_time += elapsed
+    suite.set("tests", str(tests))
+    suite.set("errors", str(errors))
+    suite.set("failures", str(failures))
+    suite.set("skipped", str(skipped))
+    suite.set("time", f"{total_time:.3f}")
+    ET.ElementTree(suites).write(out, encoding="utf-8", xml_declaration=True)
+
+
+def merge_flaky(paths: list[Path], out: Path) -> None:
+    """Combine flaky test records from ``paths`` into one JSON file at ``out``."""
+    flaky: set[str] = set()
+    messages: dict[str, str] = {}
+    for path in paths:
+        try:
+            data = json.loads(path.read_text())
+            if not isinstance(data, dict):
+                raise TypeError(f"expected object, got {type(data).__name__}")
+            raw_flaky = data.get("flaky") or []
+            raw_msgs = data.get("messages") or {}
+            if not isinstance(raw_flaky, list) or not isinstance(raw_msgs, dict):
+                raise TypeError("flaky must be a list and messages a dict")
+            flaky.update(str(item) for item in raw_flaky)
+            for nodeid, msg in raw_msgs.items():
+                if msg:
+                    messages.setdefault(str(nodeid), str(msg))
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"warning: skipping unreadable flaky record {path}: {exc}", file=sys.stderr)
+            continue
+    out.write_text(json.dumps({"flaky": sorted(flaky), "messages": messages}))
+
+
+def merge(a) -> int:
+    in_dir = Path(a.in_dir)
+    out_junit = Path(a.junit)
+    out_flaky = Path(a.flaky_out)
+    skip = {out_junit.resolve(), out_flaky.resolve()}
+    junits = sorted(
+        p for p in in_dir.rglob("junit*.xml")
+        if not p.name.endswith(".rerun.xml") and p.resolve() not in skip
+    )
+    flakys = sorted(
+        p for p in in_dir.rglob("flaky*.json")
+        if p.resolve() not in skip
+    )
+    merge_junit(junits, out_junit)
+    merge_flaky(flakys, out_flaky)
+    return 0
+
+
 def growth(a) -> int:
     cases = read_junit(Path(a.junit))
     base = read_junit(Path(a.baseline)) if a.baseline and Path(a.baseline).exists() else None
@@ -264,9 +438,15 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("run")
     r.add_argument("--select", choices=["full", "docs"], default="full")
     r.add_argument("--skip-numerics", action="store_true")
+    r.add_argument("--only-numerics", action="store_true")
+    r.add_argument("--shard", default="", help="1-indexed K/N file slice to run")
     r.add_argument("--nightly", action="store_true", help="also run the tests marked nightly")
     r.add_argument("--junit", default="junit.xml")
     r.add_argument("--flaky-out", default="flaky.json")
+    m = sub.add_parser("merge")
+    m.add_argument("--in-dir", required=True, help="folder holding per-shard junit and flaky files")
+    m.add_argument("--junit", default="junit.xml")
+    m.add_argument("--flaky-out", default="flaky.json")
     i = sub.add_parser("issues")
     i.add_argument("--flaky", default="flaky.json")
     i.add_argument("--junit", default="junit.xml")
@@ -277,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--junit", default="junit.xml")
     g.add_argument("--baseline", default="")
     a = ap.parse_args(argv)
-    return {"run": run, "issues": issues, "growth": growth}[a.cmd](a)
+    return {"run": run, "merge": merge, "issues": issues, "growth": growth}[a.cmd](a)
 
 
 if __name__ == "__main__":

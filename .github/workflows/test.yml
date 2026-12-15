@@ -49,26 +49,34 @@ jobs:
     # Xcode 26.5 SDK miscompile workaround) - an older runner can't install
     # them and would fall back to compiling the Metal extension from sdist.
     runs-on: macos-26
-    # The 3.14 leg also runs pyright and builds the guest entry.
-    timeout-minutes: ${{ matrix.python-version == '3.14' && 90 || 45 }}
+    # Daily full runs include nightly tests; sharded legs split the suite.
+    timeout-minutes: ${{ matrix.shard == 'full' && 90 || 60 }}
     permissions:
       contents: read
-      # Flake issues, and the main baseline the growth report compares with.
+      # Flake issues on unsharded legs.
       issues: write
-      actions: read
     strategy:
       fail-fast: false
       matrix:
-        # A pull request runs 3.11, the requires-python floor, and 3.14, what
-        # uv and pipx select by default. A push to main runs 3.14. The daily
-        # schedule runs 3.12 and 3.13 with the nightly tests.
-        python-version: ${{ fromJSON(github.event.schedule == '0 7 * * *' && '["3.12", "3.13"]' || github.event_name == 'push' && '["3.14"]' || '["3.11", "3.14"]') }}
+        # A pull request runs 3.11 (logic only), the requires-python floor,
+        # and 3.14, what uv and pipx select by default, split into two
+        # shards (logic and numerics). A push to main runs both 3.14 shards.
+        # The daily schedule runs 3.12 and 3.13 with the nightly tests.
+        include: ${{ fromJSON(github.event.schedule == '0 7 * * *' && '[{"python-version":"3.12","shard":"full"},{"python-version":"3.13","shard":"full"}]' || github.event_name == 'push' && '[{"python-version":"3.14","shard":"logic"},{"python-version":"3.14","shard":"numerics"}]' || '[{"python-version":"3.11","shard":"logic"},{"python-version":"3.14","shard":"logic"},{"python-version":"3.14","shard":"numerics"}]') }}
     env:
       CODE: ${{ needs.changes.outputs.code }}
-      # A docs-only change runs only the 3.14 leg: the docs tests and the
-      # arch-coverage check, after the full install the docs tests need.
-      # The other leg skips every step after checkout, so its check passes.
-      RUN: ${{ needs.changes.outputs.code == 'true' || matrix.python-version == '3.14' }}
+      # A docs-only change runs only the 3.14 logic leg: the docs tests and
+      # the arch-coverage check, after the full install the docs tests need.
+      # The other legs skip every step after checkout, so their checks pass.
+      RUN: ${{ needs.changes.outputs.code == 'true' || (matrix.python-version == '3.14' && matrix.shard == 'logic') }}
+      # Non-numerics legs run the container tests and build the guest entry.
+      NEED_RUST: ${{ needs.changes.outputs.code == 'true' && (matrix.shard == 'logic' || matrix.shard == 'full') }}
+      # Packaging and coverage checks run once per Python version, not on
+      # the numerics shard.
+      CHECK_PKG: ${{ matrix.shard == 'logic' || matrix.shard == 'full' }}
+      # Code runs on 3.14 split across shards; test-summary merges their
+      # reports for flake issues, suite growth and the junit-3.14 baseline.
+      SHARDED: ${{ needs.changes.outputs.code == 'true' && matrix.python-version == '3.14' }}
       DAILY: ${{ github.event.schedule == '0 7 * * *' }}
     steps:
       - uses: actions/checkout@v6
@@ -82,10 +90,10 @@ jobs:
         # Part of the Rust cache key, so a new stable release replaces the
         # cached toolchain within a week.
         id: week
-        if: env.CODE == 'true'
+        if: env.NEED_RUST == 'true'
         run: echo "week=$(date +%G-%V)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
-        if: env.CODE == 'true'
+        if: env.NEED_RUST == 'true'
         with:
           path: |
             ~/.rustup/toolchains
@@ -98,7 +106,7 @@ jobs:
         # The channel and target match rust-toolchain.toml, which a test
         # checks. Naming them keeps an older rustup from failing on a bare
         # `rustup toolchain install`.
-        if: env.CODE == 'true'
+        if: env.NEED_RUST == 'true'
         working-directory: crates/gmlx-entry
         run: |
           rustup toolchain install stable --profile minimal --target aarch64-unknown-linux-musl
@@ -122,7 +130,7 @@ jobs:
         # importorskip only true optionals, never gmlx itself.
         run: python -c "import gmlx, gmlx.commands.cli, gmlx.serve.server, gmlx.serve.patches, gmlx.spec.engine, gmlx.spec.speculative"
       - name: Wheel completeness
-        if: env.RUN == 'true'
+        if: env.RUN == 'true' && env.CHECK_PKG == 'true'
         # The editable install above can't catch packaging drops: build the
         # wheel (via sdist, so a stale build/ dir can't leak deleted modules
         # into it) and require it to ship exactly the tracked package modules,
@@ -172,20 +180,20 @@ jobs:
       - name: Arch coverage doc
         # docs/arch-coverage.md is generated; a new arch must not leave the
         # committed doc lying about what loads.
-        if: env.RUN == 'true'
+        if: env.RUN == 'true' && env.CHECK_PKG == 'true'
         run: python scripts/check-coverage.py --check --strict
       - name: Type check (pyright)
         # pyright checks gmlx's calls into the copied mlx-vlm and mlx-lm, whose
         # imports of mlx, transformers and the rest only this job installs, not
         # the deps-free lint job. One interpreter is enough: the checked
         # surface does not vary by Python version.
-        if: env.CODE == 'true' && matrix.python-version == '3.14'
+        if: env.CODE == 'true' && matrix.python-version == '3.14' && matrix.shard == 'logic'
         run: |
           pip install --group lint
           python scripts/check_static.py --typed
       - name: Build the guest entry
         # Once, before the tests, so their workers do not each build it.
-        if: env.CODE == 'true'
+        if: env.NEED_RUST == 'true'
         run: echo "GMLX_ENTRY_BIN=$(python scripts/build_guest_entry.py --native | tail -1)" >> "$GITHUB_ENV"
       - name: Run CPU logic tests
         if: env.RUN == 'true'
@@ -193,19 +201,27 @@ jobs:
           # Hosted runners have no dependable Metal device; the conftest flips
           # the default device to CPU when this is set.
           KQUANT_FORCE_CPU: "1"
+          # xdist already runs one worker per core; keep BLAS, OpenMP and
+          # mlx-kquant's CPU pool single-threaded inside each worker.
+          OMP_NUM_THREADS: "1"
+          VECLIB_MAXIMUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          KQ_CPU_THREADS: "1"
         # One worker per core. Tests that fail are rerun alone; one that then
         # passes is flaky, which warns instead of failing the step.
         run: >-
           python scripts/ci_tests.py run
           --select ${{ env.CODE == 'true' && 'full' || 'docs' }}
-          ${{ matrix.python-version == '3.11' && '--skip-numerics' || '' }}
+          ${{ env.CODE == 'true' && matrix.shard == 'logic' && '--skip-numerics' || '' }}
+          ${{ env.CODE == 'true' && matrix.shard == 'numerics' && '--only-numerics' || '' }}
           ${{ env.DAILY == 'true' && '--nightly' || '' }}
       - name: Flake issues
         # One issue per flaky test. A push to main and the daily 3.13 leg
         # also count green runs towards closing the open ones. A fork's
-        # token cannot write issues.
+        # token cannot write issues. Sharded 3.14 runs report once in
+        # test-summary after merging the shards.
         if: >-
-          always() && env.RUN == 'true'
+          always() && env.RUN == 'true' && env.SHARDED != 'true'
           && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -218,28 +234,20 @@ jobs:
           if [ "$EVENT" = push ] || { [ "$DAILY" = true ] && [ "$PY" = 3.13 ]; }; then args+=(--count); fi
           if [ "$DAILY" = true ] && [ "$PY" = 3.13 ]; then args+=(--daily); fi
           python scripts/ci_tests.py issues --run-url "$RUN_URL" "${args[@]}"
-      - name: Suite growth
-        # The test count and test time against the newest main run that
-        # uploaded a full 3.14 report.
-        if: always() && env.CODE == 'true' && matrix.python-version == '3.14' && github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          for run in $(gh run list --workflow test.yml --branch main --event push --status success \
-                         --limit 10 --json databaseId --jq '.[].databaseId'); do
-            if gh run download "$run" --name junit-3.14 --dir baseline 2>/dev/null; then break; fi
-          done
-          python scripts/ci_tests.py growth --junit junit.xml --baseline baseline/junit.xml
       - uses: actions/upload-artifact@v7
         # A docs-only run's report is named apart, so it is never a baseline.
+        # Sharded 3.14 legs upload per-shard reports with flaky.json for
+        # test-summary to merge into junit-3.14.
         if: always() && env.RUN == 'true'
         with:
-          name: junit-${{ matrix.python-version }}${{ env.CODE != 'true' && '-docs' || '' }}
-          path: junit*.xml
+          name: junit-${{ matrix.python-version }}${{ env.SHARDED == 'true' && format('-{0}', matrix.shard) || (env.CODE != 'true' && '-docs' || '') }}
+          path: |
+            junit*.xml
+            flaky.json
           if-no-files-found: ignore
+          overwrite: true
       - name: No stock mlx-vlm or mlx-lm
-        if: env.RUN == 'true'
+        if: env.RUN == 'true' && env.CHECK_PKG == 'true'
         # No requirement of gmlx with all its extras installs mlx-vlm, mlx-lm
         # or mlx-embeddings, which requires a stock mlx-vlm, and the copy's
         # version files name the releases the manifest records.
@@ -267,6 +275,67 @@ jobs:
                 ", ".join(f"{p} {i['version']}"
                           for p, i in manifest["packages"].items()))
           EOF
+
+  test-summary:
+    # Merges the sharded 3.14 reports once the test legs end, updates flake
+    # issues, posts suite growth on pull requests, and uploads junit-3.14.
+    needs: [changes, test]
+    if: >-
+      ${{ always() && !cancelled() && github.ref_type != 'tag'
+      && needs.changes.outputs.code == 'true'
+      && (github.event_name == 'pull_request' || github.event_name == 'push') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: junit-3.14-*
+          path: shards
+      - name: Merge shard reports
+        run: python3 scripts/ci_tests.py merge --in-dir shards --junit junit.xml --flaky-out flaky.json
+      - name: Flake issues
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          args=()
+          if [ "$EVENT" = push ]; then args+=(--count); fi
+          python3 scripts/ci_tests.py issues --run-url "$RUN_URL" "${args[@]}"
+      - name: Suite growth
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          found=0
+          if [ -d shards ]; then
+            found=$(find shards -name 'junit.xml' | wc -l | tr -d ' ')
+          fi
+          if [ "$found" -lt 2 ] || [ ! -f junit.xml ]; then
+            echo "### Test suite size" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "Skipped: expected 2 shard reports, found $found." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          for run in $(gh run list --workflow test.yml --branch main --event push --status success \
+                         --limit 10 --json databaseId --jq '.[].databaseId'); do
+            if gh run download "$run" --name junit-3.14 --dir baseline 2>/dev/null; then break; fi
+          done
+          python3 scripts/ci_tests.py growth --junit junit.xml --baseline baseline/junit.xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: junit-3.14
+          path: junit.xml
+          if-no-files-found: ignore
+          overwrite: true
 
   guest-entry:
     # The static Linux binary `gmlx launch --container` ships, built the way

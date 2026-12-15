@@ -156,11 +156,11 @@ this Mac and on GitHub.
 
 | Event | Test legs |
 |-------|-----------|
-| Pull request that changes code | `test (3.14)` runs the whole suite, pyright and the wheel checks. `test (3.11)` runs it without the numerics folders. |
-| Pull request that changes only docs | `test (3.14)` runs the docs tests. `test (3.11)` passes without running. |
+| Pull request that changes code | `test (3.14, logic)` (pyright, wheel), `test (3.14, numerics)`, `test-summary` and `test (3.11, logic)` (non-numerics). |
+| Pull request that changes only docs | `test (3.14, logic)` runs the docs tests. The other test legs pass without running. |
 | Pull request that changes the ComfyUI pack | Adds `comfyui-pack (pin)`. |
-| Push to main | `test (3.14)`. |
-| Daily | `test (3.12)` and `test (3.13)` with the nightly tests, and the stress run. |
+| Push to main | `test (3.14, logic)`, `test (3.14, numerics)` and `test-summary`. |
+| Daily | `test (3.12, full)` and `test (3.13, full)` with the nightly tests, and the stress run. |
 | Weekly | The drift report and the four ComfyUI pack legs. |
 | Release tag | Three ComfyUI pack legs. |
 
@@ -194,6 +194,7 @@ and the full gate run it.
 
 ## Suite growth
 
-The `test (3.14)` leg of a pull request compares its test count and test
-time with the last run on main, in the job summary. A notice in the check
-names a change of 100 tests or more, or 60 seconds or more of new tests.
+The `test-summary` job of a pull request merges the 3.14 shard reports and
+compares their test count and test time with the last run on main, in the
+job summary. A notice in the check names a change of 100 tests or more, or
+60 seconds or more of new tests.
