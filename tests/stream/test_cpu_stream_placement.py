@@ -198,14 +198,18 @@ def _nativefp_weights():
 
 @functools.cache
 def _affine_weights(mlp, bias):
-    mx.random.seed(5)
-    base = SwitchMLP(D, INTER, E) if mlp else SwitchGLU(D, INTER, E, bias=bias)
+    """Affine 4-bit stacks from fixed keys, drawn as SwitchLinear draws its
+    weights, with its zero bias, and no draw from the global key."""
     names = ("fc1", "fc2") if mlp else ("gate_proj", "up_proj", "down_proj")
     out = []
-    for name in names:
-        q = getattr(base, name).to_quantized(group_size=64, bits=4)
-        mx.eval(q.parameters())
-        out.append((name, q.weight, q.scales, q.biases, q.get("bias")))
+    for i, name in enumerate(names):
+        o, k = (D, INTER) if name in ("down_proj", "fc2") else (INTER, D)
+        scale = (1 / k) ** 0.5
+        w = mx.random.uniform(-scale, scale, (E, o, k), key=mx.random.key(61 + i))
+        q, sc, bs = mx.quantize(w, group_size=64, bits=4)
+        b = mx.zeros((E, o)) if bias else None
+        mx.eval(q, sc, bs, *([b] if b is not None else []))
+        out.append((name, q, sc, bs, b))
     return tuple(out)
 
 
@@ -500,7 +504,7 @@ def test_the_cpu_expert_forward_gives_the_bits_of_the_cpu_scope(monkeypatch, kin
 
 @pytest.mark.parametrize("base", ["lm", "vlm", "vlm-routed"])
 @pytest.mark.parametrize("on", [True, False])
-@pytest.mark.parametrize("rows", [1, 4, 32, 64])
+@pytest.mark.parametrize("rows", [1, 4, 32, 300])
 def test_a_streamed_expert_lora_on_half_stacks_runs_at_float32(monkeypatch, rows, on,
                                                                base):
     """MLX's CPU gather_mm is float32-only: on BF16 stacks the forward
