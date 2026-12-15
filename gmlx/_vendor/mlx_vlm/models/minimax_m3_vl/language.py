@@ -571,6 +571,10 @@ def _minimax_memory_profile(c, token_count):
 class MiniMaxM3KVCache:
     memory_profile = _minimax_memory_profile
     step = KVCache.step
+    # gmlx: the index stream has no quantized form. Under --kv-bits the
+    # layer batches fp16 (MiniMaxM3BatchKVCache) and the plain layers
+    # quantize, where the batch constructor refused every request.
+    kv_quant_unsupported = True
 
     def __init__(self):
         self.kv_cache = KVCache()
@@ -1535,9 +1539,11 @@ class MiniMaxAttention(nn.Module):
                     q_positions,
                 )
         else:
-            mask = self._normalize_attention_mask(
-                mask, B, L, keys.shape[2], causal=True
-            )
+            # gmlx: a quantized cache hands back (packed, scales, biases) for
+            # each side; the packed keys carry the length. The dense layers
+            # raised on it under --kv-bits.
+            n_keys = (keys[0] if isinstance(keys, tuple) else keys).shape[2]
+            mask = self._normalize_attention_mask(mask, B, L, n_keys, causal=True)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask

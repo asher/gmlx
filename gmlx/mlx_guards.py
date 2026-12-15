@@ -14,7 +14,7 @@ import mlx.core as mx
 def addmm(c: mx.array, a: mx.array, b: mx.array) -> mx.array:
     """``mx.addmm(c, a, b)``, which is ``c + a @ b`` as one op.
 
-    On a GPU stream of mlx 0.32.2 and 0.32.3 the op misreads a ``c`` of
+    On a GPU stream of mlx 0.32.2 to 0.32.5 the op misreads a ``c`` of
     one column and more than one row when its values are not one element
     apart in memory, or when its strides say so: a column of a wider array,
     or a transposed row. Such a ``c`` goes in dense with the strides of its
@@ -58,7 +58,8 @@ def concatenate(arrays, axis: int = 0) -> mx.array:
 
     On a GPU stream of mlx 0.32.3 the op copies each input into a view of
     the output that has the output's strides and the input's element
-    count, and picks 32-bit offsets from that count. In an output of more
+    count, and picks 32-bit offsets from that count (0.32.5 fixes it; the
+    guard stays until an A/B on the callers' shapes). In an output of more
     than 2^31 elements, each input element whose offset from the start of
     its view passes INT32_MAX is written 2^32 elements below its place,
     outside the output, and its place keeps what the memory held. Such an
@@ -89,7 +90,8 @@ def pad(x: mx.array, pad_width, constant_values=0) -> mx.array:
 
     On a GPU stream of mlx 0.32.3 the op fills the output and copies x
     into a view of it that has the output's strides and x's element count,
-    with 32-bit offsets picked from that count. In an output of more than
+    with 32-bit offsets picked from that count (0.32.5 fixes it; the guard
+    stays until an A/B on the callers' shapes). In an output of more than
     2^31 elements, each element of x whose offset from the start of its
     view passes INT32_MAX is written 2^32 elements below its place,
     outside the output, and its place keeps the fill. Such an output is
@@ -110,9 +112,10 @@ def floor_divide(a: mx.array, k: int) -> mx.array:
     """``a // k`` for an integer array and a Python int.
 
     mlx 0.32.3 builds integer floor division as a divide and a sign fix
-    of seven more ops, each its own GPU kernel. For an unsigned ``a``
-    and a positive ``k`` the same ops run here as one compiled kernel,
-    so the values are the stock op's. Anything else is the stock op."""
+    of seven more ops, each its own GPU kernel; 0.32.5 builds one. For an
+    unsigned ``a`` and a positive ``k`` the same ops run here as one
+    compiled kernel, so the values are the stock op's. Anything else is
+    the stock op."""
     if k <= 0 or not mx.issubdtype(a.dtype, mx.unsignedinteger):
         return a // k
     f = _FLOOR_DIV.get(k)
@@ -125,11 +128,11 @@ def layer_norm(x: mx.array, eps: float) -> mx.array:
     """``mx.fast.layer_norm(x, None, None, eps)``: ``x`` normalized over
     its last axis, in its dtype.
 
-    On the CPU stream of mlx 0.32.3 the op, like every CPU reduction,
-    adds a row in float32 one element after another, so its error grows
-    with the row: 4e-6 relative at 524,288 elements against 5e-8 on the
-    GPU. There the statistics are taken in float64, which the CPU
-    reduces exactly enough. On a GPU stream it is the stock op."""
+    On the CPU stream of mlx 0.32.3 and 0.32.5 the op, like every CPU
+    reduction, adds a row in float32 one element after another, so its
+    error grows with the row: 4e-6 relative at 524,288 elements against
+    5e-8 on the GPU. There the statistics are taken in float64, which the
+    CPU reduces exactly enough. On a GPU stream it is the stock op."""
     if mx.default_device() != mx.cpu:
         return mx.fast.layer_norm(x, None, None, eps)
     f = x.astype(mx.float64)

@@ -745,7 +745,10 @@ def test_a_hy4_dfly2_pair_past_the_budget_stays_in_memory_when_ram_holds_it(
     # one streams the experts and says it tipped them.
     drafter = _dfly2_file(tmp_path)
     monkeypatch.setattr(cli, "_has_native_mtp_head", lambda p: False)
-    monkeypatch.setattr(cli, "_companion_drafter", lambda p: drafter)
+    # The companion the load finds, which the wire check prices
+    # (discovery.speculative_drafter_bytes) and the auto path takes.
+    monkeypatch.setattr("gmlx.load.discovery.companion_drafter",
+                        lambda model_type, p: drafter)
     monkeypatch.delenv("GMLX_DRAFT_HEAD", raising=False)
     path = header(70e9, experts=60e9, budget_bytes=70.3e9, room=0)
     _box(host_box.mac(128)[0], unwired=unwired)
@@ -768,6 +771,22 @@ def test_a_hy4_dfly2_pair_past_the_budget_stays_in_memory_when_ram_holds_it(
             "GB, past the 70.3 GB budget. The 0.4 GB MTP drafter asked for "
             "tips them over, and without it they stay in memory. "
             "GMLX_OVERCOMMIT=1")
+
+
+def test_a_dfly2_companion_holds_the_experts_whatever_head_the_header_names(
+        tmp_path, monkeypatch):
+    # A companion-only target whose header declares a head drafts with the
+    # companion the load finds, so that drafter is the one that decides.
+    import gmlx.load.discovery as discovery
+
+    drafter = _dfly2_file(tmp_path)
+    monkeypatch.setattr(cli, "_has_native_mtp_head", lambda p: True)
+    monkeypatch.setattr(discovery, "header_model_type", lambda p: "hy_v4")
+    monkeypatch.setattr(discovery, "companion_drafter",
+                        lambda model_type, p: drafter)
+    assert cli._drafter_holds_experts(_args("hy4.gguf"), "hy4.gguf") is True
+    assert cli._drafter_holds_experts(
+        _args("hy4.gguf", native_mtp=True), "hy4.gguf") is False
 
 
 @pytest.mark.parametrize("image", ["", "cat.png"])
@@ -869,6 +888,90 @@ def test_the_companion_files_count_in_the_wire(header, tmp_path):
     args = _args(path, mmproj=str(big))
     cli.preload_wire_check(args, depth=None)
     assert args.stream_experts is True       # 72 > 71.3
+
+
+def _headed_gguf(path, arch, kv, shape=(64, 4)):
+    """A GGUF of ``arch`` with the uint32 keys ``kv`` and one float32
+    tensor of ``shape``."""
+    import numpy as np
+    from gguf import GGUFWriter
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w = GGUFWriter(str(path), arch)
+    for k, v in kv.items():
+        w.add_uint32(k, v)
+    w.add_tensor("token_embd.weight", np.zeros(shape, np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+def _dsv4_beside_its_mtp_folder(tmp_path):
+    """A DeepSeek-V4 GGUF whose header declares a head, and its DSpark
+    drafter in MTP/ beside it: ``(target, drafter)``."""
+    folder = tmp_path / "DeepSeek-V4-Flash-GGUF"
+    target = _headed_gguf(folder / "DeepSeek-V4-Flash-Q4_K_M.gguf", "deepseek4",
+                          {"deepseek4.embedding_length": 4096,
+                           "deepseek4.nextn_predict_layers": 1})
+    drafter = _headed_gguf(folder / "MTP" / "DeepSeek-V4-Flash-DSpark-Q8_0.gguf",
+                           "deepseek4-dspark",
+                           {"deepseek4-dspark.embedding_length": 4096})
+    return target, drafter
+
+
+def test_a_run_prices_the_drafter_it_names_over_the_one_in_mtp(
+        monkeypatch, tmp_path):
+    # --draft-gguf beside a model whose MTP/ folder holds another
+    # drafter: the load takes the named file, so the run prices it.
+    import gmlx.load.discovery as discovery
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target, found = _dsv4_beside_its_mtp_folder(tmp_path)
+    named = _headed_gguf(tmp_path / "other" / "DeepSeek-V4-Flash-DSpark-BF16.gguf",
+                         "deepseek4-dspark",
+                         {"deepseek4-dspark.embedding_length": 4096},
+                         shape=(512, 64))
+    want = discovery.drafter_resident_bytes(named)
+    assert want != discovery.drafter_resident_bytes(found)
+    args = cli._build_parser().parse_args([target, "--draft-gguf", named])
+    assert cli._drafter_bytes(args, target) == want
+
+
+def test_native_mtp_on_deepseek_v4_prices_the_drafter_its_load_takes(
+        monkeypatch, tmp_path):
+    # --native-mtp drops a named drafter, and a DeepSeek-V4 load still
+    # drafts from the one in MTP/, never from a head, so the run prices
+    # that file.
+    import gmlx.load.discovery as discovery
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target, drafter = _dsv4_beside_its_mtp_folder(tmp_path)
+    args = cli._build_parser().parse_args([target, "--native-mtp"])
+    assert cli._drafter_bytes(args, target) == discovery.drafter_resident_bytes(drafter)
+    assert discovery.drafter_resident_bytes(drafter) > 0
+
+
+def test_a_run_counts_the_drafter_its_load_finds_in_an_mtp_folder(
+        header, monkeypatch, tmp_path):
+    # DeepSeek-V4 whose header declares a head, its 2 GiB DSpark drafter
+    # in MTP/ beside it: a run with no flag loads that drafter, as its
+    # load finds it, not NextN blocks the model does not carry. The
+    # experts fit alone and not beside it, so the auto drafter goes.
+    import gmlx.load.discovery as discovery
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target, drafter = _dsv4_beside_its_mtp_folder(tmp_path)
+    with open(drafter, "r+b") as f:
+        f.truncate(2 * GiB)
+    header(70 * GiB, experts=60 * GiB, budget_bytes=200 * GiB, room=0)
+    _box(host_box.mac(128)[0], unwired=75 * GiB)
+    args = _args(target)
+    cli.preload_wire_check(args, depth=None)
+    assert args.stream_experts is False      # 72 > 71.3, 70 <= 71.3
+    assert getattr(args, "no_speculative", False) is True
+    assert cli.bare_run_drafter_bytes(target) == discovery.drafter_resident_bytes(drafter)
 
 
 # --- the run's room depth ---------------------------------------------------

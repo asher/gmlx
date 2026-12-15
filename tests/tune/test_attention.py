@@ -91,6 +91,47 @@ def test_bf16_inputs_track_the_reference():
     _check(q, k, v, "causal", block=16, atol=2e-2, rtol=2e-2)
 
 
+def _bool_mask(T=33):
+    causal = np.tril(np.ones((T, T), dtype=bool))
+    valid = np.ones((2, T), dtype=bool)
+    valid[1, 25:] = False
+    return mx.array(causal[None, None] & valid[:, None, None, :])
+
+
+@pytest.mark.parametrize("Hkv", [2, 8])
+@pytest.mark.parametrize("mask", [None, "causal", "bool", "additive"])
+def test_unfused_attention_with_sinks_matches_mlx(mask, Hkv):
+    """The routed form of a training call with sinks against MLX's own
+    unfused path (the CPU), outputs and the gradients of q, k, v and the
+    sinks."""
+    from gmlx.tune.attention import unfused_attention
+
+    q, k, v = _inputs(Hkv=Hkv, Tq=33, Tk=33)
+    if mask == "bool":
+        mask = _bool_mask()
+    elif mask == "additive":
+        r = np.random.default_rng(3)
+        mask = mx.array((r.standard_normal((2, 8, 33, 33)) * 0.5).astype(np.float32))
+    sinks = mx.array(np.random.default_rng(4).standard_normal(8).astype(np.float32))
+    w = mx.array(np.random.default_rng(1).standard_normal((2, 8, 33, 32)).astype(np.float32))
+
+    def ref(q, k, v, s):
+        return (mx.fast.scaled_dot_product_attention(
+            q, k, v, scale=0.2, mask=mask, sinks=s) * w).sum()
+
+    def ours(q, k, v, s):
+        return (unfused_attention(q, k, v, scale=0.2, mask=mask, sinks=s) * w).sum()
+
+    g0 = mx.value_and_grad(ref, argnums=(0, 1, 2, 3))(q, k, v, sinks)
+    g1 = mx.value_and_grad(ours, argnums=(0, 1, 2, 3))(q, k, v, sinks)
+    mx.eval(g0, g1)
+    assert np.allclose(_np(g0[0]), _np(g1[0]), rtol=1e-5)
+    for name, a, b in zip(("q", "k", "v", "sinks"), g0[1], g1[1]):
+        a, b = _np(a), _np(b)
+        assert np.abs(a).max() > 0, name
+        assert np.allclose(a, b, atol=1e-5 * np.abs(a).max(), rtol=1e-5), name
+
+
 def test_nothing_quadratic_survives_the_forward():
     """The forward returns only the output; the custom vjp sees primals,
     the output and the lse, so a T x T array never sits on the tape."""
@@ -100,6 +141,11 @@ def test_nothing_quadratic_survives_the_forward():
 
 
 def test_installer_routes_training_calls_only(monkeypatch):
+    """Training calls take the blocked route, short ones too. With
+    GMLX_TRAIN_BLOCKED_ATTN=0 a call of 8 queries or fewer takes the unfused
+    ops (mlx 0.32.5's vector kernels have no backward) and a longer one the
+    original attention. Eval calls reach the original attention."""
+    import gmlx.tune.attention as attention
     from gmlx._vendor.mlx_lm.models import llama
     from gmlx._vendor.mlx_lm.models.llama import ModelArgs
 
@@ -107,13 +153,25 @@ def test_installer_routes_training_calls_only(monkeypatch):
                      intermediate_size=64, num_attention_heads=4,
                      num_key_value_heads=2, rms_norm_eps=1e-5, vocab_size=64)
     model = llama.Model(args)
-    calls = []
+    calls, blocked, unfused = [], [], []
     orig = llama.scaled_dot_product_attention
+    orig_blocked = attention.blocked_attention
+    orig_unfused = attention.unfused_attention
 
     def spy(*a, **kw):
         calls.append(kw.get("cache", a[3] if len(a) > 3 else None))
         return orig(*a, **kw)
 
+    def spy_blocked(queries, *a, **kw):
+        blocked.append(queries.shape[-2])
+        return orig_blocked(queries, *a, **kw)
+
+    def spy_unfused(queries, *a, **kw):
+        unfused.append(queries.shape[-2])
+        return orig_unfused(queries, *a, **kw)
+
+    monkeypatch.setattr(attention, "blocked_attention", spy_blocked)
+    monkeypatch.setattr(attention, "unfused_attention", spy_unfused)
     llama.scaled_dot_product_attention = spy
     try:
         restore = install_training_attention(model)
@@ -123,16 +181,21 @@ def test_installer_routes_training_calls_only(monkeypatch):
         y_train = model(ids)
         mx.eval(y_train)
         assert calls == [], "training call reached the original attention"
+        assert blocked == [5] and unfused == [], "a short training call left the blocked route"
         model.eval()
         y_eval = model(ids)
         mx.eval(y_eval)
         assert len(calls) == 1, "eval call did not reach the original attention"
         assert np.allclose(_np(y_train), _np(y_eval), atol=1e-4)
-        # the switch sends training calls to the original attention too
+        # the switch sends training calls to the original attention too,
+        # but those of 8 queries or fewer to the unfused ops
         monkeypatch.setenv("GMLX_TRAIN_BLOCKED_ATTN", "0")
         model.train()
-        mx.eval(model(ids))
+        mx.eval(model(mx.array([list(range(1, 9))])))
+        assert unfused == [8] and len(calls) == 1, "a short call reached the original attention"
+        mx.eval(model(mx.array([list(range(1, 10))])))
         assert len(calls) == 2, "GMLX_TRAIN_BLOCKED_ATTN=0 kept the blocked route"
+        assert blocked == [5] and unfused == [8], "a 9 query call left the original attention"
         monkeypatch.delenv("GMLX_TRAIN_BLOCKED_ATTN")
         restore()
         assert llama.scaled_dot_product_attention is spy

@@ -174,18 +174,18 @@ def gated_delta_update_chunked(q, k, v, a, b, A_log, dt_bias, state=None,
                              tiled=tiled, log_g=log_g)
 
 
-_F32_GEMM_EXACT: dict[str, bool] = {}   # per default device: a suite moves between devices
+_F32_GEMM_EXACT: dict = {}   # per default device and TF32 setting
 _TF32_WARNED = False
 
 
 def f32_gemm_exact() -> bool:
     """True when the default device multiplies float32 matrices at float32
     precision. MLX runs float32 GEMM through the tensor cores at TF32
-    precision on M5-class GPUs unless ``MLX_ENABLE_TF32=0`` is set before
-    the first matmul, and the chunked rule feeds that rounding back
-    through its state carry until the state diverges, so the training scan
-    measures each device once against a CPU product."""
-    key = str(mx.default_device())
+    precision on M5-class GPUs unless ``MLX_ENABLE_TF32`` is 0 for the
+    calling thread, and the chunked rule feeds that rounding back through
+    its state carry until the state diverges, so the training scan
+    measures each device and setting once against a CPU product."""
+    key = (str(mx.default_device()), bool(mx.config.get("MLX_ENABLE_TF32", 1)))
     hit = _F32_GEMM_EXACT.get(key)
     if hit is None:
         a = mx.random.normal((64, 64), key=mx.random.key(0))

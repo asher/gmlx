@@ -19,10 +19,10 @@ pytestmark = pytest.mark.skipif(
 HEADS, KV_HEADS = 8, 2
 
 
-def _score_bytes(dim, q_len, k_len, mask):
+def _score_bytes(dim, q_len, k_len, mask, heads=HEADS):
     """Peak bytes one prefill chunk allocates beyond its inputs."""
     mx.random.seed(0)
-    q = mx.random.normal((1, HEADS, q_len, dim)).astype(mx.bfloat16)
+    q = mx.random.normal((1, heads, q_len, dim)).astype(mx.bfloat16)
     k = mx.random.normal((1, KV_HEADS, k_len, dim)).astype(mx.bfloat16)
     v = mx.random.normal((1, KV_HEADS, k_len, dim)).astype(mx.bfloat16)
     if mask == "array":
@@ -42,8 +42,8 @@ def _score_bytes(dim, q_len, k_len, mask):
     return extra
 
 
-def _dense(q_len, k_len):
-    return HEADS * q_len * k_len * 2
+def _dense(q_len, k_len, heads=HEADS):
+    return heads * q_len * k_len * 2
 
 
 @pytest.fixture(autouse=True)
@@ -70,11 +70,15 @@ def test_fused_width_allocates_no_scores(dim, k_len, mask):
 @pytest.mark.parametrize("mask", ["causal", "array"])
 @pytest.mark.parametrize("dim", [256])
 def test_one_row_under_the_fused_width_materializes(dim, mask):
+    # The table holds for every head count. MLX 0.32.5 also fuses 512 rows
+    # or more at 8 query heads or more, which the table prices dense; at 4
+    # heads (a small gemma) 1024 rows is still the narrowest.
     rows = pd.fused_min_rows(dim)
     if not rows:
         pytest.skip(f"head dim {dim} is not fused on mlx {mx.__version__}")
     q_len, k_len = rows - 1, 16384
-    assert _score_bytes(dim, q_len, k_len, mask) > 0.5 * _dense(q_len, k_len)
+    assert _score_bytes(dim, q_len, k_len, mask, heads=4) > (
+        0.5 * _dense(q_len, k_len, heads=4))
 
 
 @pytest.mark.parametrize("dim", [192, 512])

@@ -29,6 +29,7 @@ every arch whose GGUF is present at >=16k and can take minutes on large models.
 
 from __future__ import annotations
 
+import datetime
 import os
 import re
 import subprocess
@@ -225,6 +226,31 @@ _SPAM_WINDOW = 2048
 DECODE_SEED = {"lfm3": ("Chapter One\n\nThe history of science is a long and "
                         "winding story. It begins")}
 
+# Arches that decode a reply to a chat turn, rendered by their own chat
+# template, instead of a raw completion of the seed.
+#   gpt-oss and beam are harmony-format models. A raw completion is out of
+#   distribution for them (see PARITY_SKIP): a greedy decode of the seed
+#   can meet an exact bfloat16 logit tie, one side of which runs into a
+#   repeat the model itself predicts, so the spam check would ride on a
+#   rounding. A reply to a request runs in distribution.
+CHAT_DECODE = {"gpt-oss", "beam"}
+_CHAT_REQUEST = ("Write a long essay on the history of science, from the first "
+                 "careful measurements to the present day, in about 3000 words.")
+# The harmony template stamps the day's date into the system message. A fixed
+# date keeps the prompt, and so the greedy decode, the same on every day. At
+# low effort the reply leaves its analysis within a few tokens and writes the
+# essay through the spam window.
+_CHAT_DATE = datetime.date(2026, 1, 1)
+
+
+def _decode_seed_ids(tok, arch) -> list[int]:
+    if arch in CHAT_DECODE:
+        prompt = tok.apply_chat_template(
+            [{"role": "user", "content": _CHAT_REQUEST}], add_generation_prompt=True,
+            tokenize=False, reasoning_effort="low", strftime_now=_CHAT_DATE.strftime)
+        return tok.encode(prompt, add_special_tokens=False)
+    return tok.encode(DECODE_SEED.get(arch, _SEED))
+
 
 def _build_prompt(tok, n_tokens):
     """A natural ``n_tokens``-long prompt, rebuilt from a decoded token slice so
@@ -302,7 +328,7 @@ def test_long_decode_integrity(arch, dtype, gguf_index, monkeypatch):
         return logits
 
     procs = [_suppress_eos] if eos_ids else None
-    seed_ids = tok.encode(DECODE_SEED.get(arch, _SEED))
+    seed_ids = _decode_seed_ids(tok, arch)
     # Belt and braces with the logit mask above: stream_generate also STOPS
     # at an EOS token id, and a NaN-corrupted argmax could land on one and
     # end the run before depth; clearing the EOG set keeps it decoding.

@@ -501,8 +501,8 @@ def _stream_config(tmp_path):
 def test_config_stream_lifts_cb_caps(tmp_path, monkeypatch):
     """A config `stream: experts` must get the same command-buffer lift as a
     typed --stream-experts. The argv lift cannot see it (the overlay runs
-    later and MLX latches the env at device init), so the caps are written to
-    the live device instead; without this the alias decoded 40% slower."""
+    after MLX has read the env), so the caps are written to MLX's global
+    caps instead; without this the alias decoded 40% slower."""
     calls = []
     kq = __import__("mlx_kquant")
     monkeypatch.setattr(kq, "set_cb_caps",
@@ -516,8 +516,8 @@ def test_config_stream_lifts_cb_caps(tmp_path, monkeypatch):
 
 
 def test_typed_stream_flag_does_not_rewrite_live_caps(tmp_path, monkeypatch):
-    """The argv path already latched the env before device init; rewriting the
-    live fields there would also stomp a user's own pinned caps."""
+    """The argv path set the env before MLX read it; writing the global caps
+    there would also stomp a user's own pinned caps."""
     calls = []
     kq = __import__("mlx_kquant")
     monkeypatch.setattr(kq, "set_cb_caps",

@@ -668,10 +668,118 @@ def test_prefill_gate_forces_b1_on_pooled(monkeypatch):
 
 
 def test_prefill_gate_leaves_non_pooled_alone(monkeypatch):
+    from gmlx.cache.kv_cache import KVCache
+
     bg = _install_gate_on_fake(monkeypatch)
-    m = SimpleNamespace(make_cache=lambda: [SimpleNamespace(offset=0)])
+    m = SimpleNamespace(make_cache=lambda: [KVCache()])
     g = bg(m, None)
     assert g.prefill_batch_size == DEFAULT_PREFILL_B
+
+
+def test_a_stack_that_fails_to_build_is_built_again_for_the_next_engine():
+    """A make_cache that raises gates nothing for that batch engine, and the
+    next engine builds the stack again, so a stack that refuses prompt
+    batches still gets one row at a time."""
+    from gmlx.cache.apc_pooling import _model_refuses_prompt_batch
+    from gmlx.cache.kv_cache import KVCache
+    from gmlx.models.minimax_m3 import MSAKVCache
+
+    calls = []
+
+    def make():
+        calls.append(None)
+        if len(calls) == 1:
+            raise RuntimeError("not ready")
+        return [KVCache(), MSAKVCache()]
+
+    model = SimpleNamespace(make_cache=make)
+    assert _model_refuses_prompt_batch(model) is False
+    assert _model_refuses_prompt_batch(model) is True
+    assert _model_refuses_prompt_batch(model) is True
+    assert len(calls) == 2
+
+
+def _stacks():
+    """Cache stacks as the model families build them, and entries that
+    reach the constructor's last arm."""
+    import types
+
+    from gmlx._vendor.mlx_vlm.models.minimax_m3_vl.language import \
+        MiniMaxM3KVCache
+    from gmlx.cache.kv_cache import (ArraysCache, CacheList,
+                                     ConcatenateKVCache, KVCache,
+                                     QuantizedKVCache, RotatingKVCache,
+                                     SimpleKVCache, StaticPrefixKVCache)
+    from gmlx.cache.kv_policy import hold_fp16
+    from gmlx.cache.refusals import refuse_batch
+    from gmlx.models.granite_switch.model import SwitchRouterCache
+    from gmlx.models.hy_v4.model import HyV4KVCache
+    from gmlx.models.hy_v4_flash.model import HyV4FlashKVCache
+    from gmlx.models.minimax_m3 import MSAKVCache
+    from gmlx.models.qwen4_exp.model import QSAKVCache
+
+    def dense_qsa():
+        c = QSAKVCache(4)
+        c.dense_lift = True
+        return c
+
+    def instance_refusal():
+        c = KVCache()
+        c.to_batch = types.MethodType(refuse_batch, c)
+        return [c]
+
+    return {
+        "plain": (False, lambda: [KVCache(), KVCache()]),
+        "recurrent": (False, lambda: [ArraysCache(2), KVCache()]),
+        "sliding": (False, lambda: [RotatingKVCache(64), KVCache()]),
+        "router": (False, lambda: [KVCache(), SwitchRouterCache()]),
+        # Falcon-H1: a list of members that all batch.
+        "falcon": (False, lambda: [CacheList(ArraysCache(2), KVCache())]),
+        "msa": (True, lambda: [KVCache(), MSAKVCache()]),
+        "hy4": (True, lambda: [CacheList(HyV4KVCache(), KVCache()),
+                               HyV4KVCache()]),
+        # QSA batches its rows (BatchQSAKVCache) unless they join the
+        # padded batch class, which takes no prompt batch.
+        "qsa": (False, lambda: [ArraysCache(2), QSAKVCache(4)]),
+        "qsa dense lift": (True, lambda: [ArraysCache(2), dense_qsa()]),
+        "pools": (True, lambda: [CacheList(RotatingKVCache(64),
+                                           DS4PoolingCache(4))]),
+        "fp16 hold": (True, lambda: [hold_fp16(KVCache()), KVCache()]),
+        "keep": (True, lambda: [RotatingKVCache(64, keep=4)]),
+        "hy4 flash": (True, lambda: [HyV4FlashKVCache()]),
+        "hy4 flash indexer": (True, lambda: [CacheList(
+            HyV4FlashKVCache(), DS4PoolingCache(4, lookback=False),
+            ArraysCache(1))]),
+        # Florence-2 builds tuples of members that batch.
+        "tuple": (False, lambda: [(SimpleKVCache(), SimpleKVCache())]),
+        "tuple msa": (True, lambda: [(KVCache(), MSAKVCache())]),
+        # The copied minimax_m3_vl cache brings its own batch form.
+        "copied minimax": (False, lambda: [KVCache(), MiniMaxM3KVCache()]),
+        "instance refusal": (True, instance_refusal),
+        # No arm takes these.
+        "bare pools": (True, lambda: [DS4PoolingCache(4), KVCache()]),
+        "concatenate": (True, lambda: [ConcatenateKVCache()]),
+        "static prefix": (True, lambda: [StaticPrefixKVCache(64)]),
+        "quantized": (True, lambda: [QuantizedKVCache()]),
+        "none": (True, lambda: [None, KVCache()]),
+    }
+
+
+@pytest.mark.parametrize("name", sorted(_stacks()))
+def test_refuses_prompt_batch_agrees_with_the_batch_constructor(name):
+    """The predicate answers what mlx-vlm's batch constructor does with a
+    two-row prompt batch of the stack: refuse exactly when it raises."""
+    from gmlx._vendor.mlx_vlm.generate import ar
+    from gmlx.cache.apc_pooling import refuses_prompt_batch
+
+    want, make = _stacks()[name]
+    assert refuses_prompt_batch(make()) is want
+    try:
+        ar._make_cache(SimpleNamespace(make_cache=make), [0, 0])
+        raised = False
+    except ValueError:
+        raised = True
+    assert raised is want
 
 
 def test_prefill_gate_kill_switch(monkeypatch):
@@ -762,3 +870,103 @@ def test_admission_does_not_remerge_batched_cachelist(monkeypatch):
     calls.clear()
     ar._extend_cache([_List(batched=False)], [_List(batched=True)])
     assert calls == ["list-merge", "list-extend"]
+
+
+# Two requests that overlap in decode, through the engine with the serve
+# admission. Each model's caches hold a CacheList with an ArraysCache in it.
+
+_FALCON_H1 = {
+    "model_type": "falcon_h1", "hidden_size": 32, "num_hidden_layers": 4,
+    "intermediate_size": 64, "num_attention_heads": 4, "num_key_value_heads": 2,
+    "head_dim": 8, "rms_norm_eps": 1e-5, "vocab_size": 64,
+    "max_position_embeddings": 128, "rope_theta": 10000.0,
+    "tie_word_embeddings": False, "mamba_d_ssm": 32, "mamba_n_heads": 4,
+    "mamba_d_head": 8, "mamba_d_state": 8, "mamba_chunk_size": 4,
+    "mamba_d_conv": 4}
+
+
+def _falcon_h1():
+    """Falcon-H1 as the server wraps a text model: every layer's cache is
+    the Mamba state beside the attention keys."""
+    from gmlx.load.loader import build_model
+    from gmlx.models.vlm_text_only import Model as TextModel
+    from gmlx.serve.bridge_vlm import _ensure_text_embedding_probe
+
+    mx.random.seed(7)
+    model, _ = build_model(dict(_FALCON_H1))
+    model.set_dtype(mx.float32)
+    mx.eval(model.parameters())
+    wrapped = TextModel(model, {})
+    _ensure_text_embedding_probe(wrapped, model)
+    lm = wrapped.language_model
+    return lm, lm.input_embeds
+
+
+def _hy_v4_vision():
+    """Hy4 with its vision model: layer 0's cache ends with the image
+    position walk."""
+    from test_hy_v4_vl import _container
+
+    vl = _container()
+    return vl.language_model, lambda ids: vl.get_input_embeddings(ids).inputs_embeds
+
+
+def _serve(lm, embed, first, second=None):
+    """Greedy (token, logprob) per request; ``second`` joins once the first
+    has decoded two steps."""
+    import importlib
+    from types import SimpleNamespace
+
+    from gmlx._vendor.mlx_vlm.utils import StoppingCriteria
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    proc = SimpleNamespace(tokenizer=SimpleNamespace(
+        stopping_criteria=StoppingCriteria([], None)))
+    # Prompt batches of one row, as the serve engine sets them, so a request
+    # joins while another decodes.
+    gen = ar.BatchGenerator(lm, proc, sampler=lambda x: mx.argmax(x, axis=-1),
+                            completion_batch_size=8, prefill_batch_size=1)
+
+    def insert(prompt, n):
+        kw = [{"inputs_embeds": embed(mx.array([prompt]))}]
+        return list(gen.insert([prompt], [n], prompt_kwargs=kw))
+
+    out = {}
+    try:
+        uids = insert(*first)
+        steps = 0
+        while gen.has_work:
+            _p, resp = gen.next()
+            for r in resp:
+                out.setdefault(r.uid, []).append((int(r.token), float(r.token_logprob)))
+            steps += 1
+            if second is not None and steps == 2:
+                uids += insert(*second)
+            assert steps < 100
+    finally:
+        gen.close()
+    return [out.get(u, []) for u in uids]
+
+
+@pytest.mark.parametrize("make", [_falcon_h1, _hy_v4_vision], ids=["falcon_h1", "hy_v4_vision"])
+def test_requests_that_overlap_in_decode_decode_as_each_alone(monkeypatch, make):
+    """The second request joins the batch by a merge of its single-row
+    caches. An ArraysCache has left_padding as one row too, so a list
+    that holds one read as batched, was never merged, and the join
+    failed every request in flight."""
+    from gmlx._vendor.mlx_vlm.generate import ar
+    from gmlx.cache.apc_pooling import install_batched_cachelist_admission
+
+    monkeypatch.setattr(ar, "_extend_cache", ar._extend_cache)
+    monkeypatch.delenv("GMLX_BATCHED_CACHELIST_ADMISSION", raising=False)
+    install_batched_cachelist_admission()
+    lm, embed = make()
+    first, second = ([5, 9, 3, 11, 7, 2, 12, 3, 8], 6), ([14, 27, 4, 25, 9], 4)
+    got = _serve(lm, embed, first, second)
+    want = _serve(lm, embed, first) + _serve(lm, embed, second)
+    assert [len(r) for r in got] == [6, 4]
+    for g, w in zip(got, want):
+        assert [t for t, _ in g] == [t for t, _ in w]
+        # Two rows and one take different GPU kernels, so the logprobs
+        # differ by rounding.
+        assert all(abs(a - b) < 5e-2 for (_, a), (_, b) in zip(g, w))

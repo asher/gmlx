@@ -2138,6 +2138,10 @@ class ResponseGenerator:
             except Exception:
                 logger.exception("Error closing APC after generation worker shutdown")
             finally:
+                # gmlx: the thread's own command buffer caps go with it.
+                from gmlx.serve.cb_phase import clear_thread
+
+                clear_thread()
                 # gmlx: no boundary drops this worker's held tables now.
                 from gmlx.stream.table_hold import worker_exited
 
@@ -2192,6 +2196,9 @@ class ResponseGenerator:
 
         batch_gen = None
         max_num_seqs = get_max_num_seqs()
+        # gmlx: an engine with no request in flight is in no decode phase,
+        # so another engine's prefill goes back to its own caps.
+        from gmlx.serve.cb_phase import idle as cb_idle
 
         while not (self._stop and not active and self.requests.empty()):
             new_items = []
@@ -2199,6 +2206,8 @@ class ResponseGenerator:
                 # Poll the request queue — non-blocking when generating, short
                 # blocking wait when idle so we don't spin.
                 active_batch = bool(active)
+                if not active_batch:
+                    cb_idle()
                 coalesce_s = (
                     get_speculative_batch_coalesce_s()
                     if not active_batch and self.draft_model is not None

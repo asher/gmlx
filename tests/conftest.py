@@ -46,6 +46,23 @@ import stock_blocker  # noqa: E402
 
 stock_blocker.install()
 
+# The logic tests touch only small mx array ops (transforms,
+# config-synth instantiation) and never dispatch a kquant kernel, so they
+# can run on the CPU device. Set KQUANT_FORCE_CPU=1 in environments without
+# a usable Metal GPU (e.g. CI) to keep them off the GPU path.
+# The switch comes before anything imports a module that makes a stream:
+# the copied mlx-lm and mlx-vlm generate modules and gmlx.spec.helpers make
+# their generation stream at import, on the default device of that moment.
+# pytest imports the conftest of a directory named on the command line
+# before pytest_configure runs, and host_box.install imports the copied
+# mlx-vlm. gmlx first, as the console entry point does; the import loads
+# no MLX.
+if os.environ.get("KQUANT_FORCE_CPU"):
+    import gmlx  # noqa: E402,F401
+    import mlx.core as mx  # noqa: E402
+
+    mx.set_default_device(mx.cpu)
+
 import host_box  # noqa: E402
 
 
@@ -91,15 +108,6 @@ def pytest_configure(config):
 
     # gmlx first, as the console entry point does. The import loads no MLX.
     import gmlx  # noqa: F401
-
-    # The logic tests touch only small mx array ops (transforms,
-    # config-synth instantiation) and never dispatch a kquant kernel, so they
-    # can run on the CPU device. Set KQUANT_FORCE_CPU=1 in environments without
-    # a usable Metal GPU (e.g. CI) to keep them off the GPU path.
-    if os.environ.get("KQUANT_FORCE_CPU"):
-        import mlx.core as mx
-
-        mx.set_default_device(mx.cpu)
 
     # Every test hands the process back as it found it (process_state.py).
     import process_state

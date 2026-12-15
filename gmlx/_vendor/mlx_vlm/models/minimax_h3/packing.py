@@ -155,6 +155,13 @@ def unpack_audio_tokens(rows: mx.array, num_audio_latents: int) -> mx.array:
     return rows.transpose(0, 2, 1)
 
 
+# gmlx: H3's shared A/V clock needs float64, which runs on the CPU only. The
+# structural layout below names the CPU stream on each op: a scope would
+# move the default device of the whole process, and with it other threads'
+# work.
+_CPU = mx.cpu
+
+
 def _spatial_position_grid(dim: int, patch: int, sqrt_area: float) -> mx.array:
     ratio = dim / sqrt_area
     left = (1.0 - ratio) / 2.0
@@ -165,7 +172,9 @@ def _spatial_position_grid(dim: int, patch: int, sqrt_area: float) -> mx.array:
     left = mx.array(left, dtype=mx.float64)
     step = mx.array(ratio / count, dtype=mx.float64)
     scale = mx.array(MINIMAX_H3_ROPE_SPATIAL_SCALE, dtype=mx.float64)
-    return (left + mx.arange(count, dtype=mx.float64) * step) * scale
+    steps = mx.multiply(mx.arange(count, dtype=mx.float64, stream=_CPU), step,
+                        stream=_CPU)
+    return mx.multiply(mx.add(left, steps, stream=_CPU), scale, stream=_CPU)
 
 
 def _temporal_position_grid(num_latent_frames: int, origin: float) -> mx.array:
@@ -180,8 +189,14 @@ def _temporal_position_grid(num_latent_frames: int, origin: float) -> mx.array:
         dtype=mx.float64,
     )
     origin = mx.array(origin, dtype=mx.float64)
-    return origin + mx.concatenate(
-        [mx.zeros((1,), dtype=mx.float64), mx.cumsum(spans[:-1])]
+    head = mx.split(spans, [num_latent_frames - 1], stream=_CPU)[0]
+    return mx.add(
+        origin,
+        mx.concatenate(
+            [mx.zeros((1,), dtype=mx.float64, stream=_CPU), mx.cumsum(head, stream=_CPU)],
+            stream=_CPU,
+        ),
+        stream=_CPU,
     )
 
 
@@ -193,7 +208,7 @@ def _temporal_position_span(num_latent_frames: int) -> float:
         ]
         for index in range(num_latent_frames)
     ]
-    return float(mx.sum(mx.array(spans, dtype=mx.float64)).item())
+    return float(mx.sum(mx.array(spans, dtype=mx.float64), stream=_CPU).item())
 
 
 def _frame_position_grid(
@@ -205,9 +220,18 @@ def _frame_position_grid(
     sqrt_area = math.sqrt(latent_height * latent_width)
     height_grid = _spatial_position_grid(latent_height, patch_h, sqrt_area)
     width_grid = _spatial_position_grid(latent_width, patch_w, sqrt_area)
-    heights, widths = mx.meshgrid(height_grid, width_grid, indexing="ij")
-    frame_grid = mx.stack([heights.reshape(-1), widths.reshape(-1)], axis=-1)
+    heights, widths = mx.meshgrid(height_grid, width_grid, indexing="ij", stream=_CPU)
+    frame_grid = mx.stack(
+        [heights.reshape(-1, stream=_CPU), widths.reshape(-1, stream=_CPU)],
+        axis=-1,
+        stream=_CPU,
+    )
     return height_grid, width_grid, frame_grid
+
+
+def _edge(grid: mx.array, index: int) -> mx.array:
+    """``grid[index]`` on the CPU stream."""
+    return mx.take(grid, index % grid.shape[0], axis=0, stream=_CPU)
 
 
 def _build_packed_sequence(
@@ -240,11 +264,12 @@ def _build_packed_sequence(
 
     text_positions = mx.stack(
         [
-            mx.arange(num_text_tokens, dtype=mx.float64),
-            mx.zeros((num_text_tokens,), dtype=mx.float64),
-            mx.zeros((num_text_tokens,), dtype=mx.float64),
+            mx.arange(num_text_tokens, dtype=mx.float64, stream=_CPU),
+            mx.zeros((num_text_tokens,), dtype=mx.float64, stream=_CPU),
+            mx.zeros((num_text_tokens,), dtype=mx.float64, stream=_CPU),
         ],
         axis=-1,
+        stream=_CPU,
     )
     _, width_grid, frame_grid = _frame_position_grid(
         latent_height,
@@ -274,37 +299,44 @@ def _build_packed_sequence(
                         (rows_per_frame, 1),
                         mx.array(anchor_time, dtype=mx.float64),
                         dtype=mx.float64,
+                        stream=_CPU,
                     ),
                     frame_grid,
                 ],
                 axis=-1,
+                stream=_CPU,
             )
         )
 
-    audio_time = float(num_text_tokens) + mx.arange(
-        num_audio_latents,
-        dtype=mx.float64,
+    audio_time = mx.add(
+        float(num_text_tokens),
+        mx.arange(num_audio_latents, dtype=mx.float64, stream=_CPU),
+        stream=_CPU,
     )
     audio_positions = mx.stack(
         [
-            mx.tile(audio_time, MINIMAX_H3_AUDIO_CHANNELS),
-            mx.zeros((num_audio_rows,), dtype=mx.float64),
+            mx.tile(audio_time, MINIMAX_H3_AUDIO_CHANNELS, stream=_CPU),
+            mx.zeros((num_audio_rows,), dtype=mx.float64, stream=_CPU),
             mx.concatenate(
                 [
                     mx.full(
                         (num_audio_latents,),
-                        width_grid[0],
+                        _edge(width_grid, 0),
                         dtype=mx.float64,
+                        stream=_CPU,
                     ),
                     mx.full(
                         (num_audio_latents,),
-                        width_grid[-1],
+                        _edge(width_grid, -1),
                         dtype=mx.float64,
+                        stream=_CPU,
                     ),
-                ]
+                ],
+                stream=_CPU,
             ),
         ],
         axis=-1,
+        stream=_CPU,
     )
 
     video_times = _temporal_position_grid(
@@ -313,42 +345,49 @@ def _build_packed_sequence(
     )
     video_positions = mx.concatenate(
         [
-            mx.repeat(video_times, rows_per_frame).reshape(-1, 1),
-            mx.tile(frame_grid, (num_latent_frames, 1)),
+            mx.repeat(video_times, rows_per_frame, stream=_CPU).reshape(
+                -1, 1, stream=_CPU),
+            mx.tile(frame_grid, (num_latent_frames, 1), stream=_CPU),
         ],
         axis=-1,
+        stream=_CPU,
     )
     position_blocks = [text_positions, *condition_positions, audio_positions]
     position_blocks.append(video_positions)
-    position_ids = mx.concatenate(position_blocks, axis=0)
+    position_ids = mx.concatenate(position_blocks, axis=0, stream=_CPU)
 
     video_indices = mx.concatenate(
         [
-            mx.arange(condition_start, audio_start, dtype=mx.int32),
-            mx.arange(video_start, sequence_length, dtype=mx.int32),
-        ]
+            mx.arange(condition_start, audio_start, dtype=mx.int32, stream=_CPU),
+            mx.arange(video_start, sequence_length, dtype=mx.int32, stream=_CPU),
+        ],
+        stream=_CPU,
     )
-    audio_indices = mx.arange(audio_start, video_start, dtype=mx.int32)
-    text_indices = mx.arange(num_text_tokens, dtype=mx.int32)
+    audio_indices = mx.arange(audio_start, video_start, dtype=mx.int32, stream=_CPU)
+    text_indices = mx.arange(num_text_tokens, dtype=mx.int32, stream=_CPU)
     token_tags = mx.concatenate(
         [
-            text_token_tags.astype(mx.int32),
+            text_token_tags.astype(mx.int32, stream=_CPU),
             mx.full(
                 (num_condition_rows,),
                 MINIMAX_H3_VIDEO_TAG,
                 dtype=mx.int32,
+                stream=_CPU,
             ),
             mx.full(
                 (num_audio_rows,),
                 MINIMAX_H3_AUDIO_TAG,
                 dtype=mx.int32,
+                stream=_CPU,
             ),
             mx.full(
                 (num_video_rows,),
                 MINIMAX_H3_VIDEO_TAG,
                 dtype=mx.int32,
+                stream=_CPU,
             ),
-        ]
+        ],
+        stream=_CPU,
     )
     return MiniMaxH3PackedSequence(
         sequence_length=sequence_length,
@@ -373,23 +412,22 @@ def build_packed_sequence(
 ) -> MiniMaxH3PackedSequence:
     # MLX Metal does not support float64. H3's shared A/V clock requires it,
     # so construct and materialize the structural layout on MLX's CPU stream.
-    with mx.stream(mx.cpu):
-        layout = _build_packed_sequence(
-            text_token_tags,
-            num_latent_frames,
-            latent_height,
-            latent_width,
-            num_audio_latents,
-            patch_size,
-            keyframe_anchors,
-        )
-        mx.eval(
-            layout.position_ids,
-            layout.token_tags,
-            layout.video_indices,
-            layout.audio_indices,
-            layout.text_indices,
-        )
+    layout = _build_packed_sequence(
+        text_token_tags,
+        num_latent_frames,
+        latent_height,
+        latent_width,
+        num_audio_latents,
+        patch_size,
+        keyframe_anchors,
+    )
+    mx.eval(
+        layout.position_ids,
+        layout.token_tags,
+        layout.video_indices,
+        layout.audio_indices,
+        layout.text_indices,
+    )
     return layout
 
 

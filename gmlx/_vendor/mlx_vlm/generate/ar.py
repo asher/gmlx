@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np  # gmlx: compact deepstack rows
 from tqdm import tqdm
 
 from .. import apc as _apc
@@ -58,6 +59,8 @@ from .types import GenerateKwargs, ProcessorLike, Unpack
 
 # gmlx: a join and a finish evaluate each layer's cache as it changes.
 from gmlx.cache.kv_append import eval_cache as _eval_cache
+# gmlx: the batch constructor builds one row of these layers as they are.
+from gmlx.cache.refusals import keeps_own_rows as _keeps_own_rows
 # gmlx: raw f32 logprobs and a bounded top-k for the batch engine.
 from gmlx.gen.logprobs import raw_logprobs, top_logprobs
 from gmlx.serve.tick_guard import is_allocator_refusal as _is_allocator_refusal
@@ -882,6 +885,135 @@ def _built_rows(embeds) -> mx.array:
     return embeds[:, : embeds.shape[1]]
 
 
+# gmlx: Qwen3-VL hands its deepstack features compact, one [N, D] array per
+# layer for the N visual tokens visual_pos_masks marks, a row's tokens in
+# column order and the rows in batch order. The decoder adds a row's next
+# features at the marked columns of each forward, so the features must hold
+# exactly the visual tokens of the columns it runs. A prompt batch sliced the
+# mask per chunk and per prefix and left the features whole, and took the
+# first row's features for every row: a chunk after an earlier image read
+# that image's features, and a second image row read the first row's.
+def _compact_deepstack(prompt_kwargs: Optional[dict]):
+    """gmlx: ``(features, visual_pos_masks)`` when the kwargs hold compact
+    deepstack features, else None."""
+    if not prompt_kwargs:
+        return None
+    feats = prompt_kwargs.get("deepstack_visual_embeds")
+    masks = prompt_kwargs.get("visual_pos_masks")
+    if (
+        not isinstance(feats, (list, tuple))
+        or not feats
+        or not isinstance(masks, mx.array)
+        or masks.ndim != 2
+    ):
+        return None
+    return feats, masks
+
+
+def _take_compact_deepstack(feats, indices):
+    if indices.size == 0:
+        return None
+    rows = mx.array(indices.astype(np.uint32))
+    return [layer[rows] for layer in feats]
+
+
+def _split_compact_deepstack(feats, masks: mx.array, n: int):
+    """gmlx: the compact features of each row's first ``n`` columns and of
+    the rest, each None when it holds no visual token."""
+    marked = np.array(masks).astype(bool)
+    total = marked.sum(axis=1)
+    if int(total.sum()) != int(feats[0].shape[0]):
+        raise ValueError(
+            f"deepstack features hold {feats[0].shape[0]} visual tokens and "
+            f"visual_pos_masks marks {int(total.sum())}"
+        )
+    head = marked[:, :n].sum(axis=1)
+    starts = np.cumsum(total) - total
+    head_idx = np.concatenate([np.arange(s, s + h) for s, h in zip(starts, head)])
+    rest_idx = np.concatenate(
+        [np.arange(s + h, s + t) for s, h, t in zip(starts, head, total)]
+    )
+    return (
+        _take_compact_deepstack(feats, head_idx),
+        _take_compact_deepstack(feats, rest_idx),
+    )
+
+
+def _set_compact_deepstack(prompt_kwargs: dict, feats) -> None:
+    if feats is None:
+        prompt_kwargs.pop("deepstack_visual_embeds", None)
+    else:
+        prompt_kwargs["deepstack_visual_embeds"] = feats
+
+
+def _compact_deepstack_window(prompt_kwargs: dict, n: int) -> None:
+    """gmlx: keep in ``prompt_kwargs`` only the compact features of the
+    first ``n`` columns. Call before the mask is sliced."""
+    compact = _compact_deepstack(prompt_kwargs)
+    if compact is not None:
+        _set_compact_deepstack(prompt_kwargs, _split_compact_deepstack(*compact, n)[0])
+
+
+def _drop_compact_deepstack_columns(prompt_kwargs: dict, n: int) -> None:
+    """gmlx: drop from ``prompt_kwargs`` the compact features of the first
+    ``n`` columns. Call before the mask is sliced."""
+    compact = _compact_deepstack(prompt_kwargs)
+    if compact is not None:
+        _set_compact_deepstack(prompt_kwargs, _split_compact_deepstack(*compact, n)[1])
+
+
+def _merge_compact_deepstack(
+    prompt_kwargs_list: List[Optional[dict]],
+    lengths: List[int],
+    width: int,
+    *,
+    left: bool,
+    starts: Optional[List[int]] = None,
+) -> Optional[dict]:
+    """gmlx: the batch's ``visual_pos_masks`` and compact features when any
+    row holds compact features, else None. Row ``i`` starts at column
+    ``starts[i]`` of its prompt (a prefix cache holds the rest), and is
+    padded to ``width`` on the left or the right. A row with no image has
+    no mask; its mask marks nothing."""
+    rows = [_compact_deepstack(kw) for kw in prompt_kwargs_list]
+    if all(row is None for row in rows):
+        return None
+    starts = starts or [0] * len(rows)
+    masks, parts = [], []
+    for row, length, start in zip(rows, lengths, starts):
+        if row is None:
+            mask = mx.zeros((1, length - start), dtype=mx.bool_)
+        else:
+            feats, mask = row
+            if start:
+                feats = _split_compact_deepstack(feats, mask, start)[1]
+                mask = mask[:, start:]
+            if feats is not None:
+                parts.append(feats)
+        pad = width - mask.shape[1]
+        if pad > 0:
+            zeros = mx.zeros((1, pad), dtype=mask.dtype)
+            mask = mx.concatenate([zeros, mask] if left else [mask, zeros], axis=1)
+        masks.append(mask)
+    feats = None
+    if parts:
+        feats = [
+            mx.concatenate([part[layer] for part in parts], axis=0)
+            for layer in range(len(parts[0]))
+        ]
+    return {
+        "visual_pos_masks": mx.concatenate(masks, axis=0),
+        "deepstack_visual_embeds": feats,
+    }
+
+
+def _apply_compact_deepstack(merged_kwargs: dict, compact: Optional[dict]) -> None:
+    if compact is None:
+        return
+    merged_kwargs["visual_pos_masks"] = compact["visual_pos_masks"]
+    _set_compact_deepstack(merged_kwargs, compact["deepstack_visual_embeds"])
+
+
 def _merge_prefill_prompt_kwargs(
     prompt_kwargs_list: List[Optional[dict]],
     input_ids: List[List[int]],
@@ -933,6 +1065,11 @@ def _merge_prefill_prompt_kwargs(
                 merged_kwargs[k] = v
     for k, vs in per_row_keys.items():
         merged_kwargs[k] = _concat_prompt_kwarg_rows(k, vs)
+    # gmlx: every row's deepstack features, in row order.
+    _apply_compact_deepstack(
+        merged_kwargs,
+        _merge_compact_deepstack(prompt_kwargs_list, lengths, max_length, left=True),
+    )
 
     return inputs_embeds, merged_kwargs
 
@@ -955,12 +1092,10 @@ def _collect_no_copy_eval(entry, out: list) -> bool:
         out.extend(entry.pool_eval_arrays())
         return True
     if getattr(entry, "holds_row_caches", False):
-        for r in entry.rows:
-            for v in (getattr(r, "__dict__", None) or {}).values():
-                if isinstance(v, mx.array):
-                    out.append(v)
-                elif isinstance(v, (tuple, list)):
-                    out.extend(a for a in v if isinstance(a, mx.array))
+        # gmlx: through the rows' members too (a Hy4 row is a CacheList).
+        from gmlx.cache.kv_append import cache_arrays
+
+        out.extend(cache_arrays(entry))
         return True
     return False
 
@@ -1077,6 +1212,8 @@ def _make_cache(
             lp, group_size=kv_group_size, bits=int(kv_bits)
         )
 
+    one_row = len(left_padding) == 1 and not int(left_padding[0])
+
     def to_batch_cache(c, quantize=True):
         # Caches that ship their own batch-conversion (e.g. MiniMax M3 sparse
         # index-key side cache) know how to build the correct batch cache.
@@ -1109,10 +1246,15 @@ def _make_cache(
             if c.keep > 0:
                 raise ValueError("RotatingKVCache with keep tokens is not supported.")
             return cache.BatchRotatingKVCache(c.max_size, left_padding)
-        elif isinstance(c, cache.CacheList):
-            return cache.CacheList(*(to_batch_cache(sub_c) for sub_c in c.caches))
-        elif isinstance(c, tuple):
-            return cache.CacheList(*(to_batch_cache(sub_c) for sub_c in c))
+        # gmlx: members take the layer's flag, so a list the KV policy holds
+        # fp16 (a member opts out) builds no quantized member. One row of a
+        # list whose member keeps its own rows stays whole, as the single-row
+        # path builds it: a member built alone would split the layer's rows.
+        elif isinstance(c, (cache.CacheList, tuple)):
+            subs = c.caches if isinstance(c, cache.CacheList) else c
+            if one_row and any(_keeps_own_rows(m) for m in subs):
+                return c
+            return cache.CacheList(*(to_batch_cache(m, quantize) for m in subs))
         else:
             raise ValueError(f"{type(c)} does not yet support batching")
 
@@ -2746,6 +2888,9 @@ class PromptProcessingBatch:
         if n is None or not self._prompt_length_aware_keys:
             return self._prompt_kwargs
         out = dict(self._prompt_kwargs)
+        # gmlx: the deepstack features of these columns, with their mask.
+        if "visual_pos_masks" in self._prompt_length_aware_keys:
+            _compact_deepstack_window(out, n)
         for k in self._prompt_length_aware_keys:
             out[k] = _slice_sequence_aligned_prompt_kwarg(k, out[k], stop=n)
         return out
@@ -2814,6 +2959,8 @@ class PromptProcessingBatch:
         self._store_apc_exact_checkpoints()
         self._inputs_embeds = self._inputs_embeds[:, n:]
         self._input_ids = self._input_ids[:, n:]
+        if "visual_pos_masks" in self._prompt_length_aware_keys:
+            _drop_compact_deepstack_columns(self._prompt_kwargs, n)
         for k in self._prompt_length_aware_keys:
             self._prompt_kwargs[k] = _slice_sequence_aligned_prompt_kwarg(
                 k, self._prompt_kwargs[k], start=n
@@ -3558,6 +3705,17 @@ class BatchGenerator:
                     merged_kwargs[k] = v
         for k, vs in per_row_keys.items():
             merged_kwargs[k] = _concat_prompt_kwarg_rows(k, vs)
+        # gmlx: every row's deepstack features past its prefix, in row order.
+        _apply_compact_deepstack(
+            merged_kwargs,
+            _merge_compact_deepstack(
+                prompt_kwargs_list,
+                [len(ids) for ids in full_ids],
+                max_suffix_len,
+                left=False,
+                starts=prefix_lens,
+            ),
+        )
 
         apc_mode = getattr(self, "apc_mode", "block")
         # bits + group_size + scheme so warm restore matches live _make_cache

@@ -1171,3 +1171,91 @@ def test_resident_ckpt_grid_follows_the_moe_wide_step(monkeypatch, resident):
     monkeypatch.setattr(pd, "resolve_score_profile", lambda m, c:
                         pd.ScoreTransientProfile(base_step=8192))
     assert ckpt._ckpt_run_step(batch) == 2048
+
+
+# --- the size cap of a prefill beside a decode ----------------------------------
+
+
+@pytest.mark.parametrize("under_cap", [False, True], ids=["outside", "under-cap"])
+def test_a_prefill_beside_a_decode_reads_the_buffers_its_last_step_freed_as_room(
+        under_cap, monkeypatch):
+    """A step frees its transient into MLX's buffer cache. Under the wired
+    cap the headroom counts that cache as used, and the next step, which
+    reuses those buffers, would halve its size cap for it. The beside
+    pricing reads the cache as room, so the cap holds, as it does outside
+    the cap."""
+    import mlx.core as mx
+
+    import gmlx.serve.capacity as capacity
+
+    monkeypatch.setenv("GMLX_PREFILL_SCORE_CAP_GB", "1")
+    monkeypatch.setattr(pd, "untracked_weight_bytes", lambda: 0.0)
+    monkeypatch.setattr(pd, "streamed_tracked_bytes", lambda: 0.0)
+    mx.clear_cache()
+    mx.synchronize()
+    # Room for 2048 MB with half a GiB to spare, which a freed GiB uses up.
+    need = 2 * (pd.beside_transient_bytes(2048) + pd._body_cap_bytes()) + 0.5 * GIB
+    base = need + mx.get_active_memory() + mx.get_cache_memory()
+    if under_cap:
+        monkeypatch.setattr(capacity, "_CAP", True)
+        monkeypatch.setattr(capacity, "wired_cap_bytes", lambda ws=None, m=None: base)
+    else:
+        monkeypatch.setattr(capacity, "_CAP", False)
+        monkeypatch.setattr(pd, "metal_value",
+                            lambda k: base if k == "max_recommended_working_set_size" else None)
+    assert pd.beside_cap_mb(2048) == 2048
+    a = mx.ones((int(GIB) // 4,), dtype=mx.float32)
+    mx.eval(a)
+    del a
+    mx.synchronize()
+    assert pd.beside_cap_mb(2048) == 2048
+    mx.clear_cache()
+    assert pd.beside_cap_mb(2048) == 2048
+
+
+@pytest.mark.parametrize("held,under_cap", [("table", False), ("build", False),
+                                             ("table", True), ("build", True)],
+                         ids=["table", "build", "table-under-cap",
+                              "build-under-cap"])
+def test_a_prefill_beside_a_decode_spends_no_room_a_held_table_or_build_holds(
+        held, under_cap, monkeypatch):
+    """The headroom counts the tables held in memory and the open build
+    credit as room, for the callers that reclaim them first. A prefill
+    beside a decode drops neither before its step allocates, so its size
+    cap is priced on the memory free without them, under the wired cap or
+    outside it: 2 GiB free beside a 63 GiB table or credit takes the
+    prefill caps, as 2 GiB free alone does, and 63 GiB really free takes
+    the top."""
+    import mlx.core as mx
+
+    import gmlx.serve.capacity as capacity
+    import gmlx.stream.table_hold as table_hold
+
+    monkeypatch.setenv("GMLX_PREFILL_SCORE_CAP_GB", "1")
+    monkeypatch.setattr(pd, "untracked_weight_bytes", lambda: 0.0)
+    monkeypatch.setattr(pd, "streamed_tracked_bytes", lambda: 0.0)
+    mx.clear_cache()
+    free = {"bytes": 0.0}
+
+    def base():
+        return (free["bytes"] + mx.get_active_memory()
+                + (mx.get_cache_memory() if under_cap else 0))
+
+    monkeypatch.setattr(capacity, "_CAP", under_cap)
+    if under_cap:
+        monkeypatch.setattr(capacity, "wired_cap_bytes",
+                            lambda ws=None, m=None: base())
+    else:
+        monkeypatch.setattr(
+            pd, "metal_value",
+            lambda k: base() if k == "max_recommended_working_set_size" else None)
+    hold = 63 * GIB
+    monkeypatch.setattr(table_hold, "reclaimable_bytes",
+                        lambda early=None: hold if held == "table" else 0)
+    monkeypatch.setattr(pd, "_build_credit_locked",
+                        lambda active: hold if held == "build" else 0.0)
+    free["bytes"] = 2 * GIB
+    assert pd.headroom_bytes() == pytest.approx(65 * GIB, rel=1e-3)
+    assert pd.beside_cap_mb(2048) is None
+    free["bytes"] = 63 * GIB
+    assert pd.beside_cap_mb(2048) == 2048

@@ -13,44 +13,36 @@ from .residency_footprint import (_decode_feeder_of, _drafter_bytes,
 from .residency_types import _Entry, _Scratch, _build_scratch, _log
 
 
-# Archs whose mlx-lm model hand-rolls attention in a way that mishandles the batch
-# generator's ragged left-padded mask, so concurrent/ragged batched decode is
-# unreliable. The server batches, so warn the operator once per model. gemma2 is the
-# lone case: it hand-rolls the +/-50 attn-logit softcap then applies the mask manually
-# instead of via scaled_dot_product_attention. Verified upstream, not a gmlx/kq
-# bug - single-stream matches llama.cpp token-for-token, and the sdpa-based gemma3 /
-# gemma4 batch cleanly (see tests/gen/test_batch_parity.py CANDIDATE_ARCHES note).
-_BATCH_UNSAFE_ARCHES = {"gemma2"}
-
-
-_batch_unsafe_warned: set = set()
-
-
-def _warn_if_batch_unsafe(model_path: str) -> None:
-    """Warn once, to stderr, if ``model_path``'s arch is unreliable under the server's
-    ragged batched decode. Best-effort: a header-read failure stays silent (the load
-    itself will surface any real problem)."""
-    if not model_path or model_path in _batch_unsafe_warned:
-        return
-    _batch_unsafe_warned.add(model_path)
+def _no_drafter_to_find(model_path, build_spec) -> str | None:
+    """The model type of an auto speculative entry (``speculative_auto``,
+    no ``draft_gguf``) of a family whose MTP load takes only a companion
+    drafter (``MTP_COMPANION_AUTO_MODEL_TYPES``) and finds none beside
+    the GGUF or in an MTP folder, else None. That load refuses, whatever
+    head the header declares, so the build loads plain from the start, as
+    a run does."""
+    if not (getattr(build_spec, "speculative", False)
+            and getattr(build_spec, "speculative_auto", False)
+            and not getattr(build_spec, "draft_gguf", None)
+            and isinstance(model_path, str) and model_path.endswith(".gguf")):
+        return None
     try:
-        # The header scan, not gguf-py's reader, which takes seconds on a
-        # large vocabulary.
-        from gmlx.load.headerscan import scan_gguf
+        from gmlx.load.discovery import (companion_drafter, companion_only,
+                                         header_model_type)
 
-        kv = scan_gguf(model_path, include_tensors=False).kv
-        arch = str(kv.get("general.architecture") or "")
-    except Exception:
-        return  # advisory warning only; an unreadable header stays silent
-    if arch in _BATCH_UNSAFE_ARCHES:
-        _log.warning(
-            "%r batched decode is unreliable - mlx-lm hand-rolls %s softcap "
-            "attention and its manual mask mishandles the batch generator's "
-            "ragged left-padded mask, so concurrent requests can corrupt "
-            "output. Single-stream output is correct; serve %s one request "
-            "at a time until this is fixed upstream.",
-            arch, arch, arch,
-        )
+        family = header_model_type(model_path)
+        if not companion_only(family, model_path):
+            return None
+        return family if companion_drafter(family, model_path) is None else None
+    except Exception:                                      # noqa: BLE001
+        return None
+
+
+def builds_speculative(model_path, build_spec) -> bool:
+    """Whether a build of ``build_spec`` at ``model_path`` loads a drafter:
+    a speculative entry, less the auto ones :func:`_no_drafter_to_find`
+    builds plain."""
+    return (bool(getattr(build_spec, "speculative", False))
+            and _no_drafter_to_find(model_path, build_spec) is None)
 
 
 class _ChatBuild:
@@ -99,7 +91,9 @@ class _ChatBuild:
         (``budget.check_wire_beside_drafter``). A check that fails logs its
         line. ``settle`` False judges the memory once, with no line."""
         from gmlx.device import stream_budget_bytes
-        from gmlx.load.discovery import drafter_holds_experts, text_tensor_bytes
+        from gmlx.load.discovery import (drafter_holds_experts,
+                                         speculative_drafter_file,
+                                         text_tensor_bytes)
         from gmlx.stream import budget as bmod
         from gmlx.stream.table_stream import stream_ple_env
 
@@ -123,7 +117,8 @@ class _ChatBuild:
         drafter = _drafter_bytes(model_path, build_spec)
         auto = bool(getattr(build_spec, "speculative_auto", False))
         hold = bool(drafter) and drafter_holds_experts(
-            getattr(build_spec, "draft_gguf", None) or "")
+            speculative_drafter_file(
+                model_path, getattr(build_spec, "draft_gguf", None)))
         held_tables = bool(tables) and bool(
             gathered_hold_bytes(model_path, env=env))
 
@@ -200,8 +195,13 @@ class _ChatBuild:
                     footprint, *, ttl=None, env=None,
                     build_spec=None) -> _Entry:
         from . import bridge_vlm as _serving
+        from .cb_phase import clear_thread
 
-        _warn_if_batch_unsafe(model_path)
+        # The load itself runs on the new engine worker thread, which
+        # holds no caps (the bridge lifts there for a streamed build).
+        # This drops the calling thread's own caps, if it flipped
+        # earlier, for the build's steps around the load on this thread.
+        clear_thread()
         # The capacity table is derived (header-based, no load needed) and
         # gated before the box's biggest allocation starts.
         from .capacity import (
@@ -225,6 +225,17 @@ class _ChatBuild:
 
         force_table_stream(
             getattr(build_spec, "stream", None) in ("cpu", "experts"))
+        family = _no_drafter_to_find(model_path, build_spec)
+        if family is not None:
+            # The window's "0" reaches every reader of this build: the
+            # boot table's KV pricing, the KV policy and both MTP branches
+            # of the load bridge, text and VLM. The entry keeps auto, so a
+            # companion added later drafts from the next load.
+            _log.info("[mtp] %s: %s drafts only with a companion drafter "
+                      "GGUF and none was found beside the model or in an "
+                      "MTP folder; serving it without speculative decoding",
+                      model_path, family)
+            env = dict(env or {}, MLX_VLM_GGUF_SPECULATIVE="0")
         # Only this build's own check below can latch the table hold.
         if isinstance(model_path, str) and model_path.endswith(".gguf"):
             allow_table_hold(model_path, False)

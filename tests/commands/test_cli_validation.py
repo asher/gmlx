@@ -434,6 +434,458 @@ def test_companion_drafter_restricted_to_auto_families(monkeypatch):
     assert cli._companion_drafter("/x/t.gguf") is None
 
 
+# A companion-only family's auto MTP: DeepSeek-V4 declares a head its load
+# never takes, and drafts only with a companion GGUF.
+def _tiny_gguf(path, arch, kv):
+    """A GGUF of ``arch`` at ``path`` with the uint32 keys ``kv`` and one
+    small tensor."""
+    import numpy as np
+    from gguf import GGUFWriter
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w = GGUFWriter(str(path), arch)
+    for k, v in kv.items():
+        w.add_uint32(k, v)
+    w.add_tensor("token_embd.weight", np.zeros((64, 4), np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+def _dsv4(root, *, companion):
+    """A DeepSeek-V4 GGUF under ``root`` whose header declares a head, with
+    its DSpark drafter in MTP/ beside it when ``companion``."""
+    folder = root / "DeepSeek-V4-Flash-GGUF"
+    target = _tiny_gguf(folder / "DeepSeek-V4-Flash-Q4_K_M.gguf", "deepseek4",
+                        {"deepseek4.embedding_length": 4096,
+                         "deepseek4.nextn_predict_layers": 1})
+    if companion:
+        _tiny_gguf(folder / "MTP" / "DeepSeek-V4-Flash-DSpark-Q8_0.gguf",
+                   "deepseek4-dspark", {"deepseek4-dspark.embedding_length": 4096})
+    return target
+
+
+_OFF = "speculative decoding off"
+
+
+class _Loaded(Exception):
+    """The load a run reached; the run stops there."""
+
+
+@pytest.fixture
+def loads(monkeypatch, tmp_path):
+    """The plain and MTP text loads, stubbed to record which one a run
+    takes and stop it there."""
+    import gmlx.load.loader as loader
+    import gmlx.spec.mtp_load as mtp_load
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    seen = []
+
+    def stop(kind):
+        def load(*a, **k):
+            seen.append(kind)
+            raise _Loaded(kind)
+        return load
+
+    monkeypatch.setattr(loader, "load_model", stop("plain"))
+    monkeypatch.setattr(mtp_load, "load_mtp_model", stop("mtp"))
+    return seen
+
+
+def test_a_dsv4_run_with_no_companion_loads_plain_and_says_why(
+        loads, tmp_path, capsys):
+    # `gmlx run` with no flag took the head the header declares as a
+    # drafter, and the load refused for want of a companion: the run
+    # exited and never loaded plain.
+    target = _dsv4(tmp_path, companion=False)
+    with pytest.raises(_Loaded):
+        cli.main([target, "--prompt", "hi", "--max-tokens", "1"])
+    assert loads == ["plain"]
+    out = capsys.readouterr().out
+    assert _OFF in out and "--draft-gguf" in out
+
+
+def test_a_dsv4_run_drafts_with_the_companion_it_finds(loads, tmp_path):
+    target = _dsv4(tmp_path, companion=True)
+    with pytest.raises(_Loaded):
+        cli.main([target, "--prompt", "hi", "--max-tokens", "1"])
+    assert loads == ["mtp"]
+
+
+def _refusal_names_both_ways_out(err):
+    assert "needs its companion drafter" in err
+    assert "--draft-gguf <path> (config: draft_gguf)" in err
+    assert "--no-mtp (config: speculative: false)" in err
+
+
+@pytest.mark.parametrize("flag", ["--speculative", "--native-mtp"])
+def test_a_dsv4_run_that_asks_for_mtp_with_no_companion_refuses_before_a_read(
+        flag, monkeypatch, tmp_path, capsys):
+    # The real MTP load refuses before it pages the file in or reads the
+    # target's tensors, naming both ways out for run and for a config;
+    # the run never loads plain.
+    import gmlx.load.loader as loader
+    import gmlx.spec.mtp_load as mtp_load
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target = _dsv4(tmp_path, companion=False)
+    plain, read = [], []
+    monkeypatch.setattr(loader, "load_model",
+                        lambda *a, **k: plain.append(a) or pytest.fail("plain load"))
+    monkeypatch.setattr(mtp_load, "maybe_populate_for_load",
+                        lambda *a, **k: read.append("populate"))
+    monkeypatch.setattr(mtp_load, "load_gguf_wire_bytes",
+                        lambda *a, **k: read.append("tensors") or pytest.fail("read"))
+    rc = cli.main([target, flag, "--prompt", "hi", "--max-tokens", "1"])
+    err = capsys.readouterr().err
+    assert rc == 1 and plain == [] and read == []
+    _refusal_names_both_ways_out(err)
+
+
+@pytest.mark.parametrize("flag", ["--speculative", "--native-mtp"])
+def test_a_dsv4_vlm_run_that_asks_for_mtp_with_no_companion_refuses_before_a_build(
+        flag, mmproj, monkeypatch, tmp_path, capsys):
+    # The VLM MTP load built the whole VLM, then found no companion.
+    import gmlx.load.vlm as vlm
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target = _dsv4(tmp_path, companion=False)
+    built, plain = [], []
+
+    def build(*a, **k):
+        built.append(a)
+        raise RuntimeError("VLM build")
+
+    monkeypatch.setattr(vlm, "load_vlm_model", build)
+    monkeypatch.setattr(cli, "_run_vlm", lambda args: plain.append(args) or 0)
+    rc = cli.main([target, "--mmproj", mmproj, flag, "--prompt", "hi"])
+    err = capsys.readouterr().err
+    assert rc == 1 and built == [] and plain == []
+    _refusal_names_both_ways_out(err)
+
+
+def _stop_at_the_read_and_the_build(monkeypatch):
+    """Stub the text MTP load's page-in and the VLM build to record which
+    one a load reached and stop it there."""
+    import gmlx.load.vlm as vlm
+    import gmlx.spec.mtp_load as mtp_load
+
+    reached = []
+
+    def stop(kind):
+        def f(*a, **k):
+            reached.append(kind)
+            raise _Loaded(kind)
+        return f
+
+    monkeypatch.setattr(mtp_load, "maybe_populate_for_load", stop("read"))
+    monkeypatch.setattr(vlm, "load_vlm_model", stop("build"))
+    return reached
+
+
+@pytest.mark.parametrize("vlm", [False, True])
+def test_a_dsv4_run_with_a_named_drafter_loads_with_it(
+        vlm, mmproj, monkeypatch, tmp_path, capsys):
+    # --draft-gguf on a DeepSeek-V4 with no companion beside it: the load
+    # takes the named file without a search, so it goes on to read the
+    # model (text) or build the VLM, where a search would refuse.
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target = _dsv4(tmp_path, companion=False)
+    named = _tiny_gguf(tmp_path / "drafters" / "DeepSeek-V4-Flash-DSpark-BF16.gguf",
+                       "deepseek4-dspark",
+                       {"deepseek4-dspark.embedding_length": 4096})
+    reached = _stop_at_the_read_and_the_build(monkeypatch)
+    with pytest.raises(_Loaded):
+        cli.main([target, "--draft-gguf", named, "--prompt", "hi",
+                  "--max-tokens", "1", *(["--mmproj", mmproj] if vlm else [])])
+    assert reached == ["build" if vlm else "read"]
+    assert "needs its companion drafter" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("vlm", [False, True])
+def test_a_run_whose_arch_names_dsv4_refuses_before_a_read(
+        vlm, mmproj, monkeypatch, tmp_path, capsys):
+    # A DeepSeek-V4 GGUF whose header names an arch gmlx does not know,
+    # run with --arch deepseek4 and --speculative and no companion: the
+    # load judges the family by --arch, as the rest of the load does, so
+    # it refuses before it reads the file or builds the VLM.
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target = _tiny_gguf(
+        tmp_path / "DeepSeek-V4-Flash-GGUF" / "DeepSeek-V4-Flash-Q4_K_M.gguf",
+        "deepseek-v4", {"deepseek-v4.embedding_length": 4096,
+                        "deepseek-v4.nextn_predict_layers": 1})
+    reached = _stop_at_the_read_and_the_build(monkeypatch)
+    rc = cli.main([target, "--arch", "deepseek4", "--speculative", "--prompt",
+                   "hi", "--max-tokens", "1",
+                   *(["--mmproj", mmproj] if vlm else [])])
+    assert rc == 1 and reached == []
+    _refusal_names_both_ways_out(capsys.readouterr().err)
+
+
+@pytest.mark.parametrize("vlm", [False, True])
+@pytest.mark.parametrize("family", ["qwen35", "dsv4"])
+def test_only_a_companion_family_looks_for_its_drafter_before_the_read(
+        family, vlm, mmproj, monkeypatch, tmp_path):
+    # Qwen3.5 drafts with the head in its own file and looks for a drafter
+    # only once its config is read. DeepSeek-V4 looks first, so a missing
+    # companion refuses before the file is read or the VLM built.
+    import gmlx.spec.mtp_load as mtp_load
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    if family == "qwen35":
+        target = _tiny_gguf(tmp_path / "Qwen3.5-9B-GGUF" / "Qwen3.5-9B-Q4_K_M.gguf",
+                            "qwen35", {"qwen35.block_count": 2,
+                                       "qwen35.embedding_length": 4096,
+                                       "qwen35.nextn_predict_layers": 1})
+    else:
+        target = _dsv4(tmp_path, companion=True)
+    real = mtp_load._resolve_companion_drafter
+    searched = []
+    monkeypatch.setattr(
+        mtp_load, "_resolve_companion_drafter",
+        lambda mt, path, *, log: searched.append(mt) or real(mt, path, log=log))
+    reached = _stop_at_the_read_and_the_build(monkeypatch)
+    with pytest.raises(_Loaded):
+        if vlm:
+            mtp_load.load_vlm_mtp_model(target, mmproj)
+        else:
+            mtp_load.load_mtp_model(target)
+    assert reached == ["build" if vlm else "read"]
+    assert searched == ([] if family == "qwen35" else ["deepseek_v4"])
+
+
+def _qwen4(root, *, head):
+    """A Qwen4 GGUF whose header declares an MTP head, with the head's
+    tensors in the file when ``head`` (a quant may strip them)."""
+    import numpy as np
+    from gguf import GGUFWriter
+
+    path = root / "Qwen4-35B-A3B-GGUF" / "Qwen4-35B-A3B-Q4_K_M.gguf"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w = GGUFWriter(str(path), "qwen4exp")
+    w.add_uint32("qwen4exp.block_count", 2)
+    w.add_uint32("qwen4exp.embedding_length", 4096)
+    w.add_uint32("qwen4exp.nextn_predict_layers", 1)
+    w.add_tensor("token_embd.weight", np.zeros((64, 4), np.float32))
+    if head:
+        w.add_tensor("blk.1.nextn.eh_proj.weight", np.zeros((8, 4), np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+@pytest.mark.parametrize("vlm", [False, True])
+@pytest.mark.parametrize("head", [True, False])
+def test_a_qwen4_file_that_carries_its_head_drafts_with_it(
+        head, vlm, mmproj, monkeypatch, tmp_path):
+    # Qwen4's family drafts with a companion, but a file that carries its
+    # head drafts with the head. With no companion beside it, run, chat and
+    # serve keep it speculative, the load searches for no companion before
+    # the read, and the fit check prices the head. A quant that stripped
+    # the head drafts only with a companion, so with none it loads plain.
+    from types import SimpleNamespace
+
+    import gmlx.load.discovery as discovery
+    import gmlx.spec.mtp_load as mtp_load
+    from gmlx.serve.residency_build import _no_drafter_to_find
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target = _qwen4(tmp_path, head=head)
+    assert cli._companion_only(target) is not head
+    spec = SimpleNamespace(speculative=True, speculative_auto=True,
+                           draft_gguf=None)
+    assert _no_drafter_to_find(target, spec) == (None if head else "qwen4_exp")
+    assert discovery.speculative_drafter_bytes(target) == (
+        discovery.mtp_block_bytes(target) if head else 0)
+    if head:
+        assert discovery.mtp_block_bytes(target) > 0
+    # A named drafter's line points at the head only where the head drafts.
+    note = mtp_load._named_drafter_note("qwen4_exp", 1, "/m/d.gguf", target)
+    assert (note is not None) is head
+    reached = _stop_at_the_read_and_the_build(monkeypatch)
+    load = (lambda: mtp_load.load_vlm_mtp_model(target, mmproj) if vlm
+            else mtp_load.load_mtp_model(target))
+    if head:
+        with pytest.raises(_Loaded):
+            load()
+        assert reached == ["build" if vlm else "read"]
+    else:
+        with pytest.raises(ValueError, match="needs its companion drafter"):
+            load()
+        assert reached == []
+
+
+def test_a_named_drafter_points_at_the_head_only_where_the_head_drafts():
+    # A load with --draft-gguf on a file that declares a head says
+    # --native-mtp would use it. DeepSeek-V4's head never drafts, so its
+    # load does not say so.
+    from gmlx.spec.mtp_load import _named_drafter_note
+
+    note = _named_drafter_note("qwen3_5", 1, "/m/Qwen3.5-9B-DFlash-Q8_0.gguf")
+    assert note == ("[mtp] native MTP head present; using external drafter "
+                    "Qwen3.5-9B-DFlash-Q8_0.gguf (pass --native-mtp to use the "
+                    "head)")
+    assert _named_drafter_note("qwen3_5", 0, "/m/d.gguf") is None
+    assert _named_drafter_note("deepseek_v4", 1, "/m/d.gguf") is None
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5", "deepseek_v4"])
+def test_a_vlm_load_with_a_named_drafter_says_the_head_could_draft(
+        monkeypatch, capsys, model_type):
+    # A verbose VLM MTP load prints the line before it loads the drafter.
+    # DeepSeek-V4's head never drafts, so its load does not say so.
+    from types import SimpleNamespace
+
+    import gmlx.load.vlm as vlm
+    import gmlx.spec.mtp_load as mtp_load
+
+    class _LM:
+        def __getattr__(self, name):              # every hook the load probes
+            return object()
+
+    config = {"model_type": model_type,
+              "text_config": {"model_type": model_type, "mtp_num_hidden_layers": 1}}
+    monkeypatch.setattr(vlm, "load_vlm_model", lambda *a, **k: (
+        SimpleNamespace(language_model=_LM()), config, SimpleNamespace(),
+        SimpleNamespace(chat_template=None)))
+    monkeypatch.setattr(mtp_load, "_arm_spec_target", lambda *a, **k: None)
+
+    def stop(*a, **k):
+        raise _Loaded("drafter")
+
+    monkeypatch.setattr(mtp_load, "_load_assistant_drafter", stop)
+    with pytest.raises(_Loaded):
+        mtp_load.load_vlm_mtp_model(
+            "/m/Qwen3.5-9B-Q4_K_M.gguf", "/m/mmproj-F16.gguf",
+            draft_gguf_path="/m/Qwen3.5-9B-DFlash-Q8_0.gguf", verbose=True)
+    hint = ("[mtp] native MTP head present; using external drafter "
+            "Qwen3.5-9B-DFlash-Q8_0.gguf (pass --native-mtp to use the head)")
+    assert (hint in capsys.readouterr().out) is (model_type == "qwen3_5")
+
+
+def test_a_dsv4_vlm_run_with_no_companion_takes_the_plain_vlm_path(
+        vlm_mtp_stubs, mmproj, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target = _dsv4(tmp_path, companion=False)
+    assert cli.main([target, "--mmproj", mmproj, "--prompt", "hi"]) == 0
+    assert vlm_mtp_stubs["vlm"] == 1 and vlm_mtp_stubs["mtp"] == 0
+    assert capsys.readouterr().out.count(_OFF) == 1
+
+
+@pytest.mark.parametrize("companion", [False, True])
+def test_a_dsv4_image_run_decodes_plain_and_gives_no_advice(
+        companion, vlm_mtp_stubs, mmproj, monkeypatch, tmp_path, capsys):
+    # DeepSeek-V4 drafts on no image: an image run decodes plain with or
+    # without a companion, so --draft-gguf would not turn drafting on.
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target = _dsv4(tmp_path, companion=companion)
+    img = tmp_path / "x.png"
+    img.write_bytes(b"\x89PNG")
+    assert cli.main([target, "--mmproj", mmproj, "--image", str(img),
+                     "--prompt", "hi"]) == 0
+    assert vlm_mtp_stubs["vlm"] == 1 and vlm_mtp_stubs["mtp"] == 0
+    assert _OFF not in capsys.readouterr().out
+
+
+def test_a_dsv4_vlm_run_with_no_mtp_says_nothing_of_a_drafter(
+        vlm_mtp_stubs, mmproj, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target = _dsv4(tmp_path, companion=False)
+    assert cli.main([target, "--mmproj", mmproj, "--no-mtp",
+                     "--prompt", "hi"]) == 0
+    assert vlm_mtp_stubs["vlm"] == 1 and vlm_mtp_stubs["mtp"] == 0
+    assert _OFF not in capsys.readouterr().out
+
+
+def test_a_flash_next_vlm_run_with_no_head_and_no_companion_stays_quiet(
+        vlm_mtp_stubs, mmproj, monkeypatch, tmp_path, capsys):
+    # A Qwen3.8-Flash-Next file declares no head: with no companion it
+    # decodes plain and quiet, as its text run does.
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target = _tiny_gguf(
+        tmp_path / "Qwen3.8-Flash-Next-GGUF" / "Qwen3.8-Flash-Next-Q4_K_M.gguf",
+        "qwen4exp", {"qwen4exp.block_count": 2,
+                     "qwen4exp.embedding_length": 4096})
+    assert cli.resolve_speculative(_args([target]), target) == (False, "")
+    assert cli.main([target, "--mmproj", mmproj, "--prompt", "hi"]) == 0
+    assert vlm_mtp_stubs["vlm"] == 1 and vlm_mtp_stubs["mtp"] == 0
+    assert _OFF not in capsys.readouterr().out
+
+
+def test_a_dsv4_vlm_run_names_the_companion_it_drafts_with(
+        vlm_mtp_stubs, mmproj, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target = _dsv4(tmp_path, companion=True)
+    assert cli.main([target, "--mmproj", mmproj, "--prompt", "hi"]) == 0
+    assert vlm_mtp_stubs["mtp"] == 1 and vlm_mtp_stubs["vlm"] == 0
+    out = capsys.readouterr().out
+    assert "companion MTP drafter detected: DeepSeek-V4-Flash-DSpark-Q8_0.gguf" in out
+    assert _OFF not in out
+
+
+def test_a_dsv4_vlm_run_drafts_only_with_a_companion_or_when_asked(
+        mmproj, monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    bare = _dsv4(tmp_path / "bare", companion=False)
+    paired = _dsv4(tmp_path / "paired", companion=True)
+    assert cli._run_mode(_args([bare, "--mmproj", mmproj])) == "vlm"
+    assert cli._run_mode(_args([paired, "--mmproj", mmproj])) == "vlm_mtp"
+    # An explicit --speculative keeps the drafter path, whose load refuses.
+    assert cli._run_mode(_args([bare, "--mmproj", mmproj,
+                                "--speculative"])) == "vlm_mtp"
+
+
+@pytest.fixture
+def chat_load(monkeypatch, tmp_path, capsys):
+    """``gmlx chat`` up to its model load: the MTP decision the backend
+    gets, and what the chat printed before it."""
+    import gmlx.tui.chat as chat
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+    def run(argv):
+        seen = {}
+
+        def backend(args, kv_kwargs, *, speculative, vlm_mtp):
+            seen.update(speculative=speculative, vlm_mtp=vlm_mtp)
+            raise chat._ChatExit(0)
+
+        monkeypatch.setattr(chat, "_load_chat_backend", backend)
+        assert chat.cmd_chat(argv) == 0
+        return seen, capsys.readouterr().out
+    return run
+
+
+@pytest.mark.parametrize("vlm", [False, True])
+def test_a_dsv4_chat_with_no_companion_loads_plain_and_says_why_once(
+        vlm, chat_load, mmproj, tmp_path):
+    target = _dsv4(tmp_path, companion=False)
+    seen, out = chat_load([target, *(["--mmproj", mmproj] if vlm else [])])
+    assert seen == {"speculative": False, "vlm_mtp": False}
+    assert out.count(_OFF) == 1
+
+
+def test_a_dsv4_vlm_chat_drafts_text_turns_with_its_companion(
+        chat_load, mmproj, tmp_path):
+    target = _dsv4(tmp_path, companion=True)
+    seen, out = chat_load([target, "--mmproj", mmproj])
+    assert seen == {"speculative": False, "vlm_mtp": True}
+    assert _OFF not in out
+
+
+def test_a_dsv4_vlm_chat_with_no_mtp_says_nothing_of_a_drafter(
+        chat_load, mmproj, tmp_path):
+    target = _dsv4(tmp_path, companion=False)
+    seen, out = chat_load([target, "--mmproj", mmproj, "--no-mtp"])
+    assert seen == {"speculative": False, "vlm_mtp": False}
+    assert _OFF not in out
+
+
 def test_speculative_forwards_template_config_and_warns_new_drops(
         gguf, spec_stubs, capsys):
     rc = cli.main([gguf, "--speculative",

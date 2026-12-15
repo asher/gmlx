@@ -198,8 +198,8 @@ def setup_kvarn_cache(
         print(kv_line(None, policy), file=out)
         raise SystemExit(2)
     if policy.verdict not in ("full", "partial"):
-        print(f"warning: --kv-quant-scheme kvarn dropped: {policy.reason}",
-              file=out)
+        print(f"warning: kvarn dropped: {policy.reason}; the KV stays "
+              "unquantized", file=out)
         return None
     print(kv_line(None, policy), file=out)
     return prompt_cache
@@ -221,8 +221,8 @@ def setup_kvarn_mtp_cache(model, drafter, kv_bits, kv_tail_tokens, block, out=No
     out = out if out is not None else sys.stderr
     if getattr(drafter, "uses_shared_kv", True):
         print(
-            "warning: --kv-quant-scheme kvarn dropped: this drafter reads "
-            "the target KV back (kvarn records are not raw K/V)",
+            "warning: kvarn dropped: this drafter reads the target KV back "
+            "(kvarn records are not raw K/V); the KV stays unquantized",
             file=out,
         )
         return None
@@ -234,7 +234,8 @@ def setup_kvarn_mtp_cache(model, drafter, kv_bits, kv_tail_tokens, block, out=No
     built = make_prompt_cache(lm)
     decline = kvarn_mtp_window_decline(built)
     if decline is not None:
-        print(f"warning: --kv-quant-scheme kvarn dropped: {decline}", file=out)
+        print(f"warning: kvarn dropped: {decline}; the KV stays unquantized",
+              file=out)
         return None
     prompt_cache = setup_kvarn_cache(
         model, kv_bits, kv_tail_tokens, None, out=out, make_cache=lambda: built
@@ -489,8 +490,8 @@ def generate(
             # The over-generation runner builds its own per-pass caches and
             # never sees a pre-armed prompt cache.
             print(
-                "warning: --kv-quant-scheme kvarn dropped: over-generation/"
-                "critique passes rebuild their own fp16 KV cache",
+                "warning: kvarn dropped: over-generation/critique passes "
+                "rebuild their own KV cache; the KV stays unquantized",
                 file=sys.stderr,
             )
         else:

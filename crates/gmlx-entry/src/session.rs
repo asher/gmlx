@@ -454,21 +454,33 @@ pub fn exit_code(status: libc::c_int) -> i32 {
 
 static RESUMED: AtomicBool = AtomicBool::new(false);
 
+/// The children [`reap`] has resumed and not reaped since, which each
+/// SIGCHLD resumes again on macOS. There, a stop can show in waitpid before
+/// the kernel suspends the child, and a SIGCONT sent in between is lost:
+/// the child stays suspended but no longer shows as stopped. The SIGCHLD
+/// of that stop comes after the suspend.
+static RESUMED_PIDS: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+
 /// Reaps every child that has exited, and returns the exit code of `pid`
 /// when it is one of them. A child that Ctrl-Z or SIGSTOP stopped is
 /// resumed, and the first time this happens the entry says why. A child
 /// stopped by a terminal read or write from the background stays stopped,
 /// since it would stop again at once, and the shell that owns the terminal
-/// resumes it.
-pub fn reap(pid: libc::pid_t) -> Option<i32> {
+/// resumes it. `sigchld` says a SIGCHLD came: on macOS, each child resumed
+/// before that has no change to report is resumed again (RESUMED_PIDS).
+pub fn reap(pid: libc::pid_t, sigchld: bool) -> Option<i32> {
     let mut found = None;
+    let mut changed = Vec::new();
+    let mut resumed = RESUMED_PIDS.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let mut status = 0;
         // SAFETY: status is valid for the call.
         let got = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG | libc::WUNTRACED) };
         if got <= 0 {
-            return found;
+            break;
         }
+        changed.push(got);
+        resumed.retain(|&p| p != got);
         if libc::WIFSTOPPED(status) {
             if matches!(libc::WSTOPSIG(status), libc::SIGTSTP | libc::SIGSTOP) {
                 if !RESUMED.swap(true, Ordering::Relaxed) {
@@ -476,6 +488,9 @@ pub fn reap(pid: libc::pid_t) -> Option<i32> {
                          on running.");
                 }
                 resume(got);
+                if cfg!(target_os = "macos") {
+                    resumed.push(got);
+                }
             }
             continue;
         }
@@ -483,6 +498,12 @@ pub fn reap(pid: libc::pid_t) -> Option<i32> {
             found = Some(exit_code(status));
         }
     }
+    if sigchld {
+        for &p in resumed.iter().filter(|p| !changed.contains(p)) {
+            resume(p);
+        }
+    }
+    found
 }
 
 /// Sends SIGCONT to the process group of `pid`, so the processes that
@@ -653,7 +674,7 @@ pub fn wait_client(pid: libc::pid_t, own_group: bool, on_stop: impl Fn()) -> Out
     loop {
         let sig = next_signal();
         if sig == libc::SIGCHLD {
-            if let Some(code) = reap(pid) {
+            if let Some(code) = reap(pid, true) {
                 return Outcome { code, stopping };
             }
             continue;
@@ -661,7 +682,7 @@ pub fn wait_client(pid: libc::pid_t, own_group: bool, on_stop: impl Fn()) -> Out
         if job_control(sig) {
             continue;
         }
-        if let Some(code) = reap(pid) {
+        if let Some(code) = reap(pid, false) {
             put_back(sig);
             return Outcome { code, stopping };
         }
@@ -739,7 +760,7 @@ pub fn wait_for_copies(dir: PathBuf, lock: File, name: &OsStr, code: i32) -> ! {
     loop {
         match next_signal() {
             libc::SIGCHLD => {
-                reap(0);
+                reap(0, true);
             }
             libc::SIGTSTP if !ending && !suspended => {
                 suspended = true;
@@ -781,7 +802,7 @@ pub fn wait_for_stopped(dir: PathBuf, lock: File, code: i32, since: Instant) -> 
     loop {
         match next_signal() {
             libc::SIGCHLD => {
-                reap(0);
+                reap(0, true);
             }
             sig if job_control(sig) => {}
             _ => finish(code),
@@ -974,41 +995,196 @@ mod tests {
         assert_eq!(code("kill -TERM $$"), 128 + libc::SIGTERM);
     }
 
-    /// Blocks until the child `pid` stops or exits, and leaves that state
-    /// for `reap` to collect.
-    fn wait_change(pid: libc::pid_t) {
-        let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
-        // SAFETY: info is valid for the call.
+    /// Forks a child that runs `f` and exits.
+    fn fork_running(f: impl FnOnce()) -> libc::pid_t {
+        // SAFETY: the child runs f in its only thread and exits at once.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            f();
+            // SAFETY: _exit has no memory-safety preconditions.
+            unsafe { libc::_exit(0) };
+        }
+        pid
+    }
+
+    /// The client of the test entry, which the entry kills when its test is
+    /// gone.
+    static TEST_CLIENT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+    extern "C" fn orphaned(_: libc::c_int) {
+        let client = TEST_CLIENT.load(Ordering::SeqCst);
+        // SAFETY: kill and _exit are async-signal-safe.
         unsafe {
-            libc::waitid(libc::P_PID, pid as libc::id_t, info.as_mut_ptr(),
-                         libc::WEXITED | libc::WSTOPPED | libc::WNOWAIT)
-        };
+            if client > 0 {
+                libc::kill(client, libc::SIGKILL);
+            }
+            libc::_exit(99);
+        }
+    }
+
+    /// Runs `entry` in a forked process with the entry's signals blocked, as
+    /// the entry waits on them, beside a client that runs `script` in a
+    /// process group of its own with `stdin` as its standard input and no
+    /// signal blocked, as `spawn` starts it. `entry` gets the client's pid
+    /// and the descriptor to close for its stdin to end, and gives the exit
+    /// status the test checks. Waits for that exit and returns the status.
+    /// The test holds a pipe open until then: its end, as when the test
+    /// binary is killed, sends the entry SIGIO, and the entry kills the
+    /// client and exits. No other test forks meanwhile, so no other process
+    /// holds the pipes.
+    fn with_entry(script: &str, entry: impl FnOnce(libc::pid_t, RawFd) -> i32) -> i32 {
+        let _forks = test_forks().write().unwrap_or_else(|e| e.into_inner());
+        let sh = std::ffi::CString::new("/bin/sh").unwrap();
+        let dash_c = std::ffi::CString::new("-c").unwrap();
+        let script = std::ffi::CString::new(script).unwrap();
+        let argv = [sh.as_ptr(), dash_c.as_ptr(), script.as_ptr(), ptr::null()];
+        let empty = sigset(&[]);
+        let io = sigset(&[libc::SIGIO]);
+        let mut fds = [0 as libc::c_int; 4];
+        // SAFETY: fds has room for two descriptors at each offset.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            assert_eq!(libc::pipe(fds.as_mut_ptr().add(2)), 0);
+        }
+        let (stdin, feed, alive, held) = (fds[0], fds[1], fds[2], fds[3]);
+        let pid = fork_running(|| {
+            // SAFETY: the descriptors are open, and the handler makes only
+            // async-signal-safe calls.
+            unsafe {
+                libc::close(held);
+                libc::signal(
+                    libc::SIGIO,
+                    orphaned as extern "C" fn(libc::c_int) as libc::sighandler_t,
+                );
+                libc::fcntl(alive, libc::F_SETOWN, libc::getpid());
+                libc::fcntl(alive, libc::F_SETFL, libc::O_ASYNC | libc::O_NONBLOCK);
+                let mut byte = 0u8;
+                if libc::read(alive, (&mut byte as *mut u8).cast(), 1) == 0 {
+                    leave(99);
+                }
+                libc::pthread_sigmask(libc::SIG_BLOCK, &io, ptr::null_mut());
+            }
+            block_signals();
+            let client = fork_running(|| {
+                // SAFETY: the descriptors are open, the set was built before
+                // the fork, and argv ends in null.
+                unsafe {
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &empty, ptr::null_mut());
+                    libc::close(alive);
+                    libc::setpgid(0, 0);
+                    libc::dup2(stdin, 0);
+                    libc::close(stdin);
+                    libc::close(feed);
+                    libc::execv(argv[0], argv.as_ptr());
+                    libc::_exit(127);
+                }
+            });
+            TEST_CLIENT.store(client, Ordering::SeqCst);
+            // SAFETY: the descriptor is open, and io is initialized.
+            unsafe {
+                libc::close(stdin);
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &io, ptr::null_mut());
+            }
+            leave(entry(client, feed));
+        });
+        // SAFETY: the descriptors are open.
+        unsafe {
+            libc::close(stdin);
+            libc::close(feed);
+            libc::close(alive);
+        }
+        let mut status = 0;
+        // SAFETY: status is valid for the call.
+        let got = unsafe { libc::waitpid(pid, &mut status, 0) };
+        // SAFETY: the descriptor is open.
+        unsafe { libc::close(held) };
+        assert_eq!(got, pid);
+        assert!(
+            libc::WIFEXITED(status),
+            "the entry got signal {}",
+            libc::WTERMSIG(status)
+        );
+        libc::WEXITSTATUS(status)
+    }
+
+    /// Exits the test entry with `code`.
+    fn leave(code: i32) -> ! {
+        // SAFETY: _exit has no memory-safety preconditions.
+        unsafe { libc::_exit(code) }
     }
 
     #[test]
-    // reap, the code under test, waits for the child, which clippy cannot see.
-    #[allow(clippy::zombie_processes)]
     fn reap_resumes_a_client_that_stops_itself() {
-        // reap waits for any child, so no other test may start one now.
-        let _forks = test_forks().write().unwrap_or_else(|e| e.into_inner());
-        use std::os::unix::process::CommandExt;
-        let child = Command::new("sh").arg("-c").arg("kill -TSTP 0; kill -STOP $$; exit 7")
-            .process_group(0).spawn().unwrap();
-        let pid = child.id() as libc::pid_t;
-        let mut code = None;
-        for _ in 0..10 {
-            wait_change(pid);
-            code = reap(pid);
-            if code.is_some() {
-                break;
+        // The entry reaps on each SIGCHLD; a stop it does not resume leaves
+        // the client stopped, and the test waiting on the entry with it.
+        let code = with_entry("kill -TSTP 0; kill -STOP $$; exit 7", |client, _| loop {
+            if next_signal() == libc::SIGCHLD {
+                if let Some(code) = reap(client, true) {
+                    leave(if RESUMED.load(Ordering::Relaxed) {
+                        code
+                    } else {
+                        100
+                    });
+                }
             }
-        }
-        if code.is_none() {
-            forward(pid, libc::SIGKILL);
-            reap(pid);
-        }
-        assert_eq!(code, Some(7));
-        assert!(RESUMED.load(std::sync::atomic::Ordering::Relaxed));
+        });
+        assert_ne!(code, 100, "reap did not say it resumed the client");
+        assert_eq!(code, 7);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_sigchld_resumes_again_a_client_whose_resume_was_lost() {
+        // On macOS, a reap can see a stop before the kernel suspends the
+        // client, and its SIGCONT is then lost. The test makes that state:
+        // reap resumes a first stop and keeps the client as resumed, the
+        // entry takes a second stop itself, as such a reap would have, and
+        // the SIGCHLD of that stop must resume the client. The client sends
+        // SIGHUP once it runs after the first stop.
+        let tracked = |client| {
+            RESUMED_PIDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&client)
+        };
+        let script = "kill -STOP $$; kill -HUP $PPID; read x; exit 7";
+        let code = with_entry(script, |client, feed| {
+            loop {
+                match next_signal() {
+                    libc::SIGHUP => break,
+                    libc::SIGCHLD => {
+                        if reap(client, true).is_some() {
+                            leave(101);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !tracked(client) {
+                leave(100);
+            }
+            forward(client, libc::SIGSTOP);
+            let mut status = 0;
+            // SAFETY: status is valid for the call.
+            let got = unsafe { libc::waitpid(client, &mut status, libc::WUNTRACED) };
+            if got != client || !libc::WIFSTOPPED(status) {
+                leave(102);
+            }
+            // Its stdin ends, so the client exits once it runs again.
+            // SAFETY: the descriptor is open.
+            unsafe { libc::close(feed) };
+            loop {
+                if next_signal() == libc::SIGCHLD {
+                    if let Some(code) = reap(client, true) {
+                        leave(code);
+                    }
+                }
+            }
+        });
+        assert_ne!(code, 100, "reap did not keep the client as resumed");
+        assert_ne!(code, 101, "the client ended before its second stop");
+        assert_ne!(code, 102, "the client did not stop");
+        assert_eq!(code, 7);
     }
 
     /// The running threads and the context switches of the process `pid`.
@@ -1023,19 +1199,6 @@ mod tests {
         // SAFETY: zeroed is a valid proc_taskinfo, and the call fills it.
         let info = unsafe { info.assume_init() };
         if got == size { (info.pti_numrunning, info.pti_csw) } else { (-1, -1) }
-    }
-
-    /// Forks a child that runs `f` and exits.
-    #[cfg(target_os = "macos")]
-    fn fork_running(f: impl FnOnce()) -> libc::pid_t {
-        // SAFETY: the child runs f in its only thread and exits at once.
-        let pid = unsafe { libc::fork() };
-        if pid == 0 {
-            f();
-            // SAFETY: _exit has no memory-safety preconditions.
-            unsafe { libc::_exit(0) };
-        }
-        pid
     }
 
     #[test]

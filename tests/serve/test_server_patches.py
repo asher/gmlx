@@ -1856,6 +1856,31 @@ def test_spawn_preload_warm_retries_deferred(monkeypatch):
     assert naps == [10.0, 20.0]          # linear backoff
 
 
+def test_spawn_preload_warm_retries_the_503_the_pooled_resolver_defers_with(
+        monkeypatch):
+    # The preload loads through the pooled resolver, which answers a
+    # deferral with its typed 503 raised from the LoadDeferred: that is
+    # the same transient, and the preload retries it.
+    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.serve.residency import _http_from_load_deferred
+
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app")
+    calls = []
+    naps = []
+
+    def get_cached_model(m, *a, **k):
+        calls.append(m)
+        if len(calls) < 2:
+            exc = LoadDeferred("model load deferred: m is draining")
+            raise _http_from_load_deferred(m, exc) from exc
+
+    monkeypatch.setattr(app, "get_cached_model", get_cached_model)
+    monkeypatch.setattr(sp_routes.serving, "is_image_model", lambda m: False)
+    monkeypatch.setattr(sp_routes.time, "sleep", lambda s: naps.append(s))
+    sp.spawn_preload_warm("m").join(timeout=5)
+    assert calls == ["m", "m"] and naps == [10.0]
+
+
 def test_spawn_preload_warm_deferred_gives_up_at_deadline(monkeypatch):
     from gmlx.serve.capacity import LoadDeferred
 

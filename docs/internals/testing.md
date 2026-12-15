@@ -149,11 +149,11 @@ things.
 
 Each test hands the process back as it found it. `tests/process_state.py`
 captures the environment, the MLX default device and streams, the memory,
-cache and wired limits, the RNG key, the command buffer caps and the
-Python-side copies of those settings as the first function-scoped fixture
-of a test sets up, and puts them back after the last one tears down. What
-a class-, module- or session-scoped fixture changes stays for the tests
-that share it.
+cache and wired limits, the RNG key, the command buffer caps (the global
+caps, and the test thread's own) and the Python-side copies of those
+settings as the first function-scoped fixture of a test sets up, and puts
+them back after the last one tears down. What a class-, module- or
+session-scoped fixture changes stays for the tests that share it.
 
 The last test of a run, `test_the_run_ends_on_production_numerics` in
 `tests/test_process_state.py`, checks that the run ends on the session's
@@ -314,9 +314,9 @@ Checks 3 and 7 validate one denoise step through three gates defined in
   cannot hide in the aggregate L2. (For LoRA strength accuracy across fused
   sites, the exact gate and route-level tests cover the gap.)
 
-Because MLX reads `MLX_ENABLE_TF32` once per process, the exact and site
-tests rerun in a child process with `MLX_ENABLE_TF32=0` (exact tests on
-stock ops, site tests on active kernel routes). The oracle dequantizes
+The exact and site tests rerun in a child process with
+`MLX_ENABLE_TF32=0` (exact tests on stock ops, site tests on active kernel
+routes). The oracle dequantizes
 GGUF blocks in float32 matching ggml (stock diffusers uses float16 block
 scales, shifting K-quant weights by ~8e-4 relative L2, which
 `probe_load.py` reports). In bfloat16 mode, each linear layer runs float32

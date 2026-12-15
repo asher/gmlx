@@ -3811,7 +3811,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
             )
             return 2
         from gmlx.commands.cli import (
-            _vlm_mtp_drafter_available,
+            _vlm_mtp_decision,
             mtp_dropped_chat_flags,
             resolve_speculative,
         )
@@ -3828,7 +3828,10 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
         # native head in the LLM GGUF (qwen3.5/3.6). Image/audio turns (or a conversation
         # that already holds media) fall back to the plain VLM path. (resolve_speculative
         # treats --mmproj as a hard MTP blocker, so the VLM x MTP decision is its own.)
-        vlm_mtp = bool(args.mmproj and _vlm_mtp_drafter_available(args))
+        vlm_mtp, off_note = (_vlm_mtp_decision(args) if args.mmproj
+                             else (False, ""))
+        if off_note:
+            print(off_note)
         # --stream-experts is absent: streaming composes with MTP here the
         # same way as run/bench (placement after load_mtp_model).
         if speculative and not vlm_mtp and (

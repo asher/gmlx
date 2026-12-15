@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import functools
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
@@ -127,13 +130,46 @@ def test_every_live_row_is_read_and_no_other(N):
         assert not mx.array_equal(with_row(i, row, 3.0), ref).item()
 
 
+# A child per override: MLX reads MLX_SDPA_BLOCKS from the environment
+# once, at its first sdpa, as the kernels do, and a later change of the
+# variable moves neither. An mx.config update or scoped update moves both.
+_OVERRIDE_CHILD = r"""
+import os
+import sys
+
+import mlx.core as mx
+
+sys.path.insert(0, sys.argv[1])
+import test_qwen4exp_qsa_dense_core as t
+
+
+def check(step):
+    for N in (700, 1900):
+        args = t._case(N=N, seed=11)
+        if not t._same(t.qc.qsa_dense_attend(*args), t._sdpa(*args)):
+            sys.exit(f"{step}: MLX_SDPA_BLOCKS="
+                     f"{mx.config.get('MLX_SDPA_BLOCKS', 0)} N={N}")
+
+
+check("environment")
+os.environ["MLX_SDPA_BLOCKS"] = "96"
+check("environment changed")
+mx.config.update("MLX_SDPA_BLOCKS", 160)
+check("update")
+with mx.config.scoped_update(MLX_SDPA_BLOCKS=96):
+    check("scoped update")
+check("scope left")
+"""
+
+
 @two_pass
 @pytest.mark.parametrize("blocks", ["64", "200"])
-def test_the_mlx_block_override_is_followed(monkeypatch, blocks):
-    monkeypatch.setenv("MLX_SDPA_BLOCKS", blocks)
-    for N in (700, 1900):
-        args = _case(N=N, seed=11)
-        assert _same(qc.qsa_dense_attend(*args), _sdpa(*args))
+def test_the_mlx_block_override_is_followed(blocks):
+    env = {**os.environ, "MLX_SDPA_BLOCKS": blocks}
+    r = subprocess.run(
+        [sys.executable, "-c", _OVERRIDE_CHILD, str(Path(__file__).parent)],
+        env=env, capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, r.stderr[-3000:]
 
 
 def test_inputs_the_kernels_do_not_read_are_declined(monkeypatch):

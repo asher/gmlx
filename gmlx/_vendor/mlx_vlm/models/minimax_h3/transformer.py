@@ -84,10 +84,12 @@ class MiniMaxH3RotaryPosEmbed(nn.Module):
     def __call__(self, position_ids: mx.array) -> tuple[mx.array, mx.array]:
         # Packed positions are retained in float64 on MLX's CPU stream. Cast
         # and materialize before moving into the Metal transformer graph.
+        # gmlx: the cast names the CPU stream: a scope would move the
+        # default device of the whole process, and with it other threads'
+        # work.
         if position_ids.dtype == mx.float64:
-            with mx.stream(mx.cpu):
-                position_ids = position_ids.astype(mx.float32)
-                mx.eval(position_ids)
+            position_ids = position_ids.astype(mx.float32, stream=mx.cpu)
+            mx.eval(position_ids)
         else:
             position_ids = position_ids.astype(mx.float32)
         exponent = mx.arange(

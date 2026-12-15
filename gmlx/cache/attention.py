@@ -21,9 +21,11 @@ which finds the KVarN classes in ``sys.modules`` as well.
 """
 
 import collections
+import contextlib
 import functools
 import logging
 import sys
+import threading
 from typing import Optional
 
 import mlx.core as mx
@@ -87,9 +89,30 @@ def align_attention_mask_to_scores(mask, scores: mx.array):
 # route never reads a mask's contents: that read syncs the GPU, and under
 # paced serving the sync waits behind whole prefill chunks. The entry pins
 # the mask, so its id cannot be reused while the entry lives. All layers
-# of a step share one mask object.
-_STARTS_MEMO: collections.OrderedDict = collections.OrderedDict()
+# of a step share one mask object. Each thread keeps its own last
+# _STARTS_MEMO_CAP records, as a model's step builds its mask and runs its
+# layers on one thread: an engine on another thread never evicts the
+# record of a step in flight.
+_STARTS_MEMO: dict = {}
 _STARTS_MEMO_CAP = 8
+_starts_mine = threading.local()
+
+
+class _Registered(collections.deque):
+    """The masks one thread recorded, oldest first. The records go with
+    the thread."""
+
+    def __del__(self):
+        # At interpreter shutdown the module's names can be gone already.
+        with contextlib.suppress(Exception):
+            while self:
+                _forget_starts(self.popleft())
+
+
+def _forget_starts(mask) -> None:
+    ent = _STARTS_MEMO.get(id(mask))
+    if ent is not None and ent[0] is mask:
+        _STARTS_MEMO.pop(id(mask), None)
 
 
 def _register_starts(mask, left_padding, ends=None):
@@ -97,8 +120,16 @@ def _register_starts(mask, left_padding, ends=None):
     them. Both are the creator's own state, taken on trust: no sync."""
     ends = None if ends is None else ends.astype(mx.int32)
     _STARTS_MEMO[id(mask)] = (mask, left_padding.astype(mx.int32), ends)
-    if len(_STARTS_MEMO) > _STARTS_MEMO_CAP:
-        _STARTS_MEMO.popitem(last=False)
+    try:
+        mine = _starts_mine.masks
+    except AttributeError:
+        mine = _starts_mine.masks = _Registered()
+    for m in mine:
+        if m is mask:
+            return
+    mine.append(mask)
+    if len(mine) > _STARTS_MEMO_CAP:
+        _forget_starts(mine.popleft())
 
 
 def _registered_starts(mask):
@@ -149,14 +180,30 @@ def _kq_decode_kernel():
     return fn
 
 
-def _prefill_route(queries, q_keys, q_values, scale, mask, group_size, bits):
+def takes_prefill_route(width: int) -> bool:
+    """Whether a query ``width`` rows wide over a quantized cache takes the
+    prefill route: GMLX_KV8_PREFILL_FLASH on, and the width at
+    GMLX_KV8_PREFILL_FLASH_MIN_L or more. A family that builds its scores
+    by hand reads the same switch."""
+    return width >= env_int(
+        "GMLX_KV8_PREFILL_FLASH_MIN_L", _PREFILL_MIN_L
+    ) and env_bool("GMLX_KV8_PREFILL_FLASH", True)
+
+
+def dequantized_kv(q_keys, q_values, group_size, bits):
+    """The keys and values of a quantized cache's packed state, each
+    dequantized once: the prefill route's dense K/V."""
     # Cache fetches are lazy strided slices, and mlx before 0.32.2
     # dequantized strided biases wrong (mlx #4381). A contiguous slice
     # costs nothing here.
-    keys = mx.dequantize(*(mx.contiguous(t) for t in q_keys),
-                         group_size=group_size, bits=bits)
-    values = mx.dequantize(*(mx.contiguous(t) for t in q_values),
-                           group_size=group_size, bits=bits)
+    return tuple(
+        mx.dequantize(*(mx.contiguous(t) for t in q), group_size=group_size,
+                      bits=bits)
+        for q in (q_keys, q_values))
+
+
+def _prefill_route(queries, q_keys, q_values, scale, mask, group_size, bits):
+    keys, values = dequantized_kv(q_keys, q_values, group_size, bits)
     return mx.fast.scaled_dot_product_attention(
         queries, keys, values, scale=scale, mask=mask)
 
@@ -221,9 +268,7 @@ def quantized_scaled_dot_product_attention(
     group_size: int = 64,
     bits: int = 8,
 ) -> mx.array:
-    if queries.shape[-2] >= env_int(
-        "GMLX_KV8_PREFILL_FLASH_MIN_L", _PREFILL_MIN_L
-    ) and env_bool("GMLX_KV8_PREFILL_FLASH", True):
+    if takes_prefill_route(queries.shape[-2]):
         return _prefill_route(
             queries, q_keys, q_values, scale, mask, group_size, bits
         )

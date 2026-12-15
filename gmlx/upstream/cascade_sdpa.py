@@ -52,6 +52,7 @@ from typing import cast
 import mlx.core as mx
 
 from gmlx.cache.kv_cache import _cascade_lcp, _cascade_merge
+from gmlx.device import cpu_default_device
 from gmlx.envflags import env_bool, env_int
 from gmlx.upstream.patching import wrapped_with
 
@@ -141,15 +142,19 @@ def _debug_decline(reason, **kw):
 
 def _claim(queries, keys, values, cache, scale, mask, sinks):
     """Cascade output for a claimable stamped decode call, else None."""
+    if cpu_default_device():
+        # The fused op has no CPU kernel and refuses a CPU stream only at
+        # eval, past the try below.
+        _debug_decline("cpu device")
+        return None
     if getattr(cache, "kv_quant_scheme", None) == "kvarn":
         # kvarn record groups have no per-token wire the cascade split can
         # address; the kvarn SDPA route owns these calls.
         _debug_decline("kvarn", cache=type(cache).__name__)
         return None
     if hasattr(cache, "max_size"):
-        # Sliding-window caches trim and rotate the prefix out of the buffer
-        # and move left_padding in place, which the slab geometry and the
-        # identity-keyed pad memo cannot follow.
+        # Sliding-window caches trim and rotate the prefix out of the buffer,
+        # which the slab geometry cannot follow.
         _debug_decline("rotating", cache=type(cache).__name__)
         return None
     info = getattr(cache, "_gmlx_cascade", None)

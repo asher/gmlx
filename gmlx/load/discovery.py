@@ -136,10 +136,13 @@ class ClassifiedGguf:
 # Classification
 def is_drafter_arch(arch: str | None) -> bool:
     """Whether ``arch`` names a draft/assistant model - a speculative-decoding
-    companion for a target model, never a standalone servable model."""
+    companion for a target model, never a standalone servable model. An MTP
+    module arch ends ``_mtp`` (gemma4_mtp, deepseek4_mtp_support) or ``-mtp``
+    (qwen4exp-mtp)."""
     if arch in _DRAFTER_ARCHES:
         return True
-    return bool(arch) and ("assistant" in arch or "_mtp" in arch)
+    return bool(arch) and ("assistant" in arch or "_mtp" in arch
+                           or "-mtp" in arch)
 
 
 def declared_base_ids(meta, *, drafter: bool = False) -> tuple:
@@ -369,16 +372,22 @@ def _probe_dflash_container(path: str, kv) -> str | None:
 
 def classify_gguf(path: str) -> ClassifiedGguf | None:
     """Read ``path``'s header and classify it. ``None`` if it can't be opened/read
-    as a GGUF (skipped by the scanner). Cheap on multi-GB files - header only."""
+    as a GGUF, or its header does not classify, as a value of the wrong type
+    (skipped by the scanner, with one line). Cheap on multi-GB files - header only."""
     from .headerscan import scan_gguf
     try:
         kv = scan_gguf(path, include_tensors=False).kv
     except Exception as e:                       # not a GGUF / unreadable
         print(f"[discover] skipping {path}: {e}", file=sys.stderr)
         return None
-    c = _classify_meta(kv, basename=os.path.basename(path), path=path,
-                       mtp_only=_probe_mtp_only(path, kv),
-                       container=_probe_dflash_container(path, kv))
+    try:
+        c = _classify_meta(kv, basename=os.path.basename(path), path=path,
+                           mtp_only=_probe_mtp_only(path, kv),
+                           container=_probe_dflash_container(path, kv))
+    except Exception as e:                       # noqa: BLE001 - one odd header
+        print(f"[discover] skipping {path}: its header does not classify: {e}",
+              file=sys.stderr)
+        return None
     if c.kind == "model" and c.arch is None:
         # Some DiT GGUFs carry no arch; their tensors tell.
         from gmlx.image.preflight import classify as image_kind
@@ -483,7 +492,7 @@ def _read_header(path: str) -> tuple:
     return c, read_string(kv, "general.name"), _read_sampling(kv)
 
 
-_HEADER_CACHE_V = 7
+_HEADER_CACHE_V = 8
 _HEADER_META_KEYS = ("arch", "name", "kind", "mtp", "sampling",
                      "drafter_kind", "declared", "speech_checkpoint",
                      "decision")
@@ -507,7 +516,8 @@ def header_meta(path: str) -> dict | None:
     ent = disk.get(ap)
     # v3 adds the declared base ids; v4 the speech companion kind; v5 the
     # speech encoder kind and the NeMo checkpoint id; v6 the decision mark;
-    # v7 a drafter's bare basename among its declared ids.
+    # v7 a drafter's bare basename among its declared ids; v8 the drafter
+    # kind of a ``-mtp`` arch.
     if (isinstance(ent, dict) and ent.get("mtime") == int(st.st_mtime)
             and ent.get("size") == st.st_size and ent.get("v") == _HEADER_CACHE_V):
         meta = {k: ent.get(k) for k in _HEADER_META_KEYS}
@@ -637,6 +647,39 @@ def find_headless_drafter(
         if hit is not None:
             return hit
     return find_sibling_drafter(path, arches)
+
+
+def companion_drafter(model_type: str | None, path: str) -> str | None:
+    """The drafter GGUF a load of the model at ``path``, of ``model_type``,
+    takes when no drafter is named, or None: for a companion-only family
+    (``MTP_COMPANION_AUTO_MODEL_TYPES``) the one :func:`find_mtp_companion`
+    finds, for another one with drafter arches the one
+    :func:`find_headless_drafter` finds."""
+    if model_type not in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+        arches = _arch_table.drafter_arches(model_type) if model_type else ()
+        return find_headless_drafter(path, arches) if arches else None
+    return find_mtp_companion(path, _arch_table.drafter_arches(model_type))
+
+
+def companion_only(model_type: str | None, path: str) -> bool:
+    """Whether a load of the GGUF at ``path``, of ``model_type``, drafts
+    only with a companion drafter and refuses without one
+    (``MTP_COMPANION_AUTO_MODEL_TYPES``). A file of
+    ``IN_FILE_HEAD_MODEL_TYPES`` that carries its head (Qwen4) drafts with
+    the head, as the load does."""
+    if model_type not in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+        return False
+    return not (model_type in _arch_table.IN_FILE_HEAD_MODEL_TYPES
+                and carries_nextn_block(path))
+
+
+def header_model_type(path: str) -> str | None:
+    """The model type a load of the GGUF at ``path`` builds, from the arch
+    its header names, or None for a missing or unreadable file."""
+    from .config_synth import GGUF_ARCH_TO_MODEL_TYPE
+
+    arch = (header_meta(path) or {}).get("arch")
+    return GGUF_ARCH_TO_MODEL_TYPE.get(arch or "")
 
 
 def find_asr_companion(path: str) -> str | None:
@@ -793,11 +836,25 @@ def _sibling_drafter_folders(ap: str) -> list:
                     revs = sorted(os.listdir(snaps))
                 except OSError:
                     continue
+                # The commit main names first, as a cache scan reads it, then
+                # the others: a drafter cached only at another commit loads.
+                main = _cache_main_commit(os.path.join(root, repo))
+                revs.sort(key=lambda r: r != main)
                 out += [os.path.join(snaps, r) for r in revs]
             return out
     parent = os.path.dirname(ap)
     return [os.path.join(os.path.dirname(parent), repo)
             for repo in _marked_repo_names(os.path.basename(parent))]
+
+
+def _cache_main_commit(repo_dir: str) -> str | None:
+    """The commit ``refs/main`` names in the Hugging Face cache folder of a
+    repo, or None."""
+    try:
+        with open(os.path.join(repo_dir, "refs", "main")) as fh:
+            return fh.read().strip() or None
+    except OSError:
+        return None
 
 
 def _marked_repo_names(repo: str) -> list:
@@ -1018,7 +1075,9 @@ def scan_dirs(
     ``known_models`` maps a configured model's resolved path to its
     :class:`config.ModelCfg`, with any ``draft_gguf`` resolved too. A
     drafter pairs into one of those, unless it is the one the model names
-    already, and an mmproj into one that has none; the model stays out of
+    already, and an mmproj into one that has none. One the scan walks past
+    that names no drafter also pairs with the drafter its load finds
+    (:func:`companion_drafter`). The model stays out of
     the return list, and the caller writes the key from
     ``stats["draft_pairs"]`` or ``stats["mmproj_pairs"]``.
     ``progress`` streams per-file scan feedback to stderr (used by ``init``).
@@ -1057,8 +1116,11 @@ def scan_dirs(
             if progress:
                 print(f"[discover] scanning {root} ...", file=sys.stderr)
             paths = []
+            walked = []
             for p in _iter_gguf_files(root, spec.recursive):
                 ap = os.path.abspath(p)
+                if ap in configured:
+                    walked.append(ap)
                 if ap in known_paths or ap in seen:
                     continue
                 seen.add(ap)
@@ -1068,7 +1130,8 @@ def scan_dirs(
             every += classified
             _emit_dir(classified, spec, used_ids, out,
                       configured=configured, draft_pairs=draft_pairs,
-                      mmproj_pairs=mmproj_pairs, named=named_drafters)
+                      mmproj_pairs=mmproj_pairs, named=named_drafters,
+                      walked=walked)
     if any(c.kind == "image-dit" for c in every):
         _pair_images(every, out, used_ids, images, encoder_ids or {},
                      tower_ids or set())
@@ -1292,8 +1355,9 @@ def scan_hf_cache(*, known_ids=frozenset(), known_refs=frozenset(),
     back to cache files (never the network).
 
     Scans every cached *model* repo's preferred revision (``main`` when present),
-    classifies each GGUF header (model / mmproj / drafter), pairs sibling mmproj files,
-    and synthesizes ids - the same pipeline as :func:`scan_dirs`, but emitting hf refs.
+    classifies each GGUF header (model / mmproj / drafter), pairs mmproj and drafter
+    files, and synthesizes ids, as :func:`scan_dirs` does, but emits hf refs,
+    for the model and its companions, by the file's path in the repo.
     ``known_ids`` / ``known_refs`` (from a configured ``models:``) are skipped/deduped."""
     try:
         from huggingface_hub import scan_cache_dir
@@ -1326,7 +1390,9 @@ def scan_hf_cache(*, known_ids=frozenset(), known_refs=frozenset(),
                   f"file{plural_s(len(ggufs))})", file=sys.stderr)
         for f in sorted(ggufs, key=lambda f: f.file_name):
             suffix = "" if rev_name == "main" else f"@{rev_name}"
-            ref = f"hf:{repo.repo_id}/{f.file_name}{suffix}"
+            # The file's path in the repo, so one in a subfolder resolves.
+            name = os.path.relpath(str(f.file_path), str(rev.snapshot_path))
+            ref = f"hf:{repo.repo_id}/{name.replace(os.sep, '/')}{suffix}"
             if ref in known_refs:
                 continue
             c = classify_gguf(os.path.abspath(str(f.file_path)))
@@ -1342,7 +1408,24 @@ def scan_hf_cache(*, known_ids=frozenset(), known_refs=frozenset(),
         mc.path = ref_by_path.get(mc.path, mc.path)
         if mc.mmproj:
             mc.mmproj = ref_by_path.get(mc.mmproj, mc.mmproj)
+        if mc.draft_gguf:
+            mc.draft_gguf = (ref_by_path.get(mc.draft_gguf)
+                             or _hf_cache_ref(mc.draft_gguf) or mc.draft_gguf)
     return out
+
+
+def _hf_cache_ref(path: str) -> str | None:
+    """The ``hf:`` ref, pinned to its commit, of a file in a Hugging Face
+    cache snapshot the scan did not read (a drafter the load finds at
+    another commit), or None."""
+    parts = os.path.normpath(path).split(os.sep)
+    for i in range(len(parts) - 4, -1, -1):
+        if parts[i].startswith("models--") and parts[i + 1] == "snapshots":
+            repo = parts[i][len("models--"):].replace("--", "/", 1)
+            if "/" not in repo:
+                return None
+            return f"hf:{repo}/{'/'.join(parts[i + 3:])}@{parts[i + 2]}"
+    return None
 
 
 def _classify_each(paths, *, progress):
@@ -1527,10 +1610,11 @@ def drafter_derived_bytes(scan) -> int:
                          read_int(scan.kv, "dflash.vocab_size") or 0)
 
 
-def drafter_holds_experts(path: str) -> bool:
+def drafter_holds_experts(path: str | None) -> bool:
     """Whether the drafter at ``path`` keeps a MoE target's experts in
     memory past the stream budget when the pair fits the free RAM
-    (``arch_table.HELD_EXPERT_DRAFTER_ARCHES``). Header peek only."""
+    (``arch_table.HELD_EXPERT_DRAFTER_ARCHES``). Header peek only; False
+    for None, the model's own head."""
     meta = header_meta(path) if path else None
     return bool(meta) and meta.get("arch") in _arch_table.HELD_EXPERT_DRAFTER_ARCHES
 
@@ -1564,6 +1648,35 @@ def mtp_block_bytes(path: str) -> int:
         return 0
     mtp = mtp_blocks(tensors)
     return sum(int(t.nbytes) for t in tensors if block_of(t.name) in mtp)
+
+
+def speculative_drafter_file(path: str, draft_gguf: str | None = None
+                             ) -> str | None:
+    """The drafter GGUF a speculative load of the model at ``path`` takes,
+    in the load's order: the ``draft_gguf`` file when one is named, else
+    None for the head a Qwen4 file carries, else the companion the load
+    finds (:func:`companion_drafter`). None when the load drafts with the
+    model's own head or blocks, or finds no file."""
+    if draft_gguf:
+        return os.path.expanduser(draft_gguf)
+    model_type = header_model_type(path)
+    if (model_type in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES
+            and not companion_only(model_type, path)):
+        return None
+    return companion_drafter(model_type, path)
+
+
+def speculative_drafter_bytes(path: str, draft_gguf: str | None = None) -> int:
+    """Bytes of the drafter a speculative load of the model at ``path``
+    holds: the file :func:`speculative_drafter_file` names, else the
+    model's own NextN blocks. A companion-only family with no companion
+    found prices 0, since its load refuses."""
+    found = speculative_drafter_file(path, draft_gguf)
+    if found is not None:
+        return drafter_resident_bytes(found)
+    if companion_only(header_model_type(path), path):
+        return 0
+    return mtp_block_bytes(path)
 
 
 def _over_budget(c: ClassifiedGguf, env: dict | None = None
@@ -1641,13 +1754,15 @@ def rescan_entry(path: str, env: dict | None = None) -> dict | None:
 
 
 def _emit_dir(classified, spec, used_ids, out, *, configured=None,
-              draft_pairs=None, mmproj_pairs=None, named=None):
+              draft_pairs=None, mmproj_pairs=None, named=None, walked=()):
     """Build ModelCfgs for one scan, pairing mmproj/draft per directory.
 
     A drafter or an mmproj can also pair into a ``configured`` model
     (resolved path -> :class:`config.ModelCfg`); ``draft_pairs`` and
     ``mmproj_pairs`` collect those as ``{id: path}``. An mmproj pairs into
-    a configured model only when it has none."""
+    a configured model only when it has none. ``walked`` are the resolved
+    paths of the configured models the scan skipped: one that names no
+    drafter pairs with the drafter its load finds."""
     configured = configured or {}
     # The drafters configured entries name, before the pairing below
     # rewrites their draft_gguf: these need no line telling the user to
@@ -1788,6 +1903,41 @@ def _emit_dir(classified, spec, used_ids, out, *, configured=None,
                     print(f"[discover] faster-replies file replaced for "
                           f"{mc.id}: {loser} -> {dr.path}", file=sys.stderr)
             if targets:
+                unpaired = [d for d in unpaired if d.path != dr.path]
+        # A model the passes above left plain drafts with the drafter its
+        # load finds (companion_drafter): a companion-only family's in its
+        # folder or an MTP/ in or beside it, a headless target's NextN
+        # sidecar there or the one in a marked sibling repo. One in a quant
+        # folder scanned without the repo's MTP/ pairs with that one, so
+        # the entry drafts where `gmlx run` on its file does. So does a
+        # companion-only model whose header names a head it does not draft
+        # with: with none found it stays on under auto, for the build to
+        # find one, and is plain under `speculative: true`, whose load
+        # would refuse it.
+        for mc, c in all_made:
+            headed = (mc.speculative and not mc.draft_gguf
+                      and _header_head_unused(c))
+            dr = (None if mc.speculative and not headed
+                  else _load_companion(mc, c))
+            if dr is not None:
+                mc.draft_gguf = dr.path
+                mc.speculative = True
+                drafter_kinds.setdefault(dr.path, dr.drafter_kind)
+                unpaired = [d for d in unpaired if d.path != dr.path]
+            elif headed and spec.speculative is True:
+                mc.speculative = False
+        # A configured model the scan walked past that names no drafter
+        # gets the same one, as a pair the caller writes, where the passes
+        # above found none for it.
+        for ap in walked:
+            mc = configured.get(ap)
+            if mc is None or mc.draft_gguf or mc.native_mtp:
+                continue
+            c = classify_gguf(ap)
+            dr = (_load_companion(mc, c)
+                  if c is not None and c.kind == "model" and c.loadable else None)
+            if dr is not None:
+                draft_pairs[mc.id] = dr.path
                 unpaired = [d for d in unpaired if d.path != dr.path]
     if spec.speculative == "auto":
         for mc, _c in all_made:
@@ -2142,13 +2292,7 @@ def _drafter_targets(dr: ClassifiedGguf, made, *, declared_only: bool = False,
         return supersede and kinds.get(mc.draft_gguf) != "dflash2"
 
     cands = [(mc, c) for mc, c in made
-             if _arch_table.mtp_wired(c.arch) and not mc.stream
-             and not getattr(c, "decision", False)
-             and _open(mc)
-             and _arch_table.drafter_serves(dr.arch, c.arch) is not False
-             and _arch_table.container_serves(dr.container, c.arch)
-             and not (dr.n_embd and c.n_embd and dr.n_embd != c.n_embd)
-             and not _head_beats_drafter(dr, c)]
+             if _open(mc) and _drafter_fits(dr, mc, c)]
     if not cands:
         return []
     sibling = _sibling_drafter_repo(dr.path)
@@ -2176,6 +2320,39 @@ def _drafter_targets(dr: ClassifiedGguf, made, *, declared_only: bool = False,
     if hits:
         return hits
     return [cands[0][0]] if len(cands) == 1 else []
+
+
+def _drafter_fits(dr: ClassifiedGguf, mc, c: ClassifiedGguf) -> bool:
+    """Whether the drafter ``dr`` can serve the scanned model ``c`` (entry
+    ``mc``), on the rule :func:`_drafter_targets` states."""
+    return (_arch_table.mtp_wired(c.arch) and not mc.stream
+            and not getattr(c, "decision", False)
+            and _arch_table.drafter_serves(dr.arch, c.arch) is not False
+            and _arch_table.container_serves(dr.container, c.arch)
+            and not (dr.n_embd and c.n_embd and dr.n_embd != c.n_embd)
+            and not _head_beats_drafter(dr, c))
+
+
+def _header_head_unused(c: ClassifiedGguf) -> bool:
+    """Whether the model ``c`` declares a head in its header that its load
+    does not draft with: a companion-only family (``companion_only``)."""
+    return c.mtp and companion_only(
+        GGUF_ARCH_TO_MODEL_TYPE.get(c.arch or ""), c.path)
+
+
+def _load_companion(mc, c: ClassifiedGguf) -> ClassifiedGguf | None:
+    """The drafter a load of the model ``c`` (entry ``mc``) takes when none
+    is named (:func:`companion_drafter`), when it classifies as a drafter
+    that serves ``c``, or None. A target with a head of a family outside
+    ``MTP_COMPANION_AUTO_MODEL_TYPES`` drafts with the head, so it gets
+    none."""
+    from .config_synth import GGUF_ARCH_TO_MODEL_TYPE
+
+    hit = companion_drafter(GGUF_ARCH_TO_MODEL_TYPE.get(c.arch or ""), c.path)
+    dr = classify_gguf(hit) if hit else None
+    if dr is None or dr.kind != "drafter":
+        return None
+    return dr if _drafter_fits(dr, mc, c) else None
 
 
 def _common_prefix_len(a: str, b: str) -> int:

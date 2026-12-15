@@ -426,19 +426,85 @@ def model_has_pools(model) -> bool:
     return found
 
 
-def install_pooled_prefill_batch_gate() -> None:
-    """Form prompt batches one row at a time on pooling-cache models.
+def _member_refuses(c) -> bool:
+    """True if mlx-vlm's batch constructor has no batch form for ``c``.
 
-    ``to_batch_cache`` has no DS4PoolingCache arm, so a multi-row prompt batch
-    raises before prefill and every request in it fails. Upstream's
-    single-row fast path sidesteps the conversion entirely (it builds the
-    model's own scalar caches), and the decode side already knows how to
-    join those: ``_extend_cache`` promotes a cache that has ``merge`` and no
-    ``left_padding``, which is exactly DS4PoolingCache, and DS4BatchPoolingCache
-    carries extend/filter/extract. So capping prompt batches at one row
-    yields serial prefill with batched decode, which is where batching pays
-    anyway -- B>1 prefill is not a throughput win at depth (gemma-31b 2x27k
-    measured 130s batched vs 120s serialized).
+    Mirrors ``to_batch_cache`` in ``ar._make_cache``: a member with a
+    ``to_batch``, on its class or on the instance, batches unless that is
+    ``refusals.refuse_batch``; a RotatingKVCache batches unless it keeps
+    tokens; any other member batches only on one of the constructor's arms.
+    """
+    from gmlx.cache import kv_cache as kc
+    from gmlx.cache.refusals import keeps_own_rows
+
+    if getattr(c, "to_batch", None) is not None:
+        return keeps_own_rows(c)
+    if isinstance(c, kc.CacheList):
+        return refuses_prompt_batch(c.caches)
+    if isinstance(c, tuple):
+        return refuses_prompt_batch(c)
+    if isinstance(c, kc.RotatingKVCache):
+        return (getattr(c, "keep", 0) or 0) > 0
+    return not isinstance(c, (kc.KVCache, kc.ChunkedKVCache, kc.SimpleKVCache,
+                              kc.ArraysCache, kc.PoolingCache))
+
+
+def refuses_prompt_batch(caches) -> bool:
+    """True if a prompt batch of more than one row cannot hold ``caches``.
+
+    ``caches`` is a cache stack (a model's ``make_cache()``) or any list of
+    cache entries; a CacheList or tuple entry is read through its members.
+    A stack refuses when any member has no batch form in mlx-vlm's batch
+    constructor: the classes that take ``to_batch`` from
+    ``gmlx.cache.refusals`` (MSAKVCache, HyV4KVCache and their subclasses,
+    a QSAKVCache with ``dense_lift``, the fp16 holds of the KV policy),
+    DS4PoolingCache, which no arm takes, and a RotatingKVCache that keeps
+    tokens. Such a stack prefills one row at a time; each class's ``merge``
+    still joins the rows into the decode batch. Nothing is built or
+    changed, so live caches are safe to pass.
+    """
+    return any(_member_refuses(c) for c in caches)
+
+
+def _model_refuses_prompt_batch(model) -> bool:
+    """``refuses_prompt_batch`` on the model's ``make_cache()``, memoized on
+    the model. A model without ``make_cache`` gets BatchKVCache layers from
+    the constructor, and a stack that cannot be built gates nothing and is
+    built again when the next batch engine is made."""
+    cached = getattr(model, "_kq_one_row_prompts", None)
+    if cached is not None:
+        return cached
+    make = getattr(model, "make_cache", None)
+    found = False
+    if callable(make):
+        try:
+            found = refuses_prompt_batch(make() or [])
+        except Exception:
+            _log.warning("prompt batch gate: make_cache failed; prompt "
+                         "batches keep their width", exc_info=True)
+            return False
+    try:
+        model._kq_one_row_prompts = found
+    except Exception:  # noqa: S110 - memo stamp; recomputed when the model forbids ad-hoc attrs
+        pass
+    return found
+
+
+def install_pooled_prefill_batch_gate() -> None:
+    """Form prompt batches one row at a time on a model whose cache stack
+    refuses them (``refuses_prompt_batch``).
+
+    The batch constructor raises for such a stack, so a multi-row prompt batch,
+    which requests admitted together form, fails every request in flight.
+    Upstream's single-row fast path sidesteps the conversion entirely (it
+    builds the model's own scalar caches), and the decode side joins those
+    through each class's ``merge``: ``_extend_cache`` promotes a cache that has
+    ``merge`` and no ``left_padding`` (DS4PoolingCache into
+    DS4BatchPoolingCache, QSAKVCache into BatchQSAKVCache, the KVCache
+    subclasses into BatchKVCache). So capping prompt batches at one row yields
+    serial prefill with batched decode, which is where batching pays anyway:
+    B>1 prefill is not a throughput win at depth (gemma-31b 2x27k measured 130s
+    batched vs 120s serialized). Groups of short-lived rows go to one row too.
 
     Same lever the ckpt tier already pulls in spec_engine, applied for a
     different reason. Idempotent. Kill switch: GMLX_POOLED_PREFILL_B1=0.
@@ -457,12 +523,12 @@ def install_pooled_prefill_batch_gate() -> None:
     def _gated_init(self, model, processor, **kwargs):
         _orig_init(self, model, processor, **kwargs)
         try:
-            if model_has_pools(model):
+            if _model_refuses_prompt_batch(model):
                 self._kq_short_group_width = 1
                 if self.prefill_batch_size != 1:
                     self.prefill_batch_size = 1
         except Exception:
-            _log.warning("pooled prefill gate failed; continuing",
+            _log.warning("prompt batch gate failed; continuing",
                          exc_info=True)
 
     _gated_init.__dict__["_kq_pooled_prefill_b1"] = True
@@ -543,28 +609,20 @@ def install_batched_cachelist_admission() -> None:
         # Imported here: a function this one closes over counts as a
         # wrapper of the name it replaces (gmlx.upstream.claims).
         import mlx.core as mx
+
+        from gmlx._vendor.mlx_vlm.generate.ar import _collect_no_copy_eval
+
         from .kv_append import eval_cache
 
         extended = []
-        # Pooled ArraysCache and row-list BatchQSAKVCache do not allocate
-        # temporary whole-layer copies; evaluate them in one batch instead of
-        # syncing once per layer.
+        # Pooled ArraysCache and row-list caches do not allocate temporary
+        # whole-layer copies; evaluate them in one batch instead of syncing
+        # once per layer.
         batched_eval = []
         for ca, cb in zip(cache_a, cache_b):
             ca = _promote(ca)
             ca.extend(_promote(cb))
-            pool_fn = getattr(ca, "pool_eval_arrays", None)
-            if getattr(ca, "is_pooled", False) and pool_fn is not None:
-                batched_eval.extend(list(pool_fn()))
-            elif getattr(ca, "holds_row_caches", False):
-                for r in getattr(ca, "rows", ()):
-                    for v in (getattr(r, "__dict__", None) or {}).values():
-                        if isinstance(v, mx.array):
-                            batched_eval.append(v)
-                        elif isinstance(v, (tuple, list)):
-                            batched_eval.extend(
-                                a for a in v if isinstance(a, mx.array))
-            else:
+            if not _collect_no_copy_eval(ca, batched_eval):
                 eval_cache(ca)
             extended.append(ca)
         if batched_eval:

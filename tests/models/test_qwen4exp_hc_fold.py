@@ -476,6 +476,28 @@ def test_decode_steps_keep_the_streams(monkeypatch, narrow, ple_at, folds):
     assert all(_same(a, b) for a, b in zip(got, want))
 
 
+def test_a_load_off_the_gpu_folds_from_the_first_call_on_it(monkeypatch):
+    """A model armed off the GPU reads the fold's form at its first call on
+    the GPU, and folds as a model loaded there does."""
+    m = _model()
+    form = m.model.__dict__["_hc_fold"]
+    assert form is not None
+    n = _folds(monkeypatch)
+    want = _run(m, 1, 3)
+    folds = list(n)
+    n.clear()
+    dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        assert q4.arm_fold(m) == 0
+    finally:
+        mx.set_default_device(dev)
+    got = _run(m, 1, 3)
+    assert m.model.__dict__["_hc_fold"] == form
+    assert n == folds and folds
+    assert all(_same(a, b) for a, b in zip(got, want, strict=True))
+
+
 def test_a_tap_reads_the_combined_streams(monkeypatch):
     m = _model()
     sink_off, sink_on = [], []
@@ -542,9 +564,19 @@ def test_a_lever_set_before_load_picks_its_form(monkeypatch, lanes, mix_fn,
     assert set(calls) == {(form[0], True), epi, epi + "16"}
 
 
-def test_a_lever_set_after_load_is_not_read(monkeypatch):
+@pytest.mark.parametrize("cpu_load", [False, True])
+def test_a_lever_set_after_load_is_not_read(monkeypatch, cpu_load):
+    """Nor after a load off the GPU, whose first call on it folds with the
+    form the levers gave at load."""
     m = _model()
     form = m.model.__dict__["_hc_fold"]
+    if cpu_load:
+        dev = mx.default_device()
+        mx.set_default_device(mx.cpu)
+        try:
+            q4.arm_fold(m)
+        finally:
+            mx.set_default_device(dev)
     monkeypatch.setenv("KQ_HC_EPI_LPR", "16" if form[1] != 16 else "4")
     monkeypatch.setenv("KQ_HC_MIX_FN", "0")
     calls = _front_epi(monkeypatch)
@@ -552,6 +584,11 @@ def test_a_lever_set_after_load_is_not_read(monkeypatch):
     epi = "mr" if form[1] else "lane"
     # GDN layers take the epilogue that also writes the 16-bit copy.
     assert set(calls) == {(form[0], True), epi, epi + "16"}
+    assert m.model.__dict__["_hc_fold"] == form
+    # A mixer not yet folded through still holds the form read at load.
+    held = {x.__dict__["_fold"][0] for x in m.modules()
+            if isinstance(x, q4.HyperConnection) and "_fold" in x.__dict__}
+    assert {getattr(f, "form", f) for f in held} == {form}
 
 
 @pytest.mark.parametrize("narrow,lever,copies", [

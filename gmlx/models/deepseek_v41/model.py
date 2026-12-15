@@ -1672,22 +1672,39 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
         cache entry), else None. A chunk that reaches the end clears the
         arm. Layers past the last kv-source layer then run only the rows
         the layers after them can still reach: the last layer needs the
-        last row, and each layer before it one window more.
-        (ds4 decoder suffix)"""
+        last row, and each layer before it one window more. Once a chunk
+        has run the tail, those layers hold only that, so a later chunk
+        runs the tail too, even one that starts in the last window or one
+        narrow enough for the fused route, which it then leaves. Only the
+        prompt's last row alone may leave it: every tail layer then holds
+        the window that row reads. (ds4 decoder suffix) The mark of a run
+        tail names the end and the column the next chunk of that prefill
+        starts at, so a prefill left after a tail chunk passes nothing to
+        the next one."""
         end = getattr(entry, "_gmlx_prefill_end", None)
         if end is None:
             return None
         end = int(end)
+        start = offset
+        if isinstance(start, mx.array):
+            start = int(start.item()) if start.size == 1 else None
+        ran = (start is not None
+               and getattr(entry, "_gmlx_prefill_tail_ran", None) == (end, start))
+        entry._gmlx_prefill_tail_ran = None
         if offset + L >= end:
             entry._gmlx_prefill_end = None
         hist = (self.args.sliding_window or 0) - 1
         sources = self.args.kv_source_layers
+        must = ran and (L > 1 or offset + L < end)
         if (
-            fused or B != 1 or hist <= 0 or not sources
-            or offset + L > end or end - 1 - hist <= offset
+            (fused and not must) or B != 1 or hist <= 0 or not sources
+            or offset + L > end
+            or (end - 1 - hist <= offset and not must)
             or not _prefill_tail_on()
         ):
             return None
+        if offset + L < end and start is not None:
+            entry._gmlx_prefill_tail_ran = (end, start + L)
         return end, max(sources), hist
 
     def _limit_feeder_pass(self, tail, offset, L):
@@ -1747,8 +1764,9 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
         mask_cache, _, _ = self._split_cache(0, cache[0], CacheList)
         offset = mask_cache.offset if mask_cache is not None else 0
         if isinstance(offset, mx.array):
-            # A batch cache adds to its offset array in place, so layer 0's
-            # update would move the offset every later layer reads.
+            # The step's position for every layer. Batch caches rebind
+            # their offset on update; the copy holds it even for a cache
+            # that adds to the array in place.
             offset = mx.array(offset)
 
         # Image tokens take no part in an n-gram and get no engram write.
@@ -1806,6 +1824,8 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
         )
         L = h.shape[1]
         tail = self._tail_plan(cache[0], offset, L, h.shape[0], fused)
+        if tail is not None:
+            fused = False
         n_layers = len(self.layers)
         self._limit_feeder_pass(tail, offset, L)
         for idx, layer in enumerate(self.layers):

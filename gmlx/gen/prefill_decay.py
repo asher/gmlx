@@ -23,15 +23,18 @@ forward never outgrows it.
 
 A chunk that stock MLX runs through its fused attention kernel never
 materializes the score tensor. An arch whose prefill attention is stock
-SDPA with a causal or array mask registers fused_attention_profile, which
-prices such a chunk at zero: on the GPU, on plain float KV caches, a chunk
-at least fused_min_rows(head_dim) wide stays whole at any depth. Shrinking
-it below that width would create the transient it means to cap. At head
-dim 256, MLX 0.32.x fuses chunks of 1024 rows or more only on NAX GPUs,
-for 16-bit activations or with TF32 on. A chunk a caller cuts under the
-fused width (the prompt's tail, a row end, a prefix-cache checkpoint, a
-media block) takes the dense fit, and a batch cache's bool mask, (B + 1)
-bytes per score element while it is built, still bounds a fused chunk.
+SDPA with a causal or array mask registers fused_attention_profile,
+which prices such a chunk at zero: on the GPU, on plain float KV caches,
+a chunk at least fused_min_rows(head_dim) wide stays whole at any depth.
+Shrinking it below that width would create the transient it means to
+cap. At head dim 256, MLX 0.32.x fuses chunks of 1024 rows or more only
+on NAX GPUs, for 16-bit activations or with TF32 on. MLX 0.32.5 also
+fuses 512 rows or more of 16-bit activations at 8 query heads or more
+across the batch, which the table prices dense: its width holds for
+every head count. A chunk a caller cuts under the fused width (the
+prompt's tail, a row end, a prefix-cache checkpoint, a media block)
+takes the dense fit, and a batch cache's bool mask, (B + 1) bytes per
+score element while it is built, still bounds a fused chunk.
 
 The dense [heads, step, S] model is the conservative default. Archs whose
 prefill attention runs fused/streaming kernels never materialize it; their
@@ -64,6 +67,19 @@ GMLX_PREFILL_TICK_MS. Inert at zero decode rows, outside the batched
 serve path and on a model that streams its experts (a chunk reads every
 expert once whatever its width), so single-stream TTFT is untouched. The
 resolver takes the min of the depth term and the tick term.
+
+A prefill beside another thread's decode runs on larger command buffers
+(``gmlx.serve.cb_phase.beside_caps``), and its transient grows with their
+size cap. beside_cap_mb prices that transient at BESIDE_TRANSIENT_PER_CAP
+times the cap, above the most measured on MoE, dense and hybrid models,
+and halves the cap, down to BESIDE_FLOOR_MB, until it fits half this Mac's
+free working set less the score transient cap, so two prefills beside a
+decode, each with its own score transient, fit the room together. When
+none fits, the prefill takes its own prefill caps. The room leaves out the
+held tables and the open build credit the headroom counts: nothing drops
+them before a step spends it. Under the wired cap, where the headroom
+counts MLX's buffer cache as used, the pricing reads the cache as room: a
+step's transient goes back to it, and the next step reuses those buffers.
 
 Knobs:
     GMLX_PREFILL_DECAY=0        kill switch, both terms (default on)
@@ -342,8 +358,8 @@ def resolve_score_profile(model, prompt_cache) -> Optional[ScoreTransientProfile
 def fused_min_rows(head_dim: int) -> int:
     """Narrowest causal or array-masked prefill chunk of 16-bit activations
     that stock MLX runs through its fused attention kernel at this head dim
-    on this GPU, where no [heads, step, S] score tensor exists. 0 = never
-    fused.
+    on this GPU for any head count, where no [heads, step, S] score tensor
+    exists. 0 = never fused.
     tests/gen/test_prefill_fused_rule.py pins the table against the
     installed MLX on the GPU."""
     if head_dim in (64, 72, 80, 96, 128):
@@ -565,12 +581,13 @@ def cap_follows_headroom() -> bool:
             and _NOTED_CACHE_LIMIT is not None)
 
 
-def _body_cap_bytes() -> float:
+def _body_cap_bytes(room: float | None = None) -> float:
     """Body transient cap. Env keeps absolute authority; with
     GMLX_PREFILL_HEADROOM_CAP=1 AND a noted cache limit, the legacy 5% cap is
     raised to min(half the live free working set, the cache limit) -- big
     boxes stop over-decaying, held transients stay recyclable. Without both
-    conditions (or on probe failure) the legacy cap is returned unchanged."""
+    conditions (or on probe failure) the legacy cap is returned unchanged.
+    The free working set is ``room`` when given, else ``_headroom_bytes``."""
     env = _env_cap_bytes()
     if env is not None:
         return env
@@ -578,7 +595,8 @@ def _body_cap_bytes() -> float:
     limit = _NOTED_CACHE_LIMIT
     if not cap_follows_headroom() or limit is None:
         return legacy
-    room = _headroom_bytes()
+    if room is None:
+        room = _headroom_bytes()
     if room is None:
         return legacy
     cap = max(legacy, min(_HEADROOM_FRACTION * room, limit))
@@ -1030,6 +1048,66 @@ def headroom_bytes(m: float | None = None) -> float | None:
 
 
 _headroom_bytes = headroom_bytes
+
+
+# What a prefill beside a decode holds over FINE, per MB of its buffer size
+# cap, with a margin over the most measured on MoE, dense and hybrid models
+# at deep prompts and served chunk sizes.
+BESIDE_TRANSIENT_PER_CAP = 12
+# The least size cap a prefill beside a decode steps down to. Under its
+# price the prefill takes its prefill caps.
+BESIDE_FLOOR_MB = 128
+
+
+def beside_transient_bytes(mb: int) -> float:
+    """The bytes a prefill beside a decode holds over FINE on buffers of
+    at most ``mb`` MB."""
+    return BESIDE_TRANSIENT_PER_CAP * float(mb) * (1 << 20)
+
+
+def _beside_room() -> float | None:
+    """This Mac's free working set for a prefill beside a decode: its
+    headroom less the held tables and the open build credit it counts,
+    which no reclaim drops before the step allocates, with MLX's buffer
+    cache read as room under the wired cap, where the headroom counts it
+    as used. A step's transient goes back to that cache, and the next
+    step's reuses those buffers."""
+    from gmlx.serve.capacity import cap_applies
+    from gmlx.stream.table_hold import reclaimable_bytes
+
+    room = _headroom_bytes()
+    if room is None:
+        return None
+    room -= float(reclaimable_bytes()) + build_credit_bytes()
+    if not cap_applies():
+        return room
+    try:
+        return room + float(mx.get_cache_memory())
+    except Exception:
+        return room
+
+
+def beside_cap_mb(top: int) -> int | None:
+    """The buffer size cap, in MB, of a prefill beside a decode: the
+    largest of ``top`` and the powers of two under it, down to
+    BESIDE_FLOOR_MB, whose transient fits half this Mac's free working set
+    (``_beside_room``) less the score transient cap: two prefills beside a
+    decode, each with its score transient, fit that room. None when none fits,
+    and the prefill takes its prefill caps; ``top`` when the headroom
+    cannot be read. Read at each prefill step, from this Mac's headroom
+    alone, the score transient cap too. Under GMLX_PREFILL_HEADROOM_CAP=1
+    with a noted cache limit of half the room or more, the score cap is
+    half the room, and every prefill beside a decode takes its prefill caps."""
+    room = _beside_room()
+    if room is None:
+        return top
+    budget = _HEADROOM_FRACTION * room - _body_cap_bytes(room)
+    mb = top
+    while beside_transient_bytes(mb) > budget:
+        if mb <= BESIDE_FLOOR_MB:
+            return None
+        mb = max(BESIDE_FLOOR_MB, 1 << ((mb - 1).bit_length() - 1))
+    return mb
 
 
 def own_wired_bytes() -> float | None:

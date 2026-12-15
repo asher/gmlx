@@ -496,10 +496,11 @@ _expand_front_collapse_kernel = _make_expand_front_collapse_kernel()
 _NTG = 2
 
 
-def eligible(x: mx.array, hc_mult: int, fn: mx.array | None = None) -> bool:
+def eligible(x: mx.array, hc_mult: int, weights=()) -> bool:
     """The kernels unroll 4 streams and load the row as float4. The
-    collapses read the mix ``fn`` as float32 (``fn_t``): pass it for
-    them."""
+    collapse kernels read the mixer's ``weights`` (fn, base and scale) as
+    float32: the load pins them there, and a model cast whole to another
+    width takes the ops, where the kernel read past the end of fn."""
     return (
         _HC_ENABLED
         and _front_collapse_kernel is not None
@@ -508,7 +509,7 @@ def eligible(x: mx.array, hc_mult: int, fn: mx.array | None = None) -> bool:
         and x.ndim == 4
         and x.shape[-1] % (4 * _NTG) == 0
         and x.dtype in (mx.float16, mx.bfloat16)
-        and (fn is None or fn.dtype == mx.float32)
+        and all(w.dtype == mx.float32 for w in weights)
     )
 
 

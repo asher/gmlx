@@ -3294,7 +3294,12 @@ def owned_server_rounds(
         rope_deltas=_row_deltas(rope_deltas, 1),
         round_lp=round_lp, lp_k=lp_k)
     from gmlx.serve import cb_phase
+    # The rounds' caps hold only while this generator runs, on the thread
+    # running it, and drop at each yield: an abandoned generator is
+    # finalized on whatever thread collects it, and the engine thread's
+    # plain decode must not keep them.
     cb_phase.spec_rounds(True, model)
+    spec_on = True
     last = False
     try:
         for tok in rounds:
@@ -3342,9 +3347,13 @@ def owned_server_rounds(
             if round_lp is not None:
                 meta["logprobs"] = [round_lp[pos[0]] if pos[0] < len(round_lp)
                                     else None]
+            cb_phase.spec_rounds(False, model)
+            spec_on = False
             yield [tok], meta
             if last:
                 return
+            cb_phase.spec_rounds(True, model)
+            spec_on = True
     finally:
         if seeded is not None:
             seeded[0]._kq_rows = seeded[1]
@@ -3354,7 +3363,8 @@ def owned_server_rounds(
         # close would only fire at frame teardown, after this finally).
         # The terminal-token path above already closed, retired, and nulled
         # the locals, so this can't double-store. See _retire_b1.
-        cb_phase.spec_rounds(False, model)
+        if spec_on:
+            cb_phase.spec_rounds(False, model)
         if rounds is not None:
             rounds.close()
         if (retire_ctx is not None
@@ -4246,11 +4256,18 @@ def _lift_live_cache(cache):
     mid-decode admission ('BufferedRotatingKVCache' object has no
     attribute 'extend', 2026-08-25 soak). Lift through the class's own
     merge, as _lift_injected_cache does for the incoming side; CacheList
-    members lift individually so the list object survives."""
+    members lift individually so the list object survives. A list whose
+    lead member sets ``merge_entries`` (hy_v4's latent with its indexer
+    cache) lifts whole instead, as ``CacheList.merge`` takes it: the entry
+    becomes the one row of the batch, where a member lifted alone left the
+    row form inside a list the attention does not read."""
     members = getattr(cache, "caches", None)
     if isinstance(members, (tuple, list)):
-        if not all(_batch_capable(m) for m in members):
-            cache.caches = tuple(_lift_live_cache(m) for m in members)
+        if all(_batch_capable(m) for m in members):
+            return cache
+        if getattr(type(members[0]), "merge_entries", None) is not None:
+            return type(cache).merge([cache])
+        cache.caches = tuple(_lift_live_cache(m) for m in members)
         return cache
     if _packed_single(cache):
         from gmlx.spec.kv_quant import lift_single_cache

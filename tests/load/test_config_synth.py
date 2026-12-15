@@ -86,6 +86,51 @@ def test_synth_config_instantiates_in_mlx_lm(arch):
     assert out.shape[0] == 1 and out.shape[-1] == VOCAB
 
 
+def _gemma3_without_pattern():
+    m = _meta_for("gemma3")
+    del m["gemma3.attention.sliding_window_pattern"]
+    m["gemma3.block_count"] = 12
+    return m
+
+
+def _llama_with_window():
+    m = _meta_for("llama")
+    m["llama.attention.sliding_window"] = 64
+    return m
+
+
+WINDOW_METAS = {
+    **{arch: (lambda arch=arch: _meta_for(arch)) for arch in DENSE_ARCHES},
+    "gemma3 without a pattern key": _gemma3_without_pattern,
+    "llama with a sliding window": _llama_with_window,
+}
+
+
+@pytest.mark.parametrize("name", sorted(WINDOW_METAS))
+def test_priced_windows_are_the_caches_the_model_builds(name):
+    """The boot table, the tool preflight, the prefix pool's block costs
+    and the prefill budget price each layer's KV from the synth config;
+    live admission reads the caches the model builds. A gemma3 GGUF with
+    no sliding_window_pattern priced its full layers at the window, and
+    gemma2 and a llama with a sliding window priced every layer at it,
+    while the model keeps their KV to the full depth."""
+    from types import SimpleNamespace
+
+    from gmlx._vendor.mlx_lm.models.cache import make_prompt_cache
+    from gmlx.serve import mem_preflight as mp
+
+    config = synthesize_config(WINDOW_METAS[name](), tensor_shapes={})
+    Model, ModelArgs = _get_classes(config)
+    model = Model(ModelArgs.from_dict(config))
+    priced = mp.config_geometry(config)
+    built = mp.stack_geometry(SimpleNamespace(config=config),
+                              make_prompt_cache(model))
+    assert priced == built
+    if name == "gemma3 without a pattern key":
+        assert config["sliding_window_pattern"] == 6
+        assert [g.window for g in priced] == ([512] * 5 + [None]) * 2
+
+
 def test_qwen2_universal_fields():
     c = synthesize_config(_meta_for("qwen2"), tensor_shapes={})
     assert c["model_type"] == "qwen2"
@@ -210,7 +255,9 @@ def test_gemma2_specific_fields():
     assert c["query_pre_attn_scalar"] == c["head_dim"] == 16
     assert c["attn_logit_softcapping"] == 50.0
     assert c["final_logit_softcapping"] == 30.0
-    assert c["sliding_window"] == 4096
+    # The model attends in full on every layer, so the header's window
+    # stays out of the config the memory pricing reads.
+    assert "sliding_window" not in c
 
 
 def _meta_gemma_size(arch: str, *, hidden, heads, kv_heads, head_dim, layers):
@@ -2167,12 +2214,13 @@ def test_qwen4exp_synth_instantiates(monkeypatch):
     qwen4_exp_model.ensure_registered()
     # On M5 the full forward's f32 GEMMs run at TF32 and the step's GEMVs
     # are exact, so a router gate differs ~5e-5 between the two forwards.
-    # Random weights put two experts that close at the top-k edge for about
-    # one seed in 40. The step then routes to the other expert and the
-    # logits drift ~3e-2. This seed routes every layer by over 1e-2 and
-    # scores the QSA blocks apart. The test asserts both margins before it
+    # Random weights can put two experts that close at the top-k edge, and
+    # the step then routes to the other expert and the logits drift ~3e-2.
+    # This seed routes every layer by 1.4e-2 or more and scores the QSA
+    # blocks 1.6 apart, on the GPU and the CPU; 21 of the seeds 0 to 79 route
+    # some layer by less than 1e-3. The test asserts both margins before it
     # compares the paths.
-    mx.random.seed(17)
+    mx.random.seed(61)
 
     c = synthesize_config(_qwen4exp_meta(), tensor_shapes=_QWEN4EXP_SHAPES)
     assert c["model_type"] == "qwen4_exp"
@@ -2225,8 +2273,8 @@ def test_qwen4exp_synth_instantiates(monkeypatch):
     top = sorted(s_step.tolist(), reverse=True)
     assert top[1] - top[2] > 0.05, "near-tie QSA blocks"
     assert sorted(sel_step.tolist()) == sorted(sel_full.tolist())
-    # Not 1e-4: the TF32 full forward against the exact step drifts ~5e-4
-    # across the 4 layers (CPU passes 1e-4).
+    # Not 1e-4: the TF32 full forward against the exact step drifts 1.1e-3
+    # across the 4 layers at this seed (7e-7 on the CPU).
     for h_step, h_full in zip(at_step["layer"], trace["layer"], strict=True):
         assert mx.abs(h_full - h_step).max().item() < 2e-3
     assert mx.abs(full[0, -1] - out[0, -1]).max().item() < 2e-3

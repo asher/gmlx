@@ -690,6 +690,10 @@ def install_planar_int8_moe_fusion(model: nn.Module) -> int:
                         return y.astype(x.dtype) if y.dtype != x.dtype else y
                 return _modules._glu_block_call(self, x, indices)
 
+            # Off the GPU this forward is mlx-lm's SwitchGLU body: expert
+            # streaming builds that on the CPU stream op by op.
+            setattr(__call__, "_kq_glu_body_on_cpu", True)
+
         _FusedPlanarInt8SwitchGLU.__name__ = f"FusedPlanarInt8{base.__name__}"
         glu_cache[key] = _FusedPlanarInt8SwitchGLU
         return _FusedPlanarInt8SwitchGLU

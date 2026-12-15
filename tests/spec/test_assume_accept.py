@@ -5,6 +5,7 @@ or a consumer that stops inside a round, leaves the target cache, the drafter
 ring and the RNG key as the plain order leaves them."""
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 
@@ -28,6 +29,13 @@ def _plain_round_levers(monkeypatch):
 
 MODES = [False, True, "sharp"]
 
+# The prompt of the assumed rounds. The random pair accepts a whole block
+# only where the target's chain repeats a token the drafter proposes. From
+# PROMPT, the 64 greedy tokens never do on mlx 0.32.5, whose grouped Conv1d
+# init draws the target's depthwise conv at another scale; from this prompt
+# they do once (one hit, 60 misses, on the CPU and the GPU).
+HIT_PROMPT = [[5, 4, 3, 2, 1]]
+
 
 def _kw(monkeypatch, sampled):
     """Greedy, the serve sampler, or a near-greedy sampler and draft: a
@@ -47,11 +55,49 @@ def _run(monkeypatch, on, **kw):
     return out
 
 
+_BASELINE_CACHE: dict = {}
+_DEFAULT_STOCH_DRAFT = sp._STOCH_DRAFT
+
+
+def _cached_baseline(key, fn):
+    """Cache an immutable reference walk per device in a clean monkeypatch
+    scope, so parametrized variants do not recompute the same baseline."""
+    full_key = (str(mx.default_device()), *key)
+    if full_key not in _BASELINE_CACHE:
+        import gmlx.spec.dflash_drafter as dd
+        import test_early_draft
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(sp, "_ACCEPT_COUNTED", False)
+            mp.setattr(sp, "_VERIFY_AHEAD", 0)
+            mp.setattr(sp, "_VERIFY_PREBUILT", 0)
+            mp.setattr(sp, "_AHEAD_PREDICT", 0)
+            mp.setattr(sp, "_PREBUILT_LATE_ROWS", 0)
+            mp.setattr(sp, "_prebuilt_seen", {})
+            mp.setattr(sp, "_STOCH_DRAFT", _DEFAULT_STOCH_DRAFT)
+            mp.setattr(dd, "_COUNTED_SHORT", False)
+            mp.setattr(test_early_draft, "_target", _target)
+            mp.setattr(test_early_draft, "_drafter", _drafter)
+            _BASELINE_CACHE[full_key] = fn(mp)
+    return _BASELINE_CACHE[full_key]
+
+
+def _run_hits(monkeypatch, on, **kw):
+    return _run(monkeypatch, on, prompt=HIT_PROMPT, **kw)
+
+
+def _plain_hits(sampled, n=64):
+    return _cached_baseline(
+        ("hits0", sampled, n),
+        lambda mp: _run_hits(mp, False, n=n, floor=0.5, **_kw(mp, sampled)),
+    )
+
+
 def test_greedy_rounds_emit_the_plain_chain_on_hits_and_misses(monkeypatch):
     lm = _target()
-    ref = _engine_reference(lm, mx.array(PROMPT), N_GEN)
-    plain = _run(monkeypatch, False, floor=0.5)
-    on = _run(monkeypatch, True, floor=0.5)
+    ref = _engine_reference(lm, mx.array(HIT_PROMPT), N_GEN)
+    plain = _run_hits(monkeypatch, False, floor=0.5)
+    on = _run_hits(monkeypatch, True, floor=0.5)
     assert on["toks"][:N_GEN] == ref == plain["toks"][:N_GEN]
     _same(plain, on)
     assert not any(plain["stats"].values())
@@ -61,10 +107,9 @@ def test_greedy_rounds_emit_the_plain_chain_on_hits_and_misses(monkeypatch):
 @pytest.mark.parametrize("sampled", MODES)
 @pytest.mark.parametrize("n", [24, 64])
 def test_long_runs_hit_and_miss_and_keep_the_plain_state(monkeypatch, sampled, n):
+    plain = _plain_hits(sampled, n=n)
     kw = _kw(monkeypatch, sampled)
-    plain = _run(monkeypatch, False, n=n, floor=0.5, **kw)
-    kw = _kw(monkeypatch, sampled)
-    on = _run(monkeypatch, True, n=n, floor=0.5, **kw)
+    on = _run_hits(monkeypatch, True, n=n, floor=0.5, **kw)
     _same(plain, on)
     if n == 64 and sampled is not True:
         assert on["stats"]["hit"] > 0 and on["stats"]["miss"] > 0
@@ -72,10 +117,9 @@ def test_long_runs_hit_and_miss_and_keep_the_plain_state(monkeypatch, sampled, n
 
 @pytest.mark.parametrize("sampled", MODES)
 def test_a_hit_submits_the_next_draft_before_its_round_goes_out(monkeypatch, sampled):
+    plain = _plain_hits(sampled, n=64)
     kw = _kw(monkeypatch, sampled)
-    plain = _run(monkeypatch, False, n=64, floor=0.5, **kw)
-    kw = _kw(monkeypatch, sampled)
-    on = _run(monkeypatch, True, n=64, floor=0.5, **kw)
+    on = _run_hits(monkeypatch, True, n=64, floor=0.5, **kw)
     # One more draft call per miss and per redraft; a hit's draft started
     # with fewer tokens out than the plain order's.
     extra = on["stats"]["miss"] + on["stats"]["skip"]
@@ -88,9 +132,9 @@ def test_a_hit_submits_the_next_draft_before_its_round_goes_out(monkeypatch, sam
 def test_a_stop_inside_a_round_leaves_the_plain_order_state(
         monkeypatch, sampled, stop_after):
     kw = _kw(monkeypatch, sampled)
-    plain = _run(monkeypatch, False, stop_after=stop_after, n=64, floor=0.5, **kw)
+    plain = _run_hits(monkeypatch, False, stop_after=stop_after, n=64, floor=0.5, **kw)
     kw = _kw(monkeypatch, sampled)
-    on = _run(monkeypatch, True, stop_after=stop_after, n=64, floor=0.5, **kw)
+    on = _run_hits(monkeypatch, True, stop_after=stop_after, n=64, floor=0.5, **kw)
     _same(plain, on)
 
 
@@ -106,11 +150,10 @@ def test_a_bonus_in_the_skipped_range_redrafts_the_block(monkeypatch, sampled):
         calls.append(token)
         return len(calls) % 2 == 0
 
-    kw = _kw(monkeypatch, sampled)
-    plain = _run(monkeypatch, False, n=64, floor=0.5, **kw)
+    plain = _plain_hits(sampled, n=64)
     monkeypatch.setattr(DFlash2Drafter, "note_bonus", note_bonus)
     kw = _kw(monkeypatch, sampled)
-    on = _run(monkeypatch, True, n=64, floor=0.5, **kw)
+    on = _run_hits(monkeypatch, True, n=64, floor=0.5, **kw)
     _same(plain, on)
     if sampled is not True:
         assert on["stats"]["skip"] > 0
@@ -158,15 +201,39 @@ def _close(a, b, exact=True):
 
 # --- counted: the accepted count read on the GPU, no assumption ---------------
 
-def _run_counted(monkeypatch, on, window=8, causal=None, **kw):
+class _RowLinear(nn.Linear):
+    """A Linear that runs each row of its input on its own, so a row
+    rounds the same at any batch width. On the GPU a float32 matmul of 2
+    or more rows runs its GEMM at tf32, about 1e-3 from the same row
+    alone."""
+
+    def __call__(self, x):
+        if x.ndim < 2 or x.shape[-2] == 1:
+            return nn.Linear.__call__(self, x)
+        return mx.concatenate([nn.Linear.__call__(self, x[..., i:i + 1, :])
+                               for i in range(x.shape[-2])], axis=-2)
+
+
+def _rows_alone(drafter):
+    for _, m in drafter.named_modules():
+        if type(m) is nn.Linear:
+            m.__class__ = _RowLinear
+    return drafter
+
+
+def _run_counted(monkeypatch, on, window=8, causal=None, rows_alone=False,
+                 **kw):
     """A short window, so the ring is full a few rounds in: the counted
-    form reads a full window behind the live rows."""
+    form reads a full window behind the live rows. ``rows_alone``: the
+    drafter's Linears run one row at a time (``_RowLinear``)."""
     import test_early_draft
 
+    def make(lm):
+        drafter = _drafter(lm, window=window, is_causal=causal)
+        return _rows_alone(drafter) if rows_alone else drafter
+
     monkeypatch.setattr(sp, "_ACCEPT_COUNTED", on)
-    monkeypatch.setattr(test_early_draft, "_drafter",
-                        lambda lm: _drafter(lm, window=window,
-                                            is_causal=causal))
+    monkeypatch.setattr(test_early_draft, "_drafter", make)
     return _run(monkeypatch, False, **kw)
 
 
@@ -530,37 +597,43 @@ def _run_ahead(monkeypatch, level, counted=False, **kw):
 
 def _cut_exact():
     """On the CPU stream a verify ahead of a cut leaves the target cache
-    equal to rounding, not to the bit (measured 7e-7 of its largest
-    value). The GPU keeps the bits."""
+    equal to rounding, not to the bit. On mlx 0.32.5 the drift is 3.9e-6
+    of its largest value from PROMPT, inside the bound _close keeps, and
+    5.8e-6 from HIT_PROMPT, past it. The GPU keeps the bits."""
     return mx.default_device().type == mx.DeviceType.gpu
 
 
 @pytest.mark.parametrize("sampled", MODES)
-@pytest.mark.parametrize("level", [1, 2])
 @pytest.mark.parametrize("counted", [False, True])
 def test_a_verify_ahead_of_a_cut_that_keeps_every_row_is_the_plain_round(
-        monkeypatch, sampled, level, counted):
+        monkeypatch, sampled, counted):
     # A floor every path clears: the cut keeps the block, so the rounds are
     # the plain order's and the draws line up.
-    plain = _run_ahead(monkeypatch, 0, n=64, floor=1e-30,
-                       **_kw(monkeypatch, sampled))
-    on = _run_ahead(monkeypatch, level, counted, n=64, floor=1e-30,
-                    **_kw(monkeypatch, sampled))
-    (_close if counted else _same)(plain, on)
-    assert on["stats"]["ahead"] > 0 and on["stats"]["ahead_cut"] == 0
+    plain = _cached_baseline(
+        ("ahead0", sampled, 64, 1e-30, None),
+        lambda mp: _run_ahead(mp, 0, n=64, floor=1e-30, **_kw(mp, sampled)),
+    )
+    for level in (1, 2):
+        on = _run_ahead(monkeypatch, level, counted, n=64, floor=1e-30,
+                        **_kw(monkeypatch, sampled))
+        (_close if counted else _same)(plain, on)
+        assert on["stats"]["ahead"] > 0 and on["stats"]["ahead_cut"] == 0
 
 
-@pytest.mark.parametrize("level", [1, 2])
 @pytest.mark.parametrize("counted", [False, True])
 @pytest.mark.parametrize("stop_after", [None, 1, 4, 9, 17, 30])
 def test_greedy_rounds_ahead_of_the_cut_emit_the_plain_chain(
-        monkeypatch, level, counted, stop_after):
-    plain = _run_ahead(monkeypatch, 0, n=64, floor=0.5, stop_after=stop_after)
-    on = _run_ahead(monkeypatch, level, counted, n=64, floor=0.5,
-                    stop_after=stop_after)
-    _close(plain, on, exact=_cut_exact())
-    if stop_after is None:
-        assert on["stats"]["ahead"] > 0
+        monkeypatch, counted, stop_after):
+    plain = _cached_baseline(
+        ("ahead0", False, 64, 0.5, stop_after),
+        lambda mp: _run_ahead(mp, 0, n=64, floor=0.5, stop_after=stop_after),
+    )
+    for level in (1, 2):
+        on = _run_ahead(monkeypatch, level, counted, n=64, floor=0.5,
+                        stop_after=stop_after)
+        _close(plain, on, exact=_cut_exact())
+        if stop_after is None:
+            assert on["stats"]["ahead"] > 0
 
 
 @pytest.mark.parametrize("sampled", [True, "sharp"])
@@ -585,9 +658,8 @@ def _run_prebuilt(monkeypatch, on, level, counted, **kw):
 @pytest.mark.parametrize("level", [1, 2])
 @pytest.mark.parametrize("counted", [False, True])
 @pytest.mark.parametrize("stop_after", [None, 3, 9, 17, 30, 41])
-@pytest.mark.parametrize("variants", [1, 3])
 def test_a_verify_built_ahead_leaves_the_rounds_and_state_as_they_were(
-        monkeypatch, sampled, level, counted, stop_after, variants):
+        monkeypatch, sampled, level, counted, stop_after):
     """Same rounds with and without the build ahead: tokens, target cache,
     ring and RNG key, over hits, misses and a stop inside a round, with the
     full accept built or the three counts seen most. A random target never
@@ -596,44 +668,46 @@ def test_a_verify_built_ahead_leaves_the_rounds_and_state_as_they_were(
     monkeypatch.setattr(sp, "_prebuilt_seen", {})
     off = _run_prebuilt(monkeypatch, 0, level, counted, n=64, floor=0.5,
                         stop_after=stop_after, **_kw(monkeypatch, sampled))
-    on = _run_prebuilt(monkeypatch, variants, level, counted, n=64, floor=0.5,
-                       stop_after=stop_after, **_kw(monkeypatch, sampled))
-    _same(off, on)
     assert off["stats"]["prebuilt"] == 0
-    if stop_after is None and level == 2 and counted and variants > 1:
-        assert on["stats"]["prebuilt"] > 0
-        assert on["stats"]["prebuilt_miss"] > 0
+    for variants in (1, 3):
+        monkeypatch.setattr(sp, "_prebuilt_seen", {})
+        on = _run_prebuilt(monkeypatch, variants, level, counted, n=64, floor=0.5,
+                           stop_after=stop_after, **_kw(monkeypatch, sampled))
+        _same(off, on)
+        if stop_after is None and level == 2 and counted and variants > 1:
+            assert on["stats"]["prebuilt"] > 0
+            assert on["stats"]["prebuilt_miss"] > 0
+
+
+def _prebuilt3_baseline(sampled):
+    return _cached_baseline(
+        ("prebuilt3", sampled),
+        lambda mp: _run_prebuilt(mp, 3, 2, True, n=64, floor=0.5,
+                                 **_kw(mp, sampled)),
+    )
 
 
 @pytest.mark.parametrize("sampled", MODES)
-@pytest.mark.parametrize("late", [1, 2])
 def test_builds_ahead_that_hold_their_rows_leave_the_rounds_as_they_were(
-        monkeypatch, sampled, late):
+        monkeypatch, sampled):
     """GMLX_SPEC_PREBUILT_LATE_ROWS: the model is told to hold the table
     rows around the builds for counts other than the full accept (1) or
     around every build (2), and never left holding; the rounds and the
     state are those of the lever off."""
-    monkeypatch.setattr(sp, "_prebuilt_seen", {})
-    off = _run_prebuilt(monkeypatch, 3, 2, True, n=64, floor=0.5,
-                        **_kw(monkeypatch, sampled))
-    calls = []
-    monkeypatch.setattr(type(_target()), "hold_verify_rows",
-                        lambda self, on: calls.append(on), raising=False)
-    monkeypatch.setattr(sp, "_PREBUILT_LATE_ROWS", late)
-    monkeypatch.setattr(sp, "_prebuilt_seen", {})
-    on = _run_prebuilt(monkeypatch, 3, 2, True, n=64, floor=0.5,
-                       **_kw(monkeypatch, sampled))
-    _same(off, on)
-    assert calls and calls[0::2] == [True] * (len(calls) // 2)
-    assert calls[1::2] == [False] * (len(calls) // 2) and len(calls) % 2 == 0
-    held = {1: [], 2: []}
-    for n in (1, 2):
+    off = _prebuilt3_baseline(sampled)
+    held: dict[int, list[bool]] = {1: [], 2: []}
+    for late in (1, 2):
+        calls = held[late]
         monkeypatch.setattr(type(_target()), "hold_verify_rows",
-                            lambda self, on, n=n: held[n].append(on), raising=False)
-        monkeypatch.setattr(sp, "_PREBUILT_LATE_ROWS", n)
+                            lambda self, on, calls=calls: calls.append(on),
+                            raising=False)
+        monkeypatch.setattr(sp, "_PREBUILT_LATE_ROWS", late)
         monkeypatch.setattr(sp, "_prebuilt_seen", {})
-        _run_prebuilt(monkeypatch, 3, 2, True, n=64, floor=0.5,
-                      **_kw(monkeypatch, sampled))
+        on = _run_prebuilt(monkeypatch, 3, 2, True, n=64, floor=0.5,
+                           **_kw(monkeypatch, sampled))
+        _same(off, on)
+        assert calls and calls[0::2] == [True] * (len(calls) // 2)
+        assert calls[1::2] == [False] * (len(calls) // 2) and len(calls) % 2 == 0
     assert len(held[2]) > len(held[1])
 
 
@@ -646,9 +720,7 @@ def test_the_model_keeps_the_rows_of_the_builds_ahead_until_the_next_ones(
     on with no build ahead. The rounds and the state are those of a model
     that does not offer it."""
     cls = type(_target())
-    monkeypatch.setattr(sp, "_prebuilt_seen", {})
-    off = _run_prebuilt(monkeypatch, 3, 2, True, n=64, floor=0.5,
-                        **_kw(monkeypatch, sampled))
+    off = _prebuilt3_baseline(sampled)
     events: list = []
     inner = cls.speculative_verify_hidden
 
@@ -721,20 +793,29 @@ def test_only_the_rounds_own_verify_is_built_as_submitted_at_once(
 
 # --- the verify ahead of the cut at the width the cut is expected to keep ---------
 
-@pytest.mark.parametrize("rows", [1, 2])
 @pytest.mark.parametrize("counted", [False, True])
 @pytest.mark.parametrize("prebuilt", [0, 3])
 @pytest.mark.parametrize("stop_after", [None, 4, 17, 30])
 def test_greedy_rounds_at_a_predicted_width_emit_the_plain_chain(
-        monkeypatch, rows, counted, prebuilt, stop_after):
-    plain = _run_ahead(monkeypatch, 0, n=64, floor=0.5, stop_after=stop_after)
-    monkeypatch.setattr(sp, "_AHEAD_PREDICT", rows)
-    monkeypatch.setattr(sp, "_prebuilt_seen", {})
-    on = _run_prebuilt(monkeypatch, prebuilt, 2, counted, n=64, floor=0.5,
-                       stop_after=stop_after)
-    _close(plain, on, exact=_cut_exact())
-    if stop_after is None:
-        assert on["stats"]["ahead"] > 0
+        monkeypatch, counted, prebuilt, stop_after):
+    import test_early_draft
+
+    plain = _cached_baseline(
+        ("ahead0", False, 64, 0.5, stop_after),
+        lambda mp: _run_ahead(mp, 0, n=64, floor=0.5, stop_after=stop_after),
+    )
+    # Match the short sliding window (window=8) that _run_ahead uses, for
+    # counted=False as well as counted=True.
+    monkeypatch.setattr(test_early_draft, "_drafter",
+                        lambda lm: _drafter(lm, window=8))
+    for rows in (1, 2):
+        monkeypatch.setattr(sp, "_AHEAD_PREDICT", rows)
+        monkeypatch.setattr(sp, "_prebuilt_seen", {})
+        on = _run_prebuilt(monkeypatch, prebuilt, 2, counted, n=64, floor=0.5,
+                           stop_after=stop_after)
+        _close(plain, on, exact=_cut_exact())
+        if stop_after is None:
+            assert on["stats"]["ahead"] > 0
 
 
 @pytest.mark.parametrize("sampled", MODES)
@@ -765,15 +846,24 @@ def _early_stats(monkeypatch, early, **kw):
 
 def _copy_pair(monkeypatch, lever, sampled, **kw):
     """The plain order's walk and ``lever``'s, each with every other round
-    copying the greedy chain ahead."""
+    copying the greedy chain ahead. The counted lever commits a round's
+    rows as one batch of the block's width and drops the dead ones, where
+    the plain order commits only the kept rows, so its ring rows round
+    apart and the drafter's proposal rows with them. A serve sampler's
+    accept test reads those rows, and a draw within that rounding of its
+    bound flips. Under that sampler both runs take their drafter's
+    Linears one row at a time, and the ring is held to the bit."""
     kw["copy_every"] = 2
+    alone = sampled is True
     pair = {
         "early": (lambda **k: _early_stats(monkeypatch, False, **k),
                   lambda **k: _early_stats(monkeypatch, True, **k)),
         "assume": (lambda **k: _run(monkeypatch, False, **k),
                    lambda **k: _run(monkeypatch, True, **k)),
-        "counted": (lambda **k: _run_counted(monkeypatch, False, **k),
-                    lambda **k: _run_counted(monkeypatch, True, **k)),
+        "counted": (lambda **k: _run_counted(monkeypatch, False,
+                                             rows_alone=alone, **k),
+                    lambda **k: _run_counted(monkeypatch, True,
+                                             rows_alone=alone, **k)),
         "ahead": (lambda **k: _run_ahead(monkeypatch, 0, **k),
                   lambda **k: _run_ahead(monkeypatch, 2, True, **k)),
     }[lever]
@@ -799,6 +889,9 @@ def test_a_copy_takes_the_place_of_a_block_drafted_ahead(
         _same(plain, on)
     else:
         _close(plain, on, exact=lever == "counted" or _cut_exact())
+    if lever == "counted" and sampled is True:
+        for x, y in zip(plain["ring"], on["ring"]):
+            assert np.array_equal(x, y)
     assert on["copies"] == plain["copies"]
     if stop_after is not None:
         return

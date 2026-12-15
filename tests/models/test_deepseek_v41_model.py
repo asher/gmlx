@@ -182,6 +182,29 @@ def test_chunked_prefill_matches_one_pass():
     assert mx.allclose(full[:, -1], tail[:, -1], atol=2e-5)
 
 
+def test_rows_merged_into_a_batch_decode_as_each_row_alone():
+    """A batch cache moves its offset array in place as layer 0 writes;
+    every later layer still reads the position the step starts at."""
+    import importlib
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    mx.random.seed(0)
+    model = _randomized(Model(_args()))
+    prompts = [[5, 7, 9, 11, 13, 15, 17], [19, 21, 23, 25, 27]]
+
+    def prefill(p):
+        cache = model.make_cache()
+        mx.eval(model(mx.array([p]), cache=cache))
+        return cache
+
+    batch = ar._extend_cache(prefill(prompts[0]), prefill(prompts[1]))
+    got = model(mx.array([[29], [31]]), cache=batch)
+    for row, (p, tok) in enumerate(zip(prompts, (29, 31))):
+        want = model(mx.array([[tok]]), cache=prefill(p))
+        mx.eval(got, want)
+        assert mx.allclose(got[row], want[0], atol=2e-3), row
+
+
 def test_gemv_row_fusion_serves_the_projections():
     """install_gemv_row_fusion gives wq_a+wkv on every layer and the gated
     compressor's wkv+wgate one projection each. The forward reads those

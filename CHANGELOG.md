@@ -6,6 +6,112 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- gmlx requires mlx 0.32.5 and mlx-kquant 0.6.0.
+- A prompt that prefills while another model decodes takes less memory when
+  free memory is short, and that decode runs slower then.
+- Llama 3 class models (head dim 128, grouped-query attention) decode faster
+  at long context, alone or in a batch.
+
+### Fixed
+
+- `--stream-cpu` no longer stops with a kernel error after 384 to 32768
+  tokens on models such as gpt-oss, Llama 3 70B, Gemma 4 and Qwen3.5 122B.
+- Gemma 2 models batch concurrent requests of different lengths, where the
+  batch failed or decoded wrong text, and a load no longer warns against it.
+- Gemma 2 models run with `--kv-bits` on the affine scheme, where the first
+  step on the quantized cache failed with a type error.
+- Gemma 2 models with `--kv-quant-scheme kvarn` keep their KV in fp16 and
+  the load says why, where the first step failed.
+- Falcon-H1 models answer right when prompts of different lengths prefill
+  together under a raised decode batch, where output varied.
+- Vision towers with attention heads of 72 or 80, as in SigLIP and Qwen2.5-VL,
+  run the same attention kernel whatever ran first in the process.
+- Qwen4 Exp models keep their GPU kernels after the model first runs on the
+  CPU in the same process, where they fell back to slower paths.
+- Qwen4 Exp models run on the CPU after a `stream: cpu` model loads beside
+  them in `gmlx serve`, where they failed with a kernel error.
+- Audio whose first track is of a codec ffmpeg lacks decodes from the next
+  track that plays, where the request failed.
+- Audio in which no track decodes gives the first failing track's ffmpeg
+  error, where it gave a later track's or none.
+- Models served beside a `stream: experts` model or a MiniMax-H3 video job keep
+  their work on the GPU, where steps ran slower or failed with a kernel error.
+- A `stream: experts` model with BF16 or F16 experts runs as a vision model or
+  with an expert LoRA adapter, where it failed with a GatherMM float32 error.
+- A `stream: experts` model whose MoE layers keep some expert tensors at BF16
+  or F16 beside quantized ones runs, where it failed with the same error.
+- `gmlx capture` of a `stream: experts` vision model or expert LoRA with BF16
+  or F16 experts runs, where it failed with the same error.
+- `gmlx capture` of expert sites on a `stream: experts` model reads only the
+  routed BF16 or F16 experts on the CPU, where it read whole stacks on the GPU.
+- `gmlx capture --adapter PATH:0` of a `stream: experts` model records each
+  expert site once, where it stopped with an exceeded chunk error.
+- Mamba-2 layers with a state size off a multiple of 32 decode right on the
+  GPU, where the decode step dropped part of the state.
+- DeepSeek-V4.1 answers prompts that run 3 to 128 tokens past a multiple
+  of the prefill step (2048 by default), where the request failed.
+- Gated delta and RWKV-7 layers with a head dim off a multiple of 32 decode
+  and verify right on the GPU, where the step kernels dropped part of a head.
+- Two models served at once keep their own command buffer caps, and one
+  model decodes faster while the other prefills.
+- A plain request served after a speculative one no longer decodes on the
+  speculative rounds' command buffer caps.
+- Falcon-H1, DeepSeek-V4.1 and Hy4 with its vision model take a request that
+  arrives while another decodes, where every request in flight failed.
+- `gmlx serve` loads a model it streams, from config, after another or to fit
+  memory, on the coarse command buffer caps `gmlx run` loads on.
+- Qwen3.8-Flash-Next with the prompt cache on serves short prompts that arrive
+  together with a reply cap of 16 tokens or less, where every request failed.
+- MiniMax-M3 keeps its sparse attention on a request that joins others in
+  decode, where the joined requests ran dense attention and wrote other text.
+- MiniMax-M3 serves with `--kv-bits`, where every request failed; its sparse
+  attention layers stay fp16.
+- MiniMax-M3, M3.1-Flash, Hy4 and Qwen3.8-Flash-Next GGUFs serve with
+  `--kv-quant-scheme kvarn`, where every request failed.
+- GLM-5.2 under `GMLX_DSV32_SPARSE=1` serves the text `gmlx run` writes, where
+  the served text differed.
+- Serve keeps the last layer of Falcon-H1 fp16 under `--kv-bits`, as `gmlx run`
+  and the fit check do, so served text can change.
+- Qwen3-VL image requests that arrive together, reuse a cached prefix or span
+  prefill chunks read their own image features, where some read another image's.
+- Under `GMLX_ACTIVATION_DTYPE=float32` kvarn keeps the KV unquantized and auto
+  picks affine at the widths affine has, where a request failed at 256 tokens.
+- The boot capacity table and the fit check of `gmlx run` and `chat` no longer
+  overstate the context Gemma 2, Gemma 3 and Hy4-flash GGUFs fit in memory.
+- A chat model preload that waits on memory at startup is retried for up to
+  ten minutes, where it gave up and loaded on the first request.
+- Non-streamed chat requests with audio of an unknown format get a 400 that
+  names the formats the server reads, where they got a 500.
+- AIFF and raw AAC audio decode.
+- Inline M4A audio whose index follows the audio decodes, where chat ran the
+  model on no audio and embeddings refused it as too short to embed.
+- Non-streamed chat requests with audio that holds no samples get a 400, where
+  the model ran on an empty clip.
+- A GGUF whose header holds a value of the wrong type no longer hides every
+  model a `discover` folder holds; the scan skips that file and names it.
+- Gemma 4 and Gemma 3n prompts are priced at the memory their cache holds. Long
+  prompts on Gemma 4 12B, 26B and 31B are no longer refused on a Mac with room.
+- `gmlx serve`, `run`, `chat` and `validate` count the memory of a drafter the
+  load finds on its own, as DeepSeek-V4's in `MTP/`, where they left it out.
+- `gmlx run`, `chat` and `serve` load DeepSeek-V4 with no companion drafter
+  without speculative decoding. Run and chat exited, and serve loaded it twice.
+- `--speculative` or `--native-mtp` on DeepSeek-V4 with no companion drafter
+  refuses at once, where it first read the whole file or built the whole VLM.
+- `gmlx serve` and `sync-models --add-companions` give a model the drafter
+  `gmlx run` finds outside the scanned folder, where serve ran the model plain.
+- A Hugging Face cache model in a repo subfolder loads and sync-models keeps
+  it, and its drafter outlives a prune, where both failed or were dropped.
+- A Hugging Face cache config names a drafter cached only at another commit
+  by an `hf:` ref pinned to that commit, where it held the snapshot path.
+- `gmlx validate` and a `discover` scan take a `qwen4exp-mtp` drafter GGUF as
+  a drafter, where they called its arch unsupported.
+- Hy4 with the DFly2 drafter found beside it keeps its experts in memory when
+  the pair fits, as with a named drafter, where serve streamed them.
+- A `discover` folder set to `speculative: true` serves DeepSeek-V4 with no
+  drafter plain, where its load refused it.
+
 ## [0.5.13] - 2026-12-12
 
 ### Added

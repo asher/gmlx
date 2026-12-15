@@ -308,34 +308,52 @@ def _summarize_expert_slice(
     *,
     slot_owner=None,
     cpu_half: bool = False,
+    cpu_mixed: bool = False,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Compute ``(in_rows [S, d_in], out_rows [S, d_out], expert_ids [S])``
     for a single ``[1, t_slice, D]`` / ``[1, t_slice, k]`` slice against the
     weights currently bound on ``container``."""
     t_slice = int(x_slice.shape[1])
     k = int(idx_slice.shape[-1])
-    if cpu_half:
-        from gmlx.stream.expert_streaming import _valid_expert_ids
+    # The CPU forms (a streamed model's CPU expert forward) summarize on the
+    # CPU stream: with no stream named, a take would read the file-backed
+    # stack on the GPU.
+    st = None
+    if cpu_mixed or cpu_half:
+        from gmlx.stream import expert_streaming as es
 
+        st = es._CPU
+    if cpu_mixed:
+        # BF16/F16 stacks beside quantized ones, each projection as
+        # _mixed_body_cpu runs it on the CPU stream.
+        _, idx_slice = es._valid_expert_ids(container, idx_slice)
+        xe = mx.expand_dims(x_slice, (-2, -3), stream=st)
+        x_up = es._switch_proj_cpu(container.up_proj, xe, idx_slice)
+        x_gate = es._switch_proj_cpu(container.gate_proj, xe, idx_slice)
+        h_tail = es._cpu_activation(container.activation, glu=True)(x_up, x_gate)
+        y_tail = es._switch_proj_cpu(container.down_proj, h_tail, idx_slice)
+    elif cpu_half:
         # MLX's CPU gather_mm supports float32 only, so upcast only the routed
         # expert slices as _switch_glu_cpu does.
-        ids, idx_slice = _valid_expert_ids(container, idx_slice)
+        ids, idx_slice = es._valid_expert_ids(container, idx_slice)
         uniq, local = np.unique(ids, return_inverse=True)
         sel = mx.array(uniq.astype(np.uint32))
         local_idx = mx.array(local.reshape(ids.shape).astype(np.uint32))
-        xe = mx.expand_dims(x_slice, (-2, -3)).astype(mx.float32)
+        xe = mx.expand_dims(x_slice, (-2, -3), stream=st).astype(mx.float32, stream=st)
 
         def _lin(p, v):
-            w = mx.take(p["weight"], sel, axis=0).astype(mx.float32)
-            out = mx.gather_mm(v, w.swapaxes(-1, -2), rhs_indices=local_idx)
+            w = mx.take(p["weight"], sel, axis=0, stream=st).astype(mx.float32, stream=st)
+            out = mx.gather_mm(v, mx.swapaxes(w, -1, -2, stream=st),
+                               rhs_indices=local_idx, stream=st)
             if "bias" in p:
-                b = mx.take(p["bias"], sel, axis=0).astype(mx.float32)
-                out = out + mx.expand_dims(b[local_idx], -2)
+                b = mx.take(p["bias"], sel, axis=0, stream=st).astype(mx.float32, stream=st)
+                b = mx.take(b, local_idx, axis=0, stream=st)
+                out = mx.add(out, mx.expand_dims(b, -2, stream=st), stream=st)
             return out
 
         x_up = _lin(container.up_proj, xe)
         x_gate = _lin(container.gate_proj, xe)
-        h_tail = container.activation(x_up, x_gate)
+        h_tail = es._cpu_activation(container.activation, glu=True)(x_up, x_gate)
         y_tail = _lin(container.down_proj, h_tail)
     else:
         xe = mx.expand_dims(x_slice, (-2, -3))
@@ -346,18 +364,21 @@ def _summarize_expert_slice(
     if getattr(container.down_proj, "_kq_lora", None) is not None:
         from gmlx.load.modules import expert_lora_delta
 
-        delta = expert_lora_delta(container.down_proj, h_tail, idx_slice, idx_slice, None)
+        delta = expert_lora_delta(container.down_proj, h_tail, idx_slice, idx_slice, None,
+                                  stream=st)
         if delta is not None:
-            y_tail = y_tail + delta.reshape(y_tail.shape).astype(y_tail.dtype)
-    h_flat = h_tail.reshape(t_slice * k, -1).astype(mx.float32)
-    y_flat = y_tail.reshape(t_slice * k, -1).astype(mx.float32)
+            y_tail = mx.add(y_tail, delta.reshape(y_tail.shape, stream=st).astype(
+                y_tail.dtype, stream=st), stream=st)
+    h_flat = h_tail.reshape(t_slice * k, -1, stream=st).astype(mx.float32, stream=st)
+    y_flat = y_tail.reshape(t_slice * k, -1, stream=st).astype(mx.float32, stream=st)
+    flat_idx = idx_slice.reshape(t_slice * k, stream=st)
     if slot_owner is not None:
         own = np.asarray(slot_owner(), dtype=np.int32)
         own = np.where(own >= 0, own, -1).astype(np.int32)
         e_table = mx.array(own, dtype=mx.int32)
-        e_flat = e_table[idx_slice.reshape(t_slice * k).astype(mx.uint32)]
+        e_flat = mx.take(e_table, flat_idx.astype(mx.uint32, stream=st), axis=0, stream=st)
     else:
-        e_flat = idx_slice.reshape(t_slice * k).astype(mx.int32)
+        e_flat = flat_idx.astype(mx.int32, stream=st)
     return h_flat, y_flat, e_flat
 
 
@@ -486,6 +507,7 @@ def _capture_offload_leaf(
     indices: mx.array,
     *,
     cpu_half: bool = False,
+    cpu_mixed: bool = False,
 ) -> None:
     """Capture the tail overlap of one inner leaf call while swapped or
     remapped weights are bound, evaluating immediately before the ring or
@@ -502,12 +524,17 @@ def _capture_offload_leaf(
     ov_hi = min(state.tokens, end) - start
     if ov_lo >= ov_hi:
         return
+    if ov_lo or ov_hi != t_leaf:
+        st = mx.cpu if cpu_half or cpu_mixed else None
+        x3 = mx.split(x3, [ov_lo, ov_hi], axis=1, stream=st)[1]
+        idx3 = mx.split(idx3, [ov_lo, ov_hi], axis=1, stream=st)[1]
     h_part, y_part, e_part = _summarize_expert_slice(
         container,
-        x3[:, ov_lo:ov_hi],
-        idx3[:, ov_lo:ov_hi],
+        x3,
+        idx3,
         slot_owner=rec.slot_owner_for(container),
         cpu_half=cpu_half,
+        cpu_mixed=cpu_mixed,
     )
     if (getattr(container, "_kq_weights_swapped", False)
             or getattr(container, "_kq_cpu_only", False)):
@@ -604,7 +631,13 @@ def _wrap_expert_site(fn):
     return link(captured, fn, _EXPERT_SITE_FLAG)
 
 
-def _wrap_offload_helper(fn, *, cpu_half: bool):
+def _wrap_offload_helper(fn, *, cpu_half: bool, cpu_mixed: bool = False,
+                         by_stacks: bool = False):
+    """``fn``, an expert forward of expert_streaming on the CPU stream,
+    with its rows captured as it computes them: upcast at float32 on
+    BF16/F16 stacks (``cpu_half``), each projection in its CPU-stream form
+    (``cpu_mixed``), or with ``by_stacks`` (the expert LoRA forward) as
+    the container's stacks have it."""
     def captured(glu, x, indices, *args, **kwargs):
         rec = _SITE_RECORDER.get()
         if rec is None:
@@ -616,7 +649,19 @@ def _wrap_offload_helper(fn, *, cpu_half: bool):
         state.in_leaf = True
         try:
             y = fn(glu, x, indices, *args, **kwargs)
-            _capture_offload_leaf(rec, state, glu, x, indices, cpu_half=cpu_half)
+            if y is None:
+                # No CPU form (the LoRA forward with every slot off, on a
+                # base that has none): the caller runs the forward under
+                # the CPU scope, and the site's own wrap records it.
+                return y
+            half, mixed = cpu_half, cpu_mixed
+            if by_stacks:
+                from gmlx.stream.expert_streaming import _half_state
+
+                half = _half_state(glu) == 2
+                mixed = not half
+            _capture_offload_leaf(rec, state, glu, x, indices, cpu_half=half,
+                                  cpu_mixed=mixed)
         finally:
             state.in_leaf = False
         return y
@@ -830,6 +875,20 @@ def site_capture(sites: Mapping[str, object], positions: int, model=None):
                 expert_streaming._switch_glu_cpu = wrapped_c
                 mod_wrapped.append(
                     (expert_streaming, "_switch_glu_cpu", wrapped_c, orig_cpu))
+            orig_mixed = expert_streaming._mixed_body_cpu
+            if not wrapped_with(orig_mixed, _EXPERT_HELPER_FLAG):
+                wrapped_m = _wrap_offload_helper(orig_mixed, cpu_half=False,
+                                                 cpu_mixed=True)
+                expert_streaming._mixed_body_cpu = wrapped_m
+                mod_wrapped.append(
+                    (expert_streaming, "_mixed_body_cpu", wrapped_m, orig_mixed))
+            orig_lora = expert_streaming._lora_glu_cpu
+            if not wrapped_with(orig_lora, _EXPERT_HELPER_FLAG):
+                wrapped_l = _wrap_offload_helper(orig_lora, cpu_half=False,
+                                                 by_stacks=True)
+                expert_streaming._lora_glu_cpu = wrapped_l
+                mod_wrapped.append(
+                    (expert_streaming, "_lora_glu_cpu", wrapped_l, orig_lora))
         rec = SiteRecorder(names, positions)
         tok = _SITE_RECORDER.set(rec)
         yield rec

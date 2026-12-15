@@ -11,6 +11,8 @@ import time
 
 import pytest
 
+import cb_fake
+
 pytest.importorskip("gmlx._vendor.mlx_vlm")
 
 from gmlx.serve.engine_jobs import (  # noqa: E402
@@ -365,11 +367,10 @@ def test_a_step_leaves_rng_rope_state_and_buffer_caps_as_they_were(monkeypatch):
     from gmlx.serve import cb_phase
 
     install_engine_jobs()
-    caps = []
-    monkeypatch.setitem(cb_phase._state, "kq", types.SimpleNamespace(
-        set_cb_caps=lambda ops, mb: caps.append((ops, mb))))
-    monkeypatch.setitem(cb_phase._state, "caps", None)
-    monkeypatch.setitem(cb_phase._state, "phase", None)
+    for k in ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER",
+              "GMLX_CB_PHASE", "GMLX_CB_FINE_DECODE"):
+        monkeypatch.delenv(k, raising=False)
+    fake = cb_fake.install(monkeypatch, cb_phase)
     cb_phase.flip("decode", types.SimpleNamespace(_kq_streaming=False))
     lm = types.SimpleNamespace(_rope_deltas="chat")
     rg = object.__new__(_GEN.ResponseGenerator)
@@ -395,8 +396,9 @@ def test_a_step_leaves_rng_rope_state_and_buffer_caps_as_they_were(monkeypatch):
     rg._collect_pending_requests(active=True)
     assert (lm._rope_deltas, rg.model._position_ids) == ("chat", "chat-ids")
     # The job prefills on the fine caps and hands back the chat's decode caps.
-    assert caps == [cb_phase.RAM_DECODE, cb_phase.FINE, cb_phase.RAM_DECODE]
-    assert cb_phase.snapshot() == ("decode", cb_phase.RAM_DECODE)
+    assert fake.writes == [cb_phase.RAM_DECODE, cb_phase.FINE,
+                           cb_phase.RAM_DECODE]
+    assert cb_phase.snapshot() == ("decode", cb_phase.RAM_DECODE, True)
     assert mx.array_equal(mx.random.state[0], before).item()
 
 

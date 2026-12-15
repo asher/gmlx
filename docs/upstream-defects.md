@@ -7,7 +7,7 @@ the defect.
 
 ## `mx.addmm` misreads a first argument of one column on the GPU
 
-- Dependency: mlx 0.32.2 and 0.32.3, GPU streams. The CPU stream is right.
+- Dependency: mlx 0.32.2, 0.32.3 and 0.32.5, GPU streams. The CPU stream is right.
 - Affected: `mx.addmm(c, a, b)` whose result has one column and more than one row, so c is
   [..., M, 1] with M above 1, when c is a view whose M values are not consecutive in memory: a
   column of a wider array, every second row of a taller one, reversed rows, a transposed row.
@@ -46,10 +46,23 @@ print(mx.addmm(mx.contiguous(c), a, b).reshape(-1))  # GPU: [3, 10, 17]
   of one output over a column of a wider array and an image LoRA band of one output column
   against a float64 sum, and checks that a wider c reaches the stock op as the same array.
 
+## mlx 0.32.5 changes that are not defects
+
+Changes of mlx 0.32.5 that move results without making them wrong. gmlx guards none of them.
+
+- `mx.addmm`, and so a Linear with a bias, adds the bias in float32 on its gemv path, the one
+  of a single row such as a decode step, and rounds once. mlx 0.32.3's gemv rounded twice; its
+  GEMM path already rounded once. bfloat16 and float16 goldens of a Linear with a bias on one
+  row can move. The gpt-oss MoE router is such a layer: in a raw greedy decode of gpt-oss-20b
+  it flips an exact bfloat16 logit tie at step 4, and one side of the tie runs into a loop of
+  " ..." that the model itself predicts. `tests/gen/test_long_context.py` decodes gpt-oss and
+  beam from a chat turn for that reason.
+
 ## `mx.pad` misplaces its input past 2^31 output elements on the GPU
 
 - Dependency: mlx 0.32.3, which mlx-kquant 0.5 pins, measured on GPU streams. 0.32.4 has the same
-  code. The CPU stream is right. MLX main fixes it in afc03c5 (#4744), which no release carries yet.
+  code. The CPU stream is right. 0.32.5 carries the fix, afc03c5 (#4744), and the repro below is
+  right there.
 - Affected: `mx.pad` in the constant mode, when the output holds more than 2^31 elements, the input
   holds at most INT32_MAX, and the input's last element lands more than INT32_MAX elements past
   its first one in the output. That takes a padded axis after a non-unit one, such as the token axis
@@ -105,8 +118,8 @@ print((out[:, 0] != want).sum())  # 0
 - Guard: `pad` in `gmlx/mlx_guards.py`, which all four call. Past 2^31 output elements it builds
   the output as the fill with the input written in by a slice update. At or under 2^31 it is the
   stock op, so the graph of every smaller shape is unchanged. At the tested shapes it holds the
-  stock op's memory peak. It stays until an MLX release carries afc03c5 and an A/B on these shapes
-  shows the stock op right.
+  stock op's memory peak. It stays until an A/B on these shapes shows the stock op of 0.32.5
+  right.
 - Test: `test_a_row_joining_a_batch_past_2_31_elements_keeps_every_key`,
   `test_a_row_joining_sliding_window_rows_past_2_31_elements_keeps_every_key` and
   `test_a_row_joining_a_quantized_batch_past_2_31_elements_keeps_every_key` in
@@ -128,8 +141,8 @@ print((out[:, 0] != want).sum())  # 0
 ## `mx.concatenate` misplaces an input past 2^31 output elements on the GPU
 
 - Dependency: mlx 0.32.3, which mlx-kquant 0.5 pins, measured on GPU streams. 0.32.4 has the same
-  code. The CPU stream is right. MLX main fixes it in df46f58 (#4758), which no release carries yet.
-  `mx.stack` on a later axis goes through concatenate.
+  code. The CPU stream is right. 0.32.5 carries the fix, df46f58 (#4758), and the repro below is
+  right there. `mx.stack` on a later axis goes through concatenate.
 - Affected: `mx.concatenate` when the output holds more than 2^31 elements, an input holds at most
   INT32_MAX, and that input's last element lands more than INT32_MAX elements past its first one in
   the output. That takes a joined axis after a non-unit one, such as the token axis of [B, H, S, D]
@@ -191,8 +204,8 @@ print((out[:, 0] != want).sum())  # 0
 - Guard: `concatenate` in `gmlx/mlx_guards.py`, which all six call. Past 2^31 output elements it
   builds the output as zeros with each input written in by a slice update. At or under 2^31 it is
   the stock op, so the graph of every smaller shape is unchanged. At the tested shapes it holds the
-  stock op's memory peak. It stays until an MLX release carries df46f58 and an A/B on these shapes
-  shows the stock op right.
+  stock op's memory peak. It stays until an A/B on these shapes shows the stock op of 0.32.5
+  right.
 - Test: `test_a_decode_regrow_past_2_31_elements_keeps_every_key` in
   `tests/cache/test_kv_past_int32.py`, `test_joining_rows_padded_past_2_31_elements_keep_every_key`
   in `tests/spec/test_shared_kv_past_int32.py` and
@@ -210,7 +223,8 @@ print((out[:, 0] != want).sum())  # 0
 
 ## A gather misreads a strided view that spans more than INT32_MAX elements on the GPU
 
-- Dependency: mlx 0.32.3, GPU streams. The CPU stream is right.
+- Dependency: mlx 0.32.3, GPU streams. The CPU stream is right. 0.32.5 fixes it in 06122f8b
+  (#4724), and the repro below is right there.
 - Affected: a gather, `mx.take(x, indices, axis=...)` or an index such as `x[0]` or `x[idx]`,
   when x is a strided view of at most INT32_MAX elements whose elements span more than INT32_MAX
   elements of its buffer: one part of a split of a fused product with many rows, or a band of
@@ -248,7 +262,7 @@ print((mx.take(mx.contiguous(view), mx.arange(rows), axis=0)[:, 0] != want).sum(
 
 ## CPU reductions lose digits over a long row
 
-- Dependency: mlx 0.32.3, CPU streams. GPU streams are right.
+- Dependency: mlx 0.32.3 and 0.32.5, CPU streams. GPU streams are right.
 - Affected: `mx.fast.layer_norm`, `mx.mean`, `mx.var` and `mx.sum` over a long float32 axis on
   the CPU stream, which is the device of gmlx's CI and of `KQUANT_FORCE_CPU=1`.
 - What goes wrong: a CPU reduction adds the row in float32 one element after another, so its error
@@ -281,7 +295,8 @@ for s in (mx.cpu, mx.gpu):
 
 ## Integer floor division runs as eight GPU kernels
 
-- Dependency: mlx 0.32.3, any stream.
+- Dependency: mlx 0.32.3, any stream. 0.32.5 builds the op as one FloorDivide primitive
+  (2654664a, #4642), and the repro below counts 2 ops there, one of them a kernel.
 - Affected: `a // k` and `mx.floor_divide` on integer arrays, unsigned ones included.
 - What goes wrong: the op is built as a divide plus a sign fix of seven more ops (remainder,
   compares, a logical and, a cast, a subtract), each its own kernel. The values are right. For an
@@ -305,6 +320,172 @@ print(f.getvalue().count("shape=rectangle"))  # 14 ops, 8 of them kernels
   The sorted expert paths of `gmlx/load/expert_store.py`, `gmlx/load/modules.py` and
   `gmlx/lora_rows.py` use it.
 - Test: `test_floor_divide_of_sorted_route_ids_is_one_kernel` in `tests/test_mlx_guards.py`.
+
+## Attention of head dim 72 or 80 takes its padding from the first call of the process
+
+- Dependency: mlx 0.32.5, GPU streams of a NAX GPU, measured. mlx 0.32.3 and 0.32.4 read the
+  key from the environment at each call, so each call got its own default.
+- Affected: `mx.fast.scaled_dot_product_attention` for full attention (more than 8 queries) of
+  head dim 72 or 80 in float16 or bfloat16 with no logsumexp output, in a process that has not
+  set `MLX_SDPA_PAD_HEAD_DIM` in the environment or in `mx.config`.
+- What goes wrong: such a call pads the head dim to 96 to reach the NAX kernel when the key reads
+  1, and reads it with a default of its own: 1 for 512 or more queries and keys with no mask, no
+  causal mask and no sinks, 0 for any other. mlx 0.32.5 reads it through `mx.config`, which
+  stores the value it returns for a key nobody set, so the first such call of the process sets it
+  for every later one. After a short call first, a long unmasked one runs unpadded; after a long
+  one first, a causal or masked one runs padded. The attention is right either way: the added
+  lanes are zero and the scale is kept. The kernel and the bits change: at 1024 patches of 16
+  heads in bfloat16, 13% of the outputs differ, by up to 9.8e-4 at head dim 72 and 2e-3 at 80.
+- Not affected: a process that sets the key, which reads that value at every call; other head
+  dims, float32, GPUs without NAX, calls of 8 queries or fewer and calls with a logsumexp output,
+  none of which read the key.
+
+Smallest repro (a NAX GPU, the key unset):
+
+```python
+import mlx.core as mx
+
+def qkv(n):
+    return [mx.random.normal((1, 16, n, 72), key=mx.random.key(n + i)).astype(mx.bfloat16)
+            for i in range(3)]
+
+mx.eval(mx.fast.scaled_dot_product_attention(*qkv(64), scale=72**-0.5))
+print(mx.config.get("MLX_SDPA_PAD_HEAD_DIM", 1))  # 0: a 1024-patch call now runs unpadded
+```
+
+- Where gmlx meets it: vision towers of head dim 72, such as SigLIP's 16 heads in gemma3,
+  paligemma and idefics3, and the Qwen2.5-VL tower's 16 heads of 80. The Qwen2.5-VL tower runs
+  window layers of fewer than 512 patches before its first full-image layer, so its full-image
+  layers never pad. A SigLIP tower takes the padding of the first such call of the process,
+  from any model.
+- Guard: the attention seam in `gmlx/upstream/attn_hd512.py`. When neither the environment nor
+  `mx.config` holds the key, `install_hd512_sdpa` sets it to 2 (`_pin_pad_key`), a value mlx
+  never pads on and a user's 0 or 1 reads apart from. Each call that goes on to stock attention
+  goes through `_stock`, which pads q, k and v to 96 with zeros where mlx 0.32.3 padded by
+  default (`_pads_as_0323`), keeps the caller's scale and slices the output back. A key the user
+  set, before the install or after it, goes to mlx as it is. Calls with a window and calls that
+  reach mlx without the seam are not padded; none of those has head dim 72 or 80 today. A held
+  2 is the pin, so a reload of the module keeps it. With `GMLX_HD512=0` the seam stays off and
+  the key is still pinned: head dim 72 and 80 calls then run unpadded in any order, one kernel
+  each, where mlx 0.32.3 padded the long unmasked ones.
+- Test: `tests/upstream/test_sdpa_pad_latch.py` runs each arm in a fresh process on a NAX GPU: a
+  long call after a short first call, and a causal call after a long first call, each give the
+  bits of a process whose first call is that call, and with `GMLX_HD512=0` a long call after a
+  long first call gives the bits of a process that set the key to 0.
+  `tests/upstream/test_sdpa_pad_pin.py` checks the pin, the calls the seam pads, a key the user
+  set, the pin across a reload of the module and the pin with `GMLX_HD512=0`, on any device.
+
+## The GPU backward of attention with sinks raises when the sinks take no gradient
+
+- Dependency: mlx 0.32.5, GPU streams, measured. mlx 0.32.3 runs its unfused backward for every
+  call with sinks, and the same 32 shapes pass on it.
+- Affected: a gradient through `mx.fast.scaled_dot_product_attention` with `sinks` on a shape the
+  fused kernel takes (more than 8 queries of head dim 64, 72, 80, 96, 128, 192 or 256, of head
+  dim 512 on a NAX GPU, or of query and key head dim 96 with value head dim 64; no array mask, no
+  window), in float32, float16 or bfloat16, when no gradient of the sinks is asked for. Frozen
+  sinks, as in an adapter trained on base weights, are that case. With 8 queries or fewer the
+  same calls raise `[scaled_dot_product_attention] the vector kernels do not produce a
+  logsumexp` instead.
+- What goes wrong: under a gradient, mlx 0.32.5 takes its fused forward with a logsumexp output
+  and its fused backward whenever the dtype and the stream allow it. The fused backward has no
+  sinks, and the evaluation raises `[ScaledDotProductAttentionVJP] NYI: attention sinks`.
+- Not affected: a gradient of the sinks, which mlx sends to its unfused backward; calls with an
+  array mask or a window; head dims without a fused kernel, such as 16; the CPU; calls outside a
+  gradient.
+
+Smallest repro (a GPU stream):
+
+```python
+import mlx.core as mx
+
+q = mx.random.normal((1, 4, 12, 64))
+k = mx.random.normal((1, 2, 12, 64))
+v = mx.random.normal((1, 2, 12, 64))
+sinks = mx.zeros((4,))
+
+def f(q):
+    return mx.fast.scaled_dot_product_attention(
+        q, k, v, scale=0.125, mask="causal", sinks=sinks).sum()
+
+mx.eval(mx.grad(f)(q))  # RuntimeError: [ScaledDotProductAttentionVJP] NYI: attention sinks
+```
+
+- Where gmlx meets it: `gmlx train` and `gmlx distill train` on a model with sinks. A flint or
+  gpt-oss step raised on the GPU. DeepSeek-V4.1 and MiMo-V2-Flash reach attention through the
+  same module helper as those two. Inkling 2, Hy-V4 and Hy-V4-Flash pass an array mask with their
+  sinks, which mlx sends to its unfused path under a gradient.
+- Guard: `install_training_attention` in `gmlx/tune/attention.py`, the training scope that
+  already takes the `scaled_dot_product_attention` helper of each model module. A training call
+  with sinks goes to `unfused_attention`, the unfused attention of mlx written out in ops, whose
+  gradient autodiff takes, as mlx 0.32.3 did for these calls. The route reads no shape, so it
+  covers every affected head dim and query count above, head dim 512 and the (96, 64) pair
+  included. It does with `GMLX_TRAIN_BLOCKED_ATTN=0` too. Calls with a cache or in eval mode go
+  to the helper as before.
+- Test: `tests/tune/test_training_sinks.py` takes a training step of a two layer gpt-oss with
+  frozen sinks of head dim 64 on the GPU under the scope and holds its gradients to the step on
+  the CPU; without the routing the step raises. `tests/tune/test_training_step.py` trains flint
+  end to end, which raised the same way. `tests/tune/test_attention.py` holds `unfused_attention`
+  to the unfused path of mlx on the CPU for every mask form and grouped heads, gradients of q, k,
+  v and the sinks included.
+
+## The GPU backward of attention with 8 queries or fewer raises
+
+- Dependency: mlx 0.32.5, GPU streams, measured. mlx 0.32.3 runs its unfused backward for these
+  calls, and the same 32 shapes pass on it.
+- Affected: a gradient through `mx.fast.scaled_dot_product_attention` with 8 queries or fewer
+  on a head dim the vector kernels take (64 and 128 measured), with or without sinks, in float32
+  or bfloat16. A training step that feeds the model 8 queries or fewer is that case: under
+  mlx-lm's loss, which feeds the model all but the last token, a batch 9 tokens wide or less.
+- What goes wrong: under a gradient, mlx 0.32.5 takes its fused forward with a logsumexp output,
+  and for 8 queries or fewer that forward is a vector kernel, which has none. The evaluation
+  raises `[scaled_dot_product_attention] the vector kernels do not produce a logsumexp; the VJP
+  path requires the full-attention kernel`.
+- Not affected: 9 queries or more without sinks (mlx's fused backward runs); calls with an array
+  mask, boolean or additive, which mlx sends to its unfused path; the CPU; calls outside a
+  gradient. Head dim 512 at 8 queries passes.
+
+Smallest repro (a GPU stream):
+
+```python
+import mlx.core as mx
+
+q = mx.random.normal((1, 4, 8, 64))
+k = mx.random.normal((1, 2, 16, 64))
+v = mx.random.normal((1, 2, 16, 64))
+
+def f(q):
+    return mx.fast.scaled_dot_product_attention(q, k, v, scale=0.125).sum()
+
+mx.eval(mx.grad(f)(q))  # RuntimeError: [scaled_dot_product_attention] the vector kernels ...
+```
+
+- Measured on an M5, head dim 64 and 128 over 16 keys, float32 and bfloat16, with and without
+  sinks: on 0.32.5 all 24 cases of 1, 4 and 8 queries raise; at 9 queries the 4 without sinks
+  pass and the 4 with sinks raise the sinks error above; all 32 pass on 0.32.3. With a boolean
+  or additive array mask, 1 and 8 queries pass in all 32 cases on 0.32.5.
+- Where gmlx meets it: a training step under `install_training_attention` with
+  `GMLX_TRAIN_BLOCKED_ATTN=0`, which sends training calls to the stock helper, that feeds the
+  model 8 queries or fewer. `gmlx train` pads each batch to one more than a multiple of 32
+  tokens, capped at `--max-seq-length`, and feeds the model all but the last token, so it meets
+  the bug only with `--max-seq-length` 9 or less. `gmlx distill train` pads each batch to a
+  multiple of 32 tokens and does not meet it. A custom training loop under the scope meets it
+  on any step of 8 queries or fewer. One LoRA step of each tiny training
+  architecture on an unpadded batch 9 tokens wide (rows of 9 and 6 tokens, so 8 queries) raised
+  for 14 of the 20 with the switch off and for none with it on. Of the six that passed, flint
+  carries sinks, which the scope already sent to the unfused ops, and the other five send an
+  array mask.
+- Guard: with `GMLX_TRAIN_BLOCKED_ATTN=0`, `install_training_attention` in
+  `gmlx/tune/attention.py` sends a training call of 8 queries or fewer to `unfused_attention`
+  where it would reach the stock helper (`vector_queries`, which reads the query length only).
+  The owned qwen3.5 attention, which does not go through that helper, does the same. With the
+  switch on, training calls of any length keep the blocked attention, which has no such limit.
+  Calls in eval mode, as in serving, and calls with a cache go to mlx as before.
+- Test: `tests/tune/test_training_short_rows.py` takes a training step of 3 and of 8 queries with
+  `GMLX_TRAIN_BLOCKED_ATTN=0` on the GPU, through the scope (a tiny llama) and through the owned
+  qwen3.5 attention, and holds its gradients to the stock step on the CPU; without the route
+  each step raises. `tests/tune/test_attention.py` checks the routes on the CPU: with the switch
+  on a 5 query training call takes the blocked attention; with it at 0, 8 queries take the
+  unfused ops and 9 reach the stock helper; eval calls reach the stock helper.
 
 ## The diffusers single-file loader leaves a BF16 tensor outside a linear layer undecoded
 
@@ -372,9 +553,70 @@ python -c "import torch.distributed.elastic.multiprocessing"
 - Test: `test_a_command_prints_no_torch_redirect_note` in `tests/commands/test_cli_quiet.py`
   runs a command in a child process where torch is installed and reads its output.
 
+## mlx-audio 0.6.8 hands its reader a duration and resamples every rate change through its FIR
+
+- Dependency: mlx-audio 0.6.8, which `mlx-audio>=0.5.2` lets a fresh install resolve. 0.5.8 is
+  not affected.
+- Affected: the audio reader `gmlx serve` installs in place of `mlx_audio.audio_io.read`, so that
+  every decode stops at the sample limit.
+- What changes:
+  - `mlx_audio.utils.load_audio` passes `duration=` to the reader on every call, so a reader
+    without that argument raises `TypeError` on any call.
+  - `read` keeps the first `round(duration * rate)` frames of a `duration`, and refuses one that
+    is not a positive finite number.
+  - `read` resamples WAV, MP3 and FLAC to any other rate through its chunked FIR. 0.5.8 did that
+    only to a lower rate, and let miniaudio raise the rate. On a 500 Hz tone raised from 8 kHz to
+    24 kHz, miniaudio's samples miss the tone by up to 0.34 of full scale, the FIR's by less
+    than four 16-bit steps.
+  - The private format check `_detect_format_from_bytes`, which gmlx's reader imported, returns
+    None for bytes it does not know instead of raising, and names AIFF, ADTS AAC and MPEG-2 MP3.
+    Audio of an unknown format in an embeddings request got a 400 that read `Unsupported format:
+    None`, in a chat request a 500 with that text, and in a streamed chat request an error event
+    with it.
+
+Smallest repro, with a reader of the 0.5.8 signature in place of the stock one:
+
+```python
+import wave
+
+import numpy as np
+from mlx_audio import audio_io, utils
+
+with wave.open("t.wav", "wb") as w:
+    w.setnchannels(1), w.setsampwidth(2), w.setframerate(8000)
+    w.writeframes(np.zeros(800, "<i2").tobytes())
+
+
+def read(file, always_2d=False, dtype="float64", sample_rate=None, nchannels=None):
+    return np.zeros(2400, np.float32), sample_rate
+
+
+audio_io.read = read
+utils.load_audio("t.wav", sample_rate=24000)  # 0.6.8: TypeError: ... 'duration'
+```
+
+- Where gmlx meets it: no route `gmlx serve` answers calls the reader with a duration or a sample
+  rate. Its own callers pass neither, its speech route takes voice names only, and the copied
+  mlx-vlm speech route is removed or replaced at start. A model's own code that reads a file of
+  its folder through `load_audio` reaches it.
+- Guard: `read_audio` in `gmlx/serve/media_decode.py` takes `duration` as 0.6.8 does, and cuts an
+  ffmpeg decode the same way in `decode` in `gmlx/serve/media_programs.py`. It resamples any rate
+  change of a WAV, MP3 or FLAC file through the public `resample_audio_chunks`, and decodes a
+  second and twice the filter's reach past a cut, so the cut samples are the start of a whole
+  read. It names the format from the first bytes itself, past ID3 tags, and refuses bytes of no
+  format it knows with its own text, so its answers do not move with the mlx-audio release.
+  Its ffmpeg decode takes three more changes from 0.6.8: inline bytes decode from a private
+  file, as ffmpeg cannot seek in a pipe; the audio tracks are tried in order; and a decode of no
+  samples is refused.
+- Test: `tests/serve/test_media_decode.py` holds the reader to fixed values: the rates, channels
+  and dtypes, a tone through the FIR up and down, the rounded cut and its stop on a clip past
+  the limit, the format routes and the refusal text. With the 0.5.8 signature,
+  `test_stock_load_audio_reads_a_model_file_through_the_installed_reader` raises the
+  `TypeError` on 0.6.8, and passes on 0.5.8 and 0.6.8 with the guard.
+
 ## A thread that ran `mx.compile` crashes the exit when it ends after finalization
 
-- Dependency: mlx 0.32.3 with Python 3.12, macOS. Seen on the serve path only.
+- Dependency: mlx 0.32.3 and 0.32.5 with Python 3.12, macOS. Seen on the serve path only.
 - Affected: a daemon thread that ran a function from `mx.compile` and is still alive when the
   interpreter finalizes. The server's generation worker is one: it compiles through the model
   code and then waits for requests with a timeout.
@@ -430,7 +672,8 @@ signal.alarm(2)  # ends with SIGSEGV, where a clean exit ends with SIGALRM
 
 It ended with SIGSEGV on 3 runs of 3 with the stack above. With the worker stopped and its
 thread joined from an `atexit` hook (`stop_at_exit`) it ended with SIGALRM on 3 of 3. A 1 ms
-poll never crashes, since the thread then wakes before the GIL state is torn down.
+poll never crashes, since the thread then wakes before the GIL state is torn down. On mlx
+0.32.5 the repro ended with SIGSEGV on 3 runs of 3 as well.
 
 - Related: `tests/test_mlx_exit.py` runs, with no guard, the exits mlx 0.32.2 fixed (a
   compiled wrapper alive at exit, worker threads that end before it). This case is a thread that

@@ -322,6 +322,30 @@ def test_onecall_dtype_gate_keeps_f32_on_rowloop(monkeypatch):
     assert gb.onecall_claims() == o0
 
 
+def test_a_bf16_decode_on_the_cpu_device_walks_the_row_loop(monkeypatch):
+    """kq.sdpa_decode_gqa has no CPU kernel and refuses a CPU stream only
+    at eval, past the one-call path's except. A bf16 decode step on the
+    CPU device, as `gmlx run --stream-cpu` runs it, walks the row loop and
+    evaluates."""
+    _install()
+    monkeypatch.setattr(attn_hd512, "_MIN_KV", 32)
+    monkeypatch.setattr(gb, "_HAS_STARTS", True)
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(31)
+        pads = [3, 0]
+        q, k, v = _rand16(2, 8, 2, 64)
+        o0, n0 = gb.onecall_claims(), gb.claims()
+        out = _route(q, k, v, cache=_FakeBatchCache(pads), scale=0.125,
+                     mask=_pad_mask(pads, 64))
+        mx.eval(out)
+    finally:
+        mx.set_default_device(prev)
+    assert gb.claims() == n0 + 1
+    assert gb.onecall_claims() == o0
+
+
 def test_onecall_absent_kernel_falls_back(monkeypatch):
     _install()
     monkeypatch.setattr(attn_hd512, "_MIN_KV", 32)

@@ -187,10 +187,18 @@ def _yaml(name: str) -> dict:
     return yaml.safe_load((_WORKFLOWS / name).read_text())
 
 
-def test_the_install_step_upgrades_pip_before_the_group_install():
-    """``pip install --group`` needs pip 25.1, newer than setup-python's on 3.11."""
-    run = _run("test", "Install")
-    assert run.index("pip install --upgrade pip") < run.index("--group test"), run
+@pytest.mark.parametrize("job", ["test", "stress", "comfyui-pack"])
+def test_the_install_step_pins_uv_and_targets_setup_python(job):
+    """uv is pinned before it runs, and every uv install passes --python so
+    it targets the setup-python interpreter rather than PATH's first python."""
+    run = _run(job, "Install")
+    uv_pin = re.search(r"uv==\d+(?:\.\d+)+", run)
+    assert uv_pin is not None, run
+    uv_calls = [ln.strip() for ln in run.splitlines()
+                if re.match(r"\s*uv\s+pip\s+install\b", ln)]
+    assert uv_calls, run
+    assert uv_pin.start() < run.index(uv_calls[0]), run
+    assert all("--python" in ln for ln in uv_calls), uv_calls
 
 
 @pytest.mark.parametrize("name", ["test.yml", "gate.yml"])
@@ -260,6 +268,57 @@ def test_lint_group_pins_ruff_and_pyright_matching_workflow():
     assert "pyright" in lint and _exact(lint["pyright"]) is not None, lint
     assert _exact(_ci_pins()["ruff"]) == _exact(lint["ruff"])
     pyright_run = _run("test", "Type check (pyright)")
-    assert "--group lint" in pyright_run and "check_static.py --typed" in pyright_run
+    assert "--python" in pyright_run and "--group lint" in pyright_run, pyright_run
+    assert "check_static.py --typed" in pyright_run
     lint_run = _run("lint", "Static checks (deps-free)")
     assert "check_static.py --deps-free" in lint_run
+
+
+def test_cpu_test_step_caps_native_worker_threads():
+    """xdist runs one worker per core, so BLAS, OpenMP and mlx-kquant's CPU
+    thread pool stay single-threaded inside each worker."""
+    steps = _yaml("test.yml")["jobs"]["test"]["steps"]
+    step = next(s for s in steps if "scripts/ci_tests.py run" in s.get("run", ""))
+    env = step["env"]
+    for key in ("OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
+                "OPENBLAS_NUM_THREADS", "KQ_CPU_THREADS"):
+        assert env.get(key) == "1", (key, env)
+
+
+def test_summary_job_merges_314_shards_and_uploads_baseline():
+    """Sharded 3.14 runs merge their junit and flaky reports in test-summary,
+    upload junit-3.14 as the baseline, overwrite artifacts on re-runs, and
+    check out scripts/ci_tests.py even after an upstream cancellation."""
+    jobs = _yaml("test.yml")["jobs"]
+    for job_name in ("test", "test-summary", "comfyui-pack"):
+        uploads = [s for s in jobs[job_name]["steps"]
+                   if str(s.get("uses", "")).startswith("actions/upload-artifact")]
+        assert uploads and all(u["with"].get("overwrite") is True for u in uploads), job_name
+    job = jobs["test-summary"]
+    assert job["permissions"].get("issues") == "write"
+    assert job["permissions"].get("actions") == "read"
+    steps = job["steps"]
+    checkout = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout"))
+    assert "always()" in str(checkout.get("if", "")), checkout
+    assert any("scripts/ci_tests.py merge" in s.get("run", "") for s in steps)
+    upload = next(s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact"))
+    assert upload["with"]["name"] == "junit-3.14"
+
+
+def test_the_summary_job_is_the_one_required_check():
+    """test-summary needs every job a pull request or a push to main must
+    pass, runs whatever they ended with, and its last step fails unless
+    each passed or was skipped."""
+    jobs = _yaml("test.yml")["jobs"]
+    job = jobs["test-summary"]
+    required = {"changes", "test", "guest-entry", "lint", "comfyui-pack"}
+    assert set(job["needs"]) == required, job["needs"]
+    assert "always()" in job["if"] and "!cancelled()" not in job["if"], job["if"]
+    last = job["steps"][-1]
+    assert "always()" in str(last.get("if", "")), last
+    assert "toJSON(needs)" in str(last.get("env", {}).get("NEEDS", "")), last
+    assert "scripts/ci_tests.py verdict" in last.get("run", ""), last
+    others = {name for name, j in jobs.items()
+              if name not in required | {"test-summary", "gate"}
+              and "github.event.schedule ==" not in str(j.get("if", ""))}
+    assert not others, others

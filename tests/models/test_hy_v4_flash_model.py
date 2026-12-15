@@ -498,6 +498,23 @@ def test_a_sliding_window_layer_holds_its_window_alone(monkeypatch):
     assert mx.allclose(rolled, full, atol=1e-4, rtol=1e-4).item()
 
 
+def test_the_config_prices_the_windows_of_the_caches_it_builds():
+    """The boot table and the prefix pool price each layer from the
+    config, where sliding_window_pattern holds a flag per layer; live
+    admission reads the caches. The full layers grow to the full depth,
+    where the config priced every layer at the window."""
+    from types import SimpleNamespace
+
+    from gmlx.serve import mem_preflight as mp
+
+    args = _args()
+    model = Model(args)
+    priced = mp.config_geometry(args)
+    assert [g.window for g in priced] == [6 if s else None for s in SWA]
+    held = SimpleNamespace(config=args)
+    assert priced == mp.stack_geometry(held, model.make_cache())
+
+
 def test_the_selection_binds_past_the_key_budget():
     # 41 tokens against an 8-key budget: the sparse forward must differ
     # from the dense one, and agree with it up to the budget.

@@ -243,6 +243,40 @@ def test_verify_sink_identity(_saved_call, fused):
                 assert a == b
 
 
+@_NEEDS_GPU
+@pytest.mark.parametrize("arm", ("owned", "patched"))
+def test_a_value_dim_off_the_lanes_verifies_as_the_unfused_layer(_saved_call, arm):
+    """The fused verify's gate puts Dv / 32 value entries on each of 32
+    lanes, so at a value dim of 48 it left a third of its outputs unwritten
+    and the verify logits about 4 off. That verify takes the unfused layer
+    now; on the lanes the two routes measured 4.3e-3 apart at 32 and 2.8e-3
+    at 64."""
+    def build(fused):
+        if fused:
+            os.environ.pop("GMLX_FUSED_GDN", None)
+        else:
+            os.environ["GMLX_FUSED_GDN"] = "0"
+        mx.random.seed(11)
+        lm = Q35LanguageModel(_cfg(linear_value_head_dim=48), _top())
+        lm.eval()
+        mx.eval(lm.parameters())
+        if arm == "owned":
+            qwen35_gdn.rebind_gdn(lm)
+        else:
+            gdn_patches._patch_gated_delta_fused_verify(lm)
+        return lm
+
+    logits = []
+    for lm in (build(True), build(False)):
+        cache = _batch_caches(lm, [0])
+        lm(mx.array([list(PROMPT)]), cache=cache)
+        out = lm(mx.array([[5, 9, 21]]), cache=cache, capture_layer_ids=[],
+                 return_hidden=True, return_shared_kv=True)
+        mx.eval(out.logits)
+        logits.append(out.logits)
+    assert _close(logits[0], logits[1], 2e-2)
+
+
 # ---------------------------------------------------------------------------
 # K->V head pairing with fewer K heads than V heads
 # ---------------------------------------------------------------------------

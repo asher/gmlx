@@ -65,6 +65,13 @@ def eval_cache(cache) -> None:
     cache list and the rows of a cache that holds one cache per row.
     Rebinds nothing and keeps no handle, so the next append still donates
     its buffer or writes in place."""
+    arrays = cache_arrays(cache)
+    if arrays:
+        mx.eval(arrays)
+
+
+def cache_arrays(cache) -> list:
+    """The arrays :func:`eval_cache` evaluates for ``cache``."""
     arrays = []
     stack = [cache]
     while stack:
@@ -85,8 +92,7 @@ def eval_cache(cache) -> None:
                 arrays.append(v)
             elif isinstance(v, (tuple, list)):
                 arrays.extend(a for a in v if isinstance(a, mx.array))
-    if arrays:
-        mx.eval(arrays)
+    return arrays
 
 
 def depends_keys(cache, deps) -> None:

@@ -3318,16 +3318,19 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     # (deep-context safety; see server_memory).
     from .memory import apply_cache_limit
     apply_cache_limit(cfg)
-    from .cb_phase import (FINE, STREAMED_DECODE, STREAMED_PREFILL, decode_caps,
-                           install_cb_phase_flips)
+    from .cb_phase import (FINE, STREAMED_DECODE, STREAMED_PREFILL, beside_top_caps,
+                           decode_caps, install_cb_phase_flips)
     if install_cb_phase_flips():
         print(f"[server] command buffer caps: per-phase (decode {decode_caps(None)}, "
-              f"prefill {FINE}; streamed decode {STREAMED_DECODE}, "
+              f"prefill {FINE}, prefill beside a decode at most "
+              f"{beside_top_caps(None)}, less as memory runs short; "
+              f"streamed decode {STREAMED_DECODE}, "
               f"streamed prefill {STREAMED_PREFILL})")
     else:
         print("[server] command buffer caps: not installed "
               "(GMLX_CB_PHASE=0, MLX_MAX_OPS_PER_BUFFER or "
-              "MLX_MAX_MB_PER_BUFFER set, or mlx-kquant lacks set_cb_caps); "
+              "MLX_MAX_MB_PER_BUFFER set, or mlx-kquant lacks "
+              "set_thread_cb_caps); "
               "every phase keeps the caps set at start")
     from .gpu_share import install_chat_ticks
     install_chat_ticks()
@@ -3573,7 +3576,7 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
         print(f"[server] warning: binding {host} with no auth (--no-auth)")
     print(f"[server] {len(cfg.models)} model(s) configured"
           + (f", preloading {preload} in background" if preload else ""))
-    _print_models(cfg.models)
+    _print_models(cfg.models, cfg.model_dirs)
     _warn_stale_stream_marks(cfg, config_given)
     _read_hold_headers(cfg)
     if cfg.stt:
@@ -3678,6 +3681,31 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     return 0
 
 
+def _drafts_at_build(m, model_dirs) -> bool:
+    """Whether a build of the entry ``m`` loads a drafter, as the build
+    decides (:func:`residency_build.builds_speculative`): an auto entry
+    of a companion-only family with no drafter to find builds plain."""
+    if not (getattr(m, "speculative", False) or getattr(m, "draft_gguf", None)
+            or getattr(m, "native_mtp", False)):
+        return False
+    from types import SimpleNamespace
+
+    from gmlx.config import resolve_path
+
+    from .residency_build import builds_speculative
+
+    try:
+        path = resolve_path(m.path, list(model_dirs))
+        draft = (None if getattr(m, "native_mtp", False)
+                 else resolve_path(getattr(m, "draft_gguf", None),
+                                   list(model_dirs)))
+    except Exception:                                      # noqa: BLE001
+        return True
+    spec = SimpleNamespace(speculative=True, draft_gguf=draft,
+                           speculative_auto=getattr(m, "speculative_auto", False))
+    return builds_speculative(path, spec)
+
+
 def _serve_uvicorn(app, **kwargs) -> None:
     """uvicorn.run, with a stop's SIGTERM (gmlx serve stop) exiting through
     atexit as Ctrl-C does, so the workers stop and the caches flush before
@@ -3704,15 +3732,16 @@ def _serve_uvicorn(app, **kwargs) -> None:
         end_if_loading(code, error)
 
 
-def _print_models(models: dict) -> None:
-    """Print the id -> path table so the addressable ids are obvious on start."""
+def _print_models(models: dict, model_dirs=()) -> None:
+    """Print the id -> path table so the addressable ids are obvious on
+    start. ``model_dirs`` resolves a relative path, as a build does."""
     if not models:
         print("  (no models)")
         return
     width = max(len(mid) for mid in models)
     for mid, m in models.items():
         tags = []
-        if getattr(m, "speculative", False):
+        if _drafts_at_build(m, model_dirs):
             tags.append("mtp")
         if getattr(m, "mmproj", None):
             tags.append("vlm")

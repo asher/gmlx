@@ -604,8 +604,10 @@ def _install_stream_placement(
     """
     if stream == "cpu":
         # The whole model runs on the CPU device, and this device change
-        # applies to the process. Use it for one over-RAM model. Do not mix
-        # it with GPU-resident models in one config-mode server.
+        # applies to the process until it exits: MLX keeps one default
+        # device for all threads, so the other models this server serves
+        # run some or all of their work on the CPU. Use it for one over-RAM
+        # model.
         from gmlx.stream.expert_streaming import configure_stream_cpu
         configure_stream_cpu(
             text_model, gguf_path=gguf_path,
@@ -1211,17 +1213,29 @@ def install_gguf_server_bridge() -> None:
         return original(model_path, adapter_path)
 
     def load_model_resources(model_path, adapter_path=None):
+        from gmlx.serve.cb_phase import end_lift, lift_load
+        from gmlx.stream.table_stream import experts_stream_for_memory
+
+        # A streamed build loads on the coarse caps, as the CLI's streamed
+        # loads do, on this thread: the engine worker that runs the load.
+        # So does a build the check before it streams for want of memory.
+        streamed = (getattr(get_build_spec(), "stream", None) in ("cpu",
+                                                                 "experts")
+                    or bool(experts_stream_for_memory(model_path)))
+        if streamed:
+            lift_load()
         try:
             loaded = _bridge_load(model_path, adapter_path)
         except BaseException as e:
             # The server outlives a failed load, so the streaming lift of
             # the caps for that load ends here, as a streamed install ends it.
-            from gmlx.serve.cb_phase import end_lift
-
             end_lift()
             if isinstance(e, ModuleNotFoundError):
                 _raise_if_first_party_import(e)
             raise
+        if streamed:
+            # A load that installed no stream ends its lift here.
+            end_lift()
         if (isinstance(loaded, tuple) and len(loaded) == 3
                 and _is_gguf(model_path)):
             _warn_if_template_drops_text(model_path, loaded[1], loaded[2])

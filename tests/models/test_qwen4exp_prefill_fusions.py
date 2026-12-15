@@ -436,6 +436,24 @@ def test_gdn_qkvz_packed_decode_parity(B, state_dt):
     assert _rel(cache_got[1], cache_ref[1]) < 2e-2
 
 
+def _off_gpu_leaves_the_table(layer, call):
+    """Until a layout is recorded, a call with the CPU as the default
+    device takes the plain code and leaves the layer's record table as it
+    was (a recorded layout replays wherever it is called)."""
+    recs = vars(layer).get("_verify_fused")
+    before = dict(recs[1]) if recs is not None else {}
+    if any(isinstance(v, tuple) for v in before.values()):
+        return
+    dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        assert call() is None
+    finally:
+        mx.set_default_device(dev)
+    recs = vars(layer).get("_verify_fused")
+    assert (dict(recs[1]) if recs is not None else {}) == before
+
+
 @pytest.mark.skipif(not GPU_AVAILABLE, reason="Metal kernels run on GPU only.")
 def test_hc_fold_kq_half_streams_and_fused_qsa_verify():
     """HyperConnection.fold_kq runs on half-float streams, rejects mismatched
@@ -524,6 +542,10 @@ def test_hc_fold_kq_half_streams_and_fused_qsa_verify():
     inj1 = prev_inj[:1]
     # 1st call warms table[key]=False, 2nd records, 3rd replays.
     for step_i in range(3):
+        _off_gpu_leaves_the_table(layer, lambda: qm._fused_qsa_verify(
+            layer, qm._Pending(h1, out1, inj1), c_got, "causal", None,
+            pend=True, kq_fold=True,
+        ))
         hn_in = qm._hc_combine(h1, out1, inj1)
         y_ref = layer(hn_in, None, mask="causal", cache=c_ref)
         y_got = qm._fused_qsa_verify(
@@ -635,6 +657,10 @@ def test_hc_tiled_32_rows_and_batched_gdn_verify_fold(monkeypatch):
     pend_hits = 0
     for step_i in range(5):
         sink_r, sink_g = [], []
+        _off_gpu_leaves_the_table(layer, lambda: qm._fused_gdn_verify(
+            layer, qm._Pending(h, out, prev_inj), c_got, [],
+            pend=True, kq_fold=True,
+        ))
         hn_in = qm._hc_combine(h, out, prev_inj)
         y_ref = layer(hn_in, None, mask=None, cache=c_ref, gdn_sink=sink_r)
         y_got = qm._fused_gdn_verify(

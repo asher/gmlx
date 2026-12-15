@@ -53,19 +53,62 @@ def should_quantize_kv_layer(layer_idx: int, num_layers: int) -> bool:
     return layer_idx < num_layers - 1
 
 
+def refuses_padded_merge(c) -> bool:
+    """Whether cache ``c``, a class or an instance, carries the refusal
+    members of gmlx.cache.refusals: its rows keep state a padded batch row
+    drops, so its merge must be its own. A ``to_batch`` bound on the
+    instance counts as one set on the class."""
+    from .refusals import keeps_own_rows
+
+    return (keeps_own_rows(c)
+            or bool(getattr(c, "preserve_auxiliary_kv_state", False)))
+
+
+def check_padded_merge(cls, caches) -> None:
+    """Raise TypeError if ``cls`` or an entry of ``caches`` refuses the
+    padded merge of KVCache and RotatingKVCache (refuses_padded_merge).
+
+    A class that inherits that merge would land in a padded batch that
+    holds keys and values only, and its layer would decode the joined rows
+    without the rest of their state. Such a class defines its own merge
+    (gmlx.cache.row_batch); one that does not fails here instead of
+    decoding other tokens."""
+    for c in (cls, *caches):
+        if refuses_padded_merge(c):
+            name = (c if isinstance(c, type) else type(c)).__name__
+            raise TypeError(
+                f"{name} keeps state a padded batch row drops and has no "
+                "merge of its own")
+
+
+def opts_out_of_kv_quant(c) -> bool:
+    """Whether a stack entry declares ``kv_quant_unsupported``, itself or
+    through a member of a cache list or tuple. The KV policy holds such a
+    layer fp16 whole (``kv_policy._classify``)."""
+    if getattr(c, "kv_quant_unsupported", False):
+        return True
+    inner = c if isinstance(c, tuple) else getattr(c, "caches", None)
+    return (isinstance(inner, (tuple, list))
+            and any(opts_out_of_kv_quant(m) for m in inner))
+
+
 def kv_policy_flags(caches) -> list[bool]:
     """``should_quantize_kv_layer`` for each entry of a cache stack. An
     entry that sets ``kv_policy_exempt`` (a side cache past the trunk, such
     as Granite Switch's router lanes) never quantizes and does not count,
-    so the last real layer keeps the policy's plain slot."""
+    so the last real layer keeps the policy's plain slot. An entry that
+    opts out (``opts_out_of_kv_quant``) counts, as the policy counts it,
+    and never quantizes: the batch constructor builds it fp16 while the
+    plain layers beside it quantize."""
     exempt = [bool(getattr(c, "kv_policy_exempt", False)) for c in caches]
     n = len(exempt) - sum(exempt)
     out, i = [], 0
-    for e in exempt:
+    for c, e in zip(caches, exempt):
         if e:
             out.append(False)
             continue
-        out.append(should_quantize_kv_layer(i, n))
+        out.append(should_quantize_kv_layer(i, n)
+                   and not opts_out_of_kv_quant(c))
         i += 1
     return out
 
@@ -720,7 +763,10 @@ class KVCache(_BaseCache):
         return create_attention_mask(*args, offset=self.offset, **kwargs)
 
     @classmethod
-    def merge(_, caches):
+    def merge(cls, caches):
+        # gmlx: a subclass with row state of its own merges by its own
+        # merge, never into this padded one (check_padded_merge).
+        check_padded_merge(cls, caches)
         return BatchKVCache.merge(caches)
 
     def prefix_cache_merge(self, rows, prefix_lens):
@@ -772,9 +818,9 @@ def _ordered_size(cache) -> int:
 # path, which rebinds ``keys`` and ``values`` and writes nothing in place,
 # so the attribute references from before the update and the update's
 # inputs give an exact undo, and ``trim(n)`` then replays the kept prefix
-# as a normal update. The batch update changes the ``offset`` and
-# ``left_padding`` arrays in place (``+=``, ``-=``), so the stash copies
-# them.
+# as a normal update. The batch update rebinds the ``offset`` and
+# ``left_padding`` arrays too, so references would keep them; the stash
+# copies them anyway, two arrays of one value per row.
 #
 # Stashing is armed only around the DeepSeek-V4 MTP verify forward, so a
 # prefix-cache trim never sees a cache that reports itself trimmable when
@@ -1112,7 +1158,9 @@ class RotatingKVCache(_BaseCache):
                 return mask
 
     @classmethod
-    def merge(_, caches):
+    def merge(cls, caches):
+        # gmlx: as KVCache.merge (check_padded_merge).
+        check_padded_merge(cls, caches)
         return BatchRotatingKVCache.merge(caches)
 
     def empty(self):
@@ -2318,6 +2366,12 @@ class CacheList(_BaseCache):
 
     @classmethod
     def merge(cls, caches):
+        # gmlx: a lead member whose class sets ``merge_entries`` takes the
+        # entries whole (hy_v4's latent with its indexer cache), so each
+        # row keeps the members beside it.
+        take = getattr(type(caches[0].caches[0]), "merge_entries", None)
+        if take is not None:
+            return take(caches)
         cache = cls()
         cache.caches = tuple(
             caches[0].caches[i].merge([c.caches[i] for c in caches])
@@ -2514,7 +2568,7 @@ class BatchKVCache(_BaseCache):
                + mx.arange(L, dtype=mx.int32)[None, :])[:, None, :, None]
         self.keys = mx.put_along_axis(self.keys, idx, keys, axis=2)
         self.values = mx.put_along_axis(self.values, idx, values, axis=2)
-        self.offset += L
+        self.offset = self.offset + L
         self._set_row_ends(new)
         return self.keys[..., :end, :], self.values[..., :end, :]
 
@@ -2542,7 +2596,12 @@ class BatchKVCache(_BaseCache):
         if self.keys is None or end > self.keys.shape[2]:
             grow(self, keys, values, prev, end, _zeros_rows,
                  grid=self._kv_grid, routed=routed)
-        self.offset += keys.shape[2]
+        # gmlx: the offset and the left padding rebind on every change,
+        # never add in place, here and in the other batch caches. A layer
+        # holds the step's offset array across its update (its rope, then
+        # an indexer, a mask or a pool), and an add in place moved that
+        # array to the next step's positions.
+        self.offset = self.offset + keys.shape[2]
         self._idx = end
         kv_write(self, keys, values, prev, end, routed=routed)
         return self.keys[..., :end, :], self.values[..., :end, :]
@@ -2556,7 +2615,7 @@ class BatchKVCache(_BaseCache):
             left_padding = mx.array(left_padding)
             # gmlx: rebind, never add in place (see _rows_unpadded).
             self.left_padding = self.left_padding + left_padding
-            self.offset -= left_padding
+            self.offset = self.offset - left_padding
 
         if right_padding is not None and max(right_padding) > 0:
             self._right_padding = mx.array(right_padding)
@@ -2574,14 +2633,14 @@ class BatchKVCache(_BaseCache):
             if self._row_ends_armed:
                 # gmlx: each row keeps its own end; nothing moves.
                 ends = self._row_ends or [self._idx] * padding.shape[0]
-                self.offset -= padding
+                self.offset = self.offset - padding
                 self._right_padding = None
                 self._set_row_ends(
                     [e - p for e, p in zip(ends, padding.tolist())])
                 return
             self.keys = dynamic_roll(self.keys, padding[:, None], axis=2)
             self.values = dynamic_roll(self.values, padding[:, None], axis=2)
-            self.offset -= padding
+            self.offset = self.offset - padding
             # Rebind, never add in place: gmlx pad memos key on the identity
             # of left_padding.
             self.left_padding = self.left_padding + padding
@@ -2608,7 +2667,7 @@ class BatchKVCache(_BaseCache):
     def trim(self, n):
         n = min(self._idx, n)
         self._idx -= n
-        self.offset -= n
+        self.offset = self.offset - n
         if self._row_ends is not None:
             self._set_row_ends([e - n for e in self._row_ends])
         return n
@@ -2625,9 +2684,20 @@ class BatchKVCache(_BaseCache):
                 and (window is None or self._idx < window)
                 and _rows_unpadded(self)):
             return None
-        return create_causal_mask(
+        mask = create_causal_mask(
             N, offset=self._idx, left_padding=self.left_padding, **kwargs
         )
+        # gmlx: a plain decode mask of even rows is causal over the left
+        # padding: record its row starts for the decode SDPA routes.
+        if (
+            N == 1
+            and self._row_ends is None
+            and not any(v is not None for v in kwargs.values())
+        ):
+            from .attention import _register_starts
+
+            _register_starts(mask, self.left_padding)
+        return mask
 
     def filter(self, batch_indices):
         """
@@ -2790,7 +2860,7 @@ class BatchKVCache(_BaseCache):
         cache = cls(padding)
         cache.keys = keys
         cache.values = values
-        cache.offset += keys.shape[2]
+        cache.offset = cache.offset + keys.shape[2]
         cache._idx = keys.shape[2]
 
         return cache
@@ -3479,8 +3549,8 @@ class BatchQuantizedKVCache(_BaseCache):
                     "Left padding can only be added to an empty BatchQuantizedKVCache"
                 )
             left_padding = mx.array(left_padding)
-            self.left_padding += left_padding
-            self.offset -= left_padding
+            self.left_padding = self.left_padding + left_padding
+            self.offset = self.offset - left_padding
 
         if right_padding is not None and max(right_padding) > 0:
             self._right_padding = mx.array(right_padding)
@@ -3499,7 +3569,7 @@ class BatchQuantizedKVCache(_BaseCache):
             self.values = tuple(
                 dynamic_roll(v, padding[:, None], axis=2) for v in self.values
             )
-        self.offset -= padding
+        self.offset = self.offset - padding
         # Rebind, never add in place: gmlx pad memos key on the identity of
         # left_padding.
         self.left_padding = self.left_padding + padding
@@ -3523,7 +3593,8 @@ class BatchQuantizedKVCache(_BaseCache):
             grow(self, keys, values, prev, end,
                  _quant_zeros(self.group_size, self.bits),
                  grid=self._kv_grid, routed=routed)
-        self.offset += keys.shape[2]
+        # Rebind, never add in place (BatchKVCache.update_and_fetch).
+        self.offset = self.offset + keys.shape[2]
         self._idx = end
 
         q_keys = mx.quantize(keys, group_size=self.group_size, bits=self.bits)
@@ -3579,7 +3650,7 @@ class BatchQuantizedKVCache(_BaseCache):
                 self.keys = tuple(k[..., min_lp:, :] for k in self.keys)
                 self.values = tuple(v[..., min_lp:, :] for v in self.values)
             self._idx -= min_lp
-            self.left_padding -= min_lp
+            self.left_padding = self.left_padding - min_lp
         # gmlx: the cascade stamp keeps the surviving rows.
         _cascade_filter(self, batch_indices)
 
@@ -3689,7 +3760,7 @@ class BatchQuantizedKVCache(_BaseCache):
     def trim(self, n):
         n = min(self._idx, n)
         self._idx -= n
-        self.offset -= n
+        self.offset = self.offset - n
         return n
 
     def empty(self):

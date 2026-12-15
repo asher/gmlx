@@ -102,6 +102,11 @@ def answering(addr: tuple) -> bool:
         return sock.connect_ex(addr) == 0
 
 
+# Ports a request for any port (port 0) tries before it fails as a fixed
+# port does.
+_ANY_PORT_TRIES = 8
+
+
 def _other_loopback(addr: tuple) -> tuple:
     return ("::1" if addr[0] == "127.0.0.1" else "127.0.0.1", addr[1])
 
@@ -118,7 +123,8 @@ def listen_socket(addr: Address, backlog: int = 128) -> socket.socket:
     address is checked too. A browser that opens localhost can try ::1 or
     127.0.0.1 first, so this socket would take the traffic of a program
     that listens on the other address, or on all addresses of the other
-    family."""
+    family. Port 0 asks for any port, so a port whose other loopback
+    address is taken is passed over for another one."""
     if isinstance(addr, str):
         try:
             os.unlink(addr)
@@ -126,6 +132,12 @@ def listen_socket(addr: Address, backlog: int = 128) -> socket.socket:
             pass
         return _bind(addr, backlog, reuse=False)
     loopback = addr[0] in ("127.0.0.1", "::1")
+    if loopback and addr[1] == 0:
+        for _ in range(_ANY_PORT_TRIES - 1):
+            sock = _bind(addr, backlog, reuse=False)
+            if not answering(_other_loopback((addr[0], sock.getsockname()[1]))):
+                return sock
+            sock.close()
     try:
         sock = _bind(addr, backlog, reuse=not loopback)
     except OSError as e:

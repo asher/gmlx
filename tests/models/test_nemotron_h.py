@@ -74,6 +74,9 @@ _KEEP_INIT = (".A_log", ".dt_bias", ".D", ".conv1d.")
 
 
 def _randomized(args: ModelArgs, seed: int = 0) -> Model:
+    # The kept conv1d weights come from mlx's init, so seed mlx too: on its
+    # time-seeded key each process drew its own model.
+    mx.random.seed(seed)
     model = Model(args)
     rng = np.random.default_rng(seed)
     params = [(k, mx.array(rng.normal(0, 0.3, v.shape).astype(np.float32)))
@@ -163,7 +166,12 @@ def test_top1_still_renormalizes():
 
 
 def test_forward_and_cached_decode_agree():
-    model = _randomized(_tiny_args(), seed=5)
+    # Seed 102 routes every token of the three forwards by at least 0.107
+    # between the k-th and the next selection score (GPU and CPU), and its
+    # step sits 2.2e-3 from the full forward on the GPU (a fifth of the
+    # bound), 5e-7 on the CPU. Of seeds 0 to 199 on the GPU, 5 miss the
+    # bound by rounding (up to 1.1e-2) and 19 route some token by under 1e-3.
+    model = _randomized(_tiny_args(), seed=102)
     tokens = mx.array([[1, 5, 9, 2, 7, 3]])
     full = model(tokens)
     cache = model.make_cache()
@@ -301,8 +309,8 @@ def _prefill_and_step(model, tokens, chunk):
 def test_prefill_layer_eval_is_bit_identical(monkeypatch):
     import gmlx.models.nemotron_h.model as nh
 
-    # The GPU decode kernel splits the state over 32 lanes, so a state
-    # narrower than 32 would leave its update unwritten.
+    # A state of 32 keeps the decode step on the GPU kernel, which splits
+    # the state over 32 lanes (a smaller one takes the scan).
     model = _randomized(_tiny_args(ssm_state_size=32), seed=6)
     tokens = mx.array(np.random.default_rng(6).integers(0, 40, (1, 201)))
     on = _prefill_and_step(model, tokens, 100)

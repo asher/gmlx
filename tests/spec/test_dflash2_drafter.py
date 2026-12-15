@@ -49,8 +49,8 @@ TOP_K = 4
 N_GEN = 16
 # With tied embeddings every random draw of the tiny target collapses its
 # greedy chain onto one token, which makes the identity claim vacuous; untied,
-# this draw yields 15 distinct tokens over N_GEN steps at a 1.9e-2 minimum
-# top-2 margin on the verify path.
+# this draw yields 15 distinct tokens over N_GEN steps at a 2.7e-2 minimum
+# top-2 margin on the verify path (mlx 0.32.5, CPU and GPU).
 SEED = 9
 GREEDY_TIE_TOL = 1e-3
 

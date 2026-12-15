@@ -51,6 +51,9 @@ GROUP = 128
 HEAD_DIMS = (128, 256, 512)
 KVARN_BITS = (2, 3, 4, 5, 6, 8)
 KVARN_DEFAULT_TAIL = 1024
+# kvarn_unsupported's reason under float32 activations. auto keeps a width
+# only kvarn has on it, as a decline to fp16 KV rather than a refusal.
+FLOAT32_REASON = "float32 activations (kvarn dequantizes to float16 or bfloat16)"
 
 _log = logging.getLogger(__name__)
 
@@ -118,8 +121,8 @@ def kvarn_unsupported(model) -> str | None:
     """Reason string when the kvarn scheme cannot serve this model, else
     None. Coverage is partial by design (sliding windows and recurrent
     layers stay fp16); the reason fires only when zero layers are
-    eligible. Model shape only -- the policy resolver owns the width,
-    tail and window checks."""
+    eligible. It reads the model shape and activation dtype only: the
+    policy resolver owns the width, tail and window checks."""
     from gmlx.envflags import env_bool
 
     if not env_bool("GMLX_KVARN", True):
@@ -129,16 +132,25 @@ def kvarn_unsupported(model) -> str | None:
     reason = kvarn_ops_missing()
     if reason:
         return reason
+    from gmlx.load.dtypes import activation_dtype
+
+    # kq dequantizes a sealed group to float16 or bfloat16 only, so the
+    # first sealed group under float32 activations raised.
+    if activation_dtype(getattr(model, "model_type", None)) == mx.float32:
+        return FLOAT32_REASON
     dims = kvarn_head_dims(model)
     if dims == {-1}:
         return "MLA latent KV cache (K and V share storage)"
     if not dims & set(HEAD_DIMS):
         shown = "/".join(str(d) for d in sorted(dims)) or "unknown"
         return f"head_dim {shown} (kvarn supports 128/256/512)"
-    from gmlx.cache.kv_policy import attention_sinks
+    from gmlx.cache.kv_policy import attention_sinks, attention_softcap
 
     if attention_sinks(model):
         return "attention sinks (the kvarn route has no sink term)"
+    if attention_softcap(model):
+        return ("attention logit softcap: the arch is not kvarn-capable (the "
+                "kvarn route has no softcap term)")
     return None
 
 
@@ -1841,16 +1853,18 @@ class BatchKVarNKVCache(_KVarNStorage):
 
     def make_mask(self, N, return_array=False, **kwargs):
         """The stack's shared mask, in the shadow geometry the fp16 layers
-        hold. A plain call registers this cache's physical geometry after
-        the pending update for the mask memo; the kvarn route itself reads
-        the geometry off the cache."""
+        hold. A plain decode call (N == 1) registers this cache's physical
+        geometry after the pending update for the mask memo, which only
+        decode routes read; a wider mask is not recorded, so no thread
+        holds a prefill mask in the memo once its step ends. The kvarn
+        route itself reads the geometry off the cache."""
         del return_array
         from gmlx.cache.kv_cache import create_causal_mask
 
         mask = create_causal_mask(
             N, offset=self._idx, left_padding=self.left_padding, **kwargs
         )
-        if not any(v is not None for v in kwargs.values()):
+        if N == 1 and not any(v is not None for v in kwargs.values()):
             from gmlx.cache.attention import _register_starts
 
             _register_starts(

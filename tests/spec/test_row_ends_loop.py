@@ -57,7 +57,7 @@ def _prompts():
     return [rng.integers(1, 120, n).tolist() for n in _LENS]
 
 
-def _run(model, rows, head, max_tokens=_MAX):
+def _run(model, rows, head, max_tokens=_MAX, state=None):
     from gmlx._vendor.mlx_vlm.utils import StoppingCriteria
 
     model.language_model._spec_prefix_cache = None
@@ -70,6 +70,8 @@ def _run(model, rows, head, max_tokens=_MAX):
                             greedy_sampling=True)
     uids = gen.insert([r[0] for r in rows], [max_tokens] * len(rows),
                       prompt_kwargs=[r[1] for r in rows])
+    if state is not None:
+        state["gen"], state["uids"] = gen, uids
     out = {u: [] for u in uids}
     while gen.has_work:
         _p, resp = gen.next()
@@ -81,11 +83,16 @@ def _run(model, rows, head, max_tokens=_MAX):
 
 
 def _steer(head, refs, monkeypatch):
-    """Replace the head's drafts in the first rounds so row j accepts
-    _SCHEDULE[round][j]: the row's own next tokens, then one it cannot
-    accept. The head still drafts, so its own cache moves as it would."""
+    """Replace the head's drafts in the first rounds at full width so row
+    j accepts _SCHEDULE[round][j]: the row's own next tokens, then one it
+    cannot accept. The head still drafts, so its own cache moves as it
+    would. The rows join the batch one at a time, so the first round at
+    full width finds each at its own place in its chain: the count of
+    tokens the batch has emitted for it (``_run`` hands the steer its
+    generator). After a steered round each row stands where the schedule
+    put it."""
     real = head.draft_block
-    state = {"round": 0, "pos": [1] * len(refs)}
+    state = {"round": 0, "pos": [None] * len(refs)}
 
     def draft_block(last_bonus, hidden, cache, block_size, *a, **kw):
         drafts = real(last_bonus, hidden, cache, block_size, *a, **kw)
@@ -95,10 +102,15 @@ def _steer(head, refs, monkeypatch):
         state["round"] += 1
         n = drafts.shape[1]
         bonus = np.array(last_bonus).reshape(-1).tolist()
+        batch = state["gen"]._generation_batch
+        order = [state["uids"].index(u) for u in batch._all_uids]
+        assert len(order) == len(refs)
         rows = []
-        for j, ref in enumerate(refs):
-            pos = state["pos"][j]
-            assert bonus[j] == ref[pos - 1], (r, j)
+        for i, j in enumerate(order):
+            ref = refs[j]
+            pos = batch._num_tokens[i]
+            assert state["pos"][j] in (None, pos), (r, j)
+            assert bonus[i] == ref[pos - 1], (r, j)
             a = min(_SCHEDULE[r][j], n)
             row = ref[pos:pos + a]
             if a < n:
@@ -141,7 +153,7 @@ def test_uneven_rounds_keep_each_rows_tokens(serve, monkeypatch):  # noqa: F811
 
     state = _steer(head, alone, monkeypatch)
     seen = _count_route(monkeypatch)
-    batch = _run(model, rows, head)
+    batch = _run(model, rows, head, state=state)
 
     assert state["round"] == len(_SCHEDULE)
     assert batch == alone

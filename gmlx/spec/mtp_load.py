@@ -2658,27 +2658,60 @@ def _resolve_companion_drafter(model_type: str | None, gguf_path: str, *, log,
     from the in-GGUF head, or ``--draft-gguf``). Shared by the text and VLM
     loaders."""
     import gmlx.load.arch_table as arch_table
-    from gmlx.load.discovery import find_headless_drafter, find_mtp_companion
+    from gmlx.load.discovery import companion_drafter
 
+    if native_head and model_type in arch_table.IN_FILE_HEAD_MODEL_TYPES:
+        return None
+    path = companion_drafter(model_type, gguf_path)
     if model_type not in arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
-        arches = arch_table.drafter_arches(model_type) if model_type else ()
-        path = find_headless_drafter(gguf_path, arches) if arches else None
         if path is not None:
             loadlog.fact("mtp_companion", os.path.basename(path))
             log(f"[mtp] companion drafter autodetected: {path}")
         return path
-    if native_head and model_type in arch_table.IN_FILE_HEAD_MODEL_TYPES:
-        return None
-    path = find_mtp_companion(gguf_path, arch_table.drafter_arches(model_type))
     if path is None:
         raise ValueError(
             f"{model_type} MTP needs its companion drafter GGUF "
             f"({_COMPANION_REQUIRED_HINTS[model_type]}); none found beside "
-            f"{gguf_path} or in an MTP folder - pass --draft-gguf <path>."
+            f"{gguf_path} or in an MTP folder. Pass --draft-gguf <path> "
+            "(config: draft_gguf), or --no-mtp (config: speculative: false) "
+            "to load it without speculative decoding."
         )
     loadlog.fact("mtp_companion", os.path.basename(path))
     log(f"[mtp] companion drafter autodetected: {path}")
     return path
+
+
+def _load_family(gguf_path: str, arch: str | None) -> str | None:
+    """The model type a load of ``gguf_path`` builds, judged before it
+    reads the tensors: from ``arch`` when the caller sets one (``--arch``
+    overrides the header), else from the header's arch."""
+    if arch:
+        from gmlx.load.config_synth import GGUF_ARCH_TO_MODEL_TYPE
+
+        return GGUF_ARCH_TO_MODEL_TYPE.get(arch)
+    from gmlx.load.discovery import header_model_type
+
+    return header_model_type(gguf_path)
+
+
+def _named_drafter_note(model_type: str | None, head_layers: int,
+                        draft_gguf_path: str,
+                        target: str | None = None) -> str | None:
+    """The line a load that drafts with ``draft_gguf_path`` prints when its
+    target declares a head it could draft with instead (``--native-mtp``),
+    or None. A companion-only family never drafts with the head its header
+    declares, so it gets none, unless the ``target`` file carries a head
+    its load drafts with (``discovery.companion_only``)."""
+    if head_layers < 1:
+        return None
+    if model_type in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+        from gmlx.load.discovery import companion_only
+
+        if target is None or companion_only(model_type, target):
+            return None
+    return (f"[mtp] native MTP head present; using external drafter "
+            f"{os.path.basename(draft_gguf_path)} (pass --native-mtp to use "
+            f"the head)")
 
 
 @expert_store.drafter_load()
@@ -2765,6 +2798,17 @@ def load_mtp_model(
     loadlog.fact("arch", arch)
     loadlog.fact_file_size(pf.shards)
     _log(f"[arch] {arch}")
+
+    # A companion-only family drafts only with its companion: resolve it
+    # before the tensors are read, so a missing one refuses first. The arch
+    # (the header's, or --arch) names the family the synthesized config does.
+    if draft_gguf_path is None:
+        from gmlx.load.discovery import companion_only
+
+        family = _load_family(gguf_path, arch)
+        if companion_only(family, gguf_path):
+            draft_gguf_path = _resolve_companion_drafter(
+                family, gguf_path, log=_log)
 
     maybe_populate_for_load(pf.shards, log=_log)
 
@@ -2873,10 +2917,11 @@ def load_mtp_model(
     loadlog.stage("loading drafter")
     loadlog.fact("drafter", "assistant" if assistant else "native-head")
     if draft_gguf_path is not None:
-        if int(config_dict.get("mtp_num_hidden_layers", 0)) >= 1:
-            _log(f"[mtp] native MTP head present; using external drafter "
-                 f"{os.path.basename(draft_gguf_path)} (pass --native-mtp to "
-                 f"use the head)")
+        note = _named_drafter_note(
+            _mt, int(config_dict.get("mtp_num_hidden_layers", 0)),
+            draft_gguf_path, gguf_path)
+        if note:
+            _log(note)
         drafter = _load_assistant_drafter(
             draft_gguf_path, model, config_dict, zero_copy=zero_copy, log=_log,
             target_gguf_path=gguf_path,
@@ -3018,6 +3063,17 @@ def load_vlm_mtp_model(
 
     from gmlx.load.vlm import load_vlm_model
 
+    # 0. A companion-only family drafts only with its companion: resolve it
+    #    before any build, so a missing one refuses first. The arch (--arch,
+    #    else the header's) names the family its text config does.
+    if not draft_gguf_path:
+        from gmlx.load.discovery import companion_only
+
+        family = _load_family(gguf_path, arch)
+        if companion_only(family, gguf_path):
+            draft_gguf_path = _resolve_companion_drafter(
+                family, gguf_path, log=_log)
+
     # 1. target VLM - .language_model is the hook-bearing text class.
     # return_tokenizer=True returns the raw tokenizer as a 4th element.
     with _touch_left_to_install(gguf_path, wire):
@@ -3073,10 +3129,11 @@ def load_vlm_mtp_model(
                          and carries_nextn_block(gguf_path)))
     loadlog.fact("drafter", "assistant" if draft_gguf_path else "native-head")
     if draft_gguf_path:
-        if int(text_config.get("mtp_num_hidden_layers", 0)) >= 1:
-            _log(f"[mtp] native MTP head present; using external drafter "
-                 f"{os.path.basename(draft_gguf_path)} (pass --native-mtp to "
-                 f"use the head)")
+        note = _named_drafter_note(
+            text_model_type, int(text_config.get("mtp_num_hidden_layers", 0)),
+            draft_gguf_path, gguf_path)
+        if note:
+            _log(note)
         tc = dict(text_config)
         tc.setdefault("model_type", text_model_type)
         drafter = _load_assistant_drafter(

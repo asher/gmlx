@@ -46,6 +46,7 @@ from gmlx.cache.kv_append import depends_keys, root_values
 from gmlx.cache.kv_cache import (
     MTP_UNDO_WIDTH,
     ArraysCache,
+    BatchKVCache,
     BatchRotatingKVCache,
     CacheList,
     RotatingKVCache,
@@ -1769,6 +1770,16 @@ class HyV4FlashKVCache(HyV4KVCache):
 
     _kv_routed = True
     _kv_grid = True
+    # A decode batch reads a BatchKVCache row by row, where Hy4's rows
+    # join whole (BatchHyV4KVCache). A lift keeps the padded class, and a
+    # full layer's list merges member by member.
+    merge_entries = None
+
+    @classmethod
+    def merge(cls, caches, prefix_lens=None):
+        if prefix_lens is not None:
+            return None
+        return BatchKVCache.merge(caches)
 
 
 def split_cache(cache):

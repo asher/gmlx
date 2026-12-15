@@ -36,22 +36,38 @@ once the KV is deep enough. head_dim 64 (e.g. gpt-oss full-attn layers) engages
 at GMLX_GQA_SDPA_MINKV (default 4096): stock MLX's fused vector path
 plateaus near 37% of read-once bandwidth at long KV; the kq kernel's coarse
 contiguous splits + GQA-shared K/V tile staging reach ~55-60% (1.3-1.6x per
-call from 16k up). head_dim 128 with a group of 8 at batch 1 (Flint) engages
-from GMLX_GQA_SDPA_MINKV128 keys (default 1024). head_dim 512 (gemma-4
-global layers) engages from GMLX_GQA_SDPA_MINKV512 keys. On NAX GPUs with
-mlx-kquant 0.4.15 or later the op runs its hd512 pass on the matrix units,
-and every layout with a group of 2 to 8 takes it once KV heads x batch x
-keys reaches 3072 (768 keys at 4 KV heads, 3072 at 1). Elsewhere layouts with 4 or more KV heads,
-or a group of 4 or less, take it from 32768 keys, where it overtakes the
-kq.sdpa_vector route below (1.02x-1.28x per call on gemma-4-31b from 32k to
-131k, token-exact +1.7% whole-step at 49k).
+call from 16k up). One head_dim 128 row, float16 or bfloat16, with no mask
+or under its batch cache's decode mask, engages from GMLX_GQA_SDPA_MINKV128
+keys (default 1024) at a group of 8 or 10 (Flint, Ripple), from
+GMLX_GQA_SDPA_MINKV128_MID keys (default 2048) at a group of 5 to 7, and from
+GMLX_GQA_SDPA_MINKV128_MASK keys (default 4096) at a group of 2 to 4 (the
+Llama 3 class 32/8 is 4). A batch under its cache's decode mask, at a group
+of 2 to 8 or 10, takes it with the row starts the cache recorded for the
+mask, from GMLX_GQA_SDPA_MINKV128_MASK keys. A batch with no mask stays
+stock. head_dim 512 (gemma-4 global layers) engages from
+GMLX_GQA_SDPA_MINKV512 keys. On NAX GPUs with mlx-kquant 0.4.15 or later the
+op runs its hd512 pass on the matrix units, and every layout with a group of
+2 to 8 takes it once KV heads x batch x keys reaches 3072 (768 keys at 4 KV
+heads, 3072 at 1). Elsewhere layouts with 4 or more KV heads, or a group of
+4 or less, take it from 32768 keys, where it overtakes the kq.sdpa_vector
+route below (1.02x-1.28x per call on gemma-4-31b from 32k to 131k,
+token-exact +1.7% whole-step at 49k).
 Attention sinks ride through the kernel's merge pass. Disable with
 GMLX_GQA_SDPA=0.
+
+No kq route runs on the CPU device (gmlx run --stream-cpu, or a stream=
+on the CPU): the kq ops have no CPU kernel and refuse a CPU stream only at
+eval, where the wrapper's fallback cannot catch it.
 
 Also tiles a pathological single-shot full-width prefill (qL > GMLX_HD512_TILE)
 so its score materialization stays bounded; the runtime's normal chunked prefill
 (<= 2048 per step) passes straight through. Disable the head_dim-512 kernel route
 entirely with GMLX_HD512=0.
+
+On mlx 0.32.5 the install also pins MLX_SDPA_PAD_HEAD_DIM when the user has
+not set it, and the calls that reach stock SDPA pad head dims 72 and 80 to 96
+where mlx 0.32.3 did, call by call (_pads_as_0323). mlx 0.32.5 reads the key
+once, with the default of the first such call of the process.
 """
 from __future__ import annotations
 
@@ -83,10 +99,14 @@ try:
     import mlx_kquant
     _HAS_COMPILED = hasattr(mlx_kquant, "sdpa_vector")
     _HAS_GQA_DECODE = hasattr(mlx_kquant, "sdpa_decode_gqa")
+    # The op takes per-row key starts, a left-padded batch's mask.
+    _GQA_STARTS = _HAS_GQA_DECODE and "starts" in (
+        mlx_kquant.sdpa_decode_gqa.__doc__ or "")
 except Exception:  # pragma: no cover - mlx_kquant always present in practice
     mlx_kquant = None
     _HAS_COMPILED = False
     _HAS_GQA_DECODE = False
+    _GQA_STARTS = False
 
 # Decode + verify: route to the compiled kernel up to this query width; above it
 # the stock materialized fallback is as fast or faster (the two-pass partials
@@ -122,16 +142,34 @@ _HD256_VERIFY = env_bool("GMLX_HD256_VERIFY", True)
 # serializes the two-pass dispatch (latency). Opt back in with
 # GMLX_GQA_SDPA_HD256=1 (e.g. to re-measure under batch/verify). hd128
 # routes one row with a group of 8 (Flint, 32 query and 4 KV heads) or 10
-# (Ripple, 80/8) from GMLX_GQA_SDPA_MINKV128 keys: chained per call,
-# 1.07-1.13x over stock from 1k keys at 8, 1.01-1.12x to 16k and 1.09-1.14x
-# at 64-128k at 10. A group of 4 (llama3-class, 32/8) stays on stock, which
-# matches or beats the kernel from 2k to 110k.
+# (Ripple, 80/8) from GMLX_GQA_SDPA_MINKV128 keys: chained per call against
+# stock with no mask, 1.07-1.13x from 1k keys at 8, 1.01-1.12x to 16k and
+# 1.09-1.14x at 64-128k at 10. One row with no mask takes it from
+# GMLX_GQA_SDPA_MINKV128_MID keys at a group of 5 to 7 (40/8, 48/8, 56/8)
+# and from GMLX_GQA_SDPA_MINKV128_MASK keys at 2 to 4 (32/16, 24/8, 32/8):
+# from those floors the kernel matches or beats stock, and below them stock
+# can win. A timing of this route chains each query on the previous call's
+# output, as a decode step does: calls with no data dependency overlap on the
+# GPU and hide what a decode step waits for.
+# Served decode passes the batch cache's bool mask, one row included, and mlx
+# 0.32.5's two-pass vector kernel reads the mask inside its key loop (mlx
+# #4596), so stock with the mask runs slower than stock without one, and the
+# kernel with the mask's row starts beats it, over one row or several, with
+# left padding or none. So a decode mask whose row starts its batch cache
+# recorded takes the kernel at a group of 2 to 8 or 10 and any batch, from
+# GMLX_GQA_SDPA_MINKV128_MASK keys, or at one row from the floor of its group
+# with no mask, where the kernel already matched or beat stock with no mask.
+# Any other array mask stays stock.
 _GQA_DECODE = env_bool("GMLX_GQA_SDPA", True)
 _GQA_MIN_KV = env_int("GMLX_GQA_SDPA_MINKV", 4096)
 _GQA_MIN_KV_128 = env_int("GMLX_GQA_SDPA_MINKV128", 1024)
+_GQA_MIN_KV_128_MID = env_int("GMLX_GQA_SDPA_MINKV128_MID", 2048)
+_GQA_MIN_KV_128_MASK = env_int("GMLX_GQA_SDPA_MINKV128_MASK", 4096)
 _GQA_HD256 = env_bool("GMLX_GQA_SDPA_HD256", False)
 _GQA_MIN_KV_256 = env_int("GMLX_GQA_SDPA_MINKV256", 49152)
 _GQA_GROUPS_128 = (8, 10)
+_GQA_MID_GROUPS_128 = (5, 6, 7)
+_GQA_MASK_GROUPS_128 = (2, 3, 4, 5, 6, 7, 8, 10)
 # hd512 GQA decode (gemma-4 global layers). On NAX GPUs, mlx-kquant 0.4.15
 # and later runs the op's one-query hd512 pass on the matrix units
 # (KQ_GQA_NAX=0 turns that off), and decode takes it at every KV-head count
@@ -246,6 +284,103 @@ _FA_MAX_ROWS = _probe_fa_max_rows()
 _orig_sdpa = None
 _installed = False
 _FLAG = "_gmlx_hd512"
+
+# mlx pads head dims 72 and 80 to 96 for its NAX kernel when
+# MLX_SDPA_PAD_HEAD_DIM reads 1. The key's default is per call: on for 512
+# or more query and key rows with no mask, no causal mask and no sinks. mlx
+# 0.32.3 read it from the environment at each call. mlx 0.32.5 reads it
+# through mx.config, which keeps the first value it returns for a key
+# nobody set, so the first such call of the process decides for every
+# later one. When neither the environment nor mx.config holds the key, the
+# install pins it to a value mlx never pads on, and _stock pads where 0.32.3
+# did. A user's own value, set before or after, goes to mlx untouched.
+_PAD_KEY = "MLX_SDPA_PAD_HEAD_DIM"
+_PAD_PIN = 2  # mlx pads only on 1, and a user's 0 or 1 reads apart from it
+_PAD_HEAD_DIMS = (72, 80)
+_PAD_TO = 96
+_PAD_ROWS = 512
+_pad_pinned = False
+_NAX: list = []
+
+
+def _pad_latches() -> bool:
+    """Whether this mlx keeps the first default it returns for the key."""
+    from gmlx.cache.kvarn_sdpa import _version_tuple
+
+    return (0, 32, 5) <= _version_tuple(mx.__version__) < (0, 33)
+
+
+def _pin_pad_key() -> bool:
+    """Pin the key when the environment and mx.config hold none, before
+    mlx reads it. Returns whether the pin holds. A key mx.config already
+    holds stays: the user set it, or an earlier call already fixed it. A
+    held value of the pin's own is the pin, from before a reload of this
+    module reset the flag."""
+    global _pad_pinned
+    if _pad_pinned or not _pad_latches() or _PAD_KEY in os.environ:
+        return _pad_pinned
+    unset = -(2**31)
+    held = mx.config.get(_PAD_KEY, unset)
+    if held == _PAD_PIN:
+        _pad_pinned = True
+        return True
+    if held != unset:
+        return False
+    mx.config.update(_PAD_KEY, _PAD_PIN)
+    _pad_pinned = True
+    return True
+
+
+def _nax() -> bool:
+    if not _NAX:
+        try:
+            _NAX.append(bool(mx.metal.is_nax_available()))
+        except Exception:
+            _NAX.append(False)
+    return _NAX[0]
+
+
+def _on_gpu(kw) -> bool:
+    s = kw.get("stream")
+    if s is None:
+        return mx.default_device() == mx.gpu
+    return getattr(s, "device", s) == mx.gpu
+
+
+def _pads_as_0323(q, k, v, mask, kw) -> bool:
+    """Whether mlx 0.32.3 padded this stock call to 96 by default: head dim
+    72 or 80 on q and v, float16 or bfloat16, 512 or more query and key
+    rows, no mask and no sinks, on a GPU stream of a NAX GPU. Only while the
+    install's pin holds the key. mlx attends in the type q, k and v promote
+    to, which is half only when the three share it."""
+    d = q.shape[-1]
+    if not _pad_pinned or d not in _PAD_HEAD_DIMS or v.shape[-1] != d:
+        return False
+    if mask is not None or kw.get("sinks") is not None or q.ndim != 4:
+        return False
+    if q.dtype not in (mx.float16, mx.bfloat16):
+        return False
+    if k.dtype != q.dtype or v.dtype != q.dtype:
+        return False
+    if q.shape[2] < _PAD_ROWS or k.shape[2] < _PAD_ROWS:
+        return False
+    if not (_on_gpu(kw) and _nax()):
+        return False
+    return mx.config.get(_PAD_KEY, _PAD_PIN) == _PAD_PIN
+
+
+def _stock(q, k, v, *, scale, mask=None, **kw):
+    """Stock SDPA, with the head dim padded to 96 and sliced back where
+    _pads_as_0323 says. The zero lanes add nothing to the scores or the
+    output, and the caller's scale stays."""
+    if not _pads_as_0323(q, k, v, mask, kw):
+        return _orig_sdpa(q, k, v, scale=scale, mask=mask, **kw)
+    d = q.shape[-1]
+    width = [(0, 0)] * 3 + [(0, _PAD_TO - d)]
+    s = kw.get("stream")
+    out = _orig_sdpa(mx.pad(q, width, stream=s), mx.pad(k, width, stream=s),
+                     mx.pad(v, width, stream=s), scale=scale, **kw)
+    return out[..., :d]
 
 
 def _causal_str(mask):
@@ -387,7 +522,7 @@ def _chunked_prefill(q, k, v, scale, mask, tile, sinks=None):
     qL = q.shape[2]
     causal = isinstance(mask, str) and mask == "causal"
     if qL <= tile:
-        return _orig_sdpa(q, k, v, scale=scale, mask=mask, **skw)
+        return _stock(q, k, v, scale=scale, mask=mask, **skw)
     # With a cached prefix (kL > qL, chunk 2+ of a chunked prefill) the causal
     # horizon of query row t is offset + t, not t: slicing keys to t1 would
     # select only the head of the cached prefix and drop the chunk's own keys.
@@ -397,47 +532,80 @@ def _chunked_prefill(q, k, v, scale, mask, tile, sinks=None):
         t1 = min(t0 + tile, qL)
         qt = q[:, :, t0:t1, :]
         if causal:
-            ot = _orig_sdpa(qt, k[:, :, :offset + t1, :],
-                            v[:, :, :offset + t1, :],
-                            scale=scale, mask="causal", **skw)
+            ot = _stock(qt, k[:, :, :offset + t1, :],
+                        v[:, :, :offset + t1, :],
+                        scale=scale, mask="causal", **skw)
         else:
             sliced = mask[..., t0:t1, :] if isinstance(mask, mx.array) else None
-            ot = _orig_sdpa(qt, k, v, scale=scale, mask=sliced, **skw)
+            ot = _stock(qt, k, v, scale=scale, mask=sliced, **skw)
         mx.eval(ot)
         outs.append(ot)
     return mx.concatenate(outs, axis=2)
 
 
+def _mask_starts(q, k, mask):
+    """The row starts a batch cache recorded for ``mask``, its decode mask
+    over this call's keys (bool [B, 1, 1, kL]), else None. Row b of such a
+    mask holds keys from its start on; the starts are the cache's left
+    padding, so nothing reads the mask."""
+    if not (mask.dtype == mx.bool_ and mask.ndim == 4
+            and tuple(mask.shape) == (q.shape[0], 1, 1, k.shape[2])):
+        return None
+    from gmlx.cache.attention import _registered_starts
+
+    return _registered_starts(mask)
+
+
+def _gqa_row_min_kv_128(group):
+    # The fewest keys at which one head_dim 128 row takes the kernel, with
+    # no mask or under its batch cache's decode mask.
+    if group in _GQA_GROUPS_128:
+        return _GQA_MIN_KV_128
+    if group in _GQA_MID_GROUPS_128:
+        return _GQA_MIN_KV_128_MID
+    return _GQA_MIN_KV_128_MASK
+
+
 def _gqa_decode_eligible(q, k, v, mask):
-    # hd64 (and opt-in hd256) GQA decode (qL == 1) at deep KV; sinks are
-    # handled by the kernel. Batched serve decode with per-sequence KV padding
-    # passes an array mask and falls through to stock.
+    # GQA decode (qL == 1) at deep KV; sinks are handled by the kernel. An
+    # array mask takes it only at head_dim 128, as the row starts its batch
+    # cache recorded (_mask_starts); any other array mask stays stock.
     if q.ndim != 4 or q.shape[2] != 1:
         return False
     hd = q.shape[-1]
-    if hd == 64:
+    kv_heads = k.shape[1]
+    if kv_heads == 0 or q.shape[1] % kv_heads != 0:
+        return False
+    group = q.shape[1] // kv_heads
+    masked = not _causal_str(mask)
+    half = (q.dtype in (mx.float16, mx.bfloat16)
+            and k.dtype == q.dtype and v.dtype == q.dtype)
+    if masked:
+        if not (_GQA_STARTS and hd == 128 and group in _GQA_MASK_GROUPS_128
+                and isinstance(mask, mx.array) and half):
+            return False
+        min_kv = (_gqa_row_min_kv_128(group) if q.shape[0] == 1
+                  else _GQA_MIN_KV_128_MASK)
+    elif hd == 64:
         min_kv = _GQA_MIN_KV
-    elif (hd == 128 and q.shape[0] == 1 and k.shape[1]
-          and q.shape[1] // k.shape[1] in _GQA_GROUPS_128):
-        min_kv = _GQA_MIN_KV_128
+    elif hd == 128:
+        if not (q.shape[0] == 1 and group in _GQA_MASK_GROUPS_128 and half):
+            return False
+        min_kv = _gqa_row_min_kv_128(group)
     elif hd == 256 and _GQA_HD256:
         min_kv = _GQA_MIN_KV_256
-    elif hd == 512 and (_GQA_NAX512 or (k.shape[1] >= 2 and (
-            k.shape[1] >= 4 or q.shape[1] // k.shape[1] <= 4))):
-        min_kv = _gqa_min_kv_512(k.shape[1] * q.shape[0])
+    elif hd == 512 and (_GQA_NAX512 or (kv_heads >= 2 and (
+            kv_heads >= 4 or group <= 4))):
+        min_kv = _gqa_min_kv_512(kv_heads * q.shape[0])
     else:
         return False
     if v.shape[-1] != hd or k.shape[-1] != hd:
         return False
     if k.shape[2] < min_kv:
         return False
-    kv_heads = k.shape[1]
-    if kv_heads == 0 or q.shape[1] % kv_heads != 0:
-        return False
-    group = q.shape[1] // kv_heads
     if not 2 <= group <= (10 if hd == 128 else 8):
         return False
-    if not _causal_str(mask):
+    if masked and _mask_starts(q, k, mask) is None:
         return False
     return group <= 8 or _gqa_wide_ok(q.dtype, hd, group)
 
@@ -681,15 +849,23 @@ def _sdpa_debug(route, q, k, mask):
 
 
 def _wrapped_sdpa(q, k, v, *, scale=1.0, mask=None, **kw):
-    if (_HAS_GQA_DECODE and _GQA_DECODE
+    # The kq routes attend over every key, so a sliding window stays stock.
+    if kw.get("window_size", -1) != -1:
+        _route("stock", q, k, mask)
+        return _orig_sdpa(q, k, v, scale=scale, mask=mask, **kw)
+    # The kq ops have no CPU kernel and refuse a CPU stream only at eval,
+    # past the try blocks below, so a call on the CPU takes no kq route.
+    on_gpu = _on_gpu(kw)
+    if (on_gpu and _HAS_GQA_DECODE and _GQA_DECODE
             and _gqa_decode_eligible(q, k, v, mask)):
         try:
             _route("gqa_decode", q, k, mask)
+            starts = None if _causal_str(mask) else _mask_starts(q, k, mask)
             return mlx_kquant.sdpa_decode_gqa(
-                q, k, v, float(scale), sinks=kw.get("sinks"))
+                q, k, v, float(scale), sinks=kw.get("sinks"), starts=starts)
         except Exception as exc:  # any unsupported shape -> stock fallback
             _warn_fallback_once("gqa_decode", exc)
-    if (_FA_DECODE and _HAS_FA_VERIFY and kw.get("sinks") is None
+    if (on_gpu and _FA_DECODE and _HAS_FA_VERIFY and kw.get("sinks") is None
             and _fa_decode_eligible(q, k, v, mask)):
         try:
             B, hq, _, hd = q.shape
@@ -701,7 +877,7 @@ def _wrapped_sdpa(q, k, v, *, scale=1.0, mask=None, **kw):
             return out.reshape(B, hq, 1, hd)
         except Exception as exc:  # older kernel gate (q_len >= 2) -> stock
             _warn_fallback_once("fa_decode", exc)
-    if (_VERIFY_FA and _HAS_FA_VERIFY and kw.get("sinks") is None
+    if (on_gpu and _VERIFY_FA and _HAS_FA_VERIFY and kw.get("sinks") is None
             and _fa_verify_eligible(q, k, v, mask)):
         try:
             B, hq, qL, hd = q.shape
@@ -731,7 +907,7 @@ def _wrapped_sdpa(q, k, v, *, scale=1.0, mask=None, **kw):
             return _verify_gemm(q, k, v, float(scale), mask == "causal")
         except Exception as exc:  # any unsupported shape -> stock fallback
             _warn_fallback_once("verify_gemm", exc)
-    if (_HAS_COMPILED and _eligible(q, k, v, mask)
+    if (on_gpu and _HAS_COMPILED and _eligible(q, k, v, mask)
             and kw.get("sinks") is None):
         try:
             _route("sdpa_vector", q, k, mask)
@@ -747,14 +923,19 @@ def _wrapped_sdpa(q, k, v, *, scale=1.0, mask=None, **kw):
         except Exception as exc:  # any unsupported shape -> stock fallback
             _warn_fallback_once("chunked_prefill", exc)
     _route("stock", q, k, mask)
-    _stock_depth_warning(q, k, mask, kw.get("sinks"))
-    return _orig_sdpa(q, k, v, scale=scale, mask=mask, **kw)
+    if on_gpu:
+        _stock_depth_warning(q, k, mask, kw.get("sinks"))
+    return _stock(q, k, v, scale=scale, mask=mask, **kw)
 
 
 def install_hd512_sdpa() -> bool:
-    """Route head_dim-512 SDPA through the compiled kernel + chunked prefill.
-    Idempotent; no-op when GMLX_HD512=0. Returns True if the patch is active."""
+    """Route head_dim-512 SDPA through the compiled kernel + chunked prefill,
+    and pin MLX_SDPA_PAD_HEAD_DIM (_pin_pad_key). Idempotent. GMLX_HD512=0
+    leaves SDPA stock but still pins the key, so head dim 72 and 80 calls run
+    unpadded whatever came first in the process (one kernel each, not the
+    padding mlx 0.32.3 chose per call). Returns True if the patch is active."""
     global _orig_sdpa, _installed
+    _pin_pad_key()
     if not env_bool("GMLX_HD512", True):
         return False
     if _installed:

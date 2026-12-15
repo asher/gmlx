@@ -147,7 +147,7 @@ def test_the_close_with_the_head_is_no_worse_than_the_ops(rows, d):
     resid = (mx.random.normal((1, rows, HC, d)) * 0.5).astype(mx.bfloat16)
     y = (mx.random.normal((1, rows, d)) * 0.5).astype(mx.bfloat16)
     post = mx.random.uniform(0.1, 2.0, (1, rows, HC))
-    if not ihc_kernels.eligible(resid, HC, head.fn):
+    if not ihc_kernels.eligible(resid, HC, (head.fn,)):
         pytest.skip("fused iHC route unavailable on this device")
     got = hc.expand_head(y, resid, post, head, norm)
     h = hc.expand(y, resid, post)

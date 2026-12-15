@@ -1,8 +1,7 @@
 """Tests that compare float32 output with a float32 reference.
 
 MLX multiplies float32 matrices at TF32 precision on M5-class GPUs unless
-``MLX_ENABLE_TF32=0`` is set before the first product of the process, and
-it reads the switch once. A test marked ``@f32_exact`` runs in place where
+``MLX_ENABLE_TF32`` is 0. A test marked ``@f32_exact`` runs in place where
 the process multiplies float32 exactly. Elsewhere it reruns itself in a
 child process with TF32 off, on the same device.
 """
