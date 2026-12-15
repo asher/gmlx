@@ -128,10 +128,7 @@ def test_a_hit_submits_the_next_draft_before_its_round_goes_out(monkeypatch, sam
 
 
 @pytest.mark.parametrize("sampled", MODES)
-@pytest.mark.parametrize("stop_after", [
-    1, 2, 3, 4, 5,
-    *(pytest.param(s, marks=pytest.mark.nightly) for s in range(6, 13)),
-])
+@pytest.mark.parametrize("stop_after", range(1, 13))
 def test_a_stop_inside_a_round_leaves_the_plain_order_state(
         monkeypatch, sampled, stop_after):
     kw = _kw(monkeypatch, sampled)
@@ -326,10 +323,7 @@ def test_counted_rounds_across_the_end_of_the_ring_buffer(monkeypatch, causal):
 
 
 @pytest.mark.parametrize("sampled", MODES)
-@pytest.mark.parametrize("stop_after", [
-    1, 3, 8, 13, 31, 40,
-    *(pytest.param(s, marks=pytest.mark.nightly) for s in (2, 5, 21, 30, 32, 33)),
-])
+@pytest.mark.parametrize("stop_after", [1, 2, 3, 5, 8, 13, 21, 30, 31, 32, 33, 40])
 def test_a_stop_inside_a_counted_round_leaves_the_plain_order_state(
         monkeypatch, sampled, stop_after):
     plain = _run_counted(monkeypatch, False, stop_after=stop_after, n=96,
@@ -627,10 +621,7 @@ def test_a_verify_ahead_of_a_cut_that_keeps_every_row_is_the_plain_round(
 
 
 @pytest.mark.parametrize("counted", [False, True])
-@pytest.mark.parametrize("stop_after", [
-    None, 1, 4, 17, 30,
-    pytest.param(9, marks=pytest.mark.nightly),
-])
+@pytest.mark.parametrize("stop_after", [None, 1, 4, 9, 17, 30])
 def test_greedy_rounds_ahead_of_the_cut_emit_the_plain_chain(
         monkeypatch, counted, stop_after):
     plain = _cached_baseline(
@@ -666,11 +657,7 @@ def _run_prebuilt(monkeypatch, on, level, counted, **kw):
 @pytest.mark.parametrize("sampled", MODES)
 @pytest.mark.parametrize("level", [1, 2])
 @pytest.mark.parametrize("counted", [False, True])
-@pytest.mark.parametrize("stop_after", [
-    None, 3, 17, 41,
-    pytest.param(9, marks=pytest.mark.nightly),
-    pytest.param(30, marks=pytest.mark.nightly),
-])
+@pytest.mark.parametrize("stop_after", [None, 3, 9, 17, 30, 41])
 def test_a_verify_built_ahead_leaves_the_rounds_and_state_as_they_were(
         monkeypatch, sampled, level, counted, stop_after):
     """Same rounds with and without the build ahead: tokens, target cache,
@@ -808,10 +795,7 @@ def test_only_the_rounds_own_verify_is_built_as_submitted_at_once(
 
 @pytest.mark.parametrize("counted", [False, True])
 @pytest.mark.parametrize("prebuilt", [0, 3])
-@pytest.mark.parametrize("stop_after", [
-    None, 4, 30,
-    pytest.param(17, marks=pytest.mark.nightly),
-])
+@pytest.mark.parametrize("stop_after", [None, 4, 17, 30])
 def test_greedy_rounds_at_a_predicted_width_emit_the_plain_chain(
         monkeypatch, counted, prebuilt, stop_after):
     import test_early_draft
