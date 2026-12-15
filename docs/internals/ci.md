@@ -169,8 +169,9 @@ Docs are `docs/`, `overrides/`, `mkdocs.yml` and Markdown files outside
 `gmlx/` and `tests/`. Everything else counts as code.
 `scripts/changed_paths.py` holds this rule for CI and the gate.
 
-Installs on the macOS test legs go through uv, backed by a wheel cache keyed
-on the runner image, Python version and dependency files. The wheel
+Installs on the test, stress and ComfyUI pack jobs go through uv, backed by
+a wheel cache keyed on the runner image, Python version and dependency files.
+The ComfyUI pack job runs on Linux with CPU-only PyTorch wheels. The wheel
 completeness, arch coverage, pyright and no-stock checks run once per event
 on `test (3.14, logic)` (and on `test (3.13, full)` for daily runs, without
 pyright). Every test leg caps BLAS, OpenMP and mlx-kquant's CPU pool to one

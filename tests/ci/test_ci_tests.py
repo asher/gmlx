@@ -299,6 +299,7 @@ def test_merge_skips_malformed_inputs_and_own_outputs(tmp_path):
     ({"changes": "success", "test": "success", "comfyui-pack": "skipped"}, 0),
     ({"changes": "success", "test": "failure"}, 1),
     ({"changes": "success", "test": "cancelled"}, 1),
+    ({"changes": "success", "test": "abandoned"}, 1),
     ({"changes": "failure", "test": "skipped"}, 1),
     ({}, 1),
 ])
