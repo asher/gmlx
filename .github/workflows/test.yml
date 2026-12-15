@@ -50,7 +50,7 @@ jobs:
     # them and would fall back to compiling the Metal extension from sdist.
     runs-on: macos-26
     # The 3.14 leg also runs pyright and builds the guest entry.
-    timeout-minutes: ${{ matrix.python-version == '3.14' && 60 || 45 }}
+    timeout-minutes: ${{ matrix.python-version == '3.14' && 90 || 45 }}
     permissions:
       contents: read
       # Flake issues, and the main baseline the growth report compares with.
