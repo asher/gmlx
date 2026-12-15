@@ -475,6 +475,32 @@ def test_the_starts_record_keys_on_the_mask_object(monkeypatch):
     assert len(memo) == owned_attention._STARTS_MEMO_CAP
 
 
+def test_an_engine_on_another_thread_keeps_a_step_s_record(monkeypatch):
+    """Two engines, each on its own thread: while one is between layers of
+    a step, the other runs more decode steps than the memo keeps. The
+    first step's record stays, so its remaining layers keep the decode
+    kernel, and the other thread's records go when that thread ends."""
+    import threading
+
+    memo = _fresh_memo(monkeypatch)
+    pos = mx.arange(64)[None, None, None, :]
+    mask = pos >= mx.array([7, 0])[:, None, None, None]
+    owned_attention._register_starts(mask, mx.array([7, 0]))
+    others = []
+
+    def engine():
+        for i in range(owned_attention._STARTS_MEMO_CAP + 2):
+            m = pos >= mx.array([i, 0])[:, None, None, None]
+            owned_attention._register_starts(m, mx.array([i, 0]))
+            others.append(m)
+    t = threading.Thread(target=engine)
+    t.start()
+    t.join()
+    starts = owned_attention._registered_starts(mask)
+    assert starts is not None and starts.tolist() == [7, 0]
+    assert list(memo) == [id(mask)]
+
+
 def test_make_mask_records_only_plain_decode_masks(monkeypatch):
     _fresh_memo(monkeypatch)
     c = owned.BatchQuantizedKVCache([3, 0], group_size=64, bits=8)

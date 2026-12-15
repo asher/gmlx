@@ -3,28 +3,35 @@ float32 at TF32.
 
 MLX runs float32 matrix products and transposed convolutions at TF32
 precision on M5-class GPUs, and convolutions and fused attention at some
-channel counts and head sizes, unless ``MLX_ENABLE_TF32=0`` is set before
-the first product of the process. It reads the switch once. A model that
-needs float32 products in such a process splits each operand into parts
-TF32 holds exactly and sums their products, and runs a transposed
-convolution as a convolution.
+channel counts and head sizes, unless the mlx config ``MLX_ENABLE_TF32``
+is 0. MLX reads it at each product, for the process (``mx.config.update``)
+or one thread (``mx.config.scoped_update``), so each check here is kept
+per setting. A model that needs float32 products where TF32 is on splits
+each operand into parts TF32 holds exactly and sums their products, and
+runs a transposed convolution as a convolution.
 """
 
 from __future__ import annotations
 
 import mlx.core as mx
 
-_EXACT: dict[str, bool] = {}    # by default device
-_CONV_EXACT: dict = {}          # by default device, channels and groups
+_EXACT: dict = {}         # by default device and TF32 setting
+_CONV_EXACT: dict = {}    # and by channels and groups
+
+
+def tf32_on() -> bool:
+    """MLX's TF32 switch as the calling thread reads it now, with the
+    default MLX reads it with, so the read stores what MLX's own would."""
+    return bool(mx.config.get("MLX_ENABLE_TF32", 1))
 
 
 def f32_products_exact() -> bool:
     """Whether the default device multiplies float32 matrices at float32
     precision. MLX runs float32 matrix products at TF32 precision on
-    M5-class GPUs unless ``MLX_ENABLE_TF32=0`` is set before the first
-    product of the process, and it reads the switch once. Each device is
-    measured once against a product on the CPU."""
-    key = str(mx.default_device())
+    M5-class GPUs unless ``MLX_ENABLE_TF32`` is 0 for the calling thread.
+    Each device and setting is measured once against a product on the
+    CPU."""
+    key = (str(mx.default_device()), tf32_on())
     hit = _EXACT.get(key)
     if hit is None:
         a = mx.random.normal((64, 64), key=mx.random.key(0))
@@ -77,10 +84,10 @@ def exact_matmul(a: mx.array, b: mx.array, *, b_t: bool = False,
 def conv1d_exact(channels: int, out_channels: int, groups: int = 1) -> bool:
     """Whether the default device convolves float32 input of ``channels``
     channels to ``out_channels`` in ``groups`` at float32 precision. MLX
-    picks the kernel by the channels per group on both sides. Each device
-    and shape is measured once against the CPU."""
-    key = (str(mx.default_device()), int(channels), int(out_channels),
-           int(groups))
+    picks the kernel by the channels per group on both sides. Each device,
+    TF32 setting and shape is measured once against the CPU."""
+    key = (str(mx.default_device()), tf32_on(), int(channels),
+           int(out_channels), int(groups))
     hit = _CONV_EXACT.get(key)
     if hit is None:
         x = mx.random.normal((1, 64, channels), key=mx.random.key(0))

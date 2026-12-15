@@ -676,6 +676,29 @@ def test_prefill_gate_leaves_non_pooled_alone(monkeypatch):
     assert g.prefill_batch_size == DEFAULT_PREFILL_B
 
 
+def test_a_stack_that_fails_to_build_is_built_again_for_the_next_engine():
+    """A make_cache that raises gates nothing for that batch engine, and the
+    next engine builds the stack again, so a stack that refuses prompt
+    batches still gets one row at a time."""
+    from gmlx.cache.apc_pooling import model_prefills_one_row
+    from gmlx.cache.kv_cache import KVCache
+    from gmlx.models.minimax_m3 import MSAKVCache
+
+    calls = []
+
+    def make():
+        calls.append(None)
+        if len(calls) == 1:
+            raise RuntimeError("not ready")
+        return [KVCache(), MSAKVCache()]
+
+    model = SimpleNamespace(make_cache=make)
+    assert model_prefills_one_row(model) is False
+    assert model_prefills_one_row(model) is True
+    assert model_prefills_one_row(model) is True
+    assert len(calls) == 2
+
+
 def _stacks():
     """Cache stacks as the model families build them, and entries that
     reach the constructor's last arm."""
@@ -944,5 +967,6 @@ def test_requests_that_overlap_in_decode_decode_as_each_alone(monkeypatch, make)
     assert [len(r) for r in got] == [6, 4]
     for g, w in zip(got, want):
         assert [t for t, _ in g] == [t for t, _ in w]
-        # Two rows and one take different GPU kernels; measured 1.5e-2.
+        # Two rows and one take different GPU kernels, so the logprobs
+        # differ by rounding.
         assert all(abs(a - b) < 5e-2 for (_, a), (_, b) in zip(g, w))

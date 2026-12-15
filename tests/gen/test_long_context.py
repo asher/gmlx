@@ -228,12 +228,11 @@ DECODE_SEED = {"lfm3": ("Chapter One\n\nThe history of science is a long and "
 
 # Arches that decode a reply to a chat turn, rendered by their own chat
 # template, instead of a raw completion of the seed.
-#   gpt-oss, beam - harmony-format models. A raw completion is out of
-#   distribution for them (see PARITY_SKIP): gpt-oss-20b's greedy decode
-#   of the seed meets an exact bfloat16 logit tie at step 4, and one side
-#   of it runs into a run of " ..." that the model itself predicts, so
-#   the spam check would ride on a rounding. A reply to a request runs in
-#   distribution.
+#   gpt-oss and beam are harmony-format models. A raw completion is out of
+#   distribution for them (see PARITY_SKIP): a greedy decode of the seed
+#   can meet an exact bfloat16 logit tie, one side of which runs into a
+#   repeat the model itself predicts, so the spam check would ride on a
+#   rounding. A reply to a request runs in distribution.
 CHAT_DECODE = {"gpt-oss", "beam"}
 _CHAT_REQUEST = ("Write a long essay on the history of science, from the first "
                  "careful measurements to the present day, in about 3000 words.")

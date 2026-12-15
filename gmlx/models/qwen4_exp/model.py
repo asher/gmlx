@@ -66,6 +66,7 @@ from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU, SwitchLinear
 from . import verify_bound as _vb
 from .hc_jit import hc_jit_mix as _hc_jit_mix
 from .hc_fold import fold_form as _hc_fold_form
+from .hc_fold import lever_form as _hc_lever_form
 from .hc_fold import plan as _hc_fold_plan
 from .hc_fold import run as _hc_fold_run
 
@@ -219,12 +220,17 @@ def _plain_hc_lin(mod) -> bool:
     return "weight" in mod and "_gmlx_site_name" not in mod.__dict__
 
 
+# Every live mixer by id, for _forget_gpu_choices to drop what each keeps.
+_MIXERS: "weakref.WeakValueDictionary" = weakref.WeakValueDictionary()
+
+
 class HyperConnection(nn.Module):
     """Low-rank sigmoid-gated stream mixer (+ optional per-stream inject)."""
 
     def __init__(self, hidden: int, hc: int, lowrank: int, eps: float,
                  inject: bool = True):
         super().__init__()
+        _MIXERS[id(self)] = self
         self.hc = hc
         self.hidden = hidden
         self.norm = GroupedRMSNorm(hc * hidden, eps)
@@ -425,6 +431,8 @@ class HyperConnection(nn.Module):
         per module like ``_hclr_ok``."""
         types = self.__dict__.get("_hcmix_cache")
         if types is None:
+            if not _on_gpu():
+                return None
             types = False
             codecs = _kq_hc_mix_codecs()
             half = self.norm.weight.dtype
@@ -466,12 +474,15 @@ class HyperConnection(nn.Module):
             layer = layer() if layer is not None else None
             r = (_VERIFY_EPOCH,
                  layer is not None and _mixed_row_readers_cast(layer, which))
+            if not _on_gpu():
+                return r[1]
             self.__dict__["_hcmix_readers"] = r
         return r[1]
 
     def arm_fold(self, form) -> None:
-        """Keep ``form`` (hc_fold.fold_form, read at load) for this mixer's
-        fold; None turns it off. The plan is built at the first fold, as
+        """Keep ``form`` (hc_fold.fold_form, read at load; a ``_FoldLater``
+        holds it until the first fold on the GPU) for this mixer's fold;
+        None turns it off. The plan is built at the first fold, as
         the readers' cast it depends on is (``_readers_cast``, kept for the
         verify epoch from its first read), and again only when the weights
         or the epoch change."""
@@ -500,6 +511,11 @@ class HyperConnection(nn.Module):
         if (c[1] != _VERIFY_EPOCH or cw is None or cw[0] is not w[0]
                 or cw[1] is not w[1] or cw[2] is not w[2]
                 or cw[3] is not w[3]):
+            if not _on_gpu():
+                return None
+            if type(c[0]) is _FoldLater:
+                c = (c[0].form, None, None, None)
+                self.__dict__["_fold"] = c
             plan = None
             if self._hcmix_types(mx.float32) is not None:
                 narrow = (w[0].dtype == mx.bfloat16
@@ -727,6 +743,8 @@ def _hc_float_kerns():
     """The decode-width float-weight HC kernels (front, epilogue), or None."""
     global _hc_float_kerns_cache
     if _hc_float_kerns_cache is None:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         if (env_bool("GMLX_Q4_HC_FLOAT_KERN", True)
                 and mx.metal.is_available()
@@ -1847,6 +1865,56 @@ class GatedDeltaNet(nn.Module):
 
 
 _KQ_TOPK_UNSET = object()
+
+
+def _on_gpu() -> bool:
+    """Whether the default device is the GPU. The kq ops and Metal kernels
+    of this model run there only, so a resolver or probe asked elsewhere
+    answers its fallback and keeps nothing: a first use off the GPU must
+    not turn a kernel off for the process or the module."""
+    return mx.default_device().type == mx.DeviceType.gpu
+
+# The resolvers and probes whose answer on the GPU is kept, with the
+# value of a fresh process: a call off the GPU after calls on it puts them
+# back (_forget_gpu_choices).
+_GPU_RESOLVED = ("_kq_hc_fns", "_kq_hc_mix_fn", "_kq_paged_fn", "_kq_bs_fn",
+                 "_kq_rows_fn", "_kq_topk_fn", "_kq_score_fn")
+_GPU_PROBED = ("_kq_hc_mix_tiled", "_kq_hc_epi_nax", "_kq_hc_mix_combines",
+               "_kq_hc_mix_combines_half", "_kq_score_wide_ok",
+               "_kq_hc_mix_narrows", "_hc_float_kerns_cache",
+               "_kv_gather_kernel", "_kv_gather_sel_kernel",
+               "_norm_rope_kernel", "_ple_hash_kernel")
+
+
+def _gpu_choices_kept() -> bool:
+    """Whether a resolver or probe keeps an answer made on the GPU. Every
+    forward on the GPU leaves one: each layer asks the mixer's."""
+    g = globals()
+    return (bool(_kq_skinny_dtypes)
+            or any(g[n] is not _KQ_TOPK_UNSET for n in _GPU_RESOLVED)
+            or any(g[n] is not None for n in _GPU_PROBED))
+
+
+def _forget_gpu_choices() -> None:
+    """Put the kernel choices kept on the GPU back to a fresh process's,
+    for a forward off the GPU after forwards on it (the default device
+    moved to the CPU: ``stream: cpu`` loaded beside the model). Every
+    resolver and probe then answers as on a first call off the GPU, which
+    keeps nothing, and the next call on the GPU makes them again. The
+    verify epoch moves on, so the fold plans, fold tables and recorded
+    graphs of the GPU are made again too, and every mixer drops its codec
+    kwargs."""
+    g = globals()
+    for name in _GPU_RESOLVED:
+        g[name] = _KQ_TOPK_UNSET
+    for name in _GPU_PROBED:
+        g[name] = None
+    _kq_skinny_dtypes.clear()
+    for m in list(_MIXERS.values()):
+        m.__dict__.pop("_hcmix_cache", None)
+    invalidate_verify_compile()
+
+
 _kq_topk_fn = _KQ_TOPK_UNSET
 _kq_indexer_topk_fn = _KQ_TOPK_UNSET
 _kq_batch_sparse_fns = _KQ_TOPK_UNSET
@@ -1863,6 +1931,8 @@ def _kq_hc():
     None (eager op chain). ``GMLX_Q4_HC_FUSED=0`` disables."""
     global _kq_hc_fns
     if _kq_hc_fns is _KQ_TOPK_UNSET:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fns = None
         if env_bool("GMLX_Q4_HC_FUSED", True):
@@ -1887,6 +1957,8 @@ def _kq_hc_mix():
     disables."""
     global _kq_hc_mix_fn
     if _kq_hc_mix_fn is _KQ_TOPK_UNSET:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fn = None
         if _kq_hc() is not None and env_bool("GMLX_Q4_HC_MIX", True):
@@ -1909,6 +1981,8 @@ def _kq_hc_mix_max_rows() -> int:
     fold_prefill NAX wins from T=64), else 16."""
     global _kq_hc_mix_tiled
     if _kq_hc_mix_tiled is None:
+        if not _on_gpu():
+            return 16
         ok = False
         if _kq_hc_mix() is not None:
             import mlx_kquant as _kq
@@ -1921,6 +1995,8 @@ def _kq_hc_epi_has_nax() -> bool:
     """True when kq.hc_lowrank_epilogue includes the NAX prefill kernel."""
     global _kq_hc_epi_nax
     if _kq_hc_epi_nax is None:
+        if not _on_gpu():
+            return False
         ok = False
         if _kq_hc() is not None:
             import mlx_kquant as _kq
@@ -1936,6 +2012,8 @@ def _kq_hc_mix_can_combine() -> bool:
     includes the half-float front_fn/epilogue_mma fast paths)."""
     global _kq_hc_mix_combines
     if _kq_hc_mix_combines is None:
+        if not _on_gpu():
+            return False
         ok = False
         if _kq_hc_mix() is not None:
             import mlx_kquant as _kq
@@ -1949,6 +2027,8 @@ def _kq_hc_mix_can_combine_half() -> bool:
     half-float streams."""
     global _kq_hc_mix_combines_half
     if _kq_hc_mix_combines_half is None:
+        if not _on_gpu():
+            return False
         ok = False
         if _kq_hc_mix_can_combine():
             import mlx_kquant as _kq
@@ -1978,6 +2058,8 @@ def _hc_mix_narrow() -> bool:
     ``invalidate_verify_compile()``."""
     global _kq_hc_mix_narrows
     if _kq_hc_mix_narrows is None:
+        if not _on_gpu():
+            return False
         ok = False
         if _kq_hc_mix() is not None:
             import mlx_kquant as _kq
@@ -2054,6 +2136,8 @@ def _kq_paged():
     (probed once with a dry call)."""
     global _kq_paged_fn
     if _kq_paged_fn is _KQ_TOPK_UNSET:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fn = None
         if env_bool("GMLX_Q4_QSA_PAGED_SDPA", True):
@@ -2081,6 +2165,8 @@ def _kq_bs_prefill():
     (dense-masked stock FA). ``GMLX_Q4_QSA_BS_PREFILL=0`` disables."""
     global _kq_bs_fn
     if _kq_bs_fn is _KQ_TOPK_UNSET:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fn = None
         if env_bool("GMLX_Q4_QSA_BS_PREFILL", True):
@@ -2104,6 +2190,8 @@ def _kq_paged_rows():
     gathered path). ``GMLX_Q4_QSA_ROWS_SDPA=0`` disables."""
     global _kq_rows_fn
     if _kq_rows_fn is _KQ_TOPK_UNSET:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fn = None
         if env_bool("GMLX_Q4_QSA_ROWS_SDPA", True):
@@ -2207,6 +2295,8 @@ def _kq_score_wide() -> bool:
     key tail in one call. Probed once with a call that builds no work."""
     global _kq_score_wide_ok
     if _kq_score_wide_ok is None:
+        if not _on_gpu():
+            return False
         ok = False
         try:
             import mlx_kquant as _kq
@@ -2228,6 +2318,8 @@ def _kq_topk():
     argpartition). ``GMLX_Q4_QSA_KQ_TOPK=0`` disables."""
     global _kq_topk_fn
     if _kq_topk_fn is _KQ_TOPK_UNSET:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fn = None
         if env_bool("GMLX_Q4_QSA_KQ_TOPK", True):
@@ -2292,6 +2384,8 @@ def _kq_score():
     shape check on the host validator)."""
     global _kq_score_fn
     if _kq_score_fn is _KQ_TOPK_UNSET:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fn = None
         if env_bool("GMLX_Q4_QSA_KQ_SCORE", True):
@@ -2321,6 +2415,8 @@ def _kq_skinny(xdt, wdt):
     ``GMLX_KQ_SKINNY=0`` disables."""
     key = (xdt, wdt)
     if key not in _kq_skinny_dtypes:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         fn = None
         if (env_bool("GMLX_KQ_SKINNY", True)
@@ -2690,6 +2786,8 @@ def _kv_gather_sel():
     ``GMLX_Q4_GATHER_SEL=0`` disables."""
     global _kv_gather_sel_kernel
     if _kv_gather_sel_kernel is None:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         if (mx.default_device().type == mx.DeviceType.gpu
                 and env_bool("GMLX_Q4_GATHER_SEL", True)):
@@ -2703,6 +2801,8 @@ def _kv_gather():
     """The fused two-segment gather kernel, or None (take and where)."""
     global _kv_gather_kernel
     if _kv_gather_kernel is None:
+        if not _on_gpu():
+            return None
         if mx.default_device().type == mx.DeviceType.gpu:
             _kv_gather_kernel = _make_kv_gather_kernel()
         else:
@@ -2860,6 +2960,8 @@ def _norm_rope():
     ``GMLX_Q4_QSA_NORM_ROPE=0`` disables."""
     global _norm_rope_kernel
     if _norm_rope_kernel is None:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         if (mx.default_device().type == mx.DeviceType.gpu
                 and env_bool("GMLX_Q4_QSA_NORM_ROPE", True)):
@@ -5302,6 +5404,8 @@ def _ple_hash():
     ``GMLX_Q4_PLE_FUSED_HASH=0`` disables."""
     global _ple_hash_kernel
     if _ple_hash_kernel is None:
+        if not _on_gpu():
+            return None
         from gmlx.envflags import env_bool
         if (env_bool("GMLX_Q4_PLE_FUSED_HASH", True)
                 and mx.default_device().type == mx.DeviceType.gpu):
@@ -5908,12 +6012,16 @@ def _fused_gdn_verify(layer, h, c, gdn_sink, *, pend: bool = False,
            tuple((a.shape, a.dtype) for a in cand))
     rec = table.get(key)
     if rec is None:
+        if not _on_gpu():
+            return None
         table[key] = "plain" if _layer_has_lora(layer) else False
         return None
     if rec == "plain":
         return None
     S = int(h_arr.shape[1])
     if rec is False:
+        if not _on_gpu():
+            return None
         table[key] = "plain"
         sink: list = []
         # The layer call from behind its PLE block on.
@@ -6067,12 +6175,16 @@ def _fused_ple_verify(layer, ple, h, emb, cache):
            state.dtype, h.dtype == mx.float16 and _ple_f16_cast())
     rec = table.get(key)
     if rec is None:
+        if not _on_gpu():
+            return None
         table[key] = "plain" if _layer_has_lora(layer) else False
         return None
     if rec == "plain":
         return None
     ins = [h, emb, state]
     if rec is False:
+        if not _on_gpu():
+            return None
         table[key] = "plain"
         out, conv_input, new_state = ple._math(h, emb, state)
         try:
@@ -6180,11 +6292,15 @@ def _fused_qsa_whole_dense(layer, h, c, table):
     key = _whole_d_key(h.shape, h.dtype, c, cap)
     rec = table.get(key)
     if rec is None:
+        if not _on_gpu():
+            return None
         _vb.note(layer, "dense new layout")
         table[key] = "plain" if _layer_has_lora(layer) else False
         return None
     if rec == "plain":
         _vb.note(layer, "dense plain")
+        return None
+    if rec is False and not _on_gpu():
         return None
     _vb.note(layer, "dense whole" if rec is not False else "dense recorded")
     W.own(c)
@@ -6246,11 +6362,15 @@ def _fused_qsa_whole(layer, h, c, mask, positions, table):
     key = _whole_key(h.shape, h.dtype, c, L)
     rec = table.get(key)
     if rec is None:
+        if not _on_gpu():
+            return None
         _vb.note(layer, "new layout")
         table[key] = "plain" if _layer_has_lora(layer) else False
         return None
     if rec == "plain":
         _vb.note(layer, "plain")
+        return None
+    if rec is False and not _on_gpu():
         return None
     _vb.note(layer, "whole" if rec is not False else "recorded")
     W.ensure_block_tail(c, vals[3])
@@ -6346,11 +6466,15 @@ def _fused_gdn_decode(layer, h, c, *, pend: bool = False, fold=None,
            tuple((a.shape, a.dtype) for a in cand))
     rec = table.get(key)
     if rec is None:
+        if not _on_gpu():
+            return None
         table[key] = "plain" if _layer_has_lora(layer) else False
         return None
     if rec == "plain":
         return None
     if rec is False:
+        if not _on_gpu():
+            return None
         table[key] = "plain"
         x16 = ([] if B == 1 and _mixed16() else None)
         if is_pend_in:
@@ -6580,6 +6704,8 @@ def _fused_qsa_verify(layer, h, c, mask, positions, *, pend: bool = False,
                  (h.out.dtype, h.inject.dtype) if is_pend_in else None))
     rec = table.get(key)
     if rec is None:
+        if not _on_gpu():
+            return None
         table[key] = "plain" if _layer_has_lora(layer) else False
         return None
     if rec == "plain":
@@ -6596,6 +6722,8 @@ def _fused_qsa_verify(layer, h, c, mask, positions, *, pend: bool = False,
 
     is_batch_qsa = isinstance(c, BatchQSAKVCache)
     if rec is False:
+        if not _on_gpu():
+            return None
         table[key] = "plain"
         if is_pend_in:
             hp_in, mixed, inject = _mix_after(
@@ -7172,13 +7300,30 @@ def prepare_runtime(model) -> dict:
 _UNSET = object()
 
 
+class _FoldLater:
+    """The fold's form of a load off the GPU (hc_fold.lever_form, read at
+    load), which the model and each mixer take up at their first use on
+    the GPU."""
+
+    __slots__ = ("form",)
+
+    def __init__(self, form):
+        self.form = form
+
+
 def arm_fold(model, form=_UNSET) -> int:
     """Read the fold's form once (hc_fold.fold_form: ``GMLX_Q4_HC_FOLD``
     and kq's ``KQ_HC_*`` levers as they stand at load) and arm every
     one-row mixer of the model with it; ``form`` sets it instead (None
-    turns the fold off). Returns the mixers armed."""
+    turns the fold off). A load off the GPU reads the levers the same way
+    and holds the form in a ``_FoldLater`` until the first use on the GPU.
+    Returns the mixers armed on the GPU."""
     if form is _UNSET:
-        form = _hc_fold_form()
+        if _on_gpu():
+            form = _hc_fold_form()
+        else:
+            form = _hc_lever_form()
+            form = _FoldLater(form) if form is not None else None
     n = 0
     for m in model.modules():
         if isinstance(m, Qwen4ExpModel):
@@ -7187,7 +7332,7 @@ def arm_fold(model, form=_UNSET) -> int:
         elif isinstance(m, DecoderLayer):
             m.hc_attn.arm_fold(form)
             m.hc_ffn.arm_fold(form)
-            n += 2 if form is not None else 0
+            n += 2 if form is not None and type(form) is not _FoldLater else 0
     return n
 
 
@@ -7430,6 +7575,16 @@ class Qwen4ExpModel(nn.Module):
         self._qsa_dense_batch = (bool(attn) and attn[0].ratio > 0
                                  and not self._all_qsa)
 
+    def _fold_form_later(self, later):
+        """The fold's form of a model loaded off the GPU: kept from the
+        first call on the GPU, None before it."""
+        if not _on_gpu():
+            return None
+        form = later.form
+        self.__dict__["_hc_fold"] = form
+        self.__dict__.pop("_hc_fold_next", None)
+        return form
+
     def _fold_next(self) -> tuple:
         """Per layer, whether its last combine may go to the next layer's
         mixer: that layer has no PLE block and its hc_attn a fold plan.
@@ -7441,6 +7596,8 @@ class Qwen4ExpModel(nn.Module):
             c = (_VERIFY_EPOCH, tuple(
                 i + 1 < len(ls) and "ple" not in ls[i + 1]
                 and ls[i + 1].hc_attn.foldable() for i in range(len(ls))))
+            if not _on_gpu():
+                return c[1]
             self.__dict__["_hc_fold_next"] = c
         return c[1]
 
@@ -7453,6 +7610,8 @@ class Qwen4ExpModel(nn.Module):
             c = (_VERIFY_EPOCH, tuple(
                 i + 1 < len(ls) and "ple" not in ls[i + 1]
                 and ls[i + 1].hc_attn.kq_foldable() for i in range(len(ls))))
+            if not _on_gpu():
+                return c[1]
             self.__dict__["_hc_kq_fold_next"] = c
         return c[1]
 
@@ -7463,6 +7622,10 @@ class Qwen4ExpModel(nn.Module):
         layer, averaged over its streams, is appended to ``sink`` (the
         DFlash drafter's taps, llama.cpp's hc_stream_mean)."""
         cap_ids, cap_sink = capture if capture is not None else ((), None)
+        # One device read a forward: a forward off the GPU after calls on
+        # it drops the kernel choices they kept.
+        if not _on_gpu() and _gpu_choices_kept():
+            _forget_gpu_choices()
         h = input_embeddings if input_embeddings is not None else self.embed_tokens(inputs)
         B, T, D = h.shape
         h = mx.broadcast_to(h[:, :, None, :], (B, T, self.hc, D))
@@ -7521,6 +7684,8 @@ class Qwen4ExpModel(nn.Module):
         fold = (self.__dict__.get("_hc_fold") if gdn_sink is None
                 and T == 1 and B == 1 and not pipeline
                 and not vpipe and not self.training else None)
+        if type(fold) is _FoldLater:
+            fold = self._fold_form_later(fold)
         nxt = self._fold_next() if fold is not None else None
         hc_max = _kq_hc_mix_max_rows()
         kq_fold = ((gdn_sink is None or B > 1) and 1 <= B * T <= hc_max

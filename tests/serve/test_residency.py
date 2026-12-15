@@ -1962,10 +1962,10 @@ def _dsv4_beside_its_mtp_folder(tmp_path):
 
 def test_a_build_prices_the_drafter_its_load_finds_in_an_mtp_folder(
         monkeypatch, tmp_path, capsys):
-    """The default scan pairs no drafter with a DeepSeek-V4 whose drafter
-    sits in MTP/, and turns speculation on; the load takes the drafter it
-    finds there. The build prices that file, not the NextN blocks the
-    model does not carry."""
+    """The default scan pairs a DeepSeek-V4 with the drafter in its MTP/
+    folder, the one its load finds there with no drafter named. The build
+    prices that file either way, not the NextN blocks the model does not
+    carry."""
     from gmlx.config import DiscoverSpec, ServerCfg
     from gmlx.load import discovery
     from gmlx.serve.residency_footprint import _drafter_bytes
@@ -1977,9 +1977,10 @@ def test_a_build_prices_the_drafter_its_load_finds_in_an_mtp_folder(
     discovery.merge_discovered(cfg)
     capsys.readouterr()
     (m,) = cfg.models.values()
-    assert m.speculative and m.draft_gguf is None
-    spec = SimpleNamespace(speculative=True, draft_gguf=None)
-    assert _drafter_bytes(target, spec) == discovery.drafter_resident_bytes(drafter)
+    assert m.speculative and m.draft_gguf == drafter
+    for named in (None, m.draft_gguf):
+        spec = SimpleNamespace(speculative=True, draft_gguf=named)
+        assert _drafter_bytes(target, spec) == discovery.drafter_resident_bytes(drafter)
     assert discovery.drafter_resident_bytes(drafter) > 0
 
 
@@ -3087,6 +3088,59 @@ def test_text_adapters_price_twice_their_files_in_every_figure(monkeypatch,
     assert seen["text"] == 5 * GB + add
     pool._keep_check("m", build_spec=bare)
     assert seen["text"] == 5 * GB
+
+
+def _hy4_dfly2_drafter(tmp_path):
+    import gguf
+    import numpy as np
+
+    path = tmp_path / "Hy4-DFly2.gguf"
+    w = gguf.GGUFWriter(str(path), "hy_v4_dfly2")
+    w.add_tensor("model.dfly_layers.0.input_layernorm.weight",
+                 np.zeros(64, np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_a_found_dfly2_companion_holds_the_experts_as_a_named_one(
+        monkeypatch, tmp_path, named):
+    """Hy4 served with speculation and no draft_gguf loads the DFly2
+    companion beside it, and the keep check holds the experts for that
+    drafter as it does for one the entry names."""
+    pytest.importorskip("gguf")
+    import gmlx.load.discovery as discovery
+    import gmlx.serve.capacity as cap
+    from gmlx.stream import budget as bmod
+
+    drafter = _hy4_dfly2_drafter(tmp_path)
+    monkeypatch.setattr(discovery, "header_model_type", lambda p: "hy_v4")
+    monkeypatch.setattr(discovery, "companion_drafter",
+                        lambda model_type, p: drafter)
+    monkeypatch.setattr(cap, "streamed_expert_bytes", lambda p: 1)
+    monkeypatch.setattr(discovery, "text_tensor_bytes", lambda p: 5 * GB)
+    monkeypatch.setattr(cap, "deferred_table_bytes", lambda p, env=None: 0)
+    monkeypatch.setattr(cap, "streamed_table_bytes", lambda p: 0)
+    monkeypatch.setattr(bmod, "kv_room_bytes",
+                        lambda p, env=None, resident=True: SimpleNamespace(bytes=0))
+    seen = {}
+
+    def check(text, tables, drafter_bytes, **k):
+        seen.update(k, drafter=drafter_bytes)
+        return SimpleNamespace(fits=True)
+
+    monkeypatch.setattr(bmod, "check_wire_with_tables", check)
+    monkeypatch.setattr(bmod, "settled_wire_check", lambda f: f())
+    _proxy, pool, _ = make_pool(64, {"hy4.gguf": 10})
+    spec = SimpleNamespace(effective_adapters=lambda: (), stream=None,
+                           mmproj=None, speculative=True,
+                           draft_gguf=drafter if named else None)
+    pool._keep_check("hy4.gguf", build_spec=spec)
+    assert seen["drafter"] > 0
+    assert seen["hold"] is True
 
 
 def test_an_adapter_the_base_cannot_take_evicts_nothing(monkeypatch, tmp_path):

@@ -167,6 +167,10 @@ while other models stream tables from disk. A table kept under `auto`
 yields to another model load or the prompt cache and streams from the GGUF
 thereafter.
 
+Loading a `stream: cpu` model moves the default device of the whole server
+to the CPU until the server restarts, so other models the server serves run
+some or all of their work on the CPU.
+
 Each drafter has its own default `speculative_width_cap`, which
 [Several requests at once](speculative-decoding.md#several-requests-at-once)
 lists.

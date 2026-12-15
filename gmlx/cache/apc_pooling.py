@@ -495,7 +495,8 @@ def prefills_one_row(caches) -> bool:
 def model_prefills_one_row(model) -> bool:
     """:func:`prefills_one_row` on the model's ``make_cache()``, memoized
     on the model. A model without ``make_cache`` gets BatchKVCache layers
-    from the constructor, and a stack that cannot be built gates nothing."""
+    from the constructor, and a stack that cannot be built gates nothing
+    and is built again when the next batch engine is made."""
     cached = getattr(model, "_kq_one_row_prompts", None)
     if cached is not None:
         return cached
@@ -507,7 +508,7 @@ def model_prefills_one_row(model) -> bool:
         except Exception:
             _log.warning("prompt batch gate: make_cache failed; prompt "
                          "batches keep their width", exc_info=True)
-            found = False
+            return False
     try:
         model._kq_one_row_prompts = found
     except Exception:  # noqa: S110 - memo stamp; recomputed when the model forbids ad-hoc attrs
@@ -519,21 +520,17 @@ def install_pooled_prefill_batch_gate() -> None:
     """Form prompt batches one row at a time on a model whose cache stack
     refuses them (``refuses_prompt_batch``).
 
-    The batch constructor raises for such a stack, so a multi-row prompt
-    batch fails every request in flight. On MiniMax-M3 with MSA, Hy4 and
-    Qwen3.8-Flash-Next that happened whenever two requests were admitted
-    together: under a decode width above the prefill width of 8, or in a
-    group of short-lived rows on the checkpoint tier. Upstream's
-    single-row fast path sidesteps the conversion entirely (it builds the
-    model's own scalar caches), and the decode side joins those through each
-    class's ``merge``: ``_extend_cache`` promotes a cache that has ``merge``
-    and no ``left_padding`` (DS4PoolingCache into DS4BatchPoolingCache,
-    QSAKVCache into BatchQSAKVCache, the KVCache subclasses into
-    BatchKVCache). So capping prompt batches at one row yields serial
-    prefill with batched decode, which is where batching pays anyway: B>1
-    prefill is not a throughput win at depth (gemma-31b 2x27k measured
-    130s batched vs 120s serialized). Groups of short-lived rows go to one
-    row too.
+    The batch constructor raises for such a stack, so a multi-row prompt batch,
+    which requests admitted together form, fails every request in flight.
+    Upstream's single-row fast path sidesteps the conversion entirely (it
+    builds the model's own scalar caches), and the decode side joins those
+    through each class's ``merge``: ``_extend_cache`` promotes a cache that has
+    ``merge`` and no ``left_padding`` (DS4PoolingCache into
+    DS4BatchPoolingCache, QSAKVCache into BatchQSAKVCache, the KVCache
+    subclasses into BatchKVCache). So capping prompt batches at one row yields
+    serial prefill with batched decode, which is where batching pays anyway:
+    B>1 prefill is not a throughput win at depth (gemma-31b 2x27k measured 130s
+    batched vs 120s serialized). Groups of short-lived rows go to one row too.
 
     Same lever the ckpt tier already pulls in spec_engine, applied for a
     different reason. The question is :func:`model_prefills_one_row`, so a

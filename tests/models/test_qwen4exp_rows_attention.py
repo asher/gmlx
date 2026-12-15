@@ -7,6 +7,8 @@ kernel does not serve keep the gathered path."""
 from __future__ import annotations
 
 import functools
+import weakref
+from types import SimpleNamespace
 
 import mlx.core as mx
 import pytest
@@ -195,3 +197,204 @@ def test_rows_kernel_prefill_matches_block_sparse(monkeypatch, dtype):
         a, b = a.astype(mx.float32), b.astype(mx.float32)
         rel = float(mx.sqrt(((a - b) ** 2).sum() / (b ** 2).sum()))
         assert rel < REL_BOUND[dtype], (n, rel)
+
+
+
+_RESOLVED = ("_kq_hc_fns", "_kq_hc_mix_fn", "_kq_paged_fn", "_kq_bs_fn",
+             "_kq_rows_fn", "_kq_topk_fn", "_kq_score_fn")
+_PROBED = ("_kq_hc_mix_tiled", "_kq_hc_epi_nax", "_kq_hc_mix_combines",
+           "_kq_hc_mix_combines_half", "_kq_score_wide_ok",
+           "_kq_hc_mix_narrows", "_hc_float_kerns_cache",
+           "_kv_gather_kernel", "_kv_gather_sel_kernel", "_norm_rope_kernel",
+           "_ple_hash_kernel")
+
+
+def _mixer():
+    """A bfloat16 HyperConnection the kq mixer reads, as a loaded layer
+    holds one."""
+    mx.random.seed(0)
+    m = q4.HyperConnection(128, 4, 32, 1e-6)
+    k = 512
+    m.norm.weight = (1.0 + 0.1 * mx.random.normal((k,))).astype(mx.bfloat16)
+    m.down.weight = (0.02 * mx.random.normal((32, k))).astype(mx.bfloat16)
+    m.up.weight = (0.05 * mx.random.normal((k, 32))).astype(mx.bfloat16)
+    m.inject.weight = (0.02 * mx.random.normal((4, k))).astype(mx.float32)
+    m.eval()
+    mx.eval(m.parameters())
+    return m
+
+
+def _kernel_choices(monkeypatch, cpu_first):
+    """What the kq resolvers, the kernel caches and a mixer module answer
+    on the GPU from a fresh process state, after a first round of asks
+    and a mixer forward on the CPU when ``cpu_first``."""
+    for name in _RESOLVED:
+        monkeypatch.setattr(q4, name, q4._KQ_TOPK_UNSET)
+    for name in _PROBED:
+        monkeypatch.setattr(q4, name, None)
+    monkeypatch.setattr(q4, "_kq_skinny_dtypes", {})
+    m = _mixer()
+
+    def ask():
+        found = [q4._kq_hc(), q4._kq_hc_mix(), q4._kq_paged(),
+                 q4._kq_bs_prefill(), q4._kq_paged_rows(), q4._kq_topk(),
+                 q4._kq_score(), q4._kq_skinny(mx.bfloat16, mx.bfloat16),
+                 q4._kq_hc_mix_max_rows(), q4._kq_hc_epi_has_nax(),
+                 q4._kq_hc_mix_can_combine(),
+                 q4._kq_hc_mix_can_combine_half(), q4._kq_score_wide(),
+                 q4._hc_mix_narrow()]
+        # A Metal kernel object is made anew in a fresh state: only
+        # whether there is one counts.
+        found += [k() is not None for k in (
+            q4._hc_float_kerns, q4._kv_gather, q4._kv_gather_sel,
+            q4._norm_rope, q4._ple_hash)]
+        found.append(m._hcmix_types(mx.float32))
+        return found
+
+    if cpu_first:
+        dev = mx.default_device()
+        mx.set_default_device(mx.cpu)
+        try:
+            ask()
+            mx.eval(m(mx.random.normal((1, 1, 4, 128))))
+        finally:
+            mx.set_default_device(dev)
+    return ask()
+
+
+@gpu_only
+def test_a_first_ask_off_the_gpu_turns_no_kernel_off(monkeypatch):
+    """A forward on the CPU before the first on the GPU leaves the GPU's
+    kernel choices as a fresh process makes them."""
+    want = _kernel_choices(monkeypatch, cpu_first=False)
+    assert want[0] is not None and want[-1] is not None
+    assert _kernel_choices(monkeypatch, cpu_first=True) == want
+
+
+class _Layer:
+    """The part of a decoder layer the fold tables read: no PLE block and
+    its attention mixer."""
+
+    def __init__(self, mixer):
+        self.hc_attn = mixer
+
+    def __contains__(self, name):
+        return False
+
+
+def _epoch_answers(cpu_first):
+    """A fresh mixer's readers cast and fold plan, and a two-layer model's
+    fold tables, asked on the GPU, after a first round on the CPU when
+    ``cpu_first``."""
+    m = _mixer()
+    owner = _Layer(m)
+    m.__dict__["_hcmix_owner"] = (weakref.ref(owner), "attn")
+    m.arm_fold("form")
+    model = SimpleNamespace(layers=[_Layer(_mixer()), owner])
+
+    def ask():
+        return (m._readers_cast(), m._fold_plan(),
+                q4.Qwen4ExpModel._fold_next(model),
+                q4.Qwen4ExpModel._kq_fold_next(model))
+
+    if cpu_first:
+        dev = mx.default_device()
+        mx.set_default_device(mx.cpu)
+        try:
+            ask()
+        finally:
+            mx.set_default_device(dev)
+    return ask()
+
+
+@gpu_only
+def test_the_epoch_caches_keep_no_answer_made_off_the_gpu(monkeypatch):
+    """A mixer's readers cast and fold plan and the model's fold tables
+    are kept for the verify epoch, and an answer made on the CPU first is
+    not among them."""
+    monkeypatch.setattr(q4, "_mixed_row_readers_cast",
+                        lambda layer, which: q4._on_gpu())
+    monkeypatch.setattr(q4, "_hc_fold_plan", lambda *a: "plan")
+    want = _epoch_answers(cpu_first=False)
+    assert want[:3] == (True, "plan", (True, False))
+    assert _epoch_answers(cpu_first=True) == want
+
+
+def _on_cpu(fn):
+    dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        return fn()
+    finally:
+        mx.set_default_device(dev)
+
+
+@gpu_only
+def test_a_verify_record_table_keeps_nothing_asked_off_the_gpu():
+    """A layout's first use marks it and its second records it. Calls off
+    the GPU take the plain code and leave the layer's table as it was."""
+    import mlx.nn as nn
+
+    layer, table = nn.Module(), {}
+    layer.__dict__["_verify_fused"] = (q4._VERIFY_EPOCH, table, [])
+    ple = SimpleNamespace(training=False)
+    h = mx.zeros((1, 3, 256), mx.bfloat16)
+    emb = mx.zeros((1, 3, 64), mx.bfloat16)
+    cache = [None, None, mx.zeros((1, 3, 256), mx.bfloat16)]
+
+    def call():
+        return q4._fused_ple_verify(layer, ple, h, emb, cache)
+
+    assert _on_cpu(call) is None
+    assert table == {}
+    assert call() is None
+    assert list(table.values()) == [False]
+    assert _on_cpu(call) is None
+    assert list(table.values()) == [False]
+
+
+def _tiny_model(kind):
+    """A bfloat16 Qwen4 Exp model of the synthesized config (QSA, PLE,
+    gated delta, no experts: the CPU's gather_mm takes float32 only), or
+    the four-layer one whose mixers fold their combines (``fold``)."""
+    if kind == "fold":
+        from test_qwen4exp_hc_fold import _model
+
+        return _model()
+    from test_qwen4exp_mtp import _args, _randomize
+
+    m = q4.Model(_args(num_experts=0, num_experts_per_tok=0))
+    _randomize(m)
+    m.set_dtype(mx.bfloat16)
+    m.eval()
+    return m
+
+
+def _decode(m):
+    """Last-row logits of a 9-token prefill and 5 one-row steps."""
+    ids = mx.array([[(i * 7 + 3) % 29 + 3 for i in range(14)]])
+    cache = m.make_cache()
+    outs = [m(ids[:, :9], cache=cache)[:, -1]]
+    for i in range(9, 14):
+        outs.append(m(ids[:, i:i + 1], cache=cache)[:, -1])
+    mx.eval(outs)
+    return outs
+
+
+@gpu_only
+@pytest.mark.parametrize("kind", ["qsa", "fold"])
+def test_a_model_run_on_the_gpu_then_the_cpu_runs_there(kind):
+    """The default device moves to the CPU after the model ran on the GPU
+    (a `stream: cpu` model loaded beside it). Its next run takes the code
+    a run off the GPU takes from the start, and back on the GPU it runs as
+    it did there."""
+    m = _tiny_model(kind)
+    first = _on_cpu(lambda: _decode(m))
+    _decode(m)
+    gpu = _decode(m)
+    assert q4._kq_hc() is not None
+    after = _on_cpu(lambda: _decode(m))
+    for a, b in zip(first, after, strict=True):
+        assert mx.array_equal(a, b)
+    for a, b in zip(gpu, _decode(m), strict=True):
+        assert mx.array_equal(a, b)

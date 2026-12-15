@@ -39,6 +39,26 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   together under a raised decode batch, where output varied.
 - Vision towers with attention heads of 72 or 80, as in SigLIP and Qwen2.5-VL,
   run the same attention kernel whatever ran first in the process.
+- Qwen4 Exp models keep their GPU kernels after the model first runs on the
+  CPU in the same process, where they fell back to slower paths.
+- Qwen4 Exp models run on the CPU after a `stream: cpu` model loads beside
+  them in `gmlx serve`, where they failed with a kernel error.
+- Audio whose first track is of a codec ffmpeg lacks decodes from the next
+  track that plays, where the request failed.
+- Audio in which no track decodes gives the first failing track's ffmpeg
+  error, where it gave a later track's or none.
+- Models served beside a `stream: experts` model or a MiniMax-H3 video job keep
+  their work on the GPU, where steps ran slower or failed with a kernel error.
+- A `stream: experts` model with BF16 or F16 experts runs as a vision model or
+  with an expert LoRA adapter, where it failed with a GatherMM float32 error.
+- A `stream: experts` model whose MoE layers keep some expert tensors at BF16
+  or F16 beside quantized ones runs, where it failed with the same error.
+- `gmlx capture` of a `stream: experts` vision model or expert LoRA with BF16
+  or F16 experts runs, where it failed with the same error.
+- `gmlx capture` of expert sites on a `stream: experts` model reads only the
+  routed BF16 or F16 experts on the CPU, where it read whole stacks on the GPU.
+- `gmlx capture --adapter PATH:0` of a `stream: experts` model records each
+  expert site once, where it stopped with an exceeded chunk error.
 - Mamba-2 layers with a state size off a multiple of 32 decode right on the
   GPU, where the decode step dropped part of the state.
 - DeepSeek-V4.1 answers prompts that run 3 to 128 tokens past a multiple
@@ -51,8 +71,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   speculative rounds' command buffer caps.
 - Falcon-H1, DeepSeek-V4.1 and Hy4 with its vision model take a request that
   arrives while another decodes, where every request in flight failed.
-- `gmlx serve` loads a streamed model from its config, or after an earlier
-  streamed model, on the coarse command buffer caps `gmlx run` loads on.
+- `gmlx serve` loads a model it streams, from config, after another or to fit
+  memory, on the coarse command buffer caps `gmlx run` loads on.
 - Qwen3.8-Flash-Next with the prompt cache on serves short prompts that arrive
   together with a reply cap of 16 tokens or less, where every request failed.
 - MiniMax-M3 keeps its sparse attention on a request that joins others in
@@ -92,12 +112,18 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refuses at once, where it first read the whole file or built the whole VLM.
 - `gmlx serve` and `sync-models --add-companions` give a model the drafter
   `gmlx run` finds outside the scanned folder, where serve ran the model plain.
-- Hugging Face cache configs name each GGUF by `hf:` ref, where a model in a
-  subfolder never loaded and sync-models removed it, and a prune lost its drafter.
+- A Hugging Face cache model in a repo subfolder loads and sync-models keeps
+  it, and its drafter outlives a prune, where both failed or were dropped.
+- A Hugging Face cache config names a drafter cached only at another commit
+  by an `hf:` ref pinned to that commit, where it held the snapshot path.
 - `gmlx validate` and a `discover` scan take a `qwen4exp-mtp` drafter GGUF as
   a drafter, where they called its arch unsupported.
 - A GGUF header whose counts or lengths run past the end of its file is refused
   at once, where a scan walked it and held memory in step with the file's size.
+- Hy4 with the DFly2 drafter found beside it keeps its experts in memory when
+  the pair fits, as with a named drafter, where serve streamed them.
+- A `discover` folder set to `speculative: true` serves DeepSeek-V4 with no
+  drafter plain, where its load refused it.
 
 ## [0.5.13] - 2026-12-12
 

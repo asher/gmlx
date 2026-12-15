@@ -71,14 +71,14 @@ resolver takes the min of the depth term and the tick term.
 A prefill beside another thread's decode runs on larger command buffers
 (``gmlx.serve.cb_phase.beside_caps``), and its transient grows with their
 size cap. beside_cap_mb prices that transient at BESIDE_TRANSIENT_PER_CAP
-(12) times the cap, over the worst of four measured models (10.18 times on
-a MoE, 9.8 dense, 8.19 hybrid, 6.95 dense), and halves the cap, down to BESIDE_FLOOR_MB, until it fits
-half this Mac's free working set less the score transient cap, so two
-prefills beside a decode, each with its own score transient, fit the room
-together. When none fits, the prefill takes its own prefill caps. It reads
-this Mac's headroom, never a split's floor, for the score transient cap
-too: the caps size the buffers of a thread here, and the thread of a
-segment on a follower prices its own Mac's room. The room leaves out the
+times the cap, above the most measured on MoE, dense and hybrid models,
+and halves the cap, down to BESIDE_FLOOR_MB, until it fits half this Mac's
+free working set less the score transient cap, so two prefills beside a
+decode, each with its own score transient, fit the room together. When
+none fits, the prefill takes its own prefill caps. It reads this Mac's
+headroom, never a split's floor, for the score transient cap too: the
+caps size the buffers of a thread here, and the thread of a segment on
+a follower prices its own Mac's room. The room leaves out the
 held tables and the open build credit the headroom counts: nothing drops
 them before a step spends it. Under the wired cap, where the headroom
 counts MLX's buffer cache as used, the pricing reads the cache as room: a
@@ -1090,11 +1090,8 @@ def _prefill_room() -> float | None:
 
 
 # What a prefill beside a decode holds over FINE, per MB of its buffer size
-# cap. Over 8192 and 32768-token prompts in 512 and 2048-token served
-# chunks, at caps of 128 to 2048 MB, the peak over FINE was at most 10.18
-# times the cap on Gemma 4 26B-A4B Q6_K (a MoE, at 256 MB), 9.8 on
-# Qwen3.8-27B Q4_K_S, 8.19 on Qwen3.5-9B Q8_0 (a hybrid) and 6.95 on
-# Qwen3-8B Q8_0. Twelve keeps a margin over the worst.
+# cap, with a margin over the most measured on MoE, dense and hybrid models
+# at deep prompts and served chunk sizes.
 BESIDE_TRANSIENT_PER_CAP = 12
 # The least size cap a prefill beside a decode steps down to. Under its
 # price the prefill takes its prefill caps.

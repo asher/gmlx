@@ -1663,8 +1663,8 @@ def scan_hf_cache(*, known_ids=frozenset(), known_refs=frozenset(),
 
     Scans every cached *model* repo's preferred revision (``main`` when present),
     classifies each GGUF header (model / mmproj / drafter), pairs mmproj and drafter
-    files, and synthesizes ids - the same pipeline as :func:`scan_dirs`, but emitting
-    hf refs, for the model and its companions, by the file's path in the repo.
+    files, and synthesizes ids, as :func:`scan_dirs` does, but emits hf refs,
+    for the model and its companions, by the file's path in the repo.
     ``known_ids`` / ``known_refs`` (from a configured ``models:``) are skipped/deduped."""
     try:
         from huggingface_hub import scan_cache_dir
@@ -1716,8 +1716,23 @@ def scan_hf_cache(*, known_ids=frozenset(), known_refs=frozenset(),
         if mc.mmproj:
             mc.mmproj = ref_by_path.get(mc.mmproj, mc.mmproj)
         if mc.draft_gguf:
-            mc.draft_gguf = ref_by_path.get(mc.draft_gguf, mc.draft_gguf)
+            mc.draft_gguf = (ref_by_path.get(mc.draft_gguf)
+                             or _hf_cache_ref(mc.draft_gguf) or mc.draft_gguf)
     return out
+
+
+def _hf_cache_ref(path: str) -> str | None:
+    """The ``hf:`` ref, pinned to its commit, of a file in a Hugging Face
+    cache snapshot the scan did not read (a drafter the load finds at
+    another commit), or None."""
+    parts = os.path.normpath(path).split(os.sep)
+    for i in range(len(parts) - 4, -1, -1):
+        if parts[i].startswith("models--") and parts[i + 1] == "snapshots":
+            repo = parts[i][len("models--"):].replace("--", "/", 1)
+            if "/" not in repo:
+                return None
+            return f"hf:{repo}/{'/'.join(parts[i + 3:])}@{parts[i + 2]}"
+    return None
 
 
 def _classify_each(paths, *, progress, heads=None, strict=False):
@@ -1905,10 +1920,11 @@ def drafter_derived_bytes(scan) -> int:
                          read_int(scan.kv, "dflash.vocab_size") or 0)
 
 
-def drafter_holds_experts(path: str) -> bool:
+def drafter_holds_experts(path: str | None) -> bool:
     """Whether the drafter at ``path`` keeps a MoE target's experts in
     memory past the stream budget when the pair fits the free RAM
-    (``arch_table.HELD_EXPERT_DRAFTER_ARCHES``). Header peek only."""
+    (``arch_table.HELD_EXPERT_DRAFTER_ARCHES``). Header peek only; False
+    for None, the model's own head."""
     meta = header_meta(path) if path else None
     return bool(meta) and meta.get("arch") in _arch_table.HELD_EXPERT_DRAFTER_ARCHES
 
@@ -1944,23 +1960,31 @@ def mtp_block_bytes(path: str) -> int:
     return sum(int(t.nbytes) for t in tensors if block_of(t.name) in mtp)
 
 
+def speculative_drafter_file(path: str, draft_gguf: str | None = None
+                             ) -> str | None:
+    """The drafter GGUF a speculative load of the model at ``path`` takes,
+    in the load's order: the ``draft_gguf`` file when one is named, else
+    None for the head a Qwen4 file carries, else the companion the load
+    finds (:func:`companion_drafter`). None when the load drafts with the
+    model's own head or blocks, or finds no file."""
+    if draft_gguf:
+        return os.path.expanduser(draft_gguf)
+    model_type = header_model_type(path)
+    if (model_type in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES
+            and not companion_only(model_type, path)):
+        return None
+    return companion_drafter(model_type, path)
+
+
 def speculative_drafter_bytes(path: str, draft_gguf: str | None = None) -> int:
     """Bytes of the drafter a speculative load of the model at ``path``
-    holds, taken in the load's order: the ``draft_gguf`` file when one is
-    named, else the head a Qwen4 file carries, else the companion the load
-    finds (:func:`companion_drafter`), else the model's own NextN blocks. A
-    companion-only family with no companion found prices 0, since its load
-    refuses."""
-    if draft_gguf:
-        return drafter_resident_bytes(os.path.expanduser(draft_gguf))
-    model_type = header_model_type(path)
-    only = companion_only(model_type, path)
-    if model_type in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES and not only:
-        return mtp_block_bytes(path)
-    found = companion_drafter(model_type, path)
+    holds: the file :func:`speculative_drafter_file` names, else the
+    model's own NextN blocks. A companion-only family with no companion
+    found prices 0, since its load refuses."""
+    found = speculative_drafter_file(path, draft_gguf)
     if found is not None:
         return drafter_resident_bytes(found)
-    if only:
+    if companion_only(header_model_type(path), path):
         return 0
     return mtp_block_bytes(path)
 
@@ -2196,20 +2220,29 @@ def _emit_dir(classified, spec, used_ids, out, *, configured=None,
         # folder or an MTP/ in or beside it, a headless target's NextN
         # sidecar there or the one in a marked sibling repo. One in a quant
         # folder scanned without the repo's MTP/ pairs with that one, so
-        # the entry drafts where `gmlx run` on its file does.
+        # the entry drafts where `gmlx run` on its file does. So does a
+        # companion-only model whose header names a head it does not draft
+        # with: with none found it stays on under auto, for the build to
+        # find one, and is plain under `speculative: true`, whose load
+        # would refuse it.
         for mc, c in all_made:
-            dr = None if mc.speculative else _load_companion(mc, c)
+            headed = (mc.speculative and not mc.draft_gguf
+                      and _header_head_unused(c))
+            dr = (None if mc.speculative and not headed
+                  else _load_companion(mc, c))
             if dr is not None:
                 mc.draft_gguf = dr.path
                 mc.speculative = True
                 drafter_kinds.setdefault(dr.path, dr.drafter_kind)
                 unpaired = [d for d in unpaired if d.path != dr.path]
+            elif headed and spec.speculative is True:
+                mc.speculative = False
         # A configured model the scan walked past that names no drafter
         # gets the same one, as a pair the caller writes, where the passes
         # above found none for it.
         for ap in walked:
             mc = configured.get(ap)
-            if mc is None or mc.draft_gguf:
+            if mc is None or mc.draft_gguf or mc.native_mtp:
                 continue
             c = classify_gguf(ap)
             dr = (_load_companion(mc, c)
@@ -2610,6 +2643,13 @@ def _drafter_fits(dr: ClassifiedGguf, mc, c: ClassifiedGguf) -> bool:
             and _arch_table.container_serves(dr.container, c.arch)
             and not (dr.n_embd and c.n_embd and dr.n_embd != c.n_embd)
             and not _head_beats_drafter(dr, c))
+
+
+def _header_head_unused(c: ClassifiedGguf) -> bool:
+    """Whether the model ``c`` declares a head in its header that its load
+    does not draft with: a companion-only family (``companion_only``)."""
+    return c.mtp and companion_only(
+        GGUF_ARCH_TO_MODEL_TYPE.get(c.arch or ""), c.path)
 
 
 def _load_companion(mc, c: ClassifiedGguf) -> ClassifiedGguf | None:

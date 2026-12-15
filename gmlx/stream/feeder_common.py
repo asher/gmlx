@@ -265,11 +265,19 @@ def verify_zero_copy(li: int, entries, fds: dict[str, int]) -> None:
         for d in w.shape[1:]:
             per *= d
         lead = min(w.shape[0], -(-4096 // max(per, 1)))
-        with mx.stream(mx.cpu):
-            sample = w[:lead].reshape(-1)[:min(4096, length)]
+        # The stream on each op, not mx.stream(mx.cpu): that sets the
+        # default device of the whole process, and a GPU engine on another
+        # thread would build its ops on the CPU while it is held.
+        n = min(4096, length)
+        if isinstance(w, mx.array):
+            cpu = mx.cpu
+            sample = mx.split(w, [lead], axis=0, stream=cpu)[0]
+            sample = mx.split(mx.reshape(sample, (-1,), stream=cpu), [n], stream=cpu)[0]
             if sample.dtype == mx.bfloat16:  # numpy has no bfloat16
-                sample = sample.view(mx.uint16)
-            head = bytes(np.array(sample))
+                sample = mx.view(sample, mx.uint16, stream=cpu)
+        else:  # a host array
+            sample = w[:lead].reshape(-1)[:n]
+        head = bytes(np.array(sample))
         if os.pread(fds[path], len(head), off) != head:
             raise RuntimeError(
                 f"layer {li} {kind} stack is not a zero-copy view of its "

@@ -241,9 +241,11 @@ def test_chunk_route_needs_exact_f32_matmul(monkeypatch, capsys):
     assert tg.chunked_gdn_active(a)
     # the answer is cached per device: another device's TF32 verdict does
     # not reach this one
-    monkeypatch.setattr(tg, "_F32_GEMM_EXACT", {"Device(gpu, 0)": False})
+    on = bool(mx.config.get("MLX_ENABLE_TF32", 1))
+    monkeypatch.setattr(tg, "_F32_GEMM_EXACT", {("Device(gpu, 0)", on): False})
     assert tg.chunked_gdn_active(a)
-    monkeypatch.setattr(tg, "_F32_GEMM_EXACT", {str(mx.default_device()): False})
+    monkeypatch.setattr(tg, "_F32_GEMM_EXACT",
+                        {(str(mx.default_device()), on): False})
     monkeypatch.setattr(tg, "_TF32_WARNED", False)
     assert not tg.chunked_gdn_active(a)
     assert not tg.chunked_gdn_active(a)

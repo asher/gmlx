@@ -18,9 +18,9 @@ On the oracle's synthetic 1024 image the bf16 VAE measured 0.0307 and
 55.44 dB; a natural 1024 image measured 0.0103 and 53.46 dB.
 
 The fp32 VAE runs only on chips without TF32, so the fp32 items are gated
-with MLX_ENABLE_TF32=0. MLX reads it once per process, so with TF32 on the
-fp32 items report their numbers as attribution and rerun in a child
-process with TF32 off, which holds the gate. The bf16 items run on the
+with MLX_ENABLE_TF32=0. With TF32 on, the fp32 items report their
+numbers as attribution and rerun in a child process with TF32 off, which
+holds the gate. The bf16 items run on the
 session's numerics. Skipped unless GMLX_TEST_IMAGE_DIR holds the VAE and
 GMLX_IMAGE_FIXTURES the fixture. scripts/image_oracle/check5_z_image_vae.py
 writes it."""

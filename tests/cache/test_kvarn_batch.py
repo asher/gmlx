@@ -242,6 +242,20 @@ def test_batch_decode_all_tail():
 
 
 @needs_kvarn_ops
+def test_a_prefill_mask_is_not_held_by_the_memo():
+    """Only decode routes read the memo. A prefill chunk's mask, (B, 1, N,
+    offset + N), is large at depth, and recorded, an idle engine thread
+    would keep its last ones until the thread ends."""
+    from gmlx.cache import attention
+
+    c = BatchKVarNKVCache([0, 5, 9])
+    wide = c.make_mask(16, window_size=None)
+    assert attention._registered_starts(wide) is None
+    assert id(wide) not in attention._STARTS_MEMO
+    assert attention._registered_starts(c.make_mask(1)) is not None
+
+
+@needs_kvarn_ops
 def test_unregistered_mask_falls_back():
     # A foreign array mask carries nothing the batch route needs: the
     # geometry comes off the cache, so the result matches the reference
@@ -264,11 +278,9 @@ def test_make_mask_registers_starts():
     starts = _registered_starts(mask)
     assert starts is not None
     assert np.array_equal(np.array(starts), [0, 5, 9])
-    # the physical geometry after the pending update, at any width
+    # the physical geometry after the pending update
     geo = _registered_geometry(mask)
     assert np.array_equal(np.array(geo[1]), [1, 1, 1])
-    wide = c.make_mask(4, window_size=None)
-    assert np.array_equal(np.array(_registered_geometry(wide)[1]), [4, 4, 4])
     windowed = c.make_mask(1, window_size=64)
     assert _registered_starts(windowed) is None
 

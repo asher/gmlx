@@ -57,8 +57,8 @@ def test_the_text_tokenizes_to_the_fixture_ids(case):
     assert hashlib.sha256(ids.tobytes()).hexdigest() == row["tokens_sha256"]
 
 
-# The scoring runs in a child process: MLX reads MLX_ENABLE_TF32 once per
-# process, and the float32 head must not run as TF32.
+# The scoring runs in a child process with MLX_ENABLE_TF32=0: the float32
+# head must not run as TF32.
 _CHILD = """
 import json, os, sys
 import mlx.core as mx

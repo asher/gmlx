@@ -16,9 +16,8 @@ product as a float32 product on the dequantized weight, and the stock
 ops. ``assert_all_dense`` holds that no K-quant product ran on a kernel
 there. Every row then matches the oracle to a few parts in a million and
 the gate is EXACT_TOL, so a wrong model fails it at any size of fault
-that matters. MLX reads MLX_ENABLE_TF32 once per process and the kernel
-routes of ``gmlx.image.ops`` are set at import, so a test that needs the
-exact path reruns itself in a child process through ``rerun_exact``.
+that matters. The kernel routes of ``gmlx.image.ops`` are set at
+import, so a test that needs the exact path reruns itself in a child process through ``rerun_exact``.
 
 The product gate runs the path a request takes, in the activation dtype
 on the kernels the build has. It holds every block row, the free-running
@@ -261,9 +260,9 @@ def thin(m: dict, rows: dict | None, vel: dict, free: dict | None = None,
 # The exact path.
 
 def tf32() -> bool:
-    """Whether this process multiplies float32 at TF32 precision, as
-    measured: MLX reads MLX_ENABLE_TF32 once, so the variable set after
-    the first product says nothing of the process."""
+    """Whether this thread multiplies float32 at TF32 precision now, as
+    measured: the environment variable says nothing once MLX has read
+    the switch, and mx.config can change it."""
     from gmlx.image.float32 import f32_products_exact
 
     return not f32_products_exact()

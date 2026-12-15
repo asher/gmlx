@@ -623,26 +623,40 @@ def _sinc_resample_kernel(
     base_freq = min(orig, new) * rolloff
     width = math.ceil(lowpass_filter_width * orig / base_freq)
 
-    with mx.stream(mx.cpu):
-        orig_value = mx.array(orig, dtype=mx.float64)
-        base_value = mx.array(base_freq, dtype=mx.float64)
-        indices = mx.arange(-width, width + orig, dtype=mx.float64)[None, None]
-        indices = indices / orig_value
-        # TorchAudio constructs this arange at the default float32 dtype even
-        # though `indices` is float64. Preserve that rounding before promotion.
-        phases = mx.arange(0, -new, -1, dtype=mx.float32)[:, None, None]
-        phases = (phases / new).astype(mx.float64)
-        time = (phases + indices) * base_value
-        time = mx.clip(time, -lowpass_filter_width, lowpass_filter_width)
-        window_scale = mx.array(
-            math.pi / lowpass_filter_width / 2,
-            dtype=mx.float64,
-        )
-        window = mx.cos(time * window_scale) ** 2
-        time = time * mx.array(math.pi, dtype=mx.float64)
-        sinc = mx.where(mx.abs(time) < 1e-12, 1.0, mx.sin(time) / time)
-        kernel = (sinc * window * (base_value / orig_value)).astype(mx.float32)
-        mx.eval(kernel)
+    # gmlx: float64 runs on the CPU only. Each op names the CPU stream: a scope
+    # would move the default device of the whole process, and with it
+    # other threads' work.
+    cpu = mx.cpu
+    orig_value = mx.array(orig, dtype=mx.float64)
+    base_value = mx.array(base_freq, dtype=mx.float64)
+    indices = mx.expand_dims(
+        mx.arange(-width, width + orig, dtype=mx.float64, stream=cpu), (0, 1),
+        stream=cpu)
+    indices = mx.divide(indices, orig_value, stream=cpu)
+    # TorchAudio constructs this arange at the default float32 dtype even
+    # though `indices` is float64. Preserve that rounding before promotion.
+    phases = mx.expand_dims(mx.arange(0, -new, -1, dtype=mx.float32, stream=cpu),
+                            (1, 2), stream=cpu)
+    phases = mx.divide(phases, new, stream=cpu).astype(mx.float64, stream=cpu)
+    time = mx.multiply(mx.add(phases, indices, stream=cpu), base_value, stream=cpu)
+    time = mx.clip(time, -lowpass_filter_width, lowpass_filter_width, stream=cpu)
+    window_scale = mx.array(
+        math.pi / lowpass_filter_width / 2,
+        dtype=mx.float64,
+    )
+    window = mx.power(mx.cos(mx.multiply(time, window_scale, stream=cpu), stream=cpu),
+                      2, stream=cpu)
+    time = mx.multiply(time, mx.array(math.pi, dtype=mx.float64), stream=cpu)
+    sinc = mx.where(
+        mx.less(mx.abs(time, stream=cpu), 1e-12, stream=cpu),
+        1.0,
+        mx.divide(mx.sin(time, stream=cpu), time, stream=cpu),
+        stream=cpu,
+    )
+    scale = mx.divide(base_value, orig_value, stream=cpu)
+    kernel = mx.multiply(mx.multiply(sinc, window, stream=cpu), scale,
+                         stream=cpu).astype(mx.float32, stream=cpu)
+    mx.eval(kernel)
     # MLX Conv1d expects [out_channels, kernel_size, in_channels].
     return kernel[:, 0, :, None], width, orig, new
 
