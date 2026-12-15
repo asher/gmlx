@@ -819,9 +819,9 @@ def _dspark(path, seed: int) -> str:
 
 @pytest.mark.parametrize("part", ["drafter", "speech companion"])
 def test_a_push_never_changes_a_file_the_load_of_a_model_id_finds(pushing, part):
-    """No drafter is named for DeepSeek V4, and its load takes the DSpark
-    companion in MTP/; Granite Switch's load takes the speech companion
-    beside it. A second one pushed beside the model would be taken in its
+    """DeepSeek V4's load takes the DSpark companion in MTP/, which the
+    scan names as its drafter; Granite Switch's load takes the speech
+    companion beside it. A second one pushed beside the model would be taken in its
     place: the push is refused with the file the load takes now."""
     p = pushing
     if part == "drafter":
@@ -836,7 +836,9 @@ def test_a_push_never_changes_a_file_the_load_of_a_model_id_finds(pushing, part)
     cfg = _served_by(p, [p.folder])
     [mid] = [k for k, m in cfg.models.items()
              if os.path.realpath(m.path) == os.path.realpath(target)]
-    assert cfg.models[mid].draft_gguf is None
+    draft = cfg.models[mid].draft_gguf
+    assert (os.path.realpath(draft) if draft else None) == \
+        (os.path.realpath(there) if part == "drafter" else None)
     name = os.path.basename(src)
     with pytest.raises(ClusterRemoteError) as e:
         _send(p, src)

@@ -3133,7 +3133,7 @@ def test_a_found_dfly2_companion_holds_the_experts_as_a_named_one(
         return SimpleNamespace(fits=True)
 
     monkeypatch.setattr(bmod, "check_wire_with_tables", check)
-    monkeypatch.setattr(bmod, "settled_wire_check", lambda f: f())
+    monkeypatch.setattr(bmod, "settled_wire_check", lambda f, **k: f())
     _proxy, pool, _ = make_pool(64, {"hy4.gguf": 10})
     spec = SimpleNamespace(effective_adapters=lambda: (), stream=None,
                            mmproj=None, speculative=True,
