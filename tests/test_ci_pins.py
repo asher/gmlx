@@ -187,7 +187,7 @@ def _yaml(name: str) -> dict:
     return yaml.safe_load((_WORKFLOWS / name).read_text())
 
 
-@pytest.mark.parametrize("job", ["test", "stress"])
+@pytest.mark.parametrize("job", ["test", "stress", "comfyui-pack"])
 def test_the_install_step_pins_uv_and_targets_setup_python(job):
     """uv is pinned before it runs, and every uv install passes --python so
     it targets the setup-python interpreter rather than PATH's first python."""
@@ -290,7 +290,7 @@ def test_summary_job_merges_314_shards_and_uploads_baseline():
     upload junit-3.14 as the baseline, overwrite artifacts on re-runs, and
     check out scripts/ci_tests.py even after an upstream cancellation."""
     jobs = _yaml("test.yml")["jobs"]
-    for job_name in ("test", "test-summary"):
+    for job_name in ("test", "test-summary", "comfyui-pack"):
         uploads = [s for s in jobs[job_name]["steps"]
                    if str(s.get("uses", "")).startswith("actions/upload-artifact")]
         assert uploads and all(u["with"].get("overwrite") is True for u in uploads), job_name
