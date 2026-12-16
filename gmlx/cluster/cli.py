@@ -736,8 +736,10 @@ def _after_first_pairing(config_path: str | None) -> None:
             state = _cluster_of(host, port, _config_api_key(_run_config(run)))
         except Exception:  # noqa: BLE001 - a server that does not say is named
             state = None
-        if state is not None and (state["enabled"]
-                                  or state["reason"] != "no peer is paired"):
+        # A store that could not be read at start reads now: pair just wrote it.
+        if state is not None and (state["enabled"] or not (
+                state["reason"] == "no peer is paired"
+                or str(state["reason"]).startswith("the pairing store could not be read"))):
             continue
         if run.get("managed_by") == "launchd":
             label = run.get("label") or lifecycle._label(host, port)

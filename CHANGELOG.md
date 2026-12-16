@@ -10,8 +10,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Two Macs joined by a Thunderbolt cable and paired with `gmlx cluster pair`
   split a model too big for one of them, and `gmlx serve` runs it.
-- The first pairing gives the gmlx menu bar app the Local Network permission.
-  macOS then asks once more for its microphone and notification permissions.
+- The first pairing lets the gmlx menu bar app ask for the Local Network
+  permission, and macOS asks once more for its microphone and notifications.
 - A split model keeps its vision for Qwen3-VL, Qwen3-Omni, Kimi K2.5,
   MiniMax M3, Pixtral and Llava: the Mac that coordinates runs the tower.
 - `cluster.coordinate: never` keeps a Mac from splitting its own models,

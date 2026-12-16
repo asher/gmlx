@@ -424,8 +424,8 @@ nothing: at each reload (`POST /v1/reload` or SIGHUP) it reads the store
 again (`patches.cluster.recheck`) and starts its cluster once a peer is
 paired. The first pairing on a Mac signals no server: it builds the menu
 bar app again (`lifecycle.refresh_menubar_bundle`) and names each live
-runfile's server whose `GET /v1/cluster` does not answer or says "no
-peer is paired" with `gmlx restart --port N` (`--host H` when it is
+runfile's server whose `GET /v1/cluster` does not answer, says "no
+peer is paired" or names an unreadable pairing store with `gmlx restart --port N` (`--host H` when it is
 not bound to 127.0.0.1, as `auto_target` reads an explicit `--port` as
 127.0.0.1), and a launchd one with its `launchctl kickstart -k` alone,
 as `gmlx restart` refuses it (`cli._after_first_pairing`). A terminal
@@ -1051,8 +1051,7 @@ number without a split:
   Mac's headroom: while a split model's forward or its prefill sizing
   runs on the thread (`memory.bound`, let go of at the end), the least
   of it and each follower's last headroom; anywhere else, the local
-  figure. The prefill caps read it. The admission projection reads the
-  local figure, and the followers' through `memory.worst_node`. The governor reads
+  figure. The prefill caps read it. The governor reads
   `headroom_bytes`, this Mac's alone: it sheds and evicts only here, so
   a short follower never makes it shed this Mac's rows or peer bytes.
 - `project_admission` reads `memory.split_admission`. Each follower

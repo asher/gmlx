@@ -1252,7 +1252,9 @@ def test_the_first_pairing_names_each_server_s_restart(monkeypatch, capsys, tmp_
     states = {8080: {"enabled": False, "reason": "no peer is paired"}, 8081: None,
               8082: {"enabled": True, "reason": None},
               8083: {"enabled": False, "reason": "cluster.enabled is false"},
-              8084: {"enabled": False, "reason": "GMLX_CLUSTER=0"}}
+              8084: {"enabled": False, "reason": "GMLX_CLUSTER=0"},
+              8085: {"enabled": False,
+                     "reason": "the pairing store could not be read: bad json"}}
 
     def cluster_of(host, port, api_key=None):
         asked.append((port, api_key))
@@ -1266,17 +1268,19 @@ def test_the_first_pairing_names_each_server_s_restart(monkeypatch, capsys, tmp_
         [{"host": "127.0.0.1", "port": 8080, "pid": 41, "config_abspath": str(keyed)},
          {"host": "::", "port": 8081, "managed_by": "launchd",
           "label": "com.gmlx.serve.server.x"},
-         *({"host": "127.0.0.1", "port": p, "pid": p} for p in (8082, 8083, 8084))], []))
+         *({"host": "127.0.0.1", "port": p, "pid": p} for p in (8082, 8083, 8084, 8085))], []))
     config = _config(tmp_path, enabled=True)
     _no_local_server["after"](config)
     out = capsys.readouterr().out
     assert built == [True] and signalled == []
     assert asked == [(8080, "sk-test"), (8081, None), (8082, None), (8083, None),
-                     (8084, None)]
+                     (8084, None), (8085, None)]
     assert out == ("restart the gmlx server at 127.0.0.1:8080 so it starts its cluster: "
                    "gmlx restart --port 8080\n"
                    "restart the gmlx server at [::]:8081 so it starts its cluster: "
                    f"launchctl kickstart -k gui/{os.getuid()}/com.gmlx.serve.server.x\n"
+                   "restart the gmlx server at 127.0.0.1:8085 so it starts its cluster: "
+                   "gmlx restart --port 8085\n"
                    + _TERMINAL_LINE)
     monkeypatch.setattr(lifecycle, "classify_runs", lambda: ([], []))
     _no_local_server["after"](None)

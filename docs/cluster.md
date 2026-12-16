@@ -55,9 +55,9 @@ cluster off. Both pair commands end a first pairing by naming the
 restart that starts it: `gmlx restart --port N`, with `--host H` for a
 server bound to an address other than 127.0.0.1, for each background or
 `gmlx service` server on this Mac, or the `launchctl kickstart -k`
-command for a `--headless` one. A server that says its cluster already
-runs, or is off by `cluster.enabled: false` or `GMLX_CLUSTER=0`, is not
-named. gmlx cannot see a `gmlx serve` in a
+command for a `--headless` one. A server whose cluster already runs, or
+is off for another reason such as `cluster.enabled: false` or
+`GMLX_CLUSTER=0`, is not named. gmlx cannot see a `gmlx serve` in a
 terminal, so one line always says to stop it and start it again. A reload of the server,
 `POST /v1/reload` or `kill -HUP`, also starts its cluster.
 

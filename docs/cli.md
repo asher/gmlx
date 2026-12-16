@@ -1406,7 +1406,7 @@ pairing `pair` names each background or service server on this Mac with
 the `gmlx restart --port N` (with `--host H` for a server bound to
 another address) that starts its cluster, or the `launchctl kickstart -k`
 command for a `--headless` service. A server whose cluster runs, or is
-off by its config or `GMLX_CLUSTER=0`, is not named. A `gmlx serve` in a terminal writes
+off for another reason such as its config or `GMLX_CLUSTER=0`, is not named. A `gmlx serve` in a terminal writes
 no runfile, so one line always says to stop it and start it again.
 Where the gmlx menu bar app is on disk, `pair` also gives it the Local
 Network keys, which macOS reads at the menu bar's next start
