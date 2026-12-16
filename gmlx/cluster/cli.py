@@ -293,20 +293,29 @@ def _own_address(host: str) -> bool:
     return True
 
 
+def _asked_at(host) -> str:
+    """Where a status asked at ``host`` reads the server: "::" at ::1, as
+    a server bound to "::" answers IPv6 alone, and every other address of
+    every family at 127.0.0.1."""
+    if host == "::":
+        return "::1"
+    return "127.0.0.1" if host in (None, *_ANY_HOST) else host
+
+
 def _run_answers(run_host, host: str) -> int:
     """How well a runfile's bind ``run_host`` matches the ``host`` a
     status asked at: 3 the same, 2 another name of this Mac's loopback,
     1 a server bound to every address that answers there or one asked at
-    every address, 0 none. A status asked at every address reads
-    127.0.0.1, a server bound to every address answers at each address
-    of this Mac, and a bind of one address family never answers the
+    every address, 0 none. A status reads the address :func:`_asked_at`
+    gives, a server bound to every address answers at each address of
+    this Mac, and a bind of one address family never answers the
     other."""
     run_host = run_host or "127.0.0.1"
-    if run_host == host:
-        return 3
-    asked = "127.0.0.1" if host in _ANY_HOST else host
+    asked = _asked_at(host)
     if not _families(run_host) & _families(asked):
         return 0
+    if run_host == host:
+        return 3
     if asked not in _LOOPBACK:
         return 1 if run_host in _ANY_HOST and _own_address(asked) else 0
     if run_host in _LOOPBACK:
@@ -326,16 +335,27 @@ def _restart_for(host: str, port: int) -> str:
         live = []
     best, found = 0, None
     for run in live:
-        try:
-            same_port = int(run.get("port") or 0) == port
-        except (TypeError, ValueError):
-            continue
-        score = _run_answers(run.get("host"), host) if same_port else 0
+        bind = _run_bind(run)
+        score = _run_answers(bind[0], host) if bind is not None and bind[1] == port else 0
         if score > best:
-            best, found = score, run
+            best, found = score, (run, bind[0])
     if found is None:
         return _STOP_START
-    return _restart_how(found, found.get("host") or "127.0.0.1", port)
+    return _restart_how(found[0], found[1], port)
+
+
+def _run_bind(run) -> tuple[str, int] | None:
+    """``(host, port)`` a runfile records, the host 127.0.0.1 when it
+    names none, or None for one a hand edit left without a host or port
+    that reads."""
+    host = run.get("host") or "127.0.0.1"
+    if not isinstance(host, str):
+        return None
+    try:
+        port = int(run.get("port") or 0)
+    except (TypeError, ValueError):
+        return None
+    return host, port
 
 
 def _cluster_of(host, port: int, api_key: str | None = None) -> dict | None:
@@ -348,8 +368,7 @@ def _cluster_of(host, port: int, api_key: str | None = None) -> dict | None:
     from gmlx.serve import lifecycle
 
     try:
-        host = "127.0.0.1" if host in (None, "", "0.0.0.0", "::") else host
-        where = lifecycle.host_port(host, port)
+        where = lifecycle.host_port(_asked_at(host), port)
         key = os.environ.get("GMLX_API_KEY") or api_key
         doc = lifecycle.get_json(f"http://{where}/v1/cluster", api_key=key, timeout=5.0)
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError,
@@ -859,7 +878,10 @@ def _after_first_pairing(config_path: str | None) -> None:
     except Exception:  # noqa: BLE001 - the pairing is stored; this is advice
         live = []
     for run in live:
-        host, port = run.get("host") or "127.0.0.1", int(run.get("port") or 0)
+        bind = _run_bind(run)
+        if bind is None:
+            continue
+        host, port = bind
         try:
             state = _cluster_of(host, port, _config_api_key(_run_config(run)))
         except Exception:  # noqa: BLE001 - a server that does not say is named
