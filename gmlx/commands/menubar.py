@@ -1124,19 +1124,25 @@ class _MenuBarApp:
         unsays the keys line in it if this raises before it is posted."""
         if run and run.get("managed_by") == "launchd":
             label = run.get("label") or lifecycle._label(host, port)
-            # The kickstart adds no keys to the app either. As
-            # lifecycle.restart does, a menu bar that runs as the app
-            # says the step that adds them, and one that does not
-            # adds them before the server starts again.
-            cluster = (lifecycle.cluster_setting(run.get("config_abspath"))
-                       if lifecycle.app_keys_may_be_missing() else None)
-            lifecycle.refresh_menubar_bundle(cluster, out=err, host=host, port=port)
+            # The kickstart adds no keys to the app either. Where the
+            # cluster runs and the app lacks them, a menu bar that runs
+            # as the app says the step that adds them, and one that does
+            # not adds them before the server starts again. Elsewhere
+            # the bundle is left as it is.
+            if lifecycle.app_keys_may_be_missing():
+                cluster = lifecycle.cluster_setting(run.get("config_abspath"))
+                if lifecycle.procname._cluster_wanted(cluster):
+                    lifecycle.refresh_menubar_bundle(cluster, out=err,
+                                                     host=host, port=port)
             subprocess.run(
                 [LAUNCHCTL, "kickstart", "-k", f"gui/{os.getuid()}/{label}"],
                 capture_output=True)
-            print(err.getvalue(), end="", file=sys.stderr)
-            if keys in err.getvalue():
-                self._notification("gmlx", "The server restarted", keys_text(keys))
+            text = err.getvalue()
+            if text:
+                print(text, end="", file=sys.stderr)
+                self._notification("gmlx", "The server restarted",
+                                   keys_text(keys) if keys in text
+                                   else notification_text(text))
             return
         # A refused restart keeps the server running and says why, and
         # its first sentence names the step. A start that fails after

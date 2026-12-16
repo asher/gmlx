@@ -1191,7 +1191,8 @@ def test_a_launchd_restart_from_a_menu_bar_not_run_as_the_app_adds_the_keys(
         monkeypatch, tmp_path):
     """A menu bar that does not run as the gmlx app builds it again before
     the kickstart, as gmlx restart does, so the server launchd starts again
-    has the keys, and it posts no line that says it cannot add them."""
+    has the keys. It posts the line that says when macOS asks, as on main,
+    and no line that says it cannot add them."""
     import json
     import subprocess
     import sys
@@ -1228,7 +1229,52 @@ def test_a_launchd_restart_from_a_menu_bar_not_run_as_the_app_adds_the_keys(
     app._rumps = types.SimpleNamespace(notification=lambda *a: posted.append(a))
     app._restart()
     assert order == [("build", True), "kickstart"]
-    assert posted == [] and keys
+    assert keys and [p[:2] for p in posted] == [("gmlx", "The server restarted")]
+    assert posted[0][2].startswith("The gmlx app can now use the local network")
+
+
+@pytest.mark.parametrize("state", ["no peer", "keys in the app"])
+def test_a_launchd_restart_leaves_the_app_as_it_is_where_it_adds_no_keys(
+        monkeypatch, tmp_path, state):
+    """With no peer and cluster.enabled unset, or with the keys already in
+    the app, a launchd Restart from a menu bar not run as the app only
+    kickstarts the server: the bundle is not built or signed again."""
+    import json
+    import subprocess
+    import sys
+    import threading
+
+    import gmlx.serve.lifecycle as lifecycle
+
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    monkeypatch.setattr(lifecycle, "_APP_KEYS_MISSING_SAID", False)
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(lifecycle.procname, "cluster_keys_in_bundle",
+                        lambda: state == "keys in the app")
+    monkeypatch.setattr(lifecycle.procname, "runs_bundle", lambda: False)
+    monkeypatch.setattr(lifecycle.procname, "_cluster_wanted",
+                        lambda enabled: state == "keys in the app")
+    order = []
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle",
+                        lambda cluster=None: order.append("build"))
+    config = tmp_path / "gmlx.yaml"
+    config.write_text(json.dumps({}))
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: order.append(argv[1]))
+    monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(
+        AppHelper=types.SimpleNamespace(callAfter=lambda fn: fn())))
+    posted = []
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.host, app.port = "127.0.0.1", 8080
+    app._notify = mb.DownNotifier()
+    app._runinfo = lambda: {"managed_by": "launchd", "label": "com.example.gmlx",
+                            "config_abspath": str(config)}
+    app._spawn = lambda fn: fn()
+    app._restarting = threading.Event()
+    app._rumps = types.SimpleNamespace(notification=lambda *a: posted.append(a))
+    app._restart()
+    assert order == ["kickstart"] and posted == []
 
 
 def test_a_restart_that_raises_leaves_the_keys_step_for_the_next_restart(monkeypatch):
