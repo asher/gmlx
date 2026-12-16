@@ -174,10 +174,11 @@ def addresses(host: str, interface: str, seconds: float = 3.0) -> list[Address]:
 # a pipe from this process, reads end of file, as it does when this
 # process exits however it exits, so no advert outlives it. The shell
 # leads a process group of its own, so a Ctrl-C or Ctrl-\ to the
-# terminal's leaves both to this process, and a stop that has to SIGKILL
-# the shell kills dns-sd with it.
+# terminal's leaves both to this process, and a stop's SIGTERM and
+# SIGKILL go to the group, so they reach dns-sd too, even before the
+# shell's TERM trap is set.
 _TIED = ("trap '' INT QUIT; \"$0\" \"$@\" </dev/null & c=$!; "
-         "trap 'kill $c 2>/dev/null; exit 0' TERM HUP; "
+         "trap 'kill $c 2>/dev/null; wait $c; exit 0' TERM HUP; "
          "read -r _; kill $c 2>/dev/null; wait $c")
 
 
@@ -201,9 +202,9 @@ class Advertisement:
     def stop(self, timeout: float = 10.0) -> None:
         """Close the pipe, which stops dns-sd, and wait for the shell, at
         most ``timeout`` and a fifth of a second in all: half of the time
-        before a SIGTERM, which the shell passes on to dns-sd, and the rest,
-        at least a fifth of a second, before a SIGKILL to the shell and
-        dns-sd both."""
+        before a SIGTERM to the shell and dns-sd both, and the rest, at
+        least a fifth of a second, before a SIGKILL to what is left of
+        their group."""
         due = time.monotonic() + max(timeout, 0.0)
         with contextlib.suppress(OSError):
             self.proc.stdin.close()
@@ -211,13 +212,15 @@ class Advertisement:
             self.proc.wait(timeout=max(timeout, 0.0) / 2)
             return
         except subprocess.TimeoutExpired:
-            self.proc.terminate()
-        try:
-            self.proc.wait(timeout=max(_TERM_FLOOR_S, due - time.monotonic()))
-        except subprocess.TimeoutExpired:
             with contextlib.suppress(OSError):
-                os.killpg(self.proc.pid, signal.SIGKILL)
-            self.proc.wait()
+                os.killpg(self.proc.pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.proc.wait(timeout=max(_TERM_FLOOR_S, due - time.monotonic()))
+        # Also once the shell ended: a dns-sd it forked as the SIGTERM went
+        # out missed it, and its group id is not reused while it runs.
+        with contextlib.suppress(OSError):
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        self.proc.wait()
 
 
 def advertise(instance: str, port: int, interface: str, txt: dict) -> Advertisement | None:

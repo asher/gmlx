@@ -193,34 +193,40 @@ def test_an_advert_ends_with_a_process_that_dies_without_its_stop(tmp_path, sig)
         proc.wait()
 
 
-def test_a_lookup_keeps_every_registration_of_a_name():
-    """A server's advert and a pairing's under one name both read."""
-    two = LOOKUP + LOOKUP.splitlines()[3].replace("Flags: 1", "Flags: 0") + "\n node=4f2a proto=1\n"
-    rows = discovery.parse_lookup(two)
-    assert [r.txt.get("pairing") for r in rows] == ["1", None]
+def test_a_resolve_returns_a_pairing_listed_after_a_server_advert_of_its_name(monkeypatch):
+    lines = LOOKUP.splitlines()
+    server = lines[3].replace("Flags: 1", "Flags: 0")
+    text = "\n".join([*lines[:3], server, " node=4f2a proto=1", *lines[3:]]) + "\n"
+    monkeypatch.setattr(discovery, "_run", lambda args, seconds: text)
+    rows = discovery.resolve("Mac Studio (2)", "bridge0")
+    assert [r.txt.get("pairing") for r in rows] == [None, "1"]
 
 
 def test_an_advert_ends_with_a_ctrl_backslash_to_its_terminal(tmp_path):
     """Ctrl-\\ sends SIGQUIT to the terminal's process group: the process
     ends, and its advert with it."""
     fake = _stand_in(tmp_path)
-    code = ("import sys, time\nfrom gmlx.cluster import discovery\n"
+    # A terminal's process has SIGQUIT at its default; a pytest started in
+    # the background by a shell that is not interactive has it ignored.
+    code = ("import signal, sys, time\nsignal.signal(signal.SIGQUIT, signal.SIG_DFL)\n"
+            "from gmlx.cluster import discovery\n"
             f"discovery.DNS_SD = {str(fake)!r}\n"
             "a = discovery.advertise('studio', 8790, 'bridge0', {'pairing': '1'})\n"
             "print('up', flush=True)\ntime.sleep(600)\n")
     proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
                             start_new_session=True)
-    pid = None
+    pid = gone = None
     try:
         assert proc.stdout.readline().strip() == "up"
         pid, _ = _pid_of(tmp_path)
         os.killpg(proc.pid, signal.SIGQUIT)
         proc.wait(30)
-        assert _gone(pid), "the advert outlived its process"
+        gone = _gone(pid)
+        assert gone, "the advert outlived its process"
     finally:
         proc.kill()
         proc.wait()
-        if pid is not None:
+        if pid is not None and not gone:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
 
@@ -244,6 +250,7 @@ def test_an_advert_stop_keeps_to_its_time(tmp_path, monkeypatch, budget):
         waits.append(timeout)
         return real_wait(timeout)
     adv.proc.wait = wait
+    gone = False
     try:
         adv.stop(budget)
         assert adv.proc.returncode is not None
@@ -251,9 +258,58 @@ def test_an_advert_stop_keeps_to_its_time(tmp_path, monkeypatch, budget):
         # floor after the SIGTERM in all.
         assert waits[-1] is None
         assert sum(waits[:-1]) <= budget + discovery._TERM_FLOOR_S + 1e-9
-        assert _gone(pid), "dns-sd outlived the stop of its advert"
+        gone = _gone(pid)
+        assert gone, "dns-sd outlived the stop of its advert"
     finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
+        if not gone:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
         adv.proc.kill()
         adv.proc.wait()
+
+
+def _group_gone(pgid: int, seconds: float = 10) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _stop_leaves_nothing(adv) -> bool:
+    gone = False
+    try:
+        adv.stop(0.0)
+        gone = _group_gone(adv.proc.pid)
+    finally:
+        if not gone:
+            with contextlib.suppress(OSError):
+                os.killpg(adv.proc.pid, signal.SIGKILL)
+    return gone
+
+
+def test_an_advert_stopped_before_its_shell_sets_its_trap_leaves_no_dns_sd(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(discovery, "DNS_SD", str(_stand_in(tmp_path)))
+    late = discovery._TIED.replace("c=$!; ", "c=$!; sleep 5; ", 1)
+    assert late != discovery._TIED
+    monkeypatch.setattr(discovery, "_TIED", late)
+    adv = discovery.advertise("studio", 8790, "bridge0", {})
+    _pid_of(tmp_path)
+    assert _stop_leaves_nothing(adv), "dns-sd outlived the stop of its advert"
+
+
+def test_an_advert_stopped_right_after_its_start_leaves_no_dns_sd(tmp_path, monkeypatch):
+    fake = tmp_path / "dns-sd"
+    fake.write_text("#!/bin/sh\nexec sleep 600\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(discovery, "DNS_SD", str(fake))
+    left = 0
+    for i in range(60):
+        adv = discovery.advertise("studio", 8790, "bridge0", {})
+        time.sleep((i % 10) / 1000)
+        left += not _stop_leaves_nothing(adv)
+    assert left == 0, f"{left} of 60 stops left dns-sd running"
