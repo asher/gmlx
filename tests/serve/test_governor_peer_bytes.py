@@ -643,7 +643,8 @@ def test_a_first_floor_dip_frees_its_deficit_from_peer_bytes(rig, raised):
     """The tick's first sample under the kernel floor sheds its deficit by
     bytes: the snapshot covers it and the registered caches stay whole.
     At wired limit 0, as a streamed model pins it, the order is the same:
-    peer snapshots first, then the local caches."""
+    peer snapshots first, then the local caches. The kernel's second read
+    gains only the bytes the shed freed."""
     rig.mp.setattr(gov, "_wired_limit_raised", lambda: raised)
     rig.mp.setattr(gov, "_ARMED_FLOOR", gov._ARMED_FLOOR)
     rig.mp.setitem(gov._STATS, "kernel_floor", gov._STATS.get("kernel_floor"))
@@ -651,14 +652,20 @@ def test_a_first_floor_dip_frees_its_deficit_from_peer_bytes(rig, raised):
     store, _ = _peers(rig, snaps=(3, 1))
     reg = _Registered(1)
     rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
-    unw = iter([3.5e9, 6e9])
-    rig.mp.setattr(gov, "_kernel_unwired", lambda: next(unw))
+    held0 = store.nbytes() + reg.held
+
+    def kernel_unwired():
+        return 3.5e9 + held0 - store.nbytes() - reg.held
+    rig.mp.setattr(gov, "_kernel_unwired", kernel_unwired)
     rig.mp.setattr(gov, "_headroom_and_ws", lambda margin: (50 * GB, 100e9))
     g = FakeGen(rows=1)
     st = gov._state(g)
     gov._governor_tick(g)
-    assert st.band == gov.RED
     assert reg.asked == [] and store.held == [1 * GB]
+    assert st.kernel_last == 3.5e9 + 3 * GB
+    assert gov._STATS["last_action"] == (
+        f"kernel floor reclaim freed {3 * GB / 1e9:.2f} GB")
+    assert st.band == gov.RED
 
 
 def test_a_full_shed_takes_every_peer_byte_and_every_cache(rig):
