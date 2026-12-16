@@ -49,7 +49,17 @@ PREAUTH_META_MAX = 64 << 10
 # The JSON meta of any frame after AUTH. Tensors travel as payload, so meta
 # stays small.
 META_MAX = 4 << 20
+# A payload up to this size is taken without reading this Mac's free
+# memory: no Mac that runs a model lacks it, and the read costs a few
+# microseconds on every decode FORWARD.
+ROOM_FREE_MAX = 1 << 20
+# A received tensor must become a numpy and an MLX array: MLX holds each
+# dim in 32 bits, and an empty tensor's shape, its zero dims read as 1,
+# spans at most SHAPE_BYTES_MAX bytes.
+DIM_MAX = (1 << 31) - 1
+SHAPE_BYTES_MAX = 1 << 48
 
+_SHOWN = 200
 _U16 = 0xFFFF
 _U32 = 0xFFFFFFFF
 _U64 = (1 << 64) - 1
@@ -317,8 +327,10 @@ def continue_state(frame: Frame) -> tuple[str, int]:
     nbytes = meta.get("bytes")
     if state not in CONTINUE_STATES or not isinstance(nbytes, int) \
             or isinstance(nbytes, bool) or nbytes < 0:
+        # The peer's values, cut: a meta may hold megabytes.
         raise ClusterProtocolError(
-            f"a CONTINUE frame carries a state and a byte count, got {meta!r}")
+            f"a CONTINUE frame carries a state and a byte count, got state "
+            f"{repr(state)[:_SHOWN]} and a byte count of type {type(nbytes).__name__}")
     return state, nbytes
 
 
@@ -398,6 +410,16 @@ def parse_header(buf) -> Header:
     return Header(op, flags, n, seq, model, status, handle, meta_len, aux, payload_len)
 
 
+def _check_makeable(dtype: int, shape: tuple, n: int) -> None:
+    """Refuse a descriptor no array can take. Only an empty tensor or one
+    past DIM_MAX bytes can break the bounds, so a parse checks only those."""
+    if any(d > DIM_MAX for d in shape):
+        raise ClusterProtocolError(f"a tensor of shape {shape} has a dim past {DIM_MAX}")
+    if not n and nbytes_of(dtype, [d or 1 for d in shape]) > SHAPE_BYTES_MAX:
+        raise ClusterProtocolError(f"an empty tensor of shape {shape} spans too many "
+                                   "elements")
+
+
 def parse_body(header: Header, body) -> tuple[list, Stats | None, dict | None]:
     """Descriptors, stats and meta from the bytes after the header. Raises
     when the descriptors do not add up to ``payload_len``."""
@@ -418,6 +440,8 @@ def parse_body(header: Header, body) -> tuple[list, Stats | None, dict | None]:
             raise ClusterProtocolError("a tensor descriptor sets dims past its ndim")
         shape = tuple(dims[:ndim])
         n = nbytes_of(dtype, shape)
+        if not n or n > DIM_MAX:
+            _check_makeable(dtype, shape, n)
         total += n
         descs.append((role, dtype, shape, n))
     if total != header.payload_len:
@@ -472,9 +496,9 @@ def build(header: Header, descs: list, stats, meta, payload) -> Frame:
 def check_limits(header: Header, *, preauth: bool = False,
                  payload_room: Callable[[], int] | None = None) -> None:
     """Refuse a frame past this node's limits, from its header alone.
-    ``payload_room()`` is the most payload bytes the receiver can hold; a
-    frame past it raises ClusterFrameTooLarge, every other breach
-    ClusterProtocolError."""
+    ``payload_room()`` is the most payload bytes the receiver can hold,
+    read for a payload past ``ROOM_FREE_MAX``; a frame past it raises
+    ClusterFrameTooLarge, every other breach ClusterProtocolError."""
     if preauth:
         if header.n_tensors or header.payload_len or header.meta_len > PREAUTH_META_MAX:
             raise ClusterProtocolError(
@@ -486,7 +510,7 @@ def check_limits(header: Header, *, preauth: bool = False,
             f"frame meta of {header.meta_len} bytes, past the {META_MAX}-byte limit")
     if (header.n_tensors or header.payload_len) and (header.op & ~REPLY) in NO_PAYLOAD_OPS:
         raise ClusterProtocolError(f"{op_name(header.op)} carries no tensors")
-    if header.payload_len and payload_room is not None:
+    if header.payload_len > ROOM_FREE_MAX and payload_room is not None:
         room = int(payload_room())
         if header.payload_len > room:
             raise ClusterFrameTooLarge(
