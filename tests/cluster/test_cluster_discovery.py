@@ -128,7 +128,7 @@ def test_dns_sd_output_that_is_not_utf8_reads_with_replacement(tmp_path, monkeyp
                      b"studio\\n'\n")
     fake.chmod(0o755)
     monkeypatch.setattr(discovery, "DNS_SD", str(fake))
-    assert discovery.browse("bridge0", 1) == ["bad�name", "studio"]
+    assert discovery.browse("bridge0", 1) == ["bad\ufffdname", "studio"]
 
 
 def _stand_in(tmp_path):
