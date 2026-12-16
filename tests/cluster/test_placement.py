@@ -350,6 +350,101 @@ def test_a_peer_offer_is_quoted_or_estimated_from_its_ram():
     assert plan.placements[1].estimated
 
 
+@pytest.mark.parametrize("stat", [
+    {"offer_bytes": "64GB"}, {"offer_bytes": [1]}, {"offer_bytes": True},
+    {"offer_bytes": -5}, {"offer_bytes": 10**400}, {"offer_bytes": float("nan")},
+    {"ram": "abc"}, {"ram": {"gb": 64}}, {"ram": 10**400},
+])
+def test_a_peer_offer_that_is_not_a_byte_count_is_refused(stat):
+    """A peer's room or RAM the planner cannot price raises ValueError,
+    which leaves that Mac out, never a TypeError or OverflowError."""
+    with pytest.raises(ValueError, match="is not a byte count"):
+        placement.peer_offer("beta", stat)
+
+
+def test_the_pruned_search_plans_as_every_order_would():
+    """Over random Macs, cuts, pins and profiles, the pruned search gives
+    the plan a walk of every order of every subset of the Macs gives."""
+    import itertools
+
+    rng = random.Random(11)
+    every = lambda pr, me, peers, r, legal, budget: itertools.permutations(peers, r)  # noqa: E731
+    pruned = placement._orders
+    for _ in range(150):
+        n = rng.randint(4, 24)
+        cuts = tuple(sorted(rng.sample(range(1, n), rng.randint(1, min(n - 1, 7)))))
+        costs = LayerCosts(weights=tuple(rng.randint(1, 5) * GB for _ in range(n)),
+                           kv=(((None, float(rng.randint(0, 3000))),),) * n,
+                           head_bytes=rng.randint(0, 3) * GB,
+                           shared_bytes=rng.randint(0, 2) * GB,
+                           overhead_bytes=rng.randint(0, 2) * GB, spread_kv=((None, 77.0),))
+        total = sum(costs.weights)
+        peers = [_peer(f"p{i}", rng.choice([total / 6, total / 4, total / 3, total / 2,
+                                            total]) / GB)
+                 for i in range(rng.randint(1, 5))]
+        me = _me(rng.choice([total / 5, total / 3, total / 2]) / GB)
+        names = ["alpha"] + [p.name for p in peers]
+        prof = (Profile(layer_s={x: rng.choice([1e-3, 2e-3]) for x in names},
+                        hop_s={x: rng.choice([1e-4, 2e-4]) for x in names[1:]})
+                if rng.random() < 0.5 else None)
+        pins = Pins((), cuts[:rng.randint(1, min(len(cuts), 3))]) if rng.random() < 0.2 \
+            else None
+        kw = dict(ctx=rng.choice([100, 1000]), policy=rng.choice(["auto", "always"]),
+                  profile=prof, pins=pins, objective="decode")
+        spec = ClusterSpec(n_layers=n, cuts=cuts)
+        got = plan_split(costs, spec, [me, *peers], **kw)
+        placement._orders = every
+        try:
+            assert got == plan_split(costs, spec, [me, *peers], **kw)
+        finally:
+            placement._orders = pruned
+
+
+def test_many_paired_macs_plan_in_a_bounded_search(monkeypatch):
+    """Twelve Macs of one room are one Mac to the search; twelve of
+    distinct rooms that no small split holds stop at the search's limit,
+    and the plan says so."""
+    calls = [0]
+    real = placement._best_cuts
+
+    def counted(*a, **k):
+        calls[0] += 1
+        return real(*a, **k)
+
+    monkeypatch.setattr(placement, "_best_cuts", counted)
+    costs = _costs(n=60, layer=GB, head=GB)
+    same = [_me(5), *(_peer(f"p{i:02d}", 7) for i in range(12))]
+    plan = _plan(same, costs=costs)
+    assert plan.kind == "split" and plan.fits and calls[0] < 50
+    assert plan.nodes == ("alpha", *(f"p{i:02d}" for i in range(len(plan.nodes) - 1)))
+    calls[0] = 0
+    monkeypatch.setattr(placement, "MAX_ORDERS", 300)
+    distinct = [_me(5), *(_peer(f"p{i:02d}", 3 + i) for i in range(12))]
+    plan = _plan(distinct, costs=costs)
+    # Each order is searched timed, then untimed as no profile covers it.
+    assert plan.kind == "split" and plan.fits and calls[0] <= 2 * 300
+    assert "the search stopped at 300 orders of the paired Macs" in " ".join(plan.reasons)
+    none_holds = [_me(5), *(_peer(f"p{i:02d}", 2 + i / 10) for i in range(12))]
+    calls[0] = 0
+    plan = _plan(none_holds, costs=costs)
+    assert plan.kind == "local" and calls[0] == 0
+
+
+def test_pinned_cuts_are_never_said_to_be_chosen_from_the_profile():
+    offers = [_me(150), _peer("beta", 250), _peer("gamma", 250)]
+    fast = Profile(layer_s={"alpha": 2e-3, "beta": 3e-3, "gamma": 1e-3},
+                   hop_s={"beta": 1e-4, "gamma": 1e-4})
+    both = _plan(offers, pins=Pins(("alpha", "beta"), (40,)), profile=fast)
+    assert both.cuts == (40,) and both.fits and both.est_token_s is not None
+    said = " ".join(both.reasons)
+    assert "cuts pinned: 40" in said and "chosen" not in said and "fewest Macs" not in said
+    cuts_only = _plan(offers, pins=Pins((), (40,)), profile=fast)
+    assert cuts_only.nodes == ("alpha", "gamma")
+    said = " ".join(cuts_only.reasons)
+    assert "the Macs chosen for the least estimated token time from the profile" in said
+    assert "cuts chosen" not in said and "fewest Macs" not in said
+
+
 def test_a_split_always_has_this_mac_at_layer_0_and_another_mac():
     here = Placement("alpha", 0, 60, 1, 1, 2, 10)
     there = Placement("beta", 30, 60, 1, 1, 2, 10)
@@ -610,6 +705,45 @@ def test_cluster_plan_leaves_out_a_mac_that_is_down(llama, paired, monkeypatch, 
     doc = json.loads(capsys.readouterr().out)
     assert doc["skipped"] == ["beta is left out: down (refused)"]
     assert doc["plan"]["reasons"][-1] == "no paired Mac offers room"
+
+
+def test_cluster_plan_leaves_out_a_mac_whose_stat_it_cannot_price(llama, paired, monkeypatch,
+                                                                  capsys):
+    cfg, rooms = paired
+    rooms["beta"] = 10**400
+    monkeypatch.setattr(placement, "local_room_bytes", lambda: 1)
+    assert cli.cmd_cluster(["plan", llama, "--json", "--config", cfg]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["skipped"] == ["beta is left out: its STAT reply: its offer_bytes is not a "
+                              "byte count"]
+
+
+def test_cluster_plan_prices_a_model_in_its_env_window(llama, paired, monkeypatch, capsys,
+                                                       tmp_path):
+    """As the server's split prices it: the model's load keys and tables
+    key, not the process's environment."""
+    cfg, _rooms = paired
+    monkeypatch.setenv("MAX_KV_SIZE", "")
+    named = tmp_path / "named.yaml"
+    named.write_text(json.dumps({"cluster": {"name": "alpha"},
+                                 "models": {"tiny": {"path": llama, "tables": "memory",
+                                                     "overrides": {
+                                                         "load": {"max_kv_size": 64}}}}}))
+    seen: list = []
+    real = placement.price_for
+
+    def price_for(*a, **k):
+        seen.append(k.get("env"))
+        return real(*a, **k)
+
+    monkeypatch.setattr(placement, "price_for", price_for)
+    assert cli.cmd_cluster(["plan", "tiny", "--json", "--config", str(named)]) == 0
+    capsys.readouterr()
+    env = seen[-1]
+    assert env["MAX_KV_SIZE"] == "64" and env["GMLX_STREAM_PLE"] == "memory"
+    assert env["APC_DISK_PATH"] == ""
+    assert cli.cmd_cluster(["plan", llama, "--json", "--config", cfg]) == 0
+    assert seen[-1] is None
 
 
 @pytest.mark.parametrize("argv, err", [

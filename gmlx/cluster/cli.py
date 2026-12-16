@@ -770,18 +770,25 @@ def plan_doc(model: str, path: str, rm, ccfg, home, *, ctx=None, width=None,
     it read (``gmlx.cluster.profile``), the state of each paired Mac it
     reached and the Macs it left out. It is priced as the build prices it:
     under the model's rope options, and with the vision of its mmproj when
-    a split keeps it. ``step`` is the config's ``server.prefill_step_size``
+    a split keeps it, in the model's env window as its split's build
+    holds it. ``step`` is the config's ``server.prefill_step_size``
     when planned outside the server. Raises PinError for a malformed pin,
     and ClusterError, PairingError or ValueError when the model cannot be
     planned."""
     import os
 
+    from gmlx.config import ResolvedModel, env_for
+
     from . import placement
     from . import profile as profiles
     from .errors import ClusterRefusal
     from .identity import chip, file_identity, gpu_cores
+    from .prepare import split_env
 
     setting = getattr(rm, "cluster", None)
+    # Priced in the env window the build reads, never another model's in
+    # os.environ.
+    env = split_env(env_for(rm), rm) if isinstance(rm, ResolvedModel) else None
     rope = getattr(rm, "rope_scaling", None)
     pins, forced = plan_pins(nodes, cuts, setting, flags=flags)
     policy = forced or (setting.split if setting is not None and setting.split else
@@ -796,7 +803,12 @@ def plan_doc(model: str, path: str, rm, ccfg, home, *, ctx=None, width=None,
                               node_id=home.node_id(), chip=chip(), gpu_cores=gpu_cores())]
     skipped = []
     for r in rows:
-        offer = placement.peer_offer(r["name"], r, r.get("node_id") or "") if r["up"] else None
+        try:
+            offer = (placement.peer_offer(r["name"], r, r.get("node_id") or "") if r["up"]
+                     else None)
+        except ValueError as e:
+            skipped.append(f"{r['name']} is left out: its STAT reply: {e}")
+            continue
         if offer is None:
             skipped.append(f"{r['name']} is left out: " +
                            (f"down ({r['detail']})" if not r["up"] else "it reports no RAM"))
@@ -817,10 +829,11 @@ def plan_doc(model: str, path: str, rm, ccfg, home, *, ctx=None, width=None,
         skipped.append(f"{e}; cluster: always splits it without its mmproj")
     identity = file_identity(path)
     saved = profiles.load(home, identity)
-    objective = placement.objective_of(setting, ccfg, step=step)
+    objective = placement.objective_of(setting, ccfg, env, step=step)
 
     def planned(vision):
-        priced = placement.price_for(path, ctx=ctx, width=width, vision=vision, rope=rope)
+        priced = placement.price_for(path, ctx=ctx, width=width, env=env, vision=vision,
+                                     rope=rope)
         timed = profiles.planner_profile(saved, offers, priced.costs, objective["chunk"],
                                          transport_for=ccfg.transport_for)
         plan = placement.plan_priced(priced, offers, policy=policy, pins=pins, profile=timed,
