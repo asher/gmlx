@@ -701,8 +701,9 @@ def _menubar_bundle(cluster: bool | None) -> tuple[str | None, bool]:
             else:
                 if not unsigned.exists():
                     _atomic_write(unsigned, "")
-                sealed = script is not None
                 why = _sign_in_stage(exe, script, info, own=lan)
+                # A failed sign sealed nothing: the trampoline is signed alone.
+                sealed = script is not None and why is None
                 if why is None:
                     unsigned.unlink(missing_ok=True)
                     _atomic_write(signed, want)

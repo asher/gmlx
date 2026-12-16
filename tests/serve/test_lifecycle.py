@@ -686,6 +686,25 @@ def test_a_service_install_with_no_peer_signs_its_trampoline_alone(monkeypatch, 
     assert ran == [one, one] and signs == [] and exe.read_bytes() == b"stub v1"
 
 
+def test_a_service_install_whose_bundle_sign_fails_signs_its_trampoline(monkeypatch,
+                                                                         tmp_path):
+    """When the bundle sign of a service install fails, the new trampoline is
+    still signed alone, as before the cluster."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    exe, signs = _main_made_bundle(monkeypatch, tmp_path, service=False)
+    (tmp_path / "python-stub").write_bytes(b"stub v2")
+    monkeypatch.setattr(lc.procname, "_sign_in_stage",
+                        lambda *a, **kw: signs.append(False) or "staging failed")
+    monkeypatch.setattr(lc.procname, "_runs", lambda exe: True)
+    ran = []
+    monkeypatch.setattr(lc.procname.subprocess, "run", lambda argv, **kw: ran.append(
+        list(argv)) or subprocess.CompletedProcess(argv, 0, "", ""))
+    script = str(exe.parent / "gmlx-agent")
+    assert lc.procname.agent_trampoline() == script
+    assert signs == [False] and ran == [["/usr/bin/codesign", "-s", "-", "-f", script]]
+
+
 @pytest.mark.parametrize("why", ["paired", "enabled"])
 def test_the_cluster_keys_are_signed_in_once_and_stay(monkeypatch, tmp_path, why):
     """The first menu bar start once a peer is paired, or with
@@ -965,7 +984,8 @@ def test_a_bundle_that_did_not_sign_is_signed_again_once_something_changed(monke
     # An install writes the trampoline, and one that writes the same text
     # tries again too.
     with_trampoline = ["-s", "-s", "-s", "--verify", "-c"]
-    assert launch(lc.procname.agent_trampoline) == with_trampoline
+    # The failed bundle sign sealed nothing, so the new script is signed alone.
+    assert launch(lc.procname.agent_trampoline) == with_trampoline + ["-s"]
     assert launch(lc.procname.agent_trampoline) == with_trampoline
     assert launch() == []
 
