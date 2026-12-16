@@ -565,3 +565,58 @@ def test_a_reload_says_when_it_started_the_cluster(monkeypatch):
     assert server._make_reload_fn("gmlx.yaml")() == {"models": 0, "cluster": "on"}
     monkeypatch.setattr(sc, "recheck", lambda: False)
     assert server._make_reload_fn("gmlx.yaml")() == {"models": 0}
+
+
+def test_a_cluster_a_reload_starts_runs_from_the_config_that_reload_read(tmp_path,
+                                                                        monkeypatch):
+    """The cluster block the reload read decides, and a LOAD then looks in
+    the folders of each later reload, as with a cluster the start made."""
+    from gmlx.serve import bridge_vlm
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    monkeypatch.setattr(bridge_vlm, "_RESOLVED_MODELS", {})
+    started: list = []
+
+    def start(cfg_):
+        started.append((cfg_, sc._live_dirs(cfg_)))
+        sc._NODE = SimpleNamespace(stop=lambda: None, reason=lambda: None)
+    monkeypatch.setattr(sc, "_start", start)
+    off = _cfg(tmp_path, enabled=False)
+    reloaded = _cfg(tmp_path, name="renamed")
+    later = SimpleNamespace(cluster=ClusterCfg(), model_dirs=[str(tmp_path / "later")])
+
+    def body(seen):
+        _pair_here(tmp_path)
+        monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", off)
+        assert not sc.recheck() and sc.state()[1] == "cluster.enabled is false"
+        monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", reloaded)
+        assert sc.recheck()
+        monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", later)
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
+    original = app.router.lifespan_context
+    try:
+        sc.prepare_cluster(_cfg(tmp_path))
+
+        async def run():
+            async with app.router.lifespan_context(app):
+                body(None)
+        asyncio.run(run())
+    finally:
+        app.router.lifespan_context = original
+    ((cfg, dirs),) = started
+    assert cfg is reloaded
+    assert callable(dirs) and str(tmp_path / "later") in dirs()
+
+
+def test_a_reload_starts_the_cluster_after_it_reads_the_changed_file(monkeypatch):
+    from gmlx.serve import bridge_vlm, server
+
+    order: list = []
+    monkeypatch.setattr(server, "_load_with_discover",
+                        lambda path: order.append("read") or SimpleNamespace(models={}))
+    monkeypatch.setattr(bridge_vlm, "register_resolved_models",
+                        lambda cfg: order.append("register"))
+    monkeypatch.setattr(sc, "recheck", lambda: order.append("recheck") or False)
+    server._make_reload_fn("gmlx.yaml")()
+    assert order == ["read", "register", "recheck"]

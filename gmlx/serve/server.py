@@ -2837,7 +2837,6 @@ def _make_reload_fn(path, a=None):
         from .bridge_vlm import register_resolved_models
         from .patches import cluster as serve_cluster
         from .patches import routes
-        cluster_on = serve_cluster.recheck()
         cfg = _load_with_discover(path)
         off: dict = {}
         if a is not None:
@@ -2855,6 +2854,7 @@ def _make_reload_fn(path, a=None):
                 raise
             off = routes.missing_extras()
         register_resolved_models(cfg)        # warm entries persist (keyed by path)
+        cluster_on = serve_cluster.recheck()
         if a is not None:
             routes.install_service_routes(cfg)
             _warm_service_models(cfg)

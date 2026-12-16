@@ -50,7 +50,8 @@ _EXIT_JOIN_S = 12.0
 _END_S = 14.0
 
 _lock = threading.Lock()
-# Weak references to the (stop, loading) methods registered, in order.
+# Weak references to the (stop, loading, tell) methods registered, in
+# order, and whether loading() names only some of the stop's workers.
 _stops: list = []
 _hooked = False
 _exiting = False
@@ -69,17 +70,21 @@ def _weak(fn):
     return weakref.WeakMethod(fn) if hasattr(fn, "__self__") else (lambda: fn)
 
 
-def stop_at_exit(stop, loading=None) -> None:
+def stop_at_exit(stop, loading=None, *, tell=None, some: bool = False) -> None:
     """Call ``stop(timeout=...)`` at interpreter exit: a bound method that
     stops its worker, joins the worker's thread for up to ``timeout``
     seconds, logs the worker by name if it is still running and returns
     False then. ``loading()`` tells whether the worker is still loading its
-    model. Held weakly, so a worker dropped before then is not kept alive
+    model. A stop of several threads may pass ``tell()``, which tells them
+    to end and is called for every such stop before the first join, so
+    they end while earlier workers are joined, and ``some``: loading()
+    then means some of them load, and the stop still has its join for the
+    others. Held weakly, so a worker dropped before then is not kept alive
     or stopped again."""
     global _hooked
     with _lock:
         _stops[:] = [r for r in _stops if r[0]() is not None]
-        _stops.append((_weak(stop), _weak(loading)))
+        _stops.append((_weak(stop), _weak(loading), _weak(tell), bool(some)))
         if not _hooked:
             atexit.register(_stop_all)
             _hooked = True
@@ -88,7 +93,7 @@ def stop_at_exit(stop, loading=None) -> None:
 def stops_at_exit(stop) -> bool:
     """Whether ``stop`` is registered with :func:`stop_at_exit`."""
     with _lock:
-        return any(ref() == stop for ref, _ in _stops)
+        return any(r[0]() == stop for r in _stops)
 
 
 def run_first() -> None:
@@ -142,7 +147,7 @@ def end_if_loading(code: int, error: BaseException | None = None) -> None:
     global _code
     _code = code
     with _lock:
-        refs = [loading() for _, loading in _stops]
+        refs = [r[1]() for r in _stops]
     if not any(fn is not None and fn() for fn in refs):
         return
     if error is not None:
@@ -174,12 +179,19 @@ def _stop_all() -> None:
     end = time.monotonic() + _EXIT_JOIN_S
     stopped = 0
     try:
-        for stop_ref, loading_ref in refs:
+        for _stop, _loading, tell_ref, _some in refs:
+            tell = tell_ref()
+            if tell is not None:
+                try:
+                    tell()
+                except Exception:  # noqa: BLE001
+                    _log.exception("stopping a worker at exit failed")
+        for stop_ref, loading_ref, _tell, some in refs:
             stop, loading = stop_ref(), loading_ref()
             if stop is not None:
                 try:
                     # A load does not stop, so its join is not waited on.
-                    wait = (0.0 if loading is not None and loading() else
+                    wait = (0.0 if not some and loading is not None and loading() else
                             max(0.0, min(_JOIN_S, end - time.monotonic())))
                     if stop(timeout=wait) is False:
                         _left = True

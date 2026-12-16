@@ -59,7 +59,8 @@ command for a `--headless` one. A server whose cluster already runs, or
 is off for another reason such as `cluster.enabled: false` or
 `GMLX_CLUSTER=0`, is not named. gmlx cannot see a `gmlx serve` in a
 terminal, so one line always says to stop it and start it again. A reload of the server,
-`POST /v1/reload` or `kill -HUP`, also starts its cluster.
+`POST /v1/reload` or `kill -HUP`, also starts its cluster, with the
+`cluster` settings of the config it just read.
 
 Where the gmlx menu bar app is on disk, the first pairing also gives it
 the Local Network keys it needs, and `gmlx restart` does the same where
@@ -227,8 +228,10 @@ cable, the new push from the same Mac takes its place. So does a
 second push of the same file from the same Mac while the first waits
 between two steps: the first then ends with a closed connection, and
 running it again resumes the copy. An old connection that has sent
-nothing for [`timeout_s`](config.md#clustertimeout_s) also gives its
-file name and its disk space to a push from any Mac that needs them.
+nothing for [`timeout_s`](config.md#clustertimeout_s) is hung up by the
+next push from any Mac that names its file or writes to its disk, which
+takes its file name and its disk space; running the old push again
+resumes it.
 `gmlx cluster status` there lists the part files of pushes that did
 not finish. The file takes its name once its header, size and
 sampled data match the copy on this Mac. When the other Mac holds the
@@ -328,9 +331,12 @@ memory, in this order:
    free right now splits once the idle models here have unloaded, before
    its experts would stream; this Mac keeps only the share that fits the
    memory free then, and when even that share does not fit, the experts
-   stream as they do with no Mac paired. A dense model short only of
-   the memory free right now waits for room as it does with no Mac
-   paired. One line in the server log names the Macs and the cuts:
+   stream as they do with no Mac paired. After this Mac's share does
+   not fit and the model loads as with no Mac paired, a load of that
+   file in the next 30 s does not try the split again, even if memory
+   has been freed since, and one line says when it will. A dense model
+   short only of the memory free right now waits for room as it does
+   with no Mac paired. One line in the server log names the Macs and the cuts:
 
    ```text
    cluster: Big-Model-Q4_K_M.gguf is split over studio, laptop, cut at layer 40

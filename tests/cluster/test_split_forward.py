@@ -236,13 +236,14 @@ def test_a_broken_split_names_its_mac_once(follower, why):
 class _Reply:
     """A link that answers a FORWARD with ``tensors``."""
 
-    def __init__(self, tensors):
+    def __init__(self, tensors, meta=None):
         self.tensors = tensors
+        self.meta = meta or {}
         self.peer, self.draining, self.on_evicted = "beta", False, None
         self.closed_with = None
 
     def request(self, op, **kw):
-        return P.Frame(op=op | P.REPLY, tensors=self.tensors, meta={})
+        return P.Frame(op=op | P.REPLY, tensors=self.tensors, meta=self.meta)
 
     def close(self, reason=None):
         self.closed_with = reason
@@ -263,6 +264,25 @@ def test_a_forward_reply_that_is_not_the_segments_output_closes_the_link(what):
     ok = hop.Hop(_Reply([good]), 1, 2, 4)
     out, carry = ok.run(h, {}, None)
     assert out.shape == h.shape and carry == {} and ok.broken is None
+
+
+@pytest.mark.parametrize("head, kept", [(-3 * GB, -3 * GB), (10 ** 400, None),
+                                        (-(10 ** 400), None), (1.5e9, None), (True, None)],
+                         ids=["below-zero", "huge", "huge-below-zero", "float", "bool"])
+def test_a_followers_headroom_is_a_byte_count_or_unknown(head, kept):
+    """A follower short of memory reports headroom below zero, which the
+    admission reads; one past any Mac's bytes reads as not reported, so
+    the admission never fails on it."""
+    h = mx.zeros((1, 3, 8), mx.float16)
+    seg = hop.Hop(_Reply([P.Tensor.from_mx(h, P.ROLE_HIDDEN)], {"headroom_bytes": head}),
+                  1, 2, 4)
+    seg.run(h, {}, None)
+    assert seg.headroom_bytes == kept
+    split = SimpleNamespace(closed=False,
+                            peer_shares=lambda: [(seg.peer, 0.5, seg.headroom_bytes)])
+    model = SimpleNamespace(_gmlx_split=split)
+    _head, follower = memory.split_admission(model, 10.0, 2.0, 30.0)
+    assert follower == (None if kept is None else (7.0, kept, "beta", 5.0))
 
 
 def test_a_forward_reply_carries_token_ids_and_a_mask_of_its_roles():

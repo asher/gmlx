@@ -69,9 +69,13 @@ _log = logging.getLogger(__name__)
 # first time, then doubled at each failure in a row, up to the most.
 BACKOFF_S = 1.0
 BACKOFF_MAX_S = 30.0
+# How long the next makes of a file whose split fell back to a whole load
+# (SplitDeferred) skip the split, so a retried load does not load and
+# unload the peers' segments at each attempt.
+FALL_BACK_HOLD_S = 30.0
 
 
-__all__ = ["BACKOFF_MAX_S", "BACKOFF_S", "NeedsPeers", "Prepared", "SplitYielded", "Splits",
+__all__ = ["BACKOFF_MAX_S", "BACKOFF_S", "FALL_BACK_HOLD_S", "NeedsPeers", "Prepared", "SplitYielded", "Splits",
            "kept_here", "split_env"]
 
 
@@ -165,6 +169,9 @@ class Prepared:
     # The split's build started: every LOAD of the file is answered
     # E_COORDINATOR from here.
     building: bool = False
+    # The split fell back to a whole load here (SplitDeferred): its claim
+    # answers every LOAD of the file so until the acquire ends.
+    fell_back: bool = False
     # The split the load installed, and whether the pool's entry took it.
     split: object = None
     taken: bool = False
@@ -242,11 +249,17 @@ class Prepared:
     def fall_back(self, why: str) -> None:
         """After SplitDeferred, with no lock of the pool held: unload the
         hops and drop the plan, so the build loads the model as it does
-        without a cluster, with a line saying why."""
+        without a cluster, with a line saying why. The claim stays until
+        the acquire ends and answers a peer's LOAD that this Mac loads the
+        file whole, so no segment of it lands here beside the whole load;
+        the next makes of the file skip the split for FALL_BACK_HOLD_S."""
         name = os.path.basename(self.model_path)
         hops, self.hops, self.plan = self.hops, [], None
         with self.splits._lock:
             self.building = False
+            self.fell_back = True
+            if self.identity:
+                self.splits._held[self.identity] = self.splits._clock() + FALL_BACK_HOLD_S
         self.declined = f"this Mac's share of the split is short of the memory free now ({why})"
         for hop in hops:
             hop.unload()
@@ -272,7 +285,7 @@ class Prepared:
         claim: what forms the split again (:meth:`again`). Holds nothing
         of the model it built."""
         return dataclasses.replace(self, hops=[], split=None, taken=False, claimed=False,
-                                   building=False, yielded=None)
+                                   building=False, fell_back=False, yielded=None)
 
     def again(self, hops) -> "Prepared":
         """The split of this template formed again over ``hops``, the
@@ -282,7 +295,8 @@ class Prepared:
         the file is answered E_COORDINATOR until it closes and none makes
         it give way."""
         prep = dataclasses.replace(self, hops=list(hops), split=None, taken=False,
-                                   claimed=False, building=False, yielded=None, tried=True,
+                                   claimed=False, building=False, fell_back=False,
+                                   yielded=None, tried=True,
                                    declined=None, coordinator=None)
         self.splits._begin(prep, building=True)
         return prep
@@ -324,6 +338,9 @@ class Splits:
         self._down: dict[str, tuple[float, str, float]] = {}
         # The makes that claim a file, by its identity.
         self._claims: dict[str, list] = {}
+        # Until when the makes of a file whose split fell back skip it, by
+        # its identity.
+        self._held: dict[str, float] = {}
         self._said: set = set()
         # Pins set at run time, by the file's real path, the files whose
         # pin keeps its splits from learning, and those a bench pinned.
@@ -483,6 +500,8 @@ class Splits:
                 return None
             if any(p.building for p in claims):
                 return f"coordinates a split of {name}", {}
+            if any(p.fell_back for p in claims):
+                return f"loads {name} whole", {}
             if not theirs or str(theirs) >= self.node_id:
                 return f"is making a split of {name}", {"making": True}
             for p in claims:
@@ -556,6 +575,11 @@ class Splits:
         # Read again only when the file changed; a file that cannot be
         # read raises as it did.
         prep.identity = file_identity(prep.model_path) or gguf_identity(prep.model_path)
+        if self._still_held(prep):
+            # Its whole load claims the file as a fall back's does.
+            prep.fell_back = True
+            self._begin(prep)
+            return
         self._begin(prep)
         self._price_and_load(prep, short, skipped)
         if not prep.ready and prep.coordinator is None and self._without_vision(prep, skipped):
@@ -577,6 +601,26 @@ class Splits:
             return
         prep.declined = "; ".join([*skipped, prep.declined or "no split fits"])
         self._not_split(prep)
+
+    def _still_held(self, prep: Prepared) -> bool:
+        """Whether the split of ``prep`` fell back to a whole load less
+        than FALL_BACK_HOLD_S ago (never under ``always``, which no fall
+        back takes): then it is not tried, with its line, and its make
+        claims the file as fallen back until the acquire ends."""
+        if prep.policy == "always":
+            return False
+        now = self._clock()
+        with self._lock:
+            until = self._held.get(prep.identity)
+            if until is not None and until <= now:
+                self._held.pop(prep.identity, None)
+                until = None
+        if until is None:
+            return False
+        prep.declined = ("its last split fell back to a whole load, short of the memory "
+                         f"free; tried again in {math.ceil(until - now)} s")
+        self._not_split(prep)
+        return True
 
     def _price_and_load(self, prep: Prepared, short: str | None, skipped: list) -> None:
         """Price ``prep`` once, then plan and load its split; leaves

@@ -253,7 +253,9 @@ is still unacknowledged; otherwise the kernel retransmits instead of
 probing, and its retransmit limit ends the session in minutes. A live
 peer's kernel answers the probes
 whatever its process is doing. A Mac asleep that long loses its links
-too, and the coordinator's next request plans the split again. Once a
+too, and the coordinator's next request plans the split again. Either
+end's error says the peer stopped answering (ETIMEDOUT), not that a
+deadline passed. Once a
 frame starts, each gap between its bytes is held to `timeout_s`, and so
 is each send. A reply with a nonzero status raises
 `ClusterRemoteError`. The statuses `E_AUTH`, `E_VERSION`, `E_SKEW`,
@@ -432,9 +434,10 @@ unless it binds loopback or needs no permission, and its line about a
 paired Mac at a link-local address that never answered names that
 permission. A server whose cluster is off for want of a paired peer, or
 for a pairing store it cannot read, starts no thread and watches
-nothing: at each reload (`POST /v1/reload` or SIGHUP) it reads the store
-again (`patches.cluster.recheck`) and starts its cluster once a peer is
-paired. The first pairing on a Mac signals no server: it builds the menu
+nothing: at each reload (`POST /v1/reload` or SIGHUP), once the changed
+config is read and registered, it reads the store again
+(`patches.cluster.recheck`) and starts its cluster once a peer is
+paired, from that config, as a restart would. The first pairing on a Mac signals no server: it builds the menu
 bar app again (`lifecycle.refresh_menubar_bundle`) and names each live
 runfile's server whose `GET /v1/cluster` does not answer, says "no
 peer is paired" or names an unreadable pairing store with `gmlx restart --port N` (`--host H` when it is
@@ -1904,7 +1907,12 @@ cluster, for a worker kind and for a segment).
   working budget (`Prepared.streams_alone`), still defers its share,
   under `auto`, the build raises `SplitDeferred`: the acquire unloads the hops with no
   lock held (`Prepared.fall_back`) and the model loads as it does
-  without a cluster, its experts streamed. A follower's LOAD may queue
+  without a cluster, its experts streamed. Until the acquire ends its
+  claim answers a peer's LOAD of the file `loads NAME whole`, and for
+  `FALL_BACK_HOLD_S` (30 s) the next makes of the file skip the split
+  with a line, so a load the client retries on a 503 loads and unloads
+  no segment on the peers at each attempt; such a make claims the file
+  fallen back too, so a peer's LOAD is answered the same way. A follower's LOAD may queue
   behind that Mac's own build lock, so no Mac waits on a peer while it
   holds its own.
 - `Splits.make` prices the GGUF, reaches each paired Mac that is up and

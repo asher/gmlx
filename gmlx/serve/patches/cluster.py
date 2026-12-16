@@ -437,23 +437,29 @@ def _enabled(cfg) -> bool:
 
 
 def recheck() -> bool:
-    """At a reload of the server: start the cluster when it is off for
-    want of a paired peer and one is paired now. True when its listener
-    runs; a port another process holds leaves it off as at a start. Off
-    for any other reason, or on, it does nothing. A SIGHUP reload runs
-    this on the event loop's thread, so the one start it makes (the
-    listener bind, the bridge lookup, the advert and the Local Network
-    prompt) holds the loop once, as the rest of that reload does."""
+    """At a reload of the server, once it has read the changed file: start
+    the cluster when it is off for want of a paired peer and one is paired
+    now. True when its listener runs; a port another process holds leaves
+    it off as at a start. Off for any other reason, or on, it does
+    nothing. The cluster starts from the config the reload left, as a
+    restart would, so its ``cluster`` block and the folders a LOAD looks
+    in follow later reloads too. A SIGHUP reload runs this on the event
+    loop's thread, so the one start it makes (the listener bind, the
+    bridge lookup, the advert and the Local Network prompt) holds the
+    loop once, as the rest of that reload does."""
     global _OFF, _RECHECK
+    from gmlx.serve import bridge_vlm as serving
+
     with _RECHECK_LOCK:
         if not (_LIVE and _RECHECK) or _NODE is not None or _CFG is None:
             return False
-        if not _enabled(_CFG):
-            _OFF = off_reason(_CFG)
+        cfg = serving.server_config() or _CFG
+        if not _enabled(cfg):
+            _OFF = off_reason(cfg)
             return False
         _RECHECK = False
         _log.info("cluster: a peer is paired now; the cluster starts in this process")
-        _start(_CFG)
+        _start(cfg)
         node = _NODE
         return node is not None and node.reason() is None
 
