@@ -31,7 +31,6 @@ the entries that hold a dropped one as the drop is named
 """
 from __future__ import annotations
 
-import contextlib
 import threading
 import weakref
 from typing import Sequence
@@ -199,8 +198,10 @@ class _Absent:
 def _queue_free(segment, handle) -> None:
     if segment is None or handle is None:
         return
-    with contextlib.suppress(Exception):     # a finalizer never raises
+    try:
         segment.queue_free(handle)
+    except Exception:  # noqa: BLE001, S110 - a finalizer never raises, at exit too
+        pass
 
 
 class RemoteSegmentCache(_BaseCache):
@@ -446,9 +447,10 @@ class RemoteSegmentCache(_BaseCache):
     def __reduce__(self):
         raise TypeError("a remote segment cache lives on another Mac and cannot be pickled")
 
-    def __del__(self):
+    def __del__(self, _free=_queue_free):
+        # Bound at definition: the module's globals may be gone at exit.
         if not getattr(self, "evicted", True):
-            _queue_free(getattr(self, "segment", None), getattr(self, "handle", None))
+            _free(getattr(self, "segment", None), getattr(self, "handle", None))
 
 
 class RemoteSegmentRow(RemoteSegmentCache):

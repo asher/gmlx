@@ -458,3 +458,23 @@ def test_an_anchor_whose_follower_half_was_dropped_leaves_the_index():
     seg.held.pop(idx[next(iter(idx))][0][2].handle)     # dropped, no notice yet
     assert anchor_exact_lookup(man, b + [7]) == (None, 0)
     assert not idx
+
+
+def test_a_stand_in_alive_at_interpreter_exit_is_collected_quietly():
+    """A stand-in still held by a module at exit is collected after the
+    module's globals are cleared: its finalizer prints nothing."""
+    import subprocess
+    import sys
+
+    code = (
+        "from gmlx.cluster.cache import RemoteSegmentCache, SegmentRef\n"
+        "class S(SegmentRef):\n"
+        "    def queue_free(self, handle):\n"
+        "        pass\n"
+        "import gmlx.cluster.cache as m\n"
+        "m.KEEP = RemoteSegmentCache(S(), handle=7)\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         timeout=120)
+    assert out.returncode == 0, out.stderr
+    assert "Exception ignored" not in out.stderr, out.stderr
