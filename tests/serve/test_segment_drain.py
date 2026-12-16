@@ -404,6 +404,25 @@ def test_two_requests_for_one_cold_model_hold_its_room_once():
     pool.release(b2["out"])
 
 
+def test_a_drain_hold_of_a_model_resident_now_counts_no_room():
+    """A request holds a cold model's room while it waits for a drain;
+    another request's load of that model lands first. Until the first
+    request's wait ends, the room its hold names is the entry's footprint,
+    counted once; another model's hold still counts."""
+    _, pool, _ = make_pool(10, {"/new.gguf": 6})
+    entry = pool.acquire("/new.gguf", None, "auto")
+    with pool._lock:
+        pool._drain_keys = {entry.cache_key: 6 * GB, "other": 1 * GB}
+        pool._drain_held += 7 * GB
+        try:
+            assert pool._drains_hold() == 1 * GB
+        finally:
+            pool._drain_done(6 * GB, entry.cache_key)
+            pool._drain_done(1 * GB, "other")
+    assert pool._drain_held == 0
+    pool.release(entry)
+
+
 @pytest.mark.parametrize("step", ["experts", "tables"])
 @pytest.mark.parametrize("case", ["drained", "past the deadline", "no cluster"])
 def test_a_mode_check_short_by_busy_segments_drains_them_and_keeps_all_in_memory(

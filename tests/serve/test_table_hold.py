@@ -421,6 +421,30 @@ def test_a_load_into_the_held_table_s_room_drops_it_first(monkeypatch):
         hy.stop()
 
 
+@pytest.mark.parametrize("leg", ["headroom", "memory not wired", "question"])
+def test_a_load_that_may_drop_no_table_defers_beside_it(monkeypatch, leg):
+    # A load whose room a held table takes, which may drop none (a split
+    # model's whole load on its coordinator): it defers and the table
+    # stays, by the headroom and by the memory not wired, and a question
+    # reads the table as held.
+    def kernel(*a, freeing_bytes=0.0, **k):
+        if cap.freeing_now(freeing_bytes) < TABLE and th.reclaimable_bytes():
+            raise cap.LoadDeferred("short")
+
+    _gate(monkeypatch, 50 if leg == "headroom" else 150, kernel)
+    hy = _Worker(monkeypatch, TABLE, early=leg != "headroom")
+    load = (80 if leg == "headroom" else 40) * GB
+    ask = leg == "question"
+    try:
+        with pytest.raises(cap.LoadDeferred):
+            cap.preload_gate(load, "large", ask=ask, reclaim=False)
+        assert hy.drops == [] and th.reclaimable_bytes() == TABLE
+        cap.preload_gate(load, "large", ask=ask)
+        assert len(hy.drops) == (0 if ask else 1)
+    finally:
+        hy.stop()
+
+
 def test_a_load_the_kernel_gate_defers_drops_the_table_and_is_judged_again(
         monkeypatch):
     # The memory not wired holds Qwen4's table, which a load that cannot

@@ -540,11 +540,13 @@ class _Segments:
 
     def _drains_hold(self) -> int:
         """Under _lock: the room the drains hold for loads and LoRA turns
-        of this Mac's, past the hold of a key whose build is in flight,
-        which ``_building`` counts already."""
+        of this Mac's, past the holds of keys whose build is in flight,
+        which ``_building`` counts already, or that are resident, which
+        their entry's footprint counts."""
         held = self._drain_held
-        if self._building and self._drain_keys:
-            held -= self._drain_keys.get(self._building_key, 0)
+        for key, nbytes in (self._drain_keys or {}).items():
+            if key in self._entries or self._builds(key):
+                held -= nbytes
         return held
 
     def _hold_drain(self, key, nbytes: int, drained: list) -> bool:

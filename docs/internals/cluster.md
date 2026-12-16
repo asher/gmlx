@@ -1076,7 +1076,7 @@ Each segment is an entry of the follower's residency pool, of kind
 - It never overcommits the budget. When the idle entries cannot make its
   room, the LOAD is `E_NO_ROOM` and nothing is evicted. That check runs
   before any table a model of this Mac's holds in memory is asked to
-  drop, so a refused LOAD drops none.
+  drop, so a LOAD this check refuses drops none.
 - An idle segment is evicted before any idle model of this Mac's, however
   old that model is. Idle segments go in order of last use, which moves
   each time its count of live caches falls to 0 (an op held on it that
@@ -1159,7 +1159,7 @@ eviction of that entry would make room for.
   would take the room a teardown freed is `E_NO_ROOM` and re-plans.
   The hold is one per model: a second request for the same cold model
   holds nothing more, and none counts once the model's build, which
-  counts its bytes, is in flight.
+  counts its bytes, is in flight, or once the model is resident.
 - A streamed build whose install prices it up and defers for bytes only
   busy segments hold marks them draining the same way, so its retry
   finds the room.
@@ -1788,7 +1788,10 @@ cluster, for a worker kind and for a segment).
   eviction (`_rehome_room`), as do a gate that defers, a keep check
   that would stream the experts, and a budget that fits only once a
   table another model holds in memory drops (`_reclaim_tables`). The
-  question counts those tables as used too (`_rehome_fits`). Its insert keeps the split's
+  measured gate and the keep check drop no such table either: the gate
+  defers, so `NeedsPeers`, and the keep check judges the load beside
+  them. The question counts those tables as used too, by the budget and
+  by the measure (`_rehome_fits`). Its insert keeps the split's
   `last_access` and `seq` (`_rehome_carry`), so the TTL and the LRU
   order run on. Once the whole entry is in place, the closed split
   learns from the kept hops' ledgers (`_rehome_learn` calls its

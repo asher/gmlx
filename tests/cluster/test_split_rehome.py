@@ -294,6 +294,28 @@ def test_a_rehome_drops_no_table_another_model_holds(make_node, gguf, monkeypatc
         m.beta.close()
 
 
+def test_a_rehome_s_whole_load_and_its_question_may_drop_no_table(macs, gate, monkeypatch):
+    """The re-home's question and its whole load reach the measured gate
+    with no leave to drop a table another model holds in memory."""
+    m = macs
+    _split(m)
+    m.short["now"] = False
+    seen: list = []
+    inner = capacity.preload_gate
+
+    def gate_of(weight_bytes, model_id, **kw):
+        run = rehoming.get()
+        if model_id == m.path and (kw.get("ask") or (run is not None and not run.forming)):
+            seen.append((bool(kw.get("ask")), kw.get("reclaim", True)))
+        return inner(weight_bytes, model_id, **kw)
+
+    monkeypatch.setattr(capacity, "preload_gate", gate_of)
+    m.clock[0] += IDLE
+    assert m.alpha.pool.rehome_idle() == [m.path]
+    assert {ask for ask, _ in seen} == {True, False}
+    assert all(reclaim is False for _, reclaim in seen), seen
+
+
 def test_a_kept_model_stays_kept_through_its_rehome(macs, gate):
     m = macs
     entry, _seg = _split(m)

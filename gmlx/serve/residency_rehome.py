@@ -190,7 +190,7 @@ class _Rehome:
         if keep is not None and not keep[0].fits:
             return False
         gate = _plain_footprint(path, file_bytes, r.env) + text_adapter_bytes(r.build_spec)
-        return self._gate_short(gate, path, freeing=mine, ask=True) is None
+        return self._gate_short(gate, path, freeing=mine, ask=True, reclaim=False) is None
 
     def _rehome_pending(self, key) -> None:
         """Under _lock, at an acquire's lookup that found no entry of
