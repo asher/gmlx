@@ -270,10 +270,13 @@ _LOOPBACK = ("127.0.0.1", "localhost", "::1")
 
 def _run_answers(run_host, host: str) -> int:
     """How well a runfile's bind ``run_host`` matches the ``host`` a
-    status asked at: 2 the same, 1 a server bound to every address that
-    answers there or one asked at every address, 0 none."""
+    status asked at: 3 the same, 2 another name of this Mac's loopback,
+    1 a server bound to every address that answers there or one asked at
+    every address, 0 none."""
     run_host = run_host or "127.0.0.1"
     if run_host == host:
+        return 3
+    if run_host in _LOOPBACK and host in _LOOPBACK:
         return 2
     if run_host in _ANY_HOST and host in _ANY_HOST + _LOOPBACK:
         return 1

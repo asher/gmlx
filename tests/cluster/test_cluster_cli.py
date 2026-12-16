@@ -1416,11 +1416,17 @@ def test_status_names_the_restart_the_pair_command_names(nodes, monkeypatch, cap
 @pytest.mark.parametrize("runs, how", [
     ([{"host": "0.0.0.0", "port": 8080, "pid": 41}], "gmlx restart --host 0.0.0.0 --port 8080"),
     ([{"host": "127.0.0.1", "port": "80x", "pid": 40},
-      {"host": None, "port": 8080, "pid": 41}], "gmlx restart --port 8080")])
+      {"host": None, "port": 8080, "pid": 41}], "gmlx restart --port 8080"),
+    ([{"host": "localhost", "port": 8080, "pid": 41}],
+     "gmlx restart --host localhost --port 8080"),
+    ([{"host": "0.0.0.0", "port": 8080, "pid": 40},
+      {"host": "::1", "port": 8080, "pid": 41, "managed_by": "launchd", "label": "x.gmlx"}],
+     f"launchctl kickstart -k gui/{os.getuid()}/x.gmlx")])
 def test_status_names_the_restart_of_the_runfile_that_answers(nodes, monkeypatch, capsys,
                                                               _no_local_server, runs, how):
-    """A server bound to every address, asked at 127.0.0.1, is named with
-    its own --host; a hand-edited runfile whose port is not a number is
+    """A server bound to every address or to another loopback name, asked
+    at 127.0.0.1, is named with its own --host or service, the loopback
+    one first; a hand-edited runfile whose port is not a number is
     passed over, with no traceback. The JSON carries the same restart."""
     from gmlx.serve import lifecycle
 
