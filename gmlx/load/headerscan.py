@@ -136,6 +136,9 @@ _TENSOR_TAIL = struct.Struct("<IQ")
 # whole 262k-token vocabulary about 120 MiB, under half of it.
 _LIMIT = 2048
 _MAX_DEPTH = 4
+# The most dims a tensor entry may claim: GGML has 4 (GGML_MAX_DIMS), and
+# the product of many huge dims takes time that grows with their square.
+_MAX_DIMS = 8
 _UNPRICED = 256 << 20
 _RESERVE = 1 << 30
 # The charges, in bytes: the most the objects take at once, measured with
@@ -415,6 +418,9 @@ class _Header:
         off = a + n
         self.need(a, n + 4, "a tensor name")
         (n_dims,) = struct.unpack_from("<I", buf, off)
+        if n_dims > _MAX_DIMS:
+            raise ValueError(f"{self.path}: the tensor entry at byte {off} claims {n_dims} "
+                             f"dims, more than {_MAX_DIMS}")
         off += 4
         self.need(off, 8 * n_dims + 12, "a tensor shape")
         passing = 3 * n + _DECODE
