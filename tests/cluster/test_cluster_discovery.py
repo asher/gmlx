@@ -106,3 +106,20 @@ def test_dns_sd_runs_on_one_interface_with_a_time_limit(monkeypatch):
     assert discovery.browse("bridge0") == ["Mac Studio (2)", "laptop"]
     assert discovery.resolve("Mac Studio (2)", "bridge0").port == 8790
     assert calls[0][:2] == ["-i", "bridge0"] and calls[1][:2] == ["-i", "bridge0"]
+
+
+def test_a_browse_line_reads_whatever_form_its_flags_take():
+    line = "13:25:33.453  Add  4000000a  15 local.  _gmlx._tcp.  studio"
+    assert discovery.parse_browse(line) == [discovery.Browsed("studio", 15, True)]
+
+
+def test_dns_sd_output_that_is_not_utf8_reads_with_replacement(tmp_path, monkeypatch):
+    """Any device on the bridge picks its own instance name: a byte that
+    is not UTF-8 leaves that name unmatched and the others readable."""
+    fake = tmp_path / "dns-sd"
+    fake.write_bytes(b"#!/bin/sh\nprintf '13:25:33.453  Add  3  15 local.  _gmlx._tcp.  "
+                     b"bad\\377name\\n13:25:33.454  Add  3  15 local.  _gmlx._tcp.  "
+                     b"studio\\n'\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(discovery, "DNS_SD", str(fake))
+    assert discovery.browse("bridge0", 1) == ["bad�name", "studio"]

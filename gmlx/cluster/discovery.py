@@ -49,7 +49,7 @@ class Address:
 
 
 _BROWSE = re.compile(
-    r"^\S+\s+(Add|Rmv)\s+\d+\s+(\d+)\s+(\S+)\s+(_[\w-]+\._(?:tcp|udp)\.)\s+(.+?)\s*$")
+    r"^\S+\s+(Add|Rmv)\s+\S+\s+(\d+)\s+(\S+)\s+(_[\w-]+\._(?:tcp|udp)\.)\s+(.+?)\s*$")
 _LOOKUP = re.compile(
     r"^\S+\s+(.+?)\._[\w-]+\._(?:tcp|udp)\.\S*\s+can be reached at\s+(\S+?):(\d+)"
     r"\s+\(interface (\d+)\)")
@@ -138,11 +138,13 @@ def parse_addresses(text: str) -> list[Address]:
 
 
 def _run(args: list[str], seconds: float) -> str:
+    """What dns-sd printed. A name that is not UTF-8, which any device on
+    the bridge may advertise, reads with replacement characters."""
     try:
         done = subprocess.run([DNS_SD, "-t", str(max(int(seconds), 1)), *args],
-                              capture_output=True, text=True,
-                              timeout=seconds + 10)
-    except (OSError, subprocess.SubprocessError):
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=seconds + 10)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return ""
     return done.stdout
 

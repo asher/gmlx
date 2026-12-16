@@ -768,3 +768,25 @@ def test_a_waiting_commands_hold_of_its_port_lasts_while_it_runs_and_its_code_ho
     home.port_hold_file(8790).write_text(json.dumps(
         {"pid": me, "pid_start": process_start(me) + 1, "port": 8790, "expires": expires}))
     assert home.pairing_holds(8790) is None
+
+
+@pytest.mark.parametrize("text", ["a" * 62 + "-b", "x" * 62 + " yz", "-" + "q" * 70])
+def test_a_clean_name_is_clean_again(text):
+    """The cut to 63 characters leaves no dash at the end, so the name
+    is one cluster.name takes."""
+    name = identity.clean_name(text)
+    assert len(name) <= 63 and not name.endswith("-") and identity.clean_name(name) == name
+
+
+def test_a_stored_key_that_is_not_text_refuses_the_link_as_damaged(nodes, caplog):
+    a, b = nodes
+    doc = json.loads(b.home.peers_path.read_text())
+    doc["peers"][0]["key"] = 1234
+    b.home.peers_path.write_text(json.dumps(doc))
+    with caplog.at_level(logging.INFO, logger="gmlx.cluster.listener"):
+        with pytest.raises(ClusterRemoteError) as e:
+            a.link_to(b)
+        b.settle()
+    assert e.value.status == Status.E_AUTH
+    assert e.value.message == "the key beta keeps for alpha is damaged; pair the two Macs again"
+    assert not [r for r in caplog.records if r.exc_info]

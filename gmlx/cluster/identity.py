@@ -152,8 +152,8 @@ _NAME_RUN = re.compile(r"[^a-z0-9]+")
 
 def clean_name(text: str) -> str:
     """A node name as the CLI takes it: lowercase letters, digits and
-    single dashes."""
-    return _NAME_RUN.sub("-", str(text).lower()).strip("-")[:63]
+    single dashes, at most 63 characters."""
+    return _NAME_RUN.sub("-", str(text).lower()).strip("-")[:63].rstrip("-")
 
 
 def default_name() -> str:

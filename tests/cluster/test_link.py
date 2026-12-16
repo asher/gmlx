@@ -404,10 +404,13 @@ def test_a_hello_refused_with_a_status_that_keeps_links_closes_the_socket():
     assert set(hello.meta) == {"proto", "node_id", "name", "port", "nonce", "purpose"}
 
 
-def test_a_damaged_stored_key_fails_before_connecting():
+@pytest.mark.parametrize("key", ["zz", 1234, None])
+def test_a_damaged_stored_key_fails_before_connecting(key):
+    """A key that is not hex text, as a hand edit of peers.json leaves it,
+    is a damaged key, never a TypeError."""
     t = _OneConn(_ScriptConn([]))
     with pytest.raises(ClusterLinkError, match="damaged.*gmlx cluster remove beta"):
-        open_link(t, "h", 1, peer=_peer(key="zz"), mine=_mine())
+        open_link(t, "h", 1, peer=_peer(key=key), mine=_mine())
     assert t.calls == 0
 
 

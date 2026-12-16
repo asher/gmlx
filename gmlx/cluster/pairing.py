@@ -146,6 +146,9 @@ class PeerRecord:
     extra: dict = field(default_factory=dict)
 
     def key_bytes(self) -> bytes:
+        """The key; ValueError for a stored value that is not hex text."""
+        if not isinstance(self.key, str):
+            raise ValueError("the stored key is not text")
         return bytes.fromhex(self.key)
 
     def public(self) -> dict:
