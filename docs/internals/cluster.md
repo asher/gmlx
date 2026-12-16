@@ -1898,7 +1898,8 @@ cluster, for a worker kind and for a segment).
   claim answers a peer's LOAD of the file `loads NAME whole`, and for
   `FALL_BACK_HOLD_S` (30 s) the next makes of the file skip the split
   with a line, so a load the client retries on a 503 loads and unloads
-  no segment on the peers at each attempt. A follower's LOAD may queue
+  no segment on the peers at each attempt; such a make claims the file
+  fallen back too, so a peer's LOAD is answered the same way. A follower's LOAD may queue
   behind that Mac's own build lock, so no Mac waits on a peer while it
   holds its own.
 - `Splits.make` prices the GGUF, reaches each paired Mac that is up and

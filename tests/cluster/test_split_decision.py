@@ -764,8 +764,8 @@ def test_a_retried_load_after_a_fall_back_loads_no_segment_on_the_peer_again(
     """A fall back whose whole load defers too answers the request 503. A
     retry within FALL_BACK_HOLD_S defers as without a cluster and loads
     no segment on the peer; after it, the split is tried again. While
-    the whole load runs, a peer's LOAD of the file, even from a lower
-    node id, is told this Mac loads it whole."""
+    the whole load runs, the held retry's too, a peer's LOAD of the file,
+    even from a lower node id, is told this Mac loads it whole."""
     from gmlx.cluster import prepare
 
     m = macs
@@ -792,11 +792,11 @@ def test_a_retried_load_after_a_fall_back_loads_no_segment_on_the_peer_again(
                         lambda *a: loads.append(1) or real_load(*a))
     now = [1000.0]
     monkeypatch.setattr(m.alpha.splits, "_clock", lambda: now[0])
-    for _ in range(2):
+    for i in range(2):
         with pytest.raises(capacity.LoadDeferred):
             m.alpha.acquire(m.path, Spec())
         assert len(loads) == 1 and segments(m.beta) == []
-    assert answers[0] == ("loads tiny.gguf whole", {})
+        assert answers[-1] == ("loads tiny.gguf whole", {}), i
     assert "its last split fell back to a whole load" in caplog.text
     assert not m.alpha.splits.building(gguf_identity(m.path))
     now[0] += prepare.FALL_BACK_HOLD_S

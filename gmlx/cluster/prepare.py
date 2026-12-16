@@ -574,6 +574,9 @@ class Splits:
         # read raises as it did.
         prep.identity = file_identity(prep.model_path) or gguf_identity(prep.model_path)
         if self._still_held(prep):
+            # Its whole load claims the file as a fall back's does.
+            prep.fell_back = True
+            self._begin(prep)
             return
         self._begin(prep)
         self._price_and_load(prep, short, skipped)
@@ -600,7 +603,8 @@ class Splits:
     def _still_held(self, prep: Prepared) -> bool:
         """Whether the split of ``prep`` fell back to a whole load less
         than FALL_BACK_HOLD_S ago (never under ``always``, which no fall
-        back takes): then it is not tried, with its line."""
+        back takes): then it is not tried, with its line, and its make
+        claims the file as fallen back until the acquire ends."""
         if prep.policy == "always":
             return False
         now = self._clock()
