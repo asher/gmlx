@@ -1271,6 +1271,52 @@ def test_a_restart_that_raises_leaves_the_keys_step_for_the_next_restart(monkeyp
                        "them, run gmlx restart --port 8080 in a terminal")]
 
 
+def test_a_launchd_restart_that_raises_leaves_the_keys_step_for_the_next_restart(
+        monkeypatch, tmp_path):
+    """A Restart of a server launchd manages whose kickstart raises once the
+    keys step was said posts nothing, so the next Restart still posts it."""
+    import json
+    import subprocess
+    import sys
+    import threading
+
+    import gmlx.serve.lifecycle as lifecycle
+
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    monkeypatch.setattr(lifecycle, "_APP_KEYS_MISSING_SAID", False)
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(lifecycle.procname, "cluster_keys_in_bundle", lambda: False)
+    monkeypatch.setattr(lifecycle.procname, "runs_bundle", lambda: True)
+    config = tmp_path / "gmlx.yaml"
+    config.write_text(json.dumps({"cluster": {"enabled": True}}))
+    raises = [True, False]
+
+    def run(argv, **kw):
+        if raises.pop(0):
+            raise OSError("launchctl failed")
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(
+        AppHelper=types.SimpleNamespace(callAfter=lambda fn: fn())))
+    posted = []
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.host, app.port = "127.0.0.1", 8080
+    app._notify = mb.DownNotifier()
+    app._runinfo = lambda: {"managed_by": "launchd", "label": "com.example.gmlx",
+                            "config_abspath": str(config)}
+    app._spawn = lambda fn: fn()
+    app._restarting = threading.Event()
+    app._rumps = types.SimpleNamespace(notification=lambda *a: posted.append(a))
+    with pytest.raises(OSError):
+        app._restart()
+    app._restart()
+    assert posted == [("gmlx", "The server restarted",
+                       "The gmlx app has no Local Network keys for the cluster, and "
+                       "the menu bar cannot add them to the app it runs as. To add "
+                       "them, run gmlx restart --port 8080 in a terminal")]
+
+
 def test_a_long_keys_line_keeps_its_restart_command_whole():
     """A host long enough to push the keys line past a notification's
     length cuts the reason, never the gmlx restart to run."""

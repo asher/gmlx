@@ -1105,56 +1105,58 @@ class _MenuBarApp:
         host, port = self.host, self.port
         def work():
             import gmlx.serve.lifecycle as lifecycle
+            keys = lifecycle.app_keys_missing(host, port) + "\n"
+            err = io.StringIO()
             try:
-                if run and run.get("managed_by") == "launchd":
-                    label = run.get("label") or lifecycle._label(host, port)
-                    # The kickstart adds no keys to the app either. As
-                    # lifecycle.restart does, a menu bar that runs as the app
-                    # says the step that adds them, and one that does not
-                    # adds them before the server starts again.
-                    err = io.StringIO()
-                    cluster = (lifecycle.cluster_setting(run.get("config_abspath"))
-                               if lifecycle.app_keys_may_be_missing() else None)
-                    lifecycle.refresh_menubar_bundle(cluster, out=err, host=host, port=port)
-                    subprocess.run(
-                        [LAUNCHCTL, "kickstart", "-k", f"gui/{os.getuid()}/{label}"],
-                        capture_output=True)
-                    print(err.getvalue(), end="", file=sys.stderr)
-                    keys = lifecycle.app_keys_missing(host, port) + "\n"
-                    if keys in err.getvalue():
-                        self._notification("gmlx", "The server restarted", keys_text(keys))
-                    return
-                # A refused restart keeps the server running and says why, and
-                # its first sentence names the step. A start that fails after
-                # the stop gets its error line and a step, and Start offers it
-                # again. The reason also goes to the menu bar's log.
-                err = io.StringIO()
-                tried = []
-                keys = lifecycle.app_keys_missing(host, port) + "\n"
-                try:
-                    rc = lifecycle.restart(host, port, err=err, on_start=tried.append)
-                except BaseException:
-                    # Nothing is posted, so the next Restart says the line.
-                    if keys in err.getvalue():
-                        lifecycle.unsay_app_keys_missing()
-                    raise
-                print(err.getvalue(), end="", file=sys.stderr)
-                self._last_start = tried[0] if rc != 0 and tried else None
-                text = err.getvalue()
-                if rc != 0:
-                    # The failure's own reason takes the notification, so the
-                    # keys line waits for the next Restart to post it.
-                    if keys in text:
-                        text = text.replace(keys, "")
-                        lifecycle.unsay_app_keys_missing()
-                    self._notification("gmlx", "The server did not restart",
-                                       start_failure_text(text) if tried
-                                       else refusal_text(text))
-                elif keys in text:
-                    self._notification("gmlx", "The server restarted", keys_text(keys))
+                self._restart_work(lifecycle, run, host, port, keys, err)
+            except BaseException:
+                # Nothing is posted, so the next Restart says the line.
+                if keys in err.getvalue():
+                    lifecycle.unsay_app_keys_missing()
+                raise
             finally:
                 self._restarting.clear()
         self._spawn(work)
+
+    def _restart_work(self, lifecycle, run, host, port, keys, err) -> None:
+        """The Restart itself. ``err`` collects what it says; the caller
+        unsays the keys line in it if this raises before it is posted."""
+        if run and run.get("managed_by") == "launchd":
+            label = run.get("label") or lifecycle._label(host, port)
+            # The kickstart adds no keys to the app either. As
+            # lifecycle.restart does, a menu bar that runs as the app
+            # says the step that adds them, and one that does not
+            # adds them before the server starts again.
+            cluster = (lifecycle.cluster_setting(run.get("config_abspath"))
+                       if lifecycle.app_keys_may_be_missing() else None)
+            lifecycle.refresh_menubar_bundle(cluster, out=err, host=host, port=port)
+            subprocess.run(
+                [LAUNCHCTL, "kickstart", "-k", f"gui/{os.getuid()}/{label}"],
+                capture_output=True)
+            print(err.getvalue(), end="", file=sys.stderr)
+            if keys in err.getvalue():
+                self._notification("gmlx", "The server restarted", keys_text(keys))
+            return
+        # A refused restart keeps the server running and says why, and
+        # its first sentence names the step. A start that fails after
+        # the stop gets its error line and a step, and Start offers it
+        # again. The reason also goes to the menu bar's log.
+        tried = []
+        rc = lifecycle.restart(host, port, err=err, on_start=tried.append)
+        print(err.getvalue(), end="", file=sys.stderr)
+        self._last_start = tried[0] if rc != 0 and tried else None
+        text = err.getvalue()
+        if rc != 0:
+            # The failure's own reason takes the notification, so the
+            # keys line waits for the next Restart to post it.
+            if keys in text:
+                text = text.replace(keys, "")
+                lifecycle.unsay_app_keys_missing()
+            self._notification("gmlx", "The server did not restart",
+                               start_failure_text(text) if tried
+                               else refusal_text(text))
+        elif keys in text:
+            self._notification("gmlx", "The server restarted", keys_text(keys))
 
     def _log_sources(self) -> list:
         """(label, path) pairs for the unified logs panel - the tracked
