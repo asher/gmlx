@@ -67,6 +67,23 @@ def pool_arrays(pooled):
     return pooled
 
 
+def dense_pool_keys(cache, pooled):
+    """The keys a kernel that needs dense batch rows reads for ``pooled``.
+
+    A batch pool narrowed after a row left is the first columns of its
+    buffer, and a kernel that steps batches by the pool's width copies
+    such a slice whole on every call. For a batch of two or more rows this
+    returns the dense buffer when it is wider than ``pooled``; the caller
+    scores it and slices the scores back to ``pooled``'s width. Anything
+    else returns ``pooled``."""
+    buf = getattr(cache, "buffer", None)
+    if (buf is None or not isinstance(pooled, mx.array) or pooled.ndim != 3
+            or pooled.shape[0] < 2 or buf.shape[0] != pooled.shape[0]
+            or buf.shape[1] <= pooled.shape[1]):
+        return pooled
+    return buf
+
+
 class DS4PoolingCache(_BaseCache):
     """Cache for pooled (compressed) KV tokens with a remainder buffer.
 

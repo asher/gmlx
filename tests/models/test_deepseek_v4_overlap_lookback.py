@@ -12,7 +12,11 @@ import types
 import mlx.core as mx
 import numpy as np
 
-from gmlx.models.deepseek_v4.cache import DS4BatchPoolingCache, DS4PoolingCache
+from gmlx.models.deepseek_v4.cache import (
+    DS4BatchPoolingCache,
+    DS4PoolingCache,
+    dense_pool_keys,
+)
 from gmlx.models.deepseek_v4.model import Compressor
 
 D_MODEL = 64
@@ -402,3 +406,24 @@ def test_a_one_row_batch_pool_rolls_back():
         out = _steps(comp, bc, [x], at, 20 - at[0])
         assert bc.pooled.shape[1] == 5
         _rows_alone(comp, bc, out, [x], at)
+
+
+def test_a_narrowed_batch_pool_hands_kernels_its_dense_buffer():
+    # A kernel that steps batches densely copies a narrowed prefix whole on
+    # each call; such readers take the buffer and slice their scores back.
+    comp = _mk_compressor()
+    xs = [_x(40, seed=s) for s in (20, 21, 22)]
+    bc = DS4BatchPoolingCache.merge(
+        [_held(comp, x, n) for x, n in zip(xs, (40, 24, 20))])
+    p = bc.pooled
+    assert dense_pool_keys(bc, p) is p
+    bc.filter(mx.array([1, 2], dtype=mx.int32))
+    assert bc.pooled.shape[1] == 6 and bc.buffer.shape[1] == 10
+    assert dense_pool_keys(bc, bc.pooled) is bc.buffer
+    one = DS4BatchPoolingCache.merge([_held(comp, x, n) for x, n in
+                                      zip(xs, (40, 24))])
+    one.filter(mx.array([1], dtype=mx.int32))
+    # One row: the kernel reads a prefix without a copy.
+    p = one.pooled
+    assert dense_pool_keys(one, p) is p
+    assert dense_pool_keys(DS4PoolingCache(4), p) is p
