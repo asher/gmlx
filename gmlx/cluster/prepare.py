@@ -752,7 +752,7 @@ class Splits:
             back = BACKOFF_S if down is None else min(down[2] * 2, BACKOFF_MAX_S)
             with self._lock:
                 self._down[peer.name] = (self._clock() + back, str(e), back)
-            skipped.append(f"{peer.name} is left out: down ({e})")
+            skipped.append(f"{peer.name} is left out: down ({e})" + _unanswered_hint(e, peer))
             return None
         with self._lock:
             self._down.pop(peer.name, None)
@@ -832,6 +832,18 @@ def _push_hint(err, path: str, peer: str) -> str:
     if isinstance(err, ClusterRemoteError) and err.status == Status.E_NOT_FOUND:
         return f"; copy it there with `gmlx cluster push {shlex.quote(path)} --to {peer}`"
     return ""
+
+
+def _unanswered_hint(err, peer) -> str:
+    """For a Mac at a link-local address that took the connection and
+    never answered, which is what macOS shows when it holds local traffic
+    back: the Local Network permission to check."""
+    from . import localnet
+    from .errors import ClusterNoAnswer
+
+    if not isinstance(err, ClusterNoAnswer) or not localnet.link_local(peer.host):
+        return ""
+    return "; " + localnet.server_hint(localnet.holder())
 
 
 def _bye(links) -> None:

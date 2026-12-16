@@ -15,7 +15,11 @@ long as the pairing holds it; once the pairing ends with the port still
 taken, or when another server holds it, the cluster stays off until this
 server restarts, so a server that waits never takes the port of one that
 restarts. ``gmlx serve --no-cluster`` keeps the cluster
-off. The server's shutdown takes the splits back from the pool, so no
+off. A server whose cluster is off for want of a paired peer looks at
+the pairing store again at each reload (SIGHUP or ``POST /v1/reload``)
+and starts its cluster once a peer is paired, as the pair commands ask
+it to; it watches nothing in between. The server's shutdown takes the
+splits back from the pool, so no
 new split is made, and closes each split the pool holds, so its followers
 free their layers at once; then it stops the advert, then the listener,
 which ends every link and frees its caches, then the hosting, which
@@ -53,6 +57,16 @@ _NODE: "ServeNode | None" = None
 _OFF: str | None = None
 # The config the server runs, for the routes.
 _CFG = None
+# Set while the server runs, between its lifespan's start and stop.
+_LIVE = False
+# Set while the cluster is off for want of a paired peer, so a reload
+# looks at the pairing store again.
+_RECHECK = False
+# Why the pairing store could not be read at the last look, or None.
+_STORE_ERROR: str | None = None
+# Held by a reload's look and the lifespan's stop. Reentrant: a SIGHUP
+# runs on the thread of the event loop, which may hold it.
+_RECHECK_LOCK = threading.RLock()
 
 
 class ServeNode:
@@ -89,6 +103,7 @@ class ServeNode:
         made once the node stopped is stopped here."""
         from gmlx.cluster import discovery
         from gmlx.cluster.prepare import Splits
+        from gmlx.cluster.protocol import PROTO
 
         ccfg, lst = self.ccfg, self.listener
         with self._lock:
@@ -106,7 +121,8 @@ class ServeNode:
             bridge = discovery.thunderbolt_bridge()
             if bridge:
                 advert = discovery.advertise(self.name, lst.port, bridge,
-                                             {"node": self.home.node_id(), "proto": "1"})
+                                             {"node": self.home.node_id(),
+                                              "proto": str(PROTO)})
         with self._lock:
             stopped = self._stop.is_set()
             if not stopped:
@@ -319,31 +335,85 @@ def _start(cfg) -> None:
                      "process", exc_info=True)
     if _NODE is None:
         _OFF = "the cluster listener did not start; see the server log"
+        return
+    _OFF = None
+    _ask_local_network(cfg.cluster)
+
+
+def _ask_local_network(ccfg) -> None:
+    """Make macOS ask for the Local Network permission of the app this
+    server runs under as its cluster starts, so the prompt shows now and
+    not at a split's first dial (``gmlx.cluster.localnet``). Nothing for
+    a loopback bind or a process that needs no permission."""
+    from gmlx.cluster import localnet
+
+    if ccfg.bind == "loopback" or localnet.holder().exempt:
+        return
+    localnet.raise_prompt()
 
 
 def off_reason(cfg) -> str:
     """Why the cluster is off with ``cfg``: the environment, the config,
-    or no peer paired."""
+    a pairing store that cannot be read, or no peer paired."""
     from gmlx import cluster
 
     if cluster.off_by_env():
         return f"{cluster.ENV}=0"
     if getattr(cfg.cluster, "enabled", None) is False:
         return "cluster.enabled is false"
+    if _STORE_ERROR is not None:
+        return f"the pairing store could not be read: {_STORE_ERROR}"
     return "no peer is paired"
+
+
+def _store_decides(cfg) -> bool:
+    """Whether the pairing store decides if the cluster runs: neither the
+    environment nor ``cluster.enabled`` does."""
+    from gmlx import cluster
+
+    return not cluster.off_by_env() and getattr(cfg.cluster, "enabled", None) is None
 
 
 def _enabled(cfg) -> bool:
     """Whether the cluster runs in this server (``gmlx.cluster.enabled``):
-    the environment, the config and a stat of the pairing store."""
+    the environment, the config and a stat of the pairing store. A store
+    that cannot be read keeps the cluster off with one line, which the
+    reason repeats."""
+    global _STORE_ERROR
     from gmlx import cluster
+    from gmlx.cluster.pairing import ClusterHome, PairingError
 
-    try:
+    _STORE_ERROR = None
+    if not _store_decides(cfg):
         return cluster.enabled(cfg.cluster)
+    try:
+        return bool(ClusterHome().peers())
+    except PairingError as e:
+        _STORE_ERROR = str(e)
+        _log.warning("cluster: the pairing store could not be read: %s; the cluster is "
+                     "off in this process", e)
     except Exception:  # noqa: BLE001 - the server runs without the cluster
+        _STORE_ERROR = "see the server log"
         _log.warning("cluster: the pairing store could not be read; the cluster is off "
                      "in this process", exc_info=True)
-        return False
+    return False
+
+
+def recheck() -> bool:
+    """At a reload of the server: start the cluster when it is off for
+    want of a paired peer and one is paired now. True when it started.
+    Off for any other reason, or on, it does nothing."""
+    global _OFF, _RECHECK
+    with _RECHECK_LOCK:
+        if not (_LIVE and _RECHECK) or _NODE is not None or _CFG is None:
+            return False
+        if not _enabled(_CFG):
+            _OFF = off_reason(_CFG)
+            return False
+        _RECHECK = False
+        _log.info("cluster: a peer is paired now; the cluster starts in this process")
+        _start(_CFG)
+        return _NODE is not None
 
 
 def prepare_cluster(cfg, *, off: bool = False) -> None:
@@ -364,17 +434,22 @@ def prepare_cluster(cfg, *, off: bool = False) -> None:
 
     @contextlib.asynccontextmanager
     async def lifespan(app_):
-        global _OFF
+        global _OFF, _LIVE, _RECHECK
         on = _enabled(cfg)
         if on:
             await asyncio.to_thread(_start, cfg)
         else:
             _OFF = off_reason(cfg)
+            _RECHECK = _store_decides(cfg)
+        _LIVE = True
         try:
             async with original(app_) as state:
                 yield state
         finally:
-            if on:
+            with _RECHECK_LOCK:
+                _LIVE = _RECHECK = False
+            # A reload may have started it since.
+            if on or _NODE is not None:
                 await asyncio.to_thread(stop_cluster)
 
     # Linked, as the session sockets' lifespan is: each wraps the one

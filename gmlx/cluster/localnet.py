@@ -8,8 +8,8 @@ Network. That app is the terminal app for a command typed into it, and
 gmlx for the server that ``gmlx service`` starts at login. Commands run
 from Terminal or over SSH, and programs run as root, need none.
 
-:func:`raise_prompt` makes macOS ask while the user pairs, not at a
-split's first request: it connects a UDP socket to a random link-local
+:func:`raise_prompt` makes macOS ask while the user pairs, and as a
+server's cluster starts, not at a split's first request: it connects a UDP socket to a random link-local
 IPv6 address on each interface that can broadcast, which sends no
 packet. macOS may not show the prompt for a process that exits at once,
 so a pairing command stays up :data:`PROMPT_STAY_S` after it.
@@ -202,6 +202,25 @@ def _holder(pid: int | None) -> Holder:
     if ident == TERMINAL_ID:
         return Holder(app=name, exempt="runs in Terminal")
     return Holder(app=name)
+
+
+def link_local(host) -> bool:
+    """Whether ``host`` is an IPv6 fe80::/10 or IPv4 169.254/16 address."""
+    try:
+        return ipaddress.ip_address(str(host).split("%", 1)[0]).is_link_local
+    except ValueError:
+        return False
+
+
+def server_hint(h: Holder) -> str:
+    """The hint a server's line about a link-local Mac that never answered
+    ends with, naming the app that holds the server's permission."""
+    if h.exempt:
+        return ("macOS Local Network permission may be off for the app that runs gmlx on "
+                f"the other Mac ({SETTINGS})")
+    mine = f"for {h.app}" if h.app else "for the app this server runs under"
+    return (f"macOS Local Network permission may be off {mine} on this Mac or for the app "
+            f"that runs gmlx on the other Mac ({SETTINGS})")
 
 
 def hint(h: Holder) -> str:

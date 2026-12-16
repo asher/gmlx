@@ -32,6 +32,18 @@ def _settings(config: str | None):
     return cfg, (cfg.cluster if cfg is not None else ClusterCfg())
 
 
+def _config_path(config: str | None) -> str | None:
+    """The file :func:`_settings` reads, absolute, or None for none."""
+    import os
+
+    from gmlx.config import default_config_paths
+
+    if config:
+        return os.path.abspath(os.path.expanduser(config))
+    found = next((p for p in default_config_paths() if p.exists()), None)
+    return os.path.abspath(found) if found is not None else None
+
+
 def _name(ccfg) -> str:
     from .identity import default_name
 
@@ -96,12 +108,9 @@ def _loopback(host) -> bool:
 
 def _link_local(host: str | None) -> bool:
     """Whether ``host`` is an IPv6 fe80::/10 or IPv4 169.254/16 address."""
-    import ipaddress
+    from .localnet import link_local
 
-    try:
-        return ipaddress.ip_address(str(host).split("%", 1)[0]).is_link_local
-    except ValueError:
-        return False
+    return link_local(host)
 
 
 def _unanswered(e, host: str | None) -> bool:
@@ -205,6 +214,34 @@ def status_doc(ccfg, home, *, check: bool = True, push_dir: str | None = None) -
             "peers": rows, "unfinished_pushes": unfinished(push_dir)}
 
 
+def _server_state(cfg, config: str | None) -> dict | None:
+    """``{"url", "enabled", "reason"}`` of the cluster of the gmlx server
+    this Mac runs, as its ``GET /v1/cluster`` says, or None when none
+    answers there. The server is the config's when ``config`` names one,
+    else the one the lifecycle commands pick."""
+    import os
+    import urllib.error
+
+    from gmlx.serve import lifecycle
+
+    try:
+        if cfg is not None and config:
+            host, port = cfg.host or "127.0.0.1", int(cfg.port or 8080)
+        else:
+            host, port = lifecycle.auto_target(None, None)
+        host = "127.0.0.1" if host in ("", "0.0.0.0", "::") else host
+        where = lifecycle.host_port(host, port)
+        key = os.environ.get("GMLX_API_KEY") or getattr(cfg, "api_key", None)
+        doc = lifecycle.get_json(f"http://{where}/v1/cluster", api_key=key, timeout=5.0)
+    except (urllib.error.URLError, OSError, ValueError, TypeError):
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("enabled"), bool):
+        return None
+    reason = doc.get("reason")
+    return {"url": where, "enabled": doc["enabled"],
+            "reason": _text(reason) if isinstance(reason, str) else None}
+
+
 def _cmd_status(argv, prog: str) -> int:
     ap = argparse.ArgumentParser(prog=prog, description=_ACTION_DESC["status"] + ".")
     _add_config(ap)
@@ -224,6 +261,13 @@ def _cmd_status(argv, prog: str) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
     on, why, rows, bridge = doc["enabled"], doc["reason"], doc["peers"], doc["bridge"]
+    # A server started before the first pairing runs with its cluster off
+    # until it reloads: its own state is shown where it differs.
+    server = _server_state(cfg, a.config) if on and not a.offline else None
+    if server is not None and server["enabled"]:
+        server = None
+    if server is not None:
+        doc["server"] = server
     if a.json:
         print(json.dumps(doc, indent=2))
         return 0
@@ -231,6 +275,11 @@ def _cmd_status(argv, prog: str) -> int:
           f"{why}; port {ccfg.port}, bind {ccfg.bind}"
           + ("; coordinates no split (cluster.coordinate: never)"
              if ccfg.coordinate == "never" else ""))
+    if server is not None:
+        print(f"The server at {server['url']} runs with its cluster off: "
+              f"{server['reason'] or 'it does not say why'}"
+              + ("; reload it (POST /v1/reload) or restart it to start its cluster"
+                 if server["reason"] == "no peer is paired" else ""))
     if bridge:
         addrs = ", ".join(doc["bridge_addresses"]) or "no address"
         print(f"Thunderbolt bridge {bridge}: {'up' if doc['bridge_up'] else 'down'}, {addrs}")
@@ -629,6 +678,10 @@ def _cmd_pair(argv, prog: str) -> int:
 
     _cfg, ccfg = _settings(a.config)
     home = ClusterHome()
+    try:
+        first = not home.peers()
+    except PairingError:
+        first = False                   # the pairing reports the store itself
     asked = _ask_local_network(a, ccfg)
     try:
         rc = _join(a, home, ccfg) if a.code else _wait(a, home, ccfg)
@@ -637,7 +690,38 @@ def _cmd_pair(argv, prog: str) -> int:
         rc = 1
     if asked is not None and rc == 1:
         _stay_for_prompt(asked)
+    if rc == 0 and first:
+        _wake_servers(_config_path(a.config))
     return rc
+
+
+def _wake_servers(config_path: str | None) -> None:
+    """After this Mac's first pairing, reload the gmlx server that runs
+    from ``config_path``, as init and sync-models do, so a server started
+    with no peer paired reads the store again and starts its cluster.
+    Another running server is named with the restart it needs."""
+    from gmlx.serve import lifecycle
+
+    done: dict = {}                     # port -> where
+    try:
+        if config_path:
+            done = {int(p): lifecycle.host_port(h, p)
+                    for h, p, _pid in lifecycle.reload_config(config_path)}
+            if not done:
+                got = lifecycle.reload_over_http(config_path)
+                if got is not None and got[1] is None:
+                    done = {int(got[0].rsplit(":", 1)[1]): got[0]}
+        live = [(r.get("host") or "127.0.0.1", int(r.get("port") or 0))
+                for r in lifecycle.classify_runs()[0]]
+    except Exception:  # noqa: BLE001 - the pairing is stored; this is advice
+        return
+    for where in done.values():
+        print(f"reloaded the running server at {where}, which reads the pairing and "
+              "starts its cluster; `gmlx cluster status` shows it")
+    for host, port in live:
+        if port not in done:
+            print(f"note: restart the server at {lifecycle.host_port(host, port)} to start "
+                  f"its cluster: `gmlx restart --port {port}`", file=sys.stderr)
 
 
 def _ask_local_network(a, ccfg) -> float | None:

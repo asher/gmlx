@@ -1141,3 +1141,69 @@ def test_doctor_names_the_bridge_addresses(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "interface_addrs", lambda dev: discovery.InterfaceAddrs(
         False, (), ()))
     assert check_cluster(build_config({}), home)["status"] == "WARN"
+
+
+def test_the_first_pairing_reloads_the_server_of_its_config(make_node, monkeypatch,
+                                                             tmp_path):
+    """A server started with no peer paired starts its cluster at a
+    reload: the first pairing asks for one, a later pairing does not."""
+    a, b, c = make_node("alpha"), make_node("beta"), make_node("gamma")
+    woken = []
+    monkeypatch.setattr(cli, "_wake_servers", woken.append)
+    _as(monkeypatch, a)
+    config = _config(tmp_path)
+    for node in (b, c):
+        lst = node.listen()
+        lst.expect_pairing(pairing.pair_key("K7QD2MX9PT", node.home.node_id()), 1e12)
+        assert cli.cmd_cluster(["pair", "K7QD2MX9PT", "--host", "127.0.0.1", "--port",
+                                str(lst.port), "--config", config]) == 0
+    assert woken == [os.path.abspath(config)]
+
+
+def test_waking_the_servers_reloads_the_config_s_and_names_the_rest(monkeypatch, capsys,
+                                                                    _no_local_server):
+    from gmlx.serve import lifecycle
+
+    monkeypatch.setattr(lifecycle, "reload_config", lambda p: [("127.0.0.1", 8080, 41)])
+    monkeypatch.setattr(lifecycle, "classify_runs", lambda: (
+        [{"host": "127.0.0.1", "port": 8080}, {"host": "127.0.0.1", "port": 8081}], []))
+    _no_local_server["wake"]("/cfg/gmlx.yaml")
+    got = capsys.readouterr()
+    assert got.out == ("reloaded the running server at 127.0.0.1:8080, which reads the "
+                       "pairing and starts its cluster; `gmlx cluster status` shows it\n")
+    assert got.err == ("note: restart the server at 127.0.0.1:8081 to start its cluster: "
+                       "`gmlx restart --port 8081`\n")
+    # A server with no runfile, as a foreground one, reloads over HTTP.
+    monkeypatch.setattr(lifecycle, "reload_config", lambda p: [])
+    monkeypatch.setattr(lifecycle, "reload_over_http", lambda p: ("127.0.0.1:8081", None, {}))
+    monkeypatch.setattr(lifecycle, "classify_runs", lambda: ([], []))
+    _no_local_server["wake"]("/cfg/gmlx.yaml")
+    got = capsys.readouterr()
+    assert "server at 127.0.0.1:8081, which reads the pairing" in got.out and got.err == ""
+
+
+@pytest.mark.parametrize("server_on", [False, True])
+def test_status_names_a_running_server_whose_cluster_is_off(nodes, monkeypatch, tmp_path,
+                                                            capsys, _no_local_server,
+                                                            server_on):
+    """The store says a peer is paired; a server that started before the
+    pairing says its cluster is off, and status shows that, where it said
+    only that the cluster is on."""
+    from gmlx.serve import lifecycle
+
+    a, b = nodes
+    asked = []
+
+    def get_json(url, **kw):
+        asked.append(url)
+        return {"enabled": server_on, "reason": None if server_on else "no peer is paired"}
+    monkeypatch.setattr(cli, "_server_state", _no_local_server["state"])
+    monkeypatch.setattr(lifecycle, "auto_target", lambda host, port: ("0.0.0.0", 8080))
+    monkeypatch.setattr(lifecycle, "get_json", get_json)
+    _as(monkeypatch, a)
+    assert cli.cmd_cluster(["status"]) == 0
+    out = capsys.readouterr().out
+    assert asked == ["http://127.0.0.1:8080/v1/cluster"]
+    line = ("The server at 127.0.0.1:8080 runs with its cluster off: no peer is paired; "
+            "reload it (POST /v1/reload) or restart it to start its cluster")
+    assert (line in out.splitlines()) is not server_on

@@ -27,6 +27,20 @@ def _no_local_network_prompt(monkeypatch):
     monkeypatch.setattr(localnet, "raise_prompt", lambda: False)
 
 
+@pytest.fixture(autouse=True)
+def _no_local_server(monkeypatch):
+    """No test reloads or reads a gmlx server running on this Mac: the pair
+    commands' reload and the status command's read of the server touch
+    nothing. A test of either calls the real one, kept here."""
+    from gmlx.cluster import cli
+
+    real = {"wake": getattr(cli, "_wake_servers", None),
+            "state": getattr(cli, "_server_state", None)}
+    monkeypatch.setattr(cli, "_wake_servers", lambda path: None, raising=False)
+    monkeypatch.setattr(cli, "_server_state", lambda cfg, config: None, raising=False)
+    return real
+
+
 class Node:
     def __init__(self, root, name: str):
         self.name = name

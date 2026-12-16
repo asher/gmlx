@@ -1390,12 +1390,18 @@ bridge and waits ten minutes for the other Mac. With the code, it finds the
 waiting Mac on the bridge, proves that both sides hold the code and stores
 a key on both Macs. Where discovery finds nothing, pass the address that the
 first Mac printed. When the cluster port on this Mac is in use, `pair`
-hands its code to the process that holds it, says so in one line, and
-waits on the port itself once that process exits. A gmlx server or
+hands its code to the process that holds it, says so in one line, offers
+this Mac at that process's port and prints the address to pass, and waits
+on the port itself once that process exits. A gmlx server or
 another `gmlx cluster pair` there takes the pairing. `pair` does not
 check that the holder is gmlx: if another program holds the port,
 nothing takes the code, so press Ctrl-C and run `pair` again with
-`--port`. Up to 4 codes wait on one Mac at once.
+`--port`. Up to 4 codes wait on one Mac at once. After this Mac's first
+pairing, `pair` reloads the gmlx server that runs from the same config,
+as `gmlx init` does, so a server started with no peer paired starts its
+cluster, and names any other running server with the restart it needs.
+A Mac does not pair with itself, nor two Macs that hold one copied
+`node.json`; each Mac keeps the other under a name other than its own.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -1410,7 +1416,9 @@ Thunderbolt bridge and its addresses, the part files of pushes to this
 Mac that did not finish, with their sizes, and for each paired Mac
 whether it answers, with its round trip, chip, RAM and gmlx version. A
 paired Mac answers only while a gmlx process there holds the cluster
-port.
+port. When a peer is paired and the gmlx server on this Mac runs with
+its cluster off, as one started before the first pairing and not
+reloaded since does, `status` says so with the server's reason.
 
 | Flag | Default | Meaning |
 |------|---------|---------|

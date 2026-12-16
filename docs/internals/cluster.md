@@ -111,11 +111,16 @@ closes the connection.
    port and a nonce, and nothing more about itself.
 2. The listener checks the node id and the nonce for the forms it issues
    (a node id of 32 lowercase hex characters, a nonce of 64), refuses
-   another protocol with `E_VERSION`, and looks the node id up in the peer
-   store, by id only. A node id that is not paired is refused with `E_AUTH`.
+   its own node id with `E_AUTH` (a Mac paired with itself, or two Macs
+   that hold one copied `node.json`), refuses another protocol with
+   `E_VERSION`, and looks the node id up in the peer store, by id only. A
+   node id that is not paired is refused with `E_AUTH`, as is any node id
+   while the store cannot be read: the party is told the store cannot be
+   read, and the store's path and the parser's words go to this Mac's log
+   only.
    Otherwise it replies with the same four fields of its own and a nonce.
-3. The client checks the reply's forms and that the node id that answered
-   is the one it paired, and sends AUTH with an HMAC-SHA256 proof over
+3. The client checks the reply's forms, that the node id that answered
+   is not its own and is the one it paired, and sends AUTH with an HMAC-SHA256 proof over
    both nonces and both node ids. A proof is 64 lowercase hex characters;
    anything else fails the check without a compare.
 4. The listener checks the proof and replies with its own, its node
@@ -148,9 +153,12 @@ others waiting closes one of those, and one past the 8 closes one of
 all: the oldest that has sent nothing, else the oldest. So idle sockets
 cannot hold the port. A connection leaves that table once its proof
 verifies, and no later one can close it. Those closes log one line a
-minute at most, with a count. A connection that breaks the handshake, or
-sends anything that does not parse, logs one line and is closed; the
-listener goes on.
+minute at most, with a count. A connection refused before its proof
+verifies, or that breaks the handshake or sends anything that does not
+parse, is closed and the listener goes on; such connections log one line
+a minute at most, the next line counting the ones left out, so a party
+that never paired cannot grow the log. A refusal after the proof, as of
+other versions, always logs its line.
 
 Pairing rides the same two ops with `purpose: pair` in HELLO. The waiting
 Mac derives a key from the code with scrypt, salted with its own node id,
@@ -269,8 +277,13 @@ than gmlx put it there. A write that would take `peers.json` past its size
 is refused in one line that says to remove peers, so gmlx never writes a
 file it would refuse to read.
 
-A listener records the address each paired Mac last connected from, so
-`gmlx cluster status` finds it after its link-local address changes. An
+A listener records the address each paired Mac last connected from, and
+the port its HELLO names, so `gmlx cluster status` finds it after its
+link-local address changes. Only the server's links and the joining pair
+command name a port; status, plan and push listen on none and name
+none, so they never point the other Mac's record at a port nobody
+holds. A peer is stored under the name it reports, or the `--name`
+given, with a numbered suffix when another peer or this Mac has it. An
 IPv6 link-local address keeps its zone (`fe80::1%bridge0`), which Python
 gives apart from the host at accept.
 
@@ -298,6 +311,14 @@ listener starts again. An accept loop that ends on an error logs one line
 and turns the listener off; descriptors past 1023 are fine, since the wait
 is a `selectors` selector.
 
+An advert is a `dns-sd -R` run under `/bin/sh`, which stops it once its
+stdin, a pipe from the process that made the advert, reads end of file.
+So an advert ends with that process however it ends, a `kill PID` or a
+crash included, and no stale `pairing=1` stays on the bridge. The joiner
+counts two adverts of one node id as one Mac. A pairing handed to the
+listener that holds the port is advertised by the pair command at that
+port, with the addresses its own start looked up, which it prints too.
+
 Tests bind loopback on port 0, and they parse canned `dns-sd` output
 without advertising.
 
@@ -305,7 +326,8 @@ without advertising.
 
 macOS holds back traffic to the local network, the Thunderbolt Bridge
 included, until the app it holds responsible for the process is allowed.
-`localnet.raise_prompt` makes it ask as a pairing starts (Apple TN3179):
+`localnet.raise_prompt` makes it ask as a pairing starts, and as a
+server's cluster starts, for the app each runs under (Apple TN3179):
 it connects a UDP socket to two random link-local IPv6 addresses on each
 interface that is up, can broadcast and has a link-local address, which
 sends no packet. A pairing that targets loopback, or whose command needs
@@ -368,7 +390,19 @@ read canned `ifconfig` output and stand-in sockets and bundles.
 `--no-cluster`), and hosts on it the segments paired Macs place here
 (`gmlx/serve/patches/cluster.py`). Its handlers are in place before the
 port opens. With `discover` on and `bind: thunderbolt`, it advertises the
-listener on the bridge. A port another process holds leaves the cluster
+listener on the bridge. As the cluster starts, the server raises the
+Local Network prompt for the app it runs under (`localnet.raise_prompt`),
+unless it binds loopback or needs no permission, and its line about a
+paired Mac at a link-local address that never answered names that
+permission. A server whose cluster is off for want of a paired peer, or
+for a pairing store it cannot read, starts no thread and watches
+nothing: at each reload (`POST /v1/reload` or SIGHUP) it reads the store
+again (`patches.cluster.recheck`) and starts its cluster once a peer is
+paired. The first pairing on a Mac reloads the server that runs from the
+command's config, through the runfile's SIGHUP or `POST /v1/reload` as
+`gmlx init` does, and names each other running server with the restart
+it needs. `gmlx cluster status`, when a peer is paired, asks the server
+for its `GET /v1/cluster` and shows its reason when its cluster is off. A port another process holds leaves the cluster
 off in this one, with one line, and a `ServeNode` whose `reason()` says
 why. While `gmlx cluster pair` waits for its code, it notes its pid,
 when that process started, and the code's expiry in `pair-port-N.json`

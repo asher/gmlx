@@ -2828,10 +2828,14 @@ def _make_reload_fn(path, a=None):
     service on, off or to another model as the file now says. A service
     that fails to resolve fails the reload and changes nothing. The result
     names, under ``services_off``, each configured speech service the reload
-    left off because its extra is missing, with the command that adds it."""
+    left off because its extra is missing, with the command that adds it.
+    A cluster off for want of a paired peer starts once one is paired
+    (``patches.cluster.recheck``), and the result says ``cluster: on``."""
     def _reload():
         from .bridge_vlm import register_resolved_models
+        from .patches import cluster as serve_cluster
         from .patches import routes
+        cluster_on = serve_cluster.recheck()
         cfg = _load_with_discover(path)
         off: dict = {}
         if a is not None:
@@ -2855,6 +2859,8 @@ def _make_reload_fn(path, a=None):
         out: dict = {"models": len(cfg.models)}
         if off:
             out["services_off"] = off
+        if cluster_on:
+            out["cluster"] = "on"
         return out
     return _reload
 
