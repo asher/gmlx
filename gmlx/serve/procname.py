@@ -231,6 +231,13 @@ def _same_file(a, b) -> bool:
         return False
 
 
+def _inode(path: Path) -> int | None:
+    try:
+        return os.stat(path).st_ino
+    except OSError:
+        return None
+
+
 def _copy_stub(dest: Path, stamp: Path | None = None, mark: Path | None = None) -> bool:
     """Place a current copy of the interpreter stub at ``dest``. Skips the
     copy when one from this exact stub is already there, judged by a sidecar
@@ -257,11 +264,14 @@ def _copy_stub(dest: Path, stamp: Path | None = None, mark: Path | None = None) 
     marked = mark is not None and not mark.exists()
     if marked:
         _atomic_write(mark, "")
+    before = _inode(dest)
     try:
         _atomic_write(dest, Path(src).read_bytes(), mode=0o755)
     except BaseException:
-        # ``dest`` is as it was, so the mark this call wrote goes too.
-        if marked:
+        # Where ``dest`` is as it was, the mark this call wrote goes too.
+        # The rename gives ``dest`` a new inode, so an interrupt after it
+        # keeps the mark.
+        if marked and _inode(dest) == before:
             with contextlib.suppress(OSError):
                 mark.unlink()
         raise
@@ -573,7 +583,9 @@ def cluster_keys_in_bundle() -> bool:
     """Whether the gmlx.app bundle's Info.plist on disk has the cluster's
     keys."""
     try:
-        return _CLUSTER_MARK in (_bundle_exe().parent.parent / "Info.plist").read_text()
+        # Bytes: a plist that is not UTF-8 has no keys, and raises nothing.
+        return _CLUSTER_MARK.encode() in (_bundle_exe().parent.parent / "Info.plist"
+                                          ).read_bytes()
     except OSError:
         return False
 
@@ -657,7 +669,7 @@ def _menubar_bundle(cluster: bool | None) -> tuple[str | None, bool]:
         base = contents.parent.parent
         plist = contents / "Info.plist"
         try:
-            on_disk: str | None = plist.read_text()
+            on_disk: str | None = plist.read_bytes().decode("utf-8", "replace")
         except OSError:
             on_disk = None
         lan = (on_disk is not None and _CLUSTER_MARK in on_disk) or _cluster_wanted(cluster)
