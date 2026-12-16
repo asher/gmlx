@@ -659,6 +659,31 @@ def test_hy4_flash_requests_decoding_together_across_a_split_decode_as_the_whole
     assert read == []
 
 
+def test_hy4_flash_split_refuses_a_batch_of_several_tokens_a_row_as_the_trunk(split_env):
+    """Two tokens a row on a decode batch: the split raises the trunk's
+    BatchWidthError before the engram history moves, and the rows then
+    decode as the whole model's."""
+    from gmlx.models.hy_v4_flash import model as flash
+
+    env = split_env("hy_v4_flash", _cuts("hy_v4_flash")[0], mx.float32)
+
+    def run(model):
+        trunk = contract.adapter_for("hy_v4_flash").trunk_of(model)
+        a, b = model.make_cache(), model.make_cache()
+        outs = [_step(model, [P1], a), _step(model, [P2], b)]
+        main = ar._extend_cache(a, b)
+        slot = trunk._history_slot(main)
+        before = None if slot is None else mx.array(slot[0])
+        with pytest.raises(flash.BatchWidthError, match="one token a row, not 2"):
+            model(mx.array([[11, 12], [19, 20]]), cache=main)
+        if slot is not None:
+            assert mx.array_equal(trunk._history_slot(main)[0], before)
+        outs.append(_step(model, [[11], [19]], main))
+        return outs
+
+    _same(run(env.ref), run(env.head), "refused")
+
+
 def test_hy4_flash_row_positions_go_only_to_a_segment_of_sliding_layers_and_stay():
     """Layer 2 is a full layer and layer 3 a sliding one: the coordinator's
     row positions go to a segment of layer 3 alone, and a reply that

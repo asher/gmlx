@@ -872,6 +872,11 @@ class _HyV4FlashLoop(_WideLoop):
         if kw.get("slot_kinds") is not None or mod.rope_positions.active(slot):
             raise ValueError("a split HY4-Flash trunk runs text only: image positions do not "
                              "cross a cut")
+        at = mod.stamp_rows(cache) if cache is not None else None
+        if at is not None and inputs.shape[1] != 1:
+            # As the trunk: before the engram history moves.
+            raise mod.BatchWidthError(f"hy_v4_flash: a batch of {inputs.shape[0]} rows takes "
+                                      f"one token a row, not {inputs.shape[1]}")
         carry = {}
         if trunk.engram_hash is not None:
             row_ids, live, history = trunk.engram_hash(inputs, None if slot is None else slot[0])
@@ -882,8 +887,7 @@ class _HyV4FlashLoop(_WideLoop):
             ahead = trunk.rows_ahead(inputs, history)
             if ahead is not None:
                 carry["engram_ahead"] = ahead
-        at = mod.stamp_rows(cache) if cache is not None else None
-        if at is not None and inputs.shape[1] == 1:
+        if at is not None:
             carry["rows_at"] = mx.array(at, dtype=mx.int32)
         return self.widen(trunk, kw, inputs), carry
 
