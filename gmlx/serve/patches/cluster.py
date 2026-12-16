@@ -443,25 +443,30 @@ def _enabled(cfg) -> bool:
     return False
 
 
-def _note_app_keys() -> None:
+def _note_app_keys(start_cfg) -> None:
     """For a cluster a reload starts by ``cluster.enabled``: the gmlx app
     takes the Local Network keys only from a pairing or a gmlx restart in
     a terminal (lifecycle.refresh_menubar_bundle), never from a reload, so
     say how where the app is on disk without them. A pairing writes the
-    keys, so a cluster a new peer starts needs no line."""
+    keys, so a cluster a new peer starts needs no line. ``start_cfg`` is
+    the config the server started with, its host and port the ones it
+    bound, so the line names the restart that finds its runfile."""
     if sys.platform != "darwin":
         return
     try:
+        from gmlx.cluster.cli import _restart_command
         from gmlx.serve import procname
 
         if not procname.menubar_bundle_exists() or procname.cluster_keys_in_bundle():
             return
+        command = _restart_command(str(getattr(start_cfg, "host", "127.0.0.1")),
+                                   int(getattr(start_cfg, "port", 8080)))
     except Exception:  # noqa: BLE001 - this is advice
         return
     _log.warning("cluster: the gmlx app has no Local Network keys, so where the menu bar "
                  "or gmlx service started this server macOS may not name gmlx when it "
                  "asks to allow the local network. A reload does not add them: run "
-                 "gmlx restart --port N in Terminal, N this server's port")
+                 "%s in Terminal", command)
 
 
 def recheck() -> bool:
@@ -494,7 +499,9 @@ def recheck() -> bool:
         else:
             _log.info("cluster: cluster.enabled is true now; the cluster starts in this "
                       "process")
-            _note_app_keys()
+            # _CFG holds the host and port this server bound; a reload
+            # does not move the socket.
+            _note_app_keys(_CFG)
         _start(cfg, live=True if registered is not None else None)
         node = _NODE
         return node is not None and node.reason() is None
