@@ -401,8 +401,9 @@ def _enabled(cfg) -> bool:
 
 def recheck() -> bool:
     """At a reload of the server: start the cluster when it is off for
-    want of a paired peer and one is paired now. True when it started.
-    Off for any other reason, or on, it does nothing."""
+    want of a paired peer and one is paired now. True when its listener
+    runs; a port another process holds leaves it off as at a start. Off
+    for any other reason, or on, it does nothing."""
     global _OFF, _RECHECK
     with _RECHECK_LOCK:
         if not (_LIVE and _RECHECK) or _NODE is not None or _CFG is None:
@@ -413,7 +414,8 @@ def recheck() -> bool:
         _RECHECK = False
         _log.info("cluster: a peer is paired now; the cluster starts in this process")
         _start(_CFG)
-        return _NODE is not None
+        node = _NODE
+        return node is not None and node.reason() is None
 
 
 def prepare_cluster(cfg, *, off: bool = False) -> None:

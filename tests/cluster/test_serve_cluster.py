@@ -409,7 +409,7 @@ def _serving(tmp_path, monkeypatch, body, cfg=None):
 
     def start(cfg_):
         seen.append("start")
-        sc._NODE = SimpleNamespace(stop=lambda: seen.append("stop"))
+        sc._NODE = SimpleNamespace(stop=lambda: seen.append("stop"), reason=lambda: None)
     monkeypatch.setattr(sc, "_start", start)
     app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
     original = app.router.lifespan_context
