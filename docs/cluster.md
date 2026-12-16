@@ -200,32 +200,34 @@ connection is still open there, as after a power loss or a pulled
 cable, the new push from the same Mac takes its place. So does a
 second push of the same file from the same Mac while the first waits
 between two steps: the first then ends with a closed connection, and
-running it again resumes the copy. `gmlx cluster status` there lists
-the part files of pushes that did not finish. The file takes its name
-once its tensor table, size and sampled data match the copy on this
-Mac. When the other Mac holds the same GGUF, in the push folder or any
-of its `model_dirs`, nothing is sent. A push never overwrites a file:
-when a file of that name in the push folder holds another GGUF, or is
-a link to a file that is gone, the push is refused. Nor does a push
-change what a model the other Mac's config names by a file name or a
-path under `model_dirs` loads: when that name finds another file there
-now, in a folder after the push folder or in the folder its server
-runs in, the push is refused. Remove or rename that file there first.
-A push never makes an existing model name or id load another file, nor
-make its load open another projector, speech encoder, drafter, speech
-companion, indexer sidecar, encoder or VAE in place of the one it
-opens now, as when a load finds a drafter in an `MTP/` folder, though
-adding a file can rename the ids that discovery gives, as copying it
-by hand does. A projector or drafter for a model whose load finds none
-yet is taken, so a model and then its projector can be pushed in that
-order. A file whose header the other Mac cannot read is refused too,
-and so is a push while a folder or a file in the other Mac's model
-folders that could hold a model cannot be read; fix or remove it there
-and send the same file again, which resumes the copy received. A
-folder the system keeps from every app, such as a volume's Spotlight
-index, never refuses a push. `--verify-only` says whether the other
-Mac holds the GGUF and whether its disk has room for it, and sends
-nothing.
+running it again resumes the copy. An old connection that has sent
+nothing for [`timeout_s`](config.md#clustertimeout_s) also gives its
+file name and its disk space to a push from any Mac.
+`gmlx cluster status` there lists the part files of pushes that did
+not finish. The file takes its name once its tensor table, size and sampled data match
+the copy on this Mac. When the other Mac holds the same GGUF, in the
+push folder or any of its `model_dirs`, nothing is sent. A push never
+overwrites a file: when a file of that name in the push folder holds
+another GGUF, or is a link to a file that is gone, the push is
+refused. Nor does a push change what a model the other Mac's config
+names by a file name or a path under `model_dirs` loads: when that
+name finds another file there now, in a folder after the push folder
+or in the folder its server runs in, the push is refused. Remove or
+rename that file there first. A push never makes an existing model
+name or id load another file, nor make its load open another
+projector, speech encoder, drafter, speech companion, indexer sidecar,
+encoder or VAE in place of the one it opens now, as when a load finds
+a drafter in an `MTP/` folder, though adding a file can rename the ids
+that discovery gives, as copying it by hand does. A projector or
+drafter for a model whose load finds none yet is taken, so a model and
+then its projector can be pushed in that order. A file whose header
+the other Mac cannot read is refused too, and so is a push while a
+folder or a file in the other Mac's model folders that could hold a
+model cannot be read; fix or remove it there and send the same file
+again, which resumes the copy received. A folder the system keeps from
+every app, such as a volume's Spotlight index, never refuses a push.
+`--verify-only` says whether the other Mac holds the GGUF and whether
+its disk has room for it, and sends nothing.
 
 ## Versions
 

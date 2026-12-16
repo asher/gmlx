@@ -315,6 +315,49 @@ def test_a_new_link_of_the_same_mac_takes_over_the_push_its_old_link_left(pushin
     assert (p.folder / "tiny.gguf").read_bytes() == data
 
 
+def test_a_link_silent_past_the_timeout_gives_its_push_up_to_any_mac(pushing, make_node):
+    """A link whose sender lost power holds its push only until it has
+    sent no FILE op for cluster.timeout_s: then a push of another GGUF to
+    that disk no longer counts its bytes, and another Mac may push its
+    name. Its link is hung up, and its part stays for a rerun."""
+    p = pushing
+    gamma = make_node("gamma")
+    gamma.pair_to(p.b)
+    src = _gguf(p.src / "tiny.gguf", 1)
+    data = Path(src).read_bytes()
+    meta = {"identity": gguf_identity(src), "files": [{"name": "tiny.gguf",
+                                                      "size": len(data)}]}
+    dev = lambda: os.stat(p.folder).st_dev  # noqa: E731
+    old = p.a.link_to(p.b)
+    try:
+        old.request(P.Op.FILE_STAT, meta=meta)
+        _send_chunks(old, 0, data[:2 * CHUNK])
+        left = len(data) - 2 * CHUNK
+        assert p.rx._in_flight(None, dev()) == left
+        late = p.rx.listener.timeouts.timeout_s + 1
+        now = p.rx._clock
+        p.rx._clock = lambda: now() + late
+        assert p.rx._in_flight(None, dev()) == 0
+        with pytest.raises(ClusterLinkError):
+            old.ping()
+    finally:
+        old.close("test")
+        p.b.settle()
+    old = p.a.link_to(p.b)
+    p.rx._clock = now
+    try:
+        assert old.request(P.Op.FILE_STAT, meta=meta).meta["offsets"] == [2 * CHUNK]
+        p.rx._clock = lambda: now() + late
+        got = _send(SimpleNamespace(a=gamma, b=p.b), src)
+        assert (got["resumed"], got["sent"]) == (2 * CHUNK, left)
+        with pytest.raises(ClusterLinkError):
+            old.ping()
+    finally:
+        old.close("test")
+        p.b.settle()
+    assert (p.folder / "tiny.gguf").read_bytes() == data
+
+
 def test_a_push_inside_a_file_op_keeps_its_names_from_its_own_mac(pushing):
     """Only a link that waits between two FILE ops gives its names up."""
     p = pushing

@@ -480,25 +480,30 @@ gets `E_BUSY`, unless that link is the same paired Mac's (by node id)
 and waits between two FILE ops: then the new link takes its names and
 its push, and hangs the old link up, which a sender that lost power or
 panicked leaves waiting for a frame with no deadline
-(`Receiver._claim`). Another `server.model_dirs` entry that holds the
-GGUF with the identity sent under the names sent answers `have` with
-its path. A push that would change what a bare path loads is refused
-(`Receiver._shadowed`): for each model folder the placed file lies in,
-its path from that folder is resolved by `config.resolve_path` over
-`model_dirs` and then the working folder, as the server resolves it,
-and once placed it would load the pushed file unless a folder listed
-before that one holds the same path; a path that loads nothing now may
-load it. In the push folder, a name that holds a file of another size,
-or a set of the sizes sent with another identity, is refused, since a
-push never overwrites, and so is a link there to a file that is not
-there; a set with the identity sent is answered `have`, nothing is
-sent, and the part files a push of it left are removed with its
-record: each one the record of this GGUF lists, and else one that is
-the named file or holds the same GGUF, which a push that stopped
-between its hard link and its unlink leaves. Some of the files holding
-their names is refused unless the record of this GGUF says a push
-placed them. Otherwise the disk must hold the bytes still to come, the
-bytes the other links' pushes to that disk have still to come, and
+(`Receiver._claim`). A link that holds a push and has sent no FILE op
+for `cluster.timeout_s` loses it to the next push that names one of
+its names or counts the bytes still to come on its disk, from any Mac:
+its push ends and its link is hung up (`Receiver._expire`). That check
+runs only inside a FILE_STAT, never on a timer. Another
+`server.model_dirs` entry that holds the GGUF with the identity sent
+under the names sent answers `have` with its path. A push that would
+change what a bare path loads is refused (`Receiver._shadowed`): for
+each model folder the placed file lies in, its path from that folder
+is resolved by `config.resolve_path` over `model_dirs` and then the
+working folder, as the server resolves it, and once placed it would
+load the pushed file unless a folder listed before that one holds the
+same path; a path that loads nothing now may load it. In the push
+folder, a name that holds a file of another size, or a set of the
+sizes sent with another identity, is refused, since a push never
+overwrites, and so is a link there to a file that is not there; a set
+with the identity sent is answered `have`, nothing is sent, and the
+part files a push of it left are removed with its record: each one the
+record of this GGUF lists, and else one that is the named file or
+holds the same GGUF, which a push that stopped between its hard link
+and its unlink leaves. Some of the files holding their names is
+refused unless the record of this GGUF says a push placed them.
+Otherwise the disk must hold the bytes still to come, the bytes the
+other links' pushes to that disk have still to come, and
 `cluster.push_reserve_gb`, checked and the push listed under one lock,
 else `E_NO_ROOM` with the numbers; the bytes a part holds past the
 offset it resumes from count as free, as the push cuts them. A

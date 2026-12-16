@@ -28,6 +28,10 @@ rules:
   read a folder or a file it lists. An id that is only renamed or gone,
   or whose load would find a file where it finds none now, is not
   refused.
+- A link that holds a push and sends no FILE op for ``cluster.timeout_s``
+  gives its names and its bytes still to come up to the next push that
+  needs them, and is hung up: its sender lost power or its link died
+  half open. Its part and record stay, so a rerun resumes.
 - Before the first byte, the disk must hold the bytes still to come, the
   bytes the other pushes to that disk have still to come, and
   ``cluster.push_reserve_gb`` more; else the push is refused with the
@@ -57,6 +61,7 @@ import os
 import re
 import stat
 import threading
+import time
 import zlib
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -542,6 +547,9 @@ class Receiver:
         # The links inside a FILE op now, so a push is taken from a link
         # only while that link waits between two.
         self._inside: dict = {}
+        # When each link that holds a push ended its last FILE op.
+        self._last: dict = {}
+        self._clock = time.monotonic
         for op in (Op.FILE_STAT, Op.FILE_DATA, Op.FILE_END):
             listener.handle(op, self._serve)
         listener.on_session_end(self._drop)
@@ -569,6 +577,8 @@ class Receiver:
                 n = self._inside.pop(s) - 1
                 if n:
                     self._inside[s] = n
+                if s in self._pushes:
+                    self._last[s] = self._clock()
 
     def _serve_in(self, s, req: Frame) -> Frame:
         op = protocol.op_name(req.op)
@@ -610,11 +620,36 @@ class Receiver:
         stay for the next push of the same GGUF."""
         with self._lock:
             push = self._pushes.pop(s, None)
+            self._last.pop(s, None)
             for key in push.keys if push is not None else ():
                 if self._busy.get(key) is s:
                     del self._busy[key]
         if push is not None:
             push.close()
+
+    def _expire(self) -> None:
+        """End the push of each link that has sent no FILE op for
+        ``cluster.timeout_s``, and hang that link up. A live sender sends
+        its next FILE op as soon as the last one is answered, so a link
+        this silent has a sender that lost power, or died half open.
+        Run by a push that needs names or room, never on a timer."""
+        limit = self.listener.timeouts.timeout_s
+        with self._lock:
+            now = self._clock()
+            dead = [o for o, t in self._last.items()
+                    if not self._inside.get(o) and now - t > limit]
+            pushes = [self._pushes.pop(o, None) for o in dead]
+            for o in dead:
+                del self._last[o]
+            for key in [k for k, v in self._busy.items() if v in dead]:
+                del self._busy[key]
+        for o, p in zip(dead, pushes):
+            _log.info("cluster: the push of %s from %s sent nothing for %.0f s; its link "
+                      "is hung up and the push ends", p.files[0].name if p else "?",
+                      o.name, limit)
+            if p is not None:
+                p.close()
+            o.conn.hang_up()
 
     # FILE_STAT.
 
@@ -658,7 +693,10 @@ class Receiver:
         """Claim the name of each file for ``s``'s link, all or none. A
         name held by an older link of the same Mac that waits between two
         FILE ops is taken from it, and that link is hung up: its sender is
-        gone, or sends the same name again on this link."""
+        gone, or sends the same name again on this link. A link of any Mac
+        silent past ``cluster.timeout_s`` gives its names up first
+        (:meth:`_expire`)."""
+        self._expire()
         old: dict = {}
         with self._lock:
             for key, f in zip(keys, files):
@@ -671,6 +709,7 @@ class Receiver:
                 old[other] = None
             for o in old:
                 old[o] = self._pushes.pop(o, None)
+                self._last.pop(o, None)
                 for key in [k for k, v in self._busy.items() if v is o]:
                     del self._busy[key]
             for key in keys:
@@ -744,6 +783,7 @@ class Receiver:
     def _in_flight(self, s, dev: int) -> int:
         """The bytes the pushes of links other than ``s`` to the disk
         ``dev`` have still to come."""
+        self._expire()
         with self._lock:
             pushes = [p for k, p in self._pushes.items() if k is not s]
         return sum(p.left() for p in pushes if p.dev == dev)
@@ -1123,6 +1163,7 @@ class Receiver:
             raise
         with self._lock:
             self._pushes[s] = push
+            self._last[s] = self._clock()
         return push
 
     def _open_part(self, dir_fd: int, name: str, offset: int) -> int:
