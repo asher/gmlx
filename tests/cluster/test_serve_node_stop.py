@@ -39,16 +39,24 @@ def _node():
     return sc.ServeNode(lst, hosting, advert=adv), adv, lst, hosting
 
 
-def test_a_server_stop_gives_its_advert_no_more_than_the_cluster_stop_time():
+class _Clock:
+    """Reads ``start`` once, then ``start + spent`` on every later read."""
+
+    def __init__(self, start, spent):
+        self.reads = iter([start])
+        self.later = start + spent
+
+    def monotonic(self):
+        return next(self.reads, self.later)
+
+
+def test_a_server_stop_gives_its_advert_the_cluster_stop_time_left(monkeypatch):
+    monkeypatch.setattr(sc, "time", _Clock(100.0, 0.5))
     node, adv, lst, hosting = _node()
-    start = time.monotonic()
     node.stop()
-    end = time.monotonic()
-    (timeout,) = adv.timeouts
-    assert timeout is not None and 0 < timeout <= sc.STOP_S
-    (deadline,) = lst.deadlines
-    assert hosting.deadlines == [deadline]
-    assert start + sc.STOP_S <= deadline <= end + sc.STOP_S
+    assert adv.timeouts == [sc.STOP_S - 0.5]
+    assert lst.deadlines == [100.0 + sc.STOP_S]
+    assert hosting.deadlines == [100.0 + sc.STOP_S]
 
 
 def test_a_stop_whose_time_is_used_up_gives_its_advert_no_time():
