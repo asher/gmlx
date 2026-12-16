@@ -81,6 +81,17 @@ def test_status_offline_connects_to_nobody(nodes, monkeypatch, tmp_path, capsys)
     assert "beta" in out and "not checked" in out
 
 
+def test_status_prints_an_ipv6_address_in_brackets(make_node, monkeypatch, tmp_path,
+                                                   capsys):
+    a = make_node("alpha")
+    a.home.add_peer(pairing.PeerRecord(node_id="b" * 32, name="beta", key="00" * 32,
+                                       host="fe80::1%bridge0", port=8790))
+    _as(monkeypatch, a)
+    assert cli.cmd_cluster(["status", "--offline", "--config", _config(tmp_path)]) == 0
+    assert re.search(r"^  beta +\[fe80::1%bridge0\]:8790 +not checked$",
+                     capsys.readouterr().out, re.M)
+
+
 def test_status_reports_a_peer_that_is_down(nodes, monkeypatch, tmp_path, capsys):
     a, b = nodes
     b.listener.stop()
@@ -322,6 +333,66 @@ def _until_started(starts) -> None:
     """Wait for a start that bound the port, past the retries that did not."""
     while not starts.get(timeout=30)[1]:
         pass
+
+
+class _Bonjour:
+    """dns-sd on a bridge that both nodes share, in this process."""
+
+    def __init__(self, monkeypatch):
+        self.adverts: dict = {}
+        bonjour = self
+
+        class Advert:
+            def __init__(self, instance, port, txt):
+                self.instance = instance
+                bonjour.adverts[instance] = (port, dict(txt))
+
+            def stop(self):
+                bonjour.adverts.pop(self.instance, None)
+        monkeypatch.setattr(discovery, "thunderbolt_bridge", lambda: "bridge0")
+        monkeypatch.setattr(discovery, "interface_addrs",
+                            lambda dev: discovery.InterfaceAddrs(True, (), ()))
+        monkeypatch.setattr(discovery, "advertise",
+                            lambda inst, port, dev, txt: Advert(inst, port, txt))
+        monkeypatch.setattr(discovery, "browse", lambda dev, s=3.0: list(self.adverts))
+        monkeypatch.setattr(discovery, "resolve", lambda inst, dev, s=3.0: (
+            discovery.Resolved(inst, "alpha.local", self.adverts[inst][0], 15,
+                               self.adverts[inst][1]) if inst in self.adverts else None))
+        monkeypatch.setattr(discovery, "addresses", lambda host, dev, s=3.0: [
+            discovery.Address(host, "127.0.0.1", 15)])
+
+
+def test_a_pairing_handed_to_a_running_server_is_found_and_printed(make_node, monkeypatch,
+                                                                     tmp_path, capsys):
+    """`gmlx cluster pair` beside a server whose listener holds the port
+    prints the address and port to pass, and advertises the pairing at the
+    server's port, so `gmlx cluster pair CODE` on the other Mac finds it
+    with no --host."""
+    a, b = make_node("alpha"), make_node("beta")
+    bonjour = _Bonjour(monkeypatch)
+    monkeypatch.setattr(discovery, "interface_addrs",
+                        lambda dev: discovery.InterfaceAddrs(True, ("169.254.7.7",), ()))
+    starts, handed = _spy_waits(monkeypatch, ["K7QD2MX9PT"])
+    _as(monkeypatch, a)
+    port = a.listen().port
+    t, rc = _waiting(tmp_path, "--port", str(port))
+    try:
+        handed.get(timeout=30)
+        deadline = time.monotonic() + 30
+        while not bonjour.adverts and time.monotonic() < deadline:
+            time.sleep(0.05)
+        (adv,) = bonjour.adverts.values()
+        assert adv == (port, {"node": a.home.node_id(), "pairing": "1", "proto": str(P.PROTO)})
+        _as(monkeypatch, b)
+        assert cli.cmd_cluster(["pair", "K7QD2MX9PT", "--config",
+                                _config(tmp_path, name="beta")]) == 0
+    finally:
+        t.join(60)
+    assert rc == [0] and not bonjour.adverts
+    out = capsys.readouterr().out
+    assert f"If it does not find this Mac, add: --host 169.254.7.7 --port {port}" in out
+    assert "paired with alpha" in out and "paired with beta" in out
+    assert a.home.find("beta").node_id == b.home.node_id()
 
 
 @pytest.mark.parametrize("order", ["first", "second"])

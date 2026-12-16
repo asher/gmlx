@@ -209,6 +209,7 @@ def _cmd_status(argv, prog: str) -> int:
     a = ap.parse_args(argv)
     from .pairing import ClusterHome, PairingError
     from .push import push_folder, size_text
+    from .transport import format_addr
 
     cfg, ccfg = _settings(a.config)
     try:
@@ -242,7 +243,7 @@ def _cmd_status(argv, prog: str) -> int:
         return 0
     print(f"{len(rows)} paired Mac{_s(len(rows))}:")
     for r in rows:
-        where = f"{r['host']}:{r['port']}" if r["host"] else "no address"
+        where = format_addr(r["host"], r["port"]) if r["host"] else "no address"
         if r["up"]:
             state = (f"up, {r['rtt_ms']:.2f} ms, {r.get('chip') or 'unknown chip'}, "
                      f"{_gb(r.get('ram'))}, gmlx {r.get('gmlx')}"
@@ -270,11 +271,18 @@ def _find_waiting(seconds: float = 3.0):
         print("error: this Mac has no Thunderbolt bridge; pass --host with the address "
               "`gmlx cluster pair` printed on the other Mac", file=sys.stderr)
         return None
-    waiting = []
+    waiting, nodes = [], set()
     for inst in discovery.browse(bridge, seconds):
         r = discovery.resolve(inst, bridge, seconds)
-        if r is not None and r.txt.get("pairing") == "1":
-            waiting.append(r)
+        if r is None or r.txt.get("pairing") != "1":
+            continue
+        # Two adverts of one node, as a stale one beside its rerun, are
+        # one Mac.
+        node = r.txt.get("node")
+        if node and node in nodes:
+            continue
+        nodes.add(node)
+        waiting.append(r)
     if not waiting:
         print("error: no Mac waiting to pair was found on the Thunderbolt bridge; run "
               "`gmlx cluster pair` on the other Mac, or pass --host with the address it "
@@ -302,7 +310,7 @@ def _join(a, home, ccfg) -> int:
     from .identity import clean_name, peer_text, port_of
     from .link import pair_with
     from .pairing import PairingError, PeerRecord, normalize_code
-    from .transport import TcpTransport
+    from .transport import TcpTransport, format_addr
 
     try:
         code = normalize_code(a.code)
@@ -321,7 +329,8 @@ def _join(a, home, ccfg) -> int:
     try:
         key, theirs = pair_with(TcpTransport(), host, port, code, mine=_mine(home, ccfg))
     except ClusterError as e:
-        print(f"error: pairing with {host}:{port} failed: {_said(e)}", file=sys.stderr)
+        print(f"error: pairing with {format_addr(host, port)} failed: {_said(e)}",
+              file=sys.stderr)
         if _unanswered(e, host):
             print(_local_network_hint(), file=sys.stderr)
         return 1
@@ -336,7 +345,7 @@ def _join(a, home, ccfg) -> int:
               file=sys.stderr)
         return 1
     print(f"paired with {rec.name} ({theirs.get('chip') or 'unknown chip'}, "
-          f"{_gb(theirs.get('ram'))}) at {host}:{rec.port}")
+          f"{_gb(theirs.get('ram'))}) at {format_addr(host, rec.port)}")
     return 0
 
 
@@ -412,23 +421,36 @@ def _take_back(home, key: bytes, seen: dict):
         return STILL_STORING
 
 
-def _offer(lst, home, ccfg, name: str):
-    """Print where this Mac waits, and advertise it on the bridge when
-    discovery is on; returns the advert, or None."""
+def _offer(home, ccfg, name: str, port: int, addresses, bridge: str | bool = True):
+    """Print where this Mac waits, on ``port`` at ``addresses``, and
+    advertise it on the bridge when discovery is on; returns the advert,
+    or None. ``bridge`` is the bridge's device when known, else True to
+    look it up. A pairing handed to the listener that holds the port is
+    offered at that listener's port and the addresses it binds."""
     from . import discovery
+    from .protocol import PROTO
 
     adv = None
-    if ccfg.discover:
-        bridge = discovery.thunderbolt_bridge() if ccfg.bind == "thunderbolt" else None
-        if bridge:
-            adv = discovery.advertise(name, lst.port, bridge,
+    if ccfg.discover and ccfg.bind == "thunderbolt":
+        dev = discovery.thunderbolt_bridge() if bridge is True else bridge
+        if dev:
+            adv = discovery.advertise(name, port, dev,
                                       {"node": home.node_id(), "pairing": "1",
-                                       "proto": "1"})
-    addrs = ", ".join(h for h in lst.addresses if h != "127.0.0.1")
+                                       "proto": str(PROTO)})
+    addrs = ", ".join(h for h in addresses if h != "127.0.0.1")
     if addrs:
         print(f"If it does not find this Mac, add: --host {addrs.split(', ')[0]} "
-              f"--port {lst.port}   (this Mac: {addrs})", flush=True)
+              f"--port {port}   (this Mac: {addrs})", flush=True)
     return adv
+
+
+def _offer_handed(lst, home, ccfg, name: str, port: int):
+    """:func:`_offer` for a pairing handed to the listener that holds
+    ``port``: at the addresses ``cluster.bind`` names, as this command's
+    own start looked them up, so it runs no second lookup."""
+    targets = lst.looked_up()
+    bridge = next((dev for _, dev in targets if dev), None)
+    return _offer(home, ccfg, name, port, [h for h, _ in targets], bridge)
 
 
 def _hold_port(home, port: int, expires: float) -> None:
@@ -509,7 +531,8 @@ def _wait(a, home, ccfg) -> int:
                   "with --port.")
     print(f"pairing code: {code}")
     print(f"On the other Mac, run: gmlx cluster pair {code}")
-    adv = None if handed else _offer(lst, home, ccfg, name)
+    adv = _offer_handed(lst, home, ccfg, name, port) if handed else \
+        _offer(home, ccfg, name, lst.port, lst.addresses)
     print(f"Waiting {PAIR_WINDOW_S / 60:.0f} minutes. Ctrl-C stops.", flush=True)
     got = None              # the stored peer record, or the text of an error
     stopped = False
@@ -541,7 +564,9 @@ def _wait(a, home, ccfg) -> int:
                     continue
                 handed = False
                 print(f"Port {lst.port} is free again; this command waits on it now.")
-                adv = _offer(lst, home, ccfg, name)
+                if adv is not None:
+                    adv.stop()
+                adv = _offer(home, ccfg, name, lst.port, lst.addresses)
     except KeyboardInterrupt:
         stopped = True
     except PairingError as e:

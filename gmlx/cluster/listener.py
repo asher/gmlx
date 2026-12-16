@@ -328,6 +328,13 @@ class Listener:
         self._targets = (now, bind_targets(self.bind))
         return self._targets[1], False
 
+    def looked_up(self) -> list[tuple[str, str | None]]:
+        """``(address, interface)`` of each socket the last start meant to
+        bind, as it looked them up; empty before any start."""
+        if self._want is not None:
+            return [(h, None) for h in self._want]
+        return list(self._targets[1]) if self._targets is not None else []
+
     def _close_sockets(self) -> None:
         with self._sockets_lock:
             socks = list(self._sockets)

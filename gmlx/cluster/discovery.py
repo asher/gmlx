@@ -11,6 +11,7 @@ addresses that listen on every network.
 """
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import re
 import socket
@@ -164,17 +165,33 @@ def addresses(host: str, interface: str, seconds: float = 3.0) -> list[Address]:
     return parse_addresses(_run(["-i", interface, "-G", "v4v6", host], seconds))
 
 
+# The shell an advert's dns-sd runs under. It stops dns-sd once its stdin,
+# a pipe from this process, reads end of file, as it does when this
+# process exits however it exits, so no advert outlives it. A Ctrl-C to
+# the terminal's process group leaves both to this process's stop.
+_TIED = ("trap '' INT; \"$0\" \"$@\" </dev/null & c=$!; "
+         "trap 'kill $c 2>/dev/null; exit 0' TERM HUP; "
+         "read -r _; kill $c 2>/dev/null; wait $c")
+
+
 class Advertisement:
-    """A running ``dns-sd -R`` on one interface. Stop it with :meth:`stop`."""
+    """A running ``dns-sd -R`` on one interface, which ends with this
+    process at the latest. Stop it with :meth:`stop`."""
 
     def __init__(self, instance: str, port: int, interface: str, txt: dict):
-        args = [DNS_SD, "-i", interface, "-R", instance, SERVICE, DOMAIN, str(port),
+        args = ["-i", interface, "-R", instance, SERVICE, DOMAIN, str(port),
                 *(f"{k}={v}" for k, v in sorted(txt.items()))]
-        self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.proc = subprocess.Popen(["/bin/sh", "-c", _TIED, DNS_SD, *args],
+                                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
 
     def stop(self) -> None:
-        if self.proc.poll() is None:
+        """Close the pipe, which stops dns-sd, and wait for the shell."""
+        with contextlib.suppress(OSError):
+            self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
             self.proc.terminate()
             try:
                 self.proc.wait(timeout=5)
