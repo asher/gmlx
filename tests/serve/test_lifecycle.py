@@ -502,12 +502,12 @@ def test_a_bundle_whose_plist_changed_alone_is_signed_again(monkeypatch, real_st
 
 
 def test_the_bundle_verifies_with_the_service_trampoline_in_it(monkeypatch, real_stub):
-    """`gmlx service` names the trampoline in the bundle. The bundle's one
-    seal holds it, so the bundle verifies with it in, and a trampoline
-    that changed, as when the venv's python moved, signs the bundle
-    again."""
-    exe = lc.procname.menubar_bundle()
-    tramp = lc.procname.agent_trampoline()
+    """`gmlx service` names the trampoline in the bundle. With the cluster's
+    keys the bundle's one seal holds it, so the bundle verifies with it in,
+    and a trampoline that changed, as when the venv's python moved, signs
+    the bundle again."""
+    exe = lc.procname.menubar_bundle(True)
+    tramp = lc.procname.agent_trampoline(True)
     assert tramp is not None and lc.procname.menubar_bundle() == exe
     got = _codesign_verify(exe)
     assert got.returncode == 0, got.stderr
@@ -529,18 +529,25 @@ def test_the_menu_bar_from_another_venv_keeps_the_trampoline_and_the_signature(
         monkeypatch, real_stub):
     """The menu bar writes no trampoline; the service install does. A menu
     bar raised from another venv leaves the service's trampoline, so its
-    agents keep their venv, and the signature, so the TCC grants hold."""
+    agents keep their venv, and the signature, so the TCC grants hold.
+    With no cluster keys a service install signs its new trampoline alone
+    and the app keeps its CDHash."""
     from pathlib import Path
 
     exe = lc.procname.menubar_bundle()
     script = Path(exe).parent / "gmlx-agent"
     assert not script.exists()
+    cdhash = _cdhash(exe)
     assert lc.procname.agent_trampoline() == str(script)
-    body, cdhash = script.read_text(), _cdhash(exe)
+    assert _cdhash(exe) == cdhash and _codesign_verify(str(script)).returncode == 0
+    body = script.read_text()
     monkeypatch.setattr(lc.procname, "stable_executable", lambda: "/opt/other/python3")
     assert lc.procname.menubar_bundle() == exe
     assert script.read_text() == body and 'PY="/opt/other/python3"' not in body
-    assert _cdhash(exe) == cdhash and _codesign_verify(exe).returncode == 0
+    assert _cdhash(exe) == cdhash
+    assert lc.procname.agent_trampoline() == str(script)
+    assert 'PY="/opt/other/python3"' in script.read_text()
+    assert _cdhash(exe) == cdhash and _codesign_verify(str(script)).returncode == 0
 
 
 @pytest.mark.parametrize("codesign", ["missing", "failing"])
@@ -653,6 +660,32 @@ def test_a_bundle_made_before_the_cluster_with_no_peer_keeps_its_signature(monke
     assert exe.read_bytes() == b"stub v1" and not lc.procname.cluster_keys_in_bundle()
 
 
+@pytest.mark.parametrize("first", ["menu bar", "service"])
+def test_a_service_install_with_no_peer_signs_its_trampoline_alone(monkeypatch, tmp_path,
+                                                                    first):
+    """On a Mac with no peer, a service install that writes a new trampoline
+    signs the script alone and leaves the app's signature, as before the
+    cluster, whether the menu bar or the service install is the first call
+    after the upgrade, and from another venv too."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    exe, signs = _main_made_bundle(monkeypatch, tmp_path, service=False)
+    ran = []
+    monkeypatch.setattr(lc.procname.subprocess, "run", lambda argv, **kw: ran.append(
+        list(argv)) or subprocess.CompletedProcess(argv, 0, "", ""))
+    if first == "menu bar":
+        assert lc.procname.menubar_bundle() == str(exe)
+    script = str(exe.parent / "gmlx-agent")
+    one = ["/usr/bin/codesign", "-s", "-", "-f", script]
+    assert lc.procname.agent_trampoline() == script
+    assert ran == [one] and signs == []
+    assert lc.procname.agent_trampoline() == script and ran == [one]
+    monkeypatch.setattr(lc.procname, "stable_executable", lambda: "/opt/other/python3")
+    assert lc.procname.agent_trampoline() == script
+    assert lc.procname.menubar_bundle() == str(exe)
+    assert ran == [one, one] and signs == [] and exe.read_bytes() == b"stub v1"
+
+
 @pytest.mark.parametrize("why", ["paired", "enabled"])
 def test_the_cluster_keys_are_signed_in_once_and_stay(monkeypatch, tmp_path, why):
     """The first menu bar start once a peer is paired, or with
@@ -731,6 +764,34 @@ def test_a_sign_cut_short_is_not_taken_for_a_bundle_an_earlier_gmlx_signed(monke
     seen = []
     monkeypatch.setattr(lc.procname, "_sign_in_stage",
                         lambda exe, script, info=None, own=True: seen.append(own))
+    assert lc.procname.menubar_bundle() is not None and seen == [False]
+
+
+def test_a_first_build_killed_after_its_copy_is_signed_at_the_next_start(monkeypatch,
+                                                                         tmp_path):
+    """A first build killed right after the stub copy, before any signing,
+    is signed at the next start, not stamped as a bundle an earlier gmlx
+    signed."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    src = tmp_path / "python-stub"
+    src.write_bytes(b"stub v1")
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(src))
+
+    class Killed(BaseException):
+        pass
+
+    def killed(dest, src):
+        raise Killed
+
+    seen = []
+    monkeypatch.setattr(lc.procname, "_sign_in_stage",
+                        lambda exe, script, info=None, own=True: seen.append(own))
+    with monkeypatch.context() as m:
+        m.setattr(lc.procname, "_link_runtime_lib", killed)
+        with pytest.raises(Killed):
+            lc.procname.menubar_bundle()
+    assert lc.procname._bundle_exe().read_bytes() == b"stub v1" and seen == []
     assert lc.procname.menubar_bundle() is not None and seen == [False]
 
 
@@ -988,6 +1049,82 @@ def test_a_bundle_whose_copy_does_not_run_either_gives_none(monkeypatch, tmp_pat
     monkeypatch.setattr(lc.procname.subprocess, "run", run)
     assert lc.procname.menubar_bundle() is None
     assert lc.procname._bundle_exe().read_bytes() == b"stub v1"
+
+
+def _standalone_bundle(monkeypatch, tmp_path, cluster=None):
+    """A bundle built from a python-build-standalone interpreter, as uv
+    installs one: its libpython lies in the lib folder beside its bin,
+    which each copy reaches through a lib link. Signing is recorded."""
+    from pathlib import Path
+
+    py = tmp_path / "cpython" / "bin" / "python3.12"
+    py.parent.mkdir(parents=True)
+    py.write_bytes(b"stub v1")
+    (tmp_path / "cpython" / "lib").mkdir()
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(py))
+    signs = []
+    monkeypatch.setattr(lc.procname, "_sign_in_stage",
+                        lambda exe, script, info=None, own=True: signs.append(own))
+    exe = lc.procname.menubar_bundle(cluster)
+    assert exe is not None and signs == [bool(cluster)]
+    assert os.readlink(Path(exe).parent.parent / "lib") == str(py.parent.parent / "lib")
+    return Path(exe), py, signs
+
+
+@pytest.mark.parametrize("cluster", [None, True])
+def test_the_menu_bar_s_own_process_leaves_its_app_as_it_is(monkeypatch, tmp_path, cluster):
+    """In the menu bar, the executable this process loaded is the app's
+    own. A rebuild there copied it onto itself, signed it again and
+    removed the app's lib link, and with a uv python the app and the
+    server the menu bar starts failed in dyld."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    exe, py, signs = _standalone_bundle(monkeypatch, tmp_path, cluster)
+    lib = py.parent.parent / "lib"
+    stamps = {p.name: p.read_bytes() for p in lc.procname._app_dir().glob("gmlx.app.*")}
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: os.path.realpath(exe))
+    server = lc.procname.named_python()
+    assert server is not None
+    assert lc.procname.menubar_bundle(cluster) == str(exe)
+    assert lc.procname.menubar_bundle(True) == str(exe)
+    assert os.readlink(exe.parent.parent / "lib") == str(lib)
+    assert exe.read_bytes() == b"stub v1" and signs == [bool(cluster)]
+    assert stamps == {p.name: p.read_bytes()
+                      for p in lc.procname._app_dir().glob("gmlx.app.*")}
+    assert lc.procname.cluster_keys_in_bundle() is bool(cluster)
+    # The server's copy reaches libpython through the app's lib link.
+    assert os.path.realpath(os.path.join(os.path.dirname(server), "..", "lib")) == \
+        os.path.realpath(lib)
+
+
+def test_the_menu_bar_s_restart_leaves_its_app_and_gmlx_restart_builds_it(monkeypatch,
+                                                                         tmp_path):
+    """The menu bar's Restart runs lifecycle.restart in the app's own
+    process and leaves the app as it is. gmlx restart from a terminal
+    gives the app the keys of the config's cluster.enabled."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    import json
+
+    monkeypatch.setattr(lc, "refresh_menubar_bundle", _REFRESH)
+    exe, py, signs = _standalone_bundle(monkeypatch, tmp_path)
+    config = tmp_path / "gmlx.yaml"
+    config.write_text(json.dumps({"cluster": {"enabled": True}}))
+    lc.write_run("127.0.0.1", 8080, {"pid": 555, "pgid": 555, "host": "127.0.0.1",
+                                     "port": 8080, "managed_by": "detach",
+                                     "argv": ["serve", "--config", str(config)],
+                                     "config_abspath": str(config)})
+    calls = _restart_spies(monkeypatch)
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: os.path.realpath(exe))
+    err = io.StringIO()
+    assert lc.restart("127.0.0.1", 8080, err=err) == 0
+    assert os.readlink(exe.parent.parent / "lib") == str(py.parent.parent / "lib")
+    assert exe.read_bytes() == b"stub v1" and signs == [False]
+    assert not lc.procname.cluster_keys_in_bundle() and err.getvalue() == ""
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(py))
+    assert lc.restart("127.0.0.1", 8080, err=err) == 0
+    assert lc.procname.cluster_keys_in_bundle() and signs == [False, True]
+    assert len(calls["start"]) == 2
 
 
 # start_background: happy path bakes host/port + writes a `running` runfile

@@ -953,8 +953,11 @@ def refresh_menubar_bundle(cluster: bool | None = None, out=None) -> None:
     it at a start. When this gives the bundle the cluster's keys, say when
     macOS asks for its permissions and how to restart a live menu bar, or
     that the sign failed. A Mac with no bundle gets none here:
-    the menu bar builds it at its first start."""
-    if sys.platform != "darwin" or not procname.menubar_bundle_exists():
+    the menu bar builds it at its first start. The menu bar's own Restart
+    leaves the bundle it runs as it is (procname.runs_bundle): the pair
+    command and gmlx restart from a terminal build it."""
+    if (sys.platform != "darwin" or not procname.menubar_bundle_exists()
+            or procname.runs_bundle()):
         return
     out = sys.stdout if out is None else out
     had = procname.cluster_keys_in_bundle()
