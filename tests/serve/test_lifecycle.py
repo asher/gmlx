@@ -708,6 +708,42 @@ def test_a_new_bundle_with_no_peer_is_signed_without_the_cluster_keys(monkeypatc
     assert lc.procname.menubar_bundle() == exe and len(seen) == 1
 
 
+def test_a_sign_cut_short_is_not_taken_for_a_bundle_an_earlier_gmlx_signed(monkeypatch,
+                                                                            tmp_path):
+    """A new bundle whose first sign was killed is signed at the next start,
+    not stamped as signed like a bundle made before the cluster."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    src = tmp_path / "python-stub"
+    src.write_bytes(b"stub v1")
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(src))
+
+    class Killed(BaseException):
+        pass
+
+    def killed(exe, script, info=None, own=True):
+        raise Killed
+
+    monkeypatch.setattr(lc.procname, "_sign_in_stage", killed)
+    with pytest.raises(Killed):
+        lc.procname.menubar_bundle()
+    seen = []
+    monkeypatch.setattr(lc.procname, "_sign_in_stage",
+                        lambda exe, script, info=None, own=True: seen.append(own))
+    assert lc.procname.menubar_bundle() is not None and seen == [False]
+
+
+def test_a_restart_on_a_mac_with_no_gmlx_app_builds_none(monkeypatch, tmp_path):
+    """A Mac that never ran the menu bar gets no gmlx.app from a restart or
+    a pairing; its menu bar builds it at its first start."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    monkeypatch.setattr(lc.procname, "menubar_bundle",
+                        lambda cluster=None: pytest.fail("built the bundle"))
+    _REFRESH(True)
+    assert not (lc.procname._app_dir() / "gmlx.app").exists()
+
+
 def test_a_restart_builds_the_gmlx_app_with_the_config_s_cluster_setting(monkeypatch,
                                                                           tmp_path):
     """gmlx restart builds the gmlx app again before it starts the server,

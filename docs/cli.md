@@ -1403,7 +1403,8 @@ nothing takes the code, so press Ctrl-C and run `pair` again with
 `--port`. Up to 4 codes wait on one Mac at once. A server started before
 this Mac's first pairing runs with its cluster off, so after the first
 pairing `pair` names each background or service server on this Mac with
-the `gmlx restart --port N` that starts its cluster, and with the
+the `gmlx restart --port N` (with `--host H` for a server bound to
+another address) that starts its cluster, and with the
 `launchctl kickstart -k` step after it for a `--headless` service. It
 also gives the gmlx menu bar app the Local Network keys, which macOS
 reads at the menu bar's next start ([Clusters](cluster.md#pair-two-macs)).

@@ -726,17 +726,27 @@ def _after_first_pairing(config_path: str | None) -> None:
     except Exception:  # noqa: BLE001 - the pairing is stored; this is advice
         live = []
     if not live:
-        print("a gmlx server started before this pairing starts its cluster once restarted: "
-              "gmlx restart, or stop a gmlx serve in a terminal and start it again")
+        print("a gmlx serve started in a terminal before this pairing starts its cluster "
+              "once you stop it and start it again")
         return
     for run in live:
         host, port = run.get("host") or "127.0.0.1", int(run.get("port") or 0)
-        how = f"gmlx restart --port {port}"
+        how = _restart_command(host, port)
         if run.get("managed_by") == "launchd":
             label = run.get("label") or lifecycle._label(host, port)
             how += f", then launchctl kickstart -k gui/{os.getuid()}/{label}"
         print(f"restart the gmlx server at {lifecycle.host_port(host, port)} so it starts its "
               f"cluster: {how}")
+
+
+def _restart_command(host: str, port: int) -> str:
+    """The ``gmlx restart`` that selects the runfile of the server at
+    ``host``:``port``: an explicit ``--port`` alone selects 127.0.0.1."""
+    import shlex
+
+    if host == "127.0.0.1":
+        return f"gmlx restart --port {port}"
+    return f"gmlx restart --host {shlex.quote(host)} --port {port}"
 
 
 def _ask_local_network(a, ccfg) -> float | None:

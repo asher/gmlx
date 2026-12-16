@@ -1252,14 +1252,29 @@ def test_the_first_pairing_names_each_server_s_restart(monkeypatch, capsys, tmp_
     assert out == ("restart the gmlx server at 127.0.0.1:8080 so it starts its cluster: "
                    "gmlx restart --port 8080\n"
                    "restart the gmlx server at [::]:8081 so it starts its cluster: gmlx "
-                   f"restart --port 8081, then launchctl kickstart -k gui/{os.getuid()}/"
-                   "com.gmlx.serve.server.x\n")
+                   f"restart --host :: --port 8081, then launchctl kickstart -k "
+                   f"gui/{os.getuid()}/com.gmlx.serve.server.x\n")
     monkeypatch.setattr(lifecycle, "classify_runs", lambda: ([], []))
     _no_local_server["after"](None)
     assert built == [True, None]
     assert capsys.readouterr().out == (
-        "a gmlx server started before this pairing starts its cluster once restarted: "
-        "gmlx restart, or stop a gmlx serve in a terminal and start it again\n")
+        "a gmlx serve started in a terminal before this pairing starts its cluster once "
+        "you stop it and start it again\n")
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0", "::", "192.168.1.20"])
+def test_the_named_restart_selects_the_server_s_runfile(host):
+    """The gmlx restart the first pairing names resolves to the runfile of
+    the server it names, whatever address the server is bound to."""
+    import shlex
+
+    from gmlx.serve import lifecycle
+
+    words = shlex.split(cli._restart_command(host, 8081))
+    assert words[:2] == ["gmlx", "restart"]
+    flags = dict(zip(words[2::2], words[3::2]))
+    want = lifecycle.auto_target(flags.get("--host"), int(flags["--port"]))
+    assert lifecycle.run_path(*want) == lifecycle.run_path(host, 8081)
 
 
 @pytest.mark.parametrize("server_on", [False, True])

@@ -52,15 +52,17 @@ that server and prints the address and port to pass all the same.
 
 A server that started before this Mac's first pairing runs with its
 cluster off. Both pair commands end a first pairing by naming the
-restart that starts it: `gmlx restart --port N` for each background or
+restart that starts it: `gmlx restart --port N`, with `--host H` for a
+server bound to an address other than 127.0.0.1, for each background or
 `gmlx service` server on this Mac, with the `launchctl kickstart -k`
 step after it for a `--headless` one. A `gmlx serve` in a terminal does
 not show there; stop it and start it again. A reload of the server,
 `POST /v1/reload` or `kill -HUP`, also starts its cluster.
 
-The first pairing also gives the gmlx menu bar app the Local Network
-keys it needs, and `gmlx restart` does the same where the cluster is on
-by `cluster.enabled`. That signs the app again, so macOS asks once more
+Where the gmlx menu bar app is on disk, the first pairing also gives it
+the Local Network keys it needs, and `gmlx restart` does the same where
+the cluster is on by `cluster.enabled`. A Mac whose menu bar never ran
+takes the keys when it first starts. That signs the app again, so macOS asks once more
 for the microphone and notification permissions it gave it, when the
 menu bar next starts. A Mac with no peer paired keeps the app as it was.
 Once the app has the keys it keeps them, so removing the last peer or

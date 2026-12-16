@@ -548,6 +548,11 @@ def cluster_keys_in_bundle() -> bool:
         return False
 
 
+def menubar_bundle_exists() -> bool:
+    """Whether the gmlx.app bundle is on disk."""
+    return (_bundle_exe().parent.parent / "Info.plist").exists() or _bundle_exe().exists()
+
+
 def _cluster_wanted(enabled: bool | None) -> bool:
     """Whether the cluster runs on this Mac by the setting ``enabled``
     (``cluster.enabled``, None when unset) and the pairing store, as
@@ -643,6 +648,10 @@ def menubar_bundle(cluster: bool | None = None) -> str | None:
             if len(last) == 3 and last[0] == key and fresh:
                 runs, why = last[1] == "runs", last[2]
             else:
+                if not unsigned.exists():
+                    # A sign cut short leaves this, so the bundle is never
+                    # taken for one an earlier gmlx signed.
+                    _atomic_write(unsigned, "")
                 why = _sign_in_stage(exe, script, info, own=lan)
                 if why is None:
                     unsigned.unlink(missing_ok=True)

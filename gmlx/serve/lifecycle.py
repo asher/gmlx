@@ -951,8 +951,9 @@ def refresh_menubar_bundle(cluster: bool | None = None, out=None) -> None:
     """Build the gmlx.app bundle again where it changed (see
     procname.menubar_bundle), for a server restart: a live menu bar skips
     it at a start. When this gives the bundle the cluster's keys, say when
-    macOS asks for its permissions."""
-    if sys.platform != "darwin":
+    macOS asks for its permissions. A Mac with no bundle gets none here:
+    the menu bar builds it at its first start."""
+    if sys.platform != "darwin" or not procname.menubar_bundle_exists():
         return
     out = sys.stdout if out is None else out
     had = procname.cluster_keys_in_bundle()
