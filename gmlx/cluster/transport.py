@@ -45,6 +45,21 @@ IO_MAX = 1 << 30
 # macOS binds a socket to one interface with these (netinet/in.h).
 IP_BOUND_IF = getattr(socket, "IP_BOUND_IF", 25)
 IPV6_BOUND_IF = getattr(socket, "IPV6_BOUND_IF", 125)
+# TCP keepalive on every cluster socket: a peer that vanishes with no FIN
+# or RST (power loss, panic, a pulled cable) is found after KEEP_IDLE_S
+# idle plus KEEP_COUNT unanswered probes KEEP_INTERVAL_S apart, about 30 s,
+# where the macOS defaults take over two hours. A live peer's kernel
+# answers the probes whatever its process is doing. Darwin names the idle
+# option TCP_KEEPALIVE, Linux TCP_KEEPIDLE.
+KEEP_IDLE_S = 15
+KEEP_INTERVAL_S = 5
+KEEP_COUNT = 3
+_TCP_KEEPIDLE = getattr(socket, "TCP_KEEPALIVE", None) if sys.platform == "darwin" \
+    else getattr(socket, "TCP_KEEPIDLE", None)
+_KEEP_OPTS = tuple((opt, value) for opt, value in (
+    (_TCP_KEEPIDLE, KEEP_IDLE_S),
+    (getattr(socket, "TCP_KEEPINTVL", None), KEEP_INTERVAL_S),
+    (getattr(socket, "TCP_KEEPCNT", None), KEEP_COUNT)) if opt is not None)
 # accept() errors that pass once descriptors or buffers free up.
 _ACCEPT_RETRY = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
 
@@ -228,6 +243,8 @@ class TcpConn(Conn):
             self._fail("timed out sending a frame", e)
         except OSError as e:
             self._fail(f"send failed: {e}", e)
+        except (OverflowError, ValueError) as e:     # a wait settimeout refuses
+            self._fail(f"cannot send under a wait of that length: {e}", e)
 
     def _recv_some(self, part: memoryview, deadline: float | None,
                    stall_s: float | None, started: list) -> int:
@@ -319,6 +336,8 @@ class TcpConn(Conn):
 def _tune(sock: socket.socket) -> None:
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for opt, value in _KEEP_OPTS:
+        sock.setsockopt(socket.IPPROTO_TCP, opt, value)
 
 
 def _addrinfo(host: str, port: int, passive: bool = False):

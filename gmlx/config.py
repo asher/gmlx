@@ -2988,10 +2988,21 @@ def _parse_cluster(raw) -> ClusterCfg:
 
     def num(key: str, *, positive: bool = False) -> float:
         v = _coerce_num(key, get(key), float, where="cluster")
-        if v < 0 or (positive and v == 0):
-            raise ConfigError(f"cluster.{key}: expected a number "
+        if not math.isfinite(v) or v < 0 or (positive and v == 0):
+            raise ConfigError(f"cluster.{key}: expected a finite number "
                               f"{'above' if positive else 'of at least'} 0, got {v:g}")
         return v
+
+    timeout_s = num("timeout_s", positive=True)
+    if raw.get("timeout_s") is not None:
+        from gmlx.cluster.link import CONTINUE_EVERY_S
+
+        # Another Mac shows a long request is alive every CONTINUE_EVERY_S,
+        # so a shorter wait fails every load and every long forward.
+        if timeout_s <= CONTINUE_EVERY_S:
+            raise ConfigError(
+                f"cluster.timeout_s: expected more than {CONTINUE_EVERY_S:g}, the seconds "
+                f"between the progress reports of another Mac, got {timeout_s:g}")
 
     discover = get("discover")
     if not isinstance(discover, bool):
@@ -3010,7 +3021,7 @@ def _parse_cluster(raw) -> ClusterCfg:
         split=_cluster_split(get("split"), "cluster.split"),
         optimize=_cluster_optimize(get("optimize"), "cluster.optimize"),
         prefill_weight=_prefill_weight(get("prefill_weight"), "cluster.prefill_weight"),
-        learn=learn, reserve_gb=num("reserve_gb"), timeout_s=num("timeout_s", positive=True),
+        learn=learn, reserve_gb=num("reserve_gb"), timeout_s=timeout_s,
         forward_timeout_s=num("forward_timeout_s", positive=True),
         load_queue_timeout_s=num("load_queue_timeout_s", positive=True),
         load_timeout_s=num("load_timeout_s", positive=True),

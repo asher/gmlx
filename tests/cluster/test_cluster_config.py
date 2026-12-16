@@ -96,6 +96,13 @@ def test_pins_under_a_server_never_are_refused():
     ({"port": 70000}, "not a TCP port"),
     ({"transport": "rdma"}, "not available"),
     ({"timeout_s": 0}, "above 0"),
+    ({"timeout_s": float("inf")}, "finite number above 0"),
+    ({"timeout_s": "inf"}, "finite number above 0"),
+    ({"timeout_s": float("nan")}, "finite number above 0"),
+    ({"forward_timeout_s": float("inf")}, "finite number above 0"),
+    ({"drain_wait_s": float("nan")}, "finite number of at least 0"),
+    ({"timeout_s": 2}, "cluster.timeout_s: expected more than 2"),
+    ({"timeout_s": 1}, "between the progress reports"),
     ({"reserve_gb": -1}, "at least 0"),
     ({"enabled": "yes"}, "true or false"),
     ({"discover": 1}, "true or false"),
@@ -114,6 +121,10 @@ def test_pins_under_a_server_never_are_refused():
 def test_a_bad_cluster_block_is_refused(block, match):
     with pytest.raises(ConfigError, match=match):
         build_config({**_doc(), "cluster": block})
+
+
+def test_a_timeout_just_past_the_progress_interval_parses():
+    assert build_config({**_doc(), "cluster": {"timeout_s": 2.5}}).cluster.timeout_s == 2.5
 
 
 def test_the_cluster_block_parses():

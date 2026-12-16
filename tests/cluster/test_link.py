@@ -349,6 +349,19 @@ def test_a_load_fails_at_its_total_cap_however_it_progresses():
     assert "no reply in 1000 s" in c.why(1000.0)
 
 
+def test_a_continue_with_a_huge_bad_state_keeps_the_errors_short():
+    conn = _ScriptConn([lambda req: P.Frame(op=req.op | P.REPLY, seq=req.seq,
+                                            flags=Flag.CONTINUE,
+                                            meta={"state": "z" * (3 << 20), "bytes": 1})])
+    link = Link(conn, peer="beta")
+    with pytest.raises(ClusterProtocolError) as e:
+        link.request(Op.FORWARD)
+    assert link.closed and len(str(e.value)) < 400 and len(link.close_reason) < 400
+    with pytest.raises(ClusterLinkError) as again:
+        link.request(Op.PING)
+    assert len(str(again.value)) < 500
+
+
 def test_a_malformed_continue_closes_the_link():
     conn = _ScriptConn([lambda req: P.Frame(op=req.op | P.REPLY, seq=req.seq,
                                             flags=Flag.CONTINUE,
@@ -429,6 +442,55 @@ def test_versions_are_checked_only_after_auth(nodes, make_node, monkeypatch):
 def _socket_pair():
     mine, theirs = socket.socketpair()
     return TcpConn(mine, "beta"), theirs
+
+
+def test_dialed_and_accepted_sockets_find_a_vanished_peer_in_seconds():
+    """A follower waits for a request with no deadline, so keepalive is
+    what ends a session whose coordinator lost power or its cable; the
+    system default probes first after two hours."""
+    server = TcpTransport().listen("127.0.0.1", 0)
+    got: list = []
+    t = threading.Thread(target=lambda: got.append(server.accept(threading.Event())),
+                         daemon=True)
+    t.start()
+    dialed = TcpTransport().connect(*server.address)
+    t.join(30)
+    accepted = got[0]
+    try:
+        names = {"TCP_KEEPINTVL": transport.KEEP_INTERVAL_S,
+                 "TCP_KEEPCNT": transport.KEEP_COUNT,
+                 ("TCP_KEEPALIVE" if sys.platform == "darwin" else "TCP_KEEPIDLE"):
+                     transport.KEEP_IDLE_S}
+        for conn in (dialed, accepted):
+            sock = conn._sock
+            assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+            for name, want in names.items():
+                if hasattr(socket, name):
+                    assert sock.getsockopt(socket.IPPROTO_TCP, getattr(socket, name)) == want
+        assert len(transport._KEEP_OPTS) == 3 or sys.platform not in ("darwin", "linux")
+        detect = transport.KEEP_IDLE_S + transport.KEEP_COUNT * transport.KEEP_INTERVAL_S
+        assert detect <= 45
+    finally:
+        dialed.close()
+        accepted.close()
+        server.close()
+
+
+def test_a_wait_settimeout_refuses_closes_the_connection():
+    conn, other = _socket_pair()
+    try:
+        with pytest.raises(ClusterLinkError, match="cannot send"):
+            conn.send(P.Frame(op=Op.PING, seq=1), deadline=None, stall_s=float("inf"))
+        assert conn.closed
+    finally:
+        other.close()
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), 0.0, -1.0])
+def test_timeouts_take_only_finite_waits_above_zero(bad):
+    for key in ("timeout_s", "forward_timeout_s", "load_queue_timeout_s", "load_timeout_s"):
+        with pytest.raises(ValueError, match=key):
+            Timeouts(**{key: bad})
 
 
 def test_a_frame_that_stops_midway_fails_at_the_stall_limit():
@@ -573,7 +635,10 @@ def test_a_claimed_payload_costs_only_the_bytes_that_arrive():
     and hangs up costs no more."""
     conn, other = _socket_pair()
     conn.payload_room = lambda: 1 << 40
-    other.sendall(_forward_head(0xFFFFFFFF) + b"x" * 100)
+    nbytes = 2 * P.DIM_MAX
+    head = P.HEADER.pack(P.MAGIC, P.PROTO, int(Op.FORWARD), 0, 1, 1, 0, 0, 0, 0, 0, nbytes)
+    other.sendall(head + P.DESC.pack(int(P.Dtype.UINT8), 2, 0, 2, P.DIM_MAX, 0, 0, 0, 0, 0)
+                  + b"x" * 100)
     other.close()
     tracemalloc.start()
     try:
@@ -840,6 +905,51 @@ def test_a_slow_peer_holds_up_only_its_own_links_frees():
     finally:
         release.set()
     assert slow_conn.sent.wait(30) and slow_conn.frees == [P.make_handle(1, 5)]
+
+
+class _DeadlineConn(_FreeConn):
+    def __init__(self):
+        super().__init__()
+        self.deadlines: list = []
+
+    def send(self, frame, *, deadline):
+        self.deadlines.append((frame.op, deadline))
+        super().send(frame, deadline=deadline)
+
+
+def test_bye_and_the_frees_ahead_of_it_go_out_under_the_control_deadline(monkeypatch):
+    from gmlx.cluster import link as link_mod
+
+    monkeypatch.setattr(link_mod, "_FLUSHER", link_mod._FreeFlusher())
+    conn = _DeadlineConn()
+    link = Link(conn, peer="beta")              # timeout_s is 60 s
+    link._frees.append(P.make_handle(1, 5))     # queued, no flusher woken
+    before = time.monotonic()
+    link.bye()
+    assert [op for op, _ in conn.deadlines] == [Op.CACHE_FREE, Op.BYE]
+    for _, deadline in conn.deadlines:
+        assert deadline - before <= link_mod.CONTROL_TIMEOUT_S + 1
+
+
+def test_frees_on_a_link_a_request_holds_start_no_thread(monkeypatch):
+    """A request may hold a link for minutes; the flusher looks again each
+    window without starting a thread that would find the link held."""
+    from gmlx.cluster import link as link_mod
+
+    flusher = link_mod._FreeFlusher()
+    monkeypatch.setattr(link_mod, "_FLUSHER", flusher)
+    monkeypatch.setattr(link_mod, "FREE_FLUSH_S", 0.01)
+    started = []
+    real = flusher._flush
+    flusher._flush = lambda link: (started.append(link), real(link))
+    conn = _FreeConn()
+    link = Link(conn, peer="beta")
+    with link._held():
+        link.queue_free(P.make_handle(1, 5))
+        time.sleep(0.5)                         # dozens of windows
+        assert started == [] and conn.frees == []
+    assert conn.sent.wait(30) and conn.frees == [P.make_handle(1, 5)]
+    assert len(started) == 1
 
 
 class _WatchedQueue:

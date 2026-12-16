@@ -1091,7 +1091,7 @@ models:
 | <a id="clusterprefill_weight"></a>`prefill_weight` | `0.5` | The share of prompt time in `balanced`, from `0`, as `decode`, to `1`, as `prefill` |
 | <a id="clusterlearn"></a>`learn` | `true` | Save a split's measured times to its profile when the split closes. `false` keeps each profile as it is ([Tune a split](cluster.md#tune-a-split)). |
 | <a id="clusterreserve_gb"></a>`reserve_gb` | `0` | Memory this Mac keeps back from what it offers to the other Macs |
-| <a id="clustertimeout_s"></a>`timeout_s` | `60` | Seconds a cache request may take, and seconds without progress before a model load or file transfer fails |
+| <a id="clustertimeout_s"></a>`timeout_s` | `60` | Seconds a cache request may take, and seconds without progress before a model load or file transfer fails. More than `2`, the seconds between another Mac's progress reports. |
 | <a id="clusterforward_timeout_s"></a>`forward_timeout_s` | `300` | Most seconds one forward pass on another Mac may take |
 | <a id="clusterload_queue_timeout_s"></a>`load_queue_timeout_s` | `600` | Most seconds a model load waits in another Mac's queue before it starts, summed over each time it waits |
 | <a id="clusterload_timeout_s"></a>`load_timeout_s` | `3600` | Most seconds one model load or file transfer to another Mac may take, however it progresses |
