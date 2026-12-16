@@ -294,6 +294,61 @@ def test_a_rehome_drops_no_table_another_model_holds(make_node, gguf, monkeypatc
         m.beta.close()
 
 
+def test_a_table_the_split_holds_leaves_with_it_at_the_question(make_node, gguf,
+                                                                 monkeypatch, gate):
+    """The split's own share holds a lookup table in memory, a weight of
+    the share: the question reads it as freed with the split, not as a
+    table another model holds, and the whole model re-homes."""
+    from gmlx.serve.residency_pool import _table_models
+    from gmlx.stream import table_hold as th
+    from test_residency import GB
+
+    m = _macs(make_node, gguf, monkeypatch, budget_gb=1.6, footprints={gguf[0]: 1.0})
+    tables = contextlib.ExitStack()
+    try:
+        entry, _seg = _split(m)
+        # The test's generator stands in for the split's loaded share.
+        model = type("Model", (), {})()
+        entry.response_generator = SimpleNamespace(model=model)
+        assert _table_models(entry)[0] is model
+        tables.enter_context(_held_by(model, int(0.8 * GB)))
+        assert th.reclaimable_bytes() == int(0.8 * GB)
+        m.short["now"] = False
+        m.clock[0] += IDLE
+        assert m.alpha.pool.rehome_idle() == [m.path]
+        assert not any(h.asked for h in th._HOLDERS.values())
+    finally:
+        tables.close()
+        m.alpha.close()
+        m.beta.close()
+
+
+@contextlib.contextmanager
+def _held_by(model, nbytes):
+    """A worker that holds ``model``'s ``nbytes`` table in memory and has
+    stepped once."""
+    from gmlx.stream import table_hold as th
+
+    ready, stop = threading.Event(), threading.Event()
+
+    def run():
+        th.hold(model, nbytes)
+        th.at_step_boundary()
+        ready.set()
+        stop.wait(30)
+        th.worker_exited()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    assert ready.wait(10)
+    try:
+        yield
+    finally:
+        stop.set()
+        t.join(10)
+        th.released(model)
+
+
 def test_a_rehome_s_whole_load_and_its_question_may_drop_no_table(macs, gate, monkeypatch):
     """The re-home's question and its whole load reach the measured gate
     with no leave to drop a table another model holds in memory."""

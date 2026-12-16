@@ -1299,14 +1299,20 @@ class _PoolCore:
                       last_access=self._time_fn(), **fields)
 
 
-def _failed_table_bytes(entry) -> int:
-    """Bytes of the held tables of ``entry``'s model whose drop failed
-    (``table_hold.failed_bytes``): in memory, a weight. The hold names the
-    text tower, which is the model or its ``language_model``."""
+def _table_models(entry) -> tuple:
+    """The models a table hold of ``entry`` names: the text tower, which
+    is the model or its ``language_model``. Empty when it has none."""
     top = getattr(entry.response_generator, "model", None)
     if top is None:
-        return 0
-    return _table_hold.failed_bytes(top, getattr(top, "language_model", None))
+        return ()
+    return (top, getattr(top, "language_model", None))
+
+
+def _failed_table_bytes(entry) -> int:
+    """Bytes of the held tables of ``entry``'s model whose drop failed
+    (``table_hold.failed_bytes``): in memory, a weight."""
+    models = _table_models(entry)
+    return _table_hold.failed_bytes(*models) if models else 0
 
 
 def _default_lora_figures(entry):

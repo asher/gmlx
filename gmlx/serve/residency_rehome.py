@@ -177,8 +177,12 @@ class _Rehome:
             return False
         from gmlx.stream.table_hold import reclaimable_bytes
 
-        # Its load drops no table another model holds in memory.
-        tables = reclaimable_bytes()
+        from .residency_pool import _table_models
+
+        # Its load drops no table another model holds in memory. A table
+        # the split's own share holds is a weight of its share, inside the
+        # split's bytes read as freed.
+        tables = reclaimable_bytes(but=_table_models(entry))
         with self._lock:
             if self._entries.get(entry.cache_key) is not entry:
                 return False
