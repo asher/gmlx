@@ -435,12 +435,15 @@ listener on the bridge. As the cluster starts, the server raises the
 Local Network prompt for the app it runs under (`localnet.raise_prompt`),
 unless it binds loopback or needs no permission, and its line about a
 paired Mac at a link-local address that never answered names that
-permission. A server whose cluster is off for want of a paired peer, or
-for a pairing store it cannot read, starts no thread and watches
-nothing: at each reload (`POST /v1/reload` or SIGHUP), once the changed
-config is read and registered, it reads the store again
-(`patches.cluster.recheck`) and starts its cluster once a peer is
-paired, from that config, as a restart would. The first pairing on a Mac signals no server: it builds the menu
+permission. A server whose cluster is off by its config
+(`cluster.enabled: false`), for want of a paired peer, or for a pairing
+store it cannot read, starts no thread and watches nothing: at each
+reload (`POST /v1/reload` or SIGHUP), once the changed config is read
+and registered, it reads that config and the store again
+(`patches.cluster.recheck`). It starts its cluster once they turn it
+on, from that config, as a restart would; while it stays off,
+`GET /v1/cluster` gives the reason that config and store give now.
+Off by `GMLX_CLUSTER=0` or `--no-cluster`, it never rereads. The first pairing on a Mac signals no server: it builds the menu
 bar app again (`lifecycle.refresh_menubar_bundle`) and names each live
 runfile's server whose `GET /v1/cluster` does not answer, says "no
 peer is paired" or names an unreadable pairing store with `gmlx restart --port N` (`--host H` when it is

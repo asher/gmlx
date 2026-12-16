@@ -381,8 +381,9 @@ the tensor table, so a copy whose metadata was edited is another file.
 Some settings keep a model on one Mac: `stream:`, `speculative: true`,
 adapters, `kv_bits` or `kv_quant_scheme`, `asr`, and an `mmproj` of a
 family that does not split with its vision. `KV_BITS` or
-`KV_QUANT_SCHEME` exported in the server's environment keeps every model
-on one Mac the same way, and the line names the variable. Under `auto`
+`KV_QUANT_SCHEME` exported in the server's environment keeps a model on
+one Mac the same way, unless the model's own `env` sets that variable
+empty, and the line names the variable. Under `auto`
 such a model loads here as today, and one line names the setting. Under `always` the
 load is refused, with the setting to remove. An mmproj of such a family
 that gmlx paired from the model's folder, or that a pull named, keeps the

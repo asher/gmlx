@@ -259,7 +259,9 @@ class Prepared:
             self.building = False
             self.fell_back = True
             if self.identity:
-                self.splits._held[self.identity] = self.splits._clock() + FALL_BACK_HOLD_S
+                now = self.splits._clock()
+                self.splits._drop_lapsed(now)
+                self.splits._held[self.identity] = now + FALL_BACK_HOLD_S
         self.declined = f"this Mac's share of the split is short of the memory free now ({why})"
         for hop in hops:
             hop.unload()
@@ -339,7 +341,8 @@ class Splits:
         # The makes that claim a file, by its identity.
         self._claims: dict[str, list] = {}
         # Until when the makes of a file whose split fell back skip it, by
-        # its identity.
+        # its identity. A lapsed entry goes at the next write or look, so
+        # it holds only the files that fell back within the hold.
         self._held: dict[str, float] = {}
         self._said: set = set()
         # Pins set at run time, by the file's real path, the files whose
@@ -602,6 +605,37 @@ class Splits:
         prep.declined = "; ".join([*skipped, prep.declined or "no split fits"])
         self._not_split(prep)
 
+    def held_back(self, prep: Prepared) -> bool:
+        """Whether the make of ``prep`` is held after a fall back
+        (:meth:`_still_held`), asked where its build finds the resident
+        set short, so the load streams its experts at once and never takes
+        the split route first. Then the make is tried and claims the file
+        as fallen back until the acquire ends, with its line. Reads the
+        file's identity only while some file is held."""
+        if prep.tried or prep.policy == "always" or self.ccfg.coordinate == "never":
+            return False
+        with self._lock:
+            self._drop_lapsed(self._clock())
+            if not self._held:
+                return False
+        from .identity import file_identity
+
+        ident = file_identity(prep.model_path)
+        if ident is None:
+            return False
+        prep.identity = ident
+        if not self._still_held(prep):
+            return False
+        prep.tried = True
+        prep.fell_back = True
+        self._begin(prep)
+        return True
+
+    def _drop_lapsed(self, now: float) -> None:
+        """Drop the hold entries that lapsed by ``now``; the lock held."""
+        for key in [k for k, until in self._held.items() if until <= now]:
+            del self._held[key]
+
     def _still_held(self, prep: Prepared) -> bool:
         """Whether the split of ``prep`` fell back to a whole load less
         than FALL_BACK_HOLD_S ago (never under ``always``, which no fall
@@ -611,10 +645,8 @@ class Splits:
             return False
         now = self._clock()
         with self._lock:
+            self._drop_lapsed(now)
             until = self._held.get(prep.identity)
-            if until is not None and until <= now:
-                self._held.pop(prep.identity, None)
-                until = None
         if until is None:
             return False
         prep.declined = ("its last split fell back to a whole load, short of the memory "

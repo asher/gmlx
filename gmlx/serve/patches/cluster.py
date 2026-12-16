@@ -15,10 +15,10 @@ long as the pairing holds it; once the pairing ends with the port still
 taken, or when another server holds it, the cluster stays off until this
 server restarts, so a server that waits never takes the port of one that
 restarts. ``gmlx serve --no-cluster`` keeps the cluster
-off. A server whose cluster is off for want of a paired peer looks at
-the pairing store again at each reload (SIGHUP or ``POST /v1/reload``)
-and starts its cluster once a peer is paired, as the pair commands ask
-it to; it watches nothing in between. The server's shutdown takes the
+off. A server whose cluster is off by its config or for want of a
+paired peer reads the config and the pairing store again at each reload
+(SIGHUP or ``POST /v1/reload``) and starts its cluster once they turn it
+on, as the pair commands ask it to; it watches nothing in between. The server's shutdown takes the
 splits back from the pool, so no
 new split is made, and closes each split the pool holds, so its followers
 free their layers at once; then it stops the advert, then the listener,
@@ -46,6 +46,7 @@ import importlib
 import logging
 import math
 import os
+import sys
 import threading
 import time
 
@@ -69,8 +70,8 @@ _OFF: str | None = None
 _CFG = None
 # Set while the server runs, between its lifespan's start and stop.
 _LIVE = False
-# Set while the cluster is off for want of a paired peer, so a reload
-# looks at the pairing store again.
+# Set while the cluster is off by the config or for want of a paired
+# peer, so a reload reads both again.
 _RECHECK = False
 # Why the pairing store could not be read at the last look, or None.
 _STORE_ERROR: str | None = None
@@ -262,15 +263,16 @@ def segment_dirs(cfg, model_paths=()) -> list[str]:
     return out
 
 
-def _live_dirs(cfg, model_paths=()):
+def _live_dirs(cfg, model_paths=(), live=None):
     """Where a LOAD's file is looked for: :func:`segment_dirs` of the
     config and models the server runs as its last reload left them, then
-    those of its start, when ``cfg`` is the config the server registered;
-    else the folders of ``cfg`` and ``model_paths``."""
+    those of its start, when ``cfg`` is the config the server registered
+    (``live``, see :func:`_live_config`); else the folders of ``cfg`` and
+    ``model_paths``."""
     from gmlx.serve import bridge_vlm as serving
 
     first = segment_dirs(cfg, model_paths)
-    live = _live_config(cfg)
+    live = _live_config(cfg, live)
     if not callable(live):
         return first
 
@@ -281,25 +283,29 @@ def _live_dirs(cfg, model_paths=()):
     return dirs
 
 
-def _live_config(cfg):
+def _live_config(cfg, live=None):
     """A call that gives the server's config as its last reload left it,
-    when ``cfg`` is the config the server registered; else ``cfg``."""
+    when ``cfg`` is the config the server registered; else ``cfg``.
+    ``live`` says which it is; None looks, which a reload that registers
+    another config at the same moment can mislead."""
     from gmlx.serve import bridge_vlm as serving
 
-    if serving.server_config() is not cfg:
+    if not (serving.server_config() is cfg if live is None else live):
         return cfg
     return lambda: serving.server_config() or cfg
 
 
 def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
-                  retry_s: float = RETRY_S) -> ServeNode | None:
+                  retry_s: float = RETRY_S, live: bool | None = None) -> ServeNode | None:
     """Start the listener of ``cfg.cluster`` and host segments on it in
     ``pool``. None, with the cluster off in this process, when the cluster
     is off or the listener cannot bind (its line logged). A port another
     process holds gives a node with the cluster off (``ServeNode.reason``):
     one that tries the port again every ``retry_s`` while a waiting
-    pairing holds it, else one that stays off. ``addresses`` binds exactly
-    those, and ``home`` is the pairing store, for tests."""
+    pairing holds it, else one that stays off. ``live`` says whether
+    ``cfg`` is the config the server registered (:func:`_live_config`).
+    ``addresses`` binds exactly those, and ``home`` is the pairing store,
+    for tests."""
     from gmlx import cluster
     from gmlx.cluster.host import Hosting, resolve_in
     from gmlx.cluster.identity import default_name
@@ -317,10 +323,11 @@ def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
                    timeouts=Timeouts.from_cfg(ccfg))
     # Its handlers are in place before the port opens, so no peer meets a
     # listener that serves no segment.
-    hosting = Hosting(lst, pool, resolve_in(_live_dirs(cfg, model_paths)),
+    hosting = Hosting(lst, pool, resolve_in(_live_dirs(cfg, model_paths, live)),
                       coordinate=ccfg.coordinate)
     Receiver(lst, push_folder(cfg), int(ccfg.push_reserve_gb * GB),
-             model_dirs=getattr(cfg, "model_dirs", None) or (), config=_live_config(cfg))
+             model_dirs=getattr(cfg, "model_dirs", None) or (),
+             config=_live_config(cfg, live))
     node = ServeNode(lst, hosting, pool=pool, home=home, ccfg=ccfg, name=name)
     # Quiet on a taken port, which this function says itself.
     if lst.start(retry=True):
@@ -357,7 +364,7 @@ def stop_cluster() -> None:
         node.stop()
 
 
-def _start(cfg) -> None:
+def _start(cfg, *, live: bool | None = None) -> None:
     global _NODE, _OFF
     from gmlx.serve import bridge_vlm as serving
 
@@ -366,7 +373,7 @@ def _start(cfg) -> None:
         return
     paths = [rm.path for rm in serving.resolved_models().values()]
     try:
-        _NODE = start_cluster(cfg, pool, model_paths=paths)
+        _NODE = start_cluster(cfg, pool, model_paths=paths, live=live)
     except Exception:  # noqa: BLE001 - the server runs without the cluster
         _log.warning("cluster: the listener did not start; the cluster is off in this "
                      "process", exc_info=True)
@@ -438,30 +445,66 @@ def _enabled(cfg) -> bool:
     return False
 
 
+def _note_app_keys(start_cfg) -> None:
+    """For a cluster a reload starts by ``cluster.enabled``: the gmlx app
+    takes the Local Network keys only from a pairing or a gmlx restart in
+    a terminal (lifecycle.refresh_menubar_bundle), never from a reload, so
+    say how where the app is on disk without them. A pairing writes the
+    keys, so a cluster a new peer starts needs no line. ``start_cfg`` is
+    the config the server started with, its host and port the ones it
+    bound, so the line names the restart that finds its runfile."""
+    if sys.platform != "darwin":
+        return
+    try:
+        from gmlx.cluster.cli import _restart_command
+        from gmlx.serve import procname
+
+        if not procname.menubar_bundle_exists() or procname.cluster_keys_in_bundle():
+            return
+        command = _restart_command(str(getattr(start_cfg, "host", "127.0.0.1")),
+                                   int(getattr(start_cfg, "port", 8080)))
+    except Exception:  # noqa: BLE001 - this is advice
+        return
+    _log.warning("cluster: the gmlx app has no Local Network keys, so where the menu bar "
+                 "or gmlx service started this server macOS may not name gmlx when it "
+                 "asks to allow the local network. A reload does not add them: run "
+                 "%s in Terminal", command)
+
+
 def recheck() -> bool:
     """At a reload of the server, once it has read the changed file: start
-    the cluster when it is off for want of a paired peer and one is paired
-    now. True when its listener runs; a port another process holds leaves
-    it off as at a start. Off for any other reason, or on, it does
-    nothing. The cluster starts from the config the reload left, as a
-    restart would, so its ``cluster`` block and the folders a LOAD looks
-    in follow later reloads too. A SIGHUP reload runs this on the event
-    loop's thread, so the one start it makes (the listener bind, the
-    bridge lookup, the advert and the Local Network prompt) holds the
-    loop once, as the rest of that reload does."""
+    the cluster when it is off by the config or for want of a paired peer
+    and the config the reload read and the pairing store turn it on now,
+    else keep the reason it is off current. True when its listener runs;
+    a port another process holds leaves it off as at a start. Off for
+    any other reason, or on, it does nothing. The cluster starts from the
+    config the reload left, as a restart would; once it runs, later
+    reloads change only the folders a LOAD looks in and the config the
+    push receiver reads. A SIGHUP reload runs this on the event loop's
+    thread, so the one start it makes (the listener bind, the bridge
+    lookup, the advert and the Local Network prompt) holds the loop
+    once, as the rest of that reload does."""
     global _OFF, _RECHECK
     from gmlx.serve import bridge_vlm as serving
 
     with _RECHECK_LOCK:
         if not (_LIVE and _RECHECK) or _NODE is not None or _CFG is None:
             return False
-        cfg = serving.server_config() or _CFG
+        registered = serving.server_config()
+        cfg = registered or _CFG
         if not _enabled(cfg):
             _OFF = off_reason(cfg)
             return False
         _RECHECK = False
-        _log.info("cluster: a peer is paired now; the cluster starts in this process")
-        _start(cfg)
+        if _store_decides(cfg):
+            _log.info("cluster: a peer is paired now; the cluster starts in this process")
+        else:
+            _log.info("cluster: cluster.enabled is true now; the cluster starts in this "
+                      "process")
+            # _CFG holds the host and port this server bound; a reload
+            # does not move the socket.
+            _note_app_keys(_CFG)
+        _start(cfg, live=True if registered is not None else None)
         node = _NODE
         return node is not None and node.reason() is None
 
@@ -473,6 +516,7 @@ def prepare_cluster(cfg, *, off: bool = False) -> None:
     thread first: off, as with no peer paired, the server starts and stops
     as it does without a cluster, with no thread made and no line logged."""
     global _CFG, _OFF
+    from gmlx import cluster
     from gmlx.upstream.patching import link
 
     app = importlib.import_module(f"{_SERVER}.app").app
@@ -490,7 +534,9 @@ def prepare_cluster(cfg, *, off: bool = False) -> None:
             await asyncio.to_thread(_start, cfg)
         else:
             _OFF = off_reason(cfg)
-            _RECHECK = _store_decides(cfg)
+            # The environment is read once per process; the config and the
+            # store are read again at each reload.
+            _RECHECK = not cluster.off_by_env()
         _LIVE = True
         try:
             async with original(app_) as state:
