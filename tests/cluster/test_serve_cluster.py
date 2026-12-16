@@ -35,10 +35,13 @@ gguf = _entry_tests.gguf
 
 @pytest.fixture(autouse=True)
 def _module_state(monkeypatch):
-    """The node, the reason the cluster is off and the config, as they
-    were before the test."""
+    """The node, the reason the cluster is off, the config and the server
+    env noted, as they were before the test."""
+    import gmlx.cluster
+
     for name in ("_NODE", "_OFF", "_CFG", "_LIVE", "_RECHECK", "_STORE_ERROR"):
         monkeypatch.setattr(sc, name, getattr(sc, name))
+    monkeypatch.setattr(gmlx.cluster, "_server_env", gmlx.cluster._server_env)
 
 
 def _cfg(tmp_path, **kw):
@@ -346,6 +349,39 @@ def test_serve_no_cluster_keeps_the_cluster_off(monkeypatch):
     finally:
         app.router.lifespan_context = original
     assert started == [] and sc.state() == (None, "serve --no-cluster", "cfg")
+
+
+def test_the_server_notes_its_kv_keys_before_any_model_loads():
+    """The preload warm thread and the service loads open build windows
+    that set a model's KV keys in os.environ, so the serve path notes the
+    keys the server inherited before it starts either."""
+    import ast
+    import inspect
+
+    from gmlx.serve import server
+    src = inspect.getsource(server._serve)
+    tree = ast.parse(src.lstrip() if src.startswith(" ") else src)
+    lines: dict = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call):
+            name = ast.unparse(n.func).rsplit(".", 1)[-1]
+            lines[name] = min(lines.get(name, n.lineno), n.lineno)
+    assert lines["note_server_env"] < lines["install_server_patches"]
+    assert lines["note_server_env"] < lines["spawn_preload_warm"]
+    assert lines["note_server_env"] < lines["_serve_uvicorn"]
+
+
+def test_noted_kv_keys_are_the_ones_set_when_noted(monkeypatch):
+    """A window opened after the note changes nothing the split reads."""
+    import gmlx.cluster
+
+    monkeypatch.setenv("KV_BITS", "8")
+    monkeypatch.delenv("KV_QUANT_SCHEME", raising=False)
+    gmlx.cluster.note_server_env()
+    monkeypatch.setenv("KV_BITS", "4")
+    monkeypatch.setenv("KV_QUANT_SCHEME", "kvarn")
+    assert gmlx.cluster.server_env("KV_BITS") == "8"
+    assert gmlx.cluster.server_env("KV_QUANT_SCHEME") is None
 
 
 def test_a_segments_file_is_looked_for_where_this_mac_keeps_models(tmp_path):

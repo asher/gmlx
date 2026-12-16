@@ -1735,8 +1735,10 @@ def test_scan_embedding_with_stray_mmproj_no_pairing(tmp_path, fake_classify):
 
 
 # scaffold_yaml - parses back through the loader
-def test_scaffold_round_trips_through_build_config():
+@pytest.mark.parametrize("peer", [True, False], ids=["peer", "no-peer"])
+def test_scaffold_round_trips_through_build_config(monkeypatch, peer):
     import yaml
+    monkeypatch.setattr(disc, "paired_mark_matters", lambda: peer)
     models = [
         ModelCfg(id="qwen3.6-27b", path="/models/qwen3.6-27b/m-Q4_K_S.gguf",
                  speculative=True),
@@ -1748,8 +1750,10 @@ def test_scaffold_round_trips_through_build_config():
     assert set(cfg.models) == {"qwen3.6-27b", "gemma-e4b-vlm"}
     assert cfg.models["qwen3.6-27b"].speculative is True
     assert cfg.models["gemma-e4b-vlm"].mmproj.endswith("mmproj-bf16.gguf")
-    # The scan paired it, and the config written says so.
-    assert cfg.models["gemma-e4b-vlm"].mmproj_paired
+    # The scan paired it, and a config written beside a peer says so;
+    # with no peer, which no split reads, the key is left out.
+    assert cfg.models["gemma-e4b-vlm"].mmproj_paired is peer
+    assert ("mmproj_paired" in text) is peer
     assert not cfg.models["qwen3.6-27b"].mmproj_paired
     # Paths rendered relative to the model_dirs root.
     assert cfg.models["qwen3.6-27b"].path == "qwen3.6-27b/m-Q4_K_S.gguf"
@@ -1914,10 +1918,15 @@ def test_model_to_entry_includes_mmproj_and_speculative():
     }
 
 
-def test_model_to_entry_marks_an_mmproj_the_scan_paired(tmp_path):
-    """The mark a split under cluster: always reads outlives the write,
-    and the config written loads with it."""
+@pytest.mark.parametrize("peer", [True, False], ids=["peer", "no-peer"])
+def test_model_to_entry_marks_an_mmproj_the_scan_paired(tmp_path, monkeypatch, peer):
+    """The mark a split under cluster: always reads outlives the write on
+    a Mac with a peer paired, and the config written loads with it. With
+    no peer the entry leaves it out, so a release that does not know the
+    key loads the config."""
     from gmlx.config import build_config, resolve_model
+
+    monkeypatch.setattr(disc, "paired_mark_matters", lambda: peer)
 
     for name in ("llm-Q6_K.gguf", "mmproj-bf16.gguf"):
         (tmp_path / name).write_bytes(b"")
@@ -1925,10 +1934,21 @@ def test_model_to_entry_marks_an_mmproj_the_scan_paired(tmp_path):
     mc = ModelCfg(id="g", path=f"{d}/llm-Q6_K.gguf",
                   mmproj=f"{d}/mmproj-bf16.gguf", mmproj_paired=True)
     entry = disc.model_to_entry(mc, [d])
-    assert entry == {"path": "llm-Q6_K.gguf", "mmproj": "mmproj-bf16.gguf",
-                     "mmproj_paired": True}
+    want = {"path": "llm-Q6_K.gguf", "mmproj": "mmproj-bf16.gguf"}
+    assert entry == ({**want, "mmproj_paired": True} if peer else want)
     cfg = build_config({"server": {"model_dirs": [d]}, "models": {"g": entry}})
-    assert resolve_model("g", cfg).mmproj_paired
+    assert resolve_model("g", cfg).mmproj_paired is peer
+
+
+def test_the_paired_mark_is_written_only_beside_a_paired_peer(tmp_path, monkeypatch):
+    """paired_mark_matters reads this Mac's pairing store: none, or a
+    damaged one, writes no mark."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    assert not disc.paired_mark_matters()
+    home = tmp_path / "gmlx" / "cluster"
+    home.mkdir(parents=True)
+    (home / "peers.json").write_text("{not json")
+    assert not disc.paired_mark_matters()
 
 
 def test_model_to_entry_draft_gguf_implies_speculative():

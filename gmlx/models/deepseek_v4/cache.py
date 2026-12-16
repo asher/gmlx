@@ -957,6 +957,8 @@ class DS4BatchPoolingCache(_BaseCache):
             return None
 
         B, P, _ = self.pooled.shape
+        if L == 1 and all(pl == P for pl in self._pool_lengths):
+            return None
         pool_lengths = mx.array(self._pool_lengths)
 
         # Length based mask
@@ -965,8 +967,6 @@ class DS4BatchPoolingCache(_BaseCache):
 
         # Decode so no need for causal masking
         if L == 1:
-            if all(pl == P for pl in self._pool_lengths):
-                return None
             return valid
 
         # Prompt so we need to combine with causal

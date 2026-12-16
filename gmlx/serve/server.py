@@ -1483,7 +1483,8 @@ def _apply_sync(path, removed, discovered, dirs, new_roots=(),
                                           discovery._rel(mpath, dirs),
                                           companion_note)
                 # The scan paired it, as it marks the mmproj of a new entry.
-                _insert_key_keep_trailing(ent, "mmproj", "mmproj_paired", True)
+                if discovery.paired_mark_matters():
+                    _insert_key_keep_trailing(ent, "mmproj", "mmproj_paired", True)
         if not models:
             _empty_models_block(doc, models)
 
@@ -2982,11 +2983,13 @@ def _dump_cfg_yaml(cfg: ServerCfg) -> str:
     profiles = {n: {k: v for k, v in p.items() if k != "name"}
                 for n, p in d.pop("profiles").items()}
     models = {}
+    mark = discovery.paired_mark_matters()
     for mid, m in d.pop("models").items():
         m.pop("id")
         # The folder scan's mark on an mmproj it paired prints with it, as
-        # a write of the entry keeps it.
-        if not (m.get("mmproj_paired") and m.get("mmproj")):
+        # a write of the entry keeps it; a mark the file set always prints.
+        written = m.pop("mmproj_paired_written")
+        if not (m.get("mmproj_paired") and m.get("mmproj") and (mark or written)):
             m.pop("mmproj_paired", None)
         if m.pop("speculative_auto") and m.get("speculative"):
             m["speculative"] = "auto"
@@ -3326,6 +3329,10 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
         register_resolved_models,
     )
 
+    # The KV keys a split reads as the server inherited them, noted before
+    # anything here can open a model's build window in os.environ.
+    from gmlx.cluster import note_server_env
+    note_server_env()
     register_resolved_models(cfg)
     # One decision before any load: the server runs under the wired cap
     # for its life when a configured model is predicted to map its table

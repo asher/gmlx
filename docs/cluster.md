@@ -361,7 +361,9 @@ load is refused, with the setting to remove. An mmproj of such a family
 that gmlx paired from the model's folder, or that a pull named, keeps the
 model on one Mac under `auto`; under `always` the model splits without
 vision, with a line saying so. A config entry that gmlx writes for such a
-model marks the mmproj `mmproj_paired: true`. A split model leaves out
+model on a Mac with a peer paired marks the mmproj `mmproj_paired: true`;
+an entry written before the first pairing needs that line added by hand
+to split this way. A split model leaves out
 the automatic drafter, and its prefix cache keeps no disk tier.
 
 A model splits with its vision when its mmproj is one of these: Qwen3-VL,

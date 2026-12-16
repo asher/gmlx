@@ -558,6 +558,11 @@ def anchor_exact_store(
         with manager.lock:
             idx[key] = (clones, nbytes)
             idx.move_to_end(key)
+        if any(getattr(c, "cluster_remote", False) for c in prompt_cache):
+            # A split model's anchor: dropped as its follower drops it.
+            from gmlx.cluster.cache import watch_prefix_cache
+
+            watch_prefix_cache(manager, prompt_cache)
         _ckpt_bump(manager, "anchor_stores")
         _log.info("APC anchor store: tokens=%d", len(ids))
         return True
@@ -597,15 +602,21 @@ def anchor_exact_lookup(
                     best_key = key
             if best_key is None:
                 return None, 0
-            clones = idx[best_key][0]
-            idx.move_to_end(best_key)
+            entry = idx[best_key]
         from gmlx._vendor.mlx_vlm import apc as _apc
         warm = _apc._clone_prompt_cache_for_apc(
-            clones, min_capacity_tokens=n + 1)
+            entry[0], min_capacity_tokens=n + 1)
         if warm is None:
+            # An entry that cannot be copied (a follower dropped its half)
+            # is no anchor: it goes, rather than outliving live ones.
+            with manager.lock:
+                if idx.get(best_key) is entry:
+                    del idx[best_key]
             return None, 0
         p = len(best_key[0])
         with manager.lock:
+            if best_key in idx:
+                idx.move_to_end(best_key)
             # Anchor hits are cache-served tokens the upstream ledger never
             # sees; bumping both keeps token_hit_rate honest.
             manager.stats.hits += 1
@@ -3365,6 +3376,13 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
     """
     from gmlx._vendor.mlx_vlm import apc as _apc
 
+    capped = max_len is not None and max_len < len(ids)
+    if capped and any(getattr(c, "cluster_remote", False) for c in prompt_cache):
+        # Decided before the snapshot: a remote segment's copy would be
+        # made on its follower only to be dropped here.
+        _log.info("APC retirement skipped: a remote segment's snapshot is not "
+                  "truncatable to the replayable prefix %d", max_len)
+        return 0
     snap = _row_snapshot(prompt_cache, row, lazy=True)
     if snap is None:
         return 0

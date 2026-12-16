@@ -65,6 +65,44 @@ def test_a_one_row_batch_takes_the_window_attention_of_the_request_alone(
                                       np.array(alone.astype(mx.float32)))
 
 
+@pytest.mark.parametrize("lengths", [(30, 17), (520, 140)],
+                         ids=["ratio4-dense", "ratio128"])
+def test_rows_of_different_pooled_lengths_decode_in_a_batch_as_alone(lengths):
+    # Two prompts prefilled alone and merged, each longer than the window,
+    # so the batch's window mask is None at decode. The shorter row holds
+    # fewer pooled entries; its zero-filled pooled columns must stay masked.
+    cfg = _tiny_config()
+    mx.random.seed(0)
+    model = v4m.Model(v4m.ModelArgs.from_dict(cfg))
+    mx.eval(model.parameters())
+    _randomize_zero_params(model)
+    model.eval()
+    rng = np.random.default_rng(2)
+    prompts = [rng.integers(1, cfg["vocab_size"], n).tolist() for n in lengths]
+    toks = rng.integers(1, cfg["vocab_size"], len(prompts)).tolist()
+    caches, alone = [], []
+    for p, t in zip(prompts, toks):
+        c = model.make_cache()
+        model(mx.array([p]), cache=c)
+        caches.append(c)
+        solo = model.make_cache()
+        model(mx.array([p]), cache=solo)
+        alone.append(_logits(model(mx.array([[t]]), cache=solo)))
+    import importlib
+
+    from gmlx.cache.kv_cache import CacheList
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    batch = ar._extend_cache(caches[0], caches[1])
+    assert any(isinstance(c, CacheList) and c[1].make_mask(1) is not None
+               for c in batch)
+    got = _logits(model(mx.array([[t] for t in toks]), cache=batch))
+    for i, want in enumerate(alone):
+        np.testing.assert_allclose(np.array(got[i].astype(mx.float32)),
+                                   np.array(want[0].astype(mx.float32)),
+                                   atol=2e-2, rtol=0)
+
+
 @pytest.mark.parametrize("shape, skinny", [
     ((1, 1, 64), 0), ((1, 64), 0), ((2, 1, 64), 1), ((1, 4, 64), 1),
     ((20, 1, 64), 1)])

@@ -78,7 +78,9 @@ def _attention_types(c, layers):
     ``sliding_attention``), or one flag per layer, set where the layer
     slides (hy_v4_flash). None when the config gives neither. The layer
     windows and the layer sizes both read it, so a config of any form
-    prices alike."""
+    prices alike. A GGUF's synthesized Gemma config carries layer_types,
+    so the int pattern sizes only a hand-written config's layers, at the
+    cache its model builds."""
     types = _get(c, "layer_types")
     if isinstance(types, (list, tuple)) and len(types) == layers:
         return [str(t) for t in types]

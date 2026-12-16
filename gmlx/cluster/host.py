@@ -729,6 +729,12 @@ class SegmentHost:
             return self._made(new, _Held(caches))
         elif op == Op.CACHE_CLONE:
             reserve = _int(meta, "reserve") if "reserve" in meta else None
+            if "row" in meta:
+                # A snapshot of one row, cloned from views of it: one copy.
+                if meta.get("snapshot") is not True or reserve is not None:
+                    raise SegmentOpError(Status.E_PROTO, "a row is cloned only as a snapshot")
+                row = _row(meta.get("row"), "row", target)
+                target = _Held([_extract(c, row, lazy=True) for c in target.caches])
             return self._made(new, self._clone(target, bool(meta.get("snapshot")), new,
                                                handles[0], reserve))
         elif op == Op.CACHE_MERGE:
@@ -937,16 +943,18 @@ def _check_hidden(h, spec, dims) -> None:
                                              f"this segment takes {want}")
 
 
-def _extract(cache, row: int):
+def _extract(cache, row: int, *, lazy: bool = False):
     """Row ``row`` of one layer, as a prefix snapshot takes it: a single-row
-    layer with no extract of its own gives a copy of itself."""
-    from gmlx.cache.snapshot import _clone_row_faithful, extracts_rows
+    layer with no extract of its own gives a copy of itself. With ``lazy``
+    nothing is copied: a view of the row, or the layer itself, for a clone
+    to copy once."""
+    from gmlx.cache.snapshot import _clone_row_faithful, _row_view, extracts_rows
 
     if extracts_rows(cache):
-        return cache.extract(row)
+        return ((lazy and _row_view(cache)) or cache.extract)(row)
     if row != 0:
         raise SegmentOpError(Status.E_PROTO, f"row {row} of a layer that holds one row")
-    return _clone_row_faithful(cache)
+    return cache if lazy else _clone_row_faithful(cache)
 
 
 def _eval(caches) -> None:

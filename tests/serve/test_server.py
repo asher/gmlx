@@ -1669,11 +1669,14 @@ def _vlm_entries(qwen_extra="", bonsai_extra=""):
         f"Ternary-Bonsai-2-27B-PQ2_0.gguf\n{bonsai_extra}")
 
 
+@pytest.mark.parametrize("peer", [True, False], ids=["peer", "no-peer"])
 def test_sync_add_companions_adds_an_mmproj_to_an_entry(monkeypatch,
-                                                        tmp_path):
+                                                        tmp_path, peer):
     """An mmproj that arrived after its model's entry joins it, from the
-    repository root over the quant folders and from beside the model."""
+    repository root over the quant folders and from beside the model. The
+    scan's mark is written beside a paired peer only."""
     from gmlx.config import load_config
+    monkeypatch.setattr(srv.discovery, "paired_mark_matters", lambda: peer)
     cfg_path, lib = _sync_config(tmp_path, _vlm_entries())
     _vlm_library(monkeypatch, lib)
     assert srv._cmd_sync(["--config", str(cfg_path), "--add-companions",
@@ -1687,10 +1690,10 @@ def test_sync_add_companions_adds_an_mmproj_to_an_entry(monkeypatch,
     note = srv.discovery.COMPANION_MARK_NOTE
     # The scan paired it: a split under cluster: always drops it.
     assert (f"    mmproj: unsloth__Qwen3.8-27B-GGUF/mmproj-BF16.gguf  # {note}\n"
-            "    mmproj_paired: true\n"
-            "  # sampling: t=1 top_p=0.95\n  ternary-bonsai-2-27b-pq2:"
+            + ("    mmproj_paired: true\n" if peer else "")
+            + "  # sampling: t=1 top_p=0.95\n  ternary-bonsai-2-27b-pq2:"
             ) in cfg_path.read_text()
-    assert cfg.models["qwen3.8-27b-ud-q8"].mmproj_paired
+    assert cfg.models["qwen3.8-27b-ud-q8"].mmproj_paired is peer
 
 
 def test_sync_without_add_companions_leaves_entries_alone(monkeypatch,
@@ -1829,9 +1832,9 @@ def test_sync_add_companions_writes_into_a_flow_style_entry(monkeypatch,
     _mmproj_beside(monkeypatch, lib, ["muse"])
     assert srv._cmd_sync(["--config", str(cfg_path), "--add-companions",
                           "--no-reload"]) == 0
+    # No peer is paired: the scan's mark is left out.
     assert cfg_path.read_text().endswith(
-        "  muse: {path: muse.gguf, mmproj: mmproj-muse.gguf, mmproj_paired: true, "
-        "pin: true}\n")
+        "  muse: {path: muse.gguf, mmproj: mmproj-muse.gguf, pin: true}\n")
     assert load_config(cfg_path).models["muse"].mmproj == "mmproj-muse.gguf"
 
 
@@ -3655,6 +3658,7 @@ def test_register_downloads_writes_the_pairs_onto_a_new_entry(
     folder, which no scan rule pairs, lands on the new entry with the
     tower, and the catalog name becomes a marked alias in a new block
     after `models:`. Every line says faster replies and image input."""
+    monkeypatch.setattr(srv.discovery, "paired_mark_matters", lambda: True)
     from gmlx.config import load_config
     from helpers import banned_words
     cfg_path, lib = _reg_config(tmp_path)
@@ -3719,6 +3723,7 @@ def test_register_downloads_writes_the_pairs_onto_an_open_entry(
     """A re-pull of a configured model adds the companions its entry
     has no key for, leaves the user's other keys alone, and reports the
     configured id with the alias."""
+    monkeypatch.setattr(srv.discovery, "paired_mark_matters", lambda: True)
     from gmlx.config import load_config
     cfg_path, lib = _reg_config(
         tmp_path,

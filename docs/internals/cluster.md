@@ -910,6 +910,7 @@ them. Each engine helper the stand-in meets becomes one cache op:
 | `extract(row)` | `CACHE_EXTRACT`, a new single-row handle |
 | `merge`, the prefix cache's warm merge | `CACHE_MERGE`, a new batch handle |
 | a prefix-cache store | `CACHE_CLONE` with `snapshot`, a new stand-in |
+| a finished row's store | `CACHE_CLONE` with `snapshot` and `row`, a new stand-in |
 | a prefix-cache lookup | `CACHE_CLONE` with `reserve`, a new stand-in |
 | `copy.deepcopy` | `CACHE_CLONE`, a new handle |
 | a capacity reserve | `CACHE_RESERVE` |
@@ -935,7 +936,12 @@ The prefix cache copies a stand-in through its `prefix_cache_clone`, one
 op each way: a store's copy is a snapshot the follower holds for the
 entry, and a lookup's is a copy of that snapshot reserved for the
 request in the same op, which runs as a request's cache and takes no
-snapshot's room. A copy the follower declines (`E_NO_ROOM`, `E_MEMORY`,
+snapshot's room. A finished row's store reads the row through a view
+(`RemoteSegmentRow`) and copies it in that one snapshot op. The follower
+reads the row as an extract does, left unevaluated (a view of the row for
+a plain KV layer), and the clone copies it once into one booked snapshot.
+A store whose key is capped short of the row sends nothing, as no remote
+copy truncates. A copy the follower declines (`E_NO_ROOM`, `E_MEMORY`,
 or `E_REFUSED` for a cache its clone helper refuses), of a handle it no
 longer holds, or of a stand-in bound to no segment raises
 `ClusterCacheMiss`. The prefix cache's clone helper in `apc.py` returns
@@ -959,9 +965,11 @@ handle before any reply named it is a miss too, as is a reserve on a
 copy the follower no longer holds. A `Hop` sets its link's
 `on_evicted` to its own, which marks the stand-ins and then drops at once,
 from each prefix cache that stored a cache of that segment, the exact
-entries that hold a marked one. The gmlx prefix cache registers with the
-segment of each stand-in in a stack it stores, so the entry leaves
-before any lookup could pick it. No prefix cache sends an op while it
+entries and anchors that hold a marked one. The gmlx prefix cache
+registers with the segment of each stand-in in a stack it stores as an
+exact entry or an anchor, so the entry leaves before any lookup could
+pick it. An anchor whose copy fails at a lookup all the same is dropped
+there. No prefix cache sends an op while it
 holds its lock, so the drop, which takes that lock on the requesting
 thread, waits on no link. The stand-ins key a `SegmentRef` by its
 identity, so a ref of any class, a dataclass among them, is one
@@ -1022,10 +1030,11 @@ the segment's caches there. Two hooks read them, and neither changes a
 number without a split:
 
 - `prefill_decay.split_headroom_bytes` returns `memory.floor` of this
-  Mac's headroom: on the engine thread of a split model (the thread its
-  forward last ran on), the least of it and each follower's last
-  headroom; on any other thread, the local figure. The prefill caps and
-  the admission projection read it. The governor reads
+  Mac's headroom: while a split model's forward or its prefill sizing
+  runs on the thread (`memory.bound`, let go of at the end), the least
+  of it and each follower's last headroom; anywhere else, the local
+  figure. The prefill caps read it. The admission projection reads the
+  local figure, and the followers' through `memory.worst_node`. The governor reads
   `headroom_bytes`, this Mac's alone: it sheds and evicts only here, so
   a short follower never makes it shed this Mac's rows or peer bytes.
 - `project_admission` reads `memory.split_admission`. Each follower
@@ -1838,7 +1847,10 @@ cluster, for a worker kind and for a segment).
 - Before any lock, `Splits.prepare` reads only the model's settings.
   `never`, a path that is not a GGUF, or a setting that keeps the model
   on one Mac (`kept_here`: `stream:`, an explicit drafter, adapters,
-  `KV_BITS` or `KV_QUANT_SCHEME` in the build's env, `asr`, an mmproj
+  `KV_BITS` or `KV_QUANT_SCHEME` in the model's env window or as the
+  server inherited them (noted when the serve path starts, before the
+  preload warm thread or any other load, since another model's window
+  may be open in `os.environ`), `asr`, an mmproj
   set in the config, or under `auto` one the folder scan or a pull
   paired, which a written entry marks `mmproj_paired`) gives
   None. An mmproj whose pair `gmlx.cluster.vision` covers keeps nothing
@@ -1975,8 +1987,9 @@ and the line that leaves it out says when it is tried again, in whole
 seconds. A Mac reached again leaves the back-off.
 
 One coordinator per model. From `make` to the `Prepared`'s close,
-`Splits.building(path)` holds a claim on the file, keyed by its real
-path. The listener answers a LOAD `E_COORDINATOR` when this Mac has a
+`Splits` holds a claim on the file, keyed by its GGUF identity (two
+Macs hold the file at different paths): `_begin` takes it and `_end`
+lets it go, and `Splits.building(identity)` reports one. The listener answers a LOAD `E_COORDINATOR` when this Mac has a
 chat entry of the file that is not draining, which coordinates a split of it or serves it
 whole, or when it holds a claim on the file and its node id is lower
 than the requester's (`making` in the reply's meta). The requester then

@@ -709,6 +709,41 @@ def test_a_filter_and_an_extract_index_the_rows_they_leave(follower):
     f.b.settle()
 
 
+def test_a_row_snapshot_clone_is_the_extract_and_clone_of_that_row(follower):
+    """A finished row's prefix store in one op: a snapshot clone of one
+    row holds what an extract then a clone of it holds, is booked as a
+    snapshot and counts as no live cache. A row clone that is not a
+    snapshot, or names no row, is a protocol error."""
+    f = follower
+    mid = _load(f).model
+    hb = f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": True,
+                                                        "left_padding": [1, 0]}).meta["handle"]
+    (seg,) = _segments(f.pool)
+    _fill(seg, hb, rows=2, tokens=5)
+    busy = seg.busy
+    one = f.link.request(Op.CACHE_CLONE, handle=hb,
+                         meta={"snapshot": True, "row": 0}).meta["handle"]
+    assert seg.busy == busy
+    got = seg.segment.held[one]
+    assert got.snapshot and not got.live and got.rows == 1 and got.nbytes > 0
+    ex = f.link.request(Op.CACHE_EXTRACT, handle=hb, meta={"row": 0}).meta["handle"]
+    want = f.link.request(Op.CACHE_CLONE, handle=ex, meta={"snapshot": True}).meta["handle"]
+    want = seg.segment.held[want]
+    for a, b in zip(got.caches, want.caches, strict=True):
+        assert type(a) is type(b) and a.offset == b.offset == 4
+        for x, y in zip(a.state, b.state, strict=True):
+            assert mx.array_equal(x, y)
+    e = _refused(f.link, Op.CACHE_CLONE, handle=hb, meta={"snapshot": True, "row": 2})
+    assert e.status == Status.E_PROTO and "row names 2" in e.message
+    f.b.settle()
+    f.link = f.a.link_to(f.b)
+    hb = f.link.request(Op.CACHE_MAKE, model=_load(f).model,
+                        meta={"batch": True, "left_padding": [0, 0]}).meta["handle"]
+    e = _refused(f.link, Op.CACHE_CLONE, handle=hb, meta={"snapshot": False, "row": 0})
+    assert e.status == Status.E_PROTO and "only as a snapshot" in e.message
+    f.b.settle()
+
+
 def test_a_link_carries_one_range(follower):
     """A second LOAD on a link for another range is E_PROTO: the link's end
     frees every segment it loaded."""

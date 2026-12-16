@@ -143,7 +143,7 @@ keeps running. `gmlx sync-models` removes such entries.
 | <a id="modelsoverrides"></a>`overrides` | none | Settings that win over every profile, for this model only. Takes every profile key except `extends`. |
 | <a id="modelsfamily"></a>`family` | detected | The [family defaults](family-defaults.md) to start from. Set it only when detection picks the wrong family. |
 | <a id="modelsmmproj"></a>`mmproj` | none | Vision or audio projector GGUF that makes the model [multimodal](vlm.md) |
-| <a id="modelsmmproj_paired"></a>`mmproj_paired` | `false` | The folder scan or a pull paired the `mmproj`. A split under [`cluster: always`](#modelscluster) leaves it out unless its family splits with vision. |
+| <a id="modelsmmproj_paired"></a>`mmproj_paired` | `false` | A scan or pull paired the `mmproj` (written only with a peer). [`cluster: always`](#modelscluster) splits without it unless its family splits with vision. |
 | <a id="modelsasr"></a>`asr` | found beside the model | Speech companion GGUF for a model that reads audio through one, such as [Granite Switch](granite-switch.md). `false` pairs none. |
 | <a id="modelsspeculative"></a>`speculative` | `false` | Speculative decoding with the GGUF's MTP head, or with `draft_gguf`. On a MoE, `auto` loads the drafter only when the experts fit in memory beside it. |
 | <a id="modelsdraft_gguf"></a>`draft_gguf` | none | A separate [drafter](glossary.md#drafter) GGUF. Setting it turns on `speculative`. |

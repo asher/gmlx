@@ -2690,6 +2690,19 @@ def _rel(path: str, model_dirs) -> str:
     return ap
 
 
+def paired_mark_matters() -> bool:
+    """Whether a config this Mac writes keeps the scan's ``mmproj_paired``
+    mark: only a split reads it, so only a Mac with a peer paired writes
+    it, and a config written with no peer loads on a release that does
+    not know the key. A config that has it is read as before."""
+    try:
+        from gmlx.cluster.pairing import ClusterHome
+
+        return ClusterHome().has_peers()
+    except Exception:  # noqa: BLE001 - an unreadable store pairs nothing
+        return False
+
+
 def model_to_entry(mc: ModelCfg, model_dirs) -> dict:
     """A plain config-entry dict for one :class:`ModelCfg` (``path`` plus any
     companions), for ``sync-models`` to splice into a YAML ``models:`` block. Paths render
@@ -2698,7 +2711,7 @@ def model_to_entry(mc: ModelCfg, model_dirs) -> dict:
     if mc.mmproj:
         entry["mmproj"] = _rel(mc.mmproj, model_dirs)
         # The scan's mark on an mmproj it paired outlives the write.
-        if mc.mmproj_paired:
+        if mc.mmproj_paired and paired_mark_matters():
             entry["mmproj_paired"] = True
     if mc.draft_gguf:
         entry["draft_gguf"] = _rel(mc.draft_gguf, model_dirs)
@@ -2846,6 +2859,7 @@ def drop_no_models_comment(doc) -> None:
 def _scaffold_models_block(models, dirs) -> list[str]:
     """One entry per discovered model, each under its sampling comment."""
     lines = ["models:"]
+    mark = any(m.mmproj_paired for m in models) and paired_mark_matters()
     if not models:
         lines.append("  # No models yet. `gmlx pull` adds one. For GGUF files you copy "
                      "into model_dirs, run `gmlx sync-models`.")
@@ -2859,7 +2873,7 @@ def _scaffold_models_block(models, dirs) -> list[str]:
             lines.append(f"    profile: {mc.profile}")
         if mc.mmproj:
             lines.append(f"    mmproj: {_rel(mc.mmproj, dirs)}")
-            if mc.mmproj_paired:
+            if mc.mmproj_paired and mark:
                 lines.append("    mmproj_paired: true")
         if mc.draft_gguf:
             # The drafter key turns speculative decoding on at load.

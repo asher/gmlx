@@ -60,6 +60,30 @@ def test_an_mmproj_resolves_as_paired_only_with_the_mark_a_scan_or_pull_writes()
     assert not resolve_model("m", build_config(_doc(mmproj_paired=True))).mmproj_paired
 
 
+@pytest.mark.parametrize("peer", [True, False], ids=["peer", "no-peer"])
+def test_print_config_keeps_a_mark_the_file_set_and_the_scan_s_only_beside_a_peer(
+        monkeypatch, peer):
+    """--print-config prints the config the server runs: a mark the file
+    set prints on any Mac; one the scan set in memory prints only beside
+    a paired peer, as a write of the entry would."""
+    import yaml
+
+    from gmlx.serve import server as srv
+
+    monkeypatch.setattr(srv.discovery, "paired_mark_matters", lambda: peer)
+    cfg = build_config({"models": {
+        "set": {"path": "/abs/a.gguf", "mmproj": "/abs/a-mm.gguf",
+                "mmproj_paired": True},
+        "scan": {"path": "/abs/b.gguf", "mmproj": "/abs/b-mm.gguf"}}})
+    cfg.models["scan"].mmproj_paired = True
+    dumped = yaml.safe_load(srv._dump_cfg_yaml(cfg))["models"]
+    assert dumped["set"]["mmproj_paired"] is True
+    assert dumped["scan"].get("mmproj_paired", False) is peer
+    assert "mmproj_paired_written" not in dumped["set"]
+    again = build_config({"models": dumped})
+    assert resolve_model("set", again).mmproj_paired
+
+
 def test_the_server_split_is_every_model_s_default():
     doc = {**_doc(), "cluster": {"split": "never"}}
     assert _resolved(doc).cluster == ModelClusterCfg(split="never")

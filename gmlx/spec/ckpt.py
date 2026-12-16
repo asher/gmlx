@@ -1746,8 +1746,15 @@ def _install_plain_ckpt_decode() -> None:
                             stash, self.prompt_cache, i
                         ):
                             continue
-                        from gmlx.cache.snapshot import row_snapshot
-                        rows = row_snapshot(self.prompt_cache, i)
+                        from gmlx.cache.snapshot import _row_snapshot, row_snapshot
+                        if stash.get("mode") == "exact" and any(
+                                getattr(c, "cluster_remote", False)
+                                for c in self.prompt_cache):
+                            # An exact store copies a lazy row once: a
+                            # remote segment's row is one clone there.
+                            rows = _row_snapshot(self.prompt_cache, i, lazy=True)
+                        else:
+                            rows = row_snapshot(self.prompt_cache, i)
                         if rows is None:
                             _log.info("APC retire skipped: row %d "
                                       "extract unavailable", i)

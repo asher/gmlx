@@ -31,7 +31,6 @@ the entries that hold a dropped one as the drop is named
 """
 from __future__ import annotations
 
-import contextlib
 import threading
 import weakref
 from typing import Sequence
@@ -100,17 +99,25 @@ def watch_prefix_cache(manager, prompt_cache) -> None:
 
 
 def drop_evicted_prefix_entries(manager, segment: "SegmentRef") -> int:
-    """Drop the exact entries of ``manager`` that hold a stand-in of
-    ``segment`` whose follower dropped it; returns how many. The entries
-    are let go of after the manager's lock."""
+    """Drop the exact and anchor entries of ``manager`` that hold a
+    stand-in of ``segment`` whose follower dropped it; returns how many.
+    The entries are let go of after the manager's lock."""
     lock = getattr(manager, "lock", None)
-    exact = getattr(manager, "_exact_cache", None)
-    if lock is None or not isinstance(exact, dict):
+    if lock is None:
         return 0
+    # (index, the stand-in stack of an entry): exact entries hold one in
+    # ``prompt_cache``, anchors are ``(clones, nbytes)``.
+    tiers = ((getattr(manager, "_exact_cache", None),
+              lambda e: getattr(e, "prompt_cache", None)),
+             (getattr(manager, "_kq_anchor_cache", None),
+              lambda e: e[0] if isinstance(e, tuple) and e else None))
+    gone = []
     with lock:
-        keys = [k for k, e in exact.items()
-                if _holds_evicted(getattr(e, "prompt_cache", None) or (), segment)]
-        gone = [exact.pop(k) for k in keys]
+        for index, stack in tiers:
+            if not isinstance(index, dict):
+                continue
+            keys = [k for k, e in index.items() if _holds_evicted(stack(e) or (), segment)]
+            gone.extend(index.pop(k) for k in keys)
     n = len(gone)
     del gone
     return n
@@ -191,8 +198,10 @@ class _Absent:
 def _queue_free(segment, handle) -> None:
     if segment is None or handle is None:
         return
-    with contextlib.suppress(Exception):     # a finalizer never raises
+    try:
         segment.queue_free(handle)
+    except Exception:  # noqa: BLE001, S110 - a finalizer never raises, at exit too
+        pass
 
 
 class RemoteSegmentCache(_BaseCache):
@@ -327,6 +336,11 @@ class RemoteSegmentCache(_BaseCache):
         reply = self._op(Op.CACHE_EXTRACT, (self.ensure(),), {"row": int(idx)}, mine=False)
         return self._child(reply, batch=False)
 
+    def _row_view(self, idx: int) -> "RemoteSegmentRow":
+        """Row ``idx`` with nothing copied, for a prefix store that copies
+        it once: its clone is one snapshot of that row on the follower."""
+        return RemoteSegmentRow(self, int(idx))
+
     @classmethod
     def merge(cls, caches, prefix_lens=None) -> "RemoteSegmentCache":
         caches = list(caches)
@@ -370,6 +384,9 @@ class RemoteSegmentCache(_BaseCache):
             meta: dict = {"snapshot": True}
         else:
             meta = {"snapshot": False, "reserve": int(min_capacity_tokens)}
+        return self._prefix_clone(meta)
+
+    def _prefix_clone(self, meta: dict) -> "RemoteSegmentCache":
         try:
             reply = self._op(Op.CACHE_CLONE, (self.handle,), meta, mine=False)
         except ClusterRemoteError as e:
@@ -430,9 +447,52 @@ class RemoteSegmentCache(_BaseCache):
     def __reduce__(self):
         raise TypeError("a remote segment cache lives on another Mac and cannot be pickled")
 
-    def __del__(self):
+    def __del__(self, _free=_queue_free):
+        # Bound at definition: the module's globals may be gone at exit.
         if not getattr(self, "evicted", True):
-            _queue_free(getattr(self, "segment", None), getattr(self, "handle", None))
+            _free(getattr(self, "segment", None), getattr(self, "handle", None))
+
+
+class RemoteSegmentRow(RemoteSegmentCache):
+    """One row of a stand-in, read where it lies: holds no handle and
+    makes no cache. Its only copy is the prefix store's, one snapshot
+    clone of the row on the follower, so a retiring row is copied once
+    there and booked as a snapshot."""
+
+    def __init__(self, source: RemoteSegmentCache, row: int):
+        super().__init__(source.segment)
+        self.source, self.row = source, row
+
+    def size(self):  # pyright: ignore[reportIncompatibleMethodOverride]
+        return self.source.size()
+
+    def empty(self) -> bool:
+        return self.source.empty()
+
+    def ensure(self) -> int:
+        raise TypeError("a row view of a remote segment cache makes no cache")
+
+    def extract(self, idx: int) -> "RemoteSegmentRow":
+        return self._row_view(idx)
+
+    def _row_view(self, idx: int) -> "RemoteSegmentRow":
+        if int(idx) != 0:
+            raise IndexError(f"row {idx} of a one-row view")
+        return self
+
+    def prefix_cache_clone(self, *, min_capacity_tokens: int | None = None
+                           ) -> RemoteSegmentCache:
+        src = self.source
+        if min_capacity_tokens is not None:
+            raise ClusterCacheMiss("a row view is copied only as a snapshot")
+        if src.segment is None:
+            raise ClusterCacheMiss("a remote segment cache bound to no segment")
+        if src.handle is None:
+            return RemoteSegmentCache(src.segment)
+        return src._prefix_clone({"snapshot": True, "row": self.row})
+
+    def __deepcopy__(self, memo):
+        raise TypeError("a row view of a remote segment cache is copied by the prefix cache")
 
 
 def _ints(v) -> list[int]:
