@@ -721,6 +721,18 @@ def _config_api_key(path) -> str | None:
     return key if isinstance(key, str) and key else None
 
 
+def _run_config(run: dict) -> str | None:
+    """The config the server of runfile ``run`` started from, as an
+    absolute path, or None when gmlx cannot place it. A relative path is
+    never read from this command's own folder."""
+    import os
+
+    from gmlx.serve import lifecycle
+
+    path = lifecycle.run_config_path(run)
+    return path if path and os.path.isabs(path) else None
+
+
 def _wake_servers(config_path: str | None) -> None:
     """After this Mac's first pairing, reload the gmlx server that runs
     from ``config_path``, as init and sync-models do, so a server started
@@ -748,7 +760,7 @@ def _wake_servers(config_path: str | None) -> None:
               "peer is what it waited for, and `gmlx cluster status` shows it")
     for run in live:
         host, port = run.get("host") or "127.0.0.1", int(run.get("port") or 0)
-        state = _cluster_of(host, port, _config_api_key(run.get("config_abspath")))
+        state = _cluster_of(host, port, _config_api_key(_run_config(run)))
         if state is not None and (state["enabled"]
                                   or state["reason"] != "no peer is paired"):
             continue

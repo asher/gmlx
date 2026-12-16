@@ -1211,7 +1211,9 @@ def test_waking_the_servers_reloads_the_config_s_and_names_the_rest(monkeypatch,
 
     states = {8081: None, 8082: {"enabled": False, "reason": "no peer is paired"},
               8083: {"enabled": True, "reason": None},
-              8084: {"enabled": False, "reason": "serve --no-cluster"}}
+              8084: {"enabled": False, "reason": "serve --no-cluster"},
+              8085: {"enabled": True, "reason": None},
+              8086: {"enabled": True, "reason": None}}
     keys = {}
 
     def cluster_of(host, port, key=None):
@@ -1228,10 +1230,17 @@ def test_waking_the_servers_reloads_the_config_s_and_names_the_rest(monkeypatch,
          {"host": "127.0.0.1", "port": 8081},
          {"host": "127.0.0.1", "port": 8082, "pid": 52, "config_abspath": "/b/gmlx.yaml"},
          {"host": "127.0.0.1", "port": 8083, "pid": 53, "config_abspath": str(keyed)},
-         {"host": "127.0.0.1", "port": 8084}], []))
+         {"host": "127.0.0.1", "port": 8084},
+         # An older gmlx recorded the config relative to the server's folder:
+         # it is read from there, and never from this command's own folder.
+         {"host": "127.0.0.1", "port": 8085, "config_abspath": "keyed.yaml",
+          "cwd": str(tmp_path)},
+         {"host": "127.0.0.1", "port": 8086, "config_abspath": "keyed.yaml"}], []))
+    monkeypatch.chdir(tmp_path)
     _no_local_server["wake"]("/cfg/gmlx.yaml")
     got = capsys.readouterr()
-    assert keys == {8081: None, 8082: None, 8083: "sk-local", 8084: None}
+    assert keys == {8081: None, 8082: None, 8083: "sk-local", 8084: None,
+                    8085: "sk-local", 8086: None}
     assert got.out == ("reloaded the running server at 127.0.0.1:8080; it starts its cluster "
                        "if a paired peer is what it waited for, and `gmlx cluster status` "
                        "shows it\n")
