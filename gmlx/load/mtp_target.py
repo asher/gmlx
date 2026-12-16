@@ -39,6 +39,12 @@ _MTP_TARGET_HOOKS_BY_TYPE = {
         "speculative_argmax_from_hidden",
         "speculative_verify_hidden",
     ),
+    "deepseek_v41": (
+        "rollback_speculative_cache",
+        "speculative_logits_from_hidden",
+        "speculative_argmax_from_hidden",
+        "speculative_verify_hidden",
+    ),
     # HyV3SpecLM (vendored mlx-lm class): same lean set as deepseek_v4.
     "hy_v3": (
         "rollback_speculative_cache",
@@ -224,6 +230,18 @@ def _mtp_target_classes(
             return deepseek_v4_mtp.DeepseekV4SpecLM(ModelArgs.from_dict(config))
 
         return deepseek_v4_mtp.DeepseekV4SpecLM, build
+    if model_type == "deepseek_v41":
+        import gmlx.models.deepseek_v41.mtp as deepseek_v41_mtp
+        import gmlx.models.deepseek_v41.tools as deepseek_v41_tools
+        from gmlx.models.deepseek_v41.model import ModelArgs, ensure_registered
+
+        ensure_registered()
+        deepseek_v41_tools.ensure_registered()
+
+        def build(config: dict) -> nn.Module:
+            return deepseek_v41_mtp.DeepseekV41SpecLM(ModelArgs.from_dict(config))
+
+        return deepseek_v41_mtp.DeepseekV41SpecLM, build
     if model_type == "hy_v3":
         import gmlx.models.hy_v3.mtp as hy_v3_mtp
         import gmlx.models.hy_v3.tools as hy_v3_tools
@@ -329,6 +347,7 @@ _VLM_SPEC_MODEL_TYPE_ALIASES = {
     # The Vision-Exp container's language model carries the deepseek_v4
     # text hooks (DeepseekV4SpecHooks).
     "deepseek_v4_vl": "deepseek_v4",
+    "deepseek_v41_vl": "deepseek_v41",
     # The Bolt image container's language model is NemotronHSpecLM.
     "nemotron_h_omni": "nemotron_h",
     "nemotron_h_transcribe": "nemotron_h",

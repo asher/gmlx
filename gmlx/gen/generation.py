@@ -1288,14 +1288,23 @@ def _generate_speculative(
 
 
 def _rows_chunk(model, prompt_cache, input_ids, max_tokens, prompt_rows) -> dict:
-    """``stream_speculative``'s prefill chunk for a prompt with its own
-    rows (audio): long, so chunked as the plain path chunks it, within the
-    room its held state leaves. Empty otherwise."""
-    if prompt_rows is None:
-        return {}
+    """``stream_speculative``'s prefill chunk: for audio rows, or a
+    DeepSeek-V4.1 target whose score profile registers a wider base step
+    within the room live memory leaves. Empty otherwise."""
     from gmlx.gen import prefill_decay as pd
+    from gmlx.gen import prefill_tail
     from gmlx.spec.speculative import _PREFILL_CHUNK
 
+    if prompt_rows is None:
+        if not prefill_tail.tail_model(model) or not prompt_cache:
+            return {}
+        prof = pd.resolve_score_profile(model, prompt_cache)
+        base = getattr(prof, "base_step", None) if prof is not None else None
+        if not base or int(base) <= _PREFILL_CHUNK:
+            return {}
+        n = int(input_ids.reshape(1, -1).shape[1])
+        return {"prefill_chunk": pd.run_request_step(
+            model, prompt_cache, n, max_tokens, int(base))}
     if not pd.row_bytes(model):
         return {}
     ids = input_ids.reshape(1, -1)

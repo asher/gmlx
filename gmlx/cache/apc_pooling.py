@@ -83,7 +83,10 @@ def install_pooling_apc_support() -> None:
                 min_capacity_tokens=min_capacity_tokens,
                 eval_targets=eval_targets,
             )
-        out = DS4PoolingCache(c.ratio, lookback=c.lookback)
+        out = DS4PoolingCache(
+            c.ratio, lookback=c.lookback,
+            batch_prefill=getattr(c, "_batch_prefill", False),
+        )
         out.quantizable = c.quantizable
         out._qbits = c._qbits
         out._qgroup = c._qgroup
@@ -457,11 +460,11 @@ def refuses_prompt_batch(caches) -> bool:
     A stack refuses when any member has no batch form in mlx-vlm's batch
     constructor: the classes that take ``to_batch`` from
     ``gmlx.cache.refusals`` (MSAKVCache, HyV4KVCache and their subclasses,
+    DS4PoolingCache unless constructed with ``batch_prefill=True``,
     a QSAKVCache with ``dense_lift``, the fp16 holds of the KV policy),
-    DS4PoolingCache, which no arm takes, and a RotatingKVCache that keeps
-    tokens. Such a stack prefills one row at a time; each class's ``merge``
-    still joins the rows into the decode batch. Nothing is built or
-    changed, so live caches are safe to pass.
+    and a RotatingKVCache that keeps tokens. Such a stack prefills one row
+    at a time; each class's ``merge`` still joins the rows into the decode
+    batch. Nothing is built or changed, so live caches are safe to pass.
     """
     return any(_member_refuses(c) for c in caches)
 

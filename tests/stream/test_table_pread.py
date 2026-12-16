@@ -870,6 +870,36 @@ def test_a_lazy_mxfp8_table_decodes_as_the_host_read_does(
     assert np.array_equal(outs[0], outs[1], equal_nan=True)
 
 
+def test_a_lazy_q5k_table_decodes_and_splits_by_slot(
+        q5k_table_gguf, monkeypatch):
+    from gmlx.models.deepseek_v41.model import EngramTable
+
+    path, _raw = q5k_table_gguf
+    ids = mx.array([[[[3, 39], [0, 17]], [[8, 3], [12, 1]]]])
+    monkeypatch.setenv("GMLX_TABLE_MAX_BUFFER", "1000")
+    src0 = oversize_tables([path], "deepseek41")
+    t0 = EngramTable(Q5K_ROWS, Q5K_DIMS)
+    install_deferred_tables(_SharedModel(t0), src0)
+    try:
+        want = t0(ids)
+        mx.eval(want)
+    finally:
+        t0._kq_table_source.close()
+
+    _lazy(monkeypatch)
+    src1 = oversize_tables([path], "deepseek41")
+    t1 = EngramTable(Q5K_ROWS, Q5K_DIMS)
+    install_deferred_tables(_SharedModel(t1), src1)
+    try:
+        slots = t1.rows_by_slot(ids)
+        assert slots is not None and len(slots) == 2
+        assert t1._kq_table_source._fd is None
+        for s_idx, got in enumerate(slots):
+            assert mx.array_equal(got, want[:, :, s_idx])
+    finally:
+        t1._kq_table_source.close()
+
+
 def test_a_lazy_read_of_a_row_past_the_table_raises_on_the_next_call(
         table_gguf, monkeypatch):
     import mlx_kquant as kq

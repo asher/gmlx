@@ -45,6 +45,7 @@ from .image_block import (
 from .model import DeepseekV41Model, ModelArgs
 from .model import Model as _TextModel
 from .model import ensure_registered as _text_ensure_registered
+from .mtp import DeepseekV41SpecHooks
 
 TextConfig = ModelArgs
 
@@ -90,8 +91,10 @@ class ModelConfig(BaseModelConfig):
             tc.media_token_ids = list(self.media_token_ids)
 
 
-class LanguageModel(nn.Module):
-    """The V4.1 text tower under mlx-vlm's language-model contract."""
+class LanguageModel(DeepseekV41SpecHooks, nn.Module):
+    """The V4.1 text tower under mlx-vlm's language-model contract,
+    carrying the speculative hooks so --mmproj and text-only DSpark
+    compose on one model."""
 
     def __init__(self, config: TextConfig):
         super().__init__()
@@ -102,26 +105,7 @@ class LanguageModel(nn.Module):
         if not config.tie_word_embeddings:
             self.lm_head = nn.Linear(
                 config.hidden_size, config.vocab_size, bias=False)
-
-    def __call__(self, inputs, cache=None, inputs_embeds=None, mask=None,
-                 n_to_process=None, **kwargs):
-        # mlx-vlm's chunked prefill calls this directly, chunk by chunk, so
-        # the image mask comes from the ids rather than from the container.
-        # Decode ids are sampled, so they never carry a block sentinel; a
-        # text chunk passes no mask at all and takes the text-only paths.
-        del mask, n_to_process, kwargs
-        image_mask = None
-        if inputs.shape[-1] > 1:
-            media = inputs >= self.config.vocab_size
-            if bool(mx.any(media)):
-                image_mask = media
-        out = self.model(inputs, cache, input_embeddings=inputs_embeds,
-                         image_mask=image_mask)
-        logits = (self.model.embed_tokens.as_linear(out)
-                  if self.config.tie_word_embeddings else self.lm_head(out))
-        from gmlx._vendor.mlx_vlm.models.base import LanguageModelOutput
-
-        return LanguageModelOutput(logits=logits)
+        self._init_spec_hooks()
 
     @property
     def layers(self):
@@ -136,6 +120,15 @@ class LanguageModel(nn.Module):
 
     def sanitize(self, weights):
         return _TextModel.sanitize(self, weights)
+
+    def table_rows_ahead(self, next_ids: mx.array, n: int) -> None:
+        """The tokens of the prefill chunk after the next call's ``n``
+        (``table_readahead.plan_rows_ahead``). Media slots are masked out
+        as ``__call__`` masks them."""
+        if self.model.engram_hash is not None:
+            is_media = next_ids >= int(self.config.vocab_size)
+            clean = mx.where(is_media, mx.zeros_like(next_ids), next_ids)
+            self.model.plan_rows_ahead(clean, n, ~is_media)
 
 
 class Model(nn.Module):
@@ -253,6 +246,12 @@ class Model(nn.Module):
 
     def make_cache(self):
         return self.language_model.make_cache()
+
+    def table_rows_ahead(self, next_ids: mx.array, n: int) -> None:
+        """The tokens of the prefill chunk after the next call's ``n``
+        (``table_readahead.plan_rows_ahead``). Media slots are masked out
+        as ``__call__`` masks them."""
+        self.language_model.table_rows_ahead(next_ids, n)
 
     def __call__(
         self,

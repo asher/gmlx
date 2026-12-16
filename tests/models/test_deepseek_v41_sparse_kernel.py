@@ -252,7 +252,8 @@ def test_prefill_blocks_take_the_kernel_and_match_the_chain(monkeypatch):
 
 
 @pytest.mark.skipif(
-    mx.default_device() != mx.gpu, reason="Metal-only kernel"
+    mx.default_device() != mx.gpu or not mx.metal.is_available(),
+    reason="Metal-only kernel",
 )
 def test_probe_passes_with_the_real_kernel(monkeypatch):
     kq = pytest.importorskip("mlx_kquant")
@@ -360,7 +361,8 @@ def test_prefill_kernel_takes_the_prompt_and_matches_the_chain(monkeypatch):
 
 
 @pytest.mark.skipif(
-    mx.default_device() != mx.gpu, reason="Metal-only kernel"
+    mx.default_device() != mx.gpu or not mx.metal.is_available(),
+    reason="Metal-only kernel",
 )
 def test_prefill_probe_passes_with_the_real_kernel(monkeypatch):
     kq = pytest.importorskip("mlx_kquant")
@@ -370,3 +372,153 @@ def test_prefill_probe_passes_with_the_real_kernel(monkeypatch):
     monkeypatch.delenv("GMLX_DS41_SPARSE_PREFILL", raising=False)
     assert v4._sparse_prefill_probe() is True
     assert v4._sparse_prefill_ok() is True
+
+
+@pytest.mark.skipif(
+    mx.default_device() != mx.gpu or not mx.metal.is_available(),
+    reason="Metal-only kernel",
+)
+@pytest.mark.parametrize("head_dim", [128, 512])
+def test_window_and_small_pool_prefill_take_the_real_kernel(head_dim, monkeypatch):
+    """At prefill widths (>= 16), both window-only (N=0) and small-pool
+    (plen <= index_topk) layers route through sdpa_sparse_prefill (simdgroup
+    at head_dim=128 and NAX at head_dim=512) and match the dense fallback."""
+    kq = pytest.importorskip("mlx_kquant")
+    if not hasattr(kq, "sdpa_sparse_prefill"):
+        pytest.skip("mlx-kquant without sdpa_sparse_prefill")
+    tm = _model_module()
+    _reset(monkeypatch)
+    monkeypatch.delenv("GMLX_DS41_SPARSE_KERNEL", raising=False)
+    monkeypatch.delenv("GMLX_DS41_SPARSE_PREFILL", raising=False)
+    rope_dim = 64 if head_dim == 512 else 4
+    idx_dim = 128 if head_dim == 512 else 8
+    args = tm._args(
+        head_dim=head_dim,
+        qk_rope_head_dim=rope_dim,
+        index_head_dim=idx_dim,
+        index_topk=64,
+        sliding_window=16,
+    )
+    mx.random.seed(13)
+    from mlx.utils import tree_map
+
+    model = tm._randomized(tm.Model(args))
+    model.update(
+        tree_map(
+            lambda a: a.astype(mx.bfloat16) if a.dtype == mx.float32 else a,
+            model.parameters(),
+        )
+    )
+    model.eval()
+    prompt = mx.array([[(5 + 3 * i) % 60 for i in range(32)]])
+    seen = []
+    orig = kq.sdpa_sparse_prefill
+
+    def spy(*a, **k):
+        seen.append(int(a[3].shape[-1]))
+        return orig(*a, **k)
+
+    monkeypatch.setattr(kq, "sdpa_sparse_prefill", spy)
+    out_k = model(prompt, cache=model.make_cache())
+    mx.eval(out_k)
+    assert 0 in seen and any(n > 0 for n in seen), seen
+
+    monkeypatch.setitem(v4._SPARSE_KERNEL, "prefill", False)
+    out_d = model(prompt, cache=model.make_cache())
+    mx.eval(out_d)
+    diff = mx.abs(out_k.astype(mx.float32) - out_d.astype(mx.float32)).max().item()
+    assert diff < 0.2, diff
+
+
+def test_batched_left_padded_prefill_skips_sparse_prefill_kernel(monkeypatch):
+    """4D left-padded local masks (B > 1 batched prefill) must decline
+    _sparse_kernel_prefill so left-padding KV slots are never attended."""
+    calls = []
+    _install_kq(monkeypatch, _chain_kernel(calls), _band_kernel(calls))
+    monkeypatch.setattr(v4, "_SPARSE_KERNEL_DIMS", (16,))
+    monkeypatch.setattr(v4, "_SPARSE_KERNEL_DTYPES", (mx.float32,))
+    monkeypatch.setitem(v4._SPARSE_KERNEL, "on", True)
+    monkeypatch.setitem(v4._SPARSE_KERNEL, "prefill", True)
+
+    B, H, L, S, D = 2, 4, 20, 20, 16
+    q = mx.ones((B, H, L, D), dtype=mx.float32)
+    local_kv = mx.ones((B, 1, S, D), dtype=mx.float32)
+    pooled = mx.zeros((B, 0, D), dtype=mx.float32)
+    topk = mx.zeros((B, L, 0), dtype=mx.int32)
+    mask_4d = mx.ones((B, 1, L, S), dtype=mx.bool_)
+    got = v4._sparse_kernel_prefill(
+        q, local_kv, pooled, topk, mask_4d, None, 0.25, None, window=8,
+    )
+    assert got is None
+    assert calls == []
+
+
+@pytest.mark.skipif(
+    mx.default_device() != mx.gpu or not mx.metal.is_available(),
+    reason="Metal-only NAX decode test",
+)
+@pytest.mark.parametrize("B", [1, 2])
+def test_decode_window_only_and_small_pool_take_sparse_kernel(monkeypatch, B):
+    """On NAX GPUs with head_dim == 512, window-only and small-pool decode
+    steps (both B=1 and staggered B=2) route through sdpa_sparse_decode and
+    match the dense SDPA fallback."""
+    kq = pytest.importorskip("mlx_kquant")
+    if not (hasattr(kq, "nax_available") and kq.nax_available()):
+        pytest.skip("NAX GPU required")
+    from mlx.utils import tree_map
+
+    from gmlx.models.deepseek_v41 import model as dm
+
+    tm = _model_module()
+    args = tm._args(
+        head_dim=512,
+        qk_rope_head_dim=64,
+        index_head_dim=128,
+        index_topk=64,
+        sliding_window=16,
+    )
+    mx.random.seed(19)
+    model = tm._randomized(tm.Model(args))
+    model.update(
+        tree_map(
+            lambda a: a.astype(mx.bfloat16) if a.dtype == mx.float32 else a,
+            model.parameters(),
+        )
+    )
+    model.eval()
+    _reset(monkeypatch)
+    monkeypatch.setitem(dm._NAX_SPARSE_DECODE, "ok", None)
+
+    def run_decode(use_nax_small: bool):
+        monkeypatch.setitem(dm._NAX_SPARSE_DECODE, "ok", use_nax_small)
+        per_seq = []
+        for b in range(B):
+            c = model.make_cache()
+            plen = 18 + 5 * b
+            p = mx.array([[(5 + 3 * i + b) % 60 for i in range(plen)]])
+            mx.eval(model(p, cache=c), [x.state for x in c])
+            per_seq.append(c)
+        cache = (
+            per_seq[0]
+            if B == 1
+            else [layer[0].merge(list(layer)) for layer in zip(*per_seq)]
+        )
+        seen = []
+        orig = kq.sdpa_sparse_decode
+
+        def spy(*a, **k):
+            seen.append(int(a[3].shape[-1]))
+            return orig(*a, **k)
+
+        monkeypatch.setattr(kq, "sdpa_sparse_decode", spy)
+        step = model(mx.array([[11 + b] for b in range(B)]), cache=cache)
+        mx.eval(step)
+        monkeypatch.setattr(kq, "sdpa_sparse_decode", orig)
+        return step, seen
+
+    out_k, seen_k = run_decode(True)
+    out_d, seen_d = run_decode(False)
+    assert 0 in seen_k and any(n > 0 for n in seen_k), seen_k
+    assert seen_d == [], seen_d
+    diff = mx.abs(out_k.astype(mx.float32) - out_d.astype(mx.float32)).max().item()
+    assert diff < 0.25, diff

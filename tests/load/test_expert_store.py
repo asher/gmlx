@@ -877,6 +877,17 @@ def test_down_store_refuses_a_forward_that_needs_the_down_stack(monkeypatch):
         b(_x(40))
     b.eval()
     mx.eval(b(_x(2)), b(_x(40)))
+    # Sorted down_proj accepts and populates/reuses shared tile_maps.
+    tmaps = {}
+    idx_s = mx.sort(mx.arange(40 * K, dtype=mx.uint32) % E)
+    x_down = mx.zeros((idx_s.size, 1, INTER), dtype=mx.bfloat16)
+    y_down = b.switch_mlp.down_proj(x_down, idx_s, sorted_indices=True, tile_maps=tmaps)
+    assert len(tmaps) == 1
+    first_maps = next(iter(tmaps.values()))
+    y_down2 = b.switch_mlp.down_proj(x_down, idx_s, sorted_indices=True, tile_maps=tmaps)
+    mx.eval(y_down, y_down2)
+    assert next(iter(tmaps.values())) is first_maps
+    assert mx.array_equal(y_down, y_down2).item()
     # The leaf read as a plain gather has no mapped stack behind it.
     with pytest.raises(RuntimeError, match="GMLX_MOE_EXPERT_STORE=down"):
         b.switch_mlp.down_proj(

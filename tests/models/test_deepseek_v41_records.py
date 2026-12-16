@@ -1,0 +1,458 @@
+"""DeepSeek-V4.1 recorded layers: decode steps and verify blocks through kq
+records give the plain fused walk's bits, replay directly as Metal command
+encoders on K-quant weights, capture DSpark hidden states without breaking
+boundaries, and release handles cleanly on invalidation or model drop.
+"""
+
+from __future__ import annotations
+
+import gc
+import os
+import subprocess
+import sys
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+import pytest
+from mlx.utils import tree_flatten
+
+from gmlx._vendor.mlx_lm.models.mla import MultiLinear
+from gmlx._vendor.mlx_lm.models.switch_layers import SwitchLinear
+from gmlx.models.deepseek_v4.model import install_gemv_row_fusion
+from gmlx.models.deepseek_v41 import records
+from gmlx.models.deepseek_v41.model import Model, ModelArgs
+
+_TABLE_ROWS = 3 * 2 * 7
+
+
+def _args(**over) -> ModelArgs:
+    base = dict(
+        vocab_size=64,
+        hidden_size=1024,
+        moe_intermediate_size=256,
+        num_hidden_layers=5,
+        num_attention_heads=4,
+        head_dim=512,
+        q_lora_rank=256,
+        qk_rope_head_dim=64,
+        o_groups=2,
+        o_lora_rank=256,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        n_shared_experts=1,
+        index_n_heads=4,
+        index_head_dim=128,
+        index_topk=4,
+        sliding_window=8,
+        hc_mult=4,
+        rms_norm_eps=1e-6,
+        compress_ratios=[0, 0, 2, 2, 1],
+        kv_source_layers=[2, 4],
+        index_key_layers=[2, 4],
+        index_source_layers=[2, 4],
+        engram_layer_ids=[1],
+        engram_table_rows=[_TABLE_ROWS],
+        engram_max_ngram_size=4,
+        engram_n_heads=2,
+        engram_head_dim=8,
+        engram_pad_id=2,
+        engram_multipliers=[3, 5, 7, 11],
+        engram_primes=[7] * 6,
+        engram_offsets=[0, 7, 14, 21, 28, 35],
+        engram_token_map=[(i * 7) % 11 for i in range(64)],
+        rope_scaling={
+            "type": "yarn",
+            "factor": 4.0,
+            "original_max_position_embeddings": 64,
+            "beta_fast": 32,
+            "beta_slow": 1,
+        },
+    )
+    base.update(over)
+    return ModelArgs(**base)
+
+
+def _model(dtype=mx.bfloat16, **over) -> Model:
+    mx.random.seed(11)
+    model = Model(_args(**over))
+    params = dict(tree_flatten(model.parameters()))
+    model.load_weights([
+        (k, (mx.random.normal(v.shape) * 0.15).astype(v.dtype))
+        for k, v in params.items()
+    ])
+    for _, m in model.named_modules():
+        if isinstance(
+            m, (nn.Linear, nn.RMSNorm, nn.Embedding, MultiLinear, SwitchLinear)
+        ):
+            m.update({
+                k: v.astype(dtype)
+                for k, v in m.items()
+                if isinstance(v, mx.array)
+            })
+    mx.eval(model.parameters())
+    model.eval()
+    return model
+
+
+def _kquant(model: Model, expert_codec: str = "q6_k") -> None:
+    import mlx_kquant as kq
+
+    from gmlx.load.modules import (
+        install_fused_moe_glu,
+        install_hyv3_shexp_fold,
+        install_kquant_modules,
+    )
+
+    skip = (".engram.", ".compressor.", "indexer.weights_proj", "indexer.wk")
+    old = {
+        p: m
+        for p, m in tree_flatten(
+            model.leaf_modules(), is_leaf=nn.Module.is_module
+        )
+        if p.startswith("model.layers.")
+        and not any(s in p for s in skip)
+        and isinstance(m, (nn.Linear, MultiLinear, SwitchLinear))
+    }
+    meta = {
+        f"{p}.weight": expert_codec if isinstance(m, SwitchLinear) else "q8_0"
+        for p, m in old.items()
+    }
+    assert install_kquant_modules(model, meta, act_dtype=mx.bfloat16) == len(old)
+    install_fused_moe_glu(model)
+    install_hyv3_shexp_fold(model)
+    weights = []
+    for p, m in old.items():
+        w = m.weight
+        codec = meta[f"{p}.weight"]
+        kw = (
+            {"imatrix": mx.ones((w.shape[-1],), dtype=mx.float32)}
+            if codec.startswith("iq")
+            else {}
+        )
+        wire = kq.quantize(
+            w.astype(mx.float32).reshape(-1, w.shape[-1]), codec, **kw
+        )
+        wire = wire[0] if isinstance(wire, (list, tuple)) else wire
+        weights.append((f"{p}.weight", wire.reshape(*w.shape[:-1], -1)))
+    model.load_weights(weights, strict=False)
+    install_gemv_row_fusion(model)
+    mx.eval(model.parameters())
+
+
+def _bits(a: mx.array) -> np.ndarray:
+    a = a.astype(mx.float32) if a.dtype == mx.bfloat16 else a
+    return np.array(a)
+
+
+def _ids(seed: int, n: int) -> list[int]:
+    return [int(v) for v in np.random.default_rng(seed).integers(0, 63, n)]
+
+
+def _decode(model: Model, ids: list[int], prompt: int, rows: int,
+            capture_layers=None):
+    cache = model.make_cache()
+    out = model(mx.array([ids[:prompt]]), cache)
+    mx.eval(out, [c.state for c in cache])
+    outs, caps = [], []
+    for a in range(prompt, len(ids), rows):
+        toks = mx.array([ids[a : a + rows]])
+        if capture_layers is not None:
+            h, cap = model.model(toks, cache, capture_layers=capture_layers)
+            mx.eval(h, cap, [c.state for c in cache])
+            outs.append(_bits(h))
+            caps.append([_bits(c) for c in cap])
+        else:
+            logits = model(toks, cache)
+            mx.eval(logits, [c.state for c in cache])
+            outs.append(_bits(logits))
+    state = [
+        _bits(a)
+        for c in cache
+        for a in tree_flatten(c.state)
+        if isinstance(a, mx.array)
+    ]
+    return outs, caps, state
+
+
+def _batch_decode(
+    model: Model,
+    prompts: list[list[int]],
+    step_tokens: list[list[int]],
+    rows: int = 1,
+):
+    """Prefill each sequence individually (staggered lengths -> distinct
+    per-sequence offsets and pool lengths), merge into a batch cache, and
+    decode ``rows`` tokens per step."""
+    per_seq = []
+    for p in prompts:
+        c = model.make_cache()
+        out = model(mx.array([p]), c)
+        mx.eval(out, [x.state for x in c])
+        per_seq.append(c)
+    cache = [layer[0].merge(list(layer)) for layer in zip(*per_seq)]
+    outs = []
+    n_steps = len(step_tokens[0])
+    for a in range(0, n_steps, rows):
+        toks = mx.array([seq[a : a + rows] for seq in step_tokens])
+        logits = model(toks, cache)
+        mx.eval(logits, [c.state for c in cache])
+        outs.append(_bits(logits))
+    state = [
+        _bits(a)
+        for c in cache
+        for a in tree_flatten(c.state)
+        if isinstance(a, mx.array)
+    ]
+    return outs, state
+
+
+def _need_gpu_records():
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        pytest.skip("Metal GPU required for DeepSeek-V4.1 records")
+    import mlx_kquant as kq
+
+    if not (
+        hasattr(kq, "fuse_graph")
+        and hasattr(kq, "env_cache")
+        and hasattr(kq, "hc_sinkhorn_collapse_lag")
+    ):
+        pytest.skip("mlx-kquant lacks direct graph or lagged HC primitives")
+
+
+@pytest.fixture
+def recs(monkeypatch):
+    gc.collect()
+    monkeypatch.setattr(records, "DIRECT_ONLY", [False])
+    monkeypatch.setattr(records, "_BLOCKED", [False])
+    monkeypatch.setattr(records, "_ON", [False])
+    monkeypatch.setattr(records, "_HELD", [0])
+    monkeypatch.setattr(records, "_CHECKED", set())
+    monkeypatch.setattr(records, "STATS", dict.fromkeys(records.STATS, 0))
+
+    def on(flag: bool):
+        records._ON[0] = flag
+        records.invalidate()
+
+    records.on = on
+    yield records
+    del records.on
+    gc.collect()
+
+
+@pytest.mark.parametrize("rows", [1, 5])
+@pytest.mark.parametrize("capture_layers", [None, (2, 4)], ids=["plain", "cap"])
+def test_recorded_steps_match_plain_bits(recs, rows, capture_layers):
+    _need_gpu_records()
+    model = _model()
+    prompt = 16
+    ids = _ids(3, prompt + 6 * rows)
+    recs.on(False)
+    plain = _decode(model, ids, prompt, rows, capture_layers=capture_layers)
+    recs.on(True)
+    got = _decode(model, ids, prompt, rows, capture_layers=capture_layers)
+    assert recs.STATS["recorded"] > 0 and recs.STATS["replayed"] > 0
+    assert recs._HELD[0] == recs.STATS["recorded"]
+    for p, g in zip(plain[0], got[0]):
+        assert np.isfinite(p).all()
+        np.testing.assert_array_equal(p, g)
+    for pc, gc_ in zip(plain[1], got[1]):
+        for p, g in zip(pc, gc_):
+            np.testing.assert_array_equal(p, g)
+    for p, g in zip(plain[2], got[2]):
+        np.testing.assert_array_equal(p, g)
+
+
+@pytest.mark.parametrize("expert_codec", ["q6_k", "iq2_xxs"])
+@pytest.mark.parametrize("rows", [1, 3, 5])
+def test_kquant_stack_direct_replay(recs, monkeypatch, expert_codec, rows):
+    _need_gpu_records()
+    monkeypatch.setattr(records, "DIRECT_ONLY", [True])
+    model = _model()
+    _kquant(model, expert_codec=expert_codec)
+    prompt = 16
+    ids = _ids(7, prompt + 6 * rows)
+    recs.on(False)
+    plain = _decode(model, ids, prompt, rows, capture_layers=(2, 4))
+    recs.on(True)
+    got = _decode(model, ids, prompt, rows, capture_layers=(2, 4))
+    st = recs.stats(model.model)
+    assert st["recorded"] > 0 and st["built"] == 0, st
+    assert st["replayed"] >= 4 * st["recorded"], st
+    assert st["refused"] == {}, st
+    assert st["states"] == {"replay": st["records"]}, st
+    for p, g in zip(plain[0], got[0]):
+        assert np.isfinite(p).all()
+        np.testing.assert_array_equal(p, g)
+    for pc, gc_ in zip(plain[1], got[1]):
+        for p, g in zip(pc, gc_):
+            np.testing.assert_array_equal(p, g)
+    for p, g in zip(plain[2], got[2]):
+        np.testing.assert_array_equal(p, g)
+
+
+def test_records_release_on_invalidate_and_model_drop(recs):
+    _need_gpu_records()
+    model = _model()
+    cache = model.make_cache()
+    ids = _ids(13, 30)
+    mx.eval(model(mx.array([ids[:16]]), cache), [c.state for c in cache])
+    recs.on(True)
+    for i in range(3):
+        mx.eval(model(mx.array([[ids[16 + i]]]), cache))
+    held = recs._HELD[0]
+    assert held > 0
+    recs.invalidate()
+    mx.eval(model(mx.array([[ids[19]]]), cache))
+    assert recs._HELD[0] == 0
+    mx.eval(model(mx.array([[ids[20]]]), cache))
+    assert recs._HELD[0] == held
+    gc.disable()
+    try:
+        del model, cache
+        assert recs._HELD[0] == 0
+    finally:
+        gc.enable()
+
+
+def test_records_returns_none_on_cpu(recs):
+    if mx.default_device() == mx.gpu:
+        pytest.skip("CPU-only fallback test")
+    model = _model(dtype=mx.float32)
+    cache = model.make_cache()
+    ids = _ids(5, 12)
+    recs.on(True)
+    out = model(mx.array([ids[:8]]), cache)
+    out2 = model(mx.array([[ids[8]]]), cache)
+    mx.eval(out, out2)
+    assert recs._HELD[0] == 0
+    assert np.isfinite(_bits(out2)).all()
+    # Direct call to records.run on CPU must also return None even for bf16 h.
+    h = mx.zeros((1, 1, 4, 1024), dtype=mx.bfloat16)
+    pre = mx.zeros((1, 1, 4), dtype=mx.float32)
+    assert recs.run(model.model, h, pre, None, cache, 0, None, None, {}, None, None) is None
+
+
+@pytest.mark.parametrize("expert_codec", ["q6_k", "iq2_xxs"])
+@pytest.mark.parametrize("B,rows", [(2, 1), (4, 1), (8, 1), (2, 2)])
+def test_batch_kquant_direct_replay(recs, monkeypatch, expert_codec, B, rows):
+    _need_gpu_records()
+    monkeypatch.setattr(records, "DIRECT_ONLY", [True])
+    model = _model()
+    _kquant(model, expert_codec=expert_codec)
+    prompts = [_ids(20 + b, 10 + 3 * b) for b in range(B)]
+    step_tokens = [_ids(100 + b, 6 * rows) for b in range(B)]
+    recs.on(False)
+    plain_outs, plain_state = _batch_decode(model, prompts, step_tokens, rows=rows)
+    recs.on(True)
+    got_outs, got_state = _batch_decode(model, prompts, step_tokens, rows=rows)
+    st = recs.stats(model.model)
+    assert st["recorded"] > 0 and st["built"] == 0, st
+    assert st["replayed"] >= 4 * st["recorded"], st
+    assert st["refused"] == {}, st
+    assert st["states"] == {"replay": st["records"]}, st
+    for p, g in zip(plain_outs, got_outs):
+        assert np.isfinite(p).all()
+        np.testing.assert_array_equal(p, g)
+    for p, g in zip(plain_state, got_state):
+        np.testing.assert_array_equal(p, g)
+
+
+def test_batch_records_declines_over_max_rows_and_bad_offset(recs):
+    _need_gpu_records()
+    model = _model()
+    recs.on(True)
+    cache = model.make_cache()
+    # B * L = 9 > MAX_ROWS (8) must return None.
+    h9 = mx.zeros((9, 1, 4, 1024), dtype=mx.bfloat16)
+    pre9 = mx.zeros((9, 1, 4), dtype=mx.float32)
+    assert (
+        recs.run(
+            model.model, h9, pre9, None, cache,
+            mx.arange(9, dtype=mx.int32), None, None, {}, None, None,
+        )
+        is None
+    )
+    # Wrong offset length for B = 2 must return None.
+    h2 = mx.zeros((2, 1, 4, 1024), dtype=mx.bfloat16)
+    pre2 = mx.zeros((2, 1, 4), dtype=mx.float32)
+    assert (
+        recs.run(
+            model.model, h2, pre2, None, cache,
+            mx.arange(3, dtype=mx.int32), None, None, {}, None, None,
+        )
+        is None
+    )
+    assert recs._HELD[0] == 0
+
+
+def test_batch_direct_check_in_subprocess():
+    """Verify under KQ_FUSED_DIRECT_CHECK=1 (records twice and compares
+    every Metal call) that B=4 with distinct per-sequence vector offsets
+    replays with zero refusals and matches plain bits."""
+    _need_gpu_records()
+    code = """
+import mlx.core as mx, numpy as np
+from gmlx.models.deepseek_v41 import records
+from tests.models.test_deepseek_v41_records import _model, _kquant, _ids, _batch_decode
+records.DIRECT_ONLY[0] = True
+model = _model()
+_kquant(model, expert_codec="iq2_xxs")
+prompts = [_ids(30 + b, 9 + 4 * b) for b in range(4)]
+steps = [_ids(200 + b, 6) for b in range(4)]
+records._ON[0] = False
+records.invalidate()
+plain, _ = _batch_decode(model, prompts, steps, rows=1)
+records._ON[0] = True
+records.invalidate()
+got, _ = _batch_decode(model, prompts, steps, rows=1)
+st = records.stats(model.model)
+assert st["recorded"] > 0 and st["built"] == 0, st
+assert st["refused"] == {}, st
+assert st["states"] == {"replay": st["records"]}, st
+for p, g in zip(plain, got):
+    np.testing.assert_array_equal(p, g)
+print("DIRECT_CHECK_OK", st["records"], st["replayed"])
+"""
+    env = dict(os.environ, KQ_FUSED_DIRECT_CHECK="1")
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    assert "DIRECT_CHECK_OK" in res.stdout, res.stdout
+
+
+def test_records_skips_indexer_front_when_pool_within_topk(recs):
+    """When every kv-source pool stays within index_topk, recorded replay
+    skips indexer.front and switches to indexing once pools cross topk."""
+    _need_gpu_records()
+    model = _model(index_topk=16)
+    _kquant(model, expert_codec="q6_k")
+
+    # Prompt of 6 tokens -> max 6 pooled rows (ratio-1 layer) <= index_topk=16:
+    # records._need_indexer must be False, and plain vs recorded must match.
+    ids_short = _ids(51, 11)
+    recs.on(False)
+    plain_s = _decode(model, ids_short, 6, 1)
+    recs.on(True)
+    got_s = _decode(model, ids_short, 6, 1)
+    for p, g in zip(plain_s[0], got_s[0]):
+        np.testing.assert_array_equal(p, g)
+    keys_short = list(vars(model.model)["_ds41_records"][1].keys())
+    assert any(k[-1] is False for k in keys_short), keys_short
+
+    # Prompt of 24 tokens -> ratio-1 layer has 24 pooled rows > index_topk=16:
+    # records._need_indexer flips True and still matches plain bit-for-bit.
+    ids_long = _ids(53, 30)
+    recs.on(False)
+    plain_l = _decode(model, ids_long, 24, 1)
+    recs.on(True)
+    got_l = _decode(model, ids_long, 24, 1)
+    for p, g in zip(plain_l[0], got_l[0]):
+        np.testing.assert_array_equal(p, g)
+    keys_all = list(vars(model.model)["_ds41_records"][1].keys())
+    assert any(k[-1] is True for k in keys_all), keys_all

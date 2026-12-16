@@ -93,6 +93,7 @@ _MTP_WIDTH_CAP_BY_MODEL_TYPE = {
     "qwen3_5_moe_text": 1,
     "gemma4_assistant": 2,
     "qwen4_exp": 1,
+    "deepseek_v41": 1,
 }
 # B=1-only drafters: DeepseekV4MTPDrafter.reset and HyV3MTPDrafter.make_cache
 # both raise on batched left_padding (hy_v3's inject_rows raises outright).
@@ -545,14 +546,17 @@ def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
         if key not in quantized:
             wq, sc = kq.quantize(w, codec)
             mx.eval(wq, sc)
+
+            def _quant_head(h, _wq=wq, _sc=sc, _codec=codec):
+                return kq.quantized_matmul(h, _wq, _sc, _codec)
+
             # Keep w itself in the entry: the id() key is only stable while
             # the weight is alive, so pin it against id reuse.
-            quantized[key] = (w, wq, sc)
+            quantized[key] = (w, wq, sc, _quant_head)
             _mtp_dbg(f"[mtp] drafter head: {codec} draft-side copy "
                      f"({w.nbytes / 1e9:.2f} -> {wq.nbytes / 1e9:.2f} GB)")
-        _, wq, sc = quantized[key]
-        setattr(drafter, head_attr,
-                lambda h: kq.quantized_matmul(h, wq, sc, codec))
+        _, _, _, fn = quantized[key]
+        setattr(drafter, head_attr, fn)
         return out
 
     drafter.bind = _bind_with_quant_head
@@ -2143,6 +2147,8 @@ def _assistant_kind(model_type: str | None, draft_gguf_path: str) -> str:
     the pairing it is handed."""
     if model_type == "deepseek_v4":
         return "deepseek4"
+    if model_type == "deepseek_v41":
+        return "deepseek41"
     header_arch = _drafter_header_arch(draft_gguf_path)
     if model_type == "hy_v4" or header_arch == "hy_v4_dfly2":
         return "hy_v4_dfly2"
@@ -2176,13 +2182,13 @@ def normalize_dflash_arrays(arrays: dict, kquant_meta: dict, meta: dict):
     block_size = meta.get("dflash.block_size")
     if block_size is not None:
         n_meta["dspark.block_size"] = block_size
-    # llama.cpp's converter writes the capture layers shifted +1 (its layer 0
-    # is the embedding) and carries the noise token as the tokenizer mask
-    # token; undo both. Verified against the source config ([40, 41, 42] for
-    # a 43-layer target) and conversion/deepseek.py's add_target_layers.
+    # llama.cpp's V4 converter writes capture layers shifted +1 (layer 0 is
+    # the embedding); V4.1 single-pass DSpark writes 0-indexed layer ids as-is.
     layers = meta.get("dflash.target_layers")
+    single_pass = bool(meta.get("dflash.hyper_connection.single_pass", False))
     if layers is not None:
-        n_meta["dspark.target_layer_ids"] = [int(i) - 1 for i in layers]
+        shift = 0 if single_pass else 1
+        n_meta["dspark.target_layer_ids"] = [int(i) - shift for i in layers]
     mask = meta.get("tokenizer.ggml.mask_token_id")
     if mask is not None:
         n_meta["dspark.noise_token_id"] = int(mask)
@@ -2293,9 +2299,14 @@ def _load_deepseek4_dspark_drafter(
     from gmlx.models.deepseek_v4.model import ModelArgs, ensure_registered
 
     ensure_registered()
-    n_stages = 1 + max(
+    stage_indices = [
         int(n.split(".")[1]) for n in arrays if n.startswith("mtp.")
-    )
+    ]
+    if not stage_indices:
+        raise ValueError(
+            f"{draft_gguf_path}: no mtp.* stage tensors found in dspark drafter"
+        )
+    n_stages = 1 + max(stage_indices)
     draft_len = int(_dspark_meta(meta, "block_size", 5))
     layer_ids = tuple(
         int(i) for i in (_dspark_meta(meta, "target_layer_ids") or ())
@@ -2308,7 +2319,11 @@ def _load_deepseek4_dspark_drafter(
         )
     args = ModelArgs.from_dict(target_config_dict)
     n = int(args.num_hidden_layers)
-    if list(layer_ids) != sorted(set(layer_ids)) or layer_ids[-1] >= n:
+    if (
+        list(layer_ids) != sorted(set(layer_ids))
+        or layer_ids[0] < 0
+        or layer_ids[-1] >= n
+    ):
         raise ValueError(
             f"{draft_gguf_path}: dspark.target_layer_ids {layer_ids} must be "
             f"strictly increasing and < {n}"
@@ -2369,6 +2384,210 @@ def _load_deepseek4_dspark_drafter(
     log("[mtp] dspark drafter bound; target capture layers wired")
     _patch_draft_head_quantized(drafter)
     _stamp_mtp_width_cap(drafter, "deepseek_v4", target=target, log=log)
+    return drafter
+
+
+def _load_deepseek41_dspark_drafter(
+    draft_gguf_path: str,
+    target,
+    target_config_dict: dict,
+    *,
+    zero_copy: bool = True,
+    log=loadlog.verbose_print,
+    target_gguf_path: str | None = None,
+):
+    """Build, load, and bind the DeepSeek-V4.1 DSpark drafter."""
+    from dataclasses import replace as _replace
+
+    from gmlx.models.deepseek_v4.model import install_gemv_row_fusion
+    from gmlx.models.deepseek_v41.dspark import (
+        DeepseekV41DSparkConfig,
+        DeepseekV41DSparkDrafter,
+    )
+    from gmlx.models.deepseek_v41.model import ModelArgs, ensure_registered
+
+    ensure_registered()
+    active_before = _active_now()
+    arrays, kquant_meta, d_arch, meta, _shapes = load_gguf_wire_bytes(
+        draft_gguf_path, zero_copy=zero_copy
+    )
+    note_cross_checkpoint_drafter(
+        draft_gguf_path, meta, target_gguf_path, log=log
+    )
+    if d_arch == "dflash":
+        container = dflash_container(arrays)
+        if container != "dspark":
+            raise ValueError(
+                f"{draft_gguf_path}: this dflash GGUF holds the {container} "
+                "drafter, which a deepseek_v41 target cannot drive"
+            )
+        arrays, kquant_meta, meta = normalize_dflash_arrays(
+            arrays, kquant_meta, meta
+        )
+        d_arch = "deepseek4-dspark"
+    if d_arch != "deepseek4-dspark":
+        raise ValueError(
+            f"{draft_gguf_path}: expected a dflash or deepseek4-dspark "
+            f"drafter GGUF for a deepseek_v41 target, got arch {d_arch!r}"
+        )
+    _note_codec_ignored("dspark")
+
+    stage_indices = [
+        int(n.split(".")[1]) for n in arrays if n.startswith("mtp.")
+    ]
+    if not stage_indices:
+        raise ValueError(
+            f"{draft_gguf_path}: no mtp.* stage tensors found in dspark drafter"
+        )
+    n_stages = 1 + max(stage_indices)
+    draft_len = int(_dspark_meta(meta, "block_size", 5))
+    layer_ids = tuple(
+        int(i) for i in (_dspark_meta(meta, "target_layer_ids") or ())
+    )
+    noise_token_id = _dspark_meta(meta, "noise_token_id")
+    if not layer_ids or noise_token_id is None:
+        raise ValueError(
+            f"{draft_gguf_path}: dspark target_layers / noise_token_id "
+            "metadata missing"
+        )
+    target_args = ModelArgs.from_dict(target_config_dict)
+    n_target = int(target_args.num_hidden_layers)
+    if (
+        list(layer_ids) != sorted(set(layer_ids))
+        or layer_ids[0] < 0
+        or layer_ids[-1] >= n_target
+    ):
+        raise ValueError(
+            f"{draft_gguf_path}: dspark target_layers {layer_ids} must be "
+            f"strictly increasing in [0, {n_target})"
+        )
+
+    n_exp = read_int(meta, "dflash.expert_count") or target_args.n_routed_experts
+    n_used = (
+        read_int(meta, "dflash.expert_used_count")
+        or target_args.num_experts_per_tok
+    )
+    moe_inter = (
+        read_int(meta, "dflash.expert_feed_forward_length")
+        or read_int(meta, "dflash.feed_forward_length")
+        or target_args.moe_intermediate_size
+    )
+    n_shared = read_int(meta, "dflash.expert_shared_count")
+    if n_shared is None:
+        n_shared = target_args.n_shared_experts
+    scale = meta.get("dflash.expert_weights_scale")
+    norm_topk = meta.get("dflash.expert_weights_norm")
+    clamp = meta.get("dflash.swiglu_clamp_exp")
+    if isinstance(clamp, (list, tuple)):
+        clamp = float(clamp[0]) if clamp else None
+    elif clamp is not None and hasattr(clamp, "reshape"):
+        vals = list(clamp.reshape(-1))
+        clamp = float(vals[0]) if vals else None
+    stage_args = _replace(
+        target_args,
+        num_hidden_layers=n_stages,
+        n_routed_experts=int(n_exp),
+        num_experts_per_tok=int(n_used),
+        moe_intermediate_size=int(moe_inter),
+        n_shared_experts=int(n_shared),
+        routed_scaling_factor=(
+            float(scale) if scale is not None else target_args.routed_scaling_factor
+        ),
+        norm_topk_prob=(
+            bool(norm_topk) if norm_topk is not None else target_args.norm_topk_prob
+        ),
+        swiglu_limit=(
+            float(clamp) if clamp is not None else target_args.swiglu_limit
+        ),
+        compress_ratios=[0] * n_stages,
+        kv_source_layers=[],
+        index_key_layers=[],
+        index_source_layers=[],
+        candidate_source_layer=-1,
+        candidate_topk_blocks=0,
+        candidate_block_size=0,
+        engram_layer_ids=[],
+        engram_table_rows=[],
+        engram_primes=[],
+        engram_offsets=[],
+        engram_multipliers=[],
+        engram_token_map=None,
+        vision_router_bias=False,
+    )
+
+    sample_from_anchor = bool(meta.get("dflash.sample_from_anchor", True))
+    has_conf = bool(
+        meta.get("dflash.has_confidence_head", True)
+        and any("confidence_head.proj" in k for k in arrays)
+    )
+    native_total, block_total = _drafter_block_depths(draft_len + 1)
+    drafter = DeepseekV41DSparkDrafter(
+        DeepseekV41DSparkConfig(
+            text=stage_args,
+            n_stages=n_stages,
+            draft_len=draft_len,
+            noise_token_id=int(noise_token_id),
+            target_layer_ids=layer_ids,
+            markov_rank=int(_dspark_meta(meta, "markov_rank", 256)),
+            block_size=block_total,
+            native_block_size=native_total,
+            sample_from_anchor=sample_from_anchor,
+            has_confidence_head=has_conf,
+        )
+    )
+    log(
+        f"[mtp] drafter: deepseek41 dspark stages={n_stages} "
+        f"draft_len={draft_len} experts={n_exp} topk={n_used} "
+        f"targets={layer_ids} block_total={block_total} "
+        f"window={stage_args.sliding_window}"
+    )
+
+    d_weights, d_meta, d_stats = remap_deepseek4_dspark_arrays(
+        arrays,
+        kquant_meta,
+        n_stages=n_stages,
+        o_groups=stage_args.o_groups,
+        o_lora_rank=stage_args.o_lora_rank,
+    )
+    log(f"[mtp] drafter remap: {d_stats}")
+
+    _install_and_load(
+        drafter,
+        d_weights,
+        d_meta,
+        log=log,
+        sanitize=False,
+        fp32_keep=_FP32_KEEP_BY_MODEL_TYPE["deepseek_v41"]
+        + ("confidence_proj.",),
+        source_key=weights_source_key(draft_gguf_path),
+        active_before=active_before,
+    )
+
+    class _StageView:
+        layers = [s.block for s in drafter.stages]
+
+    n_rf = install_gemv_row_fusion(_StageView())
+    if n_rf:
+        log(f"[mtp] drafter gemv row fusion on {n_rf} projection groups")
+
+    drafter.bind(target)
+
+    lm = getattr(target, "language_model", target)
+    if not hasattr(lm, "_dspark_capture"):
+        raise RuntimeError(
+            "DSpark drafter needs a DeepseekV41SpecLM target (with the "
+            f"_dspark_capture seam); got {type(lm).__name__}"
+        )
+    lm._dspark_capture = layer_ids
+
+    from .drafter_protocol import validate_drafter
+
+    validate_drafter(drafter)
+    log("[mtp] deepseek41 dspark drafter bound; target capture layers wired")
+    _patch_draft_head_quantized(drafter)
+    _stamp_mtp_width_cap(
+        drafter, "deepseek_v41", target=target, measured_cap=2, log=log
+    )
     return drafter
 
 
@@ -2638,6 +2857,7 @@ def _load_hy_v4_flash_dfly2_drafter(
 # muse_glimmer's drafter is always a DFlash companion.
 _COMPANION_REQUIRED_HINTS = {
     "deepseek_v4": "arch deepseek4-dspark or deepseek4_mtp_support",
+    "deepseek_v41": "arch dflash (DSpark)",
     "qwen4_exp": "arch qwen4exp-mtp, or a llama.cpp mtp-*.gguf sidecar",
     "muse_glimmer": "arch dflash",
     "hy_v4": "arch hy_v4_dfly2",
@@ -2722,6 +2942,11 @@ def _load_assistant_drafter(draft_gguf_path: str, model, text_config_dict: dict,
     kind = _assistant_kind(text_config_dict.get("model_type"), draft_gguf_path)
     if kind == "deepseek4":
         return _load_deepseek4_mtp_drafter(
+            draft_gguf_path, model, text_config_dict, zero_copy=zero_copy, log=log,
+            target_gguf_path=target_gguf_path,
+        )
+    if kind == "deepseek41":
+        return _load_deepseek41_dspark_drafter(
             draft_gguf_path, model, text_config_dict, zero_copy=zero_copy, log=log,
             target_gguf_path=target_gguf_path,
         )
@@ -2886,8 +3111,9 @@ def load_mtp_model(
             hf_weights,
             hf_kquant_meta,
             log=_log,
-            sanitize=(_mt in ("deepseek_v4", "deepseek_v4_vl", "hy_v3",
-                              "glm5_next", "hy_v4_flash", "inkling2")),
+            sanitize=(_mt in ("deepseek_v4", "deepseek_v4_vl", "deepseek_v41",
+                              "deepseek_v41_vl", "hy_v3", "glm5_next",
+                              "hy_v4_flash", "inkling2")),
             no_alias=owned_names,
             fp32_keep=_FP32_KEEP_BY_MODEL_TYPE.get(_mt, ()),
             fp32_cast=_FP32_CAST_BY_MODEL_TYPE.get(_mt, ()),
@@ -3013,7 +3239,7 @@ def _arm_spec_target(model, text_config_dict: dict, *, log) -> None:
         log(f"[patch] qwen4_exp: fused GDN decode on {counts['gdn_fused']} "
             f"layers, verify on {counts['gdn_fused_verify']}, b/a cat on "
             f"{counts['gdn_ba_cat']}")
-    elif mt == "inkling2":
+    elif mt in ("inkling2", "deepseek_v4", "deepseek_v41"):
         # The text MTP load skips install_view_rebinds; idempotent after
         # the VLM load ran it.
         from gmlx.load.loader import install_row_fusion

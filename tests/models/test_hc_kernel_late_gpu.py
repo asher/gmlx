@@ -86,6 +86,7 @@ def test_a_one_row_kernel_missing_at_import_is_built_on_first_use(monkeypatch, n
 
 
 def test_the_one_row_route_is_offered_when_its_kernels_can_be_built(monkeypatch):
+    monkeypatch.setattr(hc_mod, "_KQ_HC", False)
     names = ["_hc_front_reduce_kernel", "_hc_front_expand_reduce_kernel", "_hc_sinkhorn_collapse_m1_kernel",
              "_hc_sinkhorn_collapse_lag_kernel", "_hc_expand_m1_kernel"]
     for n in names:

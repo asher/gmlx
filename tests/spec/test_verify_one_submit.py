@@ -235,7 +235,7 @@ def test_the_round_submits_resolve_per_model_and_drafter(monkeypatch):
     models = pathlib.Path(gmlx.__file__).parent / "models"
     slots = sorted(p.parent.name for p in models.glob("*/model.py")
                    if "\n_VERIFY_LAYER_HOOK = None" in p.read_text())
-    assert slots == ["hy_v4", "hy_v4_flash", "qwen4_exp"]
+    assert slots == ["deepseek_v41", "hy_v4", "hy_v4_flash", "qwen4_exp"]
 
     monkeypatch.setattr(vs, "_ON", True)
     monkeypatch.setattr(vs, "_MARKS", None)
@@ -284,11 +284,23 @@ def test_the_round_submits_resolve_per_model_and_drafter(monkeypatch):
     q4, _ = q4_lm(True)
     assert resolve(q4, Plain()) == (
         True, frozenset({1, 12}), 1, False, False, False)
+    from test_deepseek_v41_dspark import _drafter_cfg, _target_args
+    from gmlx.models.deepseek_v41.dspark import DeepseekV41DSparkDrafter
+    from gmlx.models.deepseek_v41.mtp import DeepseekV41SpecLM
+
+    v41_args = _target_args()
+    v41_lm = DeepseekV41SpecLM(v41_args)
+    v41_drf = DeepseekV41DSparkDrafter(_drafter_cfg(v41_args))
+    assert resolve(v41_lm, v41_drf) == (
+        True, frozenset({1, 2, 4, 8, 16, 32}), 1, True, True, True)
+    assert resolve(v41_lm, Plain()) == (
+        False, frozenset({1, 12}), 0, False, False, False)
 
     pairs = [(flash, flash_drafter(flash.args)), (hy4, hy4_drafter(hy4.args)),
-             (q4, Plain()), (flash, Plain()), (hy4, Plain())]
-    for value, want in (("1", [True, True, True, False, False]),
-                        ("0", [False] * 5)):
+             (v41_lm, v41_drf), (q4, Plain()), (flash, Plain()), (hy4, Plain()),
+             (v41_lm, Plain())]
+    for value, want in (("1", [True, True, True, True, False, False, False]),
+                        ("0", [False] * 7)):
         monkeypatch.setattr(sp, "_VERIFY_STREAM", int(value))
         assert [resolve(lm, d)[-1] for lm, d in pairs] == want, value
 

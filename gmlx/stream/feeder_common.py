@@ -366,7 +366,8 @@ def swapped_weights(entry: dict, views: dict, slot_owner=None):
         # A compiled verify body would freeze the weights bound here.
         q4.invalidate_verify_compile(block=True)
     for name in ("gmlx.models.inkling2.records",
-                 "gmlx.models.hy_v4_flash.records"):
+                 "gmlx.models.hy_v4_flash.records",
+                 "gmlx.models.deepseek_v41.records"):
         recs = sys.modules.get(name)
         if recs is not None and not recs._BLOCKED[0]:
             # Recorded layers would freeze them too.

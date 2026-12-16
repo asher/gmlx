@@ -21,10 +21,14 @@ try:
     _KQ_HC = hasattr(_kq, "hc_front_reduce") and os.environ.get(
         "GMLX_HC_KQ", "1") != "0"
     _KQ_HC_CYCLE = _KQ_HC and hasattr(_kq, "hc_front_expand_collapse")
+    _KQ_HC_LAG = _KQ_HC and hasattr(_kq, "hc_sinkhorn_collapse_lag")
+    _KQ_HC_LAG_CYCLE = _KQ_HC and hasattr(_kq, "hc_front_expand_collapse_lag")
 except ImportError:
     _kq = None
     _KQ_HC = False
     _KQ_HC_CYCLE = False
+    _KQ_HC_LAG = False
+    _KQ_HC_LAG_CYCLE = False
 
 
 def _hc_fused_cycle() -> bool:
@@ -33,6 +37,13 @@ def _hc_fused_cycle() -> bool:
     Read on every call, never cached, so a toggle harness can flip it
     mid-process."""
     return os.environ.get("GMLX_HC_FUSED_CYCLE", "0") == "1"
+
+
+def _hc_fused_lag_cycle() -> bool:
+    """Gate for the single-dispatch K-split lagged hyper-connection cycle,
+    on by default when kq provides hc_front_expand_collapse_lag. Setting
+    GMLX_HC_FUSED_CYCLE=0 forces the two-kernel pair."""
+    return os.environ.get("GMLX_HC_FUSED_CYCLE", "1") != "0"
 
 
 def _make_hc_sinkhorn_collapse_kernel():
@@ -340,6 +351,620 @@ def fn_transposed(hc) -> mx.array:
     return fn_t
 
 
+_HC_WIDE_FUSED_ENABLED = os.environ.get("GMLX_HC_WIDE_FUSED", "1") != "0"
+
+
+def _make_hc_front_wide_kernel():
+    """Prefill-width HC front: BF16/FP16 x [M, HC*D] @ fn^T [HC*D, 24] -> f32
+    mixes_raw + sumsq in one pass over x without a full float32 cast."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+
+    source = """
+        uint tid = thread_position_in_threadgroup.x;
+        uint tg = threadgroup_position_in_grid.x;
+        uint sg = tid >> 5;
+        uint M = uint(meta[0]);
+        uint tg_row = tg * 32;
+        constexpr uint K = uint(HC) * uint(D);
+        constexpr uint MIX = 24;
+        constexpr uint LD = 36;
+
+        threadgroup float X_s[32 * LD];
+        threadgroup float F_s[MIX * LD];
+        threadgroup float S_s[32 * 4];
+
+        simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        const uint xr = tid >> 2;
+        const uint xc = (tid & 3) << 3;
+        const bool x_valid = (tg_row + xr) < M;
+        const device T* x_ptr = x_in + size_t(tg_row + xr) * size_t(K) + xc;
+        const uint fr = tid >> 2;
+        const uint fc = (tid & 3) << 3;
+        const device float* f_ptr = fn + size_t(fr) * size_t(K) + fc;
+
+        float ssq = 0.0f;
+        for (uint k0 = 0; k0 < K; k0 += 32) {
+            if (x_valid) {
+                const device vec<T, 4>* xp = (const device vec<T, 4>*)(x_ptr + k0);
+                float4 v0 = float4(xp[0]);
+                float4 v1 = float4(xp[1]);
+                *(threadgroup float4*)(X_s + xr * LD + xc) = v0;
+                *(threadgroup float4*)(X_s + xr * LD + xc + 4) = v1;
+                ssq += dot(v0, v0) + dot(v1, v1);
+            } else {
+                *(threadgroup float4*)(X_s + xr * LD + xc) = float4(0.0f);
+                *(threadgroup float4*)(X_s + xr * LD + xc + 4) = float4(0.0f);
+            }
+            if (tid < 96) {
+                const device float4* fp = (const device float4*)(f_ptr + k0);
+                *(threadgroup float4*)(F_s + fr * LD + fc) = fp[0];
+                *(threadgroup float4*)(F_s + fr * LD + fc + 4) = fp[1];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < 32; kk += 8) {
+                simdgroup_float8x8 a;
+                simdgroup_load(a, X_s + sg * 8 * LD + kk, LD);
+                simdgroup_float8x8 b0, b1, b2;
+                simdgroup_load(b0, F_s + 0 * LD + kk, LD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc0, a, b0, acc0);
+                simdgroup_load(b1, F_s + 8 * LD + kk, LD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc1, a, b1, acc1);
+                simdgroup_load(b2, F_s + 16 * LD + kk, LD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc2, a, b2, acc2);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        S_s[xr * 4 + (tid & 3)] = ssq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32 && (tg_row + tid) < M) {
+            sumsq[tg_row + tid] = S_s[tid * 4 + 0] + S_s[tid * 4 + 1]
+                                + S_s[tid * 4 + 2] + S_s[tid * 4 + 3];
+        }
+
+        if (tg_row + 32 <= M) {
+            device float* dst = mixes_raw + size_t(tg_row + sg * 8) * MIX;
+            simdgroup_store(acc0, dst + 0, MIX);
+            simdgroup_store(acc1, dst + 8, MIX);
+            simdgroup_store(acc2, dst + 16, MIX);
+        } else {
+            simdgroup_store(acc0, X_s + sg * 8 * MIX + 0, MIX);
+            simdgroup_store(acc1, X_s + sg * 8 * MIX + 8, MIX);
+            simdgroup_store(acc2, X_s + sg * 8 * MIX + 16, MIX);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint n_elem = (M - tg_row) * MIX;
+            device float* dst = mixes_raw + size_t(tg_row) * MIX;
+            for (uint idx = tid; idx < n_elem; idx += 128) {
+                dst[idx] = X_s[idx];
+            }
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="hc_front_wide_sg8x8",
+        header="#include <metal_simdgroup_matrix>\n",
+        input_names=["x_in", "fn", "meta"],
+        output_names=["mixes_raw", "sumsq"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+_hc_front_wide_kernel = _make_hc_front_wide_kernel()
+
+
+def _make_hc_front_wide_mma_kernel():
+    """Prefill-width HC front using 128B-coalesced 2-stream tiles and
+    two-term (hi + lo) simdgroup_matrix<T, 8, 8> -> float32 accumulators."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+
+    source = """
+        uint tid = thread_position_in_threadgroup.x;
+        uint tg = threadgroup_position_in_grid.x;
+        uint sg = tid >> 5;
+        uint M = uint(meta[0]);
+        uint tg_row = tg * 16;
+        constexpr uint K = 4 * uint(D);
+        constexpr uint MIX = 24;
+        constexpr uint BD = 64;
+        constexpr uint LD = 136;
+
+        alignas(16) threadgroup T X_s[16 * LD];
+        alignas(16) threadgroup T F_hi[MIX * LD];
+        alignas(16) threadgroup T F_lo[MIX * LD];
+        threadgroup float S_s[16 * 8];
+
+        simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        using T4 = vec<T, 4>;
+        const uint xr = tid >> 3;
+        const uint xc = (tid & 7) << 3;
+        const uint r = tg_row + xr;
+        const bool r_valid = r < M;
+        const device T* x_ptr = x_in + size_t(r) * size_t(K) + xc;
+
+        float ssq = 0.0f;
+        const uint sg_m = sg >> 1;
+        const uint sg_k = (sg & 1) * 64;
+
+        uint f_step = 0;
+        for (uint d0 = 0; d0 < uint(D); d0 += BD) {
+            #pragma unroll
+            for (uint half_s = 0; half_s < 2; ++half_s) {
+                T4 a0 = T4(0), a1 = T4(0), b0 = T4(0), b1 = T4(0);
+                if (r_valid) {
+                    const device T4* p0 = (const device T4*)(
+                        x_ptr + size_t(half_s * 2 + 0) * size_t(D) + d0);
+                    const device T4* p1 = (const device T4*)(
+                        x_ptr + size_t(half_s * 2 + 1) * size_t(D) + d0);
+                    a0 = p0[0]; a1 = p0[1];
+                    b0 = p1[0]; b1 = p1[1];
+                    float4 fa0 = float4(a0), fa1 = float4(a1);
+                    float4 fb0 = float4(b0), fb1 = float4(b1);
+                    ssq += dot(fa0, fa0) + dot(fa1, fa1)
+                         + dot(fb0, fb0) + dot(fb1, fb1);
+                }
+                *(threadgroup T4*)(X_s + xr * LD + xc + 0) = a0;
+                *(threadgroup T4*)(X_s + xr * LD + xc + 4) = a1;
+                *(threadgroup T4*)(X_s + xr * LD + 64 + xc + 0) = b0;
+                *(threadgroup T4*)(X_s + xr * LD + 64 + xc + 4) = b1;
+
+                const device T4* fbase_hi = (const device T4*)(
+                    fn_pack + size_t(f_step) * (2 * MIX * 128));
+                const device T4* fbase_lo = fbase_hi + (MIX * 32);
+                #pragma unroll
+                for (uint p = 0; p < 3; ++p) {
+                    uint fr = p * 8 + (tid >> 4);
+                    uint fc = (tid & 15) << 3;
+                    const device T4* fhp = fbase_hi + (fr * 32 + (fc >> 2));
+                    const device T4* flp = fbase_lo + (fr * 32 + (fc >> 2));
+                    *(threadgroup T4*)(F_hi + fr * LD + fc) = fhp[0];
+                    *(threadgroup T4*)(F_hi + fr * LD + fc + 4) = fhp[1];
+                    *(threadgroup T4*)(F_lo + fr * LD + fc) = flp[0];
+                    *(threadgroup T4*)(F_lo + fr * LD + fc + 4) = flp[1];
+                }
+                f_step += 1;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                #pragma unroll
+                for (uint kk = 0; kk < 64; kk += 8) {
+                    simdgroup_matrix<T, 8, 8> ma, mb0, mb1, mb2;
+                    simdgroup_load(ma, X_s + sg_m * 8 * LD + sg_k + kk, LD);
+                    simdgroup_load(mb0, F_hi + 0 * LD + sg_k + kk, LD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
+                    simdgroup_load(mb1, F_hi + 8 * LD + sg_k + kk, LD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
+                    simdgroup_load(mb2, F_hi + 16 * LD + sg_k + kk, LD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc2, ma, mb2, acc2);
+                    simdgroup_load(mb0, F_lo + 0 * LD + sg_k + kk, LD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
+                    simdgroup_load(mb1, F_lo + 8 * LD + sg_k + kk, LD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
+                    simdgroup_load(mb2, F_lo + 16 * LD + sg_k + kk, LD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc2, ma, mb2, acc2);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        S_s[xr * 8 + (tid & 7)] = ssq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 16 && (tg_row + tid) < M) {
+            float st = 0.0f;
+            for (int j = 0; j < 8; ++j) st += S_s[tid * 8 + j];
+            sumsq[tg_row + tid] = st;
+        }
+
+        threadgroup float* red = (threadgroup float*)X_s;
+        uint base_off = (sg & 1) * (16 * MIX) + sg_m * 8 * MIX;
+        simdgroup_store(acc0, red + base_off + 0, MIX);
+        simdgroup_store(acc1, red + base_off + 8, MIX);
+        simdgroup_store(acc2, red + base_off + 16, MIX);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint n_elem = min(16u, M - tg_row) * MIX;
+        device float* dst = mixes_raw + size_t(tg_row) * MIX;
+        for (uint idx = tid; idx < n_elem; idx += 128) {
+            dst[idx] = red[idx] + red[16 * MIX + idx];
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="hc_front_wide_mma",
+        header="#include <metal_simdgroup_matrix>\n",
+        input_names=["x_in", "fn_pack", "meta"],
+        output_names=["mixes_raw", "sumsq"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+def _make_hc_expand_lag_front_wide_kernel():
+    """Fused prefill expand + lagged collapse + two-term front reduction in
+    one pass over residual streams so h_out is written once and never re-read."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+
+    source = """
+        uint tid = thread_position_in_threadgroup.x;
+        uint tg = threadgroup_position_in_grid.x;
+        uint sg = tid >> 5;
+        uint M = uint(meta[0]);
+        uint tg_row = tg * 16;
+        constexpr uint K = 4 * uint(D);
+        constexpr uint MIX = 24;
+        constexpr uint BD = 64;
+        constexpr uint LD = 136;
+
+        alignas(16) threadgroup T X_s[16 * LD];
+        alignas(16) threadgroup T F_hi[MIX * LD];
+        alignas(16) threadgroup T F_lo[MIX * LD];
+        threadgroup float S_s[16 * 8];
+        threadgroup float CS_s[16 * 8];
+
+        simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        using T4 = vec<T, 4>;
+        const uint xr = tid >> 3;
+        const uint xc = (tid & 7) << 3;
+        const uint r = tg_row + xr;
+        const bool r_valid = r < M;
+
+        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+        float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+        float c00 = 0.0f, c01 = 0.0f, c02 = 0.0f, c03 = 0.0f;
+        float c10 = 0.0f, c11 = 0.0f, c12 = 0.0f, c13 = 0.0f;
+        float c20 = 0.0f, c21 = 0.0f, c22 = 0.0f, c23 = 0.0f;
+        float c30 = 0.0f, c31 = 0.0f, c32 = 0.0f, c33 = 0.0f;
+        if (r_valid) {
+            const uint pb = r * 4, cb = r * 16;
+            p0 = post_in[pb + 0]; p1 = post_in[pb + 1];
+            p2 = post_in[pb + 2]; p3 = post_in[pb + 3];
+            q0 = pre_in[pb + 0];  q1 = pre_in[pb + 1];
+            q2 = pre_in[pb + 2];  q3 = pre_in[pb + 3];
+            c00 = comb_in[cb + 0];  c01 = comb_in[cb + 1];
+            c02 = comb_in[cb + 2];  c03 = comb_in[cb + 3];
+            c10 = comb_in[cb + 4];  c11 = comb_in[cb + 5];
+            c12 = comb_in[cb + 6];  c13 = comb_in[cb + 7];
+            c20 = comb_in[cb + 8];  c21 = comb_in[cb + 9];
+            c22 = comb_in[cb + 10]; c23 = comb_in[cb + 11];
+            c30 = comb_in[cb + 12]; c31 = comb_in[cb + 13];
+            c32 = comb_in[cb + 14]; c33 = comb_in[cb + 15];
+        }
+
+        const device T* xs_ptr = x_sub + size_t(r) * size_t(D) + xc;
+        const device T* rr_ptr = resid + size_t(r) * size_t(K) + xc;
+        device T* ho_ptr = h_out + size_t(r) * size_t(K) + xc;
+        device T* co_ptr = col_out + size_t(r) * size_t(D) + xc;
+
+        float ssq = 0.0f;
+        float cssq = 0.0f;
+        const uint sg_m = sg >> 1;
+        const uint sg_k = (sg & 1) * 64;
+
+        uint f_step = 0;
+        for (uint d0 = 0; d0 < uint(D); d0 += BD) {
+            T4 h_s0_0 = T4(0), h_s0_1 = T4(0), h_s1_0 = T4(0), h_s1_1 = T4(0);
+            T4 h_s2_0 = T4(0), h_s2_1 = T4(0), h_s3_0 = T4(0), h_s3_1 = T4(0);
+            if (r_valid) {
+                const device T4* xp = (const device T4*)(xs_ptr + d0);
+                float4 xv0 = float4(xp[0]), xv1 = float4(xp[1]);
+                const device T4* r0p = (const device T4*)(rr_ptr + 0 * size_t(D) + d0);
+                const device T4* r1p = (const device T4*)(rr_ptr + 1 * size_t(D) + d0);
+                const device T4* r2p = (const device T4*)(rr_ptr + 2 * size_t(D) + d0);
+                const device T4* r3p = (const device T4*)(rr_ptr + 3 * size_t(D) + d0);
+                float4 r00 = float4(r0p[0]), r01 = float4(r0p[1]);
+                float4 r10 = float4(r1p[0]), r11 = float4(r1p[1]);
+                float4 r20 = float4(r2p[0]), r21 = float4(r2p[1]);
+                float4 r30 = float4(r3p[0]), r31 = float4(r3p[1]);
+
+                float4 e00 = fma(float4(p0), xv0, fma(float4(c00), r00,
+                             fma(float4(c10), r10, fma(float4(c20), r20, float4(c30) * r30))));
+                float4 e01 = fma(float4(p0), xv1, fma(float4(c00), r01,
+                             fma(float4(c10), r11, fma(float4(c20), r21, float4(c30) * r31))));
+                float4 e10 = fma(float4(p1), xv0, fma(float4(c01), r00,
+                             fma(float4(c11), r10, fma(float4(c21), r20, float4(c31) * r30))));
+                float4 e11 = fma(float4(p1), xv1, fma(float4(c01), r01,
+                             fma(float4(c11), r11, fma(float4(c21), r21, float4(c31) * r31))));
+                float4 e20 = fma(float4(p2), xv0, fma(float4(c02), r00,
+                             fma(float4(c12), r10, fma(float4(c22), r20, float4(c32) * r30))));
+                float4 e21 = fma(float4(p2), xv1, fma(float4(c02), r01,
+                             fma(float4(c12), r11, fma(float4(c22), r21, float4(c32) * r31))));
+                float4 e30 = fma(float4(p3), xv0, fma(float4(c03), r00,
+                             fma(float4(c13), r10, fma(float4(c23), r20, float4(c33) * r30))));
+                float4 e31 = fma(float4(p3), xv1, fma(float4(c03), r01,
+                             fma(float4(c13), r11, fma(float4(c23), r21, float4(c33) * r31))));
+
+                h_s0_0 = T4(e00); h_s0_1 = T4(e01);
+                h_s1_0 = T4(e10); h_s1_1 = T4(e11);
+                h_s2_0 = T4(e20); h_s2_1 = T4(e21);
+                h_s3_0 = T4(e30); h_s3_1 = T4(e31);
+
+                device T4* h0p = (device T4*)(ho_ptr + 0 * size_t(D) + d0);
+                device T4* h1p = (device T4*)(ho_ptr + 1 * size_t(D) + d0);
+                device T4* h2p = (device T4*)(ho_ptr + 2 * size_t(D) + d0);
+                device T4* h3p = (device T4*)(ho_ptr + 3 * size_t(D) + d0);
+                h0p[0] = h_s0_0; h0p[1] = h_s0_1;
+                h1p[0] = h_s1_0; h1p[1] = h_s1_1;
+                h2p[0] = h_s2_0; h2p[1] = h_s2_1;
+                h3p[0] = h_s3_0; h3p[1] = h_s3_1;
+
+                float4 f00 = float4(h_s0_0), f01 = float4(h_s0_1);
+                float4 f10 = float4(h_s1_0), f11 = float4(h_s1_1);
+                float4 f20 = float4(h_s2_0), f21 = float4(h_s2_1);
+                float4 f30 = float4(h_s3_0), f31 = float4(h_s3_1);
+
+                ssq += dot(f00, f00) + dot(f01, f01) + dot(f10, f10) + dot(f11, f11)
+                     + dot(f20, f20) + dot(f21, f21) + dot(f30, f30) + dot(f31, f31);
+
+                float4 col0 = fma(float4(q0), f00, fma(float4(q1), f10,
+                              fma(float4(q2), f20, float4(q3) * f30)));
+                float4 col1 = fma(float4(q0), f01, fma(float4(q1), f11,
+                              fma(float4(q2), f21, float4(q3) * f31)));
+                cssq += dot(col0, col0) + dot(col1, col1);
+                device T4* cp = (device T4*)(co_ptr + d0);
+                cp[0] = T4(col0); cp[1] = T4(col1);
+            }
+
+            #pragma unroll
+            for (uint half_s = 0; half_s < 2; ++half_s) {
+                *(threadgroup T4*)(X_s + xr * LD + xc + 0) =
+                    (half_s == 0) ? h_s0_0 : h_s2_0;
+                *(threadgroup T4*)(X_s + xr * LD + xc + 4) =
+                    (half_s == 0) ? h_s0_1 : h_s2_1;
+                *(threadgroup T4*)(X_s + xr * LD + 64 + xc + 0) =
+                    (half_s == 0) ? h_s1_0 : h_s3_0;
+                *(threadgroup T4*)(X_s + xr * LD + 64 + xc + 4) =
+                    (half_s == 0) ? h_s1_1 : h_s3_1;
+
+                const device T4* fbase_hi = (const device T4*)(
+                    fn_pack + size_t(f_step) * (2 * MIX * 128));
+                const device T4* fbase_lo = fbase_hi + (MIX * 32);
+                #pragma unroll
+                for (uint p = 0; p < 3; ++p) {
+                    uint fr = p * 8 + (tid >> 4);
+                    uint fc = (tid & 15) << 3;
+                    const device T4* fhp = fbase_hi + (fr * 32 + (fc >> 2));
+                    const device T4* flp = fbase_lo + (fr * 32 + (fc >> 2));
+                    *(threadgroup T4*)(F_hi + fr * LD + fc) = fhp[0];
+                    *(threadgroup T4*)(F_hi + fr * LD + fc + 4) = fhp[1];
+                    *(threadgroup T4*)(F_lo + fr * LD + fc) = flp[0];
+                    *(threadgroup T4*)(F_lo + fr * LD + fc + 4) = flp[1];
+                }
+                f_step += 1;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                #pragma unroll
+                for (uint kk = 0; kk < 64; kk += 8) {
+                    simdgroup_matrix<T, 8, 8> ma, mb0, mb1, mb2;
+                    simdgroup_load(ma, X_s + sg_m * 8 * LD + sg_k + kk, LD);
+                    simdgroup_load(mb0, F_hi + 0 * LD + sg_k + kk, LD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
+                    simdgroup_load(mb1, F_hi + 8 * LD + sg_k + kk, LD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
+                    simdgroup_load(mb2, F_hi + 16 * LD + sg_k + kk, LD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc2, ma, mb2, acc2);
+                    simdgroup_load(mb0, F_lo + 0 * LD + sg_k + kk, LD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
+                    simdgroup_load(mb1, F_lo + 8 * LD + sg_k + kk, LD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
+                    simdgroup_load(mb2, F_lo + 16 * LD + sg_k + kk, LD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc2, ma, mb2, acc2);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        S_s[xr * 8 + (tid & 7)] = ssq;
+        CS_s[xr * 8 + (tid & 7)] = cssq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 16 && (tg_row + tid) < M) {
+            float st = 0.0f, ct = 0.0f;
+            for (int j = 0; j < 8; ++j) {
+                st += S_s[tid * 8 + j];
+                ct += CS_s[tid * 8 + j];
+            }
+            sumsq[tg_row + tid] = st;
+            col_ssq[tg_row + tid] = ct;
+        }
+
+        threadgroup float* red = (threadgroup float*)X_s;
+        uint base_off = (sg & 1) * (16 * MIX) + sg_m * 8 * MIX;
+        simdgroup_store(acc0, red + base_off + 0, MIX);
+        simdgroup_store(acc1, red + base_off + 8, MIX);
+        simdgroup_store(acc2, red + base_off + 16, MIX);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint n_elem = min(16u, M - tg_row) * MIX;
+        device float* dst = mixes_raw + size_t(tg_row) * MIX;
+        for (uint idx = tid; idx < n_elem; idx += 128) {
+            dst[idx] = red[idx] + red[16 * MIX + idx];
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="hc_expand_lag_front_wide",
+        header="#include <metal_simdgroup_matrix>\n",
+        input_names=["x_sub", "resid", "post_in", "comb_in", "pre_in", "fn_pack", "meta"],
+        output_names=["h_out", "col_out", "mixes_raw", "sumsq", "col_ssq"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+def _make_hc_lag_epi_wide_kernel():
+    """Sinkhorn on mixes_raw/sumsq plus RMSNorm scaling of col_in."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+
+    source = """
+        uint tid = thread_position_in_threadgroup.x;
+        uint row = threadgroup_position_in_grid.x;
+        uint lane = tid & 31;
+        uint sg = tid >> 5;
+        constexpr int MIX = 24;
+        constexpr int BASE_OFF = 8;
+        const float EPS = eps_buf[0];
+        const float NEPS = eps_buf[1];
+
+        if (sg == 0) {
+            const device float* mix = mixes_raw + size_t(row) * MIX;
+            device float* pre_out = pre + size_t(row) * 4;
+            device float* post_out = post + size_t(row) * 4;
+            device float* comb_out = comb + size_t(row) * 16;
+            const float factor = metal::rsqrt(sumsq[row] / float(4 * D) + NEPS);
+            const float pre_scale = scale[0] * factor;
+            const float post_scale = scale[1] * factor;
+            const float comb_scale = scale[2] * factor;
+            const float active = (lane < 4) ? 1.0f : 0.0f;
+            const uint llane = metal::min(lane, 3u);
+            float pre_z = mix[llane] * pre_scale + base[llane];
+            float post_z = mix[4 + llane] * post_scale + base[4 + llane];
+            if (lane < 4) {
+                pre_out[lane] = 1.0f / (1.0f + metal::fast::exp(-pre_z)) + EPS;
+                post_out[lane] = 2.0f / (1.0f + metal::fast::exp(-post_z));
+            }
+            float4 v = (*(const device float4*)(mix + BASE_OFF + llane * 4) * comb_scale
+                      + *(const device float4*)(base + BASE_OFF + llane * 4)) * active;
+            float row_max = metal::max(metal::max(v.x, v.y), metal::max(v.z, v.w));
+            float4 e = metal::fast::exp(v - row_max) * active;
+            float4 r = e * (1.0f / (e.x + e.y + e.z + e.w + EPS)) + EPS * active;
+            r *= 1.0f / (float4(simd_sum(r.x), simd_sum(r.y), simd_sum(r.z), simd_sum(r.w)) + EPS);
+            for (int it = 1; it < ITERS; ++it) {
+                r *= (1.0f / (r.x + r.y + r.z + r.w + EPS)) * active;
+                r *= 1.0f / (float4(simd_sum(r.x), simd_sum(r.y), simd_sum(r.z), simd_sum(r.w)) + EPS);
+            }
+            if (lane < 4) {
+                *(device float4*)(comb_out + lane * 4) = r;
+            }
+        }
+        using T4 = vec<T, 4>;
+        using W4 = vec<W, 4>;
+        const float inv = metal::rsqrt(col_ssq[row] / float(D) + NEPS);
+        const device T4* c4 = (const device T4*)(col_in + size_t(row) * uint(D));
+        const device W4* w4 = (const device W4*)w;
+        device T4* o4 = (device T4*)(x_out + size_t(row) * uint(D));
+        for (uint d4 = tid; d4 < uint(D) / 4; d4 += 256) {
+            o4[d4] = T4(float4(c4[d4]) * inv * float4(w4[d4]));
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="hc_lag_epi_wide",
+        input_names=[
+            "col_in", "col_ssq", "mixes_raw", "sumsq",
+            "scale", "base", "w", "eps_buf",
+        ],
+        output_names=["x_out", "pre", "post", "comb"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+_hc_front_wide_mma_kernel = _make_hc_front_wide_mma_kernel()
+_hc_expand_lag_front_wide_kernel = _make_hc_expand_lag_front_wide_kernel()
+_hc_lag_epi_wide_kernel = _make_hc_lag_epi_wide_kernel()
+_WIDE_MMA_PROBE: dict = {}
+_WIDE_META_M: dict = {}
+_WIDE_EPS_BUF: dict = {}
+
+
+def _wide_meta_m(m: int) -> mx.array:
+    arr = _WIDE_META_M.get(m)
+    if arr is None:
+        arr = mx.array([m], dtype=mx.int32)
+        if len(_WIDE_META_M) < 256:
+            _WIDE_META_M[m] = arr
+    return arr
+
+
+def _wide_eps_buf(hc_eps: float, norm_eps: float) -> mx.array:
+    key = (hc_eps, norm_eps)
+    arr = _WIDE_EPS_BUF.get(key)
+    if arr is None:
+        arr = mx.array([hc_eps, norm_eps], dtype=mx.float32)
+        if len(_WIDE_EPS_BUF) < 32:
+            _WIDE_EPS_BUF[key] = arr
+    return arr
+
+
+def _wide_mma_ok(dtype) -> bool:
+    """True when simdgroup_matrix<T, 8, 8> -> float32 compiles and matches
+    reference on this Metal GPU for ``dtype``."""
+    if (
+        not _HC_WIDE_FUSED_ENABLED
+        or dtype not in (mx.float16, mx.bfloat16)
+        or mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
+    ):
+        return False
+    ok = _WIDE_MMA_PROBE.get(dtype)
+    if ok is not None:
+        return ok
+    try:
+        k = _kern("_hc_front_wide_mma_kernel")
+        if k is None:
+            ok = False
+        else:
+            x = mx.ones((1, 16, 4, 64), dtype=dtype)
+            fn_hi = mx.ones((2, 1, 24, 128), dtype=dtype)
+            fn_lo = mx.full((2, 1, 24, 128), 0.25, dtype=dtype)
+            fn_p = mx.concatenate([fn_hi, fn_lo], axis=1)
+            meta = mx.array([16], dtype=mx.int32)
+            mixes, ssq = k(
+                inputs=[x, fn_p, meta],
+                template=[("T", dtype), ("D", 64)],
+                grid=(128, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(1, 16, 24), (1, 16, 1)],
+                output_dtypes=[mx.float32, mx.float32],
+            )
+            from gmlx.eval_guard import guard
+
+            guard.eval(mixes, ssq)
+            ok = (
+                abs(float(mixes[0, 0, 0].item()) - 320.0) < 1e-2
+                and abs(float(ssq[0, 0, 0].item()) - 256.0) < 1e-2
+            )
+    except Exception:  # noqa: BLE001 - GPU without bfloat16 simdgroup MMA
+        ok = False
+    _WIDE_MMA_PROBE[dtype] = ok
+    return ok
+
+
+def _fn_packed_wide(hc, dtype) -> mx.array:
+    """``hc.fn`` split into hi + residual lo in ``dtype`` and packed as
+    [2 * (D // 64), 2, 24, 128] for two-term wide MMA loads. Cached on the
+    module outside training."""
+    fn = hc.fn
+    D = fn.shape[1] // 4
+    hit = getattr(hc, "_fn_wide_pack", None)
+    if not hc.training and hit is not None and hit[0] is fn and hit[1] == dtype:
+        return hit[2]
+    fn_hi = fn.astype(dtype)
+    fn_lo = (fn - fn_hi.astype(mx.float32)).astype(dtype)
+
+    def _pack(a):
+        return (
+            a.reshape(24, 2, 2, D // 64, 64)
+            .transpose(3, 1, 0, 2, 4)
+            .reshape(2 * (D // 64), 24, 128)
+        )
+
+    packed = mx.contiguous(mx.stack([_pack(fn_hi), _pack(fn_lo)], axis=1))
+    if not hc.training:
+        mx.eval(packed)
+        hc._fn_wide_pack = (fn, dtype, packed)
+    return packed
+
+
 class HyperConnection(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -363,7 +988,10 @@ class HyperConnection(nn.Module):
                 _HC_M1_ENABLED
                 and self.hc_mult == 4
                 and (_KQ_HC or _kern("_hc_front_reduce_kernel") is not None)
-                and _kern("_hc_sinkhorn_collapse_lag_kernel") is not None
+                and (
+                (_KQ_HC and _KQ_HC_LAG)
+                or _kern("_hc_sinkhorn_collapse_lag_kernel") is not None
+            )
                 and mx.default_device() == mx.gpu
                 and (self.fn.shape[1] // self.hc_mult) % 1024 == 0
             )
@@ -379,13 +1007,58 @@ class HyperConnection(nn.Module):
         return (
             self._m1_ok
             and not self.training
-            and _kern("_hc_sinkhorn_collapse_lag_kernel") is not None
+            and (
+                (_KQ_HC and _KQ_HC_LAG)
+                or _kern("_hc_sinkhorn_collapse_lag_kernel") is not None
+            )
             and x.shape[0] * x.shape[1] > _HC_M1_MAX_ROWS
         )
 
     def front_wide(self, x):
-        """The front at prefill width: one GEMM over the f32 rows and one
-        norm pass. The per-row kernel rereads fn for every row."""
+        """The front at prefill width: fused BF16/FP16->f32 GEMM + sumsq in
+        one pass over ``x`` on Metal, or eager f32 matmul + norm fallback."""
+        B, L, H, D = x.shape
+        M = B * L
+        if (
+            _HC_WIDE_FUSED_ENABLED
+            and not self.training
+            and M > 16
+            and H == 4
+            and D > 0
+            and (H * D) % 32 == 0
+            and x.dtype in (mx.float16, mx.bfloat16)
+            and self.fn.dtype == mx.float32
+            and self.fn.shape == (24, 4 * D)
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        ):
+            if D % 64 == 0 and _wide_mma_ok(x.dtype):
+                k = _kern("_hc_front_wide_mma_kernel")
+                if k is not None:
+                    n_tg = (M + 15) // 16
+                    meta = _wide_meta_m(M)
+                    fn_pack = _fn_packed_wide(self, x.dtype)
+                    return k(
+                        inputs=[x, fn_pack, meta],
+                        template=[("T", x.dtype), ("D", D)],
+                        grid=(n_tg * 128, 1, 1),
+                        threadgroup=(128, 1, 1),
+                        output_shapes=[(B, L, (2 + H) * H), (B, L, 1)],
+                        output_dtypes=[mx.float32, mx.float32],
+                    )
+            k = _kern("_hc_front_wide_kernel")
+            if k is not None:
+                n_tg = (M + 31) // 32
+                meta = _wide_meta_m(M)
+                mixes, ssq = k(
+                    inputs=[x, self.fn, meta],
+                    template=[("T", x.dtype), ("HC", H), ("D", D)],
+                    grid=(n_tg * 128, 1, 1),
+                    threadgroup=(128, 1, 1),
+                    output_shapes=[(B, L, (2 + H) * H), (B, L, 1)],
+                    output_dtypes=[mx.float32, mx.float32],
+                )
+                return mixes, ssq
         y = x.astype(mx.float32).flatten(-2)
         ssq = mx.square(mx.linalg.norm(y, axis=-1, keepdims=True))
         if y.shape[-2] <= 16:
@@ -393,6 +1066,120 @@ class HyperConnection(nn.Module):
             # the per-row kernel runs each one alone.
             return mix_matmul(y, self.fn), ssq
         return y @ fn_transposed(self), ssq
+
+    def fused_lag_expand_wide(self, carry, norm_weight, pre_in):
+        """Prefill-width lagged front consuming the previous expand ``carry``
+        = (x_sub, residual, post, comb) in one pass over residual streams.
+        Returns (h, (normed_collapsed, pre, post, comb))."""
+        x_sub, resid, post_in, comb_in = carry
+        B, L, H, D = resid.shape
+        M = B * L
+        if (
+            _HC_WIDE_FUSED_ENABLED
+            and not self.training
+            and M > 16
+            and H == 4
+            and D > 0
+            and D % 64 == 0
+            and x_sub.shape == (B, L, D)
+            and post_in.shape == (B, L, H)
+            and comb_in.shape == (B, L, H, H)
+            and pre_in.shape == (B, L, H)
+            and norm_weight.shape == (D,)
+            and self.fn.shape == (24, 4 * D)
+            and self.scale.shape == (3,)
+            and self.base.shape == (24,)
+            and x_sub.dtype == resid.dtype
+            and norm_weight.dtype in (mx.float16, mx.bfloat16, mx.float32)
+            and self.fn.dtype == mx.float32
+            and post_in.dtype == mx.float32
+            and comb_in.dtype == mx.float32
+            and pre_in.dtype == mx.float32
+            and self.scale.dtype == mx.float32
+            and self.base.dtype == mx.float32
+            and _wide_mma_ok(x_sub.dtype)
+        ):
+            k_main = _kern("_hc_expand_lag_front_wide_kernel")
+            k_epi = _kern("_hc_lag_epi_wide_kernel")
+            if k_main is not None and k_epi is not None:
+                n_tg = (M + 15) // 16
+                meta = _wide_meta_m(M)
+                fn_pack = _fn_packed_wide(self, x_sub.dtype)
+                h, col, mixes, ssq, cssq = k_main(
+                    inputs=[x_sub, resid, post_in, comb_in, pre_in, fn_pack, meta],
+                    template=[("T", x_sub.dtype), ("D", D)],
+                    grid=(n_tg * 128, 1, 1),
+                    threadgroup=(128, 1, 1),
+                    output_shapes=[
+                        (B, L, H, D), (B, L, D), (B, L, 24), (B, L, 1), (B, L, 1),
+                    ],
+                    output_dtypes=[
+                        x_sub.dtype, x_sub.dtype, mx.float32, mx.float32, mx.float32,
+                    ],
+                )
+                eps_buf = _wide_eps_buf(self.hc_eps, self.norm_eps)
+                x, pre, post, comb = k_epi(
+                    inputs=[
+                        col, cssq, mixes, ssq, self.scale, self.base,
+                        norm_weight, eps_buf,
+                    ],
+                    template=[
+                        ("T", x_sub.dtype),
+                        ("W", norm_weight.dtype),
+                        ("D", D),
+                        ("ITERS", self.sinkhorn_iters),
+                    ],
+                    grid=(M * 256, 1, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[
+                        (B, L, D), (B, L, H), (B, L, H), (B, L, H, H),
+                    ],
+                    output_dtypes=[
+                        x_sub.dtype, mx.float32, mx.float32, mx.float32,
+                    ],
+                )
+                return h, (x, pre, post, comb)
+        if (
+            self.training
+            or mx.default_device() != mx.gpu
+            or not mx.metal.is_available()
+            or M == 0
+            or H != 4
+            or D <= 0
+            or D > 8192
+            or D % 8 != 0
+            or x_sub.shape != (B, L, D)
+            or post_in.shape != (B, L, H)
+            or comb_in.shape != (B, L, H, H)
+            or pre_in.shape != (B, L, H)
+            or norm_weight.shape != (D,)
+            or self.fn.shape != (24, 4 * D)
+            or self.scale.shape != (3,)
+            or self.base.shape != (24,)
+            or x_sub.dtype not in (mx.float16, mx.bfloat16)
+            or x_sub.dtype != resid.dtype
+            or norm_weight.dtype != x_sub.dtype
+            or self.fn.dtype != mx.float32
+            or post_in.dtype != mx.float32
+            or comb_in.dtype != mx.float32
+            or pre_in.dtype != mx.float32
+            or self.scale.dtype != mx.float32
+            or self.base.dtype != mx.float32
+        ):
+            h = hc_expand(x_sub, resid, post_in, comb_in)
+            y = h.astype(mx.float32)
+            z = mx.fast.rms_norm(y.flatten(-2), None, self.norm_eps)
+            mixes = z @ fn_transposed(self)
+            pre, post, comb = _hc_split_sinkhorn_ops(
+                mixes, self.scale, self.base, self.hc_mult,
+                self.sinkhorn_iters, self.hc_eps,
+            )
+            collapsed = (pre_in[..., None] * y).sum(axis=2).astype(h.dtype)
+            x = mx.fast.rms_norm(collapsed, norm_weight, self.norm_eps)
+            return h, (x, pre, post, comb)
+        h = hc_expand_m1(x_sub, resid, post_in, comb_in)
+        mixes_raw, ssq = self.front_wide(h)
+        return h, self.lag_collapse_m1(h, mixes_raw, ssq, norm_weight, pre_in)
 
     def _collapse_m1(self, x, mixes_raw, ssq, norm_weight):
         B, L, H, D = x.shape
@@ -458,6 +1245,11 @@ class HyperConnection(nn.Module):
         sublayer's ``pre_in`` (the V4.1 lag), sublayer RMSNorm folded in.
         Returns (normed_collapsed, pre, post, comb)."""
         B, L, H, D = x.shape
+        if _KQ_HC and _KQ_HC_LAG:
+            return _kq.hc_sinkhorn_collapse_lag(
+                x, mixes_raw, ssq, self.scale, self.base, norm_weight, pre_in,
+                iters=self.sinkhorn_iters, hc_eps=self.hc_eps,
+                norm_eps=self.norm_eps)
         return _kern("_hc_sinkhorn_collapse_lag_kernel")(
             inputs=[x, mixes_raw, ssq, self.scale, self.base, norm_weight,
                     pre_in],
@@ -475,6 +1267,20 @@ class HyperConnection(nn.Module):
             output_shapes=[(B, L, D), (B, L, H), (B, L, H), (B, L, H, H)],
             output_dtypes=[x.dtype, mx.float32, mx.float32, mx.float32],
         )
+
+    def fused_lag_expand(self, carry, norm_weight, pre_in):
+        """Step-2 lagged front: consume the previous cycle's pending expand
+        ``carry`` = (x_sub, residual, post, comb) and collapse with ``pre_in``.
+        Returns (h, (normed_collapsed, pre, post, comb))."""
+        if _KQ_HC and _KQ_HC_LAG_CYCLE and _hc_fused_lag_cycle():
+            x_sub, resid, post, comb = carry
+            h, x, pre_o, post_o, comb_o = _kq.hc_front_expand_collapse_lag(
+                x_sub, resid, post, comb, self.fn, self.scale, self.base,
+                norm_weight, pre_in, iters=self.sinkhorn_iters,
+                hc_eps=self.hc_eps, norm_eps=self.norm_eps)
+            return h, (x, pre_o, post_o, comb_o)
+        h, mixes_raw, ssq = self.front_expand_m1(carry)
+        return h, self.lag_collapse_m1(h, mixes_raw, ssq, norm_weight, pre_in)
 
     def fused_m1(self, x, norm_weight):
         """Two-dispatch M=1 front: front_reduce then sinkhorn+collapse with

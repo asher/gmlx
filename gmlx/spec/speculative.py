@@ -3076,7 +3076,19 @@ def stream_speculative(
             seed_kv = None
     seed_active = seed_kv is not None
     i = 0
+    from gmlx.gen import prefill_tail as _prefill_tail
     from gmlx.stream.table_readahead import plan_rows_ahead
+
+    if (
+        _prefill_tail.tail_model(model)
+        and isinstance(capture_limit, int)
+        and capture_limit > 0
+        and int(prompt.shape[0]) == 1
+        and prompt_cache
+    ):
+        _prefill_tail.arm_prefill_tail(
+            prompt_cache, n, keep=int(capture_limit) + 1
+        )
 
     with mx.stream(generation_stream):
         while i < body:

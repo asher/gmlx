@@ -128,9 +128,10 @@ def _armed_undo(kind, rejected):
         owned.set_undo_armed(False)
     assert cache.is_trimmable()
     assert cache.trim(rejected) == rejected
-    assert cache._mtp_undo is None
+    assert cache._mtp_undo is not None and cache._mtp_undo[1].shape[2] == 3 - rejected
     col = 16 - rejected
     seen = _seen(cache, _keys([col], [1], rows))
+    assert cache._mtp_undo is None
     truth = [_truth(list(range(p, col)), [0] * (col - p), col, 1)
              for p in (pads or [0])]
     return seen, truth
@@ -152,6 +153,43 @@ def test_an_admission_then_a_one_token_step_matches_a_single_row(body):
 def test_an_armed_verify_rollback_matches_a_single_row(kind, rejected):
     seen, truth = _armed_undo(kind, rejected)
     assert seen == truth, (kind, rejected)
+
+
+@pytest.mark.parametrize("kind", ["single", "batch"])
+def test_repeatable_armed_verify_rollback_matches_single_trim(kind):
+    """Two successive trims on one armed verify past a full window (including
+    when the first trim leaves k=1 and replays in place) land on the same
+    state as one trim of the sum, and _can_trim enforces the remaining depth."""
+    pads = None if kind == "single" else [0, 9]
+    rows = 1 if pads is None else 2
+    width = owned.MTP_UNDO_WIDTH
+    for first in range(1, width):
+        for second in range(1, width - first + 1):
+            cache = (owned.RotatingKVCache(max_size=W) if pads is None
+                     else owned.BatchRotatingKVCache(W, pads))
+            for cols, tags in ((list(range(12)), [0] * 12), ([12], [0])):
+                k = _keys(cols, tags, rows)
+                cache.update_and_fetch(k, k)
+            owned.set_undo_armed(True)
+            try:
+                cols = list(range(13, 13 + width))
+                tags = [0] * (width - first - second) + [99] * (first + second)
+                k = _keys(cols, tags, rows)
+                cache.update_and_fetch(k, k)
+            finally:
+                owned.set_undo_armed(False)
+            assert cache._can_trim(first)
+            assert not cache._can_trim(width + 1)
+            assert cache.trim(first) == first
+            rem = width - first
+            assert cache._can_trim(second)
+            assert not cache._can_trim(rem + 1)
+            assert cache.trim(second) == second
+            col = 13 + width - first - second
+            seen = _seen(cache, _keys([col], [1], rows))
+            truth = [_truth(list(range(p, col)), [0] * (col - p), col, 1)
+                     for p in (pads or [0])]
+            assert seen == truth, (kind, first, second)
 
 
 def test_a_trim_below_the_window_keeps_the_growing_buffer():

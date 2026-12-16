@@ -309,3 +309,62 @@ def test_lag_collapse_matches_reference(length):
     mx.eval(own)
     assert mx.abs(own.astype(mx.float32)
                   - ref_lag.astype(mx.float32)).max().item() > 1e-1
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("length", [17, 48])
+def test_wide_lag_expand_matches_reference(dtype, length):
+    """Prefill-width front_wide and fused_lag_expand_wide match the eager
+    reference on both aligned and unaligned row counts, on GPU and CPU."""
+    cfg = _Cfg()
+    cfg.hidden_size = 1024
+    mx.random.seed(53)
+    hc = HyperConnection(cfg)
+    hc.eval()
+    mix_rows = (2 + cfg.hc_mult) * cfg.hc_mult
+    hc.fn = (
+        mx.random.normal((mix_rows, cfg.hc_mult * cfg.hidden_size)) * 0.02
+    ).astype(mx.float32)
+    hc.base = (mx.random.normal((mix_rows,)) * 0.5).astype(mx.float32)
+    hc.scale = mx.array([1.1, 0.9, 1.3], dtype=mx.float32)
+    w = (mx.random.normal((cfg.hidden_size,)) * 0.1 + 1.0).astype(dtype)
+    resid = (
+        mx.random.normal((1, length, cfg.hc_mult, cfg.hidden_size)) * 1.5
+    ).astype(dtype)
+    x_sub = (mx.random.normal((1, length, cfg.hidden_size)) * 1.5).astype(dtype)
+    post_in = (mx.random.normal((1, length, cfg.hc_mult)) * 0.3 + 1.0).astype(
+        mx.float32
+    )
+    comb_in = mx.softmax(
+        mx.random.normal((1, length, cfg.hc_mult, cfg.hc_mult)), axis=-1
+    ).astype(mx.float32)
+    pre_in = mx.softmax(
+        mx.random.normal((1, length, cfg.hc_mult)), axis=-1
+    ).astype(mx.float32)
+
+    h, (normed, pre, post, comb) = hc.fused_lag_expand_wide(
+        (x_sub, resid, post_in, comb_in), w, pre_in
+    )
+    ref_h = hc_expand(x_sub, resid, post_in, comb_in)
+    y = ref_h.astype(mx.float32)
+    z = mx.fast.rms_norm(y.flatten(-2), None, cfg.rms_norm_eps)
+    mixes = z @ hc.fn.T
+    _, ref_post, ref_comb = _reference(ref_h, hc.fn, hc.base, hc.scale, cfg)
+    ref_pre = mx.sigmoid(
+        mixes[..., : cfg.hc_mult] * hc.scale[0] + hc.base[: cfg.hc_mult]
+    ) + cfg.hc_eps
+    ref_lag = (pre_in[..., None] * y).sum(axis=2).astype(dtype)
+    ref_normed = mx.fast.rms_norm(ref_lag, w, cfg.rms_norm_eps)
+    mx.eval(h, normed, pre, post, comb, ref_h, ref_normed, ref_pre, ref_post, ref_comb)
+
+    htol = 1e-3 if dtype == mx.float16 else 2e-2
+    ctol = 2e-2 if dtype == mx.float16 else 1e-1
+    assert mx.abs(h.astype(mx.float32) - ref_h.astype(mx.float32)).max().item() < htol
+    assert (
+        mx.abs(normed.astype(mx.float32) - ref_normed.astype(mx.float32)).max().item()
+        < ctol
+    )
+    assert mx.abs(pre - ref_pre).max().item() < 3e-3
+    assert mx.abs(post - ref_post).max().item() < 3e-3
+    assert mx.abs(comb - ref_comb).max().item() < 3e-3
+

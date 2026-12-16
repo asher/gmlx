@@ -1089,8 +1089,9 @@ class Glm5NextMLAAttention(nn.Module):
                 q_n, latent_all, latent_all, cache=kv_cache, scale=self.scale,
                 mask=mask)
             out = self.unembed_out(out)
-        elif (offset + L > _STREAM_MIN_KEYS
-              and isinstance(offset, int) and not isinstance(mask, str)):
+        elif (isinstance(offset, int)
+              and offset + L > _STREAM_MIN_KEYS
+              and not isinstance(mask, str)):
             # Deep dense prefill chunk: streamed absorbed attention.
             latent_d = _dequantized(latent_all, kv_cache)
             q_n = self.embed_q(q)

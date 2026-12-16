@@ -1409,11 +1409,14 @@ def _make_fused_kquant(base_cls, caps):
             from gmlx._vendor.mlx_lm.models.switch_layers import (
                 _scatter_unsort)
             xs, idx, inv_order, rkw = _sorted_rows(x, indices, (gu,))
-            h = gu(xs, idx, sorted_indices=True, **rkw)
+            tmaps = {}
+            gkw = {**rkw, "tile_maps": tmaps} if getattr(gu, "takes_tile_maps", False) else rkw
+            dkw = {"tile_maps": tmaps} if getattr(self.down_proj, "takes_tile_maps", False) else {}
+            h = gu(xs, idx, sorted_indices=True, **gkw)
             half = h.shape[-1] // 2
             x_gate, x_up = h[..., :half], h[..., half:]
             y = self.down_proj(
-                self.activation(x_up, x_gate), idx, sorted_indices=True)
+                self.activation(x_up, x_gate), idx, sorted_indices=True, **dkw)
             if self._kq_mix_prefill_ok(indices, scores):
                 return self._kq_mix_sorted(x, y, inv_order, indices, scores)
             y = _scatter_unsort(y, inv_order, indices.shape)
@@ -1490,15 +1493,20 @@ def _make_fused_kquant(base_cls, caps):
             gu = self._kq_gate_up_concat(indices)
             projs = (gu,) if gu is not None else (self.up_proj, self.gate_proj)
             xs, idx, order, rkw = _sorted_rows_order(x, indices, projs)
+            tmaps = {}
             if gu is not None:
-                h = gu(xs, idx, sorted_indices=True, **rkw)
+                gkw = {**rkw, "tile_maps": tmaps} if getattr(gu, "takes_tile_maps", False) else rkw
+                h = gu(xs, idx, sorted_indices=True, **gkw)
                 half = h.shape[-1] // 2
                 x_gate, x_up = h[..., :half], h[..., half:]
             else:
-                x_up = self.up_proj(xs, idx, sorted_indices=True, **rkw)
-                x_gate = self.gate_proj(xs, idx, sorted_indices=True, **rkw)
+                ukw = {**rkw, "tile_maps": tmaps} if getattr(self.up_proj, "takes_tile_maps", False) else rkw
+                gkw = {**rkw, "tile_maps": tmaps} if getattr(self.gate_proj, "takes_tile_maps", False) else rkw
+                x_up = self.up_proj(xs, idx, sorted_indices=True, **ukw)
+                x_gate = self.gate_proj(xs, idx, sorted_indices=True, **gkw)
+            dkw = {"tile_maps": tmaps} if getattr(self.down_proj, "takes_tile_maps", False) else {}
             y = self.down_proj(
-                self.activation(x_up, x_gate), idx, sorted_indices=True)
+                self.activation(x_up, x_gate), idx, sorted_indices=True, **dkw)
             if y.dtype != scores.dtype:
                 return None
             t = indices.size // k
@@ -1544,10 +1552,14 @@ def _make_fused_kquant(base_cls, caps):
                 return None
             xs, idx, inv_order, rkw = _sorted_rows(
                 x, indices, (self.up_proj, self.gate_proj))
-            x_up = self.up_proj(xs, idx, sorted_indices=True, **rkw)
-            x_gate = self.gate_proj(xs, idx, sorted_indices=True, **rkw)
+            tmaps = {}
+            ukw = {**rkw, "tile_maps": tmaps} if getattr(self.up_proj, "takes_tile_maps", False) else rkw
+            gkw = {**rkw, "tile_maps": tmaps} if getattr(self.gate_proj, "takes_tile_maps", False) else rkw
+            dkw = {"tile_maps": tmaps} if getattr(self.down_proj, "takes_tile_maps", False) else {}
+            x_up = self.up_proj(xs, idx, sorted_indices=True, **ukw)
+            x_gate = self.gate_proj(xs, idx, sorted_indices=True, **gkw)
             y = self.down_proj(
-                self.activation(x_up, x_gate), idx, sorted_indices=True)
+                self.activation(x_up, x_gate), idx, sorted_indices=True, **dkw)
             return self._kq_mix_sorted(x, y, inv_order, indices, scores)
 
     _FusedKQuantSwitchGLU.__name__ = "_FusedKQuantSwitchGLU"
@@ -1561,7 +1573,14 @@ def _sorted_rows(x, indices, projs):
     input is x unsorted and the kwargs carry the row map; else it is the
     sorted copy of x."""
     xs, idx, order, rkw = _sorted_rows_order(x, indices, projs)
-    return xs, idx, mx.argsort(order), rkw
+    n = int(order.size)
+    inv_order = mx.put_along_axis(
+        mx.zeros((n,), dtype=mx.uint32),
+        order.astype(mx.uint32),
+        mx.arange(n, dtype=mx.uint32),
+        axis=0,
+    )
+    return xs, idx, inv_order, rkw
 
 
 def _sorted_rows_order(x, indices, projs):
@@ -3748,7 +3767,8 @@ def install_lora_adapter(model: nn.Module, plan,
         # Recorded verify graphs were taken over the unwrapped modules.
         q4.invalidate_verify_compile()
     for name in ("gmlx.models.inkling2.records",
-                 "gmlx.models.hy_v4_flash.records"):
+                 "gmlx.models.hy_v4_flash.records",
+                 "gmlx.models.deepseek_v41.records"):
         recs = sys.modules.get(name)
         if recs is not None:
             recs.invalidate()

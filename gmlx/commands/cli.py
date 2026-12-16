@@ -973,10 +973,14 @@ def _vlm_mtp_decision(args) -> tuple[bool, str]:
     if getattr(args, "native_mtp", False):
         apply_native_mtp(args, args.gguf)
         return True, ""
+    draft = getattr(args, "draft_gguf", None)
+    auto_draft = bool(draft) and getattr(args, "draft_gguf_auto", False)
+    if draft and not auto_draft:
+        return True, ""  # explicit --draft-gguf companion drafter
     if getattr(args, "speculative", None) is False:
         return False, ""  # explicit config opt-out
-    if getattr(args, "draft_gguf", None):
-        return True, ""  # companion drafter
+    if draft:
+        return True, ""  # auto-configured companion drafter
     if (getattr(args, "speculative", None) is None
             and _companion_only(args.gguf)):
         if _companion_drafter(args.gguf) is not None:

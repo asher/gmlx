@@ -241,6 +241,30 @@ def test_a_vlm_chat_keeps_a_config_drafter_file_marked_auto_for_text(
     assert cli._vlm_mtp_drafter_available(args)
 
 
+def test_vlm_config_without_speculative_honors_explicit_draft_gguf(tmp_path):
+    # A configured VLM entry that omits `speculative` sets args.speculative=False;
+    # an explicit CLI --draft-gguf overrides it on both run and chat.
+    for name in ("m-Q2_K.gguf", "mmproj-m.gguf", "dspark-m.gguf"):
+        (tmp_path / name).write_bytes(b"GGUF")
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(
+        f"server:\n  model_dirs: [{tmp_path}]\n"
+        "models:\n"
+        "  m: {path: m-Q2_K.gguf, mmproj: mmproj-m.gguf}\n")
+    draft = str(tmp_path / "dspark-m.gguf")
+    for resolver in (_resolve, _resolve_chat):
+        rc, args = resolver(["m", "--config", str(cfg), "--draft-gguf", draft])
+        assert rc is None
+        assert args.speculative is False
+        assert cli.resolve_speculative(args, args.gguf) == (True, "")
+        assert cli._vlm_mtp_decision(args) == (True, "")
+        assert cli._run_mode(args) == "vlm_mtp"
+    rc, args = _resolve_chat(
+        ["m", "--config", str(cfg), "--draft-gguf", draft, "--no-mtp"])
+    assert rc is None
+    assert cli._vlm_mtp_decision(args) == (False, "")
+
+
 def test_run_chat_share_speculative_surface():
     # Both parsers compose the same speculative group, so they can't drift again.
     need = {"speculative", "no_speculative", "draft_gguf", "draft_block_size"}

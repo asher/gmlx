@@ -45,6 +45,7 @@ from gmlx.cache.attention import (
     create_attention_mask,
     scaled_dot_product_attention,
 )
+from gmlx.models.deepseek_v4 import rope_kernels as _rope_kernels
 from gmlx.models.deepseek_v4.cache import (
     DS4BatchPoolingCache,
     PackedPool,
@@ -910,6 +911,17 @@ class DeepseekV4RoPE(nn.Module):
 
         self._freqs = 1.0 / inv_freq
         self._freqs_cache = {}
+        self._tail_freqs_cache = {}
+
+    def tail_freqs(self, inverse: bool = False) -> mx.array:
+        if inverse not in self._tail_freqs_cache:
+            f = self._freqs
+            if self.freq_scale != 1:
+                f = f / self.freq_scale
+            if inverse:
+                f = -f
+            self._tail_freqs_cache[inverse] = f
+        return self._tail_freqs_cache[inverse]
 
     def _get_freqs(self, head_dim: int, inverse: bool):
         key = (head_dim, inverse)
@@ -1049,6 +1061,11 @@ def _sparse_gathered_attention(
     local_scores = q_scaled @ local_kv.swapaxes(-1, -2)
     local_scores = _apply_score_mask(local_scores, local_mask)
     normalizer = mx.logsumexp(local_scores, -1, keepdims=True)
+    if pooled.shape[-2] == 0:
+        if sinks is not None:
+            normalizer = mx.logaddexp(normalizer, sinks[None, :, None, None])
+        local_weights = mx.exp(local_scores - normalizer)
+        return (local_weights @ local_kv).astype(q.dtype)
 
     pooled_sq = pooled.squeeze(1)
     q_bl = q_scaled.transpose(0, 2, 1, 3)
@@ -1419,6 +1436,7 @@ def _sparse_kernel_prefill(
     if local_mask is not None and (
         not isinstance(local_mask, mx.array)
         or local_mask.dtype != mx.bool_
+        or local_mask.ndim != 2
         or local_mask.shape[-2:] != (L, S)
     ):
         return None
@@ -1672,6 +1690,7 @@ def _kernel_window_attention(module, q, kv, pooled, sinks, offset, ratio):
 
 
 _KQ_ROUTER_STATE = {"ok": None}
+_KQ_ROUTER_MATMUL_STATE = {"ok": None}
 
 
 def _kq_router_available() -> bool:
@@ -1690,6 +1709,22 @@ def _kq_router_available() -> bool:
             except Exception:  # noqa: BLE001 - optional dependency
                 ok = False
         _KQ_ROUTER_STATE["ok"] = ok
+    return ok
+
+
+def _kq_router_matmul_available() -> bool:
+    """One-time probe for mlx-kquant's fused router matmul + top-k kernel."""
+    ok = _KQ_ROUTER_MATMUL_STATE["ok"]
+    if ok is None:
+        ok = _kq_router_available() and _kq_skinny_available()
+        if ok:
+            try:
+                import mlx_kquant as kq
+
+                ok = hasattr(kq, "moe_router_matmul_topk")
+            except Exception:  # noqa: BLE001 - optional dependency
+                ok = False
+        _KQ_ROUTER_MATMUL_STATE["ok"] = ok
     return ok
 
 
@@ -1783,6 +1818,38 @@ class MoEGate(nn.Module):
         input_ids: Optional[mx.array] = None,
         image_mask: Optional[mx.array] = None,
     ):
+        if image_mask is None and not self.hash and x.shape[-1] > 0:
+            t = x.size // x.shape[-1]
+            if (
+                self.scoring_func == "sqrtsoftplus"
+                and self.norm_topk_prob
+                and 1 <= t <= 16
+                and x.shape[-1] % 4 == 0
+                and x.dtype in (mx.float16, mx.bfloat16, mx.float32)
+                and self.weight.dtype == mx.float32
+                and self.num_experts <= 1024
+                and 1 <= self.top_k <= min(self.num_experts, 16)
+                and not self.training
+                and _kq_router_matmul_available()
+                and mx.default_device().type == mx.gpu
+            ):
+                import mlx_kquant as kq
+
+                inds, weights = kq.moe_router_matmul_topk(
+                    x.reshape(t, x.shape[-1]),
+                    self.weight,
+                    self.top_k,
+                    True,
+                    shared_gate=False,
+                    bias=self.e_score_correction_bias,
+                    scoring="sqrtsoftplus",
+                    scale=self.routed_scaling_factor,
+                )
+                shp = x.shape[:-1]
+                return inds.reshape(*shp, self.top_k), weights.reshape(
+                    *shp, self.top_k
+                )
+
         logits = _skinny_or_matmul(x, self.weight, not self.training)
 
         if image_mask is not None:
@@ -1827,11 +1894,14 @@ class MoEGate(nn.Module):
                 self.scoring_func,
             )
         else:
-            t = logits.size // self.num_experts
+            t = logits.size // self.num_experts if self.num_experts > 0 else 0
             if (
                 self.scoring_func == "sqrtsoftplus"
                 and self.norm_topk_prob
-                and t * self.top_k < 64
+                and t > 0
+                and logits.dtype in (mx.float16, mx.bfloat16, mx.float32)
+                and self.num_experts <= 1024
+                and 1 <= self.top_k <= min(self.num_experts, 16)
                 and not self.training
                 and _kq_router_available()
                 and mx.default_device().type == mx.gpu  # kernel has no CPU arm
@@ -2062,9 +2132,10 @@ class Indexer(nn.Module):
         if pooled.shape[1] == 0:
             return None
 
-        q = self.wq_b(q_residual).reshape(B, L, self.n_heads, self.head_dim)
-        q = q.transpose(0, 2, 1, 3)
-        q = position_rope(q, offset)
+        q_raw = self.wq_b(q_residual).reshape(B, L, self.n_heads, self.head_dim)
+        q = _rope_kernels.transpose_rope_q(q_raw, position_rope, offset, self.training)
+        if q is None:
+            q = position_rope(q_raw.transpose(0, 2, 1, 3), offset)
         # Quantized-operand prefill arm: emit codes+scales from the same QAT
         # core before the fp16 round-trip (bit-consistent by kernel contract:
         # qat_quant(x) == qat_pack(qat(x))). Prefill widths only; decode and
@@ -2322,8 +2393,8 @@ class LocalAttention(nn.Module):
         q = self.wq_b(self.q_norm(qa_out))
         q = q.reshape(B, L, self.n_heads, self.head_dim)
         q = mx.fast.rms_norm(q, None, self.config.rms_norm_eps)
-        q = q.transpose(0, 2, 1, 3)
-        q = self.rope(q, offset)
+        qf = _rope_kernels.transpose_rope_q(q, self.rope, offset, self.training)
+        q = self.rope(q.transpose(0, 2, 1, 3), offset) if qf is None else qf
 
         kv = self.kv_norm(kv_out).reshape(B, 1, L, self.head_dim)
         kv = self.rope(kv, offset)
@@ -2379,10 +2450,14 @@ class LocalAttention(nn.Module):
                     sinks=sinks,
                 ),
             )
-        out = self.rope(out, offset, inverse=True)
-        out = out.reshape(B, self.o_groups, -1, L, self.head_dim)
-        out = out.transpose(0, 1, 3, 2, 4).flatten(-2)
-        out = self.wo_a(out)
+        grouped = _rope_kernels.inv_rope_group_transpose(
+            out, self.rope, offset, self.o_groups, self.training
+        )
+        if grouped is None:
+            out = self.rope(out, offset, inverse=True)
+            out = out.reshape(B, self.o_groups, -1, L, self.head_dim)
+            grouped = out.transpose(0, 1, 3, 2, 4).flatten(-2)
+        out = self.wo_a(grouped)
         out = out.transpose(0, 2, 1, 3).flatten(-2)
         out = self.wo_b(out)
 
@@ -2459,8 +2534,8 @@ class CompressedAttention(nn.Module):
         q = self.wq_b(self.q_norm(qa_out))
         q = q.reshape(B, L, self.n_heads, self.head_dim)
         q = mx.fast.rms_norm(q, None, self.config.rms_norm_eps)
-        q = q.transpose(0, 2, 1, 3)
-        q = self.rope(q, offset)
+        qf = _rope_kernels.transpose_rope_q(q, self.rope, offset, self.training)
+        q = self.rope(q.transpose(0, 2, 1, 3), offset) if qf is None else qf
 
         kv = self.kv_norm(kv_out).reshape(B, 1, L, self.head_dim)
         kv = self.rope(kv, offset)
@@ -2574,10 +2649,14 @@ class CompressedAttention(nn.Module):
                 )
 
             out = _patch_span_rows(out, image_rows, _widened)
-        out = self.rope(out, offset, inverse=True)
-        out = out.reshape(B, self.o_groups, -1, L, self.head_dim)
-        out = out.transpose(0, 1, 3, 2, 4).flatten(-2)
-        out = self.wo_a(out)
+        grouped = _rope_kernels.inv_rope_group_transpose(
+            out, self.rope, offset, self.o_groups, self.training
+        )
+        if grouped is None:
+            out = self.rope(out, offset, inverse=True)
+            out = out.reshape(B, self.o_groups, -1, L, self.head_dim)
+            grouped = out.transpose(0, 1, 3, 2, 4).flatten(-2)
+        out = self.wo_a(grouped)
         out = out.transpose(0, 2, 1, 3).flatten(-2)
         out = self.wo_b(out)
 
@@ -2655,8 +2734,8 @@ class SparseCompressedAttention(nn.Module):
         q_residual = self.q_norm(qa_out)
         q = self.wq_b(q_residual).reshape(B, L, self.n_heads, self.head_dim)
         q = mx.fast.rms_norm(q, None, self.config.rms_norm_eps)
-        q = q.transpose(0, 2, 1, 3)
-        q = self.rope(q, offset)
+        qf = _rope_kernels.transpose_rope_q(q, self.rope, offset, self.training)
+        q = self.rope(q.transpose(0, 2, 1, 3), offset) if qf is None else qf
 
         kv = self.kv_norm(kv_out).reshape(B, 1, L, self.head_dim)
         kv = self.rope(kv, offset)
@@ -2834,10 +2913,14 @@ class SparseCompressedAttention(nn.Module):
                         sinks,
                     )
 
-        out = self.rope(out, offset, inverse=True)
-        out = out.reshape(B, self.o_groups, -1, L, self.head_dim)
-        out = out.transpose(0, 1, 3, 2, 4).flatten(-2)
-        out = self.wo_a(out)
+        grouped = _rope_kernels.inv_rope_group_transpose(
+            out, self.rope, offset, self.o_groups, self.training
+        )
+        if grouped is None:
+            out = self.rope(out, offset, inverse=True)
+            out = out.reshape(B, self.o_groups, -1, L, self.head_dim)
+            grouped = out.transpose(0, 1, 3, 2, 4).flatten(-2)
+        out = self.wo_a(grouped)
         out = out.transpose(0, 2, 1, 3).flatten(-2)
         out = self.wo_b(out)
 

@@ -6,9 +6,18 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- DeepSeek-V4.1 DSpark speculative decoding, including concurrent batched
+  speculation and text-only turns on DeepSeek-V4.1 VLMs loaded with `--mmproj`
+  and `--draft-gguf`.
+
 ### Changed
 
 - gmlx requires mlx 0.32.5 and mlx-kquant 0.6.0.
+- DeepSeek-V4.1 prefill, single-stream decode, concurrent cold-burst prefill
+  and batch decode (up to 8 requests), and DSpark speculative decoding run
+  faster across prompt lengths.
 - A prompt that prefills while another model decodes takes less memory when
   free memory is short, and that decode runs slower then.
 - Llama 3 class models (head dim 128, grouped-query attention) decode faster
@@ -16,6 +25,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `gmlx chat` and `gmlx run` accept `--draft-gguf` alongside `--mmproj` from
+  config on MTP bases, instead of rejecting the combination at startup.
+- DeepSeek-V4.1 decode no longer slows down at longer context depths.
+- Speculative rollbacks past a full sliding window no longer fail when a round
+  rolls back twice on the same verify block.
 - `--stream-cpu` no longer stops with a kernel error after 384 to 32768
   tokens on models such as gpt-oss, Llama 3 70B, Gemma 4 and Qwen3.5 122B.
 - Gemma 2 models batch concurrent requests of different lengths, where the

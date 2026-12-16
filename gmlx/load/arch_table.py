@@ -126,7 +126,7 @@ _FAMILY_NOTES = {
 _CAVEATS = {
     "deepseek2": "DeepSeek-V2, with softmax gating, is not supported.",
     "deepseek4": "The GGUF is not a llama.cpp conversion.",
-    "deepseek41": "MTP is not yet implemented. An engram table too large for one GPU buffer, or of a model that fits the budget without it, is read from the file.",
+    "deepseek41": "Drafts with DSpark (`--draft-gguf`). An engram table too large for one GPU buffer, or of a model that fits the budget without it, is read from the file.",
     "gemma2": "Pass hf_source for 27B. Output matches llama.cpp only up to 4096 tokens, the size of the model's sliding attention window.",
     "gemma3": "Pass hf_source for 27B.",
     "phi3": "Pass hf_source for the 128K long-context variants.",
@@ -182,9 +182,9 @@ class UnsupportedArchError(Exception):
 # glm-dsa -> glm_moe_dsa); such a model loads plain but ``speculative: true``
 # fails at build. Extend together with the loader dispatch.
 MTP_WIRED_MODEL_TYPES = frozenset({
-    "qwen3_5", "qwen3_5_moe", "gemma4_text", "deepseek_v4", "hy_v3",
-    "muse_glimmer", "qwen4_exp", "glm5_next", "nemotron_h", "ricursive",
-    "hy_v4_flash", "inkling2", "sensenova_loop", "hy_v4",
+    "qwen3_5", "qwen3_5_moe", "gemma4_text", "deepseek_v4", "deepseek_v41",
+    "hy_v3", "muse_glimmer", "qwen4_exp", "glm5_next", "nemotron_h",
+    "ricursive", "hy_v4_flash", "inkling2", "sensenova_loop", "hy_v4",
 })
 
 
@@ -196,6 +196,7 @@ MTP_DRAFTER_ARCHES = {
     # `dflash` is llama.cpp's DSpark container, `deepseek4_mtp_support` the
     # legacy nextn one.
     "deepseek_v4": ("deepseek4-dspark", "dflash", "deepseek4_mtp_support"),
+    "deepseek_v41": ("dflash", "deepseek4-dspark"),
     "muse_glimmer": ("dflash",),
     # DFlash 2 drafters (z-lab) for Qwen3.5/3.6/3.8 dense targets.
     "qwen3_5": ("dflash",),
@@ -235,8 +236,8 @@ HELD_EXPERT_DRAFTER_ARCHES = ("hy_v4_dfly2",)
 # MTP_DRAFTER_ARCHES: qwen3_5 has a dflash row there but is excluded here
 # because its native in-GGUF head must win over a sidecar - a DFlash2
 # companion stays explicit --draft-gguf, matching the text path's auto.
-MTP_COMPANION_AUTO_MODEL_TYPES = ("deepseek_v4", "qwen4_exp", "muse_glimmer",
-                                  "hy_v4")
+MTP_COMPANION_AUTO_MODEL_TYPES = ("deepseek_v4", "deepseek_v41", "qwen4_exp",
+                                  "muse_glimmer", "hy_v4")
 
 # Companion-auto model_types whose model file may carry its own MTP head
 # (Qwen4). Where the file carries it, the head drafts and no companion is
@@ -277,7 +278,7 @@ DFLASH_CONTAINER_TARGETS = {
                       "qwen3_5_moe_text"),
     "dflash": ("muse_glimmer", "gemma4_text"),
     "lilicorr": ("nemotron_h",),
-    "dspark": ("deepseek_v4",),
+    "dspark": ("deepseek_v4", "deepseek_v41"),
     "dflash_dspark_inkling2": ("inkling2",),
     "dfly2": ("hy_v4_flash",),
 }
