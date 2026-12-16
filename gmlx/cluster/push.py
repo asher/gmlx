@@ -32,7 +32,8 @@ rules:
   gives its names up to the next push that names one of them, and its
   bytes still to come to the next push to its disk, and is hung up: its
   sender lost power or its link died half open. A ``--verify-only``
-  check ends no link; it only leaves such a link's bytes out of its count. Its part and record stay, so a rerun resumes.
+  check ends no link; it only leaves such a link's bytes out of its count.
+  Its part and record stay, so a rerun resumes.
 - Before the first byte, the disk must hold the bytes still to come, the
   bytes the other pushes to that disk have still to come, and
   ``cluster.push_reserve_gb`` more; else the push is refused with the
