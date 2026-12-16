@@ -238,7 +238,7 @@ class ServeNode:
             self._retries_done.wait(left(30))
         try:
             if self.advert is not None:
-                self.advert.stop()
+                self.advert.stop(left(10))
         finally:
             try:
                 self.listener.stop(deadline=deadline)
@@ -396,8 +396,10 @@ def off_reason(cfg) -> str:
         return f"{cluster.ENV}=0"
     if getattr(cfg.cluster, "enabled", None) is False:
         return "cluster.enabled is false"
+    # The store's path and the parser's words stay in the log: the reason
+    # is served at GET /v1/cluster.
     if _STORE_ERROR is not None:
-        return f"the pairing store could not be read: {_STORE_ERROR}"
+        return "the pairing store could not be read; the server log says why"
     return "no peer is paired"
 
 

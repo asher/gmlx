@@ -805,6 +805,10 @@ def test_a_mac_never_pairs_with_itself(make_node):
     with pytest.raises(ClusterRemoteError) as e:
         pair_with(TcpTransport(), LOOPBACK, lst.port, code, mine=a.mine())
     assert e.value.status == Status.E_AUTH
-    assert e.value.message.startswith("the other side has the node id of alpha: ")
+    assert e.value.message.startswith("alpha has the node id of alpha: ")
+    # A Mac with a copied node.json reads which of the two it is.
+    with pytest.raises(ClusterRemoteError) as e:
+        pair_with(TcpTransport(), LOOPBACK, lst.port, code, mine={**a.mine(), "name": "beta"})
+    assert e.value.message.startswith("beta has the node id of alpha: ")
     assert a.home.peers() == [] and not lst.paired.is_set()
 

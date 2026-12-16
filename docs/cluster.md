@@ -76,7 +76,10 @@ Once the app has the keys it keeps them, so removing the last peer or
 `gmlx cluster status` prints this Mac's name, whether the cluster is on,
 and for each paired Mac whether it answers, with its chip, RAM, gmlx
 version and the round trip over the cable. A paired Mac answers only while
-a gmlx process there holds the cluster port.
+a gmlx process there holds the cluster port. When this Mac's cluster is on
+and its gmlx server runs with its cluster off because it started before
+the first pairing, one line says so with the restart that starts it, as
+`pair` names it.
 
 macOS asks once whether the app that runs gmlx may reach the local
 network, and holds the cable's traffic back until it is allowed. The app
@@ -369,8 +372,10 @@ the tensor table, so a copy whose metadata was edited is another file.
 
 Some settings keep a model on one Mac: `stream:`, `speculative: true`,
 adapters, `kv_bits` or `kv_quant_scheme`, `asr`, and an `mmproj` of a
-family that does not split with its vision. Under `auto` such a model
-loads here as today, and one line names the setting. Under `always` the
+family that does not split with its vision. `KV_BITS` or
+`KV_QUANT_SCHEME` exported in the server's environment keeps every model
+on one Mac the same way, and the line names the variable. Under `auto`
+such a model loads here as today, and one line names the setting. Under `always` the
 load is refused, with the setting to remove. An mmproj of such a family
 that gmlx paired from the model's folder, or that a pull named, keeps the
 model on one Mac under `auto`; under `always` the model splits without

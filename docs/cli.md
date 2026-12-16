@@ -1429,7 +1429,8 @@ whether it answers, with its round trip, chip, RAM and gmlx version. A
 paired Mac answers only while a gmlx process there holds the cluster
 port. When a peer is paired and the gmlx server on this Mac runs with
 its cluster off, as one started before the first pairing and not
-restarted since does, `status` says so with the server's reason.
+restarted since does, `status` says so with the server's reason and,
+where a restart starts its cluster, the command `pair` names for it.
 
 | Flag | Default | Meaning |
 |------|---------|---------|

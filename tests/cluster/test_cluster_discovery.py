@@ -3,6 +3,7 @@ the advert's life, with a stand-in for dns-sd. No test runs dns-sd or
 advertises."""
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import subprocess
@@ -110,7 +111,8 @@ def test_dns_sd_runs_on_one_interface_with_a_time_limit(monkeypatch):
         return BROWSE if "-B" in args else LOOKUP
     monkeypatch.setattr(discovery, "_run", fake_run)
     assert discovery.browse("bridge0") == ["Mac Studio (2)", "laptop"]
-    assert discovery.resolve("Mac Studio (2)", "bridge0").port == 8790
+    (row,) = discovery.resolve("Mac Studio (2)", "bridge0")
+    assert row.port == 8790 and row.txt["pairing"] == "1"
     assert calls[0][:2] == ["-i", "bridge0"] and calls[1][:2] == ["-i", "bridge0"]
 
 
@@ -189,3 +191,69 @@ def test_an_advert_ends_with_a_process_that_dies_without_its_stop(tmp_path, sig)
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_a_lookup_keeps_every_registration_of_a_name():
+    """A server's advert and a pairing's under one name both read."""
+    two = LOOKUP + LOOKUP.splitlines()[3].replace("Flags: 1", "Flags: 0") + "\n node=4f2a proto=1\n"
+    rows = discovery.parse_lookup(two)
+    assert [r.txt.get("pairing") for r in rows] == ["1", None]
+
+
+def test_an_advert_ends_with_a_ctrl_backslash_to_its_terminal(tmp_path):
+    """Ctrl-\\ sends SIGQUIT to the terminal's process group: the process
+    ends, and its advert with it."""
+    fake = _stand_in(tmp_path)
+    code = ("import sys, time\nfrom gmlx.cluster import discovery\n"
+            f"discovery.DNS_SD = {str(fake)!r}\n"
+            "a = discovery.advertise('studio', 8790, 'bridge0', {'pairing': '1'})\n"
+            "print('up', flush=True)\ntime.sleep(600)\n")
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
+                            start_new_session=True)
+    pid = None
+    try:
+        assert proc.stdout.readline().strip() == "up"
+        pid, _ = _pid_of(tmp_path)
+        os.killpg(proc.pid, signal.SIGQUIT)
+        proc.wait(30)
+        assert _gone(pid), "the advert outlived its process"
+    finally:
+        proc.kill()
+        proc.wait()
+        if pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("budget", [1.0, 0.0])
+def test_an_advert_stop_keeps_to_its_time(tmp_path, monkeypatch, budget):
+    """A shell that does not end at end of file is ended within the stop's
+    time, so a server's stop keeps to its own, and dns-sd ends with it even
+    when that time is used up."""
+    fake = tmp_path / "dns-sd"
+    fake.write_text(f"#!/bin/sh\necho $$ > {tmp_path}/pid\nexec sleep 600\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(discovery, "DNS_SD", str(fake))
+    # A shell that ignores the pipe and SIGTERM until killed.
+    monkeypatch.setattr(discovery, "_TIED", "trap '' TERM; \"$0\" & exec sleep 600")
+    adv = discovery.advertise("studio", 8790, "bridge0", {})
+    pid, _ = _pid_of(tmp_path)
+    waits, real_wait = [], adv.proc.wait
+
+    def wait(timeout=None):
+        waits.append(timeout)
+        return real_wait(timeout)
+    adv.proc.wait = wait
+    try:
+        adv.stop(budget)
+        assert adv.proc.returncode is not None
+        # Every wait before the SIGKILL is held to the stop's time and the
+        # floor after the SIGTERM in all.
+        assert waits[-1] is None
+        assert sum(waits[:-1]) <= budget + discovery._TERM_FLOOR_S + 1e-9
+        assert _gone(pid), "dns-sd outlived the stop of its advert"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+        adv.proc.kill()
+        adv.proc.wait()

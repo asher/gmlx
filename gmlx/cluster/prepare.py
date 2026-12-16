@@ -108,10 +108,12 @@ def kept_here(spec, env, policy: str, model_path=None) -> tuple[str | None, bool
     # open in os.environ now.
     from . import server_env
 
-    def _env(key):
-        return env[key] if key in env else server_env(key)
-    if _env("KV_BITS") or _env("KV_QUANT_SCHEME"):
-        return "kv_bits" if _env("KV_BITS") else "kv_quant_scheme", False
+    for key in ("KV_BITS", "KV_QUANT_SCHEME"):
+        if key in env:
+            if env[key]:
+                return key.lower(), False
+        elif server_env(key):
+            return f"{key} in the server's environment", False
     if getattr(spec, "asr", None):
         return "asr", False
     mmproj = getattr(spec, "mmproj", None)

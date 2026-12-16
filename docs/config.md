@@ -1100,6 +1100,10 @@ models:
 | <a id="clusterpush_dir"></a>`push_dir` | the first `server.model_dirs` folder | Folder that receives the GGUFs another Mac sends |
 | <a id="clusterpush_reserve_gb"></a>`push_reserve_gb` | `20` | Free disk space, in GB, that a received file must leave |
 
+The keys in seconds and GB take a finite number of at least `0`, and the
+`timeout_s` keys one above `0`. A value such as `.inf` or `.nan` fails the
+config load, on a Mac with no peer paired too.
+
 `bind` never takes a wildcard such as `0.0.0.0`, `::` or an empty value,
 which would listen on every network of the Mac. The port's addresses are
 read when it opens, so an address the bridge gets later, as when the

@@ -329,10 +329,18 @@ is a `selectors` selector.
 An advert is a `dns-sd -R` run under `/bin/sh`, which stops it once its
 stdin, a pipe from the process that made the advert, reads end of file.
 So an advert ends with that process however it ends, a `kill PID` or a
-crash included, and no stale `pairing=1` stays on the bridge. The joiner
+crash included, and no stale `pairing=1` stays on the bridge. The shell
+leads its own process group: a stop whose time runs out gives the shell
+a SIGTERM, which it passes on to `dns-sd`, then at least a fifth of a
+second, then a SIGKILL to the group, so `dns-sd` never outlives the stop.
+The joiner
 counts two adverts of one node id as one Mac. A pairing handed to the
 listener that holds the port is advertised by the pair command at that
-port, with the addresses its own start looked up, which it prints too.
+port, with the addresses its own start looked up, which it prints too,
+under the name `NAME (pairing)`, since the server advertises under its
+own name there. A name too long for the 63 bytes of an instance name is
+cut before the suffix. The joiner reads every registration of a name and takes
+any with `pairing=1`.
 
 Tests bind loopback on port 0, and they parse canned `dns-sd` output
 without advertising.
