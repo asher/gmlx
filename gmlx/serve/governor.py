@@ -154,6 +154,7 @@ from gmlx.cluster import memory as cluster_memory
 from gmlx.device import metal_value
 from gmlx.upstream.patching import link, wrapped_with
 
+from . import capacity
 from .batch_rows import batch_rows
 from .short_rows import admit_group
 
@@ -485,9 +486,7 @@ def _clear_landed() -> None:
     it once before a measure when a take of peer bytes landed since the
     last clear (``cluster_memory.clear_if_dirty``): the landed buffers may
     sit there."""
-    from .capacity import cap_applies
-
-    cluster_memory.clear_if_dirty(cap_applies)
+    cluster_memory.clear_if_dirty(capacity.cap_applies)
 
 
 def _admission_shortfall(gen, st: "_GovState", projected: float):
@@ -607,6 +606,19 @@ def _landing(st: "_GovState", uids) -> bool:
     return _waits(st, uids) and _own_pending(st, uids) == 0
 
 
+def _fits_without_tables(gen, st: "_GovState", projected: float) -> bool:
+    """Whether a join of ``projected`` fits by yellow's test with no table
+    held in memory to ask for and none of this worker's dropping: the
+    headroom counts those as room, and the gate asks for them before a
+    join that needs their room is admitted."""
+    left = _admission_shortfall(gen, st, projected)
+    if left is None or left >= 0:
+        return False
+    from gmlx.stream.table_hold import dropping, reclaimable_bytes
+
+    return not reclaimable_bytes() and not dropping(mine=True)
+
+
 def cover_admission_shortfall(gen, projected: float, slack: float,
                               uids=()) -> bool:
     """Evict what a pending join of ``uids`` is over budget: peer bytes
@@ -624,7 +636,10 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
     waits, and the first pass after they land measures it again. The
     first pass of any join after a take of peer bytes landed measures
     again too, and a join that fits then takes the room; the wait stays
-    the waiting join's, whose own pass lands. Every measure under the
+    the waiting join's, whose own pass lands. A held table counted as
+    room keeps those passes from admitting: the gate asks for its drop
+    first, as for a join with no peer bytes. A waiting join whose bytes
+    coming back cover it defers without reading the caches. Every measure under the
     wired cap clears MLX's cache first once a take landed
     (``_clear_landed``)."""
     if not shortfall_eviction_due(gen, uids):
@@ -633,15 +648,13 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
     landed = _peer_landed(st)
     if _landing(st, uids):
         st.shortfall_pending = None
-        left = _admission_shortfall(gen, st, projected)
-        if left is not None and left < 0:
+        if _fits_without_tables(gen, st, projected):
             st.shortfall_missed_at = None
             _log.info("[governor] the peer bytes a join waited for are "
                       "back; the join fits")
             return True
     elif landed:
-        left = _admission_shortfall(gen, st, projected)
-        if left is not None and left < 0:
+        if _fits_without_tables(gen, st, projected):
             st.shortfall_missed_at = None
             _log.info("[governor] peer bytes are back; the join fits")
             return True
@@ -668,10 +681,14 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
         reclaim_held_tables(held, wait=False)
     if dropping(mine=True):
         return False
-    peer = cluster_memory.peer_reclaimable_bytes()
     # The bytes coming back belong to the join they were freed for.
     theirs = st.shortfall_pending is not None and not _waits(st, uids)
     pending = _own_pending(st, uids)
+    if pending and pending >= want:
+        # They cover it: the join waits, and nothing needs the pool's walk.
+        return _cover_with_peer_bytes(gen, st, projected, uids, want, short,
+                                      pending, theirs)
+    peer = cluster_memory.peer_reclaimable_bytes()
     room = ((mgr.reclaimable_bytes() if mgr is not None else 0)
             + (spec.governor_bytes() if spec is not None else 0)
             + peer + pending)
@@ -1347,15 +1364,32 @@ def _evict_peer_first(want: float, local: float, shed) -> tuple:
     return took, min(1.0, rest / local)
 
 
+def _wired_limit_raised() -> bool:
+    from gmlx.stream.wired_limit import wired_limit_raised
+
+    return wired_limit_raised()
+
+
+def _shed_pending_wired() -> int:
+    """:func:`_shed_pending` as the kernel's memory not wired counts it:
+    those bytes while MLX's wired limit is raised, where they read as
+    wired until back; 0 at limit 0, where they read as unwired already
+    (``cluster_memory.landed_wired``)."""
+    back = _shed_pending()
+    return back if back and _wired_limit_raised() else 0
+
+
 def _evict_registered(fraction: float | None = None, *,
-                      want: float | None = None, shed=None) -> float:
+                      want: float | None = None, shed=None,
+                      peers: bool = True) -> float:
     """Shed the registered caches, after asking for the drop of the tables
     models hold in memory. The headroom counted those as room already, so
     the caches give what the caller needs, as on main. The need is
     ``want`` bytes, or ``fraction`` of the registered and peer reclaimable
     bytes. Peer bytes go first, booked to ``shed`` (a fresh
     ``cluster_memory.Shed`` when None), and the caches shed the rest; a
-    full fraction takes all of both. Returns the bytes freed."""
+    full fraction takes all of both. ``peers`` False leaves peer bytes
+    out. Returns the bytes freed."""
     from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
 
     # Asked without a wait: the worker's running rows go on, and the
@@ -1364,7 +1398,7 @@ def _evict_registered(fraction: float | None = None, *,
     if held:
         reclaim_held_tables(held, wait=False)
     freed = 0.0
-    peer = cluster_memory.peer_reclaimable_bytes()
+    peer = cluster_memory.peer_reclaimable_bytes() if peers else 0
     if peer > 0:
         local = _registered_bytes()
         if shed is None:
@@ -1716,12 +1750,12 @@ def _governor_tick(gen) -> None:
     # hundred MB from a livelock (2026-08-24: active 87 GB + cache 27 GB
     # on a 128 GB box, governor green throughout).
     floor = _kernel_floor_bytes()
-    back = _shed_pending() if floor > 0 else 0
+    back = _shed_pending_wired() if floor > 0 else 0
     unw = _kernel_sample(gen, st, floor)
     _STATS["kernel_unwired_bytes"] = None if unw is None else int(unw)
     if unw is not None:
         # The peer bytes a shed took count as not wired until they are
-        # back, as if they had left now.
+        # back, as if they had left now, while they read as wired.
         unw += back
     if unw is not None and unw < floor:
         _STATS["kernel_floor_reds"] += 1
@@ -1732,10 +1766,13 @@ def _governor_tick(gen) -> None:
         collapsing = _floor_collapsing(unw, prev, floor)
         if prev is None or collapsing:
             # A collapse takes everything; a first dip takes the deficit.
+            # At wired limit 0 peer bytes read as unwired already: freeing
+            # them moves no figure here, so a dip's deficit is the caches'.
             freed = (_evict_registered(1.0) if collapsing
-                     else _evict_registered(want=_floor_deficit(unw, floor)))
+                     else _evict_registered(want=_floor_deficit(unw, floor),
+                                            peers=_wired_limit_raised()))
             mx.clear_cache()
-            back = _shed_pending()
+            back = _shed_pending_wired()
             unw2 = _kernel_unwired()
             if unw2 is not None:
                 # A table the evict asked for leaves at its holder's next
