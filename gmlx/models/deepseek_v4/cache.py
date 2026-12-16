@@ -953,7 +953,7 @@ class DS4BatchPoolingCache(_BaseCache):
                 self._pool_lengths[i] = pl + nc
 
         self._buf = buf
-        self._n = max(self._n, max_pool)
+        self._n = max_pool
         return self.pooled
 
     def make_mask(self, L: int = 1, offset=0):
@@ -1066,11 +1066,13 @@ class DS4BatchPoolingCache(_BaseCache):
         self._pool_lengths = list(pool_lengths)
         self._processed = list(processed)
         if k <= 0:
+            self._fit_width()
             return n
         if all(r + k < self.ratio for r in self.remainder):
             # Replay stays inside every row's buffer; no window completes.
             self.accumulate_windows(kv[:, :k], gate[:, :k], 0)
             self._undo = None
+            self._fit_width()
             return n
         # The confirmed prefix re-completes window(s) for at least one
         # row. Their pooled rows are exactly the first rows the undone
@@ -1115,7 +1117,17 @@ class DS4BatchPoolingCache(_BaseCache):
                 self.buf_gate[i, :new_rem] = seq_gate[0, -new_rem:]
             self.remainder[i] = new_rem
             self._processed[i] += k
+        self._fit_width()
         return n
+
+    def _fit_width(self):
+        # pooled is as wide as the widest row present. The columns past it
+        # stay in the buffer: a trim replay moves watermarks over them.
+        P = max(self._pool_lengths, default=0)
+        if P == 0:
+            self.pooled = None
+        elif self._buf is not None:
+            self._n = min(P, self._buf.shape[1])
 
     def size(self):
         return 0 if self.pooled is None else self.pooled.shape[1]
@@ -1141,14 +1153,19 @@ class DS4BatchPoolingCache(_BaseCache):
         if self.buf_kv is not None:
             self.buf_kv = self.buf_kv[batch_indices]
             self.buf_gate = self.buf_gate[batch_indices]
+        self._pool_lengths = [self._pool_lengths[i] for i in idx_list]
         if self.pooled is not None:
-            self.pooled = self.pooled[batch_indices]
+            # Narrow to the widest row left: a departed row's columns would
+            # keep every row on the masked route and steer the dense or
+            # top-k choice for the rest of the batch.
+            P = max(self._pool_lengths, default=0)
+            self.pooled = (self.pooled[batch_indices, :P] if P > 0
+                           else None)
         if self._prev_kv is not None:
             self._prev_kv = self._prev_kv[batch_indices]
             self._prev_gate = self._prev_gate[batch_indices]
 
         self.remainder = [self.remainder[i] for i in idx_list]
-        self._pool_lengths = [self._pool_lengths[i] for i in idx_list]
         self._lengths = [self._lengths[i] for i in idx_list]
         self._processed = [self._processed[i] for i in idx_list]
 

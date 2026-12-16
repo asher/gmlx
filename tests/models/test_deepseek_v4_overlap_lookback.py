@@ -239,3 +239,63 @@ def test_a_batch_pool_buffer_grown_in_steps_holds_the_same_pools():
     # The buffer grew in whole steps past its rows' pools, not each pool.
     grown = [c for c in caps if c % 8 == 0]
     assert len(grown) > len(caps) // 2 and len(set(caps)) < len(caps) // 2
+
+
+def test_a_batch_pool_narrows_to_the_rows_left():
+    # The pool kept the width of its widest row after that row left the
+    # batch or a verify update was rolled back, so the rows left stayed
+    # masked and the dense or top-k choice followed a row no longer there.
+    comp = _mk_compressor()
+    xa, xb, xw = _x(16, seed=8), _x(16, seed=9), _x(40, seed=10)
+    ca, cb, cw = DS4PoolingCache(4), DS4PoolingCache(4), DS4PoolingCache(4)
+    for t in range(9):
+        comp(xa[:, t : t + 1], ca, t)
+        comp(xb[:, t : t + 1], cb, t)
+    for t in range(30):
+        comp(xw[:, t : t + 1], cw, t)
+    bc = DS4BatchPoolingCache.merge([ca, cw, cb])
+    assert bc.pooled.shape[1] == 7
+    bc.filter(mx.array([0, 2], dtype=mx.int32))
+    assert bc.pooled.shape[1] == max(bc._pool_lengths) == 2
+    assert bc.make_mask(1) is None
+    xab = mx.concatenate([xa, xb], axis=0)
+    out = None
+    for t in range(9, 16):
+        out = comp(xab[:, t : t + 1], bc, mx.array([t, t]))
+        assert bc.pooled.shape[1] == max(bc._pool_lengths)
+    assert _maxdiff(out[0:1], comp(xa, DS4PoolingCache(4), 0)) < TOL
+    assert _maxdiff(out[1:2], comp(xb, DS4PoolingCache(4), 0)) < TOL
+
+    # A 2-wide update completes a window for one row only; rolled back, the
+    # pool goes back to the rows' width.
+    c1, c2 = DS4PoolingCache(4), DS4PoolingCache(4)
+    for t in range(7):
+        comp(xa[:, t : t + 1], c1, t)
+    for t in range(5):
+        comp(xb[:, t : t + 1], c2, t)
+    bc = DS4BatchPoolingCache.merge([c1, c2])
+    assert bc.pooled.shape[1] == 1
+    comp(mx.concatenate([xa[:, 7:9], xb[:, 5:7]], axis=0), bc,
+         mx.array([7, 5]))
+    assert bc._pool_lengths == [2, 1]
+    assert bc.trim(2) == 2
+    assert bc.pooled.shape[1] == max(bc._pool_lengths) == 1
+    assert bc.make_mask(1) is None
+    for t in range(2):
+        out = comp(mx.concatenate([xa[:, 7 + t : 8 + t], xb[:, 5 + t : 6 + t]],
+                                  axis=0), bc, mx.array([7 + t, 5 + t]))
+    assert bc._pool_lengths == [2, 1]
+    assert _maxdiff(out[0:1], comp(xa[:, :9], DS4PoolingCache(4), 0)) < TOL
+    assert _maxdiff(out[1:2, :1], comp(xb[:, :7], DS4PoolingCache(4), 0)) < TOL
+
+    # Every row back at zero pools: no pooled columns at all.
+    c1, c2 = DS4PoolingCache(4), DS4PoolingCache(4)
+    for t in range(3):
+        comp(xa[:, t : t + 1], c1, t)
+        comp(xb[:, t : t + 1], c2, t)
+    bc = DS4BatchPoolingCache.merge([c1, c2])
+    comp(mx.concatenate([xa[:, 3:5], xb[:, 3:5]], axis=0), bc,
+         mx.array([3, 3]))
+    assert bc.pooled.shape[1] == 1
+    assert bc.trim(2) == 2
+    assert bc.pooled is None and bc.make_mask(1) is None
