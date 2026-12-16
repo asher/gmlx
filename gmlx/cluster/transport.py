@@ -48,9 +48,11 @@ IPV6_BOUND_IF = getattr(socket, "IPV6_BOUND_IF", 125)
 # TCP keepalive on every cluster socket: a peer that vanishes with no FIN
 # or RST (power loss, panic, a pulled cable) is found after KEEP_IDLE_S
 # idle plus KEEP_COUNT unanswered probes KEEP_INTERVAL_S apart, about 30 s,
-# where the macOS defaults take over two hours. A live peer's kernel
-# answers the probes whatever its process is doing. Darwin names the idle
-# option TCP_KEEPALIVE, Linux TCP_KEEPIDLE.
+# where the macOS defaults take over two hours. That holds when nothing
+# this side sent is still unacknowledged; otherwise the kernel retransmits
+# instead of probing and its retransmit limit ends the link in minutes.
+# A live peer's kernel answers the probes whatever its process is doing.
+# Darwin names the idle option TCP_KEEPALIVE, Linux TCP_KEEPIDLE.
 KEEP_IDLE_S = 15
 KEEP_INTERVAL_S = 5
 KEEP_COUNT = 3

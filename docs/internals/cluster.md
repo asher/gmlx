@@ -240,7 +240,10 @@ deadline. TCP keepalive on every cluster socket ends a session whose peer
 vanished with no FIN or RST (power loss, a panic, a pulled cable): after
 15 s idle the kernel sends up to 3 probes 5 s apart, so the session ends
 and frees its caches about 30 s after the peer went, where the macOS
-defaults take over two hours. A live peer's kernel answers the probes
+defaults take over two hours. That holds when nothing the listener sent
+is still unacknowledged; otherwise the kernel retransmits instead of
+probing, and its retransmit limit ends the session in minutes. A live
+peer's kernel answers the probes
 whatever its process is doing. A Mac asleep that long loses its links
 too, and the coordinator's next request plans the split again. Once a
 frame starts, each gap between its bytes is held to `timeout_s`, and so
