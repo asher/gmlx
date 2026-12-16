@@ -14,13 +14,20 @@ from .residency_types import (SEGMENT_KIND, _Entry, _Scratch, _build_scratch,
                               _log)
 from .residency_workers import _holds_worker
 
-# How long the server's stop, and the process's exit, wait for the splits
-# that still send their UNLOADs.
-CLOSE_WAIT_S = 10.0
-# The threads of those closes, by the id of the split each one closes.
+# How long the server's stop and the process's exit wait, together, for
+# the splits that still send their UNLOADs: one deadline, set by the first
+# of the two to wait, after which the links of the closes still sending
+# are hung up. It fits the cluster's share of gmlx serve stop's 15 s.
+CLOSE_WAIT_S = 2.0
+# How long a close whose links were hung up gets to end.
+_HUNG_UP_JOIN_S = 0.5
+# The threads of those closes and their splits, by the id of the split.
 _CLOSES: dict = {}
 _CLOSES_LOCK = threading.Lock()
 _AT_EXIT: list = []
+# The deadline the stop or the exit set and the closes in flight then, as
+# (deadline, ids). It holds only while one of those closes is in flight.
+_DEADLINE: list = []
 
 
 class _Teardown:
@@ -29,9 +36,10 @@ class _Teardown:
     def close_splits(self, timeout_s: float = CLOSE_WAIT_S) -> bool:
         """At the server's stop: close every split the pool holds, so each
         follower frees its layers at once, and wait up to ``timeout_s``
-        for those closes and any a teardown began; False when one is still
-        sending. A closed split's entry drains: no request takes it, and
-        it is torn down once its last one ends."""
+        for those closes and any a teardown began (:func:`end_split_closes`);
+        False when one was still sending, and its links were hung up. A
+        closed split's entry drains: no request takes it, and it is torn
+        down once its last one ends."""
         with self._lock:
             splits = []
             for e in self._entries.values():
@@ -45,7 +53,7 @@ class _Teardown:
                 self._publish()
         for split in splits:
             close_split_soon(split)
-        return wait_split_closes(timeout_s)
+        return end_split_closes(timeout_s)
 
     def _teardown_all(self, torn: list, released: list) -> None:
         """Tear down the entries taken out of the pool, with no _lock held:
@@ -286,8 +294,8 @@ def _close_split(split) -> None:
 
 def close_split_soon(split) -> threading.Thread:
     """Close ``split`` on a thread of its own, which the server's stop
-    and the process's exit wait for up to CLOSE_WAIT_S
-    (:func:`wait_split_closes`): each follower then frees the layers at
+    and the process's exit wait for up to CLOSE_WAIT_S in all
+    (:func:`end_split_closes`): each follower then frees the layers at
     once, as an UNLOAD asks, where a link that only drops leaves them for
     the follower's keep time. A split already closing keeps its thread."""
     key = id(split)
@@ -298,16 +306,18 @@ def close_split_soon(split) -> threading.Thread:
         finally:
             with _CLOSES_LOCK:
                 _CLOSES.pop(key, None)
+                if not _CLOSES:
+                    _DEADLINE.clear()
 
     with _CLOSES_LOCK:
-        t = _CLOSES.get(key)
-        if t is not None:
-            return t
+        got = _CLOSES.get(key)
+        if got is not None:
+            return got[0]
         if not _AT_EXIT:
-            _AT_EXIT.append(atexit.register(wait_split_closes))
+            _AT_EXIT.append(atexit.register(end_split_closes))
         t = threading.Thread(target=run, daemon=True, name="gmlx-split-close")
         # Started under the lock: a wait never joins a thread not started.
-        _CLOSES[key] = t
+        _CLOSES[key] = (t, split)
         t.start()
     return t
 
@@ -315,13 +325,47 @@ def close_split_soon(split) -> threading.Thread:
 def wait_split_closes(timeout_s: float = CLOSE_WAIT_S) -> bool:
     """Wait up to ``timeout_s`` for the split closes in flight; False when
     one is still sending."""
-    end = time.monotonic() + timeout_s
+    return _wait_until(time.monotonic() + timeout_s)
+
+
+def _wait_until(end: float) -> bool:
     while True:
         with _CLOSES_LOCK:
-            pending = list(_CLOSES.values())
+            pending = [t for t, _ in _CLOSES.values()]
         if not pending:
             return True
         left = end - time.monotonic()
         if left <= 0:
             return False
         pending[0].join(left)
+
+
+def end_split_closes(timeout_s: float = CLOSE_WAIT_S) -> bool:
+    """At the server's stop and at the process's exit: wait for the split
+    closes in flight until one deadline, ``timeout_s`` from the first of
+    these calls, then hang up the links of the closes still sending, so
+    each ends at once and its follower frees the layers at its keep time.
+    A later call while one of them is still in flight waits only what is
+    left of that deadline. False when a close was still sending at the
+    deadline."""
+    with _CLOSES_LOCK:
+        if not _CLOSES:
+            _DEADLINE.clear()
+            return True
+        if not _DEADLINE or not (_DEADLINE[0][1] & _CLOSES.keys()):
+            # No deadline yet, or every close it was set for has ended: a
+            # close begun since gets a deadline of its own.
+            _DEADLINE[:] = [(time.monotonic() + timeout_s, set(_CLOSES))]
+        end = _DEADLINE[0][0]
+    if _wait_until(end):
+        return True
+    with _CLOSES_LOCK:
+        pending = list(_CLOSES.values())
+    for _t, split in pending:
+        for hop in getattr(split, "hops", ()):
+            try:
+                hop.link.close("this Mac's server stops")
+            except Exception:  # noqa: BLE001 - the stop goes on
+                _log.debug("cluster: a split's link did not close", exc_info=True)
+    _wait_until(time.monotonic() + _HUNG_UP_JOIN_S)
+    return False

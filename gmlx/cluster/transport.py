@@ -96,6 +96,11 @@ class Conn(abc.ABC):
         and a receive in progress see it end, and the owner closes it."""
         self.close()
 
+    def peer_ended(self) -> bool:
+        """Whether the peer has ended the connection, looked at with no
+        wait: by the owner, between frames. False when it cannot tell."""
+        return False
+
     @property
     @abc.abstractmethod
     def closed(self) -> bool: ...
@@ -214,6 +219,18 @@ class TcpConn(Conn):
                 self._sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+
+    def peer_ended(self) -> bool:
+        if self._closed:
+            return True
+        try:
+            # Every send and receive sets its own timeout.
+            self._sock.settimeout(0.0)
+            return self._sock.recv(1, socket.MSG_PEEK) == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True
 
     def _fail(self, message: str, cause: BaseException | None = None):
         self.close()

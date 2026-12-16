@@ -321,12 +321,15 @@ class _Segments:
         """Under _lock, at an acquire's lookup that found ``entry``: a
         draining segment is refused, and a draining entry of this Mac's
         raises ``_Drained``, which the acquire waits out with no lock
-        held. A split entry whose hop broke, or whose follower drains its
-        segment, drains from here: it takes no new request, and goes once
-        its last one ends, at once when it has none."""
+        held. A split entry whose hop broke, or whose follower closed a
+        link since the last request or drains its segment, drains from
+        here: it takes no new request, and goes once its last one ends, at
+        once when it has none."""
         split = entry.split
         if split is not None and not entry.draining:
-            why = split.broken or (_FOLLOWER_DRAINS if split.draining else None)
+            check = getattr(split, "check_links", None)
+            why = (check() if callable(check) else split.broken) or (
+                _FOLLOWER_DRAINS if split.draining else None)
             if why:
                 self._mark_split_draining(entry, why)
         if not entry.draining:

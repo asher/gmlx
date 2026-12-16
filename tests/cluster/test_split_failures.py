@@ -29,6 +29,7 @@ from gmlx.serve import tick_guard as tg
 from gmlx.serve.capacity import DrainDeferred
 from split_macs import PROMPT, Mac, Spec, drive, pair_both, segments, whole_logits, wont_fit
 from test_loader_api import _mint_tiny_llama
+from test_residency import GB
 
 pytestmark = pytest.mark.host_gb(64)
 
@@ -83,6 +84,73 @@ def test_a_broken_split_is_torn_down_and_planned_again_at_the_next_request(split
         assert mx.array_equal(g, w)
 
 
+@pytest.mark.parametrize("how", ["evicted", "restarted"])
+def test_a_split_whose_follower_ends_its_link_between_requests_fails_no_request(
+        split, how):
+    """beta evicts the idle segment for a load of its own, or its server
+    restarts: the link ends while the split is idle. The next acquire on
+    alpha sees the closed link before any op, so the request is deferred
+    with the retry the pool gives a broken split, never failed, and the
+    one after it plans the split again."""
+    s = split
+    old = s.entry.split
+    (seg,) = segments(s.beta)
+    if how == "evicted":
+        s.beta.pool._budget = 1 * GB
+        s.beta.acquire("/own.gguf")
+        assert seg.gone.wait(60)
+    else:
+        lst = s.beta.node.listener
+        with lst._conns_lock:
+            conns = list(lst._conns)
+        for conn in conns:
+            conn.close()
+    with pytest.raises(DrainDeferred, match="a hop of its split broke"):
+        s.alpha.pool.acquire(s.path, None, "auto", build_spec=Spec(cluster=PINNED))
+    assert old.broken.startswith("beta: the link is closed: ")
+    assert s.entry.gone.wait(60)
+    again = s.alpha.acquire(s.path, Spec(cluster=PINNED))
+    assert again.split is not None and again.split is not old
+    got = drive(again.split.owner, again.split.owner.make_cache())
+    for g, w in zip(got, whole_logits(s.path)):
+        assert mx.array_equal(g, w)
+
+
+def test_an_evicted_segment_hangs_up_before_it_drops_its_layers(split, monkeypatch):
+    """beta evicts the idle segment: its links hang up before the drop's
+    collection, so alpha's next acquire is deferred while beta still
+    frees the layers, not admitted to fail at its first op."""
+    import time
+
+    s = split
+    old = s.entry.split
+    (seg,) = segments(s.beta)
+    host = seg.segment
+    dropping, release = threading.Event(), threading.Event()
+    real = host._drop
+
+    def slow_drop():
+        dropping.set()
+        assert release.wait(60)
+        real()
+    monkeypatch.setattr(host, "_drop", slow_drop)
+    s.beta.pool._budget = 1 * GB
+    evict = threading.Thread(target=s.beta.acquire, args=("/own.gguf",), daemon=True)
+    evict.start()
+    try:
+        assert dropping.wait(60)
+        end = time.monotonic() + 30
+        while old.check_links() is None and time.monotonic() < end:
+            time.sleep(0.01)
+        assert old.broken is not None and not release.is_set()
+        with pytest.raises(DrainDeferred, match="a hop of its split broke"):
+            s.alpha.pool.acquire(s.path, None, "auto", build_spec=Spec(cluster=PINNED))
+    finally:
+        release.set()
+    evict.join(60)
+    assert not evict.is_alive() and seg.gone.wait(60) and s.entry.gone.wait(60)
+
+
 def test_an_idle_broken_split_is_reaped_pinned_or_not(split, caplog):
     s = split
     caplog.set_level(logging.INFO)
@@ -119,11 +187,36 @@ def test_a_follower_out_of_memory_fails_the_tick_as_a_spoiled_command_buffer(
     assert s.entry.split.broken is None
 
 
+def test_a_follower_gpu_fault_fails_the_tick_as_a_gpu_fault_here(split, monkeypatch):
+    """The follower's FORWARD meets a command buffer failure that is not
+    out of memory: it answers E_INTERNAL saying so, and the coordinator's
+    forward raises an error the tick guard takes as a GPU fault on this
+    Mac, so it drops the engine and takes back the window's stores. The
+    hop stays whole."""
+    s = split
+    (seg,) = segments(s.beta)
+
+    def fault(handle, tensors, keep):
+        raise RuntimeError("[METAL] Command buffer execution failed: Caused GPU Page "
+                           "Fault Error (00000006:kIOGPUCommandBufferCallbackErrorPageFault)")
+    monkeypatch.setattr(seg.segment, "_forward", fault)
+    model = s.entry.split.owner
+    with pytest.raises(ClusterRemoteError) as got:
+        drive(model, model.make_cache())
+    e = got.value
+    assert e.status == Status.E_INTERNAL and e.meta.get("command_buffer") is True
+    assert isinstance(e, RuntimeError)
+    assert tg.is_gpu_fault(e) and tg.is_command_buffer_failure(e)
+    assert not tg.is_memory_error(e)
+    assert s.entry.split.broken is None
+
+
 @pytest.mark.parametrize("status", [Status.E_NO_ROOM, Status.E_INTERNAL, Status.E_EVICTED])
 def test_a_follower_answer_other_than_out_of_memory_is_no_memory_error(status):
     e = remote_error(status, "beta: no", peer="beta")
     assert type(e) is ClusterRemoteError
     assert not tg.is_memory_error(e) and not tg.is_command_buffer_failure(e)
+    assert not tg.is_gpu_fault(e)
 
 
 def test_a_split_teardown_sends_its_unloads_off_the_build_lock(split):
@@ -252,6 +345,53 @@ def test_the_servers_stop_unloads_each_split_so_its_follower_frees_the_layers(sp
     assert s.entry.gone.wait(60)
 
 
+def _serve_node(mac, name):
+    from gmlx.config import ClusterCfg
+    from gmlx.serve.patches import cluster as sc
+
+    n = mac.node
+    return sc.ServeNode(n.listener, mac.hosting, pool=mac.pool, splits=mac.splits,
+                        home=n.home, ccfg=ClusterCfg(name=name, port=n.listener.port,
+                                                     discover=False), name=name)
+
+
+def test_a_stop_whose_follower_never_answers_its_unload_hangs_the_link_up(
+        split, monkeypatch):
+    """beta takes the UNLOAD and never answers, as a Mac asleep does. The
+    stop waits CLOSE_WAIT_S, then hangs the link up, which ends the close
+    with beta still silent; the exit then has no close left to wait for."""
+    from gmlx.serve import residency_teardown as rt
+
+    s = split
+    held = threading.Event()
+    monkeypatch.setattr(s.beta.hosting, "_unload", lambda sess, req: held.wait(60))
+    old = s.entry.split
+    try:
+        _serve_node(s.alpha, "alpha").stop()
+        assert rt.wait_split_closes(30) and not held.is_set()
+        assert old.closed and all(h.link.closed for h in old.hops)
+        assert rt.end_split_closes()          # the exit hook
+    finally:
+        held.set()
+
+
+def test_a_stop_during_a_build_on_the_follower_does_not_wait_for_the_build(split):
+    """A build holds beta's build lock when beta's server stops: the stop
+    returns with the lock still held, and the segment it could not unload
+    goes once the build lets the lock go."""
+    s = split
+    (seg,) = segments(s.beta)
+    s.beta.pool._build_lock.acquire()
+    try:
+        stopper = threading.Thread(target=_serve_node(s.beta, "beta").stop, daemon=True)
+        stopper.start()
+        stopper.join(30)
+        assert not stopper.is_alive() and not seg.gone.is_set()
+    finally:
+        s.beta.pool._build_lock.release()
+    assert seg.gone.wait(60)
+
+
 def test_a_teardowns_close_is_waited_for_at_the_stop_and_the_exit(split, monkeypatch):
     """A split an unload tore down sends its UNLOADs on a thread of its
     own: the server's stop and the process's exit wait for that thread."""
@@ -273,3 +413,38 @@ def test_a_teardowns_close_is_waited_for_at_the_stop_and_the_exit(split, monkeyp
     assert rt._AT_EXIT                        # the exit waits as well
     hold.set()
     assert rt.wait_split_closes(60) and done.is_set() and old.closed
+
+
+class _HeldSplit:
+    """A split whose close sends until ``release`` is set or its link is
+    hung up, as a close to a follower that is slow to answer."""
+
+    def __init__(self):
+        self.release, self.hung_up = threading.Event(), threading.Event()
+        self.hops = [SimpleNamespace(link=SimpleNamespace(
+            close=lambda reason: (self.hung_up.set(), self.release.set())))]
+
+    def close(self):
+        assert self.release.wait(60)
+
+
+def test_a_close_begun_after_a_stop_hung_up_gets_a_deadline_of_its_own():
+    """A stop hangs up a close that did not end in time. A close begun
+    later (another server's stop in the process, or the exit hook) waits
+    its own deadline: it is not hung up at once by the old one."""
+    from gmlx.serve import residency_teardown as rt
+
+    first = _HeldSplit()
+    rt.close_split_soon(first)
+    assert not rt.end_split_closes(0.0) and first.hung_up.is_set()
+    assert rt.wait_split_closes(30)
+    second = _HeldSplit()
+    rt.close_split_soon(second)
+    got = []
+    ender = threading.Thread(target=lambda: got.append(rt.end_split_closes(30)),
+                             daemon=True)
+    ender.start()
+    ender.join(0.5)                       # the ender is waiting on the close
+    second.release.set()
+    ender.join(30)
+    assert got == [True] and not second.hung_up.is_set()

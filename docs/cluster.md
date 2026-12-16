@@ -414,11 +414,17 @@ loaded longer. Set `rehome_idle_s: 0` to keep a split until it unloads.
 
 A split stops taking new requests when its link breaks or a paired Mac
 needs the memory of its layers for a load of its own. It unloads once its
-last request ends, and the next request plans the split again. A server
-that stops unloads its splits' layers on the paired Macs as it goes. When a
-paired Mac runs out of memory running its layers, the step fails as one
-that runs out of memory on this Mac does: the server frees memory and
-runs the requests again, on the same split.
+last request ends, and the next request plans the split again. A link the
+paired Mac closed while the split was idle, because it restarted or freed
+those layers for a load of its own, is seen when the next request
+arrives: that request waits for the new plan or is told to retry, and is
+not failed. A link that breaks after the request was admitted, or a Mac
+that drops off the network without closing the link, fails the request
+at its next step on that Mac, as does a link that breaks while a request
+runs. A server that stops unloads its splits' layers on the paired Macs
+as it goes. When a paired Mac runs out of memory running its layers, the
+step fails as one that runs out of memory on this Mac does: the server
+frees memory and runs the requests again, on the same split.
 
 ## Watch a split
 

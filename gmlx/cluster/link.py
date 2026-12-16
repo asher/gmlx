@@ -388,6 +388,24 @@ class Link:
                                  flags=Flag.NO_REPLY, handle=handle),
                            deadline=deadline or time.monotonic() + self.timeouts.timeout_s)
 
+    def ended(self) -> bool:
+        """Whether the link is closed, or its peer ended the connection
+        since the last request, which closes it. Looks only while no
+        request holds the link, and is False while one does: that request
+        hears of the end itself."""
+        if self.conn.closed:
+            return True
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if not self.conn.closed and not self.conn.peer_ended():
+                return False
+            self.close_reason = self.close_reason or "the peer closed the connection"
+            self.conn.close()
+            return True
+        finally:
+            self._lock.release()
+
     def _check_open(self) -> None:
         if self.conn.closed or self._hung_up:
             raise self._closed_error()

@@ -194,8 +194,8 @@ def test_a_forward_or_a_request_cache_op_the_follower_cannot_place_breaks_the_sp
 @pytest.mark.parametrize("why", ["dead", "timeout", "evicted"])
 def test_a_broken_split_names_its_mac_once(follower, why):
     """A follower that closes its end, one that answers no FORWARD before
-    its cap, and one that evicted the segment: each reason leads with the
-    Mac's name and names it once."""
+    its cap, and one that evicted the segment and so hung its link up:
+    each reason leads with the Mac's name and names it once."""
     f = follower
     link = f.a.link_to(f.b, timeouts=Timeouts(forward_timeout_s=1.0))
     model, split, h = _split(SimpleNamespace(**{**vars(f), "link": link}))
@@ -227,8 +227,8 @@ def test_a_broken_split_names_its_mac_once(follower, why):
     assert reason.startswith("beta: ") and reason.count("beta") == 1, reason
     # A closed end reads as the peer's close or as a reset, by timing:
     # "the peer closed the connection" or "Connection reset by peer".
-    want = {"dead": "connection", "timeout": "FORWARD", "evicted": "E_EVICTED"}[why]
-    assert want in (reason.lower() if why == "dead" else reason), reason
+    want = {"dead": "connection", "timeout": "FORWARD", "evicted": "connection"}[why]
+    assert want in (reason if why == "timeout" else reason.lower()), reason
     caches[2].evicted = True                    # nothing to free on a closed link
     link.close()
 

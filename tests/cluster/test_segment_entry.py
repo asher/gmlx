@@ -134,6 +134,38 @@ def test_a_segment_loads_and_tears_down_on_its_own_thread(monkeypatch):
     assert drops == [name] and seg.gone.is_set() and not seg.segment._thread.is_alive()
 
 
+def test_a_segments_thread_is_stopped_at_exit_and_one_still_running_is_named(
+        monkeypatch, caplog):
+    """The thread runs the model's layers, so the exit stops it before the
+    interpreter finalizes, as it stops a generation worker: a forward that
+    outlasts the join leaves it named, and the exit ends the process
+    before finalizing rather than with that thread alive. An idle one
+    ends at once."""
+    from gmlx.serve import exit_join
+
+    monkeypatch.setattr(exit_join, "_stops", [])
+    monkeypatch.setattr(exit_join, "_left", False)
+    monkeypatch.setattr(exit_join, "_exiting", False)
+    monkeypatch.setattr(exit_join, "_JOIN_S", 1.0)
+    _, pool, _ = make_pool(64, {})
+    busy, _ = _stub_segment(pool, "/m.gguf")
+    idle, _ = _stub_segment(pool, "/n.gguf")
+    assert [s() for s, _ in exit_join._stops] == [host_mod._AT_EXIT.stop]
+    assert not host_mod._AT_EXIT.loading()
+    running, release = threading.Event(), threading.Event()
+    busy.segment.post(lambda: (running.set(), release.wait(60)))
+    assert running.wait(60)
+    exit_join._stop_all()
+    assert exit_join._left and busy.segment._thread.is_alive()
+    assert not idle.segment._thread.is_alive() and idle.segment.stopped
+    assert "the thread of layers 2-4 of m.gguf still runs at exit" in caplog.text
+    assert "of n.gguf still runs" not in caplog.text
+    release.set()
+    busy.segment._thread.join(60)
+    assert not busy.segment._thread.is_alive() and busy.segment.stopped
+    pool.clear()
+
+
 def test_a_segment_thread_that_ends_on_an_error_fails_the_ops_queued_on_it(monkeypatch,
                                                                          caplog):
     """The phase reset after an op raises, which ends the thread: its
@@ -296,6 +328,23 @@ def test_a_segment_is_in_its_decode_phase_only_while_a_row_is_in_flight(follower
     assert thread not in cb_phase._state["decoders"]
 
 
+def test_a_cache_op_that_names_the_load_phase_leaves_the_decode_phase_alone(follower):
+    """Only a segment's own load drops its thread's caps: a peer's cache op
+    that names the load phase runs under the phase the thread is in."""
+    from gmlx.serve import cb_phase
+
+    f = follower
+    mid = _load(f).model
+    (seg,) = _segments(f.pool)
+    thread = seg.segment._thread
+    h = f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": False}).meta["handle"]
+    seg.segment.call(lambda: None, phase="decode")
+    f.link.request(Op.CACHE_RESERVE, handle=h, meta={"tokens": 8, "phase": "load"})
+    assert thread in cb_phase._state["decoders"]
+    f.link.queue_free(h)
+    f.link.ping()
+
+
 def test_handles_of_another_link_are_stale_and_unknown_ones_not_found(follower):
     f = follower
     mid = _load(f).model
@@ -337,16 +386,16 @@ def test_a_segment_whose_thread_died_is_built_afresh_by_the_next_load(follower, 
     monkeypatch.setattr(cb_phase, "idle", idle)
     h = f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": False}).meta["handle"]
     f.link.queue_free(h)            # its last live cache: the phase resets and raises
-    f.link.stat()
+    f.link.flush_frees()
     host._thread.join(60)
     assert host.stopped and not host._thread.is_alive()
     if taken == "at once":
         assert dead.gone.wait(60) and _segments(f.pool) == []
     else:
         assert _segments(f.pool) == [dead]
-    with pytest.raises(ClusterRemoteError) as e:
-        f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": False})
-    assert e.value.status == Status.E_EVICTED
+    # The dead segment hung its link up, which the coordinator sees with
+    # no op sent.
+    assert f.link.ended() and f.link.closed
     retry = f.a.link_to(f.b)
     try:
         again = _load(f, link=retry).model
@@ -376,6 +425,34 @@ def test_a_dropped_link_frees_its_caches_and_the_layers_stay_for_the_next(follow
     f.link.request(Op.UNLOAD, model=1)
     assert seg.gone.wait(timeout=60) and host.stopped and _segments(f.pool) == []
     assert f.pool.stats()["resident_bytes"] == 0
+
+
+def test_layers_kept_from_a_file_since_replaced_are_never_handed_to_a_load_of_the_new(
+        follower, tmp_path):
+    """The layers of a dropped link stay for the keep time. The GGUF is then
+    replaced under the same name: a LOAD of the new file's identity gets
+    layers built from the new file, never the kept ones of the old."""
+    f = follower
+    path = str(tmp_path / "tiny.gguf")
+    _mint_tiny_llama(path, q8_0=True, untied=True, layers=4)
+    f.ident = gguf_identity(path)
+    _load(f)
+    (old,) = _segments(f.pool)
+    assert old.segment.spec.path == path
+    f.link.bye()
+    f.b.settle()
+    assert not old.gone.is_set() and old.segment.links == 0
+    os.remove(path)
+    _mint_tiny_llama(path, untied=True, layers=4)
+    f.ident = gguf_identity(path)
+    assert f.ident != old.segment.spec.identity
+    f.link = f.a.link_to(f.b)
+    _load(f)
+    new = next(e for e in _segments(f.pool) if e is not old)
+    assert new.segment.spec.identity == f.ident and new.segment.links == 1
+    assert old.segment.links == 0
+    assert {s["identity"] for s in f.link.stat().meta["segments"]} == {
+        f.ident, old.segment.spec.identity}
 
 
 def test_the_last_links_unload_answers_before_a_build_of_this_mac_ends(follower):
@@ -452,9 +529,10 @@ def test_a_segments_untracked_weights_are_its_own_and_leave_with_it(follower, mo
     assert whole not in pd._UNTRACKED_WEIGHTS
 
 
-def test_an_evicted_segment_answers_evicted_and_its_link_closes(follower):
+def test_an_evicted_segment_hangs_up_its_link_before_the_next_op(follower):
     """The segment holds only a prefix entry, so this Mac's own load takes
-    it; the link's next op hears so and the link closes."""
+    it and hangs up the link that holds it: the coordinator sees the link
+    end with no op sent, and an op on it fails."""
     f = follower
     f.pool._budget = 5 * GB
     mid = _load(f, kv=4 * GB).model
@@ -467,9 +545,10 @@ def test_an_evicted_segment_answers_evicted_and_its_link_closes(follower):
     assert seg.busy == 0
     acquire(f.pool, "/own.gguf")
     assert seg.gone.is_set() and resident(f.pool) == {"/own.gguf"}
-    with pytest.raises(ClusterRemoteError) as e:
+    assert f.link.ended() and f.link.closed
+    assert "the peer closed the connection" in f.link.close_reason
+    with pytest.raises(ClusterLinkError):
         f.link.request(Op.CACHE_MAKE, model=mid, meta={})
-    assert e.value.status == Status.E_EVICTED and f.link.closed
     f.b.settle()
 
 
@@ -480,8 +559,8 @@ def test_a_draining_segment_says_so_on_its_links_replies_and_goes_with_its_last_
     DRAINING, a refusal's, a forward's and STAT's too; a link without it
     hears none.
     A LOAD of its range is refused no room on either link. It goes once
-    the live cache is freed, the load lands, and the link's next op hears
-    the segment was evicted."""
+    the live cache is freed, the load lands, and the segment hangs up
+    its link."""
     f = follower
     f.pool._budget = 5 * GB
     f.pool.drain_wait_s = 60             # a guard: the drain ends when the cache does
@@ -526,14 +605,12 @@ def test_a_draining_segment_says_so_on_its_links_replies_and_goes_with_its_last_
     other.bye()
     assert t.is_alive() and not seg.gone.is_set()
     f.link.queue_free(live)
-    f.link.ping()                        # after the free
+    f.link.flush_frees()
     assert seg.gone.wait(60)
     t.join(60)
     assert not t.is_alive() and resident(f.pool) == {"/own.gguf"}
     f.pool.release(box["out"])
-    with pytest.raises(ClusterRemoteError) as e:
-        f.link.request(Op.CACHE_MAKE, model=mid, meta={})
-    assert e.value.status == Status.E_EVICTED and f.link.closed and not f.link.draining
+    assert f.link.ended() and f.link.closed
     f.b.settle()
 
 

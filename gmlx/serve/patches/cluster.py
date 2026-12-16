@@ -19,16 +19,19 @@ off. The server's shutdown takes the splits back from the pool, so no
 new split is made, and closes each split the pool holds, so its followers
 free their layers at once; then it stops the advert, then the listener,
 which ends every link and frees its caches, then the hosting, which
-unloads the segments left.
+unloads the segments left. All of it ends within ``STOP_S``, so the
+workers' stops at exit still fit inside gmlx serve stop's 15 s.
 
 The cluster's routes (``gmlx.cluster.routes``) and the ``cluster``
 section of ``/v1/metrics`` read the node this module keeps.
 
 A segment's GGUF is looked up by its file name in ``cluster.push_dir``,
 then each ``server.model_dirs`` entry, then the folder of each configured
-model, and taken only when its identity is the one the LOAD names. The
-listener also takes the GGUFs paired Macs push (``gmlx.cluster.push``),
-into ``cluster.push_dir``, else the first ``server.model_dirs`` entry.
+model, of the config as the server's last reload left it, then in those
+of its start, and taken only when its identity is the one the LOAD
+names. The listener also takes the GGUFs paired Macs push
+(``gmlx.cluster.push``), into ``cluster.push_dir``, else the first
+``server.model_dirs`` entry.
 """
 from __future__ import annotations
 
@@ -39,6 +42,7 @@ import logging
 import math
 import os
 import threading
+import time
 
 _log = logging.getLogger(__name__)
 
@@ -46,6 +50,11 @@ _SERVER = "gmlx._vendor.mlx_vlm.server"
 
 # Seconds between tries of a cluster port another process holds.
 RETRY_S = 5.0
+# The longest the cluster's part of the server's stop takes: what the
+# workers' joins at exit (``gmlx.serve.exit_join``) leave of gmlx serve
+# stop's 15 s before its SIGKILL. The splits' UNLOADs get CLOSE_WAIT_S of
+# it.
+STOP_S = 3.0
 
 # The node this process runs while the server is up, or None.
 _NODE: "ServeNode | None" = None
@@ -177,13 +186,16 @@ class ServeNode:
 
     def stop(self) -> None:
         """Take the splits back from the pool, so no new split is made,
-        and close the ones it holds, waiting a bounded time for their
+        and close the ones it holds, waiting up to CLOSE_WAIT_S for their
         UNLOADs (each follower frees its layers at once, where a link that
-        only drops leaves them there for the follower's keep time); then
-        stop the port's retries, the advert, the listener and the hosting.
-        Each step runs whatever the one before it raised."""
+        only drops leaves them there for the follower's keep time) and
+        hanging up the links of those still sending; then stop the port's
+        retries, the advert, the listener and the hosting. All of it ends
+        within STOP_S: no step waits past that for a thread or the build
+        lock. Each step runs whatever the one before it raised."""
         from gmlx.serve.residency_teardown import CLOSE_WAIT_S
 
+        deadline = time.monotonic() + STOP_S
         with self._lock:
             self._stop.set()
         pool = self.pool
@@ -196,22 +208,26 @@ class ServeNode:
                 _log.warning("cluster: a paired Mac did not answer the unload of its layers "
                              "within %.0f s; it frees them at its keep time", CLOSE_WAIT_S)
         finally:
-            self._stop_rest()
+            self._stop_rest(deadline)
 
-    def _stop_rest(self) -> None:
+    def _stop_rest(self, deadline: float | None = None) -> None:
+        def left(most: float) -> float:
+            return most if deadline is None else max(0.0, min(most, deadline -
+                                                              time.monotonic()))
         # The listener stops once the port's retries no longer start it;
-        # the advert a retry makes after that stops on its own.
+        # the advert a retry makes after that stops on its own, as does a
+        # listener a retry starts once the stop has stopped waiting.
         retry = self._retry
         if retry is not None and retry is not threading.current_thread():
-            self._retries_done.wait(30)
+            self._retries_done.wait(left(30))
         try:
             if self.advert is not None:
                 self.advert.stop()
         finally:
             try:
-                self.listener.stop()
+                self.listener.stop(deadline=deadline)
             finally:
-                self.hosting.close()
+                self.hosting.close(deadline=deadline)
 
 
 def segment_dirs(cfg, model_paths=()) -> list[str]:
@@ -226,6 +242,25 @@ def segment_dirs(cfg, model_paths=()) -> list[str]:
         if d not in out:
             out.append(d)
     return out
+
+
+def _live_dirs(cfg, model_paths=()):
+    """Where a LOAD's file is looked for: :func:`segment_dirs` of the
+    config and models the server runs as its last reload left them, then
+    those of its start, when ``cfg`` is the config the server registered;
+    else the folders of ``cfg`` and ``model_paths``."""
+    from gmlx.serve import bridge_vlm as serving
+
+    first = segment_dirs(cfg, model_paths)
+    live = _live_config(cfg)
+    if not callable(live):
+        return first
+
+    def dirs() -> list[str]:
+        paths = [rm.path for rm in serving.resolved_models().values()]
+        now = segment_dirs(live(), paths)
+        return now + [d for d in first if d not in now]
+    return dirs
 
 
 def _live_config(cfg):
@@ -264,7 +299,7 @@ def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
                    timeouts=Timeouts.from_cfg(ccfg))
     # Its handlers are in place before the port opens, so no peer meets a
     # listener that serves no segment.
-    hosting = Hosting(lst, pool, resolve_in(segment_dirs(cfg, model_paths)),
+    hosting = Hosting(lst, pool, resolve_in(_live_dirs(cfg, model_paths)),
                       coordinate=ccfg.coordinate)
     Receiver(lst, push_folder(cfg), int(ccfg.push_reserve_gb * GB),
              model_dirs=getattr(cfg, "model_dirs", None) or (), config=_live_config(cfg))

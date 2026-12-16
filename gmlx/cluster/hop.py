@@ -288,6 +288,15 @@ class Hop(SegmentRef):
         self.broken = self.broken or f"{self.peer}: {why}"
         return ClusterProtocolError(f"{self.peer}: {why}", peer=self.peer)
 
+    def check_link(self) -> str | None:
+        """``broken``, after a look at the link while no op holds it: one
+        the follower closed since the last op, as it does when it evicts
+        the segment or stops, breaks the hop."""
+        if self.broken is None and self.link.ended():
+            why = self.link.close_reason
+            self.broken = f"{self.peer}: the link is closed" + (f": {why}" if why else "")
+        return self.broken
+
     def _failed(self, e: Exception, *, request: bool = False) -> None:
         """``request``: the op ran on a request's cache, which the follower
         holds while the split stands."""

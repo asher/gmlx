@@ -422,27 +422,49 @@ between its stop and its start. The shutdown ends the thread, and waits
 for it only until it no longer starts or stops the listener: the bridge
 lookup and the advert after a bind run outside the node's lock, and an
 advert made once the node stopped is stopped there. A bind of the thread
-still holds a shutdown, with the bridge lookup that `Listener.start`
-runs once a bind on the addresses it reused succeeds: two spawns,
-`networksetup` then `ifconfig`, each with its own 10 s timeout, so up to
-about 20 s. The routes, and the metrics, report such a node as `enabled`
-false, its `reason`, and `waiting` while it tries the port.
+can run long, with the bridge lookup that `Listener.start` runs once a
+bind on the addresses it reused succeeds: two spawns, `networksetup`
+then `ifconfig`, each with its own 10 s timeout, so up to about 20 s.
+The shutdown waits for it only within `STOP_S`; a listener the thread
+starts after that sees the stop and stops itself. The routes, and the
+metrics, report such a node as `enabled` false, its `reason`, and
+`waiting` while it tries the port.
 The listener reads the bridge's addresses when it binds, so a cable
 connected after that is not listened on until the server restarts. A
 LOAD's file is looked for by name in
 `push_dir`, each `model_dirs` entry and the folder of each configured
-model, and taken only at the identity the LOAD names. Once the listener
+model, of the config as the server's last reload left it and then of
+its start, and taken only at the identity the LOAD names. The pool keys
+a segment by that identity and the indexer sidecar it runs with as well
+as its range, so layers kept from a file replaced since are never handed
+to a LOAD of the new one. Once the listener
 runs, the server hands the residency pool a `Splits` over the same peer
 store and `cluster.drain_wait_s`, so its cold loads may split (see
 [Pool integration](#pool-integration)). The server's shutdown first
 takes the `Splits` back from the pool, so no new split is made, and
 closes each split the pool holds (`close_splits`): its entry drains, and
 its UNLOADs go out on threads the stop waits for up to `CLOSE_WAIT_S`
-(10 s), so each follower frees its layers at once rather than at its
+(2 s), so each follower frees its layers at once rather than at its
 keep time. A split a teardown closes, as after `/unload`, closes on the
-same kind of thread, and the process's exit waits for it as well. Then
-the shutdown stops the advert, then the listener, which ends every link
-and frees its caches, then the hosting, which unloads the segments left.
+same kind of thread, and the process's exit waits for it as well. The
+stop and the exit share one deadline (`end_split_closes`): the first to
+wait sets it, a later one waits only what is left, and once it passes
+the links of the closes still sending are hung up, which ends each at
+once and leaves those layers to the follower's keep time. Then the
+shutdown stops the advert, then the listener, which ends every link and
+frees its caches, then the hosting, which unloads the segments left on
+threads of their own. The whole cluster stop ends within `STOP_S` (3 s),
+what the workers' joins at exit (`gmlx.serve.exit_join`) leave of `gmlx
+serve stop`'s 15 s: the port's retries, the listener's joins and the
+hosting's unloads are each waited for only until then, so no stop waits
+for the build lock behind a load. The segments' threads are stopped at
+exit through one `exit_join.stop_at_exit` entry (`host._SegmentThreads`),
+before the interpreter finalizes, as a generation worker is: each is
+told to end, with no collection or cache clear, then all are joined
+until one deadline; one still in a forward past it is named, and the
+process ends before finalizing. A segment whose layers still load at
+the stop makes the serve end as it does with a model loading
+(`end_if_loading`).
 
 The patch chain adds the cluster's routes (`gmlx/cluster/routes.py`),
 which read the node, why the cluster is off and the config through
@@ -1003,7 +1025,13 @@ the governor, so the governor counts no peer bytes here of either kind.
 A segment's thread that ends on an error, such as one its phase reset
 raises after an op, logs it, drops the layers, marks its host stopped
 and fails each op still queued with `SegmentGone`, so no caller waits on
-a thread that has ended; an op on it from then on is `E_EVICTED`. The
+a thread that has ended; an op on it from then on is `E_EVICTED`. A
+segment that stops for any reason while links hold it, evicted, drained
+or ended on an error, hangs those links up from its thread
+(`Hosting._gone`), so each coordinator sees its link end before its
+next request rather than at a failed op of it, and before it drops the
+layers. The window left: a request admitted before the hang-up lands fails at
+its first op, and a peer gone with no FIN is seen only by an op. The
 pool then takes its entry out on a thread of its own, whatever holds
 it, and no acquire returns a segment whose thread has ended (a LOAD
 that comes first takes it out under the build lock), so the
@@ -1135,8 +1163,9 @@ as no build of this Mac's holds the build lock, under that lock, as
 every teardown, so no load's gate measures while it frees. The teardown
 runs on a thread of its own, so the reply does not wait, and a link that
 loads the range again before then keeps the layers. A segment evicted
-for this Mac's own load answers its link's next op `E_EVICTED`, and the
-link closes.
+for this Mac's own load hangs up the links that hold it; an op that
+reaches it before the hang-up is answered `E_EVICTED`, and the link
+closes.
 
 When a load of this Mac's own needs room that only busy segments hold,
 it drains them. After the load's header checks and before the build
@@ -1165,11 +1194,11 @@ eviction of that entry would make room for.
   rows to the split is the coordinator's part.
 - The segment is torn down the moment its last live cache goes, whether
   or not the load still waits, on a thread of its own
-  (`gmlx-segment-drained`) and under the build lock. Its link's next op
-  is `E_EVICTED`.
+  (`gmlx-segment-drained`) and under the build lock, and hangs up its
+  links.
 - The load waits for those teardowns with no lock held, up to the
-  pool's `drain_wait_s`, 120 s by default. The pool reads it from
-  `cluster.drain_wait_s` in the config once that key is wired. Past it
+  pool's `drain_wait_s`, 120 s by default, which the serving node sets
+  from `cluster.drain_wait_s` once its listener runs. Past it
   the load takes today's path: a resident load goes over the budget, and
   a streamed one gets the retry 503. The segments keep draining, so a
   retry finds the room.
@@ -1864,7 +1893,13 @@ the lower node id's LOAD may reach the higher once that whole load ended.
 A split entry leaves the pool by the drain path. At an acquire's lookup,
 a split whose hop broke, or whose follower drains its segment for a load
 of its own, marks the entry draining, logs why, and the entry goes once
-its last request ends. The reaper takes an idle broken split even when
+its last request ends. The lookup first looks at each hop's link while
+no op holds it (`Split.check_links`, a peek that does not wait): a link
+the follower closed since the last op, as it does when it evicts the
+segment or its server stops, breaks the hop there, so the request takes
+the drain path's wait and new plan instead of failing on its first op.
+A follower that vanishes without closing its socket is seen only by an
+op. The reaper takes an idle broken split even when
 it is pinned. The teardown closes the `Split` on a thread of its own
 (`gmlx-split-close`), so its UNLOADs never wait under the build lock.
 
@@ -1872,15 +1907,26 @@ A follower that runs out of memory answers `E_MEMORY`, which the link
 raises as `ClusterMemoryError`, a `RuntimeError`. The tick guard reads it
 as a memory error and as a command buffer that failed, since the local
 layers of the step already ran: the engine is dropped, its rows requeue,
-and the split stands.
+and the split stands. A follower's op that fails on any other command
+buffer failure answers `E_INTERNAL` with `command_buffer` true in its
+meta, which the link raises as `ClusterCommandBufferError`, a
+`RuntimeError` that carries the follower's Metal error. The tick guard
+takes it as it takes a GPU fault on this Mac: one contained retry that
+drops the engine, takes back the prefix-cache stores of the window and
+requeues the rows, whose dropped stand-ins free their caches on the
+follower, snapshots included; a second one in a row propagates. The
+split stands.
 
 `tests/cluster/test_split_decision.py` covers the decision in order, with
 real splits whose logits equal the whole model's; `test_refusals.py` each
 setting's line and refusal; `test_one_coordinator.py` each answer of
 `E_COORDINATOR`; `test_deadlines.py` the back-off and two Macs that each
 coordinate a model on the other; `test_split_failures.py` a broken
-split, an idle one, a follower out of memory and the teardown off the
-build lock; `test_ledger.py` the stage arithmetic and a real split's
+split, an idle one, a link the follower closed between requests, a
+follower out of memory or with a GPU fault, and the teardown off the
+build lock; `test_split_conformance.py` the replay on the same split
+after a follower runs out of memory or meets a GPU fault, under the
+serve engine; `test_ledger.py` the stage arithmetic and a real split's
 stages; `test_cluster_routes.py` the routes, a pin and the metrics;
 `test_two_process.py` a follower in a process of its own, at one row and
 at three, and the link error once it is killed.

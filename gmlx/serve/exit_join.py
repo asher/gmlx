@@ -85,6 +85,12 @@ def stop_at_exit(stop, loading=None) -> None:
             _hooked = True
 
 
+def stops_at_exit(stop) -> bool:
+    """Whether ``stop`` is registered with :func:`stop_at_exit`."""
+    with _lock:
+        return any(ref() == stop for ref, _ in _stops)
+
+
 def run_first() -> None:
     """Put the exit hook ahead of every atexit hook registered so far
     (atexit runs the last registered first). A worker's load registers
