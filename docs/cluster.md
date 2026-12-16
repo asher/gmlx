@@ -293,9 +293,9 @@ memory, in this order:
    free right now splits once the idle models here have unloaded, before
    its experts would stream; this Mac keeps only the share that fits the
    memory free then, and when even that share does not fit, the experts
-   stream as they do with no Mac paired. A dense model short only of the memory free
-   right now waits for room as it does with no Mac paired. One line in
-   the server log names the Macs and the cuts:
+   stream as they do with no Mac paired. A dense model short only of
+   the memory free right now waits for room as it does with no Mac
+   paired. One line in the server log names the Macs and the cuts:
 
    ```text
    cluster: Big-Model-Q4_K_M.gguf is split over studio, laptop, cut at layer 40

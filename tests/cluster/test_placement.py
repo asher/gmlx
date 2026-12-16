@@ -430,6 +430,54 @@ def test_many_paired_macs_plan_in_a_bounded_search(monkeypatch):
     assert plan.kind == "local" and calls[0] == 0
 
 
+def _counted_fits(monkeypatch):
+    calls = [0]
+    real = placement._Pricer.fits
+
+    def counted(self, *a):
+        calls[0] += 1
+        return real(self, *a)
+
+    monkeypatch.setattr(placement._Pricer, "fits", counted)
+    return calls
+
+
+def test_a_split_that_needs_every_mac_of_distinct_rooms_plans_in_a_bounded_search(
+        monkeypatch):
+    """Each Mac holds one legal range and the model needs all eleven: a
+    split over fewer is ruled out from the ranges the Macs hold, not by
+    walking every order of them."""
+    calls = _counted_fits(monkeypatch)
+    n = 10
+    costs = LayerCosts(weights=(GB,) * (2 * n + 2), kv=(((None, 0.0),),) * (2 * n + 2),
+                       head_bytes=0)
+    spec = ClusterSpec(n_layers=2 * n + 2, cuts=tuple(range(2, 2 * n + 2, 2)))
+    peers = [_peer(f"p{i:02d}", 2.1 + i * 1.65 / (n - 1)) for i in range(n)]
+    monkeypatch.setattr(placement, "MAX_ORDERS", 20)
+    plan = plan_split(costs, spec, [_me(2.5), *peers], ctx=10)
+    assert plan.kind == "split" and plan.fits and len(plan.nodes) == n + 1
+    assert calls[0] < 20000
+
+
+def test_a_search_that_finds_no_order_stops_at_its_step_limit(monkeypatch):
+    """Ten light ranges any Mac holds, then one heavy range for each of
+    ten Macs that hold one at most: no order of fewer Macs than all holds
+    it, the ranges each Mac holds do not show that, and the walk stops
+    at its step limit for each count of Macs, saying so."""
+    calls = _counted_fits(monkeypatch)
+    n = 10
+    w = (GB,) * 2 + (GB // 20,) * 20 + (GB,) * (2 * n)
+    costs = LayerCosts(weights=w, kv=(((None, 0.0),),) * len(w), head_bytes=0)
+    spec = ClusterSpec(n_layers=len(w), cuts=tuple(range(2, len(w), 2)))
+    peers = [_peer(f"p{i:02d}", 2.1 + i * 0.8 / (n - 1)) for i in range(n)]
+    monkeypatch.setattr(placement, "MAX_ORDERS", 20)
+    monkeypatch.setattr(placement, "MAX_STEPS", 300)
+    plan = plan_split(costs, spec, [_me(2.5), *peers], ctx=10)
+    said = " ".join(plan.reasons)
+    assert "and at 300 partial orders for a split over" in said
+    assert calls[0] < 60000
+
+
 def test_pinned_cuts_are_never_said_to_be_chosen_from_the_profile():
     offers = [_me(150), _peer("beta", 250), _peer("gamma", 250)]
     fast = Profile(layer_s={"alpha": 2e-3, "beta": 3e-3, "gamma": 1e-3},
@@ -438,6 +486,7 @@ def test_pinned_cuts_are_never_said_to_be_chosen_from_the_profile():
     assert both.cuts == (40,) and both.fits and both.est_token_s is not None
     said = " ".join(both.reasons)
     assert "cuts pinned: 40" in said and "chosen" not in said and "fewest Macs" not in said
+    assert "does not time" not in said
     cuts_only = _plan(offers, pins=Pins((), (40,)), profile=fast)
     assert cuts_only.nodes == ("alpha", "gamma")
     said = " ".join(cuts_only.reasons)
