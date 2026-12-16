@@ -759,6 +759,52 @@ def test_a_split_whose_share_the_gate_still_defers_streams_as_without_a_cluster(
     assert "model load deferred" not in [r.getMessage()[:19] for r in caplog.records]
 
 
+def test_a_retried_load_after_a_fall_back_loads_no_segment_on_the_peer_again(
+        macs, monkeypatch, caplog):
+    """A fall back whose whole load defers too answers the request 503. A
+    retry within FALL_BACK_HOLD_S defers as without a cluster and loads
+    no segment on the peer; after it, the split is tried again. While
+    the whole load runs, a peer's LOAD of the file, even from a lower
+    node id, is told this Mac loads it whole."""
+    from gmlx.cluster import prepare
+
+    m = macs
+    caplog.set_level(logging.INFO)
+    _short_now(m, monkeypatch, _room_for_layers(m.path, 1))
+    answers: list = []
+
+    def gate(weight_bytes, model_id, **kw):
+        prep = building_split.get()
+        if threading.current_thread().name.startswith("gmlx-segment-load") or prep is None:
+            return
+        if not prep.ready:
+            answers.append(prep.splits.answer_load(prep.identity, "tiny.gguf", "0" * 32,
+                                                   "beta"))
+        e = capacity.LoadDeferred("model load deferred: resident models are "
+                                  "pinned or busy. Retry when a slot frees")
+        e.short_bytes = 3e9
+        raise e
+
+    monkeypatch.setattr(capacity, "preload_gate", gate)
+    loads: list = []
+    real_load = m.alpha.splits._load
+    monkeypatch.setattr(m.alpha.splits, "_load",
+                        lambda *a: loads.append(1) or real_load(*a))
+    now = [1000.0]
+    monkeypatch.setattr(m.alpha.splits, "_clock", lambda: now[0])
+    for _ in range(2):
+        with pytest.raises(capacity.LoadDeferred):
+            m.alpha.acquire(m.path, Spec())
+        assert len(loads) == 1 and segments(m.beta) == []
+    assert answers[0] == ("loads tiny.gguf whole", {})
+    assert "its last split fell back to a whole load" in caplog.text
+    assert not m.alpha.splits.building(gguf_identity(m.path))
+    now[0] += prepare.FALL_BACK_HOLD_S
+    with pytest.raises(capacity.LoadDeferred):
+        m.alpha.acquire(m.path, Spec())
+    assert len(loads) == 2 and segments(m.beta) == []
+
+
 @pytest.mark.parametrize("moe", [True, False])
 def test_a_moe_over_the_budget_whose_share_the_gate_defers_streams_as_without_a_cluster(
         macs, short, monkeypatch, caplog, moe):
