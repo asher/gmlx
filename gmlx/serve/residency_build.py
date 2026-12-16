@@ -442,10 +442,12 @@ class _ChatBuild:
             # held, and builds again. A model that can never be resident
             # here, dense or MoE, was split before the eviction
             # (``_wont_fit``). A re-home's whole load never streams the
-            # experts: its split forms again.
+            # experts: its split forms again. One inside the hold after a
+            # fall back streams them at once.
             prep = building_split.get()
             if for_memory and (rehoming_whole() or (
-                    prep is not None and not prep.tried and not prep.splits.none_up(prep))):
+                    prep is not None and not prep.tried and not prep.splits.none_up(prep)
+                    and not prep.splits.held_back(prep))):
                 raise NeedsPeers(f"its resident set does not fit ({for_memory})",
                                  _room_now(keep, kept[0]))
             if for_memory:

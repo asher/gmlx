@@ -762,14 +762,19 @@ def test_a_retried_load_after_a_fall_back_loads_no_segment_on_the_peer_again(
         macs, monkeypatch, caplog):
     """A fall back whose whole load defers too answers the request 503. A
     retry within FALL_BACK_HOLD_S defers as without a cluster and loads
-    no segment on the peer; after it, the split is tried again. While
-    the whole load runs, the held retry's too, a peer's LOAD of the file,
+    no segment on the peer and goes to the whole load at once, with no
+    make of the split; after it, the split is tried again. While the
+    whole load runs, the held retry's too, a peer's LOAD of the file,
     even from a lower node id, is told this Mac loads it whole."""
     from gmlx.cluster import prepare
 
     m = macs
     caplog.set_level(logging.INFO)
-    _short_now(m, monkeypatch, _room_for_layers(m.path, 1))
+    streams = _short_now(m, monkeypatch, _room_for_layers(m.path, 1))
+    makes: list = []
+    real_make = m.alpha.splits.make
+    monkeypatch.setattr(m.alpha.splits, "make",
+                        lambda *a, **k: makes.append(1) or real_make(*a, **k))
     answers: list = []
 
     def gate(weight_bytes, model_id, **kw):
@@ -796,6 +801,7 @@ def test_a_retried_load_after_a_fall_back_loads_no_segment_on_the_peer_again(
             m.alpha.acquire(m.path, Spec())
         assert len(loads) == 1 and segments(m.beta) == []
         assert answers[-1] == ("loads tiny.gguf whole", {}), i
+        assert len(makes) == 1 and len(streams) == i + 1, i
     assert "its last split fell back to a whole load" in caplog.text
     assert not m.alpha.splits.building(gguf_identity(m.path))
     now[0] += prepare.FALL_BACK_HOLD_S
@@ -882,3 +888,29 @@ def test_a_peer_of_this_macs_own_name_declines_the_split_and_the_load_goes_on(
     line = next(r.getMessage() for r in caplog.records
                 if r.getMessage().startswith("cluster: tiny.gguf is not split ("))
     assert "the plan cannot be made: two offers carry the same name" in line
+
+
+def test_the_fall_back_hold_keeps_only_the_files_inside_it(macs, monkeypatch):
+    """An entry of the hold goes once it lapses, at the next fall back or
+    look, so the map holds only the files that fell back within it."""
+    from gmlx.cluster import prepare
+
+    splits = macs.alpha.splits
+    now = [1000.0]
+    monkeypatch.setattr(splits, "_clock", lambda: now[0])
+
+    def fell_back(i):
+        p = prepare.Prepared(splits, f"/m/model-{i}.gguf", "auto", None)
+        p.identity = f"{i:064x}"
+        splits._begin(p)
+        p.fall_back("3.0 GB short")
+        p.close()
+    for i in range(5):
+        fell_back(i)
+    assert len(splits._held) == 5
+    now[0] += prepare.FALL_BACK_HOLD_S
+    fell_back(5)
+    assert list(splits._held) == [f"{5:064x}"]
+    now[0] += prepare.FALL_BACK_HOLD_S
+    assert not splits.held_back(prepare.Prepared(splits, macs.path, "auto", None))
+    assert splits._held == {}
