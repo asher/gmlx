@@ -110,17 +110,23 @@ class _LoraTurn:
         (read with no lock) beside what the pool holds. Runs off the event
         loop and takes the pool lock for the count. It books, claims and
         sheds no model or LoRA memory; landed peer snapshots that cover
-        what the budget is short of go first."""
+        what the budget is short of go first, taken only when the measured
+        room, with their bytes read as coming free, admits ``n`` too."""
         from .capacity import overcommit
 
         over = overcommit()
         with self._lock:
-            ok = over or self._fits(STORE, n, head, self._uploads())
+            live = self._uploads()
+            ok = over or self._fits(STORE, n, head, live)
             if not ok and self._budget:
-                short = self._lora_resident(self._uploads()) + n - self._budget
-                if 0 < short <= self._ready_snaps():
-                    self._free_snaps(short, "for an upload")
-                    ok = self._fits(STORE, n, head, self._uploads())
+                short = self._lora_resident(live) + n - self._budget
+                room = self._measured_room(STORE, head, live)
+                if (0 < short <= self._ready_snaps()
+                        and (room is None or n <= room + short)):
+                    taken = self._free_snaps(short, "for an upload")
+                    ok = self._fits(STORE, n,
+                                    None if head is None else head + taken,
+                                    self._uploads())
             if ok:
                 self._book(STORE, n)
                 self._publish()
