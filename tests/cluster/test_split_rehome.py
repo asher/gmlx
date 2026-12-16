@@ -4,6 +4,7 @@ test clock and no request in flight. CPU only: the GGUFs are minted for
 the test."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 import os
@@ -250,6 +251,157 @@ def test_a_whole_load_short_at_its_gate_splits_again_and_waits_longer(macs, gate
     assert again.gone.wait(60)
     assert split_entry(m.alpha, m.path).split is None
     assert m.alpha.pool._rehome_misses == {}
+
+
+@pytest.mark.parametrize("when", ["at the question", "after the question"])
+def test_a_rehome_drops_no_table_another_model_holds(make_node, gguf, monkeypatch, gate,
+                                                     when):
+    """A model of alpha's holds a lookup table in memory whose room the
+    whole model would need under the byte budget. Held at the question,
+    the split stays; held from after the question, the whole load splits
+    again over beta's segment. The table is never asked to drop."""
+    from gmlx.stream import table_hold as th
+    from test_residency import GB
+    from test_residency_segment import _held_table
+
+    monkeypatch.setattr(th, "_WAIT_S", 2.0)
+    m = _macs(make_node, gguf, monkeypatch, budget_gb=1.6, footprints={gguf[0]: 1.0})
+    tables = contextlib.ExitStack()
+    try:
+        entry, seg = _split(m)
+        m.short["now"] = False
+
+        def hold():
+            tables.enter_context(_held_table(int(0.8 * GB)))
+
+        if when == "at the question":
+            hold()
+        else:
+            _before_the_whole_load(m, hold)
+        m.clock[0] += IDLE
+        got = m.alpha.pool.rehome_idle()
+        assert not any(h.asked for h in th._HOLDERS.values())
+        if when == "at the question":
+            assert got == [] and split_entry(m.alpha, m.path) is entry
+        else:
+            assert got == [m.path]
+            (again,) = _chat(m.alpha, m.path)
+            assert again is not entry and again.split is not None
+            assert segments(m.beta) == [seg]
+    finally:
+        tables.close()
+        m.alpha.close()
+        m.beta.close()
+
+
+def test_a_table_the_split_holds_leaves_with_it_at_the_question(make_node, gguf,
+                                                                 monkeypatch, gate):
+    """The split's own share holds a lookup table in memory, a weight of
+    the share: the question reads it as freed with the split, not as a
+    table another model holds, and the whole model re-homes."""
+    from gmlx.serve.residency_pool import _table_models
+    from gmlx.stream import table_hold as th
+    from test_residency import GB
+
+    m = _macs(make_node, gguf, monkeypatch, budget_gb=1.6, footprints={gguf[0]: 1.0})
+    tables = contextlib.ExitStack()
+    try:
+        entry, _seg = _split(m)
+        # The test's generator stands in for the split's loaded share.
+        model = type("Model", (), {})()
+        entry.response_generator = SimpleNamespace(model=model)
+        assert _table_models(entry)[0] is model
+        tables.enter_context(_held_by(model, int(0.8 * GB)))
+        assert th.reclaimable_bytes() == int(0.8 * GB)
+        m.short["now"] = False
+        m.clock[0] += IDLE
+        assert m.alpha.pool.rehome_idle() == [m.path]
+        assert not any(h.asked for h in th._HOLDERS.values())
+    finally:
+        tables.close()
+        m.alpha.close()
+        m.beta.close()
+
+
+@contextlib.contextmanager
+def _held_by(model, nbytes):
+    """A worker that holds ``model``'s ``nbytes`` table in memory and has
+    stepped once."""
+    from gmlx.stream import table_hold as th
+
+    ready, stop = threading.Event(), threading.Event()
+
+    def run():
+        th.hold(model, nbytes)
+        th.at_step_boundary()
+        ready.set()
+        stop.wait(30)
+        th.worker_exited()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    assert ready.wait(10)
+    try:
+        yield
+    finally:
+        stop.set()
+        t.join(10)
+        th.released(model)
+
+
+def test_a_split_s_failed_table_drop_counts_its_table_once(macs, gate, monkeypatch):
+    """A split's footprint, its share's layer costs, carries a table its
+    share holds in memory. When that table's drop fails, the entry's bytes
+    count it once: in the pool's ledger and in the re-home's detach."""
+    from gmlx.serve import residency_pool
+    from gmlx.stream import table_hold as th
+    from test_residency import GB
+
+    m = macs
+    entry, _seg = _split(m)
+    model = type("Model", (), {})()
+    entry.response_generator = SimpleNamespace(model=model)
+    table = int(0.3 * GB)
+    monkeypatch.setattr(th, "failed_bytes",
+                        lambda *ms: table if any(x is model for x in ms) else 0)
+    pool = m.alpha.pool
+    assert residency_pool._failed_table_bytes(entry) == table
+    assert pool._entry_bytes(entry) == entry.footprint + entry.snapshot_bytes
+    tearing: list = []
+    inner = pool._detach
+
+    def detach(e, torn):
+        inner(e, torn)
+        if e is entry:
+            tearing.append(e.tearing)
+
+    monkeypatch.setattr(pool, "_detach", detach)
+    m.short["now"] = False
+    m.clock[0] += IDLE
+    assert pool.rehome_idle() == [m.path]
+    assert tearing == [entry.footprint + entry.snapshot_bytes]
+
+
+def test_a_rehome_s_whole_load_and_its_question_may_drop_no_table(macs, gate, monkeypatch):
+    """The re-home's question and its whole load reach the measured gate
+    with no leave to drop a table another model holds in memory."""
+    m = macs
+    _split(m)
+    m.short["now"] = False
+    seen: list = []
+    inner = capacity.preload_gate
+
+    def gate_of(weight_bytes, model_id, **kw):
+        run = rehoming.get()
+        if model_id == m.path and (kw.get("ask") or (run is not None and not run.forming)):
+            seen.append((bool(kw.get("ask")), kw.get("reclaim", True)))
+        return inner(weight_bytes, model_id, **kw)
+
+    monkeypatch.setattr(capacity, "preload_gate", gate_of)
+    m.clock[0] += IDLE
+    assert m.alpha.pool.rehome_idle() == [m.path]
+    assert {ask for ask, _ in seen} == {True, False}
+    assert all(reclaim is False for _, reclaim in seen), seen
 
 
 def test_a_kept_model_stays_kept_through_its_rehome(macs, gate):

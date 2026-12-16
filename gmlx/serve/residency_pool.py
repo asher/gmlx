@@ -26,7 +26,8 @@ from .residency_types import (IMAGE_KIND, SEGMENT_KIND, STORE, VIDEO_KIND,
                               _DrainWait, _Entry, _Figures, _Ledger, _log,
                               _Rehoming,
                               _mine, _victim_order, building_split,
-                              drained_raises, profile_label, rehoming)
+                              drained_raises, profile_label, rehoming,
+                              rehoming_whole)
 from .residency_workers import _holds_worker
 
 
@@ -256,7 +257,8 @@ class _PoolCore:
                             build_spec=build_spec, loaded_as=loaded_as,
                             drained=drained, late=late)
                     except _DrainWait as w:
-                        self._wait_drain(w, incoming, model_path, drained)
+                        self._wait_drain(w, incoming, model_path, drained,
+                                         cache_key)
                     except NeedsPeers as w:
                         if prep is None:
                             # A re-home's whole load: its split forms
@@ -280,7 +282,7 @@ class _PoolCore:
             finally:
                 if drained[0]:
                     with self._lock:
-                        self._drain_done(drained[0])
+                        self._drain_done(drained[0], cache_key)
                 self._release_images(late)
 
     def _prepare_split(self, model_path, model_kind, build_spec, env):
@@ -304,17 +306,15 @@ class _PoolCore:
         return int(prep.local.weight_bytes)
 
     def _wait_drain(self, w: _DrainWait, incoming: int, model_path,
-                    drained: list) -> None:
+                    drained: list, key=None) -> None:
         """With no lock held: a measure of the load took peer snapshots
         or drained busy segments. Hold the load's room for its eviction,
         as a budget drain does, and wait for the segments' teardowns up to
         its deadline. The snapshots taken are no wait: the next measure
-        reads them as free while their drops run (``_coming_free``)."""
+        reads them as free while their drops run (``_coming_free``). The
+        hold is one per cache key ``key`` (``_hold_drain``)."""
         with self._lock:
-            if not drained[0]:
-                self._drain_held += incoming
-                drained[0] = incoming
-                self._publish()
+            self._hold_drain(key, incoming, drained)
         self._hit("drain-wait")
         if w.drain:
             names = _names(w.drain)
@@ -336,7 +336,7 @@ class _PoolCore:
         if model_kind != SEGMENT_KIND:
             with self._lock:
                 self._rehome_room(incoming, model_path)
-            self._drain_wait(incoming, model_path, drained)
+            self._drain_wait(incoming, model_path, drained, cache_key)
         # A worker entry busy when the worker reservations are decided
         # can be idle at the eviction. Its release would queue on its
         # worker behind a reservation that waits on the build lock, so
@@ -355,6 +355,9 @@ class _PoolCore:
                 torn: list = []
                 with self._lock:
                     built = cache_key in self._entries
+                    if not built and model_kind == SEGMENT_KIND:
+                        # A LOAD refused for room drops no table first.
+                        self._segment_room(incoming, model_path)
                 if not built:
                     self._reclaim_tables(incoming)
                 try:
@@ -387,7 +390,7 @@ class _PoolCore:
                             continue
                         if model_kind == SEGMENT_KIND:
                             self._segment_room(incoming, model_path)
-                        self._drain_done(drained[0])
+                        self._drain_done(drained[0], cache_key)
                         drained[0] = 0
                         try:
                             self._evict_for_room(
@@ -400,6 +403,7 @@ class _PoolCore:
                         # The build's room, in the hold that found it, so
                         # a LoRA turn cannot take it before the insert.
                         self._building = incoming
+                        self._building_key = cache_key
                         self._loading = (loaded_as or
                                          os.path.basename(str(model_path)))
                         self._publish()
@@ -631,8 +635,11 @@ class _PoolCore:
         return self._entries.get(entry.cache_key) is entry
 
     def _entry_bytes(self, e) -> int:
+        # A split's footprint, its share's layer costs, already counts a
+        # table its share holds in memory, so a failed drop adds nothing.
         led = e.lora
-        return (e.footprint + e.snapshot_bytes + _failed_table_bytes(e)
+        failed = 0 if e.split is not None else _failed_table_bytes(e)
+        return (e.footprint + e.snapshot_bytes + failed
                 + (0 if led is None else led.held + led.pending))
 
     def release(self, entry: _Entry) -> None:
@@ -1027,7 +1034,8 @@ class _PoolCore:
         reads its memory with the table in it, and waits for the drop
         only when that memory is short (``capacity.preload_gate``,
         ``_ChatBuild._keep_check``). Any other table drops after them,
-        the load waiting for it."""
+        the load waiting for it. A re-home's whole load drops none: it
+        raises NeedsPeers, and its split forms again."""
         from gmlx.stream.table_hold import Held, reclaim_held_tables
 
         tables = Held()
@@ -1037,6 +1045,10 @@ class _PoolCore:
         need = self._resident_bytes() + held + incoming - self._budget
         if need <= 0:
             return
+        if rehoming_whole():
+            # A re-home takes room from nothing: its split forms again.
+            raise NeedsPeers("the whole model does not fit beside the tables "
+                             "models resident here hold in memory")
         want = min(need, held)
         first = tables.only(early=True)
         if first.nbytes and tables.freed() < want:
@@ -1069,9 +1081,10 @@ class _PoolCore:
         """Fit the pool's byte budget with the tables whose drop failed,
         as a load over the budget does: the tables other models hold in
         memory count, and are asked to drop first, without a wait; then
-        LRU idle models are evicted for what those drops leave over. A
-        pinned or busy model is never taken: with only those left, the
-        pool stays over, as a load beside them does, and the next load
+        the landed peer snapshots are taken, and idle entries are evicted
+        in the evictors' order (``_victim_order``) for what those leave
+        over. A pinned or busy model is never taken: with only those left,
+        the pool stays over, as a load beside them does, and the next load
         judges it."""
         if not self._budget:
             return
@@ -1087,11 +1100,14 @@ class _PoolCore:
             try:
                 with self._lock:
                     try:
+                        self._free_snaps(
+                            self._resident_bytes() - self._budget,
+                            "for a held table whose drop failed", mine=False)
                         while self._resident_bytes() > self._budget:
                             victim = min(
                                 (e for e in self._entries.values()
                                  if not e.pinned and e.busy == 0),
-                                key=lambda e: e.seq, default=None)
+                                key=_victim_order, default=None)
                             if victim is None:
                                 _log.warning(
                                     "a held table's drop failed: %.1f GB "
@@ -1286,14 +1302,20 @@ class _PoolCore:
                       last_access=self._time_fn(), **fields)
 
 
-def _failed_table_bytes(entry) -> int:
-    """Bytes of the held tables of ``entry``'s model whose drop failed
-    (``table_hold.failed_bytes``): in memory, a weight. The hold names the
-    text tower, which is the model or its ``language_model``."""
+def _table_models(entry) -> tuple:
+    """The models a table hold of ``entry`` names: the text tower, which
+    is the model or its ``language_model``. Empty when it has none."""
     top = getattr(entry.response_generator, "model", None)
     if top is None:
-        return 0
-    return _table_hold.failed_bytes(top, getattr(top, "language_model", None))
+        return ()
+    return (top, getattr(top, "language_model", None))
+
+
+def _failed_table_bytes(entry) -> int:
+    """Bytes of the held tables of ``entry``'s model whose drop failed
+    (``table_hold.failed_bytes``): in memory, a weight."""
+    models = _table_models(entry)
+    return _table_hold.failed_bytes(*models) if models else 0
 
 
 def _default_lora_figures(entry):

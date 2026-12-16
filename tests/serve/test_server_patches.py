@@ -1763,6 +1763,33 @@ def test_a_warmed_model_stays_held_until_its_handler_returns(monkeypatch, reply)
     assert busy_count(pool, "A") == 0
 
 
+def test_a_drain_wait_ends_its_thread_with_its_cancelled_request(monkeypatch):
+    """A client that goes while its warm waits out a drain: the wait's
+    thread ends with the request, not when the drain does."""
+    import threading
+
+    monkeypatch.setattr(sp_flow, "_DRAIN_WAIT_SLICE_S", 0.05, raising=False)
+    gone = threading.Event()
+    before = set(threading.enumerate())
+    mine: list = []
+
+    async def go():
+        task = asyncio.ensure_future(sp_flow._wait_gone(gone))
+        for _ in range(1000):
+            mine[:] = [t for t in threading.enumerate()
+                       if t.name == "gmlx-drain-wait" and t not in before]
+            if mine:
+                break
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    asyncio.run(go())
+    (t,) = mine
+    t.join(10)
+    assert not t.is_alive() and not gone.is_set()
+
+
 def _split_resolver(pool, monkeypatch, drain_first):
     """The pooled resolver's hold on a split model whose follower's drain
     marks it: right after the warm's acquire with ``drain_first``. Returns

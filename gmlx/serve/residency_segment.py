@@ -16,9 +16,11 @@ once the last link drops, the reaper may unload it after the time its
 host keeps it.
 
 A load of this Mac's own that the idle entries cannot make room for
-drains busy segments, least recently used first, when they can make it:
-each is marked ``draining``, its links' replies carry the DRAINING flag,
-and it is torn down the moment its last live cache goes. The load waits
+drains busy segments, least recently used first, when they can make it;
+one short of the measured room takes the idle segments first, and the
+busy ones only for what is left. Each is marked ``draining``, its links'
+replies carry the DRAINING flag, and it is torn down the moment its last
+live cache goes, an idle one at once. The load waits
 for that with no lock held, up to ``drain_wait_s``, and then takes the
 normal path; a segment past the limit keeps draining, so a retry finds
 the room. An acquire for a draining entry's key is refused with the
@@ -251,6 +253,13 @@ class _Segments:
     # until each reaches the eviction or gives up: a segment's load counts
     # them as held, so the room a drain frees stays its load's.
     _drain_held: int = 0
+    # By cache key, the bytes the load of that key holds in _drain_held:
+    # one hold per key, however many requests wait for it. Made on first
+    # use. Under _lock.
+    _drain_keys: dict | None = None
+    # The cache key of the cold build in flight, while _building counts
+    # it.
+    _building_key: tuple | None = None
     # The peer snapshots on the segments, least recently used first, by
     # (host, handle); made on first use. Under _lock.
     _snaps: OrderedDict | None = None
@@ -398,22 +407,24 @@ class _Segments:
 
     def _drain_busy(self, rest: float, why: str, ids=frozenset(), *,
                     idle: bool = True) -> list:
-        """The busy segments other Macs placed here, past those whose ids
-        are in ``ids``, that cover ``rest`` bytes, each marked ``draining``
+        """The segments other Macs placed here, past those whose ids are
+        in ``ids``, that cover ``rest`` bytes, each marked ``draining``
         and logged with ``why``. Empty, with none marked, when they cannot
         cover it. Takes _lock. The segments draining already count first,
-        as their bytes come free whatever this marks; with ``idle`` so do
-        the ones whose use has ended, which their teardown is about to
-        free (a caller that counts idle entries itself passes False). The
-        rest go least recently used first. Each counts its bytes past its
-        landed snapshots, which its caller takes first."""
+        as their bytes come free whatever this marks. With ``idle`` the
+        idle segments go next, each torn down at once on a thread of its
+        own, and only then the busy ones (a caller that counts idle
+        entries itself passes False, and only busy ones go). Each kind
+        goes least recently used first, and each segment counts its bytes
+        past its landed snapshots, which its caller takes first."""
         with self._lock:
             drain, got = [], 0
             for e in sorted((e for e in self._entries.values()
                              if e.kind == SEGMENT_KIND
-                             and (e.busy > 0 or (idle and e.draining))
+                             and (e.busy > 0 or idle)
                              and not e.pinned and id(e) not in ids),
-                            key=lambda e: (not e.draining, _victim_order(e))):
+                            key=lambda e: (not e.draining, e.busy > 0,
+                                           _victim_order(e))):
                 if got >= rest:
                     break
                 drain.append(e)
@@ -423,13 +434,16 @@ class _Segments:
             new = [e for e in drain if not e.draining]
             for e in new:
                 e.draining = True
+                self._retire_if_drained(e)
             if new:
                 self._publish()
-                _log.info("draining %d busy segment(s) of other Macs %s: %s",
-                          len(new), why, _names(new))
+                quiet = sum(1 for e in new if e.busy == 0)
+                _log.info("draining %d segment(s) of other Macs, %d of them "
+                          "idle, %s: %s", len(new), quiet, why, _names(new))
             return drain
 
-    def _drain_wait(self, incoming: int, model_path, drained: list) -> None:
+    def _drain_wait(self, incoming: int, model_path, drained: list,
+                    key=None) -> None:
         """Drain the busy segments a load of ``incoming`` bytes needs the
         room of, and wait for their teardowns with no lock held, up to
         ``drain_wait_s``, the load's deadline. Past it the load takes the
@@ -438,20 +452,22 @@ class _Segments:
         taken by another load meanwhile. ``drained`` boxes the bytes it
         holds in ``_drain_held``, one hold for all the attempts, which
         the caller lets go with ``_drain_done``; a wait that raises lets
-        go of one it set itself. A re-home's load drains nothing
-        (``_rehome_room``), and a build in flight counts no bytes against
-        it (``_drain_for``)."""
+        go of one it set itself. The hold is the load's of ``key``, its
+        cache key: another request for that key holds nothing more
+        (``_hold_drain``), and once the key is resident or its build is in
+        flight none drains for it, as the build lock's wait finds it. A
+        re-home's load drains nothing (``_rehome_room``), and a build in
+        flight counts no bytes against it (``_drain_for``)."""
         if rehoming_load():
             return
         with self._lock:
+            if key is not None and (key in self._entries
+                                    or self._builds(key)):
+                return
             drain = self._drain_for(incoming)
             if not drain:
                 return
-            mine = not drained[0]
-            if mine:
-                self._drain_held += incoming
-                drained[0] = incoming
-                self._publish()
+            mine = self._hold_drain(key, incoming, drained)
         handed = False
         try:
             names = _names(drain)
@@ -464,7 +480,7 @@ class _Segments:
         finally:
             if mine and not handed:
                 with self._lock:
-                    self._drain_done(incoming)
+                    self._drain_done(incoming, key)
                     drained[0] = 0
 
     def _wait_gone(self, drain: list, name: str, names: str) -> None:
@@ -482,9 +498,10 @@ class _Segments:
     def _drain_measured(self, short: int, why: str, *,
                         retried: bool = True) -> None:
         """A measure of a load of this Mac's own is ``short`` bytes short.
-        The landed peer snapshots, then the busy segments whose bytes
-        cover the rest, are what it takes, all or none: the snapshots
-        taken, the segments marked draining, and, before the load's
+        The landed peer snapshots, then the idle segments and then the
+        busy ones whose bytes cover the rest (``_drain_busy``), are what
+        it takes, all or none: the snapshots taken, the segments marked
+        draining, the idle ones torn down, and, before the load's
         deadline, _DrainWait raised for it to wait for them with no lock
         held and measure again. Returns, with nothing taken, when they
         cannot cover it. Past the deadline a load that defers for a retry
@@ -509,10 +526,48 @@ class _Segments:
         if (taken or drain) and not late:
             raise _DrainWait(drain, taken)
 
-    def _drain_done(self, held: int) -> None:
+    def _drain_done(self, held: int, key=None) -> None:
         """Under _lock: a load that drained reached the eviction or gave
-        up; the room it held is anyone's again."""
+        up; the room it held is anyone's again, and with ``key`` its hold
+        of that cache key ends."""
         self._drain_held -= held
+        if held and key is not None and self._drain_keys:
+            self._drain_keys.pop(key, None)
+
+    def _builds(self, key) -> bool:
+        """Under _lock: whether the cold build in flight is of ``key``."""
+        return bool(self._building) and self._building_key == key
+
+    def _drains_hold(self) -> int:
+        """Under _lock: the room the drains hold for loads and LoRA turns
+        of this Mac's, past the holds of keys whose build is in flight,
+        which ``_building`` counts already, or that are resident, which
+        their entry's footprint counts."""
+        held = self._drain_held
+        for key, nbytes in (self._drain_keys or {}).items():
+            if key in self._entries or self._builds(key):
+                held -= nbytes
+        return held
+
+    def _hold_drain(self, key, nbytes: int, drained: list) -> bool:
+        """Under _lock: hold ``nbytes`` in ``_drain_held`` for the load of
+        cache key ``key``, boxed in ``drained``, unless the box holds
+        already, another request's load of ``key`` holds the room, or its
+        build is in flight and counts it: two requests for one cold model
+        hold its room once. Returns whether this set the hold."""
+        if drained[0]:
+            return False
+        if key is not None:
+            book = self._drain_keys
+            if (book and key in book) or self._builds(key):
+                return False
+            if book is None:
+                book = self._drain_keys = {}
+            book[key] = int(nbytes)
+        self._drain_held += nbytes
+        drained[0] = nbytes
+        self._publish()
+        return True
 
     def _retire_if_drained(self, entry: _Entry) -> None:
         """Under _lock, once a segment's or a split entry's use falls to 0:
@@ -538,10 +593,12 @@ class _Segments:
 
     def mark_draining(self, entry: _Entry) -> None:
         """Mark ``entry`` draining: no acquire returns it from now on, and
-        one for its key waits for its teardown. For a split entry whose
-        follower drains its segment."""
+        one for its key waits for its teardown. A segment or a split entry
+        goes once its last use ends, at once when it has none, as the
+        drains of the pool and of a split's hops take them."""
         with self._lock:
             entry.draining = True
+            self._retire_if_drained(entry)
             self._publish()
 
     def retire_draining(self, entry: _Entry) -> bool:
@@ -746,7 +803,7 @@ class _Segments:
             if entry.draining:
                 raise SegmentNoRoom("the segment drains for a load of this "
                                     "Mac's own")
-            held = self._resident_bytes() + self._drain_held + self._body_bytes
+            held = self._resident_bytes() + self._drains_hold() + self._body_bytes
             short = held + nbytes - self._budget if self._budget else 0
             keep = (entry.segment, source)
             snaps = self._take_snaps(short, keep) if short > 0 else []
@@ -1012,7 +1069,7 @@ class _Segments:
         make ``incoming`` bytes fit the budget and the count cap beside the
         room the drains of this Mac's loads hold for them, once the landed
         peer snapshots, which go first, are taken. Evicts nothing."""
-        held = self._resident_bytes() + self._drain_held - self._ready_snaps()
+        held = self._resident_bytes() + self._drains_hold() - self._ready_snaps()
         count = len(self._entries)
         for e in sorted((e for e in self._entries.values() if _peer_room(e)),
                         key=_victim_order):

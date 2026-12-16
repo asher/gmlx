@@ -7,6 +7,7 @@ caches from a stand-in model, and the chat models are the fake stock
 loads of the pool tests."""
 from __future__ import annotations
 
+import contextlib
 import threading
 from types import SimpleNamespace
 
@@ -721,3 +722,83 @@ def test_the_keep_check_reads_a_landed_drop_as_unwired(monkeypatch):
     check = bmod.settled_wire_check(
         lambda: bmod.check_resident_wire(8 * GB, room_bytes=0))
     assert check.fits and check.unwired_bytes == 10 * GB and m.clears == 1
+
+
+@contextlib.contextmanager
+def _held_table(nbytes):
+    """A worker that holds a ``nbytes`` table in memory, as a resident
+    model of this Mac's does, and has stepped once."""
+    from gmlx.stream import table_hold as th
+
+    model = type("Model", (), {})()
+    ready, stop = threading.Event(), threading.Event()
+
+    def run():
+        th.hold(model, nbytes)
+        th.at_step_boundary()
+        ready.set()
+        stop.wait(30)
+        th.worker_exited()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    assert ready.wait(10)
+    try:
+        yield model
+    finally:
+        stop.set()
+        t.join(10)
+
+
+def test_a_segment_refused_for_room_drops_no_held_table(monkeypatch):
+    """A peer's LOAD that no idle entry makes room for is refused before
+    any table a model of this Mac's holds in memory is asked to drop: the
+    drop is one way, and the LOAD takes nothing."""
+    from gmlx.stream import table_hold as th
+
+    monkeypatch.setattr(th, "_WAIT_S", 2.0)
+    _, pool, _ = make_pool(10, {"/busy.gguf": 4})
+    held = pool.acquire("/busy.gguf", None, "auto")
+    with _held_table(6 * GB):
+        with pytest.raises(SegmentNoRoom, match="nothing was evicted"):
+            _segment(pool, "/m.gguf", 8)
+        assert not any(h.asked for h in th._HOLDERS.values())
+    assert resident(pool) == {"/busy.gguf"}
+    pool.release(held)
+
+
+def test_an_idle_segment_marked_draining_tears_down_at_once():
+    """No live use holds it, so nothing would end its drain: it goes now,
+    as the drains of the pool take an idle one."""
+    _, pool, _ = make_pool(10, {})
+    seg = _segment(pool, "/s.gguf", 4)
+    pool.mark_draining(seg)
+    assert seg.gone.wait(10) and not pool.entry_resident(seg)
+
+
+@pytest.mark.parametrize("snapshots", [False, True])
+def test_a_failed_table_drop_takes_peer_bytes_before_a_model_of_this_mac(
+        monkeypatch, snapshots):
+    """A held table's drop failed, and the pool is 1 GB over its budget.
+    The landed peer snapshots that cover it go first; without them the
+    idle segment goes, before an idle model of this Mac's that was used
+    less recently, as every other room check takes them."""
+    _, pool, _ = make_pool(10, {"/busy.gguf": 4, "/old.gguf": 2})
+    held = pool.acquire("/busy.gguf", None, "auto")
+    acquire(pool, "/old.gguf")
+    seg = _segment(pool, "/s.gguf", 2)
+    if snapshots:
+        pool.book_snapshot(seg, 7, GB)
+        pool.snapshots_changed(seg, {7: GB})
+    failed = (2 if snapshots else 3) * GB
+    monkeypatch.setattr(residency_pool, "_failed_table_bytes",
+                        lambda e: failed if e is held else 0)
+    pool._refit_tables()
+    if snapshots:
+        assert resident(pool) == {"/busy.gguf", "/old.gguf", "/s.gguf"}
+        assert seg.snapshot_bytes == 0
+    else:
+        assert resident(pool) == {"/busy.gguf", "/old.gguf"}
+        assert seg.gone.is_set()
+    pool.release(held)
+

@@ -110,17 +110,23 @@ class _LoraTurn:
         (read with no lock) beside what the pool holds. Runs off the event
         loop and takes the pool lock for the count. It books, claims and
         sheds no model or LoRA memory; landed peer snapshots that cover
-        what the budget is short of go first."""
+        what the budget is short of go first, taken only when the measured
+        room, with their bytes read as coming free, admits ``n`` too."""
         from .capacity import overcommit
 
         over = overcommit()
         with self._lock:
-            ok = over or self._fits(STORE, n, head, self._uploads())
+            live = self._uploads()
+            ok = over or self._fits(STORE, n, head, live)
             if not ok and self._budget:
-                short = self._lora_resident(self._uploads()) + n - self._budget
-                if 0 < short <= self._ready_snaps():
-                    self._free_snaps(short, "for an upload")
-                    ok = self._fits(STORE, n, head, self._uploads())
+                short = self._lora_resident(live) + n - self._budget
+                room = self._measured_room(STORE, head, live)
+                if (0 < short <= self._ready_snaps()
+                        and (room is None or n <= room + short)):
+                    taken = self._free_snaps(short, "for an upload")
+                    ok = self._fits(STORE, n,
+                                    None if head is None else head + taken,
+                                    self._uploads())
             if ok:
                 self._book(STORE, n)
                 self._publish()
@@ -536,9 +542,10 @@ class _LoraTurn:
                 drained[0] = need
             return self._releases, err
         # The measured room is short: the budget passed in this hold.
-        # Measured room is room: past the chat models in use, the busy
-        # segments whose bytes cover the shortfall drain, as for the
-        # budget, and the turn waits for them.
+        # Measured room is room: past the chat models in use, the idle
+        # segments other Macs placed here go first, torn down at once,
+        # then the busy ones drain for what is left, and the turn waits
+        # for them.
         room = self._measured_room(owner, head, live)
         if not chat and room is not None:
             # The landed peer snapshots make part of it; the retry after
@@ -556,12 +563,13 @@ class _LoraTurn:
 
     def _lora_drain(self, ids, rest: int, need: int, subject: str, *,
                     idle: bool = True) -> list:
-        """Under _lock: the busy segments other Macs placed here that a
-        turn ``rest`` bytes short drains, as a load does (``_drain_busy``):
-        those draining already first, then least recently used first until
-        they cover ``rest``, each marked ``draining``. Empty, with none
-        marked, when they cannot cover it. The budget's caller counts the
-        idle entries itself (``idle`` False)."""
+        """Under _lock: the segments other Macs placed here that a turn
+        ``rest`` bytes short takes, as a load does (``_drain_busy``):
+        those draining already first, then with ``idle`` the idle ones,
+        torn down at once, then the busy ones least recently used first
+        until they cover ``rest``, each marked ``draining``. Empty, with
+        none marked, when they cannot cover it. The budget's caller counts
+        the idle entries itself (``idle`` False): only busy ones drain."""
         return self._drain_busy(
             rest, f"to fit {need / 1e9:.1f} GB for {subject}", ids,
             idle=idle)

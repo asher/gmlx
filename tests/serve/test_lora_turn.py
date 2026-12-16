@@ -927,6 +927,26 @@ def test_a_turn_short_of_measured_room_drains_the_busy_segment_that_holds_it(
     assert pool._drain_held == 0
 
 
+def test_a_turn_short_of_measured_room_takes_an_idle_segment_before_a_busy_one(
+        monkeypatch):
+    """The working set is 3 GB short. An idle segment other Macs placed
+    here holds 4 GB of it, and a busy one used less recently 4 GB more:
+    the idle one is torn down, the turn books once its teardown frees the
+    room, and the busy one keeps serving."""
+    from test_residency_segment import GB as GIB
+    from test_residency_segment import _segment
+
+    pool = make_pool(monkeypatch, 40, retry=10)
+    x = image(pool, "x", 4, busy=True)
+    seg, live = busy_segment(pool, "/busy.gguf", 4)
+    idle = _segment(pool, "/idle.gguf", 4 * GB / GIB)
+    pool._headroom_fn = lambda: (7 if idle.gone.is_set() else 3) * GB
+    turn(pool, x, 6 * GB)
+    assert x.lora.pending == 6 * GB and idle.gone.is_set()
+    assert not seg.draining and pool._drain_held == 0
+    free_cache(seg, live)
+
+
 def test_a_measured_drain_past_the_turns_limit_names_no_file_of_a_peer(
         monkeypatch):
     """The 503 of a turn whose measured drain outlasts its limit says the
@@ -999,7 +1019,9 @@ def test_a_turn_short_of_its_budget_counts_an_idle_segment_that_drains_once(
     pool = make_pool(monkeypatch, 10, retry=LONG)
     x = image(pool, "x", 4, busy=True)
     idle = _segment(pool, "/idle.gguf", 2 * GB / GIB)
-    pool.mark_draining(idle)
+    with pool._lock:
+        # Idle and draining: its own teardown waits behind a build.
+        idle.draining = True
     seg, live = busy_segment(pool, "/peer.gguf", 2)
     w = waits(pool)
     t, out = start("image-worker-test",

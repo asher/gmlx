@@ -1150,7 +1150,8 @@ def preload_gate(weight_bytes: float, model_id: str, *,
                  reserved_ram_bytes: float = 0.0,
                  ram_floor_bytes: float = 0.0,
                  quiet: bool = False,
-                 freeing_bytes: Freeing = 0.0, ask: bool = False) -> None:
+                 freeing_bytes: Freeing = 0.0, ask: bool = False,
+                 reclaim: bool = True) -> None:
     """The same headroom check a request takes, at model load and swap:
     a build whose weights cannot fit the measured free working set (the
     pool has already evicted what it may) refuses with numbers instead
@@ -1172,7 +1173,9 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     measures for a question before a load, which changes nothing: the
     kept buffers and the memory the residency keep-alive holds read as
     held, and the memory not wired is read once, with no wait for it to
-    settle."""
+    settle. ``reclaim`` False drops no table another model holds in
+    memory: the load defers where it would drop one, and a question
+    reads those tables as held."""
     if overcommit() or weight_bytes <= 0:
         return
     if image:
@@ -1257,13 +1260,24 @@ def preload_gate(weight_bytes: float, model_id: str, *,
             f"GMLX_OVERCOMMIT=1 overrides.", quiet=quiet,
             short=weight_bytes - head)
     if ask:
+        if not reclaim and head is not None:
+            # The headroom counts the held tables as room, which a load
+            # that drops none never gets: the question reads them as
+            # held, as that load's check below does.
+            held = reclaimable_bytes()
+            if held and weight_bytes > head - held:
+                _defer(f"model load deferred: {model_id} {what} "
+                       f"{weight_bytes / GB:.1f} GB need room a lookup "
+                       "table another model holds in memory takes.",
+                       quiet=quiet, short=weight_bytes - (head - held))
         # A question takes nothing and waits for nothing: the tables a
         # reclaim would drop, and those it asked for, read as freed, as
         # the load drops them before it judges the memory not wired.
         _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
                      ram_floor_bytes, streaming=streaming, quiet=quiet,
                      freeing_bytes=lambda: (freeing_now(freeing_bytes)
-                                            + reclaimable_bytes()
+                                            + (reclaimable_bytes()
+                                               if reclaim else 0)
                                             + dropping()),
                      settle=False)
         return
@@ -1274,7 +1288,7 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     held = tables.nbytes
     if held and head is not None and weight_bytes > head - held:
         want = int(weight_bytes - (head - held))
-        if tables.freed() < want:
+        if reclaim and tables.freed() < want:
             reclaim_held_tables(want - tables.freed())
         if tables.freed() < want:
             _defer(f"model load deferred: {model_id} {what} "
@@ -1292,18 +1306,20 @@ def preload_gate(weight_bytes: float, model_id: str, *,
                          freeing_bytes=freeing_bytes, settle=False)
             return
         except LoadDeferred:
-            reclaim_held_tables(reclaimable_bytes(early=True), early=True)
+            if reclaim:
+                reclaim_held_tables(reclaimable_bytes(early=True),
+                                    early=True)
             await_dropping(early=True)
     tables = Held()
     try:
         _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
                      ram_floor_bytes, streaming=streaming,
-                     quiet=quiet or bool(tables.nbytes),
+                     quiet=quiet or (reclaim and bool(tables.nbytes)),
                      freeing_bytes=freeing_bytes)
     except LoadDeferred:
         # The memory not wired holds the tables: drop them, and judge
         # again.
-        if not (reclaim_held_tables(reclaimable_bytes())
+        if not ((reclaim and reclaim_held_tables(reclaimable_bytes()))
                 or tables.freed()):
             raise
         _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,

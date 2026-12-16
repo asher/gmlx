@@ -687,6 +687,27 @@ def test_plans_and_upload_intake_count_landed_snapshots_as_free(monkeypatch):
     assert body_intake.free_bytes() == 5 * GB and pool.plan_beside(owner) == 2 * GB
 
 
+def test_an_upload_the_measured_room_refuses_takes_no_peer_snapshot(monkeypatch):
+    """The budget is 1 GB short of an upload and the landed snapshots
+    cover it, but the measured room, with them read as coming free, still
+    cannot hold it: none is taken, all or none. With room enough beside
+    them they go, and the upload is admitted."""
+    _, pool, _ = make_pool(10, {"/m.gguf": 5})
+    monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
+    pool._store_live = lambda: 0
+    acquire(pool, "/m.gguf")
+    seg = _segment(pool, "/s.gguf", 1)
+    pool.segment_rows(seg, 1)
+    pool.book_snapshot(seg, 1, 3 * GB)
+    pool.snapshots_changed(seg, {1: 3 * GB})
+    assert not pool.upload_admit(2 * GB, GB // 2)
+    assert seg.snapshot_bytes == 3 * GB and pool._incoming == 0
+    assert pool.upload_admit(2 * GB, 3 * GB // 2)
+    assert seg.snapshot_bytes == 0 and pool._incoming == 2 * GB
+    pool.upload_done(2 * GB)
+    pool.segment_rows(seg, -1)
+
+
 def test_reclaimable_peer_bytes_count_only_landed_snapshots(monkeypatch):
     """A busy segment holds one landed snapshot and one whose clone runs:
     the governor counts what it can take, and takes all of it."""

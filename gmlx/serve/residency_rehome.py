@@ -175,18 +175,26 @@ class _Rehome:
         file_bytes, whole = self._price(path, r.model_kind, r.build_spec, r.env)
         if self._wont_fit(path, file_bytes, r.env, r.build_spec) is not None:
             return False
+        from gmlx.stream.table_hold import reclaimable_bytes
+
+        from .residency_pool import _table_models
+
+        # Its load drops no table another model holds in memory. A table
+        # the split's own share holds is a weight of its share, inside the
+        # split's bytes read as freed.
+        tables = reclaimable_bytes(but=_table_models(entry))
         with self._lock:
             if self._entries.get(entry.cache_key) is not entry:
                 return False
             mine = self._entry_bytes(entry)
-            if self._over_capacity(whole, self._resident_bytes() - mine,
+            if self._over_capacity(whole, self._resident_bytes() - mine + tables,
                                    len(self._entries) - 1):
                 return False
         keep = self._keep_check(path, r.env, r.build_spec, freeing=mine, ask=True)
         if keep is not None and not keep[0].fits:
             return False
         gate = _plain_footprint(path, file_bytes, r.env) + text_adapter_bytes(r.build_spec)
-        return self._gate_short(gate, path, freeing=mine, ask=True) is None
+        return self._gate_short(gate, path, freeing=mine, ask=True, reclaim=False) is None
 
     def _rehome_pending(self, key) -> None:
         """Under _lock, at an acquire's lookup that found no entry of
@@ -245,7 +253,7 @@ class _Rehome:
 
     @staticmethod
     def _rehome_keep(entry: _Entry, run: _Run) -> list:
-        """Under _lock, before ``entry``'s detach: take its split's remote
+        """Under _lock, after ``entry``'s detach: take its split's remote
         segments out of the split, so its teardown unloads none, and return
         them. The split holds the model; ``run`` keeps it, closed, for what
         it learns at the re-home's end (``_rehome_learn``)."""
@@ -312,8 +320,10 @@ class _Rehome:
                                 or splits.pinned(path) is not None):
                             return False
                         ttl = entry.ttl
-                        hops = self._rehome_keep(entry, run)
+                        # The detach prices the entry while it is
+                        # still split (``_entry_bytes``).
                         self._detach(entry, torn)
+                        hops = self._rehome_keep(entry, run)
                         # The split formed again claims the file before
                         # the lock drops, and the requests for the model
                         # wait for the re-home from here.

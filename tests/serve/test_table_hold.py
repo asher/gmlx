@@ -421,6 +421,53 @@ def test_a_load_into_the_held_table_s_room_drops_it_first(monkeypatch):
         hy.stop()
 
 
+@pytest.mark.parametrize("ask", [False, True], ids=["load", "question"])
+@pytest.mark.parametrize("leg", ["headroom", "memory not wired"])
+def test_a_load_that_may_drop_no_table_defers_beside_it(monkeypatch, leg,
+                                                        ask):
+    # A load whose room a held table takes, which may drop none (a split
+    # model's whole load on its coordinator): it defers and the table
+    # stays, by the headroom and by the memory not wired, and a question
+    # reads the table as held by either. Only the leg named binds.
+    def kernel(*a, freeing_bytes=0.0, **k):
+        if cap.freeing_now(freeing_bytes) < TABLE and th.reclaimable_bytes():
+            raise cap.LoadDeferred("short")
+
+    if leg == "headroom":
+        _gate(monkeypatch, 50)
+    else:
+        _gate(monkeypatch, 150, kernel)
+    hy = _Worker(monkeypatch, TABLE, early=leg != "headroom")
+    load = (80 if leg == "headroom" else 40) * GB
+    try:
+        with pytest.raises(cap.LoadDeferred):
+            cap.preload_gate(load, "large", ask=ask, reclaim=False)
+        assert hy.drops == [] and th.reclaimable_bytes() == TABLE
+        cap.preload_gate(load, "large", ask=ask)
+        assert len(hy.drops) == (0 if ask else 1)
+    finally:
+        hy.stop()
+
+
+def test_a_question_that_may_drop_no_table_reads_its_own_freed_table_as_room(
+        monkeypatch):
+    # A split's re-home asks with the split's bytes freeing, and those
+    # carry a table the split's share holds as a weight. The headroom
+    # counts every held table as room, and the question takes them all
+    # off: the split's own table counts once, through what it frees.
+    _gate(monkeypatch, 50)
+    hy = _Worker(monkeypatch, TABLE)
+    try:
+        cap.preload_gate(50 * GB + TABLE - GB, "whole", ask=True,
+                         reclaim=False, freeing_bytes=TABLE)
+        with pytest.raises(cap.LoadDeferred):
+            cap.preload_gate(50 * GB + TABLE + GB, "whole", ask=True,
+                             reclaim=False, freeing_bytes=TABLE)
+        assert hy.drops == []
+    finally:
+        hy.stop()
+
+
 def test_a_load_the_kernel_gate_defers_drops_the_table_and_is_judged_again(
         monkeypatch):
     # The memory not wired holds Qwen4's table, which a load that cannot

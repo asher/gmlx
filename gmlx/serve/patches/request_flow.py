@@ -103,28 +103,39 @@ def _load_deferred_response(model_id, exc):
     }, headers={"Retry-After": str(int(retry))})
 
 
+# How often a drain wait's thread looks whether its waiter is still there.
+_DRAIN_WAIT_SLICE_S = 1.0
+
+
 async def _wait_gone(gone: threading.Event) -> None:
     """Wait for a draining entry's teardown on a thread of its own: the
     default executor runs every stream's token steps, and a drain lasts
-    as long as the replies it waits for."""
+    as long as the replies it waits for. The thread ends within a second
+    of its waiter's end, a cancelled request's among them."""
     if gone.is_set():
         return
     loop = asyncio.get_running_loop()
     done = loop.create_future()
+    left = threading.Event()
 
     def wake():
         if not done.done():
             done.set_result(None)
 
     def run():
-        gone.wait()
+        while not gone.wait(_DRAIN_WAIT_SLICE_S):
+            if left.is_set():
+                return
         try:
             loop.call_soon_threadsafe(wake)
         except RuntimeError:  # noqa: S110 - the loop closed; no one waits
             pass
 
     threading.Thread(target=run, daemon=True, name="gmlx-drain-wait").start()
-    await done
+    try:
+        await done
+    finally:
+        left.set()
 
 
 async def _warm_resident(model_id, adapter):

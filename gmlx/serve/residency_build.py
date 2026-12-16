@@ -54,7 +54,8 @@ class _ChatBuild:
 
     def _gate(self, gate_bytes, model_path, *, streaming: bool = False,
               image: bool = False, quiet: bool = False,
-              drain: bool = False, freeing: int = 0, ask: bool = False) -> None:
+              drain: bool = False, freeing: int = 0, ask: bool = False,
+              reclaim: bool = True) -> None:
         """U4: a model load and swap take the same headroom check a
         request takes, beside the room the resident streamed models keep.
         Raises with the numbers; GMLX_OVERCOMMIT=1 skips. ``quiet`` raises
@@ -67,7 +68,9 @@ class _ChatBuild:
         an entry the caller would take out first. ``ask`` measures for a
         question before a load (``preload_gate``), which waits for
         nothing: while segments the governor took still tear down, it is
-        short by their bytes."""
+        short by their bytes. ``reclaim`` False, and a re-home's whole
+        load, drop no table another model holds in memory
+        (``preload_gate``)."""
         from .capacity import LoadDeferred, freeing_now, preload_gate, say_deferred
 
         # The segments the governor took free their bytes off the build
@@ -87,6 +90,8 @@ class _ChatBuild:
         extra = {"image": True} if image else {}
         if ask:
             extra["ask"] = True
+        if not reclaim or rehoming_whole():
+            extra["reclaim"] = False
         room, ceiling, host, floor = self._stream_reservations()
         try:
             # The peer snapshots taken and not yet dropped read as free. A
@@ -113,14 +118,16 @@ class _ChatBuild:
         return self._gate_short(gate_bytes, model_path) is None
 
     def _gate_short(self, gate_bytes, model_path, freeing: int = 0,
-                    ask: bool = False) -> int | None:
+                    ask: bool = False, reclaim: bool = True) -> int | None:
         """The plain build's gate as a question, with nothing logged: None
         when it passes, else the bytes the measure is short, 0 when it
-        does not say. ``freeing`` and ``ask`` as for :meth:`_gate`."""
+        does not say. ``freeing``, ``ask`` and ``reclaim`` as for
+        :meth:`_gate`."""
         from .capacity import LoadDeferred
 
         try:
-            self._gate(gate_bytes, model_path, quiet=True, freeing=freeing, ask=ask)
+            self._gate(gate_bytes, model_path, quiet=True, freeing=freeing, ask=ask,
+                       reclaim=reclaim)
         except LoadDeferred as e:
             return int(e.short_bytes or 0)
         except RuntimeError:
@@ -378,8 +385,11 @@ class _ChatBuild:
                 # for, the memory is judged first as it is now: a load
                 # they leave short has them dropped before any wait for
                 # memory to settle, and is judged as beside such a load.
-                early = bool(reclaimable_bytes(early=True)
-                             or dropping(early=True))
+                # A re-home's whole load drops none: it is judged beside
+                # them.
+                whole = rehoming_whole()
+                early = not whole and bool(reclaimable_bytes(early=True)
+                                           or dropping(early=True))
                 judged = self._keep_check(model_path, env, build_spec,
                                           settle=not early)
                 if early and short(judged):
@@ -390,7 +400,7 @@ class _ChatBuild:
                                         early=True)
                     await_dropping(early=True)
                     judged = self._keep_check(model_path, env, build_spec)
-                if short(judged) and reclaimable_bytes():
+                if short(judged) and not whole and reclaimable_bytes():
                     # The tables resident models hold in memory give
                     # their room before this load streams or leaves its
                     # drafter out for want of it.
