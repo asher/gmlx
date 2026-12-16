@@ -97,13 +97,26 @@ _INFO_PLIST = f"""<?xml version="1.0" encoding="UTF-8"?>
   <key>LSUIElement</key><true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>Voice chat listens for the wake word and your questions.</string>
-  <key>NSLocalNetworkUsageDescription</key>
-  <string>gmlx connects to the Macs you pair with it to run a model across them.</string>
-  <key>NSBonjourServices</key>
-  <array><string>{SERVICE}</string></array>
 </dict>
 </plist>
 """
+# The keys the cluster adds to the plist (:func:`_info_plist`). A bundle
+# takes them once a peer is paired or cluster.enabled is set, and keeps
+# them: each change of the plist signs the bundle again, and a new
+# signature asks for the TCC grants again.
+_CLUSTER_KEYS = f"""  <key>NSLocalNetworkUsageDescription</key>
+  <string>gmlx connects to the Macs you pair with it to run a model across them.</string>
+  <key>NSBonjourServices</key>
+  <array><string>{SERVICE}</string></array>
+"""
+_CLUSTER_MARK = "<key>NSLocalNetworkUsageDescription</key>"
+
+
+def _info_plist(cluster: bool) -> str:
+    """The bundle's Info.plist, with the cluster's keys when ``cluster``."""
+    if not cluster:
+        return _INFO_PLIST
+    return _INFO_PLIST.replace("</dict>\n</plist>", _CLUSTER_KEYS + "</dict>\n</plist>")
 
 
 def _proc_dir() -> Path:
@@ -441,10 +454,12 @@ def _codesign_id() -> str:
     return f"{_CODESIGN} {st.st_ino} {st.st_size} {st.st_mtime_ns}"
 
 
-def _sign_in_stage(exe: Path, script: bytes | None) -> str | None:
+def _sign_in_stage(exe: Path, script: bytes | None, info: str | None = None,
+                   own: bool = True) -> str | None:
     """Build the bundle of ``exe`` again in a staging folder beside it,
-    from the stub, the plist and the trampoline ``script`` when there is
-    one; give its executable its own LC_UUID; sign it; and rename its seal
+    from the stub, the plist text ``info`` and the trampoline ``script``
+    when there is one; give its executable its own LC_UUID when ``own``
+    (the cluster's plist); sign it; and rename its seal
     and then its executable into the bundle. The patch breaks the stub's
     own signature, and macOS kills a patched executable that awaits its
     signature at exec, so the live path holds only the stub as copied or
@@ -465,7 +480,7 @@ def _sign_in_stage(exe: Path, script: bytes | None) -> str | None:
         staged = stage / contents.parent.name / "Contents"
         bin_ = staged / "MacOS" / exe.name
         bin_.parent.mkdir(parents=True)
-        (staged / "Info.plist").write_text(_INFO_PLIST)
+        (staged / "Info.plist").write_text(_INFO_PLIST if info is None else info)
         src = _stub_path()
         shutil.copyfile(src, bin_)
         bin_.chmod(0o755)
@@ -475,7 +490,8 @@ def _sign_in_stage(exe: Path, script: bytes | None) -> str | None:
             tramp = bin_.parent / f"{PROC_NAME}-agent"
             tramp.write_bytes(script)
             tramp.chmod(0o755)
-        _set_own_uuid(bin_)
+        if own:
+            _set_own_uuid(bin_)
         why = _sign_bundle(bin_, [tramp, exe.parent / tramp.name] if tramp else [])
         if why is not None:
             return why
@@ -523,9 +539,58 @@ def _bundle_exe() -> Path:
     return _app_dir() / f"{PROC_NAME}.app" / "Contents" / "MacOS" / PROC_NAME
 
 
-def menubar_bundle() -> str | None:
+def cluster_keys_in_bundle() -> bool:
+    """Whether the gmlx.app bundle's Info.plist on disk has the cluster's
+    keys."""
+    try:
+        return _CLUSTER_MARK in (_bundle_exe().parent.parent / "Info.plist").read_text()
+    except OSError:
+        return False
+
+
+def bundle_sign_failure() -> str | None:
+    """Why the gmlx.app bundle on disk is not signed, as the last
+    :func:`menubar_bundle` recorded it, or None when it is signed."""
+    base = _app_dir()
+    unsigned = base / f"{PROC_NAME}.app.unsigned"
+    try:
+        why = unsigned.read_text().split("\n", 2)
+    except OSError:
+        why = None
+    if why is None and (base / f"{PROC_NAME}.app.signed").exists():
+        return None
+    return (why[2].strip() if why and len(why) == 3 else "") or "no reason recorded"
+
+
+def menubar_bundle_exists() -> bool:
+    """Whether the gmlx.app bundle is on disk."""
+    return (_bundle_exe().parent.parent / "Info.plist").exists() or _bundle_exe().exists()
+
+
+def _cluster_wanted(enabled: bool | None) -> bool:
+    """Whether the cluster runs on this Mac by the setting ``enabled``
+    (``cluster.enabled``, None when unset) and the pairing store, as
+    ``gmlx.cluster.enabled`` decides it."""
+    try:
+        from types import SimpleNamespace
+
+        from gmlx import cluster
+
+        return cluster.enabled(SimpleNamespace(enabled=enabled))
+    except Exception:  # noqa: BLE001 - a store that does not read pairs nothing
+        return False
+
+
+def menubar_bundle(cluster: bool | None = None) -> str | None:
     """Executable path inside a minimal gmlx.app bundle (so notification
     prompts read "gmlx"), or None. Spawn with :func:`child_env`.
+
+    The plist takes the cluster's keys, and the executable its own
+    LC_UUID, once the cluster runs on this Mac (a peer paired, or
+    ``cluster``, the cluster.enabled setting, true) and ``GMLX_CLUSTER``
+    is not 0. A bundle that has them keeps them, whatever the pairing
+    store says later. A bundle without them that an earlier gmlx signed
+    keeps its signature.
 
     The bundle is signed again whenever its Info.plist, executable or
     trampoline changed since its last signature, by a stamp beside the
@@ -552,10 +617,16 @@ def menubar_bundle() -> str | None:
         contents = exe.parent.parent
         base = contents.parent.parent
         plist = contents / "Info.plist"
-        if not plist.exists() or plist.read_text() != _INFO_PLIST:
+        try:
+            on_disk: str | None = plist.read_text()
+        except OSError:
+            on_disk = None
+        lan = (on_disk is not None and _CLUSTER_MARK in on_disk) or _cluster_wanted(cluster)
+        info = _info_plist(lan)
+        if on_disk != info:
             # Atomic write: an interrupted write must not leave a truncated
             # Info.plist for a later launch to read.
-            _atomic_write(plist, _INFO_PLIST, mode=0o644)
+            _atomic_write(plist, info, mode=0o644)
         # Stamps outside the bundle: codesign seals the bundle's
         # subcomponents and refuses to sign with a foreign file in
         # Contents/MacOS.
@@ -568,12 +639,18 @@ def menubar_bundle() -> str | None:
         except FileNotFoundError:
             script = None
         tramp = hashlib.sha256(script).hexdigest() if script is not None else "none"
-        want = (hashlib.sha256(_INFO_PLIST.encode()).hexdigest() + " "
+        want = (hashlib.sha256(info.encode()).hexdigest() + " "
                 + (src.read_text() if src.exists() else "") + " " + tramp)
         try:
             same = signed.read_text() == want
         except OSError:
             same = False
+        if (not same and not copied and not lan and on_disk == info
+                and not signed.exists() and not unsigned.exists()):
+            # Signed by a gmlx that kept no stamp, under this plist and
+            # this stub: a new signature would only ask for its grants again.
+            _atomic_write(signed, want)
+            same = True
         if copied or not same:
             key = f"{want} {_codesign_id()} {_gmlx_version()}"
             try:
@@ -585,7 +662,11 @@ def menubar_bundle() -> str | None:
             if len(last) == 3 and last[0] == key and fresh:
                 runs, why = last[1] == "runs", last[2]
             else:
-                why = _sign_in_stage(exe, script)
+                if not unsigned.exists():
+                    # A sign cut short leaves this, so the bundle is never
+                    # taken for one an earlier gmlx signed.
+                    _atomic_write(unsigned, "")
+                why = _sign_in_stage(exe, script, info, own=lan)
                 if why is None:
                     unsigned.unlink(missing_ok=True)
                     _atomic_write(signed, want)
@@ -611,7 +692,7 @@ def menubar_bundle() -> str | None:
         return None
 
 
-def agent_trampoline() -> str | None:
+def agent_trampoline(cluster: bool | None = None) -> str | None:
     """A signed sh trampoline inside gmlx.app that execs the bundle binary
     with the plist's arguments, which launchd agents name in their
     ProgramArguments; None on other systems or on a failure. It is
@@ -653,10 +734,14 @@ def agent_trampoline() -> str | None:
             _atomic_write(script, body, mode=0o755)
     except OSError:
         return None
-    # An install tries to sign again where an earlier launch could not.
+    # An install tries to sign again where an earlier launch could not. The
+    # stamp stays, emptied, so the bundle is not taken for one an earlier
+    # gmlx signed.
+    unsigned = _app_dir() / f"{PROC_NAME}.app.unsigned"
     with contextlib.suppress(OSError):
-        (_app_dir() / f"{PROC_NAME}.app.unsigned").unlink(missing_ok=True)
-    if menubar_bundle() is None:
+        if unsigned.exists():
+            _atomic_write(unsigned, "")
+    if menubar_bundle(cluster) is None:
         return None
     return str(script) if script.is_file() else None
 

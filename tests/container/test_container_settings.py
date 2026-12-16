@@ -2138,7 +2138,7 @@ def test_a_headless_agent_started_through_a_config_link_in_a_share_warns(
     (home / ".config" / "gmlx").mkdir(parents=True)
     _config(home / ".config" / "gmlx" / "gmlx.yaml", "models: {}\n")
     monkeypatch.setattr(lifecycle.sys, "platform", "darwin")
-    monkeypatch.setattr(lifecycle.procname, "agent_trampoline", lambda: "/app/gmlx-agent")
+    monkeypatch.setattr(lifecycle.procname, "agent_trampoline", lambda cluster=None: "/app/gmlx-agent")
     monkeypatch.setattr(lifecycle, "_load_agent", lambda label, pp: None)
     assert lifecycle.service_install(["--config", str(link)], host="127.0.0.1", port=8080,
                                      config_abspath=str(link)) == 0
@@ -2181,7 +2181,7 @@ def test_a_headless_agent_that_names_no_config_is_checked_with_the_default_confi
     conf = _config(home / ".config" / "gmlx" / "gmlx.yaml",
                    f"discover:\n  - dir: {proj / 'models'}\nmodels: {{}}\n")
     monkeypatch.setattr(lifecycle.sys, "platform", "darwin")
-    monkeypatch.setattr(lifecycle.procname, "agent_trampoline", lambda: "/app/gmlx-agent")
+    monkeypatch.setattr(lifecycle.procname, "agent_trampoline", lambda cluster=None: "/app/gmlx-agent")
     monkeypatch.setattr(lifecycle, "_load_agent", lambda label, pp: None)
     assert lifecycle.service_install([], host="127.0.0.1", port=8080) == 0
     run = lifecycle.read_run("127.0.0.1", 8080)

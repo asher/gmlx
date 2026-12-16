@@ -566,11 +566,12 @@ class _ChatBuild:
                          "the mmproj its folder paired", name)
             build_spec = dataclasses.replace(build_spec, mmproj=None, mmproj_paired=False)
         gate_bytes = int(prep.local.weight_bytes)
-        # A split made for the memory free now whose share the measure
-        # still defers loads as without a cluster, its experts streamed:
-        # never stricter than the load with no peer up.
-        fall_back = (prep.room_now is not None and prep.policy != "always"
-                     and not rehoming_load())
+        # A MoE split made for the memory free now, or over the working
+        # budget, whose share the measure still defers loads as without a
+        # cluster, its experts streamed: never stricter than the load with
+        # no peer up.
+        fall_back = ((prep.room_now is not None or prep.streams_alone)
+                     and prep.policy != "always" and not rehoming_load())
         try:
             # A re-home's split formed again takes room from nothing, and
             # its deferral is the re-home's line.

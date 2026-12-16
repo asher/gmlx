@@ -232,7 +232,10 @@ class _PoolCore:
                 # as it does without one.
                 why = self._wont_fit(model_path, file_bytes, env, build_spec)
                 if why is not None:
+                    from .capacity import streamed_expert_bytes
+
                     self._hit("split")
+                    prep.streams_alone = bool(streamed_expert_bytes(model_path))
                     prep.splits.make(prep, why)
             if prep is not None and prep.ready:
                 incoming = self._split_incoming(prep)

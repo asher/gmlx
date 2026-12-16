@@ -255,7 +255,11 @@ how it is managed. It needs no API key. After the servers, it lists your
 
 `gmlx restart` stops the server and starts it again with the same
 arguments, from any directory. It checks the config and the model files
-first, and if one is missing it leaves the server running.
+first, and if one is missing it leaves the server running. Once a peer is
+paired or `cluster.enabled` is set, it first gives the gmlx menu bar app
+the Local Network keys the cluster needs, where the app does not have
+them yet. A `gmlx service install --headless` server is restarted by
+launchd: `gmlx restart` prints the `launchctl kickstart -k` command.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -1396,10 +1400,17 @@ on the port itself once that process exits. A gmlx server or
 another `gmlx cluster pair` there takes the pairing. `pair` does not
 check that the holder is gmlx: if another program holds the port,
 nothing takes the code, so press Ctrl-C and run `pair` again with
-`--port`. Up to 4 codes wait on one Mac at once. After this Mac's first
-pairing, `pair` reloads the gmlx server that runs from the same config,
-as `gmlx init` does, so a server started with no peer paired starts its
-cluster, and names any other running server with the restart it needs.
+`--port`. Up to 4 codes wait on one Mac at once. A server started before
+this Mac's first pairing runs with its cluster off, so after the first
+pairing `pair` names each background or service server on this Mac with
+the `gmlx restart --port N` (with `--host H` for a server bound to
+another address) that starts its cluster, or the `launchctl kickstart -k`
+command for a `--headless` service. A server whose cluster runs, or is
+off by its config or `GMLX_CLUSTER=0`, is not named. A `gmlx serve` in a terminal writes
+no runfile, so one line always says to stop it and start it again.
+Where the gmlx menu bar app is on disk, `pair` also gives it the Local
+Network keys, which macOS reads at the menu bar's next start
+([Clusters](cluster.md#pair-two-macs)).
 A Mac does not pair with itself, nor two Macs that hold one copied
 `node.json`; each Mac keeps the other under a name other than its own.
 
@@ -1418,7 +1429,7 @@ whether it answers, with its round trip, chip, RAM and gmlx version. A
 paired Mac answers only while a gmlx process there holds the cluster
 port. When a peer is paired and the gmlx server on this Mac runs with
 its cluster off, as one started before the first pairing and not
-reloaded since does, `status` says so with the server's reason.
+restarted since does, `status` says so with the server's reason.
 
 | Flag | Default | Meaning |
 |------|---------|---------|

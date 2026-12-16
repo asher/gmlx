@@ -706,8 +706,48 @@ def _cmd_pair(argv, prog: str) -> int:
     if asked is not None and rc == 1:
         _stay_for_prompt(asked)
     if rc == 0 and first:
-        _wake_servers(_config_path(a.config))
+        _after_first_pairing(_config_path(a.config))
     return rc
+
+
+def _after_first_pairing(config_path: str | None) -> None:
+    """After this Mac's first pairing: give the gmlx app the cluster's
+    Local Network keys (``lifecycle.refresh_menubar_bundle``), and name
+    the restart each gmlx server running on this Mac needs to start its
+    cluster. A server reads the pairing store at its start; one whose
+    ``GET /v1/cluster`` says its cluster runs, or is off for a reason
+    other than no peer paired, needs none. A ``gmlx serve`` in a
+    terminal writes no runfile, so one line always covers it."""
+    import contextlib
+    import os
+
+    from gmlx.serve import lifecycle
+
+    # The pairing is stored; the app build is best effort.
+    with contextlib.suppress(Exception):
+        lifecycle.refresh_menubar_bundle(lifecycle.cluster_setting(config_path))
+    try:
+        live = lifecycle.classify_runs()[0]
+    except Exception:  # noqa: BLE001 - the pairing is stored; this is advice
+        live = []
+    for run in live:
+        host, port = run.get("host") or "127.0.0.1", int(run.get("port") or 0)
+        try:
+            state = _cluster_of(host, port, _config_api_key(_run_config(run)))
+        except Exception:  # noqa: BLE001 - a server that does not say is named
+            state = None
+        if state is not None and (state["enabled"]
+                                  or state["reason"] != "no peer is paired"):
+            continue
+        if run.get("managed_by") == "launchd":
+            label = run.get("label") or lifecycle._label(host, port)
+            how = f"launchctl kickstart -k gui/{os.getuid()}/{label}"
+        else:
+            how = _restart_command(host, port)
+        print(f"restart the gmlx server at {lifecycle.host_port(host, port)} so it starts its "
+              f"cluster: {how}")
+    print("if a gmlx serve runs in a terminal, stop it and start it again so it starts its "
+          "cluster")
 
 
 def _config_api_key(path) -> str | None:
@@ -737,47 +777,14 @@ def _run_config(run: dict) -> str | None:
     return path if path and os.path.isabs(path) else None
 
 
-def _wake_servers(config_path: str | None) -> None:
-    """After this Mac's first pairing, reload the gmlx server that runs
-    from ``config_path``, as init and sync-models do, so a server started
-    with no peer paired reads the store again and starts its cluster.
-    Another running server whose cluster waits for a paired peer, or
-    that does not say, is named with the reload it needs, or the restart
-    when it has no config to reload."""
-    from gmlx.serve import lifecycle
+def _restart_command(host: str, port: int) -> str:
+    """The ``gmlx restart`` that selects the runfile of the server at
+    ``host``:``port``: an explicit ``--port`` alone selects 127.0.0.1."""
+    import shlex
 
-    done: dict = {}                     # port -> where
-    try:
-        if config_path:
-            done = {int(p): lifecycle.host_port(h, p)
-                    for h, p, _pid in lifecycle.reload_config(config_path)}
-            if not done:
-                got = lifecycle.reload_over_http(config_path)
-                if got is not None and got[1] is None:
-                    done = {int(got[0].rsplit(":", 1)[1]): got[0]}
-        live = [r for r in lifecycle.classify_runs()[0]
-                if int(r.get("port") or 0) not in done]
-    except Exception:  # noqa: BLE001 - the pairing is stored; this is advice
-        return
-    for where in done.values():
-        print(f"reloaded the running server at {where}; it starts its cluster if a paired "
-              "peer is what it waited for, and `gmlx cluster status` shows it")
-    for run in live:
-        host, port = run.get("host") or "127.0.0.1", int(run.get("port") or 0)
-        state = _cluster_of(host, port, _config_api_key(_run_config(run)))
-        if state is not None and (state["enabled"]
-                                  or state["reason"] != "no peer is paired"):
-            continue
-        where = lifecycle.host_port(host, port)
-        if run.get("config_abspath") and run.get("pid"):
-            how = (f"reload it to start its cluster: `kill -HUP {int(run['pid'])}` "
-                   "or POST /v1/reload")
-        else:
-            how = f"restart it to start its cluster: `gmlx restart --port {port}`"
-        print(f"note: the server at {where} "
-              + ("waits for a paired peer" if state is not None
-                 else "may wait for a paired peer")
-              + f"; {how}", file=sys.stderr)
+    if host == "127.0.0.1":
+        return f"gmlx restart --port {port}"
+    return f"gmlx restart --host {shlex.quote(host)} --port {port}"
 
 
 def _ask_local_network(a, ccfg) -> float | None:

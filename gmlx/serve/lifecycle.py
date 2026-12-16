@@ -933,7 +933,55 @@ def remove_menubar_run() -> None:
         pass
 
 
-def start_menubar(*, extra: list | None = None, auto: bool = False) -> int:
+def cluster_setting(config_abspath: str | None) -> bool | None:
+    """``cluster.enabled`` of the config at ``config_abspath``, or None when
+    it is unset, there is no config, or the config does not load."""
+    if not config_abspath:
+        return None
+    try:
+        from gmlx.config import load_config
+
+        want = getattr(load_config(config_abspath).cluster, "enabled", None)
+    except Exception:  # noqa: BLE001 - the bundle decides from the pairing store
+        return None
+    return want if isinstance(want, bool) else None
+
+
+def refresh_menubar_bundle(cluster: bool | None = None, out=None) -> None:
+    """Build the gmlx.app bundle again where it changed (see
+    procname.menubar_bundle), for a server restart: a live menu bar skips
+    it at a start. When this gives the bundle the cluster's keys, say when
+    macOS asks for its permissions and how to restart a live menu bar, or
+    that the sign failed. A Mac with no bundle gets none here:
+    the menu bar builds it at its first start."""
+    if sys.platform != "darwin" or not procname.menubar_bundle_exists():
+        return
+    out = sys.stdout if out is None else out
+    had = procname.cluster_keys_in_bundle()
+    procname.menubar_bundle(cluster)
+    if had or not procname.cluster_keys_in_bundle():
+        return
+    why = procname.bundle_sign_failure()
+    if why is not None:
+        print(f"the gmlx app took the local network keys but could not be signed ({why}); "
+              "until a later start signs it, macOS may not name gmlx in its prompts",
+              file=out)
+        return
+    print("the gmlx app can now use the local network. macOS asks to allow it, and once more "
+          "for the microphone and notifications, the next time the gmlx menu bar starts",
+          file=out)
+    if not menubar_alive():
+        return
+    if menubar_agent_loaded():
+        print("  restart the menu bar now with: launchctl kickstart -k "
+              f"gui/{os.getuid()}/{MENUBAR_AGENT_LABEL}", file=out)
+    else:
+        print("  restart the menu bar now with: gmlx launch menubar --stop, then "
+              "gmlx launch menubar", file=out)
+
+
+def start_menubar(*, extra: list | None = None, auto: bool = False,
+                  cluster: bool | None = None) -> int:
     """Spawn the single machine-wide menu-bar monitor detached, recording a pidfile so a
     later call - from a second `serve` on any port, or a manual `launch menubar` - is a
     no-op. By default it tracks the primary server (``auto_target``); ``extra`` may pin
@@ -944,7 +992,7 @@ def start_menubar(*, extra: list | None = None, auto: bool = False) -> int:
         return 0
     # The gmlx.app-bundled stub makes the notification-permission prompt (and
     # ps / Activity Monitor) read "gmlx" instead of "Python".
-    exe = procname.menubar_bundle() or procname.stable_executable()
+    exe = procname.menubar_bundle(cluster) or procname.stable_executable()
     argv = [*procname.gmlx_argv(exe), "launch", "menubar",
             "--foreground", *(["--auto-raised"] if auto else []), *(extra or [])]
     # stdout/stderr to a log (crashed GUI threads used to vanish into DEVNULL);
@@ -1311,6 +1359,7 @@ def restart(host: str, port, *, timeout: float = 15.0,
         return 1
     if run.get("managed_by") == "launchd":
         label = run.get("label", _label(host, port))
+        refresh_menubar_bundle(cluster_setting(run.get("config_abspath")), out=err)
         print("launchd manages this server, so gmlx restart does not restart it. Restart "
               f"it with: launchctl kickstart -k gui/{os.getuid()}/{label}", file=err)
         return 1
@@ -1324,6 +1373,7 @@ def restart(host: str, port, *, timeout: float = 15.0,
     if plan is None:
         return 1
     argv, config_abspath = plan
+    refresh_menubar_bundle(cluster_setting(config_abspath), out=err)
     # The menu bar stays up across the stop: it can be the process that runs
     # this restart, and it shows the result.
     stop(host, port, timeout=timeout, keep_menubar=True, err=err)
@@ -1687,12 +1737,12 @@ def menubar_agent_loaded() -> bool:
     return agent_loaded(MENUBAR_AGENT_LABEL)
 
 
-def _agent_entry() -> list:
+def _agent_entry(cluster: bool | None = None) -> list:
     """The plist ProgramArguments prefix: the gmlx.app trampoline (Login
     Items then attribute the agent to gmlx, not "Python"), falling back to
     the venv interpreter. Either way the entry point re-execs through a
     refreshed stub - see procname.launchd_reexec."""
-    tramp = procname.agent_trampoline()
+    tramp = procname.agent_trampoline(cluster)
     if tramp:
         return [tramp]
     return procname.gmlx_argv(procname.stable_executable())
@@ -1770,7 +1820,7 @@ def service_install(serve_args: list, *, host: str, port: int,
     # launchd appends to StandardOutPath across every respawn and login;
     # cap it here (the one point gmlx owns before launchd opens the file).
     rotate_log_if_large(lp)
-    child = [*_agent_entry(), "serve",
+    child = [*_agent_entry(cluster_setting(config_abspath)), "serve",
              *serve_args, "--host", host, "--port", str(port),
              "--foreground", "--launchd"]        # launchd detaches; serve in place
     label = _label(host, port)
@@ -1872,7 +1922,8 @@ def service_install_menubar(serve_args: list, *, host: str, port: int,
     rotate_log_if_large(lp, max_bytes=1_000_000)
     plist = render_plist(
         MENUBAR_AGENT_LABEL,
-        [*_agent_entry(), "launch", "menubar", "--foreground", "--launchd"],
+        [*_agent_entry(cluster_setting(run.get("config_abspath") or config_abspath)),
+         "launch", "menubar", "--foreground", "--launchd"],
         lp, env={"PATH": _agent_path()})
     pp = _menubar_agent_plist_path()
     pp.parent.mkdir(parents=True, exist_ok=True)

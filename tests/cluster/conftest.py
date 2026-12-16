@@ -29,14 +29,15 @@ def _no_local_network_prompt(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_local_server(monkeypatch):
-    """No test reloads or reads a gmlx server running on this Mac: the pair
-    commands' reload and the status command's read of the server touch
-    nothing. A test of either calls the real one, kept here."""
+    """No test reads a gmlx server running on this Mac or builds its gmlx
+    app: the pair commands' first-pairing step and the status command's
+    read of the server touch nothing. A test of either calls the real
+    one, kept here."""
     from gmlx.cluster import cli
 
-    real = {"wake": getattr(cli, "_wake_servers", None),
+    real = {"after": getattr(cli, "_after_first_pairing", None),
             "state": getattr(cli, "_server_state", None)}
-    monkeypatch.setattr(cli, "_wake_servers", lambda path: None, raising=False)
+    monkeypatch.setattr(cli, "_after_first_pairing", lambda path: None, raising=False)
     monkeypatch.setattr(cli, "_server_state", lambda cfg, config: None, raising=False)
     return real
 

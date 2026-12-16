@@ -195,7 +195,7 @@ def test_the_hint_names_the_app_and_where_to_turn_it_on():
 def test_the_menu_bar_app_says_why_it_needs_the_local_network():
     from gmlx.serve import procname
 
-    info = plistlib.loads(procname._INFO_PLIST.encode())
+    info = plistlib.loads(procname._info_plist(True).encode())
     assert "Macs you pair" in info["NSLocalNetworkUsageDescription"]
     assert info["NSBonjourServices"] == [discovery.SERVICE]
 
