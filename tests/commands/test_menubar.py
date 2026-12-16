@@ -1317,6 +1317,36 @@ def test_a_launchd_restart_that_raises_leaves_the_keys_step_for_the_next_restart
                        "them, run gmlx restart --port 8080 in a terminal")]
 
 
+def test_a_restart_whose_keys_line_raises_still_allows_the_next_restart(monkeypatch):
+    """A Restart that raises while it builds the keys line clears its guard,
+    so a later Restart click still runs."""
+    import threading
+
+    import gmlx.serve.lifecycle as lifecycle
+
+    calls = []
+
+    def keys(host, port, *a):
+        calls.append(port)
+        if len(calls) == 1:
+            raise ValueError("bad port")
+        return "keys"
+    monkeypatch.setattr(lifecycle, "app_keys_missing", keys)
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.host, app.port = "127.0.0.1", 8080
+    app._notify = mb.DownNotifier()
+    app._runinfo = lambda: None
+    app._spawn = lambda fn: fn()
+    app._restarting = threading.Event()
+    ran = []
+    app._restart_work = lambda *a: ran.append(a)
+    with pytest.raises(ValueError):
+        app._restart()
+    assert not app._restarting.is_set()
+    app._restart()
+    assert len(calls) == 2 and len(ran) == 1
+
+
 def test_a_long_keys_line_keeps_its_restart_command_whole():
     """A host long enough to push the keys line past a notification's
     length cuts the reason, never the gmlx restart to run."""

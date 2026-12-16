@@ -1104,14 +1104,15 @@ class _MenuBarApp:
         run = self._runinfo()
         host, port = self.host, self.port
         def work():
-            import gmlx.serve.lifecycle as lifecycle
-            keys = lifecycle.app_keys_missing(host, port) + "\n"
+            keys = None
             err = io.StringIO()
             try:
+                import gmlx.serve.lifecycle as lifecycle
+                keys = lifecycle.app_keys_missing(host, port) + "\n"
                 self._restart_work(lifecycle, run, host, port, keys, err)
             except BaseException:
                 # Nothing is posted, so the next Restart says the line.
-                if keys in err.getvalue():
+                if keys is not None and keys in err.getvalue():
                     lifecycle.unsay_app_keys_missing()
                 raise
             finally:
