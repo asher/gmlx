@@ -29,9 +29,10 @@ rules:
   or whose load would find a file where it finds none now, is not
   refused.
 - A link that holds a push and sends no FILE op for ``cluster.timeout_s``
-  gives its names and its bytes still to come up to the next push that
-  needs them, and is hung up: its sender lost power or its link died
-  half open. Its part and record stay, so a rerun resumes.
+  gives its names up to the next push that names one of them, and its
+  bytes still to come to the next push to its disk, and is hung up: its
+  sender lost power or its link died half open. A ``--verify-only``
+  check ends no link; it only leaves such a link's bytes out of its count. Its part and record stay, so a rerun resumes.
 - Before the first byte, the disk must hold the bytes still to come, the
   bytes the other pushes to that disk have still to come, and
   ``cluster.push_reserve_gb`` more; else the push is refused with the
@@ -627,17 +628,24 @@ class Receiver:
         if push is not None:
             push.close()
 
-    def _expire(self) -> None:
-        """End the push of each link that has sent no FILE op for
-        ``cluster.timeout_s``, and hang that link up. A live sender sends
-        its next FILE op as soon as the last one is answered, so a link
-        this silent has a sender that lost power, or died half open.
-        Run by a push that needs names or room, never on a timer."""
+    def _stale(self, hit) -> list:
+        """The links, other than one inside a FILE op, that hold a push,
+        have sent no FILE op for ``cluster.timeout_s`` and for which
+        ``hit(link, push)`` is true. A live sender sends its next FILE op
+        as soon as the last one is answered, so a link this silent has a
+        sender that lost power, or died half open. Call under the lock."""
         limit = self.listener.timeouts.timeout_s
+        now = self._clock()
+        return [o for o, t in self._last.items()
+                if not self._inside.get(o) and now - t > limit
+                and hit(o, self._pushes.get(o))]
+
+    def _expire(self, hit) -> None:
+        """End the push of each link :meth:`_stale` names for ``hit``, and
+        hang that link up. Run by a push that needs its names or counts
+        room on its disk, never on a timer."""
         with self._lock:
-            now = self._clock()
-            dead = [o for o, t in self._last.items()
-                    if not self._inside.get(o) and now - t > limit]
+            dead = self._stale(hit)
             pushes = [self._pushes.pop(o, None) for o in dead]
             for o in dead:
                 del self._last[o]
@@ -646,7 +654,7 @@ class Receiver:
         for o, p in zip(dead, pushes):
             _log.info("cluster: the push of %s from %s sent nothing for %.0f s; its link "
                       "is hung up and the push ends", p.files[0].name if p else "?",
-                      o.name, limit)
+                      o.name, self.listener.timeouts.timeout_s)
             if p is not None:
                 p.close()
             o.conn.hang_up()
@@ -694,9 +702,9 @@ class Receiver:
         name held by an older link of the same Mac that waits between two
         FILE ops is taken from it, and that link is hung up: its sender is
         gone, or sends the same name again on this link. A link of any Mac
-        silent past ``cluster.timeout_s`` gives its names up first
-        (:meth:`_expire`)."""
-        self._expire()
+        silent past ``cluster.timeout_s`` that holds one of these names
+        gives its names up first (:meth:`_expire`)."""
+        self._expire(lambda o, _p: any(self._busy.get(k) is o for k in keys))
         old: dict = {}
         with self._lock:
             for key, f in zip(keys, files):
@@ -757,11 +765,11 @@ class Receiver:
                 return req.reply(meta={
                     "have": False, "offsets": offsets, "need": need,
                     "free": self._free(folder) + cut,
-                    "others": self._in_flight(s, os.fstat(dir_fd).st_dev),
+                    "others": self._in_flight(s, os.fstat(dir_fd).st_dev, True),
                     "reserve": self.reserve, "folder": shown_folder})
             with self._room:
                 free = self._free(folder) + cut
-                others = self._in_flight(s, os.fstat(dir_fd).st_dev)
+                others = self._in_flight(s, os.fstat(dir_fd).st_dev, False)
                 if need + others + self.reserve > free:
                     raise PushError(Status.E_NO_ROOM, (
                         f"no room for {files[0].name}: it needs "
@@ -780,12 +788,17 @@ class Receiver:
                 os.close(dir_fd)
         return push
 
-    def _in_flight(self, s, dev: int) -> int:
+    def _in_flight(self, s, dev: int, check: bool) -> int:
         """The bytes the pushes of links other than ``s`` to the disk
-        ``dev`` have still to come."""
-        self._expire()
+        ``dev`` have still to come. A link silent past
+        ``cluster.timeout_s`` with a push to that disk is not counted: a
+        push ends it (:meth:`_expire`), a check (``check``) leaves it be."""
+        on_dev = lambda o, p: o is not s and p is not None and p.dev == dev  # noqa: E731
+        if not check:
+            self._expire(on_dev)
         with self._lock:
-            pushes = [p for k, p in self._pushes.items() if k is not s]
+            stale = set(self._stale(on_dev)) if check else set()
+            pushes = [p for k, p in self._pushes.items() if k is not s and k not in stale]
         return sum(p.left() for p in pushes if p.dev == dev)
 
     def _held(self, folder: str, identity: str, files: list) -> str | None:

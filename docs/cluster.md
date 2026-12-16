@@ -202,19 +202,19 @@ second push of the same file from the same Mac while the first waits
 between two steps: the first then ends with a closed connection, and
 running it again resumes the copy. An old connection that has sent
 nothing for [`timeout_s`](config.md#clustertimeout_s) also gives its
-file name and its disk space to a push from any Mac.
+file name and its disk space to a push from any Mac that needs them.
 `gmlx cluster status` there lists the part files of pushes that did
-not finish. The file takes its name once its tensor table, size and sampled data match
-the copy on this Mac. When the other Mac holds the same GGUF, in the
-push folder or any of its `model_dirs`, nothing is sent. A push never
-overwrites a file: when a file of that name in the push folder holds
-another GGUF, or is a link to a file that is gone, the push is
-refused. Nor does a push change what a model the other Mac's config
-names by a file name or a path under `model_dirs` loads: when that
-name finds another file there now, in a folder after the push folder
-or in the folder its server runs in, the push is refused. Remove or
-rename that file there first. A push never makes an existing model
-name or id load another file, nor make its load open another
+not finish. The file takes its name once its tensor table, size and
+sampled data match the copy on this Mac. When the other Mac holds the
+same GGUF, in the push folder or any of its `model_dirs`, nothing is
+sent. A push never overwrites a file: when a file of that name in the
+push folder holds another GGUF, or is a link to a file that is gone,
+the push is refused. Nor does a push change what a model the other
+Mac's config names by a file name or a path under `model_dirs` loads:
+when that name finds another file there now, in a folder after the
+push folder or in the folder its server runs in, the push is refused.
+Remove or rename that file there first. A push never makes an existing
+model name or id load another file, nor make its load open another
 projector, speech encoder, drafter, speech companion, indexer sidecar,
 encoder or VAE in place of the one it opens now, as when a load finds
 a drafter in an `MTP/` folder, though adding a file can rename the ids

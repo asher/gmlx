@@ -484,7 +484,9 @@ panicked leaves waiting for a frame with no deadline
 for `cluster.timeout_s` loses it to the next push that names one of
 its names or counts the bytes still to come on its disk, from any Mac:
 its push ends and its link is hung up (`Receiver._expire`). That check
-runs only inside a FILE_STAT, never on a timer. Another
+runs only inside a FILE_STAT that claims names or counts room, never
+on a timer; a `--verify-only` check ends no link and leaves such a
+link's bytes out of the count it reports. Another
 `server.model_dirs` entry that holds the GGUF with the identity sent
 under the names sent answers `have` with its path. A push that would
 change what a bare path loads is refused (`Receiver._shadowed`): for

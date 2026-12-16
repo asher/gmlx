@@ -303,7 +303,7 @@ def test_a_new_link_of_the_same_mac_takes_over_the_push_its_old_link_left(pushin
         _send_chunks(old, 0, data[:2 * CHUNK])
         got = new.request(P.Op.FILE_STAT, meta=meta).meta
         assert got["offsets"] == [2 * CHUNK]
-        assert p.rx._in_flight(None, os.stat(p.folder).st_dev) == len(data) - 2 * CHUNK
+        assert p.rx._in_flight(None, os.stat(p.folder).st_dev, True) == len(data) - 2 * CHUNK
         with pytest.raises(ClusterLinkError):
             old.ping()
     finally:
@@ -319,7 +319,8 @@ def test_a_link_silent_past_the_timeout_gives_its_push_up_to_any_mac(pushing, ma
     """A link whose sender lost power holds its push only until it has
     sent no FILE op for cluster.timeout_s: then a push of another GGUF to
     that disk no longer counts its bytes, and another Mac may push its
-    name. Its link is hung up, and its part stays for a rerun."""
+    name. Its link is hung up, and its part stays for a rerun. A check,
+    or a push of other names to another disk, ends no link."""
     p = pushing
     gamma = make_node("gamma")
     gamma.pair_to(p.b)
@@ -333,11 +334,20 @@ def test_a_link_silent_past_the_timeout_gives_its_push_up_to_any_mac(pushing, ma
         old.request(P.Op.FILE_STAT, meta=meta)
         _send_chunks(old, 0, data[:2 * CHUNK])
         left = len(data) - 2 * CHUNK
-        assert p.rx._in_flight(None, dev()) == left
+        assert p.rx._in_flight(None, dev(), True) == left
         late = p.rx.listener.timeouts.timeout_s + 1
         now = p.rx._clock
         p.rx._clock = lambda: now() + late
-        assert p.rx._in_flight(None, dev()) == 0
+        # A check leaves its bytes out but ends nothing; a push of other
+        # names to another disk does not end it either.
+        assert p.rx._in_flight(None, dev(), True) == 0
+        other = SimpleNamespace(name="probe")
+        keys = ((str(p.folder), "other.gguf"),)
+        p.rx._claim(other, keys, [SimpleNamespace(name="other.gguf")])
+        p.rx._release(other, keys)
+        assert p.rx._in_flight(None, dev() + 1, False) == 0
+        old.ping()
+        assert p.rx._in_flight(None, dev(), False) == 0
         with pytest.raises(ClusterLinkError):
             old.ping()
     finally:
