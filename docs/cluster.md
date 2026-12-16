@@ -52,9 +52,10 @@ that server and prints the address and port to pass all the same.
 
 A server that started before this Mac's first pairing runs with its
 cluster off. The first pairing reloads the server that runs from the
-same config, which then starts its cluster; a server it cannot reach is
-named with the `gmlx restart` that starts it. Any reload of the server,
-`POST /v1/reload` or `kill -HUP`, does the same.
+same config, which then starts its cluster. Another running server whose
+cluster waits for a paired peer is named with the `kill -HUP` that
+reloads it, or the `gmlx restart` when it started with no config. Any
+reload of the server, `POST /v1/reload` or `kill -HUP`, does the same.
 
 ## See the paired Macs
 

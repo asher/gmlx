@@ -403,7 +403,10 @@ def recheck() -> bool:
     """At a reload of the server: start the cluster when it is off for
     want of a paired peer and one is paired now. True when its listener
     runs; a port another process holds leaves it off as at a start. Off
-    for any other reason, or on, it does nothing."""
+    for any other reason, or on, it does nothing. A SIGHUP reload runs
+    this on the event loop's thread, so the one start it makes (the
+    listener bind, the bridge lookup, the advert and the Local Network
+    prompt) holds the loop once, as the rest of that reload does."""
     global _OFF, _RECHECK
     with _RECHECK_LOCK:
         if not (_LIVE and _RECHECK) or _NODE is not None or _CFG is None:

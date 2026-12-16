@@ -219,9 +219,6 @@ def _server_state(cfg, config: str | None) -> dict | None:
     this Mac runs, as its ``GET /v1/cluster`` says, or None when none
     answers there. The server is the config's when ``config`` names one,
     else the one the lifecycle commands pick."""
-    import os
-    import urllib.error
-
     from gmlx.serve import lifecycle
 
     try:
@@ -229,9 +226,23 @@ def _server_state(cfg, config: str | None) -> dict | None:
             host, port = cfg.host or "127.0.0.1", int(cfg.port or 8080)
         else:
             host, port = lifecycle.auto_target(None, None)
-        host = "127.0.0.1" if host in ("", "0.0.0.0", "::") else host
+    except (OSError, ValueError, TypeError):
+        return None
+    return _cluster_of(host, port, getattr(cfg, "api_key", None))
+
+
+def _cluster_of(host, port: int, api_key: str | None = None) -> dict | None:
+    """``{"url", "enabled", "reason"}`` from the ``GET /v1/cluster`` of
+    the server at ``host``:``port``, or None when it does not answer."""
+    import os
+    import urllib.error
+
+    from gmlx.serve import lifecycle
+
+    try:
+        host = "127.0.0.1" if host in (None, "", "0.0.0.0", "::") else host
         where = lifecycle.host_port(host, port)
-        key = os.environ.get("GMLX_API_KEY") or getattr(cfg, "api_key", None)
+        key = os.environ.get("GMLX_API_KEY") or api_key
         doc = lifecycle.get_json(f"http://{where}/v1/cluster", api_key=key, timeout=5.0)
     except (urllib.error.URLError, OSError, ValueError, TypeError):
         return None
@@ -699,7 +710,9 @@ def _wake_servers(config_path: str | None) -> None:
     """After this Mac's first pairing, reload the gmlx server that runs
     from ``config_path``, as init and sync-models do, so a server started
     with no peer paired reads the store again and starts its cluster.
-    Another running server is named with the restart it needs."""
+    Another running server whose cluster waits for a paired peer, or
+    that does not say, is named with the reload it needs, or the restart
+    when it has no config to reload."""
     from gmlx.serve import lifecycle
 
     done: dict = {}                     # port -> where
@@ -711,17 +724,29 @@ def _wake_servers(config_path: str | None) -> None:
                 got = lifecycle.reload_over_http(config_path)
                 if got is not None and got[1] is None:
                     done = {int(got[0].rsplit(":", 1)[1]): got[0]}
-        live = [(r.get("host") or "127.0.0.1", int(r.get("port") or 0))
-                for r in lifecycle.classify_runs()[0]]
+        live = [r for r in lifecycle.classify_runs()[0]
+                if int(r.get("port") or 0) not in done]
     except Exception:  # noqa: BLE001 - the pairing is stored; this is advice
         return
     for where in done.values():
-        print(f"reloaded the running server at {where}, which reads the pairing and "
-              "starts its cluster; `gmlx cluster status` shows it")
-    for host, port in live:
-        if port not in done:
-            print(f"note: restart the server at {lifecycle.host_port(host, port)} to start "
-                  f"its cluster: `gmlx restart --port {port}`", file=sys.stderr)
+        print(f"reloaded the running server at {where}; it starts its cluster if a paired "
+              "peer is what it waited for, and `gmlx cluster status` shows it")
+    for run in live:
+        host, port = run.get("host") or "127.0.0.1", int(run.get("port") or 0)
+        state = _cluster_of(host, port)
+        if state is not None and (state["enabled"]
+                                  or state["reason"] != "no peer is paired"):
+            continue
+        where = lifecycle.host_port(host, port)
+        if run.get("config_abspath") and run.get("pid"):
+            how = (f"reload it to start its cluster: `kill -HUP {int(run['pid'])}` "
+                   "or POST /v1/reload")
+        else:
+            how = f"restart it to start its cluster: `gmlx restart --port {port}`"
+        print(f"note: the server at {where} "
+              + ("waits for a paired peer" if state is not None
+                 else "may wait for a paired peer")
+              + f"; {how}", file=sys.stderr)
 
 
 def _ask_local_network(a, ccfg) -> float | None:

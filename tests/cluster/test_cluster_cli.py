@@ -100,6 +100,23 @@ def test_status_leaves_the_port_the_other_mac_keeps_for_this_one(nodes, monkeypa
     assert b.home.find("alpha").port == port
 
 
+def test_a_portless_link_moves_the_host_and_keeps_the_port(nodes):
+    """A Mac that only hosts layers never dials: a status, plan or push
+    run on it is what heals the other Mac's record after its address
+    changes. Its HELLO names no port, so the host moves and the port the
+    server listens on stays."""
+    a, b = nodes
+    port = a.listen().port
+    peer_id = a.home.node_id()
+    b.home.update_address(peer_id, "192.0.2.7", port)
+    link = open_link(TcpTransport(), "127.0.0.1", b.listener.port, peer=a.home.find("beta"),
+                     mine=identity.node_info(peer_id, a.name))
+    link.bye()
+    b.settle()
+    rec = b.home.find("alpha")
+    assert (rec.host, rec.port) == ("127.0.0.1", port)
+
+
 def test_status_prints_an_ipv6_address_in_brackets(make_node, monkeypatch, tmp_path,
                                                    capsys):
     a = make_node("alpha")
@@ -1162,24 +1179,39 @@ def test_the_first_pairing_reloads_the_server_of_its_config(make_node, monkeypat
 
 def test_waking_the_servers_reloads_the_config_s_and_names_the_rest(monkeypatch, capsys,
                                                                     _no_local_server):
+    """The config's server is reloaded. Another server is named only when
+    its cluster waits for a paired peer or it does not answer, with a
+    reload when it has a config and a restart when it has none; one whose
+    cluster is on, or off for another reason, is left out."""
     from gmlx.serve import lifecycle
 
+    states = {8081: None, 8082: {"enabled": False, "reason": "no peer is paired"},
+              8083: {"enabled": True, "reason": None},
+              8084: {"enabled": False, "reason": "serve --no-cluster"}}
+    monkeypatch.setattr(cli, "_cluster_of", lambda host, port, key=None: states[port])
     monkeypatch.setattr(lifecycle, "reload_config", lambda p: [("127.0.0.1", 8080, 41)])
     monkeypatch.setattr(lifecycle, "classify_runs", lambda: (
-        [{"host": "127.0.0.1", "port": 8080}, {"host": "127.0.0.1", "port": 8081}], []))
+        [{"host": "127.0.0.1", "port": 8080},
+         {"host": "127.0.0.1", "port": 8081},
+         {"host": "127.0.0.1", "port": 8082, "pid": 52, "config_abspath": "/b/gmlx.yaml"},
+         {"host": "127.0.0.1", "port": 8083, "pid": 53, "config_abspath": "/c/gmlx.yaml"},
+         {"host": "127.0.0.1", "port": 8084}], []))
     _no_local_server["wake"]("/cfg/gmlx.yaml")
     got = capsys.readouterr()
-    assert got.out == ("reloaded the running server at 127.0.0.1:8080, which reads the "
-                       "pairing and starts its cluster; `gmlx cluster status` shows it\n")
-    assert got.err == ("note: restart the server at 127.0.0.1:8081 to start its cluster: "
-                       "`gmlx restart --port 8081`\n")
+    assert got.out == ("reloaded the running server at 127.0.0.1:8080; it starts its cluster "
+                       "if a paired peer is what it waited for, and `gmlx cluster status` "
+                       "shows it\n")
+    assert got.err == ("note: the server at 127.0.0.1:8081 may wait for a paired peer; "
+                       "restart it to start its cluster: `gmlx restart --port 8081`\n"
+                       "note: the server at 127.0.0.1:8082 waits for a paired peer; reload "
+                       "it to start its cluster: `kill -HUP 52` or POST /v1/reload\n")
     # A server with no runfile, as a foreground one, reloads over HTTP.
     monkeypatch.setattr(lifecycle, "reload_config", lambda p: [])
     monkeypatch.setattr(lifecycle, "reload_over_http", lambda p: ("127.0.0.1:8081", None, {}))
     monkeypatch.setattr(lifecycle, "classify_runs", lambda: ([], []))
     _no_local_server["wake"]("/cfg/gmlx.yaml")
     got = capsys.readouterr()
-    assert "server at 127.0.0.1:8081, which reads the pairing" in got.out and got.err == ""
+    assert "server at 127.0.0.1:8081; it starts its cluster" in got.out and got.err == ""
 
 
 @pytest.mark.parametrize("server_on", [False, True])

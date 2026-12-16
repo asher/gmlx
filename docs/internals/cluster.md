@@ -281,8 +281,8 @@ A listener records the address each paired Mac last connected from, and
 the port its HELLO names, so `gmlx cluster status` finds it after its
 link-local address changes. Only the server's links and the joining pair
 command name a port; status, plan and push listen on none and name
-none, so they never point the other Mac's record at a port nobody
-holds. A peer is stored under the name it reports, or the `--name`
+none, so they move the host the other Mac keeps and leave its port,
+never pointing the record at a port nobody holds. A peer is stored under the name it reports, or the `--name`
 given, with a numbered suffix when another peer or this Mac has it. An
 IPv6 link-local address keeps its zone (`fe80::1%bridge0`), which Python
 gives apart from the host at accept.
@@ -400,8 +400,9 @@ nothing: at each reload (`POST /v1/reload` or SIGHUP) it reads the store
 again (`patches.cluster.recheck`) and starts its cluster once a peer is
 paired. The first pairing on a Mac reloads the server that runs from the
 command's config, through the runfile's SIGHUP or `POST /v1/reload` as
-`gmlx init` does, and names each other running server with the restart
-it needs. `gmlx cluster status`, when a peer is paired, asks the server
+`gmlx init` does, and names each other running server whose
+`GET /v1/cluster` says it waits for a paired peer, or that does not
+answer, with the reload it needs (the restart for one with no config). `gmlx cluster status`, when a peer is paired, asks the server
 for its `GET /v1/cluster` and shows its reason when its cluster is off. A port another process holds leaves the cluster
 off in this one, with one line, and a `ServeNode` whose `reason()` says
 why. While `gmlx cluster pair` waits for its code, it notes its pid,

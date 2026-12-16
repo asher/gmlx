@@ -676,13 +676,15 @@ class Listener:
             self._pair(conn, info, theirs, key, nonce_c, nonce_s, alias, who, handed)
             return None
         self._send(conn, info.reply())
-        host = _host_of(conn.peer)
+        # Where the peer connected from heals its record after its address
+        # changes. A HELLO that names no port (status, plan and push listen
+        # on none) moves the host and keeps the stored port.
         port = identity.port_of(theirs.get("port"))
-        if port is not None:
-            try:
-                self.home.update_address(id_c, host, port)
-            except (pairing.PairingError, OSError):
-                pass
+        try:
+            self.home.update_address(id_c, _host_of(conn.peer),
+                                     peer.port if port is None else port)
+        except (pairing.PairingError, OSError):
+            pass
         return Session(self, conn, peer, theirs, epoch)
 
     def _pair(self, conn: Conn, info: Frame, theirs: dict, key: bytes, nonce_c: str,
