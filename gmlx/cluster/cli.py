@@ -38,10 +38,15 @@ def _name(ccfg) -> str:
     return ccfg.name or default_name()
 
 
-def _mine(home, ccfg) -> dict:
+def _mine(home, ccfg, *, listens: bool = False) -> dict:
+    """This node's fields for a HELLO. Only a command that ``listens``,
+    the joining pair command, whose pairing names the port its server
+    takes, sends a port: the other Mac records where a peer listens from
+    the port a HELLO names, and status, plan and push listen on none."""
     from .identity import node_info
 
-    return {**node_info(home.node_id(), _name(ccfg)), "port": ccfg.port}
+    info = node_info(home.node_id(), _name(ccfg))
+    return {**info, "port": ccfg.port} if listens else info
 
 
 def _gb(n) -> str:
@@ -327,7 +332,8 @@ def _join(a, home, ccfg) -> int:
         host, port = found
         port = a.port or port
     try:
-        key, theirs = pair_with(TcpTransport(), host, port, code, mine=_mine(home, ccfg))
+        key, theirs = pair_with(TcpTransport(), host, port, code,
+                                mine=_mine(home, ccfg, listens=True))
     except ClusterError as e:
         print(f"error: pairing with {format_addr(host, port)} failed: {_said(e)}",
               file=sys.stderr)

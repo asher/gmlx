@@ -21,7 +21,7 @@ import gmlx
 from gmlx.cluster import cli, discovery, identity, link, listener, localnet, pairing
 from gmlx.cluster import protocol as P
 from gmlx.cluster.errors import ClusterProtocolError, ClusterRemoteError, Status
-from gmlx.cluster.link import pair_with
+from gmlx.cluster.link import open_link, pair_with
 from gmlx.cluster.transport import TcpTransport
 from gmlx.commands.doctor import check_cluster
 from gmlx.config import build_config
@@ -79,6 +79,25 @@ def test_status_offline_connects_to_nobody(nodes, monkeypatch, tmp_path, capsys)
     assert cli.cmd_cluster(["status", "--offline", "--config", _config(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert "beta" in out and "not checked" in out
+
+
+def test_status_leaves_the_port_the_other_mac_keeps_for_this_one(nodes, monkeypatch,
+                                                                tmp_path, capsys):
+    """A CLI listens on no port: its links name none, so a status run with
+    a config of another cluster.port than the server's never points the
+    other Mac's record of this one at a port nobody holds."""
+    a, b = nodes
+    port = a.listen().port
+    link = open_link(TcpTransport(), "127.0.0.1", b.listener.port, peer=a.home.find("beta"),
+                     mine=a.mine(port))
+    link.bye()
+    b.settle()
+    assert b.home.find("alpha").port == port
+    _as(monkeypatch, a)
+    assert cli.cmd_cluster(["status", "--config", _config(tmp_path, port=8790)]) == 0
+    b.settle()
+    assert "up" in capsys.readouterr().out
+    assert b.home.find("alpha").port == port
 
 
 def test_status_prints_an_ipv6_address_in_brackets(make_node, monkeypatch, tmp_path,
