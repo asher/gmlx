@@ -253,7 +253,7 @@ class _Rehome:
 
     @staticmethod
     def _rehome_keep(entry: _Entry, run: _Run) -> list:
-        """Under _lock, before ``entry``'s detach: take its split's remote
+        """Under _lock, after ``entry``'s detach: take its split's remote
         segments out of the split, so its teardown unloads none, and return
         them. The split holds the model; ``run`` keeps it, closed, for what
         it learns at the re-home's end (``_rehome_learn``)."""
@@ -320,8 +320,10 @@ class _Rehome:
                                 or splits.pinned(path) is not None):
                             return False
                         ttl = entry.ttl
-                        hops = self._rehome_keep(entry, run)
+                        # The detach prices the entry while it is
+                        # still split (``_entry_bytes``).
                         self._detach(entry, torn)
+                        hops = self._rehome_keep(entry, run)
                         # The split formed again claims the file before
                         # the lock drops, and the requests for the model
                         # wait for the re-home from here.

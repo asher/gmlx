@@ -349,6 +349,39 @@ def _held_by(model, nbytes):
         th.released(model)
 
 
+def test_a_split_s_failed_table_drop_counts_its_table_once(macs, gate, monkeypatch):
+    """A split's footprint, its share's layer costs, carries a table its
+    share holds in memory. When that table's drop fails, the entry's bytes
+    count it once: in the pool's ledger and in the re-home's detach."""
+    from gmlx.serve import residency_pool
+    from gmlx.stream import table_hold as th
+    from test_residency import GB
+
+    m = macs
+    entry, _seg = _split(m)
+    model = type("Model", (), {})()
+    entry.response_generator = SimpleNamespace(model=model)
+    table = int(0.3 * GB)
+    monkeypatch.setattr(th, "failed_bytes",
+                        lambda *ms: table if any(x is model for x in ms) else 0)
+    pool = m.alpha.pool
+    assert residency_pool._failed_table_bytes(entry) == table
+    assert pool._entry_bytes(entry) == entry.footprint + entry.snapshot_bytes
+    tearing: list = []
+    inner = pool._detach
+
+    def detach(e, torn):
+        inner(e, torn)
+        if e is entry:
+            tearing.append(e.tearing)
+
+    monkeypatch.setattr(pool, "_detach", detach)
+    m.short["now"] = False
+    m.clock[0] += IDLE
+    assert pool.rehome_idle() == [m.path]
+    assert tearing == [entry.footprint + entry.snapshot_bytes]
+
+
 def test_a_rehome_s_whole_load_and_its_question_may_drop_no_table(macs, gate, monkeypatch):
     """The re-home's question and its whole load reach the measured gate
     with no leave to drop a table another model holds in memory."""

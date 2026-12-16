@@ -635,8 +635,11 @@ class _PoolCore:
         return self._entries.get(entry.cache_key) is entry
 
     def _entry_bytes(self, e) -> int:
+        # A split's footprint, its share's layer costs, already counts a
+        # table its share holds in memory, so a failed drop adds nothing.
         led = e.lora
-        return (e.footprint + e.snapshot_bytes + _failed_table_bytes(e)
+        failed = 0 if e.split is not None else _failed_table_bytes(e)
+        return (e.footprint + e.snapshot_bytes + failed
                 + (0 if led is None else led.held + led.pending))
 
     def release(self, entry: _Entry) -> None:
