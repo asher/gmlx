@@ -18,7 +18,7 @@ import pytest
 import mlx.core as mx
 
 from gmlx._vendor.mlx_vlm.utils import StoppingCriteria
-from gmlx.cluster import contract, coordinator, hop, memory
+from gmlx.cluster import contract, coordinator, hop, memory, protocol
 from gmlx.cluster import host as host_mod
 from gmlx.cluster.host import Hosting, SegmentSpec
 from gmlx.cluster.placement import KIND_SPLIT, Placement, Plan
@@ -804,3 +804,82 @@ def test_a_model_whose_config_gives_no_width_is_refused_at_its_load():
             host.load()
     finally:
         host.stop()
+
+
+def _guarded_tokens(wrapped, prompts, n):
+    """Greedy tokens of the serve engine under the tick guard: ``prompts``
+    admitted together, ``n`` tokens each."""
+    from gmlx.serve.replay_prompt import embed_text
+
+    lm = wrapped.language_model
+    proc = types.SimpleNamespace(tokenizer=types.SimpleNamespace(
+        stopping_criteria=StoppingCriteria([], None)))
+    gen = ar.BatchGenerator(lm, proc, sampler=lambda x: mx.argmax(x, axis=-1),
+                            completion_batch_size=8, prefill_step_size=None)
+    gen._kq_embed_text = lambda ids, rs: embed_text(wrapped, ids, rs)
+    kw = [{"inputs_embeds": lm.input_embeds(mx.array([p]))} for p in prompts]
+    out: dict = {}
+    try:
+        uids = list(gen.insert(prompts, [n] * len(prompts), prompt_kwargs=kw))
+        steps = 0
+        while gen.has_work:
+            _p, resp = gen.next()
+            for r in resp:
+                out.setdefault(r.uid, []).append(int(r.token))
+            steps += 1
+            assert steps < 200
+    finally:
+        gen.close()
+    return [out.get(u, []) for u in uids]
+
+
+def test_a_follower_out_of_memory_replays_the_rows_on_the_same_split(split_env,
+                                                                    monkeypatch):
+    """The follower runs out of memory once, on a decode step, under the
+    serve engine with the tick guard: the engine is dropped and the rows
+    replay on the same split, each to the whole model's tokens. The
+    follower's caches of the first attempt are freed before the replay
+    makes its own, so it never holds both."""
+    from gmlx import eval_guard as eg
+    from gmlx.serve import tick_guard as tg
+    from gmlx.serve.residency import SEGMENT_KIND
+    from gmlx.upstream.patching import root
+
+    monkeypatch.setenv("GMLX_PREFILL_DECAY", "0")
+    monkeypatch.setenv("GMLX_CB_PHASE", "0")
+    monkeypatch.delenv("GMLX_TICK_GUARD", raising=False)
+    monkeypatch.delenv("GMLX_OOM_INJECT", raising=False)
+    monkeypatch.setattr(eg, "drain_for", lambda site: None)
+    monkeypatch.setattr(ar.BatchGenerator, "_next", root(ar.BatchGenerator._next))
+    assert tg.install_tick_guard()
+    fam = "qwen3"
+    env = split_env(fam, _cuts(fam)[len(_cuts(fam)) // 2], mx.float32)
+    prompts, n = [P1, P2[:5]], 6
+    want = _guarded_tokens(TextModel(env.ref, {}), prompts, n)
+    (seg,) = [e for e in env.pool._entries.values() if e.kind == SEGMENT_KIND]
+    host = seg.segment
+    forwards = {"n": 0}
+    failed: dict = {}
+    makes: list = []
+    real_forward, real_op = host._forward, host.op
+
+    def forward(handle, tensors, keep):
+        forwards["n"] += 1
+        if forwards["n"] == 3 and not failed:
+            # The live caches of the first attempt, as the fault meets them.
+            failed["held"] = {h for h, c in host.held.items() if c.live}
+            raise RuntimeError("[metal::malloc] Attempting to allocate 103918075904 bytes")
+        return real_forward(handle, tensors, keep)
+
+    def op(code, handles, meta, new):
+        if code == protocol.Op.CACHE_MAKE and failed:
+            makes.append(set(host.held))
+        return real_op(code, handles, meta, new)
+
+    monkeypatch.setattr(host, "_forward", forward)
+    monkeypatch.setattr(host, "op", op)
+    got = _guarded_tokens(TextModel(env.head, {}), prompts, n)
+    assert failed and failed["held"] and makes
+    assert not (failed["held"] & makes[0])
+    assert got == want
+    assert env.split.broken is None
