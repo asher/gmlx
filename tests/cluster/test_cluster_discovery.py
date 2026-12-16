@@ -225,9 +225,11 @@ def test_an_advert_ends_with_a_ctrl_backslash_to_its_terminal(tmp_path):
                 os.kill(pid, signal.SIGKILL)
 
 
-def test_an_advert_stop_keeps_to_its_time(tmp_path, monkeypatch):
+@pytest.mark.parametrize("budget", [1.0, 0.0])
+def test_an_advert_stop_keeps_to_its_time(tmp_path, monkeypatch, budget):
     """A shell that does not end at end of file is ended within the stop's
-    time, so a server's stop keeps to its own."""
+    time, so a server's stop keeps to its own, and dns-sd ends with it even
+    when that time is used up."""
     fake = tmp_path / "dns-sd"
     fake.write_text(f"#!/bin/sh\necho $$ > {tmp_path}/pid\nexec sleep 600\n")
     fake.chmod(0o755)
@@ -243,11 +245,15 @@ def test_an_advert_stop_keeps_to_its_time(tmp_path, monkeypatch):
         return real_wait(timeout)
     adv.proc.wait = wait
     try:
-        adv.stop(1.0)
+        adv.stop(budget)
         assert adv.proc.returncode is not None
-        # Every wait before the SIGKILL is held to the stop's time in all.
-        assert waits[-1] is None and sum(waits[:-1]) <= 1.0
+        # Every wait before the SIGKILL is held to the stop's time and the
+        # floor after the SIGTERM in all.
+        assert waits[-1] is None
+        assert sum(waits[:-1]) <= budget + discovery._TERM_FLOOR_S + 1e-9
+        assert _gone(pid), "dns-sd outlived the stop of its advert"
     finally:
-        os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
         adv.proc.kill()
         adv.proc.wait()

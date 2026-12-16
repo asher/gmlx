@@ -572,10 +572,16 @@ def _offer_handed(lst, home, ccfg, name: str, port: int):
     return _offer(home, ccfg, pairing_instance(name), port, [h for h, _ in targets], bridge)
 
 
+_PAIRING_SUFFIX = " (pairing)"
+
+
 def pairing_instance(name: str) -> str:
     """The advert name of a pairing handed to the server that holds the
-    port, which advertises under ``name`` itself."""
-    return f"{name} (pairing)"
+    port, which advertises under ``name`` itself. A long name is cut so the
+    whole fits the 63 bytes of a DNS-SD instance name."""
+    room = 63 - len(_PAIRING_SUFFIX)
+    head = name.encode("utf-8")[:room].decode("utf-8", "ignore")
+    return head + _PAIRING_SUFFIX
 
 
 def _hold_port(home, port: int, expires: float) -> None:

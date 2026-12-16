@@ -483,6 +483,15 @@ def test_a_pairing_handed_to_a_running_server_is_found_and_printed(make_node, mo
     assert a.home.find("beta").node_id == b.home.node_id()
 
 
+def test_a_pairing_advert_name_fits_a_dns_sd_instance_name():
+    """A node name of the full 63 characters still advertises a pairing
+    handed to its server: dns-sd refuses an instance name over 63 bytes."""
+    name = "a" * 63
+    assert len(cli.pairing_instance(name).encode()) <= 63
+    assert cli.pairing_instance(name).endswith(" (pairing)")
+    assert cli.pairing_instance("alpha") == "alpha (pairing)"
+
+
 def test_the_joiner_takes_a_pairing_registered_under_a_server_name(monkeypatch, capsys):
     """One name may hold a server's advert and a pairing's, in either
     order, as mDNSResponder lists them: the joiner finds the pairing."""

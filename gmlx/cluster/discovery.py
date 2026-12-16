@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import contextlib
 import ipaddress
+import os
 import re
+import signal
 import socket
 import subprocess
 import time
@@ -170,11 +172,19 @@ def addresses(host: str, interface: str, seconds: float = 3.0) -> list[Address]:
 
 # The shell an advert's dns-sd runs under. It stops dns-sd once its stdin,
 # a pipe from this process, reads end of file, as it does when this
-# process exits however it exits, so no advert outlives it. A Ctrl-C or
-# Ctrl-\ to the terminal's process group leaves both to this process.
+# process exits however it exits, so no advert outlives it. The shell
+# leads a process group of its own, so a Ctrl-C or Ctrl-\ to the
+# terminal's leaves both to this process, and a stop that has to SIGKILL
+# the shell kills dns-sd with it.
 _TIED = ("trap '' INT QUIT; \"$0\" \"$@\" </dev/null & c=$!; "
          "trap 'kill $c 2>/dev/null; exit 0' TERM HUP; "
          "read -r _; kill $c 2>/dev/null; wait $c")
+
+
+# The least time a stop gives the shell after its SIGTERM, so its trap can
+# stop dns-sd, which then takes its advert down, even when the stop's own
+# time is used up.
+_TERM_FLOOR_S = 0.2
 
 
 class Advertisement:
@@ -186,12 +196,14 @@ class Advertisement:
                 *(f"{k}={v}" for k, v in sorted(txt.items()))]
         self.proc = subprocess.Popen(["/bin/sh", "-c", _TIED, DNS_SD, *args],
                                      stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL)
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
 
     def stop(self, timeout: float = 10.0) -> None:
         """Close the pipe, which stops dns-sd, and wait for the shell, at
-        most ``timeout`` in all: half of it before a SIGTERM, which the
-        shell passes on to dns-sd, and the rest before a SIGKILL."""
+        most ``timeout`` and a fifth of a second in all: half of the time
+        before a SIGTERM, which the shell passes on to dns-sd, and the rest,
+        at least a fifth of a second, before a SIGKILL to the shell and
+        dns-sd both."""
         due = time.monotonic() + max(timeout, 0.0)
         with contextlib.suppress(OSError):
             self.proc.stdin.close()
@@ -201,9 +213,10 @@ class Advertisement:
         except subprocess.TimeoutExpired:
             self.proc.terminate()
         try:
-            self.proc.wait(timeout=max(0.0, due - time.monotonic()))
+            self.proc.wait(timeout=max(_TERM_FLOOR_S, due - time.monotonic()))
         except subprocess.TimeoutExpired:
-            self.proc.kill()
+            with contextlib.suppress(OSError):
+                os.killpg(self.proc.pid, signal.SIGKILL)
             self.proc.wait()
 
 
