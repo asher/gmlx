@@ -1885,9 +1885,10 @@ setting's line and refusal; `test_one_coordinator.py` each answer of
 `E_COORDINATOR`; `test_deadlines.py` the back-off and two Macs that each
 coordinate a model on the other; `test_split_failures.py` a broken
 split, an idle one, a link the follower closed between requests, a
-follower out of memory or with a GPU fault, the replay after a follower
-runs out of memory under the serve engine, and the teardown off the
-build lock; `test_ledger.py` the stage arithmetic and a real split's
+follower out of memory or with a GPU fault, and the teardown off the
+build lock; `test_split_conformance.py` the replay on the same split
+after a follower runs out of memory or meets a GPU fault, under the
+serve engine; `test_ledger.py` the stage arithmetic and a real split's
 stages; `test_cluster_routes.py` the routes, a pin and the metrics;
 `test_two_process.py` a follower in a process of its own, at one row and
 at three, and the link error once it is killed.

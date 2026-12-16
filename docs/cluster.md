@@ -422,10 +422,9 @@ not failed. A link that breaks after the request was admitted, or a Mac
 that drops off the network without closing the link, fails the request
 at its next step on that Mac, as does a link that breaks while a request
 runs. A server that stops unloads its splits' layers on the paired Macs
-as it goes. When a
-paired Mac runs out of memory running its layers, the step fails as one
-that runs out of memory on this Mac does: the server frees memory and
-runs the requests again, on the same split.
+as it goes. When a paired Mac runs out of memory running its layers, the
+step fails as one that runs out of memory on this Mac does: the server
+frees memory and runs the requests again, on the same split.
 
 ## Watch a split
 
