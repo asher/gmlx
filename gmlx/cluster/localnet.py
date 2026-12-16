@@ -187,15 +187,36 @@ def holder(pid: int | None = None) -> Holder:
         return Holder()
 
 
-def _holder(pid: int | None) -> Holder:
+def app_id(pid: int | None = None) -> str | None:
+    """The bundle id of the app that holds the Local Network permission of
+    ``pid`` (this process by default), or None when the process needs none
+    or the app cannot be told. Never raises."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        exempt, path = _holder_path(pid)
+        return None if exempt or path is None else app_of(path)[1]
+    except Exception:  # noqa: BLE001 - a hint, never a failure of its command
+        return None
+
+
+def _holder_path(pid: int | None) -> tuple[str | None, str | None]:
+    """(why ``pid`` needs no permission, else None; the executable of the
+    process macOS holds responsible for it, else None)."""
     pid = os.getpid() if pid is None else pid
     if pid == os.getpid() and os.geteuid() == 0:
-        return Holder(exempt="runs as root")
+        return "runs as root", None
     chain = _ancestry(pid)
     if any(os.path.basename(p).startswith("sshd") for p in chain):
-        return Holder(exempt="runs over SSH")
+        return "runs over SSH", None
     rpid = _responsible(pid)
-    path = (_path(rpid) if rpid else None) or (chain[-1] if chain else None)
+    return None, (_path(rpid) if rpid else None) or (chain[-1] if chain else None)
+
+
+def _holder(pid: int | None) -> Holder:
+    exempt, path = _holder_path(pid)
+    if exempt:
+        return Holder(exempt=exempt)
     if path is None:
         return Holder()
     name, ident = app_of(path)

@@ -453,7 +453,17 @@ as `gmlx restart` refuses it (`cli._after_first_pairing`). A terminal
 `gmlx serve` writes no runfile, so one line always covers it.
 `gmlx restart` builds the menu bar app again before it stops the
 server; the menu bar's Restart item runs the same restart in the app's
-own process and leaves the app as it is. When that adds the keys, the refresh says macOS asks only if
+own process and leaves the app as it is. Where the cluster runs on this
+Mac and the app lacks the keys, that Restart says so once per menu bar
+process (`lifecycle.say_app_keys_missing`), for a detached server and
+for the `launchctl kickstart -k` of a launchd one, with the
+`gmlx restart --port N` (`--host H` as above) that adds them, in the
+menu bar log and a notification; a failed Restart leaves it for the
+next. A reload that starts the cluster by `cluster.enabled` adds no keys
+either: where the server runs under the gmlx app (`localnet.app_id`)
+and the bind is not loopback, it logs the same advice and returns it as
+the reload's `cluster_note`, which the menu bar's Reload posts
+(`patches.cluster._note_app_keys`). When `gmlx restart` adds the keys, the refresh says macOS asks only if
 the sign worked (`procname.bundle_sign_failure`), and names the restart
 of a live menu bar: the agent's `launchctl kickstart -k`, or
 `gmlx launch menubar --stop` and then `gmlx launch menubar` for one a

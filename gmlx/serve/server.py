@@ -2832,7 +2832,9 @@ def _make_reload_fn(path, a=None):
     names, under ``services_off``, each configured speech service the reload
     left off because its extra is missing, with the command that adds it.
     A cluster off for want of a paired peer starts once one is paired
-    (``patches.cluster.recheck``), and the result says ``cluster: on``."""
+    (``patches.cluster.recheck``), and the result says ``cluster: on``.
+    Under ``cluster_note`` it carries what that start said about the gmlx
+    app's Local Network keys, for the menu bar to post."""
     def _reload():
         from .bridge_vlm import register_resolved_models
         from .patches import cluster as serve_cluster
@@ -2863,6 +2865,9 @@ def _make_reload_fn(path, a=None):
             out["services_off"] = off
         if cluster_on:
             out["cluster"] = "on"
+        note = serve_cluster.take_keys_note()
+        if note:
+            out["cluster_note"] = note
         return out
     return _reload
 
