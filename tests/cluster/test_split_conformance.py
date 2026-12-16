@@ -833,13 +833,21 @@ def _guarded_tokens(wrapped, prompts, n):
     return [out.get(u, []) for u in uids]
 
 
-def test_a_follower_out_of_memory_replays_the_rows_on_the_same_split(split_env,
-                                                                    monkeypatch):
-    """The follower runs out of memory once, on a decode step, under the
-    serve engine with the tick guard: the engine is dropped and the rows
-    replay on the same split, each to the whole model's tokens. The
-    follower's caches of the first attempt are freed before the replay
-    makes its own, so it never holds both."""
+_FOLLOWER_FAULTS = {
+    "out-of-memory": "[metal::malloc] Attempting to allocate 103918075904 bytes",
+    "gpu-fault": ("[METAL] Command buffer execution failed: Caused GPU Page Fault Error "
+                  "(00000006:kIOGPUCommandBufferCallbackErrorPageFault)"),
+}
+
+
+@pytest.mark.parametrize("fault", sorted(_FOLLOWER_FAULTS))
+def test_a_follower_fault_replays_the_rows_on_the_same_split(split_env, monkeypatch,
+                                                             fault):
+    """The follower runs out of memory, or meets a GPU fault, once, on a
+    decode step, under the serve engine with the tick guard: the engine is
+    dropped and the rows replay on the same split, each to the whole
+    model's tokens. The follower's caches of the first attempt are freed
+    before the replay makes its own, so it never holds both."""
     from gmlx import eval_guard as eg
     from gmlx.serve import tick_guard as tg
     from gmlx.serve.residency import SEGMENT_KIND
@@ -868,7 +876,7 @@ def test_a_follower_out_of_memory_replays_the_rows_on_the_same_split(split_env,
         if forwards["n"] == 3 and not failed:
             # The live caches of the first attempt, as the fault meets them.
             failed["held"] = {h for h, c in host.held.items() if c.live}
-            raise RuntimeError("[metal::malloc] Attempting to allocate 103918075904 bytes")
+            raise RuntimeError(_FOLLOWER_FAULTS[fault])
         return real_forward(handle, tensors, keep)
 
     def op(code, handles, meta, new):
