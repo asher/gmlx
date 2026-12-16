@@ -539,24 +539,31 @@ def test_the_make_of_a_split_spends_none_of_the_loads_deadline(macs, streams, mo
     assert ends[1] - ends[0] >= 100.0
 
 
-def test_an_inherited_kv_bits_prices_the_split_at_the_caches_it_makes(macs, short,
-                                                                       monkeypatch):
-    """KV_BITS and an automatic drafter's MLX_VLM_GGUF_SPECULATIVE=1 in the
-    server's environment: the split's build turns the drafter off, so its
-    caches are packed, and its price reads the same env window."""
+@pytest.mark.parametrize("key,named", [("KV_BITS", "kv_bits"),
+                                       ("KV_QUANT_SCHEME", "kv_quant_scheme")])
+def test_a_kv_setting_the_server_inherited_keeps_the_model_here(macs, streams, monkeypatch,
+                                                                caplog, key, named):
+    """KV_BITS or KV_QUANT_SCHEME exported to the server and in no model
+    key: the build reads it from the process env, so it keeps the model on
+    one Mac as the key does, where a split would pack this Mac's caches
+    and not the follower's."""
+    m = macs
+    caplog.set_level(logging.INFO)
+    monkeypatch.setenv(key, "8" if key == "KV_BITS" else "kvarn")
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    assert entry.split is None and segments(m.beta) == []
+    assert (f"cluster: tiny.gguf stays on this Mac if it does not fit: {named} keeps "
+            "it on one Mac") in caplog.text
+
+
+def test_a_kv_setting_the_model_turns_off_lets_an_inherited_one_split(macs, short,
+                                                                      monkeypatch):
+    """The window's own empty KV_BITS wins over the one the server
+    inherited, as it does in the build."""
     m = macs
     monkeypatch.setenv("KV_BITS", "8")
-    monkeypatch.setenv("MLX_VLM_GGUF_SPECULATIVE", "1")
-    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED, speculative=True,
-                                         speculative_auto=True))
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED), env={"KV_BITS": ""})
     assert entry.split is not None
-    assert m.alpha.loads[-1].env["MLX_VLM_GGUF_SPECULATIVE"] == "0"
-    built = local_kv_costs(price_for(m.path, env={"MLX_VLM_GGUF_SPECULATIVE": "0",
-                                                  "APC_DISK_PATH": ""}).costs, 2)
-    assert capacity.boot_kv_costs(m.path) == built
-    # Priced with the drafter on, as the environment alone reads, every
-    # layer's cache is fp16.
-    assert local_kv_costs(price_for(m.path).costs, 2) != built
 
 
 def test_with_no_mac_up_a_moe_streams_its_experts_unpriced_with_one_line(

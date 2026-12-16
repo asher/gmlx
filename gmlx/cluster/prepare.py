@@ -90,7 +90,7 @@ def kept_here(spec, env, policy: str, model_path=None) -> tuple[str | None, bool
     """``(setting, drop_vision)``: the setting of ``spec`` that keeps the
     model on one Mac, or None, and whether the split drops an mmproj the
     folder scan paired, which ``always`` does. ``env`` is the build's env
-    window. An mmproj whose family a split covers
+    window, over the process env. An mmproj whose family a split covers
     (``gmlx.cluster.vision``) keeps nothing here: its tower runs on the
     coordinator. That reads the headers of ``model_path`` and the mmproj;
     with no ``model_path`` every mmproj is taken as one no split covers."""
@@ -102,8 +102,12 @@ def kept_here(spec, env, policy: str, model_path=None) -> tuple[str | None, bool
     effective = getattr(spec, "effective_adapters", None)
     if callable(effective) and effective():
         return "adapters", False
-    if env.get("KV_BITS") or env.get("KV_QUANT_SCHEME"):
-        return "kv_bits" if env.get("KV_BITS") else "kv_quant_scheme", False
+    # The build window sets its keys over the process env, which the
+    # build reads: a KV setting exported to the server counts too.
+    def effective(key):
+        return env[key] if key in env else os.environ.get(key)
+    if effective("KV_BITS") or effective("KV_QUANT_SCHEME"):
+        return "kv_bits" if effective("KV_BITS") else "kv_quant_scheme", False
     if getattr(spec, "asr", None):
         return "asr", False
     mmproj = getattr(spec, "mmproj", None)
