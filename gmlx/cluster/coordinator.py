@@ -153,6 +153,14 @@ class Split:
                 return hop.broken
         return None
 
+    def check_links(self) -> str | None:
+        """``broken``, after a look at each hop's link while no op holds
+        it (``Hop.check_link``), so a split whose follower closed a link
+        between requests takes no new request."""
+        for hop in self.hops:
+            hop.check_link()
+        return self.broken
+
     @property
     def draining(self) -> bool:
         return any(hop.draining for hop in self.hops)

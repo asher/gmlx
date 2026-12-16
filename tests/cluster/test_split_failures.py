@@ -29,6 +29,7 @@ from gmlx.serve import tick_guard as tg
 from gmlx.serve.capacity import DrainDeferred
 from split_macs import PROMPT, Mac, Spec, drive, pair_both, segments, whole_logits, wont_fit
 from test_loader_api import _mint_tiny_llama
+from test_residency import GB
 
 pytestmark = pytest.mark.host_gb(64)
 
@@ -83,6 +84,38 @@ def test_a_broken_split_is_torn_down_and_planned_again_at_the_next_request(split
         assert mx.array_equal(g, w)
 
 
+@pytest.mark.parametrize("how", ["evicted", "restarted"])
+def test_a_split_whose_follower_ends_its_link_between_requests_fails_no_request(
+        split, how):
+    """beta evicts the idle segment for a load of its own, or its server
+    restarts: the link ends while the split is idle. The next acquire on
+    alpha sees the closed link before any op, so the request is deferred
+    with the retry the pool gives a broken split, never failed, and the
+    one after it plans the split again."""
+    s = split
+    old = s.entry.split
+    (seg,) = segments(s.beta)
+    if how == "evicted":
+        s.beta.pool._budget = 1 * GB
+        s.beta.acquire("/own.gguf")
+        assert seg.gone.wait(60)
+    else:
+        lst = s.beta.node.listener
+        with lst._conns_lock:
+            conns = list(lst._conns)
+        for conn in conns:
+            conn.close()
+    with pytest.raises(DrainDeferred, match="a hop of its split broke"):
+        s.alpha.pool.acquire(s.path, None, "auto", build_spec=Spec(cluster=PINNED))
+    assert old.broken.startswith("beta: the link is closed: ")
+    assert s.entry.gone.wait(60)
+    again = s.alpha.acquire(s.path, Spec(cluster=PINNED))
+    assert again.split is not None and again.split is not old
+    got = drive(again.split.owner, again.split.owner.make_cache())
+    for g, w in zip(got, whole_logits(s.path)):
+        assert mx.array_equal(g, w)
+
+
 def test_an_idle_broken_split_is_reaped_pinned_or_not(split, caplog):
     s = split
     caplog.set_level(logging.INFO)
@@ -119,11 +152,36 @@ def test_a_follower_out_of_memory_fails_the_tick_as_a_spoiled_command_buffer(
     assert s.entry.split.broken is None
 
 
+def test_a_follower_gpu_fault_fails_the_tick_as_a_gpu_fault_here(split, monkeypatch):
+    """The follower's FORWARD meets a command buffer failure that is not
+    out of memory: it answers E_INTERNAL saying so, and the coordinator's
+    forward raises an error the tick guard takes as a GPU fault on this
+    Mac, so it drops the engine and takes back the window's stores. The
+    hop stays whole."""
+    s = split
+    (seg,) = segments(s.beta)
+
+    def fault(handle, tensors, keep):
+        raise RuntimeError("[METAL] Command buffer execution failed: Caused GPU Page "
+                           "Fault Error (00000006:kIOGPUCommandBufferCallbackErrorPageFault)")
+    monkeypatch.setattr(seg.segment, "_forward", fault)
+    model = s.entry.split.owner
+    with pytest.raises(ClusterRemoteError) as got:
+        drive(model, model.make_cache())
+    e = got.value
+    assert e.status == Status.E_INTERNAL and e.meta.get("command_buffer") is True
+    assert isinstance(e, RuntimeError)
+    assert tg.is_gpu_fault(e) and tg.is_command_buffer_failure(e)
+    assert not tg.is_memory_error(e)
+    assert s.entry.split.broken is None
+
+
 @pytest.mark.parametrize("status", [Status.E_NO_ROOM, Status.E_INTERNAL, Status.E_EVICTED])
 def test_a_follower_answer_other_than_out_of_memory_is_no_memory_error(status):
     e = remote_error(status, "beta: no", peer="beta")
     assert type(e) is ClusterRemoteError
     assert not tg.is_memory_error(e) and not tg.is_command_buffer_failure(e)
+    assert not tg.is_gpu_fault(e)
 
 
 def test_a_split_teardown_sends_its_unloads_off_the_build_lock(split):

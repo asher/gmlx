@@ -35,8 +35,11 @@ from then on, STAT's too.
 On a dropped connection the link's caches are freed, and the segment's
 layers stay loaded for SEGMENT_KEEP_S, so a link that comes back skips
 the reload. The last link's UNLOAD unloads it once no build of this
-Mac's holds the build lock. An evicted segment answers its link's next
-op E_EVICTED, which closes the link.
+Mac's holds the build lock. A segment that stops while links hold it,
+evicted, drained or ended on an error, hangs those links up, so each
+coordinator sees its link end before its next request; an op that
+reaches the stopped segment first is answered E_EVICTED, which closes
+the link.
 
 A load of this Mac's own that needs a busy segment's room drains it
 (``gmlx.serve.residency_segment``): every reply on its links carries
@@ -126,7 +129,9 @@ class SegmentSpec:
     ``rope``, the LOAD's rope options (``gmlx.cluster.hop.rope_block``),
     rotates them as an unsplit load under those options does. ``tables``,
     the LOAD's table setting (``gmlx.cluster.hop.tables_block``), is the
-    one the load prices and follows; None follows this Mac's own."""
+    one the load prices and follows; None follows this Mac's own. ``msa``,
+    the LOAD's (``gmlx.cluster.hop.msa_block``), is how the layers run
+    their sparse attention."""
 
     path: str
     identity: str
@@ -139,6 +144,7 @@ class SegmentSpec:
     vlm: dict | None = None
     rope: dict | None = None
     tables: str | None = None
+    msa: dict | None = None
 
     @property
     def env(self) -> dict | None:
@@ -161,6 +167,18 @@ class SegmentSpec:
         neither: layers built from another config, rotated under other
         options or holding their tables otherwise are another model."""
         return _variant(self.vlm, self.rope, self.tables)
+
+    @property
+    def pool_key(self) -> tuple:
+        """The pool key of these layers past the path: the range, the
+        container type and the variant where set, then the GGUF's identity
+        and the indexer sidecar they run with. Layers of another file at
+        the same path, one replaced since they loaded, are another entry."""
+        key = (self.start, self.end) + (() if self.kind is None else (self.kind,)) \
+            + (() if self.variant is None else (self.variant,)) + (self.identity,)
+        if self.msa is not None:
+            key += ((self.msa["dense"], self.msa["sidecar"]),)
+        return key
 
     @property
     def start(self) -> int:
@@ -210,7 +228,9 @@ class SegmentHost:
     ``priced`` holds the bytes it counts for each, on the segment's thread
     only. ``on_evicted(handles)`` takes the snapshots dropped for room.
     ``on_died()``, which the pool sets, runs on the segment's thread once
-    the thread has ended on an error and failed the ops queued on it."""
+    the thread has ended on an error and failed the ops queued on it.
+    ``on_stopped()``, which the hosting sets, runs there once the thread
+    has ended for any reason and failed the ops queued on it."""
 
     def __init__(self, spec: SegmentSpec):
         self.spec = spec
@@ -231,6 +251,7 @@ class SegmentHost:
         self.priced: dict[int, int] = {}
         self.on_evicted: Callable[[list], Any] | None = None
         self.on_died: Callable[[], Any] | None = None
+        self.on_stopped: Callable[[], Any] | None = None
         self.stopped = False
         # Set once the teardown has let go of the caches and layers and
         # cleared MLX's cache: a take of the pool counts them until then.
@@ -338,10 +359,14 @@ class SegmentHost:
                 try:
                     self._fail_queued()
                 finally:
-                    # The pool takes the dead segment out, so the next LOAD
-                    # builds it afresh.
-                    if self.died and self.on_died is not None:
-                        self.on_died()
+                    try:
+                        # The pool takes the dead segment out, so the next
+                        # LOAD builds it afresh.
+                        if self.died and self.on_died is not None:
+                            self.on_died()
+                    finally:
+                        if self.on_stopped is not None:
+                            self.on_stopped()
 
     def _fail_queued(self) -> None:
         gone = SegmentGone(f"the segment {self.spec.start}-{self.spec.end} is gone")
@@ -973,6 +998,13 @@ def _row(v, key: str, held: _Held) -> int:
     return v
 
 
+def _phase(meta: dict) -> str | None:
+    """The phase an op's meta names, ``prefill`` or ``decode``, else None:
+    a peer never sets the thread's ``load`` phase."""
+    phase = meta.get("phase")
+    return phase if phase in ("prefill", "decode") else None
+
+
 def _file_size(path: str) -> int | None:
     """The bytes of the file at ``path``, or None when it cannot be read."""
     try:
@@ -1172,6 +1204,7 @@ class Hosting:
             raise SegmentOpError(Status.E_COORDINATOR, *coordinates)
         _check_msa(path, name, msa)
         spec = _spec(path, identity, start, end, kv_bytes, vlm=vlm, rope=rope, tables=tables)
+        spec.msa = msa
         _check_settings(settings, spec.model_type)
         entry = self._acquire(s, req, spec)
         try:
@@ -1181,6 +1214,7 @@ class Hosting:
             host = entry.segment
             host.count_rows = lambda d, e=entry: self.pool.segment_rows(e, d)
             host.on_evicted = self._evicted
+            host.on_stopped = lambda e=entry: self._gone(e)
             self.pool.segment_link(entry, 1, self.keep_s)
         finally:
             self.pool.release(entry)
@@ -1243,13 +1277,9 @@ class Hosting:
 
         def run() -> None:
             try:
-                # A VLM's layers are another model than the text model's
-                # of the same range, and so are layers of another carried
-                # config or rope: they key apart.
-                extra = (spec.start, spec.end) + (() if spec.kind is None else (spec.kind,)) \
-                    + (() if spec.variant is None else (spec.variant,))
                 box["entry"] = self.pool.acquire(
-                    spec.path, None, SEGMENT_KIND, cache_key_extra=extra, build_spec=spec)
+                    spec.path, None, SEGMENT_KIND, cache_key_extra=spec.pool_key,
+                    build_spec=spec)
             except BaseException as e:  # noqa: BLE001 - to the LOAD
                 box["error"] = e
             finally:
@@ -1312,6 +1342,22 @@ class Hosting:
             pass
         self.pool.segment_link(entry, -1, self.keep_s)
 
+    def _gone(self, entry) -> None:
+        """The segment of ``entry`` stopped, evicted or drained for a load
+        of this Mac's own or ended on an error: hang up each link that
+        still holds it, so its coordinator sees the link end before its
+        next request, not at a failed op of it. Runs on the segment's
+        thread; each connection's own thread then ends its session."""
+        with self._lock:
+            held = [s for s, link in self._links.items()
+                    if any(e is entry for e in list(link.models.values()))]
+        for s in held:
+            try:
+                s.conn.hang_up()
+            except Exception:  # noqa: BLE001 - the link ends at its next op
+                _log.debug("cluster: a link of a stopped segment did not hang up",
+                           exc_info=True)
+
     def _end(self, s) -> None:
         """A connection ended: free its caches. Its segments stay loaded
         for ``keep_s`` once no link holds them."""
@@ -1369,7 +1415,7 @@ class Hosting:
         if hold and not self.pool.segment_rows(entry, 1):
             raise SegmentOpError(Status.E_EVICTED, "the segment was evicted from this Mac")
         try:
-            out = host.call(lambda: host.op(op, handles, meta, new), phase=meta.get("phase"))
+            out = host.call(lambda: host.op(op, handles, meta, new), phase=_phase(meta))
         except SegmentGone:
             raise SegmentOpError(Status.E_EVICTED,
                                  "the segment was evicted from this Mac") from None
@@ -1409,9 +1455,7 @@ class Hosting:
                 raise SegmentOpError(Status.E_STALE, f"cache {handle:#x} is of an earlier link")
             if link.handles.get(handle) != req.model:
                 raise SegmentOpError(Status.E_NOT_FOUND, "no such cache on this link")
-        phase = (req.meta or {}).get("phase")
-        if phase not in ("prefill", "decode"):
-            phase = None
+        phase = _phase(req.meta or {})
         stall = self.listener.timeouts.timeout_s
 
         def tick() -> None:
@@ -1793,9 +1837,13 @@ def _refusal(error: BaseException, spec: SegmentSpec) -> SegmentOpError:
 
 
 def _op_failure(op: Op, e: Exception) -> SegmentOpError:
-    from gmlx.serve.tick_guard import is_memory_error
+    """A failed op's answer: E_MEMORY when this Mac ran out of memory, else
+    E_INTERNAL, whose meta says ``command_buffer`` when a command buffer
+    failed, so the coordinator treats it as a fault of its own step."""
+    from gmlx.serve.tick_guard import is_command_buffer_failure, is_memory_error
 
     if is_memory_error(e):
         return SegmentOpError(Status.E_MEMORY, f"{protocol.op_name(op)}: {e}")
     _log.warning("cluster: %s failed", protocol.op_name(op), exc_info=e)
-    return SegmentOpError(Status.E_INTERNAL, f"{protocol.op_name(op)} failed: {e}")
+    meta = {"command_buffer": True} if is_command_buffer_failure(e) else None
+    return SegmentOpError(Status.E_INTERNAL, f"{protocol.op_name(op)} failed: {e}", meta)

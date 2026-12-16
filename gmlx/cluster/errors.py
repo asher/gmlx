@@ -98,10 +98,22 @@ class ClusterMemoryError(ClusterRemoteError, RuntimeError):
     so the tick's caches are spoiled and every row requeues."""
 
 
+class ClusterCommandBufferError(ClusterRemoteError, RuntimeError):
+    """A command buffer failed on the peer for a reason other than memory
+    while it ran the op (``E_INTERNAL`` with ``command_buffer`` true in
+    its meta). A RuntimeError too, so the engine's tick guard takes it as
+    it takes a GPU fault on this Mac: the step's outputs and the stores of
+    its window are not valid."""
+
+
 def remote_error(status: int, message: str = "", *, peer: str | None = None,
                  meta: dict | None = None) -> ClusterRemoteError:
     """The error of a peer's answer of ``status``."""
-    cls = ClusterMemoryError if int(status) == Status.E_MEMORY else ClusterRemoteError
+    cls = ClusterRemoteError
+    if int(status) == Status.E_MEMORY:
+        cls = ClusterMemoryError
+    elif int(status) == Status.E_INTERNAL and (meta or {}).get("command_buffer") is True:
+        cls = ClusterCommandBufferError
     return cls(status, message, peer=peer, meta=meta)
 
 

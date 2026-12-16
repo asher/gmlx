@@ -80,20 +80,30 @@ def is_memory_error(e: BaseException) -> bool:
         any(m in str(e) for m in _MEM_MARKS) or _peer_out_of_memory(e))
 
 
+def _peer_command_buffer(e: BaseException) -> bool:
+    """A command buffer failed on a split model's follower, not for
+    memory."""
+    from gmlx.cluster.errors import ClusterCommandBufferError
+
+    return isinstance(e, ClusterCommandBufferError)
+
+
 def is_gpu_fault(e: BaseException) -> bool:
-    """A command buffer failed for a reason other than memory."""
+    """A command buffer failed for a reason other than memory, here or on
+    a split model's follower."""
     return (isinstance(e, RuntimeError)
             and not is_memory_error(e)
-            and any(m in str(e) for m in _GPU_MARKS))
+            and (any(m in str(e) for m in _GPU_MARKS) or _peer_command_buffer(e)))
 
 
 def is_command_buffer_failure(e: BaseException) -> bool:
     """A command buffer failed, for memory or any other reason. Its
     outputs are not valid, and the wait that reports it can come a step
-    after the failed work. A follower out of memory counts: the layers
-    before its own ran, so the tick's caches are spoiled."""
+    after the failed work. A follower's counts: the layers before its own
+    ran, so the tick's caches are spoiled."""
     return isinstance(e, RuntimeError) and (
-        any(m in str(e) for m in _GPU_MARKS) or _peer_out_of_memory(e))
+        any(m in str(e) for m in _GPU_MARKS) or _peer_out_of_memory(e)
+        or _peer_command_buffer(e))
 
 
 def is_allocator_refusal(e: BaseException) -> bool:
