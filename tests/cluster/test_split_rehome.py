@@ -4,6 +4,7 @@ test clock and no request in flight. CPU only: the GGUFs are minted for
 the test."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 import os
@@ -250,6 +251,47 @@ def test_a_whole_load_short_at_its_gate_splits_again_and_waits_longer(macs, gate
     assert again.gone.wait(60)
     assert split_entry(m.alpha, m.path).split is None
     assert m.alpha.pool._rehome_misses == {}
+
+
+@pytest.mark.parametrize("when", ["at the question", "after the question"])
+def test_a_rehome_drops_no_table_another_model_holds(make_node, gguf, monkeypatch, gate,
+                                                     when):
+    """A model of alpha's holds a lookup table in memory whose room the
+    whole model would need under the byte budget. Held at the question,
+    the split stays; held from after the question, the whole load splits
+    again over beta's segment. The table is never asked to drop."""
+    from gmlx.stream import table_hold as th
+    from test_residency import GB
+    from test_residency_segment import _held_table
+
+    monkeypatch.setattr(th, "_WAIT_S", 2.0)
+    m = _macs(make_node, gguf, monkeypatch, budget_gb=1.6, footprints={gguf[0]: 1.0})
+    tables = contextlib.ExitStack()
+    try:
+        entry, seg = _split(m)
+        m.short["now"] = False
+
+        def hold():
+            tables.enter_context(_held_table(int(0.8 * GB)))
+
+        if when == "at the question":
+            hold()
+        else:
+            _before_the_whole_load(m, hold)
+        m.clock[0] += IDLE
+        got = m.alpha.pool.rehome_idle()
+        assert not any(h.asked for h in th._HOLDERS.values())
+        if when == "at the question":
+            assert got == [] and split_entry(m.alpha, m.path) is entry
+        else:
+            assert got == [m.path]
+            (again,) = _chat(m.alpha, m.path)
+            assert again is not entry and again.split is not None
+            assert segments(m.beta) == [seg]
+    finally:
+        tables.close()
+        m.alpha.close()
+        m.beta.close()
 
 
 def test_a_kept_model_stays_kept_through_its_rehome(macs, gate):

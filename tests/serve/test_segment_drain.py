@@ -336,6 +336,74 @@ def test_a_load_the_measure_defers_waits_for_its_drain_and_holds_the_room(
     pool.release(box["out"])
 
 
+@pytest.mark.parametrize("busy", [True, False])
+def test_a_load_short_of_the_measured_room_takes_an_idle_segment_before_a_busy_one(
+        monkeypatch, busy):
+    """The measured room is 3 GB short, after the budget passed. An idle
+    segment other Macs placed here covers it: it is torn down at once and
+    the load lands, while a busy one used less recently keeps serving.
+    With only the idle one the load takes it too, rather than defer on
+    every retry while the peer keeps its split linked."""
+    from gmlx.serve import capacity
+
+    _, pool, _ = make_pool(64, {"/new.gguf": 8})
+    pool.drain_wait_s = 10
+    used = _busy(pool, "/busy.gguf", 4) if busy else None
+    idle = _segment(pool, "/idle.gguf", 4)
+
+    def gate(nbytes, model_id, **kw):
+        if not idle.gone.is_set():
+            capacity._defer(f"{model_id} does not fit the measured room",
+                            short=3 * GB)
+    monkeypatch.setattr(capacity, "preload_gate", gate)
+    entry = pool.acquire("/new.gguf", None, "auto")
+    assert idle.gone.is_set() and not pool.entry_resident(idle)
+    assert resident(pool) == {"/new.gguf"} | ({"/busy.gguf"} if busy else set())
+    assert pool._drain_held == 0
+    pool.release(entry)
+    if used is not None:
+        seg, live = used
+        assert not seg.draining and not seg.gone.is_set()
+        _op(seg, Op.CACHE_FREE, [live])
+
+
+def test_two_requests_for_one_cold_model_hold_its_room_once():
+    """Two requests for one unloaded model drain the same busy segment and
+    both wait for it. A peer's LOAD and snapshot read the room the drains
+    hold: it counts the model once, and not at all once its build counts
+    it. One load serves both."""
+    _, pool, _ = make_pool(10, {"/new.gguf": 6})
+    pool.drain_wait_s = WAIT_S
+    seg, live = _busy(pool, "/s.gguf", 6)
+    seen: list = []
+    built: list = []
+    both = threading.Event()
+    guard = threading.Lock()
+
+    def seam(name):
+        if name == "draining":
+            with guard:
+                seen.append(pool._drain_held)
+                if len(seen) == 2:
+                    both.set()
+        elif name == "roomed":
+            built.append(pool._drain_held)
+    pool._seam = seam
+    t1, b1 = _in_thread(lambda: pool.acquire("/new.gguf", None, "auto"))
+    t2, b2 = _in_thread(lambda: pool.acquire("/new.gguf", None, "auto"))
+    assert both.wait(WAIT_S), (b1, b2)
+    assert seen == [6 * GB, 6 * GB] and seg.draining
+    _op(seg, Op.CACHE_FREE, [live])
+    for t in (t1, t2):
+        t.join(WAIT_S)
+        assert not t.is_alive()
+    assert "out" in b1 and "out" in b2, (b1.get("error"), b2.get("error"))
+    assert b1["out"] is b2["out"] and built == [0]
+    assert resident(pool) == {"/new.gguf"} and pool._drain_held == 0
+    pool.release(b1["out"])
+    pool.release(b2["out"])
+
+
 @pytest.mark.parametrize("step", ["experts", "tables"])
 @pytest.mark.parametrize("case", ["drained", "past the deadline", "no cluster"])
 def test_a_mode_check_short_by_busy_segments_drains_them_and_keeps_all_in_memory(
@@ -414,7 +482,9 @@ def test_every_teardown_of_a_draining_segment_wakes_the_waiters(path):
     link's UNLOAD, or a load's eviction, as well as its last live cache."""
     _, pool, _ = make_pool(10, {"/new.gguf": 8})
     seg = _segment(pool, "/s.gguf", 4)
-    pool.mark_draining(seg)
+    with pool._lock:
+        # Idle and draining: its own teardown waits behind a build.
+        seg.draining = True
     seen = pool._releases
     if path == "unload":
         assert pool.unload_segment(seg)

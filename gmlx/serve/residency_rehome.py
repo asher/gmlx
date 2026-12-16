@@ -175,11 +175,15 @@ class _Rehome:
         file_bytes, whole = self._price(path, r.model_kind, r.build_spec, r.env)
         if self._wont_fit(path, file_bytes, r.env, r.build_spec) is not None:
             return False
+        from gmlx.stream.table_hold import reclaimable_bytes
+
+        # Its load drops no table another model holds in memory.
+        tables = reclaimable_bytes()
         with self._lock:
             if self._entries.get(entry.cache_key) is not entry:
                 return False
             mine = self._entry_bytes(entry)
-            if self._over_capacity(whole, self._resident_bytes() - mine,
+            if self._over_capacity(whole, self._resident_bytes() - mine + tables,
                                    len(self._entries) - 1):
                 return False
         keep = self._keep_check(path, r.env, r.build_spec, freeing=mine, ask=True)
