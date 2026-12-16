@@ -1881,8 +1881,9 @@ cluster, for a worker kind and for a segment).
   defers, a dense model short only of the room free now among them, as
   it does without a cluster. The acquire then makes the split with no
   lock held (`Splits.make`) and builds again. When the gate of a split
-  made for the memory free now still defers its share, under `auto`,
-  the build raises `SplitDeferred`: the acquire unloads the hops with no
+  made for the memory free now, or of a MoE's split made over the
+  working budget (`Prepared.streams_alone`), still defers its share,
+  under `auto`, the build raises `SplitDeferred`: the acquire unloads the hops with no
   lock held (`Prepared.fall_back`) and the model loads as it does
   without a cluster, its experts streamed. A follower's LOAD may queue
   behind that Mac's own build lock, so no Mac waits on a peer while it

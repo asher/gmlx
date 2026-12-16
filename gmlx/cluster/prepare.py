@@ -184,6 +184,10 @@ class Prepared:
     # made because its resident set is short of the memory free now, else
     # None. Such a split whose gate defers loads as without a cluster.
     room_now: int | None = None
+    # Whether the split was made for a MoE over this Mac's working budget,
+    # which streams its experts without a cluster: such a split whose gate
+    # defers loads that way too.
+    streams_alone: bool = False
 
     @property
     def ready(self) -> bool:

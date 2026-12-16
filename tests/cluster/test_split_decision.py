@@ -759,6 +759,46 @@ def test_a_split_whose_share_the_gate_still_defers_streams_as_without_a_cluster(
     assert "model load deferred" not in [r.getMessage()[:19] for r in caplog.records]
 
 
+@pytest.mark.parametrize("moe", [True, False])
+def test_a_moe_over_the_budget_whose_share_the_gate_defers_streams_as_without_a_cluster(
+        macs, short, monkeypatch, caplog, moe):
+    """A MoE split made because its resident set exceeds the working
+    budget, whose own gate defers this Mac's share, unloads its hops and
+    loads with its experts streamed, as with no Mac paired. A dense model
+    so split defers, as a load over the budget never streams."""
+    from gmlx.stream import table_stream
+
+    m = macs
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(capacity, "streamed_expert_bytes", lambda path: GB if moe else 0)
+    monkeypatch.setattr(m.alpha.pool, "_keep_check", lambda *a, **k: (NO_ROOM, 0, 0))
+    streams: list = []
+    monkeypatch.setattr(table_stream, "stream_experts_for_memory",
+                        lambda path, why=None: why and streams.append((path, why)))
+
+    def gate(weight_bytes, model_id, **kw):
+        prep = building_split.get()
+        own = not threading.current_thread().name.startswith("gmlx-segment-load")
+        if own and prep is not None and prep.ready:
+            e = capacity.LoadDeferred("model load deferred: resident models are "
+                                      "pinned or busy. Retry when a slot frees")
+            e.short_bytes = 3e9
+            raise e
+
+    monkeypatch.setattr(capacity, "preload_gate", gate)
+    if not moe:
+        with pytest.raises(capacity.LoadDeferred):
+            m.alpha.acquire(m.path, Spec(cluster=PINNED))
+        assert streams == []
+        return
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    assert entry.split is None and m.alpha.loads[-1].split is None
+    assert streams == [(m.path, NO_ROOM.reason)] and segments(m.beta) == []
+    line = next(r.getMessage() for r in caplog.records
+                if r.getMessage().startswith("cluster: tiny.gguf is not split: "))
+    assert line.endswith("; it loads as it does without a cluster")
+
+
 @pytest.mark.parametrize("stat", [{"offer_bytes": "64GB"}, {"offer_bytes": None, "ram": "x"},
                                   {"offer_bytes": 10**400}])
 def test_a_peer_whose_stat_cannot_be_priced_is_left_out_and_its_link_closed(
