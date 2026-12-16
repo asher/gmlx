@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -140,6 +141,8 @@ def test_a_split_gguf_sends_every_shard(pushing):
     (["tiny\n.gguf"], "'tiny\\\\n.gguf' is not a file name; a push names a file, with no "
                       "folder"),
     (["tiny.bin"], "tiny.bin is not a GGUF; a push sends .gguf files only"),
+    ([".gguf"], "'.gguf' is a hidden name; a push sends a GGUF whose name starts with a "
+                "letter or digit"),
     (["out.gguf"], "out.gguf resolves outside the push folder"),
     (["big-00002-of-00002.gguf", "big-00001-of-00002.gguf"],
      "the files named (big-00002-of-00002.gguf, big-00001-of-00002.gguf) are not one "
@@ -150,7 +153,8 @@ def test_a_split_gguf_sends_every_shard(pushing):
     (["big-00002-of-00002.GGUF"],
      "the files named (big-00002-of-00002.GGUF) are not one GGUF's: its one file, or every "
      "shard of a split one in order"),
-], ids=["parent", "folder", "dot-dot", "newline", "not-gguf", "link-outside", "out-of-order",
+], ids=["parent", "folder", "dot-dot", "newline", "not-gguf", "bare-suffix", "link-outside",
+        "out-of-order",
         "one-shard", "shard-in-another-case"])
 def test_a_name_that_is_not_one_ggufs_file_in_the_folder_is_refused(pushing, tmp_path,
                                                                      names, said):
@@ -244,8 +248,7 @@ def test_a_push_never_overwrites_a_file(pushing, there):
     mtime = dest.stat().st_mtime_ns if dest.exists() else None
     if there == "same-gguf":
         got = _send(p, src)
-        assert got == {"have": True, "sent": 0, "resumed": 0,
-                       "path": os.path.join(tilde(str(p.folder)), "tiny.gguf")}
+        assert got == {"have": True, "sent": 0, "resumed": 0, "path": "tiny.gguf"}
         assert dest.stat().st_mtime_ns == mtime
         return
     with pytest.raises(ClusterRemoteError) as e:
@@ -653,7 +656,7 @@ def test_the_push_command_sends_says_where_and_verifies(pushing, monkeypatch, tm
     assert cli.cmd_cluster([*args, "--to", "beta", "--verify-only"]) == 0
     p.b.settle()
     assert capsys.readouterr().out == (
-        f"beta holds tiny.gguf already, at {where}; nothing was sent\n")
+        "beta holds tiny.gguf already, at tiny.gguf; nothing was sent\n")
 
 
 # What a push may not change, and what it keeps through a failure.
@@ -682,8 +685,9 @@ def test_a_pushed_name_never_changes_what_a_configured_name_loads(pushing, tmp_p
     else:
         _gguf(held, 1 if there == "same-gguf" else 2)
     if there == "same-gguf":
+        # The name alone: a FILE_STAT names no folder of the receiver.
         assert _send(p, src) == {"have": True, "sent": 0, "resumed": 0,
-                                 "path": tilde(str(held))}
+                                 "path": "big.gguf"}
         assert not p.folder.exists()
     else:
         with pytest.raises(ClusterRemoteError) as e:
@@ -1958,3 +1962,42 @@ def test_two_copies_whose_metadata_differ_are_two_files(tmp_path, key, one, othe
     assert os.path.getsize(a) == os.path.getsize(b)
     assert gguf_identity(a) != gguf_identity(b)
     assert gguf_identity(a) == gguf_identity(mint("c.gguf", one))
+
+
+def test_a_file_stat_names_no_folder_of_the_receiver(pushing):
+    """A check and a push's start answer offsets and room, never the push
+    folder's path; the sender says "its push folder"."""
+    p = pushing
+    src = _gguf(p.src / "tiny.gguf", 1)
+    meta = {"identity": gguf_identity(src),
+            "files": [{"name": "tiny.gguf", "size": os.path.getsize(src)}]}
+    link = p.a.link_to(p.b)
+    try:
+        for check in (True, False):
+            got = link.request(P.Op.FILE_STAT, meta={**meta, "check": check}).meta
+            assert got["have"] is False and "folder" not in got
+            assert str(p.folder) not in json.dumps(got)
+    finally:
+        link.bye()
+        p.b.settle()
+    assert _send(p, src, check=True)["folder"] == "its push folder"
+
+
+def test_a_push_removes_parts_left_too_long_and_keeps_its_own_and_young_ones(pushing):
+    p = pushing
+    p.folder.mkdir()
+    old = time.time() - push.PART_MAX_AGE_S - 60
+    young = time.time() - push.PART_MAX_AGE_S + 3600
+    files = {"gone.gguf.push.part": old, "gone.gguf.push.json": old,
+             "young.gguf.push.part": young, "tiny.gguf.push.part": old,
+             "._gone.gguf.push.part": old, "other.gguf": old}
+    for n, t in files.items():
+        (p.folder / n).write_bytes(b"x")
+        os.utime(p.folder / n, (t, t))
+    src = _gguf(p.src / "tiny.gguf", 1)
+    _send(p, src, check=True)
+    assert sorted(os.listdir(p.folder)) == sorted(files)     # a check removes nothing
+    got = _send(p, src)
+    assert got["sent"] == os.path.getsize(src)
+    assert sorted(os.listdir(p.folder)) == sorted(
+        ["young.gguf.push.part", "._gone.gguf.push.part", "other.gguf", "tiny.gguf"])

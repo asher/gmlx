@@ -13,9 +13,11 @@ The receiver (:class:`Receiver`, on the listener of a serving process)
 writes in its push folder only (:func:`push_folder`), and under these
 rules:
 
-- A file keeps the sender's base name, which must end in ``.gguf``. A
-  name with a folder in it, or one that resolves outside the push
-  folder, is refused, and so is a list of names that is not one GGUF's.
+- A file keeps the sender's base name, which must end in ``.gguf`` and
+  must not start with a dot. A name with a folder in it, or one that
+  resolves outside the push folder, is refused, and so is a list of
+  names that is not one GGUF's. A FILE_STAT names no folder of this Mac:
+  a file held already is named by its name alone.
 - A model folder of this Mac (``model_dirs``) that holds the same GGUF
   under the names sent makes the push a no-op. A push that would change
   what a bare path loads, as ``gmlx.config.resolve_path`` finds it over
@@ -33,7 +35,9 @@ rules:
   bytes still to come to the next push to its disk, and is hung up: its
   sender lost power or its link died half open. A ``--verify-only``
   check ends no link; it only leaves such a link's bytes out of its count.
-  Its part and record stay, so a rerun resumes.
+  Its part and record stay, so a rerun resumes. A part or record no
+  push has written for ``PART_MAX_AGE_S`` is removed when a push starts
+  in that folder, unless a push holds its name; nothing runs on a timer.
 - Before the first byte, the disk must hold the bytes still to come, the
   bytes the other pushes to that disk have still to come, and
   ``cluster.push_reserve_gb`` more; else the push is refused with the
@@ -84,6 +88,9 @@ RECORD = ".push.json"
 SUFFIX = ".gguf"
 GB = 1 << 30
 MAX_FILES = 1024
+# A part file or record that no push has written for this long is removed
+# by the next push to the folder, unless a push holds its name.
+PART_MAX_AGE_S = 7 * 86400
 # The longest file name macOS takes, in bytes; a record's temporary name
 # must fit too.
 NAME_MAX = 255
@@ -168,6 +175,10 @@ def check_names(names: list[str], folder: str) -> None:
                 or not name.isprintable()):
             raise PushError(Status.E_REFUSED, f"{shown(name)!r} is not a file name; a push "
                                               "names a file, with no folder")
+        if name.startswith("."):
+            raise PushError(Status.E_REFUSED, f"{shown(name)!r} is a hidden name; a push "
+                                              "sends a GGUF whose name starts with a "
+                                              "letter or digit")
         if not name.lower().endswith(SUFFIX):
             raise PushError(Status.E_REFUSED,
                             f"{shown(name)} is not a GGUF; a push sends .gguf files only")
@@ -663,7 +674,7 @@ class Receiver:
     # FILE_STAT.
 
     def _stat(self, s, req: Frame) -> Frame:
-        from gmlx.safe_path import folded, tilde
+        from gmlx.safe_path import folded
 
         meta = req.meta or {}
         identity, files = files_meta(meta)
@@ -674,13 +685,13 @@ class Receiver:
             raise PushError(Status.E_REFUSED, "this Mac has no folder for pushed files: set "
                                               "cluster.push_dir or server.model_dirs there")
         check_names([f.name for f in files], folder)
-        shown_folder = tilde(folder)
         # A push holds the name of each of its files from before it looks
         # at the folder until its link's push ends, so no two links write
         # one name, in any case.
         keys = tuple((folder, folded(f.name)) for f in files)
         if not check:
             self._claim(s, keys, files)
+            self._sweep(folder)
         out = None
         read = _Count()
         try:
@@ -688,15 +699,41 @@ class Receiver:
             # the bytes read back so far keep the sender's request alive.
             out = self._while_writing(
                 s, req, lambda: read.n,
-                lambda: self._stat_in(s, req, keys, folder, shown_folder, identity, files,
+                lambda: self._stat_in(s, req, keys, folder, identity, files,
                                       check, read))
         finally:
             if not check and not isinstance(out, _Push):
                 self._release(s, keys)
         if isinstance(out, _Push):
-            return req.reply(meta={"have": False, "offsets": list(out.written),
-                                   "folder": shown_folder})
+            return req.reply(meta={"have": False, "offsets": list(out.written)})
         return out
+
+    def _sweep(self, folder: str) -> None:
+        """Remove the part files and records in ``folder`` that no push
+        has written for PART_MAX_AGE_S and whose names no push holds."""
+        from gmlx.safe_path import folded
+
+        with self._lock:
+            held = {name for (where, name) in self._busy if where == folder}
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return
+        too_old = time.time() - PART_MAX_AGE_S
+        for n in names:
+            base = n[:-len(PART)] if n.endswith(PART) else \
+                n[:-len(RECORD)] if n.endswith(RECORD) else None
+            if base is None or n.startswith(".") or folded(base) in held:
+                continue
+            path = os.path.join(folder, n)
+            try:
+                st = os.stat(path, follow_symlinks=False)
+                if stat.S_ISREG(st.st_mode) and st.st_mtime < too_old:
+                    os.unlink(path)
+                    _log.info("cluster: removed %s, left by a push that has not resumed "
+                              "in %d days", n, PART_MAX_AGE_S // 86400)
+            except OSError:
+                continue
 
     def _claim(self, s, keys: tuple, files: list) -> None:
         """Claim the name of each file for ``s``'s link, all or none. A
@@ -736,19 +773,16 @@ class Receiver:
                 if self._busy.get(key) is s:
                     del self._busy[key]
 
-    def _stat_in(self, s, req, keys, folder, shown_folder, identity, files, check, read):
+    def _stat_in(self, s, req, keys, folder, identity, files, check, read):
         """The push :meth:`_stat` starts, or its reply when it starts none."""
-        from gmlx.safe_path import tilde
-
         there = self._held(folder, identity, files)
         if there is not None:
-            return req.reply(meta={"have": True, "path": tilde(there)})
+            return req.reply(meta={"have": True, "path": os.path.basename(there)})
         self._refuse_shadow(folder, files, during=False)
         if check and not os.path.isdir(folder):
             return req.reply(meta={"have": False, "offsets": [0] * len(files),
                                    "need": sum(f.size for f in files), "free": None,
-                                   "others": 0, "reserve": self.reserve,
-                                   "folder": shown_folder})
+                                   "others": 0, "reserve": self.reserve})
         os.makedirs(folder, exist_ok=True)
         dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         push = None
@@ -756,8 +790,7 @@ class Receiver:
             final, offsets, block, sums = self._where(dir_fd, folder, identity, files, check,
                                                       read)
             if all(final):
-                return req.reply(meta={"have": True,
-                                       "path": os.path.join(shown_folder, files[0].name)})
+                return req.reply(meta={"have": True, "path": files[0].name})
             need = sum(f.size - off for f, off in zip(files, offsets))
             # The bytes of parts past where this push resumes them: the
             # push cuts them, so they count as free.
@@ -767,7 +800,7 @@ class Receiver:
                     "have": False, "offsets": offsets, "need": need,
                     "free": self._free(folder) + cut,
                     "others": self._in_flight(s, os.fstat(dir_fd).st_dev, True),
-                    "reserve": self.reserve, "folder": shown_folder})
+                    "reserve": self.reserve})
             with self._room:
                 free = self._free(folder) + cut
                 others = self._in_flight(s, os.fstat(dir_fd).st_dev, False)
@@ -1405,7 +1438,8 @@ def send(link, path: str, *, check: bool = False,
     """Push the GGUF at ``path``, every shard of a split one, over
     ``link``. Returns ``have`` (the peer held it already, so nothing was
     sent), ``sent`` (the bytes sent), ``resumed`` (the bytes the peer had
-    kept from an earlier push) and ``path`` (where it is on the peer).
+    kept from an earlier push) and ``path`` (where it is on the peer; its
+    name alone when the peer held it already).
     With ``check`` nothing is written: ``have``, and else ``need``,
     ``others``, ``free`` and ``reserve``: the bytes this push needs, the
     bytes the other pushes to that disk have still to come, and the
@@ -1435,7 +1469,7 @@ def send(link, path: str, *, check: bool = False,
     if check:
         return {"have": False, "resumed": resumed, "need": got.get("need"),
                 "others": got.get("others"), "free": got.get("free"),
-                "reserve": got.get("reserve"), "folder": got.get("folder")}
+                "reserve": got.get("reserve"), "folder": "its push folder"}
     total = sum(f.size for f in files) - resumed
     buf = memoryview(bytearray(max(1, min(CHUNK, total))))
     sent = 0
