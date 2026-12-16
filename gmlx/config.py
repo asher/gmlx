@@ -676,6 +676,9 @@ class ModelCfg:
     # The folder scan or a catalog pull paired the mmproj, not the user.
     # Written with it to the config as `mmproj_paired: true`.
     mmproj_paired: bool = False
+    # The config file set the mark (vs the scan setting it in memory), so
+    # --print-config prints it on a Mac with no peer paired too.
+    mmproj_paired_written: bool = field(default=False, compare=False, repr=False)
     # Speech companion GGUF for a model that reads audio through one; False
     # turns off the one discovery would pair.
     asr: str | bool | None = None
@@ -3391,6 +3394,7 @@ def _parse_model(model_id: str, raw: dict) -> ModelCfg:
         profiles=norm_tweaks,
         mmproj=raw.get("mmproj"),
         mmproj_paired=bool(raw.get("mmproj_paired", False)),
+        mmproj_paired_written=bool(raw.get("mmproj_paired", False)),
         asr=_normalize_asr(raw.get("asr"), f"model {model_id!r}"),
         draft_gguf=raw.get("draft_gguf"),
         native_mtp=bool(raw.get("native_mtp", False)),

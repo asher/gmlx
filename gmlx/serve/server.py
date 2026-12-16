@@ -2981,8 +2981,9 @@ def _dump_cfg_yaml(cfg: ServerCfg) -> str:
     for mid, m in d.pop("models").items():
         m.pop("id")
         # The folder scan's mark on an mmproj it paired prints with it, as
-        # a write of the entry keeps it.
-        if not (m.get("mmproj_paired") and m.get("mmproj") and mark):
+        # a write of the entry keeps it; a mark the file set always prints.
+        written = m.pop("mmproj_paired_written")
+        if not (m.get("mmproj_paired") and m.get("mmproj") and (mark or written)):
             m.pop("mmproj_paired", None)
         if m.pop("speculative_auto") and m.get("speculative"):
             m["speculative"] = "auto"
