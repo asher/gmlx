@@ -930,7 +930,11 @@ class DS4BatchPoolingCache(_BaseCache):
                 return mx.zeros((B, 0, D), dtype=px.dtype)
             return self.pooled
 
-        max_pool = max(self._pool_lengths) + max_new
+        # The widest row after this update, not the widest row before it
+        # plus the most any row added: a shorter row completing a window
+        # must not open an empty column past every row's pools.
+        max_pool = max(pl + max(nc, 0)
+                       for pl, nc in zip(self._pool_lengths, new_counts))
         step = max(1, int(self.grow_step))
         cap = -(-max_pool // step) * step
 

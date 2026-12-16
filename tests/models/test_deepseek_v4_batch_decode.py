@@ -103,6 +103,55 @@ def test_rows_of_different_pooled_lengths_decode_in_a_batch_as_alone(lengths):
                                    atol=2e-2, rtol=0)
 
 
+def test_every_row_of_a_ragged_batch_decodes_as_alone_on_the_dense_fallback():
+    # Rows whose ratio-4 pools complete windows on different steps, all at
+    # or under index_topk so the sparse layer attends every pooled entry.
+    # A shorter row completing a window once widened the pool past every
+    # row's pools, so even the widest row read an empty column and rows of
+    # equal pools were masked.
+    from functools import reduce
+    import importlib
+
+    from gmlx.models.deepseek_v4.cache import DS4BatchPoolingCache
+
+    cfg = _tiny_config()
+    cfg["index_topk"] = 32
+    mx.random.seed(0)
+    model = v4m.Model(v4m.ModelArgs.from_dict(cfg))
+    mx.eval(model.parameters())
+    _randomize_zero_params(model)
+    model.eval()
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    rng = np.random.default_rng(3)
+    lengths, steps = (43, 99, 100), 6
+    prompts = [rng.integers(1, cfg["vocab_size"], n).tolist() for n in lengths]
+    forced = rng.integers(1, cfg["vocab_size"], (steps, len(lengths))).tolist()
+    alone = []
+    for i, p in enumerate(prompts):
+        c = model.make_cache()
+        model(mx.array([p]), cache=c)
+        alone.append([_logits(model(mx.array([[forced[s][i]]]), cache=c))[0, -1]
+                      for s in range(steps)])
+    caches = []
+    for p in prompts:
+        c = model.make_cache()
+        model(mx.array([p]), cache=c)
+        caches.append(c)
+    batch = reduce(ar._extend_cache, caches)
+    pools = [c[1] for c in batch
+             if isinstance(getattr(c, "caches", None), (list, tuple))
+             and isinstance(c[1], DS4BatchPoolingCache) and c[1].ratio == 4]
+    assert pools
+    for s in range(steps):
+        got = _logits(model(mx.array([[t] for t in forced[s]]), cache=batch))
+        for pc in pools:
+            assert pc.pooled.shape[1] == max(pc._pool_lengths)
+        for i in range(len(lengths)):
+            np.testing.assert_allclose(
+                np.array(got[i, -1].astype(mx.float32)),
+                np.array(alone[i][s].astype(mx.float32)), atol=2e-2, rtol=0)
+
+
 @pytest.mark.parametrize("shape, skinny", [
     ((1, 1, 64), 0), ((1, 64), 0), ((2, 1, 64), 1), ((1, 4, 64), 1),
     ((20, 1, 64), 1)])
