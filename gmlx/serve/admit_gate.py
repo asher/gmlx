@@ -46,7 +46,7 @@ and a join the tightest follower has no room for defers before the
 governor is asked: nothing evicted on this Mac gives a follower room.
 The deferral line names that follower and its price, and past the
 ceiling the handoff sheds here only when this Mac's own projection is
-short too.
+short too, over its working set or its governed budget.
 
 The projection is conservative in one direction by design: a finished
 batch that has not yet released its footprint makes measured headroom
@@ -200,6 +200,7 @@ def _should_decline(gen) -> bool:
         # the join: nothing evicted here gives it room.
         peer = _short_peer(verdict)
         if peer is not None:
+            here = projected
             here_fits = projected <= headroom
             projected, headroom, parts = peer
         # A join over the governed budget takes its shortfall from the
@@ -218,11 +219,13 @@ def _should_decline(gen) -> bool:
         # row, not a full prompt batch: flag the tick so the wrapper
         # trims pending to the head row, and the rest re-project next
         # tick (admitting one by one only while the projection fails).
-        from .governor import make_room_for_admission
+        from .governor import admission_over_budget, make_room_for_admission
 
-        # Only for this Mac's own shortfall: a short follower's is not
-        # this Mac's to shed for.
-        if hold or peer is None or not here_fits:
+        # Only for this Mac's own shortfall, over the working set or the
+        # governed budget: a short follower's is not this Mac's to shed
+        # for.
+        if (hold or peer is None or not here_fits
+                or admission_over_budget(gen, here)):
             try:
                 make_room_for_admission(gen)
             except Exception:

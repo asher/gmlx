@@ -931,7 +931,8 @@ number without a split:
   hold, before the governor is asked, and the deferral line names that
   follower with its share and transient. Otherwise the governor's cover,
   the held tables' fit and the defer ceiling's handoff judge this Mac's
-  projection against this Mac's headroom, as without a split.
+  projection against this Mac's headroom and governed budget, as without
+  a split.
 
 `Split.remote_bytes()`, the followers' cache bytes, is a resident
 model's `remote_bytes` in `/v1/metrics`, never in this Mac's bytes.
@@ -1384,12 +1385,12 @@ rows skips the back-off or lands, such as the rest of the join after the
 defer ceiling admitted its head. Another join can reach the head of the
 queue first, as a row the tick guard requeues there does. Once peer
 bytes landed while a join waits, the first pass of any join clears the
-MLX cache before it measures, with no back-off, and admits that join when it fits, unless
-a table held in memory counts as room: then the pass goes on as a normal
-one and the gate asks for the table's drop first. A waiting pass whose
-own bytes coming back cover the shortfall defers without reading the
-prompt cache pool or the peer bytes left. The wait
-stays the waiting join's, whose own pass then lands, and evicts for
+MLX cache before it measures, with no back-off, and admits that join
+when it fits, unless a table held in memory counts as room: then the
+pass goes on as a normal one and the gate asks for the table's drop
+first. A waiting pass whose own bytes coming back cover the shortfall
+defers without reading the prompt cache pool or the peer bytes left. The
+wait stays the waiting join's, whose own pass then lands, and evicts for
 itself if the row took the room. Each pass books the bytes it leaves
 coming back to its join, and counts the bytes coming back as freed but
 those booked to other joins, so a row requeued ahead of the waiting join
@@ -1405,13 +1406,13 @@ Sheds. Every shed of the registered caches (`_evict_registered`) takes
 peer bytes first, up to its need. A first dip under the kernel floor
 needs its deficit in bytes; at MLX's wired limit 0, where peer bytes
 read as unwired already, it takes its deficit from the registered caches
-alone. The other sheds need their fraction of the
-registered bytes and the peer reclaimable bytes together, so a Mac with
-no caches of its own still frees peer bytes. The registered caches then
-shed only the remainder, as a share of their own bytes. A segment in
-teardown counts as freed, and the tick does not wait for it. A full
-fraction takes all of both. With no peer bytes, each shed frees what it
-frees with no cluster.
+alone. The other sheds need their fraction of the registered bytes and
+the peer reclaimable bytes together, so a Mac with no caches of its own
+still frees peer bytes. The registered caches then shed only the
+remainder, as a share of their own bytes. A segment in teardown counts
+as freed, and the tick does not wait for it. A full fraction takes all
+of both. With no peer bytes, each shed frees what it frees with no
+cluster.
 
 Each shed books its peer bytes to a consumer of its own
 (`cluster_memory.Shed`), so they count for no join, load, LoRA turn or
@@ -1419,9 +1420,9 @@ upload. Every read of the memory after a shed counts the bytes of every
 shed still coming back as freed: the tick's headroom, the headroom a red
 reclaim reads again, and the kernel floor's memory not wired, on its
 reclaim and on each later sample, there only while MLX's wired limit is
-raised. A shed's measured recovery adds its
-own takes still coming back and the zero-copy weights of its own
-segments that landed, which MLX's active bytes never held.
+raised. A shed's measured recovery adds its own takes still coming back
+and the zero-copy weights of its own segments that landed, which MLX's
+active bytes never held.
 `peer_shed_figures()` reads both for each shed under the pool's lock,
 and each read of memory takes them first: a byte that leaves memory
 between the two reads counts as freed twice, never not at all, and a

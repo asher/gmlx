@@ -507,6 +507,17 @@ def _admission_shortfall(gen, st: "_GovState", projected: float):
     return st.pending_shed_bytes + projected + ky * rate - head
 
 
+def admission_over_budget(gen, projected: float) -> bool:
+    """Whether a join of ``projected`` is over the governed budget by
+    yellow's test (``_admission_shortfall``). False when the governor is
+    off, has not run on ``gen`` or has no reading."""
+    st = getattr(gen, "_kq_governor", None)
+    if st is None or not governor_enabled():
+        return False
+    short = _admission_shortfall(gen, st, projected)
+    return short is not None and short >= 0
+
+
 def _shortfall_pool(gen):
     """The prompt cache pool a join's shortfall can take from, or None."""
     mgr = getattr(gen, "apc_manager", None)
@@ -639,8 +650,8 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
     the waiting join's, whose own pass lands. A held table counted as
     room keeps those passes from admitting: the gate asks for its drop
     first, as for a join with no peer bytes. A waiting join whose bytes
-    coming back cover it defers without reading the caches. Every measure under the
-    wired cap clears MLX's cache first once a take landed
+    coming back cover it defers without reading the caches. Every measure
+    under the wired cap clears MLX's cache first once a take landed
     (``_clear_landed``)."""
     if not shortfall_eviction_due(gen, uids):
         return False

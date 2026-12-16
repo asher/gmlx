@@ -1075,10 +1075,12 @@ def test_a_join_still_held_in_yellow_keeps_its_projection_stamp(
     assert g._kq_admit_last_projection[1] == 7 * block
 
 
-def _split_join(monkeypatch, g, block, here_blocks, peer_blocks, peer_room):
+def _split_join(monkeypatch, g, block, here_blocks, peer_blocks, peer_room,
+                fits_ws=False):
     """Have the projection price the join as a split model's: this Mac's
-    pair against the pool's governed room, as in ``_pooled_gen``, and the
-    tightest follower, beta, at ``peer_blocks`` against ``peer_room``."""
+    pair against the pool's governed room, as in ``_pooled_gen`` (with
+    ``fits_ws`` a working set 1 GB past it), and the tightest follower,
+    beta, at ``peer_blocks`` against ``peer_room``."""
     import time
 
     import gmlx.serve.governor as gov
@@ -1087,7 +1089,8 @@ def _split_join(monkeypatch, g, block, here_blocks, peer_blocks, peer_room):
         gen._kq_admit_last_projection = (time.perf_counter(),
                                          here_blocks * block)
         head, _ = gov._headroom_and_ws(0.05)
-        out = sm.Projection((here_blocks * block, head, "kv"))
+        out = sm.Projection((here_blocks * block,
+                             head + (1e9 if fits_ws else 0), "kv"))
         out.peer = (peer_blocks * block, peer_room * block,
                     "kv 0.0 + transient 0.0 on beta")
         return out
@@ -1132,19 +1135,22 @@ def test_a_follower_with_room_leaves_the_governor_this_macs_join(
     assert full - m.resident_bytes() == 6 * block
 
 
-@pytest.mark.parametrize("here_blocks, sheds", [(1, False), (7, True)],
-                         ids=["fits-here", "short-here"])
+@pytest.mark.parametrize(
+    "here_blocks, fits_ws, sheds",
+    [(1, False, False), (7, False, True), (7, True, True)],
+    ids=["fits-here", "short-here", "governed-short-here"])
 def test_past_the_ceiling_a_short_follower_sheds_nothing_here(
-        gated, monkeypatch, here_blocks, sheds):
+        gated, monkeypatch, here_blocks, fits_ws, sheds):
     """Past the defer ceiling a join a short follower held is admitted one
     row, as any; the handoff sheds this Mac's caches only when this Mac's
-    own join is short too."""
+    own join is short too, over its working set or, inside it, over the
+    governed budget."""
     import gmlx.serve.governor as gov
 
     wrapped, clock = gated
     monkeypatch.setenv("GMLX_ADMIT_DEFER_MAX_S", "1")
     g, m, block = _pooled_gen(monkeypatch, 50, band=0)
-    _split_join(monkeypatch, g, block, here_blocks, 12, 5)
+    _split_join(monkeypatch, g, block, here_blocks, 12, 5, fits_ws)
     shed = []
     monkeypatch.setattr(gov, "make_room_for_admission", shed.append)
     for _ in range(5):
