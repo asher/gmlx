@@ -28,17 +28,32 @@ op, and frees nothing. A prefix cache that stores a copy of a stand-in
 registers with its segment (:func:`watch_prefix_cache`), which then drops
 the entries that hold a dropped one as the drop is named
 (:func:`drop_evicted_prefix_entries`).
+
+The engine's shared-prefix stamp (``_gmlx_cascade``, see
+``gmlx.upstream.cascade_sdpa``) lands on the stand-in as on a local cache,
+and filter and extend keep it as a batch cache does. The follower's caches
+take its prefix length, the one fact the decode route claims on: CACHE_MAKE,
+CACHE_FILTER and CACHE_EXTEND carry it as ``cascade``, and :meth:`ensure`,
+which runs before every FORWARD, sends a stamp set since the last op as a
+CACHE_FILTER that names no rows. So the follower's layers take the cascade
+route exactly when the coordinator's do.
+
+A cache reply the stand-in cannot read (not a map, a handle missing or not
+a handle, a size, bytes or empty of another type) closes the link through
+the segment's ``bad_reply`` and raises ClusterProtocolError, a
+ClusterLinkError.
 """
 from __future__ import annotations
 
+import copy
 import threading
 import weakref
 from typing import Sequence
 
 from gmlx._vendor.mlx_vlm.apc_adapters import Capability, register_capability
-from gmlx.cache.kv_cache import _BaseCache
+from gmlx.cache.kv_cache import _BaseCache, _cascade_extend, _cascade_filter
 
-from .errors import ClusterCacheMiss, ClusterRemoteError, Status
+from .errors import ClusterCacheMiss, ClusterProtocolError, ClusterRemoteError, Status
 from .protocol import Op
 
 # Statuses that mean the follower no longer holds a handle.
@@ -52,6 +67,23 @@ _DECLINED = frozenset({Status.E_NO_ROOM, Status.E_REFUSED, Status.E_MEMORY})
 # handles a reply names in ``evicted`` reach them.
 _HOLDERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _HOLDERS_LOCK = threading.Lock()
+
+# Bounds of the integers a cache reply or a stamp carries.
+_U64 = (1 << 64) - 1
+_I63 = (1 << 63) - 1
+CASCADE_MAX_P = (1 << 31) - 1
+
+
+def cascade_prefix(stamp) -> int | None:
+    """The shared prefix length of a cascade stamp, the one fact a
+    follower's caches take; None for no stamp or one the route never
+    claims on."""
+    if not isinstance(stamp, dict) or not stamp.get("tok"):
+        return None
+    p = stamp.get("P")
+    if not isinstance(p, int) or isinstance(p, bool) or not 0 < p <= CASCADE_MAX_P:
+        return None
+    return p
 
 
 class _Same:
@@ -220,6 +252,10 @@ class RemoteSegmentCache(_BaseCache):
         self._size = 0
         self._empty: bool | None = None
         self.remote_bytes = 0
+        # The stamp last seen here, and the prefix length the follower's
+        # caches hold (None: unstamped, as every cache an op makes is).
+        self._casc_seen = None
+        self._casc_sent: int | None = None
         self._lock = threading.Lock()
 
     # The surface the engine probes.
@@ -280,34 +316,106 @@ class RemoteSegmentCache(_BaseCache):
             raise RuntimeError("this remote segment cache is not bound to a segment")
         if self.evicted and self.handle in handles:
             raise ClusterCacheMiss("the follower dropped this prefix cache to free memory")
-        reply = self.segment.cache_op(op, list(handles), meta) or {}
+        reply = self.segment.cache_op(op, list(handles), meta)
+        if reply is None:
+            reply = {}
+        if not isinstance(reply, dict):
+            raise self._bad(f"a cache op's reply is {type(reply).__name__}, not a map")
         if mine:
             self._note(reply)
         return reply
 
+    def _bad(self, why: str) -> ClusterProtocolError:
+        """A follower's reply the stand-in cannot read: the segment closes
+        its link where it can, and the error is a link error."""
+        seg = self.segment
+        bad = getattr(seg, "bad_reply", None)
+        if callable(bad):
+            err = bad(why)
+            if isinstance(err, ClusterProtocolError):
+                return err
+        peer = getattr(seg, "peer", None)
+        return ClusterProtocolError(f"{peer}: {why}" if peer else why, peer=peer or None)
+
     def _note(self, reply: dict) -> None:
-        if "size" in reply:
-            self._size = int(reply["size"])
-        if "empty" in reply:
-            self._empty = bool(reply["empty"])
-        if "bytes" in reply:
-            self.remote_bytes = int(reply["bytes"])
+        """Take ``size``, ``bytes`` and ``empty`` from a reply on this
+        cache; a field of another type is a bad reply."""
+        if not isinstance(reply, dict):
+            raise self._bad(f"a cache reply is {type(reply).__name__}, not a map")
+        size, nbytes, empty = reply.get("size"), reply.get("bytes"), reply.get("empty")
+        for key, v in (("size", size), ("bytes", nbytes)):
+            if v is not None and (not isinstance(v, int) or isinstance(v, bool)
+                                  or not 0 <= v <= _I63):
+                raise self._bad(f"a cache reply's {key} is {v!r:.40}, not a count")
+        if empty is not None and not isinstance(empty, bool):
+            raise self._bad(f"a cache reply's empty is {empty!r:.40}, not a boolean")
+        if size is not None:
+            self._size = size
+        if empty is not None:
+            self._empty = empty
+        if nbytes is not None:
+            self.remote_bytes = nbytes
+
+    def _handle_of(self, reply: dict) -> int:
+        """The handle a reply that made a cache names."""
+        h = reply.get("handle")
+        if not isinstance(h, int) or isinstance(h, bool) or not 0 < h <= _U64:
+            raise self._bad(f"a reply that makes a cache names handle {h!r:.40}")
+        return h
 
     def _child(self, reply: dict, *, batch: bool) -> "RemoteSegmentCache":
-        out = RemoteSegmentCache(self.segment, handle=int(reply["handle"]), batch=batch)
+        handle = self._handle_of(reply)
+        out = RemoteSegmentCache(self.segment, handle=handle, batch=batch)
         out._note(reply)
         return out
 
     def ensure(self) -> int:
-        """The follower handle, making the follower's caches on first use."""
+        """The follower handle, making the follower's caches on first use.
+        A cascade stamp set here since the last op goes to the follower's
+        caches first, so a FORWARD after it runs on caches that hold it."""
+        return self._ensure(sync=True)
+
+    def _ensure(self, *, sync: bool) -> int:
         with self._lock:
             handle = self.handle
+            st = self.__dict__.get("_gmlx_cascade")
             if handle is None:
-                reply = self._op(Op.CACHE_MAKE, (), {"batch": self.batch,
-                                                     "left_padding": self._left_padding})
-                handle = int(reply["handle"])
+                p = cascade_prefix(st)
+                meta = {"batch": self.batch, "left_padding": self._left_padding}
+                if p is not None:
+                    meta["cascade"] = p
+                reply = self._op(Op.CACHE_MAKE, (), meta)
+                handle = self._handle_of(reply)
                 self._bind(handle)
+                self._casc_seen, self._casc_sent = st, p
+            elif sync and st is not self._casc_seen and not self.evicted:
+                p = cascade_prefix(st)
+                if p != self._casc_sent:
+                    self._op(Op.CACHE_FILTER, (handle,), {"cascade": p})
+                    self._casc_sent = p
+                self._casc_seen = st
             return handle
+
+    def _restamped(self, op: int, handles, meta: dict, change) -> None:
+        """Run ``op``, which leaves this cache's rows changed, with the
+        cascade stamp ``change`` leaves here as its ``cascade``. A refused
+        op leaves the stamp as it was."""
+        had = "_gmlx_cascade" in self.__dict__
+        old = self.__dict__.get("_gmlx_cascade")
+        change()
+        st = self.__dict__.get("_gmlx_cascade")
+        p = cascade_prefix(st)
+        if p is not None or self._casc_sent is not None:
+            meta = {**meta, "cascade": p}
+        try:
+            self._op(op, handles, meta)
+        except BaseException:
+            if had:
+                self._gmlx_cascade = old
+            else:
+                self.__dict__.pop("_gmlx_cascade", None)
+            raise
+        self._casc_seen, self._casc_sent = st, p
 
     def to_batch(self, left_padding) -> "RemoteSegmentCache":
         """The batch form of a fresh cache, as the engine makes one per
@@ -327,10 +435,16 @@ class RemoteSegmentCache(_BaseCache):
     def extend(self, other: "RemoteSegmentCache") -> None:
         if not isinstance(other, RemoteSegmentCache) or other.segment is not self.segment:
             raise TypeError("a remote segment cache extends only with one of the same segment")
-        self._op(Op.CACHE_EXTEND, (self.ensure(), other.ensure()))
+        handles = (self._ensure(sync=False), other._ensure(sync=False))
+        # The stamp covers both sides' rows, as a batch cache's extend makes it.
+        self._restamped(Op.CACHE_EXTEND, handles, {}, lambda: _cascade_extend(self, other))
 
     def filter(self, batch_indices) -> None:
-        self._op(Op.CACHE_FILTER, (self.ensure(),), {"rows": _ints(batch_indices)})
+        rows = _ints(batch_indices)
+        handle = self._ensure(sync=False)
+        # The stamp keeps the surviving rows, as a batch cache's filter does.
+        self._restamped(Op.CACHE_FILTER, (handle,), {"rows": rows},
+                        lambda: _cascade_filter(self, rows))
 
     def extract(self, idx: int) -> "RemoteSegmentCache":
         reply = self._op(Op.CACHE_EXTRACT, (self.ensure(),), {"row": int(idx)}, mine=False)
@@ -439,10 +553,17 @@ class RemoteSegmentCache(_BaseCache):
 
     def __deepcopy__(self, memo) -> "RemoteSegmentCache":
         if self.handle is None:
-            return RemoteSegmentCache(self.segment, batch=self.batch,
-                                      left_padding=self._left_padding)
-        reply = self._op(Op.CACHE_CLONE, (self.handle,), {"snapshot": False}, mine=False)
-        return self._child(reply, batch=self.batch)
+            out = RemoteSegmentCache(self.segment, batch=self.batch,
+                                     left_padding=self._left_padding)
+        else:
+            reply = self._op(Op.CACHE_CLONE, (self.handle,), {"snapshot": False}, mine=False)
+            out = self._child(reply, batch=self.batch)
+        # A deep copy keeps the stamp, as a local cache's does; the next op
+        # or FORWARD sends it to the copy's caches.
+        st = self.__dict__.get("_gmlx_cascade")
+        if st is not None:
+            out._gmlx_cascade = copy.deepcopy(st, memo)
+        return out
 
     def __reduce__(self):
         raise TypeError("a remote segment cache lives on another Mac and cannot be pickled")
