@@ -126,8 +126,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the pair fits, as with a named drafter, where serve streamed them.
 - A `discover` folder set to `speculative: true` serves DeepSeek-V4 with no
   drafter plain, where its load refused it.
-- DeepSeek-V4, V4.1, Hy4, Hy4-flash and GLM-5 Next requests batched with ones
-  of other lengths match their output alone, also after the longest finishes.
+- DeepSeek-V4, V4.1 and GLM-5 Next requests batched with ones of other
+  lengths match their output alone, also after the longest finishes.
 - A GGUF header that claims more than 8 dimensions for a tensor is refused at
   once, where the scan could run for hours.
 
