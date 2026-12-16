@@ -970,6 +970,13 @@ def say_app_keys_missing(cluster: bool | None = None, out=None) -> None:
     print(APP_KEYS_MISSING, file=sys.stdout if out is None else out)
 
 
+def unsay_app_keys_missing() -> None:
+    """Let :func:`say_app_keys_missing` print again, for a caller that
+    dropped the line it printed (the menu bar's failed Restart)."""
+    global _APP_KEYS_MISSING_SAID
+    _APP_KEYS_MISSING_SAID = False
+
+
 def refresh_menubar_bundle(cluster: bool | None = None, out=None) -> None:
     """Build the gmlx.app bundle again where it changed (see
     procname.menubar_bundle), for a server restart: a live menu bar skips

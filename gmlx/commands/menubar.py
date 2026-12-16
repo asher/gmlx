@@ -1107,7 +1107,11 @@ class _MenuBarApp:
                 text = err.getvalue()
                 keys = lifecycle.APP_KEYS_MISSING + "\n"
                 if rc != 0:
-                    text = text.replace(keys, "")
+                    # The failure's own reason takes the notification, so the
+                    # keys line waits for the next Restart to post it.
+                    if keys in text:
+                        text = text.replace(keys, "")
+                        lifecycle.unsay_app_keys_missing()
                     self._notification("gmlx", "The server did not restart",
                                        start_failure_text(text) if tried
                                        else refusal_text(text))
