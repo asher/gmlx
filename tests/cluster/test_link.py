@@ -13,6 +13,7 @@ import threading
 import time
 import tracemalloc
 import weakref
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -924,11 +925,10 @@ def test_bye_and_the_frees_ahead_of_it_go_out_under_the_control_deadline(monkeyp
     conn = _DeadlineConn()
     link = Link(conn, peer="beta")              # timeout_s is 60 s
     link._frees.append(P.make_handle(1, 5))     # queued, no flusher woken
-    before = time.monotonic()
+    monkeypatch.setattr(link_mod, "time", SimpleNamespace(monotonic=lambda: 1000.0))
     link.bye()
-    assert [op for op, _ in conn.deadlines] == [Op.CACHE_FREE, Op.BYE]
-    for _, deadline in conn.deadlines:
-        assert deadline - before <= link_mod.CONTROL_TIMEOUT_S + 1
+    assert conn.deadlines == [(Op.CACHE_FREE, 1000.0 + link_mod.CONTROL_TIMEOUT_S),
+                              (Op.BYE, 1000.0 + link_mod.CONTROL_TIMEOUT_S)]
 
 
 def test_frees_on_a_link_a_request_holds_start_no_thread(monkeypatch):
@@ -939,14 +939,22 @@ def test_frees_on_a_link_a_request_holds_start_no_thread(monkeypatch):
     flusher = link_mod._FreeFlusher()
     monkeypatch.setattr(link_mod, "_FLUSHER", flusher)
     monkeypatch.setattr(link_mod, "FREE_FLUSH_S", 0.01)
-    started = []
-    real = flusher._flush
-    flusher._flush = lambda link: (started.append(link), real(link))
+    started, held = [], threading.Semaphore(0)
+    real_flush, real_dispatch = flusher._flush, flusher._dispatch
+    flusher._flush = lambda link: (started.append(link), real_flush(link))
+
+    def dispatch(due):
+        locked = any(link._lock.locked() for link in due)
+        real_dispatch(due)
+        if locked:
+            held.release()
+    flusher._dispatch = dispatch
     conn = _FreeConn()
     link = Link(conn, peer="beta")
     with link._held():
         link.queue_free(P.make_handle(1, 5))
-        time.sleep(0.5)                         # dozens of windows
+        for _ in range(5):                      # five windows that found it held
+            assert held.acquire(timeout=30)
         assert started == [] and conn.frees == []
     assert conn.sent.wait(30) and conn.frees == [P.make_handle(1, 5)]
     assert len(started) == 1

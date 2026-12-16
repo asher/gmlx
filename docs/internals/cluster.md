@@ -76,7 +76,7 @@ A receiver bounds each frame from its header, before it reads the rest:
   its tensors imply. There is no fixed cap. A payload of 1 MiB or less
   (`ROOM_FREE_MAX`) is taken without the read, which would cost a few
   microseconds on each side of every decode FORWARD.
-- Tensor shapes an array can take: no dim past 2^31 - 1, since MLX holds
+- Tensor shapes an array can take: no dim of 2^31 or more, since MLX holds
   dims in 32 bits, and an empty tensor whose shape, its zero dims read
   as 1, spans no more than 2^48 bytes.
 
