@@ -29,7 +29,7 @@ def _isolate_state(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     # A restart builds the gmlx app again; the tests of that call _REFRESH.
-    monkeypatch.setattr(lc, "refresh_menubar_bundle", lambda cluster=None, out=None: None)
+    monkeypatch.setattr(lc, "refresh_menubar_bundle", lambda cluster=None, out=None, **kw: None)
 
 
 class _FakeProc:
@@ -836,7 +836,7 @@ def test_a_restart_builds_the_gmlx_app_with_the_config_s_cluster_setting(monkeyp
     config = tmp_path / "gmlx.yaml"
     config.write_text(json.dumps({"cluster": {"enabled": True}}))
     built = []
-    monkeypatch.setattr(lc, "refresh_menubar_bundle", lambda cluster=None, out=None:
+    monkeypatch.setattr(lc, "refresh_menubar_bundle", lambda cluster=None, out=None, **kw:
                         built.append((cluster, out)))
     lc.write_run("127.0.0.1", 8080, {"pid": 555, "pgid": 555, "host": "127.0.0.1",
                                      "port": 8080, "managed_by": "detach",
@@ -1141,12 +1141,15 @@ def test_the_menu_bar_s_restart_leaves_its_app_and_gmlx_restart_builds_it(monkey
     assert lc.restart("127.0.0.1", 8080, err=err) == 0
     assert os.readlink(exe.parent.parent / "lib") == str(py.parent.parent / "lib")
     assert exe.read_bytes() == b"stub v1" and signs == [False]
-    # The menu bar says once that the keys need a terminal restart.
+    # The menu bar says once the terminal restart of this server that
+    # adds the keys.
     assert not lc.procname.cluster_keys_in_bundle()
-    assert err.getvalue() == lc.APP_KEYS_MISSING + "\n"
-    assert "gmlx restart in a terminal" in lc.APP_KEYS_MISSING
+    line = ("the gmlx app has no Local Network keys for the cluster, and the menu bar "
+            "cannot add them to the app it runs as. To add them, run gmlx restart "
+            "--port 8080 in a terminal\n")
+    assert err.getvalue() == line
     assert lc.restart("127.0.0.1", 8080, err=err) == 0
-    assert err.getvalue() == lc.APP_KEYS_MISSING + "\n"
+    assert err.getvalue() == line
     monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(py))
     assert lc.restart("127.0.0.1", 8080, err=err) == 0
     assert lc.procname.cluster_keys_in_bundle() and signs == [False, True]

@@ -148,6 +148,26 @@ def test_a_command_that_needs_no_permission_says_why(tmp_path, monkeypatch, on_m
     assert localnet.holder() == want
 
 
+def test_the_app_id_names_the_bundle_that_holds_the_permission(tmp_path, monkeypatch,
+                                                                on_mac):
+    """A server the gmlx app started is held by the app's bundle id; one in
+    Terminal or over SSH names that or nothing."""
+    app = _app(tmp_path, "gmlx", "org.gmlx.commands.menubar")
+    on_mac["chain"] = [app]
+    on_mac["responsible"] = app
+    assert localnet.app_id() == "org.gmlx.commands.menubar"
+    on_mac["responsible"] = None
+    assert localnet.app_id() == "org.gmlx.commands.menubar"
+    terminal = _app(tmp_path, "Terminal", localnet.TERMINAL_ID)
+    on_mac["chain"] = ["/usr/bin/python3", "/bin/zsh", terminal]
+    on_mac["responsible"] = terminal
+    assert localnet.app_id() == localnet.TERMINAL_ID
+    on_mac["chain"] = ["/usr/bin/python3", "/usr/sbin/sshd"]
+    assert localnet.app_id() is None
+    monkeypatch.setattr(localnet, "_ancestry", lambda pid: 1 / 0)
+    assert localnet.app_id() is None
+
+
 @pytest.mark.parametrize("plist", [b"<?xml version='1.0'?><plist><dict><key>CFBundleName",
                                    b"bplist00\xff\xff", b"\x00\x01"],
                          ids=["truncated-xml", "bad-binary", "garbage"])

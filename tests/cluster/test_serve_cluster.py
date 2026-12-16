@@ -566,6 +566,10 @@ def test_a_reload_says_when_it_started_the_cluster(monkeypatch):
     monkeypatch.setattr(bridge_vlm, "register_resolved_models", lambda cfg: None)
     monkeypatch.setattr(sc, "recheck", lambda: True)
     assert server._make_reload_fn("gmlx.yaml")() == {"models": 0, "cluster": "on"}
+    monkeypatch.setattr(sc, "_KEYS_NOTE", "run gmlx restart --port 8080 in a terminal")
+    assert server._make_reload_fn("gmlx.yaml")() == {
+        "models": 0, "cluster": "on",
+        "cluster_note": "run gmlx restart --port 8080 in a terminal"}
     monkeypatch.setattr(sc, "recheck", lambda: False)
     assert server._make_reload_fn("gmlx.yaml")() == {"models": 0}
 
@@ -676,20 +680,32 @@ def test_a_reload_that_starts_the_cluster_names_what_turned_it_on(tmp_path, monk
     assert got.startswith(f"cluster: {line}; ")
 
 
-@pytest.mark.parametrize("block, bundle, keys, host, says", [
-    ({"enabled": True}, True, False, "127.0.0.1", "gmlx restart --port 8123"),
-    ({"enabled": True}, True, False, "0.0.0.0", "gmlx restart --host 0.0.0.0 --port 8123"),
-    ({"enabled": True}, True, False, "::", "gmlx restart --host :: --port 8123"),
-    ({"enabled": True}, True, True, "127.0.0.1", None),
-    ({"enabled": True}, False, False, "127.0.0.1", None),
-    ({}, True, False, "127.0.0.1", None)])
+_APP = procname.BUNDLE_ID
+_ON = {"enabled": True}
+
+
+@pytest.mark.parametrize("block, bundle, keys, app, host, says", [
+    (_ON, True, False, _APP, "127.0.0.1", "gmlx restart --port 8123"),
+    (_ON, True, False, _APP, "0.0.0.0", "gmlx restart --host 0.0.0.0 --port 8123"),
+    (_ON, True, False, _APP, "::", "gmlx restart --host :: --port 8123"),
+    (_ON, True, True, _APP, "127.0.0.1", None),
+    (_ON, False, False, _APP, "127.0.0.1", None),
+    ({}, True, False, _APP, "127.0.0.1", None),
+    # A server in a terminal app, one that needs no permission, and a
+    # loopback bind: the app's keys do not matter to it.
+    (_ON, True, False, "com.googlecode.iterm2", "127.0.0.1", None),
+    (_ON, True, False, None, "127.0.0.1", None),
+    ({"enabled": True, "bind": "loopback"}, True, False, _APP, "127.0.0.1", None)])
 def test_a_reload_that_starts_the_cluster_by_its_config_says_the_app_lacks_its_keys(
-        tmp_path, monkeypatch, caplog, block, bundle, keys, host, says):
+        tmp_path, monkeypatch, caplog, block, bundle, keys, app, host, says):
     """A reload never gives the gmlx app the Local Network keys, so a
-    cluster cluster.enabled starts at a reload, where the app is on disk
-    without them, says how to add them, by the restart that finds the
-    runfile of the host and port this server bound. A pairing writes
-    them, so a peer paired since needs no line."""
+    cluster cluster.enabled starts at a reload, in a server that runs
+    under the app (the menu bar or gmlx service started it) where the app
+    is on disk without them, says how to add them, by the restart that
+    finds the runfile of the host and port this server bound, in its log
+    and the reload's result. A pairing writes them, so a peer paired
+    since needs no line."""
+    from gmlx.cluster import localnet
     from gmlx.serve import bridge_vlm
 
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
@@ -698,21 +714,26 @@ def test_a_reload_that_starts_the_cluster_by_its_config_says_the_app_lacks_its_k
     monkeypatch.setattr(sc.sys, "platform", "darwin")
     monkeypatch.setattr(procname, "menubar_bundle_exists", lambda: bundle)
     monkeypatch.setattr(procname, "cluster_keys_in_bundle", lambda: keys)
+    monkeypatch.setattr(localnet, "app_id", lambda pid=None: app)
+    notes = []
 
     def body(seen):
         if not block:
             _pair_here(tmp_path)
         monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", _cfg(tmp_path, **block))
         assert sc.recheck()
+        notes.append(sc.take_keys_note())
+        notes.append(sc.take_keys_note())
     start = SimpleNamespace(**vars(_cfg(tmp_path)), host=host, port=8123)
     with caplog.at_level(logging.INFO, logger=sc.__name__):
         _serving(tmp_path, monkeypatch, body, cfg=start)
     lines = [r.getMessage() for r in caplog.records if r.name == sc.__name__
              and "Local Network keys" in r.getMessage()]
-    assert lines == ([f"cluster: the gmlx app has no Local Network keys, so where the "
-                      f"menu bar or gmlx service started this server macOS may not name "
-                      f"gmlx when it asks to allow the local network. A reload does not "
-                      f"add them: run {says} in Terminal"] if says else [])
+    note = (f"the gmlx app has no Local Network keys for the cluster, so macOS may not "
+            f"name gmlx when it asks about the local network, and a reload does not add "
+            f"them. To add them, run {says} in a terminal")
+    assert lines == ([f"cluster: {note}"] if says else [])
+    assert notes == [note if says else None, None]
 
 
 def test_a_cluster_a_reload_starts_keeps_live_folders_when_a_second_reload_lands_first(

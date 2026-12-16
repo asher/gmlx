@@ -988,10 +988,15 @@ class _MenuBarApp:
     def _reload(self) -> None:
         def work():
             try:
-                _post_json(_server_root(self.url) + "/v1/reload",
-                           {}, api_key=self._resolve_key(), timeout=15.0)
+                got = _post_json(_server_root(self.url) + "/v1/reload",
+                                 {}, api_key=self._resolve_key(), timeout=15.0)
             except Exception:  # noqa: S110 - fire-and-forget; the next poll shows the real state
-                pass
+                return
+            # A reload that starts the cluster by cluster.enabled adds no
+            # keys to the app; the server says so once, and so does this.
+            note = got.get("cluster_note") if isinstance(got, dict) else None
+            if isinstance(note, str) and note:
+                self._notification("gmlx", "The server reloaded", notification_text(note))
         self._spawn(work)
 
     def _copy_url(self) -> None:
@@ -1076,16 +1081,18 @@ class _MenuBarApp:
         self._restarting.set()
         self._notify.expect()            # kickstart/restart dips are expected
         run = self._runinfo()
+        host, port = self.host, self.port
         def work():
             import gmlx.serve.lifecycle as lifecycle
             try:
                 if run and run.get("managed_by") == "launchd":
-                    label = run.get("label") or lifecycle._label(self.host, self.port)
+                    label = run.get("label") or lifecycle._label(host, port)
                     # The kickstart adds no keys to the app either, so it says
                     # the step that does, as lifecycle.restart does.
                     err = io.StringIO()
                     lifecycle.say_app_keys_missing(
-                        lifecycle.cluster_setting(run.get("config_abspath")), out=err)
+                        lifecycle.cluster_setting(run.get("config_abspath")), out=err,
+                        host=host, port=port)
                     subprocess.run(
                         [LAUNCHCTL, "kickstart", "-k", f"gui/{os.getuid()}/{label}"],
                         capture_output=True)
@@ -1100,12 +1107,11 @@ class _MenuBarApp:
                 # again. The reason also goes to the menu bar's log.
                 err = io.StringIO()
                 tried = []
-                rc = lifecycle.restart(self.host, self.port, err=err,
-                                       on_start=tried.append)
+                rc = lifecycle.restart(host, port, err=err, on_start=tried.append)
                 print(err.getvalue(), end="", file=sys.stderr)
                 self._last_start = tried[0] if rc != 0 and tried else None
                 text = err.getvalue()
-                keys = lifecycle.APP_KEYS_MISSING + "\n"
+                keys = lifecycle.app_keys_missing(host, port) + "\n"
                 if rc != 0:
                     # The failure's own reason takes the notification, so the
                     # keys line waits for the next Restart to post it.

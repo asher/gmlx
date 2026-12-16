@@ -75,6 +75,9 @@ _LIVE = False
 _RECHECK = False
 # Why the pairing store could not be read at the last look, or None.
 _STORE_ERROR: str | None = None
+# What the last reload said about the gmlx app's Local Network keys, for
+# its response (:func:`take_keys_note`), or None.
+_KEYS_NOTE: str | None = None
 # Held by a reload's look and the lifespan's stop. Reentrant: a SIGHUP
 # runs on the thread of the event loop, which may hold it.
 _RECHECK_LOCK = threading.RLock()
@@ -445,30 +448,44 @@ def _enabled(cfg) -> bool:
     return False
 
 
-def _note_app_keys(start_cfg) -> None:
+def _note_app_keys(start_cfg, ccfg) -> str | None:
     """For a cluster a reload starts by ``cluster.enabled``: the gmlx app
     takes the Local Network keys only from a pairing or a gmlx restart in
     a terminal (lifecycle.refresh_menubar_bundle), never from a reload, so
-    say how where the app is on disk without them. A pairing writes the
-    keys, so a cluster a new peer starts needs no line. ``start_cfg`` is
-    the config the server started with, its host and port the ones it
-    bound, so the line names the restart that finds its runfile."""
-    if sys.platform != "darwin":
-        return
+    say how, and return the advice, where this server runs under the gmlx
+    app (the menu bar or gmlx service started it) and the app is without
+    them. Nothing where :func:`_ask_local_network` asks nothing either. A
+    pairing writes the keys, so a cluster a new peer starts needs no line.
+    ``start_cfg`` is the config the server started with, its host and
+    port the ones it bound, so the line names the restart that finds its
+    runfile."""
+    if sys.platform != "darwin" or ccfg.bind == "loopback":
+        return None
     try:
-        from gmlx.cluster.cli import _restart_command
-        from gmlx.serve import procname
+        from gmlx.cluster import localnet
+        from gmlx.serve import lifecycle, procname
 
         if not procname.menubar_bundle_exists() or procname.cluster_keys_in_bundle():
-            return
-        command = _restart_command(str(getattr(start_cfg, "host", "127.0.0.1")),
-                                   int(getattr(start_cfg, "port", 8080)))
+            return None
+        if localnet.app_id() != procname.BUNDLE_ID:
+            return None
+        note = lifecycle.app_keys_missing(
+            str(getattr(start_cfg, "host", "127.0.0.1")), int(getattr(start_cfg, "port", 8080)),
+            "so macOS may not name gmlx when it asks about the local network, and a "
+            "reload does not add them")
     except Exception:  # noqa: BLE001 - this is advice
-        return
-    _log.warning("cluster: the gmlx app has no Local Network keys, so where the menu bar "
-                 "or gmlx service started this server macOS may not name gmlx when it "
-                 "asks to allow the local network. A reload does not add them: run "
-                 "%s in Terminal", command)
+        return None
+    _log.warning("cluster: %s", note)
+    return note
+
+
+def take_keys_note() -> str | None:
+    """What the reload that just ran said about the gmlx app's Local
+    Network keys (:func:`_note_app_keys`), once, or None."""
+    global _KEYS_NOTE
+    with _RECHECK_LOCK:
+        note, _KEYS_NOTE = _KEYS_NOTE, None
+    return note
 
 
 def recheck() -> bool:
@@ -484,10 +501,11 @@ def recheck() -> bool:
     thread, so the one start it makes (the listener bind, the bridge
     lookup, the advert and the Local Network prompt) holds the loop
     once, as the rest of that reload does."""
-    global _OFF, _RECHECK
+    global _OFF, _RECHECK, _KEYS_NOTE
     from gmlx.serve import bridge_vlm as serving
 
     with _RECHECK_LOCK:
+        _KEYS_NOTE = None
         if not (_LIVE and _RECHECK) or _NODE is not None or _CFG is None:
             return False
         registered = serving.server_config()
@@ -503,7 +521,7 @@ def recheck() -> bool:
                       "process")
             # _CFG holds the host and port this server bound; a reload
             # does not move the socket.
-            _note_app_keys(_CFG)
+            _KEYS_NOTE = _note_app_keys(_CFG, cfg.cluster)
         _start(cfg, live=True if registered is not None else None)
         node = _NODE
         return node is not None and node.reason() is None
