@@ -658,12 +658,12 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
     budget = [MAX_ORDERS, MAX_STEPS]
     cut_short = []
 
-    def stopped() -> list:
+    def stopped(found: bool) -> list:
         at = ([f"{MAX_ORDERS} orders of the paired Macs"] if budget[0] <= 0 else []) + \
             ([f"{MAX_STEPS} partial orders for a split over "
               f"{', '.join(map(str, cut_short))} Macs"] if cut_short else [])
-        return [f"the search stopped at {', and at '.join(at)}: the plan is the best of "
-                "those"] if at else []
+        tail = "the plan is the best of those" if found else "none of those holds it"
+        return [f"the search stopped at {', and at '.join(at)}: {tail}"] if at else []
 
     if pins.cuts:
         counts = [len(pins.cuts) + 1]
@@ -726,7 +726,7 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
             _key, full, cuts, tie = best
             thin = thin_ok(full[1:]) and tuple(cuts) == (c0,)
             then = "a thin coordinator" if thin else "the most layers on this Mac"
-            reasons += stopped()
+            reasons += stopped(True)
             if orders is None and not pins.cuts:
                 reasons.append(f"the fewest Macs that hold it: {k}")
             if profile is not None and all(timed) and (orders is None or not pins.cuts):
@@ -755,7 +755,7 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
                                f"{peer} holds the rest")
             return _split_plan(pr, full, cuts, ctx, width, True, reasons, thin=thin,
                                timed=all(timed))
-    reasons += stopped()
+    reasons += stopped(False)
     rooms = ", ".join(f"{o.name} {_gb(o.room_bytes)}" for o in (me, *peers))
     return local(whole.fits, *reasons, f"no split over the paired Macs holds it {at} "
                  f"(rooms: {rooms}; the model needs {_gb(whole.need_bytes)})")

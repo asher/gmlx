@@ -463,7 +463,9 @@ def test_a_search_that_finds_no_order_stops_at_its_step_limit(monkeypatch):
     """Ten light ranges any Mac holds, then one heavy range for each of
     ten Macs that hold one at most: no order of fewer Macs than all holds
     it, the ranges each Mac holds do not show that, and the walk stops
-    at its step limit for each count of Macs, saying so."""
+    at its step limit for each count of Macs, saying so. Without the Mac
+    that makes all of them hold it, the stopped search says it found
+    nothing, not that the plan is the best of those."""
     calls = _counted_fits(monkeypatch)
     n = 10
     w = (GB,) * 2 + (GB // 20,) * 20 + (GB,) * (2 * n)
@@ -475,7 +477,13 @@ def test_a_search_that_finds_no_order_stops_at_its_step_limit(monkeypatch):
     plan = plan_split(costs, spec, [_me(2.5), *peers], ctx=10)
     said = " ".join(plan.reasons)
     assert "and at 300 partial orders for a split over" in said
+    assert "the plan is the best of those" in said
     assert calls[0] < 60000
+    plan = plan_split(costs, spec, [_me(2.5), *peers[1:]], ctx=10)
+    said = " ".join(plan.reasons)
+    assert plan.kind == "local" and not plan.fits
+    assert "300 partial orders for a split over 10 Macs: none of those holds it" in said
+    assert "best of those" not in said
 
 
 def test_pinned_cuts_over_many_macs_of_distinct_rooms_find_the_one_order_that_fits():
