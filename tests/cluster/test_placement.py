@@ -368,7 +368,7 @@ def test_the_pruned_search_plans_as_every_order_would():
     import itertools
 
     rng = random.Random(11)
-    every = lambda pr, me, peers, r, legal, budget: itertools.permutations(peers, r)  # noqa: E731
+    every = lambda pr, me, peers, r, *_: itertools.permutations(peers, r)  # noqa: E731
     pruned = placement._orders
     for _ in range(150):
         n = rng.randint(4, 24)
@@ -476,6 +476,24 @@ def test_a_search_that_finds_no_order_stops_at_its_step_limit(monkeypatch):
     said = " ".join(plan.reasons)
     assert "and at 300 partial orders for a split over" in said
     assert calls[0] < 60000
+
+
+def test_pinned_cuts_over_many_macs_of_distinct_rooms_find_the_one_order_that_fits():
+    """Cuts pinned and the Macs not, over fourteen paired Macs of distinct
+    rooms: the walk gives each Mac only its pinned range, so orders the
+    pins refuse never use up the search, and the one order that fits is
+    found."""
+    n = 60
+    costs = LayerCosts(weights=(GB,) * n, kv=(((None, 0.0),),) * n, head_bytes=0)
+    spec = ClusterSpec(n_layers=n, cuts=tuple(range(1, n)))
+    big = [_peer("r1", 30), _peer("r2", 29), _peer("r3", 28), _peer("r4", 10.5)]
+    small = [_peer(f"s{i:02d}", 8 + i * 0.19) for i in range(10)]
+    for policy in ("auto", "always"):
+        plan = plan_split(costs, spec, [_me(5.5), *big, *small], ctx=10, policy=policy,
+                          pins=Pins((), (5, 15, 27, 41)))
+        assert plan.kind == "split" and plan.fits
+        assert plan.nodes == ("alpha", "r4", "r1", "r2", "r3")
+        assert "search stopped" not in " ".join(plan.reasons)
 
 
 def test_pinned_cuts_are_never_said_to_be_chosen_from_the_profile():

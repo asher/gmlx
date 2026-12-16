@@ -429,7 +429,7 @@ def _est(pr: _Pricer, order, cuts, phase: str = "decode") -> float | None:
 
 
 def _orders(pr: _Pricer, me: Offer, peers: Sequence[Offer], r: int, legal: Sequence[int],
-            budget: list):
+            budget: list, pinned: bool = False):
     """The orders of ``r`` of ``peers`` after ``me`` that may hold the
     model, each of the others ranked the same as one of these: a peer
     whose room holds no single range between two legal cuts is left out;
@@ -440,7 +440,9 @@ def _orders(pr: _Pricer, me: Offer, peers: Sequence[Offer], r: int, legal: Seque
     and one set of times stand for each other, the first names first, as
     the names break the plan's last tie. The largest rooms come first.
     ``budget[0]`` is the orders still to give and ``budget[1]`` the
-    partial orders still to visit; at 0 either one stops the search."""
+    partial orders still to visit; at 0 either one stops the search.
+    ``pinned``: ``legal`` are the pinned cuts, and each Mac holds the one
+    range between two of them its place in the order gives it."""
     n = pr.n
     bnd = [0, *legal, n]
     last = len(bnd) - 1
@@ -464,6 +466,8 @@ def _orders(pr: _Pricer, me: Offer, peers: Sequence[Offer], r: int, legal: Seque
     order: list = []
 
     def reach(o: Offer, x: int, first: bool) -> int:
+        if pinned:
+            return x + 1 if x < last and pr.fits(o, bnd[x], bnd[x + 1], first) else x
         y = x
         while y < last and pr.fits(o, bnd[x], bnd[y + 1], first):
             y += 1
@@ -506,13 +510,16 @@ def _orders(pr: _Pricer, me: Offer, peers: Sequence[Offer], r: int, legal: Seque
             return
         for i, g in enumerate(kinds):
             if used[i] < len(g):
+                o = g[used[i]]
+                y = reach(o, x, False)
+                if pinned and y == x:
+                    continue
                 if budget[1] <= 0:
                     return
                 budget[1] -= 1
-                o = g[used[i]]
                 used[i] += 1
                 order.append(o)
-                yield from walk(reach(o, x, False))
+                yield from walk(y)
                 order.pop()
                 used[i] -= 1
 
@@ -668,8 +675,9 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
         if k - 1 > len(spec.cuts):
             break
         budget[1] = MAX_STEPS
-        pool = orders if orders is not None else _orders(pr, me, peers, k - 1, spec.cuts,
-                                                         budget)
+        # Pinned cuts are the only ranges a walk may give, one a Mac.
+        pool = orders if orders is not None else _orders(
+            pr, me, peers, k - 1, pins.cuts or spec.cuts, budget, bool(pins.cuts))
 
         def ranked(full, timed: bool):
             """``(rank, thin, cuts, broke)``: ``thin`` 0 for a thin

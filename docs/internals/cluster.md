@@ -1480,8 +1480,13 @@ prices a split coordinator's capacity table.
   Mac whose room holds no single range between two legal cuts and any
   order that cannot hold the layers left by a bound on rooms, and take
   Macs of one room and one set of times as one, the first names first.
-  A plan ranks at most `MAX_ORDERS` (2000) orders, the largest rooms
-  first; past that its reason says the search stopped. Times rank only
+  A count of Macs is ruled out when the most legal ranges each Mac left
+  holds from any one start cannot cover the ranges left. With the cuts
+  pinned, each Mac in an order takes only its pinned range, so orders
+  the pins refuse are never counted. A plan ranks at most `MAX_ORDERS`
+  (2000) orders, the largest rooms first, and each count of Macs visits
+  at most `MAX_STEPS` (50000) partial orders; past either bound the
+  plan's reason names the bound that stopped the search. Times rank only
   when every order of that many Macs that fits has them; else each order
   is ranked as without a profile, the plan has no estimates and its
   reason says the profile is not read.

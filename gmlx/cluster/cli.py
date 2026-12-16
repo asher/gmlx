@@ -45,13 +45,17 @@ def _mine(home, ccfg) -> dict:
 
 
 def _gb(n) -> str:
-    ok = isinstance(n, int) and not isinstance(n, bool) and n > 0
-    return f"{n / 2**30:.0f} GB" if ok else "unknown RAM"
+    n = _count(n)
+    return f"{n / 2**30:.0f} GB" if n else "unknown RAM"
 
 
 def _count(v) -> int | None:
-    """A byte count from a peer's STAT, or None."""
-    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+    """A byte count from a peer's STAT, or None: past ``MAX_PEER_BYTES``
+    no Mac holds it."""
+    from .placement import MAX_PEER_BYTES
+
+    ok = isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= MAX_PEER_BYTES
+    return v if ok else None
 
 
 def _text(v) -> str | None:
