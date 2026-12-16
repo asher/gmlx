@@ -1391,16 +1391,14 @@ def _shed_pending_wired() -> int:
 
 
 def _evict_registered(fraction: float | None = None, *,
-                      want: float | None = None, shed=None,
-                      peers: bool = True) -> float:
+                      want: float | None = None, shed=None) -> float:
     """Shed the registered caches, after asking for the drop of the tables
     models hold in memory. The headroom counted those as room already, so
     the caches give what the caller needs, as on main. The need is
     ``want`` bytes, or ``fraction`` of the registered and peer reclaimable
     bytes. Peer bytes go first, booked to ``shed`` (a fresh
     ``cluster_memory.Shed`` when None), and the caches shed the rest; a
-    full fraction takes all of both. ``peers`` False leaves peer bytes
-    out. Returns the bytes freed."""
+    full fraction takes all of both. Returns the bytes freed."""
     from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
 
     # Asked without a wait: the worker's running rows go on, and the
@@ -1409,7 +1407,7 @@ def _evict_registered(fraction: float | None = None, *,
     if held:
         reclaim_held_tables(held, wait=False)
     freed = 0.0
-    peer = cluster_memory.peer_reclaimable_bytes() if peers else 0
+    peer = cluster_memory.peer_reclaimable_bytes()
     if peer > 0:
         local = _registered_bytes()
         if shed is None:
@@ -1776,12 +1774,10 @@ def _governor_tick(gen) -> None:
         prev = st.floor_prev
         collapsing = _floor_collapsing(unw, prev, floor)
         if prev is None or collapsing:
-            # A collapse takes everything; a first dip takes the deficit.
-            # At wired limit 0 peer bytes read as unwired already: freeing
-            # them moves no figure here, so a dip's deficit is the caches'.
+            # A collapse takes everything; a first dip takes the deficit,
+            # peer bytes first at any wired limit.
             freed = (_evict_registered(1.0) if collapsing
-                     else _evict_registered(want=_floor_deficit(unw, floor),
-                                            peers=_wired_limit_raised()))
+                     else _evict_registered(want=_floor_deficit(unw, floor)))
             mx.clear_cache()
             back = _shed_pending_wired()
             unw2 = _kernel_unwired()

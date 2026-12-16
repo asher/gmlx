@@ -642,9 +642,8 @@ def test_a_byte_deficit_past_the_peer_bytes_sheds_the_rest_of_the_caches(rig):
 def test_a_first_floor_dip_frees_its_deficit_from_peer_bytes(rig, raised):
     """The tick's first sample under the kernel floor sheds its deficit by
     bytes: the snapshot covers it and the registered caches stay whole.
-    At wired limit 0, as a streamed model pins it, the snapshots read as
-    unwired already: the registered caches give the deficit and the
-    snapshots stay."""
+    At wired limit 0, as a streamed model pins it, the order is the same:
+    peer snapshots first, then the local caches."""
     rig.mp.setattr(gov, "_wired_limit_raised", lambda: raised)
     rig.mp.setattr(gov, "_ARMED_FLOOR", gov._ARMED_FLOOR)
     rig.mp.setitem(gov._STATS, "kernel_floor", gov._STATS.get("kernel_floor"))
@@ -659,10 +658,7 @@ def test_a_first_floor_dip_frees_its_deficit_from_peer_bytes(rig, raised):
     st = gov._state(g)
     gov._governor_tick(g)
     assert st.band == gov.RED
-    if raised:
-        assert reg.asked == [] and store.held == [1 * GB]
-    else:
-        assert reg.asked == [1.0] and store.held == [3 * GB, 1 * GB]
+    assert reg.asked == [] and store.held == [1 * GB]
 
 
 def test_a_full_shed_takes_every_peer_byte_and_every_cache(rig):
@@ -1406,7 +1402,8 @@ def test_the_kernel_floor_counts_a_teardown_coming_back_as_freed(rig):
 def test_at_wired_limit_0_a_teardown_coming_back_is_no_floor_reclaim(rig):
     """At wired limit 0 a peer segment's bytes read as unwired already, so
     its teardown coming back moves the memory not wired by nothing. A dip
-    under the floor takes no peer segment for its deficit and does not
+    under the floor still takes peer bytes first: the least recently used
+    segment covers its deficit and the other stays. The take does not
     read as reclaimed: the stable breach holds, and no row fails."""
     segs = [_peer_segment(rig, f"/peer{i}.gguf", 5) for i in range(2)]
     g, _, failed = _governed(rig, segs, head_gb=100, kernel_gb=1.9,
@@ -1415,7 +1412,8 @@ def test_at_wired_limit_0_a_teardown_coming_back_is_no_floor_reclaim(rig):
     with _teardowns_held(rig.pool):
         gov._governor_tick(g)
         assert "kernel floor reclaim" not in gov._STATS["last_action"]
-        assert all(rig.pool._in_pool(e) for e in segs)
+        assert cm.peer_pending_bytes() == 5 * GB
+        assert not rig.pool._in_pool(segs[0]) and rig.pool._in_pool(segs[1])
         assert st.floor_prev is not None and failed == []
 
 
