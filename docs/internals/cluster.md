@@ -923,10 +923,11 @@ the segment's caches there. Two hooks read them, and neither changes a
 number without a split:
 
 - `prefill_decay.split_headroom_bytes` returns `memory.floor` of this
-  Mac's headroom: on the engine thread of a split model (the thread its
-  forward last ran on), the least of it and each follower's last
-  headroom; on any other thread, the local figure. The prefill caps and
-  the admission projection read it. The governor reads
+  Mac's headroom: while a split model's forward or its prefill sizing
+  runs on the thread (`memory.bound`, let go of at the end), the least
+  of it and each follower's last headroom; anywhere else, the local
+  figure. The prefill caps read it. The admission projection reads the
+  local figure, and the followers' through `memory.worst_node`. The governor reads
   `headroom_bytes`, this Mac's alone: it sheds and evicts only here, so
   a short follower never makes it shed this Mac's rows or peer bytes.
 - `project_admission` passes its projection through `memory.worst_node`.
@@ -1817,8 +1818,9 @@ and the line that leaves it out says when it is tried again, in whole
 seconds. A Mac reached again leaves the back-off.
 
 One coordinator per model. From `make` to the `Prepared`'s close,
-`Splits.building(path)` holds a claim on the file, keyed by its real
-path. The listener answers a LOAD `E_COORDINATOR` when this Mac has a
+`Splits` holds a claim on the file, keyed by its GGUF identity (two
+Macs hold the file at different paths): `_begin` takes it and `_end`
+lets it go, and `Splits.building(identity)` reports one. The listener answers a LOAD `E_COORDINATOR` when this Mac has a
 chat entry of the file that is not draining, which coordinates a split of it or serves it
 whole, or when it holds a claim on the file and its node id is lower
 than the requester's (`making` in the reply's meta). The requester then
