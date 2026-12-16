@@ -1832,9 +1832,9 @@ def test_sync_add_companions_writes_into_a_flow_style_entry(monkeypatch,
     _mmproj_beside(monkeypatch, lib, ["muse"])
     assert srv._cmd_sync(["--config", str(cfg_path), "--add-companions",
                           "--no-reload"]) == 0
+    # No peer is paired: the scan's mark is left out.
     assert cfg_path.read_text().endswith(
-        "  muse: {path: muse.gguf, mmproj: mmproj-muse.gguf, mmproj_paired: true, "
-        "pin: true}\n")
+        "  muse: {path: muse.gguf, mmproj: mmproj-muse.gguf, pin: true}\n")
     assert load_config(cfg_path).models["muse"].mmproj == "mmproj-muse.gguf"
 
 
