@@ -26,7 +26,9 @@ section of ``/v1/metrics`` read the node this module keeps.
 
 A segment's GGUF is looked up by its file name in ``cluster.push_dir``,
 then each ``server.model_dirs`` entry, then the folder of each configured
-model, and taken only when its identity is the one the LOAD names. The
+model, of the config as the server's last reload left it, then in those
+of its start, and taken only when its identity is the one the LOAD
+names. The
 listener also takes the GGUFs paired Macs push (``gmlx.cluster.push``),
 into ``cluster.push_dir``, else the first ``server.model_dirs`` entry.
 """
@@ -228,6 +230,25 @@ def segment_dirs(cfg, model_paths=()) -> list[str]:
     return out
 
 
+def _live_dirs(cfg, model_paths=()):
+    """Where a LOAD's file is looked for: :func:`segment_dirs` of the
+    config and models the server runs as its last reload left them, then
+    those of its start, when ``cfg`` is the config the server registered;
+    else the folders of ``cfg`` and ``model_paths``."""
+    from gmlx.serve import bridge_vlm as serving
+
+    first = segment_dirs(cfg, model_paths)
+    live = _live_config(cfg)
+    if not callable(live):
+        return first
+
+    def dirs() -> list[str]:
+        paths = [rm.path for rm in serving.resolved_models().values()]
+        now = segment_dirs(live(), paths)
+        return now + [d for d in first if d not in now]
+    return dirs
+
+
 def _live_config(cfg):
     """A call that gives the server's config as its last reload left it,
     when ``cfg`` is the config the server registered; else ``cfg``."""
@@ -264,7 +285,7 @@ def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
                    timeouts=Timeouts.from_cfg(ccfg))
     # Its handlers are in place before the port opens, so no peer meets a
     # listener that serves no segment.
-    hosting = Hosting(lst, pool, resolve_in(segment_dirs(cfg, model_paths)),
+    hosting = Hosting(lst, pool, resolve_in(_live_dirs(cfg, model_paths)),
                       coordinate=ccfg.coordinate)
     Receiver(lst, push_folder(cfg), int(ccfg.push_reserve_gb * GB),
              model_dirs=getattr(cfg, "model_dirs", None) or (), config=_live_config(cfg))

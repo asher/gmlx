@@ -416,7 +416,11 @@ The listener reads the bridge's addresses when it binds, so a cable
 connected after that is not listened on until the server restarts. A
 LOAD's file is looked for by name in
 `push_dir`, each `model_dirs` entry and the folder of each configured
-model, and taken only at the identity the LOAD names. Once the listener
+model, of the config as the server's last reload left it and then of
+its start, and taken only at the identity the LOAD names. The pool keys
+a segment by that identity and the indexer sidecar it runs with as well
+as its range, so layers kept from a file replaced since are never handed
+to a LOAD of the new one. Once the listener
 runs, the server hands the residency pool a `Splits` over the same peer
 store and `cluster.drain_wait_s`, so its cold loads may split (see
 [Pool integration](#pool-integration)). The server's shutdown first

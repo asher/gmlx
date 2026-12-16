@@ -25,6 +25,7 @@ from gmlx.config import ClusterCfg
 from gmlx.serve.patches import cluster as sc
 from gmlx.serve.residency import SEGMENT_KIND
 import test_segment_entry as _entry_tests
+from test_loader_api import _mint_tiny_llama
 from test_residency import make_pool
 
 pytestmark = pytest.mark.host_gb(64)
@@ -352,6 +353,34 @@ def test_a_segments_file_is_looked_for_where_this_mac_keeps_models(tmp_path):
                           model_dirs=[str(tmp_path / "a"), str(tmp_path / "a")])
     dirs = sc.segment_dirs(cfg, [str(tmp_path / "b" / "m.gguf"), "", str(tmp_path / "a" / "x")])
     assert dirs == [os.path.expanduser("~/pushed"), str(tmp_path / "a"), str(tmp_path / "b")]
+
+
+def test_a_loads_file_is_looked_for_where_the_last_reload_keeps_models(tmp_path,
+                                                                       monkeypatch):
+    """A reload adds a model in a folder the server did not know at its
+    start: a LOAD finds the file there, and still in the folders of the
+    start."""
+    from gmlx.cluster.host import resolve_in
+    from gmlx.cluster.identity import file_identity
+    from gmlx.serve import bridge_vlm
+
+    old, new = tmp_path / "old", tmp_path / "new" / "org__repo"
+    for d in (old, new):
+        d.mkdir(parents=True)
+    _mint_tiny_llama(str(old / "a.gguf"), q8_0=True)
+    started = SimpleNamespace(cluster=ClusterCfg(), model_dirs=[str(old)])
+    monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", started)
+    monkeypatch.setattr(bridge_vlm, "_RESOLVED_MODELS", {})
+    resolve = resolve_in(sc._live_dirs(started))
+    _mint_tiny_llama(str(new / "b.gguf"))
+    assert file_identity(str(new / "b.gguf")) is not None
+    assert resolve(file_identity(str(new / "b.gguf")), "b.gguf") is None
+    reloaded = SimpleNamespace(cluster=ClusterCfg(), model_dirs=[str(tmp_path / "x")])
+    monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", reloaded)
+    monkeypatch.setattr(bridge_vlm, "_RESOLVED_MODELS",
+                        {"b": SimpleNamespace(path=str(new / "b.gguf"))})
+    assert resolve(file_identity(str(new / "b.gguf")), "b.gguf") == str(new / "b.gguf")
+    assert resolve(file_identity(str(old / "a.gguf")), "a.gguf") == str(old / "a.gguf")
 
 
 def test_the_cluster_starts_with_the_server_and_stops_with_it(monkeypatch):

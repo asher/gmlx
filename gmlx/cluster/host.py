@@ -1015,14 +1015,15 @@ def _file_size(path: str) -> int | None:
 
 def resolve_in(dirs) -> Callable[[str, str], str | None]:
     """A resolver for :class:`Hosting`: the file named ``name`` in one of
-    ``dirs`` whose identity is ``identity``, or None. A name with a path
+    ``dirs`` whose identity is ``identity``, or None. ``dirs`` is a list,
+    or a call that gives the folders at each lookup. A name with a path
     in it is never looked up."""
     from .identity import file_identity
 
     def resolve(identity: str, name: str) -> str | None:
         if not name or os.path.basename(name) != name or name in (".", ".."):
             return None
-        for d in dirs:
+        for d in (dirs() if callable(dirs) else dirs):
             path = os.path.join(str(d), name)
             if os.path.isfile(path) and file_identity(path) == identity:
                 return path
