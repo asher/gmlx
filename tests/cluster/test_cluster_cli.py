@@ -4,6 +4,7 @@ test reads this Mac's network or advertises."""
 from __future__ import annotations
 
 import errno
+import http.client
 import json
 import os
 import queue
@@ -413,7 +414,9 @@ def _until_started(starts) -> None:
 
 
 class _Bonjour:
-    """dns-sd on a bridge that both nodes share, in this process."""
+    """dns-sd on a bridge that both nodes share, in this process. Each
+    instance name holds its registrations in order, as two processes of
+    one Mac may register one name."""
 
     def __init__(self, monkeypatch):
         self.adverts: dict = {}
@@ -421,20 +424,25 @@ class _Bonjour:
 
         class Advert:
             def __init__(self, instance, port, txt):
-                self.instance = instance
-                bonjour.adverts[instance] = (port, dict(txt))
+                self.instance, self.row = instance, (port, dict(txt))
+                bonjour.adverts.setdefault(instance, []).append(self.row)
 
-            def stop(self):
-                bonjour.adverts.pop(self.instance, None)
+            def stop(self, timeout=10.0):
+                rows = bonjour.adverts.get(self.instance, [])
+                if self.row in rows:
+                    rows.remove(self.row)
+                if not rows:
+                    bonjour.adverts.pop(self.instance, None)
+        self.Advert = Advert
         monkeypatch.setattr(discovery, "thunderbolt_bridge", lambda: "bridge0")
         monkeypatch.setattr(discovery, "interface_addrs",
                             lambda dev: discovery.InterfaceAddrs(True, (), ()))
         monkeypatch.setattr(discovery, "advertise",
                             lambda inst, port, dev, txt: Advert(inst, port, txt))
         monkeypatch.setattr(discovery, "browse", lambda dev, s=3.0: list(self.adverts))
-        monkeypatch.setattr(discovery, "resolve", lambda inst, dev, s=3.0: (
-            discovery.Resolved(inst, "alpha.local", self.adverts[inst][0], 15,
-                               self.adverts[inst][1]) if inst in self.adverts else None))
+        monkeypatch.setattr(discovery, "resolve", lambda inst, dev, s=3.0: [
+            discovery.Resolved(inst, "alpha.local", port, 15, txt)
+            for port, txt in self.adverts.get(inst, [])])
         monkeypatch.setattr(discovery, "addresses", lambda host, dev, s=3.0: [
             discovery.Address(host, "127.0.0.1", 15)])
 
@@ -452,24 +460,40 @@ def test_a_pairing_handed_to_a_running_server_is_found_and_printed(make_node, mo
     starts, handed = _spy_waits(monkeypatch, ["K7QD2MX9PT"])
     _as(monkeypatch, a)
     port = a.listen().port
+    # The server's standing advert, under this Mac's name.
+    server = bonjour.Advert("alpha", port, {"node": a.home.node_id(), "proto": str(P.PROTO)})
     t, rc = _waiting(tmp_path, "--port", str(port))
     try:
         handed.get(timeout=30)
         deadline = time.monotonic() + 30
-        while not bonjour.adverts and time.monotonic() < deadline:
+        while len(bonjour.adverts) < 2 and time.monotonic() < deadline:
             time.sleep(0.05)
-        (adv,) = bonjour.adverts.values()
-        assert adv == (port, {"node": a.home.node_id(), "pairing": "1", "proto": str(P.PROTO)})
+        assert bonjour.adverts[cli.pairing_instance("alpha")] == [
+            (port, {"node": a.home.node_id(), "pairing": "1", "proto": str(P.PROTO)})]
         _as(monkeypatch, b)
         assert cli.cmd_cluster(["pair", "K7QD2MX9PT", "--config",
                                 _config(tmp_path, name="beta")]) == 0
     finally:
         t.join(60)
-    assert rc == [0] and not bonjour.adverts
+    assert rc == [0] and list(bonjour.adverts) == ["alpha"]
+    server.stop()
     out = capsys.readouterr().out
     assert f"If it does not find this Mac, add: --host 169.254.7.7 --port {port}" in out
     assert "paired with alpha" in out and "paired with beta" in out
     assert a.home.find("beta").node_id == b.home.node_id()
+
+
+def test_the_joiner_takes_a_pairing_registered_under_a_server_name(monkeypatch, capsys):
+    """One name may hold a server's advert and a pairing's, in either
+    order, as mDNSResponder lists them: the joiner finds the pairing."""
+    bonjour = _Bonjour(monkeypatch)
+    bonjour.Advert("alpha", 8790, {"node": "a1", "proto": "1"})
+    bonjour.Advert("alpha", 8790, {"node": "a1", "pairing": "1", "proto": "1"})
+    bonjour.Advert("beta", 8790, {"node": "b1", "proto": "1"})
+    assert cli._find_waiting(0) == ("127.0.0.1", 8790)
+    bonjour.adverts["alpha"].reverse()
+    assert cli._find_waiting(0) == ("127.0.0.1", 8790)
+    assert capsys.readouterr().err == ""
 
 
 @pytest.mark.parametrize("order", ["first", "second"])
@@ -1327,8 +1351,9 @@ def test_status_names_a_running_server_whose_cluster_is_off(nodes, monkeypatch, 
                                                             capsys, _no_local_server,
                                                             server_on):
     """The store says a peer is paired; a server that started before the
-    pairing says its cluster is off, and status shows that, where it said
-    only that the cluster is on."""
+    pairing says its cluster is off, and status shows that with the
+    restart the pair command names for it, where it said only that the
+    cluster is on."""
     from gmlx.serve import lifecycle
 
     a, b = nodes
@@ -1340,10 +1365,60 @@ def test_status_names_a_running_server_whose_cluster_is_off(nodes, monkeypatch, 
     monkeypatch.setattr(cli, "_server_state", _no_local_server["state"])
     monkeypatch.setattr(lifecycle, "auto_target", lambda host, port: ("0.0.0.0", 8080))
     monkeypatch.setattr(lifecycle, "get_json", get_json)
+    monkeypatch.setattr(lifecycle, "classify_runs", lambda: (
+        [{"host": "0.0.0.0", "port": 8080, "pid": 41}], []))
     _as(monkeypatch, a)
     assert cli.cmd_cluster(["status"]) == 0
     out = capsys.readouterr().out
     assert asked == ["http://127.0.0.1:8080/v1/cluster"]
     line = ("The server at 127.0.0.1:8080 runs with its cluster off: no peer is paired; "
-            "reload it (POST /v1/reload) or restart it to start its cluster")
+            "restart it to start its cluster: gmlx restart --host 0.0.0.0 --port 8080")
     assert (line in out.splitlines()) is not server_on
+
+
+@pytest.mark.parametrize("run, how", [
+    ({"host": "127.0.0.1", "port": 8080, "managed_by": "launchd", "label": "com.gmlx.x"},
+     f"launchctl kickstart -k gui/{os.getuid()}/com.gmlx.x"),
+    (None, "stop it and start it again")])
+@pytest.mark.parametrize("reason", ["no peer is paired",
+                                    "the pairing store could not be read; the server log "
+                                    "says why"])
+def test_status_names_the_restart_the_pair_command_names(nodes, monkeypatch, capsys,
+                                                         _no_local_server, run, how, reason):
+    """A headless service is named with its launchctl kickstart and a
+    server with no runfile is stopped and started again; a server whose
+    pairing store did not read at its start needs the restart too."""
+    from gmlx.serve import lifecycle
+
+    a, b = nodes
+    monkeypatch.setattr(cli, "_server_state", _no_local_server["state"])
+    monkeypatch.setattr(lifecycle, "auto_target", lambda host, port: ("127.0.0.1", 8080))
+    monkeypatch.setattr(lifecycle, "get_json", lambda url, **kw: {"enabled": False,
+                                                                 "reason": reason})
+    monkeypatch.setattr(lifecycle, "classify_runs", lambda: ([run] if run else [], []))
+    _as(monkeypatch, a)
+    assert cli.cmd_cluster(["status"]) == 0
+    assert (f"The server at 127.0.0.1:8080 runs with its cluster off: {reason}; restart it "
+            f"to start its cluster: {how}") in capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize("exc", [http.client.BadStatusLine("SSH-2.0"),
+                                 http.client.IncompleteRead(b"x", 10)])
+def test_status_reads_a_port_that_answers_with_something_not_http(nodes, monkeypatch, capsys,
+                                                                  _no_local_server, exc):
+    """Another program on the server's port answers with bytes that are
+    not HTTP: status prints the peers and names no server, with no
+    traceback."""
+    from gmlx.serve import lifecycle
+
+    a, b = nodes
+
+    def get_json(url, **kw):
+        raise exc
+    monkeypatch.setattr(cli, "_server_state", _no_local_server["state"])
+    monkeypatch.setattr(lifecycle, "auto_target", lambda host, port: ("127.0.0.1", 8080))
+    monkeypatch.setattr(lifecycle, "get_json", get_json)
+    _as(monkeypatch, a)
+    assert cli.cmd_cluster(["status"]) == 0
+    out = capsys.readouterr().out
+    assert "1 paired Mac:" in out and "The server at" not in out

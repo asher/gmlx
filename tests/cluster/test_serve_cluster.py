@@ -545,15 +545,15 @@ def test_a_damaged_pairing_store_keeps_the_cluster_off_with_its_reason(tmp_path,
 
     def body(seen):
         why = sc.state()[1]
-        assert why.startswith(f"the pairing store could not be read: {home.peers_path} "
-                              "is not JSON"), why
+        assert why == "the pairing store could not be read; the server log says why"
         home.peers_path.unlink()
         _pair_here(tmp_path)
         assert sc.recheck()
     with caplog.at_level(logging.WARNING):
         assert _serving(tmp_path, monkeypatch, body) == ["start", "stop"]
     (line,) = [r for r in caplog.records if r.name == sc.__name__]
-    assert "could not be read" in line.getMessage() and line.exc_info is None
+    assert f"could not be read: {home.peers_path} is not JSON" in line.getMessage()
+    assert line.exc_info is None
 
 
 def test_a_reload_says_when_it_started_the_cluster(monkeypatch):

@@ -651,3 +651,33 @@ def test_refusals_before_a_proof_log_one_line_per_interval_with_a_count(nodes, c
     link = a.link_to(b)
     assert link.ping() >= 0
     link.bye()
+
+
+def test_a_handshake_broken_after_the_proof_always_logs_its_line(nodes, caplog):
+    """A paired Mac whose connection breaks after it proved the key logs
+    its line though a refusal before a proof just used the interval's."""
+    a, b = nodes
+    b.listener.clock = lambda: 1000.0
+    rogue = _Raw(b.listener.port)
+    try:
+        rogue.send(_frame(P.Op.HELLO, _hello(a, node_id=secrets.token_hex(16))))
+        assert rogue.frame().status == Status.E_AUTH
+        rogue.wait_closed()
+    finally:
+        rogue.close()
+    proved = _Raw(b.listener.port)
+    with caplog.at_level(logging.WARNING, logger="gmlx.cluster.listener"):
+        try:
+            mine = _hello(a)
+            proved.send(_frame(P.Op.HELLO, mine))
+            reply = proved.frame()
+            key = a.home.find("beta").key_bytes()
+            mac = pairing.proof(key, "client", mine["nonce"], reply.meta["nonce"],
+                                mine["node_id"], reply.meta["node_id"])
+            proved.send(_frame(P.Op.AUTH, {"mac": mac}, seq=2))
+            assert proved.frame().status == Status.OK
+        finally:
+            proved.close()
+        b.settle()
+    lines = [r.getMessage() for r in caplog.records if r.name == "gmlx.cluster.listener"]
+    assert any("in the handshake after it proved the key" in ln for ln in lines), lines

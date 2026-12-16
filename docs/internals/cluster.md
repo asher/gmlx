@@ -332,7 +332,10 @@ So an advert ends with that process however it ends, a `kill PID` or a
 crash included, and no stale `pairing=1` stays on the bridge. The joiner
 counts two adverts of one node id as one Mac. A pairing handed to the
 listener that holds the port is advertised by the pair command at that
-port, with the addresses its own start looked up, which it prints too.
+port, with the addresses its own start looked up, which it prints too,
+under the name `NAME (pairing)`, since the server advertises under its
+own name there. The joiner reads every registration of a name and takes
+any with `pairing=1`.
 
 Tests bind loopback on port 0, and they parse canned `dns-sd` output
 without advertising.

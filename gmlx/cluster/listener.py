@@ -20,8 +20,9 @@ closes log one line at most every ``DROP_LOG_EVERY_S``, with a count.
 A connection refused or broken before it proves the key logs one line
 too, at most every ``DROP_LOG_EVERY_S``, the next one counting those
 left out, so a party that never paired cannot fill the log; one refused
-after its proof always logs its line. The link epoch starts at a random point in each process and moves
-only for a connection that has proved the key.
+or broken after its proof always logs its line. The link epoch starts at
+a random point in each process and moves only for a connection that has
+proved the key.
 
 After AUTH a connection takes PING, STAT and BYE here, and the ops that
 later layers register with :meth:`Listener.handle`. A session waits for a
@@ -527,7 +528,12 @@ class Listener:
             except ClusterLinkError as e:
                 with self._conns_lock:
                     evicted = conn in self._evicted
-                if not evicted:          # an eviction is counted in its own line
+                    # The proof takes a connection out of the waiting table.
+                    proved = not evicted and conn not in self._preauth
+                if proved:
+                    _log.warning("cluster: dropped a connection from %s in the handshake "
+                                 "after it proved the key: %s", conn.peer, e)
+                elif not evicted:        # an eviction is counted in its own line
                     self._note_refusal(f"cluster: dropped a connection from {conn.peer} "
                                        f"in the handshake: {e}")
                 return
@@ -588,12 +594,12 @@ class Listener:
                                 "HELLO carries a node id and a nonce of the issued forms", who)
             return None
         id_c, nonce_c = str(raw_id), str(raw_nonce)
-        who = f"{identity.clean_name(identity.peer_text(theirs.get('name'))) or id_c} " \
-              f"({conn.peer})"
+        named = identity.clean_name(identity.peer_text(theirs.get("name")))
+        who = f"{named or id_c} ({conn.peer})"
         mine = self.mine()
         if id_c == mine["node_id"]:
-            self._refuse_logged(conn, hello, Status.E_AUTH,
-                                identity.same_node(self.name), who)
+            self._refuse_logged(conn, hello, Status.E_AUTH, identity.same_node(
+                self.name, other=named or "the Mac that connected"), who)
             return None
         refusal = identity.proto_refusal(mine, theirs)
         if refusal is not None:

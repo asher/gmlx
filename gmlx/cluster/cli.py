@@ -232,12 +232,56 @@ def _server_state(cfg, config: str | None) -> dict | None:
             host, port = lifecycle.auto_target(None, None)
     except (OSError, ValueError, TypeError):
         return None
-    return _cluster_of(host, port, getattr(cfg, "api_key", None))
+    state = _cluster_of(host, port, getattr(cfg, "api_key", None))
+    if state is not None and _waits_for_peer(state):
+        state["restart"] = _restart_for(host, port)
+    return state
+
+
+def _waits_for_peer(state: dict) -> bool:
+    """Whether a server whose ``GET /v1/cluster`` said ``state`` runs with
+    its cluster off only for want of a pairing it read at its start: no
+    peer paired then, or a pairing store it could not read then."""
+    reason = str(state.get("reason"))
+    return not state["enabled"] and (
+        reason == "no peer is paired"
+        or reason.startswith("the pairing store could not be read"))
+
+
+def _restart_how(run: dict | None, host: str, port: int) -> str:
+    """The command that restarts the server at ``host``:``port``, whose
+    runfile is ``run``: launchctl kickstart for a headless service, else
+    gmlx restart."""
+    import os
+
+    from gmlx.serve import lifecycle
+
+    if run is not None and run.get("managed_by") == "launchd":
+        label = run.get("label") or lifecycle._label(host, port)
+        return f"launchctl kickstart -k gui/{os.getuid()}/{label}"
+    return _restart_command(host, port)
+
+
+def _restart_for(host: str, port: int) -> str:
+    """How to restart the server at ``host``:``port``, from its runfile;
+    one with none, as a gmlx serve in a terminal, is stopped and started
+    again."""
+    from gmlx.serve import lifecycle
+
+    try:
+        live = lifecycle.classify_runs()[0]
+    except Exception:  # noqa: BLE001 - this is advice
+        live = []
+    for run in live:
+        if (run.get("host") or "127.0.0.1") == host and int(run.get("port") or 0) == port:
+            return _restart_how(run, host, port)
+    return "stop it and start it again"
 
 
 def _cluster_of(host, port: int, api_key: str | None = None) -> dict | None:
     """``{"url", "enabled", "reason"}`` from the ``GET /v1/cluster`` of
     the server at ``host``:``port``, or None when it does not answer."""
+    import http.client
     import os
     import urllib.error
 
@@ -248,7 +292,8 @@ def _cluster_of(host, port: int, api_key: str | None = None) -> dict | None:
         where = lifecycle.host_port(host, port)
         key = os.environ.get("GMLX_API_KEY") or api_key
         doc = lifecycle.get_json(f"http://{where}/v1/cluster", api_key=key, timeout=5.0)
-    except (urllib.error.URLError, OSError, ValueError, TypeError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError,
+            TypeError):
         return None
     if not isinstance(doc, dict) or not isinstance(doc.get("enabled"), bool):
         return None
@@ -277,7 +322,7 @@ def _cmd_status(argv, prog: str) -> int:
         return 1
     on, why, rows, bridge = doc["enabled"], doc["reason"], doc["peers"], doc["bridge"]
     # A server started before the first pairing runs with its cluster off
-    # until it reloads: its own state is shown where it differs.
+    # until it restarts: its own state is shown where it differs.
     server = _server_state(cfg, a.config) if on and not a.offline else None
     if server is not None and server["enabled"]:
         server = None
@@ -293,8 +338,8 @@ def _cmd_status(argv, prog: str) -> int:
     if server is not None:
         print(f"The server at {server['url']} runs with its cluster off: "
               f"{server['reason'] or 'it does not say why'}"
-              + ("; reload it (POST /v1/reload) or restart it to start its cluster"
-                 if server["reason"] == "no peer is paired" else ""))
+              + (f"; restart it to start its cluster: {server['restart']}"
+                 if server.get("restart") else ""))
     if bridge:
         addrs = ", ".join(doc["bridge_addresses"]) or "no address"
         print(f"Thunderbolt bridge {bridge}: {'up' if doc['bridge_up'] else 'down'}, {addrs}")
@@ -342,8 +387,10 @@ def _find_waiting(seconds: float = 3.0):
         return None
     waiting, nodes = [], set()
     for inst in discovery.browse(bridge, seconds):
-        r = discovery.resolve(inst, bridge, seconds)
-        if r is None or r.txt.get("pairing") != "1":
+        # A name may carry a server's advert beside a pairing's.
+        r = next((x for x in discovery.resolve(inst, bridge, seconds)
+                  if x.txt.get("pairing") == "1"), None)
+        if r is None:
             continue
         # Two adverts of one node, as a stale one beside its rerun, are
         # one Mac.
@@ -518,10 +565,17 @@ def _offer(home, ccfg, name: str, port: int, addresses, bridge: str | bool = Tru
 def _offer_handed(lst, home, ccfg, name: str, port: int):
     """:func:`_offer` for a pairing handed to the listener that holds
     ``port``: at the addresses ``cluster.bind`` names, as this command's
-    own start looked them up, so it runs no second lookup."""
+    own start looked them up, so it runs no second lookup, and under a
+    name of its own beside the server's advert."""
     targets = lst.looked_up()
     bridge = next((dev for _, dev in targets if dev), None)
-    return _offer(home, ccfg, name, port, [h for h, _ in targets], bridge)
+    return _offer(home, ccfg, pairing_instance(name), port, [h for h, _ in targets], bridge)
+
+
+def pairing_instance(name: str) -> str:
+    """The advert name of a pairing handed to the server that holds the
+    port, which advertises under ``name`` itself."""
+    return f"{name} (pairing)"
 
 
 def _hold_port(home, port: int, expires: float) -> None:
@@ -719,7 +773,6 @@ def _after_first_pairing(config_path: str | None) -> None:
     other than no peer paired, needs none. A ``gmlx serve`` in a
     terminal writes no runfile, so one line always covers it."""
     import contextlib
-    import os
 
     from gmlx.serve import lifecycle
 
@@ -737,15 +790,9 @@ def _after_first_pairing(config_path: str | None) -> None:
         except Exception:  # noqa: BLE001 - a server that does not say is named
             state = None
         # A store that could not be read at start reads now: pair just wrote it.
-        if state is not None and (state["enabled"] or not (
-                state["reason"] == "no peer is paired"
-                or str(state["reason"]).startswith("the pairing store could not be read"))):
+        if state is not None and not _waits_for_peer(state):
             continue
-        if run.get("managed_by") == "launchd":
-            label = run.get("label") or lifecycle._label(host, port)
-            how = f"launchctl kickstart -k gui/{os.getuid()}/{label}"
-        else:
-            how = _restart_command(host, port)
+        how = _restart_how(run, host, port)
         print(f"restart the gmlx server at {lifecycle.host_port(host, port)} so it starts its "
               f"cluster: {how}")
     print("if a gmlx serve runs in a terminal, stop it and start it again so it starts its "

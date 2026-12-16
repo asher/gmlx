@@ -223,9 +223,12 @@ def peer_node_fields(meta) -> dict | None:
     return out
 
 
-def same_node(name: str) -> str:
-    """Why a link between two nodes of one node id is refused."""
-    return (f"the other side has the node id of {name}: a Mac does not pair or link with "
+def same_node(name: str, other: str | None = None) -> str:
+    """Why a link between two nodes of one node id is refused, as the
+    side named ``name`` says it: of ``other``, the side that connected,
+    when given, which reads on both screens, else of the other side."""
+    who = other or "the other side"
+    return (f"{who} has the node id of {name}: a Mac does not pair or link with "
             "itself, and two Macs whose cluster folders hold one copied node.json must not "
             "pair; on the copied Mac, remove node.json and peers.json from that folder and "
             "pair it again")
