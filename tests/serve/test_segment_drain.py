@@ -387,7 +387,10 @@ def test_two_requests_for_one_cold_model_hold_its_room_once():
                 if len(seen) == 2:
                     both.set()
         elif name == "roomed":
-            built.append(pool._drain_held)
+            # The request whose drain wait has not ended yet may still
+            # hold: the room read leaves it out.
+            with pool._lock:
+                built.append(pool._drains_hold())
     pool._seam = seam
     t1, b1 = _in_thread(lambda: pool.acquire("/new.gguf", None, "auto"))
     t2, b2 = _in_thread(lambda: pool.acquire("/new.gguf", None, "auto"))
