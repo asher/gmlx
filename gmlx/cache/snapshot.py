@@ -603,10 +603,22 @@ def anchor_exact_lookup(
             if best_key is None:
                 return None, 0
             entry = idx[best_key]
+            keys = list(idx)
+            later = keys[keys.index(best_key) + 1:]
             idx.move_to_end(best_key)
         from gmlx._vendor.mlx_vlm import apc as _apc
-        warm = _apc._clone_prompt_cache_for_apc(
-            entry[0], min_capacity_tokens=n + 1)
+        try:
+            warm = _apc._clone_prompt_cache_for_apc(
+                entry[0], min_capacity_tokens=n + 1)
+        except Exception:
+            # A copy that failed served nothing: put the anchor back in its
+            # LRU place unless another store or hit came after it.
+            with manager.lock:
+                if next(reversed(idx), None) == best_key:
+                    for k in later:
+                        if k in idx:
+                            idx.move_to_end(k)
+            raise
         if warm is None:
             # An entry that cannot be copied (a follower dropped its half)
             # is no anchor: it goes, rather than outliving live ones.

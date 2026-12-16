@@ -152,6 +152,75 @@ def test_every_row_of_a_ragged_batch_decodes_as_alone_on_the_dense_fallback():
                 np.array(alone[i][s].astype(mx.float32)), atol=2e-2, rtol=0)
 
 
+def test_rows_left_after_the_widest_finishes_decode_on_their_own_route(
+        monkeypatch):
+    # The widest row holds more pools than index_topk and leaves the batch
+    # first. The pool kept its width, so the rows left, each under
+    # index_topk alone, were sent down the sparse top-k route and stayed
+    # masked for the rest of the batch.
+    from functools import reduce
+    import importlib
+
+    from gmlx.models.deepseek_v4.cache import DS4BatchPoolingCache
+
+    cfg = _tiny_config()
+    cfg["index_topk"] = 32
+    mx.random.seed(0)
+    model = v4m.Model(v4m.ModelArgs.from_dict(cfg))
+    mx.eval(model.parameters())
+    _randomize_zero_params(model)
+    model.eval()
+    sparse = []
+    for name in ("_sparse_gathered_attention_c", "_sparse_gathered_attention",
+                 "_sparse_pooled_attention"):
+        real = getattr(v4m, name)
+
+        def spy(*a, _real=real, **kw):
+            sparse.append(a[0].shape[0])
+            return _real(*a, **kw)
+
+        monkeypatch.setattr(v4m, name, spy)
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    rng = np.random.default_rng(4)
+    lengths, steps = (43, 99, 160), 4
+    prompts = [rng.integers(1, cfg["vocab_size"], n).tolist() for n in lengths]
+    forced = rng.integers(1, cfg["vocab_size"], (steps, len(lengths))).tolist()
+    keep = [0, 1]
+    alone = []
+    for i in keep:
+        c = model.make_cache()
+        model(mx.array([prompts[i]]), cache=c)
+        alone.append([_logits(model(mx.array([[forced[s][i]]]), cache=c))[0, -1]
+                      for s in range(steps)])
+    assert not sparse
+    caches = []
+    for p in prompts:
+        c = model.make_cache()
+        model(mx.array([p]), cache=c)
+        caches.append(c)
+    batch = reduce(ar._extend_cache, caches)
+    pools = [c[1] for c in batch
+             if isinstance(getattr(c, "caches", None), (list, tuple))
+             and isinstance(c[1], DS4BatchPoolingCache) and c[1].ratio == 4]
+    assert pools
+    mx.eval(_logits(model(mx.array([[t] for t in forced[0]]), cache=batch)))
+    assert max(pools[0]._pool_lengths) > cfg["index_topk"]
+    for c in batch:
+        c.filter(mx.array(keep))
+    for s in range(1, steps):
+        sparse.clear()
+        got = _logits(model(mx.array([[forced[s][i]] for i in keep]),
+                            cache=batch))
+        mx.eval(got)
+        assert not sparse
+        for pc in pools:
+            assert pc.pooled.shape[1] == max(pc._pool_lengths)
+        for j in range(len(keep)):
+            np.testing.assert_allclose(
+                np.array(got[j, -1].astype(mx.float32)),
+                np.array(alone[j][s].astype(mx.float32)), atol=2e-2, rtol=0)
+
+
 @pytest.mark.parametrize("shape, skinny", [
     ((1, 1, 64), 0), ((1, 64), 0), ((2, 1, 64), 1), ((1, 4, 64), 1),
     ((20, 1, 64), 1)])
