@@ -258,6 +258,8 @@ class SegmentHost:
         self.dropped = False
         # Set when the thread ended on an error rather than at a stop.
         self.died = False
+        # Set while the thread loads the layers.
+        self._loading = False
         self._spec_cache = None
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._lock = threading.Lock()
@@ -397,8 +399,8 @@ class SegmentHost:
             self._thread.join()
 
     def loading(self) -> bool:
-        """Whether the segment's layers are still loading."""
-        return self.model is None and not self.stopped
+        """Whether the segment's thread is loading the layers now."""
+        return self._loading
 
     def stop_at_exit(self, timeout: float) -> bool:
         """At the process's exit: :meth:`stop`, waiting up to ``timeout``
@@ -435,6 +437,13 @@ class SegmentHost:
         self.call(self._load, phase="load")
 
     def _load(self) -> None:
+        self._loading = True
+        try:
+            self._load_layers()
+        finally:
+            self._loading = False
+
+    def _load_layers(self) -> None:
         model, adapter = self._build()
         # The hidden state every FORWARD is checked against, read here so a
         # model whose config gives none is refused at its LOAD.
