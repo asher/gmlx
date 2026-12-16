@@ -3323,6 +3323,10 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
         register_resolved_models,
     )
 
+    # The KV keys a split reads as the server inherited them, noted before
+    # anything here can open a model's build window in os.environ.
+    from gmlx.cluster import note_server_env
+    note_server_env()
     register_resolved_models(cfg)
     # One decision before any load: the server runs under the wired cap
     # for its life when a configured model is predicted to map its table

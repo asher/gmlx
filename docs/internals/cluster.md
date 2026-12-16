@@ -1697,8 +1697,9 @@ cluster, for a worker kind and for a segment).
   `never`, a path that is not a GGUF, or a setting that keeps the model
   on one Mac (`kept_here`: `stream:`, an explicit drafter, adapters,
   `KV_BITS` or `KV_QUANT_SCHEME` in the model's env window or as the
-  server inherited them (noted before any model loads, since another
-  model's window may be open in `os.environ`), `asr`, an mmproj
+  server inherited them (noted when the serve path starts, before the
+  preload warm thread or any other load, since another model's window
+  may be open in `os.environ`), `asr`, an mmproj
   set in the config, or under `auto` one the folder scan or a pull
   paired, which a written entry marks `mmproj_paired`) gives
   None. An mmproj whose pair `gmlx.cluster.vision` covers keeps nothing

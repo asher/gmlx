@@ -353,11 +353,8 @@ def prepare_cluster(cfg, *, off: bool = False) -> None:
     thread first: off, as with no peer paired, the server starts and stops
     as it does without a cluster, with no thread made and no line logged."""
     global _CFG, _OFF
-    from gmlx import cluster
     from gmlx.upstream.patching import link
 
-    # Before any model loads, so no build window is open in os.environ.
-    cluster.note_server_env()
     app = importlib.import_module(f"{_SERVER}.app").app
     _CFG = cfg
     if off:
