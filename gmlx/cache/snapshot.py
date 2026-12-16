@@ -3365,6 +3365,13 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
     """
     from gmlx._vendor.mlx_vlm import apc as _apc
 
+    capped = max_len is not None and max_len < len(ids)
+    if capped and any(getattr(c, "cluster_remote", False) for c in prompt_cache):
+        # Decided before the snapshot: a remote segment's copy would be
+        # made on its follower only to be dropped here.
+        _log.info("APC retirement skipped: a remote segment's snapshot is not "
+                  "truncatable to the replayable prefix %d", max_len)
+        return 0
     snap = _row_snapshot(prompt_cache, row, lazy=True)
     if snap is None:
         return 0

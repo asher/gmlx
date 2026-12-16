@@ -355,3 +355,79 @@ def test_a_segment_is_keyed_by_identity_whatever_its_fields():
     assert not held[0].evicted and not held[1].evicted
     assert mark_evicted(plain, [7]) == 1 and held[0].evicted
     assert mark_evicted(a, [7]) == 1 and held[1].evicted
+
+
+# A finished row's retirement store.
+
+def _batch_kv(rows: int, tokens: int) -> kv_cache.BatchKVCache:
+    c = kv_cache.BatchKVCache([0] * rows)
+    k = mx.random.normal((rows, 2, tokens, 8), key=mx.random.key(1))
+    c.update_and_fetch(k, k + 1)
+    mx.eval(c.state)
+    return c
+
+
+def test_a_retiring_row_is_one_snapshot_clone_on_the_follower():
+    """A lone row stored whole sends one CLONE of its row, booked there as
+    a snapshot; a key capped short of the row sends nothing, as no remote
+    copy truncates."""
+    from gmlx.cache.snapshot import retirement_store
+
+    seg = FakeSegment()
+    live = _live(seg, 32)
+    man = apc.APCManager(num_blocks=8, block_size=16)
+    n_ops = len(seg.ops)
+    ids = list(range(32))
+    assert retirement_store(man, "exact", ids, live, max_len=20) == 0
+    assert seg.ops[n_ops:] == [] and not man._exact_cache
+    assert retirement_store(man, "exact", ids, live) == 32
+    assert seg.ops[n_ops:] == [("CACHE_CLONE", [live[2].handle],
+                                {"snapshot": True, "row": 0})]
+    (entry,) = man._exact_cache.values()
+    stored = entry.prompt_cache[2]
+    assert type(stored) is RemoteSegmentCache and stored.handle in seg.held
+    assert stored.handle != live[2].handle and not stored.batch
+
+
+def test_a_row_leaving_a_batch_is_stored_in_one_op_before_the_filter():
+    """The filter hook stores a finished row of a two-row batch: one CLONE
+    of that row, then the FILTER, and no extracted copy."""
+    from gmlx._vendor.mlx_vlm.generate.ar import GenerationBatch
+    from gmlx.spec import ckpt
+
+    ckpt._install_plain_ckpt_decode()
+    seg = FakeSegment()
+    remote = RemoteSegmentCache(seg, batch=True, left_padding=[0, 0])
+    seg.forward(remote, 24)
+    man = apc.APCManager(num_blocks=8, block_size=16)
+    stash = {"full_ids": list(range(16)), "gen": list(range(100, 108)), "extra_hash": 0,
+             "mode": "exact", "manager": man, "render_ctx": None, "snap_ok": True}
+    gb = GenerationBatch.empty(model=None, sampler=None, stop_criteria=None)
+    gb.uids, gb.max_tokens, gb._num_tokens = [7, 8], [64, 64], [0, 0]
+    gb.prompt_cache = [_batch_kv(2, 24), remote]
+    gb._kq_apc_retire_rows = {8: stash}
+    n_ops = len(seg.ops)
+    gb.filter([0])
+    assert seg.names()[n_ops:] == ["CACHE_CLONE", "CACHE_FILTER"]
+    assert seg.ops[n_ops][2] == {"snapshot": True, "row": 1}
+    (entry,) = man._exact_cache.values()
+    assert entry.prompt_cache[0].offset == 24
+    assert type(entry.prompt_cache[1]) is RemoteSegmentCache
+
+
+def test_a_row_view_makes_no_cache_and_copies_only_as_a_snapshot():
+    seg = FakeSegment()
+    live = _live(seg, 8)
+    n_ops = len(seg.ops)
+    view = live[2]._row_view(0)
+    assert view.extract(0) is view and view.size() == 8 and not view.empty()
+    with pytest.raises(TypeError):
+        view.ensure()
+    with pytest.raises(TypeError):
+        copy.deepcopy(view)
+    with pytest.raises(ClusterCacheMiss):
+        view.prefix_cache_clone(min_capacity_tokens=10)
+    assert seg.names()[n_ops:] == []
+    del view
+    gc.collect()
+    assert seg.freed == []
