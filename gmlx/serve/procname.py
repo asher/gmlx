@@ -240,8 +240,8 @@ def _copy_stub(dest: Path, stamp: Path | None = None, mark: Path | None = None) 
     TCC grants (microphone, notifications) keyed to it. Either way the
     runtime-lib symlink is (re)ensured - see :func:`_link_runtime_lib`.
     A process that runs ``dest`` itself copies nothing. ``mark``, when
-    given and missing, is written empty before the copy. Returns True when
-    the file was (re)written."""
+    given and missing, is written empty before the copy, and removed again
+    when the copy fails. Returns True when the file was (re)written."""
     src = _stub_path()
     if _same_file(src, dest):
         return False
@@ -254,9 +254,17 @@ def _copy_stub(dest: Path, stamp: Path | None = None, mark: Path | None = None) 
             return False
     except OSError:
         pass
-    if mark is not None and not mark.exists():
+    marked = mark is not None and not mark.exists()
+    if marked:
         _atomic_write(mark, "")
-    _atomic_write(dest, Path(src).read_bytes(), mode=0o755)
+    try:
+        _atomic_write(dest, Path(src).read_bytes(), mode=0o755)
+    except BaseException:
+        # ``dest`` is as it was, so the mark this call wrote goes too.
+        if marked:
+            with contextlib.suppress(OSError):
+                mark.unlink()
+        raise
     stamp.write_text(want)
     _link_runtime_lib(dest, src)
     return True
@@ -678,7 +686,9 @@ def _menubar_bundle(cluster: bool | None) -> tuple[str | None, bool]:
         want = (hashlib.sha256(info.encode()).hexdigest() + " "
                 + (src.read_text() if src.exists() else "") + " " + tramp)
         try:
-            same = signed.read_text() == want
+            # An unsigned stamp beside a matching signed one is a sign cut
+            # short after a copy: the copy is not the signed executable.
+            same = signed.read_text() == want and not unsigned.exists()
         except OSError:
             same = False
         if (not same and not copied and not lan and on_disk == info
