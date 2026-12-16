@@ -66,6 +66,15 @@ _KEEP_OPTS = tuple((opt, value) for opt, value in (
 _ACCEPT_RETRY = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
 
 
+_GONE = "the peer stopped answering (no reply to keepalive probes or resent bytes)"
+
+
+def _gone(e: BaseException) -> bool:
+    """Whether a timeout is the kernel's end of a link to a silent peer
+    (ETIMEDOUT), not a settimeout wait that ran out."""
+    return getattr(e, "errno", None) == errno.ETIMEDOUT
+
+
 class Conn(abc.ABC):
     """One connection. ``deadline`` is an absolute time on the monotonic
     clock for the whole frame, None for none. ``stall_s`` bounds each gap
@@ -259,7 +268,7 @@ class TcpConn(Conn):
             self.close()
             raise
         except TimeoutError as e:
-            self._fail("timed out sending a frame", e)
+            self._fail(_GONE if _gone(e) else "timed out sending a frame", e)
         except OSError as e:
             self._fail(f"send failed: {e}", e)
         except (OverflowError, ValueError) as e:     # a wait settimeout refuses
@@ -273,8 +282,8 @@ class TcpConn(Conn):
                                       "waiting for a reply", self.peer))
         try:
             k = self._sock.recv_into(part, min(len(part), IO_MAX))
-        except TimeoutError:
-            if started[0] and stall_s is not None and (
+        except TimeoutError as e:
+            if not _gone(e) and started[0] and stall_s is not None and (
                     deadline is None or time.monotonic() < deadline):
                 raise ClusterLinkError(
                     f"{self.peer}: no byte for {stall_s:g} s inside a frame",
@@ -339,7 +348,7 @@ class TcpConn(Conn):
                 e.peer = self.peer
             raise
         except TimeoutError as e:
-            self._fail("no frame before the deadline", e)
+            self._fail(_GONE if _gone(e) else "no frame before the deadline", e)
         except OSError as e:
             self._fail(f"receive failed: {e}", e)
         except MemoryError as e:

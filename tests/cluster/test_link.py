@@ -3,8 +3,10 @@ refusals, the request lock, CONTINUE frames and the deadlines. The
 deadline arithmetic runs on synthetic times. CPU only."""
 from __future__ import annotations
 
+import errno
 import gc
 import logging
+import os
 import mmap
 import queue
 import socket
@@ -516,6 +518,47 @@ def test_the_wait_for_a_first_byte_takes_no_stall_limit():
             conn.recv(deadline=time.monotonic() + 0.5, stall_s=0.05)
     finally:
         other.close()
+
+
+class _SilentPeerSocket:
+    """A socket whose kernel gave up on the peer: keepalive probes or
+    resent bytes went unanswered (ETIMEDOUT)."""
+
+    def __init__(self, first: int = 0):
+        self.first = first
+
+    def settimeout(self, value):
+        pass
+
+    def recv_into(self, buf, n):
+        if self.first:
+            k, self.first = self.first, 0
+            buf[:k] = P.to_bytes(P.Frame(op=Op.PING, seq=1))[:k]
+            return k
+        raise TimeoutError(errno.ETIMEDOUT, os.strerror(errno.ETIMEDOUT))
+
+    def sendmsg(self, bufs):
+        raise TimeoutError(errno.ETIMEDOUT, os.strerror(errno.ETIMEDOUT))
+
+    def shutdown(self, how):
+        pass
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize("first", [0, 10])
+def test_a_peer_that_stops_answering_reads_as_gone_not_as_a_deadline(first):
+    """A session with no deadline that keepalive ends says the peer
+    stopped answering, before a frame and inside one."""
+    conn = TcpConn(_SilentPeerSocket(first), "beta")
+    with pytest.raises(ClusterLinkError, match="the peer stopped answering") as err:
+        conn.recv(deadline=None, stall_s=5.0)
+    assert "deadline" not in str(err.value) and "no byte" not in str(err.value)
+    assert conn.closed
+    conn = TcpConn(_SilentPeerSocket(), "beta")
+    with pytest.raises(ClusterLinkError, match="the peer stopped answering"):
+        conn.send(P.Frame(op=Op.PING, seq=1), deadline=None)
 
 
 def test_a_send_the_peer_stops_reading_fails_at_the_stall_limit():
