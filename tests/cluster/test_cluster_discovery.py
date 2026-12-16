@@ -236,10 +236,17 @@ def test_an_advert_stop_keeps_to_its_time(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "_TIED", "trap '' TERM; \"$0\" & exec sleep 600")
     adv = discovery.advertise("studio", 8790, "bridge0", {})
     pid, _ = _pid_of(tmp_path)
+    waits, real_wait = [], adv.proc.wait
+
+    def wait(timeout=None):
+        waits.append(timeout)
+        return real_wait(timeout)
+    adv.proc.wait = wait
     try:
-        t0 = time.monotonic()
         adv.stop(1.0)
-        assert time.monotonic() - t0 < 10 and adv.proc.returncode is not None
+        assert adv.proc.returncode is not None
+        # Every wait before the SIGKILL is held to the stop's time in all.
+        assert waits[-1] is None and sum(waits[:-1]) <= 1.0
     finally:
         os.kill(pid, signal.SIGKILL)
         adv.proc.kill()
