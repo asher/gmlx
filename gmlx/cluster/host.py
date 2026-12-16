@@ -58,7 +58,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from . import protocol
 from .errors import ClusterLinkError, ClusterRefusal, Status
@@ -1040,7 +1040,8 @@ def _file_size(path: str) -> int | None:
         return None
 
 
-def resolve_in(dirs) -> Callable[[str, str], str | None]:
+def resolve_in(dirs: "Iterable[str] | Callable[[], Iterable[str]]"
+               ) -> Callable[[str, str], str | None]:
     """A resolver for :class:`Hosting`: the file named ``name`` in one of
     ``dirs`` whose identity is ``identity``, or None. ``dirs`` is a list,
     or a call that gives the folders at each lookup. A name with a path
