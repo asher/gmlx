@@ -32,10 +32,10 @@ on every launch would silently revoke the user's grants on every restart.
 Hence the sidecar stamp in :func:`_copy_stub`, by which the copy is rewritten
 only when the source stub itself changed (an interpreter upgrade, which has
 to prompt again), and the bundle's signature stamp in :func:`menubar_bundle`,
-which signs again only when the Info.plist, the executable or the
-trampoline changed. Only the service install writes the trampoline
-(:func:`agent_trampoline`), so the menu bar raised from another venv
-leaves it and the signature as they are.
+which signs again only when the Info.plist or the executable changed,
+or, with the cluster's keys, the trampoline. Only the service install
+writes the trampoline (:func:`agent_trampoline`), so the menu bar raised
+from another venv leaves it and the signature as they are.
 """
 from __future__ import annotations
 
@@ -192,6 +192,8 @@ def _link_runtime_lib(dest: Path, src: str) -> None:
     TCC-keyed CDHash - untouched."""
     target = Path(src).parent.parent / "lib"
     link = dest.parent.parent / "lib"
+    if os.path.realpath(link.parent) == os.path.realpath(target.parent):
+        return                       # the copy is its own source
     if link.is_symlink():
         if target.is_dir() and os.readlink(link) == str(target):
             return
@@ -222,7 +224,14 @@ def _atomic_write(dest: Path, data, *, mode: int | None = None) -> None:
         raise
 
 
-def _copy_stub(dest: Path, stamp: Path | None = None) -> bool:
+def _same_file(a, b) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _copy_stub(dest: Path, stamp: Path | None = None, mark: Path | None = None) -> bool:
     """Place a current copy of the interpreter stub at ``dest``. Skips the
     copy when one from this exact stub is already there, judged by a sidecar
     stamp of the source's identity - not by the copy's own size/mtime, which
@@ -230,8 +239,12 @@ def _copy_stub(dest: Path, stamp: Path | None = None) -> bool:
     would give the binary a fresh CDHash each time and silently revoke the
     TCC grants (microphone, notifications) keyed to it. Either way the
     runtime-lib symlink is (re)ensured - see :func:`_link_runtime_lib`.
-    Returns True when the file was (re)written."""
+    A process that runs ``dest`` itself copies nothing. ``mark``, when
+    given and missing, is written empty before the copy. Returns True when
+    the file was (re)written."""
     src = _stub_path()
+    if _same_file(src, dest):
+        return False
     st = os.stat(src)
     stamp = stamp or dest.with_name(dest.name + ".src")
     want = f"{src} {st.st_size} {st.st_mtime}"
@@ -241,6 +254,8 @@ def _copy_stub(dest: Path, stamp: Path | None = None) -> bool:
             return False
     except OSError:
         pass
+    if mark is not None and not mark.exists():
+        _atomic_write(mark, "")
     _atomic_write(dest, Path(src).read_bytes(), mode=0o755)
     stamp.write_text(want)
     _link_runtime_lib(dest, src)
@@ -466,8 +481,8 @@ def _sign_in_stage(exe: Path, script: bytes | None, info: str | None = None,
     the signed copy. The bundle's own trampoline is signed in place, as
     the same text signs the same, and its text is never written here: a
     service install that writes a new one while this signs keeps it, and
-    the next launch signs the bundle again. Returns None once signed, else
-    why not."""
+    signs it alone or, with the cluster's keys, has the next launch sign
+    the bundle again. Returns None once signed, else why not."""
     contents = exe.parent.parent
     base = contents.parent.parent
     now = time.time()
@@ -539,6 +554,13 @@ def _bundle_exe() -> Path:
     return _app_dir() / f"{PROC_NAME}.app" / "Contents" / "MacOS" / PROC_NAME
 
 
+def runs_bundle() -> bool:
+    """Whether this process runs the gmlx.app bundle's executable, as the
+    menu bar does. Its loaded executable is then no interpreter stub to
+    build the bundle from."""
+    return sys.platform == "darwin" and _same_file(_stub_path(), _bundle_exe())
+
+
 def cluster_keys_in_bundle() -> bool:
     """Whether the gmlx.app bundle's Info.plist on disk has the cluster's
     keys."""
@@ -592,12 +614,14 @@ def menubar_bundle(cluster: bool | None = None) -> str | None:
     store says later. A bundle without them that an earlier gmlx signed
     keeps its signature.
 
-    The bundle is signed again whenever its Info.plist, executable or
-    trampoline changed since its last signature, by a stamp beside the
-    bundle: the signature binds all three, so a bundle where one changed
-    alone would not verify. It seals the trampoline on disk as it is,
-    and writes none (:func:`agent_trampoline` does). A new signature has
-    a new CDHash, so the TCC grants keyed to it are asked for once more.
+    The bundle is signed again whenever its Info.plist or executable
+    changed since its last signature, and with the cluster's keys its
+    trampoline too, by a stamp beside the bundle. It seals the trampoline
+    on disk as it is, and writes none (:func:`agent_trampoline` does,
+    and signs a new one alone while the plist has no cluster keys). A
+    new signature has a new CDHash, so the TCC grants keyed to it are
+    asked for once more. In the bundle's own process, as the menu bar
+    runs, this changes nothing and gives the bundle's executable.
 
     The executable takes its own LC_UUID in a staging copy that is signed
     and then renamed into place (:func:`_sign_in_stage`). Where codesign
@@ -608,12 +632,19 @@ def menubar_bundle(cluster: bool | None = None) -> str | None:
     without signing until codesign, gmlx, the stub, the plist or the
     trampoline changes, the service is installed again, or the stamp's
     age, past or ahead of the clock, reaches _RETRY_S."""
+    return _menubar_bundle(cluster)[0]
+
+
+def _menubar_bundle(cluster: bool | None) -> tuple[str | None, bool]:
+    """:func:`menubar_bundle`, and whether it signed the trampoline."""
     global _VERIFY_LOGGED
 
     if sys.platform != "darwin":
-        return None
+        return None, False
     try:
         exe = _bundle_exe()
+        if runs_bundle():
+            return str(exe), False
         contents = exe.parent.parent
         base = contents.parent.parent
         plist = contents / "Info.plist"
@@ -633,12 +664,17 @@ def menubar_bundle(cluster: bool | None = None) -> str | None:
         src = base / f"{PROC_NAME}.app.src"
         signed = base / f"{PROC_NAME}.app.signed"
         unsigned = base / f"{PROC_NAME}.app.unsigned"
-        copied = _copy_stub(exe, stamp=src)
+        # A sign cut short leaves the unsigned stamp, so the bundle is
+        # never taken for one an earlier gmlx signed.
+        copied = _copy_stub(exe, stamp=src, mark=unsigned)
         try:
             script = (exe.parent / f"{PROC_NAME}-agent").read_bytes()
         except FileNotFoundError:
             script = None
-        tramp = hashlib.sha256(script).hexdigest() if script is not None else "none"
+        # Without the cluster's keys, as before them, a new trampoline is
+        # signed alone (agent_trampoline) and the bundle keeps its signature.
+        tramp = (hashlib.sha256(script).hexdigest() if script is not None else "none"
+                 ) if lan else "-"
         want = (hashlib.sha256(info.encode()).hexdigest() + " "
                 + (src.read_text() if src.exists() else "") + " " + tramp)
         try:
@@ -651,6 +687,7 @@ def menubar_bundle(cluster: bool | None = None) -> str | None:
             # this stub: a new signature would only ask for its grants again.
             _atomic_write(signed, want)
             same = True
+        sealed = False
         if copied or not same:
             key = f"{want} {_codesign_id()} {_gmlx_version()}"
             try:
@@ -663,9 +700,8 @@ def menubar_bundle(cluster: bool | None = None) -> str | None:
                 runs, why = last[1] == "runs", last[2]
             else:
                 if not unsigned.exists():
-                    # A sign cut short leaves this, so the bundle is never
-                    # taken for one an earlier gmlx signed.
                     _atomic_write(unsigned, "")
+                sealed = script is not None
                 why = _sign_in_stage(exe, script, info, own=lan)
                 if why is None:
                     unsigned.unlink(missing_ok=True)
@@ -685,20 +721,22 @@ def menubar_bundle(cluster: bool | None = None) -> str | None:
                                  "interpreter as copied, and macOS may not name gmlx in "
                                  "its prompts", PROC_NAME, why)
                 if not runs:
-                    return None
+                    return None, sealed
         _retire_cache_bundle()
-        return str(exe)
+        return str(exe), sealed
     except OSError:
-        return None
+        return None, False
 
 
 def agent_trampoline(cluster: bool | None = None) -> str | None:
     """A signed sh trampoline inside gmlx.app that execs the bundle binary
     with the plist's arguments, which launchd agents name in their
     ProgramArguments; None on other systems or on a failure. It is
-    written into the bundle, which :func:`menubar_bundle` then signs, so
-    the bundle's one seal holds it. Two attribution systems key on two
-    different things, and the trampoline is what satisfies both:
+    written into the bundle. With the cluster's keys in the plist,
+    :func:`menubar_bundle` then signs the bundle, so its one seal holds
+    it; without them a new trampoline is signed alone and the bundle
+    keeps its signature and its TCC grants. Two attribution systems key
+    on two different things, and the trampoline is what satisfies both:
 
     - Login Items (BTM) names an agent after the plist's executable. The
       venv python there reads as a "Python" login item; a script inside
@@ -741,8 +779,16 @@ def agent_trampoline(cluster: bool | None = None) -> str | None:
     with contextlib.suppress(OSError):
         if unsigned.exists():
             _atomic_write(unsigned, "")
-    if menubar_bundle(cluster) is None:
+    exe_path, sealed = _menubar_bundle(cluster)
+    if exe_path is None:
         return None
+    if not same and not sealed:
+        # A script's signature lives in its xattrs, so this never touches
+        # the exe's TCC-keyed CDHash.
+        with contextlib.suppress(Exception):
+            subprocess.run([_CODESIGN, "-s", "-", "-f", str(script)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=_CODESIGN_TIMEOUT, check=False)
     return str(script) if script.is_file() else None
 
 

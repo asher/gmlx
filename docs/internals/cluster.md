@@ -377,9 +377,13 @@ agents' trampoline, `Contents/MacOS/gmlx-agent`, is written only by the
 service install and its reinstall (`agent_trampoline`), with the
 interpreter of the venv that installs it. `menubar_bundle`, which every
 menu bar launch calls, writes none. The bundle is signed again whenever
-the plist, the stub or the trampoline file changed since its last
-signature (the `gmlx.app.signed` stamp beside the bundle holds a hash of
-each), since the signature binds all three. `_sign_in_stage` builds the
+the plist or the stub changed since its last signature, and with the
+cluster's keys the trampoline file too (the `gmlx.app.signed` stamp
+beside the bundle holds a hash of each). Without the keys a service
+install that writes a new trampoline signs the script alone, as before
+the cluster, so the app keeps its CDHash. In the bundle's own process,
+as the menu bar runs, `menubar_bundle` changes nothing: the executable
+loaded there is the app's, not an interpreter stub. `_sign_in_stage` builds the
 bundle again in a `gmlx.app.stage.*` folder beside it, from the stub,
 the plist and the trampoline's text; patches the staged executable's
 UUID when the plist has the cluster's keys; signs the staged trampoline, the bundle's own trampoline in place
@@ -431,7 +435,8 @@ not bound to 127.0.0.1, as `auto_target` reads an explicit `--port` as
 as `gmlx restart` refuses it (`cli._after_first_pairing`). A terminal
 `gmlx serve` writes no runfile, so one line always covers it.
 `gmlx restart` builds the menu bar app again before it stops the
-server. When that adds the keys, the refresh says macOS asks only if
+server; the menu bar's Restart item runs the same restart in the app's
+own process and leaves the app as it is. When that adds the keys, the refresh says macOS asks only if
 the sign worked (`procname.bundle_sign_failure`), and names the restart
 of a live menu bar: the agent's `launchctl kickstart -k`, or
 `gmlx launch menubar --stop` and then `gmlx launch menubar` for one a
