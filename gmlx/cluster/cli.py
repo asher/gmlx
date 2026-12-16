@@ -714,8 +714,10 @@ def _after_first_pairing(config_path: str | None) -> None:
     """After this Mac's first pairing: give the gmlx app the cluster's
     Local Network keys (``lifecycle.refresh_menubar_bundle``), and name
     the restart each gmlx server running on this Mac needs to start its
-    cluster. A server reads the pairing store at its start. A ``gmlx
-    serve`` in a terminal writes no runfile, so one line always covers it."""
+    cluster. A server reads the pairing store at its start; one whose
+    ``GET /v1/cluster`` says its cluster runs, or is off for a reason
+    other than no peer paired, needs none. A ``gmlx serve`` in a
+    terminal writes no runfile, so one line always covers it."""
     import contextlib
     import os
 
@@ -730,6 +732,13 @@ def _after_first_pairing(config_path: str | None) -> None:
         live = []
     for run in live:
         host, port = run.get("host") or "127.0.0.1", int(run.get("port") or 0)
+        try:
+            state = _cluster_of(host, port, _config_api_key(_run_config(run)))
+        except Exception:  # noqa: BLE001 - a server that does not say is named
+            state = None
+        if state is not None and (state["enabled"]
+                                  or state["reason"] != "no peer is paired"):
+            continue
         if run.get("managed_by") == "launchd":
             label = run.get("label") or lifecycle._label(host, port)
             how = f"launchctl kickstart -k gui/{os.getuid()}/{label}"
@@ -739,6 +748,33 @@ def _after_first_pairing(config_path: str | None) -> None:
               f"cluster: {how}")
     print("if a gmlx serve runs in a terminal, stop it and start it again so it starts its "
           "cluster")
+
+
+def _config_api_key(path) -> str | None:
+    """The ``api_key`` of the config at ``path``, or None when there is
+    none or it does not read."""
+    if not path:
+        return None
+    try:
+        from gmlx.config import load_cli_config
+
+        cfg, _path = load_cli_config(str(path))
+    except Exception:  # noqa: BLE001 - a config that does not read sends no key
+        return None
+    key = getattr(cfg, "api_key", None) if cfg is not None else None
+    return key if isinstance(key, str) and key else None
+
+
+def _run_config(run: dict) -> str | None:
+    """The config the server of runfile ``run`` started from, as an
+    absolute path, or None when gmlx cannot place it. A relative path is
+    never read from this command's own folder."""
+    import os
+
+    from gmlx.serve import lifecycle
+
+    path = lifecycle.run_config_path(run)
+    return path if path and os.path.isabs(path) else None
 
 
 def _restart_command(host: str, port: int) -> str:

@@ -548,6 +548,20 @@ def cluster_keys_in_bundle() -> bool:
         return False
 
 
+def bundle_sign_failure() -> str | None:
+    """Why the gmlx.app bundle on disk is not signed, as the last
+    :func:`menubar_bundle` recorded it, or None when it is signed."""
+    base = _app_dir()
+    unsigned = base / f"{PROC_NAME}.app.unsigned"
+    try:
+        why = unsigned.read_text().split("\n", 2)
+    except OSError:
+        why = None
+    if why is None and (base / f"{PROC_NAME}.app.signed").exists():
+        return None
+    return (why[2].strip() if why and len(why) == 3 else "") or "no reason recorded"
+
+
 def menubar_bundle_exists() -> bool:
     """Whether the gmlx.app bundle is on disk."""
     return (_bundle_exe().parent.parent / "Info.plist").exists() or _bundle_exe().exists()

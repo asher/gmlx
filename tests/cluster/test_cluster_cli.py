@@ -1234,26 +1234,45 @@ _TERMINAL_LINE = ("if a gmlx serve runs in a terminal, stop it and start it agai
 
 def test_the_first_pairing_names_each_server_s_restart(monkeypatch, capsys, tmp_path,
                                                        _no_local_server):
-    """Each managed server on this Mac is named with the command that
-    starts its cluster: gmlx restart, or for a launchd server the launchctl
-    kickstart alone (gmlx restart refuses it). No server is signalled or
-    reloaded. A terminal gmlx serve writes no runfile, so one line always
-    covers it. The gmlx app is built again with the config's
+    """Each managed server on this Mac whose cluster waits for a paired
+    peer, or that does not say, is named with the command that starts its
+    cluster: gmlx restart, or for a launchd server the launchctl kickstart
+    alone (gmlx restart refuses it). A server whose cluster runs, or is off
+    by its config or the environment, is not named. No server is
+    signalled or reloaded. A terminal gmlx serve writes no runfile, so one
+    line always covers it. The gmlx app is built again with the config's
     cluster.enabled."""
+    import json
+
     from gmlx.serve import lifecycle
 
-    built, signalled = [], []
+    built, signalled, asked = [], [], []
+    keyed = tmp_path / "keyed.yaml"
+    keyed.write_text(json.dumps({"server": {"api_key": "sk-test"}}))
+    states = {8080: {"enabled": False, "reason": "no peer is paired"}, 8081: None,
+              8082: {"enabled": True, "reason": None},
+              8083: {"enabled": False, "reason": "cluster.enabled is false"},
+              8084: {"enabled": False, "reason": "GMLX_CLUSTER=0"}}
+
+    def cluster_of(host, port, api_key=None):
+        asked.append((port, api_key))
+        return None if states[port] is None else {"url": f"{host}:{port}", **states[port]}
+
+    monkeypatch.setattr(cli, "_cluster_of", cluster_of)
     monkeypatch.setattr(lifecycle, "refresh_menubar_bundle", built.append)
     monkeypatch.setattr(lifecycle, "reload_config", signalled.append)
     monkeypatch.setattr(lifecycle, "reload_over_http", signalled.append)
     monkeypatch.setattr(lifecycle, "classify_runs", lambda: (
-        [{"host": "127.0.0.1", "port": 8080, "pid": 41, "config_abspath": "/c/gmlx.yaml"},
+        [{"host": "127.0.0.1", "port": 8080, "pid": 41, "config_abspath": str(keyed)},
          {"host": "::", "port": 8081, "managed_by": "launchd",
-          "label": "com.gmlx.serve.server.x"}], []))
+          "label": "com.gmlx.serve.server.x"},
+         *({"host": "127.0.0.1", "port": p, "pid": p} for p in (8082, 8083, 8084))], []))
     config = _config(tmp_path, enabled=True)
     _no_local_server["after"](config)
     out = capsys.readouterr().out
     assert built == [True] and signalled == []
+    assert asked == [(8080, "sk-test"), (8081, None), (8082, None), (8083, None),
+                     (8084, None)]
     assert out == ("restart the gmlx server at 127.0.0.1:8080 so it starts its cluster: "
                    "gmlx restart --port 8080\n"
                    "restart the gmlx server at [::]:8081 so it starts its cluster: "
@@ -1275,6 +1294,7 @@ def test_a_failed_app_build_still_names_each_server_s_restart(monkeypatch, capsy
         raise ValueError("bad plist")
 
     monkeypatch.setattr(lifecycle, "refresh_menubar_bundle", fail)
+    monkeypatch.setattr(cli, "_cluster_of", lambda host, port, api_key=None: None)
     monkeypatch.setattr(lifecycle, "classify_runs", lambda: (
         [{"host": "127.0.0.1", "port": 8080, "pid": 41}], []))
     _no_local_server["after"](None)

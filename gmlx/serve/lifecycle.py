@@ -951,7 +951,8 @@ def refresh_menubar_bundle(cluster: bool | None = None, out=None) -> None:
     """Build the gmlx.app bundle again where it changed (see
     procname.menubar_bundle), for a server restart: a live menu bar skips
     it at a start. When this gives the bundle the cluster's keys, say when
-    macOS asks for its permissions. A Mac with no bundle gets none here:
+    macOS asks for its permissions and how to restart a live menu bar, or
+    that the sign failed. A Mac with no bundle gets none here:
     the menu bar builds it at its first start."""
     if sys.platform != "darwin" or not procname.menubar_bundle_exists():
         return
@@ -960,12 +961,23 @@ def refresh_menubar_bundle(cluster: bool | None = None, out=None) -> None:
     procname.menubar_bundle(cluster)
     if had or not procname.cluster_keys_in_bundle():
         return
+    why = procname.bundle_sign_failure()
+    if why is not None:
+        print(f"the gmlx app took the local network keys but could not be signed ({why}); "
+              "until a later start signs it, macOS may not name gmlx in its prompts",
+              file=out)
+        return
     print("the gmlx app can now use the local network. macOS asks to allow it, and once more "
           "for the microphone and notifications, the next time the gmlx menu bar starts",
           file=out)
-    if menubar_alive() and menubar_agent_loaded():
+    if not menubar_alive():
+        return
+    if menubar_agent_loaded():
         print("  restart the menu bar now with: launchctl kickstart -k "
               f"gui/{os.getuid()}/{MENUBAR_AGENT_LABEL}", file=out)
+    else:
+        print("  restart the menu bar now with: gmlx launch menubar --stop, then "
+              "gmlx launch menubar", file=out)
 
 
 def start_menubar(*, extra: list | None = None, auto: bool = False,

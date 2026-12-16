@@ -424,13 +424,18 @@ nothing: at each reload (`POST /v1/reload` or SIGHUP) it reads the store
 again (`patches.cluster.recheck`) and starts its cluster once a peer is
 paired. The first pairing on a Mac signals no server: it builds the menu
 bar app again (`lifecycle.refresh_menubar_bundle`) and names each live
-runfile's server with `gmlx restart --port N` (`--host H` when it is
+runfile's server whose `GET /v1/cluster` does not answer or says "no
+peer is paired" with `gmlx restart --port N` (`--host H` when it is
 not bound to 127.0.0.1, as `auto_target` reads an explicit `--port` as
 127.0.0.1), and a launchd one with its `launchctl kickstart -k` alone,
 as `gmlx restart` refuses it (`cli._after_first_pairing`). A terminal
 `gmlx serve` writes no runfile, so one line always covers it.
 `gmlx restart` builds the menu bar app again before it stops the
-server. Both leave a Mac with no gmlx.app on disk without one. `gmlx cluster status`, when a peer is paired, asks the server
+server. When that adds the keys, the refresh says macOS asks only if
+the sign worked (`procname.bundle_sign_failure`), and names the restart
+of a live menu bar: the agent's `launchctl kickstart -k`, or
+`gmlx launch menubar --stop` and then `gmlx launch menubar` for one a
+serve or launch raised, which `gmlx restart` keeps up. Both leave a Mac with no gmlx.app on disk without one. `gmlx cluster status`, when a peer is paired, asks the server
 for its `GET /v1/cluster` and shows its reason when its cluster is off. A port another process holds leaves the cluster
 off in this one, with one line, and a `ServeNode` whose `reason()` says
 why. While `gmlx cluster pair` waits for its code, it notes its pid,

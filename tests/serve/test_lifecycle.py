@@ -794,6 +794,39 @@ def test_the_refresh_that_adds_the_cluster_keys_says_when_macos_asks(monkeypatch
     assert capsys.readouterr().out == "" and signs == [True]
 
 
+def test_a_detached_menu_bar_is_named_with_its_own_restart(monkeypatch, tmp_path, capsys):
+    """A menu bar a serve or launch raised, not the launchd agent, keeps the
+    old app through gmlx restart: the refresh names how to restart it."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    _main_made_bundle(monkeypatch, tmp_path, service=False)
+    monkeypatch.setattr(lc, "menubar_alive", lambda: True)
+    monkeypatch.setattr(lc, "menubar_agent_loaded", lambda: False)
+    _REFRESH(True)
+    assert capsys.readouterr().out.endswith(
+        "the next time the gmlx menu bar starts\n"
+        "  restart the menu bar now with: gmlx launch menubar --stop, then "
+        "gmlx launch menubar\n")
+
+
+def test_a_refresh_whose_sign_fails_does_not_say_macos_asks(monkeypatch, tmp_path, capsys):
+    """The keys are in the plist but the sign failed, so the app runs the
+    stub as copied: the refresh says so, not that macOS asks."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    exe, _signs = _main_made_bundle(monkeypatch, tmp_path)
+    monkeypatch.setattr(lc.procname, "_sign_in_stage",
+                        lambda exe, script, info=None, own=True: "codesign is missing")
+    monkeypatch.setattr(lc.procname, "_runs", lambda exe: True)
+    monkeypatch.setattr(lc, "menubar_alive", lambda: True)
+    monkeypatch.setattr(lc, "menubar_agent_loaded", lambda: True)
+    _REFRESH(True)
+    assert lc.procname.cluster_keys_in_bundle()
+    assert capsys.readouterr().out == (
+        "the gmlx app took the local network keys but could not be signed (codesign is "
+        "missing); until a later start signs it, macOS may not name gmlx in its prompts\n")
+
+
 def test_a_bundle_that_does_not_verify_is_logged_once(monkeypatch, tmp_path, caplog):
     if sys.platform != "darwin":
         pytest.skip("bundle is macOS-only")
