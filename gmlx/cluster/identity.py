@@ -10,9 +10,12 @@ link. Two with the same versions and different source link only under
 copied model code among them, and those decide which tensors a segment
 holds and what its layers compute.
 
-A GGUF's identity is a sha256 of its tensor table, its shard sizes and
-sixteen 64 KiB probes of its data, so two Macs can tell they hold the same
-file without reading all of it.
+A GGUF's identity is a sha256 of each shard's header (its metadata and
+tensor table, every byte before the data), its shard sizes and sixteen
+64 KiB probes of its data, so two Macs can tell they hold the same file
+without reading all of it. A follower builds its layers from its own
+copy's metadata, so two copies whose metadata differ in any byte are two
+files, even when their sizes, tensors and data are equal.
 """
 from __future__ import annotations
 
@@ -280,7 +283,7 @@ def version_refusal(mine: dict, theirs: dict, *, skew_ok: bool | None = None
 
 
 def gguf_identity(path: str) -> str:
-    """sha256 of the tensor table, the shard sizes and sixteen 64 KiB data
+    """sha256 of the headers, the shard sizes and sixteen 64 KiB data
     probes of a (possibly split) GGUF."""
     from gmlx.load.preflight import find_split_shards
 
@@ -293,14 +296,15 @@ def shards_identity(shards) -> str:
     checked before it takes its name."""
     from gmlx.load.headerscan import scan_gguf
 
-    h = hashlib.sha256(b"gmlx-gguf-identity-v1\n")
+    h = hashlib.sha256(b"gmlx-gguf-identity-v2\n")
     spans = []
     for shard in shards:
         scan = scan_gguf(shard, array_limit=0)
-        h.update(f"shard {scan.size} {scan.n_tensors}\n".encode())
+        h.update(f"shard {scan.size} {scan.n_tensors} {scan.data_offset}\n".encode())
         for t in scan.tensors:
             shape = ",".join(str(d) for d in t.shape)
             h.update(f"{t.name}\0{t.type_name}\0{shape}\0{t.offset}\0{t.nbytes}\n".encode())
+        _hash_span(h, shard, 0, min(scan.data_offset, scan.size))
         if scan.size > scan.data_offset:
             spans.append((shard, scan.data_offset, scan.size))
     total = sum(end - start for _, start, end in spans)
@@ -344,6 +348,19 @@ def file_identity(path: str) -> str | None:
             _KNOWN.pop(next(iter(_KNOWN)))
         _KNOWN[key] = got
     return got
+
+
+def _hash_span(h, path: str, start: int, end: int, chunk: int = 1 << 20) -> None:
+    """Feed bytes ``start`` to ``end`` of ``path`` into ``h``."""
+    with open(path, "rb") as f:
+        f.seek(start)
+        left = end - start
+        while left > 0:
+            data = f.read(min(chunk, left))
+            if not data:
+                raise OSError(f"{path} ended {left} bytes before its data")
+            h.update(data)
+            left -= len(data)
 
 
 def _probe(spans, at: int) -> bytes:

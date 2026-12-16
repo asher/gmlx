@@ -196,8 +196,8 @@ stops, from a dropped cable or Ctrl-C, resumes when you run the same
 command again: the other Mac reads the part back against those CRC-32s
 and resumes from its first damaged block. `gmlx cluster status` there
 lists the part files of pushes that did not finish. The file takes its
-name once its tensor table, size and sampled data match the copy on
-this Mac. When the other Mac holds the same GGUF, in the push folder or
+name once its header, size and sampled data match the copy on this
+Mac. When the other Mac holds the same GGUF, in the push folder or
 any of its `model_dirs`, nothing is sent. A push never overwrites a
 file: when a file of that name in the push folder holds another GGUF,
 the push is refused. Nor does a push change what a model the other
@@ -329,8 +329,9 @@ the reason.
 
 Each paired Mac reads its own copy of the GGUF. It looks for the file by
 name in its `push_dir`, its `model_dirs` and the folder of each model in
-its config, and takes it only when its tensor table, size and sampled
-data match the copy on the Mac that asks.
+its config, and takes it only when its header, size and sampled data
+match the copy on the Mac that asks. The header holds the metadata and
+the tensor table, so a copy whose metadata was edited is another file.
 
 Some settings keep a model on one Mac: `stream:`, `speculative: true`,
 adapters, `kv_bits` or `kv_quant_scheme`, `asr`, and an `mmproj` of a
