@@ -590,8 +590,14 @@ def anchor_exact_lookup(
         n = len(ids)
         idx = _anchor_index(manager)
         best_key = None
+        # The keys after the best match, for a failed copy to restore its
+        # LRU place: the refresh below loses the order, and other drops
+        # move positions, so they are gathered on the one walk.
+        later: list = []
         with manager.lock:
             for key in idx:
+                if best_key is not None:
+                    later.append(key)
                 kids, kh = key
                 p = len(kids)
                 if (kh != int(salt_at(extra_hash, p))
@@ -599,12 +605,10 @@ def anchor_exact_lookup(
                         or ids[:p] != kids):
                     continue
                 if best_key is None or p > len(best_key[0]):
-                    best_key = key
+                    best_key, later = key, []
             if best_key is None:
                 return None, 0
             entry = idx[best_key]
-            keys = list(idx)
-            later = keys[keys.index(best_key) + 1:]
             idx.move_to_end(best_key)
         from gmlx._vendor.mlx_vlm import apc as _apc
         try:
