@@ -42,6 +42,7 @@ from . import protocol
 from .ledger import HopLedger, stage_of
 from .cache import SegmentRef, drop_evicted_prefix_entries, mark_evicted
 from .errors import CLOSING, ClusterLinkError, ClusterProtocolError, ClusterRemoteError, Status
+from .placement import MAX_PEER_BYTES
 from .protocol import Op
 
 _log = logging.getLogger(__name__)
@@ -166,6 +167,15 @@ def _prefix_op(op: int, meta: dict) -> bool:
     return op in (Op.CACHE_RESERVE, Op.CACHE_MERGE)
 
 
+def _headroom(v) -> int | None:
+    """A follower's reported headroom as bytes, which a Mac short of
+    memory reports below zero, or None for anything that is not a whole
+    number within MAX_PEER_BYTES of zero."""
+    if isinstance(v, bool) or not isinstance(v, int) or not -MAX_PEER_BYTES <= v <= MAX_PEER_BYTES:
+        return None
+    return v
+
+
 class Hop(SegmentRef):
     """Layers ``[start, end)`` loaded as segment ``model_id`` on the
     follower at the other end of ``link``. One hop owns its link: no other
@@ -252,8 +262,7 @@ class Hop(SegmentRef):
         meta = reply.meta or {}
         if cache is not None:
             cache._note(meta)
-        head = meta.get("headroom_bytes")
-        self.headroom_bytes = head if isinstance(head, int) and not isinstance(head, bool) else None
+        self.headroom_bytes = _headroom(meta.get("headroom_bytes"))
         if reply.stats is not None:
             self.cache_bytes = int(reply.stats.cache_bytes)
         return out, out_carry
