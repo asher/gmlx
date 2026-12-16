@@ -23,7 +23,8 @@ splits back from the pool, so no
 new split is made, and closes each split the pool holds, so its followers
 free their layers at once; then it stops the advert, then the listener,
 which ends every link and frees its caches, then the hosting, which
-unloads the segments left. All of it ends within ``STOP_S``, so the
+unloads the segments left. All of it ends within ``STOP_S``, and a fifth
+of a second more when the advert's shell has to be killed, so the
 workers' stops at exit still fit inside gmlx serve stop's 15 s.
 
 The cluster's routes (``gmlx.cluster.routes``) and the ``cluster``
@@ -207,7 +208,8 @@ class ServeNode:
         only drops leaves them there for the follower's keep time) and
         hanging up the links of those still sending; then stop the port's
         retries, the advert, the listener and the hosting. All of it ends
-        within STOP_S: no step waits past that for a thread or the build
+        within STOP_S, and a fifth of a second more when the advert's shell
+        has to be killed: no step waits past that for a thread or the build
         lock. Each step runs whatever the one before it raised."""
         from gmlx.serve.residency_teardown import CLOSE_WAIT_S
 

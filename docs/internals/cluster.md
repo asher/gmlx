@@ -332,10 +332,13 @@ An advert is a `dns-sd -R` run under `/bin/sh`, which stops it once its
 stdin, a pipe from the process that made the advert, reads end of file.
 So an advert ends with that process however it ends, a `kill PID` or a
 crash included, and no stale `pairing=1` stays on the bridge. The shell
-leads its own process group: a stop whose time runs out gives the shell
-a SIGTERM, which it passes on to `dns-sd`, then at least a fifth of a
-second, then a SIGKILL to the group, so `dns-sd` never outlives the stop.
-The joiner
+leads its own process group. A stop closes the pipe and waits half its
+time; then it sends SIGTERM to the group, which reaches `dns-sd` even
+before the shell's trap is set, and waits the rest of its time, at least
+a fifth of a second; then it sends SIGKILL to what is left of the
+group, which takes a `dns-sd` forked as the SIGTERM went out. So `dns-sd`
+never outlives the stop, which takes at most its time and a fifth of a
+second. The joiner
 counts two adverts of one node id as one Mac. A pairing handed to the
 listener that holds the port is advertised by the pair command at that
 port, with the addresses its own start looked up, which it prints too,
