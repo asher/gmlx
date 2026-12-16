@@ -222,10 +222,11 @@ class _SegmentThreads:
     """Every segment's thread, stopped at the process's exit before the
     interpreter finalizes (``gmlx.serve.exit_join``), as a generation
     worker is: the thread runs the model's layers, compiled ones among
-    them. All of them are told to end first, then joined until one
-    deadline; a thread still running then, in a forward that outlasts the
-    wait, is named, and the process ends before finalizing. A segment
-    whose layers load counts as a worker still loading."""
+    them. All of them are told to end before the exit joins any worker,
+    then joined until one deadline; a thread still running then, in a
+    forward that outlasts the wait, is named, and the process ends before
+    finalizing. A segment whose layers load counts as a worker still
+    loading: it is not waited for, and the others are."""
 
     def __init__(self):
         self._hosts: weakref.WeakSet = weakref.WeakSet()
@@ -237,24 +238,39 @@ class _SegmentThreads:
         with self._lock:
             self._hosts.add(host)
             if not exit_join.stops_at_exit(self.stop):
-                exit_join.stop_at_exit(self.stop, self.loading)
+                exit_join.stop_at_exit(self.stop, self.loading, tell=self.tell, some=True)
 
     def loading(self) -> bool:
         return any(h._loading for h in list(self._hosts))
 
+    def _others(self) -> list:
+        return [h for h in list(self._hosts) if h._thread is not threading.current_thread()]
+
+    def tell(self) -> None:
+        for h in self._others():
+            h._end_at_exit()
+
     def stop(self, timeout: float) -> bool:
-        hosts = [h for h in list(self._hosts) if h._thread is not threading.current_thread()]
+        hosts = self._others()
         for h in hosts:
             h._end_at_exit()
         end = time.monotonic() + timeout
-        left = []
+        left, loading = [], []
         for h in hosts:
+            if h._loading:
+                loading.append(h)
+                continue
             h._thread.join(max(0.0, end - time.monotonic()))
             if h._thread.is_alive():
                 left.append(h)
         for h in left:
             _log.warning("cluster: the thread of layers %d-%d of %s still runs at exit",
                          h.spec.start, h.spec.end, os.path.basename(h.spec.path))
+        for h in loading:
+            if h._thread.is_alive():
+                left.append(h)
+                _log.warning("cluster: layers %d-%d of %s still load at exit",
+                             h.spec.start, h.spec.end, os.path.basename(h.spec.path))
         return not left
 
 

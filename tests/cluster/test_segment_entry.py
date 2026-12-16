@@ -150,7 +150,7 @@ def test_a_segments_thread_is_stopped_at_exit_and_one_still_running_is_named(
     _, pool, _ = make_pool(64, {})
     busy, _ = _stub_segment(pool, "/m.gguf")
     idle, _ = _stub_segment(pool, "/n.gguf")
-    assert [s() for s, _ in exit_join._stops] == [host_mod._AT_EXIT.stop]
+    assert [r[0]() for r in exit_join._stops] == [host_mod._AT_EXIT.stop]
     assert not host_mod._AT_EXIT.loading()
     running, release = threading.Event(), threading.Event()
     busy.segment.post(lambda: (running.set(), release.wait(60)))
@@ -163,6 +163,60 @@ def test_a_segments_thread_is_stopped_at_exit_and_one_still_running_is_named(
     release.set()
     busy.segment._thread.join(60)
     assert not busy.segment._thread.is_alive() and busy.segment.stopped
+    pool.clear()
+
+
+@pytest.fixture
+def exiting(monkeypatch):
+    from gmlx.serve import exit_join
+
+    monkeypatch.setattr(exit_join, "_stops", [])
+    monkeypatch.setattr(exit_join, "_left", False)
+    monkeypatch.setattr(exit_join, "_exiting", False)
+    monkeypatch.setattr(exit_join, "_JOIN_S", 1.0)
+    return exit_join
+
+
+def test_with_one_segment_loading_at_exit_the_others_are_joined_and_it_alone_is_named(
+        exiting, caplog):
+    """A load does not stop, so the exit does not wait for it; the idle
+    segments still end and none of them is named as still running."""
+    _, pool, _ = make_pool(64, {})
+    loading, _ = _stub_segment(pool, "/m.gguf")
+    idle, _ = _stub_segment(pool, "/n.gguf")
+    running, release = threading.Event(), threading.Event()
+    loading.segment.post(lambda: (running.set(), release.wait(60)))
+    assert running.wait(60)
+    loading.segment._loading = True
+    assert host_mod._AT_EXIT.loading()
+    exiting._stop_all()
+    assert exiting._left and not idle.segment._thread.is_alive()
+    assert "still runs at exit" not in caplog.text
+    assert "layers 2-4 of m.gguf still load at exit" in caplog.text
+    loading.segment._loading = False
+    release.set()
+    loading.segment._thread.join(60)
+    assert not loading.segment._thread.is_alive()
+    pool.clear()
+
+
+def test_segment_threads_are_told_to_end_before_an_earlier_worker_is_joined(exiting):
+    """A worker registered first that takes the joins' time leaves the
+    segments none of their own; told to end at the exit's start, they
+    have ended by then."""
+    _, pool, _ = make_pool(64, {})
+    seen: list = []
+
+    class Worker:
+        def stop(self, timeout):
+            seg.segment._thread.join(5)
+            seen.append(seg.segment._thread.is_alive())
+            return True
+    worker = Worker()
+    exiting.stop_at_exit(worker.stop)
+    seg, _ = _stub_segment(pool, "/m.gguf")
+    exiting._stop_all()
+    assert seen == [False] and not exiting._left
     pool.clear()
 
 
