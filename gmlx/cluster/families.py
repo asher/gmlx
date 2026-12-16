@@ -37,13 +37,14 @@ NONE = "none"
 
 # Readers of the settings that change a family's forward beyond rounding
 # (SegmentAdapter.settings), each read as the model code reads it, from
-# ``env`` (the build's env window) before os.environ.
+# ``env`` (the build's env window) before os.environ. A setting at its
+# default is left out, so a LOAD from a build that sends none matches.
 
-def _flag(name, env, on) -> str:
+def _flag(name, env, on, default=False) -> dict[str, str]:
     from gmlx.envflags import env_value
 
-    raw = env_value(name, env)
-    return "1" if on(raw) else "0"
+    value = on(env_value(name, env))
+    return {} if value == default else {name: "1" if value else "0"}
 
 
 def _sparse_attn(env, arch=None) -> dict[str, str]:
@@ -62,7 +63,7 @@ def _sparse_attn(env, arch=None) -> dict[str, str]:
         archs = (env_value("GMLX_SPARSE_ARCHS", env) or "").split(",")
         on = on and arch in {a.strip() for a in archs}
     if not on:
-        return {name: "0"}
+        return {}
 
     def num(key, default):
         try:
@@ -74,24 +75,23 @@ def _sparse_attn(env, arch=None) -> dict[str, str]:
 
 
 def _hy4_settings(env) -> dict[str, str]:
-    return {"GMLX_HY4_SPARSE_DISABLE": _flag("GMLX_HY4_SPARSE_DISABLE", env,
-                                             lambda v: v not in (None, "", "0"))}
+    return _flag("GMLX_HY4_SPARSE_DISABLE", env, lambda v: v not in (None, "", "0"))
 
 
 def _glm5_settings(env) -> dict[str, str]:
     # Read once at import, in each process.
     from gmlx.models.glm5_next import model
 
-    return {"GMLX_GLM5_SPARSE_DISABLE": "1" if model._SPARSE_DISABLE else "0"}
+    return {"GMLX_GLM5_SPARSE_DISABLE": "1"} if model._SPARSE_DISABLE else {}
 
 
 def _ds41_settings(env) -> dict[str, str]:
-    return {"GMLX_DS41_QAT": _flag("GMLX_DS41_QAT", env, lambda v: v != "0")}
+    return _flag("GMLX_DS41_QAT", env, lambda v: v != "0", default=True)
 
 
 def _m3_settings(env) -> dict[str, str]:
     # GMLX_MSA_DISABLE rides in the LOAD's msa block (hop.msa_block).
-    return {"GMLX_MSA_F32_SCORES": _flag("GMLX_MSA_F32_SCORES", env, lambda v: v == "1")}
+    return _flag("GMLX_MSA_F32_SCORES", env, lambda v: v == "1")
 
 
 class _ScaledLoop(PlainLoop):

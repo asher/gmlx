@@ -730,13 +730,14 @@ def test_a_follower_whose_value_changing_setting_differs_refuses_the_load(
 
 def test_the_sparse_attention_budget_counts_only_while_the_route_is_on(monkeypatch):
     """Two Macs with the route off load alike whatever budget each names,
-    and a llama load that installed the route in this process runs it."""
+    as does a LOAD that names no setting, and a llama load that installed
+    the route in this process runs it."""
     from gmlx.upstream import sparse_sdpa
 
     monkeypatch.setattr(sparse_sdpa, "_installed", False)
     adapter = contract.adapter_for("llama")
     _setenv(monkeypatch, {"GMLX_SPARSE_K": "512"})
-    assert adapter.settings() == {"GMLX_SPARSE_ATTN": "0"}
+    assert adapter.settings() == {}
     monkeypatch.setattr(sparse_sdpa, "_installed", True)
     assert adapter.settings()["GMLX_SPARSE_ATTN"] == "1"
     assert adapter.settings({"GMLX_SPARSE_K": "256"})["GMLX_SPARSE_K"] == "256"
@@ -750,4 +751,17 @@ def test_glm5_next_carries_its_sparse_attention_switch(monkeypatch):
     monkeypatch.setattr(glm5, "_SPARSE_DISABLE", True)
     assert adapter.settings() == {"GMLX_GLM5_SPARSE_DISABLE": "1"}
     monkeypatch.setattr(glm5, "_SPARSE_DISABLE", False)
-    assert adapter.settings() == {"GMLX_GLM5_SPARSE_DISABLE": "0"}
+    assert adapter.settings() == {}
+
+
+def test_a_mac_at_the_defaults_sends_no_setting_but_kimi_k3s(monkeypatch):
+    """A LOAD from a coordinator at the defaults matches a follower at the
+    defaults, a build that sends no settings included."""
+    from gmlx.models.glm5_next import model as glm5
+    from gmlx.upstream import sparse_sdpa
+
+    monkeypatch.setattr(sparse_sdpa, "_installed", False)
+    monkeypatch.setattr(glm5, "_SPARSE_DISABLE", False)
+    _setenv(monkeypatch, {})
+    sent = {mt: a.settings() for mt, a in contract.registered().items() if a.settings()}
+    assert list(sent) == ["kimi_k3"]

@@ -73,9 +73,8 @@ def test_split_takes_only_legal_rising_cuts():
 
 _LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 # Tensors outside the blocks that every segment reads: the n-gram table
-# each segment's engram layers read their rows from, and Kimi-K3's final
-# mix scores (a GGUF tensor outside the blocks and the edge).
-_EVERY = {"hy_v4_flash": ("model.engram_embed.",), "kimi_k3": ("model.output_res_score",)}
+# each segment's engram layers read their rows from.
+_EVERY = {"hy_v4_flash": ("model.engram_embed.",)}
 
 
 def _in(seg, key, model_type=""):
