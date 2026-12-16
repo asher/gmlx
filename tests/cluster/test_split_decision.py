@@ -361,9 +361,9 @@ def test_a_model_over_the_working_budget_splits_before_any_eviction(
     seen: list = []
     real = m.alpha.splits.make
 
-    def make(prep, short):
+    def make(prep, short, *room):
         seen.append((short, m.alpha.pool._in_pool(idle)))
-        return real(prep, short)
+        return real(prep, short, *room)
 
     monkeypatch.setattr(m.alpha.splits, "make", make)
     entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
@@ -422,7 +422,8 @@ def test_the_pools_reclaim_covers_a_short_gate_before_any_split(macs, room, monk
     monkeypatch.setattr(m.alpha.pool, "_drain_measured", drain)
     real = m.alpha.splits.make
     monkeypatch.setattr(m.alpha.splits, "make",
-                        lambda prep, short: (made.append(short), real(prep, short))[1])
+                        lambda prep, short, *room: (made.append(short),
+                                                    real(prep, short, *room))[1])
     entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
     assert entry.split is None and reclaimed == [3_000_000_000] and made == []
     assert segments(m.beta) == []
@@ -529,9 +530,9 @@ def test_the_make_of_a_split_spends_none_of_the_loads_deadline(macs, streams, mo
     monkeypatch.setattr(pool, "_cold_load", cold_load)
     real = m.alpha.splits.make
 
-    def make(prep, short):
+    def make(prep, short, *room):
         skew[0] += 100.0                    # the make took 100 s
-        return real(prep, short)
+        return real(prep, short, *room)
 
     monkeypatch.setattr(m.alpha.splits, "make", make)
     entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
@@ -642,3 +643,117 @@ def test_a_mac_that_never_coordinates_still_holds_layers_for_one_that_does(macs,
     (seg,) = segments(m.beta)
     assert (seg.segment.spec.start, seg.segment.spec.end) == (2, 4)
     _split_runs_whole(m, entry)
+
+
+def _short_now(macs, monkeypatch, room: int):
+    """Alpha's keep check finds the experts do not fit the memory free
+    now, with ``room`` bytes found for the model; the latches that would
+    stream them, in order."""
+    from gmlx.cluster import placement
+    from gmlx.stream import table_stream
+
+    keep = SimpleNamespace(fits=False, reason="unwired", unwired_bytes=room + 5 * GB,
+                           keep_bytes=6 * GB, cap_bytes=None, room_bytes=6 * GB,
+                           table_bytes=0, mtp_off=False, settle_bytes=0)
+    monkeypatch.setattr(macs.alpha.pool, "_keep_check",
+                        lambda *a, **k: (keep, SimpleNamespace(bytes=GB), 0))
+    # This Mac with nothing else loaded would hold the whole model.
+    monkeypatch.setattr(placement, "local_room_bytes", lambda: 100 * GB)
+    calls: list = []
+    monkeypatch.setattr(table_stream, "stream_experts_for_memory",
+                        lambda path, why=None: why and calls.append((path, why)))
+    return calls
+
+
+def _room_for_layers(path, layers: int) -> int:
+    """The least room that holds layers [0, layers) here with the head,
+    as the split prices them."""
+    from gmlx.cluster import placement
+
+    priced = price_for(path, env={"APC_DISK_PATH": ""})
+    pr = placement._Pricer(priced.costs, priced.ctx, priced.width, None)
+    return pr.place(placement.Offer("alpha", 0, local=True), 0, layers, True).need_bytes
+
+
+def test_a_split_for_the_memory_free_now_keeps_here_only_what_the_measure_found(
+        macs, monkeypatch):
+    """Short of the memory free now, this Mac offers the room its keep
+    check found, not that of a Mac with nothing else loaded: the plan
+    keeps one layer here, where the empty-Mac room would keep three."""
+    m = macs
+    room = _room_for_layers(m.path, 1)
+    streams = _short_now(m, monkeypatch, room)
+    entry = m.alpha.acquire(m.path, Spec())
+    split = entry.split
+    assert split is not None and streams == [] and split.plan.cuts == (1,)
+    assert split.plan.placements[0].room_bytes == room
+    _split_runs_whole(m, entry)
+
+
+def test_a_split_whose_share_the_gate_still_defers_streams_as_without_a_cluster(
+        macs, monkeypatch, caplog):
+    """A split made for the memory free now whose own gate defers this
+    Mac's share unloads its hops and loads the model with its experts
+    streamed, as it loads with no Mac paired, never a deferral."""
+    m = macs
+    caplog.set_level(logging.INFO)
+    streams = _short_now(m, monkeypatch, _room_for_layers(m.path, 1))
+
+    def gate(weight_bytes, model_id, **kw):
+        prep = building_split.get()
+        own = not threading.current_thread().name.startswith("gmlx-segment-load")
+        if own and prep is not None and prep.ready:
+            e = capacity.LoadDeferred("model load deferred: resident models are "
+                                      "pinned or busy. Retry when a slot frees")
+            e.short_bytes = 3e9
+            raise e
+
+    monkeypatch.setattr(capacity, "preload_gate", gate)
+    entry = m.alpha.acquire(m.path, Spec())
+    assert entry.split is None and m.alpha.loads[-1].split is None
+    assert streams == [(m.path, "unwired")] and segments(m.beta) == []
+    line = next(r.getMessage() for r in caplog.records
+                if r.getMessage().startswith("cluster: tiny.gguf is not split: "))
+    assert "this Mac's share of the split is short of the memory free now" in line
+    assert line.endswith("; it loads as it does without a cluster")
+    assert "model load deferred" not in [r.getMessage()[:19] for r in caplog.records]
+
+
+@pytest.mark.parametrize("stat", [{"offer_bytes": "64GB"}, {"offer_bytes": None, "ram": "x"},
+                                  {"offer_bytes": 10**400}])
+def test_a_peer_whose_stat_cannot_be_priced_is_left_out_and_its_link_closed(
+        macs, short, monkeypatch, caplog, stat):
+    from gmlx.cluster import link as cluster_link
+
+    m = macs
+    caplog.set_level(logging.INFO)
+    links: list = []
+
+    def odd_stat(self):
+        links.append(self)
+        return SimpleNamespace(meta=dict(stat))
+
+    monkeypatch.setattr(cluster_link.Link, "stat", odd_stat)
+    entry = m.alpha.acquire(m.path, Spec())
+    assert entry.split is None and m.alpha.loads[-1].split is None
+    assert links and all(link.closed for link in links)
+    assert segments(m.beta) == []
+    line = next(r.getMessage() for r in caplog.records
+                if r.getMessage().startswith("cluster: tiny.gguf is not split ("))
+    assert "beta is left out: its STAT reply: its " in line and "is not a byte count" in line
+
+
+def test_a_peer_of_this_macs_own_name_declines_the_split_and_the_load_goes_on(
+        macs, short, caplog):
+    """This Mac's name changed to the one a paired Mac is stored under: the
+    planner cannot tell the two apart, and the split is declined with its
+    line, as for any split that cannot be made."""
+    m = macs
+    caplog.set_level(logging.INFO)
+    m.alpha.splits.name = "beta"
+    entry = m.alpha.acquire(m.path, Spec())
+    assert entry.split is None and m.alpha.loads[-1].split is None
+    assert segments(m.beta) == []
+    line = next(r.getMessage() for r in caplog.records
+                if r.getMessage().startswith("cluster: tiny.gguf is not split ("))
+    assert "the plan cannot be made: two offers carry the same name" in line

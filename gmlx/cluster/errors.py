@@ -139,9 +139,12 @@ class NeedsPeers(Exception):
     held and builds again (``gmlx.cluster.prepare``). Not a ClusterError:
     nothing failed."""
 
-    def __init__(self, short: str):
+    def __init__(self, short: str, room_bytes: int | None = None):
         super().__init__(short)
         self.short = short
+        # When the model is short of the memory free now: the bytes the
+        # measure found for it, which cap this Mac's share of the split.
+        self.room_bytes = room_bytes
 
 
 class SplitYielded(Exception):
@@ -154,3 +157,15 @@ class SplitYielded(Exception):
     def __init__(self, coordinator: str):
         super().__init__(coordinator)
         self.coordinator = coordinator
+
+
+class SplitDeferred(Exception):
+    """Raised by the build of a split made for a resident set short of the
+    memory free now, when its own gate defers too: the acquire unloads the
+    hops with no lock held and loads the model as it does without a
+    cluster, its experts streamed (``gmlx.cluster.prepare``). Not a
+    ClusterError: nothing failed."""
+
+    def __init__(self, why: str):
+        super().__init__(why)
+        self.why = why

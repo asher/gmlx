@@ -172,7 +172,8 @@ def load(home, identity: str | None) -> dict | None:
 
 def _parsed(path: Path, identity: str, raw) -> dict | None:
     """The profile ``raw`` read from ``path``, as :func:`load` gives it."""
-    if not isinstance(raw, dict) or raw.get("version") != VERSION:
+    version = raw.get("version") if isinstance(raw, dict) else None
+    if type(version) is not int or version != VERSION:
         _say_once(path, f"cluster: the profile {path} is not of version {VERSION}, so the "
                         "plan is made without it")
         return None
@@ -205,6 +206,7 @@ def save(home, identity: str, doc: dict) -> Path:
     if path is None:
         raise ValueError(f"{identity!r} is not a GGUF identity")
     path.parent.mkdir(parents=True, exist_ok=True)
+    _sweep(path)
     body = {**doc, "version": VERSION, "identity": identity}
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}")
     try:
@@ -219,7 +221,35 @@ def save(home, identity: str, doc: dict) -> Path:
         except OSError:
             pass
         raise
+    try:
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
     return path
+
+
+def _sweep(path: Path) -> None:
+    """Remove the temp files of ``path`` that a save by a process no longer
+    running left, killed before its rename."""
+    for tmp in path.parent.glob(f".{path.name}.*.*"):
+        pid = tmp.name[len(path.name) + 2:].split(".")[0]
+        if not pid.isascii() or not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            os.kill(int(pid), 0)
+            continue
+        except ProcessLookupError:
+            pass
+        except (OSError, OverflowError):
+            continue
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def node_entry(*, node_id=None, chip=None, decode_layer_s=None, prefill_layer_s=None,

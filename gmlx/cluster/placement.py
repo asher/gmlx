@@ -32,7 +32,6 @@ the same plan. :func:`plan_for` prices a GGUF and plans it.
 """
 from __future__ import annotations
 
-import itertools
 import math
 import os
 import statistics
@@ -53,6 +52,10 @@ OBJECTIVES = ("balanced", "decode", "prefill")
 PREFILL_WEIGHT = 0.5
 # The prefill chunk a plan prices when the server's step is not set.
 CHUNK = 2048
+# The most orders of the paired Macs one plan ranks, and the most partial
+# orders its search may visit to find them.
+MAX_ORDERS = 2000
+MAX_STEPS = 50000
 # A link's transport when the profile names none.
 _TRANSPORT = "tcp"
 # Balanced costs are fractions of this Mac's time alone, as integers.
@@ -425,6 +428,106 @@ def _est(pr: _Pricer, order, cuts, phase: str = "decode") -> float | None:
     return _token_ns(pr, times, len(order), list(zip((0, *cuts), (*cuts, pr.n)))) / 1e9
 
 
+def _orders(pr: _Pricer, me: Offer, peers: Sequence[Offer], r: int, legal: Sequence[int],
+            budget: list, pinned: bool = False):
+    """The orders of ``r`` of ``peers`` after ``me`` that may hold the
+    model, each of the others ranked the same as one of these: a peer
+    whose room holds no single range between two legal cuts is left out;
+    an order whose Macs, filled as far as each holds, cannot reach the
+    last layer, or whose layers still to place need more than the
+    largest rooms left, or more legal ranges than the Macs left hold
+    from any start, is cut off where that shows; and peers of one room
+    and one set of times stand for each other, the first names first, as
+    the names break the plan's last tie. The largest rooms come first.
+    ``budget[0]`` is the orders still to give and ``budget[1]`` the
+    partial orders still to visit; at 0 either one stops the search.
+    ``pinned``: ``legal`` are the pinned cuts, and each Mac holds the one
+    range between two of them its place in the order gives it."""
+    n = pr.n
+    bnd = [0, *legal, n]
+    last = len(bnd) - 1
+    c = pr.costs
+    each = int(c.shared_bytes) + int(c.extra_bytes) + int(c.overhead_bytes)
+    least = min(pr.w[b] - pr.w[a] + pr.kv(a, b) + each for a, b in zip(bnd[1:], bnd[2:]))
+    p = pr.profile
+
+    def same(o: Offer):
+        t = None if p is None else (
+            p.layer_s.get(o.name), p.hop_s.get(o.name), p.prefill_s.get(o.name),
+            p.prefill_fixed_s.get(o.name), pr.rates.get(o.name))
+        return int(o.room_bytes), o.estimated, t
+
+    groups: dict = {}
+    for o in peers:
+        if o.room_bytes >= least:
+            groups.setdefault(same(o), []).append(o)
+    kinds = sorted(groups.values(), key=lambda g: (-g[0].room_bytes, g[0].name))
+    used = [0] * len(kinds)
+    order: list = []
+
+    def reach(o: Offer, x: int, first: bool) -> int:
+        if pinned:
+            return x + 1 if x < last and pr.fits(o, bnd[x], bnd[x + 1], first) else x
+        y = x
+        while y < last and pr.fits(o, bnd[x], bnd[y + 1], first):
+            y += 1
+        return y
+
+    def span(g) -> int:
+        """The most legal ranges this kind's Mac holds from any one start:
+        a smaller range fits where a larger one does, so the reach moves
+        on with the start."""
+        o, y, most = g[0], 0, 0
+        for x in range(1, last):
+            y = max(y, x)
+            while y < last and pr.fits(o, bnd[x], bnd[y + 1], False):
+                y += 1
+            most = max(most, y - x)
+        return most
+
+    spans = [span(g) for g in kinds]
+
+    def walk(x: int):
+        slots = r - len(order)
+        if budget[0] <= 0 or budget[1] <= 0:
+            return
+        if not slots:
+            if x == last:
+                budget[0] -= 1
+                yield tuple(order)
+            return
+        a = bnd[x]
+        # Less a byte a range for the rounding of each range's KV.
+        need = pr.w[n] - pr.w[a] + pr.kv(a, n) + slots * (each - 1)
+        left = sorted((g[i].room_bytes for g, u in zip(kinds, used) for i in range(u, len(g))),
+                      reverse=True)
+        if len(left) < slots or sum(left[:slots]) < need:
+            return
+        # The legal ranges left need as many from the Macs still to place.
+        most = sorted((s for s, g, u in zip(spans, kinds, used) for _ in range(u, len(g))),
+                      reverse=True)
+        if sum(most[:slots]) < last - x:
+            return
+        for i, g in enumerate(kinds):
+            if used[i] < len(g):
+                o = g[used[i]]
+                y = reach(o, x, False)
+                if pinned and y == x:
+                    continue
+                if budget[1] <= 0:
+                    return
+                budget[1] -= 1
+                used[i] += 1
+                order.append(o)
+                yield from walk(y)
+                order.pop()
+                used[i] -= 1
+
+    x0 = reach(me, 0, True)
+    if x0:
+        yield from walk(x0)
+
+
 def _split_plan(pr: _Pricer, order, cuts, ctx, width, fits, reasons, *, thin=False,
                 timed=True) -> Plan:
     prefill = _est(pr, order, cuts, "prefill") if timed else None
@@ -549,6 +652,19 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
         return (not pins.cuts and len(order) == 1 and pr.place(order[0], 0, n, True).fits
                 and pr.fits(me, 0, c0, True))
 
+    # The orders are counted over the whole search; the partial orders
+    # visited anew for each count of Macs, so one count that holds none
+    # leaves the next its whole search.
+    budget = [MAX_ORDERS, MAX_STEPS]
+    cut_short = []
+
+    def stopped() -> list:
+        at = ([f"{MAX_ORDERS} orders of the paired Macs"] if budget[0] <= 0 else []) + \
+            ([f"{MAX_STEPS} partial orders for a split over "
+              f"{', '.join(map(str, cut_short))} Macs"] if cut_short else [])
+        return [f"the search stopped at {', and at '.join(at)}: the plan is the best of "
+                "those"] if at else []
+
     if pins.cuts:
         counts = [len(pins.cuts) + 1]
     elif orders is not None:
@@ -558,7 +674,10 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
     for k in counts:
         if k - 1 > len(spec.cuts):
             break
-        pool = orders if orders is not None else itertools.permutations(peers, k - 1)
+        budget[1] = MAX_STEPS
+        # Pinned cuts are the only ranges a walk may give, one a Mac.
+        pool = orders if orders is not None else _orders(
+            pr, me, peers, k - 1, pins.cuts or spec.cuts, budget, bool(pins.cuts))
 
         def ranked(full, timed: bool):
             """``(rank, thin, cuts, broke)``: ``thin`` 0 for a thin
@@ -589,6 +708,8 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
             got = ranked(full, True)
             if got is not None:
                 found.append((order, full, got))
+        if budget[1] <= 0:
+            cut_short.append(k)
         # Times rank the orders only when the profile times every order
         # that fits; else each is ranked as without a profile.
         timed = [pr.times(full) is not None for _o, full, _g in found]
@@ -605,16 +726,23 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
             _key, full, cuts, tie = best
             thin = thin_ok(full[1:]) and tuple(cuts) == (c0,)
             then = "a thin coordinator" if thin else "the most layers on this Mac"
-            if orders is None:
+            reasons += stopped()
+            if orders is None and not pins.cuts:
                 reasons.append(f"the fewest Macs that hold it: {k}")
-            if profile is not None and all(timed):
-                reasons.append(f"cuts chosen for {_chose(pr)} from the {profile.source}, "
-                               + ("which does not tell them apart: a thin coordinator"
-                                  if tie else "then the most layers on this Mac"))
+            if profile is not None and all(timed) and (orders is None or not pins.cuts):
+                if pins.cuts:
+                    reasons.append(f"the Macs chosen for {_chose(pr)} from the "
+                                   f"{profile.source}")
+                else:
+                    reasons.append(f"cuts chosen for {_chose(pr)} from the "
+                                   f"{profile.source}, "
+                                   + ("which does not tell them apart: a thin coordinator"
+                                      if tie else "then the most layers on this Mac"))
                 if pr.objective != objective:
+                    what = "Macs" if pins.cuts else "cuts"
                     reasons.append(f"the {profile.source} has no prefill time for every Mac, "
-                                   f"so the cuts are chosen for decode, not {objective}")
-            elif profile is not None and any(timed):
+                                   f"so the {what} are chosen for decode, not {objective}")
+            elif profile is not None and any(timed) and not all(timed):
                 reasons.append(f"the {profile.source} does not time every Mac a split here "
                                "could use, so it is not read: "
                                + ("the cuts are pinned" if pins.cuts else then))
@@ -627,6 +755,7 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
                                f"{peer} holds the rest")
             return _split_plan(pr, full, cuts, ctx, width, True, reasons, thin=thin,
                                timed=all(timed))
+    reasons += stopped()
     rooms = ", ".join(f"{o.name} {_gb(o.room_bytes)}" for o in (me, *peers))
     return local(whole.fits, *reasons, f"no split over the paired Macs holds it {at} "
                  f"(rooms: {rooms}; the model needs {_gb(whole.need_bytes)})")
@@ -810,11 +939,28 @@ def local_room_bytes() -> int:
     return max(0, int(budget - admit_reserve_bytes(ws)))
 
 
+# The most bytes a peer's STAT may quote as its room or its RAM.
+MAX_PEER_BYTES = 1 << 50
+
+
+def _peer_bytes(stat: Mapping, key: str) -> int | None:
+    """``stat[key]`` as a count of bytes, None when absent. Raises
+    ValueError for a value that is not a number from 0 to
+    ``MAX_PEER_BYTES``."""
+    v = stat.get(key)
+    if v is None:
+        return None
+    if (isinstance(v, bool) or not isinstance(v, (int, float))
+            or not 0 <= v <= MAX_PEER_BYTES):
+        raise ValueError(f"its {key} is not a byte count")
+    return int(v)
+
+
 def peer_offer(name: str, stat: Mapping, node_id: str = "") -> Offer | None:
     """A peer's offer from its STAT reply: the ``offer_bytes`` it quotes,
     else the budget of a Mac of its RAM, marked estimated, with the chip
     and GPU cores it reports. None when it reports neither room nor
-    RAM."""
+    RAM. Raises ValueError for a room or RAM that is not a byte count."""
     from gmlx.serve import capacity
     from gmlx.serve.memory import admit_reserve_bytes
 
@@ -822,10 +968,10 @@ def peer_offer(name: str, stat: Mapping, node_id: str = "") -> Offer | None:
 
     chip = peer_text(stat.get("chip"))
     cores = clean_cores(stat.get("gpu_cores"))
-    quoted = stat.get("offer_bytes")
+    quoted = _peer_bytes(stat, "offer_bytes")
     if quoted is not None:
-        return Offer(name, max(0, int(quoted)), node_id=node_id, chip=chip, gpu_cores=cores)
-    ram = stat.get("ram")
+        return Offer(name, quoted, node_id=node_id, chip=chip, gpu_cores=cores)
+    ram = _peer_bytes(stat, "ram")
     if not ram:
         return None
     ram = float(ram)
@@ -909,7 +1055,7 @@ def plan_priced(priced: Priced, offers: Sequence[Offer], *, policy: str = "auto"
 
 def _step(raw) -> int | None:
     raw = str(raw if raw is not None else "").strip()
-    return int(raw) if raw.isdigit() and int(raw) > 0 else None
+    return int(raw) if raw.isascii() and raw.isdigit() and int(raw) > 0 else None
 
 
 def prefill_chunk(env: Mapping | None = None, step: int | None = None) -> int:

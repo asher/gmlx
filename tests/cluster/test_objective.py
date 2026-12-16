@@ -296,6 +296,9 @@ def test_the_settings_choose_the_objective_a_model_over_the_cluster_block(monkey
         "objective": "prefill", "prefill_weight": 0.25, "chunk": 512}
     monkeypatch.setenv("PREFILL_STEP_SIZE", "1024")
     assert placement.objective_of(ModelClusterCfg(split="always"), ClusterCfg())["chunk"] == 1024
+    # A step of digits int() does not read is passed over as any malformed one.
+    for odd in ("\u00b2", "\u0661\u0662"):
+        assert placement.objective_of(None, ccfg, {"PREFILL_STEP_SIZE": odd})["chunk"] == 1024
     for bad, why in (({"optimize": "fast"}, "cluster.optimize: expected balanced, decode, "
                       "prefill"),
                      ({"prefill_weight": 2}, "cluster.prefill_weight: expected a number from "

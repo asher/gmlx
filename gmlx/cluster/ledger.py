@@ -240,7 +240,8 @@ def _own_file(path: str, header: tuple) -> str:
     while True:
         try:
             with open(candidate, encoding="utf-8", errors="replace", newline="") as f:
-                first = f.readline().rstrip("\r\n")
+                # A bounded read: the target may be a device or one long line.
+                first = f.readline(len(want) + 2).rstrip("\r\n")
         except FileNotFoundError:
             return candidate
         if not first or first == want:

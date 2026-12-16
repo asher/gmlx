@@ -63,6 +63,8 @@ def test_a_missing_unreadable_or_foreign_profile_is_no_profile(tmp_path, caplog)
     caplog.set_level(logging.WARNING, logger=profile.__name__)
     for body, why in (("{not json", "cannot be read"),
                       (json.dumps({"version": 99, "identity": IDENT}), "not of version"),
+                      (json.dumps({"version": True, "identity": IDENT}), "not of version"),
+                      (json.dumps({"version": 1.0, "identity": IDENT}), "not of version"),
                       (json.dumps({"version": profile.VERSION, "identity": "cd" * 32}),
                        "for another file"),
                       # Past the JSON reader's depth.
@@ -562,6 +564,15 @@ def test_a_profile_is_written_whole_or_not_at_all(tmp_path, monkeypatch):
         profile.save(home, IDENT, _doc(alpha={"decode_layer_s": 9e-3}))
     assert sorted(p.name for p in path.parent.iterdir()) == [path.name]
     assert path.read_text() != before and "0.003" in path.read_text()
+    # A save killed before its rename leaves its temp file; the next save
+    # removes it, and leaves one of a save still running.
+    monkeypatch.undo()
+    dead = path.with_name(f".{path.name}.4194305.7")
+    live = path.with_name(f".{path.name}.{os.getppid()}.7")
+    dead.write_text("{")
+    live.write_text("{")
+    profile.save(home, IDENT, _doc(alpha={"decode_layer_s": 4e-3}))
+    assert sorted(p.name for p in path.parent.iterdir()) == sorted([path.name, live.name])
 
 
 def test_a_peers_chip_is_kept_short_and_printable(macs, gguf, tmp_path):
