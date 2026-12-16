@@ -950,6 +950,7 @@ def cluster_setting(config_abspath: str | None) -> bool | None:
 # What the menu bar's Restart says, once per menu bar, when the cluster
 # runs on this Mac and the app it runs as has no Local Network keys.
 MENUBAR_CANNOT_ADD = "and the menu bar cannot add them to the app it runs as"
+APP_KEYS_MARK = "the gmlx app has no Local Network keys for the cluster"
 _APP_KEYS_MISSING_SAID = False
 
 
@@ -959,8 +960,40 @@ def app_keys_missing(host: str, port: int, why: str = MENUBAR_CANNOT_ADD) -> str
     ``host``:``port`` that adds them."""
     from gmlx.cluster.cli import _restart_command
 
-    return (f"the gmlx app has no Local Network keys for the cluster, {why}. To add "
+    return (f"{APP_KEYS_MARK}, {why}. To add "
             f"them, run {_restart_command(host, int(port))} in a terminal")
+
+
+def app_keys_may_be_missing() -> bool:
+    """Whether :func:`refresh_menubar_bundle` can say or add anything about
+    the gmlx app's Local Network keys: the app is on disk without them, and
+    a process that runs as the app has not said so yet. A caller reads the
+    config for ``cluster.enabled`` only then."""
+    return (sys.platform == "darwin" and procname.menubar_bundle_exists()
+            and not procname.cluster_keys_in_bundle()
+            and not (_APP_KEYS_MISSING_SAID and procname.runs_bundle()))
+
+
+def app_keys_noted(host: str, port: int) -> str | None:
+    """The line the server at ``host``:``port`` logged at its start about
+    the gmlx app's missing Local Network keys, for the menu bar that
+    started it to post, once per process as :func:`say_app_keys_missing`
+    says its line, or None. The server logs it only where it runs as the
+    app and its cluster runs; its log starts fresh with each start."""
+    global _APP_KEYS_MISSING_SAID
+
+    if (_APP_KEYS_MISSING_SAID or sys.platform != "darwin"
+            or not procname.menubar_bundle_exists() or procname.cluster_keys_in_bundle()):
+        return None
+    try:
+        with open(log_path(host, port), errors="replace") as f:
+            line = next((ln for ln in f if APP_KEYS_MARK in ln), None)
+    except OSError:
+        return None
+    if line is None:
+        return None
+    _APP_KEYS_MISSING_SAID = True
+    return line[line.index(APP_KEYS_MARK):].strip()
 
 
 def say_app_keys_missing(cluster: bool | None = None, out=None, *, host: str,

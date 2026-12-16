@@ -1159,6 +1159,7 @@ def test_a_launchd_restart_says_by_notification_that_the_app_lacks_its_keys(
     monkeypatch.setattr(lifecycle, "_APP_KEYS_MISSING_SAID", False)
     monkeypatch.setattr(lifecycle.procname, "menubar_bundle_exists", lambda: True)
     monkeypatch.setattr(lifecycle.procname, "cluster_keys_in_bundle", lambda: False)
+    monkeypatch.setattr(lifecycle.procname, "runs_bundle", lambda: True)
     config = tmp_path / "gmlx.yaml"
     config.write_text(json.dumps({} if enabled is None else {"cluster": {"enabled": enabled}}))
     ran = []
@@ -1184,6 +1185,163 @@ def test_a_launchd_restart_says_by_notification_that_the_app_lacks_its_keys(
                            "them, run gmlx restart --port 8080 in a terminal")]
     else:
         assert posted == []
+
+
+def test_a_launchd_restart_from_a_menu_bar_not_run_as_the_app_adds_the_keys(
+        monkeypatch, tmp_path):
+    """A menu bar that does not run as the gmlx app builds it again before
+    the kickstart, as gmlx restart does, so the server launchd starts again
+    has the keys, and it posts no line that says it cannot add them."""
+    import json
+    import subprocess
+    import sys
+    import threading
+
+    import gmlx.serve.lifecycle as lifecycle
+
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    monkeypatch.setattr(lifecycle, "_APP_KEYS_MISSING_SAID", False)
+    keys = []
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(lifecycle.procname, "cluster_keys_in_bundle", lambda: bool(keys))
+    monkeypatch.setattr(lifecycle.procname, "runs_bundle", lambda: False)
+    monkeypatch.setattr(lifecycle.procname, "bundle_sign_failure", lambda: None)
+    monkeypatch.setattr(lifecycle, "menubar_alive", lambda: False)
+    order = []
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle",
+                        lambda cluster=None: order.append(("build", cluster)) or
+                        (keys.append(1) if cluster else None))
+    config = tmp_path / "gmlx.yaml"
+    config.write_text(json.dumps({"cluster": {"enabled": True}}))
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: order.append(argv[1]))
+    monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(
+        AppHelper=types.SimpleNamespace(callAfter=lambda fn: fn())))
+    posted = []
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.host, app.port = "127.0.0.1", 8080
+    app._notify = mb.DownNotifier()
+    app._runinfo = lambda: {"managed_by": "launchd", "label": "com.example.gmlx",
+                            "config_abspath": str(config)}
+    app._spawn = lambda fn: fn()
+    app._restarting = threading.Event()
+    app._rumps = types.SimpleNamespace(notification=lambda *a: posted.append(a))
+    app._restart()
+    assert order == [("build", True), "kickstart"]
+    assert posted == [] and keys
+
+
+def test_a_restart_that_raises_leaves_the_keys_step_for_the_next_restart(monkeypatch):
+    """A Restart that raises once it said the keys step posts nothing, so
+    the next Restart still posts the step."""
+    import sys
+    import threading
+
+    import gmlx.serve.lifecycle as lifecycle
+
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    monkeypatch.setattr(lifecycle, "_APP_KEYS_MISSING_SAID", False)
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(lifecycle.procname, "cluster_keys_in_bundle", lambda: False)
+    raises = [True, False]
+
+    def restart(host, port, *, err, on_start):
+        lifecycle.say_app_keys_missing(True, out=err, host=host, port=port)
+        if raises.pop(0):
+            raise RuntimeError("stop failed")
+        return 0
+    monkeypatch.setattr(lifecycle, "restart", restart)
+    monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(
+        AppHelper=types.SimpleNamespace(callAfter=lambda fn: fn())))
+    posted = []
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.host, app.port = "127.0.0.1", 8080
+    app._notify = mb.DownNotifier()
+    app._runinfo = lambda: {"argv": ["gmlx", "serve"]}
+    app._spawn = lambda fn: fn()
+    app._restarting = threading.Event()
+    app._rumps = types.SimpleNamespace(notification=lambda *a: posted.append(a))
+    with pytest.raises(RuntimeError):
+        app._restart()
+    app._restart()
+    assert posted == [("gmlx", "The server restarted",
+                       "The gmlx app has no Local Network keys for the cluster, and "
+                       "the menu bar cannot add them to the app it runs as. To add "
+                       "them, run gmlx restart --port 8080 in a terminal")]
+
+
+def test_a_long_keys_line_keeps_its_restart_command_whole():
+    """A host long enough to push the keys line past a notification's
+    length cuts the reason, never the gmlx restart to run."""
+    import gmlx.serve.lifecycle as lifecycle
+
+    host = "fd12:3456:789a:1::42%bridge0"
+    line = lifecycle.app_keys_missing(host, 8123, "so macOS may not name gmlx when it "
+                                      "asks about the local network, and a reload does "
+                                      "not add them")
+    body = mb.keys_text(line)
+    assert len(line) > 240 and len(body) == 240
+    assert body.startswith("The gmlx app has no Local Network keys")
+    assert body.endswith(f"... To add them, run gmlx restart --host {host} --port 8123 "
+                         "in a terminal")
+    short = lifecycle.app_keys_missing("127.0.0.1", 8080)
+    assert mb.keys_text(short) == mb.notification_text(short)
+
+
+@pytest.mark.parametrize("logged", [True, False])
+def test_a_login_start_and_a_start_after_a_stop_post_the_keys_line_once(
+        tmp_path, monkeypatch, capsys, logged):
+    """A login start, or Start after a Stop, of a server whose cluster runs
+    as the gmlx app without its keys posts the line the server logged,
+    once per menu bar. A server that logged none, as on a Mac with no
+    peer, posts nothing."""
+    import sys
+    import threading
+
+    import gmlx.serve.lifecycle as lifecycle
+
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    monkeypatch.setattr(lifecycle, "_APP_KEYS_MISSING_SAID", False)
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(lifecycle.procname, "cluster_keys_in_bundle", lambda: False)
+    note = lifecycle.app_keys_missing("127.0.0.1", 8080, "so macOS may not name gmlx when "
+                                      "it asks about the local network")
+    launched = []
+    _seed_autostart(tmp_path, monkeypatch, launched)
+
+    def launch(argv, **kw):
+        launched.append(argv)
+        text = "[server] loading config /abs/c.yaml\n"
+        if logged:
+            text += f"cluster: {note}\n"
+        lifecycle.log_path(kw["host"], kw["port"]).write_text(text)
+        return 0
+    monkeypatch.setattr(lifecycle, "launch_detached", launch)
+    monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(
+        AppHelper=types.SimpleNamespace(callAfter=lambda fn: fn())))
+    posted = []
+    mb._autostart_server_once(lambda *n: posted.append(n))
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.host, app.port = "127.0.0.1", 8080
+    app._notify = mb.DownNotifier()
+    app._runinfo = lambda: None                   # after a Stop: no runfile
+    app._spawn = lambda fn: fn()
+    app._restarting = threading.Event()
+    app._starting = threading.Event()
+    app._last_start = None
+    app._rumps = types.SimpleNamespace(notification=lambda *a: posted.append(a))
+    app._start()
+    assert len(launched) == 2
+    want = [("gmlx", "The server started", mb.notification_text(note))]
+    assert posted == (want if logged else [])
+    assert (note in capsys.readouterr().err) is logged
+    # A first start after the menu bar starts, from Start after a Stop.
+    monkeypatch.setattr(lifecycle, "_APP_KEYS_MISSING_SAID", False)
+    posted.clear()
+    app._start()
+    assert posted == (want if logged else [])
 
 
 @pytest.mark.parametrize("reply", [

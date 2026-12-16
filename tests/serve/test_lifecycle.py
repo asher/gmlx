@@ -1257,6 +1257,25 @@ def test_a_failed_copy_from_another_python_leaves_an_earlier_signature(monkeypat
     assert lc.procname.bundle_sign_failure() is None
 
 
+@pytest.mark.parametrize("logged", [True, False])
+def test_the_keys_line_a_server_logged_at_its_start_is_given_once(monkeypatch, logged):
+    """What the server logged at its start about the gmlx app's missing
+    keys is given to the menu bar once per process, and a log with no
+    such line, as on a Mac with no peer, gives nothing."""
+    monkeypatch.setattr(lc.sys, "platform", "darwin")
+    monkeypatch.setattr(lc, "_APP_KEYS_MISSING_SAID", False)
+    monkeypatch.setattr(lc.procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(lc.procname, "cluster_keys_in_bundle", lambda: False)
+    note = lc.app_keys_missing("0.0.0.0", 8123, "so macOS may not name gmlx")
+    lines = ["[server] loading config gmlx.yaml\n"]
+    if logged:
+        lines.append(f"WARNING:gmlx.serve.patches.cluster:cluster: {note}\n")
+    lc.log_path("0.0.0.0", 8123).write_text("".join(lines))
+    assert lc.app_keys_noted("0.0.0.0", 8123) == (note if logged else None)
+    assert lc.app_keys_noted("0.0.0.0", 8123) is None
+    assert lc._APP_KEYS_MISSING_SAID is logged
+
+
 # start_background: happy path bakes host/port + writes a `running` runfile
 def test_start_background_happy_path(monkeypatch):
     captured = {}
