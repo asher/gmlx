@@ -832,9 +832,11 @@ op each way: a store's copy is a snapshot the follower holds for the
 entry, and a lookup's is a copy of that snapshot reserved for the
 request in the same op, which runs as a request's cache and takes no
 snapshot's room. A finished row's store reads the row through a view
-(`RemoteSegmentRow`) and copies it in that one snapshot op, from views of
-the row on the follower; a store whose key is capped short of the row
-sends nothing, as no remote copy truncates. A copy the follower declines (`E_NO_ROOM`, `E_MEMORY`,
+(`RemoteSegmentRow`) and copies it in that one snapshot op. The follower
+reads the row as an extract does, left unevaluated (a view of the row for
+a plain KV layer), and the clone copies it once into one booked snapshot.
+A store whose key is capped short of the row sends nothing, as no remote
+copy truncates. A copy the follower declines (`E_NO_ROOM`, `E_MEMORY`,
 or `E_REFUSED` for a cache its clone helper refuses), of a handle it no
 longer holds, or of a stand-in bound to no segment raises
 `ClusterCacheMiss`. The prefix cache's clone helper in `apc.py` returns
