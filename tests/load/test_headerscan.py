@@ -420,3 +420,18 @@ def test_a_scan_to_a_key_parses_nothing_past_it(tmp_path):
     assert got.kv == {arch: "llama"} and got.tensors == []
     with pytest.raises((ValueError, struct.error)):
         scan_gguf(str(cut), include_tensors=False, array_limit=0)
+
+
+def test_a_tensor_entry_with_more_dims_than_the_cap_is_refused(tmp_path):
+    """GGML tensors have at most 4 dims; a header that claims thousands of
+    huge ones is refused before their product is built, whose time grows
+    with the square of their count."""
+    def entry(dims: int) -> bytes:
+        return (_s("t") + struct.pack("<I", dims) + struct.pack(f"<{dims}Q", *[2] * dims)
+                + struct.pack("<IQ", 0, 0))
+
+    ok = scan_gguf(_file(tmp_path / "four.gguf", _head(0, entry(4), n_tensors=1), 64))
+    assert ok.tensors[0].shape == (2, 2, 2, 2)
+    p = _file(tmp_path / "many.gguf", _head(0, entry(20_000), n_tensors=1))
+    with pytest.raises(ValueError, match="claims 20000 dims, more than 8"):
+        scan_gguf(p)
