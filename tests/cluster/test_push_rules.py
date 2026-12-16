@@ -1924,3 +1924,37 @@ def test_a_failure_names_the_file_and_not_its_folder(pushing, tmp_path):
     e = _stat(p, ["tiny.gguf"])
     assert (e.status, e.message) == (Status.E_INTERNAL,
                                      "beta: FILE_STAT failed: Not a directory: pushed")
+
+
+@pytest.mark.parametrize("key, one, other", [
+    ("llama.rope.freq_base", 10000.0, 500000.0),
+    ("llama.attention.layer_norm_rms_epsilon", 1e-5, 1e-6),
+    ("general.name", "tiny", "tiny2"),
+])
+def test_two_copies_whose_metadata_differ_are_two_files(tmp_path, key, one, other):
+    """Copies with equal sizes, tensors and data but one header value
+    apart, as an in-place metadata edit leaves them, have two identities,
+    so a follower never builds its layers under another value. A string
+    one byte longer fits in the padding before the data."""
+    import gguf
+
+    def mint(name, value):
+        path = tmp_path / name
+        rng = np.random.default_rng(0)
+        w = gguf.GGUFWriter(str(path), "llama")
+        if isinstance(value, str):
+            w.add_string(key, value)
+        else:
+            w.add_float32(key, value)
+        for i in range(3):
+            w.add_tensor(f"blk.{i}.attn_q.weight",
+                         rng.standard_normal((64, 4)).astype(np.float32))
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_tensors_to_file()
+        w.close()
+        return str(path)
+    a, b = mint("a.gguf", one), mint("b.gguf", other)
+    assert os.path.getsize(a) == os.path.getsize(b)
+    assert gguf_identity(a) != gguf_identity(b)
+    assert gguf_identity(a) == gguf_identity(mint("c.gguf", one))

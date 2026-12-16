@@ -36,7 +36,7 @@ from . import identity, pairing, protocol
 from .errors import (CLOSING, ClusterLinkError, ClusterNoAnswer, ClusterProtocolError,
                      ClusterRemoteError, Status, remote_error)
 from .protocol import Flag, Frame, Op
-from .transport import CONNECT_TIMEOUT_S, Conn, Transport
+from .transport import CONNECT_TIMEOUT_S, Conn, Transport, format_addr
 
 CONTROL_TIMEOUT_S = 5.0
 CONTINUE_EVERY_S = 2.0
@@ -560,6 +560,10 @@ def _hello(conn: Conn, mine: dict, *, peer: str, purpose: str) -> tuple[Link, di
         link.close("a HELLO reply without a nonce or node id")
         raise ClusterProtocolError(f"{peer}: the HELLO reply has no valid nonce or node id",
                                    peer=peer)
+    if theirs["node_id"] == mine.get("node_id"):
+        why = identity.same_node(mine.get("name") or "this Mac")
+        link.close("the same node id")
+        raise ClusterRemoteError(Status.E_AUTH, why, peer=peer)
     link.remote = dict(theirs)
     return link, theirs, nonce_c
 
@@ -612,7 +616,7 @@ def open_link(transport: Transport, host: str, port: int, *, peer: pairing.PeerR
             link.close("another node answered")
             them = identity.peer_text(theirs.get("name"))
             raise ClusterRemoteError(
-                Status.E_AUTH, f"{host}:{port} is node {them!r}, not the paired "
+                Status.E_AUTH, f"{format_addr(host, port)} is node {them!r}, not the paired "
                 f"{peer.name!r}", peer=peer.name)
         _auth(link, key, mine, theirs, nonce_c)
     except BaseException:
@@ -630,7 +634,8 @@ def pair_with(transport: Transport, host: str, port: int, code: str, *, mine: di
     the fields of its HELLO and of its node. The caller stores the peer."""
     conn = transport.connect(host, port, timeout=connect_timeout)
     try:
-        link, theirs, nonce_c = _hello(conn, mine, peer=f"{host}:{port}", purpose="pair")
+        link, theirs, nonce_c = _hello(conn, mine, peer=format_addr(host, port),
+                                       purpose="pair")
         key = pairing.pair_key(code, theirs["node_id"])
         node = _auth(link, key, mine, theirs, nonce_c)
     finally:

@@ -1082,7 +1082,7 @@ models:
 | <a id="clustername"></a>`name` | the computer name | This Mac's name in `gmlx cluster status` on the other Macs, in lowercase letters, digits and dashes |
 | <a id="clusterport"></a>`port` | `8790` | TCP port of the cluster link. When another process holds it, the cluster is off in this one, with one log line. |
 | <a id="clusterbind"></a>`bind` | `thunderbolt` | Where the port listens: `thunderbolt` for the Thunderbolt bridge, `loopback`, an interface name such as `en0`, or one address. Loopback is always bound as well. |
-| <a id="clusterdiscover"></a>`discover` | `true` | Offer this Mac on the Thunderbolt bridge while `gmlx cluster pair` waits, so the other Mac finds it without an address |
+| <a id="clusterdiscover"></a>`discover` | `true` | Offer this Mac on the Thunderbolt bridge while `gmlx cluster pair` waits, so the other Mac finds it without an address, and while the server's cluster runs |
 | <a id="clustertransport"></a>`transport` | `tcp` | How tensors cross the cable. `tcp` is the only one so far. |
 | <a id="clusterpeers"></a>`peers` | none | Settings of each paired Mac, under the name `gmlx cluster status` lists: `transport`, how this Mac reaches that one, over `transport` above |
 | <a id="clustercoordinate"></a>`coordinate` | `auto` | `never`: this Mac splits no model of its own and loads each one as it does without a cluster; it still holds layers for other Macs |

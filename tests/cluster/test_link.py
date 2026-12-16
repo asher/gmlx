@@ -24,7 +24,8 @@ from gmlx.cluster import listener as listener_mod
 from gmlx.cluster import transport
 from gmlx.cluster.errors import ClusterFrameTooLarge, ClusterLinkError, ClusterProtocolError, \
     ClusterRemoteError, Status
-from gmlx.cluster.link import Deadline, Link, Timeouts, _Clock, deadline_for, open_link
+from gmlx.cluster.link import Deadline, Link, Timeouts, _Clock, deadline_for, open_link, \
+    pair_with
 from gmlx.cluster.listener import LOOPBACK
 from gmlx.cluster.protocol import Flag, Op
 from gmlx.cluster.transport import Conn, TcpConn, TcpTransport, Transport
@@ -418,10 +419,13 @@ def test_a_hello_refused_with_a_status_that_keeps_links_closes_the_socket():
     assert set(hello.meta) == {"proto", "node_id", "name", "port", "nonce", "purpose"}
 
 
-def test_a_damaged_stored_key_fails_before_connecting():
+@pytest.mark.parametrize("key", ["zz", 1234, None])
+def test_a_damaged_stored_key_fails_before_connecting(key):
+    """A key that is not hex text, as a hand edit of peers.json leaves it,
+    is a damaged key, never a TypeError."""
     t = _OneConn(_ScriptConn([]))
     with pytest.raises(ClusterLinkError, match="damaged.*gmlx cluster remove beta"):
-        open_link(t, "h", 1, peer=_peer(key="zz"), mine=_mine())
+        open_link(t, "h", 1, peer=_peer(key=key), mine=_mine())
     assert t.calls == 0
 
 
@@ -1009,3 +1013,16 @@ def test_a_closed_link_and_its_hop_are_freed_while_the_flusher_waits(monkeypatch
     del link
     gc.collect()
     assert link_ref() is None
+
+
+def test_a_joiner_refuses_a_mac_that_answers_with_its_own_node_id():
+    """A pairing whose other side has this Mac's node id, as a Mac paired
+    with itself or one whose node.json was copied, is refused on the
+    joining side too, before any proof."""
+    conn = _ScriptConn([lambda req: req.reply(meta={
+        **identity.hello_fields(_mine()), "nonce": pairing.new_nonce()})])
+    with pytest.raises(ClusterRemoteError) as e:
+        pair_with(_OneConn(conn), "h", 1, "K7QD2MX9PT", mine=_mine())
+    assert e.value.status == Status.E_AUTH
+    assert e.value.message.startswith("the other side has the node id of alpha: ")
+    assert len(conn.sent) == 1 and conn.closed

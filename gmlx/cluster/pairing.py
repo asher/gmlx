@@ -146,6 +146,9 @@ class PeerRecord:
     extra: dict = field(default_factory=dict)
 
     def key_bytes(self) -> bytes:
+        """The key; ValueError for a stored value that is not hex text."""
+        if not isinstance(self.key, str):
+            raise ValueError("the stored key is not text")
         return bytes.fromhex(self.key)
 
     def public(self) -> dict:
@@ -342,20 +345,22 @@ class ClusterHome:
         _write_private(self.peers_path, text)
 
     @staticmethod
-    def _put(peers: list[PeerRecord], rec: PeerRecord) -> list[PeerRecord]:
+    def _put(peers: list[PeerRecord], rec: PeerRecord,
+             own: str | None = None) -> list[PeerRecord]:
         peers = [p for p in peers if p.node_id != rec.node_id]
-        taken = {p.name for p in peers}
+        taken = {p.name for p in peers} | ({own} if own else set())
         base, n = rec.name, 2
         while rec.name in taken:
             rec.name = f"{base}-{n}"
             n += 1
         return [*peers, rec]
 
-    def add_peer(self, rec: PeerRecord) -> PeerRecord:
+    def add_peer(self, rec: PeerRecord, own: str | None = None) -> PeerRecord:
         """Store a peer. A record with the same node id is replaced. A name
-        another peer holds gets a numbered suffix."""
+        another peer holds, or ``own``, this Mac's node name, gets a
+        numbered suffix."""
         with self.locked():
-            self._save(self._put(self.peers(), rec))
+            self._save(self._put(self.peers(), rec, own))
         return rec
 
     def revert_peer(self, rec: PeerRecord, old: PeerRecord | None) -> bool:
@@ -380,14 +385,20 @@ class ClusterHome:
                 self._save([p for p in peers if p is not gone])
         return gone
 
-    def update_address(self, node_id: str, host: str, port: int) -> None:
+    def update_address(self, node_id: str, host: str, port: int | None) -> None:
+        """Move the peer ``node_id`` to ``host``:``port``. A ``port`` of
+        None keeps the port the store holds, read under its lock, so a
+        port a concurrent link saved is never put back."""
         with self.locked():
             peers = self.peers()
             for p in peers:
-                if p.node_id == node_id and (p.host, p.port) != (host, port):
-                    p.host, p.port = host, port
+                if p.node_id != node_id:
+                    continue
+                want = p.port if port is None else port
+                if (p.host, p.port) != (host, want):
+                    p.host, p.port = host, want
                     self._save(peers)
-                    return
+                return
 
     # The cluster port a waiting `gmlx cluster pair` listens on, one file a
     # port: the command's pid, when that process started and when its code

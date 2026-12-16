@@ -1,8 +1,14 @@
-"""dns-sd, networksetup and ifconfig output parsing, on canned text. No
-test runs dns-sd or advertises."""
+"""dns-sd, networksetup and ifconfig output parsing, on canned text, and
+the advert's life, with a stand-in for dns-sd. No test runs dns-sd or
+advertises."""
 from __future__ import annotations
 
+import os
+import signal
+import subprocess
+import sys
 import textwrap
+import time
 
 import pytest
 
@@ -106,3 +112,80 @@ def test_dns_sd_runs_on_one_interface_with_a_time_limit(monkeypatch):
     assert discovery.browse("bridge0") == ["Mac Studio (2)", "laptop"]
     assert discovery.resolve("Mac Studio (2)", "bridge0").port == 8790
     assert calls[0][:2] == ["-i", "bridge0"] and calls[1][:2] == ["-i", "bridge0"]
+
+
+def test_a_browse_line_reads_whatever_form_its_flags_take():
+    line = "13:25:33.453  Add  4000000a  15 local.  _gmlx._tcp.  studio"
+    assert discovery.parse_browse(line) == [discovery.Browsed("studio", 15, True)]
+
+
+def test_dns_sd_output_that_is_not_utf8_reads_with_replacement(tmp_path, monkeypatch):
+    """Any device on the bridge picks its own instance name: a byte that
+    is not UTF-8 leaves that name unmatched and the others readable."""
+    fake = tmp_path / "dns-sd"
+    fake.write_bytes(b"#!/bin/sh\nprintf '13:25:33.453  Add  3  15 local.  _gmlx._tcp.  "
+                     b"bad\\377name\\n13:25:33.454  Add  3  15 local.  _gmlx._tcp.  "
+                     b"studio\\n'\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(discovery, "DNS_SD", str(fake))
+    assert discovery.browse("bridge0", 1) == ["bad\ufffdname", "studio"]
+
+
+def _stand_in(tmp_path):
+    """A dns-sd that writes its pid and arguments and waits."""
+    fake = tmp_path / "dns-sd"
+    fake.write_text(f"#!/bin/sh\necho $$ \"$@\" > {tmp_path}/pid\nexec sleep 600\n")
+    fake.chmod(0o755)
+    return fake
+
+
+def _pid_of(tmp_path) -> tuple[int, str]:
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        text = (tmp_path / "pid").read_text() if (tmp_path / "pid").exists() else ""
+        if text.endswith("\n"):
+            pid, _, args = text.strip().partition(" ")
+            return int(pid), args
+        time.sleep(0.05)
+    raise AssertionError("the stand-in never started")
+
+
+def _gone(pid: int, seconds: float = 30) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_an_advert_stops_with_its_stop(tmp_path, monkeypatch):
+    monkeypatch.setattr(discovery, "DNS_SD", str(_stand_in(tmp_path)))
+    adv = discovery.advertise("studio", 8790, "bridge0", {"pairing": "1", "node": "ab"})
+    pid, args = _pid_of(tmp_path)
+    assert args == "-i bridge0 -R studio _gmlx._tcp local 8790 node=ab pairing=1"
+    adv.stop()
+    assert _gone(pid) and adv.proc.returncode is not None
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGKILL])
+def test_an_advert_ends_with_a_process_that_dies_without_its_stop(tmp_path, sig):
+    """A `gmlx cluster pair` ended by `kill PID` runs no cleanup: its
+    advert still ends, so no stale `pairing=1` stays on the bridge."""
+    fake = _stand_in(tmp_path)
+    code = ("import sys, time\nfrom gmlx.cluster import discovery\n"
+            f"discovery.DNS_SD = {str(fake)!r}\n"
+            "a = discovery.advertise('studio', 8790, 'bridge0', {'pairing': '1'})\n"
+            "print('up', flush=True)\ntime.sleep(600)\n")
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout.readline().strip() == "up"
+        pid, _ = _pid_of(tmp_path)
+        proc.send_signal(sig)
+        proc.wait(30)
+        assert _gone(pid), "the advert outlived its process"
+    finally:
+        proc.kill()
+        proc.wait()

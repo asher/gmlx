@@ -285,3 +285,39 @@ def test_doctor_names_the_app_that_holds_the_permission(tmp_path, monkeypatch, h
         f"{shell} (System Settings, Privacy and Security, Local Network)")
     loopback = check_cluster(build_config({"cluster": {"bind": "loopback"}}), home)
     assert "Local Network" not in loopback["detail"]
+
+
+@pytest.mark.parametrize("bind, exempt, raised", [
+    ("thunderbolt", None, True), ("en0", None, True), ("loopback", None, False),
+    ("thunderbolt", "runs as root", False)])
+def test_a_server_raises_the_prompt_as_its_cluster_starts(monkeypatch, bind, exempt, raised):
+    """The server of `gmlx service` runs under an app of its own, for which
+    a pairing typed into a terminal raises nothing: its cluster's start
+    raises the prompt for it."""
+    from gmlx.config import ClusterCfg
+    from gmlx.serve.patches import cluster as sc
+
+    calls = []
+    monkeypatch.setattr(localnet, "holder", lambda: Holder(app="gmlx", exempt=exempt))
+    monkeypatch.setattr(localnet, "raise_prompt", lambda: calls.append(1) or True)
+    sc._ask_local_network(ClusterCfg(bind=bind))
+    assert calls == ([1] if raised else [])
+
+
+@pytest.mark.parametrize("host, timed_out, said", [
+    ("fe80::1%bridge0", True, True), ("169.254.3.4", True, True),
+    ("127.0.0.1", True, False), ("fe80::1%bridge0", False, False)])
+def test_a_server_names_the_permission_when_a_link_local_mac_never_answers(
+        monkeypatch, host, timed_out, said):
+    from types import SimpleNamespace
+
+    from gmlx.cluster.errors import ClusterLinkError, ClusterNoAnswer
+    from gmlx.cluster.prepare import _unanswered_hint
+
+    monkeypatch.setattr(localnet, "holder", lambda: Holder(app="gmlx"))
+    err = ClusterNoAnswer("no reply", peer="beta") if timed_out else \
+        ClusterLinkError("refused", peer="beta")
+    got = _unanswered_hint(err, SimpleNamespace(host=host))
+    assert got == ("; macOS Local Network permission may be off for gmlx on this Mac or "
+                   "for the app that runs gmlx on the other Mac (System Settings, Privacy "
+                   "and Security, Local Network)" if said else "")

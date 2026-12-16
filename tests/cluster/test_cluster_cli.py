@@ -21,7 +21,7 @@ import gmlx
 from gmlx.cluster import cli, discovery, identity, link, listener, localnet, pairing
 from gmlx.cluster import protocol as P
 from gmlx.cluster.errors import ClusterProtocolError, ClusterRemoteError, Status
-from gmlx.cluster.link import pair_with
+from gmlx.cluster.link import open_link, pair_with
 from gmlx.cluster.transport import TcpTransport
 from gmlx.commands.doctor import check_cluster
 from gmlx.config import build_config
@@ -81,6 +81,76 @@ def test_status_offline_connects_to_nobody(nodes, monkeypatch, tmp_path, capsys)
     assert "beta" in out and "not checked" in out
 
 
+def test_status_leaves_the_port_the_other_mac_keeps_for_this_one(nodes, monkeypatch,
+                                                                tmp_path, capsys):
+    """A CLI listens on no port: its links name none, so a status run with
+    a config of another cluster.port than the server's never points the
+    other Mac's record of this one at a port nobody holds."""
+    a, b = nodes
+    port = a.listen().port
+    link = open_link(TcpTransport(), "127.0.0.1", b.listener.port, peer=a.home.find("beta"),
+                     mine=a.mine(port))
+    link.bye()
+    b.settle()
+    assert b.home.find("alpha").port == port
+    _as(monkeypatch, a)
+    assert cli.cmd_cluster(["status", "--config", _config(tmp_path, port=8790)]) == 0
+    b.settle()
+    assert "up" in capsys.readouterr().out
+    assert b.home.find("alpha").port == port
+
+
+def test_a_portless_link_moves_the_host_and_keeps_the_port(nodes):
+    """A Mac that only hosts layers never dials: a status, plan or push
+    run on it is what heals the other Mac's record after its address
+    changes. Its HELLO names no port, so the host moves and the port the
+    server listens on stays."""
+    a, b = nodes
+    port = a.listen().port
+    peer_id = a.home.node_id()
+    b.home.update_address(peer_id, "192.0.2.7", port)
+    link = open_link(TcpTransport(), "127.0.0.1", b.listener.port, peer=a.home.find("beta"),
+                     mine=identity.node_info(peer_id, a.name))
+    link.bye()
+    b.settle()
+    rec = b.home.find("alpha")
+    assert (rec.host, rec.port) == ("127.0.0.1", port)
+
+
+def test_a_portless_link_keeps_a_port_saved_while_it_proved(nodes, monkeypatch):
+    """The stored port is read under the store's lock: a port the peer's
+    server link saves while a portless link is still proving its key is
+    kept, never put back to the one read before the proof."""
+    a, b = nodes
+    port = a.listen().port
+    peer_id = a.home.node_id()
+    b.home.update_address(peer_id, "192.0.2.7", port + 1)
+    find_id = b.home.find_id
+
+    def stale_find_id(node_id):
+        rec = find_id(node_id)
+        b.home.update_address(peer_id, "192.0.2.7", port)   # the server link reconnects
+        return rec
+    monkeypatch.setattr(b.home, "find_id", stale_find_id)
+    link = open_link(TcpTransport(), "127.0.0.1", b.listener.port, peer=a.home.find("beta"),
+                     mine=identity.node_info(peer_id, a.name))
+    link.bye()
+    b.settle()
+    rec = b.home.find("alpha")
+    assert (rec.host, rec.port) == ("127.0.0.1", port)
+
+
+def test_status_prints_an_ipv6_address_in_brackets(make_node, monkeypatch, tmp_path,
+                                                   capsys):
+    a = make_node("alpha")
+    a.home.add_peer(pairing.PeerRecord(node_id="b" * 32, name="beta", key="00" * 32,
+                                       host="fe80::1%bridge0", port=8790))
+    _as(monkeypatch, a)
+    assert cli.cmd_cluster(["status", "--offline", "--config", _config(tmp_path)]) == 0
+    assert re.search(r"^  beta +\[fe80::1%bridge0\]:8790 +not checked$",
+                     capsys.readouterr().out, re.M)
+
+
 def test_status_reports_a_peer_that_is_down(nodes, monkeypatch, tmp_path, capsys):
     a, b = nodes
     b.listener.stop()
@@ -100,6 +170,24 @@ def test_pair_with_a_code_and_a_host(make_node, monkeypatch, tmp_path, capsys):
     assert "paired with studio" in capsys.readouterr().out
     assert a.home.find("studio").node_id == b.home.node_id()
     assert lst.paired.wait(10)
+
+
+def test_two_macs_of_one_name_each_keep_the_other_under_another(make_node, monkeypatch,
+                                                               tmp_path, capsys):
+    """Macs whose node names are equal, as a shared cluster.name gives
+    them, never store a peer under their own name, which the split
+    planner would refuse as two offers of one name."""
+    a, b = make_node("alpha"), make_node("beta")
+    b.name = "studio"
+    lst = b.listen()
+    lst.expect_pairing(pairing.pair_key("K7QD2MX9PT", b.home.node_id()), 1e12)
+    _as(monkeypatch, a)
+    assert cli.cmd_cluster(["pair", "K7QD2MX9PT", "--host", "127.0.0.1", "--port",
+                            str(lst.port), "--config", _config(tmp_path, name="studio")]) == 0
+    assert lst.paired.wait(10)
+    assert "paired with studio-2" in capsys.readouterr().out
+    assert [p.name for p in a.home.peers()] == ["studio-2"]
+    assert [p.name for p in b.home.peers()] == ["studio-2"]
 
 
 def test_pair_with_a_bad_code_says_what_a_code_is(make_node, monkeypatch, tmp_path, capsys):
@@ -257,7 +345,7 @@ def test_a_waiting_pair_that_cannot_store_says_why_in_one_line(make_node, monkey
             started.set()
             return ok
 
-    def full(self, rec):
+    def full(self, rec, **kw):
         raise OSError(errno.ENOSPC, "No space left on device")
     monkeypatch.setattr(listener, "Listener", Spy)
     monkeypatch.setattr(pairing, "new_code", lambda: "K7QD2MX9PT")
@@ -322,6 +410,66 @@ def _until_started(starts) -> None:
     """Wait for a start that bound the port, past the retries that did not."""
     while not starts.get(timeout=30)[1]:
         pass
+
+
+class _Bonjour:
+    """dns-sd on a bridge that both nodes share, in this process."""
+
+    def __init__(self, monkeypatch):
+        self.adverts: dict = {}
+        bonjour = self
+
+        class Advert:
+            def __init__(self, instance, port, txt):
+                self.instance = instance
+                bonjour.adverts[instance] = (port, dict(txt))
+
+            def stop(self):
+                bonjour.adverts.pop(self.instance, None)
+        monkeypatch.setattr(discovery, "thunderbolt_bridge", lambda: "bridge0")
+        monkeypatch.setattr(discovery, "interface_addrs",
+                            lambda dev: discovery.InterfaceAddrs(True, (), ()))
+        monkeypatch.setattr(discovery, "advertise",
+                            lambda inst, port, dev, txt: Advert(inst, port, txt))
+        monkeypatch.setattr(discovery, "browse", lambda dev, s=3.0: list(self.adverts))
+        monkeypatch.setattr(discovery, "resolve", lambda inst, dev, s=3.0: (
+            discovery.Resolved(inst, "alpha.local", self.adverts[inst][0], 15,
+                               self.adverts[inst][1]) if inst in self.adverts else None))
+        monkeypatch.setattr(discovery, "addresses", lambda host, dev, s=3.0: [
+            discovery.Address(host, "127.0.0.1", 15)])
+
+
+def test_a_pairing_handed_to_a_running_server_is_found_and_printed(make_node, monkeypatch,
+                                                                     tmp_path, capsys):
+    """`gmlx cluster pair` beside a server whose listener holds the port
+    prints the address and port to pass, and advertises the pairing at the
+    server's port, so `gmlx cluster pair CODE` on the other Mac finds it
+    with no --host."""
+    a, b = make_node("alpha"), make_node("beta")
+    bonjour = _Bonjour(monkeypatch)
+    monkeypatch.setattr(discovery, "interface_addrs",
+                        lambda dev: discovery.InterfaceAddrs(True, ("169.254.7.7",), ()))
+    starts, handed = _spy_waits(monkeypatch, ["K7QD2MX9PT"])
+    _as(monkeypatch, a)
+    port = a.listen().port
+    t, rc = _waiting(tmp_path, "--port", str(port))
+    try:
+        handed.get(timeout=30)
+        deadline = time.monotonic() + 30
+        while not bonjour.adverts and time.monotonic() < deadline:
+            time.sleep(0.05)
+        (adv,) = bonjour.adverts.values()
+        assert adv == (port, {"node": a.home.node_id(), "pairing": "1", "proto": str(P.PROTO)})
+        _as(monkeypatch, b)
+        assert cli.cmd_cluster(["pair", "K7QD2MX9PT", "--config",
+                                _config(tmp_path, name="beta")]) == 0
+    finally:
+        t.join(60)
+    assert rc == [0] and not bonjour.adverts
+    out = capsys.readouterr().out
+    assert f"If it does not find this Mac, add: --host 169.254.7.7 --port {port}" in out
+    assert "paired with alpha" in out and "paired with beta" in out
+    assert a.home.find("beta").node_id == b.home.node_id()
 
 
 @pytest.mark.parametrize("order", ["first", "second"])
@@ -398,9 +546,9 @@ def test_a_claimed_code_survives_ctrl_c_and_reports_its_outcome(make_node, monke
         claimed.set()
         return ok
 
-    def add(self, rec):
+    def add(self, rec, **kw):
         assert release.wait(30)
-        return real_add(self, rec)
+        return real_add(self, rec, **kw)
 
     def settle(self, key, outcome):
         try:
@@ -529,13 +677,13 @@ def test_two_joiners_proving_the_waiting_code_at_once_pair_one(make_node, monkey
             gate.wait()
         return real_check(mine, theirs, **kw)
 
-    def refuse(self, *args):
-        real_refuse(self, *args)
+    def refuse(self, *args, **kw):
+        real_refuse(self, *args, **kw)
         refused.set()
 
-    def add(self, rec):                         # the store waits for the refusal
+    def add(self, rec, **kw):                   # the store waits for the refusal
         assert refused.wait(30)
-        return real_add(self, rec)
+        return real_add(self, rec, **kw)
     monkeypatch.setattr(identity, "version_refusal", check)
     monkeypatch.setattr(listener.Listener, "_refuse_logged", refuse)
     monkeypatch.setattr(pairing.ClusterHome, "add_peer", add)
@@ -706,7 +854,7 @@ def test_a_store_that_fails_in_the_listener_holding_the_port_reaches_the_waiting
     serve = a.listen()
     starts, handed = _spy_waits(monkeypatch, ["K7QD2MX9PT"])
 
-    def full(self, rec):
+    def full(self, rec, **kw):
         raise OSError(errno.ENOSPC, "No space left on device")
     monkeypatch.setattr(pairing.ClusterHome, "add_peer", full)
     if outcome_lost:
@@ -1033,3 +1181,104 @@ def test_doctor_names_the_bridge_addresses(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "interface_addrs", lambda dev: discovery.InterfaceAddrs(
         False, (), ()))
     assert check_cluster(build_config({}), home)["status"] == "WARN"
+
+
+def test_the_first_pairing_reloads_the_server_of_its_config(make_node, monkeypatch,
+                                                             tmp_path):
+    """A server started with no peer paired starts its cluster at a
+    reload: the first pairing asks for one, a later pairing does not."""
+    a, b, c = make_node("alpha"), make_node("beta"), make_node("gamma")
+    woken = []
+    monkeypatch.setattr(cli, "_wake_servers", woken.append)
+    _as(monkeypatch, a)
+    config = _config(tmp_path)
+    for node in (b, c):
+        lst = node.listen()
+        lst.expect_pairing(pairing.pair_key("K7QD2MX9PT", node.home.node_id()), 1e12)
+        assert cli.cmd_cluster(["pair", "K7QD2MX9PT", "--host", "127.0.0.1", "--port",
+                                str(lst.port), "--config", config]) == 0
+    assert woken == [os.path.abspath(config)]
+
+
+def test_waking_the_servers_reloads_the_config_s_and_names_the_rest(monkeypatch, capsys,
+                                                                    _no_local_server,
+                                                                    tmp_path):
+    """The config's server is reloaded. Another server is named only when
+    its cluster waits for a paired peer or it does not answer, with a
+    reload when it has a config and a restart when it has none; one whose
+    cluster is on, or off for another reason, is left out."""
+    from gmlx.serve import lifecycle
+
+    states = {8081: None, 8082: {"enabled": False, "reason": "no peer is paired"},
+              8083: {"enabled": True, "reason": None},
+              8084: {"enabled": False, "reason": "serve --no-cluster"},
+              8085: {"enabled": True, "reason": None},
+              8086: {"enabled": True, "reason": None}}
+    keys = {}
+
+    def cluster_of(host, port, key=None):
+        keys[port] = key
+        return states[port]
+    # A server's API key set in its config is sent with the question.
+    keyed = tmp_path / "keyed.yaml"
+    keyed.write_text(json.dumps({"server": {"api_key": "sk-local"}}))
+    monkeypatch.delenv("GMLX_API_KEY", raising=False)
+    monkeypatch.setattr(cli, "_cluster_of", cluster_of)
+    monkeypatch.setattr(lifecycle, "reload_config", lambda p: [("127.0.0.1", 8080, 41)])
+    monkeypatch.setattr(lifecycle, "classify_runs", lambda: (
+        [{"host": "127.0.0.1", "port": 8080},
+         {"host": "127.0.0.1", "port": 8081},
+         {"host": "127.0.0.1", "port": 8082, "pid": 52, "config_abspath": "/b/gmlx.yaml"},
+         {"host": "127.0.0.1", "port": 8083, "pid": 53, "config_abspath": str(keyed)},
+         {"host": "127.0.0.1", "port": 8084},
+         # An older gmlx recorded the config relative to the server's folder:
+         # it is read from there, and never from this command's own folder.
+         {"host": "127.0.0.1", "port": 8085, "config_abspath": "keyed.yaml",
+          "cwd": str(tmp_path)},
+         {"host": "127.0.0.1", "port": 8086, "config_abspath": "keyed.yaml"}], []))
+    monkeypatch.chdir(tmp_path)
+    _no_local_server["wake"]("/cfg/gmlx.yaml")
+    got = capsys.readouterr()
+    assert keys == {8081: None, 8082: None, 8083: "sk-local", 8084: None,
+                    8085: "sk-local", 8086: None}
+    assert got.out == ("reloaded the running server at 127.0.0.1:8080; it starts its cluster "
+                       "if a paired peer is what it waited for, and `gmlx cluster status` "
+                       "shows it\n")
+    assert got.err == ("note: the server at 127.0.0.1:8081 may wait for a paired peer; "
+                       "restart it to start its cluster: `gmlx restart --port 8081`\n"
+                       "note: the server at 127.0.0.1:8082 waits for a paired peer; reload "
+                       "it to start its cluster: `kill -HUP 52` or POST /v1/reload\n")
+    # A server with no runfile, as a foreground one, reloads over HTTP.
+    monkeypatch.setattr(lifecycle, "reload_config", lambda p: [])
+    monkeypatch.setattr(lifecycle, "reload_over_http", lambda p: ("127.0.0.1:8081", None, {}))
+    monkeypatch.setattr(lifecycle, "classify_runs", lambda: ([], []))
+    _no_local_server["wake"]("/cfg/gmlx.yaml")
+    got = capsys.readouterr()
+    assert "server at 127.0.0.1:8081; it starts its cluster" in got.out and got.err == ""
+
+
+@pytest.mark.parametrize("server_on", [False, True])
+def test_status_names_a_running_server_whose_cluster_is_off(nodes, monkeypatch, tmp_path,
+                                                            capsys, _no_local_server,
+                                                            server_on):
+    """The store says a peer is paired; a server that started before the
+    pairing says its cluster is off, and status shows that, where it said
+    only that the cluster is on."""
+    from gmlx.serve import lifecycle
+
+    a, b = nodes
+    asked = []
+
+    def get_json(url, **kw):
+        asked.append(url)
+        return {"enabled": server_on, "reason": None if server_on else "no peer is paired"}
+    monkeypatch.setattr(cli, "_server_state", _no_local_server["state"])
+    monkeypatch.setattr(lifecycle, "auto_target", lambda host, port: ("0.0.0.0", 8080))
+    monkeypatch.setattr(lifecycle, "get_json", get_json)
+    _as(monkeypatch, a)
+    assert cli.cmd_cluster(["status"]) == 0
+    out = capsys.readouterr().out
+    assert asked == ["http://127.0.0.1:8080/v1/cluster"]
+    line = ("The server at 127.0.0.1:8080 runs with its cluster off: no peer is paired; "
+            "reload it (POST /v1/reload) or restart it to start its cluster")
+    assert (line in out.splitlines()) is not server_on

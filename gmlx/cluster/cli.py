@@ -32,16 +32,33 @@ def _settings(config: str | None):
     return cfg, (cfg.cluster if cfg is not None else ClusterCfg())
 
 
+def _config_path(config: str | None) -> str | None:
+    """The file :func:`_settings` reads, absolute, or None for none."""
+    import os
+
+    from gmlx.config import default_config_paths
+
+    if config:
+        return os.path.abspath(os.path.expanduser(config))
+    found = next((p for p in default_config_paths() if p.exists()), None)
+    return os.path.abspath(found) if found is not None else None
+
+
 def _name(ccfg) -> str:
     from .identity import default_name
 
     return ccfg.name or default_name()
 
 
-def _mine(home, ccfg) -> dict:
+def _mine(home, ccfg, *, listens: bool = False) -> dict:
+    """This node's fields for a HELLO. Only a command that ``listens``,
+    the joining pair command, whose pairing names the port its server
+    takes, sends a port: the other Mac records where a peer listens from
+    the port a HELLO names, and status, plan and push listen on none."""
     from .identity import node_info
 
-    return {**node_info(home.node_id(), _name(ccfg)), "port": ccfg.port}
+    info = node_info(home.node_id(), _name(ccfg))
+    return {**info, "port": ccfg.port} if listens else info
 
 
 def _gb(n) -> str:
@@ -91,12 +108,9 @@ def _loopback(host) -> bool:
 
 def _link_local(host: str | None) -> bool:
     """Whether ``host`` is an IPv6 fe80::/10 or IPv4 169.254/16 address."""
-    import ipaddress
+    from .localnet import link_local
 
-    try:
-        return ipaddress.ip_address(str(host).split("%", 1)[0]).is_link_local
-    except ValueError:
-        return False
+    return link_local(host)
 
 
 def _unanswered(e, host: str | None) -> bool:
@@ -200,6 +214,45 @@ def status_doc(ccfg, home, *, check: bool = True, push_dir: str | None = None) -
             "peers": rows, "unfinished_pushes": unfinished(push_dir)}
 
 
+def _server_state(cfg, config: str | None) -> dict | None:
+    """``{"url", "enabled", "reason"}`` of the cluster of the gmlx server
+    this Mac runs, as its ``GET /v1/cluster`` says, or None when none
+    answers there. The server is the config's when ``config`` names one,
+    else the one the lifecycle commands pick."""
+    from gmlx.serve import lifecycle
+
+    try:
+        if cfg is not None and config:
+            host, port = cfg.host or "127.0.0.1", int(cfg.port or 8080)
+        else:
+            host, port = lifecycle.auto_target(None, None)
+    except (OSError, ValueError, TypeError):
+        return None
+    return _cluster_of(host, port, getattr(cfg, "api_key", None))
+
+
+def _cluster_of(host, port: int, api_key: str | None = None) -> dict | None:
+    """``{"url", "enabled", "reason"}`` from the ``GET /v1/cluster`` of
+    the server at ``host``:``port``, or None when it does not answer."""
+    import os
+    import urllib.error
+
+    from gmlx.serve import lifecycle
+
+    try:
+        host = "127.0.0.1" if host in (None, "", "0.0.0.0", "::") else host
+        where = lifecycle.host_port(host, port)
+        key = os.environ.get("GMLX_API_KEY") or api_key
+        doc = lifecycle.get_json(f"http://{where}/v1/cluster", api_key=key, timeout=5.0)
+    except (urllib.error.URLError, OSError, ValueError, TypeError):
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("enabled"), bool):
+        return None
+    reason = doc.get("reason")
+    return {"url": where, "enabled": doc["enabled"],
+            "reason": _text(reason) if isinstance(reason, str) else None}
+
+
 def _cmd_status(argv, prog: str) -> int:
     ap = argparse.ArgumentParser(prog=prog, description=_ACTION_DESC["status"] + ".")
     _add_config(ap)
@@ -209,6 +262,7 @@ def _cmd_status(argv, prog: str) -> int:
     a = ap.parse_args(argv)
     from .pairing import ClusterHome, PairingError
     from .push import push_folder, size_text
+    from .transport import format_addr
 
     cfg, ccfg = _settings(a.config)
     try:
@@ -218,6 +272,13 @@ def _cmd_status(argv, prog: str) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
     on, why, rows, bridge = doc["enabled"], doc["reason"], doc["peers"], doc["bridge"]
+    # A server started before the first pairing runs with its cluster off
+    # until it reloads: its own state is shown where it differs.
+    server = _server_state(cfg, a.config) if on and not a.offline else None
+    if server is not None and server["enabled"]:
+        server = None
+    if server is not None:
+        doc["server"] = server
     if a.json:
         print(json.dumps(doc, indent=2))
         return 0
@@ -225,6 +286,11 @@ def _cmd_status(argv, prog: str) -> int:
           f"{why}; port {ccfg.port}, bind {ccfg.bind}"
           + ("; coordinates no split (cluster.coordinate: never)"
              if ccfg.coordinate == "never" else ""))
+    if server is not None:
+        print(f"The server at {server['url']} runs with its cluster off: "
+              f"{server['reason'] or 'it does not say why'}"
+              + ("; reload it (POST /v1/reload) or restart it to start its cluster"
+                 if server["reason"] == "no peer is paired" else ""))
     if bridge:
         addrs = ", ".join(doc["bridge_addresses"]) or "no address"
         print(f"Thunderbolt bridge {bridge}: {'up' if doc['bridge_up'] else 'down'}, {addrs}")
@@ -242,7 +308,7 @@ def _cmd_status(argv, prog: str) -> int:
         return 0
     print(f"{len(rows)} paired Mac{_s(len(rows))}:")
     for r in rows:
-        where = f"{r['host']}:{r['port']}" if r["host"] else "no address"
+        where = format_addr(r["host"], r["port"]) if r["host"] else "no address"
         if r["up"]:
             state = (f"up, {r['rtt_ms']:.2f} ms, {r.get('chip') or 'unknown chip'}, "
                      f"{_gb(r.get('ram'))}, gmlx {r.get('gmlx')}"
@@ -270,11 +336,18 @@ def _find_waiting(seconds: float = 3.0):
         print("error: this Mac has no Thunderbolt bridge; pass --host with the address "
               "`gmlx cluster pair` printed on the other Mac", file=sys.stderr)
         return None
-    waiting = []
+    waiting, nodes = [], set()
     for inst in discovery.browse(bridge, seconds):
         r = discovery.resolve(inst, bridge, seconds)
-        if r is not None and r.txt.get("pairing") == "1":
-            waiting.append(r)
+        if r is None or r.txt.get("pairing") != "1":
+            continue
+        # Two adverts of one node, as a stale one beside its rerun, are
+        # one Mac.
+        node = r.txt.get("node")
+        if node and node in nodes:
+            continue
+        nodes.add(node)
+        waiting.append(r)
     if not waiting:
         print("error: no Mac waiting to pair was found on the Thunderbolt bridge; run "
               "`gmlx cluster pair` on the other Mac, or pass --host with the address it "
@@ -302,7 +375,7 @@ def _join(a, home, ccfg) -> int:
     from .identity import clean_name, peer_text, port_of
     from .link import pair_with
     from .pairing import PairingError, PeerRecord, normalize_code
-    from .transport import TcpTransport
+    from .transport import TcpTransport, format_addr
 
     try:
         code = normalize_code(a.code)
@@ -319,9 +392,11 @@ def _join(a, home, ccfg) -> int:
         host, port = found
         port = a.port or port
     try:
-        key, theirs = pair_with(TcpTransport(), host, port, code, mine=_mine(home, ccfg))
+        key, theirs = pair_with(TcpTransport(), host, port, code,
+                                mine=_mine(home, ccfg, listens=True))
     except ClusterError as e:
-        print(f"error: pairing with {host}:{port} failed: {_said(e)}", file=sys.stderr)
+        print(f"error: pairing with {format_addr(host, port)} failed: {_said(e)}",
+              file=sys.stderr)
         if _unanswered(e, host):
             print(_local_network_hint(), file=sys.stderr)
         return 1
@@ -329,14 +404,15 @@ def _join(a, home, ccfg) -> int:
         rec = home.add_peer(PeerRecord(
             node_id=theirs["node_id"],
             name=alias or clean_name(peer_text(theirs.get("name"))) or "peer", key=key.hex(),
-            host=host, port=port_of(theirs.get("port")) or port, paired_at=time.time()))
+            host=host, port=port_of(theirs.get("port")) or port, paired_at=time.time()),
+            own=_name(ccfg))
     except (PairingError, OSError) as e:
         print(f"error: the other Mac stored the pairing and this one could not ({e}); "
               "fix that, run `gmlx cluster remove` on the other Mac, and pair again",
               file=sys.stderr)
         return 1
     print(f"paired with {rec.name} ({theirs.get('chip') or 'unknown chip'}, "
-          f"{_gb(theirs.get('ram'))}) at {host}:{rec.port}")
+          f"{_gb(theirs.get('ram'))}) at {format_addr(host, rec.port)}")
     return 0
 
 
@@ -412,23 +488,36 @@ def _take_back(home, key: bytes, seen: dict):
         return STILL_STORING
 
 
-def _offer(lst, home, ccfg, name: str):
-    """Print where this Mac waits, and advertise it on the bridge when
-    discovery is on; returns the advert, or None."""
+def _offer(home, ccfg, name: str, port: int, addresses, bridge: str | bool = True):
+    """Print where this Mac waits, on ``port`` at ``addresses``, and
+    advertise it on the bridge when discovery is on; returns the advert,
+    or None. ``bridge`` is the bridge's device when known, else True to
+    look it up. A pairing handed to the listener that holds the port is
+    offered at that listener's port and the addresses it binds."""
     from . import discovery
+    from .protocol import PROTO
 
     adv = None
-    if ccfg.discover:
-        bridge = discovery.thunderbolt_bridge() if ccfg.bind == "thunderbolt" else None
-        if bridge:
-            adv = discovery.advertise(name, lst.port, bridge,
+    if ccfg.discover and ccfg.bind == "thunderbolt":
+        dev = discovery.thunderbolt_bridge() if bridge is True else bridge
+        if dev:
+            adv = discovery.advertise(name, port, dev,
                                       {"node": home.node_id(), "pairing": "1",
-                                       "proto": "1"})
-    addrs = ", ".join(h for h in lst.addresses if h != "127.0.0.1")
+                                       "proto": str(PROTO)})
+    addrs = ", ".join(h for h in addresses if h != "127.0.0.1")
     if addrs:
         print(f"If it does not find this Mac, add: --host {addrs.split(', ')[0]} "
-              f"--port {lst.port}   (this Mac: {addrs})", flush=True)
+              f"--port {port}   (this Mac: {addrs})", flush=True)
     return adv
+
+
+def _offer_handed(lst, home, ccfg, name: str, port: int):
+    """:func:`_offer` for a pairing handed to the listener that holds
+    ``port``: at the addresses ``cluster.bind`` names, as this command's
+    own start looked them up, so it runs no second lookup."""
+    targets = lst.looked_up()
+    bridge = next((dev for _, dev in targets if dev), None)
+    return _offer(home, ccfg, name, port, [h for h, _ in targets], bridge)
 
 
 def _hold_port(home, port: int, expires: float) -> None:
@@ -509,7 +598,8 @@ def _wait(a, home, ccfg) -> int:
                   "with --port.")
     print(f"pairing code: {code}")
     print(f"On the other Mac, run: gmlx cluster pair {code}")
-    adv = None if handed else _offer(lst, home, ccfg, name)
+    adv = _offer_handed(lst, home, ccfg, name, port) if handed else \
+        _offer(home, ccfg, name, lst.port, lst.addresses)
     print(f"Waiting {PAIR_WINDOW_S / 60:.0f} minutes. Ctrl-C stops.", flush=True)
     got = None              # the stored peer record, or the text of an error
     stopped = False
@@ -541,7 +631,9 @@ def _wait(a, home, ccfg) -> int:
                     continue
                 handed = False
                 print(f"Port {lst.port} is free again; this command waits on it now.")
-                adv = _offer(lst, home, ccfg, name)
+                if adv is not None:
+                    adv.stop()
+                adv = _offer(home, ccfg, name, lst.port, lst.addresses)
     except KeyboardInterrupt:
         stopped = True
     except PairingError as e:
@@ -597,6 +689,10 @@ def _cmd_pair(argv, prog: str) -> int:
 
     _cfg, ccfg = _settings(a.config)
     home = ClusterHome()
+    try:
+        first = not home.peers()
+    except PairingError:
+        first = False                   # the pairing reports the store itself
     asked = _ask_local_network(a, ccfg)
     try:
         rc = _join(a, home, ccfg) if a.code else _wait(a, home, ccfg)
@@ -605,7 +701,79 @@ def _cmd_pair(argv, prog: str) -> int:
         rc = 1
     if asked is not None and rc == 1:
         _stay_for_prompt(asked)
+    if rc == 0 and first:
+        _wake_servers(_config_path(a.config))
     return rc
+
+
+def _config_api_key(path) -> str | None:
+    """The ``api_key`` of the config at ``path``, or None when there is
+    none or it does not read."""
+    if not path:
+        return None
+    try:
+        from gmlx.config import load_cli_config
+
+        cfg, _path = load_cli_config(str(path))
+    except Exception:  # noqa: BLE001 - a config that does not read sends no key
+        return None
+    key = getattr(cfg, "api_key", None) if cfg is not None else None
+    return key if isinstance(key, str) and key else None
+
+
+def _run_config(run: dict) -> str | None:
+    """The config the server of runfile ``run`` started from, as an
+    absolute path, or None when gmlx cannot place it. A relative path is
+    never read from this command's own folder."""
+    import os
+
+    from gmlx.serve import lifecycle
+
+    path = lifecycle.run_config_path(run)
+    return path if path and os.path.isabs(path) else None
+
+
+def _wake_servers(config_path: str | None) -> None:
+    """After this Mac's first pairing, reload the gmlx server that runs
+    from ``config_path``, as init and sync-models do, so a server started
+    with no peer paired reads the store again and starts its cluster.
+    Another running server whose cluster waits for a paired peer, or
+    that does not say, is named with the reload it needs, or the restart
+    when it has no config to reload."""
+    from gmlx.serve import lifecycle
+
+    done: dict = {}                     # port -> where
+    try:
+        if config_path:
+            done = {int(p): lifecycle.host_port(h, p)
+                    for h, p, _pid in lifecycle.reload_config(config_path)}
+            if not done:
+                got = lifecycle.reload_over_http(config_path)
+                if got is not None and got[1] is None:
+                    done = {int(got[0].rsplit(":", 1)[1]): got[0]}
+        live = [r for r in lifecycle.classify_runs()[0]
+                if int(r.get("port") or 0) not in done]
+    except Exception:  # noqa: BLE001 - the pairing is stored; this is advice
+        return
+    for where in done.values():
+        print(f"reloaded the running server at {where}; it starts its cluster if a paired "
+              "peer is what it waited for, and `gmlx cluster status` shows it")
+    for run in live:
+        host, port = run.get("host") or "127.0.0.1", int(run.get("port") or 0)
+        state = _cluster_of(host, port, _config_api_key(_run_config(run)))
+        if state is not None and (state["enabled"]
+                                  or state["reason"] != "no peer is paired"):
+            continue
+        where = lifecycle.host_port(host, port)
+        if run.get("config_abspath") and run.get("pid"):
+            how = (f"reload it to start its cluster: `kill -HUP {int(run['pid'])}` "
+                   "or POST /v1/reload")
+        else:
+            how = f"restart it to start its cluster: `gmlx restart --port {port}`"
+        print(f"note: the server at {where} "
+              + ("waits for a paired peer" if state is not None
+                 else "may wait for a paired peer")
+              + f"; {how}", file=sys.stderr)
 
 
 def _ask_local_network(a, ccfg) -> float | None:

@@ -7,6 +7,7 @@ import errno
 import fcntl
 import logging
 import resource
+import secrets
 import socket
 import sys
 import threading
@@ -617,3 +618,36 @@ def test_a_proved_link_survives_new_sockets_from_its_address(nodes, monkeypatch)
             r.close()
     b.settle()
     assert not b.listener._evicted
+
+
+def test_refusals_before_a_proof_log_one_line_per_interval_with_a_count(nodes, caplog):
+    """A party that never paired, repeating HELLO with random node ids,
+    gets each refusal and grows the log by one line an interval; the
+    next line counts the ones left out. A paired Mac's link still opens."""
+    a, b = nodes
+    now = [1000.0]
+    b.listener.clock = lambda: now[0]
+
+    def refused_hello():
+        rogue = _Raw(b.listener.port)
+        try:
+            rogue.send(_frame(P.Op.HELLO, _hello(a, node_id=secrets.token_hex(16))))
+            assert rogue.frame().status == Status.E_AUTH
+            rogue.wait_closed()
+        finally:
+            rogue.close()
+    with caplog.at_level(logging.WARNING, logger="gmlx.cluster.listener"):
+        for _ in range(5):
+            refused_hello()
+        b.settle()
+        now[0] += listener_mod.DROP_LOG_EVERY_S
+        refused_hello()
+        b.settle()
+    lines = [r.getMessage() for r in caplog.records if r.name == "gmlx.cluster.listener"]
+    assert len(lines) == 2 and all(ln.startswith("cluster: refused ") for ln in lines)
+    assert "other handshake" not in lines[0]
+    assert "; 4 other handshakes refused or broken before a proof since the last such " \
+           "line went unlogged" in lines[1]
+    link = a.link_to(b)
+    assert link.ping() >= 0
+    link.bye()

@@ -37,7 +37,7 @@ gguf = _entry_tests.gguf
 def _module_state(monkeypatch):
     """The node, the reason the cluster is off and the config, as they
     were before the test."""
-    for name in ("_NODE", "_OFF", "_CFG"):
+    for name in ("_NODE", "_OFF", "_CFG", "_LIVE", "_RECHECK", "_STORE_ERROR"):
         monkeypatch.setattr(sc, name, getattr(sc, name))
 
 
@@ -429,3 +429,103 @@ def test_with_no_peer_paired_the_server_starts_and_stops_with_no_thread_and_no_l
     assert ours == main
     assert not [r for r in caplog.records if r.name.startswith(("gmlx.cluster", sc.__name__))]
     assert sc.state()[1] == "no peer is paired"
+
+
+def _serving(tmp_path, monkeypatch, body, cfg=None):
+    """Run the server's lifespan with the cluster's start and stop
+    recorded, and ``body(seen)`` while it serves; returns what was seen."""
+    seen: list = []
+
+    def start(cfg_):
+        seen.append("start")
+        sc._NODE = SimpleNamespace(stop=lambda: seen.append("stop"), reason=lambda: None)
+    monkeypatch.setattr(sc, "_start", start)
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
+    original = app.router.lifespan_context
+    try:
+        sc.prepare_cluster(cfg or _cfg(tmp_path))
+
+        async def run():
+            async with app.router.lifespan_context(app):
+                body(seen)
+        asyncio.run(run())
+    finally:
+        app.router.lifespan_context = original
+    return seen
+
+
+def _pair_here(tmp_path):
+    from gmlx.cluster.pairing import ClusterHome, PeerRecord
+
+    ClusterHome().add_peer(PeerRecord(node_id="b" * 32, name="studio", key="00" * 32))
+
+
+def test_a_server_started_before_the_first_pairing_starts_its_cluster_at_a_reload(
+        tmp_path, monkeypatch):
+    """With no peer paired the server starts no cluster and watches nothing;
+    a reload once a peer is paired starts it, a second reload does
+    nothing more, and the server's stop stops it."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+
+    def body(seen):
+        assert not sc.recheck() and seen == []
+        assert sc.state()[1] == "no peer is paired"
+        _pair_here(tmp_path)
+        assert sc.recheck() and seen == ["start"]
+        assert not sc.recheck() and seen == ["start"]
+    assert _serving(tmp_path, monkeypatch, body) == ["start", "stop"]
+    assert not sc.recheck()                     # the server stopped
+
+
+@pytest.mark.parametrize("why, block", [("GMLX_CLUSTER=0", {}),
+                                        ("cluster.enabled is false", {"enabled": False})])
+def test_a_reload_never_starts_a_cluster_the_environment_or_config_keeps_off(
+        tmp_path, monkeypatch, why, block):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    if block:
+        monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    else:
+        monkeypatch.setenv("GMLX_CLUSTER", "0")
+
+    def body(seen):
+        _pair_here(tmp_path)
+        assert not sc.recheck()
+        assert sc.state()[1] == why
+    assert _serving(tmp_path, monkeypatch, body, _cfg(tmp_path, **block)) == []
+
+
+def test_a_damaged_pairing_store_keeps_the_cluster_off_with_its_reason(tmp_path, monkeypatch,
+                                                                       caplog):
+    """The server says why in one line and in its state, where it said no
+    peer is paired; a reload once the store is fixed starts the cluster."""
+    from gmlx.cluster.pairing import ClusterHome
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    home = ClusterHome()
+    home.path.mkdir(parents=True)
+    home.peers_path.write_text("{ not json")
+
+    def body(seen):
+        why = sc.state()[1]
+        assert why.startswith(f"the pairing store could not be read: {home.peers_path} "
+                              "is not JSON"), why
+        home.peers_path.unlink()
+        _pair_here(tmp_path)
+        assert sc.recheck()
+    with caplog.at_level(logging.WARNING):
+        assert _serving(tmp_path, monkeypatch, body) == ["start", "stop"]
+    (line,) = [r for r in caplog.records if r.name == sc.__name__]
+    assert "could not be read" in line.getMessage() and line.exc_info is None
+
+
+def test_a_reload_says_when_it_started_the_cluster(monkeypatch):
+    from gmlx.serve import bridge_vlm, server
+
+    monkeypatch.setattr(server, "_load_with_discover", lambda path: SimpleNamespace(models={}))
+    monkeypatch.setattr(bridge_vlm, "register_resolved_models", lambda cfg: None)
+    monkeypatch.setattr(sc, "recheck", lambda: True)
+    assert server._make_reload_fn("gmlx.yaml")() == {"models": 0, "cluster": "on"}
+    monkeypatch.setattr(sc, "recheck", lambda: False)
+    assert server._make_reload_fn("gmlx.yaml")() == {"models": 0}
