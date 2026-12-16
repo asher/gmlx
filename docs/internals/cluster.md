@@ -435,7 +435,9 @@ which read the node, why the cluster is off and the config through
 /v1/cluster` is `cli.status_doc` with the node's view over it, and
 reaches the peers only with `?check=1`. `POST /v1/cluster/plan` is
 `cli.plan_doc` for a configured model id, with `pin`, the run-time pin
-of that very file (by its real path) or null. `POST /v1/cluster/pin`
+of that very file (by its real path) or null. `plan_doc` prices a
+configured model in its env window as its split's build does
+(`split_env(env_for(rm), rm)`). `POST /v1/cluster/pin`
 checks the pin as `plan --nodes --cuts` does, then what no run time
 changes and every load would refuse: a setting `kept_here` names under
 `always` (409, with the setting), a model whose type no adapter splits
@@ -1453,9 +1455,15 @@ prices a split coordinator's capacity table.
   config's cache geometry, priced at `ctx` tokens for `width` requests.
   Entries no single layer owns are charged by each range's share of the
   layers. Every Mac also holds the prefill transient at that depth.
-- This Mac's room is the serve budget less the admission reserve. A peer's
-  is the `offer_bytes` its STAT quotes, or, when it quotes none, the
-  budget of a Mac of its RAM, marked estimated.
+- This Mac's room is the serve budget less the admission reserve. For a
+  MoE whose keep check failed for the memory free now (`NeedsPeers`
+  with `room_bytes`), it is at most what that check found free: the
+  memory not wired less the kernel floor, and the wired cap, each less
+  the room resident streamed models keep. A peer's is the `offer_bytes`
+  its STAT quotes, or, when it quotes none, the budget of a Mac of its
+  RAM, marked estimated. A STAT whose `offer_bytes` or `ram` is not a
+  number from 0 to 2^50 leaves that Mac out, with its line, and closes
+  its link.
 - The order: no split when it fits here (`auto`); the fewest Macs; the
   least time from a profile's per-node layer and hop times, or the chip
   estimates (Profiles, below), by the objective; a thin coordinator (this
@@ -1468,17 +1476,24 @@ prices a split coordinator's capacity table.
   faster peer that fits the whole model gets the thin cut from the times
   alone (`_best_cuts`), and `Plan.thin` is set either way. For each order
   of the Macs a search over the legal cuts finds the best cuts, so the
-  plan depends only on its inputs. Times rank only when every order of
-  that many Macs that fits has them; else each order is ranked as without
-  a profile, the plan has no estimates and its reason says the profile is
-  not read.
+  plan depends only on its inputs. The orders (`_orders`) leave out a
+  Mac whose room holds no single range between two legal cuts and any
+  order that cannot hold the layers left by a bound on rooms, and take
+  Macs of one room and one set of times as one, the first names first.
+  A plan ranks at most `MAX_ORDERS` (2000) orders, the largest rooms
+  first; past that its reason says the search stopped. Times rank only
+  when every order of that many Macs that fits has them; else each order
+  is ranked as without a profile, the plan has no estimates and its
+  reason says the profile is not read.
 - A split always has two Macs or more: this Mac first, holding layer 0,
   and at least one paired Mac. `nodes` names this Mac too, so one name is
   refused by the config, by `gmlx cluster plan --nodes` and by
   `plan_split`.
-- `pins` fix the Macs (this Mac first), the cuts, or both. A pinned plan
-  that does not fit is returned with `fits` false and the Mac that is
-  short.
+- `pins` fix the Macs (this Mac first), the cuts, or both. With both
+  pinned, a plan that does not fit is returned with `fits` false and the
+  Mac that is short. With only one pinned, no split that fits leaves a
+  local plan whose reason says no split over the paired Macs holds it,
+  with each Mac's room.
 - The objective (`objective`, `prefill_weight`, `chunk`; the
   `optimize` and `prefill_weight` settings through `objective_of`, a
   model's over the `cluster` block's, and `chunk` from
@@ -1534,7 +1549,10 @@ over shuffled offers, pricing from a tiny GGUF, and `gmlx cluster plan`.
 ## Profiles
 
 A profile is `profiles/<identity>.json` in the cluster folder, one per
-GGUF identity, written whole through a temporary file with sorted keys.
+GGUF identity, written whole through a temporary file with sorted keys,
+and the folder synced after the rename. A save removes the temporary
+files a process no longer running left, and a profile is read only when
+its `version` is the integer 1.
 `nodes` holds by Mac name its `node_id`, `chip`, `decode_layer_s`
 (seconds per layer per decode step), `prefill_layer_s` (seconds per layer
 per prefill token), `prefill_fixed_s` (seconds per layer per prefill
@@ -1700,12 +1718,19 @@ cluster, for a worker kind and for a segment).
   so the eviction covers only this Mac's share. A split that cannot be
   made leaves the load on its path with no cluster.
 - Under `auto` the build decides, under the build lock: once the keep
-  check has run and before the experts would stream or the gate would
-  defer, a model whose resident set does not fit, or whose gate falls
-  short of the measured room, raises `NeedsPeers` with why. The acquire
-  then makes the split with no lock held (`Splits.make`) and builds
-  again. A follower's LOAD may queue behind that Mac's own build lock,
-  so no Mac waits on a peer while it holds its own.
+  check has run and before the experts would stream, a MoE whose
+  resident set does not fit raises `NeedsPeers` with why and the room
+  the check found free now. A re-home's whole load whose gate falls
+  short of the measured room raises it too; any other load the gate
+  defers, a dense model short only of the room free now among them, as
+  it does without a cluster. The acquire then makes the split with no
+  lock held (`Splits.make`) and builds again. When the gate of a split
+  made for the memory free now still defers its share, under `auto`,
+  the build raises `SplitDeferred`: the acquire unloads the hops with no
+  lock held (`Prepared.fall_back`) and the model loads as it does
+  without a cluster, its experts streamed. A follower's LOAD may queue
+  behind that Mac's own build lock, so no Mac waits on a peer while it
+  holds its own.
 - `Splits.make` prices the GGUF, reaches each paired Mac that is up and
   plans over this Mac's room and their STAT offers. A split with vision
   prices the container's language model (`vision.spec_of`) and adds the
@@ -1714,7 +1739,8 @@ cluster, for a worker kind and for a segment).
   `E_NO_ROOM` or `E_NOT_FOUND`, or drops the link, is left out and the
   plan is made again without it. A split that cannot be made sets
   `declined`, logs it and leaves the build on its path with no cluster;
-  under `always` it is a `ClusterRefusal`.
+  under `always` it is a `ClusterRefusal`. A planner that raises, as for
+  two offers of one name, declines the split the same way.
 - Under `cluster.coordinate: never`, `Splits.make` makes no split, under
   `always` too. It reaches the Macs that are up, and one line names the
   one whose STAT does not say `never` and that offers the most room, as

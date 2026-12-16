@@ -172,6 +172,10 @@ class Prepared:
     # The load's rope options (a RopeOverride), which the config of a
     # split's vision, its price and each remote segment's LOAD carry.
     rope: object = None
+    # The bytes this Mac's measure found for the model when the split was
+    # made because its resident set is short of the memory free now, else
+    # None. Such a split whose gate defers loads as without a cluster.
+    room_now: int | None = None
 
     @property
     def ready(self) -> bool:
@@ -220,6 +224,20 @@ class Prepared:
         self.split.embeds_first = self.vision is not None
         self.split.on_close = functools.partial(self.splits.learn, self)
         return self.split
+
+    def fall_back(self, why: str) -> None:
+        """After SplitDeferred, with no lock of the pool held: unload the
+        hops and drop the plan, so the build loads the model as it does
+        without a cluster, with a line saying why."""
+        name = os.path.basename(self.model_path)
+        hops, self.hops, self.plan = self.hops, [], None
+        with self.splits._lock:
+            self.building = False
+        self.declined = f"this Mac's share of the split is short of the memory free now ({why})"
+        for hop in hops:
+            hop.unload()
+        _log.warning("cluster: %s is not split: %s; it loads as it does without a cluster",
+                     name, self.declined)
 
     def give_way(self) -> None:
         """After SplitYielded, with no lock of the pool held: unload the
@@ -497,10 +515,12 @@ class Splits:
         self._not_split(prep)
         return True
 
-    def make(self, prep: Prepared, short: str | None) -> None:
+    def make(self, prep: Prepared, short: str | None, room: int | None = None) -> None:
         """Make the split of ``prep`` with no lock held: plan it over the
         paired Macs that are up and load its remote segments. ``short`` is
-        why the whole model does not fit this Mac. Leaves ``prep.plan`` and
+        why the whole model does not fit this Mac; ``room``, when that is
+        the memory free now, the bytes this Mac's measure found for the
+        model, which caps the room it offers. Leaves ``prep.plan`` and
         ``prep.hops``, or ``prep.declined``. Raises ClusterRefusal under
         ``always`` for a split that cannot be made, unless another Mac
         coordinates the model. With no paired Mac up it neither prices
@@ -509,6 +529,7 @@ class Splits:
 
         if prep.tried:
             return
+        prep.room_now = room
         if self.ccfg.coordinate == "never":
             prep.tried = True
             self._never(prep, short)
@@ -650,7 +671,13 @@ class Splits:
         from .identity import chip, gpu_cores
 
         peers = self._up(prep.pins, skipped)
-        local = Offer(self.name, placement.local_room_bytes(), local=True, node_id=self.node_id,
+        room = placement.local_room_bytes()
+        if prep.room_now is not None:
+            # A load short of the memory free now: this Mac offers what
+            # its measure found, not the room of a Mac with nothing else
+            # loaded.
+            room = max(0, min(room, int(prep.room_now)))
+        local = Offer(self.name, room, local=True, node_id=self.node_id,
                       chip=chip(), gpu_cores=gpu_cores())
         saved = profiles.load(self.home, prep.identity)
         while True:
@@ -661,14 +688,19 @@ class Splits:
                 if got is not None:
                     links[peer.name], offer, _stat = got
                     offers.append(offer)
-            objective = placement.objective_of(prep.setting, self.ccfg, prep.env)
-            plan = placement.plan_priced(prep.priced, offers, policy=prep.policy,
-                                         pins=prep.pins,
-                                         profile=profiles.planner_profile(
-                                             saved, offers, prep.priced.costs,
-                                             objective["chunk"],
-                                             transport_for=self.ccfg.transport_for),
-                                         short=short, **objective)
+            try:
+                objective = placement.objective_of(prep.setting, self.ccfg, prep.env)
+                plan = placement.plan_priced(prep.priced, offers, policy=prep.policy,
+                                             pins=prep.pins,
+                                             profile=profiles.planner_profile(
+                                                 saved, offers, prep.priced.costs,
+                                                 objective["chunk"],
+                                                 transport_for=self.ccfg.transport_for),
+                                             short=short, **objective)
+            except Exception as e:  # noqa: BLE001 - a plan that cannot be made declines it
+                _bye(links.values())
+                prep.declined = f"the plan cannot be made: {e}"
+                return
             if plan.kind != KIND_SPLIT or not plan.fits:
                 _bye(links.values())
                 prep.declined = "; ".join(plan.reasons) or "no split fits"
@@ -762,7 +794,12 @@ class Splits:
             link.close()
             skipped.append(f"{peer.name} is left out: {e}")
             return None
-        offer = peer_offer(peer.name, stat, peer.node_id)
+        try:
+            offer = peer_offer(peer.name, stat, peer.node_id)
+        except Exception as e:  # noqa: BLE001 - a reply this Mac cannot read leaves it out
+            _bye([link])
+            skipped.append(f"{peer.name} is left out: its STAT reply: {e}")
+            return None
         if offer is None:
             link.bye()
             skipped.append(f"{peer.name} is left out: it reports no RAM")

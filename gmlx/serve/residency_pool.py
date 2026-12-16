@@ -9,7 +9,7 @@ from collections import OrderedDict
 from typing import Any, Callable
 
 import gmlx.load.loadlog as loadlog
-from gmlx.cluster.errors import NeedsPeers, SplitYielded
+from gmlx.cluster.errors import NeedsPeers, SplitDeferred, SplitYielded
 from gmlx.stream import table_hold as _table_hold
 
 from .capacity import DrainDeferred, LoadDeferred, _defer
@@ -244,7 +244,8 @@ class _PoolCore:
             # and the split is made with no lock held before it builds
             # again; the make spends none of the deadline. A split that
             # gives way to a Mac of a lower node id unloads its hops and
-            # builds the model as it does without a cluster.
+            # builds the model as it does without a cluster, as does one
+            # made for the memory free now whose own gate defers.
             with self._deadline_scope():
                 while True:
                     try:
@@ -264,12 +265,15 @@ class _PoolCore:
                             raise
                         self._hit("split")
                         t0 = time.monotonic()
-                        prep.splits.make(prep, w.short)
+                        prep.splits.make(prep, w.short, w.room_bytes)
                         self._extend_deadline(time.monotonic() - t0)
                         if prep.ready:
                             incoming = self._split_incoming(prep)
                     except SplitYielded:
                         prep.give_way()
+                        incoming = whole
+                    except SplitDeferred as w:
+                        prep.fall_back(w.why)
                         incoming = whole
         finally:
             if token is not None:
