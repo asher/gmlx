@@ -5,7 +5,9 @@ every route but ``/health`` is:
   its paired Macs (reached for their state with ``?check=1``), the splits
   it coordinates, the segments it holds for other Macs, the Macs it leaves
   out for now and the pins set at run time. With the cluster off in this
-  process, ``enabled`` is false and ``reason`` says why.
+  process, ``enabled`` is false and ``reason`` says why. A server with
+  no API key answers ``?check=1`` with 403 to a browser page of another
+  site (``Sec-Fetch-Site: cross-site``), as an image tag would send it.
 - ``POST /v1/cluster/plan``: the plan of a configured model, as
   ``gmlx cluster plan --json`` prints it. The body names ``model`` and may
   set ``ctx``, ``width``, ``nodes`` and ``cuts``; with neither of the last
@@ -146,6 +148,16 @@ def _error(status: int, message: str, err_type: str = "invalid_request_error", *
 
 def _authed(request) -> None:
     importlib.import_module(_APP)._require_management_api_key(request)
+
+
+def _cross_site(request) -> bool:
+    """Whether a browser sent ``request`` from a page of another site,
+    as an image tag does, to a server with no API key. A server with a
+    key has checked it, and a client that is not a browser sends no
+    ``Sec-Fetch-Site``."""
+    if importlib.import_module(_APP)._server_api_key() is not None:
+        return False
+    return request.headers.get("sec-fetch-site", "").strip().lower() == "cross-site"
 
 
 async def _body(request) -> dict:
@@ -444,6 +456,9 @@ def install(app) -> None:
     async def cluster_status(request: Request):
         _authed(request)
         check = request.query_params.get("check", "") in ("1", "true", "yes")
+        if check and _cross_site(request):
+            return _error(403, "?check=1 reaches the paired Macs, and a page of another "
+                               "site may not ask for that", "permission_error")
         return await asyncio.to_thread(run, status, check)
 
     async def cluster_plan(request: Request):

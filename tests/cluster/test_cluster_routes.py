@@ -129,6 +129,29 @@ def test_with_the_cluster_off_the_routes_say_why(client, monkeypatch):
     assert "cluster" not in client.get("/v1/metrics", headers=AUTH).json()["server"]
 
 
+def test_a_page_of_another_site_cannot_make_a_keyless_server_check_its_peers(client,
+                                                                          monkeypatch):
+    """An image tag on another site sends ``Sec-Fetch-Site: cross-site``;
+    with no API key, ``?check=1`` from it is refused before any peer is
+    dialed. A request of the server's own page, a key, or no check is
+    served."""
+    from gmlx.cluster import routes
+
+    dialed = []
+    monkeypatch.setattr(routes, "status", lambda check: dialed.append(check) or {"ok": 1})
+    cross = {**AUTH, "Sec-Fetch-Site": "cross-site"}
+    assert client.get("/v1/cluster?check=1", headers=cross).status_code == 200
+    monkeypatch.setattr(_APP, "_server_api_key", lambda: None)
+    r = client.get("/v1/cluster?check=1", headers=cross)
+    assert r.status_code == 403
+    assert "a page of another site may not ask for that" in r.json()["error"]["message"]
+    assert client.get("/v1/cluster", headers=cross).status_code == 200
+    assert client.get("/v1/cluster?check=1", headers={
+        **AUTH, "Sec-Fetch-Site": "same-origin"}).status_code == 200
+    assert client.get("/v1/cluster?check=1", headers=AUTH).status_code == 200
+    assert dialed == [True, False, True, True]
+
+
 def test_while_its_port_is_held_the_routes_say_the_cluster_is_off_and_why(
         client, make_node, monkeypatch):
     a = make_node("alpha")
