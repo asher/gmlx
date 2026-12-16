@@ -37,7 +37,11 @@ class FakeSegment(SegmentRef):
         self.held: dict[int, int] = {}
         self.freed: list[int] = []
         self.fail: dict = {}
+        self.watched: list = []
         self._next = 100
+
+    def watch_prefix_cache(self, manager) -> None:
+        self.watched.append(manager)
 
     def _new(self, size: int) -> dict:
         h = self._next
@@ -431,3 +435,26 @@ def test_a_row_view_makes_no_cache_and_copies_only_as_a_snapshot():
     del view
     gc.collect()
     assert seg.freed == []
+
+
+def test_an_anchor_whose_follower_half_was_dropped_leaves_the_index():
+    """A split model's anchors register with the segment, so an eviction
+    notice drops the anchor that holds the dropped snapshot; an anchor
+    whose copy fails at a lookup is dropped there, not kept fresh."""
+    from gmlx.cache.snapshot import anchor_exact_lookup, anchor_exact_store
+    from gmlx.cluster.cache import drop_evicted_prefix_entries, mark_evicted
+
+    seg = FakeSegment()
+    man = apc.APCManager(num_blocks=8, block_size=16)
+    a, b = list(range(32)), list(range(100, 132))
+    assert anchor_exact_store(man, a, _live(seg, 32))
+    assert anchor_exact_store(man, b, _live(seg, 32))
+    assert seg.watched == [man, man]
+    idx = man._kq_anchor_cache
+    held_a = idx[next(k for k in idx if list(k[0]) == a)][0][2]
+    assert mark_evicted(seg, [held_a.handle]) == 1
+    assert drop_evicted_prefix_entries(man, seg) == 1
+    assert [list(k[0]) for k in idx] == [b]
+    seg.held.pop(idx[next(iter(idx))][0][2].handle)     # dropped, no notice yet
+    assert anchor_exact_lookup(man, b + [7]) == (None, 0)
+    assert not idx

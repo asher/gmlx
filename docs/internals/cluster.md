@@ -805,6 +805,7 @@ them. Each engine helper the stand-in meets becomes one cache op:
 | `extract(row)` | `CACHE_EXTRACT`, a new single-row handle |
 | `merge`, the prefix cache's warm merge | `CACHE_MERGE`, a new batch handle |
 | a prefix-cache store | `CACHE_CLONE` with `snapshot`, a new stand-in |
+| a finished row's store | `CACHE_CLONE` with `snapshot` and `row`, a new stand-in |
 | a prefix-cache lookup | `CACHE_CLONE` with `reserve`, a new stand-in |
 | `copy.deepcopy` | `CACHE_CLONE`, a new handle |
 | a capacity reserve | `CACHE_RESERVE` |
@@ -830,7 +831,10 @@ The prefix cache copies a stand-in through its `prefix_cache_clone`, one
 op each way: a store's copy is a snapshot the follower holds for the
 entry, and a lookup's is a copy of that snapshot reserved for the
 request in the same op, which runs as a request's cache and takes no
-snapshot's room. A copy the follower declines (`E_NO_ROOM`, `E_MEMORY`,
+snapshot's room. A finished row's store reads the row through a view
+(`RemoteSegmentRow`) and copies it in that one snapshot op, from views of
+the row on the follower; a store whose key is capped short of the row
+sends nothing, as no remote copy truncates. A copy the follower declines (`E_NO_ROOM`, `E_MEMORY`,
 or `E_REFUSED` for a cache its clone helper refuses), of a handle it no
 longer holds, or of a stand-in bound to no segment raises
 `ClusterCacheMiss`. The prefix cache's clone helper in `apc.py` returns
@@ -854,9 +858,11 @@ handle before any reply named it is a miss too, as is a reserve on a
 copy the follower no longer holds. A `Hop` sets its link's
 `on_evicted` to its own, which marks the stand-ins and then drops at once,
 from each prefix cache that stored a cache of that segment, the exact
-entries that hold a marked one. The gmlx prefix cache registers with the
-segment of each stand-in in a stack it stores, so the entry leaves
-before any lookup could pick it. No prefix cache sends an op while it
+entries and anchors that hold a marked one. The gmlx prefix cache
+registers with the segment of each stand-in in a stack it stores as an
+exact entry or an anchor, so the entry leaves before any lookup could
+pick it. An anchor whose copy fails at a lookup all the same is dropped
+there. No prefix cache sends an op while it
 holds its lock, so the drop, which takes that lock on the requesting
 thread, waits on no link. The stand-ins key a `SegmentRef` by its
 identity, so a ref of any class, a dataclass among them, is one

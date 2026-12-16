@@ -100,17 +100,25 @@ def watch_prefix_cache(manager, prompt_cache) -> None:
 
 
 def drop_evicted_prefix_entries(manager, segment: "SegmentRef") -> int:
-    """Drop the exact entries of ``manager`` that hold a stand-in of
-    ``segment`` whose follower dropped it; returns how many. The entries
-    are let go of after the manager's lock."""
+    """Drop the exact and anchor entries of ``manager`` that hold a
+    stand-in of ``segment`` whose follower dropped it; returns how many.
+    The entries are let go of after the manager's lock."""
     lock = getattr(manager, "lock", None)
-    exact = getattr(manager, "_exact_cache", None)
-    if lock is None or not isinstance(exact, dict):
+    if lock is None:
         return 0
+    # (index, the stand-in stack of an entry): exact entries hold one in
+    # ``prompt_cache``, anchors are ``(clones, nbytes)``.
+    tiers = ((getattr(manager, "_exact_cache", None),
+              lambda e: getattr(e, "prompt_cache", None)),
+             (getattr(manager, "_kq_anchor_cache", None),
+              lambda e: e[0] if isinstance(e, tuple) and e else None))
+    gone = []
     with lock:
-        keys = [k for k, e in exact.items()
-                if _holds_evicted(getattr(e, "prompt_cache", None) or (), segment)]
-        gone = [exact.pop(k) for k in keys]
+        for index, stack in tiers:
+            if not isinstance(index, dict):
+                continue
+            keys = [k for k, e in index.items() if _holds_evicted(stack(e) or (), segment)]
+            gone.extend(index.pop(k) for k in keys)
     n = len(gone)
     del gone
     return n
