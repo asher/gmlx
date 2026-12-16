@@ -40,6 +40,14 @@ is admitted on the governor's measure on the pass after; the gate passes
 the governor the join's uids, and clears that wait once one of them is
 admitted or none is still queued.
 
+A split model's join also runs on its followers. The projection prices
+each follower's share against that follower's last reported headroom,
+and a join the tightest follower has no room for defers before the
+governor is asked: nothing evicted on this Mac gives a follower room.
+The deferral line names that follower and its price, and past the
+ceiling the handoff sheds here only when this Mac's own projection is
+short too.
+
 The projection is conservative in one direction by design: a finished
 batch that has not yet released its footprint makes measured headroom
 look smaller than it will be, which biases toward deferring. That is the
@@ -165,6 +173,7 @@ def _should_decline(gen) -> bool:
 
     cands = pending[: len(uids)]
     hold = admission_hold_reason(gen)
+    peer = None
     if hold:
         projected, headroom, parts = 0.0, 0.0, hold
         if _evict_shortfall_held(gen, cands):
@@ -187,10 +196,16 @@ def _should_decline(gen) -> bool:
         # A holder that took its first step since that read is in the
         # headroom too: the tables of both reads stand.
         tables = tables | Held()
+        # A follower of a split model with no room for its share declines
+        # the join: nothing evicted here gives it room.
+        peer = _short_peer(verdict)
+        if peer is not None:
+            here_fits = projected <= headroom
+            projected, headroom, parts = peer
         # A join over the governed budget takes its shortfall from the
         # prompt cache pool first, also when it fits the working set: the
         # governor would hold every join behind it.
-        if (_evict_shortfall(gen, cands, projected)
+        elif (_evict_shortfall(gen, cands, projected)
                 or _fits_with_tables(projected, headroom, tables)):
             _log_admit(gen, uids, deferred)
             return False
@@ -205,11 +220,14 @@ def _should_decline(gen) -> bool:
         # tick (admitting one by one only while the projection fails).
         from .governor import make_room_for_admission
 
-        try:
-            make_room_for_admission(gen)
-        except Exception:
-            _log.warning("[admit] ceiling handoff shed failed",
-                         exc_info=True)
+        # Only for this Mac's own shortfall: a short follower's is not
+        # this Mac's to shed for.
+        if hold or peer is None or not here_fits:
+            try:
+                make_room_for_admission(gen)
+            except Exception:
+                _log.warning("[admit] ceiling handoff shed failed",
+                             exc_info=True)
         gen._kq_admit_ceiling_tick = True
         _log.warning(
             "[admit] defer ceiling %.0fs hit: admitting one row past "
@@ -226,7 +244,7 @@ def _should_decline(gen) -> bool:
 
     if hold:
         _LAST_DEFER = hold
-    elif dropping():
+    elif peer is None and dropping():
         _LAST_DEFER = ("a lookup table another model holds in memory is "
                        "dropped at its next step")
     else:
@@ -254,6 +272,13 @@ def _price_lone_join(gen) -> None:
             gen, gen._unprocessed_sequences[:len(_candidate_uids(gen))])
     except Exception:
         _log.debug("[admit] lone join projection failed", exc_info=True)
+
+
+def _short_peer(verdict):
+    """The ``(projected, headroom, parts)`` of the follower of a split
+    model that has no room for its share of the join, or None."""
+    peer = getattr(verdict, "peer", None)
+    return peer if peer is not None and peer[0] > peer[1] else None
 
 
 def _fits_with_tables(projected: float, headroom: float, tables) -> bool:
@@ -302,7 +327,8 @@ def _evict_shortfall_held(gen, cands) -> bool:
         return False
     stamp = getattr(gen, "_kq_admit_last_projection", None)
     verdict = project_admission(gen, cands)
-    if verdict is not None and _evict_shortfall(gen, cands, verdict[0]):
+    if (verdict is not None and _short_peer(verdict) is None
+            and _evict_shortfall(gen, cands, verdict[0])):
         return True
     gen._kq_admit_last_projection = stamp
     return False

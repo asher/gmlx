@@ -13,10 +13,12 @@ a split:
   followers' headrooms; otherwise the local figure. The prefill caps and
   the admission projection read it. The governor reads
   ``headroom_bytes``, this Mac's alone, as it sheds and evicts only here.
-- ``gmlx.serve.memory.project_admission`` passes its projection through
-  :func:`worst_node`, which prices each follower's share of the new KV
-  against that follower's headroom and returns the Mac with the least
-  room left.
+- ``gmlx.serve.memory.project_admission`` reads :func:`split_admission`,
+  which prices each follower's share of the new KV against that
+  follower's headroom and returns the follower with the least room left
+  beside this Mac's own headroom. The admit gate declines a join that
+  follower has no room for before the governor evicts anything here,
+  and judges this Mac's own projection against this Mac's headroom.
 
 Peer bytes are the prefix-cache snapshots held here for the segments other
 Macs placed on this Mac, and those segments while they are idle. The
@@ -148,28 +150,30 @@ def split_of(model):
     return None
 
 
-def worst_node(model, kv_bytes: float, transient: float, projected: float, head: float):
-    """The admission projection of the Mac with the least room left:
-    ``(projected, headroom, node)``, node None for this Mac. For a split
-    model each follower that has reported is priced at its share of
-    ``kv_bytes``, this Mac's new KV, by the plan's KV bytes of each range,
-    plus ``transient``; this Mac keeps ``projected`` against its own
-    headroom, the one :func:`floor` last read on this thread. Without a
-    split it returns ``(projected, head, None)``."""
+def split_admission(model, kv_bytes: float, transient: float, head: float):
+    """This Mac's headroom for an admission, and the follower of a split
+    model with the least room left: ``(head, follower)``. ``head`` is the
+    one :func:`floor` last read on this thread, this Mac's own. Each
+    follower that has reported is priced at its share of ``kv_bytes``,
+    this Mac's new KV, by the plan's KV bytes of each range, plus
+    ``transient``; ``follower`` is ``(projected, headroom, node, kv)`` of
+    the one whose headroom less its price is least, ``kv`` its share, or
+    None. Without a split it returns ``(head, None)``."""
     split = split_of(model)
     if split is None or split.closed:
-        return projected, head, None
+        return head, None
     local = getattr(_tl, "local", None)
     if local is None:
         local = head
-    best = (projected, local, None)
+    best = None
     for name, share, h in split.peer_shares():
         if h is None:
             continue
-        mine = kv_bytes * share + transient
-        if h - mine < best[1] - best[0]:
-            best = (mine, h, name)
-    return best
+        kv = kv_bytes * share
+        mine = kv + transient
+        if best is None or h - mine < best[1] - best[0]:
+            best = (mine, h, name, kv)
+    return local, best
 
 
 # ``owner`` of the pending queries: the bytes of every take, whoever it was

@@ -923,12 +923,15 @@ number without a split:
   the admission projection read it. The governor reads
   `headroom_bytes`, this Mac's alone: it sheds and evicts only here, so
   a short follower never makes it shed this Mac's rows or peer bytes.
-- `project_admission` passes its projection through `memory.worst_node`.
-  Each follower that has reported is priced at its share of the new KV,
-  the plan's KV bytes of its range per byte of this Mac's, plus the
-  transient, against its own headroom; this Mac keeps its projection
-  against its own. The Mac with the least room left decides, and the
-  admission line names a follower when it is that one.
+- `project_admission` reads `memory.split_admission`. Each follower
+  that has reported is priced at its share of the new KV, the plan's KV
+  bytes of its range per byte of this Mac's, plus the transient, against
+  its own headroom; this Mac keeps its projection against its own. The
+  admit gate defers a join the follower with the least room left cannot
+  hold, before the governor is asked, and the deferral line names that
+  follower with its share and transient. Otherwise the governor's cover,
+  the held tables' fit and the defer ceiling's handoff judge this Mac's
+  projection against this Mac's headroom, as without a split.
 
 `Split.remote_bytes()`, the followers' cache bytes, is a resident
 model's `remote_bytes` in `/v1/metrics`, never in this Mac's bytes.

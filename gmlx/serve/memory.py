@@ -34,6 +34,9 @@ from __future__ import annotations
 
 import logging
 import os
+import time
+
+from gmlx.cluster.memory import split_admission
 
 from .batch_rows import batch_rows
 
@@ -616,9 +619,11 @@ def project_admission(gen, candidates):
     """Projected bytes committing ``candidates`` on top of the live batch,
     against measured headroom.
 
-    Returns ``(projected, headroom, parts)`` with parts a human-readable
-    breakdown, or None when there is no basis to project (no boot table
-    and no measured batch, probe failure): the gate must admit then. A
+    Returns ``(projected, headroom, parts)`` for this Mac, with parts a
+    human-readable breakdown, as a :class:`Projection` whose ``peer``
+    holds the follower of a split model with the least room left; or None
+    when there is no basis to project (no boot table and no measured
+    batch, probe failure): the gate must admit then. A
     fresh model prices from the boot table's rates until the first batch
     is measured.
     ``candidates`` are pending-queue tuples (uid, prompt, max_tokens, ...).
@@ -699,18 +704,25 @@ def project_admission(gen, candidates):
     # pending (or its prompt batch is in flight) the declared next-tick
     # peak includes this projection, without re-walking anything. The
     # candidates' uids tie it to that join.
-    import time
-
     gen._kq_admit_last_projection = (time.perf_counter(), projected,
                                      tuple(c[0] for c in candidates))
-    # A split model admits on the Mac with the least room left.
-    from gmlx.cluster.memory import worst_node
+    head, peer = split_admission(getattr(gen, "model", None), kv_new,
+                                 transient, head)
+    out = Projection((projected, head, parts))
+    if peer is not None:
+        theirs, room, node, kv = peer
+        out.peer = (theirs, room, f"kv {kv / 1e9:.1f} + transient"
+                    f" {transient / 1e9:.1f} on {node}")
+    return out
 
-    projected, head, node = worst_node(getattr(gen, "model", None), kv_new, transient,
-                                       projected, head)
-    if node is not None:
-        parts += f" on {node}"
-    return projected, head, parts
+
+class Projection(tuple):
+    """``(projected, headroom, parts)`` of a join on this Mac. ``peer`` is
+    the same triple for the follower of a split model with the least room
+    left, or None: a follower holds no reserve of this Mac's, so its parts
+    are its share of the new KV and the transient."""
+
+    peer = None
 
 
 def admission_slack_bytes(gen, n_candidates: int) -> float:

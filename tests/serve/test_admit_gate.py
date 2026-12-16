@@ -1075,6 +1075,86 @@ def test_a_join_still_held_in_yellow_keeps_its_projection_stamp(
     assert g._kq_admit_last_projection[1] == 7 * block
 
 
+def _split_join(monkeypatch, g, block, here_blocks, peer_blocks, peer_room):
+    """Have the projection price the join as a split model's: this Mac's
+    pair against the pool's governed room, as in ``_pooled_gen``, and the
+    tightest follower, beta, at ``peer_blocks`` against ``peer_room``."""
+    import time
+
+    import gmlx.serve.governor as gov
+
+    def project(gen, cands):
+        gen._kq_admit_last_projection = (time.perf_counter(),
+                                         here_blocks * block)
+        head, _ = gov._headroom_and_ws(0.05)
+        out = sm.Projection((here_blocks * block, head, "kv"))
+        out.peer = (peer_blocks * block, peer_room * block,
+                    "kv 0.0 + transient 0.0 on beta")
+        return out
+
+    monkeypatch.setattr(sm, "project_admission", project)
+
+
+@pytest.mark.parametrize("band", [0, 1], ids=["green", "held-in-yellow"])
+def test_a_short_follower_defers_a_join_and_evicts_nothing_here(
+        gated, monkeypatch, band):
+    """A split model's join whose tightest follower has no room for its
+    share defers, and this Mac's pool stays whole, though the pool could
+    cover this Mac's own shortfall: nothing evicted here gives the
+    follower room. The deferral names the follower and its price."""
+    import gmlx.serve.governor as gov
+
+    wrapped, clock = gated
+    g, m, block = _pooled_gen(monkeypatch, 7, band=band)
+    _split_join(monkeypatch, g, block, 7, 12, 5)
+    for _ in range(3):
+        clock.advance(0.05)
+        wrapped(g)
+    assert g.admitted == []
+    assert len(m.hash_table) == 36
+    assert gov._STATS["shortfall_evictions"] == 0
+    if band == 0:
+        assert ag.admit_stats()["last_defer_reason"].endswith(
+            "(kv 0.0 + transient 0.0 on beta) > headroom 0.0 GB")
+
+
+def test_a_follower_with_room_leaves_the_governor_this_macs_join(
+        gated, monkeypatch):
+    """When the tightest follower has room, the governor's cover prices
+    this Mac's own join: one 7 blocks over 2 of governed room takes its
+    shortfall from the pool, never the follower's larger figure."""
+    wrapped, _ = gated
+    g, m, block = _pooled_gen(monkeypatch, 7, band=0)
+    _split_join(monkeypatch, g, block, 7, 20, 30)
+    full = m.resident_bytes()
+    wrapped(g)
+    assert g.admitted == [1]
+    assert full - m.resident_bytes() == 6 * block
+
+
+@pytest.mark.parametrize("here_blocks, sheds", [(1, False), (7, True)],
+                         ids=["fits-here", "short-here"])
+def test_past_the_ceiling_a_short_follower_sheds_nothing_here(
+        gated, monkeypatch, here_blocks, sheds):
+    """Past the defer ceiling a join a short follower held is admitted one
+    row, as any; the handoff sheds this Mac's caches only when this Mac's
+    own join is short too."""
+    import gmlx.serve.governor as gov
+
+    wrapped, clock = gated
+    monkeypatch.setenv("GMLX_ADMIT_DEFER_MAX_S", "1")
+    g, m, block = _pooled_gen(monkeypatch, 50, band=0)
+    _split_join(monkeypatch, g, block, here_blocks, 12, 5)
+    shed = []
+    monkeypatch.setattr(gov, "make_room_for_admission", shed.append)
+    for _ in range(5):
+        clock.advance(0.6)
+        wrapped(g)
+    assert g.admitted == [1]
+    assert (shed == [g]) is sheds
+    assert len(m.hash_table) == 36
+
+
 def test_partial_free_slots_admit_without_starving():
     """When 0 < free < prefill_batch_size (e.g. 9/16 active with pbs=8),
     ar.BatchGenerator, admit_gate and governor admit up to free slots instead
