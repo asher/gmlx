@@ -51,7 +51,7 @@ def test_a_server_stop_gives_its_advert_no_more_than_the_cluster_stop_time():
     assert start + sc.STOP_S <= deadline <= end + sc.STOP_S
 
 
-def test_a_stop_whose_time_is_used_up_gives_its_advert_none():
+def test_a_stop_whose_time_is_used_up_gives_its_advert_no_time():
     node, adv, lst, hosting = _node()
     deadline = time.monotonic() - 1
     node._stop_rest(deadline)
