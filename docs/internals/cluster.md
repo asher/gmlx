@@ -411,8 +411,9 @@ can run long, with the bridge lookup that `Listener.start` runs once a
 bind on the addresses it reused succeeds: two spawns, `networksetup`
 then `ifconfig`, each with its own 10 s timeout, so up to about 20 s.
 The shutdown waits for it only within `STOP_S`; a listener the thread
-starts after that sees the stop and stops itself. The routes, and the metrics, report such a node as `enabled`
-false, its `reason`, and `waiting` while it tries the port.
+starts after that sees the stop and stops itself. The routes, and the
+metrics, report such a node as `enabled` false, its `reason`, and
+`waiting` while it tries the port.
 The listener reads the bridge's addresses when it binds, so a cable
 connected after that is not listened on until the server restarts. A
 LOAD's file is looked for by name in
@@ -1009,7 +1010,9 @@ a thread that has ended; an op on it from then on is `E_EVICTED`. A
 segment that stops for any reason while links hold it, evicted, drained
 or ended on an error, hangs those links up from its thread
 (`Hosting._gone`), so each coordinator sees its link end before its
-next request rather than at a failed op of it. The
+next request rather than at a failed op of it, and before it drops the
+layers. The window left: a request admitted before the hang-up lands fails at
+its first op, and a peer gone with no FIN is seen only by an op. The
 pool then takes its entry out on a thread of its own, whatever holds
 it, and no acquire returns a segment whose thread has ended (a LOAD
 that comes first takes it out under the build lock), so the

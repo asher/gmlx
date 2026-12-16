@@ -29,9 +29,9 @@ A segment's GGUF is looked up by its file name in ``cluster.push_dir``,
 then each ``server.model_dirs`` entry, then the folder of each configured
 model, of the config as the server's last reload left it, then in those
 of its start, and taken only when its identity is the one the LOAD
-names. The
-listener also takes the GGUFs paired Macs push (``gmlx.cluster.push``),
-into ``cluster.push_dir``, else the first ``server.model_dirs`` entry.
+names. The listener also takes the GGUFs paired Macs push
+(``gmlx.cluster.push``), into ``cluster.push_dir``, else the first
+``server.model_dirs`` entry.
 """
 from __future__ import annotations
 
