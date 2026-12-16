@@ -407,10 +407,11 @@ between its stop and its start. The shutdown ends the thread, and waits
 for it only until it no longer starts or stops the listener: the bridge
 lookup and the advert after a bind run outside the node's lock, and an
 advert made once the node stopped is stopped there. A bind of the thread
-still holds a shutdown, with the bridge lookup that `Listener.start`
-runs once a bind on the addresses it reused succeeds: two spawns,
-`networksetup` then `ifconfig`, each with its own 10 s timeout, so up to
-about 20 s. The routes, and the metrics, report such a node as `enabled`
+can run long, with the bridge lookup that `Listener.start` runs once a
+bind on the addresses it reused succeeds: two spawns, `networksetup`
+then `ifconfig`, each with its own 10 s timeout, so up to about 20 s.
+The shutdown waits for it only within `STOP_S`; a listener the thread
+starts after that sees the stop and stops itself. The routes, and the metrics, report such a node as `enabled`
 false, its `reason`, and `waiting` while it tries the port.
 The listener reads the bridge's addresses when it binds, so a cable
 connected after that is not listened on until the server restarts. A
@@ -427,11 +428,25 @@ store and `cluster.drain_wait_s`, so its cold loads may split (see
 takes the `Splits` back from the pool, so no new split is made, and
 closes each split the pool holds (`close_splits`): its entry drains, and
 its UNLOADs go out on threads the stop waits for up to `CLOSE_WAIT_S`
-(10 s), so each follower frees its layers at once rather than at its
+(2 s), so each follower frees its layers at once rather than at its
 keep time. A split a teardown closes, as after `/unload`, closes on the
-same kind of thread, and the process's exit waits for it as well. Then
-the shutdown stops the advert, then the listener, which ends every link
-and frees its caches, then the hosting, which unloads the segments left.
+same kind of thread, and the process's exit waits for it as well. The
+stop and the exit share one deadline (`end_split_closes`): the first to
+wait sets it, a later one waits only what is left, and once it passes
+the links of the closes still sending are hung up, which ends each at
+once and leaves those layers to the follower's keep time. Then the
+shutdown stops the advert, then the listener, which ends every link and
+frees its caches, then the hosting, which unloads the segments left on
+threads of their own. The whole cluster stop ends within `STOP_S` (3 s),
+what the workers' joins at exit (`gmlx.serve.exit_join`) leave of `gmlx
+serve stop`'s 15 s: the port's retries, the listener's joins and the
+hosting's unloads are each waited for only until then, so no stop waits
+for the build lock behind a load. Each segment's thread registers with
+`exit_join.stop_at_exit`, so the exit stops it before the interpreter
+finalizes, as it stops a generation worker; one still in a forward past
+its join is named, and the process ends before finalizing, and a segment
+whose layers still load at the stop makes the serve end as it does with
+a model loading (`end_if_loading`).
 
 The patch chain adds the cluster's routes (`gmlx/cluster/routes.py`),
 which read the node, why the cluster is off and the config through

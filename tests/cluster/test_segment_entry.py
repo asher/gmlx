@@ -134,6 +134,35 @@ def test_a_segment_loads_and_tears_down_on_its_own_thread(monkeypatch):
     assert drops == [name] and seg.gone.is_set() and not seg.segment._thread.is_alive()
 
 
+def test_a_segments_thread_is_stopped_at_exit_and_one_still_running_is_named(
+        monkeypatch, caplog):
+    """The thread runs the model's layers, so the exit stops it before the
+    interpreter finalizes, as it stops a generation worker: a forward that
+    outlasts the join leaves it named, and the exit ends the process
+    before finalizing rather than with that thread alive."""
+    from gmlx.serve import exit_join
+
+    monkeypatch.setattr(exit_join, "_stops", [])
+    monkeypatch.setattr(exit_join, "_left", False)
+    monkeypatch.setattr(exit_join, "_exiting", False)
+    monkeypatch.setattr(exit_join, "_JOIN_S", 1.0)
+    _, pool, _ = make_pool(64, {})
+    seg, _ = _stub_segment(pool, "/m.gguf")
+    host = seg.segment
+    assert [s() for s, _ in exit_join._stops] == [host.stop_at_exit]
+    assert not host.loading()
+    running, release = threading.Event(), threading.Event()
+    host.post(lambda: (running.set(), release.wait(60)))
+    assert running.wait(60)
+    exit_join._stop_all()
+    assert exit_join._left and host._thread.is_alive()
+    assert "the thread of layers 2-4 of m.gguf still runs at exit" in caplog.text
+    release.set()
+    host._thread.join(60)
+    assert not host._thread.is_alive() and host.stopped
+    pool.clear()
+
+
 def test_a_segment_thread_that_ends_on_an_error_fails_the_ops_queued_on_it(monkeypatch,
                                                                          caplog):
     """The phase reset after an op raises, which ends the thread: its

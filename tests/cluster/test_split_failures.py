@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -308,6 +309,62 @@ def test_the_servers_stop_unloads_each_split_so_its_follower_frees_the_layers(sp
     assert all(h.link.closed for h in old.hops)
     assert seg.segment.links == 0 and seg.gone.wait(60)
     assert s.entry.gone.wait(60)
+
+
+def _serve_node(mac, name):
+    from gmlx.config import ClusterCfg
+    from gmlx.serve.patches import cluster as sc
+
+    n = mac.node
+    return sc.ServeNode(n.listener, mac.hosting, pool=mac.pool, splits=mac.splits,
+                        home=n.home, ccfg=ClusterCfg(name=name, port=n.listener.port,
+                                                     discover=False), name=name)
+
+
+def test_a_stop_whose_follower_never_answers_its_unload_ends_within_its_share(
+        split, monkeypatch):
+    """beta takes the UNLOAD and never answers, as a Mac asleep does. The
+    stop waits CLOSE_WAIT_S, hangs the link up, which ends the close, and
+    the whole stop ends within STOP_S; the exit then waits for nothing."""
+    from gmlx.serve import residency_teardown as rt
+    from gmlx.serve.patches import cluster as sc
+
+    s = split
+    held = threading.Event()
+    monkeypatch.setattr(s.beta.hosting, "_unload", lambda sess, req: held.wait(60))
+    old = s.entry.split
+    t0 = time.monotonic()
+    try:
+        _serve_node(s.alpha, "alpha").stop()
+        took = time.monotonic() - t0
+        assert took < sc.STOP_S + 3, took
+        assert old.closed and all(h.link.closed for h in old.hops)
+        assert rt._CLOSES == {}
+        t1 = time.monotonic()
+        assert rt.end_split_closes()          # the exit hook
+        assert time.monotonic() - t1 < 1.5
+    finally:
+        held.set()
+
+
+def test_a_stop_during_a_build_on_the_follower_does_not_wait_for_the_build(split):
+    """A build holds beta's build lock when beta's server stops: the stop
+    ends within STOP_S, and the segment it could not unload goes once the
+    build lets the lock go."""
+    from gmlx.serve.patches import cluster as sc
+
+    s = split
+    (seg,) = segments(s.beta)
+    s.beta.pool._build_lock.acquire()
+    try:
+        t0 = time.monotonic()
+        _serve_node(s.beta, "beta").stop()
+        took = time.monotonic() - t0
+        assert took < sc.STOP_S + 3, took
+        assert not seg.gone.is_set()
+    finally:
+        s.beta.pool._build_lock.release()
+    assert seg.gone.wait(60)
 
 
 def test_a_teardowns_close_is_waited_for_at_the_stop_and_the_exit(split, monkeypatch):

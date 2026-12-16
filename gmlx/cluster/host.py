@@ -266,6 +266,12 @@ class SegmentHost:
             target=self._run, daemon=True,
             name=f"gmlx-segment-{name}-{spec.start}-{spec.end}")
         self._thread.start()
+        # The thread runs the model's layers, compiled ones among them, so
+        # it is stopped before the interpreter finalizes, as a generation
+        # worker is.
+        from gmlx.serve import exit_join
+
+        exit_join.stop_at_exit(self.stop_at_exit, self.loading)
 
     # The thread.
 
@@ -389,6 +395,27 @@ class SegmentHost:
                 self._jobs.put(None)
         if threading.current_thread() is not self._thread:
             self._thread.join()
+
+    def loading(self) -> bool:
+        """Whether the segment's layers are still loading."""
+        return self.model is None and not self.stopped
+
+    def stop_at_exit(self, timeout: float) -> bool:
+        """At the process's exit: :meth:`stop`, waiting up to ``timeout``
+        for the thread. False, with one line logged, while it still runs,
+        as it does in a forward that outlasts the wait."""
+        with self._lock:
+            if not self.stopped:
+                self.stopped = True
+                self._jobs.put(None)
+        if threading.current_thread() is self._thread:
+            return True
+        self._thread.join(timeout)
+        if not self._thread.is_alive():
+            return True
+        _log.warning("cluster: the thread of layers %d-%d of %s still runs at exit",
+                     self.spec.start, self.spec.end, os.path.basename(self.spec.path))
+        return False
 
     def _drop(self) -> None:
         self.held.clear()
@@ -1098,23 +1125,39 @@ class Hosting:
         self.snapshots = PeerSnapshots(pool)
         set_snapshot_store(self.snapshots)
 
-    def close(self) -> None:
+    def close(self, deadline: float | None = None) -> None:
         """Once the listener has stopped, so no link holds a segment: unload
         every segment hosted here, which no peer can reach any more, then
         take this hosting's store of the peer snapshots back out of the
         governor, if it is still the one installed. The governor then
         counts no peer bytes here, neither idle segments nor snapshots. A
         segment that stays (one a link still holds) leaves with its idle
-        time."""
+        time. With ``deadline`` (monotonic), as at the server's stop, the
+        unloads run on threads of their own, waited for until then: one
+        that waits for the build lock behind a load is left to it, and the
+        process's exit stops each segment's thread (``SegmentHost``)."""
         from gmlx.serve.residency_types import SEGMENT_KIND
 
         from . import memory
 
-        for e in list(self.pool.figures.entries):
-            if e.kind == SEGMENT_KIND and e.segment is not None:
-                self._unload_segment(e)
-        if memory.snapshot_store() is self.snapshots:
-            memory.set_snapshot_store(None)
+        try:
+            held = [e for e in list(self.pool.figures.entries)
+                    if e.kind == SEGMENT_KIND and e.segment is not None]
+            if deadline is None:
+                for e in held:
+                    self._unload_segment(e)
+            else:
+                threads = [threading.Thread(
+                    target=self._unload_segment, args=(e,), daemon=True,
+                    name=f"gmlx-segment-unload-{e.segment.spec.start}-"
+                         f"{e.segment.spec.end}") for e in held]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(max(0.0, deadline - time.monotonic()))
+        finally:
+            if memory.snapshot_store() is self.snapshots:
+                memory.set_snapshot_store(None)
 
     # Dispatch.
 

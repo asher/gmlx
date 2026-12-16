@@ -336,19 +336,25 @@ class Listener:
         for s in socks:
             s.close()
 
-    def stop(self) -> None:
-        """Close every socket and connection, and wait for their threads."""
+    def stop(self, deadline: float | None = None) -> None:
+        """Close every socket and connection, and wait for their threads,
+        each up to 5 s, and all of them until ``deadline`` (monotonic)
+        when given."""
+        def wait() -> float:
+            if deadline is None:
+                return 5.0
+            return max(0.0, min(5.0, deadline - time.monotonic()))
         self._stop.set()
         self._close_sockets()
         for t in self._threads:
-            t.join(timeout=5)
+            t.join(timeout=wait())
         self._threads.clear()
         with self._conns_lock:
             conns = dict(self._conns)
         for c in conns:
             c.hang_up()              # each thread closes its own
         for t in conns.values():
-            t.join(timeout=5)
+            t.join(timeout=wait())
         self.active = False
 
     def __enter__(self):
