@@ -695,9 +695,11 @@ class DS4BatchPoolingCache(_BaseCache):
 
     ``pooled`` [B, P, D] is as wide as the longest row's pools. Its buffer
     grows in steps of ``grow_step`` pools (1: to the width, a copy of the
-    whole buffer each time the longest row completes a pool); past 1,
-    ``buffer`` is the dense buffer of which ``pooled`` is the first P
-    columns, for a reader that takes the columns past P as hidden."""
+    whole buffer each time the longest row completes a pool past the
+    buffer's columns). ``buffer`` is the dense buffer of which ``pooled``
+    is the first P columns, for a reader that takes the columns past P as
+    hidden. A rollback or a filter narrows ``pooled`` and keeps the
+    buffer's columns."""
 
     grow_step = 1
 
@@ -1154,13 +1156,17 @@ class DS4BatchPoolingCache(_BaseCache):
             self.buf_kv = self.buf_kv[batch_indices]
             self.buf_gate = self.buf_gate[batch_indices]
         self._pool_lengths = [self._pool_lengths[i] for i in idx_list]
-        if self.pooled is not None:
+        if self._buf is not None:
             # Narrow to the widest row left: a departed row's columns would
             # keep every row on the masked route and steer the dense or
-            # top-k choice for the rest of the batch.
+            # top-k choice for the rest of the batch. The buffer keeps its
+            # columns, so the rows left grow into them without a copy.
             P = max(self._pool_lengths, default=0)
-            self.pooled = (self.pooled[batch_indices, :P] if P > 0
-                           else None)
+            if P > 0:
+                self._buf = self._buf[batch_indices]
+                self._n = P
+            else:
+                self.pooled = None
         if self._prev_kv is not None:
             self._prev_kv = self._prev_kv[batch_indices]
             self._prev_gate = self._prev_gate[batch_indices]
