@@ -1127,6 +1127,7 @@ def test_the_menu_bar_s_restart_leaves_its_app_and_gmlx_restart_builds_it(monkey
     import json
 
     monkeypatch.setattr(lc, "refresh_menubar_bundle", _REFRESH)
+    monkeypatch.setattr(lc, "_APP_KEYS_MISSING_SAID", False)
     exe, py, signs = _standalone_bundle(monkeypatch, tmp_path)
     config = tmp_path / "gmlx.yaml"
     config.write_text(json.dumps({"cluster": {"enabled": True}}))
@@ -1140,11 +1141,117 @@ def test_the_menu_bar_s_restart_leaves_its_app_and_gmlx_restart_builds_it(monkey
     assert lc.restart("127.0.0.1", 8080, err=err) == 0
     assert os.readlink(exe.parent.parent / "lib") == str(py.parent.parent / "lib")
     assert exe.read_bytes() == b"stub v1" and signs == [False]
-    assert not lc.procname.cluster_keys_in_bundle() and err.getvalue() == ""
+    # The menu bar says once that the keys need a terminal restart.
+    assert not lc.procname.cluster_keys_in_bundle()
+    assert err.getvalue() == lc.APP_KEYS_MISSING + "\n"
+    assert "gmlx restart in a terminal" in lc.APP_KEYS_MISSING
+    assert lc.restart("127.0.0.1", 8080, err=err) == 0
+    assert err.getvalue() == lc.APP_KEYS_MISSING + "\n"
     monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(py))
     assert lc.restart("127.0.0.1", 8080, err=err) == 0
     assert lc.procname.cluster_keys_in_bundle() and signs == [False, True]
-    assert len(calls["start"]) == 2
+    assert len(calls["start"]) == 3
+
+
+@pytest.mark.parametrize("enabled", [None, False])
+def test_the_menu_bar_s_restart_is_quiet_where_the_cluster_does_not_run(monkeypatch,
+                                                                       tmp_path, enabled):
+    """With no peer paired and cluster.enabled unset or false, the menu
+    bar's Restart says nothing about the app's keys, as before them."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    import json
+
+    monkeypatch.setattr(lc, "refresh_menubar_bundle", _REFRESH)
+    monkeypatch.setattr(lc, "_APP_KEYS_MISSING_SAID", False)
+    exe, py, signs = _standalone_bundle(monkeypatch, tmp_path)
+    config = tmp_path / "gmlx.yaml"
+    config.write_text(json.dumps({} if enabled is None else {"cluster": {"enabled": enabled}}))
+    lc.write_run("127.0.0.1", 8080, {"pid": 555, "pgid": 555, "host": "127.0.0.1",
+                                     "port": 8080, "managed_by": "detach",
+                                     "argv": ["serve", "--config", str(config)],
+                                     "config_abspath": str(config)})
+    _restart_spies(monkeypatch)
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: os.path.realpath(exe))
+    err = io.StringIO()
+    assert lc.restart("127.0.0.1", 8080, err=err) == 0
+    assert err.getvalue() == "" and signs == [False]
+    assert not lc.procname.cluster_keys_in_bundle()
+
+
+def test_a_copy_of_the_app_s_own_executable_leaves_it_and_its_lib_link(monkeypatch,
+                                                                       tmp_path):
+    """Run from the app, the stub to copy is the app's executable: no copy
+    onto itself, no stamp beside it, and its lib link, which reaches the
+    source interpreter's lib, stays."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    exe, py, signs = _standalone_bundle(monkeypatch, tmp_path)
+    lib = exe.parent.parent / "lib"
+    app = lc.procname._app_dir()
+    stamps = {p.name: p.read_bytes() for p in app.glob("gmlx.app.*")}
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: os.path.realpath(exe))
+    lc.procname._link_runtime_lib(exe, os.path.realpath(exe))
+    assert os.readlink(lib) == str(py.parent.parent / "lib")
+    assert lc.procname._copy_stub(exe) is False
+    assert lc.procname._copy_stub(exe, stamp=app / "gmlx.app.src",
+                                  mark=app / "gmlx.app.unsigned") is False
+    assert sorted(os.listdir(exe.parent)) == ["gmlx"]
+    assert os.readlink(lib) == str(py.parent.parent / "lib")
+    assert stamps == {p.name: p.read_bytes() for p in app.glob("gmlx.app.*")}
+
+
+def test_a_sign_cut_short_after_a_copy_signs_at_the_next_launch(monkeypatch, tmp_path):
+    """The executable is copied again under a signed stamp that still
+    matches, and the sign is cut short: the next launch signs, and the raw
+    copy is never taken for the signed one."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    exe, py, signs = _standalone_bundle(monkeypatch, tmp_path)
+    exe.unlink()
+
+    def cut(exe, script, info=None, own=True):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(lc.procname, "_sign_in_stage", cut)
+    with pytest.raises(KeyboardInterrupt):
+        lc.procname.menubar_bundle()
+    assert exe.read_bytes() == b"stub v1"
+    monkeypatch.setattr(lc.procname, "_sign_in_stage",
+                        lambda exe, script, info=None, own=True: signs.append(own))
+    assert lc.procname.menubar_bundle() == str(exe)
+    assert signs == [False, False]
+    assert lc.procname.bundle_sign_failure() is None
+    assert lc.procname.menubar_bundle() == str(exe) and signs == [False, False]
+
+
+def test_a_failed_copy_from_another_python_leaves_an_earlier_signature(monkeypatch,
+                                                                       tmp_path):
+    """A bundle an earlier gmlx signed without a stamp, then a launch from
+    another python whose copy fails: the bundle is as it was, and the
+    first python takes its signature without signing again."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    exe, py, signs = _standalone_bundle(monkeypatch, tmp_path)
+    app = lc.procname._app_dir()
+    (app / "gmlx.app.signed").unlink()          # as an earlier gmlx left it
+    other = tmp_path / "other" / "bin" / "python3.12"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"stub other")
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(other))
+    write = lc.procname._atomic_write
+
+    def full(dest, data, *, mode=None):
+        if dest == exe:
+            raise OSError(28, "No space left on device")
+        return write(dest, data, mode=mode)
+    monkeypatch.setattr(lc.procname, "_atomic_write", full)
+    assert lc.procname.menubar_bundle() is None
+    assert not (app / "gmlx.app.unsigned").exists()
+    monkeypatch.setattr(lc.procname, "_atomic_write", write)
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(py))
+    assert lc.procname.menubar_bundle() == str(exe)
+    assert signs == [False] and exe.read_bytes() == b"stub v1"
+    assert lc.procname.bundle_sign_failure() is None
 
 
 # start_background: happy path bakes host/port + writes a `running` runfile

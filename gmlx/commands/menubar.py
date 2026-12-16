@@ -1081,9 +1081,18 @@ class _MenuBarApp:
             try:
                 if run and run.get("managed_by") == "launchd":
                     label = run.get("label") or lifecycle._label(self.host, self.port)
+                    # The kickstart adds no keys to the app either, so it says
+                    # the step that does, as lifecycle.restart does.
+                    err = io.StringIO()
+                    lifecycle.say_app_keys_missing(
+                        lifecycle.cluster_setting(run.get("config_abspath")), out=err)
                     subprocess.run(
                         [LAUNCHCTL, "kickstart", "-k", f"gui/{os.getuid()}/{label}"],
                         capture_output=True)
+                    if err.getvalue():
+                        print(err.getvalue(), end="", file=sys.stderr)
+                        self._notification("gmlx", "The server restarted",
+                                           notification_text(err.getvalue()))
                     return
                 # A refused restart keeps the server running and says why, and
                 # its first sentence names the step. A start that fails after
@@ -1095,11 +1104,20 @@ class _MenuBarApp:
                                        on_start=tried.append)
                 print(err.getvalue(), end="", file=sys.stderr)
                 self._last_start = tried[0] if rc != 0 and tried else None
+                text = err.getvalue()
+                keys = lifecycle.APP_KEYS_MISSING + "\n"
                 if rc != 0:
-                    text = err.getvalue()
+                    # The failure's own reason takes the notification, so the
+                    # keys line waits for the next Restart to post it.
+                    if keys in text:
+                        text = text.replace(keys, "")
+                        lifecycle.unsay_app_keys_missing()
                     self._notification("gmlx", "The server did not restart",
                                        start_failure_text(text) if tried
                                        else refusal_text(text))
+                elif keys in text:
+                    self._notification("gmlx", "The server restarted",
+                                       notification_text(keys))
             finally:
                 self._restarting.clear()
         self._spawn(work)
