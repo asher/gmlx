@@ -57,6 +57,7 @@ import queue
 import re
 import threading
 import time
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
@@ -217,6 +218,49 @@ class _Job:
         self.started_ns = self.ended_ns = 0
 
 
+class _SegmentThreads:
+    """Every segment's thread, stopped at the process's exit before the
+    interpreter finalizes (``gmlx.serve.exit_join``), as a generation
+    worker is: the thread runs the model's layers, compiled ones among
+    them. All of them are told to end first, then joined until one
+    deadline; a thread still running then, in a forward that outlasts the
+    wait, is named, and the process ends before finalizing. A segment
+    whose layers load counts as a worker still loading."""
+
+    def __init__(self):
+        self._hosts: weakref.WeakSet = weakref.WeakSet()
+        self._lock = threading.Lock()
+
+    def add(self, host: "SegmentHost") -> None:
+        from gmlx.serve import exit_join
+
+        with self._lock:
+            self._hosts.add(host)
+            if not exit_join.stops_at_exit(self.stop):
+                exit_join.stop_at_exit(self.stop, self.loading)
+
+    def loading(self) -> bool:
+        return any(h._loading for h in list(self._hosts))
+
+    def stop(self, timeout: float) -> bool:
+        hosts = [h for h in list(self._hosts) if h._thread is not threading.current_thread()]
+        for h in hosts:
+            h._end_at_exit()
+        end = time.monotonic() + timeout
+        left = []
+        for h in hosts:
+            h._thread.join(max(0.0, end - time.monotonic()))
+            if h._thread.is_alive():
+                left.append(h)
+        for h in left:
+            _log.warning("cluster: the thread of layers %d-%d of %s still runs at exit",
+                         h.spec.start, h.spec.end, os.path.basename(h.spec.path))
+        return not left
+
+
+_AT_EXIT = _SegmentThreads()
+
+
 class SegmentHost:
     """One segment's thread: its load, its ops in the order they arrive,
     and its teardown. ``held`` is touched on that thread only; ``live``,
@@ -258,8 +302,10 @@ class SegmentHost:
         self.dropped = False
         # Set when the thread ended on an error rather than at a stop.
         self.died = False
-        # Set while the thread loads the layers.
+        # Set while the thread loads the layers, and once the process's
+        # exit stops it.
         self._loading = False
+        self._exiting = False
         self._spec_cache = None
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._lock = threading.Lock()
@@ -268,12 +314,7 @@ class SegmentHost:
             target=self._run, daemon=True,
             name=f"gmlx-segment-{name}-{spec.start}-{spec.end}")
         self._thread.start()
-        # The thread runs the model's layers, compiled ones among them, so
-        # it is stopped before the interpreter finalizes, as a generation
-        # worker is.
-        from gmlx.serve import exit_join
-
-        exit_join.stop_at_exit(self.stop_at_exit, self.loading)
+        _AT_EXIT.add(self)
 
     # The thread.
 
@@ -398,26 +439,15 @@ class SegmentHost:
         if threading.current_thread() is not self._thread:
             self._thread.join()
 
-    def loading(self) -> bool:
-        """Whether the segment's thread is loading the layers now."""
-        return self._loading
-
-    def stop_at_exit(self, timeout: float) -> bool:
-        """At the process's exit: :meth:`stop`, waiting up to ``timeout``
-        for the thread. False, with one line logged, while it still runs,
-        as it does in a forward that outlasts the wait."""
+    def _end_at_exit(self) -> None:
+        """Take no more ops and end the thread once the queued ones ran,
+        without the collection and the cache clear a teardown makes: the
+        process ends."""
         with self._lock:
+            self._exiting = True
             if not self.stopped:
                 self.stopped = True
                 self._jobs.put(None)
-        if threading.current_thread() is self._thread:
-            return True
-        self._thread.join(timeout)
-        if not self._thread.is_alive():
-            return True
-        _log.warning("cluster: the thread of layers %d-%d of %s still runs at exit",
-                     self.spec.start, self.spec.end, os.path.basename(self.spec.path))
-        return False
 
     def _drop(self) -> None:
         self.held.clear()
@@ -425,8 +455,9 @@ class SegmentHost:
         self.model = self.adapter = self._spec_cache = None
         self.live = self.handles = 0
         try:
-            gc.collect()
-            _clear_cache()
+            if not self._exiting:
+                gc.collect()
+                _clear_cache()
         finally:
             self.dropped = True
             self.cache_bytes = 0

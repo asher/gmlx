@@ -441,12 +441,14 @@ threads of their own. The whole cluster stop ends within `STOP_S` (3 s),
 what the workers' joins at exit (`gmlx.serve.exit_join`) leave of `gmlx
 serve stop`'s 15 s: the port's retries, the listener's joins and the
 hosting's unloads are each waited for only until then, so no stop waits
-for the build lock behind a load. Each segment's thread registers with
-`exit_join.stop_at_exit`, so the exit stops it before the interpreter
-finalizes, as it stops a generation worker; one still in a forward past
-its join is named, and the process ends before finalizing, and a segment
-whose layers still load at the stop makes the serve end as it does with
-a model loading (`end_if_loading`).
+for the build lock behind a load. The segments' threads are stopped at
+exit through one `exit_join.stop_at_exit` entry (`host._SegmentThreads`),
+before the interpreter finalizes, as a generation worker is: each is
+told to end, with no collection or cache clear, then all are joined
+until one deadline; one still in a forward past it is named, and the
+process ends before finalizing. A segment whose layers still load at
+the stop makes the serve end as it does with a model loading
+(`end_if_loading`).
 
 The patch chain adds the cluster's routes (`gmlx/cluster/routes.py`),
 which read the node, why the cluster is off and the config through
