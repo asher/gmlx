@@ -345,20 +345,22 @@ class ClusterHome:
         _write_private(self.peers_path, text)
 
     @staticmethod
-    def _put(peers: list[PeerRecord], rec: PeerRecord) -> list[PeerRecord]:
+    def _put(peers: list[PeerRecord], rec: PeerRecord,
+             own: str | None = None) -> list[PeerRecord]:
         peers = [p for p in peers if p.node_id != rec.node_id]
-        taken = {p.name for p in peers}
+        taken = {p.name for p in peers} | ({own} if own else set())
         base, n = rec.name, 2
         while rec.name in taken:
             rec.name = f"{base}-{n}"
             n += 1
         return [*peers, rec]
 
-    def add_peer(self, rec: PeerRecord) -> PeerRecord:
+    def add_peer(self, rec: PeerRecord, own: str | None = None) -> PeerRecord:
         """Store a peer. A record with the same node id is replaced. A name
-        another peer holds gets a numbered suffix."""
+        another peer holds, or ``own``, this Mac's node name, gets a
+        numbered suffix."""
         with self.locked():
-            self._save(self._put(self.peers(), rec))
+            self._save(self._put(self.peers(), rec, own))
         return rec
 
     def revert_peer(self, rec: PeerRecord, old: PeerRecord | None) -> bool:

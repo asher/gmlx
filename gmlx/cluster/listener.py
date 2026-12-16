@@ -15,9 +15,12 @@ Every connection starts with HELLO and AUTH (see :mod:`gmlx.cluster.link`).
 At most ``PREAUTH_MAX`` connections wait in the handshake at once, and at
 most ``PREAUTH_PER_SOURCE`` from one address. A new connection from an
 address at its cap closes the oldest from that address, and one past the
-total cap the oldest of all, so idle sockets cannot hold the port. Those closes log one line at most every ``DROP_LOG_EVERY_S``, with
-a count, and any other connection that breaks the handshake logs one
-line. The link epoch starts at a random point in each process and moves
+total cap the oldest of all, so idle sockets cannot hold the port. Those
+closes log one line at most every ``DROP_LOG_EVERY_S``, with a count.
+A connection refused or broken before it proves the key logs one line
+too, at most every ``DROP_LOG_EVERY_S``, the next one counting those
+left out, so a party that never paired cannot fill the log; one refused
+after its proof always logs its line. The link epoch starts at a random point in each process and moves
 only for a connection that has proved the key.
 
 After AUTH a connection takes PING, STAT and BYE here, and the ops that
@@ -186,6 +189,9 @@ class Listener:
         self._evicted: set = set()       # closed to make room; they log nothing
         self._drops = 0                  # closed since the last line about it
         self._drop_log_at: float | None = None
+        # Refused before the proof and not logged, and when the next line may come.
+        self._refusals = 0
+        self._refusal_log_at: float | None = None
         self.clock = time.monotonic      # of the drop lines; tests swap it
         self._stop = threading.Event()
         # A random start, so a handle from before a restart is not current.
@@ -446,6 +452,23 @@ class Listener:
                      "comes at most once in %g s", n, "" if n == 1 else "s", what,
                      PREAUTH_MAX, PREAUTH_PER_SOURCE, DROP_LOG_EVERY_S)
 
+    def _note_refusal(self, line: str) -> None:
+        """Log ``line``, a connection refused or broken before it proved
+        the key, unless such a line came in the last DROP_LOG_EVERY_S;
+        then only count it, and the next line says how many."""
+        now = self.clock()
+        with self._conns_lock:
+            if self._refusal_log_at is not None and now < self._refusal_log_at:
+                self._refusals += 1
+                return
+            n, self._refusals = self._refusals, 0
+            self._refusal_log_at = now + DROP_LOG_EVERY_S
+        if n:
+            line += (f"; {n} other handshake{'' if n == 1 else 's'} refused or broken "
+                     "before a proof since the last such line went unlogged, as such a "
+                     f"line comes at most once in {DROP_LOG_EVERY_S:g} s")
+        _log.warning(line)
+
     def _accept_ended(self, host: str, why: str) -> None:
         """An accept loop ended without ``stop``: log it and turn off."""
         with self._conns_lock:
@@ -499,8 +522,8 @@ class Listener:
                 with self._conns_lock:
                     evicted = conn in self._evicted
                 if not evicted:          # an eviction is counted in its own line
-                    _log.warning("cluster: dropped a connection from %s in the "
-                                 "handshake: %s", conn.peer, e)
+                    self._note_refusal(f"cluster: dropped a connection from {conn.peer} "
+                                       f"in the handshake: {e}")
                 return
             finally:
                 with self._conns_lock:
@@ -533,8 +556,15 @@ class Listener:
                 _log.exception("cluster: the end of the link from %s failed", s.name)
 
     def _refuse_logged(self, conn: Conn, req: Frame, status: Status, message: str,
-                       who: str) -> None:
-        _log.warning("cluster: refused %s: %s", who, message)
+                       who: str, *, proved: bool = False, logged: str | None = None) -> None:
+        """Refuse ``req`` with ``message`` and log ``logged`` (else the
+        message): always for a party that ``proved`` the key, else at the
+        rate of :meth:`_note_refusal`."""
+        line = f"cluster: refused {who}: {logged or message}"
+        if proved:
+            _log.warning(line)
+        else:
+            self._note_refusal(line)
         self._refuse(conn, req, status, message)
 
     def _handshake(self, conn: Conn) -> Session | None:
@@ -555,6 +585,10 @@ class Listener:
         who = f"{identity.clean_name(identity.peer_text(theirs.get('name'))) or id_c} " \
               f"({conn.peer})"
         mine = self.mine()
+        if id_c == mine["node_id"]:
+            self._refuse_logged(conn, hello, Status.E_AUTH,
+                                identity.same_node(self.name), who)
+            return None
         refusal = identity.proto_refusal(mine, theirs)
         if refusal is not None:
             self._refuse_logged(conn, hello, *refusal, who)
@@ -574,7 +608,11 @@ class Listener:
             try:
                 peer = self.home.find_id(id_c)
             except pairing.PairingError as e:
-                self._refuse_logged(conn, hello, Status.E_AUTH, str(e), who)
+                # The party has proved nothing: the store's path and the
+                # parser's words stay in this Mac's log.
+                self._refuse_logged(conn, hello, Status.E_AUTH,
+                                    f"the pairing store on {self.name} cannot be read; its "
+                                    "log says why", who, logged=str(e))
                 return None
             if peer is None:
                 self._refuse_logged(
@@ -626,12 +664,13 @@ class Listener:
         node = identity.peer_node_fields(info.meta) if info.op == Op.AUTH else None
         if node is None:
             self._refuse_logged(conn, info, Status.E_PROTO,
-                                "a second AUTH with the node fields must follow AUTH", who)
+                                "a second AUTH with the node fields must follow AUTH", who,
+                                proved=True)
             return None
         theirs = {**theirs, **node}
         refusal = identity.version_refusal(mine, theirs)
         if refusal is not None:
-            self._refuse_logged(conn, info, *refusal, who)
+            self._refuse_logged(conn, info, *refusal, who, proved=True)
             return None
         if pairing_req:
             self._pair(conn, info, theirs, key, nonce_c, nonce_s, alias, who, handed)
@@ -673,7 +712,8 @@ class Listener:
             self._refuse_logged(conn, info, Status.E_AUTH, (
                 f"{self.name} could not store the pairing with this code; start a new "
                 "pairing" if why_not == "failed" else
-                _CLAIM_REFUSALS.get(why_not, "the pairing code was withdrawn")), who)
+                _CLAIM_REFUSALS.get(why_not, "the pairing code was withdrawn")), who,
+                proved=True)
             return
         try:
             rec, old = self._store_pairing(conn, theirs, key, nonce_c, nonce_s, alias)
@@ -772,7 +812,7 @@ class Listener:
                   or identity.clean_name(identity.peer_text(theirs.get("name")))
                   or "peer"),
             key=pairing.peer_key(key, nonce_c, nonce_s).hex(), host=host, port=port,
-            paired_at=time.time()))
+            paired_at=time.time()), own=self.name)
         return rec, old
 
     def _unstore_pairing(self, rec: pairing.PeerRecord, old: pairing.PeerRecord | None

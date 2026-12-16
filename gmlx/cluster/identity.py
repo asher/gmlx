@@ -220,6 +220,14 @@ def peer_node_fields(meta) -> dict | None:
     return out
 
 
+def same_node(name: str) -> str:
+    """Why a link between two nodes of one node id is refused."""
+    return (f"the other side has the node id of {name}: a Mac does not pair or link with "
+            "itself, and two Macs whose cluster folders hold one copied node.json must not "
+            "pair; on the copied Mac, remove node.json and peers.json from that folder and "
+            "pair it again")
+
+
 def port_of(value) -> int | None:
     """``value`` when it is a TCP port number, else None."""
     if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535:

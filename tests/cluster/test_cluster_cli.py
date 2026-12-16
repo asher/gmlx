@@ -113,6 +113,24 @@ def test_pair_with_a_code_and_a_host(make_node, monkeypatch, tmp_path, capsys):
     assert lst.paired.wait(10)
 
 
+def test_two_macs_of_one_name_each_keep_the_other_under_another(make_node, monkeypatch,
+                                                               tmp_path, capsys):
+    """Macs whose node names are equal, as a shared cluster.name gives
+    them, never store a peer under their own name, which the split
+    planner would refuse as two offers of one name."""
+    a, b = make_node("alpha"), make_node("beta")
+    b.name = "studio"
+    lst = b.listen()
+    lst.expect_pairing(pairing.pair_key("K7QD2MX9PT", b.home.node_id()), 1e12)
+    _as(monkeypatch, a)
+    assert cli.cmd_cluster(["pair", "K7QD2MX9PT", "--host", "127.0.0.1", "--port",
+                            str(lst.port), "--config", _config(tmp_path, name="studio")]) == 0
+    assert lst.paired.wait(10)
+    assert "paired with studio-2" in capsys.readouterr().out
+    assert [p.name for p in a.home.peers()] == ["studio-2"]
+    assert [p.name for p in b.home.peers()] == ["studio-2"]
+
+
 def test_pair_with_a_bad_code_says_what_a_code_is(make_node, monkeypatch, tmp_path, capsys):
     _as(monkeypatch, make_node("alpha"))
     assert cli.cmd_cluster(["pair", "nope", "--host", "127.0.0.1", "--config",
@@ -268,7 +286,7 @@ def test_a_waiting_pair_that_cannot_store_says_why_in_one_line(make_node, monkey
             started.set()
             return ok
 
-    def full(self, rec):
+    def full(self, rec, **kw):
         raise OSError(errno.ENOSPC, "No space left on device")
     monkeypatch.setattr(listener, "Listener", Spy)
     monkeypatch.setattr(pairing, "new_code", lambda: "K7QD2MX9PT")
@@ -469,9 +487,9 @@ def test_a_claimed_code_survives_ctrl_c_and_reports_its_outcome(make_node, monke
         claimed.set()
         return ok
 
-    def add(self, rec):
+    def add(self, rec, **kw):
         assert release.wait(30)
-        return real_add(self, rec)
+        return real_add(self, rec, **kw)
 
     def settle(self, key, outcome):
         try:
@@ -600,13 +618,13 @@ def test_two_joiners_proving_the_waiting_code_at_once_pair_one(make_node, monkey
             gate.wait()
         return real_check(mine, theirs, **kw)
 
-    def refuse(self, *args):
-        real_refuse(self, *args)
+    def refuse(self, *args, **kw):
+        real_refuse(self, *args, **kw)
         refused.set()
 
-    def add(self, rec):                         # the store waits for the refusal
+    def add(self, rec, **kw):                   # the store waits for the refusal
         assert refused.wait(30)
-        return real_add(self, rec)
+        return real_add(self, rec, **kw)
     monkeypatch.setattr(identity, "version_refusal", check)
     monkeypatch.setattr(listener.Listener, "_refuse_logged", refuse)
     monkeypatch.setattr(pairing.ClusterHome, "add_peer", add)
@@ -777,7 +795,7 @@ def test_a_store_that_fails_in_the_listener_holding_the_port_reaches_the_waiting
     serve = a.listen()
     starts, handed = _spy_waits(monkeypatch, ["K7QD2MX9PT"])
 
-    def full(self, rec):
+    def full(self, rec, **kw):
         raise OSError(errno.ENOSPC, "No space left on device")
     monkeypatch.setattr(pairing.ClusterHome, "add_peer", full)
     if outcome_lost:

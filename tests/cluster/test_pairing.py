@@ -121,7 +121,7 @@ def test_a_pairing_the_waiting_mac_cannot_store_is_stored_on_neither(make_node, 
     else:
         lst.expect_pairing(key, time.time() + 600)
 
-    def damaged(rec):
+    def damaged(rec, **kw):
         raise pairing.PairingError("peers.json is damaged")
     monkeypatch.setattr(b.home, "add_peer", damaged)
     with caplog.at_level(logging.INFO, logger="gmlx.cluster.listener"):
@@ -390,9 +390,9 @@ def test_a_settle_that_finds_no_document_logs_one_line(make_node, monkeypatch, c
     b.home.write_pending(key, time.time() + 600)
     real = pairing.ClusterHome.add_peer
 
-    def add(self, rec):
+    def add(self, rec, **kw):
         self.pending_file(key).unlink()         # removed by hand while it stores
-        return real(self, rec)
+        return real(self, rec, **kw)
     monkeypatch.setattr(pairing.ClusterHome, "add_peer", add)
     with caplog.at_level(logging.WARNING, logger="gmlx.cluster.listener"):
         pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
@@ -519,10 +519,11 @@ def test_the_store_files_are_read_only_as_small_regular_files(tmp_path, which, k
 @pytest.mark.parametrize("kind", ["bytes", "nesting"])
 def test_a_damaged_peers_json_refuses_a_link_in_one_line(nodes, caplog, kind):
     """Bytes that are not UTF-8, or JSON nested 20000 deep, read as a
-    damaged store: the link is refused with a reason that names the file,
-    and the listener logs one line and no traceback. The reason for the
-    nesting depends on the Python: 3.12 stops parsing it, 3.14 parses it
-    and finds no peers list."""
+    damaged store: the link is refused, and the listener logs one line
+    that names the file, with no traceback. The party, which has proved
+    no key, is told the store cannot be read and never its path. The
+    reason for the nesting depends on the Python: 3.12 stops parsing it,
+    3.14 parses it and finds no peers list."""
     a, b = nodes
     _bad_file(b.home.peers_path, kind)
     with caplog.at_level(logging.INFO, logger="gmlx.cluster.listener"):
@@ -530,10 +531,11 @@ def test_a_damaged_peers_json_refuses_a_link_in_one_line(nodes, caplog, kind):
             a.link_to(b)
         b.settle()
     assert e.value.status == Status.E_AUTH
-    assert e.value.message.startswith(f"{b.home.peers_path} ")
-    assert e.value.message.endswith("; remove it and pair again")
+    assert e.value.message == "the pairing store on beta cannot be read; its log says why"
     (rec,) = [r for r in caplog.records if r.name == "gmlx.cluster.listener"]
     assert rec.levelno == logging.WARNING and rec.exc_info is None
+    assert f"{b.home.peers_path} " in rec.getMessage()
+    assert rec.getMessage().endswith("; remove it and pair again")
 
 
 def test_a_peer_store_past_its_cap_is_refused_on_write(tmp_path, monkeypatch):
@@ -790,3 +792,19 @@ def test_a_stored_key_that_is_not_text_refuses_the_link_as_damaged(nodes, caplog
     assert e.value.status == Status.E_AUTH
     assert e.value.message == "the key beta keeps for alpha is damaged; pair the two Macs again"
     assert not [r for r in caplog.records if r.exc_info]
+
+
+def test_a_mac_never_pairs_with_itself(make_node):
+    """Both sides refuse a node id equal to their own, so a Mac does not
+    store itself as a peer, and two Macs with one copied node.json do
+    not pair."""
+    a = make_node("alpha")
+    lst = a.listen()
+    code = pairing.new_code()
+    lst.expect_pairing(pairing.pair_key(code, a.home.node_id()), time.time() + 600)
+    with pytest.raises(ClusterRemoteError) as e:
+        pair_with(TcpTransport(), LOOPBACK, lst.port, code, mine=a.mine())
+    assert e.value.status == Status.E_AUTH
+    assert e.value.message.startswith("the other side has the node id of alpha: ")
+    assert a.home.peers() == [] and not lst.paired.is_set()
+

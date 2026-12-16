@@ -524,6 +524,10 @@ def _hello(conn: Conn, mine: dict, *, peer: str, purpose: str) -> tuple[Link, di
         link.close("a HELLO reply without a nonce or node id")
         raise ClusterProtocolError(f"{peer}: the HELLO reply has no valid nonce or node id",
                                    peer=peer)
+    if theirs["node_id"] == mine.get("node_id"):
+        why = identity.same_node(mine.get("name") or "this Mac")
+        link.close("the same node id")
+        raise ClusterRemoteError(Status.E_AUTH, why, peer=peer)
     link.remote = dict(theirs)
     return link, theirs, nonce_c
 

@@ -338,7 +338,8 @@ def _join(a, home, ccfg) -> int:
         rec = home.add_peer(PeerRecord(
             node_id=theirs["node_id"],
             name=alias or clean_name(peer_text(theirs.get("name"))) or "peer", key=key.hex(),
-            host=host, port=port_of(theirs.get("port")) or port, paired_at=time.time()))
+            host=host, port=port_of(theirs.get("port")) or port, paired_at=time.time()),
+            own=_name(ccfg))
     except (PairingError, OSError) as e:
         print(f"error: the other Mac stored the pairing and this one could not ({e}); "
               "fix that, run `gmlx cluster remove` on the other Mac, and pair again",
