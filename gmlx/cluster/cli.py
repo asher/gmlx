@@ -714,29 +714,31 @@ def _after_first_pairing(config_path: str | None) -> None:
     """After this Mac's first pairing: give the gmlx app the cluster's
     Local Network keys (``lifecycle.refresh_menubar_bundle``), and name
     the restart each gmlx server running on this Mac needs to start its
-    cluster. A server reads the pairing store at its start, and
-    ``gmlx restart`` builds the app again too."""
+    cluster. A server reads the pairing store at its start. A ``gmlx
+    serve`` in a terminal writes no runfile, so one line always covers it."""
+    import contextlib
     import os
 
     from gmlx.serve import lifecycle
 
-    try:
+    # The pairing is stored; the app build is best effort.
+    with contextlib.suppress(Exception):
         lifecycle.refresh_menubar_bundle(lifecycle.cluster_setting(config_path))
+    try:
         live = lifecycle.classify_runs()[0]
     except Exception:  # noqa: BLE001 - the pairing is stored; this is advice
         live = []
-    if not live:
-        print("a gmlx serve started in a terminal before this pairing starts its cluster "
-              "once you stop it and start it again")
-        return
     for run in live:
         host, port = run.get("host") or "127.0.0.1", int(run.get("port") or 0)
-        how = _restart_command(host, port)
         if run.get("managed_by") == "launchd":
             label = run.get("label") or lifecycle._label(host, port)
-            how += f", then launchctl kickstart -k gui/{os.getuid()}/{label}"
+            how = f"launchctl kickstart -k gui/{os.getuid()}/{label}"
+        else:
+            how = _restart_command(host, port)
         print(f"restart the gmlx server at {lifecycle.host_port(host, port)} so it starts its "
               f"cluster: {how}")
+    print("if a gmlx serve runs in a terminal, stop it and start it again so it starts its "
+          "cluster")
 
 
 def _restart_command(host: str, port: int) -> str:

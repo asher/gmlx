@@ -426,9 +426,9 @@ paired. The first pairing on a Mac signals no server: it builds the menu
 bar app again (`lifecycle.refresh_menubar_bundle`) and names each live
 runfile's server with `gmlx restart --port N` (`--host H` when it is
 not bound to 127.0.0.1, as `auto_target` reads an explicit `--port` as
-127.0.0.1), and a launchd one with
-the `launchctl kickstart -k` step after it (`cli._after_first_pairing`);
-with no live runfile, one line covers a server started in a terminal.
+127.0.0.1), and a launchd one with its `launchctl kickstart -k` alone,
+as `gmlx restart` refuses it (`cli._after_first_pairing`). A terminal
+`gmlx serve` writes no runfile, so one line always covers it.
 `gmlx restart` builds the menu bar app again before it stops the
 server. Both leave a Mac with no gmlx.app on disk without one. `gmlx cluster status`, when a peer is paired, asks the server
 for its `GET /v1/cluster` and shows its reason when its cluster is off. A port another process holds leaves the cluster

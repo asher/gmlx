@@ -1404,10 +1404,12 @@ nothing takes the code, so press Ctrl-C and run `pair` again with
 this Mac's first pairing runs with its cluster off, so after the first
 pairing `pair` names each background or service server on this Mac with
 the `gmlx restart --port N` (with `--host H` for a server bound to
-another address) that starts its cluster, and with the
-`launchctl kickstart -k` step after it for a `--headless` service. It
-also gives the gmlx menu bar app the Local Network keys, which macOS
-reads at the menu bar's next start ([Clusters](cluster.md#pair-two-macs)).
+another address) that starts its cluster, or the `launchctl kickstart -k`
+command for a `--headless` service. A `gmlx serve` in a terminal writes
+no runfile, so one line always says to stop it and start it again.
+Where the gmlx menu bar app is on disk, `pair` also gives it the Local
+Network keys, which macOS reads at the menu bar's next start
+([Clusters](cluster.md#pair-two-macs)).
 A Mac does not pair with itself, nor two Macs that hold one copied
 `node.json`; each Mac keeps the other under a name other than its own.
 

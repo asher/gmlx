@@ -1228,13 +1228,18 @@ def test_only_the_first_pairing_ends_with_the_restart_step(make_node, monkeypatc
     assert after == [os.path.abspath(config)]
 
 
+_TERMINAL_LINE = ("if a gmlx serve runs in a terminal, stop it and start it again so it "
+                  "starts its cluster\n")
+
+
 def test_the_first_pairing_names_each_server_s_restart(monkeypatch, capsys, tmp_path,
                                                        _no_local_server):
-    """Each managed server on this Mac is named with the gmlx restart that
-    starts its cluster and builds the gmlx app again, a launchd server with
-    the launchctl step after it; no server is signalled or reloaded. With
-    none found, one line covers a server started in a terminal. The gmlx
-    app is built again with the config's cluster.enabled."""
+    """Each managed server on this Mac is named with the command that
+    starts its cluster: gmlx restart, or for a launchd server the launchctl
+    kickstart alone (gmlx restart refuses it). No server is signalled or
+    reloaded. A terminal gmlx serve writes no runfile, so one line always
+    covers it. The gmlx app is built again with the config's
+    cluster.enabled."""
     from gmlx.serve import lifecycle
 
     built, signalled = [], []
@@ -1251,15 +1256,31 @@ def test_the_first_pairing_names_each_server_s_restart(monkeypatch, capsys, tmp_
     assert built == [True] and signalled == []
     assert out == ("restart the gmlx server at 127.0.0.1:8080 so it starts its cluster: "
                    "gmlx restart --port 8080\n"
-                   "restart the gmlx server at [::]:8081 so it starts its cluster: gmlx "
-                   f"restart --host :: --port 8081, then launchctl kickstart -k "
-                   f"gui/{os.getuid()}/com.gmlx.serve.server.x\n")
+                   "restart the gmlx server at [::]:8081 so it starts its cluster: "
+                   f"launchctl kickstart -k gui/{os.getuid()}/com.gmlx.serve.server.x\n"
+                   + _TERMINAL_LINE)
     monkeypatch.setattr(lifecycle, "classify_runs", lambda: ([], []))
     _no_local_server["after"](None)
     assert built == [True, None]
+    assert capsys.readouterr().out == _TERMINAL_LINE
+
+
+def test_a_failed_app_build_still_names_each_server_s_restart(monkeypatch, capsys,
+                                                              _no_local_server):
+    """The gmlx app build failing past what it catches does not hide the
+    servers that need a restart."""
+    from gmlx.serve import lifecycle
+
+    def fail(cluster=None, out=None):
+        raise ValueError("bad plist")
+
+    monkeypatch.setattr(lifecycle, "refresh_menubar_bundle", fail)
+    monkeypatch.setattr(lifecycle, "classify_runs", lambda: (
+        [{"host": "127.0.0.1", "port": 8080, "pid": 41}], []))
+    _no_local_server["after"](None)
     assert capsys.readouterr().out == (
-        "a gmlx serve started in a terminal before this pairing starts its cluster once "
-        "you stop it and start it again\n")
+        "restart the gmlx server at 127.0.0.1:8080 so it starts its cluster: "
+        "gmlx restart --port 8080\n" + _TERMINAL_LINE)
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0", "::", "192.168.1.20"])

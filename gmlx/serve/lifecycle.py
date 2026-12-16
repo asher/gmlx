@@ -1347,7 +1347,7 @@ def restart(host: str, port, *, timeout: float = 15.0,
         return 1
     if run.get("managed_by") == "launchd":
         label = run.get("label", _label(host, port))
-        refresh_menubar_bundle(cluster_setting(run.get("config_abspath")))
+        refresh_menubar_bundle(cluster_setting(run.get("config_abspath")), out=err)
         print("launchd manages this server, so gmlx restart does not restart it. Restart "
               f"it with: launchctl kickstart -k gui/{os.getuid()}/{label}", file=err)
         return 1
@@ -1361,7 +1361,7 @@ def restart(host: str, port, *, timeout: float = 15.0,
     if plan is None:
         return 1
     argv, config_abspath = plan
-    refresh_menubar_bundle(cluster_setting(config_abspath))
+    refresh_menubar_bundle(cluster_setting(config_abspath), out=err)
     # The menu bar stays up across the stop: it can be the process that runs
     # this restart, and it shows the result.
     stop(host, port, timeout=timeout, keep_menubar=True, err=err)

@@ -54,9 +54,9 @@ A server that started before this Mac's first pairing runs with its
 cluster off. Both pair commands end a first pairing by naming the
 restart that starts it: `gmlx restart --port N`, with `--host H` for a
 server bound to an address other than 127.0.0.1, for each background or
-`gmlx service` server on this Mac, with the `launchctl kickstart -k`
-step after it for a `--headless` one. A `gmlx serve` in a terminal does
-not show there; stop it and start it again. A reload of the server,
+`gmlx service` server on this Mac, or the `launchctl kickstart -k`
+command for a `--headless` one. gmlx cannot see a `gmlx serve` in a
+terminal, so one line always says to stop it and start it again. A reload of the server,
 `POST /v1/reload` or `kill -HUP`, also starts its cluster.
 
 Where the gmlx menu bar app is on disk, the first pairing also gives it

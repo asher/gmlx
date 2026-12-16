@@ -7,6 +7,7 @@ is sent. The point is the *contracts*: PID-identity before signalling, group kil
 SIGTERM (never SIGHUP), child-death fail-fast, and an absolute-interpreter relaunch."""
 from __future__ import annotations
 
+import io
 import os
 import subprocess
 import plistlib
@@ -756,18 +757,19 @@ def test_a_restart_builds_the_gmlx_app_with_the_config_s_cluster_setting(monkeyp
     config.write_text(json.dumps({"cluster": {"enabled": True}}))
     built = []
     monkeypatch.setattr(lc, "refresh_menubar_bundle", lambda cluster=None, out=None:
-                        built.append(cluster))
+                        built.append((cluster, out)))
     lc.write_run("127.0.0.1", 8080, {"pid": 555, "pgid": 555, "host": "127.0.0.1",
                                      "port": 8080, "managed_by": "detach",
                                      "argv": ["serve", "--config", str(config)],
                                      "config_abspath": str(config)})
     calls = _restart_spies(monkeypatch)
-    assert lc.restart("127.0.0.1", 8080) == 0
-    assert built == [True] and len(calls["start"]) == 1
+    err = io.StringIO()
+    assert lc.restart("127.0.0.1", 8080, err=err) == 0
+    assert built == [(True, err)] and len(calls["start"]) == 1
     lc.write_run("127.0.0.1", 8081, {"pid": None, "host": "127.0.0.1", "port": 8081,
                                      "managed_by": "launchd", "label": "x"})
-    assert lc.restart("127.0.0.1", 8081, err=open(os.devnull, "w")) == 1
-    assert built == [True, None]
+    assert lc.restart("127.0.0.1", 8081, err=err) == 1
+    assert built == [(True, err), (None, err)]
 
 
 def test_the_refresh_that_adds_the_cluster_keys_says_when_macos_asks(monkeypatch, tmp_path,
