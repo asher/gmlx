@@ -137,13 +137,19 @@ def default_home() -> Path:
 class PeerRecord:
     node_id: str
     name: str
-    key: str                     # hex
+    key: str = field(repr=False)  # hex; never in a repr
     host: str | None = None      # the address the pairing ran over
     port: int | None = None
     paired_at: float = 0.0
     # Replicas route whole requests to a peer's own server.
     http_url: str | None = None
     extra: dict = field(default_factory=dict)
+
+    def store(self) -> "ClusterHome | None":
+        """The store this record was read from, so a link made with it
+        can see the pairing go (:class:`PairingWatch`); None for a record
+        made in memory."""
+        return getattr(self, "_home", None)
 
     def key_bytes(self) -> bytes:
         """The key; ValueError for a stored value that is not hex text."""
@@ -302,7 +308,21 @@ class ClusterHome:
         rows = cache[1]
         if isinstance(rows, PairingError):
             raise PairingError(str(rows))
-        return [PeerRecord(**copy.deepcopy(row)) for row in rows]
+        out = [PeerRecord(**copy.deepcopy(row)) for row in rows]
+        for rec in out:
+            object.__setattr__(rec, "_home", self)
+        return out
+
+    def peers_stamp(self) -> tuple | None:
+        """The stat key of ``peers.json``, None when there is none. Every
+        write replaces the file, so a new key means it may have changed."""
+        try:
+            st = os.stat(self.peers_path)
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise PairingError(f"cannot read {self.peers_path}: {e}") from None
+        return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size
 
     def _parse_peers(self, doc) -> list[dict]:
         rows = doc.get("peers") if isinstance(doc, dict) else None
@@ -605,6 +625,38 @@ class ClusterHome:
                 with contextlib.suppress(FileNotFoundError):
                     self.pending_file(key).unlink()
         return doc
+
+
+class PairingWatch:
+    """Whether the pairing a connection proved still stands: the peer is
+    still in the store, with the key it proved. Each look is one stat of
+    ``peers.json``, and the record is read again only when the file
+    changed, so a link may look before every request."""
+
+    _UNSEEN = object()
+
+    def __init__(self, home: "ClusterHome", rec: PeerRecord):
+        self.home = home
+        self.node_id = rec.node_id
+        self.name = rec.name
+        self._key = rec.key
+        self._stamp = self._UNSEEN
+
+    def gone(self) -> str | None:
+        """Why the pairing no longer stands, or None while it does."""
+        try:
+            stamp = self.home.peers_stamp()
+            if stamp == self._stamp:
+                return None
+            cur = self.home.find_id(self.node_id)
+        except PairingError:
+            return "the pairing store cannot be read"
+        if cur is None:
+            return f"{self.name} was removed from the pairing store"
+        if cur.key != self._key:
+            return f"{self.name} was paired again with a new key"
+        self._stamp = stamp
+        return None
 
 
 def _alive(pid: int) -> bool:

@@ -1,34 +1,45 @@
 """The cluster port: where paired Macs connect.
 
-The listener binds the Thunderbolt bridge interface and loopback only. It
-never binds a wildcard address or another interface's link-local address:
-``fe80::`` on Wi-Fi or Ethernet reaches the LAN, and frames after AUTH
-carry no MAC. Each socket on an interface is also bound to that interface
-(``IP_BOUND_IF``): its replies leave by that interface, so a handshake
-that arrives on another one does not complete. The addresses are read
-once, at start: an address the bridge gets later is not listened on
-until the listener starts again. When the port is taken, as by a second
-``gmlx serve`` on the same Mac, it logs one line and the process runs
-with the cluster off.
+The listener binds the addresses ``cluster.bind`` names, and loopback:
+by default the Thunderbolt bridge's IPv4 and link-local IPv6 addresses.
+It never binds a wildcard address. It binds the link-local address of
+another interface, such as Wi-Fi or Ethernet, only when ``cluster.bind``
+names that interface; ``fe80::`` there reaches the LAN, and frames after
+AUTH carry no MAC. Each socket on an interface is also bound to that
+interface (``IP_BOUND_IF``): its replies leave by that interface, so a
+handshake that arrives on another one does not complete. The addresses
+are read once, at start: an address the bridge gets later is not
+listened on until the listener starts again. When the port is taken, as
+by a second ``gmlx serve`` on the same Mac, it logs one line and the
+process runs with the cluster off.
 
 Every connection starts with HELLO and AUTH (see :mod:`gmlx.cluster.link`).
 At most ``PREAUTH_MAX`` connections wait in the handshake at once, and at
 most ``PREAUTH_PER_SOURCE`` from one address. A new connection from an
 address at its cap closes the oldest from that address, and one past the
-total cap the oldest of all, so idle sockets cannot hold the port. Those
-closes log one line at most every ``DROP_LOG_EVERY_S``, with a count.
+total cap the oldest of all, so idle sockets cannot hold the port. A
+connection whose HELLO was answered, as a paired Mac's is, is never
+closed that way: when all of those a cap counts have been answered, the
+new connection is closed instead. Those closes log one line at most
+every ``DROP_LOG_EVERY_S``, with a count.
 A connection refused or broken before it proves the key logs one line
 too, at most every ``DROP_LOG_EVERY_S``, the next one counting those
 left out, so a party that never paired cannot fill the log; one refused
-or broken after its proof always logs its line. The link epoch starts at
-a random point in each process and moves only for a connection that has
-proved the key.
+or broken after its proof always logs its line. One paired Mac holds at
+most ``SESSIONS_PER_PEER`` links here; one more is refused with
+``E_BUSY`` after its proof. The link epoch starts at a random point in
+each process and moves only for a connection that has proved the key.
 
 After AUTH a connection takes PING, STAT and BYE here, and the ops that
-later layers register with :meth:`Listener.handle`. A session waits for a
-request with no deadline, and once a frame starts each gap between its
-bytes, and each send, is held to ``cluster.timeout_s``. A request whose
-payload is larger than the memory this Mac has free is read into nothing
+later layers register with :meth:`Listener.handle`. Before each request
+the session looks at the pairing store (one stat, the record read again
+only when the file changed): once its Mac is removed or paired again
+with a new key, the request is refused with ``E_AUTH`` and the link
+closes, and so does every other link whose pairing is gone. A session
+waits for a request with no deadline, and once a frame starts each gap
+between its bytes, and each send, is held to ``cluster.timeout_s``. A
+request whose payload is larger than the memory of this Mac that is not
+wired (:func:`gmlx.cluster.transport.payload_room`) is read into nothing
 and answered ``E_MEMORY``, and the link stays open.
 """
 from __future__ import annotations
@@ -55,6 +66,10 @@ LOOPBACK = "127.0.0.1"
 # connection past a cap closes the oldest one that cap counts.
 PREAUTH_MAX = 8
 PREAUTH_PER_SOURCE = 2
+# Links one paired Mac may hold here at once. A split, a status, a plan, a
+# bench and a push each take one; a link whose peer vanished ends by TCP
+# keepalive in about 30 s.
+SESSIONS_PER_PEER = 16
 # The most often the listener logs those closes; each line has a count.
 DROP_LOG_EVERY_S = 60.0
 # How long a retried start binds the addresses an earlier start looked up,
@@ -137,6 +152,7 @@ class Session:
         self.peer = peer
         self.hello = hello
         self.epoch = epoch
+        self.watch = pairing.PairingWatch(listener.home, peer) if peer is not None else None
 
     @property
     def name(self) -> str:
@@ -187,6 +203,9 @@ class Listener:
         self._conns: dict = {}           # Conn -> its thread
         self._conns_lock = threading.Lock()
         self._preauth: dict = {}         # Conn in the handshake -> its address
+        # In the handshake and answered HELLO: no new connection closes one.
+        self._hello_ok: set = set()
+        self._sessions: dict = {}        # Conn -> its Session, after AUTH
         self._evicted: set = set()       # closed to make room; they log nothing
         self._drops = 0                  # closed since the last line about it
         self._drop_log_at: float | None = None
@@ -422,7 +441,9 @@ class Listener:
         ``src``, displaces, taken out of the table, or None. It is chosen
         among those from ``src`` when ``src`` has PREAUTH_PER_SOURCE others
         waiting, else among all when PREAUTH_MAX others wait: the oldest
-        that has sent nothing, else the oldest. Called under the
+        that has sent nothing, else the oldest. One that has had its HELLO
+        answered, as a paired Mac's has, is never chosen: when every one
+        of the pool has, ``new`` itself is closed. Called under the
         connections lock."""
         others = [c for c in self._preauth if c is not new]
         same = [c for c in others if self._preauth[c] == src]
@@ -432,7 +453,8 @@ class Listener:
             pool = others
         else:
             return None
-        victim = next((c for c in pool if not c.bytes_in), pool[0])
+        pool = [c for c in pool if c not in self._hello_ok]
+        victim = next((c for c in pool if not c.bytes_in), pool[0]) if pool else new
         del self._preauth[victim]
         self._evicted.add(victim)
         return victim
@@ -441,6 +463,8 @@ class Listener:
         """Take a connection that has ended out of every table."""
         with self._conns_lock:
             self._preauth.pop(conn, None)
+            self._hello_ok.discard(conn)
+            self._sessions.pop(conn, None)
             self._conns.pop(conn, None)
             self._evicted.discard(conn)
 
@@ -642,6 +666,9 @@ class Listener:
                                     "pair the two Macs again", who)
                 return None
         nonce_s = pairing.new_nonce()
+        with self._conns_lock:
+            if conn in self._preauth:
+                self._hello_ok.add(conn)
         self._send(conn, hello.reply(meta={**identity.hello_fields(mine), "nonce": nonce_s}))
         auth = conn.recv(deadline=time.monotonic() + CONTROL_TIMEOUT_S, preauth=True)
         if auth.op != Op.AUTH:
@@ -687,6 +714,18 @@ class Listener:
         if pairing_req:
             self._pair(conn, info, theirs, key, nonce_c, nonce_s, alias, who, handed)
             return None
+        assert peer is not None          # a link's HELLO found its record
+        session = Session(self, conn, peer, theirs, epoch)
+        with self._conns_lock:
+            held = sum(1 for o in self._sessions.values() if o.peer.node_id == id_c)
+            if held < SESSIONS_PER_PEER:
+                self._sessions[conn] = session
+        if held >= SESSIONS_PER_PEER:
+            self._refuse_logged(conn, info, Status.E_BUSY,
+                                f"{self.name} already holds {held} links from {peer.name}, "
+                                f"the most one Mac may hold; close some there, or wait "
+                                "for links that stopped answering to end", who, proved=True)
+            return None
         self._send(conn, info.reply())
         # Where the peer connected from heals its record after its address
         # changes. A HELLO that names no port (status, plan and push listen
@@ -696,7 +735,7 @@ class Listener:
             self.home.update_address(id_c, _host_of(conn.peer), port)
         except (pairing.PairingError, OSError):
             pass
-        return Session(self, conn, peer, theirs, epoch)
+        return session
 
     def _pair(self, conn: Conn, info: Frame, theirs: dict, key: bytes, nonce_c: str,
               nonce_s: str, alias: str | None, who: str, handed: bool) -> None:
@@ -875,6 +914,14 @@ class Listener:
             op = req.op
             if op == Op.BYE:
                 return
+            gone = self._unpaired(s)
+            if gone is not None:
+                _log.warning("cluster: closed the link from %s: %s", s.name, gone)
+                if not req.has(Flag.NO_REPLY):
+                    self._refuse(conn, req, Status.E_AUTH,
+                                 f"{self.name} no longer pairs with this Mac: {gone}; pair "
+                                 "the two Macs again")
+                return
             if op == Op.PING:
                 self._send(conn, self._stamp(s, req.reply()))
                 continue
@@ -894,6 +941,23 @@ class Listener:
                 conn.send(self._stamp(s, reply), deadline=None, stall_s=stall)
                 if reply.status in CLOSING:
                     return               # the other end closes on it too
+
+    def _unpaired(self, s: Session) -> str | None:
+        """Why the pairing ``s`` proved is gone, or None. Once one is,
+        every other link whose pairing is gone too is hung up, so a
+        removed or re-paired Mac keeps no link here past its next request
+        on any link."""
+        why = s.watch.gone() if s.watch is not None else None
+        if why is None:
+            return None
+        with self._conns_lock:
+            others = [o for o in self._sessions.values() if o is not s]
+        for o in others:
+            theirs = o.watch.gone() if o.watch is not None else None
+            if theirs is not None:
+                _log.warning("cluster: closed the link from %s: %s", o.name, theirs)
+                o.conn.hang_up()
+        return why
 
     def _too_large(self, s: Session, big: ClusterFrameTooLarge, stall: float) -> None:
         """Answer E_MEMORY to a request whose payload this Mac had no room

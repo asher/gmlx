@@ -13,7 +13,9 @@ with an HMAC over both nonces and both node ids. The listener's proof
 comes with its versions, source hash, chip and RAM and the link epoch;
 the client checks them and sends its own in a second AUTH, which the
 listener checks. A node sends nothing about itself beyond its id and
-name to a peer that has not proved the key.
+name to a peer that has not proved the key. A link made from a record of
+the pairing store looks at the store before each request, one stat, and
+closes once its peer is removed or paired again with a new key.
 
 A cache free queued on a link goes out ahead of its next request. One
 thread for the process gathers those queued on idle links, and each such
@@ -291,6 +293,9 @@ class Link:
         self._flushing = False           # a thread of the flusher sends them
         self.on_evicted: Callable[[list], object] | None = None
         self.on_draining: Callable[[], object] | None = None
+        # The pairing this link proved; a link whose peer is removed or
+        # paired again closes at its next request or look.
+        self.watch: pairing.PairingWatch | None = None
         _FLUSHER.start()
 
     @property
@@ -398,6 +403,11 @@ class Link:
         if not self._lock.acquire(blocking=False):
             return False
         try:
+            unpaired = self._unpaired()
+            if unpaired is not None:
+                self.close_reason = self.close_reason or unpaired
+                self.conn.close()
+                return True
             if not self.conn.closed and not self.conn.peer_ended():
                 return False
             self.close_reason = self.close_reason or "the peer closed the connection"
@@ -406,8 +416,18 @@ class Link:
         finally:
             self._lock.release()
 
+    def _unpaired(self) -> str | None:
+        """Why the pairing this link proved is gone, or None."""
+        why = self.watch.gone() if self.watch is not None else None
+        return None if why is None else f"{why}; pair the two Macs again to use it"
+
     def _check_open(self) -> None:
         if self.conn.closed or self._hung_up:
+            raise self._closed_error()
+        unpaired = self._unpaired()
+        if unpaired is not None:
+            self.close_reason = self.close_reason or unpaired
+            self.conn.close()
             raise self._closed_error()
 
     def send_no_reply(self, op: int, *, meta: dict | None = None, tensors=(),
@@ -624,6 +644,9 @@ def open_link(transport: Transport, host: str, port: int, *, peer: pairing.PeerR
         raise
     link.timeouts = timeouts
     link.transport = transport.name
+    home = peer.store()
+    if home is not None:
+        link.watch = pairing.PairingWatch(home, peer)
     return link
 
 

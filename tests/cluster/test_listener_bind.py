@@ -594,6 +594,67 @@ def test_a_socket_that_has_sent_nothing_goes_before_one_in_the_handshake(nodes,
     b.settle()
 
 
+def _until(cond, what: str, limit_s: float = 10.0) -> None:
+    import time
+
+    end = time.monotonic() + limit_s
+    while not cond():
+        if time.monotonic() > end:
+            raise AssertionError(f"{what} did not happen in {limit_s:g} s")
+        time.sleep(0.02)
+
+
+def test_sockets_that_sent_bytes_never_close_a_paired_macs_answered_handshake(nodes,
+                                                                             monkeypatch):
+    """A paired Mac has its HELLO answered; two sockets from its address
+    that each send a byte do not close it, and it goes on to prove its
+    key."""
+    a, b = nodes
+    monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
+    lst, port = b.listener, b.listener.port
+    paired = _Raw(port)
+    mine = _hello(a)
+    paired.send(_frame(P.Op.HELLO, mine))
+    reply = paired.frame()
+    assert reply.status == Status.OK
+    noisy = _Raw(port)
+    noisy.send(b"G")
+
+    def read_by_listener():
+        with lst._conns_lock:
+            return sum(1 for c in lst._preauth if c.bytes_in) == 2
+    _until(read_by_listener, "the listener's read of the byte")
+    late = _Raw(port)
+    try:
+        noisy.wait_closed()
+        key = a.home.find("beta").key_bytes()
+        paired.send(_frame(P.Op.AUTH, {"mac": pairing.proof(
+            key, "client", mine["nonce"], reply.meta["nonce"], mine["node_id"],
+            reply.meta["node_id"])}, seq=2))
+        assert paired.frame().status == Status.OK
+        assert _is_open(late)
+    finally:
+        for r in (paired, noisy, late):
+            r.close()
+    b.settle()
+
+
+def test_a_new_socket_is_closed_when_every_one_its_cap_counts_was_answered(nodes,
+                                                                          monkeypatch):
+    a, b = nodes
+    monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
+    port = b.listener.port
+    answered = [_waiting_for_auth(a, port) for _ in range(PREAUTH_PER_SOURCE)]
+    new = _Raw(port)
+    try:
+        new.wait_closed()
+        assert all(_is_open(r) for r in answered)
+    finally:
+        for r in (*answered, new):
+            r.close()
+    b.settle()
+
+
 def test_a_proved_link_survives_new_sockets_from_its_address(nodes, monkeypatch):
     """Once its proof verifies, a connection leaves the handshake table:
     two sockets from its address that reach the listener before its
