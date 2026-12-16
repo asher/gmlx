@@ -846,6 +846,31 @@ def test_gemma4_is_priced_at_the_cache_it_builds(over):
         assert mp.prompt_kv_bytes(costs, tokens) == held
 
 
+@pytest.mark.parametrize("pattern", [True, False], ids=["pattern", "no-pattern"])
+def test_a_gemma4_gguf_config_prices_its_layers_from_layer_types_alone(pattern):
+    """The GGUF synth writes Gemma 4's layer_types from the per-layer
+    pattern array and never an int sliding_window_pattern, so its layer
+    sizes read layer_types as they always did; with no pattern array no
+    layer is sized apart. A pattern without layer_types, which only a
+    hand-written config gives, prices the layers the model builds."""
+    from test_config_synth import _meta_gemma4_size
+
+    from gmlx.load.config_synth import synthesize_config
+
+    m = _meta_gemma4_size("gemma4", layers=12, hidden=64, experts=None)
+    m["gemma4.attention.key_length"] = 32
+    if not pattern:
+        del m["gemma4.attention.sliding_window_pattern"]
+    c = synthesize_config(m, tensor_shapes={"blk.5.attn_v.weight": [32, 64]})
+    assert not isinstance(c.get("sliding_window_pattern"), int)
+    if not pattern:
+        assert "layer_types" not in c and mp._layer_kv_elems(c, 12) is None
+        return
+    want = [2 * 2 * (32 if t == "full_attention" else 16) for t in c["layer_types"]]
+    assert mp._layer_kv_elems(c, 12) == want
+    assert want.count(128) == 2
+
+
 def test_diffusion_gemma_is_priced_at_the_cache_it_builds():
     """DiffusionGemma's full layers run at the global KV head count whether
     or not its config keeps attention_k_eq_v."""
