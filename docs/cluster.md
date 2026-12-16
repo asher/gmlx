@@ -40,10 +40,20 @@ gmlx cluster pair K7QD2MX9PT
 ```
 
 The second Mac finds the first on the Thunderbolt Bridge, both prove that
-they hold the code, and each stores a key for the other. The code is used
-once and never stored. Where the second Mac does not find the first, pass
-the address and port that the first Mac printed, as the
+they hold the code, and each stores a key for the other. The code works
+once and is never stored. When a gmlx server takes the pairing, as below,
+a key made from the code waits in a file only your user can read, and
+goes when the pairing ends. Where the second Mac does not find the first,
+pass the address and port that the first Mac printed, as the
 [CLI reference](cli.md#gmlx-cluster) shows.
+
+A code on the command line shows in the list of running processes,
+which other accounts on the Mac can read. To keep it out, pass `-` and
+type the code at the prompt, or send it on stdin:
+
+```sh
+gmlx cluster pair -
+```
 
 Pair a third Mac the same way with either of the first two. Each pair of
 Macs that link directly needs its own pairing. When a gmlx server on the
@@ -113,6 +123,9 @@ To forget a Mac, remove it by name on each side:
 ```sh
 gmlx cluster remove studio
 ```
+
+No restart is needed. The links of a removed Mac close at their next
+request, and so do those of a Mac paired again with a new code.
 
 ## Plan a split
 
@@ -217,7 +230,7 @@ The file keeps its name and goes into the other Mac's
 [`push_dir`](config.md#clusterpush_dir), by default its first
 `model_dirs` folder. A split GGUF sends every shard. The other Mac
 writes nothing outside that folder and refuses a name with a folder in
-it or one that is not a `.gguf`. Before it takes a byte, it checks that
+it, one that starts with a dot, or one that is not a `.gguf`. Before it takes a byte, it checks that
 its disk holds the file, what the other pushes to that disk have still
 to send, and [`push_reserve_gb`](config.md#clusterpush_reserve_gb) more,
 and refuses with the numbers when it does not. A part file it is about
@@ -238,7 +251,8 @@ next push from any Mac that names its file or writes to its disk, which
 takes its file name and its disk space; running the old push again
 resumes it.
 `gmlx cluster status` there lists the part files of pushes that did
-not finish. The file takes its name once its header, size and
+not finish. A part file that no push has added to for 7 days is removed
+when the next push starts in that folder. The file takes its name once its header, size and
 sampled data match the copy on this Mac. When the other Mac holds the
 same GGUF, in the push folder or any of its `model_dirs`, nothing is
 sent. A push never overwrites a file: when a file of that name in the
@@ -539,9 +553,18 @@ link's round trip and rate, as a [profile](#tune-a-split) holds them.
 Pairing keys are in `peers.json` under `~/.local/share/gmlx/cluster/`, or
 under `$XDG_DATA_HOME` when that is set, readable by your user only.
 `gmlx doctor` fails when the file is readable by others. Each connection
-proves the key on both sides before either Mac serves a request, so a Mac
-that is not paired gets no answer past the handshake.
+proves the key on both sides before either Mac serves a request. Before
+that proof, a Mac that connects learns this Mac's name, node id and
+protocol, and whether it is paired here, and nothing more.
 
-The link proves who is at the other end, but it does not encrypt what
-crosses the cable. Use it between your own Macs, on a cable or a network
-you trust.
+The handshake proves who is at the other end. What crosses the link
+after it is not encrypted or signed. The supported setup is a direct
+Thunderbolt cable between your own Macs. When
+[`cluster.bind`](config.md#clusterbind) names another interface, such as
+Wi-Fi or Ethernet, a machine on that network can read and change the
+traffic of a link and act as the paired Mac.
+
+One paired Mac holds at most 16 links to another at once; one more is
+refused until a link closes. A server with no
+[`api_key`](config.md#serverapi_key) refuses `GET /v1/cluster?check=1`
+to a web page of another site.
