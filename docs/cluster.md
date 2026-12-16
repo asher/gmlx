@@ -51,11 +51,20 @@ first Mac holds the cluster port, `gmlx cluster pair` hands its code to
 that server and prints the address and port to pass all the same.
 
 A server that started before this Mac's first pairing runs with its
-cluster off. The first pairing reloads the server that runs from the
-same config, which then starts its cluster. Another running server whose
-cluster waits for a paired peer is named with the `kill -HUP` that
-reloads it, or the `gmlx restart` when it started with no config. Any
-reload of the server, `POST /v1/reload` or `kill -HUP`, does the same.
+cluster off. Both pair commands end a first pairing by naming the
+restart that starts it: `gmlx restart --port N` for each background or
+`gmlx service` server on this Mac, with the `launchctl kickstart -k`
+step after it for a `--headless` one. A `gmlx serve` in a terminal does
+not show there; stop it and start it again. A reload of the server,
+`POST /v1/reload` or `kill -HUP`, also starts its cluster.
+
+The first pairing also gives the gmlx menu bar app the Local Network
+keys it needs, and `gmlx restart` does the same where the cluster is on
+by `cluster.enabled`. That signs the app again, so macOS asks once more
+for the microphone and notification permissions it gave it, when the
+menu bar next starts. A Mac with no peer paired keeps the app as it was.
+Once the app has the keys it keeps them, so removing the last peer or
+`GMLX_CLUSTER=0` never signs it again.
 
 ## See the paired Macs
 
@@ -71,9 +80,7 @@ server of `gmlx service`. `gmlx cluster pair` makes macOS ask for the app
 it runs in as the pairing starts, and the server makes it ask for its own
 app as its cluster starts, so each prompt shows then rather than at a
 split's first request; a pairing that fails stays up a few seconds so the
-prompt can show. `gmlx doctor` names the app that holds the permission. The release
-that adds the cluster signs the menu bar app again, so macOS asks once
-more for the microphone and notification permissions it gave it.
+prompt can show. `gmlx doctor` names the app that holds the permission.
 
 When a Mac takes the connection over a link-local address, such as the
 Thunderbolt Bridge's, and never answers, `pair` and `status` add a hint

@@ -2601,7 +2601,9 @@ def _autostart(*, base, host, port, api_key, cfg, cfg_path, start_timeout, confi
     if outcome == "ready":
         if not config_only and getattr(cfg, "menubar", True) \
                 and lifecycle.gui_session_available():
-            lifecycle.start_menubar(auto=True)  # one machine-wide bar; tracks the primary
+            # one machine-wide bar; tracks the primary
+            lifecycle.start_menubar(auto=True, cluster=getattr(
+                getattr(cfg, "cluster", None), "enabled", None))
         return (0, True, preload_id)
     if outcome == "timeout":
         print(f"[launch] the server is still starting after {start_timeout:.0f} s. "

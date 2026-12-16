@@ -19,11 +19,16 @@ import pytest
 import gmlx.serve.lifecycle as lc  # noqa: E402
 
 
+_REFRESH = lc.refresh_menubar_bundle
+
+
 @pytest.fixture(autouse=True)
 def _isolate_state(monkeypatch, tmp_path):
     # Keep runfiles, logs, and the LaunchAgents plist out of the real home/cache.
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    # A restart builds the gmlx app again; the tests of that call _REFRESH.
+    monkeypatch.setattr(lc, "refresh_menubar_bundle", lambda cluster=None, out=None: None)
 
 
 class _FakeProc:
@@ -228,7 +233,7 @@ def test_a_child_path_block_gives_its_path_to_the_server_and_the_menu_bar(monkey
         spawned.append(kw["env"]["PATH"])
         return _FakeProc(pid=7777)
     monkeypatch.setattr(lc.procname, "named_python", lambda: None)
-    monkeypatch.setattr(lc.procname, "menubar_bundle", lambda: None)
+    monkeypatch.setattr(lc.procname, "menubar_bundle", lambda cluster=None: None)
     monkeypatch.setattr(lc, "menubar_alive", lambda: False)
     monkeypatch.setattr(lc.subprocess, "Popen", fake_popen)
     other = []
@@ -585,7 +590,7 @@ def test_the_bundle_executable_has_its_own_lc_uuid(real_stub):
         return [lines[i + 2].split()[-1] for i, line in enumerate(lines)
                 if line.split()[-1:] == ["LC_UUID"]]
 
-    exe = lc.procname.menubar_bundle()
+    exe = lc.procname.menubar_bundle(True)
     mine, stub = uuids(exe), uuids(lc.procname._stub_path())
     want = [str(lc.procname.own_uuid(cpu, sub)).upper()
             for _at, cpu, sub in lc.procname._macho_uuids(Path(exe).read_bytes())]
@@ -594,6 +599,161 @@ def test_the_bundle_executable_has_its_own_lc_uuid(real_stub):
     (lc.procname._app_dir() / "gmlx.app.src").unlink()
     assert lc.procname.menubar_bundle() == exe
     assert uuids(exe) == mine and _codesign_verify(exe).returncode == 0
+
+
+def _main_made_bundle(monkeypatch, tmp_path, service=True):
+    """A bundle as gmlx before the cluster laid it down: its plist, the stub
+    copy and its stamp, the service's trampoline, no signature stamp. The
+    signing is recorded, not run."""
+    src = tmp_path / "python-stub"
+    src.write_bytes(b"stub v1")
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(src))
+    exe = lc.procname._bundle_exe()
+    exe.parent.mkdir(parents=True)
+    (exe.parent.parent / "Info.plist").write_text(lc.procname._INFO_PLIST)
+    assert lc.procname._copy_stub(exe, stamp=lc.procname._app_dir() / "gmlx.app.src")
+    if service:
+        (exe.parent / "gmlx-agent").write_text(lc.procname._trampoline_body(str(exe)))
+    signs = []
+
+    def sign(exe, script, info=None, own=True):
+        signs.append(own)
+        return None
+
+    monkeypatch.setattr(lc.procname, "_sign_in_stage", sign)
+    monkeypatch.setattr(lc.procname.subprocess, "run", lambda *a, **kw: pytest.fail(
+        f"ran {a[0]}"))
+    return exe, signs
+
+
+def _plist_keys(exe):
+    return set(plistlib.loads((exe.parent.parent / "Info.plist").read_bytes()))
+
+
+def _pair_a_peer():
+    from gmlx.cluster.pairing import ClusterHome, PeerRecord
+
+    ClusterHome().add_peer(PeerRecord(node_id="n1", name="studio", key="00"))
+
+
+def test_a_bundle_made_before_the_cluster_with_no_peer_keeps_its_signature(monkeypatch,
+                                                                           tmp_path):
+    """On a Mac with no peer paired, the bundle an earlier gmlx signed keeps
+    its plist and signature through menu bar starts and a service install,
+    so macOS asks for none of its grants again."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    exe, signs = _main_made_bundle(monkeypatch, tmp_path)
+    plist = (exe.parent.parent / "Info.plist").read_text()
+    assert lc.procname.menubar_bundle() == str(exe)
+    assert lc.procname.menubar_bundle() == str(exe)
+    assert lc.procname.agent_trampoline() == str(exe.parent / "gmlx-agent")
+    assert signs == [] and (exe.parent.parent / "Info.plist").read_text() == plist
+    assert exe.read_bytes() == b"stub v1" and not lc.procname.cluster_keys_in_bundle()
+
+
+@pytest.mark.parametrize("why", ["paired", "enabled"])
+def test_the_cluster_keys_are_signed_in_once_and_stay(monkeypatch, tmp_path, why):
+    """The first menu bar start once a peer is paired, or with
+    cluster.enabled set, writes the Local Network keys and signs the bundle
+    with its own LC_UUID, once. Removing the peer, GMLX_CLUSTER=0 or
+    cluster.enabled false later keeps the keys and signs nothing."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    from gmlx.cluster.pairing import ClusterHome
+
+    exe, signs = _main_made_bundle(monkeypatch, tmp_path)
+    assert lc.procname.menubar_bundle() == str(exe) and signs == []
+    if why == "paired":
+        _pair_a_peer()
+    assert lc.procname.menubar_bundle(True if why == "enabled" else None) == str(exe)
+    assert signs == [True]
+    assert {"NSLocalNetworkUsageDescription", "NSBonjourServices"} <= _plist_keys(exe)
+    assert lc.procname.menubar_bundle() == str(exe) and signs == [True]
+    if why == "paired":
+        assert ClusterHome().remove_peer("studio") is not None
+    assert lc.procname.menubar_bundle() == str(exe)
+    monkeypatch.setenv("GMLX_CLUSTER", "0")
+    assert lc.procname.menubar_bundle(False) == str(exe)
+    assert lc.procname.agent_trampoline(False) is not None
+    assert signs == [True] and lc.procname.cluster_keys_in_bundle()
+
+
+def test_a_cluster_that_is_off_adds_no_keys(monkeypatch, tmp_path):
+    """A peer paired with GMLX_CLUSTER=0 or cluster.enabled false leaves the
+    bundle as it is."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    exe, signs = _main_made_bundle(monkeypatch, tmp_path, service=False)
+    _pair_a_peer()
+    assert lc.procname.menubar_bundle(False) == str(exe)
+    monkeypatch.setenv("GMLX_CLUSTER", "0")
+    assert lc.procname.menubar_bundle() == str(exe)
+    assert signs == [] and not lc.procname.cluster_keys_in_bundle()
+
+
+def test_a_new_bundle_with_no_peer_is_signed_without_the_cluster_keys(monkeypatch, tmp_path):
+    """A first install on a Mac with no peer signs the copied stub under
+    the plist without the cluster's keys and keeps the stub's LC_UUID."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    src = tmp_path / "python-stub"
+    src.write_bytes(b"stub v1")
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(src))
+    seen = []
+    monkeypatch.setattr(lc.procname, "_sign_in_stage",
+                        lambda exe, script, info=None, own=True: seen.append((info, own)))
+    exe = lc.procname.menubar_bundle()
+    assert exe is not None and seen == [(lc.procname._INFO_PLIST, False)]
+    assert lc.procname.menubar_bundle() == exe and len(seen) == 1
+
+
+def test_a_restart_builds_the_gmlx_app_with_the_config_s_cluster_setting(monkeypatch,
+                                                                          tmp_path):
+    """gmlx restart builds the gmlx app again before it starts the server,
+    a launchd server's too, with cluster.enabled of the server's config,
+    so the restart the first pairing names gives the app the cluster's
+    keys."""
+    import json
+
+    config = tmp_path / "gmlx.yaml"
+    config.write_text(json.dumps({"cluster": {"enabled": True}}))
+    built = []
+    monkeypatch.setattr(lc, "refresh_menubar_bundle", lambda cluster=None, out=None:
+                        built.append(cluster))
+    lc.write_run("127.0.0.1", 8080, {"pid": 555, "pgid": 555, "host": "127.0.0.1",
+                                     "port": 8080, "managed_by": "detach",
+                                     "argv": ["serve", "--config", str(config)],
+                                     "config_abspath": str(config)})
+    calls = _restart_spies(monkeypatch)
+    assert lc.restart("127.0.0.1", 8080) == 0
+    assert built == [True] and len(calls["start"]) == 1
+    lc.write_run("127.0.0.1", 8081, {"pid": None, "host": "127.0.0.1", "port": 8081,
+                                     "managed_by": "launchd", "label": "x"})
+    assert lc.restart("127.0.0.1", 8081, err=open(os.devnull, "w")) == 1
+    assert built == [True, None]
+
+
+def test_the_refresh_that_adds_the_cluster_keys_says_when_macos_asks(monkeypatch, tmp_path,
+                                                                     capsys):
+    """Once, when the app takes the keys: macOS asks at the menu bar's next
+    start, and a menu bar the launchd agent runs is named with its
+    restart."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    exe, signs = _main_made_bundle(monkeypatch, tmp_path)
+    monkeypatch.setattr(lc, "menubar_alive", lambda: True)
+    monkeypatch.setattr(lc, "menubar_agent_loaded", lambda: True)
+    _REFRESH()
+    assert capsys.readouterr().out == "" and signs == []
+    _REFRESH(True)
+    assert capsys.readouterr().out == (
+        "the gmlx app can now use the local network. macOS asks to allow it, and once more "
+        "for the microphone and notifications, the next time the gmlx menu bar starts\n"
+        "  restart the menu bar now with: launchctl kickstart -k "
+        f"gui/{os.getuid()}/com.gmlx.commands.menubar\n")
+    _REFRESH(True)
+    assert capsys.readouterr().out == "" and signs == [True]
 
 
 def test_a_bundle_that_does_not_verify_is_logged_once(monkeypatch, tmp_path, caplog):
@@ -1398,7 +1558,7 @@ def test_start_menubar_spawns_foreground_child(monkeypatch):
         return _FakeProc(pid=7777)
 
     monkeypatch.setattr(lc, "menubar_alive", lambda: False)
-    monkeypatch.setattr(lc.procname, "menubar_bundle", lambda: None)
+    monkeypatch.setattr(lc.procname, "menubar_bundle", lambda cluster=None: None)
     monkeypatch.setattr(lc.subprocess, "Popen", fake_popen)
     rc = lc.start_menubar(extra=["--interval", "9"])
     assert rc == 0
@@ -1432,7 +1592,7 @@ def test_start_menubar_is_global_singleton(monkeypatch):
         spawns["n"] += 1
         return _FakeProc(pid=5555)
 
-    monkeypatch.setattr(lc.procname, "menubar_bundle", lambda: None)
+    monkeypatch.setattr(lc.procname, "menubar_bundle", lambda cluster=None: None)
     monkeypatch.setattr(lc.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(lc, "pid_alive", lambda pid: True)
     monkeypatch.setattr(
@@ -1653,7 +1813,7 @@ def test_service_install_launchctl_argv(monkeypatch):
 def test_service_install_plist_uses_trampoline_and_shim(monkeypatch):
     monkeypatch.setattr(lc.sys, "platform", "darwin")
     monkeypatch.setattr(lc.procname, "agent_trampoline",
-                        lambda: "/app/gmlx.app/Contents/MacOS/gmlx-agent")
+                        lambda cluster=None: "/app/gmlx.app/Contents/MacOS/gmlx-agent")
 
     class _R:
         returncode = 0
@@ -1713,7 +1873,7 @@ def test_load_agent_verifies_legacy_load_fallback(monkeypatch):
 
 
 def test_agent_entry_falls_back_to_venv_python(monkeypatch):
-    monkeypatch.setattr(lc.procname, "agent_trampoline", lambda: None)
+    monkeypatch.setattr(lc.procname, "agent_trampoline", lambda cluster=None: None)
     assert lc._agent_entry() == [os.path.abspath(sys.executable),
                                  "-P", "-m", "gmlx"]
 
@@ -1769,7 +1929,7 @@ def _happy_launchctl(monkeypatch, runs=None):
 
     monkeypatch.setattr(lc.subprocess, "run", fake_run)
     monkeypatch.setattr(lc.procname, "agent_trampoline",
-                        lambda: "/app/gmlx.app/Contents/MacOS/gmlx-agent")
+                        lambda cluster=None: "/app/gmlx.app/Contents/MacOS/gmlx-agent")
 
 
 _AUTOSTART_ARGV = ["/old/stub", "-m", "gmlx", "serve",
@@ -2105,7 +2265,7 @@ def test_menubar_run_auto_flag_round_trip():
 
 def test_start_menubar_auto_flag_reaches_child_argv(monkeypatch):
     monkeypatch.setattr(lc, "menubar_alive", lambda: False)
-    monkeypatch.setattr(lc.procname, "menubar_bundle", lambda: None)
+    monkeypatch.setattr(lc.procname, "menubar_bundle", lambda cluster=None: None)
     spawned = []
 
     def fake_popen(argv, **kw):

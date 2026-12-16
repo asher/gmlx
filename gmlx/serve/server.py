@@ -2753,7 +2753,8 @@ def _cmd_serve(argv: list, prog: str = "gmlx serve") -> int:
             cwd=os.getcwd())
         if rc == 0 and menubar and not a.no_menubar \
                 and lifecycle.gui_session_available():
-            lifecycle.start_menubar(auto=True)  # one machine-wide bar; tracks the primary
+            # one machine-wide bar; tracks the primary
+            lifecycle.start_menubar(auto=True, cluster=lifecycle.cluster_setting(cfg_path))
         return rc
 
     try:

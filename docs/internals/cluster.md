@@ -358,12 +358,21 @@ read as the outermost `.app` bundle its executable lies in. A process
 run as root, one with `sshd` among its parents, and one in Terminal
 need none; `holder` and `app_of` never raise, and a bundle whose
 Info.plist cannot be read is named after its folder. The menu bar app's
-Info.plist (`gmlx/serve/procname.py`) carries
-`NSLocalNetworkUsageDescription` and `NSBonjourServices` (`_gmlx._tcp`).
-Its executable, a copy of the interpreter stub, takes its own LC_UUID
+Info.plist (`gmlx/serve/procname.py`) takes
+`NSLocalNetworkUsageDescription` and `NSBonjourServices` (`_gmlx._tcp`),
+and its executable, a copy of the interpreter stub, its own LC_UUID
 (`procname.own_uuid`, a UUID5 of a fixed namespace, the bundle id and the
 slice's CPU type), since TN3179 warns that the permission may misbehave
-for a main executable whose UUID other programs share. The launchd
+for a main executable whose UUID other programs share. Both come only
+once the cluster runs on this Mac by `gmlx.cluster.enabled` (a peer
+paired or `cluster.enabled` true, and `GMLX_CLUSTER` not 0, the callers
+that read a config passing its `cluster.enabled`), and stay once the
+plist on disk has the keys, decided from the plist and not from the
+pairing store, so the bundle is signed for them once. A bundle with no
+signed stamp, no unsigned stamp and the plist without the keys, as a
+gmlx before the cluster signed it, takes the stamp without signing when
+its stub is unchanged, so a Mac with no peer keeps its signature and its
+TCC grants. The launchd
 agents' trampoline, `Contents/MacOS/gmlx-agent`, is written only by the
 service install and its reinstall (`agent_trampoline`), with the
 interpreter of the venv that installs it. `menubar_bundle`, which every
@@ -373,7 +382,7 @@ signature (the `gmlx.app.signed` stamp beside the bundle holds a hash of
 each), since the signature binds all three. `_sign_in_stage` builds the
 bundle again in a `gmlx.app.stage.*` folder beside it, from the stub,
 the plist and the trampoline's text; patches the staged executable's
-UUID; signs the staged trampoline, the bundle's own trampoline in place
+UUID when the plist has the cluster's keys; signs the staged trampoline, the bundle's own trampoline in place
 (the same text signs to the same CDHash) and then the staged bundle;
 checks it with `codesign --verify`; and renames the staged seal and then
 the staged executable into the bundle. The patch breaks the stub's own
@@ -390,7 +399,7 @@ gives None and the caller runs python. The `gmlx.app.unsigned` stamp
 records the failure, keyed on the signed stamp's hashes and the
 codesign file's identity, with whether the copy ran: later launches
 take that outcome without signing until codesign, the stub, the plist
-or the trampoline changes, and `agent_trampoline` removes it, so a
+or the trampoline changes, and `agent_trampoline` empties it, so a
 service install tries again. Each new signature has a new CDHash, so
 the TCC grants keyed to it (microphone, notifications) are asked for
 once more.
@@ -413,11 +422,13 @@ permission. A server whose cluster is off for want of a paired peer, or
 for a pairing store it cannot read, starts no thread and watches
 nothing: at each reload (`POST /v1/reload` or SIGHUP) it reads the store
 again (`patches.cluster.recheck`) and starts its cluster once a peer is
-paired. The first pairing on a Mac reloads the server that runs from the
-command's config, through the runfile's SIGHUP or `POST /v1/reload` as
-`gmlx init` does, and names each other running server whose
-`GET /v1/cluster` says it waits for a paired peer, or that does not
-answer, with the reload it needs (the restart for one with no config). `gmlx cluster status`, when a peer is paired, asks the server
+paired. The first pairing on a Mac signals no server: it builds the menu
+bar app again (`lifecycle.refresh_menubar_bundle`) and names each live
+runfile's server with `gmlx restart --port N`, and a launchd one with
+the `launchctl kickstart -k` step after it (`cli._after_first_pairing`);
+with no live runfile, one line covers a server started in a terminal.
+`gmlx restart` builds the menu bar app again before it stops the
+server. `gmlx cluster status`, when a peer is paired, asks the server
 for its `GET /v1/cluster` and shows its reason when its cluster is off. A port another process holds leaves the cluster
 off in this one, with one line, and a `ServeNode` whose `reason()` says
 why. While `gmlx cluster pair` waits for its code, it notes its pid,
