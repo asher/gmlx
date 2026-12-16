@@ -10,6 +10,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Two Macs joined by a Thunderbolt cable and paired with `gmlx cluster pair`
   split a model too big for one of them, and `gmlx serve` runs it.
+- The first pairing gives the gmlx menu bar app the Local Network permission.
+  macOS then asks once more for its microphone and notification permissions.
 - A split model keeps its vision for Qwen3-VL, Qwen3-Omni, Kimi K2.5,
   MiniMax M3, Pixtral and Llava: the Mac that coordinates runs the tower.
 - `cluster.coordinate: never` keeps a Mac from splitting its own models,
@@ -124,6 +126,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the pair fits, as with a named drafter, where serve streamed them.
 - A `discover` folder set to `speculative: true` serves DeepSeek-V4 with no
   drafter plain, where its load refused it.
+- DeepSeek-V4 requests batched with a much longer one match their output
+  alone, where the shorter one read empty compressed cache entries.
+- A GGUF header that claims more than 8 dimensions for a tensor is refused at
+  once, where the scan could run for hours.
 
 ## [0.5.13] - 2026-12-12
 
