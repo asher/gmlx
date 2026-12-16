@@ -449,7 +449,7 @@ def _enabled(cfg) -> bool:
 
 
 def _note_app_keys(start_cfg, ccfg) -> str | None:
-    """For a cluster a reload starts by ``cluster.enabled``: the gmlx app
+    """For a cluster a reload started by ``cluster.enabled``: the gmlx app
     takes the Local Network keys only from a pairing or a gmlx restart in
     a terminal (lifecycle.refresh_menubar_bundle), never from a reload, so
     say how, and return the advice, where this server runs under the gmlx
@@ -514,17 +514,20 @@ def recheck() -> bool:
             _OFF = off_reason(cfg)
             return False
         _RECHECK = False
-        if _store_decides(cfg):
+        by_store = _store_decides(cfg)
+        if by_store:
             _log.info("cluster: a peer is paired now; the cluster starts in this process")
         else:
             _log.info("cluster: cluster.enabled is true now; the cluster starts in this "
                       "process")
-            # _CFG holds the host and port this server bound; a reload
-            # does not move the socket.
-            _KEYS_NOTE = _note_app_keys(_CFG, cfg.cluster)
         _start(cfg, live=True if registered is not None else None)
         node = _NODE
-        return node is not None and node.reason() is None
+        on = node is not None and node.reason() is None
+        if on and not by_store:
+            # Only a cluster that runs needs the keys. _CFG holds the host
+            # and port this server bound; a reload does not move the socket.
+            _KEYS_NOTE = _note_app_keys(_CFG, cfg.cluster)
+        return on
 
 
 def prepare_cluster(cfg, *, off: bool = False) -> None:

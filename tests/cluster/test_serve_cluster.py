@@ -736,6 +736,37 @@ def test_a_reload_that_starts_the_cluster_by_its_config_says_the_app_lacks_its_k
     assert notes == [note if says else None, None]
 
 
+def test_a_reload_whose_cluster_does_not_start_says_nothing_of_the_app_keys(
+        tmp_path, monkeypatch, caplog):
+    """A cluster cluster.enabled turns on at a reload whose listener does
+    not start (another process holds the port) stays off, so the reload
+    gives no keys advice for the menu bar to post."""
+    from gmlx.cluster import localnet
+    from gmlx.serve import bridge_vlm
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    monkeypatch.setattr(bridge_vlm, "_RESOLVED_MODELS", {})
+    monkeypatch.setattr(sc.sys, "platform", "darwin")
+    monkeypatch.setattr(procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(procname, "cluster_keys_in_bundle", lambda: False)
+    monkeypatch.setattr(localnet, "app_id", lambda pid=None: _APP)
+    notes = []
+
+    def body(seen):
+        def start(cfg_, live=None):
+            seen.append("start")
+            sc._NODE = None
+        monkeypatch.setattr(sc, "_start", start)
+        monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", _cfg(tmp_path, **_ON))
+        assert not sc.recheck() and seen == ["start"]
+        notes.append(sc.take_keys_note())
+    with caplog.at_level(logging.INFO, logger=sc.__name__):
+        _serving(tmp_path, monkeypatch, body)
+    assert notes == [None]
+    assert not [r for r in caplog.records if "Local Network keys" in r.getMessage()]
+
+
 def test_a_cluster_a_reload_starts_keeps_live_folders_when_a_second_reload_lands_first(
         tmp_path, monkeypatch):
     """A second reload that registers its config while the first starts
