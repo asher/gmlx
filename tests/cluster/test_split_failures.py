@@ -116,6 +116,41 @@ def test_a_split_whose_follower_ends_its_link_between_requests_fails_no_request(
         assert mx.array_equal(g, w)
 
 
+def test_an_evicted_segment_hangs_up_before_it_drops_its_layers(split, monkeypatch):
+    """beta evicts the idle segment: its links hang up before the drop's
+    collection, so alpha's next acquire is deferred while beta still
+    frees the layers, not admitted to fail at its first op."""
+    import time
+
+    s = split
+    old = s.entry.split
+    (seg,) = segments(s.beta)
+    host = seg.segment
+    dropping, release = threading.Event(), threading.Event()
+    real = host._drop
+
+    def slow_drop():
+        dropping.set()
+        assert release.wait(60)
+        real()
+    monkeypatch.setattr(host, "_drop", slow_drop)
+    s.beta.pool._budget = 1 * GB
+    evict = threading.Thread(target=s.beta.acquire, args=("/own.gguf",), daemon=True)
+    evict.start()
+    try:
+        assert dropping.wait(60)
+        end = time.monotonic() + 30
+        while old.check_links() is None and time.monotonic() < end:
+            time.sleep(0.01)
+        assert old.broken is not None and not release.is_set()
+        with pytest.raises(DrainDeferred, match="a hop of its split broke"):
+            s.alpha.pool.acquire(s.path, None, "auto", build_spec=Spec(cluster=PINNED))
+    finally:
+        release.set()
+    evict.join(60)
+    assert not evict.is_alive() and seg.gone.wait(60) and s.entry.gone.wait(60)
+
+
 def test_an_idle_broken_split_is_reaped_pinned_or_not(split, caplog):
     s = split
     caplog.set_level(logging.INFO)
@@ -378,3 +413,38 @@ def test_a_teardowns_close_is_waited_for_at_the_stop_and_the_exit(split, monkeyp
     assert rt._AT_EXIT                        # the exit waits as well
     hold.set()
     assert rt.wait_split_closes(60) and done.is_set() and old.closed
+
+
+class _HeldSplit:
+    """A split whose close sends until ``release`` is set or its link is
+    hung up, as a close to a follower that is slow to answer."""
+
+    def __init__(self):
+        self.release, self.hung_up = threading.Event(), threading.Event()
+        self.hops = [SimpleNamespace(link=SimpleNamespace(
+            close=lambda reason: (self.hung_up.set(), self.release.set())))]
+
+    def close(self):
+        assert self.release.wait(60)
+
+
+def test_a_close_begun_after_a_stop_hung_up_gets_a_deadline_of_its_own():
+    """A stop hangs up a close that did not end in time. A close begun
+    later (another server's stop in the process, or the exit hook) waits
+    its own deadline: it is not hung up at once by the old one."""
+    from gmlx.serve import residency_teardown as rt
+
+    first = _HeldSplit()
+    rt.close_split_soon(first)
+    assert not rt.end_split_closes(0.0) and first.hung_up.is_set()
+    assert rt.wait_split_closes(30)
+    second = _HeldSplit()
+    rt.close_split_soon(second)
+    got = []
+    ender = threading.Thread(target=lambda: got.append(rt.end_split_closes(30)),
+                             daemon=True)
+    ender.start()
+    ender.join(0.5)                       # the ender is waiting on the close
+    second.release.set()
+    ender.join(30)
+    assert got == [True] and not second.hung_up.is_set()

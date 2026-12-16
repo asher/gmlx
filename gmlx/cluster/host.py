@@ -274,7 +274,8 @@ class SegmentHost:
     ``on_died()``, which the pool sets, runs on the segment's thread once
     the thread has ended on an error and failed the ops queued on it.
     ``on_stopped()``, which the hosting sets, runs there once the thread
-    has ended for any reason and failed the ops queued on it."""
+    has ended for any reason, before the layers drop; at exit, once the ops
+    queued on it failed."""
 
     def __init__(self, spec: SegmentSpec):
         self.spec = spec
@@ -401,21 +402,30 @@ class SegmentHost:
             # that has ended.
             with self._lock:
                 self.stopped = True
+            # The links hang up before the drop's collection, so a
+            # coordinator sees them end that much sooner (a LOAD the
+            # hang-up prompts takes a dead segment out itself); at exit,
+            # with no collection, at the end.
+            early = not self._exiting
             try:
-                self._drop()
-                cb_phase.clear_thread()
+                if early and self.on_stopped is not None:
+                    self.on_stopped()
             finally:
                 try:
-                    self._fail_queued()
+                    self._drop()
+                    cb_phase.clear_thread()
                 finally:
                     try:
-                        # The pool takes the dead segment out, so the next
-                        # LOAD builds it afresh.
-                        if self.died and self.on_died is not None:
-                            self.on_died()
+                        self._fail_queued()
                     finally:
-                        if self.on_stopped is not None:
-                            self.on_stopped()
+                        try:
+                            # The pool takes the dead segment out, so the
+                            # next LOAD builds it afresh.
+                            if self.died and self.on_died is not None:
+                                self.on_died()
+                        finally:
+                            if not early and self.on_stopped is not None:
+                                self.on_stopped()
 
     def _fail_queued(self) -> None:
         gone = SegmentGone(f"the segment {self.spec.start}-{self.spec.end} is gone")
