@@ -117,6 +117,29 @@ def test_a_portless_link_moves_the_host_and_keeps_the_port(nodes):
     assert (rec.host, rec.port) == ("127.0.0.1", port)
 
 
+def test_a_portless_link_keeps_a_port_saved_while_it_proved(nodes, monkeypatch):
+    """The stored port is read under the store's lock: a port the peer's
+    server link saves while a portless link is still proving its key is
+    kept, never put back to the one read before the proof."""
+    a, b = nodes
+    port = a.listen().port
+    peer_id = a.home.node_id()
+    b.home.update_address(peer_id, "192.0.2.7", port + 1)
+    find_id = b.home.find_id
+
+    def stale_find_id(node_id):
+        rec = find_id(node_id)
+        b.home.update_address(peer_id, "192.0.2.7", port)   # the server link reconnects
+        return rec
+    monkeypatch.setattr(b.home, "find_id", stale_find_id)
+    link = open_link(TcpTransport(), "127.0.0.1", b.listener.port, peer=a.home.find("beta"),
+                     mine=identity.node_info(peer_id, a.name))
+    link.bye()
+    b.settle()
+    rec = b.home.find("alpha")
+    assert (rec.host, rec.port) == ("127.0.0.1", port)
+
+
 def test_status_prints_an_ipv6_address_in_brackets(make_node, monkeypatch, tmp_path,
                                                    capsys):
     a = make_node("alpha")
@@ -1178,7 +1201,8 @@ def test_the_first_pairing_reloads_the_server_of_its_config(make_node, monkeypat
 
 
 def test_waking_the_servers_reloads_the_config_s_and_names_the_rest(monkeypatch, capsys,
-                                                                    _no_local_server):
+                                                                    _no_local_server,
+                                                                    tmp_path):
     """The config's server is reloaded. Another server is named only when
     its cluster waits for a paired peer or it does not answer, with a
     reload when it has a config and a restart when it has none; one whose
@@ -1188,16 +1212,26 @@ def test_waking_the_servers_reloads_the_config_s_and_names_the_rest(monkeypatch,
     states = {8081: None, 8082: {"enabled": False, "reason": "no peer is paired"},
               8083: {"enabled": True, "reason": None},
               8084: {"enabled": False, "reason": "serve --no-cluster"}}
-    monkeypatch.setattr(cli, "_cluster_of", lambda host, port, key=None: states[port])
+    keys = {}
+
+    def cluster_of(host, port, key=None):
+        keys[port] = key
+        return states[port]
+    # A server's API key set in its config is sent with the question.
+    keyed = tmp_path / "keyed.yaml"
+    keyed.write_text(json.dumps({"server": {"api_key": "sk-local"}}))
+    monkeypatch.delenv("GMLX_API_KEY", raising=False)
+    monkeypatch.setattr(cli, "_cluster_of", cluster_of)
     monkeypatch.setattr(lifecycle, "reload_config", lambda p: [("127.0.0.1", 8080, 41)])
     monkeypatch.setattr(lifecycle, "classify_runs", lambda: (
         [{"host": "127.0.0.1", "port": 8080},
          {"host": "127.0.0.1", "port": 8081},
          {"host": "127.0.0.1", "port": 8082, "pid": 52, "config_abspath": "/b/gmlx.yaml"},
-         {"host": "127.0.0.1", "port": 8083, "pid": 53, "config_abspath": "/c/gmlx.yaml"},
+         {"host": "127.0.0.1", "port": 8083, "pid": 53, "config_abspath": str(keyed)},
          {"host": "127.0.0.1", "port": 8084}], []))
     _no_local_server["wake"]("/cfg/gmlx.yaml")
     got = capsys.readouterr()
+    assert keys == {8081: None, 8082: None, 8083: "sk-local", 8084: None}
     assert got.out == ("reloaded the running server at 127.0.0.1:8080; it starts its cluster "
                        "if a paired peer is what it waited for, and `gmlx cluster status` "
                        "shows it\n")

@@ -385,14 +385,20 @@ class ClusterHome:
                 self._save([p for p in peers if p is not gone])
         return gone
 
-    def update_address(self, node_id: str, host: str, port: int) -> None:
+    def update_address(self, node_id: str, host: str, port: int | None) -> None:
+        """Move the peer ``node_id`` to ``host``:``port``. A ``port`` of
+        None keeps the port the store holds, read under its lock, so a
+        port a concurrent link saved is never put back."""
         with self.locked():
             peers = self.peers()
             for p in peers:
-                if p.node_id == node_id and (p.host, p.port) != (host, port):
-                    p.host, p.port = host, port
+                if p.node_id != node_id:
+                    continue
+                want = p.port if port is None else port
+                if (p.host, p.port) != (host, want):
+                    p.host, p.port = host, want
                     self._save(peers)
-                    return
+                return
 
     # The cluster port a waiting `gmlx cluster pair` listens on, one file a
     # port: the command's pid, when that process started and when its code

@@ -706,6 +706,21 @@ def _cmd_pair(argv, prog: str) -> int:
     return rc
 
 
+def _config_api_key(path) -> str | None:
+    """The ``api_key`` of the config at ``path``, or None when there is
+    none or it does not read."""
+    if not path:
+        return None
+    try:
+        from gmlx.config import load_cli_config
+
+        cfg, _path = load_cli_config(str(path))
+    except Exception:  # noqa: BLE001 - a config that does not read sends no key
+        return None
+    key = getattr(cfg, "api_key", None) if cfg is not None else None
+    return key if isinstance(key, str) and key else None
+
+
 def _wake_servers(config_path: str | None) -> None:
     """After this Mac's first pairing, reload the gmlx server that runs
     from ``config_path``, as init and sync-models do, so a server started
@@ -733,7 +748,7 @@ def _wake_servers(config_path: str | None) -> None:
               "peer is what it waited for, and `gmlx cluster status` shows it")
     for run in live:
         host, port = run.get("host") or "127.0.0.1", int(run.get("port") or 0)
-        state = _cluster_of(host, port)
+        state = _cluster_of(host, port, _config_api_key(run.get("config_abspath")))
         if state is not None and (state["enabled"]
                                   or state["reason"] != "no peer is paired"):
             continue

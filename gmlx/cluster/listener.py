@@ -681,8 +681,7 @@ class Listener:
         # on none) moves the host and keeps the stored port.
         port = identity.port_of(theirs.get("port"))
         try:
-            self.home.update_address(id_c, _host_of(conn.peer),
-                                     peer.port if port is None else port)
+            self.home.update_address(id_c, _host_of(conn.peer), port)
         except (pairing.PairingError, OSError):
             pass
         return Session(self, conn, peer, theirs, epoch)
