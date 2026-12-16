@@ -566,6 +566,39 @@ def test_a_kv_setting_the_model_turns_off_lets_an_inherited_one_split(macs, shor
     assert entry.split is not None
 
 
+def test_a_kv_key_another_models_window_set_does_not_keep_this_one_here(macs, short,
+                                                                      monkeypatch):
+    """Another model's build window has KV_BITS in os.environ while this
+    load prepares its split, before any lock: the split reads the server's
+    own env, which has none, and splits."""
+    import gmlx.cluster
+
+    m = macs
+    monkeypatch.delenv("KV_BITS", raising=False)
+    monkeypatch.delenv("KV_QUANT_SCHEME", raising=False)
+    monkeypatch.setattr(gmlx.cluster, "_server_env", None)
+    gmlx.cluster.note_server_env()
+    monkeypatch.setenv("KV_BITS", "8")              # the sibling's window
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    assert entry.split is not None
+
+
+def test_a_kv_key_the_server_inherited_keeps_the_model_here_with_a_window_open(
+        macs, streams, monkeypatch):
+    """A KV_QUANT_SCHEME noted as the server's keeps the model here though
+    another model's window has turned it off in os.environ."""
+    import gmlx.cluster
+
+    m = macs
+    monkeypatch.delenv("KV_BITS", raising=False)
+    monkeypatch.setenv("KV_QUANT_SCHEME", "kvarn")
+    monkeypatch.setattr(gmlx.cluster, "_server_env", None)
+    gmlx.cluster.note_server_env()
+    monkeypatch.delenv("KV_QUANT_SCHEME")            # the sibling's window
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    assert entry.split is None and segments(m.beta) == []
+
+
 def test_with_no_mac_up_a_moe_streams_its_experts_unpriced_with_one_line(
         macs, streams, monkeypatch, caplog):
     """beta is in its back-off: the build that would stream the experts

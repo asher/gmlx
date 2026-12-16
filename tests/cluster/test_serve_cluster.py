@@ -34,10 +34,13 @@ gguf = _entry_tests.gguf
 
 @pytest.fixture(autouse=True)
 def _module_state(monkeypatch):
-    """The node, the reason the cluster is off and the config, as they
-    were before the test."""
+    """The node, the reason the cluster is off, the config and the server
+    env noted, as they were before the test."""
+    import gmlx.cluster
+
     for name in ("_NODE", "_OFF", "_CFG"):
         monkeypatch.setattr(sc, name, getattr(sc, name))
+    monkeypatch.setattr(gmlx.cluster, "_server_env", gmlx.cluster._server_env)
 
 
 def _cfg(tmp_path, **kw):
@@ -345,6 +348,22 @@ def test_serve_no_cluster_keeps_the_cluster_off(monkeypatch):
     finally:
         app.router.lifespan_context = original
     assert started == [] and sc.state() == (None, "serve --no-cluster", "cfg")
+
+
+def test_the_server_notes_its_kv_keys_before_any_model_loads(monkeypatch):
+    """prepare_cluster runs before uvicorn, so the KV keys it notes are the
+    ones the server inherited, even with the cluster off."""
+    import gmlx.cluster
+
+    monkeypatch.setenv("KV_BITS", "8")
+    monkeypatch.delenv("KV_QUANT_SCHEME", raising=False)
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
+    original = app.router.lifespan_context
+    try:
+        sc.prepare_cluster("cfg", off=True)
+    finally:
+        app.router.lifespan_context = original
+    assert gmlx.cluster._server_env == {"KV_BITS": "8"}
 
 
 def test_a_segments_file_is_looked_for_where_this_mac_keeps_models(tmp_path):

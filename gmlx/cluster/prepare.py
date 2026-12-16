@@ -103,11 +103,15 @@ def kept_here(spec, env, policy: str, model_path=None) -> tuple[str | None, bool
     if callable(effective) and effective():
         return "adapters", False
     # The build window sets its keys over the process env, which the
-    # build reads: a KV setting exported to the server counts too.
-    def effective(key):
-        return env[key] if key in env else os.environ.get(key)
-    if effective("KV_BITS") or effective("KV_QUANT_SCHEME"):
-        return "kv_bits" if effective("KV_BITS") else "kv_quant_scheme", False
+    # build reads: a KV setting exported to the server counts too. It is
+    # read as the server inherited it, since another model's window may be
+    # open in os.environ now.
+    from . import server_env
+
+    def _env(key):
+        return env[key] if key in env else server_env(key)
+    if _env("KV_BITS") or _env("KV_QUANT_SCHEME"):
+        return "kv_bits" if _env("KV_BITS") else "kv_quant_scheme", False
     if getattr(spec, "asr", None):
         return "asr", False
     mmproj = getattr(spec, "mmproj", None)
