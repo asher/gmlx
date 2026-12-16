@@ -188,22 +188,26 @@ writes nothing outside that folder and refuses a name with a folder in
 it or one that is not a `.gguf`. Before it takes a byte, it checks that
 its disk holds the file, what the other pushes to that disk have still
 to send, and [`push_reserve_gb`](config.md#clusterpush_reserve_gb) more,
-and refuses with the numbers when it does not.
+and refuses with the numbers when it does not. A part file it is about
+to start over counts as free.
 
-The data lands in `NAME.part`, with `NAME.part.json` beside it recording
-how much reached the disk and a CRC-32 of each 64 MiB of it. A push that
-stops, from a dropped cable or Ctrl-C, resumes when you run the same
-command again: the other Mac reads the part back against those CRC-32s
-and resumes from its first damaged block. `gmlx cluster status` there
-lists the part files of pushes that did not finish. The file takes its
-name once its tensor table, size and sampled data match the copy on
-this Mac. When the other Mac holds the same GGUF, in the push folder or
-any of its `model_dirs`, nothing is sent. A push never overwrites a
-file: when a file of that name in the push folder holds another GGUF,
-the push is refused. Nor does a push change what a model the other
-Mac's config names by a file name or a path under `model_dirs` loads:
-when that name finds another file there now, in a folder after the push
-folder or in the folder its server runs in, the push is refused. Remove
+The data lands in `NAME.push.part`, with `NAME.push.json` beside it
+recording how much reached the disk and a CRC-32 of each 64 MiB of it.
+A push that stops, from a dropped cable or Ctrl-C, resumes when you run
+the same command again: the other Mac reads the part back against those
+CRC-32s and resumes from its first damaged block. When the old
+connection is still open there, as after a power loss or a pulled
+cable, the new push from the same Mac takes its place. `gmlx cluster
+status` there lists the part files of pushes that did not finish. The
+file takes its name once its tensor table, size and sampled data match
+the copy on this Mac. When the other Mac holds the same GGUF, in the
+push folder or any of its `model_dirs`, nothing is sent. A push never
+overwrites a file: when a file of that name in the push folder holds
+another GGUF, or is a link to a file that is gone, the push is refused.
+Nor does a push change what a model the other Mac's config names by a
+file name or a path under `model_dirs` loads: when that name finds
+another file there now, in a folder after the push folder or in the
+folder its server runs in, the push is refused. Remove
 or rename that file there first. A push never makes an existing model
 name or id load another file, nor make its load open another
 projector, speech encoder, drafter, speech companion, indexer sidecar,

@@ -32,16 +32,19 @@ rules:
   bytes the other pushes to that disk have still to come, and
   ``cluster.push_reserve_gb`` more; else the push is refused with the
   numbers.
-- Data lands in ``NAME.part``. Beside it, ``FIRST.part.json`` records the
-  identity and, for each file, the length that reached the disk and the
-  CRC-32 of each ``CHUNK`` of it, synced every ``SYNC_EVERY`` bytes and
-  at the end of the file. A push of the same GGUF reads each part back
+- Data lands in ``NAME.push.part``, a name no download writes (one of
+  ``gmlx pull`` is ``NAME.part``). Beside it, ``FIRST.push.json`` records
+  the identity and, for each file, the length that reached the disk and
+  the CRC-32 of each ``CHUNK`` of it, synced every ``SYNC_EVERY`` bytes
+  and at the end of the file. A push of the same GGUF reads each part back
   against those CRC-32s and resumes it from its first damaged chunk.
 - A part takes its name only once the identity, read from the file this
   receiver wrote, checks, and never over a file: a name that holds the
   same GGUF makes the push a no-op, and one that holds another file
   refuses it.
-- A refusal names the file, never the folder it is in.
+- A refusal names the file sent. One that keeps a model id from loading
+  another file names the path of the file it loads now too, and one
+  whose scan fails names what the scan could not read.
 """
 from __future__ import annotations
 
@@ -59,7 +62,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from . import protocol
-from .errors import CLOSING, ClusterProtocolError, Status
+from .errors import CLOSING, ClusterLinkError, ClusterProtocolError, Status
 from .link import CONTINUE_EVERY_S
 from .protocol import ROLE_FILE, Dtype, Frame, Op, Tensor
 
@@ -69,8 +72,8 @@ _log = logging.getLogger(__name__)
 CHUNK = 64 << 20
 # How many bytes of a part are written between two syncs of its record.
 SYNC_EVERY = 1 << 30
-PART = ".part"
-RECORD = ".part.json"
+PART = ".push.part"
+RECORD = ".push.json"
 SUFFIX = ".gguf"
 GB = 1 << 30
 MAX_FILES = 1024
@@ -304,6 +307,29 @@ def _place_by_rename(part: str, name: str, dir_fd: int) -> None:
     raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), name)
 
 
+def _past(dir_fd: int, files: list, final: list, offsets: list) -> int:
+    """The bytes the part files of ``files`` hold past ``offsets``, which
+    a push cuts before it writes."""
+    out = 0
+    for f, fin, off in zip(files, final, offsets):
+        if fin:
+            continue
+        try:
+            st = os.stat(f.name + PART, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            out += max(0, min(st.st_size, st.st_blocks * 512) - off)
+    return out
+
+
+def _same_node(a, b) -> bool:
+    """Whether the links of sessions ``a`` and ``b`` come from one paired
+    Mac."""
+    ida = getattr(getattr(a, "peer", None), "node_id", None)
+    return ida is not None and ida == getattr(getattr(b, "peer", None), "node_id", None)
+
+
 def _same_file(a: os.stat_result, b: os.stat_result) -> bool:
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
@@ -328,8 +354,8 @@ def _same_path(a: str, b: str) -> bool:
 
 
 class _Count:
-    """The bytes a FILE_STAT has read back so far, which its CONTINUE
-    frames carry, so the sender's stall clock sees the read-back move."""
+    """The count a request's CONTINUE frames carry, so the sender's stall
+    clock sees its work move: the bytes a FILE_STAT has read back so far."""
 
     __slots__ = ("n",)
 
@@ -513,6 +539,9 @@ class Receiver:
         self._room = threading.Lock()
         self._pushes: dict = {}
         self._busy: dict = {}
+        # The links inside a FILE op now, so a push is taken from a link
+        # only while that link waits between two.
+        self._inside: dict = {}
         for op in (Op.FILE_STAT, Op.FILE_DATA, Op.FILE_END):
             listener.handle(op, self._serve)
         listener.on_session_end(self._drop)
@@ -531,6 +560,17 @@ class Receiver:
                 for d in (self._model_dirs if dirs is None else dirs) or () if d]
 
     def _serve(self, s, req: Frame) -> Frame:
+        with self._lock:
+            self._inside[s] = self._inside.get(s, 0) + 1
+        try:
+            return self._serve_in(s, req)
+        finally:
+            with self._lock:
+                n = self._inside.pop(s) - 1
+                if n:
+                    self._inside[s] = n
+
+    def _serve_in(self, s, req: Frame) -> Frame:
         op = protocol.op_name(req.op)
         try:
             if req.op == Op.FILE_STAT:
@@ -553,6 +593,11 @@ class Receiver:
                 said += f": {os.path.basename(os.fsdecode(e.filename))}"
             return req.reply(status=Status.E_NO_ROOM if full else Status.E_INTERNAL,
                              meta={"error": f"{self.listener.name}: {op} failed: {said}"})
+        except ClusterLinkError:
+            # The sender hung up while this Mac worked; the listener logs
+            # the link's end.
+            self._drop(s)
+            raise
         except Exception as e:  # noqa: BLE001 - the link stays up
             self._drop(s)
             _log.exception("cluster: %s from %s failed", op, s.name)
@@ -610,15 +655,32 @@ class Receiver:
         return out
 
     def _claim(self, s, keys: tuple, files: list) -> None:
-        """Claim the name of each file for ``s``'s link, all or none."""
+        """Claim the name of each file for ``s``'s link, all or none. A
+        name held by an older link of the same Mac that waits between two
+        FILE ops is taken from it, and that link is hung up: its sender is
+        gone, or sends the same name again on this link."""
+        old: dict = {}
         with self._lock:
             for key, f in zip(keys, files):
                 other = self._busy.get(key)
-                if other is not None and other is not s:
+                if other is None or other is s or other in old:
+                    continue
+                if not _same_node(other, s) or self._inside.get(other):
                     raise PushError(Status.E_BUSY,
                                     f"{f.name} is being received from {other.name}")
+                old[other] = None
+            for o in old:
+                old[o] = self._pushes.pop(o, None)
+                for key in [k for k, v in self._busy.items() if v is o]:
+                    del self._busy[key]
             for key in keys:
                 self._busy[key] = s
+        for o, push in old.items():
+            _log.info("cluster: a new link from %s takes over the push of %s its older "
+                      "link left", s.name, files[0].name)
+            if push is not None:
+                push.close()
+            o.conn.hang_up()
 
     def _release(self, s, keys: tuple) -> None:
         with self._lock:
@@ -649,14 +711,17 @@ class Receiver:
                 return req.reply(meta={"have": True,
                                        "path": os.path.join(shown_folder, files[0].name)})
             need = sum(f.size - off for f, off in zip(files, offsets))
+            # The bytes of parts past where this push resumes them: the
+            # push cuts them, so they count as free.
+            cut = _past(dir_fd, files, final, offsets)
             if check:
                 return req.reply(meta={
                     "have": False, "offsets": offsets, "need": need,
-                    "free": self._free(folder),
+                    "free": self._free(folder) + cut,
                     "others": self._in_flight(s, os.fstat(dir_fd).st_dev),
                     "reserve": self.reserve, "folder": shown_folder})
             with self._room:
-                free = self._free(folder)
+                free = self._free(folder) + cut
                 others = self._in_flight(s, os.fstat(dir_fd).st_dev)
                 if need + others + self.reserve > free:
                     raise PushError(Status.E_NO_ROOM, (
@@ -666,7 +731,9 @@ class Receiver:
                         + (f", {size_text(others)} the other pushes to that disk have still "
                            "to come" if others else "")
                         + f" and {size_text(self.reserve)} kept free "
-                        f"(cluster.push_reserve_gb), and the disk has {size_text(free)} free"))
+                        f"(cluster.push_reserve_gb), and the disk has {size_text(free)} free"
+                        + (f", {size_text(cut)} of it in the part files this push starts "
+                           "over" if cut else "")))
                 push = self._open(s, keys, dir_fd, identity, files, final, offsets, block,
                                   sums)
         finally:
@@ -903,8 +970,14 @@ class Receiver:
             try:
                 st = os.stat(f.name, dir_fd=dir_fd)
             except FileNotFoundError:
-                final.append(False)
-                continue
+                try:
+                    os.stat(f.name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    final.append(False)
+                    continue
+                raise PushError(Status.E_REFUSED, (
+                    f"{f.name} on {me} is a link to a file that is not there; {_NEVER}: "
+                    "remove the link there first")) from None
             if not stat.S_ISREG(st.st_mode) or st.st_size != f.size:
                 there = f"{st.st_size} bytes" if stat.S_ISREG(st.st_mode) else "not a file"
                 raise PushError(Status.E_REFUSED, (
@@ -1079,11 +1152,16 @@ class Receiver:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
                      | os.O_NONBLOCK | os.O_CLOEXEC, 0o644, dir_fd=push.dir_fd)
         try:
-            _write_all(fd, json.dumps(push.record()).encode(), 0)
-            _full_sync(fd)
-        finally:
-            os.close(fd)
-        os.rename(tmp, name, src_dir_fd=push.dir_fd, dst_dir_fd=push.dir_fd)
+            try:
+                _write_all(fd, json.dumps(push.record()).encode(), 0)
+                _full_sync(fd)
+            finally:
+                os.close(fd)
+            os.rename(tmp, name, src_dir_fd=push.dir_fd, dst_dir_fd=push.dir_fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=push.dir_fd)
+            raise
         with contextlib.suppress(OSError):  # a volume that syncs no folder
             os.fsync(push.dir_fd)
 
@@ -1141,7 +1219,15 @@ class Receiver:
                 raise PushError(Status.E_PROTO,
                                 f"FILE_END with {got} of {f.size} bytes of {f.name} received")
         total = sum(f.size for f in push.files)
-        path = self._while_writing(s, req, lambda: total, lambda: self._finish(s, push))
+        # Each CONTINUE counts one more, so the sender's stall clock sees a
+        # check that outlasts its timeout move while the work runs.
+        ticks = _Count()
+
+        def moved() -> int:
+            ticks.add(1)
+            return total + ticks.n
+
+        path = self._while_writing(s, req, moved, lambda: self._finish(s, push))
         return req.reply(meta={"path": path, "bytes": total})
 
     def _while_writing(self, s, req: Frame, nbytes: Callable[[], int],
@@ -1190,10 +1276,10 @@ class Receiver:
             got = None
         first = push.files[0].name
         if got != push.identity:
-            for f, fin in zip(push.files, push.final):
-                if not fin:
-                    os.unlink(f.name + PART, dir_fd=push.dir_fd)
-            os.unlink(first + RECORD, dir_fd=push.dir_fd)
+            for name in [f.name + PART for f, fin in zip(push.files, push.final)
+                         if not fin] + [first + RECORD]:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=push.dir_fd)
             kept = [f.name for f, fin in zip(push.files, push.final) if fin]
             self._drop(s)
             raise PushError(Status.E_REFUSED, (
@@ -1203,10 +1289,13 @@ class Receiver:
         self._refuse_shadow(push.folder, push.files, during=True)
         if not push.final[0]:
             self._refuse_takeover(push)
-        for i, fin in enumerate(push.final):
-            if not fin:
+        # Last to first: the first file is the name a split model is found
+        # under, so it appears only once the others hold theirs.
+        for i in reversed(range(len(push.files))):
+            if not push.final[i]:
                 self._place(push, i)
-        os.unlink(first + RECORD, dir_fd=push.dir_fd)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(first + RECORD, dir_fd=push.dir_fd)
         self._drop(s)
         return os.path.join(tilde(push.folder), first)
 
