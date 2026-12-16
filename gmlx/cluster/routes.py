@@ -107,7 +107,7 @@ def node_view(node) -> dict:
         return {"enabled": False, "reason": reason, "name": node.name, "listening": False,
                 "port": lst.port, "addresses": [], "waiting": node.off is None}
     view = {"enabled": True, "name": node.name,
-            "node_id": splits.node_id if splits is not None else node.home.node_id(),
+            "node_id": splits.node_id if splits is not None else _node_id(node.home),
             "listening": bool(lst.active), "port": lst.port,
             "addresses": list(lst.addresses) if lst.active else []}
     view["splits"] = [split_view(e) for e in _entries(node)]
@@ -115,6 +115,16 @@ def node_view(node) -> dict:
     view["down"] = splits.down_view() if splits is not None else []
     view["pins"] = splits.pins_view() if splits is not None else []
     return view
+
+
+def _node_id(home) -> str | None:
+    """This Mac's node id, or None while the pairing store cannot be read."""
+    from .pairing import PairingError
+
+    try:
+        return home.node_id()
+    except PairingError:
+        return None
 
 
 def ledger_view(node, since: int = 0) -> dict:
@@ -220,7 +230,7 @@ def status(check: bool) -> dict:
     node, off, cfg = _state()
     ccfg = node.ccfg if node is not None else _settings(cfg)
     home = node.home if node is not None else ClusterHome()
-    doc = status_doc(ccfg, home, check=check, unread=STORE_UNREAD)
+    doc = status_doc(ccfg, home, check=check, unread=STORE_UNREAD, on_unread=_log_unread)
     if node is None:
         # A reason the store gave at the last reload yields to what the
         # store says now, so a store that became unreadable says so.
@@ -228,12 +238,37 @@ def status(check: bool) -> dict:
         why = doc["reason"] if off in store and doc["reason"] in store else off
         doc.update(enabled=False, reason=why or doc["reason"])
         return doc
+    unread = doc["reason"] == STORE_UNREAD
     doc.update(node_view(node))
+    if not doc["enabled"]:
+        return doc
+    if unread:
+        doc["reason"] = STORE_UNREAD_RUNNING
     live = serving.server_config()
     if live is not None and _settings(live).enabled is False:
         doc["note"] = ("cluster.enabled is false in the config; the cluster runs until "
                        "this server restarts")
     return doc
+
+
+# The reason of a cluster that runs while the store it started from
+# cannot be read now.
+STORE_UNREAD_RUNNING = ("the cluster runs from this server's start; the pairing store could "
+                        "not be read since, so no paired Mac is listed; the server log says why")
+_logged_unread: str | None = None
+
+
+def _log_unread(e) -> None:
+    """Log an unreadable pairing store that a status read found, once for
+    each error that the last reload did not log already."""
+    global _logged_unread
+    from gmlx.serve.patches import cluster as patch
+
+    msg = str(e)
+    if msg in (_logged_unread, patch._STORE_ERROR):
+        return
+    _logged_unread = msg
+    _log.warning("cluster: the pairing store could not be read: %s", msg)
 
 
 def plan(body: dict) -> dict:

@@ -443,9 +443,11 @@ the changed config is read and registered, it reads that config and the
 store again (`patches.cluster.recheck`). It starts its cluster once
 they turn it on, from that config, as a restart would; while it stays
 off, `GET /v1/cluster` and `POST /v1/cluster/plan` read that config,
-and the reason is the one that config and store give now. A store that
-cannot be read gives that reason and no paired Mac there, never a 500,
-and its path stays in the log. A reload that a signal handler runs
+and the reason is the one that config and store give now. A store
+(peers or node id) that cannot be read gives that reason, or while the
+cluster runs a reason that says it runs from the start, with no paired
+Mac and no node id there, never a 500; the first read that finds each
+error logs the store's path. A reload that a signal handler runs
 inside another's look makes that look run once more, so the cluster
 starts once. A reload never stops a running cluster: `cluster.enabled:
 false` then takes a restart, and `GET /v1/cluster` says so in `note`.

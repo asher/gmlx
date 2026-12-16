@@ -189,13 +189,14 @@ def _peer_state(peer, home, ccfg, mine) -> dict:
 
 
 def status_doc(ccfg, home, *, check: bool = True, push_dir: str | None = None,
-               unread: str | None = None) -> dict:
+               unread: str | None = None, on_unread=None) -> dict:
     """This Mac's cluster settings, its Thunderbolt Bridge and each paired
     Mac, reached for its state when ``check``, and the part files of the
     pushes to ``push_dir`` that did not finish. Raises PairingError for a
-    pairing store that cannot be read, unless ``unread`` is given: then
-    it lists no paired Mac, and ``unread`` is the reason where the store
-    decides."""
+    pairing store (its peers or this Mac's node id) that cannot be read,
+    unless ``unread`` is given: then it lists no paired Mac and no node
+    id, ``unread`` is the reason where the store decides, and
+    ``on_unread``, when given, is called with the error."""
     from . import enabled, off_by_env
     from .discovery import interface_addrs, thunderbolt_bridge
     from .pairing import PairingError
@@ -203,10 +204,13 @@ def status_doc(ccfg, home, *, check: bool = True, push_dir: str | None = None,
 
     try:
         peers = home.peers()
-    except PairingError:
+        node_id = home.node_id()
+    except PairingError as e:
         if unread is None:
             raise
-        peers = None
+        if on_unread is not None:
+            on_unread(e)
+        peers = node_id = None
     bridge = thunderbolt_bridge()
     baddrs = interface_addrs(bridge) if bridge else None
     on = enabled(ccfg, home) if peers is not None or ccfg.enabled is not None else False
@@ -220,7 +224,7 @@ def status_doc(ccfg, home, *, check: bool = True, push_dir: str | None = None,
             {"name": p.name, "node_id": p.node_id, "host": p.host, "port": p.port,
              "transport": ccfg.transport_for(p.name), "up": None, "detail": "not checked"}
             for p in peers]
-    return {"name": _name(ccfg), "node_id": home.node_id(), "enabled": on, "reason": why,
+    return {"name": _name(ccfg), "node_id": node_id, "enabled": on, "reason": why,
             "port": ccfg.port, "bind": ccfg.bind, "coordinate": ccfg.coordinate,
             "bridge": bridge,
             "bridge_up": bool(baddrs and baddrs.up),

@@ -172,6 +172,43 @@ def test_a_store_that_became_unreadable_since_the_reload_gives_its_reason(
     assert (got["enabled"], got["reason"]) == (False, "no peer is paired")
 
 
+def test_an_unreadable_node_id_gives_the_store_reason_and_logs_its_path_once(
+        client, tmp_path, monkeypatch, caplog):
+    """A node.json that is not JSON gives the unreadable store's reason
+    and no node id, not a 500; the first read logs the store's path, and
+    the next read of the same error logs nothing."""
+    from gmlx.cluster import routes
+    from gmlx.cluster.pairing import ClusterHome
+
+    home = ClusterHome()
+    home.path.mkdir(parents=True)
+    home.node_path.write_text("{ not json")
+    monkeypatch.setattr(sc, "_OFF", "no peer is paired")
+    monkeypatch.setattr(routes, "_logged_unread", None)
+    with caplog.at_level("WARNING", logger="gmlx.cluster.routes"):
+        r = client.get("/v1/cluster", headers=AUTH)
+        assert r.status_code == 200 and str(tmp_path) not in r.text
+        got = r.json()
+        assert (got["enabled"], got["reason"], got["node_id"], got["peers"]) == (
+            False, sc.STORE_UNREAD, None, [])
+        client.get("/v1/cluster", headers=AUTH)
+    logged = [m for m in caplog.messages if str(home.node_path) in m]
+    assert len(logged) == 1
+
+
+def test_a_running_cluster_whose_store_became_unreadable_says_it_runs(served):
+    """A cluster that runs while its store has become unreadable keeps
+    enabled true with a reason that says it runs, not the reason of a
+    cluster that is off."""
+    s = served
+    s.node.home.peers_path.write_text("{ not json")
+    got = s.client.get("/v1/cluster", headers=AUTH).json()
+    assert (got["enabled"], got["peers"]) == (True, [])
+    from gmlx.cluster import routes
+
+    assert got["reason"] == routes.STORE_UNREAD_RUNNING
+
+
 def test_while_its_port_is_held_the_routes_say_the_cluster_is_off_and_why(
         client, make_node, monkeypatch):
     a = make_node("alpha")
@@ -198,6 +235,11 @@ def test_while_its_port_is_held_the_routes_say_the_cluster_is_off_and_why(
     node.waiting, node.off = None, "the port is held; off until this server restarts"
     got = client.get("/v1/cluster", headers=AUTH).json()
     assert (got["enabled"], got["reason"], got["waiting"]) == (False, node.off, False)
+    # A reloaded cluster.enabled false adds no note beside a cluster that is off.
+    monkeypatch.setattr(serving, "_SERVER_CFG",
+                        build_config({"cluster": {"enabled": False}}))
+    got = client.get("/v1/cluster", headers=AUTH).json()
+    assert got["enabled"] is False and "note" not in got
 
 
 def test_the_status_names_the_listener_the_paired_macs_and_each_split(served):
