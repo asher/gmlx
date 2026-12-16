@@ -2831,8 +2831,10 @@ def _make_reload_fn(path, a=None):
     that fails to resolve fails the reload and changes nothing. The result
     names, under ``services_off``, each configured speech service the reload
     left off because its extra is missing, with the command that adds it.
-    A cluster off for want of a paired peer starts once one is paired
-    (``patches.cluster.recheck``), and the result says ``cluster: on``.
+    A cluster off by the config, for want of a paired peer or after a
+    start that failed starts once the config and the pairing store turn
+    it on (``patches.cluster.recheck``), and the result says
+    ``cluster: on``.
     Under ``cluster_note`` it carries what that start said about the gmlx
     app's Local Network keys, for the menu bar to post."""
     def _reload():

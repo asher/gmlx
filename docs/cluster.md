@@ -60,7 +60,9 @@ is off for another reason such as `cluster.enabled: false` or
 `GMLX_CLUSTER=0`, is not named. gmlx cannot see a `gmlx serve` in a
 terminal, so one line always says to stop it and start it again. A reload of the server,
 `POST /v1/reload` or `kill -HUP`, also starts its cluster, with the
-`cluster` settings of the config it just read.
+`cluster` settings of the config it just read. A reload never stops a
+running cluster: to turn it off with `cluster.enabled: false`, restart
+the server.
 
 Where the gmlx menu bar app is on disk, the first pairing also gives it
 the Local Network keys it needs, and `gmlx restart` does the same where

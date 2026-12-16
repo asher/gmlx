@@ -214,14 +214,21 @@ def status(check: bool) -> dict:
     from .cli import status_doc
     from .pairing import ClusterHome
 
+    from gmlx.serve import bridge_vlm as serving
+    from gmlx.serve.patches.cluster import STORE_UNREAD
+
     node, off, cfg = _state()
     ccfg = node.ccfg if node is not None else _settings(cfg)
     home = node.home if node is not None else ClusterHome()
-    doc = status_doc(ccfg, home, check=check)
+    doc = status_doc(ccfg, home, check=check, unread=STORE_UNREAD)
     if node is None:
         doc.update(enabled=False, reason=off or doc["reason"])
         return doc
     doc.update(node_view(node))
+    live = serving.server_config()
+    if live is not None and _settings(live).enabled is False:
+        doc["note"] = ("cluster.enabled is false in the config; the cluster runs until "
+                       "this server restarts")
     return doc
 
 
@@ -437,7 +444,11 @@ def install(app) -> None:
         except LookupError as e:
             return _error(404, str(e), "not_found_error")
         except PairingError as e:
-            return _error(500, str(e), "server_error")
+            # The store's path and the parser's words stay in the log.
+            from gmlx.serve.patches.cluster import STORE_UNREAD
+
+            _log.warning("cluster: the pairing store could not be read: %s", e)
+            return _error(500, STORE_UNREAD, "server_error")
         except (ClusterError, ValueError) as e:
             return _error(422 if isinstance(e, ClusterError) else 400, str(e))
 

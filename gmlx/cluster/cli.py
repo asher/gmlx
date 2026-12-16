@@ -188,22 +188,33 @@ def _peer_state(peer, home, ccfg, mine) -> dict:
     return row
 
 
-def status_doc(ccfg, home, *, check: bool = True, push_dir: str | None = None) -> dict:
+def status_doc(ccfg, home, *, check: bool = True, push_dir: str | None = None,
+               unread: str | None = None) -> dict:
     """This Mac's cluster settings, its Thunderbolt Bridge and each paired
     Mac, reached for its state when ``check``, and the part files of the
     pushes to ``push_dir`` that did not finish. Raises PairingError for a
-    pairing store that cannot be read."""
+    pairing store that cannot be read, unless ``unread`` is given: then
+    it lists no paired Mac, and ``unread`` is the reason where the store
+    decides."""
     from . import enabled, off_by_env
     from .discovery import interface_addrs, thunderbolt_bridge
+    from .pairing import PairingError
     from .push import unfinished
 
-    peers = home.peers()
+    try:
+        peers = home.peers()
+    except PairingError:
+        if unread is None:
+            raise
+        peers = None
     bridge = thunderbolt_bridge()
     baddrs = interface_addrs(bridge) if bridge else None
-    on = enabled(ccfg, home)
+    on = enabled(ccfg, home) if peers is not None or ccfg.enabled is not None else False
     why = ("GMLX_CLUSTER=0" if off_by_env() else
            "cluster.enabled" if ccfg.enabled is not None else
+           unread if peers is None else
            "a peer is paired" if peers else "no peer is paired")
+    peers = peers or []
     mine = _mine(home, ccfg) if peers and check else None
     rows = [_peer_state(p, home, ccfg, mine) if mine else
             {"name": p.name, "node_id": p.node_id, "host": p.host, "port": p.port,

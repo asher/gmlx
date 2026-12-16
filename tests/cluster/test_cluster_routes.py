@@ -69,6 +69,7 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setattr(_APP, "_server_runtime_snapshot", lambda: {})
     for name in ("_NODE", "_OFF", "_CFG"):
         monkeypatch.setattr(sc, name, None)
+    monkeypatch.setattr(sc, "_FOLLOW", False)
     serving.clear_resolved_models()
     sp_hardening.install_api_key_auth(KEY)
     sp_routes.install_runtime_snapshot_enrichment()
@@ -127,6 +128,29 @@ def test_with_the_cluster_off_the_routes_say_why(client, monkeypatch):
                                             "(serve --no-cluster)")
     # No cluster section in the metrics while the cluster is off.
     assert "cluster" not in client.get("/v1/metrics", headers=AUTH).json()["server"]
+
+
+def test_a_pairing_store_that_cannot_be_read_gives_its_reason_not_its_path(
+        client, gguf, tmp_path, monkeypatch):
+    """GET /v1/cluster answers with the reason the server gives for an
+    unreadable store and lists no paired Mac; a route that needs the
+    store answers 500 with that reason. The store's path stays in the
+    log."""
+    from gmlx.cluster.pairing import ClusterHome
+
+    home = ClusterHome()
+    home.path.mkdir(parents=True)
+    home.peers_path.write_text("{ not json")
+    monkeypatch.setattr(sc, "_OFF", sc.STORE_UNREAD)
+    r = client.get("/v1/cluster", headers=AUTH)
+    assert r.status_code == 200
+    got = r.json()
+    assert (got["enabled"], got["reason"], got["peers"]) == (False, sc.STORE_UNREAD, [])
+    serving.register_resolved_models(build_config({"models": {"tiny": {"path": gguf[0]}}}))
+    r = client.post("/v1/cluster/plan", headers=AUTH, json={"model": "tiny"})
+    assert r.status_code == 500
+    assert r.json()["error"]["message"] == sc.STORE_UNREAD
+    assert str(tmp_path) not in r.text
 
 
 def test_while_its_port_is_held_the_routes_say_the_cluster_is_off_and_why(

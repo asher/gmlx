@@ -436,13 +436,19 @@ Local Network prompt for the app it runs under (`localnet.raise_prompt`),
 unless it binds loopback or needs no permission, and its line about a
 paired Mac at a link-local address that never answered names that
 permission. A server whose cluster is off by its config
-(`cluster.enabled: false`), for want of a paired peer, or for a pairing
-store it cannot read, starts no thread and watches nothing: at each
-reload (`POST /v1/reload` or SIGHUP), once the changed config is read
-and registered, it reads that config and the store again
-(`patches.cluster.recheck`). It starts its cluster once they turn it
-on, from that config, as a restart would; while it stays off,
-`GET /v1/cluster` gives the reason that config and store give now.
+(`cluster.enabled: false`), for want of a paired peer, for a pairing
+store it cannot read, or after a start that failed, starts no thread
+and watches nothing: at each reload (`POST /v1/reload` or SIGHUP), once
+the changed config is read and registered, it reads that config and the
+store again (`patches.cluster.recheck`). It starts its cluster once
+they turn it on, from that config, as a restart would; while it stays
+off, `GET /v1/cluster` and `POST /v1/cluster/plan` read that config,
+and the reason is the one that config and store give now. A store that
+cannot be read gives that reason and no paired Mac there, never a 500,
+and its path stays in the log. A reload that a signal handler runs
+inside another's look makes that look run once more, so the cluster
+starts once. A reload never stops a running cluster: `cluster.enabled:
+false` then takes a restart, and `GET /v1/cluster` says so in `note`.
 Off by `GMLX_CLUSTER=0` or `--no-cluster`, it never rereads. The first pairing on a Mac signals no server: it builds the menu
 bar app again (`lifecycle.refresh_menubar_bundle`) and names each live
 runfile's server whose `GET /v1/cluster` does not answer, says "no
@@ -1923,8 +1929,9 @@ cluster, for a worker kind and for a segment).
   lock held (`Prepared.fall_back`) and the model loads as it does
   without a cluster, its experts streamed. Until the acquire ends its
   claim answers a peer's LOAD of the file `loads NAME whole`, and for
-  `FALL_BACK_HOLD_S` (30 s) the next makes of the file skip the split
-  with a line, so a load the client retries on a 503 loads and unloads
+  `FALL_BACK_HOLD_S` (30 s) the next loads of the file skip the split
+  with a line (one its build finds short of the resident set streams
+  its experts at once and makes no split, `Splits.held_back`), so a load the client retries on a 503 loads and unloads
   no segment on the peers at each attempt; such a make claims the file
   fallen back too, so a peer's LOAD is answered the same way. A follower's LOAD may queue
   behind that Mac's own build lock, so no Mac waits on a peer while it

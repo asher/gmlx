@@ -40,7 +40,8 @@ def _module_state(monkeypatch):
     env noted, as they were before the test."""
     import gmlx.cluster
 
-    for name in ("_NODE", "_OFF", "_CFG", "_LIVE", "_RECHECK", "_STORE_ERROR"):
+    for name in ("_NODE", "_OFF", "_CFG", "_LIVE", "_RECHECK", "_STORE_ERROR", "_FOLLOW",
+                 "_RECHECKING", "_AGAIN", "_KEYS_NOTE"):
         monkeypatch.setattr(sc, name, getattr(sc, name))
     monkeypatch.setattr(gmlx.cluster, "_server_env", gmlx.cluster._server_env)
     # No test reads this Mac's gmlx app.
@@ -338,7 +339,7 @@ def test_a_server_that_stops_while_it_waits_for_its_port_never_binds_it(paired, 
 def test_serve_no_cluster_keeps_the_cluster_off(monkeypatch):
     started: list = []
     monkeypatch.setattr(sc, "_enabled", lambda cfg: True)
-    monkeypatch.setattr(sc, "_start", lambda cfg: started.append(cfg))
+    monkeypatch.setattr(sc, "_start", lambda cfg, **kw: started.append(cfg))
     app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
     original = app.router.lifespan_context
     try:
@@ -425,7 +426,7 @@ def test_a_loads_file_is_looked_for_where_the_last_reload_keeps_models(tmp_path,
 def test_the_cluster_starts_with_the_server_and_stops_with_it(monkeypatch):
     seen: list = []
     monkeypatch.setattr(sc, "_enabled", lambda cfg: True)
-    monkeypatch.setattr(sc, "_start", lambda cfg: seen.append(("start", cfg)))
+    monkeypatch.setattr(sc, "_start", lambda cfg, **kw: seen.append(("start", cfg)))
     monkeypatch.setattr(sc, "stop_cluster", lambda: seen.append(("stop",)))
     app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
     original = app.router.lifespan_context
@@ -472,17 +473,22 @@ def test_with_no_peer_paired_the_server_starts_and_stops_with_no_thread_and_no_l
 
 def _serving(tmp_path, monkeypatch, body, cfg=None):
     """Run the server's lifespan with the cluster's start and stop
-    recorded, and ``body(seen)`` while it serves; returns what was seen."""
+    recorded, and ``body(seen)`` while it serves; returns what was seen.
+    The config served is the one registered, as in the server."""
+    from gmlx.serve import bridge_vlm
+
     seen: list = []
 
     def start(cfg_, live=None):
         seen.append("start")
         sc._NODE = SimpleNamespace(stop=lambda: seen.append("stop"), reason=lambda: None)
     monkeypatch.setattr(sc, "_start", start)
+    cfg = cfg or _cfg(tmp_path)
+    monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", cfg)
     app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
     original = app.router.lifespan_context
     try:
-        sc.prepare_cluster(cfg or _cfg(tmp_path))
+        sc.prepare_cluster(cfg)
 
         async def run():
             async with app.router.lifespan_context(app):
@@ -795,3 +801,257 @@ def test_a_cluster_a_reload_starts_keeps_live_folders_when_a_second_reload_lands
     assert sc.recheck()
     (dirs,) = got
     assert callable(dirs) and str(tmp_path / "second") in dirs()
+
+
+def test_a_start_that_raises_leaves_nothing_bound_so_a_later_start_binds(
+        paired, tmp_path, monkeypatch):
+    """A start whose node raises once its listener runs stops that
+    listener and its hosting, so the port is free for the start a later
+    reload makes."""
+    a, b = paired
+    _, pool, _ = make_pool(64, {})
+
+    def listening(self):
+        raise RuntimeError("no bridge lookup")
+    monkeypatch.setattr(sc.ServeNode, "listening", listening)
+    made: list = []
+    real = listener_mod.Listener
+
+    def spy(*args, **kw):
+        made.append(real(*args, **kw))
+        return made[-1]
+    monkeypatch.setattr(listener_mod, "Listener", spy)
+    with pytest.raises(RuntimeError):
+        sc.start_cluster(_cfg(tmp_path), pool, home=b.home, addresses=["127.0.0.1"])
+    (lst,) = made
+    assert not lst.active and not lst.addresses
+    assert cm.snapshot_store() is None and pool.splits is None
+
+
+def _lifespan(monkeypatch, cfg, body):
+    """Run the server's lifespan with ``cfg`` registered, and ``body()``
+    while it serves."""
+    from gmlx.serve import bridge_vlm
+
+    monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", cfg)
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
+    original = app.router.lifespan_context
+    try:
+        sc.prepare_cluster(cfg)
+
+        async def run():
+            async with app.router.lifespan_context(app):
+                body()
+        asyncio.run(run())
+    finally:
+        app.router.lifespan_context = original
+
+
+def _starts(monkeypatch, outcomes):
+    """``start_cluster`` stubbed: each call takes the next of ``outcomes``,
+    "none" for a listener that did not start, "raise" for one that raised,
+    "on" for a running node. Returns the configs it was called with."""
+    from gmlx.cluster.pairing import ClusterHome
+    from gmlx.serve import bridge_vlm
+
+    calls: list = []
+
+    def start_cluster(cfg_, pool, *, model_paths=(), live=None, **kw):
+        calls.append(cfg_)
+        got = outcomes.pop(0)
+        if got == "raise":
+            raise OSError("no listener")
+        if got == "none":
+            return None
+        return SimpleNamespace(stop=lambda: None, reason=lambda: None, ccfg=cfg_.cluster,
+                               home=ClusterHome())
+    monkeypatch.setattr(sc, "start_cluster", start_cluster)
+    monkeypatch.setattr(sc, "_ask_local_network", lambda ccfg: None)
+    server = importlib.import_module(sc._SERVER)
+    monkeypatch.setattr(server, "_kq_residency_pool", object(), raising=False)
+    monkeypatch.setattr(bridge_vlm, "_RESOLVED_MODELS", {})
+    return calls
+
+
+def test_after_a_start_that_failed_a_reload_tries_again_and_keeps_the_reason_current(
+        tmp_path, monkeypatch, caplog):
+    """A server whose cluster.enabled start failed serves the reason each
+    reload leaves, and starts its cluster at a later reload once it can.
+    A reload's start that raised is tried again too."""
+    from gmlx.serve import bridge_vlm
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    calls = _starts(monkeypatch, ["none", "on"])
+
+    def body():
+        assert sc.state()[1] == sc.START_FAILED
+        monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", _cfg(tmp_path, enabled=False))
+        assert not sc.recheck() and sc.state()[1] == "cluster.enabled is false"
+        assert len(calls) == 1
+        monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", _cfg(tmp_path, enabled=True))
+        assert sc.recheck() and len(calls) == 2
+    _lifespan(monkeypatch, _cfg(tmp_path, enabled=True), body)
+
+    calls = _starts(monkeypatch, ["raise", "on"])
+
+    def unpaired():
+        _pair_here(tmp_path)
+        assert not sc.recheck() and sc.state()[1] == sc.START_FAILED
+        with caplog.at_level(logging.INFO, logger=sc.__name__):
+            assert sc.recheck() and len(calls) == 2
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data2"))
+    _lifespan(monkeypatch, _cfg(tmp_path), unpaired)
+    assert "cluster: the cluster starts again in this process" in [
+        r.getMessage() for r in caplog.records if r.name == sc.__name__]
+
+
+def test_a_reload_inside_a_reloads_look_starts_the_cluster_once(tmp_path, monkeypatch):
+    """A SIGHUP handled inside a reload's look, on the same thread, only
+    makes that look run again: the cluster starts once."""
+    from gmlx.serve import bridge_vlm
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    calls = _starts(monkeypatch, ["on", "on"])
+    real = sc._enabled
+    nested: list = []
+
+    def enabled(cfg):
+        got = real(cfg)
+        if not nested:
+            nested.append(None)
+            nested[0] = sc.recheck()
+        return got
+
+    def body():
+        _pair_here(tmp_path)
+        monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", _cfg(tmp_path))
+        monkeypatch.setattr(sc, "_enabled", enabled)
+        assert sc.recheck()
+    _lifespan(monkeypatch, _cfg(tmp_path, enabled=False), body)
+    assert nested == [False] and len(calls) == 1
+
+
+def test_a_reload_inside_a_reloads_look_that_turns_the_cluster_on_starts_it(
+        tmp_path, monkeypatch):
+    """The look the outer reload makes sees the config the inner one
+    registered."""
+    from gmlx.serve import bridge_vlm
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    calls = _starts(monkeypatch, ["on"])
+    real = sc._enabled
+    nested: list = []
+
+    def enabled(cfg):
+        if not nested:
+            monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", _cfg(tmp_path, enabled=True))
+            nested.append(None)
+            nested[0] = sc.recheck()
+        return real(cfg)
+
+    def body():
+        monkeypatch.setattr(sc, "_enabled", enabled)
+        assert sc.recheck()
+    _lifespan(monkeypatch, _cfg(tmp_path, enabled=False), body)
+    assert nested == [False] and len(calls) == 1 and calls[0].cluster.enabled is True
+
+
+def test_a_reload_that_drops_cluster_enabled_false_names_why_the_cluster_starts(
+        tmp_path, monkeypatch, caplog):
+    from gmlx.serve import bridge_vlm
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    _pair_here(tmp_path)
+
+    def body(seen):
+        monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", _cfg(tmp_path))
+        assert sc.recheck()
+    with caplog.at_level(logging.INFO, logger=sc.__name__):
+        _serving(tmp_path, monkeypatch, body, _cfg(tmp_path, enabled=False))
+    (got,) = [r.getMessage() for r in caplog.records if r.name == sc.__name__]
+    assert got.startswith("cluster: cluster.enabled is no longer false and a peer is "
+                          "paired; ")
+
+
+def test_the_servers_start_follows_a_reload_in_the_startup_window(tmp_path, monkeypatch):
+    """A config a reload registers between the serve path's setup and the
+    lifespan's start does not pin the folders a LOAD looks in."""
+    from gmlx.serve import bridge_vlm
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    monkeypatch.setattr(bridge_vlm, "_RESOLVED_MODELS", {})
+    started: list = []
+
+    def start(cfg_, live=None):
+        started.append(sc._live_dirs(cfg_, (), live))
+    monkeypatch.setattr(sc, "_start", start)
+    first = _cfg(tmp_path, enabled=True)
+    later = SimpleNamespace(cluster=ClusterCfg(), model_dirs=[str(tmp_path / "later")])
+    monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", first)
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
+    original = app.router.lifespan_context
+    try:
+        sc.prepare_cluster(first)
+        monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", later)
+
+        async def run():
+            async with app.router.lifespan_context(app):
+                pass
+        asyncio.run(run())
+    finally:
+        app.router.lifespan_context = original
+    (dirs,) = started
+    assert callable(dirs) and str(tmp_path / "later") in dirs()
+
+
+def test_while_off_the_status_reads_the_config_the_last_reload_left(tmp_path, monkeypatch):
+    """GET /v1/cluster of a server whose cluster is off gives the port,
+    name and coordinate of the config the reload left beside its reason."""
+    from gmlx.cluster import routes
+    from gmlx.serve import bridge_vlm
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    monkeypatch.setattr(discovery, "thunderbolt_bridge", lambda: None)
+    docs: list = []
+
+    def body(seen):
+        monkeypatch.setattr(bridge_vlm, "_SERVER_CFG",
+                            _cfg(tmp_path, port=9000, name="renamed", coordinate="never"))
+        assert not sc.recheck()
+        docs.append(routes.status(False))
+    _serving(tmp_path, monkeypatch, body, _cfg(tmp_path, enabled=False, port=8790))
+    (doc,) = docs
+    assert (doc["enabled"], doc["reason"], doc["port"], doc["name"], doc["coordinate"]) == (
+        False, "no peer is paired", 9000, "renamed", "never")
+
+
+def test_a_reload_never_stops_a_running_cluster_and_its_status_says_so(tmp_path, monkeypatch):
+    """A reload that sets cluster.enabled false leaves the running cluster
+    on, and GET /v1/cluster says it runs until the server restarts."""
+    from gmlx.cluster import routes
+    from gmlx.serve import bridge_vlm
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    monkeypatch.setattr(discovery, "thunderbolt_bridge", lambda: None)
+    monkeypatch.setattr(routes, "node_view", lambda node: {"enabled": True})
+    calls = _starts(monkeypatch, ["on"])
+    docs: list = []
+
+    def body():
+        node = sc.node()
+        docs.append(routes.status(False))
+        monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", _cfg(tmp_path, enabled=False))
+        assert not sc.recheck() and sc.node() is node
+        docs.append(routes.status(False))
+    _lifespan(monkeypatch, _cfg(tmp_path, enabled=True), body)
+    assert len(calls) == 1 and "note" not in docs[0]
+    assert docs[1]["enabled"] and docs[1]["note"] == (
+        "cluster.enabled is false in the config; the cluster runs until this server "
+        "restarts")
