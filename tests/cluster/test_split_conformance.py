@@ -216,10 +216,13 @@ _WIRE_AT_2 = {
     "gemma4_text": contract.HopWire(each=32 * 2, out_layer=(8 * 2,) * 6),
     "kimi_k3": contract.HopWire(each=32 * 2, out_before=(64, 0, 64, 0),
                                 back_layer=(64, 0, 64, 0)),
-    "deepseek_v4": contract.HopWire(each=32 * 4 * 2 + 4),
-    "deepseek_v41": contract.HopWire(each=32 * 4 * 2 + 4 + 4 * 4 + 12 * 8),
-    "hy_v4": contract.HopWire(each=32 * 4 * 2 + 4 * 4),
-    "hy_v4_flash": contract.HopWire(each=32 * 4 * 2 + 8 * 8 + 1),
+    # The token ids and the engram rows go out only; pre_mix out and back.
+    "deepseek_v4": contract.HopWire(each=32 * 4 * 2, out_each=4),
+    "deepseek_v41": contract.HopWire(each=32 * 4 * 2 + 4 * 4, out_each=4 + 12 * 8),
+    # Picks out to layer 2 (no indexer), back from every hop but the last.
+    "hy_v4": contract.HopWire(each=32 * 4 * 2 + 4 * 4, out_each=-4 * 4,
+                              out_before=(0, 16, -16, 0), back_layer=(0, 0, 0, -16)),
+    "hy_v4_flash": contract.HopWire(each=32 * 4 * 2, out_each=8 * 8 + 1),
 }
 
 
@@ -686,8 +689,9 @@ def test_hy4_flash_split_refuses_a_batch_of_several_tokens_a_row_as_the_trunk(sp
 
 def test_hy4_flash_row_positions_go_only_to_a_segment_of_sliding_layers_and_stay():
     """Layer 2 is a full layer and layer 3 a sliding one: the coordinator's
-    row positions go to a segment of layer 3 alone, and a reply that
-    sends them back is a protocol error."""
+    row positions go to a segment of layer 3 alone. The coordinator keeps
+    the carry it sent, and a reply that sends any of it back is a protocol
+    error."""
     from gmlx.cluster.errors import ClusterProtocolError
 
     ad = contract.adapter_for("hy_v4_flash")
@@ -696,10 +700,11 @@ def test_hy4_flash_row_positions_go_only_to_a_segment_of_sliding_layers_and_stay
     carry = {"engram_ids": ids, "rows_at": mx.array([3, 5], mx.int32)}
     assert set(ad.carry_for(trunk, carry, 2, 4)) == {"engram_ids"}
     assert set(ad.carry_for(trunk, carry, 3, 4)) == {"engram_ids", "rows_at"}
-    back = {"engram_ids": ids}
-    assert ad.merge_carry(trunk, carry, back, 3, 4)["rows_at"] is carry["rows_at"]
-    with pytest.raises(ClusterProtocolError, match="positions"):
-        ad.merge_carry(trunk, carry, {**back, "rows_at": carry["rows_at"]}, 3, 4)
+    kept = ad.merge_carry(trunk, carry, {}, 3, 4)
+    assert kept["rows_at"] is carry["rows_at"] and kept["engram_ids"] is ids
+    for back in ({"rows_at": carry["rows_at"]}, {"engram_ids": ids}):
+        with pytest.raises(ClusterProtocolError, match=next(iter(back))):
+            ad.merge_carry(trunk, carry, back, 3, 4)
 
 
 def test_a_prefix_copy_of_a_segment_of_recurrent_layers_only_restores_as_the_whole_model(

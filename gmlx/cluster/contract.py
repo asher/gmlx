@@ -193,12 +193,17 @@ class SegmentAdapter:
         family's carry crosses a cut."""
         return wire
 
-    def settings(self) -> dict[str, str]:
+    # ``settings``' reader, ``(env) -> dict``, where a family has one.
+    _settings = None
+
+    def settings(self, env=None) -> dict[str, str]:
         """The settings of this process that change what the family's
         forward computes beyond rounding, by name, as their effective
         values. The coordinator sends its own in LOAD, and a follower whose
-        own differ refuses it. A speed seam is none of them."""
-        return {}
+        own differ refuses it. A speed seam is none of them. ``env``, the
+        build's env window, is read before ``os.environ``."""
+        read = self._settings
+        return read(env) if read is not None else {}
 
     def make_cache(self, owner, start, end) -> list:
         raise NotImplementedError
@@ -299,17 +304,20 @@ class LayerLoop(SegmentAdapter):
     ``return_array`` passes through to ``create_attention_mask`` of the
     full mask, ``cache_kw`` calls a layer with ``cache=`` as the trunk
     does, ``embeddings`` says whether the trunk takes
-    ``input_embeddings``.
+    ``input_embeddings``, ``settings`` reads the family's
+    :meth:`SegmentAdapter.settings`.
     """
 
     def __init__(self, *trunk_classes: str, return_array: bool = False,
                  cache_kw: bool = False, embeddings: bool = True,
-                 min_head_layers: int = 1):
+                 min_head_layers: int = 1, settings=None):
         self.trunk_classes = trunk_classes
         self.return_array = return_array
         self.cache_kw = cache_kw
         self.embeddings = embeddings
         self.min_head_layers = min_head_layers
+        if settings is not None:
+            self._settings = settings
 
     # What a family overrides.
 

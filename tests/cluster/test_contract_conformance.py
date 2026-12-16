@@ -14,6 +14,7 @@ from mlx.utils import tree_flatten
 
 from gmlx.cache import kv_cache
 from gmlx.cluster import contract, protocol
+from gmlx.cluster.cache import RemoteSegmentCache
 from gmlx.cluster.contract import PrunedLayer, PrunedModule
 from gmlx.cluster.segment import Segment
 from tiny_families import CONFIGS, GEMMA4_SHAPES, WIDE, build, copy
@@ -39,7 +40,9 @@ def _install(adapter, owners, bounds):
     """Swap the coordinator's trunk for one that runs ``begin``, each
     segment on its own owner's trunk with the hidden state and the carry
     for its range crossing the codec, then ``end``, as the coordinator
-    runs them. The model's own ``__call__`` runs the head."""
+    runs them. ``begin`` sees the cache list the coordinator holds: its own
+    segment's caches and a stand-in for each later segment. The model's
+    own ``__call__`` runs the head."""
     head = adapter.trunk_of(owners[0])
     base = type(head)
     roles = adapter.spec(head).carry_roles
@@ -49,7 +52,9 @@ def _install(adapter, owners, bounds):
 
     def __call__(self, *args, **kwargs):
         inputs, cache, kw = adapter.bind(self, args, kwargs)
-        h, carry = adapter.begin(self, inputs, cache, kw)
+        held = None if cache is None else [*cache[:at[1]],
+                                           *(RemoteSegmentCache() for _ in bounds[1:])]
+        h, carry = adapter.begin(self, inputs, held, kw)
         for j, (owner, (s, e)) in enumerate(zip(owners, bounds)):
             trunk = adapter.trunk_of(owner)
             seg = None if cache is None else cache[at[j]:at[j + 1]]
@@ -526,9 +531,10 @@ def test_deepseek_v41_counts_index_keys_only_where_a_source_publishes_them():
 
 
 # Layouts where a layer after a cut reads the carried ids: hash routing on
-# layers 0-2 reads the token ids after cut 2, and an engram layer on cut 4
-# its row ids.
-V41_LAYOUTS = {"hash3": dict(num_hash_layers=3), "engram_on_cut": dict(engram_layer_ids=[1, 4])}
+# layers 0-2 reads the token ids after cut 2, an engram layer on cut 4 its
+# row ids, and engram layers on both sides of cut 2 one shared table.
+V41_LAYOUTS = {"hash3": dict(num_hash_layers=3), "engram_on_cut": dict(engram_layer_ids=[1, 4]),
+               "shared_table": dict(engram_shared_table=True, engram_table_rows=[42])}
 
 
 @pytest.mark.parametrize("batch", [False, True], ids=["b1", "b2"])
@@ -585,3 +591,163 @@ def test_a_deepseek_v41_split_prefill_runs_every_row_as_the_unarmed_whole(served
     _same_caches(plain_caches, got_caches)
     step = mx.array([[11]])
     assert mx.array_equal(owners[0](step, cache=got_caches), whole(step, cache=plain_caches))
+
+
+def test_a_hy_v4_flash_cut_lands_after_a_full_layer():
+    """The coordinator stamps a decode batch's row positions from its own
+    full layers. With layers 0 and 1 sliding, cut 2 would leave it none,
+    so the first cut is 3."""
+    mt = "hy_v4_flash"
+    cfg = {**CONFIGS[mt], "sliding_window_pattern": [True, True, False, True],
+           "index_types": [False, False, True, False], "num_attention_heads": [4, 4, 2, 4]}
+    from gmlx.load.loader import build_model
+
+    model, _ = build_model(cfg)
+    adapter = contract.adapter_for(mt)
+    assert adapter.spec(adapter.trunk_of(model)).cuts == (3,)
+
+
+def test_a_split_hy_v4_flash_ends_on_the_heads_kernel_where_the_whole_model_does(
+        monkeypatch):
+    """Where the iHC kernels apply, the whole trunk runs its last expand,
+    the head's mix and the final norm in one dispatch, whose norm rounds
+    as the collapse kernel's. A split's end takes that collapse kernel on
+    the streams the last segment returns; with the head kernel off, the
+    ops."""
+    from gmlx.models.hy_v4 import ihc_kernels
+
+    mt = "hy_v4_flash"
+    trunk = contract.adapter_for(mt).trunk_of(build(mt))
+    trunk.eval()
+    calls = []
+
+    def front_collapse(x, fn_t, scale, base, w, hc_eps, norm_eps, magnitude):
+        calls.append((fn_t.shape, w is trunk.norm.weight, magnitude))
+        return mx.zeros(x.shape[:2] + x.shape[3:], x.dtype), None
+    monkeypatch.setattr(ihc_kernels, "eligible", lambda *a, **k: True)
+    monkeypatch.setattr(ihc_kernels, "front_collapse", front_collapse)
+    h = mx.ones((1, 2, 4, 32), mx.float32)
+    adapter = contract.adapter_for(mt)
+    out = adapter.end(trunk, h, {}, {})
+    hc = trunk.args.hc_mult
+    assert calls == [((hc * 32, 2 * hc), True, 1.0)] and not mx.any(out).item()
+    monkeypatch.setenv("GMLX_HY4_HEAD_KERNEL", "0")
+    assert mx.array_equal(adapter.end(trunk, h, {}, {}), trunk.norm(trunk.hc_head(h)))
+    assert len(calls) == 1
+
+
+def test_a_split_kimi_k3_keeps_the_output_score_on_the_coordinator():
+    """Only the coordinator's end mixes with output_res_score: a follower
+    neither loads it nor holds it."""
+    mt = "kimi_k3"
+    adapter = contract.adapter_for(mt)
+    ref = build(mt)
+    spec = adapter.spec(adapter.trunk_of(ref))
+    tail = copy(ref, mt)
+    adapter.prune(tail, Segment(spec.cuts[0], spec.n_layers, spec.n_layers))
+    assert isinstance(adapter.trunk_of(tail).output_res_score, PrunedModule)
+    seg = Segment.of(spec, spec.cuts[0], spec.n_layers)
+    assert not seg.holds("output_res_score.weight")
+    assert Segment.of(spec, 0, spec.cuts[0]).holds("output_res_score.weight")
+
+
+def test_a_split_deepseek_v41_segment_reads_only_its_own_engram_rows(monkeypatch):
+    """Layers 1 and 3 read a shared table. The whole model gathers both
+    slots once; each segment gathers its own layer's slot, and the split
+    equals the whole model."""
+    mt = "deepseek_v41"
+    monkeypatch.setitem(CONFIGS, mt, {**CONFIGS[mt], **V41_LAYOUTS["shared_table"]})
+    ref = build(mt)
+    adapter = contract.adapter_for(mt)
+    n = adapter.spec(adapter.trunk_of(ref)).n_layers
+    widths: list = []
+    cls = type(adapter.trunk_of(ref).engram_embed)
+    real = cls.__call__
+
+    def counted(self, x):
+        widths.append(x.shape[2])
+        return real(self, x)
+    monkeypatch.setattr(cls, "__call__", counted)
+    whole = copy(ref, mt)
+    want = whole(mx.array(PROMPT[:1]), cache=whole.make_cache())
+    mx.eval(want)
+    assert widths == [2]
+    widths.clear()
+    owners, bounds, caches = _segments(ref, adapter, mt, (2,), n)
+    _install(adapter, owners, bounds)
+    got = owners[0](mx.array(PROMPT[:1]), cache=caches)
+    mx.eval(got)
+    assert widths == [1, 1]
+    assert got.dtype == want.dtype and mx.array_equal(got, want)
+
+
+# Each family's settings that change its forward beyond rounding, as
+# (variable, value on the coordinator, value on the follower).
+_SETTINGS = [
+    ("llama", "GMLX_SPARSE_ATTN", {"GMLX_SPARSE_ATTN": "1"}, {}),
+    ("smollm3", "GMLX_SPARSE_K", {"GMLX_SPARSE_ATTN": "1", "GMLX_SPARSE_K": "512"},
+     {"GMLX_SPARSE_ATTN": "1"}),
+    ("llama", "GMLX_SPARSE_MIN_S", {"GMLX_SPARSE_ATTN": "1", "GMLX_SPARSE_MIN_S": "64"},
+     {"GMLX_SPARSE_ATTN": "1"}),
+    ("gemma4_text", "GMLX_SPARSE_ATTN with gemma4_text in GMLX_SPARSE_ARCHS",
+     {"GMLX_SPARSE_ATTN": "1", "GMLX_SPARSE_ARCHS": "gemma4_text"}, {"GMLX_SPARSE_ATTN": "1"}),
+    ("hy_v4", "GMLX_HY4_SPARSE_DISABLE", {"GMLX_HY4_SPARSE_DISABLE": "1"}, {}),
+    ("hy_v4_flash", "GMLX_HY4_SPARSE_DISABLE", {}, {"GMLX_HY4_SPARSE_DISABLE": "1"}),
+    ("deepseek_v41", "GMLX_DS41_QAT", {"GMLX_DS41_QAT": "0"}, {}),
+    ("minimax_m3", "GMLX_MSA_F32_SCORES", {"GMLX_MSA_F32_SCORES": "1"}, {}),
+]
+_LEVERS = {"GMLX_SPARSE_ATTN", "GMLX_SPARSE_K", "GMLX_SPARSE_MIN_S", "GMLX_SPARSE_ARCHS",
+           "GMLX_HY4_SPARSE_DISABLE", "GMLX_DS41_QAT", "GMLX_MSA_F32_SCORES"}
+
+
+def _setenv(monkeypatch, env):
+    for k in _LEVERS:
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+
+@pytest.mark.parametrize("model_type,name,theirs,mine", _SETTINGS,
+                         ids=[f"{m}-{n.split()[0]}" for m, n, _, _ in _SETTINGS])
+def test_a_follower_whose_value_changing_setting_differs_refuses_the_load(
+        monkeypatch, model_type, name, theirs, mine):
+    """The coordinator's LOAD carries its settings; a follower started with
+    another value refuses it, naming the variable. Alike, it loads."""
+    from gmlx.cluster.host import SegmentOpError, _check_settings
+    from gmlx.upstream import sparse_sdpa
+
+    monkeypatch.setattr(sparse_sdpa, "_installed", False)
+    adapter = contract.adapter_for(model_type)
+    _setenv(monkeypatch, theirs)
+    sent = adapter.settings()
+    _setenv(monkeypatch, mine)
+    with pytest.raises(SegmentOpError, match=f"^{name} is "):
+        _check_settings(sent, model_type)
+    _check_settings(adapter.settings(), model_type)
+    _setenv(monkeypatch, theirs)
+    _check_settings(sent, model_type)
+
+
+def test_the_sparse_attention_budget_counts_only_while_the_route_is_on(monkeypatch):
+    """Two Macs with the route off load alike whatever budget each names,
+    and a llama load that installed the route in this process runs it."""
+    from gmlx.upstream import sparse_sdpa
+
+    monkeypatch.setattr(sparse_sdpa, "_installed", False)
+    adapter = contract.adapter_for("llama")
+    _setenv(monkeypatch, {"GMLX_SPARSE_K": "512"})
+    assert adapter.settings() == {"GMLX_SPARSE_ATTN": "0"}
+    monkeypatch.setattr(sparse_sdpa, "_installed", True)
+    assert adapter.settings()["GMLX_SPARSE_ATTN"] == "1"
+    assert adapter.settings({"GMLX_SPARSE_K": "256"})["GMLX_SPARSE_K"] == "256"
+
+
+def test_glm5_next_carries_its_sparse_attention_switch(monkeypatch):
+    """GMLX_GLM5_SPARSE_DISABLE is read once at import, in each process."""
+    from gmlx.models.glm5_next import model as glm5
+
+    adapter = contract.adapter_for("glm5_next")
+    monkeypatch.setattr(glm5, "_SPARSE_DISABLE", True)
+    assert adapter.settings() == {"GMLX_GLM5_SPARSE_DISABLE": "1"}
+    monkeypatch.setattr(glm5, "_SPARSE_DISABLE", False)
+    assert adapter.settings() == {"GMLX_GLM5_SPARSE_DISABLE": "0"}
