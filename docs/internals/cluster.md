@@ -336,9 +336,13 @@ leads its own process group. A stop closes the pipe and waits half its
 time; then it sends SIGTERM to the group, which reaches `dns-sd` even
 before the shell's trap is set, and waits the rest of its time, at least
 a fifth of a second; then it sends SIGKILL to what is left of the
-group, which takes a `dns-sd` forked as the SIGTERM went out. So `dns-sd`
-never outlives the stop, which takes at most its time and a fifth of a
-second. The joiner
+group, which takes a `dns-sd` forked as the SIGTERM went out. A
+`dns-sd` left by a shell that ended alone gets the same two signals. The
+stop reaps the shell last, so the group id stays theirs while it signals.
+So `dns-sd` never outlives the stop, which takes at most its time and a
+fifth of a second. The shell stops `dns-sd` by its job, `%1`, not by
+its pid, so once `dns-sd` ended on its own the shell signals nothing,
+and a pid the system gave to another process is never hit. The joiner
 counts two adverts of one node id as one Mac. A pairing handed to the
 listener that holds the port is advertised by the pair command at that
 port, with the addresses its own start looked up, which it prints too,
