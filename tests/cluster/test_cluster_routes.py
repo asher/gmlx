@@ -153,6 +153,25 @@ def test_a_pairing_store_that_cannot_be_read_gives_its_reason_not_its_path(
     assert str(tmp_path) not in r.text
 
 
+def test_a_store_that_became_unreadable_since_the_reload_gives_its_reason(
+        client, monkeypatch):
+    """The reload found no peer; the store has since become unreadable.
+    GET /v1/cluster says the store cannot be read, not that no peer is
+    paired, and a store that reads again says no peer is paired."""
+    from gmlx.cluster.pairing import ClusterHome
+
+    home = ClusterHome()
+    home.path.mkdir(parents=True)
+    home.peers_path.write_text("{ not json")
+    monkeypatch.setattr(sc, "_OFF", "no peer is paired")
+    got = client.get("/v1/cluster", headers=AUTH).json()
+    assert (got["enabled"], got["reason"], got["peers"]) == (False, sc.STORE_UNREAD, [])
+    home.peers_path.unlink()
+    monkeypatch.setattr(sc, "_OFF", sc.STORE_UNREAD)
+    got = client.get("/v1/cluster", headers=AUTH).json()
+    assert (got["enabled"], got["reason"]) == (False, "no peer is paired")
+
+
 def test_while_its_port_is_held_the_routes_say_the_cluster_is_off_and_why(
         client, make_node, monkeypatch):
     a = make_node("alpha")

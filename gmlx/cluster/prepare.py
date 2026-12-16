@@ -253,7 +253,7 @@ class Prepared:
         the acquire ends and answers a peer's LOAD that this Mac loads the
         file whole, so no segment of it lands here beside the whole load;
         the next loads of the file skip the split for FALL_BACK_HOLD_S
-        (:meth:`held_back`, :meth:`_still_held`)."""
+        (:meth:`Splits.held_back`, :meth:`Splits._still_held`)."""
         name = os.path.basename(self.model_path)
         hops, self.hops, self.plan = self.hops, [], None
         with self.splits._lock:

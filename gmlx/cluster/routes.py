@@ -222,7 +222,11 @@ def status(check: bool) -> dict:
     home = node.home if node is not None else ClusterHome()
     doc = status_doc(ccfg, home, check=check, unread=STORE_UNREAD)
     if node is None:
-        doc.update(enabled=False, reason=off or doc["reason"])
+        # A reason the store gave at the last reload yields to what the
+        # store says now, so a store that became unreadable says so.
+        store = ("no peer is paired", STORE_UNREAD)
+        why = doc["reason"] if off in store and doc["reason"] in store else off
+        doc.update(enabled=False, reason=why or doc["reason"])
         return doc
     doc.update(node_view(node))
     live = serving.server_config()
