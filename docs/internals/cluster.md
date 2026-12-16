@@ -1548,10 +1548,8 @@ queue, however they left it, and when the generator closes, so the next
 join's first pass is a normal pass.
 
 Sheds. Every shed of the registered caches (`_evict_registered`) takes
-peer bytes first, up to its need. A first dip under the kernel floor
-needs its deficit in bytes; at MLX's wired limit 0, where peer bytes
-read as unwired already, it takes its deficit from the registered caches
-alone. The other sheds need their fraction of the registered bytes and
+peer bytes first, up to its need, at any wired limit. A first dip
+under the kernel floor needs its deficit in bytes. The other sheds need their fraction of the registered bytes and
 the peer reclaimable bytes together, so a Mac with no caches of its own
 still frees peer bytes. The registered caches then shed only the
 remainder, as a share of their own bytes. A segment in teardown counts
