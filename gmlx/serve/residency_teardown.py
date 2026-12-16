@@ -25,7 +25,8 @@ _HUNG_UP_JOIN_S = 0.5
 _CLOSES: dict = {}
 _CLOSES_LOCK = threading.Lock()
 _AT_EXIT: list = []
-# The deadline the stop or the exit set, once one has.
+# The deadline the stop or the exit set and the closes in flight then, as
+# (deadline, ids). It holds only while one of those closes is in flight.
 _DEADLINE: list = []
 
 
@@ -305,6 +306,8 @@ def close_split_soon(split) -> threading.Thread:
         finally:
             with _CLOSES_LOCK:
                 _CLOSES.pop(key, None)
+                if not _CLOSES:
+                    _DEADLINE.clear()
 
     with _CLOSES_LOCK:
         got = _CLOSES.get(key)
@@ -349,9 +352,11 @@ def end_split_closes(timeout_s: float = CLOSE_WAIT_S) -> bool:
         if not _CLOSES:
             _DEADLINE.clear()
             return True
-        if not _DEADLINE:
-            _DEADLINE.append(time.monotonic() + timeout_s)
-        end = _DEADLINE[0]
+        if not _DEADLINE or not (_DEADLINE[0][1] & _CLOSES.keys()):
+            # No deadline yet, or every close it was set for has ended: a
+            # close begun since gets a deadline of its own.
+            _DEADLINE[:] = [(time.monotonic() + timeout_s, set(_CLOSES))]
+        end = _DEADLINE[0][0]
     if _wait_until(end):
         return True
     with _CLOSES_LOCK:
