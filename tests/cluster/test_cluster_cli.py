@@ -1472,6 +1472,31 @@ def test_the_named_restart_never_crosses_address_families(monkeypatch, asked, ru
     assert cli._restart_for(asked, 8080) == how
 
 
+@pytest.mark.parametrize("run_host, own, how", [
+    ("0.0.0.0", True, "gmlx restart --host 0.0.0.0 --port 8080"),
+    ("0.0.0.0", False, cli._STOP_START),
+    ("127.0.0.1", True, cli._STOP_START),
+    ("::", True, cli._STOP_START)])
+def test_a_server_bound_to_every_address_is_named_at_a_lan_address_of_this_mac(
+        monkeypatch, run_host, own, how):
+    """gmlx cluster status --host 192.168.1.5 with a server bound to
+    0.0.0.0 on that port names that server's restart when the address is
+    this Mac's own; another Mac's address, a loopback bind or an IPv6 bind
+    is never named."""
+    from gmlx.serve import lifecycle
+
+    monkeypatch.setattr(lifecycle, "classify_runs",
+                        lambda: ([{"host": run_host, "port": 8080, "pid": 40}], []))
+    monkeypatch.setattr(cli, "_own_address", lambda host: own and host == "192.168.1.5")
+    assert cli._restart_for("192.168.1.5", 8080) == how
+
+
+def test_own_address_binds_and_never_looks_up_a_name():
+    assert cli._own_address("127.0.0.1")
+    assert not cli._own_address("192.0.2.1")
+    assert not cli._own_address("gmlx-peer.local")
+
+
 def test_status_reads_a_reply_nested_too_deep_as_no_server(nodes, monkeypatch, capsys,
                                                            _no_local_server):
     from gmlx.serve import lifecycle

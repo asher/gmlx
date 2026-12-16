@@ -277,19 +277,38 @@ def _families(host: str) -> set:
     return {6} if ":" in host else {4}
 
 
+def _own_address(host: str) -> bool:
+    """Whether ``host`` is an IP address of this Mac, as one of its LAN
+    addresses: a socket binds to it. A name is not looked up."""
+    import ipaddress
+    import socket
+
+    try:
+        family = (socket.AF_INET6 if ipaddress.ip_address(host).version == 6
+                  else socket.AF_INET)
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            s.bind((host, 0))
+    except (ValueError, OSError):
+        return False
+    return True
+
+
 def _run_answers(run_host, host: str) -> int:
     """How well a runfile's bind ``run_host`` matches the ``host`` a
     status asked at: 3 the same, 2 another name of this Mac's loopback,
     1 a server bound to every address that answers there or one asked at
     every address, 0 none. A status asked at every address reads
-    127.0.0.1, and a bind of one address family never answers the
+    127.0.0.1, a server bound to every address answers at each address
+    of this Mac, and a bind of one address family never answers the
     other."""
     run_host = run_host or "127.0.0.1"
     if run_host == host:
         return 3
     asked = "127.0.0.1" if host in _ANY_HOST else host
-    if asked not in _LOOPBACK or not _families(run_host) & _families(asked):
+    if not _families(run_host) & _families(asked):
         return 0
+    if asked not in _LOOPBACK:
+        return 1 if run_host in _ANY_HOST and _own_address(asked) else 0
     if run_host in _LOOPBACK:
         return 1 if host in _ANY_HOST else 2
     return 1 if run_host in _ANY_HOST else 0
