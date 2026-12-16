@@ -293,7 +293,8 @@ class Hop(SegmentRef):
         the follower closed since the last op, as it does when it evicts
         the segment or stops, breaks the hop."""
         if self.broken is None and self.link.ended():
-            self.broken = f"{self.peer}: the link is closed: {self.link.close_reason}"
+            why = self.link.close_reason
+            self.broken = f"{self.peer}: the link is closed" + (f": {why}" if why else "")
         return self.broken
 
     def _failed(self, e: Exception, *, request: bool = False) -> None:
