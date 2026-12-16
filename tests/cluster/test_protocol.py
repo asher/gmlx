@@ -232,8 +232,50 @@ def test_a_payload_past_free_memory_is_refused_from_the_header():
 
 
 def test_an_op_that_carries_tensors_takes_them_up_to_free_memory():
-    sent = P.Frame(op=P.Op.FILE_DATA, tensors=[P.Tensor.from_numpy(np.arange(8, dtype=np.uint8))])
-    got = P.read_frame(_reader(P.to_bytes(sent)), payload_room=lambda: 8)
-    assert np.array_equal(got.tensors[0].numpy(), np.arange(8, dtype=np.uint8))
+    data = np.arange(P.ROOM_FREE_MAX + 8, dtype=np.int64).astype(np.uint8)
+    sent = P.Frame(op=P.Op.FILE_DATA, tensors=[P.Tensor.from_numpy(data)])
+    got = P.read_frame(_reader(P.to_bytes(sent)), payload_room=lambda: data.nbytes)
+    assert np.array_equal(got.tensors[0].numpy(), data)
     with pytest.raises(ClusterFrameTooLarge, match="free"):
-        P.read_frame(_reader(P.to_bytes(sent)), payload_room=lambda: 7)
+        P.read_frame(_reader(P.to_bytes(sent)), payload_room=lambda: data.nbytes - 1)
+
+
+def test_a_small_payload_is_taken_without_reading_free_memory():
+    """A decode FORWARD carries kilobytes; the free-memory read costs
+    microseconds on each side of every one, so it is skipped."""
+    def room():
+        raise AssertionError("read free memory for a small payload")
+    h = np.arange(4096, dtype=np.float32).reshape(1, 1, 4096)
+    sent = P.Frame(op=P.Op.FORWARD, tensors=[P.Tensor.from_numpy(h, P.ROLE_HIDDEN)])
+    got = P.read_frame(_reader(P.to_bytes(sent)), payload_room=room)
+    assert np.array_equal(got.tensors[0].numpy(), h)
+
+
+def _one_desc(shape, dtype=P.Dtype.INT32) -> bytes:
+    dims = tuple(shape) + (0,) * (P.MAX_NDIM - len(shape))
+    n = P.nbytes_of(dtype, shape)
+    return (_head(P.Op.FORWARD | P.REPLY, n_tensors=1, payload_len=n)
+            + P.DESC.pack(int(dtype), len(shape), P.ROLE_CARRY, *dims, 0))
+
+
+@pytest.mark.parametrize("shape, match", [
+    ((0, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF), "dim past"),
+    ((0, P.DIM_MAX, P.DIM_MAX), "spans too many"),
+    ((0, 1 << 31), "dim past"),
+])
+def test_an_empty_tensor_no_array_can_take_is_refused_at_the_parse(shape, match):
+    with pytest.raises(ClusterProtocolError, match=match):
+        P.read_frame(_reader(_one_desc(shape)), payload_room=lambda: 1 << 40)
+
+
+def test_an_empty_tensor_of_a_real_shape_still_parses():
+    got = P.read_frame(_reader(_one_desc((0, 4, 4096))), payload_room=lambda: 1 << 40)
+    assert got.tensors[0].numpy().shape == (0, 4, 4096)
+
+
+def test_a_bad_continue_names_a_cut_of_the_peers_state_only():
+    frame = P.Frame(op=P.Op.LOAD | P.REPLY, flags=P.Flag.CONTINUE,
+                    meta={"state": "x" * (3 << 20), "bytes": "y" * (1 << 20)})
+    with pytest.raises(ClusterProtocolError) as e:
+        P.continue_state(frame)
+    assert len(str(e.value)) < 400 and "of type str" in str(e.value)

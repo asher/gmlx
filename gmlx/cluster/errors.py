@@ -75,8 +75,8 @@ class ClusterFrameTooLarge(ClusterError):
 
 class ClusterRemoteError(ClusterError):
     """The peer answered with a non-zero status. The link stays open unless
-    the status says otherwise (``E_EVICTED``, ``E_AUTH``, ``E_VERSION``,
-    ``E_SKEW``)."""
+    the status is in ``CLOSING`` (``E_AUTH``, ``E_VERSION``, ``E_SKEW``,
+    ``E_PROTO``, ``E_EVICTED``)."""
 
     def __init__(self, status: int, message: str = "", *, peer: str | None = None,
                  meta: dict | None = None):

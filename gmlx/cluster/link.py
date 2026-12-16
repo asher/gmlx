@@ -25,6 +25,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import logging
+import math
 import queue
 import threading
 import time
@@ -58,6 +59,14 @@ class Timeouts:
     forward_timeout_s: float = 300.0
     load_queue_timeout_s: float = 600.0
     load_timeout_s: float = 3600.0
+
+    def __post_init__(self):
+        for name in ("timeout_s", "forward_timeout_s", "load_queue_timeout_s",
+                     "load_timeout_s"):
+            v = getattr(self, name)
+            if not (math.isfinite(v) and v > 0):
+                raise ValueError(f"Timeouts.{name} must be a finite number above 0, "
+                                 f"got {v!r}")
 
     @classmethod
     def from_cfg(cls, cfg) -> "Timeouts":
@@ -214,6 +223,10 @@ class _FreeFlusher:
             if link._flushing or not link._frees:
                 # Its own thread sends what is queued, this too.
                 continue
+            if link._lock.locked():
+                # A request holds it: no thread, a look again next window.
+                self._q.put(link)
+                continue
             link._flushing = True
             try:
                 threading.Thread(target=self._flush, args=(link,), daemon=True,
@@ -363,7 +376,9 @@ class Link:
             self._lock.release()
         return True
 
-    def _flush_locked(self) -> None:
+    def _flush_locked(self, deadline: float | None = None) -> None:
+        """Send the queued frees, each under ``timeout_s``, or all under
+        ``deadline`` when one is given."""
         if self.conn.closed:
             self._frees.clear()
             return
@@ -371,7 +386,7 @@ class Link:
             handle = self._frees.popleft()
             self.conn.send(Frame(op=Op.CACHE_FREE, seq=self._next_seq(),
                                  flags=Flag.NO_REPLY, handle=handle),
-                           deadline=time.monotonic() + self.timeouts.timeout_s)
+                           deadline=deadline or time.monotonic() + self.timeouts.timeout_s)
 
     def _check_open(self) -> None:
         if self.conn.closed or self._hung_up:
@@ -379,13 +394,16 @@ class Link:
 
     def send_no_reply(self, op: int, *, meta: dict | None = None, tensors=(),
                       model: int = 0, handle: int = 0, aux: int = 0) -> None:
+        """Send a request no reply answers, with the frees queued ahead of
+        it, all under the op's deadline (5 s for BYE)."""
+        total = deadline_for(op, self.timeouts).total_s or self.timeouts.timeout_s
         with self._held(op):
             self._check_open()
-            self._flush_locked()
+            deadline = time.monotonic() + total
+            self._flush_locked(deadline)
             self.conn.send(Frame(op=op, seq=self._next_seq(), flags=Flag.NO_REPLY,
                                  model=model, handle=handle, aux=aux, meta=meta,
-                                 tensors=list(tensors)),
-                           deadline=time.monotonic() + self.timeouts.timeout_s)
+                                 tensors=list(tensors)), deadline=deadline)
 
     def request(self, op: int, *, meta: dict | None = None, tensors=(), model: int = 0,
                 handle: int = 0, aux: int = 0, flags: int = 0,

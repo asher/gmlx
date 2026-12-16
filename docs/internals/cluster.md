@@ -73,7 +73,12 @@ A receiver bounds each frame from its header, before it reads the rest:
 - A payload no larger than the receiver's memory that is not wired, the
   governor's measure (`kernel_vm.unwired_bytes`). The descriptors must
   add up to the payload length, so the size a frame claims is the size
-  its tensors imply. There is no fixed cap.
+  its tensors imply. There is no fixed cap. A payload of 1 MiB or less
+  (`ROOM_FREE_MAX`) is taken without the read, which would cost a few
+  microseconds on each side of every decode FORWARD.
+- Tensor shapes an array can take: no dim of 2^31 or more, since MLX holds
+  dims in 32 bits, and an empty tensor whose shape, its zero dims read
+  as 1, spans no more than 2^48 bytes.
 
 A request after AUTH that expects a reply and whose payload is past that
 bound is read into nothing, a piece of 1 MiB at a time and each gap
@@ -231,8 +236,18 @@ read. A socket error or a missed deadline closes the link and raises
 `ClusterLinkError`.
 
 On the listener, a session waits for the first byte of a request with no
-deadline. Once a frame starts, each gap between its bytes is held to
-`timeout_s`, and so is each send. A reply with a nonzero status raises
+deadline. TCP keepalive on every cluster socket ends a session whose peer
+vanished with no FIN or RST (power loss, a panic, a pulled cable): after
+15 s idle the kernel sends up to 3 probes 5 s apart, so the session ends
+and frees its caches about 30 s after the peer went, where the macOS
+defaults take over two hours. That holds when nothing the listener sent
+is still unacknowledged; otherwise the kernel retransmits instead of
+probing, and its retransmit limit ends the session in minutes. A live
+peer's kernel answers the probes
+whatever its process is doing. A Mac asleep that long loses its links
+too, and the coordinator's next request plans the split again. Once a
+frame starts, each gap between its bytes is held to `timeout_s`, and so
+is each send. A reply with a nonzero status raises
 `ClusterRemoteError`. The statuses `E_AUTH`, `E_VERSION`, `E_SKEW`,
 `E_PROTO` and `E_EVICTED` also close the link.
 

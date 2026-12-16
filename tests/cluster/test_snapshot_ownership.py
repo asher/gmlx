@@ -444,14 +444,14 @@ def test_frees_queued_while_a_request_holds_the_link_go_once_it_lets_go(follower
     h = f.link.request(Op.CACHE_MAKE, model=1, meta={}).meta["handle"]
     freed = _on_free(monkeypatch)
     busy = threading.Event()
-    real = Link.flush_if_idle
+    flusher = link_mod._FLUSHER
+    real = flusher._dispatch
 
-    def flush_if_idle(self):
-        sent = real(self)
-        if not sent:
-            busy.set()
-        return sent
-    monkeypatch.setattr(Link, "flush_if_idle", flush_if_idle)
+    def dispatch(due):
+        if f.link in due and f.link._lock.locked():
+            busy.set()                        # the flusher found it held
+        return real(due)
+    monkeypatch.setattr(flusher, "_dispatch", dispatch)
     with f.link._lock:                        # a request in flight
         f.link.queue_free(h)
         assert busy.wait(30) and not freed.is_set()
