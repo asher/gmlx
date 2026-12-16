@@ -1260,6 +1260,16 @@ def preload_gate(weight_bytes: float, model_id: str, *,
             f"GMLX_OVERCOMMIT=1 overrides.", quiet=quiet,
             short=weight_bytes - head)
     if ask:
+        if not reclaim and head is not None:
+            # The headroom counts the held tables as room, which a load
+            # that drops none never gets: the question reads them as
+            # held, as that load's check below does.
+            held = reclaimable_bytes()
+            if held and weight_bytes > head - held:
+                _defer(f"model load deferred: {model_id} {what} "
+                       f"{weight_bytes / GB:.1f} GB need room a lookup "
+                       "table another model holds in memory takes.",
+                       quiet=quiet, short=weight_bytes - (head - held))
         # A question takes nothing and waits for nothing: the tables a
         # reclaim would drop, and those it asked for, read as freed, as
         # the load drops them before it judges the memory not wired.
