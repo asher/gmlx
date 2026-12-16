@@ -1388,7 +1388,7 @@ def test_status_names_a_running_server_whose_cluster_is_off(nodes, monkeypatch, 
 @pytest.mark.parametrize("run, how", [
     ({"host": "127.0.0.1", "port": 8080, "managed_by": "launchd", "label": "com.gmlx.x"},
      f"launchctl kickstart -k gui/{os.getuid()}/com.gmlx.x"),
-    (None, "stop it and start it again")])
+    (None, None)])
 @pytest.mark.parametrize("reason", ["no peer is paired",
                                     "the pairing store could not be read; the server log "
                                     "says why"])
@@ -1407,8 +1407,52 @@ def test_status_names_the_restart_the_pair_command_names(nodes, monkeypatch, cap
     monkeypatch.setattr(lifecycle, "classify_runs", lambda: ([run] if run else [], []))
     _as(monkeypatch, a)
     assert cli.cmd_cluster(["status"]) == 0
-    assert (f"The server at 127.0.0.1:8080 runs with its cluster off: {reason}; restart it "
-            f"to start its cluster: {how}") in capsys.readouterr().out.splitlines()
+    tail = (f"restart it to start its cluster: {how}" if how
+            else "stop it and start it again to start its cluster")
+    assert (f"The server at 127.0.0.1:8080 runs with its cluster off: {reason}; "
+            f"{tail}") in capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize("runs, how", [
+    ([{"host": "0.0.0.0", "port": 8080, "pid": 41}], "gmlx restart --host 0.0.0.0 --port 8080"),
+    ([{"host": "127.0.0.1", "port": "80x", "pid": 40},
+      {"host": None, "port": 8080, "pid": 41}], "gmlx restart --port 8080")])
+def test_status_names_the_restart_of_the_runfile_that_answers(nodes, monkeypatch, capsys,
+                                                              _no_local_server, runs, how):
+    """A server bound to every address, asked at 127.0.0.1, is named with
+    its own --host; a hand-edited runfile whose port is not a number is
+    passed over, with no traceback. The JSON carries the same restart."""
+    from gmlx.serve import lifecycle
+
+    a, b = nodes
+    monkeypatch.setattr(cli, "_server_state", _no_local_server["state"])
+    monkeypatch.setattr(lifecycle, "auto_target", lambda host, port: ("127.0.0.1", 8080))
+    monkeypatch.setattr(lifecycle, "get_json", lambda url, **kw: {
+        "enabled": False, "reason": "no peer is paired"})
+    monkeypatch.setattr(lifecycle, "classify_runs", lambda: (runs, []))
+    _as(monkeypatch, a)
+    assert cli.cmd_cluster(["status"]) == 0
+    assert ("The server at 127.0.0.1:8080 runs with its cluster off: no peer is paired; "
+            f"restart it to start its cluster: {how}") in capsys.readouterr().out.splitlines()
+    assert cli.cmd_cluster(["status", "--json"]) == 0
+    server = json.loads(capsys.readouterr().out)["server"]
+    assert server == {"url": "127.0.0.1:8080", "enabled": False,
+                      "reason": "no peer is paired", "restart": how}
+
+
+def test_status_reads_a_reply_nested_too_deep_as_no_server(nodes, monkeypatch, capsys,
+                                                           _no_local_server):
+    from gmlx.serve import lifecycle
+
+    a, b = nodes
+    monkeypatch.setattr(cli, "_server_state", _no_local_server["state"])
+    monkeypatch.setattr(lifecycle, "auto_target", lambda host, port: ("127.0.0.1", 8080))
+    monkeypatch.setattr(lifecycle, "get_json",
+                        lambda url, **kw: json.loads("[" * 200000 + "]" * 200000))
+    _as(monkeypatch, a)
+    assert cli.cmd_cluster(["status"]) == 0
+    out = capsys.readouterr().out
+    assert "1 paired Mac:" in out and "The server at" not in out
 
 
 @pytest.mark.parametrize("exc", [http.client.BadStatusLine("SSH-2.0"),

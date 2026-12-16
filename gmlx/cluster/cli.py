@@ -262,20 +262,46 @@ def _restart_how(run: dict | None, host: str, port: int) -> str:
     return _restart_command(host, port)
 
 
+# How a server with no runfile, as a gmlx serve in a terminal, restarts.
+_STOP_START = "stop it and start it again"
+_ANY_HOST = ("", "0.0.0.0", "::")
+_LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
+def _run_answers(run_host, host: str) -> int:
+    """How well a runfile's bind ``run_host`` matches the ``host`` a
+    status asked at: 2 the same, 1 a server bound to every address that
+    answers there or one asked at every address, 0 none."""
+    run_host = run_host or "127.0.0.1"
+    if run_host == host:
+        return 2
+    if run_host in _ANY_HOST and host in _ANY_HOST + _LOOPBACK:
+        return 1
+    return 1 if host in _ANY_HOST and run_host in _LOOPBACK else 0
+
+
 def _restart_for(host: str, port: int) -> str:
     """How to restart the server at ``host``:``port``, from its runfile;
     one with none, as a gmlx serve in a terminal, is stopped and started
-    again."""
+    again (``_STOP_START``)."""
     from gmlx.serve import lifecycle
 
     try:
         live = lifecycle.classify_runs()[0]
     except Exception:  # noqa: BLE001 - this is advice
         live = []
+    best, found = 0, None
     for run in live:
-        if (run.get("host") or "127.0.0.1") == host and int(run.get("port") or 0) == port:
-            return _restart_how(run, host, port)
-    return "stop it and start it again"
+        try:
+            same_port = int(run.get("port") or 0) == port
+        except (TypeError, ValueError):
+            continue
+        score = _run_answers(run.get("host"), host) if same_port else 0
+        if score > best:
+            best, found = score, run
+    if found is None:
+        return _STOP_START
+    return _restart_how(found, found.get("host") or "127.0.0.1", port)
 
 
 def _cluster_of(host, port: int, api_key: str | None = None) -> dict | None:
@@ -293,13 +319,23 @@ def _cluster_of(host, port: int, api_key: str | None = None) -> dict | None:
         key = os.environ.get("GMLX_API_KEY") or api_key
         doc = lifecycle.get_json(f"http://{where}/v1/cluster", api_key=key, timeout=5.0)
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError,
-            TypeError):
+            TypeError, RecursionError):
         return None
     if not isinstance(doc, dict) or not isinstance(doc.get("enabled"), bool):
         return None
     reason = doc.get("reason")
     return {"url": where, "enabled": doc["enabled"],
             "reason": _text(reason) if isinstance(reason, str) else None}
+
+
+def _restart_tail(how: str | None) -> str:
+    """The end of the status line of a server whose cluster is off, for
+    the restart ``how`` that starts it."""
+    if not how:
+        return ""
+    if how == _STOP_START:
+        return f"; {how} to start its cluster"
+    return f"; restart it to start its cluster: {how}"
 
 
 def _cmd_status(argv, prog: str) -> int:
@@ -338,8 +374,7 @@ def _cmd_status(argv, prog: str) -> int:
     if server is not None:
         print(f"The server at {server['url']} runs with its cluster off: "
               f"{server['reason'] or 'it does not say why'}"
-              + (f"; restart it to start its cluster: {server['restart']}"
-                 if server.get("restart") else ""))
+              + _restart_tail(server.get("restart")))
     if bridge:
         addrs = ", ".join(doc["bridge_addresses"]) or "no address"
         print(f"Thunderbolt bridge {bridge}: {'up' if doc['bridge_up'] else 'down'}, {addrs}")
