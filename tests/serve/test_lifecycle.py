@@ -1127,6 +1127,7 @@ def test_the_menu_bar_s_restart_leaves_its_app_and_gmlx_restart_builds_it(monkey
     import json
 
     monkeypatch.setattr(lc, "refresh_menubar_bundle", _REFRESH)
+    monkeypatch.setattr(lc, "_APP_KEYS_MISSING_SAID", False)
     exe, py, signs = _standalone_bundle(monkeypatch, tmp_path)
     config = tmp_path / "gmlx.yaml"
     config.write_text(json.dumps({"cluster": {"enabled": True}}))
@@ -1140,11 +1141,42 @@ def test_the_menu_bar_s_restart_leaves_its_app_and_gmlx_restart_builds_it(monkey
     assert lc.restart("127.0.0.1", 8080, err=err) == 0
     assert os.readlink(exe.parent.parent / "lib") == str(py.parent.parent / "lib")
     assert exe.read_bytes() == b"stub v1" and signs == [False]
-    assert not lc.procname.cluster_keys_in_bundle() and err.getvalue() == ""
+    # The menu bar says once that the keys need a terminal restart.
+    assert not lc.procname.cluster_keys_in_bundle()
+    assert err.getvalue() == lc.APP_KEYS_MISSING + "\n"
+    assert "gmlx restart in a terminal" in lc.APP_KEYS_MISSING
+    assert lc.restart("127.0.0.1", 8080, err=err) == 0
+    assert err.getvalue() == lc.APP_KEYS_MISSING + "\n"
     monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(py))
     assert lc.restart("127.0.0.1", 8080, err=err) == 0
     assert lc.procname.cluster_keys_in_bundle() and signs == [False, True]
-    assert len(calls["start"]) == 2
+    assert len(calls["start"]) == 3
+
+
+@pytest.mark.parametrize("enabled", [None, False])
+def test_the_menu_bar_s_restart_is_quiet_where_the_cluster_does_not_run(monkeypatch,
+                                                                       tmp_path, enabled):
+    """With no peer paired and cluster.enabled unset or false, the menu
+    bar's Restart says nothing about the app's keys, as before them."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    import json
+
+    monkeypatch.setattr(lc, "refresh_menubar_bundle", _REFRESH)
+    monkeypatch.setattr(lc, "_APP_KEYS_MISSING_SAID", False)
+    exe, py, signs = _standalone_bundle(monkeypatch, tmp_path)
+    config = tmp_path / "gmlx.yaml"
+    config.write_text(json.dumps({} if enabled is None else {"cluster": {"enabled": enabled}}))
+    lc.write_run("127.0.0.1", 8080, {"pid": 555, "pgid": 555, "host": "127.0.0.1",
+                                     "port": 8080, "managed_by": "detach",
+                                     "argv": ["serve", "--config", str(config)],
+                                     "config_abspath": str(config)})
+    _restart_spies(monkeypatch)
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: os.path.realpath(exe))
+    err = io.StringIO()
+    assert lc.restart("127.0.0.1", 8080, err=err) == 0
+    assert err.getvalue() == "" and signs == [False]
+    assert not lc.procname.cluster_keys_in_bundle()
 
 
 def test_a_copy_of_the_app_s_own_executable_leaves_it_and_its_lib_link(monkeypatch,

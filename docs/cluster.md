@@ -64,7 +64,9 @@ terminal, so one line always says to stop it and start it again. A reload of the
 
 Where the gmlx menu bar app is on disk, the first pairing also gives it
 the Local Network keys it needs, and `gmlx restart` does the same where
-the cluster is on by `cluster.enabled`. A Mac whose menu bar never ran
+the cluster is on by `cluster.enabled`. The menu bar's Restart item does
+not add the keys to the app it runs as, and says once to run
+`gmlx restart` in a terminal. A Mac whose menu bar never ran
 takes the keys when it first starts. That signs the app again, so macOS asks once more
 for the microphone and notification permissions it gave it, when the
 menu bar next starts. The command prints the line that restarts a

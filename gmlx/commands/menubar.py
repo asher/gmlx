@@ -1095,11 +1095,16 @@ class _MenuBarApp:
                                        on_start=tried.append)
                 print(err.getvalue(), end="", file=sys.stderr)
                 self._last_start = tried[0] if rc != 0 and tried else None
+                text = err.getvalue()
+                keys = lifecycle.APP_KEYS_MISSING + "\n"
                 if rc != 0:
-                    text = err.getvalue()
+                    text = text.replace(keys, "")
                     self._notification("gmlx", "The server did not restart",
                                        start_failure_text(text) if tried
                                        else refusal_text(text))
+                elif keys in text:
+                    self._notification("gmlx", "The server restarted",
+                                       notification_text(keys))
             finally:
                 self._restarting.clear()
         self._spawn(work)
