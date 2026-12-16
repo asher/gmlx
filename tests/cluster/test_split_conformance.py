@@ -804,3 +804,96 @@ def test_a_model_whose_config_gives_no_width_is_refused_at_its_load():
             host.load()
     finally:
         host.stop()
+
+
+def _mask_spy(monkeypatch, fam):
+    """Records ``(kind, mask)`` of each create_attention_mask call the
+    family's trunk module makes, on either end of the split."""
+    ad = contract.adapter_for(fam)
+    mod = contract.trunk_module(ad.trunk_of(build(fam)), ad.trunk_classes)
+    real = mod.create_attention_mask
+    seen = []
+
+    def spy(*a, **kw):
+        m = real(*a, **kw)
+        seen.append((kw.get("window_size"), m))
+        return m
+    monkeypatch.setattr(mod, "create_attention_mask", spy)
+    return seen
+
+
+def _same_masks(want, got, what):
+    """Every mask a segment built is the whole model's of that kind."""
+    whole = dict(want)
+    assert len(whole) == len(want), what
+    assert got and {k for k, _ in got} <= set(whole), what
+    for kind, m in got:
+        ref = whole[kind]
+        assert (m is None) == (ref is None), f"{what}: kind {kind}"
+        if m is not None:
+            assert isinstance(m, mx.array) and mx.array_equal(m, ref), f"{what}: kind {kind}"
+
+
+def _unpadded_gemma4(model, seen, masks):
+    """A batch of two rows of one length, then the row left alone after
+    the other is filtered out: each decode step's masks."""
+    main = ar._make_cache(model, [0, 0])
+    _step(model, [P1, P2], main)
+    for toks in ([[11], [19]], [[40], [6]]):
+        seen.clear()
+        _step(model, toks, main)
+        masks.append(list(seen))
+    for c in main:
+        c.filter(mx.array([0], mx.int32))
+    for toks in ([[31]], [[41]]):
+        seen.clear()
+        _step(model, toks, main)
+        masks.append(list(seen))
+
+
+@pytest.mark.parametrize("cut", _cuts("gemma4_text"))
+def test_a_gemma4_decode_on_unpadded_batch_caches_builds_the_trunks_masks(
+        split_env, monkeypatch, cut):
+    """Unpadded rows decode with no full-attention mask array, as the
+    trunk's own decode does, so a one-row batch keeps the kernels a
+    request alone runs."""
+    env = split_env("gemma4_text", cut, mx.float32)
+    seen = _mask_spy(monkeypatch, "gemma4_text")
+    want, got = [], []
+    _unpadded_gemma4(env.ref, seen, want)
+    _unpadded_gemma4(env.head, seen, got)
+    assert any(k is None and m is None for step in want for k, m in step)
+    for i, (w, g) in enumerate(zip(want, got, strict=True)):
+        _same_masks(w, g, f"step {i}")
+
+
+def _ragged_pools(model, seen, masks):
+    """Rows longer than the window, prefilled alone and merged: the batch
+    has no window padding, and the shorter row holds fewer pooled
+    entries. Each decode step's masks and logits."""
+    def prefill(p):
+        c = model.make_cache()
+        _step(model, [p], c)
+        return c
+
+    long = (P1 + P2 + P3) * 2
+    main = ar._extend_cache(prefill(long), prefill(P1))
+    outs = []
+    for toks in ([[11], [19]], [[40], [6]]):
+        seen.clear()
+        outs.append(_step(model, toks, main))
+        masks.append(list(seen))
+    return outs
+
+
+def test_a_deepseek_v4_decode_on_merged_rows_of_different_pooled_lengths_runs_as_the_trunk(
+        split_env, monkeypatch):
+    env = split_env("deepseek_v4", 2, mx.float32)
+    seen = _mask_spy(monkeypatch, "deepseek_v4")
+    want, got = [], []
+    w = _ragged_pools(env.ref, seen, want)
+    g = _ragged_pools(env.head, seen, got)
+    assert all(m is None for step in want for _, m in step)
+    for i, (a, b) in enumerate(zip(want, got, strict=True)):
+        _same_masks(a, b, f"step {i}")
+    _same(w, g, "ragged pools")

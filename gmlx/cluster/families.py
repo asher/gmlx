@@ -153,7 +153,8 @@ class _Gemma4Loop(LayerLoop):
                 continue
             if t == "full_attention":
                 masks[t] = mod.create_attention_mask(
-                    h, c, return_array=getattr(c, "left_padding", None) is not None)
+                    h, c, return_array=(h.shape[1] > 1
+                                        and getattr(c, "left_padding", None) is not None))
             else:
                 masks[t] = mod.create_attention_mask(
                     h, c, window_size=trunk.window_size,
@@ -747,7 +748,7 @@ class _DeepseekV4Loop(_WideLoop):
         c = c[0] if isinstance(c, CacheList) else c
         mod = trunk_module(trunk, self.trunk_classes)
         return mod.create_attention_mask(h[:, :, 0, :], c, window_size=trunk.args.sliding_window,
-                                         return_array=True)
+                                         return_array=h.shape[1] > 1)
 
     def layers(self, trunk, h, cache_seg, start, end, aux, carry):
         mod = trunk_module(trunk, self.trunk_classes)
