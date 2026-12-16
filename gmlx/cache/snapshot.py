@@ -603,6 +603,7 @@ def anchor_exact_lookup(
             if best_key is None:
                 return None, 0
             entry = idx[best_key]
+            idx.move_to_end(best_key)
         from gmlx._vendor.mlx_vlm import apc as _apc
         warm = _apc._clone_prompt_cache_for_apc(
             entry[0], min_capacity_tokens=n + 1)
@@ -615,8 +616,6 @@ def anchor_exact_lookup(
             return None, 0
         p = len(best_key[0])
         with manager.lock:
-            if best_key in idx:
-                idx.move_to_end(best_key)
             # Anchor hits are cache-served tokens the upstream ledger never
             # sees; bumping both keeps token_hit_rate honest.
             manager.stats.hits += 1
