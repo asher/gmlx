@@ -45,6 +45,21 @@ def test_always_refuses_a_setting_it_cannot_split_naming_it(splits, fields, env,
                               "on one Mac; remove that setting or set cluster: auto")
 
 
+@pytest.mark.parametrize("key", ["KV_BITS", "KV_QUANT_SCHEME"])
+def test_always_refusing_an_exported_kv_setting_names_the_variable(splits, monkeypatch, key):
+    """No config key is set: the refusal names the variable exported to
+    the server, which is what to remove."""
+    import gmlx.cluster
+
+    monkeypatch.setattr(gmlx.cluster, "_server_env", {key: "8"})
+    spec = Spec(cluster=ModelClusterCfg(split="always"))
+    with pytest.raises(ClusterRefusal) as got:
+        splits.prepare(PATH, spec, {})
+    assert str(got.value) == (f"cluster: always cannot split big.gguf: {key} in the server's "
+                              "environment keeps it on one Mac; remove that setting or set "
+                              "cluster: auto")
+
+
 @pytest.mark.parametrize("fields,env,named", KEPT, ids=[k[2] for k in KEPT])
 def test_auto_keeps_the_model_here_with_one_line_naming_the_setting(
         splits, fields, env, named, caplog):
