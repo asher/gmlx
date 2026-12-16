@@ -61,7 +61,10 @@ class _PromptPool:
         self.held = int(gb * GB)
         self.asked: list = []
 
+    walks = 0
+
     def reclaimable_bytes(self):
+        self.walks += 1
         return self.held
 
     def evict_bytes(self, want):
@@ -286,6 +289,64 @@ def test_the_landing_pass_runs_with_nothing_left_to_evict(rig):
     assert gov._shortfall_pool(g) is None and gov._shortfall_spec(g) is None
     _pass(rig, g)
     assert g.admitted == [1]
+
+
+def test_a_waiting_join_covered_by_its_bytes_coming_back_walks_no_pool(rig):
+    """While the segment a join took tears down, and its bytes cover the
+    join's shortfall, the passes that wait read neither the prompt cache
+    pool nor the peer bytes left: only the pass that evicts walks them."""
+    _, segs = _peers(rig, segs=(4, 4))
+    prompt = _PromptPool(1)
+    g, _ = _join(rig, 4, 1, segs=segs, prompt=prompt)
+    with _teardowns_held(rig.pool):
+        _pass(rig, g)
+        assert prompt.walks == 1 and not rig.pool._in_pool(segs[0])
+        walked = cm.peer_reclaimable_bytes
+        rig.mp.setattr(cm, "peer_reclaimable_bytes",
+                       lambda: pytest.fail("a waiting pass walked the peer bytes"))
+        for _ in range(3):
+            _pass(rig, g)
+            assert g.admitted == []
+        rig.mp.setattr(cm, "peer_reclaimable_bytes", walked)
+        assert prompt.walks == 1 and prompt.asked == []
+    _pass(rig, g)
+    assert g.admitted == [1]
+
+
+def test_a_join_that_lands_into_a_held_tables_room_asks_for_it_first(rig):
+    """A table another model holds in memory took its first step while the
+    segment a join took tore down. The governor's headroom counts the
+    table as room, so the join fits its test once the segment lands; the
+    gate still asks for the table's drop first and the join waits for it,
+    as a join with no peer bytes does."""
+    import gmlx.stream.table_hold as th
+
+    _, segs = _peers(rig, segs=(4,))
+    g, box = _join(rig, 3, 1, segs=segs)
+    with _teardowns_held(rig.pool):
+        _pass(rig, g)
+        assert g.admitted == []
+    box.gate_head = 5 * GB             # the landed segment, and the table
+
+    class _Held:
+        nbytes = 3 * GB
+
+        def __init__(self, early=None):
+            pass
+
+        def __or__(self, other):
+            return self
+
+        def freed(self):
+            return 0
+
+    asks: list = []
+    rig.mp.setattr(th, "Held", _Held)
+    rig.mp.setattr(th, "reclaimable_bytes", lambda early=None: 3 * GB)
+    rig.mp.setattr(th, "reclaim_held_tables",
+                   lambda need, wait=True, early=None: asks.append(need) or 0)
+    _pass(rig, g)
+    assert g.admitted == [] and asks
 
 
 @pytest.mark.parametrize("route", ["ceiling", "lone", "fits"])
@@ -577,9 +638,14 @@ def test_a_byte_deficit_past_the_peer_bytes_sheds_the_rest_of_the_caches(rig):
     assert reg.asked == [2 / 8] and store.held == []
 
 
-def test_a_first_floor_dip_frees_its_deficit_from_peer_bytes(rig):
+@pytest.mark.parametrize("raised", [True, False], ids=["raised", "limit-0"])
+def test_a_first_floor_dip_frees_its_deficit_from_peer_bytes(rig, raised):
     """The tick's first sample under the kernel floor sheds its deficit by
-    bytes: the snapshot covers it and the registered caches stay whole."""
+    bytes: the snapshot covers it and the registered caches stay whole.
+    At wired limit 0, as a streamed model pins it, the snapshots read as
+    unwired already: the registered caches give the deficit and the
+    snapshots stay."""
+    rig.mp.setattr(gov, "_wired_limit_raised", lambda: raised)
     rig.mp.setattr(gov, "_ARMED_FLOOR", gov._ARMED_FLOOR)
     rig.mp.setitem(gov._STATS, "kernel_floor", gov._STATS.get("kernel_floor"))
     rig.mp.setenv("GMLX_GOV_KERNEL_FLOOR_GB", "4")
@@ -593,7 +659,10 @@ def test_a_first_floor_dip_frees_its_deficit_from_peer_bytes(rig):
     st = gov._state(g)
     gov._governor_tick(g)
     assert st.band == gov.RED
-    assert reg.asked == [] and store.held == [1 * GB]
+    if raised:
+        assert reg.asked == [] and store.held == [1 * GB]
+    else:
+        assert reg.asked == [1.0] and store.held == [3 * GB, 1 * GB]
 
 
 def test_a_full_shed_takes_every_peer_byte_and_every_cache(rig):
@@ -850,9 +919,11 @@ def _peer_segment(rig, path, weight_gb, kv_gb=0.0, zero_copy=True):
     return entry
 
 
-def _governed(rig, segs=(), head_gb=28.0, kernel_gb=40.0, floor_gb=0.0):
+def _governed(rig, segs=(), head_gb=28.0, kernel_gb=40.0, floor_gb=0.0,
+              raised=True):
     """Script the tick's counters for a decode of two rows from what each
-    segment of ``segs`` holds. MLX's active bytes are ``box.active`` plus
+    segment of ``segs`` holds, MLX's wired limit raised unless ``raised``
+    is False. MLX's active bytes are ``box.active`` plus
     the copies and caches of each segment whose host has not dropped them;
     the weight estimate is the real one. The headroom reads ``head_gb``,
     and the memory not wired ``kernel_gb``, moved by what leaves either
@@ -889,6 +960,7 @@ def _governed(rig, segs=(), head_gb=28.0, kernel_gb=40.0, floor_gb=0.0):
                    lambda v: (box.cache, setattr(box, "cache", v))[0])
     rig.mp.setattr(gov.mx, "get_memory_limit", lambda: box.mem)
     rig.mp.setattr(gov, "_HOLDERS", [])
+    rig.mp.setattr(gov, "_wired_limit_raised", lambda: raised)
     rig.mp.setattr(gov, "_maybe_register_apc", lambda g: None)
     rig.mp.setattr(gov, "_maybe_register_arena", lambda g: None)
     rig.mp.setattr(gov, "_maybe_register_snaps", lambda: None)
@@ -1329,6 +1401,22 @@ def test_the_kernel_floor_counts_a_teardown_coming_back_as_freed(rig):
         gov._governor_tick(g)
         assert failed == [] and rig.pool._in_pool(segs[1])
         assert st.floor_prev is None
+
+
+def test_at_wired_limit_0_a_teardown_coming_back_is_no_floor_reclaim(rig):
+    """At wired limit 0 a peer segment's bytes read as unwired already, so
+    its teardown coming back moves the memory not wired by nothing. A dip
+    under the floor takes no peer segment for its deficit and does not
+    read as reclaimed: the stable breach holds, and no row fails."""
+    segs = [_peer_segment(rig, f"/peer{i}.gguf", 5) for i in range(2)]
+    g, _, failed = _governed(rig, segs, head_gb=100, kernel_gb=1.9,
+                             floor_gb=4.0, raised=False)
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        gov._governor_tick(g)
+        assert "kernel floor reclaim" not in gov._STATS["last_action"]
+        assert all(rig.pool._in_pool(e) for e in segs)
+        assert st.floor_prev is not None and failed == []
 
 
 @pytest.mark.parametrize("server", ["none", "own-models-only"])
