@@ -955,6 +955,21 @@ APP_KEYS_MISSING = ("the gmlx app has no local network keys for the cluster, and
 _APP_KEYS_MISSING_SAID = False
 
 
+def say_app_keys_missing(cluster: bool | None = None, out=None) -> None:
+    """Print :data:`APP_KEYS_MISSING` once per process where the gmlx.app
+    bundle is on disk without the Local Network keys and the cluster runs
+    on this Mac by ``cluster`` (``cluster.enabled``) and the pairing store.
+    It only reads: the bundle is never built or signed here."""
+    global _APP_KEYS_MISSING_SAID
+
+    if (_APP_KEYS_MISSING_SAID or sys.platform != "darwin"
+            or not procname.menubar_bundle_exists() or procname.cluster_keys_in_bundle()
+            or not procname._cluster_wanted(cluster)):
+        return
+    _APP_KEYS_MISSING_SAID = True
+    print(APP_KEYS_MISSING, file=sys.stdout if out is None else out)
+
+
 def refresh_menubar_bundle(cluster: bool | None = None, out=None) -> None:
     """Build the gmlx.app bundle again where it changed (see
     procname.menubar_bundle), for a server restart: a live menu bar skips
@@ -966,16 +981,11 @@ def refresh_menubar_bundle(cluster: bool | None = None, out=None) -> None:
     command and gmlx restart from a terminal build it. Where the cluster
     runs and the app lacks the keys, it says so once
     (:data:`APP_KEYS_MISSING`)."""
-    global _APP_KEYS_MISSING_SAID
-
     if sys.platform != "darwin" or not procname.menubar_bundle_exists():
         return
     out = sys.stdout if out is None else out
     if procname.runs_bundle():
-        if (not _APP_KEYS_MISSING_SAID and not procname.cluster_keys_in_bundle()
-                and procname._cluster_wanted(cluster)):
-            _APP_KEYS_MISSING_SAID = True
-            print(APP_KEYS_MISSING, file=out)
+        say_app_keys_missing(cluster, out=out)
         return
     had = procname.cluster_keys_in_bundle()
     procname.menubar_bundle(cluster)
