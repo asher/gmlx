@@ -268,19 +268,31 @@ _ANY_HOST = ("", "0.0.0.0", "::")
 _LOOPBACK = ("127.0.0.1", "localhost", "::1")
 
 
+def _families(host: str) -> set:
+    """The address families a server bound to ``host`` answers on, as
+    asyncio binds it: "::" and "::1" IPv6 alone, "0.0.0.0" and an IPv4
+    address IPv4 alone, "" and "localhost" both."""
+    if host in ("", "localhost"):
+        return {4, 6}
+    return {6} if ":" in host else {4}
+
+
 def _run_answers(run_host, host: str) -> int:
     """How well a runfile's bind ``run_host`` matches the ``host`` a
     status asked at: 3 the same, 2 another name of this Mac's loopback,
     1 a server bound to every address that answers there or one asked at
-    every address, 0 none."""
+    every address, 0 none. A status asked at every address reads
+    127.0.0.1, and a bind of one address family never answers the
+    other."""
     run_host = run_host or "127.0.0.1"
     if run_host == host:
         return 3
-    if run_host in _LOOPBACK and host in _LOOPBACK:
-        return 2
-    if run_host in _ANY_HOST and host in _ANY_HOST + _LOOPBACK:
-        return 1
-    return 1 if host in _ANY_HOST and run_host in _LOOPBACK else 0
+    asked = "127.0.0.1" if host in _ANY_HOST else host
+    if asked not in _LOOPBACK or not _families(run_host) & _families(asked):
+        return 0
+    if run_host in _LOOPBACK:
+        return 1 if host in _ANY_HOST else 2
+    return 1 if run_host in _ANY_HOST else 0
 
 
 def _restart_for(host: str, port: int) -> str:

@@ -1420,8 +1420,12 @@ def test_status_names_the_restart_the_pair_command_names(nodes, monkeypatch, cap
     ([{"host": "localhost", "port": 8080, "pid": 41}],
      "gmlx restart --host localhost --port 8080"),
     ([{"host": "0.0.0.0", "port": 8080, "pid": 40},
-      {"host": "::1", "port": 8080, "pid": 41, "managed_by": "launchd", "label": "x.gmlx"}],
-     f"launchctl kickstart -k gui/{os.getuid()}/x.gmlx")])
+      {"host": "localhost", "port": 8080, "pid": 41, "managed_by": "launchd",
+       "label": "x.gmlx"}],
+     f"launchctl kickstart -k gui/{os.getuid()}/x.gmlx"),
+    ([{"host": "::1", "port": 8080, "pid": 40, "managed_by": "launchd", "label": "x.gmlx"},
+      {"host": "0.0.0.0", "port": 8080, "pid": 41}],
+     "gmlx restart --host 0.0.0.0 --port 8080")])
 def test_status_names_the_restart_of_the_runfile_that_answers(nodes, monkeypatch, capsys,
                                                               _no_local_server, runs, how):
     """A server bound to every address or to another loopback name, asked
@@ -1444,6 +1448,28 @@ def test_status_names_the_restart_of_the_runfile_that_answers(nodes, monkeypatch
     server = json.loads(capsys.readouterr().out)["server"]
     assert server == {"url": "127.0.0.1:8080", "enabled": False,
                       "reason": "no peer is paired", "restart": how}
+
+
+@pytest.mark.parametrize("asked, runs, how", [
+    ("::1", [{"host": "127.0.0.1", "port": 8080, "pid": 40, "managed_by": "launchd",
+              "label": "x.gmlx"}, {"host": "0.0.0.0", "port": 8080, "pid": 41}],
+     cli._STOP_START),
+    ("::1", [{"host": "127.0.0.1", "port": 8080, "pid": 40},
+             {"host": "localhost", "port": 8080, "pid": 41}],
+     "gmlx restart --host localhost --port 8080"),
+    ("127.0.0.1", [{"host": "::", "port": 8080, "pid": 40}], cli._STOP_START),
+    ("0.0.0.0", [{"host": "::1", "port": 8080, "pid": 40},
+                 {"host": "127.0.0.1", "port": 8080, "pid": 41}],
+     "gmlx restart --port 8080")])
+def test_the_named_restart_never_crosses_address_families(monkeypatch, asked, runs, how):
+    """A server bound to one address family never answers a status asked
+    in the other, so its runfile is never the one named: with the server
+    at [::1]:8080 in a terminal, a service on 127.0.0.1:8080 is not the
+    restart status names."""
+    from gmlx.serve import lifecycle
+
+    monkeypatch.setattr(lifecycle, "classify_runs", lambda: (runs, []))
+    assert cli._restart_for(asked, 8080) == how
 
 
 def test_status_reads_a_reply_nested_too_deep_as_no_server(nodes, monkeypatch, capsys,
