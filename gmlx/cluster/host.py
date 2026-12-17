@@ -728,16 +728,25 @@ class SegmentHost:
                 raise SegmentOpError(Status.E_NOT_FOUND, f"no cache {h:#x} on this segment")
             hs.append(held)
         if op == Op.CACHE_MAKE:
-            return self._made(new, self._make(meta))
+            stamp = _cascade_of(meta)
+            held = self._make(meta)
+            out = self._made(new, held)
+            _restamp(held, stamp)
+            return out
         if op == Op.CACHE_TRIM:
             raise SegmentOpError(Status.E_REFUSED, "a remote segment's cache is not trimmed")
         target = hs[0]
         if op in (Op.CACHE_PREPARE, Op.CACHE_FINALIZE):
             self._each(target, op, meta)
         elif op == Op.CACHE_EXTEND:
+            stamp = _cascade_of(meta)
             self._extend(target, hs[1])
+            _restamp(target, stamp)
         elif op == Op.CACHE_FILTER:
-            self._filter(target, meta)
+            stamp = _cascade_of(meta)
+            if "rows" in meta or stamp is _NO_STAMP:
+                self._filter(target, meta)
+            _restamp(target, stamp)
         elif op == Op.CACHE_EXTRACT:
             row = _row(meta.get("row"), "row", target)
             caches = [_extract(c, row) for c in target.caches]
@@ -762,6 +771,8 @@ class SegmentHost:
 
     def _made(self, new: int | None, held: _Held) -> dict:
         assert new is not None
+        # Unstamped until the coordinator's stand-in sends its stamp.
+        _restamp(held, None)
         held.nbytes = _nbytes(held.caches)
         self.held[new] = held
         return {"handle": new, **_reply(held.caches, held.nbytes)}
@@ -891,6 +902,54 @@ def _clear_cache() -> None:
         mx.clear_cache()
     except Exception:  # noqa: S110 - cache release is advisory
         pass
+
+
+# The meta of a cache op that carries no ``cascade``.
+_NO_STAMP = object()
+
+
+def _cascade_of(meta: dict):
+    """The shared prefix length a cache op's ``cascade`` names for its
+    caches (``gmlx.upstream.cascade_sdpa``), None to clear the stamp, or
+    _NO_STAMP when the op carries none. Read before the op runs."""
+    if "cascade" not in meta:
+        return _NO_STAMP
+    p = meta["cascade"]
+    if p is None:
+        return None
+    from .cache import CASCADE_MAX_P
+
+    if not isinstance(p, int) or isinstance(p, bool) or not 0 < p <= CASCADE_MAX_P:
+        raise SegmentOpError(Status.E_PROTO, f"cascade names {p!r:.40}, not a prefix length")
+    return p
+
+
+def _restamp(held: _Held, p) -> None:
+    """Stamp each layer's cache with the prefix length ``p`` the
+    coordinator's caches share, as the engine stamps a whole model's, or
+    clear it for None. The row entries are empty: the coordinator keeps the
+    token bytes and sends the stamp each change leaves, so a change made
+    here alone only ever drops it. The coordinator sends only a length that
+    meets its own GMLX_CASCADE_MIN_P, so the stamp claims with no threshold
+    of this Mac's ("min_p" 0), and claims at the SDPA seams even when this
+    Mac's GMLX_CASCADE_SDPA is off: the coordinator's flag decides."""
+    if p is _NO_STAMP:
+        return
+    if p is not None:
+        from gmlx.upstream.cascade_sdpa import install_cascade_sdpa
+
+        install_cascade_sdpa(follower=True)
+    stamp = None if p is None else {"P": p, "tok": (b"",) * held.rows, "min_p": 0}
+    for c in held.caches:
+        if stamp is None:
+            d = getattr(c, "__dict__", None)
+            if d is not None:
+                d.pop("_gmlx_cascade", None)
+            continue
+        try:
+            c._gmlx_cascade = dict(stamp)
+        except (AttributeError, TypeError):
+            continue
 
 
 def _clonable(caches) -> bool:

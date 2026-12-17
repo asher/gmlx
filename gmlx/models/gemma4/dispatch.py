@@ -78,7 +78,7 @@ def scaled_dot_product_attention(queries, keys, values, cache=None,
                                  sinks)
         if out is not None:
             return out
-    if _CASCADE:
+    if _CASCADE or cascade_sdpa.follower_stamped(cache):
         out = cascade_sdpa._claim(queries, keys, values, cache, scale, mask,
                                   sinks)
         if out is not None:
