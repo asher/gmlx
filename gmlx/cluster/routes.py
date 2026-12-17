@@ -406,7 +406,7 @@ def _check_pin(model: str, path: str, rm, pins) -> None:
     from .cli import PinError
     from .errors import ClusterRefusal
     from .placement import model_spec
-    from .prepare import kept_here
+    from .prepare import kept_here, split_env
     from .segment import split
 
     why, drop_vision = kept_here(rm, env_for(rm), "always", path)
@@ -417,7 +417,8 @@ def _check_pin(model: str, path: str, rm, pins) -> None:
     spec = None
     if mmproj:
         try:
-            spec = _vision_spec(path, str(mmproj), getattr(rm, "rope_scaling", None))
+            spec = _vision_spec(path, str(mmproj), getattr(rm, "rope_scaling", None),
+                                split_env(env_for(rm), rm))
             if pins.cuts:
                 split(spec, pins.cuts)
         except (ClusterRefusal, ValueError) as e:
@@ -444,10 +445,10 @@ def _check_pin(model: str, path: str, rm, pins) -> None:
             raise PinError(f"cuts: {e}") from None
 
 
-def _vision_spec(path: str, mmproj: str, rope=None):
+def _vision_spec(path: str, mmproj: str, rope=None, env=None):
     """The ClusterSpec of the language model a split of ``path`` with the
     vision of ``mmproj`` runs, its config built under the model's rope
-    options ``rope`` as a split's make builds it. Raises ClusterRefusal
+    options ``rope`` and env window ``env`` as a split's make builds it. Raises ClusterRefusal
     when no split keeps that vision or its split cannot be built."""
     from gmlx.load.rope_scaling import override_scope
 
@@ -456,7 +457,7 @@ def _vision_spec(path: str, mmproj: str, rope=None):
 
     try:
         with override_scope(rope):
-            vision = vision_split(path, mmproj)
+            vision = vision_split(path, mmproj, env)
         if vision is None:
             raise ClusterRefusal(f"no split keeps the vision of {os.path.basename(mmproj)}")
         return spec_of(vision)[1]

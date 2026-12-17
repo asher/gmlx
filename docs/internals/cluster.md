@@ -1285,8 +1285,8 @@ says how the coordinator's load runs its sparse attention
 (`hop.msa_block`): `dense` under `GMLX_MSA_DISABLE=1`, and the identity
 and file name of the indexer sidecar it merges, which
 `GMLX_INDEXER_SIDECAR` may name, or none, each read from the model's
-env window before the process env, as its load reads them. Each Mac's load merges the
-sidecar beside its own copy under its own settings, and the identity
+env window before the process env, as its load reads them. Each Mac's
+load merges the sidecar beside its own copy under its own settings, and the identity
 covers the model alone, so the follower works out the same for its copy
 and refuses with `E_REFUSED` a LOAD whose `msa` differs in `dense` or in
 the sidecar's identity, naming both: one split runs one attention on
