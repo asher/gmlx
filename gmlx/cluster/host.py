@@ -600,7 +600,7 @@ class SegmentHost:
             if h.shape[0] != held.rows:
                 raise SegmentOpError(Status.E_PROTO, (
                     f"a hidden state of {h.shape[0]} rows for a cache of {held.rows}"))
-            self._admit(held.rows * self._kv_for(h.shape[1], held), "a FORWARD")
+            self._admit(self._grow_for(held, h.shape[1]), "a FORWARD")
         caches = held.caches if held is not None else None
         start, end = self.spec.start, self.spec.end
         aux = self.adapter.local_aux(trunk, h, caches, start, end, carry)
@@ -782,6 +782,30 @@ class SegmentHost:
         if not size or not held.nbytes:
             return 0
         return -(-held.nbytes * tokens // (size * max(1, held.rows)))
+
+    def _grow_for(self, held: "_Held", cols: int) -> int:
+        """The bytes a FORWARD of ``cols`` tokens adds to ``held``: by
+        ``SegmentSpec.kv_rates``, each entry's rows at the cache's tokens
+        plus ``cols`` less its rows now. A full window, a slab with room
+        and a fixed buffer already made add nothing. Without rates, as
+        :meth:`_kv_for` prices them."""
+        if cols <= 0:
+            return 0
+        rates = self.spec.kv_rates
+        if not rates:
+            return held.rows * self._kv_for(cols, held)
+        from gmlx.serve.mem_preflight import FixedRows, span_tokens
+
+        size = _size(held.caches)
+        made = held.nbytes > 0
+        grow = 0.0
+        for win, bpt in rates:
+            if isinstance(win, FixedRows):
+                if not made:
+                    grow += bpt * int(win)
+                continue
+            grow += bpt * (span_tokens(win, size + cols) - span_tokens(win, size))
+        return held.rows * int(grow)
 
     def _admit_op(self, op: Op, hs: list, meta: dict) -> None:
         """:meth:`_admit` of what ``op`` on the caches ``hs`` adds to the

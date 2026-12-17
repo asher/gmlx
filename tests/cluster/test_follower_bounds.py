@@ -121,6 +121,27 @@ def test_a_forward_past_the_room_is_refused_before_it_runs(follower, monkeypatch
     assert ran == [1]
 
 
+def test_a_decode_step_is_priced_by_what_grows_not_by_a_new_cache(follower):
+    """A hybrid or kvarn segment's rates hold buffers made in full at the
+    first token, slabs and windows. A decode step past the LOAD's room,
+    inside a headroom smaller than those, runs: it grows only the
+    unbounded KV. A step that opens a new slab is still priced."""
+    from gmlx.serve.mem_preflight import FixedRows, StepTokens
+
+    f = follower
+    mid, host, h = _cache(f, kv=0, headroom=4096)
+    host.spec.kv_rates = ((FixedRows(1), float(1 << 20)), (StepTokens(256), 4096.0),
+                          (4, float(1 << 16)), (None, 64.0))
+    width = host.dims[0]
+    step = P.Tensor.from_mx(mx.zeros((1, 1, width), mx.float16), P.ROLE_HIDDEN)
+    f.link.request(Op.FORWARD, model=mid, handle=h, tensors=[step])
+    long = P.Tensor.from_mx(mx.zeros((1, 300, width), mx.float16), P.ROLE_HIDDEN)
+    e = _refused(f.link, Op.FORWARD, model=mid, handle=h, tensors=[long])
+    assert e.status == Status.E_NO_ROOM and "FORWARD" in e.message
+    fresh = f.link.request(Op.CACHE_MAKE, model=mid).meta["handle"]
+    assert host.call(lambda: host._grow_for(host.held[fresh], 1)) >= 1 << 20
+
+
 def test_a_load_that_names_more_kv_room_than_this_mac_has_is_refused(follower,
                                                                     monkeypatch):
     f = follower
