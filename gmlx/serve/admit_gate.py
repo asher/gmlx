@@ -205,11 +205,17 @@ def _should_decline(gen) -> bool:
             projected, headroom, parts = peer
         # A join over the governed budget takes its shortfall from the
         # prompt cache pool first, also when it fits the working set: the
-        # governor would hold every join behind it.
-        elif (_evict_shortfall(gen, cands, projected)
-                or _fits_with_tables(projected, headroom, tables)):
-            _log_admit(gen, uids, deferred)
-            return False
+        # governor would hold every join behind it. When cover started an
+        # async peer-segment teardown for this join, defer until it lands
+        # rather than falling through to _fits_with_tables.
+        else:
+            from .governor import shortfall_waiting
+
+            if (_evict_shortfall(gen, cands, projected)
+                    or (not shortfall_waiting(gen, uids)
+                        and _fits_with_tables(projected, headroom, tables))):
+                _log_admit(gen, uids, deferred)
+                return False
 
     waited = max((deferred.get(u, 0.0) for u in uids), default=0.0)
     if waited > _defer_max_s():

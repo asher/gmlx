@@ -51,7 +51,7 @@ class Split:
     """A split model as installed: its adapter, its plan and the hop of
     each remote segment, in layer order."""
 
-    def __init__(self, owner, trunk, adapter, plan, hops):
+    def __init__(self, owner, trunk, adapter, plan, hops, *, costs=None):
         self.owner = owner
         self.trunk = trunk
         self.adapter = adapter
@@ -70,6 +70,14 @@ class Split:
         self.embeds_first = False
         p0 = plan.placements[0]
         self._shares = [_share(p, p0) for p in plan.placements[1:]]
+        if costs is not None:
+            from .placement import range_kv_costs
+
+            self._peer_kv_costs: list | None = [
+                range_kv_costs(costs, p.start, p.end) for p in plan.placements[1:]
+            ]
+        else:
+            self._peer_kv_costs = None
 
     # The forward.
 
@@ -140,6 +148,14 @@ class Split:
         return [(hop.peer, share, hop.headroom_bytes)
                 for hop, share in zip(self.hops, self._shares)]
 
+    def peer_kv_costs(self) -> list | None:
+        """``(peer, kv_costs, cache_bytes, headroom)`` for each follower when
+        per-layer KV costs were attached at install, else None."""
+        if self._peer_kv_costs is None:
+            return None
+        return [(hop.peer, entries, float(hop.cache_bytes), hop.headroom_bytes)
+                for hop, entries in zip(self.hops, self._peer_kv_costs)]
+
     def remote_bytes(self) -> int:
         """The bytes of the segments' caches on the followers, as their last
         forwards reported them."""
@@ -198,7 +214,7 @@ class Split:
             obj.__dict__.pop("_gmlx_split", None)
 
 
-def install(model, adapter, plan, hops) -> Split:
+def install(model, adapter, plan, hops, *, costs=None) -> Split:
     """Make ``model``, loaded with the coordinator's segment of ``plan``,
     run the whole split forward, through ``hops``: one loaded hop per
     remote placement of the plan, in order. Raises ValueError for a plan
@@ -220,7 +236,7 @@ def install(model, adapter, plan, hops) -> Split:
                              f"{seg.start}-{seg.end}")
     if "_gmlx_split" in model.__dict__ or "_gmlx_split" in trunk.__dict__:
         raise ValueError("this model is already split")
-    split = Split(model, trunk, adapter, plan, hops)
+    split = Split(model, trunk, adapter, plan, hops, costs=costs)
     object.__setattr__(trunk, "_gmlx_split", split)
     object.__setattr__(model, "_gmlx_split", split)
     trunk.__class__ = _trunk_class(type(trunk))

@@ -162,13 +162,19 @@ class SegmentSpec:
 
     @property
     def env(self) -> dict | None:
-        """The env window the load runs under: table setting and activation dtype."""
-        out: dict = {}
-        if self.tables is not None:
-            out["GMLX_STREAM_PLE"] = self.tables
+        """The env window the load runs under: table setting and activation dtype.
+        Resolves ``tables=None`` against ``SHELL_STREAM_PLE`` so concurrent
+        chat-build ``os.environ`` mutations never leak into follower pricing or
+        loads."""
+        from gmlx.config import SHELL_STREAM_PLE
+
+        out: dict = {
+            "GMLX_STREAM_PLE": (self.tables if self.tables is not None
+                                else (SHELL_STREAM_PLE or "")),
+        }
         if self.dtype is not None:
             out["GMLX_ACTIVATION_DTYPE"] = self.dtype
-        return out or None
+        return out
 
     @property
     def kind(self) -> str | None:
@@ -514,14 +520,24 @@ class SegmentHost:
 
     # The load.
 
-    def load(self) -> None:
-        self.call(self._load, phase="load")
+    def load(self, owner: object | None = None) -> None:
+        self.call(lambda: self._load(owner), phase="load")
 
-    def _load(self) -> None:
+    def _load(self, owner: object | None = None) -> None:
+        from gmlx.envflags import thread_env
+        from gmlx.gen.prefill_decay import set_thread_untracked_weights_owner
+        from gmlx.stream.table_stream import segment_table_context
+
         self._loading = True
+        if owner is not None:
+            set_thread_untracked_weights_owner(owner)
         try:
-            self._load_layers()
+            with (thread_env(self.spec.env),
+                  segment_table_context(self.spec.path, self.spec.tables)):
+                self._load_layers()
         finally:
+            if owner is not None:
+                set_thread_untracked_weights_owner(None)
             self._loading = False
 
     def _load_layers(self) -> None:
@@ -1121,16 +1137,25 @@ def _headroom() -> int | None:
     return node_memory_report()["headroom_bytes"]
 
 
+_FP16_KV_ENV = {
+    "KV_BITS": "",
+    "KV_QUANT_SCHEME": "",
+    "MAX_KV_SIZE": "",
+    "MLX_VLM_GGUF_SPECULATIVE": "0",
+}
+
+
 def _kv_rates(path: str, seg: Segment) -> tuple | None:
     """The KV cost entries of layers ``seg`` of the GGUF at ``path``, as
     the plan prices them (``placement._per_layer_kv``), with their share of
-    the entries no one layer owns; None when its header gives none."""
+    the entries no one layer owns; None when its header gives none. Always
+    priced fp16 regardless of ambient shell env or concurrent build windows."""
     from gmlx.serve import capacity
 
     from .placement import _per_layer_kv
 
     try:
-        priced = capacity.boot_costs(path)
+        priced = capacity.boot_costs(path, env=_FP16_KV_ENV)
         if priced is None:
             return None
         cfg, costs, _heads, _fp16 = priced

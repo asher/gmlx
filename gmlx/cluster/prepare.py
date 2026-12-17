@@ -81,12 +81,14 @@ __all__ = ["BACKOFF_MAX_S", "BACKOFF_S", "FALL_BACK_HOLD_S", "NeedsPeers", "Prep
 
 def split_env(env, spec) -> dict:
     """The env window a split's build loads under: ``env``, the model's,
-    with the automatic drafter off and no disk tier for the prefix cache.
-    Its price reads the same window."""
+    with the automatic drafter off, fp16 KV overrides and no disk tier for
+    the prefix cache. Its price reads the same window."""
     out = dict(env or {})
-    if getattr(spec, "speculative_auto", False):
-        out["MLX_VLM_GGUF_SPECULATIVE"] = "0"
+    out["MLX_VLM_GGUF_SPECULATIVE"] = "0"
     out["APC_DISK_PATH"] = ""
+    out["KV_BITS"] = ""
+    out["KV_QUANT_SCHEME"] = ""
+    out.setdefault("MAX_KV_SIZE", "")
     return out
 
 
@@ -240,7 +242,8 @@ class Prepared:
             raise ClusterRefusal(f"{os.path.basename(self.model_path)} has no cluster adapter")
         from .profile import head_layers
 
-        self.split = coordinator.install(model, adapter, self.plan, self.hops)
+        self.split = coordinator.install(model, adapter, self.plan, self.hops,
+                                         costs=self.priced.costs)
         self.split.head_layers = head_layers(self.priced.costs, self.local.end)
         self.split.embeds_first = self.vision is not None
         self.split.on_close = functools.partial(self.splits.learn, self)

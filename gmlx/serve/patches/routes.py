@@ -1380,7 +1380,8 @@ def _load_deferral(exc: BaseException):
     return None
 
 
-def spawn_preload_warm(model_id: str | None, extras=(), *, retain: bool = True):
+def spawn_preload_warm(model_id: str | None, extras=(), *, retain: bool = True,
+                       ready=None):
     """Background-load the preload set without blocking startup. With
     ``retain`` (a pinned primary), ``model_id`` keeps its busy hold for the
     process lifetime so it stays eviction-proof - the same effect mlx-vlm's
@@ -1400,6 +1401,12 @@ def spawn_preload_warm(model_id: str | None, extras=(), *, retain: bool = True):
     import threading
 
     def _run():
+        if ready is not None:
+            ready.wait()
+        else:
+            from .cluster import wait_cluster_ready
+
+            wait_cluster_ready()
         _warm_context_lengths()
         if model_id:
             try:

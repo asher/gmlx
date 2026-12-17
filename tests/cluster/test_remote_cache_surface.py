@@ -575,3 +575,48 @@ def test_warm_b1_split_minimax_m3_merge_refusal_falls_back_cleanly():
     seg.fail[Op.CACHE_MERGE] = Status.E_REFUSED
     merged, n = apc.make_warm_batch_exact_cache_multi([[warm]], prefix_lens=[16])
     assert merged is None and n == 0
+
+
+# H11: _exact_retirement skips remote clones for short sequences or disabled
+# exact cache, and clones each follower at most once when another follower declines.
+
+def test_exact_retirement_skips_short_sequences_and_avoids_double_clone_on_decline(caplog):
+    import logging
+
+    from gmlx.cache.snapshot import retirement_store
+
+    # (a) Short sequence (< exact_cache_min_tokens=16) and _exact_cache_max=0 send 0 CLONE RPCs.
+    seg = FakeSegment()
+    live = _live(seg, 8)
+    man = apc.APCManager(num_blocks=8, block_size=16)
+    n_ops = len(seg.ops)
+    assert retirement_store(man, "exact", list(range(8)), live) == 0
+    assert seg.ops[n_ops:] == []
+
+    man_off = apc.APCManager(num_blocks=8, block_size=16)
+    man_off._exact_cache_max = 0
+    live32 = _live(seg, 32)
+    n_ops = len(seg.ops)
+    assert retirement_store(man_off, "exact", list(range(32)), live32) == 0
+    assert seg.ops[n_ops:] == []
+
+    # (b) 3-node split: seg1 accepts, seg2 declines with E_NO_ROOM.
+    # Expects exactly one CACHE_CLONE on seg1, cleanup of seg1's clone, and no "unclonable" log.
+    seg1 = FakeSegment()
+    seg2 = FakeSegment()
+    r1 = RemoteSegmentCache(seg1, batch=True, left_padding=[0])
+    r2 = RemoteSegmentCache(seg2, batch=True, left_padding=[0])
+    seg1.forward(r1, 32)
+    seg2.forward(r2, 32)
+    seg2.fail[Op.CACHE_CLONE] = Status.E_NO_ROOM
+    caplog.set_level(logging.WARNING)
+    n1 = len(seg1.ops)
+    n2 = len(seg2.ops)
+    assert retirement_store(man, "exact", list(range(32)), [_batch_kv(1, 32), r1, r2]) == 0
+    gc.collect()
+    clones1 = [op for op, _, _ in seg1.ops[n1:] if op == "CACHE_CLONE"]
+    clones2 = [op for op, _, _ in seg2.ops[n2:] if op == "CACHE_CLONE"]
+    assert clones1 == ["CACHE_CLONE"]
+    assert clones2 == ["CACHE_CLONE"]
+    assert not any("unclonable" in r.getMessage() for r in caplog.records)
+

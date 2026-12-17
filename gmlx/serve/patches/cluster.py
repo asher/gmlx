@@ -91,6 +91,16 @@ _KEYS_NOTE = threading.local()
 # Held by a reload's look and the lifespan's stop. Reentrant: a SIGHUP
 # runs on the thread of the event loop, which may hold it.
 _RECHECK_LOCK = threading.RLock()
+# Signaled once cluster startup finishes or is skipped; starts set so
+# standalone preload calls without prepare_cluster do not block.
+_READY = threading.Event()
+_READY.set()
+
+
+def wait_cluster_ready(timeout: float | None = None) -> bool:
+    """Wait until server cluster startup has attached ``pool.splits`` or
+    determined the cluster is off."""
+    return _READY.wait(timeout)
 
 # The reasons the cluster is off that this module gives.
 STORE_UNREAD = "the pairing store could not be read; the server log says why"
@@ -613,24 +623,30 @@ def prepare_cluster(cfg, *, off: bool = False) -> None:
     _FOLLOW = serving.server_config() is cfg
     if off:
         _OFF = "serve --no-cluster"
+        _READY.set()
         return
+    _READY.clear()
     original = app.router.lifespan_context
 
     @contextlib.asynccontextmanager
     async def lifespan(app_):
         global _OFF, _LIVE, _RECHECK
-        on = _enabled(cfg)
-        if on:
-            await asyncio.to_thread(_start, cfg, live=_FOLLOW)
-            if _NODE is not None and _NODE.reason() is None:
-                # In the log, where the menu bar's start finds it.
-                await asyncio.to_thread(_note_app_keys, cfg, cfg.cluster, _KEYS_WHY_START)
-        else:
-            _OFF = off_reason(cfg)
-            # The environment is read once per process; the config and the
-            # store are read again at each reload.
-            _RECHECK = not cluster.off_by_env()
-        _LIVE = True
+        on = False
+        try:
+            on = _enabled(cfg)
+            if on:
+                await asyncio.to_thread(_start, cfg, live=_FOLLOW)
+                if _NODE is not None and _NODE.reason() is None:
+                    # In the log, where the menu bar's start finds it.
+                    await asyncio.to_thread(_note_app_keys, cfg, cfg.cluster, _KEYS_WHY_START)
+            else:
+                _OFF = off_reason(cfg)
+                # The environment is read once per process; the config and the
+                # store are read again at each reload.
+                _RECHECK = not cluster.off_by_env()
+            _LIVE = True
+        finally:
+            _READY.set()
         try:
             async with original(app_) as state:
                 yield state

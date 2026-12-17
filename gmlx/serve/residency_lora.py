@@ -342,8 +342,30 @@ class _LoraTurn:
                 self._book(owner, need)
                 self._publish()
                 return None
+            # Shedding or evicting above can lower the measured shortfall below
+            # ready peer snapshots (or an unfreed held table can leave a new
+            # shortfall after line 285 skipped them). Reclaim ready snapshots
+            # here and re-measure before falling through to _refusal.
+            want = need + unfreed
+            room = self._measured_room(owner, head, live)
+            budget_ok = (not self._budget
+                         or self._lora_resident(live) + want <= self._budget)
+            short_m = (want - room) if room is not None else 0
+            taken_m = (self._free_snaps(short_m, f"for {subject}")
+                       if budget_ok and 0 < short_m <= self._ready_snaps()
+                       else 0)
+            if not taken_m:
+                return self._refusal(owner, need, head, live, held, subject,
+                                     retry, beside, drained, unfreed=unfreed)
+        head = self._measured_lora_room()
+        with self._lock:
+            live = self._uploads()
+            if self._fits(owner, need + unfreed, head, live):
+                self._book(owner, need)
+                self._publish()
+                return None
             return self._refusal(owner, need, head, live, held, subject,
-                                 retry, beside, drained)
+                                 retry, beside, drained, unfreed=unfreed)
 
     def _shortfall(self, owner, need: int, head, live: int) -> int:
         """Under _lock: the bytes past the budget or the measured room."""
@@ -497,7 +519,7 @@ class _LoraTurn:
             "(POST /unload) to make room", retry)
 
     def _refusal(self, owner, need, head, live, held, subject, retry,
-                 beside, drained):
+                 beside, drained, *, unfreed: int = 0):
         """Under _lock, in the hold that found the turn short: raise the
         413 when no unload makes room, the 503 at once when no chat model
         in use holds the bytes and no busy segment drains for them, else
@@ -505,6 +527,7 @@ class _LoraTurn:
         entries the job holds are its own, never waited for. A drain
         holds the room the turn needs in ``drained`` (a box)."""
         budget = self._budget
+        want = need + unfreed
         es = list(self._entries.values())
         self._hopeless_413(budget, es, owner, beside, need + held, subject)
         own = self._own(owner, beside)
@@ -513,7 +536,7 @@ class _LoraTurn:
         chat = [e for e in es if id(e) not in ids and not e.pinned
                 and e.is_chat and e.busy > e.retained]
         resident = self._lora_resident(live)
-        if budget and resident + need > budget:
+        if budget and resident + want > budget:
             # The landed peer snapshots, then the idle entries this turn
             # can evict: chat and its worker's.
             idle = sum(self._entry_bytes(e) - self._ready_of(e) for e in es
@@ -521,8 +544,8 @@ class _LoraTurn:
                        and _mine(e, kind))
             freed = (self._ready_snaps() + idle
                      + sum(self._entry_bytes(e) for e in chat))
-            short = resident + need - budget
-            drain = (self._lora_drain(ids, short - freed, need, subject,
+            short = resident + want - budget
+            drain = (self._lora_drain(ids, short - freed, want, subject,
                                       idle=False)
                      if freed < short else [])
             freed += sum(self._entry_bytes(e) - self._ready_of(e)
@@ -538,23 +561,22 @@ class _LoraTurn:
             if freed < short or not (chat or drain):
                 raise err
             if drain and not drained[0]:
-                self._drain_held += need
-                drained[0] = need
+                self._drain_held += want
+                drained[0] = want
             return self._releases, err
         # The measured room is short: the budget passed in this hold.
-        # Measured room is room: past the chat models in use, the idle
-        # segments other Macs placed here go first, torn down at once,
-        # then the busy ones drain for what is left, and the turn waits
-        # for them.
+        # Measured room is room: idle peer segments go first even while a
+        # chat model is busy; busy peer segments drain when no chat model
+        # is waited on, and the turn waits for them.
         room = self._measured_room(owner, head, live)
-        if not chat and room is not None:
-            # The landed peer snapshots make part of it; the retry after
-            # the drain takes them.
-            rest = need - room - self._ready_snaps()
-            if (rest > 0 and self._lora_drain(ids, rest, need, subject)
+        if room is not None:
+            rest = want - room - self._ready_snaps()
+            if (rest > 0
+                    and self._lora_drain(ids, rest, want, subject,
+                                         idle=True, busy=not chat)
                     and not drained[0]):
-                self._drain_held += need
-                drained[0] = need
+                self._drain_held += want
+                drained[0] = want
         err = self._lora_503(subject, need, room or 0, retry, own,
                              measured=True)
         if not (chat or drained[0]):
@@ -562,17 +584,16 @@ class _LoraTurn:
         return self._releases, err
 
     def _lora_drain(self, ids, rest: int, need: int, subject: str, *,
-                    idle: bool = True) -> list:
+                    idle: bool = True, busy: bool = True) -> list:
         """Under _lock: the segments other Macs placed here that a turn
         ``rest`` bytes short takes, as a load does (``_drain_busy``):
         those draining already first, then with ``idle`` the idle ones,
-        torn down at once, then the busy ones least recently used first
-        until they cover ``rest``, each marked ``draining``. Empty, with
-        none marked, when they cannot cover it. The budget's caller counts
-        the idle entries itself (``idle`` False): only busy ones drain."""
+        torn down at once, then with ``busy`` the busy ones least recently
+        used first until they cover ``rest``, each marked ``draining``.
+        Empty, with none marked, when they cannot cover it."""
         return self._drain_busy(
             rest, f"to fit {need / 1e9:.1f} GB for {subject}", ids,
-            idle=idle)
+            idle=idle, busy=busy)
 
     def _late_503(self, owner, need: int, subject: str, retry: int, head,
                   beside=(), worker: bool = False) -> "LoraRefused":

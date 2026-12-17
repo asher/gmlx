@@ -748,6 +748,7 @@ _UNTRACKED_WEIGHTS: dict[object, float] = {}
 _UNTRACKED_OWNERS: dict[object, set] = {}
 _UNTRACKED_LOCK = threading.Lock()
 _WEIGHTS_OWNER: object | None = None
+_THREAD_WEIGHTS_OWNER = threading.local()
 _HEADROOM_FRACTION = 0.5
 
 
@@ -761,9 +762,17 @@ def set_untracked_weights_owner(owner: object | None) -> None:
     _WEIGHTS_OWNER = owner
 
 
+def set_thread_untracked_weights_owner(owner: object | None) -> None:
+    """Open (or close, with None) a thread-local untracked-weights owner
+    window so loads on their own thread (follower segments, image/video
+    encoders) never collide with the global chat-build window."""
+    _THREAD_WEIGHTS_OWNER.owner = owner
+
+
 def untracked_weights_owner() -> object | None:
     """The owner of the open ownership window, or None when none is open."""
-    return _WEIGHTS_OWNER
+    own = getattr(_THREAD_WEIGHTS_OWNER, "owner", None)
+    return own if own is not None else _WEIGHTS_OWNER
 
 
 def note_untracked_weights(nbytes: float, key: object = None) -> None:
@@ -778,10 +787,11 @@ def note_untracked_weights(nbytes: float, key: object = None) -> None:
     miniature."""
     if key is None:
         return
+    owner = untracked_weights_owner()
     with _UNTRACKED_LOCK:
         _UNTRACKED_WEIGHTS.setdefault(key, float(nbytes))
-        if _WEIGHTS_OWNER is not None:
-            _UNTRACKED_OWNERS.setdefault(key, set()).add(_WEIGHTS_OWNER)
+        if owner is not None:
+            _UNTRACKED_OWNERS.setdefault(key, set()).add(owner)
 
 
 def forget_untracked_weights(owner: object) -> None:
@@ -888,8 +898,9 @@ def _note_streamed_locked(nbytes: float, key: object, source: str,
     _STREAMED_TRACKED.setdefault(key, {}).setdefault(source, float(nbytes))
     if cap is not None:
         _STREAMED_CAP[key] = max(_STREAMED_CAP.get(key, 0.0), float(cap))
-    if window and _WEIGHTS_OWNER is not None:
-        _UNTRACKED_OWNERS.setdefault(key, set()).add(_WEIGHTS_OWNER)
+    owner = untracked_weights_owner()
+    if window and owner is not None:
+        _UNTRACKED_OWNERS.setdefault(key, set()).add(owner)
 
 
 def credit_streamed(key: object, nbytes: float, tracked: float,
@@ -994,8 +1005,9 @@ def _build_owners_locked(key: object, window: bool = True) -> list:
     the key's owners and, unless ``window`` is False, the open window's
     owner."""
     owners: set[object] = set(_UNTRACKED_OWNERS.get(key, ()))
-    if window and _WEIGHTS_OWNER is not None:
-        owners.add(_WEIGHTS_OWNER)
+    owner = untracked_weights_owner()
+    if window and owner is not None:
+        owners.add(owner)
     return [o for o in owners if o in _BUILD_CREDIT]
 
 

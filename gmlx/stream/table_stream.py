@@ -36,6 +36,7 @@ the tables resident and streams only the experts.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -301,6 +302,33 @@ def stream_ple_env(env=None) -> str:
 
 
 _FORCED = False
+_THREAD_STATE = threading.local()
+
+
+@contextlib.contextmanager
+def segment_table_context(path: str | None, tables: str | None):
+    """Per-thread table state for a follower segment load: clears any
+    stale forced/for-memory latch and sets the table hold for ``path``
+    according to ``tables`` without mutating process-wide globals."""
+    prev_forced = getattr(_THREAD_STATE, "forced", None)
+    prev_mem = getattr(_THREAD_STATE, "for_memory", None)
+    prev_hold = getattr(_THREAD_STATE, "hold_allowed", None)
+    _THREAD_STATE.forced = False
+    if isinstance(path, str) and path:
+        key = _key(path)
+        mem = dict(prev_mem) if prev_mem else {}
+        mem[key] = False
+        _THREAD_STATE.for_memory = mem
+        if tables is not None:
+            hold = dict(prev_hold) if prev_hold else {}
+            hold[key] = (tables == "memory")
+            _THREAD_STATE.hold_allowed = hold
+    try:
+        yield
+    finally:
+        _THREAD_STATE.forced = prev_forced
+        _THREAD_STATE.for_memory = prev_mem
+        _THREAD_STATE.hold_allowed = prev_hold
 
 
 def force_table_stream(on: bool = True) -> None:
@@ -335,7 +363,13 @@ def stream_tables_for_memory(path: str, on: bool = True) -> None:
 def tables_for_memory(path: str | None) -> bool:
     """Whether the check before the load latched the table-only step for
     ``path`` (``stream_tables_for_memory``)."""
-    return bool(path) and _key(path) in _FOR_MEMORY
+    if not path:
+        return False
+    key = _key(path)
+    tl = getattr(_THREAD_STATE, "for_memory", None)
+    if tl is not None and key in tl:
+        return bool(tl[key])
+    return key in _FOR_MEMORY
 
 
 # Real paths of the GGUFs whose next load may hold its tables in memory
@@ -357,7 +391,13 @@ def allow_table_hold(path: str, on: bool = True) -> None:
 def table_hold_allowed(path: str | None) -> bool:
     """Whether the check before the load latched the hold for ``path``
     (``allow_table_hold``)."""
-    return bool(path) and _key(path) in _HOLD_ALLOWED
+    if not path:
+        return False
+    key = _key(path)
+    tl = getattr(_THREAD_STATE, "hold_allowed", None)
+    if tl is not None and key in tl:
+        return bool(tl[key])
+    return key in _HOLD_ALLOWED
 
 
 def rule_arch(arch: str | None, path: str | None,
@@ -497,7 +537,7 @@ def _selected(tbytes: int, total_bytes: int, budget: int | None,
         return False
     if not tbytes:
         return False
-    if ple == "1" or force_stream or _FORCED:
+    if ple == "1" or force_stream or _is_forced():
         return True
     if tables_bring_under(total_bytes, tbytes, budget, env, arch):
         return True
@@ -506,9 +546,16 @@ def _selected(tbytes: int, total_bytes: int, budget: int | None,
     return env_bool("GMLX_STREAM_PLE_COMPOSE", True, env)
 
 
+def _is_forced() -> bool:
+    tl = getattr(_THREAD_STATE, "forced", None)
+    if tl is not None:
+        return bool(tl)
+    return _FORCED
+
+
 def latched() -> bool:
     """Whether a stream flag latched table streaming for the next load."""
-    return _FORCED
+    return _is_forced()
 
 
 # Real paths of the GGUFs whose loads the caller follows with the table
@@ -562,7 +609,7 @@ def tables_stream_for_sure(path: str | None, env=None,
             or not env_bool("GMLX_STREAM_PLE_COMPOSE", True, env)):
         return False
     if latched is None:
-        latched = _FORCED
+        latched = _is_forced()
     if forced or latched or tables_for_memory(path):
         return True
     from gmlx.serve.capacity import gathered_table_bytes
@@ -1584,7 +1631,7 @@ def warm_touch_exclusions(model, total_bytes: int, budget: int | None,
                 if a is not None:
                     out.add(id(a))
     modules = getattr(model, "modules", None)
-    if _FORCED and callable(modules):
+    if _is_forced() and callable(modules):
         from mlx.utils import tree_flatten
 
         from gmlx.load.modules import switch_layer_types

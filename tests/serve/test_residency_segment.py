@@ -802,3 +802,118 @@ def test_a_failed_table_drop_takes_peer_bytes_before_a_model_of_this_mac(
         assert seg.gone.is_set()
     pool.release(held)
 
+
+# H8 & H9: Stale forced table-stream globals do not leak into segment pricing
+# or builds, and concurrent _build_segment isolates GMLX_STREAM_PLE, table hold,
+# and untracked weights ownership to the segment's thread.
+
+def test_stale_forced_table_stream_does_not_leak_into_segment_pricing_or_build(
+        monkeypatch):
+    from gmlx.cluster import segment as _seg
+    from gmlx.load import headerscan
+    from gmlx.stream import table_pread as tp
+    from gmlx.stream import table_stream as ts
+
+    seen_latched: list = []
+
+    def fake_deferred(shards, arch, *a, **kw):
+        seen_latched.append(kw.get("latched"))
+        return {}
+
+    monkeypatch.setattr(tp, "deferred_tables", fake_deferred)
+    monkeypatch.setattr(
+        headerscan, "scan_gguf",
+        lambda path, array_limit=0: SimpleNamespace(
+            kv={"general.architecture": "llama"},
+            tensors=[SimpleNamespace(name="blk.2.attn_q.weight", nbytes=1000)],
+        ),
+    )
+    ts.force_table_stream(True)
+    ts.stream_tables_for_memory("/stale.gguf", True)
+    try:
+        # segment.held_bytes ignores stale process-global _FORCED (latched=False).
+        assert _seg.held_bytes(["/stale.gguf"], _seg.Segment(2, 4, 4)) == 1000
+        assert seen_latched == [False]
+
+        # Inside _build_segment's loader, latched() and tables_for_memory() are False
+        # while the process-global _FORCED outside remains True.
+        inside: dict = {}
+
+        def loader(spec):
+            inside["latched"] = ts.latched()
+            inside["for_memory"] = ts.tables_for_memory(spec.path)
+            return SimpleNamespace(), _Layers()
+
+        _, pool, _ = make_pool(64, {})
+        spec = SegmentSpec(
+            path="/stale.gguf", identity="ab" * 32, segment=Segment(2, 4, 4),
+            model_type="llama", weight_bytes=GB, kv_bytes=0, loader=loader,
+        )
+        entry = pool.acquire("/stale.gguf", None, SEGMENT_KIND,
+                             cache_key_extra=(2, 4), build_spec=spec)
+        pool.release(entry)
+        assert inside == {"latched": False, "for_memory": False}
+        assert ts.latched() is True
+    finally:
+        ts.force_table_stream(False)
+        ts.stream_tables_for_memory("/stale.gguf", False)
+
+
+def test_build_segment_isolates_env_table_hold_and_weights_owner_per_thread(
+        monkeypatch):
+    import os
+
+    from gmlx.stream import table_stream as ts
+
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    for name in ("_UNTRACKED_WEIGHTS", "_UNTRACKED_OWNERS"):
+        monkeypatch.setattr(pd, name, {})
+    monkeypatch.setattr(pd, "_WEIGHTS_OWNER", None)
+
+    entered = threading.Event()
+    release = threading.Event()
+    inside: dict = {}
+
+    def loader(spec):
+        inside["ple"] = ts.stream_ple_env()
+        inside["hold"] = ts.table_hold_allowed(spec.path)
+        pd.note_untracked_weights(1234, key=("seg", spec.path))
+        entered.set()
+        assert release.wait(30)
+        return SimpleNamespace(), _Layers()
+
+    _, pool, _ = make_pool(64, {})
+    spec = SegmentSpec(
+        path="/iso.gguf", identity="cd" * 32, segment=Segment(2, 4, 4),
+        model_type="llama", weight_bytes=GB, kv_bytes=0, tables="memory",
+        loader=loader,
+    )
+    box: dict = {}
+
+    def run():
+        box["entry"] = pool.acquire("/iso.gguf", None, SEGMENT_KIND,
+                                    cache_key_extra=(2, 4), build_spec=spec)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    try:
+        assert entered.wait(30)
+        # Concurrent threads must not observe segment env, hold, or weights owner.
+        assert "GMLX_STREAM_PLE" not in os.environ
+        assert ts.stream_ple_env() == ""
+        assert ts.table_hold_allowed("/iso.gguf") is False
+        pd.note_untracked_weights(5678, key=("other", "/enc.gguf"))
+        assert ("/iso.gguf", None, SEGMENT_KIND, 2, 4) not in pd._UNTRACKED_OWNERS.get(
+            ("other", "/enc.gguf"), set())
+    finally:
+        release.set()
+        t.join(30)
+    entry = box["entry"]
+    assert inside == {"ple": "memory", "hold": True}
+    assert entry.cache_key in pd._UNTRACKED_OWNERS.get(("seg", "/iso.gguf"), set())
+    pool.release(entry)
+    pool.evict(entry.cache_key)
+    # Segment eviction forgets only segment weights, not concurrent encoder weights.
+    assert ("other", "/enc.gguf") in pd._UNTRACKED_WEIGHTS
+
+

@@ -114,20 +114,6 @@ def _names(entries) -> str:
                      f"{e.cache_key[3]}-{e.cache_key[4]}" for e in entries)
 
 
-def _hold_tables(model_path, tables):
-    """Under the LOAD's table setting ``tables``, latch for the segment's
-    load whether it may hold its tables in memory: the gate it passed
-    priced them so under ``memory`` (``table_stream.allow_table_hold``).
-    Returns what puts the latch back, or None with no setting."""
-    if tables is None or not isinstance(model_path, str):
-        return None
-    from gmlx.stream.table_stream import allow_table_hold, table_hold_allowed
-
-    before = table_hold_allowed(model_path)
-    allow_table_hold(model_path, tables == "memory")
-    return lambda: allow_table_hold(model_path, before)
-
-
 class _Snap:
     """One peer snapshot on a segment: its handle and bytes, and whether
     its clone has landed. One whose clone runs is never taken."""
@@ -415,22 +401,23 @@ class _Segments:
         return drain
 
     def _drain_busy(self, rest: float, why: str, ids=frozenset(), *,
-                    idle: bool = True) -> list:
+                    idle: bool = True, busy: bool = True) -> list:
         """The segments other Macs placed here, past those whose ids are
         in ``ids``, that cover ``rest`` bytes, each marked ``draining``
         and logged with ``why``. Empty, with none marked, when they cannot
         cover it. Takes _lock. The segments draining already count first,
         as their bytes come free whatever this marks. With ``idle`` the
         idle segments go next, each torn down at once on a thread of its
-        own, and only then the busy ones (a caller that counts idle
-        entries itself passes False, and only busy ones go). Each kind
-        goes least recently used first, and each segment counts its bytes
-        past its landed snapshots, which its caller takes first."""
+        own, and with ``busy`` the busy ones follow (a caller that counts
+        idle entries itself passes ``idle=False``, and one that only takes
+        idle segments while a chat model is busy passes ``busy=False``).
+        Each kind goes least recently used first, and each segment counts
+        its bytes past its landed snapshots, which its caller takes first."""
         with self._lock:
             drain, got = [], 0
             for e in sorted((e for e in self._entries.values()
                              if e.kind == SEGMENT_KIND
-                             and (e.busy > 0 or idle)
+                             and ((e.busy > 0 and busy) or (e.busy == 0 and idle))
                              and not e.pinned and id(e) not in ids),
                             key=lambda e: (not e.draining, e.busy > 0,
                                            _victim_order(e))):
@@ -1192,35 +1179,25 @@ class _Segments:
                        build_spec=None) -> _Entry:
         """Gate the segment's bytes, then load its layers on a thread of its
         own. A gate's refusal is SegmentNoRoom. What the load registers as
-        untracked weight bytes is the entry's, as a chat build's is: its
-        teardown forgets them, and so does a load that fails."""
+        untracked weight bytes is attributed thread-locally to ``cache_key``
+        on the segment's thread, so concurrent loads and workers see no
+        process-global mutation; its teardown or a failed load forgets them."""
         from gmlx.cluster.host import SegmentHost
-        from gmlx.gen.prefill_decay import (forget_untracked_weights,
-                                            set_untracked_weights_owner)
+        from gmlx.gen.prefill_decay import forget_untracked_weights
 
         try:
             self._gate(footprint, model_path)
         except RuntimeError as e:
             raise SegmentNoRoom(str(e)) from e
         host = SegmentHost(build_spec)
-        # The window reaches the segment's thread as a chat build's reaches
-        # the engine's; the build lock keeps one open at a time.
-        set_untracked_weights_owner(cache_key)
-        saved_env = self._apply_env(getattr(build_spec, "env", None))
-        held = _hold_tables(model_path, getattr(build_spec, "tables", None))
         try:
-            host.load()
+            host.load(owner=cache_key)
         except BaseException:
             try:
                 host.stop()
             finally:
                 forget_untracked_weights(cache_key)
             raise
-        finally:
-            set_untracked_weights_owner(None)
-            self._restore_env(saved_env)
-            if held is not None:
-                held()
         entry = self._new_entry(cache_key, model_path, footprint, ttl,
                                 kind=SEGMENT_KIND, segment=host)
         host.snapshot_room = SnapshotRoom(self, entry)

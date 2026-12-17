@@ -165,11 +165,12 @@ def _join(rig, projected_gb, free_gb, store=None, segs=(), prompt=None,
     snaps0 = store.nbytes() if store is not None else 0
     prompt0 = prompt.held if prompt is not None else 0
     box = SimpleNamespace(projected=projected_gb * GB,
-                          gate_head=gate_head_gb * GB)
+                          gate_head=gate_head_gb * GB,
+                          free=free_gb * GB)
 
     def head():
         back = sum(e.footprint for e in segs if e.gone.is_set())
-        return (free_gb * GB + back
+        return (box.free + back
                 + snaps0 - (store.nbytes() if store is not None else 0)
                 + prompt0 - (prompt.held if prompt is not None else 0))
 
@@ -373,6 +374,7 @@ def test_the_wait_ends_with_its_join_and_the_next_join_starts_fresh(rig, route):
         elif route == "lone":
             g._generation_batch = FakeBatch([], [])
         else:
+            box.free = 8 * GB
             box.gate_head = 8 * GB
         _pass(rig, g)
         assert g.admitted == [1]
@@ -1479,3 +1481,27 @@ def test_a_segment_taken_after_its_snapshot_counts_the_snapshot_once(rig):
         go.set()
         _landed()
     assert cm.peer_pending_bytes() == 0
+
+
+# H6: When a join fits raw headroom (projected <= gate_head) yet exceeds the
+# governed ceiling and starts an async peer segment teardown, admit_gate must
+# defer until the teardown lands instead of admitting immediately.
+
+def test_a_join_over_governed_budget_fitting_raw_headroom_waits_for_peer_teardown(rig):
+    _, segs = _peers(rig, segs=(4,))
+    # projected 3 GB <= gate_head 5 GB, while governor free is 1 GB (2 GB short).
+    g, _ = _join(rig, 3, 1, segs=segs, gate_head_gb=5.0)
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        _pass(rig, g)
+        assert g.admitted == []
+        assert st.shortfall_pending == {1}
+        assert gov.shortfall_waiting(g, [1])
+        assert not rig.pool._in_pool(segs[0])
+        _pass(rig, g)
+        assert g.admitted == []
+    assert segs[0].gone.is_set()
+    _pass(rig, g)
+    assert g.admitted == [1]
+    assert st.shortfall_pending is None
+    assert not gov.shortfall_waiting(g, [1])

@@ -228,3 +228,68 @@ def test_a_measure_that_finds_a_clear_running_waits_for_it(monkeypatch):
     second.join(30)
     assert got == {"first": (True, ["cleared"]), "second": (False, ["cleared"])}
     assert memory.clear_if_dirty() is False and done == ["cleared"]
+
+
+# H4: Hybrid state-only coordinators and window-skewed splits price each
+# follower directly from its own layers' KV costs.
+
+def test_split_admission_prices_state_only_coordinator_and_deep_window_skew(
+        bound, monkeypatch):
+    import mlx.core as mx
+
+    import gmlx.serve.memory as sm
+    from gmlx.cache.kv_cache import ArraysCache, BatchRotatingKVCache
+    from gmlx.serve.mem_preflight import FixedRows
+    from test_admit_gate import FakeBatch, FakeGen, _pending
+
+    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+
+    # Part 1: State-only coordinator (ArraysCache only, no KV layers) + full-attention follower.
+    state_cache = ArraysCache(size=2)
+    state_cache[0] = mx.zeros((1, 8, 64), mx.float16)
+    remote = SimpleNamespace(cluster_remote=True)
+    g = FakeGen(rows=1)
+    g._generation_batch = FakeBatch([100], [state_cache, remote])
+
+    class _PricedSplit(_Split):
+        def __init__(self, peers, kv_costs):
+            super().__init__(peers)
+            self._kv_costs = kv_costs
+
+        def peer_kv_costs(self):
+            return list(self._kv_costs)
+
+    split = _PricedSplit(
+        [("beta", 1.0, 50e6)],
+        [("beta", ((None, 4096.0), (FixedRows(1), 1024.0)), 500_000, 50e6)],
+    )
+    monkeypatch.setattr(g.model, "_gmlx_split", split, raising=False)
+    verdict = sm.project_admission(g, [_pending(2, 300, 200)])
+    assert verdict is not None
+    assert g._kq_admit_kv_rates == {} and g._kq_admit_state_only is True
+    assert verdict.peer is not None
+    theirs, room, named = verdict.peer
+    # width=2, tokens=500 -> beta total = 2 * (4096 * 500 + 1024 * 1) = 4,098,048 - 500,000 live
+    assert room == 50e6 and named.endswith(" on beta")
+    assert theirs >= 3_598_048.0
+
+    # Part 2: Sliding-only coordinator (window=128) + full-attention follower across deep context.
+    monkeypatch.setattr(pd, "score_transient_bytes", lambda *a, **k: 0.0)
+    rot = BatchRotatingKVCache(max_size=128, left_padding=[0])
+    k = mx.zeros((1, 2, 128, 16), mx.float16)
+    rot.update_and_fetch(k, k)
+    g2 = FakeGen(rows=1)
+    g2._generation_batch = FakeBatch([128], [rot, remote])
+    split2 = _PricedSplit(
+        [("beta", 1.0, 500e6)],
+        [("beta", ((None, 2048.0),), 0, 500e6)],
+    )
+    monkeypatch.setattr(g2.model, "_gmlx_split", split2, raising=False)
+    short_v = sm.project_admission(g2, [_pending(2, 64, 64)])
+    deep_v = sm.project_admission(g2, [_pending(2, 2000, 2000)])
+    assert short_v is not None and deep_v is not None
+    assert short_v.peer is not None and deep_v.peer is not None
+    # Coordinator is sliding-window capped at 128, while follower scales linearly to 4000 tokens.
+    assert deep_v[0] == pytest.approx(short_v[0])
+    assert deep_v.peer[0] - short_v.peer[0] == pytest.approx(2 * 2048.0 * (4000 - 128))
+

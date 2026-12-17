@@ -3679,9 +3679,6 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
             extras.append(m)
     if preload or extras:
         os.environ.pop("MLX_VLM_PRELOAD_MODEL", None)
-        patches.spawn_preload_warm(preload, extras, retain=preload_pinned)
-        if extras:
-            print(f"[server] preload: warming {', '.join(extras)} in background")
 
     # Record what code this server actually booted with. The launcher stamps
     # at spawn, but launchd respawns bypass it (login, crash recovery); the
@@ -3707,8 +3704,13 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     from .patches.session_sockets import prepare_session_sockets
     prepare_session_sockets(host, port)
     # Paired Macs reach this one on its cluster listener while it serves.
+    # Register before spawning preload warm so preload waits for pool.splits.
     from .patches.cluster import prepare_cluster
     prepare_cluster(cfg, off=bool(getattr(a, "no_cluster", False)))
+    if preload or extras:
+        patches.spawn_preload_warm(preload, extras, retain=preload_pinned)
+        if extras:
+            print(f"[server] preload: warming {', '.join(extras)} in background")
 
     loop = "uvloop" if _has_uvloop() else "auto"
     _serve_uvicorn("gmlx._vendor.mlx_vlm.server:app", host=host, port=port,

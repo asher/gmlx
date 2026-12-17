@@ -941,3 +941,105 @@ def test_the_fall_back_hold_keeps_only_the_files_inside_it(macs, monkeypatch):
     now[0] += prepare.FALL_BACK_HOLD_S
     assert not splits.held_back(prepare.Prepared(splits, macs.path, "auto", None))
     assert splits._held == {}
+
+
+# H5: spawn_preload_warm waits until prepare_cluster's lifespan attaches
+# pool.splits before loading a preloaded/pinned cluster: always model.
+
+def test_preload_warm_waits_for_cluster_lifespan_before_loading(monkeypatch):
+    import asyncio
+    import contextlib
+    import importlib
+
+    from gmlx.serve.patches import cluster as cp
+    from gmlx.serve.patches import routes
+
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
+    orig_lifespan = app.router.lifespan_context
+    pool = SimpleNamespace(splits=None)
+    monkeypatch.setattr(
+        importlib.import_module("gmlx._vendor.mlx_vlm.server"),
+        "_kq_residency_pool", pool, raising=False,
+    )
+    started = threading.Event()
+    proceed = threading.Event()
+    loaded = threading.Event()
+    seen: list = []
+
+    def fake_start(cfg, *, live=None):
+        started.set()
+        assert proceed.wait(30)
+        pool.splits = SimpleNamespace(ready=True)
+
+    monkeypatch.setattr(cp, "_enabled", lambda cfg: True)
+    monkeypatch.setattr(cp, "_start", fake_start)
+    monkeypatch.setattr(cp, "stop_cluster", lambda: None)
+    monkeypatch.setattr(cp, "_NODE", None)
+    monkeypatch.setattr(routes, "_warm_context_lengths", lambda: None)
+    monkeypatch.setattr(
+        routes, "_load_resident",
+        lambda mid, images=True: (seen.append((mid, pool.splits)), loaded.set()) and None,
+    )
+
+    @contextlib.asynccontextmanager
+    async def noop_lifespan(a):
+        yield
+
+    app.router.lifespan_context = noop_lifespan
+    cfg = SimpleNamespace(cluster=SimpleNamespace(enabled=True))
+    try:
+        cp.prepare_cluster(cfg)
+        t = routes.spawn_preload_warm("pinned-always", retain=False)
+
+        async def run_lifespan():
+            async with app.router.lifespan_context(app):
+                assert loaded.wait(30)
+
+        async def drive():
+            task = asyncio.create_task(run_lifespan())
+            await asyncio.to_thread(started.wait, 30)
+            # Preload must still be waiting while cluster startup has not finished.
+            assert seen == [] and pool.splits is None
+            proceed.set()
+            await task
+
+        asyncio.run(drive())
+        t.join(30)
+        assert not t.is_alive()
+        assert len(seen) == 1 and seen[0][0] == "pinned-always" and seen[0][1] is pool.splits
+    finally:
+        proceed.set()
+        app.router.lifespan_context = orig_lifespan
+        cp._READY.set()
+
+
+# H7: Split coordinator latches allow_table_hold for tables: memory after _gate
+# and _clear_table_step clears any stale guard_resident_wire latch.
+
+def test_split_coordinator_latches_table_hold_for_memory_and_clears_guarded_wire(
+        macs, short, monkeypatch):
+    from gmlx.serve import residency_build as rb
+    from gmlx.stream import table_stream as ts
+
+    m = macs
+    ts.guard_resident_wire(m.path, True)
+    assert ts.resident_wire_guarded(m.path) is True
+    seen: list = []
+    real_load_chat = m.alpha.pool._load_chat
+
+    def spy_load_chat(cache_key, model_path, *args, **kwargs):
+        seen.append((ts.table_hold_allowed(model_path),
+                     ts.resident_wire_guarded(model_path)))
+        return real_load_chat(cache_key, model_path, *args, **kwargs)
+
+    monkeypatch.setattr(m.alpha.pool, "_load_chat", spy_load_chat)
+    try:
+        entry = m.alpha.acquire(
+            m.path, Spec(), env={"GMLX_STREAM_PLE": "memory"})
+        assert entry.split is not None
+        assert seen == [(True, False)]
+        assert ts.table_hold_allowed(m.path) is False
+        assert ts.resident_wire_guarded(m.path) is False
+    finally:
+        rb._clear_table_step(m.path)
+

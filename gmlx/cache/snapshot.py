@@ -3418,13 +3418,43 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
                       "the replayable prefix %d", max_len)
             return 0
         ids = ids[:max_len]
+    if len(ids) < getattr(manager, "exact_cache_min_tokens", 1):
+        return 0
+    exact_max = getattr(manager, "_exact_cache_max", None)
+    disk = getattr(manager, "disk", None)
+    if exact_max is not None and exact_max <= 0 and disk is None:
+        return 0
+    has_remote = any(getattr(c, "cluster_remote", False) for c in snap)
+    if has_remote:
+        # Remote stand-ins cannot spill to disk; check local retention before
+        # issuing follower CACHE_CLONE RPCs so unretained stores do not
+        # allocate or evict peer snapshots on followers.
+        if exact_max is not None and exact_max <= 0:
+            return 0
+        if hasattr(manager, "memory_max_bytes") and hasattr(manager, "_make_room"):
+            size = _apc._cache_nbytes(snap)
+            if size > manager.memory_max_bytes:
+                with manager.lock:
+                    manager.stats.memory_skips += 1
+                return 0
+            if not manager._make_room(size, retain_bytes=size):
+                manager._make_room()
+                with manager.lock:
+                    manager.stats.memory_skips += 1
+                return 0
     pending: list = []
-    entry = [_apc._clone_cache_entry_for_apc(
-        c, min_capacity_tokens=None, eval_targets=pending) for c in snap]
-    if any(c is None for c in entry):
-        # The tier's own clone declines the row too, and books the reject.
-        stored = manager.store_exact_cache(ids, snap, extra_hash=extra_hash)
-        return len(ids) if stored else 0
+    entry = []
+    for c in snap:
+        cloned = _apc._clone_cache_entry_for_apc(
+            c, min_capacity_tokens=None, eval_targets=pending)
+        if cloned is None:
+            if has_remote:
+                del entry, pending
+                return 0
+            # The tier's own clone declines the row too, and books the reject.
+            stored = manager.store_exact_cache(ids, snap, extra_hash=extra_hash)
+            return len(ids) if stored else 0
+        entry.append(cloned)
     del snap
     if manager.store_exact_cache(ids, entry, extra_hash=extra_hash,
                                  materialize=pending):

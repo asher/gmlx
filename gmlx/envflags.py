@@ -5,8 +5,28 @@ default, not crash an import or a serve boot with a bare ValueError.
 """
 from __future__ import annotations
 
+import contextlib
 import os
+import threading
 import warnings
+
+_THREAD_ENV = threading.local()
+
+
+@contextlib.contextmanager
+def thread_env(overlay):
+    """Apply per-thread environment overrides without mutating ``os.environ``."""
+    if not overlay:
+        yield
+        return
+    prev = getattr(_THREAD_ENV, "env", None)
+    merged = dict(prev) if prev else {}
+    merged.update({k: str(v) for k, v in overlay.items()})
+    _THREAD_ENV.env = merged
+    try:
+        yield
+    finally:
+        _THREAD_ENV.env = prev
 
 
 def env_int(name: str, default: int) -> int:
@@ -24,7 +44,8 @@ def env_float(name: str, default: float) -> float:
 
 
 def env_choice(name: str, default: str, choices: tuple[str, ...]) -> str:
-    val = os.environ.get(name, default).strip().lower()
+    raw = env_value(name)
+    val = (default if raw is None else raw).strip().lower()
     return val if val in choices else default
 
 
@@ -34,9 +55,13 @@ _BOOL_FALSE = frozenset(("0", "false", "no", "off", ""))
 
 def env_value(name: str, overlay=None) -> str | None:
     """The variable's value, from a per-model ``overlay`` mapping first
-    (the env window a serve build applies), else from ``os.environ``."""
+    (the env window a serve build applies), then thread-local overrides,
+    else from ``os.environ``."""
     if overlay and name in overlay:
         return str(overlay[name])
+    tl = getattr(_THREAD_ENV, "env", None)
+    if tl and name in tl:
+        return str(tl[name])
     return os.environ.get(name)
 
 

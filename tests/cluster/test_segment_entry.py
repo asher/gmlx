@@ -1384,3 +1384,35 @@ def test_closing_the_hosting_unloads_its_segments_and_counts_no_peer_bytes(follo
     assert _segments(f.pool) == [] and seg.gone.is_set()
     assert f.pool.idle_segment_bytes() == 0 and cm.peer_reclaimable_bytes() == 0
     assert cm.snapshot_store() is None
+
+
+# H9: KV_BITS / KV_QUANT_SCHEME in os.environ must not skew split_env or
+# follower host._kv_rates away from fp16 KV pricing.
+
+def test_kv_bits_in_os_environ_does_not_skew_split_env_or_follower_kv_rates(
+        gguf, monkeypatch):
+    from gmlx.cluster import host as cluster_host
+    from gmlx.cluster import prepare
+    from gmlx.cluster.segment import Segment
+
+    path, _ident = gguf
+    monkeypatch.delenv("KV_BITS", raising=False)
+    monkeypatch.delenv("KV_QUANT_SCHEME", raising=False)
+    monkeypatch.delenv("MAX_KV_SIZE", raising=False)
+    seg = Segment(2, 4, 4)
+    base_rates = cluster_host._kv_rates(path, seg)
+
+    monkeypatch.setenv("KV_BITS", "4")
+    monkeypatch.setenv("KV_QUANT_SCHEME", "turboquant")
+    monkeypatch.setenv("MAX_KV_SIZE", "32")
+
+    senv = prepare.split_env(None, None)
+    assert senv["KV_BITS"] == ""
+    assert senv["KV_QUANT_SCHEME"] == ""
+    assert senv["MAX_KV_SIZE"] == ""
+    assert senv["MLX_VLM_GGUF_SPECULATIVE"] == "0"
+    assert prepare.split_env({"MAX_KV_SIZE": "64"}, None)["MAX_KV_SIZE"] == "64"
+
+    under_env_rates = cluster_host._kv_rates(path, seg)
+    assert under_env_rates == base_rates
+

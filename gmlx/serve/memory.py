@@ -245,13 +245,20 @@ def _priced_rate(kind: dict) -> float:
 
 def _span(kind: dict, tokens: int) -> int:
     """Tokens of capacity a kind holds at ``tokens`` of context."""
+    from .mem_preflight import FixedRows, StepTokens
+
+    window = kind.get("window")
+    if isinstance(window, FixedRows):
+        return int(window) if tokens > 0 else 0
+    if isinstance(window, StepTokens):
+        step = int(window)
+        return -(-max(int(tokens), 1) // step) * step if tokens > 0 else 0
     if kind.get("grid"):
         from gmlx.cache.kv_append import grid_capacity
 
         cap = grid_capacity(max(int(tokens), 1), _STEP_BLOCK)
     else:
         cap = _round_block(tokens)
-    window = kind.get("window")
     return cap if window is None else min(cap, _round_block(window))
 
 
@@ -571,7 +578,7 @@ def update_kv_rates(gen, fold: bool = True) -> None:
         if nbytes / tokens / rows > layer[0]:
             layer = (nbytes / tokens / rows, kind["window"], fill,
                      kind["grid"])
-    if not fresh:
+    if not fresh and not state_row_bytes:
         return
     spec_depth_bytes, spec_row_const, spec_shared = _spec_state(gen)
     if (spec_depth_bytes or spec_shared) and live_depth > 0:
@@ -581,18 +588,23 @@ def update_kv_rates(gen, fold: bool = True) -> None:
     live_bytes += spec_depth_bytes + spec_row_const
     gen._kq_admit_spec_shared = spec_shared
     if fold:
-        prev = getattr(gen, "_kq_admit_kv_rates", None) or {}
-        merged = {}
-        for name, k in fresh.items():
-            old = prev.get(name)
-            rate = (k["rate"] if old is None else
-                    (1 - _KV_EWM_ALPHA) * old["rate"]
-                    + _KV_EWM_ALPHA * k["rate"])
-            merged[name] = {"rate": rate, "window": k["window"]}
-            for key in ("fill", "grid"):
-                if key in k:
-                    merged[name][key] = k[key]
-        gen._kq_admit_kv_rates = merged
+        if fresh:
+            prev = getattr(gen, "_kq_admit_kv_rates", None) or {}
+            merged = {}
+            for name, k in fresh.items():
+                old = prev.get(name)
+                rate = (k["rate"] if old is None else
+                        (1 - _KV_EWM_ALPHA) * old["rate"]
+                        + _KV_EWM_ALPHA * k["rate"])
+                merged[name] = {"rate": rate, "window": k["window"]}
+                for key in ("fill", "grid"):
+                    if key in k:
+                        merged[name][key] = k[key]
+            gen._kq_admit_kv_rates = merged
+            gen._kq_admit_state_only = False
+        elif state_row_bytes > 0:
+            gen._kq_admit_kv_rates = {}
+            gen._kq_admit_state_only = True
     gen._kq_admit_live_bytes = live_bytes
     gen._kq_admit_live_depth = live_depth
     row_const = spec_row_const + state_row_bytes
@@ -633,12 +645,14 @@ def project_admission(gen, candidates):
 
     update_kv_rates(gen)
     rates = getattr(gen, "_kq_admit_kv_rates", None)
-    if not rates:
+    state_only = bool(getattr(gen, "_kq_admit_state_only", False))
+    if not rates and not state_only:
         from .capacity import boot_kv_rates
 
         rates = boot_kv_rates(getattr(gen, "model", None))
-    if not rates:
+    if not rates and not state_only:
         return None
+    rates = rates or {}
     head = split_headroom_bytes()
     if head is None:
         return None
@@ -671,10 +685,18 @@ def project_admission(gen, candidates):
     # Self-consistency: the rate model evaluated at the live batch must
     # reproduce the measured bytes. A model that overstates the present
     # overstates the future by the same factor; rescale and say so.
+    from .mem_preflight import FixedRows, StepTokens
+
     model_now = getattr(gen, "_kq_admit_spec_row_const", 0.0) * rows
     for k in rates.values():
-        capped = live_depth if k["window"] is None else min(
-            live_depth, _round_block(k["window"]))
+        w = k["window"]
+        if isinstance(w, FixedRows):
+            capped = int(w) if live_depth > 0 or rows > 0 else 0
+        elif isinstance(w, StepTokens):
+            step = int(w)
+            capped = -(-live_depth // step) * step if live_depth > 0 else 0
+        else:
+            capped = live_depth if w is None else min(live_depth, _round_block(w))
         model_now += k["rate"] * rows * capped
     scale = 1.0
     measured = live_bytes + shared
@@ -707,7 +729,8 @@ def project_admission(gen, candidates):
     gen._kq_admit_last_projection = (time.perf_counter(), projected,
                                      tuple(c[0] for c in candidates))
     head, peer = split_admission(getattr(gen, "model", None), kv_new,
-                                 transient, head)
+                                 transient, head, width=width, tokens=tokens,
+                                 live_rows=rows)
     out = Projection((projected, head, parts))
     if peer is not None:
         theirs, room, node, kv = peer

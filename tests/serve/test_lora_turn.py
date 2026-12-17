@@ -2229,3 +2229,118 @@ def test_a_store_turn_keeps_the_retry_of_its_own_start_with_no_cluster(
     assert worker_waits[0] == 2
     assert turn_waits.timeouts[0] > 1.5
     assert pool._incoming == 3 * GB
+
+
+# H19: Measured-room LoRA turns reclaim ready peer snapshots covering the
+# shortfall, pass need + unfreed into refusal/drain, and drain idle peer
+# segments even while an unrelated chat model is busy.
+
+def test_measured_room_reclaims_ready_snaps_counts_unfreed_and_drains_idle_segments(
+        monkeypatch):
+    from gmlx.serve.residency_types import SEGMENT_KIND, _Entry
+
+    class _Host:
+        def __init__(self, pool, head_box):
+            self.pool = pool
+            self.head_box = head_box
+            self.dropped: list = []
+            self.stopped = False
+
+        def drop_snapshots(self, victims):
+            self.dropped += victims
+            self.head_box[0] += sum(n for _, n in victims)
+            self.pool.snapshots_dropped(self, [h for h, _n in victims])
+
+        def stop(self):
+            self.stopped = True
+
+    def add_seg(pool, path, fp_gb, host, *, busy=0, snaps=()):
+        seg = _Entry(cache_key=(path, None, SEGMENT_KIND, 2, 4), model_path=path,
+                     footprint=int(fp_gb * GB), busy=busy, kind=SEGMENT_KIND,
+                     segment=host)
+        with pool._lock:
+            pool._entries[seg.cache_key] = seg
+            pool._touch(seg)
+            pool._publish()
+        for h, n in enumerate(snaps, 1):
+            pool.book_snapshot(seg, h, int(n * GB))
+            pool.snapshots_changed(seg, {h: int(n * GB)})
+        return seg
+
+    # Case 1: unfreed == 0, initial shortfall exceeds ready peer snapshots,
+    # then LoRA shedding lowers the residual measured shortfall into ready
+    # peer snapshots; turn must reclaim them instead of raising 503.
+    pool = make_pool(monkeypatch, 64, retry=5)
+    v = video(pool, "v", 4, busy=True)
+    head_box = [1 * GB]
+    host = _Host(pool, head_box)
+    seg = add_seg(pool, "/s1.gguf", 2, host, busy=1, snaps=(2,))
+    pool.caches["v"] = Cache()
+    pool.caches["v"].items["drop"] = 2 * GB
+    real_shed = pool._lora_shed
+
+    def shed_and_free(e, n, hold, own):
+        freed = real_shed(e, n, hold, own)
+        head_box[0] += freed
+        return freed
+
+    pool._lora_shed = shed_and_free
+    pool._headroom_fn = lambda: head_box[0]
+    on_worker(lambda: pool.lora_turn(v, 5 * GB, subject="lora"), VIDEO_KIND)
+    assert seg.snapshot_bytes == 0 and host.dropped == [(1, 2 * GB)]
+
+    # Case 2: unfreed > 0 (from a held chat table that fails to drop) makes
+    # need <= room < need + unfreed; refusal must pass need + unfreed and
+    # drain a peer segment rather than raising immediate 503.
+    import gmlx.stream.table_hold as th
+
+    class _StuckHeld:
+        nbytes = 2 * GB
+
+        def __init__(self, early=None):
+            pass
+
+        def unfreed(self):
+            return 2 * GB
+
+    monkeypatch.setattr(th, "Held", _StuckHeld)
+    monkeypatch.setattr(th, "reclaimable_bytes", lambda early=None: 2 * GB)
+    monkeypatch.setattr(th, "reclaim_held_tables", lambda need, **kw: 0)
+    pool2 = make_pool(monkeypatch, 64, retry=5)
+    v2 = video(pool2, "v2", 4, busy=True)
+    head_box2 = [4 * GB]
+    host2 = _Host(pool2, head_box2)
+    seg2 = add_seg(pool2, "/s2.gguf", 2, host2, busy=0)
+    real_td2 = pool2._teardown_segment
+
+    def td_seg2(entry):
+        real_td2(entry)
+        head_box2[0] += entry.footprint
+
+    pool2._teardown_segment = td_seg2
+    pool2._headroom_fn = lambda: head_box2[0]
+    on_worker(lambda: pool2.lora_turn(v2, 3 * GB, subject="lora"), VIDEO_KIND)
+    assert seg2.draining and seg2.gone.wait(10)
+    assert not pool2.entry_resident(seg2)
+
+    monkeypatch.undo()
+    # Case 3: busy unrelated chat model + idle peer segment covering measured shortfall.
+    pool3 = make_pool(monkeypatch, 64, retry=5)
+    v3 = video(pool3, "v3", 4, busy=True)
+    chat(pool3, "c3", 4, busy=1)
+    head_box3 = [2 * GB]
+    host3 = _Host(pool3, head_box3)
+    seg3 = add_seg(pool3, "/s3.gguf", 3, host3, busy=0)
+    pool3._headroom_fn = lambda: head_box3[0]
+
+    real_teardown_seg = pool3._teardown_segment
+
+    def td_seg(entry):
+        real_teardown_seg(entry)
+        head_box3[0] += entry.footprint
+
+    pool3._teardown_segment = td_seg
+    on_worker(lambda: pool3.lora_turn(v3, 4 * GB, subject="lora"), VIDEO_KIND)
+    assert seg3.draining and seg3.gone.wait(10)
+    assert not pool3.entry_resident(seg3)
+

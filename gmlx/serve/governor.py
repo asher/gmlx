@@ -349,6 +349,9 @@ class _GovState:
         # teardowns, until the pass after they land or the join leaves
         # the queue
         self.shortfall_pending: frozenset | None = None
+        # the uids whose last shortfall pass deferred on an async peer
+        # teardown while still over the governed budget
+        self.shortfall_deferred_uids: frozenset | None = None
         # the count of landed takes of peer bytes at the last pass that
         # looked: a count that moved since makes the next pass measure
         self.landings_seen = cluster_memory.peer_landings()
@@ -580,6 +583,9 @@ def shortfall_join_admitted(gen, uids) -> None:
     flag = st.shortfall_pending
     if flag is not None and not flag.isdisjoint(uids):
         st.shortfall_pending = None
+    dflag = st.shortfall_deferred_uids
+    if dflag is not None and not dflag.isdisjoint(uids):
+        st.shortfall_deferred_uids = None
     if _PEER_BOOK:
         _unbook(st, lambda u: not u.isdisjoint(uids))
 
@@ -594,8 +600,23 @@ def shortfall_join_queued(gen, queued) -> None:
     flag = st.shortfall_pending
     if flag is not None and flag.isdisjoint(queued):
         st.shortfall_pending = None
+    dflag = st.shortfall_deferred_uids
+    if dflag is not None and dflag.isdisjoint(queued):
+        st.shortfall_deferred_uids = None
     if _PEER_BOOK:
         _unbook(st, lambda u: u.isdisjoint(queued))
+
+
+def shortfall_waiting(gen, uids) -> bool:
+    """Whether ``uids`` deferred on an async peer-segment teardown started
+    by :func:`cover_admission_shortfall` while still over the governed
+    budget."""
+    st = getattr(gen, "_kq_governor", None)
+    if st is None:
+        return False
+    flag = st.shortfall_deferred_uids
+    return (flag is not None and not flag.isdisjoint(uids)
+            and _own_pending(st, uids) > 0)
 
 
 def _waits(st: "_GovState", uids) -> bool:
@@ -656,6 +677,7 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
     if not shortfall_eviction_due(gen, uids):
         return False
     st = gen._kq_governor
+    st.shortfall_deferred_uids = None
     landed = _peer_landed(st)
     if _landing(st, uids):
         st.shortfall_pending = None
@@ -766,6 +788,7 @@ def _cover_with_peer_bytes(gen, st: "_GovState", projected: float, uids,
                   short / 1e9, peer_freed / 1e9, peer_pending / 1e9,
                   pool_freed / 1e9, spec_freed / 1e9, pending / 1e9)
     if pending or peer_pending:
+        st.shortfall_deferred_uids = frozenset(uids)
         if theirs:
             st.shortfall_missed_at = time.perf_counter()
             return False

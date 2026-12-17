@@ -1102,11 +1102,18 @@ def plan_for(gguf_path: str, offers: Sequence[Offer], *, ctx: int | None = None,
     return plan_priced(priced, offers, policy=policy, pins=pins, profile=profile), priced.facts
 
 
+def range_kv_costs(costs: LayerCosts, start: int, end: int) -> list:
+    """The KV cost entries ``(window, bytes per token)`` of layers
+    ``[start, end)``: their own, and their share of the entries no one layer
+    owns."""
+    out = [e for layer in costs.kv[start:end] for e in layer]
+    share = max(0, end - start) / max(1, costs.n_layers)
+    out += [(win, bpt * share) for win, bpt in costs.spread_kv]
+    return out
+
+
 def local_kv_costs(costs: LayerCosts, end: int) -> list:
     """The KV cost entries ``(window, bytes per token)`` of layers
     ``[0, end)``: their own, and their share of the entries no one layer
     owns."""
-    out = [e for layer in costs.kv[:end] for e in layer]
-    share = end / max(1, costs.n_layers)
-    out += [(win, bpt * share) for win, bpt in costs.spread_kv]
-    return out
+    return range_kv_costs(costs, 0, end)

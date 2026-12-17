@@ -583,6 +583,10 @@ class _ChatBuild:
             if fall_back:
                 raise SplitDeferred(str(e)) from None
             raise
+        if isinstance(model_path, str) and model_path.endswith(".gguf"):
+            from gmlx.stream.table_stream import allow_table_hold, stream_ple_env
+
+            allow_table_hold(model_path, stream_ple_env(env) == "memory")
         return self._load_chat(
             cache_key, model_path, adapter_path, model_kind, gate_bytes,
             gate_bytes=gate_bytes, adapter_bytes=0, streamed=0, shares=(0, 0),
@@ -818,6 +822,10 @@ class _ChatBuild:
             raise e
         finally:
             table_install_follows(str(model_path), False)
+            if prep is not None and isinstance(model_path, str) and model_path.endswith(".gguf"):
+                from gmlx.stream.table_stream import allow_table_hold
+
+                allow_table_hold(model_path, False)
             set_untracked_weights_owner(None)
             _serving.set_build_spec(None)
             _serving.set_build_split(None)
@@ -903,12 +911,14 @@ def _clear_table_step(model_path) -> None:
     from its file."""
     if isinstance(model_path, str) and model_path.endswith(".gguf"):
         from gmlx.stream.table_stream import (allow_table_hold,
+                                              guard_resident_wire,
                                               stream_experts_for_memory,
                                               stream_tables_for_memory)
 
         stream_tables_for_memory(model_path, False)
         stream_experts_for_memory(model_path)
         allow_table_hold(model_path, False)
+        guard_resident_wire(model_path, False)
 
 
 def _latch_guarded_wire(model_path, plain: bool, room=None,

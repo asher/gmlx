@@ -147,6 +147,7 @@ def held_bytes(shards, segment: Segment, env=None) -> int:
     shards = list(shards)
     scans = [scan_gguf(s, array_limit=0) for s in shards]
     arch = scans[0].kv.get("general.architecture") if scans else None
-    unheld = deferred_tables(shards, arch, holds=segment.holds, env=env) if arch else {}
+    unheld = deferred_tables(shards, arch, holds=segment.holds, env=env,
+                             latched=False) if arch else {}
     return sum(int(t.nbytes) for h in scans for t in h.tensors
                if segment.holds(t.name) and t.name not in unheld)

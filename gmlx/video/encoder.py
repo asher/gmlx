@@ -179,14 +179,14 @@ def attach_tower(handle, path: str, mmproj: str) -> None:
     window = (handle.weights_owner is not None
               and pd.untracked_weights_owner() is None)
     if window:
-        pd.set_untracked_weights_owner(handle.weights_owner)
+        pd.set_thread_untracked_weights_owner(handle.weights_owner)
     try:
         pd.note_untracked_weights(
             max(0, held - max(0, mx.get_active_memory() - active)),
             key=weights_source_key(mmproj))
     finally:
         if window:
-            pd.set_untracked_weights_owner(None)
+            pd.set_thread_untracked_weights_owner(None)
     object.__setattr__(model, "_kq_weights_key",
                        getattr(text, "_kq_weights_key", None))
     materialize_module_arrays(model)

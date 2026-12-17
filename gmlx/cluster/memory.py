@@ -150,15 +150,18 @@ def split_of(model):
     return None
 
 
-def split_admission(model, kv_bytes: float, transient: float, head: float):
+def split_admission(model, kv_bytes: float, transient: float, head: float, *,
+                    width: int | None = None, tokens: int | None = None,
+                    live_rows: int = 0):
     """This Mac's headroom for an admission, and the follower of a split
     model with the least room left: ``(head, follower)``. ``head`` is the
-    one :func:`floor` last read on this thread, this Mac's own. Each
-    follower that has reported is priced at its share of ``kv_bytes``,
-    this Mac's new KV, by the plan's KV bytes of each range, plus
+    one :func:`floor` last read on this thread, this Mac's own. When the
+    split carries per-layer KV costs and ``(width, tokens)`` are given, each
+    follower is priced directly from its own layers' KV costs at
+    ``(width, tokens)`` minus its live ``hop.cache_bytes``; otherwise each
+    follower is priced at its plan KV share of ``kv_bytes``. Plus
     ``transient``; ``follower`` is ``(projected, headroom, node, kv)`` of
-    the one whose headroom less its price is least, ``kv`` its share, or
-    None. Without a split it returns ``(head, None)``."""
+    the one whose headroom less its price is least, or None."""
     split = split_of(model)
     if split is None or split.closed:
         return head, None
@@ -166,6 +169,24 @@ def split_admission(model, kv_bytes: float, transient: float, head: float):
     if local is None:
         local = head
     best = None
+    peer_costs_fn = getattr(split, "peer_kv_costs", None)
+    peer_costs = (peer_costs_fn()
+                  if width is not None and tokens is not None and callable(peer_costs_fn)
+                  else None)
+    if peer_costs is not None:
+        from gmlx.serve.mem_preflight import span_tokens
+
+        for name, entries, live_kv, h in peer_costs:
+            if h is None:
+                continue
+            total = width * sum(float(bpt) * span_tokens(win, tokens)
+                                for win, bpt in entries)
+            already = live_kv if live_rows > 0 else 0.0
+            kv = max(0.0, total - already)
+            mine = kv + transient
+            if best is None or h - mine < best[1] - best[0]:
+                best = (mine, h, name, kv)
+        return local, best
     for name, share, h in split.peer_shares():
         if h is None:
             continue
