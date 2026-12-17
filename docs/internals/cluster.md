@@ -869,41 +869,59 @@ trunk refuses a caller mask, token types, hidden-state and
 shared-KV captures, and `logits_to_keep`.
 
 The wide adapters run trunks whose residual is `hc_mult` streams from
-the embedding to the head: deepseek_v4, hy_v4, hy_v4_flash and
-glm5_next. Their spec has `hidden_rank` 4, so the hidden state crosses
-as `[B, L, hc, D]`. The head of the first three reads the `output_hc_*`
-collapse tensors; glm5_next's takes the streams' mean. A layer may hand
-its last expand to the next layer to fold into its first collapse; a
-segment applies it before the cut, with the same bits. What a later layer reads besides the hidden state crosses as
-carry, a float, integer or bool tensor per role (an integer role's
-range is below): the token ids that deepseek_v4's hash-routed layers route by,
-the key picks hy_v4's layers without an indexer reuse from the indexer
-layer before them, and hy_v4_flash's engram row ids, live mask and,
-in a chunked prefill, the next chunk's row ids. hy_v4_flash keeps the
-token history on its first engram layer, so its cuts come after that
+the embedding to the head: deepseek_v4, deepseek_v41, hy_v4,
+hy_v4_flash and glm5_next. Their spec has `hidden_rank` 4, so the
+hidden state crosses as `[B, L, hc, D]`. The head of deepseek_v4, hy_v4
+and hy_v4_flash reads the `output_hc_*` collapse tensors; glm5_next's
+takes the streams' mean. A layer may hand its last expand to the next
+layer to fold into its first collapse; a segment applies it before the
+cut, with the same bits. hy_v4_flash's coordinator runs the head's mix
+and the final norm as the trunk's `expand_head` does after its last
+expand: where its kernels apply, in the head's collapse kernel with the
+norm in its rounding (`_flash_head`). Where the last segment's last FFN
+output is not the stream type, `expand_head` takes the head's ops, so
+that segment sends back `head_ops`, one int32, and the coordinator
+takes the ops too; otherwise it sends back nothing.
+
+What a later layer reads besides the hidden state crosses as carry, a
+float, integer or bool tensor per role (an integer role's range is
+below). The coordinator keeps the carry it holds, and a segment sends
+back only the roles it makes (`made`); a reply with any other role
+closes the link with a `ClusterProtocolError` that names it. deepseek_v4
+sends its token ids, which the hash-routed layers route by, out only.
+hy_v4's layers without an indexer reuse the key picks of the indexer
+layer before them: a segment that opens on an indexer layer picks its
+own and is sent none, every other segment is sent the picks, and every
+segment but the last sends back the picks its layers end on, which
+replace the coordinator's. hy_v4_flash sends its engram row ids and
+live mask out only, and in a chunked prefill under a plan the next
+chunk's row ids, out only. It keeps the token history on its first
+engram layer, and stamps a decode batch's positions from its own full
+layers, so a cut lands after the first engram layer and after a full
 layer; each segment reads its own engram layers' rows from the n-gram
-table and then holds the next chunk's, as the whole model does, and the
-others cut at any layer. A split Hy4 or Hy4-flash trunk refuses
-image positions, a split DeepSeek-V4 trunk refuses image spans and
-layer captures, and a split GLM-5 Next trunk refuses the delta-state
+table and then holds the next chunk's, as the whole model does. The
+others cut at any layer. A split Hy4 or Hy4-flash trunk refuses image
+positions, a split DeepSeek-V4 trunk refuses image spans and layer
+captures, and a split GLM-5 Next trunk refuses the delta-state
 rollback. deepseek_v4, glm5_next and hy_v4 caches have no batch form,
 so the engine prefills their rows one at a time and merges them.
 hy_v4_flash requests decode in one batch, each row at its own position.
 A segment's sliding layers read the rows' positions off its first full
 layer, as the whole model does, and a segment of sliding layers alone is
-sent the coordinator's positions as carry. deepseek_v41's source
-layers publish compressed KV, index keys, top-k picks and candidates
-that its compressed layers read within one forward, so a cut lands
-where every stream a later layer reads is published again at or after
-the cut, and after its first engram layer, which keeps the token
-history. In DeepSeek-V4.1 Flash's 40 layers the cuts are 2, 8, 14 and
-20. Each segment starts fresh streams; the collapse weights of the last
-sublayer, the token ids and the engram row ids cross as carry. A split
-disarms the prompt tail, which runs fewer rows in the layers after the
-last source, and runs every row: its prefill, caches and later steps
-equal the whole model's with the tail off, and differ from the armed
-whole's by rounding. A split DeepSeek-V4.1 trunk refuses image
-positions.
+sent the coordinator's positions (`rows_at`), out only. deepseek_v41's
+source layers publish compressed KV, index keys, top-k picks and
+candidates that its compressed layers read within one forward, so a
+cut lands where every stream a later layer reads is published again at
+or after the cut, and after its first engram layer, which keeps the
+token history. In DeepSeek-V4.1 Flash's 40 layers the cuts are 2, 8, 14
+and 20. Each segment starts fresh streams. The collapse weights of the
+last sublayer (`pre_mix`) cross out and back; the token ids and the
+engram row ids go out only, and each segment takes its own engram
+layers' slots of the row ids. A split disarms the prompt tail, which
+runs fewer rows in the layers after the last source, and runs every
+row: its prefill, caches and later steps equal the whole model's with
+the tail off, and differ from the armed whole's by rounding. A split
+DeepSeek-V4.1 trunk refuses image positions.
 
 A split is meant to be refused at its LOAD, before any request runs:
 the adapter's check of the trunk class (the Qwen3.5 vision trunk, an
@@ -1110,7 +1128,7 @@ as before. Each segment gets the adapter's `carry_for` its range, and
 `merge_carry` joins the carry it returns to the carry the coordinator
 holds, so a family can keep there what a segment need not send back:
 Gemma 4's per-layer inputs, Kimi-K3's bank entries made before the
-segment. The model's class gets a `make_cache` that gives the local
+segment, the wide families' token ids and row ids. The model's class gets a `make_cache` that gives the local
 layers' caches and one `RemoteSegmentCache` per hop, and a
 `fused_greedy_decode` of None where the model has one, as that path runs
 every layer here. `Split.uninstall` gives both their classes back.
@@ -1240,8 +1258,18 @@ for, the range `start` and `end`, and `kv_bytes`, the KV room the
 coordinator planned for that range. A `kv_bytes` above this Mac's
 memory is `E_NO_ROOM`. For a family whose forward a
 setting of the process changes beyond rounding, it also has `settings`,
-the coordinator's values by name (`SegmentAdapter.settings`; Kimi-K3's
-`GMLX_KIMI_ATTNRES`, read once at import). Speed seams such as
+the coordinator's values by name (`SegmentAdapter.settings`): Kimi-K3's
+`GMLX_KIMI_ATTNRES` and GLM-5 Next's `GMLX_GLM5_SPARSE_DISABLE`, each
+read once at import; llama and SmolLM3's `GMLX_SPARSE_ATTN`, on once a
+llama load installed that route in the process, with
+`GMLX_SPARSE_K` and `GMLX_SPARSE_MIN_S` only while it is on; Gemma 4
+text's `GMLX_SPARSE_ATTN` where `GMLX_SPARSE_ARCHS` names
+`gemma4_text`; HY4 and HY4-Flash's `GMLX_HY4_SPARSE_DISABLE`;
+DeepSeek-V4.1's `GMLX_DS41_QAT`; MiniMax M3's `GMLX_MSA_F32_SCORES`.
+The coordinator reads each from the model's env window before its
+process env (the two read at import, from the process alone), and
+leaves out a setting at its default, Kimi-K3's excepted; the follower
+compares its own process's values. Speed seams such as
 `GMLX_K3_MOE_MIX` are not carried. `rope`, when the model has
 `rope_scaling:` options, carries them in that block's keys
 (`hop.rope_block`): the follower loads its layers under them, as an
@@ -1806,12 +1834,17 @@ prices a split coordinator's capacity table.
   (`hidden_dims`, times `hc_mult` on a wide residual) each way, and the
   carry by the hop's layers (`carry_wire`): Gemma 4's per-layer inputs
   of its range out, Kimi-K3's bank entries made before it out and in
-  it back, the token ids (DeepSeek-V4), the ids, `pre_mix` and n-gram
-  row ids (DeepSeek-V4.1), the key picks (HY4, whose layer 0 owns an
-  indexer, once the keys pass `index_topk`) and the row ids and live flag
-  (HY4-Flash) each way. `Profile.rates` is the rate a peer is priced at:
-  its own of at least 1 byte per second, else, with a round trip, the
-  median of the rated peers on its `Profile.transport`.
+  it back, the token ids out (DeepSeek-V4), the ids and n-gram row ids
+  out and `pre_mix` each way (DeepSeek-V4.1), the key picks (HY4, whose
+  layer 0 owns an indexer, once the keys pass `index_topk`) out to a hop
+  that opens on a layer with no indexer and back from every hop but the
+  last, and the row ids and live flag out (HY4-Flash). A prefill chunk
+  under a plan also sends HY4-Flash's next-chunk row ids, a step's worth
+  (`HopWire.sent_planned` of `chunk` at a step of `chunk`), which only
+  the prefill sum charges at the link's rate. `Profile.rates` is the
+  rate a peer is priced at: its own of at least 1 byte per second,
+  else, with a round trip, the median of the rated peers on its
+  `Profile.transport`.
   `balanced`: `1 - prefill_weight` times the decode sum over its value
   with every layer on this Mac, plus `prefill_weight` times the prefill
   sum over its own, in integer units of 1e-12, so neither phase's scale
