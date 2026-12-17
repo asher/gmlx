@@ -276,6 +276,9 @@ class _Pricer:
         # its range and a part per layer in it.
         hw = costs.hop
         self.hop_each = 2 * int(hw.each) + int(hw.out_each)
+        # A prefill chunk's planned next-chunk ids, per token of the chunk,
+        # which only a prefill chunk's per-byte cost reads.
+        self.planned = hw.sent_planned(self.chunk, self.chunk) / self.chunk
         self.before = [0] * (n + 1)
         self.inside = [0] * (n + 1)
         for i in range(n):
@@ -354,7 +357,8 @@ class _Pricer:
         coordinator's range), in the units of ``times``."""
         if not j:
             return 0
-        return times[1][j] + (round(times[2][j] * self.wire(a, b)) if times[2][j] else 0)
+        return times[1][j] + (round(times[2][j] * (self.wire(a, b) + self.planned))
+                              if times[2][j] else 0)
 
 
 def _token_ns(pr: _Pricer, times, order_len: int, bounds) -> int:
