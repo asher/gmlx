@@ -1145,6 +1145,8 @@ def parts_below(path: str, folder: str) -> list[str] | None:
     the real path of each, or by file identity, as one folder named in
     another case on a volume that ignores case does; None when it does
     not."""
+    path = os.path.normpath(path)
+    folder = os.path.normpath(folder)
     rel = os.path.relpath(os.path.realpath(path), os.path.realpath(folder))
     if rel != os.pardir and not rel.startswith(os.pardir + os.sep):
         return rel.split(os.sep)
@@ -1152,6 +1154,13 @@ def parts_below(path: str, folder: str) -> list[str] | None:
         folder_st = os.stat(folder)
     except OSError:
         return None
+    # On case-insensitive volumes, os.path.realpath preserves input casing, so
+    # path and folder can be the same directory even when relpath starts with "..".
+    try:
+        if os.path.samestat(os.stat(path), folder_st):
+            return [os.curdir]
+    except OSError:
+        pass
     parts = [os.path.basename(path)]
     d = os.path.dirname(path)
     while True:

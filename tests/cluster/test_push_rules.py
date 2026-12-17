@@ -592,20 +592,34 @@ def test_checks_at_the_end_that_outlast_the_timeout_keep_the_push_alive(pushing,
     p = pushing
     monkeypatch.setattr(push, "CONTINUE_EVERY_S", 0.05)
     src = _gguf(p.src / "tiny.gguf", 1)
-    real, timeout = identity.shards_identity, 2.0
+    real, timeout = identity.shards_identity, 0.4
+    done = threading.Event()
+    started: list[float | None] = [None]
+    continues: list[tuple[str, int]] = []
 
     def slow(paths):
         if any(str(x).startswith("/dev/fd/") for x in paths):
-            time.sleep(2.5 * timeout)
+            started[0] = time.monotonic()
+            assert done.wait(60)
         return real(paths)
+
+    def on_continue(state, nbytes):
+        continues.append((state, nbytes))
+        if started[0] is not None and len(continues) >= 3 and (
+                time.monotonic() - started[0]) > timeout:
+            done.set()
 
     monkeypatch.setattr(identity, "shards_identity", slow)
     link = p.a.link_to(p.b, timeouts=Timeouts(timeout_s=timeout))
     try:
-        got = push.send(link, src)
+        got = push.send(link, src, on_continue=on_continue)
     finally:
+        done.set()
         link.bye()
         p.b.settle()
+    assert len(continues) >= 3
+    assert [n for _, n in continues] == sorted(n for _, n in continues)
+    assert continues[-1][1] > continues[0][1]
     assert got["sent"] == os.path.getsize(src)
     assert (p.folder / "tiny.gguf").read_bytes() == Path(src).read_bytes()
 
@@ -2076,3 +2090,80 @@ def test_sweep_does_not_unlink_part_claimed_between_stat_and_unlink(pushing, mon
     assert claimed[0]
     assert part.exists() and rec.exists()
 
+
+
+# M25: check_names must refuse split-shard names whose total exceeds MAX_FILES
+# (or is 0) instead of falling back to accepting a single malformed shard.
+
+def test_check_names_refuses_split_shard_total_past_max_files(tmp_path):
+    folder = tmp_path / "push"
+    folder.mkdir()
+    for bad in ("foo-00002-of-02000.gguf", "foo-00001-of-01025.gguf", "foo-00001-of-00000.gguf"):
+        with pytest.raises(push.PushError) as exc:
+            push.check_names([bad], str(folder))
+        assert exc.value.status == Status.E_REFUSED
+
+
+# M26: Receiver._finish must drop _pushes, _busy, _last and close FDs even when
+# _place / _refuse_shadow / _refuse_takeover raises E_REFUSED on a live link.
+
+def test_finish_drops_push_state_and_fds_when_place_refuses(pushing):
+    p = pushing
+    src = _gguf(p.src / "tiny.gguf", 1)
+    real_place = p.rx._place
+
+    def race_place(push_obj, i):
+        # Simulate another file appearing under the target name during FILE_END.
+        (p.folder / push_obj.files[i].name).write_bytes(b"appeared")
+        return real_place(push_obj, i)
+
+    p.rx._place = race_place
+    link = p.a.link_to(p.b)
+    try:
+        with pytest.raises(ClusterRemoteError) as exc:
+            push.send(link, src)
+        assert exc.value.status == Status.E_REFUSED
+        with p.rx._lock:
+            assert p.rx._pushes == {}
+            assert p.rx._busy == {}
+            assert p.rx._last == {}
+        # Persistent link stays usable for a fresh push of another file.
+        p.rx._place = real_place
+        other = _gguf(p.src / "other.gguf", 2)
+        got = push.send(link, other)
+        assert got["sent"] == os.path.getsize(other)
+    finally:
+        link.bye()
+        p.b.settle()
+
+
+# M31: parts_below must handle same-directory case variants on case-insensitive
+# filesystems and strip trailing slashes before walking parents.
+
+def test_parts_below_handles_same_dir_case_variant_and_trailing_slash(tmp_path, monkeypatch):
+    from gmlx.load.discovery import parts_below
+
+    folder = tmp_path / "models"
+    folder.mkdir()
+    assert parts_below(str(folder) + os.sep, str(folder)) == ["."]
+    # Simulate a case-insensitive volume where realpath preserves input casing
+    # while os.stat reports the same inode for both spellings.
+    alt = tmp_path / "Models"
+    real_stat = os.stat
+    real_realpath = os.path.realpath
+
+    def fake_realpath(p):
+        if str(p).startswith(str(alt)):
+            return str(p)
+        return real_realpath(p)
+
+    def fake_stat(p, *a, **kw):
+        if str(p).rstrip(os.sep) == str(alt):
+            return real_stat(folder, *a, **kw)
+        return real_stat(p, *a, **kw)
+
+    monkeypatch.setattr(os.path, "realpath", fake_realpath)
+    monkeypatch.setattr(os, "stat", fake_stat)
+    assert parts_below(str(alt), str(folder)) == ["."]
+    assert parts_below(str(alt) + os.sep, str(folder)) == ["."]
+    assert parts_below(str(alt / "a.gguf") + os.sep, str(folder)) == ["a.gguf"]

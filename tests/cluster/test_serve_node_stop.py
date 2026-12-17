@@ -65,3 +65,79 @@ def test_a_stop_whose_time_is_used_up_gives_its_advert_no_time():
     node._stop_rest(deadline)
     assert adv.timeouts == [0.0]
     assert lst.deadlines == [deadline] and hosting.deadlines == [deadline]
+
+
+# M27: listening() clears waiting only after Splits succeeds, and wait_for_port
+# catches exceptions so ServeNode transitions cleanly to off instead of getting
+# stuck in waiting or reporting enabled=True with splits=None.
+
+def test_wait_for_port_transitions_to_off_on_splits_or_try_port_error(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from gmlx.cluster.pairing import ClusterHome, PairingError
+    from gmlx.config import ClusterCfg
+
+    class _RetryingListener(_Listener):
+        port = 8790
+
+        def __init__(self):
+            super().__init__()
+            self.stopped = 0
+
+        def start(self, **kw):
+            return True
+
+        def stop(self, deadline=None):
+            self.stopped += 1
+            super().stop(deadline=deadline)
+
+    class _ClosedHosting(_Hosting):
+        def __init__(self):
+            super().__init__()
+            self.closed = 0
+
+        def close(self, deadline=None):
+            self.closed += 1
+            super().close(deadline=deadline)
+
+    # Case 1: Splits(...) raises PairingError inside listening() via wait_for_port.
+    home = ClusterHome(tmp_path / "bad-home")
+    home.path.mkdir(parents=True)
+    home.node_path.write_text("{ corrupt")
+    lst, hosting = _RetryingListener(), _ClosedHosting()
+    pool = SimpleNamespace(splits=None, drain_wait_s=0.0)
+    node = sc.ServeNode(lst, hosting, pool=pool, home=home,
+                        ccfg=ClusterCfg(discover=False), name="studio")
+    node.waiting = "waiting for pairing"
+    node.wait_for_port(retry_s=0.001)
+    assert node._retries_done.wait(5)
+    node._retry.join(5)
+    assert not node.bound.is_set()
+    assert node.splits is None and pool.splits is None
+    assert node.waiting is None and node.off is not None
+    assert node.reason() == node.off
+    assert lst.stopped >= 1 and hosting.closed >= 1
+
+    # Direct listening() failure also leaves waiting intact (not cleared before Splits).
+    node2 = sc.ServeNode(_RetryingListener(), _ClosedHosting(), pool=pool, home=home,
+                         ccfg=ClusterCfg(discover=False), name="studio")
+    node2.waiting = "still waiting"
+    try:
+        node2.listening()
+    except PairingError:
+        pass
+    else:
+        raise AssertionError("expected PairingError from corrupt node.json")
+    assert node2.waiting == "still waiting" and node2.splits is None
+
+    # Case 2: _try_port raises OSError inside wait_for_port.
+    lst3, hosting3 = _RetryingListener(), _ClosedHosting()
+    node3 = sc.ServeNode(lst3, hosting3, home=home, ccfg=ClusterCfg(discover=False), name="studio")
+    node3.waiting = "waiting for pairing"
+    monkeypatch.setattr(node3, "_try_port", lambda: (_ for _ in ()).throw(OSError("boom")))
+    node3.wait_for_port(retry_s=0.001)
+    assert node3._retries_done.wait(5)
+    node3._retry.join(5)
+    assert node3.waiting is None and node3.off is not None and "boom" in node3.off
+    assert node3.reason() == node3.off
+    assert hosting3.closed >= 1

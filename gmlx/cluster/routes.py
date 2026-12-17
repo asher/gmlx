@@ -165,7 +165,12 @@ def _cross_site(request) -> bool:
     as an image tag does, to a server with no API key. A server with a
     key has checked it, and a client that is not a browser sends no
     ``Sec-Fetch-Site``."""
-    if importlib.import_module(_APP)._server_api_key() is not None:
+    from gmlx.serve.patches import hardening
+
+    # gmlx serve enforces server.api_key via hardening middleware (which sets
+    # hardening._AUTH_FLAG on app.state without setting the vendor env key).
+    if (getattr(request.app.state, hardening._AUTH_FLAG, False)
+            or importlib.import_module(_APP)._server_api_key() is not None):
         return False
     return request.headers.get("sec-fetch-site", "").strip().lower() == "cross-site"
 

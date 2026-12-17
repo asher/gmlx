@@ -2827,6 +2827,10 @@ def _normalize_rope_scaling(value, where: str = "model"):
 
 
 def _cluster_split(value, where: str) -> str:
+    if value is False:
+        return "never"
+    if value is True:
+        raise ConfigError(f"{where}: true is ambiguous; write auto or always")
     split = str(value).strip().lower()
     if split not in CLUSTER_SPLITS:
         raise ConfigError(f"{where}: {value!r} is not one of {', '.join(CLUSTER_SPLITS)}")
@@ -2865,23 +2869,43 @@ def _normalize_model_cluster(value, where: str = "model"):
     _warn_unknown_keys(key, value, _MODEL_CLUSTER_KEYS, strict=True)
     split = value.get("split")
     split = None if split is None else _cluster_split(split, f"{key}.split")
-    nodes = value.get("nodes") or ()
-    if isinstance(nodes, str):
-        nodes = [n for n in nodes.split(",") if n.strip()]
-    if not isinstance(nodes, (list, tuple)):
-        raise ConfigError(f"{key}.nodes: expected a list of node names, got {nodes!r}")
-    nodes = tuple(str(n).strip() for n in nodes)
+    raw_nodes = value.get("nodes")
+    if raw_nodes is None:
+        nodes = ()
+    elif isinstance(raw_nodes, str):
+        if not raw_nodes.strip():
+            raise ConfigError(f"{key}.nodes: expected a list of node names, got {raw_nodes!r}")
+        nodes = [n.strip() for n in raw_nodes.split(",")]
+    elif isinstance(raw_nodes, (list, tuple)):
+        nodes = list(raw_nodes)
+    else:
+        raise ConfigError(f"{key}.nodes: expected a list of node names, got {raw_nodes!r}")
+    if any(not isinstance(n, str) for n in nodes):
+        bad_n = next(n for n in nodes if not isinstance(n, str))
+        raise ConfigError(f"{key}.nodes: {bad_n!r} is not a node name; `gmlx cluster "
+                          "status` lists the names")
+    nodes = tuple(n.strip() for n in nodes)
     from gmlx.cluster.identity import clean_name
 
     odd = [n for n in nodes if clean_name(n) != n or not n]
     if odd:
         raise ConfigError(f"{key}.nodes: {odd[0]!r} is not a node name; `gmlx cluster "
                           "status` lists the names")
-    cuts = value.get("cuts") or ()
-    if isinstance(cuts, (int, str)) and not isinstance(cuts, bool):
-        cuts = [c for c in str(cuts).split(",") if c.strip()]
-    if not isinstance(cuts, (list, tuple)):
-        raise ConfigError(f"{key}.cuts: expected a list of layer numbers, got {cuts!r}")
+    raw_cuts = value.get("cuts")
+    if raw_cuts is None:
+        cuts = ()
+    elif isinstance(raw_cuts, bool):
+        raise ConfigError(f"{key}.cuts: expected a list of layer numbers, got {raw_cuts!r}")
+    elif isinstance(raw_cuts, int):
+        cuts = [raw_cuts]
+    elif isinstance(raw_cuts, str):
+        if not raw_cuts.strip():
+            raise ConfigError(f"{key}.cuts: expected a list of layer numbers, got {raw_cuts!r}")
+        cuts = [c.strip() for c in raw_cuts.split(",")]
+    elif isinstance(raw_cuts, (list, tuple)):
+        cuts = list(raw_cuts)
+    else:
+        raise ConfigError(f"{key}.cuts: expected a list of layer numbers, got {raw_cuts!r}")
     cuts = tuple(_positive_int(c, f"{key}.cuts") for c in cuts)
     if any(b <= a for a, b in zip(cuts, cuts[1:])):
         raise ConfigError(f"{key}.cuts: layer numbers must rise, got {list(cuts)}")

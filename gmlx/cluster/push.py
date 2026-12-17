@@ -194,9 +194,16 @@ def check_names(names: list[str], folder: str) -> None:
     # In any case: on a volume that ignores case, a name that differs from
     # a shard's in case only is that shard's file.
     m = re.compile(SPLIT_SHARD_RE.pattern, re.IGNORECASE).search(names[0])
-    total = int(m.group(2)) if m else 1
-    want = ([names[0][:m.start(1)] + f"{i:05d}" + names[0][m.end(1):]
-             for i in range(1, total + 1)] if m and total <= MAX_FILES else names[:1])
+    if m:
+        total = int(m.group(2))
+        if not (1 <= total <= MAX_FILES):
+            raise PushError(Status.E_REFUSED,
+                            f"{shown(names[0])} names {total} shards; a split push takes "
+                            f"1 to {MAX_FILES} shards")
+        want = [names[0][:m.start(1)] + f"{i:05d}" + names[0][m.end(1):]
+                for i in range(1, total + 1)]
+    else:
+        want = names[:1]
     if names != want:
         listed = ", ".join(shown(n) for n in names[:3]) + (", ..." if len(names) > 3 else "")
         raise PushError(Status.E_REFUSED, f"the files named ({listed}) are not one GGUF's: "
@@ -1403,36 +1410,39 @@ class Receiver:
         whose identity is not the one sent is removed."""
         from .identity import shards_identity
 
-        paths = [os.path.join(push.folder, f.name) if fin else _fd_path(fd)
-                 for f, fin, fd in zip(push.files, push.final, push.fds)]
+        # Always release the link's push state and FDs when FILE_END finishes,
+        # including on E_REFUSED (which is not in CLOSING).
         try:
-            got = shards_identity(paths)
-        except Exception:  # noqa: BLE001 - what is no GGUF has no identity
-            got = None
-        first = push.files[0].name
-        if got != push.identity:
-            for name in [f.name + PART for f, fin in zip(push.files, push.final)
-                         if not fin] + [first + RECORD]:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(name, dir_fd=push.dir_fd)
-            kept = [f.name for f, fin in zip(push.files, push.final) if fin]
+            paths = [os.path.join(push.folder, f.name) if fin else _fd_path(fd)
+                     for f, fin, fd in zip(push.files, push.final, push.fds)]
+            try:
+                got = shards_identity(paths)
+            except Exception:  # noqa: BLE001 - what is no GGUF has no identity
+                got = None
+            first = push.files[0].name
+            if got != push.identity:
+                for name in [f.name + PART for f, fin in zip(push.files, push.final)
+                             if not fin] + [first + RECORD]:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(name, dir_fd=push.dir_fd)
+                kept = [f.name for f, fin in zip(push.files, push.final) if fin]
+                raise PushError(Status.E_REFUSED, (
+                    f"the copy of {first} received does not have the identity sent, and was "
+                    "removed" + (f"; {', '.join(kept)}, there before the push, is kept"
+                                 if kept else "")))
+            self._refuse_shadow(push.folder, push.files, during=True)
+            if not push.final[0]:
+                self._refuse_takeover(push)
+            # Last to first: the first file is the name a split model is found
+            # under, so it appears only once the others hold theirs.
+            for i in reversed(range(len(push.files))):
+                if not push.final[i]:
+                    self._place(push, i)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(first + RECORD, dir_fd=push.dir_fd)
+            return first
+        finally:
             self._drop(s)
-            raise PushError(Status.E_REFUSED, (
-                f"the copy of {first} received does not have the identity sent, and was "
-                "removed" + (f"; {', '.join(kept)}, there before the push, is kept"
-                             if kept else "")))
-        self._refuse_shadow(push.folder, push.files, during=True)
-        if not push.final[0]:
-            self._refuse_takeover(push)
-        # Last to first: the first file is the name a split model is found
-        # under, so it appears only once the others hold theirs.
-        for i in reversed(range(len(push.files))):
-            if not push.final[i]:
-                self._place(push, i)
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(first + RECORD, dir_fd=push.dir_fd)
-        self._drop(s)
-        return first
 
     def _place(self, push: _Push, i: int) -> None:
         """Give file ``i``'s part its name, never over a file, and only

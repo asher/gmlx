@@ -147,13 +147,14 @@ class ServeNode:
         with self._lock:
             if self._stop.is_set():
                 return
-            # The listener runs: the status no longer says it waits.
-            self.waiting = None
             if self.splits is None:
                 self.splits = Splits(self.home, ccfg, name=self.name)
             if self.pool is not None:
                 self.pool.splits = self.splits
                 self.pool.drain_wait_s = ccfg.drain_wait_s
+            # Clear waiting only once Splits is ready, so a failure here cannot
+            # leave reason() returning None while self.splits is still None.
+            self.waiting = None
         advert = None
         if ccfg.discover and ccfg.bind == "thunderbolt":
             bridge = discovery.thunderbolt_bridge()
@@ -201,6 +202,18 @@ class ServeNode:
                     self._retries_done.set()
                     self.listening()
                     return
+            except Exception as e:  # noqa: BLE001 - keep node state coherent on retry error
+                _log.warning("cluster: port retry failed: %s", e)
+                with self._lock:
+                    if self.pool is not None and self.splits is not None and \
+                            getattr(self.pool, "splits", None) is self.splits:
+                        self.pool.splits = None
+                    self.splits = None
+                    self.bound.clear()
+                with contextlib.suppress(Exception):
+                    self.listener.stop()
+                self._stay_off(f"cluster failed while starting its listener ({e}); "
+                               "the cluster is off in this process until this server restarts")
             finally:
                 self._retries_done.set()
         self._retry = threading.Thread(target=run, daemon=True, name="gmlx-cluster-port")

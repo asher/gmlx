@@ -6,12 +6,12 @@ its last expand into the head's mix and the final norm; a split's end
 takes the head's kernel on the streams the last segment returns."""
 from __future__ import annotations
 
-import os
-
 import mlx.core as mx
 import pytest
 
-if os.environ.get("KQUANT_FORCE_CPU") or not mx.metal.is_available():
+from helpers import _real_apple_gpu
+
+if not _real_apple_gpu():
     pytest.skip("the fused route needs a real GPU and a GPU default device",
                 allow_module_level=True)
 

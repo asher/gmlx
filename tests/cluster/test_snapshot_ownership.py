@@ -12,13 +12,13 @@ from __future__ import annotations
 
 import gc
 import importlib
-import os
 import threading
 import time
 from types import SimpleNamespace
 
 import pytest
 
+from helpers import _real_apple_gpu
 from gmlx._vendor.mlx_vlm import apc
 from gmlx.cluster import link as link_mod
 from gmlx.cluster import memory as cm
@@ -1094,8 +1094,8 @@ def test_a_body_holds_its_room_against_the_next_peer_snapshot(monkeypatch):
     assert pool.book_snapshot(seg, 10, 3 * GB) == []
 
 
-@pytest.mark.skipif(bool(os.environ.get("KQUANT_FORCE_CPU")),
-                    reason="needs the Metal GPU")
+@pytest.mark.skipif(not _real_apple_gpu(),
+                    reason="needs a real Apple GPU")
 def test_a_dropped_snapshot_is_not_left_in_mlx_cache(follower, monkeypatch):
     """On the GPU, the buffers of a snapshot a room check took leave MLX's
     cache at the first measure under the wired cap after its segment's
@@ -1221,10 +1221,14 @@ def test_a_measure_a_drop_lands_in_reads_once_more_and_each_byte_once():
 def test_a_landing_counts_its_bytes_until_the_next_clear(monkeypatch):
     """The drop of a 1 GB snapshot taken for a load lands its bytes: they
     count as landed in MLX's cache until the next clear."""
+    import mlx.core as mx
+
     _, pool, _ = make_pool(10, {})
     seg = _busy_segment_with_snapshots(pool, GB)
     monkeypatch.setattr(cm, "_dirty", False)
     monkeypatch.setattr(cm, "_landed_bytes", 0)
+    # FakeSegment allocates no Metal buffers; stand in for MLX's cache holding the dropped GB.
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: GB)
     with pool._deadline_scope():
         with pool._lock:
             assert pool._free_snaps(GB, "for the test") == GB

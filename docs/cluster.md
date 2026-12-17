@@ -195,9 +195,11 @@ pairing keys. The planner reads it at the model's next load, and
 `gmlx cluster plan` names it, and says when the plan does not use it and
 why: a faster Mac gets more layers. A profile belongs to the GGUF's
 contents, so a renamed file keeps it. One that cannot be read is skipped
-with one line, and the plan is made without it. A profile that does not
-time every Mac a split could use is not read for that plan. Pins and
-`cluster: never` win over any profile.
+with one line, and the plan is made without it. When a profile times
+only some of the Macs a split could use, the planner fills in each
+untimed Mac from its chip estimates, scaled to the timed Macs. A
+partial profile is skipped only when an untimed Mac has no chip
+estimate. Pins and `cluster: never` win over any profile.
 
 Served requests tune it too: when a split model unloads, or loads whole
 on its Mac once it fits there again, the times its requests measured
@@ -405,8 +407,8 @@ Some settings keep a model on one Mac: `stream:`, `speculative: true`,
 adapters, `kv_bits` or `kv_quant_scheme`, `asr`, and an `mmproj` of a
 family that does not split with its vision. `KV_BITS` or
 `KV_QUANT_SCHEME` exported in the server's environment keeps a model on
-one Mac the same way, unless the model's own `env` sets that variable
-empty, and the line names the variable. Under `auto`
+one Mac the same way, and the line names the variable. Unset those
+variables in the server's environment to allow splitting. Under `auto`
 such a model loads here as today, and one line names the setting. Under `always` the
 load is refused, with the setting to remove. An mmproj of such a family
 that gmlx paired from the model's folder, or that a pull named, keeps the
@@ -513,8 +515,9 @@ The server answers four routes about its cluster, behind its API key:
 
 `GET /v1/cluster` reaches each paired Mac for its state with `?check=1`
 only, as `gmlx cluster status` does. With the cluster off in this
-server, the routes answer `"enabled": false` and the reason, and a pin
-is refused.
+server, `GET /v1/cluster` and `GET /v1/cluster/ledger` answer
+`"enabled": false` and the reason, `POST /v1/cluster/pin` is refused,
+and `POST /v1/cluster/plan` still computes and returns a plan.
 
 A pin takes the body of a plan, such as
 `{"model": "big", "nodes": ["studio", "laptop"], "cuts": [40]}`, and a

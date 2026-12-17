@@ -242,7 +242,12 @@ def test_a_page_of_another_site_cannot_make_a_keyless_server_check_its_peers(cli
     monkeypatch.setattr(routes, "status", lambda check: dialed.append(check) or {"ok": 1})
     cross = {**AUTH, "Sec-Fetch-Site": "cross-site"}
     assert client.get("/v1/cluster?check=1", headers=cross).status_code == 200
+    # server.api_key sets hardening._AUTH_FLAG without setting the vendor env key:
+    # authenticated cross-site ?check=1 must still be allowed.
     monkeypatch.setattr(_APP, "_server_api_key", lambda: None)
+    assert client.get("/v1/cluster?check=1", headers=cross).status_code == 200
+    # Truly keyless server (no hardening auth flag and no vendor env key) refuses cross-site.
+    monkeypatch.setattr(_APP.app.state, sp_hardening._AUTH_FLAG, False, raising=False)
     r = client.get("/v1/cluster?check=1", headers=cross)
     assert r.status_code == 403
     assert "a page of another site may not ask for that" in r.json()["error"]["message"]
@@ -250,7 +255,7 @@ def test_a_page_of_another_site_cannot_make_a_keyless_server_check_its_peers(cli
     assert client.get("/v1/cluster?check=1", headers={
         **AUTH, "Sec-Fetch-Site": "same-origin"}).status_code == 200
     assert client.get("/v1/cluster?check=1", headers=AUTH).status_code == 200
-    assert dialed == [True, False, True, True]
+    assert dialed == [True, True, False, True, True]
 
 
 def test_while_its_port_is_held_the_routes_say_the_cluster_is_off_and_why(
@@ -551,3 +556,20 @@ def test_the_ledger_reads_only_the_stages_after_a_number(served):
     for bad in ("x", "-1", "1.5", "9" * 40):
         r = s.client.get(f"/v1/cluster/ledger?since={bad}", headers=AUTH)
         assert r.status_code == 400, bad
+
+
+# M28: POST /v1/cluster/plan respects kept_here settings consistently with
+# Splits.prepare and POST /v1/cluster/pin.
+
+def test_plan_route_respects_kept_here_for_streamed_model(served):
+    s = served
+    r = s.client.post("/v1/cluster/plan", headers=AUTH, json={"model": "streamed"})
+    assert r.status_code == 200, r.text
+    doc = r.json()
+    assert doc["plan"]["kind"] == "local"
+    assert any("stream: experts keeps it on one Mac" in line for line in doc["plan"]["reasons"])
+    # Pinning forces cluster: always, which must refuse with 422 (ClusterRefusal).
+    r_pin = s.client.post("/v1/cluster/plan", headers=AUTH,
+                          json={"model": "streamed", "cuts": [2]})
+    assert r_pin.status_code == 422, r_pin.text
+    assert "stream: experts keeps it on one Mac" in r_pin.json()["error"]["message"]

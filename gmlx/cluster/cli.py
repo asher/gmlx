@@ -421,7 +421,7 @@ def _cmd_status(argv, prog: str) -> int:
     try:
         doc = status_doc(ccfg, ClusterHome(), check=not a.offline,
                          push_dir=push_folder(cfg) if cfg is not None else None)
-    except PairingError as e:
+    except (PairingError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     on, why, rows, bridge = doc["enabled"], doc["reason"], doc["peers"], doc["bridge"]
@@ -878,12 +878,12 @@ def _cmd_pair(argv, prog: str) -> int:
     home = ClusterHome()
     try:
         first = not home.peers()
-    except PairingError:
+    except (PairingError, OSError):
         first = False                   # the pairing reports the store itself
     asked = _ask_local_network(a, ccfg)
     try:
         rc = _join(a, home, ccfg) if a.code is not None else _wait(a, home, ccfg)
-    except PairingError as e:
+    except (PairingError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         rc = 1
     if asked is not None and rc == 1:
@@ -1023,7 +1023,7 @@ def _cmd_remove(argv, prog: str) -> int:
     try:
         gone = home.remove_peer(a.name)
         names = [p.name for p in home.peers()]
-    except PairingError as e:
+    except (PairingError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     if gone is None:
@@ -1155,6 +1155,7 @@ def plan_doc(model: str, path: str, rm, ccfg, home, *, ctx=None, width=None,
     when planned outside the server. Raises PinError for a malformed pin,
     and ClusterError, PairingError or ValueError when the model cannot be
     planned."""
+    import dataclasses
     import os
 
     from gmlx.config import ResolvedModel, env_for
@@ -1163,16 +1164,23 @@ def plan_doc(model: str, path: str, rm, ccfg, home, *, ctx=None, width=None,
     from . import profile as profiles
     from .errors import ClusterRefusal
     from .identity import chip, file_identity, gpu_cores
-    from .prepare import split_env
+    from .prepare import kept_here, split_env
 
     setting = getattr(rm, "cluster", None)
-    # Priced in the env window the build reads, never another model's in
-    # os.environ.
-    env = split_env(env_for(rm), rm) if isinstance(rm, ResolvedModel) else None
+    # Check kept_here against the model's raw env before split_env clears
+    # KV_BITS and KV_QUANT_SCHEME for pricing the split's fp16 KV.
+    raw_env = env_for(rm) if isinstance(rm, ResolvedModel) else None
+    env = split_env(raw_env, rm) if raw_env is not None else None
     rope = getattr(rm, "rope_scaling", None)
     pins, forced = plan_pins(nodes, cuts, setting, flags=flags)
     policy = forced or (setting.split if setting is not None and setting.split else
                         ccfg.split)
+    keep_why, drop_vision = (kept_here(rm, raw_env, policy, path)
+                             if rm is not None and policy != "never" else (None, False))
+    if keep_why is not None and policy == "always" and ccfg.coordinate != "never":
+        raise ClusterRefusal(
+            f"cluster: always cannot split {os.path.basename(path)}: {keep_why} "
+            "keeps it on one Mac; remove that setting or set cluster: auto")
     ctx = ctx or (setting.ctx if setting is not None else None)
     width = width or (setting.width if setting is not None else None)
     me = _name(ccfg)
@@ -1200,24 +1208,35 @@ def plan_doc(model: str, path: str, rm, ccfg, home, *, ctx=None, width=None,
     # Under always, an mmproj the folder scan paired whose vision does not
     # split leaves the model split without it, as its build does.
     without = policy == "always" and bool(getattr(rm, "mmproj_paired", False))
-    try:
-        vision = _plan_vision(path, rm, env)
-    except ClusterRefusal as e:
-        if not without:
-            raise
+    if keep_why is not None:
         vision = None
-        skipped.append(f"{e}; cluster: always splits it without its mmproj")
+    elif drop_vision:
+        vision = None
+        mmproj_name = os.path.basename(str(getattr(rm, "mmproj", "")))
+        skipped.append(f"{mmproj_name} does not split with its vision; "
+                       "cluster: always splits it without its mmproj")
+    else:
+        try:
+            vision = _plan_vision(path, rm, env)
+        except ClusterRefusal as e:
+            if not without:
+                raise
+            vision = None
+            skipped.append(f"{e}; cluster: always splits it without its mmproj")
     identity = file_identity(path)
     saved = profiles.load(home, identity)
     objective = placement.objective_of(setting, ccfg, env, step=step)
+    plan_policy = "never" if keep_why is not None else policy
 
     def planned(vision):
         priced = placement.price_for(path, ctx=ctx, width=width, env=env, vision=vision,
                                      rope=rope)
         timed = profiles.planner_profile(saved, offers, priced.costs, objective["chunk"],
                                          transport_for=ccfg.transport_for)
-        plan = placement.plan_priced(priced, offers, policy=policy, pins=pins, profile=timed,
-                                     **objective)
+        plan = placement.plan_priced(priced, offers, policy=plan_policy, pins=pins,
+                                     profile=timed, **objective)
+        if keep_why is not None:
+            plan = dataclasses.replace(plan, reasons=(f"{keep_why} keeps it on one Mac",))
         return priced, timed, plan
 
     priced, timed, plan = planned(vision)
@@ -1331,7 +1350,7 @@ def _cmd_plan(argv, prog: str) -> int:
     except PinError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    except (ClusterError, PairingError, ValueError) as e:
+    except (ClusterError, PairingError, OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     if a.json:
@@ -1368,7 +1387,7 @@ def _server(a, cfg) -> tuple[str, str | None]:
         from gmlx.serve import lifecycle
 
         host, port = lifecycle.auto_target(None, None)
-    host = "127.0.0.1" if host in ("", "0.0.0.0", "::") else host
+    host = _asked_at(host)
     return f"http://{f'[{host}]' if ':' in host else host}:{port}", key
 
 
@@ -1609,7 +1628,7 @@ def _cmd_push(argv, prog: str) -> int:
     home = ClusterHome()
     try:
         peer = push_peer(home.peers(), a.to)
-    except (PairingError, ValueError) as e:
+    except (PairingError, OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     if not peer.host or not peer.port:
@@ -1617,9 +1636,14 @@ def _cmd_push(argv, prog: str) -> int:
         return 1
     name = os.path.basename(path)
     try:
+        mine = _mine(home, ccfg)
+    except (PairingError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    try:
         link = open_link(TcpTransport(), peer.host, peer.port, peer=peer,
-                         mine=_mine(home, ccfg), timeouts=Timeouts.from_cfg(ccfg))
-    except ClusterError as e:
+                         mine=mine, timeouts=Timeouts.from_cfg(ccfg))
+    except (ClusterError, OSError) as e:
         print(f"error: {_said(e)}", file=sys.stderr)
         if _unanswered(e, peer.host):
             print(_local_network_hint(), file=sys.stderr)
@@ -1635,7 +1659,7 @@ def _cmd_push(argv, prog: str) -> int:
         link.close("interrupted")
         print("interrupted; run the same command again to resume", file=sys.stderr)
         return 130
-    except (ClusterError, OSError) as e:
+    except (ClusterError, OSError, ValueError) as e:
         progress.done()
         print(f"error: {_said(e)}", file=sys.stderr)
         return 1

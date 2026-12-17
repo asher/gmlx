@@ -5,13 +5,12 @@ hidden state crosses the wire codec at every cut, as it does between two
 Macs."""
 from __future__ import annotations
 
-import os
-
 import pytest
 
 import mlx.core as mx
 from mlx.utils import tree_flatten
 
+from helpers import _real_apple_gpu
 from gmlx.cache import kv_cache
 from gmlx.cluster import contract, protocol
 from gmlx.cluster.cache import RemoteSegmentCache
@@ -595,7 +594,7 @@ def test_a_split_deepseek_v41_carries_the_ids_a_later_layer_reads(monkeypatch, l
         _check_split(ref, adapter, mt, cuts, spec.n_layers, batch)
 
 
-_GPU = not os.environ.get("KQUANT_FORCE_CPU") and mx.metal.is_available()
+_GPU = _real_apple_gpu()
 
 
 @pytest.mark.parametrize("served", [

@@ -213,3 +213,29 @@ def test_the_cluster_is_on_only_when_a_peer_is_paired(tmp_path, monkeypatch):
     assert not cluster.enabled(ClusterCfg(enabled=False), home)
     monkeypatch.setenv("GMLX_CLUSTER", "0")
     assert not cluster.enabled(ClusterCfg(enabled=True), home)
+
+
+# M32: _normalize_model_cluster rejects falsy invalid values for nodes/cuts
+# instead of coercing them to (), and _cluster_split maps False -> "never".
+
+@pytest.mark.parametrize("value, match", [
+    ({"cuts": 0}, "above 0"),
+    ({"cuts": False}, "expected a list of layer numbers"),
+    ({"cuts": True}, "expected a list of layer numbers"),
+    ({"cuts": ""}, "expected a list of layer numbers"),
+    ({"nodes": 0}, "expected a list of node names"),
+    ({"nodes": False}, "expected a list of node names"),
+    ({"nodes": ""}, "expected a list of node names"),
+    ({"nodes": ["studio", 0]}, "is not a node name"),
+    ({"split": True}, "ambiguous"),
+])
+def test_falsy_invalid_nodes_and_cuts_are_refused(value, match):
+    with pytest.raises(ConfigError, match=match):
+        build_config(_doc(cluster=value))
+
+
+def test_cluster_split_false_maps_to_never():
+    assert _resolved(_doc(cluster={"split": False})).cluster == ModelClusterCfg(split="never")
+    assert build_config({**_doc(), "cluster": {"split": False}}).cluster.split == "never"
+    with pytest.raises(ConfigError, match="ambiguous"):
+        build_config({**_doc(), "cluster": {"split": True}})

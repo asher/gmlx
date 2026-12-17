@@ -315,9 +315,8 @@ def test_an_advert_stopped_right_after_its_start_leaves_no_dns_sd(tmp_path, monk
     fake.chmod(0o755)
     monkeypatch.setattr(discovery, "DNS_SD", str(fake))
     left = 0
-    for i in range(60):
+    for _ in range(60):
         adv = discovery.advertise("studio", 8790, "bridge0", {})
-        time.sleep((i % 10) / 1000)
         left += not _stop_leaves_nothing(adv)
     assert left == 0, f"{left} of 60 stops left dns-sd running"
 

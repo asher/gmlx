@@ -1692,3 +1692,70 @@ def test_model_arg_resolves_discovered_model_and_fills_family(
     doc = json.loads(capsys.readouterr().out)
     assert doc["model"] == "tiny-q8" and doc["path"] == str(gguf_path)
 
+
+
+# M28: plan_doc checks kept_here (stream, kv_bits, speculative) under auto and always.
+
+def test_plan_doc_respects_kept_here_settings(make_node, tmp_path):
+    from gmlx.cluster.errors import ClusterRefusal
+    from gmlx.config import ClusterCfg, build_config, resolve_model
+    from test_loader_api import _mint_tiny_llama
+
+    gguf_path = str(tmp_path / "tiny.gguf")
+    _mint_tiny_llama(gguf_path, q8_0=True, untied=True, layers=4)
+    a = make_node("alpha")
+    ccfg = ClusterCfg(name="alpha")
+    for name, extra, want_why in (
+        ("streamed", {"stream": "experts"}, "stream: experts"),
+        ("kv", {"overrides": {"load": {"kv_bits": 8}}}, "kv_bits"),
+        ("spec", {"speculative": True}, "speculative: true"),
+    ):
+        cfg = build_config({"models": {name: {"path": gguf_path, **extra}}})
+        rm = resolve_model(name, cfg)
+        doc = cli.plan_doc(name, gguf_path, rm, ccfg, a.home)
+        assert doc["plan"]["kind"] == "local"
+        assert any(f"{want_why} keeps it on one Mac" in r for r in doc["plan"]["reasons"])
+        with pytest.raises(ClusterRefusal, match=want_why):
+            cli.plan_doc(name, gguf_path, rm, ccfg, a.home, cuts=[2])
+
+
+# M29: bench _server maps IPv6 wildcard "::" to "::1" instead of "127.0.0.1".
+
+def test_bench_server_maps_ipv6_wildcard_to_ipv6_loopback():
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(api_key=None, url=None, config="/tmp/cfg.yaml")
+    cfg = SimpleNamespace(host="::", port=8080, api_key=None)
+    root, key = cli._server(args, cfg)
+    assert root == "http://[::1]:8080" and key is None
+    cfg_v4 = SimpleNamespace(host="0.0.0.0", port=8080, api_key=None)
+    assert cli._server(args, cfg_v4)[0] == "http://127.0.0.1:8080"
+
+
+# M30: push handles ValueError/HeaderEnds on non-GGUF files cleanly, and
+# subcommands handle OSError from ClusterHome without tracebacks.
+
+def test_push_catches_non_gguf_value_error_and_subcommands_catch_home_oserror(
+        make_node, monkeypatch, tmp_path, capsys):
+    from split_macs import pair_both
+
+    a, b = make_node("alpha"), make_node("beta")
+    pair_both(a, b)
+    _as(monkeypatch, a)
+    cfg = _config(tmp_path)
+
+    bad_gguf = tmp_path / "not-a-gguf.gguf"
+    bad_gguf.write_bytes(b"not a valid gguf header at all")
+    rc = cli.cmd_cluster(["push", str(bad_gguf), "--to", "beta", "--config", cfg])
+    assert rc == 1
+    assert "error:" in capsys.readouterr().err
+
+    monkeypatch.setattr(pairing.ClusterHome, "peers",
+                        lambda self: (_ for _ in ()).throw(OSError("permission denied")))
+    for argv in (
+        ["status", "--offline", "--config", cfg],
+        ["remove", "beta"],
+        ["push", str(bad_gguf), "--to", "beta", "--config", cfg],
+    ):
+        assert cli.cmd_cluster(argv) == 1
+        assert "permission denied" in capsys.readouterr().err
