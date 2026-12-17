@@ -1227,6 +1227,7 @@ def test_a_split_builds_its_vision_config_under_the_models_env_window(monkeypatc
     """The build's price, gmlx cluster plan and a pin each build the vision
     container's config under the model's env window, so all three see the
     indexer sidecar the load merges."""
+    import gmlx.config as config
     from gmlx.cluster import cli, prepare, routes, vision
     from gmlx.cluster.errors import ClusterRefusal
 
@@ -1237,16 +1238,23 @@ def test_a_split_builds_its_vision_config_under_the_models_env_window(monkeypatc
         raise RuntimeError("stop")
     monkeypatch.setattr(vision, "vision_split", spy)
     monkeypatch.setattr(vision, "splits_with", lambda path, mmproj: True)
-    env = {"GMLX_INDEXER_SIDECAR": "off"}
-    with pytest.raises(ClusterRefusal):
+    rm = config.ResolvedModel(id="m", path="/m.gguf", sampling={}, load={}, cache={},
+                              system=None, speculative=False, mmproj="/v.gguf",
+                              draft_gguf=None, pin=False, ttl_s=None)
+    window = {"GMLX_INDEXER_SIDECAR": "off"}
+    monkeypatch.setattr(config, "env_for", lambda spec: dict(window))
+    env = prepare.split_env(window, rm)
+    with pytest.raises((ClusterRefusal, routes.Refused)):
         if route == "build":
             prep = SimpleNamespace(setting=None, mmproj="/v.gguf", vision=None, rope=None,
                                    model_path="/m.gguf", env=env)
             prepare.Splits._price(None, prep)
         elif route == "plan":
-            cli._plan_vision("/m.gguf", SimpleNamespace(mmproj="/v.gguf"), env)
+            ccfg = SimpleNamespace(name="alpha", split="auto", coordinate="auto")
+            home = SimpleNamespace(peers=lambda: [], node_id=lambda: "n" * 16)
+            cli.plan_doc("m", "/m.gguf", rm, ccfg, home)
         else:
-            routes._vision_spec("/m.gguf", "/v.gguf", None, env)
+            routes._check_pin("m", "/m.gguf", rm, SimpleNamespace(nodes=None, cuts=None))
     assert seen == [env]
 
 
