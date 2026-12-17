@@ -224,7 +224,10 @@ def _claim(queries, keys, values, cache, scale, mask, sinks):
     if qL > 1 and gqa * ((qL + 1) // 2) > 32:
         return None
     P = info["P"]
-    if P < env_int("GMLX_CASCADE_MIN_P", 1024):
+    # A split model's follower caches carry the threshold the coordinator
+    # applied ("min_p"), so both Macs route as one would.
+    min_p = info.get("min_p")
+    if P < (env_int("GMLX_CASCADE_MIN_P", 1024) if min_p is None else min_p):
         return None
     pads = _pads(cache)
     if pads is None or len(pads) < B:

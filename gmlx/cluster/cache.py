@@ -32,11 +32,12 @@ the entries that hold a dropped one as the drop is named
 The engine's shared-prefix stamp (``_gmlx_cascade``, see
 ``gmlx.upstream.cascade_sdpa``) lands on the stand-in as on a local cache,
 and filter and extend keep it as a batch cache does. The follower's caches
-take its prefix length, the one fact the decode route claims on: CACHE_MAKE,
-CACHE_FILTER and CACHE_EXTEND carry it as ``cascade``, and :meth:`ensure`,
-which runs before every FORWARD, sends a stamp set since the last op as a
-CACHE_FILTER that names no rows. So the follower's layers take the cascade
-route exactly when the coordinator's do.
+take its prefix length, the one fact the decode route claims on, when it
+meets this Mac's GMLX_CASCADE_MIN_P; the follower claims on it with no
+threshold of its own. CACHE_MAKE, CACHE_FILTER and CACHE_EXTEND carry it as
+``cascade``, and :meth:`ensure`, which runs before every FORWARD, sends a
+stamp set since the last op as a CACHE_FILTER that names no rows. So the
+follower's layers take the cascade route exactly when the coordinator's do.
 
 A cache reply the stand-in cannot read (not a map, a handle missing or not
 a handle, a size, bytes or empty of another type) closes the link through
@@ -52,6 +53,7 @@ from typing import Sequence
 
 from gmlx._vendor.mlx_vlm.apc_adapters import Capability, register_capability
 from gmlx.cache.kv_cache import _BaseCache, _cascade_extend, _cascade_filter
+from gmlx.envflags import env_int
 
 from .errors import ClusterCacheMiss, ClusterProtocolError, ClusterRemoteError, Status
 from .protocol import Op
@@ -77,11 +79,14 @@ CASCADE_MAX_P = (1 << 31) - 1
 def cascade_prefix(stamp) -> int | None:
     """The shared prefix length of a cascade stamp, the one fact a
     follower's caches take; None for no stamp or one the route never
-    claims on."""
+    claims on here. The threshold is this Mac's GMLX_CASCADE_MIN_P, which
+    the follower's caches then take in place of their own."""
     if not isinstance(stamp, dict) or not stamp.get("tok"):
         return None
     p = stamp.get("P")
     if not isinstance(p, int) or isinstance(p, bool) or not 0 < p <= CASCADE_MAX_P:
+        return None
+    if p < env_int("GMLX_CASCADE_MIN_P", 1024):
         return None
     return p
 
@@ -468,7 +473,10 @@ class RemoteSegmentCache(_BaseCache):
             raise ClusterCacheMiss("the follower dropped a row to merge to free memory")
         meta = None if prefix_lens is None else {"prefix_lens": _ints(prefix_lens)}
         try:
-            reply = first._op(Op.CACHE_MERGE, [c.ensure() for c in caches], meta, mine=False)
+            # The merged caches start unstamped, so a row's unsent stamp
+            # is not sent first.
+            reply = first._op(Op.CACHE_MERGE, [c._ensure(sync=False) for c in caches],
+                              meta, mine=False)
         except ClusterRemoteError as e:
             if e.status in _GONE:
                 raise ClusterCacheMiss(f"the follower no longer holds a row to merge "

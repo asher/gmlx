@@ -71,6 +71,12 @@ def _batch(seg, rows: int):
             RemoteSegmentCache(seg).to_batch([0] * rows)]
 
 
+@pytest.fixture(autouse=True)
+def _min_p(monkeypatch):
+    """A shared prefix of ``_SHARED`` meets the route's threshold."""
+    monkeypatch.setenv("GMLX_CASCADE_MIN_P", "16")
+
+
 @pytest.fixture
 def stub_kernel(monkeypatch):
     """The fused op as a stub, with the route's GPU and size gates open:
@@ -85,7 +91,6 @@ def stub_kernel(monkeypatch):
 
     monkeypatch.setattr(mlx_kquant, "sdpa_decode_gqa_cascade", fused, raising=False)
     monkeypatch.setattr(cascade_sdpa, "cpu_default_device", lambda: False)
-    monkeypatch.setenv("GMLX_CASCADE_MIN_P", "16")
     return calls
 
 
@@ -120,6 +125,36 @@ def test_a_follower_cache_claims_the_route_after_a_stamped_batch_and_not_otherwi
     n = len(seg.ops)
     stamped[1].ensure()
     assert seg.ops[n:] == []                           # nothing new to send
+
+
+def test_the_follower_takes_the_coordinators_threshold(follower, stub_kernel, monkeypatch):
+    """The coordinator's GMLX_CASCADE_MIN_P decides for both Macs: a
+    prefix below it sends no stamp, and one that meets it claims on the
+    follower whatever threshold the follower's own env names."""
+    f = follower
+    seg, entry = _ref(f)
+    monkeypatch.setenv("GMLX_CASCADE_MIN_P", str(len(_SHARED) + 1))
+    below = _batch(seg, 2)
+    cascade_sdpa._stamp_caches(below, _rows([1, 2], [3]))
+    below[1].ensure()
+    _fill(entry, below[1].handle, rows=2, tokens=48)
+    assert _prefix(entry, below[1]) is None
+    assert not _claims(below[0], 2, 48)                # nor the coordinator's
+    assert not _claims(_held(entry, below[1]).caches[0], 2, 48)
+
+    monkeypatch.setenv("GMLX_CASCADE_MIN_P", str(len(_SHARED)))
+    meets = _batch(seg, 2)
+    cascade_sdpa._stamp_caches(meets, _rows([1, 2], [3]))
+    meets[1].ensure()
+    _fill(entry, meets[1].handle, rows=2, tokens=48)
+    assert _prefix(entry, meets[1]) == (len(_SHARED), 2)
+    monkeypatch.setenv("GMLX_CASCADE_MIN_P", "4096")   # the follower's own env
+    assert all(_claims(c, 2, 48) for c in _held(entry, meets[1]).caches)
+
+    monkeypatch.setenv("GMLX_CASCADE_MIN_P", str(len(_SHARED) + 1))
+    for c in meets:
+        c.filter([0, 1])
+    assert _prefix(entry, meets[1]) is None            # raised: the next op clears
 
 
 def test_a_stamp_set_after_the_caches_are_made_reaches_them_before_the_next_forward(follower):
@@ -188,6 +223,22 @@ def test_the_stamp_follows_filter_and_join_as_on_one_mac(follower, monkeypatch):
     live = ar._extend_cache(live, other)
     assert "_gmlx_cascade" not in live[0].__dict__ and "_gmlx_cascade" not in live[1].__dict__
     assert _prefix(entry, live[1]) is None
+
+
+def test_a_merge_sends_no_rows_stamp_first(follower):
+    """The merged caches start unstamped, so a row's unsent stamp costs
+    no op before the merge."""
+    f = follower
+    seg, entry = _ref(f)
+    rows = [RemoteSegmentCache(seg) for _ in range(2)]
+    for r in rows:
+        r.ensure()
+        _fill(entry, r.handle, tokens=48)
+        cascade_sdpa._stamp_caches([r], _rows([1]))
+    n = len(seg.ops)
+    merged = RemoteSegmentCache.merge(rows)
+    assert [op for op, _ in seg.ops[n:]] == ["CACHE_MERGE"]
+    assert _prefix(entry, merged) is None
 
 
 @pytest.mark.parametrize("bad", ["x", 0, -4, True, 1 << 31])
