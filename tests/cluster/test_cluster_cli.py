@@ -1634,3 +1634,61 @@ def test_status_reads_a_port_that_answers_with_something_not_http(nodes, monkeyp
     assert cli.cmd_cluster(["status"]) == 0
     out = capsys.readouterr().out
     assert "1 paired Mac:" in out and "The server at" not in out
+
+
+# H17: pair validates --port range (0..65535 without CODE, 1..65535 with CODE),
+# rejects empty CODE instead of listening, and fails fast on non-EADDRINUSE
+# bind refusal instead of writing a pending file and waiting.
+
+def test_pair_validates_port_and_refuses_non_eaddrinuse_bind_failure(
+        make_node, monkeypatch, tmp_path, capsys):
+    a = make_node("alpha")
+    _as(monkeypatch, a)
+    cfg = _config(tmp_path)
+
+    for bad_argv in (
+        ["pair", "--port", "70000", "--config", cfg],
+        ["pair", "--port", "-1", "--config", cfg],
+        ["pair", "K7QD2MX9PT", "--port", "0", "--host", "127.0.0.1", "--config", cfg],
+        ["pair", "", "--config", cfg],
+    ):
+        assert cli.cmd_cluster(bad_argv) == 2
+        assert capsys.readouterr().err
+
+    def fail_non_eaddrinuse(self, **kw):
+        self.port_taken = False
+        self.refusal = "cannot listen on port 1: Permission denied"
+        return False
+
+    monkeypatch.setattr(listener.Listener, "start", fail_non_eaddrinuse)
+    rc = cli.cmd_cluster(["pair", "--port", "1", "--config", cfg])
+    assert rc == 1
+    assert "Permission denied" in capsys.readouterr().err
+    assert not list((a.home.path / "pending").glob("*")) if (a.home.path / "pending").exists() else True
+
+
+# H18: _model_arg runs merge_discovered and fill_families so discover:-only
+# models work in gmlx cluster plan and push.
+
+def test_model_arg_resolves_discovered_model_and_fills_family(
+        make_node, monkeypatch, tmp_path, capsys):
+    from test_loader_api import _mint_tiny_llama
+
+    mdir = tmp_path / "models"
+    mdir.mkdir()
+    gguf_path = mdir / "tiny-q8.gguf"
+    _mint_tiny_llama(str(gguf_path), q8_0=True, untied=True, layers=4)
+    cfg_path = tmp_path / "gmlx.yaml"
+    cfg_path.write_text(json.dumps({
+        "discover": [{"dir": str(mdir)}],
+        "cluster": {"name": "alpha"},
+    }))
+    a = make_node("alpha")
+    _as(monkeypatch, a)
+    path, rm = cli._model_arg("tiny-q8", str(cfg_path))
+    assert path == str(gguf_path)
+    assert rm is not None and rm.path == str(gguf_path)
+    assert cli.cmd_cluster(["plan", "tiny-q8", "--config", str(cfg_path), "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["model"] == "tiny-q8" and doc["path"] == str(gguf_path)
+

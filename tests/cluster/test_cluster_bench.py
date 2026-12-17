@@ -779,3 +779,26 @@ def test_a_refused_profile_save_still_writes_the_results(monkeypatch, tmp_path, 
     # Saved, it exits 0.
     doc["models"][0]["identity"] = "ab" * 32
     assert cli.cmd_cluster(argv) == 0
+
+
+# H15: prompt_of leaves BOS + nonce headroom for prefill_step_size, and
+# coordinator._phase classifies 1-token forwards as decode even under
+# cb_phase == "prefill".
+
+def test_prompt_of_margin_and_single_token_phase_is_decode(monkeypatch):
+    import mlx.core as mx
+
+    from gmlx.cluster import coordinator
+    from gmlx.serve import cb_phase
+
+    p = B.prompt_of(2048)
+    nonce, *words = p.split()
+    assert len(nonce) == 12
+    assert len(words) == 2032
+    # Worst-case 1 token per hex char + BOS + separator + 2032 words <= 2048.
+    assert len(nonce) + 2 + len(words) <= 2048
+
+    monkeypatch.setattr(cb_phase, "snapshot", lambda: ("prefill", None, False))
+    assert coordinator._phase(mx.zeros((1, 1, 8))) == "decode"
+    assert coordinator._phase(mx.zeros((1, 4, 8))) == "prefill"
+

@@ -718,28 +718,51 @@ class Receiver:
         it is what lets a push of that split GGUF resume."""
         from gmlx.safe_path import folded
 
-        with self._lock:
-            held = {name for (where, name) in self._busy if where == folder}
         try:
-            names = os.listdir(folder)
+            dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except OSError:
             return
-        too_old = time.time() - PART_MAX_AGE_S
-        for n in names:
-            base = n[:-len(PART)] if n.endswith(PART) else \
-                n[:-len(RECORD)] if n.endswith(RECORD) else None
-            if base is None or n.startswith(".") or folded(base) in held:
-                continue
-            path = os.path.join(folder, n)
+        try:
             try:
-                st = os.stat(path, follow_symlinks=False)
-                if (stat.S_ISREG(st.st_mode) and st.st_mtime < too_old
-                        and not (n.endswith(RECORD) and self._places(folder, base))):
-                    os.unlink(path)
-                    _log.info("cluster: removed %s, left by a push that has not resumed "
-                              "in %d days", n, PART_MAX_AGE_S // 86400)
+                names = os.listdir(dir_fd)
             except OSError:
-                continue
+                return
+            too_old = time.time() - PART_MAX_AGE_S
+            for n in names:
+                base = n[:-len(PART)] if n.endswith(PART) else \
+                    n[:-len(RECORD)] if n.endswith(RECORD) else None
+                if base is None or n.startswith("."):
+                    continue
+                key = (folder, folded(base))
+                with self._lock:
+                    if key in self._busy:
+                        continue
+                try:
+                    st = os.stat(n, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if not (stat.S_ISREG(st.st_mode) and st.st_mtime < too_old):
+                    continue
+                if n.endswith(RECORD) and self._places(folder, base):
+                    continue
+                # Re-check _busy and the file identity/mtime under _lock so a
+                # concurrent _claim cannot resume this file between stat and unlink.
+                with self._lock:
+                    if key in self._busy:
+                        continue
+                    try:
+                        st2 = os.stat(n, dir_fd=dir_fd, follow_symlinks=False)
+                        if (not stat.S_ISREG(st2.st_mode)
+                                or (st2.st_dev, st2.st_ino) != (st.st_dev, st.st_ino)
+                                or st2.st_mtime >= too_old):
+                            continue
+                        os.unlink(n, dir_fd=dir_fd)
+                    except OSError:
+                        continue
+                _log.info("cluster: removed %s, left by a push that has not resumed "
+                          "in %d days", n, PART_MAX_AGE_S // 86400)
+        finally:
+            os.close(dir_fd)
 
     def _places(self, folder: str, first: str) -> bool:
         """Whether a file the record of ``first`` marks as all received

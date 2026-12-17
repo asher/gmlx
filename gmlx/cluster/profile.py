@@ -301,8 +301,17 @@ def prefill_fit(points) -> tuple:
 
 def _prefill_stages(ledger, since: int) -> list:
     """The prefill stages recorded after stage number ``since``, without
-    the split's first, which runs cold."""
-    return ledger.stages("prefill", max(int(since), ledger.first("prefill")))
+    the split's first, which runs cold, and without tiny tail remainder
+    chunks left when a prompt slightly exceeds prefill_step_size."""
+    stages = ledger.stages("prefill", max(int(since), ledger.first("prefill")))
+    if len(stages) < 2:
+        return stages
+    hi = max(s.tokens for s in stages)
+    if hi >= 64:
+        kept = [s for s in stages if s.tokens >= 16]
+        if kept:
+            return kept
+    return stages
 
 
 def _node_times(ledger, pick, layers: int, head: float = 0.0, since: int = 0) -> dict:

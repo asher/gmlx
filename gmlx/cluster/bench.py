@@ -231,8 +231,8 @@ def spread(values) -> dict:
 
 def prompt_of(tokens: int) -> str:
     """About ``tokens`` tokens of text after a nonce, so no prefix cache
-    holds it."""
-    return f"{uuid.uuid4().hex[:12]} " + " ".join(["the"] * max(1, int(tokens) - 8))
+    holds it, leaving margin for BOS and nonce tokenization."""
+    return f"{uuid.uuid4().hex[:12]} " + " ".join(["the"] * max(1, int(tokens) - 16))
 
 
 @dataclass(frozen=True)

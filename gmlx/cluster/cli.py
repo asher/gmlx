@@ -538,13 +538,13 @@ def _join(a, home, ccfg) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
     if a.host:
-        host, port = a.host, a.port or ccfg.port
+        host, port = a.host, (ccfg.port if a.port is None else a.port)
     else:
         found = _find_waiting()
         if found is None:
             return 1
         host, port = found
-        port = a.port or port
+        port = port if a.port is None else a.port
     try:
         key, theirs = pair_with(TcpTransport(), host, port, code,
                                 mine=_mine(home, ccfg, listens=True))
@@ -752,6 +752,10 @@ def _wait(a, home, ccfg) -> int:
     lst.expect_pairing(key, expires, name=alias)
     handed = not _bind(lst, home, expires)
     if handed:
+        if not lst.port_taken:
+            print(f"error: {lst.refusal or f'cannot listen on port {port}'}",
+                  file=sys.stderr)
+            return 1
         # A running listener on this Mac holds the port; hand it the pairing.
         try:
             home.write_pending(key, expires, name=alias)
@@ -759,10 +763,9 @@ def _wait(a, home, ccfg) -> int:
             print(f"error: cannot hand the pairing to the listener on port {port}: {e}",
                   file=sys.stderr)
             return 1
-        if lst.port_taken:
-            print(f"Port {port} is in use on this Mac. If gmlx holds it, this pairing goes "
-                  "through it. If another program holds it, press Ctrl-C and run again "
-                  "with --port.")
+        print(f"Port {port} is in use on this Mac. If gmlx holds it, this pairing goes "
+              "through it. If another program holds it, press Ctrl-C and run again "
+              "with --port.")
     print(f"pairing code: {code}")
     print(f"On the other Mac, run: gmlx cluster pair {code}")
     adv = _offer_handed(lst, home, ccfg, name, port) if handed else \
@@ -856,6 +859,12 @@ def _cmd_pair(argv, prog: str) -> int:
     a = ap.parse_args(argv)
     from .pairing import ClusterHome, PairingError
 
+    if a.port is not None:
+        lo = 1 if a.code is not None else 0
+        if a.port < lo or a.port > 65535:
+            print(f"error: --port must be {lo}..65535 (got {a.port}); pass a valid TCP port",
+                  file=sys.stderr)
+            return 2
     if a.code == "-":
         try:
             a.code = _read_code()
@@ -873,7 +882,7 @@ def _cmd_pair(argv, prog: str) -> int:
         first = False                   # the pairing reports the store itself
     asked = _ask_local_network(a, ccfg)
     try:
-        rc = _join(a, home, ccfg) if a.code else _wait(a, home, ccfg)
+        rc = _join(a, home, ccfg) if a.code is not None else _wait(a, home, ccfg)
     except PairingError as e:
         print(f"error: {e}", file=sys.stderr)
         rc = 1
@@ -1034,12 +1043,18 @@ def _model_arg(raw: str, config: str | None):
     import os
 
     from gmlx.config import load_cli_config, resolve_cli_model
+    from gmlx.load.discovery import fill_families, merge_discovered
 
     p = os.path.expanduser(raw)
     if os.path.exists(p) or raw.lower().endswith(".gguf") or os.sep in raw:
         return p, None
     cfg, _path = load_cli_config(config)
-    rm = resolve_cli_model(raw, cfg) if cfg is not None else None
+    if cfg is None:
+        return None, None
+    if raw.split("@", 1)[0] not in cfg.models and raw not in cfg.aliases:
+        merge_discovered(cfg)
+    fill_families(cfg)
+    rm = resolve_cli_model(raw, cfg)
     if rm is None:
         return None, None
     return rm.path, rm

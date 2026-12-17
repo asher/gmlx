@@ -2040,3 +2040,39 @@ def test_a_push_removes_parts_left_too_long_and_keeps_its_own_and_young_ones(pus
     assert got["sent"] == os.path.getsize(src)
     assert sorted(os.listdir(p.folder)) == sorted(
         ["young.gguf.push.part", "._gone.gguf.push.part", "other.gguf", "tiny.gguf"])
+
+
+# H16: Receiver._sweep must not unlink an old .push.part or .push.json that a
+# concurrent _claim marks busy between stat and unlink.
+
+def test_sweep_does_not_unlink_part_claimed_between_stat_and_unlink(pushing, monkeypatch):
+    from types import SimpleNamespace
+
+    p = pushing
+    p.folder.mkdir()
+    old = time.time() - push.PART_MAX_AGE_S - 60
+    part = p.folder / "resume.gguf.push.part"
+    rec = p.folder / "resume.gguf.push.json"
+    for f in (part, rec):
+        f.write_bytes(b"old-data")
+        os.utime(f, (old, old))
+
+    real_stat = os.stat
+    claimed = [False]
+    link_a = SimpleNamespace(name="alpha", node_id="a" * 32, conn=SimpleNamespace(hang_up=lambda: None))
+    key = (str(p.folder), "resume.gguf")
+
+    def race_stat(path, *a, **kw):
+        st = real_stat(path, *a, **kw)
+        if not claimed[0] and path == "resume.gguf.push.part":
+            claimed[0] = True
+            # Simulate Link A claiming resume.gguf right after Link B's initial stat.
+            with p.rx._lock:
+                p.rx._busy[key] = link_a
+        return st
+
+    monkeypatch.setattr(os, "stat", race_stat)
+    p.rx._sweep(str(p.folder))
+    assert claimed[0]
+    assert part.exists() and rec.exists()
+

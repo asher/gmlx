@@ -717,3 +717,47 @@ def test_a_split_and_gmlx_cluster_plan_price_each_peer_on_its_transport(macs, gg
         got = cli.plan_doc("tiny", gguf[0], ALWAYS,
                            dataclasses.replace(ccfg, peers=peers), alpha.node.home)
         assert got["plan"]["nodes"] == ["alpha", peer]
+
+
+# H15: Tiny tail remainder chunks alongside large prefill chunks do not skew
+# prefill_median_tokens or link bandwidth estimates, while multi-step sweeps
+# retain their full span for prefill_fit.
+
+def test_prefill_stages_drops_tiny_tail_remainders_preserving_fit_and_link_rate():
+    from gmlx.cluster import ledger as L
+    from gmlx.cluster.protocol import Stats
+
+    def mk(tokens: int, compute_us: int, wire_us: int, nbytes: int):
+        return L.stage_of(
+            t0_ns=0, t_eval_ns=0, t_ser_ns=0, t_sent_ns=0,
+            t_reply_ns=(wire_us + compute_us) * 1000,
+            t_done_ns=(wire_us + compute_us) * 1000,
+            bytes_out=nbytes // 2, bytes_in=nbytes // 2,
+            stats=Stats(t_recv_ns=0, t_send_ns=compute_us * 1000,
+                        queue_ns=0, compute_ns=compute_us * 1000),
+            tokens=tokens,
+        )
+
+    led = L.HopLedger("beta", 1, 2)
+    led.record("prefill", mk(2048, 50_000, 9000, 2_000_000))  # cold stage
+    for wire in (90, 100, 110):
+        led.record("decode", mk(1, 1000, wire, 64))
+    for rem in (3, 5, 2):
+        led.record("prefill", mk(2048, 20_000, 1100, 1_000_000))
+        led.record("prefill", mk(rem, 1_000, 105, 500))
+    nt = profile._node_times(led, lambda s: s.follower_compute_us, layers=1)
+    assert nt["prefill_median_tokens"] == 2048
+    assert nt["prefill_samples"] == 3
+    lt = profile._link_times(led)
+    assert lt["bytes_per_s"] == pytest.approx(1e9)
+
+    # Multi-step sweep (256..2048) keeps all 4 points so 2-param prefill_fit succeeds.
+    led2 = L.HopLedger("beta", 1, 2)
+    led2.record("prefill", mk(256, 99_000, 200, 100_000))  # cold
+    for toks in (256, 512, 1024, 2048):
+        led2.record("prefill", mk(toks, 1000 + 10 * toks, 200, toks * 512))
+    nt2 = profile._node_times(led2, lambda s: s.follower_compute_us, layers=1)
+    assert nt2["prefill_samples"] == 4
+    assert nt2["prefill_fixed_s"] == pytest.approx(1e-3)
+    assert nt2["prefill_layer_s"] == pytest.approx(10e-6)
+

@@ -253,9 +253,13 @@ def _share(p, p0) -> float:
 
 
 def _phase(h) -> str:
-    """The calling thread's phase, or one by the forward's width."""
+    """The calling thread's phase, or one by the forward's width. A
+    single-token forward runs as decode even if the batch wrapper tagged
+    a VLM generate step as prefill."""
     from gmlx.serve import cb_phase
 
+    if h.ndim > 1 and h.shape[1] <= 1:
+        return "decode"
     ph = cb_phase.snapshot()[0]
     if ph in ("prefill", "decode"):
         return ph
