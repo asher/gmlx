@@ -164,16 +164,16 @@ def test_a_prefill_chunk_is_priced_from_a_line_fit_over_short_and_long_stages():
     # stages.
     narrow = profile.measure(_split_of_stages(4, COLD + _prefill_stages((32, 48, 64, 100))))
     a = narrow["nodes"]["alpha"]
-    assert a["prefill_fixed_s"] == 0.0
+    assert a["prefill_fixed_s"] is None
     assert a["prefill_layer_s"] == pytest.approx(
         PER["alpha"] + FIXED["alpha"] * (1 / 48 + 1 / 64) / 2)
     two = [(x, FIXED["alpha"] + PER["alpha"] * x) for x in (64, 2048)]
-    assert profile.prefill_fit(two) == (0.0, pytest.approx(
+    assert profile.prefill_fit(two) == (None, pytest.approx(
         PER["alpha"] + FIXED["alpha"] * (1 / 64 + 1 / 2048) / 2))
     # So does a line with a term below 0.
     for line in ((-1e-4, 1e-6), (1e-3, -1e-7)):
         pts = [(x, line[0] + line[1] * x) for x in (200, 400, 800, 1600)]
-        assert profile.prefill_fit(pts) == (0.0, pytest.approx(
+        assert profile.prefill_fit(pts) == (None, pytest.approx(
             line[1] + line[0] * (1 / 400 + 1 / 800) / 2))
 
 
@@ -194,7 +194,7 @@ def test_one_slow_stage_of_a_few_moves_the_chunk_price_no_further_than_the_other
     at = 0 if slow == "shortest" else n - 1
     ys = [(fixed + per * x) * (factor if i == at else 1) for i, x in enumerate(xs)]
     f, p = profile.prefill_fit(zip(xs, ys))
-    got, true = f + p * 2048, fixed + per * 2048
+    got, true = (f or 0.0) + p * 2048, fixed + per * 2048
     most = max(y / x for i, (x, y) in enumerate(zip(xs, ys)) if i != at) * 2048
     assert 0.9 * true <= got <= most, (got / true, most / true)
     if n == 5:
@@ -308,3 +308,32 @@ def test_the_settings_choose_the_objective_a_model_over_the_cluster_block(monkey
             _parse_cluster(bad)
     with pytest.raises(ConfigError, match="model.cluster.optimize"):
         _normalize_model_cluster({"optimize": "fast"})
+
+
+# M15: Unfitted short-span fallback (prefill_fixed_s is None) must not dilute
+# a calibrated 2-param (prefill_fixed_s, prefill_layer_s) line in merge().
+
+def test_merge_preserves_calibrated_prefill_line_against_unfitted_short_span():
+    doc = {
+        "nodes": {
+            "alpha": profile.node_entry(
+                decode_layer_s=2e-3, decode_samples=4,
+                prefill_fixed_s=1e-3, prefill_layer_s=1e-5, prefill_samples=4,
+            ),
+        },
+        "links": {},
+    }
+    unfitted = {
+        "nodes": {
+            "alpha": profile.node_entry(
+                decode_layer_s=2e-3, decode_samples=4,
+                prefill_fixed_s=None, prefill_layer_s=8e-5, prefill_samples=20,
+            ),
+        },
+        "links": {},
+    }
+    assert profile.merge(doc, unfitted, ids={}, chips={}, keep=64)
+    a = doc["nodes"]["alpha"]
+    assert a["prefill_fixed_s"] == pytest.approx(1e-3)
+    assert a["prefill_layer_s"] == pytest.approx(1e-5)
+    assert a["prefill_samples"] == 4

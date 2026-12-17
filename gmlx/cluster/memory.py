@@ -339,13 +339,35 @@ _landed_bytes = 0
 def note_landed(nbytes: int = 0, *, cached: bool = True) -> None:
     """A take of this Mac's own of ``nbytes`` landed: its bytes are back,
     and its buffers may sit in MLX's buffer cache. A teardown that cleared
-    that cache itself (``cached`` False) only moves the count."""
+    that cache itself (``cached`` False) resets the dirty cache count and
+    moves the landings counter."""
     global _landings, _dirty, _landed_bytes
     with _LANDED_LOCK:
         _landings += 1
         if cached:
             _dirty = True
-            _landed_bytes += max(0, int(nbytes))
+            next_bytes = _landed_bytes + max(0, int(nbytes))
+            try:
+                import mlx.core as mx
+
+                cap = int(mx.get_cache_memory())
+                if cap >= 0:
+                    next_bytes = min(next_bytes, cap)
+            except Exception:  # noqa: BLE001, S110 - best-effort cap
+                pass
+            _landed_bytes = next_bytes
+        else:
+            _dirty = False
+            _landed_bytes = 0
+
+
+def note_cache_cleared() -> None:
+    """Record that MLX's buffer cache was cleared directly, resetting the
+    dirty landed-bytes estimate."""
+    global _dirty, _landed_bytes
+    with _LANDED_LOCK:
+        _dirty = False
+        _landed_bytes = 0
 
 
 def landed_in_cache() -> int:

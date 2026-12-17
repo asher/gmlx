@@ -311,14 +311,19 @@ class Prepared:
         """Close every hop no pool entry took, an installed split's too,
         and end the make's claim. Called with no lock of the pool held."""
         hops: list = []
-        if not self.taken:
-            hops, self.hops = self.hops, []
+        closing = False
+        if not self.taken and not getattr(self, "_closing", False):
+            self._closing = True
+            closing = True
+            hops = list(self.hops)
             if self.split is not None:
                 self.split.closed = True
         try:
             for hop in hops:
                 hop.unload()
         finally:
+            if closing:
+                self.hops = []
             self.splits._end(self)
 
 

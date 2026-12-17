@@ -1510,6 +1510,7 @@ def _retire_largest(gen, st: _GovState) -> RetireOutcome:
     st.pending_shed_bytes = pending
     st.shed_times.append(time.perf_counter())
     st.shed_measure_from = float(before)
+    st.shed_peer_from = None
     _STATS["orange_retires"] += 1
     _STATS["last_action"] = f"retire uid={victim}"
     return RetireOutcome.RETIRED

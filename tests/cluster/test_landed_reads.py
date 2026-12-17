@@ -227,3 +227,28 @@ def test_the_landed_bytes_count_until_the_clear_and_no_further_than_the_cache(
     assert cm.landed_in_cache() == LANDED + GB
     assert cm.clear_if_dirty()
     assert cm.landed_in_cache() == 0 and landed == ["clear"]
+
+
+# M14: cached=False resets _dirty/_landed_bytes, repeated cached=True caps at
+# mx.get_cache_memory(), and note_cache_cleared() clears dirty state.
+
+def test_note_landed_resets_on_uncached_caps_to_cache_and_note_cache_cleared(monkeypatch):
+    import mlx.core as mx
+
+    monkeypatch.setattr(cm, "_dirty", False)
+    monkeypatch.setattr(cm, "_landed_bytes", 0)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 2 * GB)
+    cm.note_landed(GB)
+    assert cm._dirty and cm._landed_bytes == GB
+    # Repeated landings cap at mx.get_cache_memory() instead of growing unboundedly.
+    for _ in range(5):
+        cm.note_landed(GB)
+    assert cm._landed_bytes == 2 * GB
+    # A teardown that cleared MLX's cache (cached=False) resets _dirty and _landed_bytes.
+    cm.note_landed(GB, cached=False)
+    assert not cm._dirty and cm._landed_bytes == 0 and cm.landed_in_cache() == 0
+    # Direct clear hook resets dirty state too.
+    cm.note_landed(GB)
+    assert cm._dirty and cm._landed_bytes == GB
+    cm.note_cache_cleared()
+    assert not cm._dirty and cm._landed_bytes == 0

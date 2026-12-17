@@ -78,6 +78,10 @@ class _Rebuild:
     prep: Any
 
 
+class _RehomeCancelled(Exception):
+    """Raised when an explicit unload cancels an in-flight re-home."""
+
+
 class _Run:
     """One re-home, on the thread that runs it (``rehoming``): the split
     entry it closed, the split formed again over the segments it kept
@@ -88,6 +92,7 @@ class _Run:
         self.entry = entry
         self.kept = None
         self.forming = False
+        self.cancelled = False
         # The split it closed and that split's remote segments, whose
         # ledgers it learns from when the split does not form again.
         self.closed = None
@@ -216,15 +221,45 @@ class _Rehome:
         with self._lock:
             if self._rehomes.get(key) is run.done:
                 del self._rehomes[key]
+            if self._rehome_runs.get(key) is run:
+                del self._rehome_runs[key]
         run.done.set()
+
+    def _cancel_rehomes(self, model_path=None) -> bool:
+        """Under _lock: mark any active re-homes (matching ``model_path``,
+        or all when None) cancelled so an explicit unload or clear is not
+        undone by an in-flight re-home."""
+        hit = False
+        for run in self._rehome_runs.values():
+            if model_path is None or run.entry.model_path == model_path:
+                run.cancelled = True
+                hit = True
+        return hit
+
+    def _rehome_insert_check(self, model_path) -> None:
+        """Under _lock: guard re-home cold-load entry and insertion against
+        concurrent unload or pin arriving while the re-home ran."""
+        run = rehoming.get()
+        if run is None:
+            return
+        if run.cancelled:
+            raise _RehomeCancelled("the model was unloaded while re-homing")
+        if rehoming_whole():
+            splits = self.splits
+            if splits is not None and splits.pinned(model_path) is not None:
+                raise NeedsPeers("a cluster pin was set while re-homing")
 
     def _rehome_room(self, incoming: int, model_path) -> None:
         """Under _lock, before a cold load takes room: a re-home's load
         (``rehoming_load``) takes it from nothing. A whole load that the
-        pool's byte budget or count cap does not fit as it stands raises
-        NeedsPeers, and its split forms again; this Mac's share of that
-        split defers."""
-        if not rehoming_load() or not self._over_capacity(incoming):
+        pool's byte budget or count cap does not fit as it stands, or whose
+        model was pinned meanwhile, raises NeedsPeers, and its split forms
+        again; an unloaded re-home cancels; this Mac's share of that split
+        defers."""
+        if not rehoming_load():
+            return
+        self._rehome_insert_check(model_path)
+        if not self._over_capacity(incoming):
             return
         if rehoming_whole():
             raise NeedsPeers("the whole model does not fit beside the models resident here")
@@ -329,6 +364,7 @@ class _Rehome:
                         # wait for the re-home from here.
                         run.kept = r.prep.again(hops)
                         self._rehomes[key] = run.done
+                        self._rehome_runs[key] = run
                         self._publish()
                 finally:
                     self._teardown_all(torn, released)
@@ -338,6 +374,10 @@ class _Rehome:
                          build_spec=r.build_spec, loaded_as=r.loaded_as)
             try:
                 got = self.acquire(path, r.adapter_path, r.model_kind, **again)
+            except _RehomeCancelled:
+                with self._lock:
+                    self._rehome_misses.pop(key, None)
+                return True
             except Exception as e:  # noqa: BLE001 - any failure forms the split again
                 got = self._rehome_again(run, r, again, name, e)
                 if got is None:
@@ -380,15 +420,20 @@ class _Rehome:
         old plan over the segments kept, this Mac's share taking room from
         nothing. Returns its entry, or None, with one line, when this
         Mac's share does not load either and the model unloads."""
+        if run.cancelled:
+            return None
         kept = run.kept
         share = int(kept.local.weight_bytes)
         broken = next((h.broken or f"{h.peer}: its link closed" for h in kept.hops
                        if h.broken or h.link.closed), None)
-        why = f"its segment on {broken}" if broken else None
+        why = ("the cluster stopped" if self.splits is None
+               else f"its segment on {broken}" if broken else None)
         if why is None:
             run.forming = True
             try:
                 return self.acquire(kept.model_path, r.adapter_path, r.model_kind, **again)
+            except _RehomeCancelled:
+                return None
             except Exception as e:  # noqa: BLE001 - the model unloads; its request loads it
                 short = getattr(e, "short_bytes", None)
                 why = (f"this Mac's share of {_amount(share)} is {_amount(short, up=True)} "

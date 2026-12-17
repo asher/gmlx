@@ -610,6 +610,8 @@ class SegmentHost:
                           handles if op == Op.CACHE_CLONE else ())
             if self.live != before and self.count_rows is not None:
                 self.count_rows(self.live - before)
+            if before > 0 and self.live == 0:
+                _clear_idle_cache()
 
     def forward(self, handle: int, tensors: list, keep: int = 0) -> tuple[list, dict]:
         """Run the segment's layers on the hidden state and carry of
@@ -630,6 +632,8 @@ class SegmentHost:
                 self._reprice([handle])
             if self.live != before and self.count_rows is not None:
                 self.count_rows(self.live - before)
+            if before > 0 and self.live == 0:
+                _clear_idle_cache()
 
     def _forward(self, handle: int, tensors: list, keep: int) -> tuple[list, dict]:
         import mlx.core as mx
@@ -708,6 +712,8 @@ class SegmentHost:
         self._reprice(handles)
         if self.live != before and self.count_rows is not None:
             self.count_rows(self.live - before)
+        if before > 0 and self.live == 0:
+            _clear_idle_cache()
 
     # The peer snapshots.
 
@@ -1221,12 +1227,28 @@ def _synchronize() -> None:
         pass
 
 
+def _clear_idle_cache() -> None:
+    """Clear dirty landed buffers when a follower segment goes idle under
+    the wired cap so repeated snapshot evictions do not saturate the cache."""
+    try:
+        from gmlx.serve import capacity
+
+        from . import memory as cluster_memory
+
+        cluster_memory.clear_if_dirty(capacity.cap_applies)
+    except Exception:  # noqa: S110 - cache release is advisory
+        pass
+
+
 def _clear_cache() -> None:
     """Return MLX's cached buffers to the system; advisory."""
     try:
         import mlx.core as mx
 
         mx.clear_cache()
+        from . import memory as cluster_memory
+
+        cluster_memory.note_cache_cleared()
     except Exception:  # noqa: S110 - cache release is advisory
         pass
 

@@ -840,3 +840,44 @@ def test_cluster_plan_names_a_model_it_cannot_find(paired, capsys):
     cfg, _rooms = paired
     assert cli.cmd_cluster(["plan", "nothing-here", "--config", cfg]) == 1
     assert "neither a GGUF nor a model of the config" in capsys.readouterr().err
+
+
+# M19: Validate ctx >= 1 in plan_split / layer_costs_of / price_for / _cmd_plan,
+# reject duplicate pins.nodes, and fall back to text_config.num_hidden_layers
+# on ClusterRefusal in price_for.
+
+def test_placement_rejects_non_positive_ctx_duplicate_pins_and_reads_nested_layers(
+        monkeypatch, tmp_path, capsys):
+    from gmlx.cluster.errors import ClusterRefusal
+    from gmlx.serve import capacity
+
+    with pytest.raises(ValueError, match="ctx must be >= 1"):
+        _plan([_me(100), _peer("beta", 200)], ctx=0)
+    with pytest.raises(ValueError, match="ctx must be >= 1"):
+        _plan([_me(100), _peer("beta", 200)], ctx=-512)
+    with pytest.raises(ValueError, match="ctx must be >= 1"):
+        placement.layer_costs_of("/fake.gguf", _spec(4), ctx=0)
+    with pytest.raises(ValueError, match="ctx must be >= 1"):
+        placement.price_for("/fake.gguf", ctx=0)
+
+    # Duplicate pins.nodes refused as local plan rather than double-spending peer room.
+    dup = _plan([_me(100), _peer("beta", 120)], policy="always",
+                pins=Pins(nodes=("alpha", "beta", "beta")))
+    assert dup.kind == "local" and any("more than once" in r for r in dup.reasons)
+
+    # Nested text_config.num_hidden_layers fallback on ClusterRefusal.
+    nested_cfg = {"model_type": "gemma3n", "text_config": {"num_hidden_layers": 6}}
+    monkeypatch.setattr(capacity, "boot_costs",
+                        lambda p, env=None: (nested_cfg, (), 4, True))
+    monkeypatch.setattr(placement, "model_spec",
+                        lambda p, cfg: (_ for _ in ()).throw(ClusterRefusal("unsupported")))
+    monkeypatch.setattr(placement, "layer_costs_of",
+                        lambda p, spec, **kw: _costs(spec.n_layers))
+    priced = placement.price_for("/nested.gguf", ctx=512)
+    assert priced.refusal == "unsupported" and priced.spec.n_layers == 6
+
+    # _cmd_plan rejects --ctx 0 and --width 0 with exit code 2.
+    assert cli.cmd_cluster(["plan", "/fake.gguf", "--ctx", "0"]) == 2
+    assert "--ctx" in capsys.readouterr().err
+    assert cli.cmd_cluster(["plan", "/fake.gguf", "--width", "0"]) == 2
+    assert "--width" in capsys.readouterr().err

@@ -1305,6 +1305,14 @@ def _cmd_plan(argv, prog: str) -> int:
     from .errors import ClusterError
     from .pairing import ClusterHome, PairingError
 
+    if a.ctx is not None and a.ctx < 1:
+        print(f"error: --ctx must be >= 1 (got {a.ctx}); pass a positive token count",
+              file=sys.stderr)
+        return 2
+    if a.width is not None and a.width < 1:
+        print(f"error: --width must be >= 1 (got {a.width}); pass a positive request count",
+              file=sys.stderr)
+        return 2
     _cfg, ccfg = _settings(a.config)
     try:
         path, rm = _model_arg(a.model, a.config)
@@ -1480,18 +1488,33 @@ def _cmd_bench(argv, prog: str) -> int:
             if not identity:
                 raise BenchError("the server could not read the model's file, so its profile "
                                  "has no name to be saved under")
-            doc["meta"]["profile"] = str(profiles.save(home, identity,
-                                                       profile_doc(doc, chip=chip())))
+            pdoc = profile_doc(doc, chip=chip())
+            if not pdoc.get("nodes"):
+                raise BenchError("no arm succeeded with node measurements, so the existing "
+                                 "profile was left unchanged")
+            doc["meta"]["profile"] = str(profiles.save(home, identity, pdoc))
         except (BenchError, PairingError, OSError, ValueError) as e:
             print(f"error: the profile was not saved: {e}", file=sys.stderr)
             rc = 1
     if a.out:
         import os
+        import secrets
 
-        tmp = f"{a.out}.tmp"
+        parent = os.path.dirname(os.path.abspath(a.out)) or "."
+        base = os.path.basename(a.out)
+        tmp = os.path.join(parent, f".{base}.{os.getpid()}.{secrets.token_hex(6)}")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(doc, f, indent=2)
+            payload = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+            fd = os.open(tmp, flags, 0o600)
+            try:
+                view = memoryview(payload)
+                while view:
+                    n = os.write(fd, view)
+                    view = view[n:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
             os.replace(tmp, a.out)
         except OSError as e:
             print(f"error: {a.out} was not written: {e}", file=sys.stderr)

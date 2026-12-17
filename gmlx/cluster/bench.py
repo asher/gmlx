@@ -585,6 +585,16 @@ def run_arm(api, model: str, file: str, arm: Arm, *, max_tokens: int, repeat: in
             raise BenchError(f"{model} stayed in use by other requests, so the arm's pin "
                              "could not load it; run the bench while nothing else uses it")
     warm = _request(api, model, prompt_of(arm.prompt_tokens), max_tokens, say)
+    if "error" in warm:
+        warm = _request(api, model, prompt_of(arm.prompt_tokens), max_tokens, say)
+    if "error" in warm:
+        out = {"nodes": list(arm.nodes), "cuts": list(arm.cuts),
+               "prompt_tokens": arm.prompt_tokens, "warm": warm, "requests": [],
+               "failed": 0, "since": _quiet_seq(api),
+               "error": f"warm request failed: {warm['error']}"}
+        for k in ("ttft_s", "prefill_tok_s", "decode_tok_s", "completion_tokens"):
+            out[k] = spread(())
+        return out
     since = _quiet_seq(api)
     rows = [_request(api, model, prompt_of(arm.prompt_tokens), max_tokens, say)
             for _ in range(max(1, int(repeat)))]
@@ -705,7 +715,8 @@ def profile_doc(doc: dict, *, chip: str | None = None) -> dict:
     time, the median over the arms; its prefill time, the line fit over
     each arm's median stage (``profile.prefill_fit``); and each link's
     round trip and rate by its transport. ``chip`` names this Mac's chip."""
-    from .profile import TRANSPORT, node_entry, prefill_fit, stamp
+    from .profile import (_LEAST_RATE, _MOST_RATE, TRANSPORT, _num, node_entry,
+                          prefill_fit, stamp)
 
     meta, (model,) = doc["meta"], doc["models"]
     arms = [r for r in doc["results"].values() if "error" not in r and r.get("measured")]
@@ -722,10 +733,13 @@ def profile_doc(doc: dict, *, chip: str | None = None) -> dict:
         row = meta["links"].get(name) or {}
         mine = name == meta["node"]
         fixed, per = prefill_fit(_prefill_points(rows))
+        fixed = _num(fixed, zero=True)
+        per = _num(per)
+        dec = _num(spread(_num(n.get("decode_layer_s")) for n in rows)["median"])
         nodes[name] = node_entry(
             node_id=meta.get("node_id") if mine else row.get("node_id"),
             chip=chip if mine else row.get("chip"),
-            decode_layer_s=spread(n.get("decode_layer_s") for n in rows)["median"],
+            decode_layer_s=dec,
             prefill_layer_s=per, prefill_fixed_s=fixed,
             decode_samples=sum(n.get("decode_samples") or 0 for n in rows),
             prefill_samples=sum(n.get("prefill_samples") or 0 for n in rows))
@@ -734,12 +748,17 @@ def profile_doc(doc: dict, *, chip: str | None = None) -> dict:
               if r["up"]}
     for name, via in sorted(set(per_link) | set(pinged)):
         rows = per_link.get((name, via), [])
-        rtt = spread(x.get("rtt_s") for x in rows)["median"]
-        links.setdefault(name, {})[via] = {
-            "rtt_s": rtt if rtt is not None else pinged.get((name, via), {}).get(
-                "rtt_s", {}).get("median"),
-            "bytes_per_s": spread(x.get("bytes_per_s") for x in rows)["median"],
-            "samples": sum(x.get("samples") or 0 for x in rows)}
+        rtt = spread(_num(x.get("rtt_s")) for x in rows)["median"]
+        if rtt is None:
+            rtt = _num(pinged.get((name, via), {}).get("rtt_s", {}).get("median"))
+        bps = spread(_num(x.get("bytes_per_s"), _MOST_RATE, least=_LEAST_RATE)
+                     for x in rows)["median"]
+        entry = {"rtt_s": rtt, "bytes_per_s": bps,
+                 "samples": sum(x.get("samples") or 0 for x in rows)}
+        rs = sum(x.get("rate_samples") or 0 for x in rows)
+        if rs > 0:
+            entry["rate_samples"] = rs
+        links.setdefault(name, {})[via] = entry
     return {"file": model["file"], "model_type": model["model_type"],
             "n_layers": model["n_layers"], "updated": stamp(), "source": "bench",
             "nodes": nodes, "links": links, "best": meta["best"]}

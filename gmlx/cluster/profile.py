@@ -39,11 +39,13 @@ is left out.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
 import os
 import re
+import secrets
 import stat
 import statistics
 import threading
@@ -69,6 +71,25 @@ _SAID: set = set()
 _SAID_LOCK = threading.Lock()
 # One learn at a time reads, folds and writes a profile.
 _LEARN_LOCK = threading.Lock()
+_LOCK_STATE = threading.local()
+
+
+@contextlib.contextmanager
+def _profile_lock(home):
+    """Hold both the in-process lock and cross-process ``home.locked()``
+    reentrantly per thread so ``learn()`` can call ``save()`` under one lock."""
+    held = getattr(_LOCK_STATE, "homes", None)
+    if held is None:
+        held = _LOCK_STATE.homes = []
+    if any(h is home for h in held):
+        yield
+        return
+    with _LEARN_LOCK, _home_lock(home):
+        held.append(home)
+        try:
+            yield
+        finally:
+            held.pop()
 
 
 def path_for(home, identity: str) -> Path | None:
@@ -84,6 +105,9 @@ def path_for(home, identity: str) -> Path | None:
 _MOST_S = 60.0
 _MOST_RATE = 1e13
 _LEAST_RATE = 1.0
+PROFILE_FILE_MAX = 4 << 20
+_MIN_LINK_EXTRA_US = 10.0
+_MIN_LINK_BYTES = 1024
 
 
 def _num(v, most: float = _MOST_S, *, zero: bool = False, least: float = 0.0) -> float | None:
@@ -129,7 +153,39 @@ def _clean_link(raw) -> dict | None:
     out: dict = {"rtt_s": _num(raw.get("rtt_s")),
                  "bytes_per_s": _num(raw.get("bytes_per_s"), _MOST_RATE, least=_LEAST_RATE)}
     out["samples"] = _count(raw.get("samples"))
+    rs = _count(raw.get("rate_samples"))
+    if rs > 0:
+        out["rate_samples"] = rs
     return out
+
+
+def _read_profile_bytes(path: Path, cap: int = PROFILE_FILE_MAX) -> bytes | None:
+    """Read a regular non-symlink profile file up to ``cap`` bytes without
+    blocking on FIFOs."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{path} is not a regular file")
+        if st.st_size > cap:
+            raise ValueError(f"{path} exceeds the {cap} byte profile limit")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, cap - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise ValueError(f"{path} exceeds the {cap} byte profile limit")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def _say_once(path: Path, line: str) -> None:
@@ -153,8 +209,7 @@ def load(home, identity: str | None) -> dict | None:
     if path is None:
         return None
     try:
-        if not stat.S_ISREG(path.stat().st_mode):
-            return None
+        st = os.lstat(path)
     except FileNotFoundError:
         return None
     except OSError as e:
@@ -162,8 +217,15 @@ def load(home, identity: str | None) -> dict | None:
         _say_once(path.parent, f"cluster: the profiles in {path.parent} cannot be read, so "
                                f"the plan is made without them: {e}")
         return None
+    if not stat.S_ISREG(st.st_mode):
+        _say_once(path, f"cluster: the profile {path} is not a regular file, so the plan is "
+                        "made without it")
+        return None
     try:
-        return _parsed(path, identity, json.loads(path.read_text(encoding="utf-8")))
+        raw_bytes = _read_profile_bytes(path)
+        if raw_bytes is None:
+            return None
+        return _parsed(path, identity, json.loads(raw_bytes.decode("utf-8")))
     except Exception as e:  # noqa: BLE001 - any file the reader cannot take is none
         _say_once(path, f"cluster: the profile {path} cannot be read, so the plan is made "
                         f"without it: {e}")
@@ -197,23 +259,31 @@ def _parsed(path: Path, identity: str, raw) -> dict | None:
     return out
 
 
-def save(home, identity: str, doc: dict) -> Path:
-    """Write ``doc`` as the profile of the GGUF of ``identity``, whole and
-    at once, keys sorted so two profiles diff line by line. Raises
-    ValueError for a value that is not an identity, OSError when the file
-    cannot be written."""
+def _home_lock(home):
+    lock = getattr(home, "locked", None)
+    return lock() if callable(lock) else contextlib.nullcontext()
+
+
+def _save_unlocked(home, identity: str, doc: dict) -> Path:
     path = path_for(home, identity)
     if path is None:
         raise ValueError(f"{identity!r} is not a GGUF identity")
     path.parent.mkdir(parents=True, exist_ok=True)
     _sweep(path)
     body = {**doc, "version": VERSION, "identity": identity}
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}")
+    payload = (json.dumps(body, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(json.dumps(body, indent=2, sort_keys=True) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        fd = os.open(tmp, flags, 0o600)
+        try:
+            view = memoryview(payload)
+            while view:
+                n = os.write(fd, view)
+                view = view[n:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -230,6 +300,17 @@ def save(home, identity: str, doc: dict) -> Path:
     except OSError:
         pass
     return path
+
+
+def save(home, identity: str, doc: dict) -> Path:
+    """Write ``doc`` as the profile of the GGUF of ``identity``, whole and
+    at once, keys sorted so two profiles diff line by line. Raises
+    ValueError for a value that is not an identity, OSError when the file
+    cannot be written."""
+    if path_for(home, identity) is None:
+        raise ValueError(f"{identity!r} is not a GGUF identity")
+    with _profile_lock(home):
+        return _save_unlocked(home, identity, doc)
 
 
 def _sweep(path: Path) -> None:
@@ -290,12 +371,12 @@ def prefill_fit(points) -> tuple:
     xs = [x for x, _ in pts]
     rate = statistics.median(y / x for x, y in pts)
     if len(pts) < FIT_STAGES or max(xs) < FIT_SPAN * min(xs):
-        return 0.0, rate
+        return None, rate
     per = statistics.median((y2 - y1) / (x2 - x1) for i, (x1, y1) in enumerate(pts)
                             for x2, y2 in pts[i + 1:] if x2 != x1)
     fixed = statistics.median(y - per * x for x, y in pts)
     if per <= 0 or fixed < 0:
-        return 0.0, rate
+        return None, rate
     return fixed, per
 
 
@@ -346,10 +427,16 @@ def _link_times(ledger, since: int = 0) -> dict:
     if rtt_us is not None:
         for s in _prefill_stages(ledger, since):
             extra = s.wire_us - rtt_us
-            if extra > 0 and s.bytes_out + s.bytes_in > 0:
-                rates.append((s.bytes_out + s.bytes_in) / (extra / 1e6))
-    return {"rtt_s": None if rtt_us is None else rtt_us / 1e6, "bytes_per_s": _median(rates),
-            "samples": len(decode)}
+            total_bytes = s.bytes_out + s.bytes_in
+            if extra >= _MIN_LINK_EXTRA_US and total_bytes >= _MIN_LINK_BYTES:
+                rate = _num(total_bytes / (extra / 1e6), _MOST_RATE, least=_LEAST_RATE)
+                if rate is not None:
+                    rates.append(rate)
+    out = {"rtt_s": None if rtt_us is None else _num(rtt_us / 1e6),
+           "bytes_per_s": _median(rates), "samples": len(decode)}
+    if rates:
+        out["rate_samples"] = len(rates)
+    return out
 
 
 def head_layers(costs, end: int) -> float:
@@ -418,27 +505,53 @@ def merge(doc: dict, got: dict, *, ids: dict, chips: dict, keep: int) -> bool:
             links.pop(name, None)
         out = dict(old, node_id=nid or old.get("node_id"),
                    chip=chips.get(name) or old.get("chip"))
-        # A prefill time saved without its fixed part has a fixed part of 0.
-        was = old.get(_FIXED)
-        if was is None and old.get("prefill_layer_s") is not None:
-            was = 0.0
-        out[_FIXED], _ = _fold(was, old.get("prefill_samples") or 0, new.get(_FIXED),
-                               new.get("prefill_samples") or 0, keep)
-        for t, n in zip(_NODE_TIMES, _NODE_COUNTS):
-            out[t], out[n] = _fold(old.get(t), old.get(n) or 0, new.get(t), new.get(n) or 0,
-                                   keep)
+        dec_new = _num(new.get("decode_layer_s"))
+        dec_n = _count(new.get("decode_samples")) if dec_new is not None else 0
+        out["decode_layer_s"], out["decode_samples"] = _fold(
+            old.get("decode_layer_s"), _count(old.get("decode_samples")), dec_new, dec_n, keep)
+        pre_new = _num(new.get("prefill_layer_s"))
+        pre_n = _count(new.get("prefill_samples")) if pre_new is not None else 0
+        fix_new = _num(new.get(_FIXED), zero=True)
+        old_fix = _num(old.get(_FIXED), zero=True)
+        # Do not dilute a calibrated 2-param (fixed, per) line with an unfitted
+        # short-span fallback (prefill_fixed_s is None).
+        if pre_new is not None and pre_n > 0 and not (old_fix is not None and fix_new is None):
+            was = old_fix
+            if was is None and old.get("prefill_layer_s") is not None and fix_new is not None:
+                was = 0.0
+            if fix_new is not None:
+                out[_FIXED], _ = _fold(was, _count(old.get("prefill_samples")),
+                                       fix_new, pre_n, keep)
+            else:
+                out[_FIXED] = None
+            out["prefill_layer_s"], out["prefill_samples"] = _fold(
+                old.get("prefill_layer_s"), _count(old.get("prefill_samples")),
+                pre_new, pre_n, keep)
         nodes[name] = out
         changed = True
     for name, by_transport in got.get("links", {}).items():
         for transport, new in by_transport.items():
-            n = new.get("samples") or 0
-            if new.get("rtt_s") is None or n <= 0:
+            rtt_new = _num(new.get("rtt_s"))
+            n = _count(new.get("samples"))
+            if rtt_new is None or n <= 0:
                 continue
             old = links.setdefault(name, {}).get(transport) or {}
-            had = old.get("samples") or 0
-            rtt, count = _fold(old.get("rtt_s"), had, new["rtt_s"], n, keep)
-            rate, _ = _fold(old.get("bytes_per_s"), had, new.get("bytes_per_s"), n, keep)
-            links[name][transport] = {"rtt_s": rtt, "bytes_per_s": rate, "samples": count}
+            had = _count(old.get("samples"))
+            rtt, count = _fold(old.get("rtt_s"), had, rtt_new, n, keep)
+            rate_new = _num(new.get("bytes_per_s"), _MOST_RATE, least=_LEAST_RATE)
+            old_rate = _num(old.get("bytes_per_s"), _MOST_RATE, least=_LEAST_RATE)
+            old_rn = _count(old.get("rate_samples"))
+            if old_rn == 0 and old_rate is not None:
+                old_rn = had or 1
+            new_rn = _count(new.get("rate_samples"))
+            if new_rn == 0 and rate_new is not None:
+                new_rn = 1
+            rate, rcount = _fold(old_rate, old_rn, rate_new, new_rn, keep)
+            entry = {"rtt_s": rtt, "bytes_per_s": rate, "samples": count}
+            if rcount > 0 and (_count(old.get("rate_samples")) > 0
+                               or _count(new.get("rate_samples")) > 0):
+                entry["rate_samples"] = rcount
+            links[name][transport] = entry
             changed = True
     return changed
 
@@ -449,7 +562,7 @@ def learn(home, identity: str, got: dict, *, ids: dict, chips: dict, facts: dict
     ``identity`` (:func:`merge`), one that cannot be read starting over,
     and write it. None when nothing was measured. Raises OSError when the
     file cannot be written."""
-    with _LEARN_LOCK:
+    with _profile_lock(home):
         doc = load(home, identity) or {"best": {}}
         if not merge(doc, got, ids=ids, chips=chips, keep=keep):
             return None

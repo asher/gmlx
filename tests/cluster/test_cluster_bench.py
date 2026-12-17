@@ -776,8 +776,14 @@ def test_a_refused_profile_save_still_writes_the_results(monkeypatch, tmp_path, 
     out.unlink()
     assert cli.cmd_cluster(argv) == 1
     assert out.exists() and "no name to be saved under" in capsys.readouterr().err
-    # Saved, it exits 0.
+    # Saved with a valid measured arm, it exits 0.
     doc["models"][0]["identity"] = "ab" * 32
+    doc["results"] = {"a": {
+        "ttft_s": B.spread([0.1]), "prefill_tok_s": B.spread([100.0]),
+        "decode_tok_s": B.spread([50.0]), "requests": [{}], "failed": 0,
+        "measured": {"nodes": {"studio": profile.node_entry(
+            decode_layer_s=1e-3, decode_samples=2)}, "links": {}},
+    }}
     assert cli.cmd_cluster(argv) == 0
 
 
@@ -802,3 +808,55 @@ def test_prompt_of_margin_and_single_token_phase_is_decode(monkeypatch):
     assert coordinator._phase(mx.zeros((1, 1, 8))) == "decode"
     assert coordinator._phase(mx.zeros((1, 4, 8))) == "prefill"
 
+
+
+# M18: run_arm retries a failed warm once and fails the arm without running
+# timed rows if warm still errors; --save-profile refuses to overwrite an
+# existing profile when no arm produced node measurements.
+
+def test_failed_warm_retries_once_and_empty_bench_does_not_clobber_profile(
+        monkeypatch, tmp_path, capsys):
+    calls: list = []
+
+    class _FailWarmApi:
+        def get(self, path):
+            return {"splits": []}
+
+        def post(self, path, body):
+            return {"pin": body}
+
+        def complete(self, model, prompt, max_tokens):
+            calls.append(prompt)
+            raise B.RequestError("backend stalled")
+
+    arm = B.Arm(key="a", nodes=("alpha", "beta"), cuts=(2,), prompt_tokens=64, pin=False)
+    res = B.run_arm(_FailWarmApi(), "tiny", "tiny.gguf", arm, max_tokens=4, repeat=5,
+                    pinner=None, say=lambda _: None)
+    assert "error" in res and "warm request failed" in res["error"]
+    assert res["requests"] == [] and len(calls) == 2
+
+    # Existing valid profile must survive --save-profile when all arms errored.
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    home = ClusterHome()
+    ident = "ab" * 32
+    existing = {"file": "tiny.gguf", "model_type": "llama", "n_layers": 4,
+                "updated": 1.0, "source": "bench", "best": {},
+                "nodes": {"studio": profile.node_entry(decode_layer_s=2e-3, decode_samples=3)},
+                "links": {}}
+    saved_path = profile.save(home, ident, existing)
+    before = saved_path.read_text()
+
+    errored_doc = {
+        "meta": {"node_id": home.node_id(), "node": "studio", "profile": None,
+                 "skipped": [], "best": {}, "restore": "done", "links": {}},
+        "models": [{"identity": ident, "file": "tiny.gguf", "model_type": "llama",
+                    "n_layers": 4}],
+        "results": {"a": res},
+        "config": {},
+    }
+    monkeypatch.setattr(B, "bench", lambda *a, **k: errored_doc)
+    rc = cli.cmd_cluster(["bench", "tiny", "--url", "http://x", "--save-profile",
+                          "--config", _config(tmp_path)])
+    assert rc == 1
+    assert "left unchanged" in capsys.readouterr().err
+    assert saved_path.read_text() == before

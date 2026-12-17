@@ -761,3 +761,52 @@ def test_prefill_stages_drops_tiny_tail_remainders_preserving_fit_and_link_rate(
     assert nt2["prefill_fixed_s"] == pytest.approx(1e-3)
     assert nt2["prefill_layer_s"] == pytest.approx(10e-6)
 
+
+
+# M16 & M17: Link rate_samples is tracked separately from decode samples,
+# outliers are filtered before folding in merge(), load() enforces O_NOFOLLOW
+# and size caps, and save() uses 0o600 temp files under home.locked().
+
+def test_link_rate_samples_weighted_separately_and_outliers_filtered():
+    doc = {
+        "nodes": {"alpha": profile.node_entry(decode_layer_s=2e-3, decode_samples=10)},
+        "links": {"beta": {"tcp": {"rtt_s": 2e-4, "bytes_per_s": 4e9,
+                                   "samples": 10, "rate_samples": 10}}},
+    }
+    # 500 decode tokens with only 1 noisy prefill rate sample must weight rate by 1, not 500;
+    # out-of-range decode/link outliers must be ignored without wiping valid entries.
+    got = {
+        "nodes": {"alpha": profile.node_entry(decode_layer_s=999.0, decode_samples=5)},
+        "links": {"beta": {"tcp": {"rtt_s": 2e-4, "bytes_per_s": 1e9,
+                                   "samples": 500, "rate_samples": 1}}},
+    }
+    assert profile.merge(doc, got, ids={}, chips={}, keep=64)
+    assert doc["nodes"]["alpha"]["decode_layer_s"] == pytest.approx(2e-3)
+    link = doc["links"]["beta"]["tcp"]
+    # (10 * 4e9 + 1 * 1e9) / 11, NOT dominated by 500 decode samples.
+    assert link["bytes_per_s"] == pytest.approx((10 * 4e9 + 1e9) / 11)
+    assert link["rate_samples"] == 11
+
+    # Outlier rate (> _MOST_RATE) must not overwrite a valid saved rate.
+    bad = {"nodes": {}, "links": {"beta": {"tcp": {"rtt_s": 2e-4, "bytes_per_s": 1e18,
+                                                   "samples": 5, "rate_samples": 5}}}}
+    assert profile.merge(doc, bad, ids={}, chips={}, keep=64)
+    assert doc["links"]["beta"]["tcp"]["bytes_per_s"] == pytest.approx((10 * 4e9 + 1e9) / 11)
+
+
+def test_profile_load_refuses_symlinks_and_oversized_files_and_save_is_private(tmp_path):
+    home = ClusterHome(tmp_path / "c")
+    path = profile.save(home, IDENT, _doc(alpha={"decode_layer_s": 2e-3, "decode_samples": 2}))
+    assert (path.stat().st_mode & 0o777) == 0o600
+
+    # Symlink profile is refused (O_NOFOLLOW / lstat).
+    target = tmp_path / "other.json"
+    target.write_text(path.read_text())
+    path.unlink()
+    path.symlink_to(target)
+    assert profile.load(home, IDENT) is None
+
+    # Oversized profile (> PROFILE_FILE_MAX) is refused.
+    path.unlink()
+    path.write_bytes(b" " * (profile.PROFILE_FILE_MAX + 16))
+    assert profile.load(home, IDENT) is None

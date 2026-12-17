@@ -119,6 +119,7 @@ class _PoolCore:
         # By entry key, the re-homes running, each with the event its end
         # sets (``_rehome_pending``).
         self._rehomes: dict = {}
+        self._rehome_runs: dict = {}
         # The check a held table's failed drop starts (``_refit_tables``).
         self._refit: threading.Thread | None = None
         _table_hold.on_drop_failed(self._table_drop_failed)
@@ -298,12 +299,18 @@ class _PoolCore:
         worker kind or a segment. A re-home's whole load takes none, and
         the split it forms again is the one it closed, over the segments
         it kept loaded."""
-        splits = self.splits
-        if splits is None or model_kind in _WORKER_KINDS or model_kind == SEGMENT_KIND:
+        if model_kind in _WORKER_KINDS or model_kind == SEGMENT_KIND:
             return None
         run = rehoming.get()
         if run is not None:
-            return run.kept if run.forming else None
+            if run.forming:
+                if self.splits is None:
+                    raise RuntimeError("the cluster stopped")
+                return run.kept
+            return None
+        splits = self.splits
+        if splits is None:
+            return None
         return splits.prepare(model_path, build_spec, env)
 
     @staticmethod
@@ -472,17 +479,22 @@ class _PoolCore:
                             extra=tuple(cache_key[3:]), env=env,
                             build_spec=build_spec, loaded_as=loaded_as,
                             prep=building_split.get().template())
-                    with self._lock:
-                        self._hit("insert")
-                        entry.lora = lora
-                        self._entries[cache_key] = entry
-                        self._building = 0
-                        self._loading = None
-                        inserted = True
-                        self._touch(entry)
-                        self._rehome_carry(entry)
-                        entry.busy += 1
-                        self._publish()
+                    try:
+                        with self._lock:
+                            self._rehome_insert_check(model_path)
+                            self._hit("insert")
+                            entry.lora = lora
+                            self._entries[cache_key] = entry
+                            self._building = 0
+                            self._loading = None
+                            inserted = True
+                            self._touch(entry)
+                            self._rehome_carry(entry)
+                            entry.busy += 1
+                            self._publish()
+                    except BaseException:
+                        self._teardown(entry, late)
+                        raise
                     return entry
                 finally:
                     if not inserted:
@@ -698,7 +710,8 @@ class _PoolCore:
                                 f"({entry.busy} in-flight)")
                             continue
                         self._detach(entry, torn)
-                    cleared = bool(torn)
+                    cancelled = self._cancel_rehomes()
+                    cleared = bool(torn) or cancelled
                     self._publish()
             finally:
                 self._teardown_all(torn, released)
@@ -819,9 +832,10 @@ class _PoolCore:
                     raise ModelBusyError(model_path, in_flight)
                 for k in keys:
                     self._detach(self._entries[k], torn)
+                cancelled = self._cancel_rehomes(model_path)
                 self._publish()
             self._teardown_all(torn, released)
-            return bool(keys)
+            return bool(keys) or cancelled
 
     def set_keep(self, model_path, keep: bool) -> None:
         """Mark/unmark a path as kept resident through the idle-TTL reaper. A kept

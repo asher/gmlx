@@ -321,7 +321,7 @@ class _Pricer:
         # the round trip.
         per_byte = [self.chunk / self.rates[o.name] if o.name in self.rates else 0.0
                     for o in order]
-        return [float(p.prefill_fixed_s.get(o.name, 0.0))
+        return [float(p.prefill_fixed_s.get(o.name) or 0.0)
                 + float(p.prefill_s[o.name]) * self.chunk for o in order], hops, per_byte
 
     def times(self, order: Sequence[Offer], phase: str | None = None):
@@ -600,6 +600,8 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
     if len({o.name for o in offers}) != len(offers):
         raise ValueError("two offers carry the same name")
     ctx, width = int(ctx), max(1, int(width))
+    if ctx < 1:
+        raise ValueError(f"ctx must be >= 1, got {ctx}")
     pr = _Pricer(layer_costs, ctx, width, profile, objective, prefill_weight, chunk)
     n = spec.n_layers
     whole = pr.place(me, 0, n, True)
@@ -624,6 +626,11 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
         return local(whole.fits, *reasons, "no paired Mac offers room")
 
     if pins.nodes:
+        if len(set(pins.nodes)) != len(pins.nodes):
+            seen: set = set()
+            dup = next(m for m in pins.nodes if m in seen or seen.add(m))
+            return local(whole.fits, *reasons,
+                         f"the pinned nodes name {dup} more than once")
         if pins.nodes[0] != me.name:
             return local(whole.fits, *reasons, f"the pinned nodes start with "
                          f"{pins.nodes[0]}, and the first is this Mac, {me.name}")
@@ -849,6 +856,8 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
 
     from .segment import _matches
 
+    if int(ctx) < 1:
+        raise ValueError(f"ctx must be >= 1, got {ctx}")
     n = spec.n_layers
     weights = [0] * n
     head = shared = extra = 0
@@ -1016,6 +1025,8 @@ def price_for(gguf_path: str, *, ctx: int | None = None, width: int | None = Non
     width = max(1, int(width or 1))
     if ctx is None:
         ctx = capacity.effective_context_length(gguf_path, rope) or 4096
+    elif int(ctx) < 1:
+        raise ValueError(f"ctx must be >= 1, got {ctx}")
     facts: dict = {"path": gguf_path, "model_type": (cfg or {}).get("model_type")}
     try:
         if vision is not None:
@@ -1025,7 +1036,10 @@ def price_for(gguf_path: str, *, ctx: int | None = None, width: int | None = Non
         else:
             model_type, spec = model_spec(gguf_path, cfg)
     except ClusterRefusal as e:
-        layers = (cfg or {}).get("num_hidden_layers")
+        text_cfg = ((cfg or {}).get("text_config")
+                    if isinstance((cfg or {}).get("text_config"), dict) else None)
+        layers = ((cfg or {}).get("num_hidden_layers")
+                  or (text_cfg or {}).get("num_hidden_layers"))
         if not isinstance(layers, int) or layers <= 0:
             raise
         spec = ClusterSpec(n_layers=layers, cuts=())

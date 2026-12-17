@@ -316,8 +316,11 @@ def close_split_soon(split) -> threading.Thread:
         if not _AT_EXIT:
             _AT_EXIT.append(atexit.register(end_split_closes))
         t = threading.Thread(target=run, daemon=True, name="gmlx-split-close")
+        # Snapshot hops before starting t so Prepared.close() clearing self.hops
+        # cannot hide stuck links from end_split_closes() during shutdown.
+        hops = tuple(getattr(split, "hops", ()))
         # Started under the lock: a wait never joins a thread not started.
-        _CLOSES[key] = (t, split)
+        _CLOSES[key] = (t, split, hops)
         t.start()
     return t
 
@@ -331,7 +334,7 @@ def wait_split_closes(timeout_s: float = CLOSE_WAIT_S) -> bool:
 def _wait_until(end: float) -> bool:
     while True:
         with _CLOSES_LOCK:
-            pending = [t for t, _ in _CLOSES.values()]
+            pending = [entry[0] for entry in _CLOSES.values()]
         if not pending:
             return True
         left = end - time.monotonic()
@@ -361,8 +364,12 @@ def end_split_closes(timeout_s: float = CLOSE_WAIT_S) -> bool:
         return True
     with _CLOSES_LOCK:
         pending = list(_CLOSES.values())
-    for _t, split in pending:
-        for hop in getattr(split, "hops", ()):
+    for _t, split, hops in pending:
+        seen_hops: set = set()
+        for hop in (*hops, *getattr(split, "hops", ())):
+            if id(hop) in seen_hops:
+                continue
+            seen_hops.add(id(hop))
             try:
                 hop.link.close("this Mac's server stops")
             except Exception:  # noqa: BLE001 - the stop goes on

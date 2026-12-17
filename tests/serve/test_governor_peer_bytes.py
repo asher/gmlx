@@ -1505,3 +1505,23 @@ def test_a_join_over_governed_budget_fitting_raw_headroom_waits_for_peer_teardow
     assert g.admitted == [1]
     assert st.shortfall_pending is None
     assert not gov.shortfall_waiting(g, [1])
+
+
+# M23: _retire_largest clears st.shed_peer_from so a prior orange evict's peer
+# recovery cannot mask a zero-recovery retire and delay RED escalation.
+
+def test_retire_largest_clears_shed_peer_from(rig, monkeypatch):
+    from gmlx.serve import tick_guard as tg
+
+    g = FakeGen(rows=1)
+    st = gov._state(g)
+    st.shed_peer_from = cm.Shed()
+    tg_st = tg._state(g)
+    monkeypatch.setattr(tg, "_pick_victim", lambda gen, s, **kw: 1)
+    monkeypatch.setattr(tg, "_rebuild_row", lambda gen, s, v: True)
+    monkeypatch.setattr(gov.mx, "get_active_memory", lambda: 10 * GB)
+    out = gov._retire_largest(g, st)
+    assert out is gov.RetireOutcome.RETIRED
+    assert st.shed_measure_from == float(10 * GB)
+    assert st.shed_peer_from is None
+    assert tg_st.last_victim == 1

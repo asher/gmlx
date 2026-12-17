@@ -1370,3 +1370,104 @@ def test_a_request_for_another_model_does_not_wait_for_the_rehome(macs, gate, mo
     assert m.alpha.pool.rehome_idle() == [m.path]
     assert seen["running"] == [m.path] and seen["got"].model_path == m.zed
     assert split_entry(m.alpha, m.path).split is None
+
+
+# M20, M21, M22: end_split_closes hangs up snapshotted hops of a closing
+# Prepared; _rehome_again aborts when splits is None during shutdown; and
+# concurrent pin or evict cancels / overrides an in-flight re-home.
+
+def test_end_split_closes_hangs_up_stuck_prepared_hops():
+    from gmlx.cluster.prepare import Prepared
+    from gmlx.serve.residency_teardown import close_split_soon, end_split_closes
+
+    entered = threading.Event()
+    unblocked = threading.Event()
+    closed: list = []
+
+    class _StuckLink:
+        def close(self, why):
+            closed.append(why)
+            unblocked.set()
+
+    class _StuckHop:
+        def __init__(self):
+            self.link = _StuckLink()
+
+        def unload(self):
+            entered.set()
+            assert unblocked.wait(10)
+
+    hop = _StuckHop()
+    splits = SimpleNamespace(_end=lambda p: None)
+    prep = Prepared(splits, "/stuck.gguf", "auto", None)
+    prep.hops = [hop]
+    t = close_split_soon(prep)
+    assert entered.wait(10)
+    assert end_split_closes(timeout_s=0.05) is False
+    t.join(10)
+    assert not t.is_alive() and closed
+
+
+def test_rehome_aborts_on_shutdown_and_respects_concurrent_pin_or_evict(
+        make_node, gguf, monkeypatch):
+    m = _macs(make_node, gguf, monkeypatch)
+    try:
+        entry = m.alpha.acquire(m.path, Spec())
+        assert entry.split is not None
+        m.short["now"] = False
+        m.clock[0] += IDLE + 1.0
+
+        # M21: _rehome_again aborts and returns None when pool.splits is None.
+        run = residency_rehome._Run(entry)
+        run.kept = SimpleNamespace(
+            model_path=m.path, local=SimpleNamespace(weight_bytes=1 << 20), hops=[],
+        )
+        saved_splits = m.alpha.pool.splits
+        m.alpha.pool.splits = None
+        try:
+            got = m.alpha.pool._rehome_again(
+                run, entry.rebuild, {}, "tiny.gguf", RuntimeError("whole failed"),
+            )
+            assert got is None
+        finally:
+            m.alpha.pool.splits = saved_splits
+
+        # M22 (evict): explicit evict while whole load is in flight cancels re-home.
+        evicted_mid = [False]
+        real_acquire = m.alpha.pool.acquire
+
+        def spy_acquire(path, *a, **kw):
+            if not evicted_mid[0] and rehoming.get() is not None:
+                evicted_mid[0] = True
+                assert m.alpha.pool.evict(m.path) is True
+            return real_acquire(path, *a, **kw)
+
+        monkeypatch.setattr(m.alpha.pool, "acquire", spy_acquire)
+        assert m.alpha.pool.rehome_idle() == [m.path]
+        assert evicted_mid[0]
+        assert m.alpha.pool.resident_entry(m.path) is None
+        assert wait_split_closes(10)
+
+        # M22 (pin): concurrent pin during re-home whole load raises NeedsPeers -> stays split.
+        monkeypatch.setattr(m.alpha.pool, "acquire", real_acquire)
+        m.short["now"] = True
+        entry2 = m.alpha.acquire(m.path, Spec())
+        assert entry2.split is not None
+        m.short["now"] = False
+        m.clock[0] += IDLE + 1.0
+        pinned_mid = [False]
+
+        def pin_mid(path, *a, **kw):
+            if not pinned_mid[0] and rehoming.get() is not None:
+                pinned_mid[0] = True
+                m.alpha.splits.pin(m.path, Pins(nodes=("alpha", "beta"), cuts=(2,)))
+            return real_acquire(path, *a, **kw)
+
+        monkeypatch.setattr(m.alpha.pool, "acquire", pin_mid)
+        assert m.alpha.pool.rehome_idle() == [m.path]
+        assert pinned_mid[0]
+        res = m.alpha.pool.resident_entry(m.path)
+        assert res is not None and res.split is not None
+    finally:
+        m.alpha.close()
+        m.beta.close()
