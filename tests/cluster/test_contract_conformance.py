@@ -158,16 +158,17 @@ def test_split_forward_equals_unsplit(model_type, batch):
 @pytest.mark.parametrize("batch", [False, True], ids=["b1", "b2"])
 def test_a_hy_v4_flash_split_whose_last_ffn_output_is_not_the_stream_type_equals_unsplit(
         batch):
-    """A bfloat16 model with a float32 FFN norm on the last layer: the
-    last segment sends back ``head_ops``, which passes the honest reply's
-    check, and the split equals the whole model."""
+    """A bfloat16 model whose FFNs and their norms are float32 (the expert
+    matmuls run on the CPU too): the last segment sends back
+    ``head_ops``, which passes the honest reply's check, and the split
+    equals the whole model."""
     mt = "hy_v4_flash"
     ref = build(mt)
     ref.set_dtype(mx.bfloat16)
-    adapter = contract.adapter_for(mt)
-    norm = adapter.trunk_of(ref).layers[-1].ffn_post_norm
-    norm.weight = norm.weight.astype(mx.float32)
+    ref.load_weights([(k, v.astype(mx.float32) if ".mlp." in k or "ffn_post_norm" in k
+                       else v) for k, v in tree_flatten(ref.parameters())])
     mx.eval(ref.parameters())
+    adapter = contract.adapter_for(mt)
     sent = []
     layers = type(adapter).layers
 

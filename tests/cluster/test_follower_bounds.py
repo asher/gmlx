@@ -376,19 +376,21 @@ def test_a_reply_whose_integer_carry_is_out_of_range_closes_the_link(
 
 def test_a_hy4_flash_last_segment_whose_ffn_output_is_not_the_stream_type_runs_whole(
         split_env, monkeypatch):
-    """The last layer's FFN norm is float32 on a bfloat16 model, as a GGUF
-    keeps its norms: the last segment sends back ``head_ops``, a scalar
-    the coordinator takes inside its declared range, and the split runs
-    as the whole model."""
+    """The FFNs and their norms are float32 on a bfloat16 model (the
+    expert matmuls run on the CPU too): the last segment sends back
+    ``head_ops``, a scalar the coordinator takes inside its declared
+    range, and the split runs as the whole model."""
+    from mlx.utils import tree_flatten
+
     fam = "hy_v4_flash"
     ad = contract.adapter_for(fam)
     real = _split_tests._as
 
     def as_(model, dt):
         model = real(model, dt)
-        norm = ad.trunk_of(model).layers[-1].ffn_post_norm
-        norm.weight = norm.weight.astype(mx.float32)
-        mx.eval(norm.weight)
+        model.load_weights([(k, v.astype(mx.float32) if ".mlp." in k or "ffn_post_norm" in k
+                             else v) for k, v in tree_flatten(model.parameters())])
+        mx.eval(model.parameters())
         return model
     monkeypatch.setattr(_split_tests, "_as", as_)
     env = split_env(fam, _split_tests._cuts(fam)[0], mx.bfloat16)
