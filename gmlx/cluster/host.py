@@ -770,7 +770,8 @@ class SegmentHost:
     def _kv_for(self, tokens: int, held: "_Held | None" = None) -> int:
         """The KV bytes one row of ``tokens`` tokens takes in the
         segment's layers, by ``SegmentSpec.kv_rates``; without them, at the
-        bytes a token of a row of ``held`` holds now, or 0."""
+        bytes a token of a row of ``held`` holds now, or before it holds
+        any, at :meth:`_unmeasured_rate`."""
         if tokens <= 0:
             return 0
         rates = self.spec.kv_rates
@@ -779,9 +780,16 @@ class SegmentHost:
 
             return int(sum(bpt * span_tokens(win, tokens) for win, bpt in rates))
         size = _size(held.caches) if held is not None else 0
-        if not size or not held.nbytes:
-            return 0
+        if not size or held is None or not held.nbytes:
+            return tokens * self._unmeasured_rate()
         return -(-held.nbytes * tokens // (size * max(1, held.rows)))
+
+    def _unmeasured_rate(self) -> int:
+        """The KV bytes per token a row takes in the segment's layers when
+        neither the header nor a cache prices it: a float16 key and value
+        of the model's width in each layer, as full attention holds them."""
+        width = self.dims[0] if self.dims else 0
+        return 4 * int(width or 0) * max(0, self.spec.end - self.spec.start)
 
     def _grow_for(self, held: "_Held", cols: int) -> int:
         """The bytes a FORWARD of ``cols`` tokens adds to ``held``: by

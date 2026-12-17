@@ -8,23 +8,28 @@ ends. CPU only: the link is loopback and the GGUF is minted for the
 test."""
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 import mlx.core as mx
 import numpy as np
 
+from gmlx.cluster import contract, identity
 from gmlx.cluster import host as host_mod
-from gmlx.cluster import identity
 from gmlx.cluster import protocol as P
 from gmlx.cluster.errors import ClusterRemoteError, Status
 from gmlx.cluster.protocol import Op
 import test_segment_entry as _entry_tests
 from test_segment_entry import _fill, _load, _segments
+import test_split_conformance as _split_tests
+from test_split_conformance import merged_rows
 
 pytestmark = pytest.mark.host_gb(64)
 
 gguf = _entry_tests.gguf
 follower = _entry_tests.follower
+split_env = _split_tests.split_env
 
 
 def _refused(link, op, **kw):
@@ -140,6 +145,28 @@ def test_a_decode_step_is_priced_by_what_grows_not_by_a_new_cache(follower):
     assert e.status == Status.E_NO_ROOM and "FORWARD" in e.message
     fresh = f.link.request(Op.CACHE_MAKE, model=mid).meta["handle"]
     assert host.call(lambda: host._grow_for(host.held[fresh], 1)) >= 1 << 20
+
+
+def test_a_first_forward_with_no_kv_rates_is_priced_by_the_models_width(follower):
+    """With no KV rates from the header and no bytes yet in the cache, the
+    first FORWARD is priced at a float16 key and value of the model's
+    width a layer, not at nothing: past the room it is refused, inside
+    this Mac's headroom it runs."""
+    f = follower
+    mid = _load(f, kv=0).model
+    (seg,) = _segments(f.pool)
+    host = seg.segment
+    host.spec.kv_rates = None
+    host.headroom = lambda: 0
+    h = f.link.request(Op.CACHE_MAKE, model=mid).meta["handle"]
+    width = host.dims[0]
+    t = P.Tensor.from_mx(mx.zeros((1, 64, width), mx.float16), P.ROLE_HIDDEN)
+    e = _refused(f.link, Op.FORWARD, model=mid, handle=h, tensors=[t])
+    assert e.status == Status.E_NO_ROOM and "FORWARD" in e.message
+    rate = host.call(host._unmeasured_rate)
+    assert rate == 4 * width * (host.spec.end - host.spec.start)
+    host.headroom = lambda: 64 * rate
+    f.link.request(Op.FORWARD, model=mid, handle=h, tensors=[t])
 
 
 def test_a_load_that_names_more_kv_room_than_this_mac_has_is_refused(follower,
@@ -270,3 +297,37 @@ def test_a_load_of_a_deep_tower_config_builds_one_tower_layer(tmp_path, monkeypa
     spec = host_mod._spec(text, "ab" * 32, 2, 4, 0, vlm={"model_type": kind, "config": cfg})
     assert depths == [1] and spec.vlm["config"] is cfg
     assert spec.variant == host_mod._variant({"model_type": kind, "config": cfg}, None)
+
+
+def _bad_reply_carry(monkeypatch, fam, role, past):
+    """The follower's layers send back ``role`` at ``past`` (the row past
+    its range) in each of its values; the coordinator's thread runs as it
+    is."""
+    cls = type(contract.adapter_for(fam))
+    main = threading.main_thread()
+    layers = cls.layers
+
+    def wild(self, trunk, h, cache_seg, start, end, aux, carry):
+        h, back = layers(self, trunk, h, cache_seg, start, end, aux, carry)
+        if threading.current_thread() is main or role not in back:
+            return h, back
+        return h, {**back, role: mx.full(back[role].shape, past(trunk), back[role].dtype)}
+    monkeypatch.setattr(cls, "layers", wild)
+
+
+@pytest.mark.parametrize("fam,role,past", [
+    ("deepseek_v41", "engram_ids", lambda t: max(t.args.engram_table_rows)),
+    ("deepseek_v4", "input_ids", lambda t: t.args.vocab_size),
+], ids=["ds41-engram", "ds4-ids"])
+def test_a_reply_whose_integer_carry_is_out_of_range_closes_the_link(
+        split_env, monkeypatch, fam, role, past):
+    """A follower that sends back a table row or a token id past its table
+    is refused by the coordinator, which closes that link, before the next
+    hop or the head indexes with it."""
+    from gmlx.cluster.errors import ClusterProtocolError
+
+    env = split_env(fam, 2, mx.float32)
+    _bad_reply_carry(monkeypatch, fam, role, past)
+    with pytest.raises(ClusterProtocolError, match="carry is out of range"):
+        merged_rows(env.head)
+    assert env.split.hops[0].link.closed
