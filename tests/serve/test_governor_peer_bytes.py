@@ -1527,9 +1527,8 @@ def test_retire_largest_clears_shed_peer_from(rig, monkeypatch):
     assert tg_st.last_victim == 1
 
 
-# Review fix #3 (H6): shortfall_deferred_uids must not be cleared at entry to
-# cover_admission_shortfall when want grows (room < want) or another join probes
-# while the first join's peer teardown is still in flight.
+# shortfall_deferred_uids persists across probes from other joins and across
+# want growth (room < want) while the first join's peer teardown is in flight.
 
 def test_shortfall_waiting_survives_want_growth_and_other_join_probe(rig):
     _, segs = _peers(rig, segs=(4,))
@@ -1542,9 +1541,9 @@ def test_shortfall_waiting_survives_want_growth_and_other_join_probe(rig):
         # Another requeued join [2] probes cover_admission_shortfall -> must not clear [1].
         assert not gov.cover_admission_shortfall(g, 3 * GB, 0.0, uids=[2])
         assert gov.shortfall_waiting(g, [1])
-        # Free memory drops so room < want (4 GB pending < 6 GB needed) -> still waiting!
+        # Free memory drops and want grows so room < want (4 GB pending < 6 GB needed).
         box.free = 0.0
-        g.proj = 6 * GB
+        box.projected = 6 * GB
         box.gate_head = 8 * GB
         _pass(rig, g)
         assert g.admitted == []

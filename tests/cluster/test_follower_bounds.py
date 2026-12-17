@@ -989,10 +989,9 @@ def test_segment_host_drop_synchronizes_before_gc_and_clear_cache(monkeypatch):
     assert h.dropped is True
 
 
-
-# Review fixes #5 (C4) and #6 (H2/H12): snapshot LRU rotation works even when
-# live + snapshots reach MAX_HANDLES_PER_SEGMENT/LINK, and budget_gb=0 still
-# enforces cluster.reserve_gb on segment eviction and snapshot booking.
+# Snapshot LRU rotation works when live plus snapshots reach the handle caps,
+# and budget_gb=0 enforces cluster.reserve_gb on eviction, worker reservation
+# and snapshot booking.
 
 def test_snapshot_lru_rotation_works_when_live_plus_snaps_hits_handle_cap(
         follower, monkeypatch):
@@ -1027,6 +1026,15 @@ def test_zero_budget_enforces_cluster_reserve_on_eviction_and_snapshot_booking(m
 
     # _evict_for_room with budget=0 and extra=reserve (6 GB) must evict the 4 GB
     # idle model so 3 GB incoming + 6 GB reserve <= 12 GB local_room_bytes.
+    # _victim_kinds must report an idle image entry under the same fallback so
+    # acquire reserves the image worker before taking _build_lock.
+    from gmlx.serve.residency_types import IMAGE_KIND
+
+    img = pool._new_entry(("img", "/img.gguf"), "/img.gguf", 4 * GB, None, kind=IMAGE_KIND)
+    with pool._lock:
+        pool._entries[img.cache_key] = img
+        assert IMAGE_KIND in pool._victim_kinds(3 * GB, extra=6 * GB)
+        del pool._entries[img.cache_key]
     torn = []
     with pool._lock:
         assert pool._evict_for_room(3 * GB, model_path="/seg.gguf", torn=torn, extra=6 * GB)

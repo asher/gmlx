@@ -1477,9 +1477,9 @@ def test_rehome_aborts_on_shutdown_and_respects_concurrent_pin_or_evict(
         m.beta.close()
 
 
-# Review fix #9 (M22): When a concurrent pin installs DIFFERENT cuts/nodes
-# while a re-home's whole load is running, _rehome_again must unload instead
-# of re-forming the old run.kept split.
+# When a concurrent pin installs different cuts or nodes while a re-home runs
+# (either during the whole load or while re-forming), re-homing unloads instead
+# of installing the stale split.
 
 def test_rehome_unloads_when_concurrent_pin_changes_cuts(make_node, gguf, monkeypatch):
     m = _macs(make_node, gguf, monkeypatch)
@@ -1505,6 +1505,21 @@ def test_rehome_unloads_when_concurrent_pin_changes_cuts(make_node, gguf, monkey
         # Must unload (not re-install the old cuts) so the next request loads at new_cuts.
         assert m.alpha.pool.resident_entry(m.path) is None
         assert wait_split_closes(10)
+
+        # If a differing pin arrives after the whole load fails while run.forming
+        # is rebuilding this Mac's share, _rehome_insert_check cancels insertion.
+        run = residency_rehome._Run(entry)
+        run.forming = True
+        run.kept = SimpleNamespace(
+            model_path=m.path,
+            plan=SimpleNamespace(nodes=("alpha", "beta"), cuts=old_cuts),
+        )
+        tok = rehoming.set(run)
+        try:
+            with pytest.raises(residency_rehome._RehomeCancelled):
+                m.alpha.pool._rehome_insert_check(m.path)
+        finally:
+            rehoming.reset(tok)
     finally:
         m.alpha.close()
         m.beta.close()

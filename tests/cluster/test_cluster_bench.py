@@ -862,7 +862,7 @@ def test_failed_warm_retries_once_and_empty_bench_does_not_clobber_profile(
     assert saved_path.read_text() == before
 
 
-# Review fix #11 (M17): bench --out cleans up its temp file if os.replace fails.
+# bench --out removes its temporary file if os.replace fails.
 
 def test_bench_out_cleans_up_temp_file_on_replace_failure(monkeypatch, tmp_path, capsys):
     import os

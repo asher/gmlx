@@ -244,10 +244,14 @@ class _Rehome:
             return
         if run.cancelled:
             raise _RehomeCancelled("the model was unloaded while re-homing")
+        splits = self.splits
+        pin = splits.pinned(model_path) if splits is not None else None
         if rehoming_whole():
-            splits = self.splits
-            if splits is not None and splits.pinned(model_path) is not None:
+            if pin is not None:
                 raise NeedsPeers("a cluster pin was set while re-homing")
+        elif run.forming and run.kept is not None:
+            if _pin_differs(pin, getattr(run.kept, "plan", None)):
+                raise _RehomeCancelled("a new pin was set while re-forming")
 
     def _rehome_room(self, incoming: int, model_path) -> None:
         """Under _lock, before a cold load takes room: a re-home's load
@@ -427,13 +431,7 @@ class _Rehome:
         broken = next((h.broken or f"{h.peer}: its link closed" for h in kept.hops
                        if h.broken or h.link.closed), None)
         pin = self.splits.pinned(kept.model_path) if self.splits is not None else None
-        plan = getattr(kept, "plan", None)
-        pin_differs = False
-        if pin is not None and plan is not None:
-            if (pin.nodes and tuple(pin.nodes) != tuple(plan.nodes)) or (
-                pin.cuts and tuple(pin.cuts) != tuple(plan.cuts)
-            ):
-                pin_differs = True
+        pin_differs = _pin_differs(pin, getattr(kept, "plan", None))
         why = ("the cluster stopped" if self.splits is None
                else "a new pin was set" if pin_differs
                else f"its segment on {broken}" if broken else None)
@@ -451,6 +449,17 @@ class _Rehome:
         _log.warning("cluster: %s did not load whole: %s; its split did not form again: %s; "
                      "it unloads, and its next request loads it", name, whole, why)
         return None
+
+
+def _pin_differs(pin, plan) -> bool:
+    """True when ``pin`` constrains nodes or cuts that do not match ``plan``."""
+    if pin is None or plan is None:
+        return False
+    if pin.nodes and tuple(pin.nodes) != tuple(plan.nodes):
+        return True
+    if pin.cuts and tuple(pin.cuts) != tuple(plan.cuts):
+        return True
+    return False
 
 
 def _amount(n: float, *, up: bool = False) -> str:

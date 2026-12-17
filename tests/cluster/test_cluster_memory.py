@@ -341,11 +341,9 @@ def test_fused_attention_profile_skips_remote_and_fit_cut_and_prefill_plan_bind_
     assert seen_fit == [(split, 1e6)] and memory.bound_split() is None
 
 
-
-
-# Review fix #2 (H4): split_admission subtracts follower live_bytes (excluding
-# peer APC snapshots), and update_kv_rates tracks live_depth from cluster_remote
-# caches on state-only coordinators.
+# split_admission subtracts follower live_bytes (excluding peer APC snapshots),
+# and update_kv_rates tracks live_depth from cluster_remote caches on state-only
+# coordinators.
 
 def test_split_admission_uses_live_bytes_not_snapshots_and_tracks_remote_live_depth(
         monkeypatch):

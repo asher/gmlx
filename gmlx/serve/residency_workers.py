@@ -44,16 +44,17 @@ class _Workers:
                                kind=kind, pipeline=pipe)
 
     def _worker_for(self, build_kind=None, *, incoming: int | None = None,
-                    force: frozenset = frozenset(), teardown=None):
+                    force: frozenset = frozenset(), teardown=None,
+                    extra: int = 0):
         """Hold the workers before the build lock, image before video,
         that a build loads its pipeline on (``build_kind``) or may release
         one on: those whose entries the eviction for ``incoming`` bytes
-        takes, or, with ``incoming`` None, a teardown's, the workers of the
-        idle entries ``teardown(entry)`` picks (every idle one when None);
-        and those of ``force``. Then the lock is never held
-        while a worker runs a job, and a chat cold load waits behind no
-        job of a worker it does not release on. Without any, nothing is
-        held."""
+        (plus ``extra`` reserved bytes) takes, or, with ``incoming`` None,
+        a teardown's, the workers of the idle entries ``teardown(entry)``
+        picks (every idle one when None); and those of ``force``. Then the
+        lock is never held while a worker runs a job, and a chat cold load
+        waits behind no job of a worker it does not release on. Without
+        any, nothing is held."""
         with self._lock:
             kinds = set(force)
             if build_kind in _WORKER_KINDS:
@@ -63,7 +64,7 @@ class _Workers:
                              if e.is_image and e.busy == 0
                              and (teardown is None or teardown(e)))
             else:
-                kinds.update(self._victim_kinds(incoming))
+                kinds.update(self._victim_kinds(incoming, extra=extra))
         if not kinds:
             return contextlib.nullcontext()
         return _reserved_workers(frozenset(kinds))

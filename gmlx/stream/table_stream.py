@@ -316,10 +316,11 @@ def segment_table_context(path: str | None = None, tables: str | None = None):
     prev_forced = getattr(_THREAD_STATE, "forced", None)
     prev_mem = getattr(_THREAD_STATE, "for_memory", None)
     prev_hold = getattr(_THREAD_STATE, "hold_allowed", None)
-    effective = tables if tables is not None else (SHELL_STREAM_PLE or "")
+    raw = tables if tables is not None else (SHELL_STREAM_PLE or "")
+    effective = raw.strip().lower()
     _THREAD_STATE.forced = False
     _THREAD_STATE.for_memory = False
-    _THREAD_STATE.hold_allowed = (effective == "memory")
+    _THREAD_STATE.hold_allowed = (_PLACE_VALUES.get(effective, effective) == "memory")
     try:
         yield
     finally:

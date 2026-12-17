@@ -1785,8 +1785,8 @@ def test_plan_pins_rejects_empty_node_name_and_doctor_distinguishes_off_reason(t
     assert res_off is not None and "off (cluster.enabled)" in res_off["detail"]
 
 
-# Review fix #12 (H9/M28): bare GGUF path in plan_doc still passes split_env
-# (fp16 KV) and checks ambient KV_BITS in kept_here.
+# A bare GGUF path in plan_doc applies split_env (fp16 KV) and checks ambient
+# GMLX_KV_BITS in kept_here.
 
 def test_plan_doc_on_bare_gguf_applies_split_env_and_checks_ambient_kv_bits(
         make_node, tmp_path, monkeypatch):

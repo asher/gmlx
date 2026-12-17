@@ -362,8 +362,9 @@ class _PoolCore:
         for _attempt in range(len(_WORKER_ORDER) + 1):
             # A table a reclaim drops for the build reads its rows into
             # the row cache once the build ends (``loading``).
+            reserve_est = self._segment_reserve() if model_kind == SEGMENT_KIND else 0
             with self._worker_for(model_kind, incoming=incoming,
-                                  force=force), \
+                                  force=force, extra=reserve_est), \
                     self._build_lock, loading():
                 released: list = []
                 torn: list = []
@@ -398,7 +399,7 @@ class _PoolCore:
                             self._rehome_room(incoming, model_path)
                         reserve = self._segment_reserve() if model_kind == SEGMENT_KIND else 0
                         missing = frozenset(
-                            k for k in self._victim_kinds(incoming + reserve)
+                            k for k in self._victim_kinds(incoming, extra=reserve)
                             if not _holds_worker(k))
                         if missing:
                             force = force | missing
@@ -1165,18 +1166,26 @@ class _PoolCore:
             return True
         return False
 
-    def _victim_kinds(self, incoming: int) -> frozenset:
+    def _victim_kinds(self, incoming: int, extra: int = 0) -> frozenset:
         """Under _lock: the worker kinds of the entries
-        :meth:`_evict_for_room` would evict to fit ``incoming``, taking
-        the landed peer snapshots first, then victims in its order. Evicts
-        nothing."""
+        :meth:`_evict_for_room` would evict to fit ``incoming`` plus
+        ``extra``, taking the landed peer snapshots first, then victims
+        in its order. Evicts nothing."""
+        cap = self._budget
+        if not cap and extra > 0:
+            from gmlx.cluster.placement import local_room_bytes
+
+            cap = local_room_bytes()
         held = self._resident_bytes() - self._ready_snaps()
         count = len(self._entries)
         kinds = set()
         for e in sorted((e for e in self._entries.values()
                          if not e.pinned and e.busy == 0),
                         key=_victim_order):
-            if not self._over_capacity(incoming, held, count):
+            over = (bool(cap) and held + incoming + extra > cap) or (
+                self._over_capacity(incoming + extra, held, count)
+            )
+            if not over:
                 break
             if e.is_image:
                 kinds.add(e.kind)
@@ -1286,7 +1295,7 @@ class _PoolCore:
                     "all %d resident models pinned or busy (%.1f GB); incoming "
                     "%.1f GB will exceed the %.1f GB budget",
                     len(self._entries), self._resident_bytes() / 1e9,
-                    incoming / 1e9, self._budget / 1e9,
+                    incoming / 1e9, cap / 1e9,
                 )
                 return False
             _log.info(
