@@ -685,7 +685,7 @@ class Splits:
                 # The rope options reach the text config the vision's
                 # container is built from, as an unsplit load's do.
                 with override_scope(prep.rope):
-                    prep.vision = vision_split(prep.model_path, prep.mmproj)
+                    prep.vision = vision_split(prep.model_path, prep.mmproj, prep.env)
             except ClusterError:
                 raise
             except Exception as e:  # noqa: BLE001 - any failure keeps the split out
@@ -921,7 +921,7 @@ class Splits:
         try:
             # This Mac's segment merges its own indexer sidecar: each
             # follower's must merge the same, under the same settings.
-            msa = msa_block(prep.model_path)
+            msa = msa_block(prep.model_path, prep.env)
         except (OSError, ValueError) as e:
             _bye(links.values())
             raise ClusterRefusal(f"the indexer sidecar of {name}: {e}") from None

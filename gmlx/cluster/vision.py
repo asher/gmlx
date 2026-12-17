@@ -127,19 +127,19 @@ def resolve(model_path: str, mmproj_path: str) -> tuple[str | None, str | None]:
     return model_type, GGUF_ARCH_TO_MODEL_TYPE.get(str(arch))
 
 
-def vision_split(model_path: str, mmproj_path: str) -> VisionSplit | None:
+def vision_split(model_path: str, mmproj_path: str, env=None) -> VisionSplit | None:
     """The :class:`VisionSplit` of a model and its mmproj when the pair is
-    covered, else None. The config is synthesized from the two headers
-    and passed through JSON, as a LOAD carries it, so every Mac builds
-    the same one. Raises ClusterRefusal for a pair whose config cannot be
-    built."""
+    covered, else None. The config is synthesized from the two headers,
+    under the model's env window ``env``, and passed through JSON, as a
+    LOAD carries it, so every Mac builds the same one. Raises
+    ClusterRefusal for a pair whose config cannot be built."""
     from gmlx.load.vlm import UnsupportedVLMError
 
     model_type, text_type = resolve(model_path, mmproj_path)
     if model_type is None or not covered(model_type, text_type):
         return None
     try:
-        config = _config(model_path, mmproj_path, model_type)
+        config = _config(model_path, mmproj_path, model_type, env)
     except (OSError, ValueError, KeyError, IndexError, struct.error, UnsupportedVLMError) as e:
         raise ClusterRefusal(f"the config of {os.path.basename(model_path)} with "
                              f"{os.path.basename(mmproj_path)} cannot be built: {e}") from None
@@ -151,10 +151,11 @@ def vision_split(model_path: str, mmproj_path: str) -> VisionSplit | None:
 _ALL = 1 << 62
 
 
-def _config(model_path: str, mmproj_path: str, model_type: str) -> dict:
+def _config(model_path: str, mmproj_path: str, model_type: str, env=None) -> dict:
     """The container's config from the headers, with the inputs a load
     synthesizes it from: the first shard's keys, every shard's tensor
-    shapes, an indexer sidecar's keys and shapes, and the mmproj's."""
+    shapes, an indexer sidecar's keys and shapes (found under the model's
+    env window ``env``), and the mmproj's."""
     from gmlx.commands.tool_preflight import _shards
     from gmlx.load.headerscan import scan_gguf, scan_shards
     from gmlx.load.loader import _resolve_indexer_sidecar
@@ -165,7 +166,8 @@ def _config(model_path: str, mmproj_path: str, model_type: str) -> dict:
     shapes: dict = {}
     for scan in scans:
         shapes.update({t.name: list(t.shape) for t in scan.tensors})
-    sidecar = _resolve_indexer_sidecar(model_path, kv.get("general.architecture"), shapes)
+    sidecar = _resolve_indexer_sidecar(model_path, kv.get("general.architecture"), shapes,
+                                       env=env)
     if sidecar:
         side = scan_gguf(sidecar, include_tensors=True, array_limit=_ALL)
         shapes.update({t.name: list(t.shape) for t in side.tensors})

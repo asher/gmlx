@@ -1653,16 +1653,16 @@ _INDEXER_SIDECAR_ARCHS = frozenset({"minimax-m3"})
 
 
 def _resolve_indexer_sidecar(
-    gguf_path: str, arch: str | None, tensor_shapes: dict
+    gguf_path: str, arch: str | None, tensor_shapes: dict, env=None
 ) -> str | None:
     """Path of the MSA indexer sidecar GGUF to merge, or None
     (:func:`indexer_sidecar`), with a warning when there is none or more
     than one."""
-    return indexer_sidecar(gguf_path, arch, tensor_shapes, warn=loadlog.warn)
+    return indexer_sidecar(gguf_path, arch, tensor_shapes, warn=loadlog.warn, env=env)
 
 
 def indexer_sidecar(gguf_path: str, arch: str | None, tensor_names, *,
-                    warn=None) -> str | None:
+                    warn=None, env=None) -> str | None:
     """Path of the MSA indexer sidecar GGUF a load of ``gguf_path`` merges,
     or None.
 
@@ -1674,19 +1674,22 @@ def indexer_sidecar(gguf_path: str, arch: str | None, tensor_names, *,
     the first taken. A sidecar-less indexless model loads dense with a
     one-time quality warning through ``warn``, which also hears of more
     than one sidecar. ``GMLX_MSA_DISABLE=1`` skips the sidecar (and the
-    warning) entirely.
+    warning) entirely. Each is read from ``env``, a model's env window,
+    before ``os.environ``.
     """
+    from gmlx.envflags import env_value
+
     if arch not in _INDEXER_SIDECAR_ARCHS:
         return None
-    if os.environ.get("GMLX_MSA_DISABLE", "") == "1":
+    if (env_value("GMLX_MSA_DISABLE", env) or "") == "1":
         return None  # MSA off: sanitize would drop the merged tensors anyway
     if any(".indexer." in n or ".index_q_proj." in n for n in tensor_names):
         return None  # native MSA GGUF - nothing to merge
-    env = os.environ.get("GMLX_INDEXER_SIDECAR")
-    if env is not None:
-        if env.strip().lower() in ("", "0", "off", "none"):
+    named = env_value("GMLX_INDEXER_SIDECAR", env)
+    if named is not None:
+        if named.strip().lower() in ("", "0", "off", "none"):
             return None
-        p = os.path.abspath(os.path.expanduser(env))
+        p = os.path.abspath(os.path.expanduser(named))
         if not os.path.isfile(p):
             raise FileNotFoundError(f"GMLX_INDEXER_SIDECAR not found: {p}")
         return p
