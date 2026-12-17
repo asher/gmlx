@@ -819,7 +819,34 @@ def test_the_sparse_attention_budget_counts_only_while_the_route_is_on(monkeypat
     assert adapter.settings() == {}
     monkeypatch.setattr(sparse_sdpa, "_installed", True)
     assert adapter.settings()["GMLX_SPARSE_ATTN"] == "1"
-    assert adapter.settings({"GMLX_SPARSE_K": "256"})["GMLX_SPARSE_K"] == "256"
+    # The budget is read at each call, outside the build's env window.
+    assert adapter.settings({"GMLX_SPARSE_K": "256"})["GMLX_SPARSE_K"] == "512"
+
+
+# A flag each family's model reads at each call, from os.environ, as
+# (model type, the window's value, the setting the process runs).
+_CALL_TIME = [
+    ("llama", {"GMLX_SPARSE_ATTN": "1", "GMLX_SPARSE_K": "256", "GMLX_SPARSE_MIN_S": "64"},
+     {"GMLX_SPARSE_ATTN": "1", "GMLX_SPARSE_K": "2048", "GMLX_SPARSE_MIN_S": "8192"}),
+    ("hy_v4", {"GMLX_HY4_SPARSE_DISABLE": "1"}, {}),
+    ("hy_v4_flash", {"GMLX_HY4_SPARSE_DISABLE": "1"}, {}),
+    ("deepseek_v41", {"GMLX_DS41_QAT": "0"}, {}),
+    ("minimax_m3", {"GMLX_MSA_F32_SCORES": "1"}, {}),
+]
+
+
+@pytest.mark.parametrize("model_type,window,want", _CALL_TIME,
+                         ids=[m for m, _, _ in _CALL_TIME])
+def test_a_call_time_flag_set_only_in_the_models_env_window_reports_the_process_value(
+        monkeypatch, model_type, window, want):
+    """The model reads these at each call, outside the build's env window,
+    so the LOAD carries what this process runs: a build-time flag, as
+    GMLX_SPARSE_ATTN, still comes from the window."""
+    from gmlx.upstream import sparse_sdpa
+
+    monkeypatch.setattr(sparse_sdpa, "_installed", False)
+    _setenv(monkeypatch, {})
+    assert contract.adapter_for(model_type).settings(window) == want
 
 
 def test_glm5_next_carries_its_sparse_attention_switch(monkeypatch):
