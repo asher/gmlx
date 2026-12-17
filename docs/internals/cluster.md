@@ -1406,8 +1406,9 @@ and so is `CACHE_PREPARE` or `CACHE_FINALIZE` on caches without that
 step and `CACHE_FILTER` with no rows. A `CACHE_FILTER` or
 `CACHE_EXTRACT` row past the batch's rows, and a `CACHE_MERGE` whose
 `prefix_lens` does not name one length per cache, are `E_PROTO`, and so
-is a `CACHE_MAKE` `left_padding` or a `CACHE_PREPARE` list whose length
-is not the rows, or any of those values below 0 or past 2147483647. An op
+is a `CACHE_PREPARE` list whose length is not the rows, an empty
+`CACHE_MAKE` `left_padding`, or a `CACHE_MAKE`, `CACHE_PREPARE` or
+`CACHE_MERGE` value below 0 or past 2147483647. An op
 that runs out of memory is `E_MEMORY`.
 
 A follower trusts a paired coordinator with neither its memory nor its
@@ -1417,7 +1418,9 @@ indices. Before it runs, each op that grows the caches is priced
 `CACHE_EXTRACT`, `CACHE_EXTEND` and `CACHE_MERGE`. The prices come from
 the header's KV costs for the range (`capacity.boot_costs`); without
 them from the bytes a cache holds a token, or, for a cache that holds
-none yet, a float16 key and value of the model's width a layer. An op
+none yet, a float16 key and value of the model's width a layer. A cache
+allocates in steps, so the bytes it holds a token are never taken above
+that width price. An op
 past both the LOAD's `kv_bytes` that the live caches leave and this
 Mac's headroom, as its reports give it to the coordinator's admission,
 is `E_NO_ROOM` with the caches as they were and the link open. Where

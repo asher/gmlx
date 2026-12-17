@@ -169,6 +169,23 @@ def test_a_first_forward_with_no_kv_rates_is_priced_by_the_models_width(follower
     f.link.request(Op.FORWARD, model=mid, handle=h, tensors=[t])
 
 
+def test_a_short_cache_with_no_kv_rates_is_never_priced_past_the_width(follower):
+    """A cache allocates in steps, so after a 4-token chunk its bytes a
+    token are far above the real cost. With no KV rates, a reserve after
+    it is priced at no more than the width price: one this Mac's headroom
+    holds at that price runs."""
+    f = follower
+    _mid, host, h = _cache(f, kv=0, tokens=4)
+    host.spec.kv_rates = None
+    rate = host.call(host._unmeasured_rate)
+    held = host.held[h]
+    assert held.nbytes > 4 * held.rows * rate
+    assert _bytes(host, h) <= rate
+    tokens = 64
+    host.headroom = lambda: held.rows * tokens * rate
+    f.link.request(Op.CACHE_RESERVE, handle=h, meta={"tokens": tokens})
+
+
 def test_a_load_that_names_more_kv_room_than_this_mac_has_is_refused(follower,
                                                                     monkeypatch):
     f = follower

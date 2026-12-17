@@ -771,7 +771,10 @@ class SegmentHost:
         """The KV bytes one row of ``tokens`` tokens takes in the
         segment's layers, by ``SegmentSpec.kv_rates``; without them, at the
         bytes a token of a row of ``held`` holds now, or before it holds
-        any, at :meth:`_unmeasured_rate`."""
+        any, at :meth:`_unmeasured_rate`. A cache allocates in steps and
+        holds fixed buffers, so after a short first chunk its bytes a
+        token can be many times the real cost: the measured rate is never
+        taken above :meth:`_unmeasured_rate`."""
         if tokens <= 0:
             return 0
         rates = self.spec.kv_rates
@@ -779,10 +782,12 @@ class SegmentHost:
             from gmlx.serve.mem_preflight import span_tokens
 
             return int(sum(bpt * span_tokens(win, tokens) for win, bpt in rates))
+        width = self._unmeasured_rate()
         size = _size(held.caches) if held is not None else 0
         if not size or held is None or not held.nbytes:
-            return tokens * self._unmeasured_rate()
-        return -(-held.nbytes * tokens // (size * max(1, held.rows)))
+            return tokens * width
+        measured = -(-held.nbytes * tokens // (size * max(1, held.rows)))
+        return min(measured, tokens * width) if width > 0 else measured
 
     def _unmeasured_rate(self) -> int:
         """The KV bytes per token a row takes in the segment's layers when
