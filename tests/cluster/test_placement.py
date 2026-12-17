@@ -818,7 +818,9 @@ def test_cluster_plan_prices_a_model_in_its_env_window(llama, paired, monkeypatc
     assert env["MAX_KV_SIZE"] == "64" and env["GMLX_STREAM_PLE"] == "memory"
     assert env["APC_DISK_PATH"] == ""
     assert cli.cmd_cluster(["plan", llama, "--json", "--config", cfg]) == 0
-    assert seen[-1] is None
+    bare_env = seen[-1]
+    assert bare_env["APC_DISK_PATH"] == "" and bare_env["KV_BITS"] == ""
+    assert bare_env["MAX_KV_SIZE"] == "" and "GMLX_STREAM_PLE" not in bare_env
 
 
 @pytest.mark.parametrize("argv, err", [
