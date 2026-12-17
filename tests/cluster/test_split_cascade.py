@@ -157,6 +157,73 @@ def test_the_follower_takes_the_coordinators_threshold(follower, stub_kernel, mo
     assert _prefix(entry, meets[1]) is None            # raised: the next op clears
 
 
+@pytest.fixture
+def follower_env_off(monkeypatch):
+    """This Mac's GMLX_CASCADE_SDPA is 0 while the coordinator's is on: the
+    route state and the seam symbols come back after the test."""
+    from gmlx.models.gemma4 import dispatch
+
+    monkeypatch.setattr(dispatch, "_CASCADE", False)   # as configure() leaves it
+    for pkg, name in cascade_sdpa._MODULES:
+        mod = importlib.import_module(f"{pkg}.{name}")
+        monkeypatch.setattr(mod, "scaled_dot_product_attention",
+                            mod.scaled_dot_product_attention)
+    monkeypatch.setattr(cascade_sdpa, "_installed_route", False)
+    monkeypatch.setattr(cascade_sdpa, "_follower_only", False)
+    monkeypatch.setenv("GMLX_CASCADE_SDPA", "0")
+    yield
+
+
+def test_a_follower_with_the_route_off_claims_after_a_stamped_batch_and_not_otherwise(
+        follower, stub_kernel, follower_env_off, monkeypatch):
+    """The coordinator's flag decides for both Macs: a follower whose own
+    GMLX_CASCADE_SDPA is 0 claims at each route gate (the SDPA seams, the
+    owned Qwen 3.5 and Gemma 4 attention) on caches the coordinator
+    stamped, and on no other cache of that Mac, its local models'
+    included."""
+    from gmlx.models.gemma4 import dispatch
+    from gmlx.models.qwen35 import attn as qwen35_attn
+
+    llama = importlib.import_module("gmlx._vendor.mlx_lm.models.llama")
+    monkeypatch.setattr(qwen35_attn, "ragged_decode_attention",
+                        lambda q, *a: mx.ones_like(q))
+    f = follower
+    seg, entry = _ref(f)
+    plain = _batch(seg, 2)
+    plain[1].ensure()
+    _fill(entry, plain[1].handle, rows=2, tokens=48)
+    cold = _held(entry, plain[1]).caches[0]
+
+    stamped = _batch(seg, 2)
+    assert cascade_sdpa._stamp_caches(stamped, _rows([1, 2], [3]))
+    stamped[1].ensure()
+    _fill(entry, stamped[1].handle, rows=2, tokens=48)
+    warm = _held(entry, stamped[1]).caches[0]
+    local = stamped[0]                       # an engine stamp, as a local model's
+    local.update_and_fetch(*(mx.zeros((2, 1, 48, 64), dtype=mx.float16),) * 2)
+    assert _claims(local, 2, 48)             # only a gate can decline it
+    assert not cascade_sdpa._installed_route  # local loads still read it off
+    assert dispatch.gates()["cascade"] is False
+
+    q = mx.zeros((2, 2, 1, 64), dtype=mx.float16)
+    k = mx.zeros((2, 1, 48, 64), dtype=mx.float16)
+
+    def qwen35(c):
+        c._qwen3_5_decode_left_padding = [1, 0]
+        return qwen35_attn._left_padded_attention(q, k, k, cache=c, scale=1.0, mask=None)
+
+    for call in (
+        lambda c: llama.scaled_dot_product_attention(q, k, k, cache=c, scale=1.0, mask=None),
+        lambda c: dispatch.scaled_dot_product_attention(q, k, k, cache=c, scale=1.0),
+        qwen35,
+    ):
+        stub_kernel.clear()
+        mx.eval(call(cold), call(local))
+        assert stub_kernel == []
+        call(warm)
+        assert len(stub_kernel) == 1
+
+
 def test_a_stamp_set_after_the_caches_are_made_reaches_them_before_the_next_forward(follower):
     """A warm batch is stamped after its merge, and a restore after its
     clone: the FORWARD's ensure sends it first, as a filter that names no

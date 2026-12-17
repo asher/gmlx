@@ -931,9 +931,14 @@ def _restamp(held: _Held, p) -> None:
     token bytes and sends the stamp each change leaves, so a change made
     here alone only ever drops it. The coordinator sends only a length that
     meets its own GMLX_CASCADE_MIN_P, so the stamp claims with no threshold
-    of this Mac's ("min_p" 0)."""
+    of this Mac's ("min_p" 0), and claims at the SDPA seams even when this
+    Mac's GMLX_CASCADE_SDPA is off: the coordinator's flag decides."""
     if p is _NO_STAMP:
         return
+    if p is not None:
+        from gmlx.upstream.cascade_sdpa import install_cascade_sdpa
+
+        install_cascade_sdpa(follower=True)
     stamp = None if p is None else {"P": p, "tok": (b"",) * held.rows, "min_p": 0}
     for c in held.caches:
         if stamp is None:

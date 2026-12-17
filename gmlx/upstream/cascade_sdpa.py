@@ -39,7 +39,9 @@ Two pieces, both in this module:
   wrapped original, and any kernel rejection lands on stock via
   try/except -- the route can only decline, never break a step.
 
-Install is idempotent; GMLX_CASCADE_SDPA=0 disables both pieces;
+Install is idempotent; GMLX_CASCADE_SDPA=0 disables both pieces, except
+that a split model's follower layers claim on the caches the coordinator
+stamped, as the whole model's would;
 GMLX_CASCADE_MIN_P (default 1024) sets the smallest shared prefix worth
 routing. Quantized-KV caches (kv_bits) are never claimed -- the fused op is
 fp16/bf16 only today.
@@ -57,6 +59,9 @@ from gmlx.envflags import env_bool, env_int
 from gmlx.upstream.patching import wrapped_with
 
 _installed_route = False
+# Installed for a split model's follower caches only (GMLX_CASCADE_SDPA=0
+# on this Mac): the seams claim only a cache a coordinator stamped.
+_follower_only = False
 _installed_stamp = False
 _log = logging.getLogger(__name__)
 
@@ -285,12 +290,27 @@ def _claim(queries, keys, values, cache, scale, mask, sinks):
     return out
 
 
+def follower_stamped(cache) -> bool:
+    """Whether a split model's coordinator stamped this follower cache.
+    Only the cluster host writes a stamp with "min_p", and a coordinator
+    stamps only when its own GMLX_CASCADE_SDPA is on, so the follower's
+    layers route as the whole model's would whatever this Mac's env says."""
+    info = getattr(cache, "_gmlx_cascade", None)
+    return isinstance(info, dict) and "min_p" in info
+
+
+def route_on(cache) -> bool:
+    """The route gate of owned attention that calls _claim directly."""
+    return env_bool("GMLX_CASCADE_SDPA", True) or follower_stamped(cache)
+
+
 def _make_route(orig):
     def _cascade_sdpa(queries, keys, values, cache=None, scale=1.0,
                       mask=None, sinks=None):
-        out = _claim(queries, keys, values, cache, scale, mask, sinks)
-        if out is not None:
-            return out
+        if not _follower_only or follower_stamped(cache):
+            out = _claim(queries, keys, values, cache, scale, mask, sinks)
+            if out is not None:
+                return out
         return orig(queries, keys, values, cache=cache, scale=scale,
                     mask=mask, sinks=sinks)
 
@@ -299,14 +319,17 @@ def _make_route(orig):
     return _cascade_sdpa
 
 
-def install_cascade_sdpa() -> bool:
+def install_cascade_sdpa(follower: bool = False) -> bool:
     """Claim stamped shared-prefix batched decode at the module-global SDPA
     seams. Idempotent; no-op when GMLX_CASCADE_SDPA=0 or no seam module is
-    importable. Returns True if the route is active."""
-    global _installed_route
-    if not env_bool("GMLX_CASCADE_SDPA", True):
+    importable. Returns True if the route is active. ``follower`` installs
+    it with the env off too, claiming only follower_stamped caches; it
+    leaves _installed_route, which local loads read, as the env set it."""
+    global _installed_route, _follower_only
+    on = env_bool("GMLX_CASCADE_SDPA", True)
+    if not on and not follower:
         return False
-    if _installed_route:
+    if _installed_route or (_follower_only and not on):
         return True
     import importlib
 
@@ -326,7 +349,11 @@ def install_cascade_sdpa() -> bool:
         patched += 1
     if not patched:
         return False
-    _installed_route = True
+    if on:
+        _installed_route = True
+        _follower_only = False
+    else:
+        _follower_only = True
     return True
 
 
