@@ -493,10 +493,11 @@ def install(app) -> None:
         except LookupError as e:
             return _error(404, str(e), "not_found_error")
         except PairingError as e:
-            # The store's path and the parser's words stay in the log.
+            # The store's path and the parser's words stay in the log,
+            # once for each error, so a client that polls fills no log.
             from gmlx.serve.patches.cluster import STORE_UNREAD
 
-            _log.warning("cluster: the pairing store could not be read: %s", e)
+            _log_unread(e)
             return _error(500, STORE_UNREAD, "server_error")
         except (ClusterError, ValueError) as e:
             return _error(422 if isinstance(e, ClusterError) else 400, str(e))

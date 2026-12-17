@@ -131,26 +131,32 @@ def test_with_the_cluster_off_the_routes_say_why(client, monkeypatch):
 
 
 def test_a_pairing_store_that_cannot_be_read_gives_its_reason_not_its_path(
-        client, gguf, tmp_path, monkeypatch):
+        client, gguf, tmp_path, monkeypatch, caplog):
     """GET /v1/cluster answers with the reason the server gives for an
     unreadable store and lists no paired Mac; a route that needs the
     store answers 500 with that reason. The store's path stays in the
-    log."""
+    log, once for a client that asks again."""
+    from gmlx.cluster import routes
     from gmlx.cluster.pairing import ClusterHome
 
     home = ClusterHome()
     home.path.mkdir(parents=True)
     home.peers_path.write_text("{ not json")
     monkeypatch.setattr(sc, "_OFF", sc.STORE_UNREAD)
+    monkeypatch.setattr(routes, "_logged_unread", None)
     r = client.get("/v1/cluster", headers=AUTH)
     assert r.status_code == 200
     got = r.json()
     assert (got["enabled"], got["reason"], got["peers"]) == (False, sc.STORE_UNREAD, [])
     serving.register_resolved_models(build_config({"models": {"tiny": {"path": gguf[0]}}}))
-    r = client.post("/v1/cluster/plan", headers=AUTH, json={"model": "tiny"})
-    assert r.status_code == 500
-    assert r.json()["error"]["message"] == sc.STORE_UNREAD
-    assert str(tmp_path) not in r.text
+    with caplog.at_level("WARNING", logger="gmlx.cluster.routes"):
+        for _ in range(2):
+            r = client.post("/v1/cluster/plan", headers=AUTH, json={"model": "tiny"})
+            assert r.status_code == 500
+            assert r.json()["error"]["message"] == sc.STORE_UNREAD
+            assert str(tmp_path) not in r.text
+    logged = [m for m in caplog.messages if str(home.peers_path) in m]
+    assert len(logged) == 1
 
 
 def test_a_store_that_became_unreadable_since_the_reload_gives_its_reason(
