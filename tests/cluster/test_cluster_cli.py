@@ -1783,3 +1783,25 @@ def test_plan_pins_rejects_empty_node_name_and_doctor_distinguishes_off_reason(t
     cfg_off = SimpleNamespace(cluster=ClusterCfg(enabled=False))
     res_off = check_cluster(cfg_off, home=home)
     assert res_off is not None and "off (cluster.enabled)" in res_off["detail"]
+
+
+# Review fix #12 (H9/M28): bare GGUF path in plan_doc still passes split_env
+# (fp16 KV) and checks ambient KV_BITS in kept_here.
+
+def test_plan_doc_on_bare_gguf_applies_split_env_and_checks_ambient_kv_bits(
+        make_node, tmp_path, monkeypatch):
+    from gmlx.cluster.errors import ClusterRefusal
+    from gmlx.config import ClusterCfg
+    from test_loader_api import _mint_tiny_llama
+
+    gguf_path = str(tmp_path / "tiny.gguf")
+    _mint_tiny_llama(gguf_path, q8_0=True, untied=True, layers=4)
+    a = make_node("alpha")
+    ccfg = ClusterCfg(name="alpha")
+    monkeypatch.setenv("KV_BITS", "4")
+    doc = cli.plan_doc(gguf_path, gguf_path, None, ccfg, a.home)
+    assert doc["plan"]["kind"] == "local"
+    assert any("KV_BITS in the server's environment keeps it on one Mac" in r
+               for r in doc["plan"]["reasons"])
+    with pytest.raises(ClusterRefusal, match="KV_BITS"):
+        cli.plan_doc(gguf_path, gguf_path, None, ccfg, a.home, cuts=[2])

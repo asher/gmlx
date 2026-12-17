@@ -1236,7 +1236,15 @@ class _PoolCore:
                           v.footprint / 1e9, v.model_path)
                 self._detach(v, torn)
             return True
-        if self._budget:
+        cap = self._budget
+        if not cap and extra > 0:
+            # When budget_gb is 0 and a segment load reserves cluster.reserve_gb,
+            # evict idle models and snapshots against local_room_bytes() to match
+            # _segment_room and _segment_over_capacity.
+            from gmlx.cluster.placement import local_room_bytes
+
+            cap = local_room_bytes()
+        if cap:
             # A streaming load that the landed peer snapshots and every
             # idle entry cannot make room for takes no snapshot: it evicts
             # the idle entries and defers below, as without a cluster.
@@ -1246,11 +1254,17 @@ class _PoolCore:
                         - sum(self._entry_bytes(e) - self._ready_of(e)
                               for e in self._entries.values()
                               if not e.pinned and e.busy == 0))
-                defers = held + incoming > self._budget
+                defers = held + incoming > cap
             if not defers:
                 self._free_snaps(
-                    self._resident_bytes() + incoming + extra - self._budget, why)
-        while self._entries and self._over_capacity(incoming + extra):
+                    self._resident_bytes() + incoming + extra - cap, why)
+
+        def _over_room() -> bool:
+            if cap and self._resident_bytes() + incoming + extra > cap:
+                return True
+            return self._over_capacity(incoming + extra)
+
+        while self._entries and _over_room():
             victim = min(
                 (e for e in self._entries.values() if not e.pinned and e.busy == 0),
                 key=_victim_order,

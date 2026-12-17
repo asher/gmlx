@@ -362,7 +362,7 @@ def prefill_fit(points) -> tuple:
     ``fixed + per_token * tokens`` (the median slope over pairs of points,
     then the median intercept), so a few slow stages do not move it. Too
     few points or too narrow a token range, or a line with a term below 0,
-    takes fixed 0 and the median stage rate (each stage's seconds over its
+    takes fixed None and the median stage rate (each stage's seconds over its
     tokens), which one slow stage of three moves no further than the
     others' rates. ``(None, None)`` without points."""
     pts = [(float(x), float(y)) for x, y in points if x > 0 and y > 0][-FIT_MOST:]
@@ -514,19 +514,23 @@ def merge(doc: dict, got: dict, *, ids: dict, chips: dict, keep: int) -> bool:
         fix_new = _num(new.get(_FIXED), zero=True)
         old_fix = _num(old.get(_FIXED), zero=True)
         # Do not dilute a calibrated 2-param (fixed, per) line with an unfitted
-        # short-span fallback (prefill_fixed_s is None).
+        # short-span fallback (prefill_fixed_s is None), and when a calibrated
+        # fit arrives after an unfitted fallback replace it instead of folding
+        # the old fallback at fixed=0.0.
         if pre_new is not None and pre_n > 0 and not (old_fix is not None and fix_new is None):
-            was = old_fix
-            if was is None and old.get("prefill_layer_s") is not None and fix_new is not None:
-                was = 0.0
-            if fix_new is not None:
-                out[_FIXED], _ = _fold(was, _count(old.get("prefill_samples")),
-                                       fix_new, pre_n, keep)
+            if old_fix is None and fix_new is not None:
+                out[_FIXED] = fix_new
+                out["prefill_layer_s"] = pre_new
+                out["prefill_samples"] = min(pre_n, keep)
             else:
-                out[_FIXED] = None
-            out["prefill_layer_s"], out["prefill_samples"] = _fold(
-                old.get("prefill_layer_s"), _count(old.get("prefill_samples")),
-                pre_new, pre_n, keep)
+                if fix_new is not None:
+                    out[_FIXED], _ = _fold(old_fix, _count(old.get("prefill_samples")),
+                                           fix_new, pre_n, keep)
+                else:
+                    out[_FIXED] = None
+                out["prefill_layer_s"], out["prefill_samples"] = _fold(
+                    old.get("prefill_layer_s"), _count(old.get("prefill_samples")),
+                    pre_new, pre_n, keep)
         nodes[name] = out
         changed = True
     for name, by_transport in got.get("links", {}).items():

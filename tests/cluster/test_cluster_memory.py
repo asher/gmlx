@@ -341,3 +341,57 @@ def test_fused_attention_profile_skips_remote_and_fit_cut_and_prefill_plan_bind_
     assert seen_fit == [(split, 1e6)] and memory.bound_split() is None
 
 
+
+
+# Review fix #2 (H4): split_admission subtracts follower live_bytes (excluding
+# peer APC snapshots), and update_kv_rates tracks live_depth from cluster_remote
+# caches on state-only coordinators.
+
+def test_split_admission_uses_live_bytes_not_snapshots_and_tracks_remote_live_depth(
+        monkeypatch):
+    import mlx.core as mx
+    import gmlx.serve.memory as sm
+    from gmlx.cache.kv_cache import ArraysCache
+    from gmlx.cluster.coordinator import Split
+    from gmlx.cluster.hop import Hop
+    from test_admit_gate import FakeBatch, FakeGen, _pending
+
+    # (a) Split.peer_kv_costs reports hop.live_bytes, never hop.cache_bytes
+    # (which includes APC snapshots on the follower).
+    fake_link = SimpleNamespace(peer="beta", on_evicted=None)
+    hop = Hop(fake_link, 1, 2, 4)
+    hop.headroom_bytes = int(500e6)
+    hop.cache_bytes = 10_000_000   # 9.5 MB snapshots + 0.5 MB live
+    hop.live_bytes = 500_000       # only 0.5 MB live batch KV
+    sp = object.__new__(Split)
+    sp.hops = [hop]
+    sp._peer_kv_costs = [((None, 2048.0),)]
+    sp.closed = False
+    sp._shares = [1.0]
+    costs = sp.peer_kv_costs()
+    assert costs == [("beta", ((None, 2048.0),), 500_000.0, int(500e6))]
+
+    # (b) State-only coordinator (ArraysCache local + RemoteSegmentCache remote at
+    # depth 16384): update_kv_rates must record live_depth=16384 so joining a short
+    # 100-token candidate prices the 16384-token batch padding expansion on the follower.
+    import gmlx.gen.prefill_decay as prefill_decay
+
+    monkeypatch.setattr(prefill_decay, "split_headroom_bytes", lambda: 1e12)
+    monkeypatch.setattr(prefill_decay, "score_transient_bytes", lambda *a, **k: 0.0)
+    ac = ArraysCache(1)
+    ac[0] = mx.zeros((1, 4, 8), mx.float16)
+    mx.eval(ac[0])
+    remote = SimpleNamespace(
+        cluster_remote=True,
+        admit_bytes=lambda: (0, 0, 0),
+        size=lambda: 16384,
+    )
+    g = FakeGen(rows=1)
+    g._generation_batch = FakeBatch([16384], [ac, remote])
+    monkeypatch.setattr(g.model, "_gmlx_split", sp, raising=False)
+    sm.update_kv_rates(g)
+    assert g._kq_admit_live_depth == 16384
+    v = sm.project_admission(g, [_pending(2, 50, 50)])
+    assert v is not None and v.peer is not None
+    # width=2, tokens=max(16384, 100)=16384 -> total = 2 * 2048 * 16384 - 500_000.
+    assert v.peer[0] == pytest.approx(2 * 2048.0 * 16384 - 500_000.0)

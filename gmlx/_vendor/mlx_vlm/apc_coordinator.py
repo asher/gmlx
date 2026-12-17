@@ -335,7 +335,7 @@ class APCCoordinator:
         snapshot = snapshot_prompt_cache_row(prompt_cache, batch_idx or 0, clone=False)
         if snapshot is None:
             return False
-        # gmlx: checkpointing is best-effort; a declined remote snapshot or
+        # gmlx: checkpointing is best-effort. A declined remote snapshot or
         # cache miss must not abort a live prefill.
         try:
             return self.manager.store_exact_cache(

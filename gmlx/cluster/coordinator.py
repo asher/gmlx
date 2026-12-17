@@ -149,11 +149,12 @@ class Split:
                 for hop, share in zip(self.hops, self._shares)]
 
     def peer_kv_costs(self) -> list | None:
-        """``(peer, kv_costs, cache_bytes, headroom)`` for each follower when
+        """``(peer, kv_costs, live_bytes, headroom)`` for each follower when
         per-layer KV costs were attached at install, else None."""
         if self._peer_kv_costs is None:
             return None
-        return [(hop.peer, entries, float(hop.cache_bytes), hop.headroom_bytes)
+        return [(hop.peer, entries, float(getattr(hop, "live_bytes", hop.cache_bytes)),
+                 hop.headroom_bytes)
                 for hop, entries in zip(self.hops, self._peer_kv_costs)]
 
     def remote_bytes(self) -> int:

@@ -731,6 +731,7 @@ def test_snapshot_handle_refuses_in_place_mutations_and_partial_failure_updates_
         (Op.CACHE_FILTER, {"handle": snap, "meta": {"rows": [0]}}),
         (Op.CACHE_RESERVE, {"handle": snap, "meta": {"tokens": 32}}),
         (Op.CACHE_EXTEND, {"meta": {"handles": [snap, h]}}),
+        (Op.CACHE_EXTEND, {"meta": {"handles": [h, snap]}}),
     ):
         e = _refused(f.link, op, **kw)
         assert e.status == Status.E_REFUSED and not f.link.closed
@@ -771,23 +772,69 @@ def test_follower_config_disables_omni_talker_pins_omitted_towers_and_checks_typ
         tmp_path, monkeypatch):
     from gmlx.cluster import vision
 
-    # Omitting enable_audio_output and tower depth keys must still disable Talker
-    # and pin vision/audio towers to 1 layer.
+    # Omitting enable_audio_output and tower depth keys must still disable Talker,
+    # pin vision/audio towers to 1 layer, and produce a config that ModelConfig /
+    # build_vlm_model / vision.spec_of actually parse without instantiating talker.
+    from gmlx.load.vlm import build_vlm_model
+
+    omni_text = {
+        "model_type": "qwen3_omni_moe_text_encoder",
+        "num_hidden_layers": 4,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "num_experts": 2,
+        "num_experts_per_tok": 1,
+        "decoder_sparse_step": 1,
+        "mlp_only_layers": [],
+        "moe_intermediate_size": 32,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": 64,
+        "rope_theta": 10000.0,
+        "max_position_embeddings": 128,
+    }
     omni_cfg = {
         "model_type": vision.QWEN3_OMNI,
-        "talker_config": {"num_code_groups": 10 ** 9},
+        "talker_config": {"num_code_groups": 10 ** 9, "text_config": omni_text},
         "thinker_config": {
-            "text_config": {"model_type": "qwen3_moe", "num_hidden_layers": 4, "hidden_size": 16},
-            "vision_config": {"model_type": "qwen3_omni_moe"},
-            "audio_config": {"model_type": "qwen3_omni_moe"},
+            "text_config": omni_text,
+            "vision_config": {
+                "model_type": "qwen3_omni_moe_vision_encoder",
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "out_hidden_size": 32,
+                "num_heads": 2,
+                "patch_size": 16,
+                "spatial_merge_size": 2,
+                "temporal_patch_size": 2,
+                "num_position_embeddings": 4,
+                "in_channels": 3,
+                "image_size": 32,
+                "deepstack_visual_indexes": [],
+            },
+            "audio_config": {
+                "model_type": "qwen3_omni_moe_audio_encoder",
+                "d_model": 32,
+                "encoder_attention_heads": 2,
+                "encoder_ffn_dim": 64,
+                "num_mel_bins": 16,
+                "output_dim": 32,
+            },
         },
     }
     built = host_mod._follower_config(vision.QWEN3_OMNI, omni_cfg)
     assert built["enable_audio_output"] is False
-    assert "talker_config" not in built
+    assert built["talker_config"]["num_code_groups"] == 1
+    assert built["code2wav_config"] == {}
     assert built["thinker_config"]["vision_config"]["depth"] == 1
     assert built["thinker_config"]["audio_config"]["encoder_layers"] == 1
     assert built["thinker_config"]["audio_config"]["num_hidden_layers"] == 1
+    model, _ = build_vlm_model(built)
+    assert not hasattr(model, "talker") or model.talker is None
+    mt, cspec = vision.spec_of(vision.VisionSplit("", vision.QWEN3_OMNI, built))
+    assert mt == vision.QWEN3_OMNI and cspec.n_layers == 4
 
     # Omitting vision_config entirely on qwen3_vl still pins depth=1.
     vl_minimal = {
@@ -941,3 +988,59 @@ def test_segment_host_drop_synchronizes_before_gc_and_clear_cache(monkeypatch):
     assert order == ["sync", "gc", "clear"]
     assert h.dropped is True
 
+
+
+# Review fixes #5 (C4) and #6 (H2/H12): snapshot LRU rotation works even when
+# live + snapshots reach MAX_HANDLES_PER_SEGMENT/LINK, and budget_gb=0 still
+# enforces cluster.reserve_gb on segment eviction and snapshot booking.
+
+def test_snapshot_lru_rotation_works_when_live_plus_snaps_hits_handle_cap(
+        follower, monkeypatch):
+    from gmlx.serve import residency_segment as rseg
+
+    f = follower
+    monkeypatch.setattr(host_mod, "MAX_HANDLES_PER_SEGMENT", 3)
+    monkeypatch.setattr(host_mod, "MAX_HANDLES_PER_LINK", 3)
+    monkeypatch.setattr(rseg, "MAX_PEER_SNAPSHOTS", 3)
+
+    mid, host, live_h = _cache(f, kv=64 << 20, tokens=4, headroom=64 << 20)
+    # 1 live + 2 snapshots == 3 handles (equal to segment and link handle caps).
+    s1 = f.link.request(Op.CACHE_CLONE, handle=live_h, meta={"snapshot": True}).meta["handle"]
+    s2 = f.link.request(Op.CACHE_CLONE, handle=live_h, meta={"snapshot": True}).meta["handle"]
+    assert len(host.held) == 3
+    # Next snapshot must still succeed by rotating out s1 (oldest snapshot), not E_NO_ROOM.
+    s3 = f.link.request(Op.CACHE_CLONE, handle=live_h, meta={"snapshot": True}).meta["handle"]
+    assert s3 not in (s1, s2) and s1 not in host.held and s2 in host.held and s3 in host.held
+    assert len(host.held) == 3
+
+
+def test_zero_budget_enforces_cluster_reserve_on_eviction_and_snapshot_booking(monkeypatch):
+    from gmlx.cluster import placement
+    from gmlx.serve.residency_types import SegmentNoRoom
+    from test_residency import GB, make_pool
+
+    _, pool, _ = make_pool(0, {"/idle.gguf": 4, "/seg.gguf": 3})
+    pool.cluster_reserve_bytes = 6 * GB
+    monkeypatch.setattr(placement, "local_room_bytes", lambda: 12 * GB)
+    e_idle = pool.acquire("/idle.gguf", None, "auto")
+    pool.release(e_idle)
+
+    # _evict_for_room with budget=0 and extra=reserve (6 GB) must evict the 4 GB
+    # idle model so 3 GB incoming + 6 GB reserve <= 12 GB local_room_bytes.
+    torn = []
+    with pool._lock:
+        assert pool._evict_for_room(3 * GB, model_path="/seg.gguf", torn=torn, extra=6 * GB)
+    assert torn == [e_idle]
+
+    # book_snapshot with budget=0 and live headroom subtracts cluster_reserve_bytes.
+    _, pool2, _ = make_pool(0, {})
+    pool2.cluster_reserve_bytes = 6 * GB
+    pool2._headroom_fn = lambda: 8 * GB
+    seg = pool2._new_entry(("seg", "/s.gguf"), "/s.gguf", 1 * GB, None, kind="segment",
+                           segment=object())
+    with pool2._lock:
+        pool2._entries[seg.cache_key] = seg
+    # 8 GB live headroom - 6 GB reserve = 2 GB available -> 3 GB snapshot refused, 2 GB allowed.
+    with pytest.raises(SegmentNoRoom, match="live headroom"):
+        pool2.book_snapshot(seg, 1, 3 * GB)
+    assert pool2.book_snapshot(seg, 2, 2 * GB) == []

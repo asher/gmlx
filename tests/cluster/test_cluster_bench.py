@@ -860,3 +860,30 @@ def test_failed_warm_retries_once_and_empty_bench_does_not_clobber_profile(
     assert rc == 1
     assert "left unchanged" in capsys.readouterr().err
     assert saved_path.read_text() == before
+
+
+# Review fix #11 (M17): bench --out cleans up its temp file if os.replace fails.
+
+def test_bench_out_cleans_up_temp_file_on_replace_failure(monkeypatch, tmp_path, capsys):
+    import os
+
+    doc = {
+        "meta": {"node_id": "f" * 32, "node": "studio", "profile": None,
+                 "skipped": [], "best": {}, "restore": "done", "links": {}},
+        "models": [{"identity": "ab" * 32, "file": "tiny.gguf", "model_type": "llama",
+                    "n_layers": 4}],
+        "results": {}, "config": {},
+    }
+    monkeypatch.setattr(B, "bench", lambda *a, **k: doc)
+    out = tmp_path / "bench.json"
+
+    def fail_replace(src, dst):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    rc = cli.cmd_cluster(["bench", "tiny", "--url", "http://x", "--out", str(out),
+                          "--config", _config(tmp_path)])
+    assert rc == 1
+    assert "was not written" in capsys.readouterr().err
+    leftover = [p.name for p in tmp_path.iterdir() if p.name.startswith(".bench.json.")]
+    assert leftover == []

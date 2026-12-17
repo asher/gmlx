@@ -738,7 +738,7 @@ class SegmentHost:
         if sizes or used:
             self.snapshot_room.changed(sizes, used)
 
-    def _book(self, new: int, nbytes: int, source: int) -> None:
+    def _book(self, new: int, nbytes: int, source: int, *, min_self: int = 0) -> None:
         """Count a clone that runs as no request's cache yet with the pool
         before it is made, dropping the snapshots taken for its room.
         E_NO_ROOM when the oldest peer snapshots cannot make it."""
@@ -747,7 +747,8 @@ class SegmentHost:
         if self.snapshot_room is None:
             return
         try:
-            taken = self.snapshot_room.book(new, nbytes, source)
+            taken = (self.snapshot_room.book(new, nbytes, source, min_self=min_self)
+                     if min_self else self.snapshot_room.book(new, nbytes, source))
         except SegmentNoRoom as e:
             raise SegmentOpError(Status.E_NO_ROOM, str(e)) from None
         self.priced[new] = nbytes
@@ -968,7 +969,7 @@ class SegmentHost:
             if held is None:
                 raise SegmentOpError(Status.E_NOT_FOUND, f"no cache {h:#x} on this segment")
             hs.append(held)
-        if op in _MUTATES and hs[0].snapshot:
+        if op in _MUTATES and any(h.snapshot for h in hs):
             raise SegmentOpError(Status.E_REFUSED,
                                  "a prefix snapshot cannot be mutated in place")
         is_snapshot = op == Op.CACHE_CLONE and bool(meta.get("snapshot"))
@@ -1122,9 +1123,19 @@ class SegmentHost:
         if keep and ((src.batch and src.rows > 1) or not _clonable(src.caches)):
             # Refused before its room is made: the helper takes one row.
             raise SegmentOpError(Status.E_REFUSED, "the prefix cache's clone refuses this cache")
-        if new is not None and reserve is None and (keep or not src.live):
+        will_book = new is not None and reserve is None and (keep or not src.live)
+        need_self = max(0, len(self.held) + 1 - MAX_HANDLES_PER_SEGMENT) if new is not None else 0
+        if need_self > 0 and not will_book:
+            raise SegmentOpError(Status.E_NO_ROOM, (
+                f"layers {self.spec.start}-{self.spec.end} already hold "
+                f"{MAX_HANDLES_PER_SEGMENT} caches"))
+        if new is not None and will_book:
+            if need_self > 0 and self.handles <= self.live:
+                raise SegmentOpError(Status.E_NO_ROOM, (
+                    f"layers {self.spec.start}-{self.spec.end} already hold "
+                    f"{MAX_HANDLES_PER_SEGMENT} caches"))
             self._book(new, _clone_bytes(src.caches) if keep else _nbytes(src.caches),
-                       source)
+                       source, min_self=need_self)
         if new is not None and len(self.held) >= MAX_HANDLES_PER_SEGMENT:
             raise SegmentOpError(Status.E_NO_ROOM, (
                 f"layers {self.spec.start}-{self.spec.end} already hold "
@@ -2012,10 +2023,12 @@ class Hosting:
         host = entry.segment
         if host.stopped:
             raise SegmentOpError(Status.E_EVICTED, "the segment was evicted from this Mac")
+        is_snapshot = op == Op.CACHE_CLONE and bool(meta.get("snapshot"))
         if op in _MAKES and len(link.handles) >= MAX_HANDLES_PER_LINK:
             with self._lock:
                 evicted = set(link.evicted)
-            if sum(1 for h in link.handles if h not in evicted) >= MAX_HANDLES_PER_LINK:
+            active = sum(1 for h in link.handles if h not in evicted)
+            if active >= MAX_HANDLES_PER_LINK and not (is_snapshot and host.handles > host.live):
                 raise SegmentOpError(Status.E_NO_ROOM,
                                      f"this link already holds {MAX_HANDLES_PER_LINK} caches")
         new = protocol.make_handle(s.epoch, self._next_id()) if op in _MAKES else None
@@ -2091,7 +2104,8 @@ class Hosting:
             self.pool.segment_rows(entry, -1)
         out, meta = job.result
         report = node_memory_report()
-        meta = {**meta, "headroom_bytes": report["headroom_bytes"]}
+        meta = {**meta, "headroom_bytes": report["headroom_bytes"],
+                "live_bytes": host.live_bytes}
         hidden = out[0]
         stats = protocol.Stats(
             t_recv_ns=t_recv, compute_ns=job.ended_ns - job.started_ns,
@@ -2483,8 +2497,24 @@ def _follower_config(model_type: str, config: dict) -> dict:
             cur[lkey] = 1
     if model_type == QWEN3_OMNI:
         out["enable_audio_output"] = False
-        out.pop("talker_config", None)
-        out.pop("code2wav_config", None)
+        # ModelConfig.from_dict still parses talker_config and code2wav_config
+        # when enable_audio_output is False, and TalkerConfig's TextConfig has
+        # 15 required fields. Supply a tiny dummy from the verified thinker text
+        # config so ModelConfig parses cleanly while Model.__init__ skips
+        # instantiating talker and code2wav.
+        out["talker_config"] = (
+            {
+                "text_config": copy.deepcopy(text),
+                "num_code_groups": 1,
+                "code_predictor_config": {
+                    "num_hidden_layers": 1,
+                    "num_code_groups": 1,
+                    "layer_types": ["full_attention"],
+                },
+            }
+            if isinstance(text, dict) else {}
+        )
+        out["code2wav_config"] = {}
     elif "enable_audio_output" in out:
         out["enable_audio_output"] = False
     layers = text.get("num_hidden_layers") if isinstance(text, dict) else None

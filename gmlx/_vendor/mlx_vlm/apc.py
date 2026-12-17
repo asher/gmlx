@@ -326,6 +326,7 @@ def _clone_cache_entry_for_apc(
     *,
     min_capacity_tokens: Optional[int],
     eval_targets: List[mx.array],
+    _remote_miss: Optional[List[bool]] = None,
 ) -> Optional[Any]:
     """Deep-copy one prompt-cache entry via the registered cache adapter."""
     from .apc_adapters import clone_cache_entry
@@ -345,6 +346,8 @@ def _clone_cache_entry_for_apc(
         )
     except ClusterCacheMiss as e:
         logger.info("APC: remote segment snapshot unavailable (%s)", e)
+        if _remote_miss is not None:
+            _remote_miss.append(True)
         return None
 
 
@@ -352,6 +355,7 @@ def _clone_prompt_cache_for_apc(
     prompt_cache: Sequence[Any],
     *,
     min_capacity_tokens: Optional[int] = None,
+    _remote_miss: Optional[List[bool]] = None,
 ) -> Optional[List[Any]]:
     eval_targets: List[mx.array] = []
     out: List[Any] = []
@@ -360,6 +364,7 @@ def _clone_prompt_cache_for_apc(
             c,
             min_capacity_tokens=min_capacity_tokens,
             eval_targets=eval_targets,
+            _remote_miss=_remote_miss,
         )
         if copied is None:
             return None
@@ -3810,6 +3815,7 @@ class APCManager:
                 with self.lock:
                     self.stats.exact_stores += 1
             return stored
+        remote_miss = False
         if materialize is not None:
             if materialize:
                 from gmlx.eval_guard import guard
@@ -3819,8 +3825,19 @@ class APCManager:
                 guard.eval(*materialize, site="exact-retirement", owner="owned")
             copied = list(prompt_cache)
         else:
-            copied = _clone_prompt_cache_for_apc(prompt_cache)
+            # gmlx: distinguish a follower snapshot decline (ClusterCacheMiss)
+            # from an unclonable local cache type.
+            miss_flag: List[bool] = []
+            copied = _clone_prompt_cache_for_apc(prompt_cache, _remote_miss=miss_flag)
+            remote_miss = bool(miss_flag)
         if copied is None:
+            if remote_miss:
+                with self.lock:
+                    self.stats.record_reject(
+                        "remote_unavailable",
+                        token_len=len(token_tuple),
+                    )
+                return False
             types = [type(c).__name__ for c in prompt_cache]
             logger.warning(
                 "APC exact-cache store rejected: unclonable prompt cache types %s "

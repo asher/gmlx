@@ -219,8 +219,8 @@ class Advertisement:
             with contextlib.suppress(OSError):
                 self.proc.stdin.close()
             if self._ended(max(timeout, 0.0) / 2):
-                # On non-kqueue platforms _ended() reaps self.proc via wait();
-                # never signal a PGID whose leader has already been reaped.
+                # On non-kqueue platforms _ended() reaps self.proc via wait().
+                # Never signal a PGID whose leader has already been reaped.
                 if self.proc.returncode is not None:
                     return
                 if not self._group_lives():

@@ -235,7 +235,8 @@ def test_a_declined_or_dropped_copy_declines_the_store_or_misses():
     for status in (Status.E_NO_ROOM, Status.E_REFUSED, Status.E_MEMORY):
         seg.fail[Op.CACHE_CLONE] = status
         assert not man.store_exact_cache(list(range(32)), live)
-    assert not man._exact_cache and man.stats.rejects_by_reason["unclonable"] == 3
+    assert not man._exact_cache and man.stats.rejects_by_reason["remote_unavailable"] == 3
+    assert "unclonable" not in man.stats.rejects_by_reason
     stored = _store(live[2])
     for status in (Status.E_NOT_FOUND, Status.E_STALE, Status.E_EVICTED, Status.E_MEMORY):
         seg.fail[Op.CACHE_CLONE] = status
@@ -483,7 +484,8 @@ def test_a_stand_in_alive_at_interpreter_exit_is_collected_quietly():
 # C2: Prefill APC checkpointing sends one row snapshot CLONE, never EXTRACT,
 # and skips gracefully when the follower declines with E_NO_ROOM / E_MEMORY.
 
-def test_prefill_checkpoint_store_uses_single_row_clone_and_survives_no_room():
+def test_prefill_checkpoint_store_uses_single_row_clone_and_survives_no_room(caplog):
+    import logging
     from types import SimpleNamespace
 
     from gmlx._vendor.mlx_vlm.apc_coordinator import APCCoordinator
@@ -508,7 +510,8 @@ def test_prefill_checkpoint_store_uses_single_row_clone_and_survives_no_room():
     assert "CACHE_EXTRACT" not in [op for op, _, _ in seg.ops[n_ops:]]
 
     # When follower declines with E_NO_ROOM or E_MEMORY, live prefill checkpointing
-    # skips the checkpoint without raising.
+    # skips the checkpoint without raising and does not log "unclonable".
+    caplog.set_level(logging.WARNING)
     for status in (Status.E_NO_ROOM, Status.E_MEMORY):
         seg.fail[Op.CACHE_CLONE] = status
         n_ops = len(seg.ops)
@@ -534,6 +537,9 @@ def test_prefill_checkpoint_store_uses_single_row_clone_and_survives_no_room():
         assert meta["checkpoint_saved"] is False
         assert meta["checkpoint_done"] is True
         assert "CACHE_EXTRACT" not in [op for op, _, _ in seg.ops[n_ops:]]
+    assert not any("unclonable" in r.getMessage() for r in caplog.records)
+    assert man.stats.rejects_by_reason.get("unclonable", 0) == 0
+    assert man.stats.rejects_by_reason.get("remote_unavailable", 0) == 2
     seg.fail.pop(Op.CACHE_CLONE, None)
 
 

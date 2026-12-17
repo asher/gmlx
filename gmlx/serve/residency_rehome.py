@@ -426,7 +426,16 @@ class _Rehome:
         share = int(kept.local.weight_bytes)
         broken = next((h.broken or f"{h.peer}: its link closed" for h in kept.hops
                        if h.broken or h.link.closed), None)
+        pin = self.splits.pinned(kept.model_path) if self.splits is not None else None
+        plan = getattr(kept, "plan", None)
+        pin_differs = False
+        if pin is not None and plan is not None:
+            if (pin.nodes and tuple(pin.nodes) != tuple(plan.nodes)) or (
+                pin.cuts and tuple(pin.cuts) != tuple(plan.cuts)
+            ):
+                pin_differs = True
         why = ("the cluster stopped" if self.splits is None
+               else "a new pin was set" if pin_differs
                else f"its segment on {broken}" if broken else None)
         if why is None:
             run.forming = True

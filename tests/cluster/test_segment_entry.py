@@ -1508,3 +1508,59 @@ def test_merge_indexer_sidecar_skips_and_filters_non_segment_tensors(tmp_path, m
     assert list(arrays) == ["blk.0.indexer.weight"]
     assert list(kmeta) == ["blk.0.indexer.weight"]
     assert set(shapes) == {"blk.0.indexer.weight", "blk.3.indexer.weight"}
+
+
+# Review fix #4 (H8/H9): segment.held_bytes ignores process-global _FOR_MEMORY
+# without monkeypatching deferred_tables, and segment_table_context isolates
+# _FOR_MEMORY and _HOLD_ALLOWED across all shards including when tables is None.
+
+def test_segment_held_bytes_and_table_context_isolate_all_shards_from_global_latches(
+        tmp_path, monkeypatch):
+    from gmlx.cluster import segment as seg_mod
+    from gmlx.stream import table_stream as ts
+
+    s0 = str(tmp_path / "m-00001-of-00002.gguf")
+    s1 = str(tmp_path / "m-00002-of-00002.gguf")
+    ts.stream_tables_for_memory(s0, True)
+    ts.stream_tables_for_memory(s1, True)
+    ts.allow_table_hold(s0, True)
+    ts.allow_table_hold(s1, True)
+    ts.force_table_stream(True)
+    try:
+        # With tables=None and SHELL_STREAM_PLE="", both shards see False/False/False.
+        monkeypatch.setattr("gmlx.config.SHELL_STREAM_PLE", None)
+        with ts.segment_table_context(s0, None):
+            assert not ts._is_forced()
+            assert not ts.tables_for_memory(s0) and not ts.tables_for_memory(s1)
+            assert not ts.table_hold_allowed(s0) and not ts.table_hold_allowed(s1)
+
+        # With tables=None and SHELL_STREAM_PLE="memory", hold_allowed is True on all shards.
+        monkeypatch.setattr("gmlx.config.SHELL_STREAM_PLE", "memory")
+        with ts.segment_table_context(s0, None):
+            assert not ts.tables_for_memory(s0) and not ts.tables_for_memory(s1)
+            assert ts.table_hold_allowed(s0) and ts.table_hold_allowed(s1)
+
+        # segment.held_bytes enters segment_table_context so deferred_tables sees
+        # tables_for_memory == False even when _FOR_MEMORY is set globally.
+        seen_mem = []
+        real_deferred = __import__("gmlx.stream.table_pread", fromlist=["deferred_tables"]).deferred_tables
+
+        def spy_deferred(shards, arch, *a, **kw):
+            seen_mem.append((ts.tables_for_memory(shards[0]), ts.table_hold_allowed(shards[0])))
+            return {}
+
+        monkeypatch.setattr("gmlx.stream.table_pread.deferred_tables", spy_deferred)
+        monkeypatch.setattr("gmlx.load.headerscan.scan_gguf", lambda p, array_limit=0: SimpleNamespace(
+            kv={"general.architecture": "llama"},
+            tensors=[SimpleNamespace(name="blk.2.attn_q.weight", nbytes=4096)],
+        ))
+        seg = seg_mod.Segment(2, 4, 4)
+        assert seg_mod.held_bytes([s0, s1], seg, env={"GMLX_STREAM_PLE": ""}) == 8192
+        assert seen_mem == [(False, False)]
+        del real_deferred
+    finally:
+        ts.force_table_stream(False)
+        ts.stream_tables_for_memory(s0, False)
+        ts.stream_tables_for_memory(s1, False)
+        ts.allow_table_hold(s0, False)
+        ts.allow_table_hold(s1, False)

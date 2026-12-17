@@ -2864,7 +2864,7 @@ class PromptProcessingBatch:
             if self._row_real_tokens_processed(batch_idx) != checkpoint_len:
                 continue
             coordinator = getattr(self, "_apc_coordinator", None)
-            # gmlx: checkpointing is best-effort; a declined remote store or
+            # gmlx: checkpointing is best-effort. A declined remote store or
             # cache miss skips the checkpoint without failing the live prefill.
             try:
                 if coordinator is not None:

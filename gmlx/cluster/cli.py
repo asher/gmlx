@@ -1170,13 +1170,13 @@ def plan_doc(model: str, path: str, rm, ccfg, home, *, ctx=None, width=None,
     # Check kept_here against the model's raw env before split_env clears
     # KV_BITS and KV_QUANT_SCHEME for pricing the split's fp16 KV.
     raw_env = env_for(rm) if isinstance(rm, ResolvedModel) else None
-    env = split_env(raw_env, rm) if raw_env is not None else None
+    env = split_env(raw_env, rm)
     rope = getattr(rm, "rope_scaling", None)
     pins, forced = plan_pins(nodes, cuts, setting, flags=flags)
     policy = forced or (setting.split if setting is not None and setting.split else
                         ccfg.split)
     keep_why, drop_vision = (kept_here(rm, raw_env, policy, path)
-                             if rm is not None and policy != "never" else (None, False))
+                             if policy != "never" else (None, False))
     if keep_why is not None and policy == "always" and ccfg.coordinate != "never":
         raise ClusterRefusal(
             f"cluster: always cannot split {os.path.basename(path)}: {keep_why} "
@@ -1516,6 +1516,7 @@ def _cmd_bench(argv, prog: str) -> int:
             print(f"error: the profile was not saved: {e}", file=sys.stderr)
             rc = 1
     if a.out:
+        import contextlib
         import os
         import secrets
 
@@ -1523,9 +1524,11 @@ def _cmd_bench(argv, prog: str) -> int:
         base = os.path.basename(a.out)
         tmp = os.path.join(parent, f".{base}.{os.getpid()}.{secrets.token_hex(6)}")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        created = False
         try:
             payload = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
             fd = os.open(tmp, flags, 0o600)
+            created = True
             try:
                 view = memoryview(payload)
                 while view:
@@ -1535,9 +1538,14 @@ def _cmd_bench(argv, prog: str) -> int:
             finally:
                 os.close(fd)
             os.replace(tmp, a.out)
+            created = False
         except OSError as e:
             print(f"error: {a.out} was not written: {e}", file=sys.stderr)
             rc = 1
+        finally:
+            if created:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
     _print_bench(doc)
     return rc
 

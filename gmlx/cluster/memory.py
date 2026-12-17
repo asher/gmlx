@@ -158,8 +158,9 @@ def split_admission(model, kv_bytes: float, transient: float, head: float, *,
     one :func:`floor` last read on this thread, this Mac's own. When the
     split carries per-layer KV costs and ``(width, tokens)`` are given, each
     follower is priced directly from its own layers' KV costs at
-    ``(width, tokens)`` minus its live ``hop.cache_bytes``; otherwise each
-    follower is priced at its plan KV share of ``kv_bytes``. Plus
+    ``(width, tokens)`` minus its live ``hop.live_bytes`` (excluding peer APC
+    snapshots); otherwise each follower is priced at its plan KV share of
+    ``kv_bytes``. Plus
     ``transient``; ``follower`` is ``(projected, headroom, node, kv)`` of
     the one whose headroom less its price is least, or None."""
     split = split_of(model)

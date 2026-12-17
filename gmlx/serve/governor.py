@@ -585,7 +585,7 @@ def shortfall_join_admitted(gen, uids) -> None:
         st.shortfall_pending = None
     dflag = st.shortfall_deferred_uids
     if dflag is not None and not dflag.isdisjoint(uids):
-        st.shortfall_deferred_uids = None
+        st.shortfall_deferred_uids = (dflag - frozenset(uids)) or None
     if _PEER_BOOK:
         _unbook(st, lambda u: not u.isdisjoint(uids))
 
@@ -601,10 +601,16 @@ def shortfall_join_queued(gen, queued) -> None:
     if flag is not None and flag.isdisjoint(queued):
         st.shortfall_pending = None
     dflag = st.shortfall_deferred_uids
-    if dflag is not None and dflag.isdisjoint(queued):
-        st.shortfall_deferred_uids = None
+    if dflag is not None:
+        st.shortfall_deferred_uids = (dflag & frozenset(queued)) or None
     if _PEER_BOOK:
         _unbook(st, lambda u: u.isdisjoint(queued))
+
+
+def _clear_deferred_uids(st: "_GovState", uids) -> None:
+    dflag = st.shortfall_deferred_uids
+    if dflag is not None and not dflag.isdisjoint(uids):
+        st.shortfall_deferred_uids = (dflag - frozenset(uids)) or None
 
 
 def shortfall_waiting(gen, uids) -> bool:
@@ -677,17 +683,18 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
     if not shortfall_eviction_due(gen, uids):
         return False
     st = gen._kq_governor
-    st.shortfall_deferred_uids = None
     landed = _peer_landed(st)
     if _landing(st, uids):
         st.shortfall_pending = None
         if _fits_without_tables(gen, st, projected):
+            _clear_deferred_uids(st, uids)
             st.shortfall_missed_at = None
             _log.info("[governor] the peer bytes a join waited for are "
                       "back; the join fits")
             return True
     elif landed:
         if _fits_without_tables(gen, st, projected):
+            _clear_deferred_uids(st, uids)
             st.shortfall_missed_at = None
             _log.info("[governor] peer bytes are back; the join fits")
             return True
@@ -696,6 +703,7 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
     mgr, spec = _shortfall_pool(gen), _shortfall_spec(gen)
     short = _admission_shortfall(gen, st, projected)
     if short is None or short < 0:
+        _clear_deferred_uids(st, uids)
         return False
     now = time.perf_counter()
     want = short + max(0.0, slack)
@@ -788,7 +796,9 @@ def _cover_with_peer_bytes(gen, st: "_GovState", projected: float, uids,
                   short / 1e9, peer_freed / 1e9, peer_pending / 1e9,
                   pool_freed / 1e9, spec_freed / 1e9, pending / 1e9)
     if pending or peer_pending:
-        st.shortfall_deferred_uids = frozenset(uids)
+        st.shortfall_deferred_uids = (
+            (st.shortfall_deferred_uids or frozenset()) | frozenset(uids)
+        )
         if theirs:
             st.shortfall_missed_at = time.perf_counter()
             return False
@@ -798,6 +808,8 @@ def _cover_with_peer_bytes(gen, st: "_GovState", projected: float, uids,
         return False
     left = _admission_shortfall(gen, st, projected)
     fits = left is not None and left < 0
+    if fits:
+        _clear_deferred_uids(st, uids)
     st.shortfall_missed_at = None if fits else time.perf_counter()
     return fits
 

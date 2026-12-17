@@ -1448,7 +1448,8 @@ def test_rehome_aborts_on_shutdown_and_respects_concurrent_pin_or_evict(
         assert m.alpha.pool.resident_entry(m.path) is None
         assert wait_split_closes(10)
 
-        # M22 (pin): concurrent pin during re-home whole load raises NeedsPeers -> stays split.
+        # M22 (pin): concurrent matching pin during re-home whole load raises
+        # NeedsPeers and re-forms the split instead of loading whole.
         monkeypatch.setattr(m.alpha.pool, "acquire", real_acquire)
         m.short["now"] = True
         entry2 = m.alpha.acquire(m.path, Spec())
@@ -1460,7 +1461,10 @@ def test_rehome_aborts_on_shutdown_and_respects_concurrent_pin_or_evict(
         def pin_mid(path, *a, **kw):
             if not pinned_mid[0] and rehoming.get() is not None:
                 pinned_mid[0] = True
-                m.alpha.splits.pin(m.path, Pins(nodes=("alpha", "beta"), cuts=(2,)))
+                m.alpha.splits.pin(
+                    m.path,
+                    Pins(nodes=entry2.split.plan.nodes, cuts=entry2.split.plan.cuts),
+                )
             return real_acquire(path, *a, **kw)
 
         monkeypatch.setattr(m.alpha.pool, "acquire", pin_mid)
@@ -1468,6 +1472,39 @@ def test_rehome_aborts_on_shutdown_and_respects_concurrent_pin_or_evict(
         assert pinned_mid[0]
         res = m.alpha.pool.resident_entry(m.path)
         assert res is not None and res.split is not None
+    finally:
+        m.alpha.close()
+        m.beta.close()
+
+
+# Review fix #9 (M22): When a concurrent pin installs DIFFERENT cuts/nodes
+# while a re-home's whole load is running, _rehome_again must unload instead
+# of re-forming the old run.kept split.
+
+def test_rehome_unloads_when_concurrent_pin_changes_cuts(make_node, gguf, monkeypatch):
+    m = _macs(make_node, gguf, monkeypatch)
+    try:
+        entry = m.alpha.acquire(m.path, Spec())
+        assert entry.split is not None
+        old_cuts = entry.split.plan.cuts
+        new_cuts = (1,) if old_cuts != (1,) else (3,)
+        m.short["now"] = False
+        m.clock[0] += IDLE + 1.0
+        pinned_mid = [False]
+        real_acquire = m.alpha.pool.acquire
+
+        def pin_new_cuts(path, *a, **kw):
+            if not pinned_mid[0] and rehoming.get() is not None:
+                pinned_mid[0] = True
+                m.alpha.splits.pin(m.path, Pins(nodes=("alpha", "beta"), cuts=new_cuts))
+            return real_acquire(path, *a, **kw)
+
+        monkeypatch.setattr(m.alpha.pool, "acquire", pin_new_cuts)
+        assert m.alpha.pool.rehome_idle() == [m.path]
+        assert pinned_mid[0]
+        # Must unload (not re-install the old cuts) so the next request loads at new_cuts.
+        assert m.alpha.pool.resident_entry(m.path) is None
+        assert wait_split_closes(10)
     finally:
         m.alpha.close()
         m.beta.close()

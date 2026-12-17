@@ -306,23 +306,20 @@ _THREAD_STATE = threading.local()
 
 
 @contextlib.contextmanager
-def segment_table_context(path: str | None, tables: str | None):
-    """Per-thread table state for a follower segment load: clears any
-    stale forced/for-memory latch and sets the table hold for ``path``
-    according to ``tables`` without mutating process-wide globals."""
+def segment_table_context(path: str | None = None, tables: str | None = None):
+    """Per-thread table state for a follower segment load or pricing:
+    suppresses process-global forced, for-memory and hold-allowed latches
+    across all shards and resolves the hold flag from ``tables`` (falling
+    back to ``SHELL_STREAM_PLE`` when None)."""
+    from gmlx.config import SHELL_STREAM_PLE
+
     prev_forced = getattr(_THREAD_STATE, "forced", None)
     prev_mem = getattr(_THREAD_STATE, "for_memory", None)
     prev_hold = getattr(_THREAD_STATE, "hold_allowed", None)
+    effective = tables if tables is not None else (SHELL_STREAM_PLE or "")
     _THREAD_STATE.forced = False
-    if isinstance(path, str) and path:
-        key = _key(path)
-        mem = dict(prev_mem) if prev_mem else {}
-        mem[key] = False
-        _THREAD_STATE.for_memory = mem
-        if tables is not None:
-            hold = dict(prev_hold) if prev_hold else {}
-            hold[key] = (tables == "memory")
-            _THREAD_STATE.hold_allowed = hold
+    _THREAD_STATE.for_memory = False
+    _THREAD_STATE.hold_allowed = (effective == "memory")
     try:
         yield
     finally:
@@ -363,13 +360,12 @@ def stream_tables_for_memory(path: str, on: bool = True) -> None:
 def tables_for_memory(path: str | None) -> bool:
     """Whether the check before the load latched the table-only step for
     ``path`` (``stream_tables_for_memory``)."""
+    tl = getattr(_THREAD_STATE, "for_memory", None)
+    if tl is not None:
+        return bool(tl)
     if not path:
         return False
-    key = _key(path)
-    tl = getattr(_THREAD_STATE, "for_memory", None)
-    if tl is not None and key in tl:
-        return bool(tl[key])
-    return key in _FOR_MEMORY
+    return _key(path) in _FOR_MEMORY
 
 
 # Real paths of the GGUFs whose next load may hold its tables in memory
@@ -391,13 +387,12 @@ def allow_table_hold(path: str, on: bool = True) -> None:
 def table_hold_allowed(path: str | None) -> bool:
     """Whether the check before the load latched the hold for ``path``
     (``allow_table_hold``)."""
+    tl = getattr(_THREAD_STATE, "hold_allowed", None)
+    if tl is not None:
+        return bool(tl)
     if not path:
         return False
-    key = _key(path)
-    tl = getattr(_THREAD_STATE, "hold_allowed", None)
-    if tl is not None and key in tl:
-        return bool(tl[key])
-    return key in _HOLD_ALLOWED
+    return _key(path) in _HOLD_ALLOWED
 
 
 def rule_arch(arch: str | None, path: str | None,

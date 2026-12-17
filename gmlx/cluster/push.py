@@ -198,7 +198,7 @@ def check_names(names: list[str], folder: str) -> None:
         total = int(m.group(2))
         if not (1 <= total <= MAX_FILES):
             raise PushError(Status.E_REFUSED,
-                            f"{shown(names[0])} names {total} shards; a split push takes "
+                            f"{shown(names[0])} names {total} shards, and a split push takes "
                             f"1 to {MAX_FILES} shards")
         want = [names[0][:m.start(1)] + f"{i:05d}" + names[0][m.end(1):]
                 for i in range(1, total + 1)]

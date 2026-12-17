@@ -80,8 +80,10 @@ from .residency_types import (SEGMENT_KIND, SegmentNoRoom, _Drained,
                               _DrainWait, _Entry, _log, _victim_order,
                               rehoming_load)
 
-# Cap on total peer snapshot records held in the pool book.
-MAX_PEER_SNAPSHOTS = 4096
+# Cap on total peer snapshot records held in the pool book (strictly below
+# host.MAX_HANDLES_PER_SEGMENT and MAX_HANDLES_PER_LINK so snapshot LRU
+# rotation leaves room for live request caches).
+MAX_PEER_SNAPSHOTS = 2048
 
 # The monotonic deadline of the load or LoRA turn on this thread, which
 # every settle and drain wait in it shares; None outside one.
@@ -198,11 +200,14 @@ class SnapshotRoom:
         self.pool = pool
         self.entry = entry
 
-    def book(self, handle: int, nbytes: int, source: int) -> list:
+    def book(self, handle: int, nbytes: int, source: int, *, min_self: int = 0) -> list:
         """Room for a snapshot of ``nbytes`` under ``handle``, before its
         clone from ``source``, which is used and never taken. Returns the
         older snapshots taken for it, ``[(host, handle, nbytes)]``; raises
         SegmentNoRoom, with nothing taken, when they cannot make it."""
+        if min_self:
+            return self.pool.book_snapshot(self.entry, handle, nbytes, source,
+                                           min_self=min_self)
         return self.pool.book_snapshot(self.entry, handle, nbytes, source)
 
     def changed(self, sizes: dict, used=()) -> None:
@@ -783,7 +788,7 @@ class _Segments:
         self._body_bytes = max(0, int(nbytes))
 
     def book_snapshot(self, entry: _Entry, handle: int, nbytes: int,
-                      source: int | None = None) -> list:
+                      source: int | None = None, *, min_self: int = 0) -> list:
         """Count a snapshot of ``nbytes`` under ``handle`` on segment
         ``entry`` before its clone from ``source``: it fits the budget and
         live headroom beside what the pool holds, tearing and incoming
@@ -819,7 +824,7 @@ class _Segments:
             head_short = 0
             if head is not None and nbytes > 0:
                 unready = sum(s.nbytes for s in book.values() if not s.ready)
-                head_room = int(head) - self._incoming - self._body_bytes - unready
+                head_room = int(head) - self._incoming - self._body_bytes - unready - reserve
                 head_short = nbytes - head_room
             short = max(budget_short, head_short, 0)
             keep = (entry.segment, source)
@@ -828,14 +833,14 @@ class _Segments:
                 if head is not None and head_short > budget_short:
                     raise SegmentNoRoom(
                         f"no room for a prefix snapshot of {nbytes / 1e9:.2f} GB "
-                        f"in {max(0, int(head)) / 1e9:.2f} GB of live headroom")
+                        f"in {max(0, int(head) - reserve) / 1e9:.2f} GB of live headroom")
                 raise SegmentNoRoom(
                     f"no room for a prefix snapshot of {nbytes / 1e9:.2f} GB "
                     f"in the {eff_budget / 1e9:.1f} GB budget beside "
                     f"{held / 1e9:.1f} GB held")
+            chosen = {(s.entry.segment, s.handle) for s in snaps}
             excess = len(book) - len(snaps) + 1 - MAX_PEER_SNAPSHOTS
             if excess > 0:
-                chosen = {(s.entry.segment, s.handle) for s in snaps}
                 for k, snap in list(book.items()):
                     if excess <= 0:
                         break
@@ -847,6 +852,19 @@ class _Segments:
                     raise SegmentNoRoom(
                         f"no room for another peer snapshot at the "
                         f"{MAX_PEER_SNAPSHOTS} snapshot cap")
+            if min_self > 0:
+                self_need = min_self - sum(1 for s in snaps if s.entry.segment is entry.segment)
+                for k, snap in list(book.items()):
+                    if self_need <= 0:
+                        break
+                    if (snap.ready and snap.entry.segment is entry.segment
+                            and k != keep and k not in chosen):
+                        snaps.append(snap)
+                        chosen.add(k)
+                        self_need -= 1
+                if self_need > 0:
+                    raise SegmentNoRoom(
+                        "no evictable snapshot on this segment to free a handle")
             taken = self._taken(snaps)
             book[(entry.segment, handle)] = _Snap(entry, handle, nbytes)
             entry.snapshot_bytes += nbytes

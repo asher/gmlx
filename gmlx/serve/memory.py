@@ -525,6 +525,19 @@ def update_kv_rates(gen, fold: bool = True) -> None:
     layer = (0.0, None, 1.0, False)
     layer_state = 0.0
     for c in _leaf_caches(pc):
+        if getattr(c, "cluster_remote", False):
+            # Remote layers hold their KV on the follower (local nbytes == 0),
+            # but their token depth still sets the batch padding depth when
+            # local layers are state-only (ArraysCache).
+            rsize = getattr(c, "size", None)
+            if callable(rsize):
+                try:
+                    rd = int(rsize())
+                except Exception:
+                    rd = 0
+                if rd > 0:
+                    live_depth = max(live_depth, rd)
+            continue
         acct = getattr(c, "admit_bytes", None)
         if callable(acct):
             per_token, depth, row_bytes = acct()
@@ -579,6 +592,8 @@ def update_kv_rates(gen, fold: bool = True) -> None:
             layer = (nbytes / tokens / rows, kind["window"], fill,
                      kind["grid"])
     if not fresh and not state_row_bytes:
+        if live_depth > 0:
+            gen._kq_admit_live_depth = live_depth
         return
     spec_depth_bytes, spec_row_const, spec_shared = _spec_state(gen)
     if (spec_depth_bytes or spec_shared) and live_depth > 0:

@@ -159,7 +159,8 @@ def test_a_snapshot_with_no_room_is_refused_and_declines_the_store(follower):
     with pytest.raises(ClusterCacheMiss, match="E_NO_ROOM"):
         live[2].prefix_cache_clone()
     assert not man.store_exact_cache(list(range(32)), live)
-    assert man.stats.rejects_by_reason["unclonable"] == 1 and not man._exact_cache
+    assert man.stats.rejects_by_reason["remote_unavailable"] == 1 and not man._exact_cache
+    assert "unclonable" not in man.stats.rejects_by_reason
     assert entry.snapshot_bytes == 0 and _priced(entry) == {}
     assert f.pool._resident_bytes() == held
 

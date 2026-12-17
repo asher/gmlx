@@ -287,6 +287,7 @@ class Hop(SegmentRef):
         # one reported it, and the bytes of the segment's caches there.
         self.headroom_bytes: int | None = None
         self.cache_bytes = 0
+        self.live_bytes = 0
         self.broken: str | None = None
         self._watched: weakref.WeakSet = weakref.WeakSet()
         self._watch_lock = threading.Lock()
@@ -358,6 +359,11 @@ class Hop(SegmentRef):
         self.headroom_bytes = _headroom(meta.get("headroom_bytes"))
         if reply.stats is not None:
             self.cache_bytes = int(reply.stats.cache_bytes)
+        live = meta.get("live_bytes")
+        if isinstance(live, int) and not isinstance(live, bool) and live >= 0:
+            self.live_bytes = live
+        elif reply.stats is not None:
+            self.live_bytes = int(reply.stats.cache_bytes)
         return out, out_carry
 
     def _outputs(self, reply, h, carry_roles, cache=None):

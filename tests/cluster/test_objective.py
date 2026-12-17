@@ -253,11 +253,13 @@ def test_a_profile_saved_without_the_fixed_part_loads_and_plans(tmp_path):
     plan = _plan(got, objective="prefill")
     assert plan.cuts == (2,)
     assert plan.est_prefill_s == pytest.approx(2048 * (2 * 4e-5 + 6 * 1e-5))
-    # A new fixed part folds into the old time as if it had been 0.
+    # A calibrated 2-param fit replaces an unfitted (prefill_fixed_s=None) fallback
+    # instead of diluting it at fixed=0.0.
     new = {"nodes": {"alpha": profile.node_entry(prefill_layer_s=4e-5, prefill_fixed_s=1e-3,
                                                  prefill_samples=1)}, "links": {}}
     assert profile.merge(doc, new, ids={}, chips={}, keep=64)
-    assert doc["nodes"]["alpha"]["prefill_fixed_s"] == pytest.approx(1e-3 / 4)
+    assert doc["nodes"]["alpha"]["prefill_fixed_s"] == pytest.approx(1e-3)
+    assert doc["nodes"]["alpha"]["prefill_samples"] == 1
 
 
 def test_the_chip_estimates_scale_by_a_measured_chunk_with_its_fixed_part():
@@ -337,3 +339,29 @@ def test_merge_preserves_calibrated_prefill_line_against_unfitted_short_span():
     assert a["prefill_fixed_s"] == pytest.approx(1e-3)
     assert a["prefill_layer_s"] == pytest.approx(1e-5)
     assert a["prefill_samples"] == 4
+
+    # Reverse order: an unfitted short-span profile followed by a calibrated
+    # 2-param fit must replace the fallback instead of folding it at fixed=0.0.
+    rev = {
+        "nodes": {
+            "alpha": profile.node_entry(
+                decode_layer_s=2e-3, decode_samples=4,
+                prefill_fixed_s=None, prefill_layer_s=8e-5, prefill_samples=20,
+            ),
+        },
+        "links": {},
+    }
+    calibrated = {
+        "nodes": {
+            "alpha": profile.node_entry(
+                decode_layer_s=2e-3, decode_samples=4,
+                prefill_fixed_s=1e-3, prefill_layer_s=1e-5, prefill_samples=4,
+            ),
+        },
+        "links": {},
+    }
+    assert profile.merge(rev, calibrated, ids={}, chips={}, keep=64)
+    ar = rev["nodes"]["alpha"]
+    assert ar["prefill_fixed_s"] == pytest.approx(1e-3)
+    assert ar["prefill_layer_s"] == pytest.approx(1e-5)
+    assert ar["prefill_samples"] == 4
