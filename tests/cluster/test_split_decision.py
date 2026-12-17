@@ -529,7 +529,7 @@ def test_a_split_carries_the_coordinators_settings_in_each_load(macs, short, mon
 
     m = macs
     monkeypatch.setattr(contract.adapter_for("llama"), "settings",
-                        lambda: {"GMLX_TEST_SETTING": "1"})
+                        lambda env=None: {"GMLX_TEST_SETTING": "1"})
     entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
     assert entry.split is not None and entry.split.plan.nodes == ("alpha", "beta")
     _split_runs_whole(m, entry)
