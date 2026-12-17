@@ -912,7 +912,7 @@ class Splits:
         errors: list = [None] * len(remote)
         name = os.path.basename(prep.model_path)
         adapter = adapter_for(prep.priced.facts["model_type"])
-        settings = adapter.settings() if adapter is not None else {}
+        settings = adapter.settings(prep.env) if adapter is not None else {}
         vlm = prep.vision.load_meta() if prep.vision is not None else None
         rope = rope_block(prep.rope)
         # The setting the plan priced the tables under, which each

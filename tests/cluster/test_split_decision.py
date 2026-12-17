@@ -171,6 +171,32 @@ def test_the_automatic_drafter_is_dropped_and_the_model_splits(macs, short, capl
     assert f"[mtp] {m.path}: the automatic drafter is left out of the split" in caplog.text
 
 
+def test_a_lever_set_in_the_models_env_window_reaches_the_loads_settings(
+        macs, short, monkeypatch):
+    """A value-changing setting the model's own env names, and the shell
+    does not, is what the coordinator's LOAD carries: a follower whose
+    process runs without it refuses the load rather than compute apart."""
+    from gmlx.cluster import hop
+    from gmlx.upstream import sparse_sdpa
+
+    m = macs
+    monkeypatch.setattr(sparse_sdpa, "_installed", False)
+    for key in ("GMLX_SPARSE_ATTN", "GMLX_SPARSE_K", "GMLX_SPARSE_MIN_S"):
+        monkeypatch.delenv(key, raising=False)
+    sent: list = []
+    real = hop.load
+
+    def load(link, **kw):
+        sent.append(kw.get("settings"))
+        return real(link, **kw)
+    monkeypatch.setattr(hop, "load", load)
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED),
+                            env={"GMLX_SPARSE_ATTN": "1", "GMLX_SPARSE_K": "512"})
+    assert sent and sent[0] == {"GMLX_SPARSE_ATTN": "1", "GMLX_SPARSE_K": "512",
+                                "GMLX_SPARSE_MIN_S": "8192"}
+    assert entry.split is None and segments(m.beta) == []
+
+
 def test_an_auto_entry_with_no_drafter_to_find_splits_with_no_drafter_line(
         macs, short, monkeypatch, caplog):
     """An auto DeepSeek-V4 drafts only with a companion drafter, and none
@@ -503,7 +529,7 @@ def test_a_split_carries_the_coordinators_settings_in_each_load(macs, short, mon
 
     m = macs
     monkeypatch.setattr(contract.adapter_for("llama"), "settings",
-                        lambda: {"GMLX_TEST_SETTING": "1"})
+                        lambda env=None: {"GMLX_TEST_SETTING": "1"})
     entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
     assert entry.split is not None and entry.split.plan.nodes == ("alpha", "beta")
     _split_runs_whole(m, entry)

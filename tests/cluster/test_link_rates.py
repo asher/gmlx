@@ -190,11 +190,14 @@ BANK = tuple(64 if i % 3 == 0 else 0 for i in range(8))
 KIMI = HopWire(each=64, out_before=BANK, back_layer=BANK)
 # Qwen3-VL shaped: three positions sent with each token, none sent back.
 VL = HopWire(each=64, out_each=12)
+# Hy4-Flash shaped: row ids and a flag out with each token, and a planned
+# prefill chunk's next row ids, one token's for each planned token.
+FLASH = HopWire(each=64, out_each=9, out_planned=8)
 
 
 @pytest.mark.parametrize("wire,cuts", [(GEMMA, (2, 5)), (GEMMA, (1,)), (KIMI, (2, 5)),
                                        (KIMI, (2, 4)), (KIMI, (2, 6)), (KIMI, (1,)),
-                                       (VL, (2, 5))])
+                                       (VL, (2, 5)), (FLASH, (2, 5))])
 def test_each_hop_is_charged_for_what_its_layers_carry(wire, cuts):
     """The cuts pinned over three Macs of one link rate: each hop pays its
     round trip and what a chunk crosses it as at the rate."""
@@ -207,9 +210,15 @@ def test_each_hop_is_charged_for_what_its_layers_carry(wire, cuts):
                  pins=placement.Pins(nodes=nodes, cuts=cuts))
     assert plan.cuts == cuts and plan.fits
     bounds = list(zip(cuts, (*cuts[1:], 8)))
-    hops = sum(timed.hop_s[n] + (wire.sent(a, b) + wire.returned(a, b)) * 2048 / 1e9
+    hops = sum(timed.hop_s[n] + ((wire.sent(a, b) + wire.returned(a, b)) * 2048
+                                 + wire.sent_planned(2048, 2048)) / 1e9
                for n, (a, b) in zip(nodes[1:], bounds))
     assert plan.est_prefill_s == pytest.approx(8 * 2048 * 1e-5 + hops)
+    # A decode token is never told a plan.
+    decode = _plan(costs, timed, objective="decode",
+                   pins=placement.Pins(nodes=nodes, cuts=cuts))
+    assert decode.est_token_s == pytest.approx(8 * 2e-3 + sum(timed.hop_s[n]
+                                                              for n in nodes[1:]))
 
 
 def test_the_bench_keeps_each_links_times_under_its_transport():
