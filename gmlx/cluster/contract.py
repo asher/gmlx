@@ -44,17 +44,28 @@ class HopWire:
     it, ``each`` and ``out_each`` plus ``out_before`` of each layer before
     ``a`` and ``out_layer`` of each layer in the range; sent back, ``each``
     plus ``back_layer`` of each layer in the range. A tuple holds one entry
-    per layer, or none for 0."""
+    per layer, or none for 0. ``out_planned`` is what each token of a
+    planned next chunk adds to a prefill chunk told it
+    (``table_readahead.plan_rows_ahead``), priced per chunk by
+    ``sent_planned``; decode is never told."""
 
     each: int = 0
     out_before: tuple[int, ...] = ()
     out_layer: tuple[int, ...] = ()
     back_layer: tuple[int, ...] = ()
     out_each: int = 0
+    out_planned: int = 0
 
     def sent(self, a: int, b: int) -> int:
         return (self.each + self.out_each + sum(self.out_before[:a])
                 + sum(self.out_layer[a:b]))
+
+    def sent_planned(self, n: int, step: int) -> int:
+        """The most a prefill chunk of ``n`` tokens sends on top for its
+        plan. The plan names up to ``max(n, step)`` next tokens, ``step``
+        the prefill step size (None counts 0, as ``plan_rows_ahead``), so a
+        chunk trimmed below ``step`` still sends a full step's worth."""
+        return self.out_planned * max(int(n), int(step or 0))
 
     def returned(self, a: int, b: int) -> int:
         return self.each + sum(self.back_layer[a:b])
@@ -193,12 +204,17 @@ class SegmentAdapter:
         family's carry crosses a cut."""
         return wire
 
-    def settings(self) -> dict[str, str]:
+    # ``settings``' reader, ``(env) -> dict``, where a family has one.
+    _settings = None
+
+    def settings(self, env=None) -> dict[str, str]:
         """The settings of this process that change what the family's
         forward computes beyond rounding, by name, as their effective
         values. The coordinator sends its own in LOAD, and a follower whose
-        own differ refuses it. A speed seam is none of them."""
-        return {}
+        own differ refuses it. A speed seam is none of them. ``env``, the
+        build's env window, is read before ``os.environ``."""
+        read = self._settings
+        return read(env) if read is not None else {}
 
     def make_cache(self, owner, start, end) -> list:
         raise NotImplementedError
@@ -299,17 +315,20 @@ class LayerLoop(SegmentAdapter):
     ``return_array`` passes through to ``create_attention_mask`` of the
     full mask, ``cache_kw`` calls a layer with ``cache=`` as the trunk
     does, ``embeddings`` says whether the trunk takes
-    ``input_embeddings``.
+    ``input_embeddings``, ``settings`` reads the family's
+    :meth:`SegmentAdapter.settings`.
     """
 
     def __init__(self, *trunk_classes: str, return_array: bool = False,
                  cache_kw: bool = False, embeddings: bool = True,
-                 min_head_layers: int = 1):
+                 min_head_layers: int = 1, settings=None):
         self.trunk_classes = trunk_classes
         self.return_array = return_array
         self.cache_kw = cache_kw
         self.embeddings = embeddings
         self.min_head_layers = min_head_layers
+        if settings is not None:
+            self._settings = settings
 
     # What a family overrides.
 

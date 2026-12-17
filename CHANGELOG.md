@@ -39,6 +39,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the load says why, where the first step failed.
 - Falcon-H1 models answer right when prompts of different lengths prefill
   together under a raised decode batch, where output varied.
+- `gmlx train` and `gmlx distill eval` run every layer of a Falcon-H1 model,
+  where they ran its first layer alone and trained or scored the wrong output.
 - Vision towers with attention heads of 72 or 80, as in SigLIP and Qwen2.5-VL,
   run the same attention kernel whatever ran first in the process.
 - Qwen4 Exp models keep their GPU kernels after the model first runs on the

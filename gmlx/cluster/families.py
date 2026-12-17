@@ -35,6 +35,65 @@ SSM = "ssm"
 NONE = "none"
 
 
+# Readers of the settings that change a family's forward beyond rounding
+# (SegmentAdapter.settings), each read as the model code reads it, from
+# ``env`` (the build's env window) before os.environ. A setting at its
+# default is left out, so a LOAD from a build that sends none matches.
+
+def _flag(name, env, on, default=False) -> dict[str, str]:
+    from gmlx.envflags import env_value
+
+    value = on(env_value(name, env))
+    return {} if value == default else {name: "1" if value else "0"}
+
+
+def _sparse_attn(env, arch=None) -> dict[str, str]:
+    """The lossy top-k decode attention (``gmlx.upstream.sparse_sdpa``):
+    llama's once its load installed it in this process, ``arch``'s where
+    GMLX_SPARSE_ARCHS names it. Its budget and depth only while it is on."""
+    from gmlx.envflags import env_bool, env_value
+    from gmlx.upstream import sparse_sdpa
+
+    on = env_bool("GMLX_SPARSE_ATTN", False, env)
+    if arch is None:
+        name = "GMLX_SPARSE_ATTN"
+        on = on or sparse_sdpa._installed
+    else:
+        name = f"GMLX_SPARSE_ATTN with {arch} in GMLX_SPARSE_ARCHS"
+        archs = (env_value("GMLX_SPARSE_ARCHS", env) or "").split(",")
+        on = on and arch in {a.strip() for a in archs}
+    if not on:
+        return {}
+
+    def num(key, default):
+        try:
+            return str(int(env_value(key, env) or default))
+        except ValueError:
+            return str(default)
+    return {name: "1", "GMLX_SPARSE_K": num("GMLX_SPARSE_K", 2048),
+            "GMLX_SPARSE_MIN_S": num("GMLX_SPARSE_MIN_S", 8192)}
+
+
+def _hy4_settings(env) -> dict[str, str]:
+    return _flag("GMLX_HY4_SPARSE_DISABLE", env, lambda v: v not in (None, "", "0"))
+
+
+def _glm5_settings(env) -> dict[str, str]:
+    # Read once at import, in each process.
+    from gmlx.models.glm5_next import model
+
+    return {"GMLX_GLM5_SPARSE_DISABLE": "1"} if model._SPARSE_DISABLE else {}
+
+
+def _ds41_settings(env) -> dict[str, str]:
+    return _flag("GMLX_DS41_QAT", env, lambda v: v != "0", default=True)
+
+
+def _m3_settings(env) -> dict[str, str]:
+    # GMLX_MSA_DISABLE rides in the LOAD's msa block (hop.msa_block).
+    return _flag("GMLX_MSA_F32_SCORES", env, lambda v: v == "1")
+
+
 class _ScaledLoop(PlainLoop):
     """One mask; the embedding is scaled by ``factor(trunk)``."""
 
@@ -524,15 +583,22 @@ class _KimiK3Loop(_HybridLoop):
     the norm. The bank crosses as carry, stacked; the normed copies the
     scores read are made again from it, as the trunk makes them. A
     segment returns only the entries it banked, and the coordinator adds
-    them to the bank it holds."""
+    them to the bank it holds. The end's score stays on the coordinator
+    with the head."""
 
     def spec(self, trunk) -> ClusterSpec:
         n = len(trunk.layers)
         cuts = tuple(c for c in range(self.min_head_layers, n) if self.cut_ok(trunk, c))
         return ClusterSpec(n_layers=n, cuts=cuts, min_head_layers=self.min_head_layers,
-                           carry_roles=("bank",))
+                           carry_roles=("bank",),
+                           head_tensors=(*ClusterSpec.head_tensors, "output_res_score.*"))
 
-    def settings(self) -> dict[str, str]:
+    def head_modules(self, owner):
+        trunk = self.trunk_of(owner)
+        extra = [(trunk, "output_res_score")] if "output_res_score" in trunk else []
+        return [*super().head_modules(owner), *extra]
+
+    def settings(self, env=None) -> dict[str, str]:
         # Read once at import, in each process: both ends must mix alike.
         # GMLX_K3_MOE_MIX only picks where the expert sum runs.
         from gmlx.models import kimi_k3
@@ -679,6 +745,12 @@ def _picks_by_row(picks, n: int):
     return [None if e else picks[i:i + 1] for i, e in enumerate(empty)]
 
 
+def _plus(a, b) -> tuple[int, ...]:
+    """Two HopWire tuples added by layer; a short one counts 0 past its end."""
+    n = max(len(a), len(b))
+    return tuple((a[i] if i < len(a) else 0) + (b[i] if i < len(b) else 0) for i in range(n))
+
+
 def _engram_bytes(trunk) -> int:
     """A token's n-gram row ids, ``[modules, cols]`` as the hash's offsets
     are shaped, or 0 without engram layers."""
@@ -716,6 +788,17 @@ class _WideLoop(LayerLoop):
         extra = [(trunk, "hc_head")] if "hc_head" in trunk else []
         return [(trunk, "embed_tokens"), (trunk, "norm"), *extra, (owner, "lm_head")]
 
+    # The carry roles a segment makes and sends back; the rest the
+    # coordinator holds.
+    made: tuple[str, ...] = ()
+
+    def merge_carry(self, trunk, carry, back, start, end):
+        extra = sorted(set(back) - set(self.made))
+        if extra:
+            raise ClusterProtocolError(f"a reply for layers {start}-{end} carries "
+                                       f"{', '.join(extra)}, which no segment sends back")
+        return {**carry, **back}
+
 
 def _pool(ratio, lookback=True, quantizable=True):
     from gmlx.models.deepseek_v4.cache import DS4PoolingCache
@@ -739,7 +822,8 @@ class _DeepseekV4Loop(_WideLoop):
         return self.widen(trunk, kw, inputs), {"input_ids": inputs}
 
     def carry_wire(self, trunk, wire, value_bytes):
-        return replace(wire, each=wire.each + _ID_BYTES)
+        # The token ids, out only.
+        return replace(wire, out_each=wire.out_each + _ID_BYTES)
 
     def local_aux(self, trunk, h, cache_seg, start, end, carry):
         from gmlx.cache.kv_cache import CacheList
@@ -760,7 +844,7 @@ class _DeepseekV4Loop(_WideLoop):
         if pending is not None:
             h = mod.hc_expand_m1(*pending)
         mod._materialize_cache_arrays(caches)
-        return h, carry
+        return h, {}
 
     def end(self, trunk, h, carry, kw):
         out = trunk.norm(trunk.hc_head(h))
@@ -785,7 +869,15 @@ class _HyV4Loop(_WideLoop):
     segment's first latent cache. A decode batch holds an entry per row
     (BatchHyV4KVCache), where the trunk plans a mask per row and picks
     keys per row (HyV4Model.row_plans); a segment does the same, and the
-    picks cross a cut as one tensor (``_picks_wire``)."""
+    picks cross a cut as one tensor (``_picks_wire``). A segment that
+    opens on an indexer layer picks its own, so it is sent none, and the
+    last segment sends none back."""
+
+    made = ("top_k",)
+
+    def _indexed(self, trunk, i) -> bool:
+        a = trunk.args
+        return bool(a.index_topk and (not a.index_is_full or a.index_is_full[i]))
 
     def begin(self, trunk, inputs, cache, kw):
         mod = trunk_module(trunk, self.trunk_classes)
@@ -796,11 +888,32 @@ class _HyV4Loop(_WideLoop):
         return self.widen(trunk, kw, inputs), {}
 
     def carry_wire(self, trunk, wire, value_bytes):
-        # Layer 0 owns an indexer (the config refuses one that does not),
-        # so its picks cross every cut, out and back, once the keys pass
-        # index_topk.
+        # Once the keys pass index_topk the picks go out to a hop that
+        # opens on a layer with no indexer, and come back from every hop
+        # but the last. Both by the prefix sums HopWire takes: out_before
+        # steps by the out picks of the next start layer (layer 0 owns an
+        # indexer, which the config requires), and the picks counted back
+        # by each are taken off again past the last layer.
         picks = trunk.args.index_topk * _PICK_BYTES
-        return replace(wire, each=wire.each + picks) if picks else wire
+        if not picks:
+            return wire
+        n = len(trunk.layers)
+        out = [0 if self._indexed(trunk, i) else picks for i in range(n)]
+        steps = [out[i + 1] - out[i] for i in range(n - 1)] + [0]
+        last = [0] * (n - 1) + [-picks]
+        return replace(wire, each=wire.each + picks, out_each=wire.out_each - picks,
+                       out_before=_plus(wire.out_before, steps),
+                       back_layer=_plus(wire.back_layer, last))
+
+    def carry_for(self, trunk, carry, start, end):
+        if "top_k" in carry and self._indexed(trunk, start):
+            return {k: v for k, v in carry.items() if k != "top_k"}
+        return carry
+
+    def merge_carry(self, trunk, carry, back, start, end):
+        # The picks after the segment are its own, or none.
+        super().merge_carry(trunk, carry, back, start, end)
+        return back
 
     def local_aux(self, trunk, h, cache_seg, start, end, carry):
         mod = trunk_module(trunk, self.trunk_classes)
@@ -825,7 +938,9 @@ class _HyV4Loop(_WideLoop):
             h = prev.close(pending)
         if rows:
             top_k = _picks_wire(top_k)
-        return h, {} if top_k is None else {"top_k": top_k}
+        if top_k is None or end == len(trunk.layers):
+            return h, {}
+        return h, {"top_k": top_k}
 
     def end(self, trunk, h, carry, kw):
         return trunk.norm(trunk.hc_head(h))
@@ -851,20 +966,30 @@ class _HyV4FlashLoop(_WideLoop):
 
     A decode batch's sliding layers take the rows' positions from a full
     layer's host counters, as the whole model stamps them (``stamp_rows``).
-    A segment with no full layer is sent the coordinator's (``rows_at``),
-    which it does not send back."""
+    The coordinator stamps them from its own layers, so a cut lands after a
+    full layer, and a segment with no full layer is sent the coordinator's
+    (``rows_at``). The last segment sends back ``head_ops`` alone, and
+    only where its last FFN's output is not the stream type, so the head
+    takes the ops as ``expand_head`` does there."""
+
+    made = ("head_ops",)
 
     def cut_ok(self, trunk, c):
-        ids = trunk.args.engram_layer_ids
-        return not ids or c > ids[0]
+        a = trunk.args
+        ids = a.engram_layer_ids
+        return (not ids or c > ids[0]) and not all(a.is_swa(i) for i in range(c))
 
     def carry_wire(self, trunk, wire, value_bytes):
-        # The row ids and the live flag, out and back. A table that holds
-        # the next chunk's rows sends their ids too, and a decode batch the
-        # rows' positions to a segment of sliding layers alone, which this
-        # leaves out.
+        # The row ids and the live flag, out only. A prefill chunk under a
+        # plan sends the next chunk's row ids too, one token's for each
+        # planned token, up to a prefill step's even when this chunk is
+        # shorter (HopWire.sent_planned). A decode batch also sends the
+        # rows' positions to a segment of sliding layers alone, a few ids
+        # a step, which this leaves out, as it leaves out the one int back
+        # where the last FFN's output is not the stream type (head_ops).
         rows = _engram_bytes(trunk)
-        return replace(wire, each=wire.each + (rows + 1 if rows else 0))
+        return replace(wire, out_each=wire.out_each + (rows + 1 if rows else 0),
+                       out_planned=wire.out_planned + rows)
 
     def begin(self, trunk, inputs, cache, kw):
         mod = trunk_module(trunk, self.trunk_classes)
@@ -883,7 +1008,9 @@ class _HyV4FlashLoop(_WideLoop):
             if slot is not None:
                 slot[0] = history
             carry = {"engram_ids": row_ids, "engram_live": live}
-            # A node's table may hold rows ahead where this one does not.
+            # Each Mac's load holds its table or reads it from the file by
+            # its own memory, so a follower's table may hold rows ahead
+            # where this one does not.
             ahead = trunk.rows_ahead(inputs, history)
             if ahead is not None:
                 carry["engram_ahead"] = ahead
@@ -895,14 +1022,6 @@ class _HyV4FlashLoop(_WideLoop):
         if "rows_at" in carry and not all(trunk.args.is_swa(i) for i in range(start, end)):
             return {k: v for k, v in carry.items() if k != "rows_at"}
         return carry
-
-    def merge_carry(self, trunk, carry, back, start, end):
-        if "rows_at" in back:
-            raise ClusterProtocolError(f"a reply for layers {start}-{end} carries the rows' "
-                                       "positions, which no segment sends back")
-        if "rows_at" in carry:
-            return {**back, "rows_at": carry["rows_at"]}
-        return back
 
     def local_aux(self, trunk, h, cache_seg, start, end, carry):
         """This segment's engram rows by slot, read as the whole model
@@ -945,18 +1064,52 @@ class _HyV4FlashLoop(_WideLoop):
                     h, pending = prev.close(pending), None
                 h = layer.engram(h, aux[layer.engram_slot], live)
             pending, prev = layer.body(h, pending, c, None), layer
+        back = {}
         if pending is not None:
+            if end == len(trunk.layers) and pending[0].dtype != pending[1].dtype:
+                # expand_head takes the ops here, where the head's kernel
+                # reads nothing of y's type: the coordinator must too.
+                back = {"head_ops": mx.array(1, dtype=mx.int32)}
             h = prev.close(pending)
-        return h, {k: v for k, v in carry.items() if k != "rows_at"}
+        return h, back
 
     def end(self, trunk, h, carry, kw):
-        return trunk.norm(trunk.hc_head(h))
+        if "head_ops" in carry:
+            return trunk.norm(trunk.hc_head(h))
+        return _flash_head(trunk, h)
 
     def make_cache(self, owner, start, end):
         # Model.make_cache reads the args alone, so a pruned model makes
         # the whole list; the split's model class makes its own.
         mod = trunk_module(self.trunk_of(owner), self.trunk_classes)
         return mod.Model.make_cache(owner)[start:end]
+
+
+def _flash_head(trunk, h):
+    """The head's mix and the final norm of the streams ``h``, as the
+    Hy4-Flash trunk runs them after its last expand (``expand_head``):
+    where its kernels apply, the head's collapse kernel with the norm in
+    its rounding, which gives the bits of the trunk's one dispatch on the
+    streams the last segment's expand kernel made."""
+    import os
+
+    from gmlx.envflags import env_bool
+    from gmlx.models.hy_v4 import ihc_kernels
+    from gmlx.models.hy_v4.model import _head_mix
+
+    head, norm = trunk.hc_head, trunk.norm
+    w = norm.weight
+    if (not trunk.training and not head.training
+            and h.dtype == w.dtype
+            and head.hc_mult == trunk.args.hc_mult
+            and head.norm_eps == norm.eps
+            and env_bool("GMLX_HY4_HEAD_KERNEL", True)
+            and os.environ.get("GMLX_HY4_IHC_FUSE", "1") != "0"
+            and ihc_kernels.eligible(h, head.hc_mult, (head.fn,))):
+        fn_t, scale, base = _head_mix(head)
+        return ihc_kernels.front_collapse(h, fn_t, scale, base, w, head.hc_eps,
+                                          head.norm_eps, 1.0)[0]
+    return norm(head(h))
 
 
 class _Glm5NextLoop(_WideLoop):
@@ -1019,9 +1172,12 @@ class _DeepseekV41Loop(_WideLoop):
     cut, so each segment starts fresh streams; and after the first engram
     layer, which holds the token history. The collapse weights of the last
     sublayer (``pre_mix``), the token ids and the engram row ids ride as
-    carry. A split runs every prompt row in every layer: the prompt-tail
-    plan, which runs fewer rows in the layers after the last source, is
-    disarmed."""
+    carry; a segment sends back ``pre_mix`` alone. A segment reads the
+    rows of its own engram layers from a shared table. A split runs every
+    prompt row in every layer: the prompt-tail plan, which runs fewer rows
+    in the layers after the last source, is disarmed."""
+
+    made = ("pre_mix",)
 
     def _streams(self, trunk, i):
         """``(writes, reads)`` of layer ``i``: the stream fields it publishes
@@ -1056,10 +1212,10 @@ class _DeepseekV41Loop(_WideLoop):
         return True
 
     def carry_wire(self, trunk, wire, value_bytes):
-        # The token ids, pre_mix (float32 per stream) and the row ids, out
-        # and back.
-        extra = _ID_BYTES + 4 * trunk.args.hc_mult + _engram_bytes(trunk)
-        return replace(wire, each=wire.each + extra)
+        # pre_mix (float32 per stream) out and back; the token ids and the
+        # row ids out only.
+        return replace(wire, each=wire.each + 4 * trunk.args.hc_mult,
+                       out_each=wire.out_each + _ID_BYTES + _engram_bytes(trunk))
 
     def begin(self, trunk, inputs, cache, kw):
         from gmlx.cache.kv_cache import CacheList
@@ -1101,7 +1257,7 @@ class _DeepseekV41Loop(_WideLoop):
             # A file-backed table reads its rows off-thread from here on.
             pf = getattr(trunk.engram_embed, "prefetch", None)
             if pf is not None:
-                pf(row_ids)
+                pf(_own_slots(row_ids, engrams)[0])
             for layer in engrams:
                 pf = getattr(getattr(layer.engram, "embed", None), "prefetch", None)
                 if pf is not None:
@@ -1133,8 +1289,11 @@ class _DeepseekV41Loop(_WideLoop):
                 rows = None
                 if trunk.engram_embed is not None:
                     if shared_rows is None:
-                        shared_rows = trunk.engram_embed(row_ids)
-                    rows = shared_rows[:, :, layer.engram_slot]
+                        engrams = [trunk.layers[j] for j in range(start, end)
+                                   if trunk.layers[j].engram is not None]
+                        mine, at = _own_slots(row_ids, engrams)
+                        shared_rows = trunk.engram_embed(mine)
+                    rows = shared_rows[:, :, at[layer.engram_slot]]
                 h = layer.engram(h, row_ids[:, :, layer.engram_slot, :], None, rows=rows)
             parts = trunk._split_cache(i, c, CacheList)
             if fused:
@@ -1145,7 +1304,7 @@ class _DeepseekV41Loop(_WideLoop):
         if pending is not None:
             h = mod.hc_expand_m1(*pending)
         mod._v4._materialize_cache_arrays(caches)
-        return h, {**carry, "pre_mix": pre_mix}
+        return h, {"pre_mix": pre_mix}
 
     def end(self, trunk, h, carry, kw):
         mod = trunk_module(trunk, self.trunk_classes)
@@ -1157,18 +1316,27 @@ class _DeepseekV41Loop(_WideLoop):
         return mod.Model.make_cache(owner)[start:end]
 
 
+def _own_slots(row_ids, engrams):
+    """``row_ids`` [B, L, slots, cols] at the slots of ``engrams`` alone,
+    and each slot's place among them."""
+    slots = [layer.engram_slot for layer in engrams]
+    return mx.take(row_ids, mx.array(slots), axis=2), {s: j for j, s in enumerate(slots)}
+
+
 def _wide() -> dict:
     return {
         "deepseek_v4": _DeepseekV4Loop("deepseek_v4.model.DeepseekV4Model",
                                        carry=("input_ids",), head_tensors=_HC_HEAD),
-        "hy_v4": _HyV4Loop("hy_v4.model.HyV4Model", carry=("top_k",), head_tensors=_HC_HEAD),
+        "hy_v4": _HyV4Loop("hy_v4.model.HyV4Model", carry=("top_k",), head_tensors=_HC_HEAD,
+                           settings=_hy4_settings),
         "hy_v4_flash": _HyV4FlashLoop("hy_v4_flash.model.HyV4FlashModel",
                                       carry=("engram_ids", "engram_live", "engram_ahead",
-                                             "rows_at"),
-                                      head_tensors=_HC_HEAD),
-        "glm5_next": _Glm5NextLoop("glm5_next.model.Glm5NextModel"),
+                                             "rows_at", "head_ops"),
+                                      head_tensors=_HC_HEAD, settings=_hy4_settings),
+        "glm5_next": _Glm5NextLoop("glm5_next.model.Glm5NextModel", settings=_glm5_settings),
         "deepseek_v41": _DeepseekV41Loop("deepseek_v41.model.DeepseekV41Model",
-                                         carry=("input_ids", "pre_mix", "engram_ids")),
+                                         carry=("input_ids", "pre_mix", "engram_ids"),
+                                         settings=_ds41_settings),
     }
 
 
@@ -1181,7 +1349,7 @@ def _register_all() -> None:
         "seed_oss": PlainLoop("seed_oss.SeedModel", embeddings=False, cache_kw=True),
         "ernie4_5_moe": PlainLoop("ernie4_5_moe.Ernie45Model", embeddings=False),
         "minimax": PlainLoop("minimax.MiniMaxModel", embeddings=False),
-        "minimax_m3": _MiniMaxM3Loop("minimax_m3.MiniMaxM3Model"),
+        "minimax_m3": _MiniMaxM3Loop("minimax_m3.MiniMaxM3Model", settings=_m3_settings),
         "granite": _ScaledLoop("granite.GraniteModel", embeddings=False, cache_kw=True,
                                factor=lambda t: t.embedding_multiplier),
         "hunyuan": _HunyuanLoop("hunyuan.HunYuanModel", embeddings=False),
@@ -1201,12 +1369,12 @@ def _register_all() -> None:
         "llama": TypedMaskLoop(
             "llama.LlamaModel", cache_kw=True, sliding=_layer_type_slides,
             window=lambda t: t.sliding_window,
-            cache_window=lambda o: o.model.sliding_window),
+            cache_window=lambda o: o.model.sliding_window, settings=_sparse_attn),
         # SmolLM3 runs the llama trunk; its model has no make_cache, so every
         # layer gets a plain KV cache.
         "smollm3": TypedMaskLoop(
             "llama.LlamaModel", cache_kw=True, sliding=_layer_type_slides,
-            window=lambda t: t.sliding_window),
+            window=lambda t: t.sliding_window, settings=_sparse_attn),
         "ministral3": _Ministral3Loop(
             "ministral3.LanguageModel", sliding=_layer_type_slides,
             window=lambda t: t.sliding_window,
@@ -1222,7 +1390,8 @@ def _register_all() -> None:
             sliding=lambda t, i: t.layer_types[i] != "full_attention",
             window=lambda t: t.window_size,
             cache_window=lambda o: o.args.sliding_window),
-        "gemma4_text": _Gemma4Loop("gemma4.language.Gemma4TextModel"),
+        "gemma4_text": _Gemma4Loop("gemma4.language.Gemma4TextModel",
+                                   settings=lambda env: _sparse_attn(env, "gemma4_text")),
     }
     for model_type, adapter in {**plain, **typed, **_hybrid(), **_wide()}.items():
         register(model_type, adapter)
@@ -1233,9 +1402,9 @@ _register_all()
 
 _UNREAD = "not yet read; refused until an adapter passes conformance"
 
-# Every other model type in gmlx/load/arch_table.py, with the reason it is
-# not split. A model of one of these types loads on one Mac as it does
-# without a cluster.
+# Every other model type in gmlx/load/arch_table.py or written by the
+# config synthesis, with the reason it is not split. A model of one of
+# these types loads on one Mac as it does without a cluster.
 UNSUPPORTED: dict[str, str] = {
     "gemma3n": _UNREAD,
     "qwen4_exp": _UNREAD,
@@ -1249,6 +1418,8 @@ UNSUPPORTED: dict[str, str] = {
     "k2_horizon": _UNREAD,
     "granite_switch": _UNREAD,
     "glm_moe_dsa": _UNREAD,
+    # Llama-architecture GGUFs with an expert count (config synthesis).
+    "mixtral": _UNREAD,
     "diffusion_gemma": "a block-diffusion encoder-decoder, not a causal layer stack",
     "gemma_embedding": "an embedding encoder: no generation to split",
     "gemma_embedding2": "an embedding encoder: no generation to split",

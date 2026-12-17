@@ -216,10 +216,14 @@ _WIRE_AT_2 = {
     "gemma4_text": contract.HopWire(each=32 * 2, out_layer=(8 * 2,) * 6),
     "kimi_k3": contract.HopWire(each=32 * 2, out_before=(64, 0, 64, 0),
                                 back_layer=(64, 0, 64, 0)),
-    "deepseek_v4": contract.HopWire(each=32 * 4 * 2 + 4),
-    "deepseek_v41": contract.HopWire(each=32 * 4 * 2 + 4 + 4 * 4 + 12 * 8),
-    "hy_v4": contract.HopWire(each=32 * 4 * 2 + 4 * 4),
-    "hy_v4_flash": contract.HopWire(each=32 * 4 * 2 + 8 * 8 + 1),
+    # The token ids and the engram rows go out only; pre_mix out and back.
+    "deepseek_v4": contract.HopWire(each=32 * 4 * 2, out_each=4),
+    "deepseek_v41": contract.HopWire(each=32 * 4 * 2 + 4 * 4, out_each=4 + 12 * 8),
+    # Picks out to layer 2 (no indexer), back from every hop but the last.
+    "hy_v4": contract.HopWire(each=32 * 4 * 2 + 4 * 4, out_each=-4 * 4,
+                              out_before=(0, 16, -16, 0), back_layer=(0, 0, 0, -16)),
+    # A planned prefill chunk also sends the next chunk's row ids.
+    "hy_v4_flash": contract.HopWire(each=32 * 4 * 2, out_each=8 * 8 + 1, out_planned=8 * 8),
 }
 
 
@@ -256,6 +260,28 @@ def test_each_hop_carries_per_token_what_its_adapter_prices(split_env, monkeypat
         for phase, tokens in (("prefill", len(P1)), ("decode", 1)):
             got = (stage[phase]["bytes_out"]["p50"], stage[phase]["bytes_in"]["p50"])
             assert got == (tokens * priced[0], tokens * priced[1]), (phase, h.start, h.end)
+
+
+@pytest.mark.parametrize("cut", _cuts("hy_v4_flash"))
+@pytest.mark.parametrize("first", [[5, 9, 30, 41], [5, 9]])
+def test_a_planned_hy_v4_flash_chunk_sends_what_its_adapter_prices(split_env, cut, first):
+    """A prefill chunk told the next chunk's tokens sends each hop their
+    row ids on top, a full step's even when the chunk itself is shorter,
+    which ``sent_planned`` prices; the next chunk, told nothing, sends
+    what ``sent`` prices."""
+    fam, dt, step = "hy_v4_flash", mx.float32, 4
+    env = split_env(fam, cut, dt)
+    wire = contract.adapter_for(fam).hop_wire(env.ref, dt.size)
+    assert wire.out_planned > 0
+    caches = env.head.make_cache()
+    chunks = [first, [7, 60, 12, 3]]
+    env.head.table_rows_ahead(mx.array([chunks[1]]), len(first))
+    for chunk in chunks:
+        _step(env.head, [chunk], caches)
+    for h in env.split.hops:
+        assert [s.bytes_out for s in h.ledger.stages("prefill")] == [
+            len(first) * wire.sent(h.start, h.end) + wire.sent_planned(len(first), step),
+            4 * wire.sent(h.start, h.end)], (h.start, h.end)
 
 
 def test_a_kimi_k3_follower_whose_attnres_setting_differs_refuses_the_load(
@@ -686,8 +712,9 @@ def test_hy4_flash_split_refuses_a_batch_of_several_tokens_a_row_as_the_trunk(sp
 
 def test_hy4_flash_row_positions_go_only_to_a_segment_of_sliding_layers_and_stay():
     """Layer 2 is a full layer and layer 3 a sliding one: the coordinator's
-    row positions go to a segment of layer 3 alone, and a reply that
-    sends them back is a protocol error."""
+    row positions go to a segment of layer 3 alone. The coordinator keeps
+    the carry it sent, and a reply that sends any of it back is a protocol
+    error."""
     from gmlx.cluster.errors import ClusterProtocolError
 
     ad = contract.adapter_for("hy_v4_flash")
@@ -696,10 +723,11 @@ def test_hy4_flash_row_positions_go_only_to_a_segment_of_sliding_layers_and_stay
     carry = {"engram_ids": ids, "rows_at": mx.array([3, 5], mx.int32)}
     assert set(ad.carry_for(trunk, carry, 2, 4)) == {"engram_ids"}
     assert set(ad.carry_for(trunk, carry, 3, 4)) == {"engram_ids", "rows_at"}
-    back = {"engram_ids": ids}
-    assert ad.merge_carry(trunk, carry, back, 3, 4)["rows_at"] is carry["rows_at"]
-    with pytest.raises(ClusterProtocolError, match="positions"):
-        ad.merge_carry(trunk, carry, {**back, "rows_at": carry["rows_at"]}, 3, 4)
+    kept = ad.merge_carry(trunk, carry, {}, 3, 4)
+    assert kept["rows_at"] is carry["rows_at"] and kept["engram_ids"] is ids
+    for back in ({"rows_at": carry["rows_at"]}, {"engram_ids": ids}):
+        with pytest.raises(ClusterProtocolError, match=next(iter(back))):
+            ad.merge_carry(trunk, carry, back, 3, 4)
 
 
 def test_a_prefix_copy_of_a_segment_of_recurrent_layers_only_restores_as_the_whole_model(
