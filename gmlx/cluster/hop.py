@@ -37,6 +37,7 @@ import os
 import threading
 import time
 import weakref
+from typing import NamedTuple
 
 from . import protocol
 from .ledger import HopLedger, stage_of
@@ -52,8 +53,77 @@ _log = logging.getLogger(__name__)
 _DISAGREE = frozenset({Status.E_NOT_FOUND, Status.E_STALE})
 _FLOATS = (protocol.Dtype.FLOAT16, protocol.Dtype.FLOAT32, protocol.Dtype.BFLOAT16)
 # A carry holds floats, token ids, key picks or a mask.
-_CARRY = _FLOATS + (protocol.Dtype.INT32, protocol.Dtype.INT64, protocol.Dtype.UINT32,
-                    protocol.Dtype.BOOL)
+_INTS = (protocol.Dtype.INT32, protocol.Dtype.INT64, protocol.Dtype.UINT32)
+_CARRY = _FLOATS + _INTS + (protocol.Dtype.BOOL,)
+_I32 = 1 << 31
+
+
+class CarryRange(NamedTuple):
+    """The values an integer carry role may hold: from ``lo`` to below
+    ``hi``, or with ``hi`` a tuple, below ``hi[i]`` at index ``i`` of axis
+    2. ``shapes`` are the shapes it may have, None in a place for any
+    size there; None for any shape. A row (axis 0) all ``blank`` reads
+    as no row and is left out."""
+
+    lo: int
+    hi: int | tuple
+    shapes: tuple | None = None
+    blank: int | None = None
+
+
+def carry_ranges(adapter, trunk, *, rows: int, cols: int, keys: int,
+                 batch: bool) -> dict:
+    """The range of each integer carry role of ``adapter``'s trunk, for a
+    hop of ``rows`` rows and ``cols`` columns over caches that hold at
+    most ``keys`` keys once it has written (``batch`` when they hold a row
+    each): what the family declares (``carry_ranges``), and the three-axis
+    positions of a vision split, which only rotate."""
+    from .vision import POSITIONS
+
+    out = {POSITIONS: CarryRange(-_I32, _I32, ((3, rows, cols), (rows, cols)))}
+    declare = getattr(adapter, "carry_ranges", None)
+    if callable(declare):
+        out.update(declare(trunk, rows=rows, cols=cols, keys=keys, batch=batch))
+    return out
+
+
+def carry_problem(role: str, t, rng: CarryRange | None) -> str | None:
+    """Why the wire tensor ``t`` of carry ``role`` is outside ``rng``, or
+    None. An integer tensor of a role that declares no range, and a float
+    or bool one of a role that does, are refused. Reads the wire bytes,
+    with at most one pass for each bound."""
+    import numpy as np
+
+    if t.dtype not in _INTS:
+        return None if rng is None else f"the carry {role} is an integer tensor"
+    if rng is None:
+        return f"the carry {role} takes no integer tensor"
+    shape = tuple(t.shape)
+    if rng.shapes is not None and not any(
+            len(s) == len(shape) and all(w is None or w == d for w, d in zip(s, shape))
+            for s in rng.shapes):
+        return f"the carry {role} has shape {shape}"
+    a = t.numpy()
+    if a.size == 0:
+        return None
+    if rng.blank is not None and a.ndim > 1:
+        flat = a.reshape(a.shape[0], -1)
+        blank = np.array(rng.blank).astype(a.dtype)
+        a = flat[~np.all(flat == blank, axis=1)]
+        if a.size == 0:
+            return None
+    hi = rng.hi
+    if isinstance(hi, tuple):
+        if a.ndim < 3 or a.shape[2] != len(hi):
+            return f"the carry {role} has shape {shape}"
+        hi = np.asarray(hi, dtype=np.int64).reshape((1, 1, -1) + (1,) * (a.ndim - 3))
+        over = bool(np.any(a.astype(np.int64, copy=False) >= hi))
+    else:
+        over = int(a.max()) >= hi
+    if over or int(a.min()) < rng.lo:
+        top = rng.hi if not isinstance(rng.hi, tuple) else max(rng.hi)
+        return f"the carry {role} holds a value outside {rng.lo} to {top - 1}"
+    return None
 
 
 def rope_block(override) -> dict | None:
@@ -252,7 +322,7 @@ class Hop(SegmentRef):
             self._failed(e, request=True)
             raise
         t_reply = time.perf_counter_ns()
-        out, out_carry = self._outputs(reply, h, carry_roles)
+        out, out_carry = self._outputs(reply, h, carry_roles, cache)
         self.ledger.record(phase or "decode", stage_of(
             t0_ns=t0, t_eval_ns=t_eval, t_ser_ns=t_ser, t_sent_ns=t_sent, t_reply_ns=t_reply,
             t_done_ns=time.perf_counter_ns(), stats=reply.stats,
@@ -267,11 +337,14 @@ class Hop(SegmentRef):
             self.cache_bytes = int(reply.stats.cache_bytes)
         return out, out_carry
 
-    def _outputs(self, reply, h, carry_roles):
+    def _outputs(self, reply, h, carry_roles, cache=None):
         """The hidden state and carry of a FORWARD's reply: one hidden state
-        of the sent shape and the carry roles of the segment. Anything else
-        closes the link."""
+        of the sent shape and the carry roles of the segment, each integer
+        one in the range its family declares (``carry_ranges``) for the
+        split model that runs on this thread. Anything else closes the
+        link."""
         want = tuple(h.shape)
+        ranges = self._ranges(h, cache, reply.meta or {})
         hidden = [t for t in reply.tensors if t.role == protocol.ROLE_HIDDEN]
         bad = None
         if len(hidden) != 1 or tuple(hidden[0].shape) != want or hidden[0].dtype not in _FLOATS:
@@ -285,10 +358,33 @@ class Hop(SegmentRef):
             if not 0 <= i < len(carry_roles) or carry_roles[i] in carry or t.dtype not in _CARRY:
                 bad = f"a FORWARD reply's tensor of role {t.role:#x} is no carry of the segment"
                 continue
+            why = None if ranges is None else carry_problem(carry_roles[i], t,
+                                                            ranges.get(carry_roles[i]))
+            if why is not None:
+                bad = f"a FORWARD reply's carry is out of range: {why}"
+                continue
             carry[carry_roles[i]] = t.to_mx()
         if bad is not None:
             raise self.bad_reply(bad)
         return hidden[0].to_mx(), carry
+
+    def _ranges(self, h, cache, meta: dict) -> dict | None:
+        """The carry ranges of the split model whose forward runs on this
+        thread (``memory.bound``), for a hop of ``h`` over the stand-in
+        ``cache``, whose keys the reply's ``meta`` may count past what the
+        stand-in last heard; None outside one. Its rows may be a batch's
+        whatever the stand-in says, as a prefix merge makes one."""
+        from .memory import bound_split
+
+        split = bound_split()
+        if split is None or self not in getattr(split, "hops", ()):
+            return None
+        rows, cols = (int(h.shape[0]), int(h.shape[1])) if h.ndim > 1 else (1, 0)
+        held = int(cache.size()) if cache is not None else 0
+        size = meta.get("size")
+        keys = max(held + cols, size if isinstance(size, int) else 0)
+        return carry_ranges(split.adapter, split.adapter.trunk_of(split.owner), rows=rows,
+                            cols=cols, keys=keys, batch=rows > 1)
 
     def bad_reply(self, why: str) -> ClusterProtocolError:
         """Close the link over a reply that is not what the segment makes,

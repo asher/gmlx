@@ -141,6 +141,11 @@ class _Gemma4Loop(LayerLoop):
         sources = trunk.previous_kvs[trunk.first_kv_shared_layer_idx:]
         return not sources or c <= min(sources)
 
+    def carry_ranges(self, trunk, *, rows, cols, keys, batch):
+        from .hop import CarryRange
+
+        return {"keep_last": CarryRange(0, cols + 1, ((1,),))}
+
     def carry_wire(self, trunk, wire, value_bytes):
         # A hop is sent its own layers' per-layer inputs.
         per = trunk.hidden_size_per_layer_input or 0
@@ -751,6 +756,13 @@ def _plus(a, b) -> tuple[int, ...]:
     return tuple((a[i] if i < len(a) else 0) + (b[i] if i < len(b) else 0) for i in range(n))
 
 
+def _ids_range(trunk, rows: int, cols: int):
+    """Token ids, which index the vocabulary's tables."""
+    from .hop import CarryRange
+
+    return CarryRange(0, int(trunk.args.vocab_size), ((rows, cols),))
+
+
 def _engram_bytes(trunk) -> int:
     """A token's n-gram row ids, ``[modules, cols]`` as the hash's offsets
     are shaped, or 0 without engram layers."""
@@ -821,6 +833,9 @@ class _DeepseekV4Loop(_WideLoop):
             raise ValueError("a split DeepSeek-V4 trunk captures no layer outputs")
         return self.widen(trunk, kw, inputs), {"input_ids": inputs}
 
+    def carry_ranges(self, trunk, *, rows, cols, keys, batch):
+        return {"input_ids": _ids_range(trunk, rows, cols)}
+
     def carry_wire(self, trunk, wire, value_bytes):
         # The token ids, out only.
         return replace(wire, out_each=wire.out_each + _ID_BYTES)
@@ -886,6 +901,12 @@ class _HyV4Loop(_WideLoop):
             raise ValueError("a split HY4 trunk runs text only: image positions do not "
                              "cross a cut")
         return self.widen(trunk, kw, inputs), {}
+
+    def carry_ranges(self, trunk, *, rows, cols, keys, batch):
+        from .hop import CarryRange
+
+        # Key indices; a decode batch sends a row of no picks as all -1.
+        return {"top_k": CarryRange(0, keys, None, -1 if batch else None)}
 
     def carry_wire(self, trunk, wire, value_bytes):
         # Once the keys pass index_topk the picks go out to a hop that
@@ -978,6 +999,17 @@ class _HyV4FlashLoop(_WideLoop):
         a = trunk.args
         ids = a.engram_layer_ids
         return (not ids or c > ids[0]) and not all(a.is_swa(i) for i in range(c))
+
+    def carry_ranges(self, trunk, *, rows, cols, keys, batch):
+        from .hop import CarryRange
+
+        out = {"rows_at": CarryRange(0, 1 << 31, ((rows,),))}
+        slots = len(trunk.args.engram_layer_ids or ())
+        if slots:
+            table = (int(trunk.args.engram_table_rows),) * slots
+            out["engram_ids"] = CarryRange(0, table, ((rows, cols, slots, None),))
+            out["engram_ahead"] = CarryRange(0, table, ((rows, None, slots, None),))
+        return out
 
     def carry_wire(self, trunk, wire, value_bytes):
         # The row ids and the live flag, out only. A prefill chunk under a
@@ -1210,6 +1242,20 @@ class _DeepseekV41Loop(_WideLoop):
             if (reads & before) - fresh:
                 return False
         return True
+
+    def carry_ranges(self, trunk, *, rows, cols, keys, batch):
+        from .hop import CarryRange
+
+        a = trunk.args
+        out = {"input_ids": _ids_range(trunk, rows, cols)}
+        slots = len(a.engram_layer_ids or ())
+        if slots:
+            # A shared table holds every slot's rows; else each its own.
+            table = tuple(int(r) for r in (
+                [a.engram_table_rows[0]] * slots if a.engram_shared_table
+                else a.engram_table_rows))
+            out["engram_ids"] = CarryRange(0, table, ((rows, cols, slots, None),))
+        return out
 
     def carry_wire(self, trunk, wire, value_bytes):
         # pre_mix (float32 per stream) out and back; the token ids and the

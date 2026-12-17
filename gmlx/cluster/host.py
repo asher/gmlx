@@ -146,6 +146,10 @@ class SegmentSpec:
     rope: dict | None = None
     tables: str | None = None
     msa: dict | None = None
+    # The KV cost entries of the segment's layers, ``(window, bytes per
+    # token)`` as ``capacity.boot_costs`` prices them, or None when its
+    # header gave none.
+    kv_rates: tuple | None = None
 
     @property
     def env(self) -> dict | None:
@@ -299,6 +303,7 @@ class SegmentHost:
         self.adapter: Any = None
         # (width, streams) of the hidden state, from the model's config.
         self.dims: tuple[int, int | None] | None = None
+        self.kv_width = 0
         # Whether a prompt batch over the segment's caches must hold one
         # row, from its load; the LOAD's reply carries it.
         self.one_row_prefill = False
@@ -306,6 +311,10 @@ class SegmentHost:
         self.live = 0
         self.handles = 0
         self.cache_bytes = 0
+        # The bytes of the caches that count as a request's (``live``).
+        self.live_bytes = 0
+        # This Mac's headroom as its reports give it, or None.
+        self.headroom: Callable[[], Any] = _headroom
         self.links = 0
         self.count_rows: Callable[[int], Any] | None = None
         self.snapshot_room: Any = None
@@ -505,6 +514,7 @@ class SegmentHost:
         # The hidden state every FORWARD is checked against, read here so a
         # model whose config gives none is refused at its LOAD.
         self.dims = adapter.hidden_dims(model)
+        self.kv_width = _kv_width(adapter, model)
         self.one_row_prefill = _prefills_one_row(adapter, model, self.spec)
         self.model, self.adapter = model, adapter
 
@@ -522,7 +532,8 @@ class SegmentHost:
             from gmlx.load.vlm import load_vlm_segment
 
             model, adapter = load_vlm_segment(
-                spec.path, spec.vlm["config"], spec.segment, on_read=spec.progress.add)
+                spec.path, spec.vlm.get("build", spec.vlm["config"]), spec.segment,
+                on_read=spec.progress.add)
             _log.info("cluster: layers %d-%d of the %s language model of %s loaded in %.2f s",
                       spec.start, spec.end, spec.kind, os.path.basename(spec.path),
                       time.monotonic() - t0)
@@ -580,16 +591,18 @@ class SegmentHost:
 
         trunk = self.adapter.trunk_of(self.model)
         spec = self._cluster_spec(trunk)
-        h, carry = _forward_inputs(tensors, spec)
-        _check_hidden(h, spec, self.dims)
         held = None
         if handle:
             held = self.held.get(handle)
             if held is None:
                 raise SegmentOpError(Status.E_NOT_FOUND, f"no cache {handle:#x} on this segment")
+        h, carry = _forward_inputs(tensors, spec, self._carry_ranges(trunk, tensors, held))
+        _check_hidden(h, spec, self.dims)
+        if held is not None:
             if h.shape[0] != held.rows:
                 raise SegmentOpError(Status.E_PROTO, (
                     f"a hidden state of {h.shape[0]} rows for a cache of {held.rows}"))
+            self._admit(self._grow_for(held, h.shape[1]), "a FORWARD")
         caches = held.caches if held is not None else None
         start, end = self.spec.start, self.spec.end
         aux = self.adapter.local_aux(trunk, h, caches, start, end, carry)
@@ -608,6 +621,19 @@ class SegmentHost:
             if role in carry:
                 out.append(protocol.Tensor.from_mx(carry[role], protocol.ROLE_CARRY + i))
         return out, meta
+
+    def _carry_ranges(self, trunk, tensors: list, held: "_Held | None") -> dict:
+        """The range of each integer carry role for a FORWARD of the wire
+        ``tensors`` over ``held`` (``gmlx.cluster.hop.carry_ranges``): its
+        caches hold at most their tokens and the hidden state's columns."""
+        from .hop import carry_ranges
+
+        hidden = next((t for t in tensors if t.role == protocol.ROLE_HIDDEN), None)
+        shape = tuple(hidden.shape) if hidden is not None else ()
+        rows, cols = (int(shape[0]), int(shape[1])) if len(shape) > 1 else (1, 0)
+        keys = cols + (_size(held.caches) if held is not None else 0)
+        return carry_ranges(self.adapter, trunk, rows=rows, cols=cols, keys=keys,
+                            batch=bool(held is not None and held.batch and rows > 1))
 
     def _cluster_spec(self, trunk):
         spec = getattr(self, "_spec_cache", None)
@@ -715,6 +741,116 @@ class SegmentHost:
         self.live = sum(1 for h in self.held.values() if h.live)
         self.handles = len(self.held)
         self.cache_bytes = sum(h.nbytes for h in self.held.values())
+        self.live_bytes = sum(h.nbytes for h in self.held.values() if h.live)
+
+    # The room of the request caches.
+
+    def _admit(self, nbytes: int, what: str) -> None:
+        """Refuse, E_NO_ROOM, ``what``, which grows the caches by about
+        ``nbytes``, past the room this Mac has for them: the KV room its
+        LOAD booked that the live caches leave, or this Mac's headroom as
+        its reports give it to the coordinator's admission, whichever is
+        more. Without a headroom reading, its memory less the live caches.
+        A request inside either is never refused here."""
+        if nbytes <= 0:
+            return
+        left = self.spec.kv_bytes - self.live_bytes
+        if nbytes <= left:
+            return
+        room = self.headroom()
+        if room is None:
+            from .identity import ram_bytes
+
+            room = ram_bytes() - self.live_bytes
+        if nbytes <= max(left, int(room)):
+            return
+        raise SegmentOpError(Status.E_NO_ROOM, (
+            f"{what} would grow the caches of layers {self.spec.start}-{self.spec.end} by "
+            f"{nbytes / 1e9:.2f} GB, past the {max(left, int(room), 0) / 1e9:.2f} GB this "
+            "Mac has for them"))
+
+    def _kv_for(self, tokens: int, held: "_Held | None" = None) -> int:
+        """The KV bytes one row of ``tokens`` tokens takes in the
+        segment's layers, by ``SegmentSpec.kv_rates``; without them, at the
+        bytes a token of a row of ``held`` holds now, or before it holds
+        any, at :meth:`_unmeasured_rate`. A cache allocates in steps and
+        holds fixed buffers, so after a short first chunk its bytes a
+        token can be many times the real cost: the measured rate is never
+        taken above :meth:`_unmeasured_rate`."""
+        if tokens <= 0:
+            return 0
+        rates = self.spec.kv_rates
+        if rates:
+            from gmlx.serve.mem_preflight import span_tokens
+
+            return int(sum(bpt * span_tokens(win, tokens) for win, bpt in rates))
+        width = self._unmeasured_rate()
+        size = _size(held.caches) if held is not None else 0
+        if not size or held is None or not held.nbytes:
+            return tokens * width
+        measured = -(-held.nbytes * tokens // (size * max(1, held.rows)))
+        return min(measured, tokens * width) if width > 0 else measured
+
+    def _unmeasured_rate(self) -> int:
+        """The KV bytes per token a row takes in the segment's layers when
+        neither the header nor a cache prices it: a float16 key and value
+        of the model's width in each layer, as full attention holds them,
+        or of its KV heads where those are wider than the hidden state."""
+        width = max(self.dims[0] if self.dims else 0, self.kv_width)
+        return 4 * int(width or 0) * max(0, self.spec.end - self.spec.start)
+
+    def _grow_for(self, held: "_Held", cols: int) -> int:
+        """The bytes a FORWARD of ``cols`` tokens adds to ``held``: by
+        ``SegmentSpec.kv_rates``, each entry's rows at the cache's tokens
+        plus ``cols`` less its rows now. A full window, a slab with room
+        and a fixed buffer already made add nothing. Without rates, as
+        :meth:`_kv_for` prices them."""
+        if cols <= 0:
+            return 0
+        rates = self.spec.kv_rates
+        if not rates:
+            return held.rows * self._kv_for(cols, held)
+        from gmlx.serve.mem_preflight import FixedRows, span_tokens
+
+        size = _size(held.caches)
+        made = held.nbytes > 0
+        grow = 0.0
+        for win, bpt in rates:
+            if isinstance(win, FixedRows):
+                if not made:
+                    grow += bpt * int(win)
+                continue
+            grow += bpt * (span_tokens(win, size + cols) - span_tokens(win, size))
+        return held.rows * int(grow)
+
+    def _admit_op(self, op: Op, hs: list, meta: dict) -> None:
+        """:meth:`_admit` of what ``op`` on the caches ``hs`` adds to the
+        live caches before it runs: a reserve's tokens, a copy or a row of
+        one that counts as a request's cache, a join or merge at its rows.
+        A copy counted with the pool first (``_book``) is left to it."""
+        def per_row(h):
+            return h.nbytes // max(1, h.rows)
+
+        grow = 0
+        if op == Op.CACHE_RESERVE:
+            t = hs[0]
+            want = t.rows * self._kv_for(_int(meta, "tokens"), t)
+            grow = want - t.nbytes
+        elif op == Op.CACHE_CLONE:
+            src = hs[0]
+            if "reserve" in meta:
+                grow = max(per_row(src) if "row" in meta else src.nbytes,
+                           self._kv_for(_int(meta, "reserve"), src))
+            elif not (meta.get("snapshot") or src.snapshot) and src.live:
+                grow = src.nbytes
+        elif op == Op.CACHE_EXTRACT:
+            grow = per_row(hs[0])
+        elif op == Op.CACHE_EXTEND and len(hs) == 2:
+            a, b = hs
+            grow = max(per_row(a), per_row(b)) * (a.rows + b.rows) - a.nbytes
+        elif op == Op.CACHE_MERGE and hs:
+            grow = max(per_row(h) for h in hs) * sum(h.rows for h in hs)
+        self._admit(grow, protocol.op_name(op))
 
     def _apply(self, op: Op, handles: list[int], meta: dict, new: int | None) -> dict:
         if op == Op.CACHE_FREE:
@@ -727,6 +863,7 @@ class SegmentHost:
             if held is None:
                 raise SegmentOpError(Status.E_NOT_FOUND, f"no cache {h:#x} on this segment")
             hs.append(held)
+        self._admit_op(op, hs, meta)
         if op == Op.CACHE_MAKE:
             stamp = _cascade_of(meta)
             held = self._make(meta)
@@ -785,7 +922,7 @@ class SegmentHost:
             return _Held(layers)
         from gmlx._vendor.mlx_vlm.generate import ar
 
-        pads = _ints(meta.get("left_padding") or [0])
+        pads = _counts(meta.get("left_padding") or [0], "left_padding")
         return _Held(ar._make_cache(SimpleNamespace(make_cache=lambda: layers), pads),
                      batch=True, rows=len(pads))
 
@@ -797,7 +934,8 @@ class SegmentHost:
         fns = [getattr(c, name, None) for c in target.caches]
         if not all(callable(f) for f in fns):
             raise SegmentOpError(Status.E_REFUSED, f"a layer's cache has no {name}()")
-        kw = {k: _ints(meta[k]) for k in ("left_padding", "lengths", "right_padding")
+        kw = {k: _counts(meta[k], k, target.rows)
+              for k in ("left_padding", "lengths", "right_padding")
               if name == "prepare" and meta.get(k) is not None}
         for f in fns:
             f(**kw)
@@ -863,9 +1001,8 @@ class SegmentHost:
         from gmlx._vendor.mlx_vlm.apc_adapters import merge_cache_entries
 
         lens = meta.get("prefix_lens")
-        if lens is not None and len(_ints(lens)) != len(hs):
-            raise SegmentOpError(Status.E_PROTO, f"prefix_lens names {len(lens)} lengths "
-                                                 f"for {len(hs)} caches")
+        if lens is not None:
+            lens = _counts(lens, "prefix_lens", len(hs), "caches", "lengths")
         out = []
         for i in range(len(hs[0].caches)):
             entries = [h.caches[i] for h in hs]
@@ -892,6 +1029,37 @@ class SegmentHost:
         if targets:
             mx.eval(targets)
         target.live = True
+
+
+def _headroom() -> int | None:
+    """This Mac's headroom as a FORWARD reply reports it, or None."""
+    from .memory import node_memory_report
+
+    return node_memory_report()["headroom_bytes"]
+
+
+def _kv_rates(path: str, seg: Segment) -> tuple | None:
+    """The KV cost entries of layers ``seg`` of the GGUF at ``path``, as
+    the plan prices them (``placement._per_layer_kv``), with their share of
+    the entries no one layer owns; None when its header gives none."""
+    from gmlx.serve import capacity
+
+    from .placement import _per_layer_kv
+
+    try:
+        priced = capacity.boot_costs(path)
+        if priced is None:
+            return None
+        cfg, costs, _heads, _fp16 = priced
+        per, spread = _per_layer_kv(cfg, costs, seg.n_layers)
+    except Exception:  # noqa: BLE001 - priced from the caches instead
+        _log.debug("cluster: no KV costs for layers %d-%d of %s", seg.start, seg.end,
+                   os.path.basename(path), exc_info=True)
+        return None
+    share = (seg.end - seg.start) / max(1, seg.n_layers)
+    shared: list[Any] = list(spread)
+    return tuple(e for layer in per[seg.start:seg.end] for e in layer) + tuple(
+        (e[0], e[1] * share) for e in shared)
 
 
 def _clear_cache() -> None:
@@ -982,9 +1150,13 @@ _CARRY = _FLOATS + (protocol.Dtype.INT32, protocol.Dtype.INT64, protocol.Dtype.U
                     protocol.Dtype.BOOL)
 
 
-def _forward_inputs(tensors: list, spec) -> tuple[Any, dict]:
+def _forward_inputs(tensors: list, spec, ranges: dict | None = None) -> tuple[Any, dict]:
     """The hidden state and the carry a FORWARD's tensors hold, as MLX
-    arrays: one hidden state, and at most one tensor per carry role."""
+    arrays: one hidden state, and at most one tensor per carry role, each
+    integer one inside its role's range of ``ranges``
+    (``gmlx.cluster.hop.carry_problem``)."""
+    from .hop import carry_problem
+
     hidden = [t for t in tensors if t.role == protocol.ROLE_HIDDEN]
     if len(hidden) != 1:
         raise SegmentOpError(Status.E_PROTO, f"a FORWARD carries one hidden state, "
@@ -1000,6 +1172,10 @@ def _forward_inputs(tensors: list, spec) -> tuple[Any, dict]:
         if t.dtype not in _CARRY:
             raise SegmentOpError(Status.E_PROTO, "a carry tensor is a float, an integer "
                                                  "or a bool")
+        if ranges is not None:
+            why = carry_problem(spec.carry_roles[i], t, ranges.get(spec.carry_roles[i]))
+            if why is not None:
+                raise SegmentOpError(Status.E_PROTO, f"a FORWARD's {why}")
         carry[spec.carry_roles[i]] = t.to_mx()
     if hidden[0].dtype not in _FLOATS:
         raise SegmentOpError(Status.E_PROTO, "the hidden state is a float")
@@ -1141,6 +1317,40 @@ def _ints(v) -> list[int]:
                                          for x in v):
         raise SegmentOpError(Status.E_PROTO, f"expected a list of integers, got {v!r:.80}")
     return list(v)
+
+
+def _kv_width(adapter, model) -> int:
+    """The values a token's key holds in a layer, KV heads times head
+    width, from the model's config; 0 when the config does not give them."""
+    from .contract import _config_value
+
+    try:
+        trunk = adapter.trunk_of(model)
+    except Exception:
+        trunk = model
+
+    def num(name):
+        v = _config_value(trunk, model, name)
+        return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+
+    heads = num("num_key_value_heads") or num("num_attention_heads")
+    dim = num("head_dim")
+    if not dim and num("num_attention_heads"):
+        dim = num("hidden_size") // num("num_attention_heads")
+    return heads * dim
+
+
+def _counts(v, key: str, n: int | None = None, of: str = "rows",
+            each: str = "values") -> list[int]:
+    """``v``, the meta ``key`` names, as token counts: integers from 0 to
+    below ``2**31``, one for each of ``n`` ``of`` when ``n`` is given."""
+    out = _ints(v)
+    if not out or (n is not None and len(out) != n):
+        raise SegmentOpError(Status.E_PROTO, (
+            f"{key} names {len(out)} {each}" + (f" for {n} {of}" if n is not None else "")))
+    if any(not 0 <= x < 1 << 31 for x in out):
+        raise SegmentOpError(Status.E_PROTO, f"{key} holds a value outside 0 to 2**31 - 1")
+    return out
 
 
 def _int(meta: dict, key: str) -> int:
@@ -1351,6 +1561,7 @@ class Hosting:
 
     def _load(self, s, req: Frame) -> Frame:
         identity, name, start, end, kv_bytes, settings = _load_meta(req.meta or {})
+        _check_kv_bytes(kv_bytes)
         vlm = _vlm_meta(req.meta or {})
         rope = _rope_meta(req.meta or {})
         msa = _msa_meta(req.meta or {})
@@ -1729,6 +1940,19 @@ def _load_meta(meta: dict) -> tuple[str, str, int, int, int, dict]:
     return identity, name, start, end, kv, settings
 
 
+def _check_kv_bytes(kv_bytes: int) -> None:
+    """Refuse, E_NO_ROOM, a LOAD that names more KV room than this Mac has
+    memory: no plan fits it, and the pool would book it where it has no
+    byte budget."""
+    from .identity import ram_bytes
+
+    ram = ram_bytes()
+    if ram and kv_bytes > ram:
+        raise SegmentOpError(Status.E_NO_ROOM, (
+            f"the LOAD names {kv_bytes / 1e9:.1f} GB of KV room, more than this Mac's "
+            f"{ram / 1e9:.1f} GB of memory"))
+
+
 def _check_settings(theirs: dict, model_type: str) -> None:
     """Refuse a LOAD whose coordinator's settings for ``model_type`` differ
     from this Mac's own, naming both."""
@@ -1922,7 +2146,9 @@ def _check_carried(path: str, vlm: dict, rope: dict | None) -> None:
     own = _synth_config(path) or {}
     for key in _GEOMETRY:
         theirs, mine = text.get(key), own.get(key)
-        if theirs is not None and mine is not None and theirs != mine:
+        # The layer count bounds what the skeleton builds: never left out.
+        if mine is not None and theirs != mine and (
+                theirs is not None or key == "num_hidden_layers"):
             raise ValueError(f"the {vlm['model_type']} config of the LOAD has {key} "
                              f"{theirs!r}, and this Mac's copy of the GGUF has {mine!r}")
     theirs = _mrope_section(text)
@@ -1940,6 +2166,47 @@ def _check_carried(path: str, vlm: dict, rope: dict | None) -> None:
         raise ValueError(f"the {vlm['model_type']} config of the LOAD rotates as "
                          f"{rs.from_config(text).describe()}, and its rope options give "
                          f"{rs.resolve_file(path, _override(rope)).describe()} here")
+
+
+# The keys of a tower's config that count its layers.
+_TOWER_LAYERS = ("depth", "num_hidden_layers", "encoder_layers", "num_layers")
+
+
+def _follower_config(model_type: str, config: dict) -> dict:
+    """The container config a follower builds its layers from: the
+    carried ``config`` with each layer count outside its text config cut
+    to one, and no audio output. A follower prunes every tower before its
+    weights load, so this builds the same language model, and a tower
+    depth the coordinator names costs no build here. The deepstack layers,
+    which a tower's config names and the coordinator holds, are kept."""
+    from .vision import QWEN3_OMNI, _deepstack_count, text_config_of
+
+    out = copy.deepcopy(config)
+    text = text_config_of(out)
+
+    def cut(node) -> None:
+        if node is text:
+            return
+        if isinstance(node, dict):
+            for k in _TOWER_LAYERS:
+                v = node.get(k)
+                if isinstance(v, int) and not isinstance(v, bool) and v > 1:
+                    node[k] = 1
+            for v in node.values():
+                cut(v)
+        elif isinstance(node, list):
+            for v in node:
+                cut(v)
+    cut(out)
+    if "enable_audio_output" in out:
+        out["enable_audio_output"] = False
+    layers = text.get("num_hidden_layers") if isinstance(text, dict) else None
+    deep = _deepstack_count((out.get("thinker_config") or {}) if model_type == QWEN3_OMNI
+                            else out)
+    if isinstance(layers, int) and deep >= layers:
+        raise ValueError(f"the {model_type} config of the LOAD names {deep} deepstack "
+                         f"layers for a language model of {layers}")
+    return out
 
 
 def _spec(path: str, identity: str, start: int, end: int, kv_bytes: int, *,
@@ -1966,7 +2233,8 @@ def _spec(path: str, identity: str, start: int, end: int, kv_bytes: int, *,
 
             try:
                 _check_carried(path, vlm, rope)
-                model_type, cspec = spec_of(VisionSplit("", vlm["model_type"], vlm["config"]))
+                vlm = {**vlm, "build": _follower_config(vlm["model_type"], vlm["config"])}
+                model_type, cspec = spec_of(VisionSplit("", vlm["model_type"], vlm["build"]))
             except (ClusterRefusal, ValueError):
                 raise
             except Exception as e:  # noqa: BLE001 - a config that does not build
@@ -1987,6 +2255,7 @@ def _spec(path: str, identity: str, start: int, end: int, kv_bytes: int, *,
     spec = SegmentSpec(path=path, identity=identity, segment=seg, model_type=model_type,
                        weight_bytes=0, kv_bytes=kv_bytes, vlm=vlm, rope=rope, tables=tables)
     spec.weight_bytes = held_bytes(_shards(path), seg, env=spec.env)
+    spec.kv_rates = _kv_rates(path, seg)
     return spec
 
 

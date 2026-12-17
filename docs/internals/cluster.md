@@ -823,7 +823,8 @@ as `[B, L, hc, D]`. The head of the first three reads the `output_hc_*`
 collapse tensors; glm5_next's takes the streams' mean. A layer may hand
 its last expand to the next layer to fold into its first collapse; a
 segment applies it before the cut, with the same bits. What a later layer reads besides the hidden state crosses as
-carry, a float, integer or bool tensor per role: the token ids that deepseek_v4's hash-routed layers route by,
+carry, a float, integer or bool tensor per role (an integer role's
+range is below): the token ids that deepseek_v4's hash-routed layers route by,
 the key picks hy_v4's layers without an indexer reuse from the indexer
 layer before them, and hy_v4_flash's engram row ids, live mask and,
 in a chunked prefill, the next chunk's row ids. hy_v4_flash keeps the
@@ -922,8 +923,10 @@ types of its pair: `qwen3_vl`, `qwen3_omni_moe`, `kimi_k25`,
 - The coordinator loads the container with `load_vlm_model(segment=,
   vlm_config=)`: the tower, the projector, the embedding, the head and
   its layers. The split is installed on the language model.
-- A follower builds the container from the carried config,
-  prunes its towers and the other layers, and reads only its layers of
+- A follower builds the container from a copy of the carried config
+  whose layer counts outside the text config are cut to one (no peer's
+  tower depth sizes what it builds), prunes its towers and the other
+  layers, and reads only its layers of
   the text GGUF (`load_vlm_segment`). It needs no copy of the mmproj.
   Its pool entry is keyed by the range, the container type and a hash
   of the carried config.
@@ -931,7 +934,8 @@ types of its pair: `qwen3_vl`, `qwen3_omni_moe`, `kimi_k25`,
   its own copy of the GGUF: the hidden size, the layer count, the heads,
   the KV heads and the vocabulary, and the rope the LOAD's options give
   there. A mismatch, a config that does not build, or a tower whose
-  deepstack layers are not the ones the config names is `E_REFUSED`.
+  deepstack layers are not the ones the config names is `E_REFUSED`, and
+  so is a deepstack count not below the language model's layers.
 - Under `always`, or a pin, a pair whose mmproj the folder scan paired
   and whose vision split cannot be made (`Splits._without_vision`) is
   priced and made again without the mmproj, as before vision could
@@ -1181,7 +1185,8 @@ coordinator's next LOAD builds the range afresh.
 
 A LOAD's meta names the GGUF's `identity` (64 hex), the `file` to look
 for, the range `start` and `end`, and `kv_bytes`, the KV room the
-coordinator planned for that range. For a family whose forward a
+coordinator planned for that range. A `kv_bytes` above this Mac's
+memory is `E_NO_ROOM`. For a family whose forward a
 setting of the process changes beyond rounding, it also has `settings`,
 the coordinator's values by name (`SegmentAdapter.settings`; Kimi-K3's
 `GMLX_KIMI_ATTNRES`, read once at import). Speed seams such as
@@ -1416,8 +1421,40 @@ the new `handle` for an op that makes one. `CACHE_TRIM` is `E_REFUSED`,
 and so is `CACHE_PREPARE` or `CACHE_FINALIZE` on caches without that
 step and `CACHE_FILTER` with no rows. A `CACHE_FILTER` or
 `CACHE_EXTRACT` row past the batch's rows, and a `CACHE_MERGE` whose
-`prefix_lens` does not name one length per cache, are `E_PROTO`. An op
+`prefix_lens` does not name one length per cache, are `E_PROTO`, and so
+is a `CACHE_PREPARE` list whose length is not the rows, or a
+`CACHE_MAKE`, `CACHE_PREPARE` or `CACHE_MERGE` value below 0 or past
+2147483647. An empty `CACHE_MAKE` `left_padding` makes one row. An op
 that runs out of memory is `E_MEMORY`.
+
+A follower trusts a paired coordinator with neither its memory nor its
+indices. Before it runs, each op that grows the caches is priced
+(`SegmentHost._admit`): a `FORWARD` at the KV its columns add, a
+`CACHE_RESERVE`, a `CACHE_CLONE` with `reserve`, a copy of a live cache,
+`CACHE_EXTRACT`, `CACHE_EXTEND` and `CACHE_MERGE`. The prices come from
+the header's KV costs for the range (`capacity.boot_costs`); without
+them from the bytes a cache holds a token, or, for a cache that holds
+none yet, a float16 key and value a layer at the model's width, or at
+its KV heads' width where that is wider. A cache
+allocates in steps, so the bytes it holds a token are never taken above
+that width price. An op
+past both the LOAD's `kv_bytes` that the live caches leave and this
+Mac's headroom, as its reports give it to the coordinator's admission,
+is `E_NO_ROOM` with the caches as they were and the link open. Where
+the header or a cache gives the price, a request inside the
+coordinator's admission is never refused here. The width price is only
+for a header with no KV costs, whose first prefill would else take any
+room.
+
+Each integer carry role names its valid range in its family
+(`carry_ranges`, `hop.CarryRange`): token ids below the vocabulary,
+a `keep_last` of at most the columns sent, key picks below the keys
+held (a decode batch's row of no picks is all -1), n-gram row ids below
+each slot's table rows, row positions inside int32, and the shape of
+each. A request whose integer carry is outside
+it, or an integer tensor for a role with none, is `E_PROTO` on the
+follower; a reply so is a protocol error on the coordinator, which
+closes the link. The check is one reduction a hop.
 
 STAT's meta gains `segments`, one object per segment with `identity`,
 `file`, `start`, `end`, `weight_bytes`, `kv_bytes`, `cache_bytes`,
