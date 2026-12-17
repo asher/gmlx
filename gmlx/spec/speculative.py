@@ -286,6 +286,10 @@ def _stoch_env() -> tuple[bool, bool]:
 
 
 _STOCH_ACCEPT, _STOCH_EXPLICIT = _stoch_env()
+# Process-wide override for Medusa typical speculative acceptance
+# (--typical-accept / server.typical_accept). None defers to
+# GMLX_SPEC_TYPICAL_ACCEPT (default 0.0, strictly lossless).
+_TYPICAL_ACCEPT: float | None = None
 # Block size of a mixed round (plain rows present): 0 picks it from the
 # width (_mixed_block), N >= 2 fixes it.
 _MIXED_BLOCK = env_int("GMLX_MTP_MIXED_BLOCK", 0)
@@ -589,6 +593,49 @@ def stoch_accept_explicit() -> bool:
     return _STOCH_EXPLICIT
 
 
+def set_typical_accept(eps: float | None) -> None:
+    """Process-wide typical speculative acceptance threshold (--typical-accept /
+    server.typical_accept). ``None`` clears the override so GMLX_SPEC_TYPICAL_ACCEPT
+    decides; ``0.0`` disables typical acceptance; values in ``(0, 1]`` enable it."""
+    global _TYPICAL_ACCEPT
+    if eps is None:
+        _TYPICAL_ACCEPT = None
+        return
+    if isinstance(eps, bool):
+        raise ValueError(f"typical_accept: expected a float in [0, 1], got {eps!r}")
+    v = float(eps)
+    if not (math.isfinite(v) and 0.0 <= v <= 1.0):
+        raise ValueError(f"typical_accept: expected a float in [0, 1], got {eps!r}")
+    _TYPICAL_ACCEPT = 0.0 if v == 0.0 else v
+
+
+def typical_accept_threshold(drafter=None) -> float:
+    """Effective typical acceptance threshold in [0.0, 1.0].
+
+    Precedence: per-model ``drafter.typical_accept`` (from ``models.<id>.typical_accept``
+    when not None) > process override (``set_typical_accept`` from ``--typical-accept``
+    or ``server.typical_accept``) > ``GMLX_SPEC_TYPICAL_ACCEPT`` env var > 0.0 (off).
+    """
+    if drafter is not None:
+        per_model = getattr(drafter, "typical_accept", None)
+        if per_model is not None and not isinstance(per_model, bool):
+            v = float(per_model)
+            return v if math.isfinite(v) and 0.0 < v <= 1.0 else 0.0
+    if _TYPICAL_ACCEPT is not None:
+        return _TYPICAL_ACCEPT
+    return _typical_accept_eps()
+
+
+def _drafter_typical_kw(drafter) -> dict:
+    """Pass typical_eps only when the drafter carries a per-model override;
+    without one, _stoch_walk_graph reads typical_accept_threshold() directly."""
+    return (
+        {"typical_eps": typical_accept_threshold(drafter)}
+        if getattr(drafter, "typical_accept", None) is not None
+        else {}
+    )
+
+
 def use_owned_engine(drafter, temp: float) -> bool:
     """Whether a stock MTP entry point must route to the owned engine: the
     drafter's contract demands it, or stochastic acceptance is on for a
@@ -641,6 +688,41 @@ _PQ_SWEEP = _pq_parse_env(
 # or tied across coding, chat, and creative workloads.
 _STOCH_DRAFT = _pq_parse_env(
     "GMLX_MTP_DRAFT_SHARP", "0.6:20:0.95", single=True)
+
+
+def _stoch_draft_cfg(target_sampler=None) -> tuple[float, int, float, float]:
+    """Proposal sharpness (temp, top_k, top_p, min_p) for stochastic acceptance.
+
+    When GMLX_MTP_DRAFT_SHARP is explicitly set, honors it unchanged. Otherwise
+    scales draft temperature with the target sampler's temperature so high-T
+    sampling (T >= 0.8) avoids over-sharpening while low-T sampling stays
+    focused, benefiting MTP, DFlash2, DFly2, and DSpark uniformly.
+    """
+    if (env_value("GMLX_MTP_DRAFT_SHARP") or "").strip():
+        return _pq_parse_env("GMLX_MTP_DRAFT_SHARP", "0.6:20:0.95", single=True)
+    if target_sampler is None:
+        return _STOCH_DRAFT
+    t_tgt = getattr(target_sampler, "temperature", None)
+    t_k = getattr(target_sampler, "top_k", 0)
+    params = getattr(target_sampler, "gmlx_sampling_params", None)
+    if t_tgt is None and isinstance(params, dict):
+        t_tgt = params.get("temp")
+        t_k = params.get("top_k", 0)
+    if (
+        isinstance(t_tgt, (int, float))
+        and not isinstance(t_tgt, bool)
+        and math.isfinite(t_tgt)
+        and t_tgt > 0.0
+    ):
+        tf = float(t_tgt)
+        d_temp = max(0.1, min(tf, max(0.85 * tf, 0.35)))
+        valid_tk = isinstance(t_k, int) and not isinstance(t_k, bool) and t_k > 0
+        if tf >= 0.8:
+            d_k = min(int(t_k), _SHARP_CAND_MAX_K) if valid_tk else _SHARP_CAND_MAX_K
+        else:
+            d_k = min(int(t_k), _STOCH_DRAFT[1]) if valid_tk else _STOCH_DRAFT[1]
+        return (d_temp, d_k, _STOCH_DRAFT[2], _STOCH_DRAFT[3])
+    return _STOCH_DRAFT
 
 
 def _pq_probs(logits: mx.array, temp: float, top_k: int, top_p: float,
@@ -863,13 +945,15 @@ def _sharp_draw(rows: mx.array, temp: float, top_k: int, top_p: float,
     return idx, q
 
 
-def _stoch_draft_sampler(stash: list):
+def _stoch_draft_sampler(stash: list, target_sampler=None):
     """Sharpened-proposal draft sampler: sample from q = sharpened head
     logits and stash the q row, aligned [seed, rollouts...] like the pq/top2
     stashes."""
+    cfg = _stoch_draft_cfg(target_sampler)
+
     def sampler(logits):
         row = logits.reshape(-1, logits.shape[-1])[-1:]
-        tok, q = _sharp_draw(row, *_STOCH_DRAFT)
+        tok, q = _sharp_draw(row, *cfg)
         stash.append(q[0])
         return tok.reshape(logits.shape[:-1])
     return sampler
@@ -905,7 +989,7 @@ def _take_cut(draft_kwargs: dict):
 
 def _stochastic_walk(lm, verify, draft_tokens: mx.array, sampler, budget: int,
                      q_rows: list[mx.array] | None, process=None, cut=None,
-                     ahead=None):
+                     ahead=None, typical_eps: float | None = None):
     """Leviathan rejection walk with a single host sync.
 
     Accept draft j with prob min(1, p_j(d_j) / q_j(d_j)); the first rejection
@@ -927,7 +1011,8 @@ def _stochastic_walk(lm, verify, draft_tokens: mx.array, sampler, budget: int,
         if process is not None:
             logits = process(logits.astype(mx.float32))
         draft_row = draft_tokens.reshape(-1)
-        graph = _stoch_walk_graph(sampler, logits, draft_row, q_rows, cut)
+        graph = _stoch_walk_graph(
+            sampler, logits, draft_row, q_rows, cut, typical_eps=typical_eps)
         if ahead is not None:
             acc, res, bonus = graph
             emit = (mx.concatenate([
@@ -943,8 +1028,39 @@ def _stochastic_walk(lm, verify, draft_tokens: mx.array, sampler, budget: int,
     return _stoch_walk_finish(graph, draft_row.tolist(), budget)
 
 
+def _typical_accept_eps() -> float:
+    """Opt-in relaxed typical speculative acceptance threshold from
+    GMLX_SPEC_TYPICAL_ACCEPT. Default 0.0 (off, strictly lossless)."""
+    raw = os.environ.get("GMLX_SPEC_TYPICAL_ACCEPT", "").strip()
+    if not raw:
+        return 0.0
+    try:
+        v = float(raw)
+    except ValueError:
+        return 0.0
+    return v if math.isfinite(v) and 0.0 < v <= 1.0 else 0.0
+
+
+def _typical_accept_mask(
+    p_rows: mx.array, p_at: mx.array, eps: float
+) -> mx.array:
+    """Medusa typical acceptance criterion on target probabilities ``p_rows``
+    [n, V] and draft token probabilities ``p_at`` [n]:
+    accept when p(d) > 0 and p(d) >= min(eps, sqrt(eps) * exp(-H(p)))."""
+    pf = mx.maximum(p_rows.astype(mx.float32), 0.0)
+    log_p = mx.where(pf > 0.0, mx.log(mx.maximum(pf, 1e-30)), 0.0)
+    entropy = -mx.sum(pf * log_p, axis=-1)
+    delta = float(eps) ** 0.5
+    tau = mx.minimum(
+        mx.array(float(eps), dtype=mx.float32), delta * mx.exp(-entropy)
+    )
+    p_at_f = p_at.astype(mx.float32)
+    return (p_at_f > 0.0) & (p_at_f >= tau)
+
+
 def _stoch_walk_graph(sampler, logits: mx.array, draft_row: mx.array,
-                      q_rows: list[mx.array] | None, cut=None):
+                      q_rows: list[mx.array] | None, cut=None,
+                      typical_eps: float | None = None):
     """One row's rejection walk as a deferred graph: ``logits`` [n_draft+1, V]
     (processors applied), ``draft_row`` [n_draft]. Returns (accept flags,
     residual draws, bonus draw) for _stoch_walk_finish."""
@@ -952,7 +1068,7 @@ def _stoch_walk_graph(sampler, logits: mx.array, draft_row: mx.array,
     if (hasattr(sampler, "_filtered") and hasattr(sampler, "temperature")
             and getattr(sampler, "_has_filter", True)):
         return _stoch_walk_graph_cand(sampler, logits, draft_row, q_rows,
-                                      cut)
+                                      cut, typical_eps=typical_eps)
     p = _stoch_target_probs(sampler, logits)                  # [n_draft+1, V]
     p_n = p[:n_draft]
     if q_rows is None:
@@ -967,6 +1083,10 @@ def _stoch_walk_graph(sampler, logits: mx.array, draft_row: mx.array,
     q_at = mx.take_along_axis(q, draft_row[:, None], axis=-1)[:, 0]
     u = mx.random.uniform(shape=(n_draft,))
     acc = u * q_at < p_at
+    typ_eps = (typical_accept_threshold() if typical_eps is None
+               else float(typical_eps))
+    if typ_eps > 0.0:
+        acc = acc | _typical_accept_mask(p_n, p_at, typ_eps)
     res = mx.maximum(p_n - q, 0.0)
     z = res.sum(axis=-1, keepdims=True)
     res = mx.where(z > 0, res / z, p_n)
@@ -989,7 +1109,8 @@ def _stoch_walk_graph(sampler, logits: mx.array, draft_row: mx.array,
 
 
 def _stoch_walk_graph_cand(sampler, logits: mx.array, draft_row: mx.array,
-                           q_rows: list[mx.array] | None, cut=None):
+                           q_rows: list[mx.array] | None, cut=None,
+                           typical_eps: float | None = None):
     """_stoch_walk_graph for a filtering serve sampler, in candidate space.
 
     p is zero outside the sampler's k survivors per row, so p(d), the
@@ -1018,6 +1139,10 @@ def _stoch_walk_graph_cand(sampler, logits: mx.array, draft_row: mx.array,
         q_at = mx.take_along_axis(q, draft_row[:, None], axis=-1)[:, 0]
     u = mx.random.uniform(shape=(n_draft,))
     acc = u * q_at < p_at
+    typ_eps = (typical_accept_threshold() if typical_eps is None
+               else float(typical_eps))
+    if typ_eps > 0.0:
+        acc = acc | _typical_accept_mask(p_n, p_at, typ_eps)
     res = mx.maximum(p_n - q_c, 0.0)
     z = res.sum(axis=-1, keepdims=True)
     res = mx.where(z > 0, res / z, p_n)
@@ -1318,6 +1443,59 @@ def _coupled_walk_batch(
     return acc_list, new_tokens_list
 
 
+def _stoch_walk_batch(
+    lm,
+    verify,
+    draft_tokens: mx.array,
+    sampler,
+    budgets: list[int],
+    q_rows_by_step: list,
+    *,
+    process=None,
+    typical_eps: float | None = None,
+) -> tuple[list[int], list[list[int]]]:
+    """Batched Leviathan p/q rejection walk with a single host sync.
+
+    ``q_rows_by_step`` has length ``n_draft`` and each entry holds ``B``
+    per-row proposal distributions (``SparseQRow`` or dense 1D float32
+    arrays). Preserves the exact target sampling distribution on every row.
+    """
+    B = int(draft_tokens.shape[0])
+    n_draft = int(draft_tokens.shape[1])
+    if (
+        sampler is None
+        or not q_rows_by_step
+        or len(q_rows_by_step) != n_draft
+        or any(len(step_q) != B for step_q in q_rows_by_step)
+    ):
+        return _coupled_walk_batch(
+            lm, verify, draft_tokens, sampler, budgets, process=process
+        )
+    graphs = []
+    with mx.stream(generation_stream):
+        logits = _verify_logits(lm, verify).astype(mx.float32)  # [B, n_pos, V]
+        if process is not None:
+            logits = _process_rows(logits, process)
+        for i in range(B):
+            row_q = [q_rows_by_step[s][i] for s in range(n_draft)]
+            graphs.append(
+                _stoch_walk_graph(
+                    sampler, logits[i], draft_tokens[i], row_q, None,
+                    typical_eps=typical_eps,
+                )
+            )
+    flat_eval = [arr for g in graphs for arr in g]
+    mx.eval(*flat_eval, draft_tokens)
+    drf = draft_tokens.tolist()
+    acc_list: list[int] = []
+    new_tokens_list: list[list[int]] = []
+    for i in range(B):
+        a, toks = _stoch_walk_finish(graphs[i], drf[i], budgets[i])
+        acc_list.append(a)
+        new_tokens_list.append(toks)
+    return acc_list, new_tokens_list
+
+
 def _mixed_walk(
     lm,
     verify,
@@ -1329,6 +1507,7 @@ def _mixed_walk(
     q_rows: list | None = None,
     cut=None,
     process=None,
+    typical_eps: float | None = None,
 ) -> tuple[list[int], list[list[int]]]:
     """A mixed round's walk, with a single host sync.
 
@@ -1351,7 +1530,8 @@ def _mixed_walk(
         if process is not None:
             logits = _process_rows(logits, process)
         graph = _stoch_walk_graph(sampler, logits[stoch_row],
-                                  draft_tokens[stoch_row], q_rows, cut)
+                                  draft_tokens[stoch_row], q_rows, cut,
+                                  typical_eps=typical_eps)
         target = None
         if others:
             rest = logits[mx.array(others, dtype=mx.int32)]
@@ -1714,7 +1894,7 @@ def _owned_decode_rounds(
 
     stoch_stash: list[mx.array] = []
     if stoch and not block_stash:
-        draft_sampler = _stoch_draft_sampler(stoch_stash)
+        draft_sampler = _stoch_draft_sampler(stoch_stash, sampler)
         draft_kwargs = {}
     elif stoch:
         # A block drafter draws its own q rows; the greedy kwarg would draft
@@ -1877,8 +2057,11 @@ def _owned_decode_rounds(
     _levers = getattr(drafter, "round_levers", frozenset())
     _ahead_lever = "ahead_draft" in _levers
     _one_submit, _marks_set, _ahead = _verify_submit_settings(lm, drafter)
-    _ahead_predict = (_AHEAD_PREDICT if _AHEAD_PREDICT >= 0
-                      else int(_ahead_lever))
+    _ahead_predict = (
+        _AHEAD_PREDICT
+        if _AHEAD_PREDICT >= 0
+        else int(getattr(drafter, "ahead_predict", int(_ahead_lever)))
+    )
     _verify_marks = ((lambda: _verify_submit.marks(lm, _marks_set))
                      if _one_submit else contextlib.nullcontext)
     _stream = _verify_stream(_levers, _one_submit)
@@ -2408,7 +2591,8 @@ def _owned_decode_rounds(
                                 w_logits = w_logits[0]
                             w_graph = _stoch_walk_graph(
                                 sampler, w_logits, draft_row,
-                                list(stoch_stash), _take_cut(draft_kwargs))
+                                list(stoch_stash), _take_cut(draft_kwargs),
+                                **_drafter_typical_kw(drafter))
                             w_bonus = w_graph[2]
                         else:
                             w_graph = (verify.target_tokens.reshape(-1),)
@@ -2636,13 +2820,15 @@ def _owned_decode_rounds(
                     # that token (q = 1 there).
                     accepted, new_tokens = _stochastic_walk(
                         lm, verify, draft_tokens, sampler,
-                        max_tokens - emitted, None, process=process)
+                        max_tokens - emitted, None, process=process,
+                        **_drafter_typical_kw(drafter))
                 elif stoch and len(stoch_stash) == draft_tokens.shape[1]:
                     accepted, new_tokens = _stochastic_walk(
                         lm, verify, draft_tokens, sampler,
                         max_tokens - emitted, list(stoch_stash),
                         process=process, cut=_take_cut(draft_kwargs),
-                        ahead=_ahead_of(verify, draft_tokens))
+                        ahead=_ahead_of(verify, draft_tokens),
+                        **_drafter_typical_kw(drafter))
                 elif assumed is None:
                     # Exact-match walk; also the per-round fallback when a drafter
                     # returns fewer drafts than it sampled (stash misaligned) --
@@ -5087,7 +5273,7 @@ def _owned_decode_rounds_batch(
             draft_sampler = sampler
             draft_kwargs = {"stash": DraftStash(q=stoch_stash)}
         else:
-            draft_sampler = _stoch_draft_sampler(stoch_stash)
+            draft_sampler = _stoch_draft_sampler(stoch_stash, sampler)
             draft_kwargs = {}
     _adopt_greedy = bool(draft_kwargs.get("greedy", False))
 
@@ -5945,7 +6131,8 @@ def _owned_decode_rounds_batch(
             accepted_list, new_tokens_list = _mixed_walk(
                 lm, verify, draft_tokens, _walk_sampler, budgets,
                 stoch_row=stoch_j, q_rows=list(stoch_stash), process=process,
-                cut=_take_cut(draft_kwargs))
+                cut=_take_cut(draft_kwargs),
+                **_drafter_typical_kw(drafter))
             stoch_stash.clear()
             _t1 = time.perf_counter()
             sampler_rng.target_sampled(sync_draft=True)
@@ -5996,9 +6183,31 @@ def _owned_decode_rounds_batch(
             b_active = [b[active_idx[j]] for j in range(n_active)]
             b_arr = mx.array(b_active, dtype=token_dtype)
 
+            batch_stoch = (
+                _STOCH_ACCEPT
+                and not greedy
+                and not _uniform_accept
+                and n_active >= 2
+                and eff is not None
+                and not isinstance(eff, RowSampler)
+                and not getattr(eff, "_kq_row_seeds", None)
+                and _stoch_supported_sampler(eff)
+                and bool(getattr(drafter, "stochastic_draft", True))
+                and bool(getattr(drafter, "supports_batch_stoch", False))
+            )
+            batch_q: list = []
+            b_draft_kwargs = dict(draft_kwargs)
+            b_draft_sampler = draft_sampler
+            if batch_stoch:
+                from .drafter_protocol import DraftStash
+
+                b_draft_kwargs["greedy"] = False
+                b_draft_kwargs["stash"] = DraftStash(q=batch_q)
+                b_draft_sampler = eff
+
             draft_tokens = sampler_rng.draft_tokens(
-                _draft_block, b_arr, hidden, None, bs, draft_sampler,
-                token_dtype, **draft_kwargs)
+                _draft_block, b_arr, hidden, None, bs, b_draft_sampler,
+                token_dtype, **b_draft_kwargs)
             # Actual draft width (drafters may return fewer than requested);
             # see the scalar round.
             bs = int(draft_tokens.shape[1]) + 1
@@ -6033,10 +6242,16 @@ def _owned_decode_rounds_batch(
             budgets = [
                 max_tok[active_idx[j]] - emitted[active_idx[j]]
                 for j in range(n_active)]
-            accepted_list, new_tokens_list = _coupled_walk_batch(
-                lm, verify, draft_tokens, _walk_sampler, budgets,
-                uniform=_uniform_accept, process=process,
-                base_pos=[emitted[o] for o in active_idx])
+            if batch_stoch and len(batch_q) == bs - 1:
+                accepted_list, new_tokens_list = _stoch_walk_batch(
+                    lm, verify, draft_tokens, eff, budgets, batch_q,
+                    process=process,
+                    **_drafter_typical_kw(drafter))
+            else:
+                accepted_list, new_tokens_list = _coupled_walk_batch(
+                    lm, verify, draft_tokens, _walk_sampler, budgets,
+                    uniform=_uniform_accept, process=process,
+                    base_pos=[emitted[o] for o in active_idx])
             log_rows = list(range(n_active))
             _t1 = time.perf_counter()
             sampler_rng.target_sampled(sync_draft=True)
@@ -6219,7 +6434,7 @@ def _owned_decode_rounds_batch(
             _mixed_promote(mixed_round)
         mixed_round = None
 
-        if not gated and not mixed:
+        if _needs_shared_kv and not gated and not mixed:
             positions_active = [positions[i] for i in active_idx]
             new_kv_offset = max(positions_active) if positions_active else 0
             drafter.set_shared_kv(

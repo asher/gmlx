@@ -136,6 +136,8 @@ def _snapshot_entry(c: Any) -> Any:
         # setitem-mutates the live region buffers.
         state = tuple(mx.contiguous(a) for a in c.state)
         return (_KVARN_TAG, state, c.meta_state)
+    from .kv_append import release_ring
+    release_ring(c)
     state = c.state
     if isinstance(state[0], (tuple, list)):
         # Quantized KV (spec KV_BITS path): a (packed, scales, biases)
@@ -212,6 +214,8 @@ def _restore_entry(c: Any, snap: Any) -> None:
         c.state = tuple(mx.contiguous(a) for a in state)
         return
     keys, values, offset, _idx = snap
+    from .kv_append import release_ring
+    release_ring(c)
     c.keys, c.values = _owned_pair(keys, values)
     c.offset = offset
     if hasattr(c, "_idx"):

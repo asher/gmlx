@@ -51,6 +51,7 @@ is already running does not see a variable you export later.
 | Variable | Meaning |
 |----------|---------|
 | `GMLX_DSPARK_CONF=T` | Set a DSpark drafter's block-cut confidence threshold, in 0..1. |
+| `GMLX_SPEC_TYPICAL_ACCEPT` | Same as in [Environment variables](../env-vars.md#server). Default `0` keeps strict rejection sampling. |
 | `GMLX_SPEC_GATE=X` | Run a greedy DFlash 2 round expected to emit fewer than X tokens as one plain step, with the same output. `auto` derives X from round costs. |
 | `GMLX_GDN_REPLAY=0` | Store the recurrent state after each verify position instead of records that the next step replays. Output is bit-identical. |
 | `GMLX_GDN_VERIFY_V2` | `0` runs a Flash-Next verify's gated-delta layers as two kernels, `1` as one. Default `1` from M3 on, `0` on M1 and M2. Same bits. |
@@ -344,6 +345,7 @@ fusions.
 | `GMLX_DS41_SPARSE_PREFILL=0` | Run DeepSeek-V4.1 prefill attention as `sdpa_sparse_decode` query blocks instead of one `sdpa_sparse_prefill` call per layer. |
 | `GMLX_DS41_INDEXER_DECODE=0` | Compute DeepSeek-V4.1 decode indexer scores on the inline op chain instead of the fused kernel. |
 | `GMLX_DS41_POOL_FP4=0` | Keep the DeepSeek-V4.1 latent pool as fp16 rows instead of FP4 codes. Output is bit-identical. |
+| `GMLX_DS41_INDEXER_KV_Q8` | Force the DeepSeek-V4.1 indexer pool to 8-bit group-32 (`1`) or fp16 (`0`). Unset keeps fp16 and auto-arms 8-bit under `kv_bits`. |
 | `GMLX_DS41_INDEXER_CAND=0` | Score every pooled row under a mask in the later DeepSeek-V4.1 indexer layers instead of only the candidate rows. |
 | `GMLX_DS41_PREFILL_STEP=N` | Prefill DeepSeek-V4.1 in N-token chunks. `0` restores the generic default. |
 | `GMLX_DS41_PREFILL_TAIL=0` | Run every DeepSeek-V4.1 layer on every prompt row instead of skipping rows no later window reaches. |

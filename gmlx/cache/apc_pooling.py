@@ -88,6 +88,7 @@ def install_pooling_apc_support() -> None:
             batch_prefill=getattr(c, "_batch_prefill", False),
         )
         out.quantizable = c.quantizable
+        out.fixed_quant = c.fixed_quant
         out._qbits = c._qbits
         out._qgroup = c._qgroup
         out._fp4 = c._fp4
@@ -155,6 +156,10 @@ def install_pooling_apc_support() -> None:
         metadata[f"{prefix}_qbits"] = str(int(c._qbits or 0))
         metadata[f"{prefix}_qgroup"] = str(int(c._qgroup))
         metadata[f"{prefix}_quantizable"] = "1" if c.quantizable else "0"
+        if c.fixed_quant is not None:
+            metadata[f"{prefix}_fixed_quant"] = (
+                f"{int(c.fixed_quant[0])},{int(c.fixed_quant[1])}"
+            )
         metadata[f"{prefix}_fp4"] = (
             str(c._fp4_dtype).split(".")[-1] if c._fp4 else ""
         )
@@ -224,6 +229,13 @@ def install_pooling_apc_support() -> None:
             return None
         out = DS4PoolingCache(ratio, lookback=lookback == "1")
         out.quantizable = metadata.get(f"{prefix}_quantizable", "1") != "0"
+        raw_fq = metadata.get(f"{prefix}_fixed_quant", "")
+        if raw_fq:
+            try:
+                fg, fb = raw_fq.split(",", 1)
+                out.fixed_quant = (int(fg), int(fb))
+            except ValueError:
+                pass
         fp4 = metadata.get(f"{prefix}_fp4", "")
         if qbits:
             out._qbits = qbits

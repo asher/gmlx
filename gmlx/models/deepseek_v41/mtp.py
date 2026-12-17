@@ -185,6 +185,8 @@ class DeepseekV41SpecHooks:
                     f"deepseek_v41 MTP rollback: untrimmable cache leaves "
                     f"{refused} (rejected={rej0}); undo log missing or consumed"
                 )
+            from gmlx.cache.kv_cache import RotatingKVCache, _sliding_notrim
+
             for leaf in leaves:
                 if leaf.trim(rej0) != rej0:
                     raise RuntimeError(
@@ -192,6 +194,25 @@ class DeepseekV41SpecHooks:
                         f"({rej0}) refused after is_trimmable(); cache state "
                         "is inconsistent"
                     )
+                if (
+                    type(leaf) is RotatingKVCache
+                    and leaf.keep == 0
+                    and leaf.keys is not None
+                    and (leaf.values is None or leaf.values.shape[3] == 0)
+                    and leaf.keys.shape[2] > leaf.max_size
+                    and leaf._idx == leaf.keys.shape[2]
+                    and not _sliding_notrim()
+                ):
+                    from gmlx.cache.kv_append import release_ring
+
+                    leaf.keys = mx.contiguous(leaf.keys[..., -leaf.max_size :, :])
+                    leaf._idx = leaf.max_size
+                    release_ring(leaf)
+                    if leaf.values is not None:
+                        leaf.values = mx.zeros(
+                            (leaf.values.shape[0], leaf.values.shape[1], leaf.max_size, 0),
+                            dtype=leaf.values.dtype,
+                        )
                 if hasattr(leaf, "values"):
                     root_values(leaf)
         else:

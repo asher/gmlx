@@ -34,7 +34,7 @@ from .host_rows import (HostRow, host_row, int_rows, set_host_row, shift_host_ro
                         sub_rows)
 # gmlx: in-place append and the capacity grid; see gmlx/cache/kv_append.py.
 from .kv_append import (grid_capacity, grow, grow_levers, kv_write, mark_fresh,
-                        release)
+                        mark_ring_own, release, release_ring)
 
 
 def should_quantize_kv_layer(layer_idx: int, num_layers: int) -> bool:
@@ -343,10 +343,12 @@ class _BaseCache:
         into a fresh cache from ``model.make_cache()``. References are returned
         as-is; the caller (adapter) is responsible for any detaching copy.
         """
+        release_ring(self)
         return {"state": self.state, "meta_state": self.meta_state}
 
     def prefix_cache_restore(self, snapshot):
         """Restore a snapshot from :meth:`prefix_cache_snapshot` into ``self``."""
+        release_ring(self)
         self.state = snapshot["state"]
         self.meta_state = snapshot["meta_state"]
 
@@ -834,6 +836,8 @@ _UNDO_ARMED = threading.local()
 # Widest update an undo log covers, here and in the DeepSeek-V4 pooling
 # caches: the widest verify a target with these caches can roll back.
 MTP_UNDO_WIDTH = 6
+# Widest update a 2-branch micro-tree verify may arm on plain rotating caches.
+TREE_UNDO_WIDTH = 8
 _ROTATING_UNDO_FIELDS = ("keys", "values", "offset", "_idx")
 _BATCH_ROTATING_UNDO_FIELDS = ("keys", "values", "offset", "_offset", "_idx",
                                "rotated", "left_padding")
@@ -854,9 +858,10 @@ def _rows_unpadded(cache) -> bool:
     return memo[1] <= 0
 
 
-def set_undo_armed(flag: bool) -> None:
-    """Arm or disarm the rotating-cache undo stash (MTP verify forwards)."""
+def set_undo_armed(flag: bool, max_width: int = MTP_UNDO_WIDTH) -> None:
+    """Arm or disarm the rotating-cache undo stash (MTP/tree verify forwards)."""
     _UNDO_ARMED.value = bool(flag)
+    _UNDO_ARMED.max_width = int(max_width) if flag else MTP_UNDO_WIDTH
 
 
 def _stash_value(field, value):
@@ -877,10 +882,20 @@ def _stash_undo(cache, keys, values, fields) -> None:
     rebinds the buffers, so plain references keep the values from before
     the update, and no copy of the ring is made.
     """
-    if (2 <= keys.shape[2] <= MTP_UNDO_WIDTH
+    max_w = getattr(_UNDO_ARMED, "max_width", MTP_UNDO_WIDTH)
+    if (2 <= keys.shape[2] <= max_w
             and getattr(_UNDO_ARMED, "value", False)):
-        snap = {f: _stash_value(f, getattr(cache, f)) for f in fields}
+        cls = type(cache)
+        snap = {}
+        for f in fields:
+            if isinstance(getattr(cls, f, None), HostRow):
+                # Keep HostRow tuples on the host so rollback avoids
+                # array copies and per-layer .tolist() GPU syncs.
+                snap[f] = host_row(cache, f)
+            else:
+                snap[f] = _stash_value(f, getattr(cache, f))
         cache._mtp_undo = (snap, keys, values)
+        release_ring(cache)
     elif cache._mtp_undo is not None:
         cache._mtp_undo = None
 
@@ -894,6 +909,9 @@ def _undo_trim(cache, cls, undo, n) -> int:
     if k < 0:
         return 0
     for f, v in snap.items():
+        if isinstance(getattr(cls, f, None), HostRow) and isinstance(v, tuple):
+            set_host_row(cache, f, v)
+            continue
         # Copy array handles when replaying into the cache so a k=1 slice
         # assignment cannot mutate the handle snap still holds.
         if k > 0 and isinstance(v, mx.array):
@@ -999,6 +1017,7 @@ class RotatingKVCache(_BaseCache):
             return v[..., : self._idx, :]
 
     def _update_concat(self, keys, values):
+        release_ring(self)
         if self.keys is None:
             self.keys = keys
             self.values = values
@@ -1054,9 +1073,13 @@ class RotatingKVCache(_BaseCache):
         if self._idx == self.max_size:
             self._idx = self.keep
 
-        # Assign
+        # Assign (gmlx: fresh handle so any snapshot holding the old array
+        # keeps its buffer via MLX CoW, then record unsealed ring ownership).
+        self.keys = self.keys.__copy__()
+        self.values = self.values.__copy__()
         self.keys[..., self._idx : self._idx + S, :] = keys
         self.values[..., self._idx : self._idx + S, :] = values
+        mark_ring_own(self, sealed=False)
         self.offset += S
         self._idx += S
 
@@ -1084,6 +1107,7 @@ class RotatingKVCache(_BaseCache):
 
     @state.setter
     def state(self, v):
+        release_ring(self)
         self.keys, self.values = v
 
     @property
@@ -1098,9 +1122,11 @@ class RotatingKVCache(_BaseCache):
         )
 
     def prefix_cache_snapshot(self):
+        release_ring(self)
         return {"state": (self.keys, self.values), "meta_state": self.meta_state}
 
     def prefix_cache_restore(self, snapshot):
+        release_ring(self)
         self.keys, self.values = snapshot["state"]
         self.meta_state = snapshot["meta_state"]
 
@@ -1125,6 +1151,7 @@ class RotatingKVCache(_BaseCache):
         return undo is not None and n <= undo[1].shape[2]
 
     def trim(self, n):
+        release_ring(self)
         # gmlx: an armed verify update past a full window is undone from its
         # stash.
         undo = self._mtp_undo
@@ -2949,6 +2976,7 @@ class BatchRotatingKVCache(_BaseCache):
             self.rotated = False
 
     def _update_concat(self, keys, values):
+        release_ring(self)
         if self.keys is None:
             self.keys = keys
             self.values = values
@@ -3039,9 +3067,13 @@ class BatchRotatingKVCache(_BaseCache):
         if self.rotated:
             shift_host_row(self, "left_padding", -S)
 
-        # Assign
+        # Assign (gmlx: fresh handle so any snapshot holding the old array
+        # keeps its buffer via MLX CoW, then record unsealed ring ownership).
+        self.keys = self.keys.__copy__()
+        self.values = self.values.__copy__()
         self.keys[..., self._idx : self._idx + S, :] = keys
         self.values[..., self._idx : self._idx + S, :] = values
+        mark_ring_own(self, sealed=False)
         self._offset += S
         shift_host_row(self, "offset", S)
         self._idx += S
@@ -3085,6 +3117,7 @@ class BatchRotatingKVCache(_BaseCache):
             self._lengths = mx.array(lengths) + self.offset
 
     def finalize(self):
+        release_ring(self)
         if self._lengths is not None:
             roll = mx.maximum(0, self.offset - self._lengths)
             self.keys = dynamic_roll(self.keys, roll[:, None], axis=2)
@@ -3104,6 +3137,7 @@ class BatchRotatingKVCache(_BaseCache):
 
     @state.setter
     def state(self, v):
+        release_ring(self)
         self.keys, self.values, self.offset, self.left_padding = v
 
     @property
@@ -3158,6 +3192,7 @@ class BatchRotatingKVCache(_BaseCache):
     def trim_rows(self, ns):
         """Drop ``ns[i]`` trailing tokens from row ``i`` while preserving each
         row's full sliding window (repeatable within an armed verify update)."""
+        release_ring(self)
         ns = [int(n) for n in ns]
         B = len(host_row(self, "offset"))
         if len(ns) != B or any(n < 0 for n in ns):
@@ -3185,21 +3220,35 @@ class BatchRotatingKVCache(_BaseCache):
             idx_pre = int(snap["_idx"])
             off_pre_scalar = int(snap["_offset"])
             rot_pre = bool(snap["rotated"])
-            off_pre = [int(x) for x in snap["offset"].tolist()]
-            lp_pre = [int(x) for x in snap["left_padding"].tolist()]
+            off_raw = snap["offset"]
+            lp_raw = snap["left_padding"]
+            off_pre = (
+                list(off_raw)
+                if isinstance(off_raw, tuple)
+                else [int(x) for x in off_raw.tolist()]
+            )
+            lp_pre = (
+                list(lp_raw)
+                if isinstance(lp_raw, tuple)
+                else [int(x) for x in lp_raw.tolist()]
+            )
             if k_pre is not None:
+                zero_v_pre = v_pre.shape[3] == 0
                 if rot_pre:
                     k_pre = mx.roll(k_pre, -idx_pre, axis=2)
-                    v_pre = mx.roll(v_pre, -idx_pre, axis=2)
+                    if not zero_v_pre:
+                        v_pre = mx.roll(v_pre, -idx_pre, axis=2)
                     s_pre = k_pre.shape[2]
                 else:
                     s_pre = min(idx_pre, k_pre.shape[2])
                     k_pre = k_pre[..., :s_pre, :]
-                    v_pre = v_pre[..., :s_pre, :]
+                    if not zero_v_pre:
+                        v_pre = v_pre[..., :s_pre, :]
                 if s_pre > self.max_size:
                     drop0 = s_pre - self.max_size
                     k_pre = k_pre[..., drop0:, :]
-                    v_pre = v_pre[..., drop0:, :]
+                    if not zero_v_pre:
+                        v_pre = v_pre[..., drop0:, :]
                     lp_pre = [p - drop0 for p in lp_pre]
                     s_pre = self.max_size
             else:
@@ -3342,6 +3391,7 @@ class BatchRotatingKVCache(_BaseCache):
         return ns
 
     def trim(self, n):
+        release_ring(self)
         # gmlx: an armed verify update past a full window is undone from its
         # stash.
         undo = self._mtp_undo
@@ -3413,6 +3463,7 @@ class BatchRotatingKVCache(_BaseCache):
         """
         In-place filter to keep just the given indices in the cache.
         """
+        release_ring(self)
         if self.keys is not None:
             self.keys = self.keys[batch_indices]
             self.values = self.values[batch_indices]
@@ -3432,6 +3483,8 @@ class BatchRotatingKVCache(_BaseCache):
         """
         In-place extend this cache with the other cache.
         """
+        release_ring(self)
+        release_ring(other)
         if self.keys is None and other.keys is None:
             for name in ("left_padding", "offset"):
                 set_host_row(self, name,
@@ -3489,6 +3542,7 @@ class BatchRotatingKVCache(_BaseCache):
         vars(self).pop("_mtp_undo", None)
 
     def extract(self, idx):
+        release_ring(self)
         cache = RotatingKVCache(self.max_size)
         padding = max(0, host_row(self, "left_padding")[idx])
         offset = host_row(self, "offset")[idx]
@@ -3511,6 +3565,8 @@ class BatchRotatingKVCache(_BaseCache):
             raise ValueError(
                 "BatchRotatingKVCache can only merge caches with the same maximum size"
             )
+        for c in caches:
+            release_ring(c)
 
         offsets = [c.offset for c in caches]
         lengths = [c.size() for c in caches]

@@ -115,9 +115,10 @@ before its token limit.
 | Drafter | Default cap |
 |---------|-------------|
 | A native head on a dense Qwen model, the gemma-4 assistant drafter, and any family without a default of its own | 2 |
-| Any mixture-of-experts model, except Qwen4 | 1 |
+| Any mixture-of-experts model, except Qwen4 and DeepSeek-V4.1 | 1 |
 | The native head of Qwen4 | 8 |
 | The DFlash 2 drafter of Qwen4 | 2, which a setting raises to 8 at most |
+| The DSpark drafter of DeepSeek-V4.1 | 3 |
 | The heads of Hy3, DeepSeek-V4, Muse Glimmer, Nemotron-H, Qwen3.8-Flash-Next and GLM-5.3-Flash, other DFlash drafters, Hy4 DFly2 drafters | 1, which no setting raises |
 
 A DFlash drafter other than Qwen4's therefore drafts only for a request
@@ -309,3 +310,44 @@ gmlx run model.gguf --no-stochastic-mtp --temp 0.7 --seed 7 --prompt "Hello"
 
 In a server config, set
 [`server.stochastic_mtp: false`](config.md#serverstochastic_mtp).
+
+## Typical acceptance
+
+Typical acceptance is off (`0`) by default, so sampled speculative runs
+stay strictly faithful to the target model's sampling distribution. Setting
+a positive threshold `eps` in 0 to 1 adds Medusa typical acceptance on top
+of stochastic acceptance: any draft token that survives the sampler's
+filters with target probability
+`p(d) >= min(eps, sqrt(eps) * exp(-H(p)))`, where `H(p)` is the target
+distribution's entropy, is accepted even when rejection sampling would
+reject it.
+
+Tokens ruled out by sampling filters (`p(d) = 0`) are never accepted, and
+greedy requests (`temp = 0`) and runs with `--no-stochastic-mtp` stay
+exact. Higher acceptance speeds up sampled decoding by favoring plausible
+draft continuations instead of exact rejection sampling. Start around
+`0.15` when you want faster sampled output close to the target
+distribution. Lower values such as `0.08` accept more drafts with slightly
+more drift, and `0` turns it off.
+
+```sh
+gmlx run model.gguf --draft-gguf drafter.gguf --temp 1.0 --typical-accept 0.15
+```
+
+In a server config, set
+[`server.typical_accept`](config.md#servertypical_accept) for every model
+and [`models.<id>.typical_accept`](config.md#modelstypical_accept) to tune
+or disable (`0`) one model:
+
+```yaml
+server:
+  typical_accept: 0.15
+models:
+  strict-eval:
+    path: model.gguf
+    typical_accept: 0
+```
+
+Precedence is `--typical-accept` on `run` and `chat`, then
+`models.<id>.typical_accept`, then `--typical-accept` on `serve`, then
+`server.typical_accept`, then [`GMLX_SPEC_TYPICAL_ACCEPT`](env-vars.md#server).

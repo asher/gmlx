@@ -418,7 +418,7 @@ class SharedStreams:
 
     __slots__ = (
         "pooled", "pooled_prefill", "pool_cache", "index_k", "topk",
-        "candidates", "ratio",
+        "sparse_mask", "candidates", "ratio",
     )
 
     def __init__(self):
@@ -427,6 +427,7 @@ class SharedStreams:
         self.pool_cache = None
         self.index_k = None
         self.topk = None
+        self.sparse_mask = None
         self.candidates = None
         self.ratio = 0
 
@@ -846,8 +847,13 @@ _VERIFY_ON_REQUEST = True
 
 def _nax_sparse_decode_ok(q: mx.array) -> bool:
     """Whether small-pool / window-only decode layers should route through
-    kq.sdpa_sparse_decode on NAX GPUs (head_dim == 512, L <= 16)."""
-    if q.shape[-1] != 512 or q.shape[2] > 16 or not _v4._sparse_kernel_ok():
+    kq.sdpa_sparse_decode on NAX GPUs (head_dim == 512, L <= 16, fp16/bf16)."""
+    if (
+        q.shape[-1] != 512
+        or q.shape[2] > 16
+        or q.dtype not in _v4._SPARSE_KERNEL_DTYPES
+        or not _v4._sparse_kernel_ok()
+    ):
         return False
     ok = _NAX_SPARSE_DECODE["ok"]
     if ok is None:
@@ -860,6 +866,15 @@ def _nax_sparse_decode_ok(q: mx.array) -> bool:
             ok = False
         _NAX_SPARSE_DECODE["ok"] = ok
     return ok
+
+
+def _seal_ring_own(local_cache, out: mx.array) -> None:
+    """Bind an unsealed rotating-cache update to its attention output so a
+    subsequent whole-layer kv_append cannot overwrite a slot before ``out``
+    reads it, even across unawaited forward calls."""
+    from gmlx.cache.kv_append import seal_ring_own
+
+    seal_ring_own(local_cache, out)
 
 
 def _indexer_decode_max_q() -> int:
@@ -1142,6 +1157,22 @@ _prefill_decay.register_score_profile("deepseek_v41", _prefill_score_profile)
 _prefill_decay.register_score_profile("deepseek_v41_vl", _prefill_score_profile)
 
 
+def _batch_left_padding(local_cache, B: int) -> Optional[mx.array]:
+    """Per-row int32 left padding for an unrotated left-padded batch cache
+    (``BatchRotatingKVCache`` with no right-padding lengths active), else
+    None."""
+    if (
+        local_cache is None
+        or getattr(local_cache, "rotated", False)
+        or getattr(local_cache, "_lengths", None) is not None
+    ):
+        return None
+    lp = getattr(local_cache, "left_padding", None)
+    if not isinstance(lp, mx.array) or lp.shape != (B,):
+        return None
+    return lp if lp.dtype == mx.int32 else lp.astype(mx.int32)
+
+
 class DeepseekV41Attention(nn.Module):
     """Sliding-window latent attention, plus the shared compressed stream
     on layers whose compress ratio is non-zero.
@@ -1227,6 +1258,7 @@ class DeepseekV41Attention(nn.Module):
         streams.pool_cache = pool_cache
         streams.ratio = self.compress_ratio
         streams.topk = None
+        streams.sparse_mask = None
 
         # The indexer needs the latent before RoPE, so the keys come first.
         if self.is_index_source and self.indexer.owns_k:
@@ -1340,15 +1372,19 @@ class DeepseekV41Attention(nn.Module):
         arrays = isinstance(kv, mx.array) and isinstance(mask, mx.array)
         banded = 0 < block < L and arrays
         if not self.compress_ratio:
-            return self._window_attention(
+            out = self._window_attention(
                 q, kv, mask, local_cache, sinks, banded, block
             )
+            _seal_ring_own(local_cache, out)
+            return out
         pooled = streams.pooled
         plen = 0 if pooled is None else pooled.shape[1]
         if plen == 0:
-            return self._window_attention(
+            out = self._window_attention(
                 q, kv, mask, local_cache, sinks, banded, block
             )
+            _seal_ring_own(local_cache, out)
+            return out
         pmask = _pool_mask(streams.pool_cache, plen, L, offset, streams.ratio)
         if plen <= self.index_topk:
             if not self.training and isinstance(kv, mx.array) and _nax_sparse_decode_ok(q):
@@ -1361,23 +1397,30 @@ class DeepseekV41Attention(nn.Module):
                     q, kv, pooled, idx, mask, sparse_mask, self.scale, sinks,
                 )
                 if out is not None:
+                    _seal_ring_own(local_cache, out)
                     return out
             full_kv = mx.concatenate([kv, pool_rows(pooled)[:, None]], axis=2)
-            return scaled_dot_product_attention(
+            out = scaled_dot_product_attention(
                 q, full_kv, full_kv, cache=local_cache, scale=self.scale,
                 mask=_v4._extend_mask(
                     mask, None if pmask is None else pmask.full(),
                     full_kv.shape[2]),
                 sinks=sinks,
             )
+            _seal_ring_own(local_cache, out)
+            return out
         if self.is_index_source:
             streams.topk = self.indexer.select(
                 idx_q, idx_w, streams.index_k, pmask, offset, streams,
             )
+            streams.sparse_mask = (
+                None if pmask is None else pmask.sparse(streams.topk)[:, None]
+            )
         topk = streams.topk
-        sparse_mask = None
-        if pmask is not None:
+        sparse_mask = streams.sparse_mask
+        if sparse_mask is None and pmask is not None:
             sparse_mask = pmask.sparse(topk)[:, None]
+            streams.sparse_mask = sparse_mask
         out = None
         if not self.training and _v4._sparse_kernel_ok():
             out = _v4._sparse_kernel_attention(
@@ -1403,6 +1446,7 @@ class DeepseekV41Attention(nn.Module):
                 out = _v4._sparse_pooled_attention(
                     q, kv, rows, topk, mask, sparse_mask, self.scale, sinks,
                 )
+        _seal_ring_own(local_cache, out)
         return out
 
     def epilogue(self, out, at):
@@ -1509,6 +1553,7 @@ class DeepseekV41Attention(nn.Module):
             out = self._window_attention(
                 q, kv, mask, local_cache, sinks, banded, block
             )
+            _seal_ring_own(local_cache, out)
             if prof:
                 t0 = _prof_mark("a.core", self.layer_idx, out, t0)
             out = self._project(out, q0, B, n_full)
@@ -1557,6 +1602,7 @@ class DeepseekV41Attention(nn.Module):
                     out = _v4._sparse_kernel_prefill(
                         q, kv, kpool, idx, mask, sparse_mask, self.scale,
                         sinks, self.config.sliding_window,
+                        left_padding=_batch_left_padding(local_cache, B),
                     )
                 elif (
                     not self.training
@@ -1586,6 +1632,7 @@ class DeepseekV41Attention(nn.Module):
                         xq, q_residual, self.rope, streams.index_k, pmask,
                         q0, streams,
                     )
+                    streams.sparse_mask = None
                     if prof:
                         t0 = _prof_mark("a.idx", self.layer_idx, streams.topk, t0)
                 topk = streams.topk
@@ -1623,6 +1670,7 @@ class DeepseekV41Attention(nn.Module):
                         out = _v4._sparse_kernel_attention_banded(
                             q, kv, kpool, topk, mask, sparse_mask, self.scale,
                             sinks, self.config.sliding_window, kblock,
+                            left_padding=_batch_left_padding(local_cache, B),
                         )
                     else:
                         out = _v4._sparse_kernel_attention(
@@ -1656,6 +1704,7 @@ class DeepseekV41Attention(nn.Module):
                             q, kv, rows, topk, mask, sparse_mask, self.scale,
                             sinks,
                         )
+        _seal_ring_own(local_cache, out)
         if prof:
             t0 = _prof_mark("a.core", self.layer_idx, out, t0)
         out = self._project(out, q0, B, n_full)
@@ -1677,6 +1726,7 @@ class DeepseekV41Attention(nn.Module):
                 mx.zeros((B, 1, D), dtype=q.dtype),
                 mx.zeros((B, L, 0), dtype=mx.int32),
                 mask, None, self.scale, sinks, self.config.sliding_window,
+                left_padding=_batch_left_padding(local_cache, B),
             )
             if out is not None:
                 return out
@@ -2535,15 +2585,23 @@ class Model(nn.Module):
             slots = [RotatingKVCache(max_size=args.sliding_window)]
             if idx in args.kv_source_layers:
                 ratio = args.compress_ratios[idx]
-                # The index pool opts out of --kv-bits packing: the score
-                # path reads it in full every step. The latent pool rests
-                # in the FP4 form the QAT lands its rows on when the sparse
-                # kernels read it directly (exact, ~3.6x smaller).
+                # The latent pool rests in the FP4 form the QAT lands its rows
+                # on when the sparse kernels read it directly (exact, ~3.6x
+                # smaller). The indexer key pool stays fp16 by default and
+                # packs to 8-bit group-32 under load.kv_bits / --kv-bits or
+                # GMLX_DS41_INDEXER_KV_Q8=1 (0 forces fp16).
                 pool = DS4PoolingCache(ratio, batch_prefill=True)
                 if _qat_enabled() and _v4._pool_fp4_ok():
                     pool.pack_fp4()
                 idx_pool = DS4PoolingCache(ratio, batch_prefill=True)
-                idx_pool.quantizable = False
+                raw_idx_q8 = os.environ.get("GMLX_DS41_INDEXER_KV_Q8", "").strip()
+                if raw_idx_q8 == "1":
+                    idx_pool.fixed_quant = (32, 8)
+                    idx_pool.quantize_storage(group_size=32, bits=8)
+                elif raw_idx_q8 == "0":
+                    idx_pool.quantizable = False
+                else:
+                    idx_pool.fixed_quant = (32, 8)
                 slots += [pool, idx_pool]
             if idx in first_engram:
                 slots.append(ArraysCache(1))

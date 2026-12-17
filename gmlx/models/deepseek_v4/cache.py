@@ -82,6 +82,7 @@ class DS4PoolingCache(_BaseCache):
     # kernel, so at-rest packing buys no resident-memory headroom worth the
     # per-step dequant traffic (see task #38).
     quantizable = True
+    fixed_quant: tuple[int, int] | None = None
     _batch_prefill = False
 
     def __init__(self, ratio: int, lookback: bool = True, *,
@@ -155,6 +156,8 @@ class DS4PoolingCache(_BaseCache):
         already smaller and exact, so it stays as it is."""
         if self._qbits is not None or self._fp4:
             return
+        if self.fixed_quant is not None:
+            group_size, bits = self.fixed_quant
         self._qgroup = int(group_size)
         self._qbits = int(bits)
         if self._plen > 0:
@@ -697,6 +700,10 @@ class DS4PoolingCache(_BaseCache):
             self.ratio, left_padding, lookback=self.lookback
         )
         bc._quantizable = bool(self.quantizable)
+        bc._fixed_quant = self.fixed_quant
+        bc._member_quant = (
+            (self._qgroup, self._qbits) if self._qbits is not None else None
+        )
         bc._member_batch_prefill = self._batch_prefill
         if self._fp4:
             bc._fp4_dtype = self._fp4_dtype
@@ -740,6 +747,8 @@ class DS4BatchPoolingCache(_BaseCache):
         # Rows stay fp16 here; extract re-arms FP4 storage on the members.
         self._fp4_dtype = None
         self._quantizable = True
+        self._fixed_quant = None
+        self._member_quant = None
         self._member_batch_prefill = False
 
         self._lengths = [2**31] * batch_size
@@ -1153,6 +1162,97 @@ class DS4BatchPoolingCache(_BaseCache):
         self._processed = list(processed)
         self._pad_left = list(pad_left)
 
+        zero_payload = kv.shape[2] == 0 and gate.shape[2] == 0
+        if (zero_payload or ratio == 1) and not self.lookback:
+            # Zero-width idx_pool or ratio-1 non-lookback pools carry no
+            # active remainder rows or lookback history, so update scalars only.
+            for i in range(B):
+                r = self.remainder[i]
+                s = min(self._pad_left[i], kv.shape[1])
+                self._pad_left[i] -= s
+                k = ks[i]
+                if k <= 0:
+                    continue
+                total = r + k
+                self._pool_lengths[i] += total // ratio
+                self.remainder[i] = total % ratio
+                self._processed[i] += k
+            self.buf_kv = buf_kv
+            self.buf_gate = buf_gate
+            self._prev_kv = prev_kv
+            self._prev_gate = prev_gate
+            self._n = max(self._pool_lengths) if self._pool_lengths else 0
+            return ns
+
+        if ratio == 2 and not self.lookback:
+            # Common ratio-2 path: new_rem is 0 or 1, so each row needs at most
+            # one trailing token copied into slot 0 of buf_kv/buf_gate.
+            rem_kv_rows = []
+            rem_gate_rows = []
+            any_rem = False
+            zero_row_kv = None
+            zero_row_gate = None
+            for i in range(B):
+                r = self.remainder[i]
+                s = min(self._pad_left[i], kv.shape[1])
+                self._pad_left[i] -= s
+                k = ks[i]
+                if k <= 0:
+                    if r > 0:
+                        rem_kv_rows.append(buf_kv[i : i + 1, :1])
+                        rem_gate_rows.append(buf_gate[i : i + 1, :1])
+                        any_rem = True
+                    else:
+                        rem_kv_rows.append(None)
+                        rem_gate_rows.append(None)
+                    continue
+                total = r + k
+                self._pool_lengths[i] += total // 2
+                new_rem = total & 1
+                self.remainder[i] = new_rem
+                self._processed[i] += k
+                if new_rem:
+                    pos = s + k - 1
+                    kv_row = kv[i : i + 1, pos : pos + 1]
+                    gate_row = gate[i : i + 1, pos : pos + 1]
+                    if kv_row.dtype != buf_kv.dtype:
+                        kv_row = kv_row.astype(buf_kv.dtype)
+                    if gate_row.dtype != buf_gate.dtype:
+                        gate_row = gate_row.astype(buf_gate.dtype)
+                    rem_kv_rows.append(kv_row)
+                    rem_gate_rows.append(gate_row)
+                    any_rem = True
+                else:
+                    rem_kv_rows.append(None)
+                    rem_gate_rows.append(None)
+            if any_rem:
+                if any(x is None for x in rem_kv_rows):
+                    zero_row_kv = mx.zeros((1, 1, kv.shape[2]), dtype=buf_kv.dtype)
+                    zero_row_gate = mx.zeros(
+                        (1, 1, gate.shape[2]), dtype=buf_gate.dtype
+                    )
+                    rem_kv_rows = [
+                        zero_row_kv if x is None else x for x in rem_kv_rows
+                    ]
+                    rem_gate_rows = [
+                        zero_row_gate if x is None else x for x in rem_gate_rows
+                    ]
+                pad_kv = mx.zeros((B, 1, kv.shape[2]), dtype=buf_kv.dtype)
+                pad_gate = mx.zeros((B, 1, gate.shape[2]), dtype=buf_gate.dtype)
+                self.buf_kv = mx.concatenate(
+                    [mx.concatenate(rem_kv_rows, axis=0), pad_kv], axis=1
+                )
+                self.buf_gate = mx.concatenate(
+                    [mx.concatenate(rem_gate_rows, axis=0), pad_gate], axis=1
+                )
+            else:
+                self.buf_kv = mx.zeros_like(buf_kv)
+                self.buf_gate = mx.zeros_like(buf_gate)
+            self._prev_kv = prev_kv
+            self._prev_gate = prev_gate
+            self._n = max(self._pool_lengths) if self._pool_lengths else 0
+            return ns
+
         new_buf_kv = mx.zeros_like(buf_kv)
         new_buf_gate = mx.zeros_like(buf_gate)
         new_prev_kv = None if prev_kv is None else mx.array(prev_kv)
@@ -1356,6 +1456,18 @@ class DS4BatchPoolingCache(_BaseCache):
         self._processed = self._processed + other._processed
         self._left_padding = self._left_padding + other._left_padding
         self._pad_left = self._pad_left + other._pad_left
+        self._quantizable = bool(self._quantizable and other._quantizable)
+        self._member_batch_prefill = bool(
+            self._member_batch_prefill and other._member_batch_prefill
+        )
+        if self._fp4_dtype != other._fp4_dtype:
+            self._fp4_dtype = None
+        if self._fixed_quant != other._fixed_quant:
+            if self._fixed_quant is not None or other._fixed_quant is not None:
+                self._quantizable = False
+            self._fixed_quant = None
+        if self._member_quant != other._member_quant:
+            self._member_quant = None
         self._undo = None
         self._undo_rows = None
 
@@ -1365,11 +1477,14 @@ class DS4BatchPoolingCache(_BaseCache):
             batch_prefill=self._member_batch_prefill,
         )
         cache.quantizable = self._quantizable
+        cache.fixed_quant = self._fixed_quant
         pl = self._pool_lengths[idx]
         r = self.remainder[idx]
 
         if self._fp4_dtype is not None:
             cache.pack_fp4(self._fp4_dtype)
+        elif self._member_quant is not None:
+            cache.quantize_storage(*self._member_quant)
         if self.pooled is not None and pl > 0:
             cache.pooled = mx.contiguous(self.pooled[idx : idx + 1, :pl])
 
@@ -1398,6 +1513,17 @@ class DS4BatchPoolingCache(_BaseCache):
         batch_cache._quantizable = all(
             bool(getattr(c, "quantizable", True)) for c in caches
         )
+        fqs = {getattr(c, "fixed_quant", None) for c in caches}
+        if len(fqs) == 1:
+            batch_cache._fixed_quant = next(iter(fqs))
+        else:
+            batch_cache._fixed_quant = None
+            batch_cache._quantizable = False
+        mq0 = (caches[0]._qgroup, caches[0]._qbits) if caches[0]._qbits is not None else None
+        if mq0 is not None and all(
+            (c._qgroup, c._qbits) == mq0 for c in caches
+        ):
+            batch_cache._member_quant = mq0
         batch_cache._member_batch_prefill = all(
             bool(getattr(c, "_batch_prefill", False)) for c in caches
         )

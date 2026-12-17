@@ -28,12 +28,50 @@ nothing evaluates the dropped graph.
 """
 
 import os
+import weakref
 from bisect import bisect_left
 from functools import lru_cache
 
 import mlx.core as mx
 
 from gmlx import mlx_guards
+
+# Ring-buffer exclusive ownership table for RotatingKVCache /
+# BatchRotatingKVCache: cache -> (keys_array, sealed_bool). Kept outside
+# cache.__dict__ (like HostRow) so cache attributes match stock mlx-vlm.
+_RING_OWN: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def mark_ring_own(cache, keys=None, *, sealed: bool = False) -> None:
+    """Record exclusive ring-buffer ownership for ``cache``."""
+    arr = cache.keys if keys is None else keys
+    if arr is None:
+        _RING_OWN.pop(cache, None)
+    else:
+        _RING_OWN[cache] = (arr, bool(sealed))
+
+
+def seal_ring_own(cache, dep: mx.array) -> None:
+    """Bind an unsealed rotating-cache update to its attention output so a
+    subsequent in-place kv_append cannot run before ``dep`` reads the ring."""
+    if cache is None or not isinstance(dep, mx.array):
+        return
+    own = _RING_OWN.get(cache)
+    if own is not None and own[0] is cache.keys and not own[1]:
+        cache.keys = mx.depends(cache.keys, dep)
+        _RING_OWN[cache] = (cache.keys, True)
+
+
+def ring_owned(cache, keys) -> bool:
+    """True iff ``cache`` exclusively owns ``keys`` with a sealed DAG edge."""
+    own = _RING_OWN.get(cache)
+    return own is not None and own[0] is keys and own[1]
+
+
+def release_ring(cache) -> None:
+    """Drop exclusive ring-buffer ownership for ``cache``."""
+    if cache is not None:
+        _RING_OWN.pop(cache, None)
 
 try:
     import mlx_kquant as _kq

@@ -456,3 +456,165 @@ def test_records_skips_indexer_front_when_pool_within_topk(recs):
         np.testing.assert_array_equal(p, g)
     keys_all = list(vars(model.model)["_ds41_records"][1].keys())
     assert any(k[-1] is True for k in keys_all), keys_all
+
+
+def test_whole_layer_replay_parity_and_unawaited_steps(recs, monkeypatch):
+    """Whole-layer single-CB direct replay matches plain bit-for-bit across
+    full ring wrap, back-to-back unevaluated steps (including step 1 -> step 2),
+    verify L=4, and B=2."""
+    _need_gpu_records()
+    monkeypatch.setattr(records, "DIRECT_ONLY", [True])
+    recs.on(True)
+    if not records._whole_enabled():
+        pytest.skip("mlx-kquant lacks kv_append for whole-layer replay")
+    model = _model(index_topk=4, sliding_window=8)
+    _kquant(model, expert_codec="q6_k")
+
+    # 1. Single-row L=1 across full ring wrap + sparse top-k depth
+    ids = _ids(61, 28)
+    recs.on(False)
+    plain, _, _ = _decode(model, ids, 16, 1)
+    recs.on(True)
+    ws0 = records.STATS["whole_steps"]
+    got, _, _ = _decode(model, ids, 16, 1)
+    assert records.STATS["whole_steps"] > ws0
+    for p, g in zip(plain, got):
+        np.testing.assert_array_equal(p, g)
+
+    # 2. Back-to-back unevaluated L=1 steps (including unawaited step 1 -> step 2
+    # transition from _update_in_place into whole-layer kv_append)
+    ids_arr = mx.array([ids])
+
+    def _run_unawaited(use_rec: bool):
+        recs.on(use_rec)
+        c = model.make_cache()
+        mx.eval(model(ids_arr[:, :16], cache=c))
+        # No mx.eval between step 1 (_update_in_place) and steps 2..4 (kv_append).
+        y0 = model(ids_arr[:, 16:17], cache=c)
+        y1 = model(ids_arr[:, 17:18], cache=c)
+        y2 = model(ids_arr[:, 18:19], cache=c)
+        y3 = model(ids_arr[:, 19:20], cache=c)
+        mx.eval(y0, y1, y2, y3)
+        return [_bits(a) for a in (y0, y1, y2, y3)]
+
+    p_un = _run_unawaited(False)
+    g_un = _run_unawaited(True)
+    for p, g in zip(p_un, g_un):
+        np.testing.assert_array_equal(p, g)
+
+    # 3. Verify L=4 concat whole-layer path
+    recs.on(False)
+    plain_v, _, _ = _decode(model, ids, 16, 4)
+    recs.on(True)
+    ws1 = records.STATS["whole_steps"]
+    got_v, _, _ = _decode(model, ids, 16, 4)
+    assert records.STATS["whole_steps"] > ws1
+    for p, g in zip(plain_v, got_v):
+        np.testing.assert_array_equal(p, g)
+
+    # 4. Batched B=2 L=1 whole-layer path
+    p1, p2 = _ids(63, 16), _ids(67, 16)
+    s1, s2 = _ids(73, 10), _ids(79, 10)
+    recs.on(False)
+    plain_b, _ = _batch_decode(model, [p1, p2], [s1, s2], rows=1)
+    recs.on(True)
+    ws2 = records.STATS["whole_steps"]
+    got_b, _ = _batch_decode(model, [p1, p2], [s1, s2], rows=1)
+    assert records.STATS["whole_steps"] > ws2
+    for p, g in zip(plain_b, got_b):
+        np.testing.assert_array_equal(p, g)
+    st = records.stats(model.model)
+    assert not st["refused"], st
+
+
+def test_whole_layer_kv_append_preserves_prefix_cache_snapshot(
+    recs, monkeypatch
+):
+    """Prefix-cache and APC canonical snapshots taken at full window depth
+    stay untouched across subsequent whole-layer kv_append ring wraps."""
+    _need_gpu_records()
+    monkeypatch.setattr(records, "DIRECT_ONLY", [True])
+    recs.on(True)
+    if not records._whole_enabled():
+        pytest.skip("mlx-kquant lacks kv_append for whole-layer replay")
+    from gmlx.cache.prefix_cache import _restore_entry, _snapshot_entry
+    from gmlx.cache.snapshot import _clone_rot_canonical
+
+    model = _model(index_topk=4, sliding_window=8)
+    _kquant(model, expert_codec="q6_k")
+    ids = mx.array([_ids(71, 34)])
+
+    recs.on(True)
+    cache = model.make_cache()
+    mx.eval(model(ids[:, :16], cache=cache))
+    # Run 3 steps so whole-layer kv_append is active and owns the ring.
+    for pos in range(16, 19):
+        mx.eval(model(ids[:, pos : pos + 1], cache=cache))
+
+    snaps = [_snapshot_entry(c) for c in cache]
+    # Also take an APC canonical clone right at a full-window step.
+    apc_eval: list = []
+    apc_clones = [
+        _clone_rot_canonical(c.caches[0] if hasattr(c, "caches") else c, apc_eval)
+        for c in cache
+    ]
+    snap_ref = []
+    for c in cache:
+        sub = c.caches[0] if hasattr(c, "caches") else c
+        ordered = sub._temporal_order(sub.keys)
+        mx.eval(ordered)
+        snap_ref.append(np.array(_bits(ordered), copy=True))
+
+    # Continue decoding to _idx == max_size (pos=24 -> 8 steps after prefill=16)
+    # so whole-layer kv_append is active again, then take an isolated APC
+    # canonical clone without a preceding _snapshot_entry at the contiguous
+    # _idx == max_size boundary, and wrap the entire ring again.
+    ws_before = records.STATS["whole_steps"]
+    for pos in range(19, 24):
+        mx.eval(model(ids[:, pos : pos + 1], cache=cache))
+    assert records.STATS["whole_steps"] > ws_before
+    apc_eval2: list = []
+    apc_clones2 = [
+        _clone_rot_canonical(c.caches[0] if hasattr(c, "caches") else c, apc_eval2)
+        for c in cache
+    ]
+    snap_ref2 = []
+    for c in cache:
+        sub = c.caches[0] if hasattr(c, "caches") else c
+        ordered = sub._temporal_order(sub.keys)
+        mx.eval(ordered)
+        snap_ref2.append(np.array(_bits(ordered), copy=True))
+    ws_before2 = records.STATS["whole_steps"]
+    for pos in range(24, 34):
+        mx.eval(model(ids[:, pos : pos + 1], cache=cache))
+    assert records.STATS["whole_steps"] > ws_before2
+
+    # Verify both prefix_cache and deferred APC canonical snapshots survived.
+    restored = model.make_cache()
+    for rc, s in zip(restored, snaps):
+        _restore_entry(rc, s)
+    if apc_eval:
+        mx.eval(*apc_eval)
+    if apc_eval2:
+        mx.eval(*apc_eval2)
+    for ref, rc, apc_c, ref2, apc_c2 in zip(
+        snap_ref, restored, apc_clones, snap_ref2, apc_clones2
+    ):
+        sub = rc.caches[0] if hasattr(rc, "caches") else rc
+        mx.eval(sub.keys)
+        np.testing.assert_array_equal(_bits(sub.keys), ref)
+        assert apc_c is not None and apc_c2 is not None
+        np.testing.assert_array_equal(_bits(apc_c.keys), ref)
+        np.testing.assert_array_equal(_bits(apc_c2.keys), ref2)
+
+    # Verify continuing from the restored snapshot matches plain decode.
+    out_res = model(ids[:, 19:20], cache=restored)
+    mx.eval(out_res)
+    recs.on(False)
+    ref_cache = model.make_cache()
+    mx.eval(model(ids[:, :16], cache=ref_cache))
+    for pos in range(16, 19):
+        mx.eval(model(ids[:, pos : pos + 1], cache=ref_cache))
+    out_ref = model(ids[:, 19:20], cache=ref_cache)
+    mx.eval(out_ref)
+    np.testing.assert_array_equal(_bits(out_res), _bits(out_ref))

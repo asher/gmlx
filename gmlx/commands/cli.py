@@ -269,6 +269,35 @@ def add_speculative_args(parser: argparse.ArgumentParser) -> None:
         "matches one without speculation. Greedy decoding stays "
         "token-identical either way.",
     )
+    ap.add_argument(
+        "--typical-accept",
+        type=_parse_typical_accept_flag,
+        default=None,
+        metavar="EPS",
+        help="Relaxed Medusa typical speculative acceptance threshold in "
+        "[0, 1] on sampled runs (default 0, off and strictly lossless; for "
+        "example 0.15). Accepts drafts with target probability "
+        "p(d) >= min(eps, sqrt(eps) * exp(-H(p))) in addition to rejection "
+        "sampling. Greedy decoding stays token-identical either way.",
+    )
+
+
+def _parse_typical_accept_flag(raw: str) -> float:
+    import math
+
+    try:
+        v = float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected a finite float in [0, 1] (for example 0.15, or 0 to "
+            f"disable), got {raw!r}"
+        ) from None
+    if not (math.isfinite(v) and 0.0 <= v <= 1.0):
+        raise argparse.ArgumentTypeError(
+            f"expected a finite float in [0, 1] (for example 0.15, or 0 to "
+            f"disable), got {raw!r}"
+        )
+    return 0.0 if v == 0.0 else v
 
 
 def add_config_profile_args(ap: argparse.ArgumentParser) -> None:
@@ -2370,6 +2399,7 @@ def _apply_resolved_to_args(args, rm, explicit: set) -> list[str]:
     items = tuple(getattr(rm, "adapter_list", ()) or ())
     _set("adapter", [(a.path, a.strength) for a in items] or None, "adapter")
     _set("draft_gguf", rm.draft_gguf, "draft_gguf")
+    _set("typical_accept", getattr(rm, "typical_accept", None), "typical_accept")
     if not getattr(args, "no_asr", False):
         _set("asr", getattr(rm, "asr", None), "asr")
         if getattr(rm, "no_asr", False):
@@ -3259,6 +3289,14 @@ def _main(argv: list[str] | None, prog: str | None) -> int:
         from gmlx.spec.speculative import set_stoch_accept
 
         set_stoch_accept(args.stochastic_mtp)
+    if args.typical_accept is not None:
+        from gmlx.spec.speculative import set_typical_accept
+
+        try:
+            set_typical_accept(args.typical_accept)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
     if args.adapter and args.mmproj:
         print(
             "error: --adapter (live GGUF LoRA) on a --mmproj base is not "

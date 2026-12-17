@@ -9,15 +9,24 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - DeepSeek-V4.1 DSpark speculative decoding, including concurrent batched
-  speculation and text-only turns on DeepSeek-V4.1 VLMs loaded with `--mmproj`
-  and `--draft-gguf`.
+  speculation up to 3 requests and text-only turns on DeepSeek-V4.1 VLMs
+  loaded with `--mmproj` and `--draft-gguf`.
+- Opt-in typical speculative acceptance (`--typical-accept`,
+  `server.typical_accept`, per-model `typical_accept` and
+  `GMLX_SPEC_TYPICAL_ACCEPT`, off by default) for higher sampled decode
+  speed.
+- 8-bit DeepSeek-V4.1 sparse indexer key pool storage, enabled automatically
+  with `load.kv_bits` or `--kv-bits` and controllable via
+  `GMLX_DS41_INDEXER_KV_Q8`.
 
 ### Changed
 
 - gmlx requires mlx 0.32.5 and mlx-kquant 0.6.0.
-- DeepSeek-V4.1 prefill, single-stream decode, concurrent cold-burst prefill
-  and batch decode (up to 8 requests), and DSpark speculative decoding run
-  faster across prompt lengths.
+- DeepSeek-V4.1 prefill, single-stream decode, concurrent batch decode (up
+  to 8 requests) and DSpark speculative decoding run faster across prompt
+  lengths.
+- Sampled speculative decoding adapts draft sharpness to target sampling
+  temperature across MTP, DFlash2, DFly2 and DSpark drafters.
 - A prompt that prefills while another model decodes takes less memory when
   free memory is short, and that decode runs slower then.
 - Llama 3 class models (head dim 128, grouped-query attention) decode faster

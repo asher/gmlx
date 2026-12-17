@@ -894,6 +894,532 @@ _MARKOV_TOPK_LSE_P2_SRC = """
     }
 """
 
+# Batched (2 <= BS <= 4) fused Markov rank-256 bfloat16 projection + logits add
+# + per-row online LSE, streaming w2 once across all BS rows.
+_MARKOV_TOPK_LSE_B_P1_SRC = """
+    uint tid = thread_position_in_threadgroup.x;
+    uint tg = threadgroup_position_in_grid.x;
+    uint n_tgs = threadgroups_per_grid.x;
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    threadgroup float sm[BS * 256];
+    for (uint idx = tid; idx < uint(BS) * 256u; idx += 256u) {
+        sm[idx] = float(m[idx]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint k_lane = lane & 7u;
+    uint r_in_tg = sg * 4u + (lane >> 3);
+    float tmax[BS];
+    float tsum[BS];
+    #pragma unroll
+    for (uint b = 0u; b < uint(BS); ++b) {
+        tmax[b] = -INFINITY;
+        tsum[b] = 0.0f;
+    }
+    for (uint row = tg * 32u + r_in_tg; row < uint(V); row += n_tgs * 32u) {
+        const device uint4* wrow = (const device uint4*)(w2 + int64_t(row) * 256);
+        float acc[BS];
+        #pragma unroll
+        for (uint b = 0u; b < uint(BS); ++b) acc[b] = 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            uint g = k_lane + i * 8u;
+            uint4 raw = wrow[g];
+            float4 flo = float4(as_type<bfloat4>(raw.xy));
+            float4 fhi = float4(as_type<bfloat4>(raw.zw));
+            uint k0 = g * 8u;
+            #pragma unroll
+            for (uint b = 0u; b < uint(BS); ++b) {
+                uint off = b * 256u + k0;
+                float4 m0 = *(const threadgroup float4*)(sm + off);
+                float4 m1 = *(const threadgroup float4*)(sm + off + 4u);
+                acc[b] += dot(flo, m0) + dot(fhi, m1);
+            }
+        }
+        #pragma unroll
+        for (uint b = 0u; b < uint(BS); ++b) {
+            float a = acc[b];
+            a += simd_shuffle_xor(a, 4);
+            a += simd_shuffle_xor(a, 2);
+            a += simd_shuffle_xor(a, 1);
+            if (k_lane == 0u) {
+                int64_t pos = int64_t(b) * int64_t(V) + int64_t(row);
+                float v = float(base_logits[pos]) + a;
+                if ((as_type<uint>(v) & 0x7fffffffu) > 0x7f800000u) {
+                    v = -INFINITY;
+                }
+                tmp_logits[pos] = v;
+                if (v > tmax[b]) {
+                    tsum[b] = (tmax[b] > -INFINITY ? tsum[b] * metal::exp(tmax[b] - v) : 0.0f) + 1.0f;
+                    tmax[b] = v;
+                } else if (v > -INFINITY) {
+                    tsum[b] += metal::exp(v - tmax[b]);
+                }
+            }
+        }
+    }
+
+    threadgroup float sg_m[8];
+    threadgroup float sg_s[8];
+    #pragma unroll
+    for (uint b = 0u; b < uint(BS); ++b) {
+        float bm = tmax[b];
+        float bs = tsum[b];
+        float om = simd_shuffle_xor(bm, 8);
+        float os = simd_shuffle_xor(bs, 8);
+        {
+            float nm = metal::max(bm, om);
+            bs = (nm > -INFINITY)
+                ? ((bm > -INFINITY ? bs * metal::exp(bm - nm) : 0.0f)
+                   + (om > -INFINITY ? os * metal::exp(om - nm) : 0.0f))
+                : 0.0f;
+            bm = nm;
+        }
+        om = simd_shuffle_xor(bm, 16);
+        os = simd_shuffle_xor(bs, 16);
+        {
+            float nm = metal::max(bm, om);
+            bs = (nm > -INFINITY)
+                ? ((bm > -INFINITY ? bs * metal::exp(bm - nm) : 0.0f)
+                   + (om > -INFINITY ? os * metal::exp(om - nm) : 0.0f))
+                : 0.0f;
+            bm = nm;
+        }
+        if (lane == 0u) {
+            sg_m[sg] = bm;
+            sg_s[sg] = bs;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float gm = lane < 8u ? sg_m[lane] : -INFINITY;
+            float gs = lane < 8u ? sg_s[lane] : 0.0f;
+            for (uint off = 4u; off >= 1u; off >>= 1) {
+                float m2 = simd_shuffle_xor(gm, off);
+                float s2 = simd_shuffle_xor(gs, off);
+                float nm = metal::max(gm, m2);
+                gs = (nm > -INFINITY)
+                    ? ((gm > -INFINITY ? gs * metal::exp(gm - nm) : 0.0f)
+                       + (m2 > -INFINITY ? s2 * metal::exp(m2 - nm) : 0.0f))
+                    : 0.0f;
+                gm = nm;
+            }
+            if (lane == 0u) {
+                part_m[b * n_tgs + tg] = gm;
+                part_s[b * n_tgs + tg] = gs;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+"""
+
+_MARKOV_TOPK_LSE_B_P2_SRC = """
+    uint tid = thread_position_in_threadgroup.x;
+    uint b_row = threadgroup_position_in_grid.y;
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    const device float* row_logits = tmp_logits + int64_t(b_row) * int64_t(V);
+    const device float* row_pm = part_m + int64_t(b_row) * int64_t(NT);
+    const device float* row_ps = part_s + int64_t(b_row) * int64_t(NT);
+
+    threadgroup float pm_sh[640];
+    float bm = -INFINITY;
+    float bs = 0.0f;
+    for (uint i = tid; i < uint(NT); i += 256u) {
+        float m2 = row_pm[i];
+        pm_sh[i] = m2;
+        float s2 = row_ps[i];
+        float nm = metal::max(bm, m2);
+        bs = (nm > -INFINITY)
+            ? ((bm > -INFINITY ? bs * metal::exp(bm - nm) : 0.0f)
+               + (m2 > -INFINITY ? s2 * metal::exp(m2 - nm) : 0.0f))
+            : 0.0f;
+        bm = nm;
+    }
+    for (uint off = 16u; off >= 1u; off >>= 1) {
+        float m2 = simd_shuffle_xor(bm, off);
+        float s2 = simd_shuffle_xor(bs, off);
+        float nm = metal::max(bm, m2);
+        bs = (nm > -INFINITY)
+            ? ((bm > -INFINITY ? bs * metal::exp(bm - nm) : 0.0f)
+               + (m2 > -INFINITY ? s2 * metal::exp(m2 - nm) : 0.0f))
+            : 0.0f;
+        bm = nm;
+    }
+    threadgroup float sg_m[8];
+    threadgroup float sg_s[8];
+    threadgroup float glse_sh;
+    if (lane == 0u) {
+        sg_m[sg] = bm;
+        sg_s[sg] = bs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float gm = lane < 8u ? sg_m[lane] : -INFINITY;
+        float gs = lane < 8u ? sg_s[lane] : 0.0f;
+        for (uint off = 4u; off >= 1u; off >>= 1) {
+            float m2 = simd_shuffle_xor(gm, off);
+            float s2 = simd_shuffle_xor(gs, off);
+            float nm = metal::max(gm, m2);
+            gs = (nm > -INFINITY)
+                ? ((gm > -INFINITY ? gs * metal::exp(gm - nm) : 0.0f)
+                   + (m2 > -INFINITY ? s2 * metal::exp(m2 - nm) : 0.0f))
+                : 0.0f;
+            gm = nm;
+        }
+        if (lane == 0u) {
+            float lse_val = (gm > -INFINITY) ? (gm + metal::log(gs)) : -INFINITY;
+            glse_sh = lse_val;
+            out_lse[b_row] = lse_val;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup atomic_uint hist[256];
+    threadgroup uint sg_sum[8];
+    threadgroup uint chosen_bucket;
+    threadgroup uint next_rem;
+    float tau = -INFINITY;
+    if (uint(NT) > uint(K)) {
+        uint prefix = 0u;
+        uint mask = 0u;
+        uint rem = uint(K);
+        for (int pass = 0; pass < 4; ++pass) {
+            uint shift = uint(24 - pass * 8);
+            atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < uint(NT); i += 256u) {
+                float fv = pm_sh[i];
+                if ((as_type<uint>(fv) & 0x7fffffffu) > 0x7f800000u) {
+                    fv = -INFINITY;
+                }
+                fv = (fv == 0.0f) ? 0.0f : fv;
+                uint u = as_type<uint>(fv);
+                uint key = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+                if ((key & mask) == prefix) {
+                    atomic_fetch_add_explicit(&hist[(key >> shift) & 255u], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint c = atomic_load_explicit(&hist[255u - tid], memory_order_relaxed);
+            uint s_inc = simd_prefix_inclusive_sum(c);
+            if (lane == 31u) sg_sum[sg] = s_inc;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                uint v_sg = lane < 8u ? sg_sum[lane] : 0u;
+                uint p_sg = simd_prefix_exclusive_sum(v_sg);
+                if (lane < 8u) sg_sum[lane] = p_sg;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint tot_inc = s_inc + sg_sum[sg];
+            uint tot_exc = tot_inc - c;
+            if (tot_exc < rem && rem <= tot_inc) {
+                chosen_bucket = 255u - tid;
+                next_rem = rem - tot_exc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint b = chosen_bucket;
+            rem = next_rem;
+            prefix |= (b << shift);
+            mask |= (0xffu << shift);
+        }
+        uint u = (prefix & 0x80000000u) ? (prefix & 0x7fffffffu) : ~prefix;
+        tau = as_type<float>(u);
+    }
+
+    threadgroup uint surv_tg[640];
+    threadgroup uint n_surv_sh;
+    if (tid == 0u) n_surv_sh = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint base_t = 0u; base_t < uint(NT); base_t += 256u) {
+        uint t_idx = base_t + tid;
+        uint ok = (t_idx < uint(NT) && pm_sh[t_idx] >= tau) ? 1u : 0u;
+        uint s_inc = simd_prefix_inclusive_sum(ok);
+        if (lane == 31u) sg_sum[sg] = s_inc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            uint v_sg = lane < 8u ? sg_sum[lane] : 0u;
+            uint p_sg = simd_prefix_exclusive_sum(v_sg);
+            if (lane < 8u) sg_sum[lane] = p_sg;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint base_out = n_surv_sh;
+        uint pos = base_out + sg_sum[sg] + s_inc - ok;
+        if (ok != 0u) surv_tg[pos] = t_idx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 255u) n_surv_sh = base_out + sg_sum[7] + s_inc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint n_surv = n_surv_sh;
+
+    threadgroup float buf_v[512];
+    threadgroup int buf_i[512];
+    threadgroup int eq_i[512];
+    threadgroup atomic_uint n_gt_a;
+    threadgroup atomic_uint n_eq_a;
+    if (tid == 0u) {
+        atomic_store_explicit(&n_gt_a, 0u, memory_order_relaxed);
+        atomic_store_explicit(&n_eq_a, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint stride = uint(NT) * 32u;
+    for (uint iter_base = 0u; iter_base < uint(V); iter_base += stride) {
+        for (uint s0 = 0u; s0 < n_surv; s0 += 8u) {
+            uint s = s0 + sg;
+            if (s < n_surv) {
+                uint row = iter_base + surv_tg[s] * 32u + lane;
+                if (row < uint(V)) {
+                    float v = row_logits[row];
+                    if (v > tau) {
+                        uint pos = atomic_fetch_add_explicit(&n_gt_a, 1u, memory_order_relaxed);
+                        if (pos < 512u) {
+                            buf_v[pos] = v;
+                            buf_i[pos] = int(row);
+                        }
+                    } else if (v == tau) {
+                        uint pos = atomic_fetch_add_explicit(&n_eq_a, 1u, memory_order_relaxed);
+                        if (pos < 512u) {
+                            eq_i[pos] = int(row);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint n_gt = atomic_load_explicit(&n_gt_a, memory_order_relaxed);
+    uint n_eq = atomic_load_explicit(&n_eq_a, memory_order_relaxed);
+
+    threadgroup float top_v[K];
+    threadgroup int top_i[K];
+    if (tid < uint(K)) {
+        top_v[tid] = -INFINITY;
+        top_i[tid] = int(tid);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (n_gt <= 512u && (n_gt >= uint(K) || n_gt + n_eq <= 512u)) {
+        uint M = n_gt;
+        if (n_gt < uint(K)) {
+            for (uint i = tid; i < n_eq; i += 256u) {
+                buf_v[n_gt + i] = tau;
+                buf_i[n_gt + i] = eq_i[i];
+            }
+            M = n_gt + n_eq;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint idx = tid; idx < M; idx += 256u) {
+            float mv = buf_v[idx];
+            int mi = buf_i[idx];
+            uint rank = 0u;
+            for (uint j = 0u; j < M; ++j) {
+                float ov = buf_v[j];
+                int oi = buf_i[j];
+                if (ov > mv || (ov == mv && oi < mi)) {
+                    rank += 1u;
+                }
+            }
+            if (rank < uint(K)) {
+                top_v[rank] = mv;
+                top_i[rank] = mi;
+            }
+        }
+    } else {
+        uint prefix = 0u;
+        uint mask = 0u;
+        uint rem = uint(K);
+        for (int pass = 0; pass < 4; ++pass) {
+            uint shift = uint(24 - pass * 8);
+            atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint iter_base = 0u; iter_base < uint(V); iter_base += stride) {
+                for (uint s0 = 0u; s0 < n_surv; s0 += 8u) {
+                    uint s = s0 + sg;
+                    if (s < n_surv) {
+                        uint row = iter_base + surv_tg[s] * 32u + lane;
+                        if (row < uint(V)) {
+                            float fv = row_logits[row];
+                            if ((as_type<uint>(fv) & 0x7fffffffu) > 0x7f800000u) {
+                                fv = -INFINITY;
+                            }
+                            fv = (fv == 0.0f) ? 0.0f : fv;
+                            uint u = as_type<uint>(fv);
+                            uint key = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+                            if ((key & mask) == prefix) {
+                                atomic_fetch_add_explicit(&hist[(key >> shift) & 255u], 1u, memory_order_relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint c = atomic_load_explicit(&hist[255u - tid], memory_order_relaxed);
+            uint s_inc = simd_prefix_inclusive_sum(c);
+            if (lane == 31u) sg_sum[sg] = s_inc;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                uint v_sg = lane < 8u ? sg_sum[lane] : 0u;
+                uint p_sg = simd_prefix_exclusive_sum(v_sg);
+                if (lane < 8u) sg_sum[lane] = p_sg;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint tot_inc = s_inc + sg_sum[sg];
+            uint tot_exc = tot_inc - c;
+            if (tot_exc < rem && rem <= tot_inc) {
+                chosen_bucket = 255u - tid;
+                next_rem = rem - tot_exc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint b = chosen_bucket;
+            rem = next_rem;
+            prefix |= (b << shift);
+            mask |= (0xffu << shift);
+        }
+        uint u = (prefix & 0x80000000u) ? (prefix & 0x7fffffffu) : ~prefix;
+        float vk = as_type<float>(u);
+
+        if (tid == 0u) atomic_store_explicit(&n_gt_a, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint iter_base = 0u; iter_base < uint(V); iter_base += stride) {
+            for (uint s0 = 0u; s0 < n_surv; s0 += 8u) {
+                uint s = s0 + sg;
+                if (s < n_surv) {
+                    uint row = iter_base + surv_tg[s] * 32u + lane;
+                    if (row < uint(V)) {
+                        float v = row_logits[row];
+                        if (v > vk) {
+                            uint pos = atomic_fetch_add_explicit(&n_gt_a, 1u, memory_order_relaxed);
+                            if (pos < uint(K)) {
+                                buf_v[pos] = v;
+                                buf_i[pos] = int(row);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint n_strict = atomic_load_explicit(&n_gt_a, memory_order_relaxed);
+        if (tid < n_strict) {
+            float mv = buf_v[tid];
+            int mi = buf_i[tid];
+            uint rank = 0u;
+            for (uint j = 0u; j < n_strict; ++j) {
+                float ov = buf_v[j];
+                int oi = buf_i[j];
+                if (ov > mv || (ov == mv && oi < mi)) rank += 1u;
+            }
+            top_v[rank] = mv;
+            top_i[rank] = mi;
+        }
+        if (n_strict < uint(K)) {
+            uint need = uint(K) - n_strict;
+            threadgroup uint got_sh;
+            if (tid == 0u) got_sh = 0u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint iter_base = 0u; iter_base < uint(V); iter_base += stride) {
+                for (uint s0 = 0u; s0 < n_surv; s0 += 8u) {
+                    uint got_now = got_sh;
+                    if (got_now >= need) break;
+                    uint s = s0 + sg;
+                    uint row = (s < n_surv) ? (iter_base + surv_tg[s] * 32u + lane) : uint(V);
+                    uint hit = (row < uint(V) && row_logits[row] == vk) ? 1u : 0u;
+                    uint s_inc = simd_prefix_inclusive_sum(hit);
+                    if (lane == 31u) sg_sum[sg] = s_inc;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0u) {
+                        uint v_sg = lane < 8u ? sg_sum[lane] : 0u;
+                        uint p_sg = simd_prefix_exclusive_sum(v_sg);
+                        if (lane < 8u) sg_sum[lane] = p_sg;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    uint off = sg_sum[sg] + s_inc - hit;
+                    if (hit != 0u && got_now + off < need) {
+                        top_v[n_strict + got_now + off] = vk;
+                        top_i[n_strict + got_now + off] = int(row);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 255u) got_sh = got_now + sg_sum[7] + s_inc;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                if (got_sh >= need) break;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float glse = glse_sh;
+    float temp = cfg[0];
+    float top_p = cfg[1];
+    float min_p = cfg[2];
+    float u_draw = u_in[b_row];
+    float lp0 = (top_v[0] > -INFINITY && glse > -INFINITY) ? (top_v[0] - glse) : -INFINITY;
+    float min_thresh = (min_p > 0.0f) ? (lp0 + metal::log(min_p)) : -INFINITY;
+
+    threadgroup float sg_pr[2];
+    threadgroup float sg_qm[2];
+    threadgroup float sg_qs[2];
+    threadgroup float qc_sh[K];
+
+    float my_lp = -INFINITY;
+    float my_pr = 0.0f;
+    if (tid < uint(K)) {
+        float tv = top_v[tid];
+        if (tv > -INFINITY && glse > -INFINITY) {
+            my_lp = tv - glse;
+            my_pr = metal::exp(my_lp);
+        }
+    }
+    float pr_inc = simd_prefix_inclusive_sum(my_pr);
+    if (sg < 2u && lane == 31u) sg_pr[sg] = pr_inc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float cdf_exc = (pr_inc - my_pr) + ((sg == 1u) ? sg_pr[0] : 0.0f);
+
+    bool keep = (tid < uint(K));
+    if (top_p > 0.0f && top_p < 1.0f) {
+        keep = keep && (cdf_exc < top_p);
+    }
+    if (min_p > 0.0f) {
+        keep = keep && (my_lp >= min_thresh);
+    }
+    float scaled = (keep && my_lp > -INFINITY) ? (my_lp / temp) : -INFINITY;
+    float sm_max = simd_max(scaled);
+    if (sg < 2u && lane == 0u) sg_qm[sg] = sm_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gmax = metal::max(sg_qm[0], (uint(K) > 32u) ? sg_qm[1] : -INFINITY);
+    float ex = (scaled > -INFINITY && gmax > -INFINITY) ? metal::exp(scaled - gmax) : 0.0f;
+    float ex_sum = simd_sum(ex);
+    if (sg < 2u && lane == 0u) sg_qs[sg] = ex_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gsum = sg_qs[0] + ((uint(K) > 32u) ? sg_qs[1] : 0.0f);
+    float qc = (tid < uint(K) && gsum > 0.0f) ? (ex / gsum) : 0.0f;
+    uint out_base = b_row * uint(K);
+    if (tid < uint(K)) {
+        qc_sh[tid] = qc;
+        out_qc[out_base + tid] = qc;
+        out_v[out_base + tid] = top_v[tid];
+        out_i[out_base + tid] = top_i[tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float acc_p = 0.0f;
+        int picked = top_i[0];
+        int last_nz = top_i[0];
+        bool found = false;
+        for (uint j = 0u; j < uint(K); ++j) {
+            float p = qc_sh[j];
+            if (p > 0.0f) {
+                last_nz = top_i[j];
+                acc_p += p;
+                if (!found && acc_p > u_draw) {
+                    picked = top_i[j];
+                    found = true;
+                }
+            }
+        }
+        out_tok[b_row] = found ? picked : last_nz;
+    }
+"""
+
 
 @functools.cache
 def _markov_add_kernel():
@@ -1072,6 +1598,112 @@ def _fused_markov_argmax(
         output_shapes=[(1, 1)],
         output_dtypes=[mx.int32],
     )[0]
+
+
+@functools.cache
+def _markov_topk_lse_b_p1_kernel():
+    if not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="ds41_dspark_markov_topk_draw_b_p1_r256",
+        input_names=["m", "w2", "base_logits"],
+        output_names=["tmp_logits", "part_m", "part_s"],
+        source=_MARKOV_TOPK_LSE_B_P1_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.cache
+def _markov_topk_lse_b_p2_kernel():
+    if not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="ds41_dspark_markov_topk_draw_b_p2_r256",
+        input_names=["tmp_logits", "part_m", "part_s", "cfg", "u_in"],
+        output_names=["out_tok", "out_qc", "out_i", "out_v", "out_lse"],
+        source=_MARKOV_TOPK_LSE_B_P2_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def _fused_markov_topk_draw_batch(
+    w2_weight: mx.array,
+    base_rows: mx.array,
+    m_mat: mx.array,
+    k: int,
+    cfg: mx.array,
+    u_in: mx.array,
+):
+    """Batched (2 <= B <= 4) fused Markov projection + exact top-K + LSE + draw.
+
+    Returns ``(out_tok [B, 1], out_qc [B, k], out_i [B, k], out_v [B, k], out_lse [B, 1])``.
+    Falls back to float32 MLX ops when Metal is unavailable or default device is CPU.
+    """
+    B = int(base_rows.shape[0])
+    V = int(w2_weight.shape[0])
+    if not (2 <= B <= 4 and 1 <= k <= _SHARP_CAND_MAX_K and V >= k):
+        raise ValueError(
+            f"_fused_markov_topk_draw_batch requires 2 <= B <= 4, "
+            f"1 <= k <= {_SHARP_CAND_MAX_K}, V >= k (got B={B}, k={k}, V={V})"
+        )
+    if (
+        mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
+        or w2_weight.dtype != mx.bfloat16
+        or w2_weight.ndim != 2
+        or int(w2_weight.shape[1]) != 256
+        or m_mat.shape != (B, 256)
+        or _markov_topk_lse_b_p1_kernel() is None
+    ):
+        li = base_rows.astype(mx.float32) + (
+            m_mat.astype(mx.float32) @ w2_weight.astype(mx.float32).T
+        )
+        li = mx.where(mx.isnan(li), mx.array(-float("inf"), mx.float32), li)
+        lse = mx.logsumexp(li, axis=-1, keepdims=True)
+        order = mx.argsort(-li, axis=-1)[:, :k]
+        top_v = mx.take_along_axis(li, order, axis=-1)
+        top_i = order.astype(mx.int32)
+        lp = top_v - lse
+        pr = mx.exp(lp)
+        cdf_exc = mx.cumsum(pr, axis=-1) - pr
+        temp = cfg[0]
+        top_p = cfg[1]
+        min_p = cfg[2]
+        keep = mx.ones((B, k), dtype=mx.bool_)
+        keep = mx.where((top_p > 0.0) & (top_p < 1.0), keep & (cdf_exc < top_p), keep)
+        min_thresh = lp[:, :1] + mx.log(mx.maximum(min_p, mx.array(1e-38, mx.float32)))
+        keep = mx.where(min_p > 0.0, keep & (lp >= min_thresh), keep)
+        scaled = mx.where(
+            keep & (lp > -float("inf")), lp / temp, mx.array(-float("inf"), mx.float32)
+        )
+        qc = mx.softmax(scaled, axis=-1)
+        qc = mx.where(mx.isnan(qc), mx.zeros_like(qc), qc)
+        cdf = mx.cumsum(qc, axis=-1)
+        hit = (cdf > u_in.reshape(B, 1)) & (qc > 0.0)
+        idx_k = mx.arange(k, dtype=mx.int32)[None]
+        first_pos = mx.min(mx.where(hit, idx_k, mx.array(k, mx.int32)), axis=-1)
+        last_nz = mx.max(mx.where(qc > 0.0, idx_k, mx.array(0, mx.int32)), axis=-1)
+        pos = mx.where(first_pos < k, first_pos, last_nz)
+        out_tok = mx.take_along_axis(top_i, pos[:, None], axis=-1)
+        return out_tok, qc, top_i, top_v, lse
+
+    ntgs = min(_MARKOV_ARGMAX_MAX_TGS, (V + 31) // 32)
+    tmp_logits, pm, ps = _markov_topk_lse_b_p1_kernel()(
+        inputs=[m_mat, w2_weight, base_rows],
+        template=[("V", V), ("BS", B)],
+        grid=(ntgs * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(B, V), (B, ntgs), (B, ntgs)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    return _markov_topk_lse_b_p2_kernel()(
+        inputs=[tmp_logits, pm, ps, cfg, u_in],
+        template=[("V", V), ("NT", ntgs), ("K", k)],
+        grid=(256, B, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(B, 1), (B, k), (B, k), (B, k), (B, 1)],
+        output_dtypes=[mx.int32, mx.float32, mx.int32, mx.float32, mx.float32],
+    )
 
 
 def _fused_markov_topk_draw(
@@ -1317,6 +1949,21 @@ class DSparkV41Attention(v41.DeepseekV41Attention):
         else:
             kv_all = kv
 
+        sinks = self.attn_sink.astype(q.dtype)
+        if not self.training and v41._nax_sparse_decode_ok(q):
+            import mlx_kquant as kq
+
+            ep, ei = v41._records._win_empty(B, L, D, q.dtype)
+            wmask = (
+                None
+                if attn_mask is None
+                else mx.broadcast_to(
+                    attn_mask[:, 0], (B, L, int(kv_all.shape[2]))
+                )
+            )
+            return kq.sdpa_sparse_decode(
+                q, kv_all, ep, ei, self.scale, sinks=sinks, win_mask=wmask
+            )
         return v41.scaled_dot_product_attention(
             q,
             kv_all,
@@ -1324,7 +1971,7 @@ class DSparkV41Attention(v41.DeepseekV41Attention):
             cache=None,
             scale=self.scale,
             mask=attn_mask,
-            sinks=self.attn_sink.astype(q.dtype),
+            sinks=sinks,
         )
 
     def __call__(self, x, mask, caches, offset, streams, n_prep=0, pub=None):
@@ -1385,6 +2032,7 @@ class DeepseekV41DSparkDrafter(nn.Module):
 
     supports_greedy_draft_argmax = True
     supports_q_stash = True
+    supports_batch_stoch = True
     supports_deferred_row_cut = True
     supports_lazy_bonus = True
     prefer_requested_block_size = False
@@ -1470,9 +2118,15 @@ class DeepseekV41DSparkDrafter(nn.Module):
         object.__setattr__(self, "_stage_records", None)
         self._release_table(state[1])
 
-    def _run_stages_recorded(self, x: mx.array, counted):
+    def _run_stages_recorded(
+        self,
+        x: mx.array,
+        counted,
+        lm_slice: Optional[tuple[int, int]] = None,
+    ):
         """Run the 3 DSpark stages + collapse + norm + lm_head with direct
-        Metal replay across cache-independent segments, or return None."""
+        Metal replay across segments (or as one whole-drafter direct tape at
+        B == 1 when rings are at full window), or return None."""
         from gmlx.models.kq_levers import (
             RecordTable,
             has_lora,
@@ -1485,6 +2139,7 @@ class DeepseekV41DSparkDrafter(nn.Module):
         if v41_rec._BLOCKED[0]:
             self._release_stage_records()
             return None
+        batched = self._is_batched()
         if (
             self.training
             or not v41_rec.enabled()
@@ -1493,7 +2148,7 @@ class DeepseekV41DSparkDrafter(nn.Module):
             or not mx.metal.is_available()
             or not self.stages
             or len(self._cache) != len(self.stages)
-            or self._is_batched()
+            or (batched and counted is not None)
             or any(
                 has_lora(s.block)
                 or s.block.ffn.gate.hash
@@ -1503,9 +2158,41 @@ class DeepseekV41DSparkDrafter(nn.Module):
             )
         ):
             return None
-        off0 = int(self._cache[0].offset)
-        if any(int(c.offset) != off0 for c in self._cache[1:]):
+
+        B, L = int(x.shape[0]), int(x.shape[1])
+        h_probe = mx.broadcast_to(x[:, :, None, :], (B, L, 4, x.shape[2]))
+        use_m1 = self.stages[0].block.attn_hc.m1_fused_ok(h_probe)
+        use_wide = (
+            not use_m1 and self.stages[0].block.attn_hc.wide_fused_ok(h_probe)
+        )
+        if not use_m1 and not use_wide:
             return None
+
+        if batched:
+            off_raw = self._cache[0].offset
+            if not isinstance(off_raw, mx.array) or off_raw.shape != (B,):
+                return None
+            # Verify all stages share the same per-row offsets.
+            off_list = [int(c.offset) for c in self._cache[0].rows]
+            for sc in self._cache[1:]:
+                if [int(c.offset) for c in sc.rows] != off_list:
+                    return None
+            pos_at = mx.contiguous(
+                off_raw if off_raw.dtype == mx.int32 else off_raw.astype(mx.int32)
+            )
+            dead_i32 = None
+            off0 = None
+        else:
+            off0 = int(self._cache[0].offset)
+            if any(int(c.offset) != off0 for c in self._cache[1:]):
+                return None
+            if counted is not None:
+                dead, _ = counted
+                dead_i32 = _scalar_i32(dead)
+                pos_at = mx.array(off0, dtype=mx.int32) - dead_i32
+            else:
+                dead_i32 = None
+                pos_at = mx.array(off0, dtype=mx.int32)
 
         epoch = v41_rec._EPOCH[0]
         blocks = [s.block for s in self.stages]
@@ -1544,8 +2231,7 @@ class DeepseekV41DSparkDrafter(nn.Module):
         if controls_on(dicts):
             return None
 
-        B, L = int(x.shape[0]), int(x.shape[1])
-        key = (B, L, x.dtype)
+        key = (B, L, x.dtype, pos_at.ndim, use_m1, lm_slice)
         segs = table.get(key)
         if segs is None:
             # First call runs plain so lazy caches and probes settle.
@@ -1571,13 +2257,6 @@ class DeepseekV41DSparkDrafter(nn.Module):
             segs = table[key] = {"_p0": p0_const}
 
         p0_const = segs["_p0"]
-        if counted is not None:
-            dead, _ = counted
-            dead_i32 = _scalar_i32(dead)
-            pos_at = mx.array(off0, dtype=mx.int32) - dead_i32
-        else:
-            dead_i32 = None
-            pos_at = mx.array(off0, dtype=mx.int32)
 
         def _seg(name, ins: list, build):
             rec = segs.get(name)
@@ -1599,6 +2278,123 @@ class DeepseekV41DSparkDrafter(nn.Module):
                 segs[name] = made if made is not None else "built"
             return outs
 
+        # Single-tape whole-drafter direct replay at B == 1 when every stage
+        # ring is a full-window BufferedRotatingKVCache on NAX SDPA (eliminates
+        # all 3 inter-stage Python/MLX breaks).
+        if (
+            not batched
+            and use_m1
+            and all(blk.attn.head_dim == 512 for blk in blocks)
+            and L <= 16
+            and v41._v4._sparse_kernel_ok()
+            and v41._nax_sparse_decode_ok(
+                mx.zeros((1, 1, 1, 512), dtype=x.dtype)
+            )
+            and all(
+                isinstance(c, BufferedRotatingKVCache)
+                and c.keys is not None
+                and c.keys.dtype == x.dtype
+                and int(getattr(c, "keep", 0) or 0) == 0
+                and int(c.max_size) == int(self._cache[0].max_size)
+                for c in self._cache
+            )
+        ):
+            win = int(self._cache[0].max_size) - 1
+            caps = tuple(int(c.keys.shape[2]) for c in self._cache)
+            if counted is None and all(int(c._idx) >= win for c in self._cache):
+                import mlx_kquant as kq
+
+                ep, ei = v41_rec._win_empty(1, L, 512, x.dtype)
+                arange_win = segs.get(("_ar", win))
+                if arange_win is None:
+                    arange_win = mx.arange(win, dtype=mx.int32)
+                    mx.eval(arange_win)
+                    segs[("_ar", win)] = arange_win
+                lo_arrs = [
+                    mx.array(int(c._idx) - win, dtype=mx.int32)
+                    for c in self._cache
+                ]
+                w_ins = [
+                    x,
+                    p0_const,
+                    pos_at,
+                    *[c.keys for c in self._cache],
+                    *lo_arrs,
+                ]
+                n_stg = len(blocks)
+
+                def _whole_dspark(*args):
+                    x_in, p0_in, at_in = args[0], args[1], args[2]
+                    k_bufs = args[3 : 3 + n_stg]
+                    los = args[3 + n_stg : 3 + 2 * n_stg]
+                    h_cur = mx.contiguous(
+                        mx.broadcast_to(
+                            x_in[:, :, None, :],
+                            (x_in.shape[0], x_in.shape[1], 4, x_in.shape[2]),
+                        )
+                    )
+                    b0_l = blocks[0]
+                    mr, ssq = b0_l.attn_hc.front_m1(h_cur)
+                    ax, apre_l, apost_l, acomb_l = b0_l.attn_hc.lag_collapse_m1(
+                        h_cur, mr, ssq, b0_l.attn_norm.weight, p0_in
+                    )
+                    q_l, kv_l = b0_l.attn.front_dspark(ax, at_in)
+                    rk = mx.take(k_bufs[0], arange_win + los[0], axis=2)
+                    kv_all = mx.concatenate([rk, kv_l], axis=2)
+                    raw_l = kq.sdpa_sparse_decode(
+                        q_l,
+                        kv_all,
+                        ep,
+                        ei,
+                        b0_l.attn.scale,
+                        sinks=b0_l.attn.attn_sink.astype(q_l.dtype),
+                    )
+                    for si in range(1, n_stg):
+                        pb = blocks[si - 1]
+                        cb = blocks[si]
+                        ax = pb.attn.epilogue(raw_l, at_in)
+                        hm, (xf, fpr, fpo, fcb) = pb.ffn_hc.fused_lag_expand(
+                            (ax, h_cur, apost_l, acomb_l),
+                            pb.ffn_norm.weight,
+                            apre_l,
+                        )
+                        y = pb.ffn(xf, None, None)
+                        h_cur, (xa, apre_l, apost_l, acomb_l) = (
+                            cb.attn_hc.fused_lag_expand(
+                                (y, hm, fpo, fcb), cb.attn_norm.weight, fpr
+                            )
+                        )
+                        q_l, kv_l = cb.attn.front_dspark(xa, at_in)
+                        rk = mx.take(k_bufs[si], arange_win + los[si], axis=2)
+                        kv_all = mx.concatenate([rk, kv_l], axis=2)
+                        raw_l = kq.sdpa_sparse_decode(
+                            q_l,
+                            kv_all,
+                            ep,
+                            ei,
+                            cb.attn.scale,
+                            sinks=cb.attn.attn_sink.astype(q_l.dtype),
+                        )
+                    lb = blocks[-1]
+                    ax = lb.attn.epilogue(raw_l, at_in)
+                    hm, (xf, fpr, fpo, fcb) = lb.ffn_hc.fused_lag_expand(
+                        (ax, h_cur, apost_l, acomb_l),
+                        lb.ffn_norm.weight,
+                        apre_l,
+                    )
+                    y = lb.ffn(xf, None, None)
+                    hl = hc_expand_m1(y, hm, fpo, fcb)
+                    hc_res = v41_rec._hc_collapse_4(hl, fpr)
+                    hid_in = (
+                        hc_res
+                        if lm_slice is None
+                        else hc_res[:, lm_slice[0] : lm_slice[0] + lm_slice[1]]
+                    )
+                    return [hc_res, lm_head(self.norm(hid_in))]
+
+                hc_out, logits = _seg(("whole_dspark", caps), w_ins, _whole_dspark)
+                return hc_out, logits
+
         b0 = blocks[0]
 
         def front_0(x_in, p0_in, at_in):
@@ -1608,7 +2404,9 @@ class DeepseekV41DSparkDrafter(nn.Module):
                     (x_in.shape[0], x_in.shape[1], 4, x_in.shape[2]),
                 )
             )
-            mr, ssq = b0.attn_hc.front_m1(h0)
+            mr, ssq = (
+                b0.attn_hc.front_m1(h0) if use_m1 else b0.attn_hc.front_wide(h0)
+            )
             ax, apre, apost, acomb = b0.attn_hc.lag_collapse_m1(
                 h0, mr, ssq, b0.attn_norm.weight, p0_in
             )
@@ -1626,12 +2424,24 @@ class DeepseekV41DSparkDrafter(nn.Module):
 
             def boundary(raw_in, hp, pr, po, cb, at_in, p=prev_b, c=cur_b):
                 ax = p.attn.epilogue(raw_in, at_in)
-                hm, (xf, fpr, fpo, fcb) = p.ffn_hc.fused_lag_expand(
-                    (ax, hp, po, cb), p.ffn_norm.weight, pr
+                hm, (xf, fpr, fpo, fcb) = (
+                    p.ffn_hc.fused_lag_expand(
+                        (ax, hp, po, cb), p.ffn_norm.weight, pr
+                    )
+                    if use_m1
+                    else p.ffn_hc.fused_lag_expand_wide(
+                        (ax, hp, po, cb), p.ffn_norm.weight, pr
+                    )
                 )
                 y = p.ffn(xf, None, None)
-                hn, (xa, npr, npo, ncb) = c.attn_hc.fused_lag_expand(
-                    (y, hm, fpo, fcb), c.attn_norm.weight, fpr
+                hn, (xa, npr, npo, ncb) = (
+                    c.attn_hc.fused_lag_expand(
+                        (y, hm, fpo, fcb), c.attn_norm.weight, fpr
+                    )
+                    if use_m1
+                    else c.attn_hc.fused_lag_expand_wide(
+                        (y, hm, fpo, fcb), c.attn_norm.weight, fpr
+                    )
                 )
                 qi, kvi = c.attn.front_dspark(xa, at_in)
                 return [hn, npr, npo, ncb, qi, kvi]
@@ -1645,13 +2455,24 @@ class DeepseekV41DSparkDrafter(nn.Module):
 
         def close_head(raw_in, hp, pr, po, cb, at_in):
             ax = last_b.attn.epilogue(raw_in, at_in)
-            hm, (xf, fpr, fpo, fcb) = last_b.ffn_hc.fused_lag_expand(
-                (ax, hp, po, cb), last_b.ffn_norm.weight, pr
+            hm, (xf, fpr, fpo, fcb) = (
+                last_b.ffn_hc.fused_lag_expand(
+                    (ax, hp, po, cb), last_b.ffn_norm.weight, pr
+                )
+                if use_m1
+                else last_b.ffn_hc.fused_lag_expand_wide(
+                    (ax, hp, po, cb), last_b.ffn_norm.weight, pr
+                )
             )
             y = last_b.ffn(xf, None, None)
             hl = hc_expand_m1(y, hm, fpo, fcb)
             hc_out = v41_rec._hc_collapse_4(hl, fpr)
-            hid_rows = self.norm(hc_out)
+            hid_in = (
+                hc_out
+                if lm_slice is None
+                else hc_out[:, lm_slice[0] : lm_slice[0] + lm_slice[1]]
+            )
+            hid_rows = self.norm(hid_in)
             logits = lm_head(hid_rows)
             return [hc_out, logits]
 
@@ -2001,19 +2822,9 @@ class DeepseekV41DSparkDrafter(nn.Module):
         )
         floor = self._cut_floor(not greedy and need_logs)
         if stoch:
-            from gmlx.spec.speculative import _STOCH_DRAFT
+            from gmlx.spec.speculative import _stoch_draft_cfg
 
-            sharp_cfg = _STOCH_DRAFT
-            if not os.environ.get("GMLX_MTP_DRAFT_SHARP"):
-                t_tgt = getattr(sampler, "temperature", None)
-                if (
-                    isinstance(t_tgt, (int, float))
-                    and not isinstance(t_tgt, bool)
-                    and math.isfinite(t_tgt)
-                    and t_tgt > 0.0
-                ):
-                    d_temp = max(0.1, min(float(t_tgt), max(0.75 * float(t_tgt), 0.35)))
-                    sharp_cfg = (d_temp, sharp_cfg[1], sharp_cfg[2], sharp_cfg[3])
+            sharp_cfg = _stoch_draft_cfg(sampler)
         else:
             sharp_cfg = None
 
@@ -2164,55 +2975,130 @@ class DeepseekV41DSparkDrafter(nn.Module):
         )
 
         x = self._input_embed(ids)
-        h = mx.contiguous(
-            mx.broadcast_to(
-                x[:, :, None, :],
-                (B, rows, self._hc_mult, x.shape[2]),
+        rec_pair = None
+        if v41._hc_fused_route() and x.dtype in (mx.float16, mx.bfloat16):
+            rec_pair = self._run_stages_recorded(
+                x, None, lm_slice=(i_beg, want)
             )
-        )
-        pre_mix = mx.zeros((B, rows, self._hc_mult), dtype=mx.float32)
-        pre_mix[:, :, 0] = 1.0
-        fused = (
-            v41._hc_fused_route()
-            and x.dtype in (mx.float16, mx.bfloat16)
-            and self.stages[0].block.attn_hc.m1_fused_ok(h)
-        )
-        wide_fused = (
-            not fused
-            and v41._hc_fused_route()
-            and x.dtype in (mx.float16, mx.bfloat16)
-            and self.stages[0].block.attn_hc.wide_fused_ok(h)
-        )
-        carry = None
-        streams = v41.SharedStreams()
-        for stage, c in zip(self.stages, self._cache):
-            caches = (c, None, None)
-            if fused:
-                h, pre_mix, carry = stage.block.fused_step(
-                    h, pre_mix, carry, None, caches, c.offset, streams, ids, None
+        if rec_pair is not None:
+            hc_out, logits = rec_pair
+        else:
+            h = mx.contiguous(
+                mx.broadcast_to(
+                    x[:, :, None, :],
+                    (B, rows, self._hc_mult, x.shape[2]),
                 )
-            elif wide_fused:
-                carry_box = [carry]
-                h, pre_mix = stage.block._wide_step(
-                    h, pre_mix, None, caches, c.offset, streams, ids, None,
-                    carry=carry_box,
-                )
-                carry = carry_box[0]
-            else:
-                h, pre_mix = stage.block(
-                    h, pre_mix, None, caches, c.offset, streams, ids, None
-                )
-        if carry is not None:
-            h = hc_expand_m1(*carry)
+            )
+            pre_mix = mx.zeros((B, rows, self._hc_mult), dtype=mx.float32)
+            pre_mix[:, :, 0] = 1.0
+            fused = (
+                v41._hc_fused_route()
+                and x.dtype in (mx.float16, mx.bfloat16)
+                and self.stages[0].block.attn_hc.m1_fused_ok(h)
+            )
+            wide_fused = (
+                not fused
+                and v41._hc_fused_route()
+                and x.dtype in (mx.float16, mx.bfloat16)
+                and self.stages[0].block.attn_hc.wide_fused_ok(h)
+            )
+            carry = None
+            streams = v41.SharedStreams()
+            for stage, c in zip(self.stages, self._cache):
+                caches = (c, None, None)
+                if fused:
+                    h, pre_mix, carry = stage.block.fused_step(
+                        h, pre_mix, carry, None, caches, c.offset, streams, ids, None
+                    )
+                elif wide_fused:
+                    carry_box = [carry]
+                    h, pre_mix = stage.block._wide_step(
+                        h, pre_mix, None, caches, c.offset, streams, ids, None,
+                        carry=carry_box,
+                    )
+                    carry = carry_box[0]
+                else:
+                    h, pre_mix = stage.block(
+                        h, pre_mix, None, caches, c.offset, streams, ids, None
+                    )
+            if carry is not None:
+                h = hc_expand_m1(*carry)
 
-        hc_out = v41._hc_collapse(h, pre_mix)
-        hid_rows = self.norm(hc_out[:, i_beg : i_beg + want])
-        logits = self._lm_head_fn(hid_rows)
+            hc_out = v41._hc_collapse(h, pre_mix)
+            hid_rows = self.norm(hc_out[:, i_beg : i_beg + want])
+            logits = self._lm_head_fn(hid_rows)
 
         floor = self._cut_floor(False) if want > 1 else 0.0
+        stoch = not greedy and stash is not None and stash.q is not None
+        sharp_cfg = None
+        if stoch:
+            from gmlx.spec.speculative import _stoch_draft_cfg
+
+            sharp_cfg = _stoch_draft_cfg(sampler)
+        elif not greedy and sampler is not None:
+            t_s = getattr(sampler, "temperature", None)
+            k_s = getattr(sampler, "top_k", 0)
+            p_s = getattr(sampler, "top_p", 1.0)
+            mp_s = getattr(sampler, "min_p", 0.0)
+            sp_d = getattr(sampler, "gmlx_sampling_params", None)
+            if t_s is None and isinstance(sp_d, dict):
+                t_s = sp_d.get("temp")
+                k_s = sp_d.get("top_k", 0)
+                p_s = sp_d.get("top_p", 1.0)
+                mp_s = sp_d.get("min_p", 0.0)
+            if (
+                isinstance(t_s, (int, float))
+                and not isinstance(t_s, bool)
+                and math.isfinite(t_s)
+                and t_s > 0.0
+            ):
+                kk = (
+                    int(k_s)
+                    if isinstance(k_s, int)
+                    and not isinstance(k_s, bool)
+                    and 0 < k_s <= _SHARP_CAND_MAX_K
+                    else _SHARP_CAND_MAX_K
+                )
+                pf = (
+                    float(p_s)
+                    if isinstance(p_s, (int, float))
+                    and not isinstance(p_s, bool)
+                    and math.isfinite(p_s)
+                    and p_s > 0.0
+                    else 1.0
+                )
+                mpf = (
+                    float(mp_s)
+                    if isinstance(mp_s, (int, float))
+                    and not isinstance(mp_s, bool)
+                    and math.isfinite(mp_s)
+                    and mp_s >= 0.0
+                    else 0.0
+                )
+                sharp_cfg = (float(t_s), kk, pf, mpf)
+
+        vocab = int(logits.shape[-1])
+        can_fused_topk = (
+            sharp_cfg is not None
+            and float(sharp_cfg[0]) > 0.0
+            and 0 < int(sharp_cfg[1]) <= _SHARP_CAND_MAX_K
+            and vocab >= _spec_topk.HIER_MIN_V
+        )
+        batched_conf = (
+            floor > 0.0
+            and type(self.confidence_proj) is nn.Linear
+            and "bias" not in self.confidence_proj
+        )
+        draw_cfg = u_draws = None
+        if can_fused_topk:
+            temp, _, top_p, min_p = sharp_cfg
+            draw_cfg = mx.array([temp, top_p, min_p], dtype=mx.float32)
+            u_draws = mx.random.uniform(shape=(want, B), dtype=mx.float32)
+
         prev = ids[:, :1]
         drafts: List[mx.array] = []
         conf_steps: List[mx.array] = []
+        m_steps: List[mx.array] = []
         fused_m: Optional[bool] = None
         w2_weight = None
         for step in range(want):
@@ -2222,37 +3108,77 @@ class DeepseekV41DSparkDrafter(nn.Module):
                 fused_m = 2 <= B <= 4 and _fused_markov_ok(self.markov_w2, logits, m)
                 w2_weight = self.markov_w2.weight if fused_m else None
             if floor > 0.0:
-                feat = mx.concatenate(
-                    [hc_out[:, pos].astype(mx.float32), m.astype(mx.float32)],
-                    axis=-1,
-                )
-                conf_steps.append(self.confidence_proj(feat).reshape(B, 1))
+                if batched_conf:
+                    m_steps.append(m[:, None, :])
+                else:
+                    feat = mx.concatenate(
+                        [hc_out[:, pos].astype(mx.float32), m.astype(mx.float32)],
+                        axis=-1,
+                    )
+                    conf_steps.append(self.confidence_proj(feat).reshape(B, 1))
             if greedy and fused_m:
                 tok = _fused_markov_argmax_batch(
                     w2_weight, logits[:, step], m
                 ).astype(token_dtype)
                 drafts.append(tok)
+            elif can_fused_topk and fused_m:
+                tok, qc, top_i, _, _ = _fused_markov_topk_draw_batch(
+                    w2_weight,
+                    logits[:, step],
+                    m,
+                    int(sharp_cfg[1]),
+                    draw_cfg,
+                    u_draws[step],
+                )
+                tok = tok.astype(token_dtype)
+                if stoch:
+                    stash.q.append([
+                        SparseQRow(qc[bi], top_i[bi], vocab) for bi in range(B)
+                    ])
+                drafts.append(tok)
             else:
                 li = logits[:, step].astype(mx.float32) + self.markov_w2(m).astype(
                     mx.float32
                 )
-                tok = (
-                    mx.argmax(li, axis=-1).astype(token_dtype)
-                    if greedy
-                    else self._pick(li, sampler, False).astype(token_dtype)
-                )
+                if greedy:
+                    tok = mx.argmax(li, axis=-1).astype(token_dtype)
+                elif stoch:
+                    row_toks = []
+                    step_q = []
+                    for bi in range(B):
+                        t_bi, q_bi = _sharp_draw_sparse(li[bi : bi + 1], *sharp_cfg)
+                        row_toks.append(t_bi.reshape(1, 1))
+                        step_q.append(q_bi)
+                    stash.q.append(step_q)
+                    tok = mx.concatenate(row_toks, axis=0).astype(token_dtype)
+                else:
+                    tok = self._pick(li, sampler, False).astype(token_dtype)
                 drafts.append(tok[:, None] if tok.ndim == 1 else tok)
             prev = drafts[-1].astype(mx.int32)
 
         out = mx.concatenate(drafts, axis=1)
         if floor <= 0.0:
             return out
-        conf_mat = mx.concatenate(conf_steps, axis=1)
+        if batched_conf:
+            cw = self.confidence_proj.weight.astype(mx.float32)
+            conf_h = (
+                hc_out[:, i_beg : i_beg + want].astype(mx.float32)
+                @ cw[:, : self._hidden].T
+            ).reshape(B, want)
+            conf_m = (
+                mx.concatenate(m_steps, axis=1).astype(mx.float32)
+                @ cw[:, self._hidden :].T
+            ).reshape(B, want)
+            conf_mat = conf_h + conf_m
+        else:
+            conf_mat = mx.concatenate(conf_steps, axis=1)
         lp = mx.max(-mx.logaddexp(0.0, -conf_mat), axis=0)
         keep = rows_over_floor(lp, floor)
         mx.eval(out, keep)
         kept = max(1, min(int(keep.item()), want))
-        _note_cut_draft(stash, out, kept)
+        if stash is not None:
+            stash.cut = None
+        _trim_stash(stash, kept)
         return out[:, :kept]
 
     def accept_verified_tokens(

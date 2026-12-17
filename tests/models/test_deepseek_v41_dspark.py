@@ -735,15 +735,18 @@ def test_dspark_adaptive_stochastic_proposal_sharpness(monkeypatch):
     drafter._confidence_tau = 0.0
 
     seen_temps = []
+    seen_ks = []
     orig_sharp = dsp_mod._sharp_draw_sparse
 
     def spy_sharp(row, temp, top_k, top_p, min_p=0.0):
         seen_temps.append(temp)
+        seen_ks.append(top_k)
         return orig_sharp(row, temp, top_k, top_p, min_p)
 
     class _DummySampler:
-        def __init__(self, temperature):
+        def __init__(self, temperature, top_k=0):
             self.temperature = temperature
+            self.top_k = top_k
 
         def __call__(self, logits):
             return mx.argmax(logits, axis=-1)
@@ -752,27 +755,33 @@ def test_dspark_adaptive_stochastic_proposal_sharpness(monkeypatch):
     monkeypatch.delenv("GMLX_MTP_DRAFT_SHARP", raising=False)
 
     seen_temps.clear()
+    seen_ks.clear()
     drafter.draft_block(
         bonus, hid[:, -1:], None, 3, _DummySampler(1.0), greedy=False,
         stash=DraftStash(q=[]),
     )
-    assert seen_temps and abs(seen_temps[0] - 0.75) < 1e-6
+    assert seen_temps and abs(seen_temps[0] - 0.85) < 1e-6
+    assert seen_ks and seen_ks[0] == 64
 
     seen_temps.clear()
+    seen_ks.clear()
     drafter.draft_block(
         bonus, hid[:, -1:], None, 3, _DummySampler(0.3), greedy=False,
         stash=DraftStash(q=[]),
     )
     assert seen_temps and abs(seen_temps[0] - 0.3) < 1e-6
+    assert seen_ks and seen_ks[0] == 20
 
     # Explicit env override wins over adaptive scaling.
-    monkeypatch.setenv("GMLX_MTP_DRAFT_SHARP", "0.6:20:0.95")
+    monkeypatch.setenv("GMLX_MTP_DRAFT_SHARP", "0.55:16:0.95")
     seen_temps.clear()
+    seen_ks.clear()
     drafter.draft_block(
         bonus, hid[:, -1:], None, 3, _DummySampler(0.3), greedy=False,
         stash=DraftStash(q=[]),
     )
-    assert seen_temps and abs(seen_temps[0] - 0.6) < 1e-6
+    assert seen_temps and abs(seen_temps[0] - 0.55) < 1e-6
+    assert seen_ks and seen_ks[0] == 16
 
 
 @pytest.mark.parametrize("ratio,lookback", [(1, False), (2, False), (4, True)])
@@ -1394,3 +1403,358 @@ def test_fused_markov_argmax_batch_matches_reference(B):
                 mx.zeros((2, 0), dtype=mx.bfloat16),
                 m_zero,
             )
+
+
+@pytest.mark.parametrize("B", [2, 3, 4])
+def test_fused_markov_topk_draw_batch_matches_reference(B):
+    """Batched fused Markov top-k draw kernel matches float32 dense _pq_probs
+    across multi-stride V and exact ties, and guards invalid B/K/V."""
+    import numpy as np
+
+    from gmlx.models.deepseek_v41.dspark import _fused_markov_topk_draw_batch
+    from gmlx.spec.speculative import _pq_probs
+
+    mx.random.seed(211 + B)
+    for V, top_k, temp, top_p, min_p in (
+        (1029, 20, 0.85, 0.95, 0.0),
+        (24576, 64, 1.0, 0.9, 0.02),
+    ):
+        w2 = (mx.random.normal((V, 256)) * 0.2).astype(mx.bfloat16)
+        base = (mx.random.normal((B, V)) * 2.0).astype(mx.bfloat16)
+        m = (mx.random.normal((B, 256)) * 0.5).astype(mx.bfloat16)
+        cfg = mx.array([temp, top_p, min_p], dtype=mx.float32)
+        u = mx.random.uniform(shape=(B,), dtype=mx.float32)
+        mx.eval(w2, base, m, cfg, u)
+
+        toks, out_qc, out_i, out_v, out_lse = _fused_markov_topk_draw_batch(
+            w2, base, m, top_k, cfg, u
+        )
+        ref_logits = (
+            base.astype(mx.float32)
+            + m.astype(mx.float32) @ w2.astype(mx.float32).T
+        )
+        ref_q = np.array(_pq_probs(ref_logits, temp, top_k, top_p, min_p=min_p))
+        ref_lse = np.array(mx.logsumexp(ref_logits, axis=-1, keepdims=True))
+        mx.eval(toks, out_qc, out_i, out_v, out_lse)
+        assert toks.shape == (B, 1)
+        assert out_qc.shape == (B, top_k)
+        assert out_i.shape == (B, top_k)
+        np.testing.assert_allclose(np.array(out_lse), ref_lse, atol=2e-3)
+        for b in range(B):
+            dense = np.zeros(V, dtype=np.float32)
+            idx_b = np.array(out_i[b])
+            qc_b = np.array(out_qc[b])
+            dense[idx_b] = qc_b
+            np.testing.assert_allclose(dense, ref_q[b], atol=2e-4)
+            t = int(toks[b, 0].item())
+            assert ref_q[b, t] > 0.0
+
+    # Adversarial all-tie case hits the 4-pass radix fallback cleanly.
+    w_zero = mx.zeros((128, 256), dtype=mx.bfloat16)
+    m_zero = mx.zeros((B, 256), dtype=mx.bfloat16)
+    base_tie = mx.full((B, 128), 3.0, dtype=mx.bfloat16)
+    cfg_tie = mx.array([1.0, 1.0, 0.0], dtype=mx.float32)
+    u_tie = mx.full((B,), 0.25, dtype=mx.float32)
+    toks_tie, qc_tie, i_tie, _, _ = _fused_markov_topk_draw_batch(
+        w_zero, base_tie, m_zero, 16, cfg_tie, u_tie
+    )
+    mx.eval(toks_tie, qc_tie, i_tie)
+    for b in range(B):
+        assert np.array(i_tie[b]).tolist() == list(range(16))
+        np.testing.assert_allclose(np.array(qc_tie[b]), np.full(16, 1.0 / 16.0), atol=1e-5)
+
+    if B == 2:
+        with pytest.raises(ValueError, match="2 <= B <= 4"):
+            _fused_markov_topk_draw_batch(
+                w_zero,
+                mx.zeros((1, 128), dtype=mx.bfloat16),
+                mx.zeros((1, 256), dtype=mx.bfloat16),
+                16,
+                cfg_tie,
+                mx.zeros((1,), dtype=mx.float32),
+            )
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize("zero_payload", [True, False])
+def test_ds4_batch_pooling_trim_rows_fast_paths_match_scalar(ratio, zero_payload):
+    """Vectorized DS4BatchPoolingCache.trim_rows (ratio=1, ratio=2, zero-width
+    idx_pool) matches per-row scalar DS4PoolingCache.trim on ragged rollbacks."""
+    import numpy as np
+
+    from gmlx.models.deepseek_v4.cache import DS4BatchPoolingCache, DS4PoolingCache
+
+    mx.random.seed(307 + ratio * 10 + int(zero_payload))
+    D1 = 0 if zero_payload else 8
+    D2 = 0 if zero_payload else 4
+    lens = [15, 11]
+    max_len = max(lens)
+    lp = [max_len - n for n in lens]
+    seqs_kv = [mx.random.normal((1, n, D1), dtype=mx.float32) for n in lens]
+    seqs_g = [mx.random.normal((1, n, D2), dtype=mx.float32) for n in lens]
+    pad_kv = mx.concatenate(
+        [mx.concatenate([mx.zeros((1, p, D1)), s], axis=1) if p else s for p, s in zip(lp, seqs_kv)],
+        axis=0,
+    )
+    pad_g = mx.concatenate(
+        [mx.concatenate([mx.zeros((1, p, D2)), s], axis=1) if p else s for p, s in zip(lp, seqs_g)],
+        axis=0,
+    )
+    bc = DS4BatchPoolingCache(ratio, lookback=False, left_padding=lp)
+    scalars = [DS4PoolingCache(ratio, lookback=False) for _ in lens]
+
+    def _feed(cache, kv, g, off):
+        r_kv, _, _ = cache.accumulate_windows(kv, g, off)
+        if r_kv.shape[1] > 0:
+            n_win = r_kv.shape[1] // ratio
+            px = r_kv.reshape(kv.shape[0], n_win, ratio, D1).mean(axis=2)
+            cache.update_and_fetch(px)
+
+    _feed(bc, pad_kv, pad_g, mx.array([-p for p in lp], dtype=mx.int32))
+    for sc, kv, g in zip(scalars, seqs_kv, seqs_g):
+        _feed(sc, kv, g, 0)
+
+    # Append 4 verify tokens (stashing undo), then ragged trim [3, 1], then [1, 2].
+    for step_l, trims in ((4, [3, 1]), (2, [1, 2])):
+        step_kv = mx.random.normal((2, step_l, D1), dtype=mx.float32)
+        step_g = mx.random.normal((2, step_l, D2), dtype=mx.float32)
+        bc._arm_mtp_undo = True
+        _feed(bc, step_kv, step_g, mx.array(bc._processed, dtype=mx.int32))
+        for i, sc in enumerate(scalars):
+            sc._arm_mtp_undo = True
+            sc_proc = sc.size() * ratio + sc.remainder
+            _feed(sc, step_kv[i : i + 1], step_g[i : i + 1], sc_proc)
+        got_t = bc.trim_rows(trims)
+        ref_t = [sc.trim(n) for sc, n in zip(scalars, trims)]
+        assert got_t == ref_t
+        assert bc._processed == [sc.size() * ratio + sc.remainder for sc in scalars]
+        assert bc.remainder == [sc.remainder for sc in scalars]
+        for i, sc in enumerate(scalars):
+            ex = bc.extract(i)
+            assert ex.size() == sc.size()
+            assert ex.remainder == sc.remainder
+            if sc.size() > 0 and D1 > 0:
+                np.testing.assert_allclose(
+                    np.array(ex.pooled), np.array(sc.pooled), atol=1e-5
+                )
+            if sc.remainder > 0 and D1 > 0:
+                np.testing.assert_allclose(
+                    np.array(ex.buf_kv[:, : ex.remainder]),
+                    np.array(sc.buf_kv[:, : sc.remainder]),
+                    atol=1e-5,
+                )
+
+
+def test_batch_rotating_trim_rows_preserves_host_rows(monkeypatch):
+    """BatchRotatingKVCache.trim_rows keeps HostRow metadata intact (no GPU
+    .tolist() sync) and skips mx.roll on zero-width V."""
+    from gmlx.cache.host_rows import _HELD
+    from gmlx.cache.kv_cache import BatchRotatingKVCache, set_undo_armed
+
+    mx.random.seed(401)
+    bc = BatchRotatingKVCache(max_size=8, left_padding=[2, 0])
+    bc.update_and_fetch(
+        mx.random.normal((2, 1, 10, 6)), mx.zeros((2, 1, 10, 0))
+    )
+    held = _HELD.get(bc)
+    assert held is not None
+    assert held["offset"][0] is bc.__dict__["offset"]
+    assert held["left_padding"][0] is bc.__dict__["left_padding"]
+
+    roll_calls = []
+    orig_roll = mx.roll
+
+    def spy_roll(x, *a, **k):
+        roll_calls.append(tuple(x.shape))
+        return orig_roll(x, *a, **k)
+
+    monkeypatch.setattr(mx, "roll", spy_roll)
+
+    # Append 3 verify tokens while armed for undo, then ragged trim [2, 1].
+    k_step = mx.random.normal((2, 1, 3, 6))
+    v_step = mx.zeros((2, 1, 3, 0))
+    set_undo_armed(True)
+    try:
+        bc.update_and_fetch(k_step, v_step)
+    finally:
+        set_undo_armed(False)
+    assert bc.trim_rows([2, 1]) == [2, 1]
+    held = _HELD.get(bc)
+    assert held is not None
+    assert held["offset"][0] is bc.__dict__["offset"]
+    assert held["left_padding"][0] is bc.__dict__["left_padding"]
+    assert held["offset"][1] == (9, 12)
+    assert held["left_padding"][1] == (-1, -4)
+    assert bc.offset.tolist() == [9, 12]
+    assert bc.left_padding.tolist() == [-1, -4]
+    # Zero-width V must never enter mx.roll.
+    assert all(s[-1] != 0 for s in roll_calls)
+
+
+def test_dspark_owned_server_rounds_batch_stochastic_sampling():
+    """End-to-end B=2 owned_server_rounds_batch with greedy_sampling=False
+    exercises batched Leviathan stochastic drafting, DraftStash, and rollback."""
+    from gmlx._vendor.mlx_lm.sample_utils import make_sampler
+    from gmlx.spec.speculative import (
+        _join_injected_caches,
+        annotate_sampling_params,
+        owned_server_rounds_batch,
+    )
+
+    mx.random.seed(509)
+    args = _target_args()
+    args.sliding_window = 8
+    target = _randomize(DeepseekV41SpecLM(args))
+    target._dspark_capture = (4, 5)
+    drafter = _randomize(DeepseekV41DSparkDrafter(_drafter_cfg(args)))
+    drafter.mtp_width_cap = 2
+    drafter.mtp_width_limit = 0
+    drafter.batch_park = False
+    target.eval()
+    drafter.eval()
+    drafter._confidence_tau = 0.0
+
+    p0 = mx.array([[3, 7, 11, 15, 19, 23]], dtype=mx.int32)
+    p1 = mx.array([[5, 9, 13, 17, 21, 25]], dtype=mx.int32)
+    c0, c1 = target.make_cache(), target.make_cache()
+    o0 = target(p0, cache=c0, return_hidden=True)
+    o1 = target(p1, cache=c1, return_hidden=True)
+    _join_injected_caches(c0, c1)
+    hidden = mx.concatenate([o0.hidden_states[-1], o1.hidden_states[-1]], axis=0)
+    prompts = mx.concatenate([p0, p1], axis=0)
+    first_bonus = mx.array([41, 43], dtype=mx.int32)
+    sampler = make_sampler(temp=1.0, top_p=0.95)
+    annotate_sampling_params(sampler, temp=1.0, top_p=0.95, top_k=0, min_p=0.0)
+
+    emitted = [[], []]
+    for toks_out, _ in owned_server_rounds_batch(
+        target,
+        drafter,
+        c0,
+        hidden,
+        first_bonus=first_bonus,
+        max_tokens=8,
+        sampler=sampler,
+        shared_kv_states=None,
+        prompt_tokens=prompts,
+        draft_block_size=4,
+        greedy_sampling=False,
+    ):
+        for r, tok in enumerate(toks_out):
+            if tok is not None:
+                emitted[r].append(tok)
+
+    assert len(emitted[0]) == 7 and len(emitted[1]) == 7
+    assert drafter.accept_lens  # actually ran speculative rounds, not plain fallback
+
+
+def test_deepseek_v41_ragged_batch_prefill_uses_sparse_prefill_kernel(monkeypatch):
+    """Ragged B=3 left-padded batched prefill on DeepSeek-V4.1 passes
+    per-row left_padding to kq.sdpa_sparse_prefill on Metal and matches
+    solo B=1 prefills on every row."""
+    import functools
+    import mlx_kquant as kq
+    import numpy as np
+    from mlx.utils import tree_map
+    from gmlx.cache.kv_cache import BatchRotatingKVCache, CacheList
+    from gmlx.models.deepseek_v4.cache import DS4BatchPoolingCache
+    from gmlx.models.deepseek_v41.model import (
+        Model as DS41LM,
+        ModelArgs as DS41Args,
+    )
+
+    mx.random.seed(613)
+    args = DS41Args(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=128,
+        moe_intermediate_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        n_shared_experts=1,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        q_lora_rank=64,
+        o_lora_rank=64,
+        o_groups=2,
+        qk_rope_head_dim=16,
+        head_dim=128,
+        index_n_heads=4,
+        index_head_dim=32,
+        index_topk=8,
+        sliding_window=16,
+        compress_ratios=[0, 2, 2, 2],
+        kv_source_layers=[1],
+        index_key_layers=[1],
+        index_source_layers=[1],
+        hc_mult=2,
+        hc_sinkhorn_iters=2,
+    )
+    model = _randomize(DS41LM(args))
+    if mx.metal.is_available() and mx.default_device() == mx.Device(mx.gpu):
+        model.update(
+            tree_map(
+                lambda a: a.astype(mx.bfloat16) if isinstance(a, mx.array) else a,
+                model.parameters(),
+            )
+        )
+    model.eval()
+
+    seqs = [
+        list(range(1, 37)),  # len 36, lp=0
+        list(range(10, 39)),  # len 29, lp=7
+        list(range(20, 37)),  # len 17, lp=19
+    ]
+    max_len = max(len(s) for s in seqs)
+    lps = [max_len - len(s) for s in seqs]
+    batch_ids = mx.array([[0] * lp + s for lp, s in zip(lps, seqs)], dtype=mx.int32)
+
+    # Solo references
+    solo_last = []
+    for s in seqs:
+        c = model.make_cache()
+        out = model(mx.array([s], dtype=mx.int32), cache=c)
+        mx.eval(out)
+        solo_last.append(np.array(out[0, -1].astype(mx.float32)))
+
+    # Ragged batched cache (left-padded)
+    bcache = []
+    for i in range(args.num_hidden_layers):
+        local = BatchRotatingKVCache(max_size=args.sliding_window, left_padding=lps)
+        if i in args.kv_source_layers:
+            ratio = args.compress_ratios[i]
+            pool = DS4BatchPoolingCache(ratio=ratio, left_padding=lps)
+            idx_c = DS4BatchPoolingCache(ratio=ratio, left_padding=lps)
+            bcache.append(CacheList(local, pool, idx_c))
+        else:
+            bcache.append(local)
+
+    lp_calls = []
+    orig_prefill = getattr(kq, "sdpa_sparse_prefill", None)
+    if orig_prefill is not None:
+        @functools.wraps(orig_prefill)
+        def _spy(*a, **kw):
+            if kw.get("left_padding") is not None:
+                lp_calls.append(kw["left_padding"].tolist())
+            return orig_prefill(*a, **kw)
+
+        monkeypatch.setattr(kq, "sdpa_sparse_prefill", _spy)
+
+    bout = model(batch_ids, cache=bcache)
+    mx.eval(bout)
+    for r in range(len(seqs)):
+        got = np.array(bout[r, -1].astype(mx.float32))
+        diff = float(np.abs(got - solo_last[r]).max())
+        assert diff < 0.25, f"row {r} (lp={lps[r]}): max diff {diff}"
+
+    from gmlx.models.deepseek_v4 import model as _v4
+
+    if (
+        mx.metal.is_available()
+        and mx.default_device() == mx.Device(mx.gpu)
+        and _v4._sparse_prefill_ok()
+        and _v4._sparse_prefill_takes_left_padding()
+    ):
+        assert lp_calls, "expected kq.sdpa_sparse_prefill to be called with left_padding"
+        assert lp_calls[0] == lps

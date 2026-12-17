@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import math
 import os
 import re
 import sys
@@ -222,6 +223,22 @@ def _stamp_mtp_width_cap(drafter, model_type: str, *, target=None,
         copy = os.environ.get("MLX_VLM_GGUF_CONTEXT_COPY", "")
         drafter.context_copy = (copy == "1" if copy in ("0", "1")
                                 else model_type in _CONTEXT_COPY_BY_MODEL_TYPE)
+        # Per-model typical_accept threshold (load-window env), read by
+        # speculative.typical_accept_threshold. Empty defers to server / env.
+        raw_typ = os.environ.get("MLX_VLM_GGUF_TYPICAL_ACCEPT", "").strip()
+        typ_val = None
+        if raw_typ:
+            try:
+                v = float(raw_typ)
+                if math.isfinite(v) and 0.0 <= v <= 1.0:
+                    typ_val = v
+                else:
+                    log(f"[mtp] typical_accept: MLX_VLM_GGUF_TYPICAL_ACCEPT={raw_typ!r} "
+                        f"out of [0, 1]; ignoring")
+            except ValueError:
+                log(f"[mtp] typical_accept: MLX_VLM_GGUF_TYPICAL_ACCEPT={raw_typ!r} "
+                    f"is not a float; ignoring")
+        drafter.typical_accept = typ_val
     except AttributeError:
         pass  # slotted/frozen drafter forbids ad-hoc attrs
     log(f"[mtp] width cap: {cap or 'uncapped'}"
@@ -2586,7 +2603,7 @@ def _load_deepseek41_dspark_drafter(
     log("[mtp] deepseek41 dspark drafter bound; target capture layers wired")
     _patch_draft_head_quantized(drafter)
     _stamp_mtp_width_cap(
-        drafter, "deepseek_v41", target=target, measured_cap=2, log=log
+        drafter, "deepseek_v41", target=target, measured_cap=3, log=log
     )
     return drafter
 

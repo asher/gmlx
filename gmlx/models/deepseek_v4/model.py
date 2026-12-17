@@ -1413,16 +1413,37 @@ def _sparse_prefill_ok() -> bool:
     return on
 
 
+_SPARSE_PREFILL_LP: list[Optional[bool]] = [None]
+
+
+def _sparse_prefill_takes_left_padding() -> bool:
+    """Whether installed mlx_kquant.sdpa_sparse_prefill accepts left_padding."""
+    on = _SPARSE_PREFILL_LP[0]
+    if on is None:
+        on = False
+        try:
+            import mlx_kquant as kq
+
+            fn = getattr(kq, "sdpa_sparse_prefill", None)
+            if fn is not None:
+                on = "left_padding" in (getattr(fn, "__doc__", "") or "")
+        except Exception:  # noqa: BLE001
+            on = False
+        _SPARSE_PREFILL_LP[0] = on
+    return on
+
+
 def _sparse_kernel_prefill(
     q, local_kv, pooled, topk, local_mask, pooled_mask, scale, sinks,
-    window: int,
+    window: int, left_padding: Optional[mx.array] = None,
 ) -> Optional[mx.array]:
     """Every query in one call of the prefill kernel, which derives each
     query's window rows from its position: query l of the L sits at row
     S - L + l of ``local_kv`` and reads the ``window`` rows up to it. The
     caller's ``local_mask`` must be that band (create_causal_mask with the
-    sliding window); only its shape is checked. None when the shapes or
-    masks fall outside what the kernel takes."""
+    sliding window, or BatchRotatingKVCache's 4D left-padded band when
+    ``left_padding`` is supplied). Only its shape is checked. None when the
+    shapes or masks fall outside what the kernel takes."""
     B, _, L, D = q.shape
     S = local_kv.shape[2]
     if (
@@ -1433,7 +1454,21 @@ def _sparse_kernel_prefill(
         or topk.shape != (B, L, topk.shape[-1])
     ):
         return None
-    if local_mask is not None and (
+    if left_padding is not None:
+        if (
+            not _sparse_prefill_takes_left_padding()
+            or not isinstance(left_padding, mx.array)
+            or left_padding.dtype != mx.int32
+            or left_padding.shape != (B,)
+        ):
+            return None
+        if local_mask is not None and (
+            not isinstance(local_mask, mx.array)
+            or local_mask.dtype != mx.bool_
+            or local_mask.shape not in ((L, S), (B, 1, L, S))
+        ):
+            return None
+    elif local_mask is not None and (
         not isinstance(local_mask, mx.array)
         or local_mask.dtype != mx.bool_
         or local_mask.ndim != 2
@@ -1446,6 +1481,8 @@ def _sparse_kernel_prefill(
     import mlx_kquant as kq
 
     pooled, pool_kw = _pool_kernel_args(pooled)
+    if left_padding is not None:
+        pool_kw["left_padding"] = left_padding
     return kq.sdpa_sparse_prefill(
         q, local_kv, pooled, topk, scale, window,
         sinks=sinks, sel_mask=sel_mask, **pool_kw,
@@ -1454,7 +1491,7 @@ def _sparse_kernel_prefill(
 
 def _sparse_kernel_attention_banded(
     q, local_kv, pooled, topk, local_mask, pooled_mask, scale, sinks,
-    window: int, block: int,
+    window: int, block: int, left_padding: Optional[mx.array] = None,
 ) -> Optional[mx.array]:
     """Prefill through the kernel: one call of the prefill kernel when
     mlx-kquant carries it, else one decode-kernel call per query block
@@ -1463,7 +1500,7 @@ def _sparse_kernel_attention_banded(
     if _sparse_prefill_ok():
         out = _sparse_kernel_prefill(
             q, local_kv, pooled, topk, local_mask, pooled_mask, scale, sinks,
-            window,
+            window, left_padding=left_padding,
         )
         if out is not None:
             return out
