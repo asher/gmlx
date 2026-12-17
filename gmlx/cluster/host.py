@@ -87,6 +87,9 @@ _CACHE_OPS = (Op.CACHE_MAKE, Op.CACHE_PREPARE, Op.CACHE_FINALIZE, Op.CACHE_EXTEN
 _MAKES = frozenset({Op.CACHE_MAKE, Op.CACHE_EXTRACT, Op.CACHE_CLONE, Op.CACHE_MERGE})
 _ONE = frozenset({Op.CACHE_PREPARE, Op.CACHE_FINALIZE, Op.CACHE_FILTER, Op.CACHE_EXTRACT,
                   Op.CACHE_CLONE, Op.CACHE_RESERVE, Op.CACHE_TRIM, Op.CACHE_FREE})
+# Ops that mutate their first handle in place and must refuse prefix snapshots.
+_MUTATES = frozenset({Op.CACHE_PREPARE, Op.CACHE_FINALIZE, Op.CACHE_EXTEND,
+                      Op.CACHE_FILTER, Op.CACHE_RESERVE})
 
 
 class SegmentGone(Exception):
@@ -151,6 +154,7 @@ class SegmentSpec:
     rope: dict | None = None
     tables: str | None = None
     msa: dict | None = None
+    dtype: str | None = None
     # The KV cost entries of the segment's layers, ``(window, bytes per
     # token)`` as ``capacity.boot_costs`` prices them, or None when its
     # header gave none.
@@ -158,8 +162,13 @@ class SegmentSpec:
 
     @property
     def env(self) -> dict | None:
-        """The env window the load runs under: the LOAD's table setting."""
-        return None if self.tables is None else {"GMLX_STREAM_PLE": self.tables}
+        """The env window the load runs under: table setting and activation dtype."""
+        out: dict = {}
+        if self.tables is not None:
+            out["GMLX_STREAM_PLE"] = self.tables
+        if self.dtype is not None:
+            out["GMLX_ACTIVATION_DTYPE"] = self.dtype
+        return out or None
 
     @property
     def kind(self) -> str | None:
@@ -176,7 +185,7 @@ class SegmentSpec:
         """A key of the carried config and rope options, or None with
         neither: layers built from another config, rotated under other
         options or holding their tables otherwise are another model."""
-        return _variant(self.vlm, self.rope, self.tables)
+        return _variant(self.vlm, self.rope, self.tables, self.dtype)
 
     @property
     def pool_key(self) -> tuple:
@@ -570,6 +579,15 @@ class SegmentHost:
         try:
             return self._apply(Op(op), handles, meta, new)
         finally:
+            if op != Op.CACHE_FREE:
+                for h in handles:
+                    held = self.held.get(h)
+                    if held is not None:
+                        held.nbytes = _nbytes(held.caches)
+                if new is not None:
+                    held = self.held.get(new)
+                    if held is not None:
+                        held.nbytes = _nbytes(held.caches)
             self._recount()
             self._reprice(handles if new is None else [*handles, new], new,
                           handles if op == Op.CACHE_CLONE else ())
@@ -586,6 +604,10 @@ class SegmentHost:
         try:
             return self._forward(handle, tensors, keep)
         finally:
+            if handle:
+                held = self.held.get(handle)
+                if held is not None:
+                    held.nbytes = _nbytes(held.caches)
             self._recount()
             if handle:
                 self._reprice([handle])
@@ -602,13 +624,19 @@ class SegmentHost:
             held = self.held.get(handle)
             if held is None:
                 raise SegmentOpError(Status.E_NOT_FOUND, f"no cache {handle:#x} on this segment")
+            if held.snapshot:
+                raise SegmentOpError(Status.E_REFUSED,
+                                     "a prefix snapshot cannot be mutated in place")
         h, carry = _forward_inputs(tensors, spec, self._carry_ranges(trunk, tensors, held))
         _check_hidden(h, spec, self.dims)
         if held is not None:
             if h.shape[0] != held.rows:
                 raise SegmentOpError(Status.E_PROTO, (
                     f"a hidden state of {h.shape[0]} rows for a cache of {held.rows}"))
-            self._admit(self._grow_for(held, h.shape[1]), "a FORWARD")
+            grow = self._grow_for(held, h.shape[1])
+            if not held.live:
+                grow += held.nbytes
+            self._admit(grow, "a FORWARD")
         caches = held.caches if held is not None else None
         start, end = self.spec.start, self.spec.end
         aux = self.adapter.local_aux(trunk, h, caches, start, end, carry)
@@ -846,7 +874,10 @@ class SegmentHost:
         elif op == Op.CACHE_RESERVE:
             t = hs[0]
             want = t.rows * self._kv_for(_int(meta, "tokens"), t)
-            grow = want - t.nbytes
+            grow = max(want, t.nbytes) if not t.live else want - t.nbytes
+        elif op in (Op.CACHE_PREPARE, Op.CACHE_FINALIZE, Op.CACHE_FILTER):
+            if not hs[0].live:
+                grow = hs[0].nbytes
         elif op == Op.CACHE_CLONE:
             src = hs[0]
             if "reserve" in meta:
@@ -858,7 +889,7 @@ class SegmentHost:
             grow = per_row(hs[0])
         elif op == Op.CACHE_EXTEND and len(hs) == 2:
             a, b = hs
-            grow = max(per_row(a), per_row(b)) * (a.rows + b.rows) - a.nbytes
+            grow = max(per_row(a), per_row(b)) * (a.rows + b.rows) - (a.nbytes if a.live else 0)
         elif op == Op.CACHE_MERGE and hs:
             grow = max(per_row(h) for h in hs) * sum(h.rows for h in hs)
         self._admit(grow, protocol.op_name(op))
@@ -874,6 +905,9 @@ class SegmentHost:
             if held is None:
                 raise SegmentOpError(Status.E_NOT_FOUND, f"no cache {h:#x} on this segment")
             hs.append(held)
+        if op in _MUTATES and hs[0].snapshot:
+            raise SegmentOpError(Status.E_REFUSED,
+                                 "a prefix snapshot cannot be mutated in place")
         is_snapshot = op == Op.CACHE_CLONE and bool(meta.get("snapshot"))
         if op in _MAKES and not is_snapshot and len(self.held) >= MAX_HANDLES_PER_SEGMENT:
             raise SegmentOpError(Status.E_NO_ROOM, (
@@ -1492,7 +1526,8 @@ class Hosting:
     snapshots until :meth:`close`."""
 
     def __init__(self, listener, pool, resolve: Callable[[str, str], str | None], *,
-                 keep_s: float = SEGMENT_KEEP_S, coordinate: str = "auto"):
+                 keep_s: float = SEGMENT_KEEP_S, coordinate: str = "auto",
+                 reserve_bytes: int | None = None):
         from gmlx.stream.wired_limit import track_wired_limit
 
         from .memory import set_snapshot_store
@@ -1506,6 +1541,9 @@ class Hosting:
         self.keep_s = float(keep_s)
         # This Mac's cluster.coordinate, which its STAT reply names.
         self.coordinate = coordinate
+        self._set_reserve = reserve_bytes is not None
+        if reserve_bytes is not None and hasattr(pool, "cluster_reserve_bytes"):
+            pool.cluster_reserve_bytes = max(0, int(reserve_bytes))
         self._links: dict = {}
         self._lock = threading.Lock()
         self._ids = itertools.count(1)
@@ -1551,6 +1589,8 @@ class Hosting:
         finally:
             if memory.snapshot_store() is self.snapshots:
                 memory.set_snapshot_store(None)
+                if self._set_reserve and hasattr(self.pool, "cluster_reserve_bytes"):
+                    self.pool.cluster_reserve_bytes = 0
 
     # Dispatch.
 
@@ -1615,8 +1655,9 @@ class Hosting:
         rope = _rope_meta(req.meta or {})
         msa = _msa_meta(req.meta or {})
         tables = _tables_meta(req.meta or {})
+        dtype = _dtype_meta(req.meta or {})
         kind = None if vlm is None else vlm["model_type"]
-        want = (identity, start, end, kind, _variant(vlm, rope, tables))
+        want = (identity, start, end, kind, _variant(vlm, rope, tables, dtype))
         link = self._link(s)
         with self._lock:
             existing = list(link.models.items())
@@ -1643,9 +1684,10 @@ class Hosting:
         if coordinates is not None:
             raise SegmentOpError(Status.E_COORDINATOR, *coordinates)
         _check_msa(path, name, msa)
-        spec = _spec(path, identity, start, end, kv_bytes, vlm=vlm, rope=rope, tables=tables)
+        spec = _spec(path, identity, start, end, kv_bytes, vlm=vlm, rope=rope,
+                     tables=tables, dtype=dtype)
         spec.msa = msa
-        _check_settings(settings, spec.model_type)
+        _check_settings(settings, spec.model_type, vlm=vlm)
         entry = self._acquire(s, req, spec)
         try:
             host = entry.segment
@@ -1976,7 +2018,10 @@ class Hosting:
                 "weight_bytes": spec.weight_bytes, "kv_bytes": spec.kv_bytes,
                 "cache_bytes": host.cache_bytes, "handles": host.handles,
                 "live": host.live, "links": host.links, "draining": bool(e.draining)})
-        return ({"segments": segments, "coordinate": self.coordinate},
+        offer_fn = getattr(self.pool, "peer_offer_bytes", None)
+        offer_bytes = offer_fn() if callable(offer_fn) else None
+        return ({"segments": segments, "coordinate": self.coordinate,
+                 "offer_bytes": offer_bytes},
                 protocol.Stats(cache_bytes=sum(s["cache_bytes"] for s in segments)))
 
 
@@ -2023,12 +2068,17 @@ def _check_kv_bytes(kv_bytes: int) -> None:
             f"{ram / 1e9:.1f} GB of memory"))
 
 
-def _check_settings(theirs: dict, model_type: str) -> None:
+def _check_settings(theirs: dict, model_type: str, vlm: dict | None = None) -> None:
     """Refuse a LOAD whose coordinator's settings for ``model_type`` differ
     from this Mac's own, naming both."""
     from .contract import adapter_for
 
-    adapter = adapter_for(model_type)
+    if vlm is not None:
+        from .vision import vision_adapter
+
+        adapter = vision_adapter(vlm["model_type"], vlm["config"])
+    else:
+        adapter = adapter_for(model_type)
     mine = adapter.settings() if adapter is not None else {}
     for k in sorted(set(mine) | set(theirs)):
         if mine.get(k) != theirs.get(k):
@@ -2105,6 +2155,21 @@ def _tables_meta(meta: dict) -> str | None:
     return tables
 
 
+def _dtype_meta(meta: dict) -> str | None:
+    """A LOAD's ``dtype`` (``hop.dtype_block``): the coordinator's concrete
+    activation dtype, or None."""
+    from .hop import ACTIVATION_DTYPES
+
+    dtype = meta.get("dtype")
+    if dtype is None:
+        return None
+    if dtype not in ACTIVATION_DTYPES:
+        raise SegmentOpError(Status.E_PROTO, (
+            f"a LOAD's dtype is one of {', '.join(map(repr, ACTIVATION_DTYPES))}, "
+            f"not {dtype!r}"))
+    return dtype
+
+
 def _msa_words(msa: dict | None) -> str:
     if msa is None:
         return "no MSA settings"
@@ -2154,8 +2219,9 @@ def _override(rope: dict | None):
     return None if rope is None else RopeOverride.from_config(rope)
 
 
-def _variant(vlm: dict | None, rope: dict | None, tables: str | None = None) -> str | None:
-    if vlm is None and rope is None and not tables:
+def _variant(vlm: dict | None, rope: dict | None, tables: str | None = None,
+             dtype: str | None = None) -> str | None:
+    if vlm is None and rope is None and not tables and dtype is None:
         return None
     import hashlib
     import json
@@ -2163,6 +2229,8 @@ def _variant(vlm: dict | None, rope: dict | None, tables: str | None = None) -> 
     doc = {"vlm": vlm and vlm["config"], "rope": rope}
     if tables:
         doc["tables"] = tables
+    if dtype is not None:
+        doc["dtype"] = dtype
     text = json.dumps(doc, sort_keys=True)
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
@@ -2208,12 +2276,22 @@ def _check_carried(path: str, vlm: dict, rope: dict | None) -> None:
     from gmlx.commands.tool_preflight import _synth_config
     from gmlx.load import rope_scaling as rs
 
-    from .vision import text_config_of
+    from .vision import covered, text_config_of
 
     text = text_config_of(vlm["config"])
     if not isinstance(text, dict):
         raise ValueError(f"the {vlm['model_type']} config of the LOAD has no text config")
-    own = _synth_config(path) or {}
+    own = _synth_config(path)
+    if not isinstance(own, dict) or not own:
+        raise ValueError(f"this Mac's copy of the GGUF has no config to verify "
+                         f"{vlm['model_type']}")
+    own_type = own.get("model_type")
+    if not covered(vlm["model_type"], own_type):
+        raise ValueError(f"the {vlm['model_type']} config of the LOAD does not match "
+                         f"this Mac's {own_type!r} GGUF")
+    if own.get("num_hidden_layers") is None:
+        raise ValueError(f"this Mac's copy of the GGUF has no num_hidden_layers to verify "
+                         f"{vlm['model_type']}")
     for key in _GEOMETRY:
         theirs, mine = text.get(key), own.get(key)
         # The layer count bounds what the skeleton builds: never left out.
@@ -2240,6 +2318,19 @@ def _check_carried(path: str, vlm: dict, rope: dict | None) -> None:
 
 # The keys of a tower's config that count its layers.
 _TOWER_LAYERS = ("depth", "num_hidden_layers", "encoder_layers", "num_layers")
+# Tower sub-dicts and their layer-count keys per covered VLM container type,
+# pinned to 1 even when omitted so defaults never build full towers pre-gate.
+_TOWER_PINS: dict[str, tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]] = {
+    "qwen3_vl": ((("vision_config",), ("depth",)),),
+    "qwen3_omni_moe": (
+        (("thinker_config", "vision_config"), ("depth",)),
+        (("thinker_config", "audio_config"), ("encoder_layers", "num_hidden_layers")),
+    ),
+    "kimi_k25": ((("vision_config",), ("depth", "num_hidden_layers")),),
+    "pixtral": ((("vision_config",), ("num_hidden_layers",)),),
+    "llava": ((("vision_config",), ("num_hidden_layers",)),),
+    "minimax_m3_vision": ((("vision_config",), ("num_hidden_layers",)),),
+}
 
 
 def _follower_config(model_type: str, config: dict) -> dict:
@@ -2268,7 +2359,23 @@ def _follower_config(model_type: str, config: dict) -> dict:
             for v in node:
                 cut(v)
     cut(out)
-    if "enable_audio_output" in out:
+    for path_keys, layer_keys in _TOWER_PINS.get(model_type, ()):
+        cur = out
+        for pkey in path_keys:
+            nxt = cur.get(pkey)
+            if nxt is None:
+                nxt = {}
+                cur[pkey] = nxt
+            elif not isinstance(nxt, dict):
+                raise ValueError(f"the {model_type} config of the LOAD has non-mapping {pkey}")
+            cur = nxt
+        for lkey in layer_keys:
+            cur[lkey] = 1
+    if model_type == QWEN3_OMNI:
+        out["enable_audio_output"] = False
+        out.pop("talker_config", None)
+        out.pop("code2wav_config", None)
+    elif "enable_audio_output" in out:
         out["enable_audio_output"] = False
     layers = text.get("num_hidden_layers") if isinstance(text, dict) else None
     deep = _deepstack_count((out.get("thinker_config") or {}) if model_type == QWEN3_OMNI
@@ -2281,7 +2388,7 @@ def _follower_config(model_type: str, config: dict) -> dict:
 
 def _spec(path: str, identity: str, start: int, end: int, kv_bytes: int, *,
           vlm: dict | None = None, rope: dict | None = None,
-          tables: str | None = None) -> SegmentSpec:
+          tables: str | None = None, dtype: str | None = None) -> SegmentSpec:
     """The spec of layers ``[start, end)`` of the GGUF at ``path``, from its
     headers, or with ``vlm`` of the language model its config builds, under
     the rope options ``rope``. A range that is no segment of it, one that
@@ -2323,7 +2430,8 @@ def _spec(path: str, identity: str, start: int, end: int, kv_bytes: int, *,
     except (ClusterRefusal, ValueError, NotImplementedError) as e:
         raise SegmentOpError(Status.E_REFUSED, str(e)) from None
     spec = SegmentSpec(path=path, identity=identity, segment=seg, model_type=model_type,
-                       weight_bytes=0, kv_bytes=kv_bytes, vlm=vlm, rope=rope, tables=tables)
+                       weight_bytes=0, kv_bytes=kv_bytes, vlm=vlm, rope=rope,
+                       tables=tables, dtype=dtype)
     spec.weight_bytes = held_bytes(_shards(path), seg, env=spec.env)
     spec.kv_rates = _kv_rates(path, seg)
     return spec

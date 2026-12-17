@@ -814,3 +814,39 @@ def test_a_handshake_broken_after_the_proof_always_logs_its_line(nodes, caplog):
         b.settle()
     lines = [r.getMessage() for r in caplog.records if r.name == "gmlx.cluster.listener"]
     assert any("in the handshake after it proved the key" in ln for ln in lines), lines
+
+
+# H1: Pre-auth eviction race must not raise KeyError or kill the listener.
+
+def test_saturated_source_fast_exit_keeps_listener_active_and_evicted_clean(nodes, monkeypatch):
+    """When two _hello_ok connections exist from one source, a third connection
+    that closes immediately (or a direct _make_room after conn left _preauth)
+    never raises KeyError, never kills the listener, and leaves _evicted clean."""
+    a, b = nodes
+    monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
+    lst, port = b.listener, b.listener.port
+    answered = [_waiting_for_auth(a, port) for _ in range(PREAUTH_PER_SOURCE)]
+    try:
+        # Direct guard: _make_room on a connection already removed from _preauth returns None.
+        ghost = type("Ghost", (), {"peer": "127.0.0.1:9999", "bytes_in": 0})()
+        with lst._conns_lock:
+            assert lst._make_room(ghost, "127.0.0.1") is None
+            assert ghost not in lst._evicted
+
+        # Real saturated-source rejection on the wire: immediate drop without KeyError.
+        for _ in range(5):
+            r = _Raw(port)
+            r.wait_closed()
+            r.close()
+        assert lst.active
+        assert all(_is_open(r) for r in answered)
+        with lst._conns_lock:
+            assert not lst._evicted
+    finally:
+        for r in answered:
+            r.close()
+    b.settle()
+    assert lst.active
+    link = a.link_to(b)
+    assert link.ping() >= 0
+    link.bye()

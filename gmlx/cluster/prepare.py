@@ -905,19 +905,26 @@ class Splits:
         with every link closed, when this Mac cannot read the indexer
         sidecar its own load would merge."""
         from .contract import adapter_for
-        from .hop import load, msa_block, rope_block, tables_block
+        from .hop import dtype_block, load, msa_block, rope_block, tables_block
 
         remote = plan.placements[1:]
         out: list = [None] * len(remote)
         errors: list = [None] * len(remote)
         name = os.path.basename(prep.model_path)
-        adapter = adapter_for(prep.priced.facts["model_type"])
+        if prep.vision is not None:
+            from .vision import vision_adapter
+
+            adapter = vision_adapter(prep.vision.model_type, prep.vision.config)
+        else:
+            adapter = adapter_for(prep.priced.facts["model_type"])
         settings = adapter.settings(prep.env) if adapter is not None else {}
         vlm = prep.vision.load_meta() if prep.vision is not None else None
         rope = rope_block(prep.rope)
         # The setting the plan priced the tables under, which each
         # follower's load holds them by.
         tables = tables_block(prep.env)
+        # Concrete resolved activation dtype so heterogeneous Macs stay on one dtype.
+        dtype = dtype_block(prep.priced.facts["model_type"], prep.env)
         try:
             # This Mac's segment merges its own indexer sidecar: each
             # follower's must merge the same, under the same settings.
@@ -931,7 +938,7 @@ class Splits:
                 out[i] = load(links[p.node], identity=prep.identity, file=name,
                               start=p.start, end=p.end, kv_bytes=int(p.kv_bytes),
                               settings=settings, vlm=vlm, rope=rope, msa=msa,
-                              tables=tables)
+                              tables=tables, dtype=dtype)
             except Exception as e:  # noqa: BLE001 - that Mac is left out of the plan
                 errors[i] = e
         threads = [threading.Thread(target=one, args=(i, p), daemon=True,

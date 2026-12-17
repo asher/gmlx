@@ -418,23 +418,39 @@ class Listener:
                 t = threading.Thread(target=self._serve_conn, args=(conn,), daemon=True,
                                      name=f"gmlx-cluster-conn-{conn.peer}")
                 src = _host_of(conn.peer)
+                reject = False
+                start_err = None
+                victim = None
                 with self._conns_lock:
                     if self._stop.is_set():
                         conn.close()
                         return
-                    self._preauth[conn] = src
-                    self._conns[conn] = t
-                try:
-                    self._start_thread(t)
-                except Exception as e:   # no thread left to serve it
-                    self._forget(conn)
-                    self._note_drop(f"from {conn.peer}, with no thread to serve it ({e})")
+                    same = [c for c, s_src in self._preauth.items() if s_src == src]
+                    if len(same) >= PREAUTH_PER_SOURCE:
+                        reject = not any(c not in self._hello_ok for c in same)
+                    elif len(self._preauth) >= PREAUTH_MAX:
+                        reject = not any(c not in self._hello_ok for c in self._preauth)
+                    if not reject:
+                        self._preauth[conn] = src
+                        self._conns[conn] = t
+                        try:
+                            self._start_thread(t)
+                        except Exception as e:   # no thread left to serve it
+                            self._preauth.pop(conn, None)
+                            self._conns.pop(conn, None)
+                            start_err = e
+                        else:
+                            # Room is made while holding _conns_lock so conn cannot
+                            # leave _preauth or acquire _hello_ok before eviction runs.
+                            victim = self._make_room(conn, src)
+                if reject:
+                    self._note_drop(f"from {conn.peer}")
                     conn.close()
                     continue
-                # Room is made only for a connection that has its thread, so
-                # a failed start costs no other connection its place.
-                with self._conns_lock:
-                    victim = self._make_room(conn, src)
+                if start_err is not None:
+                    self._note_drop(f"from {conn.peer}, with no thread to serve it ({start_err})")
+                    conn.close()
+                    continue
                 if victim is not None:   # counted first: the hang-up is what a peer sees
                     self._note_drop(f"from {victim.peer}")
                     victim.hang_up()     # its own thread closes it
@@ -454,6 +470,8 @@ class Listener:
         as a paired Mac's is once its HELLO is answered, is never chosen:
         when every one of the pool is, ``new`` itself is closed. Called
         under the connections lock."""
+        if new not in self._preauth:
+            return None
         others = [c for c in self._preauth if c is not new]
         same = [c for c in others if self._preauth[c] == src]
         if len(same) >= PREAUTH_PER_SOURCE:

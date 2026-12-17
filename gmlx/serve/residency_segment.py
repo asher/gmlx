@@ -250,6 +250,9 @@ class _Segments:
     # Seconds a load waits for the segments it drains; None reads the
     # cluster config's default.
     drain_wait_s: float | None = None
+    # Bytes kept back from peer segment offers and segment admission
+    # (``cluster.reserve_gb``).
+    cluster_reserve_bytes: int = 0
     # The bytes of every segment whose teardown runs, inside _tearing.
     _seg_tearing: int = 0
     # The bytes of this Mac's loads that drained segments, from the mark
@@ -795,14 +798,20 @@ class _Segments:
     def book_snapshot(self, entry: _Entry, handle: int, nbytes: int,
                       source: int | None = None) -> list:
         """Count a snapshot of ``nbytes`` under ``handle`` on segment
-        ``entry`` before its clone from ``source``: it fits the budget
-        beside what the pool holds, the room drains hold and the request
-        bodies being read, or the oldest peer snapshots other than
-        ``source`` make the room, all or none. Those come back as
-        ``[(host, handle, nbytes)]`` for the caller to drop, taken for no
-        consumer of this Mac's. SegmentNoRoom when they cannot, with
-        nothing taken, and for a segment that drains."""
+        ``entry`` before its clone from ``source``: it fits the budget and
+        live headroom beside what the pool holds, tearing and incoming
+        bytes, the room drains hold and the request bodies being read, or
+        the oldest peer snapshots other than ``source`` make the room, all
+        or none. Those come back as ``[(host, handle, nbytes)]`` for the
+        caller to drop, taken for no consumer of this Mac's. SegmentNoRoom
+        when they cannot, with nothing taken, and for a segment that drains."""
         nbytes = max(0, int(nbytes))
+        head = self._lora_head(0) if nbytes > 0 else None
+        fallback_budget = 0
+        if not self._budget and head is None and nbytes > 0:
+            from gmlx.cluster.placement import local_room_bytes
+
+            fallback_budget = local_room_bytes()
         with self._lock:
             if not self._in_pool(entry):
                 raise SegmentNoRoom("the segment left this Mac's pool")
@@ -813,14 +822,29 @@ class _Segments:
             for k, snap in list(book.items()):
                 if not self._in_pool(snap.entry):
                     del book[k]
-            held = self._resident_bytes() + self._drains_hold() + self._body_bytes
-            short = held + nbytes - self._budget if self._budget else 0
+            reserve = self._segment_reserve()
+            held = (self._resident_bytes() + self._drains_hold()
+                    + self._body_bytes + self._tearing + self._incoming)
+            eff_budget = max(0, self._budget - reserve) if self._budget else (
+                max(0, fallback_budget - reserve) if fallback_budget else 0)
+            budget_short = (held + nbytes - eff_budget) if (
+                self._budget or fallback_budget) else 0
+            head_short = 0
+            if head is not None and nbytes > 0:
+                unready = sum(s.nbytes for s in book.values() if not s.ready)
+                head_room = int(head) - self._incoming - self._body_bytes - unready
+                head_short = nbytes - head_room
+            short = max(budget_short, head_short, 0)
             keep = (entry.segment, source)
             snaps = self._take_snaps(short, keep) if short > 0 else []
             if short > sum(s.nbytes for s in snaps):
+                if head is not None and head_short > budget_short:
+                    raise SegmentNoRoom(
+                        f"no room for a prefix snapshot of {nbytes / 1e9:.2f} GB "
+                        f"in {max(0, int(head)) / 1e9:.2f} GB of live headroom")
                 raise SegmentNoRoom(
                     f"no room for a prefix snapshot of {nbytes / 1e9:.2f} GB "
-                    f"in the {self._budget / 1e9:.1f} GB budget beside "
+                    f"in the {eff_budget / 1e9:.1f} GB budget beside "
                     f"{held / 1e9:.1f} GB held")
             excess = len(book) - len(snaps) + 1 - MAX_PEER_SNAPSHOTS
             if excess > 0:
@@ -1087,24 +1111,77 @@ class _Segments:
         ats = [t.at for t in self._takes if t.seg and not t.stale]
         return max(0.0, min(ats) + limit - now) if ats else limit
 
+    def _segment_reserve(self) -> int:
+        return max(0, int(self.cluster_reserve_bytes))
+
+    def peer_offer_bytes(self) -> int:
+        """The room this Mac offers to paired Macs for segment placement:
+        the pool budget (or local room when unbudgeted) less
+        ``cluster_reserve_bytes`` and non-evictable resident bytes (pinned,
+        busy, building and drain holds). Returns 0 when the model count cap
+        leaves no evictable slot."""
+        with self._lock:
+            held = self._resident_bytes() + self._drains_hold() - self._ready_snaps()
+            count = len(self._entries)
+            for e in self._entries.values():
+                if _peer_room(e):
+                    held -= self._entry_bytes(e) - self._ready_of(e)
+                    count -= 1
+            if self._max is not None and count >= self._max:
+                return 0
+            budget = self._budget
+            reserve = self._segment_reserve()
+        if not budget:
+            from gmlx.cluster.placement import local_room_bytes
+
+            budget = local_room_bytes()
+        return max(0, int(budget) - reserve - max(0, int(held)))
+
+    def _segment_over_capacity(self, incoming: int, held: int, count: int,
+                               fallback_budget: int = 0) -> bool:
+        reserve = self._segment_reserve()
+        if self._budget:
+            if held + incoming + reserve > self._budget:
+                return True
+        elif reserve > 0 and held + incoming + reserve > fallback_budget:
+            return True
+        if self._max is not None and count >= self._max:
+            return True
+        return False
+
     def _segment_room(self, incoming: int, model_path) -> None:
         """Under _lock: raise SegmentNoRoom unless the idle entries a
         segment's load may take (``_peer_room``), in the evictors' order,
-        make ``incoming`` bytes fit the budget and the count cap beside the
-        room the drains of this Mac's loads hold for them, once the landed
-        peer snapshots, which go first, are taken. Evicts nothing."""
+        make ``incoming`` bytes fit the budget less ``cluster_reserve_bytes``
+        and the count cap beside the room the drains of this Mac's loads
+        hold for them, once the landed peer snapshots, which go first, are
+        taken. Evicts nothing."""
+        reserve = self._segment_reserve()
+        fallback_budget = 0
+        if not self._budget and reserve > 0:
+            from gmlx.cluster.placement import local_room_bytes
+
+            fallback_budget = local_room_bytes()
         held = self._resident_bytes() + self._drains_hold() - self._ready_snaps()
         count = len(self._entries)
         for e in sorted((e for e in self._entries.values() if _peer_room(e)),
                         key=_victim_order):
-            if not self._over_capacity(incoming, held, count):
+            if not self._segment_over_capacity(incoming, held, count, fallback_budget):
                 return
             held -= self._entry_bytes(e) - self._ready_of(e)
             count -= 1
-        if not self._over_capacity(incoming, held, count):
+        if not self._segment_over_capacity(incoming, held, count, fallback_budget):
             return
-        bound = (f"the {self._budget / 1e9:.1f} GB budget" if self._budget
-                 else "the model count cap")
+        if self._budget:
+            if reserve:
+                bound = (f"the {max(0, self._budget - reserve) / 1e9:.1f} GB cluster budget "
+                         f"({self._budget / 1e9:.1f} GB less {reserve / 1e9:.1f} GB reserved)")
+            else:
+                bound = f"the {self._budget / 1e9:.1f} GB budget"
+        elif reserve:
+            bound = f"the {max(0, fallback_budget - reserve) / 1e9:.1f} GB cluster budget"
+        else:
+            bound = "the model count cap"
         raise SegmentNoRoom(
             f"the layers of {os.path.basename(str(model_path))} priced at "
             f"{incoming / 1e9:.1f} GB do not fit {bound} beside "

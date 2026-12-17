@@ -624,3 +624,188 @@ def test_handle_caps_snapshot_cap_batched_free_and_evicted_chunking(follower, mo
     c3 = f.hosting._reply_meta(sess)["evicted"]
     assert c1 == [10, 20] and c2 == [30, 40] and c3 == [50]
     assert f.hosting._reply_meta(sess) == {}
+
+
+# H2: STAT reports live offer_bytes and cluster.reserve_gb is enforced.
+
+def test_stat_reports_live_offer_bytes_and_enforces_cluster_reserve(follower):
+    """STAT returns non-None offer_bytes reflecting budget, pinned/busy models,
+    and cluster.reserve_gb; peer_offer uses it without estimated=True; and
+    _segment_room refuses segments that breach reserve_gb."""
+    from gmlx.cluster import placement
+    from gmlx.serve.residency_types import SegmentNoRoom
+    from test_residency import GB, make_pool
+
+    f = follower
+    f.pool._budget = 20 * GB
+    f.pool.cluster_reserve_bytes = 6 * GB
+    stat = f.link.stat().meta
+    assert stat["offer_bytes"] == 14 * GB
+    offer = placement.peer_offer("beta", stat)
+    assert offer is not None and not offer.estimated and offer.room_bytes == 14 * GB
+
+    # Reserve is enforced by _segment_room and reduces peer_offer_bytes when busy/pinned.
+    _, pool, _ = make_pool(20, {"/pin.gguf": 5, "/idle.gguf": 4}, pinned={"/pin.gguf"})
+    pool.cluster_reserve_bytes = 6 * GB
+    e_pin = pool.acquire("/pin.gguf", None, "auto")
+    pool.release(e_pin)
+    e_idle = pool.acquire("/idle.gguf", None, "auto")
+    pool.release(e_idle)
+    # 20 GB budget - 6 GB reserve - 5 GB pinned = 9 GB offered (4 GB idle is evictable).
+    assert pool.peer_offer_bytes() == 9 * GB
+    with pool._lock:
+        pool._segment_room(9 * GB, "/seg.gguf")
+        with pytest.raises(SegmentNoRoom, match="reserved"):
+            pool._segment_room(10 * GB, "/seg.gguf")
+
+
+# H3: Activation dtype carried in LOAD prevents float32 promotion on heterogeneous Macs.
+
+def test_load_carries_activation_dtype_so_follower_matches_coordinator(follower, monkeypatch):
+    """Coordinator sending dtype='bfloat16' causes a follower whose default is
+    float16 (Apple7/8) to load its layers in bfloat16 with no float32 promotion."""
+    from gmlx.cluster import hop
+    from gmlx.load import dtypes as dtypes_mod
+
+    f = follower
+    monkeypatch.setattr(dtypes_mod, "has_native_bfloat16", lambda: False)
+    monkeypatch.delenv("GMLX_ACTIVATION_DTYPE", raising=False)
+    assert hop.dtype_block("qwen3", {}) == "float16"
+    assert hop.dtype_block("qwen3", {"GMLX_ACTIVATION_DTYPE": "bfloat16"}) == "bfloat16"
+
+    # Follower defaults to float16, coordinator explicitly requests bfloat16.
+    h = hop.load(f.link, identity=f.ident, file="tiny.gguf", start=2, end=4,
+                 kv_bytes=1 << 20, dtype="bfloat16")
+    (seg,) = _segments(f.pool)
+    assert seg.segment.spec.dtype == "bfloat16"
+    assert seg.segment.spec.env["GMLX_ACTIVATION_DTYPE"] == "bfloat16"
+    # Forward bfloat16 hidden state: output and KV caches must remain bfloat16, not float32.
+    width = seg.segment.dims[0]
+    cache_h = f.link.request(Op.CACHE_MAKE, model=h.model_id).meta["handle"]
+    inp = P.Tensor.from_mx(mx.zeros((1, 4, width), mx.bfloat16), P.ROLE_HIDDEN)
+    rep = f.link.request(Op.FORWARD, model=h.model_id, handle=cache_h, tensors=[inp])
+    out = rep.tensors[0].to_mx()
+    assert out.dtype == mx.bfloat16
+    kv_dtypes = seg.segment.call(lambda: [c.keys.dtype for c in seg.segment.held[cache_h].caches])
+    assert all(dt == mx.bfloat16 for dt in kv_dtypes)
+
+
+# H10: VLM splits validate SegmentAdapter.settings() (minimax_m3_vision).
+
+def test_vlm_split_validates_settings_for_minimax_m3_vision(monkeypatch):
+    from gmlx.cluster import vision
+
+    cfg = {
+        "model_type": vision.MINIMAX_M3,
+        "text_config": {"model_type": "minimax_m3", "num_hidden_layers": 4},
+        "vision_config": {"model_type": "siglip", "num_hidden_layers": 2},
+    }
+    vlm = {"model_type": vision.MINIMAX_M3, "config": cfg}
+    monkeypatch.delenv("GMLX_MSA_F32_SCORES", raising=False)
+    # Matching settings pass.
+    ad = vision.vision_adapter(vision.MINIMAX_M3, cfg)
+    mine = ad.settings()
+    host_mod._check_settings(mine, vision.MINIMAX_M3, vlm=vlm)
+    # Mismatched GMLX_MSA_F32_SCORES is refused.
+    with pytest.raises(host_mod.SegmentOpError) as e:
+        host_mod._check_settings({"GMLX_MSA_F32_SCORES": "1"}, vision.MINIMAX_M3, vlm=vlm)
+    assert e.value.status == Status.E_REFUSED and "GMLX_MSA_F32_SCORES" in e.value.message
+
+
+# H13: Partial-failure nbytes accounting, snapshot mutation refusal, live transition admit.
+
+def test_snapshot_handle_refuses_in_place_mutations_and_partial_failure_updates_nbytes(
+        follower, monkeypatch):
+    f = follower
+    mid, host, h = _cache(f, kv=1 << 20, tokens=8, headroom=64 << 20)
+    snap = f.link.request(Op.CACHE_CLONE, handle=h, meta={"snapshot": True}).meta["handle"]
+    width = host.dims[0]
+    t = P.Tensor.from_mx(mx.zeros((1, 2, width), mx.float16), P.ROLE_HIDDEN)
+
+    # All in-place mutations on a snapshot handle must be refused E_REFUSED.
+    for op, kw in (
+        (Op.FORWARD, {"model": mid, "handle": snap, "tensors": [t]}),
+        (Op.CACHE_TRIM, {"handle": snap}),
+        (Op.CACHE_PREPARE, {"handle": snap, "meta": {"lengths": [2]}}),
+        (Op.CACHE_FINALIZE, {"handle": snap}),
+        (Op.CACHE_FILTER, {"handle": snap, "meta": {"rows": [0]}}),
+        (Op.CACHE_RESERVE, {"handle": snap, "meta": {"tokens": 32}}),
+        (Op.CACHE_EXTEND, {"meta": {"handles": [snap, h]}}),
+    ):
+        e = _refused(f.link, op, **kw)
+        assert e.status == Status.E_REFUSED and not f.link.closed
+    assert host.held[snap].snapshot and not host.held[snap].live
+
+    # Non-live restored copy charges held.nbytes when transitioning to live.
+    copy_h = f.link.request(Op.CACHE_CLONE, handle=snap,
+                            meta={"snapshot": False}).meta["handle"]
+    assert not host.held[copy_h].live and host.held[copy_h].nbytes > 0
+    host.spec.kv_bytes = host.live_bytes
+    host.headroom = lambda: 0
+    e = _refused(f.link, Op.CACHE_RESERVE, handle=copy_h, meta={"tokens": 1})
+    assert e.status == Status.E_NO_ROOM
+
+    # Partial failure mid-FORWARD still updates held.nbytes and host.cache_bytes.
+    host.headroom = lambda: 64 << 20
+    fresh = f.link.request(Op.CACHE_MAKE, model=mid).meta["handle"]
+    real_layers = host.adapter.layers
+
+    def oom_after_layer0(trunk, hidden, caches, start, end, aux, carry):
+        # Allocate into layer 0's cache then raise an OOM error mid-loop.
+        k = mx.zeros((1, 1, 16, width), mx.float16)
+        caches[0].update_and_fetch(k, k)
+        mx.eval(caches[0].keys, caches[0].values)
+        raise RuntimeError("metal::malloc: Insufficient Memory")
+
+    monkeypatch.setattr(host.adapter, "layers", oom_after_layer0, raising=False)
+    e = _refused(f.link, Op.FORWARD, model=mid, handle=fresh, tensors=[t])
+    assert e.status == Status.E_MEMORY
+    monkeypatch.setattr(host.adapter, "layers", real_layers, raising=False)
+    assert host.held[fresh].nbytes > 0
+    assert host.cache_bytes >= host.held[fresh].nbytes
+
+
+# H14: Qwen3-Omni Talker/tower pins and _check_carried model_type / empty config checks.
+
+def test_follower_config_disables_omni_talker_pins_omitted_towers_and_checks_type(
+        tmp_path, monkeypatch):
+    from gmlx.cluster import vision
+
+    # Omitting enable_audio_output and tower depth keys must still disable Talker
+    # and pin vision/audio towers to 1 layer.
+    omni_cfg = {
+        "model_type": vision.QWEN3_OMNI,
+        "talker_config": {"num_code_groups": 10 ** 9},
+        "thinker_config": {
+            "text_config": {"model_type": "qwen3_moe", "num_hidden_layers": 4, "hidden_size": 16},
+            "vision_config": {"model_type": "qwen3_omni_moe"},
+            "audio_config": {"model_type": "qwen3_omni_moe"},
+        },
+    }
+    built = host_mod._follower_config(vision.QWEN3_OMNI, omni_cfg)
+    assert built["enable_audio_output"] is False
+    assert "talker_config" not in built
+    assert built["thinker_config"]["vision_config"]["depth"] == 1
+    assert built["thinker_config"]["audio_config"]["encoder_layers"] == 1
+    assert built["thinker_config"]["audio_config"]["num_hidden_layers"] == 1
+
+    # Omitting vision_config entirely on qwen3_vl still pins depth=1.
+    vl_minimal = {
+        "model_type": vision.QWEN3_VL,
+        "text_config": {"model_type": "qwen3", "num_hidden_layers": 4, "hidden_size": 16},
+    }
+    built_vl = host_mod._follower_config(vision.QWEN3_VL, vl_minimal)
+    assert built_vl["vision_config"]["depth"] == 1
+
+    # _check_carried refuses empty _synth_config and mismatched GGUF model_type.
+    from gmlx.commands import tool_preflight
+
+    vlm = {"model_type": vision.QWEN3_VL, "config": vl_minimal}
+    monkeypatch.setattr(tool_preflight, "_synth_config", lambda path: None)
+    with pytest.raises(ValueError, match="no config"):
+        host_mod._check_carried("/fake.gguf", vlm, None)
+
+    monkeypatch.setattr(tool_preflight, "_synth_config",
+                        lambda path: {"model_type": "llama", "num_hidden_layers": 4})
+    with pytest.raises(ValueError, match="does not match"):
+        host_mod._check_carried("/fake.gguf", vlm, None)

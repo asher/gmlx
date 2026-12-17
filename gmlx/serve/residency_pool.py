@@ -389,8 +389,9 @@ class _PoolCore:
                         self._rehome_pending(cache_key)
                         if model_kind != SEGMENT_KIND:
                             self._rehome_room(incoming, model_path)
+                        reserve = self._segment_reserve() if model_kind == SEGMENT_KIND else 0
                         missing = frozenset(
-                            k for k in self._victim_kinds(incoming)
+                            k for k in self._victim_kinds(incoming + reserve)
                             if not _holds_worker(k))
                         if missing:
                             force = force | missing
@@ -403,7 +404,7 @@ class _PoolCore:
                             self._evict_for_room(
                                 incoming, model_path=model_path,
                                 streaming=getattr(build_spec, "stream", None) == "experts",
-                                torn=torn)
+                                torn=torn, extra=reserve)
                         finally:
                             self._publish()
                         self._hit("room")
@@ -1232,8 +1233,8 @@ class _PoolCore:
                 defers = held + incoming > self._budget
             if not defers:
                 self._free_snaps(
-                    self._resident_bytes() + incoming - self._budget, why)
-        while self._entries and self._over_capacity(incoming):
+                    self._resident_bytes() + incoming + extra - self._budget, why)
+        while self._entries and self._over_capacity(incoming + extra):
             victim = min(
                 (e for e in self._entries.values() if not e.pinned and e.busy == 0),
                 key=_victim_order,

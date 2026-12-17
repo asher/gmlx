@@ -1346,10 +1346,10 @@ def test_a_lora_turn_short_of_the_measure_drains_past_the_landed_snapshots(
     deadline, so it is refused, with the snapshot still there."""
     pool = _lora.make_pool(monkeypatch, 64)
     v = _lora.video(pool, "v", 4, busy=True)
-    pool.head = 0
     host = _StandInHost(pool)
     a = _busy_stand_in(pool, "/a.gguf", _lora.GB, host, _lora.GB)
     b = _busy_stand_in(pool, "/b.gguf", _lora.GB, host)
+    pool.head = 0
     with pytest.raises(_lora.LoraRefused) as e:
         _lora.turn(pool, v, 3 * _lora.GB)
     assert e.value.status == 503 and a.draining and b.draining
@@ -1421,3 +1421,39 @@ def test_bodies_that_reach_into_the_snapshots_room_take_them_all_or_none(
         c.admit(free, free, over)
     assert e.value.status == 503 and seg.snapshot_bytes == 3 * GB
     assert bi.held_bytes() == 0 and pool.snapshot_pending() == 0
+
+
+# H12: book_snapshot bounds live headroom, _tearing, _incoming, and _budget == 0.
+
+def test_book_snapshot_enforces_headroom_tearing_incoming_and_unbudgeted():
+    _, pool, _ = make_pool(20, {})
+    seg = _segment(pool, "/s.gguf", 2)
+
+    head = [5 * GB]
+    pool._headroom_fn = lambda: head[0]
+    assert pool.book_snapshot(seg, 1, 2 * GB) == []
+    pool.snapshots_changed(seg, {1: 2 * GB})
+    head[0] = 1 * GB
+    taken = pool.book_snapshot(seg, 2, 2 * GB)
+    assert taken == [(seg.segment, 1, 2 * GB)]
+    pool.snapshots_dropped(seg.segment, [1])
+    pool.snapshots_changed(seg, {2: 2 * GB})
+    head[0] = 0
+    with pytest.raises(SegmentNoRoom, match="live headroom"):
+        pool.book_snapshot(seg, 3, 3 * GB)
+
+    head[0] = 50 * GB
+    pool._budget = 10 * GB
+    pool._tearing = 4 * GB
+    pool._incoming = 3 * GB
+    with pytest.raises(SegmentNoRoom):
+        pool.book_snapshot(seg, 4, 2 * GB)
+    pool._tearing = 0
+    pool._incoming = 0
+
+    pool._budget = 0
+    head[0] = 1 * GB
+    with pytest.raises(SegmentNoRoom, match="live headroom"):
+        pool.book_snapshot(seg, 5, 4 * GB)
+    taken = pool.book_snapshot(seg, 6, 2 * GB)
+    assert taken == [(seg.segment, 2, 2 * GB)]

@@ -170,6 +170,24 @@ def msa_block(path: str, env=None) -> dict | None:
 # The table settings a LOAD carries (``table_stream.stream_ple_env``):
 # automatic, the tables in memory, from the file, and resident.
 TABLE_SETTINGS = ("", "memory", "1", "0")
+# Concrete activation dtypes a LOAD carries (``gmlx.load.dtypes``).
+ACTIVATION_DTYPES = ("bfloat16", "float16", "float32")
+
+
+def dtype_block(model_type: str | None = None, env=None) -> str:
+    """The concrete activation dtype a load under ``env`` uses, as a LOAD
+    carries it: ``bfloat16``, ``float16`` or ``float32``."""
+    from gmlx.envflags import env_value
+    from gmlx.load import dtypes
+
+    raw = (env_value(dtypes.ENV_VAR, env) or dtypes.DEFAULT).strip().lower()
+    if raw == "auto" or raw not in dtypes.CHOICES:
+        name = "bfloat16" if dtypes.has_native_bfloat16() else "float16"
+    else:
+        name = {"bf16": "bfloat16", "fp16": "float16", "fp32": "float32"}.get(raw, raw)
+    if name == "float16" and model_type in dtypes.NO_FLOAT16_MODEL_TYPES:
+        return "float32"
+    return name
 
 
 def tables_block(env) -> str:
@@ -185,7 +203,7 @@ def tables_block(env) -> str:
 def load(link, *, identity: str, file: str, start: int, end: int, kv_bytes: int,
          settings: dict | None = None, on_continue=None, vlm: dict | None = None,
          rope: dict | None = None, msa: dict | None = None,
-         tables: str | None = None) -> "Hop":
+         tables: str | None = None, dtype: str | None = None) -> "Hop":
     """Load layers ``[start, end)`` of the GGUF of ``identity``, which the
     follower finds by its basename ``file``, on ``link``'s follower with
     ``kv_bytes`` of KV room, and return its hop. ``settings`` are the
@@ -213,6 +231,8 @@ def load(link, *, identity: str, file: str, start: int, end: int, kv_bytes: int,
         req["msa"] = msa
     if tables is not None:
         req["tables"] = tables
+    if dtype is not None:
+        req["dtype"] = dtype
     reply = link.request(Op.LOAD, meta=req, on_continue=on_continue)
     meta = reply.meta or {}
     if not reply.model or (meta.get("start"), meta.get("end")) != (int(start), int(end)):
