@@ -13,27 +13,27 @@ listened on until the listener starts again. When the port is taken, as
 by a second ``gmlx serve`` on the same Mac, it logs one line and the
 process runs with the cluster off.
 
-Every connection starts with HELLO and AUTH (see :mod:`gmlx.cluster.link`).
-At most ``PREAUTH_MAX`` connections wait in the handshake at once, and at
-most ``PREAUTH_PER_SOURCE`` from one address. A new connection from an
-address at its cap closes the oldest from that address, and one past the
-total cap the oldest of all, so idle sockets cannot hold the port. A
-connection whose HELLO was answered, as a paired Mac's is, is not
-closed that way: when all of those a cap counts have been answered, the
-new connection is closed instead. One node id holds at most
-``PREAUTH_PER_SOURCE`` such answered connections; one more answered for
-that id takes the place of its oldest, which can then be closed. All
-pairing HELLOs count as one id, as theirs is made up, and all ids
-together hold at most ``PREAUTH_MAX - 1``, so one slot can always be
-taken. Those
-closes log one line at most every ``DROP_LOG_EVERY_S``, with a count.
-A connection refused or broken before it proves the key logs one line
-too, at most every ``DROP_LOG_EVERY_S``, the next one counting those
-left out, so a party that never paired cannot fill the log; one refused
-or broken after its proof always logs its line. One paired Mac holds at
-most ``SESSIONS_PER_PEER`` links here; one more is refused with
-``E_BUSY`` after its proof. The link epoch starts at a random point in
-each process and moves only for a connection that has proved the key.
+Every connection starts with HELLO and AUTH (see
+:mod:`gmlx.cluster.link`). At most ``PREAUTH_MAX`` connections wait in
+the handshake at once, and at most ``PREAUTH_PER_SOURCE`` from one
+address. A new connection from an address at its cap closes the oldest
+from that address, and one past the total cap the oldest of all, so idle
+sockets cannot hold the port. A connection whose HELLO was answered, as
+a paired Mac's is, is not closed that way: when all of those a cap
+counts have been answered, the new connection is closed instead. One
+node id holds at most ``PREAUTH_PER_SOURCE`` such answered connections;
+one more answered for that id takes the place of its oldest, which can
+then be closed. All pairing HELLOs count as one id, as theirs is made
+up, and all ids together hold at most ``PREAUTH_MAX - 1``, so one slot
+can always be taken. Those closes log one line at most every
+``DROP_LOG_EVERY_S``, with a count. A connection refused or broken
+before it proves the key logs one line too, at most every
+``DROP_LOG_EVERY_S``, the next one counting those left out, so a party
+that never paired cannot fill the log; one refused or broken after its
+proof always logs its line. One paired Mac holds at most
+``SESSIONS_PER_PEER`` links here; one more is refused with ``E_BUSY``
+after its proof. The link epoch starts at a random point in each process
+and moves only for a connection that has proved the key.
 
 After AUTH a connection takes PING, STAT and BYE here, and the ops that
 later layers register with :meth:`Listener.handle`. Before each request
