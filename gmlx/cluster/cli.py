@@ -1569,7 +1569,9 @@ def _cmd_push(argv, prog: str) -> int:
     progress.done()
     resumed = got["resumed"]
     if got["have"]:
-        print(f"{peer.name} holds {name} already, at {shown(got['path'])}; nothing was sent")
+        where = ("another of its model folders" if got.get("in") == "models"
+                 else "its push folder")
+        print(f"{peer.name} holds {name} already, in {where}; nothing was sent")
         return 0
     if a.verify_only:
         print(f"{peer.name} does not hold {name}"
@@ -1586,7 +1588,7 @@ def _cmd_push(argv, prog: str) -> int:
         return 1
     print(f"sent {name} to {peer.name}: {_size(got['sent'])}"
           + (f", after {_size(resumed)} kept from an earlier push" if resumed else "")
-          + f"; it is {shown(got['path'])} there")
+          + f"; it is in the push folder of {peer.name}")
     return 0
 
 

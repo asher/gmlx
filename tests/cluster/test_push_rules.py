@@ -277,7 +277,8 @@ def test_a_push_never_overwrites_a_file(pushing, there):
     mtime = dest.stat().st_mtime_ns if dest.exists() else None
     if there == "same-gguf":
         got = _send(p, src)
-        assert got == {"have": True, "sent": 0, "resumed": 0, "path": "tiny.gguf"}
+        assert got == {"have": True, "sent": 0, "resumed": 0, "path": "tiny.gguf",
+                       "in": "push"}
         assert dest.stat().st_mtime_ns == mtime
         return
     with pytest.raises(ClusterRemoteError) as e:
@@ -679,12 +680,22 @@ def test_the_push_command_sends_says_where_and_verifies(pushing, monkeypatch, tm
     assert cli.cmd_cluster(args) == 0
     p.b.settle()
     assert capsys.readouterr().out == (
-        f"sent tiny.gguf to beta: {push.size_text(os.path.getsize(src))}; it is tiny.gguf "
-        "there\n")
+        f"sent tiny.gguf to beta: {push.size_text(os.path.getsize(src))}; it is in the push "
+        "folder of beta\n")
     assert cli.cmd_cluster([*args, "--to", "beta", "--verify-only"]) == 0
     p.b.settle()
     assert capsys.readouterr().out == (
-        "beta holds tiny.gguf already, at tiny.gguf; nothing was sent\n")
+        "beta holds tiny.gguf already, in its push folder; nothing was sent\n")
+    # A copy in another of beta's model folders: said so, with no folder named.
+    m2 = tmp_path / "m2"
+    push.Receiver(p.b.listener, str(p.folder), 0, model_dirs=[str(p.folder), str(m2)])
+    held = _gguf(p.src / "held.gguf", 3)
+    _gguf(m2 / "held.gguf", 3)
+    assert cli.cmd_cluster(["push", held, "--config", str(cfg)]) == 0
+    p.b.settle()
+    assert capsys.readouterr().out == (
+        "beta holds held.gguf already, in another of its model folders; nothing was sent\n")
+    assert not (p.folder / "held.gguf").exists()
 
 
 # What a push may not change, and what it keeps through a failure.
@@ -715,7 +726,7 @@ def test_a_pushed_name_never_changes_what_a_configured_name_loads(pushing, tmp_p
     if there == "same-gguf":
         # The name alone: a FILE_STAT names no folder of the receiver.
         assert _send(p, src) == {"have": True, "sent": 0, "resumed": 0,
-                                 "path": "big.gguf"}
+                                 "path": "big.gguf", "in": "models"}
         assert not p.folder.exists()
     else:
         with pytest.raises(ClusterRemoteError) as e:

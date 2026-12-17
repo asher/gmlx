@@ -158,13 +158,13 @@ the handshake at once (`PREAUTH_MAX`), and at most 2 from one address
 (`PREAUTH_PER_SOURCE`). A new connection from an address that has 2
 others waiting closes one of those, and one past the 8 closes one of
 all: the oldest that has sent nothing, else the oldest. So idle sockets
-cannot hold the port. A connection whose HELLO was answered, which
-takes a paired node id or a waiting pairing, is never the one closed:
-when every connection the cap counts has been answered, the new one is
-closed instead, so a stream of connections that never pass HELLO cannot
-cut a paired Mac's handshake short. A connection leaves that table once
-its proof verifies, and no later one can close it. Those closes log one line a
-minute at most, with a count. A connection refused before its proof
+cannot hold the port. A connection whose HELLO was answered, which takes
+a paired node id or a waiting pairing, is never the one closed: when
+every connection the cap counts has been answered, the new one is closed
+instead, so a stream of connections that never pass HELLO cannot cut a
+paired Mac's handshake short. A connection leaves that table once its
+proof verifies, and no later one can close it. Those closes log one line
+a minute at most, with a count. A connection refused before its proof
 verifies, or that breaks the handshake or sends anything that does not
 parse, is closed and the listener goes on; such connections log one line
 a minute at most, the next line counting the ones left out, so a party
@@ -648,8 +648,9 @@ link's bytes out of the count it reports. Another
 `server.model_dirs` entry that holds the GGUF with the identity sent
 under the names sent answers `have` with its name. No FILE_STAT or
 FILE_END reply names a folder of this Mac: `have` and FILE_END carry the
-file's name alone, and a check carries no folder (`send` reports "its
-push folder"). Only a refusal the user acts on there, such as one for a
+file's name alone, `have` adds `in` (`push` for the push folder,
+`models` for another model folder), and a check carries no folder
+(`send` reports "its push folder"). Only a refusal the user acts on there, such as one for a
 model id, names a path. A push that would
 change what a bare path loads is refused (`Receiver._shadowed`): for
 each model folder the placed file lies in, its path from that folder
@@ -684,92 +685,91 @@ connection's thread sends a CONTINUE in state `writing` every 2 s that
 carries the bytes read back so far, so the sender's stall clock sees a
 read-back of any length move.
 
-Data goes to `NAME.push.part`, a name `gmlx pull` never writes (its
-part is `NAME.part`, which it resumes by its length alone), so a push
-and a download of one name never mix their bytes. `FIRST.push.json`
-records the identity, the
-block size (`push.CHUNK` when the push started) and, for each file, the
-length that reached the disk and the CRC-32 of each block of it, the
-last one partial: the part is synced with `F_FULLFSYNC` every
-`push.SYNC_EVERY` (1 GiB) and at its end, and only then is the record
-written to a temporary name, synced, renamed over the old one and its
-folder synced, so it never runs ahead of the data. A FILE_STAT of the
-same files and identity reads each part back against its CRC-32s,
+Data goes to `NAME.push.part`, a name `gmlx pull` never writes (its part
+is `NAME.part`, which it resumes by its length alone), so a push and a
+download of one name never mix their bytes. `FIRST.push.json` records
+the identity, the block size (`push.CHUNK` when the push started) and,
+for each file, the length that reached the disk and the CRC-32 of each
+block of it, the last one partial: the part is synced with `F_FULLFSYNC`
+every `push.SYNC_EVERY` (1 GiB) and at its end, and only then is the
+record written to a temporary name, synced, renamed over the old one and
+its folder synced, so it never runs ahead of the data. A FILE_STAT of
+the same files and identity reads each part back against its CRC-32s,
 resumes it from the start of its first block that does not match, and
-cuts what lies past it; any other record starts the parts over. A
-chunk larger than `push.CHUNK`, out of order, past its file's end or
-with a CRC-32 that does not match is `E_PROTO`, which closes the link;
-the record keeps what reached the disk; a record write that fails
-removes its temporary file. FILE_END runs on a thread while the
-connection's thread sends a CONTINUE in state `writing` every 2 s, each
-counting one more than the last, so the sender's stall clock sees
-checks that outlast `cluster.timeout_s` move; `cluster.load_timeout_s`
-still caps the whole op. A sender that hangs up meanwhile ends its link
-with one log line; the work goes on to its end. The identity of the
-parts, read through the descriptors the receiver wrote (`/dev/fd`),
-with the files that held their names already, must
-be the one sent, else the parts and the record are removed. A push
-that a file which appeared during it makes change what a bare path
-loads is refused and the parts kept. So is one that would change the
-files of a model id (`Receiver._takeover`): the server's config as its
-last reload left it (`bridge_vlm.server_config`, read at each FILE_END),
-before discovery (`discovery.before_discovery`, which `merge_discovered`
-and a start with `--models-dir` keep), is scanned with
-`discovered_models` as it is and again with the first file listed under
-its name and read from its part (`scan_dirs(extra=...)`): the header,
-and the weights the image pairing reads, every shard of a split DiT.
-Both scans print nothing (`discovery.quiet`). Each chat model the config
-names counts as well, with or without discover, its paths and options
-resolved as serve resolves them (`push._named_files`, `resolve_model`);
-one whose file is not there loads nothing and is left out. For each id
-the files its load opens are found by the functions the load finds them with
-(`push._load_files`): the model; its mmproj, or the speech encoder
-serve pairs (`find_speech_encoder`); its drafter, the one named or,
-when it drafts, the one its load finds (`discovery.companion_drafter`,
-the same call as `mtp_load._resolve_companion_drafter`); its speech
-companion (`asr.companion_path`); and its MSA indexer sidecar
+cuts what lies past it; any other record starts the parts over. A chunk
+larger than `push.CHUNK`, out of order, past its file's end or with a
+CRC-32 that does not match is `E_PROTO`, which closes the link; the
+record keeps what reached the disk; a record write that fails removes
+its temporary file. FILE_END runs on a thread while the connection's
+thread sends a CONTINUE in state `writing` every 2 s, each counting one
+more than the last, so the sender's stall clock sees checks that outlast
+`cluster.timeout_s` move; `cluster.load_timeout_s` still caps the whole
+op. A sender that hangs up meanwhile ends its link with one log line;
+the work goes on to its end. The identity of the parts, read through the
+descriptors the receiver wrote (`/dev/fd`), with the files that held
+their names already, must be the one sent, else the parts and the record
+are removed. A push that a file which appeared during it makes change
+what a bare path loads is refused and the parts kept. So is one that
+would change the files of a model id (`Receiver._takeover`): the
+server's config as its last reload left it (`bridge_vlm.server_config`,
+read at each FILE_END), before discovery (`discovery.before_discovery`,
+which `merge_discovered` and a start with `--models-dir` keep), is
+scanned with `discovered_models` as it is and again with the first file
+listed under its name and read from its part (`scan_dirs(extra=...)`):
+the header, and the weights the image pairing reads, every shard of a
+split DiT. Both scans print nothing (`discovery.quiet`). Each chat model
+the config names counts as well, with or without discover, its paths and
+options resolved as serve resolves them (`push._named_files`,
+`resolve_model`); one whose file is not there loads nothing and is left
+out. For each id the files its load opens are found by the functions the
+load finds them with (`push._load_files`): the model; its mmproj, or the
+speech encoder serve pairs (`find_speech_encoder`); its drafter, the one
+named or, when it drafts, the one its load finds
+(`discovery.companion_drafter`, the same call as
+`mtp_load._resolve_companion_drafter`); its speech companion
+(`asr.companion_path`); and its MSA indexer sidecar
 (`loader.indexer_sidecar`). The second pass runs under
 `discovery.as_if`, so those searches list the parts under their names
 and read their headers from them. A GGUF embeddings model whose mmproj
 the server pairs at its start counts its mmproj
-(`embeddings._paired_mmproj`). For an image model the files are its
-DiT, encoder, VAE and encoder mmproj. An id of both scans one of whose
-files differs from the one its load opens now is refused, naming the
-id and that file. A file for which the load finds nothing now is no
-swap, so a projector or drafter pushed after its model is taken. An id
-renamed or gone is taken, as copying the file by hand does it. Both
-passes run under `discovery.recording`, which collects each OSError the
-scans and searches meet and skip on an entry that could hold a model
-they find once it reads: a discover root gone or unreadable, a folder
-of this user's that its mode keeps out, a file or a link to nothing
-whose header cannot be read. Any one refuses the push, naming the path
-from its discover root, a link by its own name and a root by its whole
-path (`Receiver._shown`), while a scan without the recording skips them
-as before. An entry that never can hold one is not collected: a folder
+(`embeddings._paired_mmproj`). For an image model the files are its DiT,
+encoder, VAE and encoder mmproj. An id of both scans one of whose files
+differs from the one its load opens now is refused, naming the id and
+that file. A file for which the load finds nothing now is no swap, so a
+projector or drafter pushed after its model is taken. An id renamed or
+gone is taken, as copying the file by hand does it. Both passes run
+under `discovery.recording`, which collects each OSError the scans and
+searches meet and skip on an entry that could hold a model they find
+once it reads: a discover root gone or unreadable, a folder of this
+user's that its mode keeps out, a file or a link to nothing whose header
+cannot be read. Any one refuses the push, naming the path from its
+discover root, a link by its own name and a root by its whole path
+(`Receiver._shown`), while a scan without the recording skips them as
+before. An entry that never can hold one is not collected: a folder
 whose name ends in `.gguf`, which a flat scan reads as a file and skips
 (EISDIR) and a recursive one walks, and a folder other than a root that
 this user can never list (`discovery._unlisted`): one the system keeps
 from every process whatever its mode (EPERM, as a volume's
 `.Spotlight-V100`), or one another user owns whose mode keeps this one
-out (EACCES). A scan that raises refuses the push, naming the
-error with each path cut to its file name, and so does a pushed header
-that does not classify or that the memory free cannot hold
+out (EACCES). A scan that raises refuses the push, naming the error with
+each path cut to its file name, and so does a pushed header that does
+not classify or that the memory free cannot hold
 (`classify_gguf(strict=True)`), which a scan without the part skips.
-Either refusal says that the same push sent again resumes the copy
-kept in its part. The push folder lies under a model folder by its real path
+Either refusal says that the same push sent again resumes the copy kept
+in its part. The push folder lies under a model folder by its real path
 or by file identity (`discovery.parts_below`), so a folder named in
 another case on a volume that ignores case is one folder, for this rule
-and for the bare paths. Each part then takes its name with
-a hard link of the part name itself, never what a link there points to,
-which fails on a name that exists; on a volume without hard links,
-`renameatx_np` with `RENAME_EXCL`; on one without that either (exFAT),
-a look that the name is free and a plain rename, so a file that takes
-the name between the two is replaced. The name must then be the file
-the receiver wrote, by `fstat`, else it is removed and the push refused;
-a name that appeared during the push is refused and the part kept.
-The files take their names last to first, so the first shard, the name
-discovery lists a split model under, appears only once the others hold
-theirs. `push.unfinished`, which `gmlx cluster status` lists, lists the
+and for the bare paths. Each part then takes its name with a hard link
+of the part name itself, never what a link there points to, which fails
+on a name that exists; on a volume without hard links, `renameatx_np`
+with `RENAME_EXCL`; on one without that either (exFAT), a look that the
+name is free and a plain rename, so a file that takes the name between
+the two is replaced. The name must then be the file the receiver wrote,
+by `fstat`, else it is removed and the push refused; a name that
+appeared during the push is refused and the part kept. The files take
+their names last to first, so the first shard, the name discovery lists
+a split model under, appears only once the others hold theirs.
+`push.unfinished`, which `gmlx cluster status` lists, lists the
 `NAME.push.part` files and skips the AppleDouble `._NAME.push.part`
 files that macOS writes on exFAT, FAT and SMB volumes, told by their
 magic number `0x00051607`. A FILE_STAT that starts a push, after it
@@ -777,8 +777,9 @@ claims its names, removes each `NAME.push.part` and `NAME.push.json` in
 the push folder whose mtime is older than `PART_MAX_AGE_S` (7 days) and
 whose name no push holds (`Receiver._sweep`); names that start with a
 dot are left. A record is kept while a file it marks as all received
-holds its name with the recorded size (`Receiver._places`): a split
-push that placed some shards resumes from it at any age. Nothing runs on a timer.
+holds its name with the recorded size (`Receiver._places`): a split push
+that placed some shards resumes from it at any age. Nothing runs on a
+timer.
 
 A follower looks a LOAD's file up in the push folder first
 (`segment_dirs`), so a pushed file serves the next split. When a Mac

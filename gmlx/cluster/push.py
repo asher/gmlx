@@ -802,7 +802,8 @@ class Receiver:
         """The push :meth:`_stat` starts, or its reply when it starts none."""
         there = self._held(folder, identity, files)
         if there is not None:
-            return req.reply(meta={"have": True, "path": os.path.basename(there)})
+            return req.reply(meta={"have": True, "path": os.path.basename(there),
+                                   "in": "models"})
         self._refuse_shadow(folder, files, during=False)
         if check and not os.path.isdir(folder):
             return req.reply(meta={"have": False, "offsets": [0] * len(files),
@@ -815,7 +816,7 @@ class Receiver:
             final, offsets, block, sums = self._where(dir_fd, folder, identity, files, check,
                                                       read)
             if all(final):
-                return req.reply(meta={"have": True, "path": files[0].name})
+                return req.reply(meta={"have": True, "path": files[0].name, "in": "push"})
             need = sum(f.size - off for f, off in zip(files, offsets))
             # The bytes of parts past where this push resumes them: the
             # push cuts them, so they count as free.
@@ -1482,7 +1483,10 @@ def send(link, path: str, *, check: bool = False,
         meta["check"] = True
     got = link.request(Op.FILE_STAT, meta=meta).meta or {}
     if got.get("have") is True:
-        return {"have": True, "sent": 0, "resumed": 0, "path": str(got.get("path"))}
+        # "in" says whether the copy is in the push folder or in another of
+        # the receiver's model folders, which it does not name.
+        return {"have": True, "sent": 0, "resumed": 0, "path": str(got.get("path")),
+                "in": "models" if got.get("in") == "models" else "push"}
     offsets = got.get("offsets")
     if (not isinstance(offsets, list) or len(offsets) != len(files)
             or not all(_count(o) and o <= f.size for o, f in zip(offsets, files))):
