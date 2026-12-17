@@ -1222,6 +1222,34 @@ def test_each_load_of_a_split_runs_the_attention_under_the_models_env_window(
     assert "GMLX_MSA_DISABLE" not in os.environ and "GMLX_INDEXER_SIDECAR" not in os.environ
 
 
+@pytest.mark.parametrize("route", ["build", "plan", "pin"])
+def test_a_split_builds_its_vision_config_under_the_models_env_window(monkeypatch, route):
+    """The build's price, gmlx cluster plan and a pin each build the vision
+    container's config under the model's env window, so all three see the
+    indexer sidecar the load merges."""
+    from gmlx.cluster import cli, prepare, routes, vision
+    from gmlx.cluster.errors import ClusterRefusal
+
+    seen: list = []
+
+    def spy(model, mmproj, env=None):
+        seen.append(env)
+        raise RuntimeError("stop")
+    monkeypatch.setattr(vision, "vision_split", spy)
+    monkeypatch.setattr(vision, "splits_with", lambda path, mmproj: True)
+    env = {"GMLX_INDEXER_SIDECAR": "off"}
+    with pytest.raises(ClusterRefusal):
+        if route == "build":
+            prep = SimpleNamespace(setting=None, mmproj="/v.gguf", vision=None, rope=None,
+                                   model_path="/m.gguf", env=env)
+            prepare.Splits._price(None, prep)
+        elif route == "plan":
+            cli._plan_vision("/m.gguf", SimpleNamespace(mmproj="/v.gguf"), env)
+        else:
+            routes._vision_spec("/m.gguf", "/v.gguf", None, env)
+    assert seen == [env]
+
+
 @pytest.mark.parametrize("env,want", [
     ({"GMLX_STREAM_PLE": "memory"}, "memory"), ({"GMLX_STREAM_PLE": "disk"}, "1"),
     ({"GMLX_STREAM_PLE": "0"}, "0"), ({"GMLX_STREAM_PLE": ""}, ""), ({}, "")])

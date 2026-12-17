@@ -1104,9 +1104,9 @@ def check_pinned_nodes(pins, me: str, peers) -> list:
     return [p for p in peers if p.name in pins.nodes]
 
 
-def _plan_vision(path: str, rm):
+def _plan_vision(path: str, rm, env=None):
     """The vision a split of the model ``rm`` keeps, as its build makes
-    it under its rope options, or None: no mmproj, or one no split
+    it under its rope options and env window ``env``, or None: no mmproj, or one no split
     covers. Raises ClusterRefusal when the pair's split cannot be built."""
     import os
 
@@ -1120,7 +1120,7 @@ def _plan_vision(path: str, rm):
         return None
     try:
         with override_scope(getattr(rm, "rope_scaling", None)):
-            return vision_split(path, str(mmproj))
+            return vision_split(path, str(mmproj), env)
     except ClusterError:
         raise
     except Exception as e:  # noqa: BLE001 - as the build takes it
@@ -1186,7 +1186,7 @@ def plan_doc(model: str, path: str, rm, ccfg, home, *, ctx=None, width=None,
     # split leaves the model split without it, as its build does.
     without = policy == "always" and bool(getattr(rm, "mmproj_paired", False))
     try:
-        vision = _plan_vision(path, rm)
+        vision = _plan_vision(path, rm, env)
     except ClusterRefusal as e:
         if not without:
             raise
