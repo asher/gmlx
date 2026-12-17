@@ -1078,7 +1078,7 @@ models:
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| <a id="clusterenabled"></a>`enabled` | on when a Mac is paired | Run the cluster port in this process. `false` keeps a paired Mac out of every cluster. |
+| <a id="clusterenabled"></a>`enabled` | on when a Mac is paired | Run the cluster port in this process. `false` keeps a paired Mac out of every cluster. Turning a running cluster off takes a restart. |
 | <a id="clustername"></a>`name` | the computer name | This Mac's name in `gmlx cluster status` on the other Macs, in lowercase letters, digits and dashes |
 | <a id="clusterport"></a>`port` | `8790` | TCP port of the cluster link. When another process holds it, the cluster is off in this one, with one log line. |
 | <a id="clusterbind"></a>`bind` | `thunderbolt` | Where the port listens: `thunderbolt` for the Thunderbolt bridge, `loopback`, an interface name such as `en0`, or one address. Loopback is always bound as well. |

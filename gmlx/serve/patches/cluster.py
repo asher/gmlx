@@ -15,10 +15,11 @@ long as the pairing holds it; once the pairing ends with the port still
 taken, or when another server holds it, the cluster stays off until this
 server restarts, so a server that waits never takes the port of one that
 restarts. ``gmlx serve --no-cluster`` keeps the cluster
-off. A server whose cluster is off by its config or for want of a
-paired peer reads the config and the pairing store again at each reload
-(SIGHUP or ``POST /v1/reload``) and starts its cluster once they turn it
-on, as the pair commands ask it to; it watches nothing in between. The server's shutdown takes the
+off. A server whose cluster is off by its config, for want of a paired
+peer or after a start that failed reads the config and the pairing store
+again at each reload (SIGHUP or ``POST /v1/reload``) and starts its
+cluster once they turn it on, as the pair commands ask it to; it watches
+nothing in between. A reload never stops a running cluster. The server's shutdown takes the
 splits back from the pool, so no
 new split is made, and closes each split the pool holds, so its followers
 free their layers at once; then it stops the advert, then the listener,
@@ -70,9 +71,17 @@ _OFF: str | None = None
 _CFG = None
 # Set while the server runs, between its lifespan's start and stop.
 _LIVE = False
-# Set while the cluster is off by the config or for want of a paired
-# peer, so a reload reads both again.
+# Set while the cluster is off by the config, for want of a paired peer
+# or after a start that failed, so a reload reads the config and the
+# store again.
 _RECHECK = False
+# Whether the config the server started with is the one it registered,
+# so the cluster follows the config each reload registers.
+_FOLLOW = False
+# Set during a reload's look, and set again by a reload a signal handler
+# runs inside it, which the look then repeats.
+_RECHECKING = False
+_AGAIN = False
 # Why the pairing store could not be read at the last look, or None.
 _STORE_ERROR: str | None = None
 # What the last reload on this thread said about the gmlx app's Local
@@ -82,6 +91,10 @@ _KEYS_NOTE = threading.local()
 # Held by a reload's look and the lifespan's stop. Reentrant: a SIGHUP
 # runs on the thread of the event loop, which may hold it.
 _RECHECK_LOCK = threading.RLock()
+
+# The reasons the cluster is off that this module gives.
+STORE_UNREAD = "the pairing store could not be read; the server log says why"
+START_FAILED = "the cluster listener did not start; see the server log"
 
 
 class ServeNode:
@@ -325,14 +338,32 @@ def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
     name = ccfg.name or default_name()
     lst = Listener(home, name=name, port=ccfg.port, bind=ccfg.bind, addresses=addresses,
                    timeouts=Timeouts.from_cfg(ccfg))
-    # Its handlers are in place before the port opens, so no peer meets a
-    # listener that serves no segment.
-    hosting = Hosting(lst, pool, resolve_in(_live_dirs(cfg, model_paths, live)),
-                      coordinate=ccfg.coordinate)
-    Receiver(lst, push_folder(cfg), int(ccfg.push_reserve_gb * GB),
-             model_dirs=getattr(cfg, "model_dirs", None) or (),
-             config=_live_config(cfg, live))
-    node = ServeNode(lst, hosting, pool=pool, home=home, ccfg=ccfg, name=name)
+    hosting = node = None
+    try:
+        # Its handlers are in place before the port opens, so no peer meets
+        # a listener that serves no segment.
+        hosting = Hosting(lst, pool, resolve_in(_live_dirs(cfg, model_paths, live)),
+                          coordinate=ccfg.coordinate)
+        Receiver(lst, push_folder(cfg), int(ccfg.push_reserve_gb * GB),
+                 model_dirs=getattr(cfg, "model_dirs", None) or (),
+                 config=_live_config(cfg, live))
+        node = ServeNode(lst, hosting, pool=pool, home=home, ccfg=ccfg, name=name)
+        return _bind(node, retry_s)
+    except BaseException:
+        # Nothing of a start that raised is left to hold the port or the
+        # pool at a later start.
+        if node is not None:
+            node.stop()
+        else:
+            lst.stop()
+            if hosting is not None:
+                hosting.close()
+        raise
+
+
+def _bind(node: ServeNode, retry_s: float) -> ServeNode | None:
+    """Bind the listener of ``node``, as :func:`start_cluster` says."""
+    lst, hosting, home = node.listener, node.hosting, node.home
     # Quiet on a taken port, which this function says itself.
     if lst.start(retry=True):
         node.listening()
@@ -369,7 +400,7 @@ def stop_cluster() -> None:
 
 
 def _start(cfg, *, live: bool | None = None) -> None:
-    global _NODE, _OFF
+    global _NODE, _OFF, _RECHECK
     from gmlx.serve import bridge_vlm as serving
 
     pool = getattr(importlib.import_module(_SERVER), "_kq_residency_pool", None)
@@ -382,7 +413,10 @@ def _start(cfg, *, live: bool | None = None) -> None:
         _log.warning("cluster: the listener did not start; the cluster is off in this "
                      "process", exc_info=True)
     if _NODE is None:
-        _OFF = "the cluster listener did not start; see the server log"
+        with _RECHECK_LOCK:
+            _OFF = START_FAILED
+            # A later reload tries again.
+            _RECHECK = True
         return
     _OFF = None
     _ask_local_network(cfg.cluster)
@@ -412,7 +446,7 @@ def off_reason(cfg) -> str:
     # The store's path and the parser's words stay in the log: the reason
     # is served at GET /v1/cluster.
     if _STORE_ERROR is not None:
-        return "the pairing store could not be read; the server log says why"
+        return STORE_UNREAD
     return "no peer is paired"
 
 
@@ -494,44 +528,70 @@ def take_keys_note() -> str | None:
 
 def recheck() -> bool:
     """At a reload of the server, once it has read the changed file: start
-    the cluster when it is off by the config or for want of a paired peer
-    and the config the reload read and the pairing store turn it on now,
-    else keep the reason it is off current. True when its listener runs;
-    a port another process holds leaves it off as at a start. Off for
-    any other reason, or on, it does nothing. The cluster starts from the
-    config the reload left, as a restart would; once it runs, later
-    reloads change only the folders a LOAD looks in and the config the
-    push receiver reads. A SIGHUP reload runs this on the event loop's
-    thread, so the one start it makes (the listener bind, the bridge
-    lookup, the advert and the Local Network prompt) holds the loop
-    once, as the rest of that reload does."""
+    the cluster when it is off by the config, for want of a paired peer
+    or after a start that failed, and the config the reload read and the
+    pairing store turn it on now, else keep the reason it is off current.
+    True when its listener runs; a port another process holds leaves it
+    off as at a start. Off for any other reason, or on, it does nothing:
+    a reload never stops a running cluster, so turning it off takes a
+    restart. The cluster starts from the config the reload left, as a
+    restart would; once it runs, later reloads change only the folders a
+    LOAD looks in and the config the push receiver reads. A SIGHUP reload
+    runs this on the event loop's thread, so the one start it makes (the
+    listener bind, the bridge lookup, the advert and the Local Network
+    prompt) holds the loop once, as the rest of that reload does. A
+    reload a signal handler runs inside this one's look only asks it to
+    look again, so the cluster starts at most once."""
+    global _RECHECKING, _AGAIN
+    with _RECHECK_LOCK:
+        if _RECHECKING:
+            _AGAIN = True
+            return False
+        _KEYS_NOTE.note = None
+        _RECHECKING = True
+        try:
+            on = False
+            while True:
+                _AGAIN = False
+                on = _recheck_once() or on
+                if not _AGAIN or _NODE is not None:
+                    return on
+        finally:
+            _RECHECKING = False
+
+
+def _recheck_once() -> bool:
+    """One look of :func:`recheck`, its lock held."""
     global _OFF, _RECHECK
     from gmlx.serve import bridge_vlm as serving
 
-    with _RECHECK_LOCK:
-        _KEYS_NOTE.note = None
-        if not (_LIVE and _RECHECK) or _NODE is not None or _CFG is None:
-            return False
-        registered = serving.server_config()
-        cfg = registered or _CFG
-        if not _enabled(cfg):
-            _OFF = off_reason(cfg)
-            return False
-        _RECHECK = False
-        by_store = _store_decides(cfg)
-        if by_store:
-            _log.info("cluster: a peer is paired now; the cluster starts in this process")
-        else:
-            _log.info("cluster: cluster.enabled is true now; the cluster starts in this "
-                      "process")
-        _start(cfg, live=True if registered is not None else None)
-        node = _NODE
-        on = node is not None and node.reason() is None
-        if on:
-            # Only a cluster that runs needs the keys. _CFG holds the host
-            # and port this server bound; a reload does not move the socket.
-            _KEYS_NOTE.note = _note_app_keys(_CFG, cfg.cluster)
-        return on
+    if not (_LIVE and _RECHECK) or _NODE is not None or _CFG is None:
+        return False
+    registered = serving.server_config()
+    cfg = registered or _CFG
+    if not _enabled(cfg):
+        _OFF = off_reason(cfg)
+        return False
+    _RECHECK = False
+    by_store = _store_decides(cfg)
+    if _OFF == START_FAILED:
+        _log.info("cluster: the cluster starts again in this process")
+    elif not by_store:
+        _log.info("cluster: cluster.enabled is true now; the cluster starts in this "
+                  "process")
+    elif _OFF == "cluster.enabled is false":
+        _log.info("cluster: cluster.enabled is no longer false and a peer is paired; the "
+                  "cluster starts in this process")
+    else:
+        _log.info("cluster: a peer is paired now; the cluster starts in this process")
+    _start(cfg, live=True if registered is not None else None)
+    node = _NODE
+    on = node is not None and node.reason() is None
+    if on:
+        # Only a cluster that runs needs the keys. _CFG holds the host
+        # and port this server bound; a reload does not move the socket.
+        _KEYS_NOTE.note = _note_app_keys(_CFG, cfg.cluster)
+    return on
 
 
 def prepare_cluster(cfg, *, off: bool = False) -> None:
@@ -540,12 +600,16 @@ def prepare_cluster(cfg, *, off: bool = False) -> None:
     --no-cluster``. Whether the cluster runs is read on the event loop's
     thread first: off, as with no peer paired, the server starts and stops
     as it does without a cluster, with no thread made and no line logged."""
-    global _CFG, _OFF
+    global _CFG, _OFF, _FOLLOW
     from gmlx import cluster
+    from gmlx.serve import bridge_vlm as serving
     from gmlx.upstream.patching import link
 
     app = importlib.import_module(f"{_SERVER}.app").app
     _CFG = cfg
+    # Read before uvicorn starts, so a reload in the startup window does
+    # not pin the cluster to this config.
+    _FOLLOW = serving.server_config() is cfg
     if off:
         _OFF = "serve --no-cluster"
         return
@@ -556,7 +620,7 @@ def prepare_cluster(cfg, *, off: bool = False) -> None:
         global _OFF, _LIVE, _RECHECK
         on = _enabled(cfg)
         if on:
-            await asyncio.to_thread(_start, cfg)
+            await asyncio.to_thread(_start, cfg, live=_FOLLOW)
             if _NODE is not None and _NODE.reason() is None:
                 # In the log, where the menu bar's start finds it.
                 await asyncio.to_thread(_note_app_keys, cfg, cfg.cluster, _KEYS_WHY_START)
@@ -587,5 +651,9 @@ def node() -> ServeNode | None:
 
 
 def state() -> tuple:
-    """``(node, why the cluster is off, config)`` of this server."""
-    return _NODE, _OFF, _CFG
+    """``(node, why the cluster is off, config)`` of this server: the
+    config as its last reload left it, which the routes read while no
+    node runs."""
+    from gmlx.serve import bridge_vlm as serving
+
+    return _NODE, _OFF, (serving.server_config() if _FOLLOW else None) or _CFG

@@ -69,7 +69,7 @@ _log = logging.getLogger(__name__)
 # first time, then doubled at each failure in a row, up to the most.
 BACKOFF_S = 1.0
 BACKOFF_MAX_S = 30.0
-# How long the next makes of a file whose split fell back to a whole load
+# How long the next loads of a file whose split fell back to a whole load
 # (SplitDeferred) skip the split, so a retried load does not load and
 # unload the peers' segments at each attempt.
 FALL_BACK_HOLD_S = 30.0
@@ -252,7 +252,8 @@ class Prepared:
         without a cluster, with a line saying why. The claim stays until
         the acquire ends and answers a peer's LOAD that this Mac loads the
         file whole, so no segment of it lands here beside the whole load;
-        the next makes of the file skip the split for FALL_BACK_HOLD_S."""
+        the next loads of the file skip the split for FALL_BACK_HOLD_S
+        (:meth:`Splits.held_back`, :meth:`Splits._still_held`)."""
         name = os.path.basename(self.model_path)
         hops, self.hops, self.plan = self.hops, [], None
         with self.splits._lock:

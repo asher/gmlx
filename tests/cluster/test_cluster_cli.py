@@ -1479,10 +1479,10 @@ def test_the_named_restart_never_crosses_address_families(monkeypatch, asked, ru
     ("::", True, cli._STOP_START)])
 def test_a_server_bound_to_every_address_is_named_at_a_lan_address_of_this_mac(
         monkeypatch, run_host, own, how):
-    """gmlx cluster status --host 192.168.1.5 with a server bound to
-    0.0.0.0 on that port names that server's restart when the address is
-    this Mac's own; another Mac's address, a loopback bind or an IPv6 bind
-    is never named."""
+    """gmlx cluster status --config FILE, whose server.host is
+    192.168.1.5, with a server bound to 0.0.0.0 on that port names that
+    server's restart when the address is this Mac's own; another Mac's
+    address, a loopback bind or an IPv6 bind is never named."""
     from gmlx.serve import lifecycle
 
     monkeypatch.setattr(lifecycle, "classify_runs",
@@ -1491,10 +1491,75 @@ def test_a_server_bound_to_every_address_is_named_at_a_lan_address_of_this_mac(
     assert cli._restart_for("192.168.1.5", 8080) == how
 
 
-def test_own_address_binds_and_never_looks_up_a_name():
-    assert cli._own_address("127.0.0.1")
+def test_own_address_binds_and_never_looks_up_a_name(monkeypatch):
+    """An address is this Mac's when a socket binds to it, in its family;
+    a name makes no socket and is not looked up."""
+    import socket
+
+    made: list = []
+
+    class Sock:
+        def __init__(self, family, kind):
+            made.append(family)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def bind(self, addr):
+            if addr[0] not in ("127.0.0.1", "fd00::5"):
+                raise OSError("Can't assign requested address")
+
+    monkeypatch.setattr(socket, "socket", Sock)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: pytest.fail("looked up"))
+    assert cli._own_address("127.0.0.1") and cli._own_address("fd00::5")
     assert not cli._own_address("192.0.2.1")
-    assert not cli._own_address("gmlx-peer.local")
+    assert made == [socket.AF_INET, socket.AF_INET6, socket.AF_INET]
+    assert not cli._own_address("gmlx-peer.local") and len(made) == 3
+
+
+@pytest.mark.parametrize("runs, how", [
+    (["::", "127.0.0.1"], "gmlx restart --host :: --port 8080"),
+    (["127.0.0.1"], cli._STOP_START),
+    (["0.0.0.0"], cli._STOP_START),
+    (["::1"], "gmlx restart --host ::1 --port 8080")])
+def test_a_status_asked_at_every_ipv6_address_reads_and_names_the_ipv6_server(
+        monkeypatch, runs, how):
+    """A server bound to "::" answers IPv6 alone, so a status asked at
+    "::" reads [::1], and names the restart of a server that answers
+    there, never one bound to IPv4 alone on the same port."""
+    from gmlx.serve import lifecycle
+
+    urls: list = []
+    monkeypatch.setattr(lifecycle, "get_json", lambda url, **kw: urls.append(url) or {
+        "enabled": False, "reason": "no peer is paired"})
+    assert cli._cluster_of("::", 8080)["url"] == "[::1]:8080"
+    assert urls == ["http://[::1]:8080/v1/cluster"]
+    monkeypatch.setattr(lifecycle, "classify_runs", lambda: (
+        [{"host": h, "port": 8080, "pid": 40 + i} for i, h in enumerate(runs)], []))
+    assert cli._restart_for("::", 8080) == how
+
+
+@pytest.mark.parametrize("bad", [{"host": 127}, {"host": ["127.0.0.1"]}, {"port": "80x"},
+                                 {"port": [8080]}])
+def test_a_runfile_a_hand_edit_left_is_passed_over_with_no_traceback(
+        monkeypatch, capsys, _no_local_server, bad):
+    """status and the first pairing skip a runfile whose host or port does
+    not read, and still name the servers whose runfiles do."""
+    from gmlx.serve import lifecycle
+
+    runs = [{"host": "127.0.0.1", "port": 8080, "pid": 40, **bad},
+            {"host": "0.0.0.0", "port": 8080, "pid": 41}]
+    monkeypatch.setattr(lifecycle, "classify_runs", lambda: (runs, []))
+    monkeypatch.setattr(lifecycle, "refresh_menubar_bundle", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_cluster_of", lambda host, port, api_key=None: None)
+    assert cli._restart_for("127.0.0.1", 8080) == "gmlx restart --host 0.0.0.0 --port 8080"
+    _no_local_server["after"](None)
+    assert capsys.readouterr().out == (
+        "restart the gmlx server at 0.0.0.0:8080 so it starts its cluster: "
+        "gmlx restart --host 0.0.0.0 --port 8080\n" + _TERMINAL_LINE)
 
 
 def test_status_reads_a_reply_nested_too_deep_as_no_server(nodes, monkeypatch, capsys,
