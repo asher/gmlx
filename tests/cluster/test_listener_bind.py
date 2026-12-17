@@ -897,3 +897,54 @@ def test_oversize_frame_revokes_unpaired_session_and_mine_error_refuses_cleanly(
             r.close()
     b.settle()
     assert not [rec for rec in caplog.records if rec.exc_info]
+
+
+# L3, L4, L5: Listener.start closes bound sockets on failure; ClusterHome
+# replace_peer captures old atomically and hold_port/release_port lock;
+# Listener._next_epoch skips epochs held by active sessions.
+
+def test_listener_start_closes_sockets_on_error_and_next_epoch_skips_active(tmp_path):
+    from types import SimpleNamespace
+
+    home = pairing.ClusterHome(tmp_path / "cluster")
+    lst = listener_mod.Listener(home, name="alpha", port=0, addresses=[LOOPBACK])
+
+    def boom():
+        raise RuntimeError("on_bound failed")
+
+    with pytest.raises(RuntimeError, match="on_bound failed"):
+        lst.start(on_bound=boom)
+    assert lst._sockets == []
+    assert not lst.active
+
+    # L5: _next_epoch must skip epochs held in self._sessions.
+    lst._epoch = 0xFFFE
+    lst._sessions = {object(): SimpleNamespace(epoch=0xFFFF), object(): SimpleNamespace(epoch=1)}
+    assert lst._next_epoch() == 2
+
+
+def test_pairing_replace_peer_returns_old_and_port_hold_locks(tmp_path, monkeypatch):
+    import contextlib
+    import time
+
+    home = pairing.ClusterHome(tmp_path / "cluster")
+    first = pairing.PeerRecord(node_id="b" * 32, name="beta", key="11" * 32)
+    second = pairing.PeerRecord(node_id="b" * 32, name="beta", key="22" * 32)
+    stored1, old1 = home.replace_peer(first)
+    assert stored1.key == first.key and old1 is None
+    stored2, old2 = home.replace_peer(second)
+    assert stored2.key == second.key and old2 is not None and old2.key == first.key
+
+    locks = []
+    real_locked = home.locked
+
+    @contextlib.contextmanager
+    def spy_locked():
+        locks.append("enter")
+        with real_locked():
+            yield
+
+    monkeypatch.setattr(home, "locked", spy_locked)
+    home.hold_port(8790, time.time() + 60)
+    home.release_port(8790)
+    assert len(locks) == 2

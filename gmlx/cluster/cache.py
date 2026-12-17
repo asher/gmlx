@@ -443,6 +443,7 @@ class RemoteSegmentCache(_BaseCache):
         handles = (self._ensure(sync=False), other._ensure(sync=False))
         # The stamp covers both sides' rows, as a batch cache's extend makes it.
         self._restamped(Op.CACHE_EXTEND, handles, {}, lambda: _cascade_extend(self, other))
+        self.batch = True
 
     def filter(self, batch_indices) -> None:
         rows = _ints(batch_indices)

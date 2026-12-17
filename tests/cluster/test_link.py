@@ -1114,3 +1114,80 @@ def test_tcp_connect_falls_back_across_getaddrinfo_results(monkeypatch):
             c.close()
         srv.close()
 
+
+
+# L1: TcpConn.send and recv close the socket on BaseException (KeyboardInterrupt)
+# so a later link.bye() cannot write onto a half-framed stream.
+
+def test_tcp_conn_closes_on_keyboard_interrupt_in_send_and_recv():
+    from gmlx.cluster.transport import TcpConn
+
+    s1, s2 = socket.socketpair()
+    try:
+        conn = TcpConn(s1, "beta")
+
+        class _InterruptSock:
+            def __init__(self, real):
+                self._real = real
+
+            def settimeout(self, t):
+                self._real.settimeout(t)
+
+            def sendmsg(self, bufs):
+                raise KeyboardInterrupt
+
+            def recv_into(self, buf, n):
+                raise KeyboardInterrupt
+
+            def shutdown(self, how):
+                self._real.shutdown(how)
+
+            def close(self):
+                self._real.close()
+
+        conn._sock = _InterruptSock(s1)
+        with pytest.raises(KeyboardInterrupt):
+            conn.send(P.Frame(op=Op.PING, seq=1), deadline=None)
+        assert conn.closed
+    finally:
+        s1.close()
+        s2.close()
+
+    s3, s4 = socket.socketpair()
+    try:
+        conn2 = TcpConn(s3, "beta")
+        conn2._sock = _InterruptSock(s3)
+        with pytest.raises(KeyboardInterrupt):
+            conn2.recv(deadline=None)
+        assert conn2.closed
+    finally:
+        s3.close()
+        s4.close()
+
+
+# L2: ClusterProtocolError arriving at or past deadline must remain a
+# ClusterProtocolError instead of being wrapped into timed_out=True / ClusterNoAnswer.
+
+def test_link_request_preserves_protocol_error_at_deadline(monkeypatch):
+    from gmlx.cluster import link as link_mod
+    from gmlx.cluster.errors import ClusterNoAnswer
+
+    class _ProtoAtDeadlineConn(Conn):
+        closed = False
+
+        def send(self, frame, *, deadline):
+            pass
+
+        def recv(self, *, deadline, preauth=False):
+            raise ClusterProtocolError("beta: bad magic", peer="beta")
+
+        def close(self):
+            self.closed = True
+
+    ticks = iter([100.0, 200.0, 200.0])
+    monkeypatch.setattr(link_mod, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    link = Link(_ProtoAtDeadlineConn(), peer="beta")
+    with pytest.raises(ClusterProtocolError) as exc:
+        link.request(Op.HELLO, deadline=Deadline.fixed(5.0), preauth=True)
+    assert not exc.value.timed_out
+    assert not isinstance(exc.value, ClusterNoAnswer)

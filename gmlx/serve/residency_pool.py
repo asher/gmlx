@@ -462,23 +462,25 @@ class _PoolCore:
                     if entry.split is None and prep is not None:
                         entry.gave_way_to = prep.gave_way_to
                     # The LoRA figures are read before the hold: no
-                    # cache lock is taken inside it.
+                    # cache lock is taken inside it. Keep split watcher and
+                    # rebuild wiring inside the same teardown guard so an
+                    # interrupt after prep.taken = True still tears down entry.
                     try:
                         self._hit("inserting")
                         lora = self._new_ledger(entry)
+                        if entry.split is not None:
+                            self._watch_split(entry)
+                            # Its acquire, which loads it whole once it fits,
+                            # and its split's plan and price, which form it
+                            # again when that load fails.
+                            entry.rebuild = _Rebuild(
+                                adapter_path=adapter_path, model_kind=model_kind,
+                                extra=tuple(cache_key[3:]), env=env,
+                                build_spec=build_spec, loaded_as=loaded_as,
+                                prep=prep.template())
                     except BaseException:
                         self._teardown(entry, late)
                         raise
-                    if entry.split is not None:
-                        self._watch_split(entry)
-                        # Its acquire, which loads it whole once it fits,
-                        # and its split's plan and price, which form it
-                        # again when that load fails.
-                        entry.rebuild = _Rebuild(
-                            adapter_path=adapter_path, model_kind=model_kind,
-                            extra=tuple(cache_key[3:]), env=env,
-                            build_spec=build_spec, loaded_as=loaded_as,
-                            prep=building_split.get().template())
                     try:
                         with self._lock:
                             self._rehome_insert_check(model_path)

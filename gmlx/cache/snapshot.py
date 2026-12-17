@@ -555,14 +555,22 @@ def anchor_exact_store(
         if pending:
             from gmlx.eval_guard import guard
             guard.eval(*pending, site="anchor-store", owner="owned")
-        with manager.lock:
-            idx[key] = (clones, nbytes)
-            idx.move_to_end(key)
-        if any(getattr(c, "cluster_remote", False) for c in prompt_cache):
-            # A split model's anchor: dropped as its follower drops it.
+        has_remote = any(getattr(c, "cluster_remote", False) for c in prompt_cache)
+        if has_remote:
+            # Register before inserting into idx so an eviction arriving right
+            # after prefix_cache_clone is not missed.
             from gmlx.cluster.cache import watch_prefix_cache
 
             watch_prefix_cache(manager, prompt_cache)
+        with manager.lock:
+            if has_remote and any(
+                getattr(c, "cluster_remote", False) and getattr(c, "evicted", False)
+                for c in clones
+            ):
+                _ckpt_decline(manager, "anchor_evicted")
+                return False
+            idx[key] = (clones, nbytes)
+            idx.move_to_end(key)
         _ckpt_bump(manager, "anchor_stores")
         _log.info("APC anchor store: tokens=%d", len(ids))
         return True

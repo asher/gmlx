@@ -1078,7 +1078,7 @@ def plan_pins(nodes, cuts, setting, *, flags=("--nodes", "--cuts")):
 
     fn, fc = flags
     nodes = tuple(_csv(nodes) if isinstance(nodes, str) or nodes is None else nodes)
-    bad = [n for n in nodes if not isinstance(n, str) or clean_name(n) != n]
+    bad = [n for n in nodes if not isinstance(n, str) or not n or clean_name(n) != n]
     if bad:
         raise PinError(f"{fn}: {bad[0]!r} is not a node name")
     if len(set(nodes)) != len(nodes):

@@ -1416,3 +1416,95 @@ def test_kv_bits_in_os_environ_does_not_skew_split_env_or_follower_kv_rates(
     under_env_rates = cluster_host._kv_rates(path, seg)
     assert under_env_rates == base_rates
 
+
+
+# L7: _cold_load tears down entry if _watch_split raises after prep.taken = True.
+
+def test_cold_load_tears_down_entry_when_watch_split_raises(monkeypatch):
+    from types import SimpleNamespace
+
+    from test_residency import make_pool
+
+    _, pool, _ = make_pool(10, {})
+    torn: list = []
+    entry = SimpleNamespace(
+        model_path="/m.gguf", priced_up=False, loaded_as=None, gave_way_to=None,
+        split=SimpleNamespace(), lora=None, rebuild=None,
+    )
+    monkeypatch.setattr(pool, "_build", lambda *a, **kw: entry)
+    monkeypatch.setattr(pool, "_new_ledger", lambda e: None)
+    monkeypatch.setattr(pool, "_watch_split", lambda e: (_ for _ in ()).throw(RuntimeError("watch failed")))
+    monkeypatch.setattr(pool, "_teardown", lambda e, late=None: torn.append(e))
+
+    with pytest.raises(RuntimeError, match="watch failed"):
+        pool._cold_load(("k", "/m.gguf", None), "/m.gguf", None, "chat", 1024, 1024,
+                        ttl=None, env=None, build_spec=None, loaded_as="m",
+                        drained=[0], late=[])
+    assert torn == [entry]
+
+
+# L12: populate.start_populate forwards keep to _streamed_tables and calls
+# resident_fraction on wants (after subtracting excluded tables).
+
+def test_populate_forwards_keep_to_streamed_tables_and_checks_wants_residency(
+        tmp_path, monkeypatch):
+    from gmlx.load import populate
+
+    f = tmp_path / "model.gguf"
+    f.write_bytes(b"\x00" * 4096)
+    key = os.path.realpath(str(f))
+    seen_keep = []
+    seen_ranges = []
+
+    monkeypatch.setattr(populate, "_streamed_tables",
+                        lambda paths, keep=None: (seen_keep.append(keep) or {key: [(1024, 2048)]}))
+    monkeypatch.setattr(populate, "_stored_stacks", lambda paths: {})
+    monkeypatch.setattr(populate, "kept_ranges", lambda paths, keep: {key: [(0, 4096)]})
+    monkeypatch.setattr(populate, "resident_fraction",
+                        lambda p, ranges=None: (seen_ranges.append(ranges) or 1.0))
+
+    pred = lambda name: True  # noqa: E731
+    populate.start_populate([str(f)], keep=pred)
+    assert seen_keep == [pred]
+    # wants excludes the streamed table range (1024, 2048) from kept (0, 4096).
+    assert seen_ranges == [[(0, 1024), (2048, 4096)]]
+
+
+# L14: merge_indexer_sidecar passes extra_skip and filters s_kmeta when keep is set.
+
+def test_merge_indexer_sidecar_skips_and_filters_non_segment_tensors(tmp_path, monkeypatch):
+    from gmlx.load import loader
+
+    sidecar = tmp_path / "m-indexer.gguf"
+    sidecar.write_bytes(b"")
+    monkeypatch.setattr(loader, "_resolve_indexer_sidecar",
+                        lambda *a, **kw: str(sidecar))
+    monkeypatch.setattr("gmlx.load.preflight.find_split_shards", lambda p: [p])
+    hdr = SimpleNamespace(tensors=[
+        SimpleNamespace(name="blk.0.indexer.weight"),
+        SimpleNamespace(name="blk.3.indexer.weight"),
+    ])
+    monkeypatch.setattr("gmlx.load.headerscan.scan_gguf", lambda p, array_limit=0: hdr)
+
+    seen_skip = []
+
+    def fake_wire(path, *, zero_copy=True, expect_quant=False, extra_skip=()):
+        seen_skip.append(tuple(extra_skip))
+        return (
+            {"blk.0.indexer.weight": "a0", "blk.3.indexer.weight": "a3"},
+            {"blk.0.indexer.weight": "q8_0", "blk.3.indexer.weight": "q8_0"},
+            "minimax_m3",
+            {"minimax_m3.attention.indexer.top_k": 64},
+            {"blk.0.indexer.weight": [4, 4], "blk.3.indexer.weight": [4, 4]},
+        )
+
+    monkeypatch.setattr(loader, "load_gguf_wire_bytes", fake_wire)
+    arrays, kmeta, meta, shapes = {}, {}, {}, {}
+    loader.merge_indexer_sidecar(
+        str(tmp_path / "m.gguf"), "minimax_m3", arrays, kmeta, meta, shapes,
+        keep=lambda n: n.startswith("blk.0."),
+    )
+    assert seen_skip == [("blk.3.indexer.weight",)]
+    assert list(arrays) == ["blk.0.indexer.weight"]
+    assert list(kmeta) == ["blk.0.indexer.weight"]
+    assert set(shapes) == {"blk.0.indexer.weight", "blk.3.indexer.weight"}

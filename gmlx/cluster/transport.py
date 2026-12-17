@@ -274,6 +274,10 @@ class TcpConn(Conn):
             self._fail(f"send failed: {e}", e)
         except (OverflowError, ValueError) as e:     # a wait settimeout refuses
             self._fail(f"cannot send under a wait of that length: {e}", e)
+        except BaseException:
+            # Close on interrupt so a later bye() cannot write onto a half-framed stream.
+            self.close()
+            raise
 
     def _recv_some(self, part: memoryview, deadline: float | None,
                    stall_s: float | None, started: list) -> int:
@@ -360,6 +364,9 @@ class TcpConn(Conn):
             self.close()
             raise ClusterProtocolError(f"{self.peer}: a frame that does not parse: {e}",
                                        peer=self.peer) from e
+        except BaseException:
+            self.close()
+            raise
 
 
 def _tune(sock: socket.socket) -> None:

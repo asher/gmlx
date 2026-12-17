@@ -443,7 +443,8 @@ def _start(cfg, *, live: bool | None = None) -> None:
             _RECHECK = True
         return
     _OFF = None
-    _ask_local_network(cfg.cluster)
+    if getattr(_NODE, "off", None) is None:
+        _ask_local_network(cfg.cluster)
 
 
 def _ask_local_network(ccfg) -> None:

@@ -1114,7 +1114,8 @@ def _check_cluster(cfg, home):
     if cluster.off_by_env():
         return _check("cluster", "PASS", f"off (GMLX_CLUSTER=0); paired: {names or 'none'}")
     if not cluster.enabled(ccfg, home):
-        return _check("cluster", "PASS", f"off (cluster.enabled); paired: {names or 'none'}")
+        why = "cluster.enabled" if ccfg.enabled is False else "no peer is paired"
+        return _check("cluster", "PASS", f"off ({why}); paired: {names or 'none'}")
     if not peers:
         return _check("cluster", "WARN",
                       "cluster.enabled is on but no Mac is paired; run `gmlx cluster pair`")

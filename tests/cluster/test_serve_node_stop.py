@@ -141,3 +141,33 @@ def test_wait_for_port_transitions_to_off_on_splits_or_try_port_error(tmp_path, 
     assert node3.waiting is None and node3.off is not None and "boom" in node3.off
     assert node3.reason() == node3.off
     assert hosting3.closed >= 1
+
+
+# L11: _start must not invoke _ask_local_network when _NODE.off is set.
+
+def test_start_skips_local_network_prompt_when_node_is_off(monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+
+    from gmlx.config import ClusterCfg
+
+    asked = []
+    monkeypatch.setattr(sc, "_ask_local_network", lambda ccfg: asked.append(ccfg))
+    monkeypatch.setattr(sc, "_NODE", None)
+    monkeypatch.setattr(sc, "_OFF", None)
+
+    off_node = SimpleNamespace(off="port is taken")
+    monkeypatch.setattr(sc, "start_cluster", lambda *a, **kw: off_node)
+    srv_mod = importlib.import_module(sc._SERVER)
+    monkeypatch.setattr(srv_mod, "_kq_residency_pool", object(), raising=False)
+
+    cfg = SimpleNamespace(cluster=ClusterCfg(enabled=True))
+    sc._start(cfg)
+    assert asked == []
+    assert sc._NODE is off_node
+
+    live_node = SimpleNamespace(off=None)
+    monkeypatch.setattr(sc, "start_cluster", lambda *a, **kw: live_node)
+    sc._start(cfg)
+    assert asked == [cfg.cluster]
+    monkeypatch.setattr(sc, "_NODE", None)

@@ -194,20 +194,22 @@ class BodyHold:
         when it fits once the others are read, or the snapshots it counted
         are gone."""
         global _held
+        busy = False
         with _HELD_LOCK:
             others = _held - self.n
             if need <= free - others:
                 add = max(0, need - self.n) if add is None else add
                 _tell_pool(_held + add)
-                if not _snapshot_room(_held + add):
-                    _tell_pool(_held)
-                    raise _busy(need, free, others)
-                _held += add
-                self.n += add
-                return
-        if need > free:
-            raise over()
-        raise _busy(need, free, others)
+                if _snapshot_room(_held + add):
+                    _held += add
+                    self.n += add
+                    return
+                _tell_pool(_held)
+                # Release _HELD_LOCK before _busy() calls readiness() -> pool._lock.
+                busy = True
+        if busy or need <= free:
+            raise _busy(need, free, others)
+        raise over()
 
     def _turn(self) -> None:
         with _HELD_LOCK:

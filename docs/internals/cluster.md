@@ -373,9 +373,9 @@ stdin, a pipe from the process that made the advert, reads end of file.
 So an advert ends with that process however it ends, a `kill PID` or a
 crash included, and no stale `pairing=1` stays on the bridge. The shell
 leads its own process group. A stop closes the pipe and waits half its
-time; then it sends SIGTERM to the group, which reaches `dns-sd` even
+time. Next it sends SIGTERM to the group, which reaches `dns-sd` even
 before the shell's trap is set, and waits the rest of its time, at least
-a fifth of a second; then it sends SIGKILL to what is left of the
+a fifth of a second. Finally it sends SIGKILL to what is left of the
 group, which takes a `dns-sd` forked as the SIGTERM went out. A
 `dns-sd` left by a shell that ended alone gets the same two signals. The
 stop reaps the shell last, so the group id stays theirs while it signals.
@@ -440,13 +440,14 @@ beside the bundle holds a hash of each). Without the keys a service
 install that writes a new trampoline signs the script alone, as before
 the cluster, so the app keeps its CDHash. In the bundle's own process,
 as the menu bar runs, `menubar_bundle` changes nothing: the executable
-loaded there is the app's, not an interpreter stub. `_sign_in_stage` builds the
-bundle again in a `gmlx.app.stage.*` folder beside it, from the stub,
-the plist and the trampoline's text; patches the staged executable's
-UUID when the plist has the cluster's keys; signs the staged trampoline, the bundle's own trampoline in place
-(the same text signs to the same CDHash) and then the staged bundle;
-checks it with `codesign --verify`; and renames the staged seal and then
-the staged executable into the bundle. The patch breaks the stub's own
+loaded there is the app's, not an interpreter stub. `_sign_in_stage`
+rebuilds the bundle in a `gmlx.app.stage.*` folder beside it from the
+stub, the plist and the trampoline's text. When the plist has the
+cluster's keys, it patches the staged executable's UUID. It then signs
+the staged trampoline, the bundle's own trampoline in place (the same
+text signs to the same CDHash), and the staged bundle. After verifying
+with `codesign --verify`, it renames the staged seal and then the staged
+executable into the bundle. The patch breaks the stub's own
 signature, and macOS kills a patched executable that awaits its
 signature at exec, so the live path only ever holds the stub as copied
 or the signed copy, and a launch killed while it signs leaves a bundle
@@ -719,11 +720,11 @@ record written to a temporary name, synced, renamed over the old one and
 its folder synced, so it never runs ahead of the data. A FILE_STAT of
 the same files and identity reads each part back against its CRC-32s,
 resumes it from the start of its first block that does not match, and
-cuts what lies past it; any other record starts the parts over. A chunk
-larger than `push.CHUNK`, out of order, past its file's end or with a
-CRC-32 that does not match is `E_PROTO`, which closes the link; the
-record keeps what reached the disk; a record write that fails removes
-its temporary file. FILE_END runs on a thread while the connection's
+cuts what lies past it, while any other record starts the parts over. A
+chunk larger than `push.CHUNK`, out of order, past its file's end or
+with a CRC-32 that does not match is `E_PROTO`, which closes the link.
+The record keeps what reached the disk, and a record write that fails
+removes its temporary file. FILE_END runs on a thread while the connection's
 thread sends a CONTINUE in state `writing` every 2 s, each counting one
 more than the last, so the sender's stall clock sees checks that outlast
 `cluster.timeout_s` move; `cluster.load_timeout_s` still caps the whole
@@ -782,12 +783,12 @@ Either refusal says that the same push sent again resumes the copy kept
 in its part. The push folder lies under a model folder by its real path
 or by file identity (`discovery.parts_below`), so a folder named in
 another case on a volume that ignores case is one folder, for this rule
-and for the bare paths. Each part then takes its name with a hard link
-of the part name itself, never what a link there points to, which fails
-on a name that exists; on a volume without hard links, `renameatx_np`
-with `RENAME_EXCL`; on one without that either (exFAT), a look that the
-name is free and a plain rename, so a file that takes the name between
-the two is replaced. The name must then be the file the receiver wrote,
+and for the bare paths. Each part takes its name with a hard link of the
+part name itself, never what a link there points to, which fails on a
+name that exists. On a volume without hard links it uses `renameatx_np`
+with `RENAME_EXCL`. On one without that either (exFAT) it checks that
+the name is free and runs a plain rename, so a file taking the name
+between the two is replaced. The name must then be the file the receiver wrote,
 by `fstat`, else it is removed and the push refused; a name that
 appeared during the push is refused and the part kept. The files take
 their names last to first, so the first shard, the name discovery lists
@@ -1035,7 +1036,9 @@ types of its pair: `qwen3_vl`, `qwen3_omni_moe`, `kimi_k25`,
 Qwen3-VL and Pixtral pair through the serve pool, the MiniMax M3
 container with its tower, and the Qwen3-Omni, Kimi K2.5 and Llava
 language models given an image's embeddings and positions: the logits
-equal the whole model's bit for bit.
+equal the whole model's bit for bit. For Qwen3-Omni audio, the tests
+drive an audio turn at the language model's boundary, since no small
+audio tower exists to run through.
 
 ## Caches of remote layers
 
@@ -1870,8 +1873,8 @@ A coordinator reaches each peer by the transport its settings name
 `open_link` stamps its name on the link (`Link.transport`), and the
 hop reads it (`Hop.transport`), so the times a split learns land under
 that link's transport. `gmlx cluster status` opens each peer's link the
-same way and names its transport in the peer's row. Pairing and the
-followers' listeners stay on TCP.
+same way and includes its `transport` in `gmlx cluster status --json`.
+Pairing and the followers' listeners stay on TCP.
 
 `tests/cluster/test_placement.py` covers each step of the order, unequal
 Macs both ways round, four Macs, legal cuts, pins, a profile, determinism
@@ -2224,16 +2227,26 @@ requeues the rows, whose dropped stand-ins free their caches on the
 follower, snapshots included; a second one in a row propagates. The
 split stands.
 
-`tests/cluster/test_split_decision.py` covers the decision in order, with
-real splits whose logits equal the whole model's; `test_refusals.py` each
-setting's line and refusal; `test_one_coordinator.py` each answer of
-`E_COORDINATOR`; `test_deadlines.py` the back-off and two Macs that each
-coordinate a model on the other; `test_split_failures.py` a broken
-split, an idle one, a link the follower closed between requests, a
-follower out of memory or with a GPU fault, and the teardown off the
-build lock; `test_split_conformance.py` the replay on the same split
-after a follower runs out of memory or meets a GPU fault, under the
-serve engine; `test_ledger.py` the stage arithmetic and a real split's
-stages; `test_cluster_routes.py` the routes, a pin and the metrics;
-`test_two_process.py` a follower in a process of its own, at one row and
-at three, and the link error once it is killed.
+Test coverage is split by area:
+
+- `tests/cluster/test_split_decision.py` covers the decision in order,
+  with real splits whose logits equal the whole model's.
+- `tests/cluster/test_refusals.py` covers each setting's line and
+  refusal.
+- `tests/cluster/test_one_coordinator.py` covers each answer of
+  `E_COORDINATOR`.
+- `tests/cluster/test_deadlines.py` covers the back-off and two Macs
+  that each coordinate a model on the other.
+- `tests/cluster/test_split_failures.py` covers a broken split, an idle
+  one, a link the follower closed between requests, a follower out of
+  memory or with a GPU fault, and teardown off the build lock.
+- `tests/cluster/test_split_conformance.py` covers replay on the same
+  split after a follower runs out of memory or meets a GPU fault under
+  the serve engine.
+- `tests/cluster/test_ledger.py` covers the stage arithmetic and a real
+  split's stages.
+- `tests/cluster/test_cluster_routes.py` covers the routes, a pin and
+  the metrics.
+- `tests/cluster/test_two_process.py` covers a follower in a process of
+  its own, at one row and at three, and the link error once it is
+  killed.

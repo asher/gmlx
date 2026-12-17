@@ -842,7 +842,7 @@ def untracked_table_array_ids(model) -> set[int]:
 
 
 def streamed_table_ranges(shards: list[str], budget: int | None,
-                          env=None) -> dict[str, list[tuple[int, int]]]:
+                          env=None, keep=None) -> dict[str, list[tuple[int, int]]]:
     """Absolute byte ranges, by shard path, of the streamable tables a
     load of ``shards`` keeps out of memory, from the headers alone: all of
     them when the warm touch's test selects them (``_selected`` on header
@@ -850,7 +850,8 @@ def streamed_table_ranges(shards: list[str], budget: int | None,
     from the file itself (``table_pread.load_table_sources``: the rows it
     reads, and the tables it holds as their bytes). The page-cache
     populate leaves these bytes unread, since the model reads a few rows
-    of them a token or the load reads them once, past the page cache."""
+    of them a token or the load reads them once, past the page cache.
+    ``keep``, when given, restricts pricing to the tensors a segment loads."""
     from gmlx.load.headerscan import scan_gguf
 
     from .table_pread import load_table_sources
@@ -863,10 +864,12 @@ def streamed_table_ranges(shards: list[str], budget: int | None,
     if pattern is None:
         return {}
     tables = [(h.path, t.name, h.data_offset + t.offset, t.nbytes)
-              for h in scans for t in h.tensors if pattern.fullmatch(t.name)]
+              for h in scans for t in h.tensors
+              if pattern.fullmatch(t.name) and (keep is None or keep(t.name))]
     if not tables:
         return {}
-    total = sum(t.nbytes for h in scans for t in h.tensors)
+    total = sum(t.nbytes for h in scans for t in h.tensors
+                if keep is None or keep(t.name))
     tbytes = sum(n for *_, n in tables)
     latch = any(tables_for_memory(p) for p in shards)
     hold = any(table_hold_allowed(p) for p in shards)

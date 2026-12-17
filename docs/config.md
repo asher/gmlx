@@ -1058,8 +1058,9 @@ the client keys `image`, `build`, `seed` and `assistants`. The table lists
 The `cluster` block sets this Mac's part in a cluster: Macs joined by a
 Thunderbolt cable and paired with `gmlx cluster pair`, which split the
 layers of a model too big for one of them. [Clusters](cluster.md) is the
-guide. A Mac with no peer paired ignores the block, and every key has a
-default, so most setups leave it out.
+guide. A Mac with no peer paired ignores the block unless
+`cluster.enabled` is true, and every key has a default, so most setups
+leave it out.
 
 ```yaml
 cluster:
@@ -1100,9 +1101,10 @@ models:
 | <a id="clusterpush_dir"></a>`push_dir` | the first `server.model_dirs` folder | Folder that receives the GGUFs another Mac sends |
 | <a id="clusterpush_reserve_gb"></a>`push_reserve_gb` | `20` | Free disk space, in GB, that a received file must leave |
 
-The keys in seconds and GB take a finite number of at least `0`, and the
-`timeout_s` keys one above `0`. A value such as `.inf` or `.nan` fails the
-config load, on a Mac with no peer paired too.
+The keys in seconds and GB take a finite number of at least `0`. The
+`timeout_s` keys take a finite number above `0`, and `cluster.timeout_s`
+takes one above `2`. A value such as `.inf` or `.nan` fails the config
+load, on a Mac with no peer paired too.
 
 `bind` never takes a wildcard such as `0.0.0.0`, `::` or an empty value,
 which would listen on every network of the Mac. The port's addresses are

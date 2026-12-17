@@ -909,7 +909,9 @@ class Receiver:
                 continue
             paths = [os.path.join(d, f.name) for f in files]
             try:
-                if (all(os.stat(p).st_size == f.size for p, f in zip(paths, files))
+                stats = [os.stat(p) for p in paths]
+                if (all(stat.S_ISREG(st.st_mode) and st.st_size == f.size
+                        for st, f in zip(stats, files))
                         and shards_identity(paths) == identity):
                     return paths[0]
             except Exception:  # noqa: BLE001 - a file missing or no GGUF is not this one
@@ -1344,8 +1346,12 @@ class Receiver:
         push.feed(i, data, crc)
         push.written[i] = at + n
         if push.written[i] == f.size or push.written[i] - push.synced[i] >= SYNC_EVERY:
-            _full_sync(push.fds[i])
-            push.synced[i] = push.written[i]
+            # Sync every dirty shard before writing the record so no file's
+            # recorded crcs outrun its synced (verified) length on disk.
+            for j, fin in enumerate(push.final):
+                if not fin and push.written[j] > push.synced[j]:
+                    _full_sync(push.fds[j])
+                    push.synced[j] = push.written[j]
             self._write_record(push)
         return req.reply(meta={"bytes": push.written[i]})
 

@@ -426,14 +426,12 @@ the mmproj; the other Macs need only the GGUF. For Qwen3-VL the layers
 that take the image's deepstack features stay on that Mac too. Qwen3-Omni
 also splits with its audio, which reaches the language model as
 embeddings with one position per token, and no layer stays on the
-coordinating Mac for it. The tests drive an audio turn at the language
-model's boundary, since no small audio tower exists to run through.
+coordinating Mac for it.
 
 When a model's mmproj was paired from its folder and its vision cannot
 split, for example because pinned cuts fall inside the deepstack layers
 or the coordinating Mac has no room for the mmproj beside its layers,
-`always` splits the model without its vision, as it did before vision
-could split, with a line naming why. Under `auto` a pair whose split
+`always` splits the model without its vision, with a line naming why. Under `auto` a pair whose split
 cannot be built loads on one Mac, with a line naming why. An mmproj named
 in the config is never left out: under `always` the load is refused.
 

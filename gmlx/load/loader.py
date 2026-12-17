@@ -1726,11 +1726,26 @@ def merge_indexer_sidecar(gguf_path, arch, arrays, kquant_meta, meta,
     sidecar = _resolve_indexer_sidecar(gguf_path, arch, tensor_shapes)
     if not sidecar:
         return
+    extra_skip: tuple[str, ...] = ()
+    if keep is not None:
+        from gmlx.load.headerscan import scan_gguf
+        from gmlx.load.preflight import find_split_shards
+
+        try:
+            extra_skip = tuple(
+                t.name
+                for shard in find_split_shards(sidecar)
+                for t in scan_gguf(shard, array_limit=0).tensors
+                if not keep(t.name)
+            )
+        except OSError:
+            extra_skip = ()
     s_arrays, s_kmeta, _s_arch, s_meta, s_shapes = load_gguf_wire_bytes(
-        sidecar, zero_copy=zero_copy, expect_quant=False
+        sidecar, zero_copy=zero_copy, expect_quant=False, extra_skip=extra_skip
     )
     if keep is not None:
         s_arrays = {k: v for k, v in s_arrays.items() if keep(k)}
+        s_kmeta = {k: v for k, v in s_kmeta.items() if keep(k)}
     arrays.update(s_arrays)
     kquant_meta.update(s_kmeta)
     tensor_shapes.update(s_shapes)

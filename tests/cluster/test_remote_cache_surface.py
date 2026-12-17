@@ -620,3 +620,17 @@ def test_exact_retirement_skips_short_sequences_and_avoids_double_clone_on_decli
     assert clones2 == ["CACHE_CLONE"]
     assert not any("unclonable" in r.getMessage() for r in caplog.records)
 
+
+
+# L5: RemoteSegmentCache.extend promotes the follower cache to batch and must
+# mark self.batch = True on the coordinator stand-in.
+
+def test_remote_segment_cache_extend_sets_batch_true():
+    seg = FakeSegment()
+    a = RemoteSegmentCache(seg)
+    b = RemoteSegmentCache(seg)
+    seg.forward(a, 4)
+    seg.forward(b, 4)
+    assert a.batch is False
+    a.extend(b)
+    assert a.batch is True

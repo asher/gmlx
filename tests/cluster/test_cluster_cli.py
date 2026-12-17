@@ -1759,3 +1759,27 @@ def test_push_catches_non_gguf_value_error_and_subcommands_catch_home_oserror(
     ):
         assert cli.cmd_cluster(argv) == 1
         assert "permission denied" in capsys.readouterr().err
+
+
+# L10 (plan_pins empty node name) and L15 (doctor distinguishes cluster.enabled
+# false vs unset with no peer paired).
+
+def test_plan_pins_rejects_empty_node_name_and_doctor_distinguishes_off_reason(tmp_path):
+    from types import SimpleNamespace
+
+    from gmlx.config import ClusterCfg
+
+    with pytest.raises(cli.PinError, match="is not a node name"):
+        cli.plan_pins(["alpha", ""], None, None)
+
+    home = pairing.ClusterHome(tmp_path / "cluster")
+    # Unset enabled with another non-default cluster field and no peers paired:
+    cfg_unset = SimpleNamespace(cluster=ClusterCfg(port=9999))
+    res_unset = check_cluster(cfg_unset, home=home)
+    assert res_unset is not None and "no peer is paired" in res_unset["detail"]
+    assert "cluster.enabled" not in res_unset["detail"]
+
+    # Explicit enabled=False:
+    cfg_off = SimpleNamespace(cluster=ClusterCfg(enabled=False))
+    res_off = check_cluster(cfg_off, home=home)
+    assert res_off is not None and "off (cluster.enabled)" in res_off["detail"]

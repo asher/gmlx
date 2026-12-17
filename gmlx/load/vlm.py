@@ -6421,15 +6421,6 @@ def load_vlm_model(
     text_config = config.get("text_config", {})
     model, config = build_vlm_model(config)
     loadlog.fact("model_type", config.get("model_type"))
-    before_load = None
-    if segment is not None:
-        from gmlx.cluster.vision import segment_owner
-
-        owner, seg_adapter = segment_owner(model, model_type, vlm_config or config, segment)
-
-        def prune() -> None:
-            seg_adapter.prune(owner, segment)
-        before_load = prune
     n_unpacked = unpack_unswappable_tower_weights(model, hf_weights, vis_kqmeta)
     hf_kquant_meta.update(vis_kqmeta)
     n_mapped = sum(1 for k in vis_weights if not k.endswith(".scales"))
@@ -6450,6 +6441,18 @@ def load_vlm_model(
     #     swap replaces with the owned classes.
     if spec_target:
         _swap_spec_language_model(model, model_type, log=_log)
+
+    # Bind segment_owner after any language-model swap so pruning targets the
+    # active language model rather than the discarded one.
+    before_load = None
+    if segment is not None:
+        from gmlx.cluster.vision import segment_owner
+
+        owner, seg_adapter = segment_owner(model, model_type, vlm_config or config, segment)
+
+        def prune() -> None:
+            seg_adapter.prune(owner, segment)
+        before_load = prune
 
     # 3a. GGUF V-head order for asymmetric linear-attention K/V heads
     #     (hybrid SSM+attn text towers, e.g. Qwen3.5/3.6). convert_hf_to_gguf

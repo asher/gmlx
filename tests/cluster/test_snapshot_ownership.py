@@ -1461,3 +1461,75 @@ def test_book_snapshot_enforces_headroom_tearing_incoming_and_unbudgeted():
         pool.book_snapshot(seg, 5, 4 * GB)
     taken = pool.book_snapshot(seg, 6, 2 * GB)
     assert taken == [(seg.segment, 2, 2 * GB)]
+
+
+# L6: BodyHold.admit releases _HELD_LOCK before _busy() calls readiness().
+
+def test_body_intake_releases_held_lock_before_busy(monkeypatch):
+    from gmlx.serve.patches import body_intake as bi
+
+    _, pool, _ = make_pool(10, {"/m.gguf": 3})
+    monkeypatch.setattr(importlib.import_module(_SERVER), "_kq_residency_pool", pool,
+                        raising=False)
+    monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
+    acquire(pool, "/m.gguf")
+    seg = _busy_segment_with_snapshots(pool, GB, GB)
+    monkeypatch.setattr(bi, "_held", 0)
+    lock_held_in_busy = []
+    real_busy = bi._busy
+
+    def spy_busy(need, free, others):
+        lock_held_in_busy.append(bi._HELD_LOCK.locked())
+        return real_busy(need, free, others)
+
+    monkeypatch.setattr(bi, "_busy", spy_busy)
+    # Book a snapshot so _snapshot_room returns False on admit().
+    free = bi._pool_free()
+    pool.book_snapshot(seg, 3, 2 * GB)
+    hold = bi.BodyHold()
+    with pytest.raises(bi.BodyRefused) as exc:
+        hold.admit(free, free, lambda: bi.BodyRefused(413, "too big"))
+    assert exc.value.status == 503
+    assert lock_held_in_busy == [False]
+
+
+# L13: anchor_exact_store and GmlxAPCManager.store_exact_cache register
+# watch_prefix_cache before insertion and do not retain already-evicted clones.
+
+def test_anchor_and_exact_store_register_watch_before_insert_and_drop_evicted(monkeypatch):
+    from gmlx.cache.apc_manager import GmlxAPCManager
+    from gmlx.cache.snapshot import anchor_exact_store
+    from gmlx.cluster import cache as ccache
+
+    seg = FakeSegment()
+    man = GmlxAPCManager(num_blocks=8, block_size=16)
+    remote = RemoteSegmentCache(seg)
+    seg.forward(remote, 32)
+    live = [_kv(32), remote]
+
+    events: list[str] = []
+    real_watch = ccache.watch_prefix_cache
+    real_clone = RemoteSegmentCache.prefix_cache_clone
+
+    def spy_watch(mgr, prompt_cache):
+        events.append("watch")
+        real_watch(mgr, prompt_cache)
+
+    def evicting_clone(self, *a, **kw):
+        cloned = real_clone(self, *a, **kw)
+        events.append("clone")
+        # Simulate eviction arriving right after prefix_cache_clone, before insert.
+        ccache.mark_evicted(seg, [cloned.handle])
+        return cloned
+
+    monkeypatch.setattr(ccache, "watch_prefix_cache", spy_watch)
+    monkeypatch.setattr(RemoteSegmentCache, "prefix_cache_clone", evicting_clone)
+
+    assert anchor_exact_store(man, list(range(32)), live) is False
+    assert not getattr(man, "_kq_anchor_cache", {})
+    assert "watch" in events
+
+    events.clear()
+    man.store_exact_cache(list(range(32)), live)
+    assert events[0] == "watch"
+    assert not man._exact_cache

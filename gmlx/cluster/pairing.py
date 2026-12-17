@@ -28,6 +28,7 @@ import os
 import re
 import secrets
 import stat
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -211,6 +212,9 @@ def _read_capped(path: Path, cap: int) -> bytes | None:
     return b"".join(chunks)
 
 
+_LOCK_DEPTH = threading.local()
+
+
 class ClusterHome:
     """This Mac's node id, its peers and a pending pairing, in one folder."""
 
@@ -249,12 +253,29 @@ class ClusterHome:
 
     @contextlib.contextmanager
     def locked(self):
-        """An exclusive lock over the folder's files, across processes."""
+        """An exclusive lock over the folder's files, across processes.
+        Reentrant within the same thread for the same folder."""
         self._ensure()
+        depths = getattr(_LOCK_DEPTH, "depths", None)
+        if depths is None:
+            depths = _LOCK_DEPTH.depths = {}
+        key = os.path.realpath(self.path)
+        depth = depths.get(key, 0)
+        if depth > 0:
+            depths[key] = depth + 1
+            try:
+                yield
+            finally:
+                depths[key] = depth
+            return
         fd = os.open(self.path / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
+            depths[key] = 1
+            try:
+                yield
+            finally:
+                depths.pop(key, None)
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
@@ -378,10 +399,21 @@ class ClusterHome:
     def add_peer(self, rec: PeerRecord, own: str | None = None) -> PeerRecord:
         """Store a peer. A record with the same node id is replaced. A name
         another peer holds, or ``own``, this Mac's node name, gets a
-        numbered suffix."""
+        numbered suffix. Captures the replaced record atomically under the
+        same lock hold (available via :meth:`replace_peer`)."""
         with self.locked():
-            self._save(self._put(self.peers(), rec, own))
+            peers = self.peers()
+            old = next((p for p in peers if p.node_id == rec.node_id), None)
+            self._save(self._put(peers, rec, own))
+        object.__setattr__(rec, "_replaced", old)
         return rec
+
+    def replace_peer(self, rec: PeerRecord, own: str | None = None
+                     ) -> tuple[PeerRecord, PeerRecord | None]:
+        """Store ``rec`` and return ``(stored, replaced)`` captured under the
+        same store lock hold."""
+        stored = self.add_peer(rec, own=own)
+        return stored, getattr(stored, "_replaced", None)
 
     def revert_peer(self, rec: PeerRecord, old: PeerRecord | None) -> bool:
         """Take back the add_peer that stored ``rec``, in one write: ``old``,
@@ -432,20 +464,22 @@ class ClusterHome:
     def hold_port(self, port: int, expires: float) -> None:
         """Say that this process waits for a pairing on ``port`` until
         ``expires``."""
-        self._ensure()
-        pid = os.getpid()
-        _write_private(self.port_hold_file(port), json.dumps(
-            {"pid": pid, "pid_start": process_start(pid), "port": int(port),
-             "expires": float(expires)}) + "\n")
+        with self.locked():
+            self._ensure()
+            pid = os.getpid()
+            _write_private(self.port_hold_file(port), json.dumps(
+                {"pid": pid, "pid_start": process_start(pid), "port": int(port),
+                 "expires": float(expires)}) + "\n")
 
     def release_port(self, port: int) -> None:
         """Take back this process's :meth:`hold_port`, once it no longer
         listens on ``port``."""
         path = self.port_hold_file(port)
-        with contextlib.suppress(PairingError, OSError):
-            doc = self._read_json(path, None, NODE_FILE_MAX)
-            if isinstance(doc, dict) and doc.get("pid") == os.getpid():
-                path.unlink()
+        with self.locked():
+            with contextlib.suppress(PairingError, OSError):
+                doc = self._read_json(path, None, NODE_FILE_MAX)
+                if isinstance(doc, dict) and doc.get("pid") == os.getpid():
+                    path.unlink()
 
     def pairing_holds(self, port: int) -> float | None:
         """When the code of the `gmlx cluster pair` that listens on ``port``

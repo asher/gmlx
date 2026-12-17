@@ -2167,3 +2167,61 @@ def test_parts_below_handles_same_dir_case_variant_and_trailing_slash(tmp_path, 
     assert parts_below(str(alt), str(folder)) == ["."]
     assert parts_below(str(alt) + os.sep, str(folder)) == ["."]
     assert parts_below(str(alt / "a.gguf") + os.sep, str(folder)) == ["a.gguf"]
+
+
+# L8: Interleaved multi-shard FILE_DATA syncs all dirty shards before writing
+# .push.json so no shard's recorded crcs outrun its verified (synced) length.
+
+def test_interleaved_multi_shard_sync_flushes_all_dirty_shards(pushing, monkeypatch):
+    import zlib
+
+    p = pushing
+    monkeypatch.setattr(push, "CHUNK", 1024)
+    monkeypatch.setattr(push, "SYNC_EVERY", 1024)
+    s1 = _gguf(p.src / "m-00001-of-00002.gguf", 1)
+    s2 = _gguf(p.src / "m-00002-of-00002.gguf", 2)
+    b1, b2 = Path(s1).read_bytes(), Path(s2).read_bytes()
+    ident = identity.shards_identity([s1, s2])
+    files_meta = [
+        {"name": "m-00001-of-00002.gguf", "size": len(b1)},
+        {"name": "m-00002-of-00002.gguf", "size": len(b2)},
+    ]
+    link = p.a.link_to(p.b)
+    try:
+        rep = link.request(P.Op.FILE_STAT, meta={"identity": ident, "files": files_meta})
+        assert rep.meta["have"] is False
+        # Write 512 bytes (< SYNC_EVERY) to shard 0, then finish shard 1 in one chunk.
+        c0 = b1[:512]
+        link.request(P.Op.FILE_DATA,
+                     meta={"file": 0, "offset": 0, "crc32": zlib.crc32(c0)},
+                     tensors=[P.Tensor.from_numpy(np.frombuffer(c0, dtype=np.uint8), P.ROLE_FILE)])
+        off = 0
+        while off < len(b2):
+            chunk = b2[off:off + 1024]
+            link.request(P.Op.FILE_DATA,
+                         meta={"file": 1, "offset": off, "crc32": zlib.crc32(chunk)},
+                         tensors=[P.Tensor.from_numpy(np.frombuffer(chunk, dtype=np.uint8),
+                                                      P.ROLE_FILE)])
+            off += len(chunk)
+        # The record written when shard 1 synced must also have synced shard 0 (verified == 512).
+        rec = json.loads((p.folder / "m-00001-of-00002.gguf.push.json").read_text())
+        assert rec["files"][0]["verified"] == 512
+        assert len(rec["files"][0]["crcs"]) == 1
+    finally:
+        link.bye()
+        p.b.settle()
+
+
+# L9: Receiver._held skips non-regular files (such as a 0-byte FIFO named *.gguf).
+
+def test_receiver_held_skips_non_regular_fifo(pushing, tmp_path):
+    p = pushing
+    other_dir = tmp_path / "other_models"
+    other_dir.mkdir()
+    fifo = other_dir / "trap.gguf"
+    os.mkfifo(fifo)
+    from types import SimpleNamespace
+
+    p.rx._model_dirs = (str(other_dir),)
+    f = SimpleNamespace(name="trap.gguf", size=0)
+    assert p.rx._held(str(p.folder), "0" * 64, [f]) is None

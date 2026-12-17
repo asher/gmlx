@@ -244,7 +244,7 @@ def start_populate(paths: list[str], log=print, *, keep=None,
     """
     started = 0
     skipped = 0
-    tables = _streamed_tables(paths)
+    tables = _streamed_tables(paths, keep=keep)
     for key, ranges in _stored_stacks(paths).items():
         tables[key] = sorted(tables.get(key, []) + ranges)
     kept = None
@@ -280,7 +280,7 @@ def start_populate(paths: list[str], log=print, *, keep=None,
                 skipped += st.size
                 continue
             resident = (resident_fraction(path) if ranges is None
-                        else resident_fraction(path, ranges=ranges))
+                        else resident_fraction(path, ranges=wants))
             if (resident or 0.0) >= _POPULATE_SKIP_RESIDENT:
                 continue
             skipped += st.size - st.want
@@ -345,7 +345,7 @@ def _complement(ranges, size: int) -> list[tuple[int, int]]:
     return [(a, b) for a, b in out if b > a]
 
 
-def _streamed_tables(paths: list[str]) -> dict[str, list[tuple[int, int]]]:
+def _streamed_tables(paths: list[str], keep=None) -> dict[str, list[tuple[int, int]]]:
     """The streamed tables' byte ranges in ``paths``, by real path
     (``table_stream.streamed_table_ranges`` at the budget this module's
     gate uses). Empty when the headers cannot be read: the populate is
@@ -355,7 +355,8 @@ def _streamed_tables(paths: list[str]) -> dict[str, list[tuple[int, int]]]:
         from gmlx.stream.table_stream import streamed_table_ranges
 
         budget = int(0.9 * metal_value("max_recommended_working_set_size"))
-        ranges = streamed_table_ranges(list(paths), budget)
+        ranges = (streamed_table_ranges(list(paths), budget) if keep is None
+                  else streamed_table_ranges(list(paths), budget, keep=keep))
     except Exception:
         return {}
     return {os.path.realpath(p): r for p, r in ranges.items()}

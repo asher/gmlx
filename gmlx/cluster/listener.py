@@ -310,25 +310,31 @@ class Listener:
                 return False
         if not self._bind(want, retry):
             return False
-        if on_bound is not None:
-            on_bound()
-        if reused:
-            # The port is ours: one more lookup, so a bridge that came up
-            # since the cached one is bound too.
-            fresh, _ = self._bind_targets(False)
-            if fresh != want:
-                self._close_sockets()
-                if not self._bind(fresh, retry):
-                    return False
-        # The chip and GPU cores STAT reports, read here, not on its path.
-        identity.warm()
-        self.active = True
-        self._stop.clear()
-        for sock in self._sockets:
-            t = threading.Thread(target=self._accept_loop, args=(sock,), daemon=True,
-                                 name=f"gmlx-cluster-accept-{sock.address[0]}")
-            t.start()
-            self._threads.append(t)
+        try:
+            if on_bound is not None:
+                on_bound()
+            if reused:
+                # The port is ours: one more lookup, so a bridge that came up
+                # since the cached one is bound too.
+                fresh, _ = self._bind_targets(False)
+                if fresh != want:
+                    self._close_sockets()
+                    if not self._bind(fresh, retry):
+                        return False
+            # The chip and GPU cores STAT reports, read here, not on its path.
+            identity.warm()
+            self.active = True
+            self._stop.clear()
+            for sock in self._sockets:
+                t = threading.Thread(target=self._accept_loop, args=(sock,), daemon=True,
+                                     name=f"gmlx-cluster-accept-{sock.address[0]}")
+                t.start()
+                self._threads.append(t)
+        except BaseException:
+            self.active = False
+            self._stop.set()
+            self._close_sockets()
+            raise
         return True
 
     def _bind(self, want: list[tuple[str, str | None]], quiet: bool) -> bool:
@@ -567,6 +573,12 @@ class Listener:
 
     def _next_epoch(self) -> int:
         with self._epoch_lock:
+            with self._conns_lock:
+                used = {s.epoch for s in self._sessions.values()}
+            for _ in range(0xFFFF):
+                self._epoch = self._epoch % 0xFFFF + 1
+                if self._epoch not in used:
+                    return self._epoch
             self._epoch = self._epoch % 0xFFFF + 1
             return self._epoch
 
@@ -918,8 +930,7 @@ class Listener:
         """Store the joiner; returns its record and the one it replaced."""
         host = _host_of(conn.peer)
         port = identity.port_of(theirs.get("port"))
-        old = self.home.find_id(theirs["node_id"])
-        rec = self.home.add_peer(pairing.PeerRecord(
+        return self.home.replace_peer(pairing.PeerRecord(
             node_id=theirs["node_id"],
             # The name this Mac keeps is a node name a config can pin.
             name=(identity.clean_name(alias or "")
@@ -927,7 +938,6 @@ class Listener:
                   or "peer"),
             key=pairing.peer_key(key, nonce_c, nonce_s).hex(), host=host, port=port,
             paired_at=time.time()), own=self.name)
-        return rec, old
 
     def _unstore_pairing(self, rec: pairing.PeerRecord, old: pairing.PeerRecord | None
                          ) -> str | None:

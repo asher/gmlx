@@ -1416,7 +1416,7 @@ A Mac does not pair with itself, nor two Macs that hold one copied
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `CODE`, positional | None | The code `gmlx cluster pair` printed on the other Mac. |
+| `CODE`, positional | None | The code `gmlx cluster pair` printed on the other Mac, or `-` to read it from a prompt or stdin without putting it on the command line. |
 | `--host HOST` | Found on the Thunderbolt bridge | The other Mac's address. |
 | `--port N` | `cluster.port` | With a code, the other Mac's cluster port; without one, this Mac's. |
 | `--name NAME` | The name the other Mac reports | The name this Mac keeps for the other Mac, made a node name of lowercase letters, digits and dashes: `Studio Mac` is kept as `studio-mac`. |
@@ -1498,7 +1498,7 @@ overwrites a file, and resumes a push that stopped.
 |------|---------|---------|
 | `MODEL`, positional | None | A GGUF, or a model id or alias of the config. |
 | `--to NAME` | The only paired Mac | The paired Mac to copy it to, by name or node id. |
-| `--verify-only` | Off | Say whether that Mac holds the GGUF, with the same identity, and send nothing; exits 1 when it does not. |
+| `--verify-only` | Off | Check if that Mac holds the GGUF with the same identity and enough free disk space with `cluster.push_reserve_gb`, sending nothing. Exits 1 when absent. |
 | `--config FILE` | The first default location | Read the cluster block and the model from this config. |
 
 ## gmlx doctor

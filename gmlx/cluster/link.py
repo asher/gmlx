@@ -481,7 +481,8 @@ class Link:
                 except ClusterLinkError as e:
                     now = time.monotonic()
                     due = clock.due()
-                    if due is not None and now >= due:
+                    # Keep a protocol error as such even if it arrived right at deadline.
+                    if not isinstance(e, ClusterProtocolError) and due is not None and now >= due:
                         self.close(clock.why(now))
                         raise ClusterLinkError(
                             f"{self.peer}: {protocol.op_name(op)}: {clock.why(now)}",
