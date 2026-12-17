@@ -636,6 +636,39 @@ def test_a_split_hy_v4_flash_ends_on_the_heads_kernel_where_the_whole_model_does
     assert len(calls) == 1
 
 
+def test_a_split_hy_v4_flash_ends_on_the_ops_where_the_last_ffn_is_not_the_stream_type(
+        monkeypatch):
+    """expand_head takes the ops where the last FFN's output is not the
+    stream type, though the streams and the final norm match. The last
+    segment says so (head_ops) and the split's end takes the ops too, not
+    the head's kernel on the streams."""
+    from gmlx.models.hy_v4 import ihc_kernels
+
+    mt = "hy_v4_flash"
+    # Dense layers only: the CPU gathers experts in float32 alone.
+    monkeypatch.setitem(CONFIGS, mt, {**CONFIGS[mt], "first_k_dense_replace": 99})
+    adapter = contract.adapter_for(mt)
+    trunk = adapter.trunk_of(build(mt))
+    trunk.set_dtype(mx.bfloat16)
+    trunk.layers[-1].ffn_post_norm.weight = trunk.layers[-1].ffn_post_norm.weight.astype(
+        mx.float32)
+    trunk.eval()
+    spec = adapter.spec(trunk)
+    start, n = spec.cuts[-1], spec.n_layers
+    h = mx.random.normal((1, 2, trunk.args.hc_mult, trunk.args.hidden_size)).astype(mx.bfloat16)
+    out, back = adapter.layers(trunk, h, None, start, n, None, {})
+    assert set(back) == {"head_ops"} and out.dtype == mx.bfloat16
+    assert adapter.merge_carry(trunk, {}, back, start, n) == back
+    # Not the last segment, or the last FFN in the stream type: nothing back.
+    assert adapter.layers(trunk, h, None, 0, start, None, {})[1] == {}
+
+    def front_collapse(*a, **k):
+        raise AssertionError("the head's kernel where expand_head takes the ops")
+    monkeypatch.setattr(ihc_kernels, "eligible", lambda *a, **k: True)
+    monkeypatch.setattr(ihc_kernels, "front_collapse", front_collapse)
+    assert mx.array_equal(adapter.end(trunk, out, back, {}), trunk.norm(trunk.hc_head(out)))
+
+
 def test_a_split_kimi_k3_keeps_the_output_score_on_the_coordinator():
     """Only the coordinator's end mixes with output_res_score: a follower
     neither loads it nor holds it."""
@@ -765,3 +798,10 @@ def test_a_mac_at_the_defaults_sends_no_setting_but_kimi_k3s(monkeypatch):
     _setenv(monkeypatch, {})
     sent = {mt: a.settings() for mt, a in contract.registered().items() if a.settings()}
     assert list(sent) == ["kimi_k3"]
+
+
+def test_a_planned_chunk_with_no_prefill_step_is_priced_on_its_own_tokens():
+    """A batch with no prefill step size plans no tokens past its own, as
+    plan_rows_ahead reads None: the price is the chunk's, not an error."""
+    wire = contract.HopWire(out_planned=3)
+    assert wire.sent_planned(5, None) == 15 and wire.sent_planned(5, 8) == 24

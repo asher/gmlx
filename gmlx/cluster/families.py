@@ -968,7 +968,11 @@ class _HyV4FlashLoop(_WideLoop):
     layer's host counters, as the whole model stamps them (``stamp_rows``).
     The coordinator stamps them from its own layers, so a cut lands after a
     full layer, and a segment with no full layer is sent the coordinator's
-    (``rows_at``). No segment sends any carry back."""
+    (``rows_at``). The last segment sends back ``head_ops`` alone, and
+    only where its last FFN's output is not the stream type, so the head
+    takes the ops as ``expand_head`` does there."""
+
+    made = ("head_ops",)
 
     def cut_ok(self, trunk, c):
         a = trunk.args
@@ -981,7 +985,8 @@ class _HyV4FlashLoop(_WideLoop):
         # planned token, up to a prefill step's even when this chunk is
         # shorter (HopWire.sent_planned). A decode batch also sends the
         # rows' positions to a segment of sliding layers alone, a few ids
-        # a step, which this leaves out.
+        # a step, which this leaves out, as it leaves out the one int back
+        # where the last FFN's output is not the stream type (head_ops).
         rows = _engram_bytes(trunk)
         return replace(wire, out_each=wire.out_each + (rows + 1 if rows else 0),
                        out_planned=wire.out_planned + rows)
@@ -1059,11 +1064,18 @@ class _HyV4FlashLoop(_WideLoop):
                     h, pending = prev.close(pending), None
                 h = layer.engram(h, aux[layer.engram_slot], live)
             pending, prev = layer.body(h, pending, c, None), layer
+        back = {}
         if pending is not None:
+            if end == len(trunk.layers) and pending[0].dtype != pending[1].dtype:
+                # expand_head takes the ops here, where the head's kernel
+                # reads nothing of y's type: the coordinator must too.
+                back = {"head_ops": mx.array(1, dtype=mx.int32)}
             h = prev.close(pending)
-        return h, {}
+        return h, back
 
     def end(self, trunk, h, carry, kw):
+        if "head_ops" in carry:
+            return trunk.norm(trunk.hc_head(h))
         return _flash_head(trunk, h)
 
     def make_cache(self, owner, start, end):
@@ -1319,7 +1331,7 @@ def _wide() -> dict:
                            settings=_hy4_settings),
         "hy_v4_flash": _HyV4FlashLoop("hy_v4_flash.model.HyV4FlashModel",
                                       carry=("engram_ids", "engram_live", "engram_ahead",
-                                             "rows_at"),
+                                             "rows_at", "head_ops"),
                                       head_tensors=_HC_HEAD, settings=_hy4_settings),
         "glm5_next": _Glm5NextLoop("glm5_next.model.Glm5NextModel", settings=_glm5_settings),
         "deepseek_v41": _DeepseekV41Loop("deepseek_v41.model.DeepseekV41Model",
