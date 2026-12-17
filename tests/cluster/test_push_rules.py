@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -103,14 +104,43 @@ def test_a_mac_with_no_push_folder_refuses_a_push(pushing):
         "server.model_dirs there"))
 
 
+def test_an_old_record_of_a_placed_shard_survives_the_sweep_so_the_push_resumes(
+        pushing, monkeypatch):
+    p = pushing
+    names = [f"big-{i:05d}-of-00002.gguf" for i in (1, 2)]
+    shards = [_gguf(p.src / n, i) for i, n in enumerate(names)]
+    real = push.Receiver._place
+
+    def stop_at_the_first(self, push_, i):
+        if i == 0:
+            raise OSError(push.errno.EIO, "Input/output error")
+        return real(self, push_, i)
+
+    monkeypatch.setattr(push.Receiver, "_place", stop_at_the_first)
+    with pytest.raises(ClusterRemoteError):
+        _send(p, shards[0])
+    monkeypatch.setattr(push.Receiver, "_place", real)
+    old = time.time() - push.PART_MAX_AGE_S - 60
+    for n in (names[0] + push.PART, names[0] + push.RECORD):
+        os.utime(p.folder / n, (old, old))
+    _send(p, _gguf(p.src / "tiny.gguf", 3))
+    assert sorted(os.listdir(p.folder)) == sorted(
+        [names[1], names[0] + push.RECORD, "tiny.gguf"])
+    got = _send(p, shards[0])
+    assert got == {"have": False, "sent": os.path.getsize(shards[0]),
+                   "resumed": os.path.getsize(shards[1]), "path": names[0]}
+    assert sorted(os.listdir(p.folder)) == sorted([*names, "tiny.gguf"])
+    for n, src in zip(names, shards):
+        assert (p.folder / n).read_bytes() == Path(src).read_bytes()
+
+
 def test_a_push_lands_in_the_push_folder_under_its_name(pushing, tmp_path):
     p = pushing
     src = _gguf(p.src / "tiny.gguf", 1)
     before = sorted(os.listdir(tmp_path))
     got = _send(p, src)
     size = os.path.getsize(src)
-    assert got == {"have": False, "sent": size, "resumed": 0,
-                   "path": os.path.join(tilde(str(p.folder)), "tiny.gguf")}
+    assert got == {"have": False, "sent": size, "resumed": 0, "path": "tiny.gguf"}
     assert sorted(os.listdir(p.folder)) == ["tiny.gguf"]
     assert (p.folder / "tiny.gguf").read_bytes() == Path(src).read_bytes()
     assert sorted(os.listdir(tmp_path)) == sorted([*before, "pushed"])
@@ -140,6 +170,8 @@ def test_a_split_gguf_sends_every_shard(pushing):
     (["tiny\n.gguf"], "'tiny\\\\n.gguf' is not a file name; a push names a file, with no "
                       "folder"),
     (["tiny.bin"], "tiny.bin is not a GGUF; a push sends .gguf files only"),
+    ([".gguf"], "'.gguf' is a hidden name; a push sends a GGUF whose name does not start "
+                "with a dot"),
     (["out.gguf"], "out.gguf resolves outside the push folder"),
     (["big-00002-of-00002.gguf", "big-00001-of-00002.gguf"],
      "the files named (big-00002-of-00002.gguf, big-00001-of-00002.gguf) are not one "
@@ -150,7 +182,8 @@ def test_a_split_gguf_sends_every_shard(pushing):
     (["big-00002-of-00002.GGUF"],
      "the files named (big-00002-of-00002.GGUF) are not one GGUF's: its one file, or every "
      "shard of a split one in order"),
-], ids=["parent", "folder", "dot-dot", "newline", "not-gguf", "link-outside", "out-of-order",
+], ids=["parent", "folder", "dot-dot", "newline", "not-gguf", "bare-suffix", "link-outside",
+        "out-of-order",
         "one-shard", "shard-in-another-case"])
 def test_a_name_that_is_not_one_ggufs_file_in_the_folder_is_refused(pushing, tmp_path,
                                                                      names, said):
@@ -244,8 +277,8 @@ def test_a_push_never_overwrites_a_file(pushing, there):
     mtime = dest.stat().st_mtime_ns if dest.exists() else None
     if there == "same-gguf":
         got = _send(p, src)
-        assert got == {"have": True, "sent": 0, "resumed": 0,
-                       "path": os.path.join(tilde(str(p.folder)), "tiny.gguf")}
+        assert got == {"have": True, "sent": 0, "resumed": 0, "path": "tiny.gguf",
+                       "in": "push"}
         assert dest.stat().st_mtime_ns == mtime
         return
     with pytest.raises(ClusterRemoteError) as e:
@@ -639,7 +672,6 @@ def test_the_push_command_sends_says_where_and_verifies(pushing, monkeypatch, tm
     cfg = tmp_path / "gmlx.yaml"
     cfg.write_text(json.dumps({"cluster": {"name": "alpha"}}))
     src = _gguf(p.src / "tiny.gguf", 1)
-    where = os.path.join(tilde(str(p.folder)), "tiny.gguf")
     args = ["push", src, "--config", str(cfg)]
     assert cli.cmd_cluster([*args, "--verify-only"]) == 1
     p.b.settle()
@@ -648,12 +680,22 @@ def test_the_push_command_sends_says_where_and_verifies(pushing, monkeypatch, tm
     assert cli.cmd_cluster(args) == 0
     p.b.settle()
     assert capsys.readouterr().out == (
-        f"sent tiny.gguf to beta: {push.size_text(os.path.getsize(src))}; it is {where} "
-        "there\n")
+        f"sent tiny.gguf to beta: {push.size_text(os.path.getsize(src))}; it is in the push "
+        "folder of beta\n")
     assert cli.cmd_cluster([*args, "--to", "beta", "--verify-only"]) == 0
     p.b.settle()
     assert capsys.readouterr().out == (
-        f"beta holds tiny.gguf already, at {where}; nothing was sent\n")
+        "beta holds tiny.gguf already, in its push folder; nothing was sent\n")
+    # A copy in another of beta's model folders: said so, with no folder named.
+    m2 = tmp_path / "m2"
+    push.Receiver(p.b.listener, str(p.folder), 0, model_dirs=[str(p.folder), str(m2)])
+    held = _gguf(p.src / "held.gguf", 3)
+    _gguf(m2 / "held.gguf", 3)
+    assert cli.cmd_cluster(["push", held, "--config", str(cfg)]) == 0
+    p.b.settle()
+    assert capsys.readouterr().out == (
+        "beta holds held.gguf already, in another of its model folders; nothing was sent\n")
+    assert not (p.folder / "held.gguf").exists()
 
 
 # What a push may not change, and what it keeps through a failure.
@@ -682,8 +724,9 @@ def test_a_pushed_name_never_changes_what_a_configured_name_loads(pushing, tmp_p
     else:
         _gguf(held, 1 if there == "same-gguf" else 2)
     if there == "same-gguf":
+        # The name alone: a FILE_STAT names no folder of the receiver.
         assert _send(p, src) == {"have": True, "sent": 0, "resumed": 0,
-                                 "path": tilde(str(held))}
+                                 "path": "big.gguf", "in": "models"}
         assert not p.folder.exists()
     else:
         with pytest.raises(ClusterRemoteError) as e:
@@ -1758,7 +1801,7 @@ def test_a_push_stopped_between_placing_its_shards_resumes_and_places_the_rest(
     monkeypatch.setattr(push.Receiver, "_place", real)
     total = sum(map(os.path.getsize, shards))
     assert _send(p, shards[0]) == {"have": False, "sent": 0, "resumed": total,
-                                   "path": os.path.join(tilde(str(p.folder)), names[0])}
+                                   "path": names[0]}
     assert sorted(os.listdir(p.folder)) == names
     for n, s in zip(names, shards):
         assert (p.folder / n).read_bytes() == Path(s).read_bytes()
@@ -1958,3 +2001,42 @@ def test_two_copies_whose_metadata_differ_are_two_files(tmp_path, key, one, othe
     assert os.path.getsize(a) == os.path.getsize(b)
     assert gguf_identity(a) != gguf_identity(b)
     assert gguf_identity(a) == gguf_identity(mint("c.gguf", one))
+
+
+def test_a_file_stat_names_no_folder_of_the_receiver(pushing):
+    """A check and a push's start answer offsets and room, never the push
+    folder's path; the sender says "its push folder"."""
+    p = pushing
+    src = _gguf(p.src / "tiny.gguf", 1)
+    meta = {"identity": gguf_identity(src),
+            "files": [{"name": "tiny.gguf", "size": os.path.getsize(src)}]}
+    link = p.a.link_to(p.b)
+    try:
+        for check in (True, False):
+            got = link.request(P.Op.FILE_STAT, meta={**meta, "check": check}).meta
+            assert got["have"] is False and "folder" not in got
+            assert str(p.folder) not in json.dumps(got)
+    finally:
+        link.bye()
+        p.b.settle()
+    assert _send(p, src, check=True)["folder"] == "its push folder"
+
+
+def test_a_push_removes_parts_left_too_long_and_keeps_its_own_and_young_ones(pushing):
+    p = pushing
+    p.folder.mkdir()
+    old = time.time() - push.PART_MAX_AGE_S - 60
+    young = time.time() - push.PART_MAX_AGE_S + 3600
+    files = {"gone.gguf.push.part": old, "gone.gguf.push.json": old,
+             "young.gguf.push.part": young, "tiny.gguf.push.part": old,
+             "._gone.gguf.push.part": old, "other.gguf": old}
+    for n, t in files.items():
+        (p.folder / n).write_bytes(b"x")
+        os.utime(p.folder / n, (t, t))
+    src = _gguf(p.src / "tiny.gguf", 1)
+    _send(p, src, check=True)
+    assert sorted(os.listdir(p.folder)) == sorted(files)     # a check removes nothing
+    got = _send(p, src)
+    assert got["sent"] == os.path.getsize(src)
+    assert sorted(os.listdir(p.folder)) == sorted(
+        ["young.gguf.push.part", "._gone.gguf.push.part", "other.gguf", "tiny.gguf"])

@@ -8,8 +8,9 @@ payloads beside them, behind the same interface.
 
 Every failure to move bytes, a missed deadline included, closes the
 connection and raises :class:`ClusterLinkError`, and a frame that does not
-parse raises :class:`ClusterProtocolError`. A payload larger than this
-Mac's free memory is refused from the header: for a request that expects
+parse raises :class:`ClusterProtocolError`. A payload larger than the
+memory of this Mac that is not wired (:func:`payload_room`) is refused
+from the header: for a request that expects
 a reply, a receive that asks for it reads the frame's bytes into nothing
 and raises :class:`ClusterFrameTooLarge` with the connection open, and
 otherwise the connection closes. A part of a frame larger than
@@ -80,7 +81,7 @@ class Conn(abc.ABC):
     clock for the whole frame, None for none. ``stall_s`` bounds each gap
     between bytes once a frame has started: a receive waits for the first
     byte of a frame under ``deadline`` alone. With ``drain_oversize`` a
-    receive reads a request past this Mac's free memory into nothing and
+    receive reads a request past :func:`payload_room` into nothing and
     raises ClusterFrameTooLarge, the connection open; a reply or a
     ``NO_REPLY`` request past it closes the connection, since no reply can
     say so. ``bytes_in`` counts the bytes received."""

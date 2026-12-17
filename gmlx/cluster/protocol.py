@@ -11,10 +11,12 @@ viewed as bfloat16 when it becomes an MLX array.
 Every frame a peer sends is bounded before a byte of its body is read:
 handshake frames by ``PREAUTH_META_MAX`` and no tensors, later frames by
 ``META_MAX`` of meta, no tensors on the ops that carry none
-(``NO_PAYLOAD_OPS``), and a payload no larger than the receiver's free
-memory (:class:`ClusterFrameTooLarge`, which a receiver may answer once it
-has discarded the frame). Meta is JSON as :func:`encode` writes it, so NaN, Infinity and a
-number out of float range are refused. Anything of a peer's that does not
+(``NO_PAYLOAD_OPS``), and a payload no larger than the receiver's
+``payload_room``, its memory that is not wired
+(:func:`gmlx.cluster.transport.payload_room`; :class:`ClusterFrameTooLarge`,
+which a receiver may answer once it has discarded the frame). Meta is
+JSON as :func:`encode` writes it, so NaN, Infinity and a number out of
+float range are refused. Anything of a peer's that does not
 parse raises :class:`ClusterProtocolError`.
 
 This module reads and writes bytes only; :mod:`gmlx.cluster.transport` moves

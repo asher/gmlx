@@ -594,6 +594,139 @@ def test_a_socket_that_has_sent_nothing_goes_before_one_in_the_handshake(nodes,
     b.settle()
 
 
+def _until(cond, what: str, limit_s: float = 10.0) -> None:
+    import time
+
+    end = time.monotonic() + limit_s
+    while not cond():
+        if time.monotonic() > end:
+            raise AssertionError(f"{what} did not happen in {limit_s:g} s")
+        time.sleep(0.02)
+
+
+def test_sockets_that_sent_bytes_never_close_a_paired_macs_answered_handshake(nodes,
+                                                                             monkeypatch):
+    """A paired Mac has its HELLO answered; two sockets from its address
+    that each send a byte do not close it, and it goes on to prove its
+    key."""
+    a, b = nodes
+    monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
+    lst, port = b.listener, b.listener.port
+    paired = _Raw(port)
+    mine = _hello(a)
+    paired.send(_frame(P.Op.HELLO, mine))
+    reply = paired.frame()
+    assert reply.status == Status.OK
+    noisy = _Raw(port)
+    noisy.send(b"G")
+
+    def read_by_listener():
+        with lst._conns_lock:
+            return sum(1 for c in lst._preauth if c.bytes_in) == 2
+    _until(read_by_listener, "the listener's read of the byte")
+    late = _Raw(port)
+    try:
+        noisy.wait_closed()
+        key = a.home.find("beta").key_bytes()
+        paired.send(_frame(P.Op.AUTH, {"mac": pairing.proof(
+            key, "client", mine["nonce"], reply.meta["nonce"], mine["node_id"],
+            reply.meta["node_id"])}, seq=2))
+        assert paired.frame().status == Status.OK
+        assert _is_open(late)
+    finally:
+        for r in (paired, noisy, late):
+            r.close()
+    b.settle()
+
+
+def test_a_new_socket_is_closed_when_every_one_its_cap_counts_was_answered(nodes,
+                                                                          monkeypatch):
+    a, b = nodes
+    monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
+    port = b.listener.port
+    answered = [_waiting_for_auth(a, port) for _ in range(PREAUTH_PER_SOURCE)]
+    new = _Raw(port)
+    try:
+        new.wait_closed()
+        assert all(_is_open(r) for r in answered)
+    finally:
+        for r in (*answered, new):
+            r.close()
+    b.settle()
+
+
+def test_one_node_id_cannot_hold_every_answered_slot(nodes, monkeypatch):
+    """A node id is no secret: a party naming a paired Mac's id from
+    several addresses gets its HELLOs answered, yet only the newest
+    PREAUTH_PER_SOURCE of them are kept from being closed, so a new
+    connection still finds room."""
+    a, b = nodes
+    monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
+    monkeypatch.setattr(listener_mod, "PREAUTH_MAX", PREAUTH_PER_SOURCE + 1)
+    n = iter(range(1000))
+    monkeypatch.setattr(listener_mod, "_host_of", lambda peer: f"10.0.0.{next(n)}")
+    port = b.listener.port
+    answered = [_waiting_for_auth(a, port) for _ in range(PREAUTH_PER_SOURCE + 1)]
+    new = _Raw(port)
+    try:
+        answered[0].wait_closed()
+        assert all(_is_open(r) for r in (*answered[1:], new))
+    finally:
+        for r in (*answered, new):
+            r.close()
+    b.settle()
+
+
+def _answered_from_many_addresses(a, b, monkeypatch, hello) -> list:
+    """PREAUTH_MAX sockets, each from its own address, whose HELLO (made by
+    ``hello``) the listener answered, so each waits for AUTH."""
+    monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
+    n = iter(range(1000))
+    monkeypatch.setattr(listener_mod, "_host_of", lambda peer: f"10.0.0.{next(n)}")
+    out = []
+    for _ in range(PREAUTH_MAX):
+        r = _Raw(b.listener.port)
+        out.append(r)
+        r.send(_frame(P.Op.HELLO, hello()))
+        assert r.frame().status == Status.OK
+    return out
+
+
+def _a_new_socket_finds_room(b, answered) -> None:
+    new = _Raw(b.listener.port)
+    try:
+        answered[0].wait_closed()
+        assert all(_is_open(r) for r in (*answered[1:], new))
+    finally:
+        for r in (*answered, new):
+            r.close()
+    b.settle()
+
+
+def test_pairing_hellos_from_many_addresses_cannot_hold_every_slot(nodes, monkeypatch):
+    """A pairing HELLO names a node id it makes up. While a pairing waits,
+    a party sending one from each of many addresses gets each answered,
+    yet a new connection, as the real joiner's, still finds room."""
+    a, b = nodes
+    monkeypatch.setattr(b.listener, "_pairing_keys", lambda: [(b"k" * 32, None, False)])
+    answered = _answered_from_many_addresses(
+        a, b, monkeypatch,
+        lambda: _hello(a, node_id=secrets.token_hex(16), purpose="pair"))
+    _a_new_socket_finds_room(b, answered)
+
+
+def test_paired_ids_named_from_many_addresses_cannot_hold_every_slot(nodes, monkeypatch):
+    """In a cluster of many Macs a party can name a different paired id
+    from each address. However many ids it names, a new connection still
+    finds room."""
+    a, b = nodes
+    peer = b.home.find_id(a.mine()["node_id"])
+    monkeypatch.setattr(b.home, "find_id", lambda node_id: peer)
+    answered = _answered_from_many_addresses(
+        a, b, monkeypatch, lambda: _hello(a, node_id=secrets.token_hex(16)))
+    _a_new_socket_finds_room(b, answered)
+
+
 def test_a_proved_link_survives_new_sockets_from_its_address(nodes, monkeypatch):
     """Once its proof verifies, a connection leaves the handshake table:
     two sockets from its address that reach the listener before its

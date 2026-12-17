@@ -839,7 +839,9 @@ def _cmd_pair(argv, prog: str) -> int:
         prog=prog, description="Without CODE, print a pairing code and wait for the other "
                                "Mac. With CODE, pair with the Mac that printed it.")
     ap.add_argument("code", nargs="?", default=None, metavar="CODE",
-                    help="The code `gmlx cluster pair` printed on the other Mac.")
+                    help="The code `gmlx cluster pair` printed on the other Mac. Give - "
+                         "to type it at a prompt, or to read it from stdin, so the "
+                         "process list does not show it.")
     ap.add_argument("--host", default=None, metavar="HOST",
                     help="The other Mac's address, when discovery on the Thunderbolt "
                          "bridge does not find it.")
@@ -854,6 +856,15 @@ def _cmd_pair(argv, prog: str) -> int:
     a = ap.parse_args(argv)
     from .pairing import ClusterHome, PairingError
 
+    if a.code == "-":
+        try:
+            a.code = _read_code()
+        except KeyboardInterrupt:
+            print("stopped; no Mac was paired", file=sys.stderr)
+            return 130
+        if not a.code:
+            print("error: no pairing code was given", file=sys.stderr)
+            return 2
     _cfg, ccfg = _settings(a.config)
     home = ClusterHome()
     try:
@@ -871,6 +882,20 @@ def _cmd_pair(argv, prog: str) -> int:
     if rc == 0 and first:
         _after_first_pairing(_config_path(a.config))
     return rc
+
+
+def _read_code() -> str:
+    """The pairing code for ``gmlx cluster pair -``: typed at a prompt
+    that does not echo it, or the first line of stdin when that is not a
+    terminal. Empty when none is given."""
+    if sys.stdin is not None and sys.stdin.isatty():
+        import getpass
+
+        try:
+            return getpass.getpass("pairing code: ").strip()
+        except EOFError:
+            return ""
+    return (sys.stdin.readline() if sys.stdin is not None else "").strip()
 
 
 def _after_first_pairing(config_path: str | None) -> None:
@@ -1581,7 +1606,9 @@ def _cmd_push(argv, prog: str) -> int:
     progress.done()
     resumed = got["resumed"]
     if got["have"]:
-        print(f"{peer.name} holds {name} already, at {shown(got['path'])}; nothing was sent")
+        where = ("another of its model folders" if got.get("in") == "models"
+                 else "its push folder")
+        print(f"{peer.name} holds {name} already, in {where}; nothing was sent")
         return 0
     if a.verify_only:
         print(f"{peer.name} does not hold {name}"
@@ -1598,7 +1625,7 @@ def _cmd_push(argv, prog: str) -> int:
         return 1
     print(f"sent {name} to {peer.name}: {_size(got['sent'])}"
           + (f", after {_size(resumed)} kept from an earlier push" if resumed else "")
-          + f"; it is {shown(got['path'])} there")
+          + f"; it is in the push folder of {peer.name}")
     return 0
 
 

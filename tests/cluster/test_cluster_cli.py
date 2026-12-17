@@ -173,6 +173,43 @@ def test_pair_with_a_code_and_a_host(make_node, monkeypatch, tmp_path, capsys):
     assert lst.paired.wait(10)
 
 
+@pytest.mark.parametrize("tty", [False, True], ids=["stdin", "prompt"])
+def test_pair_reads_the_code_from_stdin_or_a_prompt_for_a_dash(make_node, monkeypatch,
+                                                              tmp_path, capsys, tty):
+    """`pair -` keeps the code out of the process list: it reads it from a
+    prompt that does not echo, or from stdin when that is not a terminal."""
+    import getpass
+    import io
+
+    a, b = make_node("alpha"), make_node("beta")
+    lst = b.listen()
+    lst.expect_pairing(pairing.pair_key("K7QD2MX9PT", b.home.node_id()), 1e12)
+    _as(monkeypatch, a)
+    stdin = io.StringIO("" if tty else "k7qd-2mx9pt\n")
+    stdin.isatty = lambda: tty
+    monkeypatch.setattr(sys, "stdin", stdin)
+    asked = []
+    monkeypatch.setattr(getpass, "getpass",
+                        lambda prompt: asked.append(prompt) or " K7QD2MX9PT ")
+    rc = cli.cmd_cluster(["pair", "-", "--host", "127.0.0.1", "--port", str(lst.port),
+                          "--config", _config(tmp_path)])
+    assert rc == 0
+    assert asked == (["pairing code: "] if tty else [])
+    assert a.home.find_id(b.home.node_id()) is not None
+    assert lst.paired.wait(10)
+
+
+def test_pair_with_a_dash_and_no_code_given_pairs_nothing(make_node, monkeypatch, tmp_path,
+                                                         capsys):
+    import io
+
+    _as(monkeypatch, make_node("alpha"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    assert cli.cmd_cluster(["pair", "-", "--host", "127.0.0.1", "--config",
+                            _config(tmp_path)]) == 2
+    assert "no pairing code was given" in capsys.readouterr().err
+
+
 def test_two_macs_of_one_name_each_keep_the_other_under_another(make_node, monkeypatch,
                                                                tmp_path, capsys):
     """Macs whose node names are equal, as a shared cluster.name gives
