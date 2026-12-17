@@ -222,7 +222,8 @@ _WIRE_AT_2 = {
     # Picks out to layer 2 (no indexer), back from every hop but the last.
     "hy_v4": contract.HopWire(each=32 * 4 * 2 + 4 * 4, out_each=-4 * 4,
                               out_before=(0, 16, -16, 0), back_layer=(0, 0, 0, -16)),
-    "hy_v4_flash": contract.HopWire(each=32 * 4 * 2, out_each=8 * 8 + 1),
+    # A planned prefill chunk also sends the next chunk's row ids.
+    "hy_v4_flash": contract.HopWire(each=32 * 4 * 2, out_each=8 * 8 + 1, out_planned=8 * 8),
 }
 
 
@@ -259,6 +260,26 @@ def test_each_hop_carries_per_token_what_its_adapter_prices(split_env, monkeypat
         for phase, tokens in (("prefill", len(P1)), ("decode", 1)):
             got = (stage[phase]["bytes_out"]["p50"], stage[phase]["bytes_in"]["p50"])
             assert got == (tokens * priced[0], tokens * priced[1]), (phase, h.start, h.end)
+
+
+@pytest.mark.parametrize("cut", _cuts("hy_v4_flash"))
+def test_a_planned_hy_v4_flash_chunk_sends_per_token_what_its_adapter_prices(split_env, cut):
+    """A prefill chunk told the next chunk's tokens, as many as its own,
+    sends each hop their row ids on top, which ``out_planned`` prices; the
+    next chunk, told nothing, sends what ``sent`` prices."""
+    fam, dt = "hy_v4_flash", mx.float32
+    env = split_env(fam, cut, dt)
+    wire = contract.adapter_for(fam).hop_wire(env.ref, dt.size)
+    assert wire.out_planned > 0
+    caches = env.head.make_cache()
+    chunks = [[5, 9, 30, 41], [7, 60, 12, 3]]
+    env.head.table_rows_ahead(mx.array([chunks[1]]), 4)
+    for chunk in chunks:
+        _step(env.head, [chunk], caches)
+    for h in env.split.hops:
+        assert [s.bytes_out for s in h.ledger.stages("prefill")] == [
+            4 * (wire.sent(h.start, h.end) + wire.out_planned),
+            4 * wire.sent(h.start, h.end)], (h.start, h.end)
 
 
 def test_a_kimi_k3_follower_whose_attnres_setting_differs_refuses_the_load(

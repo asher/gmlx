@@ -44,13 +44,16 @@ class HopWire:
     it, ``each`` and ``out_each`` plus ``out_before`` of each layer before
     ``a`` and ``out_layer`` of each layer in the range; sent back, ``each``
     plus ``back_layer`` of each layer in the range. A tuple holds one entry
-    per layer, or none for 0."""
+    per layer, or none for 0. ``out_planned`` is what a token of a prefill
+    chunk sends on top when the chunk is told the next one's tokens
+    (``table_readahead.plan_rows_ahead``); decode is never told."""
 
     each: int = 0
     out_before: tuple[int, ...] = ()
     out_layer: tuple[int, ...] = ()
     back_layer: tuple[int, ...] = ()
     out_each: int = 0
+    out_planned: int = 0
 
     def sent(self, a: int, b: int) -> int:
         return (self.each + self.out_each + sum(self.out_before[:a])

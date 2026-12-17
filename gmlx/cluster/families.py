@@ -977,11 +977,13 @@ class _HyV4FlashLoop(_WideLoop):
 
     def carry_wire(self, trunk, wire, value_bytes):
         # The row ids and the live flag, out only. A prefill chunk under a
-        # plan of the next one's rows also sends their ids, and a decode
-        # batch the rows' positions to a segment of sliding layers alone,
-        # which this leaves out.
+        # plan sends the next chunk's row ids too, at most one token's a
+        # token of its own. A decode batch also sends the rows' positions
+        # to a segment of sliding layers alone, a few ids a step, which
+        # this leaves out.
         rows = _engram_bytes(trunk)
-        return replace(wire, out_each=wire.out_each + (rows + 1 if rows else 0))
+        return replace(wire, out_each=wire.out_each + (rows + 1 if rows else 0),
+                       out_planned=wire.out_planned + rows)
 
     def begin(self, trunk, inputs, cache, kw):
         mod = trunk_module(trunk, self.trunk_classes)
@@ -1388,8 +1390,8 @@ _register_all()
 _UNREAD = "not yet read; refused until an adapter passes conformance"
 
 # Every other model type in gmlx/load/arch_table.py or written by the
-# config synthesis, with the reason it is not split. A model of one of these types loads on one Mac as it does
-# without a cluster.
+# config synthesis, with the reason it is not split. A model of one of
+# these types loads on one Mac as it does without a cluster.
 UNSUPPORTED: dict[str, str] = {
     "gemma3n": _UNREAD,
     "qwen4_exp": _UNREAD,
