@@ -22,7 +22,10 @@ connection whose HELLO was answered, as a paired Mac's is, is not
 closed that way: when all of those a cap counts have been answered, the
 new connection is closed instead. One node id holds at most
 ``PREAUTH_PER_SOURCE`` such answered connections; one more answered for
-that id takes the place of its oldest, which can then be closed. Those
+that id takes the place of its oldest, which can then be closed. All
+pairing HELLOs count as one id, as theirs is made up, and all ids
+together hold at most ``PREAUTH_MAX - 1``, so one slot can always be
+taken. Those
 closes log one line at most every ``DROP_LOG_EVERY_S``, with a count.
 A connection refused or broken before it proves the key logs one line
 too, at most every ``DROP_LOG_EVERY_S``, the next one counting those
@@ -68,6 +71,8 @@ LOOPBACK = "127.0.0.1"
 # connection past a cap closes the oldest one that cap counts.
 PREAUTH_MAX = 8
 PREAUTH_PER_SOURCE = 2
+# The one node id all answered pairing HELLOs count against: theirs is made up.
+_PAIRING = object()
 # Links one paired Mac may hold here at once. A split, a status, a plan, a
 # bench and a push each take one; a link whose peer vanished ends by TCP
 # keepalive in about 30 s.
@@ -206,7 +211,8 @@ class Listener:
         self._conns_lock = threading.Lock()
         self._preauth: dict = {}         # Conn in the handshake -> its address
         # In the handshake and answered HELLO -> the node id it named: no new
-        # connection closes one. One node id holds at most PREAUTH_PER_SOURCE.
+        # connection closes one. One node id holds at most PREAUTH_PER_SOURCE,
+        # all pairing HELLOs one id (_PAIRING), all ids PREAUTH_MAX - 1.
         self._hello_ok: dict = {}
         self._sessions: dict = {}        # Conn -> its Session, after AUTH
         self._evicted: set = set()       # closed to make room; they log nothing
@@ -462,17 +468,21 @@ class Listener:
         self._evicted.add(victim)
         return victim
 
-    def _protect(self, conn: Conn, node_id: str) -> None:
+    def _protect(self, conn: Conn, node_id) -> None:
         """Mark ``conn``, whose HELLO named ``node_id`` and is answered, as
-        one no new connection closes. A node id holds PREAUTH_PER_SOURCE
-        such marks at most; past that the oldest of that id loses its mark.
-        The id is no secret, so without this cap a party that learned it
-        could hold every handshake slot from a few addresses. The newest
-        keeps the mark, so a paired Mac's handshake, sent a moment after
-        its HELLO is answered, is not left open by a party naming its id
-        earlier. Called under the connections lock."""
+        one no new connection closes. ``node_id`` is ``_PAIRING`` for a
+        pairing HELLO, whose id is unknown here, so all of those share one
+        count. A node id holds PREAUTH_PER_SOURCE such marks at most, and
+        all ids together PREAUTH_MAX - 1; past either the oldest it counts
+        loses its mark. An id is no secret and a pairing HELLO's is made
+        up, so without these caps a party could hold every handshake slot.
+        The newest keeps the mark, so a paired Mac's handshake, sent a
+        moment after its HELLO is answered, is not left open by a party
+        naming its id earlier. Called under the connections lock."""
         same = [c for c, n in self._hello_ok.items() if n == node_id]
         for c in same[:max(0, len(same) - PREAUTH_PER_SOURCE + 1)]:
+            del self._hello_ok[c]
+        for c in list(self._hello_ok)[:max(0, len(self._hello_ok) - PREAUTH_MAX + 2)]:
             del self._hello_ok[c]
         self._hello_ok[conn] = node_id
 
@@ -581,6 +591,7 @@ class Listener:
             finally:
                 with self._conns_lock:
                     self._preauth.pop(conn, None)
+                    self._hello_ok.pop(conn, None)
             if session is not None:
                 self._serve_session(session)
         except ClusterProtocolError as e:
@@ -685,7 +696,7 @@ class Listener:
         nonce_s = pairing.new_nonce()
         with self._conns_lock:
             if conn in self._preauth:
-                self._protect(conn, id_c)
+                self._protect(conn, _PAIRING if pairing_req else id_c)
         self._send(conn, hello.reply(meta={**identity.hello_fields(mine), "nonce": nonce_s}))
         auth = conn.recv(deadline=time.monotonic() + CONTROL_TIMEOUT_S, preauth=True)
         if auth.op != Op.AUTH:
@@ -709,6 +720,7 @@ class Listener:
             if conn in self._evicted:
                 return None
             self._preauth.pop(conn, None)
+            self._hello_ok.pop(conn, None)
         # The peer has proved the key: it gets this Mac's proof, node fields
         # and epoch. It checks the fields and, only when it takes them,
         # sends its own, so neither side stores a pairing the other refused.

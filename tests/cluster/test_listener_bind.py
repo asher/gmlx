@@ -677,6 +677,56 @@ def test_one_node_id_cannot_hold_every_answered_slot(nodes, monkeypatch):
     b.settle()
 
 
+def _answered_from_many_addresses(a, b, monkeypatch, hello) -> list:
+    """PREAUTH_MAX sockets, each from its own address, whose HELLO (made by
+    ``hello``) the listener answered, so each waits for AUTH."""
+    monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
+    n = iter(range(1000))
+    monkeypatch.setattr(listener_mod, "_host_of", lambda peer: f"10.0.0.{next(n)}")
+    out = []
+    for _ in range(PREAUTH_MAX):
+        r = _Raw(b.listener.port)
+        out.append(r)
+        r.send(_frame(P.Op.HELLO, hello()))
+        assert r.frame().status == Status.OK
+    return out
+
+
+def _a_new_socket_finds_room(b, answered) -> None:
+    new = _Raw(b.listener.port)
+    try:
+        answered[0].wait_closed()
+        assert all(_is_open(r) for r in (*answered[1:], new))
+    finally:
+        for r in (*answered, new):
+            r.close()
+    b.settle()
+
+
+def test_pairing_hellos_from_many_addresses_cannot_hold_every_slot(nodes, monkeypatch):
+    """A pairing HELLO names a node id it makes up. While a pairing waits,
+    a party sending one from each of many addresses gets each answered,
+    yet a new connection, as the real joiner's, still finds room."""
+    a, b = nodes
+    monkeypatch.setattr(b.listener, "_pairing_keys", lambda: [(b"k" * 32, None, False)])
+    answered = _answered_from_many_addresses(
+        a, b, monkeypatch,
+        lambda: _hello(a, node_id=secrets.token_hex(16), purpose="pair"))
+    _a_new_socket_finds_room(b, answered)
+
+
+def test_paired_ids_named_from_many_addresses_cannot_hold_every_slot(nodes, monkeypatch):
+    """In a cluster of many Macs a party can name a different paired id
+    from each address. However many ids it names, a new connection still
+    finds room."""
+    a, b = nodes
+    peer = b.home.find_id(a.mine()["node_id"])
+    monkeypatch.setattr(b.home, "find_id", lambda node_id: peer)
+    answered = _answered_from_many_addresses(
+        a, b, monkeypatch, lambda: _hello(a, node_id=secrets.token_hex(16)))
+    _a_new_socket_finds_room(b, answered)
+
+
 def test_a_proved_link_survives_new_sockets_from_its_address(nodes, monkeypatch):
     """Once its proof verifies, a connection leaves the handshake table:
     two sockets from its address that reach the listener before its

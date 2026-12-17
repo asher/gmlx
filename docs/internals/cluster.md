@@ -165,8 +165,11 @@ instead, so a stream of connections that never pass HELLO cannot cut a
 paired Mac's handshake short. A node id is no secret, as any HELLO reply
 names it, so one node id holds at most 2 such answered connections; a
 third answered for it takes the place of its oldest, which can then be
-closed. A party that names a paired Mac's id from several addresses so
-holds 2 of the 8 slots for each id it names, and the paired Mac's own
+closed. A pairing HELLO makes up its id, so all of them count as one
+id. All ids together hold at most 7 answered connections, the oldest
+giving way to a newer one, so one of the 8 slots can always be taken.
+A party that names paired ids or sends pairing HELLOs from many
+addresses so cannot hold every slot, and the paired Mac's own
 handshake, answered after the party's, keeps its place. A connection
 leaves that table once its proof verifies, and no later one can close
 it. Those closes log one line a minute at most, with a count. A
