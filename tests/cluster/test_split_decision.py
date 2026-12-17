@@ -192,7 +192,8 @@ def test_a_lever_set_in_the_models_env_window_reaches_the_loads_settings(
     monkeypatch.setattr(hop, "load", load)
     entry = m.alpha.acquire(m.path, Spec(cluster=PINNED),
                             env={"GMLX_SPARSE_ATTN": "1", "GMLX_SPARSE_K": "512"})
-    assert sent and sent[0] == {"GMLX_SPARSE_ATTN": "1", "GMLX_SPARSE_K": "512",
+    # The budget is read at each call from the process, outside the window.
+    assert sent and sent[0] == {"GMLX_SPARSE_ATTN": "1", "GMLX_SPARSE_K": "2048",
                                 "GMLX_SPARSE_MIN_S": "8192"}
     assert entry.split is None and segments(m.beta) == []
 

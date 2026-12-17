@@ -36,9 +36,11 @@ NONE = "none"
 
 
 # Readers of the settings that change a family's forward beyond rounding
-# (SegmentAdapter.settings), each read as the model code reads it, from
-# ``env`` (the build's env window) before os.environ. A setting at its
-# default is left out, so a LOAD from a build that sends none matches.
+# (SegmentAdapter.settings), each read as the model code reads it. A flag
+# the model reads at build time, inside the build's env window, is read
+# from ``env`` before os.environ; one it reads at each call, outside any
+# window, from os.environ alone. A setting at its default is left out, so
+# a LOAD from a build that sends none matches.
 
 def _flag(name, env, on, default=False) -> dict[str, str]:
     from gmlx.envflags import env_value
@@ -54,6 +56,8 @@ def _sparse_attn(env, arch=None) -> dict[str, str]:
     from gmlx.envflags import env_bool, env_value
     from gmlx.upstream import sparse_sdpa
 
+    # Build time: the load installs or configures the route. The budget
+    # and depth are read at each call.
     on = env_bool("GMLX_SPARSE_ATTN", False, env)
     if arch is None:
         name = "GMLX_SPARSE_ATTN"
@@ -67,7 +71,7 @@ def _sparse_attn(env, arch=None) -> dict[str, str]:
 
     def num(key, default):
         try:
-            return str(int(env_value(key, env) or default))
+            return str(int(env_value(key) or default))
         except ValueError:
             return str(default)
     return {name: "1", "GMLX_SPARSE_K": num("GMLX_SPARSE_K", 2048),
@@ -75,7 +79,8 @@ def _sparse_attn(env, arch=None) -> dict[str, str]:
 
 
 def _hy4_settings(env) -> dict[str, str]:
-    return _flag("GMLX_HY4_SPARSE_DISABLE", env, lambda v: v not in (None, "", "0"))
+    # Call time.
+    return _flag("GMLX_HY4_SPARSE_DISABLE", None, lambda v: v not in (None, "", "0"))
 
 
 def _glm5_settings(env) -> dict[str, str]:
@@ -86,12 +91,14 @@ def _glm5_settings(env) -> dict[str, str]:
 
 
 def _ds41_settings(env) -> dict[str, str]:
-    return _flag("GMLX_DS41_QAT", env, lambda v: v != "0", default=True)
+    # Call time, and at each cache's make.
+    return _flag("GMLX_DS41_QAT", None, lambda v: v != "0", default=True)
 
 
 def _m3_settings(env) -> dict[str, str]:
-    # GMLX_MSA_DISABLE rides in the LOAD's msa block (hop.msa_block).
-    return _flag("GMLX_MSA_F32_SCORES", env, lambda v: v == "1")
+    # Call time. GMLX_MSA_DISABLE, a build-time flag, rides in the LOAD's
+    # msa block (hop.msa_block).
+    return _flag("GMLX_MSA_F32_SCORES", None, lambda v: v == "1")
 
 
 class _ScaledLoop(PlainLoop):
@@ -1003,7 +1010,8 @@ class _HyV4FlashLoop(_WideLoop):
     def carry_ranges(self, trunk, *, rows, cols, keys, batch):
         from .hop import CarryRange
 
-        out = {"rows_at": CarryRange(0, 1 << 31, ((rows,),))}
+        # head_ops is a flag: the last segment sends 1 or nothing.
+        out = {"rows_at": CarryRange(0, 1 << 31, ((rows,),)), "head_ops": CarryRange(1, 2, ((),))}
         slots = len(trunk.args.engram_layer_ids or ())
         if slots:
             table = (int(trunk.args.engram_table_rows),) * slots

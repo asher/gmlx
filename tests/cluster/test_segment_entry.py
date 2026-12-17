@@ -1189,6 +1189,39 @@ def test_each_load_of_a_split_says_how_the_coordinators_load_runs_the_attention(
         {"dense": False, "sidecar": side, "file": "m-indexer.gguf"}] * 2
 
 
+@pytest.mark.parametrize("case", ["dense", "sidecar elsewhere", "sidecar off"])
+def test_each_load_of_a_split_runs_the_attention_under_the_models_env_window(
+        tmp_path, monkeypatch, case):
+    """GMLX_MSA_DISABLE or GMLX_INDEXER_SIDECAR set in the model's own env
+    and not in the shell: the coordinator's load runs the attention under
+    that window, and each remote LOAD carries what it runs."""
+    from gmlx.cluster import hop, prepare
+
+    model = _msa_mac(tmp_path / "alpha", 1)
+    other = _msa_gguf(tmp_path / "elsewhere" / "other-indexer.gguf",
+                      {"blk.0.indexer.k.weight": 4}, seed=2)
+    for key in ("GMLX_MSA_DISABLE", "GMLX_INDEXER_SIDECAR"):
+        monkeypatch.delenv(key, raising=False)
+    env, want = {
+        "dense": ({"GMLX_MSA_DISABLE": "1"}, {"dense": True, "sidecar": None, "file": None}),
+        "sidecar elsewhere": ({"GMLX_INDEXER_SIDECAR": other},
+                              {"dense": False, "sidecar": gguf_identity(other),
+                               "file": "other-indexer.gguf"}),
+        "sidecar off": ({"GMLX_INDEXER_SIDECAR": "off"},
+                        {"dense": False, "sidecar": None, "file": None}),
+    }[case]
+    seen: list = []
+    monkeypatch.setattr(hop, "load", lambda link, **kw: seen.append(kw) or SimpleNamespace())
+    prep = SimpleNamespace(model_path=model, vision=None, rope=None, env=env,
+                           identity="ab" * 32,
+                           priced=SimpleNamespace(facts={"model_type": "minimax_m3"}))
+    plan = SimpleNamespace(placements=[None, SimpleNamespace(node="beta", start=2, end=4,
+                                                             kv_bytes=0)])
+    assert prepare.Splits._load(None, prep, plan, {"beta": None}) is None
+    assert [kw["msa"] for kw in seen] == [want]
+    assert "GMLX_MSA_DISABLE" not in os.environ and "GMLX_INDEXER_SIDECAR" not in os.environ
+
+
 @pytest.mark.parametrize("env,want", [
     ({"GMLX_STREAM_PLE": "memory"}, "memory"), ({"GMLX_STREAM_PLE": "disk"}, "1"),
     ({"GMLX_STREAM_PLE": "0"}, "0"), ({"GMLX_STREAM_PLE": ""}, ""), ({}, "")])
@@ -1201,7 +1234,7 @@ def test_each_load_of_a_split_carries_the_models_table_setting(monkeypatch, env,
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
     seen: list = []
     monkeypatch.setattr(hop, "load", lambda link, **kw: seen.append(kw) or SimpleNamespace())
-    monkeypatch.setattr(hop, "msa_block", lambda path: None)
+    monkeypatch.setattr(hop, "msa_block", lambda path, env=None: None)
     prep = SimpleNamespace(model_path="/m.gguf", vision=None, rope=None, env=env,
                            identity="ab" * 32,
                            priced=SimpleNamespace(facts={"model_type": "llama"}))

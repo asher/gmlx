@@ -1266,10 +1266,13 @@ llama load installed that route in the process, with
 text's `GMLX_SPARSE_ATTN` where `GMLX_SPARSE_ARCHS` names
 `gemma4_text`; HY4 and HY4-Flash's `GMLX_HY4_SPARSE_DISABLE`;
 DeepSeek-V4.1's `GMLX_DS41_QAT`; MiniMax M3's `GMLX_MSA_F32_SCORES`.
-The coordinator reads each from the model's env window before its
-process env (the two read at import, from the process alone), and
-leaves out a setting at its default, Kimi-K3's excepted; the follower
-compares its own process's values. Speed seams such as
+The coordinator reads each where the model reads it: a flag read at
+build (`GMLX_SPARSE_ATTN`, `GMLX_SPARSE_ARCHS`) from the model's env
+window before its process env; one read at each call (the sparse
+budget and depth, `GMLX_HY4_SPARSE_DISABLE`, `GMLX_DS41_QAT`,
+`GMLX_MSA_F32_SCORES`) and the two read at import from the process
+alone. It leaves out a setting at its default, Kimi-K3's excepted; the
+follower compares its own process's values. Speed seams such as
 `GMLX_K3_MOE_MIX` are not carried. `rope`, when the model has
 `rope_scaling:` options, carries them in that block's keys
 (`hop.rope_block`): the follower loads its layers under them, as an
@@ -1281,7 +1284,8 @@ indexer may come from a sidecar GGUF (`loader._INDEXER_SIDECAR_ARCHS`),
 says how the coordinator's load runs its sparse attention
 (`hop.msa_block`): `dense` under `GMLX_MSA_DISABLE=1`, and the identity
 and file name of the indexer sidecar it merges, which
-`GMLX_INDEXER_SIDECAR` may name, or none. Each Mac's load merges the
+`GMLX_INDEXER_SIDECAR` may name, or none, each read from the model's
+env window before the process env, as its load reads them. Each Mac's load merges the
 sidecar beside its own copy under its own settings, and the identity
 covers the model alone, so the follower works out the same for its copy
 and refuses with `E_REFUSED` a LOAD whose `msa` differs in `dense` or in

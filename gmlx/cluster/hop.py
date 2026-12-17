@@ -138,15 +138,18 @@ def rope_block(override) -> dict | None:
     return out or None
 
 
-def msa_block(path: str) -> dict | None:
+def msa_block(path: str, env=None) -> dict | None:
     """How a load of the GGUF at ``path`` on this Mac runs the MSA sparse
     attention of an architecture whose indexer may come from a sidecar
     GGUF (``gmlx.load.loader.indexer_sidecar``), as a LOAD carries it:
     ``dense`` when GMLX_MSA_DISABLE turns it off, and the identity and the
     file name of the sidecar the load merges, which GMLX_INDEXER_SIDECAR
-    may name, None for none. None for any other architecture. Raises what
-    the search for the sidecar raises."""
+    may name, None for none. Both are read from ``env``, the model's env
+    window, before os.environ, as the load reads them inside it. None for
+    any other architecture. Raises what the search for the sidecar
+    raises."""
     from gmlx.commands.tool_preflight import _shards
+    from gmlx.envflags import env_value
     from gmlx.load import loader
     from gmlx.load.headerscan import scan_gguf, scan_shards
 
@@ -158,8 +161,8 @@ def msa_block(path: str) -> dict | None:
     if arch not in loader._INDEXER_SIDECAR_ARCHS:
         return None
     names = [t.name for s in scan_shards(shards, array_limit=0) for t in s.tensors]
-    side = loader.indexer_sidecar(path, arch, names)
-    return {"dense": os.environ.get("GMLX_MSA_DISABLE", "") == "1",
+    side = loader.indexer_sidecar(path, arch, names, env=env)
+    return {"dense": (env_value("GMLX_MSA_DISABLE", env) or "") == "1",
             "sidecar": gguf_identity(side) if side else None,
             "file": os.path.basename(side) if side else None}
 

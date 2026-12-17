@@ -212,7 +212,8 @@ class SegmentAdapter:
         forward computes beyond rounding, by name, as their effective
         values. The coordinator sends its own in LOAD, and a follower whose
         own differ refuses it. A speed seam is none of them. ``env``, the
-        build's env window, is read before ``os.environ``."""
+        build's env window, is read before ``os.environ`` for a flag the
+        model reads at build; one it reads at each call is the process's."""
         read = self._settings
         return read(env) if read is not None else {}
 

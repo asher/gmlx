@@ -372,3 +372,37 @@ def test_a_reply_whose_integer_carry_is_out_of_range_closes_the_link(
     with pytest.raises(ClusterProtocolError, match="carry is out of range"):
         merged_rows(env.head)
     assert env.split.hops[0].link.closed
+
+
+def test_a_hy4_flash_last_segment_whose_ffn_output_is_not_the_stream_type_runs_whole(
+        split_env, monkeypatch):
+    """The FFNs and their norms are float32 on a bfloat16 model (the
+    expert matmuls run on the CPU too): the last segment sends back
+    ``head_ops``, a scalar the coordinator takes inside its declared
+    range, and the split runs as the whole model."""
+    from mlx.utils import tree_flatten
+
+    fam = "hy_v4_flash"
+    ad = contract.adapter_for(fam)
+    real = _split_tests._as
+
+    def as_(model, dt):
+        model = real(model, dt)
+        model.load_weights([(k, v.astype(mx.float32) if ".mlp." in k or "ffn_post_norm" in k
+                             else v) for k, v in tree_flatten(model.parameters())])
+        mx.eval(model.parameters())
+        return model
+    monkeypatch.setattr(_split_tests, "_as", as_)
+    env = split_env(fam, _split_tests._cuts(fam)[0], mx.bfloat16)
+    heads = []
+    end = type(ad).end
+
+    def spy(self, trunk, h, carry, kw):
+        heads.append("head_ops" in carry)
+        return end(self, trunk, h, carry, kw)
+    monkeypatch.setattr(type(ad), "end", spy)
+    want = merged_rows(env.ref)
+    got = merged_rows(env.head)
+    assert heads and all(heads)
+    assert not env.split.hops[0].link.closed
+    _split_tests._same(want, got, "f32 ffn norm")
