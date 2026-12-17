@@ -15,6 +15,7 @@ import contextlib
 import ipaddress
 import os
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -176,10 +177,12 @@ def addresses(host: str, interface: str, seconds: float = 3.0) -> list[Address]:
 # leads a process group of its own, so a Ctrl-C or Ctrl-\ to the
 # terminal's leaves both to this process, and a stop's SIGTERM and
 # SIGKILL go to the group, so they reach dns-sd too, even before the
-# shell's TERM trap is set.
-_TIED = ("trap '' INT QUIT; \"$0\" \"$@\" </dev/null & c=$!; "
-         "trap 'kill $c 2>/dev/null; wait $c; exit 0' TERM HUP; "
-         "read -r _; kill $c 2>/dev/null; wait $c")
+# shell's TERM trap is set. The shell names dns-sd by its job, not its
+# pid: once dns-sd ended, the shell signals nothing, so a pid the system
+# reused is never hit.
+_TIED = ("trap '' INT QUIT; \"$0\" \"$@\" </dev/null & "
+         "trap 'kill %1 2>/dev/null; wait %1 2>/dev/null; exit 0' TERM HUP; "
+         "read -r _; kill %1 2>/dev/null; wait %1 2>/dev/null")
 
 
 # The least time a stop gives the shell after its SIGTERM, so its trap can
@@ -204,23 +207,60 @@ class Advertisement:
         most ``timeout`` and a fifth of a second in all: half of the time
         before a SIGTERM to the shell and dns-sd both, and the rest, at
         least a fifth of a second, before a SIGKILL to what is left of
-        their group."""
+        their group. A dns-sd left by a shell that ended alone gets the
+        same signals. The shell is reaped last, so the group id they go to
+        is never another process's."""
         due = time.monotonic() + max(timeout, 0.0)
         with contextlib.suppress(OSError):
             self.proc.stdin.close()
-        try:
-            self.proc.wait(timeout=max(timeout, 0.0) / 2)
-            return
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(OSError):
-                os.killpg(self.proc.pid, signal.SIGTERM)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            self.proc.wait(timeout=max(_TERM_FLOOR_S, due - time.monotonic()))
+        if self._ended(max(timeout, 0.0) / 2):
+            if not self._group_lives():
+                self.proc.wait()
+                return
+            self._signal(signal.SIGTERM)
+            end = time.monotonic() + max(_TERM_FLOOR_S, due - time.monotonic())
+            while self._group_lives() and time.monotonic() < end:
+                time.sleep(0.01)
+        else:
+            self._signal(signal.SIGTERM)
+            self._ended(max(_TERM_FLOOR_S, due - time.monotonic()))
         # Also once the shell ended: a dns-sd it forked as the SIGTERM went
-        # out missed it, and its group id is not reused while it runs.
-        with contextlib.suppress(OSError):
-            os.killpg(self.proc.pid, signal.SIGKILL)
+        # out missed it.
+        self._signal(signal.SIGKILL)
         self.proc.wait()
+
+    def _signal(self, sig: int) -> None:
+        with contextlib.suppress(OSError):
+            os.killpg(self.proc.pid, sig)
+
+    def _group_lives(self) -> bool:
+        """Whether the shell's group has a process that has not ended. A
+        group of only the unreaped shell refuses signals."""
+        try:
+            os.killpg(self.proc.pid, 0)
+        except OSError:
+            return False
+        return True
+
+    def _ended(self, timeout: float) -> bool:
+        """Whether the shell ended within ``timeout``, leaving it unreaped."""
+        if self.proc.returncode is not None:
+            return True
+        if not hasattr(select, "kqueue"):
+            try:
+                self.proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                return False
+            return True
+        kq = select.kqueue()
+        try:
+            ev = select.kevent(self.proc.pid, select.KQ_FILTER_PROC,
+                               select.KQ_EV_ADD | select.KQ_EV_ONESHOT, select.KQ_NOTE_EXIT)
+            return bool(kq.control([ev], 1, max(timeout, 0.0)))
+        except OSError:
+            return True
+        finally:
+            kq.close()
 
 
 def advertise(instance: str, port: int, interface: str, txt: dict) -> Advertisement | None:

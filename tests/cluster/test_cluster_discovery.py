@@ -244,20 +244,25 @@ def test_an_advert_stop_keeps_to_its_time(tmp_path, monkeypatch, budget):
     monkeypatch.setattr(discovery, "_TIED", "trap '' TERM; \"$0\" & exec sleep 600")
     adv = discovery.advertise("studio", 8790, "bridge0", {})
     pid, _ = _pid_of(tmp_path)
-    waits, real_wait = [], adv.proc.wait
+    waits, reaps = [], []
+    real_ended, real_wait = adv._ended, adv.proc.wait
+
+    def ended(timeout):
+        waits.append(timeout)
+        return real_ended(timeout)
 
     def wait(timeout=None):
-        waits.append(timeout)
+        reaps.append(timeout)
         return real_wait(timeout)
-    adv.proc.wait = wait
+    adv._ended, adv.proc.wait = ended, wait
     gone = False
     try:
         adv.stop(budget)
         assert adv.proc.returncode is not None
         # Every wait before the SIGKILL is held to the stop's time and the
-        # floor after the SIGTERM in all.
-        assert waits[-1] is None
-        assert sum(waits[:-1]) <= budget + discovery._TERM_FLOOR_S + 1e-9
+        # floor after the SIGTERM in all; the reap after it waits on.
+        assert reaps == [None]
+        assert sum(waits) <= budget + discovery._TERM_FLOOR_S + 1e-9
         gone = _gone(pid)
         assert gone, "dns-sd outlived the stop of its advert"
     finally:
@@ -275,6 +280,8 @@ def _group_gone(pgid: int, seconds: float = 10) -> bool:
             os.killpg(pgid, 0)
         except ProcessLookupError:
             return True
+        except PermissionError:
+            pass    # only processes that ended, not yet reaped by launchd
         time.sleep(0.02)
     return False
 
@@ -294,7 +301,7 @@ def _stop_leaves_nothing(adv) -> bool:
 def test_an_advert_stopped_before_its_shell_sets_its_trap_leaves_no_dns_sd(
         tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "DNS_SD", str(_stand_in(tmp_path)))
-    late = discovery._TIED.replace("c=$!; ", "c=$!; sleep 5; ", 1)
+    late = discovery._TIED.replace("</dev/null & ", "</dev/null & sleep 5; ", 1)
     assert late != discovery._TIED
     monkeypatch.setattr(discovery, "_TIED", late)
     adv = discovery.advertise("studio", 8790, "bridge0", {})
@@ -313,3 +320,74 @@ def test_an_advert_stopped_right_after_its_start_leaves_no_dns_sd(tmp_path, monk
         time.sleep((i % 10) / 1000)
         left += not _stop_leaves_nothing(adv)
     assert left == 0, f"{left} of 60 stops left dns-sd running"
+
+
+def _traced_shell(tmp_path):
+    """The advert's shell, traced, over a dns-sd that ends on its own."""
+    fake = tmp_path / "dns-sd"
+    fake.write_text(f"#!/bin/sh\necho $$ > {tmp_path}/pid\n")
+    fake.chmod(0o755)
+    proc = subprocess.Popen(["/bin/sh", "-xc", discovery._TIED, str(fake)],
+                            stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
+    while "read -r _" not in proc.stderr.readline():
+        pass
+    pid, _ = _pid_of(tmp_path)
+    assert _gone(pid)
+    return proc, pid
+
+
+@pytest.mark.parametrize("how", ["end of file", "SIGTERM"])
+def test_an_advert_shell_never_signals_the_pid_of_a_dns_sd_that_ended(tmp_path, how):
+    """Once dns-sd ended, its pid may be any process's: the shell names
+    it no more."""
+    proc, pid = _traced_shell(tmp_path)
+    try:
+        if how == "SIGTERM":
+            proc.send_signal(signal.SIGTERM)
+        _, trace = proc.communicate(timeout=30)
+    finally:
+        proc.kill()
+        proc.wait()
+    kills = [line for line in trace.splitlines() if "kill " in line]
+    assert kills and not [line for line in kills if str(pid) in line]
+
+
+def test_an_advert_stop_sends_its_sigkill_before_it_reaps_the_shell(tmp_path, monkeypatch):
+    """The group id goes free when the shell is reaped, so the SIGKILL
+    goes first, even when the SIGTERM ended the shell."""
+    monkeypatch.setattr(discovery, "DNS_SD", str(_stand_in(tmp_path)))
+    adv = discovery.advertise("studio", 8790, "bridge0", {})
+    pid, _ = _pid_of(tmp_path)
+    sent, real_killpg = [], os.killpg
+
+    def killpg(pgid, sig):
+        sent.append((sig, adv.proc.returncode))
+        return real_killpg(pgid, sig)
+    monkeypatch.setattr(discovery.os, "killpg", killpg)
+    try:
+        adv.stop(0.0)
+    finally:
+        monkeypatch.undo()
+        with contextlib.suppress(OSError):
+            os.killpg(adv.proc.pid, signal.SIGKILL)
+    assert (signal.SIGKILL, None) in sent
+    assert all(code is None for _, code in sent)
+    assert _gone(pid)
+
+
+def test_an_advert_stop_ends_the_dns_sd_of_a_shell_that_ended_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(discovery, "DNS_SD", str(_stand_in(tmp_path)))
+    adv = discovery.advertise("studio", 8790, "bridge0", {})
+    pid, _ = _pid_of(tmp_path)
+    os.kill(adv.proc.pid, signal.SIGKILL)
+    gone = False
+    try:
+        adv.stop(1.0)
+        assert adv.proc.returncode is not None
+        gone = _gone(pid, 10)
+        assert gone, "dns-sd outlived the stop of its advert"
+    finally:
+        if not gone:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
