@@ -1069,3 +1069,48 @@ def test_a_joiner_refuses_a_mac_that_answers_with_its_own_node_id():
     assert e.value.status == Status.E_AUTH
     assert e.value.message.startswith("the other side has the node id of alpha: ")
     assert len(conn.sent) == 1 and conn.closed
+
+
+# M4: TcpTransport.connect iterates all getaddrinfo results when earlier
+# addresses refuse connection (e.g. ::1 refused before 127.0.0.1 on macOS).
+
+def test_tcp_connect_falls_back_across_getaddrinfo_results(monkeypatch):
+    import socket as _sock
+
+    from gmlx.cluster import transport as tr
+
+    srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    accepted: list = []
+
+    def accept_one():
+        c, _ = srv.accept()
+        accepted.append(c)
+
+    t = threading.Thread(target=accept_one, daemon=True)
+    t.start()
+    try:
+        # Reserve an unused loopback port for the first (refused) address.
+        dead = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+        dead.bind(("127.0.0.1", 0))
+        dead_port = dead.getsockname()[1]
+        dead.close()
+        infos = [
+            (_sock.AF_INET, _sock.SOCK_STREAM, 0, "", ("127.0.0.1", dead_port)),
+            (_sock.AF_INET, _sock.SOCK_STREAM, 0, "", ("127.0.0.1", port)),
+        ]
+        monkeypatch.setattr(tr, "_addrinfos", lambda host, p, passive=False: infos)
+        conn = tr.TcpTransport().connect("localhost", port, timeout=5.0)
+        try:
+            assert not conn.closed
+        finally:
+            conn.close()
+        t.join(10)
+        assert len(accepted) == 1
+    finally:
+        for c in accepted:
+            c.close()
+        srv.close()
+

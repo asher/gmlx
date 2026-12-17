@@ -97,9 +97,17 @@ ReplyFlags = Callable[["Session"], int]
 ReplyMeta = Callable[["Session"], dict]
 
 
+def _norm_bind(bind: str) -> str:
+    text = str(bind).strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip()
+    return text
+
+
 def _is_address(text: str) -> bool:
+    host = _norm_bind(text)
     try:
-        ipaddress.ip_address(text.split("%", 1)[0])
+        ipaddress.ip_address(host.split("%", 1)[0])
     except ValueError:
         return False
     return True
@@ -121,20 +129,21 @@ def bind_targets(bind: str, *, bridge: str | None = None,
     why = discovery.wildcard_refusal(bind)
     if why is not None:
         raise ValueError(why)
+    target = _norm_bind(bind)
     addrs_of = addrs_of or discovery.interface_addrs
     out: list[tuple[str, str | None]] = []
-    if bind == "loopback":
+    if target == "loopback":
         pass
-    elif bind == "thunderbolt":
+    elif target == "thunderbolt":
         dev = bridge if bridge is not None else discovery.thunderbolt_bridge()
         if dev:
             a = addrs_of(dev)
             out += [(h, dev) for h in (*a.ipv4, *a.ipv6_link_local)]
-    elif _is_address(bind):
-        out.append((bind, None))
+    elif _is_address(target):
+        out.append((target, None))
     else:
-        a = addrs_of(bind)
-        out += [(h, bind) for h in (*a.ipv4, *a.ipv6_link_local)]
+        a = addrs_of(target)
+        out += [(h, target) for h in (*a.ipv4, *a.ipv6_link_local)]
     out.append((LOOPBACK, None))
     seen: dict[str, str | None] = {}
     for host, dev in out:
@@ -666,7 +675,13 @@ class Listener:
         id_c, nonce_c = str(raw_id), str(raw_nonce)
         named = identity.clean_name(identity.peer_text(theirs.get("name")))
         who = f"{named or id_c} ({conn.peer})"
-        mine = self.mine()
+        try:
+            mine = self.mine()
+        except pairing.PairingError as e:
+            self._refuse_logged(conn, hello, Status.E_AUTH,
+                                f"the pairing store on {self.name} cannot be read; its "
+                                "log says why", who, logged=str(e))
+            return None
         if id_c == mine["node_id"]:
             self._refuse_logged(conn, hello, Status.E_AUTH, identity.same_node(
                 self.name, other=named or "the Mac that connected"), who)
@@ -954,6 +969,19 @@ class Listener:
             try:
                 req = conn.recv(deadline=None, stall_s=stall, drain_oversize=True)
             except ClusterFrameTooLarge as big:
+                gone = self._unpaired(s)
+                if gone is not None:
+                    _log.warning("cluster: closed the link from %s: %s", s.name, gone)
+                    h = big.header
+                    if not (h.flags & Flag.NO_REPLY):
+                        self._refuse(
+                            conn,
+                            Frame(op=h.op, seq=h.seq, model=h.model, handle=h.handle),
+                            Status.E_AUTH,
+                            f"{self.name} no longer pairs with this Mac: {gone}; pair "
+                            "the two Macs again",
+                        )
+                    return
                 self._too_large(s, big, stall)
                 continue
             if req.is_reply:

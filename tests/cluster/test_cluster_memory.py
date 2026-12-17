@@ -293,3 +293,51 @@ def test_split_admission_prices_state_only_coordinator_and_deep_window_skew(
     assert deep_v[0] == pytest.approx(short_v[0])
     assert deep_v.peer[0] - short_v.peer[0] == pytest.approx(2 * 2048.0 * (4000 - 128))
 
+
+# M8 & M9: fused_attention_profile skips cluster_remote entries (requiring >= 1
+# local cache), and fit_cut / prefill_plan bind cluster_split_of(model).
+
+def test_fused_attention_profile_skips_remote_and_fit_cut_and_prefill_plan_bind_split(
+        monkeypatch):
+    from gmlx.cache.kv_cache import KVCache
+    from gmlx.gen import prefill_plan as pp
+
+    # M8: RemoteSegmentCache stand-in alongside local KVCache still resolves profile.
+    monkeypatch.setattr(pd, "cpu_default_device", lambda: False)
+    monkeypatch.setattr(pd, "_attention_head_dims", lambda model: [128])
+    monkeypatch.setattr(pd, "fused_min_rows", lambda d: 128)
+    monkeypatch.setattr(pd, "score_heads", lambda model: 8)
+    remote = SimpleNamespace(cluster_remote=True)
+    prof = pd.fused_attention_profile(SimpleNamespace(), [KVCache(), remote])
+    assert prof is not None and prof.fused_min_step == 128
+    # Only remote caches -> None (at least one local cache required).
+    assert pd.fused_attention_profile(SimpleNamespace(), [remote]) is None
+
+    # M9: fit_cut and prefill_plan bind cluster_split_of(model) around headroom reads.
+    split = _Split([("beta", 1.0, 1e6)])
+    model = SimpleNamespace(_gmlx_split=split, args=SimpleNamespace(num_attention_heads=8))
+    seen_fit: list = []
+    monkeypatch.setattr(pd, "_enabled", lambda: True)
+    monkeypatch.setattr(pd, "headroom_bytes", lambda: 64e9)
+    monkeypatch.setattr(
+        pd, "resolve_score_profile",
+        lambda m, c: pd.ScoreTransientProfile(heads=8, bytes_per_elem=2, fused_min_step=128),
+    )
+
+    def spy_decayed(base, depth, heads, profile=None):
+        seen_fit.append((memory.bound_split(), pd.split_headroom_bytes()))
+        return base
+
+    monkeypatch.setattr(pd, "decayed_step", spy_decayed)
+    batch = SimpleNamespace(model=model, prompt_cache=[KVCache()])
+    assert pd.fit_cut(batch, 64) == 64
+    assert seen_fit == [(split, 1e6)] and memory.bound_split() is None
+
+    seen_fit.clear()
+    import mlx.core as mx
+    monkeypatch.setattr(mx, "clear_cache", lambda: None)
+    plan = pp.prefill_plan(model, V=32000, streaming=False)
+    assert plan["headroom_gb"] == pytest.approx(1e6 / 1e9)
+    assert seen_fit == [(split, 1e6)] and memory.bound_split() is None
+
+

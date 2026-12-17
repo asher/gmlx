@@ -369,12 +369,16 @@ def _tune(sock: socket.socket) -> None:
         sock.setsockopt(socket.IPPROTO_TCP, opt, value)
 
 
-def _addrinfo(host: str, port: int, passive: bool = False):
+def _addrinfos(host: str, port: int, passive: bool = False):
     flags = socket.AI_NUMERICHOST | (socket.AI_PASSIVE if passive else 0)
     try:
-        return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=flags)[0]
+        return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=flags)
     except socket.gaierror:
-        return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0]
+        return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+
+
+def _addrinfo(host: str, port: int, passive: bool = False):
+    return _addrinfos(host, port, passive=passive)[0]
 
 
 def format_addr(host: str, port: int) -> str:
@@ -499,21 +503,41 @@ class TcpTransport(Transport):
     def connect(self, host: str, port: int, *, timeout: float = CONNECT_TIMEOUT_S) -> Conn:
         peer = format_addr(host, port)
         try:
-            family, kind, proto, _, addr = _addrinfo(host, port)
-            sock = socket.socket(family, kind, proto)
+            infos = _addrinfos(host, port)
         except OSError as e:
             raise ClusterLinkError(f"{peer}: cannot connect: {e}", peer=peer) from e
-        try:
-            sock.settimeout(timeout)
-            sock.connect(addr)
-            _tune(sock)
-        except TimeoutError as e:
-            sock.close()
-            raise ClusterLinkError(f"{peer}: no answer in {timeout:g} s", peer=peer) from e
-        except OSError as e:
-            sock.close()
-            raise ClusterLinkError(f"{peer}: cannot connect: {e}", peer=peer) from e
-        return TcpConn(sock, peer)
+        due = time.monotonic() + max(float(timeout), 0.0)
+        last_err: OSError | None = None
+        timed_out = False
+        for family, kind, proto, _, addr in infos:
+            left = due - time.monotonic()
+            if left <= 0:
+                timed_out = True
+                break
+            try:
+                sock = socket.socket(family, kind, proto)
+            except OSError as e:
+                last_err = e
+                continue
+            try:
+                sock.settimeout(left)
+                sock.connect(addr)
+                _tune(sock)
+                return TcpConn(sock, peer)
+            except TimeoutError as e:
+                sock.close()
+                last_err = e
+                timed_out = True
+            except OSError as e:
+                sock.close()
+                last_err = e
+        if timed_out:
+            raise ClusterLinkError(
+                f"{peer}: no answer in {timeout:g} s", peer=peer,
+            ) from last_err
+        raise ClusterLinkError(
+            f"{peer}: cannot connect: {last_err}", peer=peer,
+        ) from last_err
 
     def listen(self, host: str, port: int, *, interface: str | None = None) -> ServerSocket:
         """A listening socket on exactly ``host``, and on macOS bound to

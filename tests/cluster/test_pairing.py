@@ -812,3 +812,37 @@ def test_a_mac_never_pairs_with_itself(make_node):
     assert e.value.message.startswith("beta has the node id of alpha: ")
     assert a.home.peers() == [] and not lst.paired.is_set()
 
+
+# M1: ClusterHome.peers() and peers_stamp() use os.lstat and include mode/ctime
+# so symlink replacement, dangling symlinks, and symlink-to-file recovery all
+# invalidate the stamp and enforce O_NOFOLLOW.
+
+def test_peers_and_stamp_use_lstat_for_symlink_refusal_and_recovery(tmp_path):
+    home = pairing.ClusterHome(tmp_path)
+    rec = pairing.PeerRecord(node_id="b" * 32, name="beta", key="00" * 32,
+                             host="127.0.0.1", port=8790)
+    home.add_peer(rec)
+    assert [p.name for p in home.peers()] == ["beta"]
+    stamp_real = home.peers_stamp()
+
+    # Replacing cached peers.json with a symlink to the same inode must fail.
+    bak = tmp_path / "peers.bak"
+    home.peers_path.rename(bak)
+    home.peers_path.symlink_to(bak)
+    assert home.peers_stamp() != stamp_real
+    with pytest.raises(pairing.PairingError):
+        home.peers()
+
+    # Replacing the symlink back with the real file must clear the cached error.
+    home.peers_path.unlink()
+    bak.rename(home.peers_path)
+    assert [p.name for p in home.peers()] == ["beta"]
+
+    # A dangling symlink must fail with PairingError rather than returning [].
+    home.peers_path.unlink()
+    home.peers_path.symlink_to(tmp_path / "missing-target.json")
+    assert home.peers_stamp() is not None
+    with pytest.raises(pairing.PairingError):
+        home.peers()
+
+

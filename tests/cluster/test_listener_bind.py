@@ -850,3 +850,50 @@ def test_saturated_source_fast_exit_keeps_listener_active_and_evicted_clean(node
     link = a.link_to(b)
     assert link.ping() >= 0
     link.bye()
+
+
+# M3, M5, M6: Oversize frames check _unpaired(), bracketed IPv6 in bind_targets
+# stays an address instead of degrading to loopback, and PairingError from
+# self.mine() in _handshake refuses E_AUTH via _refuse_logged without traceback.
+
+def test_bind_targets_normalizes_bracketed_ipv6_addresses():
+    assert listener_mod.bind_targets("[::1]") == [("::1", None), ("127.0.0.1", None)]
+    assert listener_mod.bind_targets(" [fe80::1%bridge0] ") == [
+        ("fe80::1%bridge0", None), ("127.0.0.1", None),
+    ]
+
+
+def test_oversize_frame_revokes_unpaired_session_and_mine_error_refuses_cleanly(
+        nodes, monkeypatch, caplog):
+    import logging
+
+    a, b = nodes
+    # M3: After removing alpha from beta, an oversize frame must revoke with E_AUTH.
+    link = a.link_to(b)
+    assert link.ping() >= 0
+    assert b.home.remove_peer("alpha") is not None
+    with b.listener._conns_lock:
+        for conn in b.listener._conns:
+            conn.payload_room = lambda: 1024
+    big = P.Tensor.from_numpy(__import__("numpy").zeros(4096, dtype="uint8"))
+    with pytest.raises(ClusterRemoteError) as err:
+        link.request(P.Op.FORWARD, tensors=[big])
+    assert err.value.status == Status.E_AUTH
+    link.close("done")
+    b.settle()
+
+    # M6: PairingError in self.mine() refuses E_AUTH without logging a traceback.
+    def bad_mine():
+        raise pairing.PairingError("corrupt node.json")
+
+    monkeypatch.setattr(b.listener, "mine", bad_mine)
+    with caplog.at_level(logging.WARNING, logger="gmlx.cluster.listener"):
+        r = _Raw(b.listener.port)
+        try:
+            r.send(_frame(P.Op.HELLO, {**a.mine(), "nonce": pairing.new_nonce()}))
+            rep = r.frame()
+            assert rep.status == Status.E_AUTH
+        finally:
+            r.close()
+    b.settle()
+    assert not [rec for rec in caplog.records if rec.exc_info]

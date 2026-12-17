@@ -457,7 +457,11 @@ def fused_attention_profile(model, prompt_cache):
         return None
     plain = _plain_kv_types()
     batch_rows = 0
+    local_caches = 0
     for c in caches:
+        if getattr(c, "cluster_remote", False):
+            continue
+        local_caches += 1
         # Recurrent ArraysCache subclasses hold no attention keys.
         if type(c) not in plain and not isinstance(c, ArraysCache):
             return None
@@ -466,6 +470,8 @@ def fused_attention_profile(model, prompt_cache):
         lp = getattr(c, "left_padding", None)
         if isinstance(lp, mx.array):
             batch_rows = max(batch_rows, int(lp.size))
+    if not local_caches:
+        return None
     return ScoreTransientProfile(
         heads=score_heads(model), bytes_per_elem=2,
         fused_min_step=max(rows),
@@ -1431,8 +1437,12 @@ def fit_cut(batch, n: int) -> int:
     profile = resolve_score_profile(model, cache)
     if profile is None or not profile.fused_min_step:
         return n
-    return decayed_step(n, kv_depth(cache), score_heads(model),
-                        profile=profile)
+    from gmlx.cluster.memory import bound as cluster_bound
+    from gmlx.cluster.memory import split_of as cluster_split_of
+
+    with cluster_bound(cluster_split_of(model)):
+        return decayed_step(n, kv_depth(cache), score_heads(model),
+                            profile=profile)
 
 
 def size_chunk(model, profile, base: int, depth: int, cols, cut,

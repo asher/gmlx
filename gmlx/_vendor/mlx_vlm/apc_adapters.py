@@ -470,7 +470,9 @@ def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):
     ):
         if not c.is_single_row():
             return None
-        if c.empty():
+        # gmlx: RowBatchCache holds model-specific row caches; delegate empty
+        # 1-row batches to extract(0) rather than returning a plain KVCache.
+        if c.empty() and not getattr(c, "holds_row_caches", False):
             if isinstance(c, lm.BatchRotatingKVCache):
                 return lm.RotatingKVCache(max_size=int(c.max_size))
             return lm.KVCache()

@@ -2818,14 +2818,17 @@ class BatchKVCache(_BaseCache):
 
     def extract(self, idx):
         cache = self._row_view(idx)
-        cache.keys = mx.contiguous(cache.keys)
-        cache.values = mx.contiguous(cache.values)
+        if cache.keys is not None:
+            cache.keys = mx.contiguous(cache.keys)
+            cache.values = mx.contiguous(cache.values)
         return cache
 
     def _row_view(self, idx):
         """Row ``idx`` over views of this cache's buffers: what ``extract``
         copies, for a caller that makes its own copy of it."""
         cache = KVCache()
+        if self.keys is None or self.values is None:
+            return cache
         padding = self.left_padding[idx].item()
         end = self._idx if self._row_ends is None else self._row_ends[idx]
         cache.keys = self.keys[idx : idx + 1, :, padding : end]

@@ -391,3 +391,62 @@ def test_an_advert_stop_ends_the_dns_sd_of_a_shell_that_ended_alone(tmp_path, mo
         if not gone:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
+
+
+# M2 & M5: Advertisement.stop() does not signal a reaped PGID on double-stop
+# or non-kqueue wait(); interface_addrs rejects flags/whitespace and
+# parse_ifconfig scopes addresses to the named interface.
+
+def test_advertisement_stop_does_not_signal_reaped_pid_twice(monkeypatch):
+    signals: list = []
+
+    class _FakeProc:
+        pid = 424242
+        returncode = None
+
+        class stdin:
+            @staticmethod
+            def close():
+                pass
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return 0
+
+    adv = object.__new__(discovery.Advertisement)
+    adv.proc = _FakeProc()
+    adv._stopped = False
+    monkeypatch.setattr(discovery.os, "killpg", lambda pgid, sig: signals.append((pgid, sig)))
+    monkeypatch.setattr(discovery, "select", type("NoKQ", (), {})())
+    # First stop reaps via proc.wait() on non-kqueue; must not call killpg afterward.
+    adv.stop(timeout=0.1)
+    assert adv.proc.returncode == 0
+    assert signals == []
+    # Second stop is a no-op.
+    adv.stop(timeout=0.1)
+    assert signals == []
+
+
+def test_interface_addrs_rejects_flags_and_parse_ifconfig_scopes_to_interface(monkeypatch):
+    called: list = []
+    monkeypatch.setattr(
+        discovery.subprocess, "run",
+        lambda *a, **k: called.append(a) or None,
+    )
+    for bad in ("", " ", "-a", "en0 -a", "--all"):
+        got = discovery.interface_addrs(bad)
+        assert got == discovery.InterfaceAddrs(False, (), ())
+    assert called == []
+
+    multi = (
+        "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+        "\tinet 10.0.0.5 netmask 0xffffff00\n"
+        "\tinet6 fe80::1%en0 prefixlen 64\n"
+        "bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+        "\tinet 169.254.1.2 netmask 0xffff0000\n"
+        "\tinet6 fe80::2%bridge0 prefixlen 64\n"
+    )
+    parsed = discovery.parse_ifconfig(multi, "bridge0")
+    assert parsed.up is True
+    assert parsed.ipv4 == ("169.254.1.2",)
+    assert parsed.ipv6_link_local == ("fe80::2%bridge0",)

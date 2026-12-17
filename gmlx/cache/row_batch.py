@@ -125,6 +125,9 @@ class RowBatchCache(_BaseCache):
     def extract(self, idx):
         return copy_row(self.rows[idx])
 
+    def is_single_row(self):
+        return len(self.rows) == 1
+
     def prepare(self, lengths=None, right_padding=None, **kwargs):
         if right_padding is not None and any(int(p) for p in right_padding):
             raise ValueError(

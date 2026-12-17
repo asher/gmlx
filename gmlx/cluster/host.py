@@ -512,6 +512,7 @@ class SegmentHost:
         self.live = self.handles = 0
         try:
             if not self._exiting:
+                _synchronize()
                 gc.collect()
                 _clear_cache()
         finally:
@@ -645,14 +646,21 @@ class SegmentHost:
                                      "a prefix snapshot cannot be mutated in place")
         h, carry = _forward_inputs(tensors, spec, self._carry_ranges(trunk, tensors, held))
         _check_hidden(h, spec, self.dims)
+        rows = int(h.shape[0])
+        if rows > MAX_BATCH_ROWS:
+            raise SegmentOpError(Status.E_REFUSED, (
+                f"a hidden state of {rows} rows exceeds the {MAX_BATCH_ROWS} limit"))
+        transient = self._forward_transient(h, held)
         if held is not None:
-            if h.shape[0] != held.rows:
+            if rows != held.rows:
                 raise SegmentOpError(Status.E_PROTO, (
-                    f"a hidden state of {h.shape[0]} rows for a cache of {held.rows}"))
-            grow = self._grow_for(held, h.shape[1])
+                    f"a hidden state of {rows} rows for a cache of {held.rows}"))
+            grow = self._grow_for(held, int(h.shape[1]))
             if not held.live:
                 grow += held.nbytes
-            self._admit(grow, "a FORWARD")
+            self._admit(max(grow, transient), "a FORWARD")
+        elif transient > 0:
+            self._admit(transient, "a FORWARD")
         caches = held.caches if held is not None else None
         start, end = self.spec.start, self.spec.end
         aux = self.adapter.local_aux(trunk, h, caches, start, end, carry)
@@ -818,6 +826,39 @@ class SegmentHost:
             f"{what} would grow the caches of layers {self.spec.start}-{self.spec.end} by "
             f"{nbytes / 1e9:.2f} GB, past the {max(left, int(room), 0) / 1e9:.2f} GB this "
             "Mac has for them"))
+
+    def _forward_transient(self, h, held: "_Held | None") -> int:
+        """Estimated prefill transient bytes (hidden activation + attention
+        scores) for a FORWARD on ``h``, bounding stateless (handle == 0) and
+        zero-growth (full window / SSM) forwards."""
+        rows, cols = int(h.shape[0]), int(h.shape[1])
+        if cols <= 1:
+            return 0
+        from gmlx.gen.prefill_decay import (resolve_score_profile, score_heads,
+                                            widest_heads)
+
+        depth = _size(held.caches) if held is not None else 0
+        heads = None
+        for obj in (self.model, getattr(self.model, "model", None)):
+            for attr in ("args", "config"):
+                cfg = getattr(obj, attr, None)
+                if cfg is not None:
+                    n = widest_heads(getattr(cfg, "num_attention_heads", None))
+                    if n:
+                        heads = int(n)
+                        break
+            if heads:
+                break
+        if not heads:
+            heads = score_heads(self.model)
+        profile = (resolve_score_profile(self.model, held.caches)
+                   if held is not None else None)
+        if (profile is not None and profile.fused_min_step
+                and cols >= profile.fused_min_step):
+            scores = int(profile.fused_mask_bytes)
+        else:
+            scores = rows * heads * cols * (depth + cols) * 2
+        return max(int(h.nbytes), scores)
 
     def _kv_for(self, tokens: int, held: "_Held | None" = None) -> int:
         """The KV bytes one row of ``tokens`` tokens takes in the
@@ -1168,6 +1209,16 @@ def _kv_rates(path: str, seg: Segment) -> tuple | None:
     shared: list[Any] = list(spread)
     return tuple(e for layer in per[seg.start:seg.end] for e in layer) + tuple(
         (e[0], e[1] * share) for e in shared)
+
+
+def _synchronize() -> None:
+    """Wait for in-flight Metal work to finish before releasing buffers."""
+    try:
+        import mlx.core as mx
+
+        mx.synchronize()
+    except Exception:  # noqa: S110 - teardown sync is advisory
+        pass
 
 
 def _clear_cache() -> None:
@@ -1682,25 +1733,37 @@ class Hosting:
         tables = _tables_meta(req.meta or {})
         dtype = _dtype_meta(req.meta or {})
         kind = None if vlm is None else vlm["model_type"]
-        want = (identity, start, end, kind, _variant(vlm, rope, tables, dtype))
+        want = (identity, start, end, kind, _variant(vlm, rope, tables, dtype), msa)
         link = self._link(s)
         with self._lock:
             existing = list(link.models.items())
         for mid, entry in existing:
             spec = entry.segment.spec
-            if (spec.identity, spec.start, spec.end, spec.kind, spec.variant) != want:
+            if (spec.identity, spec.start, spec.end, spec.kind, spec.variant,
+                    spec.msa) != want:
+                if entry.segment.stopped:
+                    with self._lock:
+                        link.models.pop(mid, None)
+                    self._leave(link, mid, entry)
+                    continue
                 # A session's end frees every segment of its link: one link
                 # carries one split model's range.
                 raise SegmentOpError(Status.E_PROTO, (
                     f"this link holds layers {spec.start}-{spec.end} of "
                     f"{os.path.basename(spec.path)}; a link carries one range"))
-            if not entry.segment.stopped:
-                if entry.draining:
-                    raise SegmentOpError(Status.E_NO_ROOM, (
-                        f"layers {spec.start}-{spec.end} of "
-                        f"{os.path.basename(spec.path)} on this Mac are draining "
-                        "for a load of its own"))
-                return self._loaded(req, mid, entry.segment)
+            if entry.segment.stopped:
+                with self._lock:
+                    link.models.pop(mid, None)
+                self._leave(link, mid, entry)
+                continue
+            if entry.draining:
+                raise SegmentOpError(Status.E_NO_ROOM, (
+                    f"layers {spec.start}-{spec.end} of "
+                    f"{os.path.basename(spec.path)} on this Mac are draining "
+                    "for a load of its own"))
+            _check_msa(spec.path, name, msa)
+            _check_settings(settings, spec.model_type, vlm=vlm)
+            return self._loaded(req, mid, entry.segment)
         path = self.resolve(identity, name)
         if path is None:
             raise SegmentOpError(Status.E_NOT_FOUND,

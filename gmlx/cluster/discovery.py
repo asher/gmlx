@@ -198,6 +198,7 @@ class Advertisement:
     def __init__(self, instance: str, port: int, interface: str, txt: dict):
         args = ["-i", interface, "-R", instance, SERVICE, DOMAIN, str(port),
                 *(f"{k}={v}" for k, v in sorted(txt.items()))]
+        self._stopped = False
         self.proc = subprocess.Popen(["/bin/sh", "-c", _TIED, DNS_SD, *args],
                                      stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, start_new_session=True)
@@ -210,24 +211,36 @@ class Advertisement:
         their group. A dns-sd left by a shell that ended alone gets the
         same signals. The shell is reaped last, so the group id they go to
         is never another process's."""
-        due = time.monotonic() + max(timeout, 0.0)
-        with contextlib.suppress(OSError):
-            self.proc.stdin.close()
-        if self._ended(max(timeout, 0.0) / 2):
-            if not self._group_lives():
-                self.proc.wait()
-                return
-            self._signal(signal.SIGTERM)
-            end = time.monotonic() + max(_TERM_FLOOR_S, due - time.monotonic())
-            while self._group_lives() and time.monotonic() < end:
-                time.sleep(0.01)
-        else:
-            self._signal(signal.SIGTERM)
-            self._ended(max(_TERM_FLOOR_S, due - time.monotonic()))
-        # Also once the shell ended: a dns-sd it forked as the SIGTERM went
-        # out missed it.
-        self._signal(signal.SIGKILL)
-        self.proc.wait()
+        if self._stopped or self.proc.returncode is not None:
+            self._stopped = True
+            return
+        try:
+            due = time.monotonic() + max(timeout, 0.0)
+            with contextlib.suppress(OSError):
+                self.proc.stdin.close()
+            if self._ended(max(timeout, 0.0) / 2):
+                # On non-kqueue platforms _ended() reaps self.proc via wait();
+                # never signal a PGID whose leader has already been reaped.
+                if self.proc.returncode is not None:
+                    return
+                if not self._group_lives():
+                    self.proc.wait()
+                    return
+                self._signal(signal.SIGTERM)
+                end = time.monotonic() + max(_TERM_FLOOR_S, due - time.monotonic())
+                while self._group_lives() and time.monotonic() < end:
+                    time.sleep(0.01)
+            else:
+                self._signal(signal.SIGTERM)
+                self._ended(max(_TERM_FLOOR_S, due - time.monotonic()))
+                if self.proc.returncode is not None:
+                    return
+            # Also once the shell ended: a dns-sd it forked as the SIGTERM went
+            # out missed it.
+            self._signal(signal.SIGKILL)
+            self.proc.wait()
+        finally:
+            self._stopped = True
 
     def _signal(self, sig: int) -> None:
         with contextlib.suppress(OSError):
@@ -306,14 +319,20 @@ class InterfaceAddrs:
 def parse_ifconfig(text: str, interface: str) -> InterfaceAddrs:
     """The state and addresses of one interface from ``ifconfig IF``."""
     up = False
+    in_iface = False
     v4, v6 = [], []
     for line in text.splitlines():
+        if line and not line[0].isspace():
+            in_iface = line.startswith(f"{interface}:")
+            if in_iface:
+                m = re.search(r"flags=\w+<([^>]*)>", line)
+                up = bool(m and "UP" in m.group(1).split(",")
+                          and "RUNNING" in m.group(1).split(","))
+            continue
+        if not in_iface:
+            continue
         s = line.strip()
-        if line.startswith(f"{interface}:"):
-            m = re.search(r"flags=\w+<([^>]*)>", line)
-            up = bool(m and "UP" in m.group(1).split(",")
-                      and "RUNNING" in m.group(1).split(","))
-        elif s.startswith("inet "):
+        if s.startswith("inet "):
             v4.append(s.split()[1])
         elif s.startswith("inet6 "):
             addr = s.split()[1]
@@ -351,11 +370,14 @@ def wildcard_refusal(bind) -> str | None:
 
 
 def interface_addrs(interface: str) -> InterfaceAddrs:
+    name = str(interface).strip()
+    if not name or name.startswith("-") or any(c.isspace() for c in name):
+        return InterfaceAddrs(False, (), ())
     try:
-        done = subprocess.run([IFCONFIG, interface], capture_output=True, text=True,
+        done = subprocess.run([IFCONFIG, name], capture_output=True, text=True,
                               timeout=10)
     except (OSError, subprocess.SubprocessError):
         return InterfaceAddrs(False, (), ())
     if done.returncode != 0:
         return InterfaceAddrs(False, (), ())
-    return parse_ifconfig(done.stdout, interface)
+    return parse_ifconfig(done.stdout, name)

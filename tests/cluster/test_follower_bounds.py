@@ -809,3 +809,135 @@ def test_follower_config_disables_omni_talker_pins_omitted_towers_and_checks_typ
                         lambda path: {"model_type": "llama", "num_hidden_layers": 4})
     with pytest.raises(ValueError, match="does not match"):
         host_mod._check_carried("/fake.gguf", vlm, None)
+
+
+# M7: _Gemma4Loop.begin emits carry["keep_last"] only when 0 < keep < h.shape[1].
+
+def test_gemma4_loop_begin_gates_keep_last_to_strict_interior():
+    from types import SimpleNamespace
+
+    from gmlx.cluster.families import _Gemma4Loop
+
+    loop = _Gemma4Loop()
+    trunk = SimpleNamespace(
+        hidden_size_per_layer_input=0,
+        embed_tokens=lambda x: x,
+        embed_scale=1.0,
+    )
+    emb = mx.zeros((1, 4, 8), mx.float16)
+    for bad in (0, -2, 4, 10):
+        _, carry = loop.begin(trunk, None, None, {"inputs_embeds": emb, "keep_last": bad})
+        assert "keep_last" not in carry
+    _, carry = loop.begin(trunk, None, None, {"inputs_embeds": emb, "keep_last": 2})
+    assert carry["keep_last"].tolist() == [2]
+
+
+# M10: Idempotent re-LOAD checks msa/settings and cleans up stopped entries.
+
+def test_re_load_validates_msa_and_settings_and_cleans_stopped_entries(follower, monkeypatch):
+    from gmlx.cluster import host as host_mod
+
+    f = follower
+    mid = _load(f).model
+    (seg,) = _segments(f.pool)
+    # Re-LOAD validates settings via _check_settings.
+    checked: list = []
+    real_check = host_mod._check_settings
+    monkeypatch.setattr(
+        host_mod, "_check_settings",
+        lambda settings, mt, *, vlm=None: checked.append((settings, mt, vlm)) or real_check(
+            settings, mt, vlm=vlm),
+    )
+    rep = _load(f)
+    assert rep.model == mid and len(checked) == 1
+
+    # When the existing segment stopped before hanging up the link, re-LOAD
+    # cleans up the dead entry via _leave and replaces it.
+    seg.segment.on_stopped = None
+    seg.segment.stop()
+    f.pool.evict(seg.cache_key)
+    rep2 = _load(f)
+    assert rep2.model != mid
+    with f.hosting._lock:
+        (link_state,) = f.hosting._links.values()
+        assert list(link_state.models.keys()) == [rep2.model]
+
+    # Re-LOAD with a mismatched msa block on the same link is rejected with E_PROTO.
+    e = _refused(f.link, Op.LOAD, meta={
+        "identity": f.ident, "file": "tiny.gguf", "start": 2, "end": 4,
+        "kv_bytes": 1 << 20, "msa": {"dense": True, "sidecar": None, "file": None},
+    })
+    assert e.status == Status.E_PROTO and "one range" in e.message
+
+
+# M11: Stateless FORWARD (handle=0) and zero-growth FORWARD bound prefill transients.
+
+def test_stateless_and_zero_growth_forward_enforce_transient_bounds(follower):
+    f = follower
+    mid, host, h = _cache(f, kv=0, tokens=4, headroom=1024)
+    width = host.dims[0]
+    # Zero-growth sliding-window rates: _grow_for == 0, yet 64-token score transient > 1024.
+    host.spec.kv_rates = ((4, 64.0),)
+    big = P.Tensor.from_mx(mx.zeros((1, 64, width), mx.float16), P.ROLE_HIDDEN)
+    e = _refused(f.link, Op.FORWARD, model=mid, handle=h, tensors=[big])
+    assert e.status == Status.E_NO_ROOM and "FORWARD" in e.message
+
+    # Stateless FORWARD (handle=0) also checks transient bounds.
+    e0 = _refused(f.link, Op.FORWARD, model=mid, handle=0, tensors=[big])
+    assert e0.status == Status.E_NO_ROOM and "FORWARD" in e0.message
+
+
+# M12: 1-row RowBatchCache snapshot clone and empty BatchKVCache extract succeed.
+
+def test_one_row_row_batch_cache_clone_and_empty_batch_kv_extract(follower):
+    from gmlx.cache.kv_cache import BatchKVCache
+    from gmlx.cache.row_batch import RowBatchCache
+    from gmlx.models.minimax_m3 import BatchMSAKVCache, MSAKVCache
+
+    # Empty BatchKVCache _row_view and extract return empty KVCache cleanly.
+    empty_b = BatchKVCache([0, 0])
+    v = empty_b._row_view(0)
+    assert v.keys is None and v.offset == 0
+    ex = empty_b.extract(0)
+    assert ex.keys is None and ex.offset == 0
+
+    # RowBatchCache defines is_single_row() and 1-row BatchMSAKVCache snapshots cleanly.
+    rb1 = BatchMSAKVCache([MSAKVCache()])
+    rb2 = BatchMSAKVCache([MSAKVCache(), MSAKVCache()])
+    assert isinstance(rb1, RowBatchCache)
+    assert rb1.is_single_row() is True and rb2.is_single_row() is False
+
+    f = follower
+    mid = _load(f, kv=64 << 20).model
+    (seg,) = _segments(f.pool)
+    host = seg.segment
+    h_empty = f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": True, "left_padding": [0]}).meta["handle"]
+    ex_rep = f.link.request(Op.CACHE_EXTRACT, model=mid, handle=h_empty, meta={"row": 0})
+    assert ex_rep.meta["empty"] is True
+    # Inject a 1-row BatchMSAKVCache and snapshot-clone it without "row".
+    host.call(lambda: setattr(host.held[h_empty], "caches", [BatchMSAKVCache([MSAKVCache()])]))
+    cl_rep = f.link.request(Op.CACHE_CLONE, model=mid, handle=h_empty, meta={"snapshot": True})
+    assert cl_rep.meta["handle"] != h_empty
+
+
+# M13: SegmentHost._drop calls mx.synchronize() before gc.collect() and clear_cache().
+
+def test_segment_host_drop_synchronizes_before_gc_and_clear_cache(monkeypatch):
+    from gmlx.cluster import host as host_mod
+
+    order: list = []
+    monkeypatch.setattr(host_mod, "_synchronize", lambda: order.append("sync"))
+    monkeypatch.setattr(host_mod.gc, "collect", lambda *a, **k: order.append("gc") or 0)
+    monkeypatch.setattr(host_mod, "_clear_cache", lambda: order.append("clear"))
+
+    h = object.__new__(host_mod.SegmentHost)
+    h.held = {}
+    h.priced = set()
+    h.model = h.adapter = h._spec_cache = None
+    h.live = h.handles = h.cache_bytes = 0
+    h.dropped = False
+    h._exiting = False
+    h._drop()
+    assert order == ["sync", "gc", "clear"]
+    assert h.dropped is True
+

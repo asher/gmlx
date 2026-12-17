@@ -288,13 +288,13 @@ class ClusterHome:
         changed (every write replaces the file), so a listener does not
         read it for each connection."""
         try:
-            st = os.stat(self.peers_path)
+            st = os.lstat(self.peers_path)
         except FileNotFoundError:
             self._peers_cache = None
             return []
         except OSError as e:
             raise PairingError(f"cannot read {self.peers_path}: {e}") from None
-        stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        stamp = (st.st_dev, st.st_ino, st.st_mode, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
         # One read of the cache: connection threads share this object, and
         # another may drop it between a test and a use.
         cache = self._peers_cache
@@ -317,12 +317,12 @@ class ClusterHome:
         """The stat key of ``peers.json``, None when there is none. Every
         write replaces the file, so a new key means it may have changed."""
         try:
-            st = os.stat(self.peers_path)
+            st = os.lstat(self.peers_path)
         except FileNotFoundError:
             return None
         except OSError as e:
             raise PairingError(f"cannot read {self.peers_path}: {e}") from None
-        return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size
+        return st.st_dev, st.st_ino, st.st_mode, st.st_ctime_ns, st.st_mtime_ns, st.st_size
 
     def _parse_peers(self, doc) -> list[dict]:
         rows = doc.get("peers") if isinstance(doc, dict) else None

@@ -208,8 +208,11 @@ class _Gemma4Loop(LayerLoop):
                 ple = ple[:, first:first + h.shape[1]]
             if ple is not None or inputs is not None:
                 carry["per_layer_inputs"] = trunk.project_per_layer_inputs(h, ple)
-        if kw.get("keep_last"):
-            carry["keep_last"] = mx.array([int(kw["keep_last"])], mx.int32)
+        keep = kw.get("keep_last")
+        if keep:
+            keep_i = int(keep)
+            if 0 < keep_i < h.shape[1]:
+                carry["keep_last"] = mx.array([keep_i], mx.int32)
         return h, carry
 
     def local_aux(self, trunk, h, cache_seg, start, end, carry):

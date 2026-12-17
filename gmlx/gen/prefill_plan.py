@@ -71,19 +71,23 @@ def prefill_plan(model, *, V: int, cap_gb: float = 4.0, floor: bool = False,
     plan["streaming"] = streaming
     base = _resolve_prefill_step(model, requested_trunk)[0] or 2048
     plan["trunk_base"] = int(base)
+    from gmlx.cluster.memory import bound as cluster_bound
+    from gmlx.cluster.memory import split_of as cluster_split_of
+
     mx.clear_cache()
-    hb = prefill_decay.split_headroom_bytes()
-    plan["headroom_gb"] = None if hb is None else hb / GB
-    cfg = config
-    if cfg is None:
-        cfg = getattr(model, "args", None)
-        cfg = getattr(cfg, "__dict__", cfg) if cfg is not None else {}
-    cfg = cfg.get("text_config", cfg) if isinstance(cfg, dict) else {}
-    heads = (int(prefill_decay.widest_heads(
-        cfg.get("num_attention_heads", 32)) or 32)
-        if isinstance(cfg, dict) else 32)
-    target = requested_trunk or (target_streaming_trunk if streaming else dense_trunk)
-    t = min(int(target), int(base)) if streaming else int(target)
-    t = min(t, int(prefill_decay.decayed_step(max(t, 64), 0, heads)))
-    plan["trunk"] = max(512, (t // 512) * 512)
+    with cluster_bound(cluster_split_of(model)):
+        hb = prefill_decay.split_headroom_bytes()
+        plan["headroom_gb"] = None if hb is None else hb / GB
+        cfg = config
+        if cfg is None:
+            cfg = getattr(model, "args", None)
+            cfg = getattr(cfg, "__dict__", cfg) if cfg is not None else {}
+        cfg = cfg.get("text_config", cfg) if isinstance(cfg, dict) else {}
+        heads = (int(prefill_decay.widest_heads(
+            cfg.get("num_attention_heads", 32)) or 32)
+            if isinstance(cfg, dict) else 32)
+        target = requested_trunk or (target_streaming_trunk if streaming else dense_trunk)
+        t = min(int(target), int(base)) if streaming else int(target)
+        t = min(t, int(prefill_decay.decayed_step(max(t, 64), 0, heads)))
+        plan["trunk"] = max(512, (t // 512) * 512)
     return plan
