@@ -478,9 +478,9 @@ class RemoteSegmentCache(_BaseCache):
             reply = first._op(Op.CACHE_MERGE, [c._ensure(sync=False) for c in caches],
                               meta, mine=False)
         except ClusterRemoteError as e:
-            if e.status in _GONE:
-                raise ClusterCacheMiss(f"the follower no longer holds a row to merge "
-                                       f"({Status(e.status).name})") from e
+            if e.status in _GONE or e.status in _DECLINED:
+                raise ClusterCacheMiss(f"the follower declined the merge or no longer holds "
+                                       f"a row to merge ({Status(e.status).name})") from e
             raise
         return first._child(reply, batch=True)
 
@@ -539,9 +539,9 @@ class RemoteSegmentCache(_BaseCache):
         try:
             self._op(Op.CACHE_RESERVE, (self.ensure(),), {"tokens": int(min_capacity_tokens)})
         except ClusterRemoteError as e:
-            if e.status in _GONE:
-                raise ClusterCacheMiss(f"the follower no longer holds the restored cache "
-                                       f"({Status(e.status).name})") from e
+            if e.status in _GONE or e.status in _DECLINED:
+                raise ClusterCacheMiss(f"the follower declined the reserve or no longer holds "
+                                       f"the restored cache ({Status(e.status).name})") from e
             raise
         return ()
 

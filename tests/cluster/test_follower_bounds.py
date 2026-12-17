@@ -406,3 +406,221 @@ def test_a_hy4_flash_last_segment_whose_ffn_output_is_not_the_stream_type_runs_w
     assert heads and all(heads)
     assert not env.split.hops[0].link.closed
     _split_tests._same(want, got, "f32 ffn norm")
+
+
+# C1: Hosting._gone / link.models locking and lost-stop attach race.
+
+def test_load_refuses_evicted_when_segment_stops_before_attach(follower, monkeypatch):
+    """If a segment stops between pool.acquire returning and Hosting._load
+    attaching it to link.models, _load returns E_EVICTED without leaking
+    link.models or host.links."""
+    f = follower
+    real_acquire = f.hosting._acquire
+    stopped_entry = []
+
+    def acquire_then_stop(s, req, spec):
+        entry = real_acquire(s, req, spec)
+        entry.segment.stop()
+        stopped_entry.append(entry)
+        return entry
+
+    monkeypatch.setattr(f.hosting, "_acquire", acquire_then_stop)
+    e = _refused(f.link, Op.LOAD, meta={"identity": f.ident, "file": "tiny.gguf",
+                                        "start": 2, "end": 4, "kv_bytes": 0})
+    assert e.status == Status.E_EVICTED
+    assert len(stopped_entry) == 1
+    assert stopped_entry[0].segment.links == 0
+    with f.hosting._lock:
+        assert all(not link.models for link in f.hosting._links.values())
+
+
+def test_gone_synchronizes_with_concurrent_link_models_mutations(follower):
+    """Concurrent Hosting._gone calls must not raise RuntimeError while
+    connection threads mutate link.models."""
+    f = follower
+    mid = _load(f).model
+    (entry,) = _segments(f.pool)
+    with f.hosting._lock:
+        (s, link) = next(iter(f.hosting._links.items()))
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def mutate():
+        try:
+            i = 100
+            while not stop.is_set():
+                with f.hosting._lock:
+                    link.models[i] = entry
+                with f.hosting._lock:
+                    link.models.pop(i, None)
+                i += 1
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def gone_loop():
+        try:
+            for _ in range(200):
+                with f.hosting._lock:
+                    _ = [sess for sess, lk in f.hosting._links.items()
+                         if any(e is entry for e in lk.models.values())]
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            stop.set()
+
+    t1 = threading.Thread(target=mutate)
+    t2 = threading.Thread(target=gone_loop)
+    t1.start()
+    t2.start()
+    t1.join(timeout=30)
+    t2.join(timeout=30)
+    assert not errors
+    assert mid in link.models
+
+
+# C4: Follower cache-op bounds, caps, batch CACHE_FREE, and evicted chunking.
+
+def test_filter_bounds_and_atomic_check(follower):
+    """CACHE_FILTER refuses non-batch caches, duplicate rows, oversized row
+    lists, and partial stacks lacking .filter() without mutating earlier
+    layers."""
+    f = follower
+    mid = _load(f).model
+    h1 = f.link.request(Op.CACHE_MAKE, model=mid).meta["handle"]
+    e = _refused(f.link, Op.CACHE_FILTER, handle=h1, meta={"rows": [0]})
+    assert e.status == Status.E_REFUSED and not f.link.closed
+
+    hb = f.link.request(Op.CACHE_MAKE, model=mid,
+                        meta={"batch": True, "left_padding": [0, 0]}).meta["handle"]
+    (seg,) = _segments(f.pool)
+    _fill(seg, hb, rows=2, tokens=4)
+
+    # Duplicate row indices -> E_PROTO.
+    e = _refused(f.link, Op.CACHE_FILTER, handle=hb, meta={"rows": [0, 0]})
+    assert e.status == Status.E_PROTO and "more than once" in e.message
+    f.b.settle()
+
+    # More rows than target.rows -> E_PROTO.
+    f.link = f.a.link_to(f.b)
+    mid = _load(f).model
+    hb = f.link.request(Op.CACHE_MAKE, model=mid,
+                        meta={"batch": True, "left_padding": [0, 0]}).meta["handle"]
+    (seg,) = _segments(f.pool)
+    _fill(seg, hb, rows=2, tokens=4)
+    e = _refused(f.link, Op.CACHE_FILTER, handle=hb, meta={"rows": [0, 1, 0]})
+    assert e.status == Status.E_PROTO
+    f.b.settle()
+
+    # Layer missing .filter() must refuse before mutating earlier layers.
+    f.link = f.a.link_to(f.b)
+    mid = _load(f).model
+    hb = f.link.request(Op.CACHE_MAKE, model=mid,
+                        meta={"batch": True, "left_padding": [0, 0]}).meta["handle"]
+    (seg,) = _segments(f.pool)
+    _fill(seg, hb, rows=2, tokens=4)
+    host = seg.segment
+
+    class _NoFilter:
+        offset = 0
+        def size(self):
+            return 0
+        def empty(self):
+            return True
+
+    def poison():
+        host.held[hb].caches[-1] = _NoFilter()
+    host.call(poison)
+    e = _refused(f.link, Op.CACHE_FILTER, handle=hb, meta={"rows": [0]})
+    assert e.status == Status.E_REFUSED and "no filter()" in e.message
+    assert host.held[hb].caches[0].batch_size == 2 and host.held[hb].rows == 2
+
+
+def test_extend_merge_make_row_caps_and_duplicate_checks(follower, monkeypatch):
+    """CACHE_EXTEND rejects duplicate handles and row overflow; CACHE_MAKE and
+    CACHE_MERGE enforce MAX_BATCH_ROWS; CACHE_MERGE rejects multi-row handles."""
+    f = follower
+    monkeypatch.setattr(host_mod, "MAX_BATCH_ROWS", 4)
+    mid = _load(f).model
+
+    # Oversized CACHE_MAKE(batch=True).
+    e = _refused(f.link, Op.CACHE_MAKE, model=mid,
+                 meta={"batch": True, "left_padding": [0] * 5})
+    assert e.status == Status.E_REFUSED and "limit" in e.message
+
+    # Duplicate handles in CACHE_EXTEND -> E_PROTO.
+    h = f.link.request(Op.CACHE_MAKE, model=mid,
+                       meta={"batch": True, "left_padding": [0, 0]}).meta["handle"]
+    e = _refused(f.link, Op.CACHE_EXTEND, meta={"handles": [h, h]})
+    assert e.status == Status.E_PROTO and "distinct" in e.message
+    f.b.settle()
+
+    # Row cap in CACHE_EXTEND and CACHE_MERGE, and multi-row handle in CACHE_MERGE.
+    f.link = f.a.link_to(f.b)
+    mid = _load(f).model
+    h3 = f.link.request(Op.CACHE_MAKE, model=mid,
+                        meta={"batch": True, "left_padding": [0, 0, 0]}).meta["handle"]
+    h2 = f.link.request(Op.CACHE_MAKE, model=mid,
+                        meta={"batch": True, "left_padding": [0, 0]}).meta["handle"]
+    e = _refused(f.link, Op.CACHE_EXTEND, meta={"handles": [h3, h2]})
+    assert e.status == Status.E_REFUSED and "limit" in e.message
+
+    singles = [f.link.request(Op.CACHE_MAKE, model=mid).meta["handle"] for _ in range(5)]
+    e = _refused(f.link, Op.CACHE_MERGE, meta={"handles": singles})
+    assert e.status == Status.E_REFUSED and "limit" in e.message
+
+    e = _refused(f.link, Op.CACHE_MERGE, meta={"handles": [h2]})
+    assert e.status == Status.E_PROTO and "single-row" in e.message
+    f.b.settle()
+
+
+def test_handle_caps_snapshot_cap_batched_free_and_evicted_chunking(follower, monkeypatch):
+    """Per-link and per-segment handle caps, pool snapshot cap, batched
+    CACHE_FREE per segment, and chunked evicted reply metadata."""
+    from gmlx.serve import residency_segment as rseg
+
+    f = follower
+    monkeypatch.setattr(host_mod, "MAX_HANDLES_PER_LINK", 4)
+    monkeypatch.setattr(host_mod, "MAX_HANDLES_PER_SEGMENT", 4)
+    monkeypatch.setattr(host_mod, "MAX_EVICTED_PER_REPLY", 2)
+    monkeypatch.setattr(rseg, "MAX_PEER_SNAPSHOTS", 2)
+
+    mid = _load(f).model
+    (seg,) = _segments(f.pool)
+    host = seg.segment
+
+    hs = [f.link.request(Op.CACHE_MAKE, model=mid).meta["handle"] for _ in range(4)]
+    e = _refused(f.link, Op.CACHE_MAKE, model=mid)
+    assert e.status == Status.E_NO_ROOM
+
+    # CACHE_FREE with multiple handles runs in one host.call per segment.
+    calls = []
+    real_call = host.call
+
+    def spy_call(fn, **kw):
+        calls.append(1)
+        return real_call(fn, **kw)
+
+    monkeypatch.setattr(host, "call", spy_call)
+    f.link.send_no_reply(Op.CACHE_FREE, meta={"handles": hs[:3]})
+    f.link.ping()
+    assert len(calls) == 1
+    assert host.handles == 1
+    monkeypatch.setattr(host, "call", real_call)
+
+    # Snapshot cap evicts oldest ready snapshots even when 0-byte.
+    base = hs[3]
+    s1 = f.link.request(Op.CACHE_CLONE, handle=base, meta={"snapshot": True}).meta["handle"]
+    s2 = f.link.request(Op.CACHE_CLONE, handle=base, meta={"snapshot": True}).meta["handle"]
+    s3 = f.link.request(Op.CACHE_CLONE, handle=base, meta={"snapshot": True}).meta["handle"]
+    assert len(f.pool._snap_book()) <= 2
+    assert s1 not in host.held and s2 in host.held and s3 in host.held
+
+    # _reply_meta chunks evicted lists to MAX_EVICTED_PER_REPLY.
+    with f.hosting._lock:
+        (sess, link) = next(iter(f.hosting._links.items()))
+        link.evicted = [10, 20, 30, 40, 50]
+    c1 = f.hosting._reply_meta(sess)["evicted"]
+    c2 = f.hosting._reply_meta(sess)["evicted"]
+    c3 = f.hosting._reply_meta(sess)["evicted"]
+    assert c1 == [10, 20] and c2 == [30, 40] and c3 == [50]
+    assert f.hosting._reply_meta(sess) == {}

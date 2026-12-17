@@ -478,3 +478,100 @@ def test_a_stand_in_alive_at_interpreter_exit_is_collected_quietly():
                          timeout=120)
     assert out.returncode == 0, out.stderr
     assert "Exception ignored" not in out.stderr, out.stderr
+
+
+# C2: Prefill APC checkpointing sends one row snapshot CLONE, never EXTRACT,
+# and skips gracefully when the follower declines with E_NO_ROOM / E_MEMORY.
+
+def test_prefill_checkpoint_store_uses_single_row_clone_and_survives_no_room():
+    from types import SimpleNamespace
+
+    from gmlx._vendor.mlx_vlm.apc_coordinator import APCCoordinator
+    from gmlx._vendor.mlx_vlm.generate.ar import PromptProcessingBatch
+
+    seg = FakeSegment()
+    man = apc.APCManager(num_blocks=8, block_size=16)
+    coord = APCCoordinator(man, _SplitModel(seg))
+
+    b_kv = kv_cache.BatchKVCache([0, 0])
+    k = mx.zeros((2, 1, 24, 4), mx.float16)
+    b_kv.update_and_fetch(k, k)
+    remote = RemoteSegmentCache(seg, batch=True, left_padding=[0, 0])
+    seg.forward(remote, 24)
+
+    n_ops = len(seg.ops)
+    stored = coord.store_checkpoint(list(range(24)), [b_kv, remote], batch_idx=1)
+    assert stored is True
+    assert seg.ops[n_ops:] == [
+        ("CACHE_CLONE", [remote.handle], {"snapshot": True, "row": 1})
+    ]
+    assert "CACHE_EXTRACT" not in [op for op, _, _ in seg.ops[n_ops:]]
+
+    # When follower declines with E_NO_ROOM or E_MEMORY, live prefill checkpointing
+    # skips the checkpoint without raising.
+    for status in (Status.E_NO_ROOM, Status.E_MEMORY):
+        seg.fail[Op.CACHE_CLONE] = status
+        n_ops = len(seg.ops)
+        meta = {
+            "full_input_ids": list(range(32)),
+            "checkpoint_len": 24,
+            "extra_hash": 0,
+        }
+        batch = SimpleNamespace(
+            _apc_manager=man,
+            _apc_coordinator=coord,
+            _apc_meta=[meta],
+            prompt_cache=[b_kv, remote],
+            _apc_uses_checkpoints=lambda: True,
+            _apc_pending_checkpoint=lambda m: 0 if m.get("checkpoint_stored") else m["checkpoint_len"],
+            _row_real_tokens_processed=lambda idx: 24,
+            _apc_prompt_cache_for_store=lambda idx: apc.snapshot_prompt_cache_row(
+                [b_kv, remote], idx, clone=False
+            ),
+        )
+        PromptProcessingBatch._store_apc_exact_checkpoints(batch)
+        assert meta["checkpoint_stored"] == 24
+        assert meta["checkpoint_saved"] is False
+        assert meta["checkpoint_done"] is True
+        assert "CACHE_EXTRACT" not in [op for op, _, _ in seg.ops[n_ops:]]
+    seg.fail.pop(Op.CACHE_CLONE, None)
+
+
+# C3: CACHE_MERGE and CACHE_RESERVE map _DECLINED to ClusterCacheMiss,
+# including warm B=1 split MiniMax-M3 prefix lookup fallback.
+
+def test_merge_and_reserve_map_declined_statuses_to_cache_miss():
+    seg = FakeSegment()
+    warm = _restore(_store(_live(seg, 16)[2]), 16)
+    cold = RemoteSegmentCache(seg)
+
+    for status in (Status.E_REFUSED, Status.E_NO_ROOM, Status.E_MEMORY):
+        seg.fail[Op.CACHE_MERGE] = status
+        with pytest.raises(ClusterCacheMiss, match=status.name):
+            RemoteSegmentCache.merge([warm, cold], [16, 0])
+        # Warm batch exact merge converts ClusterCacheMiss to (None, 0) for cold fallback.
+        seg.fail[Op.CACHE_MERGE] = status
+        merged, n = apc.make_warm_batch_exact_cache_multi(
+            [[warm], [cold]], prefix_lens=[16, 0]
+        )
+        assert merged is None and n == 0
+
+        seg.fail[Op.CACHE_RESERVE] = status
+        with pytest.raises(ClusterCacheMiss, match=status.name):
+            warm.prefix_cache_reserve(32)
+
+    seg.fail.pop(Op.CACHE_MERGE, None)
+    seg.fail.pop(Op.CACHE_RESERVE, None)
+
+
+def test_warm_b1_split_minimax_m3_merge_refusal_falls_back_cleanly():
+    """B=1 warm lookup where follower holds MSAKVCache (which returns None on
+    merge(..., prefix_lens) -> follower E_REFUSED) falls back to cold prefill."""
+    from gmlx.models.minimax_m3 import MSAKVCache
+
+    assert MSAKVCache.merge([MSAKVCache()], prefix_lens=[16]) is None
+    seg = FakeSegment()
+    warm = _restore(_store(_live(seg, 16)[2]), 16)
+    seg.fail[Op.CACHE_MERGE] = Status.E_REFUSED
+    merged, n = apc.make_warm_batch_exact_cache_multi([[warm]], prefix_lens=[16])
+    assert merged is None and n == 0

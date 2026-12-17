@@ -72,6 +72,11 @@ _log = logging.getLogger(__name__)
 
 # How long a segment's layers stay loaded once no link holds it.
 SEGMENT_KEEP_S = 300.0
+# Follower caps on batch rows, held handles and eviction notices per reply.
+MAX_BATCH_ROWS = 4096
+MAX_HANDLES_PER_SEGMENT = 4096
+MAX_HANDLES_PER_LINK = 4096
+MAX_EVICTED_PER_REPLY = 1024
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 
@@ -427,14 +432,15 @@ class SegmentHost:
             # that has ended.
             with self._lock:
                 self.stopped = True
+                on_stopped = self.on_stopped
             # The links hang up before the drop's collection, so a
             # coordinator sees them end that much sooner (a LOAD the
             # hang-up prompts takes a dead segment out itself); at exit,
             # with no collection, at the end.
             early = not self._exiting
             try:
-                if early and self.on_stopped is not None:
-                    self.on_stopped()
+                if early and on_stopped is not None:
+                    on_stopped()
             finally:
                 try:
                     self._drop()
@@ -449,8 +455,8 @@ class SegmentHost:
                             if self.died and self.on_died is not None:
                                 self.on_died()
                         finally:
-                            if not early and self.on_stopped is not None:
-                                self.on_stopped()
+                            if not early and on_stopped is not None:
+                                on_stopped()
 
     def _fail_queued(self) -> None:
         gone = SegmentGone(f"the segment {self.spec.start}-{self.spec.end} is gone")
@@ -832,7 +838,12 @@ class SegmentHost:
             return h.nbytes // max(1, h.rows)
 
         grow = 0
-        if op == Op.CACHE_RESERVE:
+        if op == Op.CACHE_MAKE and meta.get("batch"):
+            pads = _counts(meta.get("left_padding") or [0], "left_padding")
+            if len(pads) > MAX_BATCH_ROWS:
+                raise SegmentOpError(Status.E_REFUSED, (
+                    f"left_padding names {len(pads)} rows, past the {MAX_BATCH_ROWS} limit"))
+        elif op == Op.CACHE_RESERVE:
             t = hs[0]
             want = t.rows * self._kv_for(_int(meta, "tokens"), t)
             grow = want - t.nbytes
@@ -863,6 +874,21 @@ class SegmentHost:
             if held is None:
                 raise SegmentOpError(Status.E_NOT_FOUND, f"no cache {h:#x} on this segment")
             hs.append(held)
+        is_snapshot = op == Op.CACHE_CLONE and bool(meta.get("snapshot"))
+        if op in _MAKES and not is_snapshot and len(self.held) >= MAX_HANDLES_PER_SEGMENT:
+            raise SegmentOpError(Status.E_NO_ROOM, (
+                f"layers {self.spec.start}-{self.spec.end} already hold "
+                f"{MAX_HANDLES_PER_SEGMENT} caches"))
+        if op == Op.CACHE_EXTEND:
+            if handles[0] == handles[1]:
+                raise SegmentOpError(Status.E_PROTO, "CACHE_EXTEND takes two distinct caches")
+            if hs[0].rows + hs[1].rows > MAX_BATCH_ROWS:
+                raise SegmentOpError(Status.E_REFUSED, (
+                    f"CACHE_EXTEND would hold {hs[0].rows + hs[1].rows} rows, past the "
+                    f"{MAX_BATCH_ROWS} limit"))
+        elif op == Op.CACHE_MERGE and len(hs) > MAX_BATCH_ROWS:
+            raise SegmentOpError(Status.E_REFUSED, (
+                f"CACHE_MERGE names {len(hs)} caches, past the {MAX_BATCH_ROWS} limit"))
         self._admit_op(op, hs, meta)
         if op == Op.CACHE_MAKE:
             stamp = _cascade_of(meta)
@@ -917,12 +943,17 @@ class SegmentHost:
     def _make(self, meta: dict) -> _Held:
         from types import SimpleNamespace
 
+        pads = None
+        if meta.get("batch"):
+            pads = _counts(meta.get("left_padding") or [0], "left_padding")
+            if len(pads) > MAX_BATCH_ROWS:
+                raise SegmentOpError(Status.E_REFUSED, (
+                    f"left_padding names {len(pads)} rows, past the {MAX_BATCH_ROWS} limit"))
         layers = self.adapter.make_cache(self.model, self.spec.start, self.spec.end)
-        if not meta.get("batch"):
+        if pads is None:
             return _Held(layers)
         from gmlx._vendor.mlx_vlm.generate import ar
 
-        pads = _counts(meta.get("left_padding") or [0], "left_padding")
         return _Held(ar._make_cache(SimpleNamespace(make_cache=lambda: layers), pads),
                      batch=True, rows=len(pads))
 
@@ -952,14 +983,26 @@ class SegmentHost:
     def _filter(self, target: _Held, meta: dict) -> None:
         import mlx.core as mx
 
+        if not target.batch:
+            raise SegmentOpError(Status.E_REFUSED, "filter takes a batch cache")
         rows = _ints(meta.get("rows") or [])
         if not rows:
             raise SegmentOpError(Status.E_REFUSED, "a filter keeps at least one row")
+        if len(rows) > target.rows:
+            raise SegmentOpError(Status.E_PROTO, (
+                f"rows names {len(rows)} indices for a cache of {target.rows}"))
+        seen: set[int] = set()
         for r in rows:
             _row(r, "rows", target)
+            if r in seen:
+                raise SegmentOpError(Status.E_PROTO, f"rows names row {r} more than once")
+            seen.add(r)
+        fns = [getattr(c, "filter", None) for c in target.caches]
+        if not all(callable(f) for f in fns):
+            raise SegmentOpError(Status.E_REFUSED, "a layer's cache has no filter()")
         keep = mx.array(rows, mx.int32)
-        for c in target.caches:
-            c.filter(keep)
+        for f in fns:
+            f(keep)
         _eval(target.caches)
         target.live = True
         target.rows = len(rows)
@@ -985,6 +1028,10 @@ class SegmentHost:
         if new is not None and reserve is None and (keep or not src.live):
             self._book(new, _clone_bytes(src.caches) if keep else _nbytes(src.caches),
                        source)
+        if new is not None and len(self.held) >= MAX_HANDLES_PER_SEGMENT:
+            raise SegmentOpError(Status.E_NO_ROOM, (
+                f"layers {self.spec.start}-{self.spec.end} already hold "
+                f"{MAX_HANDLES_PER_SEGMENT} caches"))
         if keep:
             from gmlx._vendor.mlx_vlm.apc import _clone_prompt_cache_for_apc
 
@@ -1003,6 +1050,8 @@ class SegmentHost:
         lens = meta.get("prefix_lens")
         if lens is not None:
             lens = _counts(lens, "prefix_lens", len(hs), "caches", "lengths")
+        if any(h.rows != 1 for h in hs):
+            raise SegmentOpError(Status.E_PROTO, "CACHE_MERGE takes single-row caches")
         out = []
         for i in range(len(hs[0].caches)):
             entries = [h.caches[i] for h in hs]
@@ -1523,9 +1572,8 @@ class Hosting:
         load of this Mac's own, until its teardown ends."""
         with self._lock:
             link = self._links.get(s)
-        if link is None:
-            return 0
-        if any(e.draining and not e.gone.is_set() for e in list(link.models.values())):
+            entries = tuple(link.models.values()) if link is not None else ()
+        if any(e.draining and not e.gone.is_set() for e in entries):
             return Flag.DRAINING
         return 0
 
@@ -1552,7 +1600,8 @@ class Hosting:
             link = self._links.get(s)
             if link is None or not link.evicted:
                 return {}
-            gone, link.evicted = link.evicted, []
+            gone = link.evicted[:MAX_EVICTED_PER_REPLY]
+            del link.evicted[:MAX_EVICTED_PER_REPLY]
         for h in gone:
             link.handles.pop(h, None)
         return {"evicted": gone}
@@ -1569,7 +1618,9 @@ class Hosting:
         kind = None if vlm is None else vlm["model_type"]
         want = (identity, start, end, kind, _variant(vlm, rope, tables))
         link = self._link(s)
-        for mid, entry in link.models.items():
+        with self._lock:
+            existing = list(link.models.items())
+        for mid, entry in existing:
             spec = entry.segment.spec
             if (spec.identity, spec.start, spec.end, spec.kind, spec.variant) != want:
                 # A session's end frees every segment of its link: one link
@@ -1597,13 +1648,18 @@ class Hosting:
         _check_settings(settings, spec.model_type)
         entry = self._acquire(s, req, spec)
         try:
-            mid = link.next_model
-            link.next_model += 1
-            link.models[mid] = entry
             host = entry.segment
-            host.count_rows = lambda d, e=entry: self.pool.segment_rows(e, d)
-            host.on_evicted = self._evicted
-            host.on_stopped = lambda e=entry: self._gone(e)
+            with self._lock:
+                with host._lock:
+                    if host.stopped:
+                        raise SegmentOpError(Status.E_EVICTED,
+                                             "the segment was evicted from this Mac")
+                    host.count_rows = lambda d, e=entry: self.pool.segment_rows(e, d)
+                    host.on_evicted = self._evicted
+                    host.on_stopped = lambda e=entry: self._gone(e)
+                mid = link.next_model
+                link.next_model += 1
+                link.models[mid] = entry
             self.pool.segment_link(entry, 1, self.keep_s)
         finally:
             self.pool.release(entry)
@@ -1697,7 +1753,8 @@ class Hosting:
 
     def _unload(self, s, req: Frame) -> Frame:
         link = self._link(s)
-        entry = link.models.pop(req.model, None)
+        with self._lock:
+            entry = link.models.pop(req.model, None)
         if entry is None:
             raise SegmentOpError(Status.E_NOT_FOUND, f"no segment {req.model} on this link")
         self._leave(link, req.model, entry)
@@ -1739,7 +1796,7 @@ class Hosting:
         thread; each connection's own thread then ends its session."""
         with self._lock:
             held = [s for s, link in self._links.items()
-                    if any(e is entry for e in list(link.models.values()))]
+                    if any(e is entry for e in link.models.values())]
         for s in held:
             try:
                 s.conn.hang_up()
@@ -1752,11 +1809,13 @@ class Hosting:
         for ``keep_s`` once no link holds them."""
         with self._lock:
             link = self._links.pop(s, None)
+            models = list(link.models.items()) if link is not None else []
+            if link is not None:
+                link.models.clear()
         if link is None:
             return
-        for mid, entry in list(link.models.items()):
+        for mid, entry in models:
             self._leave(link, mid, entry)
-        link.models.clear()
 
     # The cache ops.
 
@@ -1768,15 +1827,18 @@ class Hosting:
         if op == Op.CACHE_FREE:
             if not req.has(Flag.NO_REPLY):
                 raise SegmentOpError(Status.E_PROTO, "CACHE_FREE is sent NO_REPLY")
-            for h in handles:
-                mid = link.handles.pop(h, None)
-                entry = link.models.get(mid) if mid is not None else None
-                if entry is not None and handle_ok(h, s.epoch):
-                    host = entry.segment
-                    try:
-                        host.call(lambda h=h, host=host: host.op(op, [h], {}, None))
-                    except SegmentGone:
-                        pass
+            by_host: dict = {}
+            with self._lock:
+                for h in handles:
+                    mid = link.handles.pop(h, None)
+                    entry = link.models.get(mid) if mid is not None else None
+                    if entry is not None and handle_ok(h, s.epoch):
+                        by_host.setdefault(entry.segment, []).append(h)
+            for host, batch in by_host.items():
+                try:
+                    host.call(lambda batch=batch, host=host: host.op(op, batch, {}, None))
+                except SegmentGone:
+                    pass
             return None
         if op == Op.CACHE_MAKE and handles:
             raise SegmentOpError(Status.E_PROTO, "CACHE_MAKE names no handle")
@@ -1791,12 +1853,19 @@ class Hosting:
         if None in mids or len(mids) > 1 or (req.model and mids and req.model not in mids):
             raise SegmentOpError(Status.E_NOT_FOUND, "no such cache on this link")
         mid = req.model or (mids.pop() if mids else 0)
-        entry = link.models.get(mid)
+        with self._lock:
+            entry = link.models.get(mid)
         if entry is None:
             raise SegmentOpError(Status.E_NOT_FOUND, f"no segment {mid} on this link")
         host = entry.segment
         if host.stopped:
             raise SegmentOpError(Status.E_EVICTED, "the segment was evicted from this Mac")
+        if op in _MAKES and len(link.handles) >= MAX_HANDLES_PER_LINK:
+            with self._lock:
+                evicted = set(link.evicted)
+            if sum(1 for h in link.handles if h not in evicted) >= MAX_HANDLES_PER_LINK:
+                raise SegmentOpError(Status.E_NO_ROOM,
+                                     f"this link already holds {MAX_HANDLES_PER_LINK} caches")
         new = protocol.make_handle(s.epoch, self._next_id()) if op in _MAKES else None
         # An op that may leave a live cache holds the segment until its
         # count lands, so no evictor takes it in between.
@@ -1832,7 +1901,8 @@ class Hosting:
 
         t_recv = time.monotonic_ns()
         link = self._link(s)
-        entry = link.models.get(req.model)
+        with self._lock:
+            entry = link.models.get(req.model)
         if entry is None:
             raise SegmentOpError(Status.E_NOT_FOUND, f"no segment {req.model} on this link")
         host = entry.segment

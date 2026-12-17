@@ -4702,12 +4702,21 @@ def make_warm_batch_exact_cache_multi(
 def extract_prompt_cache_from_batch(
     batch_caches: Sequence[Any],
     batch_idx: int,
+    *,
+    lazy: bool = False,
 ) -> Optional[List[Any]]:
     """Extract one row from batch-aware caches as single-row cache objects."""
 
     out: List[Any] = []
     eval_targets: List[mx.array] = []
     for c in batch_caches:
+        # gmlx: borrow remote stand-ins as row views when storing a snapshot
+        # so the follower makes one snapshot clone instead of extract + clone.
+        if lazy and getattr(c, "cluster_remote", False):
+            row_view = getattr(c, "_row_view", None)
+            if callable(row_view):
+                out.append(row_view(batch_idx))
+                continue
         extract = getattr(c, "extract", None)
         if not callable(extract):
             return None
@@ -4754,7 +4763,11 @@ def snapshot_prompt_cache_row(
         return []
     source: Sequence[Any] = caches
     if _prompt_cache_is_batch_shaped(caches):
-        row = extract_prompt_cache_from_batch(caches, batch_idx)
+        # gmlx: use lazy row views for snapshot stores so remote stand-ins do
+        # not issue a live CACHE_EXTRACT before the snapshot CACHE_CLONE.
+        row = extract_prompt_cache_from_batch(
+            caches, batch_idx, lazy=(min_capacity_tokens is None)
+        )
         if row is None:
             return None
         source = row

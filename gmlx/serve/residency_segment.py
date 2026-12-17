@@ -80,6 +80,9 @@ from .residency_types import (SEGMENT_KIND, SegmentNoRoom, _Drained,
                               _DrainWait, _Entry, _log, _victim_order,
                               rehoming_load)
 
+# Cap on total peer snapshot records held in the pool book.
+MAX_PEER_SNAPSHOTS = 4096
+
 # The monotonic deadline of the load or LoRA turn on this thread, which
 # every settle and drain wait in it shares; None outside one.
 _DEADLINE: ContextVar[float | None] = ContextVar("gmlx_pool_deadline",
@@ -806,6 +809,10 @@ class _Segments:
             if entry.draining:
                 raise SegmentNoRoom("the segment drains for a load of this "
                                     "Mac's own")
+            book = self._snap_book()
+            for k, snap in list(book.items()):
+                if not self._in_pool(snap.entry):
+                    del book[k]
             held = self._resident_bytes() + self._drains_hold() + self._body_bytes
             short = held + nbytes - self._budget if self._budget else 0
             keep = (entry.segment, source)
@@ -815,8 +822,22 @@ class _Segments:
                     f"no room for a prefix snapshot of {nbytes / 1e9:.2f} GB "
                     f"in the {self._budget / 1e9:.1f} GB budget beside "
                     f"{held / 1e9:.1f} GB held")
+            excess = len(book) - len(snaps) + 1 - MAX_PEER_SNAPSHOTS
+            if excess > 0:
+                chosen = {(s.entry.segment, s.handle) for s in snaps}
+                for k, snap in list(book.items()):
+                    if excess <= 0:
+                        break
+                    if snap.ready and k != keep and k not in chosen:
+                        snaps.append(snap)
+                        chosen.add(k)
+                        excess -= 1
+                if excess > 0:
+                    raise SegmentNoRoom(
+                        f"no room for another peer snapshot at the "
+                        f"{MAX_PEER_SNAPSHOTS} snapshot cap")
             taken = self._taken(snaps)
-            self._snap_book()[(entry.segment, handle)] = _Snap(entry, handle, nbytes)
+            book[(entry.segment, handle)] = _Snap(entry, handle, nbytes)
             entry.snapshot_bytes += nbytes
             self._publish()
         return taken

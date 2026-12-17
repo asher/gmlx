@@ -2846,7 +2846,11 @@ class PromptProcessingBatch:
         return prefix_len + min(self._suffix_lens[batch_idx], max(0, real_done))
 
     def _apc_prompt_cache_for_store(self, batch_idx: int) -> Optional[List[Any]]:
-        return _apc.snapshot_prompt_cache_row(self.prompt_cache, batch_idx)
+        # gmlx: return uncloned row views so store_exact_cache / anchor store
+        # clones each remote segment once instead of twice.
+        return _apc.snapshot_prompt_cache_row(
+            self.prompt_cache, batch_idx, clone=False
+        )
 
     def _store_apc_exact_checkpoints(self) -> None:
         if self._apc_manager is None or not self._apc_uses_checkpoints():
@@ -2860,22 +2864,37 @@ class PromptProcessingBatch:
             if self._row_real_tokens_processed(batch_idx) != checkpoint_len:
                 continue
             coordinator = getattr(self, "_apc_coordinator", None)
-            if coordinator is not None:
-                stored = coordinator.store_checkpoint(
-                    meta["full_input_ids"][:checkpoint_len],
-                    self.prompt_cache,
-                    batch_idx=batch_idx,
-                    extra_hash=meta.get("extra_hash", 0),
-                )
-            else:
-                prompt_cache = self._apc_prompt_cache_for_store(batch_idx)
-                if prompt_cache is None:
-                    continue
-                stored = self._apc_manager.store_exact_cache(
-                    meta["full_input_ids"][:checkpoint_len],
-                    prompt_cache,
-                    extra_hash=meta.get("extra_hash", 0),
-                )
+            # gmlx: checkpointing is best-effort; a declined remote store or
+            # cache miss skips the checkpoint without failing the live prefill.
+            try:
+                if coordinator is not None:
+                    stored = coordinator.store_checkpoint(
+                        meta["full_input_ids"][:checkpoint_len],
+                        self.prompt_cache,
+                        batch_idx=batch_idx,
+                        extra_hash=meta.get("extra_hash", 0),
+                    )
+                else:
+                    prompt_cache = self._apc_prompt_cache_for_store(batch_idx)
+                    if prompt_cache is None:
+                        continue
+                    stored = self._apc_manager.store_exact_cache(
+                        meta["full_input_ids"][:checkpoint_len],
+                        prompt_cache,
+                        extra_hash=meta.get("extra_hash", 0),
+                    )
+            except Exception as e:
+                from gmlx.cluster.cache import _DECLINED, _GONE
+                from gmlx.cluster.errors import ClusterCacheMiss, ClusterRemoteError
+
+                if isinstance(e, ClusterCacheMiss) or (
+                    isinstance(e, ClusterRemoteError)
+                    and (e.status in _GONE or e.status in _DECLINED)
+                ):
+                    logger.info("APC: skipping remote checkpoint store (%s)", e)
+                    stored = False
+                else:
+                    raise
             meta["checkpoint_stored"] = checkpoint_len
             meta["checkpoint_saved"] = meta.get("checkpoint_saved", False) or stored
             meta["checkpoint_done"] = (
