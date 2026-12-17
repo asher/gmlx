@@ -209,6 +209,21 @@ def test_a_running_cluster_whose_store_became_unreadable_says_it_runs(served):
     assert got["reason"] == routes.STORE_UNREAD_RUNNING
 
 
+def test_a_cluster_on_by_cluster_enabled_whose_store_became_unreadable_says_so(served):
+    """A cluster that cluster.enabled true turned on, whose store has
+    become unreadable, says the store could not be read, not only that
+    cluster.enabled turned it on."""
+    from gmlx.cluster import routes
+
+    s = served
+    s.node.ccfg = ClusterCfg(name="alpha", port=s.node.listener.port, enabled=True,
+                             discover=False)
+    s.node.home.peers_path.write_text("{ not json")
+    got = s.client.get("/v1/cluster", headers=AUTH).json()
+    assert (got["enabled"], got["peers"]) == (True, [])
+    assert got["reason"] == routes.STORE_UNREAD_RUNNING
+
+
 def test_while_its_port_is_held_the_routes_say_the_cluster_is_off_and_why(
         client, make_node, monkeypatch):
     a = make_node("alpha")

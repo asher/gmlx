@@ -230,7 +230,13 @@ def status(check: bool) -> dict:
     node, off, cfg = _state()
     ccfg = node.ccfg if node is not None else _settings(cfg)
     home = node.home if node is not None else ClusterHome()
-    doc = status_doc(ccfg, home, check=check, unread=STORE_UNREAD, on_unread=_log_unread)
+    failed = []
+
+    def on_unread(e) -> None:
+        failed.append(e)
+        _log_unread(e)
+
+    doc = status_doc(ccfg, home, check=check, unread=STORE_UNREAD, on_unread=on_unread)
     if node is None:
         # A reason the store gave at the last reload yields to what the
         # store says now, so a store that became unreadable says so.
@@ -238,11 +244,12 @@ def status(check: bool) -> dict:
         why = doc["reason"] if off in store and doc["reason"] in store else off
         doc.update(enabled=False, reason=why or doc["reason"])
         return doc
-    unread = doc["reason"] == STORE_UNREAD
     doc.update(node_view(node))
     if not doc["enabled"]:
         return doc
-    if unread:
+    # Whatever turned it on, cluster.enabled or a paired peer, a running
+    # cluster whose store cannot be read now says so.
+    if failed:
         doc["reason"] = STORE_UNREAD_RUNNING
     live = serving.server_config()
     if live is not None and _settings(live).enabled is False:
@@ -253,8 +260,9 @@ def status(check: bool) -> dict:
 
 # The reason of a cluster that runs while the store it started from
 # cannot be read now.
-STORE_UNREAD_RUNNING = ("the cluster runs from this server's start; the pairing store could "
-                        "not be read since, so no paired Mac is listed; the server log says why")
+STORE_UNREAD_RUNNING = ("the cluster runs from the config it started with; the pairing store "
+                        "could not be read since, so no paired Mac is listed; the server log "
+                        "says why")
 _logged_unread: str | None = None
 
 
