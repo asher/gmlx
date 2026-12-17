@@ -372,3 +372,35 @@ def test_a_reply_whose_integer_carry_is_out_of_range_closes_the_link(
     with pytest.raises(ClusterProtocolError, match="carry is out of range"):
         merged_rows(env.head)
     assert env.split.hops[0].link.closed
+
+
+def test_a_hy4_flash_last_segment_whose_ffn_output_is_not_the_stream_type_runs_whole(
+        split_env, monkeypatch):
+    """The last layer's FFN norm is float32 on a bfloat16 model, as a GGUF
+    keeps its norms: the last segment sends back ``head_ops``, a scalar
+    the coordinator takes inside its declared range, and the split runs
+    as the whole model."""
+    fam = "hy_v4_flash"
+    ad = contract.adapter_for(fam)
+    real = _split_tests._as
+
+    def as_(model, dt):
+        model = real(model, dt)
+        norm = ad.trunk_of(model).layers[-1].ffn_post_norm
+        norm.weight = norm.weight.astype(mx.float32)
+        mx.eval(norm.weight)
+        return model
+    monkeypatch.setattr(_split_tests, "_as", as_)
+    env = split_env(fam, _split_tests._cuts(fam)[0], mx.bfloat16)
+    heads = []
+    end = type(ad).end
+
+    def spy(self, trunk, h, carry, kw):
+        heads.append("head_ops" in carry)
+        return end(self, trunk, h, carry, kw)
+    monkeypatch.setattr(type(ad), "end", spy)
+    want = merged_rows(env.ref)
+    got = merged_rows(env.head)
+    assert heads and all(heads)
+    assert not env.split.hops[0].link.closed
+    _split_tests._same(want, got, "f32 ffn norm")

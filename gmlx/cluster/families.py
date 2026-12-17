@@ -1003,7 +1003,8 @@ class _HyV4FlashLoop(_WideLoop):
     def carry_ranges(self, trunk, *, rows, cols, keys, batch):
         from .hop import CarryRange
 
-        out = {"rows_at": CarryRange(0, 1 << 31, ((rows,),))}
+        # head_ops is a flag: the last segment sends 1 or nothing.
+        out = {"rows_at": CarryRange(0, 1 << 31, ((rows,),)), "head_ops": CarryRange(1, 2, ((),))}
         slots = len(trunk.args.engram_layer_ids or ())
         if slots:
             table = (int(trunk.args.engram_table_rows),) * slots

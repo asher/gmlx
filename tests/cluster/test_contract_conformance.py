@@ -16,6 +16,7 @@ from gmlx.cache import kv_cache
 from gmlx.cluster import contract, protocol
 from gmlx.cluster.cache import RemoteSegmentCache
 from gmlx.cluster.contract import PrunedLayer, PrunedModule
+from gmlx.cluster.hop import carry_problem, carry_ranges
 from gmlx.cluster.segment import Segment
 from tiny_families import CONFIGS, GEMMA4_SHAPES, WIDE, build, copy
 
@@ -34,6 +35,19 @@ def _wire(h, carry, roles):
     frame = protocol.Frame(op=protocol.Op.FORWARD, tensors=tensors)
     got = protocol.decode(protocol.to_bytes(frame)).tensors
     return got[0].to_mx(), {roles[t.role - protocol.ROLE_CARRY]: t.to_mx() for t in got[1:]}
+
+
+def _check_back(adapter, head, h, back, roles):
+    """Each carry ``back`` holds passes the coordinator's check of an
+    honest reply: an integer one has a declared range and is inside it."""
+    rows, cols = (int(h.shape[0]), int(h.shape[1])) if h.ndim > 1 else (1, 0)
+    keys = len(PROMPT[0]) + len(DECODE)
+    ranges = carry_ranges(adapter, head, rows=rows, cols=cols, keys=keys, batch=rows > 1)
+    for role, v in back.items():
+        assert role in roles, role
+        t = protocol.Tensor.from_mx(v, protocol.ROLE_CARRY)
+        why = carry_problem(role, t, ranges.get(role))
+        assert why is None, why
 
 
 def _install(adapter, owners, bounds):
@@ -66,8 +80,10 @@ def _install(adapter, owners, bounds):
             h, back = adapter.layers(trunk, h, seg, s, e, aux, given)
             mx.eval(h)
             if s:
-                # Hop.run takes only a reply of the shape it sent.
+                # Hop.run takes only a reply of the shape it sent, and an
+                # integer carry only inside the range its role declares.
                 assert h.shape == sent, (h.shape, sent)
+                _check_back(adapter, self, h, back, roles)
                 h, back = _wire(h, back, roles)
             carry = adapter.merge_carry(self, carry, back, s, e)
         return adapter.end(self, h, carry, kw)
@@ -137,6 +153,34 @@ def test_split_forward_equals_unsplit(model_type, batch):
     assert spec.cuts
     for cuts in _plans(spec):
         _check_split(ref, adapter, model_type, cuts, spec.n_layers, batch)
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["b1", "b2"])
+def test_a_hy_v4_flash_split_whose_last_ffn_output_is_not_the_stream_type_equals_unsplit(
+        batch):
+    """A bfloat16 model with a float32 FFN norm on the last layer: the
+    last segment sends back ``head_ops``, which passes the honest reply's
+    check, and the split equals the whole model."""
+    mt = "hy_v4_flash"
+    ref = build(mt)
+    ref.set_dtype(mx.bfloat16)
+    adapter = contract.adapter_for(mt)
+    norm = adapter.trunk_of(ref).layers[-1].ffn_post_norm
+    norm.weight = norm.weight.astype(mx.float32)
+    mx.eval(ref.parameters())
+    sent = []
+    layers = type(adapter).layers
+
+    def spy(self, *a, **kw):
+        h, back = layers(self, *a, **kw)
+        sent.append("head_ops" in back)
+        return h, back
+    spec = adapter.spec(adapter.trunk_of(ref))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(type(adapter), "layers", spy)
+        for cuts in _plans(spec):
+            _check_split(ref, adapter, mt, cuts, spec.n_layers, batch)
+    assert any(sent)
 
 
 def _segments(ref, adapter, model_type, cuts, n):
