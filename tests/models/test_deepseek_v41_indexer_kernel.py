@@ -212,3 +212,59 @@ def test_inline_path_stays_when_the_kernel_is_off(indexer, monkeypatch):
     monkeypatch.setitem(_v4._dsa_state, "indexer", False)
     got = np.array(idx(x, q_residual, _Rope(), index_k, None, 0, SharedStreams()))
     _check(got, _reference(idx, x, q_residual, index_k, None))
+
+
+def test_a_narrowed_batch_pool_scores_its_dense_buffer(indexer, monkeypatch):
+    """After the widest row leaves a decode batch, the decode scorer reads
+    the index pool's dense buffer, not its narrowed prefix (which the
+    kernel would copy whole each step), and picks what the narrowed pool
+    picks."""
+    import mlx_kquant as kq
+
+    from gmlx.models.deepseek_v4.cache import (
+        DS4BatchPoolingCache,
+        DS4PoolingCache,
+        dense_pool_keys,
+    )
+
+    args, idx = indexer
+    rows = []
+    for P in (700, 600, 560):
+        c = DS4PoolingCache(1, lookback=False)
+        c.pooled = _keys(P)
+        rows.append(c)
+    x = mx.random.normal((2, 1, args.hidden_size))
+    q_residual = mx.random.normal((2, 1, args.q_lora_rank))
+    offset = mx.array([600, 560])
+
+    from gmlx.models.deepseek_v41.model import _indexer_cand_ok
+
+    _indexer_cand_ok()  # its one-time probe calls the kernel too
+    real = kq.dsa_indexer_score_decode
+    widths = []
+
+    def spy(q, keys, *a, **kw):
+        widths.append(keys.shape[1])
+        return real(q, keys, *a, **kw)
+
+    monkeypatch.setitem(_v4._dsa_state, "indexer", True)
+    monkeypatch.setattr(kq, "dsa_indexer_score_decode", spy)
+    got = []
+    for compact in (False, True):
+        batch = DS4BatchPoolingCache.merge(rows)
+        batch.filter(mx.array([1, 2], dtype=mx.int32))
+        assert batch.size() == 600 and batch.buffer.shape[1] == 700
+        if compact:
+            batch.pooled = mx.contiguous(batch.pooled)
+        streams = SharedStreams()
+        streams.ratio = 1
+        streams.index_k = batch.pooled
+        streams.index_keys = dense_pool_keys(batch, streams.index_k)
+        pmask = batch.make_mask(1, offset)
+        widths.clear()
+        top = idx(x, q_residual, _Rope(), streams.index_k, pmask, offset,
+                  streams)
+        mx.eval(top)
+        assert widths == [600 if compact else 700]
+        got.append(np.array(top))
+    np.testing.assert_array_equal(got[0], got[1])

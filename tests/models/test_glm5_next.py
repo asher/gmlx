@@ -1320,3 +1320,64 @@ def test_a_decode_step_appends_the_latent_cache_in_place(monkeypatch):
     assert len(got) == len(want)
     for x, y in zip(got, want):
         assert x.shape == y.shape and np.array_equal(x, y)
+
+
+def test_indexer_decode_batch_scores_a_narrowed_pool_dense(monkeypatch):
+    """After the widest row leaves a decode batch, the fused scorer reads
+    the pool's dense buffer, not its narrowed prefix (which the kernel
+    would copy whole each step), and picks what the narrowed pool picks."""
+    import mlx_kquant as kq
+
+    if not glm5_model._indexer_decode_available():
+        pytest.skip("mlx-kquant decode indexer unavailable here")
+    args = _tiny_args()
+    args.hidden_size = 256
+    args.q_lora_rank = 64
+    args.index_n_heads = 32
+    args.index_head_dim = 128
+    args.index_topk = 2048
+    args.index_kpool = 4
+    mx.random.seed(23)
+    idx = Glm5NextIndexer(args)
+    idx.set_dtype(mx.bfloat16)
+    from mlx.utils import tree_flatten, tree_unflatten
+    params = [(k, (mx.random.normal(v.shape) * 0.2).astype(v.dtype))
+              for k, v in tree_flatten(idx.parameters())]
+    idx.update(tree_unflatten(params))
+    idx.weights_proj.weight = idx.weights_proj.weight.astype(mx.float32)
+    mx.eval(idx.parameters())
+
+    def rand(*shape):
+        return (mx.random.normal(shape) * 0.5).astype(mx.bfloat16)
+
+    lengths = (2400, 2101, 2061)  # 600, 525 and 515 complete pools
+    pools = []
+    for T in lengths:
+        pool = DS4PoolingCache(4, lookback=False)
+        idx(rand(1, T, args.hidden_size), rand(1, T, args.q_lora_rank),
+            pool, 0, T)
+        pools.append(pool)
+    xs, qs = rand(2, 1, args.hidden_size), rand(2, 1, args.q_lora_rank)
+
+    real = kq.dsa_indexer_score_decode
+    widths = []
+
+    def spy(q, keys, *a, **kw):
+        widths.append(keys.shape[1])
+        return real(q, keys, *a, **kw)
+
+    monkeypatch.setattr(kq, "dsa_indexer_score_decode", spy)
+    sels = []
+    for compact in (False, True):
+        batch = DS4PoolingCache.merge(pools)
+        batch.filter(mx.array([1, 2], dtype=mx.int32))
+        assert batch.size() == 525 and batch.buffer.shape[1] == 600
+        if compact:
+            batch.pooled = mx.contiguous(batch.pooled)
+        widths.clear()
+        sel = idx(xs, qs, batch, mx.array(lengths[1:]), None)
+        mx.eval(sel)
+        assert glm5_model._INDEXER_DECODE_STATE["ok"]
+        assert widths == [525 if compact else 600]
+        sels.append(np.array(sel))
+    np.testing.assert_array_equal(sels[0], sels[1])

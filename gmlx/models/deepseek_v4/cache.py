@@ -67,6 +67,23 @@ def pool_arrays(pooled):
     return pooled
 
 
+def dense_pool_keys(cache, pooled):
+    """The keys a kernel that needs dense batch rows reads for ``pooled``.
+
+    A batch pool narrowed after a row left is the first columns of its
+    buffer, and a kernel that steps batches by the pool's width copies
+    such a slice whole on every call. For a batch of two or more rows this
+    returns the dense buffer when it is wider than ``pooled``; the caller
+    scores it and slices the scores back to ``pooled``'s width. Anything
+    else returns ``pooled``."""
+    buf = getattr(cache, "buffer", None)
+    if (buf is None or not isinstance(pooled, mx.array) or pooled.ndim != 3
+            or pooled.shape[0] < 2 or buf.shape[0] != pooled.shape[0]
+            or buf.shape[1] <= pooled.shape[1]):
+        return pooled
+    return buf
+
+
 class DS4PoolingCache(_BaseCache):
     """Cache for pooled (compressed) KV tokens with a remainder buffer.
 
@@ -695,9 +712,11 @@ class DS4BatchPoolingCache(_BaseCache):
 
     ``pooled`` [B, P, D] is as wide as the longest row's pools. Its buffer
     grows in steps of ``grow_step`` pools (1: to the width, a copy of the
-    whole buffer each time the longest row completes a pool); past 1,
-    ``buffer`` is the dense buffer of which ``pooled`` is the first P
-    columns, for a reader that takes the columns past P as hidden."""
+    whole buffer each time the longest row completes a pool past the
+    buffer's columns). ``buffer`` is the dense buffer of which ``pooled``
+    is the first P columns, for a reader that takes the columns past P as
+    hidden. A rollback or a filter narrows ``pooled`` and keeps the
+    buffer's columns."""
 
     grow_step = 1
 
@@ -1154,13 +1173,17 @@ class DS4BatchPoolingCache(_BaseCache):
             self.buf_kv = self.buf_kv[batch_indices]
             self.buf_gate = self.buf_gate[batch_indices]
         self._pool_lengths = [self._pool_lengths[i] for i in idx_list]
-        if self.pooled is not None:
+        if self._buf is not None:
             # Narrow to the widest row left: a departed row's columns would
             # keep every row on the masked route and steer the dense or
-            # top-k choice for the rest of the batch.
+            # top-k choice for the rest of the batch. The buffer keeps its
+            # columns, so the rows left grow into them without a copy.
             P = max(self._pool_lengths, default=0)
-            self.pooled = (self.pooled[batch_indices, :P] if P > 0
-                           else None)
+            if P > 0:
+                self._buf = self._buf[batch_indices]
+                self._n = P
+            else:
+                self.pooled = None
         if self._prev_kv is not None:
             self._prev_kv = self._prev_kv[batch_indices]
             self._prev_gate = self._prev_gate[batch_indices]

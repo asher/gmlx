@@ -12,7 +12,11 @@ import types
 import mlx.core as mx
 import numpy as np
 
-from gmlx.models.deepseek_v4.cache import DS4BatchPoolingCache, DS4PoolingCache
+from gmlx.models.deepseek_v4.cache import (
+    DS4BatchPoolingCache,
+    DS4PoolingCache,
+    dense_pool_keys,
+)
 from gmlx.models.deepseek_v4.model import Compressor
 
 D_MODEL = 64
@@ -299,3 +303,127 @@ def test_a_batch_pool_narrows_to_the_rows_left():
     assert bc.pooled.shape[1] == 1
     assert bc.trim(2) == 2
     assert bc.pooled is None and bc.make_mask(1) is None
+
+
+def _held(comp, x, n):
+    c = DS4PoolingCache(4)
+    comp(x[:, :n], c, 0)
+    return c
+
+
+def _steps(comp, bc, xs, at, n):
+    out = None
+    for _ in range(n):
+        x = mx.concatenate([x[:, a : a + 1] for x, a in zip(xs, at)], axis=0)
+        out = comp(x, bc, mx.array(at))
+        at[:] = [a + 1 for a in at]
+    return out
+
+
+def _rows_alone(comp, bc, out, xs, at):
+    for i, (x, a) in enumerate(zip(xs, at)):
+        ref = comp(x[:, :a], DS4PoolingCache(4), 0)
+        pl = ref.shape[1]
+        assert bc._pool_lengths[i] == pl
+        assert _maxdiff(out[i : i + 1, :pl], ref) < TOL
+
+
+def test_a_narrowed_batch_pool_grows_into_its_columns():
+    # After the widest row left, the narrowed buffer kept no columns past
+    # the rows left, so each pool they completed copied the whole buffer.
+    comp = _mk_compressor()
+    xs = [_x(170, seed=s) for s in (11, 12)]
+    xw = _x(400, seed=13)
+    for step in (1, 64):
+        bc = DS4BatchPoolingCache.merge(
+            [_held(comp, xs[0], 40), _held(comp, xs[1], 44),
+             _held(comp, xw, 400)])
+        bc.grow_step = step
+        bc.filter(mx.array([0, 1], dtype=mx.int32))
+        at = [40, 44]
+        assert bc.pooled.shape[1] == max(bc._pool_lengths) == 11
+        held, replaced, out = bc.buffer, 0, None
+        for _ in range(120):
+            out = _steps(comp, bc, xs, at, 1)
+            if bc.buffer is not held:
+                held, replaced = bc.buffer, replaced + 1
+            P = max(bc._pool_lengths)
+            assert bc.pooled.shape[1] == out.shape[1] == P
+            assert bc.buffer.shape[1] >= P
+            assert (bc.make_mask(1) is None) == (min(bc._pool_lengths) == P)
+        assert bc._pool_lengths == [40, 41]
+        assert replaced == 0
+        np.testing.assert_array_equal(np.array(bc.buffer[:, :41]),
+                                      np.array(bc.pooled))
+        _rows_alone(comp, bc, out, xs, at)
+
+
+def test_a_batch_pool_restored_wider_than_its_rows_narrows():
+    # A state whose pool is wider than its rows' pools (one saved before
+    # the narrowing) narrows to its rows at the next completed pool.
+    comp = _mk_compressor()
+    xs = [_x(24, seed=14), _x(24, seed=15)]
+    bc = DS4BatchPoolingCache.merge([_held(comp, x, 8) for x in xs])
+    st = list(bc.state)
+    st[2] = mx.concatenate([bc.pooled, mx.zeros((2, 7, HEAD))], axis=1)
+    r = DS4BatchPoolingCache.from_state(tuple(st), bc.meta_state)
+    assert r.pooled.shape[1] == 9
+    at = [8, 8]
+    out = _steps(comp, r, xs, at, 4)
+    assert r._pool_lengths == [3, 3]
+    assert r.pooled.shape[1] == out.shape[1] == 3
+    assert r.make_mask(1) is None
+    _rows_alone(comp, r, out, xs, at)
+
+
+def test_an_emptied_batch_pool_adopts_a_row():
+    comp = _mk_compressor()
+    xa, xb, xc = _x(80, seed=16), _x(20, seed=17), _x(30, seed=18)
+    bc = DS4BatchPoolingCache.merge([_held(comp, xa, 80),
+                                     _held(comp, xb, 20)])
+    bc.filter(mx.array([], dtype=mx.int32))
+    assert bc.pooled is None and bc._pool_lengths == []
+    bc.extend(DS4BatchPoolingCache.merge([_held(comp, xc, 13)]))
+    assert bc.pooled.shape[1] == bc._pool_lengths[0] == 3
+    assert bc.make_mask(1) is None
+    at = [13]
+    out = _steps(comp, bc, [xc], at, 8)
+    assert bc.pooled.shape[1] == 5 and bc.make_mask(1) is None
+    _rows_alone(comp, bc, out, [xc], at)
+
+
+def test_a_one_row_batch_pool_rolls_back():
+    comp = _mk_compressor()
+    x = _x(20, seed=19)
+    for keep in (0, 1):
+        bc = DS4BatchPoolingCache.merge([_held(comp, x, 7)])
+        comp(x[:, 7:9], bc, mx.array([7]))
+        assert bc._pool_lengths == [2]
+        assert bc.trim(2 - keep) == 2 - keep
+        at = [7 + keep]
+        assert bc._pool_lengths == [1 + keep]
+        assert bc.pooled.shape[1] == 1 + keep
+        out = _steps(comp, bc, [x], at, 20 - at[0])
+        assert bc.pooled.shape[1] == 5
+        _rows_alone(comp, bc, out, [x], at)
+
+
+def test_a_narrowed_batch_pool_hands_kernels_its_dense_buffer():
+    # A kernel that steps batches densely copies a narrowed prefix whole on
+    # each call; such readers take the buffer and slice their scores back.
+    comp = _mk_compressor()
+    xs = [_x(40, seed=s) for s in (20, 21, 22)]
+    bc = DS4BatchPoolingCache.merge(
+        [_held(comp, x, n) for x, n in zip(xs, (40, 24, 20))])
+    p = bc.pooled
+    assert dense_pool_keys(bc, p) is p
+    bc.filter(mx.array([1, 2], dtype=mx.int32))
+    assert bc.pooled.shape[1] == 6 and bc.buffer.shape[1] == 10
+    assert dense_pool_keys(bc, bc.pooled) is bc.buffer
+    one = DS4BatchPoolingCache.merge([_held(comp, x, n) for x, n in
+                                      zip(xs, (40, 24))])
+    one.filter(mx.array([1], dtype=mx.int32))
+    # One row: the kernel reads a prefix without a copy.
+    p = one.pooled
+    assert dense_pool_keys(one, p) is p
+    assert dense_pool_keys(DS4PoolingCache(4), p) is p

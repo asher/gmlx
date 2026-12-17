@@ -42,6 +42,7 @@ from gmlx.models.deepseek_v4 import model as _v4
 from gmlx.models.deepseek_v4.cache import (
     DS4BatchPoolingCache,
     DS4PoolingCache,
+    dense_pool_keys,
     pool_arrays,
     pool_rows,
 )
@@ -378,12 +379,16 @@ class SharedStreams:
     (reference SharedAttentionRuntime)
     """
 
-    __slots__ = ("pooled", "pool_cache", "index_k", "topk", "candidates", "ratio")
+    __slots__ = ("pooled", "pool_cache", "index_k", "index_keys", "topk",
+                 "candidates", "ratio")
 
     def __init__(self):
         self.pooled = None
         self.pool_cache = None
         self.index_k = None
+        # The keys the decode scorer reads: index_k, or the dense buffer
+        # behind it (see dense_pool_keys).
+        self.index_keys = None
         self.topk = None
         self.candidates = None
         self.ratio = 0
@@ -488,9 +493,11 @@ class Indexer(nn.Module):
         weights = _v4._skinny_linear(
             self.weights_proj, x, not self.training
         ) * (self.n_heads ** -0.5)
+        dense = streams.index_keys
         scorer = _indexer_kernel_scorer(
             q, index_k, weights, self.scale, k,
             offset if pmask is not None else None, streams.ratio,
+            dense_keys=dense if dense is not index_k else None,
         )
         if scorer is None:
             q = q.astype(mx.float32)
@@ -635,7 +642,8 @@ def _pool_mask(src, plen: int, L: int, offset, ratio: int):
     return None if m is None else _ArrayPoolMask(m)
 
 
-def _indexer_kernel_scorer(q, index_k, weights, scale, k, offset=None, ratio=0):
+def _indexer_kernel_scorer(q, index_k, weights, scale, k, offset=None, ratio=0,
+                           dense_keys=None):
     """Prefill scores through the kq indexer GEMM, dsa_indexer_scores. The
     relu, scale and head sum run in the kernel, so no [heads, L, P] score
     is materialized. fp16 operands hold the FP4-grid q and k exactly, and
@@ -653,13 +661,15 @@ def _indexer_kernel_scorer(q, index_k, weights, scale, k, offset=None, ratio=0):
     packed FP4 codes, bit-identical to the fp16 GEMM on the same rows.
     Returns ``score(qs, qe) -> [B, qe - qs, P]`` float16, or None to keep
     the inline fp32 path: decode widths, other geometries, no Metal, or
-    GMLX_DSA_INDEXER=0."""
+    GMLX_DSA_INDEXER=0. ``dense_keys`` is the dense buffer whose first
+    columns are ``index_k`` (see dense_pool_keys), read at decode widths."""
     B, H, L, D = q.shape
     P = index_k.shape[1]
     if k not in (512, 2048):
         return None  # the radix select takes only these widths
     if L <= 4:
-        return _indexer_decode_scorer(q, index_k, weights, scale, offset, ratio)
+        return _indexer_decode_scorer(q, index_k, weights, scale, offset, ratio,
+                                      dense_keys)
     if (
         H not in (32, 64)
         or D != 128
@@ -727,7 +737,8 @@ def _indexer_kernel_scorer(q, index_k, weights, scale, k, offset=None, ratio=0):
     return score
 
 
-def _indexer_decode_scorer(q, index_k, weights, scale, offset, ratio):
+def _indexer_decode_scorer(q, index_k, weights, scale, offset, ratio,
+                           dense_keys=None):
     """Decode-width scores through the fused kq kernel,
     dsa_indexer_score_decode. The relu, scale and head sum run in one
     dispatch and no [heads, L, P] score is materialized. The kernel hides
@@ -736,7 +747,10 @@ def _indexer_decode_scorer(q, index_k, weights, scale, offset, ratio):
     so a step of several rows needs ``offset``. Returns
     ``score(qs, qe) -> [B, qe - qs, P]`` float16, or None to keep the
     inline fp32 path: other geometries, no Metal, or
-    GMLX_DS41_INDEXER_DECODE=0."""
+    GMLX_DS41_INDEXER_DECODE=0. A batch step at one query scores
+    ``dense_keys``, the dense buffer behind ``index_k``, and slices the
+    scores back: a lone query sees every row, so the first P scores are
+    the ones ``index_k`` gives, without the kernel's copy of a slice."""
     B, H, L, D = q.shape
     if (
         H not in (4, 32, 64)
@@ -753,6 +767,9 @@ def _indexer_decode_scorer(q, index_k, weights, scale, offset, ratio):
     if not hasattr(kq, "dsa_indexer_score_decode"):
         return None
     q16 = q.astype(mx.float16)
+    P = index_k.shape[1]
+    if L == 1 and dense_keys is not None and dense_keys.shape[1] > P:
+        index_k = dense_keys
     keys = index_k if index_k.dtype == mx.float16 else index_k.astype(mx.float16)
     w16 = (weights * scale).astype(mx.float16)
     base = offset if isinstance(offset, int) else 0
@@ -763,7 +780,8 @@ def _indexer_decode_scorer(q, index_k, weights, scale, offset, ratio):
         s = kq.dsa_indexer_score_decode(
             q16[:, :, qs:qe], keys, w16[:, qs:qe], base + qs, r, **kw
         )
-        return s[:, 0]
+        s = s[:, 0]
+        return s if cand is not None or s.shape[-1] == P else s[..., :P]
 
     return score
 
@@ -1126,6 +1144,7 @@ class DeepseekV41Attention(nn.Module):
             streams.index_k = (
                 idx_cache.update_and_fetch(keys) if idx_cache is not None else keys
             )
+            streams.index_keys = dense_pool_keys(idx_cache, streams.index_k)
 
         if latent.shape[1] > 0:
             roped = self.pool_rope(latent[:, None], offset=pool_base).squeeze(1)

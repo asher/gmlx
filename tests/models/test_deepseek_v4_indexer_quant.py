@@ -244,3 +244,52 @@ def test_warm_swallows_failures_without_disarming(monkeypatch):
     assert md._dsa_state["indexer"] is True
     assert md._dsa_state["indexer_q"] is _HAS_NAX
     assert n >= 1  # qat and decode still warmed
+
+
+def test_prefill_arm_scores_a_narrowed_batch_pool_dense(monkeypatch):
+    """A verify-width step of a batch whose widest row left scores the
+    pool's dense buffer, not the narrowed prefix the kernel would copy
+    whole, and hands top-k the scores the narrowed pool gives."""
+    from gmlx.models.deepseek_v4.cache import (
+        DS4BatchPoolingCache,
+        DS4PoolingCache,
+        dense_pool_keys,
+    )
+
+    idx = _indexer_stub()
+    mx.random.seed(31)
+    rows = []
+    for n in (2100, 2048, 2000):
+        c = DS4PoolingCache(4, lookback=False)
+        c.pooled = mx.random.normal((1, n, D)).astype(mx.float16)
+        rows.append(c)
+    Lv = 6
+    x = mx.random.normal((2, Lv, HID)).astype(mx.float16)
+    q = mx.random.normal((2, H, Lv, D)).astype(mx.float16)
+    offset = mx.array([8192, 8000])
+
+    real = kq.dsa_indexer_scores
+    widths = []
+
+    def spy(qq, keys, *a, **kw):
+        widths.append(keys.shape[2])
+        return real(qq, keys, *a, **kw)
+
+    monkeypatch.setattr(kq, "dsa_indexer_scores", spy)
+    seen = _topk_score_spy(monkeypatch)
+    for compact in (False, True):
+        batch = DS4BatchPoolingCache.merge(rows)
+        batch.filter(mx.array([1, 2], dtype=mx.int32))
+        assert batch.size() == 2048 and batch.buffer.shape[1] == 2100
+        if compact:
+            batch.pooled = mx.contiguous(batch.pooled)
+        pooled = batch.pooled
+        widths.clear()
+        top = idx._kernel_topk(
+            x, q, pooled, batch.make_mask(Lv, offset), 512, offset,
+            dense=dense_pool_keys(batch, pooled))
+        assert top is not None
+        mx.eval(top)
+        assert widths == [2048 if compact else 2112]
+    assert len(seen) == 2
+    np.testing.assert_array_equal(seen[0], seen[1])

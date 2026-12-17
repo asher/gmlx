@@ -61,7 +61,7 @@ from gmlx.cache.attention import (
 )
 from gmlx.cache.kv_append import root_values
 from gmlx.cache.kv_cache import ArraysCache, CacheList, KVCache
-from gmlx.models.deepseek_v4.cache import DS4PoolingCache
+from gmlx.models.deepseek_v4.cache import DS4PoolingCache, dense_pool_keys
 from gmlx.models.deepseek_v4.hyper_connection import (
     HyperConnection,
     hc_expand,
@@ -590,9 +590,12 @@ class Glm5NextIndexer(nn.Module):
 
                 # A lone query sees every pool, so a batch row's offset
                 # does not enter; its pools past its own length do.
+                keys = dense_pool_keys(pool_cache, pooled) if rows else pooled
                 scores = kq.dsa_indexer_score_decode(
-                    q, pooled.astype(q.dtype), w, 0 if rows else offset,
+                    q, keys.astype(q.dtype), w, 0 if rows else offset,
                     self.kpool)
+                if keys.shape[1] != pooled.shape[1]:
+                    scores = scores[..., :pooled.shape[1]]
                 valid = pool_cache.make_mask(1) if rows else None
                 if valid is not None:
                     scores = mx.where(valid[:, None], scores,
