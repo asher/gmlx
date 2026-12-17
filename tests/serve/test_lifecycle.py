@@ -1257,6 +1257,69 @@ def test_a_failed_copy_from_another_python_leaves_an_earlier_signature(monkeypat
     assert lc.procname.bundle_sign_failure() is None
 
 
+def test_an_interrupt_after_the_copy_s_rename_keeps_the_sign_mark(monkeypatch, tmp_path):
+    """An interrupt that lands once the copy has replaced the executable
+    leaves the unsigned mark, so the next launch signs the new copy, as
+    after a sign cut short."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    exe, py, signs = _standalone_bundle(monkeypatch, tmp_path)
+    app = lc.procname._app_dir()
+    other = tmp_path / "other" / "bin" / "python3.12"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"stub other")
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(other))
+    write = lc.procname._atomic_write
+
+    def late(dest, data, *, mode=None):
+        write(dest, data, mode=mode)
+        if dest == exe:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(lc.procname, "_atomic_write", late)
+    with pytest.raises(KeyboardInterrupt):
+        lc.procname.menubar_bundle()
+    assert exe.read_bytes() == b"stub other"
+    assert (app / "gmlx.app.unsigned").exists()
+    monkeypatch.setattr(lc.procname, "_atomic_write", write)
+    assert lc.procname.menubar_bundle() == str(exe)
+    assert signs == [False, False] and lc.procname.bundle_sign_failure() is None
+
+
+def test_an_info_plist_that_is_not_utf8_reads_as_one_without_the_keys(monkeypatch, tmp_path):
+    """A hand-converted Info.plist in another encoding has no cluster keys
+    to gmlx, so a menu bar Restart's keys check and a later build run on
+    rather than raise; the build writes the plist again."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    exe, py, signs = _standalone_bundle(monkeypatch, tmp_path)
+    plist = exe.parent.parent / "Info.plist"
+    plist.write_bytes(plist.read_text().encode("utf-16"))
+    assert lc.procname.cluster_keys_in_bundle() is False
+    monkeypatch.setattr(lc, "_APP_KEYS_MISSING_SAID", False)
+    assert lc.say_app_keys_missing(True, out=io.StringIO(), host="127.0.0.1", port=8080)
+    assert lc.procname.menubar_bundle() == str(exe)
+    assert plist.read_text().startswith("<?xml")
+
+
+@pytest.mark.parametrize("logged", [True, False])
+def test_the_keys_line_a_server_logged_at_its_start_is_given_once(monkeypatch, logged):
+    """What the server logged at its start about the gmlx app's missing
+    keys is given to the menu bar once per process, and a log with no
+    such line, as on a Mac with no peer, gives nothing."""
+    monkeypatch.setattr(lc.sys, "platform", "darwin")
+    monkeypatch.setattr(lc, "_APP_KEYS_MISSING_SAID", False)
+    monkeypatch.setattr(lc.procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(lc.procname, "cluster_keys_in_bundle", lambda: False)
+    note = lc.app_keys_missing("0.0.0.0", 8123, "so macOS may not name gmlx")
+    lines = ["[server] loading config gmlx.yaml\n"]
+    if logged:
+        lines.append(f"WARNING:gmlx.serve.patches.cluster:cluster: {note}\n")
+    lc.log_path("0.0.0.0", 8123).write_text("".join(lines))
+    assert lc.app_keys_noted("0.0.0.0", 8123) == (note if logged else None)
+    assert lc.app_keys_noted("0.0.0.0", 8123) is None
+    assert lc._APP_KEYS_MISSING_SAID is logged
+
+
 # start_background: happy path bakes host/port + writes a `running` runfile
 def test_start_background_happy_path(monkeypatch):
     captured = {}

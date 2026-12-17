@@ -566,7 +566,8 @@ def test_a_reload_says_when_it_started_the_cluster(monkeypatch):
     monkeypatch.setattr(bridge_vlm, "register_resolved_models", lambda cfg: None)
     monkeypatch.setattr(sc, "recheck", lambda: True)
     assert server._make_reload_fn("gmlx.yaml")() == {"models": 0, "cluster": "on"}
-    monkeypatch.setattr(sc, "_KEYS_NOTE", "run gmlx restart --port 8080 in a terminal")
+    monkeypatch.setattr(sc._KEYS_NOTE, "note", "run gmlx restart --port 8080 in a terminal",
+                        raising=False)
     assert server._make_reload_fn("gmlx.yaml")() == {
         "models": 0, "cluster": "on",
         "cluster_note": "run gmlx restart --port 8080 in a terminal"}
@@ -690,21 +691,22 @@ _ON = {"enabled": True}
     (_ON, True, False, _APP, "::", "gmlx restart --host :: --port 8123"),
     (_ON, True, True, _APP, "127.0.0.1", None),
     (_ON, False, False, _APP, "127.0.0.1", None),
-    ({}, True, False, _APP, "127.0.0.1", None),
+    # A peer paired since, where the app still lacks the keys.
+    ({}, True, False, _APP, "127.0.0.1", "gmlx restart --port 8123"),
+    ({}, True, True, _APP, "127.0.0.1", None),
     # A server in a terminal app, one that needs no permission, and a
     # loopback bind: the app's keys do not matter to it.
     (_ON, True, False, "com.googlecode.iterm2", "127.0.0.1", None),
     (_ON, True, False, None, "127.0.0.1", None),
     ({"enabled": True, "bind": "loopback"}, True, False, _APP, "127.0.0.1", None)])
-def test_a_reload_that_starts_the_cluster_by_its_config_says_the_app_lacks_its_keys(
+def test_a_reload_that_starts_the_cluster_says_the_app_lacks_its_keys(
         tmp_path, monkeypatch, caplog, block, bundle, keys, app, host, says):
     """A reload never gives the gmlx app the Local Network keys, so a
-    cluster cluster.enabled starts at a reload, in a server that runs
-    under the app (the menu bar or gmlx service started it) where the app
-    is on disk without them, says how to add them, by the restart that
-    finds the runfile of the host and port this server bound, in its log
-    and the reload's result. A pairing writes them, so a peer paired
-    since needs no line."""
+    cluster that cluster.enabled or a peer paired since starts at a
+    reload, in a server macOS counts as the app's where the app is on
+    disk without them, says how to add them, by the restart that finds
+    the runfile of the host and port this server bound, in its log and
+    the reload's result."""
     from gmlx.cluster import localnet
     from gmlx.serve import bridge_vlm
 
@@ -734,6 +736,73 @@ def test_a_reload_that_starts_the_cluster_by_its_config_says_the_app_lacks_its_k
             f"them. To add them, run {says} in a terminal")
     assert lines == ([f"cluster: {note}"] if says else [])
     assert notes == [note if says else None, None]
+
+
+@pytest.mark.parametrize("block, paired, keys, app, says", [
+    (_ON, False, False, _APP, True),
+    ({}, True, False, _APP, True),
+    (_ON, False, True, _APP, False),
+    (_ON, False, False, "com.apple.Terminal", False),
+    ({}, False, False, _APP, False)])
+def test_a_server_whose_cluster_runs_at_its_start_logs_that_the_app_lacks_its_keys(
+        tmp_path, monkeypatch, caplog, block, paired, keys, app, says):
+    """A start adds no keys to the gmlx app either, so a server whose
+    cluster runs from its start, as the app's, logs how to add them once,
+    for the menu bar's login start or Start to post. A Mac with no peer
+    and cluster.enabled unset runs no cluster and logs nothing."""
+    from gmlx.cluster import localnet
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    monkeypatch.setattr(sc.sys, "platform", "darwin")
+    monkeypatch.setattr(procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(procname, "cluster_keys_in_bundle", lambda: keys)
+    monkeypatch.setattr(localnet, "app_id", lambda pid=None: app)
+    if paired:
+        _pair_here(tmp_path)
+    start = SimpleNamespace(**vars(_cfg(tmp_path, **block)), host="0.0.0.0", port=8123)
+    notes = []
+    with caplog.at_level(logging.INFO, logger=sc.__name__):
+        seen = _serving(tmp_path, monkeypatch,
+                        lambda seen: notes.append(sc.take_keys_note()), cfg=start)
+    lines = [r.getMessage() for r in caplog.records if r.name == sc.__name__
+             and "Local Network keys" in r.getMessage()]
+    note = ("cluster: the gmlx app has no Local Network keys for the cluster, so macOS may "
+            "not name gmlx when it asks about the local network. To add them, run gmlx "
+            "restart --host 0.0.0.0 --port 8123 in a terminal")
+    assert lines == ([note] if says else [])
+    assert seen == (["start", "stop"] if block or paired else [])
+    assert notes == [None]
+
+
+def test_a_second_reload_leaves_the_first_reload_s_keys_note(tmp_path, monkeypatch):
+    """Two reloads on two threads: the second one's look never clears the
+    keys note the first reload has yet to take for its reply."""
+    import threading
+
+    from gmlx.cluster import localnet
+    from gmlx.serve import bridge_vlm
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    monkeypatch.setattr(bridge_vlm, "_RESOLVED_MODELS", {})
+    monkeypatch.setattr(sc.sys, "platform", "darwin")
+    monkeypatch.setattr(procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(procname, "cluster_keys_in_bundle", lambda: False)
+    monkeypatch.setattr(localnet, "app_id", lambda pid=None: _APP)
+    notes = []
+
+    def body(seen):
+        monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", _cfg(tmp_path, **_ON))
+        assert sc.recheck()
+        second = threading.Thread(target=lambda: notes.append(("second", sc.recheck())))
+        second.start()
+        second.join()
+        notes.append(("first", sc.take_keys_note()))
+    _serving(tmp_path, monkeypatch, body,
+             cfg=SimpleNamespace(**vars(_cfg(tmp_path)), host="127.0.0.1", port=8123))
+    assert notes[0] == ("second", False)
+    assert notes[1][0] == "first" and "gmlx restart --port 8123" in notes[1][1]
 
 
 def test_a_reload_whose_cluster_does_not_start_says_nothing_of_the_app_keys(

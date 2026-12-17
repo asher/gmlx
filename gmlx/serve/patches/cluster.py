@@ -75,9 +75,10 @@ _LIVE = False
 _RECHECK = False
 # Why the pairing store could not be read at the last look, or None.
 _STORE_ERROR: str | None = None
-# What the last reload said about the gmlx app's Local Network keys, for
-# its response (:func:`take_keys_note`), or None.
-_KEYS_NOTE: str | None = None
+# What the last reload on this thread said about the gmlx app's Local
+# Network keys, in ``note``, for its response (:func:`take_keys_note`).
+# Per thread, so a second reload never takes or clears the first one's.
+_KEYS_NOTE = threading.local()
 # Held by a reload's look and the lifespan's stop. Reentrant: a SIGHUP
 # runs on the thread of the event loop, which may hold it.
 _RECHECK_LOCK = threading.RLock()
@@ -448,17 +449,23 @@ def _enabled(cfg) -> bool:
     return False
 
 
-def _note_app_keys(start_cfg, ccfg) -> str | None:
-    """For a cluster a reload started by ``cluster.enabled``: the gmlx app
-    takes the Local Network keys only from a pairing or a gmlx restart in
-    a terminal (lifecycle.refresh_menubar_bundle), never from a reload, so
-    say how, and return the advice, where this server runs under the gmlx
-    app (the menu bar or gmlx service started it) and the app is without
-    them. Nothing where :func:`_ask_local_network` asks nothing either. A
-    pairing writes the keys, so a cluster a new peer starts needs no line.
-    ``start_cfg`` is the config the server started with, its host and
-    port the ones it bound, so the line names the restart that finds its
-    runfile."""
+# Why the gmlx app's missing keys matter, at the server's start and at a
+# reload that starts the cluster.
+_KEYS_WHY_START = "so macOS may not name gmlx when it asks about the local network"
+_KEYS_WHY_RELOAD = f"{_KEYS_WHY_START}, and a reload does not add them"
+
+
+def _note_app_keys(start_cfg, ccfg, why: str = _KEYS_WHY_RELOAD) -> str | None:
+    """For a cluster that runs in this server: the gmlx app takes the
+    Local Network keys only from a pairing or a gmlx restart in a terminal
+    (lifecycle.refresh_menubar_bundle), never from a start or a reload of
+    the server, so say how, and return the advice, where macOS holds the
+    gmlx app responsible for this server (``localnet.app_id``; a server
+    started in a terminal, or by a menu bar a terminal started, has the
+    terminal's) and the app is without them. Nothing where
+    :func:`_ask_local_network` asks nothing either. ``start_cfg`` is the
+    config the server started with, its host and port the ones it bound,
+    so the line names the restart that finds its runfile."""
     if sys.platform != "darwin" or ccfg.bind == "loopback":
         return None
     try:
@@ -471,8 +478,7 @@ def _note_app_keys(start_cfg, ccfg) -> str | None:
             return None
         note = lifecycle.app_keys_missing(
             str(getattr(start_cfg, "host", "127.0.0.1")), int(getattr(start_cfg, "port", 8080)),
-            "so macOS may not name gmlx when it asks about the local network, and a "
-            "reload does not add them")
+            why)
     except Exception:  # noqa: BLE001 - this is advice
         return None
     _log.warning("cluster: %s", note)
@@ -482,9 +488,7 @@ def _note_app_keys(start_cfg, ccfg) -> str | None:
 def take_keys_note() -> str | None:
     """What the reload that just ran said about the gmlx app's Local
     Network keys (:func:`_note_app_keys`), once, or None."""
-    global _KEYS_NOTE
-    with _RECHECK_LOCK:
-        note, _KEYS_NOTE = _KEYS_NOTE, None
+    note, _KEYS_NOTE.note = getattr(_KEYS_NOTE, "note", None), None
     return note
 
 
@@ -501,11 +505,11 @@ def recheck() -> bool:
     thread, so the one start it makes (the listener bind, the bridge
     lookup, the advert and the Local Network prompt) holds the loop
     once, as the rest of that reload does."""
-    global _OFF, _RECHECK, _KEYS_NOTE
+    global _OFF, _RECHECK
     from gmlx.serve import bridge_vlm as serving
 
     with _RECHECK_LOCK:
-        _KEYS_NOTE = None
+        _KEYS_NOTE.note = None
         if not (_LIVE and _RECHECK) or _NODE is not None or _CFG is None:
             return False
         registered = serving.server_config()
@@ -523,10 +527,10 @@ def recheck() -> bool:
         _start(cfg, live=True if registered is not None else None)
         node = _NODE
         on = node is not None and node.reason() is None
-        if on and not by_store:
+        if on:
             # Only a cluster that runs needs the keys. _CFG holds the host
             # and port this server bound; a reload does not move the socket.
-            _KEYS_NOTE = _note_app_keys(_CFG, cfg.cluster)
+            _KEYS_NOTE.note = _note_app_keys(_CFG, cfg.cluster)
         return on
 
 
@@ -553,6 +557,9 @@ def prepare_cluster(cfg, *, off: bool = False) -> None:
         on = _enabled(cfg)
         if on:
             await asyncio.to_thread(_start, cfg)
+            if _NODE is not None and _NODE.reason() is None:
+                # In the log, where the menu bar's start finds it.
+                await asyncio.to_thread(_note_app_keys, cfg, cfg.cluster, _KEYS_WHY_START)
         else:
             _OFF = off_reason(cfg)
             # The environment is read once per process; the config and the
