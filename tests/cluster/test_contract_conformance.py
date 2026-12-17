@@ -650,16 +650,18 @@ def test_a_split_hy_v4_flash_ends_on_the_ops_where_the_last_ffn_is_not_the_strea
     adapter = contract.adapter_for(mt)
     trunk = adapter.trunk_of(build(mt))
     trunk.set_dtype(mx.bfloat16)
-    trunk.layers[-1].ffn_post_norm.weight = trunk.layers[-1].ffn_post_norm.weight.astype(
-        mx.float32)
     trunk.eval()
     spec = adapter.spec(trunk)
     start, n = spec.cuts[-1], spec.n_layers
     h = mx.random.normal((1, 2, trunk.args.hc_mult, trunk.args.hidden_size)).astype(mx.bfloat16)
+    # The last FFN in the stream type: nothing back.
+    assert adapter.layers(trunk, h, None, start, n, None, {})[1] == {}
+    trunk.layers[-1].ffn_post_norm.weight = trunk.layers[-1].ffn_post_norm.weight.astype(
+        mx.float32)
     out, back = adapter.layers(trunk, h, None, start, n, None, {})
     assert set(back) == {"head_ops"} and out.dtype == mx.bfloat16
     assert adapter.merge_carry(trunk, {}, back, start, n) == back
-    # Not the last segment, or the last FFN in the stream type: nothing back.
+    # Not the last segment: nothing back.
     assert adapter.layers(trunk, h, None, 0, start, None, {})[1] == {}
 
     def front_collapse(*a, **k):

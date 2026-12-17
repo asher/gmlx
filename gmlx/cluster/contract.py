@@ -63,8 +63,8 @@ class HopWire:
     def sent_planned(self, n: int, step: int) -> int:
         """The most a prefill chunk of ``n`` tokens sends on top for its
         plan. The plan names up to ``max(n, step)`` next tokens, ``step``
-        the prefill step size (None counts 0, as ``plan_rows_ahead``), so a chunk trimmed below ``step`` still
-        sends a full step's worth."""
+        the prefill step size (None counts 0, as ``plan_rows_ahead``), so a
+        chunk trimmed below ``step`` still sends a full step's worth."""
         return self.out_planned * max(int(n), int(step or 0))
 
     def returned(self, a: int, b: int) -> int:
