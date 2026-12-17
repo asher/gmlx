@@ -18,10 +18,12 @@ At most ``PREAUTH_MAX`` connections wait in the handshake at once, and at
 most ``PREAUTH_PER_SOURCE`` from one address. A new connection from an
 address at its cap closes the oldest from that address, and one past the
 total cap the oldest of all, so idle sockets cannot hold the port. A
-connection whose HELLO was answered, as a paired Mac's is, is never
+connection whose HELLO was answered, as a paired Mac's is, is not
 closed that way: when all of those a cap counts have been answered, the
-new connection is closed instead. Those closes log one line at most
-every ``DROP_LOG_EVERY_S``, with a count.
+new connection is closed instead. One node id holds at most
+``PREAUTH_PER_SOURCE`` such answered connections; one more answered for
+that id takes the place of its oldest, which can then be closed. Those
+closes log one line at most every ``DROP_LOG_EVERY_S``, with a count.
 A connection refused or broken before it proves the key logs one line
 too, at most every ``DROP_LOG_EVERY_S``, the next one counting those
 left out, so a party that never paired cannot fill the log; one refused
@@ -203,8 +205,9 @@ class Listener:
         self._conns: dict = {}           # Conn -> its thread
         self._conns_lock = threading.Lock()
         self._preauth: dict = {}         # Conn in the handshake -> its address
-        # In the handshake and answered HELLO: no new connection closes one.
-        self._hello_ok: set = set()
+        # In the handshake and answered HELLO -> the node id it named: no new
+        # connection closes one. One node id holds at most PREAUTH_PER_SOURCE.
+        self._hello_ok: dict = {}
         self._sessions: dict = {}        # Conn -> its Session, after AUTH
         self._evicted: set = set()       # closed to make room; they log nothing
         self._drops = 0                  # closed since the last line about it
@@ -441,10 +444,10 @@ class Listener:
         ``src``, displaces, taken out of the table, or None. It is chosen
         among those from ``src`` when ``src`` has PREAUTH_PER_SOURCE others
         waiting, else among all when PREAUTH_MAX others wait: the oldest
-        that has sent nothing, else the oldest. One that has had its HELLO
-        answered, as a paired Mac's has, is never chosen: when every one
-        of the pool has, ``new`` itself is closed. Called under the
-        connections lock."""
+        that has sent nothing, else the oldest. One marked by ``_protect``,
+        as a paired Mac's is once its HELLO is answered, is never chosen:
+        when every one of the pool is, ``new`` itself is closed. Called
+        under the connections lock."""
         others = [c for c in self._preauth if c is not new]
         same = [c for c in others if self._preauth[c] == src]
         if len(same) >= PREAUTH_PER_SOURCE:
@@ -459,11 +462,25 @@ class Listener:
         self._evicted.add(victim)
         return victim
 
+    def _protect(self, conn: Conn, node_id: str) -> None:
+        """Mark ``conn``, whose HELLO named ``node_id`` and is answered, as
+        one no new connection closes. A node id holds PREAUTH_PER_SOURCE
+        such marks at most; past that the oldest of that id loses its mark.
+        The id is no secret, so without this cap a party that learned it
+        could hold every handshake slot from a few addresses. The newest
+        keeps the mark, so a paired Mac's handshake, sent a moment after
+        its HELLO is answered, is not left open by a party naming its id
+        earlier. Called under the connections lock."""
+        same = [c for c, n in self._hello_ok.items() if n == node_id]
+        for c in same[:max(0, len(same) - PREAUTH_PER_SOURCE + 1)]:
+            del self._hello_ok[c]
+        self._hello_ok[conn] = node_id
+
     def _forget(self, conn: Conn) -> None:
         """Take a connection that has ended out of every table."""
         with self._conns_lock:
             self._preauth.pop(conn, None)
-            self._hello_ok.discard(conn)
+            self._hello_ok.pop(conn, None)
             self._sessions.pop(conn, None)
             self._conns.pop(conn, None)
             self._evicted.discard(conn)
@@ -668,7 +685,7 @@ class Listener:
         nonce_s = pairing.new_nonce()
         with self._conns_lock:
             if conn in self._preauth:
-                self._hello_ok.add(conn)
+                self._protect(conn, id_c)
         self._send(conn, hello.reply(meta={**identity.hello_fields(mine), "nonce": nonce_s}))
         auth = conn.recv(deadline=time.monotonic() + CONTROL_TIMEOUT_S, preauth=True)
         if auth.op != Op.AUTH:

@@ -655,6 +655,28 @@ def test_a_new_socket_is_closed_when_every_one_its_cap_counts_was_answered(nodes
     b.settle()
 
 
+def test_one_node_id_cannot_hold_every_answered_slot(nodes, monkeypatch):
+    """A node id is no secret: a party naming a paired Mac's id from
+    several addresses gets its HELLOs answered, yet only the newest
+    PREAUTH_PER_SOURCE of them are kept from being closed, so a new
+    connection still finds room."""
+    a, b = nodes
+    monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
+    monkeypatch.setattr(listener_mod, "PREAUTH_MAX", PREAUTH_PER_SOURCE + 1)
+    n = iter(range(1000))
+    monkeypatch.setattr(listener_mod, "_host_of", lambda peer: f"10.0.0.{next(n)}")
+    port = b.listener.port
+    answered = [_waiting_for_auth(a, port) for _ in range(PREAUTH_PER_SOURCE + 1)]
+    new = _Raw(port)
+    try:
+        answered[0].wait_closed()
+        assert all(_is_open(r) for r in (*answered[1:], new))
+    finally:
+        for r in (*answered, new):
+            r.close()
+    b.settle()
+
+
 def test_a_proved_link_survives_new_sockets_from_its_address(nodes, monkeypatch):
     """Once its proof verifies, a connection leaves the handshake table:
     two sockets from its address that reach the listener before its

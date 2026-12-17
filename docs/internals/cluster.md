@@ -159,27 +159,34 @@ the handshake at once (`PREAUTH_MAX`), and at most 2 from one address
 others waiting closes one of those, and one past the 8 closes one of
 all: the oldest that has sent nothing, else the oldest. So idle sockets
 cannot hold the port. A connection whose HELLO was answered, which takes
-a paired node id or a waiting pairing, is never the one closed: when
-every connection the cap counts has been answered, the new one is closed
+a paired node id or a waiting pairing, is not the one closed: when every
+connection the cap counts has been answered, the new one is closed
 instead, so a stream of connections that never pass HELLO cannot cut a
-paired Mac's handshake short. A connection leaves that table once its
-proof verifies, and no later one can close it. Those closes log one line
-a minute at most, with a count. A connection refused before its proof
-verifies, or that breaks the handshake or sends anything that does not
-parse, is closed and the listener goes on; such connections log one line
-a minute at most, the next line counting the ones left out, so a party
-that never paired cannot grow the log. A refusal after the proof, as of
-other versions, always logs its line.
+paired Mac's handshake short. A node id is no secret, as any HELLO reply
+names it, so one node id holds at most 2 such answered connections; a
+third answered for it takes the place of its oldest, which can then be
+closed. A party that names a paired Mac's id from several addresses so
+holds 2 of the 8 slots for each id it names, and the paired Mac's own
+handshake, answered after the party's, keeps its place. A connection
+leaves that table once its proof verifies, and no later one can close
+it. Those closes log one line a minute at most, with a count. A
+connection refused before its proof verifies, or that breaks the
+handshake or sends anything that does not parse, is closed and the
+listener goes on; such connections log one line a minute at most, the
+next line counting the ones left out, so a party that never paired
+cannot grow the log. A refusal after the proof, as of other versions,
+always logs its line.
 
-Pairing rides the same two ops with `purpose: pair` in HELLO. The waiting
-Mac derives a key from the code with scrypt, salted with its own node id,
-and the joining Mac derives the same key once HELLO's reply names that
-node id. Both prove it as above. The key each keeps is an HMAC of that key
-over both nonces, so the code itself never leaves either Mac. The code is
-never written; a pairing handed to a server writes the key derived from
-it to its pending document, mode 0600, which goes when the pairing ends.
-`gmlx cluster pair -` reads the code from a prompt that does not echo,
-or from the first line of stdin, so it never shows in the process list.
+Pairing rides the same two ops with `purpose: pair` in HELLO. The
+waiting Mac derives a key from the code with scrypt, salted with its own
+node id, and the joining Mac derives the same key once HELLO's reply
+names that node id. Both prove it as above. The key each keeps is an
+HMAC of that key over both nonces, so the code itself never leaves
+either Mac. The code is never written; a pairing handed to a server
+writes the key derived from it to its pending document, mode 0600, which
+goes when the pairing ends. `gmlx cluster pair -` reads the code from a
+prompt that does not echo, or from the first line of stdin, so it never
+shows in the process list.
 
 When the cluster port on the waiting Mac is held by another gmlx
 process, `gmlx cluster pair` hands the pairing over: it writes the
@@ -334,21 +341,21 @@ gives apart from the host at accept.
 ## Binding
 
 `bind: thunderbolt` binds the Thunderbolt Bridge's IPv4 address and its
-IPv6 link-local address, found through `networksetup` and `ifconfig`, and
-loopback, and no other interface's address. An interface name binds that
-interface's IPv4 and link-local IPv6 addresses, and an address binds
-itself, each with loopback. Frames after AUTH carry no MAC, so a bind
-on Wi-Fi or Ethernet leaves a link open to a machine on that network
-that relays the handshake; the user docs name a direct cable as the
-supported setup. A wildcard (`0.0.0.0`, `::`, an empty value and their other
-spellings) is refused, in the config and by the listener, whether it
-comes from `bind` or from a list of addresses. A socket on an interface's
-address is also bound to that interface with `IP_BOUND_IF` or
-`IPV6_BOUND_IF`: replies go out the bound interface, so a handshake from
-another interface does not complete. A bare address binds no interface.
-When the port is taken, the listener logs one line and the cluster is
-off in that process. A retried start is quiet, and binds the addresses
-an earlier start looked up while they are younger than its
+IPv6 link-local address, found through `networksetup` and `ifconfig`,
+and loopback, and no other interface's address. An interface name binds
+that interface's IPv4 and link-local IPv6 addresses, and an address
+binds itself, each with loopback. Frames after AUTH carry no MAC, so a
+bind on Wi-Fi or Ethernet leaves a link open to a machine on that
+network that relays the handshake; the user docs name a direct cable as
+the supported setup. A wildcard (`0.0.0.0`, `::`, an empty value and
+their other spellings) is refused, in the config and by the listener,
+whether it comes from `bind` or from a list of addresses. A socket on an
+interface's address is also bound to that interface with `IP_BOUND_IF`
+or `IPV6_BOUND_IF`: replies go out the bound interface, so a handshake
+from another interface does not complete. A bare address binds no
+interface. When the port is taken, the listener logs one line and the
+cluster is off in that process. A retried start is quiet, and binds the
+addresses an earlier start looked up while they are younger than its
 `targets_ttl_s`: `TARGETS_TTL_S` (30 s) for `gmlx cluster pair`, and the
 whole wait for a server.
 
@@ -622,62 +629,59 @@ split one in order, with its size, and the GGUF's identity
 uint8 tensor of role `ROLE_FILE`. FILE_END has the receiver check what
 it received and give each file its name.
 
-`push.Receiver` takes the three ops on the listener of `gmlx serve`.
-It writes in the push folder only (`push.push_folder`:
-`cluster.push_dir`, else the first `server.model_dirs` entry), through
-a descriptor of that folder and with `O_NOFOLLOW`. FILE_STAT refuses,
-with `E_REFUSED`, a name with a folder in it or a character that does
-not print, one that starts with a dot, one that does not end in
-`.gguf`, one whose canonical path
-(`safe_path.canonical`), or its part file's, lies outside the folder,
-and names that are not one GGUF's files, the shard pattern matched in
-any case. A push holds the folded name (`safe_path.folded`) of each of
-its files from before it looks at the folder until its push ends, all
-or none under one lock, and a link that names one another link holds
-gets `E_BUSY`, unless that link is the same paired Mac's (by node id)
-and waits between two FILE ops: then the new link takes its names and
-its push, and hangs the old link up, which a sender that lost power or
-panicked leaves waiting for a frame with no deadline
+`push.Receiver` takes the three ops on the listener of `gmlx serve`. It
+writes in the push folder only (`push.push_folder`: `cluster.push_dir`,
+else the first `server.model_dirs` entry), through a descriptor of that
+folder and with `O_NOFOLLOW`. FILE_STAT refuses, with `E_REFUSED`, a
+name with a folder in it or a character that does not print, one that
+starts with a dot, one that does not end in `.gguf`, one whose canonical
+path (`safe_path.canonical`), or its part file's, lies outside the
+folder, and names that are not one GGUF's files, the shard pattern
+matched in any case. A push holds the folded name (`safe_path.folded`)
+of each of its files from before it looks at the folder until its push
+ends, all or none under one lock, and a link that names one another link
+holds gets `E_BUSY`, unless that link is the same paired Mac's (by node
+id) and waits between two FILE ops: then the new link takes its names
+and its push, and hangs the old link up, which a sender that lost power
+or panicked leaves waiting for a frame with no deadline
 (`Receiver._claim`). A link that holds a push and has sent no FILE op
-for `cluster.timeout_s` loses it to the next push that names one of
-its names or counts the bytes still to come on its disk, from any Mac:
-its push ends and its link is hung up (`Receiver._expire`). That check
-runs only inside a FILE_STAT that claims names or counts room, never
-on a timer; a `--verify-only` check ends no link and leaves such a
-link's bytes out of the count it reports. Another
-`server.model_dirs` entry that holds the GGUF with the identity sent
-under the names sent answers `have` with its name. No FILE_STAT or
-FILE_END reply names a folder of this Mac: `have` and FILE_END carry the
-file's name alone, `have` adds `in` (`push` for the push folder,
-`models` for another model folder), and a check carries no folder
-(`send` reports "its push folder"). Only a refusal the user acts on there, such as one for a
-model id, names a path. A push that would
-change what a bare path loads is refused (`Receiver._shadowed`): for
-each model folder the placed file lies in, its path from that folder
-is resolved by `config.resolve_path` over `model_dirs` and then the
-working folder, as the server resolves it, and once placed it would
-load the pushed file unless a folder listed before that one holds the
-same path; a path that loads nothing now may load it. In the push
-folder, a name that holds a file of another size, or a set of the
-sizes sent with another identity, is refused, since a push never
+for `cluster.timeout_s` loses it to the next push that names one of its
+names or counts the bytes still to come on its disk, from any Mac: its
+push ends and its link is hung up (`Receiver._expire`). That check runs
+only inside a FILE_STAT that claims names or counts room, never on a
+timer; a `--verify-only` check ends no link and leaves such a link's
+bytes out of the count it reports. Another `server.model_dirs` entry
+that holds the GGUF with the identity sent under the names sent answers
+`have` with its name. No FILE_STAT or FILE_END reply names a folder of
+this Mac: `have` and FILE_END carry the file's name alone, `have` adds
+`in` (`push` for the push folder, `models` for another model folder),
+and a check carries no folder (`send` reports "its push folder"). Only a
+refusal the user acts on there, such as one for a model id, names a
+path. A push that would change what a bare path loads is refused
+(`Receiver._shadowed`): for each model folder the placed file lies in,
+its path from that folder is resolved by `config.resolve_path` over
+`model_dirs` and then the working folder, as the server resolves it, and
+once placed it would load the pushed file unless a folder listed before
+that one holds the same path; a path that loads nothing now may load it.
+In the push folder, a name that holds a file of another size, or a set
+of the sizes sent with another identity, is refused, since a push never
 overwrites, and so is a link there to a file that is not there; a set
-with the identity sent is answered `have`, nothing is sent, and the
-part files a push of it left are removed with its record: each one the
-record of this GGUF lists, and else one that is the named file or
-holds the same GGUF, which a push that stopped between its hard link
-and its unlink leaves. Some of the files holding their names is
-refused unless the record of this GGUF says a push placed them.
-Otherwise the disk must hold the bytes still to come, the bytes the
-other links' pushes to that disk have still to come, and
-`cluster.push_reserve_gb`, checked and the push listed under one lock,
-else `E_NO_ROOM` with the numbers; the bytes a part holds past the
-offset it resumes from count as free, as the push cuts them. A
-FILE_STAT with `check` (`--verify-only`) answers those numbers and
-writes nothing. Refusals name the file sent. Those for its name, size
-or room, for a bare path it would change (`_refuse_shadow`) and for an
-OSError, which sends its reason and the file's base name, never name
-the push folder. A refusal for a model id also names the path of the
-file the id loads now, and one for a scan names what it could not
+with the identity sent is answered `have`, nothing is sent, and the part
+files a push of it left are removed with its record: each one the record
+of this GGUF lists, and else one that is the named file or holds the
+same GGUF, which a push that stopped between its hard link and its
+unlink leaves. Some of the files holding their names is refused unless
+the record of this GGUF says a push placed them. Otherwise the disk must
+hold the bytes still to come, the bytes the other links' pushes to that
+disk have still to come, and `cluster.push_reserve_gb`, checked and the
+push listed under one lock, else `E_NO_ROOM` with the numbers; the bytes
+a part holds past the offset it resumes from count as free, as the push
+cuts them. A FILE_STAT with `check` (`--verify-only`) answers those
+numbers and writes nothing. Refusals name the file sent. Those for its
+name, size or room, for a bare path it would change (`_refuse_shadow`)
+and for an OSError, which sends its reason and the file's base name,
+never name the push folder. A refusal for a model id also names the path
+of the file the id loads now, and one for a scan names what it could not
 read, below the base name of its discover root (`Receiver._shown`);
 either path can lie in the push folder when it is a discover root, as
 the default `model_dirs[0]` is. FILE_STAT runs on a thread while the

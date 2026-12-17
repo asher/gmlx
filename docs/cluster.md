@@ -39,13 +39,13 @@ run the same command with that code:
 gmlx cluster pair K7QD2MX9PT
 ```
 
-The second Mac finds the first on the Thunderbolt Bridge, both prove that
-they hold the code, and each stores a key for the other. The code works
-once and is never stored. When a gmlx server takes the pairing, as below,
-a key made from the code waits in a file only your user can read, and
-goes when the pairing ends. Where the second Mac does not find the first,
-pass the address and port that the first Mac printed, as the
-[CLI reference](cli.md#gmlx-cluster) shows.
+The second Mac finds the first on the Thunderbolt Bridge, both prove
+that they hold the code, and each stores a key for the other. The code
+works once and is never stored. When a gmlx server takes the pairing, as
+below, a key made from the code waits in a file only your user can read,
+and goes when the pairing ends. Where the second Mac does not find the
+first, pass the address and port that the first Mac printed, as the [CLI
+reference](cli.md#gmlx-cluster) shows.
 
 A code on the command line shows in the list of running processes,
 which other accounts on the Mac can read. To keep it out, pass `-` and
