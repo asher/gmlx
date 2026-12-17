@@ -303,6 +303,7 @@ class SegmentHost:
         self.adapter: Any = None
         # (width, streams) of the hidden state, from the model's config.
         self.dims: tuple[int, int | None] | None = None
+        self.kv_width = 0
         # Whether a prompt batch over the segment's caches must hold one
         # row, from its load; the LOAD's reply carries it.
         self.one_row_prefill = False
@@ -513,6 +514,7 @@ class SegmentHost:
         # The hidden state every FORWARD is checked against, read here so a
         # model whose config gives none is refused at its LOAD.
         self.dims = adapter.hidden_dims(model)
+        self.kv_width = _kv_width(adapter, model)
         self.one_row_prefill = _prefills_one_row(adapter, model, self.spec)
         self.model, self.adapter = model, adapter
 
@@ -792,8 +794,9 @@ class SegmentHost:
     def _unmeasured_rate(self) -> int:
         """The KV bytes per token a row takes in the segment's layers when
         neither the header nor a cache prices it: a float16 key and value
-        of the model's width in each layer, as full attention holds them."""
-        width = self.dims[0] if self.dims else 0
+        of the model's width in each layer, as full attention holds them,
+        or of its KV heads where those are wider than the hidden state."""
+        width = max(self.dims[0] if self.dims else 0, self.kv_width)
         return 4 * int(width or 0) * max(0, self.spec.end - self.spec.start)
 
     def _grow_for(self, held: "_Held", cols: int) -> int:
@@ -1255,6 +1258,27 @@ def _ints(v) -> list[int]:
                                          for x in v):
         raise SegmentOpError(Status.E_PROTO, f"expected a list of integers, got {v!r:.80}")
     return list(v)
+
+
+def _kv_width(adapter, model) -> int:
+    """The values a token's key holds in a layer, KV heads times head
+    width, from the model's config; 0 when the config does not give them."""
+    from .contract import _config_value
+
+    try:
+        trunk = adapter.trunk_of(model)
+    except Exception:
+        trunk = model
+
+    def num(name):
+        v = _config_value(trunk, model, name)
+        return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+
+    heads = num("num_key_value_heads") or num("num_attention_heads")
+    dim = num("head_dim")
+    if not dim and num("num_attention_heads"):
+        dim = num("hidden_size") // num("num_attention_heads")
+    return heads * dim
 
 
 def _counts(v, key: str, n: int | None = None, of: str = "rows",

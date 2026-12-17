@@ -186,6 +186,27 @@ def test_a_short_cache_with_no_kv_rates_is_never_priced_past_the_width(follower)
     f.link.request(Op.CACHE_RESERVE, handle=h, meta={"tokens": tokens})
 
 
+def test_the_width_price_takes_kv_heads_wider_than_the_hidden_state():
+    """A model whose KV heads hold more values a token than its hidden
+    state (16 heads of 256 against a width of 3072) is priced at the KV
+    width, so a measured long cache is not capped under its real cost."""
+    from types import SimpleNamespace
+
+    cfg = {"hidden_size": 3072, "num_attention_heads": 16,
+           "num_key_value_heads": 16, "head_dim": 256}
+    wide = SimpleNamespace(args=cfg)
+    adapter = SimpleNamespace(trunk_of=lambda m: m)
+    assert host_mod._kv_width(adapter, wide) == 4096
+    gqa = SimpleNamespace(args={"hidden_size": 2048, "num_attention_heads": 16,
+                                "num_key_value_heads": 4})
+    assert host_mod._kv_width(adapter, gqa) == 512
+    assert host_mod._kv_width(adapter, SimpleNamespace(args={})) == 0
+    seg = host_mod.SegmentHost.__new__(host_mod.SegmentHost)
+    seg.dims, seg.kv_width = (3072, None), 4096
+    seg.spec = SimpleNamespace(start=2, end=4)
+    assert seg._unmeasured_rate() == 4 * 4096 * 2
+
+
 def test_a_load_that_names_more_kv_room_than_this_mac_has_is_refused(follower,
                                                                     monkeypatch):
     f = follower
