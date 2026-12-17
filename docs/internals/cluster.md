@@ -646,9 +646,11 @@ runs only inside a FILE_STAT that claims names or counts room, never
 on a timer; a `--verify-only` check ends no link and leaves such a
 link's bytes out of the count it reports. Another
 `server.model_dirs` entry that holds the GGUF with the identity sent
-under the names sent answers `have` with its name. No FILE_STAT reply
-names a folder of this Mac: `have` carries the file's name alone, and a
-check carries no folder (`send` reports "its push folder"). A push that would
+under the names sent answers `have` with its name. No FILE_STAT or
+FILE_END reply names a folder of this Mac: `have` and FILE_END carry the
+file's name alone, and a check carries no folder (`send` reports "its
+push folder"). Only a refusal the user acts on there, such as one for a
+model id, names a path. A push that would
 change what a bare path loads is refused (`Receiver._shadowed`): for
 each model folder the placed file lies in, its path from that folder
 is resolved by `config.resolve_path` over `model_dirs` and then the
@@ -774,7 +776,9 @@ magic number `0x00051607`. A FILE_STAT that starts a push, after it
 claims its names, removes each `NAME.push.part` and `NAME.push.json` in
 the push folder whose mtime is older than `PART_MAX_AGE_S` (7 days) and
 whose name no push holds (`Receiver._sweep`); names that start with a
-dot are left. Nothing runs on a timer.
+dot are left. A record is kept while a file it marks as all received
+holds its name with the recorded size (`Receiver._places`): a split
+push that placed some shards resumes from it at any age. Nothing runs on a timer.
 
 A follower looks a LOAD's file up in the push folder first
 (`segment_dirs`), so a pushed file serves the next split. When a Mac

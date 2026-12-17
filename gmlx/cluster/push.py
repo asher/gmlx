@@ -16,8 +16,9 @@ rules:
 - A file keeps the sender's base name, which must end in ``.gguf`` and
   must not start with a dot. A name with a folder in it, or one that
   resolves outside the push folder, is refused, and so is a list of
-  names that is not one GGUF's. A FILE_STAT names no folder of this Mac:
-  a file held already is named by its name alone.
+  names that is not one GGUF's. A FILE_STAT or FILE_END reply names no
+  folder of this Mac: a file held already or placed is named by its name
+  alone. Only a refusal the user acts on there names a path.
 - A model folder of this Mac (``model_dirs``) that holds the same GGUF
   under the names sent makes the push a no-op. A push that would change
   what a bare path loads, as ``gmlx.config.resolve_path`` finds it over
@@ -37,7 +38,8 @@ rules:
   check ends no link; it only leaves such a link's bytes out of its count.
   Its part and record stay, so a rerun resumes. A part or record no
   push has written for ``PART_MAX_AGE_S`` is removed when a push starts
-  in that folder, unless a push holds its name; nothing runs on a timer.
+  in that folder, unless a push holds its name, or it is a record and a
+  file it marks as placed holds its name; nothing runs on a timer.
 - Before the first byte, the disk must hold the bytes still to come, the
   bytes the other pushes to that disk have still to come, and
   ``cluster.push_reserve_gb`` more; else the push is refused with the
@@ -161,7 +163,8 @@ def files_meta(meta: dict) -> tuple[str, list[FileSpec]]:
 def check_names(names: list[str], folder: str) -> None:
     """Refuse, with :class:`PushError`, names a push may not write in
     ``folder``: one with a folder in it or a character that does not
-    print, one that does not end in ``.gguf``, one that resolves outside
+    print, one that starts with a dot (a hidden name, ``.gguf`` alone
+    too), one that does not end in ``.gguf``, one that resolves outside
     ``folder`` (its part file's name too), and a list that is not the one
     file of a GGUF or every shard of a split one, in order."""
     from gmlx.load.preflight import SPLIT_SHARD_RE
@@ -177,8 +180,8 @@ def check_names(names: list[str], folder: str) -> None:
                                               "names a file, with no folder")
         if name.startswith("."):
             raise PushError(Status.E_REFUSED, f"{shown(name)!r} is a hidden name; a push "
-                                              "sends a GGUF whose name starts with a "
-                                              "letter or digit")
+                                              "sends a GGUF whose name does not start "
+                                              "with a dot")
         if not name.lower().endswith(SUFFIX):
             raise PushError(Status.E_REFUSED,
                             f"{shown(name)} is not a GGUF; a push sends .gguf files only")
@@ -710,7 +713,9 @@ class Receiver:
 
     def _sweep(self, folder: str) -> None:
         """Remove the part files and records in ``folder`` that no push
-        has written for PART_MAX_AGE_S and whose names no push holds."""
+        has written for PART_MAX_AGE_S and whose names no push holds. A
+        record is kept while a file it marks as placed holds its name:
+        it is what lets a push of that split GGUF resume."""
         from gmlx.safe_path import folded
 
         with self._lock:
@@ -728,12 +733,32 @@ class Receiver:
             path = os.path.join(folder, n)
             try:
                 st = os.stat(path, follow_symlinks=False)
-                if stat.S_ISREG(st.st_mode) and st.st_mtime < too_old:
+                if (stat.S_ISREG(st.st_mode) and st.st_mtime < too_old
+                        and not (n.endswith(RECORD) and self._places(folder, base))):
                     os.unlink(path)
                     _log.info("cluster: removed %s, left by a push that has not resumed "
                               "in %d days", n, PART_MAX_AGE_S // 86400)
             except OSError:
                 continue
+
+    def _places(self, folder: str, first: str) -> bool:
+        """Whether a file the record of ``first`` marks as all received
+        holds its name in ``folder``, with the size recorded."""
+        rec = self._record(folder, first)
+        for r in rec.get("files") if rec is not None and isinstance(
+                rec.get("files"), list) else []:
+            name = r.get("name") if isinstance(r, dict) else None
+            if (not isinstance(name, str) or os.path.basename(name) != name
+                    or name in ("", ".", "..") or not _count(r.get("size"))
+                    or r.get("verified") != r["size"]):
+                continue
+            try:
+                st = os.stat(os.path.join(folder, name), follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_size == r["size"]:
+                return True
+        return False
 
     def _claim(self, s, keys: tuple, files: list) -> None:
         """Claim the name of each file for ``s``'s link, all or none. A
@@ -1350,10 +1375,8 @@ class Receiver:
     def _finish(self, s, push: _Push) -> str:
         """Check the identity of the received files, read through the
         files this receiver wrote, and give each part its name; returns
-        the first file's path. A copy whose identity is not the one sent
-        is removed."""
-        from gmlx.safe_path import tilde
-
+        the first file's name, which names no folder of this Mac. A copy
+        whose identity is not the one sent is removed."""
         from .identity import shards_identity
 
         paths = [os.path.join(push.folder, f.name) if fin else _fd_path(fd)
@@ -1385,7 +1408,7 @@ class Receiver:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(first + RECORD, dir_fd=push.dir_fd)
         self._drop(s)
-        return os.path.join(tilde(push.folder), first)
+        return first
 
     def _place(self, push: _Push, i: int) -> None:
         """Give file ``i``'s part its name, never over a file, and only

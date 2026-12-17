@@ -104,14 +104,43 @@ def test_a_mac_with_no_push_folder_refuses_a_push(pushing):
         "server.model_dirs there"))
 
 
+def test_an_old_record_of_a_placed_shard_survives_the_sweep_so_the_push_resumes(
+        pushing, monkeypatch):
+    p = pushing
+    names = [f"big-{i:05d}-of-00002.gguf" for i in (1, 2)]
+    shards = [_gguf(p.src / n, i) for i, n in enumerate(names)]
+    real = push.Receiver._place
+
+    def stop_at_the_first(self, push_, i):
+        if i == 0:
+            raise OSError(push.errno.EIO, "Input/output error")
+        return real(self, push_, i)
+
+    monkeypatch.setattr(push.Receiver, "_place", stop_at_the_first)
+    with pytest.raises(ClusterRemoteError):
+        _send(p, shards[0])
+    monkeypatch.setattr(push.Receiver, "_place", real)
+    old = time.time() - push.PART_MAX_AGE_S - 60
+    for n in (names[0] + push.PART, names[0] + push.RECORD):
+        os.utime(p.folder / n, (old, old))
+    _send(p, _gguf(p.src / "tiny.gguf", 3))
+    assert sorted(os.listdir(p.folder)) == sorted(
+        [names[1], names[0] + push.RECORD, "tiny.gguf"])
+    got = _send(p, shards[0])
+    assert got == {"have": False, "sent": os.path.getsize(shards[0]),
+                   "resumed": os.path.getsize(shards[1]), "path": names[0]}
+    assert sorted(os.listdir(p.folder)) == sorted([*names, "tiny.gguf"])
+    for n, src in zip(names, shards):
+        assert (p.folder / n).read_bytes() == Path(src).read_bytes()
+
+
 def test_a_push_lands_in_the_push_folder_under_its_name(pushing, tmp_path):
     p = pushing
     src = _gguf(p.src / "tiny.gguf", 1)
     before = sorted(os.listdir(tmp_path))
     got = _send(p, src)
     size = os.path.getsize(src)
-    assert got == {"have": False, "sent": size, "resumed": 0,
-                   "path": os.path.join(tilde(str(p.folder)), "tiny.gguf")}
+    assert got == {"have": False, "sent": size, "resumed": 0, "path": "tiny.gguf"}
     assert sorted(os.listdir(p.folder)) == ["tiny.gguf"]
     assert (p.folder / "tiny.gguf").read_bytes() == Path(src).read_bytes()
     assert sorted(os.listdir(tmp_path)) == sorted([*before, "pushed"])
@@ -141,8 +170,8 @@ def test_a_split_gguf_sends_every_shard(pushing):
     (["tiny\n.gguf"], "'tiny\\\\n.gguf' is not a file name; a push names a file, with no "
                       "folder"),
     (["tiny.bin"], "tiny.bin is not a GGUF; a push sends .gguf files only"),
-    ([".gguf"], "'.gguf' is a hidden name; a push sends a GGUF whose name starts with a "
-                "letter or digit"),
+    ([".gguf"], "'.gguf' is a hidden name; a push sends a GGUF whose name does not start "
+                "with a dot"),
     (["out.gguf"], "out.gguf resolves outside the push folder"),
     (["big-00002-of-00002.gguf", "big-00001-of-00002.gguf"],
      "the files named (big-00002-of-00002.gguf, big-00001-of-00002.gguf) are not one "
@@ -642,7 +671,6 @@ def test_the_push_command_sends_says_where_and_verifies(pushing, monkeypatch, tm
     cfg = tmp_path / "gmlx.yaml"
     cfg.write_text(json.dumps({"cluster": {"name": "alpha"}}))
     src = _gguf(p.src / "tiny.gguf", 1)
-    where = os.path.join(tilde(str(p.folder)), "tiny.gguf")
     args = ["push", src, "--config", str(cfg)]
     assert cli.cmd_cluster([*args, "--verify-only"]) == 1
     p.b.settle()
@@ -651,7 +679,7 @@ def test_the_push_command_sends_says_where_and_verifies(pushing, monkeypatch, tm
     assert cli.cmd_cluster(args) == 0
     p.b.settle()
     assert capsys.readouterr().out == (
-        f"sent tiny.gguf to beta: {push.size_text(os.path.getsize(src))}; it is {where} "
+        f"sent tiny.gguf to beta: {push.size_text(os.path.getsize(src))}; it is tiny.gguf "
         "there\n")
     assert cli.cmd_cluster([*args, "--to", "beta", "--verify-only"]) == 0
     p.b.settle()
@@ -1762,7 +1790,7 @@ def test_a_push_stopped_between_placing_its_shards_resumes_and_places_the_rest(
     monkeypatch.setattr(push.Receiver, "_place", real)
     total = sum(map(os.path.getsize, shards))
     assert _send(p, shards[0]) == {"have": False, "sent": 0, "resumed": total,
-                                   "path": os.path.join(tilde(str(p.folder)), names[0])}
+                                   "path": names[0]}
     assert sorted(os.listdir(p.folder)) == names
     for n, s in zip(names, shards):
         assert (p.folder / n).read_bytes() == Path(s).read_bytes()

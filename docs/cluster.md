@@ -252,7 +252,9 @@ takes its file name and its disk space; running the old push again
 resumes it.
 `gmlx cluster status` there lists the part files of pushes that did
 not finish. A part file that no push has added to for 7 days is removed
-when the next push starts in that folder. The file takes its name once its header, size and
+when the next push starts in that folder, and so is the record of its
+push. A record is kept while a shard of its split GGUF that the push
+placed is there, so running that push again still resumes it. The file takes its name once its header, size and
 sampled data match the copy on this Mac. When the other Mac holds the
 same GGUF, in the push folder or any of its `model_dirs`, nothing is
 sent. A push never overwrites a file: when a file of that name in the
