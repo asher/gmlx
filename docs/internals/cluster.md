@@ -450,7 +450,8 @@ Mac and no node id there, never a 500; the first read that finds each
 error logs the store's path. A reload that a signal handler runs
 inside another's look makes that look run once more, so the cluster
 starts once. A reload never stops a running cluster: `cluster.enabled:
-false` then takes a restart, and `GET /v1/cluster` says so in `note`.
+false` then takes a restart, and `GET /v1/cluster` says so in `note`, also while the cluster waits for
+its port.
 Off by `GMLX_CLUSTER=0` or `--no-cluster`, it never rereads. The first pairing on a Mac signals no server: it builds the menu
 bar app again (`lifecycle.refresh_menubar_bundle`) and names each live
 runfile's server whose `GET /v1/cluster` does not answer, says "no

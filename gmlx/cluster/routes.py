@@ -245,11 +245,13 @@ def status(check: bool) -> dict:
         doc.update(enabled=False, reason=why or doc["reason"])
         return doc
     doc.update(node_view(node))
-    if not doc["enabled"]:
+    if not doc["enabled"] and not doc["waiting"]:
         return doc
     # Whatever turned it on, cluster.enabled or a paired peer, a running
-    # cluster whose store cannot be read now says so.
-    if failed:
+    # cluster whose store cannot be read now says so. A node that waits
+    # for its port keeps the wait's reason, and the note below, as it
+    # binds once the pairing ends and runs until a restart.
+    if failed and doc["enabled"]:
         doc["reason"] = STORE_UNREAD_RUNNING
     live = serving.server_config()
     if live is not None and _settings(live).enabled is False:

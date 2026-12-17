@@ -246,6 +246,13 @@ def test_while_its_port_is_held_the_routes_say_the_cluster_is_off_and_why(
     r = client.post("/v1/cluster/pin", headers=AUTH, json={"model": "tiny", "cuts": [2]})
     assert r.status_code == 409
     assert r.json()["error"]["message"] == f"the cluster is off in this process ({node.waiting})"
+    # A reloaded cluster.enabled false is noted while the node waits, as
+    # it binds once the pairing ends and runs until a restart.
+    monkeypatch.setattr(serving, "_SERVER_CFG",
+                        build_config({"cluster": {"enabled": False}}))
+    got = client.get("/v1/cluster", headers=AUTH).json()
+    assert (got["enabled"], got["reason"], got["waiting"]) == (False, node.waiting, True)
+    assert "restarts" in got["note"]
     # Off for good: the port was held by another server.
     node.waiting, node.off = None, "the port is held; off until this server restarts"
     got = client.get("/v1/cluster", headers=AUTH).json()
