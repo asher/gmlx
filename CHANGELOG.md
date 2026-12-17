@@ -22,6 +22,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - gmlx requires mlx 0.32.5 and mlx-kquant 0.6.0.
+- The `gmlx pull` catalog entry for DeepSeek-V4.1-Flash now tracks the 1214
+  checkpoint (`deepseek-v4.1-flash-1214`) with its vision projector and DSpark
+  drafter.
 - DeepSeek-V4.1 prefill, single-stream decode, concurrent batch decode (up
   to 8 requests) and DSpark speculative decoding run faster across prompt
   lengths.
@@ -34,6 +37,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `gmlx pull` keeps quant subfolders when registering `mmproj`, `draft_gguf`
+  and catalog aliases for multi-folder repositories such as
+  `deepseek-v4.1-flash-1214`.
 - `gmlx chat` and `gmlx run` accept `--draft-gguf` alongside `--mmproj` from
   config on MTP bases, instead of rejecting the combination at startup.
 - DeepSeek-V4.1 decode no longer slows down at longer context depths.

@@ -774,7 +774,7 @@ The recommended models:
 | `ripple-65b` | 65B | Apache 2.0 | reasoning and chat, long context |
 | `glm-5.3-flash` | 321B | MIT | coding and agents |
 | `deepseek-v4-flash-0731` | 284B | MIT | chat and code |
-| `deepseek-v4.1-flash-1017` | 748B-A16B | MIT | code and agents, 1M context |
+| `deepseek-v4.1-flash-1214` | 748B-A16B | MIT | code and agents, 1M context |
 | `glm-5.3` | 754B | GLM-5.3 License | top coding and agents |
 
 Image model names (`z-image-turbo`, `qwen-image`, `qwen-image-turbo`,
