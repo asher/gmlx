@@ -255,7 +255,7 @@ log the attention route.
 | `GMLX_ROUTE_LOG=1` | Print per-route attention call counts at process exit. Models that build their own bias add their own names, such as `inkling2_dense_sliding`. |
 | `KV_KEY_BITS`, `KV_VALUE_BITS` | Upstream mlx-vlm widths for kvarn keys and values, for the whole server. They override [`GMLX_KVARN_BITS`](../env-vars.md#runtime). |
 | `GMLX_CASCADE_SDPA=0` | Disable the shared-prefix cascade decode route, which reads a shared prefix once per step for the whole batch. A split model follows the serving Mac. |
-| `GMLX_CASCADE_MIN_P` | Shortest shared prefix, in tokens, that the cascade route handles. The default is `1024`. |
+| `GMLX_CASCADE_MIN_P` | Shortest shared prefix, in tokens, that the cascade route handles. The default is `1024`. A split model follows the serving Mac. |
 | `GMLX_GQA_SDPA_MINKV128` | Fewest keys at which one-row head dim 128 decode at GQA group 8 or 10, as in Flint and Ripple, takes the mlx-kquant decode kernel. The default is `1024`. |
 | `GMLX_GQA_SDPA_MINKV128_MID` | Fewest keys at which one-row head dim 128 decode at GQA group 5 to 7 takes the mlx-kquant decode kernel. The default is `2048`. |
 | `GMLX_GQA_SDPA_MINKV128_MASK` | Fewest keys at which head dim 128 decode takes the mlx-kquant kernel at 1 row and GQA group 2 to 4, or in a served batch at 2 to 8 or 10. Default 4096. |
