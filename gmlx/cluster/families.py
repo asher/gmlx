@@ -977,10 +977,11 @@ class _HyV4FlashLoop(_WideLoop):
 
     def carry_wire(self, trunk, wire, value_bytes):
         # The row ids and the live flag, out only. A prefill chunk under a
-        # plan sends the next chunk's row ids too, at most one token's a
-        # token of its own. A decode batch also sends the rows' positions
-        # to a segment of sliding layers alone, a few ids a step, which
-        # this leaves out.
+        # plan sends the next chunk's row ids too, one token's for each
+        # planned token, up to a prefill step's even when this chunk is
+        # shorter (HopWire.sent_planned). A decode batch also sends the
+        # rows' positions to a segment of sliding layers alone, a few ids
+        # a step, which this leaves out.
         rows = _engram_bytes(trunk)
         return replace(wire, out_each=wire.out_each + (rows + 1 if rows else 0),
                        out_planned=wire.out_planned + rows)

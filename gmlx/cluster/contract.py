@@ -44,9 +44,10 @@ class HopWire:
     it, ``each`` and ``out_each`` plus ``out_before`` of each layer before
     ``a`` and ``out_layer`` of each layer in the range; sent back, ``each``
     plus ``back_layer`` of each layer in the range. A tuple holds one entry
-    per layer, or none for 0. ``out_planned`` is what a token of a prefill
-    chunk sends on top when the chunk is told the next one's tokens
-    (``table_readahead.plan_rows_ahead``); decode is never told."""
+    per layer, or none for 0. ``out_planned`` is what each token of a
+    planned next chunk adds to a prefill chunk told it
+    (``table_readahead.plan_rows_ahead``), priced per chunk by
+    ``sent_planned``; decode is never told."""
 
     each: int = 0
     out_before: tuple[int, ...] = ()
@@ -58,6 +59,13 @@ class HopWire:
     def sent(self, a: int, b: int) -> int:
         return (self.each + self.out_each + sum(self.out_before[:a])
                 + sum(self.out_layer[a:b]))
+
+    def sent_planned(self, n: int, step: int) -> int:
+        """The most a prefill chunk of ``n`` tokens sends on top for its
+        plan. The plan names up to ``max(n, step)`` next tokens, ``step``
+        the prefill step size, so a chunk trimmed below ``step`` still
+        sends a full step's worth."""
+        return self.out_planned * max(int(n), int(step))
 
     def returned(self, a: int, b: int) -> int:
         return self.each + sum(self.back_layer[a:b])

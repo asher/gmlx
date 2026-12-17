@@ -263,22 +263,24 @@ def test_each_hop_carries_per_token_what_its_adapter_prices(split_env, monkeypat
 
 
 @pytest.mark.parametrize("cut", _cuts("hy_v4_flash"))
-def test_a_planned_hy_v4_flash_chunk_sends_per_token_what_its_adapter_prices(split_env, cut):
-    """A prefill chunk told the next chunk's tokens, as many as its own,
-    sends each hop their row ids on top, which ``out_planned`` prices; the
-    next chunk, told nothing, sends what ``sent`` prices."""
-    fam, dt = "hy_v4_flash", mx.float32
+@pytest.mark.parametrize("first", [[5, 9, 30, 41], [5, 9]])
+def test_a_planned_hy_v4_flash_chunk_sends_what_its_adapter_prices(split_env, cut, first):
+    """A prefill chunk told the next chunk's tokens sends each hop their
+    row ids on top, a full step's even when the chunk itself is shorter,
+    which ``sent_planned`` prices; the next chunk, told nothing, sends
+    what ``sent`` prices."""
+    fam, dt, step = "hy_v4_flash", mx.float32, 4
     env = split_env(fam, cut, dt)
     wire = contract.adapter_for(fam).hop_wire(env.ref, dt.size)
     assert wire.out_planned > 0
     caches = env.head.make_cache()
-    chunks = [[5, 9, 30, 41], [7, 60, 12, 3]]
-    env.head.table_rows_ahead(mx.array([chunks[1]]), 4)
+    chunks = [first, [7, 60, 12, 3]]
+    env.head.table_rows_ahead(mx.array([chunks[1]]), len(first))
     for chunk in chunks:
         _step(env.head, [chunk], caches)
     for h in env.split.hops:
         assert [s.bytes_out for s in h.ledger.stages("prefill")] == [
-            4 * (wire.sent(h.start, h.end) + wire.out_planned),
+            len(first) * wire.sent(h.start, h.end) + wire.sent_planned(len(first), step),
             4 * wire.sent(h.start, h.end)], (h.start, h.end)
 
 
