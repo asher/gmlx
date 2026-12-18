@@ -419,7 +419,11 @@ class Link:
     def _unpaired(self) -> str | None:
         """Why the pairing this link proved is gone, or None."""
         why = self.watch.gone() if self.watch is not None else None
-        return None if why is None else f"{why}; pair the two Macs again to use it"
+        if why is None:
+            return None
+        if "cannot be read" in why:
+            return why
+        return f"{why}; pair the two Macs again to use it"
 
     def _check_open(self) -> None:
         if self.conn.closed or self._hung_up:

@@ -408,7 +408,8 @@ adapters, `kv_bits` or `kv_quant_scheme`, `asr`, and an `mmproj` of a
 family that does not split with its vision. `KV_BITS` or
 `KV_QUANT_SCHEME` exported in the server's environment keeps a model on
 one Mac the same way, and the line names the variable. Unset those
-variables in the server's environment to allow splitting. Under `auto`
+variables in the server's environment, or clear them in that model's
+`env:` block (for example `KV_BITS: ""`), to allow splitting. Under `auto`
 such a model loads here as today, and one line names the setting. Under `always` the
 load is refused, with the setting to remove. An mmproj of such a family
 that gmlx paired from the model's folder, or that a pull named, keeps the

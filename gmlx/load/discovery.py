@@ -1144,8 +1144,17 @@ def parts_below(path: str, folder: str) -> list[str] | None:
     """The names from ``folder`` down to ``path`` when it lies in it: by
     the real path of each, or by file identity, as one folder named in
     another case on a volume that ignores case does; None when it does
-    not."""
-    real_path = os.path.normpath(os.path.realpath(path))
+    not. A symlink entry inside ``folder`` keeps its location in ``folder``
+    while parent-directory symlinks resolve first."""
+    stripped = path.rstrip(os.sep) if path != os.sep else path
+    if os.altsep:
+        stripped = stripped.rstrip(os.altsep) or stripped
+    leaf = os.path.basename(stripped)
+    if leaf and leaf not in (os.curdir, os.pardir) and os.path.islink(stripped):
+        parent = os.path.dirname(os.path.abspath(stripped))
+        real_path = os.path.normpath(os.path.join(os.path.realpath(parent), leaf))
+    else:
+        real_path = os.path.normpath(os.path.realpath(path))
     real_folder = os.path.normpath(os.path.realpath(folder))
     rel = os.path.relpath(real_path, real_folder)
     if rel != os.pardir and not rel.startswith(os.pardir + os.sep):
@@ -1159,7 +1168,7 @@ def parts_below(path: str, folder: str) -> list[str] | None:
     # starts with "..". Walk real_path so relative inputs and <symlink>/..
     # paths resolve before matching.
     try:
-        if os.path.samestat(os.stat(real_path), folder_st):
+        if not os.path.islink(real_path) and os.path.samestat(os.stat(real_path), folder_st):
             return [os.curdir]
     except OSError:
         pass

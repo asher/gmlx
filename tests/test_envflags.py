@@ -42,6 +42,49 @@ def test_env_float_parses_and_tolerates_garbage(monkeypatch):
     assert env_float("GMLX_TEST_FLAG", 30.0) == 30.0
 
 
+def test_thread_env_reaches_all_envflag_parsers_without_mutating_os_environ(monkeypatch):
+    import threading
+
+    from gmlx.envflags import env_choice, env_value, thread_env
+
+    monkeypatch.setenv("GMLX_TL_INT", "1")
+    monkeypatch.setenv("GMLX_TL_FLOAT", "1.5")
+    monkeypatch.setenv("GMLX_TL_AUTO", "0")
+    monkeypatch.setenv("GMLX_TL_SWITCH", "a")
+    monkeypatch.setenv("GMLX_TL_CHOICE", "x")
+    other: dict = {}
+
+    def _read_other():
+        other["int"] = env_int("GMLX_TL_INT", 0)
+        other["float"] = env_float("GMLX_TL_FLOAT", 0.0)
+        other["auto"] = env_auto_bool("GMLX_TL_AUTO")
+        other["switch"] = env_switch("GMLX_TL_SWITCH", ("a", "b"))
+        other["choice"] = env_choice("GMLX_TL_CHOICE", "x", ("x", "y"))
+
+    with thread_env({
+        "GMLX_TL_INT": "42",
+        "GMLX_TL_FLOAT": "3.25",
+        "GMLX_TL_AUTO": "1",
+        "GMLX_TL_SWITCH": "b",
+        "GMLX_TL_CHOICE": "y",
+    }):
+        assert env_value("GMLX_TL_INT") == "42"
+        assert env_int("GMLX_TL_INT", 0) == 42
+        assert env_float("GMLX_TL_FLOAT", 0.0) == 3.25
+        assert env_auto_bool("GMLX_TL_AUTO") is True
+        assert env_switch("GMLX_TL_SWITCH", ("a", "b")) == "b"
+        assert env_choice("GMLX_TL_CHOICE", "x", ("x", "y")) == "y"
+        assert os.environ["GMLX_TL_INT"] == "1"
+        t = threading.Thread(target=_read_other)
+        t.start()
+        t.join(10)
+    assert other == {"int": 1, "float": 1.5, "auto": False, "switch": "a", "choice": "x"}
+    assert env_int("GMLX_TL_INT", 0) == 1
+    assert env_float("GMLX_TL_FLOAT", 0.0) == 1.5
+    assert env_auto_bool("GMLX_TL_AUTO") is False
+    assert env_switch("GMLX_TL_SWITCH", ("a", "b")) == "a"
+
+
 # ---------------------------------------------------------------------------
 # env_bool
 

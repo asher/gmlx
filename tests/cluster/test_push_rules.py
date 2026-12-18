@@ -2162,21 +2162,22 @@ def test_parts_below_handles_same_dir_case_variant_and_trailing_slash(tmp_path, 
             return real_stat(folder, *a, **kw)
         return real_stat(p, *a, **kw)
 
-    monkeypatch.setattr(os.path, "realpath", fake_realpath)
-    monkeypatch.setattr(os, "stat", fake_stat)
-    assert parts_below(str(alt), str(folder)) == ["."]
-    assert parts_below(str(alt) + os.sep, str(folder)) == ["."]
-    assert parts_below(str(alt / "a.gguf") + os.sep, str(folder)) == ["a.gguf"]
-    # Relative path under case mismatch resolves real_path before walking parents.
-    monkeypatch.setattr(
-        os.path, "realpath",
-        lambda p: str(alt / p) if not os.path.isabs(p) else fake_realpath(p),
-    )
-    assert parts_below("sub/b.gguf", str(folder)) == ["sub", "b.gguf"]
+    with monkeypatch.context() as mp:
+        mp.setattr(os.path, "realpath", fake_realpath)
+        mp.setattr(os, "stat", fake_stat)
+        assert parts_below(str(alt), str(folder)) == ["."]
+        assert parts_below(str(alt) + os.sep, str(folder)) == ["."]
+        assert parts_below(str(alt / "a.gguf") + os.sep, str(folder)) == ["a.gguf"]
+        # Relative path under case mismatch resolves real_path before walking parents.
+        mp.setattr(
+            os.path, "realpath",
+            lambda p: str(alt / p) if not os.path.isabs(p) else fake_realpath(p),
+        )
+        assert parts_below("sub/b.gguf", str(folder)) == ["sub", "b.gguf"]
 
     # <symlink>/.. must resolve the symlink before applying '..' so an escape
-    # symlink inside folder cannot falsely match folder via lexical normpath.
-    monkeypatch.undo()
+    # symlink inside folder cannot falsely match folder via lexical normpath,
+    # while a leaf symlink inside folder pointing outside still matches folder.
     outside = tmp_path / "outside"
     outside.mkdir()
     target_sub = outside / "sub"
@@ -2184,6 +2185,14 @@ def test_parts_below_handles_same_dir_case_variant_and_trailing_slash(tmp_path, 
     escape = folder / "link_out"
     escape.symlink_to(target_sub)
     assert parts_below(str(escape / ".." / "secret.gguf"), str(folder)) is None
+    ext_file = outside / "real.gguf"
+    ext_file.write_bytes(b"gguf")
+    leaf_link = folder / "m.gguf"
+    leaf_link.symlink_to(ext_file)
+    assert parts_below(str(leaf_link), str(folder)) == ["m.gguf"]
+    self_link = folder / "self_dir"
+    self_link.symlink_to(folder)
+    assert parts_below(str(self_link), str(folder)) == ["self_dir"]
 
 
 # L8: Interleaved multi-shard FILE_DATA syncs all dirty shards before writing

@@ -1443,3 +1443,35 @@ def test_proto_refusal_auth2_cap_pairing_epoch_and_transport_ipv6(nodes, monkeyp
         with pytest.raises(RuntimeError, match="boom"):
             proto.read_frame(lambda n: next(chunks_p))
     assert pmap.closed
+
+    # ClusterHome.peers() does not cache a transient PairingError across identical
+    # stat stamps, and unreadable-store errors omit "pair the two Macs again".
+    from gmlx.cluster.pairing import PairingError
+
+    real_read_json = a.home._read_json
+    fail_once = [True]
+
+    def transient_read(*args, **kwargs):
+        if fail_once[0]:
+            fail_once[0] = False
+            raise PairingError("transient read error")
+        return real_read_json(*args, **kwargs)
+
+    a.home._peers_cache = None
+    with monkeypatch.context() as mp:
+        mp.setattr(a.home, "_read_json", transient_read)
+        with pytest.raises(PairingError, match="transient"):
+            a.home.peers()
+        # Same stat stamp on peers.json recovers immediately on the next call.
+        recovered = a.home.peers()
+        assert any(p.name == "beta" for p in recovered)
+
+    link_ro = a.link_to(b)
+    try:
+        link_ro.watch = SimpleNamespace(gone=lambda: "the pairing store cannot be read")
+        msg = link_ro._unpaired()
+        assert msg == "the pairing store cannot be read"
+        assert "pair the two Macs again" not in msg
+    finally:
+        link_ro.watch = None
+        link_ro.bye()

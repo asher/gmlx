@@ -326,12 +326,11 @@ class ClusterHome:
             try:
                 rows = self._parse_peers(self._read_json(self.peers_path, {"peers": []},
                                                          PEERS_FILE_MAX))
-            except PairingError as e:
-                rows = e
+            except PairingError:
+                self._peers_cache = None
+                raise
             cache = self._peers_cache = (stamp, rows)
         rows = cache[1]
-        if isinstance(rows, PairingError):
-            raise PairingError(str(rows))
         out = [PeerRecord(**copy.deepcopy(row)) for row in rows]
         for rec in out:
             object.__setattr__(rec, "_home", self)

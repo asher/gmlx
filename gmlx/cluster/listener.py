@@ -1035,12 +1035,14 @@ class Listener:
                     _log.warning("cluster: closed the link from %s: %s", s.name, gone)
                     h = big.header
                     if not (h.flags & Flag.NO_REPLY):
+                        msg = (f"{self.name}: {gone}" if "cannot be read" in gone else
+                               f"{self.name} no longer pairs with this Mac: {gone}; pair "
+                               "the two Macs again")
                         self._refuse(
                             conn,
                             Frame(op=h.op, seq=h.seq, model=h.model, handle=h.handle),
                             Status.E_AUTH,
-                            f"{self.name} no longer pairs with this Mac: {gone}; pair "
-                            "the two Macs again",
+                            msg,
                         )
                     return
                 self._too_large(s, big, stall)
@@ -1054,9 +1056,10 @@ class Listener:
             if gone is not None:
                 _log.warning("cluster: closed the link from %s: %s", s.name, gone)
                 if not req.has(Flag.NO_REPLY):
-                    self._refuse(conn, req, Status.E_AUTH,
-                                 f"{self.name} no longer pairs with this Mac: {gone}; pair "
-                                 "the two Macs again")
+                    msg = (f"{self.name}: {gone}" if "cannot be read" in gone else
+                           f"{self.name} no longer pairs with this Mac: {gone}; pair "
+                           "the two Macs again")
+                    self._refuse(conn, req, Status.E_AUTH, msg)
                 return
             if op == Op.PING:
                 if not req.has(Flag.NO_REPLY):

@@ -195,6 +195,7 @@ class _PoolCore:
         # another thread is already making a split for this cache_key, wait
         # for it to finish so concurrent cold requests do not race against
         # the follower's in-flight _building reservation.
+        deadline: float | None = None
         while True:
             with self._lock:
                 entry = self._entries.get(cache_key)
@@ -212,16 +213,31 @@ class _PoolCore:
                            if (cold_map is not None and rehoming.get() is None)
                            else None)
             if wait_ev is not None:
-                wait_ev.wait()
+                if deadline is None:
+                    deadline = self._wait_deadline()
+                rem = deadline - time.monotonic()
+                if rem <= 0 or not wait_ev.wait(rem):
+                    raise DrainDeferred(
+                        f"model load deferred: {os.path.basename(str(model_path))} "
+                        f"is still loading after {self._drain_wait_limit():.0f} s. "
+                        "Retry shortly.")
                 continue
             try:
-                return self._acquire_cold(
-                    cache_key, model_path, adapter_path, model_kind,
-                    ttl=ttl, env=env, build_spec=build_spec,
-                    loaded_as=loaded_as)
+                with self._deadline_scope(deadline):
+                    return self._acquire_cold(
+                        cache_key, model_path, adapter_path, model_kind,
+                        ttl=ttl, env=env, build_spec=build_spec,
+                        loaded_as=loaded_as)
             except _CoalesceRetry as retry:
                 if retry.event is not None:
-                    retry.event.wait()
+                    if deadline is None:
+                        deadline = self._wait_deadline()
+                    rem = deadline - time.monotonic()
+                    if rem <= 0 or not retry.event.wait(rem):
+                        raise DrainDeferred(
+                            f"model load deferred: {os.path.basename(str(model_path))} "
+                            f"is still loading after {self._drain_wait_limit():.0f} s. "
+                            "Retry shortly.") from None
 
     def _claim_split_make(self, cache_key, owned: list) -> None:
         """Reserve ``cache_key`` in ``_cold_events`` before calling

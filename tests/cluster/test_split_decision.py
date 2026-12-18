@@ -1237,3 +1237,22 @@ def test_local_offer_bytes_respects_budget_and_pinned_busy_models(monkeypatch):
     finally:
         pool.release(entry)
 
+
+def test_coalesced_cold_waiter_honors_drain_wait_deadline():
+    from gmlx.serve.capacity import DrainDeferred
+    from test_residency import make_pool
+
+    _, pool, _ = make_pool(40, {"/slow.gguf": 10})
+    pool.drain_wait_s = 0.05
+    cache_key = ("/slow.gguf", None, "auto")
+    ev = threading.Event()
+    with pool._lock:
+        pool._cold_events[cache_key] = ev
+    try:
+        with pytest.raises(DrainDeferred, match="still loading"):
+            pool.acquire("/slow.gguf", None, "auto")
+    finally:
+        with pool._lock:
+            pool._cold_events.pop(cache_key, None)
+        ev.set()
+

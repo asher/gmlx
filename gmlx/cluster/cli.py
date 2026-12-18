@@ -1704,8 +1704,8 @@ def _cmd_push(argv, prog: str) -> int:
     ap.add_argument("--to", default=None, metavar="NAME",
                     help="The paired Mac to copy it to (default: the only paired Mac).")
     ap.add_argument("--verify-only", action="store_true",
-                    help="Say whether that Mac holds the GGUF, with the same identity, and "
-                         "send nothing.")
+                    help="Say whether that Mac holds the GGUF, with the same identity, or has "
+                         "free space for it, and send nothing.")
     _add_config(ap)
     a = ap.parse_args(argv)
     import os
