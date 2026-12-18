@@ -3203,3 +3203,71 @@ def test_companion_drafter_rejects_unfit_containers_widths_and_families(
                  ("general.size_label", "318M")],
     )
     assert disc.find_sibling_drafter(sib_t, ("dflash",)) == sib_d
+
+
+def test_companion_drafter_uses_resolved_model_type_over_unknown_header_arch(
+        tmp_path, monkeypatch):
+    """When the caller resolves model_type (e.g. --arch with --mtp on a file
+    whose header arch gmlx does not know), companion_drafter checks drafters
+    against that model_type instead of rejecting on the unknown header arch."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(disc, "_HEADER_MEMO", {})
+    monkeypatch.setattr(disc, "_HEADER_DISK", None)
+
+    d1 = tmp_path / "unknown_arch"
+    d1.mkdir()
+    target = _mini_gguf(
+        d1 / "DeepSeek-V4.1-Flash.gguf", "unknown_custom_arch",
+        [("token_embd.weight", (4, 4))],
+        ints=[("unknown_custom_arch.embedding_length", 5120)],
+    )
+    _mini_gguf(
+        d1 / "aaa-Qwen3.5-DFlash2.gguf", "dflash",
+        [("blk.0.attn_q.weight", (4, 4)),
+         ("selector_hidden.weight", (4, 4))],
+        ints=[("dflash.embedding_length", 5120)],
+    )
+    _mini_gguf(
+        d1 / "aab-legacy-nextn.gguf", "deepseek4_mtp_support",
+        [("blk.0.attn_norm.weight", (5120,))],
+    )
+    dspark = _mini_gguf(
+        d1 / "zzz-dspark-DeepSeek-V4.1-Flash-Q8_0.gguf", "dflash",
+        [("output_hc_fn", (4, 4)), ("enc.output_norm.weight", (5120,))],
+        ints=[("dflash.embedding_length", 5120)],
+    )
+
+    assert disc.companion_drafter("deepseek_v41", target) == dspark
+    # Unfit drafter arch (deepseek4_mtp_support) is rejected by drafter_serves_type
+    # even when ranked ahead of dflash or queried alone for model_type.
+    assert disc.find_mtp_companion(
+        target, ("deepseek4_mtp_support", "dflash"),
+        model_type="deepseek_v41") == dspark
+    assert disc.find_mtp_companion(
+        target, ("deepseek4_mtp_support",), model_type="deepseek_v41") is None
+    # Without a caller-supplied model_type, lookup falls back to the header arch.
+    assert disc.find_mtp_companion(target) is None
+
+    # A caller-supplied model_type also overrides a known different header arch.
+    other_target = _mini_gguf(
+        d1 / "Rebadged-Target.gguf", "qwen35",
+        [("token_embd.weight", (4, 4))],
+        ints=[("qwen35.embedding_length", 5120)],
+    )
+    assert disc.companion_drafter("deepseek_v41", other_target) == dspark
+
+    # Headless NextN sidecar lookup also honors model_type over an unknown header.
+    d2 = tmp_path / "headless_unknown"
+    d2.mkdir()
+    h_target = _mini_gguf(
+        d2 / "Super-VL.gguf", "unknown_headless_arch",
+        [("token_embd.weight", (4, 4))],
+        ints=[("unknown_headless_arch.embedding_length", 4096)],
+    )
+    h_sidecar = _mini_gguf(
+        d2 / "mtp-Super-VL.gguf", "nemotron_h_moe",
+        [("blk.51.nextn.eh_proj.weight", (4, 4))],
+        ints=[("nemotron_h_moe.nextn_predict_layers", 1),
+              ("nemotron_h_moe.embedding_length", 4096)],
+    )
+    assert disc.companion_drafter("nemotron_h", h_target) == h_sidecar

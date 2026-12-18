@@ -593,6 +593,8 @@ def header_sampling(path) -> dict:
 def find_mtp_companion(
     path: str,
     drafter_arch: str | tuple | None = None,
+    *,
+    model_type: str | None = None,
 ) -> str | None:
     """Path of an MTP drafter GGUF (arch in ``drafter_arch``) beside ``path``,
     or ``None``. ``drafter_arch`` defaults to every arch in
@@ -606,7 +608,8 @@ def find_mtp_companion(
     sidecar, so the target's own shards never match. Header-only peeks
     through :func:`header_meta`'s stat-validated cache. Earlier arches in
     the tuple win over later ones (dspark over legacy nextn); within an
-    arch, the nearer folder wins, then the lexically first name."""
+    arch, the nearer folder wins, then the lexically first name. Checks
+    ``model_type`` when given, else the target header's arch."""
     if drafter_arch is None:
         drafter_arch = tuple(dict.fromkeys(
             a for row in _arch_table.MTP_DRAFTER_ARCHES.values() for a in row))
@@ -615,7 +618,7 @@ def find_mtp_companion(
     parent = os.path.dirname(ap)
     folders = [parent, os.path.join(parent, "MTP"),
                os.path.join(os.path.dirname(parent), "MTP")]
-    return _pick_drafter(folders, arches, ap)
+    return _pick_drafter(folders, arches, ap, model_type=model_type)
 
 
 def _meta_target_ids(meta: dict | None) -> set:
@@ -632,9 +635,12 @@ def _meta_target_ids(meta: dict | None) -> set:
 
 def _pick_drafter(
     folders, arches: tuple, ap: str, *, check_declared: bool = True,
+    model_type: str | None = None,
 ) -> str | None:
     """The best drafter GGUF of ``arches`` in ``folders`` that fits ``ap``:
-    earlier arches win, then earlier folders, then the lexically first name."""
+    earlier arches win, then earlier folders, then the lexically first name.
+    Checks ``model_type`` when the caller resolved one (e.g. ``--arch``),
+    falling back to the target header's arch otherwise."""
     target = header_meta(ap)
     t_arch = target.get("arch") if target else None
     t_embd = target.get("n_embd") if target else None
@@ -661,11 +667,18 @@ def _pick_drafter(
             d_decl = meta.get("declared") or ()
             if no_auto_pair(d_decl):
                 continue
-            if t_arch and _arch_table.drafter_serves(arch, t_arch) is False:
-                continue
-            if t_arch and not _arch_table.container_serves(
-                    meta.get("container"), t_arch):
-                continue
+            if model_type:
+                if _arch_table.drafter_serves_type(arch, model_type) is False:
+                    continue
+                if not _arch_table.container_serves_type(
+                        meta.get("container"), model_type):
+                    continue
+            elif t_arch:
+                if _arch_table.drafter_serves(arch, t_arch) is False:
+                    continue
+                if not _arch_table.container_serves(
+                        meta.get("container"), t_arch):
+                    continue
             d_embd = meta.get("n_embd")
             if d_embd and t_embd and d_embd != t_embd:
                 continue
@@ -685,39 +698,50 @@ def _pick_drafter(
 def find_sibling_drafter(
     path: str,
     drafter_arch: str | tuple,
+    *,
+    model_type: str | None = None,
 ) -> str | None:
     """Path of a drafter GGUF in the sibling repo of ``path``'s repo that
     carries a drafter marker (``<repo>-LiLiCorr-GGUF`` beside
     ``<repo>-GGUF``), or ``None``. Covers the ``<org>__<repo>`` local layout
     and the Hugging Face cache. A target with a native MTP head keeps it, so
-    this returns ``None`` for one."""
+    this returns ``None`` for one. Checks ``model_type`` when given, else the
+    target header's arch."""
     meta = header_meta(path)
     if meta and meta.get("mtp"):
         return None
     arches = (drafter_arch,) if isinstance(drafter_arch, str) else tuple(drafter_arch)
     ap = os.path.abspath(os.path.expanduser(path))
     return _pick_drafter(_sibling_drafter_folders(ap), arches, ap,
-                         check_declared=False)
+                         check_declared=False, model_type=model_type)
 
 
 def find_headless_drafter(
     path: str,
     drafter_arch: str | tuple,
+    *,
+    model_type: str | None = None,
 ) -> str | None:
     """The drafter of a target with no native MTP head: a NextN sidecar of
     the target's own arch beside it (the head in its own file, as
     llama.cpp's ``mtp-*.gguf``) when ``drafter_arch`` lists that arch, else
-    :func:`find_sibling_drafter`. ``None`` for a target with a head."""
+    :func:`find_sibling_drafter`. ``None`` for a target with a head. Checks
+    ``model_type`` when given, else the target header's arch."""
     meta = header_meta(path)
     if not meta or meta.get("mtp"):
         return None
     arches = (drafter_arch,) if isinstance(drafter_arch, str) else tuple(drafter_arch)
-    arch = meta.get("arch")
-    if arch in arches:
-        hit = find_mtp_companion(path, (arch,))
+    if model_type:
+        sidecar_arches = tuple(
+            a for a in arches if GGUF_ARCH_TO_MODEL_TYPE.get(a) == model_type)
+    else:
+        arch = meta.get("arch")
+        sidecar_arches = (arch,) if arch in arches else ()
+    if sidecar_arches:
+        hit = find_mtp_companion(path, sidecar_arches, model_type=model_type)
         if hit is not None:
             return hit
-    return find_sibling_drafter(path, arches)
+    return find_sibling_drafter(path, arches, model_type=model_type)
 
 
 def companion_drafter(model_type: str | None, path: str) -> str | None:
@@ -728,8 +752,10 @@ def companion_drafter(model_type: str | None, path: str) -> str | None:
     :func:`find_headless_drafter` finds."""
     if model_type not in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
         arches = _arch_table.drafter_arches(model_type) if model_type else ()
-        return find_headless_drafter(path, arches) if arches else None
-    return find_mtp_companion(path, _arch_table.drafter_arches(model_type))
+        return (find_headless_drafter(path, arches, model_type=model_type)
+                if arches else None)
+    return find_mtp_companion(
+        path, _arch_table.drafter_arches(model_type), model_type=model_type)
 
 
 def companion_only(model_type: str | None, path: str) -> bool:

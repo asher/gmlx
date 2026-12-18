@@ -423,7 +423,7 @@ def test_companion_drafter_restricted_to_auto_families(monkeypatch):
     import gmlx.load.discovery as discovery
 
     monkeypatch.setattr(discovery, "find_mtp_companion",
-                        lambda gguf, arches: "/x/companion.gguf")
+                        lambda gguf, arches, **_kw: "/x/companion.gguf")
     arch = {"v": "qwen4exp"}
     monkeypatch.setattr(discovery, "header_meta",
                         lambda p: {"arch": arch["v"]})

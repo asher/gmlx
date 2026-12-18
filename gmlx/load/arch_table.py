@@ -317,13 +317,21 @@ def dflash_container(names) -> str | None:
     return None
 
 
-def container_serves(container: str | None, gguf_arch: str | None) -> bool:
-    """Whether a ``dflash`` drafter of ``container`` can drive a
-    ``gguf_arch`` target. An unknown container has no opinion."""
+def container_serves_type(container: str | None,
+                          model_type: str | None) -> bool:
+    """Whether a ``dflash`` drafter of ``container`` can drive a target of
+    ``model_type``. An unknown container has no opinion."""
     allowed = DFLASH_CONTAINER_TARGETS.get(container or "")
     if allowed is None:
         return True
-    return config_synth.GGUF_ARCH_TO_MODEL_TYPE.get(gguf_arch or "") in allowed
+    return model_type in allowed
+
+
+def container_serves(container: str | None, gguf_arch: str | None) -> bool:
+    """Whether a ``dflash`` drafter of ``container`` can drive a
+    ``gguf_arch`` target. An unknown container has no opinion."""
+    return container_serves_type(
+        container, config_synth.GGUF_ARCH_TO_MODEL_TYPE.get(gguf_arch or ""))
 
 
 def mtp_wired(gguf_arch: str | None) -> bool:
@@ -338,14 +346,23 @@ def drafter_arches(model_type: str) -> tuple:
     return MTP_DRAFTER_ARCHES.get(model_type, ())
 
 
-def drafter_serves(drafter_arch: str | None, gguf_arch: str | None) -> bool | None:
-    """Whether a ``drafter_arch`` drafter can serve a ``gguf_arch`` target.
-    ``None`` when no row lists ``drafter_arch``: the table has no opinion."""
+def drafter_serves_type(drafter_arch: str | None,
+                        model_type: str | None) -> bool | None:
+    """Whether a ``drafter_arch`` drafter can serve a target of
+    ``model_type``. ``None`` when no row lists ``drafter_arch``: the table
+    has no opinion."""
     rows = [t for t, arches in MTP_DRAFTER_ARCHES.items()
             if drafter_arch in arches]
     if not rows:
         return None
-    return config_synth.GGUF_ARCH_TO_MODEL_TYPE.get(gguf_arch or "") in rows
+    return model_type in rows
+
+
+def drafter_serves(drafter_arch: str | None, gguf_arch: str | None) -> bool | None:
+    """Whether a ``drafter_arch`` drafter can serve a ``gguf_arch`` target.
+    ``None`` when no row lists ``drafter_arch``: the table has no opinion."""
+    return drafter_serves_type(
+        drafter_arch, config_synth.GGUF_ARCH_TO_MODEL_TYPE.get(gguf_arch or ""))
 
 
 def has_synth(gguf_arch: str) -> bool:
