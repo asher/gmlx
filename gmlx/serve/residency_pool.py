@@ -18,7 +18,7 @@ from .residency_footprint import (_decode_feeder_of, _gguf_footprint_bytes,
                                   _plain_footprint, _prefill_feeder_of,
                                   _ring_room, _streaming_footprint,
                                   text_adapter_bytes)
-from .residency_rehome import _Rebuild
+from .residency_rehome import _Rebuild, _RehomeCancelled
 from .residency_segment import _dead_segment, _names
 from .residency_types import (IMAGE_KIND, SEGMENT_KIND, STORE, VIDEO_KIND,
                               ModelBusyError, _STOCK_IMAGE_KINDS,
@@ -29,6 +29,15 @@ from .residency_types import (IMAGE_KIND, SEGMENT_KIND, STORE, VIDEO_KIND,
                               drained_raises, profile_label, rehoming,
                               rehoming_whole)
 from .residency_workers import _holds_worker
+
+
+class _CoalesceRetry(Exception):
+    """Another thread is already making a split for this cache_key (or has
+    cached it); wait on ``event`` if set and retry ``_acquire``."""
+
+    def __init__(self, event: threading.Event | None):
+        super().__init__()
+        self.event = event
 
 
 class _PoolCore:
@@ -178,12 +187,10 @@ class _PoolCore:
         # pooled get_cached_model wraps it in a _BusyHold).
         # Fast path: already resident - never blocks on a cold build. A
         # segment whose thread has ended goes on the cold path, which
-        # takes it out. A model whose re-home runs waits for it. Under a
-        # cluster, concurrent cold requests for the same chat cache_key
-        # coalesce on _cold_events so the follower's in-flight _building
-        # reservation does not cause a second request to fall back unsplit
-        # or raise ClusterRefusal.
-        cold_ev = None
+        # takes it out. A model whose re-home runs waits for it. When
+        # another thread is already making a split for this cache_key, wait
+        # for it to finish so concurrent cold requests do not race against
+        # the follower's in-flight _building reservation.
         while True:
             with self._lock:
                 entry = self._entries.get(cache_key)
@@ -197,32 +204,41 @@ class _PoolCore:
                     return entry
                 self._rehome_pending(cache_key)
                 cold_map = getattr(self, "_cold_events", None)
-                if (cold_map is not None and self.splits is not None
-                        and model_kind != SEGMENT_KIND
-                        and rehoming.get() is None):
-                    in_flight = cold_map.get(cache_key)
-                    if in_flight is not None:
-                        wait_ev = in_flight
-                    else:
-                        cold_ev = threading.Event()
-                        cold_map[cache_key] = cold_ev
-                        wait_ev = None
-                else:
-                    wait_ev = None
-            if wait_ev is None:
-                break
-            wait_ev.wait()
-        try:
-            return self._acquire_cold(
-                cache_key, model_path, adapter_path, model_kind,
-                ttl=ttl, env=env, build_spec=build_spec, loaded_as=loaded_as)
-        finally:
-            if cold_ev is not None:
-                with self._lock:
-                    cold_map = getattr(self, "_cold_events", None)
-                    if cold_map is not None and cold_map.get(cache_key) is cold_ev:
-                        del cold_map[cache_key]
-                cold_ev.set()
+                wait_ev = (cold_map.get(cache_key)
+                           if (cold_map is not None and rehoming.get() is None)
+                           else None)
+            if wait_ev is not None:
+                wait_ev.wait()
+                continue
+            try:
+                return self._acquire_cold(
+                    cache_key, model_path, adapter_path, model_kind,
+                    ttl=ttl, env=env, build_spec=build_spec,
+                    loaded_as=loaded_as)
+            except _CoalesceRetry as retry:
+                if retry.event is not None:
+                    retry.event.wait()
+
+    def _claim_split_make(self, cache_key, owned: list) -> None:
+        """Reserve ``cache_key`` in ``_cold_events`` before calling
+        ``Splits.make`` so concurrent cold requests for the same model wait
+        for this split instead of re-planning against the follower's in-flight
+        ``_building`` footprint."""
+        if owned[0] is not None or rehoming.get() is not None:
+            return
+        cold_map = getattr(self, "_cold_events", None)
+        if cold_map is None:
+            return
+        with self._lock:
+            entry = self._entries.get(cache_key)
+            if entry is not None and not _dead_segment(entry):
+                raise _CoalesceRetry(None)
+            in_flight = cold_map.get(cache_key)
+            if in_flight is not None:
+                raise _CoalesceRetry(in_flight)
+            ev = threading.Event()
+            cold_map[cache_key] = ev
+            owned[0] = ev
 
     def _acquire_cold(self, cache_key, model_path, adapter_path, model_kind, *,
                       ttl=None, env=None, build_spec=None, loaded_as=None) -> _Entry:
@@ -261,23 +277,29 @@ class _PoolCore:
         drained = [0]
         whole = incoming
         # The split this load may take, before any lock: under
-        # cluster: always it is made now, and its remote segments load.
-        # A refused make ends its own claim.
+        # cluster: always it is made now (after claiming _cold_events), and its
+        # remote segments load. A refused make ends its own claim.
         prep = self._prepare_split(model_path, model_kind, build_spec, env)
+        cold_ev: list = [None]
         token = None
         try:
             if prep is not None and not prep.tried:
-                # A model that can never be resident here, dense or MoE,
-                # splits before any drain or eviction, which then cover
-                # only this Mac's share. One with no split to make goes on
-                # as it does without one.
-                why = self._wont_fit(model_path, file_bytes, env, build_spec)
-                if why is not None:
-                    from .capacity import streamed_expert_bytes
+                if prep.policy == "always":
+                    self._claim_split_make(cache_key, cold_ev)
+                    prep.splits.make(prep, None)
+                else:
+                    # A model that can never be resident here, dense or MoE,
+                    # splits before any drain or eviction, which then cover
+                    # only this Mac's share. One with no split to make goes on
+                    # as it does without one.
+                    why = self._wont_fit(model_path, file_bytes, env, build_spec)
+                    if why is not None:
+                        from .capacity import streamed_expert_bytes
 
-                    self._hit("split")
-                    prep.streams_alone = bool(streamed_expert_bytes(model_path))
-                    prep.splits.make(prep, why)
+                        self._claim_split_make(cache_key, cold_ev)
+                        self._hit("split")
+                        prep.streams_alone = bool(streamed_expert_bytes(model_path))
+                        prep.splits.make(prep, why)
             if prep is not None and prep.ready:
                 incoming = self._split_incoming(prep)
             token = building_split.set(prep)
@@ -309,6 +331,7 @@ class _PoolCore:
                             # A re-home's whole load: its split forms
                             # again from the segments it kept.
                             raise
+                        self._claim_split_make(cache_key, cold_ev)
                         self._hit("split")
                         t0 = time.monotonic()
                         prep.splits.make(prep, w.short, w.room_bytes)
@@ -328,10 +351,19 @@ class _PoolCore:
                 if prep is not None:
                     prep.close()
             finally:
-                if drained[0]:
-                    with self._lock:
-                        self._drain_done(drained[0], cache_key)
-                self._release_images(late)
+                try:
+                    if drained[0]:
+                        with self._lock:
+                            self._drain_done(drained[0], cache_key)
+                    self._release_images(late)
+                finally:
+                    if cold_ev[0] is not None:
+                        with self._lock:
+                            cold_map = getattr(self, "_cold_events", None)
+                            if (cold_map is not None
+                                    and cold_map.get(cache_key) is cold_ev[0]):
+                                del cold_map[cache_key]
+                        cold_ev[0].set()
 
     def _prepare_split(self, model_path, model_kind, build_spec, env):
         """The split a cold load of a chat model may take
@@ -344,14 +376,15 @@ class _PoolCore:
         run = rehoming.get()
         if run is not None:
             if run.forming:
-                if self.splits is None:
-                    raise RuntimeError("the cluster stopped")
-                return run.kept
+                with self._lock:
+                    if run.cancelled or self.splits is None or run.kept is None:
+                        raise _RehomeCancelled("the cluster stopped while re-forming")
+                    return run.kept
             return None
         splits = self.splits
         if splits is None:
             return None
-        return splits.prepare(model_path, build_spec, env)
+        return splits.prepare(model_path, build_spec, env, defer_make=True)
 
     @staticmethod
     def _split_incoming(prep) -> int:

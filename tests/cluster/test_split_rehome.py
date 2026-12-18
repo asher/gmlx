@@ -1529,13 +1529,21 @@ def test_rehome_unloads_when_concurrent_pin_changes_cuts(make_node, gguf, monkey
         finally:
             rehoming.reset(tok)
 
-        # close_splits() cancels any active re-home runs.
+        # close_splits() cancels any active re-home runs and closes run.kept hops.
+        closed_hops: list[str] = []
         active = residency_rehome._Run(entry)
+        active.kept = SimpleNamespace(
+            taken=False,
+            hops=(),
+            close=lambda: closed_hops.append("closed"),
+        )
         with m.alpha.pool._lock:
             m.alpha.pool._rehome_runs[entry.cache_key] = active
         try:
-            m.alpha.pool.close_splits()
+            assert m.alpha.pool.close_splits() is True
             assert active.cancelled is True
+            assert active.kept is None
+            assert closed_hops == ["closed"]
         finally:
             with m.alpha.pool._lock:
                 m.alpha.pool._rehome_runs.pop(entry.cache_key, None)

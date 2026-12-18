@@ -1097,3 +1097,42 @@ def test_concurrent_cold_split_acquires_coalesce_on_cache_key(macs, short, monke
     assert results[0] is not None and results[0] is results[1]
     assert results[0].split is not None
 
+
+def test_splits_load_prioritizes_e_coordinator_over_lower_index_peer_error(monkeypatch):
+    from gmlx.cluster import hop as hop_mod
+    from gmlx.cluster import prepare
+    from gmlx.cluster.errors import ClusterRemoteError, Status
+
+    err_room = ClusterRemoteError(Status.E_NO_ROOM, "full", peer="peer1")
+    err_coord = ClusterRemoteError(Status.E_COORDINATOR, "already split", peer="peer2")
+
+    def fake_load(link, **kw):
+        raise err_room if link.peer == "peer1" else err_coord
+
+    monkeypatch.setattr(hop_mod, "load", fake_load)
+    monkeypatch.setattr(hop_mod, "msa_block", lambda path, env=None: None)
+    monkeypatch.setattr(hop_mod, "dtype_block", lambda mt, env=None: "float16")
+    prep = SimpleNamespace(
+        model_path="/fake/tiny.gguf",
+        identity="a" * 64,
+        vision=None,
+        priced=SimpleNamespace(facts={"model_type": "llama"}),
+        env={},
+        rope=None,
+        hops=None,
+    )
+    plan = SimpleNamespace(
+        placements=[
+            SimpleNamespace(node="alpha", start=0, end=2, kv_bytes=1 << 20),
+            SimpleNamespace(node="peer1", start=2, end=3, kv_bytes=1 << 20),
+            SimpleNamespace(node="peer2", start=3, end=4, kv_bytes=1 << 20),
+        ]
+    )
+    links = {
+        "peer1": SimpleNamespace(peer="peer1", bye=lambda: None),
+        "peer2": SimpleNamespace(peer="peer2", bye=lambda: None),
+    }
+    splits = object.__new__(prepare.Splits)
+    got = splits._load(prep, plan, links)
+    assert got == ("peer2", err_coord)
+

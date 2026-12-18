@@ -370,6 +370,16 @@ class RemoteSegmentCache(_BaseCache):
 
     def _child(self, reply: dict, *, batch: bool) -> "RemoteSegmentCache":
         handle = self._handle_of(reply)
+        # If the follower evicted the newly created handle before this reply
+        # went out, its handle appears in reply["evicted"] and Link._take_evicted
+        # already ran before _child bound _HOLDERS. Return an evicted stand-in
+        # without binding _HOLDERS or scheduling a spurious CACHE_FREE.
+        evicted = reply.get("evicted")
+        if isinstance(evicted, list) and handle in evicted:
+            out = RemoteSegmentCache(self.segment, handle=None, batch=batch)
+            out.evicted = True
+            out._note(reply)
+            return out
         out = RemoteSegmentCache(self.segment, handle=handle, batch=batch)
         out._note(reply)
         return out
@@ -518,7 +528,12 @@ class RemoteSegmentCache(_BaseCache):
                                        f"longer holds its source "
                                        f"({Status(e.status).name})") from e
             raise
-        return self._child(reply, batch=False)
+        child = self._child(reply, batch=False)
+        if child.evicted:
+            raise ClusterCacheMiss(
+                "the follower evicted the new prefix snapshot before the clone reply arrived"
+            )
+        return child
 
     def prefix_cache_snapshot(self):
         """Refused with no op: the stand-in's state lives on the follower,

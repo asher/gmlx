@@ -406,14 +406,17 @@ class _Rehome:
             rehoming.reset(token)
             try:
                 try:
-                    if run.kept is not None and not run.kept.taken:
+                    with self._lock:
+                        kept = run.kept
+                        run.kept = None
+                    if kept is not None and not kept.taken:
                         # The whole entry is in place, or the split did
                         # not form again: the split learns, and the peers'
                         # segments unload, as a split's close does both.
                         try:
                             self._rehome_learn(run)
                         finally:
-                            close_split_soon(run.kept)
+                            close_split_soon(kept)
                 finally:
                     self._rehome_over(run)
             finally:
@@ -426,9 +429,10 @@ class _Rehome:
         old plan over the segments kept, this Mac's share taking room from
         nothing. Returns its entry, or None, with one line, when this
         Mac's share does not load either and the model unloads."""
-        if run.cancelled:
-            return None
-        kept = run.kept
+        with self._lock:
+            if run.cancelled or run.kept is None:
+                return None
+            kept = run.kept
         share = int(kept.local.weight_bytes)
         broken = next((h.broken or f"{h.peer}: its link closed" for h in kept.hops
                        if h.broken or h.link.closed), None)

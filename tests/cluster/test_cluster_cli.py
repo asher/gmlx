@@ -1830,3 +1830,90 @@ def test_plan_doc_on_bare_gguf_applies_split_env_and_checks_ambient_kv_bits(
                for r in doc["plan"]["reasons"])
     with pytest.raises(ClusterRefusal, match="KV_BITS"):
         cli.plan_doc(gguf_path, gguf_path, None, ccfg, a.home, cuts=[2])
+
+
+def test_wait_disarms_during_handoff_refuses_none_withdraw_and_cleans_up_on_interrupt(
+        make_node, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from gmlx.cluster import listener as lst_mod
+    from gmlx.config import ClusterCfg
+
+    a = make_node("alpha")
+    ccfg = ClusterCfg(name="alpha", port=8790, bind="loopback", discover=False)
+    monkeypatch.setattr(cli, "_pause", lambda s: None)
+
+    # (a) Handback when withdraw_pending returns None must keep lst disarmed
+    # during bind, stop lst, and never re-arm or flip handed=False.
+    built_listeners: list = []
+    real_listener = lst_mod.Listener
+
+    class _SpyListener(real_listener):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.arm_events: list[str] = []
+            built_listeners.append(self)
+
+        def expect_pairing(self, key, expires, name=None):
+            self.arm_events.append("arm")
+            return super().expect_pairing(key, expires, name=name)
+
+        def disarm_pairing(self):
+            self.arm_events.append("disarm")
+            return super().disarm_pairing()
+
+    monkeypatch.setattr(lst_mod, "Listener", _SpyListener)
+    bind_calls = [0]
+
+    def fake_bind(lst, home, expires, *, retry=False):
+        bind_calls[0] += 1
+        if bind_calls[0] == 1:
+            lst.port_taken = True
+            return False
+        # During handback bind, lst MUST still be disarmed.
+        assert lst._pair_key is None
+        return True
+
+    monkeypatch.setattr(cli, "_bind", fake_bind)
+    monkeypatch.setattr(a.home, "withdraw_pending", lambda key: None)
+    rc = cli._wait(SimpleNamespace(name=None, port=None), a.home, ccfg)
+    assert rc == 1
+    assert built_listeners[-1].arm_events == ["arm", "disarm"]
+    assert cli.GONE in capsys.readouterr().err
+
+    # (b) KeyboardInterrupt during _offer_handed (before the wait loop) withdraws
+    # the pending document so no live pending code leaks on disk.
+    a2 = make_node("beta")
+    bind_calls[0] = 0
+    monkeypatch.setattr(cli, "_bind", lambda lst, home, expires, *, retry=False: (
+        setattr(lst, "port_taken", True) or False
+    ))
+    monkeypatch.setattr(cli, "_offer_handed", lambda *args, **kwargs: (_ for _ in ()).throw(KeyboardInterrupt))
+    rc2 = cli._wait(SimpleNamespace(name=None, port=None), a2.home, ccfg)
+    assert rc2 == 130
+    assert not list((a2.home.path / "pending").glob("*")) if (a2.home.path / "pending").exists() else True
+
+    # (c) lst.pair_error set while stopping is surfaced (exit 1, not 130).
+    a3 = make_node("gamma")
+    monkeypatch.setattr(cli, "_bind", lambda lst, home, expires, *, retry=False: True)
+    monkeypatch.setattr(cli, "_offer", lambda *args, **kwargs: None)
+
+    def interrupt_and_fail(self, timeout=None):
+        self.pair_error = "peers.json write failed"
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_SpyListener, "stop", lambda self, *args, **kwargs: None)
+    real_init = _SpyListener.__init__
+
+    def init_with_err(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        self.paired = SimpleNamespace(
+            wait=lambda timeout=None: interrupt_and_fail(self, timeout),
+            is_set=lambda: False,
+            clear=lambda: None,
+        )
+
+    monkeypatch.setattr(_SpyListener, "__init__", init_with_err)
+    rc3 = cli._wait(SimpleNamespace(name=None, port=None), a3.home, ccfg)
+    assert rc3 == 1
+    assert "peers.json write failed" in capsys.readouterr().err

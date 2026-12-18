@@ -722,9 +722,18 @@ def _bind(lst, home, expires: float, *, retry: bool = False) -> bool:
         if not noted[0]:
             _hold_port(home, lst.port, expires)
             noted[0] = True
-    if lst.start(retry=True, on_bound=note):
-        note()
-        return True
+    started = False
+    try:
+        started = lst.start(retry=True, on_bound=note)
+        if started:
+            note()
+            return True
+    except BaseException:
+        if started:
+            lst.stop()
+        if noted[0]:
+            home.release_port(lst.port)
+        raise
     if noted[0]:
         home.release_port(lst.port)
     return False
@@ -750,32 +759,39 @@ def _wait(a, home, ccfg) -> int:
     # Armed before the port opens, so the other Mac can never connect
     # ahead of it.
     lst.expect_pairing(key, expires, name=alias)
-    handed = not _bind(lst, home, expires)
-    if handed:
-        if not lst.port_taken:
-            print(f"error: {lst.refusal or f'cannot listen on port {port}'}",
-                  file=sys.stderr)
-            return 1
-        # A running listener on this Mac holds the port; hand it the pairing.
-        try:
-            home.write_pending(key, expires, name=alias)
-        except (PairingError, OSError) as e:
-            print(f"error: cannot hand the pairing to the listener on port {port}: {e}",
-                  file=sys.stderr)
-            return 1
-        print(f"Port {port} is in use on this Mac. If gmlx holds it, this pairing goes "
-              "through it. If another program holds it, press Ctrl-C and run again "
-              "with --port.")
-    print(f"pairing code: {code}")
-    print(f"On the other Mac, run: gmlx cluster pair {code}")
-    adv = _offer_handed(lst, home, ccfg, name, port) if handed else \
-        _offer(home, ccfg, name, lst.port, lst.addresses)
-    print(f"Waiting {PAIR_WINDOW_S / 60:.0f} minutes. Ctrl-C stops.", flush=True)
+    adv = None
+    handed = False
+    pending_written = False
     got = None              # the stored peer record, or the text of an error
     stopped = False
     take_over = True
     seen = {"expires": expires}     # the handed document as last read
     try:
+        handed = not _bind(lst, home, expires)
+        if handed:
+            # Disarm the in-memory key while the code is handed to the other
+            # listener so handback cannot pair a second Mac before withdraw.
+            lst.disarm_pairing()
+            if not lst.port_taken:
+                print(f"error: {lst.refusal or f'cannot listen on port {port}'}",
+                      file=sys.stderr)
+                return 1
+            # A running listener on this Mac holds the port; hand it the pairing.
+            try:
+                home.write_pending(key, expires, name=alias)
+            except (PairingError, OSError) as e:
+                print(f"error: cannot hand the pairing to the listener on port {port}: {e}",
+                      file=sys.stderr)
+                return 1
+            pending_written = True
+            print(f"Port {port} is in use on this Mac. If gmlx holds it, this pairing goes "
+                  "through it. If another program holds it, press Ctrl-C and run again "
+                  "with --port.")
+        print(f"pairing code: {code}")
+        print(f"On the other Mac, run: gmlx cluster pair {code}")
+        adv = _offer_handed(lst, home, ccfg, name, port) if handed else \
+            _offer(home, ccfg, name, lst.port, lst.addresses)
+        print(f"Waiting {PAIR_WINDOW_S / 60:.0f} minutes. Ctrl-C stops.", flush=True)
         while got is None and time.time() < expires:
             if not handed:
                 if lst.paired.wait(timeout=0.5):
@@ -789,24 +805,29 @@ def _wait(a, home, ccfg) -> int:
             seen = doc if doc is not None else seen
             if got is None and doc is not None and "claimed" not in doc and take_over \
                     and _bind(lst, home, expires, retry=True):
-                # The listener that held the port is gone: take the code
-                # back and wait on the port here, unless a listener has
-                # claimed it since.
+                # The listener that held the port is gone: withdraw the pending
+                # code while lst is still disarmed, and only re-arm if the code
+                # was still present and unclaimed.
                 doc = home.withdraw_pending(key)
-                if doc is not None and "claimed" in doc:
+                if doc is None or "claimed" in doc:
                     lst.stop()
                     home.release_port(lst.port)
                     take_over = False
-                    got = _outcome(home, doc)
+                    if doc is not None:
+                        seen = doc
+                    got = None if _swept(doc, seen) else _outcome(home, doc)
                     continue
+                lst.expect_pairing(key, expires, name=alias)
                 handed = False
+                pending_written = False
                 print(f"Port {lst.port} is free again; this command waits on it now.")
                 if adv is not None:
                     adv.stop()
+                    adv = None
                 adv = _offer(home, ccfg, name, lst.port, lst.addresses)
     except KeyboardInterrupt:
         stopped = True
-    except PairingError as e:
+    except (PairingError, OSError) as e:
         got = str(e)
     finally:
         if adv is not None:
@@ -815,14 +836,16 @@ def _wait(a, home, ccfg) -> int:
         # Once the port is free, so a server waiting for it binds it.
         home.release_port(lst.port)
     try:
-        if handed and got is None:
+        if pending_written and got is None:
             got = _take_back(home, key, seen)
-        elif handed:
+        elif pending_written:
             home.withdraw_pending(key)
     except PairingError as e:
         got = got or str(e)
     if got is None and lst.paired.is_set():
         got = lst.paired_record          # it paired as this command stopped
+    elif got is None and lst.pair_error:
+        got = lst.pair_error
     if isinstance(got, str):
         print(f"error: {got}", file=sys.stderr)
         return 1

@@ -283,6 +283,16 @@ class Listener:
         self.paired_record = None
         self.pair_error = None
 
+    def disarm_pairing(self) -> None:
+        """Clear the in-memory pairing key while a pairing is handed to another
+        listener so rebinding the port on handback cannot accept a second joiner
+        before the pending document is withdrawn."""
+        with self._pair_lock:
+            self._pair_key = None
+            self._pair_expires = 0.0
+            self._pair_name = None
+            self._pair_taken = self._pair_spent = self._pair_failed = False
+
     def start(self, *, retry: bool = False, targets_ttl_s: float = TARGETS_TTL_S,
               on_bound: Callable[[], object] | None = None) -> bool:
         """Bind and serve. False when the port is taken. A ``retry`` does

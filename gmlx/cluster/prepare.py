@@ -362,11 +362,13 @@ class Splits:
 
     # The settings.
 
-    def prepare(self, model_path, spec, env=None) -> Prepared | None:
+    def prepare(self, model_path, spec, env=None, *,
+                defer_make: bool = False) -> Prepared | None:
         """The split a cold load of ``model_path`` under ``spec`` may take,
         or None when its settings keep it on this Mac. Under ``always`` the
-        split is made now. Raises ClusterRefusal under ``always`` for a
-        setting it cannot split."""
+        split is made now unless ``defer_make`` is true (used by the residency
+        pool to coalesce concurrent cold split makes per cache_key). Raises
+        ClusterRefusal under ``always`` for a setting it cannot split."""
         if not (isinstance(model_path, str) and model_path.endswith(".gguf")):
             return None
         setting = getattr(spec, "cluster", None)
@@ -393,7 +395,7 @@ class Splits:
                         mmproj=None if drop_vision or not mmproj else str(mmproj),
                         paired=bool(getattr(spec, "mmproj_paired", False)),
                         rope=getattr(spec, "rope_scaling", None))
-        if policy == "always":
+        if policy == "always" and not defer_make:
             try:
                 self.make(prep, None)
             except BaseException:
@@ -956,7 +958,15 @@ class Splits:
             t.start()
         for t in threads:
             t.join()
-        bad = next((i for i, e in enumerate(errors) if e is not None), None)
+        # Prioritize Status.E_COORDINATOR over other peer failures so a 3+ Mac
+        # split never ignores a lower-id coordinator and creates split-brain.
+        bad = next(
+            (i for i, e in enumerate(errors)
+             if isinstance(e, ClusterRemoteError) and e.status == Status.E_COORDINATOR),
+            None,
+        )
+        if bad is None:
+            bad = next((i for i, e in enumerate(errors) if e is not None), None)
         if bad is None:
             prep.hops = list(out)
             return None

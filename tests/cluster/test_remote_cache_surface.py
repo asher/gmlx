@@ -640,3 +640,30 @@ def test_remote_segment_cache_extend_sets_batch_true():
     assert a.batch is False
     a.extend(b)
     assert a.batch is True
+
+
+def test_same_reply_evicted_clone_raises_cache_miss_and_does_not_pin_apc():
+    from gmlx.cluster import cache as cache_mod
+
+    seg = FakeSegment()
+    live = _live(seg, 32)
+    real_cache_op = seg.cache_op
+    evicted_handles: list[int] = []
+
+    def evict_in_same_reply(op, handles=(), meta=None):
+        rep = real_cache_op(op, handles, meta)
+        if op == Op.CACHE_CLONE:
+            evicted_handles.append(rep["handle"])
+            rep = {**rep, "evicted": [rep["handle"]]}
+        return rep
+
+    seg.cache_op = evict_in_same_reply
+    with pytest.raises(ClusterCacheMiss, match="evicted"):
+        live[2].prefix_cache_clone()
+    assert evicted_handles
+    # The evicted handle must not be registered in _HOLDERS.
+    with cache_mod._HOLDERS_LOCK:
+        assert (cache_mod._Same(seg), evicted_handles[-1]) not in cache_mod._HOLDERS
+    man = apc.APCManager(num_blocks=8, block_size=16)
+    assert man.store_exact_cache(list(range(32)), live) is False
+    assert not man._exact_cache

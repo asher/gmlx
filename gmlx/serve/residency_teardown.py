@@ -43,6 +43,11 @@ class _Teardown:
         with self._lock:
             self._cancel_rehomes()
             splits = []
+            for run in self._rehome_runs.values():
+                kept = run.kept
+                if kept is not None and not kept.taken:
+                    run.kept = None
+                    splits.append(kept)
             for e in self._entries.values():
                 if e.split is None or e.split.closed:
                     continue
