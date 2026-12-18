@@ -192,12 +192,14 @@ def test_reaper_keeps_a_chat_model_held_by_a_job_outside_the_requests():
     pre = pool.acquire("/m/pre.gguf", None, "auto", ttl=900)
     preload = residency._BusyHold(pool, pre)
     pool.mark_retained(preload)
+    assert pre.busy == 1 and pre.retained == 1
     clock.t = 1000 + 901
     assert pool.reap_idle() == ["/m/pre.gguf"]
     assert teardowns == ["/m/pre.gguf"]
     pool.release(up)
     assert pool.reap_idle() == ["/m/up.gguf"]
-    assert preload._entry is pre
+    # Retained preload hold was alive through reap_idle and dropped on teardown.
+    assert preload._entry is None
 
 
 def test_reaper_skips_within_ttl():

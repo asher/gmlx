@@ -429,15 +429,12 @@ def stop_cluster() -> None:
         node.stop()
 
 
-def _start(cfg, *, live: bool | None = None, gen: int | None = None) -> None:
+def _start(cfg, *, live: bool | None = None) -> None:
     global _NODE, _OFF, _RECHECK
     from gmlx.serve import bridge_vlm as serving
 
     with _NODE_LOCK:
-        if gen is None:
-            gen = _START_GEN
-        elif _START_GEN != gen:
-            return
+        gen = _START_GEN
     pool = getattr(importlib.import_module(_SERVER), "_kq_residency_pool", None)
     if pool is None:
         return
@@ -467,6 +464,16 @@ def _start(cfg, *, live: bool | None = None, gen: int | None = None) -> None:
     _OFF = None
     if getattr(node, "off", None) is None:
         _ask_local_network(cfg.cluster)
+
+
+def _start_lifespan(cfg, live: bool | None, gen: int) -> None:
+    """Wrapper for lifespan startup that skips ``_start`` if ``stop_cluster``
+    already ran while this thread waited to enter, without changing ``_start``'s
+    signature."""
+    with _NODE_LOCK:
+        if _START_GEN != gen:
+            return
+    _start(cfg, live=live)
 
 
 def _ask_local_network(ccfg) -> None:
@@ -676,7 +683,7 @@ def prepare_cluster(cfg, *, off: bool = False) -> None:
                 if on:
                     with _NODE_LOCK:
                         start_gen = _START_GEN
-                    await asyncio.to_thread(_start, cfg, live=_FOLLOW, gen=start_gen)
+                    await asyncio.to_thread(_start_lifespan, cfg, _FOLLOW, start_gen)
                     if _NODE is not None and _NODE.reason() is None:
                         # In the log, where the menu bar's start finds it.
                         await asyncio.to_thread(_note_app_keys, cfg, cfg.cluster, _KEYS_WHY_START)

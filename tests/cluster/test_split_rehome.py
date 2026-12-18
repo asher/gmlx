@@ -1646,14 +1646,23 @@ def test_prepared_close_serializes_and_waits_for_inflight_unload():
     prep = Prepared(splits=splits, model_path="/m.gguf", identity="a" * 64,
                     policy="always", pins=None, priced=None, plan=None,
                     hops=[_SlowHop()])
+    second_waiting = threading.Event()
     second_done = threading.Event()
+    real_wait = prep._closed.wait
+
+    def spy_wait(timeout=None):
+        second_waiting.set()
+        return real_wait(timeout)
+
+    prep._closed.wait = spy_wait
     t1 = threading.Thread(target=prep.close)
     t2 = threading.Thread(target=lambda: (prep.close(), second_done.set()))
     t1.start()
     assert entered.wait(10)
     t2.start()
-    # Second caller must wait for t1's unload rather than returning early.
-    assert not second_done.wait(0.05)
+    # Second caller must enter _closed.wait() rather than returning early.
+    assert second_waiting.wait(10)
+    assert not second_done.is_set()
     assert unloads == ["start"]
     release.set()
     t1.join(10)
