@@ -1062,3 +1062,25 @@ def test_wide_pack_tiles_matches_argsort_fallback(monkeypatch):
     want_glu = _f32(es.wide_glu(blk.switch_mlp, x, inds))
     assert all(np.array_equal(g, w) for g, w in zip(got_block, want_block))
     assert np.array_equal(got_glu, want_glu)
+
+
+def test_down_leaf_omits_tile_maps_for_kq_060_when_no_store_attached(monkeypatch):
+    """On mlx-kquant 0.6.0 (no tile_maps kwarg on KQuantSwitchLinear.__call__),
+    _StoreDownSwitchLinear's no-store branch must not forward tile_maps."""
+    from mlx_kquant.nn import KQuantSwitchLinear
+
+    seen = []
+
+    def kq060_call(self, x, indices, sorted_indices=False, x_rows=None):
+        seen.append((sorted_indices, x_rows))
+        return x
+
+    monkeypatch.setattr(KQuantSwitchLinear, "__call__", kq060_call)
+    monkeypatch.setattr(KQuantSwitchLinear, "takes_tile_maps", False, raising=False)
+    leaf = es._down_leaf_class().__new__(es._down_leaf_class())
+    x = mx.zeros((2, 1, 4))
+    idx = mx.zeros((2,), dtype=mx.uint32)
+    out = leaf(x, idx, sorted_indices=True)
+    assert out is x and seen == [(True, None)]
+    out2 = leaf(x, idx, sorted_indices=True, tile_maps={})
+    assert out2 is x and seen == [(True, None), (True, None)]

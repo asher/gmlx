@@ -247,9 +247,9 @@ def test_prefill_row_map_matches_the_sorted_copy(concat, batch, monkeypatch):
     mapped = []
     real = KQuantSwitchLinear._sorted_expert_gemm
 
-    def spy(self, x, indices, x_rows=None, tile_maps=None):
+    def spy(self, x, indices, x_rows=None, *args, **kw):
         mapped.append(x_rows is not None)
-        return real(self, x, indices, x_rows, tile_maps=tile_maps)
+        return real(self, x, indices, x_rows, *args, **kw)
 
     monkeypatch.setattr(KQuantSwitchLinear, "_sorted_expert_gemm", spy)
     y_map = model.experts(x, inds, scores)
@@ -288,9 +288,9 @@ def test_the_sorted_copy_is_the_default_on_q4_k_and_q6_k(
     seen = []
     real = KQuantSwitchLinear._sorted_expert_gemm
 
-    def spy(self, x, indices, x_rows=None, tile_maps=None):
+    def spy(self, x, indices, x_rows=None, *args, **kw):
         seen.append(x_rows is not None)
-        return real(self, x, indices, x_rows, tile_maps=tile_maps)
+        return real(self, x, indices, x_rows, *args, **kw)
 
     monkeypatch.setattr(KQuantSwitchLinear, "_sorted_expert_gemm", spy)
     gates = 1 if concat else 2

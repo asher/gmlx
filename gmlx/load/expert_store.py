@@ -330,9 +330,15 @@ def _down_leaf_class():
                      tile_maps=None):
             st = self.__dict__.get("_kq_down_store")
             if st is None:
+                kw = (
+                    {"tile_maps": tile_maps}
+                    if tile_maps is not None
+                    and getattr(KQuantSwitchLinear, "takes_tile_maps", False)
+                    else {}
+                )
                 return super().__call__(
                     x, indices, sorted_indices=sorted_indices, x_rows=x_rows,
-                    tile_maps=tile_maps)
+                    **kw)
             if (not sorted_indices or indices.ndim != 1 or x_rows is not None
                     or x.size != indices.size * x.shape[-1]
                     or mx.default_device() != mx.gpu):
