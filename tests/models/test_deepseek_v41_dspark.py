@@ -235,7 +235,11 @@ def test_mtp_load_dspark_rejects_bad_metadata(monkeypatch):
     )
     with pytest.raises(
         ValueError,
-        match=r"dspark\.target_layer_ids.*dspark\.noise_token_id.*re-run the converter",
+        match=(
+            r"dspark\.target_layer_ids.*dspark\.noise_token_id"
+            r".*dflash\.target_layers.*tokenizer\.ggml\.mask_token_id"
+            r".*--no-mtp"
+        ),
     ):
         mtp_load._load_deepseek41_dspark_drafter("missing.gguf", object(), cfg)
 
@@ -250,7 +254,10 @@ def test_mtp_load_dspark_rejects_bad_metadata(monkeypatch):
             "dspark.noise_token_id": 63,
         },
     )
-    with pytest.raises(ValueError, match=r"dspark\.block_size.*1\.\.5"):
+    with pytest.raises(
+        ValueError,
+        match=r"dflash\.block_size or dspark\.block_size.*1\.\.5.*--no-mtp",
+    ):
         mtp_load._load_deepseek41_dspark_drafter("wide.gguf", object(), cfg)
 
     # Direct constructor also refuses block_size outside 2..MTP_UNDO_WIDTH.
@@ -275,7 +282,10 @@ def test_mtp_load_dspark_rejects_bad_metadata(monkeypatch):
             "dspark.noise_token_id": 63,
         },
     )
-    with pytest.raises(ValueError, match=r"dspark\.target_layer_ids.*strictly increasing"):
+    with pytest.raises(
+        ValueError,
+        match=r"dspark\.target_layer_ids.*dflash\.target_layers.*strictly increasing.*--no-mtp",
+    ):
         mtp_load._load_deepseek41_dspark_drafter("neg.gguf", object(), cfg)
 
 
@@ -681,14 +691,15 @@ def test_dspark_stage_direct_replay_counted_and_fused_append(monkeypatch):
     mx.eval(drafter.draft_block(bonus, hid[:, -1:], None, 5, None, greedy=True))
     assert vars(drafter).get("_stage_records") is not st_tied
 
-    # Weight swap on a stage releases held stage records on next call.
+    # Weight swap on a stage's switch_mlp releases held stage records on next call.
     for _ in range(3):
         mx.eval(drafter.draft_block(bonus, hid[:, -1:], None, 5, None, greedy=True))
     assert vars(drafter).get("_stage_records") is not None
-    drafter.stages[0].block.ffn._kq_weights_swapped = True
+    stage_sw = drafter.stages[0].block.ffn.switch_mlp
+    stage_sw._kq_weights_swapped = True
     mx.eval(drafter.draft_block(bonus, hid[:, -1:], None, 5, None, greedy=True))
     assert vars(drafter).get("_stage_records") is None
-    drafter.stages[0].block.ffn._kq_weights_swapped = False
+    stage_sw._kq_weights_swapped = False
 
 
 def test_deepseek_v41_repeatable_rollback_past_sliding_window():

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Asher Feldman
-"""Unit tests for opt-in-only Round 2 features (all strictly off by default):
+"""Unit tests for opt-in-only features (all strictly off by default):
 - GMLX_DS41_INDEXER_KV_Q8: 8-bit quantized indexer key pool
 - GMLX_SPEC_TYPICAL_ACCEPT: Medusa typical speculative acceptance
 """

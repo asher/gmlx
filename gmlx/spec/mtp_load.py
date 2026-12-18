@@ -2469,10 +2469,11 @@ def _load_deepseek41_dspark_drafter(
     max_draft_len = MTP_UNDO_WIDTH - 1
     if not 1 <= draft_len <= max_draft_len:
         raise ValueError(
-            f"{draft_gguf_path}: expected dspark.block_size in "
-            f"1..{max_draft_len} (verify depth 2..{MTP_UNDO_WIDTH}), got "
-            f"{draft_len}; use a DeepSeek-V4.1 DSpark drafter with "
-            f"block_size in 1..{max_draft_len} or re-convert it"
+            f"{draft_gguf_path}: expected block_size (dflash.block_size or "
+            f"dspark.block_size) in 1..{max_draft_len} (verify depth "
+            f"2..{MTP_UNDO_WIDTH}), got {draft_len}; pass a DeepSeek-V4.1 "
+            f"DSpark drafter with block_size in 1..{max_draft_len} or run "
+            "with --no-mtp"
         )
     layer_ids = tuple(
         int(i) for i in (_dspark_meta(meta, "target_layer_ids") or ())
@@ -2482,8 +2483,9 @@ def _load_deepseek41_dspark_drafter(
         raise ValueError(
             f"{draft_gguf_path}: expected dspark.target_layer_ids and "
             "dspark.noise_token_id metadata (or dflash.target_layers and "
-            "dflash.mask_token_id), found missing keys; re-run the converter "
-            "or pass a DeepSeek-V4.1 DSpark drafter GGUF"
+            "tokenizer.ggml.mask_token_id), found missing keys; re-run the "
+            "converter, pass a DeepSeek-V4.1 DSpark drafter GGUF, or run "
+            "with --no-mtp"
         )
     target_args = ModelArgs.from_dict(target_config_dict)
     n_target = int(target_args.num_hidden_layers)
@@ -2493,9 +2495,10 @@ def _load_deepseek41_dspark_drafter(
         or layer_ids[-1] >= n_target
     ):
         raise ValueError(
-            f"{draft_gguf_path}: expected dspark.target_layer_ids strictly "
-            f"increasing in [0, {n_target}), got {layer_ids}; check that the "
-            "drafter matches this DeepSeek-V4.1 target or re-run the converter"
+            f"{draft_gguf_path}: expected dspark.target_layer_ids (or "
+            f"dflash.target_layers) strictly increasing in [0, {n_target}), "
+            f"got {layer_ids}; check that the drafter matches this "
+            "DeepSeek-V4.1 target or run with --no-mtp"
         )
 
     n_exp = read_int(meta, "dflash.expert_count") or target_args.n_routed_experts

@@ -633,27 +633,104 @@ def test_streamed_model_declines_records_without_blocking_sibling(recs):
     assert recs.STATS["replayed"] > 0
     assert "_ds41_records" in vars(resident.model)
 
-    # Streamed model (marked via _kq_cpu_only on an MoE block) runs plain
-    # without touching the sibling resident model's replay.
-    streamed.model.layers[0].ffn._kq_cpu_only = True
+    # Streamed model (marked via _kq_cpu_only on switch_mlp, matching
+    # expert_streaming.py) runs plain without touching the sibling resident
+    # model's replay.
+    streamed_sw = streamed.model.layers[0].ffn.switch_mlp
+    resident_sw = resident.model.layers[0].ffn.switch_mlp
+    streamed_sw._kq_cpu_only = True
     _decode(streamed, ids, 16, 1)
     assert "_ds41_records" not in vars(streamed.model)
 
     # _kq_cpu_only=False does not falsely disable records.
-    resident.model.layers[0].ffn._kq_cpu_only = False
+    resident_sw._kq_cpu_only = False
     replayed_before = recs.STATS["replayed"]
     _decode(resident, ids, 16, 1)
     assert recs.STATS["replayed"] > replayed_before
 
-    # Non-plain _CPUOffload call declines and releases records.
-    resident.model.layers[0].ffn._kq_plain_call = lambda _n: False
+    # Non-plain _CPUOffload call on switch_mlp declines and releases records.
+    resident_sw._kq_plain_call = lambda _n: False
     _decode(resident, ids, 16, 1)
     assert "_ds41_records" not in vars(resident.model)
-    del resident.model.layers[0].ffn._kq_plain_call
+    del resident_sw._kq_plain_call
 
-    # Swapping weights on the resident model itself releases its records.
+    # Swapping weights on switch_mlp releases held records on the next call.
     _decode(resident, ids, 16, 1)
     assert "_ds41_records" in vars(resident.model)
-    resident.model.layers[0].ffn._kq_weights_swapped = True
+    resident_sw._kq_weights_swapped = True
     _decode(resident, ids, 16, 1)
     assert "_ds41_records" not in vars(resident.model)
+
+
+def test_layers_streamed_or_swapped_checks_switch_mlp():
+    """Pure-Python guard test (runs in CPU CI): every streaming or weight-swap
+    flag stamped on ffn.switch_mlp (where expert_streaming and feeder_common
+    place them) disables records while a clean switch_mlp stays allowed."""
+    from types import SimpleNamespace
+
+    class _OffloadSwitch(nn.Module):
+        def _kq_plain_call(self, n_tokens: int) -> bool:
+            return n_tokens <= 2
+
+    def _layers(sw=None):
+        switch_mlp = nn.Module() if sw is None else sw
+        ffn = SimpleNamespace(switch_mlp=switch_mlp)
+        return [SimpleNamespace(ffn=ffn)], switch_mlp
+
+    layers, sw = _layers()
+    entries = records._stream_entries(layers)
+    assert not records._layers_streamed_or_swapped(layers, 1)
+    assert not records._stream_entries_blocked(entries, 1)
+
+    for attr, val in (
+        ("_kq_cpu_only", True),
+        ("_kq_weights_swapped", True),
+        ("_kq_feeder", object()),
+        ("_kq_decode_feeder", object()),
+        ("_kq_stacks_unmapped", {"gate": ("a.gguf", "g", (1,), None)}),
+    ):
+        object.__setattr__(sw, attr, val)
+        assert records._layers_streamed_or_swapped(layers, 1), attr
+        assert records._stream_entries_blocked(entries, 1), attr
+        delattr(sw, attr)
+        assert not records._layers_streamed_or_swapped(layers, 1), attr
+        assert not records._stream_entries_blocked(entries, 1), attr
+
+    # Dict-stored _kq_stacks_unmapped on an nn.Module is caught too.
+    sw._kq_stacks_unmapped = {"gate": ("a.gguf", "g", (1,), None)}
+    assert records._layers_streamed_or_swapped(layers, 1)
+    assert records._stream_entries_blocked(entries, 1)
+    del sw["_kq_stacks_unmapped"]
+    assert not records._stream_entries_blocked(entries, 1)
+
+    # False _kq_cpu_only / _kq_weights_swapped keep records enabled.
+    sw._kq_cpu_only = False
+    sw._kq_weights_swapped = False
+    assert not records._layers_streamed_or_swapped(layers, 1)
+    assert not records._stream_entries_blocked(entries, 1)
+
+    # Subclass _kq_plain_call (matching _CPUOffload) gates by token count.
+    off_layers, off_sw = _layers(_OffloadSwitch())
+    off_entries = records._stream_entries(off_layers)
+    assert not records._layers_streamed_or_swapped(off_layers, 2)
+    assert not records._stream_entries_blocked(off_entries, 2)
+    assert records._layers_streamed_or_swapped(off_layers, 4)
+    assert records._stream_entries_blocked(off_entries, 4)
+
+    # Instance _kq_plain_call shadows class method and restores it on delete.
+    off_sw._kq_plain_call = lambda _n: True
+    assert not records._stream_entries_blocked(off_entries, 4)
+    shadow_entries = records._stream_entries(off_layers)
+    assert not records._stream_entries_blocked(shadow_entries, 4)
+    del off_sw._kq_plain_call
+    assert records._stream_entries_blocked(off_entries, 4)
+    assert records._stream_entries_blocked(shadow_entries, 4)
+
+    # In-place __class__ wrap (matching expert_streaming.py) is detected on
+    # cached entries without rebuilding them.
+    wrap_layers, wrap_sw = _layers()
+    wrap_entries = records._stream_entries(wrap_layers)
+    assert not records._stream_entries_blocked(wrap_entries, 4)
+    wrap_sw.__class__ = _OffloadSwitch
+    assert not records._stream_entries_blocked(wrap_entries, 2)
+    assert records._stream_entries_blocked(wrap_entries, 4)

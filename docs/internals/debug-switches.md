@@ -342,7 +342,7 @@ fusions.
 | `GMLX_DS41_HC_FUSED=0` | Run DeepSeek-V4.1 hyper-connection cycles op by op instead of on the fused kernels. |
 | `GMLX_DS41_QAT_FUSED=0` | Run DeepSeek-V4.1 quantization round trips as compiled op chains instead of one kernel each. Output is bit-identical. |
 | `GMLX_DS41_SPARSE_KERNEL=0` | Run DeepSeek-V4.1 decode attention as a gather and op chain instead of `sdpa_sparse_decode`. |
-| `GMLX_DS41_NAX_SPARSE_DECODE` | Force DeepSeek-V4.1 window-only and small-pool decode steps onto (`1`) or off (`0`) `sdpa_sparse_decode`. Unset uses NAX availability. |
+| `GMLX_DS41_NAX_SPARSE_DECODE` | Force DeepSeek-V4.1 window-only and small-pool decode, verify and DSpark stage steps up to 16 rows onto (`1`) or off (`0`) `sdpa_sparse_decode`. Unset uses NAX. |
 | `GMLX_DS41_SPARSE_KERNEL_BLOCK=N` | Set the queries per `sdpa_sparse_decode` call in a DeepSeek-V4.1 prefill. `0` keeps prefill blocks on the op chain. |
 | `GMLX_DS41_SPARSE_PREFILL=0` | Run DeepSeek-V4.1 prefill attention as `sdpa_sparse_decode` query blocks instead of one `sdpa_sparse_prefill` call per layer. |
 | `GMLX_DS41_INDEXER_DECODE=0` | Compute DeepSeek-V4.1 decode indexer scores on the inline op chain instead of the fused kernel. |

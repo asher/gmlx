@@ -98,6 +98,66 @@ def invalidate() -> None:
     _EPOCH[0] += 1
 
 
+def _bind_cls_plain_call(mod, cls):
+    raw = getattr(cls, "_kq_plain_call", None)
+    if raw is None:
+        return None
+    bind = getattr(raw, "__get__", None)
+    bound = bind(mod, cls) if bind is not None else raw
+    return bound if callable(bound) else None
+
+
+def _mod_streamed_or_swapped(mod, d, is_dict: bool, cls, cls_pc, n_tokens: int) -> bool:
+    if (
+        d.get("_kq_cpu_only")
+        or d.get("_kq_weights_swapped")
+        or d.get("_kq_feeder") is not None
+        or d.get("_kq_decode_feeder") is not None
+        or d.get("_kq_stacks_unmapped") is not None
+        or (is_dict and dict.get(mod, "_kq_stacks_unmapped") is not None)
+    ):
+        return True
+    if type(mod) is not cls:
+        pc = getattr(mod, "_kq_plain_call", None)
+    elif "_kq_plain_call" in d:
+        pc = d["_kq_plain_call"]
+    else:
+        pc = cls_pc
+    return pc is not None and callable(pc) and not pc(n_tokens)
+
+
+def _stream_entries(layers):
+    """Cached per-module descriptors for each layer's MoE block (``ffn`` and
+    ``ffn.switch_mlp``). Reading instance dicts avoids
+    ``mlx.nn.Module.__getattr__`` misses on every decode step."""
+    entries = []
+    for layer in layers:
+        ffn = getattr(layer, "ffn", None)
+        if ffn is None:
+            continue
+        for mod in (ffn, getattr(ffn, "switch_mlp", None)):
+            if mod is None:
+                continue
+            cls = type(mod)
+            entries.append((
+                mod,
+                vars(mod),
+                isinstance(mod, dict),
+                cls,
+                _bind_cls_plain_call(mod, cls),
+            ))
+    return tuple(entries)
+
+
+def _stream_entries_blocked(entries, n_tokens: int) -> bool:
+    """True when any cached MoE block marks streaming, weight swapping, or
+    a non-plain ``_CPUOffload`` call at ``n_tokens``."""
+    for mod, d, is_dict, cls, cls_pc in entries:
+        if _mod_streamed_or_swapped(mod, d, is_dict, cls, cls_pc, n_tokens):
+            return True
+    return False
+
+
 def _layers_streamed_or_swapped(layers, n_tokens: int) -> bool:
     """True when any layer's MoE block streams experts, swaps weights, or
     runs a non-plain ``_CPUOffload`` route at ``n_tokens``."""
@@ -108,16 +168,15 @@ def _layers_streamed_or_swapped(layers, n_tokens: int) -> bool:
         for mod in (ffn, getattr(ffn, "switch_mlp", None)):
             if mod is None:
                 continue
-            if (
-                getattr(mod, "_kq_cpu_only", False)
-                or getattr(mod, "_kq_weights_swapped", False)
-                or getattr(mod, "_kq_feeder", None) is not None
-                or getattr(mod, "_kq_decode_feeder", None) is not None
-                or getattr(mod, "_kq_stacks_unmapped", None) is not None
+            cls = type(mod)
+            if _mod_streamed_or_swapped(
+                mod,
+                vars(mod),
+                isinstance(mod, dict),
+                cls,
+                _bind_cls_plain_call(mod, cls),
+                n_tokens,
             ):
-                return True
-            plain_call = getattr(mod, "_kq_plain_call", None)
-            if callable(plain_call) and not plain_call(n_tokens):
                 return True
     return False
 
@@ -210,8 +269,8 @@ def _same(leaves) -> bool:
 
 
 def _table(model):
-    """(records by layout, MoE control dicts), cleared when the epoch
-    moves or any frozen array/module is replaced."""
+    """(records by layout, MoE control dicts, MoE stream entries), cleared
+    when the epoch moves or any frozen array/module is replaced."""
     layers = model.layers
     heads = (model.norm,)
     recs = vars(model).get("_ds41_records")
@@ -225,6 +284,7 @@ def _table(model):
         if recs is not None:
             _release(recs[1])
         dicts = [d for layer in layers for d in control_dicts(layer.ffn)]
+        stream_entries = _stream_entries(layers)
         recs = (
             _EPOCH[0],
             RecordTable(_release),
@@ -232,9 +292,10 @@ def _table(model):
             layers,
             dicts,
             heads,
+            stream_entries,
         )
         object.__setattr__(model, "_ds41_records", recs)
-    return recs[1], recs[4]
+    return recs[1], recs[4], recs[6]
 
 
 @mx.compile
@@ -865,14 +926,6 @@ def run(
     """Run ``DeepseekV41Model`` layers through kq records, or return None
     when the plain fused walk must run."""
     B, L, H = h.shape[0], h.shape[1], h.shape[2]
-    layers = model.layers
-    if getattr(model, "_kq_streaming", False) or _layers_streamed_or_swapped(
-        layers, B * L
-    ):
-        recs = vars(model).pop("_ds41_records", None)
-        if recs is not None:
-            _release(recs[1])
-        return None
     if (
         B < 1
         or L < 1
@@ -881,6 +934,16 @@ def run(
         or model.training
         or mx.default_device() != mx.gpu
         or not mx.metal.is_available()
+    ):
+        return None
+    layers = model.layers
+    if vars(model).get("_kq_streaming"):
+        recs = vars(model).pop("_ds41_records", None)
+        if recs is not None:
+            _release(recs[1])
+        return None
+    if vars(model).get("_ds41_records") is None and _layers_streamed_or_swapped(
+        layers, B * L
     ):
         return None
     if isinstance(offset, int):
@@ -900,7 +963,11 @@ def run(
         for layer in layers
     ):
         return None
-    table, dicts = _table(model)
+    table, dicts, stream_entries = _table(model)
+    if _stream_entries_blocked(stream_entries, B * L):
+        vars(model).pop("_ds41_records", None)
+        _release(table)
+        return None
     if controls_on(dicts):
         return None
     need_idx = _need_indexer(model, cache, L)

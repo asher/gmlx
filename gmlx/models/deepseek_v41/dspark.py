@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 import math
+import operator
 import os
 from dataclasses import dataclass
 from typing import Any, List, Optional
@@ -2149,12 +2150,6 @@ class DeepseekV41DSparkDrafter(nn.Module):
         from gmlx.stream.moe_experts import control_dicts, controls_on
 
         v41_rec = v41._records
-        n_rows = int(x.shape[0]) * int(x.shape[1])
-        if getattr(self, "_kq_streaming", False) or v41_rec._layers_streamed_or_swapped(
-            [s.block for s in self.stages], n_rows
-        ):
-            self._release_stage_records()
-            return None
         batched = self._is_batched()
         if (
             self.training
@@ -2165,13 +2160,23 @@ class DeepseekV41DSparkDrafter(nn.Module):
             or not self.stages
             or len(self._cache) != len(self.stages)
             or (batched and counted is not None)
-            or any(
-                has_lora(s.block)
-                or s.block.ffn.gate.hash
-                or s.block.attn.sharding_group is not None
-                or s.block.ffn.sharding_group is not None
-                for s in self.stages
-            )
+        ):
+            return None
+        if vars(self).get("_kq_streaming"):
+            self._release_stage_records()
+            return None
+        n_rows = int(x.shape[0]) * int(x.shape[1])
+        blocks = [s.block for s in self.stages]
+        if vars(self).get("_stage_records") is None and (
+            v41_rec._layers_streamed_or_swapped(blocks, n_rows)
+        ):
+            return None
+        if any(
+            has_lora(b)
+            or b.ffn.gate.hash
+            or b.attn.sharding_group is not None
+            or b.ffn.sharding_group is not None
+            for b in blocks
         ):
             return None
 
@@ -2211,7 +2216,6 @@ class DeepseekV41DSparkDrafter(nn.Module):
                 pos_at = mx.array(off0, dtype=mx.int32)
 
         epoch = v41_rec._EPOCH[0]
-        blocks = [s.block for s in self.stages]
         lm_head = self._lm_head_fn
         head_mod = (
             lm_head
@@ -2224,9 +2228,12 @@ class DeepseekV41DSparkDrafter(nn.Module):
             else (self.norm,)
         )
         state = vars(self).get("_stage_records")
+        blocks_t = tuple(blocks)
         if (
             state is None
             or state[0] != epoch
+            or len(state[7]) != len(blocks_t)
+            or not all(map(operator.is_, state[7], blocks_t))
             or not _same_lm_head(state[5], lm_head)
             or not v41_rec._same(state[2])
         ):
@@ -2234,6 +2241,7 @@ class DeepseekV41DSparkDrafter(nn.Module):
                 self._release_table(state[1])
             dicts = [d for b in blocks for d in control_dicts(b.ffn)]
             leaves = v41_rec._leaves(blocks, heads)
+            stream_entries = v41_rec._stream_entries(blocks)
             state = (
                 epoch,
                 RecordTable(self._release_table),
@@ -2241,9 +2249,14 @@ class DeepseekV41DSparkDrafter(nn.Module):
                 dicts,
                 set(),
                 lm_head,
+                stream_entries,
+                blocks_t,
             )
             object.__setattr__(self, "_stage_records", state)
-        _, table, _, dicts, checked, _ = state
+        _, table, _, dicts, checked, _, stream_entries, _ = state
+        if v41_rec._stream_entries_blocked(stream_entries, n_rows):
+            self._release_stage_records()
+            return None
         if controls_on(dicts):
             return None
 
