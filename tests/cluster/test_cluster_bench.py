@@ -889,9 +889,9 @@ def test_bench_out_cleans_up_temp_file_on_replace_failure(monkeypatch, tmp_path,
     assert leftover == []
 
 
-# Medium #25: _Pinner.settle compares learn/bench flags so an arm matching an
-# existing user pin is restored on timeout/Ctrl-C and refused when never applied;
-# _restore prints its curl hint even if settle() fails against an unreachable server.
+# _Pinner.settle compares learn/bench flags so an arm matching an existing
+# user pin is restored on timeout/Ctrl-C and refused when never applied;
+# _restore prints its curl hint even if settle() fails or is interrupted.
 
 def test_pinner_settle_tracks_bench_flags_and_restore_prints_curl_when_unreachable():
     before = {"nodes": ["alpha", "beta"], "cuts": [2]}
@@ -961,12 +961,24 @@ def test_pinner_settle_tracks_bench_flags_and_restore_prints_curl_when_unreachab
         with pytest.raises(B.BenchError, match="server down"):
             B._restore(pinner3, before, hints.append)
         assert any("curl -X POST" in line and "/v1/cluster/pin" in line for line in hints)
+
+        # KeyboardInterrupt during the second settle() after send(before) fails
+        # while unsure must also print the manual curl restore hint.
+        pinner4 = B._Pinner(api, "tiny", before, wait=0.0, say=say_lines.append)
+        pinner4.moved = True
+        pinner4.last_state = B._pin_state(arm_pin, extra)
+        api.post = _drop_before_arrival
+        B._plan = lambda _api, _model: (_ for _ in ()).throw(KeyboardInterrupt)
+        hints_kb: list[str] = []
+        with pytest.raises(KeyboardInterrupt):
+            B._restore(pinner4, before, hints_kb.append)
+        assert any("curl -X POST" in line and "/v1/cluster/pin" in line for line in hints_kb)
     finally:
         B._plan = orig_plan
 
 
-# Medium #26: --save-profile refuses a prefill-only (--max-tokens 1, 0 decode
-# steps) run so it does not overwrite a valid saved profile on disk.
+# --save-profile refuses a prefill-only (--max-tokens 1, 0 decode steps) run
+# so it does not overwrite a valid saved profile on disk.
 
 def test_save_profile_refuses_prefill_only_max_tokens_one_run(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))

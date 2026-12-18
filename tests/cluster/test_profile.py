@@ -812,7 +812,7 @@ def test_profile_load_refuses_symlinks_and_oversized_files_and_save_is_private(t
     assert profile.load(home, IDENT) is None
 
 
-# Low: profile.merge does not set changed=True when no valid measurement folds,
+# profile.merge does not set changed=True when no valid measurement folds,
 # and _clean_node / bench.profile_doc drop orphan prefill_fixed_s when
 # prefill_layer_s is absent or invalid.
 

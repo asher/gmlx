@@ -1155,3 +1155,54 @@ def test_lifespan_startup_failure_after_start_stops_cluster(tmp_path, monkeypatc
         app.router.lifespan_context = original
     assert stopped == ["stopped"]
     assert sc.node() is None
+
+
+def test_lifespan_cancellation_during_start_stops_inflight_node(tmp_path, monkeypatch):
+    import asyncio
+    import importlib
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    node_stopped = threading.Event()
+    prompted: list[bool] = []
+
+    class _SlowNode:
+        off = None
+
+        def reason(self):
+            return None
+
+        def stop(self):
+            node_stopped.set()
+
+    def slow_start_cluster(*a, **k):
+        entered.set()
+        assert release.wait(10)
+        return _SlowNode()
+
+    monkeypatch.setattr(importlib.import_module(sc._SERVER), "_kq_residency_pool",
+                        object(), raising=False)
+    monkeypatch.setattr(sc, "start_cluster", slow_start_cluster)
+    monkeypatch.setattr(sc, "_ask_local_network", lambda ccfg: prompted.append(True))
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
+    original = app.router.lifespan_context
+    try:
+        sc.prepare_cluster(_cfg(tmp_path, enabled=True))
+
+        async def run():
+            ctx = app.router.lifespan_context(app)
+            task = asyncio.create_task(ctx.__aenter__())
+            assert await asyncio.to_thread(entered.wait, 10)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release.set()
+            assert await asyncio.to_thread(node_stopped.wait, 10)
+
+        asyncio.run(run())
+    finally:
+        app.router.lifespan_context = original
+        sc.stop_cluster()
+    assert sc.node() is None
+    assert prompted == []

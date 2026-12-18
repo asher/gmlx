@@ -473,7 +473,7 @@ def test_interface_addrs_rejects_flags_and_parse_ifconfig_scopes_to_interface(mo
     assert parsed.ipv6_link_local == ("fe80::2%bridge0",)
 
 
-# Medium #28: parse_addresses drops addresses withdrawn by Rmv records.
+# parse_addresses drops addresses withdrawn by Rmv records.
 
 def test_parse_addresses_removes_revoked_rmv_entries():
     text = (
@@ -488,10 +488,10 @@ def test_parse_addresses_removes_revoked_rmv_entries():
     ]
 
 
-# Low: unescape decodes \DDD decimal byte escapes as UTF-8 rather than Latin-1.
+# unescape decodes \DDD decimal byte escapes as UTF-8 rather than Latin-1.
 
 def test_unescape_decodes_utf8_decimal_escapes():
-    assert discovery.unescape(r"Caf\195\169\032Mac\.1") == "Café Mac.1"
+    assert discovery.unescape(r"Caf\195\169\032Mac\.1") == "Caf\u00e9 Mac.1"
     assert discovery.unescape(r"a\\b") == r"a\b"
     # Out-of-range decimal escape does not raise ValueError.
     assert discovery.unescape(r"x\999y") == r"x\999y"

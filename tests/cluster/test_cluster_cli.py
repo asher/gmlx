@@ -1919,8 +1919,8 @@ def test_wait_disarms_during_handoff_refuses_none_withdraw_and_cleans_up_on_inte
     assert "peers.json write failed" in capsys.readouterr().err
 
 
-# Medium #28: _server and _server_state read api_key from the running server's
-# runfile config, and _server does not double-bracket bracketed IPv6 hosts.
+# _server and _server_state read api_key from the running server's runfile
+# config, and _server does not double-bracket bracketed IPv6 hosts.
 
 def test_bench_server_and_status_read_runfile_api_key_and_strip_ipv6_brackets(
         tmp_path, monkeypatch, _no_local_server):
@@ -1961,8 +1961,8 @@ def test_bench_server_and_status_read_runfile_api_key_and_strip_ipv6_brackets(
     assert seen_keys == ["runfile-secret"]
 
 
-# Low: cluster.bind / cluster.push_dir reject non-strings; doctor and serve
-# cluster patch recognize all loopback bind forms; bench --out expands ~.
+# cluster.bind / cluster.push_dir reject non-strings; doctor and serve cluster
+# patch recognize all loopback bind forms; bench --out expands ~.
 
 def test_config_rejects_non_string_bind_push_dir_loopback_binds_and_bench_out_tilde(
         tmp_path, monkeypatch, capsys):

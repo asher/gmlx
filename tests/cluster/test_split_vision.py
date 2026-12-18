@@ -494,8 +494,8 @@ def test_a_load_whose_vlm_no_split_covers_is_refused(follower, vlm, status):
     assert e.value.status == status
 
 
-# Low: load_vlm_segment copies _kq_weights_key / _kq_resident_arrays and
-# rebinds _kq_store_src weakrefs onto the returned language-model owner.
+# load_vlm_segment copies _kq_weights_key / _kq_resident_arrays and rebinds
+# _kq_store_src weakrefs onto the returned language-model owner.
 
 def test_load_vlm_segment_transfers_weights_key_and_expert_store_weakref(monkeypatch):
     import gc

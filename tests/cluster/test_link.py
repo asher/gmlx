@@ -1237,8 +1237,8 @@ def test_no_reply_ping_stat_closing_status_payload_allowlist_and_mmap_close(node
     finally:
         link.close()
 
-    # M20: allowlist rejects Op.LEDGER and unknown op with payload, and n_tensors=0 + payload_len>0
-    # raises immediate ClusterProtocolError instead of ClusterFrameTooLarge.
+    # Payload allowlist rejects Op.LEDGER and unknown op with payload, and
+    # n_tensors=0 with payload_len>0 raises immediate ClusterProtocolError.
     for bad_op in (Op.LEDGER, 200, Op.FILE_DATA | P.REPLY):
         hdr = proto.Header(bad_op, 0, 1, 1, 0, 0, 0, 0, 0, 16)
         with pytest.raises(ClusterProtocolError, match="carries no tensors"):
@@ -1247,7 +1247,7 @@ def test_no_reply_ping_stat_closing_status_payload_allowlist_and_mmap_close(node
     with pytest.raises(ClusterProtocolError, match="0 tensors"):
         proto.check_limits(hdr_zero, payload_room=lambda: 1)
 
-    # M21: anonymous mmap closed on _recv_exact error and after read_frame parses body.
+    # Anonymous mmap is closed on _recv_exact error and after read_frame parses body.
     made_mmaps: list = []
     real_mmap = _mmap.mmap
 
@@ -1291,7 +1291,7 @@ def test_no_reply_ping_stat_closing_status_payload_allowlist_and_mmap_close(node
     assert bad_map.closed
 
 
-# Low: proto_refusal caps large ints and keeps bool distinct from int;
+# proto_refusal caps large ints and keeps bool distinct from int;
 # Listener bounds AUTH #2 in-flight slots and sends epoch=0 for pairing;
 # TcpTransport.connect splits timeout across addrinfos and handles bracketed IPv6.
 

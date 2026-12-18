@@ -1094,6 +1094,8 @@ class _PoolCore:
                     self._reap_locked(now, torn, reaped)
                     self._publish()
             finally:
+                if torn:
+                    self._drop_retained_holds(torn)
                 self._teardown_all(torn, released)
         return reaped
 

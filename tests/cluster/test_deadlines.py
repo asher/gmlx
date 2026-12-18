@@ -121,8 +121,8 @@ def test_two_macs_that_each_coordinate_a_model_on_the_other_both_build(macs):
     assert [s.model_path for s in segments(m.alpha)] == [m.paths[1]]
 
 
-# Low: an expired peer back-off older than BACKOFF_MAX_S resets to BACKOFF_S
-# so an isolated failure much later does not jump straight to BACKOFF_MAX_S.
+# An expired peer back-off older than BACKOFF_MAX_S resets to BACKOFF_S so an
+# isolated failure much later does not jump straight to BACKOFF_MAX_S.
 
 def test_stale_peer_backoff_resets_after_long_idle(macs):
     m = macs

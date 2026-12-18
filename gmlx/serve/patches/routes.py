@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import threading
 import time
 
 from fastapi import Request  # module-level so stringized annotations resolve
@@ -1208,6 +1209,7 @@ _WARM_DEFAULT = object()
 # lives as long as the lifespan context - here, as long as this module). An
 # explicit ``/unload`` releases them (see _release_preload_holds).
 _PRELOAD_HOLDS: list = []
+_PRELOAD_HOLDS_LOCK = threading.Lock()
 
 
 def _accepts_ignore_retained(fn) -> bool:
@@ -1243,7 +1245,8 @@ def _prune_preload_holds(holds) -> None:
     """Drop stale holds from ``_PRELOAD_HOLDS`` after forced teardown or
     failed re-home (their refcounts were already cleaned up by the pool)."""
     dead = {id(h) for h in holds}
-    _PRELOAD_HOLDS[:] = [h for h in _PRELOAD_HOLDS if id(h) not in dead]
+    with _PRELOAD_HOLDS_LOCK:
+        _PRELOAD_HOLDS[:] = [h for h in _PRELOAD_HOLDS if id(h) not in dead]
 
 
 def _release_preload_holds(pool, path, *, only_evicted: bool = False) -> int:
@@ -1255,10 +1258,16 @@ def _release_preload_holds(pool, path, *, only_evicted: bool = False) -> int:
     it is TTL/LRU-managed like any other until a ``/v1/reload`` with
     ``preload`` re-pins it."""
     released = 0
-    for hold in list(_PRELOAD_HOLDS):
+    with _PRELOAD_HOLDS_LOCK:
+        snapshot = list(_PRELOAD_HOLDS)
+    for hold in snapshot:
         entry = getattr(hold, "_entry", None)
         if entry is None:
-            _PRELOAD_HOLDS.remove(hold)
+            with _PRELOAD_HOLDS_LOCK:
+                try:
+                    _PRELOAD_HOLDS.remove(hold)
+                except ValueError:
+                    pass
             continue
         if path is not None and str(entry.model_path) != str(path):
             continue
@@ -1280,7 +1289,11 @@ def _release_preload_holds(pool, path, *, only_evicted: bool = False) -> int:
             _log.warning("preload hold release failed; keeping it tracked",
                          exc_info=True)
             continue
-        _PRELOAD_HOLDS.remove(hold)
+        with _PRELOAD_HOLDS_LOCK:
+            try:
+                _PRELOAD_HOLDS.remove(hold)
+            except ValueError:
+                pass
         released += 1
     return released
 
@@ -1428,7 +1441,8 @@ def spawn_preload_warm(model_id: str | None, extras=(), *, retain: bool = True,
                     if hold is not None and not retain:
                         hold.release()
                     elif hold is not None:
-                        _PRELOAD_HOLDS.append(hold)   # retain -> eviction-proof
+                        with _PRELOAD_HOLDS_LOCK:
+                            _PRELOAD_HOLDS.append(hold)   # retain -> eviction-proof
                         pool = _get_pool()
                         if pool is not None and hasattr(pool, "mark_retained"):
                             pool.mark_retained(hold)  # not an in-flight stream

@@ -203,6 +203,11 @@ class Prepared:
     # which streams its experts without a cluster: such a split whose gate
     # defers loads that way too.
     streams_alone: bool = False
+    # Serializes concurrent close() calls (for example close_splits vs
+    # _acquire_cold during re-home) and lets waiters block until unload ends.
+    _close_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    _closed: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
+    _closing: bool = field(default=False, repr=False, compare=False)
 
     @property
     def ready(self) -> bool:
@@ -295,7 +300,9 @@ class Prepared:
         claim: what forms the split again (:meth:`again`). Holds nothing
         of the model it built."""
         return dataclasses.replace(self, hops=[], split=None, taken=False, claimed=False,
-                                   building=False, fell_back=False, yielded=None)
+                                   building=False, fell_back=False, yielded=None,
+                                   _close_lock=threading.Lock(), _closed=threading.Event(),
+                                   _closing=False)
 
     def again(self, hops) -> "Prepared":
         """The split of this template formed again over ``hops``, the
@@ -307,7 +314,9 @@ class Prepared:
         prep = dataclasses.replace(self, hops=list(hops), split=None, taken=False,
                                    claimed=False, building=False, fell_back=False,
                                    yielded=None, tried=True,
-                                   declined=None, coordinator=None)
+                                   declined=None, coordinator=None,
+                                   _close_lock=threading.Lock(), _closed=threading.Event(),
+                                   _closing=False)
         self.splits._begin(prep, building=True)
         return prep
 
@@ -315,19 +324,33 @@ class Prepared:
         """Close every hop no pool entry took, an installed split's too,
         and end the make's claim. Called with no lock of the pool held."""
         hops: list = []
-        closing = False
-        if not self.taken and not getattr(self, "_closing", False):
-            self._closing = True
-            closing = True
-            hops = list(self.hops)
-            if self.split is not None:
-                self.split.closed = True
+        owner = False
+        wait_for_other = False
+        with self._close_lock:
+            if not self.taken:
+                if not self._closing:
+                    self._closing = True
+                    owner = True
+                    hops = list(self.hops)
+                    if self.split is not None:
+                        self.split.closed = True
+                else:
+                    wait_for_other = True
+        if wait_for_other:
+            # Another caller is already unloading these hops; wait until it
+            # finishes so close_split_soon / end_split_closes track the live
+            # unload to completion.
+            self._closed.wait()
+            self.splits._end(self)
+            return
         try:
             for hop in hops:
                 hop.unload()
         finally:
-            if closing:
-                self.hops = []
+            if owner:
+                with self._close_lock:
+                    self.hops = []
+                self._closed.set()
             self.splits._end(self)
 
 

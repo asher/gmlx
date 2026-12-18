@@ -956,10 +956,14 @@ def test_wildcard_refusal_and_tcp_listen_reject_none_any_and_unspecified_dns(mon
     assert discovery.wildcard_refusal(None) is not None
     assert discovery.wildcard_refusal("ANY") is not None
     assert discovery.wildcard_refusal("Any") is not None
+    assert discovery.wildcard_refusal("::ffff:0.0.0.0") is not None
+    assert discovery.wildcard_refusal("[::ffff:0.0.0.0]") is not None
     assert discovery.wildcard_refusal("127.0.0.1") is None
 
     with pytest.raises(ValueError, match="unspecified"):
         tr.TcpTransport().listen(None, 0)
+    with pytest.raises(ValueError, match="unspecified"):
+        tr.TcpTransport().listen("::ffff:0.0.0.0", 0)
 
     monkeypatch.setattr(
         tr, "_addrinfo",

@@ -578,7 +578,8 @@ class TcpTransport(Transport):
         family, kind, proto, _, addr = _addrinfo(host, port, passive=True)
         resolved = str(addr[0]).split("%", 1)[0]
         try:
-            if ipaddress.ip_address(resolved).is_unspecified:
+            ip = ipaddress.ip_address(resolved)
+            if (getattr(ip, "ipv4_mapped", None) or ip).is_unspecified:
                 raise ValueError(f"refusing to listen on unspecified address {addr[0]!r}")
         except ValueError as e:
             if "unspecified" in str(e):

@@ -243,12 +243,15 @@ class _Gemma4Loop(LayerLoop):
         ple = carry.get("per_layer_inputs")
         if ple is not None:
             want_dim = int(trunk.hidden_size_per_layer_input or 0)
+            if ple.ndim == 4 and ple.shape[2] != end - start:
+                # A coordinator of another build sends every layer's.
+                raise ClusterProtocolError(
+                    f"a request for layers {start}-{end} carries the per-layer inputs of "
+                    f"{ple.shape[2]} layers, not {end - start}")
             if (ple.dtype not in (mx.float16, mx.bfloat16, mx.float32)
                     or ple.ndim != 4
                     or tuple(ple.shape[:2]) != tuple(h.shape[:2])
-                    or ple.shape[2] != end - start
                     or (want_dim and ple.shape[3] != want_dim)):
-                # A coordinator of another build sends every layer's or wrong shape.
                 raise ClusterProtocolError(
                     f"a request for layers {start}-{end} carries per_layer_inputs of "
                     f"shape {tuple(ple.shape)} and dtype {ple.dtype}, expected "
@@ -303,6 +306,11 @@ class _Gemma4Loop(LayerLoop):
     def merge_carry(self, trunk, carry, back, start, end):
         if "per_layer_inputs" in back:
             # A follower of another build sends them back.
+            ple = back["per_layer_inputs"]
+            if getattr(ple, "ndim", 0) >= 3:
+                raise ClusterProtocolError(
+                    f"a reply for layers {start}-{end} carries the per-layer inputs of "
+                    f"{ple.shape[2]} layers, not 0")
             raise ClusterProtocolError(
                 f"a reply for layers {start}-{end} carries per_layer_inputs, "
                 "which no segment sends back")
@@ -392,10 +400,11 @@ class _Ministral3Loop(TypedMaskLoop):
     comes from a cache of layer 0's kind, the cache the trunk reads."""
 
     def cut_ok(self, trunk, c):
-        # If sliding and full attention layers are ever mixed, require every
-        # segment to start on layer 0's kind so extra_aux always has a matching
-        # cache for the Llama 4 scaling offset.
-        return self.kind(trunk, c) == self.kind(trunk, 0)
+        # Require at least one layer of layer 0's kind in [c, n) so the tail
+        # segment computes the Llama 4 scaling offset from the same cache kind
+        # as the whole model.
+        want = self.kind(trunk, 0)
+        return any(self.kind(trunk, i) == want for i in range(c, len(trunk.layers)))
 
     def extra_aux(self, trunk, h, caches, start, end):
         mod = trunk_module(trunk, self.trunk_classes)

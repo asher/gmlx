@@ -1586,7 +1586,78 @@ def test_retained_preload_hold_transfers_across_rehome_and_prunes_on_forced_evic
         assert m.alpha.pool.resident_entry(m.path) is None
         assert hold not in patch_routes._PRELOAD_HOLDS
         assert hold._entry is None
+
+        # Broken split reaped by reap_idle also drops retained holds and prunes _PRELOAD_HOLDS.
+        m.short["now"] = True
+        entry2 = m.alpha.pool.acquire(m.path, None, "auto", build_spec=Spec(cluster=PINNED))
+        assert entry2.split is not None
+        hold2 = _BusyHold(m.alpha.pool, entry2)
+        with patch_routes._PRELOAD_HOLDS_LOCK:
+            patch_routes._PRELOAD_HOLDS.append(hold2)
+        m.alpha.pool.mark_retained(hold2)
+        entry2.split.hops[0].link.close("peer disconnected")
+        assert entry2.split.check_links() and entry2.split.broken
+        assert m.alpha.pool.reap_idle() == [m.path]
+        assert hold2 not in patch_routes._PRELOAD_HOLDS
+        assert hold2._entry is None
+        with m.alpha.pool._lock:
+            assert not m.alpha.pool._retained_holds
+
+        # Concurrent _prune_preload_holds during _release_preload_holds must not
+        # raise ValueError or lose a newly appended hold.
+        fresh_entry = SimpleNamespace(model_path=m.path)
+        h_a = SimpleNamespace(_entry=fresh_entry)
+        h_b = SimpleNamespace(_entry=SimpleNamespace(model_path="/other.gguf"))
+
+        def prune_mid_release():
+            patch_routes._prune_preload_holds([h_a])
+            with patch_routes._PRELOAD_HOLDS_LOCK:
+                patch_routes._PRELOAD_HOLDS.append(h_b)
+
+        h_a.release = prune_mid_release
+        with patch_routes._PRELOAD_HOLDS_LOCK:
+            patch_routes._PRELOAD_HOLDS.append(h_a)
+        assert patch_routes._release_preload_holds(m.alpha.pool, m.path) == 1
+        with patch_routes._PRELOAD_HOLDS_LOCK:
+            assert h_a not in patch_routes._PRELOAD_HOLDS
+            assert h_b in patch_routes._PRELOAD_HOLDS
     finally:
-        patch_routes._PRELOAD_HOLDS[:] = saved_holds
+        with patch_routes._PRELOAD_HOLDS_LOCK:
+            patch_routes._PRELOAD_HOLDS[:] = saved_holds
         m.alpha.close()
         m.beta.close()
+
+
+def test_prepared_close_serializes_and_waits_for_inflight_unload():
+    from gmlx.cluster.prepare import Prepared
+
+    entered = threading.Event()
+    release = threading.Event()
+    unloads: list[str] = []
+
+    class _SlowHop:
+        def unload(self):
+            unloads.append("start")
+            entered.set()
+            assert release.wait(10)
+            unloads.append("done")
+
+    splits = SimpleNamespace(_end=lambda p: None)
+    prep = Prepared(splits=splits, model_path="/m.gguf", identity="a" * 64,
+                    policy="always", pins=None, priced=None, plan=None,
+                    hops=[_SlowHop()])
+    second_done = threading.Event()
+    t1 = threading.Thread(target=prep.close)
+    t2 = threading.Thread(target=lambda: (prep.close(), second_done.set()))
+    t1.start()
+    assert entered.wait(10)
+    t2.start()
+    # Second caller must wait for t1's unload rather than returning early.
+    assert not second_done.wait(0.05)
+    assert unloads == ["start"]
+    release.set()
+    t1.join(10)
+    t2.join(10)
+    assert second_done.is_set()
+    assert unloads == ["start", "done"]
+    assert prep.hops == []

@@ -1471,8 +1471,8 @@ def test_vlm_check_carried_rejects_omitted_geometry_mrope_and_structural_drift(m
         host_mod._check_carried("/fake.gguf", bad_inter, None)
 
 
-# Low: CACHE_MERGE rejects mixed batched + unbatched single-row handles with
-# E_PROTO; _copied_bytes sizes pooled ArraysCache without calling _unpool();
+# CACHE_MERGE rejects mixed batched + unbatched single-row handles with E_PROTO;
+# _copied_bytes sizes pooled ArraysCache without calling _unpool();
 # _Ministral3Loop.cut_ok constrains cuts if sliding and full layers are mixed.
 
 def test_merge_rejects_mixed_batch_scalar_copied_bytes_keeps_pool_and_ministral3_cut_ok(
@@ -1503,12 +1503,16 @@ def test_merge_rejects_mixed_batch_scalar_copied_bytes_keeps_pool_and_ministral3
     assert got_bytes == want_bytes
     assert ac._slots == [0, 2] and ac._pool is not None
 
-    # _Ministral3Loop.cut_ok allows all cuts on uniform layers and rejects cuts
-    # starting on a layer kind differing from layer 0 when mixed.
+    # _Ministral3Loop.cut_ok allows cuts whose tail [c, n) still holds a layer
+    # of layer 0's kind, and rejects cuts whose tail lacks layer 0's kind.
     m3 = contract.adapter_for("ministral3")
-    uniform = SimpleNamespace(layer_types=["full_attention"] * 4)
+    uniform = SimpleNamespace(layers=[None] * 4, layer_types=["full_attention"] * 4)
     assert [c for c in range(1, 4) if m3.cut_ok(uniform, c)] == [1, 2, 3]
-    mixed = SimpleNamespace(layer_types=[
+    mixed = SimpleNamespace(layers=[None] * 4, layer_types=[
         "full_attention", "sliding_attention", "full_attention", "sliding_attention",
     ])
-    assert [c for c in range(1, 4) if m3.cut_ok(mixed, c)] == [2]
+    assert [c for c in range(1, 4) if m3.cut_ok(mixed, c)] == [1, 2]
+    all_tail_sliding = SimpleNamespace(layers=[None] * 4, layer_types=[
+        "full_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    ])
+    assert [c for c in range(1, 4) if m3.cut_ok(all_tail_sliding, c)] == []

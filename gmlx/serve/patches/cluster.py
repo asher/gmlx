@@ -91,6 +91,10 @@ _KEYS_NOTE = threading.local()
 # Held by a reload's look and the lifespan's stop. Reentrant: a SIGHUP
 # runs on the thread of the event loop, which may hold it.
 _RECHECK_LOCK = threading.RLock()
+# Synchronizes _NODE publication with stop_cluster() so a lifespan shutdown
+# cancelling an in-flight to_thread(_start) stops the node instead of leaking it.
+_NODE_LOCK = threading.Lock()
+_START_GEN = 0
 # Signaled once cluster startup finishes or is skipped; starts set so
 # standalone preload calls without prepare_cluster do not block.
 _READY = threading.Event()
@@ -417,33 +421,51 @@ def _bind(node: ServeNode, retry_s: float) -> ServeNode | None:
 
 def stop_cluster() -> None:
     """Stop the node the server started, if any."""
-    global _NODE
-    node, _NODE = _NODE, None
+    global _NODE, _START_GEN
+    with _NODE_LOCK:
+        _START_GEN += 1
+        node, _NODE = _NODE, None
     if node is not None:
         node.stop()
 
 
-def _start(cfg, *, live: bool | None = None) -> None:
+def _start(cfg, *, live: bool | None = None, gen: int | None = None) -> None:
     global _NODE, _OFF, _RECHECK
     from gmlx.serve import bridge_vlm as serving
 
+    with _NODE_LOCK:
+        if gen is None:
+            gen = _START_GEN
+        elif _START_GEN != gen:
+            return
     pool = getattr(importlib.import_module(_SERVER), "_kq_residency_pool", None)
     if pool is None:
         return
     paths = [rm.path for rm in serving.resolved_models().values()]
+    node = None
     try:
-        _NODE = start_cluster(cfg, pool, model_paths=paths, live=live)
+        node = start_cluster(cfg, pool, model_paths=paths, live=live)
     except Exception:  # noqa: BLE001 - the server runs without the cluster
         _log.warning("cluster: the listener did not start; the cluster is off in this "
                      "process", exc_info=True)
-    if _NODE is None:
+    stale = False
+    with _NODE_LOCK:
+        if _START_GEN != gen:
+            stale = True
+        else:
+            _NODE = node
+    if stale:
+        if node is not None:
+            node.stop()
+        return
+    if node is None:
         with _RECHECK_LOCK:
             _OFF = START_FAILED
             # A later reload tries again.
             _RECHECK = True
         return
     _OFF = None
-    if getattr(_NODE, "off", None) is None:
+    if getattr(node, "off", None) is None:
         _ask_local_network(cfg.cluster)
 
 
@@ -652,7 +674,9 @@ def prepare_cluster(cfg, *, off: bool = False) -> None:
             try:
                 on = _enabled(cfg)
                 if on:
-                    await asyncio.to_thread(_start, cfg, live=_FOLLOW)
+                    with _NODE_LOCK:
+                        start_gen = _START_GEN
+                    await asyncio.to_thread(_start, cfg, live=_FOLLOW, gen=start_gen)
                     if _NODE is not None and _NODE.reason() is None:
                         # In the log, where the menu bar's start finds it.
                         await asyncio.to_thread(_note_app_keys, cfg, cfg.cluster, _KEYS_WHY_START)

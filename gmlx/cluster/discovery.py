@@ -403,7 +403,8 @@ def wildcard_refusal(bind) -> str | None:
     wild = host.lower() in ("", "*", "any")
     if not wild:
         try:
-            wild = ipaddress.ip_address(host).is_unspecified
+            ip = ipaddress.ip_address(host)
+            wild = bool((getattr(ip, "ipv4_mapped", None) or ip).is_unspecified)
         except ValueError:
             try:                       # the C forms such as 0, 0.0 and 0x0
                 wild = socket.inet_aton(host) == b"\0\0\0\0"

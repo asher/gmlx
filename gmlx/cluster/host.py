@@ -63,7 +63,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
 from . import protocol
-from .errors import ClusterLinkError, ClusterProtocolError, ClusterRefusal, Status
+from .errors import ClusterLinkError, ClusterRefusal, Status
 from .link import CONTINUE_EVERY_S
 from .memory import ANY
 from .protocol import Flag, Frame, Op
@@ -2151,11 +2151,9 @@ class Hosting:
         except SegmentGone:
             raise SegmentOpError(Status.E_EVICTED,
                                  "the segment was evicted from this Mac") from None
-        except ClusterProtocolError as e:
-            raise SegmentOpError(Status.E_PROTO, str(e)) from None
         except (SegmentOpError, ClusterLinkError):
-            # A link that drops mid-forward ends its session, which logs one
-            # line for it.
+            # A link that drops mid-forward, or a ClusterProtocolError raised by
+            # an adapter's carry checks, ends its session and logs one line.
             raise
         except Exception as e:
             raise _op_failure(Op.FORWARD, e) from e

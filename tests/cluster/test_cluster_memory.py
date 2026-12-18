@@ -454,6 +454,8 @@ def test_fixed_rows_boot_rates_and_state_only_slack_and_governor_demand(monkeypa
 
 def test_preflight_and_prefill_room_credit_idle_peer_segments_and_split_request_held(
         monkeypatch):
+    import mlx.core as mx
+
     import gmlx.serve.capacity as cap
     import gmlx.serve.mem_preflight as mp
     from gmlx.cache.kv_cache import KVCache
@@ -473,6 +475,9 @@ def test_preflight_and_prefill_room_credit_idle_peer_segments_and_split_request_
     monkeypatch.setattr(memory, "_pool", lambda: pool)
     monkeypatch.setattr(cap, "cap_applies", lambda: True)
     monkeypatch.setattr(cap, "wired_cap_bytes", lambda *a, **k: float(48 * GB))
+    monkeypatch.setattr(pd, "_UNTRACKED_WEIGHTS", {})
+    monkeypatch.setattr(pd, "_RESIDENT", {})
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 0)
 
     # Register zero-copy weights for both local (20 GB) and idle peer segment (25 GB),
     # plus resident model weights in prefill_decay._RESIDENT.
@@ -548,4 +553,13 @@ def test_project_admission_binds_cluster_split_for_score_transient_only(monkeypa
     assert seen_bound == [(split, peer_head)]
     # verdict[1] remains THIS Mac's local headroom, not the tighter follower's.
     assert verdict[1] == pytest.approx(local_head)
+    assert memory.bound_split() is None
+
+    # mem_preflight._need_bytes also binds cluster_bound around score_transient_bytes.
+    import gmlx.serve.mem_preflight as mp
+
+    seen_bound.clear()
+    monkeypatch.setattr(pd, "drafter_held_bytes", lambda model, n_toks: 0.0)
+    mp._need_bytes(g.model, [], 500)
+    assert seen_bound == [(split, peer_head)]
     assert memory.bound_split() is None

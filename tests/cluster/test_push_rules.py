@@ -2244,8 +2244,8 @@ def test_receiver_held_skips_non_regular_fifo(pushing, tmp_path):
     assert p.rx._held(str(p.folder), "0" * 64, [f]) is None
 
 
-# Medium #28: discovery._pair_images passes sibling shards to catalog.encoder_matches
-# so staged multi-shard text encoders (/dev/fd/<N>) are detected.
+# discovery._pair_images passes sibling shards to catalog.encoder_matches so
+# staged multi-shard text encoders (/dev/fd/<N>) are detected.
 
 def test_pair_images_passes_shards_to_encoder_matches(monkeypatch, tmp_path):
     from types import SimpleNamespace
@@ -2279,7 +2279,7 @@ def test_pair_images_passes_shards_to_encoder_matches(monkeypatch, tmp_path):
     assert seen_shards == [("/dev/fd/91", ["/dev/fd/91", "/dev/fd/92"])]
 
 
-# Low: Receiver._finish serializes _refuse_shadow, _refuse_takeover and _place
+# Receiver._finish serializes _refuse_shadow, _refuse_takeover and _place
 # across concurrent pushes of distinct filenames in the same folder.
 
 def test_finish_serializes_concurrent_distinct_filename_placements(pushing, monkeypatch):

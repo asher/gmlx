@@ -575,8 +575,8 @@ def test_plan_route_respects_kept_here_for_streamed_model(served):
     assert "stream: experts keeps it on one Mac" in r_pin.json()["error"]["message"]
 
 
-# Medium #25 & #27: POST /v1/cluster/pin echoes learn/bench flags and refuses
-# empty or comma-only strings without clearing an existing pin.
+# POST /v1/cluster/pin echoes learn/bench flags and refuses empty or
+# comma-only strings without clearing an existing pin.
 
 def test_pin_route_echoes_flags_and_rejects_empty_csv_strings(served):
     s = served
@@ -592,7 +592,7 @@ def test_pin_route_echoes_flags_and_rejects_empty_csv_strings(served):
     assert s.node.splits.bench_pinned(s.path) is True
 
 
-# Medium #28: OSError from ClusterHome.node_id() converts to PairingError so
+# OSError from ClusterHome.node_id() converts to PairingError so
 # GET /v1/cluster and POST /v1/cluster/plan return clean handled responses.
 
 def test_routes_handle_unwritable_home_node_id_oserror(served, monkeypatch, tmp_path):
@@ -625,7 +625,7 @@ def test_routes_handle_unwritable_home_node_id_oserror(served, monkeypatch, tmp_
     assert r_off.json()["reason"] == STORE_UNREAD
 
 
-# Low: POST /v1/cluster/plan rejects huge integer ctx/width with HTTP 400
+# POST /v1/cluster/plan rejects huge integer ctx/width with HTTP 400
 # instead of crashing with OverflowError.
 
 def test_plan_route_bounds_huge_ctx_and_width(served):
