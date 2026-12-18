@@ -484,6 +484,7 @@ def test_a_split_trunk_returns_the_raw_hidden_state_as_the_whole_trunk(model_typ
     ("hy_v4_flash", {"slot_kinds": [0, 0]}, "text only"),
     ("glm5_next", {"gdn_sink": []}, "rollback"),
     ("deepseek_v41", {"image_mask": mx.array([[False, True]])}, "text only"),
+    ("deepseek_v41", {"capture_layers": (1,)}, "captures no layer outputs"),
 ])
 def test_a_split_wide_trunk_refuses_what_does_not_cross_a_cut(model_type, kw, what):
     ref = build(model_type)
@@ -550,7 +551,7 @@ def test_deepseek_v41_cuts_where_every_stream_read_after_the_cut_is_published_af
     adapter = contract.adapter_for("deepseek_v41")
     spec = adapter.spec(adapter.trunk_of(build("deepseek_v41")))
     assert spec.cuts == (2, 4)
-    assert spec.carry_roles == ("input_ids", "pre_mix", "engram_ids") and spec.hidden_rank == 4
+    assert spec.carry_roles == ("input_ids", "pre_mix", "engram_ids", "engram_mask") and spec.hidden_rank == 4
     sources = [2, 8, 14, 20]
     args = SimpleNamespace(engram_layer_ids=[1, 14], kv_source_layers=sources,
                            index_key_layers=sources, index_source_layers=sources,
@@ -773,10 +774,12 @@ _SETTINGS = [
     ("hy_v4", "GMLX_HY4_SPARSE_DISABLE", {"GMLX_HY4_SPARSE_DISABLE": "1"}, {}),
     ("hy_v4_flash", "GMLX_HY4_SPARSE_DISABLE", {}, {"GMLX_HY4_SPARSE_DISABLE": "1"}),
     ("deepseek_v41", "GMLX_DS41_QAT", {"GMLX_DS41_QAT": "0"}, {}),
+    ("deepseek_v41", "GMLX_DS41_INDEXER_KV_Q8", {"GMLX_DS41_INDEXER_KV_Q8": "1"}, {}),
     ("minimax_m3", "GMLX_MSA_F32_SCORES", {"GMLX_MSA_F32_SCORES": "1"}, {}),
 ]
 _LEVERS = {"GMLX_SPARSE_ATTN", "GMLX_SPARSE_K", "GMLX_SPARSE_MIN_S", "GMLX_SPARSE_ARCHS",
-           "GMLX_HY4_SPARSE_DISABLE", "GMLX_DS41_QAT", "GMLX_MSA_F32_SCORES"}
+           "GMLX_HY4_SPARSE_DISABLE", "GMLX_DS41_QAT", "GMLX_DS41_INDEXER_KV_Q8",
+           "GMLX_MSA_F32_SCORES"}
 
 
 def _setenv(monkeypatch, env):

@@ -92,7 +92,12 @@ def _glm5_settings(env) -> dict[str, str]:
 
 def _ds41_settings(env) -> dict[str, str]:
     # Call time, and at each cache's make.
-    return _flag("GMLX_DS41_QAT", None, lambda v: v != "0", default=True)
+    from gmlx.envflags import env_auto_bool
+
+    out = _flag("GMLX_DS41_QAT", None, lambda v: v != "0", default=True)
+    if env_auto_bool("GMLX_DS41_INDEXER_KV_Q8") is True:
+        out["GMLX_DS41_INDEXER_KV_Q8"] = "1"
+    return out
 
 
 def _m3_settings(env) -> dict[str, str]:
@@ -1374,6 +1379,8 @@ class _DeepseekV41Loop(_WideLoop):
 
         if kw.get("image_mask") is not None:
             raise ValueError("a split DeepSeek-V4.1 trunk runs text only")
+        if kw.get("capture_layers") is not None:
+            raise ValueError("a split DeepSeek-V4.1 trunk captures no layer outputs")
         if cache is not None:
             # Clears an armed prompt end as the trunk does; the split runs
             # every row.
@@ -1383,11 +1390,32 @@ class _DeepseekV41Loop(_WideLoop):
         carry = {"input_ids": inputs}
         if trunk.engram_hash is not None:
             slot = trunk._history_slot(cache, CacheList)
-            row_ids, history = trunk.engram_hash(inputs, None if slot is None else slot[0],
-                                                 None)
+            history = None if slot is None else slot[0]
+            left_pad_mask = None
+            valid_lengths = None
+            engram_mask = None
+            if slot is not None and not slot.mask_excludes_nothing(inputs.shape[1]):
+                slot_mask = slot.make_mask(inputs.shape[1])
+                if slot_mask is not None:
+                    if slot.left_padding is not None:
+                        left_pad_mask = ~slot_mask
+                    elif slot.lengths is not None:
+                        valid_lengths = slot.lengths
+                    engram_mask = slot_mask
+            row_ids, history = trunk.engram_hash(
+                inputs,
+                history,
+                None,
+                left_pad_mask=left_pad_mask,
+                valid_lengths=valid_lengths,
+            )
             if slot is not None:
                 slot[0] = history
+                if slot._left_padding is not None or slot._lengths is not None:
+                    slot.advance(inputs.shape[1])
             carry["engram_ids"] = row_ids
+            if engram_mask is not None:
+                carry["engram_mask"] = engram_mask
         h = self.widen(trunk, kw, inputs)
         pre_mix = mx.zeros(h.shape[:3], dtype=mx.float32)
         pre_mix[:, :, 0] = 1.0
@@ -1453,6 +1481,14 @@ class _DeepseekV41Loop(_WideLoop):
                 f"{tuple(pre_mix.shape)} and dtype {pre_mix.dtype}, expected "
                 f"{tuple(h.shape[:3])} float")
         row_ids = carry.get("engram_ids")
+        engram_mask = carry.get("engram_mask")
+        if engram_mask is not None:
+            if (engram_mask.dtype != mx.bool_
+                    or tuple(engram_mask.shape) != (h.shape[0], h.shape[1])):
+                raise ClusterProtocolError(
+                    f"a DeepSeek-V4.1 forward carries engram_mask of shape "
+                    f"{tuple(engram_mask.shape)} and dtype {engram_mask.dtype}, "
+                    f"expected ({h.shape[0]}, {h.shape[1]}) bool")
         streams = mod.SharedStreams()
         fused = (mod._hc_fused_route() and h.dtype in (mx.float16, mx.bfloat16)
                  and trunk.layers[start].attn_hc.m1_fused_ok(h))
@@ -1471,7 +1507,8 @@ class _DeepseekV41Loop(_WideLoop):
                         mine, at = _own_slots(row_ids, engrams)
                         shared_rows = trunk.engram_embed(mine)
                     rows = shared_rows[:, :, at[layer.engram_slot]]
-                h = layer.engram(h, row_ids[:, :, layer.engram_slot, :], None, rows=rows)
+                h = layer.engram(h, row_ids[:, :, layer.engram_slot, :],
+                                 engram_mask, rows=rows)
             parts = trunk._split_cache(i, c, CacheList)
             if fused:
                 h, pre_mix, pending = layer.fused_step(h, pre_mix, pending, mask, parts, offset,
@@ -1512,7 +1549,8 @@ def _wide() -> dict:
                                       head_tensors=_HC_HEAD, settings=_hy4_settings),
         "glm5_next": _Glm5NextLoop("glm5_next.model.Glm5NextModel", settings=_glm5_settings),
         "deepseek_v41": _DeepseekV41Loop("deepseek_v41.model.DeepseekV41Model",
-                                         carry=("input_ids", "pre_mix", "engram_ids"),
+                                         carry=("input_ids", "pre_mix", "engram_ids",
+                                                "engram_mask"),
                                          settings=_ds41_settings),
     }
 

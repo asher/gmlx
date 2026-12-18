@@ -615,7 +615,7 @@ def _wide_join_as_whole(env):
 
 # Splits whose layers with no batch form (pooled, MSA) all sit on the
 # follower: the coordinator's own layers hold none.
-POOLS_THERE = [("deepseek_v4", 1), ("deepseek_v41", 2), ("glm5_next", 1), ("minimax_m3", 1)]
+POOLS_THERE = [("deepseek_v4", 1), ("glm5_next", 1), ("minimax_m3", 1)]
 
 
 @pytest.mark.parametrize("fam,cut", POOLS_THERE, ids=[f"{f}-cut{c}" for f, c in POOLS_THERE])
@@ -633,6 +633,30 @@ def test_a_split_whose_layers_with_no_batch_form_are_all_on_the_follower_prefill
     env = split_env(fam, cut, mx.float32)
     assert not refuses_prompt_batch(env.head.make_cache())
     _wide_join_as_whole(env)
+
+
+DS41_CUTS = [("deepseek_v41", c) for c in _cuts("deepseek_v41")]
+
+
+@pytest.mark.parametrize("fam,cut", DS41_CUTS, ids=[f"{f}-cut{c}" for f, c in DS41_CUTS])
+def test_deepseek_v41_batched_prefill_with_unequal_prompts_matches_whole_model(
+        split_env, monkeypatch, fam, cut):
+    """DeepSeek-V4.1 supports multi-row prompt batching (left-padded engram
+    history + engram_mask carry). Two unequal prompts prefetched in one batch
+    and joined by a third during decode match the unsplit model bit-for-bit,
+    and capture_layers is refused on the split trunk."""
+    _serve_gates(monkeypatch)
+    env = split_env(fam, cut, mx.float32)
+    first = [(P1 + P2, 6), (P3[:3], 3)]
+    want = _serve_join(_served(env.ref), first)
+    got = _serve_join(_served(env.head), first)
+    assert want[0][0] == got[0][0] == 16
+    assert want[0][1] == got[0][1] > 1
+    assert [len(r) for r in got[1]] == [6, 3, 4]
+    assert got == want
+    # Split trunk refuses capture_layers (DSpark target-layer capture).
+    with pytest.raises(ValueError, match="captures no layer outputs"):
+        env.head.model(mx.array([[1, 2]]), cache=env.head.make_cache(), capture_layers=(0,))
 
 
 # ROWS at every cut that POOLS_THERE does not run.

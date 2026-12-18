@@ -1459,6 +1459,16 @@ def test_float_bool_and_required_carries_raise_protocol_error(monkeypatch):
         ds41.layers(ds41_trunk, mx.zeros((1, 2, 2, 8)), None, 1, 3, {},
                     {"input_ids": mx.zeros((1, 2), mx.int32),
                      "pre_mix": mx.zeros((1, 2, 9), mx.float32)})
+    with pytest.raises(ClusterProtocolError, match="engram_mask"):
+        ds41.layers(ds41_trunk, mx.zeros((1, 2, 2, 8)), None, 1, 3, {},
+                    {"input_ids": mx.zeros((1, 2), mx.int32),
+                     "pre_mix": mx.zeros((1, 2, 2), mx.float32),
+                     "engram_mask": mx.ones((1, 2), mx.float32)})
+    with pytest.raises(ClusterProtocolError, match="engram_mask"):
+        ds41.layers(ds41_trunk, mx.zeros((1, 2, 2, 8)), None, 1, 3, {},
+                    {"input_ids": mx.zeros((1, 2), mx.int32),
+                     "pre_mix": mx.zeros((1, 2, 2), mx.float32),
+                     "engram_mask": mx.ones((1, 3), mx.bool_)})
     with pytest.raises(ClusterProtocolError, match="omitted pre_mix"):
         ds41.merge_carry(ds41_trunk, {"pre_mix": mx.zeros((1, 2, 2), mx.float32)}, {}, 1, 3)
 
