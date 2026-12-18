@@ -93,6 +93,7 @@ class _Run:
         self.kept = None
         self.forming = False
         self.cancelled = False
+        self.retained_holds: list = []
         # The split it closed and that split's remote segments, whose
         # ledgers it learns from when the split does not form again.
         self.closed = None
@@ -335,7 +336,6 @@ class _Rehome:
         r = entry.rebuild
         run = _Run(entry)
         got = None
-        retained_holds: list = []
         released: list = []
         torn: list = []
         # The entry's unload keeps its misses (``_detach``).
@@ -362,7 +362,7 @@ class _Rehome:
                                 or splits.pinned(path) is not None):
                             return False
                         ttl = entry.ttl
-                        retained_holds = self._pop_retained_holds(entry)
+                        run.retained_holds = self._pop_retained_holds(entry)
                         # The detach prices the entry while it is
                         # still split (``_entry_bytes``).
                         self._detach(entry, torn)
@@ -393,9 +393,10 @@ class _Rehome:
                         self._rehome_misses.pop(key, None)
                     return True
             with self._lock:
-                if retained_holds:
-                    self._transfer_retained_holds(retained_holds, got)
-                    retained_holds = []
+                if (run.retained_holds and not run.cancelled
+                        and got in self._entries.values()):
+                    self._transfer_retained_holds(run.retained_holds, got)
+                    run.retained_holds = []
                 if got.split is None:
                     self._rehome_misses.pop(key, None)
                     wait = None
@@ -411,29 +412,35 @@ class _Rehome:
             rehoming.reset(token)
             try:
                 try:
+                    # Keep run.kept visible on run during _rehome_learn disk I/O
+                    # so a concurrent close_splits() can claim and unload it.
+                    with self._lock:
+                        should_learn = run.kept is not None and not run.kept.taken
+                    if should_learn:
+                        self._rehome_learn(run)
+                finally:
                     with self._lock:
                         kept = run.kept
                         run.kept = None
-                    if kept is not None and not kept.taken:
-                        # The whole entry is in place, or the split did
-                        # not form again: the split learns, and the peers'
-                        # segments unload, as a split's close does both.
-                        try:
-                            self._rehome_learn(run)
-                        finally:
-                            close_split_soon(kept)
-                finally:
-                    if retained_holds:
-                        for h in retained_holds:
+                        leftover = list(run.retained_holds)
+                        run.retained_holds.clear()
+                        for h in leftover:
                             h._pool = None
                             h._entry = None
+                    try:
+                        if kept is not None and not kept.taken:
+                            close_split_soon(kept)
+                    finally:
                         try:
-                            from gmlx.serve.patches.routes import _prune_preload_holds
+                            if leftover:
+                                try:
+                                    from gmlx.serve.patches.routes import _prune_preload_holds
 
-                            _prune_preload_holds(retained_holds)
-                        except Exception:  # noqa: BLE001, S110 - standalone pool tests
-                            pass
-                    self._rehome_over(run)
+                                    _prune_preload_holds(leftover)
+                                except Exception:  # noqa: BLE001, S110 - standalone pool tests
+                                    pass
+                        finally:
+                            self._rehome_over(run)
             finally:
                 # The re-home's own hold, on every exit.
                 if got is not None:

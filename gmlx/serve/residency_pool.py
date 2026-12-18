@@ -884,14 +884,54 @@ class _PoolCore:
         if not holds:
             return
         store = getattr(self, "_retained_holds", None)
+        moved = False
         for h in holds:
+            # Skip any hold already released or neutered while re-home was unlocked.
+            if getattr(h, "_pool", None) is not self:
+                continue
             h._entry = target
             h._pool = self
             target.busy += 1
             target.retained += 1
             if store is not None and h not in store:
                 store.append(h)
-        self._publish()
+            moved = True
+        if moved:
+            self._publish()
+
+    def take_retained_hold(self, hold, path=None, *, only_evicted: bool = False):
+        """Atomically inspect and detach a retained ``_BusyHold`` under ``_lock``.
+
+        Returns ``(action, entry, end)`` where ``action`` is ``"gone"`` (already
+        neutered), ``"skip"`` (wrong path, still resident, or transferring in an
+        uncancelled re-home under ``only_evicted=True``), or ``"release"`` (unmarked
+        and detached under ``_lock``; caller releases ``entry`` and runs ``end``).
+        """
+        with self._lock:
+            entry = getattr(hold, "_entry", None)
+            if entry is None:
+                return "gone", None, None
+            if path is not None and str(entry.model_path) != str(path):
+                return "skip", None, None
+            if only_evicted:
+                if entry in self._entries.values():
+                    return "skip", None, None
+                if any(not r.cancelled and hold in r.retained_holds
+                       for r in self._rehome_runs.values()):
+                    return "skip", None, None
+            holds = getattr(self, "_retained_holds", None)
+            if holds is not None and hold in holds:
+                holds.remove(hold)
+            for r in self._rehome_runs.values():
+                if hold in r.retained_holds:
+                    r.retained_holds.remove(hold)
+            entry.retained = max(0, entry.retained - 1)
+            hp = getattr(hold, "_pool", None)
+            end = getattr(hold, "_end", None)
+            hold._pool = None
+            hold._entry = None
+            hold._end = None
+            return "release", (entry if hp is self else None), end
 
     def _drop_retained_holds(self, entries: list) -> None:
         """Neuter and prune retained holds belonging to detached ``entries``."""

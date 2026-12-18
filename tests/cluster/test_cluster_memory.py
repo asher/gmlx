@@ -502,6 +502,19 @@ def test_preflight_and_prefill_room_credit_idle_peer_segments_and_split_request_
         room_busy = pd.prefill_room_bytes()
         assert avail_busy is not None and avail_idle - avail_busy == pytest.approx(float(25 * GB))
         assert room_busy == pytest.approx(float(48 * GB - 45 * GB))
+
+        # Excluding an idle segment owner or model id that is not yet/no longer in
+        # _UNTRACKED_WEIGHTS or _RESIDENT must never over-credit or go negative.
+        assert pd.untracked_weight_bytes_excluding({("missing", "owner")}) == pytest.approx(
+            float(45 * GB)
+        )
+        assert pd.untracked_weight_bytes_excluding(
+            {seg_entry.cache_key, ("missing", "owner")}
+        ) == pytest.approx(float(20 * GB))
+        seg_entry.busy = 0
+        seg_entry.segment.live = 0
+        pd.forget_resident_model(id(seg_m))
+        assert pd.prefill_room_bytes() == pytest.approx(float(48 * GB - 20 * GB))
     finally:
         pd.forget_untracked_weights("local_owner")
         pd.forget_untracked_weights(seg_entry.cache_key)

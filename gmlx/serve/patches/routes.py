@@ -1258,9 +1258,39 @@ def _release_preload_holds(pool, path, *, only_evicted: bool = False) -> int:
     it is TTL/LRU-managed like any other until a ``/v1/reload`` with
     ``preload`` re-pins it."""
     released = 0
+    taker = getattr(pool, "take_retained_hold", None)
     with _PRELOAD_HOLDS_LOCK:
         snapshot = list(_PRELOAD_HOLDS)
     for hold in snapshot:
+        if callable(taker) and hasattr(hold, "_pool"):
+            action, entry, end = taker(hold, path, only_evicted=only_evicted)
+            if action == "skip":
+                continue
+            if action == "gone":
+                with _PRELOAD_HOLDS_LOCK:
+                    try:
+                        _PRELOAD_HOLDS.remove(hold)
+                    except ValueError:
+                        pass
+                continue
+            try:
+                if entry is not None:
+                    pool.release(entry)
+            except Exception:
+                _log.warning("preload hold release failed", exc_info=True)
+            finally:
+                if end is not None:
+                    try:
+                        end()
+                    except Exception:
+                        _log.warning("preload hold end hook failed", exc_info=True)
+            with _PRELOAD_HOLDS_LOCK:
+                try:
+                    _PRELOAD_HOLDS.remove(hold)
+                except ValueError:
+                    pass
+            released += 1
+            continue
         entry = getattr(hold, "_entry", None)
         if entry is None:
             with _PRELOAD_HOLDS_LOCK:

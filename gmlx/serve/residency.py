@@ -165,11 +165,11 @@ class _BusyHold:
 
     def release(self):
         pool, self._pool = self._pool, None
+        entry, self._entry = self._entry, None
         end, self._end = self._end, None
         try:
-            if pool is not None:
-                pool.release(self._entry)
-                self._entry = None
+            if pool is not None and entry is not None:
+                pool.release(entry)
         finally:
             if end is not None:
                 end()

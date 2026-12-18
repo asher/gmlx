@@ -859,6 +859,23 @@ def untracked_weight_bytes() -> float:
         return sum(_UNTRACKED_WEIGHTS.values())
 
 
+def untracked_weight_bytes_excluding(owners) -> float:
+    """Total untracked weight bytes excluding keys owned solely by ``owners``,
+    computed in one lock hold so a concurrent segment load cannot be credited
+    without first being counted in the total."""
+    owner_set = set(owners) if owners else set()
+    with _UNTRACKED_LOCK:
+        if not owner_set:
+            return sum(_UNTRACKED_WEIGHTS.values())
+        total = 0.0
+        for key, n in _UNTRACKED_WEIGHTS.items():
+            ks = _UNTRACKED_OWNERS.get(key)
+            if ks and ks <= owner_set:
+                continue
+            total += n
+        return total
+
+
 def untracked_weight_bytes_for(key: object) -> float:
     with _UNTRACKED_LOCK:
         return _UNTRACKED_WEIGHTS.get(key, 0.0)
@@ -1701,22 +1718,27 @@ def resident_model_bytes_of_keys(model_keys) -> int:
 
 def prefill_room_bytes() -> float | None:
     """The ceiling this process plans under
-    (``capacity.wired_cap_bytes``) less the resident models' weights (plus
-    reclaimable idle peer segment weights), or None before any model
-    registers or without Metal."""
+    (``capacity.wired_cap_bytes``) less the resident models' weights
+    (excluding sheddable idle peer segment weights), or None before any
+    model registers or without Metal."""
+    from gmlx.cluster.memory import idle_segment_model_ids
+
+    drop = set(idle_segment_model_ids())
     room: float | None = None
     hit = False
     resident = 0
     seen = 0
     with _RESIDENT_LOCK:
-        if _ROOM:
+        if not drop and _ROOM:
             room = _ROOM[0]
             hit = True
         elif not _RESIDENT:
             return None
         else:
             union: dict[int, int] = {}
-            for arrays in _RESIDENT.values():
+            for k, arrays in _RESIDENT.items():
+                if k in drop:
+                    continue
                 union.update(arrays)
             resident = sum(union.values())
             seen = _RESIDENCY[0]
@@ -1725,16 +1747,13 @@ def prefill_room_bytes() -> float | None:
 
         cap = wired_cap_bytes()
         room = None if cap is None else cap - resident
-        with _RESIDENT_LOCK:
-            # A load or unload since the sum makes this room stale: keep it
-            # out of the cache.
-            if _RESIDENCY[0] == seen and not _ROOM:
-                _ROOM.append(room)
-    if room is None:
-        return None
-    from gmlx.cluster.memory import idle_segment_resident_bytes
-
-    return room + idle_segment_resident_bytes()
+        if not drop:
+            with _RESIDENT_LOCK:
+                # A load or unload since the sum makes this room stale: keep it
+                # out of the cache.
+                if _RESIDENCY[0] == seen and not _ROOM:
+                    _ROOM.append(room)
+    return room
 
 
 def note_drafter_held(model, drafter) -> None:

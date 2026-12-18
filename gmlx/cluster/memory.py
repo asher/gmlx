@@ -267,6 +267,29 @@ def peer_reclaimable_bytes() -> int:
         return 0
 
 
+def idle_segment_owner_keys() -> list:
+    """Owner keys of sheddable idle peer segments, empty without hosting."""
+    pool = _pool()
+    if pool is None or not hasattr(pool, "idle_segment_owner_keys"):
+        return []
+    try:
+        return list(pool.idle_segment_owner_keys())
+    except Exception:
+        return []
+
+
+def idle_segment_model_ids() -> list[int]:
+    """Model ``id()`` keys of sheddable idle peer segments, empty without
+    hosting."""
+    pool = _pool()
+    if pool is None or not hasattr(pool, "idle_segment_model_ids"):
+        return []
+    try:
+        return list(pool.idle_segment_model_ids())
+    except Exception:
+        return []
+
+
 def idle_segment_untracked_bytes() -> int:
     """Zero-copy weight bytes held exclusively by sheddable idle peer
     segments, 0 with no cluster hosting."""

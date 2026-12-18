@@ -943,10 +943,12 @@ def test_shared_segment_source_key_entries_are_counted_and_shed_together(monkeyp
     s2 = pool._new_entry(("/shared.gguf", None, SEGMENT_KIND, 2, 4, "bf16"), "/shared.gguf",
                          5 * GB, None, kind=SEGMENT_KIND, segment=h2)
     pd.set_thread_untracked_weights_owner(s1.cache_key)
-    pd.note_untracked_weights(5 * GB, key=shared_key)
-    pd.set_thread_untracked_weights_owner(s2.cache_key)
-    pd.note_untracked_weights(5 * GB, key=shared_key)
-    pd.set_thread_untracked_weights_owner(None)
+    try:
+        pd.note_untracked_weights(5 * GB, key=shared_key)
+        pd.set_thread_untracked_weights_owner(s2.cache_key)
+        pd.note_untracked_weights(5 * GB, key=shared_key)
+    finally:
+        pd.set_thread_untracked_weights_owner(None)
     with pool._lock:
         pool._entries[s1.cache_key] = s1
         pool._entries[s2.cache_key] = s2

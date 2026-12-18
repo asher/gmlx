@@ -623,14 +623,14 @@ def available_drained_bytes():
     the buffer cache yields there, so it takes no share, and a cap of 0
     is a known one that leaves no room. None when the device cannot be
     read."""
-    from gmlx.cluster.memory import idle_segment_untracked_bytes
+    from gmlx.cluster.memory import idle_segment_owner_keys
     from gmlx.device import metal_value
-    from gmlx.gen.prefill_decay import untracked_weight_bytes
+    from gmlx.gen.prefill_decay import untracked_weight_bytes_excluding
     from gmlx.stream.installs import live_arena_bytes
     from .capacity import cap_applies, wired_cap_bytes
     from .memory import admit_reserve_bytes
 
-    untracked = max(0.0, untracked_weight_bytes() - idle_segment_untracked_bytes())
+    untracked = untracked_weight_bytes_excluding(idle_segment_owner_keys())
     if cap_applies():
         cap = wired_cap_bytes()
         if cap is None:

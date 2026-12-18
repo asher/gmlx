@@ -649,12 +649,29 @@ class _Segments:
                 0, caches - e.snapshot_bytes - _snaps_taken_on(host, takes))
         return total
 
+    def idle_segment_owner_keys(self) -> list:
+        """Cache keys of sheddable idle peer segments (owners in
+        ``prefill_decay._UNTRACKED_OWNERS``)."""
+        return [e.cache_key for e in self.figures.entries if _sheddable(e)]
+
+    def idle_segment_model_ids(self) -> list[int]:
+        """Model ``id()`` keys in ``prefill_decay._RESIDENT`` belonging to
+        sheddable idle peer segments."""
+        keys: list[int] = []
+        for e in self.figures.entries:
+            if not _sheddable(e):
+                continue
+            model = getattr(e.segment, "model", None)
+            if model is not None:
+                keys.append(id(model))
+        return keys
+
     def idle_segment_untracked_bytes(self) -> int:
         """Zero-copy weight bytes held exclusively by sheddable idle peer
         segments, credited back to preflight drained-room estimates."""
         from gmlx.gen.prefill_decay import untracked_weight_bytes_of_owners
 
-        owners = [e.cache_key for e in self.figures.entries if _sheddable(e)]
+        owners = self.idle_segment_owner_keys()
         if not owners:
             return 0
         return int(untracked_weight_bytes_of_owners(owners)[0])
@@ -665,13 +682,7 @@ class _Segments:
         ``prefill_room_bytes()``."""
         from gmlx.gen.prefill_decay import resident_model_bytes_of_keys
 
-        keys: list[int] = []
-        for e in self.figures.entries:
-            if not _sheddable(e):
-                continue
-            model = getattr(e.segment, "model", None)
-            if model is not None:
-                keys.append(id(model))
+        keys = self.idle_segment_model_ids()
         if not keys:
             return 0
         return int(resident_model_bytes_of_keys(keys))

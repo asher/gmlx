@@ -1213,30 +1213,55 @@ def test_zero_budget_enforces_cluster_reserve_on_eviction_and_snapshot_booking(m
     assert pool4.book_snapshot(seg4, 1, 3 * GB) == []
 
 
-def test_segment_eviction_and_victim_kinds_include_drains_hold():
+def test_segment_eviction_and_victim_kinds_include_drains_hold(monkeypatch):
+    from types import SimpleNamespace
+
     from gmlx.serve.residency_types import IMAGE_KIND, SEGMENT_KIND
     from test_residency import GB, make_pool
 
     # Budget 100 GB, reserve 0, idle image M=40 GB, busy draining segment S1=10 GB,
     # waiting local load _drain_held=30 GB, incoming segment S2=40 GB.
-    # _segment_room assumes M is evicted (50 + 30 + 40 = 120 > 100); _victim_kinds
-    # and _evict_for_room must include _drains_hold() so M's worker is reserved and
-    # M is evicted rather than leaving 90 GB resident + 30 GB drain hold > 100 GB.
+    # Driving real pool.acquire(..., SEGMENT_KIND) must pass _drains_hold() into
+    # _worker_for (reserving the image worker on attempt 1) AND evict M so total
+    # resident + drain hold stays within 100 GB.
     _, pool, _ = make_pool(100, {"/s2.gguf": 40})
     m_idle = pool._new_entry(("img", "/m.gguf"), "/m.gguf", 40 * GB, None, kind=IMAGE_KIND)
     s1 = pool._new_entry(("seg", "/s1.gguf"), "/s1.gguf", 10 * GB, None, kind=SEGMENT_KIND,
                          segment=object())
     s1.busy = 1
     s1.draining = True
+    worker_calls: list[tuple] = []
+    real_worker_for = pool._worker_for
+
+    def spy_worker_for(kind, *, incoming=0, force=frozenset(), extra=0):
+        worker_calls.append((kind, incoming, force, extra))
+        return real_worker_for(kind, incoming=incoming, force=force, extra=extra)
+
+    monkeypatch.setattr(pool, "_worker_for", spy_worker_for)
+    monkeypatch.setattr(
+        pool, "_build_segment",
+        lambda cache_key, model_path, footprint, *, ttl=None, build_spec=None: pool._new_entry(
+            cache_key, model_path, footprint, ttl, kind=SEGMENT_KIND,
+            segment=SimpleNamespace(
+                model=object(), cache_bytes=0, live=0, stopped=False, stop=lambda: None,
+            ),
+        ),
+    )
     with pool._lock:
         pool._entries[m_idle.cache_key] = m_idle
         pool._entries[s1.cache_key] = s1
         pool._drain_held = 30 * GB
-        extra = pool._segment_reserve() + pool._drains_hold()
-        assert IMAGE_KIND in pool._victim_kinds(40 * GB, extra=extra)
-        torn: list = []
-        assert pool._evict_for_room(40 * GB, model_path="/s2.gguf", torn=torn, extra=extra)
-        assert torn == [m_idle]
+        pool._publish()
+
+    seg_spec = SimpleNamespace(footprint=40 * GB, weight_bytes=40 * GB, kv_bytes=0)
+    entry = pool.acquire("/s2.gguf", None, SEGMENT_KIND, build_spec=seg_spec)
+    try:
+        assert worker_calls and worker_calls[0][3] == 30 * GB
+        with pool._lock:
+            assert m_idle.cache_key not in pool._entries
+            assert entry.cache_key in pool._entries
+    finally:
+        pool.release(entry)
 
 
 def test_hyv4_top_k_per_row_bounds_shape_and_untrusted_reply_size():

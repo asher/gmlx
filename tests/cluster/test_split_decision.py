@@ -1143,12 +1143,16 @@ def test_local_offer_bytes_respects_budget_and_pinned_busy_models(monkeypatch):
     from test_residency import GB, make_pool
 
     monkeypatch.setattr(placement, "local_room_bytes", lambda: 100 * GB)
-    _, pool, _ = make_pool(40, {"/pinned.gguf": 15, "/idle.gguf": 10, "/seg.gguf": 8})
+    _, pool, _ = make_pool(40, {
+        "/pinned.gguf": 15, "/idle.gguf": 10, "/seg.gguf": 8, "/m.gguf": 15,
+    })
     e_pinned = pool._new_entry(("p", "/pinned.gguf"), "/pinned.gguf", 15 * GB, None)
     e_pinned.pinned = True
     e_idle = pool._new_entry(("i", "/idle.gguf"), "/idle.gguf", 10 * GB, None)
-    e_seg = pool._new_entry(("s", "/seg.gguf"), "/seg.gguf", 8 * GB, None,
-                            kind=SEGMENT_KIND, segment=object())
+    e_seg = pool._new_entry(
+        ("/seg.gguf", None, SEGMENT_KIND, 0, 2, "fp16"), "/seg.gguf", 8 * GB, None,
+        kind=SEGMENT_KIND, segment=object(),
+    )
     e_seg.busy = 1
     with pool._lock:
         pool._entries[e_pinned.cache_key] = e_pinned
@@ -1161,4 +1165,75 @@ def test_local_offer_bytes_respects_budget_and_pinned_busy_models(monkeypatch):
     # Unbudgeted pool falls back to local_room_bytes() minus non-evictables.
     pool._budget = 0
     assert pool.local_offer_bytes() == 75 * GB
+
+    # Wire check: pool.acquire -> _acquire_cold -> prep.offer_room = pool.local_offer_bytes()
+    # -> Splits.make -> Splits._plan_and_load must pass 25 GB as offers[0].room_bytes (not 100 GB).
+    from gmlx.cluster import identity as id_mod
+    from gmlx.cluster import prepare
+    from gmlx.cluster import profile as prof_mod
+    from gmlx.config import ClusterCfg, ModelClusterCfg
+
+    pool._budget = 40 * GB
+    e_idle.busy = 0
+    assert pool.local_offer_bytes() == 25 * GB
+    seen_offers: list = []
+
+    class _FakeSplits(prepare.Splits):
+        def __init__(self):
+            self.ccfg = ClusterCfg(name="alpha", port=8790)
+            self.name = "alpha"
+            self.node_id = "a" * 32
+            self.home = SimpleNamespace()
+            self._lock = threading.Lock()
+            self._claims = {}
+            self._held = {}
+            self._said = set()
+
+        def _up(self, pins, skipped):
+            return [SimpleNamespace(name="beta", node_id="b" * 32)]
+
+        def _reach(self, peer, skipped):
+            return (
+                SimpleNamespace(bye=lambda: None),
+                placement.Offer("beta", 60 * GB, local=False, node_id="b" * 32),
+                {},
+            )
+
+        def _price_and_load(self, p, short, skipped):
+            return self._plan_and_load(p, short, skipped)
+
+        def _load(self, prep, plan, links):
+            return None
+
+        def _not_split(self, p):
+            pass
+
+    fake_splits = _FakeSplits()
+    monkeypatch.setattr(prof_mod, "load", lambda *a, **k: None)
+    monkeypatch.setattr(prof_mod, "planner_profile", lambda *a, **k: None)
+    monkeypatch.setattr(id_mod, "file_identity", lambda p: "1" * 64)
+
+    def spy_plan_priced(priced, offers, **kw):
+        seen_offers.append([o.room_bytes for o in offers])
+        return SimpleNamespace(kind=placement.KIND_LOCAL, fits=True, placements=(),
+                               reasons=())
+
+    monkeypatch.setattr(placement, "plan_priced", spy_plan_priced)
+    prep = prepare.Prepared(
+        splits=fake_splits, model_path="/m.gguf", identity="1" * 64,
+        policy="always", pins=None,
+        priced=SimpleNamespace(costs=(), spec=None, facts={"model_type": "llama"}),
+        plan=None,
+    )
+    monkeypatch.setattr(fake_splits, "prepare", lambda *a, **k: prep)
+    pool.splits = fake_splits
+    entry = pool.acquire(
+        "/m.gguf", None, "auto",
+        build_spec=SimpleNamespace(cluster=ModelClusterCfg(split="always")),
+    )
+    try:
+        assert prep.offer_room == 25 * GB
+        assert seen_offers and seen_offers[0][0] == 25 * GB
+    finally:
+        pool.release(entry)
 

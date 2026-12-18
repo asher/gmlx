@@ -1670,3 +1670,141 @@ def test_prepared_close_serializes_and_waits_for_inflight_unload():
     assert second_done.is_set()
     assert unloads == ["start", "done"]
     assert prep.hops == []
+
+
+def test_rehome_retained_hold_races_with_release_preload_holds(make_node, gguf, monkeypatch):
+    from gmlx.serve.patches import routes as patch_routes
+    from gmlx.serve.residency import _BusyHold
+
+    m = _macs(make_node, gguf, monkeypatch)
+    with patch_routes._PRELOAD_HOLDS_LOCK:
+        saved_holds = list(patch_routes._PRELOAD_HOLDS)
+        patch_routes._PRELOAD_HOLDS.clear()
+    try:
+        # Direction B: _release_preload_holds(only_evicted=True) running while
+        # a re-home is actively building the replacement entry must not release
+        # the retained hold or strip the pin from the replacement entry.
+        entry = m.alpha.pool.acquire(m.path, None, "auto", build_spec=Spec(cluster=PINNED))
+        assert entry.split is not None
+        hold = _BusyHold(m.alpha.pool, entry)
+        with patch_routes._PRELOAD_HOLDS_LOCK:
+            patch_routes._PRELOAD_HOLDS.append(hold)
+        m.alpha.pool.mark_retained(hold)
+
+        m.short["now"] = False
+        m.clock[0] += IDLE + 1.0
+        real_acquire = m.alpha.pool.acquire
+        released_mid: list[int] = []
+
+        def release_during_build(path, *a, **kw):
+            if rehoming.get() is not None and not released_mid:
+                released_mid.append(
+                    patch_routes._release_preload_holds(
+                        m.alpha.pool, None, only_evicted=True
+                    )
+                )
+            return real_acquire(path, *a, **kw)
+
+        monkeypatch.setattr(m.alpha.pool, "acquire", release_during_build)
+        assert m.alpha.pool.rehome_idle() == [m.path]
+        assert released_mid == [0]
+        whole = split_entry(m.alpha, m.path)
+        assert whole is not None and whole.split is None
+        assert whole.busy == 1 and whole.retained == 1
+        assert hold._entry is whole and hold._pool is m.alpha.pool
+        assert hold in patch_routes._PRELOAD_HOLDS
+
+        # Clean up whole before Direction A.
+        assert patch_routes._release_preload_holds(m.alpha.pool, m.path) == 1
+        assert m.alpha.pool.evict(m.path) is True
+
+        # Direction A: POST /unload (clear(ignore_retained=True) +
+        # _release_preload_holds(only_evicted=True)) landing right after
+        # acquire() returns got and before _rehome re-acquires _lock must not
+        # resurrect an orphan retained pin onto got.
+        monkeypatch.setattr(m.alpha.pool, "acquire", real_acquire)
+        m.short["now"] = True
+        entry2 = m.alpha.pool.acquire(m.path, None, "auto", build_spec=Spec(cluster=PINNED))
+        assert entry2.split is not None
+        hold2 = _BusyHold(m.alpha.pool, entry2)
+        with patch_routes._PRELOAD_HOLDS_LOCK:
+            patch_routes._PRELOAD_HOLDS.append(hold2)
+        m.alpha.pool.mark_retained(hold2)
+
+        m.short["now"] = False
+        m.clock[0] += IDLE + 1.0
+        got_box: list = []
+
+        def unload_after_acquire(path, *a, **kw):
+            got = real_acquire(path, *a, **kw)
+            if rehoming.get() is not None and not got_box:
+                got_box.append(got)
+                m.alpha.pool.clear(ignore_retained=True)
+                patch_routes._release_preload_holds(
+                    m.alpha.pool, None, only_evicted=True
+                )
+            return got
+
+        monkeypatch.setattr(m.alpha.pool, "acquire", unload_after_acquire)
+        assert m.alpha.pool.rehome_idle() == [m.path]
+        assert len(got_box) == 1
+        assert got_box[0].busy == 0 and got_box[0].retained == 0
+        assert hold2._pool is None and hold2._entry is None
+        assert hold2 not in patch_routes._PRELOAD_HOLDS
+        with m.alpha.pool._lock:
+            assert not m.alpha.pool._retained_holds
+        # Because got was not pinned by an orphan retained hold, clear evicts it cleanly.
+        assert m.alpha.pool.clear(ignore_retained=False) is True
+        assert m.alpha.pool.resident_entry(m.path) is None
+    finally:
+        with patch_routes._PRELOAD_HOLDS_LOCK:
+            patch_routes._PRELOAD_HOLDS[:] = saved_holds
+        m.alpha.close()
+        m.beta.close()
+
+
+def test_busy_hold_release_handles_cleared_entry_without_calling_pool_release_none():
+    from gmlx.serve.residency import _BusyHold
+
+    released: list = []
+    pool = SimpleNamespace(release=lambda e: released.append(e))
+    entry = SimpleNamespace(model_path="/m.gguf")
+    hold = _BusyHold(pool, entry)
+    # Simulate concurrent neutering that cleared _entry before release() finished.
+    hold._entry = None
+    hold.release()
+    assert released == []
+    assert hold._pool is None and hold._entry is None
+
+    # Normal release still delivers entry once and clears both fields.
+    hold2 = _BusyHold(pool, entry)
+    hold2.release()
+    hold2.release()
+    assert released == [entry]
+    assert hold2._pool is None and hold2._entry is None
+
+
+def test_close_splits_during_rehome_learn_claims_and_closes_kept_split(
+        make_node, gguf, monkeypatch):
+    m = _macs(make_node, gguf, monkeypatch)
+    try:
+        entry, seg = _split(m)
+        m.short["now"] = False
+        m.clock[0] += IDLE + 1.0
+        real_learn = m.alpha.pool._rehome_learn
+        seen: list[tuple[bool, bool, bool]] = []
+
+        def close_during_learn(run):
+            had_kept = run.kept is not None
+            closed = m.alpha.pool.close_splits()
+            cleared = run.kept is None
+            seen.append((had_kept, closed, cleared))
+            return real_learn(run)
+
+        monkeypatch.setattr(m.alpha.pool, "_rehome_learn", close_during_learn)
+        assert m.alpha.pool.rehome_idle() == [m.path]
+        assert seen == [(True, True, True)]
+        assert seg.gone.wait(60) and wait_split_closes(60)
+    finally:
+        m.alpha.close()
+        m.beta.close()
