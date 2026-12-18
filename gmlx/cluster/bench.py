@@ -403,6 +403,22 @@ def _pin_of(pin) -> dict | None:
     return {"nodes": list(pin.get("nodes") or ()), "cuts": list(pin.get("cuts") or ())}
 
 
+def _pin_state(pin, extra: dict | None = None) -> dict | None:
+    """Full pin state including ``learn`` and ``bench`` so settle() and
+    _restore distinguish a bench arm from an identically placed user pin."""
+    if not isinstance(pin, dict):
+        return None
+    ex = extra or {}
+    learn = pin["learn"] if "learn" in pin else ex.get("learn", True)
+    bench = pin["bench"] if "bench" in pin else ex.get("bench", False)
+    return {
+        "nodes": list(pin.get("nodes") or ()),
+        "cuts": list(pin.get("cuts") or ()),
+        "learn": bool(learn),
+        "bench": bool(bench),
+    }
+
+
 def _pin_text(pin) -> str:
     if not pin:
         return "no pin"
@@ -418,9 +434,11 @@ class _Pinner:
     def __init__(self, api, model: str, before, *, wait: float, say):
         self.api, self.model = api, model
         self.last = _pin_of(before)
+        self.last_state = _pin_state(before)
         self.moved = False
         self.unsure = False
         self.sent = None
+        self.sent_state = None
         self.wait = float(wait)
         self.say = say
 
@@ -434,7 +452,9 @@ class _Pinner:
             raise
         except BaseException:
             # No answer came, so the server may hold the pin or not.
-            self.unsure, self.sent = True, _pin_of(pin)
+            self.unsure = True
+            self.sent = _pin_of(pin)
+            self.sent_state = _pin_state(pin, extra)
             raise
         self.unsure = False
         return got
@@ -444,7 +464,10 @@ class _Pinner:
         most ``wait`` seconds. ApiError 409 with the server's pin when
         another client changed it."""
         got = self._post(pin, extra)
-        self.last, self.moved = _pin_of(got.get("pin")), True
+        raw_pin = got.get("pin")
+        self.last = _pin_of(raw_pin)
+        self.last_state = _pin_state(raw_pin, extra)
+        self.moved = True
         until = time.monotonic() + self.wait
         while got.get("busy") and time.monotonic() < until:
             time.sleep(_RETRY_S)
@@ -453,18 +476,20 @@ class _Pinner:
 
     def settle(self) -> str | None:
         """After a pin whose answer never came, read the server's pin from
-        the plan route: the pin sent counts as set, the pin set last means
-        it was not. Anything else is another client's, whose text it
-        returns; else None."""
+        the plan route: the pin sent (including learn/bench flags) counts as
+        set, the pin set last means it was not. Anything else is another
+        client's, whose text it returns; else None."""
         if not self.unsure:
             return None
-        now = _pin_of(_plan(self.api, self.model).get("pin"))
+        raw = _plan(self.api, self.model).get("pin")
+        now = _pin_of(raw)
+        now_state = _pin_state(raw)
         self.unsure = False
-        if now == self.sent:
-            self.moved = self.moved or now != self.last
-            self.last = now
+        if now_state == self.sent_state:
+            self.moved = self.moved or now_state != self.last_state
+            self.last, self.last_state = now, now_state
             return None
-        if now == self.last:
+        if now_state == self.last_state:
             return None
         return _pin_text(now)
 
@@ -498,10 +523,19 @@ def _restore(pinner: _Pinner, before, say) -> str:
 
     try:
         now = pinner.settle()
-        if now is not None:
-            return changed(now)
-        if not pinner.moved:
-            return "done"
+    except KeyboardInterrupt:
+        say(f"the pin of {model} may not be put back; to put it back: "
+            f"{_restore_command(api, model, before)}")
+        raise
+    except BenchError:
+        say(f"the pin of {model} was not put back; to put it back: "
+            f"{_restore_command(api, model, before)}")
+        raise
+    if now is not None:
+        return changed(now)
+    if not pinner.moved:
+        return "done"
+    try:
         got = pinner.send(before)
     except ApiError as e:
         now = _changed(e)
@@ -514,11 +548,18 @@ def _restore(pinner: _Pinner, before, say) -> str:
         raise
     except BenchError:
         if not pinner.unsure:
+            say(f"the pin of {model} was not put back; to put it back: "
+                f"{_restore_command(api, model, before)}")
             raise
-        now = pinner.settle()
+        try:
+            now = pinner.settle()
+        except BenchError:
+            say(f"the pin of {model} was not put back; to put it back: "
+                f"{_restore_command(api, model, before)}")
+            raise
         if now is not None:
             return changed(now)
-        if pinner.last != _pin_of(before):
+        if pinner.last_state != _pin_state(before):
             say(f"the pin of {model} was not put back; to put it back: "
                 f"{_restore_command(api, model, before)}")
             raise
@@ -562,8 +603,10 @@ def run_arm(api, model: str, file: str, arm: Arm, *, max_tokens: int, repeat: in
         if pinner is None:
             pinner = _Pinner(api, model, None, wait=RESTORE_WAIT_S, say=say)
         pin = {"nodes": list(arm.nodes), "cuts": list(arm.cuts)}
+        extra = {"learn": False, "bench": True}
+        want_state = _pin_state(pin, extra)
         try:
-            got = pinner.send(pin, {"learn": False, "bench": True})
+            got = pinner.send(pin, extra)
         except ApiError as e:
             now = _changed(e)
             if now is None:
@@ -578,7 +621,7 @@ def run_arm(api, model: str, file: str, arm: Arm, *, max_tokens: int, repeat: in
             if now is not None:
                 raise BenchError(f"the pin of {model} was changed while the bench ran "
                                  f"({now}); the bench stops") from None
-            if pinner.last != pin:
+            if pinner.last_state != want_state:
                 raise
             got = {"pin": pin}
         if got.get("busy"):

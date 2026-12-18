@@ -573,3 +573,53 @@ def test_plan_route_respects_kept_here_for_streamed_model(served):
                           json={"model": "streamed", "cuts": [2]})
     assert r_pin.status_code == 422, r_pin.text
     assert "stream: experts keeps it on one Mac" in r_pin.json()["error"]["message"]
+
+
+# Medium #25 & #27: POST /v1/cluster/pin echoes learn/bench flags and refuses
+# empty or comma-only strings without clearing an existing pin.
+
+def test_pin_route_echoes_flags_and_rejects_empty_csv_strings(served):
+    s = served
+    ok = _post(s, "/v1/cluster/pin", model="tiny", cuts=[2], learn=False, bench=True)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["pin"] == {"nodes": [], "cuts": [2], "learn": False, "bench": True}
+    for bad in ({"cuts": ""}, {"cuts": ","}, {"cuts": "1,,2"}, {"nodes": ""}, {"nodes": "a,,b"}):
+        r = _post(s, "/v1/cluster/pin", model="tiny", **bad)
+        assert r.status_code == 400, (bad, r.text)
+    # Existing pin must still be intact.
+    assert s.node.splits.pinned(s.path) is not None
+    assert s.node.splits.pinned(s.path).cuts == (2,)
+    assert s.node.splits.bench_pinned(s.path) is True
+
+
+# Medium #28: OSError from ClusterHome.node_id() converts to PairingError so
+# GET /v1/cluster and POST /v1/cluster/plan return clean handled responses.
+
+def test_routes_handle_unwritable_home_node_id_oserror(served, monkeypatch, tmp_path):
+    from gmlx.cluster import pairing, routes as cluster_routes
+    from gmlx.serve.patches.cluster import STORE_UNREAD
+
+    s = served
+    fresh = pairing.ClusterHome(tmp_path / "ro-cluster")
+    monkeypatch.setattr(s.node, "home", fresh)
+    monkeypatch.setattr(pairing, "_write_private",
+                        lambda *a, **k: (_ for _ in ()).throw(PermissionError("read-only")))
+
+    # Running cluster with unwritable store: GET /v1/cluster returns 200 with
+    # STORE_UNREAD_RUNNING; POST /v1/cluster/plan returns handled 500 JSON.
+    r_status = s.client.get("/v1/cluster", headers=AUTH)
+    assert r_status.status_code == 200, r_status.text
+    assert r_status.json()["reason"] == cluster_routes.STORE_UNREAD_RUNNING
+
+    r_plan = _post(s, "/v1/cluster/plan", model="tiny")
+    assert r_plan.status_code == 500, r_plan.text
+    assert r_plan.json()["error"]["message"] == STORE_UNREAD
+
+    # Cluster off (_NODE is None) with unwritable default home: GET /v1/cluster
+    # returns 200 with node_id=None and STORE_UNREAD.
+    monkeypatch.setattr(sc, "_NODE", None)
+    monkeypatch.setattr(pairing, "default_home", lambda: tmp_path / "ro-cluster-2")
+    r_off = s.client.get("/v1/cluster", headers=AUTH)
+    assert r_off.status_code == 200, r_off.text
+    assert r_off.json()["node_id"] is None
+    assert r_off.json()["reason"] == STORE_UNREAD

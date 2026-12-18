@@ -125,12 +125,13 @@ def parse_lookup(text: str) -> list[Resolved]:
 
 
 def parse_addresses(text: str) -> list[Address]:
-    """Addresses from ``dns-sd -G v4v6``. An IPv6 address keeps its
-    ``%interface`` scope; one with an unnamed scope is dropped."""
-    out = []
+    """Addresses from ``dns-sd -G v4v6``, applying ``Add`` and ``Rmv``
+    records in order so revoked addresses are not returned. An IPv6 address
+    keeps its ``%interface`` scope; one with an unnamed scope is dropped."""
+    live: dict[tuple[str, str, int], Address] = {}
     for line in text.splitlines():
         m = _ADDR.match(line)
-        if not m or m.group(1) != "Add":
+        if not m:
             continue
         addr = m.group(4)
         if "%<" in addr:
@@ -138,8 +139,14 @@ def parse_addresses(text: str) -> list[Address]:
         if ":" in addr:
             host, _, scope = addr.partition("%")
             addr = host.lower() + (f"%{scope}" if scope else "")
-        out.append(Address(m.group(3).rstrip("."), addr, int(m.group(2))))
-    return out
+        host_name = m.group(3).rstrip(".")
+        iface = int(m.group(2))
+        key = (host_name, addr, iface)
+        if m.group(1) == "Add":
+            live[key] = Address(host_name, addr, iface)
+        else:
+            live.pop(key, None)
+    return list(live.values())
 
 
 def _run(args: list[str], seconds: float) -> str:

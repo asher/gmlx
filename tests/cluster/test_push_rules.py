@@ -2242,3 +2242,38 @@ def test_receiver_held_skips_non_regular_fifo(pushing, tmp_path):
     p.rx._model_dirs = (str(other_dir),)
     f = SimpleNamespace(name="trap.gguf", size=0)
     assert p.rx._held(str(p.folder), "0" * 64, [f]) is None
+
+
+# Medium #28: discovery._pair_images passes sibling shards to catalog.encoder_matches
+# so staged multi-shard text encoders (/dev/fd/<N>) are detected.
+
+def test_pair_images_passes_shards_to_encoder_matches(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from gmlx.image import catalog
+    from gmlx.load import discovery as load_disc
+
+    dit = str(tmp_path / "flux-dit.gguf")
+    enc1 = str(tmp_path / "enc-00001-of-00002.gguf")
+    enc2 = str(tmp_path / "enc-00002-of-00002.gguf")
+    classified = [
+        SimpleNamespace(path=dit, kind="image-dit", arch="flux", n_embd=None),
+        SimpleNamespace(path=enc1, kind="model", arch="t5encoder", n_embd=4096),
+    ]
+    seen_shards: list = []
+
+    monkeypatch.setattr(catalog, "dit_identity", lambda info, *, shards=None: ("flux", "dev"))
+    monkeypatch.setattr(catalog, "_spec",
+                        lambda fam: SimpleNamespace(arch="t5encoder", hidden=4096))
+    monkeypatch.setattr(catalog, "wants_tower", lambda fam: False)
+
+    def spy_encoder_matches(info, fam, *, shards=None):
+        seen_shards.append((info, shards))
+        return False
+
+    monkeypatch.setattr(catalog, "encoder_matches", spy_encoder_matches)
+    load_disc._pair_images(
+        classified, chat=[], used_ids=set(), images=[], encoder_ids={},
+        sources={enc1: "/dev/fd/91", enc2: "/dev/fd/92"},
+    )
+    assert seen_shards == [("/dev/fd/91", ["/dev/fd/91", "/dev/fd/92"])]

@@ -1917,3 +1917,45 @@ def test_wait_disarms_during_handoff_refuses_none_withdraw_and_cleans_up_on_inte
     rc3 = cli._wait(SimpleNamespace(name=None, port=None), a3.home, ccfg)
     assert rc3 == 1
     assert "peers.json write failed" in capsys.readouterr().err
+
+
+# Medium #28: _server and _server_state read api_key from the running server's
+# runfile config, and _server does not double-bracket bracketed IPv6 hosts.
+
+def test_bench_server_and_status_read_runfile_api_key_and_strip_ipv6_brackets(
+        tmp_path, monkeypatch, _no_local_server):
+    from types import SimpleNamespace
+
+    from gmlx.serve import lifecycle
+
+    # Bracketed IPv6 hosts must not be double-bracketed.
+    for raw_host in ("[::1]", "[::]"):
+        args = SimpleNamespace(api_key=None, url=None, config="/tmp/cfg.yaml")
+        cfg = SimpleNamespace(host=raw_host, port=8080, api_key=None)
+        root, _ = cli._server(args, cfg)
+        assert root == "http://[::1]:8080"
+
+    # Runfile config api_key is picked up by both _server and _server_state.
+    cfg_file = tmp_path / "server.yaml"
+    cfg_file.write_text("server:\n  api_key: runfile-secret\n")
+    run = {"host": "127.0.0.1", "port": 8089, "config": str(cfg_file)}
+    monkeypatch.delenv("GMLX_API_KEY", raising=False)
+    monkeypatch.setattr(lifecycle, "auto_target", lambda h, p: ("127.0.0.1", 8089))
+    monkeypatch.setattr(lifecycle, "classify_runs", lambda: ([run], []))
+    monkeypatch.setattr(lifecycle, "run_config_path", lambda r: r.get("config"))
+
+    root, key = cli._server(SimpleNamespace(api_key=None, url=None, config=None), None)
+    assert root == "http://127.0.0.1:8089"
+    assert key == "runfile-secret"
+
+    seen_keys: list[str | None] = []
+    monkeypatch.setattr(
+        cli, "_cluster_of",
+        lambda host, port, api_key=None: (
+            seen_keys.append(api_key)
+            or {"url": f"{host}:{port}", "enabled": True, "reason": "a peer is paired"}
+        ),
+    )
+    st = _no_local_server["state"](None, None)
+    assert st is not None and st["enabled"] is True
+    assert seen_keys == ["runfile-secret"]

@@ -687,9 +687,11 @@ def _shape_matches(kv: dict, spec) -> bool:
             and kv.get(f"{arch}.block_count") == spec.layers)
 
 
-def encoder_matches(path: str, family: str, kv: dict | None = None) -> bool:
+def encoder_matches(path: str, family: str, kv: dict | None = None, *,
+                    shards: list | None = None) -> bool:
     """Whether the text GGUF at ``path`` holds the weights the family
-    conditions on: its arch and shape, then the identity digests."""
+    conditions on: its arch and shape, then the identity digests. ``shards``
+    lists shard files when read from paths other than their final names."""
     from .fingerprint import ImageModelError
     from .text_encoder import check_encoder_file
 
@@ -697,7 +699,7 @@ def encoder_matches(path: str, family: str, kv: dict | None = None) -> bool:
     if spec is None or not _shape_matches(kv or _kv(path), spec):
         return False
     try:
-        check_encoder_file(_view(path), spec)
+        check_encoder_file(_view(path, shards), spec)
     except (ImageModelError, OSError, ValueError):
         return False
     return True

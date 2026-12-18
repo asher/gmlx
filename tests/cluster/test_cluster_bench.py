@@ -887,3 +887,129 @@ def test_bench_out_cleans_up_temp_file_on_replace_failure(monkeypatch, tmp_path,
     assert "was not written" in capsys.readouterr().err
     leftover = [p.name for p in tmp_path.iterdir() if p.name.startswith(".bench.json.")]
     assert leftover == []
+
+
+# Medium #25: _Pinner.settle compares learn/bench flags so an arm matching an
+# existing user pin is restored on timeout/Ctrl-C and refused when never applied;
+# _restore prints its curl hint even if settle() fails against an unreachable server.
+
+def test_pinner_settle_tracks_bench_flags_and_restore_prints_curl_when_unreachable():
+    before = {"nodes": ["alpha", "beta"], "cuts": [2]}
+    arm_pin = {"nodes": ["alpha", "beta"], "cuts": [2]}
+    extra = {"learn": False, "bench": True}
+    posted: list[dict] = []
+
+    class _ArrivedApi:
+        root = "http://127.0.0.1:8080"
+        key = None
+
+        def __init__(self):
+            self.server_pin = dict(before)
+
+        def post(self, path, body):
+            posted.append(body)
+            if body.get("bench"):
+                # Request arrived on server, then reply timed out.
+                self.server_pin = {
+                    "nodes": list(body["nodes"]), "cuts": list(body["cuts"]),
+                    "learn": body.get("learn", True), "bench": True,
+                }
+                raise B.BenchError("timed out waiting for pin reply")
+            self.server_pin = {
+                "nodes": list(body["nodes"]), "cuts": list(body["cuts"]),
+                "learn": body.get("learn", True), "bench": body.get("bench", False),
+            }
+            return {"pin": dict(self.server_pin), "busy": False}
+
+    api = _ArrivedApi()
+    say_lines: list[str] = []
+    pinner = B._Pinner(api, "tiny", before, wait=0.0, say=say_lines.append)
+    # Simulate _plan returning server_pin with bench=True, learn=False.
+    orig_plan = B._plan
+    B._plan = lambda _api, _model: {"pin": dict(api.server_pin)}
+    try:
+        with pytest.raises(B.BenchError):
+            pinner.send(arm_pin, extra)
+        assert pinner.unsure is True
+        # _restore settles, sees moved=True because bench/learn changed, and puts back before.
+        assert B._restore(pinner, before, say_lines.append) == "done"
+        assert api.server_pin["bench"] is False and api.server_pin["learn"] is True
+        assert len(posted) == 2
+
+        # Pre-arrival failure on matching user pin: run_arm must raise instead of
+        # mistaking the unchanged user pin for an applied bench pin.
+        api.server_pin = dict(before)
+        pinner2 = B._Pinner(api, "tiny", before, wait=0.0, say=say_lines.append)
+
+        def _drop_before_arrival(path, body):
+            raise B.BenchError("connection reset before send")
+
+        api.post = _drop_before_arrival
+        arm = B.Arm(key="2", nodes=("alpha", "beta"), cuts=(2,), prompt_tokens=64, pin=True)
+        with pytest.raises(B.BenchError, match="connection reset"):
+            B.run_arm(api, "tiny", "tiny.gguf", arm, max_tokens=4, repeat=1,
+                      pinner=pinner2, say=say_lines.append)
+        assert pinner2.moved is False
+
+        # Unreachable server during _restore's settle() must print manual curl hint.
+        pinner3 = B._Pinner(api, "tiny", before, wait=0.0, say=say_lines.append)
+        pinner3.unsure = True
+        pinner3.sent = arm_pin
+        pinner3.sent_state = B._pin_state(arm_pin, extra)
+        B._plan = lambda _api, _model: (_ for _ in ()).throw(B.BenchError("server down"))
+        hints: list[str] = []
+        with pytest.raises(B.BenchError, match="server down"):
+            B._restore(pinner3, before, hints.append)
+        assert any("curl -X POST" in line and "/v1/cluster/pin" in line for line in hints)
+    finally:
+        B._plan = orig_plan
+
+
+# Medium #26: --save-profile refuses a prefill-only (--max-tokens 1, 0 decode
+# steps) run so it does not overwrite a valid saved profile on disk.
+
+def test_save_profile_refuses_prefill_only_max_tokens_one_run(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    home = ClusterHome()
+    ident = "cd" * 32
+    existing = {"file": "tiny.gguf", "model_type": "llama", "n_layers": 4,
+                "updated": 1.0, "source": "bench", "best": {},
+                "nodes": {"studio": profile.node_entry(decode_layer_s=2e-3, decode_samples=3)},
+                "links": {}}
+    saved_path = profile.save(home, ident, existing)
+    before = saved_path.read_text()
+
+    prefill_only_doc = {
+        "meta": {"node_id": home.node_id(), "node": "studio", "profile": None,
+                 "skipped": [], "best": {}, "restore": "done", "links": {}},
+        "models": [{"identity": ident, "file": "tiny.gguf", "model_type": "llama",
+                    "n_layers": 4}],
+        "results": {
+            "2": {
+                "nodes": ["studio", "beta"], "cuts": [2], "prompt_tokens": 512,
+                "requests": [{"prompt_tokens": 512, "completion_tokens": 1}],
+                "failed": 0, "since": 1,
+                "ttft_s": B.spread([0.1]), "prefill_tok_s": B.spread([5120.0]),
+                "decode_tok_s": B.spread(()), "completion_tokens": B.spread([1]),
+                "hops": [],
+                "measured": {
+                    "nodes": {
+                        "studio": {
+                            "node_id": home.node_id(), "chip": "Apple M3",
+                            "decode_layer_s": None, "decode_samples": 0,
+                            "prefill_layer_s": 1e-4, "prefill_fixed_s": 0.0,
+                            "prefill_samples": 1,
+                        },
+                    },
+                    "links": {},
+                },
+            },
+        },
+        "config": {},
+    }
+    monkeypatch.setattr(B, "bench", lambda *a, **k: prefill_only_doc)
+    rc = cli.cmd_cluster(["bench", "tiny", "--url", "http://x", "--max-tokens", "1",
+                          "--save-profile", "--config", _config(tmp_path)])
+    assert rc == 1
+    assert "left unchanged" in capsys.readouterr().err
+    assert saved_path.read_text() == before

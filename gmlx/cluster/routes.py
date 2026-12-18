@@ -125,7 +125,7 @@ def _node_id(home) -> str | None:
 
     try:
         return home.node_id()
-    except PairingError:
+    except (PairingError, OSError):
         return None
 
 
@@ -399,8 +399,7 @@ def pin(body: dict) -> dict:
               f"is pinned to {_pin_text(pins)}" if pins is not None else "has no pin",
               "; it loads so once its requests end and it unloads" if busy else "")
     return {"model": model, "file": os.path.basename(path),
-            "pin": None if pins is None else {"nodes": list(pins.nodes),
-                                              "cuts": list(pins.cuts)},
+            "pin": _pin_doc(pins, learn, bench),
             "evicted": evicted, "busy": busy}
 
 

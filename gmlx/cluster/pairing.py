@@ -295,14 +295,17 @@ class ClusterHome:
         doc = self._read_json(self.node_path, None, NODE_FILE_MAX)
         if isinstance(doc, dict) and is_node_id(doc.get("node_id")):
             return doc["node_id"]
-        with self.locked():
-            doc = self._read_json(self.node_path, None, NODE_FILE_MAX)
-            if isinstance(doc, dict) and is_node_id(doc.get("node_id")):
-                return doc["node_id"]
-            node_id = secrets.token_hex(16)
-            _write_private(self.node_path, json.dumps(
-                {"node_id": node_id, "created": time.time()}, indent=2) + "\n")
-            return node_id
+        try:
+            with self.locked():
+                doc = self._read_json(self.node_path, None, NODE_FILE_MAX)
+                if isinstance(doc, dict) and is_node_id(doc.get("node_id")):
+                    return doc["node_id"]
+                node_id = secrets.token_hex(16)
+                _write_private(self.node_path, json.dumps(
+                    {"node_id": node_id, "created": time.time()}, indent=2) + "\n")
+                return node_id
+        except OSError as e:
+            raise PairingError(f"cannot read or write {self.node_path}: {e}") from None
 
     def peers(self) -> list[PeerRecord]:
         """The paired Macs. ``peers.json`` is read again only when it

@@ -205,7 +205,7 @@ def status_doc(ccfg, home, *, check: bool = True, push_dir: str | None = None,
     try:
         peers = home.peers()
         node_id = home.node_id()
-    except PairingError as e:
+    except (PairingError, OSError) as e:
         if unread is None:
             raise
         if on_unread is not None:
@@ -247,7 +247,11 @@ def _server_state(cfg, config: str | None) -> dict | None:
             host, port = lifecycle.auto_target(None, None)
     except (OSError, ValueError, TypeError):
         return None
-    state = _cluster_of(host, port, getattr(cfg, "api_key", None))
+    if cfg is not None and config:
+        key = getattr(cfg, "api_key", None)
+    else:
+        key = _run_api_key(host, port) or getattr(cfg, "api_key", None)
+    state = _cluster_of(host, port, key)
     if state is not None and _waits_for_peer(state):
         state["restart"] = _restart_for(host, port)
     return state
@@ -312,6 +316,8 @@ def _asked_at(host) -> str:
     """Where a status asked at ``host`` reads the server: "::" at ::1, as
     a server bound to "::" answers IPv6 alone, and every other address of
     every family at 127.0.0.1."""
+    if isinstance(host, str) and host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
     if host == "::":
         return "::1"
     return "127.0.0.1" if host in (None, *_ANY_HOST) else host
@@ -338,10 +344,9 @@ def _run_answers(run_host, host: str) -> int:
     return 1 if run_host in _ANY_HOST else 0
 
 
-def _restart_for(host: str, port: int) -> str:
-    """How to restart the server at ``host``:``port``, from its runfile;
-    one with none, as a gmlx serve in a terminal, is stopped and started
-    again (``_STOP_START``)."""
+def _find_run(host: str, port: int) -> tuple[dict, str] | None:
+    """The live runfile that best answers at ``host``:``port`` and its
+    recorded bind host, or None when no runfile matches."""
     from gmlx.serve import lifecycle
 
     try:
@@ -354,6 +359,23 @@ def _restart_for(host: str, port: int) -> str:
         score = _run_answers(bind[0], host) if bind is not None and bind[1] == port else 0
         if score > best:
             best, found = score, (run, bind[0])
+    return found
+
+
+def _run_api_key(host: str, port: int) -> str | None:
+    """The ``api_key`` of the config that started the live server at
+    ``host``:``port``, or None when no runfile or key is found."""
+    found = _find_run(host, port)
+    if found is None:
+        return None
+    return _config_api_key(_run_config(found[0]))
+
+
+def _restart_for(host: str, port: int) -> str:
+    """How to restart the server at ``host``:``port``, from its runfile;
+    one with none, as a gmlx serve in a terminal, is stopped and started
+    again (``_STOP_START``)."""
+    found = _find_run(host, port)
     if found is None:
         return _STOP_START
     return _restart_how(found[0], found[1], port)
@@ -1083,8 +1105,14 @@ def _model_arg(raw: str, config: str | None):
     return rm.path, rm
 
 
-def _csv(text: str | None) -> list[str]:
-    return [t.strip() for t in (text or "").split(",") if t.strip()]
+def _csv_items(text: str, flag: str) -> list[str]:
+    """Split a comma-separated string and refuse empty strings or empty
+    tokens so an accidental "" or "1,,2" never clears or shifts a pin."""
+    items = [t.strip() for t in text.split(",")]
+    if not items or any(not t for t in items):
+        raise PinError(f"{flag}: expected a comma-separated list with no empty items, "
+                       f"got {text!r}")
+    return items
 
 
 class PinError(ValueError):
@@ -1100,13 +1128,23 @@ def plan_pins(nodes, cuts, setting, *, flags=("--nodes", "--cuts")):
     from .placement import Pins
 
     fn, fc = flags
-    nodes = tuple(_csv(nodes) if isinstance(nodes, str) or nodes is None else nodes)
+    if nodes is None:
+        nodes = ()
+    elif isinstance(nodes, str):
+        nodes = tuple(_csv_items(nodes, fn))
+    else:
+        nodes = tuple(nodes)
     bad = [n for n in nodes if not isinstance(n, str) or not n or clean_name(n) != n]
     if bad:
         raise PinError(f"{fn}: {bad[0]!r} is not a node name")
     if len(set(nodes)) != len(nodes):
         raise PinError(f"{fn}: a node is named twice in {list(nodes)}")
-    raw = _csv(cuts) if isinstance(cuts, str) or cuts is None else list(cuts)
+    if cuts is None:
+        raw = []
+    elif isinstance(cuts, str):
+        raw = _csv_items(cuts, fc)
+    else:
+        raw = list(cuts)
     try:
         if any(isinstance(c, bool) or isinstance(c, float) for c in raw):
             raise ValueError
@@ -1387,8 +1425,9 @@ def _cmd_plan(argv, prog: str) -> int:
 
 def _rising(text: str, flag: str) -> tuple:
     """A comma-separated list of positive rising layer or token counts."""
+    raw = _csv_items(text, flag)
     try:
-        vals = tuple(int(t) for t in _csv(text))
+        vals = tuple(int(t) for t in raw)
     except ValueError:
         raise PinError(f"{flag}: expected numbers, got {text!r}") from None
     if not vals or any(v <= 0 for v in vals) or any(b <= a for a, b in zip(vals, vals[1:])):
@@ -1400,16 +1439,19 @@ def _server(a, cfg) -> tuple[str, str | None]:
     """The base URL and API key of the server the bench measures."""
     import os
 
-    key = a.api_key or os.environ.get("GMLX_API_KEY") or getattr(cfg, "api_key", None)
+    key = a.api_key or os.environ.get("GMLX_API_KEY")
     if a.url:
         root = a.url.rstrip("/")
-        return (root[:-len("/v1")] if root.endswith("/v1") else root), key
+        return (root[:-len("/v1")] if root.endswith("/v1") else root), (
+            key or getattr(cfg, "api_key", None))
     if cfg is not None and a.config:
         host, port = cfg.host, cfg.port
+        key = key or getattr(cfg, "api_key", None)
     else:
         from gmlx.serve import lifecycle
 
         host, port = lifecycle.auto_target(None, None)
+        key = key or _run_api_key(host, port) or getattr(cfg, "api_key", None)
     host = _asked_at(host)
     return f"http://{f'[{host}]' if ':' in host else host}:{port}", key
 
@@ -1531,9 +1573,14 @@ def _cmd_bench(argv, prog: str) -> int:
                 raise BenchError("the server could not read the model's file, so its profile "
                                  "has no name to be saved under")
             pdoc = profile_doc(doc, chip=chip())
-            if not pdoc.get("nodes"):
-                raise BenchError("no arm succeeded with node measurements, so the existing "
-                                 "profile was left unchanged")
+            nodes_doc = pdoc.get("nodes") or {}
+            # planner_profile skips nodes without decode_layer_s, so saving a
+            # prefill-only run (for example --max-tokens 1) would invalidate
+            # an existing valid profile on disk.
+            if not any(isinstance(n, dict) and n.get("decode_layer_s") is not None
+                       for n in nodes_doc.values()):
+                raise BenchError("no arm succeeded with decode node measurements, so the "
+                                 "existing profile was left unchanged")
             doc["meta"]["profile"] = str(profiles.save(home, identity, pdoc))
         except (BenchError, PairingError, OSError, ValueError) as e:
             print(f"error: the profile was not saved: {e}", file=sys.stderr)

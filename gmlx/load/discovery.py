@@ -1504,7 +1504,10 @@ def _pair_images(classified, chat, used_ids: set, images,
         texts = [c.path for c in classified if c.kind == "model"
                  and c.arch == spec.arch and c.n_embd in (None, spec.hidden)]
         for p in dict.fromkeys(texts + list(encoder_ids)):
-            if catalog.encoder_matches(read(p), fam):
+            parts = shards(p)
+            matched = (catalog.encoder_matches(read(p), fam, shards=parts) if parts
+                       else catalog.encoder_matches(read(p), fam))
+            if matched:
                 encs.append(catalog.ImageFile(p, "encoder", fam))
         if catalog.wants_tower(fam):
             towers += [catalog.ImageFile(c.path, "mmproj", fam)

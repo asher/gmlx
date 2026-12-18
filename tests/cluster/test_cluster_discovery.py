@@ -471,3 +471,18 @@ def test_interface_addrs_rejects_flags_and_parse_ifconfig_scopes_to_interface(mo
     assert parsed.up is True
     assert parsed.ipv4 == ("169.254.1.2",)
     assert parsed.ipv6_link_local == ("fe80::2%bridge0",)
+
+
+# Medium #28: parse_addresses drops addresses withdrawn by Rmv records.
+
+def test_parse_addresses_removes_revoked_rmv_entries():
+    text = (
+        "Timestamp     A/R    Flags  if  Hostname               Address               TTL\n"
+        "12:00:00.000  Add        2   6  beta.local.            169.254.1.1           120\n"
+        "12:00:00.100  Add        2   6  beta.local.            fe80::1%bridge0       120\n"
+        "12:00:00.200  Rmv        0   6  beta.local.            169.254.1.1           0\n"
+        "12:00:00.300  Add        2   6  beta.local.            169.254.2.2           120\n"
+    )
+    assert [a.address for a in discovery.parse_addresses(text)] == [
+        "fe80::1%bridge0", "169.254.2.2",
+    ]
