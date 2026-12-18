@@ -392,6 +392,8 @@ class RemoteSegmentCache(_BaseCache):
 
     def _ensure(self, *, sync: bool) -> int:
         with self._lock:
+            if self.evicted:
+                raise ClusterCacheMiss("the follower dropped this prefix cache to free memory")
             handle = self.handle
             st = self.__dict__.get("_gmlx_cascade")
             if handle is None:
@@ -435,6 +437,8 @@ class RemoteSegmentCache(_BaseCache):
     def to_batch(self, left_padding) -> "RemoteSegmentCache":
         """The batch form of a fresh cache, as the engine makes one per
         layer before a batch prefill."""
+        if self.evicted:
+            raise ClusterCacheMiss("the follower dropped this prefix cache to free memory")
         if self.handle is not None:
             raise ValueError("to_batch takes a fresh remote segment cache")
         return RemoteSegmentCache(self.segment, batch=True, left_padding=_ints(left_padding))
@@ -511,6 +515,8 @@ class RemoteSegmentCache(_BaseCache):
         a stand-in bound to no segment."""
         if self.segment is None:
             raise ClusterCacheMiss("a remote segment cache bound to no segment")
+        if self.evicted:
+            raise ClusterCacheMiss("the follower dropped this prefix cache to free memory")
         if self.handle is None:
             return RemoteSegmentCache(self.segment)
         if min_capacity_tokens is None:
@@ -576,12 +582,18 @@ class RemoteSegmentCache(_BaseCache):
     # Copies and lifetime.
 
     def __deepcopy__(self, memo) -> "RemoteSegmentCache":
+        if self.evicted:
+            raise ClusterCacheMiss("the follower dropped this prefix cache to free memory")
         if self.handle is None:
             out = RemoteSegmentCache(self.segment, batch=self.batch,
                                      left_padding=self._left_padding)
         else:
             reply = self._op(Op.CACHE_CLONE, (self.handle,), {"snapshot": False}, mine=False)
             out = self._child(reply, batch=self.batch)
+            if out.evicted:
+                raise ClusterCacheMiss(
+                    "the follower evicted the cloned cache before the clone reply arrived"
+                )
         # A deep copy keeps the stamp, as a local cache's does; the next op
         # or FORWARD sends it to the copy's caches.
         st = self.__dict__.get("_gmlx_cascade")
@@ -632,6 +644,8 @@ class RemoteSegmentRow(RemoteSegmentCache):
             raise ClusterCacheMiss("a row view is copied only as a snapshot")
         if src.segment is None:
             raise ClusterCacheMiss("a remote segment cache bound to no segment")
+        if src.evicted:
+            raise ClusterCacheMiss("the follower dropped this prefix cache to free memory")
         if src.handle is None:
             return RemoteSegmentCache(src.segment)
         return src._prefix_clone({"snapshot": True, "row": self.row})

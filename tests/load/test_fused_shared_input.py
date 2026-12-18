@@ -120,21 +120,80 @@ def test_split_shared_input_splits_shape_only_skipped_layers_and_isolates_joined
         "blk.0.attn_gate.qscale": [gate],
     }
 
-    # Concurrent split_shared_input on another thread must not wipe this thread's _JOINED_ROWS.
+    # Non-qwen4exp archs do not populate _JOINED_ROWS (avoiding stale array refs on worker threads).
     gguf_layout.clear_joined_rows()
+    merged_q35 = mx.zeros((qkv + gate, width), dtype=mx.bfloat16)
+    a_q35 = {"blk.0.attn_qkv_gate.weight": merged_q35}
+    assert split_shared_input(a_q35, {}, meta, {}, "qwen35") == 1
+    assert gguf_layout.take_joined_rows(
+        a_q35["blk.0.attn_qkv.weight"], a_q35["blk.0.attn_gate.weight"]
+    ) is None
+    assert not gguf_layout._JOINED_ROWS
+
+    # Concurrent split_shared_input on another thread must not wipe this thread's _JOINED_ROWS.
+    meta_q4 = {"qwen4exp.ssm.inner_size": gate}
     merged_main = mx.zeros((qkv + gate, width), dtype=mx.bfloat16)
     a_main = {"blk.0.attn_qkv_gate.weight": merged_main}
-    assert split_shared_input(a_main, {}, meta, {}, "qwen35") == 1
-    first_main = a_main["blk.0.attn_qkv.weight"]
-    second_main = a_main["blk.0.attn_gate.weight"]
+    try:
+        assert split_shared_input(a_main, {}, meta_q4, {}, "qwen4exp") == 1
+        first_main = a_main["blk.0.attn_qkv.weight"]
+        second_main = a_main["blk.0.attn_gate.weight"]
 
-    def other_thread():
-        merged_other = mx.zeros((qkv + gate, width), dtype=mx.bfloat16)
-        a_other = {"blk.1.attn_qkv_gate.weight": merged_other}
-        assert split_shared_input(a_other, {}, meta, {}, "qwen35") == 1
+        def other_thread():
+            merged_other = mx.zeros((qkv + gate, width), dtype=mx.bfloat16)
+            a_other = {"blk.1.attn_qkv_gate.weight": merged_other}
+            try:
+                assert split_shared_input(a_other, {}, meta_q4, {}, "qwen4exp") == 1
+            finally:
+                gguf_layout.clear_joined_rows()
 
-    t = threading.Thread(target=other_thread)
-    t.start()
-    t.join(10)
-    assert not t.is_alive()
-    assert gguf_layout.take_joined_rows(first_main, second_main) is merged_main
+        t = threading.Thread(target=other_thread)
+        t.start()
+        t.join(10)
+        assert not t.is_alive()
+        assert gguf_layout.take_joined_rows(first_main, second_main) is merged_main
+    finally:
+        gguf_layout.clear_joined_rows()
+
+
+def test_clear_joined_after_and_install_view_rebinds_clear_joined_rows(monkeypatch):
+    from types import SimpleNamespace
+
+    from gmlx.load import gguf_layout, loader
+    from gmlx.models.qwen4_exp import model as q4_model
+
+    width, qkv, gate = 64, 96, 32
+    meta_q4 = {"qwen4exp.ssm.inner_size": gate}
+
+    @gguf_layout.clear_joined_after
+    def _ok_load():
+        merged = mx.zeros((qkv + gate, width), dtype=mx.bfloat16)
+        split_shared_input({"blk.0.attn_qkv_gate.weight": merged}, {}, meta_q4, {}, "qwen4exp")
+        assert len(gguf_layout._JOINED_ROWS) == 1
+        return "done"
+
+    @gguf_layout.clear_joined_after
+    def _fail_load():
+        merged = mx.zeros((qkv + gate, width), dtype=mx.bfloat16)
+        split_shared_input({"blk.0.attn_qkv_gate.weight": merged}, {}, meta_q4, {}, "qwen4exp")
+        assert len(gguf_layout._JOINED_ROWS) == 1
+        raise RuntimeError("boom")
+
+    assert _ok_load() == "done"
+    assert not gguf_layout._JOINED_ROWS
+
+    with pytest.raises(RuntimeError, match="boom"):
+        _fail_load()
+    assert not gguf_layout._JOINED_ROWS
+
+    # install_view_rebinds clears _JOINED_ROWS in finally even if prepare_runtime raises.
+    merged = mx.zeros((qkv + gate, width), dtype=mx.bfloat16)
+    split_shared_input({"blk.0.attn_qkv_gate.weight": merged}, {}, meta_q4, {}, "qwen4exp")
+    assert len(gguf_layout._JOINED_ROWS) == 1
+    monkeypatch.setattr(
+        q4_model, "prepare_runtime",
+        lambda m: (_ for _ in ()).throw(RuntimeError("prep boom")),
+    )
+    with pytest.raises(RuntimeError, match="prep boom"):
+        loader.install_view_rebinds(SimpleNamespace(), "qwen4_exp")
+    assert not gguf_layout._JOINED_ROWS

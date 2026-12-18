@@ -478,17 +478,38 @@ def _no_constant(text: str):
 def split_payload(descs: list, payload) -> list:
     out = []
     mv = memoryview(payload)
-    off = 0
-    for role, dtype, shape, n in descs:
-        out.append(Tensor(role, dtype, shape, mv[off:off + n]))
-        off += n
-    return out
+    view: memoryview | None = None
+    try:
+        off = 0
+        for role, dtype, shape, n in descs:
+            view = mv[off:off + n]
+            t = Tensor(role, dtype, shape, view)
+            view = None
+            out.append(t)
+            off += n
+        return out
+    except BaseException:
+        if view is not None:
+            view.release()
+        for t in out:
+            if isinstance(t.data, memoryview):
+                t.data.release()
+        raise
+    finally:
+        mv.release()
 
 
 def build(header: Header, descs: list, stats, meta, payload) -> Frame:
-    return Frame(op=header.op, seq=header.seq, flags=header.flags, model=header.model,
-                 status=header.status, handle=header.handle, aux=header.aux,
-                 meta=meta, stats=stats, tensors=split_payload(descs, payload))
+    tensors = split_payload(descs, payload)
+    try:
+        return Frame(op=header.op, seq=header.seq, flags=header.flags, model=header.model,
+                     status=header.status, handle=header.handle, aux=header.aux,
+                     meta=meta, stats=stats, tensors=tensors)
+    except BaseException:
+        for t in tensors:
+            if isinstance(t.data, memoryview):
+                t.data.release()
+        raise
 
 
 def check_limits(header: Header, *, preauth: bool = False,

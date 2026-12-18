@@ -80,6 +80,7 @@ from gmlx.upstream.gdn_patches import (
     gguf_v_heads_tiled,
     require_tiled_gdn,
 )
+from .gguf_layout import clear_joined_after
 from .gguf_meta import first_nonzero_int, read_int
 from .mtp_target import _build_mtp_target
 from .transforms import coalesce_split_experts, fuse_shexp_gate_up
@@ -775,15 +776,20 @@ def install_view_rebinds(model, model_type: str | None) -> tuple[dict | None, in
     their last materialize_module_arrays. Returns the qwen4_exp counts
     (None for any other model type) and the row-fused pairs."""
     counts = None
-    if model_type == "qwen4_exp":
-        from gmlx.models.qwen4_exp.model import prepare_runtime
+    try:
+        if model_type == "qwen4_exp":
+            from gmlx.models.qwen4_exp.model import prepare_runtime
 
-        counts = prepare_runtime(getattr(model, "language_model", model))
-    elif model_type == "sensenova_loop":
-        # Owned qwen3.5 tree on every path: arm its fused GDN routes.
-        from gmlx.models.qwen35.gdn import prepare_gdn
+            counts = prepare_runtime(getattr(model, "language_model", model))
+        elif model_type == "sensenova_loop":
+            # Owned qwen3.5 tree on every path: arm its fused GDN routes.
+            from gmlx.models.qwen35.gdn import prepare_gdn
 
-        prepare_gdn(model)
+            prepare_gdn(model)
+    finally:
+        from .gguf_layout import clear_joined_rows
+
+        clear_joined_rows()
     return counts, install_row_fusion(model, model_type)
 
 
@@ -1794,6 +1800,7 @@ def warm_family_kernels(model, model_type, act_dtype, log) -> int:
 
 @loadlog.seeds
 @rope_scaling.scoped
+@clear_joined_after
 def load_model(
     gguf_path: str,
     *,

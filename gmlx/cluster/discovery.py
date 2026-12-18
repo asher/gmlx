@@ -71,7 +71,7 @@ def unescape(name: str) -> str:
         if m.start() > pos:
             buf.extend(name[pos:m.start()].encode("utf-8"))
         tok = m.group(1)
-        if tok.isdigit():
+        if len(tok) == 3 and tok.isascii() and tok.isdigit():
             val = int(tok)
             if val <= 255:
                 buf.append(val)

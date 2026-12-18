@@ -1865,13 +1865,16 @@ def test_wait_disarms_during_handoff_refuses_none_withdraw_and_cleans_up_on_inte
     monkeypatch.setattr(lst_mod, "Listener", _SpyListener)
     bind_calls = [0]
 
-    def fake_bind(lst, home, expires, *, retry=False):
+    def fake_bind(lst, home, expires, *, retry=False, before_accept=None):
         bind_calls[0] += 1
         if bind_calls[0] == 1:
             lst.port_taken = True
             return False
-        # During handback bind, lst MUST still be disarmed.
+        # During handback bind, lst MUST still be disarmed and suppress pending_keys().
         assert lst._pair_key is None
+        assert lst._pairing_keys() == []
+        if before_accept is not None:
+            before_accept()
         return True
 
     monkeypatch.setattr(cli, "_bind", fake_bind)
@@ -1881,11 +1884,42 @@ def test_wait_disarms_during_handoff_refuses_none_withdraw_and_cleans_up_on_inte
     assert built_listeners[-1].arm_events == ["arm", "disarm"]
     assert cli.GONE in capsys.readouterr().err
 
+    # (a2) Real Listener.start(..., before_accept=...) runs withdraw_pending +
+    # expect_pairing BEFORE accept threads start, and closes sockets without
+    # accepting if before_accept raises _HandbackRefused.
+    a_hb = make_node("handback")
+    real_lst = lst_mod.Listener(a_hb.home, name="handback", port=0, addresses=["127.0.0.1"])
+    hb_key = pairing.pair_key(pairing.new_code(), a_hb.home.node_id())
+    a_hb.home.write_pending(hb_key, time.time() + 60)
+    real_lst.disarm_pairing()
+    assert real_lst._pairing_keys() == []
+    with pytest.raises(cli._HandbackRefused):
+        real_lst.start(retry=True, before_accept=lambda: (_ for _ in ()).throw(
+            cli._HandbackRefused({"claimed": True})))
+    assert not real_lst.active and real_lst._sockets == [] and real_lst._threads == []
+
+    armed_before_accept = [False]
+
+    def arm_now():
+        assert not real_lst.active and real_lst._threads == []
+        d = a_hb.home.withdraw_pending(hb_key)
+        assert d is not None and "claimed" not in d
+        real_lst.expect_pairing(hb_key, time.time() + 60)
+        armed_before_accept[0] = True
+
+    try:
+        assert real_lst.start(retry=True, before_accept=arm_now)
+        assert armed_before_accept[0] and real_lst._pair_key == hb_key
+        assert a_hb.home.read_pending(hb_key) is None
+    finally:
+        real_lst.stop()
+
     # (b) KeyboardInterrupt during _offer_handed (before the wait loop) withdraws
     # the pending document so no live pending code leaks on disk.
     a2 = make_node("beta")
     bind_calls[0] = 0
-    monkeypatch.setattr(cli, "_bind", lambda lst, home, expires, *, retry=False: (
+    monkeypatch.setattr(cli, "_bind", lambda lst, home, expires, *, retry=False,
+                        before_accept=None: (
         setattr(lst, "port_taken", True) or False
     ))
     monkeypatch.setattr(cli, "_offer_handed", lambda *args, **kwargs: (_ for _ in ()).throw(KeyboardInterrupt))
@@ -1895,7 +1929,8 @@ def test_wait_disarms_during_handoff_refuses_none_withdraw_and_cleans_up_on_inte
 
     # (c) lst.pair_error set while stopping is surfaced (exit 1, not 130).
     a3 = make_node("gamma")
-    monkeypatch.setattr(cli, "_bind", lambda lst, home, expires, *, retry=False: True)
+    monkeypatch.setattr(cli, "_bind", lambda lst, home, expires, *, retry=False,
+                        before_accept=None: True)
     monkeypatch.setattr(cli, "_offer", lambda *args, **kwargs: None)
 
     def interrupt_and_fail(self, timeout=None):
@@ -1983,9 +2018,19 @@ def test_config_rejects_non_string_bind_push_dir_loopback_binds_and_bench_out_ti
         node_id="b" * 32, name="beta", key="11" * 32, host="127.0.0.1", port=8790,
         paired_at=1.0,
     ))
+    from gmlx.serve import procname
+
     prompted: list[bool] = []
+    monkeypatch.setattr(sc_patch.sys, "platform", "darwin")
+    monkeypatch.setattr(procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(procname, "cluster_keys_in_bundle", lambda: False)
+    monkeypatch.setattr(localnet, "app_id", lambda pid=None: procname.BUNDLE_ID)
     monkeypatch.setattr(localnet, "holder", lambda: SimpleNamespace(exempt=False, app="Term"))
     monkeypatch.setattr(localnet, "raise_prompt", lambda: prompted.append(True) or True)
+    # Non-loopback bind MUST trigger the missing-keys note so loopback returning
+    # None below is genuinely exercising the loopback short-circuit.
+    assert sc_patch._note_app_keys(SimpleNamespace(host="127.0.0.1", port=8080),
+                                   ClusterCfg(bind="192.168.1.5")) is not None
     for b in ("loopback", "127.0.0.1", "::1", "[::1]", "localhost", "lo0"):
         assert discovery.is_loopback_bind(b) is True
         res = check_cluster(SimpleNamespace(cluster=ClusterCfg(bind=b)), home=home)

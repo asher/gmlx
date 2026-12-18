@@ -701,3 +701,46 @@ def test_gmlx_apc_store_exact_cache_rejects_evicted_snapshot_without_displacing_
     live_b[2].prefix_cache_clone = clone_then_evict
     assert man.store_exact_cache(list(range(200, 216)), live_b) is False
     assert list(man._exact_cache.keys()) == existing_keys
+
+
+def test_evicted_stand_in_with_none_handle_never_revives_and_deepcopy_guards_same_reply_evict():
+    from gmlx.cluster import cache as cache_mod
+    from gmlx.cluster.cache import RemoteSegmentRow
+
+    seg = FakeSegment()
+    evicted = RemoteSegmentCache(seg, handle=None)
+    evicted.evicted = True
+    n_ops = len(seg.ops)
+    with pytest.raises(ClusterCacheMiss, match="dropped"):
+        evicted.ensure()
+    with pytest.raises(ClusterCacheMiss, match="dropped"):
+        evicted.to_batch([0])
+    with pytest.raises(ClusterCacheMiss, match="dropped"):
+        evicted.prefix_cache_clone()
+    with pytest.raises(ClusterCacheMiss, match="dropped"):
+        copy.deepcopy(evicted)
+    with pytest.raises(ClusterCacheMiss, match="dropped"):
+        RemoteSegmentRow(evicted, 0).prefix_cache_clone()
+    assert seg.ops[n_ops:] == []
+    assert evicted.handle is None and evicted.evicted is True
+
+    # __deepcopy__ uses CACHE_CLONE(snapshot=False), which can still be evicted in
+    # the same reply when booked in snapshot room; it must raise ClusterCacheMiss
+    # instead of returning an evicted (handle=None, evicted=True) stand-in.
+    live = _live(seg, 16)
+    real_cache_op = seg.cache_op
+    evicted_handles: list[int] = []
+
+    def evict_clone(op, handles=(), meta=None):
+        rep = real_cache_op(op, handles, meta)
+        if op == Op.CACHE_CLONE:
+            evicted_handles.append(rep["handle"])
+            rep = {**rep, "evicted": [rep["handle"]]}
+        return rep
+
+    seg.cache_op = evict_clone
+    with pytest.raises(ClusterCacheMiss, match="evicted"):
+        copy.deepcopy(live[2])
+    assert evicted_handles
+    with cache_mod._HOLDERS_LOCK:
+        assert (cache_mod._Same(seg), evicted_handles[-1]) not in cache_mod._HOLDERS

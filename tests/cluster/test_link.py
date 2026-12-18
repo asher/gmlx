@@ -1384,25 +1384,62 @@ def test_proto_refusal_auth2_cap_pairing_epoch_and_transport_ipv6(nodes, monkeyp
             pass
 
     sock_i = [0]
-    monkeypatch.setattr(tr, "_addrinfos", lambda h, p: [
-        (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::1", p, 0, 0)),
-        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", p)),
-    ])
-    monkeypatch.setattr(tr.socket, "socket", lambda *a: _FakeSock(sock_i.__setitem__(0, sock_i[0] + 1) or sock_i[0] - 1))
-    monkeypatch.setattr(tr, "_tune", lambda s: None)
-    conn = tr.TcpTransport().connect("dual.local", 8790, timeout=4.0)
-    assert len(timeouts_seen) == 2
-    assert timeouts_seen[0] <= 2.1 and timeouts_seen[1] > 1.0
-    conn.close()
+    with monkeypatch.context() as mp:
+        mp.setattr(tr, "_addrinfos", lambda h, p: [
+            (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::1", p, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", p)),
+        ])
+        mp.setattr(
+            tr.socket, "socket",
+            lambda *a: _FakeSock(sock_i.__setitem__(0, sock_i[0] + 1) or sock_i[0] - 1),
+        )
+        mp.setattr(tr, "_tune", lambda s: None)
+        conn = tr.TcpTransport().connect("dual.local", 8790, timeout=4.0)
+        assert len(timeouts_seen) == 2
+        assert timeouts_seen[0] <= 2.1 and timeouts_seen[1] > 1.0
+        conn.close()
 
     # Bracketed IPv6/IP literals are normalized in format_addr, _addrinfos, listen and link_local.
     assert tr.format_addr("[::1]", 8790) == "[::1]:8790"
     assert localnet.link_local("[fe80::1%bridge0]") is True
     assert localnet.link_local("[::1]") is False
-    monkeypatch.undo()
     srv = tr.TcpTransport().listen("[127.0.0.1]", 0)
     try:
         c2 = tr.TcpTransport().connect("[127.0.0.1]", srv.address[1])
         c2.close()
     finally:
         srv.close()
+
+    # read_frame releases split_payload's memoryviews (parent and already-sliced
+    # tensors) on failure so close_payload closes an mmap cleanly without raising
+    # BufferError and masking the original error.
+    import mmap as _mmap
+
+    from gmlx.cluster import protocol as proto
+
+    pmap = _mmap.mmap(-1, 32)
+    pmap.write(b"\x00" * 32)
+    encoded_head = P.encode(P.Frame(
+        op=Op.FORWARD, seq=1,
+        tensors=[
+            P.Tensor(P.ROLE_HIDDEN, P.Dtype.FLOAT32, (4,), b"\x00" * 16),
+            P.Tensor(P.ROLE_HIDDEN, P.Dtype.FLOAT32, (4,), b"\x00" * 16),
+        ],
+    ))[0]
+    hdr_p = encoded_head[:P.HEADER.size]
+    desc = encoded_head[P.HEADER.size:]
+    chunks_p = iter([hdr_p, desc, pmap])
+    real_tensor = proto.Tensor
+    t_calls = [0]
+
+    def fail_second_tensor(*a, **kw):
+        t_calls[0] += 1
+        if t_calls[0] == 2:
+            raise RuntimeError("boom")
+        return real_tensor(*a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(proto, "Tensor", fail_second_tensor)
+        with pytest.raises(RuntimeError, match="boom"):
+            proto.read_frame(lambda n: next(chunks_p))
+    assert pmap.closed

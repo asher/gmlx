@@ -84,8 +84,15 @@ def test_addresses_keep_a_scope_and_drop_an_unnamed_one():
     assert {a.host for a in got} == {"studio.local"}
 
 
-@pytest.mark.parametrize("raw, name", [("Mac\\032Studio", "Mac Studio"),
-                                       ("a\\.b", "a.b"), ("plain", "plain")])
+@pytest.mark.parametrize("raw, name", [
+    ("Mac\\032Studio", "Mac Studio"),
+    ("a\\.b", "a.b"),
+    ("plain", "plain"),
+    ("\\9", "9"),
+    ("\\09", "09"),
+    ("\\\u00b2", "\u00b2"),
+    ("\\\u00b2\u00b2\u00b2", "\u00b2\u00b2\u00b2"),
+])
 def test_instance_escapes(raw, name):
     assert discovery.unescape(raw) == name
 

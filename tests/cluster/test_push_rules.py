@@ -2289,7 +2289,8 @@ def test_finish_serializes_concurrent_distinct_filename_placements(pushing, monk
     s1 = _gguf(p.src / "one.gguf", 1)
     s2 = _gguf(p.src / "two.gguf", 2)
     entered_first = threading.Event()
-    second_waiting = threading.Event()
+    second_entering = threading.Event()
+    second_acquired = threading.Event()
     release_first = threading.Event()
     active = [0]
     overlap = [False]
@@ -2298,13 +2299,28 @@ def test_finish_serializes_concurrent_distinct_filename_placements(pushing, monk
     real_folder_lock = p.rx._folder_lock
     lock_calls = [0]
 
+    class _TrackedLock:
+        def __init__(self, inner, is_second):
+            self._inner = inner
+            self._is_second = is_second
+
+        def __enter__(self):
+            if self._is_second:
+                second_entering.set()
+            self._inner.acquire()
+            if self._is_second:
+                second_acquired.set()
+            return self
+
+        def __exit__(self, *exc):
+            self._inner.release()
+
     def spy_folder_lock(folder):
         fl = real_folder_lock(folder)
         with lock:
             lock_calls[0] += 1
-            if lock_calls[0] == 2:
-                second_waiting.set()
-        return fl
+            is_second = lock_calls[0] == 2
+        return _TrackedLock(fl, is_second)
 
     def guarded_takeover(push_obj):
         with lock:
@@ -2314,7 +2330,7 @@ def test_finish_serializes_concurrent_distinct_filename_placements(pushing, monk
         try:
             if push_obj.files[0].name == "one.gguf":
                 entered_first.set()
-                release_first.wait(10)
+                assert release_first.wait(10)
             return real_takeover(push_obj)
         finally:
             with lock:
@@ -2335,13 +2351,19 @@ def test_finish_serializes_concurrent_distinct_filename_placements(pushing, monk
 
     t1 = threading.Thread(target=push_one, args=(s1,))
     t2 = threading.Thread(target=push_one, args=(s2,))
-    t1.start()
-    assert entered_first.wait(10)
-    t2.start()
-    assert second_waiting.wait(10)
-    release_first.set()
-    t1.join(30)
-    t2.join(30)
-    p.b.settle()
+    try:
+        t1.start()
+        assert entered_first.wait(10)
+        t2.start()
+        # Thread 2 reaches the same folder lock and must remain blocked while
+        # thread 1 holds it inside _refuse_takeover.
+        assert second_entering.wait(10)
+        assert not second_acquired.is_set()
+    finally:
+        release_first.set()
+        t1.join(30)
+        t2.join(30)
+        p.b.settle()
+    assert second_acquired.is_set()
     assert not errs and not overlap[0]
     assert (p.folder / "one.gguf").exists() and (p.folder / "two.gguf").exists()

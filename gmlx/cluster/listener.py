@@ -251,6 +251,7 @@ class Listener:
         self._pair_taken = False
         self._pair_spent = False
         self._pair_failed = False
+        self._pair_disarmed = False
         self._pair_lock = threading.Lock()
         self._pair_name: str | None = None
         # The outcome of a pairing with the code of expect_pairing, for the
@@ -283,22 +284,25 @@ class Listener:
         with self._pair_lock:
             self._pair_key, self._pair_expires, self._pair_name = key, expires, name
             self._pair_taken = self._pair_spent = self._pair_failed = False
+            self._pair_disarmed = False
         self.paired.clear()
         self.paired_record = None
         self.pair_error = None
 
     def disarm_pairing(self) -> None:
-        """Clear the in-memory pairing key while a pairing is handed to another
-        listener so rebinding the port on handback cannot accept a second joiner
-        before the pending document is withdrawn."""
+        """Clear the in-memory pairing key and suppress pending-file lookup
+        while a pairing is handed to another listener so handback cannot accept
+        a joiner before the pending document is withdrawn."""
         with self._pair_lock:
             self._pair_key = None
             self._pair_expires = 0.0
             self._pair_name = None
             self._pair_taken = self._pair_spent = self._pair_failed = False
+            self._pair_disarmed = True
 
     def start(self, *, retry: bool = False, targets_ttl_s: float = TARGETS_TTL_S,
-              on_bound: Callable[[], object] | None = None) -> bool:
+              on_bound: Callable[[], object] | None = None,
+              before_accept: Callable[[], object] | None = None) -> bool:
         """Bind and serve. False when the port is taken. A ``retry`` does
         not log that, and binds the addresses the last start looked up
         while they are younger than ``targets_ttl_s``; once those bind, it
@@ -337,6 +341,8 @@ class Listener:
                         return False
             # The chip and GPU cores STAT reports, read here, not on its path.
             identity.warm()
+            if before_accept is not None:
+                before_accept()
             self.active = True
             self._stop.clear()
             for sock in self._sockets:
@@ -605,6 +611,8 @@ class Listener:
         so by the claim."""
         out = []
         with self._pair_lock:
+            if self._pair_disarmed:
+                return []
             own = self._pair_key, self._pair_name, self._pair_expires
         if own[0] is not None and time.time() < own[2]:
             out.append((own[0], own[1], False))

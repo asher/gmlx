@@ -34,6 +34,7 @@ from . import loadlog, rope_scaling, rope_swap
 from .config_synth import synthesize_config
 from .dtypes import activation_dtype
 from gmlx.upstream.gdn_patches import require_tiled_gdn
+from .gguf_layout import clear_joined_after
 from .gguf_meta import first_nonzero_int, read_int
 from .loader import (
     _active_now,
@@ -6265,8 +6266,10 @@ _SANITIZED_VLM_TYPES = ("deepseek_v4_vl", "deepseek_v41_vl", HY4FLASH_VISION, HY
 
 # Public entry point
 
+
 @loadlog.seeds
 @rope_scaling.scoped
+@clear_joined_after
 def load_vlm_model(
     gguf_path: str,
     mmproj_path: str,
@@ -6573,6 +6576,7 @@ def load_vlm_model(
 
 
 @loadlog.seeds
+@clear_joined_after
 def load_vlm_segment(gguf_path: str, config: dict, segment, *, zero_copy: bool = True,
                      verbose: bool = False, on_read=None):
     """Layers ``segment`` of the language model of a split VLM, on a Mac

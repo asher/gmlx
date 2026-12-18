@@ -28,6 +28,7 @@ last physical layer, the layout of a plain qwen35 file.
 
 from __future__ import annotations
 
+import functools
 import re
 import threading
 from collections.abc import MutableMapping
@@ -145,6 +146,22 @@ def clear_joined_rows() -> None:
     _JOINED_ROWS.clear()
 
 
+def clear_joined_after(fn):
+    """Ensure per-thread ``_JOINED_ROWS`` references are cleared when a loader
+    returns or raises so worker threads never pin mmap views after eviction."""
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            clear_joined_rows()
+
+    return _wrapped
+
+
+_JOINED_ARCHS = frozenset({"qwen4exp", "qwen4_exp"})
+
+
 def _float_inject(name: str) -> bool:
     """Whether merged tensor ``name`` holds hyper-connection inject rows
     that load as float32."""
@@ -156,6 +173,7 @@ def split_shared_input(arrays: dict, kquant_meta: dict, meta: dict,
                        shapes: dict, arch: str | None) -> int:
     """Split every merged shared-input tensor in place. Returns the count."""
     merged = [n for n in arrays if _MERGE_RE.match(n)]
+    record_joined = arch in _JOINED_ARCHS
     if merged:
         _JOINED_ROWS.clear()
     for name in merged:
@@ -181,7 +199,7 @@ def split_shared_input(arrays: dict, kquant_meta: dict, meta: dict,
             for part in parts:
                 kquant_meta[part] = codec
                 arrays[_scales_name(part)] = mx.zeros((1,), dtype=mx.uint8)
-            if _MERGE_RE.match(name).group(2) == "attn_qkv_gate":
+            if record_joined and _MERGE_RE.match(name).group(2) == "attn_qkv_gate":
                 _JOINED_ROWS[id(arrays[a_name])] = (
                     arr, arrays[a_name], arrays[b_name])
         elif qscale is not None:
@@ -202,7 +220,7 @@ def split_shared_input(arrays: dict, kquant_meta: dict, meta: dict,
                 arrays[b_qs_name] = b_qs
                 if codec is not None:
                     kquant_meta[b_name] = codec
-            if _MERGE_RE.match(name).group(2) == "attn_qkv_gate" and arr.ndim == 2:
+            if record_joined and _MERGE_RE.match(name).group(2) == "attn_qkv_gate" and arr.ndim == 2:
                 _JOINED_ROWS[id(arrays[a_name])] = (
                     arr, arrays[a_name], arrays[b_name])
                 _JOINED_ROWS[id(a_qs)] = (qscale, a_qs, b_qs)
@@ -214,7 +232,7 @@ def split_shared_input(arrays: dict, kquant_meta: dict, meta: dict,
                     shapes[b_qs_name] = qs_shape[:-1] + [n_second]
         elif _float_inject(name) and arrays[b_name].dtype != mx.float32:
             arrays[b_name] = arrays[b_name].astype(mx.float32)
-        elif _MERGE_RE.match(name).group(2) == "attn_qkv_gate" and arr.ndim == 2:
+        elif record_joined and _MERGE_RE.match(name).group(2) == "attn_qkv_gate" and arr.ndim == 2:
             _JOINED_ROWS[id(arrays[a_name])] = (
                 arr, arrays[a_name], arrays[b_name])
         shape = shapes.pop(name, None)

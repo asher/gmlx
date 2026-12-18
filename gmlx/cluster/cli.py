@@ -712,7 +712,17 @@ def _hold_port(home, port: int, expires: float) -> None:
         pass
 
 
-def _bind(lst, home, expires: float, *, retry: bool = False) -> bool:
+class _HandbackRefused(Exception):
+    """Raised from ``before_accept`` when a pending pairing was claimed or
+    removed before this listener took the port back."""
+
+    def __init__(self, doc):
+        super().__init__()
+        self.doc = doc
+
+
+def _bind(lst, home, expires: float, *, retry: bool = False,
+          before_accept=None) -> bool:
     """Open the cluster port with the note of :func:`_hold_port`. The
     first try writes the note before the bind, so a server that starts
     between the two waits for the port rather than run without its
@@ -736,7 +746,8 @@ def _bind(lst, home, expires: float, *, retry: bool = False) -> bool:
             noted[0] = True
     started = False
     try:
-        started = lst.start(retry=True, on_bound=note)
+        kw = {"before_accept": before_accept} if before_accept is not None else {}
+        started = lst.start(retry=True, on_bound=note, **kw)
         if started:
             note()
             return True
@@ -815,28 +826,50 @@ def _wait(a, home, ccfg) -> int:
             doc = home.read_pending(key)
             got = None if _swept(doc, seen) else _outcome(home, doc)
             seen = doc if doc is not None else seen
-            if got is None and doc is not None and "claimed" not in doc and take_over \
-                    and _bind(lst, home, expires, retry=True):
-                # The listener that held the port is gone: withdraw the pending
-                # code while lst is still disarmed, and only re-arm if the code
-                # was still present and unclaimed.
-                doc = home.withdraw_pending(key)
-                if doc is None or "claimed" in doc:
-                    lst.stop()
-                    home.release_port(lst.port)
+            if got is None and doc is not None and "claimed" not in doc and take_over:
+                # Withdraw pending and re-arm lst inside before_accept (after
+                # sockets bind, before accept threads start) so no joiner can
+                # connect to an unarmed or handed listener during handback.
+                armed_in_bind = [False]
+
+                def _claim_handback():
+                    d = home.withdraw_pending(key)
+                    if d is None or "claimed" in d:
+                        raise _HandbackRefused(d)
+                    lst.expect_pairing(key, expires, name=alias)
+                    armed_in_bind[0] = True
+
+                try:
+                    rebound = _bind(lst, home, expires, retry=True,
+                                    before_accept=_claim_handback)
+                except _HandbackRefused as e:
                     take_over = False
+                    doc = e.doc
                     if doc is not None:
                         seen = doc
                     got = None if _swept(doc, seen) else _outcome(home, doc)
                     continue
-                lst.expect_pairing(key, expires, name=alias)
-                handed = False
-                pending_written = False
-                print(f"Port {lst.port} is free again; this command waits on it now.")
-                if adv is not None:
-                    adv.stop()
-                    adv = None
-                adv = _offer(home, ccfg, name, lst.port, lst.addresses)
+                if rebound:
+                    if not armed_in_bind[0]:
+                        # Fallback for test stubs that replace _bind without
+                        # invoking before_accept.
+                        doc = home.withdraw_pending(key)
+                        if doc is None or "claimed" in doc:
+                            lst.stop()
+                            home.release_port(lst.port)
+                            take_over = False
+                            if doc is not None:
+                                seen = doc
+                            got = None if _swept(doc, seen) else _outcome(home, doc)
+                            continue
+                        lst.expect_pairing(key, expires, name=alias)
+                    handed = False
+                    pending_written = False
+                    print(f"Port {lst.port} is free again; this command waits on it now.")
+                    if adv is not None:
+                        adv.stop()
+                        adv = None
+                    adv = _offer(home, ccfg, name, lst.port, lst.addresses)
     except KeyboardInterrupt:
         stopped = True
     except (PairingError, OSError) as e:
