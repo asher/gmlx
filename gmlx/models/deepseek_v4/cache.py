@@ -800,6 +800,7 @@ class DS4BatchPoolingCache(_BaseCache):
     def pooled(self, v):
         self._buf = v
         self._n = 0 if v is None else v.shape[1]
+        self._high_n = self._n
 
     @property
     def buffer(self):
@@ -1042,6 +1043,7 @@ class DS4BatchPoolingCache(_BaseCache):
 
         self._buf = buf
         self._n = max_pool
+        self._high_n = max(self._high_n, max_pool)
         return self.pooled
 
     def make_mask(self, L: int = 1, offset=0):
@@ -1630,7 +1632,7 @@ class DS4BatchPoolingCache(_BaseCache):
     def admit_bytes(self):
         """Accounting for the serve admission rate model: ``(per_token,
         depth, row_bytes)`` in raw tokens summed over batch rows."""
-        plen = max(self._n, max(self._pool_lengths, default=0))
+        plen = max(self._high_n, self._n, max(self._pool_lengths, default=0))
         return _pool_admit_bytes(self, self._buf, plen, self.ratio)
 
 
