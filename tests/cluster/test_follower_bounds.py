@@ -813,14 +813,20 @@ def test_snapshot_handle_refuses_in_place_mutations_and_partial_failure_updates_
         assert e.status == Status.E_REFUSED and not f.link.closed
     assert host.held[snap].snapshot and not host.held[snap].live
 
-    # Non-live restored copy charges held.nbytes when transitioning to live.
+    # Non-live restored copy is already resident in memory: growing past its
+    # resident bytes with headroom=0 is refused E_NO_ROOM, while a reserve
+    # requiring 0 new bytes transitions it to live without double-counting it.
     copy_h = f.link.request(Op.CACHE_CLONE, handle=snap,
                             meta={"snapshot": False}).meta["handle"]
     assert not host.held[copy_h].live and host.held[copy_h].nbytes > 0
+    per = _bytes(host, copy_h)
     host.spec.kv_bytes = host.live_bytes
     host.headroom = lambda: 0
-    e = _refused(f.link, Op.CACHE_RESERVE, handle=copy_h, meta={"tokens": 1})
+    e = _refused(f.link, Op.CACHE_RESERVE, handle=copy_h,
+                 meta={"tokens": (host.held[copy_h].nbytes + (1 << 20)) // max(1, per)})
     assert e.status == Status.E_NO_ROOM
+    f.link.request(Op.CACHE_RESERVE, handle=copy_h, meta={"tokens": 1})
+    assert host.held[copy_h].live is True
 
     # Partial failure mid-FORWARD still updates held.nbytes and host.cache_bytes.
     host.headroom = lambda: 64 << 20
@@ -1013,7 +1019,20 @@ def test_re_load_validates_msa_and_settings_and_cleans_stopped_entries(follower,
         "identity": f.ident, "file": "tiny.gguf", "start": 2, "end": 4,
         "kv_bytes": 1 << 20, "msa": {"dense": True, "sidecar": None, "file": None},
     })
-    assert e.status == Status.E_PROTO and "one range" in e.message
+    assert e.status == Status.E_PROTO and "segment configuration" in e.message
+    link2 = f.a.link_to(f.b)
+    try:
+        link2.request(Op.LOAD, meta={
+            "identity": f.ident, "file": "tiny.gguf", "start": 2, "end": 4,
+            "kv_bytes": 1 << 20,
+        })
+        e_range = _refused(link2, Op.LOAD, meta={
+            "identity": f.ident, "file": "tiny.gguf", "start": 1, "end": 4,
+            "kv_bytes": 1 << 20,
+        })
+        assert e_range.status == Status.E_PROTO and "one range" in e_range.message
+    finally:
+        link2.bye()
 
 
 # M11: Stateless FORWARD (handle=0) and zero-growth FORWARD bound prefill transients.
@@ -1541,3 +1560,222 @@ def test_merge_rejects_mixed_batch_scalar_copied_bytes_keeps_pool_and_ministral3
         "full_attention", "sliding_attention", "sliding_attention", "sliding_attention",
     ])
     assert [c for c in range(1, 4) if m3.cut_ok(all_tail_sliding, c)] == []
+
+
+def test_forward_transient_uses_score_profile_fixed_bytes_rows_and_declaration(
+        follower, monkeypatch):
+    from types import SimpleNamespace
+
+    from gmlx.gen import prefill_decay as pd
+
+    f = follower
+    mid, host, h = _cache(f, kv=0, tokens=4, headroom=500 << 20)
+    width = host.dims[0]
+    held = host.held[h]
+
+    # DeepSeek-V4 style profile (heads=1, bytes_per_elem=4, depth_divisor=4, no
+    # fused_min_step) on a 128-head model at 64k depth, cols=2048: priced at
+    # 1 * 2048 * (65536 + 2048) * 4 // 4 = 138.4 MB, NOT 35 GB.
+    monkeypatch.setattr(
+        host.model, "args", SimpleNamespace(num_attention_heads=128), raising=False
+    )
+    monkeypatch.setattr(host_mod, "_size", lambda caches: 65536)
+    ds4_prof = pd.ScoreTransientProfile(heads=1, bytes_per_elem=4, depth_divisor=4)
+    monkeypatch.setattr(pd, "resolve_score_profile", lambda model, caches: ds4_prof)
+    h_chunk = mx.zeros((1, 2048, width), mx.float16)
+    want_ds4 = 2048 * (65536 + 2048) * 4 // 4
+    assert host._forward_transient(h_chunk, held) == max(int(h_chunk.nbytes), want_ds4)
+
+    # Profile with fixed_bytes (Qwen4-Exp NAX style).
+    fixed_prof = pd.ScoreTransientProfile(
+        heads=1, bytes_per_elem=2, depth_divisor=4, fixed_bytes=128 << 20,
+    )
+    monkeypatch.setattr(pd, "resolve_score_profile", lambda model, caches: fixed_prof)
+    assert host._forward_transient(h_chunk, held) == 128 << 20
+
+    # Profile with rows cap (DeepSeek-V4.1 style).
+    rows_prof = pd.ScoreTransientProfile(
+        heads=1, bytes_per_elem=4, depth_divisor=1, rows=512,
+    )
+    monkeypatch.setattr(pd, "resolve_score_profile", lambda model, caches: rows_prof)
+    want_rows = 512 * (65536 + 2048) * 4
+    assert host._forward_transient(h_chunk, held) == max(int(h_chunk.nbytes), want_rows)
+
+    # Stateless FORWARD (handle == 0, held=None) falls back to transient_declaration.
+    monkeypatch.setattr(pd, "resolve_score_profile", lambda model, caches: None)
+    monkeypatch.setattr(
+        pd, "transient_declaration",
+        lambda model: pd.TransientDeclaration(profile=ds4_prof),
+    )
+    want_stateless = 2048 * 2048 * 4 // 4
+    assert host._forward_transient(h_chunk, None) == max(int(h_chunk.nbytes), want_stateless)
+
+
+def test_row_batch_join_and_non_live_promotion_do_not_overprice_against_headroom(follower):
+    from gmlx.models.hy_v4.model import BatchHyV4KVCache, HyV4KVCache
+    from gmlx.models.minimax_m3 import BatchMSAKVCache, MSAKVCache
+
+    f = follower
+    mid, host, h_live = _cache(f, kv=0, tokens=16, headroom=0)
+
+    # H2: Zero-copy RowBatchCache joins (BatchHyV4KVCache, BatchMSAKVCache, and
+    # single-row HyV4KVCache / MSAKVCache) incur 0 copy bytes in CACHE_EXTEND
+    # and CACHE_MERGE, so joining a large row succeeds even with headroom=0.
+    big_k = mx.zeros((1, 1, 256, 64), mx.float16)
+    small_k = mx.zeros((1, 1, 4, 64), mx.float16)
+    r1 = HyV4KVCache()
+    r1.update_and_fetch(big_k, big_k)
+    r2 = HyV4KVCache()
+    r2.update_and_fetch(small_k, small_k)
+    b1 = BatchHyV4KVCache([r1])
+    b2 = BatchHyV4KVCache([r2])
+    m1 = MSAKVCache()
+    m1.update_and_fetch(big_k, big_k)
+    m2 = MSAKVCache()
+    m2.update_and_fetch(small_k, small_k)
+    bm1 = BatchMSAKVCache([m1])
+    bm2 = BatchMSAKVCache([m2])
+
+    h_big = host_mod._Held([b1, bm1], batch=True, live=True, nbytes=10 << 20, rows=1)
+    h_small = host_mod._Held([b2, bm2], batch=True, live=True, nbytes=1 << 20, rows=1)
+    assert host_mod._join_copy_bytes([h_big, h_small], replace_first=True, prefix_lens=False) == 0
+    assert host_mod._join_copy_bytes([h_big, h_small], replace_first=False, prefix_lens=False) == 0
+    hs_single = [
+        host_mod._Held([r1, m1], batch=False, live=True, nbytes=10 << 20, rows=1),
+        host_mod._Held([r2, m2], batch=False, live=True, nbytes=1 << 20, rows=1),
+    ]
+    assert host_mod._join_copy_bytes(hs_single, replace_first=False, prefix_lens=False) == 0
+    # Copying BatchKVCache (plain segment caches) still prices padding growth.
+    assert host_mod._join_copy_bytes(
+        [host.held[h_live], host.held[h_live]], replace_first=False, prefix_lens=False
+    ) == 2 * host.held[h_live].nbytes
+
+    # M1: Restored non-live prefix clone is already in memory, so headroom covers
+    # only incremental growth (not clone.nbytes + growth).
+    host.headroom = lambda: 64 << 20
+    snap = f.link.request(Op.CACHE_CLONE, handle=h_live, meta={"snapshot": True}).meta["handle"]
+    restored = f.link.request(Op.CACHE_CLONE, handle=snap, meta={}).meta["handle"]
+    assert host.held[restored].live is False
+    clone_bytes = host.held[restored].nbytes
+    assert clone_bytes > 0
+    # Set headroom to 0 for a zero-allocation reserve promotion (tokens=1 <= held).
+    host.spec.kv_bytes = 0
+    host.headroom = lambda: 0
+    f.link.request(Op.CACHE_RESERVE, handle=restored, meta={"tokens": 1})
+    assert host.held[restored].live is True
+
+    restored2 = f.link.request(Op.CACHE_CLONE, handle=snap, meta={}).meta["handle"]
+    assert host.held[restored2].live is False
+    width = host.dims[0]
+    host.spec.kv_rates = ((None, 64.0),)
+    # Single-token FORWARD adds 64 bytes; headroom=1024 < clone_bytes must admit it.
+    assert clone_bytes > 1024
+    host.headroom = lambda: 1024
+    step = P.Tensor.from_mx(mx.zeros((1, 1, width), mx.float16), P.ROLE_HIDDEN)
+    f.link.request(Op.FORWARD, model=mid, handle=restored2, tensors=[step])
+    assert host.held[restored2].live is True
+
+    # CACHE_RESERVE on non-live clone: headroom covers want - clone_bytes (< clone_bytes),
+    # admitted; headroom below want - clone_bytes is still refused.
+    host.headroom = lambda: 64 << 20
+    restored3 = f.link.request(Op.CACHE_CLONE, handle=snap, meta={}).meta["handle"]
+    assert host.held[restored3].live is False
+    c3 = host.held[restored3].nbytes
+    per = _bytes(host, restored3)
+    target_tokens = (c3 + 4096) // per + 1
+    need_extra = max(0, target_tokens * per - c3)
+    assert 0 < need_extra < c3
+    host.headroom = lambda: need_extra - 1
+    e_short = _refused(f.link, Op.CACHE_RESERVE, handle=restored3, meta={"tokens": target_tokens})
+    assert e_short.status == Status.E_NO_ROOM
+    host.headroom = lambda: need_extra
+    f.link.request(Op.CACHE_RESERVE, handle=restored3, meta={"tokens": target_tokens})
+    assert host.held[restored3].live is True
+
+    # M3 (follower): _grow_for catches 256-token KVCache step boundary crossings.
+    host.spec.kv_rates = ((None, 64.0),)
+    at_edge = host_mod._Held([type("C", (), {"size": lambda self: 256})()], nbytes=16384, rows=1)
+    assert host._grow_for(at_edge, 1) == 256 * 64
+
+
+def test_kept_segment_reuses_and_updates_kv_bytes_and_skips_redundant_forward_walks(
+        follower, monkeypatch):
+    f = follower
+    rep1 = _load(f, kv=1 << 20)
+    mid = rep1.model
+    (seg,) = _segments(f.pool)
+    host = seg.segment
+    w = host.spec.weight_bytes
+    assert rep1.meta["kv_bytes"] == 1 << 20
+    assert seg.footprint == w + (1 << 20)
+
+    # M4: Re-LOAD on the same link with a larger kv_bytes grows spec.kv_bytes and
+    # entry.footprint and replies with the updated kv_bytes.
+    rep2 = _load(f, kv=4 << 20)
+    assert rep2.model == mid and rep2.meta["kv_bytes"] == 4 << 20
+    assert host.spec.kv_bytes == 4 << 20 and seg.footprint == w + (4 << 20)
+
+    # Shrinking on an unshared link updates spec.kv_bytes and entry.footprint down.
+    rep3 = _load(f, kv=2 << 20)
+    assert rep3.model == mid and rep3.meta["kv_bytes"] == 2 << 20
+    assert host.spec.kv_bytes == 2 << 20 and seg.footprint == w + (2 << 20)
+
+    # Growing past pool budget refuses with E_NO_ROOM and keeps the old kv_bytes.
+    with f.pool._lock:
+        saved_budget = f.pool._budget
+        f.pool._budget = w + (3 << 20)
+    try:
+        e = _refused(f.link, Op.LOAD, meta={
+            "identity": f.ident, "file": "tiny.gguf", "start": 2, "end": 4,
+            "kv_bytes": 8 << 20,
+        })
+        assert e.status == Status.E_NO_ROOM
+        assert host.spec.kv_bytes == 2 << 20 and seg.footprint == w + (2 << 20)
+    finally:
+        with f.pool._lock:
+            f.pool._budget = saved_budget
+
+    # Path B: Kept idle segment reused across a new link also updates kv_bytes
+    # (growing on larger LOAD, and keeping max(old, new) when shared across links).
+    link2 = f.a.link_to(f.b)
+    try:
+        rep_shared = link2.request(Op.LOAD, meta={
+            "identity": f.ident, "file": "tiny.gguf", "start": 2, "end": 4,
+            "kv_bytes": 1 << 20,
+        })
+        # Shared with f.link (2 MB): must keep max(2 MB, 1 MB) = 2 MB.
+        assert rep_shared.meta["kv_bytes"] == 2 << 20
+        assert host.spec.kv_bytes == 2 << 20
+    finally:
+        link2.bye()
+    f.link.bye()
+    f.b.settle()
+    link3 = f.a.link_to(f.b)
+    try:
+        rep_reused = link3.request(Op.LOAD, meta={
+            "identity": f.ident, "file": "tiny.gguf", "start": 2, "end": 4,
+            "kv_bytes": 6 << 20,
+        })
+        assert rep_reused.meta["kv_bytes"] == 6 << 20
+        assert host.spec.kv_bytes == 6 << 20 and seg.footprint == w + (6 << 20)
+        # L6 & L7: Plain Llama FORWARD skips _row_sizes (empty carry_roles) and walks
+        # _nbytes only once per successful FORWARD.
+        h = link3.request(Op.CACHE_MAKE, model=rep_reused.model).meta["handle"]
+        row_size_calls = [0]
+        nbytes_calls = [0]
+        real_row_sizes = host_mod._row_sizes
+        real_nbytes = host_mod._nbytes
+        monkeypatch.setattr(
+            host_mod, "_row_sizes",
+            lambda *a, **k: row_size_calls.__setitem__(0, row_size_calls[0] + 1) or real_row_sizes(*a, **k),
+        )
+        monkeypatch.setattr(
+            host_mod, "_nbytes",
+            lambda *a, **k: nbytes_calls.__setitem__(0, nbytes_calls[0] + 1) or real_nbytes(*a, **k),
+        )
+        step = P.Tensor.from_mx(mx.zeros((1, 1, host.dims[0]), mx.float16), P.ROLE_HIDDEN)
+        link3.request(Op.FORWARD, model=rep_reused.model, handle=h, tensors=[step])
+        assert row_size_calls == [0]
+        assert nbytes_calls == [1]
+    finally:
+        link3.bye()

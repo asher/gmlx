@@ -230,6 +230,8 @@ class MSAKVCache(KVCache):
         n = super().nbytes
         return n if self.ik is None else n + self.ik.nbytes
 
+    row_batch_merge = True
+
     @classmethod
     def merge(cls, caches, prefix_lens=None):
         """A decode batch's lift calls ``merge(caches)``: the rows join a

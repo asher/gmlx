@@ -84,6 +84,12 @@ def _accepts_row_keys(fn) -> bool:
         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def needs_row_keys(adapter) -> bool:
+    """Whether ``adapter.carry_ranges`` inspects per-row cache lengths."""
+    declare = getattr(adapter, "carry_ranges", None)
+    return callable(declare) and _accepts_row_keys(declare)
+
+
 def carry_ranges(adapter, trunk, *, rows: int, cols: int, keys: int,
                  batch: bool,
                  row_keys: tuple[int, ...] | None = None) -> dict:

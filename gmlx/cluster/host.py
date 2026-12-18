@@ -354,6 +354,7 @@ class SegmentHost:
         self._loading = False
         self._exiting = False
         self._spec_cache = None
+        self._needs_row_keys: bool | None = None
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._lock = threading.Lock()
         name = os.path.basename(spec.path)
@@ -621,10 +622,13 @@ class SegmentHost:
         hidden state, its last ``keep`` columns for a non-zero ``keep``,
         and the carry as wire tensors, and the reply's meta."""
         before = self.live
+        counted = False
         try:
-            return self._forward(handle, tensors, keep)
+            res = self._forward(handle, tensors, keep)
+            counted = True
+            return res
         finally:
-            if handle:
+            if handle and not counted:
                 held = self.held.get(handle)
                 if held is not None:
                     held.nbytes = _nbytes(held.caches)
@@ -649,7 +653,7 @@ class SegmentHost:
             if held.snapshot:
                 raise SegmentOpError(Status.E_REFUSED,
                                      "a prefix snapshot cannot be mutated in place")
-        h, carry = _forward_inputs(tensors, spec, self._carry_ranges(trunk, tensors, held))
+        h, carry = _forward_inputs(tensors, spec, self._carry_ranges(trunk, tensors, held, spec))
         _check_hidden(h, spec, self.dims)
         rows = int(h.shape[0])
         if rows > MAX_BATCH_ROWS:
@@ -661,9 +665,8 @@ class SegmentHost:
                 raise SegmentOpError(Status.E_PROTO, (
                     f"a hidden state of {rows} rows for a cache of {held.rows}"))
             grow = self._grow_for(held, int(h.shape[1]))
-            if not held.live:
-                grow += held.nbytes
-            self._admit(max(grow, transient), "a FORWARD")
+            promote = 0 if held.live else held.nbytes
+            self._admit(max(grow, transient), "a FORWARD", promote=promote)
         elif transient > 0:
             self._admit(transient, "a FORWARD")
         caches = held.caches if held is not None else None
@@ -685,18 +688,26 @@ class SegmentHost:
                 out.append(protocol.Tensor.from_mx(carry[role], protocol.ROLE_CARRY + i))
         return out, meta
 
-    def _carry_ranges(self, trunk, tensors: list, held: "_Held | None") -> dict:
+    def _carry_ranges(self, trunk, tensors: list, held: "_Held | None",
+                      spec=None) -> dict:
         """The range of each integer carry role for a FORWARD of the wire
         ``tensors`` over ``held`` (``gmlx.cluster.hop.carry_ranges``): its
         caches hold at most their tokens and the hidden state's columns,
-        and row-batched caches bound each row by its own length."""
-        from .hop import carry_ranges
+        and row-batched caches bound each row by its own length when the
+        adapter reads per-row bounds."""
+        if spec is not None and not spec.carry_roles:
+            return {}
+        from .hop import carry_ranges, needs_row_keys
 
         hidden = next((t for t in tensors if t.role == protocol.ROLE_HIDDEN), None)
         shape = tuple(hidden.shape) if hidden is not None else ()
         rows, cols = (int(shape[0]), int(shape[1])) if len(shape) > 1 else (1, 0)
         keys = cols + (_size(held.caches) if held is not None else 0)
-        row_sizes = _row_sizes(held.caches, rows) if held is not None else None
+        needs = getattr(self, "_needs_row_keys", None)
+        if needs is None:
+            needs = self._needs_row_keys = needs_row_keys(self.adapter)
+        row_sizes = (_row_sizes(held.caches, rows)
+                     if (held is not None and needs) else None)
         row_keys = tuple(s + cols for s in row_sizes) if row_sizes is not None else None
         return carry_ranges(self.adapter, trunk, rows=rows, cols=cols, keys=keys,
                             batch=bool(held is not None and held.batch and rows > 1),
@@ -815,39 +826,45 @@ class SegmentHost:
 
     # The room of the request caches.
 
-    def _admit(self, nbytes: int, what: str) -> None:
-        """Refuse, E_NO_ROOM, ``what``, which grows the caches by about
-        ``nbytes``, past the room this Mac has for them: the KV room its
-        LOAD booked that the live caches leave, or this Mac's headroom as
-        its reports give it to the coordinator's admission, whichever is
-        more. Without a headroom reading, its memory less the live caches.
-        A request inside either is never refused here."""
-        if nbytes <= 0:
+    def _admit(self, nbytes: int, what: str, *, promote: int = 0) -> None:
+        """Refuse, E_NO_ROOM, ``what``, which allocates about ``nbytes`` of new
+        memory (and promotes ``promote`` already-resident bytes from non-live
+        to live), past both the KV room its LOAD booked and live headroom.
+        Already-resident non-live caches are excluded from ``headroom()`` once,
+        so only ``nbytes`` is checked against live headroom while
+        ``nbytes + promote`` is checked against booked ``kv_bytes``."""
+        if nbytes <= 0 and promote <= 0:
             return
         left = self.spec.kv_bytes - self.live_bytes
-        if nbytes <= left:
+        if nbytes + promote <= left:
+            return
+        if nbytes <= 0:
             return
         room = self.headroom()
         if room is None:
             from .identity import ram_bytes
 
-            room = ram_bytes() - self.live_bytes
-        if nbytes <= max(left, int(room)):
+            room = ram_bytes() - self.cache_bytes
+        if nbytes <= int(room):
             return
+        avail = max(left - promote, int(room), 0)
         raise SegmentOpError(Status.E_NO_ROOM, (
             f"{what} would grow the caches of layers {self.spec.start}-{self.spec.end} by "
-            f"{nbytes / 1e9:.2f} GB, past the {max(left, int(room), 0) / 1e9:.2f} GB this "
-            "Mac has for them"))
+            f"{nbytes / 1e9:.2f} GB, past the {avail / 1e9:.2f} GB this Mac has for them"))
 
     def _forward_transient(self, h, held: "_Held | None") -> int:
         """Estimated prefill transient bytes (hidden activation + attention
-        scores) for a FORWARD on ``h``, bounding stateless (handle == 0) and
-        zero-growth (full window / SSM) forwards."""
+        scores) for a FORWARD on ``h``, using the model's resolved score
+        profile (and declared transient on stateless forwards) so sparse and
+        fused models match prefill_decay instead of pricing at full heads."""
         rows, cols = int(h.shape[0]), int(h.shape[1])
         if cols <= 1:
             return 0
-        from gmlx.gen.prefill_decay import (resolve_score_profile, score_heads,
-                                            widest_heads)
+        from gmlx.device import cpu_default_device
+        from gmlx.gen.prefill_decay import (_live_rows, fused_mask_bytes,
+                                            fused_min_rows,
+                                            resolve_score_profile, score_heads,
+                                            transient_declaration, widest_heads)
 
         depth = _size(held.caches) if held is not None else 0
         heads = None
@@ -863,11 +880,30 @@ class SegmentHost:
                 break
         if not heads:
             heads = score_heads(self.model)
-        profile = (resolve_score_profile(self.model, held.caches)
-                   if held is not None else None)
-        if (profile is not None and profile.fused_min_step
-                and cols >= profile.fused_min_step):
-            scores = int(profile.fused_mask_bytes) * cols * (depth + cols)
+        profile = resolve_score_profile(
+            self.model, held.caches if held is not None else None)
+        if profile is None and held is None:
+            decl = transient_declaration(self.model)
+            if decl is not None:
+                if decl.profile is not None:
+                    profile = decl.profile
+                elif decl.head_dim and not cpu_default_device():
+                    min_step = fused_min_rows(decl.head_dim)
+                    if min_step and cols >= min_step:
+                        mask = fused_mask_bytes(rows if rows > 1 else 0)
+                        return max(int(h.nbytes), mask * cols * (depth + cols))
+        if profile is not None:
+            if profile.fixed_bytes:
+                scores = int(profile.fixed_bytes)
+            elif profile.fused_min_step and cols >= profile.fused_min_step:
+                scores = int(profile.fused_mask_bytes) * cols * (depth + cols)
+            else:
+                live = _live_rows(cols, profile.rows)
+                scores = (
+                    rows * int(profile.heads) * live * (depth + cols)
+                    * int(profile.bytes_per_elem)
+                    // max(1, int(profile.depth_divisor))
+                )
         else:
             scores = rows * heads * cols * (depth + cols) * 2
         return max(int(h.nbytes), scores)
@@ -905,15 +941,17 @@ class SegmentHost:
     def _grow_for(self, held: "_Held", cols: int) -> int:
         """The bytes a FORWARD of ``cols`` tokens adds to ``held``: by
         ``SegmentSpec.kv_rates``, each entry's rows at the cache's tokens
-        plus ``cols`` less its rows now. A full window, a slab with room
-        and a fixed buffer already made add nothing. Without rates, as
-        :meth:`_kv_for` prices them."""
+        plus ``cols`` less its rows now, accounting for 256-token KVCache
+        step crossings. A full window, a slab with room and a fixed buffer
+        already made add nothing. Without rates, as :meth:`_kv_for` prices
+        them."""
         if cols <= 0:
             return 0
         rates = self.spec.kv_rates
         if not rates:
             return held.rows * self._kv_for(cols, held)
-        from gmlx.serve.mem_preflight import FixedRows, span_tokens
+        from gmlx.serve.mem_preflight import FixedRows, StepTokens, span_tokens
+        from gmlx.serve.memory import _STEP_BLOCK
 
         size = _size(held.caches)
         made = held.nbytes > 0
@@ -923,18 +961,30 @@ class SegmentHost:
                 if not made:
                     grow += bpt * int(win)
                 continue
-            grow += bpt * (span_tokens(win, size + cols) - span_tokens(win, size))
+            delta = span_tokens(win, size + cols) - span_tokens(win, size)
+            if not isinstance(win, StepTokens):
+                before_step = (-(-size // _STEP_BLOCK) * _STEP_BLOCK
+                               if size > 0 else 0)
+                after_step = -(-(size + cols) // _STEP_BLOCK) * _STEP_BLOCK
+                if win is not None:
+                    w_cap = -(-max(int(win), 1) // _STEP_BLOCK) * _STEP_BLOCK
+                    before_step = min(before_step, w_cap)
+                    after_step = min(after_step, w_cap)
+                delta = max(delta, after_step - before_step)
+            grow += bpt * delta
         return held.rows * int(grow)
 
     def _admit_op(self, op: Op, hs: list, meta: dict) -> None:
-        """:meth:`_admit` of what ``op`` on the caches ``hs`` adds to the
-        live caches before it runs: a reserve's tokens, a copy or a row of
-        one that counts as a request's cache, a join or merge at its rows.
-        A copy counted with the pool first (``_book``) is left to it."""
+        """:meth:`_admit` of what ``op`` on the caches ``hs`` allocates in
+        memory before it runs: a reserve's growth, a live copy or row extract,
+        or a copying join or merge. Zero-copy row-batch joins add nothing;
+        already-resident non-live caches pass as ``promote`` so headroom is
+        not charged twice."""
         def per_row(h):
             return h.nbytes // max(1, h.rows)
 
         grow = 0
+        promote = 0
         if op == Op.CACHE_MAKE and meta.get("batch"):
             pads = _counts(meta.get("left_padding") or [0], "left_padding")
             if len(pads) > MAX_BATCH_ROWS:
@@ -943,10 +993,11 @@ class SegmentHost:
         elif op == Op.CACHE_RESERVE:
             t = hs[0]
             want = t.rows * self._kv_for(_int(meta, "tokens"), t)
-            grow = max(want, t.nbytes) if not t.live else want - t.nbytes
+            grow = max(0, want - t.nbytes)
+            promote = 0 if t.live else t.nbytes
         elif op in (Op.CACHE_PREPARE, Op.CACHE_FINALIZE, Op.CACHE_FILTER):
             if not hs[0].live:
-                grow = hs[0].nbytes
+                promote = hs[0].nbytes
         elif op == Op.CACHE_CLONE:
             src = hs[0]
             if "reserve" in meta:
@@ -958,10 +1009,12 @@ class SegmentHost:
             grow = per_row(hs[0])
         elif op == Op.CACHE_EXTEND and len(hs) == 2:
             a, b = hs
-            grow = max(per_row(a), per_row(b)) * (a.rows + b.rows) - (a.nbytes if a.live else 0)
+            grow = _join_copy_bytes([a, b], replace_first=True, prefix_lens=False)
+            promote = 0 if a.live else a.nbytes
         elif op == Op.CACHE_MERGE and hs:
-            grow = max(per_row(h) for h in hs) * sum(h.rows for h in hs)
-        self._admit(grow, protocol.op_name(op))
+            grow = _join_copy_bytes(hs, replace_first=False,
+                                    prefix_lens=meta.get("prefix_lens") is not None)
+        self._admit(grow, protocol.op_name(op), promote=promote)
 
     def _apply(self, op: Op, handles: list[int], meta: dict, new: int | None) -> dict:
         if op == Op.CACHE_FREE:
@@ -1424,6 +1477,51 @@ def _nbytes(caches) -> int:
     return int(cache_nbytes(list(caches)))
 
 
+def _row_join_layer(c) -> bool:
+    """True when joining rows on layer cache ``c`` stores references without
+    copying or padding row buffers (RowBatchCache / BatchQSAKVCache and their
+    single-row counterparts)."""
+    if getattr(c, "holds_row_caches", False):
+        return True
+    if getattr(c, "row_batch_merge", False) and not getattr(c, "dense_lift", False):
+        return True
+    subs = getattr(c, "caches", None)
+    if subs and callable(getattr(subs[0], "merge_entries", None)):
+        return True
+    return False
+
+
+def _join_copy_bytes(hs: list[_Held], *, replace_first: bool,
+                     prefix_lens: bool) -> int:
+    """New allocation bytes for CACHE_EXTEND (``replace_first=True``) or
+    CACHE_MERGE (``replace_first=False``). Zero-copy row-batch layers add no
+    allocation when ``prefix_lens`` is absent."""
+    if not hs:
+        return 0
+    total_rows = sum(h.rows for h in hs)
+    if prefix_lens:
+        return max(h.nbytes // max(1, h.rows) for h in hs) * total_rows
+    first = hs[0].caches
+    n_layers = len(first)
+    if n_layers == 0 or not all(len(h.caches) == n_layers for h in hs):
+        padded = max(h.nbytes // max(1, h.rows) for h in hs) * total_rows
+        return max(0, padded - hs[0].nbytes) if replace_first else padded
+    flags = [_row_join_layer(c) for c in first]
+    if all(flags):
+        return 0
+    if not any(flags):
+        padded = max(h.nbytes // max(1, h.rows) for h in hs) * total_rows
+        return max(0, padded - hs[0].nbytes) if replace_first else padded
+    total = 0
+    for i, no_copy in enumerate(flags):
+        if no_copy:
+            continue
+        layer_ns = [_nbytes([h.caches[i]]) for h in hs]
+        padded = max(n // max(1, h.rows) for n, h in zip(layer_ns, hs)) * total_rows
+        total += max(0, padded - layer_ns[0]) if replace_first else padded
+    return total
+
+
 def _clone_bytes(caches) -> int:
     """What the prefix cache's clone of ``caches`` holds once made, with
     no reserve: per layer, the bytes of the arrays the clone helper copies
@@ -1834,10 +1932,13 @@ class Hosting:
                     self._leave(link, mid, entry)
                     continue
                 # A session's end frees every segment of its link: one link
-                # carries one split model's range.
+                # carries one split model's range and segment configuration.
+                same_range = (spec.identity, spec.start, spec.end) == (identity, start, end)
+                what = ("a link carries one segment configuration"
+                        if same_range else "a link carries one range")
                 raise SegmentOpError(Status.E_PROTO, (
                     f"this link holds layers {spec.start}-{spec.end} of "
-                    f"{os.path.basename(spec.path)}; a link carries one range"))
+                    f"{os.path.basename(spec.path)}; {what}"))
             if entry.segment.stopped:
                 with self._lock:
                     link.models.pop(mid, None)
@@ -1850,6 +1951,14 @@ class Hosting:
                     "for a load of its own"))
             _check_msa(spec.path, name, msa)
             _check_settings(settings, spec.model_type, vlm=vlm)
+            if kv_bytes != spec.kv_bytes and hasattr(self.pool, "segment_kv_bytes"):
+                from gmlx.serve.residency_types import SegmentNoRoom
+
+                try:
+                    self.pool.segment_kv_bytes(
+                        entry, kv_bytes, shared=entry.segment.links > 1)
+                except SegmentNoRoom as e:
+                    raise SegmentOpError(Status.E_NO_ROOM, str(e)) from None
             return self._loaded(req, mid, entry.segment)
         path = self.resolve(identity, name)
         if path is None:
@@ -1866,6 +1975,14 @@ class Hosting:
         entry = self._acquire(s, req, spec)
         try:
             host = entry.segment
+            if kv_bytes != host.spec.kv_bytes and hasattr(self.pool, "segment_kv_bytes"):
+                from gmlx.serve.residency_types import SegmentNoRoom
+
+                try:
+                    self.pool.segment_kv_bytes(
+                        entry, kv_bytes, shared=host.links > 0)
+                except SegmentNoRoom as e:
+                    raise SegmentOpError(Status.E_NO_ROOM, str(e)) from None
             with self._lock:
                 with host._lock:
                     if host.stopped:

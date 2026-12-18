@@ -289,9 +289,20 @@ def test_split_admission_prices_state_only_coordinator_and_deep_window_skew(
     deep_v = sm.project_admission(g2, [_pending(2, 2000, 2000)])
     assert short_v is not None and deep_v is not None
     assert short_v.peer is not None and deep_v.peer is not None
-    # Coordinator is sliding-window capped at 128, while follower scales linearly to 4000 tokens.
+    # Coordinator is sliding-window capped at 128, while follower scales on the
+    # 256-token KVCache step grid (128 -> 256, 4000 -> 4096).
     assert deep_v[0] == pytest.approx(short_v[0])
-    assert deep_v.peer[0] - short_v.peer[0] == pytest.approx(2 * 2048.0 * (4000 - 128))
+    assert deep_v.peer[0] - short_v.peer[0] == pytest.approx(2 * 2048.0 * (4096 - 256))
+    # Unaligned token count (100) rounds up to 256-token step matching live_kv.
+    split_step = _PricedSplit(
+        [("beta", 1.0, 500e6)],
+        [("beta", ((None, 2048.0),), 256 * 2048.0, 500e6)],
+    )
+    _, peer_step = memory.split_admission(
+        SimpleNamespace(_gmlx_split=split_step), 0.0, 0.0, 1e9,
+        width=2, tokens=100, live_rows=1,
+    )
+    assert peer_step is not None and peer_step[3] == pytest.approx(256 * 2048.0)
 
 
 # M8 & M9: fused_attention_profile skips cluster_remote entries (requiring >= 1

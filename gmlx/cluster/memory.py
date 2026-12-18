@@ -175,12 +175,25 @@ def split_admission(model, kv_bytes: float, transient: float, head: float, *,
                   if width is not None and tokens is not None and callable(peer_costs_fn)
                   else None)
     if peer_costs is not None:
-        from gmlx.serve.mem_preflight import span_tokens
+        from gmlx.serve.mem_preflight import FixedRows, StepTokens
+        from gmlx.serve.memory import _STEP_BLOCK
+
+        def _peer_span(win, n_toks: int) -> int:
+            if isinstance(win, FixedRows):
+                return int(win) if n_toks > 0 else 0
+            if isinstance(win, StepTokens):
+                step = int(win)
+                return -(-max(int(n_toks), 1) // step) * step if n_toks > 0 else 0
+            cap = -(-max(int(n_toks), 1) // _STEP_BLOCK) * _STEP_BLOCK if n_toks > 0 else 0
+            if win is None:
+                return cap
+            w_cap = -(-max(int(win), 1) // _STEP_BLOCK) * _STEP_BLOCK
+            return min(cap, w_cap)
 
         for name, entries, live_kv, h in peer_costs:
             if h is None:
                 continue
-            total = width * sum(float(bpt) * span_tokens(win, tokens)
+            total = width * sum(float(bpt) * _peer_span(win, tokens)
                                 for win, bpt in entries)
             already = live_kv if live_rows > 0 else 0.0
             kv = max(0.0, total - already)

@@ -270,6 +270,7 @@ class HyV4KVCache(KVCache):
     # Kept out of batching and the stock KV quant arms (gmlx.cache.refusals).
     to_batch = refusals.refuse_batch
     preserve_auxiliary_kv_state = True
+    row_batch_merge = True
     extract = refusals.no_extract
 
     @classmethod

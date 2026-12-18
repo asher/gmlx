@@ -76,9 +76,9 @@ from contextvars import ContextVar
 from gmlx.cluster import memory as cluster_memory
 from gmlx.cluster.memory import ANY
 
-from .residency_types import (SEGMENT_KIND, SegmentNoRoom, _Drained,
-                              _DrainWait, _Entry, _log, _victim_order,
-                              rehoming_load)
+from .residency_types import (SEGMENT_KIND, SegmentNoRoom, _WORKER_ORDER,
+                              _Drained, _DrainWait, _Entry, _log,
+                              _victim_order, rehoming_load)
 
 # Cap on total peer snapshot records held in the pool book (strictly below
 # host.MAX_HANDLES_PER_SEGMENT and MAX_HANDLES_PER_LINK so snapshot LRU
@@ -1260,18 +1260,20 @@ class _Segments:
         return max(0, int(budget) - reserve - max(0, int(held)))
 
     def _segment_over_capacity(self, incoming: int, held: int, count: int,
-                               fallback_budget: int = 0) -> bool:
+                               fallback_budget: int = 0, *,
+                               existing: bool = False) -> bool:
         reserve = self._segment_reserve()
         if self._budget:
             if held + incoming + reserve > self._budget:
                 return True
         elif reserve > 0 and held + incoming + reserve > fallback_budget:
             return True
-        if self._max is not None and count >= self._max:
+        if not existing and self._max is not None and count >= self._max:
             return True
         return False
 
-    def _segment_room(self, incoming: int, model_path) -> None:
+    def _segment_room(self, incoming: int, model_path, *,
+                      existing: bool = False) -> None:
         """Under _lock: raise SegmentNoRoom unless the idle entries a
         segment's load may take (``_peer_room``), in the evictors' order,
         make ``incoming`` bytes fit the budget less ``cluster_reserve_bytes``
@@ -1288,11 +1290,14 @@ class _Segments:
         count = len(self._entries)
         for e in sorted((e for e in self._entries.values() if _peer_room(e)),
                         key=_victim_order):
-            if not self._segment_over_capacity(incoming, held, count, fallback_budget):
+            if not self._segment_over_capacity(incoming, held, count,
+                                               fallback_budget,
+                                               existing=existing):
                 return
             held -= self._entry_bytes(e) - self._ready_of(e)
             count -= 1
-        if not self._segment_over_capacity(incoming, held, count, fallback_budget):
+        if not self._segment_over_capacity(incoming, held, count,
+                                           fallback_budget, existing=existing):
             return
         if self._budget:
             if reserve:
@@ -1309,6 +1314,113 @@ class _Segments:
             f"{incoming / 1e9:.1f} GB do not fit {bound} beside "
             f"{held / 1e9:.1f} GB of models in use or pinned; nothing was "
             "evicted for them")
+
+    def segment_kv_bytes(self, entry: _Entry, kv_bytes: int, *,
+                         shared: bool = False) -> None:
+        """Adjust a kept segment's booked ``kv_bytes`` when a LOAD reuses it.
+        Growing checks pool budget and live headroom (evicting idle entries
+        first) and raises SegmentNoRoom when it does not fit; shrinking runs
+        only when no other link shares the segment."""
+        from .residency_workers import _holds_worker
+
+        kv_bytes = max(0, int(kv_bytes))
+        with self._lock:
+            if not self._in_pool(entry) or entry.segment is None:
+                raise SegmentNoRoom("the segment left this Mac's pool")
+            if entry.draining:
+                raise SegmentNoRoom("the segment drains for a load of this "
+                                    "Mac's own")
+            spec = entry.segment.spec
+            target = max(int(spec.kv_bytes), kv_bytes) if shared else kv_bytes
+            delta = target - int(spec.kv_bytes)
+            if delta == 0:
+                return
+            if delta < 0:
+                spec.kv_bytes = target
+                entry.footprint = int(spec.weight_bytes) + target
+                self._publish()
+                return
+            # Hold entry busy across eviction so it cannot evict itself.
+            entry.busy += 1
+            self._publish()
+        try:
+            force: frozenset = frozenset()
+            for _attempt in range(len(_WORKER_ORDER) + 1):
+                with self._lock:
+                    if not self._in_pool(entry) or entry.segment is None:
+                        raise SegmentNoRoom("the segment left this Mac's pool")
+                    if entry.draining:
+                        raise SegmentNoRoom("the segment drains for a load of "
+                                            "this Mac's own")
+                    spec = entry.segment.spec
+                    target = (max(int(spec.kv_bytes), kv_bytes)
+                              if shared else kv_bytes)
+                    delta = target - int(spec.kv_bytes)
+                    if delta <= 0:
+                        return
+                    reserve_est = self._segment_reserve() + self._drains_hold()
+                with self._worker_for(SEGMENT_KIND, incoming=delta,
+                                      force=force, extra=reserve_est), \
+                        self._build_lock:
+                    torn: list = []
+                    released: list = []
+                    try:
+                        with self._lock:
+                            if not self._in_pool(entry) or entry.segment is None:
+                                raise SegmentNoRoom(
+                                    "the segment left this Mac's pool")
+                            if entry.draining:
+                                raise SegmentNoRoom(
+                                    "the segment drains for a load of this "
+                                    "Mac's own")
+                            spec = entry.segment.spec
+                            target = (max(int(spec.kv_bytes), kv_bytes)
+                                      if shared else kv_bytes)
+                            delta = target - int(spec.kv_bytes)
+                            if delta <= 0:
+                                return
+                            reserve = (self._segment_reserve()
+                                       + self._drains_hold())
+                            missing = frozenset(
+                                k for k in self._victim_kinds(
+                                    delta, extra=reserve)
+                                if not _holds_worker(k))
+                            if missing:
+                                force = force | missing
+                                continue
+                            self._segment_room(delta, entry.model_path,
+                                               existing=True)
+                            self._evict_for_room(
+                                delta, torn=torn, strict=True,
+                                extra=reserve, kind=SEGMENT_KIND)
+                            self._publish()
+                    finally:
+                        try:
+                            self._teardown_all(torn, released)
+                        finally:
+                            self._release_images(released)
+                    try:
+                        self._gate(delta, entry.model_path)
+                    except RuntimeError as e:
+                        raise SegmentNoRoom(str(e)) from e
+                    with self._lock:
+                        if not self._in_pool(entry) or entry.segment is None:
+                            raise SegmentNoRoom(
+                                "the segment left this Mac's pool")
+                        if entry.draining:
+                            raise SegmentNoRoom(
+                                "the segment drains for a load of this "
+                                "Mac's own")
+                        spec = entry.segment.spec
+                        target = (max(int(spec.kv_bytes), kv_bytes)
+                                  if shared else kv_bytes)
+                        if target > int(spec.kv_bytes):
+                            spec.kv_bytes = target
+                            entry.footprint = int(spec.weight_bytes) + target
+                            self._publish()
+                    return
+        finally:
+            self.release(entry)
 
     def _build_segment(self, cache_key, model_path, footprint, *, ttl=None,
                        build_spec=None) -> _Entry:

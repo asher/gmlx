@@ -3400,6 +3400,8 @@ class QSAKVCache(KVCache):
         c.state = state
         return c
 
+    row_batch_merge = True
+
     @classmethod
     def merge(cls, entries, prefix_lens=None):
         # Two callers share this name. The decode batch's lift calls
