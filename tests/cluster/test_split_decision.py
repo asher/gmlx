@@ -1343,7 +1343,7 @@ def test_coalesced_cold_waiter_waits_for_slow_load_and_bounds_only_drain_time(mo
     # waiter still keeps its full 120 s drain budget.
     seen_during_make.clear()
     seen_during_cold.clear()
-    ev_post_drain = rp_mod._ColdWait([50.0])
+    ev_post_drain = rp_mod._ColdWait([(50.0, None)])
 
     def fail_after_weight_load(timeout=None):
         now[0] += 60.0
@@ -1436,7 +1436,7 @@ def test_coalesced_cold_waiter_waits_for_slow_load_and_bounds_only_drain_time(mo
     pool.evict("/slow.gguf")
 
     # Case D: _shed_settled also records elapsed wait into _deadline_scope's spent box.
-    own_drain = [0.0]
+    own_drain: list[tuple[float, float | None]] = [(0.0, None)]
     shed_calls = [0]
     monkeypatch.setattr(pool, "shed_segment_bytes",
                         lambda: 1024 if shed_calls[0] == 0 else 0)
@@ -1450,5 +1450,79 @@ def test_coalesced_cold_waiter_waits_for_slow_load_and_bounds_only_drain_time(mo
     monkeypatch.setattr(pool._idle, "wait", fake_idle_wait)
     with pool._deadline_scope(spent=own_drain):
         pool._shed_settled()
-    assert own_drain[0] == 35.0
+    assert own_drain[0] == (35.0, None)
+
+    # Case E: Mid-drain arrival followed by non-drain load time charges the
+    # waiter only the drain slice that elapsed after it arrived (never pre-arrival
+    # drain or post-drain weight-load time).
+    seen_during_cold.clear()
+    now[0] = 2000.0
+    t1_mid = threading.Event()
+    t2_mid_waiting = threading.Event()
+
+    class _MidDrainGone:
+        def wait(self, timeout=None):
+            now[0] += 110.0  # 110 s of drain elapses BEFORE T2 arrives
+            t1_mid.set()
+            assert t2_mid_waiting.wait(10)
+            now[0] += 10.0   # 10 s of drain elapses AFTER T2 arrives (total 120 s)
+            return False
+
+    mid_call = [0]
+
+    def mid_drain_then_slow_fail(*a, **k):
+        mid_call[0] += 1
+        seen_during_cold.append(pool._scope_end())
+        if mid_call[0] == 1:
+            pool._wait_gone([SimpleNamespace(gone=_MidDrainGone())], "slow.gguf", "seg")
+            now[0] += 110.0  # 110 s of non-drain load work before failure
+            raise RuntimeError("failed after slow load")
+        return real_cold_load(*a, **k)
+
+    monkeypatch.setattr(pool, "_cold_load", mid_drain_then_slow_fail)
+    e_t1_err: list = []
+    e_t2_res: list = []
+    e_t2_err: list = []
+
+    def run_e1():
+        try:
+            pool.acquire("/slow.gguf", None, "auto")
+        except RuntimeError as exc:
+            e_t1_err.append(exc)
+
+    def run_e2():
+        try:
+            e_t2_res.append(pool.acquire("/slow.gguf", None, "auto"))
+        except BaseException as exc:  # noqa: BLE001
+            e_t2_err.append(exc)
+
+    eh1 = threading.Thread(target=run_e1)
+    eh2 = threading.Thread(target=run_e2)
+    eh1.start()
+    try:
+        assert t1_mid.wait(10)
+        with pool._lock:
+            (live_ev2,) = pool._cold_events.values()
+        real_live_wait2 = live_ev2.wait
+
+        def spy_live_wait2(timeout=None):
+            assert timeout is None
+            t2_mid_waiting.set()
+            return real_live_wait2(timeout)
+
+        live_ev2.wait = spy_live_wait2
+        eh2.start()
+        eh1.join(10)
+        eh2.join(10)
+        assert not eh1.is_alive() and not eh2.is_alive()
+        assert len(e_t1_err) == 1 and not e_t2_err and len(e_t2_res) == 1
+        # T1 started at 2000 (deadline 2120); T2 arrived at 2110, saw 10 s of
+        # drain + 110 s of non-drain load until 2230 -> T2 keeps 110 s (2340).
+        assert seen_during_cold == [2120.0, 2340.0]
+    finally:
+        t2_mid_waiting.set()
+        eh1.join(10)
+        eh2.join(10)
+        for e in e_t2_res:
+            pool.release(e)
 

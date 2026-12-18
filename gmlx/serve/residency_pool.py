@@ -35,17 +35,23 @@ class _ColdWait:
     """In-flight split-make wait handle carrying only the drain-wait seconds
     spent by the owning cold load (never weight or remote segment load time)."""
 
-    def __init__(self, drain_box: list[float] | None = None) -> None:
+    def __init__(
+        self,
+        drain_box: list[tuple[float, float | None]] | None = None,
+    ) -> None:
         self._ev = threading.Event()
-        self._drain_box = drain_box if drain_box is not None else [0.0]
+        self._drain_box = drain_box if drain_box is not None else [(0.0, None)]
 
     @property
     def drain_spent(self) -> float:
-        return self._drain_box[0]
+        done, since = self._drain_box[0]
+        if since is not None:
+            return done + max(0.0, time.monotonic() - since)
+        return done
 
     @drain_spent.setter
     def drain_spent(self, value: float) -> None:
-        self._drain_box[0] = float(value)
+        self._drain_box[0] = (float(value), None)
 
     def wait(self, timeout: float | None = None) -> bool:
         return self._ev.wait(timeout)
@@ -264,8 +270,12 @@ class _PoolCore:
                 if retry.event is not None:
                     drain_spent += _wait_cold(retry.event)
 
-    def _claim_split_make(self, cache_key, owned: list,
-                          drain_box: list[float] | None = None) -> None:
+    def _claim_split_make(
+        self,
+        cache_key,
+        owned: list,
+        drain_box: list[tuple[float, float | None]] | None = None,
+    ) -> None:
         """Reserve ``cache_key`` in ``_cold_events`` before calling
         ``Splits.make`` so concurrent cold requests for the same model wait
         for this split instead of re-planning against the follower's in-flight
@@ -328,7 +338,7 @@ class _PoolCore:
         # remote segments load. A refused make ends its own claim.
         prep = self._prepare_split(model_path, model_kind, build_spec, env)
         cold_ev: list = [None]
-        own_drain = [0.0]
+        own_drain: list[tuple[float, float | None]] = [(0.0, None)]
         token = None
         try:
             if prep is not None and not prep.tried:

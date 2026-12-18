@@ -90,17 +90,30 @@ MAX_PEER_SNAPSHOTS = 2048
 _DEADLINE: ContextVar[float | None] = ContextVar("gmlx_pool_deadline",
                                                  default=None)
 
-# Box [seconds] accumulating actual drain/settle wait time inside a
-# _deadline_scope so a coalesced waiter inherits only drain time, never
-# weight-load or remote split-make time.
-_DRAIN_SPENT: ContextVar[list[float] | None] = ContextVar(
+# Box [(done_s, active_since)] tracking actual drain/settle wait time inside a
+# _deadline_scope so a coalesced waiter inherits only drain time that elapsed
+# while it waited (never pre-arrival drain, weight-load, or split-make time).
+_DRAIN_SPENT: ContextVar[list[tuple[float, float | None]] | None] = ContextVar(
     "gmlx_pool_drain_spent", default=None)
 
 
-def _note_drain_wait(elapsed: float) -> None:
+@contextlib.contextmanager
+def _track_drain_wait():
     box = _DRAIN_SPENT.get()
-    if box is not None and elapsed > 0:
-        box[0] += elapsed
+    if box is None:
+        yield
+        return
+    done, since = box[0]
+    if since is not None:
+        yield
+        return
+    t0 = time.monotonic()
+    box[0] = (done, t0)
+    try:
+        yield
+    finally:
+        elapsed = max(0.0, time.monotonic() - t0)
+        box[0] = (done + elapsed, None)
 
 
 # The consumer the peer bytes taken in that scope are booked to; None
@@ -291,7 +304,7 @@ class _Segments:
 
     @contextlib.contextmanager
     def _deadline_scope(self, until: float | None = None, *,
-                        spent: list[float] | None = None):
+                        spent: list[tuple[float, float | None]] | None = None):
         """One deadline for every cluster wait of the load or LoRA turn
         in the block, its settles and drains: ``until``, capped at
         ``drain_wait_s`` from now. The peer bytes taken in the block are
@@ -505,8 +518,7 @@ class _Segments:
         """Wait with no lock held for the teardowns of ``drain``, up to the
         deadline; past it ``name`` loads on the normal path."""
         deadline = self._wait_deadline()
-        t0 = time.monotonic()
-        try:
+        with _track_drain_wait():
             for e in drain:
                 if not e.gone.wait(max(0.0, deadline - time.monotonic())):
                     _log.warning(
@@ -514,8 +526,6 @@ class _Segments:
                         "%.0f s; %s loads on the normal path and they keep "
                         "draining: %s", self._drain_wait_limit(), name, names)
                     return
-        finally:
-            _note_drain_wait(time.monotonic() - t0)
 
     def _drain_measured(self, short: int, why: str, *,
                         retried: bool = True) -> None:
@@ -1235,8 +1245,7 @@ class _Segments:
                 return
             self._hit("shed-wait")
             deadline = self._wait_deadline()
-            t0 = time.monotonic()
-            try:
+            with _track_drain_wait():
                 while (tearing := self.shed_segment_bytes()) > 0:
                     now = time.monotonic()
                     left = deadline - now
@@ -1248,8 +1257,6 @@ class _Segments:
                             self._drain_wait_limit(), tearing / 1e9)
                         return
                     self._idle.wait(min(left, self._shed_stale_in(now)))
-            finally:
-                _note_drain_wait(time.monotonic() - t0)
 
     def _shed_stale_in(self, now: float) -> float:
         """Under _lock: the seconds until the oldest shed segment's take
