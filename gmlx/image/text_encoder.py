@@ -1026,7 +1026,9 @@ def _load_owned(path: str, mmproj: str | None = None):
     from gmlx.gen import prefill_decay as pd
 
     owner = None
-    if pd.untracked_weights_owner() is None:
+    # Check only the thread-local owner so a concurrent chat build's global
+    # _WEIGHTS_OWNER never hijacks this encoder's weight attribution.
+    if pd.thread_untracked_weights_owner() is None:
         owner = object()
         pd.set_thread_untracked_weights_owner(owner)
     try:

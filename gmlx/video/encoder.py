@@ -176,8 +176,10 @@ def attach_tower(handle, path: str, mmproj: str) -> None:
                for v in dict(tree_flatten(tower.parameters())).values())
     # The tower's 32-bit tensors stay views of the file, which MLX's
     # active memory does not count.
+    # Check only the thread-local owner so a concurrent chat build's global
+    # _WEIGHTS_OWNER does not claim the vision tower's untracked weights.
     window = (handle.weights_owner is not None
-              and pd.untracked_weights_owner() is None)
+              and pd.thread_untracked_weights_owner() is None)
     if window:
         pd.set_thread_untracked_weights_owner(handle.weights_owner)
     try:

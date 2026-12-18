@@ -687,15 +687,19 @@ class SegmentHost:
     def _carry_ranges(self, trunk, tensors: list, held: "_Held | None") -> dict:
         """The range of each integer carry role for a FORWARD of the wire
         ``tensors`` over ``held`` (``gmlx.cluster.hop.carry_ranges``): its
-        caches hold at most their tokens and the hidden state's columns."""
+        caches hold at most their tokens and the hidden state's columns,
+        and row-batched caches bound each row by its own length."""
         from .hop import carry_ranges
 
         hidden = next((t for t in tensors if t.role == protocol.ROLE_HIDDEN), None)
         shape = tuple(hidden.shape) if hidden is not None else ()
         rows, cols = (int(shape[0]), int(shape[1])) if len(shape) > 1 else (1, 0)
         keys = cols + (_size(held.caches) if held is not None else 0)
+        row_sizes = _row_sizes(held.caches, rows) if held is not None else None
+        row_keys = tuple(s + cols for s in row_sizes) if row_sizes is not None else None
         return carry_ranges(self.adapter, trunk, rows=rows, cols=cols, keys=keys,
-                            batch=bool(held is not None and held.batch and rows > 1))
+                            batch=bool(held is not None and held.batch and rows > 1),
+                            row_keys=row_keys)
 
     def _cluster_spec(self, trunk):
         spec = getattr(self, "_spec_cache", None)
@@ -1505,6 +1509,34 @@ def _size(caches) -> int:
             except (TypeError, ValueError):
                 pass
     return n
+
+
+def _row_sizes(caches, rows: int) -> tuple[int, ...] | None:
+    """Per-row token counts for a RowBatchCache stack, or None for single-row
+    or non-row-batched caches. Takes the minimum across layers per row so
+    indices cannot run past the shortest layer's KV buffer."""
+    if rows <= 0 or not caches:
+        return None
+    out: list[int] | None = None
+    for c in caches:
+        row_list = getattr(c, "rows", None)
+        if not isinstance(row_list, (list, tuple)) or len(row_list) != rows:
+            continue
+        cur: list[int] = []
+        for r in row_list:
+            fn = getattr(r, "size", None)
+            if not callable(fn):
+                cur = []
+                break
+            got: Any = fn()
+            try:
+                cur.append(max(0, int(got)))
+            except (TypeError, ValueError):
+                cur = []
+                break
+        if len(cur) == rows:
+            out = cur if out is None else [min(a, b) for a, b in zip(out, cur)]
+    return tuple(out) if out is not None else None
 
 
 def _ints(v) -> list[int]:

@@ -96,3 +96,45 @@ def test_a_bf16_merged_inject_loads_as_float32(monkeypatch):
     assert inject.dtype == mx.float32
     assert mx.array_equal(inject, merged[rank:].astype(mx.float32))
     assert codec == {}
+
+
+def test_split_shared_input_splits_shape_only_skipped_layers_and_isolates_joined_rows():
+    import threading
+
+    from gmlx.load import gguf_layout
+
+    width, qkv, gate = 64, 96, 32
+    meta = {"qwen35.ssm.inner_size": gate}
+    # Simulate a segment load where blk.0 was skipped via extra_skip (present only in shapes).
+    arrays: dict = {}
+    codec: dict = {}
+    shapes = {
+        "blk.0.attn_qkv_gate.weight": [width, qkv + gate],
+        "blk.0.attn_qkv_gate.qscale": [qkv + gate],
+    }
+    assert split_shared_input(arrays, codec, meta, shapes, "qwen35") == 1
+    assert shapes == {
+        "blk.0.attn_qkv.weight": [width, qkv],
+        "blk.0.attn_gate.weight": [width, gate],
+        "blk.0.attn_qkv.qscale": [qkv],
+        "blk.0.attn_gate.qscale": [gate],
+    }
+
+    # Concurrent split_shared_input on another thread must not wipe this thread's _JOINED_ROWS.
+    gguf_layout.clear_joined_rows()
+    merged_main = mx.zeros((qkv + gate, width), dtype=mx.bfloat16)
+    a_main = {"blk.0.attn_qkv_gate.weight": merged_main}
+    assert split_shared_input(a_main, {}, meta, {}, "qwen35") == 1
+    first_main = a_main["blk.0.attn_qkv.weight"]
+    second_main = a_main["blk.0.attn_gate.weight"]
+
+    def other_thread():
+        merged_other = mx.zeros((qkv + gate, width), dtype=mx.bfloat16)
+        a_other = {"blk.1.attn_qkv_gate.weight": merged_other}
+        assert split_shared_input(a_other, {}, meta, {}, "qwen35") == 1
+
+    t = threading.Thread(target=other_thread)
+    t.start()
+    t.join(10)
+    assert not t.is_alive()
+    assert gguf_layout.take_joined_rows(first_main, second_main) is merged_main

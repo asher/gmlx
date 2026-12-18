@@ -1237,3 +1237,120 @@ def test_segment_eviction_and_victim_kinds_include_drains_hold():
         torn: list = []
         assert pool._evict_for_room(40 * GB, model_path="/s2.gguf", torn=torn, extra=extra)
         assert torn == [m_idle]
+
+
+def test_hyv4_top_k_per_row_bounds_shape_and_untrusted_reply_size():
+    from types import SimpleNamespace
+
+    from gmlx.cluster import contract, families, hop as hop_mod, memory as cm
+    from gmlx.cluster.errors import ClusterProtocolError
+
+    loop = contract.adapter_for("hy_v4")
+    trunk = SimpleNamespace(args=SimpleNamespace(index_topk=2))
+
+    class _Row:
+        def __init__(self, n: int):
+            self._n = n
+
+        def size(self) -> int:
+            return self._n
+
+    class _RowBatch:
+        def __init__(self, sizes):
+            self.rows = [_Row(n) for n in sizes]
+
+        def size(self) -> int:
+            return max(r.size() for r in self.rows)
+
+    host = object.__new__(host_mod.SegmentHost)
+    host.adapter = loop
+    held = SimpleNamespace(caches=[_RowBatch([500, 10])], batch=True)
+    hidden = P.Tensor.from_mx(mx.zeros((2, 1, 1, 4), dtype=mx.float16), P.ROLE_HIDDEN)
+    ranges = host._carry_ranges(trunk, [hidden], held)
+    rng = ranges["top_k"]
+    assert rng.row_hi == (501, 11)
+    assert rng.shapes == ((2, 1, 1, 2),)
+
+    # Row 1 exceeds its own length (11) even though max length is 501.
+    oob = _t([[[[0, 500]]], [[[0, 50]]]])
+    assert hop_mod.carry_problem("top_k", oob, rng) is not None
+    # Within each row's own bound passes, as does a blank (-1) short row.
+    ok = _t([[[[0, 500]]], [[[0, 10]]]])
+    assert hop_mod.carry_problem("top_k", ok, rng) is None
+    blank_row = _t([[[[0, 500]]], [[[-1, -1]]]])
+    assert hop_mod.carry_problem("top_k", blank_row, rng) is None
+    # 0D and 1D top_k are rejected by shape check and _picks_by_row raises ClusterProtocolError.
+    assert hop_mod.carry_problem("top_k", _t(0), rng) is not None
+    assert hop_mod.carry_problem("top_k", _t([0, 1]), rng) is not None
+    with pytest.raises(ClusterProtocolError):
+        families._picks_by_row(mx.array(0, dtype=mx.int32), 2)
+
+    # Coordinator Hop._outputs refuses poisoned reply.meta["size"] > held + cols
+    # and never widens carry_problem bounds from meta["size"].
+    closed: list[str] = []
+    fake_link = SimpleNamespace(close=lambda why="": closed.append(why), ended=lambda: False)
+    hop = object.__new__(hop_mod.Hop)
+    hop.link = fake_link
+    hop.peer = "beta"
+    hop.broken = None
+    class _FakeSplit:
+        def __init__(self, adapter, owner, hops):
+            self.adapter = adapter
+            self.owner = owner
+            self.hops = hops
+
+    fake_split = _FakeSplit(
+        SimpleNamespace(trunk_of=lambda o: o, carry_ranges=loop.carry_ranges),
+        trunk,
+        (hop,),
+    )
+    fake_cache = SimpleNamespace(size=lambda: 10)
+    h = mx.zeros((1, 1, 1, 4), dtype=mx.float16)
+    with cm.bound(fake_split):
+        ranges_out = hop._ranges(h, fake_cache, {"size": 10 ** 9})
+        assert ranges_out is not None and ranges_out["top_k"].hi == 11
+        bad_reply = SimpleNamespace(
+            meta={"size": 10 ** 9},
+            tensors=[P.Tensor.from_mx(h, P.ROLE_HIDDEN)],
+        )
+        with pytest.raises(ClusterProtocolError, match="cache size"):
+            hop._outputs(bad_reply, h, ("top_k",), fake_cache)
+    assert closed
+
+
+def test_gemma4_merge_carry_rejects_unsolicited_or_modified_keep_last():
+    from types import SimpleNamespace
+
+    from gmlx.cluster import contract, hop as hop_mod
+    from gmlx.cluster.errors import ClusterProtocolError
+
+    loop = contract.adapter_for("gemma4_text")
+    trunk = SimpleNamespace(layers=[object()] * 4)
+
+    # carry_ranges allows only 1 <= keep_last < cols, and rejects any when cols <= 1.
+    r4 = loop.carry_ranges(trunk, rows=1, cols=4, keys=4, batch=False)["keep_last"]
+    assert hop_mod.carry_problem("keep_last", _t([0]), r4) is not None
+    assert hop_mod.carry_problem("keep_last", _t([4]), r4) is not None
+    assert hop_mod.carry_problem("keep_last", _t([1]), r4) is None
+    assert hop_mod.carry_problem("keep_last", _t([3]), r4) is None
+    r1 = loop.carry_ranges(trunk, rows=1, cols=1, keys=1, batch=False)["keep_last"]
+    assert hop_mod.carry_problem("keep_last", _t([1]), r1) is not None
+
+    # Unsolicited keep_last raises ClusterProtocolError (closing the link in Split._run).
+    with pytest.raises(ClusterProtocolError, match="unsolicited keep_last"):
+        loop.merge_carry(trunk, {}, {"keep_last": mx.array([1], mx.int32)}, 2, 4)
+    # Non-last segment dropping or altering keep_last raises ClusterProtocolError.
+    want = {"keep_last": mx.array([2], mx.int32)}
+    with pytest.raises(ClusterProtocolError, match="dropped keep_last"):
+        loop.merge_carry(trunk, want, {}, 1, 3)
+    with pytest.raises(ClusterProtocolError, match="changed keep_last"):
+        loop.merge_carry(trunk, want, {"keep_last": mx.array([1], mx.int32)}, 1, 3)
+    # Last segment may drop keep_last (kept_from is None) or echo it unchanged, never alter it.
+    assert loop.merge_carry(trunk, want, {}, 2, 4) == {}
+    assert "keep_last" in loop.merge_carry(
+        trunk, want, {"keep_last": mx.array([2], mx.int32)}, 2, 4)
+    with pytest.raises(ClusterProtocolError, match="changed keep_last"):
+        loop.merge_carry(trunk, want, {"keep_last": mx.array([3], mx.int32)}, 2, 4)
+    # 1D per_layer_inputs echo raises ClusterProtocolError cleanly (no IndexError).
+    with pytest.raises(ClusterProtocolError, match="per_layer_inputs"):
+        loop.merge_carry(trunk, {}, {"per_layer_inputs": mx.array([1.0], mx.float32)}, 2, 4)

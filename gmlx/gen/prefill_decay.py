@@ -775,6 +775,12 @@ def set_thread_untracked_weights_owner(owner: object | None) -> None:
     _THREAD_WEIGHTS_OWNER.owner = owner
 
 
+def thread_untracked_weights_owner() -> object | None:
+    """The thread-local untracked-weights owner of the current thread, or None
+    (without falling back to the global chat-build window)."""
+    return getattr(_THREAD_WEIGHTS_OWNER, "owner", None)
+
+
 def untracked_weights_owner() -> object | None:
     """The owner of the open ownership window, or None when none is open."""
     own = getattr(_THREAD_WEIGHTS_OWNER, "owner", None)

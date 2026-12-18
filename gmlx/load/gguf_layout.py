@@ -29,6 +29,8 @@ last physical layer, the layout of a plain qwen35 file.
 from __future__ import annotations
 
 import re
+import threading
+from collections.abc import MutableMapping
 
 import mlx.core as mx
 
@@ -87,12 +89,47 @@ def shared_input_rows(name: str, total: int, meta: dict,
     return total - n_second, n_second
 
 
-# The merged k-quant ``attn_qkv_gate`` tensors of the latest load, by the
-# id of their first part: (merged, first part, second part). Each part is
-# a row view of the merged array, so a qwen4_exp install can run both
-# parts as one call on the file's rows with no copy (take_joined_rows).
-# Each load with merged tensors starts it over; an install empties it.
-_JOINED_ROWS: dict = {}
+# The merged k-quant ``attn_qkv_gate`` tensors of this thread's latest load,
+# by the id of their first part: (merged, first part, second part). Each part
+# is a row view of the merged array, so a qwen4_exp install can run both parts
+# as one call on the file's rows with no copy (take_joined_rows). Scoped per
+# thread so concurrent follower segment loads never wipe a local build's rows.
+class _ThreadLocalDict(MutableMapping):
+    def __init__(self) -> None:
+        self._tls = threading.local()
+
+    def _cur(self) -> dict:
+        d = getattr(self._tls, "data", None)
+        if d is None:
+            d = {}
+            self._tls.data = d
+        return d
+
+    def __getitem__(self, key):
+        return self._cur()[key]
+
+    def __setitem__(self, key, value) -> None:
+        self._cur()[key] = value
+
+    def __delitem__(self, key) -> None:
+        del self._cur()[key]
+
+    def __iter__(self):
+        return iter(self._cur())
+
+    def __len__(self) -> int:
+        return len(self._cur())
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, _ThreadLocalDict):
+            return self._cur() == other._cur()
+        return self._cur() == other
+
+    def __repr__(self) -> str:
+        return repr(self._cur())
+
+
+_JOINED_ROWS = _ThreadLocalDict()
 
 
 def take_joined_rows(first: mx.array, second: mx.array) -> mx.array | None:
@@ -185,7 +222,26 @@ def split_shared_input(arrays: dict, kquant_meta: dict, meta: dict,
             shape = list(shape)
             shapes[a_name] = shape[:-1] + [n_first]
             shapes[b_name] = shape[:-1] + [n_second]
-    return len(merged)
+    # Skipped layers (for example segment loads via extra_skip) remain only in
+    # shapes. Split their merged shape entries too so Hadamard target lookup and
+    # config synthesis (gdn_split_layout) see the unmerged tensor names.
+    shape_only = [n for n in shapes if _MERGE_RE.match(n)]
+    for name in shape_only:
+        shape = list(shapes.pop(name))
+        a_name, b_name = shared_input_parts(name)
+        total = int(shape[-1]) if len(shape) >= 2 else 0
+        n_first, n_second = shared_input_rows(name, total, meta, arch)
+        shapes[a_name] = shape[:-1] + [n_first]
+        shapes[b_name] = shape[:-1] + [n_second]
+        qscale_key = _qscale_name(name)
+        qs_shape = shapes.pop(qscale_key, None)
+        if qs_shape is not None:
+            a_qs_name, b_qs_name = _qscale_name(a_name), _qscale_name(b_name)
+            qs_shape = list(qs_shape)
+            shapes[a_qs_name] = qs_shape[:-1] + [n_first]
+            if not _float_inject(name):
+                shapes[b_qs_name] = qs_shape[:-1] + [n_second]
+    return len(merged) + len(shape_only)
 
 
 def sensenova_loop_physical(visit: int, start: int, end: int,

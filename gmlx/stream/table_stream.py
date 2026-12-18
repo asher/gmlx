@@ -308,25 +308,38 @@ _THREAD_STATE = threading.local()
 @contextlib.contextmanager
 def segment_table_context(path: str | None = None, tables: str | None = None):
     """Per-thread table state for a follower segment load or pricing:
-    suppresses process-global forced, for-memory and hold-allowed latches
-    across all shards and resolves the hold flag from ``tables`` (falling
-    back to ``SHELL_STREAM_PLE`` when None)."""
+    isolates forced, for-memory, hold-allowed, guarded-wire, expert-memory,
+    install-follows and untracked-table state from concurrent local builds,
+    and resolves the hold flag from ``tables`` (falling back to
+    ``SHELL_STREAM_PLE`` when None)."""
     from gmlx.config import SHELL_STREAM_PLE
 
     prev_forced = getattr(_THREAD_STATE, "forced", None)
     prev_mem = getattr(_THREAD_STATE, "for_memory", None)
     prev_hold = getattr(_THREAD_STATE, "hold_allowed", None)
+    prev_guarded = getattr(_THREAD_STATE, "guarded", None)
+    prev_experts = getattr(_THREAD_STATE, "experts_for_memory", None)
+    prev_install = getattr(_THREAD_STATE, "install_follows", None)
+    prev_untracked = getattr(_THREAD_STATE, "untracked", None)
     raw = tables if tables is not None else (SHELL_STREAM_PLE or "")
     effective = raw.strip().lower()
     _THREAD_STATE.forced = False
     _THREAD_STATE.for_memory = False
     _THREAD_STATE.hold_allowed = (_PLACE_VALUES.get(effective, effective) == "memory")
+    _THREAD_STATE.guarded = {}
+    _THREAD_STATE.experts_for_memory = {}
+    _THREAD_STATE.install_follows = set()
+    _THREAD_STATE.untracked = {}
     try:
         yield
     finally:
         _THREAD_STATE.forced = prev_forced
         _THREAD_STATE.for_memory = prev_mem
         _THREAD_STATE.hold_allowed = prev_hold
+        _THREAD_STATE.guarded = prev_guarded
+        _THREAD_STATE.experts_for_memory = prev_experts
+        _THREAD_STATE.install_follows = prev_install
+        _THREAD_STATE.untracked = prev_untracked
 
 
 def force_table_stream(on: bool = True) -> None:
@@ -417,6 +430,11 @@ def rule_arch(arch: str | None, path: str | None,
 _GUARDED: dict[str, tuple] = {}
 
 
+def _guarded_map() -> dict[str, tuple]:
+    tl = getattr(_THREAD_STATE, "guarded", None)
+    return tl if tl is not None else _GUARDED
+
+
 def guard_resident_wire(path: str, on: bool = True, room=None,
                         extra: int = 0) -> None:
     """Latch the chunked wire for the loads of ``path``: a MoE that the
@@ -429,27 +447,33 @@ def guard_resident_wire(path: str, on: bool = True, room=None,
     guard keeps the same; with no ``room`` the install prices it again.
     Each load of the path sets or clears it before the weights load, and
     the install clears it."""
+    target = _guarded_map()
     if on:
-        _GUARDED[_key(path)] = (room, int(extra))
+        target[_key(path)] = (room, int(extra))
     else:
-        _GUARDED.pop(_key(path), None)
+        target.pop(_key(path), None)
 
 
 def guarded_wire_keep(path: str | None) -> tuple:
     """``(room, extra)`` latched for ``path`` (``guard_resident_wire``),
     else ``(None, 0)``."""
-    return _GUARDED.get(_key(path), (None, 0)) if path else (None, 0)
+    return _guarded_map().get(_key(path), (None, 0)) if path else (None, 0)
 
 
 def resident_wire_guarded(path: str | None) -> bool:
     """Whether the next load of ``path`` wires in chunks at its install
     (``guard_resident_wire``)."""
-    return bool(path) and _key(path) in _GUARDED
+    return bool(path) and _key(path) in _guarded_map()
 
 
 # Real paths of the GGUFs whose next load streams its experts for want of
 # memory, with the leg of the check that found them short.
 _EXPERTS_FOR_MEMORY: dict[str, str] = {}
+
+
+def _experts_for_memory_map() -> dict[str, str]:
+    tl = getattr(_THREAD_STATE, "experts_for_memory", None)
+    return tl if tl is not None else _EXPERTS_FOR_MEMORY
 
 
 def stream_experts_for_memory(path: str, reason: str = "") -> None:
@@ -460,16 +484,17 @@ def stream_experts_for_memory(path: str, reason: str = "") -> None:
     (``expert_streaming.install_unflagged_tables``), as a run streams them
     with the check's line. An empty ``reason`` clears it; the install
     clears it too."""
+    target = _experts_for_memory_map()
     if reason:
-        _EXPERTS_FOR_MEMORY[_key(path)] = reason
+        target[_key(path)] = reason
     else:
-        _EXPERTS_FOR_MEMORY.pop(_key(path), None)
+        target.pop(_key(path), None)
 
 
 def experts_stream_for_memory(path: str | None) -> str:
     """The leg ``stream_experts_for_memory`` latched for ``path``, or
     empty."""
-    return _EXPERTS_FOR_MEMORY.get(_key(path), "") if path else ""
+    return _experts_for_memory_map().get(_key(path), "") if path else ""
 
 
 def unflagged_tables_stream(path: str | None, total_bytes: int, tbytes: int,
@@ -559,6 +584,11 @@ def latched() -> bool:
 _INSTALL_FOLLOWS: set[str] = set()
 
 
+def _install_follows_set() -> set[str]:
+    tl = getattr(_THREAD_STATE, "install_follows", None)
+    return tl if tl is not None else _INSTALL_FOLLOWS
+
+
 def table_install_follows(path: str | None, on: bool = True) -> None:
     """Declare that the caller installs the table stream on the model it
     loads from ``path`` (the serve build, and ``gmlx run``, ``chat``,
@@ -569,13 +599,14 @@ def table_install_follows(path: str | None, on: bool = True) -> None:
     command buffer that reads it with nothing counting it, so its table
     loads MLX-tracked."""
     if path:
-        (_INSTALL_FOLLOWS.add if on else _INSTALL_FOLLOWS.discard)(_key(path))
+        target = _install_follows_set()
+        (target.add if on else target.discard)(_key(path))
 
 
 def install_follows(path: str | None) -> bool:
     """Whether the caller declared the table stream's install on the
     model it loads from ``path`` (``table_install_follows``)."""
-    return bool(path) and _key(path) in _INSTALL_FOLLOWS
+    return bool(path) and _key(path) in _install_follows_set()
 
 
 def untracked_tables_supported() -> bool:
@@ -770,13 +801,19 @@ def untracked_table_names(path: str | None, shard: str, arch: str | None,
 _UNTRACKED: dict[str, frozenset] = {}
 
 
+def _untracked_map() -> dict[str, frozenset]:
+    tl = getattr(_THREAD_STATE, "untracked", None)
+    return tl if tl is not None else _UNTRACKED
+
+
 def note_untracked_load(shard: str, names) -> None:
     """Record the tables the last load of ``shard`` mapped untracked:
     none after a load that fell back to tracked buffers."""
+    target = _untracked_map()
     if names:
-        _UNTRACKED[_key(shard)] = frozenset(names)
+        target[_key(shard)] = frozenset(names)
     else:
-        _UNTRACKED.pop(_key(shard), None)
+        target.pop(_key(shard), None)
 
 
 def _table_hosts(model) -> list:
@@ -791,9 +828,10 @@ def mark_untracked_tables(model, paths) -> int:
     (``_kq_table_untracked``), for its install and accounting. Returns
     their bytes: MLX never counts nor wires them, so they belong in no
     budget."""
+    target = _untracked_map()
     names: set[str] = set()
     for p in paths or ():
-        names |= _UNTRACKED.get(_key(p), frozenset())
+        names |= target.get(_key(p), frozenset())
     total = 0
     seen: set[int] = set()
     for host in _table_hosts(model):

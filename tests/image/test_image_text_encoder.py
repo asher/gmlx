@@ -529,17 +529,31 @@ def test_a_released_encoder_leaves_the_free_memory_reading(monkeypatch):
     h.release()
     assert pd.untracked_weight_bytes_for(key) == 0
 
+    # An explicit thread-local owner window keeps the caller in charge of weights.
     pool = object()
-    pd.set_untracked_weights_owner(pool)
+    pd.set_thread_untracked_weights_owner(pool)
     try:
         h = te.load_encoder("enc.gguf", _spec(), log=lambda *_: None)
-        assert pd.untracked_weights_owner() is pool
+        assert pd.thread_untracked_weights_owner() is pool
     finally:
-        pd.set_untracked_weights_owner(None)
+        pd.set_thread_untracked_weights_owner(None)
     assert h.weights_owner is None
     h.release()
     assert pd.untracked_weight_bytes_for(key) == 9 * head
     pd.forget_untracked_weights(pool)
+    assert pd.untracked_weight_bytes_for(key) == 0
+
+    # A concurrent chat build's global _WEIGHTS_OWNER must not hijack the encoder's owner.
+    chat_key = object()
+    pd.set_untracked_weights_owner(chat_key)
+    try:
+        h = te.load_encoder("enc.gguf", _spec(), log=lambda *_: None)
+    finally:
+        pd.set_untracked_weights_owner(None)
+    assert h.weights_owner is not None
+    pd.forget_untracked_weights(chat_key)
+    assert pd.untracked_weight_bytes_for(key) == 9 * head
+    assert h.release() is True
     assert pd.untracked_weight_bytes_for(key) == 0
 
 

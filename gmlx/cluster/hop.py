@@ -63,16 +63,30 @@ class CarryRange(NamedTuple):
     ``hi``, or with ``hi`` a tuple, below ``hi[i]`` at index ``i`` of axis
     2. ``shapes`` are the shapes it may have, None in a place for any
     size there; None for any shape. A row (axis 0) all ``blank`` reads
-    as no row and is left out."""
+    as no row and is left out. ``row_hi``, when set, bounds each row ``i``
+    along axis 0 below ``row_hi[i]``."""
 
     lo: int
     hi: int | tuple
     shapes: tuple | None = None
     blank: int | None = None
+    row_hi: tuple[int, ...] | None = None
+
+
+def _accepts_row_keys(fn) -> bool:
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "row_keys" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def carry_ranges(adapter, trunk, *, rows: int, cols: int, keys: int,
-                 batch: bool) -> dict:
+                 batch: bool,
+                 row_keys: tuple[int, ...] | None = None) -> dict:
     """The range of each integer carry role of ``adapter``'s trunk, for a
     hop of ``rows`` rows and ``cols`` columns over caches that hold at
     most ``keys`` keys once it has written (``batch`` when they hold a row
@@ -83,7 +97,10 @@ def carry_ranges(adapter, trunk, *, rows: int, cols: int, keys: int,
     out = {POSITIONS: CarryRange(-_I32, _I32, ((3, rows, cols), (rows, cols)))}
     declare = getattr(adapter, "carry_ranges", None)
     if callable(declare):
-        out.update(declare(trunk, rows=rows, cols=cols, keys=keys, batch=batch))
+        kw: dict = {"rows": rows, "cols": cols, "keys": keys, "batch": batch}
+        if row_keys is not None and _accepts_row_keys(declare):
+            kw["row_keys"] = row_keys
+        out.update(declare(trunk, **kw))
     return out
 
 
@@ -105,6 +122,19 @@ def carry_problem(role: str, t, rng: CarryRange | None) -> str | None:
         return f"the carry {role} has shape {shape}"
     a = t.numpy()
     if a.size == 0:
+        return None
+    if rng.row_hi is not None:
+        if a.ndim < 2 or a.shape[0] != len(rng.row_hi):
+            return f"the carry {role} has shape {shape}"
+        blank = (np.array(rng.blank).astype(a.dtype)
+                 if rng.blank is not None else None)
+        for i, bound in enumerate(rng.row_hi):
+            row = a[i]
+            if blank is not None and bool(np.all(row == blank)):
+                continue
+            if int(row.min()) < rng.lo or int(row.max()) >= bound:
+                return (f"the carry {role} row {i} holds a value outside "
+                        f"{rng.lo} to {bound - 1}")
         return None
     if rng.blank is not None and a.ndim > 1:
         flat = a.reshape(a.shape[0], -1)
@@ -373,7 +403,16 @@ class Hop(SegmentRef):
         split model that runs on this thread. Anything else closes the
         link."""
         want = tuple(h.shape)
-        ranges = self._ranges(h, cache, reply.meta or {})
+        meta = reply.meta or {}
+        if cache is not None:
+            cols = int(h.shape[1]) if h.ndim > 1 else 0
+            max_keys = int(cache.size()) + cols
+            size = meta.get("size")
+            if isinstance(size, int) and not isinstance(size, bool) and size > max_keys:
+                raise self.bad_reply(
+                    f"a FORWARD reply reports cache size {size}, past {max_keys}"
+                )
+        ranges = self._ranges(h, cache, meta)
         hidden = [t for t in reply.tensors if t.role == protocol.ROLE_HIDDEN]
         bad = None
         if len(hidden) != 1 or tuple(hidden[0].shape) != want or hidden[0].dtype not in _FLOATS:
@@ -400,9 +439,9 @@ class Hop(SegmentRef):
     def _ranges(self, h, cache, meta: dict) -> dict | None:
         """The carry ranges of the split model whose forward runs on this
         thread (``memory.bound``), for a hop of ``h`` over the stand-in
-        ``cache``, whose keys the reply's ``meta`` may count past what the
-        stand-in last heard; None outside one. Its rows may be a batch's
-        whatever the stand-in says, as a prefix merge makes one."""
+        ``cache``, bounded by ``cache.size() + cols`` (never widened by an
+        untrusted ``meta['size']``); None outside one. Its rows may be a
+        batch's whatever the stand-in says, as a prefix merge makes one."""
         from .memory import bound_split
 
         split = bound_split()
@@ -410,8 +449,7 @@ class Hop(SegmentRef):
             return None
         rows, cols = (int(h.shape[0]), int(h.shape[1])) if h.ndim > 1 else (1, 0)
         held = int(cache.size()) if cache is not None else 0
-        size = meta.get("size")
-        keys = max(held + cols, size if isinstance(size, int) else 0)
+        keys = held + cols
         return carry_ranges(split.adapter, split.adapter.trunk_of(split.owner), rows=rows,
                             cols=cols, keys=keys, batch=rows > 1)
 

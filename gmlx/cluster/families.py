@@ -151,7 +151,9 @@ class _Gemma4Loop(LayerLoop):
     def carry_ranges(self, trunk, *, rows, cols, keys, batch):
         from .hop import CarryRange
 
-        return {"keep_last": CarryRange(0, cols + 1, ((1,),))}
+        # begin() emits keep_last only when 0 < keep_last < cols.
+        return {"keep_last": (CarryRange(1, cols, ((1,),))
+                              if cols > 1 else CarryRange(1, 1, ()))}
 
     def carry_wire(self, trunk, wire, value_bytes):
         # A hop is sent its own layers' per-layer inputs.
@@ -292,12 +294,31 @@ class _Gemma4Loop(LayerLoop):
         return {**carry, "per_layer_inputs": ple[:, :, start:end]}
 
     def merge_carry(self, trunk, carry, back, start, end):
-        echo = back.get("per_layer_inputs")
-        if echo is not None:
+        if "per_layer_inputs" in back:
             # A follower of another build sends them back.
             raise ClusterProtocolError(
-                f"a reply for layers {start}-{end} carries the per-layer inputs of "
-                f"{echo.shape[2]} layers, not 0")
+                f"a reply for layers {start}-{end} carries per_layer_inputs, "
+                "which no segment sends back")
+        extra = sorted(set(back) - {"keep_last"})
+        if extra:
+            raise ClusterProtocolError(
+                f"a reply for layers {start}-{end} carries {', '.join(extra)}, "
+                "which no segment sends back")
+        want_keep = carry.get("keep_last")
+        got_keep = back.get("keep_last")
+        if want_keep is None:
+            if got_keep is not None:
+                raise ClusterProtocolError(
+                    f"a reply for layers {start}-{end} carries unsolicited keep_last")
+        else:
+            if got_keep is None:
+                if end < len(trunk.layers):
+                    raise ClusterProtocolError(
+                        f"a reply for layers {start}-{end} dropped keep_last")
+            else:
+                if int(got_keep[0].item()) != int(want_keep[0].item()):
+                    raise ClusterProtocolError(
+                        f"a reply for layers {start}-{end} changed keep_last")
         if "per_layer_inputs" not in carry:
             return back
         return {**back, "per_layer_inputs": carry["per_layer_inputs"]}
@@ -754,8 +775,9 @@ def _picks_by_row(picks, n: int):
     None when no row has picks."""
     if picks is None:
         return None
-    if picks.shape[0] != n:
-        raise ClusterProtocolError(f"key picks of {picks.shape[0]} rows for a batch of {n}")
+    if picks.ndim < 2 or picks.shape[0] != n:
+        raise ClusterProtocolError(
+            f"key picks of shape {tuple(picks.shape)} for a batch of {n}")
     empty = mx.all((picks == _no_picks(picks[:1])).reshape(n, -1), axis=1).tolist()
     return [None if e else picks[i:i + 1] for i, e in enumerate(empty)]
 
@@ -912,11 +934,16 @@ class _HyV4Loop(_WideLoop):
                              "cross a cut")
         return self.widen(trunk, kw, inputs), {}
 
-    def carry_ranges(self, trunk, *, rows, cols, keys, batch):
+    def carry_ranges(self, trunk, *, rows, cols, keys, batch, row_keys=None):
         from .hop import CarryRange
 
-        # Key indices; a decode batch sends a row of no picks as all -1.
-        return {"top_k": CarryRange(0, keys, None, -1 if batch else None)}
+        # Key indices have shape [rows, 1, cols, index_topk]; a decode batch
+        # sends a row of no picks as all -1 and bounds each row by its own length.
+        topk = int(getattr(trunk.args, "index_topk", 0) or 0)
+        shapes = ((rows, 1, cols, topk),) if topk > 0 else ()
+        row_hi = (tuple(row_keys)
+                  if row_keys is not None and len(row_keys) == rows else None)
+        return {"top_k": CarryRange(0, keys, shapes, -1 if batch else None, row_hi)}
 
     def carry_wire(self, trunk, wire, value_bytes):
         # Once the keys pass index_topk the picks go out to a hop that
