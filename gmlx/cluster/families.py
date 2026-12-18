@@ -391,6 +391,12 @@ class _Ministral3Loop(TypedMaskLoop):
     token positions, so it is an aux value of each segment. Its offset
     comes from a cache of layer 0's kind, the cache the trunk reads."""
 
+    def cut_ok(self, trunk, c):
+        # If sliding and full attention layers are ever mixed, require every
+        # segment to start on layer 0's kind so extra_aux always has a matching
+        # cache for the Llama 4 scaling offset.
+        return self.kind(trunk, c) == self.kind(trunk, 0)
+
     def extra_aux(self, trunk, h, caches, start, end):
         mod = trunk_module(trunk, self.trunk_classes)
         if all(c is None for c in caches):

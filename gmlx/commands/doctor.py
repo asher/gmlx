@@ -1120,7 +1120,7 @@ def _check_cluster(cfg, home):
         return _check("cluster", "WARN",
                       "cluster.enabled is on but no Mac is paired; run `gmlx cluster pair`")
     head = f"{len(peers)} Mac{_s(len(peers))} paired ({names}), port {ccfg.port}"
-    if ccfg.bind == "loopback":
+    if discovery.is_loopback_bind(ccfg.bind):
         return _check("cluster", "PASS", f"{head}, bind {ccfg.bind}")
     if ccfg.bind != "thunderbolt":
         return _check("cluster", "PASS",

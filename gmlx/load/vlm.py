@@ -6641,6 +6641,21 @@ def load_vlm_segment(gguf_path: str, config: dict, segment, *, zero_copy: bool =
     materialize_module_arrays(model)
     wait_for(pf.shards, log=_log)
     collect_after_load()
+    if owner is not model:
+        import weakref
+
+        # Transfer container-level load metadata onto the returned language-model
+        # owner so dropping the VLM wrapper keeps weights keys and expert-store
+        # back-references alive.
+        for attr in ("_kq_weights_key", "_kq_resident_arrays"):
+            if attr in model.__dict__:
+                object.__setattr__(owner, attr, model.__dict__[attr])
+        for _, mod in owner.named_modules():
+            src = mod.__dict__.get("_kq_store_src")
+            if (isinstance(src, tuple) and len(src) == 3 and src[2] is not None
+                    and src[2]() is model):
+                object.__setattr__(mod, "_kq_store_src",
+                                   (src[0], src[1], weakref.ref(owner)))
     from gmlx.gen.prefill_decay import note_resident_model
 
     note_resident_model(owner)

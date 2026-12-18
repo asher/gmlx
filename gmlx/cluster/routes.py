@@ -189,12 +189,18 @@ async def _body(request) -> dict:
     return body
 
 
-def _int_or_none(body: dict, key: str) -> int | None:
+_MAX_PLAN_CTX = 1 << 24
+_MAX_PLAN_WIDTH = 1 << 16
+
+
+def _int_or_none(body: dict, key: str, *, hi: int | None = None) -> int | None:
     v = body.get(key)
     if v is None:
         return None
     if isinstance(v, bool) or not isinstance(v, int) or v < 1:
         raise ValueError(f"{key} is a positive integer, got {v!r}")
+    if hi is not None and v > hi:
+        raise ValueError(f"{key} is too large (at most {hi})")
     return v
 
 
@@ -315,9 +321,10 @@ def plan(body: dict) -> dict:
     pinned = current if nodes is None and cuts is None else None
     if pinned is not None:
         nodes, cuts = list(pinned.nodes), list(pinned.cuts)
-    doc = plan_doc(model, path, rm, ccfg, home, ctx=_int_or_none(body, "ctx"),
-                   width=_int_or_none(body, "width"), nodes=nodes, cuts=cuts,
-                   flags=("nodes", "cuts"))
+    doc = plan_doc(model, path, rm, ccfg, home,
+                   ctx=_int_or_none(body, "ctx", hi=_MAX_PLAN_CTX),
+                   width=_int_or_none(body, "width", hi=_MAX_PLAN_WIDTH),
+                   nodes=nodes, cuts=cuts, flags=("nodes", "cuts"))
     doc["pinned"] = pinned is not None
     doc["pin"] = _pin_doc(current, learn, splits is not None and splits.bench_pinned(path))
     return doc

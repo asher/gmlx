@@ -255,7 +255,10 @@ def proto_refusal(mine: dict, theirs: dict) -> tuple[Status, str] | None:
     proto = theirs.get("proto")
     if not isinstance(proto, int) or isinstance(proto, bool) or proto != mine.get("proto"):
         them = peer_text(theirs.get("name")) or "the peer"
-        said = proto if isinstance(proto, int) else peer_text(proto) or "unknown"
+        if isinstance(proto, int) and not isinstance(proto, bool):
+            said = str(proto) if proto.bit_length() <= 64 else "out-of-range"
+        else:
+            said = peer_text(proto) or "unknown"
         return (Status.E_VERSION,
                 f"cluster protocol {said} on {them}, "
                 f"{mine.get('proto')} on {mine.get('name') or 'this Mac'}; install the same "

@@ -847,6 +847,11 @@ class Splits:
         for peer in self._peers(pins):
             with self._lock:
                 down = self._down.get(peer.name)
+                # Drop back-off state that expired more than BACKOFF_MAX_S ago so
+                # an isolated failure much later starts fresh at BACKOFF_S.
+                if down is not None and now >= down[0] + BACKOFF_MAX_S:
+                    self._down.pop(peer.name, None)
+                    down = None
             if down is not None and down[0] > now:
                 skipped.append(f"{peer.name} is left out: down ({down[1]}), tried again in "
                                f"{math.ceil(down[0] - now)} s")
@@ -881,8 +886,12 @@ class Splits:
         from .link import open_link
         from .placement import peer_offer
 
+        now = self._clock()
         with self._lock:
             down = self._down.get(peer.name)
+            if down is not None and now >= down[0] + BACKOFF_MAX_S:
+                self._down.pop(peer.name, None)
+                down = None
         mine = {**node_info(self.node_id, self.name), "port": self.ccfg.port}
         try:
             link = open_link(self._transport_for(peer.name), peer.host, peer.port, peer=peer,

@@ -3005,7 +3005,10 @@ def _parse_cluster(raw) -> ClusterCfg:
     port = _coerce_num("port", get("port"), int, where="cluster")
     if not 1 <= port <= 65535:
         raise ConfigError(f"cluster.port: {port} is not a TCP port")
-    bind = str(get("bind")).strip()
+    raw_bind = get("bind")
+    if not isinstance(raw_bind, str):
+        raise ConfigError(f"cluster.bind: expected a string, got {raw_bind!r}")
+    bind = raw_bind.strip()
     from gmlx.cluster.discovery import wildcard_refusal
 
     why = wildcard_refusal(bind)
@@ -3042,6 +3045,8 @@ def _parse_cluster(raw) -> ClusterCfg:
         raise ConfigError(f"cluster.coordinate: {get('coordinate')!r} is not one of "
                           f"{', '.join(CLUSTER_COORDINATE)}")
     push_dir = raw.get("push_dir")
+    if push_dir is not None and not isinstance(push_dir, str):
+        raise ConfigError(f"cluster.push_dir: expected a string path, got {push_dir!r}")
     return ClusterCfg(
         enabled=enabled, name=name, port=port, bind=bind, discover=discover,
         transport=transport, peers=_cluster_peers(raw.get("peers")), coordinate=coordinate,
@@ -3053,7 +3058,7 @@ def _parse_cluster(raw) -> ClusterCfg:
         load_queue_timeout_s=num("load_queue_timeout_s", positive=True),
         load_timeout_s=num("load_timeout_s", positive=True),
         drain_wait_s=num("drain_wait_s"), rehome_idle_s=num("rehome_idle_s"),
-        push_dir=None if push_dir is None else str(push_dir),
+        push_dir=push_dir,
         push_reserve_gb=num("push_reserve_gb"))
 
 

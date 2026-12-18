@@ -776,8 +776,8 @@ def profile_doc(doc: dict, *, chip: str | None = None) -> dict:
         row = meta["links"].get(name) or {}
         mine = name == meta["node"]
         fixed, per = prefill_fit(_prefill_points(rows))
-        fixed = _num(fixed, zero=True)
         per = _num(per)
+        fixed = _num(fixed, zero=True) if per is not None else None
         dec = _num(spread(_num(n.get("decode_layer_s")) for n in rows)["median"])
         nodes[name] = node_entry(
             node_id=meta.get("node_id") if mine else row.get("node_id"),

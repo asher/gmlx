@@ -452,9 +452,9 @@ def _ask_local_network(ccfg) -> None:
     server runs under as its cluster starts, so the prompt shows now and
     not at a split's first dial (``gmlx.cluster.localnet``). Nothing for
     a loopback bind or a process that needs no permission."""
-    from gmlx.cluster import localnet
+    from gmlx.cluster import discovery, localnet
 
-    if ccfg.bind == "loopback" or localnet.holder().exempt:
+    if discovery.is_loopback_bind(ccfg.bind) or localnet.holder().exempt:
         return
     localnet.raise_prompt()
 
@@ -525,7 +525,9 @@ def _note_app_keys(start_cfg, ccfg, why: str = _KEYS_WHY_RELOAD) -> str | None:
     :func:`_ask_local_network` asks nothing either. ``start_cfg`` is the
     config the server started with, its host and port the ones it bound,
     so the line names the restart that finds its runfile."""
-    if sys.platform != "darwin" or ccfg.bind == "loopback":
+    from gmlx.cluster import discovery
+
+    if sys.platform != "darwin" or discovery.is_loopback_bind(ccfg.bind):
         return None
     try:
         from gmlx.cluster import localnet

@@ -623,3 +623,14 @@ def test_routes_handle_unwritable_home_node_id_oserror(served, monkeypatch, tmp_
     assert r_off.status_code == 200, r_off.text
     assert r_off.json()["node_id"] is None
     assert r_off.json()["reason"] == STORE_UNREAD
+
+
+# Low: POST /v1/cluster/plan rejects huge integer ctx/width with HTTP 400
+# instead of crashing with OverflowError.
+
+def test_plan_route_bounds_huge_ctx_and_width(served):
+    s = served
+    for body in ({"model": "tiny", "ctx": 10**400}, {"model": "tiny", "width": 10**400}):
+        r = _post(s, "/v1/cluster/plan", **body)
+        assert r.status_code == 400, (body, r.text)
+        assert "too large" in r.json()["error"]["message"]

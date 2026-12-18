@@ -63,10 +63,26 @@ _ESC = re.compile(r"\\(\d{3}|.)")
 
 
 def unescape(name: str) -> str:
-    """dns-sd prints a service instance with ``\\DDD`` decimal escapes and
-    ``\\.`` for a literal dot."""
-    return _ESC.sub(lambda m: chr(int(m.group(1))) if m.group(1).isdigit()
-                    else m.group(1), name)
+    """dns-sd prints a service instance with ``\\DDD`` decimal UTF-8 byte
+    escapes and ``\\.`` for a literal dot."""
+    buf = bytearray()
+    pos = 0
+    for m in _ESC.finditer(name):
+        if m.start() > pos:
+            buf.extend(name[pos:m.start()].encode("utf-8"))
+        tok = m.group(1)
+        if tok.isdigit():
+            val = int(tok)
+            if val <= 255:
+                buf.append(val)
+            else:
+                buf.extend(m.group(0).encode("utf-8"))
+        else:
+            buf.extend(tok.encode("utf-8"))
+        pos = m.end()
+    if pos < len(name):
+        buf.extend(name[pos:].encode("utf-8"))
+    return buf.decode("utf-8", errors="replace")
 
 
 def parse_browse(text: str) -> list[Browsed]:
@@ -353,6 +369,25 @@ def parse_ifconfig(text: str, interface: str) -> InterfaceAddrs:
 
 BIND_CHOICES = ("thunderbolt, loopback, an interface name such as en0, or one address "
                 "of this Mac")
+
+
+def is_loopback_bind(host) -> bool:
+    """Whether ``host`` (an address, host name, or ``cluster.bind`` value)
+    stays on loopback only."""
+    if not isinstance(host, str):
+        return False
+    text = host.strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip()
+    text = text.split("%", 1)[0].lower()
+    if text.rstrip(".") in ("loopback", "localhost", "lo0"):
+        return True
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return (mapped or ip).is_loopback
 
 
 def wildcard_refusal(bind) -> str | None:

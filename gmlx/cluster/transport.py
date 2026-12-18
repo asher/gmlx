@@ -383,7 +383,14 @@ def _tune(sock: socket.socket) -> None:
         sock.setsockopt(socket.IPPROTO_TCP, opt, value)
 
 
+def _strip_brackets(host: str) -> str:
+    if host.startswith("[") and host.endswith("]"):
+        return host[1:-1]
+    return host
+
+
 def _addrinfos(host: str, port: int, passive: bool = False):
+    host = _strip_brackets(host)
     flags = socket.AI_NUMERICHOST | (socket.AI_PASSIVE if passive else 0)
     try:
         return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=flags)
@@ -396,6 +403,7 @@ def _addrinfo(host: str, port: int, passive: bool = False):
 
 
 def format_addr(host: str, port: int) -> str:
+    host = _strip_brackets(host)
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
@@ -523,18 +531,22 @@ class TcpTransport(Transport):
         due = time.monotonic() + max(float(timeout), 0.0)
         last_err: OSError | None = None
         timed_out = False
-        for family, kind, proto, _, addr in infos:
+        for idx, (family, kind, proto, _, addr) in enumerate(infos):
             left = due - time.monotonic()
             if left <= 0:
                 timed_out = True
                 break
+            remaining = len(infos) - idx
+            # Divide remaining budget across remaining addresses so a silent
+            # IPv6 SYN drop leaves time for IPv4 fallback.
+            attempt_timeout = left / remaining if remaining > 1 else left
             try:
                 sock = socket.socket(family, kind, proto)
             except OSError as e:
                 last_err = e
                 continue
             try:
-                sock.settimeout(left)
+                sock.settimeout(attempt_timeout)
                 sock.connect(addr)
                 _tune(sock)
                 return TcpConn(sock, peer)

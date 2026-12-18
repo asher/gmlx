@@ -492,3 +492,79 @@ def test_a_load_whose_vlm_no_split_covers_is_refused(follower, vlm, status):
         hop.load(follower, identity=IDENT, file="fake.gguf", start=1, end=2,
                  kv_bytes=1 << 20, vlm=vlm)
     assert e.value.status == status
+
+
+# Low: load_vlm_segment copies _kq_weights_key / _kq_resident_arrays and
+# rebinds _kq_store_src weakrefs onto the returned language-model owner.
+
+def test_load_vlm_segment_transfers_weights_key_and_expert_store_weakref(monkeypatch):
+    import gc
+    import weakref
+    from types import SimpleNamespace
+
+    import mlx.nn as nn
+
+    from gmlx.cluster import segment as seg_mod, vision as vis_mod
+    from gmlx.gen import prefill_decay as pd
+    from gmlx.load import loader as loader_mod, populate as pop_mod, vlm
+
+    class _Block(nn.Module):
+        pass
+
+    class _Lang(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blk = _Block()
+
+    class _VlmContainer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = _Lang()
+
+    box = [_VlmContainer()]
+    lang_owner = box[0].language_model
+    block = lang_owner.blk
+    resident_seen: list = []
+
+    monkeypatch.setattr(vlm, "preflight", lambda path: SimpleNamespace(arch="qwen3", shards=[path]))
+    monkeypatch.setattr(pop_mod, "maybe_populate_for_load", lambda *a, **k: None)
+    monkeypatch.setattr(pop_mod, "wait_for", lambda *a, **k: None)
+    monkeypatch.setattr(seg_mod, "wire_skip", lambda shards, seg: set())
+    monkeypatch.setattr(vlm, "load_gguf_wire_bytes",
+                        lambda *a, **k: ({}, {}, "qwen3", {"qwen3.attention.head_count": 4,
+                                                           "qwen3.attention.head_count_kv": 2}, {}))
+    monkeypatch.setattr(loader_mod, "merge_indexer_sidecar", lambda *a, **k: None)
+    monkeypatch.setattr(loader_mod, "segment_source_key", lambda *a, **k: "seg-weights-key")
+    monkeypatch.setattr(vlm, "coalesce_split_experts", lambda a, km: (a, km, 0))
+    monkeypatch.setattr(vlm, "remap_arrays", lambda *a, **k: ({}, {}, {}))
+    monkeypatch.setattr(vlm, "build_vlm_model", lambda cfg: (box.pop(), {"text_config": {}}))
+    monkeypatch.setattr(vis_mod, "lm_path", lambda mt: "language_model.")
+    monkeypatch.setattr(vis_mod, "prune_towers", lambda m, mt: None)
+    monkeypatch.setattr(
+        vis_mod, "segment_owner",
+        lambda m, mt, cfg, seg: (lang_owner, SimpleNamespace(prune=lambda o, s: None)),
+    )
+    monkeypatch.setattr(vlm, "require_tiled_gdn", lambda *a, **k: None)
+    monkeypatch.setattr(vlm, "scale_text_rope", lambda *a, **k: None)
+    monkeypatch.setattr(vlm, "load_table_sources", lambda *a, **k: None)
+    monkeypatch.setattr(vlm, "hadamard_targets_for", lambda *a, **k: None)
+    monkeypatch.setattr(vlm, "install_view_rebinds", lambda *a, **k: None)
+    monkeypatch.setattr(vlm, "materialize_module_arrays", lambda *a, **k: None)
+    monkeypatch.setattr(vlm, "collect_after_load", lambda *a, **k: None)
+    monkeypatch.setattr(pd, "note_resident_model", lambda m: resident_seen.append(m))
+
+    def fake_install_and_load(model, *a, **k):
+        object.__setattr__(model, "_kq_weights_key", "seg-weights-key")
+        object.__setattr__(model, "_kq_resident_arrays", ["arr0"])
+        object.__setattr__(block, "_kq_store_src", (("fake.gguf",), 0, weakref.ref(model)))
+
+    monkeypatch.setattr(vlm, "_install_and_load", fake_install_and_load)
+    seg = SimpleNamespace(start=1, end=2, n_layers=4, holds=[])
+    owner, _ = vlm.load_vlm_segment("/fake.gguf", {"model_type": "qwen3_vl"}, seg)
+    assert owner is lang_owner
+    assert resident_seen == [lang_owner]
+    assert getattr(owner, "_kq_weights_key", None) == "seg-weights-key"
+    assert getattr(owner, "_kq_resident_arrays", None) == ["arr0"]
+    gc.collect()
+    src = block.__dict__["_kq_store_src"]
+    assert src[2]() is owner

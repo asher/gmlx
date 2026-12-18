@@ -1289,3 +1289,120 @@ def test_no_reply_ping_stat_closing_status_payload_allowlist_and_mmap_close(node
     with pytest.raises(ClusterProtocolError):
         proto.read_frame(lambda n: next(chunks_bad))
     assert bad_map.closed
+
+
+# Low: proto_refusal caps large ints and keeps bool distinct from int;
+# Listener bounds AUTH #2 in-flight slots and sends epoch=0 for pairing;
+# TcpTransport.connect splits timeout across addrinfos and handles bracketed IPv6.
+
+def test_proto_refusal_auth2_cap_pairing_epoch_and_transport_ipv6(nodes, monkeypatch):
+    from gmlx.cluster import listener as lst_mod, localnet, pairing, transport as tr
+
+    a, b = nodes
+
+    # proto_refusal: bool is not formatted as int 1, and huge int is bounded.
+    mine = {"proto": P.PROTO, "name": "alpha"}
+    status_b, msg_b = identity.proto_refusal(mine, {"proto": True, "name": "beta"})
+    assert status_b == Status.E_VERSION and "protocol unknown" in msg_b
+    status_h, msg_h = identity.proto_refusal(mine, {"proto": 10**500, "name": "beta"})
+    assert status_h == Status.E_VERSION and "out-of-range" in msg_h and len(msg_h) < 250
+
+    # Pairing AUTH #1 reply uses epoch=0 and does not advance listener._epoch.
+    epoch_before = b.listener._epoch
+    code = pairing.new_code()
+    b.listener.expect_pairing(pairing.pair_key(code, b.home.node_id()), time.time() + 60)
+    pair_conn = tr.TcpTransport().connect("127.0.0.1", b.listener.port)
+    try:
+        nonce_c = pairing.new_nonce()
+        pair_conn.send(P.Frame(op=Op.HELLO, seq=1, meta={
+            **a.mine(), "nonce": nonce_c, "purpose": "pair",
+        }), deadline=None)
+        hello_r = pair_conn.recv(deadline=None)
+        assert hello_r.status == Status.OK
+        # Wait: pairing with own node_id is refused only if identical; a != b.
+        key = pairing.pair_key(code, hello_r.meta["node_id"])
+        pair_conn.send(P.Frame(op=Op.AUTH, seq=2, meta={
+            "mac": pairing.proof(key, "client", nonce_c, hello_r.meta["nonce"],
+                                 a.mine()["node_id"], hello_r.meta["node_id"]),
+        }), deadline=None)
+        auth1_r = pair_conn.recv(deadline=None)
+        assert auth1_r.status == Status.OK and auth1_r.aux == 0
+    finally:
+        pair_conn.close()
+    b.settle()
+    assert b.listener._epoch == epoch_before
+
+    # AUTH #2 waiter counts toward SESSIONS_PER_PEER so a peer cannot park extra
+    # connections past SESSIONS_PER_PEER while stalling AUTH #2.
+    monkeypatch.setattr(lst_mod, "SESSIONS_PER_PEER", 1)
+    peer_rec = a.home.find("beta")
+    key_ab = peer_rec.key_bytes()
+    stalled = tr.TcpTransport().connect("127.0.0.1", b.listener.port)
+    try:
+        nc = pairing.new_nonce()
+        stalled.send(P.Frame(op=Op.HELLO, seq=1, meta={
+            **a.mine(), "nonce": nc, "purpose": "link",
+        }), deadline=None)
+        hr = stalled.recv(deadline=None)
+        stalled.send(P.Frame(op=Op.AUTH, seq=2, meta={
+            "mac": pairing.proof(key_ab, "client", nc, hr.meta["nonce"],
+                                 a.mine()["node_id"], hr.meta["node_id"]),
+        }), deadline=None)
+        ar = stalled.recv(deadline=None)
+        assert ar.status == Status.OK and ar.aux != 0
+        # While stalled holds the single slot waiting on AUTH #2, a second link
+        # gets E_BUSY.
+        with pytest.raises(ClusterRemoteError) as exc:
+            a.link_to(b)
+        assert exc.value.status == Status.E_BUSY
+    finally:
+        stalled.close()
+    b.settle()
+
+    # TcpTransport.connect splits timeout across multiple addrinfos so a timeout
+    # on addr 0 still leaves budget for addr 1.
+    timeouts_seen: list[float] = []
+
+    class _FakeSock:
+        def __init__(self, idx):
+            self.idx = idx
+
+        def settimeout(self, t):
+            timeouts_seen.append(t)
+
+        def connect(self, addr):
+            if self.idx == 0:
+                raise TimeoutError("v6 syn drop")
+
+        def setsockopt(self, *a):
+            pass
+
+        def shutdown(self, how):
+            pass
+
+        def close(self):
+            pass
+
+    sock_i = [0]
+    monkeypatch.setattr(tr, "_addrinfos", lambda h, p: [
+        (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::1", p, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", p)),
+    ])
+    monkeypatch.setattr(tr.socket, "socket", lambda *a: _FakeSock(sock_i.__setitem__(0, sock_i[0] + 1) or sock_i[0] - 1))
+    monkeypatch.setattr(tr, "_tune", lambda s: None)
+    conn = tr.TcpTransport().connect("dual.local", 8790, timeout=4.0)
+    assert len(timeouts_seen) == 2
+    assert timeouts_seen[0] <= 2.1 and timeouts_seen[1] > 1.0
+    conn.close()
+
+    # Bracketed IPv6/IP literals are normalized in format_addr, _addrinfos, listen and link_local.
+    assert tr.format_addr("[::1]", 8790) == "[::1]:8790"
+    assert localnet.link_local("[fe80::1%bridge0]") is True
+    assert localnet.link_local("[::1]") is False
+    monkeypatch.undo()
+    srv = tr.TcpTransport().listen("[127.0.0.1]", 0)
+    try:
+        c2 = tr.TcpTransport().connect("[127.0.0.1]", srv.address[1])
+        c2.close()
+    finally:
+        srv.close()

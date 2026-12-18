@@ -223,6 +223,10 @@ class Listener:
         # connection closes one. One node id holds at most PREAUTH_PER_SOURCE,
         # all pairing HELLOs one id (_PAIRING), all ids PREAUTH_MAX - 1.
         self._hello_ok: dict = {}
+        # Proved AUTH #1 and waiting on AUTH #2 -> peer node_id (or _PAIRING),
+        # counted against SESSIONS_PER_PEER / PREAUTH_PER_SOURCE so AUTH #2
+        # cannot park unbounded connections outside both caps.
+        self._authing: dict = {}
         self._sessions: dict = {}        # Conn -> its Session, after AUTH
         self._evicted: set = set()       # closed to make room; they log nothing
         self._drops = 0                  # closed since the last line about it
@@ -310,7 +314,7 @@ class Listener:
                 self.refusal = f"{why}; the cluster is off in this process"
                 _log.warning(self.refusal)
                 return False
-            want: list[tuple[str, str | None]] = [(h, None) for h in self._want]
+            want: list[tuple[str, str | None]] = [(_norm_bind(h), None) for h in self._want]
         else:
             try:
                 want, reused = self._bind_targets(retry, targets_ttl_s)
@@ -392,7 +396,7 @@ class Listener:
         """``(address, interface)`` of each socket the last start meant to
         bind, as it looked them up; empty before any start."""
         if self._want is not None:
-            return [(h, None) for h in self._want]
+            return [(_norm_bind(h), None) for h in self._want]
         return list(self._targets[1]) if self._targets is not None else []
 
     def _close_sockets(self) -> None:
@@ -534,6 +538,7 @@ class Listener:
         with self._conns_lock:
             self._preauth.pop(conn, None)
             self._hello_ok.pop(conn, None)
+            self._authing.pop(conn, None)
             self._sessions.pop(conn, None)
             self._conns.pop(conn, None)
             self._evicted.discard(conn)
@@ -641,6 +646,7 @@ class Listener:
                 with self._conns_lock:
                     self._preauth.pop(conn, None)
                     self._hello_ok.pop(conn, None)
+                    self._authing.pop(conn, None)
             if session is not None:
                 self._serve_session(session)
         except ClusterProtocolError as e:
@@ -770,16 +776,42 @@ class Listener:
             return None
         key, alias, handed = match
         # The proof is the commit point: from here no new connection can
-        # displace this one. One displaced before it got here ends.
+        # displace this one. Reserve the peer's session slot (or a pairing
+        # AUTH #2 slot) before leaving _preauth so AUTH #2 waiters stay bounded.
+        cap_hit: tuple[int, bool] | None = None
         with self._conns_lock:
             if conn in self._evicted:
                 return None
             self._preauth.pop(conn, None)
             self._hello_ok.pop(conn, None)
+            if pairing_req:
+                in_pair = sum(1 for nid in self._authing.values() if nid == _PAIRING)
+                if in_pair >= PREAUTH_PER_SOURCE:
+                    cap_hit = (in_pair, True)
+                else:
+                    self._authing[conn] = _PAIRING
+            else:
+                held = (sum(1 for o in self._sessions.values() if o.peer.node_id == id_c)
+                        + sum(1 for nid in self._authing.values() if nid == id_c))
+                if held >= SESSIONS_PER_PEER:
+                    cap_hit = (held, False)
+                else:
+                    self._authing[conn] = id_c
+        if cap_hit is not None:
+            held_n, is_pair = cap_hit
+            peer_label = peer.name if peer is not None else who
+            msg = (f"{self.name} already has {held_n} pairing handshakes in flight"
+                   if is_pair else
+                   f"{self.name} already holds {held_n} links from {peer_label}, "
+                   "the most one Mac may hold; close some there, or wait "
+                   "for links that stopped answering to end")
+            self._refuse_logged(conn, auth, Status.E_BUSY, msg, who, proved=True)
+            return None
         # The peer has proved the key: it gets this Mac's proof, node fields
-        # and epoch. It checks the fields and, only when it takes them,
-        # sends its own, so neither side stores a pairing the other refused.
-        epoch = self._next_epoch()
+        # and epoch (0 for pairing, which never opens a session). It checks the
+        # fields and, only when it takes them, sends its own, so neither side
+        # stores a pairing the other refused.
+        epoch = 0 if pairing_req else self._next_epoch()
         self._send(conn, auth.reply(
             meta={"mac": pairing.proof(key, "server", nonce_c, nonce_s, id_c, id_s),
                   "node": identity.node_fields(mine)}, aux=epoch))
@@ -801,6 +833,7 @@ class Listener:
         assert peer is not None          # a link's HELLO found its record
         session = Session(self, conn, peer, theirs, epoch)
         with self._conns_lock:
+            self._authing.pop(conn, None)
             held = sum(1 for o in self._sessions.values() if o.peer.node_id == id_c)
             if held < SESSIONS_PER_PEER:
                 self._sessions[conn] = session

@@ -141,7 +141,9 @@ def _clean_node(raw) -> dict | None:
                  "chip": (peer_text(chip) or None) if chip is not None else None}
     for k in _NODE_TIMES:
         out[k] = _num(raw.get(k))
-    out[_FIXED] = _num(raw.get(_FIXED), zero=True)
+    # Do not retain an orphan prefill_fixed_s when prefill_layer_s is absent or invalid.
+    out[_FIXED] = (_num(raw.get(_FIXED), zero=True)
+                   if out["prefill_layer_s"] is not None else None)
     for k in _NODE_COUNTS:
         out[k] = _count(raw.get(k))
     return out
@@ -499,37 +501,48 @@ def merge(doc: dict, got: dict, *, ids: dict, chips: dict, keep: int) -> bool:
             continue
         nid = ids.get(name) or None
         old = nodes.get(name) or node_entry()
-        if old.get("node_id") and nid and old["node_id"] != nid:
-            # Another Mac under this name: its times and links start over.
-            old = node_entry()
-            links.pop(name, None)
-        out = dict(old, node_id=nid or old.get("node_id"),
-                   chip=chips.get(name) or old.get("chip"))
+        reset = bool(old.get("node_id") and nid and old["node_id"] != nid)
+        base = node_entry() if reset else old
         dec_new = _num(new.get("decode_layer_s"))
         dec_n = _count(new.get("decode_samples")) if dec_new is not None else 0
-        out["decode_layer_s"], out["decode_samples"] = _fold(
-            old.get("decode_layer_s"), _count(old.get("decode_samples")), dec_new, dec_n, keep)
         pre_new = _num(new.get("prefill_layer_s"))
         pre_n = _count(new.get("prefill_samples")) if pre_new is not None else 0
-        fix_new = _num(new.get(_FIXED), zero=True)
-        old_fix = _num(old.get(_FIXED), zero=True)
+        fix_new = _num(new.get(_FIXED), zero=True) if pre_new is not None else None
+        old_fix = (_num(base.get(_FIXED), zero=True)
+                   if base.get("prefill_layer_s") is not None else None)
+        dec_ok = dec_new is not None and dec_n > 0
+        pre_ok = (pre_new is not None and pre_n > 0
+                  and not (old_fix is not None and fix_new is None))
+        # Only fold and mark changed when at least one valid measurement applies,
+        # so invalid or skipped readings do not clobber source="bench".
+        if not dec_ok and not pre_ok:
+            continue
+        if reset:
+            # Another Mac under this name: its times and links start over.
+            links.pop(name, None)
+        out = dict(base, node_id=nid or base.get("node_id"),
+                   chip=chips.get(name) or base.get("chip"))
+        if dec_ok:
+            out["decode_layer_s"], out["decode_samples"] = _fold(
+                base.get("decode_layer_s"), _count(base.get("decode_samples")),
+                dec_new, dec_n, keep)
         # Do not dilute a calibrated 2-param (fixed, per) line with an unfitted
         # short-span fallback (prefill_fixed_s is None), and when a calibrated
         # fit arrives after an unfitted fallback replace it instead of folding
         # the old fallback at fixed=0.0.
-        if pre_new is not None and pre_n > 0 and not (old_fix is not None and fix_new is None):
+        if pre_ok:
             if old_fix is None and fix_new is not None:
                 out[_FIXED] = fix_new
                 out["prefill_layer_s"] = pre_new
                 out["prefill_samples"] = min(pre_n, keep)
             else:
                 if fix_new is not None:
-                    out[_FIXED], _ = _fold(old_fix, _count(old.get("prefill_samples")),
+                    out[_FIXED], _ = _fold(old_fix, _count(base.get("prefill_samples")),
                                            fix_new, pre_n, keep)
                 else:
                     out[_FIXED] = None
                 out["prefill_layer_s"], out["prefill_samples"] = _fold(
-                    old.get("prefill_layer_s"), _count(old.get("prefill_samples")),
+                    base.get("prefill_layer_s"), _count(base.get("prefill_samples")),
                     pre_new, pre_n, keep)
         nodes[name] = out
         changed = True

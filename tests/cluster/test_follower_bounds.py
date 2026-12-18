@@ -1469,3 +1469,46 @@ def test_vlm_check_carried_rejects_omitted_geometry_mrope_and_structural_drift(m
     bad_inter["config"]["text_config"]["intermediate_size"] = 256
     with pytest.raises(ValueError, match="intermediate_size"):
         host_mod._check_carried("/fake.gguf", bad_inter, None)
+
+
+# Low: CACHE_MERGE rejects mixed batched + unbatched single-row handles with
+# E_PROTO; _copied_bytes sizes pooled ArraysCache without calling _unpool();
+# _Ministral3Loop.cut_ok constrains cuts if sliding and full layers are mixed.
+
+def test_merge_rejects_mixed_batch_scalar_copied_bytes_keeps_pool_and_ministral3_cut_ok(
+        follower):
+    from types import SimpleNamespace
+
+    from gmlx.cache.kv_cache import ArraysCache
+    from gmlx.cluster import contract
+
+    f = follower
+    mid = _load(f).model
+    h_scalar = f.link.request(Op.CACHE_MAKE, model=mid).meta["handle"]
+    h_batch = f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": True, "left_padding": [0]}).meta["handle"]
+    e = _refused(f.link, Op.CACHE_MERGE, meta={"handles": [h_batch, h_scalar]})
+    assert e.status == Status.E_PROTO
+
+    # Pooled ArraysCache sized by _copied_bytes without calling _unpool().
+    ac = ArraysCache(size=2)
+    ac._pool = [mx.zeros((4, 8), dtype=mx.float32), mx.zeros((4, 4, 8), dtype=mx.float32)]
+    ac._slots = [0, 2]
+    ac._pool_cap = 4
+    ac.left_padding = mx.zeros((2,), dtype=mx.int32)
+    ac.lengths = mx.zeros((2,), dtype=mx.int32)
+    want_bytes = (
+        2 * 8 * 4 + 2 * 4 * 8 * 4 + ac.left_padding.nbytes + ac.lengths.nbytes
+    )
+    got_bytes = host_mod._copied_bytes(ac)
+    assert got_bytes == want_bytes
+    assert ac._slots == [0, 2] and ac._pool is not None
+
+    # _Ministral3Loop.cut_ok allows all cuts on uniform layers and rejects cuts
+    # starting on a layer kind differing from layer 0 when mixed.
+    m3 = contract.adapter_for("ministral3")
+    uniform = SimpleNamespace(layer_types=["full_attention"] * 4)
+    assert [c for c in range(1, 4) if m3.cut_ok(uniform, c)] == [1, 2, 3]
+    mixed = SimpleNamespace(layer_types=[
+        "full_attention", "sliding_attention", "full_attention", "sliding_attention",
+    ])
+    assert [c for c in range(1, 4) if m3.cut_ok(mixed, c)] == [2]

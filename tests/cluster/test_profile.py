@@ -810,3 +810,67 @@ def test_profile_load_refuses_symlinks_and_oversized_files_and_save_is_private(t
     path.unlink()
     path.write_bytes(b" " * (profile.PROFILE_FILE_MAX + 16))
     assert profile.load(home, IDENT) is None
+
+
+# Low: profile.merge does not set changed=True when no valid measurement folds,
+# and _clean_node / bench.profile_doc drop orphan prefill_fixed_s when
+# prefill_layer_s is absent or invalid.
+
+def test_profile_merge_ignores_unfolded_nodes_and_drops_orphan_prefill_fixed():
+    from gmlx.cluster import bench as B
+
+    doc = {
+        "source": "bench",
+        "nodes": {
+            "alpha": profile.node_entry(
+                decode_layer_s=2e-3, decode_samples=4,
+                prefill_layer_s=1e-4, prefill_fixed_s=5e-4, prefill_samples=4,
+            ),
+        },
+        "links": {},
+    }
+    # Invalid decode outlier + unfitted short-span prefill against calibrated fixed:
+    # neither measurement folds, so merge must return False and keep source="bench".
+    got = {
+        "nodes": {
+            "alpha": profile.node_entry(
+                decode_layer_s=999.0, decode_samples=2,
+                prefill_layer_s=2e-4, prefill_fixed_s=None, prefill_samples=2,
+            ),
+        },
+        "links": {},
+    }
+    assert profile.merge(doc, got, ids={}, chips={}, keep=64) is False
+    assert doc["source"] == "bench"
+
+    # _clean_node drops orphan prefill_fixed_s when prefill_layer_s is invalid.
+    cleaned = profile._clean_node({
+        "decode_layer_s": 2e-3, "decode_samples": 1,
+        "prefill_layer_s": 999.0, "prefill_fixed_s": 1e-3, "prefill_samples": 1,
+    })
+    assert cleaned is not None
+    assert cleaned["prefill_layer_s"] is None
+    assert cleaned["prefill_fixed_s"] is None
+
+    # bench.profile_doc also drops orphan prefill_fixed_s when prefill_layer_s is rejected.
+    bench_doc = {
+        "meta": {"node": "alpha", "node_id": "a" * 32, "links": {}, "best": {}},
+        "models": [{"file": "tiny.gguf", "model_type": "llama", "n_layers": 4}],
+        "results": {
+            "2": {
+                "measured": {
+                    "nodes": {
+                        "alpha": {
+                            "decode_layer_s": 2e-3, "decode_samples": 2,
+                            "prefill_samples": 2,
+                            "prefill_median_tokens": 1, "prefill_median_s": 999.0,
+                        },
+                    },
+                    "links": {},
+                },
+            },
+        },
+    }
+    pdoc = B.profile_doc(bench_doc, chip="Apple M3")
+    assert pdoc["nodes"]["alpha"]["prefill_layer_s"] is None
+    assert pdoc["nodes"]["alpha"]["prefill_fixed_s"] is None

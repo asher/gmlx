@@ -458,13 +458,14 @@ missing, or signing or the check fails, the signed stamp is removed and
 the stub copy is put back as it is, whose own signature holds, with one
 line; when that copy does not run `-c ""` either, `menubar_bundle`
 gives None and the caller runs python. The `gmlx.app.unsigned` stamp
-records the failure, keyed on the signed stamp's hashes and the
-codesign file's identity, with whether the copy ran: later launches
-take that outcome without signing until codesign, the stub, the plist
-or the trampoline changes, and `agent_trampoline` empties it, so a
-service install tries again. Each new signature has a new CDHash, so
-the TCC grants keyed to it (microphone, notifications) are asked for
-once more.
+records the failure, keyed on the signed stamp's hashes, the codesign
+file's identity and the gmlx version (`_gmlx_version`), with whether
+the copy ran. Later launches take that outcome without signing for 24
+hours (`_RETRY_S`) unless codesign, the gmlx version, the stub, the
+plist or the trampoline changes. `agent_trampoline` empties the stamp,
+so a service install tries again immediately. Each new signature has a
+new CDHash, so the TCC grants keyed to it (microphone, notifications)
+are asked for once more.
 
 The tests stub the prompt for the whole directory (`conftest.py`) and
 read canned `ifconfig` output and stand-in sockets and bundles.

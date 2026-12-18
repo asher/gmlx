@@ -1168,6 +1168,9 @@ class SegmentHost:
             lens = _counts(lens, "prefix_lens", len(hs), "caches", "lengths")
         if any(h.rows != 1 for h in hs):
             raise SegmentOpError(Status.E_PROTO, "CACHE_MERGE takes single-row caches")
+        if len({h.batch for h in hs}) > 1:
+            raise SegmentOpError(Status.E_PROTO,
+                                 "CACHE_MERGE cannot mix batched and unbatched caches")
         out = []
         for i in range(len(hs[0].caches)):
             entries = [h.caches[i] for h in hs]
@@ -1457,10 +1460,25 @@ def _copied_bytes(c) -> int | None:
         if any(p is None for p in parts):
             return None
         return sum(p for p in parts if p is not None)
+    if isinstance(c, kc.ArraysCache) and (
+            type(c).prefix_cache_snapshot is kc.ArraysCache.prefix_cache_snapshot):
+        # Compute snapshot bytes directly so memory admission does not call
+        # ArraysCache.prefix_cache_snapshot() -> _unpool() before _book runs.
+        if c._slots is not None and c._pool is not None:
+            rows = len(c._slots)
+            total = 0
+            for p in c._pool:
+                if p is not None and p.shape[0] > 0:
+                    total += (int(p.nbytes) // int(p.shape[0])) * rows
+        else:
+            total = _array_bytes(c.cache)
+        return total + _array_bytes(c.left_padding) + _array_bytes(c.lengths)
     if ad._has_explicit_snapshot_contract(c):
         return _array_bytes(c.prefix_cache_snapshot())
-    if hasattr(c, "dequantize_for_apc"):
-        dk, dv = c.dequantize_for_apc()
+    deq: Any = getattr(c, "dequantize_for_apc", None)
+    if callable(deq):
+        pair: Any = deq()
+        dk, dv = pair
         return 0 if dk is None or dv is None else int(dk.nbytes + dv.nbytes)
     if ad._custom_state_contract(c):
         return _array_bytes(c.state)

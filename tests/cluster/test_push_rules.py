@@ -2277,3 +2277,71 @@ def test_pair_images_passes_shards_to_encoder_matches(monkeypatch, tmp_path):
         sources={enc1: "/dev/fd/91", enc2: "/dev/fd/92"},
     )
     assert seen_shards == [("/dev/fd/91", ["/dev/fd/91", "/dev/fd/92"])]
+
+
+# Low: Receiver._finish serializes _refuse_shadow, _refuse_takeover and _place
+# across concurrent pushes of distinct filenames in the same folder.
+
+def test_finish_serializes_concurrent_distinct_filename_placements(pushing, monkeypatch):
+    import threading
+
+    p = pushing
+    s1 = _gguf(p.src / "one.gguf", 1)
+    s2 = _gguf(p.src / "two.gguf", 2)
+    entered_first = threading.Event()
+    second_waiting = threading.Event()
+    release_first = threading.Event()
+    active = [0]
+    overlap = [False]
+    lock = threading.Lock()
+    real_takeover = p.rx._refuse_takeover
+    real_folder_lock = p.rx._folder_lock
+    lock_calls = [0]
+
+    def spy_folder_lock(folder):
+        fl = real_folder_lock(folder)
+        with lock:
+            lock_calls[0] += 1
+            if lock_calls[0] == 2:
+                second_waiting.set()
+        return fl
+
+    def guarded_takeover(push_obj):
+        with lock:
+            active[0] += 1
+            if active[0] > 1:
+                overlap[0] = True
+        try:
+            if push_obj.files[0].name == "one.gguf":
+                entered_first.set()
+                release_first.wait(10)
+            return real_takeover(push_obj)
+        finally:
+            with lock:
+                active[0] -= 1
+
+    monkeypatch.setattr(p.rx, "_folder_lock", spy_folder_lock)
+    monkeypatch.setattr(p.rx, "_refuse_takeover", guarded_takeover)
+    errs: list[BaseException] = []
+
+    def push_one(src):
+        link = p.a.link_to(p.b)
+        try:
+            push.send(link, src)
+        except BaseException as e:  # noqa: BLE001 - assert below
+            errs.append(e)
+        finally:
+            link.bye()
+
+    t1 = threading.Thread(target=push_one, args=(s1,))
+    t2 = threading.Thread(target=push_one, args=(s2,))
+    t1.start()
+    assert entered_first.wait(10)
+    t2.start()
+    assert second_waiting.wait(10)
+    release_first.set()
+    t1.join(30)
+    t2.join(30)
+    p.b.settle()
+    assert not errs and not overlap[0]
+    assert (p.folder / "one.gguf").exists() and (p.folder / "two.gguf").exists()

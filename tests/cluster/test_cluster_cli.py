@@ -1959,3 +1959,53 @@ def test_bench_server_and_status_read_runfile_api_key_and_strip_ipv6_brackets(
     st = _no_local_server["state"](None, None)
     assert st is not None and st["enabled"] is True
     assert seen_keys == ["runfile-secret"]
+
+
+# Low: cluster.bind / cluster.push_dir reject non-strings; doctor and serve
+# cluster patch recognize all loopback bind forms; bench --out expands ~.
+
+def test_config_rejects_non_string_bind_push_dir_loopback_binds_and_bench_out_tilde(
+        tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from gmlx.cluster import bench as B
+    from gmlx.config import ClusterCfg, ConfigError
+    from gmlx.serve.patches import cluster as sc_patch
+
+    with pytest.raises(ConfigError, match="cluster.bind"):
+        build_config({"cluster": {"bind": 123}})
+    with pytest.raises(ConfigError, match="cluster.push_dir"):
+        build_config({"cluster": {"push_dir": 123}})
+
+    # Loopback detection covers loopback, 127.0.0.1, ::1, [::1], localhost, lo0.
+    home = pairing.ClusterHome(tmp_path / "cluster")
+    home.add_peer(pairing.PeerRecord(
+        node_id="b" * 32, name="beta", key="11" * 32, host="127.0.0.1", port=8790,
+        paired_at=1.0,
+    ))
+    prompted: list[bool] = []
+    monkeypatch.setattr(localnet, "holder", lambda: SimpleNamespace(exempt=False, app="Term"))
+    monkeypatch.setattr(localnet, "raise_prompt", lambda: prompted.append(True) or True)
+    for b in ("loopback", "127.0.0.1", "::1", "[::1]", "localhost", "lo0"):
+        assert discovery.is_loopback_bind(b) is True
+        res = check_cluster(SimpleNamespace(cluster=ClusterCfg(bind=b)), home=home)
+        assert res is not None and "Local Network" not in res["detail"]
+        sc_patch._ask_local_network(ClusterCfg(bind=b))
+        assert sc_patch._note_app_keys(SimpleNamespace(host="127.0.0.1", port=8080),
+                                       ClusterCfg(bind=b)) is None
+    assert prompted == []
+
+    # bench --out expands ~ via os.path.expanduser.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    doc = {
+        "meta": {"node_id": "f" * 32, "node": "alpha", "profile": None,
+                 "skipped": [], "best": {}, "restore": "done", "links": {}},
+        "models": [{"identity": "ab" * 32, "file": "tiny.gguf", "model_type": "llama",
+                    "n_layers": 4}],
+        "results": {}, "config": {},
+    }
+    monkeypatch.setattr(B, "bench", lambda *a, **k: doc)
+    rc = cli.cmd_cluster(["bench", "tiny", "--url", "http://x", "--out", "~/out-bench.json",
+                          "--config", _config(tmp_path)])
+    assert rc == 0
+    assert (tmp_path / "out-bench.json").exists()

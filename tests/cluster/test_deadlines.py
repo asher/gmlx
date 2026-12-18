@@ -119,3 +119,24 @@ def test_two_macs_that_each_coordinate_a_model_on_the_other_both_build(macs):
     assert got["alpha"].split is not None and got["beta"].split is not None
     assert [s.model_path for s in segments(m.beta)] == [m.paths[0]]
     assert [s.model_path for s in segments(m.alpha)] == [m.paths[1]]
+
+
+# Low: an expired peer back-off older than BACKOFF_MAX_S resets to BACKOFF_S
+# so an isolated failure much later does not jump straight to BACKOFF_MAX_S.
+
+def test_stale_peer_backoff_resets_after_long_idle(macs):
+    m = macs
+    splits = m.alpha.splits
+    now = [100.0]
+    splits._clock = lambda: now[0]
+    peer = m.alpha.node.home.find("beta")
+    m.beta.node.listener.stop()
+
+    # Seed a maxed-out back-off that expired hours ago.
+    splits._down["beta"] = (now[0] + BACKOFF_MAX_S, "down", BACKOFF_MAX_S)
+    now[0] += BACKOFF_MAX_S + BACKOFF_MAX_S + 3600.0
+    skipped: list = []
+    assert [p.name for p in splits._up(None, skipped)] == ["beta"]
+    assert "beta" not in splits._down
+    assert splits._reach(peer, skipped) is None
+    assert splits._down["beta"][2] == BACKOFF_S

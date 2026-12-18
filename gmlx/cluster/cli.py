@@ -95,19 +95,9 @@ def _local_network_hint() -> str:
 def _loopback(host) -> bool:
     """Whether ``host`` (an address, a host name or a ``cluster.bind``
     value) stays on this Mac."""
-    import ipaddress
+    from .discovery import is_loopback_bind
 
-    text = str(host).strip()
-    text = (text[1:-1] if text.startswith("[") and text.endswith("]") else text)
-    text = text.split("%", 1)[0].lower()
-    if text.rstrip(".") in ("loopback", "localhost", "lo0"):
-        return True
-    try:
-        ip = ipaddress.ip_address(text)
-    except ValueError:
-        return False
-    mapped = getattr(ip, "ipv4_mapped", None)
-    return (mapped or ip).is_loopback
+    return is_loopback_bind(str(host))
 
 
 def _link_local(host: str | None) -> bool:
@@ -1590,8 +1580,9 @@ def _cmd_bench(argv, prog: str) -> int:
         import os
         import secrets
 
-        parent = os.path.dirname(os.path.abspath(a.out)) or "."
-        base = os.path.basename(a.out)
+        out_path = os.path.expanduser(a.out)
+        parent = os.path.dirname(os.path.abspath(out_path)) or "."
+        base = os.path.basename(out_path)
         tmp = os.path.join(parent, f".{base}.{os.getpid()}.{secrets.token_hex(6)}")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         created = False
@@ -1607,10 +1598,10 @@ def _cmd_bench(argv, prog: str) -> int:
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            os.replace(tmp, a.out)
+            os.replace(tmp, out_path)
             created = False
         except OSError as e:
-            print(f"error: {a.out} was not written: {e}", file=sys.stderr)
+            print(f"error: {out_path} was not written: {e}", file=sys.stderr)
             rc = 1
         finally:
             if created:

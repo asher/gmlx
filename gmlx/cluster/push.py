@@ -565,6 +565,9 @@ class Receiver:
         # Held from a push's look at the free space until it is listed in
         # _pushes, so each push counts what the others have still to come.
         self._room = threading.Lock()
+        # Per-folder lock serializing _refuse_shadow, _refuse_takeover and
+        # _place across concurrent pushes of distinct filenames.
+        self._place_locks: dict[str, threading.Lock] = {}
         self._pushes: dict = {}
         self._busy: dict = {}
         # The links inside a FILE op now, so a push is taken from a link
@@ -1412,6 +1415,14 @@ class Receiver:
             raise box["error"]
         return box["out"]
 
+    def _folder_lock(self, folder: str) -> threading.Lock:
+        key = os.path.realpath(folder)
+        with self._lock:
+            lock = self._place_locks.get(key)
+            if lock is None:
+                lock = self._place_locks[key] = threading.Lock()
+            return lock
+
     def _finish(self, s, push: _Push) -> str:
         """Check the identity of the received files, read through the
         files this receiver wrote, and give each part its name; returns
@@ -1439,14 +1450,15 @@ class Receiver:
                     f"the copy of {first} received does not have the identity sent, and was "
                     "removed" + (f"; {', '.join(kept)}, there before the push, is kept"
                                  if kept else "")))
-            self._refuse_shadow(push.folder, push.files, during=True)
-            if not push.final[0]:
-                self._refuse_takeover(push)
-            # Last to first: the first file is the name a split model is found
-            # under, so it appears only once the others hold theirs.
-            for i in reversed(range(len(push.files))):
-                if not push.final[i]:
-                    self._place(push, i)
+            with self._folder_lock(push.folder):
+                self._refuse_shadow(push.folder, push.files, during=True)
+                if not push.final[0]:
+                    self._refuse_takeover(push)
+                # Last to first: the first file is the name a split model is found
+                # under, so it appears only once the others hold theirs.
+                for i in reversed(range(len(push.files))):
+                    if not push.final[i]:
+                        self._place(push, i)
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(first + RECORD, dir_fd=push.dir_fd)
             return first

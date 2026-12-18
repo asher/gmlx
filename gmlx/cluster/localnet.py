@@ -227,8 +227,11 @@ def _holder(pid: int | None) -> Holder:
 
 def link_local(host) -> bool:
     """Whether ``host`` is an IPv6 fe80::/10 or IPv4 169.254/16 address."""
+    text = str(host).strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
     try:
-        return ipaddress.ip_address(str(host).split("%", 1)[0]).is_link_local
+        return ipaddress.ip_address(text.split("%", 1)[0]).is_link_local
     except ValueError:
         return False
 
