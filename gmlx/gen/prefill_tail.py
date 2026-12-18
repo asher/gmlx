@@ -15,6 +15,7 @@ from gmlx.gen.prefill_decay import kv_depth
 from gmlx.upstream.patching import link
 
 _ATTR = "_gmlx_prefill_end"
+_KEEP_ATTR = "_gmlx_prefill_keep"
 _FLAG = "_gmlx_prefill_tail_wrapped"
 
 
@@ -28,14 +29,18 @@ def tail_model(model) -> bool:
     return False
 
 
-def arm_prefill_tail(prompt_cache, n_prompt: int) -> int | None:
-    """Mark the prompt end (current depth plus ``n_prompt`` rows) on the
-    first cache entry. Returns the end, or None when nothing was armed."""
+def arm_prefill_tail(
+    prompt_cache, n_prompt: int, keep: int = 1
+) -> int | None:
+    """Mark the prompt end (current depth plus ``n_prompt`` rows) and the
+    trailing row count ``keep`` needed at the tail layers on the first cache
+    entry. Returns the end, or None when nothing was armed."""
     if not prompt_cache or n_prompt <= 0:
         return None
     end = kv_depth(prompt_cache) + int(n_prompt)
     try:
         setattr(prompt_cache[0], _ATTR, end)
+        setattr(prompt_cache[0], _KEEP_ATTR, max(1, int(keep)))
     except AttributeError:
         return None
     return end
@@ -49,8 +54,14 @@ def arm_batch(batch) -> int | None:
     cache = getattr(batch, "prompt_cache", None)
     if embeds is None or not cache or embeds.shape[0] != 1:
         return None
-    if getattr(batch, "draft_model", None) is not None:
-        return None
+    draft = getattr(batch, "draft_model", None)
+    keep = 1
+    if draft is not None:
+        limit = getattr(draft, "hidden_capture_limit", None)
+        if not isinstance(limit, int) or limit <= 0:
+            return None
+        # Keep the trailing capture window plus the final logits row.
+        keep = limit + 1
     remaining = int(embeds.shape[1])
     col: Any = None
     next_col = getattr(batch, "_next_apc_checkpoint_column", None)
@@ -60,7 +71,7 @@ def arm_batch(batch) -> int | None:
     if col is not None:
         done: Any = getattr(batch, "_processed_prompt_columns", 0) or 0
         remaining = min(remaining, max(0, int(col) - int(done)))
-    return arm_prefill_tail(cache, remaining)
+    return arm_prefill_tail(cache, remaining, keep=keep)
 
 
 def install_prefill_tail() -> bool:

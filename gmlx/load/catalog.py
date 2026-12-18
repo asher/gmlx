@@ -449,14 +449,15 @@ _SEED = (
          ignored_files=("dspark-DeepSeek-V4-Flash-0731-Q8_0.gguf",
                         "dspark/dspark-DeepSeek-V4-Flash-0731-BF16.gguf"),
          use="chat and code"),
-    Seed("deepseek-v4.1-flash-1017", "DeepSeek-V4.1-Flash", "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+    Seed("deepseek-v4.1-flash-1214", "DeepSeek-V4.1-Flash", "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
          "balanced",
          "Strong at code and agent work, with a 1M token context.",
          "Quick for its size: it reads a small part of its weights per token.",
          aliases=("deepseek-v4.1-flash",),
-         mmproj="mmproj-F16.gguf",
-         ignored_files=("dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf",
-                        "dspark/dspark-DeepSeek-V4.1-Flash-1017-BF16.gguf"),
+         mmproj="mmproj-BF16.gguf",
+         mmproj_f16="mmproj-F16.gguf",
+         drafter_repo="unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+         drafter_file="dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
          use="code and agents, 1M context"),
     Seed("glm-5.3", "GLM-5.3", "unsloth/GLM-5.3-GGUF", "balanced",
          "The strongest coding and agent model here.",
@@ -481,9 +482,9 @@ RECOMMENDED = {
     # a MoE under 40B with a native head, both far under the bar there.
     128: ("qwen3.8-flash-next", "ornith-1.5-122b", "qwen3.8-27b", "ornith-1.5-35b-a3b"),
     192: ("qwen3.8-flash-next", "glm-5.3-flash", "qwen3.8-27b", "ornith-1.5-35b-a3b"),
-    256: ("qwen3.8-flash-next", "glm-5.3-flash", "deepseek-v4.1-flash-1017",
+    256: ("qwen3.8-flash-next", "glm-5.3-flash", "deepseek-v4.1-flash-1214",
           "qwen3.8-27b", "ornith-1.5-35b-a3b"),
-    512: ("deepseek-v4.1-flash-1017", "glm-5.3", "qwen3.8-27b", "ornith-1.5-35b-a3b"),
+    512: ("deepseek-v4.1-flash-1214", "glm-5.3", "qwen3.8-27b", "ornith-1.5-35b-a3b"),
 }
 
 
@@ -1302,7 +1303,7 @@ def plan_pairs(plan: PullPlan, base_dir: str, nest: bool) -> dict:
     m = plan.model
     from gmlx.load.preflight import shard_names
 
-    first = shard_names(os.path.basename(plan.rung.path))[0]
+    first = shard_names(plan.rung.path)[0]
     model_path = dest_path(rung_repo(m, plan.rung), first, base_dir, nest)
     pairs: dict = {"alias": m.name}
     if plan.mmproj and m.mmproj:

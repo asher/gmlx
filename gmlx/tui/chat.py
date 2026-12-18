@@ -2716,7 +2716,8 @@ def _assistant_flag_gate(args, parser) -> int | None:
                        ("quantized_kv_start", "--quantized-kv-start"),
                        ("prefill_feeder", "--prefill-feeder"),
                        ("decode_feeder", "--decode-feeder"),
-                       ("stochastic_mtp", "--stochastic-mtp")):
+                       ("stochastic_mtp", "--stochastic-mtp"),
+                       ("typical_accept", "--typical-accept")):
         if getattr(args, attr, None) != parser.get_default(attr):
             noop.append(flag)
     if noop:
@@ -2748,7 +2749,8 @@ def _auto_server(args, parser) -> bool:
         if getattr(args, attr, None) not in (None, False):
             return False          # a local-load flag pins the local path
     for attr in ("kv_group_size", "quantized_kv_start",
-                 "prefill_feeder", "decode_feeder"):
+                 "prefill_feeder", "decode_feeder",
+                 "stochastic_mtp", "typical_accept"):
         if getattr(args, attr, None) != parser.get_default(attr):
             return False
     import gmlx.commands.launch as launch_mod
@@ -3779,6 +3781,14 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
         # joined mid-REPL, so there is no clean post-load spot for it.
         from gmlx.commands.cli import print_family_note
         print_family_note(args)
+        if args.typical_accept is not None:
+            from gmlx.spec.speculative import set_typical_accept
+
+            try:
+                set_typical_accept(args.typical_accept)
+            except ValueError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
         if args.adapter and args.mmproj:
             print(
                 "error: --adapter (live GGUF LoRA) on a --mmproj base is not "
@@ -4519,6 +4529,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                         start_in_thinking=_prompt_opens_thinking_cfg(
                             state, prompt_text),
                         prompt_rows=rows,
+                        prefill_step_size=args.prefill_step_size,
                     ),
                     state,
                     stops=args.stop,
@@ -4733,6 +4744,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                     thinking_end_token=state.thinking_end_token,
                     start_in_thinking=_prompt_opens_thinking_cfg(
                         state, prompt_text),
+                    prefill_step_size=args.prefill_step_size,
                 ),
                 state,
                 stops=args.stop,

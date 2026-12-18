@@ -186,11 +186,12 @@ sends its own temperature.
 
 `--speculative` turns on speculative decoding for a positional model, with
 the model's own MTP head or `--draft-gguf`. A config `discover` scan turns
-it on by itself. `--draft-gguf`, `--native-mtp`, `--draft-block-size`, `--stochastic-mtp`
-and `--no-stochastic-mtp` work as under
-[run](#speculative-decoding-flags), and the first two imply
-`--speculative`. Under serve, `--draft-block-size`, `--stochastic-mtp` and
-`--no-stochastic-mtp` apply to every model the server loads.
+it on by itself. `--draft-gguf`, `--native-mtp`, `--draft-block-size`,
+`--stochastic-mtp`, `--no-stochastic-mtp` and `--typical-accept` work as
+under [run](#speculative-decoding-flags), and the first two imply
+`--speculative`. Under serve, `--draft-block-size`, `--stochastic-mtp`,
+`--no-stochastic-mtp` and `--typical-accept` apply to every model the
+server loads (a model's own `typical_accept` key overrides `--typical-accept`).
 
 `--stream-experts`, `--stream-cpu`, `--stream-fast-disk`,
 `--prefill-feeder`, `--no-prefill-feeder`, `--decode-feeder`,
@@ -463,6 +464,7 @@ lists.
 | `--native-mtp` | Off | Draft with the model's own head, even when a drafter is set. Forces speculation on. |
 | `--draft-block-size N` | Drafter default | Set the block size of each round, which drafts N-1 tokens and checks them in one N-token target pass. |
 | `--stochastic-mtp`, `--no-stochastic-mtp` | On | Accept sampled drafts by rejection sampling, which accepts more but is not token-identical. `--no-stochastic-mtp` accepts exact matches only. |
+| `--typical-accept EPS` | `0` (off) | Relaxed [typical acceptance](speculative-decoding.md#typical-acceptance) threshold in 0 to 1, such as `0.15`, on sampled runs. Greedy stays exact. |
 
 ### Streaming flags
 
@@ -573,7 +575,8 @@ These [`gmlx run`](#gmlx-run) flags mean the same as they do there:
 | Loading | `--arch`, `--hf-source`, `--chat-template`, `--no-chat-template`, `--chat-template-config`, `--no-remap`, `--no-zero-copy`, `--adapter` |
 | Memory | `--max-kv-size`, `--kv-bits`, `--kv-group-size`, `--kv-quant-scheme`, `--kv-tail-tokens`, `--quantized-kv-start`, `--prefill-step-size`, `--dtype` |
 | Multimodal | `--mmproj`, `--no-mmproj`, `--asr`, `--no-asr`, `--resize-shape` |
-| Speculation | `--speculative`, `--mtp`, `--no-speculative`, `--no-mtp`, `--draft-gguf`, `--native-mtp`, `--draft-block-size`, `--stochastic-mtp`, `--no-stochastic-mtp` |
+| Speculation | `--speculative`, `--mtp`, `--no-speculative`, `--no-mtp`, `--draft-gguf`, `--native-mtp`, `--draft-block-size` |
+| Speculative acceptance | `--stochastic-mtp`, `--no-stochastic-mtp`, `--typical-accept` |
 | Streaming | `--stream-experts`, `--stream-cpu`, `--stream-fast-disk` |
 | Streaming feeders | `--prefill-feeder`, `--no-prefill-feeder`, `--decode-feeder`, `--no-decode-feeder`, `--gpu-keepwarm`, `--no-gpu-keepwarm` |
 | Lossy streaming | `--moe-experts`, `--moe-expert-mass`, `--moe-expert-probe`, `--moe-miss-shed`, `--moe-layer-shed`, `--moe-prestage` |
@@ -777,7 +780,7 @@ The recommended models:
 | `ripple-65b` | 65B | Apache 2.0 | reasoning and chat, long context |
 | `glm-5.3-flash` | 321B | MIT | coding and agents |
 | `deepseek-v4-flash-0731` | 284B | MIT | chat and code |
-| `deepseek-v4.1-flash-1017` | 748B-A16B | MIT | code and agents, 1M context |
+| `deepseek-v4.1-flash-1214` | 748B-A16B | MIT | code and agents, 1M context |
 | `glm-5.3` | 754B | GLM-5.3 License | top coding and agents |
 
 Image model names (`z-image-turbo`, `qwen-image`, `qwen-image-turbo`,

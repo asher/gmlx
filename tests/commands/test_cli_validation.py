@@ -423,7 +423,7 @@ def test_companion_drafter_restricted_to_auto_families(monkeypatch):
     import gmlx.load.discovery as discovery
 
     monkeypatch.setattr(discovery, "find_mtp_companion",
-                        lambda gguf, arches: "/x/companion.gguf")
+                        lambda gguf, arches, **_kw: "/x/companion.gguf")
     arch = {"v": "qwen4exp"}
     monkeypatch.setattr(discovery, "header_meta",
                         lambda p: {"arch": arch["v"]})
@@ -891,17 +891,20 @@ def test_speculative_forwards_template_config_and_warns_new_drops(
     rc = cli.main([gguf, "--speculative",
                    "--chat-template-config", '{"enable_thinking": false}',
                    "--thinking-budget", "256",
-                   "--prefill-step-size", "1024"])
+                   "--prefill-step-size", "1024",
+                   "--max-kv-size", "512"])
     assert rc == 0
     err = capsys.readouterr().err
     # forwarded, not dropped
     assert spec_stubs["template_kwargs"] == {"enable_thinking": False}
     assert "--chat-template-config" not in err
-    # the budget rides the owned rounds now: forwarded, not warned
+    # the budget and prefill step ride the owned rounds now: forwarded, not warned
     assert spec_stubs["thinking_budget"] == 256
     assert "--thinking-budget" not in err
+    assert spec_stubs["prefill_step_size"] == 1024
+    assert "--prefill-step-size" not in err
     # still-dropped flags fire the warning + --no-mtp hint
-    assert "--prefill-step-size" in err
+    assert "--max-kv-size" in err
     assert "not applied on the MTP path" in err
 
 

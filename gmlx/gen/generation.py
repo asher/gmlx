@@ -1087,6 +1087,7 @@ def _generate_speculative(
     thinking_start_token: str | None = None,
     thinking_end_token: str | None = None,
     prompt_rows=None,
+    prefill_step_size: int | None = None,
 ) -> dict:
     """Single-stream MTP speculative generation via mlx-vlm's engine.
 
@@ -1130,6 +1131,7 @@ def _generate_speculative(
             thinking_start_token=thinking_start_token,
             thinking_end_token=thinking_end_token,
             prompt_rows=prompt_rows,
+            prefill_step_size=prefill_step_size,
         )
 
     kvarn_cache = None
@@ -1222,10 +1224,20 @@ def _generate_speculative(
     # only the trailing token so no single expert-gather forward exceeds the safe
     # width. Short prompts prefill in one already-safe forward. The pre-prefill
     # wall time is inside the first-token window, so prefill_tps stays correct.
+    from gmlx.envflags import env_int
+
+    req_chunk = (
+        int(prefill_step_size)
+        if prefill_step_size is not None and int(prefill_step_size) > 0
+        else env_int("PREFILL_STEP_SIZE", 0)
+    )
+    stock_chunk = (
+        min(_PREFILL_CHUNK, req_chunk) if req_chunk > 0 else _PREFILL_CHUNK
+    )
     feed, prompt_cache = input_ids, kvarn_cache
-    if input_ids.shape[1] > _PREFILL_CHUNK:
+    if input_ids.shape[1] > stock_chunk:
         prompt_cache = _chunked_prefill_cache(
-            model.language_model, input_ids, _PREFILL_CHUNK, cache=kvarn_cache,
+            model.language_model, input_ids, stock_chunk, cache=kvarn_cache,
             owner=model
         )
         feed = input_ids[:, -1:]
@@ -1287,21 +1299,70 @@ def _generate_speculative(
     }
 
 
-def _rows_chunk(model, prompt_cache, input_ids, max_tokens, prompt_rows) -> dict:
-    """``stream_speculative``'s prefill chunk for a prompt with its own
-    rows (audio): long, so chunked as the plain path chunks it, within the
-    room its held state leaves. Empty otherwise."""
-    if prompt_rows is None:
-        return {}
+def _rows_chunk(
+    model,
+    prompt_cache,
+    input_ids,
+    max_tokens,
+    prompt_rows,
+    prefill_step_size: int | None = None,
+) -> dict:
+    """``stream_speculative``'s prefill chunk: honors ``prefill_step_size``
+    (or ``PREFILL_STEP_SIZE``) up to ``_PREFILL_CHUNK`` (4096), an active
+    score profile's ``base_step`` (including ``GMLX_DS41_PREFILL_STEP``), or
+    2048 when ``prompt_rows`` is supplied, and applies ``prefill_decay``'s
+    registered row-cost and depth caps when active. Empty when the default
+    chunk applies unchanged."""
+    from gmlx.envflags import env_int
     from gmlx.gen import prefill_decay as pd
-    from gmlx.spec.speculative import _PREFILL_CHUNK
+    from gmlx.gen import prefill_tail
+    from gmlx.spec.speculative import _PREFILL_CHUNK as _SPEC_PREFILL_CHUNK
 
-    if not pd.row_bytes(model):
-        return {}
+    req = (
+        int(prefill_step_size)
+        if prefill_step_size is not None and int(prefill_step_size) > 0
+        else None
+    )
+    if req is None:
+        env_step = env_int("PREFILL_STEP_SIZE", 0)
+        if env_step > 0:
+            req = env_step
+
     ids = input_ids.reshape(1, -1)
-    return {"prefill_chunk": pd.run_request_step(
-        model, prompt_cache, int(ids.shape[1]), max_tokens, _PREFILL_CHUNK,
-        audio_tokens=pd.audio_tokens_in(model, ids))}
+    n = int(ids.shape[1])
+    if prompt_rows is None:
+        prof = (
+            pd.resolve_score_profile(model, prompt_cache)
+            if prompt_cache and prefill_tail.tail_model(model)
+            else None
+        )
+        pbase = getattr(prof, "base_step", None) if prof is not None else None
+        base = int(pbase) if pbase and int(pbase) > 0 else None
+        if req is not None and base is not None:
+            step = min(req, base)
+        elif req is not None:
+            step = min(req, _PREFILL_CHUNK)
+        elif base is not None:
+            step = base
+        elif pd.row_bytes(model):
+            step = _SPEC_PREFILL_CHUNK
+        else:
+            return {}
+        step = pd.run_request_step(model, prompt_cache, n, max_tokens, step)
+        if prof is not None and pd._enabled():
+            step = pd.decayed_step(
+                step, pd.kv_depth(prompt_cache) + n,
+                pd.score_heads(model), profile=prof)
+        return {"prefill_chunk": step}
+
+    base = min(req, _SPEC_PREFILL_CHUNK) if req is not None else _SPEC_PREFILL_CHUNK
+    if pd.row_bytes(model):
+        return {"prefill_chunk": pd.run_request_step(
+            model, prompt_cache, n, max_tokens, base,
+            audio_tokens=pd.audio_tokens_in(model, ids))}
+    if req is not None:
+        return {"prefill_chunk": base}
+    return {}
 
 
 def generate_speculative_owned(
@@ -1336,6 +1397,7 @@ def generate_speculative_owned(
     thinking_start_token: str | None = None,
     thinking_end_token: str | None = None,
     prompt_rows=None,
+    prefill_step_size: int | None = None,
 ) -> dict:
     """Same contract as generate_speculative but drives the owned
     stream_speculative engine (engine/speculative.py) instead of mlx-vlm's
@@ -1439,7 +1501,10 @@ def generate_speculative_owned(
         reasoning_ids=prompt_ids,
     )
     set_finish_key_target(hook)
-    chunk = _rows_chunk(model, prompt_cache, input_ids, max_tokens, prompt_rows)
+    chunk = _rows_chunk(
+        model, prompt_cache, input_ids, max_tokens, prompt_rows,
+        prefill_step_size=prefill_step_size,
+    )
     tic = time.perf_counter()
     prefill_s = None
     try:
@@ -1582,6 +1647,7 @@ def _stream_generate_speculative_owned(
     thinking_end_token: str | None = None,
     start_in_thinking: bool | None = None,
     prompt_rows=None,
+    prefill_step_size: int | None = None,
 ):
     """Owned-engine body of :func:`stream_generate_speculative` (the REPL
     default; see the routing note there). Same ``_MTPStreamResponse``
@@ -1653,7 +1719,7 @@ def _stream_generate_speculative_owned(
             logits_processors=processors,
             prompt_rows=prompt_rows,
             **_rows_chunk(model, prompt_cache, input_ids, max_tokens,
-                          prompt_rows),
+                          prompt_rows, prefill_step_size=prefill_step_size),
         ):
             if not prefill_done:
                 prefill_done = True
@@ -1725,6 +1791,7 @@ def _stream_generate_speculative(
     thinking_end_token: str | None = None,
     start_in_thinking: bool | None = None,
     prompt_rows=None,
+    prefill_step_size: int | None = None,
 ):
     """Streaming MTP speculative generation over a persistent prompt cache - the
     interactive-REPL sibling of :func:`generate_speculative`. Yields
@@ -1769,6 +1836,7 @@ def _stream_generate_speculative(
             thinking_end_token=thinking_end_token,
             start_in_thinking=start_in_thinking,
             prompt_rows=prompt_rows,
+            prefill_step_size=prefill_step_size,
         )
         return
 
@@ -1804,10 +1872,20 @@ def _stream_generate_speculative(
     # unchunked), so chunk the new turn's tokens into the persistent cache ourselves
     # when they exceed the safe width, then hand generate_step only the trailing token
     # for the drafter-capture forward. Short turns prefill in one already-safe forward.
+    from gmlx.envflags import env_int
+
+    req_chunk = (
+        int(prefill_step_size)
+        if prefill_step_size is not None and int(prefill_step_size) > 0
+        else env_int("PREFILL_STEP_SIZE", 0)
+    )
+    stock_chunk = (
+        min(_PREFILL_CHUNK, req_chunk) if req_chunk > 0 else _PREFILL_CHUNK
+    )
     feed = input_ids
-    if input_ids.shape[1] > _PREFILL_CHUNK:
+    if input_ids.shape[1] > stock_chunk:
         _prefill_into_cache(
-            model.language_model, input_ids[:, :-1], prompt_cache, _PREFILL_CHUNK,
+            model.language_model, input_ids[:, :-1], prompt_cache, stock_chunk,
             owner=model)
         feed = input_ids[:, -1:]
 

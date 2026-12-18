@@ -252,7 +252,8 @@ def test_prefill_blocks_take_the_kernel_and_match_the_chain(monkeypatch):
 
 
 @pytest.mark.skipif(
-    mx.default_device() != mx.gpu, reason="Metal-only kernel"
+    mx.default_device() != mx.gpu or not mx.metal.is_available(),
+    reason="Metal-only kernel",
 )
 def test_probe_passes_with_the_real_kernel(monkeypatch):
     kq = pytest.importorskip("mlx_kquant")
@@ -360,7 +361,8 @@ def test_prefill_kernel_takes_the_prompt_and_matches_the_chain(monkeypatch):
 
 
 @pytest.mark.skipif(
-    mx.default_device() != mx.gpu, reason="Metal-only kernel"
+    mx.default_device() != mx.gpu or not mx.metal.is_available(),
+    reason="Metal-only kernel",
 )
 def test_prefill_probe_passes_with_the_real_kernel(monkeypatch):
     kq = pytest.importorskip("mlx_kquant")
@@ -370,3 +372,324 @@ def test_prefill_probe_passes_with_the_real_kernel(monkeypatch):
     monkeypatch.delenv("GMLX_DS41_SPARSE_PREFILL", raising=False)
     assert v4._sparse_prefill_probe() is True
     assert v4._sparse_prefill_ok() is True
+
+
+@pytest.mark.skipif(
+    mx.default_device() != mx.gpu or not mx.metal.is_available(),
+    reason="Metal-only kernel",
+)
+@pytest.mark.parametrize("head_dim", [128, 512])
+def test_window_and_small_pool_prefill_take_the_real_kernel(head_dim, monkeypatch):
+    """At prefill widths (>= 16), both window-only (N=0) and small-pool
+    (plen <= index_topk) layers route through sdpa_sparse_prefill (simdgroup
+    at head_dim=128 and NAX at head_dim=512) and match the dense fallback."""
+    kq = pytest.importorskip("mlx_kquant")
+    if not hasattr(kq, "sdpa_sparse_prefill"):
+        pytest.skip("mlx-kquant without sdpa_sparse_prefill")
+    tm = _model_module()
+    _reset(monkeypatch)
+    monkeypatch.delenv("GMLX_DS41_SPARSE_KERNEL", raising=False)
+    monkeypatch.delenv("GMLX_DS41_SPARSE_PREFILL", raising=False)
+    rope_dim = 64 if head_dim == 512 else 4
+    idx_dim = 128 if head_dim == 512 else 8
+    args = tm._args(
+        head_dim=head_dim,
+        qk_rope_head_dim=rope_dim,
+        index_head_dim=idx_dim,
+        index_topk=64,
+        sliding_window=16,
+    )
+    mx.random.seed(13)
+    from mlx.utils import tree_map
+
+    model = tm._randomized(tm.Model(args))
+    model.update(
+        tree_map(
+            lambda a: a.astype(mx.bfloat16) if a.dtype == mx.float32 else a,
+            model.parameters(),
+        )
+    )
+    model.eval()
+    prompt = mx.array([[(5 + 3 * i) % 60 for i in range(32)]])
+    seen = []
+    orig = kq.sdpa_sparse_prefill
+
+    def spy(*a, **k):
+        seen.append(int(a[3].shape[-1]))
+        return orig(*a, **k)
+
+    monkeypatch.setattr(kq, "sdpa_sparse_prefill", spy)
+    out_k = model(prompt, cache=model.make_cache())
+    mx.eval(out_k)
+    assert 0 in seen and any(n > 0 for n in seen), seen
+
+    monkeypatch.setitem(v4._SPARSE_KERNEL, "prefill", False)
+    out_d = model(prompt, cache=model.make_cache())
+    mx.eval(out_d)
+    diff = mx.abs(out_k.astype(mx.float32) - out_d.astype(mx.float32)).max().item()
+    assert diff < 0.2, diff
+
+
+def test_batched_left_padded_prefill_skips_sparse_prefill_kernel(monkeypatch):
+    """4D left-padded local masks (B > 1 batched prefill) must decline
+    _sparse_kernel_prefill so left-padding KV slots are never attended."""
+    calls = []
+    _install_kq(monkeypatch, _chain_kernel(calls), _band_kernel(calls))
+    monkeypatch.setattr(v4, "_SPARSE_KERNEL_DIMS", (16,))
+    monkeypatch.setattr(v4, "_SPARSE_KERNEL_DTYPES", (mx.float32,))
+    monkeypatch.setitem(v4._SPARSE_KERNEL, "on", True)
+    monkeypatch.setitem(v4._SPARSE_KERNEL, "prefill", True)
+
+    B, H, L, S, D = 2, 4, 20, 20, 16
+    q = mx.ones((B, H, L, D), dtype=mx.float32)
+    local_kv = mx.ones((B, 1, S, D), dtype=mx.float32)
+    pooled = mx.zeros((B, 0, D), dtype=mx.float32)
+    topk = mx.zeros((B, L, 0), dtype=mx.int32)
+    mask_4d = mx.ones((B, 1, L, S), dtype=mx.bool_)
+    got = v4._sparse_kernel_prefill(
+        q, local_kv, pooled, topk, mask_4d, None, 0.25, None, window=8,
+    )
+    assert got is None
+    assert calls == []
+
+
+def test_nax_sparse_decode_force_switch(monkeypatch):
+    """_choose_nax_sparse_decode and GMLX_DS41_NAX_SPARSE_DECODE let any Mac
+    force window-only / small-pool sdpa_sparse_decode on or off."""
+    from gmlx.models.deepseek_v41 import model as dm
+
+    assert dm._choose_nax_sparse_decode(None, False) is False
+    assert dm._choose_nax_sparse_decode(None, True) is True
+    assert dm._choose_nax_sparse_decode(True, False) is True
+    assert dm._choose_nax_sparse_decode(False, True) is False
+
+    _reset(monkeypatch)
+    monkeypatch.setitem(v4._SPARSE_KERNEL, "on", True)
+    q = mx.zeros((1, 4, 1, 512), dtype=mx.bfloat16)
+
+    monkeypatch.setitem(dm._NAX_SPARSE_DECODE, "ok", False)
+    monkeypatch.delenv("GMLX_DS41_NAX_SPARSE_DECODE", raising=False)
+    assert dm._nax_sparse_decode_ok(q) is False
+    monkeypatch.setenv("GMLX_DS41_NAX_SPARSE_DECODE", "1")
+    assert dm._nax_sparse_decode_ok(q) is True
+
+    monkeypatch.setitem(dm._NAX_SPARSE_DECODE, "ok", True)
+    monkeypatch.setenv("GMLX_DS41_NAX_SPARSE_DECODE", "0")
+    assert dm._nax_sparse_decode_ok(q) is False
+    assert dm._nax_sparse_decode_enabled() is False
+    monkeypatch.delenv("GMLX_DS41_NAX_SPARSE_DECODE", raising=False)
+    assert dm._nax_sparse_decode_ok(q) is True
+    assert dm._nax_sparse_decode_enabled() is True
+
+
+@pytest.mark.skipif(
+    mx.default_device() != mx.gpu or not mx.metal.is_available(),
+    reason="Metal-only sparse decode test",
+)
+@pytest.mark.parametrize("B", [1, 2])
+def test_decode_window_only_and_small_pool_take_sparse_kernel(monkeypatch, B):
+    """With head_dim == 512, window-only and small-pool decode steps (both B=1
+    and staggered B=2) route through sdpa_sparse_decode when forced on via
+    GMLX_DS41_NAX_SPARSE_DECODE=1 and match the dense SDPA fallback."""
+    kq = pytest.importorskip("mlx_kquant")
+    if not hasattr(kq, "sdpa_sparse_decode"):
+        pytest.skip("mlx-kquant lacks sdpa_sparse_decode")
+    from mlx.utils import tree_map
+
+    from gmlx.models.deepseek_v41 import model as dm
+
+    tm = _model_module()
+    args = tm._args(
+        head_dim=512,
+        qk_rope_head_dim=64,
+        index_head_dim=128,
+        index_topk=64,
+        sliding_window=16,
+    )
+    mx.random.seed(19)
+    model = tm._randomized(tm.Model(args))
+    model.update(
+        tree_map(
+            lambda a: a.astype(mx.bfloat16) if a.dtype == mx.float32 else a,
+            model.parameters(),
+        )
+    )
+    model.eval()
+    _reset(monkeypatch)
+    monkeypatch.setitem(dm._NAX_SPARSE_DECODE, "ok", None)
+
+    def run_decode(use_nax_small: bool):
+        monkeypatch.setenv(
+            "GMLX_DS41_NAX_SPARSE_DECODE", "1" if use_nax_small else "0"
+        )
+        per_seq = []
+        for b in range(B):
+            c = model.make_cache()
+            plen = 18 + 5 * b
+            p = mx.array([[(5 + 3 * i + b) % 60 for i in range(plen)]])
+            mx.eval(model(p, cache=c), [x.state for x in c])
+            per_seq.append(c)
+        cache = (
+            per_seq[0]
+            if B == 1
+            else [layer[0].merge(list(layer)) for layer in zip(*per_seq)]
+        )
+        seen = []
+        orig = kq.sdpa_sparse_decode
+
+        def spy(*a, **k):
+            seen.append(int(a[3].shape[-1]))
+            return orig(*a, **k)
+
+        monkeypatch.setattr(kq, "sdpa_sparse_decode", spy)
+        step = model(mx.array([[11 + b] for b in range(B)]), cache=cache)
+        mx.eval(step)
+        monkeypatch.setattr(kq, "sdpa_sparse_decode", orig)
+        return step, seen
+
+    out_k, seen_k = run_decode(True)
+    out_d, seen_d = run_decode(False)
+    assert 0 in seen_k and any(n > 0 for n in seen_k), seen_k
+    assert seen_d == [], seen_d
+    diff = mx.abs(out_k.astype(mx.float32) - out_d.astype(mx.float32)).max().item()
+    assert diff < 0.25, diff
+
+
+def test_sparse_kernel_prefill_slices_queries_above_max_l(monkeypatch):
+    """Queries wider than _SPARSE_KERNEL_MAX_L slice into <= max_l bands with
+    aligned local_kv windows, sel_mask slices, PackedPool scales, and shifted
+    left_padding; L == _SPARSE_KERNEL_MAX_L stays a single unsliced call."""
+    from gmlx.models.deepseek_v4.cache import PackedPool
+
+    seen = []
+
+    def fake_prefill(q, local_kv, pooled, topk, scale, window,
+                     sinks=None, sel_mask=None, left_padding=None,
+                     pool_scales=None, **kw):
+        seen.append((
+            int(q.shape[2]),
+            int(local_kv.shape[2]),
+            None if sel_mask is None else tuple(sel_mask.shape),
+            None if left_padding is None else left_padding.tolist(),
+            pool_scales is not None,
+        ))
+        return mx.zeros_like(q)
+
+    _install_kq(monkeypatch, _chain_kernel([]), fake_prefill)
+    monkeypatch.setattr(v4, "_SPARSE_KERNEL_DIMS", (16,))
+    monkeypatch.setattr(v4, "_SPARSE_KERNEL_DTYPES", (mx.float32,))
+    monkeypatch.setattr(v4, "_SPARSE_KERNEL_MAX_L", 4)
+    monkeypatch.setattr(v4, "_SPARSE_PREFILL_LP", [True])
+
+    B, H, L, S, D, W, P, N = 2, 2, 10, 14, 16, 5, 8, 3
+    q = mx.zeros((B, H, L, D), dtype=mx.float32)
+    kv = mx.zeros((B, 1, S, D), dtype=mx.float32)
+    packed = PackedPool(
+        mx.zeros((B, P, D // 2), dtype=mx.uint8),
+        mx.zeros((B, P, D // 16), dtype=mx.uint8),
+    )
+    topk = mx.zeros((B, L, N), dtype=mx.int32)
+    sel = mx.ones((B, 1, L, N), dtype=mx.bool_)
+    lp = mx.array([0, 6], dtype=mx.int32)
+
+    out = v4._sparse_kernel_prefill(
+        q, kv, packed, topk, None, sel, 0.25, None, W, left_padding=lp,
+    )
+    assert out is not None and out.shape == (B, H, L, D)
+    # koff = 4, W = 5 -> bands:
+    #   qs=0..4: ks=0, ke=8   (S=8),  lp=[0, 6]
+    #   qs=4..8: ks=4, ke=12  (S=8),  lp=[0, 2]
+    #   qs=8..10: ks=8, ke=14 (S=6),  lp=[0, 0]
+    assert seen == [
+        (4, 8, (B, 4, N), [0, 6], True),
+        (4, 8, (B, 4, N), [0, 2], True),
+        (2, 6, (B, 2, N), [0, 0], True),
+    ]
+
+    # Exact L == _SPARSE_KERNEL_MAX_L boundary stays one unsliced call.
+    seen.clear()
+    out_eq = v4._sparse_kernel_prefill(
+        q[:, :, :4], kv[:, :, :6], packed, topk[:, :4], None,
+        mx.ones((1, 4, N), dtype=mx.bool_), 0.25, None, W, left_padding=lp,
+    )
+    assert out_eq is not None and out_eq.shape == (B, H, 4, D)
+    assert seen == [(4, 6, (1, 4, N), [0, 6], True)]
+
+    # Value parity on CPU/GPU via _band_kernel, including S == L, window == 1,
+    # and broadcast [1, L, N] sel_mask.
+    calls = []
+    _install_kq(monkeypatch, _chain_kernel([]), _band_kernel(calls))
+    keys = mx.random.split(mx.random.key(99), 4)
+    qr = mx.random.normal((B, H, L, D), key=keys[0])
+    kvr = mx.random.normal((B, 1, L, D), key=keys[1])
+    pr = mx.random.normal((B, P, D), key=keys[2])
+    ti = mx.random.randint(0, P, (B, L, N), key=keys[3], dtype=mx.int32)
+    bcast_sel = mx.arange(N)[None, None, :] < (mx.arange(L)[None, :, None] % N + 1)
+    for win in (1, 5):
+        calls.clear()
+        monkeypatch.setattr(v4, "_SPARSE_KERNEL_MAX_L", L)
+        ref = v4._sparse_kernel_prefill(qr, kvr, pr, ti, None, bcast_sel, 0.25, None, win)
+        monkeypatch.setattr(v4, "_SPARSE_KERNEL_MAX_L", 4)
+        got = v4._sparse_kernel_prefill(qr, kvr, pr, ti, None, bcast_sel, 0.25, None, win)
+        assert ref is not None and got is not None
+        mx.eval(ref, got)
+        assert [c[0] for c in calls] == [L, 4, 4, 2]
+        assert mx.allclose(got, ref, atol=1e-3, rtol=1e-3)
+
+
+def test_sparse_kernel_prefill_sliced_matches_unsliced_on_metal(monkeypatch):
+    """Slicing L > _SPARSE_KERNEL_MAX_L into <= max_l bands matches the
+    unsliced sdpa_sparse_prefill output with and without left_padding."""
+    from helpers import _real_apple_gpu
+
+    if not _real_apple_gpu():
+        pytest.skip("needs a real Apple GPU")
+    kq = pytest.importorskip("mlx_kquant")
+    if not hasattr(kq, "sdpa_sparse_prefill"):
+        pytest.skip("mlx-kquant without sdpa_sparse_prefill")
+
+    monkeypatch.setattr(v4, "_SPARSE_PREFILL_LP", [None])
+    has_lp = v4._sparse_prefill_takes_left_padding()
+
+    keys = mx.random.split(mx.random.key(42), 5)
+    B, H, L, S, D, W, P, N = 2, 4, 10, 14, 512, 5, 16, 4
+    q = mx.random.normal((B, H, L, D), key=keys[0]).astype(mx.bfloat16)
+    kv = mx.random.normal((B, 1, S, D), key=keys[1]).astype(mx.bfloat16)
+    pooled = mx.random.normal((B, P, D), key=keys[2]).astype(mx.bfloat16)
+    sinks = mx.random.normal((H,), key=keys[3]).astype(mx.bfloat16)
+    topk = mx.random.randint(0, P, (B, L, N), key=keys[4], dtype=mx.int32)
+    sel_mask = mx.broadcast_to(
+        mx.arange(N)[None, None, :] < (mx.arange(L)[None, :, None] % N + 1),
+        (B, L, N),
+    )
+    lp = mx.array([0, 6], dtype=mx.int32)
+    scale = D ** -0.5
+
+    ref_no_lp = v4._sparse_kernel_prefill(
+        q, kv, pooled, topk, None, sel_mask, scale, sinks, W,
+    )
+    assert ref_no_lp is not None
+    mx.eval(ref_no_lp)
+    ref_lp = None
+    if has_lp:
+        ref_lp = v4._sparse_kernel_prefill(
+            q, kv, pooled, topk, None, sel_mask, scale, sinks, W, left_padding=lp,
+        )
+        assert ref_lp is not None
+        mx.eval(ref_lp)
+
+    monkeypatch.setattr(v4, "_SPARSE_KERNEL_MAX_L", 4)
+    got_no_lp = v4._sparse_kernel_prefill(
+        q, kv, pooled, topk, None, sel_mask, scale, sinks, W,
+    )
+    assert got_no_lp is not None
+    mx.eval(got_no_lp)
+    assert mx.abs(got_no_lp.astype(mx.float32) - ref_no_lp.astype(mx.float32)).max().item() == 0.0
+
+    if has_lp:
+        got_lp = v4._sparse_kernel_prefill(
+            q, kv, pooled, topk, None, sel_mask, scale, sinks, W, left_padding=lp,
+        )
+        assert got_lp is not None
+        mx.eval(got_lp)
+        assert mx.abs(got_lp.astype(mx.float32) - ref_lp.astype(mx.float32)).max().item() == 0.0

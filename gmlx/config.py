@@ -8,10 +8,10 @@ no mlx), so it loads and tests on any machine.
 
 Shape (see ``docs/config.md`` for the full reference)::
 
-    server:    {host, port, api_key, no_auth, media_urls, cors_origins, model_dirs, budget_gb, max_models, hf_cache, cache, defaults, stt, tts, embeddings, embeddings_mmproj, rerank, systemone, menubar, token_queue_timeout_s, prefill_step_size, dtype, decode_prefill_ratio, prefill_tick_ms, cache_limit_gb, family_defaults, stochastic_mtp, gpu_keepwarm, assistants, assistant_allow_remote}
+    server:    {host, port, api_key, no_auth, media_urls, cors_origins, model_dirs, budget_gb, max_models, hf_cache, cache, defaults, stt, tts, embeddings, embeddings_mmproj, rerank, systemone, menubar, token_queue_timeout_s, prefill_step_size, dtype, decode_prefill_ratio, prefill_tick_ms, cache_limit_gb, family_defaults, stochastic_mtp, typical_accept, gpu_keepwarm, assistants, assistant_allow_remote}
     profiles:  {<name>: {extends, sampling, load, cache, system}}
     rules:     [{match: <glob>, profile: <name>}]
-    models:    {<id>: {path, profile, family, profiles, mmproj, asr, draft_gguf, adapter, adapters, stream, moe_experts, moe_expert_mass, moe_miss_shed, moe_layer_shed, moe_prestage, stream_fast_disk, tables, speculative, speculative_width_cap, context_copy, rope_scaling, cluster, overrides, pin, ttl_s}}
+    models:    {<id>: {path, profile, family, profiles, mmproj, asr, draft_gguf, adapter, adapters, stream, moe_experts, moe_expert_mass, moe_miss_shed, moe_layer_shed, moe_prestage, stream_fast_disk, tables, speculative, speculative_width_cap, context_copy, typical_accept, rope_scaling, cluster, overrides, pin, ttl_s}}
     aliases:   {<name>: <id> | <id>@<profile>}    # friendly name / profile preset
     discover:  [{dir, recursive, pair_mmproj, speculative}]
     talk:      {model, voice, speed, system, language, max_tokens, mode, wake_word, wake_threshold, vad, input_device, output_device, chime, brain, push_to_talk_modifier}
@@ -146,7 +146,8 @@ _SERVER_KEYS = frozenset({"host", "port", "api_key", "no_auth", "media_urls",
                           "dtype",
                           "decode_prefill_ratio", "prefill_tick_ms",
                           "cache_limit_gb", "family_defaults", "stochastic_mtp",
-                          "gpu_keepwarm", "assistants", "assistant_allow_remote",
+                          "typical_accept", "gpu_keepwarm", "assistants",
+                          "assistant_allow_remote",
                           "image", "video"})
 _DEFAULTS_KEYS = frozenset({"profile", "ttl_s", "model", "preload",
                             "image_model"})
@@ -207,8 +208,8 @@ _MODEL_KEYS = frozenset({"path", "profile", "family", "profiles", "mmproj", "mmp
                          "prefill_feeder", "decode_feeder",
                          "stream_fast_disk", "tables", "speculative",
                          "speculative_width_cap", "context_copy",
-                         "rope_scaling", "overrides", "pin", "ttl_s",
-                         "cluster"})
+                         "typical_accept", "rope_scaling", "overrides", "pin",
+                         "ttl_s", "cluster"})
 _RULE_KEYS = frozenset({"match", "profile"})
 _DISCOVER_KEYS = frozenset({"dir", "recursive", "pair_mmproj", "speculative"})
 _CACHE_KEYS = frozenset(set(CACHE_ENV) | {"disk"})
@@ -727,6 +728,10 @@ class ModelCfg:
     # Context copy: draft from the prompt where the output repeats it.
     # None = the drafter family's default.
     context_copy: bool | None = None
+    # Opt-in Medusa typical acceptance threshold in [0, 1] for sampled
+    # speculative rounds: None = inherit server.typical_accept / env (default off),
+    # 0 = strictly lossless, >0 (e.g. 0.15) = relaxed typical acceptance.
+    typical_accept: float | None = None
     # Rope scaling options (a RopeOverride): llama.cpp's rope flags, keyed
     # as in the `rope_scaling:` block. None = the GGUF header's scaling.
     rope_scaling: Any = None
@@ -1329,6 +1334,11 @@ class ServerCfg:
     # it; acceptance (and decode speed) rises at temp > 0. Off = exact-match
     # MTP, token-identical. Greedy requests are unaffected either way.
     stochastic_mtp: bool | None = None   # None => on
+    # Opt-in Medusa typical acceptance threshold in [0, 1] for sampled
+    # speculative requests, server-wide: None/0 => off (strictly lossless),
+    # >0 (e.g. 0.15) => relaxed typical acceptance. Per-model typical_accept
+    # overrides this when set.
+    typical_accept: float | None = None  # None => off (or env)
     # Hold GPU clocks up while a streamed model is decoding (loader gate;
     # only acts on models with a decode feeder). The heartbeat parks when
     # no request is decoding, so an idle server pays nothing.
@@ -1446,6 +1456,9 @@ class ResolvedModel:
     # Context copy on this id's drafter (None = the family default).
     # Load-affecting the same way.
     context_copy: bool | None = None
+    # Per-model typical acceptance threshold in [0, 1] (None = inherit server/env).
+    # Load-affecting: stamped onto the drafter at load.
+    typical_accept: float | None = None
     # Rope scaling options (a RopeOverride, None = the header's). Load-
     # affecting: the rope tables are built at load, and KV made under one
     # scaling is wrong under another.
@@ -1527,6 +1540,8 @@ class ResolvedModel:
             *((self.rope_scaling,) if self.rope_scaling is not None else ()),
             *((("cluster", self.cluster),) if self.cluster is not None else ()),
             *(("tables", place) if place != "auto" else ()),
+            *(("typical_accept", self.typical_accept)
+              if self.typical_accept is not None else ()),
         )
 
 
@@ -2369,6 +2384,7 @@ def resolve_model(
         speculative_width_cap=model.speculative_width_cap,
         speculative_auto=bool(model.speculative_auto),
         context_copy=model.context_copy,
+        typical_accept=model.typical_accept,
         mmproj=resolve_path(model.mmproj, cfg.model_dirs),
         mmproj_paired=bool(model.mmproj_paired and model.mmproj),
         asr=(resolve_path(model.asr, cfg.model_dirs)
@@ -2568,6 +2584,8 @@ def env_for(resolved: ResolvedModel) -> dict[str, str]:
     env["MLX_VLM_GGUF_SPEC_WIDTH_CAP"] = "" if cap is None else str(cap)
     copy = resolved.context_copy
     env["MLX_VLM_GGUF_CONTEXT_COPY"] = "" if copy is None else str(int(copy))
+    typ = resolved.typical_accept
+    env["MLX_VLM_GGUF_TYPICAL_ACCEPT"] = "" if typ is None else str(typ)
     return env
 
 
@@ -2758,6 +2776,23 @@ def speculative_off(value) -> bool:
         return not _normalize_speculative(value)["speculative"]
     except ConfigError:
         return False
+
+
+def _normalize_typical_accept(value, where: str = "model"):
+    """Validate a ``typical_accept`` threshold: None (inherit/off), 0 (off,
+    strictly lossless), or a float in (0, 1] (e.g. 0.15)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ConfigError(
+            f"{where}.typical_accept: expected a float in [0, 1] (for example "
+            f"0.15, or 0 to disable), got {value!r}")
+    v = _coerce_num("typical_accept", value, float, where=where)
+    if v is not None and not (math.isfinite(v) and 0.0 <= v <= 1.0):
+        raise ConfigError(
+            f"{where}.typical_accept: expected a finite float in [0, 1] "
+            f"(for example 0.15, or 0 to disable), got {value!r}")
+    return (0.0 if v == 0.0 else v) if v is not None else None
 
 
 def _normalize_speculative_width_cap(value, where: str = "model"):
@@ -3464,6 +3499,8 @@ def _parse_model(model_id: str, raw: dict) -> ModelCfg:
             raw.get("speculative_width_cap"), f"model {model_id!r}"),
         context_copy=_normalize_optional_bool(
             raw.get("context_copy"), "context_copy", f"model {model_id!r}"),
+        typical_accept=_normalize_typical_accept(
+            raw.get("typical_accept"), f"model {model_id!r}"),
         rope_scaling=_normalize_rope_scaling(
             raw.get("rope_scaling"), f"model {model_id!r}"),
         cluster=_normalize_model_cluster(raw.get("cluster"), f"model {model_id!r}"),
@@ -4538,6 +4575,8 @@ def build_config(doc: dict) -> ServerCfg:
         family_defaults=bool(srv.get("family_defaults", True)),
         stochastic_mtp=(None if srv.get("stochastic_mtp") is None
                         else bool(srv.get("stochastic_mtp"))),
+        typical_accept=_normalize_typical_accept(
+            srv.get("typical_accept"), "server"),
         gpu_keepwarm=(None if srv.get("gpu_keepwarm") is None
                       else bool(srv.get("gpu_keepwarm"))),
         defaults=ServerDefaults(

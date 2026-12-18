@@ -865,6 +865,8 @@ def test_env_for_load_params(monkeypatch):
                    "MLX_VLM_GGUF_SPEC_WIDTH_CAP": "",
                    # always emitted; "" = context copy off
                    "MLX_VLM_GGUF_CONTEXT_COPY": "",
+                   # always emitted; "" = inherit server/env typical_accept
+                   "MLX_VLM_GGUF_TYPICAL_ACCEPT": "",
                    # always emitted; "" = the shell set none
                    "GMLX_STREAM_PLE": ""}
 
@@ -1846,6 +1848,40 @@ def test_stochastic_mtp_key():
     assert build_config(doc).stochastic_mtp is None
     doc["server"]["stochastic_mtp"] = False
     assert build_config(doc).stochastic_mtp is False
+
+
+def test_typical_accept_server_and_model_keys():
+    doc = _doc()
+    cfg = build_config(doc)
+    assert cfg.typical_accept is None
+    rm_none = resolve_model("m-bare", cfg)
+    assert rm_none.typical_accept is None
+    assert cfgmod.env_for(rm_none)["MLX_VLM_GGUF_TYPICAL_ACCEPT"] == ""
+
+    doc["server"]["typical_accept"] = 0.15
+    doc["models"]["m-bare"]["typical_accept"] = 0.08
+    cfg2 = build_config(doc)
+    assert cfg2.typical_accept == 0.15
+    rm_on = resolve_model("m-bare", cfg2)
+    assert rm_on.typical_accept == 0.08
+    assert cfgmod.env_for(rm_on)["MLX_VLM_GGUF_TYPICAL_ACCEPT"] == "0.08"
+    assert rm_on.load_signature() != rm_none.load_signature()
+
+    # Explicit 0.0 opts a single model out of server.typical_accept.
+    doc["models"]["m-bare"]["typical_accept"] = 0
+    rm_off = resolve_model("m-bare", build_config(doc))
+    assert rm_off.typical_accept == 0.0
+    assert cfgmod.env_for(rm_off)["MLX_VLM_GGUF_TYPICAL_ACCEPT"] == "0.0"
+
+    for bad in (True, False, -0.1, 1.5, float("nan"), float("inf"), "nope"):
+        bad_srv = _doc()
+        bad_srv["server"]["typical_accept"] = bad
+        with pytest.raises(ConfigError):
+            build_config(bad_srv)
+        bad_mod = _doc()
+        bad_mod["models"]["m-bare"]["typical_accept"] = bad
+        with pytest.raises(ConfigError):
+            build_config(bad_mod)
 
 
 def test_gpu_keepwarm_key():

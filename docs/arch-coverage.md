@@ -20,7 +20,7 @@ family, backend and caveat:
 | `beam` | beam | mlx-lm | Speculative decoding is not available: the DFlash2 drafter ships only as safetensors. |
 | `deepseek2` | deepseek | mlx-lm | DeepSeek-V2, with softmax gating, is not supported. |
 | `deepseek4` | deepseek | mlx-lm | The GGUF is not a llama.cpp conversion. |
-| `deepseek41` | deepseek | mlx-lm | MTP is not yet implemented. An engram table too large for one GPU buffer, or of a model that fits the budget without it, is read from the file. |
+| `deepseek41` | deepseek | mlx-lm | Drafts with DSpark (`--draft-gguf`). An engram table too large for one GPU buffer, or of a model that fits the budget without it, is read from the file. |
 | `diffusion-gemma` | gemma | mlx-vlm |  |
 | `ernie4_5-moe` | ernie | mlx-lm |  |
 | `falcon-h1` | falcon | mlx-lm |  |

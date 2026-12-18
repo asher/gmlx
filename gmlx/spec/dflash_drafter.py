@@ -1345,9 +1345,9 @@ def draw_rows(rows: mx.array, support: Optional[mx.array], *, vocab: int,
         idx = mx.argmax(rows, axis=-1)
         toks = _pick(support, idx)
     elif stoch:
-        from .speculative import _STOCH_DRAFT, _sharp_draw
+        from .speculative import _sharp_draw, _stoch_draft_cfg
 
-        idx, q = _sharp_draw(rows, *_STOCH_DRAFT)
+        idx, q = _sharp_draw(rows, *_stoch_draft_cfg(sampler))
         toks = _pick(support, idx)
         stash.q.extend(_sparse_q_rows(q, support, vocab))
     else:
@@ -2737,16 +2737,17 @@ class DFlash2Drafter(DFlashDrafter):
         walked = None
         stoch = (not greedy and stash is not None and stash.q is not None
                  and stash.pq is None and stash.top2 is None)
-        from .speculative import _STOCH_DRAFT
+        from .speculative import _stoch_draft_cfg
 
+        draft_cfg = _stoch_draft_cfg(sampler) if stoch else None
         if stoch:
-            fused = selector.walk(*rows, floor, _STOCH_DRAFT)
+            fused = selector.walk(*rows, floor, draft_cfg)
             if fused is not None:
                 cands, walked = fused[0], fused[1:]
         if walked is None:
             cands, first, edges = selector.lattice(*rows)
             if stoch:
-                walked = selector_walk(cands, first, edges, floor, _STOCH_DRAFT)
+                walked = selector_walk(cands, first, edges, floor, draft_cfg)
         if walked is not None:
             # Keep proposal rows sparse so the verifier looks up only top-k ids.
             stash.q.extend(_sparse_q_rows(walked[4], cands, vocab))  # pyright: ignore[reportArgumentType, reportPossiblyUnboundVariable]

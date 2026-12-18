@@ -1220,3 +1220,235 @@ def test_partial_free_slots_admit_without_starving():
     with pytest.raises(RuntimeError, match="stop-after-admit"):
         mg._prefill_arm([], [])
     assert seen == [200 + i for i in range(7)]
+
+
+def test_batch_rotating_cache_depth_ignores_wrapped_cursor():
+    """After a BatchRotatingKVCache rotates, _idx wraps to 1 while _offset
+    holds the monotonic token count. _cache_depth must read _offset so a
+    rotated ring never inflates its rate by max_size or collapses live_depth."""
+    from gmlx.cache.kv_cache import BatchRotatingKVCache
+
+    c = BatchRotatingKVCache(max_size=128, left_padding=[0])
+    k128 = mx.zeros((1, 1, 128, 64), dtype=mx.bfloat16)
+    v128 = mx.zeros((1, 1, 128, 0), dtype=mx.bfloat16)
+    c.update_and_fetch(k128, v128)
+    # Single-token decode triggers rotation: _idx wraps 128 -> 0 -> 1.
+    c.update_and_fetch(
+        mx.zeros((1, 1, 1, 64), dtype=mx.bfloat16),
+        mx.zeros((1, 1, 1, 0), dtype=mx.bfloat16),
+    )
+    assert c._idx == 1
+    assert c._offset == 129
+    assert sm._cache_depth(c) == 129
+
+    g = FakeGen(rows=1)
+    g._generation_batch.prompt_cache = [c]
+    sm.update_kv_rates(g)
+    assert g._kq_admit_live_depth == 129
+    rate = g._kq_admit_kv_rates["BatchRotatingKVCache"]["rate"]
+    # Exact per-token ring rate (nbytes / 128), not 128x inflated (nbytes / 1).
+    expected = sum(a.nbytes for a in sm._cache_arrays(c)) / 128.0
+    assert rate == pytest.approx(expected, rel=1e-3)
+
+
+def test_spec_state_treats_windowed_drafter_cache_as_row_const(monkeypatch):
+    """Fixed-window drafter ring caches (BufferedRotatingKVCache / _BatchRingCache
+    with max_size > 0) charge as per-row constants while non-windowed drafter
+    caches stay depth-scaled."""
+    import gmlx.gen.prefill_decay as pd
+    from gmlx.cache.kv_cache import (
+        BatchRotatingKVCache,
+        BufferedRotatingKVCache,
+        KVCache,
+    )
+    from gmlx.models.deepseek_v41.dspark import _BatchRingCache
+
+    monkeypatch.setenv("GMLX_ADMIT_RESERVE_GB", "1")
+    monkeypatch.setattr(pd, "headroom_bytes", lambda: 50e9)
+
+    # Target ring cache that just rotated (_idx == 1, _offset == 129).
+    rot = BatchRotatingKVCache(max_size=128, left_padding=[0])
+    rot.update_and_fetch(
+        mx.zeros((1, 1, 128, 512), dtype=mx.bfloat16),
+        mx.zeros((1, 1, 128, 0), dtype=mx.bfloat16),
+    )
+    rot.update_and_fetch(
+        mx.zeros((1, 1, 1, 512), dtype=mx.bfloat16),
+        mx.zeros((1, 1, 1, 0), dtype=mx.bfloat16),
+    )
+
+    def _ring():
+        dc = BufferedRotatingKVCache(max_size=128, buffer_size=128)
+        dc.update_and_fetch(
+            mx.zeros((1, 1, 128, 512), dtype=mx.bfloat16),
+            mx.zeros((1, 1, 128, 0), dtype=mx.bfloat16),
+        )
+        return dc
+
+    # 3-stage sliding-window drafter ring (B=1).
+    dcache = [_ring() for _ in range(3)]
+    dbytes = sum(a.nbytes for c in dcache for a in sm._cache_arrays(c))
+
+    g = FakeGen(rows=1)
+    g._generation_batch.prompt_cache = [rot]
+    g.draft_model = SimpleNamespace(_cache=dcache)
+
+    depth_scaled, row_const = sm.spec_state_bytes(g)
+    assert depth_scaled == 0.0
+    assert row_const == pytest.approx(dbytes)
+
+    # Batched _BatchRingCache (B=2) flattens its per-row rings into row_const
+    # alongside a non-windowed KVCache that remains depth-scaled.
+    batch_ring = _BatchRingCache([_ring(), _ring()])
+    unbounded = KVCache()
+    unbounded.update_and_fetch(
+        mx.zeros((1, 1, 16, 64), dtype=mx.bfloat16),
+        mx.zeros((1, 1, 16, 64), dtype=mx.bfloat16),
+    )
+    ubytes = sum(a.nbytes for a in sm._cache_arrays(unbounded))
+    g.draft_model = SimpleNamespace(_cache=[batch_ring, unbounded])
+    ds2, rc2 = sm.spec_state_bytes(g)
+    assert ds2 == pytest.approx(ubytes)
+    assert rc2 == pytest.approx(2 * (dbytes / 3))
+
+    g.draft_model = SimpleNamespace(_cache=dcache)
+    proj, _, parts = sm.project_admission(g, [_pending(2, 72565, 256)])
+    assert "_spec_state" not in g._kq_admit_kv_rates
+    # Windowed target + windowed drafter at 72k must project ~0.0 GB KV +
+    # 1.0 GB reserve (+ score transient), never tens of GB of drafter KV.
+    assert parts.startswith("kv 0.0 + ")
+    assert parts.endswith("+ reserve 1.0")
+    assert proj < 3e9
+
+
+def test_ds4_pooling_caches_admit_bytes_and_deep_join(monkeypatch):
+    """DS4PoolingCache (fp16, FP4, quantized, empty/trimmed) and
+    DS4BatchPoolingCache (including post-filter padded width) report raw-token
+    rates and exact allocated totals via admit_bytes()."""
+    import gmlx.gen.prefill_decay as pd
+    from gmlx.cache.kv_cache import BatchRotatingKVCache, BufferedRotatingKVCache, CacheList
+    from gmlx.models.deepseek_v4.cache import (
+        DS4BatchPoolingCache,
+        DS4PoolingCache,
+        PackedPool,
+    )
+
+    monkeypatch.delenv("GMLX_ADMIT_RESERVE_GB", raising=False)
+    monkeypatch.setattr(pd, "headroom_bytes", lambda: 50e9)
+
+    def _fill_pool(ratio, n_pools, dim=64, fp4=False, q8=False):
+        c = DS4PoolingCache(ratio, batch_prefill=True)
+        if fp4:
+            c.pack_fp4()
+            c.append_pooled(PackedPool(
+                mx.zeros((1, n_pools, dim // 2), dtype=mx.uint8),
+                mx.zeros((1, n_pools, dim // 16), dtype=mx.uint8),
+            ))
+            return c
+        if q8:
+            c.quantize_storage(group_size=32, bits=8)
+        c.append_pooled(mx.zeros((1, n_pools, dim), dtype=mx.float16))
+        return c
+
+    # Empty, remainder-only, and trimmed-to-0 pooling caches report zero rate.
+    empty = DS4PoolingCache(2, batch_prefill=True)
+    assert empty.admit_bytes() == (0.0, 0, 0.0)
+    rem = DS4PoolingCache(2, batch_prefill=True)
+    rem.accumulate_windows(
+        mx.zeros((1, 1, 64), dtype=mx.float16),
+        mx.zeros((1, 1, 8), dtype=mx.float16),
+        offset=0,
+    )
+    rem_pt, rem_dp, rem_rb = rem.admit_bytes()
+    assert (rem_pt, rem_dp) == (0.0, 0)
+    assert rem_rb == pytest.approx(
+        sum(a.nbytes for a in sm._cache_arrays(rem))
+    )
+    trimmed = DS4PoolingCache(2, batch_prefill=True)
+    trimmed.accumulate_windows(
+        mx.zeros((1, 4, 64), dtype=mx.float16),
+        mx.zeros((1, 4, 8), dtype=mx.float16),
+        offset=0,
+    )
+    trimmed.append_pooled(mx.zeros((1, 2, 64), dtype=mx.float16))
+    assert trimmed.trim(4) == 4
+    tr_pt, tr_dp, tr_rb = trimmed.admit_bytes()
+    assert (tr_pt, tr_dp) == (0.0, 0)
+    assert tr_rb == pytest.approx(
+        sum(a.nbytes for a in sm._cache_arrays(trimmed))
+    )
+
+    # Exact per-raw-token rates across fp16, FP4 (codes + scales), and q8.
+    expected_rates = [
+        ({}, 64 * 2 / 2.0),
+        ({"fp4": True}, (64 // 2 + 64 // 16) / 2.0),
+        # group_size=32, bits=8: 64 bytes payload + 2 groups * (2B scale + 2B bias)
+        ({"q8": True}, (64 + 2 * 4) / 2.0),
+    ]
+    for kw, exp_rate in expected_rates:
+        pc = _fill_pool(ratio=2, n_pools=300, dim=64, **kw)
+        per_tok, depth, row_b = pc.admit_bytes()
+        raw_total = sum(a.nbytes for a in sm._cache_arrays(pc))
+        assert depth == 600
+        assert per_tok == pytest.approx(exp_rate)
+        assert per_tok * depth + row_b == pytest.approx(raw_total)
+
+    # Post-filter batch cache keeps its padded buffer width self._n as depth
+    # so retained columns do not spill into constant slack.
+    p_long = _fill_pool(ratio=2, n_pools=2000, dim=64)
+    p_short = _fill_pool(ratio=2, n_pools=100, dim=64)
+    b_filt = DS4BatchPoolingCache.merge([p_long, p_short])
+    b_filt.filter([1])
+    f_pt, f_dp, f_rb = b_filt.admit_bytes()
+    assert f_dp == 4000
+    assert f_pt == pytest.approx(64 * 2 / 2.0)
+    assert f_pt * f_dp + f_rb == pytest.approx(
+        sum(a.nbytes for a in sm._cache_arrays(b_filt))
+    )
+
+    # Batch merge reproduces the real APC-hit stack: BatchRotatingKVCache
+    # (wrapped _idx=1) + DS4BatchPoolingCache + windowed DSpark drafter.
+    p_lat = _fill_pool(ratio=2, n_pools=500, dim=64)
+    p_idx = _fill_pool(ratio=1, n_pools=1000, dim=32)
+    b_lat = DS4BatchPoolingCache.merge([p_lat])
+    b_idx = DS4BatchPoolingCache.merge([p_idx])
+
+    for bc, exp_depth, exp_rate in (
+        (b_lat, 1000, 64 * 2 / 2.0),
+        (b_idx, 1000, 32 * 2 / 1.0),
+    ):
+        pt, dp, rb = bc.admit_bytes()
+        assert dp == exp_depth
+        assert pt == pytest.approx(exp_rate)
+        assert pt * dp + rb == pytest.approx(
+            sum(a.nbytes for a in sm._cache_arrays(bc))
+        )
+
+    rot = BatchRotatingKVCache(max_size=128, left_padding=[0])
+    rot.update_and_fetch(
+        mx.zeros((1, 1, 128, 64), dtype=mx.bfloat16),
+        mx.zeros((1, 1, 128, 0), dtype=mx.bfloat16),
+    )
+    rot.update_and_fetch(
+        mx.zeros((1, 1, 1, 64), dtype=mx.bfloat16),
+        mx.zeros((1, 1, 1, 0), dtype=mx.bfloat16),
+    )
+    dc = BufferedRotatingKVCache(max_size=128, buffer_size=128)
+    dc.update_and_fetch(
+        mx.zeros((1, 1, 128, 64), dtype=mx.bfloat16),
+        mx.zeros((1, 1, 128, 0), dtype=mx.bfloat16),
+    )
+
+    g = FakeGen(rows=1)
+    g._generation_batch.prompt_cache = [CacheList(rot, b_lat, b_idx)]
+    g.draft_model = SimpleNamespace(_cache=[dc])
+    proj, head, parts = sm.project_admission(g, [_pending(2, 72565, 256)])
+    assert g._kq_admit_live_depth == 1000
+    assert g._kq_admit_kv_rates["DS4BatchPoolingCache"]["rate"] == pytest.approx(
+        64 * 2 / 2.0 + 32 * 2 / 1.0
+    )
+    assert proj < head
+    # Projected KV growth for 2 rows at 72.8k is ~19 MB (<0.1 GB), reserve 1.0 GB.
+    assert parts.startswith("kv 0.0 + ")
+    assert parts.endswith("+ reserve 1.0")
+    assert proj < 3e9

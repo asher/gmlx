@@ -3360,5 +3360,916 @@
         ]
       }
     }
+  },
+  "deepseek_v41_flash_1214_m5_ultra": {
+    "model": "DeepSeek-V4.1-Flash-1214",
+    "quant": "UD-Q2_K_XL",
+    "hardware": "Apple M5 Ultra, 256 GB unified memory (Mac Studio)",
+    "builds": {
+      "gmlx": "0.5.13+aecb3cf73",
+      "gmlx_c1_and_plain_batch": "0.5.13+689c5ebb7",
+      "mlx-kquant": "0.6.0+25022e1",
+      "mlx": "0.32.5"
+    },
+    "measured": "2026-12-17",
+    "files": {
+      "gguf": "DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf",
+      "source": "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "total_size_gib": 311.8,
+      "resident_size_gib": 185.9,
+      "engram_offload_gib": 125.9,
+      "dspark_gguf": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+      "dspark_size_gib": 7.4
+    },
+    "methodology": {
+      "rounds": 2,
+      "round_order": "mirrored (forward round 0, reversed round 1)",
+      "decode_batch": 8,
+      "dspark_max_concurrency": 3,
+      "engram_placement": "offloaded to disk (125.9 GiB, read ahead via pread)",
+      "prompts": "synthetic technical prefix corpus with coding task tails through the model chat template, plus 5 short general prompts; EOS ignored",
+      "sampling_rec": {
+        "temperature": 1.0,
+        "top_p": 0.95
+      },
+      "sampling_greedy": {
+        "temperature": 0.0
+      },
+      "cold_prefill": {
+        "prompt_cache": "off (--no-prompt-cache)",
+        "drafter": "off",
+        "concurrency": 1,
+        "state": "cold (unique nonce per request after 512-token warmup)",
+        "sampling": "greedy (temperature 0.0)",
+        "output_tokens": 16,
+        "samples_per_cell": 2,
+        "opt_in_arms": [
+          "KQ_NAX_PREFILL_A8=1 (dynamic INT8 activation NAX prefill)",
+          "KQ_NAX_PREFILL_A8=1 with GMLX_DS41_PREFILL_STEP=8192 (64k and 128k only; prompts below 4,096 tokens do not use 8192-token steps)"
+        ]
+      },
+      "c1_decode": {
+        "prompt_cache": "on (warm shared prefix per depth)",
+        "drafter": "DSpark Q8_0 (--draft-gguf), lossless default and opt-in --typical-accept 0.15",
+        "concurrency": 1,
+        "state": "warm shared prefix at 1k, 64k and 128k; cold short general prompts",
+        "output_tokens_by_depth": {
+          "short": 192,
+          "1k": 192,
+          "64k": 160,
+          "128k": 128
+        },
+        "rec_samples_per_cell": "5 prompts x 2 rounds (n=10)",
+        "greedy_samples_per_cell": "3 prompts x 2 rounds at 1k (n=6), 2 prompts x 2 rounds at 64k and 128k (n=4)"
+      },
+      "batched_decode": {
+        "prompt_cache": "on (pre-warmed shared prefix per depth)",
+        "plain_concurrencies": [
+          2,
+          4,
+          8
+        ],
+        "dspark_concurrencies": [
+          2,
+          3
+        ],
+        "sampling": "rec (temperature 1.0, top_p 0.95)",
+        "output_tokens_per_stream": 256,
+        "window": "settled full-batch SSE window (max(t_first)+0.5s, min(t_last)] with zero prefill and zero drain tail, plus 1.0s rolling peak inside [max(t_first), min(t_last)]",
+        "samples_per_cell": 2
+      }
+    },
+    "panels": {
+      "cold_prefill": {
+        "title": "Pure cold prefill (c=1, --no-prompt-cache)",
+        "subnote": "median tok/s (opt-in +% vs default)",
+        "order": [
+          "Default (BF16)",
+          "Opt-in A8",
+          "Opt-in A8 + 8k"
+        ],
+        "series": {
+          "Default (BF16)": {
+            "sublabel": "default (step 4096)",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1185,
+                "cold_prefill_tps": 1633.6,
+                "cold_prefill_ttft_s": 0.73,
+                "range": {
+                  "cold_prefill_tps": [
+                    1633.0,
+                    1634.3
+                  ],
+                  "cold_prefill_ttft_s": [
+                    0.73,
+                    0.73
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 79672,
+                "cold_prefill_tps": 4379.6,
+                "cold_prefill_ttft_s": 18.19,
+                "range": {
+                  "cold_prefill_tps": [
+                    4361.8,
+                    4397.4
+                  ],
+                  "cold_prefill_ttft_s": [
+                    18.12,
+                    18.27
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 161333,
+                "cold_prefill_tps": 4336.3,
+                "cold_prefill_ttft_s": 37.21,
+                "range": {
+                  "cold_prefill_tps": [
+                    4335.2,
+                    4337.5
+                  ],
+                  "cold_prefill_ttft_s": [
+                    37.2,
+                    37.22
+                  ]
+                }
+              }
+            ]
+          },
+          "Opt-in A8": {
+            "sublabel": "KQ_NAX_PREFILL_A8=1",
+            "opt_in": true,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1185,
+                "cold_prefill_tps": 1691.1,
+                "cold_prefill_ttft_s": 0.7,
+                "range": {
+                  "cold_prefill_tps": [
+                    1689.8,
+                    1692.3
+                  ],
+                  "cold_prefill_ttft_s": [
+                    0.7,
+                    0.7
+                  ]
+                },
+                "lift_vs_default_pct": 3.5
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 79672,
+                "cold_prefill_tps": 4648.0,
+                "cold_prefill_ttft_s": 17.14,
+                "range": {
+                  "cold_prefill_tps": [
+                    4633.5,
+                    4662.5
+                  ],
+                  "cold_prefill_ttft_s": [
+                    17.09,
+                    17.19
+                  ]
+                },
+                "lift_vs_default_pct": 6.1
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 161333,
+                "cold_prefill_tps": 4590.2,
+                "cold_prefill_ttft_s": 35.15,
+                "range": {
+                  "cold_prefill_tps": [
+                    4585.6,
+                    4594.8
+                  ],
+                  "cold_prefill_ttft_s": [
+                    35.11,
+                    35.18
+                  ]
+                },
+                "lift_vs_default_pct": 5.9
+              }
+            ]
+          },
+          "Opt-in A8 + 8k": {
+            "sublabel": "A8 + PREFILL_STEP=8192",
+            "opt_in": true,
+            "rows": [
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 82720,
+                "cold_prefill_tps": 4747.5,
+                "cold_prefill_ttft_s": 17.42,
+                "range": {
+                  "cold_prefill_tps": [
+                    4744.2,
+                    4750.7
+                  ],
+                  "cold_prefill_ttft_s": [
+                    17.41,
+                    17.44
+                  ]
+                },
+                "lift_vs_default_pct": 8.4
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 167429,
+                "cold_prefill_tps": 4727.3,
+                "cold_prefill_ttft_s": 35.42,
+                "range": {
+                  "cold_prefill_tps": [
+                    4722.5,
+                    4732.2
+                  ],
+                  "cold_prefill_ttft_s": [
+                    35.38,
+                    35.45
+                  ]
+                },
+                "lift_vs_default_pct": 9.0
+              }
+            ]
+          }
+        }
+      },
+      "c1_decode": {
+        "title": "Single-stream c=1 decode",
+        "subnote": "rec (bar), greedy (diamond), opt-in +% vs default",
+        "order": [
+          "Plain",
+          "DSpark (default)",
+          "DSpark (opt-in)"
+        ],
+        "series": {
+          "Plain": {
+            "sublabel": "no drafter",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1095,
+                "c1_rec_tps": 63.0,
+                "n_rec": 10,
+                "range": {
+                  "c1_rec_tps": [
+                    62.7,
+                    63.2
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 73576,
+                "c1_rec_tps": 61.3,
+                "n_rec": 10,
+                "range": {
+                  "c1_rec_tps": [
+                    61.1,
+                    61.4
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 149141,
+                "c1_rec_tps": 60.0,
+                "n_rec": 10,
+                "range": {
+                  "c1_rec_tps": [
+                    59.7,
+                    60.2
+                  ]
+                }
+              }
+            ],
+            "short_general": {
+              "prompt_tokens_range": [
+                74,
+                86
+              ],
+              "c1_rec_tps": 65.1,
+              "n_rec": 10,
+              "range": {
+                "c1_rec_tps": [
+                  64.9,
+                  65.4
+                ]
+              }
+            }
+          },
+          "DSpark (default)": {
+            "sublabel": "Q8_0, lossless",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1080,
+                "c1_rec_tps": 97.3,
+                "n_rec": 10,
+                "range": {
+                  "c1_rec_tps": [
+                    87.0,
+                    113.1
+                  ],
+                  "c1_greedy_tps": [
+                    94.3,
+                    120.7
+                  ]
+                },
+                "c1_rec_accept": 1.86,
+                "c1_greedy_tps": 104.1,
+                "n_greedy": 6,
+                "c1_greedy_accept": 2.03,
+                "lift_vs_plain_pct": 54.5
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 72560,
+                "c1_rec_tps": 98.3,
+                "n_rec": 10,
+                "range": {
+                  "c1_rec_tps": [
+                    85.5,
+                    104.5
+                  ],
+                  "c1_greedy_tps": [
+                    92.3,
+                    106.5
+                  ]
+                },
+                "c1_rec_accept": 1.86,
+                "c1_greedy_tps": 100.6,
+                "n_greedy": 4,
+                "c1_greedy_accept": 1.92,
+                "lift_vs_plain_pct": 60.5
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 147109,
+                "c1_rec_tps": 92.5,
+                "n_rec": 10,
+                "range": {
+                  "c1_rec_tps": [
+                    82.6,
+                    102.3
+                  ],
+                  "c1_greedy_tps": [
+                    93.0,
+                    114.5
+                  ]
+                },
+                "c1_rec_accept": 1.79,
+                "c1_greedy_tps": 99.4,
+                "n_greedy": 4,
+                "c1_greedy_accept": 1.97,
+                "lift_vs_plain_pct": 54.1
+              }
+            ],
+            "short_general": {
+              "prompt_tokens_range": [
+                73,
+                85
+              ],
+              "c1_rec_tps": 94.4,
+              "n_rec": 10,
+              "range": {
+                "c1_rec_tps": [
+                  84.5,
+                  115.8
+                ]
+              },
+              "c1_rec_accept": 1.79
+            }
+          },
+          "DSpark (opt-in)": {
+            "sublabel": "--typical-accept 0.15",
+            "opt_in": true,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1125,
+                "c1_rec_tps": 107.4,
+                "n_rec": 10,
+                "range": {
+                  "c1_rec_tps": [
+                    91.3,
+                    121.8
+                  ]
+                },
+                "c1_rec_accept": 2.12,
+                "lift_vs_plain_pct": 70.4,
+                "lift_vs_default_pct": 10.3
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 75608,
+                "c1_rec_tps": 111.5,
+                "n_rec": 10,
+                "range": {
+                  "c1_rec_tps": [
+                    97.6,
+                    125.2
+                  ]
+                },
+                "c1_rec_accept": 2.3,
+                "lift_vs_plain_pct": 82.0,
+                "lift_vs_default_pct": 13.4
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 153205,
+                "c1_rec_tps": 111.6,
+                "n_rec": 10,
+                "range": {
+                  "c1_rec_tps": [
+                    92.0,
+                    121.8
+                  ]
+                },
+                "c1_rec_accept": 2.3,
+                "lift_vs_plain_pct": 86.1,
+                "lift_vs_default_pct": 20.7
+              }
+            ],
+            "short_general": {
+              "prompt_tokens_range": [
+                76,
+                88
+              ],
+              "c1_rec_tps": 110.3,
+              "n_rec": 10,
+              "range": {
+                "c1_rec_tps": [
+                  87.1,
+                  131.3
+                ]
+              },
+              "c1_rec_accept": 2.2
+            }
+          }
+        }
+      },
+      "batch_plain": {
+        "title": "Batched plain decode (c=2, c=4, c=8)",
+        "subnote": "settled (bar) and 1.0s peak (diamond)",
+        "order": [
+          "c=2 plain",
+          "c=4 plain",
+          "c=8 plain"
+        ],
+        "series": {
+          "c=2 plain": {
+            "sublabel": "2 streams",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1101,
+                "settled_tps": 93.5,
+                "peak_1s_tps": 96.8,
+                "range": {
+                  "settled_tps": [
+                    93.2,
+                    93.8
+                  ],
+                  "peak_1s_tps": [
+                    96.4,
+                    97.2
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 73582,
+                "settled_tps": 86.9,
+                "peak_1s_tps": 90.1,
+                "range": {
+                  "settled_tps": [
+                    86.9,
+                    87.0
+                  ],
+                  "peak_1s_tps": [
+                    90.0,
+                    90.2
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 149147,
+                "settled_tps": 81.3,
+                "peak_1s_tps": 84.5,
+                "range": {
+                  "settled_tps": [
+                    81.2,
+                    81.5
+                  ],
+                  "peak_1s_tps": [
+                    84.3,
+                    84.7
+                  ]
+                }
+              }
+            ]
+          },
+          "c=4 plain": {
+            "sublabel": "4 streams",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1101,
+                "settled_tps": 142.1,
+                "peak_1s_tps": 150.1,
+                "range": {
+                  "settled_tps": [
+                    141.9,
+                    142.3
+                  ],
+                  "peak_1s_tps": [
+                    148.1,
+                    152.1
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 73582,
+                "settled_tps": 127.0,
+                "peak_1s_tps": 134.7,
+                "range": {
+                  "settled_tps": [
+                    126.5,
+                    127.4
+                  ],
+                  "peak_1s_tps": [
+                    133.0,
+                    136.4
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 149147,
+                "settled_tps": 115.0,
+                "peak_1s_tps": 120.2,
+                "range": {
+                  "settled_tps": [
+                    114.8,
+                    115.2
+                  ],
+                  "peak_1s_tps": [
+                    120.1,
+                    120.4
+                  ]
+                }
+              }
+            ]
+          },
+          "c=8 plain": {
+            "sublabel": "8 streams",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1100,
+                "settled_tps": 215.2,
+                "peak_1s_tps": 232.0,
+                "range": {
+                  "settled_tps": [
+                    214.8,
+                    215.7
+                  ],
+                  "peak_1s_tps": [
+                    232.0,
+                    232.0
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 73581,
+                "settled_tps": 183.3,
+                "peak_1s_tps": 200.2,
+                "range": {
+                  "settled_tps": [
+                    183.1,
+                    183.5
+                  ],
+                  "peak_1s_tps": [
+                    200.0,
+                    200.4
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 149146,
+                "settled_tps": 152.6,
+                "peak_1s_tps": 168.0,
+                "range": {
+                  "settled_tps": [
+                    152.6,
+                    152.6
+                  ],
+                  "peak_1s_tps": [
+                    168.0,
+                    168.0
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      "batch_dspark": {
+        "title": "Batched DSpark decode (c=2, c=3)",
+        "subnote": "settled (bar) and 1.0s peak (diamond)",
+        "order": [
+          "c=2 DSpark",
+          "c=2 (opt-in)",
+          "c=3 DSpark",
+          "c=3 (opt-in)"
+        ],
+        "series": {
+          "c=2 DSpark": {
+            "sublabel": "default, lossless",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1116,
+                "settled_tps": 105.3,
+                "peak_1s_tps": 127.6,
+                "range": {
+                  "settled_tps": [
+                    95.8,
+                    114.7
+                  ],
+                  "peak_1s_tps": [
+                    113.4,
+                    141.7
+                  ]
+                },
+                "accept": 1.39
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 74598,
+                "settled_tps": 88.5,
+                "peak_1s_tps": 101.4,
+                "range": {
+                  "settled_tps": [
+                    87.6,
+                    89.4
+                  ],
+                  "peak_1s_tps": [
+                    99.5,
+                    103.2
+                  ]
+                },
+                "accept": 1.42
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 151179,
+                "settled_tps": 81.4,
+                "peak_1s_tps": 98.4,
+                "range": {
+                  "settled_tps": [
+                    80.6,
+                    82.1
+                  ],
+                  "peak_1s_tps": [
+                    91.7,
+                    105.2
+                  ]
+                },
+                "accept": 1.72
+              }
+            ]
+          },
+          "c=2 (opt-in)": {
+            "sublabel": "--typical-accept 0.15",
+            "opt_in": true,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1161,
+                "settled_tps": 95.2,
+                "peak_1s_tps": 106.5,
+                "range": {
+                  "settled_tps": [
+                    94.0,
+                    96.3
+                  ],
+                  "peak_1s_tps": [
+                    102.0,
+                    111.0
+                  ]
+                },
+                "accept": 1.28
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 77646,
+                "settled_tps": 91.3,
+                "peak_1s_tps": 115.6,
+                "range": {
+                  "settled_tps": [
+                    87.6,
+                    95.0
+                  ],
+                  "peak_1s_tps": [
+                    103.2,
+                    128.0
+                  ]
+                },
+                "accept": 1.8
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 157275,
+                "settled_tps": 80.7,
+                "peak_1s_tps": 88.1,
+                "range": {
+                  "settled_tps": [
+                    79.3,
+                    82.1
+                  ],
+                  "peak_1s_tps": [
+                    84.0,
+                    92.2
+                  ]
+                },
+                "accept": 1.83
+              }
+            ]
+          },
+          "c=3 DSpark": {
+            "sublabel": "default, lossless",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1117,
+                "settled_tps": 127.0,
+                "peak_1s_tps": 145.7,
+                "range": {
+                  "settled_tps": [
+                    125.1,
+                    129.0
+                  ],
+                  "peak_1s_tps": [
+                    142.3,
+                    149.0
+                  ]
+                },
+                "accept": 0.74
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 74599,
+                "settled_tps": 109.3,
+                "peak_1s_tps": 118.5,
+                "range": {
+                  "settled_tps": [
+                    108.9,
+                    109.7
+                  ],
+                  "peak_1s_tps": [
+                    117.6,
+                    119.3
+                  ]
+                },
+                "accept": 0.96
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 151180,
+                "settled_tps": 100.8,
+                "peak_1s_tps": 106.9,
+                "range": {
+                  "settled_tps": [
+                    98.9,
+                    102.7
+                  ],
+                  "peak_1s_tps": [
+                    105.6,
+                    108.3
+                  ]
+                },
+                "accept": 0.91
+              }
+            ]
+          },
+          "c=3 (opt-in)": {
+            "sublabel": "--typical-accept 0.15",
+            "opt_in": true,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1162,
+                "settled_tps": 124.1,
+                "peak_1s_tps": 139.7,
+                "range": {
+                  "settled_tps": [
+                    122.1,
+                    126.1
+                  ],
+                  "peak_1s_tps": [
+                    137.2,
+                    142.2
+                  ]
+                },
+                "accept": 0.71
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 77647,
+                "settled_tps": 108.2,
+                "peak_1s_tps": 113.6,
+                "range": {
+                  "settled_tps": [
+                    108.2,
+                    108.2
+                  ],
+                  "peak_1s_tps": [
+                    113.3,
+                    114.0
+                  ]
+                },
+                "accept": 0.99
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 157276,
+                "settled_tps": 99.5,
+                "peak_1s_tps": 106.2,
+                "range": {
+                  "settled_tps": [
+                    98.0,
+                    101.0
+                  ],
+                  "peak_1s_tps": [
+                    104.1,
+                    108.3
+                  ]
+                },
+                "accept": 1.04
+              }
+            ]
+          }
+        }
+      }
+    }
   }
 }

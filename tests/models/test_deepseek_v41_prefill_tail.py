@@ -235,7 +235,55 @@ def test_arm_batch_ends_at_the_prompt_or_the_next_checkpoint():
     assert prefill_tail.arm_batch(_Batch(1, 10, depth=5, col=8, done=2)) == 11
     assert prefill_tail.arm_batch(_Batch(2, 10, depth=5)) is None
     assert prefill_tail.arm_batch(_Batch(1, 10, depth=5, draft=object())) is None
+    win_draft = type("_WinDraft", (), {"hidden_capture_limit": 4})()
+    b_win = _Batch(1, 10, depth=5, draft=win_draft)
+    assert prefill_tail.arm_batch(b_win) == 15
+    assert b_win.prompt_cache[0]._gmlx_prefill_keep == 5
     assert prefill_tail.arm_prefill_tail([], 4) is None
+
+
+def test_armed_chunks_with_capture_layers_match_full_pass():
+    """A window-limited drafter (keep > 1 with capture_layers in the tail)
+    skips early tail layers on leading chunks and matches the full pass on
+    every captured trailing row and the final logits."""
+    tm = _model_module()
+    mx.random.seed(0)
+    model = tm._randomized(tm.Model(tm._args()))
+    chunks = (8, 8, 8, 6)
+    cap_layers = (4, 5)
+    keep = 5
+
+    def run(arm):
+        cache = model.make_cache()
+        outs, caps_all, pos = [], [], 0
+        for i, n in enumerate(chunks):
+            if arm and i == 0:
+                prefill_tail.arm_prefill_tail(cache, _PROMPT.shape[1], keep=keep)
+            out, caps = model.model(
+                _PROMPT[:, pos:pos + n], cache=cache, capture_layers=cap_layers
+            )
+            mx.eval(out, caps, [c.state for c in cache])
+            outs.append(out)
+            caps_all.append(caps)
+            pos += n
+        full_out = mx.concatenate(outs, axis=1)
+        full_caps = [
+            mx.concatenate([c[k] for c in caps_all], axis=1)
+            for k in range(len(cap_layers))
+        ]
+        step = model(mx.array([[33]]), cache=cache)
+        mx.eval(full_out, full_caps, step)
+        return outs, full_out, full_caps, step
+
+    _, full_out, full_caps, full_step = run(False)
+    tail_outs, tail_out, tail_caps, tail_step = run(True)
+    # Leading chunks emit zero rows at the last layer; trailing keep rows match.
+    assert tail_outs[0].shape[1] == 0
+    assert tail_out.shape[1] >= keep
+    assert _same(full_out[:, -keep:], tail_out[:, -keep:])
+    for a, b in zip(full_caps, tail_caps):
+        assert _same(a[:, -keep:], b[:, -keep:])
+    assert _same(full_step, tail_step)
 
 
 def test_a_prefill_left_after_a_tail_chunk_passes_nothing_to_the_next():

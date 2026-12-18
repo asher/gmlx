@@ -18,6 +18,7 @@ in [a JSON file](benchmarks.json), and the
 - [Model provenance](#model-provenance)
 - [Per-model detail](#per-model-detail)
 - [Qwen4-35B-A3B on M5 Ultra](#qwen4-35b-a3b-on-m5-ultra)
+- [DeepSeek-V4.1-Flash-1214 on M5 Ultra](#deepseek-v41-flash-1214-on-m5-ultra)
 - [Image generation](#image-generation)
 - [Serving measurements](#serving-measurements)
 - [KV cache fidelity](#kv-cache-fidelity)
@@ -495,6 +496,113 @@ window for the peak column.
 | UD-Q8_K_XL | 1k | 520.4 (517.6-523.2) | 536.4 (536-536.7) | 758.9 (757.5-760.3) | 808.1 (800.2-816) |
 | UD-Q8_K_XL | 64k | 476.7 (475-478.5) | 484.2 (480.2-488.2) | 594 (592.2-595.8) | 624.1 (624-624.1) |
 | UD-Q8_K_XL | 128k | 449.3 (443.1-455.4) | 472.3 (472.2-472.4) | 672.6 (671.3-674) | 699.9 (695.3-704.5) |
+
+## DeepSeek-V4.1-Flash-1214 on M5 Ultra
+
+DeepSeek-V4.1-Flash-1214 (`UD-Q2_K_XL`) with its `Q8_0` DSpark drafter was
+measured through the HTTP SSE API on an Apple M5 Ultra. Every cell lives in
+[benchmarks.json](benchmarks.json) under `deepseek_v41_flash_1214_m5_ultra`
+and renders through `bench/plot-bench.py mode-matrix`.
+
+| Item | Setting |
+|---|---|
+| Hardware | Apple M5 Ultra with 256 GB of unified memory (Mac Studio). |
+| Builds | gmlx `0.5.13+aecb3cf73` (cold prefill, DSpark batch) and `+689c5ebb7` (`c=1`, plain batch), kq `0.6.0+25022e1`, mlx `0.32.5`. |
+| Placement | 185.9 GiB GPU-resident weights, 125.9 GiB engram tables offloaded to disk via read-ahead `pread`, 7.4 GiB DSpark drafter. |
+| Rounds | Two mirrored rounds (forward arm order in round 0, reversed in round 1), decode batch 8 (DSpark up to 3 concurrent streams). |
+| Prompt corpus | Synthetic technical prefix corpus with coding task tails through the chat template, plus five short general prompts, EOS ignored. |
+| Sampling | Recommended (temperature 1.0, top-p 0.95) and greedy (temperature 0.0). |
+| Cold prefill | Single stream, prompt cache off, no drafter, 512-token warmup, greedy, 16 output tokens. Default plus opt-in A8 and 8192-step arms. |
+| Single-stream decode | Warm prefixes at 1k, 64k and 128k (192, 160 and 128 output tokens) plus short general prompts. Plain, default DSpark and opt-in typical-accept. |
+| Batched decode | Pre-warmed prefixes at 1k, 64k and 128k, recommended sampling, 256 output tokens per stream. Plain at c=2, 4, 8 and DSpark at c=2, 3. |
+
+The overview chart compares cold prefill, single-stream decode and batched
+plain and DSpark decode across 1k, 64k and 128k depths. Opt-in rows
+(`KQ_NAX_PREFILL_A8=1`, `GMLX_DS41_PREFILL_STEP=8192` and
+`--typical-accept 0.15`) are off by default and labeled directly on the chart.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/perf/deepseek-v41-flash-1214-m5-ultra-overview-dark.svg">
+  <img src="assets/perf/deepseek-v41-flash-1214-m5-ultra-overview.svg" alt="DeepSeek-V4.1-Flash-1214 UD-Q2_K_XL on M5 Ultra overview across cold prefill, single-stream decode with opt-in DSpark gains, and batched plain and DSpark decode">
+</picture>
+
+### DeepSeek-V4.1-Flash-1214 files
+
+| Role | Size | GGUF file | Source |
+|---|--:|---|---|
+| Base (`UD-Q2_K_XL`) | 311.8 GiB (185.9 GiB GPU) | `DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf` | [HF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) |
+| DSpark drafter (`Q8_0`) | 7.4 GiB | `dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf` | [HF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) |
+
+### DeepSeek-V4.1-Flash-1214 cold prefill
+
+Median cold prefill tokens per second with prompt caching disabled (lowest and
+highest sample in parentheses) and median 128k time to first token. Default
+BF16 and opt-in A8 used identical prompts of 1,185, 79,672 and 161,333 tokens.
+The opt-in A8 plus 8192-step arm used prompts of 82,720 and 167,429 tokens
+(prompts below 4,096 tokens do not use 8192-token chunks), which accounts for
+its slightly longer 128k wall time despite higher throughput.
+
+| Mode | Flags / env | 1k | 64k | 128k | 128k TTFT |
+|---|---|--:|--:|--:|--:|
+| Default (BF16) | none (default) | 1633.6 (1633.0-1634.3) | 4379.6 (4361.8-4397.4) | 4336.3 (4335.2-4337.5) | 37.21 s |
+| Opt-in A8 | `KQ_NAX_PREFILL_A8=1` | 1691.1 (1689.8-1692.3) | 4648.0 (4633.5-4662.5) | 4590.2 (4585.6-4594.8) | 35.15 s |
+| Opt-in A8 + 8k | `KQ_NAX_PREFILL_A8=1`, `GMLX_DS41_PREFILL_STEP=8192` | - | 4747.5 (4744.2-4750.7) | 4727.3 (4722.5-4732.2) | 35.42 s |
+
+### DeepSeek-V4.1-Flash-1214 single-stream decode
+
+Median decode tokens per second on a single stream (lowest and highest sample
+in parentheses) across plain decoding, lossless default DSpark and opt-in
+DSpark with `--typical-accept 0.15` (relaxed acceptance, off by default).
+Recommended sampling (temperature 1.0, top-p 0.95) ran five prompts per round
+(n=10), and greedy ran three coding prompts per round at 1k (n=6) and two at
+64k and 128k (n=4). On the short general prompts (73-88 input tokens, 192
+output tokens, n=10), plain decode reached 65.1 (64.9-65.4) tok/s, default
+DSpark reached 94.4 (84.5-115.8) tok/s (mean 1.79 accepted tokens per round)
+and opt-in `--typical-accept 0.15` reached 110.3 (87.1-131.3) tok/s (mean 2.20
+accepted tokens per round).
+
+| Depth | Plain rec | DSpark default rec | DSpark default greedy | DSpark opt-in rec (`--typical-accept 0.15`) | Opt-in lift (vs plain / default) |
+|---|--:|--:|--:|--:|--:|
+| 1k (1,076-1,127 tok) | 63.0 (62.7-63.2) | 97.3 (87.0-113.1) | 104.1 (94.3-120.7) | 107.4 (91.3-121.8) | +70.4% / +10.3% |
+| 64k (72,556-75,610 tok) | 61.3 (61.1-61.4) | 98.3 (85.5-104.5) | 100.6 (92.3-106.5) | 111.5 (97.6-125.2) | +82.0% / +13.4% |
+| 128k (147,105-153,207 tok) | 60.0 (59.7-60.2) | 92.5 (82.6-102.3) | 99.4 (93.0-114.5) | 111.6 (92.0-121.8) | +86.1% / +20.7% |
+
+### DeepSeek-V4.1-Flash-1214 batched decode
+
+Aggregate decode tokens per second across all active streams during full
+overlap, using the same settled window `(max(t_first)+0.5s, min(t_last)]` and
+1.0 s rolling peak metric as the Qwen4-35B-A3B section above (lowest and
+highest round in parentheses).
+
+Plain batched decode (no drafter, temperature 1.0, top-p 0.95, 256 output
+tokens per stream):
+
+| Depth | c=2 settled | c=2 peak | c=4 settled | c=4 peak | c=8 settled | c=8 peak |
+|---|--:|--:|--:|--:|--:|--:|
+| 1k | 93.5 (93.2-93.8) | 96.8 (96.4-97.2) | 142.1 (141.9-142.3) | 150.1 (148.1-152.1) | 215.2 (214.8-215.7) | 232.0 (232.0-232.0) |
+| 64k | 86.9 (86.9-87.0) | 90.1 (90.0-90.2) | 127.0 (126.5-127.4) | 134.7 (133.0-136.4) | 183.3 (183.1-183.5) | 200.2 (200.0-200.4) |
+| 128k | 81.3 (81.2-81.5) | 84.5 (84.3-84.7) | 115.0 (114.8-115.2) | 120.2 (120.1-120.4) | 152.6 (152.6-152.6) | 168.0 (168.0-168.0) |
+
+Batched DSpark decode (up to 3 concurrent streams, temperature 1.0, top-p
+0.95, 256 output tokens per stream). At `c=2` and `c=3`, batched verification
+uses narrower draft blocks than single-stream decode, so opt-in
+`--typical-accept 0.15` delivers its largest gain at `c=1` and stays close to
+lossless default DSpark in multi-stream batches.
+
+| Mode | Depth | Settled | 1.0 s peak | Mean accepted / round |
+|---|---|--:|--:|--:|
+| c=2 DSpark (default, lossless) | 1k | 105.3 (95.8-114.7) | 127.6 (113.4-141.7) | 1.39 |
+| c=2 DSpark (opt-in `--typical-accept 0.15`) | 1k | 95.2 (94.0-96.3) | 106.5 (102.0-111.0) | 1.28 |
+| c=3 DSpark (default, lossless) | 1k | 127.0 (125.1-129.0) | 145.7 (142.3-149.0) | 0.74 |
+| c=3 DSpark (opt-in `--typical-accept 0.15`) | 1k | 124.1 (122.1-126.1) | 139.7 (137.2-142.2) | 0.71 |
+| c=2 DSpark (default, lossless) | 64k | 88.5 (87.6-89.4) | 101.4 (99.5-103.2) | 1.42 |
+| c=2 DSpark (opt-in `--typical-accept 0.15`) | 64k | 91.3 (87.6-95.0) | 115.6 (103.2-128.0) | 1.80 |
+| c=3 DSpark (default, lossless) | 64k | 109.3 (108.9-109.7) | 118.5 (117.6-119.3) | 0.96 |
+| c=3 DSpark (opt-in `--typical-accept 0.15`) | 64k | 108.2 (108.2-108.2) | 113.6 (113.3-114.0) | 0.99 |
+| c=2 DSpark (default, lossless) | 128k | 81.4 (80.6-82.1) | 98.4 (91.7-105.2) | 1.72 |
+| c=2 DSpark (opt-in `--typical-accept 0.15`) | 128k | 80.7 (79.3-82.1) | 88.1 (84.0-92.2) | 1.83 |
+| c=3 DSpark (default, lossless) | 128k | 100.8 (98.9-102.7) | 106.9 (105.6-108.3) | 0.91 |
+| c=3 DSpark (opt-in `--typical-accept 0.15`) | 128k | 99.5 (98.0-101.0) | 106.2 (104.1-108.3) | 1.04 |
 
 ## Image generation
 

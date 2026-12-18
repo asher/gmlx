@@ -108,11 +108,15 @@ def _owned_pair(keys: mx.array, values: mx.array):
     array. K-eq-V layers keep their single shared array.
 
     ``mx.contiguous`` can share the buffer of an input that is already
-    contiguous. That stays safe: an mlx in-place write donates only a
-    buffer nothing else shares, so a shared one is copied first, and the
-    in-place KV append (gmlx/cache/kv_append.py) writes only rows past
-    every stored view. test_restore_does_not_alias_stored_entry and
-    test_stored_entry_survives_continued_live_decode pin it."""
+    contiguous. That stays safe for two reasons: an mlx slice write donates
+    only a buffer nothing else shares, and the in-place KV append
+    (gmlx/cache/kv_append.py) writes either past ``_kv_hw`` on linear caches
+    or into a ring slot only while ``ring_owned(c, c.keys)`` holds. Because
+    ``RotatingKVCache.state`` does not drop ring ownership on read, every
+    snapshot and restore path must call ``release_ring(c)`` before exposing
+    or rebinding ring buffers so later records steps cannot overwrite a
+    stored prefix. ``test_restore_does_not_alias_stored_entry`` and
+    ``test_stored_entry_survives_continued_live_decode`` pin it."""
     k = mx.contiguous(keys)
     v = k if values is keys else mx.contiguous(values)
     return k, v
@@ -136,6 +140,8 @@ def _snapshot_entry(c: Any) -> Any:
         # setitem-mutates the live region buffers.
         state = tuple(mx.contiguous(a) for a in c.state)
         return (_KVARN_TAG, state, c.meta_state)
+    from .kv_append import release_ring
+    release_ring(c)
     state = c.state
     if isinstance(state[0], (tuple, list)):
         # Quantized KV (spec KV_BITS path): a (packed, scales, biases)
@@ -212,6 +218,8 @@ def _restore_entry(c: Any, snap: Any) -> None:
         c.state = tuple(mx.contiguous(a) for a in state)
         return
     keys, values, offset, _idx = snap
+    from .kv_append import release_ring
+    release_ring(c)
     c.keys, c.values = _owned_pair(keys, values)
     c.offset = offset
     if hasattr(c, "_idx"):

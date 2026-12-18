@@ -999,7 +999,8 @@ def test_a_sidecar_the_model_cannot_take_stays_out_of_its_entry(
         sidecar = _nextn_sidecar(mtp / "mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf",
                                  "qwen4exp", n_embd=2048 if gate == "width" else 4096)
     assert disc.classify_gguf(target).decision is (gate == "decision")
-    assert disc.companion_drafter("qwen4_exp", target) == sidecar
+    assert disc.companion_drafter("qwen4_exp", target) == (
+        None if gate in ("width", "container") else sidecar)
     assert _entry(_scan(quant), target) == (False, False, None)
     known = {target: ModelCfg(id="fn-iq4", path=target)}
     stats = {}
@@ -2201,7 +2202,8 @@ def test_header_meta_reads_and_memoizes(_hm, tmp_path):
     assert meta == {"arch": "gemma4", "name": "Gemma 4 12B It",
                     "kind": "model", "mtp": False, "sampling": {},
                     "drafter_kind": None, "declared": [],
-                    "speech_checkpoint": None, "decision": False}
+                    "speech_checkpoint": None, "decision": False,
+                    "n_embd": None, "container": None}
     disc.header_meta(str(f))
     assert _hm["n"] == 1                         # second hit is the memo
 
@@ -3089,3 +3091,236 @@ def test_the_cli_reads_a_qwen4_head_off_the_tensors(tmp_path, head):
 
     path = _qwen4_file(tmp_path / "Qwen4-35B-A3B-Q4_K_M.gguf", head)
     assert _has_native_mtp_head(path) is head
+
+
+def _mini_gguf(path, arch, tensors, *, ints=(), strings=()):
+    import numpy as np
+    from gguf import GGUFWriter
+
+    w = GGUFWriter(str(path), arch)
+    for k, v in ints:
+        w.add_uint32(k, v)
+    for k, v in strings:
+        w.add_string(k, v)
+    for name, shape in tensors:
+        w.add_tensor(name, np.zeros(shape, dtype=np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+def test_companion_drafter_rejects_unfit_containers_widths_and_families(
+        tmp_path, monkeypatch):
+    """companion_drafter checks container, hidden width (including norm-tensor
+    fallback on deepseek4-dspark sidecars), and declared family before picking
+    a neighbouring drafter, so an unrelated drafter leaves the model plain."""
+    from types import SimpleNamespace
+    from gmlx.commands import cli
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(disc, "_HEADER_MEMO", {})
+    monkeypatch.setattr(disc, "_HEADER_DISK", None)
+
+    # 1. V4.1 beside a Qwen3.5 DFlash 2 drafter (wrong container and width,
+    #    and wrong container even at matching width): stays plain.
+    d1 = tmp_path / "v41_dflash2"
+    d1.mkdir()
+    t1 = _mini_gguf(
+        d1 / "DeepSeek-V4.1-Flash.gguf", "deepseek41",
+        [("token_embd.weight", (4, 4))],
+        ints=[("deepseek41.embedding_length", 5120)],
+        strings=[("general.basename", "DeepSeek-V4.1-Flash"),
+                 ("general.size_label", "748B-A16B")],
+    )
+    _mini_gguf(
+        d1 / "Qwen3.5-DFlash2.gguf", "dflash",
+        [("blk.0.attn_q.weight", (4, 4)),
+         ("selector_hidden.weight", (4, 4))],
+        ints=[("dflash.embedding_length", 5120)],
+    )
+    assert disc.companion_drafter("deepseek_v41", t1) is None
+    assert cli.resolve_speculative(SimpleNamespace(gguf=t1), t1) == (False, "")
+
+    # 2. V4 beside a DFlash 2 drafter: also stays plain.
+    d2 = tmp_path / "v4_dflash2"
+    d2.mkdir()
+    t2 = _mini_gguf(
+        d2 / "DeepSeek-V4-Flash.gguf", "deepseek4",
+        [("token_embd.weight", (4, 4))],
+        ints=[("deepseek4.embedding_length", 4096)],
+    )
+    _mini_gguf(
+        d2 / "Qwen3.5-DFlash2.gguf", "dflash",
+        [("blk.0.attn_q.weight", (4, 4)),
+         ("selector_hidden.weight", (4, 4))],
+        ints=[("dflash.embedding_length", 4096)],
+    )
+    assert disc.companion_drafter("deepseek_v4", t2) is None
+
+    # 3. V4.1 beside a V4-Flash DSpark sidecar in both layouts:
+    #    (a) dflash container with embedding_length=4096,
+    #    (b) deepseek4-dspark sidecar with no embedding_length KV and 4096 norm,
+    #    (c) dflash container with matching 5120 width but DeepSeek-V4-Flash base.
+    d3 = tmp_path / "v41_v4_sidecars"
+    d3.mkdir()
+    t3 = _mini_gguf(
+        d3 / "DeepSeek-V4.1-Flash-1214.gguf", "deepseek41",
+        [("token_embd.weight", (4, 4))],
+        ints=[("deepseek41.embedding_length", 5120)],
+        strings=[("general.basename", "DeepSeek-V4.1-Flash"),
+                 ("general.size_label", "748B-A16B"),
+                 ("general.base_model.0.name", "DeepSeek V4.1 Flash 1214")],
+    )
+    _mini_gguf(
+        d3 / "a-v4-dflash.gguf", "dflash",
+        [("output_hc_fn", (4, 4)), ("enc.output_norm.weight", (4096,))],
+        ints=[("dflash.embedding_length", 4096)],
+    )
+    v4_native = _mini_gguf(
+        d3 / "b-v4-native.gguf", "deepseek4-dspark",
+        [("mtp.0.main_norm.weight", (4096,))],
+    )
+    _mini_gguf(
+        d3 / "c-v4-same-width.gguf", "dflash",
+        [("output_hc_fn", (4, 4)), ("enc.output_norm.weight", (5120,))],
+        ints=[("dflash.embedding_length", 5120)],
+        strings=[("general.basename", "DeepSeek-V4-Flash"),
+                 ("general.size_label", "128x742M")],
+    )
+    assert disc.companion_drafter("deepseek_v41", t3) is None
+
+    # A V4 target (width 4096) in the same folder still picks the 4096 V4 sidecar.
+    t3_v4 = _mini_gguf(
+        d3 / "DeepSeek-V4-Flash.gguf", "deepseek4",
+        [("token_embd.weight", (4, 4))],
+        ints=[("deepseek4.embedding_length", 4096)],
+    )
+    assert disc.companion_drafter("deepseek_v4", t3_v4) == v4_native
+
+    # 4. Adding a fitting V4.1 DSpark sidecar after an earlier-sorting DFlash 2
+    #    file skips the DFlash 2 file and selects the fitting DSpark sidecar.
+    d4 = tmp_path / "v41_mixed"
+    d4.mkdir()
+    t4 = _mini_gguf(
+        d4 / "DeepSeek-V4.1-Flash-1214.gguf", "deepseek41",
+        [("token_embd.weight", (4, 4))],
+        ints=[("deepseek41.embedding_length", 5120)],
+        strings=[("general.basename", "DeepSeek-V4.1-Flash"),
+                 ("general.size_label", "748B-A16B"),
+                 ("general.base_model.0.name", "DeepSeek V4.1 Flash 1214")],
+    )
+    _mini_gguf(
+        d4 / "aaa-Qwen3.5-DFlash2.gguf", "dflash",
+        [("blk.0.attn_q.weight", (4, 4)),
+         ("selector_hidden.weight", (4, 4))],
+        ints=[("dflash.embedding_length", 5120)],
+    )
+    good = _mini_gguf(
+        d4 / "zzz-dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", "dflash",
+        [("output_hc_fn", (4, 4)), ("enc.output_norm.weight", (5120,))],
+        ints=[("dflash.embedding_length", 5120)],
+        strings=[("general.basename", "DeepSeek-V4.1-Flash"),
+                 ("general.size_label", "128x742M")],
+    )
+    assert disc.companion_drafter("deepseek_v41", t4) == good
+
+    # 5. Reload n_embd (including norm-probed deepseek4-dspark) and container
+    #    from the v9 disk cache in a fresh process state.
+    disc._HEADER_MEMO.clear()
+    disc._HEADER_DISK = None
+    assert disc.header_meta(v4_native)["n_embd"] == 4096
+    assert disc.header_meta(good)["container"] == "dspark"
+    assert disc.companion_drafter("deepseek_v41", t3) is None
+    assert disc.companion_drafter("deepseek_v41", t4) == good
+
+    # 6. Marked sibling repo bypasses the declared-id veto while still enforcing
+    #    container and width checks (matching _drafter_targets).
+    sib_t_dir = tmp_path / "openbmb__MiniCPM-V-4.7-35B-A3B-gguf"
+    sib_d_dir = tmp_path / "openbmb__MiniCPM-V-4.7-35B-A3B-DSpark-gguf"
+    sib_t_dir.mkdir()
+    sib_d_dir.mkdir()
+    sib_t = _mini_gguf(
+        sib_t_dir / "MiniCPM-V-4_7-35B-A3B.gguf", "qwen35moe",
+        [("token_embd.weight", (4, 4))],
+        ints=[("qwen35moe.embedding_length", 2048)],
+        strings=[("general.basename", "MiniCPM-V-4_7"),
+                 ("general.size_label", "35B-A3B")],
+    )
+    sib_d = _mini_gguf(
+        sib_d_dir / "dspark-MiniCPM-V-4.7-35B-A3B-Q8_0.gguf", "dflash",
+        [("markov_w1.weight", (4, 4))],
+        ints=[("dflash.embedding_length", 2048)],
+        strings=[("general.basename", "MiniCPM-V-4.7"),
+                 ("general.size_label", "318M")],
+    )
+    assert disc.find_sibling_drafter(sib_t, ("dflash",)) == sib_d
+
+
+def test_companion_drafter_uses_resolved_model_type_over_unknown_header_arch(
+        tmp_path, monkeypatch):
+    """When the caller resolves model_type (e.g. --arch with --mtp on a file
+    whose header arch gmlx does not know), companion_drafter checks drafters
+    against that model_type instead of rejecting on the unknown header arch."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(disc, "_HEADER_MEMO", {})
+    monkeypatch.setattr(disc, "_HEADER_DISK", None)
+
+    d1 = tmp_path / "unknown_arch"
+    d1.mkdir()
+    target = _mini_gguf(
+        d1 / "DeepSeek-V4.1-Flash.gguf", "unknown_custom_arch",
+        [("token_embd.weight", (4, 4))],
+        ints=[("unknown_custom_arch.embedding_length", 5120)],
+    )
+    _mini_gguf(
+        d1 / "aaa-Qwen3.5-DFlash2.gguf", "dflash",
+        [("blk.0.attn_q.weight", (4, 4)),
+         ("selector_hidden.weight", (4, 4))],
+        ints=[("dflash.embedding_length", 5120)],
+    )
+    _mini_gguf(
+        d1 / "aab-legacy-nextn.gguf", "deepseek4_mtp_support",
+        [("blk.0.attn_norm.weight", (5120,))],
+    )
+    dspark = _mini_gguf(
+        d1 / "zzz-dspark-DeepSeek-V4.1-Flash-Q8_0.gguf", "dflash",
+        [("output_hc_fn", (4, 4)), ("enc.output_norm.weight", (5120,))],
+        ints=[("dflash.embedding_length", 5120)],
+    )
+
+    assert disc.companion_drafter("deepseek_v41", target) == dspark
+    # Unfit drafter arch (deepseek4_mtp_support) is rejected by drafter_serves_type
+    # even when ranked ahead of dflash or queried alone for model_type.
+    assert disc.find_mtp_companion(
+        target, ("deepseek4_mtp_support", "dflash"),
+        model_type="deepseek_v41") == dspark
+    assert disc.find_mtp_companion(
+        target, ("deepseek4_mtp_support",), model_type="deepseek_v41") is None
+    # Without a caller-supplied model_type, lookup falls back to the header arch.
+    assert disc.find_mtp_companion(target) is None
+
+    # A caller-supplied model_type also overrides a known different header arch.
+    other_target = _mini_gguf(
+        d1 / "Rebadged-Target.gguf", "qwen35",
+        [("token_embd.weight", (4, 4))],
+        ints=[("qwen35.embedding_length", 5120)],
+    )
+    assert disc.companion_drafter("deepseek_v41", other_target) == dspark
+
+    # Headless NextN sidecar lookup also honors model_type over an unknown header.
+    d2 = tmp_path / "headless_unknown"
+    d2.mkdir()
+    h_target = _mini_gguf(
+        d2 / "Super-VL.gguf", "unknown_headless_arch",
+        [("token_embd.weight", (4, 4))],
+        ints=[("unknown_headless_arch.embedding_length", 4096)],
+    )
+    h_sidecar = _mini_gguf(
+        d2 / "mtp-Super-VL.gguf", "nemotron_h_moe",
+        [("blk.51.nextn.eh_proj.weight", (4, 4))],
+        ints=[("nemotron_h_moe.nextn_predict_layers", 1),
+              ("nemotron_h_moe.embedding_length", 4096)],
+    )
+    assert disc.companion_drafter("nemotron_h", h_target) == h_sidecar

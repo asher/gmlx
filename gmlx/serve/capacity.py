@@ -1022,6 +1022,25 @@ def held_table_bytes(gguf_path: str) -> int:
         return 0
 
 
+def pread_table_bytes(gguf_path: str, latched: bool = False,
+                      env=None) -> int:
+    """Bytes of the arch's streamable tables a load of ``gguf_path`` reads
+    from the file instead of mapping (``table_pread.deferred_tables``):
+    oversize or unmappable tables not held in RAM, and on an unflagged load
+    of a read-ahead arch every table deferred to pread. Never reads the
+    stream latch. 0 when the header cannot be read."""
+    try:
+        from gmlx.stream.table_pread import deferred_tables
+
+        shards, arch = _table_shards(gguf_path)
+        if not shards:
+            return 0
+        sources = deferred_tables(shards, arch, latched=latched, env=env)
+        return sum(s.nbytes for s in sources.values())
+    except Exception:
+        return 0
+
+
 def ram_table_bytes(gguf_path: str, latched: bool = False,
                     env=None) -> int:
     """Bytes of the arch's streamable tables a load of ``gguf_path``

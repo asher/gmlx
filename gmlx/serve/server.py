@@ -1901,6 +1901,18 @@ def _add_serve_args(ap: argparse.ArgumentParser) -> None:
                          "--no-stochastic-mtp accepts only exact matches. Same "
                          "as config server.stochastic_mtp; greedy requests "
                          "unaffected.")
+    from gmlx.commands.cli import _parse_typical_accept_flag
+
+    ap.add_argument("--typical-accept", type=_parse_typical_accept_flag,
+                    default=None, metavar="EPS",
+                    help="Relaxed Medusa typical speculative acceptance threshold "
+                         "in [0, 1] for sampled requests (default 0, off and "
+                         "strictly lossless; for example 0.15). Accepts drafts "
+                         "with target probability p(d) >= min(eps, sqrt(eps) * "
+                         "exp(-H(p))) in addition to rejection sampling. Same "
+                         "as config server.typical_accept; a model's own "
+                         "typical_accept key overrides it, and greedy requests "
+                         "are unaffected.")
     ap.add_argument("--gpu-keepwarm", action=argparse.BooleanOptionalAction,
                     default=None,
                     help="Hold GPU clocks up while a streamed model is decoding "
@@ -2276,6 +2288,8 @@ def _bg_serve_args(a, cfg_path) -> list:
     if getattr(a, "stochastic_mtp", None) is not None:
         out.append("--stochastic-mtp" if a.stochastic_mtp
                    else "--no-stochastic-mtp")
+    if getattr(a, "typical_accept", None) is not None:
+        out += ["--typical-accept", str(a.typical_accept)]
     if getattr(a, "chat_template", None):
         ct = a.chat_template
         out += ["--chat-template",
@@ -2912,6 +2926,8 @@ def _overlay_cli_flags(cfg, a) -> None:
         cfg.no_auth = True
     if getattr(a, "hf_cache", False):
         cfg.hf_cache = True
+    if getattr(a, "typical_accept", None) is not None:
+        cfg.typical_accept = a.typical_accept
     if any(getattr(a, k, None) for k in ("stt", "tts", "embeddings", "rerank")):
         from . import embeddings as _emb, rerank as _rr, stt as _stt, tts as _tts
         for key, alias in (("stt", _stt.DEFAULT_STT_ALIAS),
@@ -2981,7 +2997,8 @@ def _dump_cfg_yaml(cfg: ServerCfg) -> str:
                "prefill_step_size", "dtype",
                "decode_prefill_ratio", "prefill_tick_ms",
                "cache_limit_gb", "family_defaults",
-               "stochastic_mtp", "gpu_keepwarm", "stt", "tts", "embeddings",
+               "stochastic_mtp", "typical_accept", "gpu_keepwarm", "stt",
+               "tts", "embeddings",
                "embeddings_mmproj", "rerank", "systemone",
                "defaults", "cache", "assistants", "assistant_allow_remote",
                "image", "video")}
@@ -3393,7 +3410,12 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
         os.environ["GMLX_DRAFT_BLOCK_SIZE"] = str(a.draft_block_size)
     # Startup-only, like the timeout below; a config reload does not
     # re-apply it.
-    from gmlx.spec.speculative import set_stoch_accept, stoch_accept_enabled
+    from gmlx.spec.speculative import (
+        set_stoch_accept,
+        set_typical_accept,
+        stoch_accept_enabled,
+        typical_accept_threshold,
+    )
 
     stoch = getattr(a, "stochastic_mtp", None)
     if stoch is None:
@@ -3403,6 +3425,25 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     if not stoch_accept_enabled():
         print("[server] stochastic MTP acceptance: off (sampled requests "
               "accept only exact matches)")
+    typ = getattr(a, "typical_accept", None)
+    if typ is None:
+        typ = cfg.typical_accept
+    if typ is not None:
+        try:
+            set_typical_accept(typ)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+    else:
+        from gmlx.spec.speculative import _parse_typical_accept_env
+
+        _, typ_warn = _parse_typical_accept_env(mark_warned=True)
+        if typ_warn is not None:
+            print(f"warning: {typ_warn}", file=sys.stderr)
+    eff_typ = typical_accept_threshold()
+    if eff_typ > 0.0:
+        print(f"[server] typical speculative acceptance: eps={eff_typ:g} "
+              "(sampled requests only; greedy stays exact)")
     # Activation dtype: flag > config > exported env. Server-wide because the
     # reason to leave bfloat16 is a property of the GPU, not of a model. Read
     # at each model's load, so setting it here covers every model this server

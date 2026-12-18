@@ -326,11 +326,19 @@ def _down_leaf_class():
     from mlx_kquant.nn import KQuantSwitchLinear
 
     class _StoreDownSwitchLinear(KQuantSwitchLinear):
-        def __call__(self, x, indices, sorted_indices=False, x_rows=None):
+        def __call__(self, x, indices, sorted_indices=False, x_rows=None,
+                     tile_maps=None):
             st = self.__dict__.get("_kq_down_store")
             if st is None:
+                kw = (
+                    {"tile_maps": tile_maps}
+                    if tile_maps is not None
+                    and getattr(KQuantSwitchLinear, "takes_tile_maps", False)
+                    else {}
+                )
                 return super().__call__(
-                    x, indices, sorted_indices=sorted_indices, x_rows=x_rows)
+                    x, indices, sorted_indices=sorted_indices, x_rows=x_rows,
+                    **kw)
             if (not sorted_indices or indices.ndim != 1 or x_rows is not None
                     or x.size != indices.size * x.shape[-1]
                     or mx.default_device() != mx.gpu):
@@ -346,7 +354,12 @@ def _down_leaf_class():
             if idx.dtype != mx.uint32:
                 idx = idx.astype(mx.uint32)
             tr = kq.seg_tile_rows(idx.size, n_exp, xf.shape[-1], d_codec)
-            maps = kq.expert_tile_map(idx, n_exp, tile_rows=tr)
+            key = (n_exp, tr)
+            maps = tile_maps.get(key) if tile_maps is not None else None
+            if maps is None:
+                maps = kq.expert_tile_map(idx, n_exp, tile_rows=tr)
+                if tile_maps is not None:
+                    tile_maps[key] = maps
             y = _kq_store.moe_store_seg(xf, st.d, d_codec, *maps, n_out=d_out,
                                  tile_rows=tr)
             return y[:, None, :]

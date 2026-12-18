@@ -34,7 +34,7 @@ from .host_rows import (HostRow, host_row, int_rows, set_host_row, shift_host_ro
                         sub_rows)
 # gmlx: in-place append and the capacity grid; see gmlx/cache/kv_append.py.
 from .kv_append import (grid_capacity, grow, grow_levers, kv_write, mark_fresh,
-                        release)
+                        mark_ring_own, release, release_ring)
 
 
 def should_quantize_kv_layer(layer_idx: int, num_layers: int) -> bool:
@@ -343,10 +343,12 @@ class _BaseCache:
         into a fresh cache from ``model.make_cache()``. References are returned
         as-is; the caller (adapter) is responsible for any detaching copy.
         """
+        release_ring(self)
         return {"state": self.state, "meta_state": self.meta_state}
 
     def prefix_cache_restore(self, snapshot):
         """Restore a snapshot from :meth:`prefix_cache_snapshot` into ``self``."""
+        release_ring(self)
         self.state = snapshot["state"]
         self.meta_state = snapshot["meta_state"]
 
@@ -879,24 +881,46 @@ def _stash_undo(cache, keys, values, fields) -> None:
     """
     if (2 <= keys.shape[2] <= MTP_UNDO_WIDTH
             and getattr(_UNDO_ARMED, "value", False)):
-        snap = {f: _stash_value(f, getattr(cache, f)) for f in fields}
+        cls = type(cache)
+        snap = {}
+        for f in fields:
+            if isinstance(getattr(cls, f, None), HostRow):
+                # Keep HostRow tuples on the host so rollback avoids
+                # array copies and per-layer .tolist() GPU syncs.
+                snap[f] = host_row(cache, f)
+            else:
+                snap[f] = _stash_value(f, getattr(cache, f))
         cache._mtp_undo = (snap, keys, values)
+        release_ring(cache)
     elif cache._mtp_undo is not None:
         cache._mtp_undo = None
 
 
 def _undo_trim(cache, cls, undo, n) -> int:
-    """Restore the stash of a verify update and replay its kept prefix."""
+    """Restore the stash of a verify update and replay its kept prefix.
+    When ``k > 0`` rows stay, keep the narrowed stash so a second rollback
+    on the same verify lands where one trim of the sum would."""
     snap, keys, values = undo
     k = keys.shape[2] - n
     if k < 0:
         return 0
     for f, v in snap.items():
+        if isinstance(getattr(cls, f, None), HostRow) and isinstance(v, tuple):
+            set_host_row(cache, f, v)
+            continue
+        # Copy array handles when replaying into the cache so a k=1 slice
+        # assignment cannot mutate the handle snap still holds.
+        if k > 0 and isinstance(v, mx.array):
+            v = v.__copy__()
         setattr(cache, f, v)
     if k > 0:
         # The class body, so the replay stashes nothing and no instance
         # recorder sees it.
-        cls.update_and_fetch(cache, keys[..., :k, :], values[..., :k, :])
+        kept_k = keys[..., :k, :]
+        kept_v = values[..., :k, :]
+        cls.update_and_fetch(cache, kept_k, kept_v)
+        cache._mtp_undo = (snap, kept_k, kept_v)
+    else:
         cache._mtp_undo = None
     return n
 
@@ -989,6 +1013,7 @@ class RotatingKVCache(_BaseCache):
             return v[..., : self._idx, :]
 
     def _update_concat(self, keys, values):
+        release_ring(self)
         if self.keys is None:
             self.keys = keys
             self.values = values
@@ -1044,9 +1069,13 @@ class RotatingKVCache(_BaseCache):
         if self._idx == self.max_size:
             self._idx = self.keep
 
-        # Assign
+        # Assign (gmlx: fresh handle so any snapshot holding the old array
+        # keeps its buffer via MLX CoW, then record unsealed ring ownership).
+        self.keys = self.keys.__copy__()
+        self.values = self.values.__copy__()
         self.keys[..., self._idx : self._idx + S, :] = keys
         self.values[..., self._idx : self._idx + S, :] = values
+        mark_ring_own(self, sealed=False)
         self.offset += S
         self._idx += S
 
@@ -1074,6 +1103,7 @@ class RotatingKVCache(_BaseCache):
 
     @state.setter
     def state(self, v):
+        release_ring(self)
         self.keys, self.values = v
 
     @property
@@ -1088,9 +1118,11 @@ class RotatingKVCache(_BaseCache):
         )
 
     def prefix_cache_snapshot(self):
+        release_ring(self)
         return {"state": (self.keys, self.values), "meta_state": self.meta_state}
 
     def prefix_cache_restore(self, snapshot):
+        release_ring(self)
         self.keys, self.values = snapshot["state"]
         self.meta_state = snapshot["meta_state"]
 
@@ -1105,14 +1137,24 @@ class RotatingKVCache(_BaseCache):
             return True
         return self.offset < self.max_size
 
+    def _can_trim(self, n):
+        # gmlx: n-aware trimmability probe for repeatable MTP rollbacks.
+        if n <= 0:
+            return True
+        if self.offset < self.max_size:
+            return n <= self._idx
+        undo = self._mtp_undo
+        return undo is not None and n <= undo[1].shape[2]
+
     def trim(self, n):
+        release_ring(self)
         # gmlx: an armed verify update past a full window is undone from its
         # stash.
         undo = self._mtp_undo
         if undo is not None:
-            self._mtp_undo = None
             if not self.offset < self.max_size:
                 return _undo_trim(self, RotatingKVCache, undo, n)
+            self._mtp_undo = None
         # gmlx: a trim past the write position raises, and a trim through a
         # buffer in temporal order drops the trimmed columns.
         _check_trim_depth(self, n, self.offset)
@@ -2933,6 +2975,7 @@ class BatchRotatingKVCache(_BaseCache):
             self.rotated = False
 
     def _update_concat(self, keys, values):
+        release_ring(self)
         if self.keys is None:
             self.keys = keys
             self.values = values
@@ -3023,9 +3066,13 @@ class BatchRotatingKVCache(_BaseCache):
         if self.rotated:
             shift_host_row(self, "left_padding", -S)
 
-        # Assign
+        # Assign (gmlx: fresh handle so any snapshot holding the old array
+        # keeps its buffer via MLX CoW, then record unsealed ring ownership).
+        self.keys = self.keys.__copy__()
+        self.values = self.values.__copy__()
         self.keys[..., self._idx : self._idx + S, :] = keys
         self.values[..., self._idx : self._idx + S, :] = values
+        mark_ring_own(self, sealed=False)
         self._offset += S
         shift_host_row(self, "offset", S)
         self._idx += S
@@ -3069,6 +3116,7 @@ class BatchRotatingKVCache(_BaseCache):
             self._lengths = mx.array(lengths) + self.offset
 
     def finalize(self):
+        release_ring(self)
         if self._lengths is not None:
             roll = mx.maximum(0, self.offset - self._lengths)
             self.keys = dynamic_roll(self.keys, roll[:, None], axis=2)
@@ -3088,6 +3136,7 @@ class BatchRotatingKVCache(_BaseCache):
 
     @state.setter
     def state(self, v):
+        release_ring(self)
         self.keys, self.values, self.offset, self.left_padding = v
 
     @property
@@ -3111,14 +3160,246 @@ class BatchRotatingKVCache(_BaseCache):
             return True
         return self._offset < self.max_size
 
+    def _can_trim_rows(self, ns):
+        """Per-row trimmability probe for ragged speculative rollback."""
+        ns = [int(n) for n in ns]
+        B = len(host_row(self, "offset"))
+        if len(ns) != B or any(n < 0 for n in ns):
+            return False
+        if all(n == 0 for n in ns):
+            return True
+        undo = self._mtp_undo
+        if undo is not None:
+            if len(undo) == 4:
+                prev_ks = undo[3]
+                return len(prev_ks) == B and all(
+                    pk - n >= 0 for pk, n in zip(prev_ks, ns)
+                )
+            width = undo[1].shape[2]
+            return all(n <= width for n in ns)
+        if self._offset < self.max_size and not self.rotated:
+            off_cur = host_row(self, "offset")
+            return all(n <= self._idx and n <= o for n, o in zip(ns, off_cur))
+        return False
+
+    def _can_trim(self, n):
+        # gmlx: n-aware trimmability probe for repeatable MTP rollbacks.
+        if n <= 0:
+            return True
+        return self._can_trim_rows([int(n)] * len(host_row(self, "offset")))
+
+    def trim_rows(self, ns):
+        """Drop ``ns[i]`` trailing tokens from row ``i`` while preserving each
+        row's full sliding window (repeatable within an armed verify update)."""
+        release_ring(self)
+        ns = [int(n) for n in ns]
+        B = len(host_row(self, "offset"))
+        if len(ns) != B or any(n < 0 for n in ns):
+            return [0] * B
+        if all(n == 0 for n in ns):
+            return ns
+        undo = self._mtp_undo
+        if (
+            all(n == ns[0] for n in ns)
+            and (undo is None or len(undo) == 3)
+            and self._can_trim_rows(ns)
+        ):
+            trimmed = self.trim(ns[0])
+            return [trimmed] * B
+        if undo is not None:
+            if len(undo) == 3:
+                snap, keys, values = undo
+                prev_ks = [keys.shape[2]] * B
+            else:
+                snap, keys, values, prev_ks = undo
+            ks = [pk - n for pk, n in zip(prev_ks, ns)]
+            if any(k < 0 for k in ks):
+                return [0] * B
+            k_pre, v_pre = snap["keys"], snap["values"]
+            idx_pre = int(snap["_idx"])
+            off_pre_scalar = int(snap["_offset"])
+            rot_pre = bool(snap["rotated"])
+            off_raw = snap["offset"]
+            lp_raw = snap["left_padding"]
+            off_pre = (
+                list(off_raw)
+                if isinstance(off_raw, tuple)
+                else [int(x) for x in off_raw.tolist()]
+            )
+            lp_pre = (
+                list(lp_raw)
+                if isinstance(lp_raw, tuple)
+                else [int(x) for x in lp_raw.tolist()]
+            )
+            if k_pre is not None:
+                zero_v_pre = v_pre.shape[3] == 0
+                if rot_pre:
+                    k_pre = mx.roll(k_pre, -idx_pre, axis=2)
+                    if not zero_v_pre:
+                        v_pre = mx.roll(v_pre, -idx_pre, axis=2)
+                    s_pre = k_pre.shape[2]
+                else:
+                    s_pre = min(idx_pre, k_pre.shape[2])
+                    k_pre = k_pre[..., :s_pre, :]
+                    if not zero_v_pre:
+                        v_pre = v_pre[..., :s_pre, :]
+                if s_pre > self.max_size:
+                    drop0 = s_pre - self.max_size
+                    k_pre = k_pre[..., drop0:, :]
+                    if not zero_v_pre:
+                        v_pre = v_pre[..., drop0:, :]
+                    lp_pre = [p - drop0 for p in lp_pre]
+                    s_pre = self.max_size
+            else:
+                s_pre = 0
+            max_k = max(ks)
+            s_post = min(self.max_size, s_pre + max_k)
+            new_lp = [lp_pre[i] + (s_post - (s_pre + ks[i])) for i in range(B)]
+            new_off = [off_pre[i] + ks[i] for i in range(B)]
+            if s_post <= 0:
+                self.keys = None
+                self.values = None
+            elif k_pre is not None and all(s_pre + k_i >= s_post for k_i in ks):
+                # Fast vectorized full-window gather (common steady-state path):
+                # each row's post-rollback window sits contiguously in [k_pre | keys].
+                starts = [s_pre + k_i - s_post for k_i in ks]
+                gidx = (
+                    mx.array(starts, dtype=mx.int32)[:, None, None, None]
+                    + mx.arange(s_post, dtype=mx.int32)[None, None, :, None]
+                )
+                all_k = mx.concatenate([k_pre, _keep_dtype(keys, k_pre)], axis=2)
+                self.keys = mx.take_along_axis(all_k, gidx, axis=2)
+                if v_pre.shape[3] == 0:
+                    self.values = mx.zeros(
+                        (B, v_pre.shape[1], s_post, 0), dtype=v_pre.dtype
+                    )
+                else:
+                    all_v = mx.concatenate(
+                        [v_pre, _keep_dtype(values, v_pre)], axis=2
+                    )
+                    self.values = mx.take_along_axis(all_v, gidx, axis=2)
+            else:
+                zero_v = (v_pre if v_pre is not None else values).shape[3] == 0
+                out_k, out_v = [], []
+                for i in range(B):
+                    k_i = ks[i]
+                    nk = keys[i : i + 1, :, :k_i, :]
+                    if k_pre is not None:
+                        rk = (
+                            mx.concatenate(
+                                [k_pre[i : i + 1], _keep_dtype(nk, k_pre)], axis=2
+                            )
+                            if k_i > 0
+                            else k_pre[i : i + 1]
+                        )
+                    else:
+                        rk = nk
+                    shift = s_post - (s_pre + k_i)
+                    if shift < 0:
+                        rk = rk[..., -shift:, :]
+                    elif shift > 0:
+                        pk = mx.zeros(
+                            (1, rk.shape[1], shift, rk.shape[3]), dtype=rk.dtype
+                        )
+                        rk = mx.concatenate([pk, rk], axis=2)
+                    out_k.append(rk)
+                    if not zero_v:
+                        nv = values[i : i + 1, :, :k_i, :]
+                        if v_pre is not None:
+                            rv = (
+                                mx.concatenate(
+                                    [v_pre[i : i + 1], _keep_dtype(nv, v_pre)],
+                                    axis=2,
+                                )
+                                if k_i > 0
+                                else v_pre[i : i + 1]
+                            )
+                        else:
+                            rv = nv
+                        if shift < 0:
+                            rv = rv[..., -shift:, :]
+                        elif shift > 0:
+                            pv = mx.zeros(
+                                (1, rv.shape[1], shift, rv.shape[3]),
+                                dtype=rv.dtype,
+                            )
+                            rv = mx.concatenate([pv, rv], axis=2)
+                        out_v.append(rv)
+                self.keys = mx.concatenate(out_k, axis=0)
+                if zero_v:
+                    v_ref = v_pre if v_pre is not None else values
+                    self.values = mx.zeros(
+                        (B, v_ref.shape[1], s_post, 0), dtype=v_ref.dtype
+                    )
+                else:
+                    self.values = mx.concatenate(out_v, axis=0)
+            self._offset = off_pre_scalar + max_k
+            self._idx = s_post
+            self.rotated = False
+            set_host_row(self, "offset", new_off)
+            set_host_row(self, "left_padding", new_lp)
+            self._mtp_undo = (snap, keys, values, ks) if max_k > 0 else None
+            return ns
+        off_cur = list(host_row(self, "offset"))
+        if (
+            self._offset >= self.max_size
+            or self.rotated
+            or any(n > self._idx or n > o for n, o in zip(ns, off_cur))
+        ):
+            return [0] * B
+        min_n = min(ns)
+        s_post = self._idx - min_n
+        lp_cur = list(host_row(self, "left_padding"))
+        if self.keys is not None and s_post > 0:
+            zero_v = self.values.shape[3] == 0
+            out_k, out_v = [], []
+            for i in range(B):
+                keep_i = self._idx - ns[i]
+                pad_i = s_post - keep_i
+                rk = self.keys[i : i + 1, :, :keep_i, :]
+                if pad_i > 0:
+                    pk = mx.zeros(
+                        (1, rk.shape[1], pad_i, rk.shape[3]), dtype=rk.dtype
+                    )
+                    rk = mx.concatenate([pk, rk], axis=2)
+                out_k.append(rk)
+                if not zero_v:
+                    rv = self.values[i : i + 1, :, :keep_i, :]
+                    if pad_i > 0:
+                        pv = mx.zeros(
+                            (1, rv.shape[1], pad_i, rv.shape[3]), dtype=rv.dtype
+                        )
+                        rv = mx.concatenate([pv, rv], axis=2)
+                    out_v.append(rv)
+            self.keys = mx.concatenate(out_k, axis=0)
+            if zero_v:
+                self.values = mx.zeros(
+                    (B, self.values.shape[1], s_post, 0), dtype=self.values.dtype
+                )
+            else:
+                self.values = mx.concatenate(out_v, axis=0)
+        elif s_post == 0:
+            self.keys = None
+            self.values = None
+        self._offset -= min_n
+        self._idx = s_post
+        set_host_row(self, "offset", [o - n for o, n in zip(off_cur, ns)])
+        set_host_row(
+            self, "left_padding", [p + (n - min_n) for p, n in zip(lp_cur, ns)]
+        )
+        return ns
+
     def trim(self, n):
+        release_ring(self)
         # gmlx: an armed verify update past a full window is undone from its
         # stash.
         undo = self._mtp_undo
         if undo is not None:
-            self._mtp_undo = None
+            if len(undo) == 4:
+                return self.trim_rows([int(n)] * len(host_row(self, "offset")))[0]
             if not self._offset < self.max_size:
                 return _undo_trim(self, BatchRotatingKVCache, undo, n)
+            self._mtp_undo = None
         # gmlx: a trim past the write position raises, and a trim through a
         # buffer in temporal order drops the trimmed columns.
         _check_trim_depth(self, n, self._offset)
@@ -3181,6 +3462,7 @@ class BatchRotatingKVCache(_BaseCache):
         """
         In-place filter to keep just the given indices in the cache.
         """
+        release_ring(self)
         if self.keys is not None:
             self.keys = self.keys[batch_indices]
             self.values = self.values[batch_indices]
@@ -3194,15 +3476,19 @@ class BatchRotatingKVCache(_BaseCache):
                 set_host_row(self, name, [rows[i] for i in kept])
         if self._lengths is not None:
             self._lengths = self._lengths[batch_indices]
+        vars(self).pop("_mtp_undo", None)
 
     def extend(self, other):
         """
         In-place extend this cache with the other cache.
         """
+        release_ring(self)
+        release_ring(other)
         if self.keys is None and other.keys is None:
             for name in ("left_padding", "offset"):
                 set_host_row(self, name,
                               host_row(self, name) + host_row(other, name))
+            vars(self).pop("_mtp_undo", None)
             return
 
         if (self.rotated != other.rotated) or self._idx != other._idx:
@@ -3252,8 +3538,10 @@ class BatchRotatingKVCache(_BaseCache):
         set_host_row(self, "left_padding", mine[3] + theirs[3])
         self._idx = max_idx
         self._offset = max(self._offset, other._offset)
+        vars(self).pop("_mtp_undo", None)
 
     def extract(self, idx):
+        release_ring(self)
         cache = RotatingKVCache(self.max_size)
         padding = max(0, host_row(self, "left_padding")[idx])
         offset = host_row(self, "offset")[idx]
@@ -3276,6 +3564,8 @@ class BatchRotatingKVCache(_BaseCache):
             raise ValueError(
                 "BatchRotatingKVCache can only merge caches with the same maximum size"
             )
+        for c in caches:
+            release_ring(c)
 
         offsets = [c.offset for c in caches]
         lengths = [c.size() for c in caches]
@@ -3447,6 +3737,11 @@ class BufferedRotatingKVCache(RotatingKVCache):
         self.offset += incoming
         return self.keys[..., : self._idx, :], self.values[..., : self._idx, :]
 
+    def _temporal_order(self, v):
+        if self.keep:
+            return super()._temporal_order(v)
+        return v[..., : self._idx, :]
+
     def trim(self, n):
         n = min(int(n), self._idx, self.offset)
         self.offset -= n
@@ -3455,6 +3750,11 @@ class BufferedRotatingKVCache(RotatingKVCache):
 
     def is_trimmable(self):
         return True
+
+    def _can_trim(self, n):
+        if self.keep:
+            return super()._can_trim(n)
+        return n <= 0 or n <= min(self._idx, self.offset)
 
     def make_mask(
         self, N: int, window_size: Optional[int] = None, return_array: bool = False

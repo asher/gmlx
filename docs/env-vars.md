@@ -57,6 +57,7 @@ Any variable not on either page is internal and may change between releases.
 | `GMLX_MTP_WIDTH_CAP` | Each drafter's default | Global speculative width cap overriding per-model `speculative_width_cap`. `0` removes the cap. |
 | `GMLX_CONTEXT_COPY` | Unset | `1` enables [context copy](speculative-decoding.md#context-copy) globally, `0` disables it. When unset, each model's `context_copy` applies. |
 | `GMLX_CONTEXT_COPY_MAX` | `24` | Maximum context copy length in tokens (up to 31, replacing 24 or 7 on Qwen4). Values under 4 disable copying. |
+| `GMLX_SPEC_TYPICAL_ACCEPT` | `0` | [Typical acceptance](speculative-decoding.md#typical-acceptance) threshold in 0 to 1, such as `0.15`, when no flag or config key sets it. |
 | `GMLX_RESIDENCY_KEEPALIVE_S` | `600` | Seconds an idle server keeps model memory wired after a request so the next starts immediately. Yields to memory pressure and loads. `0` disables. |
 | `GMLX_IMAGE_CHAT_SHARE` | `0.5` | Chat's GPU share while an image runs, `0` to `0.9`, or `off`. A clip gives chat more, as [Video jobs](internals/image-serving.md#video-jobs) says. |
 | `GMLX_CLUSTER` | Unset | `0` turns the [cluster](cluster.md) off in this process, over `cluster.enabled`, so a paired Mac runs alone. |
