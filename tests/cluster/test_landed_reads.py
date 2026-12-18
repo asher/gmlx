@@ -252,3 +252,33 @@ def test_note_landed_resets_on_uncached_caps_to_cache_and_note_cache_cleared(mon
     assert cm._dirty and cm._landed_bytes == GB
     cm.note_cache_cleared()
     assert not cm._dirty and cm._landed_bytes == 0
+
+
+def test_teardown_land_preserves_concurrent_snapshot_and_governor_clears_reset_dirty(
+        monkeypatch):
+    import mlx.core as mx
+
+    from gmlx.serve import governor
+    from test_residency import make_pool
+
+    monkeypatch.setattr(cm, "_dirty", False)
+    monkeypatch.setattr(cm, "_landed_bytes", 0)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 4 * GB)
+    _, pool, _ = make_pool(64, {})
+    seg = pool._new_entry(("seg", "/s.gguf"), "/s.gguf", GB, None, kind="segment",
+                          segment=object())
+    from gmlx.serve.residency_segment import _Take
+
+    with pool._lock:
+        pool._takes = (_Take(seg, GB, None, 0.0, seg=True),)
+    # A snapshot drop lands on another segment after this segment's _drop() cleared.
+    cm.note_landed(2 * GB)
+    landings_before = cm.peer_landings()
+    with pool._lock:
+        pool._land(lambda t: t.seg and t.key is seg, cleared=True)
+    # Landing the teardown advances peer_landings() without wiping the concurrent snapshot.
+    assert cm.peer_landings() == landings_before + 1
+    assert cm._dirty and cm._landed_bytes == 2 * GB
+    # Governor cache clear resets landed-cache dirty state.
+    governor._clear_cache()
+    assert not cm._dirty and cm._landed_bytes == 0

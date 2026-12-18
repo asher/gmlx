@@ -335,6 +335,7 @@ class _Rehome:
         r = entry.rebuild
         run = _Run(entry)
         got = None
+        retained_holds: list = []
         released: list = []
         torn: list = []
         # The entry's unload keeps its misses (``_detach``).
@@ -361,6 +362,7 @@ class _Rehome:
                                 or splits.pinned(path) is not None):
                             return False
                         ttl = entry.ttl
+                        retained_holds = self._pop_retained_holds(entry)
                         # The detach prices the entry while it is
                         # still split (``_entry_bytes``).
                         self._detach(entry, torn)
@@ -391,6 +393,9 @@ class _Rehome:
                         self._rehome_misses.pop(key, None)
                     return True
             with self._lock:
+                if retained_holds:
+                    self._transfer_retained_holds(retained_holds, got)
+                    retained_holds = []
                 if got.split is None:
                     self._rehome_misses.pop(key, None)
                     wait = None
@@ -418,6 +423,16 @@ class _Rehome:
                         finally:
                             close_split_soon(kept)
                 finally:
+                    if retained_holds:
+                        for h in retained_holds:
+                            h._pool = None
+                            h._entry = None
+                        try:
+                            from gmlx.serve.patches.routes import _prune_preload_holds
+
+                            _prune_preload_holds(retained_holds)
+                        except Exception:  # noqa: BLE001, S110 - standalone pool tests
+                            pass
                     self._rehome_over(run)
             finally:
                 # The re-home's own hold, on every exit.

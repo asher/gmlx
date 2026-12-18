@@ -195,6 +195,10 @@ class Prepared:
     # made because its resident set is short of the memory free now, else
     # None. Such a split whose gate defers loads as without a cluster.
     room_now: int | None = None
+    # The coordinator pool's live offerable room (respecting budget_gb and
+    # pinned/busy residents), distinct from room_now so fall_back policy stays
+    # scoped to measured NeedsPeers splits.
+    offer_room: int | None = None
     # Whether the split was made for a MoE over this Mac's working budget,
     # which streams its experts without a cluster: such a split whose gate
     # defers loads that way too.
@@ -773,6 +777,8 @@ class Splits:
 
         peers = self._up(prep.pins, skipped)
         room = placement.local_room_bytes()
+        if prep.offer_room is not None:
+            room = max(0, min(room, int(prep.offer_room)))
         if prep.room_now is not None:
             # A load short of the memory free now: this Mac offers what
             # its measure found, not the room of a Mac with nothing else

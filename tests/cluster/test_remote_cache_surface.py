@@ -667,3 +667,37 @@ def test_same_reply_evicted_clone_raises_cache_miss_and_does_not_pin_apc():
     man = apc.APCManager(num_blocks=8, block_size=16)
     assert man.store_exact_cache(list(range(32)), live) is False
     assert not man._exact_cache
+
+
+def test_gmlx_apc_store_exact_cache_rejects_evicted_snapshot_without_displacing_lru():
+    from gmlx.cache.apc_manager import GmlxAPCManager
+
+    seg = FakeSegment()
+    man = GmlxAPCManager(num_blocks=8, block_size=16)
+    man._exact_cache_max = 1
+    live_a = _live(seg, 16)
+    assert man.store_exact_cache(list(range(16)), live_a) is True
+    assert len(man._exact_cache) == 1
+    existing_keys = list(man._exact_cache.keys())
+
+    # A pre-evicted remote snapshot (materialize path) must return False and keep entry A.
+    evicted_remote = RemoteSegmentCache(seg, handle=None)
+    evicted_remote.evicted = True
+    assert man.store_exact_cache(
+        list(range(100, 116)), [_kv(16), _kv(16), evicted_remote], materialize=[]
+    ) is False
+    assert list(man._exact_cache.keys()) == existing_keys
+
+    # A snapshot evicted between clone and lock acquisition must also return False
+    # without displacing entry A from _exact_cache.
+    live_b = _live(seg, 16)
+    real_clone = live_b[2].prefix_cache_clone
+
+    def clone_then_evict(*a, **kw):
+        child = real_clone(*a, **kw)
+        child.evicted = True
+        return child
+
+    live_b[2].prefix_cache_clone = clone_then_evict
+    assert man.store_exact_cache(list(range(200, 216)), live_b) is False
+    assert list(man._exact_cache.keys()) == existing_keys

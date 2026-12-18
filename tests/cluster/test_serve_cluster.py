@@ -1124,3 +1124,34 @@ def test_a_reload_never_stops_a_running_cluster_and_its_status_says_so(tmp_path,
     assert docs[1]["enabled"] and docs[1]["note"] == (
         "cluster.enabled is false in the config; the cluster runs until this server "
         "restarts")
+
+
+def test_lifespan_startup_failure_after_start_stops_cluster(tmp_path, monkeypatch):
+    import asyncio
+    import importlib
+
+    stopped: list[str] = []
+    real_stop = sc.stop_cluster
+
+    def spy_stop():
+        stopped.append("stopped")
+        return real_stop()
+
+    _starts(monkeypatch, ["on"])
+    monkeypatch.setattr(sc, "stop_cluster", spy_stop)
+    monkeypatch.setattr(sc, "_note_app_keys", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
+    original = app.router.lifespan_context
+    try:
+        sc.prepare_cluster(_cfg(tmp_path, enabled=True))
+
+        async def run():
+            async with app.router.lifespan_context(app):
+                pass
+
+        with pytest.raises(RuntimeError, match="boom"):
+            asyncio.run(run())
+    finally:
+        app.router.lifespan_context = original
+    assert stopped == ["stopped"]
+    assert sc.node() is None

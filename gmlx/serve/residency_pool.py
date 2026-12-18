@@ -133,6 +133,10 @@ class _PoolCore:
         # a second request waits for the first instead of re-planning against
         # the first load's in-flight follower _building reservation.
         self._cold_events: dict = {}
+        # Process-lifetime preload holds registered via mark_retained(), kept
+        # so re-home transfers them onto the replacement entry and forced
+        # teardowns prune stale holds.
+        self._retained_holds: list = []
         # The check a held table's failed drop starts (``_refit_tables``).
         self._refit: threading.Thread | None = None
         _table_hold.on_drop_failed(self._table_drop_failed)
@@ -286,6 +290,7 @@ class _PoolCore:
             if prep is not None and not prep.tried:
                 if prep.policy == "always":
                     self._claim_split_make(cache_key, cold_ev)
+                    prep.offer_room = self.local_offer_bytes()
                     prep.splits.make(prep, None)
                 else:
                     # A model that can never be resident here, dense or MoE,
@@ -299,6 +304,7 @@ class _PoolCore:
                         self._claim_split_make(cache_key, cold_ev)
                         self._hit("split")
                         prep.streams_alone = bool(streamed_expert_bytes(model_path))
+                        prep.offer_room = self.local_offer_bytes()
                         prep.splits.make(prep, why)
             if prep is not None and prep.ready:
                 incoming = self._split_incoming(prep)
@@ -334,6 +340,7 @@ class _PoolCore:
                         self._claim_split_make(cache_key, cold_ev)
                         self._hit("split")
                         t0 = time.monotonic()
+                        prep.offer_room = self.local_offer_bytes()
                         prep.splits.make(prep, w.short, w.room_bytes)
                         self._extend_deadline(time.monotonic() - t0)
                         if prep.ready:
@@ -796,6 +803,8 @@ class _PoolCore:
                     cleared = bool(torn) or cancelled
                     self._publish()
             finally:
+                if ignore_retained and torn:
+                    self._drop_retained_holds(torn)
                 self._teardown_all(torn, released)
             return cleared
 
@@ -815,6 +824,23 @@ class _PoolCore:
             return sorted({str(e.model_path) for e in self._entries.values()
                            if e.busy > 0 and e.kind != SEGMENT_KIND})
 
+    def local_offer_bytes(self) -> int:
+        """The room this Mac offers for its own split coordinator placement:
+        its budget (capped by ``local_room_bytes()``, or ``local_room_bytes()``
+        when unbudgeted) less non-evictable resident bytes (pinned or busy
+        non-segment entries, in-flight builds and drain holds)."""
+        from gmlx.cluster.placement import local_room_bytes
+
+        cap = local_room_bytes()
+        with self._lock:
+            held = self._resident_bytes() + self._drains_hold() - self._ready_snaps()
+            for e in self._entries.values():
+                if e.kind == SEGMENT_KIND or (not e.pinned and e.busy == 0):
+                    held -= self._entry_bytes(e) - self._ready_of(e)
+            budget = self._budget
+        ceiling = min(int(budget), cap) if budget else cap
+        return max(0, int(ceiling) - max(0, int(held)))
+
     def mark_retained(self, hold) -> None:
         """Count ``hold`` (a ``_BusyHold`` the caller keeps for the process
         lifetime, e.g. the primary preload) as retained, so ``stats()`` can
@@ -825,15 +851,68 @@ class _PoolCore:
             return
         with self._lock:
             entry.retained += 1
+            holds = getattr(self, "_retained_holds", None)
+            if holds is not None and hold not in holds:
+                holds.append(hold)
 
     def unmark_retained(self, hold) -> None:
         """Undo :meth:`mark_retained` before the hold is released (an
         explicit unload drops the preload's lifetime hold)."""
         entry = getattr(hold, "_entry", None)
-        if entry is None:
-            return
         with self._lock:
-            entry.retained = max(0, entry.retained - 1)
+            holds = getattr(self, "_retained_holds", None)
+            if holds is not None and hold in holds:
+                holds.remove(hold)
+            if entry is not None:
+                entry.retained = max(0, entry.retained - 1)
+
+    def _pop_retained_holds(self, entry: _Entry) -> list:
+        """Under _lock: remove and return retained holds attached to ``entry``
+        so a re-home can transfer them onto the replacement entry."""
+        holds = getattr(self, "_retained_holds", None)
+        if not holds:
+            return []
+        mine = [h for h in holds if getattr(h, "_entry", None) is entry]
+        for h in mine:
+            holds.remove(h)
+        entry.retained = max(0, entry.retained - len(mine))
+        return mine
+
+    def _transfer_retained_holds(self, holds: list, target: _Entry) -> None:
+        """Under _lock: re-bind ``holds`` onto ``target`` so a re-homed preload
+        stays eviction-proof and ``_PRELOAD_HOLDS`` tracks the live entry."""
+        if not holds:
+            return
+        store = getattr(self, "_retained_holds", None)
+        for h in holds:
+            h._entry = target
+            h._pool = self
+            target.busy += 1
+            target.retained += 1
+            if store is not None and h not in store:
+                store.append(h)
+        self._publish()
+
+    def _drop_retained_holds(self, entries: list) -> None:
+        """Neuter and prune retained holds belonging to detached ``entries``."""
+        if not entries:
+            return
+        dead = {id(e) for e in entries}
+        with self._lock:
+            holds = getattr(self, "_retained_holds", None)
+            dropped = ([h for h in holds if id(getattr(h, "_entry", None)) in dead]
+                       if holds else [])
+            for h in dropped:
+                holds.remove(h)
+                h._pool = None
+                h._entry = None
+        if dropped:
+            try:
+                from gmlx.serve.patches.routes import _prune_preload_holds
+
+                _prune_preload_holds(dropped)
+            except Exception:  # noqa: BLE001, S110 - standalone pool tests
+                pass
 
     def resident_entry(self, model_path):
         """The resident entry backing ``model_path`` (the one carrying the
@@ -916,6 +995,8 @@ class _PoolCore:
                     self._detach(self._entries[k], torn)
                 cancelled = self._cancel_rehomes(model_path)
                 self._publish()
+            if ignore_retained and torn:
+                self._drop_retained_holds(torn)
             self._teardown_all(torn, released)
             return bool(keys) or cancelled
 

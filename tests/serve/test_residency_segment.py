@@ -917,3 +917,52 @@ def test_build_segment_isolates_env_table_hold_and_weights_owner_per_thread(
     assert ("other", "/enc.gguf") in pd._UNTRACKED_WEIGHTS
 
 
+def test_shared_segment_source_key_entries_are_counted_and_shed_together(monkeypatch):
+    from gmlx.cluster import memory as cm
+
+    for name in ("_UNTRACKED_WEIGHTS", "_UNTRACKED_OWNERS"):
+        monkeypatch.setattr(pd, name, {})
+    monkeypatch.setattr(pd, "_WEIGHTS_OWNER", None)
+    _, pool, _ = make_pool(64, {})
+    shared_key = ("/shared.gguf", 2, 4)
+
+    class _FakeHost:
+        def __init__(self, w):
+            self.spec = SimpleNamespace(weight_bytes=w)
+            self.cache_bytes = 0
+            self.dropped = False
+            self.stopped = False
+
+        def stop(self):
+            self.stopped = True
+            self.dropped = True
+
+    h1, h2 = _FakeHost(5 * GB), _FakeHost(5 * GB)
+    s1 = pool._new_entry(("/shared.gguf", None, SEGMENT_KIND, 2, 4, "fp16"), "/shared.gguf",
+                         5 * GB, None, kind=SEGMENT_KIND, segment=h1)
+    s2 = pool._new_entry(("/shared.gguf", None, SEGMENT_KIND, 2, 4, "bf16"), "/shared.gguf",
+                         5 * GB, None, kind=SEGMENT_KIND, segment=h2)
+    pd.set_thread_untracked_weights_owner(s1.cache_key)
+    pd.note_untracked_weights(5 * GB, key=shared_key)
+    pd.set_thread_untracked_weights_owner(s2.cache_key)
+    pd.note_untracked_weights(5 * GB, key=shared_key)
+    pd.set_thread_untracked_weights_owner(None)
+    with pool._lock:
+        pool._entries[s1.cache_key] = s1
+        pool._entries[s2.cache_key] = s2
+        pool._publish()
+    try:
+        # Both entries share shared_key; individually sole=0, together they free 5 GB.
+        assert pool.idle_segment_bytes() == 5 * GB
+        shed = cm.Shed()
+        got = pool.shed_segments(5 * GB, owner=shed)
+        assert got == 5 * GB
+        assert shed.weights == 5 * GB
+        assert s1.gone.wait(10) and s2.gone.wait(10)
+        assert h1.stopped and h2.stopped
+        assert pd.untracked_weight_bytes_for(shared_key) == 0
+    finally:
+        pd.forget_untracked_weights(s1.cache_key)
+        pd.forget_untracked_weights(s2.cache_key)
+
+

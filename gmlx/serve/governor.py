@@ -374,6 +374,13 @@ def admission_hold_reason(gen) -> str | None:
     return f"governor {_BAND_NAMES[st.band]}"
 
 
+def _clear_cache() -> None:
+    """Clear MLX's buffer cache and reset cluster landed-cache dirty state so
+    subsequent headroom and governor reads do not over-credit cleared buffers."""
+    mx.clear_cache()
+    cluster_memory.note_cache_cleared()
+
+
 def make_room_for_admission(gen) -> None:
     """The 60 s admit-ceiling handoff: shed, then the gate admits.
 
@@ -384,7 +391,7 @@ def make_room_for_admission(gen) -> None:
         return
     st = _state(gen)
     freed = _evict_registered(1.0)
-    mx.clear_cache()
+    _clear_cache()
     _STATS["last_action"] = "ceiling-handoff evict"
     _log.warning("[governor] admit-ceiling handoff: evicted %.2f GB of "
                  "registered caches before past-ceiling admit",
@@ -743,7 +750,7 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
     spec_freed = (spec.evict_bytes(want - pool_freed)
                   if spec is not None and pool_freed < want else 0)
     freed = pool_freed + spec_freed
-    mx.clear_cache()
+    _clear_cache()
     _STATS["shortfall_evictions"] += 1
     _STATS["last_action"] = (
         f"admission shortfall evict freed {freed / 1e9:.2f} GB")
@@ -784,7 +791,7 @@ def _cover_with_peer_bytes(gen, st: "_GovState", projected: float, uids,
     if freed or peer_pending:
         # A pass that only waits evicts and logs nothing.
         if freed:
-            mx.clear_cache()
+            _clear_cache()
         _STATS["shortfall_evictions"] += 1
         _STATS["last_action"] = (
             f"admission shortfall evict freed {freed / 1e9:.2f} GB, "
@@ -1820,7 +1827,7 @@ def _governor_tick(gen) -> None:
             # peer bytes first at any wired limit.
             freed = (_evict_registered(1.0) if collapsing
                      else _evict_registered(want=_floor_deficit(unw, floor)))
-            mx.clear_cache()
+            _clear_cache()
             back = _shed_pending_wired()
             unw2 = _kernel_unwired()
             if unw2 is not None:
@@ -1891,7 +1898,7 @@ def _governor_tick(gen) -> None:
                 # the MLX buffer pool can hold tens of GB. The
                 # orange-failed path already ran and failed an evict.
                 freed = _evict_registered(1.0)
-                mx.clear_cache()
+                _clear_cache()
                 head2 = _headroom_again(margin)
                 if head2 is not None and head2 - demand >= 0.0:
                     _STATS["last_action"] = (
@@ -1909,7 +1916,7 @@ def _governor_tick(gen) -> None:
                 # draining). Pressure that survives the re-check still
                 # sheds.
                 freed = _evict_registered(1.0)
-                mx.clear_cache()
+                _clear_cache()
                 head2 = _headroom_again(margin)
                 if (head2 is not None and head2 - demand >= 0.0
                         and head2 - oneshot - ko * rate
@@ -1938,7 +1945,7 @@ def _governor_tick(gen) -> None:
             shed = cluster_memory.Shed()
             freed = _evict_registered(st.evict_fraction, shed=shed)
             st.shed_peer_from = shed if _took_peer_bytes(shed) else None
-            mx.clear_cache()
+            _clear_cache()
             _STATS["orange_evictions"] += 1
             _STATS["last_action"] = (
                 f"evict {st.evict_fraction:.1f} freed {freed / 1e9:.2f} GB")

@@ -361,11 +361,15 @@ _dirty = False
 _landed_bytes = 0
 
 
-def note_landed(nbytes: int = 0, *, cached: bool = True) -> None:
+def note_landed(nbytes: int = 0, *, cached: bool = True,
+                reset: bool = True) -> None:
     """A take of this Mac's own of ``nbytes`` landed: its bytes are back,
     and its buffers may sit in MLX's buffer cache. A teardown that cleared
-    that cache itself (``cached`` False) resets the dirty cache count and
-    moves the landings counter."""
+    that cache itself (``cached`` False) moves the landings counter and,
+    when ``reset`` is true, resets the dirty cache count. Teardown paths
+    whose ``_drop()`` already called :func:`note_cache_cleared` pass
+    ``reset=False`` so they do not wipe concurrent snapshot drops that
+    landed after the clear."""
     global _landings, _dirty, _landed_bytes
     with _LANDED_LOCK:
         _landings += 1
@@ -381,7 +385,7 @@ def note_landed(nbytes: int = 0, *, cached: bool = True) -> None:
             except Exception:  # noqa: BLE001, S110 - best-effort cap
                 pass
             _landed_bytes = next_bytes
-        else:
+        elif reset:
             _dirty = False
             _landed_bytes = 0
 

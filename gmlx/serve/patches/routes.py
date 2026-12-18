@@ -1239,6 +1239,13 @@ def _clear_ignoring_retained(pool) -> bool:
     return pool.clear()
 
 
+def _prune_preload_holds(holds) -> None:
+    """Drop stale holds from ``_PRELOAD_HOLDS`` after forced teardown or
+    failed re-home (their refcounts were already cleaned up by the pool)."""
+    dead = {id(h) for h in holds}
+    _PRELOAD_HOLDS[:] = [h for h in _PRELOAD_HOLDS if id(h) not in dead]
+
+
 def _release_preload_holds(pool, path, *, only_evicted: bool = False) -> int:
     """Drop the preload's lifetime hold(s) on ``path`` (every path when
     None). With ``only_evicted`` the holds whose entry is still resident

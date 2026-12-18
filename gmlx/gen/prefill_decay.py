@@ -889,6 +889,41 @@ def untracked_weight_bytes_of_owners(owners) -> tuple[float, float]:
     return sole, held
 
 
+def untracked_sheddable_groups(owners) -> list[tuple[frozenset, float]]:
+    """Connected owner groups inside ``owners`` that co-own at least one
+    untracked weight key whose entire owner set is inside ``owners`` (and
+    which has more than one owner). Each tuple is ``(group_owners, shared_bytes)``
+    counting only multi-owner keys fully covered by that group."""
+    owner_set = set(owners)
+    if len(owner_set) < 2:
+        return []
+    shared_keys: list[tuple[frozenset, float]] = []
+    with _UNTRACKED_LOCK:
+        for key, ks in _UNTRACKED_OWNERS.items():
+            if len(ks) > 1 and ks <= owner_set:
+                n = _UNTRACKED_WEIGHTS.get(key, 0.0)
+                if n > 0:
+                    shared_keys.append((frozenset(ks), float(n)))
+    if not shared_keys:
+        return []
+    # Merge overlapping co-owner sets into connected components so shedding a
+    # component frees all of its shared weight keys cleanly.
+    groups: list[tuple[set, float]] = []
+    for ks, n in shared_keys:
+        merged_owners = set(ks)
+        merged_bytes = n
+        keep: list[tuple[set, float]] = []
+        for g_owners, g_bytes in groups:
+            if g_owners & merged_owners:
+                merged_owners |= g_owners
+                merged_bytes += g_bytes
+            else:
+                keep.append((g_owners, g_bytes))
+        keep.append((merged_owners, merged_bytes))
+        groups = keep
+    return [(frozenset(g), b) for g, b in groups]
+
+
 # The untracked registry's mirror image: bytes mx.get_active_memory counts
 # that are not live working set. A streamed model's expert stacks can load
 # as allocator-tracked zero-copy arrays; their pages are file-backed and

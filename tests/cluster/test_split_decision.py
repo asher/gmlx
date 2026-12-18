@@ -1136,3 +1136,29 @@ def test_splits_load_prioritizes_e_coordinator_over_lower_index_peer_error(monke
     got = splits._load(prep, plan, links)
     assert got == ("peer2", err_coord)
 
+
+def test_local_offer_bytes_respects_budget_and_pinned_busy_models(monkeypatch):
+    from gmlx.cluster import placement
+    from gmlx.serve.residency_types import SEGMENT_KIND
+    from test_residency import GB, make_pool
+
+    monkeypatch.setattr(placement, "local_room_bytes", lambda: 100 * GB)
+    _, pool, _ = make_pool(40, {"/pinned.gguf": 15, "/idle.gguf": 10, "/seg.gguf": 8})
+    e_pinned = pool._new_entry(("p", "/pinned.gguf"), "/pinned.gguf", 15 * GB, None)
+    e_pinned.pinned = True
+    e_idle = pool._new_entry(("i", "/idle.gguf"), "/idle.gguf", 10 * GB, None)
+    e_seg = pool._new_entry(("s", "/seg.gguf"), "/seg.gguf", 8 * GB, None,
+                            kind=SEGMENT_KIND, segment=object())
+    e_seg.busy = 1
+    with pool._lock:
+        pool._entries[e_pinned.cache_key] = e_pinned
+        pool._entries[e_idle.cache_key] = e_idle
+        pool._entries[e_seg.cache_key] = e_seg
+    # Budget 40 GB minus 15 GB pinned = 25 GB; idle local and peer segment are evictable/drainable.
+    assert pool.local_offer_bytes() == 25 * GB
+    e_idle.busy = 1
+    assert pool.local_offer_bytes() == 15 * GB
+    # Unbudgeted pool falls back to local_room_bytes() minus non-evictables.
+    pool._budget = 0
+    assert pool.local_offer_bytes() == 75 * GB
+

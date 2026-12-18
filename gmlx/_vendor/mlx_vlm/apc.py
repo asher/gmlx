@@ -3855,6 +3855,17 @@ class APCManager:
         key = _sequence_hash(token_tuple, extra_hash, self.block_size)
         stored = False
         with self.lock:
+            # gmlx: refuse to insert already-evicted remote snapshots so a race
+            # between clone and lock acquisition never displaces a live LRU slot.
+            if any(
+                getattr(c, "cluster_remote", False) and getattr(c, "evicted", False)
+                for c in copied
+            ):
+                self.stats.record_reject(
+                    "remote_unavailable",
+                    token_len=len(token_tuple),
+                )
+                return False
             if self._exact_cache_max > 0:
                 self._exact_cache[key] = APCExactCacheEntry(
                     token_ids=token_tuple,

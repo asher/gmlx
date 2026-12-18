@@ -620,25 +620,32 @@ class _Segments:
                     self._detach(entry, torn)
                     self._publish()
             finally:
+                if torn:
+                    self._drop_retained_holds(torn)
                 self._teardown_all(torn, released)
         return True
 
     def idle_segment_bytes(self) -> int:
         """The bytes the idle segments the governor may take would free, as
-        of ``figures`` (``_seg_frees`` and the caches each holds), their
-        snapshots aside, which it counts first, and so are the ones taken
-        and not dropped: read with no lock, as the governor runs on an
-        engine thread. ``shed_segments`` checks each one again under the
-        lock."""
+        of ``figures`` (group-aware zero-copy weights, tracked copies and the
+        caches each holds), their snapshots aside, which it counts first, and
+        so are the ones taken and not dropped: read with no lock, as the
+        governor runs on an engine thread. ``shed_segments`` checks each one
+        again under the lock."""
+        from gmlx.gen.prefill_decay import untracked_weight_bytes_of_owners
+
         takes = self._takes
-        total = 0
-        for e in self.figures.entries:
-            if not _sheddable(e):
-                continue
-            weights, tracked = _seg_frees(e)
+        sheddable = [e for e in self.figures.entries if _sheddable(e)]
+        if not sheddable:
+            return 0
+        # Compute zero-copy weight bytes across all sheddable idle segments
+        # together so entries sharing a segment_source_key count once.
+        total = int(untracked_weight_bytes_of_owners([e.cache_key for e in sheddable])[0])
+        for e in sheddable:
+            _sole, tracked = _seg_frees(e)
             host = e.segment
             caches = int(getattr(host, "cache_bytes", 0) or 0)
-            total += weights + tracked + max(
+            total += tracked + max(
                 0, caches - e.snapshot_bytes - _snaps_taken_on(host, takes))
         return total
 
@@ -799,12 +806,18 @@ class _Segments:
         """Under _lock: the takes ``match(take)`` names are back, and
         MLX's cache may hold their buffers (``cluster_memory.note_landed``),
         a store's room among them: the new clone need not reuse them. A
-        segment's teardown (``cleared``) cleared that cache as it ended."""
+        segment's teardown (``cleared``) already called ``note_cache_cleared``
+        inside ``SegmentHost._drop``, so it advances the landing counter
+        without clobbering concurrent snapshot landings."""
         landed = [t for t in self._takes if match(t)]
         if not landed:
             return
         self._takes = tuple(t for t in self._takes if not match(t))
-        cluster_memory.note_landed(sum(t.nbytes for t in landed), cached=not cleared)
+        cluster_memory.note_landed(
+            0 if cleared else sum(t.nbytes for t in landed),
+            cached=not cleared,
+            reset=False,
+        )
         self._idle.notify_all()
 
     def note_body_bytes(self, nbytes: int) -> None:
@@ -1084,56 +1097,98 @@ class _Segments:
         taken."""
         if want <= 0:
             return 0
+        from gmlx.gen.prefill_decay import untracked_sheddable_groups
+
         taken: list = []
+        groups_to_run: list[tuple[list[_Entry], int]] = []
         with self._lock:
             got = 0
             new: list = []
             now = time.monotonic()
-            for e in sorted((e for e in self._entries.values()
-                             if _sheddable(e)), key=_victim_order):
+            candidates = sorted(
+                (e for e in self._entries.values() if _sheddable(e)),
+                key=_victim_order,
+            )
+            by_key = {e.cache_key: e for e in candidates}
+            shared_by_owner: dict = {}
+            for g_owners, g_bytes in untracked_sheddable_groups(list(by_key)):
+                g_entries = [by_key[k] for k in by_key if k in g_owners]
+                if len(g_entries) > 1:
+                    shared_info = (g_entries, int(g_bytes))
+                    for ge in g_entries:
+                        shared_by_owner[ge.cache_key] = shared_info
+            picked: set = set()
+            for e in candidates:
                 if got >= want:
                     break
-                weights, tracked = _seg_frees(e)
-                t = _Take(e, 0, owner, now, seg=True, weights=weights,
-                          tracked=tracked)
-                t.nbytes = _seg_take_bytes(t, self._takes)
-                if t.nbytes <= 0:
-                    # Its weights are another's too and it holds nothing
-                    # else: its teardown would free nothing.
+                if e.cache_key in picked:
                     continue
-                self._detach(e, taken)
-                new.append(t)
-                got += t.nbytes
-                if isinstance(owner, cluster_memory.Shed):
-                    owner.weights += weights
+                shared_info = shared_by_owner.get(e.cache_key)
+                if shared_info is not None:
+                    group, shared_w = shared_info
+                    group = [ge for ge in group if ge.cache_key not in picked]
+                else:
+                    group, shared_w = [e], 0
+                group_takes: list = []
+                group_total = 0
+                for idx, ge in enumerate(group):
+                    weights, tracked = _seg_frees(ge)
+                    # Attach shared group weights to the last entry so sequential
+                    # group teardown only reports them landed after the last
+                    # member calls forget_untracked_weights.
+                    if idx == len(group) - 1:
+                        weights += shared_w
+                    t = _Take(ge, 0, owner, now, seg=True, weights=weights,
+                              tracked=tracked)
+                    t.nbytes = _seg_take_bytes(t, self._takes)
+                    group_takes.append(t)
+                    group_total += t.nbytes
+                if group_total <= 0:
+                    # Its weights are held by a non-sheddable owner too and it
+                    # holds nothing else: its teardown would free nothing.
+                    continue
+                for ge, t in zip(group, group_takes):
+                    picked.add(ge.cache_key)
+                    self._detach(ge, taken)
+                    new.append(t)
+                    if isinstance(owner, cluster_memory.Shed):
+                        owner.weights += t.weights
+                got += group_total
+                groups_to_run.append((group, group_total))
             if not taken:
                 return 0
-            sizes = [(t.key, t.nbytes) for t in new]
             self._takes = (*self._takes, *new)
             self._publish()
         names = _names(taken)
         _log.info("memory governor: evicting %d idle segment(s) of other "
                   "Macs, %.1f GB: %s", len(taken), got / 1e9, names)
-        for e, n in sizes:
-            threading.Thread(target=self._shed_teardown, args=(e, n),
-                             daemon=True, name="gmlx-segment-shed").start()
+        for group, n in groups_to_run:
+            if len(group) == 1:
+                threading.Thread(target=self._shed_teardown, args=(group[0], n),
+                                 daemon=True, name="gmlx-segment-shed").start()
+            else:
+                threading.Thread(target=self._shed_teardown_group, args=(group,),
+                                 daemon=True, name="gmlx-segment-shed").start()
         return got
 
     def _shed_teardown(self, entry: _Entry, nbytes: int) -> None:
-        """Tear down a segment ``shed_segments`` took, with no build lock,
-        and land its take however that ends, waking the gates that wait
-        for it. A segment holds no worker, so its teardown needs no
-        reservation either."""
+        """Tear down one shed segment with no build lock and land its take."""
+        self._shed_teardown_group([entry])
+
+    def _shed_teardown_group(self, entries: list[_Entry]) -> None:
+        """Tear down a shed segment or shared-key segment group sequentially
+        with no build lock, landing each take in order so shared weights only
+        report landed after the last owner calls ``forget_untracked_weights``."""
         try:
-            self._teardown_all([entry], [])
+            self._teardown_all(list(entries), [])
         except Exception as e:  # noqa: BLE001 - the thread's end
             _log.warning("the segment of %s the memory governor took did not "
                          "tear down: %s",
-                         os.path.basename(str(entry.model_path)), e)
+                         os.path.basename(str(entries[0].model_path)), e)
         finally:
+            dead = {id(e) for e in entries}
             with self._lock:
-                # The segment's teardown cleared MLX's cache as it ended.
-                self._land(lambda t: t.seg and t.key is entry, cleared=True)
+                self._land(lambda t: t.seg and id(t.key) in dead, cleared=True)
 
     def _shed_settled(self) -> None:
         """Wait, with no lock held on entry, for the teardowns of the

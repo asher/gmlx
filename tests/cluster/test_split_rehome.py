@@ -1550,3 +1550,43 @@ def test_rehome_unloads_when_concurrent_pin_changes_cuts(make_node, gguf, monkey
     finally:
         m.alpha.close()
         m.beta.close()
+
+
+def test_retained_preload_hold_transfers_across_rehome_and_prunes_on_forced_evict(
+        make_node, gguf, monkeypatch):
+    from gmlx.serve.patches import routes as patch_routes
+    from gmlx.serve.residency import _BusyHold
+
+    m = _macs(make_node, gguf, monkeypatch)
+    saved_holds = list(patch_routes._PRELOAD_HOLDS)
+    patch_routes._PRELOAD_HOLDS.clear()
+    try:
+        entry = m.alpha.pool.acquire(m.path, None, "auto", build_spec=Spec(cluster=PINNED))
+        assert entry.split is not None
+        hold = _BusyHold(m.alpha.pool, entry)
+        patch_routes._PRELOAD_HOLDS.append(hold)
+        m.alpha.pool.mark_retained(hold)
+        assert entry.busy == 1 and entry.retained == 1
+
+        # Re-home to whole: the retained hold transfers onto the replacement entry.
+        m.short["now"] = False
+        m.clock[0] += IDLE + 1.0
+        assert m.alpha.pool.rehome_idle() == [m.path]
+        whole = split_entry(m.alpha, m.path)
+        assert whole is not None and whole is not entry and whole.split is None
+        assert whole.busy == 1 and whole.retained == 1
+        assert hold._entry is whole
+        assert hold in patch_routes._PRELOAD_HOLDS
+        # Preload remains eviction-proof against clear(ignore_retained=False).
+        assert m.alpha.pool.clear(ignore_retained=False) is False
+        assert split_entry(m.alpha, m.path) is whole
+
+        # Forced evict (as POST /v1/cluster/pin uses) evicts whole and prunes _PRELOAD_HOLDS.
+        assert m.alpha.pool.evict(m.path, ignore_retained=True, keep_mark=True) is True
+        assert m.alpha.pool.resident_entry(m.path) is None
+        assert hold not in patch_routes._PRELOAD_HOLDS
+        assert hold._entry is None
+    finally:
+        patch_routes._PRELOAD_HOLDS[:] = saved_holds
+        m.alpha.close()
+        m.beta.close()

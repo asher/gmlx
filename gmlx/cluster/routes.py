@@ -391,6 +391,10 @@ def pin(body: dict) -> dict:
         evicted = bool(node.pool.evict(path, ignore_retained=True, keep_mark=True))
     except ModelBusyError:
         busy = True
+    if evicted:
+        from gmlx.serve.patches.routes import _release_preload_holds
+
+        _release_preload_holds(node.pool, path, only_evicted=True)
     _log.info("cluster: %s %s%s", os.path.basename(path),
               f"is pinned to {_pin_text(pins)}" if pins is not None else "has no pin",
               "; it loads so once its requests end and it unloads" if busy else "")

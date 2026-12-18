@@ -647,29 +647,34 @@ def prepare_cluster(cfg, *, off: bool = False) -> None:
         global _OFF, _LIVE, _RECHECK
         on = False
         try:
-            on = _enabled(cfg)
-            if on:
-                await asyncio.to_thread(_start, cfg, live=_FOLLOW)
-                if _NODE is not None and _NODE.reason() is None:
-                    # In the log, where the menu bar's start finds it.
-                    await asyncio.to_thread(_note_app_keys, cfg, cfg.cluster, _KEYS_WHY_START)
-            else:
-                _OFF = off_reason(cfg)
-                # The environment is read once per process; the config and the
-                # store are read again at each reload.
-                _RECHECK = not cluster.off_by_env()
-            _LIVE = True
-        finally:
-            _READY.set()
-        try:
+            try:
+                on = _enabled(cfg)
+                if on:
+                    await asyncio.to_thread(_start, cfg, live=_FOLLOW)
+                    if _NODE is not None and _NODE.reason() is None:
+                        # In the log, where the menu bar's start finds it.
+                        await asyncio.to_thread(_note_app_keys, cfg, cfg.cluster, _KEYS_WHY_START)
+                else:
+                    _OFF = off_reason(cfg)
+                    # The environment is read once per process; the config and the
+                    # store are read again at each reload.
+                    _RECHECK = not cluster.off_by_env()
+                _LIVE = True
+            finally:
+                _READY.set()
             async with original(app_) as state:
                 yield state
         finally:
             with _RECHECK_LOCK:
                 _LIVE = _RECHECK = False
-            # A reload may have started it since.
+            # A reload may have started it since, or startup may have been
+            # cancelled or raised after _start() created _NODE.
             if on or _NODE is not None:
-                await asyncio.to_thread(stop_cluster)
+                try:
+                    await asyncio.to_thread(stop_cluster)
+                except asyncio.CancelledError:
+                    stop_cluster()
+                    raise
 
     # Linked, as the session sockets' lifespan is: each wraps the one
     # below it.
