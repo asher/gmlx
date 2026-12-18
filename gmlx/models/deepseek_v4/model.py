@@ -1437,13 +1437,15 @@ def _sparse_kernel_prefill(
     q, local_kv, pooled, topk, local_mask, pooled_mask, scale, sinks,
     window: int, left_padding: Optional[mx.array] = None,
 ) -> Optional[mx.array]:
-    """Every query in one call of the prefill kernel, which derives each
+    """Prefill attention through ``sdpa_sparse_prefill``, which derives each
     query's window rows from its position: query l of the L sits at row
-    S - L + l of ``local_kv`` and reads the ``window`` rows up to it. The
-    caller's ``local_mask`` must be that band (create_causal_mask with the
-    sliding window, or BatchRotatingKVCache's 4D left-padded band when
-    ``left_padding`` is supplied). Only its shape is checked. None when the
-    shapes or masks fall outside what the kernel takes."""
+    S - L + l of ``local_kv`` and reads the ``window`` rows up to it. Queries
+    wider than ``_SPARSE_KERNEL_MAX_L`` slice into ``<= _SPARSE_KERNEL_MAX_L``
+    bands so every call stays on the NAX kernel. The caller's ``local_mask``
+    must be that band (create_causal_mask with the sliding window, or
+    BatchRotatingKVCache's 4D left-padded band when ``left_padding`` is
+    supplied). Only its shape is checked. None when the shapes or masks fall
+    outside what the kernel takes."""
     B, _, L, D = q.shape
     S = local_kv.shape[2]
     if (
@@ -1481,6 +1483,27 @@ def _sparse_kernel_prefill(
     import mlx_kquant as kq
 
     pooled, pool_kw = _pool_kernel_args(pooled)
+    if L > _SPARSE_KERNEL_MAX_L:
+        # mlx-kquant's NAX sdpa_sparse_prefill kernel caps at kMaxQueries
+        # (4096); slicing wider chunks keeps every query on the NAX path.
+        outs = []
+        zero_lp = (
+            mx.array(0, dtype=mx.int32) if left_padding is not None else None
+        )
+        for qs, qe, ks, ke in _query_bands(L, S, window, _SPARSE_KERNEL_MAX_L):
+            kw = dict(pool_kw)
+            if left_padding is not None:
+                kw["left_padding"] = (
+                    mx.maximum(left_padding - ks, zero_lp)
+                    if ks > 0
+                    else left_padding
+                )
+            sm = None if sel_mask is None else sel_mask[:, qs:qe]
+            outs.append(kq.sdpa_sparse_prefill(
+                q[:, :, qs:qe], local_kv[:, :, ks:ke], pooled, topk[:, qs:qe],
+                scale, window, sinks=sinks, sel_mask=sm, **kw,
+            ))
+        return mx.concatenate(outs, axis=2)
     if left_padding is not None:
         pool_kw["left_padding"] = left_padding
     return kq.sdpa_sparse_prefill(

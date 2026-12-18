@@ -522,3 +522,143 @@ def test_decode_window_only_and_small_pool_take_sparse_kernel(monkeypatch, B):
     assert seen_d == [], seen_d
     diff = mx.abs(out_k.astype(mx.float32) - out_d.astype(mx.float32)).max().item()
     assert diff < 0.25, diff
+
+
+def test_sparse_kernel_prefill_slices_queries_above_max_l(monkeypatch):
+    """Queries wider than _SPARSE_KERNEL_MAX_L slice into <= max_l bands with
+    aligned local_kv windows, sel_mask slices, PackedPool scales, and shifted
+    left_padding; L == _SPARSE_KERNEL_MAX_L stays a single unsliced call."""
+    from gmlx.models.deepseek_v4.cache import PackedPool
+
+    seen = []
+
+    def fake_prefill(q, local_kv, pooled, topk, scale, window,
+                     sinks=None, sel_mask=None, left_padding=None,
+                     pool_scales=None, **kw):
+        seen.append((
+            int(q.shape[2]),
+            int(local_kv.shape[2]),
+            None if sel_mask is None else tuple(sel_mask.shape),
+            None if left_padding is None else left_padding.tolist(),
+            pool_scales is not None,
+        ))
+        return mx.zeros_like(q)
+
+    _install_kq(monkeypatch, _chain_kernel([]), fake_prefill)
+    monkeypatch.setattr(v4, "_SPARSE_KERNEL_DIMS", (16,))
+    monkeypatch.setattr(v4, "_SPARSE_KERNEL_DTYPES", (mx.float32,))
+    monkeypatch.setattr(v4, "_SPARSE_KERNEL_MAX_L", 4)
+    monkeypatch.setattr(v4, "_SPARSE_PREFILL_LP", [True])
+
+    B, H, L, S, D, W, P, N = 2, 2, 10, 14, 16, 5, 8, 3
+    q = mx.zeros((B, H, L, D), dtype=mx.float32)
+    kv = mx.zeros((B, 1, S, D), dtype=mx.float32)
+    packed = PackedPool(
+        mx.zeros((B, P, D // 2), dtype=mx.uint8),
+        mx.zeros((B, P, D // 16), dtype=mx.uint8),
+    )
+    topk = mx.zeros((B, L, N), dtype=mx.int32)
+    sel = mx.ones((B, 1, L, N), dtype=mx.bool_)
+    lp = mx.array([0, 6], dtype=mx.int32)
+
+    out = v4._sparse_kernel_prefill(
+        q, kv, packed, topk, None, sel, 0.25, None, W, left_padding=lp,
+    )
+    assert out is not None and out.shape == (B, H, L, D)
+    # koff = 4, W = 5 -> bands:
+    #   qs=0..4: ks=0, ke=8   (S=8),  lp=[0, 6]
+    #   qs=4..8: ks=4, ke=12  (S=8),  lp=[0, 2]
+    #   qs=8..10: ks=8, ke=14 (S=6),  lp=[0, 0]
+    assert seen == [
+        (4, 8, (B, 4, N), [0, 6], True),
+        (4, 8, (B, 4, N), [0, 2], True),
+        (2, 6, (B, 2, N), [0, 0], True),
+    ]
+
+    # Exact L == _SPARSE_KERNEL_MAX_L boundary stays one unsliced call.
+    seen.clear()
+    out_eq = v4._sparse_kernel_prefill(
+        q[:, :, :4], kv[:, :, :6], packed, topk[:, :4], None,
+        mx.ones((1, 4, N), dtype=mx.bool_), 0.25, None, W, left_padding=lp,
+    )
+    assert out_eq is not None and out_eq.shape == (B, H, 4, D)
+    assert seen == [(4, 6, (1, 4, N), [0, 6], True)]
+
+    # Value parity on CPU/GPU via _band_kernel, including S == L, window == 1,
+    # and broadcast [1, L, N] sel_mask.
+    calls = []
+    _install_kq(monkeypatch, _chain_kernel([]), _band_kernel(calls))
+    keys = mx.random.split(mx.random.key(99), 4)
+    qr = mx.random.normal((B, H, L, D), key=keys[0])
+    kvr = mx.random.normal((B, 1, L, D), key=keys[1])
+    pr = mx.random.normal((B, P, D), key=keys[2])
+    ti = mx.random.randint(0, P, (B, L, N), key=keys[3], dtype=mx.int32)
+    bcast_sel = mx.arange(N)[None, None, :] < (mx.arange(L)[None, :, None] % N + 1)
+    for win in (1, 5):
+        calls.clear()
+        monkeypatch.setattr(v4, "_SPARSE_KERNEL_MAX_L", L)
+        ref = v4._sparse_kernel_prefill(qr, kvr, pr, ti, None, bcast_sel, 0.25, None, win)
+        monkeypatch.setattr(v4, "_SPARSE_KERNEL_MAX_L", 4)
+        got = v4._sparse_kernel_prefill(qr, kvr, pr, ti, None, bcast_sel, 0.25, None, win)
+        assert ref is not None and got is not None
+        mx.eval(ref, got)
+        assert [c[0] for c in calls] == [L, 4, 4, 2]
+        assert mx.allclose(got, ref, atol=1e-3, rtol=1e-3)
+
+
+def test_sparse_kernel_prefill_sliced_matches_unsliced_on_metal(monkeypatch):
+    """Slicing L > _SPARSE_KERNEL_MAX_L into <= max_l bands matches the
+    unsliced sdpa_sparse_prefill output with and without left_padding."""
+    from helpers import _real_apple_gpu
+
+    if not _real_apple_gpu():
+        pytest.skip("needs a real Apple GPU")
+    kq = pytest.importorskip("mlx_kquant")
+    if not hasattr(kq, "sdpa_sparse_prefill"):
+        pytest.skip("mlx-kquant without sdpa_sparse_prefill")
+
+    monkeypatch.setattr(v4, "_SPARSE_PREFILL_LP", [None])
+    has_lp = v4._sparse_prefill_takes_left_padding()
+
+    keys = mx.random.split(mx.random.key(42), 5)
+    B, H, L, S, D, W, P, N = 2, 4, 10, 14, 512, 5, 16, 4
+    q = mx.random.normal((B, H, L, D), key=keys[0]).astype(mx.bfloat16)
+    kv = mx.random.normal((B, 1, S, D), key=keys[1]).astype(mx.bfloat16)
+    pooled = mx.random.normal((B, P, D), key=keys[2]).astype(mx.bfloat16)
+    sinks = mx.random.normal((H,), key=keys[3]).astype(mx.bfloat16)
+    topk = mx.random.randint(0, P, (B, L, N), key=keys[4], dtype=mx.int32)
+    sel_mask = mx.broadcast_to(
+        mx.arange(N)[None, None, :] < (mx.arange(L)[None, :, None] % N + 1),
+        (B, L, N),
+    )
+    lp = mx.array([0, 6], dtype=mx.int32)
+    scale = D ** -0.5
+
+    ref_no_lp = v4._sparse_kernel_prefill(
+        q, kv, pooled, topk, None, sel_mask, scale, sinks, W,
+    )
+    assert ref_no_lp is not None
+    mx.eval(ref_no_lp)
+    ref_lp = None
+    if has_lp:
+        ref_lp = v4._sparse_kernel_prefill(
+            q, kv, pooled, topk, None, sel_mask, scale, sinks, W, left_padding=lp,
+        )
+        assert ref_lp is not None
+        mx.eval(ref_lp)
+
+    monkeypatch.setattr(v4, "_SPARSE_KERNEL_MAX_L", 4)
+    got_no_lp = v4._sparse_kernel_prefill(
+        q, kv, pooled, topk, None, sel_mask, scale, sinks, W,
+    )
+    assert got_no_lp is not None
+    mx.eval(got_no_lp)
+    assert mx.abs(got_no_lp.astype(mx.float32) - ref_no_lp.astype(mx.float32)).max().item() == 0.0
+
+    if has_lp:
+        got_lp = v4._sparse_kernel_prefill(
+            q, kv, pooled, topk, None, sel_mask, scale, sinks, W, left_padding=lp,
+        )
+        assert got_lp is not None
+        mx.eval(got_lp)
+        assert mx.abs(got_lp.astype(mx.float32) - ref_lp.astype(mx.float32)).max().item() == 0.0
