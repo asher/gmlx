@@ -240,7 +240,8 @@ class Advertisement:
             self._signal(signal.SIGKILL)
             self.proc.wait()
         finally:
-            self._stopped = True
+            if self.proc.returncode is not None:
+                self._stopped = True
 
     def _signal(self, sig: int) -> None:
         with contextlib.suppress(OSError):

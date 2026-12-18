@@ -250,6 +250,8 @@ class _Rehome:
             if pin is not None:
                 raise NeedsPeers("a cluster pin was set while re-homing")
         elif run.forming and run.kept is not None:
+            if splits is None:
+                raise _RehomeCancelled("the cluster stopped while re-forming")
             if _pin_differs(pin, getattr(run.kept, "plan", None)):
                 raise _RehomeCancelled("a new pin was set while re-forming")
 

@@ -799,6 +799,21 @@ class _Segments:
         when they cannot, with nothing taken, and for a segment that drains."""
         nbytes = max(0, int(nbytes))
         head = self._lora_head(0) if nbytes > 0 else None
+        reclaimable = 0
+        if head is not None and nbytes > 0:
+            from gmlx.stream.table_hold import reclaimable_bytes
+
+            # headroom_bytes() includes reclaimable held tables, which
+            # book_snapshot never reclaims. Under cap_applies(), dropped
+            # snapshots still sitting in MLX's cache are reusable space.
+            reclaimable = reclaimable_bytes()
+            if self._headroom_fn is None:
+                from gmlx.cluster.memory import landed_in_cache
+
+                from .capacity import cap_applies
+
+                if cap_applies():
+                    head = head + landed_in_cache()
         fallback_budget = 0
         if not self._budget and head is None and nbytes > 0:
             from gmlx.cluster.placement import local_room_bytes
@@ -822,9 +837,18 @@ class _Segments:
             budget_short = (held + nbytes - eff_budget) if (
                 self._budget or fallback_budget) else 0
             head_short = 0
+            head_room = 0
             if head is not None and nbytes > 0:
                 unready = sum(s.nbytes for s in book.values() if not s.ready)
-                head_room = int(head) - self._incoming - self._body_bytes - unready - reserve
+                lora_pending = sum(
+                    e.lora.pending for e in self._entries.values()
+                    if e.lora is not None
+                )
+                head_room = (
+                    int(head) - reclaimable - self._incoming - self._body_bytes
+                    - unready - self._building - self._drains_hold()
+                    - self._reserved_room_bytes() - lora_pending - reserve
+                )
                 head_short = nbytes - head_room
             short = max(budget_short, head_short, 0)
             keep = (entry.segment, source)
@@ -833,7 +857,7 @@ class _Segments:
                 if head is not None and head_short > budget_short:
                     raise SegmentNoRoom(
                         f"no room for a prefix snapshot of {nbytes / 1e9:.2f} GB "
-                        f"in {max(0, int(head) - reserve) / 1e9:.2f} GB of live headroom")
+                        f"in {max(0, head_room) / 1e9:.2f} GB of live headroom")
                 raise SegmentNoRoom(
                     f"no room for a prefix snapshot of {nbytes / 1e9:.2f} GB "
                     f"in the {eff_budget / 1e9:.1f} GB budget beside "

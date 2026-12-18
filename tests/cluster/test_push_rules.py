@@ -2078,7 +2078,7 @@ def test_sweep_does_not_unlink_part_claimed_between_stat_and_unlink(pushing, mon
 
     def race_stat(path, *a, **kw):
         st = real_stat(path, *a, **kw)
-        if not claimed[0] and path == "resume.gguf.push.part":
+        if not claimed[0] and path in ("resume.gguf.push.part", "resume.gguf.push.json"):
             claimed[0] = True
             # Simulate Link A claiming resume.gguf right after Link B's initial stat.
             with p.rx._lock:
@@ -2167,6 +2167,23 @@ def test_parts_below_handles_same_dir_case_variant_and_trailing_slash(tmp_path, 
     assert parts_below(str(alt), str(folder)) == ["."]
     assert parts_below(str(alt) + os.sep, str(folder)) == ["."]
     assert parts_below(str(alt / "a.gguf") + os.sep, str(folder)) == ["a.gguf"]
+    # Relative path under case mismatch resolves real_path before walking parents.
+    monkeypatch.setattr(
+        os.path, "realpath",
+        lambda p: str(alt / p) if not os.path.isabs(p) else fake_realpath(p),
+    )
+    assert parts_below("sub/b.gguf", str(folder)) == ["sub", "b.gguf"]
+
+    # <symlink>/.. must resolve the symlink before applying '..' so an escape
+    # symlink inside folder cannot falsely match folder via lexical normpath.
+    monkeypatch.undo()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target_sub = outside / "sub"
+    target_sub.mkdir()
+    escape = folder / "link_out"
+    escape.symlink_to(target_sub)
+    assert parts_below(str(escape / ".." / "secret.gguf"), str(folder)) is None
 
 
 # L8: Interleaved multi-shard FILE_DATA syncs all dirty shards before writing

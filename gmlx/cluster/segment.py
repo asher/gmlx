@@ -141,8 +141,7 @@ def held_bytes(shards, segment: Segment, env=None) -> int:
     rule a whole load follows (``table_pread.deferred_tables``) under the
     table setting in ``env`` (None reads os.environ). Reads only the
     headers."""
-    import os
-
+    from gmlx.envflags import env_value
     from gmlx.load.headerscan import scan_gguf
     from gmlx.stream.table_pread import deferred_tables
     from gmlx.stream.table_stream import segment_table_context
@@ -150,8 +149,7 @@ def held_bytes(shards, segment: Segment, env=None) -> int:
     shards = list(shards)
     scans = [scan_gguf(s, array_limit=0) for s in shards]
     arch = scans[0].kv.get("general.architecture") if scans else None
-    tbl = (env.get("GMLX_STREAM_PLE") if env is not None
-           else os.environ.get("GMLX_STREAM_PLE", ""))
+    tbl = env_value("GMLX_STREAM_PLE", env)
     # Isolate pricing from process-global _FORCED, _FOR_MEMORY and _HOLD_ALLOWED
     # latches set by concurrent local chat builds.
     with segment_table_context(shards[0] if shards else None, tbl):

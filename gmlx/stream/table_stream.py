@@ -871,13 +871,13 @@ def streamed_table_ranges(shards: list[str], budget: int | None,
     hold = any(table_hold_allowed(p) for p in shards)
     if _selected(tbytes, total, budget, latch, env,
                  rule_arch(arch, None, hold)):
-        keep = {name for _, name, _, _ in tables}
+        selected = {name for _, name, _, _ in tables}
     else:
         # The tables a load holds as their file bytes it reads itself.
-        keep = set(load_table_sources(shards, arch, env=env))
+        selected = set(load_table_sources(shards, arch, env=env, holds=keep))
     out: dict[str, list[tuple[int, int]]] = {}
     for path, name, off, n in tables:
-        if name in keep:
+        if name in selected:
             out.setdefault(path, []).append((off, off + n))
     return {p: sorted(r) for p, r in out.items()}
 

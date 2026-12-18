@@ -1538,6 +1538,9 @@ def test_shortfall_waiting_survives_want_growth_and_other_join_probe(rig):
         _pass(rig, g)
         assert g.admitted == []
         assert gov.shortfall_waiting(g, [1])
+        import gmlx.serve.admit_gate as ag
+
+        assert "waiting for peer teardown" in ag._LAST_DEFER
         # Another requeued join [2] probes cover_admission_shortfall -> must not clear [1].
         assert not gov.cover_admission_shortfall(g, 3 * GB, 0.0, uids=[2])
         assert gov.shortfall_waiting(g, [1])

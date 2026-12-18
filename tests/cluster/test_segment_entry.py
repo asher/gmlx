@@ -1556,15 +1556,55 @@ def test_segment_held_bytes_and_table_context_isolate_all_shards_from_global_lat
         monkeypatch.setattr("gmlx.stream.table_pread.deferred_tables", spy_deferred)
         monkeypatch.setattr("gmlx.load.headerscan.scan_gguf", lambda p, array_limit=0: SimpleNamespace(
             kv={"general.architecture": "llama"},
-            tensors=[SimpleNamespace(name="blk.2.attn_q.weight", nbytes=4096)],
+            tensors=[SimpleNamespace(name="blk.2.attn_q.weight", nbytes=4096, shape=(64, 32))],
         ))
         seg = seg_mod.Segment(2, 4, 4)
         assert seg_mod.held_bytes([s0, s1], seg, env={"GMLX_STREAM_PLE": ""}) == 8192
         assert seg_mod.held_bytes([s0, s1], seg, env={"GMLX_STREAM_PLE": " MEMORY "}) == 8192
         assert seen_mem == [(False, False, False, False), (False, False, False, True)]
+
+        # placement.layer_costs_of also wraps deferred_tables in segment_table_context.
+        from gmlx.cluster import placement as pl
+
+        seen_mem.clear()
+        monkeypatch.setattr("gmlx.commands.tool_preflight._shards", lambda p: [s0, s1])
+        fake_spec = SimpleNamespace(
+            n_layers=4, embed_tensors=(), head_tensors=(), segment_extra_tensors=(), hop=None,
+        )
+        pl.layer_costs_of(s0, fake_spec, ctx=128, env={"GMLX_STREAM_PLE": "memory"},
+                          priced=({}, [], 4, True))
+        assert seen_mem == [(False, False, False, True)]
     finally:
         ts.force_table_stream(False)
         ts.stream_tables_for_memory(s0, False)
         ts.stream_tables_for_memory(s1, False)
         ts.allow_table_hold(s0, False)
         ts.allow_table_hold(s1, False)
+
+
+def test_streamed_table_ranges_passes_holds_keep_to_load_table_sources(tmp_path, monkeypatch):
+    from gmlx.stream import table_pread as tp
+    from gmlx.stream import table_stream as ts
+
+    shard = str(tmp_path / "m.gguf")
+    monkeypatch.setattr("gmlx.load.headerscan.scan_gguf", lambda p, array_limit=0: SimpleNamespace(
+        path=p,
+        data_offset=0,
+        kv={"general.architecture": "hy_v4_flash"},
+        tensors=[
+            SimpleNamespace(name="per_layer_token_embd.weight", offset=0, nbytes=1024),
+            SimpleNamespace(name="blk.0.attn_q.weight", offset=1024, nbytes=4096),
+        ],
+    ))
+    monkeypatch.setattr(ts, "_selected", lambda *a, **k: False)
+    seen_holds: list = []
+
+    def spy_load(shards, arch, *, env=None, holds=None, **kw):
+        seen_holds.append(holds)
+        return {"per_layer_token_embd.weight": object()}
+
+    monkeypatch.setattr(tp, "load_table_sources", spy_load)
+    keep_fn = lambda name: name == "per_layer_token_embd.weight"  # noqa: E731
+    got = ts.streamed_table_ranges([shard], budget=1 << 30, keep=keep_fn)
+    assert seen_holds == [keep_fn]
+    assert got == {shard: [(0, 1024)]}

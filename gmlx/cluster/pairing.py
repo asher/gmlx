@@ -475,8 +475,8 @@ class ClusterHome:
         """Take back this process's :meth:`hold_port`, once it no longer
         listens on ``port``."""
         path = self.port_hold_file(port)
-        with self.locked():
-            with contextlib.suppress(PairingError, OSError):
+        with contextlib.suppress(PairingError, OSError):
+            with self.locked():
                 doc = self._read_json(path, None, NODE_FILE_MAX)
                 if isinstance(doc, dict) and doc.get("pid") == os.getpid():
                     path.unlink()

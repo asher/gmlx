@@ -862,7 +862,7 @@ class SegmentHost:
                    if held is not None else None)
         if (profile is not None and profile.fused_min_step
                 and cols >= profile.fused_min_step):
-            scores = int(profile.fused_mask_bytes)
+            scores = int(profile.fused_mask_bytes) * cols * (depth + cols)
         else:
             scores = rows * heads * cols * (depth + cols) * 2
         return max(int(h.nbytes), scores)
@@ -969,7 +969,7 @@ class SegmentHost:
             if held is None:
                 raise SegmentOpError(Status.E_NOT_FOUND, f"no cache {h:#x} on this segment")
             hs.append(held)
-        if op in _MUTATES and any(h.snapshot for h in hs):
+        if (op in _MUTATES or op == Op.CACHE_MERGE) and any(h.snapshot for h in hs):
             raise SegmentOpError(Status.E_REFUSED,
                                  "a prefix snapshot cannot be mutated in place")
         is_snapshot = op == Op.CACHE_CLONE and bool(meta.get("snapshot"))
@@ -984,9 +984,12 @@ class SegmentHost:
                 raise SegmentOpError(Status.E_REFUSED, (
                     f"CACHE_EXTEND would hold {hs[0].rows + hs[1].rows} rows, past the "
                     f"{MAX_BATCH_ROWS} limit"))
-        elif op == Op.CACHE_MERGE and len(hs) > MAX_BATCH_ROWS:
-            raise SegmentOpError(Status.E_REFUSED, (
-                f"CACHE_MERGE names {len(hs)} caches, past the {MAX_BATCH_ROWS} limit"))
+        elif op == Op.CACHE_MERGE:
+            if len(set(handles)) != len(handles):
+                raise SegmentOpError(Status.E_PROTO, "CACHE_MERGE takes distinct caches")
+            if len(hs) > MAX_BATCH_ROWS:
+                raise SegmentOpError(Status.E_REFUSED, (
+                    f"CACHE_MERGE names {len(hs)} caches, past the {MAX_BATCH_ROWS} limit"))
         self._admit_op(op, hs, meta)
         if op == Op.CACHE_MAKE:
             stamp = _cascade_of(meta)
@@ -2497,6 +2500,30 @@ def _follower_config(model_type: str, config: dict) -> dict:
             cur[lkey] = 1
     if model_type == QWEN3_OMNI:
         out["enable_audio_output"] = False
+        thinker = out.get("thinker_config")
+        if not isinstance(thinker, dict):
+            raise ValueError(f"the {model_type} config of the LOAD has non-mapping thinker_config")
+        # AudioModel eagerly allocates a NumPy (max_source_positions, d_model)
+        # sinusoid table on construction, before the residency gate runs. The
+        # follower drops the audio tower right after build_vlm_model, so replace
+        # audio_config with a fixed tiny dummy (even d_model >= 4 to avoid
+        # zero division in SinusoidsPositionEmbedding).
+        thinker["audio_config"] = {
+            "model_type": "qwen3_omni_moe_audio_encoder",
+            "d_model": 4,
+            "encoder_layers": 1,
+            "encoder_attention_heads": 1,
+            "encoder_ffn_dim": 4,
+            "num_hidden_layers": 1,
+            "num_mel_bins": 8,
+            "output_dim": 4,
+            "downsample_hidden_size": 4,
+            "activation_function": "gelu",
+            "conv_chunksize": 4,
+            "n_window": 2,
+            "n_window_infer": 4,
+            "max_source_positions": 4,
+        }
         # ModelConfig.from_dict still parses talker_config and code2wav_config
         # when enable_audio_output is False, and TalkerConfig's TextConfig has
         # 15 required fields. Supply a tiny dummy from the verified thinker text

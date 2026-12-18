@@ -975,6 +975,8 @@ def test_preload_warm_waits_for_cluster_lifespan_before_loading(monkeypatch):
     monkeypatch.setattr(cp, "_start", fake_start)
     monkeypatch.setattr(cp, "stop_cluster", lambda: None)
     monkeypatch.setattr(cp, "_NODE", None)
+    monkeypatch.setattr(cp, "_CFG", None)
+    monkeypatch.setattr(cp, "_FOLLOW", None)
     monkeypatch.setattr(routes, "_warm_context_lengths", lambda: None)
     monkeypatch.setattr(
         routes, "_load_resident",
@@ -987,6 +989,7 @@ def test_preload_warm_waits_for_cluster_lifespan_before_loading(monkeypatch):
 
     app.router.lifespan_context = noop_lifespan
     cfg = SimpleNamespace(cluster=SimpleNamespace(enabled=True))
+    t = None
     try:
         cp.prepare_cluster(cfg)
         t = routes.spawn_preload_warm("pinned-always", retain=False)
@@ -1009,8 +1012,10 @@ def test_preload_warm_waits_for_cluster_lifespan_before_loading(monkeypatch):
         assert len(seen) == 1 and seen[0][0] == "pinned-always" and seen[0][1] is pool.splits
     finally:
         proceed.set()
-        app.router.lifespan_context = orig_lifespan
         cp._READY.set()
+        if t is not None and t.is_alive():
+            t.join(30)
+        app.router.lifespan_context = orig_lifespan
 
 
 # H7: Split coordinator latches allow_table_hold for tables: memory after _gate

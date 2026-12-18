@@ -393,3 +393,60 @@ def test_split_admission_uses_live_bytes_not_snapshots_and_tracks_remote_live_de
     assert v is not None and v.peer is not None
     # width=2, tokens=max(16384, 100)=16384 -> total = 2 * 2048 * 16384 - 500_000.
     assert v.peer[0] == pytest.approx(2 * 2048.0 * 16384 - 500_000.0)
+
+
+def test_fixed_rows_boot_rates_and_state_only_slack_and_governor_demand(monkeypatch):
+    import gmlx.gen.prefill_decay as prefill_decay
+    import gmlx.serve.capacity as cap
+    import gmlx.serve.governor as gov
+    import gmlx.serve.memory as sm
+    from gmlx.serve.mem_preflight import FixedRows
+    from test_admit_gate import FakeGen, _pending
+
+    monkeypatch.setattr(prefill_decay, "split_headroom_bytes", lambda: 1e12)
+    monkeypatch.setattr(prefill_decay, "score_transient_bytes", lambda *a, **k: 0.0)
+    monkeypatch.setattr(sm, "join_reserve_bytes", lambda *a, **k: 0.0)
+    monkeypatch.setattr(
+        cap, "boot_kv_rates",
+        lambda model: {
+            "state": {"rate": 50_000_000.0, "window": FixedRows(1)},
+            "kv": {"rate": 1024.0, "window": None},
+        },
+    )
+
+    # Cold boot_kv_rates with FixedRows(1): project_admission prices FixedRows(1)
+    # per row (not times tokens), and admission_slack_bytes / _demand_bytes
+    # exclude FixedRows(1) from per-token rate sums.
+    from test_admit_gate import FakeBatch
+
+    g_cold = FakeGen(rows=1)
+    g_cold._generation_batch = FakeBatch([100], [])
+    verdict = sm.project_admission(g_cold, [_pending(2, 500, 500)])
+    assert verdict is not None
+    # width=2, tokens=1000 rounded up to 256-token step block (1024):
+    # 2 * (50_000_000 * 1 + 1024 * 1024) = 102_097_152 (FixedRows(1) stays 1).
+    assert verdict[0] == pytest.approx(2 * (50_000_000.0 + 1024.0 * 1024))
+    # Also verify model_now self-consistency rescale does not blow up FixedRows(1).
+    g_cold._kq_admit_live_bytes = 50_000_000.0 + 1024.0 * 500
+    g_cold._kq_admit_live_depth = 500
+    verdict2 = sm.project_admission(g_cold, [_pending(2, 500, 500)])
+    assert verdict2 is not None
+    assert verdict2[0] == pytest.approx(
+        2 * (50_000_000.0 + 1024.0 * 1024) - (50_000_000.0 + 1024.0 * 500)
+    )
+    assert sm.admission_slack_bytes(g_cold, 1) == pytest.approx(1024.0 * 2 * sm._STEP_BLOCK)
+    st_cold = gov._state(g_cold)
+    st_cold.tok_ema = 10.0
+    rate_cold, _ = gov._demand_bytes(g_cold, st_cold)
+    assert rate_cold == pytest.approx(1024.0 * 1 * 10.0)
+
+    # State-only coordinator (_kq_admit_state_only=True, _kq_admit_kv_rates={}):
+    # neither admission_slack_bytes nor _demand_bytes falls back to boot_kv_rates.
+    g_state = FakeGen(rows=2)
+    g_state._kq_admit_kv_rates = {}
+    g_state._kq_admit_state_only = True
+    assert sm.admission_slack_bytes(g_state, 1) == 0.0
+    st_state = gov._state(g_state)
+    st_state.tok_ema = 10.0
+    rate_state, _ = gov._demand_bytes(g_state, st_state)
+    assert rate_state == 0.0

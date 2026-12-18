@@ -1092,13 +1092,11 @@ def test_tcp_connect_falls_back_across_getaddrinfo_results(monkeypatch):
     t = threading.Thread(target=accept_one, daemon=True)
     t.start()
     try:
-        # Reserve an unused loopback port for the first (refused) address.
-        dead = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
-        dead.bind(("127.0.0.1", 0))
-        dead_port = dead.getsockname()[1]
-        dead.close()
+        # First candidate targets IPv6 loopback on srv's IPv4-only port so it
+        # gets an immediate OSError (ECONNREFUSED / EADDRNOTAVAIL) without
+        # freeing any port for parallel workers, then falls back to 127.0.0.1.
         infos = [
-            (_sock.AF_INET, _sock.SOCK_STREAM, 0, "", ("127.0.0.1", dead_port)),
+            (_sock.AF_INET6, _sock.SOCK_STREAM, 0, "", ("::1", port, 0, 0)),
             (_sock.AF_INET, _sock.SOCK_STREAM, 0, "", ("127.0.0.1", port)),
         ]
         monkeypatch.setattr(tr, "_addrinfos", lambda host, p, passive=False: infos)
@@ -1163,6 +1161,31 @@ def test_tcp_conn_closes_on_keyboard_interrupt_in_send_and_recv():
     finally:
         s3.close()
         s4.close()
+
+
+def test_tcp_connect_closes_socket_on_keyboard_interrupt(monkeypatch):
+    from gmlx.cluster import transport as tr
+
+    closed: list[bool] = []
+
+    class _FakeSock:
+        def settimeout(self, t):
+            pass
+
+        def connect(self, addr):
+            raise KeyboardInterrupt
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(
+        tr, "_addrinfos",
+        lambda host, p, passive=False: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", p))],
+    )
+    monkeypatch.setattr(tr.socket, "socket", lambda *a, **k: _FakeSock())
+    with pytest.raises(KeyboardInterrupt):
+        tr.TcpTransport().connect("127.0.0.1", 8790, timeout=5.0)
+    assert closed == [True]
 
 
 # L2: ClusterProtocolError arriving at or past deadline must remain a

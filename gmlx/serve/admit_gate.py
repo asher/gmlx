@@ -174,6 +174,7 @@ def _should_decline(gen) -> bool:
     cands = pending[: len(uids)]
     hold = admission_hold_reason(gen)
     peer = None
+    waiting_peer = False
     if hold:
         projected, headroom, parts = 0.0, 0.0, hold
         if _evict_shortfall_held(gen, cands):
@@ -211,9 +212,11 @@ def _should_decline(gen) -> bool:
         else:
             from .governor import shortfall_waiting
 
-            if (_evict_shortfall(gen, cands, projected)
-                    or (not shortfall_waiting(gen, uids)
-                        and _fits_with_tables(projected, headroom, tables))):
+            if _evict_shortfall(gen, cands, projected):
+                _log_admit(gen, uids, deferred)
+                return False
+            waiting_peer = shortfall_waiting(gen, uids)
+            if not waiting_peer and _fits_with_tables(projected, headroom, tables):
                 _log_admit(gen, uids, deferred)
                 return False
 
@@ -253,6 +256,9 @@ def _should_decline(gen) -> bool:
 
     if hold:
         _LAST_DEFER = hold
+    elif waiting_peer and projected <= headroom:
+        _LAST_DEFER = (f"waiting for peer teardown to cover governed shortfall "
+                       f"(projected {projected / 1e9:.1f} GB, {parts})")
     elif peer is None and dropping():
         _LAST_DEFER = ("a lookup table another model holds in memory is "
                        "dropped at its next step")

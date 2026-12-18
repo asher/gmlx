@@ -852,7 +852,9 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
     from gmlx.commands.tool_preflight import _shards
     from gmlx.load.headerscan import scan_gguf
     from gmlx.serve import capacity
+    from gmlx.envflags import env_value
     from gmlx.stream.table_pread import deferred_tables
+    from gmlx.stream.table_stream import segment_table_context
 
     from .segment import _matches
 
@@ -873,9 +875,11 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
     # stream budget, and an offer's room sits under that budget: every
     # range that fits its node reads them from the file, and one that
     # does not fits neither way. The node's LOAD prices them by its own
-    # budget (segment.held_bytes).
-    unheld = (deferred_tables(shards, arch, budget=sys.maxsize, latched=False, env=env,
-                              holds=lambda name: True) if arch else {})
+    # budget (segment.held_bytes). Isolate from process-global table latches.
+    tbl = env_value("GMLX_STREAM_PLE", env)
+    with segment_table_context(shards[0] if shards else None, tbl):
+        unheld = (deferred_tables(shards, arch, budget=sys.maxsize, latched=False, env=env,
+                                  holds=lambda name: True) if arch else {})
     for h in scans:
         for t in h.tensors:
             if t.name in unheld:

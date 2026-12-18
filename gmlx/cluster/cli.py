@@ -988,7 +988,7 @@ def _ask_local_network(a, ccfg) -> float | None:
     the app needs the permission. Returns when it was raised, or None."""
     from . import localnet
 
-    target = a.host if a.code else ccfg.bind
+    target = a.host if a.code is not None else ccfg.bind
     if target is not None and _loopback(target):
         return None
     if localnet.holder().exempt or not localnet.raise_prompt():

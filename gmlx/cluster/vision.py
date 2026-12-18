@@ -239,10 +239,11 @@ def _built_deepstack(container, model_type: str) -> int | None:
 
 def text_config_of(config: dict):
     """The text config of a container's config: under the thinker for
-    Qwen3-Omni."""
-    thinker = config.get("thinker_config")
-    return (thinker.get("text_config") if isinstance(thinker, dict)
-            else config.get("text_config"))
+    Qwen3-Omni only."""
+    if config.get("model_type") == QWEN3_OMNI:
+        thinker = config.get("thinker_config")
+        return thinker.get("text_config") if isinstance(thinker, dict) else None
+    return config.get("text_config")
 
 
 def mmproj_bytes(mmproj_path: str) -> int:

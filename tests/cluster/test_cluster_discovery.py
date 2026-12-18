@@ -425,6 +425,28 @@ def test_advertisement_stop_does_not_signal_reaped_pid_twice(monkeypatch):
     adv.stop(timeout=0.1)
     assert signals == []
 
+    # KeyboardInterrupt before proc is reaped must not latch _stopped, so a
+    # caller's finally: adv.stop() still stops the process group.
+    proc2 = _FakeProc()
+    adv2 = object.__new__(discovery.Advertisement)
+    adv2.proc = proc2
+    adv2._stopped = False
+    interrupted = [False]
+
+    def fail_once(timeout):
+        if not interrupted[0]:
+            interrupted[0] = True
+            raise KeyboardInterrupt
+        return False
+
+    monkeypatch.setattr(adv2, "_ended", fail_once)
+    with pytest.raises(KeyboardInterrupt):
+        adv2.stop(timeout=0.1)
+    assert adv2._stopped is False and proc2.returncode is None
+    adv2.stop(timeout=0.1)
+    assert adv2._stopped is True and proc2.returncode == 0
+    assert (424242, signal.SIGKILL) in signals
+
 
 def test_interface_addrs_rejects_flags_and_parse_ifconfig_scopes_to_interface(monkeypatch):
     called: list = []

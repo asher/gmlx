@@ -952,12 +952,18 @@ def _demand_bytes(gen, st: _GovState) -> tuple:
     transient) is charged against headroom once; multiplying it into
     the rate math turns a deep pending prompt batch into a false
     collision."""
+    from .mem_preflight import FixedRows
+
     rates = getattr(gen, "_kq_admit_kv_rates", None)
-    if not rates:
+    state_only = bool(getattr(gen, "_kq_admit_state_only", False))
+    if not rates and not state_only:
         from .capacity import boot_kv_rates
 
         rates = boot_kv_rates(getattr(gen, "model", None))
-    rate_sum = sum(k.get("rate", 0.0) for k in rates.values())
+    rate_sum = sum(
+        k.get("rate", 0.0) for k in (rates or {}).values()
+        if not isinstance(k.get("window"), FixedRows)
+    )
     rows = batch_rows(gen)
     rate = rate_sum * rows * max(st.tok_ema, 1.0)
     oneshot = st.pending_shed_bytes

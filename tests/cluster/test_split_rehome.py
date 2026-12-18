@@ -1518,8 +1518,27 @@ def test_rehome_unloads_when_concurrent_pin_changes_cuts(make_node, gguf, monkey
         try:
             with pytest.raises(residency_rehome._RehomeCancelled):
                 m.alpha.pool._rehome_insert_check(m.path)
+            # If splits becomes None while run.forming, _rehome_insert_check also cancels.
+            saved_splits = m.alpha.pool.splits
+            m.alpha.pool.splits = None
+            try:
+                with pytest.raises(residency_rehome._RehomeCancelled):
+                    m.alpha.pool._rehome_insert_check(m.path)
+            finally:
+                m.alpha.pool.splits = saved_splits
         finally:
             rehoming.reset(tok)
+
+        # close_splits() cancels any active re-home runs.
+        active = residency_rehome._Run(entry)
+        with m.alpha.pool._lock:
+            m.alpha.pool._rehome_runs[entry.cache_key] = active
+        try:
+            m.alpha.pool.close_splits()
+            assert active.cancelled is True
+        finally:
+            with m.alpha.pool._lock:
+                m.alpha.pool._rehome_runs.pop(entry.cache_key, None)
     finally:
         m.alpha.close()
         m.beta.close()

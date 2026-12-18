@@ -435,47 +435,87 @@ def test_load_refuses_evicted_when_segment_stops_before_attach(follower, monkeyp
 
 
 def test_gone_synchronizes_with_concurrent_link_models_mutations(follower):
-    """Concurrent Hosting._gone calls must not raise RuntimeError while
-    connection threads mutate link.models."""
+    """Real Hosting._gone, _reply_flags, _load, _unload and _end must always
+    touch link.models under Hosting._lock, even under concurrent load/unload."""
     f = follower
     mid = _load(f).model
     (entry,) = _segments(f.pool)
     with f.hosting._lock:
         (s, link) = next(iter(f.hosting._links.items()))
+
+    class _LockCheckedDict(dict):
+        def _check(self):
+            assert f.hosting._lock.locked(), "link.models accessed without Hosting._lock"
+
+        def __setitem__(self, k, v):
+            self._check()
+            return super().__setitem__(k, v)
+
+        def pop(self, *a):
+            self._check()
+            return super().pop(*a)
+
+        def values(self):
+            self._check()
+            return super().values()
+
+        def items(self):
+            self._check()
+            return super().items()
+
+        def clear(self):
+            self._check()
+            return super().clear()
+
+    with f.hosting._lock:
+        link.models = _LockCheckedDict(link.models)
+
+    # Exercise real Hosting._gone and _reply_flags against concurrent real LOAD/UNLOAD.
     stop = threading.Event()
     errors: list[BaseException] = []
+    other_host = object()
 
-    def mutate():
+    def reader_loop():
         try:
-            i = 100
-            while not stop.is_set():
-                with f.hosting._lock:
-                    link.models[i] = entry
-                with f.hosting._lock:
-                    link.models.pop(i, None)
-                i += 1
-        except BaseException as exc:  # noqa: BLE001
-            errors.append(exc)
-
-    def gone_loop():
-        try:
-            for _ in range(200):
-                with f.hosting._lock:
-                    _ = [sess for sess, lk in f.hosting._links.items()
-                         if any(e is entry for e in lk.models.values())]
+            for _ in range(100):
+                f.hosting._gone(other_host)
+                f.hosting._reply_flags(s)
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
         finally:
             stop.set()
 
-    t1 = threading.Thread(target=mutate)
-    t2 = threading.Thread(target=gone_loop)
+    def load_unload_loop():
+        try:
+            cur = mid
+            while not stop.is_set():
+                f.link.request(Op.UNLOAD, model=cur)
+                cur = _load(f).model
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=reader_loop)
+    t2 = threading.Thread(target=load_unload_loop)
     t1.start()
     t2.start()
     t1.join(timeout=30)
     t2.join(timeout=30)
     assert not errors
-    assert mid in link.models
+    # Also exercise real Hosting._end on a synthetic session holding a lock-checked dict.
+    class _DummySession:
+        epoch = 9999
+
+        @staticmethod
+        def hang_up():
+            pass
+
+    dummy_s = _DummySession()
+    with f.hosting._lock:
+        dummy_link = host_mod._Link()
+        dummy_link.models = _LockCheckedDict()
+        f.hosting._links[dummy_s] = dummy_link
+    f.hosting._end(dummy_s)
+    assert dummy_s not in f.hosting._links
 
 
 # C4: Follower cache-op bounds, caps, batch CACHE_FREE, and evicted chunking.
@@ -693,7 +733,10 @@ def test_load_carries_activation_dtype_so_follower_matches_coordinator(follower,
 # H10: VLM splits validate SegmentAdapter.settings() (minimax_m3_vision).
 
 def test_vlm_split_validates_settings_for_minimax_m3_vision(monkeypatch):
-    from gmlx.cluster import vision
+    from types import SimpleNamespace
+
+    from gmlx.cluster import hop as hop_mod
+    from gmlx.cluster import prepare, vision
 
     cfg = {
         "model_type": vision.MINIMAX_M3,
@@ -710,6 +753,37 @@ def test_vlm_split_validates_settings_for_minimax_m3_vision(monkeypatch):
     with pytest.raises(host_mod.SegmentOpError) as e:
         host_mod._check_settings({"GMLX_MSA_F32_SCORES": "1"}, vision.MINIMAX_M3, vlm=vlm)
     assert e.value.status == Status.E_REFUSED and "GMLX_MSA_F32_SCORES" in e.value.message
+
+    # Coordinator Splits._load emits vision_adapter settings in hop.load().
+    monkeypatch.setenv("GMLX_MSA_F32_SCORES", "1")
+    captured: list = []
+
+    def fake_hop_load(link, **kw):
+        captured.append(kw)
+        return SimpleNamespace(unload=lambda: None)
+
+    monkeypatch.setattr(hop_mod, "load", fake_hop_load)
+    monkeypatch.setattr(hop_mod, "msa_block", lambda path, env=None: None)
+    monkeypatch.setattr(hop_mod, "dtype_block", lambda mt, env=None: "float16")
+    prep = SimpleNamespace(
+        model_path="/fake/minimax.gguf",
+        identity="a" * 64,
+        vision=vision.VisionSplit("/fake/mmproj.gguf", vision.MINIMAX_M3, cfg),
+        priced=SimpleNamespace(facts={"model_type": "minimax_m3"}),
+        env={},
+        rope=None,
+        hops=None,
+    )
+    plan = SimpleNamespace(
+        placements=[
+            SimpleNamespace(node="alpha", start=0, end=2, kv_bytes=1 << 20),
+            SimpleNamespace(node="beta", start=2, end=4, kv_bytes=1 << 20),
+        ]
+    )
+    splits = object.__new__(prepare.Splits)
+    assert splits._load(prep, plan, {"beta": SimpleNamespace(bye=lambda: None)}) is None
+    assert len(captured) == 1
+    assert captured[0]["settings"] == {"GMLX_MSA_F32_SCORES": "1"}
 
 
 # H13: Partial-failure nbytes accounting, snapshot mutation refusal, live transition admit.
@@ -732,6 +806,8 @@ def test_snapshot_handle_refuses_in_place_mutations_and_partial_failure_updates_
         (Op.CACHE_RESERVE, {"handle": snap, "meta": {"tokens": 32}}),
         (Op.CACHE_EXTEND, {"meta": {"handles": [snap, h]}}),
         (Op.CACHE_EXTEND, {"meta": {"handles": [h, snap]}}),
+        (Op.CACHE_MERGE, {"meta": {"handles": [snap, h]}}),
+        (Op.CACHE_MERGE, {"meta": {"handles": [h, snap]}}),
     ):
         e = _refused(f.link, op, **kw)
         assert e.status == Status.E_REFUSED and not f.link.closed
@@ -764,6 +840,10 @@ def test_snapshot_handle_refuses_in_place_mutations_and_partial_failure_updates_
     monkeypatch.setattr(host.adapter, "layers", real_layers, raising=False)
     assert host.held[fresh].nbytes > 0
     assert host.cache_bytes >= host.held[fresh].nbytes
+
+    # CACHE_MERGE rejects duplicate handles with E_PROTO (closing the link).
+    e_dup = _refused(f.link, Op.CACHE_MERGE, meta={"handles": [h, h]})
+    assert e_dup.status == Status.E_PROTO and "distinct" in e_dup.message
 
 
 # H14: Qwen3-Omni Talker/tower pins and _check_carried model_type / empty config checks.
@@ -816,7 +896,8 @@ def test_follower_config_disables_omni_talker_pins_omitted_towers_and_checks_typ
             },
             "audio_config": {
                 "model_type": "qwen3_omni_moe_audio_encoder",
-                "d_model": 32,
+                "d_model": 10 ** 9,
+                "max_source_positions": 10 ** 9,
                 "encoder_attention_heads": 2,
                 "encoder_ffn_dim": 64,
                 "num_mel_bins": 16,
@@ -831,10 +912,30 @@ def test_follower_config_disables_omni_talker_pins_omitted_towers_and_checks_typ
     assert built["thinker_config"]["vision_config"]["depth"] == 1
     assert built["thinker_config"]["audio_config"]["encoder_layers"] == 1
     assert built["thinker_config"]["audio_config"]["num_hidden_layers"] == 1
+    assert built["thinker_config"]["audio_config"]["max_source_positions"] == 4
+    assert built["thinker_config"]["audio_config"]["d_model"] == 4
     model, _ = build_vlm_model(built)
     assert not hasattr(model, "talker") or model.talker is None
     mt, cspec = vision.spec_of(vision.VisionSplit("", vision.QWEN3_OMNI, built))
     assert mt == vision.QWEN3_OMNI and cspec.n_layers == 4
+
+    # Non-omni VLM carrying a decoy thinker_config must read top-level text_config.
+    decoy_vl = {
+        "model_type": vision.QWEN3_VL,
+        "thinker_config": {
+            "text_config": {"model_type": "qwen3", "num_hidden_layers": 4, "hidden_size": 16},
+        },
+        "text_config": {"model_type": "qwen3", "num_hidden_layers": 99, "hidden_size": 16},
+    }
+    assert vision.text_config_of(decoy_vl)["num_hidden_layers"] == 99
+    from gmlx.commands import tool_preflight
+
+    monkeypatch.setattr(
+        tool_preflight, "_synth_config",
+        lambda path: {"model_type": "qwen3", "num_hidden_layers": 4, "hidden_size": 16},
+    )
+    with pytest.raises(ValueError, match="num_hidden_layers"):
+        host_mod._check_carried("/fake.gguf", {"model_type": vision.QWEN3_VL, "config": decoy_vl}, None)
 
     # Omitting vision_config entirely on qwen3_vl still pins depth=1.
     vl_minimal = {
@@ -845,8 +946,6 @@ def test_follower_config_disables_omni_talker_pins_omitted_towers_and_checks_typ
     assert built_vl["vision_config"]["depth"] == 1
 
     # _check_carried refuses empty _synth_config and mismatched GGUF model_type.
-    from gmlx.commands import tool_preflight
-
     vlm = {"model_type": vision.QWEN3_VL, "config": vl_minimal}
     monkeypatch.setattr(tool_preflight, "_synth_config", lambda path: None)
     with pytest.raises(ValueError, match="no config"):
@@ -919,7 +1018,9 @@ def test_re_load_validates_msa_and_settings_and_cleans_stopped_entries(follower,
 
 # M11: Stateless FORWARD (handle=0) and zero-growth FORWARD bound prefill transients.
 
-def test_stateless_and_zero_growth_forward_enforce_transient_bounds(follower):
+def test_stateless_and_zero_growth_forward_enforce_transient_bounds(follower, monkeypatch):
+    from gmlx.gen import prefill_decay as pd
+
     f = follower
     mid, host, h = _cache(f, kv=0, tokens=4, headroom=1024)
     width = host.dims[0]
@@ -932,6 +1033,23 @@ def test_stateless_and_zero_growth_forward_enforce_transient_bounds(follower):
     # Stateless FORWARD (handle=0) also checks transient bounds.
     e0 = _refused(f.link, Op.FORWARD, model=mid, handle=0, tensors=[big])
     assert e0.status == Status.E_NO_ROOM and "FORWARD" in e0.message
+
+    # Fused batch profile multiplies fused_mask_bytes by cols * (depth + cols).
+    fused_prof = pd.ScoreTransientProfile(
+        heads=4, bytes_per_elem=2, fused_min_step=9, fused_mask_bytes=5,
+    )
+    monkeypatch.setattr(pd, "resolve_score_profile", lambda model, caches: fused_prof)
+    h_batch = mx.zeros((4, 32, width), mx.float16)
+    held = host.held[h]
+    depth = host_mod._size(held.caches)
+    want_mask = 5 * 32 * (depth + 32)
+    assert host._forward_transient(h_batch, held) == max(int(h_batch.nbytes), want_mask)
+    host.headroom = lambda: want_mask - 1
+    e_fused = _refused(
+        f.link, Op.FORWARD, model=mid, handle=h,
+        tensors=[P.Tensor.from_mx(mx.zeros((1, 32, width), mx.float16), P.ROLE_HIDDEN)],
+    )
+    assert e_fused.status == Status.E_NO_ROOM and "FORWARD" in e_fused.message
 
 
 # M12: 1-row RowBatchCache snapshot clone and empty BatchKVCache extract succeed.
@@ -1052,3 +1170,44 @@ def test_zero_budget_enforces_cluster_reserve_on_eviction_and_snapshot_booking(m
     with pytest.raises(SegmentNoRoom, match="live headroom"):
         pool2.book_snapshot(seg, 1, 3 * GB)
     assert pool2.book_snapshot(seg, 2, 2 * GB) == []
+
+    # book_snapshot also deducts reclaimable tables, _building, _drains_hold,
+    # _reserved_room_bytes and pending LoRA bookings from head_room and reports
+    # head_room in the refusal message.
+    from types import SimpleNamespace
+
+    from gmlx.cluster import memory as cm
+    from gmlx.gen import prefill_decay as pd
+    from gmlx.serve import capacity as cap_mod
+    from gmlx.stream import table_hold as th
+
+    _, pool3, _ = make_pool(0, {})
+    pool3._headroom_fn = lambda: 10 * GB
+    seg3 = pool3._new_entry(("seg", "/s3.gguf"), "/s3.gguf", 1 * GB, None, kind="segment",
+                            segment=object())
+    lora_owner = pool3._new_entry(("img", "/i3.gguf"), "/i3.gguf", 1 * GB, None, kind=IMAGE_KIND)
+    lora_owner.lora = SimpleNamespace(held=0, pending=1 * GB)
+    with pool3._lock:
+        pool3._entries[seg3.cache_key] = seg3
+        pool3._entries[lora_owner.cache_key] = lora_owner
+        pool3._building = 2 * GB
+        pool3._drain_held = 1 * GB
+    monkeypatch.setattr(pool3, "_reserved_room_bytes", lambda: 1 * GB)
+    monkeypatch.setattr(th, "reclaimable_bytes", lambda *a, **k: 2 * GB)
+    # 10 GiB - 2 - 2 - 1 - 1 - 1 = 3 GiB (~3.22 GB), not 10 GiB (~10.74 GB).
+    with pytest.raises(SegmentNoRoom, match=rf"in {3 * GB / 1e9:.2f} GB of live headroom"):
+        pool3.book_snapshot(seg3, 1, 4 * GB)
+    assert pool3.book_snapshot(seg3, 2, 3 * GB) == []
+
+    # When _headroom_fn is None and cap_applies() is True, landed_in_cache() is added.
+    _, pool4, _ = make_pool(0, {})
+    pool4._headroom_fn = None
+    seg4 = pool4._new_entry(("seg", "/s4.gguf"), "/s4.gguf", 1 * GB, None, kind="segment",
+                            segment=object())
+    with pool4._lock:
+        pool4._entries[seg4.cache_key] = seg4
+    monkeypatch.setattr(pd, "headroom_bytes", lambda: 1 * GB)
+    monkeypatch.setattr(cap_mod, "cap_applies", lambda: True)
+    monkeypatch.setattr(cm, "landed_in_cache", lambda: 3 * GB)
+    monkeypatch.setattr(th, "reclaimable_bytes", lambda *a, **k: 0)
+    assert pool4.book_snapshot(seg4, 1, 3 * GB) == []

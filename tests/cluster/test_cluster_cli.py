@@ -1678,9 +1678,12 @@ def test_model_arg_resolves_discovered_model_and_fills_family(
     mdir.mkdir()
     gguf_path = mdir / "tiny-q8.gguf"
     _mint_tiny_llama(str(gguf_path), q8_0=True, untied=True, layers=4)
+    explicit_path = tmp_path / "explicit-q8.gguf"
+    _mint_tiny_llama(str(explicit_path), q8_0=True, untied=True, layers=4)
     cfg_path = tmp_path / "gmlx.yaml"
     cfg_path.write_text(json.dumps({
         "discover": [{"dir": str(mdir)}],
+        "models": {"explicit-llama": {"path": str(explicit_path)}},
         "cluster": {"name": "alpha"},
     }))
     a = make_node("alpha")
@@ -1688,6 +1691,10 @@ def test_model_arg_resolves_discovered_model_and_fills_family(
     path, rm = cli._model_arg("tiny-q8", str(cfg_path))
     assert path == str(gguf_path)
     assert rm is not None and rm.path == str(gguf_path)
+    # Explicit model without family: gets its family filled by fill_families(cfg).
+    path_named, rm_named = cli._model_arg("explicit-llama", str(cfg_path))
+    assert path_named == str(explicit_path)
+    assert rm_named is not None and rm_named.family == "llama"
     assert cli.cmd_cluster(["plan", "tiny-q8", "--config", str(cfg_path), "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
     assert doc["model"] == "tiny-q8" and doc["path"] == str(gguf_path)
@@ -1783,6 +1790,13 @@ def test_plan_pins_rejects_empty_node_name_and_doctor_distinguishes_off_reason(t
     cfg_off = SimpleNamespace(cluster=ClusterCfg(enabled=False))
     res_off = check_cluster(cfg_off, home=home)
     assert res_off is not None and "off (cluster.enabled)" in res_off["detail"]
+
+    # _ask_local_network treats empty string code ("") as join mode (checking
+    # a.host) rather than falling back to ccfg.bind.
+    assert cli._ask_local_network(
+        SimpleNamespace(code="", host="127.0.0.1"),
+        ClusterCfg(bind="192.168.1.5"),
+    ) is None
 
 
 # A bare GGUF path in plan_doc applies split_env (fp16 KV) and checks ambient

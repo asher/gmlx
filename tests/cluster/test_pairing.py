@@ -846,3 +846,14 @@ def test_peers_and_stamp_use_lstat_for_symlink_refusal_and_recovery(tmp_path):
         home.peers()
 
 
+def test_release_port_suppresses_lock_oserror_on_unwritable_home(tmp_path, monkeypatch):
+    home = pairing.ClusterHome(tmp_path / "ro")
+
+    def deny():
+        raise PermissionError("read-only cluster home")
+
+    monkeypatch.setattr(home, "locked", deny)
+    # Must not raise out of a finally block when the lock file cannot be opened.
+    home.release_port(8790)
+
+

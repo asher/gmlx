@@ -538,6 +538,9 @@ class TcpTransport(Transport):
             except OSError as e:
                 sock.close()
                 last_err = e
+            except BaseException:
+                sock.close()
+                raise
         if timed_out:
             raise ClusterLinkError(
                 f"{peer}: no answer in {timeout:g} s", peer=peer,

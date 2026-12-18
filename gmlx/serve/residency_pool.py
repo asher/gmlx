@@ -496,7 +496,8 @@ class _PoolCore:
                             entry.busy += 1
                             self._publish()
                     except BaseException:
-                        self._teardown(entry, late)
+                        if not inserted:
+                            self._teardown(entry, late)
                         raise
                     return entry
                 finally:
