@@ -65,3 +65,127 @@ def test_a_segment_applies_the_pending_expand_before_its_cut(model_type, monkeyp
     spec = adapter.spec(trunk)
     for cuts in conformance._plans(spec):
         conformance._check_split(ref, adapter, model_type, cuts, spec.n_layers, batch=False)
+
+
+def test_deepseek_v41_wide_prefill_chains_fused_handoff_within_segments(monkeypatch):
+    """At prefill widths past the M=1 cutoff (wide_fused_ok), a split
+    DeepSeek-V4.1 chains the FFN expand hand-off across each segment's layers
+    through _wide_step(..., carry=...) just like the unsplit trunk."""
+    from gmlx.models.deepseek_v4 import hyper_connection as hc_mod
+    from gmlx.models.deepseek_v41 import model as ds41_mod
+
+    cfg = {**tiny_families.CONFIGS["deepseek_v41"], "hidden_size": 1024}
+    monkeypatch.setitem(tiny_families.CONFIGS, "deepseek_v41", cfg)
+    ref = _served(tiny_families.build("deepseek_v41"))
+
+    def copy(r, _mt):
+        model, _ = build_model(cfg)
+        model.load_weights(tree_flatten(r.parameters()))
+        model.eval()
+        mx.eval(model.parameters())
+        return model
+
+    monkeypatch.setattr(conformance, "copy", copy)
+    adapter = contract.adapter_for("deepseek_v41")
+    trunk = adapter.trunk_of(ref)
+    probe = mx.zeros((1, 20, 4, 1024), mx.bfloat16)
+    assert not trunk.layers[0].attn_hc.m1_fused_ok(probe)
+    assert trunk.layers[0].attn_hc.wide_fused_ok(probe)
+
+    seen_calls: list[tuple[int, bool, bool]] = []
+    orig_wide_step = ds41_mod.DeepseekV41Block._wide_step
+
+    def spy_wide_step(self, *args, carry=None, **kwargs):
+        seen_calls.append((self.layer_idx, carry is not None,
+                           bool(carry is not None and carry[0] is not None)))
+        return orig_wide_step(self, *args, carry=carry, **kwargs)
+
+    monkeypatch.setattr(ds41_mod.DeepseekV41Block, "_wide_step", spy_wide_step)
+
+    prompt = mx.array([[(i * 5 + 3) % 60 for i in range(20)]])
+    spec = adapter.spec(trunk)
+    c_ref = ref.make_cache()
+    want = ref(prompt, cache=c_ref)
+    mx.eval(want)
+    mma_on = hc_mod._wide_mma_ok(mx.bfloat16)
+
+    for cuts in conformance._plans(spec):
+        seen_calls.clear()
+        owners, bounds, _ = conformance._segments(ref, adapter, "deepseek_v41",
+                                                  cuts, spec.n_layers)
+        conformance._install(adapter, owners, bounds)
+        c_got = owners[0].make_cache()
+        got = owners[0](prompt, cache=c_got)
+        mx.eval(got)
+        assert len(seen_calls) == spec.n_layers
+        assert all(has_box for _, has_box, _ in seen_calls)
+        # Segment [4, 6) has no engram on layer 5, so layer 5 always receives
+        # layer 4's chained FFN expand hand-off across every valid cut plan.
+        assert (5, True, True) in seen_calls
+        assert got.dtype == want.dtype == mx.bfloat16
+        if not mma_on:
+            assert mx.array_equal(want, got)
+
+    # Also verify real wide-MMA fused expand+front chaining across interior
+    # layers when the GPU supports bf16 simdgroup MMA (segment [2, 6) chains
+    # layers 2 -> 3 -> 4 -> 5; cut at engram layer 2 flushes identically to
+    # the whole trunk so output is bit-equal).
+    mma_k = hc_mod._kern("_hc_front_wide_mma_kernel")
+    mma_supported = False
+    if mma_k is not None:
+        from gmlx.eval_guard import guard
+
+        try:
+            px = mx.ones((1, 16, 4, 64), dtype=mx.bfloat16)
+            pfn = mx.concatenate([
+                mx.ones((2, 1, 24, 128), dtype=mx.bfloat16),
+                mx.full((2, 1, 24, 128), 0.25, dtype=mx.bfloat16),
+            ], axis=1)
+            pm, ps = mma_k(
+                inputs=[px, pfn, mx.array([16], dtype=mx.int32)],
+                template=[("T", mx.bfloat16), ("D", 64)],
+                grid=(128, 1, 1), threadgroup=(128, 1, 1),
+                output_shapes=[(1, 16, 24), (1, 16, 1)],
+                output_dtypes=[mx.float32, mx.float32],
+            )
+            guard.eval(pm, ps, site="test_wide_mma_probe", owner="scratch")
+            mma_supported = (abs(float(pm[0, 0, 0].item()) - 320.0) < 1e-2
+                             and abs(float(ps[0, 0, 0].item()) - 256.0) < 1e-2)
+        except Exception:  # noqa: BLE001 - GPU without bfloat16 simdgroup MMA
+            mma_supported = False
+    if not mma_supported:
+        return
+
+    engram_cfg = {**cfg, "engram_layer_ids": [1, 2]}
+    monkeypatch.setitem(tiny_families.CONFIGS, "deepseek_v41", engram_cfg)
+    monkeypatch.setitem(hc_mod._WIDE_MMA_PROBE, mx.bfloat16, True)
+    ref_e = _served(tiny_families.build("deepseek_v41"))
+
+    def copy_e(r, _mt):
+        model, _ = build_model(engram_cfg)
+        model.load_weights(tree_flatten(r.parameters()))
+        model.eval()
+        mx.eval(model.parameters())
+        return model
+
+    monkeypatch.setattr(conformance, "copy", copy_e)
+    kernels: list[str] = []
+    orig_kern = hc_mod._kern
+
+    def spy_kern(name):
+        kernels.append(name)
+        return orig_kern(name)
+
+    monkeypatch.setattr(hc_mod, "_kern", spy_kern)
+    want_e = ref_e(prompt, cache=ref_e.make_cache())
+    mx.eval(want_e)
+    owners_e, bounds_e, _ = conformance._segments(ref_e, adapter, "deepseek_v41",
+                                                  (2,), spec.n_layers)
+    conformance._install(adapter, owners_e, bounds_e)
+    kernels.clear()
+    seen_calls.clear()
+    got_e = owners_e[0](prompt, cache=owners_e[0].make_cache())
+    mx.eval(got_e)
+    assert mx.array_equal(want_e, got_e)
+    assert all((i, True, True) in seen_calls for i in (3, 4, 5))
+    assert kernels.count("_hc_expand_lag_front_wide_kernel") == 9

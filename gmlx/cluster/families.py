@@ -1492,6 +1492,12 @@ class _DeepseekV41Loop(_WideLoop):
         streams = mod.SharedStreams()
         fused = (mod._hc_fused_route() and h.dtype in (mx.float16, mx.bfloat16)
                  and trunk.layers[start].attn_hc.m1_fused_ok(h))
+        wide_fused = (
+            not fused
+            and mod._hc_fused_route()
+            and h.dtype in (mx.float16, mx.bfloat16)
+            and trunk.layers[start].attn_hc.wide_fused_ok(h)
+        )
         pending = shared_rows = None
         mask, offset = aux["mask"], aux["offset"]
         for i, c in zip(range(start, end), caches):
@@ -1513,6 +1519,11 @@ class _DeepseekV41Loop(_WideLoop):
             if fused:
                 h, pre_mix, pending = layer.fused_step(h, pre_mix, pending, mask, parts, offset,
                                                        streams, ids, None)
+            elif wide_fused:
+                carry_box = [pending]
+                h, pre_mix = layer._wide_step(h, pre_mix, mask, parts, offset,
+                                              streams, ids, None, carry=carry_box)
+                pending = carry_box[0]
             else:
                 h, pre_mix = layer(h, pre_mix, mask, parts, offset, streams, ids, None)
         if pending is not None:
