@@ -281,8 +281,8 @@ def test_v41_sparse_kernels_stay_out_of_a_training_step(L, kernel, monkeypatch):
 
 
 def test_v41_skinny_kernel_stays_out_of_a_training_step(monkeypatch):
-    """The router and the indexer weights take skinny_matmul in serve and
-    the matmul in training."""
+    """The router and the indexer weights take skinny_matmul (or fused
+    moe_router_matmul_topk) in serve and the matmul in training."""
     monkeypatch.setitem(v4._KQ_SKINNY_STATE, "ok", True)
     shapes = []
     real = kq.skinny_matmul
@@ -293,6 +293,15 @@ def test_v41_skinny_kernel_stays_out_of_a_training_step(monkeypatch):
         return out
 
     monkeypatch.setattr(kq, "skinny_matmul", spy)
+    if hasattr(kq, "moe_router_matmul_topk"):
+        real_rt = kq.moe_router_matmul_topk
+
+        def spy_rt(x, w, *args, **kwargs):
+            out = real_rt(x, w, *args, **kwargs)
+            shapes.append(tuple(w.shape))
+            return out
+
+        monkeypatch.setattr(kq, "moe_router_matmul_topk", spy_rt)
     model = _v41_model()
     toks = _tokens(8)
     _train_step(model, toks)

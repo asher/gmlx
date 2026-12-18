@@ -82,9 +82,13 @@ class DS4PoolingCache(_BaseCache):
     # kernel, so at-rest packing buys no resident-memory headroom worth the
     # per-step dequant traffic (see task #38).
     quantizable = True
+    fixed_quant: tuple[int, int] | None = None
+    _batch_prefill = False
 
-    def __init__(self, ratio: int, lookback: bool = True):
+    def __init__(self, ratio: int, lookback: bool = True, *,
+                 batch_prefill: bool = False):
         self.ratio = ratio
+        self._batch_prefill = bool(batch_prefill)
         # Ratio-4 overlap linkage (the ds4 compressor's cross-window shift).
         # Disjoint-window ratio-4 consumers (glm5_next's pooled indexer)
         # construct with lookback=False: no predecessor window is prepended,
@@ -152,6 +156,8 @@ class DS4PoolingCache(_BaseCache):
         already smaller and exact, so it stays as it is."""
         if self._qbits is not None or self._fp4:
             return
+        if self.fixed_quant is not None:
+            group_size, bits = self.fixed_quant
         self._qgroup = int(group_size)
         self._qbits = int(bits)
         if self._plen > 0:
@@ -685,6 +691,30 @@ class DS4PoolingCache(_BaseCache):
             total += sum(b.nbytes for b in bufs)
         return total
 
+    def admit_bytes(self):
+        """Accounting for the serve admission rate model: ``(per_token,
+        depth, row_bytes)`` in raw tokens so pooled ratios and step slack
+        price accurately without syncing arrays."""
+        return _pool_admit_bytes(self, self._pbuf, self._plen, self.ratio)
+
+    def to_batch(self, left_padding):
+        if not self._batch_prefill:
+            from gmlx.cache import refusals
+
+            return refusals.refuse_batch(self, left_padding)
+        bc = DS4BatchPoolingCache(
+            self.ratio, left_padding, lookback=self.lookback
+        )
+        bc._quantizable = bool(self.quantizable)
+        bc._fixed_quant = self.fixed_quant
+        bc._member_quant = (
+            (self._qgroup, self._qbits) if self._qbits is not None else None
+        )
+        bc._member_batch_prefill = self._batch_prefill
+        if self._fp4:
+            bc._fp4_dtype = self._fp4_dtype
+        return bc
+
     @classmethod
     def merge(cls, caches):
         return DS4BatchPoolingCache.merge(caches)
@@ -706,10 +736,13 @@ class DS4BatchPoolingCache(_BaseCache):
         self.ratio = ratio
         self.lookback = bool(lookback) and ratio == 4
 
-        if not all(p == 0 for p in left_padding):
-            raise RuntimeError("DS4BatchPoolingCache does not support left padding")
+        lp = [int(p) for p in left_padding]
+        if any(p < 0 for p in lp):
+            raise ValueError("DS4BatchPoolingCache left_padding must be non-negative")
 
-        batch_size = len(left_padding)
+        batch_size = len(lp)
+        self._left_padding = lp
+        self._pad_left = list(lp)
 
         self.buf_kv = None
         self.buf_gate = None
@@ -719,10 +752,15 @@ class DS4BatchPoolingCache(_BaseCache):
         self._pool_lengths = [0] * batch_size
         # Rows stay fp16 here; extract re-arms FP4 storage on the members.
         self._fp4_dtype = None
+        self._quantizable = True
+        self._fixed_quant = None
+        self._member_quant = None
+        self._member_batch_prefill = False
 
         self._lengths = [2**31] * batch_size
         self._processed = [0] * batch_size
         self._undo = None
+        self._undo_rows = None
 
         # Per-row lookback window for the ratio-4 overlap compressor (see
         # DS4PoolingCache). Rows that have not completed a window yet hold
@@ -733,7 +771,9 @@ class DS4BatchPoolingCache(_BaseCache):
     @property
     def pooled(self):
         buf = self._buf
-        if buf is None or buf.shape[1] == self._n:
+        if buf is None or self._n == 0:
+            return None
+        if buf.shape[1] == self._n:
             return buf
         return buf[:, :self._n]
 
@@ -750,12 +790,7 @@ class DS4BatchPoolingCache(_BaseCache):
 
     @property
     def left_padding(self):
-        # Always zero (the constructor rejects anything else), but present:
-        # batch caches are told apart from their scalar counterparts by
-        # carrying this attribute, and the admission path lifts a cache into
-        # a batch one only when it is missing. Derived rather than stored so
-        # it cannot go stale as extend/filter/extract change the row count.
-        return [0] * len(self._pool_lengths)
+        return list(self._left_padding)
 
     @property
     def offset(self):
@@ -763,12 +798,26 @@ class DS4BatchPoolingCache(_BaseCache):
 
     def prepare(self, *, lengths=None, right_padding=None, left_padding=None):
         if left_padding is not None:
-            raise RuntimeError("DS4BatchPoolingCache does not support left padding")
+            lp = [int(p) for p in left_padding]
+            if len(lp) != len(self._left_padding):
+                raise ValueError(
+                    "DS4BatchPoolingCache left_padding length mismatch: "
+                    f"expected {len(self._left_padding)}, got {len(lp)}"
+                )
+            if any(p < 0 for p in lp):
+                raise ValueError(
+                    "DS4BatchPoolingCache left_padding must be non-negative"
+                )
+            self._left_padding = [
+                a + b for a, b in zip(self._left_padding, lp)
+            ]
+            self._pad_left = [a + b for a, b in zip(self._pad_left, lp)]
         if lengths is not None:
             self._lengths = [p + n for p, n in zip(self._processed, lengths)]
 
     def finalize(self):
         self._lengths = [2**31] * len(self._pool_lengths)
+        self._pad_left = [0] * len(self._pool_lengths)
 
     @property
     def is_quantized(self):
@@ -793,6 +842,14 @@ class DS4BatchPoolingCache(_BaseCache):
         # old _pool_lengths, so restoring the length lists is enough.
         # L bound matches the scalar cache: MTP-verify sized updates only
         # (block-total-B rounds verify B-1+1 wide, dspark up to 6).
+        skips = [min(p, L) for p in self._pad_left]
+        valid_lengths = [
+            min(n - proc, L - s)
+            for n, proc, s in zip(self._lengths, self._processed, skips)
+        ]
+        if any(vl < 0 for vl in valid_lengths):
+            raise RuntimeError()
+
         if L <= MTP_UNDO_WIDTH:
             self._undo = (
                 self.buf_kv,
@@ -804,16 +861,23 @@ class DS4BatchPoolingCache(_BaseCache):
                 gate,
                 self._prev_kv,
                 self._prev_gate,
+                list(self._pad_left),
             )
+            self._undo_rows = list(valid_lengths)
         else:
             self._undo = None
+            self._undo_rows = None
 
-        valid_lengths = [
-            min(n - p, L) for n, p in zip(self._lengths, self._processed)]
-        if max(valid_lengths) != L:
-            raise RuntimeError()
         for i in range(B):
+            self._pad_left[i] -= skips[i]
             self._processed[i] += valid_lengths[i]
+
+        if L == 0 or max(valid_lengths) == 0:
+            return (
+                mx.zeros((B, 0, D1), dtype=kv.dtype),
+                mx.zeros((B, 0, D2), dtype=gate.dtype),
+                0,
+            )
 
         totals = [vl + r for vl, r in zip(valid_lengths, self.remainder)]
         usable = [(t // ratio) * ratio for t in totals]
@@ -823,10 +887,12 @@ class DS4BatchPoolingCache(_BaseCache):
         # No sequence produced a full window yet
         if max_usable == 0:
             for i in range(B):
-                r = self.remainder[i]
                 vl = valid_lengths[i]
-                self.buf_kv[i, r : r + vl] = kv[i, :vl]
-                self.buf_gate[i, r : r + vl] = gate[i, :vl]
+                if vl > 0:
+                    r = self.remainder[i]
+                    s = skips[i]
+                    self.buf_kv[i, r : r + vl] = kv[i, s : s + vl]
+                    self.buf_gate[i, r : r + vl] = gate[i, s : s + vl]
             self.remainder = new_remainder
 
             r_kv = mx.zeros((B, 0, D1), dtype=kv.dtype)
@@ -844,6 +910,7 @@ class DS4BatchPoolingCache(_BaseCache):
 
         for i in range(B):
             r = self.remainder[i]
+            s = skips[i]
             vl = valid_lengths[i]
             u = usable[i]
             nr = new_remainder[i]
@@ -856,11 +923,13 @@ class DS4BatchPoolingCache(_BaseCache):
 
                 # Tokens from the new input that complete full windows
                 consume = u - r
-                r_kv[i, r : r + consume] = kv[i, :consume]
-                r_gate[i, r : r + consume] = gate[i, :consume]
+                r_kv[i, r : r + consume] = kv[i, s : s + consume]
+                r_gate[i, r : r + consume] = gate[i, s : s + consume]
 
                 r_base[i] = (
-                    offset[i] - r if isinstance(offset, mx.array) else offset - r
+                    offset[i] + s - r
+                    if isinstance(offset, mx.array)
+                    else offset + s - r
                 )
 
             # Fill new remainder buffer from the tail of the input
@@ -868,8 +937,8 @@ class DS4BatchPoolingCache(_BaseCache):
                 if u > 0:
                     # Old remainder was consumed into usable output;
                     # new remainder is purely from the tail of new input.
-                    new_buf_kv[i, :nr] = kv[i, vl - nr : vl]
-                    new_buf_gate[i, :nr] = gate[i, vl - nr : vl]
+                    new_buf_kv[i, :nr] = kv[i, s + vl - nr : s + vl]
+                    new_buf_gate[i, :nr] = gate[i, s + vl - nr : s + vl]
                 else:
                     # No full window produced: carry over old buffer and
                     # append any new valid tokens.
@@ -877,8 +946,8 @@ class DS4BatchPoolingCache(_BaseCache):
                         new_buf_kv[i, :r] = self.buf_kv[i, :r]
                         new_buf_gate[i, :r] = self.buf_gate[i, :r]
                     if vl > 0:
-                        new_buf_kv[i, r : r + vl] = kv[i, :vl]
-                        new_buf_gate[i, r : r + vl] = gate[i, :vl]
+                        new_buf_kv[i, r : r + vl] = kv[i, s : s + vl]
+                        new_buf_gate[i, r : r + vl] = gate[i, s : s + vl]
 
         self.buf_kv = new_buf_kv
         self.buf_gate = new_buf_gate
@@ -969,13 +1038,15 @@ class DS4BatchPoolingCache(_BaseCache):
                 return None
             return valid
 
-        # Prompt so we need to combine with causal
+        # Prompt so we need to combine with causal. Clamp negative left-pad
+        # positions to 0 so pad queries see zero pooled rows regardless of
+        # negative floor-division rules.
         if isinstance(offset, mx.array):
             query_pos = offset[:, None] + mx.arange(1, L + 1)
         else:
             query_pos = offset + mx.arange(1, L + 1)[None]
 
-        causal = pool_idx < (query_pos[..., None] // self.ratio)
+        causal = pool_idx < (mx.maximum(query_pos, 0)[..., None] // self.ratio)
         mask = causal & valid
         return mask
 
@@ -993,20 +1064,32 @@ class DS4BatchPoolingCache(_BaseCache):
             self.buf_kv, self.buf_gate, self.pooled = v
             self._prev_kv = self._prev_gate = None
         self._undo = None
+        self._undo_rows = None
 
     @property
     def meta_state(self):
         base = (self.ratio, self.remainder, self._pool_lengths,
                 self._processed)
+        if any(self._left_padding) or any(self._pad_left):
+            return base + (self.lookback, self._left_padding, self._pad_left)
         # 4-tuple while lookback is on (the historical format); the flag
         # rides as a 5th element only when it deviates.
         return base if self.lookback else base + (self.lookback,)
 
     @meta_state.setter
     def meta_state(self, v):
-        self.ratio, self.remainder, self._pool_lengths, self._processed = v[:4]
+        self.ratio = int(v[0])
+        self.remainder = [int(x) for x in v[1]]
+        self._pool_lengths = [int(x) for x in v[2]]
+        self._processed = [int(x) for x in v[3]]
         lb = v[4] if len(v) > 4 else True
         self.lookback = bool(lb) and self.ratio == 4
+        if len(v) > 6:
+            self._left_padding = [int(p) for p in v[5]]
+            self._pad_left = [int(p) for p in v[6]]
+        else:
+            self._left_padding = [0] * len(self.remainder)
+            self._pad_left = [0] * len(self.remainder)
 
     @classmethod
     def from_state(cls, state, meta_state):
@@ -1025,93 +1108,216 @@ class DS4BatchPoolingCache(_BaseCache):
 
     def _can_trim(self, n):
         """n-aware trimmability probe (MTP rollback two-phase check)."""
-        if self.pooled is None or n <= min(self.remainder):
-            return True
-        return self._can_undo(n)
+        return self._can_trim_rows([n] * len(self.remainder))
 
     def _can_undo(self, n):
-        # A replay that re-completes windows is a per-row watermark move
-        # (the pooled rows the undone update appended are identical and
-        # sit above the restored watermark), so any n within the stashed
-        # update is undoable.
-        undo = self._undo
-        return undo is not None and undo[5].shape[1] - n >= 0
+        return self._can_undo_rows([n] * len(self.remainder))
 
-    def trim(self, n):
-        if n <= min(self.remainder):
-            for i in range(len(self.remainder)):
+    def _can_undo_rows(self, ns):
+        undo = self._undo
+        uro = self._undo_rows
+        if undo is None or uro is None or len(ns) != len(uro):
+            return False
+        return all(u - n >= 0 for u, n in zip(uro, ns))
+
+    def _can_trim_rows(self, ns):
+        """Per-row trimmability probe for ragged speculative rollback."""
+        ns = [int(n) for n in ns]
+        if len(ns) != len(self.remainder) or any(n < 0 for n in ns):
+            return False
+        if all(n == 0 for n in ns):
+            return True
+        if all(n <= r for n, r in zip(ns, self.remainder)):
+            return True
+        return self._can_undo_rows(ns)
+
+    def trim_rows(self, ns):
+        """Drop ``ns[i]`` trailing tokens from row ``i`` (repeatable within
+        the stashed update). Returns the list of trimmed counts."""
+        ns = [int(n) for n in ns]
+        B = len(self.remainder)
+        if len(ns) != B or any(n < 0 for n in ns):
+            return [0] * B
+        if all(n == 0 for n in ns):
+            return ns
+        if all(n <= r for n, r in zip(ns, self.remainder)):
+            for i, n in enumerate(ns):
                 self.remainder[i] -= n
                 self._processed[i] -= n
-            self._undo = None
-            return n
-        if not self._can_undo(n):
-            return 0
+            if (
+                self._undo is not None
+                and self._undo_rows is not None
+                and all(n <= u for n, u in zip(ns, self._undo_rows))
+            ):
+                self._undo_rows = [u - n for u, n in zip(self._undo_rows, ns)]
+            else:
+                self._undo = None
+                self._undo_rows = None
+            return ns
+        if not self._can_undo_rows(ns):
+            return [0] * B
+        undo = self._undo
         (buf_kv, buf_gate, remainder, pool_lengths, processed, kv, gate,
-         prev_kv, prev_gate) = self._undo
-        self._undo = None
-        k = kv.shape[1] - n
-        # The undo path only triggers when some row completed a window,
-        # which rebinds self.buf_* to fresh arrays - the stashed objects
-        # still hold the pre-update contents. The pooled tensor keeps any
-        # extra written rows; restoring _pool_lengths masks them out.
-        self.buf_kv = buf_kv
-        self.buf_gate = buf_gate
-        self._prev_kv = prev_kv
-        self._prev_gate = prev_gate
+         prev_kv, prev_gate, pad_left) = undo
+        ks = [u - n for u, n in zip(self._undo_rows, ns)]
+        self._undo_rows = list(ks)
+
+        ratio = self.ratio
         self.remainder = list(remainder)
         self._pool_lengths = list(pool_lengths)
         self._processed = list(processed)
-        if k <= 0:
-            return n
-        if all(r + k < self.ratio for r in self.remainder):
-            # Replay stays inside every row's buffer; no window completes.
-            self.accumulate_windows(kv[:, :k], gate[:, :k], 0)
-            self._undo = None
-            return n
-        # The confirmed prefix re-completes window(s) for at least one
-        # row. Their pooled rows are exactly the first rows the undone
-        # update appended (identical inputs and lookback) and still sit
-        # above the restored watermark, so the replay is a per-row
-        # watermark move; remainder buffer and lookback rebuild from the
-        # stashed raw inputs -- no recompression.
-        ratio = self.ratio
-        B = kv.shape[0]
+        self._pad_left = list(pad_left)
+
+        zero_payload = kv.shape[2] == 0 and gate.shape[2] == 0
+        if (zero_payload or ratio == 1) and not self.lookback:
+            # Zero-width idx_pool or ratio-1 non-lookback pools carry no
+            # active remainder rows or lookback history, so update scalars only.
+            for i in range(B):
+                r = self.remainder[i]
+                s = min(self._pad_left[i], kv.shape[1])
+                self._pad_left[i] -= s
+                k = ks[i]
+                if k <= 0:
+                    continue
+                total = r + k
+                self._pool_lengths[i] += total // ratio
+                self.remainder[i] = total % ratio
+                self._processed[i] += k
+            self.buf_kv = buf_kv
+            self.buf_gate = buf_gate
+            self._prev_kv = prev_kv
+            self._prev_gate = prev_gate
+            self._n = max(self._pool_lengths) if self._pool_lengths else 0
+            return ns
+
+        if ratio == 2 and not self.lookback:
+            # Common ratio-2 path: new_rem is 0 or 1, so each row needs at most
+            # one trailing token copied into slot 0 of buf_kv/buf_gate.
+            rem_kv_rows = []
+            rem_gate_rows = []
+            any_rem = False
+            zero_row_kv = None
+            zero_row_gate = None
+            for i in range(B):
+                r = self.remainder[i]
+                s = min(self._pad_left[i], kv.shape[1])
+                self._pad_left[i] -= s
+                k = ks[i]
+                if k <= 0:
+                    if r > 0:
+                        rem_kv_rows.append(buf_kv[i : i + 1, :1])
+                        rem_gate_rows.append(buf_gate[i : i + 1, :1])
+                        any_rem = True
+                    else:
+                        rem_kv_rows.append(None)
+                        rem_gate_rows.append(None)
+                    continue
+                total = r + k
+                self._pool_lengths[i] += total // 2
+                new_rem = total & 1
+                self.remainder[i] = new_rem
+                self._processed[i] += k
+                if new_rem:
+                    pos = s + k - 1
+                    kv_row = kv[i : i + 1, pos : pos + 1]
+                    gate_row = gate[i : i + 1, pos : pos + 1]
+                    if kv_row.dtype != buf_kv.dtype:
+                        kv_row = kv_row.astype(buf_kv.dtype)
+                    if gate_row.dtype != buf_gate.dtype:
+                        gate_row = gate_row.astype(buf_gate.dtype)
+                    rem_kv_rows.append(kv_row)
+                    rem_gate_rows.append(gate_row)
+                    any_rem = True
+                else:
+                    rem_kv_rows.append(None)
+                    rem_gate_rows.append(None)
+            if any_rem:
+                if any(x is None for x in rem_kv_rows):
+                    zero_row_kv = mx.zeros((1, 1, kv.shape[2]), dtype=buf_kv.dtype)
+                    zero_row_gate = mx.zeros(
+                        (1, 1, gate.shape[2]), dtype=buf_gate.dtype
+                    )
+                    rem_kv_rows = [
+                        zero_row_kv if x is None else x for x in rem_kv_rows
+                    ]
+                    rem_gate_rows = [
+                        zero_row_gate if x is None else x for x in rem_gate_rows
+                    ]
+                pad_kv = mx.zeros((B, 1, kv.shape[2]), dtype=buf_kv.dtype)
+                pad_gate = mx.zeros((B, 1, gate.shape[2]), dtype=buf_gate.dtype)
+                self.buf_kv = mx.concatenate(
+                    [mx.concatenate(rem_kv_rows, axis=0), pad_kv], axis=1
+                )
+                self.buf_gate = mx.concatenate(
+                    [mx.concatenate(rem_gate_rows, axis=0), pad_gate], axis=1
+                )
+            else:
+                self.buf_kv = mx.zeros_like(buf_kv)
+                self.buf_gate = mx.zeros_like(buf_gate)
+            self._prev_kv = prev_kv
+            self._prev_gate = prev_gate
+            self._n = max(self._pool_lengths) if self._pool_lengths else 0
+            return ns
+
+        new_buf_kv = mx.zeros_like(buf_kv)
+        new_buf_gate = mx.zeros_like(buf_gate)
+        new_prev_kv = None if prev_kv is None else mx.array(prev_kv)
+        new_prev_gate = None if prev_gate is None else mx.array(prev_gate)
+
         for i in range(B):
             r = self.remainder[i]
+            s = min(self._pad_left[i], kv.shape[1])
+            self._pad_left[i] -= s
+            k = ks[i]
+            if k <= 0:
+                if r > 0:
+                    new_buf_kv[i, :r] = buf_kv[i, :r]
+                    new_buf_gate[i, :r] = buf_gate[i, :r]
+                continue
             total = r + k
             w = total // ratio
             new_rem = total % ratio
             if r > 0:
                 seq_kv = mx.concatenate(
-                    [self.buf_kv[i : i + 1, :r], kv[i : i + 1, :k]], axis=1)
+                    [buf_kv[i : i + 1, :r], kv[i : i + 1, s : s + k]], axis=1
+                )
                 seq_gate = mx.concatenate(
-                    [self.buf_gate[i : i + 1, :r], gate[i : i + 1, :k]],
-                    axis=1)
+                    [buf_gate[i : i + 1, :r], gate[i : i + 1, s : s + k]],
+                    axis=1,
+                )
             else:
-                seq_kv = kv[i : i + 1, :k]
-                seq_gate = gate[i : i + 1, :k]
+                seq_kv = kv[i : i + 1, s : s + k]
+                seq_gate = gate[i : i + 1, s : s + k]
             if w > 0:
                 self._pool_lengths[i] += w
                 if self.lookback:
-                    if self._prev_kv is None:
-                        # First-ever completion: other rows keep the
-                        # first-window masking (zero kv, -inf gate).
-                        self._prev_kv = mx.zeros(
-                            (B, ratio, kv.shape[2]), dtype=kv.dtype)
-                        self._prev_gate = mx.full(
+                    if new_prev_kv is None:
+                        new_prev_kv = mx.zeros(
+                            (B, ratio, kv.shape[2]), dtype=kv.dtype
+                        )
+                        new_prev_gate = mx.full(
                             (B, ratio, gate.shape[2]), -mx.inf,
-                            dtype=gate.dtype)
-                    # The lookback window is the LAST window the replay
-                    # leaves completed.
-                    self._prev_kv[i] = seq_kv[0, (w - 1) * ratio : w * ratio]
-                    self._prev_gate[i] = seq_gate[
-                        0, (w - 1) * ratio : w * ratio]
+                            dtype=gate.dtype,
+                        )
+                    new_prev_kv[i] = seq_kv[0, (w - 1) * ratio : w * ratio]
+                    new_prev_gate[i] = seq_gate[0, (w - 1) * ratio : w * ratio]
             if new_rem > 0:
-                self.buf_kv[i, :new_rem] = seq_kv[0, -new_rem:]
-                self.buf_gate[i, :new_rem] = seq_gate[0, -new_rem:]
+                new_buf_kv[i, :new_rem] = seq_kv[0, -new_rem:]
+                new_buf_gate[i, :new_rem] = seq_gate[0, -new_rem:]
             self.remainder[i] = new_rem
             self._processed[i] += k
-        return n
+
+        self.buf_kv = new_buf_kv
+        self.buf_gate = new_buf_gate
+        self._prev_kv = new_prev_kv
+        self._prev_gate = new_prev_gate
+        self._n = max(self._pool_lengths) if self._pool_lengths else 0
+        return ns
+
+    def trim(self, n):
+        if not self.remainder:
+            return 0
+        return self.trim_rows([int(n)] * len(self.remainder))[0]
 
     def size(self):
         return 0 if self.pooled is None else self.pooled.shape[1]
@@ -1139,6 +1345,8 @@ class DS4BatchPoolingCache(_BaseCache):
             self.buf_gate = self.buf_gate[batch_indices]
         if self.pooled is not None:
             self.pooled = self.pooled[batch_indices]
+        else:
+            self.pooled = None
         if self._prev_kv is not None:
             self._prev_kv = self._prev_kv[batch_indices]
             self._prev_gate = self._prev_gate[batch_indices]
@@ -1147,6 +1355,10 @@ class DS4BatchPoolingCache(_BaseCache):
         self._pool_lengths = [self._pool_lengths[i] for i in idx_list]
         self._lengths = [self._lengths[i] for i in idx_list]
         self._processed = [self._processed[i] for i in idx_list]
+        self._left_padding = [self._left_padding[i] for i in idx_list]
+        self._pad_left = [self._pad_left[i] for i in idx_list]
+        self._undo = None
+        self._undo_rows = None
 
     def extend(self, other):
         # Merge the remainder buffers
@@ -1192,7 +1404,7 @@ class DS4BatchPoolingCache(_BaseCache):
 
         # Merge the pooled buffers
         if self.pooled is None and other.pooled is None:
-            pass
+            self.pooled = None
         else:
             B1 = len(self.remainder)
             B2 = len(other.remainder)
@@ -1248,14 +1460,37 @@ class DS4BatchPoolingCache(_BaseCache):
         self._pool_lengths = self._pool_lengths + other._pool_lengths
         self._lengths = self._lengths + other._lengths
         self._processed = self._processed + other._processed
+        self._left_padding = self._left_padding + other._left_padding
+        self._pad_left = self._pad_left + other._pad_left
+        self._quantizable = bool(self._quantizable and other._quantizable)
+        self._member_batch_prefill = bool(
+            self._member_batch_prefill and other._member_batch_prefill
+        )
+        if self._fp4_dtype != other._fp4_dtype:
+            self._fp4_dtype = None
+        if self._fixed_quant != other._fixed_quant:
+            if self._fixed_quant is not None or other._fixed_quant is not None:
+                self._quantizable = False
+            self._fixed_quant = None
+        if self._member_quant != other._member_quant:
+            self._member_quant = None
+        self._undo = None
+        self._undo_rows = None
 
     def extract(self, idx):
-        cache = DS4PoolingCache(self.ratio, lookback=self.lookback)
+        cache = DS4PoolingCache(
+            self.ratio, lookback=self.lookback,
+            batch_prefill=self._member_batch_prefill,
+        )
+        cache.quantizable = self._quantizable
+        cache.fixed_quant = self._fixed_quant
         pl = self._pool_lengths[idx]
         r = self.remainder[idx]
 
         if self._fp4_dtype is not None:
             cache.pack_fp4(self._fp4_dtype)
+        elif self._member_quant is not None:
+            cache.quantize_storage(*self._member_quant)
         if self.pooled is not None and pl > 0:
             cache.pooled = mx.contiguous(self.pooled[idx : idx + 1, :pl])
 
@@ -1281,6 +1516,23 @@ class DS4BatchPoolingCache(_BaseCache):
         ratio = caches[0].ratio
         batch_cache = cls(ratio, [0] * B,
                           lookback=getattr(caches[0], "lookback", True))
+        batch_cache._quantizable = all(
+            bool(getattr(c, "quantizable", True)) for c in caches
+        )
+        fqs = {getattr(c, "fixed_quant", None) for c in caches}
+        if len(fqs) == 1:
+            batch_cache._fixed_quant = next(iter(fqs))
+        else:
+            batch_cache._fixed_quant = None
+            batch_cache._quantizable = False
+        mq0 = (caches[0]._qgroup, caches[0]._qbits) if caches[0]._qbits is not None else None
+        if mq0 is not None and all(
+            (c._qgroup, c._qbits) == mq0 for c in caches
+        ):
+            batch_cache._member_quant = mq0
+        batch_cache._member_batch_prefill = all(
+            bool(getattr(c, "_batch_prefill", False)) for c in caches
+        )
         if all(getattr(c, "_fp4", False) for c in caches):
             batch_cache._fp4_dtype = caches[0]._fp4_dtype
 
@@ -1338,3 +1590,50 @@ class DS4BatchPoolingCache(_BaseCache):
 
         return batch_cache
 
+    def admit_bytes(self):
+        """Accounting for the serve admission rate model: ``(per_token,
+        depth, row_bytes)`` in raw tokens summed over batch rows."""
+        plen = max(self._n, max(self._pool_lengths, default=0))
+        return _pool_admit_bytes(self, self._buf, plen, self.ratio)
+
+
+def _walk_arrays(v, depth: int = 2):
+    if isinstance(v, mx.array):
+        yield v
+    elif depth > 0 and isinstance(v, (list, tuple)):
+        for item in v:
+            yield from _walk_arrays(item, depth - 1)
+    elif depth > 0 and isinstance(v, dict):
+        for item in v.values():
+            yield from _walk_arrays(item, depth - 1)
+
+
+def _pool_admit_bytes(cache, pbuf, plen: int, ratio: int):
+    """Shared raw-token admission accounting for DS4PoolingCache and
+    DS4BatchPoolingCache. Reproduces total allocated bytes with zero syncs."""
+    seen = set()
+    pool_bytes = 0.0
+    cap = 0
+    if pbuf is not None:
+        bufs = pbuf if isinstance(pbuf, (tuple, list)) else (pbuf,)
+        for a in bufs:
+            if isinstance(a, mx.array) and id(a) not in seen:
+                seen.add(id(a))
+                pool_bytes += float(a.nbytes)
+                if cap == 0 and a.ndim >= 2:
+                    cap = int(a.shape[1])
+    other_bytes = 0.0
+    for v in vars(cache).values():
+        for a in _walk_arrays(v):
+            if id(a) not in seen:
+                seen.add(id(a))
+                other_bytes += float(a.nbytes)
+    r = max(1, int(ratio))
+    used_pools = max(0, min(int(plen), cap))
+    if cap <= 0 or pool_bytes <= 0.0 or used_pools <= 0:
+        return 0.0, 0, other_bytes + pool_bytes
+    per_token = pool_bytes / (cap * r)
+    depth = used_pools * r
+    used = per_token * depth
+    slack = max(0.0, pool_bytes - used)
+    return per_token, depth, other_bytes + slack

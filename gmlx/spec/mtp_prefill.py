@@ -862,6 +862,9 @@ def install_full_prompt_mtp_prefill() -> None:
         # The table rows the chunk reads go to the page cache beside its
         # forward, after the restore above trimmed what the cache holds.
         read_ahead(self, n)
+        from gmlx.gen import prefill_tail
+        if prefill_tail.tail_model(self.model):
+            prefill_tail.arm_batch(self)
         prompt_kwargs = self._prompt_kwargs_for_step(n)
         prompt_kwargs = _widen_prompt_rope_state(self, prompt_kwargs)
         with lora_rows.published(getattr(self, "uids", [])):
@@ -925,6 +928,10 @@ def install_full_prompt_mtp_prefill() -> None:
         if callable(getattr(self.draft_model, "prefill_from_target_hidden", None)):
             if streamed and not seed_ctx["retain"]:
                 pass
+            elif int(chunk_hidden.shape[1]) == 0:
+                # A prefill-tail chunk skipped every final-layer row: drop
+                # the empty placeholder so async_eval still tracks the cache.
+                chunk_hidden = None
             else:
                 if (seed_ctx is not None and not seed_ctx["retain"]
                         and not self._mtp_chunk_hiddens):

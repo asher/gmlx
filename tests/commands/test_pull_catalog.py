@@ -1132,3 +1132,56 @@ def test_a_tier_from_another_repo_pulls_and_pairs_from_there(tmp_path):
     gone = {**repos, "bartowski/Inkling-2-Mini-GGUF": {}}
     with pytest.raises(catalog.GoneFromRepo, match="bartowski/Inkling-2-Mini-GGUF has no Q4_0"):
         catalog.live_plan(plan, _listing(gone, pinned))
+
+
+def test_deepseek_v41_flash_1214_pulls_projector_and_dspark_drafter(tmp_path, monkeypatch):
+    """DeepSeek-V4.1-Flash resolves to the 1214 checkpoint with both its
+    vision projector (BF16 with F16 twin) and its DSpark drafter enabled on
+    resident default plans."""
+    from gmlx.load import dtypes
+
+    m = catalog.model("deepseek-v4.1-flash")
+    assert m.name == "deepseek-v4.1-flash-1214"
+    assert m.repo == "unsloth/DeepSeek-V4.1-Flash-1214-GGUF"
+    assert (m.mmproj, m.mmproj_f16) == ("mmproj-BF16.gguf", "mmproj-F16.gguf")
+    assert m.drafter is not None
+    assert (m.drafter.kind, m.drafter.repo, m.drafter.file, m.drafter.revision) == (
+        "dflash", m.repo, "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", "")
+    assert catalog.find_rung(m, "xhigh").quant == "Q8_0"
+
+    dp256 = catalog.default_plan(m, box(256))
+    assert dp256 is not None and not dp256.streaming
+    assert dp256.rung.quant == "UD-IQ2_XXS" and dp256.mmproj and dp256.drafter
+
+    dp512 = catalog.default_plan(m, box(512))
+    assert dp512 is not None and not dp512.streaming
+    assert dp512.rung.tier == "balanced" and dp512.rung.quant == "UD-Q4_K_XL"
+    assert dp512.mmproj and dp512.drafter
+
+    for native, tower in ((True, "mmproj-BF16.gguf"), (False, "mmproj-F16.gguf")):
+        monkeypatch.setattr(dtypes, "has_native_bfloat16", lambda native=native: native)
+        assert catalog.plan_refs(dp512) == [
+            f"hf:{m.repo}/{dp512.rung.path}",
+            f"hf:{m.repo}/{tower}",
+            f"hf:{m.repo}/{m.drafter.file}"]
+        (model_path, pairs), = catalog.plan_pairs(dp512, str(tmp_path), True).items()
+        assert model_path == catalog.plan_paths(dp512, str(tmp_path), True)[0]
+        assert model_path == os.path.join(
+            str(tmp_path), "unsloth__DeepSeek-V4.1-Flash-1214-GGUF", dp512.rung.path)
+        assert pairs["mmproj"] == os.path.join(
+            str(tmp_path), "unsloth__DeepSeek-V4.1-Flash-1214-GGUF", tower)
+        assert pairs["draft_gguf"] == os.path.join(
+            str(tmp_path), "unsloth__DeepSeek-V4.1-Flash-1214-GGUF", m.drafter.file)
+        repo_files = {
+            dp512.rung.path: G(472),
+            "Q8_0/DeepSeek-V4.1-Flash-1214-Q8_0-00001-of-00009.gguf": G(479),
+            tower: G(0.9),
+            m.drafter.file: G(7.4),
+        }
+        live = catalog.live_plan(dp512, {m.repo: repo_files}.get)
+        assert live.rung.path == dp512.rung.path and live.rung.bytes == G(472)
+        assert live.model.mmproj_bytes == G(0.9)
+        assert live.model.drafter.bytes == G(7.4)
+        xhigh = catalog.plan_for(m, box(512), quant="xhigh")
+        live_x = catalog.live_plan(xhigh, {m.repo: repo_files}.get)
+        assert live_x.rung.path == "Q8_0/DeepSeek-V4.1-Flash-1214-Q8_0-00001-of-00009.gguf"

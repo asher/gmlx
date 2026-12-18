@@ -77,20 +77,20 @@ def test_assistant_dispatch_routes_by_kind(monkeypatch, model_type,
 
 def test_companion_auto_domain_matches_the_table():
     assert set(arch_table.MTP_COMPANION_AUTO_MODEL_TYPES) == {
-        "deepseek_v4", "qwen4_exp", "muse_glimmer", "hy_v4"}
+        "deepseek_v4", "deepseek_v41", "qwen4_exp", "muse_glimmer", "hy_v4"}
     # Every auto family has a drafter-arch row to search with.
     for mt in arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
         assert arch_table.drafter_arches(mt)
 
 
-@pytest.mark.parametrize("model_type", ["deepseek_v4", "qwen4_exp",
-                                        "muse_glimmer", "hy_v4"])
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v41",
+                                        "qwen4_exp", "muse_glimmer", "hy_v4"])
 def test_companion_resolver_promotes_and_raises(monkeypatch, model_type):
     import gmlx.load.discovery as discovery
 
     found = {"path": "/x/companion.gguf"}
     monkeypatch.setattr(discovery, "find_mtp_companion",
-                        lambda gguf, arches: found["path"])
+                        lambda gguf, arches, **_kw: found["path"])
     assert _resolve_companion_drafter(
         model_type, "/x/t.gguf", log=lambda *a: None) == "/x/companion.gguf"
 
@@ -107,7 +107,7 @@ def test_a_qwen4_file_with_its_own_head_drafts_with_it(monkeypatch):
     import gmlx.load.discovery as discovery
 
     monkeypatch.setattr(discovery, "find_mtp_companion",
-                        lambda gguf, arches: "/x/companion.gguf")
+                        lambda gguf, arches, **_kw: "/x/companion.gguf")
     assert _resolve_companion_drafter(
         "qwen4_exp", "/x/t.gguf", log=lambda *a: None,
         native_head=True) is None
@@ -145,7 +145,7 @@ def test_companion_resolver_skips_native_head_families(monkeypatch):
     import gmlx.load.discovery as discovery
 
     monkeypatch.setattr(discovery, "find_mtp_companion",
-                        lambda gguf, arches: "/x/sneaky-dflash2.gguf")
+                        lambda gguf, arches, **_kw: "/x/sneaky-dflash2.gguf")
     for mt in ("qwen3_5", "qwen3_5_moe", "gemma4_text", "glm5_next",
                "hy_v3", "ricursive", None):
         assert _resolve_companion_drafter(

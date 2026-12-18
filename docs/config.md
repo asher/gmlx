@@ -148,6 +148,7 @@ keeps running. `gmlx sync-models` removes such entries.
 | <a id="modelsnative_mtp"></a>`native_mtp` | `false` | Draft with the GGUF's own MTP head even when `draft_gguf` is set |
 | <a id="modelsspeculative_width_cap"></a>`speculative_width_cap` | `null` | Speculate on at most this many requests at a time. `null` takes the drafter's default, `0` removes the cap. |
 | <a id="modelscontext_copy"></a>`context_copy` | `null` | Also draft from the prompt, as [Context copy](speculative-decoding.md#context-copy) describes. `null` is on for Inkling-2-Mini, off for others. |
+| <a id="modelstypical_accept"></a>`typical_accept` | `null` | [Typical acceptance](speculative-decoding.md#typical-acceptance) threshold in 0 to 1, such as `0.15`. `null` inherits `server.typical_accept`, `0` disables it. |
 | <a id="modelsadapters"></a>`adapters` | none | [LoRA](lora.md) GGUFs, each a path or `{path, strength}`, strength 1 by default. A path listed twice is an error. |
 | <a id="modelsadapter"></a>`adapter` | none | Shorthand for one `adapters` entry at strength 1. Set `adapter` or `adapters`, not both. |
 | <a id="modelspin"></a>`pin` | `false` | Load at start and stay loaded. Only `POST /unload` unloads a pinned model. |
@@ -750,12 +751,14 @@ effect.
 |-----|---------|---------|
 | <a id="serverfamily_defaults"></a>`family_defaults` | `true` | Start each request from its [family defaults](family-defaults.md) and offer the intents. `false` turns off both. |
 | <a id="serverstochastic_mtp"></a>`stochastic_mtp` | `true` | Accept more speculative tokens by rejection sampling. Sampled output is not token-identical. A reload does not apply it. |
+| <a id="servertypical_accept"></a>`typical_accept` | `0` | Typical speculative acceptance threshold in 0 to 1 for sampled requests, such as `0.15`. `0` keeps strict rejection sampling. A reload does not apply it. |
 | <a id="servergpu_keepwarm"></a>`gpu_keepwarm` | `true` | Keep the GPU clock up between tokens of a streamed model with a decode feeder. `false` turns it off. |
 | <a id="servermenubar"></a>`menubar` | `true` | Let a server started in the background open the [menu bar app](menubar.md) |
 | <a id="servercache"></a>`cache` | `false` | [Prompt cache](#prompt-cache) settings for every model |
 
-[Stochastic acceptance](speculative-decoding.md#stochastic-acceptance)
-describes `stochastic_mtp`.
+[Stochastic acceptance](speculative-decoding.md#stochastic-acceptance) and
+[Typical acceptance](speculative-decoding.md#typical-acceptance) describe
+`stochastic_mtp` and `typical_accept`.
 
 ### Image requests
 
@@ -1107,8 +1110,11 @@ These commands keep your comments and formatting. Pass `--no-reload` to
 Some settings also have a `gmlx serve` flag or an environment variable.
 The flag wins, then the key in the file, then the variable. Two variables
 win over the file: `GMLX_CACHE_LIMIT_GB` over `server.cache_limit_gb`, and
-`GMLX_MTP_WIDTH_CAP` over each model's `speculative_width_cap`. The flags
-are in the [CLI reference](cli.md#gmlx-serve) and the variables in
+`GMLX_MTP_WIDTH_CAP` over each model's `speculative_width_cap`. For
+`typical_accept`, a model's own `typical_accept` key overrides `gmlx serve
+--typical-accept`, while the flag overrides `server.typical_accept` and
+`GMLX_SPEC_TYPICAL_ACCEPT`. The flags are in the
+[CLI reference](cli.md#gmlx-serve) and the variables in
 [Environment variables](env-vars.md).
 
 ## Complete example

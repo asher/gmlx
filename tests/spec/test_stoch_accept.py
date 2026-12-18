@@ -370,3 +370,83 @@ def test_draft_sampler_does_no_full_vocab_sort(monkeypatch):
     mx.eval(tok, stash[0])
     assert widths and max(widths) < v
     assert stash[0].shape == (v,) and float(stash[0][int(tok.item())]) > 0
+
+
+def test_stoch_draft_cfg_adaptive_and_env_override(monkeypatch):
+    """_stoch_draft_cfg scales proposal sharpness across target temperatures,
+    respects smaller target top_k caps, and honors explicit env overrides."""
+    monkeypatch.delenv("GMLX_MTP_DRAFT_SHARP", raising=False)
+    t_hi = SimpleNamespace(temperature=1.0, top_k=0)
+    assert sp._stoch_draft_cfg(t_hi) == (0.85, 64, 0.95, 0.0)
+    t_hi_k = SimpleNamespace(temperature=1.0, top_k=16)
+    assert sp._stoch_draft_cfg(t_hi_k) == (0.85, 16, 0.95, 0.0)
+    t_mid = SimpleNamespace(temperature=0.6, top_k=0)
+    assert sp._stoch_draft_cfg(t_mid) == (pytest.approx(0.51), 20, 0.95, 0.0)
+    t_lo = SimpleNamespace(temperature=0.25, top_k=0)
+    assert sp._stoch_draft_cfg(t_lo) == (0.25, 20, 0.95, 0.0)
+
+    monkeypatch.setenv("GMLX_MTP_DRAFT_SHARP", "0.5:12:0.9:0.05")
+    assert sp._stoch_draft_cfg(t_hi) == (0.5, 12, 0.9, 0.05)
+
+
+def test_stoch_walk_batch_preserves_target_distribution_per_row():
+    """Batched Leviathan p/q walk preserves each row's exact target marginal
+    and handles full accept, early rejection, and per-row budget clamps."""
+    mx.random.seed(19)
+    rng = np.random.default_rng(19)
+    B, v = 2, 16
+    logits_b = rng.normal(0, 1.6, size=(B, 3, v)).astype(np.float32)
+    lm = SimpleNamespace(
+        speculative_logits_from_hidden=lambda hidden: mx.array(logits_b)
+    )
+    verify = SimpleNamespace(
+        target_tokens=None, hidden=mx.zeros((B, 3, 1)), logits=None
+    )
+    p = _softmax(logits_b)
+    # Row 0 has q == p (full accept + bonus), row 1 puts mass on a low-p token.
+    q_step0 = [mx.array(p[0, 0]), mx.array(np.eye(v, dtype=np.float32)[int(p[1, 0].argmin())])]
+    q_step1 = [mx.array(p[0, 1]), mx.array(p[1, 1])]
+    drafts = mx.array([
+        [int(p[0, 0].argmax()), int(p[0, 1].argmax())],
+        [int(p[1, 0].argmin()), int(p[1, 1].argmax())],
+    ], dtype=mx.int32)
+    acc, toks = sp._stoch_walk_batch(
+        lm, verify, drafts, _annotated_sampler(), [10, 10], [q_step0, q_step1]
+    )
+    assert acc[0] == 2 and len(toks[0]) == 3
+    assert len(toks[1]) == acc[1] + 1
+
+    # Budget clamp: row 0 capped at 1 token, row 1 capped at 2.
+    acc_c, toks_c = sp._stoch_walk_batch(
+        lm, verify, drafts, _annotated_sampler(), [1, 2], [q_step0, q_step1]
+    )
+    assert len(toks_c[0]) == 1 and acc_c[0] == 2
+    assert len(toks_c[1]) <= 2
+
+    # Marginal distribution check over many draws with skewed proposal q != p.
+    n = 1200
+    row_logits = rng.normal(0, 1.2, size=(B, v)).astype(np.float32)
+    p_row = _softmax(row_logits)
+    q_row = _softmax(row_logits * 1.5)
+    counts = np.zeros((B, v), dtype=np.int64)
+    lm_s = SimpleNamespace(
+        speculative_logits_from_hidden=lambda hidden: mx.array(
+            np.stack([row_logits, row_logits], axis=1)
+        )
+    )
+    verify_s = SimpleNamespace(
+        target_tokens=None, hidden=mx.zeros((B, 2, 1)), logits=None
+    )
+    q_mx = [[mx.array(q_row[0]), mx.array(q_row[1])]]
+    for _ in range(n):
+        d0 = int(rng.choice(v, p=q_row[0]))
+        d1 = int(rng.choice(v, p=q_row[1]))
+        _, emitted = sp._stoch_walk_batch(
+            lm_s, verify_s, mx.array([[d0], [d1]], dtype=mx.int32),
+            _annotated_sampler(), [10, 10], q_mx
+        )
+        counts[0, emitted[0][0]] += 1
+        counts[1, emitted[1][0]] += 1
+    for i in range(B):
+        freq = counts[i] / n
+        assert 0.5 * np.abs(freq - p_row[i]).sum() < 0.05

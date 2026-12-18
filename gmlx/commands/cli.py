@@ -269,6 +269,35 @@ def add_speculative_args(parser: argparse.ArgumentParser) -> None:
         "matches one without speculation. Greedy decoding stays "
         "token-identical either way.",
     )
+    ap.add_argument(
+        "--typical-accept",
+        type=_parse_typical_accept_flag,
+        default=None,
+        metavar="EPS",
+        help="Relaxed Medusa typical speculative acceptance threshold in "
+        "[0, 1] on sampled runs (default 0, off and strictly lossless; for "
+        "example 0.15). Accepts drafts with target probability "
+        "p(d) >= min(eps, sqrt(eps) * exp(-H(p))) in addition to rejection "
+        "sampling. Greedy decoding stays token-identical either way.",
+    )
+
+
+def _parse_typical_accept_flag(raw: str) -> float:
+    import math
+
+    try:
+        v = float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected a finite float in [0, 1] (for example 0.15, or 0 to "
+            f"disable), got {raw!r}"
+        ) from None
+    if not (math.isfinite(v) and 0.0 <= v <= 1.0):
+        raise argparse.ArgumentTypeError(
+            f"expected a finite float in [0, 1] (for example 0.15, or 0 to "
+            f"disable), got {raw!r}"
+        )
+    return 0.0 if v == 0.0 else v
 
 
 def add_config_profile_args(ap: argparse.ArgumentParser) -> None:
@@ -701,9 +730,9 @@ def mtp_dropped_run_flags(args) -> list[str]:
         ("--max-kv-size", args.max_kv_size is not None),
         ("--over-generation", args.over_generation != 0),
         ("--inject-critique", args.inject_critique is not None),
-        # --thinking-budget is honored on the MTP path (owned rounds inject
-        # the forced close at round boundaries), so it is no longer listed.
-        ("--prefill-step-size", args.prefill_step_size is not None),
+        # --thinking-budget and --prefill-step-size are honored on the MTP path
+        # (owned rounds inject the forced close at round boundaries and pass
+        # prefill_step_size to the chunked prefill), so they are not listed.
     )
     return [name for name, on in pairs if on]
 
@@ -973,10 +1002,14 @@ def _vlm_mtp_decision(args) -> tuple[bool, str]:
     if getattr(args, "native_mtp", False):
         apply_native_mtp(args, args.gguf)
         return True, ""
+    draft = getattr(args, "draft_gguf", None)
+    auto_draft = bool(draft) and getattr(args, "draft_gguf_auto", False)
+    if draft and not auto_draft:
+        return True, ""  # explicit --draft-gguf companion drafter
     if getattr(args, "speculative", None) is False:
         return False, ""  # explicit config opt-out
-    if getattr(args, "draft_gguf", None):
-        return True, ""  # companion drafter
+    if draft:
+        return True, ""  # auto-configured companion drafter
     if (getattr(args, "speculative", None) is None
             and _companion_only(args.gguf)):
         if _companion_drafter(args.gguf) is not None:
@@ -1866,6 +1899,7 @@ def _run_generate(args) -> int:
             thinking_budget=args.thinking_budget,
             thinking_start_token=args.thinking_start_token,
             thinking_end_token=args.thinking_end_token,
+            prefill_step_size=args.prefill_step_size,
         )
         print(
             f"\n[mtp] {stats['tokens']} tok @ {stats['decode_tps']:.1f} tok/s "
@@ -2180,10 +2214,21 @@ def _run_vlm_mtp(args) -> int:
         from gmlx._vendor.mlx_vlm.prompt_utils import apply_chat_template
 
         speech = speech_audio(args)
+        from gmlx.envflags import env_int
         from gmlx.spec.speculative import _PREFILL_CHUNK
 
+        req_step = (
+            args.prefill_step_size
+            if args.prefill_step_size is not None and args.prefill_step_size > 0
+            else env_int("PREFILL_STEP_SIZE", 0)
+        )
+        step_check = (
+            min(req_step, _PREFILL_CHUNK)
+            if req_step > 0
+            else _PREFILL_CHUNK
+        )
         why = unfit_request(model, tok, prompt, speech[1] if speech else 0,
-                            args.max_tokens, _PREFILL_CHUNK)
+                            args.max_tokens, step_check)
         if why:
             print(f"error: {why}.", file=sys.stderr)
             return 1
@@ -2234,6 +2279,7 @@ def _run_vlm_mtp(args) -> int:
         thinking_start_token=args.thinking_start_token,
         thinking_end_token=args.thinking_end_token,
         prompt_rows=rows,
+        prefill_step_size=args.prefill_step_size,
     )
     print(
         f"\n[mtp] {stats['tokens']} tok @ {stats['decode_tps']:.1f} tok/s "
@@ -2366,6 +2412,7 @@ def _apply_resolved_to_args(args, rm, explicit: set) -> list[str]:
     items = tuple(getattr(rm, "adapter_list", ()) or ())
     _set("adapter", [(a.path, a.strength) for a in items] or None, "adapter")
     _set("draft_gguf", rm.draft_gguf, "draft_gguf")
+    _set("typical_accept", getattr(rm, "typical_accept", None), "typical_accept")
     if not getattr(args, "no_asr", False):
         _set("asr", getattr(rm, "asr", None), "asr")
         if getattr(rm, "no_asr", False):
@@ -3129,7 +3176,7 @@ def preload_wire_check(args, *, depth: int | None,
               else max(0, streamed_table_bytes(path) - deferred))
     drafter = _drafter_bytes(args, path)
     # A run prefills a model kept in memory in chunks of the asked step,
-    # else 2048 rows, and of _PREFILL_CHUNK rows beside a drafter.
+    # else 2048 rows, and of at most _PREFILL_CHUNK rows beside a drafter.
     from gmlx.gen.generation import _PREFILL_CHUNK
     from gmlx.gen.prefill_decay import _STOCK_BASE
 
@@ -3255,6 +3302,14 @@ def _main(argv: list[str] | None, prog: str | None) -> int:
         from gmlx.spec.speculative import set_stoch_accept
 
         set_stoch_accept(args.stochastic_mtp)
+    if args.typical_accept is not None:
+        from gmlx.spec.speculative import set_typical_accept
+
+        try:
+            set_typical_accept(args.typical_accept)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
     if args.adapter and args.mmproj:
         print(
             "error: --adapter (live GGUF LoRA) on a --mmproj base is not "

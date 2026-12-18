@@ -471,7 +471,7 @@ def _lazy_rows(src: TableSource) -> bool:
 
     return (hasattr(kq, "file_rows") and env_bool("GMLX_TABLE_LAZY", True)
             and (src.codec is None or src.codec in ("mxfp8", "f8_e4m3")
-                 or src.codec in _FLOAT_ROWS))
+                 or src.codec in _FLOAT_ROWS or _kq_has(src.codec)))
 
 
 # kq.file_rows returns zeros for a row it cannot read and counts it; the
@@ -522,7 +522,7 @@ def _pread_class(cls):
             """The raw rows of ``x``, a ``kq.file_rows`` node."""
             import mlx_kquant as kq
 
-            from .table_stream import table_stream
+            from .table_stream import arm_rows_cache, table_stream
 
             src = self._kq_table_source
             # A failed read shows up one call late: the reads of this
@@ -531,6 +531,7 @@ def _pread_class(cls):
             if src._closed:
                 raise RuntimeError(
                     f"table source {os.path.basename(src.path)} is closed")
+            arm_rows_cache(self)
             out = kq.file_rows(x, src.path, src.offset, src.row_bytes,
                                src.rows, stream=table_stream())
             src.gathers += 1
@@ -541,6 +542,11 @@ def _pread_class(cls):
             src = self._kq_table_source
             if src.codec is not None:
                 return _decode_rows(raw, src)
+            if hasattr(self, "kquant_type"):
+                raise NotImplementedError(
+                    f"{self.kquant_type} table past the device buffer "
+                    "ceiling: the file-backed gather handles raw-byte "
+                    "rows only")
             decode = getattr(self, "decode_gathered", None)
             return raw if decode is None else decode(raw)
 
@@ -888,8 +894,10 @@ def install_deferred_tables(model, sources: dict[str, TableSource]) -> list[str]
     from an uninitialized array."""
     if not sources:
         return []
-    from .table_stream import streamable_tables_for
+    from .table_stream import STREAMABLE_TABLES, streamable_tables_for
 
+    spec = STREAMABLE_TABLES.get(getattr(model, "model_type", None))
+    cache_bytes = spec.file_rows_cache_bytes if spec is not None else 0
     done: list[str] = []
     already: set[str] = set()
     for tier, mod in streamable_tables_for(model, include_in_ram=True):
@@ -922,6 +930,8 @@ def install_deferred_tables(model, sources: dict[str, TableSource]) -> list[str]
             done.append(tier.gguf_name)
             continue
         mod._kq_table_source = src
+        if cache_bytes:
+            mod._kq_rows_cache = cache_bytes
         if w is not None:
             del mod["weight"]
         mod.__class__ = _pread_class(mod.__class__)

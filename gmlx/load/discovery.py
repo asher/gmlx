@@ -230,13 +230,15 @@ def embedding_kind(meta, basename: str, arch: str | None) -> str | None:
 def _classify_meta(
     meta, *, basename: str, path: str, mtp_only: bool = False,
     container: str | None = None,
+    n_embd: int | None = None,
 ) -> ClassifiedGguf:
     """Classify from already-read metadata (a live ``GGUFReader`` or a plain dict).
     Split out so the verdict logic is exercised without a real GGUF on disk.
     ``mtp_only``: the caller probed the tensor table and found a NextN/MTP
     sidecar (nextn blocks without a trunk) - classified as a drafter.
     ``container``: the ``dflash`` container the caller read off the tensor
-    table."""
+    table. ``n_embd``: optional drafter hidden width read off the tensor table
+    when the header omits an ``embedding_length`` key."""
     arch = read_string(meta, "general.architecture")
     quant = quant_tag(basename)
     ap = os.path.abspath(path)
@@ -267,7 +269,7 @@ def _classify_meta(
         return ClassifiedGguf(ap, "adapter", arch, False, quant, False)
     if _looks_like_drafter(meta, arch) or mtp_only:
         return ClassifiedGguf(ap, "drafter", arch, False, quant, False,
-                              n_embd=_drafter_hidden_size(meta, arch),
+                              n_embd=_drafter_hidden_size(meta, arch) or n_embd,
                               drafter_kind=_drafter_kind(meta, arch),
                               declared=declared_base_ids(meta, drafter=True),
                               container=container)
@@ -357,17 +359,46 @@ def _head_beats_drafter(dr: ClassifiedGguf, c: ClassifiedGguf) -> bool:
             and carries_nextn_block(c.path))
 
 
-def _probe_dflash_container(path: str, kv) -> str | None:
-    """The container of a ``dflash`` drafter, read off its tensor table.
+_DSPARK_NORM_TENSORS = (
+    "mtp.0.main_norm.weight",
+    "mtp.0.attn_norm.weight",
+    "mtp.0.ffn_norm.weight",
+    "mtp.0.norm.weight",
+    "enc.output_norm.weight",
+    "output_norm.weight",
+    "blk.0.attn_norm.weight",
+)
+
+
+def _probe_drafter_tensors(path: str, kv) -> tuple[str | None, int | None]:
+    """The ``dflash`` container and, for a DSpark sidecar whose KV omits
+    ``embedding_length``, the hidden width read off its 1D norm tensors.
     Other files keep a header-only read."""
-    if read_string(kv, "general.architecture") != "dflash":
-        return None
+    arch = read_string(kv, "general.architecture")
+    need_embd = (
+        arch in ("dflash", "deepseek4-dspark")
+        and not _drafter_hidden_size(kv, arch)
+    )
+    if arch != "dflash" and not need_embd:
+        return None, None
     from .headerscan import scan_gguf
     try:
-        names = [t.name for t in scan_gguf(path, include_tensors=True).tensors]
+        tensors = scan_gguf(path, include_tensors=True).tensors
     except Exception:
-        return None
-    return _arch_table.dflash_container(names)
+        return None, None
+    container = (
+        _arch_table.dflash_container(t.name for t in tensors)
+        if arch == "dflash" else None
+    )
+    embd = None
+    if need_embd:
+        by_name = {t.name: t.shape for t in tensors}
+        for key in _DSPARK_NORM_TENSORS:
+            shape = by_name.get(key)
+            if shape and len(shape) == 1 and int(shape[0]) > 0:
+                embd = int(shape[0])
+                break
+    return container, embd
 
 
 def classify_gguf(path: str) -> ClassifiedGguf | None:
@@ -381,9 +412,10 @@ def classify_gguf(path: str) -> ClassifiedGguf | None:
         print(f"[discover] skipping {path}: {e}", file=sys.stderr)
         return None
     try:
+        container, n_embd = _probe_drafter_tensors(path, kv)
         c = _classify_meta(kv, basename=os.path.basename(path), path=path,
                            mtp_only=_probe_mtp_only(path, kv),
-                           container=_probe_dflash_container(path, kv))
+                           container=container, n_embd=n_embd)
     except Exception as e:                       # noqa: BLE001 - one odd header
         print(f"[discover] skipping {path}: its header does not classify: {e}",
               file=sys.stderr)
@@ -487,24 +519,27 @@ def _read_header(path: str) -> tuple:
     ``(ClassifiedGguf, general.name, sampling)``. Raises when unreadable."""
     from .headerscan import scan_gguf
     kv = scan_gguf(path, include_tensors=False).kv
+    container, n_embd = _probe_drafter_tensors(path, kv)
     c = _classify_meta(kv, basename=os.path.basename(path), path=path,
-                       mtp_only=_probe_mtp_only(path, kv))
+                       mtp_only=_probe_mtp_only(path, kv),
+                       container=container, n_embd=n_embd)
     return c, read_string(kv, "general.name"), _read_sampling(kv)
 
 
-_HEADER_CACHE_V = 8
+_HEADER_CACHE_V = 9
 _HEADER_META_KEYS = ("arch", "name", "kind", "mtp", "sampling",
                      "drafter_kind", "declared", "speech_checkpoint",
-                     "decision")
+                     "decision", "n_embd", "container")
 
 
 def header_meta(path: str) -> dict | None:
     """``{"arch", "name", "kind", "mtp", "sampling", "drafter_kind",
-    "declared", "speech_checkpoint", "decision"}`` from a GGUF's header, or ``None`` when the file is missing/unreadable. Unlike :func:`classify_gguf`
-    this is **silent** on failure - registration over a config that references a
-    not-yet-pulled file must not spam stderr. A sharded model's configured path
-    is its first shard, which carries the full KV block, so a plain read of the
-    given path suffices."""
+    "declared", "speech_checkpoint", "decision", "n_embd", "container"}``
+    from a GGUF's header, or ``None`` when the file is missing/unreadable.
+    Unlike :func:`classify_gguf` this is **silent** on failure - registration
+    over a config that references a not-yet-pulled file must not spam stderr.
+    A sharded model's configured path is its first shard, which carries the
+    full KV block, so a plain read of the given path suffices."""
     ap = os.path.abspath(os.path.expanduser(path))
     if ap in _HEADER_MEMO:
         return _HEADER_MEMO[ap]
@@ -517,7 +552,7 @@ def header_meta(path: str) -> dict | None:
     # v3 adds the declared base ids; v4 the speech companion kind; v5 the
     # speech encoder kind and the NeMo checkpoint id; v6 the decision mark;
     # v7 a drafter's bare basename among its declared ids; v8 the drafter
-    # kind of a ``-mtp`` arch.
+    # kind of a ``-mtp`` arch; v9 hidden width and dflash container.
     if (isinstance(ent, dict) and ent.get("mtime") == int(st.st_mtime)
             and ent.get("size") == st.st_size and ent.get("v") == _HEADER_CACHE_V):
         meta = {k: ent.get(k) for k in _HEADER_META_KEYS}
@@ -532,7 +567,9 @@ def header_meta(path: str) -> dict | None:
             "sampling": sampling, "drafter_kind": c.drafter_kind,
             "declared": list(c.declared),
             "speech_checkpoint": c.speech_checkpoint,
-            "decision": c.decision}
+            "decision": c.decision,
+            "n_embd": c.n_embd,
+            "container": c.container}
     _HEADER_MEMO[ap] = meta
     disk[ap] = {"mtime": int(st.st_mtime), "size": st.st_size,
                 "v": _HEADER_CACHE_V, **meta}
@@ -556,6 +593,8 @@ def header_sampling(path) -> dict:
 def find_mtp_companion(
     path: str,
     drafter_arch: str | tuple | None = None,
+    *,
+    model_type: str | None = None,
 ) -> str | None:
     """Path of an MTP drafter GGUF (arch in ``drafter_arch``) beside ``path``,
     or ``None``. ``drafter_arch`` defaults to every arch in
@@ -569,7 +608,8 @@ def find_mtp_companion(
     sidecar, so the target's own shards never match. Header-only peeks
     through :func:`header_meta`'s stat-validated cache. Earlier arches in
     the tuple win over later ones (dspark over legacy nextn); within an
-    arch, the nearer folder wins, then the lexically first name."""
+    arch, the nearer folder wins, then the lexically first name. Checks
+    ``model_type`` when given, else the target header's arch."""
     if drafter_arch is None:
         drafter_arch = tuple(dict.fromkeys(
             a for row in _arch_table.MTP_DRAFTER_ARCHES.values() for a in row))
@@ -578,12 +618,34 @@ def find_mtp_companion(
     parent = os.path.dirname(ap)
     folders = [parent, os.path.join(parent, "MTP"),
                os.path.join(os.path.dirname(parent), "MTP")]
-    return _pick_drafter(folders, arches, ap)
+    return _pick_drafter(folders, arches, ap, model_type=model_type)
 
 
-def _pick_drafter(folders, arches: tuple, ap: str) -> str | None:
-    """The best drafter GGUF of ``arches`` in ``folders``: earlier arches
-    win, then earlier folders, then the lexically first name."""
+def _meta_target_ids(meta: dict | None) -> set:
+    if not meta:
+        return set()
+    ids = set(meta.get("declared") or ())
+    name = meta.get("name")
+    if name:
+        slug, _q = derive_id(name)
+        if slug and slug != "model":
+            ids.add(slug)
+    return ids
+
+
+def _pick_drafter(
+    folders, arches: tuple, ap: str, *, check_declared: bool = True,
+    model_type: str | None = None,
+) -> str | None:
+    """The best drafter GGUF of ``arches`` in ``folders`` that fits ``ap``:
+    earlier arches win, then earlier folders, then the lexically first name.
+    Checks ``model_type`` when the caller resolved one (e.g. ``--arch``),
+    falling back to the target header's arch otherwise."""
+    target = header_meta(ap)
+    t_arch = target.get("arch") if target else None
+    t_embd = target.get("n_embd") if target else None
+    t_decl = target.get("declared") or () if target else ()
+    t_ids = _meta_target_ids(target)
     best: tuple[int, str] | None = None
     for folder in dict.fromkeys(folders):
         try:
@@ -602,7 +664,28 @@ def _pick_drafter(folders, arches: tuple, ap: str) -> str | None:
                 continue
             if arch in supported_arches() and meta.get("kind") != "drafter":
                 continue
-            if no_auto_pair(meta.get("declared")):
+            d_decl = meta.get("declared") or ()
+            if no_auto_pair(d_decl):
+                continue
+            if model_type:
+                if _arch_table.drafter_serves_type(arch, model_type) is False:
+                    continue
+                if not _arch_table.container_serves_type(
+                        meta.get("container"), model_type):
+                    continue
+            elif t_arch:
+                if _arch_table.drafter_serves(arch, t_arch) is False:
+                    continue
+                if not _arch_table.container_serves(
+                        meta.get("container"), t_arch):
+                    continue
+            d_embd = meta.get("n_embd")
+            if d_embd and t_embd and d_embd != t_embd:
+                continue
+            if (check_declared and d_decl and t_decl
+                    and not (set(d_decl) & t_ids)
+                    and not any(t.startswith(f"{d}-")
+                                for d in d_decl for t in t_ids)):
                 continue
             rank = arches.index(arch)
             if best is None or rank < best[0]:
@@ -615,38 +698,50 @@ def _pick_drafter(folders, arches: tuple, ap: str) -> str | None:
 def find_sibling_drafter(
     path: str,
     drafter_arch: str | tuple,
+    *,
+    model_type: str | None = None,
 ) -> str | None:
     """Path of a drafter GGUF in the sibling repo of ``path``'s repo that
     carries a drafter marker (``<repo>-LiLiCorr-GGUF`` beside
     ``<repo>-GGUF``), or ``None``. Covers the ``<org>__<repo>`` local layout
     and the Hugging Face cache. A target with a native MTP head keeps it, so
-    this returns ``None`` for one."""
+    this returns ``None`` for one. Checks ``model_type`` when given, else the
+    target header's arch."""
     meta = header_meta(path)
     if meta and meta.get("mtp"):
         return None
     arches = (drafter_arch,) if isinstance(drafter_arch, str) else tuple(drafter_arch)
     ap = os.path.abspath(os.path.expanduser(path))
-    return _pick_drafter(_sibling_drafter_folders(ap), arches, ap)
+    return _pick_drafter(_sibling_drafter_folders(ap), arches, ap,
+                         check_declared=False, model_type=model_type)
 
 
 def find_headless_drafter(
     path: str,
     drafter_arch: str | tuple,
+    *,
+    model_type: str | None = None,
 ) -> str | None:
     """The drafter of a target with no native MTP head: a NextN sidecar of
     the target's own arch beside it (the head in its own file, as
     llama.cpp's ``mtp-*.gguf``) when ``drafter_arch`` lists that arch, else
-    :func:`find_sibling_drafter`. ``None`` for a target with a head."""
+    :func:`find_sibling_drafter`. ``None`` for a target with a head. Checks
+    ``model_type`` when given, else the target header's arch."""
     meta = header_meta(path)
     if not meta or meta.get("mtp"):
         return None
     arches = (drafter_arch,) if isinstance(drafter_arch, str) else tuple(drafter_arch)
-    arch = meta.get("arch")
-    if arch in arches:
-        hit = find_mtp_companion(path, (arch,))
+    if model_type:
+        sidecar_arches = tuple(
+            a for a in arches if GGUF_ARCH_TO_MODEL_TYPE.get(a) == model_type)
+    else:
+        arch = meta.get("arch")
+        sidecar_arches = (arch,) if arch in arches else ()
+    if sidecar_arches:
+        hit = find_mtp_companion(path, sidecar_arches, model_type=model_type)
         if hit is not None:
             return hit
-    return find_sibling_drafter(path, arches)
+    return find_sibling_drafter(path, arches, model_type=model_type)
 
 
 def companion_drafter(model_type: str | None, path: str) -> str | None:
@@ -657,8 +752,10 @@ def companion_drafter(model_type: str | None, path: str) -> str | None:
     :func:`find_headless_drafter` finds."""
     if model_type not in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
         arches = _arch_table.drafter_arches(model_type) if model_type else ()
-        return find_headless_drafter(path, arches) if arches else None
-    return find_mtp_companion(path, _arch_table.drafter_arches(model_type))
+        return (find_headless_drafter(path, arches, model_type=model_type)
+                if arches else None)
+    return find_mtp_companion(
+        path, _arch_table.drafter_arches(model_type), model_type=model_type)
 
 
 def companion_only(model_type: str | None, path: str) -> bool:

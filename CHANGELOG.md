@@ -6,9 +6,24 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- DeepSeek-V4.1 DSpark speculative decoding for single, batched (up to 3
+  requests) and VLM text-only turns.
+- Opt-in typical speculative acceptance (`--typical-accept`, off by default)
+  for faster sampled speculative decoding.
+- Opt-in 8-bit DeepSeek-V4.1 indexer key pool storage via
+  `GMLX_DS41_INDEXER_KV_Q8=1`.
+
 ### Changed
 
 - gmlx requires mlx 0.32.5 and mlx-kquant 0.6.0.
+- The `gmlx pull` catalog entry for DeepSeek-V4.1-Flash now tracks the 1214
+  checkpoint with its vision projector and DSpark drafter.
+- DeepSeek-V4.1 prefill, single-stream decode, batched decode (up to 8
+  requests) and DSpark speculation run faster across prompt lengths.
+- Sampled speculative decoding adapts draft sharpness to target sampling
+  temperature across all drafter families.
 - A prompt that prefills while another model decodes takes less memory when
   free memory is short, and that decode runs slower then.
 - Llama 3 class models (head dim 128, grouped-query attention) decode faster
@@ -16,6 +31,21 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Auto buffer-cache sizing now excludes disk-offloaded lookup tables such as
+  DeepSeek-V4.1 engram tables from resident weight bytes.
+- Deep concurrent speculative batches on DeepSeek-V4.1 no longer over-estimate
+  KV memory and serialize joining requests.
+- Companion drafter autodetection skips unrelated drafters in the same folder
+  and leaves the model plain instead of failing to load.
+- `gmlx pull` preserves quant subfolders when registering `mmproj`,
+  `draft_gguf` and catalog aliases for multi-folder repositories.
+- `gmlx chat` and `gmlx run` accept `--draft-gguf` alongside `--mmproj` from
+  config on MTP bases instead of rejecting the combination.
+- `gmlx run` and `gmlx chat` now honor `--prefill-step-size` (up to the
+  speculative prefill cap) instead of dropping the flag.
+- DeepSeek-V4.1 decode no longer slows down at longer context depths.
+- Speculative rollbacks past a full sliding window no longer fail when a round
+  rolls back twice on the same verify block.
 - `--stream-cpu` no longer stops with a kernel error after 384 to 32768
   tokens on models such as gpt-oss, Llama 3 70B, Gemma 4 and Qwen3.5 122B.
 - Gemma 2 models batch concurrent requests of different lengths, where the

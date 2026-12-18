@@ -38,7 +38,9 @@ from gmlx.cache.attention import (
     scaled_dot_product_attention,
 )
 from gmlx.cache.kv_cache import create_causal_mask
+from gmlx.envflags import env_auto_bool
 from gmlx.models.deepseek_v4 import model as _v4
+from gmlx.models.deepseek_v4 import rope_kernels as _rope_kernels
 from gmlx.models.deepseek_v4.cache import (
     DS4BatchPoolingCache,
     DS4PoolingCache,
@@ -52,6 +54,8 @@ from gmlx.models.deepseek_v4.hyper_connection import (
     hc_expand_m1,
     mix_matmul,
 )
+from gmlx.models.deepseek_v41 import engram_kernels as _engram_kernels
+from gmlx.models.deepseek_v41 import records as _records
 from gmlx.models.deepseek_v41.engram_codec import (
     decode_rows,
     parse_row_encoding,
@@ -232,24 +236,42 @@ class EngramHash(nn.Module):
             self.n_tables, n_ng * n_h
         )
 
-    def __call__(self, input_ids, history, token_mask=None):
+    def __call__(
+        self,
+        input_ids,
+        history,
+        token_mask=None,
+        *,
+        left_pad_mask=None,
+        valid_lengths=None,
+    ):
         """Returns ``[B, L, n_tables, cols]`` row ids and the new history.
 
         ``token_mask`` is False on tokens that take no part in an n-gram
         (image spans); those are marked dead, and a look-back that reaches
-        one reads the pad id from there on."""
+        one reads the pad id from there on. ``left_pad_mask`` is True on
+        leading left-padding columns in a batched prefill (filled with
+        ``pad_id`` so real tokens and ``new_history`` match B=1). When
+        ``valid_lengths`` is given (right-padded mixed prefill), each row's
+        new history ends at its valid length instead of column L."""
         B, L = input_ids.shape
         compressed = self._token_map[input_ids.astype(mx.int64)]
         if token_mask is not None:
             compressed = mx.where(token_mask, compressed, self.DEAD)
+        if left_pad_mask is not None:
+            compressed = mx.where(left_pad_mask, self.pad_id, compressed)
         if history is None or history.shape[0] != B:
             history = mx.full((B, self.context_len), self.pad_id, dtype=mx.int64)
         full = mx.concatenate([history, compressed], axis=1)
-        new_history = (
-            mx.contiguous(full[:, -self.context_len:])
-            if self.context_len
-            else history
-        )
+        if not self.context_len:
+            new_history = history
+        elif valid_lengths is not None:
+            pos = mx.clip(valid_lengths, 0, L)[:, None] + mx.arange(
+                self.context_len
+            )
+            new_history = mx.take_along_axis(full, pos, axis=1)
+        else:
+            new_history = mx.contiguous(full[:, -self.context_len:])
 
         # Shift s reads the token s positions back. The pad-filled history
         # covers a look-back that crosses the start of the sequence; a dead
@@ -273,6 +295,20 @@ class EngramHash(nn.Module):
             cols.append(rolling[..., None] % self._primes[:, i - 1])
         ids = mx.concatenate(cols, axis=-1) + self._offsets
         return ids, new_history
+
+    def history_after(self, history, input_ids, token_mask=None):
+        """New history after feeding ``input_ids`` onto ``history``, for
+        speculative rollback."""
+        B = input_ids.shape[0]
+        if history is None or history.shape[0] != B:
+            history = mx.full((B, self.context_len), self.pad_id, dtype=mx.int64)
+        if self.context_len == 0 or input_ids.shape[1] == 0:
+            return history
+        compressed = self._token_map[input_ids.astype(mx.int64)]
+        if token_mask is not None:
+            compressed = mx.where(token_mask, compressed, self.DEAD)
+        full = mx.concatenate([history, compressed], axis=1)
+        return mx.contiguous(full[:, -self.context_len:])
 
 
 class EngramTable(nn.Embedding):
@@ -341,6 +377,9 @@ class Engram(nn.Module):
             rows = self.embed(row_ids)
         B, L = rows.shape[0], rows.shape[1]
         kv = self.wkv(rows.reshape(B, L, -1))
+        fused = _engram_kernels.write(self, h, kv, token_mask)
+        if fused is not None:
+            return fused
         split = self.hc_mult * self.hidden_size
         key = kv[..., :split].astype(mx.float32).reshape(
             B, L, self.hc_mult, self.hidden_size
@@ -378,13 +417,18 @@ class SharedStreams:
     (reference SharedAttentionRuntime)
     """
 
-    __slots__ = ("pooled", "pool_cache", "index_k", "topk", "candidates", "ratio")
+    __slots__ = (
+        "pooled", "pooled_prefill", "pool_cache", "index_k", "topk",
+        "sparse_mask", "candidates", "ratio",
+    )
 
     def __init__(self):
         self.pooled = None
+        self.pooled_prefill = None
         self.pool_cache = None
         self.index_k = None
         self.topk = None
+        self.sparse_mask = None
         self.candidates = None
         self.ratio = 0
 
@@ -414,15 +458,24 @@ class Compressor(nn.Module):
         self._kv_gate_fused = None  # wkv + wgate rows, install_gemv_row_fusion
         self.norm = nn.RMSNorm(config.head_dim, eps=config.rms_norm_eps)
 
-    def __call__(self, x: mx.array, pool_cache: Optional[DS4PoolingCache], offset):
-        B = x.shape[0]
+    def project(self, x: mx.array):
+        """Input projections of the compressor, independent of cache state."""
         if self._kv_gate_fused is not None:
-            kv, gate = _v4._pair_split(self._kv_gate_fused, self.head_dim, x)
-        else:
-            kv = self.wkv(x)
-            # Ratio 1 has no gate; kv stands in for it so the cache keeps
-            # the window bookkeeping its trim path needs.
-            gate = self.wgate(x) if self.compress_ratio > 1 else kv
+            return _v4._pair_split(self._kv_gate_fused, self.head_dim, x)
+        kv = self.wkv(x)
+        # Ratio 1 has no gate; kv stands in for it so the cache keeps
+        # the window bookkeeping its trim path needs.
+        gate = self.wgate(x) if self.compress_ratio > 1 else kv
+        return kv, gate
+
+    def from_projected(
+        self,
+        kv: mx.array,
+        gate: mx.array,
+        pool_cache: Optional[DS4PoolingCache],
+        offset,
+    ):
+        B = kv.shape[0]
         if pool_cache is None:
             usable = (kv.shape[1] // self.compress_ratio) * self.compress_ratio
             ready_kv, ready_gate, pool_base = kv[:, :usable], gate[:, :usable], offset
@@ -431,7 +484,7 @@ class Compressor(nn.Module):
                 kv, gate, offset
             )
         if ready_kv.shape[1] == 0:
-            return mx.zeros((B, 0, self.head_dim), dtype=x.dtype), pool_base
+            return mx.zeros((B, 0, self.head_dim), dtype=kv.dtype), pool_base
         if self.compress_ratio == 1:
             return self.norm(ready_kv), pool_base
         pooled = _pool_group(
@@ -439,6 +492,10 @@ class Compressor(nn.Module):
             mx.unflatten(ready_gate, 1, (-1, self.compress_ratio)),
         )
         return self.norm(pooled), pool_base
+
+    def __call__(self, x: mx.array, pool_cache: Optional[DS4PoolingCache], offset):
+        kv, gate = self.project(x)
+        return self.from_projected(kv, gate, pool_cache, offset)
 
 
 class Indexer(nn.Module):
@@ -470,24 +527,30 @@ class Indexer(nn.Module):
 
     def make_keys(self, latent: mx.array, pool_rope, pool_base) -> mx.array:
         """Index keys for freshly pooled latents, rotated on the tail.
-        Stored fp16: the kq scorers read fp16 operands (exact for the
-        FP4-grid rows), so the cache needs no cast per step."""
+        Returned fp16 for the indexer key pool (which stays fp16 unless
+        GMLX_DS41_INDEXER_KV_Q8=1 packs it to 8-bit group-32)."""
         k = self.k_norm(self.wk(latent))
         k = pool_rope(k[:, None], offset=pool_base).squeeze(1)
         return _indexer_qat(k, self.training).astype(mx.float16)
 
-    def __call__(self, x, q_residual, rope, index_k, pmask, offset, streams):
+    def front(self, x, q_residual, rope, offset):
+        """Cache-independent indexer projections, RoPE and QAT."""
         B, L, _ = x.shape
-        P = index_k.shape[1]
-        k = min(self.index_topk, P)
-        q = self.wq_b(q_residual).reshape(B, L, self.n_heads, self.head_dim)
-        q = q.transpose(0, 2, 1, 3)
-        q = rope(q, offset)
+        q_raw = self.wq_b(q_residual).reshape(B, L, self.n_heads, self.head_dim)
+        q = _rope_kernels.transpose_rope_q(q_raw, rope, offset, self.training)
+        if q is None:
+            q = rope(q_raw.transpose(0, 2, 1, 3), offset)
         q = _indexer_qat(q, self.training)
-
         weights = _v4._skinny_linear(
             self.weights_proj, x, not self.training
         ) * (self.n_heads ** -0.5)
+        return q, weights
+
+    def select(self, q, weights, index_k, pmask, offset, streams):
+        """Score precomputed queries against ``index_k`` and pick top-k."""
+        B, _, L, _ = q.shape
+        P = index_k.shape[1]
+        k = min(self.index_topk, P)
         scorer = _indexer_kernel_scorer(
             q, index_k, weights, self.scale, k,
             offset if pmask is not None else None, streams.ratio,
@@ -510,10 +573,11 @@ class Indexer(nn.Module):
         if given is not None and given.shape[1] != L:
             # Prefill tail: this layer runs fewer rows than the source.
             given = given[:, given.shape[1] - L:]
-        # Decode width: the source publishes its candidates as a position
-        # list and the layers after it score and select only those rows,
-        # so their cost stops growing with the context.
-        listed = scorer is not None and L <= 4 and _indexer_cand_ok()
+        # Decode and verify width: the source publishes its candidates as a
+        # position list and the layers after it score and select only those
+        # rows, so their cost stops growing with the context.
+        max_q = _indexer_decode_max_q()
+        listed = scorer is not None and L <= max_q and _indexer_cand_ok()
         if given is not None and given.dtype != mx.bool_ and not listed:
             given = _candidate_mask(given, P)
         # Query blocks: a full-length pass holds an [heads, L, P] score
@@ -560,7 +624,7 @@ class Indexer(nn.Module):
                 tops.append(
                     mx.argpartition(-scores, kth=k - 1, axis=-1)[..., :k]
                 )
-            if L > 4 and not self.training:
+            if L > max_q and not self.training:
                 # Dispatch this block before the next is built. Left lazy,
                 # every block's [m, P] scores, their contiguous copies and
                 # masks stay allocated until the chunk evaluates, which at
@@ -574,6 +638,10 @@ class Indexer(nn.Module):
                 else mx.concatenate(cands, axis=1)
             )
         return tops[0] if len(tops) == 1 else mx.concatenate(tops, axis=1)
+
+    def __call__(self, x, q_residual, rope, index_k, pmask, offset, streams):
+        q, weights = self.front(x, q_residual, rope, offset)
+        return self.select(q, weights, index_k, pmask, offset, streams)
 
 
 class _PoolMask:
@@ -658,7 +726,7 @@ def _indexer_kernel_scorer(q, index_k, weights, scale, k, offset=None, ratio=0):
     P = index_k.shape[1]
     if k not in (512, 2048):
         return None  # the radix select takes only these widths
-    if L <= 4:
+    if L <= _indexer_decode_max_q():
         return _indexer_decode_scorer(q, index_k, weights, scale, offset, ratio)
     if (
         H not in (32, 64)
@@ -769,6 +837,106 @@ def _indexer_decode_scorer(q, index_k, weights, scale, offset, ratio):
 
 
 _INDEXER_CAND: Dict[str, Optional[bool]] = {"on": None}
+_INDEXER_MAX_Q: Dict[str, Optional[int]] = {"q": None}
+_NAX_SPARSE_DECODE: Dict[str, Optional[bool]] = {"ok": None}
+_NAX_SPARSE_DECODE_WARNED: set[str] = set()
+_BATCH_POOL_GROW = 128
+# Verify submission hook (gmlx.spec.verify_submit): enabled only when a
+# drafter requests verify_one_submit in its round_levers.
+_VERIFY_LAYER_HOOK = None
+_VERIFY_ON_REQUEST = True
+
+
+def _choose_nax_sparse_decode(
+    override: Optional[bool], nax_avail: bool
+) -> bool:
+    """Pure decision for routing window-only and small-pool decode steps
+    through ``kq.sdpa_sparse_decode``: an explicit override wins over the
+    NAX hardware probe."""
+    if override is not None:
+        return bool(override)
+    return bool(nax_avail)
+
+
+def _nax_sparse_decode_override() -> Optional[bool]:
+    raw = os.environ.get("GMLX_DS41_NAX_SPARSE_DECODE")
+    if not raw:
+        return None
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    if val in ("", "auto"):
+        return None
+    if raw not in _NAX_SPARSE_DECODE_WARNED:
+        _NAX_SPARSE_DECODE_WARNED.add(raw)
+        import warnings
+
+        warnings.warn(
+            f"GMLX_DS41_NAX_SPARSE_DECODE={raw!r} is not 0, 1 or auto; using auto",
+            stacklevel=3,
+        )
+    return None
+
+
+def _nax_sparse_decode_enabled() -> bool:
+    """Whether window-only and small-pool decode steps should use
+    ``kq.sdpa_sparse_decode`` (honoring GMLX_DS41_NAX_SPARSE_DECODE=1/0)."""
+    override = _nax_sparse_decode_override()
+    if override is not None:
+        return _choose_nax_sparse_decode(override, False)
+    ok = _NAX_SPARSE_DECODE["ok"]
+    if ok is None:
+        ok = False
+        try:
+            import mlx_kquant as kq
+
+            ok = bool(hasattr(kq, "nax_available") and kq.nax_available())
+        except Exception:  # noqa: BLE001
+            ok = False
+        _NAX_SPARSE_DECODE["ok"] = ok
+    return _choose_nax_sparse_decode(None, ok)
+
+
+def _nax_sparse_decode_ok(q: mx.array) -> bool:
+    """Whether small-pool and window-only decode layers should route through
+    kq.sdpa_sparse_decode (head_dim == 512, L <= 16, fp16/bf16). Defaults to
+    NAX GPUs; GMLX_DS41_NAX_SPARSE_DECODE=1/0 forces the route on or off."""
+    if (
+        q.shape[-1] != 512
+        or q.shape[2] > 16
+        or q.dtype not in _v4._SPARSE_KERNEL_DTYPES
+        or not _v4._sparse_kernel_ok()
+    ):
+        return False
+    return _nax_sparse_decode_enabled()
+
+
+def _seal_ring_own(local_cache, out: mx.array) -> None:
+    """Bind an unsealed rotating-cache update to its attention output so a
+    subsequent whole-layer kv_append cannot overwrite a slot before ``out``
+    reads it, even across unawaited forward calls."""
+    from gmlx.cache.kv_append import seal_ring_own
+
+    seal_ring_own(local_cache, out)
+
+
+def _indexer_decode_max_q() -> int:
+    """Return 8 when mlx-kquant exports the ql8 decode scorer, else 4."""
+    q = _INDEXER_MAX_Q["q"]
+    if q is None:
+        q = 4
+        try:
+            import mlx_kquant as kq
+
+            if hasattr(kq, "metallib_kernels"):
+                if "kq_dsa_indexer_score_decode_h32_float16_t_ql8" in kq.metallib_kernels():
+                    q = 8
+        except Exception:  # noqa: BLE001
+            q = 4
+        _INDEXER_MAX_Q["q"] = q
+    return q
 
 
 def _indexer_cand_ok() -> bool:
@@ -1030,6 +1198,23 @@ def _prefill_score_profile(model, prompt_cache):
 
 
 _prefill_decay.register_score_profile("deepseek_v41", _prefill_score_profile)
+_prefill_decay.register_score_profile("deepseek_v41_vl", _prefill_score_profile)
+
+
+def _batch_left_padding(local_cache, B: int) -> Optional[mx.array]:
+    """Per-row int32 left padding for an unrotated left-padded batch cache
+    (``BatchRotatingKVCache`` with no right-padding lengths active), else
+    None."""
+    if (
+        local_cache is None
+        or getattr(local_cache, "rotated", False)
+        or getattr(local_cache, "_lengths", None) is not None
+    ):
+        return None
+    lp = getattr(local_cache, "left_padding", None)
+    if not isinstance(lp, mx.array) or lp.shape != (B,):
+        return None
+    return lp if lp.dtype == mx.int32 else lp.astype(mx.int32)
 
 
 class DeepseekV41Attention(nn.Module):
@@ -1102,21 +1287,29 @@ class DeepseekV41Attention(nn.Module):
             )
         self.sharding_group = None
 
-    def _publish(self, x, pool_cache, idx_cache, offset, streams, L):
-        """Compress this layer's KV and publish the latent pool and the
-        index keys the layers after it read. (reference _compress_kv)"""
-        B = x.shape[0]
-        latent, pool_base = self.compressor(x, pool_cache, offset)
+    def _publish_projected(
+        self, ckv, cgate, pool_cache, idx_cache, offset, streams, L
+    ):
+        """Pool precomputed compressor projections and publish shared streams."""
+        B = ckv.shape[0]
+        if hasattr(pool_cache, "grow_step") and pool_cache.grow_step < _BATCH_POOL_GROW:
+            pool_cache.grow_step = _BATCH_POOL_GROW
+        if hasattr(idx_cache, "grow_step") and idx_cache.grow_step < _BATCH_POOL_GROW:
+            idx_cache.grow_step = _BATCH_POOL_GROW
+        latent, pool_base = self.compressor.from_projected(
+            ckv, cgate, pool_cache, offset
+        )
         streams.pool_cache = pool_cache
         streams.ratio = self.compress_ratio
         streams.topk = None
+        streams.sparse_mask = None
 
         # The indexer needs the latent before RoPE, so the keys come first.
         if self.is_index_source and self.indexer.owns_k:
             if idx_cache is not None:
                 # Zero-width windows: the key rows arrive already pooled, so
                 # this call is only the bookkeeping trim() replays from.
-                z = mx.zeros((B, L, 0), dtype=x.dtype)
+                z = mx.zeros((B, L, 0), dtype=ckv.dtype)
                 idx_cache.accumulate_windows(z, z, offset)
             keys = (
                 self.indexer.make_keys(latent, self.pool_rope, pool_base)
@@ -1133,6 +1326,176 @@ class DeepseekV41Attention(nn.Module):
         streams.pooled = (
             pool_cache.update_and_fetch(latent) if pool_cache is not None else latent
         )
+        streams.pooled_prefill = None
+
+    def _publish(self, x, pool_cache, idx_cache, offset, streams, L):
+        """Compress this layer's KV and publish the latent pool and the
+        index keys the layers after it read. (reference _compress_kv)"""
+        ckv, cgate = self.compressor.project(x)
+        self._publish_projected(
+            ckv, cgate, pool_cache, idx_cache, offset, streams, L
+        )
+
+    def front(self, x, at, want_indexer: bool = True) -> list:
+        """Cache-independent projections, RoPE and QAT for recorded replay."""
+        B, L, _ = x.shape
+        q_residual = kv = None
+        qa_out = kv_out = None
+        if self._qa_kv_fused is not None:
+            fused_out = self._qa_kv_fused(x)
+            if (
+                self.q_norm.eps == self.kv_norm.eps
+                and self.q_norm.weight is not None
+                and self._qa_rows == self.q_norm.weight.shape[0]
+            ):
+                pair = _rope_kernels.qa_kv_norm_rope_qat(
+                    fused_out,
+                    self.q_norm.weight,
+                    self.kv_norm.weight,
+                    self.q_norm.eps,
+                    self.rope,
+                    at,
+                    do_qat=_qat_enabled(),
+                    training=self.training,
+                )
+                if pair is not None:
+                    q_residual, kv = pair
+            if q_residual is None:
+                qa_out, kv_out = (
+                    fused_out[..., : self._qa_rows],
+                    fused_out[..., self._qa_rows :],
+                )
+        if q_residual is None:
+            q_residual = self.q_norm(self.wq_a(x) if qa_out is None else qa_out)
+        q_raw = self.wq_b(q_residual).reshape(B, L, self.n_heads, self.head_dim)
+        q = _rope_kernels.transpose_rope_q(q_raw, self.rope, at, self.training)
+        if q is None:
+            q = self.rope(q_raw.transpose(0, 2, 1, 3), at)
+        if kv is None:
+            kv = self.kv_norm(
+                self.wkv(x) if kv_out is None else kv_out
+            ).reshape(B, 1, L, self.head_dim)
+            kv = self.rope(kv, at)
+            kv = _kv_qat(kv, self.training)
+        out = [q, kv]
+        if self.is_index_source and want_indexer:
+            idx_q, idx_w = self.indexer.front(x, q_residual, self.rope, at)
+            out += [idx_q, idx_w]
+        if self.is_kv_source:
+            ckv, cgate = self.compressor.project(x)
+            out.append(ckv)
+            if self.compress_ratio > 1:
+                out.append(cgate)
+        return out
+
+    def middle(self, q, kv, extra, mask, caches, offset, streams,
+               want_indexer: bool = True):
+        """Cache updates, shared stream publish, indexer select and attention
+        core for recorded decode and verify steps."""
+        B, _, L, _ = q.shape
+        local_cache, pool_cache, idx_cache = caches
+        pos = 0
+        idx_q = idx_w = None
+        if self.is_index_source and want_indexer:
+            idx_q, idx_w = extra[pos], extra[pos + 1]
+            pos += 2
+        if local_cache is not None:
+            kv, _ = local_cache.update_and_fetch(kv, mx.zeros((B, 1, L, 0)))
+        if self.is_kv_source:
+            ckv = extra[pos]
+            cgate = extra[pos + 1] if self.compress_ratio > 1 else ckv
+            self._publish_projected(
+                ckv, cgate, pool_cache, idx_cache, offset, streams, L
+            )
+        if mask is None and L > 1:
+            mask = create_causal_mask(
+                L, kv.shape[2] - L, window_size=self.config.sliding_window,
+            )
+        sinks = self.attn_sink.astype(q.dtype)
+        block = _v4._prefill_block()
+        arrays = isinstance(kv, mx.array) and isinstance(mask, mx.array)
+        banded = 0 < block < L and arrays
+        if not self.compress_ratio:
+            out = self._window_attention(
+                q, kv, mask, local_cache, sinks, banded, block
+            )
+            _seal_ring_own(local_cache, out)
+            return out
+        pooled = streams.pooled
+        plen = 0 if pooled is None else pooled.shape[1]
+        if plen == 0:
+            out = self._window_attention(
+                q, kv, mask, local_cache, sinks, banded, block
+            )
+            _seal_ring_own(local_cache, out)
+            return out
+        pmask = _pool_mask(streams.pool_cache, plen, L, offset, streams.ratio)
+        if plen <= self.index_topk:
+            if not self.training and isinstance(kv, mx.array) and _nax_sparse_decode_ok(q):
+                idx = mx.broadcast_to(
+                    mx.arange(plen, dtype=mx.int32)[None, None],
+                    (B, L, plen),
+                )
+                sparse_mask = None if pmask is None else pmask.sparse(idx)[:, None]
+                out = _v4._sparse_kernel_attention(
+                    q, kv, pooled, idx, mask, sparse_mask, self.scale, sinks,
+                )
+                if out is not None:
+                    _seal_ring_own(local_cache, out)
+                    return out
+            full_kv = mx.concatenate([kv, pool_rows(pooled)[:, None]], axis=2)
+            out = scaled_dot_product_attention(
+                q, full_kv, full_kv, cache=local_cache, scale=self.scale,
+                mask=_v4._extend_mask(
+                    mask, None if pmask is None else pmask.full(),
+                    full_kv.shape[2]),
+                sinks=sinks,
+            )
+            _seal_ring_own(local_cache, out)
+            return out
+        if self.is_index_source:
+            streams.topk = self.indexer.select(
+                idx_q, idx_w, streams.index_k, pmask, offset, streams,
+            )
+            streams.sparse_mask = (
+                None if pmask is None else pmask.sparse(streams.topk)[:, None]
+            )
+        topk = streams.topk
+        sparse_mask = streams.sparse_mask
+        if sparse_mask is None and pmask is not None:
+            sparse_mask = pmask.sparse(topk)[:, None]
+            streams.sparse_mask = sparse_mask
+        out = None
+        if not self.training and _v4._sparse_kernel_ok():
+            out = _v4._sparse_kernel_attention(
+                q, kv, pooled, topk, mask, sparse_mask, self.scale, sinks,
+            )
+        if out is None:
+            rows = pool_rows(pooled)
+            if (
+                L <= 8
+                and _v4._COMPILE_SPARSE
+                and kv.shape[2] >= self.config.sliding_window
+            ):
+                gathered = _v4._sparse_topk_gather(rows, topk, L, self.head_dim)
+                out = _v4._sparse_gathered_attention_c(
+                    q, kv, gathered, mask, sparse_mask, self.scale, sinks
+                )
+            elif banded:
+                out = _v4._sparse_pooled_attention_banded(
+                    q, kv, rows, topk, mask, sparse_mask, self.scale,
+                    sinks, self.config.sliding_window, block,
+                )
+            else:
+                out = _v4._sparse_pooled_attention(
+                    q, kv, rows, topk, mask, sparse_mask, self.scale, sinks,
+                )
+        _seal_ring_own(local_cache, out)
+        return out
+
+    def epilogue(self, out, at):
+        """Inverse RoPE and output projections."""
+        return self._project(out, at, out.shape[0], out.shape[2])
 
     def publish(self, x, caches, offset, streams):
         """The shared streams from ``x`` alone (a prefill-tail layer with
@@ -1156,25 +1519,55 @@ class DeepseekV41Attention(nn.Module):
         n_full = L - n_prep
         q0 = offset + n_prep
         xq = x[:, n_prep:] if n_prep else x
+        q_residual = kv = None
         qa_out = kv_out = None
         if n_full and not n_prep and self._qa_kv_fused is not None:
             # One dispatch for both projections. A prefill tail (n_prep)
             # projects q from fewer rows than kv, so it keeps two.
-            qa_out, kv_out = _v4._pair_split(self._qa_kv_fused, self._qa_rows, x)
+            fused_out = self._qa_kv_fused(x)
+            if (
+                self.q_norm.eps == self.kv_norm.eps
+                and self.q_norm.weight is not None
+                and self._qa_rows == self.q_norm.weight.shape[0]
+            ):
+                pair = _rope_kernels.qa_kv_norm_rope_qat(
+                    fused_out,
+                    self.q_norm.weight,
+                    self.kv_norm.weight,
+                    self.q_norm.eps,
+                    self.rope,
+                    offset,
+                    do_qat=_qat_enabled(),
+                    training=self.training,
+                )
+                if pair is not None:
+                    q_residual, kv = pair
+            if q_residual is None:
+                qa_out, kv_out = (
+                    fused_out[..., : self._qa_rows],
+                    fused_out[..., self._qa_rows :],
+                )
         if n_full:
-            q_residual = self.q_norm(
-                self.wq_a(xq) if qa_out is None else qa_out)
-            q = self.wq_b(q_residual).reshape(B, n_full, self.n_heads, self.head_dim)
-            q = q.transpose(0, 2, 1, 3)
-            q = self.rope(q, q0)
+            if q_residual is None:
+                q_residual = self.q_norm(
+                    self.wq_a(xq) if qa_out is None else qa_out)
+            q_raw = self.wq_b(q_residual).reshape(
+                B, n_full, self.n_heads, self.head_dim
+            )
+            q = _rope_kernels.transpose_rope_q(
+                q_raw, self.rope, q0, self.training
+            )
+            if q is None:
+                q = self.rope(q_raw.transpose(0, 2, 1, 3), q0)
             if prof:
                 t0 = _prof_mark("a.q", self.layer_idx, q, t0)
 
-        kv = self.kv_norm(
-            self.wkv(x) if kv_out is None else kv_out
-        ).reshape(B, 1, L, self.head_dim)
-        kv = self.rope(kv, offset)
-        kv = _kv_qat(kv, self.training)
+        if kv is None:
+            kv = self.kv_norm(
+                self.wkv(x) if kv_out is None else kv_out
+            ).reshape(B, 1, L, self.head_dim)
+            kv = self.rope(kv, offset)
+            kv = _kv_qat(kv, self.training)
         if local_cache is not None:
             kv, _ = local_cache.update_and_fetch(kv, mx.zeros((B, 1, L, 0)))
         if prof:
@@ -1204,6 +1597,7 @@ class DeepseekV41Attention(nn.Module):
             out = self._window_attention(
                 q, kv, mask, local_cache, sinks, banded, block
             )
+            _seal_ring_own(local_cache, out)
             if prof:
                 t0 = _prof_mark("a.core", self.layer_idx, out, t0)
             out = self._project(out, q0, B, n_full)
@@ -1222,21 +1616,67 @@ class DeepseekV41Attention(nn.Module):
             pmask = _pool_mask(streams.pool_cache, plen, n_full, q0, streams.ratio)
             if plen <= self.index_topk:
                 # Every reachable position fits, so the gather would select
-                # all of them; a masked dense pass is the same result.
-                full_kv = mx.concatenate([kv, pool_rows(pooled)[:, None]], axis=2)
-                out = scaled_dot_product_attention(
-                    q, full_kv, full_kv, cache=local_cache, scale=self.scale,
-                    mask=_v4._extend_mask(
-                        mask, None if pmask is None else pmask.full(),
-                        full_kv.shape[2]),
-                    sinks=sinks,
-                )
+                # all of them; take the prefill kernel at wide prompts or a
+                # masked dense pass otherwise.
+                out = None
+                if (
+                    not self.training
+                    and n_full >= 16
+                    and _v4._sparse_kernel_ok()
+                    and _v4._sparse_prefill_ok()
+                ):
+                    kpool = pooled
+                    if (
+                        hasattr(pooled, "codes")
+                        and pooled.shape[0] * pooled.shape[1] * self.head_dim * 2
+                        <= (256 << 20)
+                    ):
+                        if streams.pooled_prefill is None:
+                            import mlx_kquant as kq
+
+                            streams.pooled_prefill = kq.latent_fp4_unpack(
+                                pooled.codes, pooled.scales, q.dtype
+                            )
+                        kpool = streams.pooled_prefill
+                    idx = mx.broadcast_to(
+                        mx.arange(plen, dtype=mx.int32)[None, None],
+                        (B, n_full, plen),
+                    )
+                    sparse_mask = None if pmask is None else pmask.sparse(idx)[:, None]
+                    out = _v4._sparse_kernel_prefill(
+                        q, kv, kpool, idx, mask, sparse_mask, self.scale,
+                        sinks, self.config.sliding_window,
+                        left_padding=_batch_left_padding(local_cache, B),
+                    )
+                elif (
+                    not self.training
+                    and isinstance(kv, mx.array)
+                    and _nax_sparse_decode_ok(q)
+                ):
+                    idx = mx.broadcast_to(
+                        mx.arange(plen, dtype=mx.int32)[None, None],
+                        (B, n_full, plen),
+                    )
+                    sparse_mask = None if pmask is None else pmask.sparse(idx)[:, None]
+                    out = _v4._sparse_kernel_attention(
+                        q, kv, pooled, idx, mask, sparse_mask, self.scale, sinks,
+                    )
+                if out is None:
+                    full_kv = mx.concatenate([kv, pool_rows(pooled)[:, None]], axis=2)
+                    out = scaled_dot_product_attention(
+                        q, full_kv, full_kv, cache=local_cache, scale=self.scale,
+                        mask=_v4._extend_mask(
+                            mask, None if pmask is None else pmask.full(),
+                            full_kv.shape[2]),
+                        sinks=sinks,
+                    )
             else:
                 if self.is_index_source:
                     streams.topk = self.indexer(
                         xq, q_residual, self.rope, streams.index_k, pmask,
                         q0, streams,
                     )
+                    streams.sparse_mask = None
                     if prof:
                         t0 = _prof_mark("a.idx", self.layer_idx, streams.topk, t0)
                 topk = streams.topk
@@ -1250,24 +1690,42 @@ class DeepseekV41Attention(nn.Module):
                 # The sparse kernels have no backward, so a training step
                 # takes the chains.
                 if not self.training and _v4._sparse_kernel_ok():
+                    kpool = pooled
+                    if (
+                        n_full >= 64
+                        and hasattr(pooled, "codes")
+                        and pooled.shape[0] * pooled.shape[1] * self.head_dim * 2
+                        <= (256 << 20)
+                    ):
+                        # Unpack the shared FP4 pool once per kv-source layer
+                        # during prefill so all downstream layers run the
+                        # higher-occupancy unpacked NAX tile kernel.
+                        if streams.pooled_prefill is None:
+                            import mlx_kquant as kq
+
+                            streams.pooled_prefill = kq.latent_fp4_unpack(
+                                pooled.codes, pooled.scales, q.dtype
+                            )
+                        kpool = streams.pooled_prefill
                     kblock = (
                         _v4._sparse_kernel_block() if arrays and n_full > 16 else 0
                     )
                     if 0 < kblock < n_full:
                         out = _v4._sparse_kernel_attention_banded(
-                            q, kv, pooled, topk, mask, sparse_mask, self.scale,
+                            q, kv, kpool, topk, mask, sparse_mask, self.scale,
                             sinks, self.config.sliding_window, kblock,
+                            left_padding=_batch_left_padding(local_cache, B),
                         )
                     else:
                         out = _v4._sparse_kernel_attention(
-                            q, kv, pooled, topk, mask, sparse_mask, self.scale,
+                            q, kv, kpool, topk, mask, sparse_mask, self.scale,
                             sinks,
                         )
                 if out is None:
                     # The chains read rows; a packed pool unpacks here.
                     rows = pool_rows(pooled)
                     if (
-                        n_full <= 4
+                        n_full <= 8
                         and _v4._COMPILE_SPARSE
                         and kv.shape[2] >= self.config.sliding_window
                     ):
@@ -1290,6 +1748,7 @@ class DeepseekV41Attention(nn.Module):
                             q, kv, rows, topk, mask, sparse_mask, self.scale,
                             sinks,
                         )
+        _seal_ring_own(local_cache, out)
         if prof:
             t0 = _prof_mark("a.core", self.layer_idx, out, t0)
         out = self._project(out, q0, B, n_full)
@@ -1298,6 +1757,37 @@ class DeepseekV41Attention(nn.Module):
         return out
 
     def _window_attention(self, q, kv, mask, local_cache, sinks, banded, block):
+        if (
+            not self.training
+            and isinstance(kv, mx.array)
+            and q.shape[2] >= 16
+            and _v4._sparse_kernel_ok()
+            and _v4._sparse_prefill_ok()
+        ):
+            B, _, L, D = q.shape
+            out = _v4._sparse_kernel_prefill(
+                q, kv,
+                mx.zeros((B, 1, D), dtype=q.dtype),
+                mx.zeros((B, L, 0), dtype=mx.int32),
+                mask, None, self.scale, sinks, self.config.sliding_window,
+                left_padding=_batch_left_padding(local_cache, B),
+            )
+            if out is not None:
+                return out
+        if (
+            not self.training
+            and isinstance(kv, mx.array)
+            and _nax_sparse_decode_ok(q)
+        ):
+            B, _, L, D = q.shape
+            out = _v4._sparse_kernel_attention(
+                q, kv,
+                mx.zeros((B, 1, D), dtype=q.dtype),
+                mx.zeros((B, L, 0), dtype=mx.int32),
+                mask, None, self.scale, sinks,
+            )
+            if out is not None:
+                return out
         if banded:
             return _v4._banded_window_attention(
                 q, kv, mask, self.scale, sinks, self.config.sliding_window, block
@@ -1310,10 +1800,27 @@ class DeepseekV41Attention(nn.Module):
     def _project(self, out, offset, B, L):
         """De-rope, then the block-diagonal output projection: group g
         reads only its own heads."""
-        out = self.rope(out, offset, inverse=True)
-        out = out.reshape(B, self.o_groups, -1, L, self.head_dim)
-        out = out.transpose(0, 1, 3, 2, 4).flatten(-2)
-        out = self.wo_a(out)
+        if B > 1 and hasattr(self.wo_a, "call_folded"):
+            grouped = _rope_kernels.inv_rope_group_transpose(
+                out,
+                self.rope,
+                offset,
+                self.o_groups,
+                self.training,
+                group_first=True,
+            )
+            if grouped is not None:
+                out = self.wo_a.call_folded(grouped)
+                out = out.transpose(1, 0, 2).reshape(B, L, -1)
+                return self.wo_b(out)
+        grouped = _rope_kernels.inv_rope_group_transpose(
+            out, self.rope, offset, self.o_groups, self.training
+        )
+        if grouped is None:
+            out = self.rope(out, offset, inverse=True)
+            out = out.reshape(B, self.o_groups, -1, L, self.head_dim)
+            grouped = out.transpose(0, 1, 3, 2, 4).flatten(-2)
+        out = self.wo_a(grouped)
         out = out.transpose(0, 2, 1, 3).flatten(-2)
         return self.wo_b(out)
 
@@ -1494,9 +2001,12 @@ class DeepseekV41Block(nn.Module):
         return h, ffn_pre
 
     def _wide_step(self, h, pre_mix, mask, caches, offset, streams, input_ids,
-                   image_mask):
+                   image_mask, carry=None):
         """``__call__`` past the M=1 width: the GEMM front, then the lag
-        collapse and the expand as one kernel each."""
+        collapse and the expand as one kernel each. When ``carry`` is a
+        one-element list, the FFN expand rides into the next layer's front
+        through ``carry[0]`` so the 4-stream residual is written once per
+        sublayer."""
         prof = _prof_on(h.shape[1])
         if prof:
             import time
@@ -1505,31 +2015,36 @@ class DeepseekV41Block(nn.Module):
                 _PROF_CALLS[0] += 1
             t0 = time.perf_counter()
         hc = self.attn_hc
-        mixes_raw, ssq = hc.front_wide(h)
-        x, attn_pre, attn_post, attn_comb = hc.lag_collapse_m1(
-            h, mixes_raw, ssq, self.attn_norm.weight, pre_mix
-        )
+        pending = carry[0] if carry is not None else None
+        if pending is None:
+            mixes_raw, ssq = hc.front_wide(h)
+            x, attn_pre, attn_post, attn_comb = hc.lag_collapse_m1(
+                h, mixes_raw, ssq, self.attn_norm.weight, pre_mix
+            )
+        else:
+            h, (x, attn_pre, attn_post, attn_comb) = hc.fused_lag_expand_wide(
+                pending, self.attn_norm.weight, pre_mix
+            )
         if prof:
             t0 = _prof_mark("hc", self.layer_idx, x, t0)
         x = self.attn(x, mask, caches, offset, streams)
         if prof:
             t0 = _prof_mark("attn", self.layer_idx, x, t0)
-        h = hc_expand_m1(x, h, attn_post, attn_comb)
 
         hc = self.ffn_hc
-        mixes_raw, ssq = hc.front_wide(h)
-        x, ffn_pre, ffn_post, ffn_comb = hc.lag_collapse_m1(
-            h, mixes_raw, ssq, self.ffn_norm.weight, attn_pre
+        h, (x, ffn_pre, ffn_post, ffn_comb) = hc.fused_lag_expand_wide(
+            (x, h, attn_post, attn_comb), self.ffn_norm.weight, attn_pre
         )
         if prof:
             t0 = _prof_mark("hc", self.layer_idx, x, t0)
         x = self.ffn(x, input_ids, image_mask)
         if prof:
-            t0 = _prof_mark("ffn", self.layer_idx, x, t0)
-        h = hc_expand_m1(x, h, ffn_post, ffn_comb)
-        if prof:
-            _prof_mark("hc", self.layer_idx, h, t0)
-        return h, ffn_pre
+            _prof_mark("ffn", self.layer_idx, x, t0)
+        next_carry = (x, h, ffn_post, ffn_comb)
+        if carry is not None:
+            carry[0] = next_carry
+            return h, ffn_pre
+        return hc_expand_m1(*next_carry), ffn_pre
 
     def _front(self, hc, norm, h, pre_in):
         """One sublayer's hyper-connection front on the route the row
@@ -1555,15 +2070,35 @@ class DeepseekV41Block(nn.Module):
         return hc_expand(x, residual, post, comb)
 
     def tail_step(self, h, pre_mix, caches, offset, streams, input_ids,
-                  image_mask, n_pub, n_prep, publish):
+                  image_mask, n_pub, n_prep, publish, carry=None):
         """``__call__`` on a prefill tail. Rows [0, n_pub) of ``h`` only
         feed the shared streams (``publish``), the next ``n_prep`` rows
         only the window KV; the rest run in full. ``input_ids`` and
         ``image_mask`` cover the full rows. Returns 0 rows when there
         are none."""
-        x, attn_pre, attn_post, attn_comb, fused = self._front(
-            self.attn_hc, self.attn_norm, h, pre_mix
-        )
+        pending = carry[0] if carry is not None else None
+        if pending is not None:
+            carry[0] = None
+            if (
+                _hc_fused_route()
+                and pending[1].dtype in (mx.float16, mx.bfloat16)
+                and self.attn_hc.wide_fused_ok(pending[1])
+            ):
+                h, (x, attn_pre, attn_post, attn_comb) = (
+                    self.attn_hc.fused_lag_expand_wide(
+                        pending, self.attn_norm.weight, pre_mix
+                    )
+                )
+                fused = True
+            else:
+                h = hc_expand_m1(*pending)
+                x, attn_pre, attn_post, attn_comb, fused = self._front(
+                    self.attn_hc, self.attn_norm, h, pre_mix
+                )
+        else:
+            x, attn_pre, attn_post, attn_comb, fused = self._front(
+                self.attn_hc, self.attn_norm, h, pre_mix
+            )
         if x.shape[1] == n_pub:
             if publish:
                 self.attn.publish(x, caches, offset, streams)
@@ -1579,13 +2114,28 @@ class DeepseekV41Block(nn.Module):
             h, attn_pre, attn_post, attn_comb = (
                 h[:, a:], attn_pre[:, a:], attn_post[:, a:], attn_comb[:, a:]
             )
-        h = self._expand(x, h, attn_post, attn_comb, fused)
-
-        x, ffn_pre, ffn_post, ffn_comb, fused = self._front(
-            self.ffn_hc, self.ffn_norm, h, attn_pre
-        )
+        if (
+            fused
+            and _hc_fused_route()
+            and h.dtype in (mx.float16, mx.bfloat16)
+            and self.ffn_hc.wide_fused_ok(h)
+        ):
+            h, (x, ffn_pre, ffn_post, ffn_comb) = (
+                self.ffn_hc.fused_lag_expand_wide(
+                    (x, h, attn_post, attn_comb), self.ffn_norm.weight, attn_pre
+                )
+            )
+            ffn_fused = True
+        else:
+            h = self._expand(x, h, attn_post, attn_comb, fused)
+            x, ffn_pre, ffn_post, ffn_comb, ffn_fused = self._front(
+                self.ffn_hc, self.ffn_norm, h, attn_pre
+            )
         x = self.ffn(x, input_ids, image_mask)
-        h = self._expand(x, h, ffn_post, ffn_comb, fused)
+        if carry is not None and ffn_fused:
+            carry[0] = (x, h, ffn_post, ffn_comb)
+            return h, ffn_pre
+        h = self._expand(x, h, ffn_post, ffn_comb, ffn_fused)
         return h, ffn_pre
 
     def fused_step(self, h, pre_mix, carry, mask, caches, offset, streams,
@@ -1605,10 +2155,11 @@ class DeepseekV41Block(nn.Module):
         hc = self.attn_hc
         if carry is None:
             mixes_raw, ssq = hc.front_m1(h)
+            x, attn_pre, attn_post, attn_comb = hc.lag_collapse_m1(
+                h, mixes_raw, ssq, self.attn_norm.weight, pre_mix)
         else:
-            h, mixes_raw, ssq = hc.front_expand_m1(carry)
-        x, attn_pre, attn_post, attn_comb = hc.lag_collapse_m1(
-            h, mixes_raw, ssq, self.attn_norm.weight, pre_mix)
+            h, (x, attn_pre, attn_post, attn_comb) = hc.fused_lag_expand(
+                carry, self.attn_norm.weight, pre_mix)
         if prof:
             t0 = _prof_mark("hc", self.layer_idx, x, t0)
         x = self.attn(x, mask, caches, offset, streams)
@@ -1616,15 +2167,21 @@ class DeepseekV41Block(nn.Module):
             t0 = _prof_mark("attn", self.layer_idx, x, t0)
 
         hc = self.ffn_hc
-        h, mixes_raw, ssq = hc.front_expand_m1((x, h, attn_post, attn_comb))
-        x, ffn_pre, ffn_post, ffn_comb = hc.lag_collapse_m1(
-            h, mixes_raw, ssq, self.ffn_norm.weight, attn_pre)
+        h, (x, ffn_pre, ffn_post, ffn_comb) = hc.fused_lag_expand(
+            (x, h, attn_post, attn_comb), self.ffn_norm.weight, attn_pre)
         if prof:
             t0 = _prof_mark("hc", self.layer_idx, x, t0)
         x = self.ffn(x, input_ids, image_mask)
         if prof:
             _prof_mark("ffn", self.layer_idx, x, t0)
         return h, ffn_pre, (x, h, ffn_post, ffn_comb)
+
+
+def _slot_rows(table, row_ids: mx.array):
+    """Per-slot lazy reads for a file-backed shared table, or None when the
+    table reads synchronously or lives in memory."""
+    by_slot = getattr(table, "rows_by_slot", None)
+    return by_slot(row_ids) if by_slot is not None else None
 
 
 class DeepseekV41Model(PipelineMixin, nn.Module):
@@ -1666,25 +2223,25 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
             return members[0], members[1], members[2]
         return members[0], None, None
 
-    def _tail_plan(self, entry, offset, L, B, fused):
-        """(prompt end, first tail layer, window history) when this chunk
-        runs under an armed prompt end (``_gmlx_prefill_end`` on the first
-        cache entry), else None. A chunk that reaches the end clears the
-        arm. Layers past the last kv-source layer then run only the rows
-        the layers after them can still reach: the last layer needs the
-        last row, and each layer before it one window more. Once a chunk
-        has run the tail, those layers hold only that, so a later chunk
-        runs the tail too, even one that starts in the last window or one
-        narrow enough for the fused route, which it then leaves. Only the
-        prompt's last row alone may leave it: every tail layer then holds
-        the window that row reads. (ds4 decoder suffix) The mark of a run
-        tail names the end and the column the next chunk of that prefill
-        starts at, so a prefill left after a tail chunk passes nothing to
-        the next one."""
+    def _tail_plan(self, entry, offset, L, B, fused, capture_layers=None):
+        """(prompt end, first tail layer, window history, keep rows) when this
+        chunk runs under an armed prompt end (``_gmlx_prefill_end`` on the
+        first cache entry), else None. A chunk that reaches the end clears the
+        arm. Layers past the last kv-source layer then run only the rows the
+        layers after them can still reach: the last layer needs the trailing
+        ``keep`` rows, and each layer before it one window more. Once a chunk
+        has run the tail, those layers hold only that, so a later chunk runs
+        the tail too, even one that starts in the last window or one narrow
+        enough for the fused route, which it then leaves. Only the prompt's
+        last row alone may leave it: every tail layer then holds the window
+        that row reads. (ds4 decoder suffix) The mark of a run tail names the
+        end and the column the next chunk of that prefill starts at, so a
+        prefill left after a tail chunk passes nothing to the next one."""
         end = getattr(entry, "_gmlx_prefill_end", None)
-        if end is None:
+        if end is None or B != 1:
             return None
         end = int(end)
+        keep = max(1, int(getattr(entry, "_gmlx_prefill_keep", 1) or 1))
         start = offset
         if isinstance(start, mx.array):
             start = int(start.item()) if start.size == 1 else None
@@ -1693,19 +2250,23 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
         entry._gmlx_prefill_tail_ran = None
         if offset + L >= end:
             entry._gmlx_prefill_end = None
+            entry._gmlx_prefill_keep = 1
         hist = (self.args.sliding_window or 0) - 1
         sources = self.args.kv_source_layers
         must = ran and (L > 1 or offset + L < end)
         if (
             (fused and not must) or B != 1 or hist <= 0 or not sources
             or offset + L > end
-            or (end - 1 - hist <= offset and not must)
+            or (end - keep - hist <= offset and not must)
             or not _prefill_tail_on()
         ):
             return None
+        first = max(sources)
+        if capture_layers is not None and any(i < first for i in capture_layers):
+            return None
         if offset + L < end and start is not None:
             entry._gmlx_prefill_tail_ran = (end, start + L)
-        return end, max(sources), hist
+        return end, first, hist, keep
 
     def _limit_feeder_pass(self, tail, offset, L):
         """Tell the prefill feeder the last layer whose experts this pass
@@ -1721,11 +2282,11 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
             return
         last = None
         if tail is not None:
-            end, first, hist = tail
+            end, first, hist, keep = tail
             n = len(self.layers)
             last = first - 1
             for idx in range(first, n):
-                if end - 1 - hist * (n - 1 - idx) < offset + L:
+                if end - keep - hist * (n - 1 - idx) < offset + L:
                     last = idx
         feeder.limit_pass(last)
 
@@ -1750,13 +2311,49 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
         member = list(entry)[-1]
         return member if hasattr(member, "cache") else None
 
+    def plan_rows_ahead(
+        self,
+        next_ids: mx.array,
+        n: int,
+        token_mask: Optional[mx.array] = None,
+    ) -> None:
+        """``next_ids`` [B, T] follow the ``n`` tokens of the next call.
+        That call starts their table reads behind its own, so a prefill
+        chunk finds the rows of its first engram layer read."""
+        object.__setattr__(self, "_rows_plan", (int(n), next_ids, token_mask))
+
+    def _hold_rows_ahead(
+        self, inputs: mx.array, history: mx.array, has_left_pad: bool = False
+    ) -> None:
+        plan = self.__dict__.pop("_rows_plan", None)
+        if plan is None or has_left_pad:
+            return
+        n, next_ids, token_mask = plan
+        if inputs.shape[1] != n or next_ids.shape[0] != inputs.shape[0]:
+            return
+        if self.engram_embed is not None:
+            hold = getattr(self.engram_embed, "hold_ahead", None)
+            if hold is not None:
+                hold(self.engram_hash(next_ids, history, token_mask)[0])
+            return
+        ahead_ids = None
+        for layer in self.layers:
+            embed = getattr(layer.engram, "embed", None)
+            hold = getattr(embed, "hold_ahead", None)
+            if hold is not None:
+                if ahead_ids is None:
+                    ahead_ids = self.engram_hash(next_ids, history, token_mask)[0]
+                s = layer.engram_slot
+                hold(ahead_ids[:, :, s:s + 1, :])
+
     def __call__(
         self,
         inputs: mx.array,
         cache: Optional[Any] = None,
         input_embeddings: Optional[mx.array] = None,
         image_mask: Optional[mx.array] = None,
-    ) -> mx.array:
+        capture_layers: Optional[tuple] = None,
+    ):
         from gmlx.cache.kv_cache import CacheList
 
         if cache is None:
@@ -1770,19 +2367,44 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
             offset = mx.array(offset)
 
         # Image tokens take no part in an n-gram and get no engram write.
-        engram_mask = None if image_mask is None else ~image_mask
+        hash_mask = None if image_mask is None else ~image_mask
+        engram_mask = hash_mask
         if image_mask is not None:
             # Image ids sit past the vocab: clamp before every gather
             # (embedding, n-gram token map). The container supplies the
             # embeddings for those rows.
             inputs = mx.where(image_mask, mx.zeros_like(inputs), inputs)
-        row_ids = None
+        row_ids = new_history = None
+        has_left_pad = False
         if self.engram_hash is not None:
             slot = self._history_slot(cache, CacheList)
             history = slot[0] if slot is not None else None
-            row_ids, new_history = self.engram_hash(inputs, history, engram_mask)
+            left_pad_mask = None
+            valid_lengths = None
+            if slot is not None and not slot.mask_excludes_nothing(inputs.shape[1]):
+                slot_mask = slot.make_mask(inputs.shape[1])
+                if slot_mask is not None:
+                    if slot.left_padding is not None:
+                        left_pad_mask = ~slot_mask
+                        has_left_pad = True
+                    elif slot.lengths is not None:
+                        valid_lengths = slot.lengths
+                    engram_mask = (
+                        slot_mask
+                        if engram_mask is None
+                        else (engram_mask & slot_mask)
+                    )
+            row_ids, new_history = self.engram_hash(
+                inputs,
+                history,
+                hash_mask,
+                left_pad_mask=left_pad_mask,
+                valid_lengths=valid_lengths,
+            )
             if slot is not None:
                 slot[0] = new_history
+                if slot._left_padding is not None or slot._lengths is not None:
+                    slot.advance(inputs.shape[1])
 
         h = self.embed_tokens(inputs) if input_embeddings is None else input_embeddings
         h = mx.contiguous(
@@ -1797,6 +2419,8 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
         )
 
         shared_rows = None
+        slot_rows = None
+        layer_rows = {}
         if row_ids is not None:
             # File-backed tables read their rows off-thread from here on,
             # under the layers that run before each engram.
@@ -1804,10 +2428,21 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
                 pf = getattr(self.engram_embed, "prefetch", None)
                 if pf is not None:
                     pf(row_ids)
-            for layer in self.layers:
-                pf = getattr(getattr(layer.engram, "embed", None), "prefetch", None)
-                if pf is not None:
-                    pf(row_ids[:, :, layer.engram_slot, :])
+                slot_rows = _slot_rows(self.engram_embed, row_ids)
+            else:
+                for layer in self.layers:
+                    embed = getattr(layer.engram, "embed", None)
+                    if embed is None:
+                        continue
+                    s = layer.engram_slot
+                    pf = getattr(embed, "prefetch", None)
+                    if pf is not None:
+                        pf(row_ids[:, :, s, :])
+                    got = _slot_rows(embed, row_ids[:, :, s:s + 1, :])
+                    if got is not None:
+                        layer_rows[layer.layer_idx] = got[0]
+            if new_history is not None:
+                self._hold_rows_ahead(inputs, new_history, has_left_pad=has_left_pad)
         streams = SharedStreams()
         pre_mix = mx.zeros(
             (h.shape[0], h.shape[1], self.args.hc_mult), dtype=mx.float32
@@ -1823,12 +2458,45 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
             (fused and h.shape[1] == 1) or (_PROFILE_WIDE and h.shape[1] > 1)
         )
         L = h.shape[1]
-        tail = self._tail_plan(cache[0], offset, L, h.shape[0], fused)
+        tail = self._tail_plan(
+            cache[0], offset, L, h.shape[0], fused, capture_layers=capture_layers
+        )
         if tail is not None:
             fused = False
+        wide_fused = (
+            not fused
+            and _hc_fused_route()
+            and h.dtype in (mx.float16, mx.bfloat16)
+            and self.layers[0].attn_hc.wide_fused_ok(h)
+        )
         n_layers = len(self.layers)
         self._limit_feeder_pass(tail, offset, L)
+        cap_set = set(capture_layers) if capture_layers is not None else ()
+        captures = {} if cap_set else None
+        if (
+            fused
+            and tail is None
+            and image_mask is None
+            and not prof
+            and not self.training
+            and cache[0] is not None
+            and _records.enabled()
+        ):
+            rec_out = _records.run(
+                self, h, pre_mix, mask, cache, offset, row_ids, slot_rows,
+                layer_rows, engram_mask, capture_layers,
+            )
+            if rec_out is not None:
+                if _VERIFY_LAYER_HOOK is None:
+                    _v4._materialize_cache_arrays(cache)
+                return rec_out
+        hook = _VERIFY_LAYER_HOOK
         for idx, layer in enumerate(self.layers):
+            if hook is not None:
+                if carry is not None:
+                    carry = (hook(idx, carry[0]),) + carry[1:]
+                else:
+                    h = hook(idx, h)
             # Rows of h are the chunk's last h.shape[1] rows (prefill tail).
             r0 = L - h.shape[1]
             if layer.engram is not None and row_ids is not None and h.shape[1]:
@@ -1839,7 +2507,11 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
                 if carry is not None:
                     h, carry = hc_expand_m1(*carry), None
                 rows = None
-                if self.engram_embed is not None:
+                if slot_rows is not None:
+                    rows = slot_rows[layer.engram_slot][:, r0:]
+                elif idx in layer_rows:
+                    rows = layer_rows[idx][:, r0:]
+                elif self.engram_embed is not None:
                     # One gather serves every engram layer.
                     if shared_rows is None:
                         shared_rows = self.engram_embed(row_ids)
@@ -1851,19 +2523,37 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
                 )
                 if prof:
                     _prof_mark("engram", idx, h, t0)
+            if idx in cap_set:
+                if carry is not None:
+                    h, carry = hc_expand_m1(*carry), None
+                captures[idx] = (
+                    h.mean(axis=2)
+                    if h.shape[1]
+                    else mx.zeros(
+                        (h.shape[0], 0, self.args.hidden_size), dtype=h.dtype
+                    )
+                )
             caches = self._split_cache(idx, cache[idx], CacheList)
             if tail is not None and idx >= tail[1]:
-                end, _, hist = tail
+                end, _, hist, keep = tail
                 if h.shape[1]:
-                    f = end - 1 - hist * (n_layers - 1 - idx)
+                    f = end - keep - hist * (n_layers - 1 - idx)
                     lo = min(L, max(0, f - hist - offset))
                     a = min(L, max(0, f - offset))
+                    carry_box = [carry] if wide_fused else None
+                    if carry_box is None and carry is not None:
+                        h, carry = hc_expand_m1(*carry), None
                     h, pre_mix = layer.tail_step(
                         h, pre_mix, caches, offset + r0, streams,
                         inputs[:, a:],
                         image_mask if image_mask is None else image_mask[:, a:],
                         lo - r0, a - lo, idx in self.args.kv_source_layers,
+                        carry=carry_box,
                     )
+                    if carry_box is not None:
+                        carry = carry_box[0]
+                elif carry is not None:
+                    h, carry = hc_expand_m1(*carry), None
                 self._touch_window(caches[0], h.shape[0], h.dtype)
                 continue
             if fused:
@@ -1871,6 +2561,13 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
                     h, pre_mix, carry, mask, caches, offset, streams,
                     inputs, image_mask,
                 )
+            elif wide_fused:
+                carry_box = [carry]
+                h, pre_mix = layer._wide_step(
+                    h, pre_mix, mask, caches, offset, streams, inputs,
+                    image_mask, carry=carry_box,
+                )
+                carry = carry_box[0]
             else:
                 h, pre_mix = layer(
                     h, pre_mix, mask, caches, offset, streams, inputs,
@@ -1878,8 +2575,16 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
                 )
         if carry is not None:
             h = hc_expand_m1(*carry)
-        _v4._materialize_cache_arrays(cache)
-        return self.norm(_hc_collapse(h, pre_mix))
+        if _VERIFY_LAYER_HOOK is None:
+            _v4._materialize_cache_arrays(cache)
+        out = self.norm(_hc_collapse(h, pre_mix))
+        if capture_layers is not None:
+            n_out = out.shape[1]
+            return out, [
+                captures[i][:, -n_out:] if n_out else captures[i][:, :0]
+                for i in capture_layers
+            ]
+        return out
 
 
 class Model(nn.Module):
@@ -1908,25 +2613,37 @@ class Model(nn.Module):
     def layers(self):
         return self.model.layers
 
+    def table_rows_ahead(self, next_ids: mx.array, n: int) -> None:
+        """The tokens of the prefill chunk after the next call's ``n``
+        (``table_readahead.plan_rows_ahead``)."""
+        if self.model.engram_hash is not None:
+            self.model.plan_rows_ahead(next_ids, n)
+
     def make_cache(self):
         from gmlx.cache.kv_cache import ArraysCache, CacheList, RotatingKVCache
 
         args = self.args
         first_engram = args.engram_layer_ids[:1]
+        idx_q8 = env_auto_bool("GMLX_DS41_INDEXER_KV_Q8")
         caches = []
         for idx in range(args.num_hidden_layers):
             slots = [RotatingKVCache(max_size=args.sliding_window)]
             if idx in args.kv_source_layers:
                 ratio = args.compress_ratios[idx]
-                # The index pool opts out of --kv-bits packing: the score
-                # path reads it in full every step. The latent pool rests
-                # in the FP4 form the QAT lands its rows on when the sparse
-                # kernels read it directly (exact, ~3.6x smaller).
-                pool = DS4PoolingCache(ratio)
+                # The latent pool rests in the FP4 form the QAT lands its rows
+                # on when the sparse kernels read it directly. The indexer key
+                # pool stays fp16 by default (including under --kv-bits) so
+                # decode does not dequantize every pooled row per step;
+                # GMLX_DS41_INDEXER_KV_Q8=1 opts in to 8-bit group-32 storage.
+                pool = DS4PoolingCache(ratio, batch_prefill=True)
                 if _qat_enabled() and _v4._pool_fp4_ok():
                     pool.pack_fp4()
-                idx_pool = DS4PoolingCache(ratio)
-                idx_pool.quantizable = False
+                idx_pool = DS4PoolingCache(ratio, batch_prefill=True)
+                if idx_q8 is True:
+                    idx_pool.fixed_quant = (32, 8)
+                    idx_pool.quantize_storage(group_size=32, bits=8)
+                else:
+                    idx_pool.quantizable = False
                 slots += [pool, idx_pool]
             if idx in first_engram:
                 slots.append(ArraysCache(1))

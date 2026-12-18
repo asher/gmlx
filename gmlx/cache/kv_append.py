@@ -12,14 +12,22 @@ writes those rows, which each cache tracks in two fields:
   append, regrow or allocation left.
 - ``_kv_hw``: the row the next append must start at.
 
-Every handout of a cache covers only rows below its offset at the time
-(a ``state`` view, a prefix store entry, the MTP drafter's shared views).
-The one exception is ``prefix_cache_reserve``, which returns the full
-grown buffers to callers that only evaluate them. So rows from ``_kv_hw``
-up were never seen. A path that swaps the arrays (restore, filter,
-extend, extract) or moves the offset (trim, rollback) fails the check, and
-its next append takes a slice write instead. A cache built with
-``__new__`` lacks both fields and takes the slice write too.
+On linear caches, every handout covers only rows below its offset at the
+time (a ``state`` view, a prefix store entry, the MTP drafter's shared
+views). The one exception is ``prefix_cache_reserve``, which returns the
+full grown buffers to callers that only evaluate them. So rows from
+``_kv_hw`` up were never seen. A path that swaps the arrays (restore,
+filter, extend, extract) or moves the offset (trim, rollback) fails the
+check, and its next append takes a slice write instead. A cache built
+with ``__new__`` lacks both fields and takes the slice write too.
+
+On rotating caches, whole-layer records replay writes the ring slot in
+place through ``kq.kv_append`` when ``ring_owned(cache, cache.keys)`` is
+true (exclusively owned and sealed to the preceding attention output).
+``RotatingKVCache.state`` does not call ``release_ring``, so any snapshot,
+restore, or view-sharing path that keeps a reference to a ring's buffer
+must call ``release_ring(cache)`` first so a later in-place ring write
+cannot overwrite stored rows.
 
 The gated MTP round restores both fields with the rest of the cache after
 dropping a verify graph that appended in place. Its rows are rewritten
@@ -28,12 +36,50 @@ nothing evaluates the dropped graph.
 """
 
 import os
+import weakref
 from bisect import bisect_left
 from functools import lru_cache
 
 import mlx.core as mx
 
 from gmlx import mlx_guards
+
+# Ring-buffer exclusive ownership table for RotatingKVCache /
+# BatchRotatingKVCache: cache -> (keys_array, sealed_bool). Kept outside
+# cache.__dict__ (like HostRow) so cache attributes match stock mlx-vlm.
+_RING_OWN: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def mark_ring_own(cache, keys=None, *, sealed: bool = False) -> None:
+    """Record exclusive ring-buffer ownership for ``cache``."""
+    arr = cache.keys if keys is None else keys
+    if arr is None:
+        _RING_OWN.pop(cache, None)
+    else:
+        _RING_OWN[cache] = (arr, bool(sealed))
+
+
+def seal_ring_own(cache, dep: mx.array) -> None:
+    """Bind an unsealed rotating-cache update to its attention output so a
+    subsequent in-place kv_append cannot run before ``dep`` reads the ring."""
+    if cache is None or not isinstance(dep, mx.array):
+        return
+    own = _RING_OWN.get(cache)
+    if own is not None and own[0] is cache.keys and not own[1]:
+        cache.keys = mx.depends(cache.keys, dep)
+        _RING_OWN[cache] = (cache.keys, True)
+
+
+def ring_owned(cache, keys) -> bool:
+    """True iff ``cache`` exclusively owns ``keys`` with a sealed DAG edge."""
+    own = _RING_OWN.get(cache)
+    return own is not None and own[0] is keys and own[1]
+
+
+def release_ring(cache) -> None:
+    """Drop exclusive ring-buffer ownership for ``cache``."""
+    if cache is not None:
+        _RING_OWN.pop(cache, None)
 
 try:
     import mlx_kquant as _kq

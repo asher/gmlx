@@ -93,7 +93,9 @@ def _held_state(cache: Any, eval_targets: list) -> Any:
     they stay as they were at the store. mx.contiguous copies only a view
     of a larger buffer, which a record must not pin."""
     import mlx.core as mx
+    from .kv_append import release_ring
 
+    release_ring(cache)
     held = [None if a is None else mx.contiguous(a) for a in cache.state]
     eval_targets.extend(a for a in held if a is not None)
     out = type(cache).from_state(held, cache.meta_state)
@@ -145,7 +147,9 @@ def _clone_rot_canonical(cache: Any,
     """Canonical rotating clone: same concrete class, buffer trimmed to
     the canonical window, ring pointer at its end (the restored form)."""
     from gmlx._vendor.mlx_vlm import apc as _apc
+    from .kv_append import release_ring
 
+    release_ring(cache)
     out = type(cache)(max_size=int(cache.max_size),
                       keep=int(getattr(cache, "keep", 0) or 0))
     if cache.keys is None or cache.values is None:
@@ -183,8 +187,10 @@ def _clone_buffered_window(cache: Any,
     the swap; declined."""
     from gmlx._vendor.mlx_vlm import apc as _apc
 
+    from .kv_append import release_ring
     from .kv_cache import RotatingKVCache
 
+    release_ring(cache)
     keep = int(getattr(cache, "keep", 0) or 0)
     if keep:
         _log.info("APC clone declined: BufferedRotatingKVCache with keep=%d",
@@ -656,6 +662,9 @@ def rotating_canonical_window(cache):
     them must deep-copy (the store paths already do). Returns None when the
     buffer cannot faithfully produce the canonical form.
     """
+    from .kv_append import release_ring
+
+    release_ring(cache)
     keys, values = cache.keys, cache.values
     if keys is None:
         return None

@@ -659,12 +659,41 @@ def _install_gate_on_fake(monkeypatch):
     return _FakeBG
 
 
-def test_prefill_gate_forces_b1_on_pooled(monkeypatch):
+def test_prefill_gate_forces_b1_on_refusing_stack(monkeypatch):
+    from gmlx.models.minimax_m3 import MSAKVCache
+
     bg = _install_gate_on_fake(monkeypatch)
-    g = bg(_V4ish(), None)
-    # to_batch_cache has no pooled arm, so multi-row prompt batches would
-    # raise before prefill; one row per batch takes the scalar-cache path.
+    m = SimpleNamespace(make_cache=lambda: [MSAKVCache()])
+    g = bg(m, None)
     assert g.prefill_batch_size == 1
+
+
+def test_prefill_gate_allows_ds4_pooling_batch(monkeypatch):
+    from gmlx.cache.apc_pooling import refuses_prompt_batch
+    from gmlx.cache.kv_cache import CacheList, RotatingKVCache
+
+    bg = _install_gate_on_fake(monkeypatch)
+    # Default DS4PoolingCache refuses multi-row prompt batches (glm5_next,
+    # deepseek_v4, hy_v4_flash); opt-in batch_prefill=True (deepseek_v41) allows.
+    m_def = SimpleNamespace(
+        make_cache=lambda: [
+            CacheList(RotatingKVCache(64), DS4PoolingCache(4), DS4PoolingCache(4))
+        ]
+    )
+    assert refuses_prompt_batch(m_def.make_cache()) is True
+    assert bg(m_def, None).prefill_batch_size == 1
+
+    m_opt = SimpleNamespace(
+        make_cache=lambda: [
+            CacheList(
+                RotatingKVCache(64),
+                DS4PoolingCache(4, batch_prefill=True),
+                DS4PoolingCache(4, batch_prefill=True),
+            )
+        ]
+    )
+    assert refuses_prompt_batch(m_opt.make_cache()) is False
+    assert bg(m_opt, None).prefill_batch_size == DEFAULT_PREFILL_B
 
 
 def test_prefill_gate_leaves_non_pooled_alone(monkeypatch):
@@ -744,6 +773,8 @@ def _stacks():
         "qsa dense lift": (True, lambda: [ArraysCache(2), dense_qsa()]),
         "pools": (True, lambda: [CacheList(RotatingKVCache(64),
                                            DS4PoolingCache(4))]),
+        "pools opt-in": (False, lambda: [CacheList(
+            RotatingKVCache(64), DS4PoolingCache(4, batch_prefill=True))]),
         "fp16 hold": (True, lambda: [hold_fp16(KVCache()), KVCache()]),
         "keep": (True, lambda: [RotatingKVCache(64, keep=4)]),
         "hy4 flash": (True, lambda: [HyV4FlashKVCache()]),
@@ -756,8 +787,11 @@ def _stacks():
         # The copied minimax_m3_vl cache brings its own batch form.
         "copied minimax": (False, lambda: [KVCache(), MiniMaxM3KVCache()]),
         "instance refusal": (True, instance_refusal),
-        # No arm takes these.
+        # Default DS4PoolingCache refuses prompt batches; batch_prefill=True opts in.
         "bare pools": (True, lambda: [DS4PoolingCache(4), KVCache()]),
+        "bare pools opt-in": (
+            False, lambda: [DS4PoolingCache(4, batch_prefill=True), KVCache()]
+        ),
         "concatenate": (True, lambda: [ConcatenateKVCache()]),
         "static prefix": (True, lambda: [StaticPrefixKVCache(64)]),
         "quantized": (True, lambda: [QuantizedKVCache()]),
@@ -783,10 +817,13 @@ def test_refuses_prompt_batch_agrees_with_the_batch_constructor(name):
 
 
 def test_prefill_gate_kill_switch(monkeypatch):
+    from gmlx.models.minimax_m3 import MSAKVCache
+
     monkeypatch.setenv("GMLX_POOLED_PREFILL_B1", "0")
     bg = _install_gate_on_fake(monkeypatch)
     assert not getattr(bg.__init__, "_kq_pooled_prefill_b1", False)
-    assert bg(_V4ish(), None).prefill_batch_size == DEFAULT_PREFILL_B
+    m = SimpleNamespace(make_cache=lambda: [MSAKVCache()])
+    assert bg(m, None).prefill_batch_size == DEFAULT_PREFILL_B
 
 
 def test_prefill_gate_idempotent(monkeypatch):

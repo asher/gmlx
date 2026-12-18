@@ -64,6 +64,9 @@ def copy_row(row):
         return out
     out = type(row)()
     if row.offset:
+        from .kv_append import release_ring
+
+        release_ring(row)
         out.state = tuple(None if a is None else mx.contiguous(a)
                           for a in row.state)
     return out

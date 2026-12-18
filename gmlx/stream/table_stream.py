@@ -132,6 +132,7 @@ STREAMABLE_TABLES: dict[str, ArchTables] = {
         tiers=_deepseek_v41_tiers,
         reads_ahead=True,
         label="engram tables",
+        file_rows_cache_bytes=256 << 20,
     ),
     # One shared engram table, at the same module path as deepseek_v41's.
     "hy_v4_flash": ArchTables(
@@ -148,6 +149,7 @@ STREAMABLE_TABLES: dict[str, ArchTables] = {
         tiers=_deepseek_v41_vl_tiers,
         reads_ahead=True,
         label="engram tables",
+        file_rows_cache_bytes=256 << 20,
     ),
     "hy_v4_flash_vl": ArchTables(
         arch="hy_v4_flash",
@@ -931,16 +933,22 @@ def _open_readahead(mod):
     return None if ra is None or getattr(ra, "_closed", True) else ra
 
 
-def _read_rows(mod, ra, x, kq):
-    """``kq.file_rows`` of the rows of ``x`` from ``ra``'s table, with the
-    row cache bound the table asks for set before mlx-kquant's first row
-    read, which reads it once."""
+def arm_rows_cache(mod) -> None:
+    """Set ``KQ_FILE_ROWS_CACHE_BYTES`` from ``mod``'s arch default before
+    mlx-kquant's first row read, which reads it once."""
     global _ROWS_CACHE_SET
     want = getattr(mod, "_kq_rows_cache", 0)
     if want and not _ROWS_CACHE_SET:
         _ROWS_CACHE_SET = True
         if not set(_ROW_CACHE_VARS) & _KQ_ENV.keys():
             _KQ_ENV["KQ_FILE_ROWS_CACHE_BYTES"] = str(want)
+
+
+def _read_rows(mod, ra, x, kq):
+    """``kq.file_rows`` of the rows of ``x`` from ``ra``'s table, with the
+    row cache bound the table asks for set before mlx-kquant's first row
+    read, which reads it once."""
+    arm_rows_cache(mod)
     return kq.file_rows(x, ra.path, ra.offset, ra.row_bytes, ra.rows,
                         stream=table_stream())
 

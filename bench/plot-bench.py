@@ -949,7 +949,8 @@ def _qm_row_val(quants_data, qname, dlbl, key):
 
 def _qm_draw_panel(svg, t, box, title, subnote, quant_order, quants_data,
                    depths, base_key, peak_key, x_max, ticks,
-                   ref_x=None, label_fn=None, compact=False):
+                   ref_x=None, label_fn=None, compact=False,
+                   lpad=None, rpad=None):
     """Draw a horizontal grouped-bar panel with optional peak cap + diamond."""
     x0, y0, x1, y1 = box
     dark = _is_dark(t)
@@ -961,8 +962,10 @@ def _qm_draw_panel(svg, t, box, title, subnote, quant_order, quants_data,
     qfs = 11.5 if compact else 13.0
     subfs = 9.5 if compact else 10.5
     vfs = 10.2 if compact else 11.2
-    lpad = 114.0 if compact else 144.0
-    rpad = 88.0 if compact else 166.0
+    if lpad is None:
+        lpad = 114.0 if compact else 144.0
+    if rpad is None:
+        rpad = 88.0 if compact else 166.0
 
     svg.text(x0, y0 + tfs, title, tfs, t["ink"], weight="600")
     if subnote:
@@ -1013,8 +1016,12 @@ def _qm_draw_panel(svg, t, box, title, subnote, quant_order, quants_data,
         mid_y = ry0 + row_h * 0.5
         svg.text(px0 - 10.0, mid_y - 1.0, qname, qfs, t["ink"],
                  anchor="end", weight="600")
+        sub = qobj.get("sublabel")
         size_gib = qobj.get("size_gib")
-        if size_gib is not None:
+        if sub is not None:
+            svg.text(px0 - 10.0, mid_y + (11.5 if compact else 13.0),
+                     str(sub), subfs, t["muted"], anchor="end")
+        elif size_gib is not None:
             svg.text(px0 - 10.0, mid_y + (11.5 if compact else 13.0),
                      "%.1f GiB" % float(size_gib),
                      subfs, t["muted"], anchor="end", tabular=True)
@@ -1288,6 +1295,209 @@ def chart_quant_matrix(args):
     print("wrote %s" % out)
 
 
+def chart_mode_matrix(args):
+    """2x2 single-model mode comparison (cold prefill, c=1 decode with opt-in
+    speculative lift, batched plain, and batched speculative) from
+    docs/benchmarks.json."""
+    data = load_json(args.inputs[0])
+    sec = need(data, args.section, args.inputs[0])
+    panels = need(sec, "panels", args.section)
+    builds = sec.get("builds", {})
+    meth = sec.get("methodology", {})
+    hw = sec.get("hardware", "")
+    model = sec.get("model", args.section)
+    quant = sec.get("quant", "")
+    rounds = meth.get("rounds", 2)
+
+    t = THEMES[args.theme]
+    w = args.width if args.width > 0 else 1360
+    h = args.height if args.height > 0 else 890
+    svg = Svg(w, h, t)
+    pad_x = 34.0
+
+    bparts = []
+    if builds.get("gmlx"):
+        gstr = "gmlx %s" % builds["gmlx"]
+        base_b = builds.get("gmlx_c1_and_plain_batch")
+        if base_b and base_b != builds["gmlx"]:
+            suffix = base_b.split("+", 1)[-1] if "+" in base_b else base_b
+            gstr += " (+%s)" % suffix
+        bparts.append(gstr)
+    if builds.get("mlx-kquant"):
+        bparts.append("mlx-kquant %s" % builds["mlx-kquant"])
+    bstr = " / ".join(bparts)
+    head_meta = ", ".join(p for p in (hw, bstr, "%d mirrored rounds" % rounds)
+                          if p)
+    default_title = ("%s (%s)" % (model, quant)) if quant else model
+    default_sub = "%s. Context depths: 1k, 64k and 128k." % head_meta
+    title = args.title if args.title is not None else default_title
+    subtitle = args.subtitle if args.subtitle is not None else default_sub
+
+    svg.text(pad_x, 42.0, title, 21.0, t["ink"], weight="700")
+    svg.text(pad_x, 64.0, subtitle, 12.8, t["ink2"])
+
+    # Legend strip
+    ly = 90.0
+    lx = pad_x
+    for idx, (dlbl, txt) in enumerate((("1k", "1k depth"),
+                                       ("64k", "64k depth"),
+                                       ("128k", "128k depth"))):
+        svg.rect(lx, ly - 9.5, 13.0, 11.0, _qm_depth_color(t, dlbl, idx),
+                 rx=2.5)
+        svg.text(lx + 18.0, ly, txt, 12.2, t["ink2"])
+        lx += 18.0 + est_w(txt, 12.2) + 20.0
+    svg.rect(lx, ly - 9.0, 20.0, 10.0, t["ink2"], rx=2.0, opacity=0.75)
+    settled_lbl = "rec (c=1) / settled (batch)"
+    svg.text(lx + 26.0, ly, settled_lbl, 12.2, t["ink2"])
+    lx += 26.0 + est_w(settled_lbl, 12.2) + 20.0
+    svg.rect(lx, ly - 9.0, 18.0, 10.0, t["ink2"], rx=2.0, opacity=0.25)
+    draw_marker(svg, lx + 18.0, ly - 4.0, 4.2, "diamond", t["ink2"],
+                t["surface"], sw=1.4)
+    peak_lbl = "greedy (c=1) / 1.0s peak (batch)"
+    svg.text(lx + 28.0, ly, peak_lbl, 12.2, t["ink2"])
+
+    gap_x = 34.0
+    gap_y = 26.0
+    col_w = (w - 2 * pad_x - gap_x) * 0.5
+    row_h = (h - 114.0 - 34.0 - gap_y) * 0.5
+    lx0, lx1 = pad_x, pad_x + col_w
+    rx0, rx1 = lx1 + gap_x, w - pad_x
+    ty0, ty1 = 112.0, 112.0 + row_h
+    by0, by1 = ty1 + gap_y, ty1 + gap_y + row_h
+    d_all = ("1k", "64k", "128k")
+    lpad = 142.0
+    rpad = 116.0
+
+    def _load_panel(key, default_title, default_sub):
+        pobj = need(panels, key, args.section)
+        porder = need(pobj, "order", key)
+        pseries = need(pobj, "series", key)
+        if not porder:
+            die("empty 'order' list in %s.%s" % (args.section, key))
+        for sname in porder:
+            need(pseries, sname, "%s.%s.series" % (args.section, key))
+        return (
+            pobj.get("title", default_title),
+            pobj.get("subnote", default_sub),
+            porder,
+            pseries,
+        )
+
+    # Panel 1: Cold prefill (1 decimal place matches benchmarks.json directly)
+    cp_title, cp_sub, cp_order, cp_series = _load_panel(
+        "cold_prefill",
+        "Pure cold prefill (c=1, --no-prompt-cache)",
+        "median tok/s (opt-in +% vs default)",
+    )
+
+    def cp_lbl(sname, _d, row, val, _pk):
+        base = "{:,.1f}".format(float(val))
+        lift = row.get("lift_vs_default_pct")
+        if cp_series[sname].get("opt_in") and lift is not None:
+            return ("%s (%+.0f%%)" % (base, float(lift)), t["ink"], "600")
+        return (base, t["ink2"], None)
+
+    cp_max, cp_ticks = _qm_axis_scale(
+        cp_series, cp_order, d_all, "cold_prefill_tps", None, 5000.0,
+        n_ticks=6)
+    _qm_draw_panel(
+        svg, t, (lx0, ty0, lx1, ty1),
+        cp_title, cp_sub, cp_order, cp_series, d_all,
+        "cold_prefill_tps", None, cp_max, cp_ticks,
+        label_fn=cp_lbl, compact=True, lpad=lpad, rpad=rpad,
+    )
+
+    # Panel 2: Single-stream c=1 decode
+    c1_title, c1_sub, c1_order, c1_series = _load_panel(
+        "c1_decode",
+        "Single-stream c=1 decode",
+        "rec (bar), greedy (diamond), opt-in +% vs default",
+    )
+
+    def c1_lbl(sname, _d, row, val, pk):
+        lift = row.get("lift_vs_default_pct")
+        is_opt = bool(c1_series[sname].get("opt_in") and lift is not None)
+        if pk is not None:
+            if is_opt:
+                return ("%.1f (%.1f, %+.0f%%)" % (val, pk, float(lift)),
+                        t["ink"], "600")
+            return ("%.1f (%.1f)" % (val, pk), t["ink2"], None)
+        if is_opt:
+            return ("%.1f (%+.0f%%)" % (val, float(lift)), t["ink"], "600")
+        return ("%.1f" % val, t["ink2"], None)
+
+    c1_max, c1_ticks = _qm_axis_scale(
+        c1_series, c1_order, d_all, "c1_rec_tps", "c1_greedy_tps", 120.0,
+        n_ticks=6)
+    _qm_draw_panel(
+        svg, t, (rx0, ty0, rx1, ty1),
+        c1_title, c1_sub, c1_order, c1_series, d_all,
+        "c1_rec_tps", "c1_greedy_tps", c1_max, c1_ticks,
+        label_fn=c1_lbl, compact=True, lpad=lpad, rpad=rpad,
+    )
+
+    # Panel 3: Batched plain decode
+    bp_title, bp_sub, bp_order, bp_series = _load_panel(
+        "batch_plain",
+        "Batched plain decode",
+        "settled (bar) and 1.0s peak (diamond)",
+    )
+
+    def dec1_lbl(_s, _d, _r, val, pk):
+        if pk is not None:
+            return ("%.1f (%.1f)" % (val, pk), t["ink2"], None)
+        return ("%.1f" % val, t["ink2"], None)
+
+    bp_max, bp_ticks = _qm_axis_scale(
+        bp_series, bp_order, d_all, "settled_tps", "peak_1s_tps", 250.0,
+        n_ticks=6)
+    _qm_draw_panel(
+        svg, t, (lx0, by0, lx1, by1),
+        bp_title, bp_sub, bp_order, bp_series, d_all,
+        "settled_tps", "peak_1s_tps", bp_max, bp_ticks,
+        label_fn=dec1_lbl, compact=True, lpad=lpad, rpad=rpad,
+    )
+
+    # Panel 4: Batched speculative decode
+    bd_title, bd_sub, bd_order, bd_series = _load_panel(
+        "batch_dspark",
+        "Batched speculative decode",
+        "settled (bar) and 1.0s peak (diamond)",
+    )
+
+    bd_max, bd_ticks = _qm_axis_scale(
+        bd_series, bd_order, d_all, "settled_tps", "peak_1s_tps", 150.0,
+        n_ticks=4)
+    _qm_draw_panel(
+        svg, t, (rx0, by0, rx1, by1),
+        bd_title, bd_sub, bd_order, bd_series, d_all,
+        "settled_tps", "peak_1s_tps", bd_max, bd_ticks,
+        label_fn=dec1_lbl, compact=True, lpad=lpad, rpad=rpad,
+    )
+
+    srec = meth.get("sampling_rec", {})
+    samp_parts = []
+    if srec.get("temperature") is not None:
+        samp_parts.append("temp %s" % srec["temperature"])
+    if srec.get("top_p") is not None:
+        samp_parts.append("top_p %s" % srec["top_p"])
+    samp_str = (", ".join(samp_parts) if samp_parts else "recommended sampling")
+    foot = (
+        "Source: docs/benchmarks.json (%s). c=1 rec and batched decode use "
+        "%s. Opt-in rows are off by default. Batch panels use pure overlap "
+        "windows." % (args.section, samp_str)
+    )
+    svg.text(pad_x, h - 14.0, foot, 11.0, t["muted"])
+
+    out = args.out
+    d = os.path.dirname(out)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    with open(out, "w") as f:
+        f.write(svg.render())
+    print("wrote %s" % out)
+
+
 # ---------------------------------------------------------------- cli
 
 def lbl_pair(s):
@@ -1391,6 +1601,27 @@ def main():
     p.add_argument("--theme", choices=("light", "dark"), default="light",
                    help="default light")
     p.set_defaults(fn=chart_quant_matrix)
+
+    p = sub.add_parser("mode-matrix",
+                       help="2x2 single-model comparison (cold prefill, c=1 "
+                            "decode with opt-in lift, batched plain/spec) "
+                            "from benchmarks.json")
+    p.add_argument("inputs", nargs=1, help="docs/benchmarks.json path")
+    p.add_argument("--section", default="deepseek_v41_flash_1214_m5_ultra",
+                   help="top-level section key in benchmarks.json "
+                        "(default deepseek_v41_flash_1214_m5_ultra)")
+    p.add_argument("--out", required=True, help="output .svg path")
+    p.add_argument("--title",
+                   help="chart title override (default: model and quant)")
+    p.add_argument("--subtitle",
+                   help="chart subtitle override (default: hardware and builds)")
+    p.add_argument("--width", type=int, default=0,
+                   help="canvas width in px (0 uses default 1360)")
+    p.add_argument("--height", type=int, default=0,
+                   help="canvas height in px (0 uses default 890)")
+    p.add_argument("--theme", choices=("light", "dark"), default="light",
+                   help="color theme: light or dark (default light)")
+    p.set_defaults(fn=chart_mode_matrix)
 
     args = ap.parse_args()
     _DROP_DEPTHS.update(getattr(args, "drop_depth", []) or [])

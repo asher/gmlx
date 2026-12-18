@@ -201,6 +201,49 @@ def test_bg_serve_args_forwards_the_stochastic_mtp_choice():
     assert not any(f.endswith("stochastic-mtp") for f in bare)
 
 
+def test_bg_serve_args_forwards_typical_accept_and_print_config_roundtrips(
+    tmp_path, capsys
+):
+    """--typical-accept survives background re-exec, default omits it,
+    --print-config reflects the CLI override and model keys, and invalid
+    values fail fast at parse time."""
+    import argparse
+    import yaml
+    from gmlx.config import build_config
+
+    ap = argparse.ArgumentParser()
+    srv._add_serve_args(ap)
+    on = srv._bg_serve_args(ap.parse_args(["m.gguf", "--typical-accept", "0.15"]), None)
+    assert "--typical-accept" in on and "0.15" in on
+    bare = srv._bg_serve_args(ap.parse_args(["m.gguf"]), None)
+    assert "--typical-accept" not in bare
+
+    g = tmp_path / "m.gguf"
+    g.write_text("x")
+    doc = {
+        "server": {"typical_accept": 0.15},
+        "models": {"m": {"path": str(g), "typical_accept": 0.0}},
+    }
+    printed = yaml.safe_load(srv._dump_cfg_yaml(build_config(doc)))
+    assert printed["server"]["typical_accept"] == 0.15
+    assert printed["models"]["m"]["typical_accept"] == 0.0
+    rebuilt = build_config(printed)
+    assert rebuilt.typical_accept == 0.15
+    assert rebuilt.models["m"].typical_accept == 0.0
+
+    # CLI --typical-accept overlays into --print-config output.
+    rc = srv._cmd_serve([str(g), "--typical-accept", "0.15", "--print-config"])
+    assert rc == 0
+    cli_printed = yaml.safe_load(capsys.readouterr().out)
+    assert cli_printed["server"]["typical_accept"] == 0.15
+
+    # Out-of-range / non-finite values fail fast in parse_args (exit code 2).
+    for bad in ("1.5", "-0.1", "nan", "inf", "bogus"):
+        with pytest.raises(SystemExit) as exc:
+            srv._cmd_serve([str(g), "--typical-accept", bad, "--print-config"])
+        assert exc.value.code == 2
+
+
 def test_single_model_cfg_kv_flags_ride_overrides_load(tmp_path):
     """The KV flags land under overrides.load keyed like a config file, so a
     positional model resolves, prices and prints like a config model."""

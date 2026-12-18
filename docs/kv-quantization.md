@@ -56,10 +56,13 @@ Name a scheme to override the pick.
 The load prints a `[kv]` line that says which layers quantize and why, and
 `GET /v1/models` reports the result for each loaded model as `kv_quant`.
 Recurrent state, sliding windows and the last layer of a deep stack stay
-fp16. When you name kvarn for a model on which no layer can use it, the
-model runs fp16 and says why, and so does affine on a model whose attention
-cannot read a quantized cache. Named with `--mmproj`, kvarn leaves the
-cache of `run` and `chat` in fp16.
+fp16. On DeepSeek-V4.1, the latent pool already stays in FP4, and the sparse
+indexer key pool stays fp16 by default, including under `--kv-bits` or
+`load.kv_bits`. Set `GMLX_DS41_INDEXER_KV_Q8=1` to pack it to 8-bit group-32.
+When you name kvarn for a model on which no layer can use it, the model runs
+fp16 and says why, and so does affine on a model whose attention cannot read a
+quantized cache. Named with `--mmproj`, kvarn leaves the cache of `run` and
+`chat` in fp16.
 
 ## Options
 

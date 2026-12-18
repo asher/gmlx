@@ -120,7 +120,7 @@ The first recommendation at each memory size:
 | 24 GB | gemma-4-26B-A4B | `gmlx pull gemma-4-26b-a4b` |
 | 32, 48, 64 or 96 GB | Qwen3.8-27B | `gmlx pull qwen3.8-27b` |
 | 128, 192 or 256 GB | Qwen3.8-Flash-Next | `gmlx pull qwen3.8-flash-next` |
-| 512 GB | DeepSeek-V4.1-Flash | `gmlx pull deepseek-v4.1-flash-1017` |
+| 512 GB | DeepSeek-V4.1-Flash | `gmlx pull deepseek-v4.1-flash-1214` |
 
 `gmlx pull --list` prints every recommended model with its download size
 and what it is good for, and the [pull reference](cli.md#gmlx-pull) lists
