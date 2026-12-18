@@ -179,6 +179,10 @@ def test_ffn_in_fused_guards(monkeypatch):
     assert not ffn_in.ffn_in_fused_ok(layer, x, h, post, comb, pre)
     monkeypatch.delenv("GMLX_DS41_HC_FUSED", raising=False)
 
+    monkeypatch.setenv("GMLX_V4_KQ_ROUTER", "0")
+    assert not ffn_in.ffn_in_fused_ok(layer, x, h, post, comb, pre)
+    monkeypatch.delenv("GMLX_V4_KQ_ROUTER", raising=False)
+
     # Image mask, training mode, and R > 6 decline.
     assert not ffn_in.ffn_in_fused_ok(
         layer, x, h, post, comb, pre, image_mask=mx.zeros((1, 2), dtype=mx.bool_)

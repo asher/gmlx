@@ -341,7 +341,7 @@ fusions.
 | `GMLX_HC_FUSED_LAG_CYCLE=0` | Run each DeepSeek-V4.1 lagged hyper-connection cycle as two dispatches instead of one mlx-kquant dispatch. |
 | `GMLX_DS41_HC_FUSED=0` | Run DeepSeek-V4.1 hyper-connection cycles op by op instead of on the fused kernels. |
 | `GMLX_DS41_FFN_IN_FUSED=0` | Run DeepSeek-V4.1 FFN hyper-connection collapse, FFN RMSNorm and MoE router as separate dispatches instead of one fused Metal kernel. |
-| `GMLX_DS41_BOUND=0` | Run DeepSeek-V4.1 recorded layers through plain `fused_call` instead of mlx-kquant bound sessions and `bound_call_chain`. |
+| `GMLX_DS41_BOUND=0` | Run DeepSeek-V4.1 recorded layers via `fused_call` instead of bound sessions and `bound_call_chain` (also disabled by `GMLX_Q4_DECODE_BOUND=0`). |
 | `GMLX_DS41_SDPA_ROPE=0` | Apply DeepSeek-V4.1 query tail-RoPE, output inverse tail-RoPE and head-group transpose outside `sdpa_sparse_decode`. |
 | `GMLX_DS41_QAT_FUSED=0` | Run DeepSeek-V4.1 quantization round trips as compiled op chains instead of one kernel each. Output is bit-identical. |
 | `GMLX_DS41_SPARSE_KERNEL=0` | Run DeepSeek-V4.1 decode attention as a gather and op chain instead of `sdpa_sparse_decode`. |

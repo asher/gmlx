@@ -787,7 +787,7 @@ def test_bound_call_chain_and_sdpa_rope_toggle_parity(recs, monkeypatch):
         recs.on(True)
         got_r = _decode(model, ids_r, 16, rows)
         for p, g in zip(ref_r[0], got_r[0]):
-            assert float(np.abs(p - g).max()) < 5e-2
+            assert float(np.abs(p - g).max()) < 1e-2
 
     prompts = [_ids(81, 14), _ids(82, 18)]
     steps = [_ids(83, 6), _ids(84, 6)]
@@ -798,12 +798,218 @@ def test_bound_call_chain_and_sdpa_rope_toggle_parity(recs, monkeypatch):
     recs.on(True)
     got_batch, _ = _batch_decode(model, prompts, steps, rows=1)
     for p, g in zip(ref_batch, got_batch):
-        assert float(np.abs(p - g).max()) < 5e-2
+        assert float(np.abs(p - g).max()) < 1e-2
 
-    # 3. Fallback when kq lacks rope_freqs docstring capability.
+    # 3. Fallback when kq lacks rope_freqs docstring capability matches =0 bit-exact.
+    ids_fb = _ids(74, 20)
+    monkeypatch.setenv("GMLX_DS41_SDPA_ROPE", "0")
+    recs.on(True)
+    ref_fb = _decode(model, ids_fb, 16, 1)
+    monkeypatch.setenv("GMLX_DS41_SDPA_ROPE", "1")
     monkeypatch.setattr(records, "_SDPA_ROPE_CAP", [False])
     assert not records._sdpa_rope_ok(model.model.layers[0], 1, 1)
     recs.on(True)
-    fb_r = _decode(model, _ids(74, 20), 16, 1)
-    for g in fb_r[0]:
-        assert np.isfinite(g).all()
+    fb_r = _decode(model, ids_fb, 16, 1)
+    for p, g in zip(ref_fb[0], fb_r[0]):
+        np.testing.assert_array_equal(p, g)
+
+
+def test_whole_records_with_verify_hook_bit_parity(recs, monkeypatch):
+    """Whole-layer records with _VERIFY_LAYER_HOOK set match hook-off and plain
+    bits on L>1 verify steps."""
+    _need_gpu_records()
+    import mlx_kquant as kq
+    from gmlx.models.deepseek_v41 import model as dm
+
+    monkeypatch.setattr(records, "DIRECT_ONLY", [True])
+    monkeypatch.setenv("GMLX_DS41_NAX_SPARSE_DECODE", "1")
+    model = _model(
+        num_hidden_layers=6,
+        compress_ratios=[0, 0, 2, 2, 2, 2],
+        kv_source_layers=[2],
+        index_key_layers=[2],
+        index_source_layers=[2],
+        engram_layer_ids=[],
+        engram_table_rows=[],
+        engram_multipliers=[],
+        engram_primes=[],
+        engram_offsets=[],
+        engram_token_map=None,
+    )
+    _kquant(model, expert_codec="q6_k")
+
+    ids = _ids(91, 24)
+    recs.on(False)
+    plain = _decode(model, ids, 16, 4)
+
+    ws0 = recs.STATS["whole_steps"]
+    recs.on(True)
+    no_hook = _decode(model, ids, 16, 4)
+    if records._whole_enabled():
+        assert recs.STATS["whole_steps"] > ws0
+
+    called = []
+
+    def _hook(li: int, arr: mx.array) -> mx.array:
+        if li in (1, 4):
+            called.append(li)
+            if hasattr(kq, "cb_commit_mark"):
+                return kq.cb_commit_mark(arr)
+            mx.async_eval(arr)
+        return arr
+
+    monkeypatch.setattr(dm, "_VERIFY_LAYER_HOOK", _hook)
+    ws1 = recs.STATS["whole_steps"]
+    recs.on(True)
+    with_hook = _decode(model, ids, 16, 4)
+    assert len(called) > 0
+    if records._whole_enabled():
+        assert recs.STATS["whole_steps"] > ws1
+    for p, nh, wh in zip(plain[0], no_hook[0], with_hook[0]):
+        np.testing.assert_array_equal(p, wh)
+        np.testing.assert_array_equal(nh, wh)
+
+
+def test_whole_records_small_pool_bit_parity(recs, monkeypatch):
+    """Whole-layer records cover the 1 <= plen <= index_topk padded-mask route
+    (recording and replay) and match plain bits on L=1, L=4, and B=2 batches."""
+    _need_gpu_records()
+    monkeypatch.setattr(records, "DIRECT_ONLY", [True])
+    monkeypatch.setenv("GMLX_DS41_NAX_SPARSE_DECODE", "1")
+    model = _model(
+        num_hidden_layers=4,
+        compress_ratios=[0, 2, 2, 2],
+        kv_source_layers=[1],
+        index_key_layers=[1],
+        index_source_layers=[1],
+        index_topk=16,
+        engram_layer_ids=[],
+        engram_table_rows=[],
+        engram_multipliers=[],
+        engram_primes=[],
+        engram_offsets=[],
+        engram_token_map=None,
+    )
+    _kquant(model, expert_codec="q6_k")
+
+    # Prompt of 10 tokens fills sliding_window=8 while 4 steps keep
+    # plen <= 13 <= index_topk=16, exercising both recording and replay.
+    for rows in (1, 4):
+        ids = _ids(97 + rows, 10 + 4 * rows)
+        recs.on(False)
+        plain = _decode(model, ids, 10, rows)
+        ws0 = recs.STATS["whole_steps"]
+        rep0 = recs.STATS["replayed"]
+        recs.on(True)
+        got = _decode(model, ids, 10, rows)
+        if records._whole_enabled():
+            assert recs.STATS["whole_steps"] > ws0
+            assert recs.STATS["replayed"] > rep0
+        for p, g in zip(plain[0], got[0]):
+            np.testing.assert_array_equal(p, g)
+
+    # Unpadded B=2 batch with plen <= index_topk takes whole-layer records.
+    prompts_eq = [_ids(103, 10), _ids(104, 10)]
+    steps_b = [_ids(105, 4), _ids(106, 4)]
+    recs.on(False)
+    ref_eq, _ = _batch_decode(model, prompts_eq, steps_b, rows=1)
+    ws_b = recs.STATS["whole_steps"]
+    recs.on(True)
+    got_eq, _ = _batch_decode(model, prompts_eq, steps_b, rows=1)
+    if records._whole_enabled():
+        assert recs.STATS["whole_steps"] > ws_b
+    for p, g in zip(ref_eq, got_eq):
+        np.testing.assert_array_equal(p, g)
+
+    # Left-padded B=2 batch with plen <= index_topk also matches plain bits.
+    prompts_pad = [_ids(107, 10), _ids(108, 14)]
+    recs.on(False)
+    ref_pad, _ = _batch_decode(model, prompts_pad, steps_b, rows=1)
+    recs.on(True)
+    got_pad, _ = _batch_decode(model, prompts_pad, steps_b, rows=1)
+    for p, g in zip(ref_pad, got_pad):
+        np.testing.assert_array_equal(p, g)
+
+
+def test_ffn_in_fused_greedy_token_parity_and_window_l16_route(recs, monkeypatch):
+    """GMLX_DS41_FFN_IN_FUSED=1 matches =0 logits and non-border greedy tokens
+    on decode, and window-only attention keeps L=16 on _window_attention while
+    L<16 takes fused decode RoPE."""
+    _need_gpu_records()
+    monkeypatch.setattr(records, "DIRECT_ONLY", [True])
+    monkeypatch.setenv("GMLX_DS41_NAX_SPARSE_DECODE", "1")
+    model = _model(
+        num_hidden_layers=4,
+        compress_ratios=[0, 2, 2, 2],
+        kv_source_layers=[1],
+        index_key_layers=[1],
+        index_source_layers=[1],
+        engram_layer_ids=[],
+        engram_table_rows=[],
+        engram_multipliers=[],
+        engram_primes=[],
+        engram_offsets=[],
+        engram_token_map=None,
+    )
+    _kquant(model, expert_codec="q6_k")
+
+    # Feed identical token sequence through =0 and =1 and check step logits +
+    # top-1 agreement whenever the top-2 margin exceeds bf16 rounding.
+    prompt = mx.array([_ids(111, 16)], dtype=mx.int32)
+    monkeypatch.setenv("GMLX_DS41_FFN_IN_FUSED", "0")
+    recs.on(True)
+    c0 = model.make_cache()
+    lg0 = [np.array(model(prompt, cache=c0)[0, -1].astype(mx.float32))]
+    seq = [int(lg0[0].argmax())]
+    for _ in range(7):
+        step_lg = np.array(
+            model(mx.array([[seq[-1]]], dtype=mx.int32), cache=c0)[0, -1].astype(
+                mx.float32
+            )
+        )
+        lg0.append(step_lg)
+        seq.append(int(step_lg.argmax()))
+
+    monkeypatch.setenv("GMLX_DS41_FFN_IN_FUSED", "1")
+    recs.on(True)
+    c1 = model.make_cache()
+    lg1 = [np.array(model(prompt, cache=c1)[0, -1].astype(mx.float32))]
+    for tok_id in seq[:-1]:
+        lg1.append(
+            np.array(
+                model(mx.array([[tok_id]], dtype=mx.int32), cache=c1)[0, -1].astype(
+                    mx.float32
+                )
+            )
+        )
+    for r, g in zip(lg0, lg1):
+        np.testing.assert_allclose(g, r, rtol=1e-2, atol=2.5e-2)
+        top2 = np.partition(r, -2)[-2:]
+        if float(top2[1] - top2[0]) > 5e-2:
+            assert int(r.argmax()) == int(g.argmax())
+
+    # Window-only layer: L=16 must route through _window_attention (prefill
+    # kernel), whereas L=15 takes the fused decode RoPE path when kq supports it.
+    attn0 = model.model.layers[0].attn
+    win_calls = [0]
+    orig_win = attn0._window_attention
+
+    def _spy_win(*a, **kw):
+        win_calls[0] += 1
+        return orig_win(*a, **kw)
+
+    monkeypatch.setattr(attn0, "_window_attention", _spy_win)
+    monkeypatch.setenv("GMLX_DS41_SDPA_ROPE", "1")
+    recs.on(False)
+
+    cache16 = model.make_cache()
+    mx.eval(model(mx.array([_ids(112, 16)], dtype=mx.int32), cache=cache16))
+    assert win_calls[0] == 1
+
+    win_calls[0] = 0
+    cache15 = model.make_cache()
+    mx.eval(model(mx.array([_ids(113, 15)], dtype=mx.int32), cache=cache15))
+    if records._sdpa_rope_ok(model.model.layers[0], 1, 15):
+        assert win_calls[0] == 0
+    else:
+        assert win_calls[0] == 1

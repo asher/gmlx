@@ -1464,7 +1464,13 @@ class DeepseekV41Attention(nn.Module):
         arrays = isinstance(kv, mx.array) and isinstance(mask, mx.array)
         banded = 0 < block < L and arrays
         if not self.compress_ratio:
-            if rope_kw is not None and not self.training and isinstance(kv, mx.array) and _nax_sparse_decode_ok(q):
+            if (
+                rope_kw is not None
+                and L < 16
+                and not self.training
+                and isinstance(kv, mx.array)
+                and _nax_sparse_decode_ok(q)
+            ):
                 ep, ei = _records._win_empty(B, L, self.head_dim, q.dtype)
                 out = _v4._sparse_kernel_attention(
                     q, kv, ep, ei, mask, None, self.scale, sinks,
@@ -1479,7 +1485,13 @@ class DeepseekV41Attention(nn.Module):
         pooled = streams.pooled
         plen = 0 if pooled is None else pooled.shape[1]
         if plen == 0:
-            if rope_kw is not None and not self.training and isinstance(kv, mx.array) and _nax_sparse_decode_ok(q):
+            if (
+                rope_kw is not None
+                and L < 16
+                and not self.training
+                and isinstance(kv, mx.array)
+                and _nax_sparse_decode_ok(q)
+            ):
                 ep, ei = _records._win_empty(B, L, self.head_dim, q.dtype)
                 out = _v4._sparse_kernel_attention(
                     q, kv, ep, ei, mask, None, self.scale, sinks,
@@ -1699,6 +1711,7 @@ class DeepseekV41Attention(nn.Module):
             out = None
             if (
                 rope_kw is not None
+                and n_full < 16
                 and not self.training
                 and isinstance(kv, mx.array)
                 and _nax_sparse_decode_ok(q)
@@ -1733,6 +1746,7 @@ class DeepseekV41Attention(nn.Module):
             out = None
             if (
                 rope_kw is not None
+                and n_full < 16
                 and not self.training
                 and isinstance(kv, mx.array)
                 and _nax_sparse_decode_ok(q)

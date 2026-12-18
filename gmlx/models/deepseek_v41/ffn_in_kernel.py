@@ -408,6 +408,7 @@ def enabled() -> bool:
     return (
         os.environ.get("GMLX_DS41_FFN_IN_FUSED", "1") != "0"
         and os.environ.get("GMLX_DS41_HC_FUSED", "1") != "0"
+        and os.environ.get("GMLX_V4_KQ_ROUTER", "1") != "0"
     )
 
 
@@ -510,9 +511,9 @@ def run_ffn_in_fused(layer, x: mx.array, h: mx.array, post: mx.array, comb: mx.a
     rg = 2 if R == 5 else min(R, 4)
     nrt = G * ((R + rg - 1) // rg)
 
-    # Fresh 4 KB zeroed counter per call so Metal binds it as device memory
-    # and concurrent calls never share mutable counter storage.
-    ctr = mx.zeros((1025,), dtype=mx.uint32)
+    # Fresh 32-byte (8 u32) zeroed counter per call: 8 elements is the floor
+    # MLX binds as device memory, keeping concurrent calls off shared storage.
+    ctr = mx.zeros((8,), dtype=mx.uint32)
     cfg = _cfg_array(hc.norm_eps, hc.hc_eps, gate.routed_scaling_factor)
 
     h_o, x_o, pr_o, po_o, cb_o, idx_o, wts_o, _, _ = _ffn_in_kernel()(

@@ -497,9 +497,8 @@ def _sdpa_rope_supported() -> bool:
     return bool(_SDPA_ROPE_CAP[0])
 
 
-def _sdpa_rope_ok_attn(attn, B: int, L: int) -> bool:
-    """True when fused Q tail-RoPE + O inv-tail-RoPE + grouped store inside
-    ``kq.sdpa_sparse_decode`` is eligible for ``attn`` at shape ``(B, L)``."""
+def _sdpa_rope_env_ok(B: int, L: int) -> bool:
+    """Per-step environment and device gate for fused ``sdpa_sparse_decode`` RoPE."""
     if (
         B < 1
         or not (1 <= L <= 16)
@@ -512,7 +511,18 @@ def _sdpa_rope_ok_attn(attn, B: int, L: int) -> bool:
         return False
     from gmlx.models.deepseek_v4 import model as _v4
 
-    if not _v4._sparse_kernel_ok():
+    return _v4._sparse_kernel_ok()
+
+
+def _sdpa_rope_ok_attn(
+    attn, B: int, L: int, *, env_ok: bool | None = None
+) -> bool:
+    """True when fused Q tail-RoPE + O inv-tail-RoPE + grouped store inside
+    ``kq.sdpa_sparse_decode`` is eligible for ``attn`` at shape ``(B, L)``."""
+    if env_ok is None:
+        if not _sdpa_rope_env_ok(B, L):
+            return False
+    elif not env_ok:
         return False
     rope = attn.rope
     rdims = int(getattr(rope, "dims", 0) or 0)
@@ -530,10 +540,12 @@ def _sdpa_rope_ok_attn(attn, B: int, L: int) -> bool:
     )
 
 
-def _sdpa_rope_ok(layer, B: int, L: int) -> bool:
+def _sdpa_rope_ok(
+    layer, B: int, L: int, *, env_ok: bool | None = None
+) -> bool:
     """True when fused Q tail-RoPE + O inv-tail-RoPE + grouped store inside
     ``kq.sdpa_sparse_decode`` is eligible for ``layer`` at shape ``(B, L)``."""
-    return _sdpa_rope_ok_attn(layer.attn, B, L)
+    return _sdpa_rope_ok_attn(layer.attn, B, L, env_ok=env_ok)
 
 
 _WHOLE_DEPS: list = [None]
@@ -1339,6 +1351,7 @@ def _walk(
     whole_on = (
         _whole_enabled() and DIRECT_ONLY[0] and epoch == _EPOCH[0]
     )
+    rope_env_ok = _sdpa_rope_env_ok(B, L)
     small_pool_cache: dict = {}
     deps = _whole_deps() if whole_on else None
     kq = None
@@ -1381,6 +1394,15 @@ def _walk(
             deps,
         )
 
+    plan_cache: dict = {}
+
+    def _get_plan(idx: int):
+        if idx in plan_cache:
+            return plan_cache[idx]
+        pl = _plan_at(idx)
+        plan_cache[idx] = pl
+        return pl
+
     try:
         i = 0
         while i < n_layers:
@@ -1402,11 +1424,11 @@ def _walk(
                 cur_grp = carry_grouped
                 j = i
                 while j < n_layers:
-                    pl = _plan_at(j)
+                    pl = _get_plan(j)
                     if pl is None:
                         break
                     cp = (carry is not None) if j == i else True
-                    og = _sdpa_rope_ok(pl[1], B, L)
+                    og = _sdpa_rope_ok(pl[1], B, L, env_ok=rope_env_ok)
                     ogf = og and B > 1 and hasattr(pl[1].attn.wo_a, "call_folded")
                     rk = _whole_key(pl, cp, cur_grp, og)
                     rc_rec = segs.get(rk)
@@ -1433,6 +1455,7 @@ def _walk(
                         STATS["bound_chains"] += 1
                         STATS["bound_steps"] += done
                         for k in range(done):
+                            plan_cache.pop(i + k, None)
                             _commit_whole_cache_meta(
                                 plans[k],
                                 all_ex[k],
@@ -1460,10 +1483,10 @@ def _walk(
             vb_live = vb is not None and vb.live
 
             if whole_on:
-                plan = _plan_at(i)
+                plan = plan_cache.pop(i, None) if i in plan_cache else _plan_at(i)
                 if plan is not None:
                     c_pres = carry is not None
-                    out_grp = _sdpa_rope_ok(layer, B, L)
+                    out_grp = _sdpa_rope_ok(layer, B, L, env_ok=rope_env_ok)
                     out_gf = (
                         out_grp
                         and B > 1
@@ -1476,6 +1499,8 @@ def _walk(
                             rec = "built"
                     if rec != "built":
                         if hook is not None and not vb_live:
+                            # The hook only places a buffer boundary, so any
+                            # carry member is valid.
                             if carry is not None:
                                 carry = (hook(i, carry[0]),) + carry[1:]
                             else:
@@ -1547,7 +1572,7 @@ def _walk(
 
             if vb_live:
                 vb.layer(i)
-            src_rope = _sdpa_rope_ok(layer, B, L)
+            src_rope = _sdpa_rope_ok(layer, B, L, env_ok=rope_env_ok)
             if carry is None or engram:
                 if carry is not None:
                     cg, cgf = carry_grouped, carry_gf

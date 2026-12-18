@@ -1996,7 +1996,7 @@ class DSparkV41Attention(v41.DeepseekV41Attention):
             out = kq.sdpa_sparse_decode(
                 q, kv_all, ep, ei, self.scale, sinks=sinks, win_mask=wmask, **rkw
             )
-            return (out, bool(raw_q and want_grouped_out)) if raw_q else out
+            return (out, bool(rkw and want_grouped_out)) if raw_q else out
         qf = self.rope(q, pos_offset) if (raw_q and pos_offset is not None) else q
         out = v41.scaled_dot_product_attention(
             qf,
