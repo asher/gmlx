@@ -67,7 +67,7 @@ In `run` and `chat`, speculation drops a few settings with a warning for
 each, such as:
 
 - `--max-kv-size` and `--quantized-kv-start`
-- on `run`, also `--stop` and `--prefill-step-size`
+- on `run`, also `--stop`
 
 Pass `--no-mtp` to keep them.
 

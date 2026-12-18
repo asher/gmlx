@@ -836,8 +836,6 @@ _UNDO_ARMED = threading.local()
 # Widest update an undo log covers, here and in the DeepSeek-V4 pooling
 # caches: the widest verify a target with these caches can roll back.
 MTP_UNDO_WIDTH = 6
-# Widest update a 2-branch micro-tree verify may arm on plain rotating caches.
-TREE_UNDO_WIDTH = 8
 _ROTATING_UNDO_FIELDS = ("keys", "values", "offset", "_idx")
 _BATCH_ROTATING_UNDO_FIELDS = ("keys", "values", "offset", "_offset", "_idx",
                                "rotated", "left_padding")
@@ -858,10 +856,9 @@ def _rows_unpadded(cache) -> bool:
     return memo[1] <= 0
 
 
-def set_undo_armed(flag: bool, max_width: int = MTP_UNDO_WIDTH) -> None:
-    """Arm or disarm the rotating-cache undo stash (MTP/tree verify forwards)."""
+def set_undo_armed(flag: bool) -> None:
+    """Arm or disarm the rotating-cache undo stash (MTP verify forwards)."""
     _UNDO_ARMED.value = bool(flag)
-    _UNDO_ARMED.max_width = int(max_width) if flag else MTP_UNDO_WIDTH
 
 
 def _stash_value(field, value):
@@ -882,8 +879,7 @@ def _stash_undo(cache, keys, values, fields) -> None:
     rebinds the buffers, so plain references keep the values from before
     the update, and no copy of the ring is made.
     """
-    max_w = getattr(_UNDO_ARMED, "max_width", MTP_UNDO_WIDTH)
-    if (2 <= keys.shape[2] <= max_w
+    if (2 <= keys.shape[2] <= MTP_UNDO_WIDTH
             and getattr(_UNDO_ARMED, "value", False)):
         cls = type(cache)
         snap = {}

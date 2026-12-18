@@ -4529,6 +4529,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                         start_in_thinking=_prompt_opens_thinking_cfg(
                             state, prompt_text),
                         prompt_rows=rows,
+                        prefill_step_size=args.prefill_step_size,
                     ),
                     state,
                     stops=args.stop,
@@ -4743,6 +4744,7 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                     thinking_end_token=state.thinking_end_token,
                     start_in_thinking=_prompt_opens_thinking_cfg(
                         state, prompt_text),
+                    prefill_step_size=args.prefill_step_size,
                 ),
                 state,
                 stops=args.stop,

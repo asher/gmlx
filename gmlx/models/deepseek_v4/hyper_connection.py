@@ -40,10 +40,10 @@ def _hc_fused_cycle() -> bool:
 
 
 def _hc_fused_lag_cycle() -> bool:
-    """Gate for the single-dispatch K-split lagged hyper-connection cycle,
+    """Gate for the single-dispatch lagged hyper-connection cycle,
     on by default when kq provides hc_front_expand_collapse_lag. Setting
-    GMLX_HC_FUSED_CYCLE=0 forces the two-kernel pair."""
-    return os.environ.get("GMLX_HC_FUSED_CYCLE", "1") != "0"
+    GMLX_HC_FUSED_LAG_CYCLE=0 forces the two-kernel pair."""
+    return os.environ.get("GMLX_HC_FUSED_LAG_CYCLE", "1") != "0"
 
 
 def _make_hc_sinkhorn_collapse_kernel():

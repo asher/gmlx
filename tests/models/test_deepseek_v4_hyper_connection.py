@@ -368,3 +368,24 @@ def test_wide_lag_expand_matches_reference(dtype, length):
     assert mx.abs(post - ref_post).max().item() < 3e-3
     assert mx.abs(comb - ref_comb).max().item() < 3e-3
 
+
+def test_lag_cycle_switch_is_independent_of_non_lag_switch(monkeypatch):
+    """GMLX_HC_FUSED_LAG_CYCLE controls the lagged cycle (default on, 0 off)
+    without sharing GMLX_HC_FUSED_CYCLE's opposite default."""
+    import gmlx.models.deepseek_v4.hyper_connection as hcm
+
+    monkeypatch.delenv("GMLX_HC_FUSED_CYCLE", raising=False)
+    monkeypatch.delenv("GMLX_HC_FUSED_LAG_CYCLE", raising=False)
+    assert hcm._hc_fused_cycle() is False
+    assert hcm._hc_fused_lag_cycle() is True
+
+    monkeypatch.setenv("GMLX_HC_FUSED_CYCLE", "0")
+    assert hcm._hc_fused_lag_cycle() is True
+    monkeypatch.setenv("GMLX_HC_FUSED_CYCLE", "1")
+    assert hcm._hc_fused_cycle() is True
+    assert hcm._hc_fused_lag_cycle() is True
+
+    monkeypatch.setenv("GMLX_HC_FUSED_LAG_CYCLE", "0")
+    assert hcm._hc_fused_lag_cycle() is False
+    assert hcm._hc_fused_cycle() is True
+

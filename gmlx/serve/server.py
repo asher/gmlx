@@ -3391,6 +3391,12 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
+    else:
+        from gmlx.spec.speculative import _parse_typical_accept_env
+
+        _, typ_warn = _parse_typical_accept_env(mark_warned=True)
+        if typ_warn is not None:
+            print(f"warning: {typ_warn}", file=sys.stderr)
     eff_typ = typical_accept_threshold()
     if eff_typ > 0.0:
         print(f"[server] typical speculative acceptance: eps={eff_typ:g} "

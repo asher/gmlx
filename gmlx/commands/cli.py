@@ -730,9 +730,9 @@ def mtp_dropped_run_flags(args) -> list[str]:
         ("--max-kv-size", args.max_kv_size is not None),
         ("--over-generation", args.over_generation != 0),
         ("--inject-critique", args.inject_critique is not None),
-        # --thinking-budget is honored on the MTP path (owned rounds inject
-        # the forced close at round boundaries), so it is no longer listed.
-        ("--prefill-step-size", args.prefill_step_size is not None),
+        # --thinking-budget and --prefill-step-size are honored on the MTP path
+        # (owned rounds inject the forced close at round boundaries and pass
+        # prefill_step_size to the chunked prefill), so they are not listed.
     )
     return [name for name, on in pairs if on]
 
@@ -1899,6 +1899,7 @@ def _run_generate(args) -> int:
             thinking_budget=args.thinking_budget,
             thinking_start_token=args.thinking_start_token,
             thinking_end_token=args.thinking_end_token,
+            prefill_step_size=args.prefill_step_size,
         )
         print(
             f"\n[mtp] {stats['tokens']} tok @ {stats['decode_tps']:.1f} tok/s "
@@ -2215,8 +2216,13 @@ def _run_vlm_mtp(args) -> int:
         speech = speech_audio(args)
         from gmlx.spec.speculative import _PREFILL_CHUNK
 
+        step_check = (
+            args.prefill_step_size
+            if args.prefill_step_size is not None and args.prefill_step_size > 0
+            else _PREFILL_CHUNK
+        )
         why = unfit_request(model, tok, prompt, speech[1] if speech else 0,
-                            args.max_tokens, _PREFILL_CHUNK)
+                            args.max_tokens, step_check)
         if why:
             print(f"error: {why}.", file=sys.stderr)
             return 1
@@ -2267,6 +2273,7 @@ def _run_vlm_mtp(args) -> int:
         thinking_start_token=args.thinking_start_token,
         thinking_end_token=args.thinking_end_token,
         prompt_rows=rows,
+        prefill_step_size=args.prefill_step_size,
     )
     print(
         f"\n[mtp] {stats['tokens']} tok @ {stats['decode_tps']:.1f} tok/s "

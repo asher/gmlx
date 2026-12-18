@@ -224,8 +224,46 @@ def test_mtp_load_dspark_rejects_bad_metadata(monkeypatch):
             "dflash.noise_token_id": 63,
         },
     )
-    with pytest.raises(ValueError, match="no mtp"):
+    with pytest.raises(ValueError, match="expected mtp\\.\\* stage tensors"):
         mtp_load._load_deepseek41_dspark_drafter("bad.gguf", object(), cfg)
+
+    # Missing target_layer_ids / noise_token_id names the real GGUF keys.
+    _fake_load_raw(
+        "missing.gguf",
+        {"mtp.0.attn_norm.weight": mx.zeros((1,))},
+        {"general.architecture": "deepseek4-dspark"},
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"dspark\.target_layer_ids.*dspark\.noise_token_id.*re-run the converter",
+    ):
+        mtp_load._load_deepseek41_dspark_drafter("missing.gguf", object(), cfg)
+
+    # Oversized block_size rejected at load (target undo window is 6 rows).
+    _fake_load_raw(
+        "wide.gguf",
+        {"mtp.0.attn_norm.weight": mx.zeros((1,))},
+        {
+            "general.architecture": "deepseek4-dspark",
+            "dspark.block_size": 6,
+            "dspark.target_layer_ids": [4, 5],
+            "dspark.noise_token_id": 63,
+        },
+    )
+    with pytest.raises(ValueError, match=r"dspark\.block_size.*1\.\.5"):
+        mtp_load._load_deepseek41_dspark_drafter("wide.gguf", object(), cfg)
+
+    # Direct constructor also refuses block_size outside 2..MTP_UNDO_WIDTH.
+    from dataclasses import replace
+
+    with pytest.raises(ValueError, match="2 to 6"):
+        DeepseekV41DSparkDrafter(
+            replace(_drafter_cfg(args), draft_len=6, block_size=7, native_block_size=7)
+        )
+    with pytest.raises(ValueError, match="2 to 6"):
+        DeepseekV41DSparkDrafter(
+            replace(_drafter_cfg(args), block_size=1, native_block_size=5)
+        )
 
     # Negative target_layers rejected cleanly.
     _fake_load_raw(
@@ -237,7 +275,7 @@ def test_mtp_load_dspark_rejects_bad_metadata(monkeypatch):
             "dspark.noise_token_id": 63,
         },
     )
-    with pytest.raises(ValueError, match="strictly increasing"):
+    with pytest.raises(ValueError, match=r"dspark\.target_layer_ids.*strictly increasing"):
         mtp_load._load_deepseek41_dspark_drafter("neg.gguf", object(), cfg)
 
 
@@ -426,7 +464,6 @@ def test_dspark_stage_direct_replay_counted_and_fused_append(monkeypatch):
 
     monkeypatch.setenv("GMLX_DSPARK_CONF", "0")
     monkeypatch.setattr(records, "DIRECT_ONLY", [True])
-    monkeypatch.setattr(records, "_BLOCKED", [False])
     monkeypatch.setattr(records, "_ON", [True])
     records.invalidate()
 
@@ -644,13 +681,14 @@ def test_dspark_stage_direct_replay_counted_and_fused_append(monkeypatch):
     mx.eval(drafter.draft_block(bonus, hid[:, -1:], None, 5, None, greedy=True))
     assert vars(drafter).get("_stage_records") is not st_tied
 
-    # invalidate(block=True) releases held stage records on next call.
+    # Weight swap on a stage releases held stage records on next call.
     for _ in range(3):
         mx.eval(drafter.draft_block(bonus, hid[:, -1:], None, 5, None, greedy=True))
     assert vars(drafter).get("_stage_records") is not None
-    records.invalidate(block=True)
+    drafter.stages[0].block.ffn._kq_weights_swapped = True
     mx.eval(drafter.draft_block(bonus, hid[:, -1:], None, 5, None, greedy=True))
     assert vars(drafter).get("_stage_records") is None
+    drafter.stages[0].block.ffn._kq_weights_swapped = False
 
 
 def test_deepseek_v41_repeatable_rollback_past_sliding_window():
@@ -1322,7 +1360,6 @@ def test_dspark_quant_head_patch_preserves_stage_records(monkeypatch):
     monkeypatch.setenv("GMLX_DSPARK_CONF", "0")
     _patch_draft_head_quantized(drafter, "_lm_head_fn")
     monkeypatch.setattr(records, "DIRECT_ONLY", [True])
-    monkeypatch.setattr(records, "_BLOCKED", [False])
     monkeypatch.setattr(records, "_ON", [True])
     records.invalidate()
 
@@ -1857,3 +1894,53 @@ def test_dspark_lone_row_that_finishes_hands_drafter_to_joining_row():
             hist[1].append(jb)
     assert hist[0] == refs[0]
     assert hist[1] == refs[1]
+
+
+def test_dspark_ring_attends_full_sliding_window_past_wrap():
+    """Each DSpark stage ring holds sliding_window + 1 rows so block queries
+    attend to all sliding_window main rows (matching llama.cpp n_swa + 1)
+    rather than dropping the oldest row to sliding_window - 1."""
+    from gmlx.cache.attention import scaled_dot_product_attention
+
+    mx.random.seed(131)
+    W = 8
+    args = _target_args(sliding_window=W)
+    d = _randomize(DeepseekV41DSparkDrafter(_drafter_cfg(args)))
+    d.eval()
+    caches = d.make_cache()
+    assert all(c.max_size == W + 1 for c in caches)
+    assert d.hidden_capture_limit == W
+
+    stage = d.stages[0]
+    attn = stage.block.attn
+    # Append W + 5 main rows so the ring wraps past W.
+    main_x = mx.random.normal((1, W + 5, args.hidden_size)) * 0.2
+    stage.append_main_rows(main_x, caches[0])
+    # Compute reference K for all W + 5 rows and slice the newest W rows.
+    x_in = stage.block.attn_norm(main_x)
+    kv_full = attn.rope(
+        attn.kv_norm(attn.wkv(x_in)).reshape(1, 1, W + 5, attn.head_dim), 0
+    )
+    ref_ring = kv_full[:, :, -W:, :]
+
+    # Query a 4-token block at offset W + 5.
+    bx = mx.random.normal((1, 4, args.hidden_size)) * 0.2
+    q, kv_blk = attn.front_dspark(bx, W + 5)
+    got = attn.middle_dspark(q, kv_blk, caches[0])
+    kv_ref_all = mx.concatenate([ref_ring, kv_blk], axis=2)
+    ref_w = scaled_dot_product_attention(
+        q, kv_ref_all, kv_ref_all, cache=None, scale=attn.scale,
+        mask=None, sinks=attn.attn_sink.astype(q.dtype),
+    )
+    kv_w_minus_1 = mx.concatenate([ref_ring[:, :, 1:, :], kv_blk], axis=2)
+    ref_short = scaled_dot_product_attention(
+        q, kv_w_minus_1, kv_w_minus_1, cache=None, scale=attn.scale,
+        mask=None, sinks=attn.attn_sink.astype(q.dtype),
+    )
+    mx.eval(got, ref_w, ref_short)
+    diff_w = float(mx.abs(got.astype(mx.float32) - ref_w.astype(mx.float32)).max().item())
+    diff_short = float(
+        mx.abs(got.astype(mx.float32) - ref_short.astype(mx.float32)).max().item()
+    )
+    assert diff_w < 1e-4, diff_w
+    assert diff_short > 1e-3, diff_short

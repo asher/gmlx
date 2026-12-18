@@ -224,7 +224,6 @@ def _need_gpu_records():
 def recs(monkeypatch):
     gc.collect()
     monkeypatch.setattr(records, "DIRECT_ONLY", [False])
-    monkeypatch.setattr(records, "_BLOCKED", [False])
     monkeypatch.setattr(records, "_ON", [False])
     monkeypatch.setattr(records, "_HELD", [0])
     monkeypatch.setattr(records, "_CHECKED", set())
@@ -618,3 +617,43 @@ def test_whole_layer_kv_append_preserves_prefix_cache_snapshot(
     out_ref = model(ids[:, 19:20], cache=ref_cache)
     mx.eval(out_ref)
     np.testing.assert_array_equal(_bits(out_res), _bits(out_ref))
+
+
+def test_streamed_model_declines_records_without_blocking_sibling(recs):
+    """Streaming or swapping weights on one model releases and declines its
+    own records while leaving a sibling resident V4.1 model on records."""
+    _need_gpu_records()
+    resident = _model()
+    streamed = _model()
+    ids = _ids(5, 22)
+    recs.on(True)
+
+    # Warm resident model onto records.
+    _decode(resident, ids, 16, 1)
+    assert recs.STATS["replayed"] > 0
+    assert "_ds41_records" in vars(resident.model)
+
+    # Streamed model (marked via _kq_cpu_only on an MoE block) runs plain
+    # without touching the sibling resident model's replay.
+    streamed.model.layers[0].ffn._kq_cpu_only = True
+    _decode(streamed, ids, 16, 1)
+    assert "_ds41_records" not in vars(streamed.model)
+
+    # _kq_cpu_only=False does not falsely disable records.
+    resident.model.layers[0].ffn._kq_cpu_only = False
+    replayed_before = recs.STATS["replayed"]
+    _decode(resident, ids, 16, 1)
+    assert recs.STATS["replayed"] > replayed_before
+
+    # Non-plain _CPUOffload call declines and releases records.
+    resident.model.layers[0].ffn._kq_plain_call = lambda _n: False
+    _decode(resident, ids, 16, 1)
+    assert "_ds41_records" not in vars(resident.model)
+    del resident.model.layers[0].ffn._kq_plain_call
+
+    # Swapping weights on the resident model itself releases its records.
+    _decode(resident, ids, 16, 1)
+    assert "_ds41_records" in vars(resident.model)
+    resident.model.layers[0].ffn._kq_weights_swapped = True
+    _decode(resident, ids, 16, 1)
+    assert "_ds41_records" not in vars(resident.model)

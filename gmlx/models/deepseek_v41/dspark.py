@@ -25,7 +25,7 @@ from typing import Any, List, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from gmlx.cache.kv_cache import BufferedRotatingKVCache
+from gmlx.cache.kv_cache import BufferedRotatingKVCache, MTP_UNDO_WIDTH
 from gmlx.envflags import env_bool
 from gmlx.models.deepseek_v4.hyper_connection import hc_expand_m1
 from gmlx.spec.dflash_drafter import (
@@ -39,9 +39,8 @@ from gmlx.spec import topk as _spec_topk
 
 from . import model as v41
 
-# Buffer slack beyond sliding_window for BufferedRotatingKVCache: matches the
-# 256-row allocation step (128 + 128) so compaction runs only every ~128 rows
-# and >97% of speculative rounds take the counted overlap path.
+# Extra rows kept past max_size in BufferedRotatingKVCache so ring compaction
+# stays infrequent and speculative rounds can reuse the counted overlap path.
 _RING_BUFFER_SLACK = 128
 _MARKOV_ARGMAX_MAX_TGS = 640
 _SHARP_CAND_MAX_K = 64
@@ -385,11 +384,11 @@ _MARKOV_ARGMAX_B_P2_SRC = """
 
 # Two-stage exact fused Metal Markov rank-256 bfloat16 projection + logits add
 # + full-vocab logsumexp + exact top-K (K <= 64) + fused top_p/min_p/temp draw.
-# Stage 1 writes the [V] logits (hot in SLC) and per-TG online (max, sum) at
-# full bandwidth with no inner-loop barriers. Stage 2 uses the K-th largest TG
-# max as an exact lower-bound filter (skipping ~90% of TGs on typical logits)
-# with a 4-pass 8-bit radix-select fallback for adversarial tie/monotonic cases,
-# then computes the sharpened proposal and draws one token in registers.
+# Stage 1 writes the [V] logits and per-TG online (max, sum) with no
+# inner-loop barriers. Stage 2 uses the K-th largest TG max as an exact
+# lower-bound filter with a 4-pass 8-bit radix-select fallback for tie or
+# monotonic cases, then computes the sharpened proposal and draws one token
+# in registers.
 _MARKOV_TOPK_LSE_P1_SRC = """
     uint tid = thread_position_in_threadgroup.x;
     uint tg = threadgroup_position_in_grid.x;
@@ -2054,6 +2053,15 @@ class DeepseekV41DSparkDrafter(nn.Module):
         self._native_block_size = (
             native_block_size(config) or int(config.block_size)
         )
+        if not (
+            2 <= int(config.block_size) <= MTP_UNDO_WIDTH
+            and 2 <= self._native_block_size <= MTP_UNDO_WIDTH
+        ):
+            raise ValueError(
+                f"DeepseekV41DSparkDrafter drafts verify blocks of 2 to "
+                f"{MTP_UNDO_WIDTH}; got block_size={config.block_size}, "
+                f"native_block_size={self._native_block_size}"
+            )
         if max(int(config.block_size), self._native_block_size) > config.draft_len + 1:
             raise ValueError(
                 f"block_size {config.block_size} / native_block_size "
@@ -2063,6 +2071,9 @@ class DeepseekV41DSparkDrafter(nn.Module):
         self._draft_len = int(config.draft_len)
         self._noise_token_id = int(config.noise_token_id)
         self._sliding_window = int(args.sliding_window)
+        # Ring holds sliding_window + 1 rows so block queries see all
+        # sliding_window main rows (win = max_size - 1 = sliding_window).
+        self._ring_max_size = self._sliding_window + 1
         self._hc_mult = int(args.hc_mult)
         self._hidden = int(args.hidden_size)
         self._n_targets = len(config.target_layer_ids)
@@ -2138,7 +2149,10 @@ class DeepseekV41DSparkDrafter(nn.Module):
         from gmlx.stream.moe_experts import control_dicts, controls_on
 
         v41_rec = v41._records
-        if v41_rec._BLOCKED[0]:
+        n_rows = int(x.shape[0]) * int(x.shape[1])
+        if getattr(self, "_kq_streaming", False) or v41_rec._layers_streamed_or_swapped(
+            [s.block for s in self.stages], n_rows
+        ):
             self._release_stage_records()
             return None
         batched = self._is_batched()
@@ -2288,10 +2302,9 @@ class DeepseekV41DSparkDrafter(nn.Module):
             and use_m1
             and all(blk.attn.head_dim == 512 for blk in blocks)
             and L <= 16
+            and x.dtype in v41._v4._SPARSE_KERNEL_DTYPES
             and v41._v4._sparse_kernel_ok()
-            and v41._nax_sparse_decode_ok(
-                mx.zeros((1, 1, 1, 512), dtype=x.dtype)
-            )
+            and v41._nax_sparse_decode_enabled()
             and all(
                 isinstance(c, BufferedRotatingKVCache)
                 and c.keys is not None
@@ -2569,7 +2582,7 @@ class DeepseekV41DSparkDrafter(nn.Module):
     def make_cache(self) -> List[Any]:
         return [
             BufferedRotatingKVCache(
-                max_size=self._sliding_window, buffer_size=_RING_BUFFER_SLACK
+                max_size=self._ring_max_size, buffer_size=_RING_BUFFER_SLACK
             )
             for _ in self.stages
         ]
@@ -2593,7 +2606,7 @@ class DeepseekV41DSparkDrafter(nn.Module):
             self._cache = [
                 _BatchRingCache([
                     BufferedRotatingKVCache(
-                        max_size=self._sliding_window,
+                        max_size=self._ring_max_size,
                         buffer_size=_RING_BUFFER_SLACK,
                     )
                     for _ in range(batch_size)
@@ -2648,7 +2661,7 @@ class DeepseekV41DSparkDrafter(nn.Module):
             self._cache = [
                 _BatchRingCache([
                     BufferedRotatingKVCache(
-                        max_size=self._sliding_window,
+                        max_size=self._ring_max_size,
                         buffer_size=_RING_BUFFER_SLACK,
                     )
                     for _ in range(B)
@@ -3246,7 +3259,7 @@ class DeepseekV41DSparkDrafter(nn.Module):
             new_stage_caches = [
                 _BatchRingCache([
                     BufferedRotatingKVCache(
-                        max_size=self._sliding_window,
+                        max_size=self._ring_max_size,
                         buffer_size=_RING_BUFFER_SLACK,
                     )
                     for _ in range(B_new)

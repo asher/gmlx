@@ -686,8 +686,30 @@ _PQ_SWEEP = _pq_parse_env(
     "GMLX_MTP_PQ_SWEEP", "0.6:20:0.95,0.8:20:0.95,1.0:20:0.95,1.0:0:1.0")
 # Proposal sharpness for stochastic acceptance. 0.6:20:0.95 measured best
 # or tied across coding, chat, and creative workloads.
-_STOCH_DRAFT = _pq_parse_env(
-    "GMLX_MTP_DRAFT_SHARP", "0.6:20:0.95", single=True)
+_STOCH_DRAFT_DEFAULT = _pq_parse("0.6:20:0.95", single=True)
+_STOCH_DRAFT_CACHE: dict[str, tuple[float, int, float, float]] = {}
+
+
+def _parse_stoch_draft_raw(raw: str) -> tuple[float, int, float, float]:
+    """Memoize GMLX_MTP_DRAFT_SHARP parsing keyed by raw string so a bad
+    value warns once rather than on every round or drafted token."""
+    cached = _STOCH_DRAFT_CACHE.get(raw)
+    if cached is not None:
+        return cached
+    try:
+        parsed = _pq_parse(raw, single=True)
+    except ValueError as e:
+        _log.warning("GMLX_MTP_DRAFT_SHARP: %s; using default %r", e, "0.6:20:0.95")
+        parsed = _STOCH_DRAFT_DEFAULT
+    _STOCH_DRAFT_CACHE[raw] = parsed
+    return parsed
+
+
+_STOCH_DRAFT = (
+    _parse_stoch_draft_raw(_init_raw)
+    if (_init_raw := os.environ.get("GMLX_MTP_DRAFT_SHARP", "").strip())
+    else _STOCH_DRAFT_DEFAULT
+)
 
 
 def _stoch_draft_cfg(target_sampler=None) -> tuple[float, int, float, float]:
@@ -698,8 +720,9 @@ def _stoch_draft_cfg(target_sampler=None) -> tuple[float, int, float, float]:
     sampling (T >= 0.8) avoids over-sharpening while low-T sampling stays
     focused, benefiting MTP, DFlash2, DFly2, and DSpark uniformly.
     """
-    if (env_value("GMLX_MTP_DRAFT_SHARP") or "").strip():
-        return _pq_parse_env("GMLX_MTP_DRAFT_SHARP", "0.6:20:0.95", single=True)
+    raw = (env_value("GMLX_MTP_DRAFT_SHARP") or "").strip()
+    if raw:
+        return _parse_stoch_draft_raw(raw)
     if target_sampler is None:
         return _STOCH_DRAFT
     t_tgt = getattr(target_sampler, "temperature", None)
@@ -1028,17 +1051,51 @@ def _stochastic_walk(lm, verify, draft_tokens: mx.array, sampler, budget: int,
     return _stoch_walk_finish(graph, draft_row.tolist(), budget)
 
 
-def _typical_accept_eps() -> float:
-    """Opt-in relaxed typical speculative acceptance threshold from
-    GMLX_SPEC_TYPICAL_ACCEPT. Default 0.0 (off, strictly lossless)."""
+_TYPICAL_ACCEPT_WARNED: set[str] = set()
+
+
+def _parse_typical_accept_env(
+    *, mark_warned: bool = False
+) -> tuple[float, str | None]:
+    """Parse GMLX_SPEC_TYPICAL_ACCEPT into ``(threshold, warning_or_None)``.
+
+    When ``mark_warned`` is true and the value is invalid, marks that raw
+    string as already warned so ``_typical_accept_eps`` does not emit a
+    duplicate log warning."""
     raw = os.environ.get("GMLX_SPEC_TYPICAL_ACCEPT", "").strip()
     if not raw:
-        return 0.0
+        return 0.0, None
     try:
         v = float(raw)
     except ValueError:
-        return 0.0
-    return v if math.isfinite(v) and 0.0 < v <= 1.0 else 0.0
+        if mark_warned:
+            _TYPICAL_ACCEPT_WARNED.add(raw)
+        return (
+            0.0,
+            f"GMLX_SPEC_TYPICAL_ACCEPT={raw!r} is not a float in [0, 1]; "
+            "using 0 (off)",
+        )
+    if not (math.isfinite(v) and 0.0 <= v <= 1.0):
+        if mark_warned:
+            _TYPICAL_ACCEPT_WARNED.add(raw)
+        return (
+            0.0,
+            f"GMLX_SPEC_TYPICAL_ACCEPT={raw!r} is outside [0, 1]; "
+            "using 0 (off)",
+        )
+    return (0.0 if v == 0.0 else v), None
+
+
+def _typical_accept_eps() -> float:
+    """Opt-in relaxed typical speculative acceptance threshold from
+    GMLX_SPEC_TYPICAL_ACCEPT. Default 0.0 (off, strictly lossless)."""
+    val, warn = _parse_typical_accept_env()
+    if warn is not None:
+        raw = os.environ.get("GMLX_SPEC_TYPICAL_ACCEPT", "").strip()
+        if raw not in _TYPICAL_ACCEPT_WARNED:
+            _TYPICAL_ACCEPT_WARNED.add(raw)
+            _log.warning("%s", warn)
+    return val
 
 
 def _typical_accept_mask(

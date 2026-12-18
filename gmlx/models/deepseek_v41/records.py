@@ -44,7 +44,6 @@ MIN_ROWS, MAX_ROWS = 1, 8
 _ON: list = [None]
 _WHOLE_ON: list = [None]
 _EPOCH = [0]
-_BLOCKED = [False]
 _HELD = [0]
 _MAX: list = [None]
 STATS = {
@@ -94,12 +93,33 @@ def _whole_enabled() -> bool:
     return _WHOLE_ON[0]
 
 
-def invalidate(block: bool = False) -> None:
-    """Drop every recorded graph. ``block`` disables recording for the
-    process when weights are swapped around layer calls."""
+def invalidate() -> None:
+    """Drop every recorded graph."""
     _EPOCH[0] += 1
-    if block:
-        _BLOCKED[0] = True
+
+
+def _layers_streamed_or_swapped(layers, n_tokens: int) -> bool:
+    """True when any layer's MoE block streams experts, swaps weights, or
+    runs a non-plain ``_CPUOffload`` route at ``n_tokens``."""
+    for layer in layers:
+        ffn = getattr(layer, "ffn", None)
+        if ffn is None:
+            continue
+        for mod in (ffn, getattr(ffn, "switch_mlp", None)):
+            if mod is None:
+                continue
+            if (
+                getattr(mod, "_kq_cpu_only", False)
+                or getattr(mod, "_kq_weights_swapped", False)
+                or getattr(mod, "_kq_feeder", None) is not None
+                or getattr(mod, "_kq_decode_feeder", None) is not None
+                or getattr(mod, "_kq_stacks_unmapped", None) is not None
+            ):
+                return True
+            plain_call = getattr(mod, "_kq_plain_call", None)
+            if callable(plain_call) and not plain_call(n_tokens):
+                return True
+    return False
 
 
 def _max_handles() -> int:
@@ -467,12 +487,7 @@ def _whole_layer_plan(
             or not _v4._sparse_kernel_ok()
         ):
             return False
-        ok = dm._NAX_SPARSE_DECODE["ok"]
-        if ok is None:
-            ok = dm._nax_sparse_decode_ok(
-                mx.zeros((1, 1, 1, 512), dtype=h_dtype)
-            )
-        return bool(ok)
+        return dm._nax_sparse_decode_enabled()
 
     if not layer.attn.compress_ratio:
         if not _win_nax_ok():
@@ -810,8 +825,7 @@ def _commit_whole_cache_meta(
             captures[i] = step_outs[1]
     else:
         new_keys, kv = step_outs[0], step_outs[1]
-        max_w = getattr(_UNDO_ARMED, "max_width", MTP_UNDO_WIDTH)
-        if 2 <= L <= max_w and getattr(_UNDO_ARMED, "value", False):
+        if 2 <= L <= MTP_UNDO_WIDTH and getattr(_UNDO_ARMED, "value", False):
             snap = {
                 f: _stash_value(f, getattr(local_cache, f))
                 for f in _ROTATING_UNDO_FIELDS
@@ -850,12 +864,15 @@ def run(
 ):
     """Run ``DeepseekV41Model`` layers through kq records, or return None
     when the plain fused walk must run."""
-    if _BLOCKED[0]:
+    B, L, H = h.shape[0], h.shape[1], h.shape[2]
+    layers = model.layers
+    if getattr(model, "_kq_streaming", False) or _layers_streamed_or_swapped(
+        layers, B * L
+    ):
         recs = vars(model).pop("_ds41_records", None)
         if recs is not None:
             _release(recs[1])
         return None
-    B, L, H = h.shape[0], h.shape[1], h.shape[2]
     if (
         B < 1
         or L < 1
@@ -876,7 +893,6 @@ def run(
         )
     else:
         return None
-    layers = model.layers
     if any(
         layer.ffn.gate.hash
         or layer.attn.sharding_group is not None

@@ -12,14 +12,22 @@ writes those rows, which each cache tracks in two fields:
   append, regrow or allocation left.
 - ``_kv_hw``: the row the next append must start at.
 
-Every handout of a cache covers only rows below its offset at the time
-(a ``state`` view, a prefix store entry, the MTP drafter's shared views).
-The one exception is ``prefix_cache_reserve``, which returns the full
-grown buffers to callers that only evaluate them. So rows from ``_kv_hw``
-up were never seen. A path that swaps the arrays (restore, filter,
-extend, extract) or moves the offset (trim, rollback) fails the check, and
-its next append takes a slice write instead. A cache built with
-``__new__`` lacks both fields and takes the slice write too.
+On linear caches, every handout covers only rows below its offset at the
+time (a ``state`` view, a prefix store entry, the MTP drafter's shared
+views). The one exception is ``prefix_cache_reserve``, which returns the
+full grown buffers to callers that only evaluate them. So rows from
+``_kv_hw`` up were never seen. A path that swaps the arrays (restore,
+filter, extend, extract) or moves the offset (trim, rollback) fails the
+check, and its next append takes a slice write instead. A cache built
+with ``__new__`` lacks both fields and takes the slice write too.
+
+On rotating caches, whole-layer records replay writes the ring slot in
+place through ``kq.kv_append`` when ``ring_owned(cache, cache.keys)`` is
+true (exclusively owned and sealed to the preceding attention output).
+``RotatingKVCache.state`` does not call ``release_ring``, so any snapshot,
+restore, or view-sharing path that keeps a reference to a ring's buffer
+must call ``release_ring(cache)`` first so a later in-place ring write
+cannot overwrite stored rows.
 
 The gated MTP round restores both fields with the rest of the cache after
 dropping a verify graph that appended in place. Its rows are rewritten

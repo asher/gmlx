@@ -2435,8 +2435,10 @@ def _load_deepseek41_dspark_drafter(
         container = dflash_container(arrays)
         if container != "dspark":
             raise ValueError(
-                f"{draft_gguf_path}: this dflash GGUF holds the {container} "
-                "drafter, which a deepseek_v41 target cannot drive"
+                f"{draft_gguf_path}: expected a dspark container for a "
+                f"deepseek_v41 target, got {container!r}; pass a "
+                "DeepSeek-V4.1 DSpark drafter GGUF with --draft-gguf or "
+                "run with --no-mtp"
             )
         arrays, kquant_meta, meta = normalize_dflash_arrays(
             arrays, kquant_meta, meta
@@ -2445,7 +2447,9 @@ def _load_deepseek41_dspark_drafter(
     if d_arch != "deepseek4-dspark":
         raise ValueError(
             f"{draft_gguf_path}: expected a dflash or deepseek4-dspark "
-            f"drafter GGUF for a deepseek_v41 target, got arch {d_arch!r}"
+            f"drafter GGUF for a deepseek_v41 target, got arch {d_arch!r}; "
+            "pass a DeepSeek-V4.1 DSpark drafter GGUF with --draft-gguf or "
+            "run with --no-mtp"
         )
     _note_codec_ignored("dspark")
 
@@ -2454,18 +2458,32 @@ def _load_deepseek41_dspark_drafter(
     ]
     if not stage_indices:
         raise ValueError(
-            f"{draft_gguf_path}: no mtp.* stage tensors found in dspark drafter"
+            f"{draft_gguf_path}: expected mtp.* stage tensors in dspark "
+            "drafter, found none; pass a DeepSeek-V4.1 DSpark drafter GGUF "
+            "or re-run the converter"
         )
     n_stages = 1 + max(stage_indices)
     draft_len = int(_dspark_meta(meta, "block_size", 5))
+    from gmlx.cache.kv_cache import MTP_UNDO_WIDTH
+
+    max_draft_len = MTP_UNDO_WIDTH - 1
+    if not 1 <= draft_len <= max_draft_len:
+        raise ValueError(
+            f"{draft_gguf_path}: expected dspark.block_size in "
+            f"1..{max_draft_len} (verify depth 2..{MTP_UNDO_WIDTH}), got "
+            f"{draft_len}; use a DeepSeek-V4.1 DSpark drafter with "
+            f"block_size in 1..{max_draft_len} or re-convert it"
+        )
     layer_ids = tuple(
         int(i) for i in (_dspark_meta(meta, "target_layer_ids") or ())
     )
     noise_token_id = _dspark_meta(meta, "noise_token_id")
     if not layer_ids or noise_token_id is None:
         raise ValueError(
-            f"{draft_gguf_path}: dspark target_layers / noise_token_id "
-            "metadata missing"
+            f"{draft_gguf_path}: expected dspark.target_layer_ids and "
+            "dspark.noise_token_id metadata (or dflash.target_layers and "
+            "dflash.mask_token_id), found missing keys; re-run the converter "
+            "or pass a DeepSeek-V4.1 DSpark drafter GGUF"
         )
     target_args = ModelArgs.from_dict(target_config_dict)
     n_target = int(target_args.num_hidden_layers)
@@ -2475,8 +2493,9 @@ def _load_deepseek41_dspark_drafter(
         or layer_ids[-1] >= n_target
     ):
         raise ValueError(
-            f"{draft_gguf_path}: dspark target_layers {layer_ids} must be "
-            f"strictly increasing in [0, {n_target})"
+            f"{draft_gguf_path}: expected dspark.target_layer_ids strictly "
+            f"increasing in [0, {n_target}), got {layer_ids}; check that the "
+            "drafter matches this DeepSeek-V4.1 target or re-run the converter"
         )
 
     n_exp = read_int(meta, "dflash.expert_count") or target_args.n_routed_experts

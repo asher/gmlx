@@ -1959,6 +1959,7 @@ class MoEGate(nn.Module):
                 self.scoring_func == "sqrtsoftplus"
                 and self.norm_topk_prob
                 and t > 0
+                and t * self.top_k < 64
                 and logits.dtype in (mx.float16, mx.bfloat16, mx.float32)
                 and self.num_experts <= 1024
                 and 1 <= self.top_k <= min(self.num_experts, 16)

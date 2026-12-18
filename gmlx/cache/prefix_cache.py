@@ -108,11 +108,15 @@ def _owned_pair(keys: mx.array, values: mx.array):
     array. K-eq-V layers keep their single shared array.
 
     ``mx.contiguous`` can share the buffer of an input that is already
-    contiguous. That stays safe: an mlx in-place write donates only a
-    buffer nothing else shares, so a shared one is copied first, and the
-    in-place KV append (gmlx/cache/kv_append.py) writes only rows past
-    every stored view. test_restore_does_not_alias_stored_entry and
-    test_stored_entry_survives_continued_live_decode pin it."""
+    contiguous. That stays safe for two reasons: an mlx slice write donates
+    only a buffer nothing else shares, and the in-place KV append
+    (gmlx/cache/kv_append.py) writes either past ``_kv_hw`` on linear caches
+    or into a ring slot only while ``ring_owned(c, c.keys)`` holds. Because
+    ``RotatingKVCache.state`` does not drop ring ownership on read, every
+    snapshot and restore path must call ``release_ring(c)`` before exposing
+    or rebinding ring buffers so later records steps cannot overwrite a
+    stored prefix. ``test_restore_does_not_alias_stored_entry`` and
+    ``test_stored_entry_survives_continued_live_decode`` pin it."""
     k = mx.contiguous(keys)
     v = k if values is keys else mx.contiguous(values)
     return k, v

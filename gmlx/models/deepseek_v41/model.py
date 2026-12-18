@@ -38,6 +38,7 @@ from gmlx.cache.attention import (
     scaled_dot_product_attention,
 )
 from gmlx.cache.kv_cache import create_causal_mask
+from gmlx.envflags import env_auto_bool
 from gmlx.models.deepseek_v4 import model as _v4
 from gmlx.models.deepseek_v4 import rope_kernels as _rope_kernels
 from gmlx.models.deepseek_v4.cache import (
@@ -526,8 +527,8 @@ class Indexer(nn.Module):
 
     def make_keys(self, latent: mx.array, pool_rope, pool_base) -> mx.array:
         """Index keys for freshly pooled latents, rotated on the tail.
-        Stored fp16: the kq scorers read fp16 operands (exact for the
-        FP4-grid rows), so the cache needs no cast per step."""
+        Returned fp16 for the indexer key pool (which stays fp16 unless
+        GMLX_DS41_INDEXER_KV_Q8=1 packs it to 8-bit group-32)."""
         k = self.k_norm(self.wk(latent))
         k = pool_rope(k[:, None], offset=pool_base).squeeze(1)
         return _indexer_qat(k, self.training).astype(mx.float16)
@@ -838,6 +839,7 @@ def _indexer_decode_scorer(q, index_k, weights, scale, offset, ratio):
 _INDEXER_CAND: Dict[str, Optional[bool]] = {"on": None}
 _INDEXER_MAX_Q: Dict[str, Optional[int]] = {"q": None}
 _NAX_SPARSE_DECODE: Dict[str, Optional[bool]] = {"ok": None}
+_NAX_SPARSE_DECODE_WARNED: set[str] = set()
 _BATCH_POOL_GROW = 128
 # Verify submission hook (gmlx.spec.verify_submit): enabled only when a
 # drafter requests verify_one_submit in its round_levers.
@@ -845,16 +847,45 @@ _VERIFY_LAYER_HOOK = None
 _VERIFY_ON_REQUEST = True
 
 
-def _nax_sparse_decode_ok(q: mx.array) -> bool:
-    """Whether small-pool / window-only decode layers should route through
-    kq.sdpa_sparse_decode on NAX GPUs (head_dim == 512, L <= 16, fp16/bf16)."""
-    if (
-        q.shape[-1] != 512
-        or q.shape[2] > 16
-        or q.dtype not in _v4._SPARSE_KERNEL_DTYPES
-        or not _v4._sparse_kernel_ok()
-    ):
+def _choose_nax_sparse_decode(
+    override: Optional[bool], nax_avail: bool
+) -> bool:
+    """Pure decision for routing window-only and small-pool decode steps
+    through ``kq.sdpa_sparse_decode``: an explicit override wins over the
+    NAX hardware probe."""
+    if override is not None:
+        return bool(override)
+    return bool(nax_avail)
+
+
+def _nax_sparse_decode_override() -> Optional[bool]:
+    raw = os.environ.get("GMLX_DS41_NAX_SPARSE_DECODE")
+    if not raw:
+        return None
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
         return False
+    if val in ("", "auto"):
+        return None
+    if raw not in _NAX_SPARSE_DECODE_WARNED:
+        _NAX_SPARSE_DECODE_WARNED.add(raw)
+        import warnings
+
+        warnings.warn(
+            f"GMLX_DS41_NAX_SPARSE_DECODE={raw!r} is not 0, 1 or auto; using auto",
+            stacklevel=3,
+        )
+    return None
+
+
+def _nax_sparse_decode_enabled() -> bool:
+    """Whether window-only and small-pool decode steps should use
+    ``kq.sdpa_sparse_decode`` (honoring GMLX_DS41_NAX_SPARSE_DECODE=1/0)."""
+    override = _nax_sparse_decode_override()
+    if override is not None:
+        return _choose_nax_sparse_decode(override, False)
     ok = _NAX_SPARSE_DECODE["ok"]
     if ok is None:
         ok = False
@@ -865,7 +896,21 @@ def _nax_sparse_decode_ok(q: mx.array) -> bool:
         except Exception:  # noqa: BLE001
             ok = False
         _NAX_SPARSE_DECODE["ok"] = ok
-    return ok
+    return _choose_nax_sparse_decode(None, ok)
+
+
+def _nax_sparse_decode_ok(q: mx.array) -> bool:
+    """Whether small-pool and window-only decode layers should route through
+    kq.sdpa_sparse_decode (head_dim == 512, L <= 16, fp16/bf16). Defaults to
+    NAX GPUs; GMLX_DS41_NAX_SPARSE_DECODE=1/0 forces the route on or off."""
+    if (
+        q.shape[-1] != 512
+        or q.shape[2] > 16
+        or q.dtype not in _v4._SPARSE_KERNEL_DTYPES
+        or not _v4._sparse_kernel_ok()
+    ):
+        return False
+    return _nax_sparse_decode_enabled()
 
 
 def _seal_ring_own(local_cache, out: mx.array) -> None:
@@ -878,8 +923,7 @@ def _seal_ring_own(local_cache, out: mx.array) -> None:
 
 
 def _indexer_decode_max_q() -> int:
-    """Widest query block supported by kq.dsa_indexer_score_decode (8 on
-    current mlx-kquant, 4 on older builds)."""
+    """Return 8 when mlx-kquant exports the ql8 decode scorer, else 4."""
     q = _INDEXER_MAX_Q["q"]
     if q is None:
         q = 4
@@ -2580,28 +2624,26 @@ class Model(nn.Module):
 
         args = self.args
         first_engram = args.engram_layer_ids[:1]
+        idx_q8 = env_auto_bool("GMLX_DS41_INDEXER_KV_Q8")
         caches = []
         for idx in range(args.num_hidden_layers):
             slots = [RotatingKVCache(max_size=args.sliding_window)]
             if idx in args.kv_source_layers:
                 ratio = args.compress_ratios[idx]
                 # The latent pool rests in the FP4 form the QAT lands its rows
-                # on when the sparse kernels read it directly (exact, ~3.6x
-                # smaller). The indexer key pool stays fp16 by default and
-                # packs to 8-bit group-32 under load.kv_bits / --kv-bits or
-                # GMLX_DS41_INDEXER_KV_Q8=1 (0 forces fp16).
+                # on when the sparse kernels read it directly. The indexer key
+                # pool stays fp16 by default (including under --kv-bits) so
+                # decode does not dequantize every pooled row per step;
+                # GMLX_DS41_INDEXER_KV_Q8=1 opts in to 8-bit group-32 storage.
                 pool = DS4PoolingCache(ratio, batch_prefill=True)
                 if _qat_enabled() and _v4._pool_fp4_ok():
                     pool.pack_fp4()
                 idx_pool = DS4PoolingCache(ratio, batch_prefill=True)
-                raw_idx_q8 = os.environ.get("GMLX_DS41_INDEXER_KV_Q8", "").strip()
-                if raw_idx_q8 == "1":
+                if idx_q8 is True:
                     idx_pool.fixed_quant = (32, 8)
                     idx_pool.quantize_storage(group_size=32, bits=8)
-                elif raw_idx_q8 == "0":
-                    idx_pool.quantizable = False
                 else:
-                    idx_pool.fixed_quant = (32, 8)
+                    idx_pool.quantizable = False
                 slots += [pool, idx_pool]
             if idx in first_engram:
                 slots.append(ArraysCache(1))

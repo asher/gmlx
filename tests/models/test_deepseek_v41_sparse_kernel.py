@@ -453,18 +453,47 @@ def test_batched_left_padded_prefill_skips_sparse_prefill_kernel(monkeypatch):
     assert calls == []
 
 
+def test_nax_sparse_decode_force_switch(monkeypatch):
+    """_choose_nax_sparse_decode and GMLX_DS41_NAX_SPARSE_DECODE let any Mac
+    force window-only / small-pool sdpa_sparse_decode on or off."""
+    from gmlx.models.deepseek_v41 import model as dm
+
+    assert dm._choose_nax_sparse_decode(None, False) is False
+    assert dm._choose_nax_sparse_decode(None, True) is True
+    assert dm._choose_nax_sparse_decode(True, False) is True
+    assert dm._choose_nax_sparse_decode(False, True) is False
+
+    _reset(monkeypatch)
+    monkeypatch.setitem(v4._SPARSE_KERNEL, "on", True)
+    q = mx.zeros((1, 4, 1, 512), dtype=mx.bfloat16)
+
+    monkeypatch.setitem(dm._NAX_SPARSE_DECODE, "ok", False)
+    monkeypatch.delenv("GMLX_DS41_NAX_SPARSE_DECODE", raising=False)
+    assert dm._nax_sparse_decode_ok(q) is False
+    monkeypatch.setenv("GMLX_DS41_NAX_SPARSE_DECODE", "1")
+    assert dm._nax_sparse_decode_ok(q) is True
+
+    monkeypatch.setitem(dm._NAX_SPARSE_DECODE, "ok", True)
+    monkeypatch.setenv("GMLX_DS41_NAX_SPARSE_DECODE", "0")
+    assert dm._nax_sparse_decode_ok(q) is False
+    assert dm._nax_sparse_decode_enabled() is False
+    monkeypatch.delenv("GMLX_DS41_NAX_SPARSE_DECODE", raising=False)
+    assert dm._nax_sparse_decode_ok(q) is True
+    assert dm._nax_sparse_decode_enabled() is True
+
+
 @pytest.mark.skipif(
     mx.default_device() != mx.gpu or not mx.metal.is_available(),
-    reason="Metal-only NAX decode test",
+    reason="Metal-only sparse decode test",
 )
 @pytest.mark.parametrize("B", [1, 2])
 def test_decode_window_only_and_small_pool_take_sparse_kernel(monkeypatch, B):
-    """On NAX GPUs with head_dim == 512, window-only and small-pool decode
-    steps (both B=1 and staggered B=2) route through sdpa_sparse_decode and
-    match the dense SDPA fallback."""
+    """With head_dim == 512, window-only and small-pool decode steps (both B=1
+    and staggered B=2) route through sdpa_sparse_decode when forced on via
+    GMLX_DS41_NAX_SPARSE_DECODE=1 and match the dense SDPA fallback."""
     kq = pytest.importorskip("mlx_kquant")
-    if not (hasattr(kq, "nax_available") and kq.nax_available()):
-        pytest.skip("NAX GPU required")
+    if not hasattr(kq, "sdpa_sparse_decode"):
+        pytest.skip("mlx-kquant lacks sdpa_sparse_decode")
     from mlx.utils import tree_map
 
     from gmlx.models.deepseek_v41 import model as dm
@@ -490,7 +519,9 @@ def test_decode_window_only_and_small_pool_take_sparse_kernel(monkeypatch, B):
     monkeypatch.setitem(dm._NAX_SPARSE_DECODE, "ok", None)
 
     def run_decode(use_nax_small: bool):
-        monkeypatch.setitem(dm._NAX_SPARSE_DECODE, "ok", use_nax_small)
+        monkeypatch.setenv(
+            "GMLX_DS41_NAX_SPARSE_DECODE", "1" if use_nax_small else "0"
+        )
         per_seq = []
         for b in range(B):
             c = model.make_cache()

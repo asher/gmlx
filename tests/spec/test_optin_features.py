@@ -174,45 +174,45 @@ def test_optin_typical_accept_default_off_and_on(monkeypatch):
     assert acc1_on < 15, f"expected low-prob tok 3 mostly rejected, got {acc1_on}"
 
 
-def test_indexer_kv_q8_auto_arms_with_kv_bits_and_respects_override(monkeypatch):
-    """Unset GMLX_DS41_INDEXER_KV_Q8 keeps fp16 by default, auto-arms 8-bit
-    group-32 when load.kv_bits runs (even at kv_bits=4), and honors explicit
-    GMLX_DS41_INDEXER_KV_Q8=0 opt-out and =1 batch round-trip."""
+def test_indexer_kv_q8_stays_fp16_under_kv_bits_and_respects_optin(monkeypatch):
+    """Unset, 0, off, and false keep idx_pool fp16 even under kv_bits;
+    GMLX_DS41_INDEXER_KV_Q8=1 (or true/on) opts in to 8-bit group-32 and
+    survives batch round-trip; malformed values warn and keep fp16."""
     args = _mini_ds41_args()
     lm = DS41LM(args)
 
-    # Unset + no kv_bits: stays fp16
-    monkeypatch.delenv("GMLX_DS41_INDEXER_KV_Q8", raising=False)
-    c_plain = lm.make_cache()
-    idx_plain = c_plain[1][2]
-    assert not idx_plain.is_quantized
-    assert idx_plain.fixed_quant == (32, 8)
+    # Unset and false words keep fp16 even when load.kv_bits arms the stack
+    for raw in (None, "0", "false", "off"):
+        if raw is None:
+            monkeypatch.delenv("GMLX_DS41_INDEXER_KV_Q8", raising=False)
+        else:
+            monkeypatch.setenv("GMLX_DS41_INDEXER_KV_Q8", raw)
+        c = lm.make_cache()
+        idx_c = c[1][2]
+        assert not idx_c.is_quantized
+        assert not idx_c.quantizable
+        pol = resolve_kv_quant_policy(c, kv_bits=8, kv_group_size=64, mode="single")
+        arm_stack(c, pol, hold=False)
+        assert not idx_c.is_quantized
 
-    # Unset + kv_bits=4: arm_stack arms idx_pool at (32, 8), never 4-bit
-    c_kv4 = lm.make_cache()
-    pol = resolve_kv_quant_policy(c_kv4, kv_bits=4, kv_group_size=64, mode="single")
-    arm_stack(c_kv4, pol, hold=False)
-    idx_kv4 = c_kv4[1][2]
-    assert idx_kv4.is_quantized
-    assert idx_kv4._qbits == 8 and idx_kv4._qgroup == 32
+    # Malformed value warns and keeps fp16
+    monkeypatch.setenv("GMLX_DS41_INDEXER_KV_Q8", "bogus")
+    with pytest.warns(UserWarning, match="GMLX_DS41_INDEXER_KV_Q8"):
+        c_bad = lm.make_cache()
+    assert not c_bad[1][2].is_quantized
 
-    # Explicit =0 opts out even under kv_bits=8
-    monkeypatch.setenv("GMLX_DS41_INDEXER_KV_Q8", "0")
-    c_optout = lm.make_cache()
-    pol8 = resolve_kv_quant_policy(c_optout, kv_bits=8, kv_group_size=64, mode="single")
-    arm_stack(c_optout, pol8, hold=False)
-    assert not c_optout[1][2].is_quantized
-
-    # Explicit =1 preserves 8-bit group-32 across to_batch -> extract
-    monkeypatch.setenv("GMLX_DS41_INDEXER_KV_Q8", "1")
-    c_q8 = lm.make_cache()
-    idx_q8 = c_q8[1][2]
-    assert idx_q8.fixed_quant == (32, 8)
-    bc = idx_q8.to_batch([0])
-    extracted = bc.extract(0)
-    assert extracted.is_quantized
-    assert extracted._qbits == 8 and extracted._qgroup == 32
-    assert extracted.fixed_quant == (32, 8)
+    # Explicit =1 / true arms 8-bit group-32 and preserves it across to_batch -> extract
+    for raw in ("1", "true", "on"):
+        monkeypatch.setenv("GMLX_DS41_INDEXER_KV_Q8", raw)
+        c_q8 = lm.make_cache()
+        idx_q8 = c_q8[1][2]
+        assert idx_q8.is_quantized
+        assert idx_q8.fixed_quant == (32, 8)
+        bc = idx_q8.to_batch([0])
+        extracted = bc.extract(0)
+        assert extracted.is_quantized
+        assert extracted._qbits == 8 and extracted._qgroup == 32
+        assert extracted.fixed_quant == (32, 8)
 
 
 def test_indexer_fixed_quant_batch_merge_extend_repack_and_apc(tmp_path):
@@ -372,3 +372,32 @@ def test_typical_accept_precedence_and_drafter_stamp(monkeypatch):
                 set_typical_accept(bad)
     finally:
         set_typical_accept(None)
+
+
+def test_malformed_spec_env_vars_warn_once(monkeypatch, caplog):
+    """Malformed GMLX_SPEC_TYPICAL_ACCEPT and GMLX_MTP_DRAFT_SHARP each log
+    one warning instead of silently dropping or flooding every round."""
+    import logging
+
+    import gmlx.spec.speculative as spec
+
+    monkeypatch.setattr(spec, "_TYPICAL_ACCEPT_WARNED", set())
+    monkeypatch.setattr(spec, "_STOCH_DRAFT_CACHE", {})
+
+    with caplog.at_level(logging.WARNING, logger="gmlx.spec.speculative"):
+        monkeypatch.setenv("GMLX_SPEC_TYPICAL_ACCEPT", "0")
+        assert _typical_accept_eps() == 0.0
+        assert not caplog.records
+
+        monkeypatch.setenv("GMLX_SPEC_TYPICAL_ACCEPT", "1.5")
+        assert _typical_accept_eps() == 0.0
+        assert _typical_accept_eps() == 0.0
+        typ_warns = [r for r in caplog.records if "GMLX_SPEC_TYPICAL_ACCEPT" in r.message]
+        assert len(typ_warns) == 1
+
+        monkeypatch.setenv("GMLX_MTP_DRAFT_SHARP", "0:20:0.95")
+        cfg1 = spec._stoch_draft_cfg()
+        cfg2 = spec._stoch_draft_cfg()
+        assert cfg1 == cfg2 == spec._STOCH_DRAFT_DEFAULT
+        sharp_warns = [r for r in caplog.records if "GMLX_MTP_DRAFT_SHARP" in r.message]
+        assert len(sharp_warns) == 1
