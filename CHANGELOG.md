@@ -20,6 +20,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - gmlx requires mlx 0.32.5 and mlx-kquant 0.6.0.
 - The `gmlx pull` catalog entry for DeepSeek-V4.1-Flash now tracks the 1214
   checkpoint with its vision projector and DSpark drafter.
+- DeepSeek-V4.1 single-stream decode, batched decode and DSpark speculation run
+  faster through bound direct replay, fused FFN input kernels and fused
+  attention RoPE.
 - DeepSeek-V4.1 prefill, single-stream decode, batched decode (up to 8
   requests) and DSpark speculation run faster across prompt lengths.
 - Sampled speculative decoding adapts draft sharpness to target sampling
@@ -31,6 +34,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Bound Metal sessions reopen cleanly when a thread switches its default GPU
+  stream.
 - Auto buffer-cache sizing now excludes disk-offloaded lookup tables such as
   DeepSeek-V4.1 engram tables from resident weight bytes.
 - Deep concurrent speculative batches on DeepSeek-V4.1 no longer over-estimate

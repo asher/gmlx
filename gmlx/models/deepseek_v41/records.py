@@ -26,9 +26,11 @@ from __future__ import annotations
 import operator
 
 import mlx.core as mx
+import numpy as np
 
 from gmlx.envflags import env_bool, env_int
 from gmlx.models.deepseek_v4.hyper_connection import hc_expand_m1
+from gmlx.models.deepseek_v41 import ffn_in_kernel as _ffn_in
 from gmlx.models.kq_levers import (
     RecordTable,
     has_lora,
@@ -52,6 +54,8 @@ STATS = {
     "built": 0,
     "plain": 0,
     "whole_steps": 0,
+    "bound_steps": 0,
+    "bound_chains": 0,
 }
 DIRECT_ONLY = [True]
 LEVEL = 1
@@ -349,6 +353,19 @@ def _refused(kq, segs: dict, name, rec) -> bool:
     return False
 
 
+def _bound_enabled() -> bool:
+    """Whether DeepSeek-V4.1 records run on kq bound sessions."""
+    return env_bool("GMLX_DS41_BOUND", True)
+
+
+def _vb_mod():
+    if not _bound_enabled():
+        return None
+    from gmlx.models.qwen4_exp import verify_bound as _vb
+
+    return _vb
+
+
 def _record_raw(
     ins: list,
     outs: list,
@@ -363,6 +380,9 @@ def _record_raw(
         return None
     lever_cache_on()
     kw = {"direct": True, "level": LEVEL}
+    vb = _vb_mod()
+    if vb is not None:
+        kw.update(vb.record_kw())
     if params_idx >= 0:
         kw["params"] = params_idx
         kw["param_ranges"] = param_ranges or []
@@ -379,7 +399,7 @@ def _record_raw(
     return (handle,)
 
 
-def _segment(segs: dict, name, ins: list, build, epoch: int) -> list:
+def _segment(segs: dict, name, ins: list, build, epoch: int, vb=None) -> list:
     if epoch != _EPOCH[0]:
         STATS["built"] += 1
         return build(*ins)
@@ -390,14 +410,26 @@ def _segment(segs: dict, name, ins: list, build, epoch: int) -> list:
 
             if _refused(kq, segs, name, rec):
                 STATS["built"] += 1
+                if vb is not None and vb.live:
+                    vb.flush()
                 return build(*ins)
         STATS["replayed"] += 1
-        return replay_graph(rec, ins)
+        b0 = vb.bound if (vb is not None and vb.live) else -1
+        res = replay_graph(rec, ins, vb=vb)
+        if b0 >= 0 and vb.bound > b0:
+            STATS["bound_steps"] += 1
+        return res
+    if vb is not None and vb.live:
+        vb.flush()
     outs = build(*ins)
     if rec is None:
         made = None
         if _HELD[0] < _max_handles():
-            made = record_graph(ins, outs, DIRECT_ONLY[0], LEVEL)
+            vbm = _vb_mod()
+            bound_kw = bool(vbm is not None and vbm.record_kw())
+            made = record_graph(
+                ins, outs, DIRECT_ONLY[0], LEVEL, bound=bound_kw
+            )
         if made is None:
             segs[name] = "built"
         else:
@@ -436,6 +468,115 @@ def _pool_backing(streams):
     return None
 
 
+def _run_ffn_step(layer, x, hp, apost, acomb, apre):
+    """Run lagged FFN HC + FFN norm + MoE, using the fused FFN-in Metal kernel
+    when eligible and falling back to separate HC + MoE otherwise."""
+    if _ffn_in.ffn_in_fused_ok(layer, x, hp, apost, acomb, apre):
+        h_mid, x_ffn, fpre, fpost, fcomb, inds, scores = (
+            _ffn_in.run_ffn_in_fused(layer, x, hp, apost, acomb, apre)
+        )
+        y = layer.ffn._routed(x_ffn, inds, scores)
+        y = layer.ffn._with_shared(x_ffn, y, scores)
+        return h_mid, y, fpre, fpost, fcomb
+    h_mid, (x_ffn, fpre, fpost, fcomb) = layer.ffn_hc.fused_lag_expand(
+        (x, hp, apost, acomb), layer.ffn_norm.weight, apre
+    )
+    y = layer.ffn(x_ffn, None, None)
+    return h_mid, y, fpre, fpost, fcomb
+
+
+_SDPA_ROPE_CAP: list = [None]
+
+
+def _sdpa_rope_supported() -> bool:
+    if _SDPA_ROPE_CAP[0] is None:
+        import mlx_kquant as kq
+
+        doc = getattr(getattr(kq, "sdpa_sparse_decode", None), "__doc__", "") or ""
+        _SDPA_ROPE_CAP[0] = "rope_freqs" in doc and "o_groups" in doc
+    return bool(_SDPA_ROPE_CAP[0])
+
+
+def _sdpa_rope_ok_attn(attn, B: int, L: int) -> bool:
+    """True when fused Q tail-RoPE + O inv-tail-RoPE + grouped store inside
+    ``kq.sdpa_sparse_decode`` is eligible for ``attn`` at shape ``(B, L)``."""
+    if (
+        B < 1
+        or not (1 <= L <= 16)
+        or mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
+        or not env_bool("GMLX_DS41_SDPA_ROPE", True)
+        or not env_bool("GMLX_DS4_ROPE_KERNELS", True)
+        or not _sdpa_rope_supported()
+    ):
+        return False
+    from gmlx.models.deepseek_v4 import model as _v4
+
+    if not _v4._sparse_kernel_ok():
+        return False
+    rope = attn.rope
+    rdims = int(getattr(rope, "dims", 0) or 0)
+    return (
+        not attn.training
+        and hasattr(rope, "tail_freqs")
+        and not getattr(rope, "traditional", False)
+        and rdims > 0
+        and attn.o_groups > 0
+        and attn.n_heads % attn.o_groups == 0
+        and attn.n_heads > attn.o_groups
+        and attn.head_dim in (128, 256, 512)
+        and (attn.head_dim - rdims) >= 0
+        and (attn.head_dim - rdims) % 8 == 0
+    )
+
+
+def _sdpa_rope_ok(layer, B: int, L: int) -> bool:
+    """True when fused Q tail-RoPE + O inv-tail-RoPE + grouped store inside
+    ``kq.sdpa_sparse_decode`` is eligible for ``layer`` at shape ``(B, L)``."""
+    return _sdpa_rope_ok_attn(layer.attn, B, L)
+
+
+_WHOLE_DEPS: list = [None]
+
+
+def _whole_deps():
+    deps = _WHOLE_DEPS[0]
+    if deps is None:
+        from gmlx.cache.host_rows import shift_host_row
+        from gmlx.cache.kv_append import mark_ring_own, release_ring, ring_owned
+        from gmlx.cache.kv_cache import (
+            BatchRotatingKVCache,
+            MTP_UNDO_WIDTH,
+            RotatingKVCache,
+            _ROTATING_UNDO_FIELDS,
+            _UNDO_ARMED,
+            _rows_unpadded,
+            _sliding_notrim,
+            _stash_value,
+        )
+        from gmlx.models.deepseek_v4 import model as _v4
+        from gmlx.models.deepseek_v41 import model as dm
+
+        deps = (
+            ring_owned,
+            mark_ring_own,
+            release_ring,
+            shift_host_row,
+            RotatingKVCache,
+            BatchRotatingKVCache,
+            _rows_unpadded,
+            _sliding_notrim,
+            MTP_UNDO_WIDTH,
+            _ROTATING_UNDO_FIELDS,
+            _UNDO_ARMED,
+            _stash_value,
+            _v4,
+            dm,
+        )
+        _WHOLE_DEPS[0] = deps
+    return deps
+
+
 def _whole_layer_plan(
     i: int,
     layer,
@@ -444,23 +585,33 @@ def _whole_layer_plan(
     L: int,
     h_dtype,
     mask,
+    offset,
     local_cache,
     streams,
     engram: bool,
     engram_rows,
     engram_mask,
     want_cap: bool,
+    small_pool_cache: dict,
+    deps,
 ):
     """Build a whole-layer step descriptor for non-source layer ``i``, or None."""
-    from gmlx.cache.kv_append import ring_owned
-    from gmlx.cache.kv_cache import (
-        BatchRotatingKVCache,
+    (
+        ring_owned,
+        _,
+        _,
+        _,
         RotatingKVCache,
+        BatchRotatingKVCache,
         _rows_unpadded,
         _sliding_notrim,
-    )
-    from gmlx.models.deepseek_v4 import model as _v4
-    from gmlx.models.deepseek_v41 import model as dm
+        _,
+        _,
+        _,
+        _,
+        _v4,
+        dm,
+    ) = deps
 
     if layer.attn.is_kv_source or layer.attn.is_index_source:
         return None
@@ -482,6 +633,8 @@ def _whole_layer_plan(
     ):
         return None
 
+    win_mask = None
+    cap_key = max_sz
     if L == 1:
         # In-place kv_append mutates the ring buffer, so require sealed
         # exclusive ring ownership (identity-checked via WeakKeyDictionary)
@@ -537,6 +690,7 @@ def _whole_layer_plan(
             # verify step reuses one tape and plan declines stay side-effect-free.
             keys = mx.contiguous(keys[..., -max_sz:, :])
         slot = -1
+        win_mask = mask
         kv_mode = "concat"
 
     # Determine attention core mode.
@@ -566,6 +720,45 @@ def _whole_layer_plan(
             pool_buf = pool_scales = topk = smask = None
             pool_cap = 0
         elif (
+            1 <= plen <= layer.attn.index_topk
+            and _win_nax_ok()
+            and layer.attn.head_dim in _v4._SPARSE_KERNEL_DIMS
+            and h_dtype in _v4._SPARSE_KERNEL_DTYPES
+            and _v4._sparse_kernel_ok()
+        ):
+            bk = _pool_backing(streams)
+            if bk is None:
+                return None
+            pool_buf, pool_scales, pool_cap = bk
+            k_pad = min(
+                int(layer.attn.index_topk),
+                1 << max(6, (plen - 1).bit_length()),
+            )
+            ckey = (id(pooled), plen, k_pad, B, L, streams.ratio)
+            cached = small_pool_cache.get(ckey)
+            if cached is not None:
+                topk, smask = cached
+            else:
+                pmask = dm._pool_mask(
+                    streams.pool_cache, plen, L, offset, streams.ratio
+                )
+                ar_np = np.arange(k_pad, dtype=np.int32)
+                tk_np = np.broadcast_to(
+                    np.minimum(ar_np, plen - 1)[None, None, :], (B, L, k_pad)
+                ).copy()
+                tk = mx.array(tk_np)
+                if pmask is None:
+                    val_np = np.broadcast_to(
+                        (ar_np < plen)[None, None, None, :], (B, 1, L, k_pad)
+                    ).copy()
+                    smask = mx.array(val_np)
+                else:
+                    valid = mx.array((ar_np < plen)[None, None, :])
+                    smask = mx.contiguous((valid & pmask.sparse(tk))[:, None, :, :])
+                topk = tk
+                small_pool_cache[ckey] = (topk, smask)
+            attn_mode = "sparse"
+        elif (
             plen > layer.attn.index_topk
             and streams.topk is not None
             and layer.attn.head_dim in _v4._SPARSE_KERNEL_DIMS
@@ -591,7 +784,7 @@ def _whole_layer_plan(
         prev,
         kv_mode,
         slot,
-        max_sz,
+        cap_key,
         attn_mode,
         local_cache,
         keys,
@@ -603,48 +796,56 @@ def _whole_layer_plan(
         engram,
         engram_rows,
         want_cap,
+        win_mask,
     )
 
 
-def _whole_key(plan, carry_present: bool) -> tuple:
+def _whole_key(
+    plan, carry_present: bool, prev_grouped: bool = False, out_grouped: bool = False
+) -> tuple:
     (
         i,
         _,
         _,
         kv_mode,
         _,
-        max_sz,
+        cap_key,
         attn_mode,
         _,
         _,
         _,
         pool_scales,
         pool_cap,
-        _,
+        topk,
         smask,
         engram,
         _,
         want_cap,
+        _,
     ) = plan
+    k_sel = int(topk.shape[-1]) if topk is not None else 0
     return (
         "whole" if carry_present else "whole0",
         i,
         kv_mode,
-        max_sz,
+        cap_key,
         attn_mode,
         pool_cap,
+        k_sel,
         pool_scales is not None,
         smask is not None,
         engram,
         want_cap,
+        prev_grouped,
+        out_grouped,
     )
 
 
 def _evict_stale_pool_caps(segs: dict, rec_key: tuple) -> None:
-    """Release older whole-layer records for the same layer when pool_cap grew."""
+    """Release older whole-layer records for the same layer when pool_cap or k_sel grew."""
     tag, layer_i = rec_key[0], rec_key[1]
-    cap = rec_key[5]
-    if cap <= 0:
+    cap, k_sel = rec_key[5], rec_key[6]
+    if cap <= 0 and k_sel <= 0:
         return
     import mlx_kquant as kq
 
@@ -656,9 +857,11 @@ def _evict_stale_pool_caps(segs: dict, rec_key: tuple) -> None:
         and k[0] == tag
         and k[1] == layer_i
         and k[2:5] == rec_key[2:5]
-        and k[5] > 0
-        and k[5] != cap
-        and k[6:] == rec_key[6:]
+        and k[7:] == rec_key[7:]
+        and (
+            (cap > 0 and k[5] > 0 and k[5] != cap)
+            or (k_sel > 0 and k[6] > 0 and k[6] != k_sel)
+        )
     ]
     for k in stale:
         rec = segs.pop(k, None)
@@ -668,11 +871,49 @@ def _evict_stale_pool_caps(segs: dict, rec_key: tuple) -> None:
             _HELD[0] -= 1
 
 
+def _whole_extras(plan, at: mx.array, mask) -> list:
+    """Fast extra-input list for a warmed whole-layer replay (no closure or
+    import allocations)."""
+    kv_mode = plan[3]
+    slot = plan[4]
+    attn_mode = plan[6]
+    keys = plan[8]
+    extras: list = [at, keys]
+    if kv_mode != "concat":
+        extras.append(_slot_param(slot))
+    else:
+        win_mask = plan[17]
+        extras.append(win_mask if win_mask is not None else mask)
+    if plan[14]:  # engram
+        extras.append(plan[15])
+    if attn_mode == "sparse":
+        extras.append(plan[9])  # pool_buf
+        ps = plan[10]
+        if ps is not None:
+            extras.append(ps)
+        extras.append(plan[12])  # topk
+        sm = plan[13]
+        if sm is not None:
+            extras.append(sm)
+    return extras
+
+
 def _build_whole_step(
-    plan, carry_present: bool, at: mx.array, mask, B: int, L: int
+    plan,
+    carry_present: bool,
+    at: mx.array,
+    mask,
+    B: int,
+    L: int,
+    *,
+    prev_grouped: bool = False,
+    prev_gf: bool = False,
+    out_grouped: bool = False,
+    out_gf: bool = False,
 ):
     """Build (extras, params_offset_in_extras, param_ranges, build_fn, n_carry_out)."""
     import mlx_kquant as kq
+    from gmlx.models.deepseek_v4 import rope_kernels as _rk
 
     (
         _,
@@ -680,45 +921,34 @@ def _build_whole_step(
         prev,
         kv_mode,
         slot,
-        max_sz,
+        cap_key,
         attn_mode,
         _,
-        keys,
-        pool_buf,
+        _,
+        _,
         pool_scales,
         _,
-        topk,
+        _,
         smask,
         engram,
-        engram_rows,
+        _,
         want_cap,
+        _,
     ) = plan
 
-    extras: list = [at, keys]
-    params_off = -1
-    param_ranges: list = []
-    if kv_mode != "concat":
-        params_off = len(extras)
-        extras.append(_slot_param(slot))
-        param_ranges = [(0, 0, max_sz - 1)]
-    else:
-        extras.append(mask)
-    if engram:
-        extras.append(engram_rows)
-    if attn_mode == "sparse":
-        extras.append(pool_buf)
-        if pool_scales is not None:
-            extras.append(pool_scales)
-        extras.append(topk)
-        if smask is not None:
-            extras.append(smask)
+    extras = _whole_extras(plan, at, mask)
+    params_off = 2 if kv_mode != "concat" else -1
+    param_ranges = [(0, 0, cap_key - 1)] if kv_mode != "concat" else []
 
-    sinks = layer.attn.attn_sink
     scale = layer.attn.scale
     has_ps = pool_scales is not None
     has_sm = smask is not None
+    has_win_mask = kv_mode == "concat"
+    rope_freqs = layer.attn.rope.tail_freqs(inverse=False) if out_grouped else None
+    o_groups = layer.attn.o_groups if out_grouped else 0
+    _cached_sink = layer.attn._cached_sink
 
-    def _run_attn_core(q, kv_new, p_arg, m_arg, sp_args):
+    def _run_attn_core(q, kv_new, p_arg, m_arg, sp_args, at_in):
         if kv_mode != "concat":
             kv_use = kq.kv_append(
                 kv_new[0], kv_new[1], slot, params=p_arg, offset_slot=0
@@ -728,9 +958,20 @@ def _build_whole_step(
             kv_use = mx.concatenate(
                 [kv_new[0][..., 1:, :], kv_new[1]], axis=2
             )
-            new_keys = mx.contiguous(kv_use[..., -max_sz:, :])
+            new_keys = mx.contiguous(kv_use[..., -cap_key:, :])
             kv_out = (new_keys, kv_new[1])
-        snk = sinks.astype(q.dtype)
+        snk = _cached_sink(q.dtype)
+        rkw = {}
+        if out_grouped:
+            rkw = {
+                "rope_freqs": rope_freqs,
+                "rope_offsets": _rk._offset_vec(
+                    at_in, B, layer.attn.rope.freq_scale
+                ),
+                "rope_o_inv": True,
+                "o_groups": o_groups,
+                "o_group_first": out_gf,
+            }
         if attn_mode == "win":
             ep, ei = _win_empty(B, L, layer.attn.head_dim, q.dtype)
             raw = kq.sdpa_sparse_decode(
@@ -740,7 +981,8 @@ def _build_whole_step(
                 ei,
                 scale,
                 sinks=snk,
-                win_mask=None if kv_mode != "concat" else m_arg,
+                win_mask=m_arg if has_win_mask else None,
+                **rkw,
             )
         else:
             j = 0
@@ -759,9 +1001,10 @@ def _build_whole_step(
                 tk,
                 scale,
                 sinks=snk,
-                win_mask=None if kv_mode != "concat" else m_arg,
+                win_mask=m_arg if has_win_mask else None,
                 sel_mask=sm,
                 pool_scales=ps,
+                **rkw,
             )
         return raw, kv_out
 
@@ -797,11 +1040,14 @@ def _build_whole_step(
                 h_next, mixes_raw, ssq, layer.attn_norm.weight, p_in
             )
         elif engram:
-            x = prev.attn.epilogue(raw_p, at_in)
-            h_mid, (x_ffn, fpre, fpost, fcomb) = prev.ffn_hc.fused_lag_expand(
-                (x, hp, apost, acomb), prev.ffn_norm.weight, apre
+            x = (
+                prev.attn.epilogue_grouped(raw_p, B, L, group_first=prev_gf)
+                if prev_grouped
+                else prev.attn.epilogue(raw_p, at_in)
             )
-            y = prev.ffn(x_ffn, None, None)
+            h_mid, y, fpre, fpost, fcomb = _run_ffn_step(
+                prev, x, hp, apost, acomb, apre
+            )
             h_pre = hc_expand_m1(y, h_mid, fpost, fcomb)
             h_next = layer.engram(h_pre, None, None, rows=erows)
             mixes_raw, ssq = layer.attn_hc.front_m1(h_next)
@@ -809,19 +1055,26 @@ def _build_whole_step(
                 h_next, mixes_raw, ssq, layer.attn_norm.weight, fpre
             )
         else:
-            x = prev.attn.epilogue(raw_p, at_in)
-            h_mid, (x_ffn, fpre, fpost, fcomb) = prev.ffn_hc.fused_lag_expand(
-                (x, hp, apost, acomb), prev.ffn_norm.weight, apre
+            x = (
+                prev.attn.epilogue_grouped(raw_p, B, L, group_first=prev_gf)
+                if prev_grouped
+                else prev.attn.epilogue(raw_p, at_in)
             )
-            y = prev.ffn(x_ffn, None, None)
+            h_mid, y, fpre, fpost, fcomb = _run_ffn_step(
+                prev, x, hp, apost, acomb, apre
+            )
             h_next, (x_attn, npre, npost, ncomb) = (
                 layer.attn_hc.fused_lag_expand(
                     (y, h_mid, fpost, fcomb), layer.attn_norm.weight, fpre
                 )
             )
 
-        q, kv = layer.attn.front(x_attn, at_in, want_indexer=False)
-        raw, kv_out = _run_attn_core(q, (old_k, kv), p_arg, m_arg, sp_args)
+        q, kv = layer.attn.front(
+            x_attn, at_in, want_indexer=False, raw_q=out_grouped
+        )
+        raw, kv_out = _run_attn_core(
+            q, (old_k, kv), p_arg, m_arg, sp_args, at_in
+        )
         outs = [raw, h_next, npre, npost, ncomb, *kv_out]
         if want_cap:
             outs.append(_hc_mean_4(h_next))
@@ -831,17 +1084,25 @@ def _build_whole_step(
 
 
 def _commit_whole_cache_meta(
-    plan, step_outs: list, L: int, captures, *, raw_out: mx.array, fused: bool
+    plan, step_outs: list, L: int, captures, *, raw_out: mx.array, fused: bool, deps
 ) -> None:
     """Apply host-side RotatingKVCache / BatchRotatingKVCache metadata updates."""
-    from gmlx.cache.host_rows import shift_host_row
-    from gmlx.cache.kv_append import mark_ring_own, release_ring
-    from gmlx.cache.kv_cache import (
+    (
+        _,
+        mark_ring_own,
+        release_ring,
+        shift_host_row,
+        _,
+        _,
+        _,
+        _,
         MTP_UNDO_WIDTH,
         _ROTATING_UNDO_FIELDS,
         _UNDO_ARMED,
         _stash_value,
-    )
+        _,
+        _,
+    ) = deps
 
     (
         i,
@@ -861,6 +1122,7 @@ def _commit_whole_cache_meta(
         _,
         _,
         want_cap,
+        _,
     ) = plan
 
     if kv_mode == "kv_append_1":
@@ -971,7 +1233,15 @@ def run(
     if controls_on(dicts):
         return None
     need_idx = _need_indexer(model, cache, L)
-    key = (B, L, h.dtype, row_ids is not None, at.ndim, need_idx)
+    key = (
+        B,
+        L,
+        h.dtype,
+        row_ids is not None,
+        at.ndim,
+        repr(mx.default_stream(mx.gpu)),
+        need_idx,
+    )
     segs = table.get(key)
     if segs is None:
         table[key] = "plain" if any(map(has_lora, layers)) else False
@@ -1063,213 +1333,415 @@ def _walk(
     cap_set = set(capture_layers) if capture_layers is not None else ()
     captures = {} if cap_set else None
     carry = None
+    carry_grouped = False
+    carry_gf = False
 
     whole_on = (
-        _whole_enabled() and DIRECT_ONLY[0] and hook is None and epoch == _EPOCH[0]
+        _whole_enabled() and DIRECT_ONLY[0] and epoch == _EPOCH[0]
     )
+    small_pool_cache: dict = {}
+    deps = _whole_deps() if whole_on else None
     kq = None
     if whole_on:
         import mlx_kquant as kq
 
-    for i, layer in enumerate(layers):
-        prev = layers[i - 1] if i else None
-        engram = layer.engram is not None and row_ids is not None
+    vbm = _vb_mod()
+    vb = None
+    if vbm is not None and L == 1 and not cap_set:
+        vb = vbm.begin_decode(B)
 
-        if whole_on:
-            erows = (
-                _resolve_engram_rows(
-                    model, layer, i, row_ids, slot_rows, layer_rows, shared_box
-                )
-                if engram
-                else None
+    def _plan_at(idx: int):
+        lyr = layers[idx]
+        prv = layers[idx - 1] if idx else None
+        eng = lyr.engram is not None and row_ids is not None
+        er = (
+            _resolve_engram_rows(
+                model, lyr, idx, row_ids, slot_rows, layer_rows, shared_box
             )
-            caches_w = model._split_cache(i, cache[i], CacheList)
-            plan = _whole_layer_plan(
-                i,
-                layer,
-                prev,
-                B,
-                L,
-                h.dtype,
-                mask,
-                caches_w[0],
-                streams,
-                engram,
-                erows,
-                engram_mask,
-                i in cap_set,
-            )
-            if plan is not None:
-                c_pres = carry is not None
-                rkey = _whole_key(plan, c_pres)
-                rec = segs.get(rkey)
-                if isinstance(rec, tuple) and rec[0] not in _CHECKED:
-                    if _refused(kq, segs, rkey, rec):
-                        rec = "built"
-                if rec != "built":
-                    extras, p_off, p_rng, build_fn, _ = _build_whole_step(
-                        plan, c_pres, at, mask, B, L
+            if eng
+            else None
+        )
+        cw = model._split_cache(idx, cache[idx], CacheList)
+        return _whole_layer_plan(
+            idx,
+            lyr,
+            prv,
+            B,
+            L,
+            h.dtype,
+            mask,
+            offset,
+            cw[0],
+            streams,
+            eng,
+            er,
+            engram_mask,
+            idx in cap_set,
+            small_pool_cache,
+            deps,
+        )
+
+    try:
+        i = 0
+        while i < n_layers:
+            if (
+                whole_on
+                and vb is not None
+                and vb.live
+                and hasattr(kq, "bound_call_chain")
+            ):
+                # Batch consecutive warmed whole-layer records into one
+                # GIL-released bound_call_chain call.
+                handles: list = []
+                step_extras: list = []
+                out_carry_counts: list = []
+                commit_before: list = []
+                plans: list = []
+                pl_grps: list = []
+                pl_gfs: list = []
+                cur_grp = carry_grouped
+                j = i
+                while j < n_layers:
+                    pl = _plan_at(j)
+                    if pl is None:
+                        break
+                    cp = (carry is not None) if j == i else True
+                    og = _sdpa_rope_ok(pl[1], B, L)
+                    ogf = og and B > 1 and hasattr(pl[1].attn.wo_a, "call_folded")
+                    rk = _whole_key(pl, cp, cur_grp, og)
+                    rc_rec = segs.get(rk)
+                    if not isinstance(rc_rec, tuple):
+                        break
+                    if rc_rec[0] not in _CHECKED and _refused(kq, segs, rk, rc_rec):
+                        break
+                    handles.append(rc_rec[0])
+                    step_extras.append(_whole_extras(pl, at, mask))
+                    out_carry_counts.append(5)
+                    commit_before.append(False)
+                    plans.append(pl)
+                    pl_grps.append(og)
+                    pl_gfs.append(ogf)
+                    cur_grp = og
+                    j += 1
+                if len(handles) >= 2:
+                    init_c = list(carry) if carry is not None else [h, pre_mix]
+                    done, rc_code, new_c, all_ex = vb.call_chain(
+                        handles, init_c, step_extras, out_carry_counts, commit_before
                     )
-                    init_in = list(carry) if c_pres else [h, pre_mix]
-                    full_ins = init_in + extras
-                    if isinstance(rec, tuple):
-                        outs = kq.fused_call(rec[0], full_ins)
-                        STATS["replayed"] += 1
-                        fused = True
-                    else:
-                        outs = build_fn(*full_ins)
-                        _evict_stale_pool_caps(segs, rkey)
-                        made = None
-                        if _HELD[0] < _max_handles():
-                            p_idx = len(init_in) + p_off if p_off >= 0 else -1
-                            made = _record_raw(
-                                full_ins,
-                                outs,
-                                params_idx=p_idx,
-                                param_ranges=p_rng,
+                    if done > 0:
+                        vb.li = i + done - 1
+                        STATS["bound_chains"] += 1
+                        STATS["bound_steps"] += done
+                        for k in range(done):
+                            _commit_whole_cache_meta(
+                                plans[k],
+                                all_ex[k],
+                                L,
+                                captures,
+                                raw_out=new_c[0],
+                                fused=True,
+                                deps=deps,
                             )
-                        if made is None:
-                            segs[rkey] = "built"
-                            STATS["built"] += 1
+                            STATS["replayed"] += 1
+                            STATS["whole_steps"] += 1
+                        carry = tuple(new_c)
+                        carry_grouped = pl_grps[done - 1]
+                        carry_gf = pl_gfs[done - 1]
+                        h = carry[1]
+                        i += done
+                    if rc_code == 0:
+                        continue
+                    if rc_code not in (4, 5):
+                        vb._end(rc_code)
+
+            layer = layers[i]
+            prev = layers[i - 1] if i else None
+            engram = layer.engram is not None and row_ids is not None
+            vb_live = vb is not None and vb.live
+
+            if whole_on:
+                plan = _plan_at(i)
+                if plan is not None:
+                    c_pres = carry is not None
+                    out_grp = _sdpa_rope_ok(layer, B, L)
+                    out_gf = (
+                        out_grp
+                        and B > 1
+                        and hasattr(layer.attn.wo_a, "call_folded")
+                    )
+                    rkey = _whole_key(plan, c_pres, carry_grouped, out_grp)
+                    rec = segs.get(rkey)
+                    if isinstance(rec, tuple) and rec[0] not in _CHECKED:
+                        if _refused(kq, segs, rkey, rec):
+                            rec = "built"
+                    if rec != "built":
+                        if hook is not None and not vb_live:
+                            if carry is not None:
+                                carry = (hook(i, carry[0]),) + carry[1:]
+                            else:
+                                h = hook(i, h)
+                        init_in = list(carry) if c_pres else [h, pre_mix]
+                        if isinstance(rec, tuple):
+                            full_ins = init_in + _whole_extras(plan, at, mask)
+                            if vb_live:
+                                vb.layer(i)
+                                b0 = vb.bound
+                                outs = vb.call(rec[0], full_ins)
+                                if vb.bound > b0:
+                                    STATS["bound_steps"] += 1
+                            else:
+                                outs = kq.fused_call(rec[0], full_ins)
+                            STATS["replayed"] += 1
+                            fused = True
                         else:
-                            segs[rkey] = made
-                            _HELD[0] += 1
-                            STATS["recorded"] += 1
-                        fused = False
-                    carry = tuple(outs[:5])
-                    h = carry[1]
-                    _commit_whole_cache_meta(
-                        plan,
-                        outs[5:],
-                        L,
-                        captures,
-                        raw_out=outs[0],
-                        fused=fused,
-                    )
-                    STATS["whole_steps"] += 1
-                    continue
-
-        if carry is None or engram:
-            if carry is not None:
-                def close_engram(raw, hp, apre, apost, acomb, at_in, p=prev):
-                    x = p.attn.epilogue(raw, at_in)
-                    h_mid, (x_ffn, fpre, fpost, fcomb) = (
-                        p.ffn_hc.fused_lag_expand(
-                            (x, hp, apost, acomb), p.ffn_norm.weight, apre
+                            extras, p_off, p_rng, build_fn, _ = _build_whole_step(
+                                plan,
+                                c_pres,
+                                at,
+                                mask,
+                                B,
+                                L,
+                                prev_grouped=carry_grouped,
+                                prev_gf=carry_gf,
+                                out_grouped=out_grp,
+                                out_gf=out_gf,
+                            )
+                            full_ins = init_in + extras
+                            if vb_live:
+                                vb.flush()
+                            outs = build_fn(*full_ins)
+                            _evict_stale_pool_caps(segs, rkey)
+                            made = None
+                            if _HELD[0] < _max_handles():
+                                p_idx = len(init_in) + p_off if p_off >= 0 else -1
+                                made = _record_raw(
+                                    full_ins,
+                                    outs,
+                                    params_idx=p_idx,
+                                    param_ranges=p_rng,
+                                )
+                            if made is None:
+                                segs[rkey] = "built"
+                                STATS["built"] += 1
+                            else:
+                                segs[rkey] = made
+                                _HELD[0] += 1
+                                STATS["recorded"] += 1
+                            fused = False
+                        carry = tuple(outs[:5])
+                        carry_grouped = out_grp
+                        carry_gf = out_gf
+                        h = carry[1]
+                        _commit_whole_cache_meta(
+                            plan,
+                            outs[5:],
+                            L,
+                            captures,
+                            raw_out=outs[0],
+                            fused=fused,
+                            deps=deps,
                         )
+                        STATS["whole_steps"] += 1
+                        i += 1
+                        continue
+
+            if vb_live:
+                vb.layer(i)
+            src_rope = _sdpa_rope_ok(layer, B, L)
+            if carry is None or engram:
+                if carry is not None:
+                    cg, cgf = carry_grouped, carry_gf
+
+                    def close_engram(
+                        raw, hp, apre, apost, acomb, at_in, p=prev, _g=cg, _gf=cgf
+                    ):
+                        x = (
+                            p.attn.epilogue_grouped(raw, B, L, group_first=_gf)
+                            if _g
+                            else p.attn.epilogue(raw, at_in)
+                        )
+                        h_mid, y, fpre, fpost, fcomb = _run_ffn_step(
+                            p, x, hp, apost, acomb, apre
+                        )
+                        return [hc_expand_m1(y, h_mid, fpost, fcomb), fpre]
+
+                    h, pre_mix = _segment(
+                        segs,
+                        ("close_engram", i - 1, cg),
+                        [*carry, at],
+                        close_engram,
+                        epoch,
+                        vb=vb,
                     )
-                    y = p.ffn(x_ffn, None, None)
-                    return [hc_expand_m1(y, h_mid, fpost, fcomb), fpre]
+                if hook is not None and not (vb is not None and vb.live):
+                    h = hook(i, h)
+                if engram:
+                    if vb is not None and vb.live:
+                        vb.flush()
+                    rows = _resolve_engram_rows(
+                        model, layer, i, row_ids, slot_rows, layer_rows, shared_box
+                    )
+                    h = layer.engram(
+                        h,
+                        row_ids[:, :, layer.engram_slot, :],
+                        engram_mask,
+                        rows=rows,
+                    )
+                if i in cap_set:
+                    if vb is not None and vb.live:
+                        vb.flush()
+                    captures[i] = h.mean(axis=2)
 
-                h, pre_mix = _segment(
+                def front(h_in, p_in, at_in, lyr=layer, _rq=src_rope):
+                    mixes_raw, ssq = lyr.attn_hc.front_m1(h_in)
+                    x, apre, apost, acomb = lyr.attn_hc.lag_collapse_m1(
+                        h_in, mixes_raw, ssq, lyr.attn_norm.weight, p_in
+                    )
+                    return [
+                        apre,
+                        apost,
+                        acomb,
+                        *lyr.attn.front(
+                            x, at_in, want_indexer=need_idx, raw_q=_rq
+                        ),
+                    ]
+
+                outs = _segment(
                     segs,
-                    ("close_engram", i - 1),
-                    [*carry, at],
-                    close_engram,
+                    ("front", i, src_rope),
+                    [h, pre_mix, at],
+                    front,
                     epoch,
+                    vb=vb,
                 )
-            if hook is not None:
-                h = hook(i, h)
-            if engram:
-                rows = _resolve_engram_rows(
-                    model, layer, i, row_ids, slot_rows, layer_rows, shared_box
-                )
-                h = layer.engram(
-                    h,
-                    row_ids[:, :, layer.engram_slot, :],
-                    engram_mask,
-                    rows=rows,
-                )
-            if i in cap_set:
-                captures[i] = h.mean(axis=2)
+                attn_pre, attn_post, attn_comb, q, kv = outs[:5]
+                extra = outs[5:]
+            else:
+                cg, cgf = carry_grouped, carry_gf
 
-            def front(h_in, p_in, at_in, lyr=layer):
-                mixes_raw, ssq = lyr.attn_hc.front_m1(h_in)
-                x, apre, apost, acomb = lyr.attn_hc.lag_collapse_m1(
-                    h_in, mixes_raw, ssq, lyr.attn_norm.weight, p_in
-                )
-                return [
+                def boundary(
+                    raw,
+                    hp,
                     apre,
                     apost,
                     acomb,
-                    *lyr.attn.front(x, at_in, want_indexer=need_idx),
-                ]
-
-            outs = _segment(segs, ("front", i), [h, pre_mix, at], front, epoch)
-            attn_pre, attn_post, attn_comb, q, kv = outs[:5]
-            extra = outs[5:]
-        else:
-            def boundary(
-                raw, hp, apre, apost, acomb, at_in, lyr=layer, p=prev
-            ):
-                x = p.attn.epilogue(raw, at_in)
-                h_mid, (x_ffn, fpre, fpost, fcomb) = (
-                    p.ffn_hc.fused_lag_expand(
-                        (x, hp, apost, acomb), p.ffn_norm.weight, apre
+                    at_in,
+                    lyr=layer,
+                    p=prev,
+                    _g=cg,
+                    _gf=cgf,
+                    _rq=src_rope,
+                ):
+                    x = (
+                        p.attn.epilogue_grouped(raw, B, L, group_first=_gf)
+                        if _g
+                        else p.attn.epilogue(raw, at_in)
                     )
-                )
-                y = p.ffn(x_ffn, None, None)
-                h_next, (x_attn, npre, npost, ncomb) = (
-                    lyr.attn_hc.fused_lag_expand(
-                        (y, h_mid, fpost, fcomb),
-                        lyr.attn_norm.weight,
-                        fpre,
+                    h_mid, y, fpre, fpost, fcomb = _run_ffn_step(
+                        p, x, hp, apost, acomb, apre
                     )
+                    h_next, (x_attn, npre, npost, ncomb) = (
+                        lyr.attn_hc.fused_lag_expand(
+                            (y, h_mid, fpost, fcomb),
+                            lyr.attn_norm.weight,
+                            fpre,
+                        )
+                    )
+                    return [
+                        h_next,
+                        npre,
+                        npost,
+                        ncomb,
+                        *lyr.attn.front(
+                            x_attn, at_in, want_indexer=need_idx, raw_q=_rq
+                        ),
+                    ]
+
+                outs = _segment(
+                    segs,
+                    ("boundary", i, cg, src_rope),
+                    [*carry, at],
+                    boundary,
+                    epoch,
+                    vb=vb,
                 )
-                return [
-                    h_next,
-                    npre,
-                    npost,
-                    ncomb,
-                    *lyr.attn.front(x_attn, at_in, want_indexer=need_idx),
-                ]
+                h, attn_pre, attn_post, attn_comb, q, kv = outs[:6]
+                extra = outs[6:]
+                if hook is not None and not (vb is not None and vb.live):
+                    q = hook(i, q)
+                if i in cap_set:
+                    if vb is not None and vb.live:
+                        vb.flush()
+                    captures[i] = h.mean(axis=2)
 
-            outs = _segment(
-                segs, ("boundary", i), [*carry, at], boundary, epoch
-            )
-            h, attn_pre, attn_post, attn_comb, q, kv = outs[:6]
-            extra = outs[6:]
-            if hook is not None:
-                q = hook(i, q)
-            if i in cap_set:
-                captures[i] = h.mean(axis=2)
-
-        caches = model._split_cache(i, cache[i], CacheList)
-        raw = layer.attn.middle(
-            q,
-            kv,
-            extra,
-            mask,
-            caches,
-            offset,
-            streams,
-            want_indexer=need_idx,
-        )
-        if whole_on and layer.attn.is_index_source:
-            # Normalize size-1 slice strides once per index source block so
-            # consumer whole-layer records see canonical contiguous layouts.
-            if streams.topk is not None:
-                tk_c = mx.contiguous(streams.topk)
-                streams.topk = tk_c.reshape(-1).reshape(tk_c.shape)
-            if streams.sparse_mask is not None:
-                sm_c = mx.contiguous(streams.sparse_mask)
-                streams.sparse_mask = sm_c.reshape(-1).reshape(sm_c.shape)
-        carry = (raw, h, attn_pre, attn_post, attn_comb)
+            if vb is not None and vb.live:
+                vb.flush()
+            caches = model._split_cache(i, cache[i], CacheList)
+            if src_rope:
+                raw, mid_grp = layer.attn.middle(
+                    q,
+                    kv,
+                    extra,
+                    mask,
+                    caches,
+                    offset,
+                    streams,
+                    want_indexer=need_idx,
+                    raw_q=True,
+                    want_grouped_out=True,
+                )
+                carry_grouped = mid_grp
+                carry_gf = bool(
+                    mid_grp
+                    and B > 1
+                    and hasattr(layer.attn.wo_a, "call_folded")
+                )
+            else:
+                raw = layer.attn.middle(
+                    q,
+                    kv,
+                    extra,
+                    mask,
+                    caches,
+                    offset,
+                    streams,
+                    want_indexer=need_idx,
+                )
+                carry_grouped = False
+                carry_gf = False
+            if whole_on and layer.attn.is_index_source:
+                # Normalize size-1 slice strides once per index source block so
+                # consumer whole-layer records see canonical contiguous layouts.
+                if streams.topk is not None:
+                    tk_c = mx.contiguous(streams.topk)
+                    streams.topk = tk_c.reshape(-1).reshape(tk_c.shape)
+                if streams.sparse_mask is not None:
+                    sm_c = mx.contiguous(streams.sparse_mask)
+                    streams.sparse_mask = sm_c.reshape(-1).reshape(sm_c.shape)
+            carry = (raw, h, attn_pre, attn_post, attn_comb)
+            i += 1
+    finally:
+        if vb is not None:
+            vbm.end(vb)
 
     last = layers[-1]
+    cg_last, cgf_last = carry_grouped, carry_gf
 
-    def close_head(raw, hp, apre, apost, acomb, at_in):
-        x = last.attn.epilogue(raw, at_in)
-        h_mid, (x_ffn, fpre, fpost, fcomb) = last.ffn_hc.fused_lag_expand(
-            (x, hp, apost, acomb), last.ffn_norm.weight, apre
+    def close_head(raw, hp, apre, apost, acomb, at_in, _g=cg_last, _gf=cgf_last):
+        x = (
+            last.attn.epilogue_grouped(raw, B, L, group_first=_gf)
+            if _g
+            else last.attn.epilogue(raw, at_in)
         )
-        y = last.ffn(x_ffn, None, None)
+        h_mid, y, fpre, fpost, fcomb = _run_ffn_step(
+            last, x, hp, apost, acomb, apre
+        )
         h_last = hc_expand_m1(y, h_mid, fpost, fcomb)
         return [model.norm(_hc_collapse_4(h_last, fpre))]
 
     out = _segment(
         segs,
-        ("close_head", n_layers - 1),
+        ("close_head", n_layers - 1, cg_last),
         [*carry, at],
         close_head,
         epoch,

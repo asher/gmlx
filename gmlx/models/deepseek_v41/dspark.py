@@ -1833,7 +1833,7 @@ class DeepseekV41DSparkConfig:
 class DSparkV41Attention(v41.DeepseekV41Attention):
     """Ratio-0 non-causal V4.1 attention for DSpark draft blocks."""
 
-    def front_dspark(self, x, pos_offset) -> list:
+    def front_dspark(self, x, pos_offset, raw_q: bool = False) -> list:
         """Cache-independent projections and RoPE for DSpark draft stages."""
         B, L, _ = x.shape
         q_residual = kv = None
@@ -1868,11 +1868,14 @@ class DSparkV41Attention(v41.DeepseekV41Attention):
         q_raw = self.wq_b(q_residual).reshape(
             B, L, self.n_heads, self.head_dim
         )
-        q = v41._rope_kernels.transpose_rope_q(
-            q_raw, self.rope, pos_offset, self.training
-        )
-        if q is None:
-            q = self.rope(q_raw.transpose(0, 2, 1, 3), pos_offset)
+        if raw_q:
+            q = q_raw.transpose(0, 2, 1, 3)
+        else:
+            q = v41._rope_kernels.transpose_rope_q(
+                q_raw, self.rope, pos_offset, self.training
+            )
+            if q is None:
+                q = self.rope(q_raw.transpose(0, 2, 1, 3), pos_offset)
 
         if kv is None:
             kv = self.kv_norm(
@@ -1881,7 +1884,18 @@ class DSparkV41Attention(v41.DeepseekV41Attention):
             kv = self.rope(kv, pos_offset)
         return [q, kv]
 
-    def middle_dspark(self, q, kv, cache, counted=None, dead_i32=None):
+    def middle_dspark(
+        self,
+        q,
+        kv,
+        cache,
+        counted=None,
+        dead_i32=None,
+        *,
+        pos_offset=None,
+        raw_q: bool = False,
+        want_grouped_out: bool = False,
+    ):
         """Non-causal ring KV read and SDPA for one DSpark draft stage."""
         B, _, L, D = q.shape
         attn_mask = None
@@ -1951,7 +1965,7 @@ class DSparkV41Attention(v41.DeepseekV41Attention):
         else:
             kv_all = kv
 
-        sinks = self.attn_sink.astype(q.dtype)
+        sinks = self._cached_sink(q.dtype)
         if not self.training and v41._nax_sparse_decode_ok(q):
             import mlx_kquant as kq
 
@@ -1963,11 +1977,29 @@ class DSparkV41Attention(v41.DeepseekV41Attention):
                     attn_mask[:, 0], (B, L, int(kv_all.shape[2]))
                 )
             )
-            return kq.sdpa_sparse_decode(
-                q, kv_all, ep, ei, self.scale, sinks=sinks, win_mask=wmask
+            rkw = {}
+            if raw_q and pos_offset is not None:
+                gf = bool(
+                    want_grouped_out
+                    and B > 1
+                    and hasattr(self.wo_a, "call_folded")
+                )
+                rkw = {
+                    "rope_freqs": self.rope.tail_freqs(inverse=False),
+                    "rope_offsets": v41._rope_kernels._offset_vec(
+                        pos_offset, B, self.rope.freq_scale
+                    ),
+                    "rope_o_inv": bool(want_grouped_out),
+                    "o_groups": self.o_groups if want_grouped_out else 0,
+                    "o_group_first": gf,
+                }
+            out = kq.sdpa_sparse_decode(
+                q, kv_all, ep, ei, self.scale, sinks=sinks, win_mask=wmask, **rkw
             )
-        return v41.scaled_dot_product_attention(
-            q,
+            return (out, bool(raw_q and want_grouped_out)) if raw_q else out
+        qf = self.rope(q, pos_offset) if (raw_q and pos_offset is not None) else q
+        out = v41.scaled_dot_product_attention(
+            qf,
             kv_all,
             kv_all,
             cache=None,
@@ -1975,6 +2007,7 @@ class DSparkV41Attention(v41.DeepseekV41Attention):
             mask=attn_mask,
             sinks=sinks,
         )
+        return (out, False) if raw_q else out
 
     def __call__(self, x, mask, caches, offset, streams, n_prep=0, pub=None):
         del mask, offset, streams, n_prep, pub
@@ -1994,8 +2027,18 @@ class DSparkV41Attention(v41.DeepseekV41Attention):
             dead_i32 = None
             pos_offset = cache.offset if cache is not None else 0
 
-        q, kv = self.front_dspark(x, pos_offset)
-        out = self.middle_dspark(q, kv, cache, counted, dead_i32)
+        use_rope = L <= 16 and v41._records._sdpa_rope_ok_attn(self, B, L)
+        q, kv = self.front_dspark(x, pos_offset, raw_q=use_rope)
+        if use_rope:
+            out, grouped = self.middle_dspark(
+                q, kv, cache, counted, dead_i32,
+                pos_offset=pos_offset, raw_q=True, want_grouped_out=True,
+            )
+            if grouped:
+                gf = bool(B > 1 and hasattr(self.wo_a, "call_folded"))
+                return self.epilogue_grouped(out, B, L, group_first=gf)
+        else:
+            out = self.middle_dspark(q, kv, cache, counted, dead_i32)
         return self._project(out, pos_offset, B, L)
 
 
@@ -2260,7 +2303,8 @@ class DeepseekV41DSparkDrafter(nn.Module):
         if controls_on(dicts):
             return None
 
-        key = (B, L, x.dtype, pos_at.ndim, use_m1, lm_slice)
+        seg_rope = all(v41_rec._sdpa_rope_ok(blk, B, L) for blk in blocks)
+        key = (B, L, x.dtype, pos_at.ndim, use_m1, lm_slice, seg_rope)
         segs = table.get(key)
         if segs is None:
             # First call runs plain so lazy caches and probes settle.
@@ -2350,6 +2394,15 @@ class DeepseekV41DSparkDrafter(nn.Module):
                     *lo_arrs,
                 ]
                 n_stg = len(blocks)
+                use_sdpa_rope = all(
+                    v41_rec._sdpa_rope_ok(blk, 1, L) for blk in blocks
+                )
+                sinks_l = [blk.attn._cached_sink(x.dtype) for blk in blocks]
+                rfreqs_l = (
+                    [blk.attn.rope.tail_freqs(inverse=False) for blk in blocks]
+                    if use_sdpa_rope
+                    else None
+                )
 
                 def _whole_dspark(*args):
                     x_in, p0_in, at_in = args[0], args[1], args[2]
@@ -2366,51 +2419,83 @@ class DeepseekV41DSparkDrafter(nn.Module):
                     ax, apre_l, apost_l, acomb_l = b0_l.attn_hc.lag_collapse_m1(
                         h_cur, mr, ssq, b0_l.attn_norm.weight, p0_in
                     )
-                    q_l, kv_l = b0_l.attn.front_dspark(ax, at_in)
+                    q_l, kv_l = b0_l.attn.front_dspark(
+                        ax, at_in, raw_q=use_sdpa_rope
+                    )
                     rk = mx.take(k_bufs[0], arange_win + los[0], axis=2)
                     kv_all = mx.concatenate([rk, kv_l], axis=2)
+                    rkw0 = (
+                        {
+                            "rope_freqs": rfreqs_l[0],
+                            "rope_offsets": v41._rope_kernels._offset_vec(
+                                at_in, 1, b0_l.attn.rope.freq_scale
+                            ),
+                            "rope_o_inv": True,
+                            "o_groups": b0_l.attn.o_groups,
+                        }
+                        if use_sdpa_rope
+                        else {}
+                    )
                     raw_l = kq.sdpa_sparse_decode(
                         q_l,
                         kv_all,
                         ep,
                         ei,
                         b0_l.attn.scale,
-                        sinks=b0_l.attn.attn_sink.astype(q_l.dtype),
+                        sinks=sinks_l[0],
+                        **rkw0,
                     )
                     for si in range(1, n_stg):
                         pb = blocks[si - 1]
                         cb = blocks[si]
-                        ax = pb.attn.epilogue(raw_l, at_in)
-                        hm, (xf, fpr, fpo, fcb) = pb.ffn_hc.fused_lag_expand(
-                            (ax, h_cur, apost_l, acomb_l),
-                            pb.ffn_norm.weight,
-                            apre_l,
+                        ax = (
+                            pb.attn.epilogue_grouped(raw_l, 1, L)
+                            if use_sdpa_rope
+                            else pb.attn.epilogue(raw_l, at_in)
                         )
-                        y = pb.ffn(xf, None, None)
+                        hm, y, fpr, fpo, fcb = v41_rec._run_ffn_step(
+                            pb, ax, h_cur, apost_l, acomb_l, apre_l
+                        )
                         h_cur, (xa, apre_l, apost_l, acomb_l) = (
                             cb.attn_hc.fused_lag_expand(
                                 (y, hm, fpo, fcb), cb.attn_norm.weight, fpr
                             )
                         )
-                        q_l, kv_l = cb.attn.front_dspark(xa, at_in)
+                        q_l, kv_l = cb.attn.front_dspark(
+                            xa, at_in, raw_q=use_sdpa_rope
+                        )
                         rk = mx.take(k_bufs[si], arange_win + los[si], axis=2)
                         kv_all = mx.concatenate([rk, kv_l], axis=2)
+                        rkwi = (
+                            {
+                                "rope_freqs": rfreqs_l[si],
+                                "rope_offsets": v41._rope_kernels._offset_vec(
+                                    at_in, 1, cb.attn.rope.freq_scale
+                                ),
+                                "rope_o_inv": True,
+                                "o_groups": cb.attn.o_groups,
+                            }
+                            if use_sdpa_rope
+                            else {}
+                        )
                         raw_l = kq.sdpa_sparse_decode(
                             q_l,
                             kv_all,
                             ep,
                             ei,
                             cb.attn.scale,
-                            sinks=cb.attn.attn_sink.astype(q_l.dtype),
+                            sinks=sinks_l[si],
+                            **rkwi,
                         )
                     lb = blocks[-1]
-                    ax = lb.attn.epilogue(raw_l, at_in)
-                    hm, (xf, fpr, fpo, fcb) = lb.ffn_hc.fused_lag_expand(
-                        (ax, h_cur, apost_l, acomb_l),
-                        lb.ffn_norm.weight,
-                        apre_l,
+                    ax = (
+                        lb.attn.epilogue_grouped(raw_l, 1, L)
+                        if use_sdpa_rope
+                        else lb.attn.epilogue(raw_l, at_in)
                     )
-                    y = lb.ffn(xf, None, None)
+                    hm, y, fpr, fpo, fcb = v41_rec._run_ffn_step(
+                        lb, ax, h_cur, apost_l, acomb_l, apre_l
+                    )
                     hl = hc_expand_m1(y, hm, fpo, fcb)
                     hc_res = v41_rec._hc_collapse_4(hl, fpr)
                     hid_in = (
@@ -2420,7 +2505,9 @@ class DeepseekV41DSparkDrafter(nn.Module):
                     )
                     return [hc_res, lm_head(self.norm(hid_in))]
 
-                hc_out, logits = _seg(("whole_dspark", caps), w_ins, _whole_dspark)
+                hc_out, logits = _seg(
+                    ("whole_dspark", caps, use_sdpa_rope), w_ins, _whole_dspark
+                )
                 return hc_out, logits
 
         b0 = blocks[0]
@@ -2438,30 +2525,55 @@ class DeepseekV41DSparkDrafter(nn.Module):
             ax, apre, apost, acomb = b0.attn_hc.lag_collapse_m1(
                 h0, mr, ssq, b0.attn_norm.weight, p0_in
             )
-            q0, kv0 = b0.attn.front_dspark(ax, at_in)
+            q0, kv0 = b0.attn.front_dspark(ax, at_in, raw_q=seg_rope)
             return [h0, apre, apost, acomb, q0, kv0]
 
         h, apre, apost, acomb, q, kv = _seg(
             "front_0", [x, p0_const, pos_at], front_0
         )
-        raw = b0.attn.middle_dspark(q, kv, self._cache[0], counted, dead_i32)
+        if seg_rope:
+            raw, raw_grp = b0.attn.middle_dspark(
+                q, kv, self._cache[0], counted, dead_i32,
+                pos_offset=pos_at, raw_q=True, want_grouped_out=True,
+            )
+            raw_gf = bool(
+                raw_grp and B > 1 and hasattr(b0.attn.wo_a, "call_folded")
+            )
+        else:
+            raw = b0.attn.middle_dspark(q, kv, self._cache[0], counted, dead_i32)
+            raw_grp, raw_gf = False, False
 
         for i in range(1, len(blocks)):
             prev_b = blocks[i - 1]
             cur_b = blocks[i]
+            rg_in, rgf_in = raw_grp, raw_gf
 
-            def boundary(raw_in, hp, pr, po, cb, at_in, p=prev_b, c=cur_b):
-                ax = p.attn.epilogue(raw_in, at_in)
-                hm, (xf, fpr, fpo, fcb) = (
-                    p.ffn_hc.fused_lag_expand(
-                        (ax, hp, po, cb), p.ffn_norm.weight, pr
-                    )
-                    if use_m1
-                    else p.ffn_hc.fused_lag_expand_wide(
-                        (ax, hp, po, cb), p.ffn_norm.weight, pr
-                    )
+            def boundary(
+                raw_in,
+                hp,
+                pr,
+                po,
+                cb,
+                at_in,
+                p=prev_b,
+                c=cur_b,
+                _g=rg_in,
+                _gf=rgf_in,
+            ):
+                ax = (
+                    p.attn.epilogue_grouped(raw_in, B, L, group_first=_gf)
+                    if _g
+                    else p.attn.epilogue(raw_in, at_in)
                 )
-                y = p.ffn(xf, None, None)
+                if use_m1:
+                    hm, y, fpr, fpo, fcb = v41_rec._run_ffn_step(
+                        p, ax, hp, po, cb, pr
+                    )
+                else:
+                    hm, (xf, fpr, fpo, fcb) = p.ffn_hc.fused_lag_expand_wide(
+                        (ax, hp, po, cb), p.ffn_norm.weight, pr
+                    )
+                    y = p.ffn(xf, None, None)
                 hn, (xa, npr, npo, ncb) = (
                     c.attn_hc.fused_lag_expand(
                         (y, hm, fpo, fcb), c.attn_norm.weight, fpr
@@ -2471,28 +2583,48 @@ class DeepseekV41DSparkDrafter(nn.Module):
                         (y, hm, fpo, fcb), c.attn_norm.weight, fpr
                     )
                 )
-                qi, kvi = c.attn.front_dspark(xa, at_in)
+                qi, kvi = c.attn.front_dspark(xa, at_in, raw_q=seg_rope)
                 return [hn, npr, npo, ncb, qi, kvi]
 
             h, apre, apost, acomb, q, kv = _seg(
-                ("boundary", i), [raw, h, apre, apost, acomb, pos_at], boundary
+                ("boundary", i) if rg_in == seg_rope else ("boundary", i, rg_in),
+                [raw, h, apre, apost, acomb, pos_at],
+                boundary,
             )
-            raw = cur_b.attn.middle_dspark(q, kv, self._cache[i], counted, dead_i32)
+            if seg_rope:
+                raw, raw_grp = cur_b.attn.middle_dspark(
+                    q, kv, self._cache[i], counted, dead_i32,
+                    pos_offset=pos_at, raw_q=True, want_grouped_out=True,
+                )
+                raw_gf = bool(
+                    raw_grp
+                    and B > 1
+                    and hasattr(cur_b.attn.wo_a, "call_folded")
+                )
+            else:
+                raw = cur_b.attn.middle_dspark(
+                    q, kv, self._cache[i], counted, dead_i32
+                )
+                raw_grp, raw_gf = False, False
 
         last_b = blocks[-1]
+        rg_last, rgf_last = raw_grp, raw_gf
 
-        def close_head(raw_in, hp, pr, po, cb, at_in):
-            ax = last_b.attn.epilogue(raw_in, at_in)
-            hm, (xf, fpr, fpo, fcb) = (
-                last_b.ffn_hc.fused_lag_expand(
-                    (ax, hp, po, cb), last_b.ffn_norm.weight, pr
-                )
-                if use_m1
-                else last_b.ffn_hc.fused_lag_expand_wide(
-                    (ax, hp, po, cb), last_b.ffn_norm.weight, pr
-                )
+        def close_head(raw_in, hp, pr, po, cb, at_in, _g=rg_last, _gf=rgf_last):
+            ax = (
+                last_b.attn.epilogue_grouped(raw_in, B, L, group_first=_gf)
+                if _g
+                else last_b.attn.epilogue(raw_in, at_in)
             )
-            y = last_b.ffn(xf, None, None)
+            if use_m1:
+                hm, y, fpr, fpo, fcb = v41_rec._run_ffn_step(
+                    last_b, ax, hp, po, cb, pr
+                )
+            else:
+                hm, (xf, fpr, fpo, fcb) = last_b.ffn_hc.fused_lag_expand_wide(
+                    (ax, hp, po, cb), last_b.ffn_norm.weight, pr
+                )
+                y = last_b.ffn(xf, None, None)
             hl = hc_expand_m1(y, hm, fpo, fcb)
             hc_out = v41_rec._hc_collapse_4(hl, fpr)
             hid_in = (
@@ -2505,7 +2637,9 @@ class DeepseekV41DSparkDrafter(nn.Module):
             return [hc_out, logits]
 
         hc_out, logits = _seg(
-            "close_head", [raw, h, apre, apost, acomb, pos_at], close_head
+            "close_head" if rg_last == seg_rope else ("close_head", rg_last),
+            [raw, h, apre, apost, acomb, pos_at],
+            close_head,
         )
         return hc_out, logits
 

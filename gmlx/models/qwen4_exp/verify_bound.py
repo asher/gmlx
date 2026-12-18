@@ -173,10 +173,10 @@ class _Held:
     """A thread's kq bound session, closed when the thread-local lets it
     go."""
 
-    __slots__ = ("kq", "sid")
+    __slots__ = ("kq", "sid", "stream")
 
-    def __init__(self, kq, sid: int):
-        self.kq, self.sid = kq, sid
+    def __init__(self, kq, sid: int, stream):
+        self.kq, self.sid, self.stream = kq, sid, stream
 
     def close(self) -> None:
         kq, self.kq = self.kq, None
@@ -423,9 +423,14 @@ def begin_decode(B: int):
         check()
     else:
         poll()
+    cur_stream = mx.default_stream(mx.gpu)
     held = getattr(_local, "sid", None)
-    if held is None or held.kq is not kq:
-        held = _local.sid = _Held(kq, kq.bound_session())
+    if held is not None and (held.kq is not kq or held.stream != cur_stream):
+        check()
+        _drop()
+        held = None
+    if held is None:
+        held = _local.sid = _Held(kq, kq.bound_session(), cur_stream)
     s = Session(kq, held.sid, pipelined=True)
     _local.session = s
     if _TRACE_PATH:
@@ -444,9 +449,14 @@ def begin(B: int):
     # The check a round left out (it raised first) is made here: no verify
     # starts on a session one of whose buffers failed.
     check()
+    cur_stream = mx.default_stream(mx.gpu)
     held = getattr(_local, "sid", None)
-    if held is None or held.kq is not kq:
-        held = _local.sid = _Held(kq, kq.bound_session())
+    if held is not None and (held.kq is not kq or held.stream != cur_stream):
+        check()
+        _drop()
+        held = None
+    if held is None:
+        held = _local.sid = _Held(kq, kq.bound_session(), cur_stream)
     # Step counts the records read as they are (gdn_patches), on this
     # thread while it holds a session.
     _gdn.host_steps(True)

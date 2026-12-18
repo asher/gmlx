@@ -55,6 +55,7 @@ from gmlx.models.deepseek_v4.hyper_connection import (
     mix_matmul,
 )
 from gmlx.models.deepseek_v41 import engram_kernels as _engram_kernels
+from gmlx.models.deepseek_v41 import ffn_in_kernel as _ffn_in
 from gmlx.models.deepseek_v41 import records as _records
 from gmlx.models.deepseek_v41.engram_codec import (
     decode_rows,
@@ -1336,7 +1337,7 @@ class DeepseekV41Attention(nn.Module):
             ckv, cgate, pool_cache, idx_cache, offset, streams, L
         )
 
-    def front(self, x, at, want_indexer: bool = True) -> list:
+    def front(self, x, at, want_indexer: bool = True, raw_q: bool = False) -> list:
         """Cache-independent projections, RoPE and QAT for recorded replay."""
         B, L, _ = x.shape
         q_residual = kv = None
@@ -1368,9 +1369,12 @@ class DeepseekV41Attention(nn.Module):
         if q_residual is None:
             q_residual = self.q_norm(self.wq_a(x) if qa_out is None else qa_out)
         q_raw = self.wq_b(q_residual).reshape(B, L, self.n_heads, self.head_dim)
-        q = _rope_kernels.transpose_rope_q(q_raw, self.rope, at, self.training)
-        if q is None:
-            q = self.rope(q_raw.transpose(0, 2, 1, 3), at)
+        if raw_q:
+            q = q_raw.transpose(0, 2, 1, 3)
+        else:
+            q = _rope_kernels.transpose_rope_q(q_raw, self.rope, at, self.training)
+            if q is None:
+                q = self.rope(q_raw.transpose(0, 2, 1, 3), at)
         if kv is None:
             kv = self.kv_norm(
                 self.wkv(x) if kv_out is None else kv_out
@@ -1388,10 +1392,30 @@ class DeepseekV41Attention(nn.Module):
                 out.append(cgate)
         return out
 
+    def _cached_sink(self, dtype):
+        sinks = self.attn_sink
+        if self.training:
+            return sinks if sinks.dtype == dtype else sinks.astype(dtype)
+        cache = vars(self).get("_ds41_sink_cast")
+        if cache is None or cache[0] is not sinks or cache[1] != dtype:
+            snk = sinks if sinks.dtype == dtype else sinks.astype(dtype)
+            mx.eval(snk)
+            vars(self)["_ds41_sink_cast"] = (sinks, dtype, snk)
+            return snk
+        return cache[2]
+
     def middle(self, q, kv, extra, mask, caches, offset, streams,
-               want_indexer: bool = True):
+               want_indexer: bool = True, raw_q: bool = False,
+               want_grouped_out: bool = False):
         """Cache updates, shared stream publish, indexer select and attention
-        core for recorded decode and verify steps."""
+        core for recorded decode and verify steps.
+
+        When ``raw_q`` is True, ``q`` has not had tail-RoPE applied yet; this
+        method passes ``rope_freqs`` / ``rope_offsets`` into
+        ``kq.sdpa_sparse_decode`` (and returns ``(out, grouped)`` where
+        ``grouped`` is True iff ``want_grouped_out`` succeeded on the fused
+        kernel, falling back cleanly to ``self.rope`` otherwise).
+        """
         B, _, L, _ = q.shape
         local_cache, pool_cache, idx_cache = caches
         pos = 0
@@ -1411,24 +1435,62 @@ class DeepseekV41Attention(nn.Module):
             mask = create_causal_mask(
                 L, kv.shape[2] - L, window_size=self.config.sliding_window,
             )
-        sinks = self.attn_sink.astype(q.dtype)
+        sinks = self._cached_sink(q.dtype)
+        rope_kw = None
+        if raw_q and _records._sdpa_rope_supported():
+            gf = bool(
+                want_grouped_out
+                and B > 1
+                and hasattr(self.wo_a, "call_folded")
+            )
+            rope_kw = {
+                "rope_freqs": self.rope.tail_freqs(inverse=False),
+                "rope_offsets": _rope_kernels._offset_vec(
+                    offset, B, self.rope.freq_scale
+                ),
+                "rope_o_inv": bool(want_grouped_out),
+                "o_groups": self.o_groups if want_grouped_out else 0,
+                "o_group_first": gf,
+            }
+
+        def _ret(out, grouped: bool):
+            _seal_ring_own(local_cache, out)
+            return (out, grouped) if raw_q else out
+
+        def _rope_q_fallback():
+            return self.rope(q, offset) if raw_q else q
+
         block = _v4._prefill_block()
         arrays = isinstance(kv, mx.array) and isinstance(mask, mx.array)
         banded = 0 < block < L and arrays
         if not self.compress_ratio:
+            if rope_kw is not None and not self.training and isinstance(kv, mx.array) and _nax_sparse_decode_ok(q):
+                ep, ei = _records._win_empty(B, L, self.head_dim, q.dtype)
+                out = _v4._sparse_kernel_attention(
+                    q, kv, ep, ei, mask, None, self.scale, sinks,
+                    rope_kw=rope_kw,
+                )
+                if out is not None:
+                    return _ret(out, bool(want_grouped_out))
             out = self._window_attention(
-                q, kv, mask, local_cache, sinks, banded, block
+                _rope_q_fallback(), kv, mask, local_cache, sinks, banded, block
             )
-            _seal_ring_own(local_cache, out)
-            return out
+            return _ret(out, False)
         pooled = streams.pooled
         plen = 0 if pooled is None else pooled.shape[1]
         if plen == 0:
+            if rope_kw is not None and not self.training and isinstance(kv, mx.array) and _nax_sparse_decode_ok(q):
+                ep, ei = _records._win_empty(B, L, self.head_dim, q.dtype)
+                out = _v4._sparse_kernel_attention(
+                    q, kv, ep, ei, mask, None, self.scale, sinks,
+                    rope_kw=rope_kw,
+                )
+                if out is not None:
+                    return _ret(out, bool(want_grouped_out))
             out = self._window_attention(
-                q, kv, mask, local_cache, sinks, banded, block
+                _rope_q_fallback(), kv, mask, local_cache, sinks, banded, block
             )
-            _seal_ring_own(local_cache, out)
-            return out
+            return _ret(out, False)
         pmask = _pool_mask(streams.pool_cache, plen, L, offset, streams.ratio)
         if plen <= self.index_topk:
             if not self.training and isinstance(kv, mx.array) and _nax_sparse_decode_ok(q):
@@ -1439,20 +1501,20 @@ class DeepseekV41Attention(nn.Module):
                 sparse_mask = None if pmask is None else pmask.sparse(idx)[:, None]
                 out = _v4._sparse_kernel_attention(
                     q, kv, pooled, idx, mask, sparse_mask, self.scale, sinks,
+                    rope_kw=rope_kw,
                 )
                 if out is not None:
-                    _seal_ring_own(local_cache, out)
-                    return out
+                    return _ret(out, bool(raw_q and want_grouped_out))
             full_kv = mx.concatenate([kv, pool_rows(pooled)[:, None]], axis=2)
             out = scaled_dot_product_attention(
-                q, full_kv, full_kv, cache=local_cache, scale=self.scale,
+                _rope_q_fallback(), full_kv, full_kv, cache=local_cache,
+                scale=self.scale,
                 mask=_v4._extend_mask(
                     mask, None if pmask is None else pmask.full(),
                     full_kv.shape[2]),
                 sinks=sinks,
             )
-            _seal_ring_own(local_cache, out)
-            return out
+            return _ret(out, False)
         if self.is_index_source:
             streams.topk = self.indexer.select(
                 idx_q, idx_w, streams.index_k, pmask, offset, streams,
@@ -1469,33 +1531,46 @@ class DeepseekV41Attention(nn.Module):
         if not self.training and _v4._sparse_kernel_ok():
             out = _v4._sparse_kernel_attention(
                 q, kv, pooled, topk, mask, sparse_mask, self.scale, sinks,
+                rope_kw=rope_kw,
             )
-        if out is None:
-            rows = pool_rows(pooled)
-            if (
-                L <= 8
-                and _v4._COMPILE_SPARSE
-                and kv.shape[2] >= self.config.sliding_window
-            ):
-                gathered = _v4._sparse_topk_gather(rows, topk, L, self.head_dim)
-                out = _v4._sparse_gathered_attention_c(
-                    q, kv, gathered, mask, sparse_mask, self.scale, sinks
-                )
-            elif banded:
-                out = _v4._sparse_pooled_attention_banded(
-                    q, kv, rows, topk, mask, sparse_mask, self.scale,
-                    sinks, self.config.sliding_window, block,
-                )
-            else:
-                out = _v4._sparse_pooled_attention(
-                    q, kv, rows, topk, mask, sparse_mask, self.scale, sinks,
-                )
-        _seal_ring_own(local_cache, out)
-        return out
+            if out is not None:
+                return _ret(out, bool(raw_q and want_grouped_out))
+        qf = _rope_q_fallback()
+        rows = pool_rows(pooled)
+        if (
+            L <= 8
+            and _v4._COMPILE_SPARSE
+            and kv.shape[2] >= self.config.sliding_window
+        ):
+            gathered = _v4._sparse_topk_gather(rows, topk, L, self.head_dim)
+            out = _v4._sparse_gathered_attention_c(
+                qf, kv, gathered, mask, sparse_mask, self.scale, sinks
+            )
+        elif banded:
+            out = _v4._sparse_pooled_attention_banded(
+                qf, kv, rows, topk, mask, sparse_mask, self.scale,
+                sinks, self.config.sliding_window, block,
+            )
+        else:
+            out = _v4._sparse_pooled_attention(
+                qf, kv, rows, topk, mask, sparse_mask, self.scale, sinks,
+            )
+        return _ret(out, False)
 
     def epilogue(self, out, at):
         """Inverse RoPE and output projections."""
         return self._project(out, at, out.shape[0], out.shape[2])
+
+    def epilogue_grouped(self, grouped, B: int, L: int, *, group_first: bool = False):
+        """Output projections from an already inverse-RoPE'd grouped attention
+        tensor (``[B, o_groups, L, hpg * D]`` or ``[o_groups, B * L, hpg * D]``)."""
+        if group_first:
+            out = self.wo_a.call_folded(grouped)
+            out = out.transpose(1, 0, 2).reshape(B, L, -1)
+            return self.wo_b(out)
+        out = self.wo_a(grouped)
+        out = out.transpose(0, 2, 1, 3).flatten(-2)
+        return self.wo_b(out)
 
     def publish(self, x, caches, offset, streams):
         """The shared streams from ``x`` alone (a prefill-tail layer with
@@ -1547,6 +1622,12 @@ class DeepseekV41Attention(nn.Module):
                     fused_out[..., : self._qa_rows],
                     fused_out[..., self._qa_rows :],
                 )
+        use_sdpa_rope = (
+            n_full > 0
+            and n_full <= 16
+            and not n_prep
+            and _records._sdpa_rope_ok_attn(self, B, n_full)
+        )
         if n_full:
             if q_residual is None:
                 q_residual = self.q_norm(
@@ -1554,11 +1635,14 @@ class DeepseekV41Attention(nn.Module):
             q_raw = self.wq_b(q_residual).reshape(
                 B, n_full, self.n_heads, self.head_dim
             )
-            q = _rope_kernels.transpose_rope_q(
-                q_raw, self.rope, q0, self.training
-            )
-            if q is None:
-                q = self.rope(q_raw.transpose(0, 2, 1, 3), q0)
+            if use_sdpa_rope:
+                q = q_raw.transpose(0, 2, 1, 3)
+            else:
+                q = _rope_kernels.transpose_rope_q(
+                    q_raw, self.rope, q0, self.training
+                )
+                if q is None:
+                    q = self.rope(q_raw.transpose(0, 2, 1, 3), q0)
             if prof:
                 t0 = _prof_mark("a.q", self.layer_idx, q, t0)
 
@@ -1589,18 +1673,55 @@ class DeepseekV41Attention(nn.Module):
                 window_size=self.config.sliding_window,
             )
 
-        sinks = self.attn_sink.astype(q.dtype)
+        sinks = self._cached_sink(q.dtype)
+        rope_kw = None
+        rope_gf = False
+        if use_sdpa_rope:
+            rope_gf = bool(B > 1 and hasattr(self.wo_a, "call_folded"))
+            rope_kw = {
+                "rope_freqs": self.rope.tail_freqs(inverse=False),
+                "rope_offsets": _rope_kernels._offset_vec(
+                    q0, B, self.rope.freq_scale
+                ),
+                "rope_o_inv": True,
+                "o_groups": self.o_groups,
+                "o_group_first": rope_gf,
+            }
+
+        def _rope_q_fallback():
+            return self.rope(q, q0) if use_sdpa_rope else q
+
         block = _v4._prefill_block()
         arrays = isinstance(kv, mx.array) and isinstance(mask, mx.array)
         banded = 0 < block < n_full and arrays
+        out_grouped = False
         if not self.compress_ratio:
-            out = self._window_attention(
-                q, kv, mask, local_cache, sinks, banded, block
-            )
+            out = None
+            if (
+                rope_kw is not None
+                and not self.training
+                and isinstance(kv, mx.array)
+                and _nax_sparse_decode_ok(q)
+            ):
+                ep, ei = _records._win_empty(B, n_full, self.head_dim, q.dtype)
+                out = _v4._sparse_kernel_attention(
+                    q, kv, ep, ei, mask, None, self.scale, sinks,
+                    rope_kw=rope_kw,
+                )
+                if out is not None:
+                    out_grouped = True
+            if out is None:
+                out = self._window_attention(
+                    _rope_q_fallback(), kv, mask, local_cache, sinks, banded, block
+                )
             _seal_ring_own(local_cache, out)
             if prof:
                 t0 = _prof_mark("a.core", self.layer_idx, out, t0)
-            out = self._project(out, q0, B, n_full)
+            out = (
+                self.epilogue_grouped(out, B, n_full, group_first=rope_gf)
+                if out_grouped
+                else self._project(out, q0, B, n_full)
+            )
             if prof:
                 _prof_mark("a.out", self.layer_idx, out, t0)
             return out
@@ -1609,9 +1730,24 @@ class DeepseekV41Attention(nn.Module):
         plen = 0 if pooled is None else pooled.shape[1]
 
         if plen == 0:
-            out = self._window_attention(
-                q, kv, mask, local_cache, sinks, banded, block
-            )
+            out = None
+            if (
+                rope_kw is not None
+                and not self.training
+                and isinstance(kv, mx.array)
+                and _nax_sparse_decode_ok(q)
+            ):
+                ep, ei = _records._win_empty(B, n_full, self.head_dim, q.dtype)
+                out = _v4._sparse_kernel_attention(
+                    q, kv, ep, ei, mask, None, self.scale, sinks,
+                    rope_kw=rope_kw,
+                )
+                if out is not None:
+                    out_grouped = True
+            if out is None:
+                out = self._window_attention(
+                    _rope_q_fallback(), kv, mask, local_cache, sinks, banded, block
+                )
         else:
             pmask = _pool_mask(streams.pool_cache, plen, n_full, q0, streams.ratio)
             if plen <= self.index_topk:
@@ -1644,8 +1780,8 @@ class DeepseekV41Attention(nn.Module):
                     )
                     sparse_mask = None if pmask is None else pmask.sparse(idx)[:, None]
                     out = _v4._sparse_kernel_prefill(
-                        q, kv, kpool, idx, mask, sparse_mask, self.scale,
-                        sinks, self.config.sliding_window,
+                        _rope_q_fallback(), kv, kpool, idx, mask, sparse_mask,
+                        self.scale, sinks, self.config.sliding_window,
                         left_padding=_batch_left_padding(local_cache, B),
                     )
                 elif (
@@ -1660,11 +1796,15 @@ class DeepseekV41Attention(nn.Module):
                     sparse_mask = None if pmask is None else pmask.sparse(idx)[:, None]
                     out = _v4._sparse_kernel_attention(
                         q, kv, pooled, idx, mask, sparse_mask, self.scale, sinks,
+                        rope_kw=rope_kw,
                     )
+                    if out is not None and rope_kw is not None:
+                        out_grouped = True
                 if out is None:
                     full_kv = mx.concatenate([kv, pool_rows(pooled)[:, None]], axis=2)
                     out = scaled_dot_product_attention(
-                        q, full_kv, full_kv, cache=local_cache, scale=self.scale,
+                        _rope_q_fallback(), full_kv, full_kv, cache=local_cache,
+                        scale=self.scale,
                         mask=_v4._extend_mask(
                             mask, None if pmask is None else pmask.full(),
                             full_kv.shape[2]),
@@ -1712,17 +1852,21 @@ class DeepseekV41Attention(nn.Module):
                     )
                     if 0 < kblock < n_full:
                         out = _v4._sparse_kernel_attention_banded(
-                            q, kv, kpool, topk, mask, sparse_mask, self.scale,
-                            sinks, self.config.sliding_window, kblock,
+                            _rope_q_fallback(), kv, kpool, topk, mask,
+                            sparse_mask, self.scale, sinks,
+                            self.config.sliding_window, kblock,
                             left_padding=_batch_left_padding(local_cache, B),
                         )
                     else:
                         out = _v4._sparse_kernel_attention(
                             q, kv, kpool, topk, mask, sparse_mask, self.scale,
-                            sinks,
+                            sinks, rope_kw=rope_kw,
                         )
+                        if out is not None and rope_kw is not None:
+                            out_grouped = True
                 if out is None:
                     # The chains read rows; a packed pool unpacks here.
+                    qf = _rope_q_fallback()
                     rows = pool_rows(pooled)
                     if (
                         n_full <= 8
@@ -1736,22 +1880,26 @@ class DeepseekV41Attention(nn.Module):
                             rows, topk, n_full, self.head_dim
                         )
                         out = _v4._sparse_gathered_attention_c(
-                            q, kv, gathered, mask, sparse_mask, self.scale, sinks
+                            qf, kv, gathered, mask, sparse_mask, self.scale, sinks
                         )
                     elif banded:
                         out = _v4._sparse_pooled_attention_banded(
-                            q, kv, rows, topk, mask, sparse_mask, self.scale,
+                            qf, kv, rows, topk, mask, sparse_mask, self.scale,
                             sinks, self.config.sliding_window, block,
                         )
                     else:
                         out = _v4._sparse_pooled_attention(
-                            q, kv, rows, topk, mask, sparse_mask, self.scale,
+                            qf, kv, rows, topk, mask, sparse_mask, self.scale,
                             sinks,
                         )
         _seal_ring_own(local_cache, out)
         if prof:
             t0 = _prof_mark("a.core", self.layer_idx, out, t0)
-        out = self._project(out, q0, B, n_full)
+        out = (
+            self.epilogue_grouped(out, B, n_full, group_first=rope_gf)
+            if out_grouped
+            else self._project(out, q0, B, n_full)
+        )
         if prof:
             _prof_mark("a.out", self.layer_idx, out, t0)
         return out
@@ -2165,6 +2313,18 @@ class DeepseekV41Block(nn.Module):
         x = self.attn(x, mask, caches, offset, streams)
         if prof:
             t0 = _prof_mark("attn", self.layer_idx, x, t0)
+
+        if not prof and _ffn_in.ffn_in_fused_ok(
+            self, x, h, attn_post, attn_comb, attn_pre, image_mask=image_mask
+        ):
+            h, x_ffn, ffn_pre, ffn_post, ffn_comb, inds, scores = (
+                _ffn_in.run_ffn_in_fused(
+                    self, x, h, attn_post, attn_comb, attn_pre
+                )
+            )
+            x = self.ffn._routed(x_ffn, inds, scores)
+            x = self.ffn._with_shared(x_ffn, x, scores)
+            return h, ffn_pre, (x, h, ffn_post, ffn_comb)
 
         hc = self.ffn_hc
         h, (x, ffn_pre, ffn_post, ffn_comb) = hc.fused_lag_expand(

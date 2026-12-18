@@ -734,3 +734,76 @@ def test_layers_streamed_or_swapped_checks_switch_mlp():
     wrap_sw.__class__ = _OffloadSwitch
     assert not records._stream_entries_blocked(wrap_entries, 2)
     assert records._stream_entries_blocked(wrap_entries, 4)
+
+
+def test_bound_call_chain_and_sdpa_rope_toggle_parity(recs, monkeypatch):
+    """Bound sessions with bound_call_chain match plain bits on multi-layer
+    whole-step runs, and GMLX_DS41_SDPA_ROPE=1 matches =0 within bf16 rounding
+    across source, whole, and batched o_group_first paths (with clean fallback
+    when kq lacks rope_freqs)."""
+    _need_gpu_records()
+    import mlx_kquant as kq
+
+    monkeypatch.setattr(records, "DIRECT_ONLY", [True])
+    model = _model(
+        num_hidden_layers=6,
+        compress_ratios=[0, 0, 2, 2, 2, 2],
+        kv_source_layers=[2],
+        index_key_layers=[2],
+        index_source_layers=[2],
+        engram_layer_ids=[],
+        engram_table_rows=[],
+        engram_multipliers=[],
+        engram_primes=[],
+        engram_offsets=[],
+        engram_token_map=None,
+    )
+    _kquant(model, expert_codec="q6_k")
+
+    # 1. Bound call chain parity against plain (consecutive whole layers 3, 4, 5).
+    from gmlx.models.qwen4_exp import verify_bound as _vb
+
+    monkeypatch.setattr(_vb, "_DECODE_MODE", 1)
+    ids = _ids(71, 24)
+    monkeypatch.setenv("GMLX_DS41_BOUND", "1")
+    monkeypatch.setenv("GMLX_DS41_SDPA_ROPE", "1")
+    recs.on(False)
+    plain_b = _decode(model, ids, 16, 1)
+    recs.on(True)
+    got_b = _decode(model, ids, 16, 1)
+    if records._whole_enabled() and hasattr(kq, "bound_call_chain"):
+        assert recs.STATS["bound_steps"] > 0
+        assert recs.STATS["bound_chains"] > 0
+    for p, g in zip(plain_b[0], got_b[0]):
+        np.testing.assert_array_equal(p, g)
+
+    # 2. GMLX_DS41_SDPA_ROPE=0 vs =1 parity on L=1, L=4, and B=2 batch.
+    for rows in (1, 4):
+        ids_r = _ids(73 + rows, 16 + 4 * rows)
+        monkeypatch.setenv("GMLX_DS41_SDPA_ROPE", "0")
+        recs.on(True)
+        ref_r = _decode(model, ids_r, 16, rows)
+        monkeypatch.setenv("GMLX_DS41_SDPA_ROPE", "1")
+        recs.on(True)
+        got_r = _decode(model, ids_r, 16, rows)
+        for p, g in zip(ref_r[0], got_r[0]):
+            assert float(np.abs(p - g).max()) < 5e-2
+
+    prompts = [_ids(81, 14), _ids(82, 18)]
+    steps = [_ids(83, 6), _ids(84, 6)]
+    monkeypatch.setenv("GMLX_DS41_SDPA_ROPE", "0")
+    recs.on(True)
+    ref_batch, _ = _batch_decode(model, prompts, steps, rows=1)
+    monkeypatch.setenv("GMLX_DS41_SDPA_ROPE", "1")
+    recs.on(True)
+    got_batch, _ = _batch_decode(model, prompts, steps, rows=1)
+    for p, g in zip(ref_batch, got_batch):
+        assert float(np.abs(p - g).max()) < 5e-2
+
+    # 3. Fallback when kq lacks rope_freqs docstring capability.
+    monkeypatch.setattr(records, "_SDPA_ROPE_CAP", [False])
+    assert not records._sdpa_rope_ok(model.model.layers[0], 1, 1)
+    recs.on(True)
+    fb_r = _decode(model, _ids(74, 20), 16, 1)
+    for g in fb_r[0]:
+        assert np.isfinite(g).all()
