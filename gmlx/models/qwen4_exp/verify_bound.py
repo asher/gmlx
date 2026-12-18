@@ -175,7 +175,7 @@ class _Held:
 
     __slots__ = ("kq", "sid", "stream")
 
-    def __init__(self, kq, sid: int, stream):
+    def __init__(self, kq, sid: int, stream=None):
         self.kq, self.sid, self.stream = kq, sid, stream
 
     def close(self) -> None:
