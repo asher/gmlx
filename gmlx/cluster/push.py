@@ -77,7 +77,7 @@ from typing import Any, Callable
 from . import protocol
 from .errors import CLOSING, ClusterLinkError, ClusterProtocolError, Status
 from .link import CONTINUE_EVERY_S
-from .protocol import ROLE_FILE, Dtype, Frame, Op, Tensor
+from .protocol import ROLE_FILE, Dtype, Flag, Frame, Op, Tensor
 
 _log = logging.getLogger(__name__)
 
@@ -1399,9 +1399,12 @@ class Receiver:
         threading.Thread(target=run, daemon=True, name="gmlx-push-work").start()
         stall = self.listener.timeouts.timeout_s
         try:
-            while not done.wait(CONTINUE_EVERY_S):
-                s.conn.send(protocol.continue_frame(req, protocol.STATE_WRITING, nbytes()),
-                            deadline=None, stall_s=stall)
+            if req.has(Flag.NO_REPLY):
+                done.wait()
+            else:
+                while not done.wait(CONTINUE_EVERY_S):
+                    s.conn.send(protocol.continue_frame(req, protocol.STATE_WRITING, nbytes()),
+                                deadline=None, stall_s=stall)
         except BaseException:
             done.wait()
             raise

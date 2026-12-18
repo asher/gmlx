@@ -10,8 +10,8 @@ viewed as bfloat16 when it becomes an MLX array.
 
 Every frame a peer sends is bounded before a byte of its body is read:
 handshake frames by ``PREAUTH_META_MAX`` and no tensors, later frames by
-``META_MAX`` of meta, no tensors on the ops that carry none
-(``NO_PAYLOAD_OPS``), and a payload no larger than the receiver's
+``META_MAX`` of meta, tensors only on the ops that carry them
+(``PAYLOAD_OPS``), and a payload no larger than the receiver's
 ``payload_room``, its memory that is not wired
 (:func:`gmlx.cluster.transport.payload_room`; :class:`ClusterFrameTooLarge`,
 which a receiver may answer once it has discarded the frame). Meta is
@@ -104,13 +104,9 @@ class Op(IntEnum):
     FILE_END = 66
 
 
-# Ops whose requests and replies never carry tensors. A frame of one of
-# these with a descriptor or a payload is refused before its body is read.
-NO_PAYLOAD_OPS = frozenset({
-    Op.HELLO, Op.AUTH, Op.PING, Op.STAT, Op.BYE, Op.LOAD, Op.UNLOAD,
-    Op.CACHE_MAKE, Op.CACHE_PREPARE, Op.CACHE_FINALIZE, Op.CACHE_EXTEND,
-    Op.CACHE_FILTER, Op.CACHE_EXTRACT, Op.CACHE_CLONE, Op.CACHE_MERGE,
-    Op.CACHE_RESERVE, Op.CACHE_TRIM, Op.CACHE_FREE, Op.FILE_STAT, Op.FILE_END})
+# Only these opcodes may carry tensors / payload bytes (allowlist so new or
+# unknown ops such as Op.LEDGER cannot allocate payloads before dispatch).
+PAYLOAD_OPS = frozenset({Op.FORWARD, Op.FORWARD | REPLY, Op.FILE_DATA})
 
 
 def op_name(op: int) -> str:
@@ -428,44 +424,44 @@ def parse_body(header: Header, body) -> tuple[list, Stats | None, dict | None]:
     if len(body) != header.body_len:
         raise ClusterProtocolError(
             f"frame body is {header.body_len} bytes, got {len(body)}")
-    mv = memoryview(body)
-    descs = []
-    total = 0
-    off = 0
-    for _ in range(header.n_tensors):
-        dtype, ndim, role, *rest = DESC.unpack(mv[off:off + DESC.size])
-        off += DESC.size
-        dims = rest[:MAX_NDIM]
-        if ndim > MAX_NDIM:
-            raise ClusterProtocolError(f"a tensor descriptor has {ndim} dims")
-        if any(dims[ndim:]):
-            raise ClusterProtocolError("a tensor descriptor sets dims past its ndim")
-        shape = tuple(dims[:ndim])
-        n = nbytes_of(dtype, shape)
-        if not n or n > DIM_MAX:
-            _check_makeable(dtype, shape, n)
-        total += n
-        descs.append((role, dtype, shape, n))
-    if total != header.payload_len:
-        raise ClusterProtocolError(
-            f"tensor descriptors need {total} payload bytes, the header says "
-            f"{header.payload_len}")
-    stats = None
-    if header.flags & Flag.HAS_STATS:
-        stats = Stats.unpack(mv[off:off + STATS.size])
-        off += STATS.size
-    meta = None
-    if header.meta_len:
-        try:
-            meta = json.loads(bytes(mv[off:off + header.meta_len]).decode("utf-8"),
-                              parse_float=_finite, parse_constant=_no_constant)
-        except RecursionError:
-            raise ClusterProtocolError("frame meta nests too deep") from None
-        except (ValueError, MemoryError) as e:     # UnicodeDecodeError is a ValueError
-            raise ClusterProtocolError(f"frame meta is not JSON: {e}") from None
-        if not isinstance(meta, dict):
-            raise ClusterProtocolError("frame meta must be a JSON object")
-    return descs, stats, meta
+    with memoryview(body) as mv:
+        descs = []
+        total = 0
+        off = 0
+        for _ in range(header.n_tensors):
+            dtype, ndim, role, *rest = DESC.unpack(mv[off:off + DESC.size])
+            off += DESC.size
+            dims = rest[:MAX_NDIM]
+            if ndim > MAX_NDIM:
+                raise ClusterProtocolError(f"a tensor descriptor has {ndim} dims")
+            if any(dims[ndim:]):
+                raise ClusterProtocolError("a tensor descriptor sets dims past its ndim")
+            shape = tuple(dims[:ndim])
+            n = nbytes_of(dtype, shape)
+            if not n or n > DIM_MAX:
+                _check_makeable(dtype, shape, n)
+            total += n
+            descs.append((role, dtype, shape, n))
+        if total != header.payload_len:
+            raise ClusterProtocolError(
+                f"tensor descriptors need {total} payload bytes, the header says "
+                f"{header.payload_len}")
+        stats = None
+        if header.flags & Flag.HAS_STATS:
+            stats = Stats.unpack(mv[off:off + STATS.size])
+            off += STATS.size
+        meta = None
+        if header.meta_len:
+            try:
+                meta = json.loads(bytes(mv[off:off + header.meta_len]).decode("utf-8"),
+                                  parse_float=_finite, parse_constant=_no_constant)
+            except RecursionError:
+                raise ClusterProtocolError("frame meta nests too deep") from None
+            except (ValueError, MemoryError) as e:     # UnicodeDecodeError is a ValueError
+                raise ClusterProtocolError(f"frame meta is not JSON: {e}") from None
+            if not isinstance(meta, dict):
+                raise ClusterProtocolError("frame meta must be a JSON object")
+        return descs, stats, meta
 
 
 def _finite(text: str) -> float:
@@ -510,8 +506,11 @@ def check_limits(header: Header, *, preauth: bool = False,
     if header.meta_len > META_MAX:
         raise ClusterProtocolError(
             f"frame meta of {header.meta_len} bytes, past the {META_MAX}-byte limit")
-    if (header.n_tensors or header.payload_len) and (header.op & ~REPLY) in NO_PAYLOAD_OPS:
+    if (header.n_tensors or header.payload_len) and header.op not in PAYLOAD_OPS:
         raise ClusterProtocolError(f"{op_name(header.op)} carries no tensors")
+    if header.payload_len and not header.n_tensors:
+        raise ClusterProtocolError(
+            f"{op_name(header.op)} claims {header.payload_len} payload bytes with 0 tensors")
     if header.payload_len > ROOM_FREE_MAX and payload_room is not None:
         room = int(payload_room())
         if header.payload_len > room:
@@ -528,9 +527,20 @@ def read_frame(recv_exact: Callable[[int], Any], *, preauth: bool = False,
     header = parse_header(recv_exact(HEADER.size))
     check_limits(header, preauth=preauth, payload_room=payload_room)
     body = recv_exact(header.body_len) if header.body_len else b""
-    descs, stats, meta = parse_body(header, body)
+    try:
+        descs, stats, meta = parse_body(header, body)
+    finally:
+        close_body = getattr(body, "close", None)
+        if callable(close_body):
+            close_body()
     payload = recv_exact(header.payload_len) if header.payload_len else b""
-    return build(header, descs, stats, meta, payload)
+    try:
+        return build(header, descs, stats, meta, payload)
+    except BaseException:
+        close_payload = getattr(payload, "close", None)
+        if callable(close_payload):
+            close_payload()
+        raise
 
 
 def decode(data) -> Frame:

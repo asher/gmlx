@@ -52,6 +52,7 @@ import copy
 import gc
 import itertools
 import logging
+import math
 import os
 import queue
 import re
@@ -62,7 +63,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
 from . import protocol
-from .errors import ClusterLinkError, ClusterRefusal, Status
+from .errors import ClusterLinkError, ClusterProtocolError, ClusterRefusal, Status
 from .link import CONTINUE_EVERY_S
 from .memory import ANY
 from .protocol import Flag, Frame, Op
@@ -1932,11 +1933,14 @@ class Hosting:
                          name=f"gmlx-segment-load-{spec.start}-{spec.end}").start()
         stall = self.listener.timeouts.timeout_s
         try:
-            while not done.wait(CONTINUE_EVERY_S):
-                s.conn.send(protocol.continue_frame(req, spec.progress.state,
-                                                    spec.progress.nbytes,
-                                                    flags=self._reply_flags(s)),
-                            deadline=None, stall_s=stall)
+            if req.has(Flag.NO_REPLY):
+                done.wait()
+            else:
+                while not done.wait(CONTINUE_EVERY_S):
+                    s.conn.send(protocol.continue_frame(req, spec.progress.state,
+                                                        spec.progress.nbytes,
+                                                        flags=self._reply_flags(s)),
+                                deadline=None, stall_s=stall)
         except BaseException:
             done.wait()
             entry = box.get("entry")
@@ -2125,10 +2129,12 @@ class Hosting:
             raise SegmentOpError(Status.E_EVICTED, "the segment was evicted from this Mac")
         try:
             job = host.run(lambda: host.forward(handle, req.tensors, int(req.aux)),
-                           phase=phase, tick=tick)
+                           phase=phase, tick=None if req.has(Flag.NO_REPLY) else tick)
         except SegmentGone:
             raise SegmentOpError(Status.E_EVICTED,
                                  "the segment was evicted from this Mac") from None
+        except ClusterProtocolError as e:
+            raise SegmentOpError(Status.E_PROTO, str(e)) from None
         except (SegmentOpError, ClusterLinkError):
             # A link that drops mid-forward ends its session, which logs one
             # line for it.
@@ -2399,6 +2405,24 @@ def _variant(vlm: dict | None, rope: dict | None, tables: str | None = None,
 # the GGUF agree on. The rope options are checked apart.
 _GEOMETRY = ("hidden_size", "num_hidden_layers", "num_attention_heads",
              "num_key_value_heads", "vocab_size", "head_dim", "rope_theta")
+_STRUCTURAL = ("rms_norm_eps", "tie_word_embeddings", "attention_bias",
+               "layer_types", "sliding_window", "intermediate_size",
+               "moe_intermediate_size", "num_experts")
+_FLOAT_KEYS = frozenset({"rope_theta", "rms_norm_eps"})
+
+
+def _same_config_value(key: str, theirs, mine) -> bool:
+    if theirs is None:
+        return False
+    if key in _FLOAT_KEYS:
+        if isinstance(theirs, bool) or not isinstance(theirs, (int, float)):
+            return False
+        return math.isclose(float(theirs), float(mine), rel_tol=1e-9, abs_tol=0.0)
+    if isinstance(mine, bool):
+        return isinstance(theirs, bool) and theirs is mine
+    if isinstance(theirs, bool):
+        return False
+    return theirs == mine
 
 
 def _mrope_section(text: dict):
@@ -2451,18 +2475,16 @@ def _check_carried(path: str, vlm: dict, rope: dict | None) -> None:
     if own.get("num_hidden_layers") is None:
         raise ValueError(f"this Mac's copy of the GGUF has no num_hidden_layers to verify "
                          f"{vlm['model_type']}")
-    for key in _GEOMETRY:
+    for key in (*_GEOMETRY, *_STRUCTURAL):
         theirs, mine = text.get(key), own.get(key)
-        # The layer count bounds what the skeleton builds: never left out.
-        if mine is not None and theirs != mine and (
-                theirs is not None or key == "num_hidden_layers"):
+        if mine is not None and not _same_config_value(key, theirs, mine):
             raise ValueError(f"the {vlm['model_type']} config of the LOAD has {key} "
                              f"{theirs!r}, and this Mac's copy of the GGUF has {mine!r}")
     theirs = _mrope_section(text)
-    mine = None if theirs is None else _own_mrope(path, vlm["model_type"])
+    mine = _own_mrope(path, vlm["model_type"])
     if mine is not None:
         try:
-            same = [int(s) for s in theirs] == mine
+            same = theirs is not None and [int(s) for s in theirs] == mine
         except (TypeError, ValueError):
             same = False
         if not same:

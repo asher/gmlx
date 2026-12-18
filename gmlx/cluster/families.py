@@ -241,11 +241,18 @@ class _Gemma4Loop(LayerLoop):
         caches = self._caches(trunk, cache_seg, start, end)
         first = trunk.first_kv_shared_layer_idx
         ple = carry.get("per_layer_inputs")
-        if ple is not None and ple.shape[2] != end - start:
-            # A coordinator of another build sends every layer's.
-            raise ClusterProtocolError(
-                f"a request for layers {start}-{end} carries the per-layer inputs of "
-                f"{ple.shape[2]} layers, not {end - start}")
+        if ple is not None:
+            want_dim = int(trunk.hidden_size_per_layer_input or 0)
+            if (ple.dtype not in (mx.float16, mx.bfloat16, mx.float32)
+                    or ple.ndim != 4
+                    or tuple(ple.shape[:2]) != tuple(h.shape[:2])
+                    or ple.shape[2] != end - start
+                    or (want_dim and ple.shape[3] != want_dim)):
+                # A coordinator of another build sends every layer's or wrong shape.
+                raise ClusterProtocolError(
+                    f"a request for layers {start}-{end} carries per_layer_inputs of "
+                    f"shape {tuple(ple.shape)} and dtype {ple.dtype}, expected "
+                    f"({h.shape[0]}, {h.shape[1]}, {end - start}, {want_dim})")
         keep = int(carry["keep_last"][0].item()) if "keep_last" in carry else 0
         masks = [aux[trunk.config.layer_types[i]] for i in range(start, end)]
         # The trunk's first kept-column layer, read where the last
@@ -646,18 +653,24 @@ class _KimiK3Loop(_HybridLoop):
             return mod.create_attention_mask(h, c, return_array=True)
         return super().mask(mod, trunk, kind, h, c)
 
-    def _mixer(self, trunk, carry):
+    def _mixer(self, trunk, carry, h_shape=None):
         mod = trunk_module(trunk, self.trunk_classes)
         mixer = mod._ResidualMixer(trunk.args.rms_norm_eps,
                                    enabled=trunk.args.attn_res_block_size > 0 and mod._ATTNRES)
         bank = carry.get("bank")
         if bank is not None:
+            if (bank.dtype not in (mx.float16, mx.bfloat16, mx.float32)
+                    or bank.ndim < 2
+                    or (h_shape is not None and tuple(bank.shape[1:]) != tuple(h_shape))):
+                raise ClusterProtocolError(
+                    f"a Kimi K3 forward carries bank of shape {tuple(bank.shape)} "
+                    f"and dtype {bank.dtype}")
             mixer.raw = [bank[i] for i in range(bank.shape[0])]
             mixer.normed = [mixer._rms(r) for r in mixer.raw]
         return mixer
 
     def layers(self, trunk, h, cache_seg, start, end, aux, carry):
-        mixer = self._mixer(trunk, carry)
+        mixer = self._mixer(trunk, carry, h_shape=h.shape)
         held = len(mixer.raw)
         for i, c in self.pairs(trunk, cache_seg, start, end):
             h = trunk.layers[i](h, mixer, mask=aux[self.kind(trunk, i)], cache=c)
@@ -667,9 +680,28 @@ class _KimiK3Loop(_HybridLoop):
         return h, back
 
     def merge_carry(self, trunk, carry, back, start, end):
+        extra = sorted(set(back) - {"bank"})
+        if extra:
+            raise ClusterProtocolError(
+                f"a reply for layers {start}-{end} carries {', '.join(extra)}, "
+                "which no segment sends back")
         made = back.get("bank")
-        got = 0 if made is None else made.shape[0]
         want = self._banked(trunk, start, end)
+        if made is not None:
+            if (made.dtype not in (mx.float16, mx.bfloat16, mx.float32)
+                    or made.ndim != 4):
+                raise ClusterProtocolError(
+                    f"a reply for layers {start}-{end} carries bank of shape "
+                    f"{tuple(made.shape)} and dtype {made.dtype}")
+            got = made.shape[0]
+            prior = carry.get("bank")
+            if prior is not None and (tuple(made.shape[1:]) != tuple(prior.shape[1:])
+                                      or made.dtype != prior.dtype):
+                raise ClusterProtocolError(
+                    f"a reply for layers {start}-{end} carries bank shape "
+                    f"{tuple(made.shape)} incompatible with {tuple(prior.shape)}")
+        else:
+            got = 0
         if got != want:
             # A follower of another build sends back the whole bank.
             raise ClusterProtocolError(f"a reply for layers {start}-{end} carries {got} "
@@ -884,9 +916,13 @@ class _DeepseekV4Loop(_WideLoop):
     def layers(self, trunk, h, cache_seg, start, end, aux, carry):
         mod = trunk_module(trunk, self.trunk_classes)
         caches = segment_caches(cache_seg, start, end)
+        ids = carry.get("input_ids")
+        if ids is None:
+            raise ClusterProtocolError(
+                f"a DeepSeek-V4 forward for layers {start}-{end} requires input_ids")
         pending = None
         for i, c in zip(range(start, end), caches):
-            h, pending = trunk.layers[i](h, aux, c, carry["input_ids"], carry=pending,
+            h, pending = trunk.layers[i](h, aux, c, ids, carry=pending,
                                          carry_mode=True)
         if pending is not None:
             h = mod.hc_expand_m1(*pending)
@@ -1093,12 +1129,29 @@ class _HyV4FlashLoop(_WideLoop):
             return {k: v for k, v in carry.items() if k != "rows_at"}
         return carry
 
+    def merge_carry(self, trunk, carry, back, start, end):
+        if "head_ops" in back and end < len(trunk.layers):
+            raise ClusterProtocolError(
+                f"a reply for non-last layers {start}-{end} carries head_ops")
+        return super().merge_carry(trunk, carry, back, start, end)
+
     def local_aux(self, trunk, h, cache_seg, start, end, carry):
         """This segment's engram rows by slot, read as the whole model
         reads them: started, then the next chunk's held behind them."""
         ids = carry.get("engram_ids")
+        live = carry.get("engram_live")
+        if live is not None:
+            if live.dtype != mx.bool_ or tuple(live.shape) != (h.shape[0], h.shape[1]):
+                raise ClusterProtocolError(
+                    f"a HY4-Flash forward carries engram_live of shape "
+                    f"{tuple(live.shape)} and dtype {live.dtype}, expected "
+                    f"({h.shape[0]}, {h.shape[1]}) bool")
         slots = [trunk.layers[i].engram_slot for i in range(start, end)
                  if trunk.layers[i].engram is not None]
+        if live is not None and slots and ids is None:
+            raise ClusterProtocolError(
+                f"a HY4-Flash forward for layers {start}-{end} carries engram_live "
+                "without engram_ids")
         if ids is None or not slots:
             return None
         pick = mx.array(slots)
@@ -1108,7 +1161,7 @@ class _HyV4FlashLoop(_WideLoop):
         if pf is not None:
             pf(mine)
         rows = None
-        if carry.get("engram_live") is not None:
+        if live is not None:
             mod = trunk_module(trunk, self.trunk_classes)
             rows = dict(zip(slots, mod._slot_rows(table, mine)))
         hold, ahead = getattr(table, "hold_ahead", None), carry.get("engram_ahead")
@@ -1353,12 +1406,37 @@ class _DeepseekV41Loop(_WideLoop):
             offset = mx.array(offset)
         return {"mask": mask, "offset": offset}
 
+    def merge_carry(self, trunk, carry, back, start, end):
+        out = super().merge_carry(trunk, carry, back, start, end)
+        got = back.get("pre_mix")
+        want = carry.get("pre_mix")
+        if got is None:
+            raise ClusterProtocolError(
+                f"a reply for layers {start}-{end} omitted pre_mix")
+        if (got.dtype not in (mx.float16, mx.bfloat16, mx.float32)
+                or (want is not None and tuple(got.shape) != tuple(want.shape))):
+            raise ClusterProtocolError(
+                f"a reply for layers {start}-{end} carries pre_mix of shape "
+                f"{tuple(got.shape)} and dtype {got.dtype}")
+        return out
+
     def layers(self, trunk, h, cache_seg, start, end, aux, carry):
         from gmlx.cache.kv_cache import CacheList
 
         mod = trunk_module(trunk, self.trunk_classes)
         caches = segment_caches(cache_seg, start, end)
-        ids, pre_mix = carry["input_ids"], carry["pre_mix"]
+        ids = carry.get("input_ids")
+        pre_mix = carry.get("pre_mix")
+        if ids is None or pre_mix is None:
+            raise ClusterProtocolError(
+                f"a DeepSeek-V4.1 forward for layers {start}-{end} requires "
+                "input_ids and pre_mix")
+        if (pre_mix.dtype not in (mx.float16, mx.bfloat16, mx.float32)
+                or tuple(pre_mix.shape) != tuple(h.shape[:3])):
+            raise ClusterProtocolError(
+                f"a DeepSeek-V4.1 forward carries pre_mix of shape "
+                f"{tuple(pre_mix.shape)} and dtype {pre_mix.dtype}, expected "
+                f"{tuple(h.shape[:3])} float")
         row_ids = carry.get("engram_ids")
         streams = mod.SharedStreams()
         fused = (mod._hc_fused_route() and h.dtype in (mx.float16, mx.bfloat16)

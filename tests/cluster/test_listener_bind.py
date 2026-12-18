@@ -948,3 +948,24 @@ def test_pairing_replace_peer_returns_old_and_port_hold_locks(tmp_path, monkeypa
     home.hold_port(8790, time.time() + 60)
     home.release_port(8790)
     assert len(locks) == 2
+
+
+def test_wildcard_refusal_and_tcp_listen_reject_none_any_and_unspecified_dns(monkeypatch):
+    from gmlx.cluster import discovery, transport as tr
+
+    assert discovery.wildcard_refusal(None) is not None
+    assert discovery.wildcard_refusal("ANY") is not None
+    assert discovery.wildcard_refusal("Any") is not None
+    assert discovery.wildcard_refusal("127.0.0.1") is None
+
+    with pytest.raises(ValueError, match="unspecified"):
+        tr.TcpTransport().listen(None, 0)
+
+    monkeypatch.setattr(
+        tr, "_addrinfo",
+        lambda host, port, passive=False: (
+            socket.AF_INET, socket.SOCK_STREAM, 0, "", ("0.0.0.0", port)
+        ),
+    )
+    with pytest.raises(ValueError, match="unspecified"):
+        tr.TcpTransport().listen("wildcard.example", 0)

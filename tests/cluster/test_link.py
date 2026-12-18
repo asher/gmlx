@@ -1214,3 +1214,78 @@ def test_link_request_preserves_protocol_error_at_deadline(monkeypatch):
         link.request(Op.HELLO, deadline=Deadline.fixed(5.0), preauth=True)
     assert not exc.value.timed_out
     assert not isinstance(exc.value, ClusterNoAnswer)
+
+
+def test_no_reply_ping_stat_closing_status_payload_allowlist_and_mmap_close(nodes, monkeypatch):
+    import mmap as _mmap
+
+    from gmlx.cluster import protocol as proto, transport as tr
+
+    a, b = nodes
+    b.listener.handle(Op.CACHE_FREE, lambda s, req: req.reply(status=Status.E_PROTO, meta={"error": "bad"}))
+    link = a.link_to(b)
+    try:
+        # NO_REPLY PING and STAT must not emit replies that desync the next request.
+        link.conn.send(P.Frame(op=Op.PING, seq=10, flags=P.Flag.NO_REPLY), deadline=None)
+        link.conn.send(P.Frame(op=Op.STAT, seq=11, flags=P.Flag.NO_REPLY), deadline=None)
+        rtt = link.ping()
+        assert isinstance(rtt, float) and rtt >= 0.0
+        # A NO_REPLY op returning a CLOSING status (E_PROTO) must close the server session.
+        link.conn.send(P.Frame(op=Op.CACHE_FREE, seq=12, flags=P.Flag.NO_REPLY), deadline=None)
+        with pytest.raises(ClusterLinkError):
+            link.ping()
+    finally:
+        link.close()
+
+    # M20: allowlist rejects Op.LEDGER and unknown op with payload, and n_tensors=0 + payload_len>0
+    # raises immediate ClusterProtocolError instead of ClusterFrameTooLarge.
+    for bad_op in (Op.LEDGER, 200, Op.FILE_DATA | P.REPLY):
+        hdr = proto.Header(bad_op, 0, 1, 1, 0, 0, 0, 0, 0, 16)
+        with pytest.raises(ClusterProtocolError, match="carries no tensors"):
+            proto.check_limits(hdr, payload_room=lambda: 1)
+    hdr_zero = proto.Header(Op.FORWARD, 0, 0, 1, 0, 0, 0, 0, 0, 10 ** 9)
+    with pytest.raises(ClusterProtocolError, match="0 tensors"):
+        proto.check_limits(hdr_zero, payload_room=lambda: 1)
+
+    # M21: anonymous mmap closed on _recv_exact error and after read_frame parses body.
+    made_mmaps: list = []
+    real_mmap = _mmap.mmap
+
+    def track_mmap(fileno, length):
+        m = real_mmap(fileno, length)
+        made_mmaps.append(m)
+        return m
+
+    monkeypatch.setattr(tr.mmap, "mmap", track_mmap)
+    s1, s2 = socket.socketpair()
+    try:
+        conn = tr.TcpConn(s1, "beta")
+        s2.close()
+        with pytest.raises(ConnectionResetError):
+            conn._recv_exact(tr.RECV_CHUNK + 64, deadline=None, stall_s=None, started=[False])
+        assert made_mmaps and made_mmaps[-1].closed
+    finally:
+        s1.close()
+
+    # read_frame closes an mmap body after parse_body succeeds and on parse_body failure.
+    meta_bytes = b'{"k":"' + b"x" * 64 + b'"}'
+    hdr_bytes = P.HEADER.pack(
+        P.MAGIC, P.PROTO, int(Op.PING), int(P.Flag.HAS_META), 0, 1, 0, 0, 0,
+        len(meta_bytes), 0, 0,
+    )
+    body_map = real_mmap(-1, len(meta_bytes))
+    body_map.write(meta_bytes)
+    chunks = iter([hdr_bytes, body_map])
+    frame = proto.read_frame(lambda n: next(chunks))
+    assert frame.meta == {"k": "x" * 64}
+    assert body_map.closed
+
+    bad_map = real_mmap(-1, 4)
+    bad_map.write(b"{bad")
+    hdr_bad = P.HEADER.pack(
+        P.MAGIC, P.PROTO, int(Op.PING), int(P.Flag.HAS_META), 0, 2, 0, 0, 0, 4, 0, 0,
+    )
+    chunks_bad = iter([hdr_bad, bad_map])
+    with pytest.raises(ClusterProtocolError):
+        proto.read_frame(lambda n: next(chunks_bad))
+    assert bad_map.closed

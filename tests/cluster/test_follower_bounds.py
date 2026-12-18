@@ -1354,3 +1354,118 @@ def test_gemma4_merge_carry_rejects_unsolicited_or_modified_keep_last():
     # 1D per_layer_inputs echo raises ClusterProtocolError cleanly (no IndexError).
     with pytest.raises(ClusterProtocolError, match="per_layer_inputs"):
         loop.merge_carry(trunk, {}, {"per_layer_inputs": mx.array([1.0], mx.float32)}, 2, 4)
+
+
+def test_float_bool_and_required_carries_raise_protocol_error(monkeypatch):
+    from types import SimpleNamespace
+
+    from gmlx.cluster import contract
+    from gmlx.cluster.errors import ClusterProtocolError
+
+    # _KimiK3Loop: 0D or wrong-dtype bank fails merge_carry and _mixer cleanly.
+    kimi = contract.adapter_for("kimi_k3")
+    monkeypatch.setattr(kimi, "_banked", lambda t, s, e: 1)
+    kimi_trunk = SimpleNamespace(
+        args=SimpleNamespace(rms_norm_eps=1e-6, attn_res_block_size=1),
+        layers=[SimpleNamespace(banked=True)] * 4,
+    )
+    with pytest.raises(ClusterProtocolError, match="bank"):
+        kimi.merge_carry(kimi_trunk, {}, {"bank": mx.array(1.0, mx.float32)}, 1, 2)
+    with pytest.raises(ClusterProtocolError, match="bank"):
+        kimi.merge_carry(kimi_trunk, {}, {"bank": mx.zeros((1, 1, 1, 4), mx.int32)}, 1, 2)
+
+    # _Gemma4Loop: <4D per_layer_inputs raises ClusterProtocolError instead of IndexError.
+    g4 = contract.adapter_for("gemma4_text")
+    g4_trunk = SimpleNamespace(
+        first_kv_shared_layer_idx=2,
+        hidden_size_per_layer_input=4,
+        layers=[object()] * 4,
+        config=SimpleNamespace(layer_types=["full_attention"] * 4),
+    )
+    with pytest.raises(ClusterProtocolError, match="per_layer_inputs"):
+        g4.layers(g4_trunk, mx.zeros((1, 2, 8)), None, 2, 4, {},
+                  {"per_layer_inputs": mx.zeros((1, 2), mx.float32)})
+
+    # _HyV4FlashLoop: engram_live without engram_ids and non-last head_ops rejected.
+    hyf = contract.adapter_for("hy_v4_flash")
+    hyf_trunk = SimpleNamespace(
+        layers=[SimpleNamespace(engram=object(), engram_slot=0)] * 4,
+    )
+    with pytest.raises(ClusterProtocolError, match="engram_live"):
+        hyf.local_aux(hyf_trunk, mx.zeros((1, 2, 1, 8)), None, 1, 3,
+                      {"engram_live": mx.ones((1, 2), mx.bool_)})
+    with pytest.raises(ClusterProtocolError, match="engram_live"):
+        hyf.local_aux(hyf_trunk, mx.zeros((1, 2, 1, 8)), None, 1, 3,
+                      {"engram_live": mx.ones((1, 2), mx.float32)})
+    with pytest.raises(ClusterProtocolError, match="head_ops"):
+        hyf.merge_carry(hyf_trunk, {}, {"head_ops": mx.array(1, mx.int32)}, 1, 3)
+
+    # _DeepseekV4Loop and _DeepseekV41Loop: missing required carries and bad pre_mix.
+    ds4 = contract.adapter_for("deepseek_v4")
+    ds4_trunk = SimpleNamespace(layers=[object()] * 4)
+    with pytest.raises(ClusterProtocolError, match="input_ids"):
+        ds4.layers(ds4_trunk, mx.zeros((1, 2, 1, 8)), None, 1, 3, None, {})
+
+    ds41 = contract.adapter_for("deepseek_v41")
+    ds41_trunk = SimpleNamespace(layers=[object()] * 4)
+    with pytest.raises(ClusterProtocolError, match="pre_mix"):
+        ds41.layers(ds41_trunk, mx.zeros((1, 2, 2, 8)), None, 1, 3, {},
+                    {"input_ids": mx.zeros((1, 2), mx.int32)})
+    with pytest.raises(ClusterProtocolError, match="pre_mix"):
+        ds41.layers(ds41_trunk, mx.zeros((1, 2, 2, 8)), None, 1, 3, {},
+                    {"input_ids": mx.zeros((1, 2), mx.int32),
+                     "pre_mix": mx.zeros((1, 2, 9), mx.float32)})
+    with pytest.raises(ClusterProtocolError, match="omitted pre_mix"):
+        ds41.merge_carry(ds41_trunk, {"pre_mix": mx.zeros((1, 2, 2), mx.float32)}, {}, 1, 3)
+
+
+def test_vlm_check_carried_rejects_omitted_geometry_mrope_and_structural_drift(monkeypatch):
+    from gmlx.commands import tool_preflight
+    from gmlx.load import rope_scaling as rs
+
+    own = {
+        "model_type": "qwen3",
+        "hidden_size": 64,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "vocab_size": 128,
+        "head_dim": 16,
+        "rope_theta": 1000000.0,
+        "rms_norm_eps": 1e-6,
+        "tie_word_embeddings": False,
+        "attention_bias": False,
+        "intermediate_size": 128,
+    }
+    monkeypatch.setattr(tool_preflight, "_synth_config", lambda path: dict(own))
+    monkeypatch.setattr(host_mod, "_own_mrope", lambda path, mt: [24, 20, 20])
+    monkeypatch.setattr(rs, "resolve_file", lambda path, ov: rs.from_config(own))
+
+    def good_vlm():
+        tc = {**own, "rope_scaling": {"mrope_section": [24, 20, 20]}}
+        return {"model_type": "qwen3_vl", "config": {"model_type": "qwen3_vl", "text_config": tc}}
+
+    host_mod._check_carried("/fake.gguf", good_vlm(), None)
+
+    # Omitted rope_theta must be rejected.
+    bad_theta = good_vlm()
+    del bad_theta["config"]["text_config"]["rope_theta"]
+    with pytest.raises(ValueError, match="rope_theta"):
+        host_mod._check_carried("/fake.gguf", bad_theta, None)
+
+    # Omitted mrope_section when GGUF declares one must be rejected.
+    bad_mrope = good_vlm()
+    del bad_mrope["config"]["text_config"]["rope_scaling"]
+    with pytest.raises(ValueError, match="mrope_section"):
+        host_mod._check_carried("/fake.gguf", bad_mrope, None)
+
+    # Drifted rms_norm_eps and intermediate_size must be rejected.
+    bad_eps = good_vlm()
+    bad_eps["config"]["text_config"]["rms_norm_eps"] = 1e-5
+    with pytest.raises(ValueError, match="rms_norm_eps"):
+        host_mod._check_carried("/fake.gguf", bad_eps, None)
+
+    bad_inter = good_vlm()
+    bad_inter["config"]["text_config"]["intermediate_size"] = 256
+    with pytest.raises(ValueError, match="intermediate_size"):
+        host_mod._check_carried("/fake.gguf", bad_inter, None)

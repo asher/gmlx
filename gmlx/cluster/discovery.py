@@ -352,10 +352,13 @@ def wildcard_refusal(bind) -> str | None:
     """Why ``cluster.bind`` is refused, or None: an empty or unspecified
     address (``0.0.0.0``, ``::`` and their other spellings) would listen on
     every network of the Mac."""
+    if bind is None:
+        return (f"cluster.bind: None would listen on every network of this Mac; use "
+                f"{BIND_CHOICES}")
     text = str(bind).strip()
     host = text[1:-1] if text.startswith("[") and text.endswith("]") else text
     host = host.split("%", 1)[0].strip()
-    wild = host in ("", "*", "any")
+    wild = host.lower() in ("", "*", "any")
     if not wild:
         try:
             wild = ipaddress.ip_address(host).is_unspecified

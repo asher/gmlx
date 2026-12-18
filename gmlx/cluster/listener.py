@@ -1018,10 +1018,12 @@ class Listener:
                                  "the two Macs again")
                 return
             if op == Op.PING:
-                self._send(conn, self._stamp(s, req.reply()))
+                if not req.has(Flag.NO_REPLY):
+                    self._send(conn, self._stamp(s, req.reply()))
                 continue
             if op == Op.STAT:
-                self._send(conn, self._stamp(s, self._stat_reply(req)))
+                if not req.has(Flag.NO_REPLY):
+                    self._send(conn, self._stamp(s, self._stat_reply(req)))
                 continue
             fn = self._handlers.get(op)
             if fn is None:
@@ -1032,8 +1034,9 @@ class Listener:
                                        f"{self.name}"})))
                 continue
             reply = fn(s, req)
-            if reply is not None and not req.has(Flag.NO_REPLY):
-                conn.send(self._stamp(s, reply), deadline=None, stall_s=stall)
+            if reply is not None:
+                if not req.has(Flag.NO_REPLY):
+                    conn.send(self._stamp(s, reply), deadline=None, stall_s=stall)
                 if reply.status in CLOSING:
                     return               # the other end closes on it too
 

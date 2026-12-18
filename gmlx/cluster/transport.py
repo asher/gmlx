@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import abc
 import errno
+import ipaddress
 import logging
 import mmap
 import os
@@ -307,13 +308,19 @@ class TcpConn(Conn):
         bytes arrive. The header's bounds are checked before a payload is
         asked for, so a header that claims more than the peer sends costs
         at most RECV_CHUNK or the pages of what came."""
-        buf = bytearray(n) if n <= RECV_CHUNK else mmap.mmap(-1, n)
-        got = 0
-        with memoryview(buf) as view:
-            while got < n:
-                with view[got:] as part:
-                    got += self._recv_some(part, deadline, stall_s, started)
-        return buf
+        is_mmap = n > RECV_CHUNK
+        buf = mmap.mmap(-1, n) if is_mmap else bytearray(n)
+        try:
+            got = 0
+            with memoryview(buf) as view:
+                while got < n:
+                    with view[got:] as part:
+                        got += self._recv_some(part, deadline, stall_s, started)
+            return buf
+        except BaseException:
+            if is_mmap:
+                buf.close()
+            raise
 
     def _drain(self, n: int, deadline: float | None, stall_s: float | None,
                started: list) -> None:
@@ -554,7 +561,16 @@ class TcpTransport(Transport):
         ``interface`` too: its replies leave by that interface, so a
         handshake that arrives on another one does not complete. Raises
         ``OSError`` (errno EADDRINUSE when the port is taken)."""
+        if host is None:
+            raise ValueError("cannot listen on an unspecified host (None)")
         family, kind, proto, _, addr = _addrinfo(host, port, passive=True)
+        resolved = str(addr[0]).split("%", 1)[0]
+        try:
+            if ipaddress.ip_address(resolved).is_unspecified:
+                raise ValueError(f"refusing to listen on unspecified address {addr[0]!r}")
+        except ValueError as e:
+            if "unspecified" in str(e):
+                raise
         sock = socket.socket(family, kind, proto)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
