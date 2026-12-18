@@ -389,3 +389,15 @@ def test_lag_cycle_switch_is_independent_of_non_lag_switch(monkeypatch):
     assert hcm._hc_fused_lag_cycle() is False
     assert hcm._hc_fused_cycle() is True
 
+
+def test_wide_mma_probe_succeeds_on_apple_gpu():
+    """The float16 wide MMA probe passes on any real Apple GPU (catches
+    guard.eval signature regressions swallowed by except Exception)."""
+    from helpers import _real_apple_gpu
+    import gmlx.models.deepseek_v4.hyper_connection as hcm
+
+    if not _real_apple_gpu() or not hcm._HC_WIDE_FUSED_ENABLED:
+        pytest.skip("wide MMA probe needs a real Apple GPU with wide fused enabled")
+    hcm._WIDE_MMA_PROBE.pop(mx.float16, None)
+    assert hcm._wide_mma_ok(mx.float16) is True
+

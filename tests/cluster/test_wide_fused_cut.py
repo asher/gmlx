@@ -130,35 +130,11 @@ def test_deepseek_v41_wide_prefill_chains_fused_handoff_within_segments(monkeypa
     # layers when the GPU supports bf16 simdgroup MMA (segment [2, 6) chains
     # layers 2 -> 3 -> 4 -> 5; cut at engram layer 2 flushes identically to
     # the whole trunk so output is bit-equal).
-    mma_k = hc_mod._kern("_hc_front_wide_mma_kernel")
-    mma_supported = False
-    if mma_k is not None:
-        from gmlx.eval_guard import guard
-
-        try:
-            px = mx.ones((1, 16, 4, 64), dtype=mx.bfloat16)
-            pfn = mx.concatenate([
-                mx.ones((2, 1, 24, 128), dtype=mx.bfloat16),
-                mx.full((2, 1, 24, 128), 0.25, dtype=mx.bfloat16),
-            ], axis=1)
-            pm, ps = mma_k(
-                inputs=[px, pfn, mx.array([16], dtype=mx.int32)],
-                template=[("T", mx.bfloat16), ("D", 64)],
-                grid=(128, 1, 1), threadgroup=(128, 1, 1),
-                output_shapes=[(1, 16, 24), (1, 16, 1)],
-                output_dtypes=[mx.float32, mx.float32],
-            )
-            guard.eval(pm, ps, site="test_wide_mma_probe", owner="scratch")
-            mma_supported = (abs(float(pm[0, 0, 0].item()) - 320.0) < 1e-2
-                             and abs(float(ps[0, 0, 0].item()) - 256.0) < 1e-2)
-        except Exception:  # noqa: BLE001 - GPU without bfloat16 simdgroup MMA
-            mma_supported = False
-    if not mma_supported:
+    if not mma_on:
         return
 
     engram_cfg = {**cfg, "engram_layer_ids": [1, 2]}
     monkeypatch.setitem(tiny_families.CONFIGS, "deepseek_v41", engram_cfg)
-    monkeypatch.setitem(hc_mod._WIDE_MMA_PROBE, mx.bfloat16, True)
     ref_e = _served(tiny_families.build("deepseek_v41"))
 
     def copy_e(r, _mt):
