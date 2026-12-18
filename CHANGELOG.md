@@ -41,8 +41,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `draft_gguf` and catalog aliases for multi-folder repositories.
 - `gmlx chat` and `gmlx run` accept `--draft-gguf` alongside `--mmproj` from
   config on MTP bases instead of rejecting the combination.
-- `gmlx run` and `gmlx chat` now honor `--prefill-step-size` on speculative
-  decoding paths instead of dropping the flag.
+- `gmlx run` and `gmlx chat` now honor `--prefill-step-size` (up to the
+  speculative prefill cap) instead of dropping the flag.
 - DeepSeek-V4.1 decode no longer slows down at longer context depths.
 - Speculative rollbacks past a full sliding window no longer fail when a round
   rolls back twice on the same verify block.

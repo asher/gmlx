@@ -216,9 +216,27 @@ def test_cli_spec_rows_chunk_honors_prefill_step_and_arch_override(
     assert _rows_chunk(_v41_model(True), cache, ids, 128, None) == {
         "prefill_chunk": 512}
     monkeypatch.delenv("PREFILL_STEP_SIZE", raising=False)
-    # Non-V4.1 model honors explicit prefill_step_size and stays default unset
+    # Non-V4.1 model honors prefill_step_size and PREFILL_STEP_SIZE up to
+    # generation._PREFILL_CHUNK (4096) and stays default when unset.
     plain = SimpleNamespace(config=SimpleNamespace(model_type="llama"))
     assert _rows_chunk(plain, cache, ids, 128, None) == {}
     assert _rows_chunk(
         plain, cache, ids, 128, None, prefill_step_size=512
     ) == {"prefill_chunk": 512}
+    assert _rows_chunk(
+        plain, cache, ids, 128, None, prefill_step_size=3072
+    ) == {"prefill_chunk": 3072}
+    assert _rows_chunk(
+        plain, cache, ids, 128, None, prefill_step_size=16384
+    ) == {"prefill_chunk": 4096}
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "16384")
+    assert _rows_chunk(plain, cache, ids, 128, None) == {"prefill_chunk": 4096}
+    monkeypatch.delenv("PREFILL_STEP_SIZE", raising=False)
+    # Multimodal prompt_rows stays capped at speculative._PREFILL_CHUNK (2048).
+    assert _rows_chunk(
+        plain, cache, ids, 128, object(), prefill_step_size=16384
+    ) == {"prefill_chunk": 2048}
+    # A row-cost model with no requested step starts from speculative's 2048.
+    monkeypatch.setattr(pd, "row_bytes", lambda m: 1024 if m is plain else 0)
+    monkeypatch.setattr(pd, "run_request_step", lambda m, c, n, mt, step, **kw: step)
+    assert _rows_chunk(plain, cache, ids, 128, None) == {"prefill_chunk": 2048}

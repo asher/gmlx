@@ -1308,14 +1308,15 @@ def _rows_chunk(
     prefill_step_size: int | None = None,
 ) -> dict:
     """``stream_speculative``'s prefill chunk: honors ``prefill_step_size``
-    (or ``PREFILL_STEP_SIZE``), caps against a DeepSeek-V4.1 score profile's
-    ``base_step`` (including ``GMLX_DS41_PREFILL_STEP``), and applies
-    ``prefill_decay``'s registered row-cost and depth caps when active.
-    Empty when the default chunk applies unchanged."""
+    (or ``PREFILL_STEP_SIZE``) up to ``_PREFILL_CHUNK`` (4096), an active
+    score profile's ``base_step`` (including ``GMLX_DS41_PREFILL_STEP``), or
+    2048 when ``prompt_rows`` is supplied, and applies ``prefill_decay``'s
+    registered row-cost and depth caps when active. Empty when the default
+    chunk applies unchanged."""
     from gmlx.envflags import env_int
     from gmlx.gen import prefill_decay as pd
     from gmlx.gen import prefill_tail
-    from gmlx.spec.speculative import _PREFILL_CHUNK
+    from gmlx.spec.speculative import _PREFILL_CHUNK as _SPEC_PREFILL_CHUNK
 
     req = (
         int(prefill_step_size)
@@ -1340,11 +1341,11 @@ def _rows_chunk(
         if req is not None and base is not None:
             step = min(req, base)
         elif req is not None:
-            step = req
+            step = min(req, _PREFILL_CHUNK)
         elif base is not None:
             step = base
         elif pd.row_bytes(model):
-            step = _PREFILL_CHUNK
+            step = _SPEC_PREFILL_CHUNK
         else:
             return {}
         step = pd.run_request_step(model, prompt_cache, n, max_tokens, step)
@@ -1354,7 +1355,7 @@ def _rows_chunk(
                 pd.score_heads(model), profile=prof)
         return {"prefill_chunk": step}
 
-    base = min(req, _PREFILL_CHUNK) if req is not None else _PREFILL_CHUNK
+    base = min(req, _SPEC_PREFILL_CHUNK) if req is not None else _SPEC_PREFILL_CHUNK
     if pd.row_bytes(model):
         return {"prefill_chunk": pd.run_request_step(
             model, prompt_cache, n, max_tokens, base,

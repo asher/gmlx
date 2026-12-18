@@ -2214,11 +2214,17 @@ def _run_vlm_mtp(args) -> int:
         from gmlx._vendor.mlx_vlm.prompt_utils import apply_chat_template
 
         speech = speech_audio(args)
+        from gmlx.envflags import env_int
         from gmlx.spec.speculative import _PREFILL_CHUNK
 
-        step_check = (
+        req_step = (
             args.prefill_step_size
             if args.prefill_step_size is not None and args.prefill_step_size > 0
+            else env_int("PREFILL_STEP_SIZE", 0)
+        )
+        step_check = (
+            min(req_step, _PREFILL_CHUNK)
+            if req_step > 0
             else _PREFILL_CHUNK
         )
         why = unfit_request(model, tok, prompt, speech[1] if speech else 0,
@@ -3170,7 +3176,7 @@ def preload_wire_check(args, *, depth: int | None,
               else max(0, streamed_table_bytes(path) - deferred))
     drafter = _drafter_bytes(args, path)
     # A run prefills a model kept in memory in chunks of the asked step,
-    # else 2048 rows, and of _PREFILL_CHUNK rows beside a drafter.
+    # else 2048 rows, and of at most _PREFILL_CHUNK rows beside a drafter.
     from gmlx.gen.generation import _PREFILL_CHUNK
     from gmlx.gen.prefill_decay import _STOCK_BASE
 
