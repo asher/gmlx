@@ -691,6 +691,12 @@ class DS4PoolingCache(_BaseCache):
             total += sum(b.nbytes for b in bufs)
         return total
 
+    def admit_bytes(self):
+        """Accounting for the serve admission rate model: ``(per_token,
+        depth, row_bytes)`` in raw tokens so pooled ratios and step slack
+        price accurately without syncing arrays."""
+        return _pool_admit_bytes(self, self._pbuf, self._plen, self.ratio)
+
     def to_batch(self, left_padding):
         if not self._batch_prefill:
             from gmlx.cache import refusals
@@ -1584,3 +1590,50 @@ class DS4BatchPoolingCache(_BaseCache):
 
         return batch_cache
 
+    def admit_bytes(self):
+        """Accounting for the serve admission rate model: ``(per_token,
+        depth, row_bytes)`` in raw tokens summed over batch rows."""
+        plen = max(self._n, max(self._pool_lengths, default=0))
+        return _pool_admit_bytes(self, self._buf, plen, self.ratio)
+
+
+def _walk_arrays(v, depth: int = 2):
+    if isinstance(v, mx.array):
+        yield v
+    elif depth > 0 and isinstance(v, (list, tuple)):
+        for item in v:
+            yield from _walk_arrays(item, depth - 1)
+    elif depth > 0 and isinstance(v, dict):
+        for item in v.values():
+            yield from _walk_arrays(item, depth - 1)
+
+
+def _pool_admit_bytes(cache, pbuf, plen: int, ratio: int):
+    """Shared raw-token admission accounting for DS4PoolingCache and
+    DS4BatchPoolingCache. Reproduces total allocated bytes with zero syncs."""
+    seen = set()
+    pool_bytes = 0.0
+    cap = 0
+    if pbuf is not None:
+        bufs = pbuf if isinstance(pbuf, (tuple, list)) else (pbuf,)
+        for a in bufs:
+            if isinstance(a, mx.array) and id(a) not in seen:
+                seen.add(id(a))
+                pool_bytes += float(a.nbytes)
+                if cap == 0 and a.ndim >= 2:
+                    cap = int(a.shape[1])
+    other_bytes = 0.0
+    for v in vars(cache).values():
+        for a in _walk_arrays(v):
+            if id(a) not in seen:
+                seen.add(id(a))
+                other_bytes += float(a.nbytes)
+    r = max(1, int(ratio))
+    used_pools = max(0, min(int(plen), cap))
+    if cap <= 0 or pool_bytes <= 0.0 or used_pools <= 0:
+        return 0.0, 0, other_bytes + pool_bytes
+    per_token = pool_bytes / (cap * r)
+    depth = used_pools * r
+    used = per_token * depth
+    slack = max(0.0, pool_bytes - used)
+    return per_token, depth, other_bytes + slack

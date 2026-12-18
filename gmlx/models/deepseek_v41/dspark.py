@@ -58,6 +58,8 @@ def _batch_row_budget() -> int:
 class _BatchRingCache:
     """Per-row BufferedRotatingKVCache bundle for one DSpark stage at B >= 1."""
 
+    holds_row_caches = True
+
     def __init__(self, rows: List[BufferedRotatingKVCache]):
         self.rows = list(rows)
 

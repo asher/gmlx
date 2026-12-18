@@ -37,6 +37,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Deep concurrent speculative batches on DeepSeek-V4.1 no longer over-project
+  KV memory and serialize joining requests.
 - Companion drafter autodetection checks container type, hidden width and
   declared model family before enabling speculation, leaving the model plain
   when an unrelated drafter sits in the folder.

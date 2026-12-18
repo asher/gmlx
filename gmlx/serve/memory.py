@@ -386,7 +386,7 @@ def _spec_state(gen):
     cache array holds, at no fewer bytes, goes to ``shared_held``; one
     that mlx-kquant cannot place (a release without ``buffer_id``, or an
     array not yet evaluated) counts in full."""
-    from .memtrace import _arrays
+    from .memtrace import _arrays, _leaf_caches
 
     batch = gen._generation_batch
     depth_scaled = 0.0
@@ -413,9 +413,11 @@ def _spec_state(gen):
     draft = getattr(gen, "draft_model", None)
     dcache = getattr(draft, "_cache", None)
     if dcache:
-        for c in dcache:
+        for c in _leaf_caches(dcache):
             nbytes = sum(a.nbytes for a in _cache_arrays(c))
-            if _cache_depth(c) > 0:
+            win = getattr(c, "max_size", None)
+            windowed = isinstance(win, int) and win > 0
+            if not windowed and _cache_depth(c) > 0:
                 depth_scaled += nbytes
             else:
                 row_const += nbytes
@@ -424,12 +426,16 @@ def _spec_state(gen):
 
 def _cache_depth(c) -> int:
     """Token depth of a cache for the rate model: its integer ``offset``,
-    else the batch classes' integer ``_idx`` watermark (their ``offset`` is
-    a per-row vector, and reading it would sync), else 0, which marks
-    constant-size state."""
+    else ``_offset`` for rotating batch caches (whose ``_idx`` is a ring
+    write cursor that wraps to 1 on rotation), else the batch classes'
+    integer ``_idx`` watermark (their ``offset`` is a per-row vector, and
+    reading it would sync), else 0, which marks constant-size state."""
     off = getattr(c, "offset", None)
     if isinstance(off, int):
         return off
+    boff = getattr(c, "_offset", None)
+    if isinstance(boff, int):
+        return boff
     idx = getattr(c, "_idx", None)
     return idx if isinstance(idx, int) else 0
 
