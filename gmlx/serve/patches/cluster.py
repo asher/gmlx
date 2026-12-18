@@ -95,6 +95,7 @@ _RECHECK_LOCK = threading.RLock()
 # cancelling an in-flight to_thread(_start) stops the node instead of leaking it.
 _NODE_LOCK = threading.Lock()
 _START_GEN = 0
+_LIFESPAN_GEN = threading.local()
 # Signaled once cluster startup finishes or is skipped; starts set so
 # standalone preload calls without prepare_cluster do not block.
 _READY = threading.Event()
@@ -433,8 +434,14 @@ def _start(cfg, *, live: bool | None = None) -> None:
     global _NODE, _OFF, _RECHECK
     from gmlx.serve import bridge_vlm as serving
 
+    expected = getattr(_LIFESPAN_GEN, "gen", None)
     with _NODE_LOCK:
-        gen = _START_GEN
+        if expected is not None:
+            if _START_GEN != expected:
+                return
+            gen = expected
+        else:
+            gen = _START_GEN
     pool = getattr(importlib.import_module(_SERVER), "_kq_residency_pool", None)
     if pool is None:
         return
@@ -467,13 +474,17 @@ def _start(cfg, *, live: bool | None = None) -> None:
 
 
 def _start_lifespan(cfg, live: bool | None, gen: int) -> None:
-    """Wrapper for lifespan startup that skips ``_start`` if ``stop_cluster``
-    already ran while this thread waited to enter, without changing ``_start``'s
-    signature."""
+    """Wrapper for lifespan startup that passes ``gen`` via thread-local
+    storage so ``_start`` keeps its signature while closing any TOCTOU window
+    against ``stop_cluster``."""
     with _NODE_LOCK:
         if _START_GEN != gen:
             return
-    _start(cfg, live=live)
+    _LIFESPAN_GEN.gen = gen
+    try:
+        _start(cfg, live=live)
+    finally:
+        _LIFESPAN_GEN.gen = None
 
 
 def _ask_local_network(ccfg) -> None:
