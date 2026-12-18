@@ -850,9 +850,9 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
     import sys
 
     from gmlx.commands.tool_preflight import _shards
+    from gmlx.envflags import env_value
     from gmlx.load.headerscan import scan_gguf
     from gmlx.serve import capacity
-    from gmlx.envflags import env_value
     from gmlx.stream.table_pread import deferred_tables
     from gmlx.stream.table_stream import segment_table_context
 

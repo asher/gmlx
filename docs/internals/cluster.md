@@ -1476,9 +1476,9 @@ eviction of that entry would make room for.
   hold drains and waits the same way before it picks that mode, and
   takes the mode past its deadline. A LoRA turn whose measured room is
   short reclaims landed peer snapshots first, accounts for unfreed
-  pending bytes, takes idle segments, and drains busy segments before
-  waiting on chat models in use, holding the room as for the budget.
-  None drains a segment it does not need.
+  pending bytes, takes idle segments even while a chat model is busy,
+  and drains busy segments when no chat model is waited on, holding the
+  room as for the budget. None drains a segment it does not need.
 - Every wait of one load, the measures' settles and the drain waits,
   shares one deadline of `drain_wait_s` from its start; a LoRA turn's
   is its `Retry-After`, capped at `drain_wait_s`.
@@ -1515,16 +1515,16 @@ handle. The follower makes each new handle with its link's epoch. A
 handle of another link is `E_STALE` and an unknown one `E_NOT_FOUND`.
 Active handles are capped at `MAX_HANDLES_PER_SEGMENT` (4096) per
 segment and `MAX_HANDLES_PER_LINK` (4096) per link, and batch ops cap
-row counts at `MAX_BATCH_ROWS` (1024). `CACHE_FREE` is `NO_REPLY`
-(capped at `MAX_CACHE_FREE` handles per call), and one sent without
-`NO_REPLY` is `E_PROTO`. A reply carries the tokens the caches hold
-(`size`), their `bytes`, and the new `handle` for an op that makes one.
-`CACHE_TRIM` is `E_REFUSED`, and so is `CACHE_PREPARE` or
-`CACHE_FINALIZE` on caches without that step, `CACHE_FILTER` with no
-rows, and any mutating op (`CACHE_PREPARE`, `CACHE_FINALIZE`,
-`CACHE_EXTEND`, `CACHE_FILTER`, `CACHE_RESERVE`, `CACHE_MERGE`) naming a
-prefix snapshot. `CACHE_EXTEND` and `CACHE_MERGE` reject duplicate
-handles with `E_PROTO`. A `CACHE_FILTER` or `CACHE_EXTRACT` row past the
+row counts at `MAX_BATCH_ROWS` (4096). `CACHE_FREE` is `NO_REPLY`
+(grouping handles per segment into one call, bounded by the frame's
+`META_MAX`), and one sent without `NO_REPLY` is `E_PROTO`. A reply
+carries the tokens the caches hold (`size`), their `bytes`, and the new
+`handle` for an op that makes one. `CACHE_TRIM` is `E_REFUSED`, and so
+is `CACHE_PREPARE` or `CACHE_FINALIZE` on caches without that step,
+`CACHE_FILTER` with no rows, and any mutating op (`CACHE_PREPARE`,
+`CACHE_FINALIZE`, `CACHE_EXTEND`, `CACHE_FILTER`, `CACHE_RESERVE`) or
+`CACHE_MERGE` naming a prefix snapshot. `CACHE_EXTEND` and `CACHE_MERGE`
+reject duplicate handles with `E_PROTO`. A `CACHE_FILTER` or `CACHE_EXTRACT` row past the
 batch's rows, and a `CACHE_MERGE` whose `prefix_lens` does not name one
 length per cache, are `E_PROTO`, and so is a `CACHE_PREPARE` list whose
 length is not the rows, or a `CACHE_MAKE`, `CACHE_PREPARE` or
@@ -1993,10 +1993,12 @@ found fastest, which the planner does not read.
   over the prefill stages, `prefill_fixed_s` plus `prefill_layer_s` per
   token, the Theil-Sen line of the last `FIT_MOST` (256) stages
   (`prefill_fit`: the median slope over pairs of stages, then the median
-  intercept), so a few slow stages do not move it. Tiny tail remainder
-  stages below `FIT_MIN_STAGE_FRAC` of the median stage size are dropped
-  before fitting and link-rate estimation so short remainders do not skew
-  either figure. With fewer than `FIT_STAGES` (3) stages, the largest
+  intercept), so a few slow stages do not move it. When there are at
+  least two prefill stages and the largest has at least 64 tokens,
+  `_prefill_stages` drops tiny tail remainder stages below 16 tokens
+  before fitting and link-rate estimation (keeping all stages if none
+  has 16 or more tokens) so short remainders do not skew either figure.
+  With fewer than `FIT_STAGES` (3) stages, the largest
   under `FIT_SPAN` (4) times the smallest's tokens, or a term of the
   line below 0, it returns `prefill_fixed_s` as `None` and the median
   stage rate (each stage's time over its tokens), which one slow stage

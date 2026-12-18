@@ -971,7 +971,7 @@ class SegmentHost:
             hs.append(held)
         if (op in _MUTATES or op == Op.CACHE_MERGE) and any(h.snapshot for h in hs):
             raise SegmentOpError(Status.E_REFUSED,
-                                 "a prefix snapshot cannot be mutated in place")
+                                 "a prefix snapshot cannot be mutated in place or merged")
         is_snapshot = op == Op.CACHE_CLONE and bool(meta.get("snapshot"))
         if op in _MAKES and not is_snapshot and len(self.held) >= MAX_HANDLES_PER_SEGMENT:
             raise SegmentOpError(Status.E_NO_ROOM, (

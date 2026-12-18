@@ -1771,9 +1771,11 @@ def test_push_catches_non_gguf_value_error_and_subcommands_catch_home_oserror(
 # L10 (plan_pins empty node name) and L15 (doctor distinguishes cluster.enabled
 # false vs unset with no peer paired).
 
-def test_plan_pins_rejects_empty_node_name_and_doctor_distinguishes_off_reason(tmp_path):
+def test_plan_pins_rejects_empty_node_name_and_doctor_distinguishes_off_reason(
+        tmp_path, monkeypatch):
     from types import SimpleNamespace
 
+    from gmlx.cluster import localnet
     from gmlx.config import ClusterCfg
 
     with pytest.raises(cli.PinError, match="is not a node name"):
@@ -1793,14 +1795,23 @@ def test_plan_pins_rejects_empty_node_name_and_doctor_distinguishes_off_reason(t
 
     # _ask_local_network treats empty string code ("") as join mode (checking
     # a.host) rather than falling back to ccfg.bind.
+    prompted: list[bool] = []
+    monkeypatch.setattr(localnet, "holder", lambda: SimpleNamespace(exempt=False))
+    monkeypatch.setattr(localnet, "raise_prompt", lambda: prompted.append(True) or True)
     assert cli._ask_local_network(
         SimpleNamespace(code="", host="127.0.0.1"),
         ClusterCfg(bind="192.168.1.5"),
     ) is None
+    assert prompted == []
+    assert cli._ask_local_network(
+        SimpleNamespace(code=None, host="127.0.0.1"),
+        ClusterCfg(bind="192.168.1.5"),
+    ) is not None
+    assert prompted == [True]
 
 
 # A bare GGUF path in plan_doc applies split_env (fp16 KV) and checks ambient
-# GMLX_KV_BITS in kept_here.
+# KV_BITS in kept_here.
 
 def test_plan_doc_on_bare_gguf_applies_split_env_and_checks_ambient_kv_bits(
         make_node, tmp_path, monkeypatch):
