@@ -746,12 +746,11 @@ the config names counts as well, with or without discover, its paths and
 options resolved as serve resolves them (`push._named_files`,
 `resolve_model`); one whose file is not there loads nothing and is left
 out. For each id the files its load opens are found by the functions the
-load finds them with (`push._load_files`): the model; its mmproj, or the
-speech encoder serve pairs (`find_speech_encoder`); its drafter, the one
-named or, when it drafts, the one its load finds
-(`discovery.companion_drafter`, the same call as
-`mtp_load._resolve_companion_drafter`); its speech companion
-(`asr.companion_path`); and its MSA indexer sidecar
+load finds them with (`push._load_files`). Those include the model, its
+mmproj or the speech encoder serve pairs (`find_speech_encoder`), its
+drafter (either named or found by `discovery.companion_drafter`, the
+same call as `mtp_load._resolve_companion_drafter`), its speech
+companion (`asr.companion_path`), and its MSA indexer sidecar
 (`loader.indexer_sidecar`). The second pass runs under
 `discovery.as_if`, so those searches list the parts under their names
 and read their headers from them. A GGUF embeddings model whose mmproj
@@ -1009,8 +1008,8 @@ types of its pair: `qwen3_vl`, `qwen3_omni_moe`, `kimi_k25`,
   so is a deepstack count not below the language model's layers.
 - Under `always`, or a pin, a pair whose mmproj the folder scan paired
   and whose vision split cannot be made (`Splits._without_vision`) is
-  priced and made again without the mmproj, as before vision could
-  split. `plan_doc` and `routes._check_pin` follow the same rule.
+  priced and made again without the mmproj. `plan_doc` and
+  `routes._check_pin` follow the same rule.
 - The image rows are built on the coordinator, into the input
   embeddings. Qwen3-VL and Qwen3-Omni rotate by three-axis positions
   that the image's grid sets: they go to each follower as an int32
@@ -1168,27 +1167,34 @@ merge may name a snapshot the follower dropped before a reply said so;
 the stand-in makes that a prefix miss and the hop stands. A broken split
 is torn down and planned again.
 
-Each FORWARD's reply carries the follower's headroom and the bytes of
-the segment's caches there. Two hooks read them, and neither changes a
-number without a split:
+Each FORWARD reply carries the follower's headroom, total cache bytes
+and live request cache bytes (`live_bytes`, excluding prefix snapshots).
+Two hooks read them, and neither changes a number without a split:
 
 - `prefill_decay.split_headroom_bytes` returns `memory.floor` of this
-  Mac's headroom: while a split model's forward or its prefill sizing
-  runs on the thread (`memory.bound`, let go of at the end), the least
-  of it and each follower's last headroom; anywhere else, the local
-  figure. The prefill caps read it. The governor reads
-  `headroom_bytes`, this Mac's alone: it sheds and evicts only here, so
-  a short follower never makes it shed this Mac's rows or peer bytes.
+  Mac's headroom. While a split model's forward or prefill sizing runs
+  on the thread (`memory.bound`, let go of at the end), it returns the
+  least of this Mac's headroom and each follower's last headroom.
+  Anywhere else it returns the local figure. The prefill caps read it.
+  The governor reads `headroom_bytes`, this Mac's alone, so a short
+  follower never makes it shed this Mac's rows or peer bytes.
 - `project_admission` reads `memory.split_admission`. Each follower
-  that has reported is priced at its share of the new KV, the plan's KV
-  bytes of its range per byte of this Mac's, plus the transient, against
-  its own headroom; this Mac keeps its projection against its own. The
-  admit gate defers a join the follower with the least room left cannot
-  hold, before the governor is asked, and the deferral line names that
-  follower with its share and transient. Otherwise the governor's cover,
-  the held tables' fit and the defer ceiling's handoff judge this Mac's
-  projection against this Mac's headroom and governed budget, as without
-  a split.
+  that has reported is priced from its own per-layer KV costs
+  (`Split.peer_kv_costs`) at the joined batch width and depth
+  (`max(live_depth, candidate_tokens)`, including remote cache depth on
+  state-only coordinators), less its live request cache bytes
+  (`hop.live_bytes`), plus the transient, against its own headroom.
+  When a split carries no per-layer peer costs it falls back to the
+  plan's KV share ratio. This Mac keeps its projection against its own
+  headroom. On a state-only coordinator, `admission_slack_bytes` and
+  `governor._demand_bytes` respect `_kq_admit_state_only` and skip
+  `FixedRows` boot entries so constant state is never billed per token.
+  The admit gate defers a join the follower with the least room left
+  cannot hold, before the governor is asked, and the deferral line names
+  that follower with its share and transient. Otherwise the governor's
+  cover, the held tables' fit and the defer ceiling's handoff judge this
+  Mac's projection against this Mac's headroom and governed budget, as
+  without a split.
 
 `Split.remote_bytes()`, the followers' cache bytes, is a resident
 model's `remote_bytes` in `/v1/metrics`, never in this Mac's bytes.
@@ -1257,24 +1263,26 @@ that comes first takes it out under the build lock), so the
 coordinator's next LOAD builds the range afresh.
 
 A LOAD's meta names the GGUF's `identity` (64 hex), the `file` to look
-for, the range `start` and `end`, and `kv_bytes`, the KV room the
-coordinator planned for that range. A `kv_bytes` above this Mac's
-memory is `E_NO_ROOM`. For a family whose forward a
-setting of the process changes beyond rounding, it also has `settings`,
-the coordinator's values by name (`SegmentAdapter.settings`): Kimi-K3's
-`GMLX_KIMI_ATTNRES` and GLM-5 Next's `GMLX_GLM5_SPARSE_DISABLE`, each
-read once at import; llama and SmolLM3's `GMLX_SPARSE_ATTN`, on once a
-llama load installed that route in the process, with
-`GMLX_SPARSE_K` and `GMLX_SPARSE_MIN_S` only while it is on; Gemma 4
-text's `GMLX_SPARSE_ATTN` where `GMLX_SPARSE_ARCHS` names
-`gemma4_text`; HY4 and HY4-Flash's `GMLX_HY4_SPARSE_DISABLE`;
-DeepSeek-V4.1's `GMLX_DS41_QAT`; MiniMax M3's `GMLX_MSA_F32_SCORES`.
-The coordinator reads each where the model reads it: a flag read at
-build (`GMLX_SPARSE_ATTN`, `GMLX_SPARSE_ARCHS`) from the model's env
-window before its process env; one read at each call (the sparse
+for, the range `start` and `end`, `kv_bytes` (the KV room the
+coordinator planned for that range), and `dtype` (the coordinator's
+activation dtype, so heterogeneous Macs match across hops instead of
+promoting to float32). A `kv_bytes` above this Mac's memory is
+`E_NO_ROOM`. For a family whose forward a process setting changes beyond
+rounding, LOAD also carries `settings` (`SegmentAdapter.settings`,
+applied to VLM splits as well). That map covers Kimi-K3's
+`GMLX_KIMI_ATTNRES` and GLM-5 Next's `GMLX_GLM5_SPARSE_DISABLE` (each
+read once at import), llama and SmolLM3's `GMLX_SPARSE_ATTN` (on once a
+llama load installed that route in the process, with `GMLX_SPARSE_K` and
+`GMLX_SPARSE_MIN_S` only while it is on), Gemma 4 text's
+`GMLX_SPARSE_ATTN` where `GMLX_SPARSE_ARCHS` names `gemma4_text`, HY4
+and HY4-Flash's `GMLX_HY4_SPARSE_DISABLE`, DeepSeek-V4.1's
+`GMLX_DS41_QAT`, and MiniMax M3's `GMLX_MSA_F32_SCORES`. The coordinator
+reads each where the model reads it. Flags read at build
+(`GMLX_SPARSE_ATTN`, `GMLX_SPARSE_ARCHS`) come from the model's env
+window before its process env. Flags read at each call (the sparse
 budget and depth, `GMLX_HY4_SPARSE_DISABLE`, `GMLX_DS41_QAT`,
-`GMLX_MSA_F32_SCORES`) and the two read at import from the process
-alone. It leaves out a setting at its default, Kimi-K3's excepted; the
+`GMLX_MSA_F32_SCORES`) and the two read at import come from the process
+alone. It leaves out a setting at its default, Kimi-K3's excepted. The
 follower compares its own process's values. Speed seams such as
 `GMLX_K3_MOE_MIX` are not carried. `rope`, when the model has
 `rope_scaling:` options, carries them in that block's keys
@@ -1337,7 +1345,7 @@ cluster: layers 40-80 of Big-Model-Q4_K_M.gguf loaded in 31.20 s; the populate c
 
 `tests/cluster/test_two_process.py` records the two figures of a minted
 GGUF's segment, with the populate and with `GMLX_RESIDENCY_WARM=0`, and
-holds the time the count stood still under half of `timeout_s`.
+checks that both figures are reported cleanly.
 The reply's header model id names the segment on this link, and its meta
 has `model`, `start`, `end`, `weight_bytes` and `kv_bytes`. A second
 LOAD of the same range on a link gets the same id; a LOAD from another
@@ -1354,10 +1362,13 @@ Each segment is an entry of the follower's residency pool, of kind
 - The untracked weight bytes its load registers are the entry's, as a
   chat build's are: its teardown forgets them, and so does a load that
   fails.
-- It never overcommits the budget. When the idle entries cannot make its
-  room, the LOAD is `E_NO_ROOM` and nothing is evicted. That check runs
-  before any table a model of this Mac's holds in memory is asked to
-  drop, so a LOAD this check refuses drops none.
+- It never overcommits the budget or `cluster.reserve_gb`. When
+  `budget_gb` is 0 and `cluster.reserve_gb` is set, segment admission,
+  eviction and worker reservation price against `local_room_bytes()`
+  less the reserve. When the idle entries cannot make its room, the LOAD
+  is `E_NO_ROOM` and nothing is evicted. That check runs before any
+  table a model of this Mac's holds in memory is asked to drop, so a
+  LOAD this check refuses drops none.
 - An idle segment is evicted before any idle model of this Mac's, however
   old that model is. Idle segments go in order of last use, which moves
   each time its count of live caches falls to 0 (an op held on it that
@@ -1464,10 +1475,10 @@ eviction of that entry would make room for.
   experts, or read its tables from the file, for room busy segments
   hold drains and waits the same way before it picks that mode, and
   takes the mode past its deadline. A LoRA turn whose measured room is
-  short, with no chat model in use to wait for, takes idle segments and
-  drains busy ones the same way and waits for them, holding the room as
-  for the budget. None
-  drains a segment it does not need.
+  short reclaims landed peer snapshots first, accounts for unfreed
+  pending bytes, takes idle segments, and drains busy segments before
+  waiting on chat models in use, holding the room as for the budget.
+  None drains a segment it does not need.
 - Every wait of one load, the measures' settles and the drain waits,
   shares one deadline of `drain_wait_s` from its start; a LoRA turn's
   is its `Retry-After`, capped at `drain_wait_s`.
@@ -1500,25 +1511,35 @@ once no live request holds it, for the split entry of a coordinator
 whose follower drains.
 
 Cache ops name their handles in meta `handles`, or in the header's
-handle. The follower makes each new handle with its link's epoch; a
+handle. The follower makes each new handle with its link's epoch. A
 handle of another link is `E_STALE` and an unknown one `E_NOT_FOUND`.
-`CACHE_FREE` is `NO_REPLY`, and one sent without it is `E_PROTO`. A
-reply carries the tokens the caches hold (`size`), their `bytes`, and
-the new `handle` for an op that makes one. `CACHE_TRIM` is `E_REFUSED`,
-and so is `CACHE_PREPARE` or `CACHE_FINALIZE` on caches without that
-step and `CACHE_FILTER` with no rows. A `CACHE_FILTER` or
-`CACHE_EXTRACT` row past the batch's rows, and a `CACHE_MERGE` whose
-`prefix_lens` does not name one length per cache, are `E_PROTO`, and so
-is a `CACHE_PREPARE` list whose length is not the rows, or a
-`CACHE_MAKE`, `CACHE_PREPARE` or `CACHE_MERGE` value below 0 or past
-2147483647. An empty `CACHE_MAKE` `left_padding` makes one row. An op
-that runs out of memory is `E_MEMORY`.
+Active handles are capped at `MAX_HANDLES_PER_SEGMENT` (4096) per
+segment and `MAX_HANDLES_PER_LINK` (4096) per link, and batch ops cap
+row counts at `MAX_BATCH_ROWS` (1024). `CACHE_FREE` is `NO_REPLY`
+(capped at `MAX_CACHE_FREE` handles per call), and one sent without
+`NO_REPLY` is `E_PROTO`. A reply carries the tokens the caches hold
+(`size`), their `bytes`, and the new `handle` for an op that makes one.
+`CACHE_TRIM` is `E_REFUSED`, and so is `CACHE_PREPARE` or
+`CACHE_FINALIZE` on caches without that step, `CACHE_FILTER` with no
+rows, and any mutating op (`CACHE_PREPARE`, `CACHE_FINALIZE`,
+`CACHE_EXTEND`, `CACHE_FILTER`, `CACHE_RESERVE`, `CACHE_MERGE`) naming a
+prefix snapshot. `CACHE_EXTEND` and `CACHE_MERGE` reject duplicate
+handles with `E_PROTO`. A `CACHE_FILTER` or `CACHE_EXTRACT` row past the
+batch's rows, and a `CACHE_MERGE` whose `prefix_lens` does not name one
+length per cache, are `E_PROTO`, and so is a `CACHE_PREPARE` list whose
+length is not the rows, or a `CACHE_MAKE`, `CACHE_PREPARE` or
+`CACHE_MERGE` value below 0 or past 2147483647. An empty `CACHE_MAKE`
+`left_padding` makes one row. An op that runs out of memory is
+`E_MEMORY`.
 
 A follower trusts a paired coordinator with neither its memory nor its
-indices. Before it runs, each op that grows the caches is priced
-(`SegmentHost._admit`): a `FORWARD` at the KV its columns add, a
-`CACHE_RESERVE`, a `CACHE_CLONE` with `reserve`, a copy of a live cache,
-`CACHE_EXTRACT`, `CACHE_EXTEND` and `CACHE_MERGE`. The prices come from
+indices. Before it runs, each op that grows caches or allocates prefill
+transients is priced (`SegmentHost._admit`): a `FORWARD` at the greater
+of the KV its columns add and its prefill transient (hidden activation
+and attention score or fused mask bytes, also checked when `handle == 0`
+or KV growth is 0), a `CACHE_RESERVE`, a `CACHE_CLONE` with `reserve`, a
+copy of a live cache, `CACHE_EXTRACT`, `CACHE_EXTEND` and `CACHE_MERGE`.
+The prices come from
 the header's KV costs for the range (`capacity.boot_costs`); without
 them from the bytes a cache holds a token, or, for a cache that holds
 none yet, a float16 key and value a layer at the model's width, or at
@@ -1543,11 +1564,14 @@ it, or an integer tensor for a role with none, is `E_PROTO` on the
 follower; a reply so is a protocol error on the coordinator, which
 closes the link. The check is one reduction a hop.
 
-STAT's meta gains `segments`, one object per segment with `identity`,
-`file`, `start`, `end`, `weight_bytes`, `kv_bytes`, `cache_bytes`,
-`handles`, `live`, `links` and `draining`. The cache figures are as of
-the segment's last op, and `links` and `draining` as they are now. The
-stats block's cache bytes are their `cache_bytes` summed.
+STAT's meta carries `offer_bytes` from `pool.peer_offer_bytes()` (the
+room this Mac offers peers after `cluster.reserve_gb` and non-evictable
+resident bytes, or 0 when the model count cap leaves no evictable slot)
+and `segments`, one object per segment with `identity`, `file`, `start`,
+`end`, `weight_bytes`, `kv_bytes`, `cache_bytes`, `handles`, `live`,
+`links` and `draining`. The cache figures are as of the segment's last
+op, and `links` and `draining` as they are now. The stats block's cache
+bytes are their `cache_bytes` summed.
 
 `tests/cluster/test_segment_entry.py` loads a tiny GGUF's segment over a
 real loopback link and runs every cache op on its real caches.
@@ -1574,13 +1598,19 @@ takes no snapshot's room. The pool's `figures` carry their sum as
   clone copies, read from their shapes (a window's or a chunk's whole
   buffer, a quantized cache's packed state, a plain cache's tokens), or at
   its source's bytes where the copy cannot be read that way, so the count
-  is never below what lands; and at the clone's own bytes once the clone
-  lands. It fits the budget beside
-  everything the pool holds and the room drains hold, or the oldest
-  landed peer snapshots of any segment make its room, all or none. The
-  one it is cloned from is never taken. When they cannot make it, the
-  CLONE is `E_NO_ROOM` with nothing taken, and nothing else is evicted
-  for it: the prefix cache declines the store.
+  is never below what lands, and at the clone's own bytes once the clone
+  lands. It fits both the effective budget (falling back to
+  `local_room_bytes()` when `budget_gb` is 0 and live headroom is
+  unmeasured, less `cluster.reserve_gb`, beside resident, drain holds,
+  request bodies, tearing and incoming bytes) and live headroom
+  (adding `landed_in_cache()` under `cap_applies()`, less reclaimable
+  tables, incoming and body bytes, unready snapshots, building bytes,
+  drain holds, reserved stream room, pending LoRA bookings and
+  `cluster.reserve_gb`), as well as the `MAX_PEER_SNAPSHOTS` (2048) cap,
+  or the oldest landed peer snapshots of any segment make its room, all
+  or none. The one it is cloned from is never taken. When they cannot
+  make it, the CLONE is `E_NO_ROOM` with nothing taken, and nothing else
+  is evicted for it: the prefix cache declines the store.
 - A batch cache of more than one row is `E_REFUSED` as a snapshot before
   any room is counted, as the prefix cache's clone helper takes one row.
 - A clone from a snapshot makes that snapshot the newest, so a prefix in
@@ -1606,8 +1636,10 @@ takes no snapshot's room. The pool's `figures` carry their sum as
   until its segment's thread drops it, in order with that segment's ops.
   The thread drops it only while it is still no request's cache, and
   names the ones it dropped to the hosting, which adds each to the
-  `evicted` list of the link that made it. The next reply on that link,
-  of any op, STAT and refusals included, carries the list and clears it.
+  `evicted` list of the link that made it. Each reply on that link, of
+  any op, STAT and refusals included, carries up to
+  `MAX_EVICTED_PER_REPLY` handles from that list and leaves any overflow
+  queued for later replies.
 - The drop lets go of the snapshot's caches with no lock held and counts
   the bytes down after. It clears nothing: each landing of this Mac's own
   takes, a store's room included, marks MLX's cache dirty, and the next
@@ -1788,13 +1820,15 @@ prices a split coordinator's capacity table.
   RAM, marked estimated. A STAT whose `offer_bytes` or `ram` is not a
   number from 0 to 2^50 leaves that Mac out, with its line, and closes
   its link.
-- The order: no split when it fits here (`auto`); the fewest Macs; the
-  least time from a profile's per-node layer and hop times, or the chip
-  estimates (Profiles, below), by the objective; a thin coordinator (this
-  Mac holds the embedding, the head and layers up to the first legal cut,
-  and a Mac that fits the whole model holds the rest; never with pinned
-  cuts); the most layers on this Mac, then on each Mac in turn; then the
-  node names. The thin coordinator only breaks a tie of the times, as
+- The ranking order breaks ties in steps. First is no split when the
+  model fits here (`auto`). Next are the fewest Macs, then the least
+  time from a profile's per-node layer and hop times or chip estimates
+  (Profiles, below) by the objective. After that comes a thin
+  coordinator (this Mac holds the embedding, the head and layers up to
+  the first legal cut, and a Mac that fits the whole model holds the
+  rest, never with pinned cuts), then the most layers on this Mac and on
+  each Mac in turn, and finally the node names. The thin coordinator only
+  breaks a tie of the times, as
   between two Macs of one chip with no profile, or when nothing times
   them; it never overrides a time difference, `optimize` or a pin. A
   faster peer that fits the whole model gets the thin cut from the times
@@ -1823,13 +1857,13 @@ prices a split coordinator's capacity table.
   Mac that is short. With only one pinned, no split that fits leaves a
   local plan whose reason says no split over the paired Macs holds it,
   with each Mac's room.
-- The objective (`objective`, `prefill_weight`, `chunk`; the
-  `optimize` and `prefill_weight` settings through `objective_of`, a
-  model's over the `cluster` block's, and `chunk` from
-  `PREFILL_STEP_SIZE` in the build's env, else the config's
+- The objective (`objective`, `prefill_weight`, `chunk`) says what the
+  times are summed for. `objective_of` resolves `optimize` and
+  `prefill_weight` with a model's values over the `cluster` block's.
+  `chunk` comes from `PREFILL_STEP_SIZE` in the build's env, else
   `server.prefill_step_size` when planned outside the server (`gmlx
-  cluster plan`; a server's start puts it over the process's), else the
-  process's, else 2048) says what the times are summed for. `decode`: a
+  cluster plan`, while a server's start puts it over the process env),
+  else the process env, else 2048. `decode`: a
   decode token, each layer's `layer_s` and each hop's round trip.
   `prefill`: a prefill chunk, each layer's `prefill_fixed_s` plus its
   `prefill_s` times `chunk`, and each hop's round trip plus what the
@@ -1890,10 +1924,12 @@ its `version` is the integer 1.
 `nodes` holds by Mac name its `node_id`, `chip`, `decode_layer_s`
 (seconds per layer per decode step), `prefill_layer_s` (seconds per layer
 per prefill token), `prefill_fixed_s` (seconds per layer per prefill
-stage whatever its tokens; a profile without it reads 0) and the stages
-each came from; `links` holds by Mac
-name and transport `rtt_s`, `bytes_per_s` and `samples`; `best` holds the
-arms a bench found fastest, which the planner does not read.
+stage whatever its tokens, or `None` for an unfitted short-span fallback
+which the planner reads as 0) and the stage counts each came from.
+`links` holds by Mac name and transport `rtt_s`, `bytes_per_s`,
+`samples` and `rate_samples` (so link rates weight by prefill rate
+samples rather than decode step counts). `best` holds the arms a bench
+found fastest, which the planner does not read.
 
 - `load` returns None for a file that is missing, of another `version`
   or for another `identity`, or that fails to read or parse in any way
@@ -1957,43 +1993,52 @@ arms a bench found fastest, which the planner does not read.
   over the prefill stages, `prefill_fixed_s` plus `prefill_layer_s` per
   token, the Theil-Sen line of the last `FIT_MOST` (256) stages
   (`prefill_fit`: the median slope over pairs of stages, then the median
-  intercept), so a few slow stages do not move it; with fewer than
-  `FIT_STAGES` (3) stages, the largest under `FIT_SPAN` (4) times the
-  smallest's tokens, or a term of the line below 0, it is fixed 0 and the
-  median stage rate (each stage's time over its tokens), which one slow
-  stage of three moves no further than the other stages' rates. A
-  stage's fixed cost spread over a short stage's few tokens would
-  otherwise read as a slow per-token rate. The split's first prefill
-  stage, which runs cold, is left out of every time (`HopLedger.first`).
-  A node's `prefill_samples` counts the stages the fit read, so a fold
-  weighs the fit by them. A node's row also holds
-  `prefill_median_tokens` and `prefill_median_s`, the prefill stages'
-  medians, which the profile does not save. A link's `rtt_s` is
-  the median decode `wire_us`, and its rate the prefill bytes over the
-  wire time past it. `measure(split, since)` reads only the stages
-  numbered after `since`. `GET /v1/cluster/ledger` answers it as each
-  split's `measured`.
+  intercept), so a few slow stages do not move it. Tiny tail remainder
+  stages below `FIT_MIN_STAGE_FRAC` of the median stage size are dropped
+  before fitting and link-rate estimation so short remainders do not skew
+  either figure. With fewer than `FIT_STAGES` (3) stages, the largest
+  under `FIT_SPAN` (4) times the smallest's tokens, or a term of the
+  line below 0, it returns `prefill_fixed_s` as `None` and the median
+  stage rate (each stage's time over its tokens), which one slow stage
+  of three moves no further than the other stages' rates. A stage's
+  fixed cost spread over a short stage's few tokens would otherwise read
+  as a slow per-token rate. The split's first prefill stage, which runs
+  cold, is left out of every time (`HopLedger.first`). A node's
+  `prefill_samples` counts the stages the fit read, so a fold weighs the
+  fit by them. A node's row also holds `prefill_median_tokens` and
+  `prefill_median_s`, the prefill stages' medians, which the profile
+  does not save. A link's `rtt_s` is the median decode `wire_us`, and
+  its rate is the prefill bytes over the wire time past it, counted in
+  `rate_samples`. `measure(split, since)` reads only the stages numbered
+  after `since`. `GET /v1/cluster/ledger` answers it as each split's
+  `measured`.
 - A split learns when it closes: `Split.close` unloads the remote
   segments, then calls `Split.on_close`, which `Prepared.install` sets to
   `Splits.learn`. A re-home that closes a split calls it too, once the
-  split does not form again (`_rehome_learn`). `Splits.learn` measures the split and folds the result into the
-  saved profile (`profile.learn`, under one lock, through `merge`): by
-  Mac name, each time a mean weighted by stages, the saved side weighing
-  at most `HopLedger.KEEP` stages so the profile follows the Macs as they
-  run now (a saved prefill time without `prefill_fixed_s` folds as fixed
-  0); a Mac whose saved node id is another's starts over; node ids
-  come from this Mac's and the peer records, chips from the offers the
-  split was planned over; a Mac whose node id changed loses its links
-  too. A split that measured no stage writes nothing; a profile that
-  cannot be read is started over. A failure anywhere in it, the measure
-  and the peer lookups too, is logged once per model and the close goes
-  on. `source` becomes `served`. The next load reads the file again. A
-  split made at a pin set with `learn` false, or with `cluster.learn`
-  false, does not learn. `save` writes a temporary file, syncs it and
-  renames it over the profile, and removes it when the write fails. A
-  time is at most `_MOST_S` (60 s) and a rate at most 1e13 bytes a
-  second, or it is dropped at load; a profiles folder that cannot be
-  read is no profile, with one line per folder.
+  split does not form again (`_rehome_learn`). `Splits.learn` measures
+  the split and folds the result into the saved profile (`profile.learn`,
+  under `home.locked()` across processes, through `merge`). By Mac name,
+  each time is a mean weighted by samples (and `bytes_per_s` by
+  `rate_samples`), with the saved side weighing at most `HopLedger.KEEP`
+  samples so the profile follows the Macs as they run now. Out-of-range
+  values past `_MOST_S` (60 s) or outside `1..1e13` bytes per second are
+  dropped before folding. An unfitted short-span fallback
+  (`prefill_fixed_s` None) never dilutes a calibrated two-parameter
+  `(prefill_fixed_s, prefill_layer_s)` line, and a new calibrated fit
+  replaces an unfitted fallback cleanly. A Mac whose saved node id
+  belongs to another Mac starts over and loses its links too. Node ids
+  come from this Mac's and the peer records, and chips come from the
+  offers the split was planned over. A split that measured no stage
+  writes nothing, and a profile that cannot be read is started over. A
+  failure anywhere in it, the measure and the peer lookups too, is
+  logged once per model and the close goes on. `source` becomes
+  `served`. The next load reads the file again. A split made at a pin
+  set with `learn` false, or with `cluster.learn` false, does not learn.
+  `load` reads profiles via `O_NOFOLLOW | O_NONBLOCK` with a byte cap.
+  `save` holds `home.locked()`, writes a private (`0o600`) exclusive
+  temporary file, syncs it and renames it over the profile, and removes
+  it when the write fails. A profiles folder that cannot be read gives
+  no profile, with one line per folder.
 - `gmlx cluster bench` is a client of the server on this Mac. It does
   not start while the file's pin is a bench arm's (`bench` true), and
   says how to drop that pin if no bench runs. Each arm
