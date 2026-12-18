@@ -1238,7 +1238,7 @@ def test_local_offer_bytes_respects_budget_and_pinned_busy_models(monkeypatch):
         pool.release(entry)
 
 
-def test_coalesced_cold_waiter_honors_drain_wait_deadline():
+def test_coalesced_cold_waiter_honors_drain_wait_deadline(monkeypatch):
     from gmlx.serve.capacity import DrainDeferred
     from test_residency import make_pool
 
@@ -1255,4 +1255,30 @@ def test_coalesced_cold_waiter_honors_drain_wait_deadline():
         with pool._lock:
             pool._cold_events.pop(cache_key, None)
         ev.set()
+
+    # Normal cold load must NOT start the drain deadline before prep.splits.make().
+    seen_during_make: list = []
+    seen_during_cold: list = []
+    fake_prep = SimpleNamespace(
+        tried=False, policy="always", ready=False, offer_room=None,
+        gave_way_to=None,
+        splits=SimpleNamespace(
+            make=lambda p, short: seen_during_make.append(pool._scope_end())
+        ),
+        close=lambda: None,
+    )
+    monkeypatch.setattr(pool, "_prepare_split", lambda *a, **k: fake_prep)
+    real_cold_load = pool._cold_load
+
+    def spy_cold_load(*a, **k):
+        seen_during_cold.append(pool._scope_end())
+        return real_cold_load(*a, **k)
+
+    monkeypatch.setattr(pool, "_cold_load", spy_cold_load)
+    entry = pool.acquire("/slow.gguf", None, "auto")
+    try:
+        assert seen_during_make == [None]
+        assert len(seen_during_cold) == 1 and seen_during_cold[0] is not None
+    finally:
+        pool.release(entry)
 

@@ -1444,23 +1444,25 @@ def test_proto_refusal_auth2_cap_pairing_epoch_and_transport_ipv6(nodes, monkeyp
             proto.read_frame(lambda n: next(chunks_p))
     assert pmap.closed
 
-    # ClusterHome.peers() does not cache a transient PairingError across identical
+    # ClusterHome.peers() does not cache a transient OSError across identical
     # stat stamps, and unreadable-store errors omit "pair the two Macs again".
+    import errno as _errno
+
     from gmlx.cluster.pairing import PairingError
 
-    real_read_json = a.home._read_json
+    real_open = os.open
     fail_once = [True]
 
-    def transient_read(*args, **kwargs):
-        if fail_once[0]:
+    def transient_open(path, flags, *args):
+        if fail_once[0] and str(path) == str(a.home.peers_path):
             fail_once[0] = False
-            raise PairingError("transient read error")
-        return real_read_json(*args, **kwargs)
+            raise OSError(_errno.EMFILE, "too many open files")
+        return real_open(path, flags, *args)
 
     a.home._peers_cache = None
     with monkeypatch.context() as mp:
-        mp.setattr(a.home, "_read_json", transient_read)
-        with pytest.raises(PairingError, match="transient"):
+        mp.setattr(os, "open", transient_open)
+        with pytest.raises(PairingError, match="cannot read"):
             a.home.peers()
         # Same stat stamp on peers.json recovers immediately on the next call.
         recovered = a.home.peers()

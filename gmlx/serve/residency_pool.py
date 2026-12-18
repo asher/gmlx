@@ -223,11 +223,10 @@ class _PoolCore:
                         "Retry shortly.")
                 continue
             try:
-                with self._deadline_scope(deadline):
-                    return self._acquire_cold(
-                        cache_key, model_path, adapter_path, model_kind,
-                        ttl=ttl, env=env, build_spec=build_spec,
-                        loaded_as=loaded_as)
+                return self._acquire_cold(
+                    cache_key, model_path, adapter_path, model_kind,
+                    ttl=ttl, env=env, build_spec=build_spec,
+                    loaded_as=loaded_as, deadline=deadline)
             except _CoalesceRetry as retry:
                 if retry.event is not None:
                     if deadline is None:
@@ -261,7 +260,8 @@ class _PoolCore:
             owned[0] = ev
 
     def _acquire_cold(self, cache_key, model_path, adapter_path, model_kind, *,
-                      ttl=None, env=None, build_spec=None, loaded_as=None) -> _Entry:
+                      ttl=None, env=None, build_spec=None, loaded_as=None,
+                      deadline: float | None = None) -> _Entry:
         if model_kind in _STOCK_IMAGE_KINDS:
             raise ValueError(f"model kind {model_kind!r} loads mlx-vlm's own "
                              f"image pipelines; gmlx loads {IMAGE_KIND!r}")
@@ -335,7 +335,7 @@ class _PoolCore:
             # gives way to a Mac of a lower node id unloads its hops and
             # builds the model as it does without a cluster, as does one
             # made for the memory free now whose own gate defers.
-            with self._deadline_scope():
+            with self._deadline_scope(deadline):
                 while True:
                     try:
                         if prep is not None and prep.ready and prep.yielded is not None:
@@ -1373,21 +1373,24 @@ class _PoolCore:
                 self._teardown_all(torn, released)
 
     def _over_capacity(self, incoming: int, held: int | None = None,
-                       count: int | None = None) -> bool:
+                       count: int | None = None, *,
+                       existing: bool = False) -> bool:
         """True if admitting ``incoming`` more weight bytes would exceed the
         byte budget or the optional count cap. ``held`` and ``count`` stand
-        for the resident bytes and entries when given."""
+        for the resident bytes and entries when given. ``existing`` skips the
+        count cap when growing an entry already in the pool."""
         if held is None:
             held = self._resident_bytes()
         if count is None:
             count = len(self._entries)
         if self._budget and held + incoming > self._budget:
             return True
-        if self._max is not None and count >= self._max:
+        if not existing and self._max is not None and count >= self._max:
             return True
         return False
 
-    def _victim_kinds(self, incoming: int, extra: int = 0) -> frozenset:
+    def _victim_kinds(self, incoming: int, extra: int = 0, *,
+                      existing: bool = False) -> frozenset:
         """Under _lock: the worker kinds of the entries
         :meth:`_evict_for_room` would evict to fit ``incoming`` plus
         ``extra``, taking the landed peer snapshots first, then victims
@@ -1404,7 +1407,8 @@ class _PoolCore:
                          if not e.pinned and e.busy == 0),
                         key=_victim_order):
             over = (bool(cap) and held + incoming + extra > cap) or (
-                self._over_capacity(incoming + extra, held, count)
+                self._over_capacity(incoming + extra, held, count,
+                                    existing=existing)
             )
             if not over:
                 break
@@ -1417,7 +1421,8 @@ class _PoolCore:
     def _evict_for_room(self, incoming: int, *, model_path=None,
                         streaming: bool = False, torn: list,
                         strict: bool = False, extra: int = 0,
-                        kind: str | None = None) -> bool:
+                        kind: str | None = None,
+                        existing: bool = False) -> bool:
         """Under _lock: take the landed peer snapshots, then LRU idle
         unpinned entries out of the pool, into ``torn``, until ``incoming``
         more bytes fit. The caller tears them down after _lock drops, under
@@ -1492,7 +1497,7 @@ class _PoolCore:
         def _over_room() -> bool:
             if cap and self._resident_bytes() + incoming + extra > cap:
                 return True
-            return self._over_capacity(incoming + extra)
+            return self._over_capacity(incoming + extra, existing=existing)
 
         while self._entries and _over_room():
             victim = min(

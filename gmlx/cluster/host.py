@@ -861,6 +861,7 @@ class SegmentHost:
         if cols <= 1:
             return 0
         from gmlx.device import cpu_default_device
+        from gmlx.envflags import env_bool
         from gmlx.gen.prefill_decay import (_live_rows, fused_mask_bytes,
                                             fused_min_rows,
                                             resolve_score_profile, score_heads,
@@ -882,10 +883,11 @@ class SegmentHost:
             heads = score_heads(self.model)
         profile = resolve_score_profile(
             self.model, held.caches if held is not None else None)
-        if profile is None and held is None:
+        if (profile is None and held is None
+                and env_bool("GMLX_PREFILL_SCORE_PROFILE", True)):
             decl = transient_declaration(self.model)
             if decl is not None:
-                if decl.profile is not None:
+                if decl.profile is not None and rows == 1:
                     profile = decl.profile
                 elif decl.head_dim and not cpu_default_device():
                     min_step = fused_min_rows(decl.head_dim)
@@ -894,7 +896,7 @@ class SegmentHost:
                         return max(int(h.nbytes), mask * cols * (depth + cols))
         if profile is not None:
             if profile.fixed_bytes:
-                scores = int(profile.fixed_bytes)
+                scores = int(profile.fixed_bytes) * rows
             elif profile.fused_min_step and cols >= profile.fused_min_step:
                 scores = int(profile.fused_mask_bytes) * cols * (depth + cols)
             else:
@@ -1506,7 +1508,7 @@ def _join_copy_bytes(hs: list[_Held], *, replace_first: bool,
     if n_layers == 0 or not all(len(h.caches) == n_layers for h in hs):
         padded = max(h.nbytes // max(1, h.rows) for h in hs) * total_rows
         return max(0, padded - hs[0].nbytes) if replace_first else padded
-    flags = [_row_join_layer(c) for c in first]
+    flags = [all(_row_join_layer(h.caches[i]) for h in hs) for i in range(n_layers)]
     if all(flags):
         return 0
     if not any(flags):

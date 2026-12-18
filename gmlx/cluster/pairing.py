@@ -72,6 +72,10 @@ class PairingError(ValueError):
     """A code that does not parse, or a peer store that cannot be read."""
 
 
+class _TransientPairingError(PairingError):
+    """Transient I/O error reading the pairing store; never cached per stat."""
+
+
 def is_nonce(value) -> bool:
     return isinstance(value, str) and _HEX64.fullmatch(value) is not None
 
@@ -194,7 +198,7 @@ def _read_capped(path: Path, cap: int) -> bytes | None:
         if e.errno == errno.ELOOP:
             raise PairingError(f"{path} is a symbolic link; gmlx writes this file itself, so "
                                "replace the link with the file") from None
-        raise PairingError(f"cannot read {path}: {e}") from None
+        raise _TransientPairingError(f"cannot read {path}: {e}") from None
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise PairingError(f"{path} is not a regular file; remove it and pair again")
@@ -206,7 +210,7 @@ def _read_capped(path: Path, cap: int) -> bytes | None:
                 raise PairingError(f"{path} is larger than {cap} bytes; remove it and "
                                    "pair again")
     except OSError as e:
-        raise PairingError(f"cannot read {path}: {e}") from None
+        raise _TransientPairingError(f"cannot read {path}: {e}") from None
     finally:
         os.close(fd)
     return b"".join(chunks)
@@ -326,11 +330,15 @@ class ClusterHome:
             try:
                 rows = self._parse_peers(self._read_json(self.peers_path, {"peers": []},
                                                          PEERS_FILE_MAX))
-            except PairingError:
+            except _TransientPairingError:
                 self._peers_cache = None
                 raise
+            except PairingError as e:
+                rows = e
             cache = self._peers_cache = (stamp, rows)
         rows = cache[1]
+        if isinstance(rows, PairingError):
+            raise PairingError(str(rows))
         out = [PeerRecord(**copy.deepcopy(row)) for row in rows]
         for rec in out:
             object.__setattr__(rec, "_home", self)

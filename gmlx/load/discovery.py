@@ -1151,7 +1151,7 @@ def parts_below(path: str, folder: str) -> list[str] | None:
         stripped = stripped.rstrip(os.altsep) or stripped
     leaf = os.path.basename(stripped)
     if leaf and leaf not in (os.curdir, os.pardir) and os.path.islink(stripped):
-        parent = os.path.dirname(os.path.abspath(stripped))
+        parent = os.path.dirname(stripped) or os.curdir
         real_path = os.path.normpath(os.path.join(os.path.realpath(parent), leaf))
     else:
         real_path = os.path.normpath(os.path.realpath(path))

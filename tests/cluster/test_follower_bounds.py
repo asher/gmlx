@@ -1586,12 +1586,13 @@ def test_forward_transient_uses_score_profile_fixed_bytes_rows_and_declaration(
     want_ds4 = 2048 * (65536 + 2048) * 4 // 4
     assert host._forward_transient(h_chunk, held) == max(int(h_chunk.nbytes), want_ds4)
 
-    # Profile with fixed_bytes (Qwen4-Exp NAX style).
+    # Profile with fixed_bytes (Qwen4-Exp NAX style) scales with rows.
     fixed_prof = pd.ScoreTransientProfile(
         heads=1, bytes_per_elem=2, depth_divisor=4, fixed_bytes=128 << 20,
     )
     monkeypatch.setattr(pd, "resolve_score_profile", lambda model, caches: fixed_prof)
     assert host._forward_transient(h_chunk, held) == 128 << 20
+    assert host._forward_transient(mx.zeros((2, 2048, width), mx.float16), held) == 256 << 20
 
     # Profile with rows cap (DeepSeek-V4.1 style).
     rows_prof = pd.ScoreTransientProfile(
@@ -1601,7 +1602,8 @@ def test_forward_transient_uses_score_profile_fixed_bytes_rows_and_declaration(
     want_rows = 512 * (65536 + 2048) * 4
     assert host._forward_transient(h_chunk, held) == max(int(h_chunk.nbytes), want_rows)
 
-    # Stateless FORWARD (handle == 0, held=None) falls back to transient_declaration.
+    # Stateless FORWARD (handle == 0, held=None) falls back to transient_declaration
+    # only for rows == 1 and when GMLX_PREFILL_SCORE_PROFILE is enabled.
     monkeypatch.setattr(pd, "resolve_score_profile", lambda model, caches: None)
     monkeypatch.setattr(
         pd, "transient_declaration",
@@ -1609,6 +1611,11 @@ def test_forward_transient_uses_score_profile_fixed_bytes_rows_and_declaration(
     )
     want_stateless = 2048 * 2048 * 4 // 4
     assert host._forward_transient(h_chunk, None) == max(int(h_chunk.nbytes), want_stateless)
+    h_batch2 = mx.zeros((2, 2048, width), mx.float16)
+    want_dense2 = 2 * 128 * 2048 * 2048 * 2
+    assert host._forward_transient(h_batch2, None) == want_dense2
+    monkeypatch.setenv("GMLX_PREFILL_SCORE_PROFILE", "0")
+    assert host._forward_transient(h_chunk, None) == 128 * 2048 * 2048 * 2
 
 
 def test_row_batch_join_and_non_live_promotion_do_not_overprice_against_headroom(follower):
@@ -1645,7 +1652,23 @@ def test_row_batch_join_and_non_live_promotion_do_not_overprice_against_headroom
         host_mod._Held([r2, m2], batch=False, live=True, nbytes=1 << 20, rows=1),
     ]
     assert host_mod._join_copy_bytes(hs_single, replace_first=False, prefix_lens=False) == 0
-    # Copying BatchKVCache (plain segment caches) still prices padding growth.
+    # Copying BatchKVCache (plain segment caches), HyV4FlashKVCache (which
+    # subclasses HyV4KVCache but copies into BatchKVCache), and QSAKVCache when
+    # any input has dense_lift=True all price padding growth (non-zero).
+    from gmlx.models.hy_v4_flash.model import HyV4FlashKVCache
+    from gmlx.models.qwen4_exp.model import QSAKVCache
+
+    assert host_mod._row_join_layer(HyV4FlashKVCache()) is False
+    q0 = QSAKVCache()
+    q1 = QSAKVCache()
+    q1.dense_lift = True
+    assert host_mod._join_copy_bytes(
+        [
+            host_mod._Held([q0], batch=False, live=True, nbytes=4 << 20, rows=1),
+            host_mod._Held([q1], batch=False, live=True, nbytes=1 << 20, rows=1),
+        ],
+        replace_first=False, prefix_lens=False,
+    ) == 8 << 20
     assert host_mod._join_copy_bytes(
         [host.held[h_live], host.held[h_live]], replace_first=False, prefix_lens=False
     ) == 2 * host.held[h_live].nbytes
@@ -1779,3 +1802,55 @@ def test_kept_segment_reuses_and_updates_kv_bytes_and_skips_redundant_forward_wa
         assert nbytes_calls == [1]
     finally:
         link3.bye()
+
+    # segment_kv_bytes evicts idle IMAGE_KIND models (not LoRA-strict), books
+    # _building across _gate, and enforces cluster.reserve_gb under budget=0.
+    from types import SimpleNamespace
+
+    from gmlx.cluster import placement
+    from gmlx.serve.residency_types import IMAGE_KIND, SEGMENT_KIND
+    from test_residency import GB, make_pool
+
+    _, p2, _ = make_pool(50, {})
+    img = p2._new_entry(("img", "/img.gguf"), "/img.gguf", 30 * GB, None, kind=IMAGE_KIND)
+    seg_h = SimpleNamespace(spec=SimpleNamespace(weight_bytes=10 * GB, kv_bytes=5 * GB),
+                            cache_bytes=0, live=0, stopped=False, stop=lambda: None)
+    seg2 = p2._new_entry(
+        ("/s.gguf", None, SEGMENT_KIND, 0, 2, "fp16"), "/s.gguf", 15 * GB, None,
+        kind=SEGMENT_KIND, segment=seg_h,
+    )
+    with p2._lock:
+        p2._entries[img.cache_key] = img
+        p2._entries[seg2.cache_key] = seg2
+        p2._publish()
+    seen_building: list[int] = []
+    real_gate = p2._gate
+
+    def spy_gate(nbytes, path):
+        seen_building.append(p2._building)
+        return real_gate(nbytes, path)
+
+    monkeypatch.setattr(p2, "_gate", spy_gate)
+    # Growing kv_bytes from 5 GB to 25 GB (+20 GB) must evict the 30 GB idle
+    # IMAGE_KIND entry and hold _building == 20 GB during _gate.
+    p2.segment_kv_bytes(seg2, 25 * GB)
+    assert seen_building == [20 * GB]
+    assert p2._building == 0
+    assert seg_h.spec.kv_bytes == 25 * GB and seg2.footprint == 35 * GB
+    with p2._lock:
+        assert img.cache_key not in p2._entries
+
+    # Under budget=0 with cluster.reserve_gb=10 GB and local_room=45 GB, growing
+    # kv_bytes from 25 GB to 30 GB (+5 GB -> total 40 GB + 10 GB reserve > 45 GB)
+    # must evict an idle 10 GB model to fit.
+    img2 = p2._new_entry(("img", "/img2.gguf"), "/img2.gguf", 10 * GB, None, kind=IMAGE_KIND)
+    with p2._lock:
+        p2._budget = 0
+        p2._entries[img2.cache_key] = img2
+        p2._publish()
+    monkeypatch.setattr(p2, "_segment_reserve", lambda: 10 * GB)
+    monkeypatch.setattr(placement, "local_room_bytes", lambda: 50 * GB)
+    p2.segment_kv_bytes(seg2, 30 * GB)
+    assert seg_h.spec.kv_bytes == 30 * GB and seg2.footprint == 40 * GB
+    with p2._lock:
+        assert img2.cache_key not in p2._entries

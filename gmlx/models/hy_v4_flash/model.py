@@ -1774,6 +1774,7 @@ class HyV4FlashKVCache(HyV4KVCache):
     # join whole (BatchHyV4KVCache). A lift keeps the padded class, and a
     # full layer's list merges member by member.
     merge_entries = None
+    row_batch_merge = False
 
     @classmethod
     def merge(cls, caches, prefix_lens=None):

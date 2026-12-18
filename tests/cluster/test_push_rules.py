@@ -2187,6 +2187,10 @@ def test_parts_below_handles_same_dir_case_variant_and_trailing_slash(tmp_path, 
     assert parts_below(str(escape / ".." / "secret.gguf"), str(folder)) is None
     ext_file = outside / "real.gguf"
     ext_file.write_bytes(b"gguf")
+    ext_symlink = outside / "secret_link.gguf"
+    ext_symlink.symlink_to(ext_file)
+    # <symlink>/../<external_symlink> must NOT lexically collapse into folder.
+    assert parts_below(str(escape / ".." / "secret_link.gguf"), str(folder)) is None
     leaf_link = folder / "m.gguf"
     leaf_link.symlink_to(ext_file)
     assert parts_below(str(leaf_link), str(folder)) == ["m.gguf"]

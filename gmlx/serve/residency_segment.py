@@ -1364,7 +1364,56 @@ class _Segments:
                         self._build_lock:
                     torn: list = []
                     released: list = []
+                    booked = False
                     try:
+                        try:
+                            with self._lock:
+                                if not self._in_pool(entry) or entry.segment is None:
+                                    raise SegmentNoRoom(
+                                        "the segment left this Mac's pool")
+                                if entry.draining:
+                                    raise SegmentNoRoom(
+                                        "the segment drains for a load of this "
+                                        "Mac's own")
+                                spec = entry.segment.spec
+                                target = (max(int(spec.kv_bytes), kv_bytes)
+                                          if shared else kv_bytes)
+                                delta = target - int(spec.kv_bytes)
+                                if delta <= 0:
+                                    return
+                                reserve = (self._segment_reserve()
+                                           + self._drains_hold())
+                                missing = frozenset(
+                                    k for k in self._victim_kinds(
+                                        delta, extra=reserve, existing=True)
+                                    if not _holds_worker(k))
+                                if missing:
+                                    force = force | missing
+                                    continue
+                                self._segment_room(delta, entry.model_path,
+                                                   existing=True)
+                                if not self._evict_for_room(
+                                        delta, torn=torn, extra=reserve,
+                                        existing=True):
+                                    raise SegmentNoRoom(
+                                        f"the layers of "
+                                        f"{os.path.basename(str(entry.model_path))} "
+                                        f"could not free {delta / 1e9:.1f} GB of "
+                                        "additional KV room")
+                                # Reserve delta across teardown + _gate so
+                                # concurrent snapshots/uploads cannot take it.
+                                self._building = delta
+                                booked = True
+                                self._publish()
+                        finally:
+                            try:
+                                self._teardown_all(torn, released)
+                            finally:
+                                self._release_images(released)
+                        try:
+                            self._gate(delta, entry.model_path)
+                        except RuntimeError as e:
+                            raise SegmentNoRoom(str(e)) from e
                         with self._lock:
                             if not self._in_pool(entry) or entry.segment is None:
                                 raise SegmentNoRoom(
@@ -1376,49 +1425,21 @@ class _Segments:
                             spec = entry.segment.spec
                             target = (max(int(spec.kv_bytes), kv_bytes)
                                       if shared else kv_bytes)
-                            delta = target - int(spec.kv_bytes)
-                            if delta <= 0:
-                                return
-                            reserve = (self._segment_reserve()
-                                       + self._drains_hold())
-                            missing = frozenset(
-                                k for k in self._victim_kinds(
-                                    delta, extra=reserve)
-                                if not _holds_worker(k))
-                            if missing:
-                                force = force | missing
-                                continue
-                            self._segment_room(delta, entry.model_path,
-                                               existing=True)
-                            self._evict_for_room(
-                                delta, torn=torn, strict=True,
-                                extra=reserve, kind=SEGMENT_KIND)
+                            if target > int(spec.kv_bytes):
+                                spec.kv_bytes = target
+                                entry.footprint = int(spec.weight_bytes) + target
+                            self._building = 0
+                            booked = False
                             self._publish()
+                        return
                     finally:
-                        try:
-                            self._teardown_all(torn, released)
-                        finally:
-                            self._release_images(released)
-                    try:
-                        self._gate(delta, entry.model_path)
-                    except RuntimeError as e:
-                        raise SegmentNoRoom(str(e)) from e
-                    with self._lock:
-                        if not self._in_pool(entry) or entry.segment is None:
-                            raise SegmentNoRoom(
-                                "the segment left this Mac's pool")
-                        if entry.draining:
-                            raise SegmentNoRoom(
-                                "the segment drains for a load of this "
-                                "Mac's own")
-                        spec = entry.segment.spec
-                        target = (max(int(spec.kv_bytes), kv_bytes)
-                                  if shared else kv_bytes)
-                        if target > int(spec.kv_bytes):
-                            spec.kv_bytes = target
-                            entry.footprint = int(spec.weight_bytes) + target
-                            self._publish()
-                    return
+                        if booked:
+                            with self._lock:
+                                self._building = 0
+                                self._publish()
+            raise SegmentNoRoom(
+                f"the layers of {os.path.basename(str(entry.model_path))} "
+                "could not reserve worker slots for additional KV room")
         finally:
             self.release(entry)
 
