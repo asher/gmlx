@@ -37,6 +37,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Companion drafter autodetection checks container type, hidden width and
+  declared model family before enabling speculation, leaving the model plain
+  when an unrelated drafter sits in the folder.
 - `gmlx pull` keeps quant subfolders when registering `mmproj`, `draft_gguf`
   and catalog aliases for multi-folder repositories such as
   `deepseek-v4.1-flash-1214`.

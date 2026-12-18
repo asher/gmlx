@@ -3268,7 +3268,12 @@ class DeepseekV41DSparkDrafter(nn.Module):
             else [int(i) for i in keep]
         )
         if not self._is_batched():
-            return
+            if keep_list == [0]:
+                return
+            if not keep_list:
+                self._cache = [_BatchRingCache([]) for _ in self.stages]
+                return
+            self._ensure_batched_cache()
         for bcache in self._cache:
             bcache.filter(keep_list)
         if len(keep_list) == 1:

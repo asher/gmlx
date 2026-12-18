@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import mlx.core as mx
 import pytest
+from f32_exact import f32_exact
 
 from gmlx.models.deepseek_v41.dspark import (
     DeepseekV41DSparkConfig,
@@ -1758,3 +1759,101 @@ def test_deepseek_v41_ragged_batch_prefill_uses_sparse_prefill_kernel(monkeypatc
     ):
         assert lp_calls, "expected kq.sdpa_sparse_prefill to be called with left_padding"
         assert lp_calls[0] == lps
+
+
+def test_dspark_live_ring_filters_to_its_row_or_to_none():
+    """One row on the live ring: keeping it is a no-op, an empty keep drops
+    it into empty batch rings, and a row that joins next opens the batch alone."""
+    mx.random.seed(701)
+    t_args = _target_args()
+    lm = _randomize(DeepseekV41SpecLM(t_args))
+    lm._dspark_capture = (4, 5)
+    d = _randomize(DeepseekV41DSparkDrafter(_drafter_cfg(t_args)))
+    d._confidence_tau = 0.0
+    d.reset(lm)
+
+    def _packed(length, seed):
+        mx.random.seed(seed)
+        return mx.random.normal((1, length, t_args.hidden_size * 3)) * 0.1
+
+    ids0 = mx.array([[3, 7, 11, 15, 19, 23, 27, 31, 35]], dtype=mx.int32)
+    ids1 = mx.array([[5, 9, 13, 17, 21, 25, 29]], dtype=mx.int32)
+    d.prefill_from_target_hidden(ids0, _packed(9, 40), mx.array([[3]]), None, greedy=True)
+    ring = list(d._cache)
+    assert not d._is_batched()
+
+    d.filter_batch(mx.array([0], dtype=mx.int32))
+    assert not d._is_batched() and d._cache == ring
+
+    d.filter_batch(mx.array([], dtype=mx.int32))
+    assert d._is_batched() and all(c.batch_size == 0 for c in d._cache)
+
+    d.inject_rows(ids1, _packed(7, 41), mx.array([5], dtype=mx.int32), None)
+    assert not d._is_batched() and d._cache[0] is not ring[0]
+    out = d.draft_block(
+        mx.array([[5]], dtype=mx.int32), None, None, d._native_block_size, None, greedy=True
+    )
+    assert out.shape == (1, d._native_block_size - 1)
+
+
+@f32_exact
+def test_dspark_lone_row_that_finishes_hands_drafter_to_joining_row():
+    """A lone V4.1 DSpark row finishing in the same round a new request is
+    queued empties the drafter before inject_rows, and both requests match
+    plain greedy decoding."""
+    from types import SimpleNamespace
+    import gmlx.spec.speculative as spec
+
+    mx.random.seed(702)
+    t_args = _target_args()
+    lm = _randomize(DeepseekV41SpecLM(t_args))
+    lm._dspark_capture = (4, 5)
+    d = _randomize(DeepseekV41DSparkDrafter(_drafter_cfg(t_args)))
+    d._confidence_tau = 0.0
+    d.mtp_width_cap = 3
+    d.mtp_width_limit = 3
+
+    def _alone(prompt, n_tokens):
+        c = lm.make_cache()
+        t = int(mx.argmax(lm(mx.array([prompt]), cache=c).logits[0, -1]).item())
+        out = [t]
+        while len(out) < n_tokens:
+            t = int(mx.argmax(lm(mx.array([[t]]), cache=c).logits[0, -1]).item())
+            out.append(t)
+        return out
+
+    prompts = [[3, 7, 11, 15, 19, 23, 27, 31, 35, 39], [5, 9, 13, 17, 21]]
+    budget = (6, 10)
+    refs = [_alone(p, n) for p, n in zip(prompts, budget)]
+
+    c0 = lm.make_cache()
+    out0 = lm(mx.array([prompts[0]]), cache=c0, return_hidden=True)
+    b0 = refs[0][0]
+    cache = [layer.merge([layer]) for layer in c0]
+
+    cj = lm.make_cache()
+    outj = lm(mx.array([prompts[1]]), cache=cj, return_hidden=True)
+    jb = refs[1][0]
+
+    model = SimpleNamespace(language_model=lm)
+    hist = [[b0], []]
+    gen = spec._owned_decode_rounds_batch(
+        model, d, lm, cache, hidden=out0.hidden_states[-1], b=[b0],
+        shared_kv=None, seed_tokens=mx.array([prompts[0]]), emitted=[1],
+        max_tokens=budget[0], sampler=None, draft_block_size=None,
+    )
+    for toks, _ in gen:
+        for o, t in enumerate(toks):
+            if t is not None:
+                hist[o].append(int(t))
+        if not hist[1] and len(hist[0]) >= budget[0]:
+            model._generator_injections = [{
+                "uids": [None], "prompt_cache": cj,
+                "prompt_tokens": mx.array([prompts[1]]),
+                "hidden": outj.hidden_states[-1],
+                "first_tokens": mx.array([jb]), "first_tokens_list": [jb],
+                "max_tokens": [budget[1]],
+            }]
+            hist[1].append(jb)
+    assert hist[0] == refs[0]
+    assert hist[1] == refs[1]
