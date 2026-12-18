@@ -862,13 +862,23 @@ def untracked_weight_bytes_of(owner: object) -> tuple[float, float]:
     """``(sole, held)`` for ``owner``: the bytes of the keys it alone
     holds, which its teardown's forget takes out of the estimate, and the
     bytes of every key attributed to it, shared ones included."""
+    return untracked_weight_bytes_of_owners((owner,))
+
+
+def untracked_weight_bytes_of_owners(owners) -> tuple[float, float]:
+    """``(sole, held)`` across ``owners``: the bytes of keys whose owners
+    are all inside ``owners`` (freed when every one of them tears down),
+    and the bytes of every key any of them holds."""
+    owner_set = set(owners)
+    if not owner_set:
+        return 0.0, 0.0
     sole = held = 0.0
     with _UNTRACKED_LOCK:
-        for key, owners in _UNTRACKED_OWNERS.items():
-            if owner in owners:
+        for key, ks in _UNTRACKED_OWNERS.items():
+            if ks & owner_set:
                 n = _UNTRACKED_WEIGHTS.get(key, 0.0)
                 held += n
-                if len(owners) == 1:
+                if ks <= owner_set:
                     sole += n
     return sole, held
 
@@ -1628,30 +1638,62 @@ def forget_resident_model(key: int) -> None:
             _RESIDENCY[0] += 1
 
 
+def resident_model_bytes_of_keys(model_keys) -> int:
+    """Array bytes in ``_RESIDENT`` held exclusively by ``model_keys`` (an
+    iterable of ``id(model)`` keys): tearing down all of those models returns
+    this many bytes to :func:`prefill_room_bytes`."""
+    drop = set(model_keys)
+    if not drop:
+        return 0
+    with _RESIDENT_LOCK:
+        if not _RESIDENT:
+            return 0
+        kept_arrays: set[int] = set()
+        drop_arrays: dict[int, int] = {}
+        for k, arrays in _RESIDENT.items():
+            if k in drop:
+                drop_arrays.update(arrays)
+            else:
+                kept_arrays.update(arrays)
+        return sum(v for aid, v in drop_arrays.items() if aid not in kept_arrays)
+
+
 def prefill_room_bytes() -> float | None:
     """The ceiling this process plans under
-    (``capacity.wired_cap_bytes``) less the resident models' weights, or
-    None before any model registers or without Metal."""
+    (``capacity.wired_cap_bytes``) less the resident models' weights (plus
+    reclaimable idle peer segment weights), or None before any model
+    registers or without Metal."""
+    room: float | None = None
+    hit = False
+    resident = 0
+    seen = 0
     with _RESIDENT_LOCK:
         if _ROOM:
-            return _ROOM[0]
-        if not _RESIDENT:
+            room = _ROOM[0]
+            hit = True
+        elif not _RESIDENT:
             return None
-        union: dict[int, int] = {}
-        for arrays in _RESIDENT.values():
-            union.update(arrays)
-        resident = sum(union.values())
-        seen = _RESIDENCY[0]
-    from gmlx.serve.capacity import wired_cap_bytes
+        else:
+            union: dict[int, int] = {}
+            for arrays in _RESIDENT.values():
+                union.update(arrays)
+            resident = sum(union.values())
+            seen = _RESIDENCY[0]
+    if not hit:
+        from gmlx.serve.capacity import wired_cap_bytes
 
-    cap = wired_cap_bytes()
-    room = None if cap is None else cap - resident
-    with _RESIDENT_LOCK:
-        # A load or unload since the sum makes this room stale: keep it
-        # out of the cache.
-        if _RESIDENCY[0] == seen and not _ROOM:
-            _ROOM.append(room)
-    return room
+        cap = wired_cap_bytes()
+        room = None if cap is None else cap - resident
+        with _RESIDENT_LOCK:
+            # A load or unload since the sum makes this room stale: keep it
+            # out of the cache.
+            if _RESIDENCY[0] == seen and not _ROOM:
+                _ROOM.append(room)
+    if room is None:
+        return None
+    from gmlx.cluster.memory import idle_segment_resident_bytes
+
+    return room + idle_segment_resident_bytes()
 
 
 def note_drafter_held(model, drafter) -> None:
@@ -1711,9 +1753,20 @@ def request_held_bytes(model, prompt_tokens: int, gen_tokens: int,
         _lm_config,
         kv_layer_costs,
         prompt_kv_bytes,
+        stack_geometry,
     )
 
-    costs = kv_layer_costs(model, 2.0) or []
+    geometry = None
+    if cluster_split_of(model) is not None:
+        # A split coordinator holds only its local layers' caches; probe the
+        # stack so remote stand-ins (kv_policy_exempt=True) are not billed here.
+        try:
+            from gmlx.serve.kv_policy import _probe_stack
+
+            geometry = stack_geometry(model, _probe_stack(model))
+        except Exception:  # noqa: BLE001 - fall back to config geometry
+            geometry = None
+    costs = kv_layer_costs(model, 2.0, geometry=geometry) or []
     gen = output_budget(model, prompt_tokens, gen_tokens)
     held = prompt_kv_bytes(costs, int(prompt_tokens) + gen)
     held += drafter_held_bytes(model, prompt_tokens)

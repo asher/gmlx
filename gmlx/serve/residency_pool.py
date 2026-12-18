@@ -120,6 +120,10 @@ class _PoolCore:
         # sets (``_rehome_pending``).
         self._rehomes: dict = {}
         self._rehome_runs: dict = {}
+        # Coalesce concurrent cold split preparations on the same cache_key so
+        # a second request waits for the first instead of re-planning against
+        # the first load's in-flight follower _building reservation.
+        self._cold_events: dict = {}
         # The check a held table's failed drop starts (``_refit_tables``).
         self._refit: threading.Thread | None = None
         _table_hold.on_drop_failed(self._table_drop_failed)
@@ -174,18 +178,54 @@ class _PoolCore:
         # pooled get_cached_model wraps it in a _BusyHold).
         # Fast path: already resident - never blocks on a cold build. A
         # segment whose thread has ended goes on the cold path, which
-        # takes it out. A model whose re-home runs waits for it.
-        with self._lock:
-            entry = self._entries.get(cache_key)
-            if entry is not None and not _dead_segment(entry):
-                self._not_draining(entry)
-                if ttl is not None:
-                    entry.ttl = ttl          # latest acquire's TTL wins
-                self._touch(entry)
-                entry.busy += 1
-                self._publish()
-                return entry
-            self._rehome_pending(cache_key)
+        # takes it out. A model whose re-home runs waits for it. Under a
+        # cluster, concurrent cold requests for the same chat cache_key
+        # coalesce on _cold_events so the follower's in-flight _building
+        # reservation does not cause a second request to fall back unsplit
+        # or raise ClusterRefusal.
+        cold_ev = None
+        while True:
+            with self._lock:
+                entry = self._entries.get(cache_key)
+                if entry is not None and not _dead_segment(entry):
+                    self._not_draining(entry)
+                    if ttl is not None:
+                        entry.ttl = ttl          # latest acquire's TTL wins
+                    self._touch(entry)
+                    entry.busy += 1
+                    self._publish()
+                    return entry
+                self._rehome_pending(cache_key)
+                cold_map = getattr(self, "_cold_events", None)
+                if (cold_map is not None and self.splits is not None
+                        and model_kind != SEGMENT_KIND
+                        and rehoming.get() is None):
+                    in_flight = cold_map.get(cache_key)
+                    if in_flight is not None:
+                        wait_ev = in_flight
+                    else:
+                        cold_ev = threading.Event()
+                        cold_map[cache_key] = cold_ev
+                        wait_ev = None
+                else:
+                    wait_ev = None
+            if wait_ev is None:
+                break
+            wait_ev.wait()
+        try:
+            return self._acquire_cold(
+                cache_key, model_path, adapter_path, model_kind,
+                ttl=ttl, env=env, build_spec=build_spec, loaded_as=loaded_as)
+        finally:
+            if cold_ev is not None:
+                with self._lock:
+                    cold_map = getattr(self, "_cold_events", None)
+                    if cold_map is not None and cold_map.get(cache_key) is cold_ev:
+                        del cold_map[cache_key]
+                cold_ev.set()
+
+    def _acquire_cold(self, cache_key, model_path, adapter_path, model_kind, *,
+                      ttl=None, env=None, build_spec=None, loaded_as=None) -> _Entry:
         if model_kind in _STOCK_IMAGE_KINDS:
             raise ValueError(f"model kind {model_kind!r} loads mlx-vlm's own "
                              f"image pipelines; gmlx loads {IMAGE_KIND!r}")
@@ -362,7 +402,11 @@ class _PoolCore:
         for _attempt in range(len(_WORKER_ORDER) + 1):
             # A table a reclaim drops for the build reads its rows into
             # the row cache once the build ends (``loading``).
-            reserve_est = self._segment_reserve() if model_kind == SEGMENT_KIND else 0
+            if model_kind == SEGMENT_KIND:
+                with self._lock:
+                    reserve_est = self._segment_reserve() + self._drains_hold()
+            else:
+                reserve_est = 0
             with self._worker_for(model_kind, incoming=incoming,
                                   force=force, extra=reserve_est), \
                     self._build_lock, loading():
@@ -397,7 +441,8 @@ class _PoolCore:
                         self._rehome_pending(cache_key)
                         if model_kind != SEGMENT_KIND:
                             self._rehome_room(incoming, model_path)
-                        reserve = self._segment_reserve() if model_kind == SEGMENT_KIND else 0
+                        reserve = (self._segment_reserve() + self._drains_hold()
+                                   if model_kind == SEGMENT_KIND else 0)
                         missing = frozenset(
                             k for k in self._victim_kinds(incoming, extra=reserve)
                             if not _holds_worker(k))
@@ -1173,7 +1218,7 @@ class _PoolCore:
         ``extra``, taking the landed peer snapshots first, then victims
         in its order. Evicts nothing."""
         cap = self._budget
-        if not cap and extra > 0:
+        if not cap and extra > 0 and self._segment_reserve() > 0:
             from gmlx.cluster.placement import local_room_bytes
 
             cap = local_room_bytes()
@@ -1247,7 +1292,7 @@ class _PoolCore:
                 self._detach(v, torn)
             return True
         cap = self._budget
-        if not cap and extra > 0:
+        if not cap and extra > 0 and self._segment_reserve() > 0:
             # When budget_gb is 0 and a segment load reserves cluster.reserve_gb,
             # evict idle models and snapshots against local_room_bytes() to match
             # _segment_room and _segment_over_capacity.

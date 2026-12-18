@@ -655,8 +655,10 @@ def project_admission(gen, candidates):
     is measured.
     ``candidates`` are pending-queue tuples (uid, prompt, max_tokens, ...).
     """
+    from gmlx.cluster.memory import bound as cluster_bound
     from gmlx.device import metal_value
-    from gmlx.gen.prefill_decay import score_transient_bytes, split_headroom_bytes
+    from gmlx.gen.prefill_decay import (cluster_split_of, score_transient_bytes,
+                                        split_headroom_bytes)
 
     update_kv_rates(gen)
     rates = getattr(gen, "_kq_admit_kv_rates", None)
@@ -724,10 +726,11 @@ def project_admission(gen, candidates):
             "[admit] projection rescaled x%.3f: model %.1f GB vs measured"
             " %.1f GB", scale, model_now / 1e9, measured / 1e9)
     kv_new = max(0.0, kv_total - live_bytes)
-    transient = score_transient_bytes(
-        gen.model, getattr(gen._generation_batch, "prompt_cache", None),
-        max(cand_tokens), prefill_rows=len(cand_tokens),
-        base_step=getattr(gen, "prefill_step_size", None))
+    with cluster_bound(cluster_split_of(getattr(gen, "model", None))):
+        transient = score_transient_bytes(
+            gen.model, getattr(gen._generation_batch, "prompt_cache", None),
+            max(cand_tokens), prefill_rows=len(cand_tokens),
+            base_step=getattr(gen, "prefill_step_size", None))
     try:
         ws = float(metal_value("max_recommended_working_set_size"))
     except Exception:

@@ -267,6 +267,30 @@ def peer_reclaimable_bytes() -> int:
         return 0
 
 
+def idle_segment_untracked_bytes() -> int:
+    """Zero-copy weight bytes held exclusively by sheddable idle peer
+    segments, 0 with no cluster hosting."""
+    pool = _pool()
+    if pool is None or not hasattr(pool, "idle_segment_untracked_bytes"):
+        return 0
+    try:
+        return int(pool.idle_segment_untracked_bytes())
+    except Exception:
+        return 0
+
+
+def idle_segment_resident_bytes() -> int:
+    """Resident weight bytes in ``prefill_decay._RESIDENT`` held exclusively
+    by sheddable idle peer segments, 0 with no cluster hosting."""
+    pool = _pool()
+    if pool is None or not hasattr(pool, "idle_segment_resident_bytes"):
+        return 0
+    try:
+        return int(pool.idle_segment_resident_bytes())
+    except Exception:
+        return 0
+
+
 def peer_pending_bytes(owner=ANY) -> int:
     """Peer bytes freed for ``owner`` and not yet back: segments still
     tearing down, and snapshots the store has not let go of yet. A

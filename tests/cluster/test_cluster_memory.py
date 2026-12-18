@@ -450,3 +450,102 @@ def test_fixed_rows_boot_rates_and_state_only_slack_and_governor_demand(monkeypa
     st_state.tok_ema = 10.0
     rate_state, _ = gov._demand_bytes(g_state, st_state)
     assert rate_state == 0.0
+
+
+def test_preflight_and_prefill_room_credit_idle_peer_segments_and_split_request_held(
+        monkeypatch):
+    import gmlx.serve.capacity as cap
+    import gmlx.serve.mem_preflight as mp
+    from gmlx.cache.kv_cache import KVCache
+    from gmlx.serve.residency_types import SEGMENT_KIND
+    from test_residency import GB, make_pool
+
+    _, pool, _ = make_pool(64, {})
+    local_m = SimpleNamespace(parameters=lambda: {})
+    seg_m = SimpleNamespace(parameters=lambda: {})
+    seg_entry = pool._new_entry(
+        ("seg", "/peer.gguf"), "/peer.gguf", 25 * GB, None, kind=SEGMENT_KIND,
+        segment=SimpleNamespace(model=seg_m, live=0, cache_bytes=0, stopped=False),
+    )
+    with pool._lock:
+        pool._entries[seg_entry.cache_key] = seg_entry
+        pool._publish()
+    monkeypatch.setattr(memory, "_pool", lambda: pool)
+    monkeypatch.setattr(cap, "cap_applies", lambda: True)
+    monkeypatch.setattr(cap, "wired_cap_bytes", lambda *a, **k: float(48 * GB))
+
+    # Register zero-copy weights for both local (20 GB) and idle peer segment (25 GB),
+    # plus resident model weights in prefill_decay._RESIDENT.
+    pd.set_untracked_weights_owner("local_owner")
+    pd.note_untracked_weights(float(20 * GB), "local_key")
+    pd.set_untracked_weights_owner(seg_entry.cache_key)
+    pd.note_untracked_weights(float(25 * GB), "peer_key")
+    pd.set_untracked_weights_owner(None)
+    pd.note_resident_model(local_m, nbytes=float(20 * GB))
+    pd.note_resident_model(seg_m, nbytes=float(25 * GB))
+    try:
+        # Idle peer segment's 25 GB is credited back to available_drained_bytes and prefill_room_bytes.
+        avail_idle = mp.available_drained_bytes()
+        room_idle = pd.prefill_room_bytes()
+        assert avail_idle is not None and avail_idle > 20 * GB
+        assert room_idle == pytest.approx(float(48 * GB - 20 * GB))
+
+        # Once the peer segment becomes busy (busy > 0), it is no longer sheddable/credited.
+        seg_entry.busy = 1
+        seg_entry.segment.live = 1
+        avail_busy = mp.available_drained_bytes()
+        room_busy = pd.prefill_room_bytes()
+        assert avail_busy is not None and avail_idle - avail_busy == pytest.approx(float(25 * GB))
+        assert room_busy == pytest.approx(float(48 * GB - 45 * GB))
+    finally:
+        pd.forget_untracked_weights("local_owner")
+        pd.forget_untracked_weights(seg_entry.cache_key)
+        pd.forget_resident_model(id(local_m))
+        pd.forget_resident_model(id(seg_m))
+
+    # Split request_held_bytes probes local stack geometry and skips remote stand-ins.
+    cfg = SimpleNamespace(
+        model_type="llama",
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        head_dim=32,
+        hidden_size=128,
+    )
+    remote = SimpleNamespace(kv_policy_exempt=True, cluster_remote=True)
+    whole_m = SimpleNamespace(config=cfg, make_cache=lambda: [KVCache() for _ in range(4)])
+    split_m = SimpleNamespace(
+        config=cfg,
+        _gmlx_split=SimpleNamespace(closed=False),
+        make_cache=lambda: [KVCache(), remote],
+    )
+    whole_held = pd.request_held_bytes(whole_m, 256, 0)
+    split_held = pd.request_held_bytes(split_m, 256, 0)
+    assert whole_held > 0 and split_held == pytest.approx(whole_held / 4)
+
+
+def test_project_admission_binds_cluster_split_for_score_transient_only(monkeypatch):
+    import gmlx.serve.memory as sm
+    from test_admit_gate import FakeGen, _pending
+
+    local_head = 40e9
+    peer_head = 10e9
+    split = _Split([("beta", 1.0, peer_head)])
+    seen_bound: list = []
+
+    def spy_transient(model, cache, depth, **kw):
+        seen_bound.append((memory.bound_split(), pd.split_headroom_bytes()))
+        return 1e9
+
+    monkeypatch.setattr(pd, "headroom_bytes", lambda: local_head)
+    monkeypatch.setattr(pd, "score_transient_bytes", spy_transient)
+    monkeypatch.setattr(sm, "join_reserve_bytes", lambda *a, **k: 0.0)
+    g = FakeGen(rows=1)
+    monkeypatch.setattr(g.model, "_gmlx_split", split, raising=False)
+    verdict = sm.project_admission(g, [_pending(2, 500, 500)])
+    assert verdict is not None
+    # score_transient_bytes saw the bound split and floored headroom (peer_head).
+    assert seen_bound == [(split, peer_head)]
+    # verdict[1] remains THIS Mac's local headroom, not the tighter follower's.
+    assert verdict[1] == pytest.approx(local_head)
+    assert memory.bound_split() is None

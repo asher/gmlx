@@ -1048,3 +1048,52 @@ def test_split_coordinator_latches_table_hold_for_memory_and_clears_guarded_wire
     finally:
         rb._clear_table_step(m.path)
 
+
+def test_concurrent_cold_split_acquires_coalesce_on_cache_key(macs, short, monkeypatch):
+    m = macs
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+    real_make = m.alpha.splits.make
+
+    def slow_make(prep, *a, **kw):
+        calls.append(1)
+        entered.set()
+        assert release.wait(30)
+        return real_make(prep, *a, **kw)
+
+    monkeypatch.setattr(m.alpha.splits, "make", slow_make)
+    results: list = [None, None]
+    errors: list[BaseException] = []
+
+    def worker(idx: int):
+        try:
+            results[idx] = m.alpha.acquire(m.path, Spec())
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker, args=(0,))
+    t2 = threading.Thread(target=worker, args=(1,))
+    t1.start()
+    assert entered.wait(30)
+    # Hook the in-flight cold Event so we know deterministically when t2 waits on it.
+    t2_waiting = threading.Event()
+    with m.alpha.pool._lock:
+        (cold_ev,) = m.alpha.pool._cold_events.values()
+    real_wait = cold_ev.wait
+
+    def spy_wait(*a, **k):
+        t2_waiting.set()
+        return real_wait(*a, **k)
+
+    cold_ev.wait = spy_wait
+    t2.start()
+    assert t2_waiting.wait(30)
+    release.set()
+    t1.join(30)
+    t2.join(30)
+    assert not errors
+    assert len(calls) == 1
+    assert results[0] is not None and results[0] is results[1]
+    assert results[0].split is not None
+

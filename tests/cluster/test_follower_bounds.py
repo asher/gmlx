@@ -1211,3 +1211,29 @@ def test_zero_budget_enforces_cluster_reserve_on_eviction_and_snapshot_booking(m
     monkeypatch.setattr(cm, "landed_in_cache", lambda: 3 * GB)
     monkeypatch.setattr(th, "reclaimable_bytes", lambda *a, **k: 0)
     assert pool4.book_snapshot(seg4, 1, 3 * GB) == []
+
+
+def test_segment_eviction_and_victim_kinds_include_drains_hold():
+    from gmlx.serve.residency_types import IMAGE_KIND, SEGMENT_KIND
+    from test_residency import GB, make_pool
+
+    # Budget 100 GB, reserve 0, idle image M=40 GB, busy draining segment S1=10 GB,
+    # waiting local load _drain_held=30 GB, incoming segment S2=40 GB.
+    # _segment_room assumes M is evicted (50 + 30 + 40 = 120 > 100); _victim_kinds
+    # and _evict_for_room must include _drains_hold() so M's worker is reserved and
+    # M is evicted rather than leaving 90 GB resident + 30 GB drain hold > 100 GB.
+    _, pool, _ = make_pool(100, {"/s2.gguf": 40})
+    m_idle = pool._new_entry(("img", "/m.gguf"), "/m.gguf", 40 * GB, None, kind=IMAGE_KIND)
+    s1 = pool._new_entry(("seg", "/s1.gguf"), "/s1.gguf", 10 * GB, None, kind=SEGMENT_KIND,
+                         segment=object())
+    s1.busy = 1
+    s1.draining = True
+    with pool._lock:
+        pool._entries[m_idle.cache_key] = m_idle
+        pool._entries[s1.cache_key] = s1
+        pool._drain_held = 30 * GB
+        extra = pool._segment_reserve() + pool._drains_hold()
+        assert IMAGE_KIND in pool._victim_kinds(40 * GB, extra=extra)
+        torn: list = []
+        assert pool._evict_for_room(40 * GB, model_path="/s2.gguf", torn=torn, extra=extra)
+        assert torn == [m_idle]

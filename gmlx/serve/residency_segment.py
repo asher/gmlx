@@ -642,6 +642,33 @@ class _Segments:
                 0, caches - e.snapshot_bytes - _snaps_taken_on(host, takes))
         return total
 
+    def idle_segment_untracked_bytes(self) -> int:
+        """Zero-copy weight bytes held exclusively by sheddable idle peer
+        segments, credited back to preflight drained-room estimates."""
+        from gmlx.gen.prefill_decay import untracked_weight_bytes_of_owners
+
+        owners = [e.cache_key for e in self.figures.entries if _sheddable(e)]
+        if not owners:
+            return 0
+        return int(untracked_weight_bytes_of_owners(owners)[0])
+
+    def idle_segment_resident_bytes(self) -> int:
+        """Resident weight bytes in ``prefill_decay._RESIDENT`` held
+        exclusively by sheddable idle peer segments, credited back to
+        ``prefill_room_bytes()``."""
+        from gmlx.gen.prefill_decay import resident_model_bytes_of_keys
+
+        keys: list[int] = []
+        for e in self.figures.entries:
+            if not _sheddable(e):
+                continue
+            model = getattr(e.segment, "model", None)
+            if model is not None:
+                keys.append(id(model))
+        if not keys:
+            return 0
+        return int(resident_model_bytes_of_keys(keys))
+
     # Peer snapshots.
 
     def _snap_book(self) -> OrderedDict:
