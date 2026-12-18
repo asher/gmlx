@@ -769,7 +769,7 @@ def test_vlm_split_validates_settings_for_minimax_m3_vision(monkeypatch):
         model_path="/fake/minimax.gguf",
         identity="a" * 64,
         vision=vision.VisionSplit("/fake/mmproj.gguf", vision.MINIMAX_M3, cfg),
-        priced=SimpleNamespace(facts={"model_type": "minimax_m3"}),
+        priced=SimpleNamespace(facts={"model_type": vision.MINIMAX_M3}),
         env={},
         rope=None,
         hops=None,
