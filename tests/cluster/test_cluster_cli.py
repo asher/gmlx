@@ -1914,6 +1914,27 @@ def test_wait_disarms_during_handoff_refuses_none_withdraw_and_cleans_up_on_inte
     finally:
         real_lst.stop()
 
+    # (a3) KeyboardInterrupt inside _bind after _claim_handback withdraws pending
+    # exits 130 cleanly without emitting GONE ("removed before it finished").
+    a_int = make_node("handback-int")
+    int_calls = [0]
+
+    def interrupt_after_claim(lst, home, expires, *, retry=False, before_accept=None):
+        int_calls[0] += 1
+        if int_calls[0] == 1:
+            lst.port_taken = True
+            return False
+        assert before_accept is not None
+        before_accept()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_bind", interrupt_after_claim)
+    capsys.readouterr()
+    rc_int = cli._wait(SimpleNamespace(name=None, port=None), a_int.home, ccfg)
+    err_int = capsys.readouterr().err
+    assert rc_int == 130
+    assert cli.GONE not in err_int
+
     # (b) KeyboardInterrupt during _offer_handed (before the wait loop) withdraws
     # the pending document so no live pending code leaks on disk.
     a2 = make_node("beta")

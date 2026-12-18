@@ -1783,6 +1783,32 @@ def test_busy_hold_release_handles_cleared_entry_without_calling_pool_release_no
     assert released == [entry]
     assert hold2._pool is None and hold2._entry is None
 
+    # mark_retained ignores a hold already neutered (_pool is None or _entry is None)
+    # and unmark_retained decrements the entry currently bound to the hold under _lock.
+    from test_residency import GB, make_pool
+
+    _, real_pool, _ = make_pool(32, {"/a.gguf": 4, "/b.gguf": 4})
+    e1 = real_pool._new_entry(("a", "/a.gguf"), "/a.gguf", 4 * GB, None)
+    e2 = real_pool._new_entry(("b", "/b.gguf"), "/b.gguf", 4 * GB, None)
+    neutered = _BusyHold(real_pool, e1)
+    neutered._pool = None
+    real_pool.mark_retained(neutered)
+    assert e1.retained == 0
+    with real_pool._lock:
+        assert neutered not in real_pool._retained_holds
+
+    live_hold = _BusyHold(real_pool, e1)
+    real_pool.mark_retained(live_hold)
+    assert e1.retained == 1
+    with real_pool._lock:
+        real_pool._pop_retained_holds(e1)
+        real_pool._transfer_retained_holds([live_hold], e2)
+    assert e1.retained == 0 and e2.retained == 1 and live_hold._entry is e2
+    real_pool.unmark_retained(live_hold)
+    assert e2.retained == 0
+    with real_pool._lock:
+        assert live_hold not in real_pool._retained_holds
+
 
 def test_close_splits_during_rehome_learn_claims_and_closes_kept_split(
         make_node, gguf, monkeypatch):

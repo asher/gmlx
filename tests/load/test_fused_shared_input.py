@@ -197,3 +197,68 @@ def test_clear_joined_after_and_install_view_rebinds_clear_joined_rows(monkeypat
     with pytest.raises(RuntimeError, match="prep boom"):
         loader.install_view_rebinds(SimpleNamespace(), "qwen4_exp")
     assert not gguf_layout._JOINED_ROWS
+
+    # MTP / VLM-MTP entry points and _arm_spec_target also clear _JOINED_ROWS
+    # on both success and failure.
+    from gmlx.spec import mtp_load
+
+    def _seed_joined():
+        m = mx.zeros((qkv + gate, width), dtype=mx.bfloat16)
+        split_shared_input({"blk.0.attn_qkv_gate.weight": m}, {}, meta_q4, {}, "qwen4exp")
+        assert len(gguf_layout._JOINED_ROWS) == 1
+
+    # _arm_spec_target(qwen4_exp) clears _JOINED_ROWS on both failure and success.
+    _seed_joined()
+    monkeypatch.setattr(mtp_load, "require_tiled_gdn", lambda *a, **k: None)
+    with pytest.raises(RuntimeError, match="prep boom"):
+        mtp_load._arm_spec_target(
+            SimpleNamespace(), {"model_type": "qwen4_exp"}, log=lambda *a: None,
+        )
+    assert not gguf_layout._JOINED_ROWS
+
+    _seed_joined()
+    monkeypatch.setattr(
+        q4_model, "prepare_runtime",
+        lambda m: {"gdn_fused": 0, "gdn_fused_verify": 0, "gdn_ba_cat": 0},
+    )
+    mtp_load._arm_spec_target(
+        SimpleNamespace(), {"model_type": "qwen4_exp"}, log=lambda *a: None,
+    )
+    assert not gguf_layout._JOINED_ROWS
+
+    # _load_qwen4exp_mtp_drafter clears _JOINED_ROWS on both success and failure.
+    def _fake_wire(*a, **k):
+        _seed_joined()
+        return {}, {}, "qwen4exp", {}, {}
+
+    monkeypatch.setattr(mtp_load, "load_gguf_wire_bytes", _fake_wire)
+    monkeypatch.setattr(mtp_load, "_build_qwen4exp_mtp_drafter", lambda *a, **k: "drafter")
+    assert mtp_load._load_qwen4exp_mtp_drafter("/d.gguf", SimpleNamespace(), {}) == "drafter"
+    assert not gguf_layout._JOINED_ROWS
+
+    monkeypatch.setattr(
+        mtp_load, "_build_qwen4exp_mtp_drafter",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("drafter boom")),
+    )
+    with pytest.raises(RuntimeError, match="drafter boom"):
+        mtp_load._load_qwen4exp_mtp_drafter("/d.gguf", SimpleNamespace(), {})
+    assert not gguf_layout._JOINED_ROWS
+
+    # load_mtp_model and load_vlm_mtp_model clear _JOINED_ROWS on error exit.
+    monkeypatch.setattr(
+        mtp_load, "preflight",
+        lambda *a, **k: (_seed_joined(), (_ for _ in ()).throw(RuntimeError("mtp boom"))),
+    )
+    with pytest.raises(RuntimeError, match="mtp boom"):
+        mtp_load.load_mtp_model("/t.gguf")
+    assert not gguf_layout._JOINED_ROWS
+
+    from gmlx.load import vlm as vlm_mod
+
+    monkeypatch.setattr(
+        vlm_mod, "load_vlm_model",
+        lambda *a, **k: (_seed_joined(), (_ for _ in ()).throw(RuntimeError("vlm mtp boom"))),
+    )
+    with pytest.raises(RuntimeError, match="vlm mtp boom"):
+        mtp_load.load_vlm_mtp_model("/t.gguf", "/m.gguf")
+    assert not gguf_layout._JOINED_ROWS

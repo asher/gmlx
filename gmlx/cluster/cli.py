@@ -833,9 +833,11 @@ def _wait(a, home, ccfg) -> int:
                 armed_in_bind = [False]
 
                 def _claim_handback():
+                    nonlocal pending_written
                     d = home.withdraw_pending(key)
                     if d is None or "claimed" in d:
                         raise _HandbackRefused(d)
+                    pending_written = False
                     lst.expect_pairing(key, expires, name=alias)
                     armed_in_bind[0] = True
 

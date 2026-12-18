@@ -846,10 +846,12 @@ class _PoolCore:
         lifetime, e.g. the primary preload) as retained, so ``stats()`` can
         report ``in_flight`` = busy minus retained: the streams actually
         generating, which is what a dispatcher or the menu bar wants."""
-        entry = getattr(hold, "_entry", None)
-        if entry is None:
-            return
         with self._lock:
+            entry = getattr(hold, "_entry", None)
+            if entry is None:
+                return
+            if hasattr(hold, "_pool") and getattr(hold, "_pool", None) is not self:
+                return
             entry.retained += 1
             holds = getattr(self, "_retained_holds", None)
             if holds is not None and hold not in holds:
@@ -858,8 +860,8 @@ class _PoolCore:
     def unmark_retained(self, hold) -> None:
         """Undo :meth:`mark_retained` before the hold is released (an
         explicit unload drops the preload's lifetime hold)."""
-        entry = getattr(hold, "_entry", None)
         with self._lock:
+            entry = getattr(hold, "_entry", None)
             holds = getattr(self, "_retained_holds", None)
             if holds is not None and hold in holds:
                 holds.remove(hold)
@@ -905,7 +907,8 @@ class _PoolCore:
         Returns ``(action, entry, end)`` where ``action`` is ``"gone"`` (already
         neutered), ``"skip"`` (wrong path, still resident, or transferring in an
         uncancelled re-home under ``only_evicted=True``), or ``"release"`` (unmarked
-        and detached under ``_lock``; caller releases ``entry`` and runs ``end``).
+        and detached under ``_lock``, leaving the caller to release ``entry`` and
+        run ``end``).
         """
         with self._lock:
             entry = getattr(hold, "_entry", None)

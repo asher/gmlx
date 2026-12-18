@@ -31,6 +31,7 @@ from gmlx.upstream.gdn_patches import (
     _patch_dense_head_verify,
     require_tiled_gdn,
 )
+from gmlx.load.gguf_layout import clear_joined_after, clear_joined_rows
 from gmlx.load.gguf_meta import first_nonzero_int, read_int, read_string
 from gmlx.load.loader import (
     _FP32_CAST_BY_MODEL_TYPE,
@@ -913,6 +914,7 @@ def _load_deepseek4_mtp_drafter(
     return drafter
 
 
+@clear_joined_after
 def _load_qwen4exp_mtp_drafter(
     draft_gguf_path: str,
     target,
@@ -2750,6 +2752,7 @@ def _load_assistant_drafter(draft_gguf_path: str, model, text_config_dict: dict,
 
 @loadlog.seeds
 @rope_mod.scoped
+@clear_joined_after
 def load_mtp_model(
     gguf_path: str,
     *,
@@ -3009,7 +3012,10 @@ def _arm_spec_target(model, text_config_dict: dict, *, log) -> None:
     elif mt == "qwen4_exp":
         from gmlx.models.qwen4_exp.model import prepare_runtime
 
-        counts = prepare_runtime(getattr(model, "language_model", model))
+        try:
+            counts = prepare_runtime(getattr(model, "language_model", model))
+        finally:
+            clear_joined_rows()
         log(f"[patch] qwen4_exp: fused GDN decode on {counts['gdn_fused']} "
             f"layers, verify on {counts['gdn_fused_verify']}, b/a cat on "
             f"{counts['gdn_ba_cat']}")
@@ -3025,6 +3031,7 @@ def _arm_spec_target(model, text_config_dict: dict, *, log) -> None:
 
 @loadlog.seeds
 @rope_mod.scoped
+@clear_joined_after
 def load_vlm_mtp_model(
     gguf_path: str,
     mmproj_path: str,

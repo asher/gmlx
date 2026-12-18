@@ -483,9 +483,8 @@ def split_payload(descs: list, payload) -> list:
         off = 0
         for role, dtype, shape, n in descs:
             view = mv[off:off + n]
-            t = Tensor(role, dtype, shape, view)
+            out.append(Tensor(role, dtype, shape, view))
             view = None
-            out.append(t)
             off += n
         return out
     except BaseException:

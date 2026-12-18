@@ -2298,6 +2298,8 @@ def test_finish_serializes_concurrent_distinct_filename_placements(pushing, monk
     real_takeover = p.rx._refuse_takeover
     real_folder_lock = p.rx._folder_lock
     lock_calls = [0]
+    seen_locks: list = []
+    uncontended = [False]
 
     class _TrackedLock:
         def __init__(self, inner, is_second):
@@ -2306,10 +2308,19 @@ def test_finish_serializes_concurrent_distinct_filename_placements(pushing, monk
 
         def __enter__(self):
             if self._is_second:
+                # Thread 1 is held inside guarded_takeover while owning the folder
+                # lock, so a non-blocking acquire here MUST fail if both pushes
+                # share the same lock.
+                if self._inner.acquire(blocking=False):
+                    uncontended[0] = True
+                    second_entering.set()
+                    second_acquired.set()
+                    return self
                 second_entering.set()
-            self._inner.acquire()
-            if self._is_second:
+                self._inner.acquire()
                 second_acquired.set()
+                return self
+            self._inner.acquire()
             return self
 
         def __exit__(self, *exc):
@@ -2318,6 +2329,7 @@ def test_finish_serializes_concurrent_distinct_filename_placements(pushing, monk
     def spy_folder_lock(folder):
         fl = real_folder_lock(folder)
         with lock:
+            seen_locks.append(fl)
             lock_calls[0] += 1
             is_second = lock_calls[0] == 2
         return _TrackedLock(fl, is_second)
@@ -2365,5 +2377,7 @@ def test_finish_serializes_concurrent_distinct_filename_placements(pushing, monk
         t2.join(30)
         p.b.settle()
     assert second_acquired.is_set()
+    assert not uncontended[0]
+    assert len(seen_locks) == 2 and seen_locks[0] is seen_locks[1]
     assert not errs and not overlap[0]
     assert (p.folder / "one.gguf").exists() and (p.folder / "two.gguf").exists()
