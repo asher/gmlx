@@ -89,6 +89,20 @@ MAX_PEER_SNAPSHOTS = 2048
 # every settle and drain wait in it shares; None outside one.
 _DEADLINE: ContextVar[float | None] = ContextVar("gmlx_pool_deadline",
                                                  default=None)
+
+# Box [seconds] accumulating actual drain/settle wait time inside a
+# _deadline_scope so a coalesced waiter inherits only drain time, never
+# weight-load or remote split-make time.
+_DRAIN_SPENT: ContextVar[list[float] | None] = ContextVar(
+    "gmlx_pool_drain_spent", default=None)
+
+
+def _note_drain_wait(elapsed: float) -> None:
+    box = _DRAIN_SPENT.get()
+    if box is not None and elapsed > 0:
+        box[0] += elapsed
+
+
 # The consumer the peer bytes taken in that scope are booked to; None
 # outside one.
 _OWNER: ContextVar[object | None] = ContextVar("gmlx_pool_owner",
@@ -276,7 +290,8 @@ class _Segments:
         return float(ClusterCfg.drain_wait_s)
 
     @contextlib.contextmanager
-    def _deadline_scope(self, until: float | None = None):
+    def _deadline_scope(self, until: float | None = None, *,
+                        spent: list[float] | None = None):
         """One deadline for every cluster wait of the load or LoRA turn
         in the block, its settles and drains: ``until``, capped at
         ``drain_wait_s`` from now. The peer bytes taken in the block are
@@ -288,9 +303,11 @@ class _Segments:
         cap = time.monotonic() + self._drain_wait_limit()
         token = _DEADLINE.set(cap if until is None else min(until, cap))
         owner = _OWNER.set(object())
+        spent_tok = _DRAIN_SPENT.set(spent)
         try:
             yield
         finally:
+            _DRAIN_SPENT.reset(spent_tok)
             _OWNER.reset(owner)
             _DEADLINE.reset(token)
 
@@ -488,13 +505,17 @@ class _Segments:
         """Wait with no lock held for the teardowns of ``drain``, up to the
         deadline; past it ``name`` loads on the normal path."""
         deadline = self._wait_deadline()
-        for e in drain:
-            if not e.gone.wait(max(0.0, deadline - time.monotonic())):
-                _log.warning(
-                    "segments still draining at the load's deadline of "
-                    "%.0f s; %s loads on the normal path and they keep "
-                    "draining: %s", self._drain_wait_limit(), name, names)
-                return
+        t0 = time.monotonic()
+        try:
+            for e in drain:
+                if not e.gone.wait(max(0.0, deadline - time.monotonic())):
+                    _log.warning(
+                        "segments still draining at the load's deadline of "
+                        "%.0f s; %s loads on the normal path and they keep "
+                        "draining: %s", self._drain_wait_limit(), name, names)
+                    return
+        finally:
+            _note_drain_wait(time.monotonic() - t0)
 
     def _drain_measured(self, short: int, why: str, *,
                         retried: bool = True) -> None:
@@ -1214,17 +1235,21 @@ class _Segments:
                 return
             self._hit("shed-wait")
             deadline = self._wait_deadline()
-            while (tearing := self.shed_segment_bytes()) > 0:
-                now = time.monotonic()
-                left = deadline - now
-                if left <= 0:
-                    _log.warning(
-                        "the segments the memory governor took are still "
-                        "tearing down at the deadline of %.0f s; measuring "
-                        "with their %.1f GB in use",
-                        self._drain_wait_limit(), tearing / 1e9)
-                    return
-                self._idle.wait(min(left, self._shed_stale_in(now)))
+            t0 = time.monotonic()
+            try:
+                while (tearing := self.shed_segment_bytes()) > 0:
+                    now = time.monotonic()
+                    left = deadline - now
+                    if left <= 0:
+                        _log.warning(
+                            "the segments the memory governor took are still "
+                            "tearing down at the deadline of %.0f s; measuring "
+                            "with their %.1f GB in use",
+                            self._drain_wait_limit(), tearing / 1e9)
+                        return
+                    self._idle.wait(min(left, self._shed_stale_in(now)))
+            finally:
+                _note_drain_wait(time.monotonic() - t0)
 
     def _shed_stale_in(self, now: float) -> float:
         """Under _lock: the seconds until the oldest shed segment's take

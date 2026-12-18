@@ -1238,25 +1238,65 @@ def test_local_offer_bytes_respects_budget_and_pinned_busy_models(monkeypatch):
         pool.release(entry)
 
 
-def test_coalesced_cold_waiter_honors_drain_wait_deadline(monkeypatch):
-    from gmlx.serve.capacity import DrainDeferred
+def test_coalesced_cold_waiter_waits_for_slow_load_and_bounds_only_drain_time(monkeypatch):
+    from gmlx.serve import residency_pool as rp_mod
+    from gmlx.serve import residency_segment as rs_mod
     from test_residency import make_pool
 
     _, pool, _ = make_pool(40, {"/slow.gguf": 10})
-    pool.drain_wait_s = 0.05
+
+    # R1: A second request waits for an in-flight slow load with no 120 s load
+    # timeout (even when drain_wait_s is 0), returning the loaded entry once
+    # the first load completes.
+    pool.drain_wait_s = 0.0
     cache_key = ("/slow.gguf", None, "auto")
-    ev = threading.Event()
+    ev = rp_mod._ColdWait()
+    waiting = threading.Event()
+    real_wait = ev.wait
+
+    def spy_wait(timeout=None):
+        assert timeout is None
+        waiting.set()
+        return real_wait(timeout)
+
+    ev.wait = spy_wait
     with pool._lock:
         pool._cold_events[cache_key] = ev
+    got_box: list = []
+    err_box: list = []
+
+    def run_waiter():
+        try:
+            got_box.append(pool.acquire("/slow.gguf", None, "auto"))
+        except BaseException as exc:  # noqa: BLE001
+            err_box.append(exc)
+
+    t = threading.Thread(target=run_waiter)
+    t.start()
     try:
-        with pytest.raises(DrainDeferred, match="still loading"):
-            pool.acquire("/slow.gguf", None, "auto")
+        assert waiting.wait(10)
+        loaded = pool._new_entry(cache_key, "/slow.gguf", 10, None)
+        with pool._lock:
+            pool._entries[cache_key] = loaded
+            pool._cold_events.pop(cache_key, None)
+            pool._publish()
+        ev.set()
+        t.join(10)
+        assert not t.is_alive() and not err_box and got_box == [loaded]
     finally:
         with pool._lock:
             pool._cold_events.pop(cache_key, None)
         ev.set()
+        for e in got_box:
+            pool.release(e)
+    pool.evict("/slow.gguf")
 
-    # Normal cold load must NOT start the drain deadline before prep.splits.make().
+    # M2 + R1: Verify drain-time accounting with deterministic monotonic clock.
+    pool.drain_wait_s = 120.0
+    now = [1000.0]
+    monkeypatch.setattr(rp_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(rs_mod.time, "monotonic", lambda: now[0])
+
     seen_during_make: list = []
     seen_during_cold: list = []
     fake_prep = SimpleNamespace(
@@ -1275,10 +1315,140 @@ def test_coalesced_cold_waiter_honors_drain_wait_deadline(monkeypatch):
         return real_cold_load(*a, **k)
 
     monkeypatch.setattr(pool, "_cold_load", spy_cold_load)
-    entry = pool.acquire("/slow.gguf", None, "auto")
+
+    # Case A: First load takes 180 s with 0 s drain and fails -> waiter keeps
+    # the full 120 s drain budget (weight/make time is never billed as drain).
+    ev_slow_fail = rp_mod._ColdWait()
+
+    def slow_fail_no_drain(timeout=None):
+        assert timeout is None
+        now[0] += 180.0
+        with pool._lock:
+            pool._cold_events.pop(cache_key, None)
+        return True
+
+    ev_slow_fail.wait = slow_fail_no_drain
+    with pool._lock:
+        pool._cold_events[cache_key] = ev_slow_fail
+    entry_a = pool.acquire("/slow.gguf", None, "auto")
     try:
         assert seen_during_make == [None]
-        assert len(seen_during_cold) == 1 and seen_during_cold[0] is not None
+        assert seen_during_cold == [1300.0]   # now (1180) + 120 s full drain budget
     finally:
-        pool.release(entry)
+        pool.release(entry_a)
+    pool.evict("/slow.gguf")
+
+    # Case B: Waiter arrives AFTER a prior 50 s drain already finished (during
+    # subsequent 60 s weight load) and first load fails -> delta is 0 s, so
+    # waiter still keeps its full 120 s drain budget.
+    seen_during_make.clear()
+    seen_during_cold.clear()
+    ev_post_drain = rp_mod._ColdWait([50.0])
+
+    def fail_after_weight_load(timeout=None):
+        now[0] += 60.0
+        with pool._lock:
+            pool._cold_events.pop(cache_key, None)
+        return True
+
+    ev_post_drain.wait = fail_after_weight_load
+    with pool._lock:
+        pool._cold_events[cache_key] = ev_post_drain
+    entry_b = pool.acquire("/slow.gguf", None, "auto")
+    try:
+        assert seen_during_cold == [1360.0]   # now (1240) + 120 s full drain budget
+    finally:
+        pool.release(entry_b)
+    pool.evict("/slow.gguf")
+
+    # Case C: End-to-end M2 path through real _wait_gone inside _deadline_scope:
+    # first load spends 120 s in _wait_gone and fails; coalesced waiter inherits
+    # that 120 s drain wait and enters _cold_load with 0 s remaining drain budget.
+    seen_during_make.clear()
+    seen_during_cold.clear()
+    t1_in_drain = threading.Event()
+    t2_waiting = threading.Event()
+
+    class _SlowGone:
+        def wait(self, timeout=None):
+            t1_in_drain.set()
+            assert t2_waiting.wait(10)
+            now[0] += float(timeout or 0.0)
+            return False
+
+    call_num = [0]
+
+    def drain_then_fail_first(*a, **k):
+        call_num[0] += 1
+        seen_during_cold.append(pool._scope_end())
+        if call_num[0] == 1:
+            pool._wait_gone([SimpleNamespace(gone=_SlowGone())], "slow.gguf", "seg")
+            raise RuntimeError("busy after drain")
+        return real_cold_load(*a, **k)
+
+    monkeypatch.setattr(pool, "_cold_load", drain_then_fail_first)
+    t1_err: list = []
+    t2_res: list = []
+    t2_err: list = []
+
+    def run_t1():
+        try:
+            pool.acquire("/slow.gguf", None, "auto")
+        except RuntimeError as exc:
+            t1_err.append(exc)
+
+    def run_t2():
+        try:
+            t2_res.append(pool.acquire("/slow.gguf", None, "auto"))
+        except BaseException as exc:  # noqa: BLE001
+            t2_err.append(exc)
+
+    th1 = threading.Thread(target=run_t1)
+    th2 = threading.Thread(target=run_t2)
+    th1.start()
+    try:
+        assert t1_in_drain.wait(10)
+        with pool._lock:
+            (live_ev,) = pool._cold_events.values()
+        real_live_wait = live_ev.wait
+
+        def spy_live_wait(timeout=None):
+            assert timeout is None
+            t2_waiting.set()
+            return real_live_wait(timeout)
+
+        live_ev.wait = spy_live_wait
+        th2.start()
+        th1.join(10)
+        th2.join(10)
+        assert not th1.is_alive() and not th2.is_alive()
+        assert len(t1_err) == 1 and not t2_err and len(t2_res) == 1
+        # T1 started at 1240 (deadline 1360) and spent 120 s in _wait_gone;
+        # T2 enters _cold_load at 1360 with 0 s left (deadline == 1360).
+        assert seen_during_make == [None, None]
+        assert seen_during_cold == [1360.0, 1360.0]
+    finally:
+        t2_waiting.set()
+        th1.join(10)
+        th2.join(10)
+        for e in t2_res:
+            pool.release(e)
+    pool.evict("/slow.gguf")
+
+    # Case D: _shed_settled also records elapsed wait into _deadline_scope's spent box.
+    own_drain = [0.0]
+    shed_calls = [0]
+    monkeypatch.setattr(pool, "shed_segment_bytes",
+                        lambda: 1024 if shed_calls[0] == 0 else 0)
+    monkeypatch.setattr(pool, "_shed_stale_in", lambda _now: 120.0)
+
+    def fake_idle_wait(timeout=None):
+        shed_calls[0] += 1
+        now[0] += 35.0
+        return True
+
+    monkeypatch.setattr(pool._idle, "wait", fake_idle_wait)
+    with pool._deadline_scope(spent=own_drain):
+        pool._shed_settled()
+    assert own_drain[0] == 35.0
 

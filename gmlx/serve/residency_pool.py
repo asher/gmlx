@@ -31,11 +31,48 @@ from .residency_types import (IMAGE_KIND, SEGMENT_KIND, STORE, VIDEO_KIND,
 from .residency_workers import _holds_worker
 
 
+class _ColdWait:
+    """In-flight split-make wait handle carrying only the drain-wait seconds
+    spent by the owning cold load (never weight or remote segment load time)."""
+
+    def __init__(self, drain_box: list[float] | None = None) -> None:
+        self._ev = threading.Event()
+        self._drain_box = drain_box if drain_box is not None else [0.0]
+
+    @property
+    def drain_spent(self) -> float:
+        return self._drain_box[0]
+
+    @drain_spent.setter
+    def drain_spent(self, value: float) -> None:
+        self._drain_box[0] = float(value)
+
+    def wait(self, timeout: float | None = None) -> bool:
+        return self._ev.wait(timeout)
+
+    def set(self) -> None:
+        self._ev.set()
+
+    def is_set(self) -> bool:
+        return self._ev.is_set()
+
+
+def _wait_cold(wait_ev: _ColdWait | threading.Event) -> float:
+    """Wait for an in-flight cold load with no load timeout and return only
+    the drain-wait seconds spent during the wait."""
+    d0 = float(getattr(wait_ev, "drain_spent", 0.0))
+    t0 = time.monotonic()
+    wait_ev.wait()
+    waited = max(0.0, time.monotonic() - t0)
+    d1 = float(getattr(wait_ev, "drain_spent", 0.0))
+    return min(waited, max(0.0, d1 - d0))
+
+
 class _CoalesceRetry(Exception):
     """Another thread is already making a split for this cache_key (or has
     cached it); wait on ``event`` if set and retry ``_acquire``."""
 
-    def __init__(self, event: threading.Event | None):
+    def __init__(self, event: _ColdWait | threading.Event | None):
         super().__init__()
         self.event = event
 
@@ -195,7 +232,7 @@ class _PoolCore:
         # another thread is already making a split for this cache_key, wait
         # for it to finish so concurrent cold requests do not race against
         # the follower's in-flight _building reservation.
-        deadline: float | None = None
+        drain_spent = 0.0
         while True:
             with self._lock:
                 entry = self._entries.get(cache_key)
@@ -213,32 +250,22 @@ class _PoolCore:
                            if (cold_map is not None and rehoming.get() is None)
                            else None)
             if wait_ev is not None:
-                if deadline is None:
-                    deadline = self._wait_deadline()
-                rem = deadline - time.monotonic()
-                if rem <= 0 or not wait_ev.wait(rem):
-                    raise DrainDeferred(
-                        f"model load deferred: {os.path.basename(str(model_path))} "
-                        f"is still loading after {self._drain_wait_limit():.0f} s. "
-                        "Retry shortly.")
+                # Wait for the in-flight load to finish with no load timeout
+                # (a large model load can exceed drain_wait_s with no drain);
+                # carry forward only the drain time spent while waiting.
+                drain_spent += _wait_cold(wait_ev)
                 continue
             try:
                 return self._acquire_cold(
                     cache_key, model_path, adapter_path, model_kind,
                     ttl=ttl, env=env, build_spec=build_spec,
-                    loaded_as=loaded_as, deadline=deadline)
+                    loaded_as=loaded_as, drain_spent=drain_spent)
             except _CoalesceRetry as retry:
                 if retry.event is not None:
-                    if deadline is None:
-                        deadline = self._wait_deadline()
-                    rem = deadline - time.monotonic()
-                    if rem <= 0 or not retry.event.wait(rem):
-                        raise DrainDeferred(
-                            f"model load deferred: {os.path.basename(str(model_path))} "
-                            f"is still loading after {self._drain_wait_limit():.0f} s. "
-                            "Retry shortly.") from None
+                    drain_spent += _wait_cold(retry.event)
 
-    def _claim_split_make(self, cache_key, owned: list) -> None:
+    def _claim_split_make(self, cache_key, owned: list,
+                          drain_box: list[float] | None = None) -> None:
         """Reserve ``cache_key`` in ``_cold_events`` before calling
         ``Splits.make`` so concurrent cold requests for the same model wait
         for this split instead of re-planning against the follower's in-flight
@@ -255,13 +282,13 @@ class _PoolCore:
             in_flight = cold_map.get(cache_key)
             if in_flight is not None:
                 raise _CoalesceRetry(in_flight)
-            ev = threading.Event()
+            ev = _ColdWait(drain_box)
             cold_map[cache_key] = ev
             owned[0] = ev
 
     def _acquire_cold(self, cache_key, model_path, adapter_path, model_kind, *,
                       ttl=None, env=None, build_spec=None, loaded_as=None,
-                      deadline: float | None = None) -> _Entry:
+                      drain_spent: float = 0.0) -> _Entry:
         if model_kind in _STOCK_IMAGE_KINDS:
             raise ValueError(f"model kind {model_kind!r} loads mlx-vlm's own "
                              f"image pipelines; gmlx loads {IMAGE_KIND!r}")
@@ -301,11 +328,12 @@ class _PoolCore:
         # remote segments load. A refused make ends its own claim.
         prep = self._prepare_split(model_path, model_kind, build_spec, env)
         cold_ev: list = [None]
+        own_drain = [0.0]
         token = None
         try:
             if prep is not None and not prep.tried:
                 if prep.policy == "always":
-                    self._claim_split_make(cache_key, cold_ev)
+                    self._claim_split_make(cache_key, cold_ev, own_drain)
                     prep.offer_room = self.local_offer_bytes()
                     prep.splits.make(prep, None)
                 else:
@@ -317,7 +345,7 @@ class _PoolCore:
                     if why is not None:
                         from .capacity import streamed_expert_bytes
 
-                        self._claim_split_make(cache_key, cold_ev)
+                        self._claim_split_make(cache_key, cold_ev, own_drain)
                         self._hit("split")
                         prep.streams_alone = bool(streamed_expert_bytes(model_path))
                         prep.offer_room = self.local_offer_bytes()
@@ -335,7 +363,9 @@ class _PoolCore:
             # gives way to a Mac of a lower node id unloads its hops and
             # builds the model as it does without a cluster, as does one
             # made for the memory free now whose own gate defers.
-            with self._deadline_scope(deadline):
+            until = (time.monotonic() + max(0.0, self._drain_wait_limit() - drain_spent)
+                     if drain_spent > 0 else None)
+            with self._deadline_scope(until, spent=own_drain):
                 while True:
                     try:
                         if prep is not None and prep.ready and prep.yielded is not None:
@@ -353,7 +383,7 @@ class _PoolCore:
                             # A re-home's whole load: its split forms
                             # again from the segments it kept.
                             raise
-                        self._claim_split_make(cache_key, cold_ev)
+                        self._claim_split_make(cache_key, cold_ev, own_drain)
                         self._hit("split")
                         t0 = time.monotonic()
                         prep.offer_room = self.local_offer_bytes()
