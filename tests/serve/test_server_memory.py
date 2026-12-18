@@ -176,6 +176,85 @@ def test_weight_bytes_leave_out_a_table_no_array_holds(
     assert sm.model_weight_bytes(a, None, pinned) == whole
 
 
+@pytest.mark.parametrize("capped", [True, False])
+def test_weight_bytes_leave_out_read_ahead_tables_deferred_to_pread(
+        monkeypatch, tmp_path, capped):
+    """A read-ahead arch's mappable lookup table (DeepSeek-V4.1 engram) that
+    ``table_pread.deferred_tables`` skips at wire load and reads from disk is
+    never mapped or wired, so ``model_weight_bytes`` must exclude it even when
+    not under the wired cap; otherwise auto cache sizing hits its 4 GiB floor."""
+    gguf = pytest.importorskip("gguf")
+    import gmlx.device as device
+    import gmlx.serve.capacity as capacity
+    import gmlx.stream.table_stream as ts
+    from gmlx.load.discovery import text_tensor_bytes
+
+    a = str(tmp_path / "ds41.gguf")
+    w = gguf.GGUFWriter(a, "deepseek41")
+    w.add_tensor("token_embd.weight", np.zeros((64, 32), np.float16),
+                 raw_dtype=gguf.GGMLQuantizationType.F16)
+    w.add_tensor("per_layer_token_embd.weight", np.zeros((256, 18), np.uint8),
+                 raw_dtype=gguf.GGMLQuantizationType.IQ4_NL)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+    table = 256 * 18
+    whole = os.path.getsize(a)
+    text = text_tensor_bytes(a)
+    assert text and text > table
+
+    monkeypatch.setattr(capacity, "_CAP", capped)
+    monkeypatch.setattr(ts, "_FORCED", False)
+    monkeypatch.setattr(ts, "_FOR_MEMORY", set())
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    monkeypatch.delenv("GMLX_CACHE_LIMIT_GB", raising=False)
+    monkeypatch.delenv("GMLX_TABLE_MAX_BUFFER", raising=False)
+
+    # Whole model over budget, rest fits without the engram table.
+    monkeypatch.setattr(device, "stream_budget_bytes",
+                        lambda: text - table + 1024)
+    assert capacity.pread_table_bytes(a) == table
+    assert sm.model_weight_bytes(a) == whole - table
+    assert sm.model_weight_bytes(a, None, None, False) == whole - table
+    # A prior load's stream latch must not hide the pread offload.
+    monkeypatch.setattr(ts, "_FORCED", True)
+    assert sm.model_weight_bytes(a) == whole - table
+    monkeypatch.setattr(ts, "_FORCED", False)
+
+    # Auto cache limit sees resident weights (whole - table), not whole file.
+    ws = int((whole - table) / 0.77)  # ~77% pressure, well under 100%
+    monkeypatch.setattr(sm, "_AUTO_FLOOR", 0)
+    monkeypatch.setattr(sm, "_AUTO_CEIL", ws)
+    lim, src = sm.resolve_cache_limit(None, [(a, None, None)], ws)
+    assert lim == sm.auto_cache_limit_bytes(ws, whole - table)
+    assert "auto:" in src
+
+    # GMLX_STREAM_PLE=0 keeps the table resident, so the whole file counts.
+    assert sm.model_weight_bytes(a, None, {"GMLX_STREAM_PLE": "0"}) == whole
+
+    # When the whole model fits, tables: memory holds it; auto still offloads.
+    monkeypatch.setattr(device, "stream_budget_bytes", lambda: text + 1024)
+    assert sm.model_weight_bytes(a) == whole - table
+    assert sm.model_weight_bytes(a, None, {"GMLX_STREAM_PLE": "memory"}) == whole
+
+    # Without a budget (CPU-only) or when even the rest exceeds the budget,
+    # unflagged auto does not defer mappable tables to pread.
+    monkeypatch.setattr(device, "stream_budget_bytes", lambda: None)
+    assert sm.model_weight_bytes(a) == whole
+    monkeypatch.setattr(device, "stream_budget_bytes",
+                        lambda: text - table - 1)
+    assert sm.model_weight_bytes(a) == whole
+
+    # Under forced stream without the wired cap, load_gguf maps the table
+    # tracked rather than deferring to pread, so it counts.
+    if not capped:
+        monkeypatch.setattr(device, "stream_budget_bytes",
+                            lambda: text - table + 1024)
+        assert sm.model_weight_bytes(a, "experts", None, False) == whole
+
+
 def test_the_start_cache_limit_reads_each_model_under_its_tables_key(
         monkeypatch):
     """The start's cache limit prices each model under its own tables key,

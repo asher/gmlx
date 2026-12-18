@@ -37,6 +37,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Auto MLX buffer-cache sizing now excludes disk-offloaded read-ahead lookup
+  tables (such as DeepSeek-V4.1 engram tables) from resident weight bytes.
 - Deep concurrent speculative batches on DeepSeek-V4.1 no longer over-project
   KV memory and serialize joining requests.
 - Companion drafter autodetection checks container type, hidden width and

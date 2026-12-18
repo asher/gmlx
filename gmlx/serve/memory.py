@@ -60,12 +60,12 @@ def model_weight_bytes(path: str, stream: str | None = None,
     ``tables_stream_for_sure``), which MLX never wires, or holds by its
     arch's rule until a reclaim maps them so
     (``capacity.gathered_hold_bytes``, not with ``held_room`` False),
-    and, in any process, the tables no array can hold
-    (``capacity.held_table_bytes``), which a load reads from the file
-    unless it holds them as their bytes (``capacity.ram_table_bytes``).
-    Held by the arch's rule, they are room a reclaim drops
-    (``capacity.reclaimable_table_bytes``), except in a process with no
-    reclaim (``held_room`` False: ``run``, ``chat``). A
+    and, in any process, the tables the load skips and reads from the file
+    instead of mapping (``capacity.pread_table_bytes``: tables no array can
+    hold unless kept as their bytes, plus read-ahead tables deferred to
+    pread). Held by the arch's rule, those kept in memory as their bytes are
+    room a reclaim drops (``capacity.reclaimable_table_bytes``), except in a
+    process with no reclaim (``held_room`` False: ``run``, ``chat``). A
     table the load writes into a buffer of its own
     (``table_stream.copied_table_bytes``) counts. 0 when unresolvable
     (hf: refs not yet pulled, missing files) - auto policy then treats
@@ -99,14 +99,12 @@ def model_weight_bytes(path: str, stream: str | None = None,
             total -= (streamed_table_bytes(str(path))
                       - copied_table_bytes(str(path), env))
         else:
-            from .capacity import (held_table_bytes, ram_table_bytes,
-                                   reclaimable_table_bytes)
+            from .capacity import pread_table_bytes, reclaimable_table_bytes
 
-            # A table no array can hold is read from the file and never
-            # mapped, unless the load holds it as its bytes. Held by the
-            # arch's rule, those bytes are reclaimable, not weight.
-            total -= (held_table_bytes(str(path))
-                      - ram_table_bytes(str(path), latched=forced, env=env)
+            # Tables the load skips and reads from the file are never
+            # mapped. Those held in memory as their file bytes by the arch's
+            # rule are reclaimable room in a serve process, not weight.
+            total -= (pread_table_bytes(str(path), latched=forced, env=env)
                       + (reclaimable_table_bytes(str(path), latched=forced,
                                                  env=env, gathered=False)
                          if held_room else 0))
