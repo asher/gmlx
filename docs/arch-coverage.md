@@ -1,6 +1,6 @@
 # Supported architectures
 
-gmlx maps 56 GGUF architectures to model types, and all 56 of them load
+gmlx maps 57 GGUF architectures to model types, and all 57 of them load
 end-to-end with no `hf_source`. `scripts/check-coverage.py` generates this page
 from the architecture table and the mlx-lm that gmlx carries, so do not edit it
 by hand.
@@ -57,6 +57,7 @@ family, backend and caveat:
 | `mistral3` | llama | mlx-lm |  |
 | `muse-glimmer` | muse | mlx-lm |  |
 | `muse-spark` | muse | mlx-lm | The GGUF has no MTP head, so speculative decoding is not available. |
+| `nemochonk` | nemotron | mlx-lm | The hybrid cache cannot rewind in place, so after `/retry` or `/undo` chat reads the earlier conversation again. `--kv-bits` has no effect. |
 | `nemotron_h_moe` | nemotron | mlx-lm |  |
 | `phi3` | phi3 | mlx-lm | Pass hf_source for the 128K long-context variants. |
 | `qwen2` | qwen2 | mlx-lm |  |

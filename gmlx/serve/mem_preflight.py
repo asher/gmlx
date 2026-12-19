@@ -133,6 +133,18 @@ def recurrent_state_bytes(c) -> float | None:
     (qwen3_5, qwen3_next, qwen4_exp), Mamba2 (nemotron_h, falcon_h1,
     granitemoehybrid), KDA (kimi_k3, glm5_next). LFM3's gated short
     convolution holds only its tail."""
+    if _get(c, "model_type") in ("nemochonk", "nemochonk_vl") or _get(
+            c, "ssm_householder_count"):
+        inner = _get(c, "ssm_inner_size")
+        state = _get(c, "ssm_state_size")
+        groups = _get(c, "ssm_n_group")
+        k = _get(c, "ssm_conv_kernel") or 4
+        r = _get(c, "ssm_householder_count") or 3
+        if not (inner and state and groups):
+            return None
+        conv_dim = (1 + r) * groups * state + r * inner
+        return float((k - 1) * conv_dim * _CONV_BYTES
+                     + inner * state * _STATE_BYTES)
     nv = _get(c, "linear_num_value_heads")
     if nv:
         nk = _get(c, "linear_num_key_heads") or nv
@@ -251,6 +263,15 @@ def pool_bytes_per_token(c, layers):
     if indexed is not None:
         return [index * _POOL_BYTES if i in indexed else 0.0
                 for i in range(layers)]
+    if mt in ("nemochonk", "nemochonk_vl"):
+        dim = _get(c, "indexer_head_dim") or 0
+        types = _get(c, "layer_types")
+        if not dim or not isinstance(types, (list, tuple)) or len(types) < layers:
+            return out
+        return [
+            0.0 if any(w in str(t) for w in _STATE_WORDS) else dim * _POOL_BYTES
+            for t in types[:layers]
+        ]
     if mt == "qwen4_exp":
         ratios = _get(c, "compress_ratios")
         dim = _get(c, "indexer_head_dim") or 0
@@ -522,6 +543,9 @@ def kv_layer_costs(model, bytes_per_elem: float = 2.0, per_layer_bpe=None,
     else:
         heads = _get(c, "num_attention_heads")
         n_kv = _get(c, "num_key_value_heads") or heads
+        if isinstance(n_kv, (list, tuple)):
+            nz = [int(v) for v in n_kv if isinstance(v, (int, float)) and int(v) > 0]
+            n_kv = max(nz) if nz else 0
         head_dim = _get(c, "head_dim")
         hidden = _get(c, "hidden_size")
         if not head_dim and heads and hidden:
@@ -529,7 +553,9 @@ def kv_layer_costs(model, bytes_per_elem: float = 2.0, per_layer_bpe=None,
         if not (isinstance(n_kv, int) and n_kv > 0
                 and isinstance(head_dim, int) and head_dim > 0):
             return None
-        elems = 2 * n_kv * head_dim
+        v_dim = _get(c, "v_head_dim")
+        v_dim = v_dim if isinstance(v_dim, int) and v_dim > 0 else head_dim
+        elems = n_kv * (head_dim + v_dim)
 
     costs = []
     for i, g in enumerate(geometry):

@@ -86,6 +86,10 @@ ARCH_ALIAS = {
     # so it reuses the LLAMA alias verbatim.
     "granite": "LLAMA",
     "nemotron_h_moe": "NEMOTRON_H_MOE",
+    # Mistral NemoChonk (llama.cpp 'nemochonk'): complete fail-closed override
+    # table below (NEMOCHONK). No rope on the text tower -> passthrough Q/K;
+    # ssm_a stays folded (-exp(A_log)) -> passthrough, not ssm_a_to_a_log.
+    "nemochonk": "NEMOCHONK",
     "deepseek2": "DEEPSEEK2",
     # GLM-5.2 (llama.cpp arch 'glm-dsa') is the DeepSeek-V3.2 layout: MLA + the
     # same fine-grained MoE as deepseek2, so it reuses the DEEPSEEK2 tensor map
@@ -2623,6 +2627,111 @@ ARCH_PRIORITY_OVERRIDES["HYV4FLASH"] = [
      "model.layers.{bid}.engram.hc_scale", "passthrough"),
 ]
 
+# Mistral NemoChonk (llama.cpp 'nemochonk'): complete fail-closed table
+# targeting gmlx.models.nemochonk.model.Model. No Q/K rope permutation
+# (NemoChonkModel inherits TextModel directly in llama.cpp's converter),
+# ssm_a is stored pre-folded (-exp(A_log)) so it stays passthrough, and
+# ssm_conv1d unsqueezes [C, K] -> [C, K, 1] for depthwise Conv1d. Trailing
+# MTP nextn.* extras are dropped on the trunk remap and loaded separately
+# by remap_nemochonk_mtp_arrays.
+ARCH_PRIORITY_OVERRIDES["NEMOCHONK"] = [
+    # Globals
+    (re.compile(r"^token_embd\.weight$"), "model.embed_tokens.weight", "passthrough"),
+    (re.compile(r"^output_norm\.weight$"), "model.norm.weight", "passthrough"),
+    (re.compile(r"^output\.weight$"), "lm_head.weight", "passthrough"),
+    (re.compile(r"^hc_head_read\.weight$"), "model.hc_head_read", "passthrough"),
+    # 3-stream hyper-connections (raw 1D/2D arrays on NemochonkHC)
+    (re.compile(r"^blk\.(\d+)\.hc_attn_read\.weight$"),
+     "model.layers.{bid}.hc.attn_read", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.hc_attn_write\.weight$"),
+     "model.layers.{bid}.hc.attn_write", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.hc_attn_mix\.weight$"),
+     "model.layers.{bid}.hc.attn_mix", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.hc_ffn_read\.weight$"),
+     "model.layers.{bid}.hc.ffn_read", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.hc_ffn_write\.weight$"),
+     "model.layers.{bid}.hc.ffn_write", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.hc_ffn_mix\.weight$"),
+     "model.layers.{bid}.hc.ffn_mix", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.hc_moe_read\.weight$"),
+     "model.layers.{bid}.hc.moe_read", "passthrough"),
+    # Sublayer norms
+    (re.compile(r"^blk\.(\d+)\.attn_norm\.weight$"),
+     "model.layers.{bid}.input_layernorm.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ffn_norm\.weight$"),
+     "model.layers.{bid}.post_attention_layernorm.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ffn_pre_exp_norm\.weight$"),
+     "model.layers.{bid}.pre_exp_norm.weight", "passthrough"),
+    # Shared mixer projections (GDP and Sparse MQA both use self_attn.{q,k,v,o}_proj)
+    (re.compile(r"^blk\.(\d+)\.attn_q\.weight$"),
+     "model.layers.{bid}.self_attn.q_proj.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.attn_k\.weight$"),
+     "model.layers.{bid}.self_attn.k_proj.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.attn_v\.weight$"),
+     "model.layers.{bid}.self_attn.v_proj.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.attn_output\.weight$"),
+     "model.layers.{bid}.self_attn.o_proj.weight", "passthrough"),
+    # Gated DeltaProduct (GDP) projections and parameters
+    (re.compile(r"^blk\.(\d+)\.attn_gate\.weight$"),
+     "model.layers.{bid}.self_attn.gate_proj.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ssm_conv1d\.weight$"),
+     "model.layers.{bid}.self_attn.conv1d.weight", "conv1d_unsqueeze"),
+    (re.compile(r"^blk\.(\d+)\.ssm_alpha\.weight$"),
+     "model.layers.{bid}.self_attn.alpha_proj.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ssm_beta\.weight$"),
+     "model.layers.{bid}.self_attn.beta_proj.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ssm_a(?:\.weight)?$"),
+     "model.layers.{bid}.self_attn.ssm_a", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ssm_dt\.bias$"),
+     "model.layers.{bid}.self_attn.dt_bias", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ssm_norm\.weight$"),
+     "model.layers.{bid}.self_attn.ssm_norm.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ssm_out\.weight$"),
+     "model.layers.{bid}.self_attn.o_proj.weight", "passthrough"),
+    # DSA Lightning indexer (NoPE, ReLU scoring)
+    (re.compile(r"^blk\.(\d+)\.indexer\.q_norm\.weight$"),
+     "model.layers.{bid}.self_attn.indexer.q_norm.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.indexer\.q_norm\.bias$"),
+     "model.layers.{bid}.self_attn.indexer.q_norm.bias", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.indexer\.k_norm\.weight$"),
+     "model.layers.{bid}.self_attn.indexer.k_norm.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.indexer\.k_norm\.bias$"),
+     "model.layers.{bid}.self_attn.indexer.k_norm.bias", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.indexer\.(?:attn_q_b|wq_b)\.weight$"),
+     "model.layers.{bid}.self_attn.indexer.wq_b.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.indexer\.(?:attn_k|wk)\.weight$"),
+     "model.layers.{bid}.self_attn.indexer.wk.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.indexer\.proj\.weight$"),
+     "model.layers.{bid}.self_attn.indexer.weights_proj.weight", "passthrough"),
+    # Dense 2-layer relu^2 FFN
+    (re.compile(r"^blk\.(\d+)\.ffn_up\.weight$"),
+     "model.layers.{bid}.mlp.up_proj.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ffn_down\.weight$"),
+     "model.layers.{bid}.mlp.down_proj.weight", "passthrough"),
+    # Shortcut Latent MoE (2-layer clamped relu^2 experts + shared expert)
+    (re.compile(r"^blk\.(\d+)\.ffn_gate_inp\.weight$"),
+     "model.layers.{bid}.mlp.gate.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.exp_probs_b\.bias$"),
+     "model.layers.{bid}.mlp.gate.e_score_correction_bias", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ffn_latent_down\.weight$"),
+     "model.layers.{bid}.mlp.latent_down.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ffn_latent_up\.weight$"),
+     "model.layers.{bid}.mlp.latent_up.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ffn_routed_norm\.weight$"),
+     "model.layers.{bid}.mlp.routed_norm.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ffn_up_exps\.weight$"),
+     "model.layers.{bid}.mlp.switch_mlp.fc1.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ffn_down_exps\.weight$"),
+     "model.layers.{bid}.mlp.switch_mlp.fc2.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ffn_up_shexp\.weight$"),
+     "model.layers.{bid}.mlp.shared_experts.up_proj.weight", "passthrough"),
+    (re.compile(r"^blk\.(\d+)\.ffn_down_shexp\.weight$"),
+     "model.layers.{bid}.mlp.shared_experts.down_proj.weight", "passthrough"),
+    # MTP NextN fusion extras on blk.{num_hidden_layers} (loaded by the drafter)
+    (re.compile(r"^blk\.(\d+)\.nextn\.(?:eh_proj|enorm|hnorm|shared_head_norm)\.weight$"),
+     None, "passthrough"),
+]
+
 # GGUF tensor-name prefixes that indicate vision/audio tower content. These
 # are skipped (not hard-failed); loading them into MLX needs mlx_vlm.utils
 # plumbing well outside this loader's scope.
@@ -2654,6 +2763,8 @@ _WEIGHT_SCALE_RE = re.compile(
     r"^(blk\.\d+\.(?:attn_q|attn_k|attn_v|attn_output|attn_qkv|attn_gate"
     r"|ffn_gate|ffn_down|ffn_up|ffn_gate_shexp|ffn_down_shexp|ffn_up_shexp"
     r"|ffn_gate_exps|ffn_down_exps|ffn_up_exps|ffn_gate_up_exps"
+    r"|ffn_latent_down|ffn_latent_up|indexer\.attn_q_b|indexer\.attn_k"
+    r"|indexer\.wq_b|indexer\.wk"
     r"|ssm_in|ssm_out|ssm_alpha|ssm_beta"
     r"|nextn\.eh_proj|nextn\.shared_head_head)|output)\.scale$")
 
@@ -2778,6 +2889,12 @@ def parse_gguf_name(arch_string: str, gguf_name: str) -> RemapDecision:
     if _is_unsloth_ud_scale(gguf_name):
         return RemapDecision(RemapDecision.KIND_SKIP,
                              reason="Unsloth UD .scale metadata tensor")
+
+    if arch_string == "nemochonk":
+        return RemapDecision(
+            RemapDecision.KIND_FAIL,
+            reason=f"no nemochonk override for {gguf_name!r}; extend the "
+                   f"NEMOCHONK table")
 
     # Strip the trailing ".weight" / ".bias" if present, since
     # `TENSOR_NAMES` templates omit it.

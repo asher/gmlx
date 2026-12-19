@@ -67,6 +67,10 @@ OWNED_LM_MODELS = {
     # OpenSenseNova llama.cpp LLM_ARCH_SENSENOVA_LOOP; the HF class is
     # remote code over transformers' qwen3_5.
     "sensenova_loop": "gmlx.models.sensenova_loop.model",
+    # Mistral NemoChonk (llama.cpp LLM_ARCH_NEMOCHONK); hybrid Gated
+    # DeltaProduct + DSA Sparse MQA + 3-stream hyper-connections + shortcut
+    # latent MoE.
+    "nemochonk": "gmlx.models.nemochonk.model",
 }
 
 # mlx-vlm model_type -> the gmlx module that stands for the model package
@@ -92,4 +96,5 @@ OWNED_VLM_MODELS = {
     # The copy's minimax_m3_vl package packs the shared expert into the
     # routed bank; this container keeps the gmlx text class.
     "minimax_m3_vision": "gmlx.models.minimax_m3_vl",
+    "nemochonk_vl": "gmlx.models.nemochonk.vlm_model",
 }

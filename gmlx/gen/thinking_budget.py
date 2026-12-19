@@ -56,6 +56,7 @@ _INKLING_PAIR = ("<|message_model|><|content_thinking|>", "<|end_message|>")
 # (the '>' differs) or '<mm:think>' (no leading '<'), so the pairs are
 # disjoint and scanning all of them is safe.
 _THINK_PAIRS = (("<think>", "</think>"),
+                ("[THINK]", "[/THINK]"),
                 ("<think:opensource>", "</think:opensource>"),
                 ("<think:6124c78e>", "</think:6124c78e>"),
                 ("<mm:think>", "</mm:think>"),

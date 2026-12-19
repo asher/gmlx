@@ -703,7 +703,18 @@ _FUSED_CHILD_SLOTS = (
     ("_kv_fused", ("k_proj", "v_proj")),
     ("_kc_fused", ("k_proj", "k_conv_proj")),
     ("_vc_fused", ("v_proj", "v_conv_proj")),
+    ("_ab_fused", ("alpha_proj", "beta_proj")),
+    ("_qkv_fused", ("q_proj", "k_proj", "v_proj")),
+    ("_kvi_fused", ("k_proj", "v_proj", "indexer.wk")),
 )
+
+
+def _resolve_member(obj, path: str):
+    for part in path.split("."):
+        obj = getattr(obj, part, None)
+        if obj is None:
+            return None
+    return obj
 
 
 def _set_attr_saved(saved: list, obj, attr: str, value) -> None:
@@ -781,7 +792,7 @@ def _disable_fused_bypasses(
         # Row-fused child modules stored in the nn.Module dict.
         for slot, members in _FUSED_CHILD_SLOTS:
             if isinstance(m, dict) and m.get(slot) is not None and any(
-                id(getattr(m, a, None)) in mod_ids for a in members
+                id(_resolve_member(m, a)) in mod_ids for a in members
             ):
                 saved.append(("item", m, slot, True, m[slot]))
                 del m[slot]

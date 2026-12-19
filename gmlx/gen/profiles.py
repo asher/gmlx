@@ -401,6 +401,26 @@ FAMILIES: dict[str, dict] = {
         "base": {"sampling": {"temperature": 0.15}},
         "intents": {},
     },
+    # https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview model
+    # card: temperature 1.0, top_p 1.0, min_p 0.005. The chat template's
+    # reasoning_effort takes low, high or max, defaults to high and raises on
+    # any other value. Thinking uses [THINK] and [/THINK].
+    "nemochonk": {
+        "label": "NemoChonk",
+        "arches": ("nemochonk",),
+        "base": {"sampling": {
+            "temperature": 1.0,
+            "top_p": 1.0,
+            "min_p": 0.005,
+            "thinking_start_token": "[THINK]",
+            "thinking_end_token": "[/THINK]",
+        }},
+        "intents": {
+            "reasoning-low": {"chat_template_kwargs": {"reasoning_effort": "low"}},
+            "reasoning-high": {"chat_template_kwargs": {"reasoning_effort": "high"}},
+            "reasoning-max": {"chat_template_kwargs": {"reasoning_effort": "max"}},
+        },
+    },
     # https://huggingface.co/thinkingmachines/Inkling-2-Mini, 2026-11:
     # temperature 1.0 with no truncation. The chat template's
     # reasoning_effort takes none, minimal, low, medium, high, xhigh, max or

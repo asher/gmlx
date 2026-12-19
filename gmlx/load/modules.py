@@ -3891,6 +3891,10 @@ _FUSED_CHILD_SLOTS = {
     "_kv_fused": ("k_proj", "v_proj"),
     "_kc_fused": ("k_proj", "k_conv_proj"),
     "_vc_fused": ("v_proj", "v_conv_proj"),
+    # nemochonk install_row_fusion.
+    "_ab_fused": ("alpha_proj", "beta_proj"),
+    "_qkv_fused": ("q_proj", "k_proj", "v_proj"),
+    "_kvi_fused": ("k_proj", "v_proj", "indexer.wk"),
 }
 
 
@@ -3935,6 +3939,15 @@ def _drop_fused_wires(by_path: dict, wrapped: set[str]) -> int:
         for slot, members in _FUSED_CHILD_SLOTS.items():
             if leaf in members:
                 n += _clear_fused_child(owner, slot)
+        owner_path = path.rsplit(".", 1)[0]
+        if "." in owner_path:
+            grand_path, mid = owner_path.rsplit(".", 1)
+            grand = by_path.get(grand_path)
+            if grand is not None:
+                dotted = f"{mid}.{leaf}"
+                for slot, members in _FUSED_CHILD_SLOTS.items():
+                    if dotted in members:
+                        n += _clear_fused_child(grand, slot)
     return n
 
 

@@ -110,6 +110,8 @@ _MTP_WIDTH_LIMIT_BY_MODEL_TYPE = {
     # The DFlash2 loader stamps hard_limit=1 for every target outside
     # _DFLASH2_BATCH_LIMIT.
     "ricursive": 1,
+    # NemochonkMTPDrafter.make_cache raises on batched left_padding.
+    "nemochonk": 1,
 }
 # The Qwen4 native head batches up to 8 rows: its verify goes out in layer
 # groups as it is built and keeps B x block within 16 rows. Q4_K_S, summed
@@ -442,6 +444,51 @@ def _load_mtp_drafter(
         )
         drafter.bind(target)
         from .drafter_protocol import validate_drafter
+        validate_drafter(drafter)
+        log("[mtp] drafter bound to target embeddings + LM head")
+        _patch_draft_head_quantized(drafter)
+        _stamp_mtp_width_cap(drafter, model_type, target=target, log=log)
+        return drafter
+    elif model_type == "nemochonk":
+        from gmlx.models.nemochonk.model import ModelArgs, install_row_fusion as nc_fuse
+        from gmlx.models.nemochonk.mtp import (
+            NemochonkMTPConfig,
+            NemochonkMTPDrafter,
+            remap_nemochonk_mtp_arrays,
+        )
+
+        drafter = NemochonkMTPDrafter(
+            NemochonkMTPConfig(
+                text_config=ModelArgs.from_dict(config_dict),
+                block_size=max(2, env_int("GMLX_NEMOCHONK_MTP_BLOCK", 4)),
+            )
+        )
+        log(
+            f"[mtp] drafter: NemochonkMTPDrafter layer_idx={first_mtp_block} "
+            f"block_size={drafter.config.block_size}"
+        )
+        d_weights, d_meta, d_stats = remap_nemochonk_mtp_arrays(
+            arrays,
+            kquant_meta,
+            first_mtp_block=first_mtp_block,
+        )
+        log(f"[mtp] drafter remap (block {first_mtp_block}): {d_stats}")
+        _stamp_store_block(drafter, first_mtp_block)
+        _install_and_load(
+            drafter,
+            d_weights,
+            d_meta,
+            log=log,
+            sanitize=False,
+            fp32_keep=_FP32_KEEP_BY_MODEL_TYPE["nemochonk"],
+            source_key=source_key,
+        )
+        n_fused = nc_fuse(drafter)
+        if n_fused:
+            log(f"[mtp] drafter row fusion on {n_fused} projection groups")
+        drafter.bind(target)
+        from .drafter_protocol import validate_drafter
+
         validate_drafter(drafter)
         log("[mtp] drafter bound to target embeddings + LM head")
         _patch_draft_head_quantized(drafter)
@@ -3278,7 +3325,7 @@ def _arm_spec_target(model, text_config_dict: dict, *, log) -> None:
         log(f"[patch] qwen4_exp: fused GDN decode on {counts['gdn_fused']} "
             f"layers, verify on {counts['gdn_fused_verify']}, b/a cat on "
             f"{counts['gdn_ba_cat']}")
-    elif mt in ("inkling2", "deepseek_v4", "deepseek_v41"):
+    elif mt in ("inkling2", "deepseek_v4", "deepseek_v41", "nemochonk"):
         # The text MTP load skips install_view_rebinds; idempotent after
         # the VLM load ran it.
         from gmlx.load.loader import install_row_fusion

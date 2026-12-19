@@ -259,6 +259,10 @@ def build_model(config_dict: dict, *, mtp: bool = False):
         import gmlx.models.function_gemma as function_gemma_tools
 
         function_gemma_tools.ensure_registered()
+    if mt == "nemochonk":
+        import gmlx.models.nemochonk.model as nemochonk_model
+
+        nemochonk_model.ensure_registered()
     Model, ModelArgs = _get_classes(config)
     model_args = ModelArgs.from_dict(config)
     model = Model(model_args)
@@ -579,7 +583,7 @@ def moe_streaming_active(model) -> bool:
 
 
 def _switch_num_experts(glu) -> int:
-    for name in ("gate_proj", "up_proj", "down_proj"):
+    for name in ("gate_proj", "up_proj", "down_proj", "fc1", "fc2"):
         proj = getattr(glu, name, None)
         if proj is None:
             continue
@@ -749,18 +753,24 @@ def _verify_zero_copy_views(model, no_alias, log) -> None:
 _ROW_FUSION_TYPES = ("deepseek_v4", "deepseek_v41",
                      "deepseek_v4_vl", "deepseek_v41_vl")
 _INKLING2_TYPES = ("inkling2", "inkling2_vl")
+_NEMOCHONK_TYPES = ("nemochonk", "nemochonk_vl")
 
 
 def install_row_fusion(model, model_type: str | None) -> int:
     """The same-input projection fusion of deepseek_v4
-    (install_gemv_row_fusion) or inkling2 (install_row_fusion) on the text
-    tower of a loaded model, a VL container's language_model included.
-    Returns the groups fused; 0 for any other model type."""
+    (install_gemv_row_fusion), inkling2 (install_row_fusion), or nemochonk
+    (install_row_fusion) on the text tower of a loaded model, a VL
+    container's language_model included. Returns the groups fused, or 0 for
+    any other model type."""
     text = getattr(model, "language_model", model)
     if model_type in _INKLING2_TYPES:
         from gmlx.models.inkling2.model import install_row_fusion as ink
 
         return ink(text)
+    if model_type in _NEMOCHONK_TYPES:
+        from gmlx.models.nemochonk.model import install_row_fusion as nc
+
+        return nc(text)
     if model_type not in _ROW_FUSION_TYPES:
         return 0
     from gmlx.models.deepseek_v4.model import install_gemv_row_fusion
@@ -1105,6 +1115,15 @@ _FP32_KEEP_BY_MODEL_TYPE: dict[str, tuple[str, ...]] = {
                         ".A_log"),
     "nemotron_h_transcribe": (".mixer.gate.weight",
                               ".e_score_correction_bias", ".A_log"),
+    # nemochonk: 3-stream hyper-connection scalars/matrices, fp32 sigmoid
+    # top-22-of-512 router and bias, GDP decay parameters, and the 4-row
+    # indexer head mixer stay float32, matching Model.cast_predicate.
+    "nemochonk": (".hc.", "hc_head_read", ".mlp.gate.weight",
+                  ".e_score_correction_bias", ".ssm_a", ".dt_bias",
+                  ".weights_proj."),
+    "nemochonk_vl": (".hc.", "hc_head_read", ".mlp.gate.weight",
+                     ".e_score_correction_bias", ".ssm_a", ".dt_bias",
+                     ".weights_proj."),
 }
 
 def fp32_keep_for(model_type: str) -> tuple[str, ...]:
@@ -2327,6 +2346,7 @@ _TEXT_OF_CONTAINER: dict[str, tuple[str, dict, tuple[str, ...]]] = {
     "qwen3_5": ("qwen3_5", {}, ()),
     "qwen3_5_moe": ("qwen3_5_moe", {}, ()),
     "qwen3_vl_moe": ("qwen3_moe", {}, ()),
+    "nemochonk": ("nemochonk", {}, ()),
 }
 
 

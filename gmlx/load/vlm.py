@@ -126,6 +126,8 @@ def resolve_vlm_model_type(llm_arch: str, mm_meta: dict) -> str:
                 "'minimax-m3')")
         return MINIMAX_M3_VISION
     if proj == "pixtral":
+        if llm_arch == "nemochonk":
+            return NEMOCHONK_VISION
         # Mistral Pixtral: a plain-float Pixtral ViT (2-D RoPE, RMSNorm, SiLU MLP)
         # + a 2-layer GELU projector onto a Mistral-Nemo (llama-arch) text tower.
         return "pixtral"
@@ -434,6 +436,44 @@ def _pixtral_vision_name(name: str):
     if tgt is None:
         return None
     return f"{_PVM}.transformer.layers.{bid}.{tgt}.{leaf}", False
+
+
+NEMOCHONK_VISION = "nemochonk_vl"
+_NEMOCHONK_VISION_TOP_MAP = {
+    "v.pre_ln.weight": f"{_PVM}.ln_pre.weight",
+    "mm.input_norm.weight": "multi_modal_projector.norm.weight",
+    "mm.patch_merger.weight": "multi_modal_projector.patch_merger.merging_layer.weight",
+    "mm.1.weight": "multi_modal_projector.linear_1.weight",
+    "mm.1.bias": "multi_modal_projector.linear_1.bias",
+    "mm.2.weight": "multi_modal_projector.linear_2.weight",
+    "mm.2.bias": "multi_modal_projector.linear_2.bias",
+    "v.token_embd.img_break": "img_break",
+}
+
+
+def _remap_nemochonk_vision(arrays: dict[str, mx.array], out: dict[str, mx.array]) -> None:
+    """Remap a NemoChonk Pixtral mmproj onto gmlx.models.nemochonk.vlm_model."""
+    for name, arr in arrays.items():
+        if name.endswith(".scales") or name.endswith(".biases"):
+            continue
+        if name == "v.patch_embd.weight":
+            out[f"{_PVM}.patch_conv.weight"] = mx.transpose(arr, (0, 2, 3, 1))
+            continue
+        hit = _NEMOCHONK_VISION_TOP_MAP.get(name)
+        if hit is not None:
+            out[hit] = arr
+            continue
+        m = _VISION_BLK_RE.match(name)
+        if m is not None:
+            bid, rest = m.group(1), m.group(2)
+            sub, _, leaf = rest.rpartition(".")
+            tgt = _PIXTRAL_BLK_SUBMAP.get(sub)
+            if tgt is not None:
+                out[f"{_PVM}.transformer.layers.{bid}.{tgt}.{leaf}"] = arr
+                continue
+        raise UnsupportedVLMError(
+            f"nemochonk_vl mmproj: tensor {name!r} has no place in the "
+            "vision tower or projector")
 
 
 # Muse Glimmer: a LayerNorm/GELU ViT with 2-D RoPE and window attention, onto
@@ -1641,6 +1681,10 @@ def _remap_float_arrays(
             out[hf] = mx.transpose(arr, (0, 2, 3, 1)) if is_patch else arr
         return out, skipped
 
+    if model_type == NEMOCHONK_VISION:
+        _remap_nemochonk_vision(arrays, out)
+        return out, skipped
+
     if model_type in ("muse_glimmer", "muse_spark"):
         for name, arr in arrays.items():
             if name.endswith(".scales") or name.endswith(".biases"):
@@ -2374,6 +2418,71 @@ def _synthesize_pixtral_vlm_config(
         config["image_token_index"] = img_id
         config["image_token_id"] = img_id
     return config
+
+
+def _synthesize_nemochonk_vlm_config(
+    text_config: dict,
+    mm_meta: dict,
+    llm_meta: dict,
+    mm_tensor_names: set[str] | None = None,
+) -> dict:
+    """NemoChonk VLM config: the nemochonk text synth + Pixtral ViT + 2x2 merger."""
+    names = mm_tensor_names or set()
+    head_count = _mm_int(mm_meta, "clip.vision.attention.head_count")
+    hidden = _mm_int(mm_meta, "clip.vision.embedding_length")
+    image_size = int(
+        _mm(mm_meta, "clip.vision.preproc_image_size")
+        or _mm_int(mm_meta, "clip.vision.image_size")
+    )
+    patch_size = _mm_int(mm_meta, "clip.vision.patch_size")
+    rope_theta = float(
+        _mm(mm_meta, "clip.vision.rope.freq_base")
+        or _mm(mm_meta, "clip.rope.freq_base")
+        or 10000.0
+    )
+    merge = int(_mm(mm_meta, "clip.vision.spatial_merge_size") or 1)
+    vision_config: dict = {
+        "model_type": "pixtral",
+        "num_hidden_layers": _mm_int(mm_meta, "clip.vision.block_count"),
+        "hidden_size": hidden,
+        "head_dim": hidden // head_count,
+        "intermediate_size": _mm_int(mm_meta, "clip.vision.feed_forward_length"),
+        "num_attention_heads": head_count,
+        "image_size": image_size,
+        "patch_size": patch_size,
+        "num_channels": 3,
+        "rope_theta": rope_theta,
+    }
+    eps = _mm(mm_meta, "clip.vision.attention.layer_norm_epsilon")
+    if eps is not None:
+        vision_config["rms_norm_eps"] = float(eps)
+
+    img_id = _gguf_token_id(llm_meta, "[IMG]")
+    if img_id is None:
+        img_id = 10
+    img_break_id = _gguf_token_id(llm_meta, "[IMG_BREAK]")
+    if img_break_id is None:
+        img_break_id = 12
+    img_end_id = _gguf_token_id(llm_meta, "[IMG_END]")
+    if img_end_id is None:
+        img_end_id = 13
+
+    return {
+        "model_type": NEMOCHONK_VISION,
+        "text_config": text_config,
+        "vision_config": vision_config,
+        "image_token_index": img_id,
+        "image_token_id": img_id,
+        "image_break_token_id": img_break_id,
+        "image_end_token_id": img_end_id,
+        "spatial_merge_size": merge,
+        "multimodal_projector_bias": (
+            "mm.1.bias" in names or "mm.2.bias" in names
+        ),
+        "has_img_break_embed": "v.token_embd.img_break" in names,
+        "vision_feature_layer": -1,
+        "vocab_size": int(text_config.get("vocab_size", 131072)),
+    }
 
 
 def _synthesize_kimi_k25_vlm_config(
@@ -3578,6 +3687,9 @@ def synthesize_vlm_config(
         return _synthesize_qwen3_omni_config(text_config, mm_meta, llm_meta)
     if model_type == "pixtral":
         return _synthesize_pixtral_vlm_config(text_config, mm_meta, llm_meta)
+    if model_type == NEMOCHONK_VISION:
+        return _synthesize_nemochonk_vlm_config(
+            text_config, mm_meta, llm_meta, names)
     if model_type == "kimi_k25":
         return _synthesize_kimi_k25_vlm_config(text_config, mm_meta, llm_meta)
     if model_type != "llava":
@@ -3783,6 +3895,7 @@ _OWNED_VLM_REGISTRARS = {
     HY4_VISION: ("gmlx.models.hy_v4.vlm_model",),
     INKLING2_VISION: ("gmlx.models.inkling2.vlm_model",),
     MINIMAX_M3_VISION: ("gmlx.models.minimax_m3",),
+    NEMOCHONK_VISION: ("gmlx.models.nemochonk.model",),
 }
 
 
@@ -3871,7 +3984,7 @@ def _synthesize_vlm_processor(model_type: str, tokenizer, mm_meta: dict,
         return _synthesize_qwen35_processor(tokenizer, mm_meta)
     if model_type == "qwen3_omni_moe":
         return _synthesize_qwen3_omni_processor(tokenizer, mm_meta)
-    if model_type == "pixtral":
+    if model_type in ("pixtral", NEMOCHONK_VISION):
         return _synthesize_pixtral_processor(tokenizer, mm_meta)
     if model_type == "muse_glimmer":
         return _synthesize_muse_glimmer_processor(tokenizer, mm_meta)
@@ -4227,24 +4340,92 @@ class _PixtralGgufImageProcessor(ImageProcessingMixin):
 
     model_input_names = ["pixel_values", "image_sizes"]
 
-    def __init__(self, image_mean, image_std, longest_edge=1024, patch_size=16):
+    def __init__(
+        self,
+        image_mean,
+        image_std,
+        longest_edge=1024,
+        patch_size=16,
+        spatial_merge_size=1,
+        resize_algo="pil_bicubic",
+    ):
         super().__init__()
         self.image_mean = list(image_mean)
         self.image_std = list(image_std)
         self.longest_edge = int(longest_edge)
         self.patch_size = int(patch_size)
+        self.spatial_merge_size = max(1, int(spatial_merge_size))
+        self.align_size = self.patch_size * self.spatial_merge_size
+        self.resize_algo = str(resize_algo)
         self.size = {"longest_edge": self.longest_edge}
 
     def _target_hw(self, h: int, w: int) -> tuple[int, int]:
         import math
+        import numpy as np
+
+        if self.resize_algo == "bicubic_opencv":
+            # Matches mtmd_image_preprocessor_longest_edge::get_target_size
+            # with image_round_half_even=true (llama.cpp mtmd-image.cpp).
+            ratio = float(max(w, h)) / float(self.longest_edge)
+            if ratio > 1.0:
+                w = max(1, int(round(w / ratio)))
+                h = max(1, int(round(h / ratio)))
+            eff = min(self.longest_edge, max(w, h))
+            scale = min(
+                np.float32(eff) / np.float32(w),
+                np.float32(eff) / np.float32(h),
+            )
+            f = self.align_size
+            f32 = np.float32(f)
+            w_out = int(math.ceil(float(np.float32(w) * scale / f32))) * f
+            h_out = int(math.ceil(float(np.float32(h) * scale / f32))) * f
+            return h_out, w_out
+
         ratio = max(h / self.longest_edge, w / self.longest_edge)
         if ratio > 1:
             h = int(math.floor(h / ratio))
             w = int(math.floor(w / ratio))
-        p = self.patch_size
+        p = self.align_size
         nh = (h - 1) // p + 1
         nw = (w - 1) // p + 1
         return nh * p, nw * p
+
+    @staticmethod
+    def _resize_bicubic_opencv_u8(arr_u8, h_out: int, w_out: int):
+        """Vectorized cv2.INTER_CUBIC on uint8 RGB pixels -> float32 in /255 scale.
+
+        Matches mtmd_image_f32::resize_bicubic_opencv (llama.cpp mtmd-image.cpp):
+        Keys cubic filter with a = -0.75, no antialiasing, no [0, 1] clipping.
+        """
+        import numpy as np
+
+        h_in, w_in, _ = arr_u8.shape
+        if h_in == h_out and w_in == w_out:
+            return arr_u8.astype(np.float32) / np.float32(255.0)
+
+        def _filters(n_in: int, n_out: int):
+            scale = float(n_in) / float(n_out)
+            i = np.arange(n_out, dtype=np.float64)
+            pos = ((i + 0.5) * scale - 0.5).astype(np.float32)
+            base = np.floor(pos).astype(np.int32)
+            x = (pos - base.astype(np.float32)).astype(np.float32)
+            y = (np.float32(1.0) - x).astype(np.float32)
+            a = np.float32(-0.75)
+            w0 = (a * x * y * y).astype(np.float32)
+            w1 = (((a + np.float32(2.0)) * x - (a + np.float32(3.0))) * x * x + np.float32(1.0)).astype(np.float32)
+            w2 = (((a + np.float32(2.0)) * y - (a + np.float32(3.0))) * y * y + np.float32(1.0)).astype(np.float32)
+            w3 = (np.float32(1.0) - w0 - w1 - w2).astype(np.float32)
+            offsets = np.array([-1, 0, 1, 2], dtype=np.int32)
+            idx = np.clip(base[:, None] + offsets[None, :], 0, n_in - 1)
+            w = np.stack([w0, w1, w2, w3], axis=-1)
+            return idx, w
+
+        col_idx, col_w = _filters(w_in, w_out)
+        row_idx, row_w = _filters(h_in, h_out)
+        src = arr_u8.astype(np.float32)
+        horiz = (src[:, col_idx, :] * col_w[None, :, :, None]).sum(axis=2, dtype=np.float32)
+        out = (horiz[row_idx, :, :] * row_w[:, :, None, None]).sum(axis=1, dtype=np.float32)
+        return out / np.float32(255.0)
 
     def _one(self, img):
         import numpy as np
@@ -4254,8 +4435,12 @@ class _PixtralGgufImageProcessor(ImageProcessingMixin):
         if img.mode != "RGB":
             img = img.convert("RGB")
         h_out, w_out = self._target_hw(img.height, img.width)
-        img = img.resize((w_out, h_out), Image.Resampling.BICUBIC)  # PIL: (W, H)
-        arr = np.asarray(img, dtype=np.float32) / 255.0             # [H, W, C]
+        if self.resize_algo == "bicubic_opencv":
+            arr_u8 = np.asarray(img, dtype=np.uint8)
+            arr = self._resize_bicubic_opencv_u8(arr_u8, h_out, w_out)
+        else:
+            img = img.resize((w_out, h_out), Image.Resampling.BICUBIC)  # PIL: (W, H)
+            arr = np.asarray(img, dtype=np.float32) / 255.0             # [H, W, C]
         mean = np.array(self.image_mean, dtype=np.float32)
         std = np.array(self.image_std, dtype=np.float32)
         arr = (arr - mean) / std
@@ -4302,21 +4487,31 @@ def _synthesize_pixtral_processor(tokenizer, mm_meta: dict):
     from gmlx._vendor.mlx_vlm.models.pixtral.processing_pixtral import PixtralProcessor
 
     patch_size = _mm_int(mm_meta, "clip.vision.patch_size")
-    image_size = _mm_int(mm_meta, "clip.vision.image_size")
+    longest_edge = int(
+        _mm(mm_meta, "clip.vision.preproc_image_size")
+        or _mm_int(mm_meta, "clip.vision.image_size")
+    )
+    merge = max(1, int(_mm(mm_meta, "clip.vision.spatial_merge_size") or 1))
+    resize_algo = str(_mm(mm_meta, "clip.vision.image_resize_algo") or "pil_bicubic")
     image_mean = _mm_floats(mm_meta, "clip.vision.image_mean") or [
         0.48145466, 0.4578275, 0.40821073]
     image_std = _mm_floats(mm_meta, "clip.vision.image_std") or [
         0.26862954, 0.26130258, 0.27577711]
 
     image_processor = _PixtralGgufImageProcessor(
-        image_mean=image_mean, image_std=image_std,
-        longest_edge=image_size, patch_size=patch_size)
+        image_mean=image_mean,
+        image_std=image_std,
+        longest_edge=longest_edge,
+        patch_size=patch_size,
+        spatial_merge_size=merge,
+        resize_algo=resize_algo,
+    )
 
     processor = PixtralProcessor(
         image_processor=image_processor,
         tokenizer=tokenizer,
         patch_size=patch_size,
-        spatial_merge_size=1,
+        spatial_merge_size=merge,
         chat_template=getattr(tokenizer, "chat_template", None),
     )
 
@@ -6370,6 +6565,12 @@ def load_vlm_model(
         arrays, kquant_meta, llm_arch,
         target_prefix=lm_prefix, n_head=n_head, n_head_kv=n_head_kv,
         owned_names=owned_names)
+    from .wire import strip_nextn_trunk_overflow
+
+    n_nextn = strip_nextn_trunk_overflow(
+        hf_weights, hf_kquant_meta, llm_meta, llm_arch)
+    if n_nextn:
+        _log(f"[vlm] dropped {n_nextn} NextN/MTP block tensors from trunk")
 
     # 3. vision/audio remap. Float mmproj weights map straight through. A
     #    quantized mmproj keeps the wire bytes of each weight its family maps
@@ -6448,7 +6649,8 @@ def load_vlm_model(
                                                  HY4FLASH_VISION,
                                                  HY4_VISION,
                                                  INKLING2_VISION,
-                                                 MINIMAX_M3_VISION)),
+                                                 MINIMAX_M3_VISION,
+                                                 NEMOCHONK_VISION)),
                       no_alias=owned_names,
                       **float_dtype_rules(model_type),
                       source_key=weights_source_key(*pf.shards, mmproj_path),
