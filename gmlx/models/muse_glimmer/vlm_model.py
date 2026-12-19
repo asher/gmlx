@@ -483,8 +483,6 @@ class Model(nn.Module):
         self.vision_projection = nn.Linear(
             config.vision_config.adapter_hidden_size,
             config.vision_config.projection_dim, bias=False)
-        for name in ("image_token_id", "video_token_id"):
-            setattr(config.text_config, name, getattr(config, name))
         self.language_model = LanguageModel(config.text_config)
 
     def _image_features(self, pixel_values: mx.array, image_sizes) -> mx.array:

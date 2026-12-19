@@ -8,6 +8,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Meta Muse Glimmer 1.5 (`muse-glimmer` with `muse-glimmer-1.5` projector)
+  text, NVFP4, image, video, and DFlash-2 speculative decoding support.
 - Mistral NemoChonk (`nemochonk`, NemoChonk-Nano-95B-A7B-Preview) text GGUFs
   run, with image input through their `--mmproj` and speculative decoding from
   the file's MTP head or a companion `mtp-*.gguf` sidecar.
@@ -29,6 +31,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   temperature across all drafter families.
 - A prompt that prefills while another model decodes takes less memory when
   free memory is short, and that decode runs slower then.
+- Muse Glimmer decode, long-context verify, and batched DFlash-2 speculative
+  decoding (up to 4 concurrent requests by default, 8 via width cap) run faster
+  with fused kernels and whole-layer bound Metal replay (up to 16 concurrent
+  plain decode streams).
 - Llama 3 class models (head dim 128, grouped-query attention) decode faster
   at long context, alone or in a batch.
 

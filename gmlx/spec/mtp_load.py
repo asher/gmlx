@@ -1925,13 +1925,18 @@ _DFLASH2_ROW_FLOOR = {
 # Next included, stay one row (hard limit 1).
 _DFLASH2_BATCH_LIMIT = {
     "qwen4": 8,
+    "muse_glimmer": 8,
 }
 # The widest batch that speculates by default. Qwen4 Q4_K_S, summed tok/s
 # over plain: 2 streams code 1.37x, prose 1.00x; 4 streams code 1.19x,
-# prose 0.97x; 8 streams 0.97x to 1.00x. speculative_width_cap widens it
-# to the limit.
+# prose 0.97x; 8 streams 0.97x to 1.00x. Muse Glimmer 1.5 30B (NVFP4 and
+# Q8_0, recommended sampling): 1 stream 1.97x to 2.13x; 2 streams 1.57x to
+# 1.72x; 4 streams 1.48x to 1.75x at 180 and 4096 prompt tokens; 8 streams
+# 0.75x to 0.98x on NVFP4 and 1.02x to 1.14x on Q8_0. speculative_width_cap
+# widens it to the limit.
 _DFLASH2_BATCH_CAP = {
     "qwen4": 4,
+    "muse_glimmer": 4,
 }
 
 
@@ -1947,6 +1952,8 @@ def _dflash2_width_family(target_config_dict: dict) -> str:
 def _stamp_dflash2_width_cap(drafter, family: str, *, target=None,
                              log=loadlog.verbose_print):
     """The DFlash 2 drafter's width cap and limit on a ``family`` target."""
+    if family == "muse_glimmer":
+        object.__setattr__(drafter, "row_ends_rollback", True)
     limit = _DFLASH2_BATCH_LIMIT.get(family)
     return _stamp_mtp_width_cap(
         drafter, family, target=target, hard_limit=limit or 1,

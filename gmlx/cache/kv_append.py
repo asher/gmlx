@@ -45,18 +45,20 @@ import mlx.core as mx
 from gmlx import mlx_guards
 
 # Ring-buffer exclusive ownership table for RotatingKVCache /
-# BatchRotatingKVCache: cache -> (keys_array, sealed_bool). Kept outside
+# BatchRotatingKVCache / BufferedRotatingKVCache:
+# cache -> (keys_array, values_array, sealed_bool). Kept outside
 # cache.__dict__ (like HostRow) so cache attributes match stock mlx-vlm.
 _RING_OWN: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
 
-def mark_ring_own(cache, keys=None, *, sealed: bool = False) -> None:
+def mark_ring_own(cache, keys=None, *, values=None, sealed: bool = False) -> None:
     """Record exclusive ring-buffer ownership for ``cache``."""
-    arr = cache.keys if keys is None else keys
-    if arr is None:
+    k_arr = cache.keys if keys is None else keys
+    v_arr = cache.values if values is None else values
+    if k_arr is None or v_arr is None:
         _RING_OWN.pop(cache, None)
     else:
-        _RING_OWN[cache] = (arr, bool(sealed))
+        _RING_OWN[cache] = (k_arr, v_arr, bool(sealed))
 
 
 def seal_ring_own(cache, dep: mx.array) -> None:
@@ -65,15 +67,24 @@ def seal_ring_own(cache, dep: mx.array) -> None:
     if cache is None or not isinstance(dep, mx.array):
         return
     own = _RING_OWN.get(cache)
-    if own is not None and own[0] is cache.keys and not own[1]:
+    if (
+        own is not None
+        and own[0] is cache.keys
+        and own[1] is cache.values
+        and not own[2]
+    ):
         cache.keys = mx.depends(cache.keys, dep)
-        _RING_OWN[cache] = (cache.keys, True)
+        cache.values = mx.depends(cache.values, dep)
+        _RING_OWN[cache] = (cache.keys, cache.values, True)
 
 
-def ring_owned(cache, keys) -> bool:
-    """True iff ``cache`` exclusively owns ``keys`` with a sealed DAG edge."""
+def ring_owned(cache, keys, values=None) -> bool:
+    """True iff ``cache`` exclusively owns ``keys`` (and ``values``) with a
+    sealed DAG edge."""
     own = _RING_OWN.get(cache)
-    return own is not None and own[0] is keys and own[1]
+    if own is None or own[0] is not keys or not own[2]:
+        return False
+    return True if values is None else own[1] is values
 
 
 def release_ring(cache) -> None:
