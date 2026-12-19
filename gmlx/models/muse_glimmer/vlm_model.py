@@ -86,6 +86,11 @@ class VisionConfig(BaseModelConfig):
     # 3 window layers then 1 global, repeating; the last layer is always global.
     sparse_factor: int = 4
     num_position_embeddings: int = 1024
+    # Split pt=2 temporal patch conv (v.patch_embd.weight + .1, Muse Glimmer 1.5).
+    has_temporal_patch: bool = False
+    # Spatial average-pool side applied to raster patch grids for video frames
+    # before the 2x2 pixel shuffle (2 for Muse Glimmer 1.5, 1 for 1.0).
+    video_pool_factor: int = 1
 
 
 @dataclass
@@ -95,12 +100,16 @@ class ModelConfig(BaseModelConfig):
     model_type: str = "muse_glimmer"
     image_token_id: int = 200092
     image_token_index: Optional[int] = None
+    video_token_id: Optional[int] = 200091
+    video_token_index: Optional[int] = None
     vocab_size: int = 202048
     eos_token_id: Optional[List[int]] = None
 
     def __post_init__(self):
         if self.image_token_index is None:
             self.image_token_index = self.image_token_id
+        if self.video_token_index is None:
+            self.video_token_index = self.video_token_id
 
 
 # Grid index math (pure functions of the patch grid; unit-tested)
@@ -299,6 +308,10 @@ class VisionModel(nn.Module):
         self.patch_embed = nn.Conv2d(
             config.num_channels, config.hidden_size, kernel_size=patch, stride=patch,
             bias=False)
+        if config.has_temporal_patch:
+            self.patch_embed_1 = nn.Conv2d(
+                config.num_channels, config.hidden_size, kernel_size=patch,
+                stride=patch, bias=False)
         self.position_embedding = mx.zeros(
             (config.num_position_embeddings, config.hidden_size))
         self.pre_layernorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
@@ -319,13 +332,24 @@ class VisionModel(nn.Module):
         resized = bilinear_interpolate(grid.astype(mx.float32), grid_h, grid_w)
         return resized.reshape(grid_h * grid_w, -1)
 
-    def __call__(self, pixel_values: mx.array) -> mx.array:
-        """``pixel_values`` is a single image as ``[1, H, W, C]``."""
+    def __call__(self, pixel_values: mx.array,
+                 frame1: Optional[mx.array] = None) -> mx.array:
+        """``pixel_values`` is a single image or first video frame as
+        ``[1, H, W, C]``; ``frame1`` is the second frame of a video pair."""
         patch = self.config.patch_size
         grid_h = pixel_values.shape[1] // patch
         grid_w = pixel_values.shape[2] // patch
 
-        x = self.patch_embed(pixel_values).reshape(1, grid_h * grid_w, -1)
+        p1 = getattr(self, "patch_embed_1", None)
+        if frame1 is None:
+            x = self.patch_embed(pixel_values)
+            if p1 is not None:
+                x = x + p1(pixel_values)
+        elif p1 is not None:
+            x = self.patch_embed(pixel_values) + p1(frame1)
+        else:
+            x = self.patch_embed((pixel_values + frame1) * 0.5)
+        x = x.reshape(1, grid_h * grid_w, -1)
         x = x + self._position_embedding(grid_w, grid_h)[None]
 
         perm, groups = window_partition(grid_w, grid_h, self.window)
@@ -428,6 +452,27 @@ class LanguageModel(SpecHooks, nn.Module):
         ]
 
 
+def _project_patches(model, x: mx.array, grid_h: int, grid_w: int, *,
+                     pool_factor: int = 1) -> mx.array:
+    """Optional spatial average pool (video), 2x2 pixel shuffle, adapter and
+    projection into the text width."""
+    merge = model.config.vision_config.spatial_merge_size
+    if pool_factor > 1:
+        if grid_h % pool_factor != 0 or grid_w % pool_factor != 0:
+            raise ValueError(
+                f"patch grid ({grid_h}, {grid_w}) not divisible by "
+                f"video_pool_factor={pool_factor}")
+        ph, pw = grid_h // pool_factor, grid_w // pool_factor
+        x = x.reshape(ph, pool_factor, pw, pool_factor, -1)
+        x = x.mean(axis=(1, 3)).reshape(ph * pw, -1)
+        grid_h, grid_w = ph, pw
+    order = mx.array(pixel_shuffle_order(grid_w, grid_h, merge))
+    n_out = (grid_h // merge) * (grid_w // merge)
+    x = mx.take(x, order, axis=0).reshape(n_out, merge * merge, -1)
+    x = x.transpose(0, 2, 1).reshape(n_out, -1)
+    return model.vision_projection(model.vision_adapter(x))
+
+
 class Model(nn.Module):
     def __init__(self, config: ModelConfig):
         super().__init__()
@@ -438,6 +483,8 @@ class Model(nn.Module):
         self.vision_projection = nn.Linear(
             config.vision_config.adapter_hidden_size,
             config.vision_config.projection_dim, bias=False)
+        for name in ("image_token_id", "video_token_id"):
+            setattr(config.text_config, name, getattr(config, name))
         self.language_model = LanguageModel(config.text_config)
 
     def _image_features(self, pixel_values: mx.array, image_sizes) -> mx.array:
@@ -445,22 +492,51 @@ class Model(nn.Module):
         ``[total_soft_tokens, text_hidden]``. Images are run one at a time: the
         patch grid sets the window layout and the rope positions, so a padded
         batch would attend over padding."""
-        merge = self.config.vision_config.spatial_merge_size
         patch = self.config.vision_config.patch_size
         feats = []
         for i, (h, w) in enumerate(image_sizes):
             image = pixel_values[i, :, :h, :w].transpose(1, 2, 0)[None]
-            # f32 activations against F16 weights (the loader's f16_keep set):
-            # dtype promotion computes the whole stack in f32, the oracle's own
-            # layout, at half the resident bytes of an fp32 weight pin.
+            # f32 activations against F16/BF16 weights (the loader's f16_keep
+            # set): dtype promotion computes the whole stack in f32, the
+            # oracle's own layout, at half the resident bytes of an fp32 pin.
             x = self.vision_tower(image.astype(mx.float32))
-            grid_h, grid_w = h // patch, w // patch
-            order = mx.array(pixel_shuffle_order(grid_w, grid_h, merge))
-            n_out = (grid_h // merge) * (grid_w // merge)
-            x = mx.take(x, order, axis=0).reshape(n_out, merge * merge, -1)
-            x = x.transpose(0, 2, 1).reshape(n_out, -1)
-            feats.append(self.vision_projection(self.vision_adapter(x)))
-        return mx.concatenate(feats, axis=0)
+            feats.append(_project_patches(self, x, h // patch, w // patch))
+            if len(image_sizes) > 1:
+                mx.eval(feats[-1])
+        return feats[0] if len(feats) == 1 else mx.concatenate(feats, axis=0)
+
+    def _video_features(self, pixel_values_videos: mx.array,
+                        video_grid_thw) -> mx.array:
+        """Padded ``[total_pairs, 2, C, H, W]`` frame pairs plus per-video
+        ``[t_pairs, grid_h, grid_w]`` rows -> ``[total_soft_tokens, text_hidden]``.
+        Each pair is evaluated before the next starts so long clips stay
+        bounded in memory."""
+        patch = self.config.vision_config.patch_size
+        pool = self.config.vision_config.video_pool_factor
+        rows = [tuple(int(v) for v in row) for row in
+                (video_grid_thw.tolist() if hasattr(video_grid_thw, "tolist")
+                 else video_grid_thw)]
+        total_pairs = sum(t for t, _, _ in rows)
+        if total_pairs != int(pixel_values_videos.shape[0]):
+            raise ValueError(
+                f"video_grid_thw holds {total_pairs} frame pairs but "
+                f"{int(pixel_values_videos.shape[0])} were given")
+        feats = []
+        idx = 0
+        for t, gh, gw in rows:
+            h, w = gh * patch, gw * patch
+            for _ in range(t):
+                f0 = pixel_values_videos[idx, 0, :, :h, :w].transpose(
+                    1, 2, 0)[None].astype(mx.float32)
+                f1 = pixel_values_videos[idx, 1, :, :h, :w].transpose(
+                    1, 2, 0)[None].astype(mx.float32)
+                x = self.vision_tower(f0, frame1=f1)
+                feats.append(_project_patches(
+                    self, x, gh, gw, pool_factor=pool))
+                if total_pairs > 1:
+                    mx.eval(feats[-1])
+                idx += 1
+        return feats[0] if len(feats) == 1 else mx.concatenate(feats, axis=0)
 
     def get_input_embeddings(
         self,
@@ -469,19 +545,34 @@ class Model(nn.Module):
         **kwargs,
     ):
         embeds = self.language_model.model.embed_tokens(input_ids)
-        if pixel_values is None:
+        videos = kwargs.get("pixel_values_videos")
+        if pixel_values is None and videos is None:
             return InputEmbeddingsFeatures(inputs_embeds=embeds)
 
-        features = kwargs.get("cached_image_features")
-        if features is None:
-            sizes = kwargs.get("image_sizes")
-            if sizes is None:
-                sizes = [pixel_values.shape[-2:]] * pixel_values.shape[0]
-            features = self._image_features(
-                pixel_values, [(int(h), int(w)) for h, w in sizes])
-        return InputEmbeddingsFeatures(
-            inputs_embeds=self.merge_input_ids_with_image_features(
-                self.config.image_token_index, features, embeds, input_ids))
+        if pixel_values is not None:
+            features = kwargs.get("cached_image_features")
+            if features is None:
+                sizes = kwargs.get("image_sizes")
+                if sizes is None:
+                    sizes = [pixel_values.shape[-2:]] * pixel_values.shape[0]
+                features = self._image_features(
+                    pixel_values, [(int(h), int(w)) for h, w in sizes])
+            embeds = self.merge_input_ids_with_image_features(
+                self.config.image_token_index, features, embeds, input_ids)
+
+        if videos is not None:
+            v_features = kwargs.get("cached_video_features")
+            if v_features is None:
+                grid = kwargs.get("video_grid_thw")
+                if grid is None:
+                    raise ValueError(
+                        "Muse Glimmer video needs video_grid_thw alongside "
+                        "pixel_values_videos")
+                v_features = self._video_features(videos, grid)
+            embeds = self.merge_input_ids_with_image_features(
+                self.config.video_token_index, v_features, embeds, input_ids)
+
+        return InputEmbeddingsFeatures(inputs_embeds=embeds)
 
     @staticmethod
     def merge_input_ids_with_image_features(

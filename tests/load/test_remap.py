@@ -1597,6 +1597,18 @@ def test_muse_glimmer_globals_resolve():
     assert d("muse-glimmer", "output.weight").hf_name == "lm_head.weight"
 
 
+@pytest.mark.parametrize("name", ["ffn_gate", "ffn_up", "ffn_down"])
+def test_muse_glimmer_nvfp4_scales(name):
+    """NVFP4 weight scales follow their weight as out_scale; unused FFN input
+    scales are dropped silently by the MUSE_GLIMMER block."""
+    w = d("muse-glimmer", f"blk.3.{name}.weight")
+    s = d("muse-glimmer", f"blk.3.{name}.scale")
+    assert s.kind == MAP
+    assert s.hf_name == w.hf_name[:-len("weight")] + "out_scale"
+    i = d("muse-glimmer", f"blk.3.{name}.input_scale")
+    assert i.kind == SKIP and "arch-priority" in i.reason
+
+
 # muse-spark: every tensor is claimed by the MUSE_SPARK block, all passthrough.
 _MUSE_SPARK_ROWS = (
     ("token_embd.weight", "model.embed_tokens.weight"),

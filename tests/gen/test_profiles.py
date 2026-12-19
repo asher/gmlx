@@ -249,6 +249,22 @@ def test_muse_spark_family_copies_the_header_and_spells_reasoning_effort():
                       "high": "high", "xhigh": "xhigh"}
 
 
+def test_muse_glimmer_1_5_refines_off_muse_and_spells_reasoning_effort():
+    """Muse Glimmer 1.5 shares the muse-glimmer arch and sampling point, while
+    its chat template takes reasoning_effort instead of reasoning_strength."""
+    assert profiles.detect_family("muse-glimmer", "Muse-Glimmer-1.5-30B") == "muse-1.5"
+    assert profiles.detect_family("muse-glimmer", "Muse-Glimmer-30B") == "muse"
+    assert profiles.detect_family("muse-glimmer", None) == "muse"
+    fam = profiles.FAMILIES["muse-1.5"]
+    assert fam["base"]["sampling"] == profiles.FAMILIES["muse"]["base"]["sampling"]
+    levels = {
+        name.split("-", 1)[1]: spec["chat_template_kwargs"]["reasoning_effort"]
+        for name, spec in fam["intents"].items()
+    }
+    assert levels == {"low": "low", "medium": "medium",
+                      "high": "high", "xhigh": "xhigh"}
+
+
 def test_kimi_k2_refines_off_the_deepseek_arch():
     """K2.5/K2.7 convert to 'deepseek2' but ship Moonshot's card (t=1.0), so the
     general.name refinement has to split them off DeepSeek's t=0.6 while
