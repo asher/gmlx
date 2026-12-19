@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1360" height="890" viewBox="0 0 1360 890" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
 <rect x="0" y="0" width="1360" height="890" fill="#fcfcfb"/>
 <text x="34.0" y="42.0" font-size="21.0" fill="#0b0b0b" font-weight="700">DeepSeek-V4.1-Flash-1214 (UD-Q2_K_XL)</text>
-<text x="34.0" y="64.0" font-size="12.8" fill="#52514e">Apple M5 Ultra, 256 GB unified memory (Mac Studio), gmlx 0.5.13+aecb3cf73 (+689c5ebb7) / mlx-kquant 0.6.0+25022e1, 2 mirrored rounds. Context depths: 1k, 64k and 128k.</text>
+<text x="34.0" y="64.0" font-size="12.8" fill="#52514e">Apple M5 Ultra, 256 GB unified memory (Mac Studio), gmlx 0.5.13+0ffc75329 / mlx-kquant 0.6.0+7bbe4cc, 2 mirrored rounds. Context depths: 1k, 64k and 128k.</text>
 <rect x="34.0" y="80.5" width="13.0" height="11.0" fill="#0072b2" rx="2.5"/>
 <text x="52.0" y="90.0" font-size="12.2" fill="#52514e">1k depth</text>
 <rect x="128.6" y="80.5" width="13.0" height="11.0" fill="#009e73" rx="2.5"/>
@@ -72,35 +72,34 @@
 <line x1="839.0" y1="446.0" x2="1210.0" y2="446.0" stroke="#c3c2b7" stroke-width="1.2"/>
 <text x="829.0" y="188.3" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">Plain</text>
 <text x="829.0" y="200.8" font-size="9.5" fill="#898781" text-anchor="end">no drafter</text>
-<rect x="839.0" y="170.3" width="194.8" height="11.0" fill="#0072b2" rx="2.2"/>
-<text x="1039.8" y="179.3" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">63.0</text>
-<rect x="839.0" y="183.8" width="189.5" height="11.0" fill="#009e73" rx="2.2"/>
-<text x="1034.5" y="192.8" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">61.3</text>
-<rect x="839.0" y="197.3" width="185.5" height="11.0" fill="#e69f00" rx="2.2"/>
-<text x="1030.5" y="206.3" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">60.0</text>
+<rect x="839.0" y="170.3" width="201.3" height="11.0" fill="#0072b2" rx="2.2"/>
+<text x="1046.3" y="179.3" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">65.1</text>
+<rect x="839.0" y="183.8" width="195.4" height="11.0" fill="#009e73" rx="2.2"/>
+<text x="1040.4" y="192.8" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">63.2</text>
+<rect x="839.0" y="197.3" width="191.4" height="11.0" fill="#e69f00" rx="2.2"/>
+<text x="1036.4" y="206.3" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">61.9</text>
 <rect x="697.0" y="241.7" width="629.0" height="100.7" fill="#000000" rx="4.0" opacity="0.03"/>
 <text x="829.0" y="291.0" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">DSpark (default)</text>
 <text x="829.0" y="303.5" font-size="9.5" fill="#898781" text-anchor="end">Q8_0, lossless</text>
-<rect x="839.0" y="273.0" width="300.8" height="11.0" fill="#0072b2" rx="2.2"/>
-<rect x="1139.8" y="273.0" width="21.0" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
-<path d="M 1160.8,274.0 L 1165.3,278.5 L 1160.8,283.0 L 1156.3,278.5 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1168.3" y="282.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">97.3 (104.1)</text>
-<rect x="839.0" y="286.5" width="303.9" height="11.0" fill="#009e73" rx="2.2"/>
-<rect x="1142.9" y="286.5" width="7.1" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
-<path d="M 1150.0,287.5 L 1154.5,292.0 L 1150.0,296.5 L 1145.5,292.0 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1157.5" y="295.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">98.3 (100.6)</text>
-<rect x="839.0" y="300.0" width="286.0" height="11.0" fill="#e69f00" rx="2.2"/>
-<rect x="1125.0" y="300.0" width="21.3" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
-<path d="M 1146.3,301.0 L 1150.8,305.5 L 1146.3,310.0 L 1141.8,305.5 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1153.8" y="309.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">92.5 (99.4)</text>
+<rect x="839.0" y="273.0" width="294.9" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="1133.9" y="273.0" width="9.9" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 1143.8,274.0 L 1148.3,278.5 L 1143.8,283.0 L 1139.3,278.5 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1151.3" y="282.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">95.4 (98.6)</text>
+<rect x="839.0" y="286.5" width="293.1" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="1132.1" y="286.5" width="29.4" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 1161.5,287.5 L 1166.0,292.0 L 1161.5,296.5 L 1157.0,292.0 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1169.0" y="295.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">94.8 (104.3)</text>
+<rect x="839.0" y="300.0" width="297.4" height="11.0" fill="#e69f00" rx="2.2"/>
+<path d="M 1136.4,301.0 L 1140.9,305.5 L 1136.4,310.0 L 1131.9,305.5 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1143.9" y="309.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">96.2 (94.8)</text>
 <text x="829.0" y="393.7" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">DSpark (opt-in)</text>
 <text x="829.0" y="406.2" font-size="9.5" fill="#898781" text-anchor="end">--typical-accept 0.15</text>
-<rect x="839.0" y="375.7" width="332.0" height="11.0" fill="#0072b2" rx="2.2"/>
-<text x="1177.0" y="384.6" font-size="10.2" fill="#0b0b0b" font-weight="600" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">107.4 (+10%)</text>
-<rect x="839.0" y="389.2" width="344.7" height="11.0" fill="#009e73" rx="2.2"/>
-<text x="1189.7" y="398.1" font-size="10.2" fill="#0b0b0b" font-weight="600" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">111.5 (+13%)</text>
-<rect x="839.0" y="402.7" width="345.0" height="11.0" fill="#e69f00" rx="2.2"/>
-<text x="1190.0" y="411.6" font-size="10.2" fill="#0b0b0b" font-weight="600" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">111.6 (+21%)</text>
+<rect x="839.0" y="375.7" width="338.8" height="11.0" fill="#0072b2" rx="2.2"/>
+<text x="1183.8" y="384.6" font-size="10.2" fill="#0b0b0b" font-weight="600" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">109.6 (+15%)</text>
+<rect x="839.0" y="389.2" width="347.2" height="11.0" fill="#009e73" rx="2.2"/>
+<text x="1192.2" y="398.1" font-size="10.2" fill="#0b0b0b" font-weight="600" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">112.3 (+18%)</text>
+<rect x="839.0" y="402.7" width="340.1" height="11.0" fill="#e69f00" rx="2.2"/>
+<text x="1185.1" y="411.6" font-size="10.2" fill="#0b0b0b" font-weight="600" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">110.0 (+14%)</text>
 <text x="34.0" y="509.0" font-size="13.0" fill="#0b0b0b" font-weight="600">Batched plain decode (c=2, c=4, c=8)</text>
 <text x="663.0" y="509.0" font-size="10.5" fill="#898781" text-anchor="end">settled (bar) and 1.0s peak (diamond)</text>
 <line x1="176.0" y1="522.0" x2="176.0" y2="830.0" stroke="#e1e0d9" stroke-width="1.0"/>
@@ -119,47 +118,47 @@
 <line x1="176.0" y1="830.0" x2="547.0" y2="830.0" stroke="#c3c2b7" stroke-width="1.2"/>
 <text x="166.0" y="572.3" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">c=2 plain</text>
 <text x="166.0" y="584.8" font-size="9.5" fill="#898781" text-anchor="end">2 streams</text>
-<rect x="176.0" y="554.3" width="138.8" height="11.0" fill="#0072b2" rx="2.2"/>
-<rect x="314.8" y="554.3" width="4.9" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
-<path d="M 319.7,555.3 L 324.2,559.8 L 319.7,564.3 L 315.2,559.8 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="327.2" y="563.3" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">93.5 (96.8)</text>
-<rect x="176.0" y="567.8" width="129.0" height="11.0" fill="#009e73" rx="2.2"/>
-<rect x="305.0" y="567.8" width="4.7" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
-<path d="M 309.7,568.8 L 314.2,573.3 L 309.7,577.8 L 305.2,573.3 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="317.2" y="576.8" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">86.9 (90.1)</text>
-<rect x="176.0" y="581.3" width="120.6" height="11.0" fill="#e69f00" rx="2.2"/>
-<rect x="296.6" y="581.3" width="4.7" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
-<path d="M 301.4,582.3 L 305.9,586.8 L 301.4,591.3 L 296.9,586.8 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="308.9" y="590.3" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">81.3 (84.5)</text>
+<rect x="176.0" y="554.3" width="142.9" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="318.9" y="554.3" width="5.9" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 324.8,555.3 L 329.3,559.8 L 324.8,564.3 L 320.3,559.8 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="332.3" y="563.3" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">96.3 (100.3)</text>
+<rect x="176.0" y="567.8" width="131.3" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="307.3" y="567.8" width="6.4" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 313.7,568.8 L 318.2,573.3 L 313.7,577.8 L 309.2,573.3 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="321.2" y="576.8" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">88.5 (92.8)</text>
+<rect x="176.0" y="581.3" width="123.3" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="299.3" y="581.3" width="6.4" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 305.7,582.3 L 310.2,586.8 L 305.7,591.3 L 301.2,586.8 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="313.2" y="590.3" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">83.1 (87.4)</text>
 <rect x="34.0" y="625.7" width="629.0" height="100.7" fill="#000000" rx="4.0" opacity="0.03"/>
 <text x="166.0" y="675.0" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">c=4 plain</text>
 <text x="166.0" y="687.5" font-size="9.5" fill="#898781" text-anchor="end">4 streams</text>
-<rect x="176.0" y="657.0" width="210.9" height="11.0" fill="#0072b2" rx="2.2"/>
-<rect x="386.9" y="657.0" width="11.9" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
-<path d="M 398.7,658.0 L 403.2,662.5 L 398.7,667.0 L 394.2,662.5 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="406.2" y="666.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">142.1 (150.1)</text>
-<rect x="176.0" y="670.5" width="188.5" height="11.0" fill="#009e73" rx="2.2"/>
-<rect x="364.5" y="670.5" width="11.4" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
-<path d="M 375.9,671.5 L 380.4,676.0 L 375.9,680.5 L 371.4,676.0 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="383.4" y="679.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">127.0 (134.7)</text>
-<rect x="176.0" y="684.0" width="170.7" height="11.0" fill="#e69f00" rx="2.2"/>
-<rect x="346.7" y="684.0" width="7.7" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
-<path d="M 354.4,685.0 L 358.9,689.5 L 354.4,694.0 L 349.9,689.5 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="361.9" y="693.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">115.0 (120.2)</text>
+<rect x="176.0" y="657.0" width="213.7" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="389.7" y="657.0" width="13.8" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 403.5,658.0 L 408.0,662.5 L 403.5,667.0 L 399.0,662.5 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="411.0" y="666.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">144.0 (153.3)</text>
+<rect x="176.0" y="670.5" width="190.1" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="366.1" y="670.5" width="12.2" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 378.3,671.5 L 382.8,676.0 L 378.3,680.5 L 373.8,676.0 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="385.8" y="679.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">128.1 (136.3)</text>
+<rect x="176.0" y="684.0" width="171.6" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="347.6" y="684.0" width="12.8" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 360.3,685.0 L 364.8,689.5 L 360.3,694.0 L 355.8,689.5 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="367.8" y="693.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">115.6 (124.2)</text>
 <text x="166.0" y="777.7" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">c=8 plain</text>
 <text x="166.0" y="790.2" font-size="9.5" fill="#898781" text-anchor="end">8 streams</text>
-<rect x="176.0" y="759.7" width="319.4" height="11.0" fill="#0072b2" rx="2.2"/>
-<rect x="495.4" y="759.7" width="24.9" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
-<path d="M 520.3,760.7 L 524.8,765.2 L 520.3,769.7 L 515.8,765.2 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="527.8" y="768.6" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">215.2 (232.0)</text>
-<rect x="176.0" y="773.2" width="272.0" height="11.0" fill="#009e73" rx="2.2"/>
-<rect x="448.0" y="773.2" width="25.1" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<rect x="176.0" y="759.7" width="324.7" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="500.7" y="759.7" width="22.3" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 523.0,760.7 L 527.5,765.2 L 523.0,769.7 L 518.5,765.2 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="530.5" y="768.6" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">218.8 (233.8)</text>
+<rect x="176.0" y="773.2" width="276.6" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="452.6" y="773.2" width="20.5" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
 <path d="M 473.1,774.2 L 477.6,778.7 L 473.1,783.2 L 468.6,778.7 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="480.6" y="782.1" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">183.3 (200.2)</text>
-<rect x="176.0" y="786.7" width="226.5" height="11.0" fill="#e69f00" rx="2.2"/>
-<rect x="402.5" y="786.7" width="22.9" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
-<path d="M 425.3,787.7 L 429.8,792.2 L 425.3,796.7 L 420.8,792.2 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="432.8" y="795.6" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">152.6 (168.0)</text>
+<text x="480.6" y="782.1" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">186.4 (200.2)</text>
+<rect x="176.0" y="786.7" width="235.1" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="411.1" y="786.7" width="26.3" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 437.3,787.7 L 441.8,792.2 L 437.3,796.7 L 432.8,792.2 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="444.8" y="795.6" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">158.4 (176.1)</text>
 <text x="697.0" y="509.0" font-size="13.0" fill="#0b0b0b" font-weight="600">Batched DSpark decode (c=2, c=3)</text>
 <text x="1326.0" y="509.0" font-size="10.5" fill="#898781" text-anchor="end">settled (bar) and 1.0s peak (diamond)</text>
 <line x1="839.0" y1="522.0" x2="839.0" y2="830.0" stroke="#e1e0d9" stroke-width="1.0"/>
@@ -174,61 +173,61 @@
 <line x1="839.0" y1="830.0" x2="1210.0" y2="830.0" stroke="#c3c2b7" stroke-width="1.2"/>
 <text x="829.0" y="559.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">c=2 DSpark</text>
 <text x="829.0" y="572.0" font-size="9.5" fill="#898781" text-anchor="end">default, lossless</text>
-<rect x="839.0" y="541.5" width="260.4" height="11.0" fill="#0072b2" rx="2.2"/>
-<rect x="1099.4" y="541.5" width="55.2" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
-<path d="M 1154.6,542.5 L 1159.1,547.0 L 1154.6,551.5 L 1150.1,547.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1162.1" y="550.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">105.3 (127.6)</text>
-<rect x="839.0" y="555.0" width="218.9" height="11.0" fill="#009e73" rx="2.2"/>
-<rect x="1057.9" y="555.0" width="31.9" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
-<path d="M 1089.8,556.0 L 1094.3,560.5 L 1089.8,565.0 L 1085.3,560.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1097.3" y="564.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">88.5 (101.4)</text>
-<rect x="839.0" y="568.5" width="201.3" height="11.0" fill="#e69f00" rx="2.2"/>
-<rect x="1040.3" y="568.5" width="42.0" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
-<path d="M 1082.4,569.5 L 1086.9,574.0 L 1082.4,578.5 L 1077.9,574.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1089.9" y="577.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">81.4 (98.4)</text>
+<rect x="839.0" y="541.5" width="252.8" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="1091.8" y="541.5" width="47.7" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 1139.5,542.5 L 1144.0,547.0 L 1139.5,551.5 L 1135.0,547.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1147.0" y="550.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">102.2 (121.5)</text>
+<rect x="839.0" y="555.0" width="229.5" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="1068.5" y="555.0" width="44.3" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 1112.8,556.0 L 1117.3,560.5 L 1112.8,565.0 L 1108.3,560.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1120.3" y="564.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">92.8 (110.7)</text>
+<rect x="839.0" y="568.5" width="212.5" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="1051.5" y="568.5" width="26.0" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 1077.4,569.5 L 1081.9,574.0 L 1077.4,578.5 L 1072.9,574.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1084.9" y="577.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">85.9 (96.4)</text>
 <rect x="697.0" y="600.0" width="629.0" height="75.0" fill="#000000" rx="4.0" opacity="0.03"/>
 <text x="829.0" y="636.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">c=2 (opt-in)</text>
 <text x="829.0" y="649.0" font-size="9.5" fill="#898781" text-anchor="end">--typical-accept 0.15</text>
-<rect x="839.0" y="618.5" width="235.5" height="11.0" fill="#0072b2" rx="2.2"/>
-<rect x="1074.5" y="618.5" width="27.9" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
-<path d="M 1102.4,619.5 L 1106.9,624.0 L 1102.4,628.5 L 1097.9,624.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1109.9" y="627.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">95.2 (106.5)</text>
-<rect x="839.0" y="632.0" width="225.8" height="11.0" fill="#009e73" rx="2.2"/>
-<rect x="1064.8" y="632.0" width="60.1" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
-<path d="M 1124.9,633.0 L 1129.4,637.5 L 1124.9,642.0 L 1120.4,637.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1132.4" y="641.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">91.3 (115.6)</text>
-<rect x="839.0" y="645.5" width="199.6" height="11.0" fill="#e69f00" rx="2.2"/>
-<rect x="1038.6" y="645.5" width="18.3" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
-<path d="M 1056.9,646.5 L 1061.4,651.0 L 1056.9,655.5 L 1052.4,651.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1064.4" y="654.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">80.7 (88.1)</text>
+<rect x="839.0" y="618.5" width="237.9" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="1076.9" y="618.5" width="26.0" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 1102.9,619.5 L 1107.4,624.0 L 1102.9,628.5 L 1098.4,624.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1110.4" y="627.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">96.2 (106.7)</text>
+<rect x="839.0" y="632.0" width="219.4" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="1058.4" y="632.0" width="17.1" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 1075.5,633.0 L 1080.0,637.5 L 1075.5,642.0 L 1071.0,637.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1083.0" y="641.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">88.7 (95.6)</text>
+<rect x="839.0" y="645.5" width="203.6" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="1042.6" y="645.5" width="21.0" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 1063.6,646.5 L 1068.1,651.0 L 1063.6,655.5 L 1059.1,651.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1071.1" y="654.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">82.3 (90.8)</text>
 <text x="829.0" y="713.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">c=3 DSpark</text>
 <text x="829.0" y="726.0" font-size="9.5" fill="#898781" text-anchor="end">default, lossless</text>
-<rect x="839.0" y="695.5" width="314.1" height="11.0" fill="#0072b2" rx="2.2"/>
-<rect x="1153.1" y="695.5" width="46.3" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
-<path d="M 1199.4,696.5 L 1203.9,701.0 L 1199.4,705.5 L 1194.9,701.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1206.9" y="704.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">127.0 (145.7)</text>
-<rect x="839.0" y="709.0" width="270.3" height="11.0" fill="#009e73" rx="2.2"/>
-<rect x="1109.3" y="709.0" width="22.8" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
-<path d="M 1132.1,710.0 L 1136.6,714.5 L 1132.1,719.0 L 1127.6,714.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1139.6" y="718.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">109.3 (118.5)</text>
-<rect x="839.0" y="722.5" width="249.3" height="11.0" fill="#e69f00" rx="2.2"/>
-<rect x="1088.3" y="722.5" width="15.1" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
-<path d="M 1103.4,723.5 L 1107.9,728.0 L 1103.4,732.5 L 1098.9,728.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1110.9" y="731.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">100.8 (106.9)</text>
+<rect x="839.0" y="695.5" width="315.8" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="1154.8" y="695.5" width="43.8" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 1198.6,696.5 L 1203.1,701.0 L 1198.6,705.5 L 1194.1,701.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1206.1" y="704.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">127.7 (145.4)</text>
+<rect x="839.0" y="709.0" width="277.8" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="1116.8" y="709.0" width="20.8" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 1137.5,710.0 L 1142.0,714.5 L 1137.5,719.0 L 1133.0,714.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1145.0" y="718.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">112.3 (120.7)</text>
+<rect x="839.0" y="722.5" width="249.1" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="1088.1" y="722.5" width="10.9" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 1098.9,723.5 L 1103.4,728.0 L 1098.9,732.5 L 1094.4,728.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1106.4" y="731.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">100.7 (105.1)</text>
 <rect x="697.0" y="754.0" width="629.0" height="75.0" fill="#000000" rx="4.0" opacity="0.03"/>
 <text x="829.0" y="790.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">c=3 (opt-in)</text>
 <text x="829.0" y="803.0" font-size="9.5" fill="#898781" text-anchor="end">--typical-accept 0.15</text>
-<rect x="839.0" y="772.5" width="306.9" height="11.0" fill="#0072b2" rx="2.2"/>
-<rect x="1145.9" y="772.5" width="38.6" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
-<path d="M 1184.5,773.5 L 1189.0,778.0 L 1184.5,782.5 L 1180.0,778.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1192.0" y="781.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">124.1 (139.7)</text>
-<rect x="839.0" y="786.0" width="267.6" height="11.0" fill="#009e73" rx="2.2"/>
-<rect x="1106.6" y="786.0" width="13.4" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
-<path d="M 1120.0,787.0 L 1124.5,791.5 L 1120.0,796.0 L 1115.5,791.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1127.5" y="795.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">108.2 (113.6)</text>
-<rect x="839.0" y="799.5" width="246.1" height="11.0" fill="#e69f00" rx="2.2"/>
-<rect x="1085.1" y="799.5" width="16.6" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
-<path d="M 1101.7,800.5 L 1106.2,805.0 L 1101.7,809.5 L 1097.2,805.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="1109.2" y="808.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">99.5 (106.2)</text>
+<rect x="839.0" y="772.5" width="313.6" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="1152.6" y="772.5" width="34.4" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 1187.0,773.5 L 1191.5,778.0 L 1187.0,782.5 L 1182.5,778.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1194.5" y="781.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">126.8 (140.7)</text>
+<rect x="839.0" y="786.0" width="274.5" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="1113.5" y="786.0" width="13.9" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 1127.4,787.0 L 1131.9,791.5 L 1127.4,796.0 L 1122.9,791.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1134.9" y="795.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">111.0 (116.6)</text>
+<rect x="839.0" y="799.5" width="254.0" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="1093.0" y="799.5" width="16.1" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 1109.1,800.5 L 1113.6,805.0 L 1109.1,809.5 L 1104.6,805.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1116.6" y="808.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">102.7 (109.2)</text>
 <text x="34.0" y="876.0" font-size="11.0" fill="#898781">Source: docs/benchmarks.json (deepseek_v41_flash_1214_m5_ultra). c=1 rec and batched decode use temp 1.0, top_p 0.95. Opt-in rows are off by default. Batch panels use pure overlap windows.</text>
 </svg>

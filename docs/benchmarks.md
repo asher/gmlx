@@ -507,7 +507,7 @@ and renders through `bench/plot-bench.py mode-matrix`.
 | Item | Setting |
 |---|---|
 | Hardware | Apple M5 Ultra with 256 GB of unified memory (Mac Studio). |
-| Builds | gmlx `0.5.13+aecb3cf73` (cold prefill, DSpark batch) and `+689c5ebb7` (`c=1`, plain batch), kq `0.6.0+25022e1`, mlx `0.32.5`. |
+| Builds | gmlx `0.5.13+0ffc75329` (decode, batch) and `+aecb3cf73` (cold prefill), kq `0.6.0+7bbe4cc` (decode, batch) and `+25022e1` (cold prefill), mlx `0.32.5`. |
 | Placement | 185.9 GiB GPU-resident weights, 125.9 GiB engram tables offloaded to disk via read-ahead `pread`, 7.4 GiB DSpark drafter. |
 | Rounds | Two mirrored rounds (forward arm order in round 0, reversed in round 1), decode batch 8 (DSpark up to 3 concurrent streams). |
 | Prompt corpus | Synthetic technical prefix corpus with coding task tails through the chat template, plus five short general prompts, EOS ignored. |
@@ -556,16 +556,16 @@ DSpark with `--typical-accept 0.15` (relaxed acceptance, off by default).
 Recommended sampling (temperature 1.0, top-p 0.95) ran five prompts per round
 (n=10), and greedy ran three coding prompts per round at 1k (n=6) and two at
 64k and 128k (n=4). On the short general prompts (73-88 input tokens, 192
-output tokens, n=10), plain decode reached 65.1 (64.9-65.4) tok/s, default
-DSpark reached 94.4 (84.5-115.8) tok/s (mean 1.79 accepted tokens per round)
-and opt-in `--typical-accept 0.15` reached 110.3 (87.1-131.3) tok/s (mean 2.20
+output tokens, n=10), plain decode reached 67.7 (67.4-67.9) tok/s, default
+DSpark reached 102.1 (80.4-113.9) tok/s (mean 1.73 accepted tokens per round)
+and opt-in `--typical-accept 0.15` reached 105.2 (92.8-155.6) tok/s (mean 2.09
 accepted tokens per round).
 
 | Depth | Plain rec | DSpark default rec | DSpark default greedy | DSpark opt-in rec (`--typical-accept 0.15`) | Opt-in lift (vs plain / default) |
 |---|--:|--:|--:|--:|--:|
-| 1k (1,076-1,127 tok) | 63.0 (62.7-63.2) | 97.3 (87.0-113.1) | 104.1 (94.3-120.7) | 107.4 (91.3-121.8) | +70.4% / +10.3% |
-| 64k (72,556-75,610 tok) | 61.3 (61.1-61.4) | 98.3 (85.5-104.5) | 100.6 (92.3-106.5) | 111.5 (97.6-125.2) | +82.0% / +13.4% |
-| 128k (147,105-153,207 tok) | 60.0 (59.7-60.2) | 92.5 (82.6-102.3) | 99.4 (93.0-114.5) | 111.6 (92.0-121.8) | +86.1% / +20.7% |
+| 1k (1,080-1,125 tok) | 65.1 (64.8-65.3) | 95.4 (87.4-107.7) | 98.6 (89.7-114.9) | 109.6 (101.9-119.9) | +68.6% / +15.0% |
+| 64k (72,560-75,608 tok) | 63.2 (62.9-63.4) | 94.8 (83.3-106.2) | 104.3 (98.9-106.7) | 112.3 (101.3-126.1) | +77.7% / +18.4% |
+| 128k (147,109-153,205 tok) | 61.9 (61.6-62.2) | 96.2 (79.5-114.2) | 94.8 (90.6-97.8) | 110.0 (102.9-124.8) | +77.7% / +14.3% |
 
 ### DeepSeek-V4.1-Flash-1214 batched decode
 
@@ -579,9 +579,9 @@ tokens per stream):
 
 | Depth | c=2 settled | c=2 peak | c=4 settled | c=4 peak | c=8 settled | c=8 peak |
 |---|--:|--:|--:|--:|--:|--:|
-| 1k | 93.5 (93.2-93.8) | 96.8 (96.4-97.2) | 142.1 (141.9-142.3) | 150.1 (148.1-152.1) | 215.2 (214.8-215.7) | 232.0 (232.0-232.0) |
-| 64k | 86.9 (86.9-87.0) | 90.1 (90.0-90.2) | 127.0 (126.5-127.4) | 134.7 (133.0-136.4) | 183.3 (183.1-183.5) | 200.2 (200.0-200.4) |
-| 128k | 81.3 (81.2-81.5) | 84.5 (84.3-84.7) | 115.0 (114.8-115.2) | 120.2 (120.1-120.4) | 152.6 (152.6-152.6) | 168.0 (168.0-168.0) |
+| 1k | 96.3 (96.2-96.3) | 100.3 (100.2-100.4) | 144.0 (143.6-144.4) | 153.3 (153.1-153.5) | 218.8 (218.2-219.3) | 233.8 (233.3-234.3) |
+| 64k | 88.5 (88.1-88.9) | 92.8 (92.2-93.5) | 128.1 (127.7-128.4) | 136.3 (136.1-136.4) | 186.4 (185.7-187.1) | 200.2 (200.0-200.4) |
+| 128k | 83.1 (82.9-83.2) | 87.4 (87.2-87.7) | 115.6 (115.2-116.0) | 124.2 (124.1-124.4) | 158.4 (157.6-159.3) | 176.1 (176.0-176.2) |
 
 Batched DSpark decode (up to 3 concurrent streams, temperature 1.0, top-p
 0.95, 256 output tokens per stream). At `c=2` and `c=3`, batched verification
@@ -591,18 +591,18 @@ lossless default DSpark in multi-stream batches.
 
 | Mode | Depth | Settled | 1.0 s peak | Mean accepted / round |
 |---|---|--:|--:|--:|
-| c=2 DSpark (default, lossless) | 1k | 105.3 (95.8-114.7) | 127.6 (113.4-141.7) | 1.39 |
-| c=2 DSpark (opt-in `--typical-accept 0.15`) | 1k | 95.2 (94.0-96.3) | 106.5 (102.0-111.0) | 1.28 |
-| c=3 DSpark (default, lossless) | 1k | 127.0 (125.1-129.0) | 145.7 (142.3-149.0) | 0.74 |
-| c=3 DSpark (opt-in `--typical-accept 0.15`) | 1k | 124.1 (122.1-126.1) | 139.7 (137.2-142.2) | 0.71 |
-| c=2 DSpark (default, lossless) | 64k | 88.5 (87.6-89.4) | 101.4 (99.5-103.2) | 1.42 |
-| c=2 DSpark (opt-in `--typical-accept 0.15`) | 64k | 91.3 (87.6-95.0) | 115.6 (103.2-128.0) | 1.80 |
-| c=3 DSpark (default, lossless) | 64k | 109.3 (108.9-109.7) | 118.5 (117.6-119.3) | 0.96 |
-| c=3 DSpark (opt-in `--typical-accept 0.15`) | 64k | 108.2 (108.2-108.2) | 113.6 (113.3-114.0) | 0.99 |
-| c=2 DSpark (default, lossless) | 128k | 81.4 (80.6-82.1) | 98.4 (91.7-105.2) | 1.72 |
-| c=2 DSpark (opt-in `--typical-accept 0.15`) | 128k | 80.7 (79.3-82.1) | 88.1 (84.0-92.2) | 1.83 |
-| c=3 DSpark (default, lossless) | 128k | 100.8 (98.9-102.7) | 106.9 (105.6-108.3) | 0.91 |
-| c=3 DSpark (opt-in `--typical-accept 0.15`) | 128k | 99.5 (98.0-101.0) | 106.2 (104.1-108.3) | 1.04 |
+| c=2 DSpark (default, lossless) | 1k | 102.2 (98.3-106.1) | 121.5 (120.2-122.7) | 1.41 |
+| c=2 DSpark (opt-in `--typical-accept 0.15`) | 1k | 96.2 (96.0-96.4) | 106.7 (104.4-109.0) | 1.41 |
+| c=3 DSpark (default, lossless) | 1k | 127.7 (125.1-130.3) | 145.4 (141.7-149.0) | 0.72 |
+| c=3 DSpark (opt-in `--typical-accept 0.15`) | 1k | 126.8 (126.0-127.5) | 140.7 (137.4-144.0) | 0.74 |
+| c=2 DSpark (default, lossless) | 64k | 92.8 (90.3-95.3) | 110.7 (101.0-120.4) | 1.69 |
+| c=2 DSpark (opt-in `--typical-accept 0.15`) | 64k | 88.7 (87.8-89.5) | 95.6 (93.2-98.0) | 1.50 |
+| c=3 DSpark (default, lossless) | 64k | 112.3 (112.2-112.5) | 120.7 (118.3-123.2) | 0.96 |
+| c=3 DSpark (opt-in `--typical-accept 0.15`) | 64k | 111.0 (110.8-111.1) | 116.6 (116.2-117.0) | 0.93 |
+| c=2 DSpark (default, lossless) | 128k | 85.9 (85.7-86.1) | 96.4 (94.2-98.5) | 1.77 |
+| c=2 DSpark (opt-in `--typical-accept 0.15`) | 128k | 82.3 (81.8-82.8) | 90.8 (90.5-91.0) | 1.82 |
+| c=3 DSpark (default, lossless) | 128k | 100.7 (99.4-101.9) | 105.1 (105.0-105.1) | 0.89 |
+| c=3 DSpark (opt-in `--typical-accept 0.15`) | 128k | 102.7 (100.8-104.7) | 109.2 (107.1-111.3) | 1.05 |
 
 ## Image generation
 
