@@ -4001,7 +4001,9 @@ def _synthesize_vlm_processor(model_type: str, tokenizer, mm_meta: dict,
         return _synthesize_muse_glimmer_processor(tokenizer, mm_meta)
     if model_type == "muse_spark":
         return _synthesize_muse_glimmer_processor(
-            tokenizer, mm_meta, audio=bool(mm_meta.get("clip.has_audio_encoder")))
+            tokenizer, mm_meta,
+            audio=bool(mm_meta.get("clip.has_audio_encoder")),
+            video=False)
     if model_type == "glm5_next":
         return _synthesize_glm5next_processor(tokenizer, mm_meta)
     if model_type in ("minicpmv4_6", "minicpmv4_7"):
@@ -4713,10 +4715,15 @@ def muse_glimmer_video_frame_indices(
             f"the video's fps must be a positive number, got {source_fps}")
     if not (math.isfinite(fps) and fps > 0):
         raise ValueError(f"fps must be a positive number, got {fps}")
+    cap = min(int(max_frames), int(total_frames))
+    if cap <= 0:
+        return np.zeros((0,), dtype=np.int64)
+    if cap == 1:
+        return np.zeros((1,), dtype=np.int64)
     n = int(float(total_frames) * float(fps) / float(source_fps))
-    n = min(n, int(max_frames), int(total_frames))
+    n = min(n, cap)
     n = max(2, (n // 2) * 2)
-    n = min(n, int(total_frames))
+    n = min(n, cap)
     if n <= 1:
         return np.zeros((1,), dtype=np.int64)
     last = total_frames - 1
@@ -4861,7 +4868,8 @@ class _MuseSparkAudioFeatureExtractor:
 
 
 def _synthesize_muse_glimmer_processor(tokenizer, mm_meta: dict, *,
-                                       audio: bool = False):
+                                       audio: bool = False,
+                                       video: bool = True):
     """Build the Muse Glimmer processor from the GGUFs alone - no HF download.
 
     mlx-vlm has no processor for this family either, so the marker expansion
@@ -4912,7 +4920,7 @@ def _synthesize_muse_glimmer_processor(tokenizer, mm_meta: dict, *,
             fps=2.0,
             max_frames=600 if is_1_5 else 96,
         )
-        if has_vision and not audio
+        if has_vision and video and not audio
         else None
     )
 
@@ -4994,7 +5002,8 @@ def _synthesize_muse_glimmer_processor(tokenizer, mm_meta: dict, *,
             src_fps = getattr(meta, "fps", None) if meta is not None else None
             indices = (getattr(meta, "frames_indices", None)
                        if meta is not None else None)
-            if (indices is not None and src_fps is not None
+            if (indices is not None and len(indices) > 0
+                    and src_fps is not None
                     and math.isfinite(float(src_fps)) and float(src_fps) > 0):
                 rate = float(src_fps)
                 out = []
@@ -5002,8 +5011,12 @@ def _synthesize_muse_glimmer_processor(tokenizer, mm_meta: dict, *,
                     fi = int(indices[min(2 * g, len(indices) - 1)])
                     out.append(fi / rate)
                 return out
-            rate = float(fps) if (fps is not None and float(fps) > 0) else (
-                self.video_processor.fps)
+            rate = (
+                float(fps)
+                if (fps is not None and math.isfinite(float(fps))
+                    and float(fps) > 0)
+                else self.video_processor.fps
+            )
             return [(2 * g) / rate for g in range(n_pairs)]
 
         def _expand_video(self, texts, grids, *, video_metadata=None, fps=None):

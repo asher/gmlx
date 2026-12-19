@@ -1953,7 +1953,9 @@ def _stamp_dflash2_width_cap(drafter, family: str, *, target=None,
                              log=loadlog.verbose_print):
     """The DFlash 2 drafter's width cap and limit on a ``family`` target."""
     if family == "muse_glimmer":
-        object.__setattr__(drafter, "row_ends_rollback", True)
+        lm = getattr(target, "language_model", target)
+        if target is None or bool(getattr(lm, "row_ends_rollback", False)):
+            object.__setattr__(drafter, "row_ends_rollback", True)
     limit = _DFLASH2_BATCH_LIMIT.get(family)
     return _stamp_mtp_width_cap(
         drafter, family, target=target, hard_limit=limit or 1,

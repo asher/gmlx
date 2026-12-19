@@ -62,6 +62,7 @@ _CHECKED: set = set()
 _VB_MOD: list = [None]
 _SLOT_P: dict[int, mx.array] = {}
 _ENDS_1: dict[int, mx.array] = {}
+_ENDS_B: dict[tuple[int, int], mx.array] = {}
 _OFF_1: dict[int, mx.array] = {}
 
 STATS = {
@@ -144,6 +145,17 @@ def _ends_b1(val: int) -> mx.array:
         mx.eval(e)
         if len(_ENDS_1) < 4096:
             _ENDS_1[val] = e
+    return e
+
+
+def _ends_b(B: int, val: int) -> mx.array:
+    key = (B, val)
+    e = _ENDS_B.get(key)
+    if e is None:
+        e = mx.full((B,), val, dtype=mx.int32)
+        mx.eval(e)
+        if len(_ENDS_B) < 4096:
+            _ENDS_B[key] = e
     return e
 
 
@@ -252,12 +264,7 @@ def _plan_layer(layer, c, B: int, L: int, dtype, shared_cache: dict):
             return None
         cap = int(c.keys.shape[2])
         p = _slot_param(prev)
-        end_val = prev + L
-        en = shared_cache.get(("en_b", B, end_val))
-        if en is None:
-            en = mx.full((B,), end_val, dtype=mx.int32)
-            mx.eval(en)
-            shared_cache[("en_b", B, end_val)] = en
+        en = _ends_b(B, prev + L)
         starts = None
         if not _rows_unpadded(c):
             lp = c.left_padding
@@ -347,11 +354,7 @@ def _plan_layer(layer, c, B: int, L: int, dtype, shared_cache: dict):
         slot = 0 if c._idx == c.max_size else int(c._idx)
         valid = min(int(c._offset) + 1, int(c.max_size))
         p = _slot_param(slot)
-        en = shared_cache.get(("en_b", B, valid))
-        if en is None:
-            en = mx.full((B,), valid, dtype=mx.int32)
-            mx.eval(en)
-            shared_cache[("en_b", B, valid)] = en
+        en = _ends_b(B, valid)
         off = None
         if layer.use_sliding:
             co = c.offset
@@ -597,9 +600,9 @@ def run(
         step_extras.append(ex)
         rec = segs.get(rkey)
         if isinstance(rec, int):
-            if rec not in _CHECKED and _refused(kq, segs, rkey, rec):
-                all_ready = False
-            elif rec in _CHECKED:
+            if rec not in _CHECKED:
+                _refused(kq, segs, rkey, rec)
+            if rec in _CHECKED:
                 handles.append(rec)
             else:
                 all_ready = False
@@ -654,7 +657,11 @@ def run(
                     captures_by_idx[i] = outs[4]
                 STATS["replayed"] += 1
             if capture_layers is not None:
-                return x_norm, [captures_by_idx[idx] for idx in capture_layers]
+                return x_norm, [
+                    captures_by_idx[idx]
+                    for idx in capture_layers
+                    if idx in captures_by_idx
+                ]
             return x_norm
 
     # Record / learn path: replay warmed handles via fused_call, record missing ones.
@@ -712,7 +719,11 @@ def run(
             captures_by_idx[i] = outs[4]
 
     if capture_layers is not None:
-        return x_norm, [captures_by_idx[idx] for idx in capture_layers]
+        return x_norm, [
+            captures_by_idx[idx]
+            for idx in capture_layers
+            if idx in captures_by_idx
+        ]
     return x_norm
 
 

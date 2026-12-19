@@ -524,3 +524,49 @@ def test_ragged_rollback_two_phase_refusal_leaves_caches_untouched():
     with pytest.raises(RuntimeError, match="untrimmable"):
         lm.rollback_speculative_cache(bcache, None, [0, 1], 4)
     assert bcache[3]._idx == kv_idx_before
+
+
+def test_dflash2_stamp_respects_target_row_ends_rollback():
+    from types import SimpleNamespace
+
+    from gmlx.spec.mtp_load import _stamp_dflash2_width_cap
+
+    off_drafter = SimpleNamespace()
+    _stamp_dflash2_width_cap(
+        off_drafter,
+        "muse_glimmer",
+        target=SimpleNamespace(row_ends_rollback=False),
+        log=lambda *_: None,
+    )
+    assert not getattr(off_drafter, "row_ends_rollback", False)
+
+    on_drafter = SimpleNamespace()
+    _stamp_dflash2_width_cap(
+        on_drafter,
+        "muse_glimmer",
+        target=SimpleNamespace(row_ends_rollback=True),
+        log=lambda *_: None,
+    )
+    assert getattr(on_drafter, "row_ends_rollback", False) is True
+
+
+def test_records_capture_layers_skips_out_of_range(monkeypatch):
+    if not _gpu_available() or not mg_rec.enabled():
+        pytest.skip("requires Metal GPU and mlx_kquant direct/bound replay ops")
+
+    lm, _ = _build_lm(seed=59, sliding_window=12, dtype=mx.bfloat16)
+    prompt = mx.array([[1, 2, 3, 4, 5]], dtype=mx.int32)
+    c_rec = lm.make_cache()
+    c_eag = lm.make_cache()
+    lm(prompt, cache=c_rec)
+    lm(prompt, cache=c_eag)
+    tok = mx.array([[7]], dtype=mx.int32)
+    # Warm records and check out-of-range capture index is skipped as in eager.
+    for _ in range(3):
+        _, caps_r = lm.model(tok, cache=c_rec, capture_layers=(0, 99))
+        with monkeypatch.context() as mp:
+            mp.setattr(mg_rec, "enabled", lambda: False)
+            _, caps_e = lm.model(tok, cache=c_eag, capture_layers=(0, 99))
+        mx.eval(*caps_r, *caps_e)
+        assert len(caps_r) == len(caps_e) == 1
+        assert _max_err(caps_r[0], caps_e[0]) < 2e-2

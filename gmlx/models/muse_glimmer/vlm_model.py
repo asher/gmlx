@@ -519,6 +519,10 @@ class Model(nn.Module):
             raise ValueError(
                 f"video_grid_thw holds {total_pairs} frame pairs but "
                 f"{int(pixel_values_videos.shape[0])} were given")
+        if total_pairs == 0:
+            return mx.zeros(
+                (0, self.config.vision_config.projection_dim),
+                dtype=self.vision_projection.weight.dtype)
         feats = []
         idx = 0
         for t, gh, gw in rows:

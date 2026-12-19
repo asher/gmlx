@@ -567,3 +567,75 @@ def test_video_processor_and_prompt_expansion_for_glimmer_1_5():
     assert ids.count(vocab["<|video|>"]) == 4
     assert vocab["<|vid_start|>"] in ids and vocab["<|vid_end|>"] in ids
     assert vocab["<|vid_frame_separator|>"] in ids
+
+
+def test_muse_spark_vision_only_does_not_claim_native_video():
+    """Vision-only Muse Spark shares the Muse Glimmer processor builder, but
+    Muse Spark's Model.get_input_embeddings ignores pixel_values_videos; it
+    must not attach a video_processor so videos take the frame fallback."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from gmlx._vendor.mlx_vlm.generate.video import processor_handles_video
+    from gmlx.load.vlm import _synthesize_vlm_processor
+
+    tok = Tokenizer(models.WordLevel({"[UNK]": 0, "<|patch|>": 1}, unk_token="[UNK]"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    fast = PreTrainedTokenizerFast(tokenizer_object=tok, unk_token="[UNK]")
+    mm = {
+        "clip.has_vision_encoder": True,
+        "clip.has_audio_encoder": False,
+        "clip.vision.projector_type": "muse-spark",
+        "clip.vision.patch_size": 14,
+        "clip.vision.spatial_merge_size": 2,
+    }
+    proc = _synthesize_vlm_processor("muse_spark", fast, mm)
+    assert proc.video_processor is None
+    assert not processor_handles_video(proc)
+
+
+def test_video_helper_edge_cases():
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from gmlx._vendor.mlx_vlm.utils import VideoMetadata
+    from gmlx.load.vlm import (
+        _synthesize_muse_glimmer_processor,
+        muse_glimmer_video_frame_indices,
+    )
+    from gmlx.models.muse_glimmer.vlm_model import (
+        Model,
+        ModelConfig,
+        TextConfig,
+        VisionConfig,
+    )
+
+    assert muse_glimmer_video_frame_indices(10, 30.0, max_frames=1).tolist() == [0]
+    assert muse_glimmer_video_frame_indices(10, 30.0, max_frames=0).tolist() == []
+
+    tok = Tokenizer(models.WordLevel({"[UNK]": 0, "<|video|>": 1}, unk_token="[UNK]"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    fast = PreTrainedTokenizerFast(tokenizer_object=tok, unk_token="[UNK]")
+    mm = {
+        "clip.vision.projector_type": "muse-glimmer-1.5",
+        "clip.vision.patch_size": 14,
+        "clip.vision.spatial_merge_size": 2,
+    }
+    proc = _synthesize_muse_glimmer_processor(fast, mm)
+    empty_meta = VideoMetadata(total_num_frames=10, fps=10.0, frames_indices=[])
+    assert proc._video_timestamps(2, empty_meta, float("inf")) == [0.0, 1.0]
+
+    vcfg = VisionConfig(
+        num_hidden_layers=1, hidden_size=32, intermediate_size=64,
+        num_attention_heads=4, num_position_embeddings=16,
+        projection_dim=48, has_temporal_patch=True, video_pool_factor=2)
+    tcfg = TextConfig(
+        hidden_size=48, num_hidden_layers=1, intermediate_size=64,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=16,
+        vocab_size=32)
+    vlm = Model(ModelConfig(text_config=tcfg, vision_config=vcfg))
+    empty = vlm._video_features(
+        mx.zeros((0, 2, 3, 56, 56), dtype=mx.float32),
+        mx.zeros((0, 3), dtype=mx.int64),
+    )
+    assert empty.shape == (0, 48)
