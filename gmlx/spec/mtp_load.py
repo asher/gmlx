@@ -1671,8 +1671,19 @@ def _dflash_config_from_meta(
     scaling = rope_mod.resolve(meta, "dflash", rope_mod.active_override(),
                                n_ctx_train=n_ctx_train)
     causal = meta.get("dflash.attention.causal")
-    softcap = meta.get("dflash.final_logit_softcapping",
-                       target_config_dict.get("final_logit_softcapping"))
+    if container == "dflash2":
+        # DFlash 2 feeds logits to its candidate selector, so only transforms
+        # declared in the drafter's own header apply (matching llama.cpp
+        # dflash.cpp and SGLang DFlash2DraftModel; inheriting the target's
+        # logit scale shrinks unary logits relative to the selector codebook).
+        softcap = meta.get("dflash.final_logit_softcapping")
+        logit_scale = float(meta.get("dflash.logit_scale", 1.0))
+    else:
+        softcap = meta.get("dflash.final_logit_softcapping",
+                           target_config_dict.get("final_logit_softcapping"))
+        logit_scale = float(meta.get(
+            "dflash.logit_scale",
+            target_config_dict.get("output_multiplier", 1.0)))
     markov_rank, confidence, snr_range, anchor = 0, False, None, True
     runtime_block = (_measured_block(meta, block_total)
                      if container == "dflash2" else None)
@@ -1726,8 +1737,7 @@ def _dflash_config_from_meta(
         context_window=context_window,
         is_causal=None if causal is None else bool(causal),
         final_logit_softcapping=softcap or None,
-        output_multiplier=float(meta.get(
-            "dflash.logit_scale", target_config_dict.get("output_multiplier", 1.0))),
+        output_multiplier=logit_scale,
         input_embedding_scale=float(meta.get("dflash.embedding_scale", 1.0)),
         conv_kernel_size=int(meta.get("dflash.conv_kernel_size") or 0),
         conv_group_size=int(meta.get("dflash.conv_group_size") or 0),
