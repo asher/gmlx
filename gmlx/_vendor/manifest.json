@@ -1629,7 +1629,7 @@
   "mlx_vlm/tools/parsers/minicpm5.py": {"status": "verbatim", "upstream": "e78988263852d9388803004c3e72c8205b9506d572342199b95a5be2d99d3da9"},
   "mlx_vlm/tools/parsers/minimax_m2.py": {"status": "verbatim", "upstream": "f50d4146608a7b20f4b007ff59a6abc01a622e993ee62b865cb918b5a1e5a000"},
   "mlx_vlm/tools/parsers/minimax_m3.py": {"status": "verbatim", "upstream": "bdc0c24262de6c118a94004db97eb5655942a75fd6478726a00cee422bb704c7"},
-  "mlx_vlm/tools/parsers/mistral.py": {"sha256": "90f515306f1ee831525cd4f482c15cd09ad7174e71e156e9ec4ad30ccc41bfcd", "status": "edited", "upstream": "9c353aa67a3ca1f33be497d94176d85291a4642b3b46fcdc37cce5e5e214f64d"},
+  "mlx_vlm/tools/parsers/mistral.py": {"sha256": "5d2757c29b1a8c44439d918b60f8813302dec2c9831ca2f960579e0c850addce", "status": "edited", "upstream": "9c353aa67a3ca1f33be497d94176d85291a4642b3b46fcdc37cce5e5e214f64d"},
   "mlx_vlm/tools/parsers/pythonic.py": {"status": "verbatim", "upstream": "206188bef68abc694df02f0361e224112c994dce482e583d343bb46522bacfec"},
   "mlx_vlm/tools/parsers/qwen3_coder.py": {"status": "verbatim", "upstream": "71cfb9db6ac5c7a8df682098c5a710f40d85070d64233da84b4efe93382803ab"},
   "mlx_vlm/tools/policy.py": {"status": "verbatim", "upstream": "d0a7b2e0f32d4a72502f2398a573e61ad0414e65c24cf4856e94beadce713b3f"},

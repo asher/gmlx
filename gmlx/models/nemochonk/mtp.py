@@ -579,8 +579,8 @@ class NemochonkMTPDrafter(QwenMTPDrafter):
     ) -> None:
         if self._one_row_caches():
             self._init_occ(self._cache[0], input_ids)
-            if bonus_token is not None:
-                self._note_occ(self._cache[0], bonus_token)
+            if isinstance(bonus_token, (int, np.integer)):
+                self._note_occ(self._cache[0], int(bonus_token))
         super().prefill_from_target_hidden(
             input_ids,
             hidden,
@@ -773,8 +773,8 @@ class NemochonkMTPDrafter(QwenMTPDrafter):
         )
         if ctx.get("kv") and isinstance(ctx["kv"][0], NemochonkAttnCache):
             self._init_occ(ctx["kv"][0], input_ids)
-            if bonus_token is not None:
-                self._note_occ(ctx["kv"][0], bonus_token)
+            if isinstance(bonus_token, (int, np.integer)):
+                self._note_occ(ctx["kv"][0], int(bonus_token))
         return ctx
 
     def row_context_state(self, ctx: dict) -> List[Any]:

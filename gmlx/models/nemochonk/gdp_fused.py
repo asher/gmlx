@@ -64,6 +64,7 @@ _SOURCE = """
 
     threadgroup float outbuf[DV];
     threadgroup float red[SG];
+    const size_t BH = (size_t)state_in_shape[0] * (size_t)H;
     const device float* st_in  = state_in  + (size_t)n * (size_t)DV * (size_t)DK;
     device float*       st_out = state_out + (size_t)n * (size_t)DV * (size_t)DK;
 
@@ -302,7 +303,7 @@ _VEC = {
                 outbuf[dv] = o * gs;
             }
             if (t + 1 < NT) {
-                ((device float4*)(state_mid + ((size_t)t * B * H + n) * DV * DK + dv * DK))[lane] = s[r];
+                ((device float4*)(state_mid + ((size_t)t * BH + (size_t)n) * (size_t)DV * (size_t)DK + (size_t)dv * (size_t)DK))[lane] = s[r];
             }
         }""",
     "__ROWS_STORE__": """for (int r = 0; r < ROWS; ++r)
@@ -337,7 +338,7 @@ _SCALAR = {
                 outbuf[dv] = o * gs;
             }
             if (t + 1 < NT) {
-                device float* mid = state_mid + ((size_t)t * B * H + n) * DV * DK + dv * DK;
+                device float* mid = state_mid + ((size_t)t * BH + (size_t)n) * (size_t)DV * (size_t)DK + (size_t)dv * (size_t)DK;
                 for (int i = 0; i < NPT; ++i) {
                     int dk = int(lane) * NPT + i;
                     if (dk < DK) mid[dk] = s[r][i];
@@ -396,7 +397,7 @@ def _dispatch(vec, sg, inputs, B, NT, H, DK, DV, R, KW, dtype):
     return _kernel(vec)(
         inputs=inputs,
         template=[
-            ("OutT", dtype), ("B", B), ("H", H), ("DK", DK), ("DV", DV),
+            ("OutT", dtype), ("H", H), ("DK", DK), ("DV", DV),
             ("R", R), ("KW", KW), ("SG", sg), ("NT", NT),
         ],
         grid=(32 * sg, 1, B * H),
@@ -411,7 +412,7 @@ def _dispatch(vec, sg, inputs, B, NT, H, DK, DV, R, KW, dtype):
     )
 
 
-def _launches(vec, sg, B, H, DK, DV, R, KW, dtype, norm_dt, nts) -> bool:
+def _launches(vec, sg, H, DK, DV, R, KW, dtype, norm_dt, nts) -> bool:
     cq, ck, cv = H * DK, R * H * DK, R * H * DV
     c_all = cq + ck + cv
     for nt in nts:
@@ -421,21 +422,21 @@ def _launches(vec, sg, B, H, DK, DV, R, KW, dtype, norm_dt, nts) -> bool:
                     vec,
                     sg,
                     [
-                        mx.zeros((B, nt, cq), dtype=dtype),
-                        mx.zeros((B, nt, ck), dtype=dtype),
-                        mx.zeros((B, nt, cv), dtype=dtype),
-                        mx.zeros((B, KW - 1, c_all), dtype=dtype),
+                        mx.zeros((1, nt, cq), dtype=dtype),
+                        mx.zeros((1, nt, ck), dtype=dtype),
+                        mx.zeros((1, nt, cv), dtype=dtype),
+                        mx.zeros((1, KW - 1, c_all), dtype=dtype),
                         mx.zeros((c_all, KW, 1), dtype=dtype),
-                        mx.zeros((B, nt, H), dtype=dtype),
+                        mx.zeros((1, nt, H), dtype=dtype),
                         mx.zeros((H,), dtype=mx.float32),
                         mx.zeros((H,), dtype=mx.float32),
-                        mx.zeros((B, nt, R * H), dtype=dtype),
-                        mx.zeros((B, nt, H * DV), dtype=dtype),
-                        mx.zeros((B, H, DV, DK), dtype=mx.float32),
+                        mx.zeros((1, nt, R * H), dtype=dtype),
+                        mx.zeros((1, nt, H * DV), dtype=dtype),
+                        mx.zeros((1, H, DV, DK), dtype=mx.float32),
                         mx.zeros((H * DV,), dtype=norm_dt),
                         mx.zeros((4,), dtype=mx.float32),
                     ],
-                    B,
+                    1,
                     nt,
                     H,
                     DK,
@@ -452,9 +453,9 @@ def _launches(vec, sg, B, H, DK, DV, R, KW, dtype, norm_dt, nts) -> bool:
     return True
 
 
-def sg_for(dtype, norm_dt, B, H, DK, DV, R, KW, max_nt: int = _PROBE_NT):
-    """Widest simdgroup count this GPU launches for ``(DK, DV, R, KW, max_nt)``."""
-    key = (str(dtype), str(norm_dt), B, H, DK, DV, R, KW, max_nt)
+def sg_for(dtype, norm_dt, H, DK, DV, R, KW, max_nt: int = _PROBE_NT):
+    """Widest simdgroup count this GPU launches for ``(H, DK, DV, R, KW, max_nt)``."""
+    key = (str(dtype), str(norm_dt), H, DK, DV, R, KW, max_nt)
     if key in _SG_FIT:
         return _SG_FIT[key]
     from gmlx.load.dtypes import gpu_arch_gen
@@ -468,7 +469,7 @@ def sg_for(dtype, norm_dt, B, H, DK, DV, R, KW, max_nt: int = _PROBE_NT):
     fit = None
     while sg >= 1:
         if DV % sg == 0 and _launches(
-            DK == 128, sg, B, H, DK, DV, R, KW, dtype, norm_dt, nts
+            DK == 128, sg, H, DK, DV, R, KW, dtype, norm_dt, nts
         ):
             fit = sg
             break
@@ -507,7 +508,6 @@ def fused_ok(
         sg_for(
             x.dtype,
             norm_dtype,
-            x.shape[0],
             num_heads,
             qk_head_dim,
             v_head_dim,
@@ -568,11 +568,15 @@ def gdp_decode_fused_block(
         xv = xv.astype(dtype)
     if alpha.dtype != dtype:
         alpha = alpha.astype(dtype)
+    if dt_bias.dtype != mx.float32:
+        dt_bias = dt_bias.astype(mx.float32)
+    if ssm_a.dtype != mx.float32:
+        ssm_a = ssm_a.astype(mx.float32)
     if b_logit.dtype != dtype:
         b_logit = b_logit.astype(dtype)
     if gate.dtype != dtype:
         gate = gate.astype(dtype)
-    sg = sg_for(dtype, ssm_norm.dtype, B, H, DK, DV, R, KW)
+    sg = sg_for(dtype, ssm_norm.dtype, H, DK, DV, R, KW)
     params = _params_arr(decay_min, q_scale, l2_eps, norm_eps)
     cw = conv_w if conv_w.dtype == dtype else conv_w.astype(dtype)
     return _dispatch(

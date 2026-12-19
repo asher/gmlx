@@ -288,13 +288,13 @@ def loaded_tensor_names(shapes: dict, meta: dict,
 
 def strip_ggml_4d_padding(arrays: dict, shapes: dict) -> int:
     """Squeeze fixed 4-D GGML padding when a converter writes every tensor at
-    ``n_dims = 4`` with trailing singleton extents (Unsloth GGUFs).
+    ``n_dims = 4`` with trailing singleton extents (Unsloth NemoChonk GGUFs).
 
-    Only files where every loaded tensor (excluding ``.scales`` placeholders)
-    has 4 dimensions and at least one has a leading singleton extent in MLX
-    order trigger the rewrite, so normal GGUFs with 1-row matrices or 4-D
-    convolutions pass through untouched. ``reshape`` on contiguous arrays
-    preserves zero-copy mmap views. Returns the number of reshaped arrays."""
+    Only invoked by ``normalize`` for ``nemochonk`` (which has no 1-row linear
+    weights) and only when every loaded tensor (excluding ``.scales`` and
+    ``.biases`` placeholders) has 4 dimensions with at least one leading
+    singleton extent in MLX order. ``reshape`` on contiguous arrays preserves
+    zero-copy mmap views. Returns the number of reshaped arrays."""
     weights = [n for n in arrays if not n.endswith((".scales", ".biases"))]
     if not weights:
         return 0
@@ -325,7 +325,9 @@ def normalize(arrays: dict, kquant_meta: dict, meta: dict, shapes: dict,
               arch: str | None) -> None:
     """All read-time rewrites for ``arch``, in place. A LoRA adapter keeps
     its own names: its header has no layout to fold by."""
-    strip_ggml_4d_padding(arrays, shapes)
-    if arch == "sensenova_loop" and read_string(meta, "general.type") != "adapter":
+    is_adapter = read_string(meta, "general.type") == "adapter"
+    if arch == "nemochonk" and not is_adapter:
+        strip_ggml_4d_padding(arrays, shapes)
+    if arch == "sensenova_loop" and not is_adapter:
         fold_sensenova_loop(arrays, kquant_meta, meta, shapes)
     split_shared_input(arrays, kquant_meta, meta, shapes, arch)
