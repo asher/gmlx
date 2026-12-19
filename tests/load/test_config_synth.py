@@ -4057,3 +4057,144 @@ def test_hy_v4_flash_synth_refuses_a_table_of_another_size():
     shapes["per_layer_token_embd.weight"] = [8, _HYF_ROWS - 1]
     with pytest.raises(ValueError, match="engram table is 8 x 179"):
         synthesize_config(_hy_v4_flash_meta(), tensor_shapes=shapes)
+
+
+# nemochonk (Mistral NemoChonk-Nano-95B-A7B)
+
+def _nemochonk_meta() -> dict:
+    # 4 trunk blocks (M-, M, ME, *E) + 1 trailing NextN/MTP block = 5 blocks.
+    arch = "nemochonk"
+    return {
+        "general.architecture": arch,
+        f"{arch}.vocab_size": VOCAB,
+        f"{arch}.context_length": 4096,
+        f"{arch}.embedding_length": 32,
+        f"{arch}.block_count": 5,
+        f"{arch}.nextn_predict_layers": 1,
+        f"{arch}.feed_forward_length": [64, 0, 0, 0, 0],
+        f"{arch}.attention.head_count": 4,
+        f"{arch}.attention.head_count_kv": [0, 0, 0, 1, 1],
+        f"{arch}.attention.key_length": 16,
+        f"{arch}.attention.value_length": 16,
+        f"{arch}.attention.layer_norm_rms_epsilon": 1e-5,
+        f"{arch}.attention.layer_norm_epsilon": 1e-6,
+        f"{arch}.attention.indexer.head_count": 2,
+        f"{arch}.attention.indexer.key_length": 16,
+        f"{arch}.attention.indexer.top_k": 8,
+        f"{arch}.expert_count": 8,
+        f"{arch}.expert_used_count": 2,
+        f"{arch}.expert_shared_count": 1,
+        f"{arch}.expert_feed_forward_length": [0, 0, 24, 24, 24],
+        f"{arch}.expert_gating_func": 2,
+        f"{arch}.expert_weights_norm": True,
+        f"{arch}.expert_weights_scale": 5.0,
+        f"{arch}.moe_latent_size": 16,
+        f"{arch}.router_bias_space": "score",
+        f"{arch}.ssm.conv_kernel": 4,
+        f"{arch}.ssm.group_count": 2,
+        f"{arch}.ssm.state_size": 8,
+        f"{arch}.ssm.time_step_rank": 2,
+        f"{arch}.ssm.inner_size": 32,
+        f"{arch}.ssm.decay_min": -20.0,
+        f"{arch}.hyper_connection.count": 3,
+        "tokenizer.ggml.tokens": ["t"] * VOCAB,
+    }
+
+
+_NC_SHAPES = {
+    "token_embd.weight": [32, VOCAB],
+    "output.weight": [32, VOCAB],
+    "blk.0.attn_k.weight": [32, 3 * 2 * 8],
+    "blk.4.ffn_pre_exp_norm.weight": [32],
+}
+
+
+def test_nemochonk_synth_fields():
+    c = synthesize_config(_nemochonk_meta(), tensor_shapes=_NC_SHAPES)
+    assert c["model_type"] == "nemochonk"
+    assert c["num_hidden_layers"] == 4
+    assert c["mtp_num_hidden_layers"] == 1
+    assert c["num_key_value_heads"] == [0, 0, 0, 1]
+    assert c["intermediate_size"] == [64, 0, 0, 0]
+    assert c["moe_intermediate_size"] == [0, 0, 24, 24]
+    assert c["layer_types"] == ["mamba", "mamba", "mamba", "full_attention"]
+    assert c["mtp_num_key_value_heads"] == 1
+    assert c["mtp_intermediate_size"] == 0
+    assert c["mtp_moe_intermediate_size"] == 24
+    assert c["mtp_has_pre_exp_norm"] is True
+    assert c["num_experts"] == 8 and c["num_experts_per_tok"] == 2
+    assert c["num_shared_experts"] == 1 and c["moe_latent_size"] == 16
+    assert c["routed_scaling_factor"] == 5.0
+    assert c["norm_topk_prob"] is True
+    assert c["router_bias_space"] == "score"
+    assert c["indexer_n_heads"] == 2 and c["indexer_head_dim"] == 16
+    assert c["indexer_top_k"] == 8
+    assert c["ssm_conv_kernel"] == 4 and c["ssm_n_group"] == 2
+    assert c["ssm_state_size"] == 8 and c["ssm_time_step_rank"] == 2
+    assert c["ssm_inner_size"] == 32 and c["ssm_householder_count"] == 3
+    assert abs(c["ssm_decay_min"] - (-20.0)) < 1e-9
+    assert c["hyper_connection_count"] == 3
+    assert c["tie_word_embeddings"] is False
+
+    # 4-D GGML-padded tensor shapes (Unsloth header-only scan) still resolve
+    # ssm_householder_count and vocab_size from output.weight.
+    m_4d = _nemochonk_meta()
+    del m_4d["nemochonk.vocab_size"]
+    del m_4d["tokenizer.ggml.tokens"]
+    shapes_4d = {
+        "token_embd.weight": [32, VOCAB, 1, 1],
+        "output.weight": [32, VOCAB, 1, 1],
+        "blk.0.attn_k.weight": [32, 2 * 2 * 8, 1, 1],
+        "blk.4.ffn_pre_exp_norm.weight": [32, 1, 1, 1],
+    }
+    c_4d = synthesize_config(m_4d, tensor_shapes=shapes_4d)
+    assert c_4d["ssm_householder_count"] == 2
+    assert c_4d["vocab_size"] == VOCAB
+
+
+def test_nemochonk_synth_instantiates():
+    import gmlx.models.nemochonk.model as nemochonk_model
+
+    nemochonk_model.ensure_registered()
+    c = synthesize_config(_nemochonk_meta(), tensor_shapes=_NC_SHAPES)
+    Model, ModelArgs = _get_classes(c)
+    model = Model(ModelArgs.from_dict(c))
+    mx.eval(model.parameters())
+    out = model(mx.array([[1, 2, 3, 4, 5]]))
+    mx.eval(out)
+    assert out.shape == (1, 5, VOCAB)
+    assert bool(mx.all(mx.isfinite(out)))
+
+
+@pytest.mark.parametrize("key", [
+    "attention.key_length",
+    "attention.indexer.head_count",
+    "attention.indexer.key_length",
+    "attention.indexer.top_k",
+    "expert_used_count",
+    "moe_latent_size",
+    "ssm.conv_kernel",
+    "ssm.group_count",
+    "ssm.state_size",
+    "ssm.time_step_rank",
+    "ssm.inner_size",
+    "hyper_connection.count",
+])
+def test_nemochonk_synth_requires(key):
+    m = _nemochonk_meta()
+    del m[f"nemochonk.{key}"]
+    with pytest.raises(ValueError, match=key.rsplit(".", 1)[-1]):
+        synthesize_config(m, tensor_shapes=_NC_SHAPES)
+
+
+@pytest.mark.parametrize("key, value, match", [
+    ("attention.head_count_kv", [0, 0, 1], "entries for 4 trunk layers"),
+    ("expert_gating_func", 1, "sigmoid"),
+    ("router_bias_space", "prob", "router_bias_space"),
+    ("hyper_connection.count", 4, "expected 3"),
+])
+def test_nemochonk_synth_refusals(key, value, match):
+    m = _nemochonk_meta()
+    m[f"nemochonk.{key}"] = value
+    with pytest.raises((ValueError, NotImplementedError), match=match):
+        synthesize_config(m, tensor_shapes=_NC_SHAPES)

@@ -81,6 +81,7 @@ _FAMILY_NOTES = {
     "llama":          ("llama",    "Llama-2/3, Mistral-7B-as-llama, Vicuna; SPM merges reconstructed from scores. Sparse-MoE variants (Mixtral-8x7B/8x22B) ship under this arch with an expert count -> routed to model_type=mixtral (block_sparse_moe + SwitchGLU); legacy per-expert split weights are coalesced to the stacked form on load"),
     "mistral3":       ("llama",    "llama.cpp 'mistral3' = Ministral-3 / Mistral-Small-3.1, Llama layout"),
     "nemotron_h_moe": ("nemotron", "NVIDIA Nemotron-H MoE hybrid (Nemotron-3-Super, Nemotron-3.5-Lightning, Nemotron-3.5-Bolt): Mamba2 SSM layers + NoPE attention layers + MoE MLPs; layer_norm_epsilon (not rms_norm_eps). Bolt (Puzzle) varies the expert count, width and top-k per layer and ships dense NVFP4 Mamba projections with per-tensor .scale tensors. Lightning appends an in-file NextN/MTP block (blk.{block_count-1}: combined attention+MoE + nextn.* fusion, excluded from the trunk) wired for --speculative; llama.cpp also ships it as a same-arch mtp-*.gguf sidecar usable via --draft-gguf"),
+    "nemochonk":      ("nemochonk", "Mistral NemoChonk-Nano-95B-A7B-Preview (llama.cpp 'nemochonk'): 40-layer hybrid decoder combining Gated DeltaProduct (GDP) recurrent layers (3 Householder delta updates per token over [64, 128] state across ssm.group_count heads, depthwise causal conv1d width 4, softplus decay, post-gate per-head RMSNorm) and NoPE Multi-Query Attention layers (16 query heads, 1 KV head, head_dim 256) with a 4-head x 128-dim DSA Lightning indexer (LayerNorm Q/K, ReLU scoring, top-2048 causal selection, dense up to 2048 tokens). 3-stream static hyper-connections run across every trunk block in float32 (separate stream read, stream mix and stream write scalars, collapsed by hc_head_read before final RMSNorm). Dense layers and Shortcut Latent MoE layers (512 MXFP4 experts behind latent_down and latent_up + routed_norm, fp32 sigmoid routing with score- or logit-space selection bias, routed from a pre-mixer stream collapse while 1 shared expert runs on the post-mixer stream collapse) all use tanh-clamped squared ReLU relu(16 * tanh(x / 16))^2. Single-stream NextN/MTP block at blk.40 (Sparse MQA + Shortcut Latent MoE + nextn.* fusion, post-final-norm target hidden states) wired for --speculative from in-file blk.40 or a companion mtp-*.gguf sidecar. Pairs with its BF16 Pixtral vision mmproj (--mmproj, 30-layer 2D-RoPE ViT + 2x2 patch merger + 2-layer GELU MLP, OpenCV bicubic resize). Tekken tokenizer with [THINK]...[/THINK] reasoning and Mistral [TOOL_CALLS]name[ARGS]{...} tool calls. Model class owned by gmlx"),
     "deepseek2":       ("deepseek", "DeepSeek-V3/R1, Moonshot Kimi-K2.5/K2.7, + GLM-4.x MLA conversions (GLM-4.7-Flash); MLA attention (absorbed embed_q/unembed_out via KQuantMultiLinear, native Q8_0), fine-grained sigmoid-gated MoE + shared expert + group routing, leading dense block. The converter writes rope yarn_log_multiplier as 0.1 * mscale_all_dim, and the synth undoes the 0.1 factor (a raw read flattens attention ~1.85x). Kimi K2.x is ungrouped (384 experts, one group), and gmlx selects its own sampling family (t=1.0) from general.name. Its <|im_user|>/<|im_middle|> chat format leaves <think> open at the generation prompt, and the stock kimi_k2 tool parser reads its tool calls. K2.x pairs with its MoonViT mmproj (--mmproj, projector 'kimik25') for vision. V2 (softmax gating) not yet supported"),
     "deepseek4":      ("deepseek", "DeepSeek V4 Flash (256x8.4B, dwarfstar 'deepseek4' arch, not a llama.cpp conversion; parity reference is the ds4 engine). MLA-lite attention (low-rank q, single shared 512-dim KV latent K=V, grouped low-rank output proj, per-head fp32 sinks, tail-64 NEOX rope with inverse-rope'd output) in three per-layer variants from compress_ratios: sliding-window(128), +compressed pool, +lightning-indexer top-512 sparse. Manifold-constrained hyper-connections (4-stream 4D hidden, Sinkhorn mixing). Every-layer 256-expert MoE, sqrt-softplus gating + selection-only correction bias, first 3 layers hash-routed (tid2eid), shared expert, clamped SwiGLU. QAT round-trips (fp8-E4M3 KV, Hadamard+fp4-E2M1 indexer) reproduced on-path for logit parity. Model class vendored from mlx-lm PR #1192; separate MTP drafter GGUF (--draft-gguf, or autodetected next to the target) for speculative decoding - the DSpark sidecar in either container (gmlx deepseek4-dspark or llama.cpp dflash, e.g. the unsloth dspark release), or the legacy deepseek4_mtp_support nextn file. The Vision-Exp checkpoint (per-layer exp_probs_b_vl image router bias, embedding_length_out) pairs with its mmproj (--mmproj, projector deepseek4v): a native-resolution DeepSeek ViT (2-D rope, bidirectional per image) + 3x3 unfold aligner; each image becomes a block of sentinel ids past the vocab (lead pads, START, grid rows, END) with the reference's in-block bidirectional sliding-window attention and the image router bias on the text side; image turns run single-row with unquantized KV and blocks are prefilled whole"),
     "glm-dsa":        ("deepseek", "GLM-5.2 (DeepSeek-V3.2): deepseek2 MLA + fine-grained sigmoid-gated MoE plus a per-layer DSA 'lightning indexer' (top-k sparse-attention key selection) + an MTP/nextn layer (dropped on load). Reuses the DEEPSEEK2 remap (indexer.* patterns appended) -> mlx-lm model_type glm_moe_dsa (subclasses deepseek_v32)"),
@@ -148,6 +149,7 @@ _CAVEATS = {
     "glm5-next": "The hybrid cache cannot go back in place, so after `/retry` or `/undo`, chat reads the earlier conversation again with the next message.",
     "glm5next": "The earlier name of `glm5-next`, which the first GLM-5.3-Flash uploads carry. Both load the same way.",
     "minimax-m3": "Without indexer tensors or an indexer sidecar file, a GGUF runs dense. Its output is exact to 2048 tokens and degrades beyond that.",
+    "nemochonk": "Drafts from the file's MTP head or a companion GGUF. Hybrid cache cannot rewind, so `/retry` and `/undo` re-read earlier turns. `--kv-bits` has no effect.",
 }
 
 
@@ -185,6 +187,7 @@ MTP_WIRED_MODEL_TYPES = frozenset({
     "qwen3_5", "qwen3_5_moe", "gemma4_text", "deepseek_v4", "deepseek_v41",
     "hy_v3", "muse_glimmer", "qwen4_exp", "glm5_next", "nemotron_h",
     "ricursive", "hy_v4_flash", "inkling2", "sensenova_loop", "hy_v4",
+    "nemochonk",
 })
 
 
@@ -212,6 +215,9 @@ MTP_DRAFTER_ARCHES = {
     # LiLiCorr DFlash drafters (Nemotron-3.5-Bolt) and the llama.cpp mtp-*.gguf
     # NextN sidecar (Nemotron-3.5-Super-VL), which keeps the target's arch.
     "nemotron_h": ("dflash", "nemotron_h_moe"),
+    # The llama.cpp mtp-*.gguf NextN sidecar (Unsloth NemoChonk), which keeps
+    # the target's arch when the trunk shards omit nextn_predict_layers.
+    "nemochonk": ("nemochonk",),
     # The Ripple DFlash2 drafter, converted by scripts/convert_dflash2.py.
     "ricursive": ("dflash",),
     # The Inkling 2 DSpark drafter.
@@ -248,7 +254,7 @@ IN_FILE_HEAD_MODEL_TYPES = ("qwen4_exp",)
 # layout kwargs, so a drafted ``gmlx run`` prefills an image prompt as
 # prompt rows. Families with multimodal rope or image attention masks keep
 # their image prompts on the plain VLM path there.
-IMAGE_ROW_DRAFT_MODEL_TYPES = ("inkling2",)
+IMAGE_ROW_DRAFT_MODEL_TYPES = ("inkling2", "nemochonk")
 
 
 # Speech companions: GGUF arches that transcribe audio for a text model, and

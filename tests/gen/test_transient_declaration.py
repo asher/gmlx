@@ -150,13 +150,15 @@ def test_lfm3_declares_from_a_config_alone():
 def test_other_model_types_declare_nothing():
     import gmlx.models.hy_v4  # noqa: F401  (registers the two below)
     import gmlx.models.lfm3  # noqa: F401  (registers the three below)
+    import gmlx.models.nemochonk  # noqa: F401  (registers the two below)
 
     for mt in ("llama", "flint", "beam", "qwen3_5", "faketype"):
         assert transient_declaration({"model_type": mt, "head_dim": 128}) \
             is None
     assert transient_declaration({"head_dim": 128}) is None
     assert sorted(pd._TRANSIENT_DECLARATIONS) == [
-        "hy_v4", "hy_v4_vl", "lfm3", "lfm3_omni", "lfm3_vl"]
+        "hy_v4", "hy_v4_vl", "lfm3", "lfm3_omni", "lfm3_vl",
+        "nemochonk", "nemochonk_vl"]
 
 
 @pytest.mark.parametrize("model_type", ["lfm3_omni", "lfm3_vl"])

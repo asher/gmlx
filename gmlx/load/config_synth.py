@@ -240,6 +240,10 @@ GGUF_ARCH_TO_MODEL_TYPE = {
     # canvas over reverse-diffusion steps. The model class lives in mlx-vlm
     # (diffusion_gemma); the text config nests under `text_config`.
     "diffusion-gemma": "diffusion_gemma",
+    # Mistral NemoChonk (95B-A7B): hybrid Gated DeltaProduct (3 Householder
+    # steps) + NoPE MQA with DSA Lightning indexer, 3-stream hyper-connections,
+    # shortcut latent MoE with clamped relu^2, and an in-file NextN/MTP layer.
+    "nemochonk": "nemochonk",
 }
 
 # Arches that synthesize_config() actually produces complete configs for.
@@ -5095,6 +5099,167 @@ def _synth_qwen4exp(meta, shapes, config: dict) -> None:
         config["ple_layer_ids"] = []
 
 
+# nemochonk (Mistral NemoChonk-Nano-95B-A7B)
+
+def _synth_nemochonk(meta, shapes, config: dict) -> None:
+    """Synthesize a nemochonk config from GGUF metadata and tensor shapes."""
+    arch = "nemochonk"
+
+    def key(name: str) -> str:
+        return f"{arch}.{name}"
+
+    def req(read_fn, name: str):
+        return _require(read_fn(meta, key(name)), arch=arch, gguf_field=key(name))
+
+    n_layers = int(config["num_hidden_layers"])
+    nextn = int(config.get("mtp_num_hidden_layers", 0) or 0)
+    if n_layers <= 0:
+        raise ValueError(
+            f"nemochonk synth: invalid trunk layer count {n_layers} "
+            f"(nextn_predict_layers={nextn})")
+
+    head_dim = int(config.get("head_dim") or req(_read_int, "attention.key_length"))
+    config["head_dim"] = head_dim
+    v_dim = _read_int(meta, key("attention.value_length"))
+    config["v_head_dim"] = int(v_dim) if v_dim is not None else head_dim
+
+    ln_eps = _read_float(meta, key("attention.layer_norm_epsilon"))
+    if ln_eps is not None:
+        config["layer_norm_eps"] = float(ln_eps)
+
+    def per_block_ints(name: str, *, required: bool = True) -> list[int]:
+        arr = _read_int_array(meta, key(name))
+        if arr is not None:
+            vals = [int(v) for v in arr]
+        else:
+            s = _read_int(meta, key(name))
+            if s is None:
+                if required:
+                    req(_read_int, name)
+                vals = [0] * (n_layers + nextn)
+            else:
+                vals = [int(s)] * (n_layers + nextn)
+        if len(vals) == 1:
+            vals = vals * (n_layers + nextn)
+        if len(vals) < n_layers:
+            raise ValueError(
+                f"nemochonk synth: {key(name)} has {len(vals)} entries for "
+                f"{n_layers} trunk layers")
+        return vals
+
+    kv_heads = per_block_ints("attention.head_count_kv", required=True)
+    ff_dense = per_block_ints("feed_forward_length", required=False)
+    ff_exp = per_block_ints("expert_feed_forward_length", required=False)
+
+    config["num_key_value_heads"] = kv_heads[:n_layers]
+    config["intermediate_size"] = ff_dense[:n_layers]
+    config["moe_intermediate_size"] = ff_exp[:n_layers]
+    config["layer_types"] = [
+        "mamba" if kv == 0 else "full_attention"
+        for kv in kv_heads[:n_layers]
+    ]
+
+    if nextn > 0:
+        if len(kv_heads) > n_layers:
+            config["mtp_num_key_value_heads"] = kv_heads[n_layers]
+        else:
+            config["mtp_num_key_value_heads"] = next(
+                (kv for kv in reversed(kv_heads[:n_layers]) if kv > 0), 1)
+        config["mtp_intermediate_size"] = (
+            ff_dense[n_layers] if len(ff_dense) > n_layers else 0)
+        config["mtp_moe_intermediate_size"] = (
+            ff_exp[n_layers] if len(ff_exp) > n_layers else ff_exp[n_layers - 1])
+        config["mtp_has_pre_exp_norm"] = (
+            _has_tensor(shapes, f"blk.{n_layers}.ffn_pre_exp_norm.weight")
+            if shapes else True)
+
+    n_experts = _read_int(meta, key("expert_count")) or 0
+    config["num_experts"] = int(n_experts)
+    if n_experts > 0 or any(v > 0 for v in ff_exp):
+        if n_experts <= 0:
+            raise ValueError(
+                "nemochonk synth: expert_feed_forward_length > 0 but "
+                "nemochonk.expert_count is missing or zero")
+        config["num_experts_per_tok"] = int(req(_read_int, "expert_used_count"))
+        n_shared = _read_int(meta, key("expert_shared_count"))
+        config["num_shared_experts"] = 1 if n_shared is None else int(n_shared)
+        config["moe_latent_size"] = int(req(_read_int, "moe_latent_size"))
+        scale = _read_float(meta, key("expert_weights_scale"))
+        config["routed_scaling_factor"] = 1.0 if scale is None else float(scale)
+        norm_prob = _read_bool(meta, key("expert_weights_norm"))
+        config["norm_topk_prob"] = True if norm_prob is None else bool(norm_prob)
+        gating = _read_int(meta, key("expert_gating_func"))
+        if gating not in (None, 2):
+            raise NotImplementedError(
+                f"nemochonk synth: expert_gating_func={gating} is not "
+                "supported; expected 2 (sigmoid)")
+        bias_space = _read_string(meta, key("router_bias_space")) or "score"
+        if bias_space not in ("score", "logit"):
+            raise ValueError(
+                f"nemochonk synth: unknown router_bias_space {bias_space!r} "
+                "(expected 'score' or 'logit')")
+        config["router_bias_space"] = bias_space
+    else:
+        config["num_experts_per_tok"] = 0
+        config["num_shared_experts"] = 0
+        config["moe_latent_size"] = 0
+
+    if any(kv > 0 for kv in kv_heads):
+        config["indexer_n_heads"] = int(req(_read_int, "attention.indexer.head_count"))
+        config["indexer_head_dim"] = int(req(_read_int, "attention.indexer.key_length"))
+        config["indexer_top_k"] = int(req(_read_int, "attention.indexer.top_k"))
+
+    ssm_layers = [i for i, kv in enumerate(kv_heads[:n_layers]) if kv == 0]
+    if ssm_layers:
+        config["ssm_conv_kernel"] = int(req(_read_int, "ssm.conv_kernel"))
+        n_group = int(req(_read_int, "ssm.group_count"))
+        d_state = int(req(_read_int, "ssm.state_size"))
+        config["ssm_n_group"] = n_group
+        config["ssm_state_size"] = d_state
+        config["ssm_time_step_rank"] = int(req(_read_int, "ssm.time_step_rank"))
+        config["ssm_inner_size"] = int(req(_read_int, "ssm.inner_size"))
+        decay_min = _read_float(meta, key("ssm.decay_min"))
+        config["ssm_decay_min"] = 0.0 if decay_min is None else float(decay_min)
+        r_hh = 3
+        k_shape = shapes.get(f"blk.{ssm_layers[0]}.attn_k.weight")
+        if k_shape is not None:
+            k_eff = list(k_shape)
+            while len(k_eff) > 1 and k_eff[-1] == 1:
+                k_eff.pop()
+            if len(k_eff) == 2:
+                out_dim = int(k_eff[1])
+                denom = n_group * d_state
+                if denom <= 0 or out_dim % denom != 0:
+                    raise ValueError(
+                        f"nemochonk synth: blk.{ssm_layers[0]}.attn_k.weight "
+                        f"output dim {out_dim} is not divisible by "
+                        f"ssm_n_group * ssm_state_size ({denom})")
+                r_hh = out_dim // denom
+        config["ssm_householder_count"] = r_hh
+
+    hc_count = int(req(_read_int, "hyper_connection.count"))
+    if hc_count != 3:
+        raise ValueError(
+            f"nemochonk synth: hyper_connection.count={hc_count} is not supported "
+            "(expected 3)")
+    config["hyper_connection_count"] = hc_count
+
+    if not shapes:
+        # Header-only scans omit tensor shapes; NemoChonk ships untied output.weight.
+        config["tie_word_embeddings"] = False
+    if "vocab_size" not in config:
+        out_shape = shapes.get("output.weight")
+        out_eff = list(out_shape) if out_shape is not None else []
+        while len(out_eff) > 1 and out_eff[-1] == 1:
+            out_eff.pop()
+        if len(out_eff) == 2:
+            config["vocab_size"] = int(out_eff[1])
+        else:
+            v_kv = _read_int(meta, key("vocab_size"))
+            if v_kv is not None:
+                config["vocab_size"] = int(v_kv)
+
+
 _SYNTH = {
     "gemma4": _synth_gemma4,
     "qwen3": _synth_qwen3,
@@ -5152,4 +5317,5 @@ _SYNTH = {
     "gemma-embedding2": _synth_gemma_embedding2,
     "gemma3n": _synth_gemma3n,
     "diffusion-gemma": _synth_diffusion_gemma,
+    "nemochonk": _synth_nemochonk,
 }

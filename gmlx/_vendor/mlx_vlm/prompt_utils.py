@@ -139,6 +139,7 @@ MODEL_CONFIG = {
     "lfm3_audio": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "nemotron_h_transcribe": MessageFormat.AUDIO_LOCATORS_AFTER_TEXT,
     "minimax_m3_vision": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "nemochonk_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
 }
 
 # gmlx: the model types whose template prints a list system or developer

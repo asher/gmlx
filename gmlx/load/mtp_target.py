@@ -108,6 +108,13 @@ _MTP_TARGET_HOOKS_BY_TYPE = {
         "speculative_argmax_from_hidden",
         "speculative_verify_hidden",
     ),
+    # NemochonkSpecLM (owned class): same lean set.
+    "nemochonk": (
+        "rollback_speculative_cache",
+        "speculative_logits_from_hidden",
+        "speculative_argmax_from_hidden",
+        "speculative_verify_hidden",
+    ),
 }
 
 
@@ -331,6 +338,16 @@ def _mtp_target_classes(
             return nemotron_h_mtp.NemotronHSpecLM(ModelArgs.from_dict(config))
 
         return nemotron_h_mtp.NemotronHSpecLM, build
+    if model_type == "nemochonk":
+        import gmlx.models.nemochonk.mtp as nemochonk_mtp
+        from gmlx.models.nemochonk.model import ModelArgs, ensure_registered
+
+        ensure_registered()
+
+        def build(config: dict) -> nn.Module:
+            return nemochonk_mtp.NemochonkSpecLM(ModelArgs.from_dict(config))
+
+        return nemochonk_mtp.NemochonkSpecLM, build
     from .arch_table import MTP_WIRED_MODEL_TYPES
 
     raise NotImplementedError(
@@ -357,6 +374,8 @@ _VLM_SPEC_MODEL_TYPE_ALIASES = {
     "hy_v4_vl": "hy_v4",
     # The vision container's language model is Inkling2SpecLM.
     "inkling2_vl": "inkling2",
+    # The vision container's language model carries NemochonkSpecHooks.
+    "nemochonk_vl": "nemochonk",
 }
 
 
