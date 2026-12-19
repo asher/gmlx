@@ -1116,7 +1116,7 @@ _FP32_KEEP_BY_MODEL_TYPE: dict[str, tuple[str, ...]] = {
     "nemotron_h_transcribe": (".mixer.gate.weight",
                               ".e_score_correction_bias", ".A_log"),
     # nemochonk: 3-stream hyper-connection scalars/matrices, fp32 sigmoid
-    # top-22-of-512 router and bias, GDP decay parameters, and the 4-row
+    # top-10-of-512 router and bias, GDP decay parameters, and the 4-row
     # indexer head mixer stay float32, matching Model.cast_predicate.
     "nemochonk": (".hc.", "hc_head_read", ".mlp.gate.weight",
                   ".e_score_correction_bias", ".ssm_a", ".dt_bias",

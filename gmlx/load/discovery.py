@@ -602,7 +602,8 @@ def find_mtp_companion(
     model type passes that row instead (see :func:`arch_table.drafter_arches`).
 
     The search covers the model's own folder, then an ``MTP/`` folder inside
-    it, then an ``MTP/`` folder beside it, where a Hugging Face repo that
+    it, then an ``MTP/`` folder beside it (and the parent folder itself when
+    the model sits in a quant subfolder), where a Hugging Face repo that
     keeps its quants in subfolders puts the heads. A file with a loadable
     model arch counts only when its tensor table marks it as a NextN
     sidecar, so the target's own shards never match. Header-only peeks
@@ -618,6 +619,8 @@ def find_mtp_companion(
     parent = os.path.dirname(ap)
     folders = [parent, os.path.join(parent, "MTP"),
                os.path.join(os.path.dirname(parent), "MTP")]
+    if quant_tag(f"x-{os.path.basename(parent)}.gguf") is not None:
+        folders.append(os.path.dirname(parent))
     return _pick_drafter(folders, arches, ap, model_type=model_type)
 
 

@@ -145,9 +145,12 @@ is already running does not see a variable you export later.
 | `GMLX_MOE_EXPERT_STORE_HOT=file.npz` | Bounded store: `counts` [blocks, experts] of use. The most used experts get the slots. Without it, the lowest ids. |
 | `GMLX_MOE_EXPERT_STORE_ROWS=2,16` | Bounded store: the row counts a block serves from the store. Other widths keep the in-place kernels. |
 | `GMLX_MOE_EXPERT_STORE_GLU_ROWS=8` | Bounded store: the fewest rows served by the store GLU. Below it, the in-place GLU feeds the store down. |
-| `GMLX_DRAFT_HEAD` | `q8` or `q4` drafts through a `q8_0` or `q4_0` copy of a float target head, `f16` through the head as is. `q8` unless the drafter sets one (`q4` on Hy4 DFly2). |
+| `GMLX_DRAFT_HEAD` | `q8` or `q4` drafts through a `q8_0` or `q4_0` copy of a float target head, `f16` as is. Default `q8` (`q4` on Hy4 DFly2 and NemoChonk). |
 | `GMLX_DRAFT_BLOCK_SIZE` | Block size of each speculative round for `serve`, as `--draft-block-size` sets. A round drafts one token fewer. |
 | `GMLX_NEM_MTP_BLOCK=N` | Block of a Nemotron-H native head, drafts plus one: 8 on Nemotron 3.5 Transcribe, 3 on the others. `--draft-block-size` cannot go deeper. |
+| `GMLX_NEMOCHONK_MTP_BLOCK=N` | Block size of a NemoChonk MTP head, drafts plus one, 2 to 8. Unset sizes the block to fit `GMLX_NEMOCHONK_MTP_LADDER`. |
+| `GMLX_NEMOCHONK_MTP_LADDER` | Drafts per NemoChonk MTP round by first-token confidence (`conf:drafts` steps). Default `0.9:4,0.5:2,0:1`. `0` drafts a fixed block. |
+| `GMLX_NEMOCHONK_MTP_HEAD_SUBSET=0` | Run the full vocabulary head on NemoChonk MTP drafts instead of skipping the longest unused token range. |
 | `GMLX_Q4_MTP_LADDER` | Drafts per round by first-token confidence (`conf:drafts` steps). Default `0.9:5,0.5:3,0:1` (Flash-Next), `0.5:2,0:1` (Qwen4). `0` drafts a fixed three. |
 | `GMLX_Q4_MTP_STREAK_CAP=N` | After a Qwen3.8-Flash-Next round where the model rejected a draft, draft at most N tokens. The default is 3, and `0` lifts the cap. |
 | `GMLX_HY4_MTP_LADDER` | Drafts per Hy4-flash round by first-token confidence (`conf:drafts` steps, where 0 runs a plain step). Default `0` (fixed two drafts). |
@@ -356,6 +359,8 @@ fusions.
 | `GMLX_DS41_PREFILL_TAIL=0` | Run every DeepSeek-V4.1 layer on every prompt row instead of skipping rows no later window reaches. |
 | `GMLX_DS4_PREFILL_BLOCK=N` | Set the DeepSeek-V4.1 prefill query-block width for the window, sparse and indexer scores. `0` scores the whole chunk. |
 | `GMLX_DSA_INDEXER=0` | Compute DeepSeek-V4 and V4.1 indexer scores and top-k on the inline fp32 op chain instead of the mlx-kquant kernels. |
+| `GMLX_GDP_FUSED=0` | Run NemoChonk Gated DeltaProduct decode and verify steps on the op chain instead of the single-dispatch fused kernel. |
+| `GMLX_NEMOCHONK_HC_JIT=0` | Run NemoChonk 3-stream hyper-connection reads and writes as compiled MLX ops instead of fused Metal kernels. |
 | `GMLX_DSA_INDEXER_Q=0` | Keep the indexer GEMM on fp16 operands where tensor-op hardware would run the int8 kernel. Output is bit-identical. |
 | `GMLX_HY4_WPROJ_GEMV_ROWS=N` | Up to N rows (8), the Hy4 indexer's head weights take one matrix-vector product a row, the bits of one row alone; `1` takes the matmul from 2 rows. |
 | `GMLX_HY4_SPARSE_DISABLE=1` | Make every Hy4-preview and Hy4-flash sparse layer attend all of its keys instead of the indexer's picks. The indexer still runs. |

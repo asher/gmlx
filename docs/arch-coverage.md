@@ -57,7 +57,7 @@ family, backend and caveat:
 | `mistral3` | llama | mlx-lm |  |
 | `muse-glimmer` | muse | mlx-lm |  |
 | `muse-spark` | muse | mlx-lm | The GGUF has no MTP head, so speculative decoding is not available. |
-| `nemochonk` | nemotron | mlx-lm | The hybrid cache cannot rewind in place, so after `/retry` or `/undo` chat reads the earlier conversation again. `--kv-bits` has no effect. |
+| `nemochonk` | nemochonk | mlx-lm | Drafts from the file's MTP head or a companion GGUF. Hybrid cache cannot rewind, so `/retry` and `/undo` re-read earlier turns. `--kv-bits` has no effect. |
 | `nemotron_h_moe` | nemotron | mlx-lm |  |
 | `phi3` | phi3 | mlx-lm | Pass hf_source for the 128K long-context variants. |
 | `qwen2` | qwen2 | mlx-lm |  |

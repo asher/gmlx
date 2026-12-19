@@ -26,11 +26,13 @@ rollouts chain ``h_out`` (post-``shared_head_norm``) into the next draft step.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field, replace
 from typing import Any, List, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
 from gmlx.cache.attention import create_attention_mask
 from gmlx.cache.kv_cache import ArraysCache
@@ -41,15 +43,41 @@ from gmlx.spec.mtp_drafter import QwenMTPDrafter
 from . import model as nc
 from .cache import NemochonkAttnCache
 
-# Block total (draft tokens + 1 bonus token). 4 drafts 3 tokens per round,
-# keeping the verify batch within the <= 8 fused GDP and Lightning indexer path.
+# Block total (draft tokens + 1 bonus token). Fixed fallback is 4 (3 drafts);
+# with the confidence ladder on, block_size rises to 1 + max ladder drafts,
+# capped at BLOCK_MAX (8) to stay inside the fused GDP and indexer paths.
 BLOCK_DEFAULT = 4
 BLOCK_MAX = 8
+DRAFT_LADDER_DEFAULT = "0.9:4,0.5:2,0:1"
+
+
+def _parse_ladder(spec: str) -> tuple:
+    steps = []
+    for part in spec.split(","):
+        conf, drafts = part.split(":")
+        steps.append((float(conf), max(1, min(BLOCK_MAX - 1, int(drafts)))))
+    return tuple(sorted(steps, reverse=True))
+
+
+def draft_ladder() -> tuple:
+    """((conf, drafts), ...) highest conf first; () for a fixed block."""
+    spec = os.environ.get("GMLX_NEMOCHONK_MTP_LADDER", DRAFT_LADDER_DEFAULT).strip()
+    if not spec or spec == "0":
+        return ()
+    try:
+        return _parse_ladder(spec)
+    except ValueError:
+        return _parse_ladder(DRAFT_LADDER_DEFAULT)
 
 
 def default_block_size() -> int:
-    raw = env_int("GMLX_NEMOCHONK_MTP_BLOCK", BLOCK_DEFAULT)
-    return max(2, min(BLOCK_MAX, int(raw)))
+    raw = os.environ.get("GMLX_NEMOCHONK_MTP_BLOCK")
+    if raw is not None and raw.strip():
+        return max(2, min(BLOCK_MAX, env_int("GMLX_NEMOCHONK_MTP_BLOCK", BLOCK_DEFAULT)))
+    ladder = draft_ladder()
+    if not ladder:
+        return BLOCK_DEFAULT
+    return min(BLOCK_MAX, max(BLOCK_DEFAULT, 1 + max(d for _, d in ladder)))
 
 
 @dataclass
@@ -75,6 +103,36 @@ def rollback_verify_sink(sink: list, keep: int) -> None:
     """Rewind GDP ``ArraysCache`` entries after a verify pass to ``keep`` tokens."""
     for entry in sink:
         cache = entry["cache"]
+        fused = entry.get("fused")
+        if fused is not None:
+            conv_state, ssm_state, xq, xk, xv, conv_new, ssm_new, ssm_mid, t_len, ns = fused
+            if keep <= 0:
+                cache[0], cache[1] = conv_state, ssm_state
+                continue
+            if keep >= t_len:
+                cache[0], cache[1] = conv_new, ssm_new
+                continue
+            if keep >= ns:
+                c_mid = mx.concatenate(
+                    [xq[:, keep - ns : keep], xk[:, keep - ns : keep], xv[:, keep - ns : keep]],
+                    axis=-1,
+                )
+            else:
+                qkv_part = mx.concatenate(
+                    [xq[:, :keep], xk[:, :keep], xv[:, :keep]], axis=-1
+                )
+                if conv_state is not None:
+                    prev_tail = conv_state[:, keep:]
+                    if prev_tail.dtype != xq.dtype:
+                        prev_tail = prev_tail.astype(xq.dtype)
+                else:
+                    prev_tail = mx.zeros(
+                        (xq.shape[0], ns - keep, qkv_part.shape[-1]),
+                        dtype=xq.dtype,
+                    )
+                c_mid = mx.concatenate([prev_tail, qkv_part], axis=1)
+            cache[0], cache[1] = c_mid, ssm_mid[keep - 1]
+            continue
         states = entry.get("states")
         if states is not None and 0 <= keep < len(states):
             cache[0], cache[1] = states[keep]
@@ -283,6 +341,10 @@ class NemochonkMTPDrafter(QwenMTPDrafter):
         self._cache: List[Any] = []
         self._seed_token: Optional[mx.array] = None
         self._seed_hidden: Optional[mx.array] = None
+        self._seed_conf: Optional[mx.array] = None
+        self._seed_ready: bool = False
+        self._ahead: Optional[tuple] = None
+        self._ladder: tuple = draft_ladder()
         self._round_appended = 0
 
         self.accept_lens: List[float] = []
@@ -300,6 +362,472 @@ class NemochonkMTPDrafter(QwenMTPDrafter):
         raise NotImplementedError(
             "NemochonkMTPDrafter supports B=1 speculative decoding only"
         )
+
+    def reset(self, target_model, left_padding: Optional[List[int]] = None) -> List[Any]:
+        self._seed_conf = None
+        self._seed_ready = False
+        self._ahead = None
+        return super().reset(target_model, left_padding)
+
+    def _one_row_caches(self) -> bool:
+        return bool(self._cache) and all(
+            isinstance(c, NemochonkAttnCache) for c in self._cache
+        )
+
+    @staticmethod
+    def _conf(logits: mx.array) -> mx.array:
+        f = logits.astype(mx.float32)
+        return mx.exp(f.max(axis=-1) - mx.logsumexp(f, axis=-1)).reshape(-1)
+
+    def _head_vocab_size(self) -> Optional[int]:
+        head = self._lm_head_fn
+        kq_head = getattr(head, "_kq_head", None)
+        if kq_head is not None:
+            wq = kq_head[0]
+            if wq is not None and getattr(wq, "ndim", 0) == 2:
+                return int(wq.shape[0])
+        obj = getattr(head, "__self__", None)
+        mod = (
+            obj
+            if (obj is not None and getattr(head, "__name__", "") == "as_linear")
+            else head
+        )
+        w = getattr(mod, "weight", None)
+        if w is not None and getattr(w, "ndim", 0) == 2:
+            return int(w.shape[0])
+        return None
+
+    def _init_occ(self, cache_obj, tokens) -> None:
+        if not env_bool("GMLX_NEMOCHONK_MTP_HEAD_SUBSET", True):
+            return
+        from gmlx.spec.dflash_drafter import _HEAD_BLOCK
+
+        vocab = self._head_vocab_size()
+        if not vocab or vocab < 2 * _HEAD_BLOCK:
+            return
+        occ = np.zeros((vocab + _HEAD_BLOCK - 1) // _HEAD_BLOCK, dtype=bool)
+        cache_obj._mtp_occ = occ
+        cache_obj._mtp_skip = None
+        if tokens is not None:
+            self._note_occ(cache_obj, tokens)
+
+    @staticmethod
+    def _note_occ(cache_obj, tokens) -> None:
+        occ = getattr(cache_obj, "_mtp_occ", None)
+        if occ is None or tokens is None:
+            return
+        from gmlx.spec.dflash_drafter import _HEAD_BLOCK
+
+        if isinstance(tokens, mx.array):
+            tokens = np.array(tokens)
+        blk = np.asarray(tokens, dtype=np.int64).reshape(-1) // _HEAD_BLOCK
+        blk = blk[(blk >= 0) & (blk < occ.shape[0])]
+        if blk.size == 0:
+            return
+        skip = getattr(cache_obj, "_mtp_skip", None)
+        if skip and bool(
+            ((blk * _HEAD_BLOCK >= skip[0]) & (blk * _HEAD_BLOCK < skip[1])).any()
+        ):
+            cache_obj._mtp_skip = None
+        occ[blk] = True
+
+    def _head_skip(self) -> Optional[tuple]:
+        if (
+            not env_bool("GMLX_NEMOCHONK_MTP_HEAD_SUBSET", True)
+            or not self._one_row_caches()
+        ):
+            return None
+        c = self._cache[0]
+        occ = getattr(c, "_mtp_occ", None)
+        if occ is None:
+            return None
+        vocab = self._head_vocab_size()
+        if not vocab:
+            return None
+        skip = getattr(c, "_mtp_skip", None)
+        if skip is None:
+            from gmlx.spec.dflash_drafter import _longest_free_run
+
+            got = _longest_free_run(occ, vocab)
+            skip = got if (got and got[1] - got[0] < vocab) else ()
+            c._mtp_skip = skip
+        return skip or None
+
+    @staticmethod
+    def _can_skip_head(sampler, greedy: bool) -> bool:
+        return bool(
+            greedy
+            or sampler is None
+            or getattr(sampler, "accepts_raw_logits", False)
+        )
+
+    @staticmethod
+    def _head_rows_fast(
+        head, x: mx.array, lo: int, hi: int
+    ) -> Optional[mx.array]:
+        kq_head = getattr(head, "_kq_head", None)
+        if kq_head is not None:
+            wq, sc, codec = kq_head
+            n = int(wq.shape[0])
+            if not 0 <= lo < hi <= n or hi - lo >= n:
+                return None
+            qmm = nc._kq_op("quantized_matmul")
+            if qmm is None:
+                return None
+            parts = [
+                qmm(x, wq[a:b], sc, codec)
+                for a, b in ((0, lo), (hi, n))
+                if b > a
+            ]
+            return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=-1)
+        obj = getattr(head, "__self__", None)
+        mod = (
+            obj
+            if (obj is not None and getattr(head, "__name__", "") == "as_linear")
+            else head
+        )
+        if (
+            isinstance(mod, nn.Linear)
+            and type(mod) in (nn.Linear, nc._SkinnyRowLinear)
+            and not mod.training
+            and "bias" not in mod
+            and mod.weight.ndim == 2
+            and mod.weight.dtype in (mx.bfloat16, mx.float16)
+        ):
+            w = mod.weight
+            n = int(w.shape[0])
+            if not 0 <= lo < hi <= n or hi - lo >= n:
+                return None
+            slices = [w[a:b] for a, b in ((0, lo), (hi, n)) if b > a]
+            k_dim = x.shape[-1]
+            fn = (
+                nc._kq_op("skinny_matmul")
+                if (
+                    k_dim > 0
+                    and x.size == k_dim
+                    and x.ndim >= 2
+                    and k_dim % 4 == 0
+                    and x.dtype == w.dtype
+                    and mx.default_device() == mx.gpu
+                    and nc._flag_on("GMLX_KQ_SKINNY", True)
+                )
+                else None
+            )
+            if fn is not None:
+                x1 = x.reshape(1, k_dim)
+                parts = [
+                    fn(x1, sw).reshape(*x.shape[:-1], sw.shape[0])
+                    for sw in slices
+                ]
+            else:
+                parts = [x @ sw.T for sw in slices]
+            return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=-1)
+        from gmlx.spec.dflash_drafter import head_rows
+
+        return head_rows(head, x, lo, hi)
+
+    def _logits_with_skip(self, h_prenorm: mx.array, skip: Optional[tuple]):
+        if skip is not None:
+            lg = self._head_rows_fast(self._lm_head_fn, self.norm(h_prenorm), *skip)
+            if lg is not None:
+                return lg, skip
+        return self._logits(h_prenorm), None
+
+    @staticmethod
+    def _remap_skip(tok: mx.array, skip: Optional[tuple]) -> mx.array:
+        if skip is None:
+            return tok
+        lo, hi = skip
+        return tok + (tok >= lo).astype(tok.dtype) * (hi - lo)
+
+    def _set_seed(self, h_prenorm: mx.array, sampler, greedy: bool) -> None:
+        skip = self._head_skip() if self._can_skip_head(sampler, greedy) else None
+        logits, skip = self._logits_with_skip(h_prenorm, skip)
+        self._seed_token = self._remap_skip(
+            self._pick(logits, sampler, greedy), skip
+        )
+        self._seed_hidden = self._next_hidden(h_prenorm)
+        self._seed_conf = self._conf(logits) if self._ladder else None
+        self._seed_ready = False
+
+    def draft_eval_state(self) -> List[Any]:
+        """Return live lazy arrays without triggering ``cache.state`` tail folds."""
+        if self._seed_ready:
+            return []
+        if not self._one_row_caches():
+            state = super().draft_eval_state()
+        else:
+            state = [self._seed_token, self._seed_hidden]
+            for c in self._cache:
+                state.extend(c.lazy_arrays())
+        if self._seed_conf is not None:
+            state.append(self._seed_conf)
+        return state
+
+    def prefill_from_target_hidden(
+        self,
+        input_ids: mx.array,
+        hidden: mx.array,
+        bonus_token,
+        sampler,
+        token_dtype: mx.Dtype = mx.int32,
+        greedy: bool = False,
+    ) -> None:
+        if self._one_row_caches():
+            self._init_occ(self._cache[0], input_ids)
+            if bonus_token is not None:
+                self._note_occ(self._cache[0], bonus_token)
+        super().prefill_from_target_hidden(
+            input_ids,
+            hidden,
+            bonus_token,
+            sampler,
+            token_dtype=token_dtype,
+            greedy=greedy,
+        )
+
+    def accept_ahead(
+        self,
+        emit: mx.array,
+        verify_hidden: mx.array,
+        draft_tokens: mx.array,
+        sampler,
+        token_dtype: mx.Dtype = mx.int32,
+        greedy: bool = False,
+    ) -> None:
+        """Submit the causal accept forward behind verify before host sync."""
+        if self._ahead is not None:
+            return
+        rows = int(draft_tokens.shape[1]) + 1
+        if (
+            verify_hidden.ndim != 3
+            or verify_hidden.shape[0] != 1
+            or verify_hidden.shape[1] != rows
+            or emit.size != rows
+            or not self._one_row_caches()
+        ):
+            return
+        if self._round_appended > 0:
+            for cache in self._cache:
+                cache.trim(self._round_appended)
+            self._round_appended = 0
+        h = self._forward(
+            emit.reshape(1, rows).astype(token_dtype), verify_hidden
+        )
+        skip = self._head_skip() if self._can_skip_head(sampler, greedy) else None
+        logits, skip = self._logits_with_skip(h, skip)
+        tok = conf = None
+        if greedy:
+            tok = self._remap_skip(mx.argmax(logits, axis=-1), skip)
+            conf = self._conf(logits) if self._ladder else None
+            out = [h, tok] + ([] if conf is None else [conf])
+            logits = None
+        else:
+            out = [h, logits]
+        for cache in self._cache:
+            out.extend(cache.lazy_arrays())
+        self._ahead = (
+            verify_hidden,
+            draft_tokens,
+            emit,
+            rows,
+            h,
+            logits,
+            tok,
+            conf,
+            skip,
+        )
+        mx.async_eval(*out)
+
+    def accept_ahead_drop(self) -> None:
+        """Rewind an accept-ahead pass that no accept consumed."""
+        ahead, self._ahead = self._ahead, None
+        if ahead is not None:
+            for cache in self._cache:
+                cache.trim(ahead[3])
+
+    def _accept_from_ahead(
+        self,
+        ahead: tuple,
+        verify_hidden: mx.array,
+        accepted: int,
+        new_tokens: list[int],
+        sampler,
+        token_dtype: mx.Dtype,
+        greedy: bool,
+    ) -> bool:
+        key, drafts, emit, rows, h, logits, tok, conf, skip = ahead
+        k = int(accepted)
+        hit = (
+            key is verify_hidden
+            and bool(new_tokens)
+            and 0 <= k < rows
+            and (tok is not None) == bool(greedy)
+        )
+        if hit:
+            sent = emit.reshape(-1).tolist()
+            drf = drafts.reshape(-1).tolist()
+            hit = drf[:k] == sent[:k] and int(new_tokens[-1]) == sent[k]
+        for cache in self._cache:
+            cache.trim(rows - k - 1 if hit else rows)
+        if not hit:
+            return False
+        self._seed_hidden = self._next_hidden(h[:, k : k + 1])
+        if tok is not None:
+            self._seed_token = mx.array(
+                [[tok.tolist()[0][k]]], dtype=tok.dtype
+            )
+            self._seed_conf = (
+                None
+                if conf is None
+                else mx.array([conf.tolist()[k]], dtype=conf.dtype)
+            )
+            self._seed_ready = True
+        else:
+            row = logits[:, k : k + 1]
+            self._seed_token = self._remap_skip(
+                self._pick(row, sampler, greedy), skip
+            )
+            self._seed_conf = self._conf(row) if self._ladder else None
+            self._seed_ready = False
+        return True
+
+    def accept_verified_tokens(
+        self,
+        verify_hidden: mx.array,
+        draft_tokens: mx.array,
+        accepted: int,
+        new_tokens: list[int],
+        sampler,
+        token_dtype: mx.Dtype = mx.int32,
+        greedy: bool = False,
+    ) -> None:
+        if self._one_row_caches() and new_tokens:
+            self._note_occ(self._cache[0], new_tokens)
+        ahead, self._ahead = self._ahead, None
+        if ahead is not None and self._accept_from_ahead(
+            ahead, verify_hidden, accepted, new_tokens, sampler, token_dtype, greedy
+        ):
+            return None
+        return super().accept_verified_tokens(
+            verify_hidden,
+            draft_tokens,
+            accepted,
+            new_tokens,
+            sampler,
+            token_dtype=token_dtype,
+            greedy=greedy,
+        )
+
+    def _draft_count(self, conf: Optional[mx.array], block_size: int) -> int:
+        n = block_size - 1
+        if self._ladder and conf is not None:
+            c = float((conf if conf.size == 1 else conf.mean()).item())
+            for step_conf, drafts in self._ladder:
+                if c >= step_conf:
+                    n = min(n, drafts)
+                    break
+        return max(1, n)
+
+    def row_context_ingest(
+        self,
+        ctx: dict,
+        verify_hidden: mx.array,
+        new_tokens: list[int],
+        accepted: int,
+    ) -> None:
+        if ctx.get("kv") and isinstance(ctx["kv"][0], NemochonkAttnCache):
+            toks = [int(t) for t in new_tokens[: int(accepted) + 1]]
+            if toks:
+                self._note_occ(ctx["kv"][0], toks)
+        super().row_context_ingest(ctx, verify_hidden, new_tokens, accepted)
+
+    def row_context_adopt(
+        self,
+        ctx: dict,
+        sampler,
+        token_dtype: mx.Dtype = mx.int32,
+        greedy: bool = False,
+    ) -> None:
+        self.accept_ahead_drop()
+        self._seed_conf = None
+        self._seed_ready = False
+        super().row_context_adopt(
+            ctx, sampler, token_dtype=token_dtype, greedy=greedy
+        )
+
+    def row_context_open(
+        self,
+        input_ids: mx.array,
+        hidden: mx.array,
+        bonus_token,
+        kv: Optional[List[Any]] = None,
+        token_dtype: mx.Dtype = mx.int32,
+    ) -> dict:
+        ctx = super().row_context_open(
+            input_ids, hidden, bonus_token, kv=kv, token_dtype=token_dtype
+        )
+        if ctx.get("kv") and isinstance(ctx["kv"][0], NemochonkAttnCache):
+            self._init_occ(ctx["kv"][0], input_ids)
+            if bonus_token is not None:
+                self._note_occ(ctx["kv"][0], bonus_token)
+        return ctx
+
+    def row_context_state(self, ctx: dict) -> List[Any]:
+        state: List[Any] = []
+        for c in ctx["kv"]:
+            if isinstance(c, NemochonkAttnCache):
+                state.extend(c.lazy_arrays())
+            else:
+                state.append(c.state)
+        if ctx.get("h") is not None:
+            state.append(ctx["h"])
+        return state
+
+    def draft_block(
+        self,
+        last_bonus,
+        hidden: mx.array,
+        cache,
+        block_size: int,
+        sampler,
+        token_dtype: mx.Dtype = mx.int32,
+        greedy: bool = False,
+    ) -> mx.array:
+        self.accept_ahead_drop()
+        ready, self._seed_ready = self._seed_ready, False
+        if self._seed_token is None or self._seed_hidden is None:
+            return super().draft_block(
+                last_bonus,
+                hidden,
+                cache,
+                block_size,
+                sampler,
+                token_dtype=token_dtype,
+                greedy=greedy,
+            )
+        del cache
+        tok = self._seed_token.astype(token_dtype)
+        h_prev = self._seed_hidden
+        conf = self._seed_conf
+        self._seed_token = None
+        self._seed_hidden = None
+        self._seed_conf = None
+        self._round_appended = 0
+        if not ready and block_size > 2:
+            mx.eval(tok, h_prev)
+        n = 1 if block_size <= 2 else self._draft_count(conf, block_size)
+        tokens = [tok]
+        if n > 1:
+            skip = self._head_skip() if self._can_skip_head(sampler, greedy) else None
+            while len(tokens) < n:
+                h = self._forward(tok, h_prev)
+                self._round_appended += 1
+                lg, skip = self._logits_with_skip(h, skip)
+                tok = self._remap_skip(self._pick(lg, sampler, greedy), skip)
+                h_prev = self._next_hidden(h)
+                tokens.append(tok)
+        return tok if len(tokens) == 1 else mx.concatenate(tokens, axis=1)
 
     def _forward(
         self,

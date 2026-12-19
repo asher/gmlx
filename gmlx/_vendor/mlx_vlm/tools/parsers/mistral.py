@@ -28,6 +28,8 @@ def _scan_one_after_marker(text: str, pos: int) -> tuple[int, dict | list[dict]]
             args, end = _decoder.raw_decode(text, m.end())
         except json.JSONDecodeError:
             return None
+        if not isinstance(args, dict):
+            return None
         return end, dict(name=m.group(1), arguments=args)
 
     j = pos
@@ -102,16 +104,18 @@ def parse_tool_call(text: str, tools: Any | None = None):
         pos = end
         while pos < len(s) and s[pos].isspace():
             pos += 1
-    if calls_out and pos == len(s):
+    if calls_out:
         return calls_out[0] if len(calls_out) == 1 else calls_out
 
     m = _call_head_regex.search(s)
     if m is not None:
         try:
             args, _ = _decoder.raw_decode(s, m.end())
-            return dict(name=m.group(1), arguments=args)
         except json.JSONDecodeError as exc:
             raise ValueError(f"Could not parse tool call from: {text}") from exc
+        if isinstance(args, dict):
+            return dict(name=m.group(1), arguments=args)
+        raise ValueError(f"Could not parse tool call from: {text}")
 
     try:
         parsed = json.loads(s)

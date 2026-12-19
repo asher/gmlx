@@ -234,13 +234,40 @@ class Model(nn.Module):
                 (config.text_config.hidden_size,), dtype=mx.float32
             )
 
+    def _to_nhwc_single(self, arr: mx.array) -> mx.array:
+        arr = mx.array(arr) if not isinstance(arr, mx.array) else arr
+        if arr.ndim == 4 and arr.shape[0] == 1:
+            arr = arr.squeeze(0)
+        if arr.ndim != 3:
+            raise ValueError(
+                f"nemochonk_vl expected 3-D image tensor, found shape {arr.shape}"
+            )
+        ch = self.config.vision_config.num_channels
+        if arr.shape[0] == ch and arr.shape[-1] != ch:
+            arr = arr.transpose(1, 2, 0)
+        return arr
+
     def _encode_images(
         self, pixel_values: mx.array, image_sizes: Optional[Sequence]
     ) -> mx.array:
-        if isinstance(pixel_values, list):
-            pixel_values = mx.concatenate(
-                [mx.array(pv)[None, ...] for pv in pixel_values], axis=0
-            )
+        if isinstance(pixel_values, (list, tuple)):
+            imgs = [self._to_nhwc_single(pv) for pv in pixel_values]
+            if not imgs:
+                return mx.zeros(
+                    (0, self.config.text_config.hidden_size),
+                    dtype=self.multi_modal_projector.linear_2.weight.dtype,
+                )
+            if len({tuple(im.shape) for im in imgs}) > 1:
+                feats = []
+                for idx, im in enumerate(imgs):
+                    sz = (
+                        [image_sizes[idx]]
+                        if image_sizes is not None and idx < len(image_sizes)
+                        else [(int(im.shape[0]), int(im.shape[1]))]
+                    )
+                    feats.append(self._encode_images(im[None, ...], sz))
+                return mx.concatenate(feats, axis=0)
+            pixel_values = mx.stack(imgs, axis=0)
         if pixel_values.ndim == 3:
             pixel_values = pixel_values[None, ...]
         # Preprocessor emits NCHW [N, 3, H, W]; Conv2d expects NHWC [N, H, W, 3].
@@ -296,11 +323,11 @@ class Model(nn.Module):
         **kwargs,
     ) -> InputEmbeddingsFeatures:
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
-        if pixel_values is None:
+        image_features = kwargs.get("cached_image_features")
+        if pixel_values is None and image_features is None:
             return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
 
         image_sizes = kwargs.get("image_sizes")
-        image_features = kwargs.get("cached_image_features")
         if image_features is None:
             image_features = self._encode_images(pixel_values, image_sizes)
 
@@ -335,8 +362,14 @@ class Model(nn.Module):
         features = self.get_input_embeddings(
             input_ids, pixel_values, **kwargs
         )
+        lm_kwargs = {
+            k: kwargs[k]
+            for k in ("return_hidden", "return_shared_kv", "skip_logits")
+            if k in kwargs
+        }
         return self.language_model(
             input_ids,
             cache=cache,
             inputs_embeds=features.inputs_embeds,
+            **lm_kwargs,
         )

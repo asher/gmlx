@@ -25,12 +25,12 @@ Two execution paths share identical semantics:
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from gmlx.envflags import env_bool
 from gmlx.eval_guard import guard
 from gmlx.models.qwen35.gated_delta import (
     gated_delta_chunked,
@@ -64,8 +64,8 @@ _SOURCE = """
 
     threadgroup float outbuf[DV];
     threadgroup float red[SG];
-    const device float* st_in  = state_in  + (size_t)(n * DV) * DK;
-    device float*       st_out = state_out + (size_t)(n * DV) * DK;
+    const device float* st_in  = state_in  + (size_t)n * (size_t)DV * (size_t)DK;
+    device float*       st_out = state_out + (size_t)n * (size_t)DV * (size_t)DK;
 
     __ROWS_DECL__
 
@@ -81,8 +81,8 @@ _SOURCE = """
                 for (int j = 0; j < NS; ++j) {
                     int m = t - NS + j;
                     float vq = (m < 0)
-                        ? float(conv_in[(b * NS + NS + m) * C_all + cq])
-                        : float(xq[(b * NT + m) * Cq + cq]);
+                        ? float(conv_in[(int(b) * NS + NS + m) * C_all + cq])
+                        : float(xq[(int(b) * NT + m) * Cq + cq]);
                     aq = fma(float(conv_w[cq * KW + j]), vq, aq);
                 }
                 aq = fma(float(conv_w[cq * KW + NS]),
@@ -124,8 +124,8 @@ _SOURCE = """
                     for (int j = 0; j < NS; ++j) {
                         int m = t - NS + j;
                         float vk = (m < 0)
-                            ? float(conv_in[(b * NS + NS + m) * C_all + ck_all])
-                            : float(xk[(b * NT + m) * Ck + ck_loc]);
+                            ? float(conv_in[(int(b) * NS + NS + m) * C_all + ck_all])
+                            : float(xk[(int(b) * NT + m) * Ck + ck_loc]);
                         ak = fma(float(conv_w[ck_all * KW + j]), vk, ak);
                     }
                     ak = fma(float(conv_w[ck_all * KW + NS]),
@@ -150,8 +150,8 @@ _SOURCE = """
                 for (int j = 0; j < NS; ++j) {
                     int m = t - NS + j;
                     float vv = (m < 0)
-                        ? float(conv_in[(b * NS + NS + m) * C_all + cv_all])
-                        : float(xv[(b * NT + m) * Cv + cv_loc]);
+                        ? float(conv_in[(int(b) * NS + NS + m) * C_all + cv_all])
+                        : float(xv[(int(b) * NT + m) * Cv + cv_loc]);
                     a = fma(float(conv_w[cv_all * KW + j]), vv, a);
                 }
                 a = fma(float(conv_w[cv_all * KW + NS]),
@@ -170,46 +170,97 @@ _SOURCE = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // ---- per-head RMSNorm over DV, scaled by ssm_norm ------------
-        float ss = 0.0f;
-        for (int dv = int(tid); dv < DV; dv += 32 * SG) {
-            ss = fma(outbuf[dv], outbuf[dv], ss);
-        }
-        ss = simd_sum(ss);
-        if (lane == 0) red[sg] = ss;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float tot = 0.0f;
-        for (int i = 0; i < SG; ++i) tot += red[i];
-        float of = metal::precise::rsqrt(tot / float(DV) + norm_eps);
-        for (int dv = int(tid); dv < DV; dv += 32 * SG) {
-            int cg = int(h) * DV + dv;
-            y[(b * NT + t) * (H * DV) + cg] =
-                OutT(outbuf[dv] * of * float(ssm_norm[cg]));
+        constexpr int DV_SG = (DV + 31) / 32;
+        constexpr int NORM_SG = (SG < DV_SG) ? SG : DV_SG;
+        if (int(sg) < NORM_SG) {
+            float ss = 0.0f;
+            for (int dv = int(tid); dv < DV; dv += 32 * NORM_SG) {
+                ss = fma(outbuf[dv], outbuf[dv], ss);
+            }
+            ss = simd_sum(ss);
+            if (lane == 0) red[sg] = ss;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(sg) < NORM_SG) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < NORM_SG; ++i) tot += red[i];
+            float of = metal::precise::rsqrt(tot / float(DV) + norm_eps);
+            for (int dv = int(tid); dv < DV; dv += 32 * NORM_SG) {
+                int cg = int(h) * DV + dv;
+                y[(b * NT + t) * (H * DV) + cg] =
+                    OutT(outbuf[dv] * of * float(ssm_norm[cg]));
+            }
+        }
+        if (NT > 1 && t + 1 < NT) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     __ROWS_STORE__
 
     // ---- conv tails after the NT-token block -------------------------
-    if (sg == 0) {
+    if (SG >= 1 + 2 * R) {
+        if (sg == 0) {
+            for (int i = 0; i < NPT; ++i) {
+                int dk = int(lane) * NPT + i;
+                if (dk < DK) {
+                    int cq = int(h) * DK + dk;
+                    for (int j = 0; j < NS; ++j) {
+                        int m = NT - NS + j;
+                        conv_out[(int(b) * NS + j) * C_all + cq] = (m < 0)
+                            ? conv_in[(int(b) * NS + NS + m) * C_all + cq]
+                            : xq[(int(b) * NT + m) * Cq + cq];
+                    }
+                }
+            }
+        } else if (int(sg) <= R) {
+            int u = int(sg) - 1;
+            for (int i = 0; i < NPT; ++i) {
+                int dk = int(lane) * NPT + i;
+                if (dk < DK) {
+                    int ck_loc = (u * H + int(h)) * DK + dk;
+                    int ck_all = Cq + ck_loc;
+                    for (int j = 0; j < NS; ++j) {
+                        int m = NT - NS + j;
+                        conv_out[(int(b) * NS + j) * C_all + ck_all] = (m < 0)
+                            ? conv_in[(int(b) * NS + NS + m) * C_all + ck_all]
+                            : xk[(int(b) * NT + m) * Ck + ck_loc];
+                    }
+                }
+            }
+        } else if (int(sg) <= 2 * R) {
+            int u = int(sg) - 1 - R;
+            for (int dv = int(lane); dv < DV; dv += 32) {
+                int cv_loc = (u * H + int(h)) * DV + dv;
+                int cv_all = Cq + Ck + cv_loc;
+                for (int j = 0; j < NS; ++j) {
+                    int m = NT - NS + j;
+                    conv_out[(int(b) * NS + j) * C_all + cv_all] = (m < 0)
+                        ? conv_in[(int(b) * NS + NS + m) * C_all + cv_all]
+                        : xv[(int(b) * NT + m) * Cv + cv_loc];
+                }
+            }
+        }
+    } else if (sg == 0) {
         for (int i = 0; i < NPT; ++i) {
             int dk = int(lane) * NPT + i;
             if (dk < DK) {
                 int cq = int(h) * DK + dk;
                 for (int j = 0; j < NS; ++j) {
                     int m = NT - NS + j;
-                    conv_out[(b * NS + j) * C_all + cq] = (m < 0)
-                        ? conv_in[(b * NS + NS + m) * C_all + cq]
-                        : xq[(b * NT + m) * Cq + cq];
+                    conv_out[(int(b) * NS + j) * C_all + cq] = (m < 0)
+                        ? conv_in[(int(b) * NS + NS + m) * C_all + cq]
+                        : xq[(int(b) * NT + m) * Cq + cq];
                 }
                 for (int u = 0; u < R; ++u) {
                     int ck_loc = (u * H + int(h)) * DK + dk;
                     int ck_all = Cq + ck_loc;
                     for (int j = 0; j < NS; ++j) {
                         int m = NT - NS + j;
-                        conv_out[(b * NS + j) * C_all + ck_all] = (m < 0)
-                            ? conv_in[(b * NS + NS + m) * C_all + ck_all]
-                            : xk[(b * NT + m) * Ck + ck_loc];
+                        conv_out[(int(b) * NS + j) * C_all + ck_all] = (m < 0)
+                            ? conv_in[(int(b) * NS + NS + m) * C_all + ck_all]
+                            : xk[(int(b) * NT + m) * Ck + ck_loc];
                     }
                 }
             }
@@ -220,9 +271,9 @@ _SOURCE = """
                 int cv_all = Cq + Ck + cv_loc;
                 for (int j = 0; j < NS; ++j) {
                     int m = NT - NS + j;
-                    conv_out[(b * NS + j) * C_all + cv_all] = (m < 0)
-                        ? conv_in[(b * NS + NS + m) * C_all + cv_all]
-                        : xv[(b * NT + m) * Cv + cv_loc];
+                    conv_out[(int(b) * NS + j) * C_all + cv_all] = (m < 0)
+                        ? conv_in[(int(b) * NS + NS + m) * C_all + cv_all]
+                        : xv[(int(b) * NT + m) * Cv + cv_loc];
                 }
             }
         }
@@ -302,6 +353,22 @@ _SCALAR = {
 
 _KERNELS: dict[bool, object] = {}
 _SG_FIT: dict = {}
+_PARAMS_CACHE: dict[tuple[float, float, float, float], mx.array] = {}
+
+
+def _params_arr(
+    decay_min: float, q_scale: float, l2_eps: float, norm_eps: float
+) -> mx.array:
+    key = (decay_min, q_scale, l2_eps, norm_eps)
+    arr = _PARAMS_CACHE.get(key)
+    if arr is None:
+        arr = _PARAMS_CACHE[key] = mx.array(key, dtype=mx.float32)
+    return arr
+
+
+def _gdp_fused_enabled() -> bool:
+    v = os.environ.get("GMLX_GDP_FUSED")
+    return v is None or v.strip().lower() not in ("0", "false", "no", "off")
 
 
 def _kernel(vec: bool):
@@ -386,8 +453,8 @@ def _launches(vec, sg, B, H, DK, DV, R, KW, dtype, norm_dt, nts) -> bool:
 
 
 def sg_for(dtype, norm_dt, B, H, DK, DV, R, KW, max_nt: int = _PROBE_NT):
-    """Widest simdgroup count this GPU launches for ``(DK, DV, R, KW)``."""
-    key = (str(dtype), str(norm_dt), B, H, DK, DV, R, KW)
+    """Widest simdgroup count this GPU launches for ``(DK, DV, R, KW, max_nt)``."""
+    key = (str(dtype), str(norm_dt), B, H, DK, DV, R, KW, max_nt)
     if key in _SG_FIT:
         return _SG_FIT[key]
     from gmlx.load.dtypes import gpu_arch_gen
@@ -424,9 +491,11 @@ def fused_ok(
     norm_dtype: mx.Dtype,
 ) -> bool:
     if (
-        not env_bool("GMLX_GDP_FUSED", True)
+        not _gdp_fused_enabled()
         or cache is None
         or mask is not None
+        or x.shape[0] < 1
+        or x.shape[1] < 1
         or x.shape[1] > max_t
         or getattr(cache, "lengths", None) is not None
         or mx.default_device() != mx.gpu
@@ -491,8 +560,20 @@ def gdp_decode_fused_block(
         conv_state = conv_state.astype(dtype)
     if ssm_state is None:
         ssm_state = mx.zeros((B, H, DV, DK), dtype=mx.float32)
+    elif ssm_state.dtype != mx.float32:
+        ssm_state = ssm_state.astype(mx.float32)
+    if xk.dtype != dtype:
+        xk = xk.astype(dtype)
+    if xv.dtype != dtype:
+        xv = xv.astype(dtype)
+    if alpha.dtype != dtype:
+        alpha = alpha.astype(dtype)
+    if b_logit.dtype != dtype:
+        b_logit = b_logit.astype(dtype)
+    if gate.dtype != dtype:
+        gate = gate.astype(dtype)
     sg = sg_for(dtype, ssm_norm.dtype, B, H, DK, DV, R, KW)
-    params = mx.array([decay_min, q_scale, l2_eps, norm_eps], dtype=mx.float32)
+    params = _params_arr(decay_min, q_scale, l2_eps, norm_eps)
     cw = conv_w if conv_w.dtype == dtype else conv_w.astype(dtype)
     return _dispatch(
         DK == 128,
@@ -548,6 +629,8 @@ def gdp_scan(
     beta: mx.array,
     state: Optional[mx.array],
     mask: Optional[mx.array] = None,
+    *,
+    training: bool = False,
 ) -> Tuple[mx.array, mx.array]:
     """Run Gated DeltaProduct over ``T`` tokens by unfolding ``R`` substeps.
 
@@ -588,7 +671,11 @@ def gdp_scan(
     if mask is not None:
         mask_flat = mx.repeat(mask[:, :, None], R, axis=2).reshape(B, T * R)
 
-    on_gpu = mx.default_device() == mx.gpu and mx.metal.is_available()
+    on_gpu = (
+        not training
+        and mx.default_device() == mx.gpu
+        and mx.metal.is_available()
+    )
     if (
         on_gpu
         and mask_flat is None
@@ -598,7 +685,7 @@ def gdp_scan(
         y_flat, new_state = gdn_scan.scan_staged(
             q_pad, k_flat, v_flat, g_mult, beta_flat, state, tiled=False
         )
-    elif on_gpu and DK % 32 == 0 and (DK // 32) <= 32:
+    elif on_gpu and DK > 0 and DK % 32 == 0 and (DK // 32) <= 32:
         y_flat, new_state = gated_delta_kernel(
             q_pad, k_flat, v_flat, g_mult, beta_flat, state, mask=mask_flat
         )

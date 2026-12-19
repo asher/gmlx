@@ -10,7 +10,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Mistral NemoChonk (`nemochonk`, NemoChonk-Nano-95B-A7B-Preview) text GGUFs
   run, with image input through their `--mmproj` and speculative decoding from
-  the file's MTP head.
+  the file's MTP head or a companion `mtp-*.gguf` sidecar.
 - DeepSeek-V4.1 DSpark speculative decoding for single, batched (up to 3
   requests) and VLM text-only turns.
 - Opt-in typical speculative acceptance (`--typical-accept`, off by default)

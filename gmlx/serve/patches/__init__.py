@@ -287,6 +287,8 @@ def install_server_patches(cfg, *, reload_fn=None) -> None:
     # it found at install time.
     from gmlx.cache.apc_qsa import install_qsa_apc_support
     install_qsa_apc_support()
+    from gmlx.models.nemochonk.cache import install_nemochonk_apc_support
+    install_nemochonk_apc_support()
     # Media guard reads config-declared media ids (expanded image blocks).
     from gmlx.cache.apc_media import install_media_token_ids
     install_media_token_ids()

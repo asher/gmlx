@@ -789,6 +789,7 @@ FAMILY_ROWS = {
     "hy3": FamilyRow(("<think:opensource>", "</think:opensource>")),
     "hy4": FamilyRow(("<think:6124c78e>", "</think:6124c78e>")),
     "hy4-flash": FamilyRow(("<think:6124c78e>", "</think:6124c78e>")),
+    "nemochonk": FamilyRow(("[THINK]", "[/THINK]")),
 }
 _ECHO = "{{ messages[-1]['content'] }}"
 

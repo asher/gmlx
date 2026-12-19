@@ -5222,18 +5222,26 @@ def _synth_nemochonk(meta, shapes, config: dict) -> None:
         config["ssm_decay_min"] = 0.0 if decay_min is None else float(decay_min)
         r_hh = 3
         k_shape = shapes.get(f"blk.{ssm_layers[0]}.attn_k.weight")
-        if k_shape is not None and len(k_shape) == 2:
-            out_dim = int(k_shape[1])
-            denom = n_group * d_state
-            if denom <= 0 or out_dim % denom != 0:
-                raise ValueError(
-                    f"nemochonk synth: blk.{ssm_layers[0]}.attn_k.weight "
-                    f"output dim {out_dim} is not divisible by "
-                    f"ssm_n_group * ssm_state_size ({denom})")
-            r_hh = out_dim // denom
+        if k_shape is not None:
+            k_eff = list(k_shape)
+            while len(k_eff) > 1 and k_eff[-1] == 1:
+                k_eff.pop()
+            if len(k_eff) == 2:
+                out_dim = int(k_eff[1])
+                denom = n_group * d_state
+                if denom <= 0 or out_dim % denom != 0:
+                    raise ValueError(
+                        f"nemochonk synth: blk.{ssm_layers[0]}.attn_k.weight "
+                        f"output dim {out_dim} is not divisible by "
+                        f"ssm_n_group * ssm_state_size ({denom})")
+                r_hh = out_dim // denom
         config["ssm_householder_count"] = r_hh
 
     hc_count = int(req(_read_int, "hyper_connection.count"))
+    if hc_count != 3:
+        raise ValueError(
+            f"nemochonk synth: hyper_connection.count={hc_count} is not supported "
+            "(expected 3)")
     config["hyper_connection_count"] = hc_count
 
     if not shapes:
@@ -5241,8 +5249,11 @@ def _synth_nemochonk(meta, shapes, config: dict) -> None:
         config["tie_word_embeddings"] = False
     if "vocab_size" not in config:
         out_shape = shapes.get("output.weight")
-        if out_shape is not None and len(out_shape) == 2:
-            config["vocab_size"] = int(out_shape[1])
+        out_eff = list(out_shape) if out_shape is not None else []
+        while len(out_eff) > 1 and out_eff[-1] == 1:
+            out_eff.pop()
+        if len(out_eff) == 2:
+            config["vocab_size"] = int(out_eff[1])
         else:
             v_kv = _read_int(meta, key("vocab_size"))
             if v_kv is not None:

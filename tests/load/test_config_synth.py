@@ -4095,7 +4095,7 @@ def _nemochonk_meta() -> dict:
         f"{arch}.ssm.state_size": 8,
         f"{arch}.ssm.time_step_rank": 2,
         f"{arch}.ssm.inner_size": 32,
-        f"{arch}.ssm.decay_min": 0.001,
+        f"{arch}.ssm.decay_min": -20.0,
         f"{arch}.hyper_connection.count": 3,
         "tokenizer.ggml.tokens": ["t"] * VOCAB,
     }
@@ -4132,9 +4132,24 @@ def test_nemochonk_synth_fields():
     assert c["ssm_conv_kernel"] == 4 and c["ssm_n_group"] == 2
     assert c["ssm_state_size"] == 8 and c["ssm_time_step_rank"] == 2
     assert c["ssm_inner_size"] == 32 and c["ssm_householder_count"] == 3
-    assert abs(c["ssm_decay_min"] - 0.001) < 1e-9
+    assert abs(c["ssm_decay_min"] - (-20.0)) < 1e-9
     assert c["hyper_connection_count"] == 3
     assert c["tie_word_embeddings"] is False
+
+    # 4-D GGML-padded tensor shapes (Unsloth header-only scan) still resolve
+    # ssm_householder_count and vocab_size from output.weight.
+    m_4d = _nemochonk_meta()
+    del m_4d["nemochonk.vocab_size"]
+    del m_4d["tokenizer.ggml.tokens"]
+    shapes_4d = {
+        "token_embd.weight": [32, VOCAB, 1, 1],
+        "output.weight": [32, VOCAB, 1, 1],
+        "blk.0.attn_k.weight": [32, 2 * 2 * 8, 1, 1],
+        "blk.4.ffn_pre_exp_norm.weight": [32, 1, 1, 1],
+    }
+    c_4d = synthesize_config(m_4d, tensor_shapes=shapes_4d)
+    assert c_4d["ssm_householder_count"] == 2
+    assert c_4d["vocab_size"] == VOCAB
 
 
 def test_nemochonk_synth_instantiates():
@@ -4176,6 +4191,7 @@ def test_nemochonk_synth_requires(key):
     ("attention.head_count_kv", [0, 0, 1], "entries for 4 trunk layers"),
     ("expert_gating_func", 1, "sigmoid"),
     ("router_bias_space", "prob", "router_bias_space"),
+    ("hyper_connection.count", 4, "expected 3"),
 ])
 def test_nemochonk_synth_refusals(key, value, match):
     m = _nemochonk_meta()

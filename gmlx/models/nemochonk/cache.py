@@ -312,10 +312,13 @@ class NemochonkAttnCache(_BaseCache):
 
     def trim(self, n: int) -> int:
         self._tail_own = None
-        n = min(self.offset, int(n))
+        n = max(0, min(self.offset, int(n)))
         self.offset -= n
         self._tl = max(0, self._tl - n)
         return n
+
+    def memory_profile(self):
+        return None
 
     def make_mask(self, N: int, return_array: bool = False, window_size: Optional[int] = None, **kwargs):
         from gmlx._vendor.mlx_lm.models.cache import create_causal_mask
@@ -416,7 +419,7 @@ class BatchNemochonkAttnCache(_BaseCache):
             and hasattr(_kva._kq, "kv_append_batch")
             and mx.default_device() == mx.gpu
             and L <= 8
-            and all(r._kb is not None for r in self.rows)
+            and all(r._kb is not None and L <= r._tail_cap for r in self.rows)
         )
         if can_batch_tail:
             for r in self.rows:
@@ -465,7 +468,7 @@ class BatchNemochonkAttnCache(_BaseCache):
         return True
 
     def trim(self, n: int) -> int:
-        n = min([int(n)] + [r.offset for r in self.rows])
+        n = max(0, min([int(n)] + [r.offset for r in self.rows]))
         for r in self.rows:
             r.trim(n)
         return n
@@ -564,23 +567,36 @@ def install_nemochonk_apc_support() -> None:
         ik = read_tensor(path, data_start, ik_ent)
         if ik is None:
             return None
-        loaded = [ik]
+        try:
+            off = int(metadata.get(f"{prefix}_offset", "-1"))
+        except (TypeError, ValueError):
+            off = -1
         k_ent = tensor_entries.get(f"{prefix}_k")
         v_ent = tensor_entries.get(f"{prefix}_v")
+        k = v = None
         if k_ent is not None and v_ent is not None:
             k = read_tensor(path, data_start, k_ent)
             v = read_tensor(path, data_start, v_ent)
             if k is None or v is None:
                 return None
-            out.keys, out.values = k, v
-            loaded.extend([k, v])
-        out.ik = ik
-        try:
-            off = int(metadata.get(f"{prefix}_offset", "-1"))
-        except (TypeError, ValueError):
-            off = -1
         if off < 0:
-            off = int(out.keys.shape[2]) if out.keys is not None else int(ik.shape[1])
+            off = int(k.shape[2]) if k is not None else int(ik.shape[1])
+        if prefix_len is not None:
+            keep = max(0, min(off, int(prefix_len)))
+            ik = ik[:, :keep, :]
+            if k is not None and v is not None:
+                k = k[..., :keep, :]
+                v = v[..., :keep, :]
+            off = keep
+        out._ib = mx.contiguous(ik)
+        loaded = [out._ib]
+        if k is not None and v is not None:
+            out._kb = mx.contiguous(k)
+            out._vb = mx.contiguous(v)
+            loaded.extend([out._kb, out._vb])
+        out._kt = out._vt = out._it = None
+        out._tl = 0
+        out._tail_own = None
         out.offset = off
         eval_targets.extend(loaded)
         return out

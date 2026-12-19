@@ -2450,6 +2450,7 @@ def _synthesize_nemochonk_vlm_config(
         "num_attention_heads": head_count,
         "image_size": image_size,
         "patch_size": patch_size,
+        "spatial_merge_size": merge,
         "num_channels": 3,
         "rope_theta": rope_theta,
     }
@@ -4479,11 +4480,10 @@ def _synthesize_pixtral_processor(tokenizer, mm_meta: dict):
     Wraps mlx-vlm's ``PixtralProcessor`` (it owns the ``[IMG]`` grid expansion +
     ``[IMG_BREAK]``/``[IMG_END]`` insertion, keyed off the tokenizer's own token
     ids) around a torch-free image processor. Pixel normalization
-    (``image_mean``/``image_std``) and ``patch_size`` come from the mmproj's
-    ``clip.vision.*`` metadata; the longest-edge resize bound (1024) is a Pixtral
-    arch constant (llama.cpp clip.cpp). ``spatial_merge_size`` is 1 - Pixtral
-    emits one token per patch (no merge), so the grid math uses ``patch_size``
-    alone. The marker token ids ride on the GGUF-synthesized tokenizer."""
+    (``image_mean``/``image_std``), ``patch_size`` and ``spatial_merge_size``
+    come from the mmproj's ``clip.vision.*`` metadata; ``spatial_merge_size``
+    defaults to 1 when omitted. The marker token ids ride on the
+    GGUF-synthesized tokenizer."""
     from gmlx._vendor.mlx_vlm.models.pixtral.processing_pixtral import PixtralProcessor
 
     patch_size = _mm_int(mm_meta, "clip.vision.patch_size")

@@ -119,6 +119,7 @@ projector and architecture that it found. gmlx supports these families:
 | Hy4 | `hy_v4_vl` with `hy_v4` | Hy4 | Each image becomes at most 5,120 tokens. It is larger than RAM on most Macs, so its experts stream from disk. |
 | DeepSeek-V4-Flash-Vision-Exp | `deepseek4v` with `deepseek4` | The unsloth UD builds | |
 | DeepSeek-V4.1-Flash-Vision | `deepseek4-vision` or `deepseek41v` with `deepseek41` | The antirez encoder GGUF, the unsloth DeepSeek-V4.1-Flash-1017 and -1214 companions | unsloth puts the companion above the quant folders, and a folder scan pairs it with each quant. `--mmproj` works too. |
+| Mistral NemoChonk | `pixtral` with `nemochonk` | NemoChonk-Nano-95B-A7B-Preview | Pairs with its BF16 Pixtral mmproj beside the model or above the quant folders. `--mmproj` works too. |
 
 Qwen2-VL and Qwen2.5-VL companions, with the projector `qwen2vl_merger`,
 are not supported, and the load fails with a message that names the
