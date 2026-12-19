@@ -3366,12 +3366,12 @@
     "quant": "UD-Q2_K_XL",
     "hardware": "Apple M5 Ultra, 256 GB unified memory (Mac Studio)",
     "builds": {
-      "gmlx": "0.5.13+aecb3cf73",
-      "gmlx_c1_and_plain_batch": "0.5.13+689c5ebb7",
-      "mlx-kquant": "0.6.0+25022e1",
+      "gmlx": "0.5.13+0ffc75329",
+      "gmlx_cold_prefill": "0.5.13+aecb3cf73",
+      "mlx-kquant": "0.6.0+7bbe4cc",
       "mlx": "0.32.5"
     },
-    "measured": "2026-12-17",
+    "measured": "2026-12-18",
     "files": {
       "gguf": "DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf",
       "source": "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
@@ -3627,12 +3627,12 @@
                 "depth": 1024,
                 "depth_label": "1k",
                 "prompt_tokens": 1095,
-                "c1_rec_tps": 63.0,
+                "c1_rec_tps": 65.1,
                 "n_rec": 10,
                 "range": {
                   "c1_rec_tps": [
-                    62.7,
-                    63.2
+                    64.8,
+                    65.3
                   ]
                 }
               },
@@ -3640,12 +3640,12 @@
                 "depth": 65536,
                 "depth_label": "64k",
                 "prompt_tokens": 73576,
-                "c1_rec_tps": 61.3,
+                "c1_rec_tps": 63.2,
                 "n_rec": 10,
                 "range": {
                   "c1_rec_tps": [
-                    61.1,
-                    61.4
+                    62.9,
+                    63.4
                   ]
                 }
               },
@@ -3653,12 +3653,12 @@
                 "depth": 131072,
                 "depth_label": "128k",
                 "prompt_tokens": 149141,
-                "c1_rec_tps": 60.0,
+                "c1_rec_tps": 61.9,
                 "n_rec": 10,
                 "range": {
                   "c1_rec_tps": [
-                    59.7,
-                    60.2
+                    61.6,
+                    62.2
                   ]
                 }
               }
@@ -3668,12 +3668,12 @@
                 74,
                 86
               ],
-              "c1_rec_tps": 65.1,
+              "c1_rec_tps": 67.7,
               "n_rec": 10,
               "range": {
                 "c1_rec_tps": [
-                  64.9,
-                  65.4
+                  67.4,
+                  67.9
                 ]
               }
             }
@@ -3686,67 +3686,67 @@
                 "depth": 1024,
                 "depth_label": "1k",
                 "prompt_tokens": 1080,
-                "c1_rec_tps": 97.3,
+                "c1_rec_tps": 95.4,
                 "n_rec": 10,
                 "range": {
                   "c1_rec_tps": [
-                    87.0,
-                    113.1
+                    87.4,
+                    107.7
                   ],
                   "c1_greedy_tps": [
-                    94.3,
-                    120.7
+                    89.7,
+                    114.9
                   ]
                 },
-                "c1_rec_accept": 1.86,
-                "c1_greedy_tps": 104.1,
+                "c1_rec_accept": 1.71,
+                "c1_greedy_tps": 98.6,
                 "n_greedy": 6,
-                "c1_greedy_accept": 2.03,
-                "lift_vs_plain_pct": 54.5
+                "c1_greedy_accept": 1.77,
+                "lift_vs_plain_pct": 46.6
               },
               {
                 "depth": 65536,
                 "depth_label": "64k",
                 "prompt_tokens": 72560,
-                "c1_rec_tps": 98.3,
+                "c1_rec_tps": 94.8,
                 "n_rec": 10,
                 "range": {
                   "c1_rec_tps": [
-                    85.5,
-                    104.5
+                    83.3,
+                    106.2
                   ],
                   "c1_greedy_tps": [
-                    92.3,
-                    106.5
+                    98.9,
+                    106.7
                   ]
                 },
-                "c1_rec_accept": 1.86,
-                "c1_greedy_tps": 100.6,
+                "c1_rec_accept": 1.78,
+                "c1_greedy_tps": 104.3,
                 "n_greedy": 4,
-                "c1_greedy_accept": 1.92,
-                "lift_vs_plain_pct": 60.5
+                "c1_greedy_accept": 1.95,
+                "lift_vs_plain_pct": 50.0
               },
               {
                 "depth": 131072,
                 "depth_label": "128k",
                 "prompt_tokens": 147109,
-                "c1_rec_tps": 92.5,
+                "c1_rec_tps": 96.2,
                 "n_rec": 10,
                 "range": {
                   "c1_rec_tps": [
-                    82.6,
-                    102.3
+                    79.5,
+                    114.2
                   ],
                   "c1_greedy_tps": [
-                    93.0,
-                    114.5
+                    90.6,
+                    97.8
                   ]
                 },
-                "c1_rec_accept": 1.79,
-                "c1_greedy_tps": 99.4,
+                "c1_rec_accept": 1.85,
+                "c1_greedy_tps": 94.8,
                 "n_greedy": 4,
-                "c1_greedy_accept": 1.97,
-                "lift_vs_plain_pct": 54.1
+                "c1_greedy_accept": 1.65,
+                "lift_vs_plain_pct": 55.5
               }
             ],
             "short_general": {
@@ -3754,15 +3754,15 @@
                 73,
                 85
               ],
-              "c1_rec_tps": 94.4,
+              "c1_rec_tps": 102.1,
               "n_rec": 10,
               "range": {
                 "c1_rec_tps": [
-                  84.5,
-                  115.8
+                  80.4,
+                  113.9
                 ]
               },
-              "c1_rec_accept": 1.79
+              "c1_rec_accept": 1.73
             }
           },
           "DSpark (opt-in)": {
@@ -3773,49 +3773,49 @@
                 "depth": 1024,
                 "depth_label": "1k",
                 "prompt_tokens": 1125,
-                "c1_rec_tps": 107.4,
+                "c1_rec_tps": 109.6,
                 "n_rec": 10,
                 "range": {
                   "c1_rec_tps": [
-                    91.3,
-                    121.8
+                    101.9,
+                    119.9
                   ]
                 },
-                "c1_rec_accept": 2.12,
-                "lift_vs_plain_pct": 70.4,
-                "lift_vs_default_pct": 10.3
+                "c1_rec_accept": 2.2,
+                "lift_vs_plain_pct": 68.6,
+                "lift_vs_default_pct": 15.0
               },
               {
                 "depth": 65536,
                 "depth_label": "64k",
                 "prompt_tokens": 75608,
-                "c1_rec_tps": 111.5,
+                "c1_rec_tps": 112.3,
                 "n_rec": 10,
                 "range": {
                   "c1_rec_tps": [
-                    97.6,
-                    125.2
+                    101.3,
+                    126.1
                   ]
                 },
-                "c1_rec_accept": 2.3,
-                "lift_vs_plain_pct": 82.0,
-                "lift_vs_default_pct": 13.4
+                "c1_rec_accept": 2.37,
+                "lift_vs_plain_pct": 77.7,
+                "lift_vs_default_pct": 18.4
               },
               {
                 "depth": 131072,
                 "depth_label": "128k",
                 "prompt_tokens": 153205,
-                "c1_rec_tps": 111.6,
+                "c1_rec_tps": 110.0,
                 "n_rec": 10,
                 "range": {
                   "c1_rec_tps": [
-                    92.0,
-                    121.8
+                    102.9,
+                    124.8
                   ]
                 },
                 "c1_rec_accept": 2.3,
-                "lift_vs_plain_pct": 86.1,
-                "lift_vs_default_pct": 20.7
+                "lift_vs_plain_pct": 77.7,
+                "lift_vs_default_pct": 14.3
               }
             ],
             "short_general": {
@@ -3823,15 +3823,15 @@
                 76,
                 88
               ],
-              "c1_rec_tps": 110.3,
+              "c1_rec_tps": 105.2,
               "n_rec": 10,
               "range": {
                 "c1_rec_tps": [
-                  87.1,
-                  131.3
+                  92.8,
+                  155.6
                 ]
               },
-              "c1_rec_accept": 2.2
+              "c1_rec_accept": 2.09
             }
           }
         }
@@ -3853,16 +3853,16 @@
                 "depth": 1024,
                 "depth_label": "1k",
                 "prompt_tokens": 1101,
-                "settled_tps": 93.5,
-                "peak_1s_tps": 96.8,
+                "settled_tps": 96.3,
+                "peak_1s_tps": 100.3,
                 "range": {
                   "settled_tps": [
-                    93.2,
-                    93.8
+                    96.2,
+                    96.3
                   ],
                   "peak_1s_tps": [
-                    96.4,
-                    97.2
+                    100.2,
+                    100.4
                   ]
                 }
               },
@@ -3870,16 +3870,16 @@
                 "depth": 65536,
                 "depth_label": "64k",
                 "prompt_tokens": 73582,
-                "settled_tps": 86.9,
-                "peak_1s_tps": 90.1,
+                "settled_tps": 88.5,
+                "peak_1s_tps": 92.8,
                 "range": {
                   "settled_tps": [
-                    86.9,
-                    87.0
+                    88.1,
+                    88.9
                   ],
                   "peak_1s_tps": [
-                    90.0,
-                    90.2
+                    92.2,
+                    93.5
                   ]
                 }
               },
@@ -3887,16 +3887,16 @@
                 "depth": 131072,
                 "depth_label": "128k",
                 "prompt_tokens": 149147,
-                "settled_tps": 81.3,
-                "peak_1s_tps": 84.5,
+                "settled_tps": 83.1,
+                "peak_1s_tps": 87.4,
                 "range": {
                   "settled_tps": [
-                    81.2,
-                    81.5
+                    82.9,
+                    83.2
                   ],
                   "peak_1s_tps": [
-                    84.3,
-                    84.7
+                    87.2,
+                    87.7
                   ]
                 }
               }
@@ -3910,16 +3910,16 @@
                 "depth": 1024,
                 "depth_label": "1k",
                 "prompt_tokens": 1101,
-                "settled_tps": 142.1,
-                "peak_1s_tps": 150.1,
+                "settled_tps": 144.0,
+                "peak_1s_tps": 153.3,
                 "range": {
                   "settled_tps": [
-                    141.9,
-                    142.3
+                    143.6,
+                    144.4
                   ],
                   "peak_1s_tps": [
-                    148.1,
-                    152.1
+                    153.1,
+                    153.5
                   ]
                 }
               },
@@ -3927,15 +3927,15 @@
                 "depth": 65536,
                 "depth_label": "64k",
                 "prompt_tokens": 73582,
-                "settled_tps": 127.0,
-                "peak_1s_tps": 134.7,
+                "settled_tps": 128.1,
+                "peak_1s_tps": 136.3,
                 "range": {
                   "settled_tps": [
-                    126.5,
-                    127.4
+                    127.7,
+                    128.4
                   ],
                   "peak_1s_tps": [
-                    133.0,
+                    136.1,
                     136.4
                   ]
                 }
@@ -3944,16 +3944,16 @@
                 "depth": 131072,
                 "depth_label": "128k",
                 "prompt_tokens": 149147,
-                "settled_tps": 115.0,
-                "peak_1s_tps": 120.2,
+                "settled_tps": 115.6,
+                "peak_1s_tps": 124.2,
                 "range": {
                   "settled_tps": [
-                    114.8,
-                    115.2
+                    115.2,
+                    116.0
                   ],
                   "peak_1s_tps": [
-                    120.1,
-                    120.4
+                    124.1,
+                    124.4
                   ]
                 }
               }
@@ -3967,16 +3967,16 @@
                 "depth": 1024,
                 "depth_label": "1k",
                 "prompt_tokens": 1100,
-                "settled_tps": 215.2,
-                "peak_1s_tps": 232.0,
+                "settled_tps": 218.8,
+                "peak_1s_tps": 233.8,
                 "range": {
                   "settled_tps": [
-                    214.8,
-                    215.7
+                    218.2,
+                    219.3
                   ],
                   "peak_1s_tps": [
-                    232.0,
-                    232.0
+                    233.3,
+                    234.3
                   ]
                 }
               },
@@ -3984,12 +3984,12 @@
                 "depth": 65536,
                 "depth_label": "64k",
                 "prompt_tokens": 73581,
-                "settled_tps": 183.3,
+                "settled_tps": 186.4,
                 "peak_1s_tps": 200.2,
                 "range": {
                   "settled_tps": [
-                    183.1,
-                    183.5
+                    185.7,
+                    187.1
                   ],
                   "peak_1s_tps": [
                     200.0,
@@ -4001,16 +4001,16 @@
                 "depth": 131072,
                 "depth_label": "128k",
                 "prompt_tokens": 149146,
-                "settled_tps": 152.6,
-                "peak_1s_tps": 168.0,
+                "settled_tps": 158.4,
+                "peak_1s_tps": 176.1,
                 "range": {
                   "settled_tps": [
-                    152.6,
-                    152.6
+                    157.6,
+                    159.3
                   ],
                   "peak_1s_tps": [
-                    168.0,
-                    168.0
+                    176.0,
+                    176.2
                   ]
                 }
               }
@@ -4035,56 +4035,56 @@
               {
                 "depth": 1024,
                 "depth_label": "1k",
-                "prompt_tokens": 1116,
-                "settled_tps": 105.3,
-                "peak_1s_tps": 127.6,
+                "prompt_tokens": 1086,
+                "settled_tps": 102.2,
+                "peak_1s_tps": 121.5,
                 "range": {
                   "settled_tps": [
-                    95.8,
-                    114.7
+                    98.3,
+                    106.1
                   ],
                   "peak_1s_tps": [
-                    113.4,
-                    141.7
+                    120.2,
+                    122.7
                   ]
                 },
-                "accept": 1.39
+                "accept": 1.41
               },
               {
                 "depth": 65536,
                 "depth_label": "64k",
-                "prompt_tokens": 74598,
-                "settled_tps": 88.5,
-                "peak_1s_tps": 101.4,
+                "prompt_tokens": 72566,
+                "settled_tps": 92.8,
+                "peak_1s_tps": 110.7,
                 "range": {
                   "settled_tps": [
-                    87.6,
-                    89.4
+                    90.3,
+                    95.3
                   ],
                   "peak_1s_tps": [
-                    99.5,
-                    103.2
+                    101.0,
+                    120.4
                   ]
                 },
-                "accept": 1.42
+                "accept": 1.69
               },
               {
                 "depth": 131072,
                 "depth_label": "128k",
-                "prompt_tokens": 151179,
-                "settled_tps": 81.4,
-                "peak_1s_tps": 98.4,
+                "prompt_tokens": 147115,
+                "settled_tps": 85.9,
+                "peak_1s_tps": 96.4,
                 "range": {
                   "settled_tps": [
-                    80.6,
-                    82.1
+                    85.7,
+                    86.1
                   ],
                   "peak_1s_tps": [
-                    91.7,
-                    105.2
+                    94.2,
+                    98.5
                   ]
                 },
-                "accept": 1.72
+                "accept": 1.77
               }
             ]
           },
@@ -4095,56 +4095,56 @@
               {
                 "depth": 1024,
                 "depth_label": "1k",
-                "prompt_tokens": 1161,
-                "settled_tps": 95.2,
-                "peak_1s_tps": 106.5,
+                "prompt_tokens": 1131,
+                "settled_tps": 96.2,
+                "peak_1s_tps": 106.7,
                 "range": {
                   "settled_tps": [
-                    94.0,
-                    96.3
+                    96.0,
+                    96.4
                   ],
                   "peak_1s_tps": [
-                    102.0,
-                    111.0
+                    104.4,
+                    109.0
                   ]
                 },
-                "accept": 1.28
+                "accept": 1.41
               },
               {
                 "depth": 65536,
                 "depth_label": "64k",
-                "prompt_tokens": 77646,
-                "settled_tps": 91.3,
-                "peak_1s_tps": 115.6,
+                "prompt_tokens": 75614,
+                "settled_tps": 88.7,
+                "peak_1s_tps": 95.6,
                 "range": {
                   "settled_tps": [
-                    87.6,
-                    95.0
+                    87.8,
+                    89.5
                   ],
                   "peak_1s_tps": [
-                    103.2,
-                    128.0
+                    93.2,
+                    98.0
                   ]
                 },
-                "accept": 1.8
+                "accept": 1.5
               },
               {
                 "depth": 131072,
                 "depth_label": "128k",
-                "prompt_tokens": 157275,
-                "settled_tps": 80.7,
-                "peak_1s_tps": 88.1,
+                "prompt_tokens": 153211,
+                "settled_tps": 82.3,
+                "peak_1s_tps": 90.8,
                 "range": {
                   "settled_tps": [
-                    79.3,
-                    82.1
+                    81.8,
+                    82.8
                   ],
                   "peak_1s_tps": [
-                    84.0,
-                    92.2
+                    90.5,
+                    91.0
                   ]
                 },
-                "accept": 1.83
+                "accept": 1.82
               }
             ]
           },
@@ -4155,35 +4155,35 @@
               {
                 "depth": 1024,
                 "depth_label": "1k",
-                "prompt_tokens": 1117,
-                "settled_tps": 127.0,
-                "peak_1s_tps": 145.7,
+                "prompt_tokens": 1087,
+                "settled_tps": 127.7,
+                "peak_1s_tps": 145.4,
                 "range": {
                   "settled_tps": [
                     125.1,
-                    129.0
+                    130.3
                   ],
                   "peak_1s_tps": [
-                    142.3,
+                    141.7,
                     149.0
                   ]
                 },
-                "accept": 0.74
+                "accept": 0.72
               },
               {
                 "depth": 65536,
                 "depth_label": "64k",
-                "prompt_tokens": 74599,
-                "settled_tps": 109.3,
-                "peak_1s_tps": 118.5,
+                "prompt_tokens": 72567,
+                "settled_tps": 112.3,
+                "peak_1s_tps": 120.7,
                 "range": {
                   "settled_tps": [
-                    108.9,
-                    109.7
+                    112.2,
+                    112.5
                   ],
                   "peak_1s_tps": [
-                    117.6,
-                    119.3
+                    118.3,
+                    123.2
                   ]
                 },
                 "accept": 0.96
@@ -4191,20 +4191,20 @@
               {
                 "depth": 131072,
                 "depth_label": "128k",
-                "prompt_tokens": 151180,
-                "settled_tps": 100.8,
-                "peak_1s_tps": 106.9,
+                "prompt_tokens": 147116,
+                "settled_tps": 100.7,
+                "peak_1s_tps": 105.1,
                 "range": {
                   "settled_tps": [
-                    98.9,
-                    102.7
+                    99.4,
+                    101.9
                   ],
                   "peak_1s_tps": [
-                    105.6,
-                    108.3
+                    105.0,
+                    105.1
                   ]
                 },
-                "accept": 0.91
+                "accept": 0.89
               }
             ]
           },
@@ -4215,56 +4215,56 @@
               {
                 "depth": 1024,
                 "depth_label": "1k",
-                "prompt_tokens": 1162,
-                "settled_tps": 124.1,
-                "peak_1s_tps": 139.7,
+                "prompt_tokens": 1132,
+                "settled_tps": 126.8,
+                "peak_1s_tps": 140.7,
                 "range": {
                   "settled_tps": [
-                    122.1,
-                    126.1
+                    126.0,
+                    127.5
                   ],
                   "peak_1s_tps": [
-                    137.2,
-                    142.2
+                    137.4,
+                    144.0
                   ]
                 },
-                "accept": 0.71
+                "accept": 0.74
               },
               {
                 "depth": 65536,
                 "depth_label": "64k",
-                "prompt_tokens": 77647,
-                "settled_tps": 108.2,
-                "peak_1s_tps": 113.6,
+                "prompt_tokens": 75615,
+                "settled_tps": 111.0,
+                "peak_1s_tps": 116.6,
                 "range": {
                   "settled_tps": [
-                    108.2,
-                    108.2
+                    110.8,
+                    111.1
                   ],
                   "peak_1s_tps": [
-                    113.3,
-                    114.0
+                    116.2,
+                    117.0
                   ]
                 },
-                "accept": 0.99
+                "accept": 0.93
               },
               {
                 "depth": 131072,
                 "depth_label": "128k",
-                "prompt_tokens": 157276,
-                "settled_tps": 99.5,
-                "peak_1s_tps": 106.2,
+                "prompt_tokens": 153212,
+                "settled_tps": 102.7,
+                "peak_1s_tps": 109.2,
                 "range": {
                   "settled_tps": [
-                    98.0,
-                    101.0
+                    100.8,
+                    104.7
                   ],
                   "peak_1s_tps": [
-                    104.1,
-                    108.3
+                    107.1,
+                    111.3
                   ]
                 },
-                "accept": 1.04
+                "accept": 1.05
               }
             ]
           }

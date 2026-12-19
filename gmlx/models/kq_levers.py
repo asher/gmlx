@@ -49,7 +49,7 @@ class RecordTable(dict):
 
 
 def record_graph(inputs: list, outputs: list, direct_only: bool = True,
-                 level: int = 2):
+                 level: int = 2, bound: bool = False):
     """(handle, picked inputs, output refs): the graph from ``inputs`` to
     ``outputs`` with the inputs it does not read left out. An output that
     is an input is passed through. None where kq refuses the graph, or
@@ -79,8 +79,10 @@ def record_graph(inputs: list, outputs: list, direct_only: bool = True,
         kq.fuse_release(probe)
         pick = [i for i, u in enumerate(used) if u or i == 0]
         # Barrier groups: fewer barriers than the walk's order, same bits.
-        handle = kq.fuse_graph([inputs[i] for i in pick], outs, direct=True,
-                               level=level)
+        fkw = {"direct": True, "level": level}
+        if bound:
+            fkw["bound"] = True
+        handle = kq.fuse_graph([inputs[i] for i in pick], outs, **fkw)
     except (ValueError, RuntimeError, TypeError):
         return None
     if (direct_only
@@ -90,12 +92,16 @@ def record_graph(inputs: list, outputs: list, direct_only: bool = True,
     return handle, pick, refs
 
 
-def replay_graph(rec, inputs: list) -> list:
+def replay_graph(rec, inputs: list, vb=None) -> list:
     """The outputs of ``record_graph``'s record ``rec`` on ``inputs``."""
-    import mlx_kquant as kq
-
     handle, pick, refs = rec
-    res = kq.fused_call(handle, [inputs[i] for i in pick])
+    picked = [inputs[i] for i in pick]
+    if vb is not None and vb.live:
+        res = vb.call(handle, picked)
+    else:
+        import mlx_kquant as kq
+
+        res = kq.fused_call(handle, picked)
     return [(inputs if kind == 0 else res)[i] for kind, i in refs]
 
 

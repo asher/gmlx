@@ -1329,6 +1329,8 @@ def _sparse_kernel_attention(
     pooled_mask: Optional[mx.array],
     scale: float,
     sinks: Optional[mx.array],
+    *,
+    rope_kw: Optional[dict] = None,
 ) -> Optional[mx.array]:
     """The kernel's answer, or None when the shapes or masks fall outside
     what it takes; the caller then runs the chain."""
@@ -1348,6 +1350,8 @@ def _sparse_kernel_attention(
     import mlx_kquant as kq
 
     pooled, pool_kw = _pool_kernel_args(pooled)
+    if rope_kw:
+        pool_kw = {**pool_kw, **rope_kw}
     return kq.sdpa_sparse_decode(
         q, local_kv, pooled, topk, scale,
         sinks=sinks, win_mask=win_mask, sel_mask=sel_mask, **pool_kw,

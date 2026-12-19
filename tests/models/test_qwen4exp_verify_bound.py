@@ -628,3 +628,60 @@ def test_a_streamed_verify_submits_its_marks_only_outside_a_session(
         assert got[2]["whole"] > 0 and got[2]["ended"] == {}
     assert len(got[0]) == len(want[0]) > 0 and got[0] == want[0]
     _equal(want[1], got[1])
+
+
+def test_bound_session_reopens_when_default_gpu_stream_changes(monkeypatch):
+    """Changing the thread's default GPU stream waits and closes the cached
+    bound session and opens a fresh one bound to the new stream (both
+    begin_decode and begin)."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        pytest.skip("Metal GPU required for stream-bound session test")
+    opened = [0]
+    waited = []
+    closed = []
+
+    class _StreamShim(_AtOnce):
+        def bound_session(self):
+            opened[0] += 1
+            return opened[0]
+
+        def bound_wait(self, sid):
+            waited.append(sid)
+            return True
+
+        def bound_session_close(self, sid):
+            closed.append(sid)
+
+    shim = _StreamShim()
+    monkeypatch.setattr(vb, "_MODE", 1)
+    monkeypatch.setattr(vb, "_DECODE_MODE", 1)
+    monkeypatch.setattr(vb, "_kq_mod", [shim])
+    s1 = mx.new_stream(mx.gpu)
+    s2 = mx.new_stream(mx.gpu)
+    orig = mx.default_stream(mx.gpu)
+    try:
+        mx.set_default_stream(s1)
+        sess1 = vb.begin_decode(1)
+        assert sess1 is not None and sess1.sid == 1
+        sess1.sent = True
+        vb.end(sess1)
+        sess1b = vb.begin_decode(1)
+        assert sess1b is not None and sess1b.sid == 1
+        sess1b.sent = True
+        vb.end(sess1b)
+        mx.set_default_stream(s2)
+        sess2 = vb.begin_decode(1)
+        assert sess2 is not None and sess2.sid == 2
+        vb.end(sess2)
+        assert 1 in waited and 1 in closed
+
+        # Verify vb.begin() also reopens when switching back to s1.
+        monkeypatch.setattr(vb, "wanted", lambda: True)
+        mx.set_default_stream(s1)
+        sess3 = vb.begin(1)
+        assert sess3 is not None and sess3.sid == 3
+        vb.end(sess3)
+        assert 2 in closed
+    finally:
+        vb._drop()
+        mx.set_default_stream(orig)

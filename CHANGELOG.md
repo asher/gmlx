@@ -31,6 +31,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Bound Metal sessions reopen cleanly when a thread switches its default GPU
+  stream.
 - Auto buffer-cache sizing now excludes disk-offloaded lookup tables such as
   DeepSeek-V4.1 engram tables from resident weight bytes.
 - Deep concurrent speculative batches on DeepSeek-V4.1 no longer over-estimate
