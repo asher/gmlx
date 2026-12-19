@@ -401,3 +401,87 @@ def test_wide_mma_probe_succeeds_on_apple_gpu():
     hcm._WIDE_MMA_PROBE.pop(mx.float16, None)
     assert hcm._wide_mma_ok(mx.float16) is True
 
+
+def test_front_wide_mma_width_cap(monkeypatch):
+    """Standalone front_wide caps the two-term MMA kernel at
+    _HC_FRONT_WIDE_MMA_MAX_ROWS rows, while fused_lag_expand_wide keeps
+    taking the wide MMA pair past the cap."""
+    from helpers import _real_apple_gpu
+    import gmlx.models.deepseek_v4.hyper_connection as hcm
+
+    if not _real_apple_gpu() or not hcm._HC_WIDE_FUSED_ENABLED:
+        pytest.skip("wide MMA dispatch needs a real Apple GPU with wide fused enabled")
+
+    cfg = _Cfg()
+    cfg.hidden_size = 256
+    mx.random.seed(71)
+    hc = HyperConnection(cfg)
+    hc.eval()
+    mix_rows = (2 + cfg.hc_mult) * cfg.hc_mult
+    hc.fn = (
+        mx.random.normal((mix_rows, cfg.hc_mult * cfg.hidden_size)) * 0.02
+    ).astype(mx.float32)
+    hc.base = (mx.random.normal((mix_rows,)) * 0.5).astype(mx.float32)
+    hc.scale = mx.array([1.1, 0.9, 1.3], dtype=mx.float32)
+    w = (mx.random.normal((cfg.hidden_size,)) * 0.1 + 1.0).astype(mx.float16)
+    mx.eval(hc.fn, hc.base, hc.scale, w)
+
+    seen: list[str] = []
+    orig_kern = hcm._kern
+
+    def spy_kern(name):
+        seen.append(name)
+        return orig_kern(name)
+
+    monkeypatch.setattr(hcm, "_kern", spy_kern)
+    cap = hcm._HC_FRONT_WIDE_MMA_MAX_ROWS
+
+    # At the cap, front_wide takes the two-term MMA kernel.
+    x_at = mx.random.normal((1, cap, cfg.hc_mult, cfg.hidden_size)).astype(mx.float16)
+    mx.eval(x_at)
+    seen.clear()
+    m_at, s_at = hc.front_wide(x_at)
+    mx.eval(m_at, s_at)
+    assert "_hc_front_wide_mma_kernel" in seen
+    assert "_hc_front_wide_kernel" not in seen
+
+    # Past the cap, front_wide falls back to the 32-row f32 kernel and matches reference.
+    x_over = mx.random.normal((1, cap + 1, cfg.hc_mult, cfg.hidden_size)).astype(
+        mx.float16
+    )
+    mx.eval(x_over)
+    seen.clear()
+    m_over, s_over = hc.front_wide(x_over)
+    y_ref = x_over.astype(mx.float32).flatten(-2)
+    m_ref = y_ref @ hc.fn.T
+    s_ref = mx.square(mx.linalg.norm(y_ref, axis=-1, keepdims=True))
+    mx.eval(m_over, s_over, m_ref, s_ref)
+    assert seen == ["_hc_front_wide_kernel"]
+    assert mx.abs(m_over - m_ref).max().item() < 1e-2
+    assert mx.abs(s_over - s_ref).max().item() < 1e-1
+
+    # The cap applies to total rows M = B * L, not only L.
+    x_batch = mx.random.normal((2, cap // 2 + 1, cfg.hc_mult, cfg.hidden_size)).astype(
+        mx.float16
+    )
+    mx.eval(x_batch)
+    seen.clear()
+    m_b, s_b = hc.front_wide(x_batch)
+    mx.eval(m_b, s_b)
+    assert seen == ["_hc_front_wide_kernel"]
+
+    # fused_lag_expand_wide still uses the wide MMA pair past the cap.
+    x_sub = mx.random.normal((1, cap + 1, cfg.hidden_size)).astype(mx.float16)
+    post_in = mx.ones((1, cap + 1, cfg.hc_mult), dtype=mx.float32)
+    comb_in = mx.softmax(
+        mx.random.normal((1, cap + 1, cfg.hc_mult, cfg.hc_mult)), axis=-1
+    ).astype(mx.float32)
+    pre_in = mx.softmax(
+        mx.random.normal((1, cap + 1, cfg.hc_mult)), axis=-1
+    ).astype(mx.float32)
+    mx.eval(x_sub, post_in, comb_in, pre_in)
+    seen.clear()
+    h_out, outs = hc.fused_lag_expand_wide((x_sub, x_over, post_in, comb_in), w, pre_in)
+    mx.eval(h_out, *outs)
+    assert "_hc_expand_lag_front_wide_kernel" in seen
+    assert "_hc_lag_epi_wide_kernel" in seen
