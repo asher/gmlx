@@ -88,6 +88,10 @@ class NemochonkMTPConfig:
     block_size: int = field(default_factory=default_block_size)
     native_block_size: int = BLOCK_MAX
 
+    @property
+    def model_type(self) -> str:
+        return self.text_config.model_type
+
 
 @dataclass
 class _SpecOutput:

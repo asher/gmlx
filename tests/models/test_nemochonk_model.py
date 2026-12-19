@@ -1653,3 +1653,103 @@ def test_nemochonk_mtp_ladder_head_subset_and_accept_ahead(monkeypatch):
     drafter.row_context_adopt(ctx, None, greedy=True)
     assert drafter._ahead is None
     assert drafter._cache[0].offset == ctx_off
+
+
+def test_nemochonk_sparse_score_profile_and_declaration():
+    from gmlx.cache.kv_cache import KVCache
+    from gmlx.gen import prefill_decay
+    from gmlx.models.nemochonk.cache import (
+        BatchNemochonkAttnCache,
+        NemochonkAttnCache,
+    )
+    from gmlx.models.nemochonk.model import (
+        ModelArgs,
+        _SPARSE_TRANSIENT_BYTES,
+        _register_prefill_costs,
+    )
+    from gmlx.models.nemochonk.mtp import NemochonkMTPConfig
+
+    _register_prefill_costs()
+    args = ModelArgs(num_hidden_layers=2, num_key_value_heads=[0, 1])
+    vlm_cfg = VLMModelConfig(text_config=args, vision_config=VisionConfig())
+    mtp_cfg = NemochonkMTPConfig(text_config=args)
+    dict_cfg = {
+        "model_type": "nemochonk",
+        "head_dim": 256,
+        "v_head_dim": 256,
+        "indexer_head_dim": 128,
+        "indexer_n_heads": 4,
+        "indexer_top_k": 2048,
+    }
+
+    class _StubModel:
+        def __init__(self, cfg):
+            self.config = cfg
+
+    m = _StubModel(args)
+    vlm_stub = _StubModel(vlm_cfg)
+    mtp_stub = _StubModel(mtp_cfg)
+    single_cache = [NemochonkAttnCache()]
+    batch_cache = [BatchNemochonkAttnCache([NemochonkAttnCache()])]
+    plain_cache = [KVCache()]
+
+    # _row_bytes resolves nested text_config fields for nemochonk_vl variants.
+    wide_vlm = VLMModelConfig(
+        text_config=ModelArgs(
+            num_hidden_layers=2,
+            num_key_value_heads=[0, 1],
+            ssm_n_group=32,
+            hidden_size=4096,
+        ),
+        vision_config=VisionConfig(),
+    )
+    assert prefill_decay.row_bytes(_StubModel(wide_vlm)) > prefill_decay.row_bytes(
+        vlm_stub
+    )
+
+    # On CPU default device (active via _on_cpu), both profile and declaration disarm.
+    assert mx.default_device() == mx.cpu
+    assert prefill_decay.resolve_score_profile(m, single_cache) is None
+    assert prefill_decay.transient_declaration(args) is None
+
+    # Exercise GPU-armed profile, declaration, and every guard when Metal is live.
+    has_kernels = hasattr(kq, "dsa_indexer_topk") and hasattr(
+        kq, "qsa_batch_sparse_attend"
+    )
+    if (
+        mx.metal.is_available()
+        and not os.environ.get("KQUANT_FORCE_CPU")
+        and has_kernels
+    ):
+        prev = mx.default_device()
+        mx.set_default_device(mx.gpu)
+        try:
+            prof = prefill_decay.resolve_score_profile(m, single_cache)
+            assert prof is not None
+            assert prof.fixed_bytes == _SPARSE_TRANSIENT_BYTES
+            assert (
+                prefill_decay.decayed_step(4096, 131072, 16, cap=2e9, profile=prof)
+                == 4096
+            )
+            assert prefill_decay.resolve_score_profile(vlm_stub, single_cache) == prof
+            assert prefill_decay.resolve_score_profile(mtp_stub, single_cache) == prof
+
+            for cfg_in in (args, vlm_cfg, dict_cfg):
+                decl = prefill_decay.transient_declaration(cfg_in)
+                assert decl is not None and decl.profile == prof
+
+            # Batched cache, non-NemoChonk KV cache, and bad indexer geometry disarm on GPU.
+            assert prefill_decay.resolve_score_profile(m, batch_cache) is None
+            assert prefill_decay.resolve_score_profile(m, plain_cache) is None
+            bad_args = ModelArgs(
+                num_hidden_layers=2,
+                num_key_value_heads=[0, 1],
+                indexer_head_dim=64,
+            )
+            assert (
+                prefill_decay.resolve_score_profile(_StubModel(bad_args), single_cache)
+                is None
+            )
+            assert prefill_decay.transient_declaration(bad_args) is None
+        finally:
+            mx.set_default_device(prev)

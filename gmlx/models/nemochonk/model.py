@@ -1669,11 +1669,16 @@ def install_row_fusion(model: nn.Module, max_float_rows: int = _MAX_FLOAT_FUSE_R
 
 
 _REGISTERED = False
+_PREFILL_COSTS_REGISTERED = False
+# dsa_indexer_topk caps its score slab at 128 MiB; pages at step 4096 add 32 MiB.
+_SPARSE_TRANSIENT_BYTES = 160 * 1024 * 1024
 
 
 def _row_bytes(cfg) -> float:
+    from gmlx.gen import prefill_decay
+
     def get(name: str, default: int = 0) -> int:
-        v = cfg.get(name) if isinstance(cfg, dict) else getattr(cfg, name, None)
+        v = prefill_decay._config_value(cfg, name)
         return int(v or default)
 
     # Chunked GDP scan holds ~6 fp32 buffers of width (C=64 + DK=128) per head,
@@ -1684,21 +1689,81 @@ def _row_bytes(cfg) -> float:
     return float(heads * 4 * 6 * (64 + dk) + hidden * 48)
 
 
+def _sparse_prefill_ready(cfg) -> bool:
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return False
+    if (
+        _kq_op("dsa_indexer_topk") is None
+        or _kq_op("qsa_batch_sparse_attend") is None
+    ):
+        return False
+    from gmlx.gen import prefill_decay
+
+    def val(name: str, default: int) -> int:
+        v = prefill_decay._config_value(cfg, name)
+        return default if v is None else int(v)
+
+    hd = val("head_dim", 0)
+    vhd = val("v_head_dim", hd)
+    return (
+        hd > 0
+        and hd == vhd
+        and hd <= 256
+        and hd % 32 == 0
+        and val("indexer_head_dim", 0) == 128
+        and val("indexer_n_heads", 0) in (4, 16, 32, 64)
+        and val("indexer_top_k", 0) in (512, 2048)
+    )
+
+
+def _register_prefill_costs() -> None:
+    """Register side-effect-free prefill cost callbacks on import."""
+    global _PREFILL_COSTS_REGISTERED
+    if _PREFILL_COSTS_REGISTERED:
+        return
+    from gmlx.gen import prefill_decay
+
+    sparse_profile = prefill_decay.ScoreTransientProfile(
+        heads=1,
+        bytes_per_elem=2,
+        fixed_bytes=_SPARSE_TRANSIENT_BYTES,
+    )
+    base_provider = prefill_decay.build_score_profile(
+        profile=sparse_profile,
+        require_cache=NemochonkAttnCache,
+        disarm_cache=BatchNemochonkAttnCache,
+    )
+
+    def score_profile(model, prompt_cache):
+        cfg = getattr(model, "config", None) or getattr(model, "args", model)
+        if not _sparse_prefill_ready(cfg):
+            return None
+        return base_provider(model, prompt_cache)
+
+    def transient_declaration(config):
+        if not _sparse_prefill_ready(config):
+            return None
+        return prefill_decay.TransientDeclaration(profile=sparse_profile)
+
+    for mt in ("nemochonk", "nemochonk_vl"):
+        prefill_decay.register_row_cost(mt, _row_bytes)
+        prefill_decay.register_score_profile(mt, score_profile)
+        prefill_decay.register_transient_declaration(mt, transient_declaration)
+    _PREFILL_COSTS_REGISTERED = True
+
+
 def ensure_registered() -> None:
     """Register NemoChonk caches, APC hooks and prefill cost profiles."""
     global _REGISTERED
+    _register_prefill_costs()
     if _REGISTERED:
         return
     from gmlx.cache import bind as cache_bind
-    from gmlx.gen import prefill_decay
 
     cache_bind.register(NemochonkAttnCache)
     install_pooled_prefill_batch_gate()
     install_nemochonk_apc_support()
-    prefill_decay.register_row_cost("nemochonk", _row_bytes)
-    prefill_decay.register_row_cost("nemochonk_vl", _row_bytes)
-    for mt in ("nemochonk", "nemochonk_vl"):
-        prefill_decay.register_score_profile(
-            mt, prefill_decay.fused_attention_profile
-        )
     _REGISTERED = True
+
+
+_register_prefill_costs()
