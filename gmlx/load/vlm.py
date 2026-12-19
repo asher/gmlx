@@ -4424,9 +4424,15 @@ class _PixtralGgufImageProcessor(ImageProcessingMixin):
         col_idx, col_w = _filters(w_in, w_out)
         row_idx, row_w = _filters(h_in, h_out)
         src = arr_u8.astype(np.float32)
-        horiz = (src[:, col_idx, :] * col_w[None, :, :, None]).sum(axis=2, dtype=np.float32)
-        out = (horiz[row_idx, :, :] * row_w[:, :, None, None]).sum(axis=1, dtype=np.float32)
-        return out / np.float32(255.0)
+        horiz = src[:, col_idx[:, 0], :] * col_w[None, :, 0:1]
+        for t in range(1, 4):
+            horiz += src[:, col_idx[:, t], :] * col_w[None, :, t : t + 1]
+        del src
+        out = horiz[row_idx[:, 0], :, :] * row_w[:, 0, None, None]
+        for t in range(1, 4):
+            out += horiz[row_idx[:, t], :, :] * row_w[:, t, None, None]
+        out /= np.float32(255.0)
+        return out
 
     def _one(self, img):
         import numpy as np

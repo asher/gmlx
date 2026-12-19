@@ -74,6 +74,7 @@ class NemochonkAttnCache(_BaseCache):
             if base is not None and start > 0:
                 parts.insert(0, base[..., :start, :])
             return mx.concatenate(parts, axis=-2)
+        base = base.__copy__()
         base[..., start : start + n, :] = rows.astype(base.dtype)
         return base
 
@@ -394,11 +395,18 @@ class BatchNemochonkAttnCache(_BaseCache):
         self.rows = [self.rows[int(i)] for i in keep]
 
     def extract(self, idx: int) -> NemochonkAttnCache:
+        """Return row ``idx`` as a standalone cache with detached array handles.
+
+        The row's tail folds first so both caches hold independent handles over
+        the base buffers; ``_write_base`` copies its handle before slice
+        assignment, so later folds on either cache trigger copy-on-write
+        without mutating the other's rows.
+        """
         row = self.rows[idx]
         row._fold()
         out = NemochonkAttnCache(row._tail_cap)
         out._kb, out._vb, out._ib = (
-            None if a is None else mx.contiguous(a)
+            None if a is None else mx.contiguous(a).__copy__()
             for a in (row._kb, row._vb, row._ib)
         )
         out.offset = row.offset

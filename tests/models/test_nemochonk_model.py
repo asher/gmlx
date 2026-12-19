@@ -1655,7 +1655,7 @@ def test_nemochonk_mtp_ladder_head_subset_and_accept_ahead(monkeypatch):
     assert drafter._cache[0].offset == ctx_off
 
 
-def test_nemochonk_sparse_score_profile_and_declaration():
+def test_nemochonk_sparse_score_profile_and_declaration(monkeypatch):
     from gmlx.cache.kv_cache import KVCache
     from gmlx.gen import prefill_decay
     from gmlx.models.nemochonk.cache import (
@@ -1667,7 +1667,7 @@ def test_nemochonk_sparse_score_profile_and_declaration():
         _SPARSE_TRANSIENT_BYTES,
         _register_prefill_costs,
     )
-    from gmlx.models.nemochonk.mtp import NemochonkMTPConfig
+    from gmlx.models.nemochonk.mtp import NemochonkMTPConfig, NemochonkMTPDrafter
 
     _register_prefill_costs()
     args = ModelArgs(num_hidden_layers=2, num_key_value_heads=[0, 1])
@@ -1751,5 +1751,470 @@ def test_nemochonk_sparse_score_profile_and_declaration():
                 is None
             )
             assert prefill_decay.transient_declaration(bad_args) is None
+
+            # Synthetic fp32 live models and fp32 caches disarm sparse prefill profile;
+            # half-precision live models arm it.
+            fp32_args = _tiny_args(
+                num_hidden_layers=2,
+                num_key_value_heads=[0, 1],
+                head_dim=256,
+                v_head_dim=256,
+                indexer_head_dim=128,
+                indexer_n_heads=4,
+                indexer_top_k=512,
+            )
+            live_model = Model(fp32_args)
+            assert prefill_decay.resolve_score_profile(live_model, single_cache) is None
+            assert (
+                prefill_decay.transient_declaration(
+                    dict(dict_cfg, torch_dtype="float32")
+                )
+                is None
+            )
+
+            live_model.set_dtype(mx.bfloat16)
+            assert prefill_decay.resolve_score_profile(live_model, single_cache) == prof
+
+            # Live fp32 NemochonkMTPDrafter also disarms until cast to half precision.
+            fp32_drafter = NemochonkMTPDrafter(NemochonkMTPConfig(text_config=fp32_args))
+            assert prefill_decay.resolve_score_profile(fp32_drafter, single_cache) is None
+            fp32_drafter.set_dtype(mx.bfloat16)
+            assert prefill_decay.resolve_score_profile(fp32_drafter, single_cache) == prof
+
+            # GMLX_ACTIVATION_DTYPE=float32 disarms header-only declaration and profile.
+            monkeypatch.setenv("GMLX_ACTIVATION_DTYPE", "float32")
+            assert prefill_decay.transient_declaration(dict_cfg) is None
+            assert prefill_decay.resolve_score_profile(m, single_cache) is None
+            monkeypatch.delenv("GMLX_ACTIVATION_DTYPE", raising=False)
+
+            fp32_cache = NemochonkAttnCache()
+            fp32_cache.append(
+                mx.zeros((1, 1, 2, 256), dtype=mx.float32),
+                mx.zeros((1, 1, 2, 256), dtype=mx.float32),
+                mx.zeros((1, 2, 128), dtype=mx.float32),
+            )
+            assert (
+                prefill_decay.resolve_score_profile(live_model, [fp32_cache]) is None
+            )
         finally:
             mx.set_default_device(prev)
+
+
+def test_review_fixes_layout_cache_vision_parser_and_mtp(monkeypatch, caplog):
+    import logging
+
+    from gmlx._vendor.mlx_vlm.tools.extractor import process_tool_calls
+    from gmlx._vendor.mlx_vlm.tools.parsers import mistral as vlm_mistral
+    from gmlx.load.gguf_layout import normalize
+    from gmlx.load.vlm import _PixtralGgufImageProcessor
+    from gmlx.models.nemochonk import model as nc_model
+    from gmlx.models.nemochonk import mtp as nc_mtp
+    from gmlx.models.nemochonk.vision import _block_diagonal_mask
+
+    # 1. normalize() squeezes 4-D GGML padding only for nemochonk non-adapters.
+    def _make_4d():
+        arrs = {
+            "blk.0.ffn_gate_inp_shexp.weight": mx.zeros((1, 1, 1, 4)),
+            "token_embd.weight": mx.zeros((1, 1, 8, 4)),
+        }
+        sh = {
+            "blk.0.ffn_gate_inp_shexp.weight": [4, 1, 1, 1],
+            "token_embd.weight": [4, 8, 1, 1],
+        }
+        return arrs, sh
+
+    other_arrs, other_sh = _make_4d()
+    normalize(other_arrs, {}, {}, other_sh, "qwen35moe")
+    assert other_arrs["blk.0.ffn_gate_inp_shexp.weight"].shape == (1, 1, 1, 4)
+    assert other_arrs["token_embd.weight"].shape == (1, 1, 8, 4)
+
+    adapt_arrs, adapt_sh = _make_4d()
+    normalize(adapt_arrs, {}, {"general.type": "adapter"}, adapt_sh, "nemochonk")
+    assert adapt_arrs["blk.0.ffn_gate_inp_shexp.weight"].shape == (1, 1, 1, 4)
+
+    nc_arrs, nc_sh = _make_4d()
+    normalize(nc_arrs, {}, {}, nc_sh, "nemochonk")
+    assert nc_arrs["blk.0.ffn_gate_inp_shexp.weight"].shape == (4,)
+    assert nc_arrs["token_embd.weight"].shape == (8, 4)
+
+    # 2. BatchNemochonkAttnCache.extract() detaches base handles so later folds
+    #    on either cache never overwrite the other's rows.
+    row = NemochonkAttnCache(tail_cap=4)
+    row.append(
+        mx.ones((1, 1, 10, 8), dtype=mx.float32),
+        mx.full((1, 1, 10, 8), 2.0, dtype=mx.float32),
+        mx.full((1, 10, 4), 3.0, dtype=mx.float32),
+    )
+    row.append(
+        mx.full((1, 1, 2, 8), 4.0, dtype=mx.float32),
+        mx.full((1, 1, 2, 8), 5.0, dtype=mx.float32),
+        mx.full((1, 2, 4), 6.0, dtype=mx.float32),
+    )
+    mx.eval(row.lazy_arrays())
+    bc = BatchNemochonkAttnCache([row])
+    out = bc.extract(0)
+    assert out._kb is not row._kb
+    assert out._vb is not row._vb
+    assert out._ib is not row._ib
+
+    row.trim(4)
+    row.append(
+        mx.full((1, 1, 4, 8), 7.0, dtype=mx.float32),
+        mx.full((1, 1, 4, 8), 8.0, dtype=mx.float32),
+        mx.full((1, 4, 4), 9.0, dtype=mx.float32),
+    )
+    row._fold()
+    mx.eval(row.lazy_arrays(), out.lazy_arrays())
+    assert float(out._kb[0, 0, 10, 0].item()) == 4.0
+    assert float(out._vb[0, 0, 10, 0].item()) == 5.0
+    assert float(out._ib[0, 10, 0].item()) == 6.0
+    assert float(row._kb[0, 0, 10, 0].item()) == 7.0
+
+    out.trim(4)
+    out.append(
+        mx.full((1, 1, 4, 8), 11.0, dtype=mx.float32),
+        mx.full((1, 1, 4, 8), 12.0, dtype=mx.float32),
+        mx.full((1, 4, 4), 13.0, dtype=mx.float32),
+    )
+    out._fold()
+    mx.eval(row.lazy_arrays(), out.lazy_arrays())
+    assert float(row._kb[0, 0, 10, 0].item()) == 7.0
+    assert float(out._kb[0, 0, 10, 0].item()) == 11.0
+
+    # 4. Router capability probe checks moe_router_matmul_topk independently.
+    def _bad_mm_topk(*_a, **_kw):
+        """Legacy matmul topk without sigmoid support."""
+        raise AssertionError("incompatible moe_router_matmul_topk must not run")
+
+    monkeypatch.setattr(
+        nc_model, "_KQ_OPS_CACHE", dict(nc_model._KQ_OPS_CACHE, moe_router_matmul_topk=_bad_mm_topk)
+    )
+    monkeypatch.setattr(nc_model, "_KQ_ROUTER_SIGMOID", {})
+    assert not nc_model._kq_router_supports_sigmoid("moe_router_matmul_topk")
+
+    # 6. MTP occupancy tracking skips lazy mx.array bonus_token (no host sync)
+    #    while still recording Python int bonus tokens.
+    mtp_args = _tiny_args(vocab_size=512, num_hidden_layers=2, num_key_value_heads=[0, 1])
+    target = Model(mtp_args)
+    drafter = nc_mtp.NemochonkMTPDrafter(nc_mtp.NemochonkMTPConfig(text_config=mtp_args))
+    drafter.reset(target)
+
+    noted_args = []
+    orig_note = nc_mtp.NemochonkMTPDrafter._note_occ
+
+    def _spy_note(cache_obj, tokens):
+        noted_args.append(tokens)
+        return orig_note(cache_obj, tokens)
+
+    monkeypatch.setattr(nc_mtp.NemochonkMTPDrafter, "_note_occ", staticmethod(_spy_note))
+    prompt_ids = mx.array([[1, 2, 3]], dtype=mx.int32)
+    hid = mx.zeros((1, 3, mtp_args.hidden_size), dtype=mx.float32)
+    lazy_bonus = mx.array([300], dtype=mx.int32) + mx.array([0], dtype=mx.int32)
+
+    drafter.prefill_from_target_hidden(prompt_ids, hid, lazy_bonus, None, greedy=True)
+    assert all(arg is not lazy_bonus for arg in noted_args)
+    assert not bool(drafter._cache[0]._mtp_occ[300 // 128])
+
+    noted_args.clear()
+    ctx = drafter.row_context_open(prompt_ids, hid, lazy_bonus)
+    assert all(arg is not lazy_bonus for arg in noted_args)
+    assert not bool(ctx["kv"][0]._mtp_occ[300 // 128])
+
+    drafter.reset(target)
+    drafter.prefill_from_target_hidden(prompt_ids, hid, 300, None, greedy=True)
+    assert bool(drafter._cache[0]._mtp_occ[300 // 128])
+    ctx_int = drafter.row_context_open(prompt_ids, hid, 300)
+    assert bool(ctx_int["kv"][0]._mtp_occ[300 // 128])
+
+    # 7. Looped 4-tap bicubic resize matches explicit broadcast reference on
+    #    both downscale and upscale shapes.
+    rng = np.random.default_rng(19)
+    for (hi, wi), (ho, wo) in (((19, 27), (11, 15)), ((5, 7), (13, 17))):
+        img = rng.integers(0, 256, size=(hi, wi, 3), dtype=np.uint8)
+        got = _PixtralGgufImageProcessor._resize_bicubic_opencv_u8(img, ho, wo)
+        # Explicit 4-tap reference using Keys a=-0.75.
+        def _ref_filt(ni, no):
+            sc = float(ni) / float(no)
+            pos = ((np.arange(no, dtype=np.float64) + 0.5) * sc - 0.5).astype(np.float32)
+            base = np.floor(pos).astype(np.int32)
+            x = (pos - base.astype(np.float32)).astype(np.float32)
+            y = np.float32(1.0) - x
+            a = np.float32(-0.75)
+            w0 = (a * x * y * y).astype(np.float32)
+            w1 = (((a + 2.0) * x - (a + 3.0)) * x * x + 1.0).astype(np.float32)
+            w2 = (((a + 2.0) * y - (a + 3.0)) * y * y + 1.0).astype(np.float32)
+            w3 = (1.0 - w0 - w1 - w2).astype(np.float32)
+            idx = np.clip(base[:, None] + np.array([-1, 0, 1, 2], dtype=np.int32), 0, ni - 1)
+            return idx, np.stack([w0, w1, w2, w3], axis=-1)
+
+        ci, cw = _ref_filt(wi, wo)
+        ri, rw = _ref_filt(hi, ho)
+        s = img.astype(np.float32)
+        ref_h = (s[:, ci, :] * cw[None, :, :, None]).sum(axis=2, dtype=np.float32)
+        ref = (ref_h[ri, :, :] * rw[:, :, None, None]).sum(axis=1, dtype=np.float32) / np.float32(255.0)
+        assert np.allclose(got, ref, atol=1e-6)
+
+    # 8b. Vision block-diagonal mask uses exact -inf across fp16, bf16, and fp32.
+    for dt in (mx.float16, mx.bfloat16, mx.float32):
+        mask = _block_diagonal_mask([2, 3], dt)
+        assert mask is not None and mask.dtype == dt and mask.shape == (1, 1, 5, 5)
+        m_np = np.array(mask[0, 0].astype(mx.float32))
+        assert np.all(m_np[:2, :2] == 0.0) and np.all(m_np[2:, 2:] == 0.0)
+        assert np.all(np.isneginf(m_np[:2, 2:])) and np.all(np.isneginf(m_np[2:, :2]))
+        qkv = mx.ones((1, 2, 5, 8), dtype=dt)
+        sdpa_out = mx.fast.scaled_dot_product_attention(qkv, qkv, qkv, scale=0.25, mask=mask)
+        assert bool(mx.all(mx.isfinite(sdpa_out)).item())
+
+    # 8c. Malformed [TOOL_CALLS]name[ARGS]{bad} is reported as a span (so extractor
+    #     logs a warning and does not leak raw markers) while prose stays intact.
+    bad_then_good = '[TOOL_CALLS]bad_fn[ARGS]{not json}[TOOL_CALLS]good_fn[ARGS]{"x": 1}'
+    spans = vlm_mistral.find_tool_calls(bad_then_good)
+    assert len(spans) == 2
+    assert bad_then_good[spans[0][0] : spans[0][1]] == "[TOOL_CALLS]bad_fn[ARGS]{not json}"
+    assert bad_then_good[spans[1][0] : spans[1][1]] == '[TOOL_CALLS]good_fn[ARGS]{"x": 1}'
+
+    with pytest.raises(ValueError, match="Could not parse tool call"):
+        vlm_mistral.parse_tool_call(bad_then_good)
+
+    with caplog.at_level(logging.WARNING, logger="gmlx._vendor.mlx_vlm.server"):
+        res = process_tool_calls(bad_then_good, vlm_mistral, tools=None)
+    assert len(res.calls) == 1 and res.calls[0]["function"]["name"] == "good_fn"
+    assert res.remaining_text == ""
+    assert any("Invalid tool call" in rec.message for rec in caplog.records)
+
+    bad_with_prose = "[TOOL_CALLS]bad_fn[ARGS]{bad}\nFinal answer."
+    res_prose = process_tool_calls(bad_with_prose, vlm_mistral, tools=None)
+    assert res_prose.calls == []
+    assert res_prose.remaining_text == "Final answer."
+
+    literal_prose = 'See [TOOL_CALLS] docs.\n[TOOL_CALLS]good_fn[ARGS]{"x": 1}'
+    res_lit = process_tool_calls(literal_prose, vlm_mistral, tools=None)
+    assert len(res_lit.calls) == 1 and res_lit.calls[0]["function"]["name"] == "good_fn"
+    assert res_lit.remaining_text == "See [TOOL_CALLS] docs."
+
+    # Bare/duplicated [TOOL_CALLS], bracketed prose, and empty [ARGS]\nprose stay safe.
+    for dup_text in (
+        '[TOOL_CALLS][TOOL_CALLS]good_fn[ARGS]{"x": 1}',
+        'Use [TOOL_CALLS] [TOOL_CALLS]good_fn[ARGS]{"x": 1}',
+        'See [TOOL_CALLS]\n[TOOL_CALLS]good_fn[ARGS]{"x": 1}',
+    ):
+        res_dup = process_tool_calls(dup_text, vlm_mistral, tools=None)
+        assert len(res_dup.calls) == 1 and res_dup.calls[0]["function"]["name"] == "good_fn"
+
+    bracket_prose = "See [TOOL_CALLS] [docs] for details."
+    res_br = process_tool_calls(bracket_prose, vlm_mistral, tools=None)
+    assert res_br.calls == [] and res_br.remaining_text == bracket_prose
+
+    empty_args_nl = "[TOOL_CALLS]bad_fn[ARGS]\nFinal answer."
+    res_nl = process_tool_calls(empty_args_nl, vlm_mistral, tools=None)
+    assert res_nl.calls == [] and res_nl.remaining_text == "Final answer."
+
+
+@pytest.mark.skipif(
+    os.environ.get("KQUANT_FORCE_CPU") == "1" or not _real_apple_gpu(),
+    reason="real Apple GPU required for Metal kernel and cache review checks",
+)
+def test_review_fixes_gpu_gdp_hc_router_and_extract(monkeypatch):
+    from gmlx.models.nemochonk import gdp_fused, hc_kernels
+    from gmlx.models.nemochonk import model as nc_model
+
+    prev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        # 2 (GPU + cache_limit=0): extract() CoW safety under GPU slice update.
+        prev_lim = mx.set_cache_limit(0)
+        try:
+            r = NemochonkAttnCache(tail_cap=4)
+            r.append(
+                mx.ones((1, 1, 8, 8), dtype=mx.bfloat16),
+                mx.full((1, 1, 8, 8), 2.0, dtype=mx.bfloat16),
+                mx.full((1, 8, 4), 3.0, dtype=mx.bfloat16),
+            )
+            mx.eval(r.lazy_arrays())
+            out = BatchNemochonkAttnCache([r]).extract(0)
+            mx.eval(out.lazy_arrays())
+            r.trim(4)
+            r.append(
+                mx.full((1, 1, 4, 8), 9.0, dtype=mx.bfloat16),
+                mx.full((1, 1, 4, 8), 9.0, dtype=mx.bfloat16),
+                mx.full((1, 4, 4), 9.0, dtype=mx.bfloat16),
+            )
+            r._fold()
+            mx.eval(r.lazy_arrays(), out.lazy_arrays())
+            assert float(out._kb[0, 0, 5, 0].item()) == 1.0
+            assert float(r._kb[0, 0, 5, 0].item()) == 9.0
+        finally:
+            mx.set_cache_limit(prev_lim)
+
+        # 3. gdp_decode_fused_block casts half dt_bias/ssm_a to fp32 and shares
+        #    one sg_for() cache entry across batch sizes B=1 and B=4.
+        H, DK, DV, R, KW = 4, 128, 64, 3, 4
+        B, NT = 4, 3
+        c_all = H * DK + R * H * (DK + DV)
+        mx.random.seed(131)
+        xq = mx.random.normal((B, NT, H * DK), dtype=mx.bfloat16) * 0.2
+        xk = mx.random.normal((B, NT, R * H * DK), dtype=mx.bfloat16) * 0.2
+        xv = mx.random.normal((B, NT, R * H * DV), dtype=mx.bfloat16) * 0.2
+        conv_st = mx.random.normal((B, KW - 1, c_all), dtype=mx.bfloat16) * 0.1
+        conv_w = mx.random.normal((c_all, KW, 1), dtype=mx.bfloat16) * 0.2
+        alpha = mx.random.normal((B, NT, H), dtype=mx.bfloat16) * 0.2
+        dt_bias_f32 = mx.random.normal((H,), dtype=mx.float32) * 0.3
+        ssm_a_f32 = -mx.abs(mx.random.normal((H,), dtype=mx.float32)) - 0.1
+        b_logit = mx.random.normal((B, NT, R * H), dtype=mx.bfloat16) * 0.2
+        gate = mx.random.normal((B, NT, H * DV), dtype=mx.bfloat16) * 0.2
+        ssm_st = mx.random.normal((B, H, DV, DK), dtype=mx.float32) * 0.05
+        ssm_norm = mx.ones((H * DV,), dtype=mx.bfloat16)
+        mx.eval(xq, xk, xv, conv_st, conv_w, alpha, dt_bias_f32, ssm_a_f32, b_logit, gate, ssm_st, ssm_norm)
+
+        monkeypatch.setattr(gdp_fused, "_SG_FIT", {})
+        dummy_cache = ArraysCache(size=2)
+        assert gdp_fused.fused_ok(
+            xq[:1], None, dummy_cache, num_heads=H, qk_head_dim=DK,
+            v_head_dim=DV, num_householder=R, conv_kernel=KW, norm_dtype=mx.bfloat16,
+        )
+        n_entries = len(gdp_fused._SG_FIT)
+        assert n_entries == 1
+        assert gdp_fused.fused_ok(
+            xq, None, dummy_cache, num_heads=H, qk_head_dim=DK,
+            v_head_dim=DV, num_householder=R, conv_kernel=KW, norm_dtype=mx.bfloat16,
+        )
+        assert len(gdp_fused._SG_FIT) == n_entries
+
+        y_ref, c_ref, st_ref, mid_ref = gdp_decode_fused_block(
+            xq, xk, xv, conv_st, conv_w, alpha, dt_bias_f32, ssm_a_f32,
+            b_logit, gate, ssm_st, ssm_norm,
+            decay_min=-5.0, q_scale=DK**-0.5, l2_eps=1e-6, norm_eps=1e-6,
+            num_heads=H, qk_head_dim=DK, v_head_dim=DV,
+            num_householder=R, conv_kernel=KW,
+        )
+        for bad_dt in (mx.bfloat16, mx.float16):
+            y_got, c_got, st_got, mid_got = gdp_decode_fused_block(
+                xq, xk, xv, conv_st, conv_w, alpha,
+                dt_bias_f32.astype(bad_dt), ssm_a_f32.astype(bad_dt),
+                b_logit, gate, ssm_st, ssm_norm,
+                decay_min=-5.0, q_scale=DK**-0.5, l2_eps=1e-6, norm_eps=1e-6,
+                num_heads=H, qk_head_dim=DK, v_head_dim=DV,
+                num_householder=R, conv_kernel=KW,
+            )
+            mx.eval(y_ref, c_ref, st_ref, mid_ref, y_got, c_got, st_got, mid_got)
+            assert mx.allclose(y_got.astype(mx.float32), y_ref.astype(mx.float32), atol=2e-2).item()
+            assert mx.allclose(st_got, st_ref, atol=2e-2).item()
+            assert mx.allclose(mid_got, mid_ref, atol=2e-2).item()
+
+        # Verify B=4 state_mid rows match independent B=1 runs.
+        for bi in range(B):
+            _, _, _, mid_b = gdp_decode_fused_block(
+                xq[bi : bi + 1], xk[bi : bi + 1], xv[bi : bi + 1],
+                conv_st[bi : bi + 1], conv_w, alpha[bi : bi + 1],
+                dt_bias_f32, ssm_a_f32, b_logit[bi : bi + 1], gate[bi : bi + 1],
+                ssm_st[bi : bi + 1], ssm_norm,
+                decay_min=-5.0, q_scale=DK**-0.5, l2_eps=1e-6, norm_eps=1e-6,
+                num_heads=H, qk_head_dim=DK, v_head_dim=DV,
+                num_householder=R, conv_kernel=KW,
+            )
+            mx.eval(mid_b)
+            assert mx.allclose(mid_ref[:, bi : bi + 1], mid_b, atol=1e-5).item()
+
+        # 4 (GPU): incompatible moe_router_matmul_topk falls back cleanly in eval mode.
+        r_args = _tiny_args(hidden_size=64, num_experts=8, num_experts_per_tok=2)
+        router = nc_model.NemochonkMoEGate(r_args)
+        router.eval()
+        router.weight = mx.random.normal((8, 64), dtype=mx.float32) * 0.2
+        router.e_score_correction_bias = mx.random.normal((8,), dtype=mx.float32) * 0.1
+        rx = mx.random.normal((1, 1, 64), dtype=mx.bfloat16)
+        mx.eval(rx, router.weight, router.e_score_correction_bias)
+        ref_inds, ref_scores = nc_model._select_experts(
+            nc_model.router_logits(rx, router.weight, False),
+            router.e_score_correction_bias,
+            router.top_k,
+            router.bias_on_logits,
+            router.norm_topk_prob,
+            router.routed_scaling_factor,
+        )
+        mx.eval(ref_inds, ref_scores)
+
+        def _legacy_mm(*_a, **_kw):
+            """Legacy matmul topk."""
+            raise AssertionError("legacy moe_router_matmul_topk must be skipped")
+
+        monkeypatch.setattr(
+            nc_model, "_KQ_OPS_CACHE", dict(nc_model._KQ_OPS_CACHE, moe_router_matmul_topk=_legacy_mm)
+        )
+        monkeypatch.setattr(nc_model, "_KQ_ROUTER_SIGMOID", {})
+        assert not nc_model._kq_router_supports_sigmoid("moe_router_matmul_topk")
+        got_inds, got_scores = router(rx)
+        mx.eval(got_inds, got_scores)
+        assert mx.array_equal(got_inds, ref_inds).item()
+        assert mx.allclose(got_scores, ref_scores, atol=1e-5).item()
+
+        # 8a. HC kernels probe threadgroup width, halve on pipeline limit, and
+        #     fall back cleanly to compiled fp32 ops if no width launches.
+        assert hc_kernels._initial_tg(64) == 64
+        assert hc_kernels._initial_tg(128) == 128
+        assert hc_kernels._initial_tg(192) == 128
+        assert hc_kernels._initial_tg(768) == 256
+
+        D = 1024
+        mx.random.seed(137)
+        streams = (
+            mx.random.normal((1, 2, D), dtype=mx.float32),
+            mx.random.normal((1, 2, D), dtype=mx.float32),
+            mx.random.normal((1, 2, D), dtype=mx.float32),
+        )
+        mw = mx.random.normal((3, 3), dtype=mx.float32) * 0.3
+        ww = mx.random.normal((3,), dtype=mx.float32) * 0.3
+        rw1 = mx.random.normal((3,), dtype=mx.float32) * 0.3
+        rw2 = mx.random.normal((3,), dtype=mx.float32) * 0.3
+        u1 = mx.random.normal((1, 2, D), dtype=mx.bfloat16) * 0.2
+        u2 = mx.random.normal((1, 2, D), dtype=mx.bfloat16) * 0.2
+        n1 = nn.RMSNorm(D, eps=1e-6)
+        n2 = nn.RMSNorm(D, eps=1e-6)
+        n1.weight = mx.ones((D,), dtype=mx.bfloat16)
+        n2.weight = mx.ones((D,), dtype=mx.bfloat16)
+        mx.eval(*streams, mw, ww, rw1, rw2, u1, u2, n1.weight, n2.weight)
+
+        monkeypatch.setenv("GMLX_NEMOCHONK_HC_JIT", "0")
+        ref_st, ref_o1, ref_o2 = hc_kernels.hc_write2_read2_norm(
+            streams, mw, ww, u1, u2, rw1, n1, rw2, n2, mx.bfloat16
+        )
+        ref_w = hc_kernels.hc_write(streams, mw, ww, u1)
+        mx.eval(*ref_st, ref_o1, ref_o2, *ref_w)
+        monkeypatch.delenv("GMLX_NEMOCHONK_HC_JIT")
+
+        # Simulate maxTotalThreadsPerThreadgroup=128 by failing first probe (tg=256).
+        monkeypatch.setattr(hc_kernels, "_TG_FIT", {})
+        orig_guard_eval = hc_kernels.guard.eval
+        calls = {"n": 0}
+
+        def _fail_first_eval(arrs, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("simulated threadgroup limit")
+            return orig_guard_eval(arrs, **kw)
+
+        monkeypatch.setattr(hc_kernels.guard, "eval", _fail_first_eval)
+        got_st, got_o1, got_o2 = hc_kernels.hc_write2_read2_norm(
+            streams, mw, ww, u1, u2, rw1, n1, rw2, n2, mx.bfloat16
+        )
+        mx.eval(*got_st, got_o1, got_o2)
+        key_w2r2 = ("write2_read2", D, str(mx.bfloat16), str(mx.bfloat16), str(mx.bfloat16))
+        assert hc_kernels._TG_FIT[key_w2r2] == 128
+        for a, b in zip(got_st, ref_st):
+            assert mx.allclose(a, b, atol=1e-5).item()
+        assert mx.allclose(got_o1.astype(mx.float32), ref_o1.astype(mx.float32), atol=2e-2).item()
+        assert mx.allclose(got_o2.astype(mx.float32), ref_o2.astype(mx.float32), atol=2e-2).item()
+
+        # Simulate all threadgroup sizes failing -> caches None and falls back.
+        monkeypatch.setattr(hc_kernels, "_TG_FIT", {})
+        monkeypatch.setattr(
+            hc_kernels.guard,
+            "eval",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("no pipeline")),
+        )
+        fb_w = hc_kernels.hc_write(streams, mw, ww, u1)
+        mx.eval(*fb_w)
+        assert hc_kernels._TG_FIT[("write", D, str(mx.bfloat16))] is None
+        for a, b in zip(fb_w, ref_w):
+            assert mx.allclose(a, b, atol=1e-5).item()
+    finally:
+        mx.set_default_device(prev)

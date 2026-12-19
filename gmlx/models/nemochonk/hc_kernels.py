@@ -29,10 +29,12 @@ from __future__ import annotations
 
 import os
 from functools import lru_cache
-from typing import Tuple
+from typing import Any, Optional, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
+
+from gmlx.eval_guard import guard
 
 Streams = Tuple[mx.array, mx.array, mx.array]
 
@@ -41,20 +43,21 @@ _HEADER = """
 using namespace metal;
 """
 
-# 256 threads per threadgroup (8 simdgroups), one threadgroup per token row.
-# Each thread processes N4 = ceil((D / 4) / 256) coalesced float4 vectors.
+# Up to 256 threads per threadgroup (SG = TG / 32 simdgroups), one threadgroup
+# per token row. Each thread processes N4 = ceil((D / 4) / TG) float4 vectors.
 _INIT_READ1_SRC = """
     const uint tid = thread_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     constexpr uint VEC_D = D / 4;
-    constexpr int N4 = (VEC_D + 255) / 256;
+    constexpr int SG = TG / 32;
+    constexpr int N4 = (VEC_D + TG - 1) / TG;
     const size_t row4 = size_t(threadgroup_position_in_grid.y) * size_t(VEC_D);
 
     const float r0 = rw[0], r1 = rw[1], r2 = rw[2];
     const float rsum = r0 + r1 + r2;
     const float eps_v = eps[0];
-    threadgroup float part[8];
+    threadgroup float part[SG];
 
     const device vec<InT, 4>* hv = reinterpret_cast<const device vec<InT, 4>*>(h) + row4;
     device float4* sfv = reinterpret_cast<device float4*>(sf) + row4;
@@ -65,7 +68,7 @@ _INIT_READ1_SRC = """
     float ssq = 0.0f;
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             const float4 x = float4(hv[col4]);
             sfv[col4] = x;
@@ -80,12 +83,12 @@ _INIT_READ1_SRC = """
 
     float tot = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) tot += part[i];
+    for (int i = 0; i < SG; ++i) tot += part[i];
     const float inv = metal::precise::rsqrt(tot / float(D) + eps_v);
 
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             outv[col4] = vec<OutT, 4>(vals[j] * inv * float4(nwv[col4]));
         }
@@ -97,14 +100,15 @@ _INIT_READ2_SRC = """
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     constexpr uint VEC_D = D / 4;
-    constexpr int N4 = (VEC_D + 255) / 256;
+    constexpr int SG = TG / 32;
+    constexpr int N4 = (VEC_D + TG - 1) / TG;
     const size_t row4 = size_t(threadgroup_position_in_grid.y) * size_t(VEC_D);
 
     const float rsum1 = rw1[0] + rw1[1] + rw1[2];
     const float rsum2 = rw2[0] + rw2[1] + rw2[2];
     const float eps_v = eps[0];
-    threadgroup float part1[8];
-    threadgroup float part2[8];
+    threadgroup float part1[SG];
+    threadgroup float part2[SG];
 
     const device vec<InT, 4>* hv = reinterpret_cast<const device vec<InT, 4>*>(h) + row4;
     device float4* sfv = reinterpret_cast<device float4*>(sf) + row4;
@@ -119,7 +123,7 @@ _INIT_READ2_SRC = """
     float ssq2 = 0.0f;
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             const float4 x = float4(hv[col4]);
             sfv[col4] = x;
@@ -141,7 +145,7 @@ _INIT_READ2_SRC = """
 
     float tot1 = 0.0f, tot2 = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < SG; ++i) {
         tot1 += part1[i];
         tot2 += part2[i];
     }
@@ -150,7 +154,7 @@ _INIT_READ2_SRC = """
 
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             out1v[col4] = vec<OutT, 4>(v1[j] * inv1 * float4(nw1v[col4]));
             out2v[col4] = vec<OutT, 4>(v2[j] * inv2 * float4(nw2v[col4]));
@@ -163,12 +167,13 @@ _READ1_SRC = """
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     constexpr uint VEC_D = D / 4;
-    constexpr int N4 = (VEC_D + 255) / 256;
+    constexpr int SG = TG / 32;
+    constexpr int N4 = (VEC_D + TG - 1) / TG;
     const size_t row4 = size_t(threadgroup_position_in_grid.y) * size_t(VEC_D);
 
     const float r0 = rw[0], r1 = rw[1], r2 = rw[2];
     const float eps_v = eps[0];
-    threadgroup float part[8];
+    threadgroup float part[SG];
 
     const device float4* s0v = reinterpret_cast<const device float4*>(s0) + row4;
     const device float4* s1v = reinterpret_cast<const device float4*>(s1) + row4;
@@ -180,7 +185,7 @@ _READ1_SRC = """
     float ssq = 0.0f;
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             const float4 v = fma(r0, s0v[col4], fma(r1, s1v[col4], r2 * s2v[col4]));
             vals[j] = v;
@@ -193,12 +198,12 @@ _READ1_SRC = """
 
     float tot = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) tot += part[i];
+    for (int i = 0; i < SG; ++i) tot += part[i];
     const float inv = metal::precise::rsqrt(tot / float(D) + eps_v);
 
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             outv[col4] = vec<OutT, 4>(vals[j] * inv * float4(nwv[col4]));
         }
@@ -210,14 +215,15 @@ _READ2_SRC = """
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     constexpr uint VEC_D = D / 4;
-    constexpr int N4 = (VEC_D + 255) / 256;
+    constexpr int SG = TG / 32;
+    constexpr int N4 = (VEC_D + TG - 1) / TG;
     const size_t row4 = size_t(threadgroup_position_in_grid.y) * size_t(VEC_D);
 
     const float a0 = rw1[0], a1 = rw1[1], a2 = rw1[2];
     const float b0 = rw2[0], b1 = rw2[1], b2 = rw2[2];
     const float eps_v = eps[0];
-    threadgroup float part1[8];
-    threadgroup float part2[8];
+    threadgroup float part1[SG];
+    threadgroup float part2[SG];
 
     const device float4* s0v = reinterpret_cast<const device float4*>(s0) + row4;
     const device float4* s1v = reinterpret_cast<const device float4*>(s1) + row4;
@@ -233,7 +239,7 @@ _READ2_SRC = """
     float ssq2 = 0.0f;
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             const float4 x0 = s0v[col4], x1 = s1v[col4], x2 = s2v[col4];
             const float4 y1 = fma(a0, x0, fma(a1, x1, a2 * x2));
@@ -254,7 +260,7 @@ _READ2_SRC = """
 
     float tot1 = 0.0f, tot2 = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < SG; ++i) {
         tot1 += part1[i];
         tot2 += part2[i];
     }
@@ -263,7 +269,7 @@ _READ2_SRC = """
 
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             out1v[col4] = vec<OutT, 4>(v1[j] * inv1 * float4(nw1v[col4]));
             out2v[col4] = vec<OutT, 4>(v2[j] * inv2 * float4(nw2v[col4]));
@@ -276,7 +282,8 @@ _WRITE_READ1_SRC = """
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     constexpr uint VEC_D = D / 4;
-    constexpr int N4 = (VEC_D + 255) / 256;
+    constexpr int SG = TG / 32;
+    constexpr int N4 = (VEC_D + TG - 1) / TG;
     const size_t row4 = size_t(threadgroup_position_in_grid.y) * size_t(VEC_D);
 
     const float m00 = mw[0], m01 = mw[1], m02 = mw[2];
@@ -285,7 +292,7 @@ _WRITE_READ1_SRC = """
     const float w0 = ww[0], w1 = ww[1], w2 = ww[2];
     const float r0 = rw[0], r1 = rw[1], r2 = rw[2];
     const float eps_v = eps[0];
-    threadgroup float part[8];
+    threadgroup float part[SG];
 
     const device float4* s0v = reinterpret_cast<const device float4*>(s0) + row4;
     const device float4* s1v = reinterpret_cast<const device float4*>(s1) + row4;
@@ -301,7 +308,7 @@ _WRITE_READ1_SRC = """
     float ssq = 0.0f;
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             const float4 x0 = s0v[col4], x1 = s1v[col4], x2 = s2v[col4];
             const float4 u = float4(updv[col4]);
@@ -322,12 +329,12 @@ _WRITE_READ1_SRC = """
 
     float tot = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) tot += part[i];
+    for (int i = 0; i < SG; ++i) tot += part[i];
     const float inv = metal::precise::rsqrt(tot / float(D) + eps_v);
 
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             outv[col4] = vec<OutT, 4>(vals[j] * inv * float4(nwv[col4]));
         }
@@ -339,7 +346,8 @@ _WRITE_READ2_SRC = """
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     constexpr uint VEC_D = D / 4;
-    constexpr int N4 = (VEC_D + 255) / 256;
+    constexpr int SG = TG / 32;
+    constexpr int N4 = (VEC_D + TG - 1) / TG;
     const size_t row4 = size_t(threadgroup_position_in_grid.y) * size_t(VEC_D);
 
     const float m00 = mw[0], m01 = mw[1], m02 = mw[2];
@@ -349,8 +357,8 @@ _WRITE_READ2_SRC = """
     const float a0 = rw1[0], a1 = rw1[1], a2 = rw1[2];
     const float b0 = rw2[0], b1 = rw2[1], b2 = rw2[2];
     const float eps_v = eps[0];
-    threadgroup float part1[8];
-    threadgroup float part2[8];
+    threadgroup float part1[SG];
+    threadgroup float part2[SG];
 
     const device float4* s0v = reinterpret_cast<const device float4*>(s0) + row4;
     const device float4* s1v = reinterpret_cast<const device float4*>(s1) + row4;
@@ -370,7 +378,7 @@ _WRITE_READ2_SRC = """
     float ssq2 = 0.0f;
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             const float4 x0 = s0v[col4], x1 = s1v[col4], x2 = s2v[col4];
             const float4 u = float4(updv[col4]);
@@ -398,7 +406,7 @@ _WRITE_READ2_SRC = """
 
     float tot1 = 0.0f, tot2 = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < SG; ++i) {
         tot1 += part1[i];
         tot2 += part2[i];
     }
@@ -407,7 +415,7 @@ _WRITE_READ2_SRC = """
 
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             out1v[col4] = vec<OutT, 4>(v1[j] * inv1 * float4(nw1v[col4]));
             out2v[col4] = vec<OutT, 4>(v2[j] * inv2 * float4(nw2v[col4]));
@@ -420,7 +428,8 @@ _WRITE2_READ1_SRC = """
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     constexpr uint VEC_D = D / 4;
-    constexpr int N4 = (VEC_D + 255) / 256;
+    constexpr int SG = TG / 32;
+    constexpr int N4 = (VEC_D + TG - 1) / TG;
     const size_t row4 = size_t(threadgroup_position_in_grid.y) * size_t(VEC_D);
 
     const float m00 = mw[0], m01 = mw[1], m02 = mw[2];
@@ -429,7 +438,7 @@ _WRITE2_READ1_SRC = """
     const float w0 = ww[0], w1 = ww[1], w2 = ww[2];
     const float r0 = rw[0], r1 = rw[1], r2 = rw[2];
     const float eps_v = eps[0];
-    threadgroup float part[8];
+    threadgroup float part[SG];
 
     const device float4* s0v = reinterpret_cast<const device float4*>(s0) + row4;
     const device float4* s1v = reinterpret_cast<const device float4*>(s1) + row4;
@@ -446,7 +455,7 @@ _WRITE2_READ1_SRC = """
     float ssq = 0.0f;
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             const float4 x0 = s0v[col4], x1 = s1v[col4], x2 = s2v[col4];
             const float4 u = float4(u1v[col4]) + float4(u2v[col4]);
@@ -467,12 +476,12 @@ _WRITE2_READ1_SRC = """
 
     float tot = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) tot += part[i];
+    for (int i = 0; i < SG; ++i) tot += part[i];
     const float inv = metal::precise::rsqrt(tot / float(D) + eps_v);
 
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             outv[col4] = vec<OutT, 4>(vals[j] * inv * float4(nwv[col4]));
         }
@@ -484,7 +493,8 @@ _WRITE2_READ2_SRC = """
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     constexpr uint VEC_D = D / 4;
-    constexpr int N4 = (VEC_D + 255) / 256;
+    constexpr int SG = TG / 32;
+    constexpr int N4 = (VEC_D + TG - 1) / TG;
     const size_t row4 = size_t(threadgroup_position_in_grid.y) * size_t(VEC_D);
 
     const float m00 = mw[0], m01 = mw[1], m02 = mw[2];
@@ -494,8 +504,8 @@ _WRITE2_READ2_SRC = """
     const float a0 = rw1[0], a1 = rw1[1], a2 = rw1[2];
     const float b0 = rw2[0], b1 = rw2[1], b2 = rw2[2];
     const float eps_v = eps[0];
-    threadgroup float part1[8];
-    threadgroup float part2[8];
+    threadgroup float part1[SG];
+    threadgroup float part2[SG];
 
     const device float4* s0v = reinterpret_cast<const device float4*>(s0) + row4;
     const device float4* s1v = reinterpret_cast<const device float4*>(s1) + row4;
@@ -516,7 +526,7 @@ _WRITE2_READ2_SRC = """
     float ssq2 = 0.0f;
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             const float4 x0 = s0v[col4], x1 = s1v[col4], x2 = s2v[col4];
             const float4 u = float4(u1v[col4]) + float4(u2v[col4]);
@@ -544,7 +554,7 @@ _WRITE2_READ2_SRC = """
 
     float tot1 = 0.0f, tot2 = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < SG; ++i) {
         tot1 += part1[i];
         tot2 += part2[i];
     }
@@ -553,7 +563,7 @@ _WRITE2_READ2_SRC = """
 
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             out1v[col4] = vec<OutT, 4>(v1[j] * inv1 * float4(nw1v[col4]));
             out2v[col4] = vec<OutT, 4>(v2[j] * inv2 * float4(nw2v[col4]));
@@ -566,7 +576,8 @@ _WRITE_HEAD_SRC = """
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     constexpr uint VEC_D = D / 4;
-    constexpr int N4 = (VEC_D + 255) / 256;
+    constexpr int SG = TG / 32;
+    constexpr int N4 = (VEC_D + TG - 1) / TG;
     const size_t row4 = size_t(threadgroup_position_in_grid.y) * size_t(VEC_D);
 
     const float m00 = mw[0], m01 = mw[1], m02 = mw[2];
@@ -575,7 +586,7 @@ _WRITE_HEAD_SRC = """
     const float w0 = ww[0], w1 = ww[1], w2 = ww[2];
     const float r0 = rw[0], r1 = rw[1], r2 = rw[2];
     const float eps_v = eps[0];
-    threadgroup float part[8];
+    threadgroup float part[SG];
 
     const device float4* s0v = reinterpret_cast<const device float4*>(s0) + row4;
     const device float4* s1v = reinterpret_cast<const device float4*>(s1) + row4;
@@ -588,7 +599,7 @@ _WRITE_HEAD_SRC = """
     float ssq = 0.0f;
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             const float4 x0 = s0v[col4], x1 = s1v[col4], x2 = s2v[col4];
             const float4 u = float4(updv[col4]);
@@ -606,12 +617,12 @@ _WRITE_HEAD_SRC = """
 
     float tot = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) tot += part[i];
+    for (int i = 0; i < SG; ++i) tot += part[i];
     const float inv = metal::precise::rsqrt(tot / float(D) + eps_v);
 
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             outv[col4] = vec<OutT, 4>(vals[j] * inv * float4(nwv[col4]));
         }
@@ -623,7 +634,8 @@ _WRITE2_HEAD_SRC = """
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     constexpr uint VEC_D = D / 4;
-    constexpr int N4 = (VEC_D + 255) / 256;
+    constexpr int SG = TG / 32;
+    constexpr int N4 = (VEC_D + TG - 1) / TG;
     const size_t row4 = size_t(threadgroup_position_in_grid.y) * size_t(VEC_D);
 
     const float m00 = mw[0], m01 = mw[1], m02 = mw[2];
@@ -632,7 +644,7 @@ _WRITE2_HEAD_SRC = """
     const float w0 = ww[0], w1 = ww[1], w2 = ww[2];
     const float r0 = rw[0], r1 = rw[1], r2 = rw[2];
     const float eps_v = eps[0];
-    threadgroup float part[8];
+    threadgroup float part[SG];
 
     const device float4* s0v = reinterpret_cast<const device float4*>(s0) + row4;
     const device float4* s1v = reinterpret_cast<const device float4*>(s1) + row4;
@@ -646,7 +658,7 @@ _WRITE2_HEAD_SRC = """
     float ssq = 0.0f;
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             const float4 x0 = s0v[col4], x1 = s1v[col4], x2 = s2v[col4];
             const float4 u = float4(u1v[col4]) + float4(u2v[col4]);
@@ -664,12 +676,12 @@ _WRITE2_HEAD_SRC = """
 
     float tot = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) tot += part[i];
+    for (int i = 0; i < SG; ++i) tot += part[i];
     const float inv = metal::precise::rsqrt(tot / float(D) + eps_v);
 
     #pragma unroll
     for (int j = 0; j < N4; ++j) {
-        const uint col4 = uint(j * 256) + tid;
+        const uint col4 = uint(j * TG) + tid;
         if (col4 < VEC_D) {
             outv[col4] = vec<OutT, 4>(vals[j] * inv * float4(nwv[col4]));
         }
@@ -694,6 +706,8 @@ _WRITE_SRC = """
 """
 
 _EPS_CACHE: dict[float, mx.array] = {}
+_TG_FIT: dict = {}
+_UNSET = object()
 _HALF_OR_F32 = (mx.bfloat16, mx.float16, mx.float32)
 
 
@@ -702,6 +716,81 @@ def _eps_arr(eps: float) -> mx.array:
     if arr is None:
         arr = _EPS_CACHE[eps] = mx.array([eps], dtype=mx.float32)
     return arr
+
+
+def _initial_tg(vec_d: int) -> int:
+    tg = 256
+    while tg > vec_d and tg > 32:
+        tg //= 2
+    return tg
+
+
+def _probe_tg(key, vec_d: int, launch_fn) -> Optional[int]:
+    cached = _TG_FIT.get(key, _UNSET)
+    if cached is not _UNSET:
+        return cached
+    tg = _initial_tg(vec_d)
+    fit = None
+    while tg >= 32:
+        try:
+            guard.eval(
+                launch_fn(tg),
+                site="nemochonk.hc_kernels._probe_tg",
+                owner="scratch",
+            )
+            fit = tg
+            break
+        except Exception:  # noqa: BLE001
+            tg //= 2
+    _TG_FIT[key] = fit
+    return fit
+
+
+def _run_reduce(
+    name: str,
+    d: int,
+    rows: int,
+    inputs: list[mx.array],
+    tmpl_rest: list[tuple[str, Any]],
+    out_shapes: list[tuple[int, ...]],
+    out_dtypes: list[mx.Dtype],
+):
+    kerns = _jit_kernels()
+    if kerns is None:
+        return None
+    kern = kerns[name]
+    key = (name, d, *(str(v) for _, v in tmpl_rest))
+    tg = _TG_FIT.get(key, _UNSET)
+    if tg is _UNSET:
+        probe_in = [
+            mx.zeros((1, d), dtype=a.dtype)
+            if a.ndim >= 2 and a.shape[-1] == d
+            else mx.zeros(a.shape, dtype=a.dtype)
+            for a in inputs
+        ]
+        probe_shapes = [(1, d) for _ in out_shapes]
+        tg = _probe_tg(
+            key,
+            d // 4,
+            lambda t: kern(
+                inputs=probe_in,
+                template=[("D", d), ("TG", t), *tmpl_rest],
+                grid=(t, 1, 1),
+                threadgroup=(t, 1, 1),
+                output_shapes=probe_shapes,
+                output_dtypes=out_dtypes,
+            ),
+        )
+    if tg is None:
+        return None
+    return kern(
+        inputs=inputs,
+        template=[("D", d), ("TG", tg), *tmpl_rest],
+        grid=(tg, rows, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
+    )
 
 
 @lru_cache(maxsize=1)
@@ -906,23 +995,18 @@ def hc_init_read_norm(
         and read_w.dtype == mx.float32
         and norm.weight.dtype in _HALF_OR_F32
     ):
-        kerns = _jit_kernels()
-        if kerns is not None:
-            d = h.shape[-1]
-            rows = h.size // d
-            sf, out = kerns["init_read1"](
-                inputs=[h, read_w, norm.weight, _eps_arr(norm.eps)],
-                template=[
-                    ("D", d),
-                    ("InT", h.dtype),
-                    ("NW", norm.weight.dtype),
-                    ("OutT", out_dtype),
-                ],
-                grid=(256, rows, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[h.shape, h.shape],
-                output_dtypes=[mx.float32, out_dtype],
-            )
+        d = h.shape[-1]
+        res = _run_reduce(
+            "init_read1",
+            d,
+            h.size // d,
+            [h, read_w, norm.weight, _eps_arr(norm.eps)],
+            [("InT", h.dtype), ("NW", norm.weight.dtype), ("OutT", out_dtype)],
+            [h.shape, h.shape],
+            [mx.float32, out_dtype],
+        )
+        if res is not None:
+            sf, out = res
             return (sf, sf, sf), out
     streams = hc_init(h)
     return streams, hc_read_norm(streams, read_w, norm, out_dtype, training=training)
@@ -947,28 +1031,23 @@ def hc_init_read2_norm(
         and norm1.weight.dtype in _HALF_OR_F32
         and norm1.weight.dtype == norm2.weight.dtype
     ):
-        kerns = _jit_kernels()
-        if kerns is not None:
-            d = h.shape[-1]
-            rows = h.size // d
-            sf, out1, out2 = kerns["init_read2"](
-                inputs=[
-                    h,
-                    read_w1, norm1.weight,
-                    read_w2, norm2.weight,
-                    _eps_arr(norm1.eps),
-                ],
-                template=[
-                    ("D", d),
-                    ("InT", h.dtype),
-                    ("NW", norm1.weight.dtype),
-                    ("OutT", out_dtype),
-                ],
-                grid=(256, rows, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[h.shape, h.shape, h.shape],
-                output_dtypes=[mx.float32, out_dtype, out_dtype],
-            )
+        d = h.shape[-1]
+        res = _run_reduce(
+            "init_read2",
+            d,
+            h.size // d,
+            [
+                h,
+                read_w1, norm1.weight,
+                read_w2, norm2.weight,
+                _eps_arr(norm1.eps),
+            ],
+            [("InT", h.dtype), ("NW", norm1.weight.dtype), ("OutT", out_dtype)],
+            [h.shape, h.shape, h.shape],
+            [mx.float32, out_dtype, out_dtype],
+        )
+        if res is not None:
+            sf, out1, out2 = res
             return (sf, sf, sf), out1, out2
     streams = hc_init(h)
     out1, out2 = hc_read2_norm(
@@ -993,18 +1072,18 @@ def hc_read_norm(
         and read_w.dtype == mx.float32
         and norm.weight.dtype in _HALF_OR_F32
     ):
-        kerns = _jit_kernels()
-        if kerns is not None:
-            d = s0.shape[-1]
-            rows = s0.size // d
-            (out,) = kerns["read1"](
-                inputs=[s0, s1, s2, read_w, norm.weight, _eps_arr(norm.eps)],
-                template=[("D", d), ("NW", norm.weight.dtype), ("OutT", out_dtype)],
-                grid=(256, rows, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[s0.shape],
-                output_dtypes=[out_dtype],
-            )
+        d = s0.shape[-1]
+        res = _run_reduce(
+            "read1",
+            d,
+            s0.size // d,
+            [s0, s1, s2, read_w, norm.weight, _eps_arr(norm.eps)],
+            [("NW", norm.weight.dtype), ("OutT", out_dtype)],
+            [s0.shape],
+            [out_dtype],
+        )
+        if res is not None:
+            (out,) = res
             return out
     h = _read_sum_op(s0, s1, s2, read_w)
     return mx.fast.rms_norm(h, norm.weight.astype(mx.float32), norm.eps).astype(out_dtype)
@@ -1031,23 +1110,23 @@ def hc_read2_norm(
         and norm1.weight.dtype in _HALF_OR_F32
         and norm1.weight.dtype == norm2.weight.dtype
     ):
-        kerns = _jit_kernels()
-        if kerns is not None:
-            d = s0.shape[-1]
-            rows = s0.size // d
-            out1, out2 = kerns["read2"](
-                inputs=[
-                    s0, s1, s2,
-                    read_w1, norm1.weight,
-                    read_w2, norm2.weight,
-                    _eps_arr(norm1.eps),
-                ],
-                template=[("D", d), ("NW", norm1.weight.dtype), ("OutT", out_dtype)],
-                grid=(256, rows, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[s0.shape, s0.shape],
-                output_dtypes=[out_dtype, out_dtype],
-            )
+        d = s0.shape[-1]
+        res = _run_reduce(
+            "read2",
+            d,
+            s0.size // d,
+            [
+                s0, s1, s2,
+                read_w1, norm1.weight,
+                read_w2, norm2.weight,
+                _eps_arr(norm1.eps),
+            ],
+            [("NW", norm1.weight.dtype), ("OutT", out_dtype)],
+            [s0.shape, s0.shape],
+            [out_dtype, out_dtype],
+        )
+        if res is not None:
+            out1, out2 = res
             return out1, out2
     return (
         hc_read_norm(streams, read_w1, norm1, out_dtype, training=training),
@@ -1076,17 +1155,39 @@ def hc_write(
         if kerns is not None:
             d = s0.shape[-1]
             vec_d = d // 4
-            rows = s0.size // d
-            tg_x = min(256, vec_d)
-            ns0, ns1, ns2 = kerns["write"](
-                inputs=[s0, s1, s2, mix_w, write_w, update],
-                template=[("D", d), ("UpdT", update.dtype)],
-                grid=(vec_d, rows, 1),
-                threadgroup=(tg_x, 1, 1),
-                output_shapes=[s0.shape, s0.shape, s0.shape],
-                output_dtypes=[mx.float32, mx.float32, mx.float32],
-            )
-            return (ns0, ns1, ns2)
+            key = ("write", d, str(update.dtype))
+            tg_x = _TG_FIT.get(key, _UNSET)
+            if tg_x is _UNSET:
+                tg_x = _probe_tg(
+                    key,
+                    vec_d,
+                    lambda t: kerns["write"](
+                        inputs=[
+                            mx.zeros((1, d), dtype=mx.float32),
+                            mx.zeros((1, d), dtype=mx.float32),
+                            mx.zeros((1, d), dtype=mx.float32),
+                            mx.zeros((3, 3), dtype=mx.float32),
+                            mx.zeros((3,), dtype=mx.float32),
+                            mx.zeros((1, d), dtype=update.dtype),
+                        ],
+                        template=[("D", d), ("UpdT", update.dtype)],
+                        grid=(vec_d, 1, 1),
+                        threadgroup=(t, 1, 1),
+                        output_shapes=[(1, d), (1, d), (1, d)],
+                        output_dtypes=[mx.float32, mx.float32, mx.float32],
+                    ),
+                )
+            if tg_x is not None:
+                rows = s0.size // d
+                ns0, ns1, ns2 = kerns["write"](
+                    inputs=[s0, s1, s2, mix_w, write_w, update],
+                    template=[("D", d), ("UpdT", update.dtype)],
+                    grid=(vec_d, rows, 1),
+                    threadgroup=(tg_x, 1, 1),
+                    output_shapes=[s0.shape, s0.shape, s0.shape],
+                    output_dtypes=[mx.float32, mx.float32, mx.float32],
+                )
+                return (ns0, ns1, ns2)
     return _write_op(s0, s1, s2, mix_w, write_w, update)
 
 
@@ -1113,27 +1214,22 @@ def hc_write_read_norm(
         and read_w.dtype == mx.float32
         and norm.weight.dtype in _HALF_OR_F32
     ):
-        kerns = _jit_kernels()
-        if kerns is not None:
-            d = s0.shape[-1]
-            rows = s0.size // d
-            ns0, ns1, ns2, out = kerns["write_read1"](
-                inputs=[
-                    s0, s1, s2,
-                    mix_w, write_w, update,
-                    read_w, norm.weight, _eps_arr(norm.eps),
-                ],
-                template=[
-                    ("D", d),
-                    ("UpdT", update.dtype),
-                    ("NW", norm.weight.dtype),
-                    ("OutT", out_dtype),
-                ],
-                grid=(256, rows, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[s0.shape, s0.shape, s0.shape, s0.shape],
-                output_dtypes=[mx.float32, mx.float32, mx.float32, out_dtype],
-            )
+        d = s0.shape[-1]
+        res = _run_reduce(
+            "write_read1",
+            d,
+            s0.size // d,
+            [
+                s0, s1, s2,
+                mix_w, write_w, update,
+                read_w, norm.weight, _eps_arr(norm.eps),
+            ],
+            [("UpdT", update.dtype), ("NW", norm.weight.dtype), ("OutT", out_dtype)],
+            [s0.shape, s0.shape, s0.shape, s0.shape],
+            [mx.float32, mx.float32, mx.float32, out_dtype],
+        )
+        if res is not None:
+            ns0, ns1, ns2, out = res
             return (ns0, ns1, ns2), out
     new_streams = hc_write(streams, mix_w, write_w, update, training=training)
     return new_streams, hc_read_norm(new_streams, read_w, norm, out_dtype, training=training)
@@ -1167,29 +1263,24 @@ def hc_write_read2_norm(
         and norm1.weight.dtype in _HALF_OR_F32
         and norm1.weight.dtype == norm2.weight.dtype
     ):
-        kerns = _jit_kernels()
-        if kerns is not None:
-            d = s0.shape[-1]
-            rows = s0.size // d
-            ns0, ns1, ns2, out1, out2 = kerns["write_read2"](
-                inputs=[
-                    s0, s1, s2,
-                    mix_w, write_w, update,
-                    read_w1, norm1.weight,
-                    read_w2, norm2.weight,
-                    _eps_arr(norm1.eps),
-                ],
-                template=[
-                    ("D", d),
-                    ("UpdT", update.dtype),
-                    ("NW", norm1.weight.dtype),
-                    ("OutT", out_dtype),
-                ],
-                grid=(256, rows, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[s0.shape, s0.shape, s0.shape, s0.shape, s0.shape],
-                output_dtypes=[mx.float32, mx.float32, mx.float32, out_dtype, out_dtype],
-            )
+        d = s0.shape[-1]
+        res = _run_reduce(
+            "write_read2",
+            d,
+            s0.size // d,
+            [
+                s0, s1, s2,
+                mix_w, write_w, update,
+                read_w1, norm1.weight,
+                read_w2, norm2.weight,
+                _eps_arr(norm1.eps),
+            ],
+            [("UpdT", update.dtype), ("NW", norm1.weight.dtype), ("OutT", out_dtype)],
+            [s0.shape, s0.shape, s0.shape, s0.shape, s0.shape],
+            [mx.float32, mx.float32, mx.float32, out_dtype, out_dtype],
+        )
+        if res is not None:
+            ns0, ns1, ns2, out1, out2 = res
             return (ns0, ns1, ns2), out1, out2
     new_streams = hc_write(streams, mix_w, write_w, update, training=training)
     out1, out2 = hc_read2_norm(
@@ -1224,27 +1315,22 @@ def hc_write2_read_norm(
         and read_w.dtype == mx.float32
         and norm.weight.dtype in _HALF_OR_F32
     ):
-        kerns = _jit_kernels()
-        if kerns is not None:
-            d = s0.shape[-1]
-            rows = s0.size // d
-            ns0, ns1, ns2, out = kerns["write2_read1"](
-                inputs=[
-                    s0, s1, s2,
-                    mix_w, write_w, upd1, upd2,
-                    read_w, norm.weight, _eps_arr(norm.eps),
-                ],
-                template=[
-                    ("D", d),
-                    ("UpdT", upd1.dtype),
-                    ("NW", norm.weight.dtype),
-                    ("OutT", out_dtype),
-                ],
-                grid=(256, rows, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[s0.shape, s0.shape, s0.shape, s0.shape],
-                output_dtypes=[mx.float32, mx.float32, mx.float32, out_dtype],
-            )
+        d = s0.shape[-1]
+        res = _run_reduce(
+            "write2_read1",
+            d,
+            s0.size // d,
+            [
+                s0, s1, s2,
+                mix_w, write_w, upd1, upd2,
+                read_w, norm.weight, _eps_arr(norm.eps),
+            ],
+            [("UpdT", upd1.dtype), ("NW", norm.weight.dtype), ("OutT", out_dtype)],
+            [s0.shape, s0.shape, s0.shape, s0.shape],
+            [mx.float32, mx.float32, mx.float32, out_dtype],
+        )
+        if res is not None:
+            ns0, ns1, ns2, out = res
             return (ns0, ns1, ns2), out
     new_streams = _write2_op(s0, s1, s2, mix_w, write_w, upd1, upd2)
     return new_streams, hc_read_norm(new_streams, read_w, norm, out_dtype, training=training)
@@ -1281,29 +1367,24 @@ def hc_write2_read2_norm(
         and norm1.weight.dtype in _HALF_OR_F32
         and norm1.weight.dtype == norm2.weight.dtype
     ):
-        kerns = _jit_kernels()
-        if kerns is not None:
-            d = s0.shape[-1]
-            rows = s0.size // d
-            ns0, ns1, ns2, out1, out2 = kerns["write2_read2"](
-                inputs=[
-                    s0, s1, s2,
-                    mix_w, write_w, upd1, upd2,
-                    read_w1, norm1.weight,
-                    read_w2, norm2.weight,
-                    _eps_arr(norm1.eps),
-                ],
-                template=[
-                    ("D", d),
-                    ("UpdT", upd1.dtype),
-                    ("NW", norm1.weight.dtype),
-                    ("OutT", out_dtype),
-                ],
-                grid=(256, rows, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[s0.shape, s0.shape, s0.shape, s0.shape, s0.shape],
-                output_dtypes=[mx.float32, mx.float32, mx.float32, out_dtype, out_dtype],
-            )
+        d = s0.shape[-1]
+        res = _run_reduce(
+            "write2_read2",
+            d,
+            s0.size // d,
+            [
+                s0, s1, s2,
+                mix_w, write_w, upd1, upd2,
+                read_w1, norm1.weight,
+                read_w2, norm2.weight,
+                _eps_arr(norm1.eps),
+            ],
+            [("UpdT", upd1.dtype), ("NW", norm1.weight.dtype), ("OutT", out_dtype)],
+            [s0.shape, s0.shape, s0.shape, s0.shape, s0.shape],
+            [mx.float32, mx.float32, mx.float32, out_dtype, out_dtype],
+        )
+        if res is not None:
+            ns0, ns1, ns2, out1, out2 = res
             return (ns0, ns1, ns2), out1, out2
     new_streams = _write2_op(s0, s1, s2, mix_w, write_w, upd1, upd2)
     out1, out2 = hc_read2_norm(
@@ -1335,27 +1416,22 @@ def hc_write_head_norm(
         and read_w.dtype == mx.float32
         and norm.weight.dtype in _HALF_OR_F32
     ):
-        kerns = _jit_kernels()
-        if kerns is not None:
-            d = s0.shape[-1]
-            rows = s0.size // d
-            (out,) = kerns["write_head"](
-                inputs=[
-                    s0, s1, s2,
-                    mix_w, write_w, update,
-                    read_w, norm.weight, _eps_arr(norm.eps),
-                ],
-                template=[
-                    ("D", d),
-                    ("UpdT", update.dtype),
-                    ("NW", norm.weight.dtype),
-                    ("OutT", out_dtype),
-                ],
-                grid=(256, rows, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[s0.shape],
-                output_dtypes=[out_dtype],
-            )
+        d = s0.shape[-1]
+        res = _run_reduce(
+            "write_head",
+            d,
+            s0.size // d,
+            [
+                s0, s1, s2,
+                mix_w, write_w, update,
+                read_w, norm.weight, _eps_arr(norm.eps),
+            ],
+            [("UpdT", update.dtype), ("NW", norm.weight.dtype), ("OutT", out_dtype)],
+            [s0.shape],
+            [out_dtype],
+        )
+        if res is not None:
+            (out,) = res
             return out
     new_streams = hc_write(streams, mix_w, write_w, update, training=training)
     return hc_read_norm(new_streams, read_w, norm, out_dtype, training=training)
@@ -1387,27 +1463,22 @@ def hc_write2_head_norm(
         and read_w.dtype == mx.float32
         and norm.weight.dtype in _HALF_OR_F32
     ):
-        kerns = _jit_kernels()
-        if kerns is not None:
-            d = s0.shape[-1]
-            rows = s0.size // d
-            (out,) = kerns["write2_head"](
-                inputs=[
-                    s0, s1, s2,
-                    mix_w, write_w, upd1, upd2,
-                    read_w, norm.weight, _eps_arr(norm.eps),
-                ],
-                template=[
-                    ("D", d),
-                    ("UpdT", upd1.dtype),
-                    ("NW", norm.weight.dtype),
-                    ("OutT", out_dtype),
-                ],
-                grid=(256, rows, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[s0.shape],
-                output_dtypes=[out_dtype],
-            )
+        d = s0.shape[-1]
+        res = _run_reduce(
+            "write2_head",
+            d,
+            s0.size // d,
+            [
+                s0, s1, s2,
+                mix_w, write_w, upd1, upd2,
+                read_w, norm.weight, _eps_arr(norm.eps),
+            ],
+            [("UpdT", upd1.dtype), ("NW", norm.weight.dtype), ("OutT", out_dtype)],
+            [s0.shape],
+            [out_dtype],
+        )
+        if res is not None:
+            (out,) = res
             return out
     new_streams = _write2_op(s0, s1, s2, mix_w, write_w, upd1, upd2)
     return hc_read_norm(new_streams, read_w, norm, out_dtype, training=training)

@@ -79,7 +79,7 @@ def _block_diagonal_mask(
     )
     same = img_ids[:, None] == img_ids[None, :]
     zero = mx.array(0.0, dtype=dtype)
-    neg = mx.array(-1e9, dtype=dtype)
+    neg = mx.array(-float("inf"), dtype=dtype)
     return mx.where(same, zero, neg)[None, None, :, :]
 
 

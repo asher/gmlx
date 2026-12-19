@@ -201,7 +201,7 @@ FP32_KEEP = (
 )
 
 _KQ_OPS_CACHE: dict[str, Any] = {}
-_KQ_ROUTER_SIGMOID: Optional[bool] = None
+_KQ_ROUTER_SIGMOID: dict[str, bool] = {}
 
 
 def _kq_op(name: str):
@@ -217,15 +217,28 @@ def _kq_op(name: str):
     return _KQ_OPS_CACHE[name]
 
 
-def _kq_router_supports_sigmoid() -> bool:
-    global _KQ_ROUTER_SIGMOID
-    if _KQ_ROUTER_SIGMOID is None:
-        fn = _kq_op("moe_router_topk")
+def _kq_router_supports_sigmoid(op_name: str = "moe_router_topk") -> bool:
+    cached = _KQ_ROUTER_SIGMOID.get(op_name)
+    if cached is None:
+        fn = _kq_op(op_name)
         doc = getattr(fn, "__doc__", "") or ""
-        _KQ_ROUTER_SIGMOID = (
-            fn is not None and "sigmoid" in doc and "bias" in doc and "scale" in doc
-        )
-    return _KQ_ROUTER_SIGMOID
+        if op_name == "moe_router_topk":
+            cached = (
+                fn is not None
+                and "sigmoid" in doc
+                and "bias" in doc
+                and "scale" in doc
+            )
+        else:
+            cached = (
+                fn is not None
+                and "scoring" in doc
+                and "bias" in doc
+                and "scale" in doc
+                and _kq_router_supports_sigmoid("moe_router_topk")
+            )
+        _KQ_ROUTER_SIGMOID[op_name] = cached
+    return cached
 
 
 def _flag_on(name: str, default: bool = True) -> bool:
@@ -975,7 +988,6 @@ class NemochonkMoEGate(nn.Module):
             and mx.default_device() == mx.gpu
             and mx.metal.is_available()
             and _flag_on("GMLX_FUSED_MOE_ROUTER", True)
-            and _kq_router_supports_sigmoid()
         ):
             t = x.size // d_in
             scale = (
@@ -983,7 +995,11 @@ class NemochonkMoEGate(nn.Module):
                 if self.routed_scaling_factor == 0.0
                 else self.routed_scaling_factor
             )
-            if 1 <= t <= 16 and d_in % 4 == 0:
+            if (
+                1 <= t <= 16
+                and d_in % 4 == 0
+                and _kq_router_supports_sigmoid("moe_router_matmul_topk")
+            ):
                 mm_topk = _kq_op("moe_router_matmul_topk")
                 if mm_topk is not None:
                     inds, scores = mm_topk(
@@ -998,20 +1014,21 @@ class NemochonkMoEGate(nn.Module):
                     )
                     out_shape = (*x.shape[:-1], self.top_k)
                     return inds.reshape(out_shape), scores.reshape(out_shape)
-            r_topk = _kq_op("moe_router_topk")
-            if r_topk is not None and t >= 1:
-                logits = router_logits(x, self.weight, self.training)
-                inds, scores = r_topk(
-                    logits.reshape(t, self.num_experts),
-                    self.top_k,
-                    norm_topk_prob=self.norm_topk_prob,
-                    shared_gate=False,
-                    bias=self.e_score_correction_bias,
-                    scoring="sigmoid",
-                    scale=scale,
-                )
-                out_shape = (*x.shape[:-1], self.top_k)
-                return inds.reshape(out_shape), scores.reshape(out_shape)
+            if t >= 1 and _kq_router_supports_sigmoid("moe_router_topk"):
+                r_topk = _kq_op("moe_router_topk")
+                if r_topk is not None:
+                    logits = router_logits(x, self.weight, self.training)
+                    inds, scores = r_topk(
+                        logits.reshape(t, self.num_experts),
+                        self.top_k,
+                        norm_topk_prob=self.norm_topk_prob,
+                        shared_gate=False,
+                        bias=self.e_score_correction_bias,
+                        scoring="sigmoid",
+                        scale=scale,
+                    )
+                    out_shape = (*x.shape[:-1], self.top_k)
+                    return inds.reshape(out_shape), scores.reshape(out_shape)
 
         logits = router_logits(x, self.weight, self.training)
         return _select_experts(
@@ -1689,6 +1706,73 @@ def _row_bytes(cfg) -> float:
     return float(heads * 4 * 6 * (64 + dk) + hidden * 48)
 
 
+_HALF_DTYPES = (mx.bfloat16, mx.float16)
+
+
+def _sparse_prefill_half_precision(model, prompt_cache) -> bool:
+    """Return False when a live model or cache would run sparse prefill in fp32."""
+    from gmlx.gen import prefill_decay
+
+    for c in prefill_decay._walk_caches(prompt_cache):
+        if isinstance(c, NemochonkAttnCache):
+            for arr in (c._kb, c._vb, c._ib):
+                if arr is not None and arr.dtype not in _HALF_DTYPES:
+                    return False
+
+    lm = getattr(model, "language_model", model)
+    inner = getattr(lm, "model", lm)
+    embed = getattr(inner, "embed_tokens", None) or getattr(inner, "_input_embed", None)
+    layers = getattr(inner, "layers", None)
+    if embed is None and not layers:
+        return True
+
+    act_dtype = None
+    if embed is not None:
+        od = getattr(embed, "out_dtype", None)
+        if isinstance(od, mx.Dtype):
+            act_dtype = od
+        else:
+            ew = getattr(embed, "weight", None)
+            if isinstance(ew, mx.array) and ew.dtype in _HALF_DTYPES + (mx.float32,):
+                act_dtype = ew.dtype
+    if act_dtype is None or act_dtype == mx.float32:
+        if layers:
+            l0 = layers[0]
+            for cand in (
+                getattr(getattr(l0, "self_attn", None), "q_proj", None),
+                getattr(l0, "input_layernorm", None),
+            ):
+                w = getattr(cand, "weight", None)
+                if isinstance(w, mx.array) and w.dtype in _HALF_DTYPES:
+                    act_dtype = w.dtype
+                    break
+        else:
+            nw = getattr(getattr(inner, "norm", None), "weight", None)
+            if isinstance(nw, mx.array) and nw.dtype in _HALF_DTYPES:
+                act_dtype = nw.dtype
+    if act_dtype is not None and act_dtype not in _HALF_DTYPES:
+        return False
+
+    if layers:
+        for layer in layers:
+            attn = getattr(layer, "self_attn", None)
+            if not isinstance(attn, NemochonkSparseMQA):
+                continue
+            idx = getattr(attn, "indexer", None)
+            for proj in (
+                getattr(attn, "q_proj", None),
+                getattr(attn, "k_proj", None),
+                getattr(attn, "v_proj", None),
+                getattr(idx, "wq_b", None),
+                getattr(idx, "wk", None),
+            ):
+                w = getattr(proj, "weight", None)
+                if isinstance(w, mx.array) and w.dtype == mx.float32:
+                    return False
+            break
+    return True
+
+
 def _sparse_prefill_ready(cfg) -> bool:
     if mx.default_device() != mx.gpu or not mx.metal.is_available():
         return False
@@ -1698,6 +1782,18 @@ def _sparse_prefill_ready(cfg) -> bool:
     ):
         return False
     from gmlx.gen import prefill_decay
+    from gmlx.load.dtypes import activation_dtype
+
+    if activation_dtype("nemochonk") not in _HALF_DTYPES:
+        return False
+    for key in ("torch_dtype", "dtype"):
+        dt = prefill_decay._config_value(cfg, key)
+        if dt is None:
+            continue
+        if (isinstance(dt, mx.Dtype) and dt == mx.float32) or (
+            isinstance(dt, str) and dt.lower() in ("float32", "fp32")
+        ):
+            return False
 
     def val(name: str, default: int) -> int:
         v = prefill_decay._config_value(cfg, name)
@@ -1736,7 +1832,9 @@ def _register_prefill_costs() -> None:
 
     def score_profile(model, prompt_cache):
         cfg = getattr(model, "config", None) or getattr(model, "args", model)
-        if not _sparse_prefill_ready(cfg):
+        if not _sparse_prefill_ready(cfg) or not _sparse_prefill_half_precision(
+            model, prompt_cache
+        ):
             return None
         return base_provider(model, prompt_cache)
 
