@@ -940,10 +940,14 @@ def _pq_cand(rows: mx.array, temp: float, top_k: int, top_p: float,
 
     Returns ``(ids [n, k], probs [n, k])`` in descending logprob order,
     matching _pq_probs exactly whenever 0 < top_k <= _SHARP_CAND_MAX_K."""
-    x = rows.astype(mx.float32)
-    lse = mx.logsumexp(x, axis=-1, keepdims=True)
-    ids = topk.topk_ids(x, top_k)                             # [n, k]
-    lp = mx.take_along_axis(x, ids, axis=-1) - lse
+    ids = topk.topk_ids(rows, top_k)                          # [n, k]
+    cand = mx.take_along_axis(rows, ids, axis=-1).astype(mx.float32)
+    if 0.0 < top_p < 1.0:
+        x = rows.astype(mx.float32)
+        lse = mx.logsumexp(x, axis=-1, keepdims=True)
+        lp = cand - lse
+    else:
+        lp = cand
     order = mx.argsort(-lp, axis=-1)
     ids = mx.take_along_axis(ids, order, axis=-1)
     lp = mx.take_along_axis(lp, order, axis=-1)               # descending

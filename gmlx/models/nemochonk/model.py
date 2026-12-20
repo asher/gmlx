@@ -67,6 +67,7 @@ from .gdp_fused import (
     gdp_scan,
 )
 from .gdp_tree import gdp_par_fused_block, gdp_par_ok, gdp_tree_fused_block
+from .sparse_tree_attn import sparse_tree_attend
 from .hc_kernels import (
     Streams,
     hc_init,
@@ -985,6 +986,15 @@ class NemochonkSparseMQA(nn.Module):
         dt = q.dtype
         anc = tree_anc_mask.astype(mx.bool_).reshape(1, 1, L, L)
         if prefix_len == 0:
+            fast = (
+                None
+                if self.training
+                else sparse_tree_attend(
+                    q, None, None, None, None, 0, 0, k, v, anc, self.scale
+                )
+            )
+            if fast is not None:
+                return fast
             m = mx.where(
                 anc, mx.zeros((1, 1, L, L), dtype=dt), mx.array(-float("inf"), dtype=dt)
             )
@@ -992,6 +1002,15 @@ class NemochonkSparseMQA(nn.Module):
         if prefix_len <= top_k:
             kb, kt, vb, vt, bl, _ln = cache.kv_segments()
             tl = cache.tail_len
+            fast = (
+                None
+                if self.training
+                else sparse_tree_attend(
+                    q, kb, kt, vb, vt, bl, tl, k, v, anc, self.scale
+                )
+            )
+            if fast is not None:
+                return fast
             if tl > 0:
                 kp = mx.concatenate([kb[..., :bl, :], kt[..., :tl, :]], axis=2)
                 vp = mx.concatenate([vb[..., :bl, :], vt[..., :tl, :]], axis=2)
@@ -1037,6 +1056,15 @@ class NemochonkSparseMQA(nn.Module):
             pages = self.indexer.select_cpu(iq, [ik_pref], iw, [q_off])
         kb, kt, vb, vt, bl, _ln = cache.kv_segments()
         tl = cache.tail_len
+        fast = (
+            None
+            if self.training
+            else sparse_tree_attend(
+                q, kb, kt, vb, vt, bl, tl, k, v, anc, self.scale, pages=pages
+            )
+        )
+        if fast is not None:
+            return fast
         if tl > 0:
             kp = mx.concatenate([kb[..., :bl, :], kt[..., :tl, :]], axis=2)[0, 0]
             vp = mx.concatenate([vb[..., :bl, :], vt[..., :tl, :]], axis=2)[0, 0]
@@ -1197,6 +1225,22 @@ class NemochonkDenseMLP(nn.Module):
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
+        up = self.up_proj
+        if (
+            not self.training
+            and self.limit >= 0.0
+            and type(up).__name__ == "KQuantInt8Linear"
+            and getattr(up, "bias", None) is None
+            and x.dtype in (mx.bfloat16, mx.float16, mx.float32)
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and _flag_on("GMLX_PI8_RELU2_FUSE", True)
+        ):
+            fn = _kq_op("planar_int8_matmul")
+            if fn is not None and "relu2_limit" in (getattr(fn, "__doc__", "") or ""):
+                # Match KQuantInt8Linear.__call__: cast float32 activations to bfloat16.
+                x_in = x.astype(mx.bfloat16) if x.dtype == mx.float32 else x
+                return self.down_proj(fn(x_in, up.weight, up.qscale, relu2_limit=self.limit))
         return self.down_proj(clamped_relu2(self.up_proj(x), self.limit))
 
 

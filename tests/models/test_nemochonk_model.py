@@ -2402,3 +2402,90 @@ def test_shortcut_preattn_routed_parity():
     out_train = model(inp, cache=make_prompt_cache(lm))
     mx.eval(out_eval, out_train)
     assert mx.allclose(out_eval, out_train, atol=1e-5).item()
+
+
+def test_dense_mlp_pi8_relu2_fusion_parity(monkeypatch):
+    from gmlx.load.planar_int8 import KQuantInt8Linear
+    from gmlx.models.nemochonk.model import NemochonkDenseMLP
+
+    if os.environ.get("KQUANT_FORCE_CPU") == "1" or not _real_apple_gpu():
+        pytest.skip("requires real Apple GPU for planar int8 relu2 epilogue")
+
+    prev = mx.default_device()
+    try:
+        mx.set_default_device(mx.gpu)
+        mlp = NemochonkDenseMLP(64, 128, 16.0)
+        up = KQuantInt8Linear(64, 128)
+        up.weight = mx.random.randint(-127, 127, (128, 64), dtype=mx.int8)
+        up.qscale = mx.full((128,), 0.01, dtype=mx.float32)
+        mlp.up_proj = up
+        mlp.down_proj.weight = mx.random.normal((64, 128), dtype=mx.bfloat16) * 0.05
+        mlp.eval()
+        for act_dt in (mx.bfloat16, mx.float16, mx.float32):
+            for m in (1, 4, 8, 130):
+                x = mx.random.normal((1, m, 64), dtype=act_dt) * 0.3
+                mx.eval(x)
+                monkeypatch.setenv("GMLX_PI8_RELU2_FUSE", "0")
+                ref = mlp(x)
+                monkeypatch.setenv("GMLX_PI8_RELU2_FUSE", "1")
+                got = mlp(x)
+                mx.eval(ref, got)
+                tol = (5e-3, 1e-2) if act_dt == mx.float16 else (2e-2, 5e-2)
+                assert mx.allclose(
+                    ref.astype(mx.float32),
+                    got.astype(mx.float32),
+                    rtol=tol[0],
+                    atol=tol[1],
+                ).item()
+        # limit=0.0, negative limit, train mode, bias, and missing __doc__ fall back cleanly.
+        x1 = mx.random.normal((1, 1, 64), dtype=mx.bfloat16) * 0.3
+        for lim in (0.0, -1.0):
+            mlp_l = NemochonkDenseMLP(64, 128, lim)
+            mlp_l.up_proj = up
+            mlp_l.down_proj.weight = mlp.down_proj.weight
+            mlp_l.eval()
+            monkeypatch.setenv("GMLX_PI8_RELU2_FUSE", "1")
+            got_l = mlp_l(x1)
+            monkeypatch.setenv("GMLX_PI8_RELU2_FUSE", "0")
+            ref_l = mlp_l(x1)
+            mx.eval(got_l, ref_l)
+            assert mx.allclose(
+                got_l.astype(mx.float32), ref_l.astype(mx.float32), rtol=2e-2, atol=5e-2
+            ).item()
+        mlp.train()
+        monkeypatch.setenv("GMLX_PI8_RELU2_FUSE", "1")
+        got_tr = mlp(x1)
+        mlp.eval()
+        monkeypatch.setenv("GMLX_PI8_RELU2_FUSE", "0")
+        ref_tr = mlp(x1)
+        mx.eval(got_tr, ref_tr)
+        assert mx.allclose(got_tr.astype(mx.float32), ref_tr.astype(mx.float32), atol=1e-3).item()
+
+        from gmlx.models.nemochonk import model as nc_mod
+
+        orig_kq_op = nc_mod._kq_op
+        called_old = {"n": 0}
+
+        def _old_op(name):
+            if name == "planar_int8_matmul":
+                def _stub(*a, **kw):
+                    called_old["n"] += 1
+                    raise AssertionError("should not call without relu2_limit doc")
+                return _stub
+            return orig_kq_op(name)
+
+        monkeypatch.setattr(nc_mod, "_kq_op", _old_op)
+        monkeypatch.setenv("GMLX_PI8_RELU2_FUSE", "1")
+        mx.eval(mlp(x1))
+        assert called_old["n"] == 0
+        monkeypatch.setattr(nc_mod, "_kq_op", orig_kq_op)
+
+        # Bias guard falls back cleanly.
+        up.bias = mx.zeros((128,), dtype=mx.bfloat16)
+        got_b = mlp(x1)
+        monkeypatch.setenv("GMLX_PI8_RELU2_FUSE", "0")
+        ref_b = mlp(x1)
+        mx.eval(got_b, ref_b)
+        assert mx.allclose(got_b.astype(mx.float32), ref_b.astype(mx.float32), atol=1e-3).item()
+    finally:
+        mx.set_default_device(prev)

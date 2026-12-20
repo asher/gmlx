@@ -607,3 +607,135 @@ def test_head_rows_kq_head_and_pi8_draft_head_patch(monkeypatch):
         )
         == mod.Q.Q4_0
     )
+
+
+def test_sparse_tree_attend_parity_and_guards(monkeypatch):
+    from gmlx.models.nemochonk.sparse_tree_attn import sparse_tree_attend
+
+    args = ModelArgs(
+        model_type="nemochonk",
+        hidden_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=256,
+        v_head_dim=256,
+        indexer_n_heads=4,
+        indexer_head_dim=128,
+        indexer_top_k=32,
+    )
+    L = 5
+    par = [-1, 0, 0, 1, 2]
+    anc = build_tree_anc_mask(par)
+    q_bad = mx.zeros((1, 4, L, 64), dtype=mx.bfloat16)
+    kl_bad = mx.zeros((1, 1, L, 64), dtype=mx.bfloat16)
+    assert sparse_tree_attend(q_bad, None, None, None, None, 0, 0, kl_bad, kl_bad, anc, 0.125) is None
+
+    if os.environ.get("KQUANT_FORCE_CPU") == "1" or not helpers._real_apple_gpu():
+        q_cpu = mx.zeros((1, 4, L, 256), dtype=mx.bfloat16)
+        kl_cpu = mx.zeros((1, 1, L, 256), dtype=mx.bfloat16)
+        monkeypatch.setenv("GMLX_NEMOCHONK_FAST_TREE_ATTN", "1")
+        assert sparse_tree_attend(q_cpu, None, None, None, None, 0, 0, kl_cpu, kl_cpu, anc, 0.0625) is None
+        pytest.skip("requires real Apple GPU")
+
+    prev = mx.default_device()
+    try:
+        mx.set_default_device(mx.gpu)
+        m = NemochonkSparseMQA(args)
+        m.set_dtype(mx.bfloat16)
+        m.eval()
+        for depth, tail in ((0, 0), (16, 0), (16, 5), (48, 5)):
+            mx.random.seed(91 + depth + tail)
+            c = NemochonkAttnCache()
+            if depth > 0:
+                c.append(
+                    mx.random.normal((1, 1, depth, 256), dtype=mx.bfloat16) * 0.3,
+                    mx.random.normal((1, 1, depth, 256), dtype=mx.bfloat16) * 0.3,
+                    mx.random.normal((1, depth, 128), dtype=mx.bfloat16) * 0.3,
+                )
+            if tail > 0:
+                c.append(
+                    mx.random.normal((1, 1, tail, 256), dtype=mx.bfloat16) * 0.3,
+                    mx.random.normal((1, 1, tail, 256), dtype=mx.bfloat16) * 0.3,
+                    mx.random.normal((1, tail, 128), dtype=mx.bfloat16) * 0.3,
+                )
+            x = mx.random.normal((1, L, 256), dtype=mx.bfloat16) * 0.3
+            q = mx.random.normal((1, 4, L, 256), dtype=mx.bfloat16) * 0.3
+            kl = mx.random.normal((1, 1, L, 256), dtype=mx.bfloat16) * 0.3
+            vl = mx.random.normal((1, 1, L, 256), dtype=mx.bfloat16) * 0.3
+            ikl = mx.random.normal((1, L, 128), dtype=mx.bfloat16) * 0.3
+            mx.eval(x, q, kl, vl, ikl)
+            monkeypatch.setenv("GMLX_NEMOCHONK_FAST_TREE_ATTN", "0")
+            ref = m._tree_attend(x, q, kl, vl, ikl, c, anc, None)
+            monkeypatch.setenv("GMLX_NEMOCHONK_FAST_TREE_ATTN", "1")
+            got = m._tree_attend(x, q, kl, vl, ikl, c, anc, None)
+            mx.eval(ref, got)
+            assert mx.allclose(ref.astype(mx.float32), got.astype(mx.float32), atol=2e-2).item()
+
+        # Also test explicit sparse pages path directly over base + tail, including
+        # negative and out-of-range page ids (skipped safely without OOB reads).
+        kb, kt, vb, vt, bl, _ = c.kv_segments()
+        pages = mx.array([[(i * 3) % (bl + c.tail_len) for i in range(16)] for _ in range(L)], dtype=mx.int32)[None]
+        got_sp = sparse_tree_attend(q, kb, kt, vb, vt, bl, c.tail_len, kl, vl, anc, m.scale, pages=pages)
+        assert got_sp is not None
+        kp = mx.concatenate([kb[..., :bl, :], kt[..., : c.tail_len, :]], axis=2)[0, 0]
+        vp = mx.concatenate([vb[..., :bl, :], vt[..., : c.tail_len, :]], axis=2)[0, 0]
+        ks = mx.take(kp, pages[0].reshape(-1), axis=0).reshape(L, 1, 16, 256)
+        vs = mx.take(vp, pages[0].reshape(-1), axis=0).reshape(L, 1, 16, 256)
+        kc = mx.concatenate([ks, mx.broadcast_to(kl, (L, 1, L, 256))], axis=2)
+        vc = mx.concatenate([vs, mx.broadcast_to(vl, (L, 1, L, 256))], axis=2)
+        qb = q[0].transpose(1, 0, 2)[:, :, None, :]
+        ok = mx.concatenate([mx.ones((L, 1, 1, 16), dtype=mx.bool_), anc[0, 0][:, None, None, :]], axis=-1)
+        mk = mx.where(ok, mx.zeros(ok.shape, dtype=mx.bfloat16), mx.array(-float("inf"), dtype=mx.bfloat16))
+        ref_sp = mx.fast.scaled_dot_product_attention(qb, kc, vc, scale=m.scale, mask=mk)[:, :, 0, :].transpose(1, 0, 2)[None]
+        mx.eval(got_sp, ref_sp)
+        assert mx.allclose(got_sp.astype(mx.float32), ref_sp.astype(mx.float32), atol=2e-2).item()
+
+        bad_pg = mx.concatenate(
+            [pages, mx.array([[[-1, bl + c.tail_len + 5]] * L], dtype=mx.int32)], axis=-1
+        )
+        got_oob = sparse_tree_attend(q, kb, kt, vb, vt, bl, c.tail_len, kl, vl, anc, m.scale, pages=bad_pg)
+        assert got_oob is not None
+        mx.eval(got_oob)
+        assert mx.allclose(got_oob.astype(mx.float32), ref_sp.astype(mx.float32), atol=2e-2).item()
+
+        # Sparse call on empty cache (bl=0, tl=0) skips all pages cleanly.
+        empty_pg = mx.full((1, L, 4), 3, dtype=mx.int32)
+        got_empty = sparse_tree_attend(q, None, None, None, None, 0, 0, kl, vl, anc, m.scale, pages=empty_pg)
+        ref_empty = sparse_tree_attend(q, None, None, None, None, 0, 0, kl, vl, anc, m.scale)
+        assert got_empty is not None and ref_empty is not None
+        mx.eval(got_empty, ref_empty)
+        assert mx.allclose(got_empty.astype(mx.float32), ref_empty.astype(mx.float32), atol=1e-4).item()
+
+        # Cover NSG=8 (n_pref > 512), D=128, float16, and L=32.
+        kb_big = mx.random.normal((1, 1, 520, 128), dtype=mx.float16) * 0.2
+        vb_big = mx.random.normal((1, 1, 520, 128), dtype=mx.float16) * 0.2
+        q_big = mx.random.normal((1, 2, 32, 128), dtype=mx.float16) * 0.2
+        kl_big = mx.random.normal((1, 1, 32, 128), dtype=mx.float16) * 0.2
+        vl_big = mx.random.normal((1, 1, 32, 128), dtype=mx.float16) * 0.2
+        anc32 = build_tree_anc_mask([-1] + [i // 2 for i in range(31)])
+        mx.eval(kb_big, vb_big, q_big, kl_big, vl_big, anc32)
+        got_big = sparse_tree_attend(q_big, kb_big, None, vb_big, None, 520, 0, kl_big, vl_big, anc32, 128**-0.5)
+        assert got_big is not None
+        k_cat = mx.concatenate([kb_big, kl_big], axis=2)
+        v_cat = mx.concatenate([vb_big, vl_big], axis=2)
+        ok_big = mx.concatenate([mx.ones((1, 1, 32, 520), dtype=mx.bool_), anc32.astype(mx.bool_).reshape(1, 1, 32, 32)], axis=-1)
+        m_big = mx.where(ok_big, mx.zeros(ok_big.shape, dtype=mx.float16), mx.array(-float("inf"), dtype=mx.float16))
+        ref_big = mx.fast.scaled_dot_product_attention(q_big, k_cat, v_cat, scale=128**-0.5, mask=m_big)
+        mx.eval(got_big, ref_big)
+        assert mx.allclose(got_big.astype(mx.float32), ref_big.astype(mx.float32), atol=5e-3).item()
+
+        # Shape, dtype, and limit guards return None.
+        assert sparse_tree_attend(q, None, kb, vb, vt, bl, c.tail_len, kl, vl, anc, m.scale) is None
+        assert sparse_tree_attend(q, kb, kt, vb, vt, bl, c.tail_len, kl.astype(mx.float16), vl, anc, m.scale) is None
+        assert sparse_tree_attend(q.astype(mx.float32), kb.astype(mx.float32), None, vb.astype(mx.float32), None, bl, 0, kl.astype(mx.float32), vl.astype(mx.float32), anc, m.scale) is None
+        assert sparse_tree_attend(mx.zeros((2, 4, L, 256), dtype=mx.bfloat16), None, None, None, None, 0, 0, kl, vl, anc, m.scale) is None
+        assert sparse_tree_attend(q, kb, kt, vb, vt, bl, c.tail_len, kl, vl, anc[:, :, :1, :], m.scale) is None
+        anc33 = build_tree_anc_mask([-1] + [i // 2 for i in range(32)])
+        assert sparse_tree_attend(mx.zeros((1, 2, 33, 128), dtype=mx.float16), None, None, None, None, 0, 0, mx.zeros((1, 1, 33, 128), dtype=mx.float16), mx.zeros((1, 1, 33, 128), dtype=mx.float16), anc33, 0.1) is None
+
+        # Verify opt-out env guard returns None.
+        monkeypatch.setenv("GMLX_NEMOCHONK_FAST_TREE_ATTN", "0")
+        assert sparse_tree_attend(q, kb, kt, vb, vt, bl, c.tail_len, kl, vl, anc, m.scale) is None
+    finally:
+        mx.set_default_device(prev)
