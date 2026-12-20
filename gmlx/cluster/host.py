@@ -1632,18 +1632,22 @@ def _copied_bytes(c) -> int | None:
             rows = getattr(c, "rows", None)
             return _copied_bytes(rows[0]) if rows else 0
         if isinstance(c, kc.BatchKVCache):
-            pad = int(c.left_padding[0].item())
+            pad = int(kc.host_row(c, "left_padding")[0])
             end = c._idx if c._row_ends is None else c._row_ends[0]
-            toks = max(0, int(end) - pad)
+            end_i = int(end) if isinstance(end, (int, float)) else 0
+            toks = max(0, end_i - pad)
             return _slice_axis2_bytes(c.keys, toks) + _slice_axis2_bytes(c.values, toks)
         if isinstance(c, kc.BatchRotatingKVCache):
             pad = max(0, kc.host_row(c, "left_padding")[0])
             end = c.max_size if c.rotated else c._idx
-            toks = max(0, int(end) - pad)
+            end_i = int(end) if isinstance(end, (int, float)) else 0
+            toks = max(0, end_i - pad)
             return _slice_axis2_bytes(c.keys, toks) + _slice_axis2_bytes(c.values, toks)
         if isinstance(c, kc.BatchQuantizedKVCache):
-            pad = int(c.left_padding[0].item())
-            toks = max(0, int(c._idx) - pad)
+            pad = int(kc.host_row(c, "left_padding")[0])
+            end = c._idx
+            end_i = int(end) if isinstance(end, (int, float)) else 0
+            toks = max(0, end_i - pad)
             return _slice_axis2_bytes(c.keys, toks) + _slice_axis2_bytes(c.values, toks)
         return None
     if isinstance(c, (kc.CacheList, tuple)):

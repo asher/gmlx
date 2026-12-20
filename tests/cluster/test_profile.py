@@ -935,3 +935,29 @@ def test_profile_merge_rate_samples_node_id_reset_prefill_only_and_bench_pin(tmp
     pins, learn = splits.pin_state("/tmp/model.gguf")
     assert pins is not None and learn is False
     assert splits.bench_pinned("/tmp/model.gguf") is True
+
+    # 5. Splits.learn resolves peer node_ids for peers appearing only in got['links'].
+    from gmlx.cluster.pairing import PeerRecord
+    from types import SimpleNamespace
+
+    home.add_peer(PeerRecord(node_id="b" * 32, name="beta", key="11" * 32,
+                             host="127.0.0.1", port=8790))
+    seen_ids: list[dict] = []
+    real_measure = profile.measure
+    real_learn = profile.learn
+    try:
+        profile.measure = lambda _split: {
+            "nodes": {},
+            "links": {"beta": {"tcp": {"rtt_s": 2e-4, "bytes_per_s": 4e9, "samples": 2}}},
+        }
+        profile.learn = lambda h, ident, got, *, ids, chips, facts, keep: seen_ids.append(dict(ids))
+        prep = SimpleNamespace(
+            learn=True, identity="ab" * 32, offers=[],
+            priced=SimpleNamespace(facts={"path": "/m.gguf", "model_type": "llama", "n_layers": 4}),
+            model_path="/m.gguf",
+        )
+        splits.learn(prep, object())
+    finally:
+        profile.measure = real_measure
+        profile.learn = real_learn
+    assert seen_ids == [{"alpha": splits.node_id, "beta": "b" * 32}]

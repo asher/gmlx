@@ -278,7 +278,8 @@ def fused_mask_bytes(rows: int) -> int:
 def declared_transient_bytes(decl: TransientDeclaration | None, heads: int,
                              kv_fp16: bool, ctx: int, rows: int,
                              cap: float | None, base: int, *,
-                             hold_at_cap: bool = False) -> float | None:
+                             hold_at_cap: bool = False,
+                             nax: bool | None = None) -> float | None:
     """The fused prefill transient at ``ctx`` tokens for a declared model
     type, or None when the declaration does not apply and the reader's own
     dense price stands: no declaration, a quantized or KVarN cache, a head
@@ -315,7 +316,7 @@ def declared_transient_bytes(decl: TransientDeclaration | None, heads: int,
         if hold_at_cap and undecayed > cap:
             price = max(price, float(cap))
         return price
-    fused = fused_min_rows(decl.head_dim)
+    fused = fused_min_rows(decl.head_dim, nax=nax)
     if not fused:
         return None
     profile = ScoreTransientProfile(
@@ -361,7 +362,7 @@ def resolve_score_profile(model, prompt_cache) -> Optional[ScoreTransientProfile
         return None
 
 
-def fused_min_rows(head_dim: int) -> int:
+def fused_min_rows(head_dim: int, *, nax: bool | None = None) -> int:
     """Narrowest causal or array-masked prefill chunk of 16-bit activations
     that stock MLX runs through its fused attention kernel at this head dim
     on this GPU for any head count, where no [heads, step, S] score tensor
@@ -370,16 +371,17 @@ def fused_min_rows(head_dim: int) -> int:
     installed MLX on the GPU."""
     if head_dim in (64, 72, 80, 96, 128):
         return 9
-    if head_dim == 256 and _fused_256():
+    if head_dim == 256 and _fused_256(nax=nax):
         return 1024
     return 0
 
 
-def _fused_256() -> bool:
+def _fused_256(*, nax: bool | None = None) -> bool:
     # MLX 0.32.x runs head dim 256 fused at 1024+ rows only on NAX GPUs.
     if not env_bool("GMLX_PREFILL_FUSED_256", True):
         return False
-    return (0, 32, 3) <= _mlx_version() < (0, 33) and _nax_available()
+    has_nax = _nax_available() if nax is None else bool(nax)
+    return (0, 32, 3) <= _mlx_version() < (0, 33) and has_nax
 
 
 def _nax_available() -> bool:

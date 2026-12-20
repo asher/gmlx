@@ -1957,3 +1957,52 @@ def test_warm_resident_stops_after_close_splits_and_rehome_rechecks_live_policy(
     finally:
         m.alpha.close()
         m.beta.close()
+
+
+def test_clear_non_ignored_preserves_retained_rehome_during_phase2_cold_load(
+        make_node, gguf, monkeypatch):
+    """If pool.clear(ignore_retained=False) runs during Phase 2 of _rehome
+    (after old entry was detached with its retained hold popped, before the
+    replacement whole model is inserted), clear must keep the re-home active
+    so the retained preload hold transfers intact."""
+    from gmlx.serve.patches import routes as patch_routes
+    from gmlx.serve.residency import _BusyHold
+
+    m = _macs(make_node, gguf, monkeypatch)
+    saved_holds = list(patch_routes._PRELOAD_HOLDS)
+    patch_routes._PRELOAD_HOLDS.clear()
+    try:
+        entry = m.alpha.pool.acquire(m.path, None, "auto", build_spec=Spec(cluster=PINNED))
+        assert entry.split is not None
+        hold = _BusyHold(m.alpha.pool, entry)
+        with patch_routes._PRELOAD_HOLDS_LOCK:
+            patch_routes._PRELOAD_HOLDS.append(hold)
+        m.alpha.pool.mark_retained(hold)
+
+        m.short["now"] = False
+        m.clock[0] += IDLE + 1.0
+        real_acquire = m.alpha.pool.acquire
+        cleared = [False]
+
+        def clear_before_insert(path, *a, **kw):
+            if not cleared[0] and rehoming.get() is not None:
+                cleared[0] = True
+                # Phase 2: entry is detached from _entries and got is not yet inserted.
+                assert not m.alpha.pool._in_pool(entry)
+                assert m.alpha.pool.clear(ignore_retained=False) is False
+                assert not rehoming.get().cancelled
+            return real_acquire(path, *a, **kw)
+
+        monkeypatch.setattr(m.alpha.pool, "acquire", clear_before_insert)
+        assert m.alpha.pool.rehome_idle() == [m.path]
+        assert cleared[0]
+        whole = split_entry(m.alpha, m.path)
+        assert whole is not None and whole is not entry and whole.split is None
+        assert whole.busy == 1 and whole.retained == 1
+        assert hold._entry is whole
+        assert hold in patch_routes._PRELOAD_HOLDS
+    finally:
+        with patch_routes._PRELOAD_HOLDS_LOCK:
+            patch_routes._PRELOAD_HOLDS[:] = saved_holds
+        m.alpha.close()
+        m.beta.close()

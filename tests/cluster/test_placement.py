@@ -897,12 +897,23 @@ def test_transient_overhead_scales_with_rows_handles_list_heads_and_peer_nax(mon
     t4 = capacity._transient_bytes(8, 1024, decl=None, kv_fp16=True, rows=4)
     assert t4 == pytest.approx(4 * t1)
 
-    # 2. Non-NAX peer at head_dim=256 gets dense fallback even if coordinator has NAX.
+    # 2. NAX and non-NAX peers at head_dim=256 price symmetrically in both
+    # directions (M5 coordinator pricing M4 peer, and M4 coordinator pricing M5 peer).
     decl256 = pd.TransientDeclaration(head_dim=256)
-    monkeypatch.setattr(pd, "_fused_256", lambda: True)
+    monkeypatch.setattr(pd, "_mlx_version", lambda: (0, 32, 5))
+    monkeypatch.setattr(pd, "_nax_available", lambda: True)
     fused_256 = capacity._transient_bytes(16, 4096, decl=decl256, kv_fp16=True, rows=1, nax=True)
     unfused_256 = capacity._transient_bytes(16, 4096, decl=decl256, kv_fp16=True, rows=1, nax=False)
     assert unfused_256 > fused_256
+    monkeypatch.setattr(pd, "_nax_available", lambda: False)
+    fused_from_m4 = capacity._transient_bytes(
+        16, 4096, decl=decl256, kv_fp16=True, rows=1, nax=True
+    )
+    unfused_from_m4 = capacity._transient_bytes(
+        16, 4096, decl=decl256, kv_fp16=True, rows=1, nax=False
+    )
+    assert fused_from_m4 == pytest.approx(fused_256)
+    assert unfused_from_m4 == pytest.approx(unfused_256)
     assert placement._chip_nax("Apple M5 Max") is True
     assert placement._chip_nax("Apple M4 Ultra") is False
     assert placement._chip_nax("") is None
@@ -920,3 +931,75 @@ def test_transient_overhead_scales_with_rows_handles_list_heads_and_peer_nax(mon
     monkeypatch.setattr("gmlx.commands.tool_preflight._synth_config", lambda p: list_cfg)
     priced = capacity.boot_costs("/list_heads.gguf")
     assert priced is not None and priced[2] == 16
+
+
+def test_plan_split_orders_respect_per_peer_overhead_and_prefill_only_profile():
+    """_orders must key equivalence, peer filtering, and branch pruning on
+    each peer's overhead_for(offer), and prefill-only profiles must stay
+    uncontaminated by uncalibrated decode estimates and drive objective='prefill'."""
+    from gmlx.cluster import profile as prof_mod
+    from gmlx.cluster.segment import ClusterSpec
+
+    gb = 1 << 30
+    spec = ClusterSpec(4, (1, 2, 3))
+    # 4 layers x 5 GB, legal cuts (1, 2, 3), coordinator overhead = 15 GB.
+    # Peer a_m4 has equal room (25 GB) to b_m5 but higher overhead (15 GB vs 2 GB).
+    # Without per-peer overhead in _orders, a_m4 (sorting first by name) would
+    # collapse b_m5 into the same group and cause plan_split to fail.
+    overheads = {"alpha": 15 * gb, "a_m4": 15 * gb, "b_m5": 2 * gb, "mini": 2 * gb}
+    costs = placement.LayerCosts(
+        weights=(5 * gb,) * 4,
+        kv=((),) * 4,
+        head_bytes=0,
+        shared_bytes=0,
+        extra_bytes=0,
+        overhead_bytes=15 * gb,
+        overhead_for=lambda o: overheads[o.name],
+    )
+    offers_het = [
+        placement.Offer("alpha", 25 * gb, local=True, chip="Apple M4 Max"),
+        placement.Offer("a_m4", 25 * gb, chip="Apple M4 Max"),
+        placement.Offer("b_m5", 25 * gb, chip="Apple M5 Max"),
+    ]
+    plan_het = placement.plan_split(costs, spec, offers_het, ctx=1024, width=1)
+    assert plan_het.kind == "split"
+    assert plan_het.nodes == ("alpha", "b_m5")
+
+    # Smaller-RAM peer whose overhead_for(mini) < coordinator overhead_bytes:
+    # mini has 18 GB room and 2 GB overhead -> fits 2 layers (10 GB + 2 GB <= 18 GB),
+    # whereas scalar coordinator overhead (15 GB) would falsely filter mini out
+    # (18 GB < 5 GB + 15 GB).
+    offers_small = [
+        placement.Offer("alpha", 26 * gb, local=True, chip="Apple M5 Max"),
+        placement.Offer("mini", 18 * gb, chip="Apple M5"),
+    ]
+    plan_small = placement.plan_split(costs, spec, offers_small, ctx=1024, width=1)
+    assert plan_small.kind == "split"
+    assert plan_small.nodes == ("alpha", "mini")
+
+    # Prefill-only profile: planner_profile(..., costs=costs) must NOT inject
+    # uncalibrated decode layer_s, and plan_split(..., objective='prefill') must
+    # honor prefill_s (placing 3 layers on the 10x faster b_m5).
+    prefill_doc = {
+        "nodes": {
+            "alpha": prof_mod.node_entry(prefill_layer_s=1e-2, prefill_fixed_s=0.0,
+                                         prefill_samples=4),
+            "b_m5": prof_mod.node_entry(prefill_layer_s=1e-3, prefill_fixed_s=0.0,
+                                        prefill_samples=4),
+        },
+        "links": {"b_m5": {"tcp": {"rtt_s": 1e-4, "bytes_per_s": 10e9, "samples": 4}}},
+    }
+    offers_pref = [
+        placement.Offer("alpha", 40 * gb, local=True, chip="Apple M4 Max", gpu_cores=40),
+        placement.Offer("b_m5", 40 * gb, chip="Apple M5 Max", gpu_cores=40),
+    ]
+    p_with_costs = prof_mod.planner_profile(prefill_doc, offers_pref, costs=costs)
+    assert p_with_costs is not None
+    assert p_with_costs.layer_s == {}
+    assert set(p_with_costs.prefill_s) == {"alpha", "b_m5"}
+    plan_pref = placement.plan_split(
+        costs, spec, offers_pref, ctx=1024, width=1, policy="always",
+        profile=p_with_costs, objective="prefill",
+    )
+    assert plan_pref.kind == "split"
+    assert plan_pref.cuts == (1,)

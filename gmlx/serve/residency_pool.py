@@ -501,7 +501,7 @@ class _PoolCore:
             # the row cache once the build ends (``loading``).
             if model_kind == SEGMENT_KIND:
                 with self._lock:
-                    reserve_est = self._segment_reserve() + self._drains_hold()
+                    reserve_est = self._segment_extra()
             else:
                 reserve_est = 0
             with self._worker_for(model_kind, incoming=incoming,
@@ -538,7 +538,7 @@ class _PoolCore:
                         self._rehome_pending(cache_key)
                         if model_kind != SEGMENT_KIND:
                             self._rehome_room(incoming, model_path)
-                        reserve = (self._segment_reserve() + self._drains_hold()
+                        reserve = (self._segment_extra()
                                    if model_kind == SEGMENT_KIND else 0)
                         missing = frozenset(
                             k for k in self._victim_kinds(incoming, extra=reserve)
@@ -863,6 +863,10 @@ class _PoolCore:
                                 f"({entry.busy} in-flight)")
                             continue
                         self._detach(entry, torn)
+                    if not ignore_retained:
+                        for rk, rrun in self._rehome_runs.items():
+                            if rrun.retained_holds:
+                                kept_keys.add(rk)
                     cancelled = self._cancel_rehomes(
                         skip_keys=() if ignore_retained else kept_keys)
                     cleared = bool(torn) or cancelled

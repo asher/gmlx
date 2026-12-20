@@ -369,13 +369,9 @@ def _transient_bytes(heads: int | None, depth: int, *, decl=None,
 
     if not heads:
         return 0.0
-    eff_decl = decl
-    if (nax is False and eff_decl is not None
-            and eff_decl.profile is None and eff_decl.head_dim == 256):
-        eff_decl = None
     declared = declared_transient_bytes(
-        eff_decl, heads, kv_fp16, depth, rows, cap, _SCORE_CHUNK,
-        hold_at_cap=True)
+        decl, heads, kv_fp16, depth, rows, cap, _SCORE_CHUNK,
+        hold_at_cap=True, nax=nax)
     if declared is not None:
         return declared
     step = min(_SCORE_CHUNK, max(1, depth))

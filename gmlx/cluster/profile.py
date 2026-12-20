@@ -700,7 +700,7 @@ def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = No
     if est is not None and (covered or len({est[o.name] for o in offers}) > 1):
         filled = False
         for i, got in enumerate((layer_s, prefill_s)):
-            if covered and not got and i == 1:
+            if covered and not got:
                 continue
             # A prefill time is a chunk's: its fixed part and its tokens.
             scale = statistics.median(

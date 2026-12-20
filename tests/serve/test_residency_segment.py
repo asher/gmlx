@@ -1066,3 +1066,24 @@ def test_idle_segment_bytes_reads_atomic_figures_and_offers_count_bodies_tearing
             pool._segment_room(21 * GB, "/too_big.gguf")
 
 
+def test_segment_eviction_counts_body_tearing_and_incoming_bytes():
+    """_victim_kinds and _evict_for_room for segments must include _body_bytes,
+    _tearing, and _incoming in extra, matching _segment_room so an idle entry is
+    actually evicted when body bytes push resident + incoming over budget."""
+    _, pool, _ = make_pool(30, {"/idle.gguf": 10})
+    idle = pool.acquire("/idle.gguf", None, "auto")
+    pool.release(idle)
+    with pool._lock:
+        pool._body_bytes = 5 * GB
+        extra = pool._segment_extra()
+        assert extra == 5 * GB
+        # 10 GB idle + 5 GB body + 20 GB incoming = 35 GB > 30 GB budget.
+        # _segment_room passes by simulating eviction of /idle.gguf (5+20=25 <= 30),
+        # and _evict_for_room with extra=pool._segment_extra() must actually evict it.
+        pool._segment_room(20 * GB, "/seg.gguf")
+        torn: list = []
+        assert pool._evict_for_room(20 * GB, torn=torn, extra=extra) is True
+    assert [e.model_path for e in torn] == ["/idle.gguf"]
+    assert pool._in_pool(idle) is False
+
+

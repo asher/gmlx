@@ -277,11 +277,21 @@ class _Pricer:
         n = costs.n_layers
         self.costs, self.n, self.profile = costs, n, profile
         self.weight, self.chunk = float(weight), max(1, int(chunk))
-        # A profile without a prefill time for every Mac it times plans for
-        # decode.
-        self.prefill = profile is not None and bool(profile.layer_s) and all(
-            k in profile.prefill_s for k in profile.layer_s)
-        self.objective = objective if self.prefill else "decode"
+        # A prefill-only profile plans for prefill when objective is prefill;
+        # balanced requires both decode and prefill times for every node.
+        has_decode = profile is not None and bool(profile.layer_s)
+        has_prefill = profile is not None and bool(profile.prefill_s)
+        if objective == "prefill":
+            self.prefill = has_prefill
+            self.objective = "prefill" if has_prefill else "decode"
+        elif objective == "balanced":
+            self.prefill = has_decode and all(
+                k in profile.prefill_s for k in profile.layer_s)
+            self.objective = "balanced" if self.prefill else "decode"
+        else:
+            self.prefill = has_decode and all(
+                k in profile.prefill_s for k in profile.layer_s)
+            self.objective = "decode"
         self.w = [0] * (n + 1)
         self.k = [0.0] * (n + 1)
         for i in range(n):
@@ -318,10 +328,13 @@ class _Pricer:
     def kv(self, a: int, b: int) -> int:
         return int(self.k[b] - self.k[a] + self.spread * (b - a) / max(1, self.n))
 
+    def overhead(self, offer: Offer) -> int:
+        ov_fn = self.costs.overhead_for
+        return int(ov_fn(offer)) if ov_fn is not None else int(self.costs.overhead_bytes)
+
     def place(self, offer: Offer, a: int, b: int, coordinator: bool) -> Placement:
         w, kv = self.weights(a, b, coordinator), self.kv(a, b)
-        ov_fn = self.costs.overhead_for
-        ov = int(ov_fn(offer)) if ov_fn is not None else int(self.costs.overhead_bytes)
+        ov = self.overhead(offer)
         return Placement(offer.name, a, b, w, kv, w + kv + ov,
                          int(offer.room_bytes), offer.estimated)
 
@@ -478,21 +491,27 @@ def _orders(pr: _Pricer, me: Offer, peers: Sequence[Offer], r: int, legal: Seque
     bnd = [0, *legal, n]
     last = len(bnd) - 1
     c = pr.costs
-    each = int(c.shared_bytes) + int(c.extra_bytes) + int(c.overhead_bytes)
-    least = min(pr.w[b] - pr.w[a] + pr.kv(a, b) + each for a, b in zip(bnd[1:], bnd[2:]))
+    base_each = int(c.shared_bytes) + int(c.extra_bytes)
+    least_base = min(pr.w[b] - pr.w[a] + pr.kv(a, b) + base_each
+                     for a, b in zip(bnd[1:], bnd[2:]))
     p = pr.profile
+    ov_by_name = {o.name: pr.overhead(o) for o in peers}
+
+    def eff(o: Offer) -> int:
+        return int(o.room_bytes) - ov_by_name[o.name]
 
     def same(o: Offer):
         t = None if p is None else (
             p.layer_s.get(o.name), p.hop_s.get(o.name), p.prefill_s.get(o.name),
             p.prefill_fixed_s.get(o.name), pr.rates.get(o.name))
-        return int(o.room_bytes), o.estimated, t
+        return int(o.room_bytes), ov_by_name[o.name], o.estimated, t
 
     groups: dict = {}
     for o in peers:
-        if o.room_bytes >= least:
+        if eff(o) >= least_base:
             groups.setdefault(same(o), []).append(o)
-    kinds = sorted(groups.values(), key=lambda g: (-g[0].room_bytes, g[0].name))
+    kinds = sorted(groups.values(),
+                   key=lambda g: (-eff(g[0]), -int(g[0].room_bytes), g[0].name))
     used = [0] * len(kinds)
     order: list = []
 
@@ -529,8 +548,8 @@ def _orders(pr: _Pricer, me: Offer, peers: Sequence[Offer], r: int, legal: Seque
             return
         a = bnd[x]
         # Less a byte a range for the rounding of each range's KV.
-        need = pr.w[n] - pr.w[a] + pr.kv(a, n) + slots * (each - 1)
-        left = sorted((g[i].room_bytes for g, u in zip(kinds, used) for i in range(u, len(g))),
+        need = pr.w[n] - pr.w[a] + pr.kv(a, n) + slots * (base_each - 1)
+        left = sorted((eff(g[i]) for g, u in zip(kinds, used) for i in range(u, len(g))),
                       reverse=True)
         if len(left) < slots or sum(left[:slots]) < need:
             return

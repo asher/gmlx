@@ -1300,6 +1300,12 @@ class _Segments:
         ceiling = min(int(budget), cap) if budget else cap
         return max(0, int(ceiling) - reserve - max(0, int(held)))
 
+    def _segment_extra(self) -> int:
+        """Under _lock: non-entry bytes a segment load or KV growth must
+        leave free alongside resident models, matching :meth:`_segment_room`."""
+        return (self._segment_reserve() + self._drains_hold()
+                + self._body_bytes + self._tearing + self._incoming)
+
     def _segment_over_capacity(self, incoming: int, held: int, count: int,
                                fallback_budget: int = 0, *,
                                existing: bool = False) -> bool:
@@ -1419,7 +1425,7 @@ class _Segments:
                     delta = target - int(spec.kv_bytes)
                     if delta <= 0:
                         return
-                    reserve_est = self._segment_reserve() + self._drains_hold()
+                    reserve_est = self._segment_extra()
                 with self._worker_for(SEGMENT_KIND, incoming=delta,
                                       force=force, extra=reserve_est), \
                         self._build_lock:
@@ -1442,8 +1448,7 @@ class _Segments:
                                 delta = target - int(spec.kv_bytes)
                                 if delta <= 0:
                                     return
-                                reserve = (self._segment_reserve()
-                                           + self._drains_hold())
+                                reserve = self._segment_extra()
                                 missing = frozenset(
                                     k for k in self._victim_kinds(
                                         delta, extra=reserve, existing=True)
