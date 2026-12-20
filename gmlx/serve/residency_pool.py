@@ -188,7 +188,7 @@ class _PoolCore:
     # public
     def acquire(self, model_path, adapter_path, model_kind, *,
                 ttl=None, cache_key_extra=(), env=None, build_spec=None,
-                loaded_as=None) -> _Entry:
+                loaded_as=None, attaching: bool = False) -> _Entry:
         """The entry for the key, resident or built now, with one more
         in-flight reference for the caller to :meth:`release`. A draining
         entry is never returned, and the acquire never waits for its
@@ -205,7 +205,8 @@ class _PoolCore:
             try:
                 return self._acquire(model_path, adapter_path, model_kind, ttl=ttl,
                                      cache_key_extra=cache_key_extra, env=env,
-                                     build_spec=build_spec, loaded_as=loaded_as)
+                                     build_spec=build_spec, loaded_as=loaded_as,
+                                     attaching=attaching)
             except _Rehoming as r:
                 self._hit("rehome-wait")
                 r.done.wait()
@@ -225,7 +226,7 @@ class _PoolCore:
 
     def _acquire(self, model_path, adapter_path, model_kind, *,
                  ttl=None, cache_key_extra=(), env=None, build_spec=None,
-                 loaded_as=None) -> _Entry:
+                 loaded_as=None, attaching: bool = False) -> _Entry:
         # ``cache_key_extra`` (a model's load_signature) distinguishes two ids
         # backed by the same GGUF but loaded with different params (kv bits,
         # mmproj, drafter) - they become separate resident entries.
@@ -249,6 +250,8 @@ class _PoolCore:
                         entry.ttl = ttl          # latest acquire's TTL wins
                     self._touch(entry)
                     entry.busy += 1
+                    if attaching:
+                        entry.attaching += 1
                     self._publish()
                     return entry
                 self._rehome_pending(cache_key)
@@ -266,7 +269,8 @@ class _PoolCore:
                 return self._acquire_cold(
                     cache_key, model_path, adapter_path, model_kind,
                     ttl=ttl, env=env, build_spec=build_spec,
-                    loaded_as=loaded_as, drain_spent=drain_spent)
+                    loaded_as=loaded_as, drain_spent=drain_spent,
+                    attaching=attaching)
             except _CoalesceRetry as retry:
                 if retry.event is not None:
                     drain_spent += _wait_cold(retry.event)
@@ -299,7 +303,8 @@ class _PoolCore:
 
     def _acquire_cold(self, cache_key, model_path, adapter_path, model_kind, *,
                       ttl=None, env=None, build_spec=None, loaded_as=None,
-                      drain_spent: float = 0.0) -> _Entry:
+                      drain_spent: float = 0.0,
+                      attaching: bool = False) -> _Entry:
         if model_kind in _STOCK_IMAGE_KINDS:
             raise ValueError(f"model kind {model_kind!r} loads mlx-vlm's own "
                              f"image pipelines; gmlx loads {IMAGE_KIND!r}")
@@ -385,7 +390,7 @@ class _PoolCore:
                             cache_key, model_path, adapter_path, model_kind,
                             file_bytes, incoming, ttl=ttl, env=env,
                             build_spec=build_spec, loaded_as=loaded_as,
-                            drained=drained, late=late)
+                            drained=drained, late=late, attaching=attaching)
                     except _DrainWait as w:
                         self._wait_drain(w, incoming, model_path, drained,
                                          cache_key)
@@ -476,7 +481,8 @@ class _PoolCore:
 
     def _cold_load(self, cache_key, model_path, adapter_path, model_kind,
                    file_bytes, incoming, *, ttl, env, build_spec, loaded_as,
-                   drained: list, late: list) -> _Entry:
+                   drained: list, late: list,
+                   attaching: bool = False) -> _Entry:
         """One attempt at a cold load, from the budget drain to the insert.
         Raises _DrainWait out of the build lock and the worker reservation
         for :meth:`_acquire` to wait."""
@@ -516,6 +522,7 @@ class _PoolCore:
                         self._segment_room(incoming, model_path)
                 if not built:
                     self._reclaim_tables(incoming)
+                reserved_build = False
                 try:
                     with self._lock:
                         entry = self._entries.get(cache_key)
@@ -533,6 +540,8 @@ class _PoolCore:
                                 entry.ttl = ttl
                             self._touch(entry)
                             entry.busy += 1
+                            if attaching:
+                                entry.attaching += 1
                             self._publish()
                             return entry
                         self._rehome_pending(cache_key)
@@ -564,23 +573,31 @@ class _PoolCore:
                         self._building_key = cache_key
                         self._loading = (loaded_as or
                                          os.path.basename(str(model_path)))
+                        reserved_build = True
                         self._publish()
                     self._hit("roomed")
+                    reserved_build = False
                 finally:
                     # The victims go after _lock drops, under the
-                    # build lock; a teardown that raises releases the
-                    # pipelines all the same and ends the build.
+                    # build lock; a failure before build or during teardown
+                    # releases the pipelines all the same and clears the
+                    # build reservation.
+                    teardown_failed = False
                     try:
                         self._teardown_all(torn, released)
                     except BaseException:
-                        with self._lock:
-                            self._building = 0
-                            self._building_key = None
-                            self._loading = None
-                            self._publish()
+                        teardown_failed = True
                         raise
                     finally:
-                        self._release_images(released)
+                        try:
+                            if teardown_failed or reserved_build:
+                                with self._lock:
+                                    self._building = 0
+                                    self._building_key = None
+                                    self._loading = None
+                                    self._publish()
+                        finally:
+                            self._release_images(released)
                 inserted = False
                 try:
                     try:
@@ -638,6 +655,8 @@ class _PoolCore:
                             self._touch(entry)
                             self._rehome_carry(entry)
                             entry.busy += 1
+                            if attaching:
+                                entry.attaching += 1
                             self._publish()
                     except BaseException:
                         if not inserted:
@@ -1451,9 +1470,7 @@ class _PoolCore:
         ``extra``, taking the landed peer snapshots first, then victims
         in its order. Evicts nothing."""
         cap = self._budget
-        if not cap and extra > 0 and (
-            self._segment_reserve() > 0 or self._drains_hold() > 0
-        ):
+        if not cap and extra > 0 and self._segment_extra() > 0:
             from gmlx.cluster.placement import local_room_bytes
 
             cap = local_room_bytes()
@@ -1529,12 +1546,10 @@ class _PoolCore:
                 self._detach(v, torn)
             return True
         cap = self._budget
-        if not cap and extra > 0 and (
-            self._segment_reserve() > 0 or self._drains_hold() > 0
-        ):
-            # When budget_gb is 0 and a segment load carries reserve or drain holds,
-            # evict idle models and snapshots against local_room_bytes() to match
-            # _segment_room and _segment_over_capacity.
+        if not cap and extra > 0 and self._segment_extra() > 0:
+            # When budget_gb is 0 and a segment load carries reserve, drain, or
+            # pending body/tearing holds, evict idle models and snapshots
+            # against local_room_bytes() to match _segment_room.
             from gmlx.cluster.placement import local_room_bytes
 
             cap = local_room_bytes()

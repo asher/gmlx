@@ -605,12 +605,12 @@ def recheck() -> bool:
     a reload never stops a running cluster, so turning it off takes a
     restart. The cluster starts from the config the reload left, as a
     restart would; once it runs, later reloads change only the folders a
-    LOAD looks in and the config the push receiver reads. A SIGHUP reload
-    runs this on the event loop's thread, so the one start it makes (the
-    listener bind, the bridge lookup, the advert and the Local Network
-    prompt) holds the loop once, as the rest of that reload does. A
-    reload a signal handler runs inside this one's look only asks it to
-    look again, so the cluster starts at most once."""
+    LOAD looks in and the config the push receiver reads. Both SIGHUP and
+    POST /v1/reload run this on a worker thread (serialized by the server's
+    reload lock), so the listener bind, bridge lookup, advert and Local
+    Network prompt never execute inside a signal handler or block the event
+    loop thread. A concurrent look asks it to look again, so the cluster
+    starts at most once."""
     global _RECHECKING, _AGAIN
     with _RECHECK_LOCK:
         if _RECHECKING:

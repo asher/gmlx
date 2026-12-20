@@ -1087,3 +1087,67 @@ def test_segment_eviction_counts_body_tearing_and_incoming_bytes():
     assert pool._in_pool(idle) is False
 
 
+def test_unbudgeted_segment_room_enforces_body_bytes_and_resets_building_on_publish_error(
+        monkeypatch):
+    """When budget=0 and reserve=0 and drains=0, _segment_room and
+    _evict_for_room still enforce local_room_bytes() when _body_bytes > 0;
+    segment_kv_bytes sets _loading while growing; and _cold_load clears
+    _building/_building_key/_loading if _hit('roomed') raises."""
+    from gmlx.serve.residency_types import SEGMENT_KIND, SegmentNoRoom
+
+    _, pool, _ = make_pool(0, {"/idle.gguf": 10, "/fail.gguf": 5})
+    monkeypatch.setattr("gmlx.cluster.placement.local_room_bytes", lambda: 20 * GB)
+    idle = pool.acquire("/idle.gguf", None, "auto")
+    pool.release(idle)
+    with pool._lock:
+        pool._body_bytes = 6 * GB
+        extra = pool._segment_extra()
+        # 10 GB idle + 6 GB body + 15 GB incoming > 20 GB local_room_bytes,
+        # but 6 GB body + 15 GB incoming = 21 GB > 20 GB even after evicting idle.
+        with pytest.raises(SegmentNoRoom):
+            pool._segment_room(15 * GB, "/seg.gguf")
+        # 14 GB incoming fits after evicting 10 GB idle (6 + 14 = 20 GB).
+        pool._segment_room(14 * GB, "/seg.gguf")
+        torn: list = []
+        assert pool._evict_for_room(14 * GB, torn=torn, extra=extra) is True
+    assert [e.model_path for e in torn] == ["/idle.gguf"]
+    with pool._lock:
+        pool._body_bytes = 0
+
+    # segment_kv_bytes populates _loading while growing and clears it after.
+    spec, _ = _spec("/seg.gguf", 4.0, 2.0)
+    e_seg = pool.acquire("/seg.gguf", None, SEGMENT_KIND,
+                         cache_key_extra=(2, 4), build_spec=spec,
+                         attaching=True)
+    assert e_seg.attaching == 1
+    with pool.segment_attaching(e_seg, acquired=True):
+        assert e_seg.attaching == 1
+    assert e_seg.attaching == 0
+    seen_loading: list = []
+    orig_gate = pool._gate
+
+    def spy_gate(delta, path):
+        seen_loading.append(pool._loading)
+        return orig_gate(delta, path)
+
+    monkeypatch.setattr(pool, "_gate", spy_gate)
+    pool.segment_kv_bytes(e_seg, 5 * GB)
+    assert seen_loading == ["seg.gguf"]
+    assert pool._loading is None
+    assert pool.figures.building == 0
+    pool.release(e_seg)
+    pool.unload_segment(e_seg)
+
+    # _cold_load clears _building/_building_key/_loading if _hit('roomed') raises.
+    def boom_hit(name):
+        if name == "roomed":
+            raise RuntimeError("roomed boom")
+
+    monkeypatch.setattr(pool, "_hit", boom_hit)
+    with pytest.raises(RuntimeError, match="roomed boom"):
+        pool.acquire("/fail.gguf", None, "auto")
+    assert pool._building == 0
+    assert pool._building_key is None
+    assert pool._loading is None
+
+

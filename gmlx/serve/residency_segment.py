@@ -1330,7 +1330,7 @@ class _Segments:
         reserve = self._segment_reserve()
         drains = self._drains_hold()
         fallback_budget = 0
-        if not self._budget and (reserve > 0 or drains > 0):
+        if not self._budget and self._segment_extra() > 0:
             from gmlx.cluster.placement import local_room_bytes
 
             fallback_budget = local_room_bytes()
@@ -1366,11 +1366,14 @@ class _Segments:
             "evicted for them")
 
     @contextlib.contextmanager
-    def segment_attaching(self, entry: _Entry):
+    def segment_attaching(self, entry: _Entry, *, acquired: bool = False):
         """Mark a link as attaching to ``entry`` across KV resize and link
-        registration so concurrent LOADs see an attaching-aware shared count."""
-        with self._lock:
-            entry.attaching += 1
+        registration so concurrent LOADs see an attaching-aware shared count.
+        When ``acquired`` is True, ``acquire(..., attaching=True)`` already
+        incremented ``entry.attaching`` under ``_lock``."""
+        if not acquired:
+            with self._lock:
+                entry.attaching += 1
         try:
             yield
         finally:
@@ -1470,6 +1473,8 @@ class _Segments:
                                 # concurrent snapshots/uploads cannot take it.
                                 self._building = delta
                                 self._building_key = None
+                                self._loading = os.path.basename(
+                                    str(entry.model_path))
                                 booked = True
                                 self._publish()
                         finally:
@@ -1497,6 +1502,7 @@ class _Segments:
                                 entry.footprint = int(spec.weight_bytes) + target
                             self._building = 0
                             self._building_key = None
+                            self._loading = None
                             booked = False
                             self._publish()
                         return
@@ -1505,6 +1511,7 @@ class _Segments:
                             with self._lock:
                                 self._building = 0
                                 self._building_key = None
+                                self._loading = None
                                 self._publish()
             raise SegmentNoRoom(
                 f"the layers of {os.path.basename(str(entry.model_path))} "

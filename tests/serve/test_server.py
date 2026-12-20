@@ -2915,19 +2915,105 @@ def test_serve_gpu_keepwarm_is_an_on_off_switch(monkeypatch):
 
 
 def test_serve_sighup_triggers_reload_fn(monkeypatch, capsys):
+    import asyncio
     import signal as signal_mod
 
     calls = _stub_serving_stack(monkeypatch)
     reloads = []
-    rc = srv._serve(_one_model_cfg(), _ns(),
-                    lambda: reloads.append(1) or {"models": 1})
+    box: dict = {}
+
+    def on_reload():
+        reloads.append(1)
+        box["loop"].call_soon_threadsafe(box["done"].set)
+        return {"models": 1}
+
+    rc = srv._serve(_one_model_cfg(), _ns(), on_reload)
     assert rc == 0
     num, handler = calls["signal"]
     assert num == signal_mod.SIGHUP
-    handler(num, None)
+
+    async def drive():
+        box["loop"] = asyncio.get_running_loop()
+        box["done"] = asyncio.Event()
+        handler(num, None)
+        await asyncio.wait_for(box["done"].wait(), timeout=5)
+        pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+
+    asyncio.run(drive())
     assert reloads == [1]
     out = capsys.readouterr().out
     assert "SIGHUP config reload" in out and "kill -HUP" in out
+
+
+def test_serve_sighup_pre_loop_post_loop_and_reload_serialization(monkeypatch):
+    """Pre-loop SIGHUP never runs reload_fn synchronously in signal context and
+    drains once lifespan starts; post-loop SIGHUP is ignored; and concurrent
+    SIGHUP + POST /v1/reload serialize under _RELOAD_LOCK."""
+    import asyncio
+    import signal as signal_mod
+    import threading
+
+    calls = _stub_serving_stack(monkeypatch)
+    in_flight = 0
+    max_concurrent = 0
+    count_lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+    ran: list[int] = []
+    patches_reload: list = []
+
+    import gmlx.serve.patches as sp_mod
+
+    orig_install = sp_mod.install_server_patches
+
+    def capture_patches(cfg, reload_fn=None):
+        patches_reload.append(reload_fn)
+        return orig_install(cfg, reload_fn=reload_fn)
+
+    monkeypatch.setattr(sp_mod, "install_server_patches", capture_patches)
+
+    def slow_reload():
+        nonlocal in_flight, max_concurrent
+        with count_lock:
+            in_flight += 1
+            max_concurrent = max(max_concurrent, in_flight)
+        entered.set()
+        assert release.wait(5)
+        with count_lock:
+            in_flight -= 1
+            ran.append(1)
+        return {"models": len(ran)}
+
+    assert srv._serve(_one_model_cfg(), _ns(), slow_reload) == 0
+    num, handler = calls["signal"]
+    assert num == signal_mod.SIGHUP
+    assert patches_reload and callable(patches_reload[0])
+
+    # Pre-loop SIGHUP must not execute reload_fn synchronously.
+    handler(num, None)
+    assert ran == [] and not entered.is_set()
+
+    async def drive():
+        # Lifespan start drains the pending pre-loop SIGHUP onto a worker thread.
+        srv._SIGHUP_DRAIN()
+        # Concurrent POST /v1/reload runs on another thread via the wrapped reload_fn.
+        t_http = threading.Thread(target=patches_reload[0])
+        await asyncio.to_thread(entered.wait, 5)
+        t_http.start()
+        release.set()
+        await asyncio.to_thread(t_http.join, 5)
+        pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+        # Post-loop stop ignores subsequent SIGHUPs.
+        srv._SIGHUP_STOP()
+        handler(num, None)
+
+    asyncio.run(drive())
+    assert len(ran) == 2
+    assert max_concurrent == 1
 
 
 def test_serve_sighup_defers_off_running_loop_without_deadlock(monkeypatch):
@@ -3018,6 +3104,25 @@ def test_serve_records_the_config_file_it_read_at_its_start(monkeypatch, tmp_pat
     assert calls["stamp"][2]["launchd"] is True
 
 
+def _drive_sighup(num, handler):
+    """Deliver SIGHUP inside a running asyncio event loop (as uvicorn runs)
+    and wait for the scheduled reload task to finish."""
+    import asyncio
+
+    async def _run():
+        loop = asyncio.get_running_loop()
+        handler(num, None)
+        # Flush the call_soon_threadsafe callback queued by handler().
+        queued = asyncio.Event()
+        loop.call_soon(queued.set)
+        await asyncio.wait_for(queued.wait(), timeout=5)
+        pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+
+    asyncio.run(_run())
+
+
 def test_a_bare_start_records_the_default_config_it_read(monkeypatch, tmp_path):
     """An older gmlx installed a headless agent with no --config when no
     config existed. After gmlx init, the agent reads the default config, so
@@ -3039,7 +3144,7 @@ def test_a_bare_start_records_the_default_config_it_read(monkeypatch, tmp_path):
     assert calls["stamp"][2] == {"config_given": str(conf), "config_real": real,
                                  "bare": True, "launchd": False}
     num, handler = calls["signal"]
-    handler(num, None)
+    _drive_sighup(num, handler)
     assert noted == [{"config_given": str(conf), "config_real": real, "launchd": False}]
 
 
@@ -3062,7 +3167,7 @@ def test_a_reload_records_the_config_file_it_read(monkeypatch, tmp_path):
     link.unlink()
     link.symlink_to(dots / "b.yaml")
     num, handler = calls["signal"]
-    handler(num, None)
+    _drive_sighup(num, handler)
     assert noted == [("127.0.0.1", 8080, {"config_given": str(link),
                                           "config_real": str((dots / "b.yaml").resolve()),
                                           "launchd": False})]
@@ -3070,7 +3175,7 @@ def test_a_reload_records_the_config_file_it_read(monkeypatch, tmp_path):
     assert srv._serve(_one_model_cfg(), _ns(config=str(link), launchd=True),
                       lambda: {"models": 1}) == 0
     num, handler = calls["signal"]
-    handler(num, None)
+    _drive_sighup(num, handler)
     assert noted[-1][2]["launchd"] is True
 
 

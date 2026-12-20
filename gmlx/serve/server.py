@@ -39,6 +39,7 @@ import dataclasses
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 import gmlx.load.discovery as discovery
@@ -73,6 +74,42 @@ from gmlx.serve import exit_join  # noqa: F401
 
 NO_CONFIG_LINE = ("No gmlx config yet. Run gmlx init to create ~/.config/gmlx/gmlx.yaml, "
                   "or serve one model with gmlx serve <file.gguf>.")
+
+# Serialize concurrent SIGHUP and POST /v1/reload runs across global route,
+# missing-service, model-registry, and cluster recheck mutations.
+_RELOAD_LOCK = threading.RLock()
+_SIGHUP_DRAIN = None
+_SIGHUP_STOP = None
+
+
+def _install_sighup_lifespan() -> None:
+    """Wrap the FastAPI lifespan once so a SIGHUP delivered before uvicorn's
+    event loop starts is scheduled once the loop is live, and SIGHUPs after
+    shutdown are ignored."""
+    import importlib
+
+    from gmlx.upstream.patching import link, wrapped_with
+
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
+    original = app.router.lifespan_context
+    if wrapped_with(original, "_gmlx_sighup_lifespan"):
+        return
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app_):
+        drain = _SIGHUP_DRAIN
+        if drain is not None:
+            drain()
+        try:
+            async with original(app_) as state:
+                yield state
+        finally:
+            stop = _SIGHUP_STOP
+            if stop is not None:
+                stop()
+
+    app.router.lifespan_context = link(lifespan, original,
+                                       "_gmlx_sighup_lifespan")
 
 
 def _refuse_bare_without_config(a) -> bool:
@@ -2855,36 +2892,37 @@ def _make_reload_fn(path, a=None):
         from .bridge_vlm import register_resolved_models
         from .patches import cluster as serve_cluster
         from .patches import routes
-        cfg = _load_with_discover(path)
-        off: dict = {}
-        if a is not None:
-            if getattr(a, "no_family_defaults", False):
-                cfg.family_defaults = False
-            missing = routes.clear_missing_services()
-            try:
-                _resolve_service_models(cfg, a)
-            except Exception:
-                # What the failed resolve noted goes; what was noted before
-                # comes back.
-                routes.clear_missing_services()
-                for key, extra in missing.items():
-                    routes.note_missing_service(key, extra=extra)
-                raise
-            off = routes.missing_extras()
-        register_resolved_models(cfg)        # warm entries persist (keyed by path)
-        cluster_on = serve_cluster.recheck()
-        if a is not None:
-            routes.install_service_routes(cfg)
-            _warm_service_models(cfg)
-        out: dict = {"models": len(cfg.models)}
-        if off:
-            out["services_off"] = off
-        if cluster_on:
-            out["cluster"] = "on"
-        note = serve_cluster.take_keys_note()
-        if note:
-            out["cluster_note"] = note
-        return out
+        with _RELOAD_LOCK:
+            cfg = _load_with_discover(path)
+            off: dict = {}
+            if a is not None:
+                if getattr(a, "no_family_defaults", False):
+                    cfg.family_defaults = False
+                missing = routes.clear_missing_services()
+                try:
+                    _resolve_service_models(cfg, a)
+                except Exception:
+                    # What the failed resolve noted goes; what was noted before
+                    # comes back.
+                    routes.clear_missing_services()
+                    for key, extra in missing.items():
+                        routes.note_missing_service(key, extra=extra)
+                    raise
+                off = routes.missing_extras()
+            register_resolved_models(cfg)        # warm entries persist (keyed by path)
+            cluster_on = serve_cluster.recheck()
+            if a is not None:
+                routes.install_service_routes(cfg)
+                _warm_service_models(cfg)
+            out: dict = {"models": len(cfg.models)}
+            if off:
+                out["services_off"] = off
+            if cluster_on:
+                out["cluster"] = "on"
+            note = serve_cluster.take_keys_note()
+            if note:
+                out["cluster_note"] = note
+            return out
     return _reload
 
 
@@ -3610,9 +3648,17 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
         config_given = a.config_default
     # A login agent owns a runfile that records no pid.
     launchd = bool(getattr(a, "launchd", False))
-    if reload_fn is not None and config_given:
-        reload_fn = _recording_reload(reload_fn, host, port, config_given,
-                                      launchd=launchd)
+    if reload_fn is not None:
+        if config_given:
+            reload_fn = _recording_reload(reload_fn, host, port, config_given,
+                                          launchd=launchd)
+        _inner_reload = reload_fn
+
+        def _serialized_reload():
+            with _RELOAD_LOCK:
+                return _inner_reload()
+
+        reload_fn = _serialized_reload
     # A request may name media files in this folder, and in no other.
     from gmlx.serve.media_sinks import ensure_media_root
     ensure_media_root()
@@ -3641,12 +3687,17 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
                   "so there is nothing to reload")
 
         signal.signal(signal.SIGHUP, _ignore_sighup)
+    global _SIGHUP_DRAIN, _SIGHUP_STOP
+    _SIGHUP_DRAIN = None
+    _SIGHUP_STOP = None
     if reload_fn is not None:
         import asyncio as _asyncio
 
         sighup_tasks: set = set()
         sighup_running = False
         sighup_again = False
+        sighup_pending = False
+        sighup_stopped = False
 
         def _run_sighup_reload():
             try:
@@ -3667,26 +3718,50 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
                 sighup_running = False
 
         def _schedule_sighup():
-            nonlocal sighup_running, sighup_again
+            nonlocal sighup_running, sighup_again, sighup_pending
+            sighup_pending = False
+            if sighup_stopped:
+                return
             if sighup_running:
                 sighup_again = True
                 return
             sighup_running = True
-            task = _asyncio.get_running_loop().create_task(_sighup_task())
+            try:
+                task = _asyncio.get_running_loop().create_task(_sighup_task())
+            except BaseException:
+                sighup_running = False
+                raise
             sighup_tasks.add(task)
             task.add_done_callback(sighup_tasks.discard)
 
         def _on_sighup(_sig, _frame):
+            nonlocal sighup_pending
+            if sighup_stopped:
+                return
             try:
                 running_loop = _asyncio.get_running_loop()
             except RuntimeError:
-                _run_sighup_reload()
+                # Never run reload_fn synchronously in signal context before
+                # uvicorn's event loop starts or after shutdown; remember the
+                # signal so lifespan schedules it once the loop is live.
+                sighup_pending = True
                 return
             try:
                 running_loop.call_soon_threadsafe(_schedule_sighup)
             except RuntimeError:
                 pass
 
+        def _drain_pending_sighup():
+            if sighup_pending and not sighup_stopped:
+                _schedule_sighup()
+
+        def _stop_sighup():
+            nonlocal sighup_stopped, sighup_pending
+            sighup_stopped = True
+            sighup_pending = False
+
+        _SIGHUP_DRAIN = _drain_pending_sighup
+        _SIGHUP_STOP = _stop_sighup
         if hasattr(signal, "SIGHUP"):
             signal.signal(signal.SIGHUP, _on_sighup)
             print(f"[server] config reload: POST /v1/reload, or "
@@ -3782,6 +3857,10 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     # and this run's sockets when the server stops.
     from .patches.session_sockets import prepare_session_sockets
     prepare_session_sockets(host, port)
+    # Drain any SIGHUP received before uvicorn's loop starts, inside cluster
+    # lifespan so recheck() sees _LIVE = True.
+    if reload_fn is not None:
+        _install_sighup_lifespan()
     # Paired Macs reach this one on its cluster listener while it serves.
     # Register before spawning preload warm so preload waits for pool.splits.
     from .patches.cluster import prepare_cluster
