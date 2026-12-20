@@ -278,19 +278,23 @@ class _Pricer:
         self.costs, self.n, self.profile = costs, n, profile
         self.weight, self.chunk = float(weight), max(1, int(chunk))
         # A prefill-only profile plans for prefill when objective is prefill;
-        # balanced requires both decode and prefill times for every node.
+        # a profile with decode times requires prefill times for every decoded
+        # node before switching off decode, and balanced always needs both.
         has_decode = profile is not None and bool(profile.layer_s)
         has_prefill = profile is not None and bool(profile.prefill_s)
+        all_prefill = (
+            profile is not None
+            and has_prefill
+            and (not has_decode or all(k in profile.prefill_s for k in profile.layer_s))
+        )
         if objective == "prefill":
-            self.prefill = has_prefill
-            self.objective = "prefill" if has_prefill else "decode"
+            self.prefill = all_prefill
+            self.objective = "prefill" if all_prefill else "decode"
         elif objective == "balanced":
-            self.prefill = has_decode and all(
-                k in profile.prefill_s for k in profile.layer_s)
+            self.prefill = has_decode and all_prefill
             self.objective = "balanced" if self.prefill else "decode"
         else:
-            self.prefill = has_decode and all(
-                k in profile.prefill_s for k in profile.layer_s)
+            self.prefill = has_decode and all_prefill
             self.objective = "decode"
         self.w = [0] * (n + 1)
         self.k = [0.0] * (n + 1)

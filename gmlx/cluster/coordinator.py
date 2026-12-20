@@ -133,8 +133,9 @@ class Split:
                     raise ValueError(f"a cache of another segment for layers "
                                      f"{hop.start}-{hop.end}")
             given = adapter.carry_for(trunk, carry, hop.start, hop.end)
+            run_kw = {"row_keys": row_keys} if row_keys is not None else {}
             h, back = hop.run(h, given, rc, carry_roles=self.spec.carry_roles,
-                              phase=phase, row_keys=row_keys)
+                              phase=phase, **run_kw)
             try:
                 carry = adapter.merge_carry(trunk, carry, back, hop.start, hop.end)
             except ClusterProtocolError as e:
