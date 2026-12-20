@@ -1673,3 +1673,56 @@ def test_populate_clears_listener_closures_and_streamed_ranges_disables_hold_rul
     finally:
         ts.allow_table_hold(shard, False)
     assert seen_rules == ["qwen4exp", None]
+
+
+def test_load_sets_idle_ttl_when_kv_resize_fails_and_vision_scans_held_together(
+        follower, monkeypatch):
+    """If segment_kv_bytes fails before segment_link during LOAD, the segment
+    must receive its idle keep_s TTL instead of staying ttl=None; vision._config
+    must scan sidecar and mmproj inside held_together()."""
+    from gmlx.cluster import vision
+    from gmlx.load import headerscan
+    from gmlx.serve.residency_types import SegmentNoRoom
+
+    f = follower
+    f.hosting.keep_s = 123.0
+    orig_acquire = f.hosting._acquire
+    captured: list = []
+
+    def acquire_and_record(s, req, spec):
+        e = orig_acquire(s, req, spec)
+        # Simulate a freshly built entry (ttl=None) whose cached spec has a
+        # smaller kv_bytes than the incoming LOAD so segment_kv_bytes runs.
+        e.segment.spec.kv_bytes = 1024
+        e.ttl = None
+        captured.append(e)
+        return e
+
+    monkeypatch.setattr(f.hosting, "_acquire", acquire_and_record)
+    monkeypatch.setattr(
+        f.hosting.pool, "segment_kv_bytes",
+        lambda entry, kv_bytes, **kw: (_ for _ in ()).throw(SegmentNoRoom("no kv room")),
+    )
+    with pytest.raises(ClusterRemoteError) as exc:
+        _load(f, 2, 4, kv=2048)
+    assert exc.value.status == Status.E_NO_ROOM
+    assert captured and captured[0].ttl == 123.0
+
+    # vision._config keeps sidecar and mmproj scans under one held_together().
+    held_states: list = []
+    fake_scan = SimpleNamespace(kv={"general.architecture": "qwen3vl"}, tensors=[])
+    monkeypatch.setattr("gmlx.commands.tool_preflight._shards", lambda p: [p])
+    monkeypatch.setattr(headerscan, "scan_shards", lambda paths, array_limit=0: (
+        held_states.append(("shards", headerscan._TOGETHER.get())) or [fake_scan]
+    ))
+    monkeypatch.setattr("gmlx.load.loader._resolve_indexer_sidecar",
+                        lambda *a, **k: "/fake/side.gguf")
+    monkeypatch.setattr(headerscan, "scan_gguf", lambda path, **k: (
+        held_states.append((path, headerscan._TOGETHER.get())) or fake_scan
+    ))
+    monkeypatch.setattr("gmlx.load.vlm.synthesize_vlm_config",
+                        lambda *a, **k: {"model_type": "qwen3_vl"})
+    vision._config("/fake/m.gguf", "/fake/mm.gguf", "qwen3_vl")
+    assert len(held_states) == 3
+    assert held_states[0][1] is not None
+    assert held_states[0][1] is held_states[1][1] is held_states[2][1]

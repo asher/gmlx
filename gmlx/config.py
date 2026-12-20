@@ -3030,9 +3030,10 @@ def _parse_cluster(raw) -> ClusterCfg:
         raise ConfigError(f"cluster.enabled: expected true or false, got {enabled!r}")
     name = raw.get("name")
     if name is not None:
+        if not isinstance(name, str):
+            raise ConfigError(f"cluster.name: expected a string, got {name!r}")
         from gmlx.cluster.identity import clean_name
 
-        name = str(name)
         if not name or clean_name(name) != name:
             raise ConfigError(
                 f"cluster.name: {name!r} is not a node name; use lowercase letters, "

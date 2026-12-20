@@ -216,3 +216,24 @@ def test_a_stage_counts_the_tokens_of_every_row_and_not_the_residual_streams(no_
         seg.run(mx.zeros(shape, mx.float16), {}, None, phase="prefill")
         (stage,) = seg.ledger.stages("prefill")
         assert stage.tokens == tokens, shape
+
+
+def test_ledger_csv_neutralizes_formulas_and_refuses_symlinks(no_log, tmp_path, monkeypatch):
+    """GMLX_CLUSTER_LOG prefixes formula-triggering cells and refuses symlinks."""
+    led = L.HopLedger("+peer", 1, 2, model="=CMD()")
+    out = tmp_path / "log.csv"
+    monkeypatch.setenv(L.ENV_LOG, str(out))
+    led.record("decode", _stage())
+    monkeypatch.delenv(L.ENV_LOG)
+    led.record("decode", _stage())
+    rows = list(csv.reader(out.open()))
+    assert rows[1][1] == "'=CMD()"
+    assert rows[1][2] == "'+peer"
+
+    target = tmp_path / "real.txt"
+    target.write_text("keep")
+    link = tmp_path / "sym.csv"
+    link.symlink_to(target)
+    monkeypatch.setenv(L.ENV_LOG, str(link))
+    led.record("decode", _stage())
+    assert target.read_text() == "keep"

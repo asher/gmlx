@@ -555,6 +555,9 @@ def read_frame(recv_exact: Callable[[int], Any], *, preauth: bool = False,
             close_body()
     payload = recv_exact(header.payload_len) if header.payload_len else b""
     try:
+        # On success, Frame.tensors hold memoryview slices into payload (an
+        # anonymous mmap past RECV_CHUNK), so closing payload here would raise
+        # BufferError; it unmaps once the returned Frame is released.
         return build(header, descs, stats, meta, payload)
     except BaseException:
         close_payload = getattr(payload, "close", None)

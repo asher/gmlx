@@ -157,22 +157,23 @@ def _config(model_path: str, mmproj_path: str, model_type: str, env=None) -> dic
     shapes, an indexer sidecar's keys and shapes (found under the model's
     env window ``env``), and the mmproj's."""
     from gmlx.commands.tool_preflight import _shards
-    from gmlx.load.headerscan import scan_gguf, scan_shards
+    from gmlx.load.headerscan import held_together, scan_gguf, scan_shards
     from gmlx.load.loader import _resolve_indexer_sidecar
     from gmlx.load.vlm import synthesize_vlm_config
 
-    scans = scan_shards(_shards(model_path), array_limit=_ALL)
-    kv = dict(scans[0].kv)
-    shapes: dict = {}
-    for scan in scans:
-        shapes.update({t.name: list(t.shape) for t in scan.tensors})
-    sidecar = _resolve_indexer_sidecar(model_path, kv.get("general.architecture"), shapes,
-                                       env=env)
-    if sidecar:
-        side = scan_gguf(sidecar, include_tensors=True, array_limit=_ALL)
-        shapes.update({t.name: list(t.shape) for t in side.tensors})
-        kv.update({k: v for k, v in side.kv.items() if ".attention.indexer." in k})
-    mm = scan_gguf(mmproj_path, include_tensors=True, array_limit=_ALL)
+    with held_together():
+        scans = scan_shards(_shards(model_path), array_limit=_ALL)
+        kv = dict(scans[0].kv)
+        shapes: dict = {}
+        for scan in scans:
+            shapes.update({t.name: list(t.shape) for t in scan.tensors})
+        sidecar = _resolve_indexer_sidecar(model_path, kv.get("general.architecture"), shapes,
+                                           env=env)
+        if sidecar:
+            side = scan_gguf(sidecar, include_tensors=True, array_limit=_ALL)
+            shapes.update({t.name: list(t.shape) for t in side.tensors})
+            kv.update({k: v for k, v in side.kv.items() if ".attention.indexer." in k})
+        mm = scan_gguf(mmproj_path, include_tensors=True, array_limit=_ALL)
     config = synthesize_vlm_config(
         model_type, kv, shapes, mm.kv,
         mm_tensor_names={t.name for t in mm.tensors},

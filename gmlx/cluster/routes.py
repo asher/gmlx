@@ -366,7 +366,7 @@ def pin(body: dict) -> dict:
     """``POST /v1/cluster/pin``."""
     from gmlx.serve.residency_types import ModelBusyError
 
-    from .cli import check_pinned_nodes, plan_pins
+    from .cli import PinError, check_pinned_nodes, plan_pins
 
     node, off, _cfg = _state()
     if node is None or node.splits is None:
@@ -379,7 +379,10 @@ def pin(body: dict) -> dict:
                       f"no pin applies to {model} here")
     if (getattr(setting, "split", None) or node.ccfg.split) == "never":
         raise Refused(f"{model} is cluster: never, so no pin applies to it")
-    pins, _forced = plan_pins(*_pin_fields(body), None, flags=("nodes", "cuts"))
+    raw_nodes, raw_cuts = _pin_fields(body)
+    pins, _forced = plan_pins(raw_nodes, raw_cuts, None, flags=("nodes", "cuts"))
+    if pins is None and (raw_nodes is not None or raw_cuts is not None):
+        raise PinError("nodes and cuts cannot both be empty; omit them to drop a pin")
     learn, bench = body.get("learn", True), body.get("bench", False)
     for k, v in (("learn", learn), ("bench", bench)):
         if not isinstance(v, bool):

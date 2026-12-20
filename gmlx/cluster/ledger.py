@@ -32,9 +32,11 @@ left alone and the rows go to a new file beside it.
 from __future__ import annotations
 
 import csv
+import errno
 import logging
 import math
 import os
+import stat
 import threading
 import time
 from collections import deque
@@ -203,7 +205,8 @@ class _Sink:
             try:
                 if path != self._path:
                     self._open_locked(path)
-                self._writer.writerow((f"{time.time():.6f}", ledger.model, ledger.peer,
+                self._writer.writerow((f"{time.time():.6f}", _csv_cell(ledger.model),
+                                       _csv_cell(ledger.peer),
                                        ledger.start, ledger.end, phase, *astuple(stage)))
                 self._file.flush()
             except OSError as e:
@@ -215,8 +218,20 @@ class _Sink:
     def _open_locked(self, path: str) -> None:
         self._close_locked()
         target = _own_file(path, self.HEADER)
-        new = not os.path.exists(target) or os.path.getsize(target) == 0
-        self._file = open(target, "a", newline="", encoding="utf-8")
+        flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0)
+                 | os.O_CLOEXEC)
+        fd = os.open(target, flags, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file", target)
+            new = st.st_size == 0
+            self._file = os.fdopen(fd, "a", newline="", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
         self._writer = csv.writer(self._file)
         self._path = path
         self._failed = None
@@ -232,18 +247,36 @@ class _Sink:
         self._file = self._writer = self._path = None
 
 
+def _csv_cell(value: str) -> str:
+    """Prefix spreadsheet formula trigger characters so a model or peer name
+    cannot execute as a formula when the CSV is opened in a spreadsheet."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
 def _own_file(path: str, header: tuple) -> str:
     """``path``, unless it holds rows under another header: then the first
     of ``path.1``, ``path.2`` and so on that is empty or has this one."""
     want = ",".join(header)
     candidate, n = path, 0
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0) | os.O_CLOEXEC)
     while True:
         try:
-            with open(candidate, encoding="utf-8", errors="replace", newline="") as f:
-                # A bounded read: the target may be a device or one long line.
-                first = f.readline(len(want) + 2).rstrip("\r\n")
+            fd = os.open(candidate, flags)
         except FileNotFoundError:
             return candidate
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "not a regular file", candidate)
+            with os.fdopen(fd, "r", encoding="utf-8", errors="replace", newline="") as f:
+                fd = -1
+                # A bounded read: the target may be one long line.
+                first = f.readline(len(want) + 2).rstrip("\r\n")
+        finally:
+            if fd >= 0:
+                os.close(fd)
         if not first or first == want:
             return candidate
         n += 1

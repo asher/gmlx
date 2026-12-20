@@ -24,6 +24,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -95,7 +96,7 @@ def normalize_code(text: str) -> str:
     if len(s) != CODE_LEN or any(c not in CODE_ALPHABET for c in s):
         raise PairingError(
             f"a pairing code is {CODE_LEN} letters and digits, as `gmlx cluster pair` "
-            f"printed it on the other Mac (got {text!r})")
+            f"printed it on the other Mac (got {len(s)} characters)")
     return s
 
 
@@ -360,11 +361,27 @@ class ClusterHome:
         if not isinstance(rows, list):
             raise PairingError(f"{self.peers_path} has no peers list; remove it and pair again")
         for row in rows:
+            if not isinstance(row, dict):
+                raise PairingError(f"{self.peers_path}: a peer entry is not an object")
             try:
-                PeerRecord(**row)
+                rec = PeerRecord(**row)
             except TypeError as e:
                 raise PairingError(f"{self.peers_path}: a peer entry does not parse ({e})") \
                     from None
+            # Leave rec.key validation to PeerRecord.key_bytes() so a single
+            # damaged key refuses only that peer instead of breaking the whole
+            # store for other peers.
+            if (not isinstance(rec.node_id, str)
+                    or not isinstance(rec.name, str)
+                    or (rec.host is not None and not isinstance(rec.host, str))
+                    or (rec.port is not None
+                        and (isinstance(rec.port, bool) or not isinstance(rec.port, int)))
+                    or isinstance(rec.paired_at, bool)
+                    or not isinstance(rec.paired_at, (int, float))
+                    or not math.isfinite(rec.paired_at)
+                    or (rec.http_url is not None and not isinstance(rec.http_url, str))
+                    or not isinstance(rec.extra, dict)):
+                raise PairingError(f"{self.peers_path}: a peer entry has invalid field types")
         return rows
 
     def has_peers(self) -> bool:
@@ -515,7 +532,8 @@ class ClusterHome:
             return None
         pid, expires = doc.get("pid"), doc.get("expires")
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 \
-                or isinstance(expires, bool) or not isinstance(expires, (int, float)):
+                or isinstance(expires, bool) or not isinstance(expires, (int, float)) \
+                or not math.isfinite(expires):
             return None
         if expires + PORT_HOLD_GRACE_S < time.time() or not _alive(pid):
             return None
@@ -736,7 +754,8 @@ def _pending_doc(doc) -> dict | None:
             or not _HEX64.fullmatch(doc["key"]):
         return None
     times = {k: doc[k] for k in ("expires", "claimed") if k in doc}
-    if "expires" not in times or any(isinstance(v, bool) or not isinstance(v, (int, float))
-                                     for v in times.values()):
+    if "expires" not in times or any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+            for v in times.values()):
         return None
     return {**doc, **{k: float(v) for k, v in times.items()}}

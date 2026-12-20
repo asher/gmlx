@@ -1610,6 +1610,8 @@ class _Segments:
         comes back meanwhile finds its layers loaded."""
         with self._lock:
             host = entry.segment
+            if host is None:
+                return
             host.links = max(0, host.links + int(delta))
             if host.links:
                 entry.ttl = None

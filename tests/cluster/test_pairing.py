@@ -857,3 +857,33 @@ def test_release_port_suppresses_lock_oserror_on_unwritable_home(tmp_path, monke
     home.release_port(8790)
 
 
+def test_pairing_finite_timestamps_peer_types_and_no_code_echo(tmp_path):
+    """normalize_code must not echo mistyped secrets; _pending_doc and
+    pairing_holds reject non-finite floats; _parse_peers validates field types."""
+    with pytest.raises(pairing.PairingError) as e:
+        pairing.normalize_code("SECRET-BAD!")
+    assert "SECRET-BAD!" not in str(e.value)
+
+    good_key = "ab" * 32
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        assert pairing._pending_doc({"key": good_key, "expires": bad}) is None
+        assert pairing._pending_doc({"key": good_key, "expires": 100.0, "claimed": bad}) is None
+
+    home = pairing.ClusterHome(tmp_path / "h")
+    home._ensure()
+    home.port_hold_file(8790).write_text(
+        json.dumps({"port": 8790, "pid": os.getpid(), "expires": float("inf")}, allow_nan=True)
+    )
+    assert home.pairing_holds(8790) is None
+
+    for bad_row in (
+        "not-a-dict",
+        {"node_id": 123, "name": "b", "key": "00" * 32},
+        {"node_id": "b" * 32, "name": "b", "key": "00" * 32, "port": True},
+        {"node_id": "b" * 32, "name": "b", "key": "00" * 32, "paired_at": float("inf")},
+        {"node_id": "b" * 32, "name": "b", "key": "00" * 32, "extra": []},
+    ):
+        with pytest.raises(pairing.PairingError):
+            home._parse_peers({"peers": [bad_row]})
+
+

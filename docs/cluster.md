@@ -386,7 +386,8 @@ layers. These GGUF architectures split: `deepseek2`, `deepseek4`,
 `hy_v4_flash`, `hyv4`, `kimi-k3`, `lfm3`, `llama`, `minimax-m2`,
 `minimax-m3`, `mistral3`, `nemotron_h_moe`, `phi3`, `qwen2`, `qwen2moe`,
 `qwen3`, `qwen3moe`, `qwen35`, `qwen35moe`, `qwen3next`, `qwen3vl`,
-`qwen3vlmoe`, `seed_oss` and `smollm3`. A split DeepSeek-V4,
+`qwen3vlmoe`, `seed_oss` and `smollm3`. A `llama` GGUF with an expert
+count (Mixtral) is not split. A split DeepSeek-V4,
 DeepSeek-V4.1, Hy4 or Hy4-flash model runs text only, and an LFM3
 decision model is not split. A DeepSeek-V4.1 model cuts only where the
 next run starts at a layer that publishes the compressed KV later layers
@@ -421,8 +422,8 @@ to split this way. A split model leaves out
 the automatic drafter, and its prefix cache keeps no disk tier.
 
 A model splits with its vision when its mmproj is one of these: Qwen3-VL,
-Qwen3-Omni, Kimi K2.5, MiniMax M3, Pixtral, and Llava over a Llama text
-model. The Mac that coordinates the split runs the vision tower and holds
+Qwen3-Omni, Kimi K2.5, MiniMax M3, Pixtral over a Llama or Ministral3 text
+model, and Llava over a Llama text model. The Mac that coordinates the split runs the vision tower and holds
 the mmproj; the other Macs need only the GGUF. For Qwen3-VL the layers
 that take the image's deepstack features stay on that Mac too. Qwen3-Omni
 also splits with its audio, which reaches the language model as

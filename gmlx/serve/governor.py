@@ -1810,11 +1810,11 @@ def _governor_tick(gen) -> None:
     floor = _kernel_floor_bytes()
     back = _shed_pending_wired() if floor > 0 else 0
     unw = _kernel_sample(gen, st, floor)
-    _STATS["kernel_unwired_bytes"] = None if unw is None else int(unw)
     if unw is not None:
         # The peer bytes a shed took count as not wired until they are
         # back, as if they had left now, while they read as wired.
         unw += back
+    _STATS["kernel_unwired_bytes"] = None if unw is None else int(unw)
     if unw is not None and unw < floor:
         _STATS["kernel_floor_reds"] += 1
         # Reclaim on the first sub-floor sample and while collapsing. A

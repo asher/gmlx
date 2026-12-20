@@ -583,7 +583,8 @@ def test_pin_route_echoes_flags_and_rejects_empty_csv_strings(served):
     ok = _post(s, "/v1/cluster/pin", model="tiny", cuts=[2], learn=False, bench=True)
     assert ok.status_code == 200, ok.text
     assert ok.json()["pin"] == {"nodes": [], "cuts": [2], "learn": False, "bench": True}
-    for bad in ({"cuts": ""}, {"cuts": ","}, {"cuts": "1,,2"}, {"nodes": ""}, {"nodes": "a,,b"}):
+    for bad in ({"cuts": ""}, {"cuts": ","}, {"cuts": "1,,2"}, {"nodes": ""}, {"nodes": "a,,b"},
+                {"nodes": [], "cuts": []}, {"nodes": []}, {"cuts": []}):
         r = _post(s, "/v1/cluster/pin", model="tiny", **bad)
         assert r.status_code == 400, (bad, r.text)
     # Existing pin must still be intact.

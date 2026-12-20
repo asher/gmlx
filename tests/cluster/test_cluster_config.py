@@ -117,6 +117,8 @@ def test_pins_under_a_server_never_are_refused():
 
 @pytest.mark.parametrize("block, match", [
     ({"name": "Mac Studio"}, "not a node name"),
+    ({"name": 123}, "expected a string"),
+    ({"name": True}, "expected a string"),
     ({"port": 70000}, "not a TCP port"),
     ({"transport": "rdma"}, "not available"),
     ({"timeout_s": 0}, "above 0"),

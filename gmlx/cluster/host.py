@@ -2079,6 +2079,7 @@ class Hosting:
         spec.msa = msa
         _check_settings(settings, spec.model_type, vlm=vlm)
         entry = self._acquire(s, req, spec)
+        linked = False
         try:
             attaching = (self.pool.segment_attaching(entry)
                          if hasattr(self.pool, "segment_attaching")
@@ -2104,7 +2105,10 @@ class Hosting:
                     link.next_model += 1
                     link.models[mid] = entry
                 self.pool.segment_link(entry, 1, self.keep_s)
+                linked = True
         finally:
+            if not linked:
+                self.pool.segment_link(entry, 0, self.keep_s)
             self.pool.release(entry)
         return self._loaded(req, mid, entry.segment)
 

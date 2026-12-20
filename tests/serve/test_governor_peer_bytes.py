@@ -1551,3 +1551,13 @@ def test_shortfall_waiting_survives_want_growth_and_other_join_probe(rig):
         _pass(rig, g)
         assert g.admitted == []
         assert gov.shortfall_waiting(g, [1])
+
+
+def test_governor_records_kernel_unwired_bytes_including_pending_shed(rig):
+    """_STATS['kernel_unwired_bytes'] records the effective unwired memory
+    after adding _shed_pending_wired()."""
+    g, box, _failed = _governed(rig, floor_gb=4.0)
+    box.kernel = 3 * GB
+    rig.mp.setattr(gov, "_shed_pending_wired", lambda: 2 * GB)
+    gov._governor_tick(g)
+    assert gov._STATS["kernel_unwired_bytes"] == int(5 * GB)
