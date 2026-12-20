@@ -194,11 +194,24 @@ class LanguageModel(NemochonkSpecHooks, nn.Module):
     ):
         skip_logits = kwargs.pop("skip_logits", False)
         del mask, n_to_process, kwargs
+        want_hidden = return_hidden or return_shared_kv
+        if want_hidden and self._dflash_capture is not None:
+            out, caps = self.model(
+                inputs,
+                cache=cache,
+                input_embeddings=inputs_embeds,
+                capture_layers=self._dflash_capture,
+            )
+            logits = None if skip_logits else self._head(out)
+            return _SpecOutput(
+                logits=logits,
+                hidden_states=[self._dflash_pack(out, caps)],
+            )
         out = self.model(
             inputs, cache=cache, input_embeddings=inputs_embeds
         )
         logits = None if skip_logits else self._head(out)
-        if return_hidden or return_shared_kv:
+        if want_hidden:
             return _SpecOutput(logits=logits, hidden_states=[out])
         return LanguageModelOutput(logits=logits)
 

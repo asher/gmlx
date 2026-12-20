@@ -1509,11 +1509,13 @@ def remap_dflash_arrays(arrays: dict, kquant_meta: dict, container: str,
     surface at load, not as an unfilled param). A weight's ``.scale`` (NVFP4
     exports) lands on its module's ``out_scale``. ``n_layers`` and
     ``head_layers`` place LiLiCorr's head blocks after the backbone's."""
+    from gmlx.load.planar_int8 import PLANAR_INT8_CODEC
+
     hf_weights: dict[str, mx.array] = {}
     hf_kquant_meta: dict[str, str] = {}
     stats = {"mapped": 0}
     for name, arr in arrays.items():
-        if name.endswith((".scales", ".biases")):
+        if name.endswith((".scales", ".biases", ".qscale")):
             continue
         base, suffix = name, ""
         for s in (".weight", ".bias", ".scale"):
@@ -1539,7 +1541,21 @@ def remap_dflash_arrays(arrays: dict, kquant_meta: dict, container: str,
         hf_weights[target] = arr
         codec = kquant_meta.get(name)
         if codec is not None:
-            hf_weights[_strip_weight(target) + ".scales"] = _kq_scales(arrays, name)
+            if codec == PLANAR_INT8_CODEC:
+                qscale_key = _strip_weight(name) + ".qscale"
+                if qscale_key not in arrays:
+                    raise RuntimeError(
+                        f"{container} dflash remap expected {qscale_key!r} "
+                        f"alongside planar int8 tensor {name!r}, found missing "
+                        "qscale entry"
+                    )
+                hf_weights[_strip_weight(target) + ".qscale"] = arrays[
+                    qscale_key
+                ]
+            else:
+                hf_weights[_strip_weight(target) + ".scales"] = _kq_scales(
+                    arrays, name
+                )
             hf_kquant_meta[target] = codec
         stats["mapped"] += 1
     return hf_weights, hf_kquant_meta, stats

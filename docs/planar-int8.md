@@ -70,6 +70,7 @@ dequantization and quantization on the GPU.
 | `--quantize-embed` | off | Also quantize `token_embd.weight` to planar INT8 instead of keeping its source dtype. |
 | `--keep-lm-head` | off | Keep `output.weight` in its source dtype instead of quantizing it to planar INT8. |
 | `--keep-regex REGEX` | none | Additional regex of tensor names to leave in their source dtype verbatim. |
+| `--keep-codecs LIST` | none | Comma-separated GGML codec names to leave verbatim instead of re-quantizing (for example `mxfp4` or `mxfp4,q3_k`). |
 | `--alignment N` | `64` | GGUF tensor data alignment in bytes. |
 | `--quiet` | off | Suppress per-tensor progress lines on stderr. |
 
@@ -83,6 +84,19 @@ Small control tensors stay in their source dtype automatically, including norms,
 biases, routers (`ffn_gate_inp`), conv1d weights, SSM scalars, hyper-connection
 weights (`hc_`), QSA indexer weights and streamed per-layer embedding tables
 (`per_layer_token_embd`).
+
+Convert a float or `Q8_0` model that already ships low-bit routed experts
+(such as `MXFP4` or `Q3_K`) into a hybrid file with `--keep-codecs`. The dense
+projections, attention layers, shared experts and LM head become planar INT8
+while the routed experts stay in their original codec verbatim:
+
+```sh
+python -m mlx_kquant.convert_int8 --keep-codecs mxfp4 \
+  NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  NemoChonk-Nano-95B-MXFP4-PI8.gguf
+```
+
+Pass `--keep-codecs mxfp4,q3_k` when a checkpoint mixes two expert codecs.
 
 ## Validating and running
 
@@ -164,3 +178,21 @@ clustered between 10,098 and 10,324 tok/s while planar INT8 reached
 [Benchmarks](benchmarks.md#qwen4-35b-a3b-on-m5-ultra) for the full five-quant
 matrix and charts, and [Performance tuning](performance.md) for general quant
 selection across models.
+
+On NemoChonk Nano-95B-A7B MXFP4 (M5 Ultra, 256 GB RAM, converted with
+`--keep-codecs mxfp4`, 51.9 GiB vs 55.8 GiB stock `BF16+MXFP4`, `c=1`,
+`temperature=1.0`, `top_p=1.0`, `min_p=0.005`, 4 requests x 2 rounds):
+
+| Workload | Hybrid `PI8+MXFP4` | Stock `BF16+MXFP4` |
+|----------|--------------------|--------------------|
+| Served prefill, 4K prompt | 6,288 tok/s | 5,547 tok/s |
+| Served prefill, 16K prompt | 7,186 tok/s | 6,290 tok/s |
+| Served prefill, 32K prompt | 7,160 tok/s | 6,322 tok/s |
+| 1 stream plain decode, 512 | 134.3 tok/s | 84.3 tok/s |
+| 1 stream plain decode, 4K | 127.1 tok/s | 81.8 tok/s |
+| 1 stream plain decode, 32K | 125.4 tok/s | 80.5 tok/s |
+
+Across 192 teacher-forced tokens from 3 chat prompts (64 generated tokens
+each), hybrid `PI8+MXFP4` (`--group-size 0`) measured mean KL `0.00603`
+(median `0.00103`, p95 `0.02765`, max `0.05591`) and `95.8%` top-1 agreement
+(`184/192`) against the stock `BF16+MXFP4` file.

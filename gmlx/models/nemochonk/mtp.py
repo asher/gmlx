@@ -162,8 +162,22 @@ def _attn_leaves(prompt_cache: List[Any], sink_ids: set[int]) -> List[Any]:
 class NemochonkSpecHooks:
     """Speculative target hooks shared by ``NemochonkSpecLM`` and ``vlm_model.LanguageModel``."""
 
-    spec_rollback_width = BLOCK_MAX
+    spec_rollback_width = 16
     speculative_rollback_repeatable = True
+    _dflash_capture: Optional[tuple] = None
+
+    def set_dflash_capture(self, layer_ids) -> None:
+        object.__setattr__(
+            self, "_dflash_capture", tuple(int(i) for i in layer_ids) or None
+        )
+
+    def _dflash_pack(self, h: mx.array, captures) -> mx.array:
+        return mx.concatenate([h, *captures], axis=-1)
+
+    def _dflash_trunk(self, hidden: mx.array) -> mx.array:
+        if self._dflash_capture is None:
+            return hidden
+        return mx.contiguous(hidden[..., : self.args.hidden_size])
 
     def _head(self, out: mx.array) -> mx.array:
         if getattr(self, "lm_head", None) is None or self.args.tie_word_embeddings:
@@ -174,13 +188,21 @@ class NemochonkSpecHooks:
         return True
 
     def speculative_logits_from_hidden(self, hidden: mx.array) -> mx.array:
-        return self._head(hidden)
+        return self._head(self._dflash_trunk(hidden))
 
     def speculative_argmax_from_hidden(self, hidden: mx.array) -> mx.array:
-        return mx.argmax(self._head(hidden), axis=-1)
+        return mx.argmax(self._head(self._dflash_trunk(hidden)), axis=-1)
 
     def speculative_verify_hidden(self, verify_input: mx.array, prompt_cache):
         sink: list = []
+        if self._dflash_capture is not None:
+            hidden, caps = self.model(
+                verify_input,
+                cache=prompt_cache,
+                ssm_verify_sink=sink,
+                capture_layers=self._dflash_capture,
+            )
+            return self._dflash_pack(hidden, caps), {}, sink
         hidden = self.model(
             verify_input, cache=prompt_cache, ssm_verify_sink=sink
         )
@@ -234,11 +256,24 @@ class NemochonkSpecLM(NemochonkSpecHooks, nc.Model):
     ):
         skip_logits = kwargs.pop("skip_logits", False)
         del n_to_process, kwargs
+        want_hidden = return_hidden or return_shared_kv
+        if want_hidden and self._dflash_capture is not None:
+            out, caps = self.model(
+                inputs,
+                cache=cache,
+                input_embeddings=inputs_embeds,
+                capture_layers=self._dflash_capture,
+            )
+            logits = None if skip_logits else self._head(out)
+            return _SpecOutput(
+                logits=logits,
+                hidden_states=[self._dflash_pack(out, caps)],
+            )
         out = self.model(
             inputs, cache=cache, input_embeddings=inputs_embeds
         )
         logits = None if skip_logits else self._head(out)
-        if not (return_hidden or return_shared_kv):
+        if not want_hidden:
             from gmlx._vendor.mlx_vlm.models.base import LanguageModelOutput
 
             return LanguageModelOutput(logits=logits)
@@ -910,6 +945,7 @@ def remap_nemochonk_mtp_arrays(
     permutation, so all weights pass through unchanged. Unknown tensors in the
     MTP block raise a ``RuntimeError`` so converter changes fail loud at load.
     """
+    from gmlx.load.planar_int8 import PLANAR_INT8_CODEC
     from gmlx.load.remap import is_weight_scale
 
     def _strip_weight(name: str) -> str:
@@ -921,7 +957,7 @@ def remap_nemochonk_mtp_arrays(
     prefix = f"blk.{int(first_mtp_block)}."
 
     for name, arr in arrays.items():
-        if name.endswith(".scales") or name.endswith(".biases"):
+        if name.endswith((".scales", ".biases", ".qscale")):
             continue
         if not name.startswith(prefix):
             if name in _NEMOCHONK_MTP_SHARED:
@@ -959,13 +995,22 @@ def remap_nemochonk_mtp_arrays(
         hf_weights[target] = arr
         codec = kquant_meta.get(name)
         if codec is not None:
-            scales_key = _strip_weight(name) + ".scales"
-            if scales_key not in arrays:
-                raise RuntimeError(
-                    f"nemochonk MTP remap expected {scales_key!r} alongside "
-                    f"quantized tensor {name!r}, found missing scales entry"
-                )
-            hf_weights[_strip_weight(target) + ".scales"] = arrays[scales_key]
+            if codec == PLANAR_INT8_CODEC:
+                qscale_key = _strip_weight(name) + ".qscale"
+                if qscale_key not in arrays:
+                    raise RuntimeError(
+                        f"nemochonk MTP remap expected {qscale_key!r} alongside "
+                        f"planar int8 tensor {name!r}, found missing qscale entry"
+                    )
+                hf_weights[_strip_weight(target) + ".qscale"] = arrays[qscale_key]
+            else:
+                scales_key = _strip_weight(name) + ".scales"
+                if scales_key not in arrays:
+                    raise RuntimeError(
+                        f"nemochonk MTP remap expected {scales_key!r} alongside "
+                        f"quantized tensor {name!r}, found missing scales entry"
+                    )
+                hf_weights[_strip_weight(target) + ".scales"] = arrays[scales_key]
             hf_kquant_meta[target] = codec
         stats["mapped"] += 1
 

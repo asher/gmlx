@@ -12,6 +12,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   training on resident GGUFs with memory preflight, Python and subprocess
   verifiers, checkpoints, and eval.
 
+### Changed
+
+- Mistral NemoChonk runs prefill and decode faster with chunked GDP attention,
+  fused clamped ReLU2 MoE epilogue, wider fast MoE decode threshold,
+  16-token GDP verify blocks, and hybrid MXFP4 plus planar INT8 GGUF support
+  (including `dflash2` drafter registration and `qscale` remapping).
+
 ## [0.5.14] - 2026-12-20
 
 ### Added

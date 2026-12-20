@@ -9,7 +9,7 @@ fp32 ``[DV, DK]`` state, then reads out ``(S . q) / sqrt(DK)``, gates with
 ``ssm_norm``.
 
 Two execution paths share identical semantics:
-  1. ``gdp_decode_fused_block`` (Metal GPU, ``1 <= T <= 8``, any batch ``B``):
+  1. ``gdp_decode_fused_block`` (Metal GPU, ``1 <= T <= 16``, any batch ``B``):
      fuses the causal depthwise conv1d + SiLU on ``(q, k, v)``, L2 norms on
      ``q`` and ``k``, ``softplus`` decay and ``sigmoid`` beta, all ``R``
      Householder updates in register state, ``silu`` output gating, per-head
@@ -39,7 +39,7 @@ from gmlx.models.qwen35.gated_delta import (
 )
 from gmlx.models.qwen4_exp import gdn_scan
 
-_PROBE_NT = 8
+_PROBE_NT = 16
 
 _SOURCE = """
     uint tid  = thread_position_in_threadgroup.x;
@@ -543,7 +543,7 @@ def gdp_decode_fused_block(
     num_householder: int,
     conv_kernel: int,
 ) -> Tuple[mx.array, mx.array, mx.array, mx.array]:
-    """Run one fused GDP decode or verify block of ``NT <= 8`` tokens."""
+    """Run one fused GDP decode or verify block of ``NT <= 16`` tokens."""
     B, NT, _ = xq.shape
     H, DK, DV, R, KW = (
         num_heads,

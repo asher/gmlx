@@ -1372,8 +1372,9 @@ def test_nemochonk_skinny_linear_router_and_switch_guards(monkeypatch):
                     for k_e in rs:
                         assert abs(rs[k_e] - gs[k_e]) < 5e-3
 
-    # 3. NemochonkSwitchMLP fast qmv (<96 pairs) vs sorted + tile_maps + gather_mix (>=96 pairs).
+    # 3. NemochonkSwitchMLP fast qmv (< _FAST_QMV_MAX_PAIRS) vs sorted + tile_maps + gather_mix (>= _FAST_QMV_MAX_PAIRS).
     from mlx_kquant.nn import KQuantSwitchLinear
+    from gmlx.models.nemochonk.model import _FAST_QMV_MAX_PAIRS
 
     w1_q, s1_q = _pack_mxfp4_wire_blocks((16, 64), 32, seed=21)
     w2_q, s2_q = _pack_mxfp4_wire_blocks((16, 32), 64, seed=23)
@@ -1384,7 +1385,7 @@ def test_nemochonk_skinny_linear_router_and_switch_guards(monkeypatch):
     sw.fc2.weight, sw.fc2.scales = w2_q, s2_q
     sw.eval()
 
-    for t_rows in (4, 16):  # 4*8=32 (<96) and 16*8=128 (>=96)
+    for t_rows in (4, 24):  # 4*8=32 (<192) and 24*8=192 (>=192)
         sx = mx.random.normal((1, t_rows, 32), key=mx.random.key(29), dtype=mx.bfloat16)
         s_idx = mx.broadcast_to(mx.arange(8, dtype=mx.uint32)[None, None, :], (1, t_rows, 8))
         s_sc = mx.full((1, t_rows, 8), 0.125, dtype=mx.float32)
@@ -1418,12 +1419,12 @@ def test_nemochonk_skinny_linear_router_and_switch_guards(monkeypatch):
                 mx.eval(gi_ref, gs_ref, gi_got, gs_got)
                 assert set(gi_ref[0, 0].tolist()) == set(gi_got[0, 0].tolist())
                 assert abs(float(gs_ref[0, 0].sum().item()) - float(gs_got[0, 0].sum().item())) < 1e-2
-            for t_rows in (4, 16):
+            for t_rows in (4, 24):
                 sx_g = mx.random.normal((1, t_rows, 32), key=mx.random.key(41 + t_rows), dtype=mx.bfloat16)
                 si_g = mx.broadcast_to(mx.arange(8, dtype=mx.uint32)[None, None, :], (1, t_rows, 8))
                 sc_g = mx.full((1, t_rows, 8), 0.125, dtype=mx.float32)
                 monkeypatch.setenv("GMLX_FUSED_MOE", "1")
-                assert sw._fast_qmv_ok(sx_g, si_g) is (t_rows * 8 < 96)
+                assert sw._fast_qmv_ok(sx_g, si_g) is (t_rows * 8 < _FAST_QMV_MAX_PAIRS)
                 yg_fast = sw(sx_g, si_g, sc_g)
                 monkeypatch.setenv("GMLX_FUSED_MOE", "0")
                 yg_slow = sw(sx_g, si_g, sc_g)
@@ -1449,10 +1450,10 @@ def test_nemochonk_skinny_linear_router_and_switch_guards(monkeypatch):
             assert sw._fast_qmv_ok(sx_small, si_small) is False
             del sw.fc1["out_scale"]
             # Arena rows allow wide indices through _fast_qmv_ok and skip sorted gather_mix.
-            si_wide = mx.broadcast_to(mx.arange(8, dtype=mx.uint32)[None, None, :], (1, 16, 8))
-            assert sw._fast_qmv_ok(mx.zeros((1, 16, 32), dtype=mx.bfloat16), si_wide) is False
+            si_wide = mx.broadcast_to(mx.arange(8, dtype=mx.uint32)[None, None, :], (1, 24, 8))
+            assert sw._fast_qmv_ok(mx.zeros((1, 24, 32), dtype=mx.bfloat16), si_wide) is False
             sw._kq_arena_rows = True
-            assert sw._fast_qmv_ok(mx.zeros((1, 16, 32), dtype=mx.bfloat16), si_wide) is True
+            assert sw._fast_qmv_ok(mx.zeros((1, 24, 32), dtype=mx.bfloat16), si_wide) is True
             delattr(sw, "_kq_arena_rows")
             # HC JIT disable + mismatched norm eps + training fallback.
             monkeypatch.setenv("GMLX_NEMOCHONK_HC_JIT", "0")
@@ -2218,3 +2219,98 @@ def test_review_fixes_gpu_gdp_hc_router_and_extract(monkeypatch):
             assert mx.allclose(a, b, atol=1e-5).item()
     finally:
         mx.set_default_device(prev)
+
+
+def test_nemochonk_attn_cache_memory_profile_accepts_token_count():
+    from gmlx.models.nemochonk.cache import NemochonkAttnCache
+
+    c = NemochonkAttnCache()
+    assert c.memory_profile(128) is None
+    assert c.memory_profile() is None
+
+
+def test_nemochonk_dflash2_arch_table_wiring():
+    from gmlx.load.arch_table import MTP_DRAFTER_ARCHES, container_serves_type
+
+    assert "dflash" in MTP_DRAFTER_ARCHES["nemochonk"]
+    assert container_serves_type("dflash2", "nemochonk")
+
+
+def test_nemochonk_mtp_and_dflash_remap_planar_int8():
+    from gmlx.load.planar_int8 import PLANAR_INT8_CODEC
+    from gmlx.models.nemochonk.mtp import remap_nemochonk_mtp_arrays
+    from gmlx.spec.mtp_load import remap_dflash_arrays
+
+    w = mx.zeros((8, 16), dtype=mx.int8)
+    qs = mx.ones((8,), dtype=mx.float32)
+    arrays = {
+        "blk.40.attn_q.weight": w,
+        "blk.40.attn_q.qscale": qs,
+    }
+    km = {"blk.40.attn_q.weight": PLANAR_INT8_CODEC}
+    hw, hm, _ = remap_nemochonk_mtp_arrays(arrays, km, first_mtp_block=40)
+    assert hm["layers.0.self_attn.q_proj.weight"] == PLANAR_INT8_CODEC
+    assert "layers.0.self_attn.q_proj.qscale" in hw
+    with pytest.raises(RuntimeError, match="qscale"):
+        remap_nemochonk_mtp_arrays({"blk.40.attn_q.weight": w}, km, first_mtp_block=40)
+
+    df_arr = {
+        "blk.0.attn_q.weight": w,
+        "blk.0.attn_q.qscale": qs,
+    }
+    df_km = {"blk.0.attn_q.weight": PLANAR_INT8_CODEC}
+    dw, dm, _ = remap_dflash_arrays(df_arr, df_km, "dflash2")
+    assert dm["layers.0.self_attn.q_proj.weight"] == PLANAR_INT8_CODEC
+    assert "layers.0.self_attn.q_proj.qscale" in dw
+    with pytest.raises(RuntimeError, match="qscale"):
+        remap_dflash_arrays({"blk.0.attn_q.weight": w}, df_km, "dflash2")
+
+
+def test_nemochonk_dflash_capture_layers_and_pack():
+    from gmlx.cache.kv_cache import make_prompt_cache
+    from gmlx.models.nemochonk.model import ModelArgs
+    from gmlx.models.nemochonk.mtp import NemochonkSpecLM
+
+    args = ModelArgs(
+        vocab_size=64,
+        hidden_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=[0, 1],
+        head_dim=64,
+        ssm_n_group=2,
+        ssm_state_size=128,
+        ssm_inner_size=128,
+        ssm_householder_count=3,
+        ssm_conv_kernel=4,
+        indexer_n_heads=4,
+        indexer_head_dim=128,
+        indexer_top_k=16,
+        intermediate_size=[128, 0],
+        moe_intermediate_size=[0, 0],
+        num_experts=0,
+        num_experts_per_tok=0,
+        hyper_connection_count=3,
+    )
+    m = NemochonkSpecLM(args)
+    m.eval()
+    m.set_dflash_capture((0, 1))
+    assert m._dflash_capture == (0, 1)
+    pc = make_prompt_cache(m)
+    inp = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+    out = m(inp, cache=pc, return_hidden=True)
+    mx.eval(out.hidden_states[0], out.logits)
+    assert out.hidden_states[0].shape == (1, 4, 256 * 3)
+    h, caps = m.model(inp, cache=make_prompt_cache(m), capture_layers=(0, 1))
+    mx.eval(h, *caps)
+    assert len(caps) == 2
+    assert mx.allclose(caps[1], h, atol=1e-5).item()
+    assert mx.allclose(m._dflash_trunk(out.hidden_states[0]), h, atol=1e-5).item()
+    vh, _, _ = m.speculative_verify_hidden(
+        mx.array([[5, 6]], dtype=mx.int32), pc
+    )
+    mx.eval(vh)
+    assert vh.shape == (1, 2, 256 * 3)
+    m.set_dflash_capture(())
+    assert m._dflash_capture is None
+
