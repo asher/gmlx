@@ -1,5 +1,9 @@
 # Clusters
 
+Cluster mode is experimental. Multi-Mac Thunderbolt operation and macOS Local
+Network permission and menu bar app re-signing have not yet been tested on
+real two-Mac hardware. Existing multi-node tests run CPU-only over loopback.
+
 A cluster is two or more Macs joined by a Thunderbolt cable that split the
 layers of one model between them, so a model too big for one Mac runs.
 Each Mac reads its own copy of the GGUF and holds only its share of the

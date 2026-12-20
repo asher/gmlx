@@ -8,16 +8,23 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Two Macs joined by a Thunderbolt cable and paired with `gmlx cluster pair`
-  split a model too big for one of them, and `gmlx serve` runs it.
-- The first pairing lets the gmlx menu bar app ask for the Local Network
-  permission, and macOS asks once more for its microphone and notifications.
-- A split model keeps its vision for Qwen3-VL, Qwen3-Omni, Kimi K2.5,
-  MiniMax M3, Pixtral and Llava: the Mac that coordinates runs the tower.
-- `cluster.coordinate: never` keeps a Mac from splitting its own models,
-  while it still holds layers for the other Macs.
-- A model split while memory was short loads whole on its Mac once it fits
-  there again and has sat idle for `cluster.rehome_idle_s` (300 s).
+- Experimental cluster mode: two Macs joined by a Thunderbolt cable and paired
+  with `gmlx cluster pair` split a model too big for one of them, and
+  `gmlx serve` runs it. Multi-Mac Thunderbolt operation and macOS Local
+  Network permission and menu bar app re-signing have not yet been tested on
+  real two-Mac hardware (existing multi-node tests run CPU-only over
+  loopback).
+- Experimental cluster pairing: the first pairing lets the gmlx menu bar app
+  ask for the Local Network permission, and macOS asks once more for its
+  microphone and notifications.
+- Experimental cluster vision: a split model keeps its vision for Qwen3-VL,
+  Qwen3-Omni, Kimi K2.5, MiniMax M3, Pixtral and Llava, with the Mac that
+  coordinates running the tower.
+- Experimental cluster option `cluster.coordinate: never` keeps a Mac from
+  splitting its own models, while it still holds layers for the other Macs.
+- Experimental cluster re-home: a model split while memory was short loads
+  whole on its Mac once it fits there again and has sat idle for
+  `cluster.rehome_idle_s` (300 s).
 
 ### Fixed
 

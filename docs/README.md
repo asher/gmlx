@@ -98,7 +98,7 @@ These pages are the starting points:
 - [Models larger than memory](streaming.md): Mixture-of-experts models that
   stream their experts from disk.
 - [Clusters](cluster.md): Macs on a Thunderbolt cable that split a model
-  too big for one of them.
+  too big for one of them (experimental).
 - [Long context](long-context.md): Running a model past its trained
   context with rope scaling.
 - [LoRA adapters](lora.md): Training an adapter, serving several on one
