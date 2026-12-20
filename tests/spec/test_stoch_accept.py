@@ -529,7 +529,7 @@ def test_fast_positioned_sampler_filtered_non_multiple_of_128(dtype):
     m_np = np.full((2, v), -np.inf, dtype=np.float32)
     live = [0, v - 12, v - 1]
     m_np[:, live] = [2.0, 1.5, 0.5]
-    m_arr = mx.array(m_np)
+    m_arr = mx.array(m_np).astype(dtype)
     mm, mp, mo = sampler._filtered(m_arr)
     m_ids = mp if mo is None else mx.take_along_axis(mp, mo, axis=-1)
     m_pc = np.array(mx.softmax(mm, axis=-1))
@@ -584,15 +584,52 @@ def test_annotated_sampler_uses_cand_walk_with_no_full_vocab_sort(v, monkeypatch
         mx.eval(*graph)
     assert widths and max(widths) < v
 
-    # Compare _pq_cand against full-vocab _pq_probs and verify dense fallback
-    # when top_k == 0 or top_k > 64.
+    # Compare _pq_cand against full-vocab _pq_probs and verify accept-flag
+    # parity between _stoch_walk_graph_cand and the dense walk, plus dense
+    # fallback routing when top_k == 0 or top_k > 64.
     monkeypatch.undo()
     ref_p = np.array(_pq_probs(logits, 1.0, 20, 0.95, min_p=0.02))
     np.testing.assert_allclose(got_p, ref_p, atol=1e-5)
+
+    # Exact parity on deterministic typical acceptance + seeded random walk.
+    orig_cand = sp._stoch_walk_graph_cand
+    for te in (0.0, 0.05):
+        mx.random.seed(123)
+        cand_out = orig_cand(s, logits, drow, q_rows, cut=None, typical_eps=te)
+        mx.eval(*cand_out)
+        with monkeypatch.context() as mp:
+            mp.setattr(sp, "_SHARP_CAND_MAX_K", 0)
+            mx.random.seed(123)
+            dense_out = sp._stoch_walk_graph(
+                s, logits, drow, q_rows, cut=None, typical_eps=te
+            )
+            mx.eval(*dense_out)
+        np.testing.assert_array_equal(np.array(cand_out[0]), np.array(dense_out[0]))
+
+    cand_calls = 0
+
+    def spy_cand(*a, **k):
+        nonlocal cand_calls
+        cand_calls += 1
+        return orig_cand(*a, **k)
+
+    monkeypatch.setattr(sp, "_stoch_walk_graph_cand", spy_cand)
     for k_wide in (0, 65):
         s_wide = _annotated_sampler(temp=1.0, top_p=0.95, top_k=k_wide)
         g_wide = sp._stoch_walk_graph(s_wide, logits, drow, q_rows)
         mx.eval(*g_wide)
+    assert cand_calls == 0
+
+    # Defensive v < HIER_ROW edge case for row_max_128.
+    from gmlx.spec.topk import row_max_128
+
+    for v_small in (1, 64, 77, 127):
+        small = mx.random.normal((2, v_small), key=mx.random.key(45))
+        np.testing.assert_allclose(
+            np.array(row_max_128(small)),
+            np.array(small.max(axis=1, keepdims=True)),
+            atol=1e-6,
+        )
 
 
 def test_draw_rows_stashes_sparse_q_without_support(monkeypatch):

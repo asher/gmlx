@@ -18,6 +18,8 @@ def row_max_128(lp):
     import mlx.core as mx
 
     b, v = lp.shape
+    if v < HIER_ROW:
+        return lp.max(axis=1, keepdims=True)
     if v % HIER_ROW == 0:
         return lp.reshape(b, v // HIER_ROW, HIER_ROW).max(axis=2)
     g = math.gcd(v, HIER_ROW)

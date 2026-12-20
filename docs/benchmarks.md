@@ -657,11 +657,10 @@ Median decode tokens per second on a single stream (lowest and highest sample
 in parentheses) across plain decoding and the `Q4_K_M` DFlash 2 drafter
 (block size 16). Recommended sampling ran five coding prompts per round
 (n=10), and greedy ran three distinct coding prompts per round (n=6). On
-`Q8_0` plain `c=1`, round 1 at 64k and one sample in round 0 at 128k dipped
-during single-stream decode (widening the 64k and 128k ranges to 17.9-33.5
-and 22.2-31.4 tok/s while round 0 at 64k held 33.5 tok/s). On `Q8_0` DFlash 2
-at 128k, recommended sampling showed higher acceptance across the five coding
-prompts (median 237.4 tok/s, range 85.0-333.4).
+`Q8_0` plain `c=1`, samples at 64k and 128k spanned wider ranges (17.9-33.5
+and 22.2-31.4 tok/s) than at 1k (34.7-35.0 tok/s). On `Q8_0` DFlash 2 at
+128k, recommended sampling ranged from 85.0 to 333.4 tok/s across the ten
+samples (median 237.4 tok/s).
 
 | Quant | Depth | Plain rec | DFlash 2 rec | DFlash 2 greedy |
 |---|---|--:|--:|--:|
