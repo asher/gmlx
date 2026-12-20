@@ -734,6 +734,12 @@ class MuseGlimmerModel(nn.Module):
         n_layers = len(self.layers)
         if n_layers == 0:
             x_norm = self.norm(h)
+        elif self.training:
+            for idx, (layer, c) in enumerate(zip(self.layers, cache)):
+                h = layer(h, swa_mask if layer.use_sliding else fa_mask, cache=c)
+                if idx in cap_set:
+                    captures.append(h)
+            x_norm = self.norm(h)
         else:
             x_norm = self.layers[0].input_layernorm(h)
             for idx, (layer, c) in enumerate(zip(self.layers, cache)):

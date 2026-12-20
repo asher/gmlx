@@ -81,6 +81,8 @@ def _closable(a) -> bool:
         return all(_closable(x) for x in a)
     if a is None or isinstance(a, (str, int, float, bool)):
         return True
+    if getattr(a, "_gmlx_closable", False):
+        return True
     if isinstance(a, mx.array):
         return not _floating(a)
     if isinstance(a, nn.Module):
@@ -158,3 +160,10 @@ def checkpoint_layers(model, replay_dropout: bool = False) -> int:
         cls.__call__ = make(fn)
         n += 1
     return n
+
+
+def set_checkpointing(model, enabled: bool) -> None:
+    """Toggle per-layer checkpointing on every layer of ``model``."""
+    flag = bool(enabled)
+    for layer in layer_list(model):
+        layer._gmlx_ckpt = flag

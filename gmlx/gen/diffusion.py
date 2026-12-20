@@ -7,7 +7,7 @@ loop, it denoises a fixed-length canvas over reverse-diffusion steps. mlx-vlm's
 ``stream_diffusion_generate`` does the denoising, but wants a ``processor``
 exposing a copy-safe streaming detokenizer and a ``tokenizer`` exposing
 ``stopping_criteria`` + ``decode``. The server path already adapts a synthesized
-GGUF tokenizer into exactly that shape (``server_bridge_vlm._make_text_processor``),
+GGUF tokenizer into exactly that shape (``gmlx.models.vlm_text_only.make_text_processor``),
 so we reuse it here and expose a ``stream_generate``-shaped generator the
 ``run`` / ``chat`` paths can call.
 
@@ -40,9 +40,9 @@ def _diffusion_io(tokenizer):
     """Build the (processor, engine-tokenizer, skip-ids) triple the denoiser
     needs from a gmlx ``TokenizerWrapper`` - the same adapter the server
     uses, so run/chat/serve share one tokenizer seam."""
-    from gmlx.serve.bridge_vlm import _make_text_processor
+    from gmlx.models.vlm_text_only import make_text_processor
 
-    processor = _make_text_processor(tokenizer)
+    processor = make_text_processor(tokenizer)
     backend = processor.tokenizer  # callable HF tokenizer carrying stopping_criteria
     skip_ids = set(getattr(backend, "all_special_ids", None) or [])
     if not skip_ids:

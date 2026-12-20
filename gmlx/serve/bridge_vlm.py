@@ -47,7 +47,6 @@ sequential one.
 from __future__ import annotations
 
 import functools
-import json
 import logging
 import os
 import sys
@@ -57,9 +56,18 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, ParamSpec, TypeVar
 
-from gmlx._vendor.mlx_vlm import tokenizer_utils as _mlxvlm_tok
-from gmlx.models.vlm_text_only import Model as TextOnlyModel
-from gmlx._vendor.mlx_vlm.utils import StoppingCriteria
+from gmlx.models.vlm_text_only import (
+    Model as TextOnlyModel,
+    _AttrDict,
+    _EMBED_ATTR_NAMES,  # noqa: F401
+    _GgufServerProcessor,  # noqa: F401
+    _as_dict,
+    _build_detokenizer,  # noqa: F401
+    _ensure_inner_config,
+    _ensure_text_embedding_probe,
+    _find_token_embedding,  # noqa: F401
+    make_text_processor as _make_text_processor,
+)
 
 from gmlx.spec.drafter_protocol import native_block_size
 from gmlx.load import rope_scaling
@@ -184,184 +192,6 @@ def _resolve_mtp_spec(model_path: str) -> dict | None:
     return None
 
 
-def _build_detokenizer(backend):
-    """Pick the mlx-vlm streaming detokenizer matching the tokenizer's decoder.
-
-    Mirrors mlx-vlm's ``load_tokenizer`` inference (SPM / SPM-no-space / BPE /
-    Naive) but reads the decoder description from the in-memory tokenizer - a
-    synthesized GGUF tokenizer has no ``tokenizer.json`` on disk. mlx-vlm's
-    detokenizers define ``__copy__`` so the server can copy one per request;
-    mlx-lm's Naive detokenizer (what the loader attaches) is *not* copy-safe, so
-    we never reuse it. Any inference failure falls back to mlx-vlm's Naive
-    detokenizer, which is correct for every tokenizer.
-    """
-    naive = _mlxvlm_tok.NaiveStreamingDetokenizer
-    try:
-        raw = getattr(backend, "backend_tokenizer", None)
-        decoder = json.loads(raw.to_str()).get("decoder") if raw is not None else None
-        if decoder is not None:
-            if _mlxvlm_tok._is_spm_decoder(decoder):
-                return _mlxvlm_tok.SPMStreamingDetokenizer(backend)
-            if _mlxvlm_tok._is_spm_decoder_no_space(decoder):
-                return _mlxvlm_tok.SPMStreamingDetokenizer(backend, trim_space=False)
-            if _mlxvlm_tok._is_bpe_decoder(decoder):
-                return _mlxvlm_tok.BPEStreamingDetokenizer(backend)
-    except Exception:  # noqa: S110 - unprobeable tokenizer json -> naive detokenizer
-        pass
-    return naive(backend)
-
-
-class _GgufServerProcessor:
-    """Present a synthesized GGUF tokenizer in the processor shape mlx-vlm wants.
-
-    mlx-vlm's server and batching engine treat the processor as an HF-style
-    object: both derive the working tokenizer as ``processor.tokenizer if
-    hasattr(processor, "tokenizer") else processor``, call it like an HF
-    tokenizer (``tokenizer(prompts, return_tensors="mlx")`` inside
-    ``prepare_inputs``), read the stop criteria off it, copy
-    ``processor.detokenizer`` once per request, and read ``chat_template`` off
-    the processor. mlx-lm's ``TokenizerWrapper`` is not itself callable, exposes
-    the callable backend as ``._tokenizer``, and rebuilds a *non-copy-safe*
-    detokenizer through a class property. This adapter surfaces the callable
-    backend as ``.tokenizer``, holds a copy-safe mlx-vlm ``.detokenizer``,
-    and delegates everything else (``apply_chat_template``, ``chat_template``,
-    ``encode``/``decode`` ...) to the original tokenizer wrapper.
-    """
-
-    def __init__(self, wrapper, backend, detokenizer):
-        self._wrapper = wrapper
-        self.tokenizer = backend
-        self.detokenizer = detokenizer
-
-    def __getattr__(self, name):
-        # Only reached for attributes not set on the instance; guard the backing
-        # field so a premature lookup can't recurse forever.
-        if name == "_wrapper":
-            raise AttributeError(name)
-        return getattr(self._wrapper, name)
-
-
-def _as_dict(config: Any) -> dict:
-    if isinstance(config, dict):
-        return config
-    for attr in ("to_dict", "__dict__"):
-        value: Callable[..., Any] | dict | None = getattr(config, attr, None)
-        if callable(value):
-            return dict(value())
-        if isinstance(value, dict):
-            return dict(value)
-    return {}
-
-
-class _AttrDict(dict):
-    """A dict whose keys are also reachable as attributes.
-
-    The batched server reads a model's config *both* ways: dict-style inside the
-    MTP target's ``get_input_embeddings`` (``config.get(...)``) and
-    attribute-style in the request preprocessor (``model.config.model_type``). A
-    plain dict supports only the former; mlx-vlm's ``AttributeConfig`` only the
-    latter. This bridges both, so one object can back the model's ``.config`` and
-    the loader's returned config alike (as the text path's ``AttributeConfig``
-    does)."""
-
-    def __getattr__(self, name):
-        try:
-            return self[name]
-        except KeyError:
-            raise AttributeError(name) from None
-
-
-def _ensure_inner_config(model, cfg) -> None:
-    """Mirror a model's config onto its inner ``.language_model``.
-
-    The batched engine binds its ``BatchGenerator`` to ``model.language_model``
-    (the inner ``text_only.LanguageModel``), which carries ``model_type`` but no
-    ``.config`` - yet the engine's APC prefix picker reads
-    ``self.model.config.image_token_id`` for every sequence, so an enabled prompt
-    cache crashes a text GGUF with ``'LanguageModel' object has no attribute
-    'config'``. Attach the config to the inner LM (as a plain instance attribute,
-    not through the Module parameter tree) so APC and any ``model.config`` reader
-    resolves. No-op when the inner LM already carries a config (real VLM language
-    models do)."""
-    lm = getattr(model, "language_model", None)
-    if lm is not None and getattr(lm, "config", None) is None:
-        try:
-            object.__setattr__(lm, "config", cfg)
-        except (AttributeError, TypeError):
-            pass                               # slotted/exotic inner model - skip
-
-
-# Token-embedding attribute names mlx-vlm's text_only.LanguageModel probes for.
-_EMBED_ATTR_NAMES = (
-    "embed_tokens", "wte", "embeddings", "tok_embeddings", "word_embeddings",
-)
-
-
-def _find_token_embedding(raw_model):
-    """Locate the token-embedding module on a stock mlx-lm model.
-
-    mlx-vlm's ``text_only.LanguageModel._token_embedding`` probes only the top
-    level and one ``.model`` hop - the canonical mlx-lm dense layout
-    (``Model.model.embed_tokens``: llama / qwen2 / qwen3 / gemma / ...). The
-    hybrid qwen3_5/3.6 *dense* family keeps a VLM-shaped
-    ``Model.language_model.model.embed_tokens`` nesting even for its text
-    checkpoint (the family has VL variants), one hop deeper than that probe - so
-    the batched engine's GPU-embed step (``get_input_embeddings`` ->
-    ``input_embeds`` -> the probe) raises. Mamba-hybrid families (nemotron_h)
-    nest under ``Model.backbone.embeddings`` instead of ``.model``. Walk the
-    known nestings here and return the embedding module, or ``None`` if none is
-    reachable.
-    """
-    lang = getattr(raw_model, "language_model", None)
-    hops = (
-        raw_model,
-        getattr(raw_model, "model", None),
-        getattr(raw_model, "backbone", None),
-        lang,
-        getattr(lang, "model", None),
-    )
-    for hop in hops:
-        if hop is None:
-            continue
-        for name in _EMBED_ATTR_NAMES:
-            emb = getattr(hop, name, None)
-            if emb is not None:
-                return emb
-    return None
-
-
-def _ensure_text_embedding_probe(model, raw_model) -> None:
-    """Make ``model.language_model`` expose its token embedding to the batched
-    engine's GPU-embed probe.
-
-    No-op when mlx-vlm's own shallow ``_token_embedding`` already resolves
-    (top-level or single ``.model`` hop); only the deeper-nested families (hybrid
-    qwen3_5/3.6 dense) get a one-instance override returning the embedding
-    :func:`_find_token_embedding` located. The override is a plain instance
-    attribute (via ``object.__setattr__``, like :func:`_ensure_inner_config`), so
-    it shadows the class method without registering a duplicate leaf in the
-    Module parameter tree. Fail fast at *load* if no embedding is reachable, so a
-    new arch surfaces a clear error here instead of an opaque worker-thread crash
-    mid-generation."""
-    lm = getattr(model, "language_model", None)
-    if lm is None:
-        return
-    try:
-        if lm._token_embedding() is not None:
-            return                             # stock probe already reaches it
-    except Exception:                          # noqa: BLE001, S110 - exotic wrapper
-        pass
-    emb = _find_token_embedding(raw_model)
-    if emb is None:
-        raise RuntimeError(
-            f"served text model {type(raw_model).__name__!r} exposes no token "
-            f"embedding the batched engine can reach (probed {_EMBED_ATTR_NAMES} "
-            f"on self / .model / .backbone / .language_model / "
-            f".language_model.model) - wire "
-            f"its layout into gmlx.serve.bridge_vlm._find_token_embedding")
-    object.__setattr__(lm, "_token_embedding", lambda: emb)
-
-
 def _same_file(a: str, b: str) -> bool:
     return os.path.realpath(a) == os.path.realpath(b)
 
@@ -402,25 +232,6 @@ def _load_serveable_vlm(
     # Return the model's own dataclass config (what stock load_model_resources
     # returns as the 3rd element), not the synthesized dict.
     return model, processor, model.config
-
-
-def _make_text_processor(tokenizer) -> "_GgufServerProcessor":
-    """Present a synthesized GGUF ``TokenizerWrapper`` in the processor shape the
-    engine reads. Shared by the plain-text and speculative (MTP) text paths - both
-    attach EOS stop criteria to the callable backend and a copy-safe streaming
-    detokenizer. (The VLM path gets an engine-ready processor from the loader and
-    does not use this.)"""
-    backend = getattr(tokenizer, "_tokenizer", tokenizer)
-    eos: Any = getattr(tokenizer, "eos_token_ids", None) or getattr(
-        tokenizer, "eos_token_id", None
-    )
-    # StoppingCriteria.add_eos_token_ids() mutates this list in place, so it must
-    # be a list - the synthesized tokenizer exposes eos_token_ids as a set. The
-    # engine reads the criteria off ``processor.tokenizer`` (= the backend).
-    if isinstance(eos, (set, tuple)):
-        eos = list(eos)
-    backend.stopping_criteria = StoppingCriteria(eos, backend)
-    return _GgufServerProcessor(tokenizer, backend, _build_detokenizer(backend))
 
 
 def _load_serveable_mtp(

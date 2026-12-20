@@ -1927,6 +1927,11 @@ def ffn_out(mlp, norm, x: mx.array, resid=None) -> mx.array:
 class HyV4FlashDecoderLayer(nn.Module):
     """Two iHC cycles per block, each sublayer followed by its own norm."""
 
+    _gmlx_checkpoint_refusal = (
+        "the model forward calls layer.body directly with cross-layer pending "
+        "state, bypassing layer.__call__"
+    )
+
     def __init__(self, args: ModelArgs, layer_idx: int):
         super().__init__()
         self.self_attn = HyV4FlashAttention(args, layer_idx)

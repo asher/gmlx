@@ -1243,6 +1243,11 @@ class NemochonkHC(nn.Module):
 class NemochonkBlock(nn.Module):
     """One NemoChonk trunk block: GDP or Sparse MQA mixer, plus optional FFN/MoE."""
 
+    _gmlx_checkpoint_refusal = (
+        "the model forward runs fused cross-layer hyper-connection handoffs "
+        "directly, bypassing NemochonkBlock.__call__"
+    )
+
     def __init__(self, args: ModelArgs, layer_idx: int):
         super().__init__()
         dim = args.hidden_size
