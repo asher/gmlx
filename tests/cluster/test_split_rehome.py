@@ -1905,3 +1905,55 @@ def test_clear_keeps_rehome_active_when_replacement_entry_is_busy(
             patch_routes._PRELOAD_HOLDS[:] = saved_holds
         m.alpha.close()
         m.beta.close()
+
+
+def test_warm_resident_stops_after_close_splits_and_rehome_rechecks_live_policy(
+        make_node, gguf, monkeypatch):
+    """_warm_resident must not loop/reload after close_splits() sets
+    _splits_closed during shutdown, and _rehome must re-check _live_spec /
+    _rehome_policy after _rehome_fits() returns."""
+    import asyncio
+
+    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.serve.patches import request_flow, routes as patch_routes
+
+    m = _macs(make_node, gguf, monkeypatch)
+    try:
+        # 1. _rehome aborts if config reload flips policy to "always" during _rehome_fits.
+        entry = m.alpha.acquire(m.path, Spec())
+        assert entry.split is not None
+        m.short["now"] = False
+        m.clock[0] += IDLE + 1.0
+        real_fits = m.alpha.pool._rehome_fits
+        live_policy = ["auto"]
+
+        def fits_then_reload(e):
+            ok = real_fits(e)
+            live_policy[0] = "always"
+            return ok
+
+        monkeypatch.setattr(m.alpha.pool, "_rehome_fits", fits_then_reload)
+        monkeypatch.setattr(
+            m.alpha.pool, "_live_spec",
+            lambda e: Spec(cluster=SimpleNamespace(split=live_policy[0])),
+        )
+        assert m.alpha.pool.rehome_idle() == []
+        still = split_entry(m.alpha, m.path)
+        assert still is entry and still.split is not None
+
+        # 2. _warm_resident raises LoadDeferred instead of reloading once
+        # close_splits() marks the pool shutting down.
+        loads = [0]
+        monkeypatch.setattr(patch_routes, "_get_pool", lambda: m.alpha.pool)
+        monkeypatch.setattr(
+            patch_routes, "_load_resident",
+            lambda mid, adapter: loads.__setitem__(0, loads[0] + 1) or None,
+        )
+        assert m.alpha.pool.close_splits() is True
+        assert m.alpha.pool._splits_closed is True
+        with pytest.raises(LoadDeferred, match="shutting down"):
+            asyncio.run(request_flow._warm_resident("tiny", None))
+        assert loads == [0]
+    finally:
+        m.alpha.close()
+        m.beta.close()

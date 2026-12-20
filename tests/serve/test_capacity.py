@@ -187,12 +187,15 @@ def test_serve_decides_from_the_paths_its_builds_load(
     goes under the cap."""
     import huggingface_hub
 
+    import gmlx.cluster as cluster_mod
     import gmlx.serve.bridge_vlm as serving
     import gmlx.serve.memory as sm
     import gmlx.stream.table_stream as ts
     import gmlx.stream.wired_limit as wl
     from gmlx.config import build_config
     from gmlx.serve.server import _serve
+
+    monkeypatch.setattr(cluster_mod, "_server_env", cluster_mod._server_env)
 
     root = tmp_path / "models"
     (root / "sub").mkdir(parents=True)

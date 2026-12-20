@@ -2334,6 +2334,8 @@ class Hosting:
                 self.pool.segment_rows(entry, -1)
         if new is not None:
             link.handles[new] = mid
+        if isinstance(out, dict):
+            out = {**out, "live_bytes": host.live_bytes}
         return req.reply(meta=out, handle=new if new is not None else req.handle)
 
     # FORWARD.

@@ -883,3 +883,40 @@ def test_placement_rejects_non_positive_ctx_duplicate_pins_and_reads_nested_laye
     assert "--ctx" in capsys.readouterr().err
     assert cli.cmd_cluster(["plan", "/fake.gguf", "--width", "0"]) == 2
     assert "--width" in capsys.readouterr().err
+
+
+def test_transient_overhead_scales_with_rows_handles_list_heads_and_peer_nax(monkeypatch):
+    """capacity._transient_bytes scales dense fallback by rows, boot_costs
+    reads list num_attention_heads, and placement prices non-NAX peers at
+    unfused head_dim=256 rather than coordinator NAX."""
+    from gmlx.gen import prefill_decay as pd
+    from gmlx.serve import capacity
+
+    # 1. Dense unfused fallback scales with rows.
+    t1 = capacity._transient_bytes(8, 1024, decl=None, kv_fp16=True, rows=1)
+    t4 = capacity._transient_bytes(8, 1024, decl=None, kv_fp16=True, rows=4)
+    assert t4 == pytest.approx(4 * t1)
+
+    # 2. Non-NAX peer at head_dim=256 gets dense fallback even if coordinator has NAX.
+    decl256 = pd.TransientDeclaration(head_dim=256)
+    monkeypatch.setattr(pd, "_fused_256", lambda: True)
+    fused_256 = capacity._transient_bytes(16, 4096, decl=decl256, kv_fp16=True, rows=1, nax=True)
+    unfused_256 = capacity._transient_bytes(16, 4096, decl=decl256, kv_fp16=True, rows=1, nax=False)
+    assert unfused_256 > fused_256
+    assert placement._chip_nax("Apple M5 Max") is True
+    assert placement._chip_nax("Apple M4 Ultra") is False
+    assert placement._chip_nax("") is None
+
+    # 3. boot_costs preserves list num_attention_heads via max().
+    list_cfg = {
+        "model_type": "llama",
+        "num_hidden_layers": 2,
+        "num_attention_heads": [8, 16],
+        "num_key_value_heads": 4,
+        "head_dim": 64,
+        "hidden_size": 1024,
+    }
+    monkeypatch.setattr("gmlx.commands.tool_preflight._shards", lambda p: [p])
+    monkeypatch.setattr("gmlx.commands.tool_preflight._synth_config", lambda p: list_cfg)
+    priced = capacity.boot_costs("/list_heads.gguf")
+    assert priced is not None and priced[2] == 16

@@ -156,6 +156,7 @@ class ServeNode:
                 self.splits = Splits(self.home, ccfg, name=self.name)
             if self.pool is not None:
                 self.pool.splits = self.splits
+                self.pool._splits_closed = False
                 self.pool.drain_wait_s = ccfg.drain_wait_s
             # Clear waiting only once Splits is ready, so a failure here cannot
             # leave reason() returning None while self.splits is still None.

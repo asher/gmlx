@@ -146,6 +146,8 @@ async def _warm_resident(model_id, adapter):
     from ..residency_types import _Drained, drained_raises
 
     while True:
+        if getattr(_routes._get_pool(), "_splits_closed", False):
+            raise LoadDeferred("server is shutting down; retry shortly")
         token = drained_raises.set(True)
         try:
             hold = await asyncio.to_thread(_routes._load_resident, model_id,
@@ -160,6 +162,8 @@ async def _warm_resident(model_id, adapter):
             hold.release()
         finally:
             drained_raises.reset(token)
+        if getattr(_routes._get_pool(), "_splits_closed", False):
+            raise LoadDeferred("server is shutting down; retry shortly")
         await _wait_gone(gone)
 
 

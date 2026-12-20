@@ -41,6 +41,7 @@ class _Teardown:
         closed split's entry drains: no request takes it, and it is torn
         down once its last one ends."""
         with self._lock:
+            self._splits_closed = True
             self._cancel_rehomes()
             splits = []
             for run in self._rehome_runs.values():

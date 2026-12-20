@@ -1016,3 +1016,53 @@ def test_building_key_cleared_when_building_resets_and_during_segment_kv_bytes(
         pool._drain_held = 0
 
 
+def test_idle_segment_bytes_reads_atomic_figures_and_offers_count_bodies_tearing_cap(
+        monkeypatch):
+    """idle_segment_bytes reads (entries, entry_snapshots, takes) atomically
+    from figures; peer_offer_bytes caps budget by local_room_bytes; and
+    peer_offer_bytes, _segment_room, and local_offer_bytes all account for
+    _body_bytes, _tearing, and _incoming."""
+    from gmlx.cluster import placement
+    from gmlx.serve.residency_types import SegmentNoRoom
+
+    monkeypatch.setattr(placement, "local_room_bytes", lambda: 30 * GB)
+    _, pool, _ = make_pool(50, {})
+    seg_h = SimpleNamespace(spec=SimpleNamespace(weight_bytes=2 * GB, kv_bytes=0),
+                            cache_bytes=5 * GB, live=0, stopped=False, stop=lambda: None)
+    seg = pool._new_entry(
+        ("/s.gguf", None, SEGMENT_KIND, 0, 2, "fp16"), "/s.gguf", 2 * GB, None,
+        kind=SEGMENT_KIND, segment=seg_h,
+    )
+    seg.snapshot_bytes = 3 * GB
+    with pool._lock:
+        pool._entries[seg.cache_key] = seg
+        pool._publish()
+    # Mutate live entry.snapshot_bytes without publishing (simulating a
+    # concurrent eviction between reading takes and reading e.snapshot_bytes).
+    seg.snapshot_bytes = 0
+    # Published figures still holds entry_snapshots=(3 GB,) aligned with takes=().
+    # Tracked weights (2 GB) + (cache 5 GB - published snapshot 3 GB) = 4 GB (not 7 GB).
+    assert pool.idle_segment_bytes() == 4 * GB
+    with pool._lock:
+        seg.snapshot_bytes = 0
+        pool._publish()
+
+    # peer_offer_bytes caps budget (50 GB) by local_room_bytes (30 GB).
+    assert pool.peer_offer_bytes() == 30 * GB
+    assert pool.local_offer_bytes() == 30 * GB
+
+    # _body_bytes, _tearing, and _incoming reduce peer_offer_bytes, local_offer_bytes,
+    # and _segment_room.
+    with pool._lock:
+        pool._body_bytes = 4 * GB
+        pool._tearing = 3 * GB
+        pool._incoming = 3 * GB
+    assert pool.peer_offer_bytes() == 20 * GB
+    assert pool.local_offer_bytes() == 20 * GB
+    with pool._lock:
+        pool._budget = 30 * GB
+        pool._segment_room(20 * GB, "/ok.gguf")
+        with pytest.raises(SegmentNoRoom):
+            pool._segment_room(21 * GB, "/too_big.gguf")
+
+

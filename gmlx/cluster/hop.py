@@ -346,10 +346,14 @@ class Hop(SegmentRef):
         if handles:
             meta["handles"] = [int(h) for h in handles]
         try:
-            return self.link.request(op, model=self.model_id, meta=meta).meta or {}
+            reply_meta = self.link.request(op, model=self.model_id, meta=meta).meta or {}
         except (ClusterLinkError, ClusterRemoteError) as e:
             self._failed(e, request=not _prefix_op(op, meta))
             raise
+        live = reply_meta.get("live_bytes")
+        if isinstance(live, int) and not isinstance(live, bool) and live >= 0:
+            self.live_bytes = live
+        return reply_meta
 
     def queue_free(self, handle: int) -> None:
         self.link.queue_free(handle)

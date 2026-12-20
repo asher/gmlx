@@ -668,7 +668,7 @@ def test_handle_caps_snapshot_cap_batched_free_and_evicted_chunking(follower, mo
 
 # H2: STAT reports live offer_bytes and cluster.reserve_gb is enforced.
 
-def test_stat_reports_live_offer_bytes_and_enforces_cluster_reserve(follower):
+def test_stat_reports_live_offer_bytes_and_enforces_cluster_reserve(follower, monkeypatch):
     """STAT returns non-None offer_bytes reflecting budget, pinned/busy models,
     and cluster.reserve_gb; peer_offer uses it without estimated=True; and
     _segment_room refuses segments that breach reserve_gb."""
@@ -676,6 +676,7 @@ def test_stat_reports_live_offer_bytes_and_enforces_cluster_reserve(follower):
     from gmlx.serve.residency_types import SegmentNoRoom
     from test_residency import GB, make_pool
 
+    monkeypatch.setattr(placement, "local_room_bytes", lambda: 100 * GB)
     f = follower
     f.pool._budget = 20 * GB
     f.pool.cluster_reserve_bytes = 6 * GB

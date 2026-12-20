@@ -354,24 +354,32 @@ def frontier_width(min_ctx: int = _FRONTIER_MIN_CTX) -> int | None:
 
 
 def _transient_bytes(heads: int | None, depth: int, *, decl=None,
-                     kv_fp16: bool = False, rows: int = 1) -> float:
+                     kv_fp16: bool = False, rows: int = 1,
+                     cap: float | None = None,
+                     nax: bool | None = None) -> float:
     """The prefill score transient at ``depth`` for ``rows`` prompts that
     prefill together: the declared fused price when the model type has
     one that applies (``decl``, ``kv_fp16``), else the dense price, which
-    is the same at every width. The declared price is held at the cap, so
-    it never falls with depth and the table's search is sound."""
+    scales with ``rows``. The declared price is held at the cap, so
+    it never falls with depth and the table's search is sound. Optional
+    ``cap`` and ``nax`` override this Mac's body cap and NAX check when
+    pricing a peer node."""
     from gmlx.commands.tool_preflight import _SCORE_CHUNK
     from gmlx.gen.prefill_decay import declared_transient_bytes
 
     if not heads:
         return 0.0
+    eff_decl = decl
+    if (nax is False and eff_decl is not None
+            and eff_decl.profile is None and eff_decl.head_dim == 256):
+        eff_decl = None
     declared = declared_transient_bytes(
-        decl, heads, kv_fp16, depth, rows, None, _SCORE_CHUNK,
+        eff_decl, heads, kv_fp16, depth, rows, cap, _SCORE_CHUNK,
         hold_at_cap=True)
     if declared is not None:
         return declared
     step = min(_SCORE_CHUNK, max(1, depth))
-    return heads * step * (depth + step) * 2.0
+    return heads * step * (depth + step) * 2.0 * max(1, int(rows))
 
 
 def _kvarn_boot_pricing(geometry, e, raw, cfg, mtp):
@@ -646,7 +654,15 @@ def boot_costs(gguf_path: str | None, env: dict | None = None, *,
     if not (cfg and costs):
         return None
     heads = _get(_lm_config(model), "num_attention_heads")
-    heads = heads if isinstance(heads, int) and heads > 0 else None
+    if isinstance(heads, (list, tuple)):
+        heads = max(
+            (int(h) for h in heads
+             if isinstance(h, int) and not isinstance(h, bool) and h > 0),
+            default=None,
+        )
+    else:
+        heads = (heads if isinstance(heads, int) and not isinstance(heads, bool)
+                 and heads > 0 else None)
     return cfg, costs, heads, kv_fp16
 
 

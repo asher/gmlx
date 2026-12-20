@@ -164,6 +164,7 @@ class _PoolCore:
         # This Mac's side of the splits it coordinates
         # (gmlx.cluster.prepare.Splits), set while the cluster runs.
         self.splits = None
+        self._splits_closed = False
         # By entry key, the re-homes in a row that found the whole model
         # short or ended split again, which double its wait, and the time
         # of the last (``rehome_idle``).
@@ -778,7 +779,9 @@ class _PoolCore:
             lora=sum(held) + pending, building=self._building,
             tearing=self._tearing, incoming=self._incoming,
             snapshots=sum(e.snapshot_bytes for e in es),
-            snapshots_ready=self._ready_snaps())
+            snapshots_ready=self._ready_snaps(),
+            entry_snapshots=tuple(e.snapshot_bytes for e in es),
+            takes=self._takes)
 
     def _read_lora(self, entry):
         """({request key: bytes}, own bytes) the LoRA caches of ``entry``
@@ -895,7 +898,9 @@ class _PoolCore:
 
         cap = local_room_bytes()
         with self._lock:
-            held = self._resident_bytes() + self._drains_hold() - self._ready_snaps()
+            held = (self._resident_bytes() + self._drains_hold()
+                    + self._body_bytes + self._tearing + self._incoming
+                    - self._ready_snaps())
             for e in self._entries.values():
                 if e.kind == SEGMENT_KIND or (not e.pinned and e.busy == 0):
                     held -= self._entry_bytes(e) - self._ready_of(e)

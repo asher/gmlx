@@ -32,14 +32,27 @@ the same plan. :func:`plan_for` prices a GGUF and plans it.
 """
 from __future__ import annotations
 
+import logging
 import math
 import os
+import re
 import statistics
 from dataclasses import dataclass, field, replace
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 from .contract import ClusterSpec, HopWire
 from .segment import Segment, block_of, split
+
+_log = logging.getLogger(__name__)
+_CHIP_GEN_RE = re.compile(r"\bM(\d+)\b", re.IGNORECASE)
+
+
+def _chip_nax(chip: str) -> bool | None:
+    """Whether ``chip`` (e.g. 'Apple M5 Max') supports NAX (M5+), or None if unknown."""
+    m = _CHIP_GEN_RE.search(chip or "")
+    if m is None:
+        return None
+    return int(m.group(1)) >= 5
 
 KIND_LOCAL = "local"
 KIND_SPLIT = "split"
@@ -87,6 +100,10 @@ class LayerCosts:
     head_step_bytes: int = 0
     # What one token crosses each hop as, out and back, by its layers.
     hop: HopWire = HopWire()
+    # Optional per-offer transient overhead estimator (pricing a peer's own
+    # room cap and NAX capability instead of the coordinator's).
+    overhead_for: Callable[["Offer"], int] | None = field(
+        default=None, compare=False, repr=False)
 
     def __post_init__(self):
         if len(self.kv) != len(self.weights):
@@ -303,7 +320,9 @@ class _Pricer:
 
     def place(self, offer: Offer, a: int, b: int, coordinator: bool) -> Placement:
         w, kv = self.weights(a, b, coordinator), self.kv(a, b)
-        return Placement(offer.name, a, b, w, kv, w + kv + int(self.costs.overhead_bytes),
+        ov_fn = self.costs.overhead_for
+        ov = int(ov_fn(offer)) if ov_fn is not None else int(self.costs.overhead_bytes)
+        return Placement(offer.name, a, b, w, kv, w + kv + ov,
                          int(offer.room_bytes), offer.estimated)
 
     def fits(self, offer: Offer, a: int, b: int, coordinator: bool) -> bool:
@@ -332,9 +351,17 @@ class _Pricer:
         the hop as (:meth:`wire`). None when the profile does not cover
         every node."""
         p = self.profile
-        if p is None or any(o.name not in p.layer_s for o in order):
+        if p is None:
             return None
         mode = phase or self.objective
+        if mode == "prefill":
+            if any(o.name not in p.prefill_s for o in order):
+                return None
+        elif mode == "balanced":
+            if any(o.name not in p.layer_s or o.name not in p.prefill_s for o in order):
+                return None
+        elif any(o.name not in p.layer_s for o in order):
+            return None
         if mode != "balanced":
             per, hop, per_byte = self._phase(order, mode)
             return ([round(x * 1e9) for x in per], [round(x * 1e9) for x in hop],
@@ -916,15 +943,39 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
     # A head tied to the embedding is read from it (no output.weight).
     head_step = edges.get("output.weight", edges.get("token_embd.weight", 0))
     overhead = 0.0
+    overhead_for = None
     try:
         from gmlx.gen.prefill_decay import transient_declaration
 
-        overhead = capacity._transient_bytes(heads, int(ctx), decl=transient_declaration(cfg),
-                                             kv_fp16=kv_fp16, rows=max(1, int(width)))
+        decl = transient_declaration(cfg)
+        ctx_i = int(ctx)
+        rows_i = max(1, int(width))
+        overhead = capacity._transient_bytes(heads, ctx_i, decl=decl,
+                                             kv_fp16=kv_fp16, rows=rows_i)
+
+        def _node_overhead(offer: Offer) -> int:
+            if offer.local:
+                return int(overhead)
+            nax = _chip_nax(offer.chip)
+            peer_cap = (max(2e9, 0.05 * float(offer.room_bytes))
+                        if offer.room_bytes > 0 else None)
+            try:
+                return int(capacity._transient_bytes(
+                    heads, ctx_i, decl=decl, kv_fp16=kv_fp16, rows=rows_i,
+                    cap=peer_cap, nax=nax))
+            except Exception:
+                _log.debug("cluster: per-node overhead estimate failed for %s",
+                           offer.name, exc_info=True)
+                return int(overhead)
+
+        overhead_for = _node_overhead
     except Exception:
+        _log.debug("cluster: transient overhead estimate failed for %s",
+                   gguf_path, exc_info=True)
         overhead = 0.0
     return LayerCosts(tuple(weights), per, head, shared, extra, spread, int(overhead),
-                      tuple(step), tuple(params), int(head_step), spec.hop or HopWire())
+                      tuple(step), tuple(params), int(head_step), spec.hop or HopWire(),
+                      overhead_for=overhead_for)
 
 
 def _top_k(cfg) -> int:

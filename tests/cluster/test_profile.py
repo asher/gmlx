@@ -874,3 +874,64 @@ def test_profile_merge_ignores_unfolded_nodes_and_drops_orphan_prefill_fixed():
     pdoc = B.profile_doc(bench_doc, chip="Apple M3")
     assert pdoc["nodes"]["alpha"]["prefill_layer_s"] is None
     assert pdoc["nodes"]["alpha"]["prefill_fixed_s"] is None
+
+
+def test_profile_merge_rate_samples_node_id_reset_prefill_only_and_bench_pin(tmp_path):
+    """merge() does not inflate rate_samples from decode samples and resets
+    links on node_id change even without node timings; planner_profile()
+    retains prefill/link data when decode_layer_s is None; Splits.pin(bench=True)
+    suppresses served learning even if learn=False is omitted."""
+    from gmlx.cluster.placement import Pins
+    from gmlx.cluster.prepare import Splits
+    from gmlx.config import ClusterCfg
+
+    # 1. Old link entry without rate_samples weights as 1, not old["samples"] (500).
+    doc = {
+        "nodes": {"beta": {**profile.node_entry(decode_layer_s=2e-3, decode_samples=10),
+                           "node_id": "1" * 32}},
+        "links": {"beta": {"tcp": {"rtt_s": 2e-4, "bytes_per_s": 4e9, "samples": 500}}},
+    }
+    got = {
+        "nodes": {},
+        "links": {"beta": {"tcp": {"rtt_s": 2e-4, "bytes_per_s": 2e9,
+                                   "samples": 1, "rate_samples": 1}}},
+    }
+    assert profile.merge(doc, got, ids={"beta": "1" * 32}, chips={}, keep=64) is True
+    assert doc["links"]["beta"]["tcp"]["bytes_per_s"] == pytest.approx(3e9)
+    assert doc["links"]["beta"]["tcp"]["rate_samples"] == 2
+
+    # 2. node_id change resets links[beta] even when got["nodes"] is empty.
+    got_new_mac = {
+        "nodes": {},
+        "links": {"beta": {"tcp": {"rtt_s": 5e-4, "bytes_per_s": 1e9,
+                                   "samples": 2, "rate_samples": 2}}},
+    }
+    assert profile.merge(doc, got_new_mac, ids={"beta": "2" * 32}, chips={}, keep=64) is True
+    assert doc["links"]["beta"]["tcp"]["rtt_s"] == pytest.approx(5e-4)
+    assert doc["links"]["beta"]["tcp"]["samples"] == 2
+    assert "beta" not in doc["nodes"]
+
+    # 3. planner_profile() preserves prefill_s and link data when decode_layer_s is None.
+    prefill_only = {
+        "nodes": {
+            "alpha": profile.node_entry(prefill_layer_s=1e-4, prefill_fixed_s=1e-3,
+                                        prefill_samples=4),
+            "beta": profile.node_entry(prefill_layer_s=2e-4, prefill_fixed_s=1e-3,
+                                       prefill_samples=4),
+        },
+        "links": {"beta": {"tcp": {"rtt_s": 3e-4, "bytes_per_s": 5e9, "samples": 4}}},
+    }
+    offers = [Offer("alpha", 100, local=True), Offer("beta", 100)]
+    p = profile.planner_profile(prefill_only, offers)
+    assert p is not None
+    assert p.prefill_s == {"alpha": pytest.approx(1e-4), "beta": pytest.approx(2e-4)}
+    assert p.hop_s == {"beta": pytest.approx(3e-4)}
+    assert p.link_bytes_per_s == {"beta": pytest.approx(5e9)}
+
+    # 4. Splits.pin(..., bench=True) disables learning even without learn=False.
+    home = ClusterHome(tmp_path / "home")
+    splits = Splits(home, ClusterCfg(name="alpha"), name="alpha")
+    splits.pin("/tmp/model.gguf", Pins(nodes=("alpha", "beta"), cuts=(2,)), bench=True)
+    pins, learn = splits.pin_state("/tmp/model.gguf")
+    assert pins is not None and learn is False
+    assert splits.bench_pinned("/tmp/model.gguf") is True

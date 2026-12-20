@@ -258,6 +258,8 @@ class _Figures:
     incoming: int = 0           # the upload bodies admitted, not put
     snapshots: int = 0          # the segments' peer snapshots
     snapshots_ready: int = 0    # those whose clone landed, which go first
+    entry_snapshots: tuple = () # each entry's snapshot_bytes, aligned with ``entries``
+    takes: tuple = ()           # pending snapshot/segment takes, aligned with ``entry_snapshots``
 
     @property
     def resident(self) -> int:

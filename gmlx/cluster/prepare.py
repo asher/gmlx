@@ -466,7 +466,9 @@ class Splits:
         the splits made at it learn."""
         key = os.path.realpath(str(model_path))
         with self._lock:
-            return self._pins.get(key), key not in self._quiet
+            return self._pins.get(key), (
+                key not in self._quiet and key not in self._benched
+            )
 
     def bench_pinned(self, model_path) -> bool:
         """Whether the pin of ``model_path`` is a bench arm's."""

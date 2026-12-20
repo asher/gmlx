@@ -665,19 +665,25 @@ class _Segments:
         again under the lock."""
         from gmlx.gen.prefill_decay import untracked_weight_bytes_of_owners
 
-        takes = self._takes
-        sheddable = [e for e in self.figures.entries if _sheddable(e)]
+        fig = self.figures
+        takes = fig.takes
+        snaps_by_entry = fig.entry_snapshots
+        if len(snaps_by_entry) == len(fig.entries):
+            sheddable = [(e, s) for e, s in zip(fig.entries, snaps_by_entry)
+                         if _sheddable(e)]
+        else:
+            sheddable = [(e, e.snapshot_bytes) for e in fig.entries if _sheddable(e)]
         if not sheddable:
             return 0
         # Compute zero-copy weight bytes across all sheddable idle segments
         # together so entries sharing a segment_source_key count once.
-        total = int(untracked_weight_bytes_of_owners([e.cache_key for e in sheddable])[0])
-        for e in sheddable:
+        total = int(untracked_weight_bytes_of_owners([e.cache_key for e, _ in sheddable])[0])
+        for e, snap_bytes in sheddable:
             _sole, tracked = _seg_frees(e)
             host = e.segment
             caches = int(getattr(host, "cache_bytes", 0) or 0)
             total += tracked + max(
-                0, caches - e.snapshot_bytes - _snaps_taken_on(host, takes))
+                0, caches - snap_bytes - _snaps_taken_on(host, takes))
         return total
 
     def idle_segment_owner_keys(self) -> list:
@@ -860,6 +866,7 @@ class _Segments:
             cached=not cleared,
             reset=False,
         )
+        self._publish()
         self._idle.notify_all()
 
     def note_body_bytes(self, nbytes: int) -> None:
@@ -1270,12 +1277,17 @@ class _Segments:
 
     def peer_offer_bytes(self) -> int:
         """The room this Mac offers to paired Macs for segment placement:
-        the pool budget (or local room when unbudgeted) less
-        ``cluster_reserve_bytes`` and non-evictable resident bytes (pinned,
-        busy, building and drain holds). Returns 0 when the model count cap
-        leaves no evictable slot."""
+        the pool budget capped by local room (or local room when unbudgeted)
+        less ``cluster_reserve_bytes`` and non-evictable resident bytes
+        (pinned, busy, building, drain holds, bodies, tearing, and incoming).
+        Returns 0 when the model count cap leaves no evictable slot."""
+        from gmlx.cluster.placement import local_room_bytes
+
+        cap = local_room_bytes()
         with self._lock:
-            held = self._resident_bytes() + self._drains_hold() - self._ready_snaps()
+            held = (self._resident_bytes() + self._drains_hold()
+                    + self._body_bytes + self._tearing + self._incoming
+                    - self._ready_snaps())
             count = len(self._entries)
             for e in self._entries.values():
                 if _peer_room(e):
@@ -1285,11 +1297,8 @@ class _Segments:
                 return 0
             budget = self._budget
             reserve = self._segment_reserve()
-        if not budget:
-            from gmlx.cluster.placement import local_room_bytes
-
-            budget = local_room_bytes()
-        return max(0, int(budget) - reserve - max(0, int(held)))
+        ceiling = min(int(budget), cap) if budget else cap
+        return max(0, int(ceiling) - reserve - max(0, int(held)))
 
     def _segment_over_capacity(self, incoming: int, held: int, count: int,
                                fallback_budget: int = 0, *,
@@ -1319,7 +1328,9 @@ class _Segments:
             from gmlx.cluster.placement import local_room_bytes
 
             fallback_budget = local_room_bytes()
-        held = self._resident_bytes() + drains - self._ready_snaps()
+        held = (self._resident_bytes() + drains
+                + self._body_bytes + self._tearing + self._incoming
+                - self._ready_snaps())
         count = len(self._entries)
         for e in sorted((e for e in self._entries.values() if _peer_room(e)),
                         key=_victim_order):

@@ -196,11 +196,13 @@ def split_admission(model, kv_bytes: float, transient: float, head: float, *,
         for name, entries, live_kv, h in peer_costs:
             if h is None:
                 continue
-            total = width * sum(float(bpt) * _peer_span(win, tokens)
-                                for win, bpt in entries)
-            already = live_kv if live_rows > 0 else 0.0
+            per_row = sum(float(bpt) * _peer_span(win, tokens)
+                          for win, bpt in entries)
+            total = width * per_row
+            already = min(float(live_kv), live_rows * per_row) if live_rows > 0 else 0.0
             kv = max(0.0, total - already)
-            mine = kv + transient
+            has_attn = any(not isinstance(win, FixedRows) for win, _ in entries)
+            mine = kv + (transient if has_attn else 0.0)
             if best is None or h - mine < best[1] - best[0]:
                 best = (mine, h, name, kv)
         return local, best

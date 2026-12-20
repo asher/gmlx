@@ -496,12 +496,25 @@ def merge(doc: dict, got: dict, *, ids: dict, chips: dict, keep: int) -> bool:
     nodes = doc.setdefault("nodes", {})
     links = doc.setdefault("links", {})
     changed = False
+    # Reset stale node and link timings whenever a Mac's node_id changed,
+    # even if got carries only link measurements or skips node timings.
+    reset_names: set[str] = set()
+    for name in set(got.get("nodes", {})) | set(got.get("links", {})):
+        nid = ids.get(name) or None
+        old = nodes.get(name)
+        if old and old.get("node_id") and nid and old["node_id"] != nid:
+            reset_names.add(name)
+            nodes.pop(name, None)
+            links.pop(name, None)
+            changed = True
     for name, new in got.get("nodes", {}).items():
         if not (new.get("decode_samples") or new.get("prefill_samples")):
             continue
         nid = ids.get(name) or None
         old = nodes.get(name) or node_entry()
-        reset = bool(old.get("node_id") and nid and old["node_id"] != nid)
+        reset = name in reset_names or bool(
+            old.get("node_id") and nid and old["node_id"] != nid
+        )
         base = node_entry() if reset else old
         dec_new = _num(new.get("decode_layer_s"))
         dec_n = _count(new.get("decode_samples")) if dec_new is not None else 0
@@ -559,7 +572,7 @@ def merge(doc: dict, got: dict, *, ids: dict, chips: dict, keep: int) -> bool:
             old_rate = _num(old.get("bytes_per_s"), _MOST_RATE, least=_LEAST_RATE)
             old_rn = _count(old.get("rate_samples"))
             if old_rn == 0 and old_rate is not None:
-                old_rn = had or 1
+                old_rn = 1
             new_rn = _count(new.get("rate_samples"))
             if new_rn == 0 and rate_new is not None:
                 new_rn = 1
@@ -632,9 +645,10 @@ def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = No
     rate: dict = {}
     for o in offers if doc else ():
         entry = doc["nodes"].get(o.name)
-        if not _covers(entry, o) or entry.get("decode_layer_s") is None:
+        if not _covers(entry, o):
             continue
-        layer_s[o.name] = entry["decode_layer_s"]
+        if entry.get("decode_layer_s") is not None:
+            layer_s[o.name] = entry["decode_layer_s"]
         if entry.get("prefill_layer_s") is not None:
             prefill_s[o.name] = entry["prefill_layer_s"]
             fixed_s[o.name] = entry.get(_FIXED) or 0.0
@@ -644,7 +658,7 @@ def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = No
             if link.get("bytes_per_s"):
                 rate[o.name] = link["bytes_per_s"]
     source = "profile"
-    covered = set(layer_s)
+    covered = set(layer_s) | set(prefill_s)
     est = None
     if costs is not None:
         try:
@@ -654,7 +668,7 @@ def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = No
     if est is not None and (covered or len({est[o.name] for o in offers}) > 1):
         filled = False
         for i, got in enumerate((layer_s, prefill_s)):
-            if covered and not got:
+            if covered and not got and i == 1:
                 continue
             # A prefill time is a chunk's: its fixed part and its tokens.
             scale = statistics.median(
@@ -670,7 +684,7 @@ def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = No
     # median of the peers measured on it.
     measured = {o.name: via(o.name) for o in offers if o.name in hop_s}
     for o in offers:
-        if o.local or o.name not in layer_s or o.name in hop_s:
+        if o.local or (o.name not in layer_s and o.name not in prefill_s) or o.name in hop_s:
             continue
         same = [n for n, t in measured.items() if t == via(o.name)]
         if same:
@@ -682,7 +696,7 @@ def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = No
                    prefill_fixed_s=fixed_s, link_bytes_per_s=rate,
                    transport={o.name: via(o.name) for o in offers
                               if not o.local and via(o.name) != TRANSPORT}
-                   ) if layer_s else None
+                   ) if (layer_s or prefill_s) else None
 
 
 _PRIOR_SAID: set = set()

@@ -593,3 +593,45 @@ def test_project_admission_binds_cluster_split_for_score_transient_only(monkeypa
     mp._need_bytes(g.model, [], 500)
     assert seen_bound == [(split, peer_head)]
     assert memory.bound_split() is None
+
+
+def test_split_admission_zeroes_state_only_peer_transient_and_caps_stale_live_bytes():
+    """A state-only follower (FixedRows only) gets 0 attention transient, a
+    stale hop.live_bytes from a wider prior batch is capped at live_rows *
+    per_row, and Hop.cache_op refreshes hop.live_bytes from reply meta."""
+    from gmlx.cluster.hop import Hop
+    from gmlx.cluster.protocol import Op
+    from gmlx.serve.mem_preflight import FixedRows
+
+    class _StateSplit:
+        closed = False
+
+        @staticmethod
+        def peer_kv_costs():
+            return [("beta", ((FixedRows(1), 1024.0),), 10_000_000.0, 50e6)]
+
+        @staticmethod
+        def peer_shares():
+            return []
+
+    model = SimpleNamespace(_gmlx_split=_StateSplit())
+    # live_rows=1, width=2, per_row=1024 -> total=2048, capped already=1024 (not 10 MB),
+    # state-only follower transient=0 (not coordinator's 5 GB).
+    _, best = memory.split_admission(
+        model, 0.0, 5e9, 40e9, width=2, tokens=100, live_rows=1
+    )
+    assert best is not None
+    projected, room, name, kv = best
+    assert name == "beta" and room == 50e6
+    assert kv == pytest.approx(1024.0)
+    assert projected == pytest.approx(1024.0)
+
+    # Hop.cache_op updates hop.live_bytes when reply meta carries live_bytes.
+    fake_link = SimpleNamespace(
+        peer="beta",
+        on_evicted=None,
+        request=lambda op, **kw: SimpleNamespace(meta={"handle": 1, "live_bytes": 123456}),
+    )
+    hop = Hop(fake_link, 1, 2, 4)
+    hop.cache_op(Op.CACHE_MAKE)
+    assert hop.live_bytes == 123456

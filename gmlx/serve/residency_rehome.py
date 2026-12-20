@@ -356,13 +356,15 @@ class _Rehome:
                         _log.info("cluster: %s does not fit this Mac whole yet; it stays split, "
                                   "and the next try waits %.0f s idle", name, wait)
                         return False
+                    live_spec = self._live_spec(entry)
                     with self._lock:
-                        # A request or a pin since the question keeps the
-                        # split, with no miss.
+                        # A request, a pin, or a config reload since the
+                        # question keeps the split, with no miss.
                         if (self._entries.get(key) is not entry
                                 or entry.busy > entry.retained or entry.draining
                                 or self._server_in_flight() != 0
-                                or splits.pinned(path) is not None):
+                                or live_spec is None
+                                or not self._rehome_policy(entry, live_spec, splits)):
                             return False
                         ttl = entry.ttl
                         run.retained_holds = self._pop_retained_holds(entry)
