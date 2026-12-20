@@ -27,7 +27,7 @@ def _no_drafter_to_find(model_path, build_spec) -> str | None:
     if not (getattr(build_spec, "speculative", False)
             and getattr(build_spec, "speculative_auto", False)
             and not getattr(build_spec, "draft_gguf", None)
-            and isinstance(model_path, str) and model_path.endswith(".gguf")):
+            and isinstance(model_path, str) and model_path.lower().endswith(".gguf")):
         return None
     try:
         from gmlx.load.discovery import (companion_drafter, companion_only,

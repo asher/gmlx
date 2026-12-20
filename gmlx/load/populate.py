@@ -67,6 +67,7 @@ class _Stream:
         self.done = 0        # bytes actually read
         self.threads: list[threading.Thread] = []
         self.listeners: list = list(listeners)
+        self._active = 0     # reader threads still running
 
     def live(self) -> bool:
         return any(t.is_alive() for t in self.threads)
@@ -183,11 +184,9 @@ def resident_fraction(path: str, samples: int = 512,
 
 
 def _reader(st: _Stream) -> None:
+    fd = None
     try:
         fd = os.open(st.path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
         buf = bytearray(_POPULATE_CHUNK)
         mv = memoryview(buf)
         while True:
@@ -213,7 +212,15 @@ def _reader(st: _Stream) -> None:
     except OSError:
         pass
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
+        with _lock:
+            st._active = max(0, st._active - 1)
+            if st._active == 0:
+                # Drop listener closures and finished Thread objects once all
+                # readers exit so completed streams do not pin caller state.
+                st.listeners.clear()
+                st.threads.clear()
 
 
 def start_populate(paths: list[str], log=print, *, keep=None,
@@ -289,6 +296,11 @@ def start_populate(paths: list[str], log=print, *, keep=None,
                                  name="gmlx-populate", daemon=True)
                 for _ in range(_POPULATE_WORKERS)
             ]
+            st._active = len(st.threads)
+            # Prune dead stream entries if the registry grows large.
+            if len(_streams) >= 64:
+                for sk in [k for k, v in _streams.items() if not v.live()]:
+                    del _streams[sk]
             _streams[(key, tuple(st.wants))] = st
             for t in st.threads:
                 t.start()

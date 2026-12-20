@@ -854,12 +854,17 @@ class Listener:
         self._send(conn, info.reply())
         # Where the peer connected from heals its record after its address
         # changes. A HELLO that names no port (status, plan and push listen
-        # on none) moves the host and keeps the stored port.
+        # on none) moves the host and keeps the stored port. Preserve a
+        # stored non-loopback host against loopback (e.g. SSH-forwarded)
+        # connects when this listener itself binds a non-loopback address.
         port = identity.port_of(theirs.get("port"))
+        non_loopback_listener = any(
+            not discovery.is_loopback_bind(a) for a in self.addresses
+        )
         try:
             self.home.update_address(id_c, _host_of(conn.peer), port,
                                      expected_key=peer.key,
-                                     preserve_non_loopback=True)
+                                     preserve_non_loopback=non_loopback_listener)
         except (pairing.PairingError, OSError):
             pass
         return session

@@ -1608,3 +1608,68 @@ def test_streamed_table_ranges_passes_holds_keep_to_load_table_sources(tmp_path,
     got = ts.streamed_table_ranges([shard], budget=1 << 30, keep=keep_fn)
     assert seen_holds == [keep_fn]
     assert got == {shard: [(0, 1024)]}
+
+
+def test_populate_clears_listener_closures_and_streamed_ranges_disables_hold_rule(
+        tmp_path, monkeypatch):
+    """Completed populate streams drop listener closures so caller state is
+    reclaimable, and streamed_table_ranges passes rule=None for segment loads."""
+    import gc
+    import weakref
+
+    from gmlx.stream import table_pread as tp
+    from gmlx.stream import table_stream as ts
+
+    # 1. populate clears listeners once reader threads exit.
+    f = tmp_path / "pop.bin"
+    f.write_bytes(b"a" * 4096)
+    monkeypatch.setattr(populate, "_streams", {})
+    monkeypatch.setattr(populate, "_POPULATE_WORKERS", 2)
+    monkeypatch.setattr(populate, "resident_fraction", lambda *a, **k: 0.0)
+    monkeypatch.setattr(populate, "_streamed_tables", lambda *a, **k: {})
+    monkeypatch.setattr(populate, "_stored_stacks", lambda *a, **k: {})
+
+    class _Holder:
+        def __init__(self):
+            self.seen = 0
+
+        def on_read(self, n: int) -> None:
+            self.seen += n
+
+    holder = _Holder()
+    ref = weakref.ref(holder)
+    populate.start_populate([str(f)], log=lambda _m: None, on_read=holder.on_read)
+    populate.finish_all(log=lambda _m: None)
+    assert holder.seen == 4096
+    streams = populate._streams_of(str(f))
+    assert streams and streams[0].listeners == []
+    del holder
+    gc.collect()
+    assert ref() is None
+
+    # 2. streamed_table_ranges disables arch hold rule when keep is given.
+    shard = str(tmp_path / "m.gguf")
+    monkeypatch.setattr("gmlx.load.headerscan.scan_gguf", lambda p, array_limit=0: SimpleNamespace(
+        path=p,
+        data_offset=0,
+        kv={"general.architecture": "qwen4exp"},
+        tensors=[
+            SimpleNamespace(name="per_layer_token_embd.weight", offset=0, nbytes=1024),
+            SimpleNamespace(name="blk.0.attn_q.weight", offset=1024, nbytes=4096),
+        ],
+    ))
+    seen_rules: list = []
+
+    def spy_selected(tbytes, total, budget, latch, env, rule):
+        seen_rules.append(rule)
+        return False
+
+    monkeypatch.setattr(ts, "_selected", spy_selected)
+    monkeypatch.setattr(tp, "load_table_sources", lambda *a, **k: {})
+    ts.allow_table_hold(shard)
+    try:
+        ts.streamed_table_ranges([shard], budget=1 << 30, keep=None)
+        ts.streamed_table_ranges([shard], budget=1 << 30, keep=lambda _n: True)
+    finally:
+        ts.allow_table_hold(shard, False)
+    assert seen_rules == ["qwen4exp", None]

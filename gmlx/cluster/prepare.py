@@ -396,7 +396,7 @@ class Splits:
         split is made now unless ``defer_make`` is true (used by the residency
         pool to coalesce concurrent cold split makes per cache_key). Raises
         ClusterRefusal under ``always`` for a setting it cannot split."""
-        if not (isinstance(model_path, str) and model_path.endswith(".gguf")):
+        if not (isinstance(model_path, str) and model_path.lower().endswith(".gguf")):
             return None
         setting = getattr(spec, "cluster", None)
         policy = (getattr(setting, "split", None) or self.ccfg.split or "auto")

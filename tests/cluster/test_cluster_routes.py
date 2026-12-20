@@ -634,3 +634,47 @@ def test_plan_route_bounds_huge_ctx_and_width(served):
         r = _post(s, "/v1/cluster/plan", **body)
         assert r.status_code == 400, (body, r.text)
         assert "too large" in r.json()["error"]["message"]
+
+
+def test_status_route_unfinished_pushes_uppercase_gguf_and_paired_invalid_cuts(
+        served, monkeypatch, tmp_path):
+    """GET /v1/cluster reports unfinished_pushes from push_dir; _model accepts
+    uppercase .GGUF; _check_pin still rejects cuts invalid on text-only even
+    when mmproj_paired is True."""
+    import gmlx.config as gcfg
+    from gmlx.cluster import routes as cluster_routes
+    from gmlx.cluster.cli import PinError
+    from gmlx.cluster.placement import Pins
+    from gmlx.cluster.segment import ClusterSpec
+
+    s = served
+    pdir = tmp_path / "push_status"
+    pdir.mkdir()
+    part = pdir / "half.gguf.push.part"
+    part.write_bytes(b"123456")
+    cfg = build_config({"cluster": {"push_dir": str(pdir)}})
+    monkeypatch.setattr(sc, "_CFG", cfg)
+    got = s.client.get("/v1/cluster", headers=AUTH).json()
+    assert len(got["unfinished_pushes"]) == 1
+    assert got["unfinished_pushes"][0]["bytes"] == 6
+
+    # Uppercase .GGUF passes _model validation.
+    up = tmp_path / "UPPER.GGUF"
+    up.write_bytes(b"x")
+    monkeypatch.setattr(serving, "resolve_request_model",
+                        lambda mid: (str(up), Spec()))
+    assert cluster_routes._model({"model": "upper"})[:2] == ("upper", str(up))
+
+    # Invalid cuts under mmproj_paired=True (cut 99 invalid for both vision and
+    # text-only) must raise PinError rather than silently falling back.
+    monkeypatch.setattr(gcfg, "env_for", lambda rm: {})
+    monkeypatch.setattr(cluster_routes, "_vision_spec",
+                        lambda *a, **k: ClusterSpec(4, (2, 3)))
+    monkeypatch.setattr("gmlx.cluster.placement.model_spec",
+                        lambda path: ("qwen3", ClusterSpec(4, (1, 2, 3))))
+    rm_paired = SimpleNamespace(mmproj="/fake/mmproj.gguf", mmproj_paired=True,
+                                rope_scaling=None, stream=None, speculative=False,
+                                draft_gguf=None, adapter_path=None, asr=False,
+                                kv_bits=None, kv_quant_scheme=None)
+    with pytest.raises(PinError, match="^cuts: "):
+        cluster_routes._check_pin("vl", s.path, rm_paired, Pins((), (99,)))

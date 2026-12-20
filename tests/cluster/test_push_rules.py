@@ -2434,3 +2434,167 @@ def test_file_stat_drops_opened_push_before_releasing_busy_on_continue_failure(
     finally:
         link2.bye()
     assert (p.folder / "race.gguf").exists()
+
+
+def test_push_verify_only_no_double_count_symlink_tidy_takeover_claim_and_sweep(
+        pushing, monkeypatch, tmp_path):
+    """Verify Batch 5 push hardening: --verify-only does not double-count the
+    same file's in-flight push, _tidy preserves symlink-targeted .push.part,
+    _finish still runs _refuse_takeover when push.final[0] is True, _stat
+    does not kill an older link on pre-validation failure and keeps its space
+    reserved across readback, _sweep ages sibling shards together and removes
+    stale .push.json.tmp, and _embeddings_files accepts uppercase .GGUF."""
+    p = pushing
+    src = _gguf(p.src / "alpha.gguf", 1)
+    size = os.path.getsize(src)
+    other_src = _gguf(p.src / "beta.gguf", 2)
+
+    # 1. --verify-only excludes overlapping in-progress push from others,
+    # while still counting an unrelated in-progress push.
+    p.folder.mkdir(parents=True, exist_ok=True)
+    dir_fd = os.open(str(p.folder), os.O_RDONLY | os.O_DIRECTORY)
+    dev = os.fstat(dir_fd).st_dev
+    os.close(dir_fd)
+    from gmlx.safe_path import folded
+
+    class _Sess:
+        def __init__(self, name, node_id="a" * 64, on_hang_up=None):
+            self.name = name
+            self.peer = SimpleNamespace(node_id=node_id)
+            self.conn = SimpleNamespace(hang_up=on_hang_up or (lambda: None))
+
+    fake_link = _Sess("alpha")
+    fake_push = SimpleNamespace(
+        keys=((str(p.folder), folded("alpha.gguf")),),
+        dev=dev,
+        left=lambda: size - CHUNK,
+        close=lambda: None,
+    )
+    with p.rx._lock:
+        p.rx._pushes[fake_link] = fake_push
+        p.rx._last[fake_link] = p.rx._clock()
+        p.rx._busy[fake_push.keys[0]] = fake_link
+    try:
+        link_chk = p.a.link_to(p.b)
+        try:
+            same_chk = push.send(link_chk, src, check=True)
+            other_chk = push.send(link_chk, other_src, check=True)
+        finally:
+            link_chk.bye()
+    finally:
+        with p.rx._lock:
+            p.rx._pushes.pop(fake_link, None)
+            p.rx._last.pop(fake_link, None)
+            p.rx._busy.pop(fake_push.keys[0], None)
+    assert same_chk["others"] == 0
+    assert other_chk["others"] == size - CHUNK
+
+    # 2. _tidy never unlinks model.gguf.push.part when model.gguf is a symlink
+    # pointing directly to model.gguf.push.part.
+    sym_dir = tmp_path / "sym_tidy"
+    sym_dir.mkdir()
+    part_file = sym_dir / "sym.gguf.push.part"
+    part_file.write_bytes(Path(src).read_bytes())
+    target_link = sym_dir / "sym.gguf"
+    os.symlink(part_file.name, target_link)
+    dfd = os.open(str(sym_dir), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        p.rx._tidy(dfd, str(sym_dir), gguf_identity(src),
+                   [push.FileSpec("sym.gguf", size)])
+    finally:
+        os.close(dfd)
+    assert part_file.exists() and target_link.exists()
+
+    # 3. _finish runs _refuse_takeover even when push.final[0] is True.
+    takeover_called: list[bool] = []
+    monkeypatch.setattr(p.rx, "_refuse_shadow", lambda *a, **k: None)
+    monkeypatch.setattr(
+        p.rx, "_refuse_takeover",
+        lambda _push: (takeover_called.append(True),
+                       (_ for _ in ()).throw(push.PushError(Status.E_REFUSED, "takeover")))[1],
+    )
+    shard_dir = tmp_path / "fin_takeover"
+    shard_dir.mkdir()
+    s0 = shard_dir / "m-00001-of-00002.gguf"
+    s1_part = shard_dir / "m-00002-of-00002.gguf.push.part"
+    s0.write_bytes(Path(src).read_bytes())
+    s1_part.write_bytes(Path(other_src).read_bytes())
+    from gmlx.cluster.identity import shards_identity
+
+    ident_both = shards_identity([str(s0), str(s1_part)])
+    fd_dir = os.open(str(shard_dir), os.O_RDONLY | os.O_DIRECTORY)
+    fd_s1 = os.open(str(s1_part), os.O_RDWR)
+    fake_multi = push._Push(
+        keys=((str(shard_dir), folded(s0.name)), (str(shard_dir), folded(s1_part.name[:-len(push.PART)]))),
+        folder=str(shard_dir), dir_fd=fd_dir, identity=ident_both,
+        files=[push.FileSpec(s0.name, s0.stat().st_size),
+               push.FileSpec("m-00002-of-00002.gguf", s1_part.stat().st_size)],
+        final=[True, False], fds=[None, fd_s1],
+        written=[s0.stat().st_size, s1_part.stat().st_size],
+        synced=[s0.stat().st_size, s1_part.stat().st_size],
+        block=CHUNK, crcs=[[], []], run=[0, 0], tail=[0, 0], dev=dev,
+    )
+    sess = _Sess("alpha")
+    with p.rx._lock:
+        p.rx._pushes[sess] = fake_multi
+    with pytest.raises(push.PushError, match="takeover"):
+        p.rx._finish(sess, fake_multi)
+    assert takeover_called == [True]
+
+    # 4. _claim preserves the older link's space reservation across readback,
+    # and _stat precheck refuses a wrong-size existing file before _claim.
+    hung: list[str] = []
+    old_s = _Sess("old", on_hang_up=lambda: hung.append("old"))
+    new_s = _Sess("new", on_hang_up=lambda: hung.append("new"))
+    k_res = ((str(p.folder), folded("alpha.gguf")),)
+    old_push = SimpleNamespace(keys=k_res, dev=dev, left=lambda: 123456, close=lambda: None)
+    with p.rx._lock:
+        p.rx._pushes[old_s] = old_push
+        p.rx._busy[k_res[0]] = old_s
+        p.rx._last[old_s] = p.rx._clock()
+    p.rx._claim(new_s, k_res, [push.FileSpec("alpha.gguf", size)])
+    assert hung == ["old"]
+    # Space from old_push stays reserved for other links until _release / _open.
+    third_s = _Sess("third", node_id="c" * 64)
+    assert p.rx._in_flight(third_s, dev, False) == 123456
+    assert p.rx._in_flight(new_s, dev, False) == 0
+    p.rx._release(new_s, k_res)
+    assert p.rx._in_flight(third_s, dev, False) == 0
+
+    # Wrong-size existing file in folder fails _precheck_existing before _claim.
+    (p.folder / "existing.gguf").write_bytes(b"short")
+    with pytest.raises(push.PushError, match="is another file"):
+        p.rx._precheck_existing(str(p.folder), [push.FileSpec("existing.gguf", 999)])
+    (p.folder / "existing.gguf").unlink()
+
+    # 5. _sweep keeps old sibling shard when sibling + record are fresh,
+    # and sweeps stale .push.json.tmp.
+    sw_dir = tmp_path / "sweep_siblings"
+    sw_dir.mkdir()
+    old_t = time.time() - push.PART_MAX_AGE_S - 120
+    sh1_part = sw_dir / "multi-00001-of-00002.gguf.push.part"
+    sh2_part = sw_dir / "multi-00002-of-00002.gguf.push.part"
+    rec_f = sw_dir / "multi-00001-of-00002.gguf.push.json"
+    tmp_f = sw_dir / "stale.gguf.push.json.tmp"
+    sh1_part.write_bytes(b"a")
+    sh2_part.write_bytes(b"b")
+    rec_f.write_text(json.dumps({
+        "identity": "0" * 64, "block": CHUNK,
+        "files": [{"name": "multi-00001-of-00002.gguf", "size": 10, "verified": 1, "crcs": [0]},
+                  {"name": "multi-00002-of-00002.gguf", "size": 10, "verified": 1, "crcs": [0]}],
+    }))
+    tmp_f.write_text("{")
+    os.utime(sh1_part, (old_t, old_t))
+    os.utime(tmp_f, (old_t, old_t))
+    p.rx._sweep(str(sw_dir))
+    assert sh1_part.exists() and sh2_part.exists() and rec_f.exists()
+    assert not tmp_f.exists()
+
+    # 6. _embeddings_files recognizes uppercase .GGUF.
+    up = tmp_path / "EMB.GGUF"
+    up.write_bytes(b"x")
+    monkeypatch.setattr("gmlx.serve.embeddings._paired_mmproj", lambda path, dirs: (None, None))
+    assert push._embeddings_files(SimpleNamespace(
+        embeddings=str(up), embeddings_mmproj=None, model_dirs=())) == {
+        push._EMBEDDINGS: {"mmproj": None}
+    }

@@ -534,7 +534,7 @@ def _embeddings_files(cfg) -> dict:
     projector the server pairs at its start (``server.embeddings_mmproj``
     unset), as its start pairs it; else ``{}``."""
     path = getattr(cfg, "embeddings", None)
-    if (not isinstance(path, str) or not path.endswith(".gguf")
+    if (not isinstance(path, str) or not path.lower().endswith(".gguf")
             or getattr(cfg, "embeddings_mmproj", None) is not None or not os.path.isfile(path)):
         return {}
     from gmlx.serve.embeddings import _paired_mmproj
@@ -570,6 +570,9 @@ class Receiver:
         self._place_locks: dict[str, threading.Lock] = {}
         self._pushes: dict = {}
         self._busy: dict = {}
+        # Bytes reserved by an older link taken over in _claim, kept across
+        # readback until _open replaces them with _pushes[s] or _release drops.
+        self._pending_space: dict = {}
         # The links inside a FILE op now, so a push is taken from a link
         # only while that link waits between two.
         self._inside: dict = {}
@@ -647,6 +650,7 @@ class Receiver:
         with self._lock:
             push = self._pushes.pop(s, None)
             self._last.pop(s, None)
+            self._pending_space.pop(s, None)
             for key in push.keys if push is not None else ():
                 if self._busy.get(key) is s:
                     del self._busy[key]
@@ -700,11 +704,10 @@ class Receiver:
         check_names([f.name for f in files], folder)
         # A push holds the name of each of its files from before it looks
         # at the folder until its link's push ends, so no two links write
-        # one name, in any case.
+        # one name, in any case. Pre-validation (_held, _refuse_shadow,
+        # existing-file check) runs before _claim inside _stat_in so a
+        # rejected FILE_STAT does not kill an older link.
         keys = tuple((folder, folded(f.name)) for f in files)
-        if not check:
-            self._claim(s, keys, files)
-            self._sweep(folder)
         out = None
         read = _Count()
         try:
@@ -723,12 +726,14 @@ class Receiver:
         return out
 
     def _sweep(self, folder: str) -> None:
-        """Remove the part files and records in ``folder`` that no push
-        has written for PART_MAX_AGE_S and whose names no push holds. A
-        record is kept while a file it marks as placed holds its name:
-        it is what lets a push of that split GGUF resume."""
+        """Remove the part files, records and temp records in ``folder``
+        that no push has written for PART_MAX_AGE_S and whose names no push
+        holds. Sibling parts and their record age together so a recently
+        updated shard keeps earlier shards alive; a record is also kept
+        while a file it marks as placed holds its name."""
         from gmlx.safe_path import folded
 
+        rec_tmp = RECORD + _TMP
         try:
             dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except OSError:
@@ -738,15 +743,68 @@ class Receiver:
                 names = os.listdir(dir_fd)
             except OSError:
                 return
+            name_set = set(names)
             too_old = time.time() - PART_MAX_AGE_S
+            # Group sibling parts with their record so an active or recently
+            # resumed multi-shard push does not age out earlier shards.
+            protected: set[str] = set()
+            group_members: dict[str, tuple[str, ...]] = {}
+            group_keys: dict[str, tuple[tuple[str, str], ...]] = {}
             for n in names:
-                base = n[:-len(PART)] if n.endswith(PART) else \
-                    n[:-len(RECORD)] if n.endswith(RECORD) else None
-                if base is None or n.startswith("."):
+                if n.startswith(".") or not n.endswith(RECORD):
+                    continue
+                base = n[:-len(RECORD)]
+                rec = self._record(folder, base)
+                files_list = rec.get("files") if isinstance(rec, dict) else None
+                if not isinstance(files_list, list):
+                    continue
+                members = [n]
+                gkeys = [(folder, folded(base))]
+                for r in files_list:
+                    fname = r.get("name") if isinstance(r, dict) else None
+                    if (not isinstance(fname, str) or os.path.basename(fname) != fname
+                            or fname in ("", ".", "..")):
+                        continue
+                    gkeys.append((folder, folded(fname)))
+                    part = fname + PART
+                    if part in name_set:
+                        members.append(part)
+                mtuple = tuple(members)
+                ktuple = tuple(dict.fromkeys(gkeys))
+                with self._lock:
+                    any_busy = any(k in self._busy for k in ktuple)
+                any_fresh = False
+                if not any_busy:
+                    for m in mtuple:
+                        try:
+                            mst = os.stat(m, dir_fd=dir_fd, follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISREG(mst.st_mode) and mst.st_mtime >= too_old:
+                            any_fresh = True
+                            break
+                if any_busy or any_fresh:
+                    protected.update(mtuple)
+                for m in mtuple:
+                    group_members[m] = mtuple
+                    group_keys[m] = ktuple
+            for n in names:
+                if n.startswith("."):
+                    continue
+                if n.endswith(PART):
+                    base = n[:-len(PART)]
+                elif n.endswith(RECORD):
+                    base = n[:-len(RECORD)]
+                elif n.endswith(rec_tmp):
+                    base = n[:-len(rec_tmp)]
+                else:
+                    continue
+                if n in protected:
                     continue
                 key = (folder, folded(base))
+                check_keys = group_keys.get(n, (key,))
                 with self._lock:
-                    if key in self._busy:
+                    if any(k in self._busy for k in check_keys):
                         continue
                 try:
                     st = os.stat(n, dir_fd=dir_fd, follow_symlinks=False)
@@ -756,16 +814,30 @@ class Receiver:
                     continue
                 if n.endswith(RECORD) and self._places(folder, base):
                     continue
-                # Re-check _busy and the file identity/mtime under _lock so a
-                # concurrent _claim cannot resume this file between stat and unlink.
+                # Re-check _busy, sibling freshness, and file identity/mtime
+                # under _lock so a concurrent _claim cannot resume this file
+                # between stat and unlink.
                 with self._lock:
-                    if key in self._busy:
+                    if any(k in self._busy for k in check_keys):
                         continue
                     try:
                         st2 = os.stat(n, dir_fd=dir_fd, follow_symlinks=False)
                         if (not stat.S_ISREG(st2.st_mode)
                                 or (st2.st_dev, st2.st_ino) != (st.st_dev, st.st_ino)
                                 or st2.st_mtime >= too_old):
+                            continue
+                        sibling_fresh = False
+                        for sib in group_members.get(n, ()):
+                            if sib == n:
+                                continue
+                            try:
+                                sst = os.stat(sib, dir_fd=dir_fd, follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if stat.S_ISREG(sst.st_mode) and sst.st_mtime >= too_old:
+                                sibling_fresh = True
+                                break
+                        if sibling_fresh:
                             continue
                         os.unlink(n, dir_fd=dir_fd)
                     except OSError:
@@ -812,11 +884,18 @@ class Receiver:
                     raise PushError(Status.E_BUSY,
                                     f"{f.name} is being received from {other.name}")
                 old[other] = None
+            pending: list = []
             for o in old:
-                old[o] = self._pushes.pop(o, None)
+                p = self._pushes.pop(o, None)
+                old[o] = p
+                if p is not None:
+                    pending.append((p.dev, p.left(), set(p.keys)))
                 self._last.pop(o, None)
+                self._pending_space.pop(o, None)
                 for key in [k for k, v in self._busy.items() if v is o]:
                     del self._busy[key]
+            if pending:
+                self._pending_space[s] = pending
             for key in keys:
                 self._busy[key] = s
         for o, push in old.items():
@@ -828,9 +907,39 @@ class Receiver:
 
     def _release(self, s, keys: tuple) -> None:
         with self._lock:
+            self._pending_space.pop(s, None)
             for key in keys:
                 if self._busy.get(key) is s:
                     del self._busy[key]
+
+    def _precheck_existing(self, folder: str, files: list) -> None:
+        """Read-only check of existing target files in ``folder`` before
+        taking over an older link, so a malformed FILE_STAT does not hang up
+        a live push from the same Mac."""
+        me = self.listener.name
+        try:
+            dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError:
+            return
+        try:
+            for f in files:
+                try:
+                    st = os.stat(f.name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    try:
+                        os.stat(f.name, dir_fd=dir_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    raise PushError(Status.E_REFUSED, (
+                        f"{f.name} on {me} is a link to a file that is not there; {_NEVER}: "
+                        "remove the link there first")) from None
+                if not stat.S_ISREG(st.st_mode) or st.st_size != f.size:
+                    there = f"{st.st_size} bytes" if stat.S_ISREG(st.st_mode) else "not a file"
+                    raise PushError(Status.E_REFUSED, (
+                        f"{f.name} on {me} is another file ({there}, {f.size} bytes sent); "
+                        f"{_NEVER}: remove or rename it there first"))
+        finally:
+            os.close(dir_fd)
 
     def _stat_in(self, s, req, keys, folder, identity, files, check, read):
         """The push :meth:`_stat` starts, or its reply when it starts none."""
@@ -843,6 +952,11 @@ class Receiver:
             return req.reply(meta={"have": False, "offsets": [0] * len(files),
                                    "need": sum(f.size for f in files), "free": None,
                                    "others": 0, "reserve": self.reserve})
+        if not check:
+            if os.path.isdir(folder):
+                self._precheck_existing(folder, files)
+            self._claim(s, keys, files)
+            self._sweep(folder)
         os.makedirs(folder, exist_ok=True)
         dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         push = None
@@ -859,7 +973,8 @@ class Receiver:
                 return req.reply(meta={
                     "have": False, "offsets": offsets, "need": need,
                     "free": self._free(folder) + cut,
-                    "others": self._in_flight(s, os.fstat(dir_fd).st_dev, True),
+                    "others": self._in_flight(s, os.fstat(dir_fd).st_dev, True,
+                                              exclude_keys=keys),
                     "reserve": self.reserve})
             with self._room:
                 free = self._free(folder) + cut
@@ -882,18 +997,28 @@ class Receiver:
                 os.close(dir_fd)
         return push
 
-    def _in_flight(self, s, dev: int, check: bool) -> int:
+    def _in_flight(self, s, dev: int, check: bool, *, exclude_keys=()) -> int:
         """The bytes the pushes of links other than ``s`` to the disk
         ``dev`` have still to come. A link silent past
         ``cluster.timeout_s`` with a push to that disk is not counted: a
-        push ends it (:meth:`_expire`), a check (``check``) leaves it be."""
+        push ends it (:meth:`_expire`), a check (``check``) leaves it be.
+        When ``exclude_keys`` is given, any push or readback reservation
+        overlapping those file keys is omitted so ``--verify-only`` does not
+        count the same file in both ``need`` and ``others``."""
+        excl = set(exclude_keys)
         on_dev = lambda o, p: o is not s and p is not None and p.dev == dev  # noqa: E731
         if not check:
             self._expire(on_dev)
         with self._lock:
             stale = set(self._stale(on_dev)) if check else set()
-            pushes = [p for k, p in self._pushes.items() if k is not s and k not in stale]
-        return sum(p.left() for p in pushes if p.dev == dev)
+            pushes = [p for k, p in self._pushes.items()
+                      if k is not s and k not in stale
+                      and not (excl and (excl & set(p.keys)))]
+            pending = [left for k, items in self._pending_space.items()
+                       if k is not s
+                       for pdev, left, pkeys in items
+                       if pdev == dev and not (excl and (excl & pkeys))]
+        return sum(p.left() for p in pushes if p.dev == dev) + sum(pending)
 
     def _held(self, folder: str, identity: str, files: list) -> str | None:
         """The path of this GGUF in a model folder of this Mac other than
@@ -1223,12 +1348,24 @@ class Receiver:
 
         rec = self._record(folder, files[0].name)
         ours = _recorded(rec, identity, files)
+        # Never unlink a part file if any target file is a symlink resolving
+        # to that part file (e.g. model.gguf -> model.gguf.push.part).
+        symlink_targets = []
+        for g in files:
+            try:
+                lst = os.stat(g.name, dir_fd=dir_fd, follow_symlinks=False)
+                if stat.S_ISLNK(lst.st_mode):
+                    symlink_targets.append(os.stat(g.name, dir_fd=dir_fd))
+            except OSError:
+                continue
         for f in files:
             try:
                 pst = os.stat(f.name + PART, dir_fd=dir_fd, follow_symlinks=False)
             except FileNotFoundError:
                 continue
             if not stat.S_ISREG(pst.st_mode):
+                continue
+            if any(_same_file(pst, tst) for tst in symlink_targets):
                 continue
             same = ours or _same_file(pst, os.stat(f.name, dir_fd=dir_fd,
                                                    follow_symlinks=False))
@@ -1271,6 +1408,7 @@ class Receiver:
                     os.close(fd)
             raise
         with self._lock:
+            self._pending_space.pop(s, None)
             self._pushes[s] = push
             self._last[s] = self._clock()
         return push
@@ -1453,8 +1591,7 @@ class Receiver:
                                  if kept else "")))
             with self._folder_lock(push.folder):
                 self._refuse_shadow(push.folder, push.files, during=True)
-                if not push.final[0]:
-                    self._refuse_takeover(push)
+                self._refuse_takeover(push)
                 # Last to first: the first file is the name a split model is found
                 # under, so it appears only once the others hold theirs.
                 for i in reversed(range(len(push.files))):

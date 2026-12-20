@@ -387,8 +387,10 @@ def strip_ggml_4d_padding(arrays: dict, shapes: dict) -> int:
         if i:
             arrays[name] = arr.reshape(s[i:])
             changed += 1
-        sh = shapes.get(name)
-        if sh is not None and len(sh) == 4:
+    # Also trim 4-D padding from shape-only entries (e.g. tensors skipped via
+    # extra_skip) so callers reading shapes see consistent unpadded dims.
+    for name, sh in list(shapes.items()):
+        if sh is not None and len(sh) == 4 and not name.endswith((".scales", ".biases")):
             trimmed = list(sh)
             while len(trimmed) > 1 and trimmed[-1] == 1:
                 trimmed.pop()

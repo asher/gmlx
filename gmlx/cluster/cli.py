@@ -1307,8 +1307,11 @@ def plan_doc(model: str, path: str, rm, ccfg, home, *, ctx=None, width=None,
     env = split_env(raw_env, rm)
     rope = getattr(rm, "rope_scaling", None)
     pins, forced = plan_pins(nodes, cuts, setting, flags=flags)
-    policy = forced or (setting.split if setting is not None and setting.split else
-                        ccfg.split)
+    configured = (setting.split if setting is not None and setting.split else ccfg.split)
+    if forced and configured == "never":
+        raise ClusterRefusal(
+            f"{model} is cluster: never, so no pin or split applies to it")
+    policy = forced or configured
     keep_why, drop_vision = (kept_here(rm, raw_env, policy, path)
                              if policy != "never" else (None, False))
     if keep_why is not None and policy == "always" and ccfg.coordinate != "never":
@@ -1515,8 +1518,7 @@ def _server(a, cfg) -> tuple[str, str | None]:
     key = a.api_key or os.environ.get("GMLX_API_KEY")
     if a.url:
         root = a.url.rstrip("/")
-        return (root[:-len("/v1")] if root.endswith("/v1") else root), (
-            key or getattr(cfg, "api_key", None))
+        return (root[:-len("/v1")] if root.endswith("/v1") else root), key
     if cfg is not None and a.config:
         host, port = cfg.host, cfg.port
         key = key or getattr(cfg, "api_key", None)
@@ -1593,9 +1595,9 @@ def _cmd_bench(argv, prog: str) -> int:
                     help="The server's base URL (default: the running server, else the "
                          "config's host and port).")
     ap.add_argument("--api-key", default=None, metavar="KEY",
-                    help="The server's API key (default: GMLX_API_KEY, else the config's). "
-                         "A key on the command line shows in the process list; prefer "
-                         "GMLX_API_KEY.")
+                    help="The server's API key (default: GMLX_API_KEY, else the config's "
+                         "when --url is not set). A key on the command line shows in the "
+                         "process list; prefer GMLX_API_KEY.")
     ap.add_argument("--restore-wait", type=float, default=RESTORE_WAIT_S, metavar="S",
                     help="Seconds to send a pin again while the model is still in use, "
                          f"for each arm and to put the old pin back (default: "
@@ -1654,7 +1656,7 @@ def _cmd_bench(argv, prog: str) -> int:
                        for n in nodes_doc.values()):
                 raise BenchError("no arm succeeded with decode node measurements, so the "
                                  "existing profile was left unchanged")
-            doc["meta"]["profile"] = str(profiles.save(home, identity, pdoc))
+            doc["meta"]["profile"] = str(profiles.save_bench(home, identity, pdoc))
         except (BenchError, PairingError, OSError, ValueError) as e:
             print(f"error: the profile was not saved: {e}", file=sys.stderr)
             rc = 1

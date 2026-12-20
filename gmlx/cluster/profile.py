@@ -602,6 +602,38 @@ def learn(home, identity: str, got: dict, *, ids: dict, chips: dict, facts: dict
         return save(home, identity, doc)
 
 
+def save_bench(home, identity: str, pdoc: dict) -> Path:
+    """Save a bench profile ``pdoc`` under ``_profile_lock``, merging its
+    measured nodes and links into any existing profile so untouched peers in
+    a multi-Mac cluster are preserved."""
+    with _profile_lock(home):
+        existing = load(home, identity)
+        if existing is None:
+            return save(home, identity, pdoc)
+        nodes = dict(existing.get("nodes") or {})
+        links = {n: dict(by) for n, by in (existing.get("links") or {}).items()
+                 if isinstance(by, dict)}
+        for name, entry in (pdoc.get("nodes") or {}).items():
+            old = nodes.get(name)
+            old_id = old.get("node_id") if isinstance(old, dict) else None
+            new_id = entry.get("node_id") if isinstance(entry, dict) else None
+            if old_id and new_id and old_id != new_id:
+                links.pop(name, None)
+            nodes[name] = entry
+        for name, by in (pdoc.get("links") or {}).items():
+            if not isinstance(by, dict):
+                continue
+            cur = links.setdefault(name, {})
+            cur.update(by)
+        merged = {
+            **existing,
+            **pdoc,
+            "nodes": nodes,
+            "links": links,
+        }
+        return save(home, identity, merged)
+
+
 # What the planner reads.
 
 def _covers(entry: dict | None, offer) -> bool:

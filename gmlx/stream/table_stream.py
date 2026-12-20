@@ -909,8 +909,10 @@ def streamed_table_ranges(shards: list[str], budget: int | None,
     tbytes = sum(n for *_, n in tables)
     latch = any(tables_for_memory(p) for p in shards)
     hold = any(table_hold_allowed(p) for p in shards)
-    if _selected(tbytes, total, budget, latch, env,
-                 rule_arch(arch, None, hold)):
+    # A segment load (keep is not None) disables arch hold rules, matching
+    # deferred_tables so populate skips the tables the segment streams.
+    rule = None if keep is not None else rule_arch(arch, None, hold)
+    if _selected(tbytes, total, budget, latch, env, rule):
         selected = {name for _, name, _, _ in tables}
     else:
         # The tables a load holds as their file bytes it reads itself.

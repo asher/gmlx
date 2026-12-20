@@ -231,7 +231,7 @@ def _model(body: dict):
         path, rm = serving.resolve_request_model(model)
     except (KeyError, ValueError) as e:
         raise LookupError(str(e).strip("'\"") or f"no model {model!r}") from None
-    if not str(path).endswith(".gguf"):
+    if not str(path).lower().endswith(".gguf"):
         raise ValueError(f"{model} is not a GGUF, so it does not split")
     return model, str(path), rm
 
@@ -246,6 +246,7 @@ def status(check: bool) -> dict:
     """``GET /v1/cluster``."""
     from .cli import status_doc
     from .pairing import ClusterHome
+    from .push import push_folder
 
     from gmlx.serve import bridge_vlm as serving
     from gmlx.serve.patches.cluster import STORE_UNREAD
@@ -253,13 +254,16 @@ def status(check: bool) -> dict:
     node, off, cfg = _state()
     ccfg = node.ccfg if node is not None else _settings(cfg)
     home = node.home if node is not None else ClusterHome()
+    live_cfg = cfg if cfg is not None else serving.server_config()
+    pdir = push_folder(live_cfg) if live_cfg is not None else None
     failed = []
 
     def on_unread(e) -> None:
         failed.append(e)
         _log_unread(e)
 
-    doc = status_doc(ccfg, home, check=check, unread=STORE_UNREAD, on_unread=on_unread)
+    doc = status_doc(ccfg, home, check=check, push_dir=pdir,
+                     unread=STORE_UNREAD, on_unread=on_unread)
     if node is None:
         # A reason the store gave at the last reload yields to what the
         # store says now, so a store that became unreadable says so.
@@ -434,18 +438,30 @@ def _check_pin(model: str, path: str, rm, pins) -> None:
         try:
             spec = _vision_spec(path, str(mmproj), getattr(rm, "rope_scaling", None),
                                 split_env(env_for(rm), rm))
-            if pins.cuts:
-                split(spec, pins.cuts)
-        except (ClusterRefusal, ValueError) as e:
+        except ClusterRefusal as e:
             # A pin splits as cluster: always does: a model whose mmproj
             # the folder scan paired splits without it when its vision
             # does not split.
             if getattr(rm, "mmproj_paired", False):
                 spec = None
-            elif isinstance(e, ValueError):
-                raise PinError(f"cuts: {e}") from None
             else:
                 raise Refused(f"a pin cannot split {model}: {e}") from None
+        if spec is not None and pins.cuts:
+            try:
+                split(spec, pins.cuts)
+            except ValueError as e:
+                if getattr(rm, "mmproj_paired", False):
+                    # Check whether the cut is valid for text-only (for example
+                    # a cut inside Qwen3-VL deepstack layers); if not, refuse
+                    # with PinError instead of silently falling back.
+                    try:
+                        _mt, text_spec = model_spec(path)
+                        split(text_spec, pins.cuts)
+                    except (ClusterRefusal, ValueError):
+                        raise PinError(f"cuts: {e}") from None
+                    spec = text_spec
+                else:
+                    raise PinError(f"cuts: {e}") from None
     if spec is None:
         try:
             _model_type, spec = model_spec(path)

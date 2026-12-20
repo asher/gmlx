@@ -627,7 +627,16 @@ def run_arm(api, model: str, file: str, arm: Arm, *, max_tokens: int, repeat: in
                                  f"({now}); the bench stops") from None
             if pinner.last_state != want_state:
                 raise
-            got = {"pin": pin}
+            # Re-confirm with an idempotent pin POST so busy: True is not
+            # dropped when the lost reply was a busy retry.
+            try:
+                got = pinner.send(pin, extra)
+            except ApiError as e:
+                now = _changed(e)
+                if now is None:
+                    raise
+                raise BenchError(f"the pin of {model} was changed while the bench ran "
+                                 f"({now}); the bench stops") from None
         if got.get("busy"):
             raise BenchError(f"{model} stayed in use by other requests, so the arm's pin "
                              "could not load it; run the bench while nothing else uses it")

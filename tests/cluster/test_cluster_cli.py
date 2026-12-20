@@ -2118,3 +2118,89 @@ def test_offer_handed_checks_running_server_bound_addresses(monkeypatch, capsys)
     monkeypatch.setattr(cli, "_running_listener_addresses", lambda port: ["169.254.10.20"])
     assert cli._offer_handed(lst, None, ccfg, "alpha", 8790) == "adv"
     assert offered == [(cli.pairing_instance("alpha"), 8790, ["169.254.10.20"], "bridge0")]
+
+
+def test_cli_url_no_config_key_leak_bench_save_merges_and_plan_respects_never(
+        tmp_path, monkeypatch):
+    """--url must not send local cfg.api_key; bench --save-profile merges
+    nodes/links into existing multi-Mac profiles; plan --nodes/--cuts refuses
+    cluster: never models."""
+    from types import SimpleNamespace
+
+    from gmlx.cluster import bench as B
+    from gmlx.cluster import profile as profiles
+    from gmlx.cluster.errors import ClusterRefusal
+    from gmlx.config import ClusterCfg, ModelClusterCfg
+
+    # 1. --url does not fall back to local cfg.api_key.
+    monkeypatch.delenv("GMLX_API_KEY", raising=False)
+    cfg = SimpleNamespace(api_key="local-secret-token")
+    root, key = cli._server(SimpleNamespace(api_key=None, url="http://other.example:8080/v1",
+                                            config=None), cfg)
+    assert root == "http://other.example:8080" and key is None
+    root2, key2 = cli._server(SimpleNamespace(api_key="explicit-key",
+                                              url="http://other.example:8080", config=None), cfg)
+    assert root2 == "http://other.example:8080" and key2 == "explicit-key"
+
+    # 2. --save-profile merges into existing profile preserving peer gamma.
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    home = pairing.ClusterHome()
+    ident = "ef" * 32
+    existing = {
+        "file": "tiny.gguf", "model_type": "llama", "n_layers": 4,
+        "updated": 1.0, "source": "bench", "best": {},
+        "nodes": {
+            "studio": profiles.node_entry(node_id=home.node_id(), decode_layer_s=2e-3,
+                                          decode_samples=3),
+            "gamma": profiles.node_entry(node_id="c" * 32, decode_layer_s=5e-3,
+                                         decode_samples=4),
+        },
+        "links": {
+            "gamma": {"tcp": {"rtt_s": 4e-4, "bytes_per_s": 3e9, "samples": 4}},
+        },
+    }
+    profiles.save(home, ident, existing)
+    bench_doc = {
+        "meta": {"node_id": home.node_id(), "node": "studio", "profile": None,
+                 "skipped": [], "best": {}, "restore": "done",
+                 "links": {"beta": {"up": True, "node_id": "b" * 32, "chip": "Apple M2",
+                                    "transport": "tcp", "rtt_s": {"median": 3e-4}}}},
+        "models": [{"identity": ident, "file": "tiny.gguf", "model_type": "llama",
+                    "n_layers": 4}],
+        "results": {
+            "2": {
+                "nodes": ["studio", "beta"], "cuts": [2], "prompt_tokens": 512,
+                "requests": [{"prompt_tokens": 512, "completion_tokens": 8}],
+                "failed": 0, "since": 1,
+                "ttft_s": B.spread([0.1]), "prefill_tok_s": B.spread([5120.0]),
+                "decode_tok_s": B.spread([40.0]), "completion_tokens": B.spread([8]),
+                "hops": [],
+                "measured": {
+                    "nodes": {
+                        "studio": {"decode_layer_s": 1.5e-3, "decode_samples": 8},
+                        "beta": {"decode_layer_s": 2.5e-3, "decode_samples": 8},
+                    },
+                    "links": {"beta": {"tcp": {"rtt_s": 2e-4, "bytes_per_s": 4e9, "samples": 8}}},
+                },
+            },
+        },
+        "config": {},
+    }
+    monkeypatch.setattr(B, "bench", lambda *a, **k: bench_doc)
+    rc = cli.cmd_cluster(["bench", "tiny", "--url", "http://x", "--save-profile",
+                          "--config", _config(tmp_path)])
+    assert rc == 0
+    saved = profiles.load(home, ident)
+    assert set(saved["nodes"]) == {"studio", "beta", "gamma"}
+    assert saved["nodes"]["gamma"]["decode_layer_s"] == pytest.approx(5e-3)
+    assert saved["links"]["gamma"]["tcp"]["rtt_s"] == pytest.approx(4e-4)
+    assert saved["nodes"]["beta"]["decode_layer_s"] == pytest.approx(2.5e-3)
+
+    # 3. plan_doc refuses --nodes/--cuts override on cluster: never models.
+    rm_never = SimpleNamespace(cluster=ModelClusterCfg(split="never"), rope_scaling=None)
+    with pytest.raises(ClusterRefusal, match="cluster: never"):
+        cli.plan_doc("kept", str(tmp_path / "k.gguf"), rm_never, ClusterCfg(), home,
+                     cuts="2")
+    with pytest.raises(ClusterRefusal, match="cluster: never"):
+        cli.plan_doc("kept", str(tmp_path / "k.gguf"), None, ClusterCfg(split="never"),
+                     home, cuts="2")

@@ -1025,3 +1025,19 @@ def test_save_profile_refuses_prefill_only_max_tokens_one_run(monkeypatch, tmp_p
     assert rc == 1
     assert "left unchanged" in capsys.readouterr().err
     assert saved_path.read_text() == before
+
+
+def test_run_arm_reconfirms_busy_after_lost_pin_reply_settles(s):
+    """When a pin reply is lost while the model stays busy, settle() confirms
+    the pin was set and run_arm re-sends an idempotent pin so busy: True is
+    not silently dropped."""
+    entry = s.alpha.pool.acquire(s.path, None, "auto", build_spec=Spec())
+    try:
+        api = _Lost(s, _cuts(1), TIMED_OUT, sent=True)
+        pinner = B._Pinner(api, "tiny", None, wait=0.0, say=lambda _line: None)
+        arm = B.Arm("alpha,beta|1", ("alpha", "beta"), (1,), 64)
+        with pytest.raises(B.BenchError, match="stayed in use by other requests"):
+            B.run_arm(api, "tiny", "tiny.gguf", arm, max_tokens=4, repeat=1, pinner=pinner)
+    finally:
+        s.alpha.pool.release(entry)
+        _pin(s, "tiny")
