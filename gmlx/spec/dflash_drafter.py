@@ -1345,11 +1345,16 @@ def draw_rows(rows: mx.array, support: Optional[mx.array], *, vocab: int,
         idx = mx.argmax(rows, axis=-1)
         toks = _pick(support, idx)
     elif stoch:
-        from .speculative import _sharp_draw, _stoch_draft_cfg
+        from .speculative import _sharp_draw_cand, _stoch_draft_cfg
 
-        idx, q = _sharp_draw(rows, *_stoch_draft_cfg(sampler))
+        idx, q, q_ids = _sharp_draw_cand(rows, *_stoch_draft_cfg(sampler))
         toks = _pick(support, idx)
-        stash.q.extend(_sparse_q_rows(q, support, vocab))
+        if q_ids is not None:
+            ids = q_ids if support is None else mx.take_along_axis(
+                support, q_ids, axis=-1)
+            stash.q.extend(_sparse_q_rows(q, ids, vocab))
+        else:
+            stash.q.extend(_sparse_q_rows(q, support, vocab))
     else:
         toks, idx = _sample_rows(sampler, rows, support, vocab)
     if stash is not None:

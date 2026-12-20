@@ -917,14 +917,14 @@ def _stoch_target_probs(sampler, logits: mx.array) -> mx.array:
         if not getattr(sampler, "_has_filter", True):
             return mx.softmax(lp * (1.0 / sampler.temperature), axis=-1)
         masked, part, order = sampler._filtered(lp)
-        p = mx.zeros_like(lp)
-        # masked is in rank space (sorted desc by prob); part is in
-        # argpartition's arbitrary candidate order. Map rank -> vocab id via
-        # order before scattering. (Metal's argpartition returns the top-k
-        # pre-sorted, so order == identity hid a direct part scatter on GPU;
-        # the CPU backend's does not.)
-        ids = mx.take_along_axis(part, order, axis=-1)
-        return mx.put_along_axis(p, ids, mx.softmax(masked, axis=-1), axis=-1)
+        # masked is in rank space (sorted desc by prob); part is already sorted
+        # when the fused Metal kernel runs (order is None), else order maps
+        # rank -> candidate slot. Accumulate via scatter-add so trailing
+        # padding id 0 slots on < K finite logits never overwrite token 0.
+        ids = part if order is None else mx.take_along_axis(part, order, axis=-1)
+        row_idx = mx.arange(lp.shape[0])[:, None]
+        return mx.zeros_like(lp).at[row_idx, ids].add(
+            mx.softmax(masked, axis=-1))
     params = sampler.gmlx_sampling_params
     return _pq_probs(logits, params["temp"], params["top_k"], params["top_p"],
                      min_p=params.get("min_p", 0.0))
@@ -934,20 +934,12 @@ def _stoch_target_probs(sampler, logits: mx.array) -> mx.array:
 _SHARP_CAND_MAX_K = 64
 
 
-def _sharp_draw(rows: mx.array, temp: float, top_k: int, top_p: float,
-                min_p: float = 0.0):
-    """Draw one token per row of ``rows`` [n, W] from _pq_probs(rows, ...).
-    Returns (column index [n], q [n, W]): q is the array the draw used.
+def _pq_cand(rows: mx.array, temp: float, top_k: int, top_p: float,
+             min_p: float = 0.0) -> tuple[mx.array, mx.array]:
+    """Candidate-space _pq_probs(rows, ...) over the top_k ids of each row.
 
-    With a small top_k over a wide row, q is zero outside the row's top_k
-    ids, so it is built there: one hierarchical top-k pass, then the top-p
-    and min-p masks, the temperature and the draw over k values, with no
-    full-width sort. The nucleus test is the one _pq_probs makes: a token
-    survives while the mass of the tokens above it is under top_p."""
-    w = int(rows.shape[-1])
-    if not 0 < top_k <= _SHARP_CAND_MAX_K or w < topk.HIER_MIN_V:
-        q = _pq_probs(rows, temp, top_k, top_p, min_p)
-        return mx.random.categorical(mx.log(q), axis=-1), q
+    Returns ``(ids [n, k], probs [n, k])`` in descending logprob order,
+    matching _pq_probs exactly whenever 0 < top_k <= _SHARP_CAND_MAX_K."""
     x = rows.astype(mx.float32)
     lse = mx.logsumexp(x, axis=-1, keepdims=True)
     ids = topk.topk_ids(x, top_k)                             # [n, k]
@@ -961,10 +953,38 @@ def _sharp_draw(rows: mx.array, temp: float, top_k: int, top_p: float,
         keep = (mx.cumsum(pr, axis=-1) - pr) < top_p
     if min_p > 0.0:
         keep = keep & (lp >= lp[:, :1] + math.log(min_p))
-    qc = mx.softmax(mx.where(keep, lp, -float("inf")) / temp, axis=-1)
+    # Guard against numerical underflow dropping rank 0 (same as _pq_probs).
+    keep = keep | (mx.arange(lp.shape[-1])[None, :] == 0)
+    pc = mx.softmax(mx.where(keep, lp, -float("inf")) / temp, axis=-1)
+    return ids, pc
+
+
+def _sharp_draw_cand(rows: mx.array, temp: float, top_k: int, top_p: float,
+                     min_p: float = 0.0):
+    """Draw one token per row of ``rows`` [n, W] without scattering q.
+
+    Returns ``(idx [n], q_probs [n, S], q_ids [n, S] or None)``. When
+    q_ids is not None, q is sparse on those ids (caller wraps in SparseQRow)
+    instead of allocating a dense [n, W] buffer."""
+    w = int(rows.shape[-1])
+    if not 0 < top_k <= _SHARP_CAND_MAX_K or w < topk.HIER_MIN_V:
+        q = _pq_probs(rows, temp, top_k, top_p, min_p)
+        return mx.random.categorical(mx.log(q), axis=-1), q, None
+    ids, qc = _pq_cand(rows, temp, top_k, top_p, min_p)
     at = mx.random.categorical(mx.log(qc), axis=-1)
     idx = mx.take_along_axis(ids, at[:, None], axis=-1)[:, 0]
-    q = mx.put_along_axis(mx.zeros(x.shape, dtype=mx.float32), ids, qc, axis=-1)
+    return idx, qc, ids
+
+
+def _sharp_draw(rows: mx.array, temp: float, top_k: int, top_p: float,
+                min_p: float = 0.0):
+    """Draw one token per row of ``rows`` [n, W] from _pq_probs(rows, ...).
+    Returns (column index [n], q [n, W]): q is the array the draw used."""
+    idx, qc, ids = _sharp_draw_cand(rows, temp, top_k, top_p, min_p)
+    if ids is None:
+        return idx, qc
+    q = mx.put_along_axis(
+        mx.zeros(rows.shape, dtype=mx.float32), ids, qc, axis=-1)
     return idx, q
 
 
@@ -1126,6 +1146,11 @@ def _stoch_walk_graph(sampler, logits: mx.array, draft_row: mx.array,
             and getattr(sampler, "_has_filter", True)):
         return _stoch_walk_graph_cand(sampler, logits, draft_row, q_rows,
                                       cut, typical_eps=typical_eps)
+    params = getattr(sampler, "gmlx_sampling_params", None)
+    if (params is not None and 0 < int(params.get("top_k", 0)) <= _SHARP_CAND_MAX_K
+            and int(logits.shape[-1]) >= topk.HIER_MIN_V):
+        return _stoch_walk_graph_cand(sampler, logits, draft_row, q_rows,
+                                      cut, typical_eps=typical_eps)
     p = _stoch_target_probs(sampler, logits)                  # [n_draft+1, V]
     p_n = p[:n_draft]
     if q_rows is None:
@@ -1168,16 +1193,22 @@ def _stoch_walk_graph(sampler, logits: mx.array, draft_row: mx.array,
 def _stoch_walk_graph_cand(sampler, logits: mx.array, draft_row: mx.array,
                            q_rows: list[mx.array] | None, cut=None,
                            typical_eps: float | None = None):
-    """_stoch_walk_graph for a filtering serve sampler, in candidate space.
+    """_stoch_walk_graph in candidate space, for filtering serve samplers and
+    annotated make_sampler closures (0 < top_k <= _SHARP_CAND_MAX_K).
 
     p is zero outside the sampler's k survivors per row, so p(d), the
     residual max(p - q, 0) and the bonus draw all live on those k ids: the
     walk reads q at them and samples over k, with no full-vocab pass after
     the top-k selection. Same law as the dense walk."""
     n_draft = int(draft_row.shape[0])
-    masked, part, order = sampler._filtered(logits)
-    ids = part if order is None else mx.take_along_axis(part, order, axis=-1)  # [n_draft+1, k]
-    pc = mx.softmax(masked, axis=-1)                          # p on the ids
+    if hasattr(sampler, "_filtered") and hasattr(sampler, "temperature"):
+        masked, part, order = sampler._filtered(logits)
+        ids = part if order is None else mx.take_along_axis(part, order, axis=-1)  # [n_draft+1, k]
+        pc = mx.softmax(masked, axis=-1)                          # p on the ids
+    else:
+        params = sampler.gmlx_sampling_params
+        ids, pc = _pq_cand(logits, params["temp"], int(params["top_k"]),
+                           params["top_p"], min_p=params.get("min_p", 0.0))
     ids_n, p_n = ids[:n_draft], pc[:n_draft]
     hit = ids_n == draft_row[:, None]
     p_at = mx.where(hit, p_n, 0.0).sum(axis=-1)

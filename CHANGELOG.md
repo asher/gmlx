@@ -28,7 +28,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - DeepSeek-V4.1 prefill, single-stream decode, batched decode (up to 8
   requests) and DSpark speculation run faster across prompt lengths.
 - Sampled speculative decoding adapts draft sharpness to target sampling
-  temperature across all drafter families.
+  temperature across all drafter families and runs faster on wide vocabularies
+  in `gmlx serve`, `gmlx chat`, and `gmlx run`.
 - A prompt that prefills while another model decodes takes less memory when
   free memory is short, and that decode runs slower then.
 - Muse Glimmer decode, long-context verify, and batched DFlash 2 speculative
