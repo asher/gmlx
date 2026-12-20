@@ -369,9 +369,11 @@ def _transient_bytes(heads: int | None, depth: int, *, decl=None,
 
     if not heads:
         return 0.0
+    kw: dict = {"hold_at_cap": True}
+    if nax is not None:
+        kw["nax"] = nax
     declared = declared_transient_bytes(
-        decl, heads, kv_fp16, depth, rows, cap, _SCORE_CHUNK,
-        hold_at_cap=True, nax=nax)
+        decl, heads, kv_fp16, depth, rows, cap, _SCORE_CHUNK, **kw)
     if declared is not None:
         return declared
     step = min(_SCORE_CHUNK, max(1, depth))
