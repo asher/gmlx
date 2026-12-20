@@ -247,6 +247,22 @@ def test_reward_worker_timeout_malformed_and_item_errors(tmp_path):
         r_z, v_z, e_z = w.score_batch(0, batch, on_reward_error="zero")
         assert (r_z, v_z, e_z) == ([1.0, 0.0, 0.0, 0.0], [True, True, True, True], 3)
 
+    # Non-null errors[i] triggers on_reward_error even when rewards[i] is finite.
+    err_py = tmp_path / "item_err.py"
+    err_py.write_text(textwrap.dedent("""
+        import json, sys
+        for line in sys.stdin:
+            json.loads(line)
+            sys.stdout.write(json.dumps({"rewards": [1.0, 0.0], "errors": [None, "timeout"]}) + "\\n")
+            sys.stdout.flush()
+    """))
+    with rl_reward.RewardWorker([sys.executable, str(err_py)], timeout=5.0) as w:
+        pair = [_sample_traj(0), _sample_traj(1)]
+        with pytest.raises(rl_reward.RewardItemError, match="timeout"):
+            w.score_batch(0, pair, on_reward_error="abort")
+        assert w.score_batch(0, pair, on_reward_error="mask") == ([1.0, 0.0], [True, False], 1)
+        assert w.score_batch(0, pair, on_reward_error="zero") == ([1.0, 0.0], [True, True], 1)
+
     # Large (>64 KiB) stdin write to a worker that never reads stdin must time out and close cleanly.
     hang_py = tmp_path / "hang.py"
     hang_py.write_text("import time\ntime.sleep(10)\n")
@@ -336,6 +352,43 @@ def test_load_prompts_jsonl_splits_and_eval_loop(tmp_path, monkeypatch):
     assert greedy_calls == [(0, 2), (2, 2), (3, 2)]
     assert [e["step"] for e in res["eval_metrics"]] == [0, 2, 3]
 
+    # Resuming from a checkpoint saved after step-0 eval does not repeat step-0 eval.
+    ckpt_dir = tmp_path / "eval_ckpt"
+    eval_hits = [0]
+
+    def fail_on_first_train(_m, _t):
+        eval_hits[0] += 1
+        if eval_hits[0] <= len(ev):
+            return 1.0
+        raise RuntimeError("stop after eval 0")
+
+    m_ev, a_ev = _tiny_dense()
+    with pytest.raises(rl_reward.RewardItemError, match="stop after eval 0"):
+        rl_mod.train_rl_model(
+            m_ev, _SimpleTok(eos_id=99), a_ev,
+            prompts=tr, reward_fn=fail_on_first_train,
+            config=rl_mod.RLConfig(
+                steps=1, prompts_per_step=1, group_size=2, rollout_batch_size=2,
+                max_completion_tokens=2, grad_checkpoint=False,
+                keys=lora_mod.LORA_KEYS, rank=2,
+                eval_prompts=ev, eval_every=1, ckpt_dir=str(ckpt_dir),
+            ),
+        )
+    greedy_calls.clear()
+    m_ev2, a_ev2 = _tiny_dense()
+    res_ev2 = rl_mod.train_rl_model(
+        m_ev2, _SimpleTok(eos_id=99), a_ev2,
+        prompts=tr, reward_fn=lambda _m, _t: 1.0,
+        config=rl_mod.RLConfig(
+            steps=1, prompts_per_step=1, group_size=2, rollout_batch_size=2,
+            max_completion_tokens=2, grad_checkpoint=False,
+            keys=lora_mod.LORA_KEYS, rank=2,
+            eval_prompts=ev, eval_every=1, ckpt_dir=str(ckpt_dir), resume=True,
+        ),
+    )
+    assert [e["step"] for e in res_ev2["eval_metrics"]] == [0, 1]
+    assert greedy_calls == [(1, 2)]
+
 
 def test_preflight_families_extrapolation_and_remedies(monkeypatch):
     # Family formulas + extrapolation warnings.
@@ -378,9 +431,10 @@ def test_preflight_families_extrapolation_and_remedies(monkeypatch):
     mx.eval(model.parameters())
 
     # Mock Metal GPU counters to test TrainingSession refusal, --kv-bits remedy omission, --force, and None-skip.
+    wired_calls: list[int] = []
     monkeypatch.setattr(sess_mod, "cpu_default_device", lambda: False)
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
-    monkeypatch.setattr(mx, "set_wired_limit", lambda _v: 0)
+    monkeypatch.setattr(mx, "set_wired_limit", lambda v: (wired_calls.append(int(v)) or 12345))
     monkeypatch.setattr(mx, "set_cache_limit", lambda _v: 0)
     monkeypatch.setattr(sess_mod.capacity, "working_set_bytes", lambda: int(2e9))
     monkeypatch.setattr(sess_mod.capacity, "cap_applies", lambda: False)
@@ -399,6 +453,7 @@ def test_preflight_families_extrapolation_and_remedies(monkeypatch):
     msg = str(exc_info.value)
     assert "smaller model or lower quant" in msg
     assert "--kv-bits 8" in msg
+    assert wired_calls[-1] == 12345
 
     # Omit --kv-bits 8 when head_dim % 64 != 0 (unsupported by uniform policy).
     with pytest.raises(rl_preflight.RLMemoryRefused) as exc_hd8:
@@ -540,3 +595,34 @@ def test_cli_help_validation_and_double_sigint(tmp_path, monkeypatch, capsys):
         "--adapter-out", out_gguf, "--no-ckpt",
     ])
     assert rc4 == 2
+
+    # Missing --reward module (ImportError) returns exit code 2.
+    monkeypatch.setattr(rl_cli, "load_reward_callable", rl_reward.load_reward_callable)
+    rc5 = rl_cli.cmd_rl([
+        "dummy.gguf", "--prompts", str(pfile), "--reward", "no_such_gmlx_rl_mod:fn",
+        "--adapter-out", out_gguf, "--no-ckpt",
+    ])
+    assert rc5 == 2
+
+    # Runtime/verifier failures return exit code 1.
+    monkeypatch.setattr(rl_cli, "load_reward_callable", lambda _s: (lambda _m, _t: 1.0))
+    for exc in (
+        rl_reward.RewardWorkerError("worker died"),
+        rl_reward.RewardItemError("bad item"),
+        RuntimeError("gap spiked"),
+    ):
+        def _fail(_m, _exc=exc, **_kw):
+            raise _exc
+
+        monkeypatch.setattr(rl_cli, "train_rl", _fail)
+        assert rl_cli.cmd_rl([
+            "dummy.gguf", "--prompts", str(pfile), "--reward", "x:y",
+            "--adapter-out", out_gguf, "--no-ckpt",
+        ]) == 1
+
+    # Non-RuntimeError from reward_fn under abort is wrapped as RewardItemError.
+    def _key_err(_m, _t):
+        raise KeyError("missing answer")
+
+    with pytest.raises(rl_reward.RewardItemError, match="KeyError"):
+        rl_mod._score_trajectories([_sample_traj()], _key_err, "abort")

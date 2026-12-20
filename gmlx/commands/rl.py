@@ -13,6 +13,8 @@ from gmlx.tune.rl import RLConfig, train_rl, validate_rl_config
 from gmlx.tune.rl_ckpt import check_ckpt_dir_ready
 from gmlx.tune.rl_preflight import RLMemoryRefused
 from gmlx.tune.rl_reward import (
+    RewardItemError,
+    RewardWorkerError,
     load_prompts_jsonl,
     load_reward_callable,
     validate_prompt_items,
@@ -537,7 +539,7 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
         if ckpt_dir is not None:
             check_ckpt_dir_ready(Path(ckpt_dir).expanduser(), resume=cfg.resume)
         reward_fn = load_reward_callable(a.reward) if a.reward is not None else None
-    except (ValueError, OSError) as e:
+    except (ValueError, OSError, ImportError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 
@@ -587,6 +589,9 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
     except (RLMemoryRefused, ValueError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+    except (RewardWorkerError, RewardItemError, RuntimeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     finally:
         if has_sig and prev_handler is not None:
             signal.signal(signal.SIGINT, prev_handler)

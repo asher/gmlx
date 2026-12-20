@@ -373,18 +373,24 @@ class RewardWorker:
         n_errors = 0
         for i, val in enumerate(raw_rewards):
             item_err = err_list[i] if i < len(err_list) else None
-            bad = False
+            has_err = item_err is not None and item_err != ""
+            bad = has_err
             parsed = 0.0
-            if isinstance(val, bool) or not isinstance(val, (int, float)):
-                bad = True
-            else:
-                parsed = float(val)
-                if not math.isfinite(parsed):
+            if not bad:
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
                     bad = True
+                else:
+                    parsed = float(val)
+                    if not math.isfinite(parsed):
+                        bad = True
             if bad:
                 n_errors += 1
                 if on_reward_error == "abort":
-                    detail = f" ({item_err})" if item_err else ""
+                    detail = f" ({item_err})" if has_err else ""
+                    if has_err and isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                        raise RewardItemError(
+                            f"reward worker reported error for item {i}{detail}"
+                        )
                     raise RewardItemError(
                         f"reward worker returned invalid reward {val!r} "
                         f"for item {i}{detail}"

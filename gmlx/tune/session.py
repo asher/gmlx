@@ -133,6 +133,7 @@ def resolve_rollout_kv_policy(
     kv_bits: int | None,
     *,
     model_name: str = "model",
+    warn: bool = True,
 ) -> tuple[int | None, KvQuantPolicy | None, list | None]:
     """Resolve the single uniform KV quantization policy driving both
     ``BatchGenerator`` and ``mem_preflight`` pricing.
@@ -177,7 +178,8 @@ def resolve_rollout_kv_policy(
     if policy.verdict == "error":
         raise ValueError(kv_line(model_name, policy))
     if policy.verdict == "dropped":
-        _log.warning(kv_line(model_name, policy))
+        if warn:
+            _log.warning(kv_line(model_name, policy))
         return None, policy, mem_preflight.scoring_kv_costs(model)
     costs = mem_preflight.kv_layer_costs(
         model,
@@ -502,7 +504,10 @@ class TrainingSession:
                             ):
                                 try:
                                     eff_8, pol_8, _ = resolve_rollout_kv_policy(
-                                        self.model, 8, model_name=self.model_name
+                                        self.model,
+                                        8,
+                                        model_name=self.model_name,
+                                        warn=False,
                                     )
                                     can_suggest_kv = (
                                         eff_8 is not None

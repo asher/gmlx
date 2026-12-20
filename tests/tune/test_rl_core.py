@@ -132,6 +132,8 @@ def _tiny_gdn():
         {"rslora": True, "scale": 2.0},
         {"lora_alpha": 8.0, "scale": 2.0},
         {"lora_plus_ratio": 0.0},
+        {"reward_cmd": ""},
+        {"reward_cmd": "echo 'unterminated"},
         {"reward_timeout": 0.0},
         {"resume": True, "ckpt_dir": None},
         {"dropout": 0.1},

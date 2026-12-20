@@ -91,7 +91,8 @@ Expected response on stdout:
 
 Worker crashes, timeouts, malformed JSON, and mismatched `rewards` lengths
 always abort cleanly (saving a checkpoint first when checkpoints are
-enabled). Per-item `null` or non-finite values follow `--on-reward-error`.
+enabled). Per-item `null` or non-finite `rewards` entries and non-null,
+non-empty `errors` entries follow `--on-reward-error`.
 
 ## Algorithms and sampling
 

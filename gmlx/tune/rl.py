@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import shlex
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -54,7 +55,7 @@ from gmlx.tune.rl_losses import (
     rlvr_loss,
     rlvr_token_stats,
 )
-from gmlx.tune.rl_reward import RewardWorker, validate_prompt_items
+from gmlx.tune.rl_reward import RewardItemError, RewardWorker, validate_prompt_items
 from gmlx.tune.session import TrainingSession
 
 __all__ = ["RLConfig", "RolloutTrajectory", "train_rl", "train_rl_model", "validate_rl_config"]
@@ -206,6 +207,16 @@ def validate_rl_config(cfg: RLConfig) -> None:
             f"on_reward_error must be 'abort', 'mask', or 'zero', "
             f"got {cfg.on_reward_error!r}"
         )
+    if cfg.reward_cmd is not None:
+        if isinstance(cfg.reward_cmd, str):
+            try:
+                cmd_argv = shlex.split(cfg.reward_cmd)
+            except ValueError as e:
+                raise ValueError(f"invalid reward_cmd syntax: {e}") from e
+        else:
+            cmd_argv = [str(x) for x in cfg.reward_cmd]
+        if not cmd_argv:
+            raise ValueError("reward_cmd must not be empty")
     if not (
         math.isfinite(float(cfg.reward_timeout)) and float(cfg.reward_timeout) > 0.0
     ):
@@ -336,10 +347,14 @@ def _score_trajectories(
             r = float(raw)
             if not math.isfinite(r):
                 raise ValueError(f"reward_fn returned non-finite value: {r}")
-        except Exception:
+        except Exception as exc:
             errors += 1
             if on_reward_error == "abort":
-                raise
+                if isinstance(exc, RewardItemError):
+                    raise
+                raise RewardItemError(
+                    f"reward_fn failed: {type(exc).__name__}: {exc}"
+                ) from exc
             if on_reward_error == "mask":
                 rewards.append(0.0)
                 valid.append(False)
@@ -668,7 +683,12 @@ def train_rl_model(
             )
             return erec
 
-        if eval_prompts and start_step == 0 and not (should_stop and should_stop()):
+        if (
+            eval_prompts
+            and start_step == 0
+            and not any(e.get("step") == 0 for e in eval_metrics)
+            and not (should_stop and should_stop())
+        ):
             _run_eval(0)
 
         step_durations: list[float] = []
