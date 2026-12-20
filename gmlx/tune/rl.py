@@ -213,21 +213,32 @@ def _lr_schedule(
     lr = float(learning_rate)
 
     def sched(step):
-        s = float(step.item()) if isinstance(step, mx.array) else float(step)
-        if warmup_steps > 0 and s < warmup_steps:
-            return mx.array(lr * (s + 1.0) / warmup_steps, dtype=mx.float32)
-        denom = max(1, total - warmup_steps)
-        progress = min(1.0, max(0.0, (s - warmup_steps) / denom))
-        val = 0.5 * lr * (1.0 + math.cos(math.pi * progress))
-        return mx.array(val, dtype=mx.float32)
+        s = (
+            step.astype(mx.float32)
+            if isinstance(step, mx.array)
+            else mx.array(float(step), dtype=mx.float32)
+        )
+        denom = float(max(1, total - warmup_steps))
+        progress = mx.clip((s - float(warmup_steps)) / denom, 0.0, 1.0)
+        cos_val = 0.5 * lr * (1.0 + mx.cos(math.pi * progress))
+        if warmup_steps > 0:
+            warm_val = lr * (s + 1.0) / float(warmup_steps)
+            return mx.where(s < float(warmup_steps), warm_val, cos_val).astype(
+                mx.float32
+            )
+        return cos_val.astype(mx.float32)
 
     return sched
 
 
 def _advance_skipped_step(opt: Any, model: Any, mu_steps: int) -> None:
-    if not getattr(opt, "state", None):
+    subs = getattr(opt, "optimizers", (opt,))
+    if not any(
+        set(getattr(sub, "state", None) or ()) - {"step", "learning_rate"}
+        for sub in subs
+    ):
         opt.init(model.trainable_parameters())
-    for sub in getattr(opt, "optimizers", (opt,)):
+    for sub in subs:
         sub.state["step"] = sub.step + mu_steps
         mx.eval(sub.state["step"])
 
@@ -345,7 +356,9 @@ def train_rl_model(
                 "no module matched the requested LoRA keys; nothing would train"
             )
     else:
-        n_modules = 0
+        from gmlx.tune.session import _is_lora_wrapper
+
+        n_modules = sum(1 for _k, m in model.named_modules() if _is_lora_wrapper(m))
 
     if base_arch and base_names is not None:
         from gmlx.load.adapter import refusal_summary
@@ -371,17 +384,6 @@ def train_rl_model(
         head_cache_bytes = 0.0
     else:
         head_cache_bytes = float(head.V) * float(h_dim(inner)) * 2.0
-    probe_ids = mx.arange(1, min(9, head.V), dtype=mx.int32)[None]
-    pgap = head_parity_gap(model, head, probe_ids)
-    if pgap > HEAD_PARITY_TOL:
-        raise ValueError(
-            f"head parity gap {pgap:.4f} exceeds tolerance {HEAD_PARITY_TOL}"
-        )
-    bgap = head_backward_gap(model, head, probe_ids)
-    if bgap > HEAD_PARITY_TOL:
-        raise ValueError(
-            f"head backward gap {bgap:.4f} exceeds tolerance {HEAD_PARITY_TOL}"
-        )
 
     max_total = _max_total_tokens(prompts, tokenizer, cfg)
     rollout_bs = (
@@ -410,6 +412,20 @@ def train_rl_model(
         lora_opt_bytes=lora_opt_bytes,
         head_cache_bytes=head_cache_bytes,
     ) as sess:
+        probe_ids = mx.arange(1, min(9, head.V), dtype=mx.int32)[None]
+        model.eval()
+        pgap = head_parity_gap(model, head, probe_ids)
+        if pgap > HEAD_PARITY_TOL:
+            raise ValueError(
+                f"head parity gap {pgap:.4f} exceeds tolerance {HEAD_PARITY_TOL}"
+            )
+        with sess.reference():
+            bgap = head_backward_gap(model, head, probe_ids)
+        if bgap > HEAD_PARITY_TOL:
+            raise ValueError(
+                f"head backward gap {bgap:.4f} exceeds tolerance {HEAD_PARITY_TOL}"
+            )
+
         for step in range(cfg.steps):
             if should_stop is not None and should_stop():
                 stopped_early = True

@@ -81,7 +81,6 @@ def prepare_lora_student(model, *, rank: int = 8, scale: float | None = 20.0,
     multiplier = lora_scale(rank, scale, alpha)
     drop_fused_children(model)
     layers = _layer_list(model)
-    n = len(layers) if num_layers is None else num_layers
     switch_types = (KQuantSwitchLinear, SwitchLinear, QuantizedSwitchLinear)
     dense_types = (
         nn.Linear,
@@ -101,7 +100,9 @@ def prepare_lora_student(model, *, rank: int = 8, scale: float | None = 20.0,
             return LoRAEmbedding.from_base(layer, r=rank, scale=multiplier, dropout=dropout)  # pyright: ignore[reportArgumentType]
         raise ValueError(f"Can't convert layer of type {type(layer).__name__} to LoRA")
 
-    target_layers = layers[-n:] if n > 0 else []
+    target_layers = (
+        layers if num_layers is None else layers[-max(int(num_layers), 0) :]
+    )
     if keys is None:
         key_set: set[str] = set()
 

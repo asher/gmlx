@@ -314,17 +314,6 @@ def test_cross_arch_checkpoint_audit(monkeypatch):
 
     refusing = {"kimi_k3", "inkling2", "hy_v4", "hy_v4_flash"}
     for name in sorted(CONFIGS):
-        if name not in (
-            "kimi_k3",
-            "muse_glimmer",
-            "granite_switch",
-            "inkling2",
-            "hy_v4",
-            "hy_v4_flash",
-            "qwen3_moe",
-            "qwen3_5",
-        ):
-            continue
         model, _cfg, _case = build(name)
         for cls in {type(layer) for layer in ckpt_mod.layer_list(model)}:
             monkeypatch.setattr(cls, "__call__", cls.__call__)
@@ -332,7 +321,7 @@ def test_cross_arch_checkpoint_audit(monkeypatch):
             with pytest.raises(ValueError):
                 ckpt_mod.checkpoint_layers(model)
             continue
-        lora_mod.prepare_lora_student(model, rank=2, scale=1.0, keys=lora_mod.LORA_KEYS)
+        lora_mod.prepare_lora_student(model, rank=2, scale=1.0, keys=None)
         with TrainingSession(model, grad_checkpoint=True) as sess:
             ids = mx.array([[1, 2, 3, 4, 5, 6]], dtype=mx.int32)
             with sess.train_step():
@@ -348,26 +337,135 @@ def test_cross_arch_checkpoint_audit(monkeypatch):
                     float(mx.abs(g).max().item()) > 0
                     for k, g in tree_flatten(grads)
                     if k.endswith(".lora_b")
-                )
+                ), name
 
 
 @pytest.mark.skipif(not _GPU, reason="muse_glimmer recorded graph test requires Metal GPU")
 def test_muse_glimmer_has_lora_prevents_stale_records():
-    from tiny_train_archs import build
+    from gmlx.models.muse_glimmer import model as mg
+    from gmlx.models.muse_glimmer import records as mg_rec
+    from gmlx.models.muse_glimmer.mtp import MuseGlimmerSpecLM
 
-    model, _cfg, _case = build("muse_glimmer")
-    lora_mod.prepare_lora_student(model, rank=2, scale=1.0, keys=lora_mod.LORA_KEYS)
-    assert kq_levers.has_lora(model)
-    ids = mx.array([[1, 2, 3, 4]] * 8, dtype=mx.int32)
-    model.eval()
-    out0 = model(ids)
-    mx.eval(out0)
-    for m in model.modules():
-        if isinstance(m, LoRALinear):
-            m.lora_b = mx.ones_like(m.lora_b) * 0.25
-    out1 = model(ids)
-    mx.eval(out1)
-    assert float(mx.abs(out1 - out0).max().item()) > 1e-2
+    def _build_lm(seed: int):
+        mx.random.seed(seed)
+        args = mg.ModelArgs(
+            model_type="muse_glimmer",
+            hidden_size=256,
+            num_hidden_layers=4,
+            intermediate_size=512,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            head_dim=64,
+            rms_norm_eps=1e-6,
+            vocab_size=128,
+            max_position_embeddings=256,
+            rope_theta=10000.0,
+            sliding_window=16,
+            layer_types=[
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "full_attention",
+            ],
+            tie_word_embeddings=False,
+            final_logit_softcapping=30.0,
+            output_multiplier=1.0,
+        )
+        lm = MuseGlimmerSpecLM(args)
+        lm.set_dtype(mx.bfloat16)
+        lm.eval()
+        mx.eval(lm.parameters())
+        return lm, args
+
+    def _make_batch_cache(args):
+        return [
+            kvc.BatchRotatingKVCache(args.sliding_window, left_padding=[0] * 8)
+            if lt == "sliding_attention"
+            else kvc.BatchKVCache(left_padding=[0] * 8)
+            for lt in args.layer_types
+        ]
+
+    def _run_decode(lm, args):
+        cache = _make_batch_cache(args)
+        prompt = mx.array([[1, 2, 3, 4]] * 8, dtype=mx.int32)
+        out = lm(prompt, cache=cache)
+        mx.eval(out.logits)
+        last = None
+        for tok in (5, 6, 7, 8, 9):
+            step_in = mx.full((8, 1), tok, dtype=mx.int32)
+            o = lm(step_in, cache=cache)
+            mx.eval(o.logits)
+            last = o.logits
+        return last
+
+    prev_kq = mg._KQ_FUSED_ENV
+    prev_rec = mg_rec._ON[0]
+    try:
+        mg._KQ_FUSED_ENV = True
+        mg_rec._ON[0] = True
+        mg_rec.invalidate()
+
+        # Control: without LoRA, cached B=8 decode records graphs.
+        ctrl, ctrl_args = _build_lm(seed=17)
+        rec_ctrl0 = mg_rec.STATS["recorded"]
+        _run_decode(ctrl, ctrl_args)
+        assert mg_rec.STATS["recorded"] > rec_ctrl0
+
+        # LoRA: cached B=8 decode must not record and must reflect updated lora_b.
+        model, args = _build_lm(seed=17)
+        lora_mod.prepare_lora_student(model, rank=2, scale=1.0, keys=lora_mod.LORA_KEYS)
+        assert kq_levers.has_lora(model)
+        model.eval()
+        mg_rec.invalidate()
+        rec_before = mg_rec.STATS["recorded"]
+        out0 = _run_decode(model, args)
+        assert mg_rec.STATS["recorded"] == rec_before
+
+        for m in model.modules():
+            if isinstance(m, LoRALinear):
+                m.lora_b = mx.ones_like(m.lora_b) * 0.25
+        mx.eval(model.parameters())
+        out1 = _run_decode(model, args)
+        assert mg_rec.STATS["recorded"] == rec_before
+        assert (
+            float(
+                mx.abs(out1.astype(mx.float32) - out0.astype(mx.float32)).max().item()
+            )
+            > 1e-2
+        )
+    finally:
+        mg._KQ_FUSED_ENV = prev_kq
+        mg_rec._ON[0] = prev_rec
+        mg_rec.invalidate()
+
+
+def test_install_lora_adapter_invalidates_muse_glimmer_records():
+    from gmlx.load import adapter, modules
+    from gmlx.models.muse_glimmer import records as mg_rec
+
+    class _OneLinear(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(8, 8, bias=False)
+
+    m = _OneLinear()
+    plan = adapter.LoraAdapter(
+        alpha=2.0,
+        arch="muse-glimmer",
+        modules={
+            "proj": adapter.LoraModule(
+                module_path="proj",
+                a=mx.zeros((2, 8)),
+                b=mx.zeros((8, 2)),
+                rank=2,
+                scale=1.0,
+                transform="passthrough",
+            )
+        },
+    )
+    epoch_before = mg_rec._EPOCH[0]
+    assert modules.install_lora_adapter(m, plan) == 1
+    assert mg_rec._EPOCH[0] == epoch_before + 1
 
 
 @pytest.mark.skipif(not _GPU, reason="MLX 0.32.5 GPU attention backward guards")
