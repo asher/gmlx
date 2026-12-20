@@ -270,6 +270,10 @@ def main(argv=None) -> int:
     ap.add_argument("--context-window", type=int, default=None,
                     help="context rows a full layer sees; 0 for none. "
                          "Defaults to the known value for the target")
+    ap.add_argument("--tap-mode", choices=("block_readout", "wide_residual_readout"),
+                    default=None,
+                    help="optional target tap mode stored in dflash.tap_mode "
+                         "(use wide_residual_readout for cglab-org Flash-422B)")
     args = ap.parse_args(argv)
 
     cfg = json.loads((args.checkpoint / "config.json").read_text())
@@ -374,6 +378,8 @@ def main(argv=None) -> int:
                          [i not in no_rope for i in range(n_layers)])
     if context:
         writer.add_uint32(f"{arch}.attention.context_window", int(context))
+    if args.tap_mode:
+        writer.add_string(f"{arch}.tap_mode", str(args.tap_mode))
 
     copy_tokenizer(writer, reader)
     mask = dcfg.get("mask_token_id")

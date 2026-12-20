@@ -1,0 +1,499 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Asher Feldman
+"""Tests for Tree-DFlash2, NemoChonk tree verify kernels, and tap_mode wiring."""
+
+from __future__ import annotations
+
+import os
+import types
+
+import mlx.core as mx
+import mlx.nn as nn
+import pytest
+
+from gmlx.models.nemochonk.cache import NemochonkAttnCache
+from gmlx.models.nemochonk.gdp_fused import gdp_decode_fused_block
+from gmlx.models.nemochonk.gdp_tree import (
+    gdp_par_fused_block,
+    gdp_tree_fallback,
+    gdp_tree_fused_block,
+)
+from gmlx.models.nemochonk.model import ModelArgs, NemochonkModel, NemochonkSparseMQA
+from gmlx.models.nemochonk.mtp import (
+    NemochonkSpecLM,
+    build_tree_anc_mask,
+    commit_tree_verify_sink,
+)
+from gmlx.spec.mtp_load import _wire_dflash_capture
+from gmlx.spec.tree_dflash2 import (
+    _tree_walk_numpy,
+    build_best_first_tree,
+    optimal_prefix_len,
+    tree_dflash2_enabled,
+    tree_dflash2_round,
+    walk_verified_tree,
+)
+from tests import helpers
+
+
+class _TinySelector(nn.Module):
+    def __init__(self, hidden: int = 32, vocab: int = 128, rank: int = 16, top_k: int = 8):
+        super().__init__()
+        self.top_k = top_k
+        object.__setattr__(self, "score_cap", 0.0)
+        self.hidden_projection = nn.Linear(hidden, rank, bias=False)
+        self.predecessor_codebook = nn.Embedding(vocab, rank)
+        self.successor_codebook = nn.Embedding(vocab, rank)
+
+
+class _QuantizedEmbed(nn.Module):
+    """Non-nn.Embedding stand-in to exercise the gathered tree walk path."""
+
+    def __init__(self, weight: mx.array):
+        super().__init__()
+        self.weight = weight
+
+    def __call__(self, idx: mx.array) -> mx.array:
+        return mx.take(self.weight, idx, axis=0)
+
+
+def test_tree_walk_helpers_and_guards(monkeypatch):
+    # optimal_prefix_len
+    assert optimal_prefix_len([]) == 0
+    assert optimal_prefix_len([0.9, 0.85, 0.8, 0.75]) >= 3
+    assert optimal_prefix_len([0.05, 0.01, 0.001, 0.0001]) == 1
+
+    # walk_verified_tree: root -> 2 -> 4 accepted, mismatch at 4
+    v_toks = [10, 20, 30, 40, 50]
+    v_pars = [-1, 0, 0, 1, 2]
+    t_ids = [30, 99, 50, 99, 77]
+    path, emitted = walk_verified_tree(v_toks, v_pars, t_ids)
+    assert path == [0, 2, 4]
+    assert emitted == [30, 50, 77]
+
+    # build_tree_anc_mask
+    mask = build_tree_anc_mask([-1, 0, 0, 1, 2])
+    mx.eval(mask)
+    rows = mask[0, 0].tolist()
+    assert rows == [
+        [True, False, False, False, False],
+        [True, True, False, False, False],
+        [True, False, True, False, False],
+        [True, True, False, True, False],
+        [True, False, True, False, True],
+    ]
+
+    # tree_dflash2_enabled guards
+    lm = types.SimpleNamespace(supports_tree_verify=True)
+    dr = types.SimpleNamespace(
+        candidate_selector=object(),
+        config=types.SimpleNamespace(block_size=16),
+    )
+    monkeypatch.setenv("GMLX_DFLASH2_TREE", "1")
+    assert tree_dflash2_enabled(lm, dr) is True
+    monkeypatch.setenv("GMLX_DFLASH2_TREE", "0")
+    assert tree_dflash2_enabled(lm, dr) is False
+    monkeypatch.setenv("GMLX_DFLASH2_TREE", "1")
+    assert tree_dflash2_enabled(types.SimpleNamespace(supports_tree_verify=False), dr) is False
+    assert tree_dflash2_enabled(lm, types.SimpleNamespace(config=dr.config)) is False
+    assert (
+        tree_dflash2_enabled(
+            lm,
+            types.SimpleNamespace(
+                candidate_selector=object(),
+                config=types.SimpleNamespace(block_size=3),
+            ),
+        )
+        is False
+    )
+
+
+def test_build_best_first_tree_parity_and_round():
+    mx.random.seed(11)
+    sel = _TinySelector()
+    sel.hidden_projection.weight = sel.hidden_projection.weight.astype(mx.bfloat16)
+    sel.predecessor_codebook.weight = sel.predecessor_codebook.weight.astype(mx.bfloat16)
+    sel.successor_codebook.weight = sel.successor_codebook.weight.astype(mx.bfloat16)
+    dh = mx.random.normal((6, 32)).astype(mx.bfloat16)
+    dl = mx.random.normal((6, 128)).astype(mx.bfloat16)
+    anc = mx.array([5], dtype=mx.int32)
+    mx.eval(sel.parameters(), dh, dl, anc)
+
+    for skip in (None, (40, 64)):
+        v_eff = 128 if skip is None else 128 - (skip[1] - skip[0])
+        ls = dl[:, :v_eff]
+        cols = mx.argpartition(ls, -8, axis=-1)[..., -8:]
+        unary = mx.take_along_axis(ls, cols, axis=-1)
+        cands = (
+            cols
+            if skip is None
+            else (cols + (cols >= skip[0]).astype(cols.dtype) * (skip[1] - skip[0]))
+        )
+        hp = sel.hidden_projection(dh).astype(unary.dtype)
+        ref_t, ref_p, ref_pr = _tree_walk_numpy(
+            unary,
+            hp,
+            sel.successor_codebook(cands).astype(unary.dtype),
+            sel.predecessor_codebook(anc).astype(unary.dtype),
+            sel.predecessor_codebook(cands[:-1]).astype(unary.dtype),
+            cands,
+            5,
+            4,
+            2,
+            0.001,
+            1.0,
+            0.0,
+        )
+        got_t, got_p, got_pr = build_best_first_tree(
+            sel, dh, ls, anc, skip, max_nodes=5, root_branch=4, deep_branch=2, min_prob=0.001
+        )
+        assert got_t == ref_t
+        assert got_p == ref_p
+        assert max(abs(a - b) for a, b in zip(got_pr, ref_pr)) < 1e-4
+
+        # Also exercise the gathered path (non-nn.Embedding codebooks).
+        gsel = types.SimpleNamespace(
+            top_k=8,
+            score_cap=0.0,
+            hidden_projection=sel.hidden_projection,
+            predecessor_codebook=_QuantizedEmbed(sel.predecessor_codebook.weight),
+            successor_codebook=_QuantizedEmbed(sel.successor_codebook.weight),
+        )
+        gt, gp, gpr = build_best_first_tree(
+            gsel, dh, ls, anc, skip, max_nodes=5, root_branch=4, deep_branch=2, min_prob=0.001
+        )
+        assert gt == ref_t
+        assert gp == ref_p
+        assert max(abs(a - b) for a, b in zip(gpr, ref_pr)) < 1e-4
+
+    # Exercise tree_dflash2_round end-to-end with a mock target and drafter.
+    recorded = {}
+
+    class _MockTarget:
+        def speculative_verify_tree(self, v_inp, v_pars, cache):
+            recorded["v_toks"] = v_inp[0].tolist()
+            recorded["v_pars"] = list(v_pars)
+            return mx.zeros((1, v_inp.shape[1], 32), dtype=mx.bfloat16), ["sink"]
+
+        def speculative_argmax_from_hidden(self, vh):
+            # Force accepting the first drafted child of root when present.
+            vt = recorded["v_toks"]
+            vp = recorded["v_pars"]
+            out = [99] * len(vt)
+            for i in range(1, len(vt)):
+                if vp[i] == 0:
+                    out[0] = vt[i]
+                    break
+            return mx.array([out], dtype=mx.int32)
+
+        def speculative_logits_from_hidden(self, vh):
+            ids = self.speculative_argmax_from_hidden(vh)[0]
+            lg = mx.zeros((1, ids.shape[0], 128), dtype=mx.bfloat16)
+            return lg + mx.eye(128, dtype=mx.bfloat16)[ids][None] * 10.0
+
+        def commit_tree_verify(self, sink, path):
+            recorded["path"] = list(path)
+
+    class _MockDrafter:
+        candidate_selector = sel
+        config = types.SimpleNamespace(block_size=7)
+
+        def _block_tokens(self, anchor, bs, dt):
+            return mx.array([[int(anchor)] + [0] * (bs - 1)], dtype=dt)
+
+        def _draft_hidden(self, blk):
+            return mx.concatenate([dh[:1], dh], axis=0)[None]
+
+        def _draft_logits(self, dh_in):
+            return dl[None], None
+
+        def _captures(self, path_h):
+            return path_h
+
+        def append_context(self, caps):
+            recorded["ctx_len"] = int(caps.shape[1])
+
+        def note_bonus(self, emitted):
+            recorded["emitted"] = [int(emitted)] if isinstance(emitted, int) else list(emitted)
+
+    emitted, nxt = tree_dflash2_round(
+        _MockTarget(), _MockDrafter(), [], 5, max_nodes=5, root_branch=4, deep_branch=2, min_prob=0.001
+    )
+    assert len(emitted) == 2
+    assert emitted[-1] == 99
+    assert nxt == 99
+    assert recorded["path"][0] == 0
+    assert recorded["ctx_len"] == 2
+    assert recorded["emitted"] == emitted
+
+    # Exercise defer_commit, logprobs normalization (accepts_raw_logits=False), and logits_processors.
+    seen_sampler = {}
+    seen_hist = []
+
+    def _logprob_sampler(scores):
+        seen_sampler["dtype"] = scores.dtype
+        seen_sampler["lse"] = float(mx.max(mx.abs(mx.logsumexp(scores, axis=-1))).item())
+        return mx.argmax(scores, axis=-1).reshape(-1, 1)
+
+    def _proc(hist, lr):
+        seen_hist.append(hist.tolist())
+        return lr
+
+    em_d, _, commit_d = tree_dflash2_round(
+        _MockTarget(),
+        _MockDrafter(),
+        [],
+        5,
+        sampler=_logprob_sampler,
+        logits_processors=[_proc],
+        prefix_tokens=[1, 2],
+        temperature=1.0,
+        max_nodes=5,
+        root_branch=4,
+        deep_branch=2,
+        min_prob=0.001,
+        defer_commit=True,
+    )
+    assert seen_sampler["dtype"] == mx.float32
+    assert seen_sampler["lse"] < 1e-4
+    assert seen_hist[0] == [1, 2, 5]
+    commit_d(1)
+    assert recorded["path"] == [0]
+    assert recorded["ctx_len"] == 1
+    assert recorded["emitted"] == em_d[:1]
+
+    # Exercise custom optimal_prefix_len dict missing keys 2 and 16.
+    assert optimal_prefix_len([0.5, 0.3], verify_costs={3: 10.0, 4: 12.0}) in (1, 2)
+
+    # Exercise k=32 (strided TG=256) with non-saturated softcap=2.0 (exact parity)
+    # and large-logit softcap=2.0 (all finite, no NaN -> -inf drop).
+    sel32 = _TinySelector(hidden=32, vocab=128, rank=16, top_k=32)
+    object.__setattr__(sel32, "score_cap", 2.0)
+    sel32.hidden_projection.weight = sel.hidden_projection.weight
+    sel32.predecessor_codebook.weight = sel.predecessor_codebook.weight
+    sel32.successor_codebook.weight = sel.successor_codebook.weight
+    cols32 = mx.argpartition(dl, -32, axis=-1)[..., -32:]
+    u32 = mx.take_along_axis(dl, cols32, axis=-1)
+    hp32 = sel32.hidden_projection(dh).astype(u32.dtype)
+    r32_t, r32_p, r32_pr = _tree_walk_numpy(
+        u32, hp32,
+        sel32.successor_codebook(cols32).astype(u32.dtype),
+        sel32.predecessor_codebook(anc).astype(u32.dtype),
+        sel32.predecessor_codebook(cols32[:-1]).astype(u32.dtype),
+        cols32, 5, 8, 4, 0.001, 1.0, 2.0,
+    )
+    g32_t, g32_p, g32_pr = build_best_first_tree(
+        sel32, dh, dl, anc, None, max_nodes=5, root_branch=8, deep_branch=4, min_prob=0.001
+    )
+    assert g32_t == r32_t
+    assert g32_p == r32_p
+    assert max(abs(a - b) for a, b in zip(g32_pr, r32_pr)) < 1e-4
+
+    dl_big = dl * 100.0
+    gb_t, gb_p, gb_pr = build_best_first_tree(
+        sel32, dh, dl_big, anc, None, max_nodes=5, root_branch=8, deep_branch=4, min_prob=0.001
+    )
+    assert len(gb_t) == 5
+    assert all(p >= -1 for p in gb_p)
+    assert all(pr > 0.0 for pr in gb_pr)
+
+
+def test_wide_residual_readout_and_wire_tap_mode():
+    args = ModelArgs(
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=[0, 1],
+        intermediate_size=64,
+        moe_intermediate_size=0,
+        vocab_size=64,
+        head_dim=16,
+        ssm_n_group=2,
+        ssm_state_size=16,
+        ssm_time_step_rank=2,
+        ssm_inner_size=32,
+        ssm_householder_count=3,
+        ssm_conv_kernel=4,
+        indexer_n_heads=2,
+        indexer_head_dim=16,
+        indexer_top_k=8,
+    )
+    m = NemochonkModel(args)
+    m.hc_head_read = mx.array([0.2, 0.3, 0.5], dtype=mx.float32)
+    m.eval()
+    x = mx.array([[1, 2, 3]], dtype=mx.int32)
+    h_final, taps = m(x, capture_layers=(0, 1), capture_tap_mode="wide_residual_readout")
+    mx.eval(h_final, *taps)
+    assert len(taps) == 2
+    assert taps[0].shape == (1, 3, 32)
+    assert taps[1].shape == (1, 3, 32)
+    # Final layer norm(tap) matches h_final when wide_residual_readout taps layer n_layers - 1.
+    norm_tap = m.norm(taps[1].astype(mx.float32)).astype(h_final.dtype)
+    mx.eval(norm_tap)
+    assert mx.allclose(norm_tap.astype(mx.float32), h_final.astype(mx.float32), atol=1e-2).item()
+
+    # _wire_dflash_capture forwards dflash.tap_mode from meta and rejects invalid values.
+    lm = NemochonkSpecLM.__new__(NemochonkSpecLM)
+    _wire_dflash_capture(lm, [0, 1], meta={"dflash.tap_mode": "wide_residual_readout"})
+    assert lm._dflash_tap_mode == "wide_residual_readout"
+    assert lm._dflash_capture == (0, 1)
+    _wire_dflash_capture(lm, [0, 1], meta={})
+    assert lm._dflash_tap_mode == "block_readout"
+    with pytest.raises(ValueError, match="tap_mode"):
+        lm.set_dflash_capture([0, 1], tap_mode="bad_mode")
+    with pytest.raises(ValueError, match="capture_tap_mode"):
+        m(x, capture_layers=(0,), capture_tap_mode="bad_mode")
+
+    # _wire_dflash_capture supports targets whose set_dflash_capture takes no tap_mode.
+    class _LegacyTarget:
+        def __init__(self):
+            self.ids = None
+
+        def set_dflash_capture(self, layer_ids):
+            self.ids = tuple(layer_ids)
+
+    legacy = _LegacyTarget()
+    _wire_dflash_capture(legacy, [0, 1], meta={"dflash.tap_mode": "block_readout"})
+    assert legacy.ids == (0, 1)
+    with pytest.raises(ValueError, match="does not support"):
+        _wire_dflash_capture(legacy, [0, 1], meta={"dflash.tap_mode": "wide_residual_readout"})
+
+    # speculative_verify_tree rejects invalid parents on host.
+    with pytest.raises(ValueError, match="tree_parents"):
+        lm.speculative_verify_tree(mx.array([[1, 2]], mx.int32), [-1, 1], [])
+    with pytest.raises(ValueError, match="tree_parents"):
+        lm.speculative_verify_tree(mx.array([[1, 2]], mx.int32), [-1, -2], [])
+
+
+def test_gdp_par_and_tree_parity():
+    if os.environ.get("KQUANT_FORCE_CPU") == "1" or not helpers._real_apple_gpu():
+        pytest.skip("requires real Apple GPU")
+    prev = mx.default_device()
+    try:
+        mx.set_default_device(mx.gpu)
+        mx.random.seed(19)
+        H, NT = 2, 6
+        c_all = H * 128 + 3 * H * (128 + 64)
+        xq = mx.random.normal((1, NT, H * 128)).astype(mx.bfloat16) * 0.2
+        xk = mx.random.normal((1, NT, 3 * H * 128)).astype(mx.bfloat16) * 0.2
+        xv = mx.random.normal((1, NT, 3 * H * 64)).astype(mx.bfloat16) * 0.2
+        cs = mx.random.normal((1, 3, c_all)).astype(mx.bfloat16) * 0.1
+        cw = mx.random.normal((c_all, 4, 1)).astype(mx.bfloat16) * 0.1
+        alpha = mx.random.normal((1, NT, H)).astype(mx.bfloat16) * 0.1
+        dt_bias = mx.zeros((H,), dtype=mx.float32)
+        ssm_a = -mx.ones((H,), dtype=mx.float32)
+        b_logit = mx.random.normal((1, NT, 3 * H)).astype(mx.bfloat16) * 0.1
+        gate = mx.random.normal((1, NT, H * 64)).astype(mx.bfloat16) * 0.2
+        ss = mx.random.normal((1, H, 64, 128)).astype(mx.float32) * 0.05
+        sn = mx.ones((H * 64,), dtype=mx.bfloat16)
+        mx.eval(xq, xk, xv, cs, cw, alpha, dt_bias, ssm_a, b_logit, gate, ss, sn)
+
+        y_ref, c_ref, s_ref, m_ref = gdp_decode_fused_block(
+            xq, xk, xv, cs, cw, alpha, dt_bias, ssm_a, b_logit, gate, ss, sn,
+            decay_min=0.0, q_scale=128**-0.5, l2_eps=1e-6, norm_eps=1e-5, num_heads=H,
+            qk_head_dim=128, v_head_dim=64, num_householder=3, conv_kernel=4,
+        )
+        y_par, c_par, s_par, m_par = gdp_par_fused_block(
+            xq, xk, xv, cs, cw, alpha, dt_bias, ssm_a, b_logit, gate, ss, sn,
+            decay_min=0.0, q_scale=128**-0.5, l2_eps=1e-6, norm_eps=1e-5, num_heads=H,
+            save_mid=True,
+        )
+        mx.eval(y_ref, c_ref, s_ref, m_ref, y_par, c_par, s_par, m_par)
+        assert mx.allclose(y_par.astype(mx.float32), y_ref.astype(mx.float32), atol=2e-2).item()
+        assert mx.allclose(c_par.astype(mx.float32), c_ref.astype(mx.float32), atol=1e-3).item()
+        assert mx.allclose(s_par, s_ref, atol=1e-3).item()
+        assert m_par.shape == (NT, 1, H, 64, 128)
+        assert mx.allclose(m_par[: NT - 1], m_ref, atol=1e-3).item()
+        assert mx.allclose(m_par[NT - 1], s_par, atol=1e-3).item()
+
+        parents = mx.array([-1, 0, 0, 1, 2, 4], dtype=mx.int32)
+        y_tr, c_tr, s_tr = gdp_tree_fused_block(
+            xq, xk, xv, cs, cw, alpha, dt_bias, ssm_a, b_logit, gate, ss, sn, parents,
+            decay_min=0.0, q_scale=128**-0.5, l2_eps=1e-6, norm_eps=1e-5, num_heads=H,
+        )
+        y_fb, c_fb, s_fb = gdp_tree_fallback(
+            xq, xk, xv, cs, cw, alpha, dt_bias, ssm_a, b_logit, gate, ss, sn, parents,
+            decay_min=0.0, q_scale=128**-0.5, l2_eps=1e-6, norm_eps=1e-5, num_heads=H,
+        )
+        mx.eval(y_tr, c_tr, s_tr, y_fb, c_fb, s_fb)
+        assert mx.allclose(y_tr.astype(mx.float32), y_fb.astype(mx.float32), atol=2e-2).item()
+        assert mx.allclose(c_tr.astype(mx.float32), c_fb.astype(mx.float32), atol=1e-3).item()
+        assert mx.allclose(s_tr, s_fb, atol=1e-3).item()
+
+        # Also exercise NT=12 (k_step_t16 kernel) and gdp_par_fused_block validation.
+        NT12 = 12
+        xq12 = mx.random.normal((1, NT12, H * 128)).astype(mx.bfloat16) * 0.2
+        xk12 = mx.random.normal((1, NT12, 3 * H * 128)).astype(mx.bfloat16) * 0.2
+        xv12 = mx.random.normal((1, NT12, 3 * H * 64)).astype(mx.bfloat16) * 0.2
+        a12 = mx.random.normal((1, NT12, H)).astype(mx.bfloat16) * 0.1
+        b12 = mx.random.normal((1, NT12, 3 * H)).astype(mx.bfloat16) * 0.1
+        g12 = mx.random.normal((1, NT12, H * 64)).astype(mx.bfloat16) * 0.2
+        p12 = mx.array([-1, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9], dtype=mx.int32)
+        mx.eval(xq12, xk12, xv12, a12, b12, g12, p12)
+        y12, c12, s12 = gdp_tree_fused_block(
+            xq12, xk12, xv12, cs, cw, a12, dt_bias, ssm_a, b12, g12, ss, sn, p12,
+            decay_min=0.0, q_scale=128**-0.5, l2_eps=1e-6, norm_eps=1e-5, num_heads=H,
+        )
+        y12_fb, c12_fb, s12_fb = gdp_tree_fallback(
+            xq12, xk12, xv12, cs, cw, a12, dt_bias, ssm_a, b12, g12, ss, sn, p12,
+            decay_min=0.0, q_scale=128**-0.5, l2_eps=1e-6, norm_eps=1e-5, num_heads=H,
+        )
+        mx.eval(y12, c12, s12, y12_fb, c12_fb, s12_fb)
+        assert mx.allclose(y12.astype(mx.float32), y12_fb.astype(mx.float32), atol=2e-2).item()
+        assert mx.allclose(c12.astype(mx.float32), c12_fb.astype(mx.float32), atol=1e-3).item()
+        assert mx.allclose(s12, s12_fb, atol=1e-3).item()
+
+        with pytest.raises(ValueError, match="gdp_par_fused_block"):
+            gdp_par_fused_block(
+                mx.zeros((1, 17, H * 128), mx.bfloat16), xk, xv, cs, cw, alpha, dt_bias, ssm_a,
+                b_logit, gate, ss, sn, decay_min=0.0, q_scale=128**-0.5, l2_eps=1e-6,
+                norm_eps=1e-5, num_heads=H,
+            )
+    finally:
+        mx.set_default_device(prev)
+
+
+def test_sparse_mqa_tree_attend_and_commit():
+    args = ModelArgs(
+        hidden_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        intermediate_size=128,
+        moe_intermediate_size=0,
+        vocab_size=64,
+        head_dim=32,
+        indexer_n_heads=2,
+        indexer_head_dim=32,
+        indexer_top_k=16,
+    )
+    attn = NemochonkSparseMQA(args)
+    attn.eval()
+    for p_len in (0, 8, 24):
+        c_tree = NemochonkAttnCache()
+        c_path = NemochonkAttnCache()
+        if p_len > 0:
+            xp = mx.random.normal((1, p_len, 64), key=mx.random.key(p_len + 1), dtype=mx.bfloat16) * 0.2
+            o1 = attn(xp, cache=c_tree)
+            o2 = attn(xp, cache=c_path)
+            mx.eval(o1, o2)
+        parents = [-1, 0, 0, 1, 2]
+        xt = mx.random.normal((1, 5, 64), key=mx.random.key(p_len + 50), dtype=mx.bfloat16) * 0.2
+        anc = build_tree_anc_mask(parents)
+        sink: list = []
+        y_tree = attn(xt, cache=c_tree, tree_parents=mx.array(parents, mx.int32), tree_anc_mask=anc, ssm_verify_sink=sink)
+        path = [0, 2, 4]
+        commit_tree_verify_sink(sink, path)
+        x_path = mx.take(xt, mx.array(path, dtype=mx.int32), axis=1)
+        y_path = attn(x_path, cache=c_path)
+        mx.eval(y_tree, y_path)
+        y_tree_sel = mx.take(y_tree, mx.array(path, dtype=mx.int32), axis=1)
+        mx.eval(y_tree_sel)
+        if p_len <= args.indexer_top_k:
+            assert mx.allclose(y_tree_sel.astype(mx.float32), y_path.astype(mx.float32), atol=2e-2).item()
+        else:
+            # In sparse mode _tree_attend keeps top_k prefix keys plus live tree ancestors.
+            assert y_tree_sel.shape == y_path.shape
+            assert bool(mx.all(mx.isfinite(y_tree_sel)).item())
+            assert mx.allclose(y_tree_sel.astype(mx.float32), y_path.astype(mx.float32), atol=5e-2).item()
+        assert c_tree.offset == c_path.offset == p_len + len(path)

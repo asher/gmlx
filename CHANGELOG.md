@@ -34,6 +34,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for faster sampled speculative decoding.
 - Opt-in 8-bit DeepSeek-V4.1 indexer key pool storage via
   `GMLX_DS41_INDEXER_KV_Q8=1`.
+- Tree-DFlash2 best-first speculative decoding for NemoChonk (`GMLX_DFLASH2_TREE`,
+  parallel and tree GDP kernels, direct codebook walk, and `wide_residual_readout`
+  tap mode for Flash-422B DFlash2 drafters via `convert_dflash2.py --tap-mode`).
 
 ### Changed
 
@@ -44,6 +47,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - DeepSeek-V4.1 prefill, single-stream decode, batched decode (up to 8
   requests) and DSpark speculation run faster across prompt lengths.
 - Sampled speculative decoding adapts draft sharpness to target sampling
+- NemoChonk streaming MoE keeps `gather_mix` and `gather_qmm_seg` off when an
+  expert stack is pinned to CPU streaming (`--stream-experts`), and switches
+  from gathered matvec to sorted `gather_qmm` at 88 or more expert-token pairs.
   temperature across all drafter families and runs faster on wide vocabularies
   in `gmlx serve`, `gmlx chat`, and `gmlx run`.
 - Llama 3 class models (head dim 128, grouped-query attention) decode faster

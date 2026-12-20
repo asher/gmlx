@@ -2105,6 +2105,66 @@ def _owned_decode_rounds(
     drafter.set_shared_kv(shared_kv, kv_offset,
                           position=_mtp_draft_position(kv_offset), kv_valid_len=kv_offset)
 
+    from .tree_dflash2 import tree_dflash2_enabled, tree_dflash2_round
+
+    if (
+        tree_dflash2_enabled(lm, drafter)
+        and row_procs is None
+        and not want_lp
+        and thinking_hook is None
+        and rope_deltas is None
+        and (draft_block_size is None or int(draft_block_size) >= 4)
+        and sidecar_ctx is None
+    ):
+        _t_max = min(
+            int(os.environ.get("GMLX_DFLASH2_TREE_MAX_NODES", "15")),
+            int(drafter.config.block_size) - 1,
+            (int(draft_block_size) - 1) if draft_block_size is not None else 15,
+        )
+        _t_rb = int(os.environ.get("GMLX_DFLASH2_TREE_ROOT", "8"))
+        _t_db = int(os.environ.get("GMLX_DFLASH2_TREE_DEEP", "4"))
+        _t_mp = float(os.environ.get("GMLX_DFLASH2_TREE_MIN_PROB", "0.01"))
+        _t_cal = float(os.environ.get("GMLX_DFLASH2_TREE_CAL", "1.0"))
+        _t_cfg = _stoch_draft_cfg(sampler) if not greedy else None
+        _t_temp = 0.0 if greedy else float(_t_cfg[0] if _t_cfg else 1.0)
+        _t_anchor = int(b)
+        while emitted < max_tokens:
+            if round_keys is not None:
+                round_keys.take(emitted)
+            try:
+                with mx.stream(generation_stream), lora_rows.published([row_uid]):
+                    _t_toks, _t_anchor, _t_commit = tree_dflash2_round(
+                        lm,
+                        drafter,
+                        prompt_cache,
+                        _t_anchor,
+                        sampler=None if greedy else sampler,
+                        temperature=_t_temp,
+                        max_nodes=_t_max,
+                        root_branch=_t_rb,
+                        deep_branch=_t_db,
+                        min_prob=_t_mp,
+                        cal=_t_cal,
+                        defer_commit=True,
+                    )
+            finally:
+                if round_keys is not None:
+                    round_keys.give()
+            _t_chunk = _t_toks[: max_tokens - emitted]
+            _t_n = len(_t_chunk)
+            _t_yielded = 0
+            try:
+                for _t_j, _t_tok in enumerate(_t_chunk):
+                    if round_pos is not None:
+                        round_pos[:] = [_t_j, _t_n]
+                    emitted += 1
+                    _t_yielded += 1
+                    yield _t_tok
+            finally:
+                with mx.stream(generation_stream), lora_rows.published([row_uid]):
+                    _t_commit(_t_yielded)
+        return
+
     _accept_fn = getattr(drafter, "accept_verified_tokens", None)
     _has_accept = callable(_accept_fn)
     _rollback_fn = getattr(lm, "rollback_speculative_cache", None)

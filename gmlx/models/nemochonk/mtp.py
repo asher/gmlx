@@ -159,17 +159,61 @@ def _attn_leaves(prompt_cache: List[Any], sink_ids: set[int]) -> List[Any]:
     return leaves
 
 
+def build_tree_anc_mask(parents: List[int]) -> mx.array:
+    """Boolean ancestor matrix ``[1, 1, T, T]`` where ``[i, j]`` is True iff
+    ``j`` is an ancestor of ``i`` or ``j == i``."""
+    n = len(parents)
+    rows = []
+    for i in range(n):
+        row = [False] * n
+        cur = i
+        while cur >= 0:
+            row[cur] = True
+            cur = int(parents[cur])
+        rows.append(row)
+    return mx.array(rows, dtype=mx.bool_).reshape(1, 1, n, n)
+
+
+def commit_tree_verify_sink(sink: list, accept_path: List[int]) -> None:
+    """Commit the accepted path ``[0, n1, ..., n_{L-1}]`` into GDP and DSA caches."""
+    if not accept_path:
+        return
+    last = int(accept_path[-1])
+    path_idx = mx.array(accept_path, dtype=mx.int32)
+    n_acc = len(accept_path)
+    for entry in sink:
+        kind = entry.get("kind")
+        cache = entry["cache"]
+        if kind == "gdp":
+            cache[0] = entry["conv_tree"][:, last, :, :]
+            cache[1] = entry["ssm_tree"][:, last, :, :, :]
+            cache.advance(n_acc)
+        elif kind == "dsa":
+            k_acc = mx.take(entry["k"], path_idx, axis=2)
+            v_acc = mx.take(entry["v"], path_idx, axis=2)
+            ik_acc = mx.take(entry["ik"], path_idx, axis=1)
+            cache.append(k_acc, v_acc, ik_acc)
+
+
 class NemochonkSpecHooks:
     """Speculative target hooks shared by ``NemochonkSpecLM`` and ``vlm_model.LanguageModel``."""
 
     spec_rollback_width = 16
     speculative_rollback_repeatable = True
+    supports_tree_verify = True
     _dflash_capture: Optional[tuple] = None
+    _dflash_tap_mode: str = "block_readout"
 
-    def set_dflash_capture(self, layer_ids) -> None:
+    def set_dflash_capture(self, layer_ids, tap_mode: str = "block_readout") -> None:
+        if tap_mode not in ("block_readout", "wide_residual_readout"):
+            raise ValueError(
+                f"nemochonk unsupported DFlash tap_mode {tap_mode!r}; "
+                "expected 'block_readout' or 'wide_residual_readout'"
+            )
         object.__setattr__(
             self, "_dflash_capture", tuple(int(i) for i in layer_ids) or None
         )
+        object.__setattr__(self, "_dflash_tap_mode", str(tap_mode))
 
     def _dflash_pack(self, h: mx.array, captures) -> mx.array:
         return mx.concatenate([h, *captures], axis=-1)
@@ -201,12 +245,51 @@ class NemochonkSpecHooks:
                 cache=prompt_cache,
                 ssm_verify_sink=sink,
                 capture_layers=self._dflash_capture,
+                capture_tap_mode=self._dflash_tap_mode,
             )
             return self._dflash_pack(hidden, caps), {}, sink
         hidden = self.model(
             verify_input, cache=prompt_cache, ssm_verify_sink=sink
         )
         return hidden, {}, sink
+
+    def speculative_verify_tree(
+        self,
+        verify_input: mx.array,
+        tree_parents: List[int],
+        prompt_cache,
+        tree_anc_mask: Optional[mx.array] = None,
+    ):
+        sink: list = []
+        for idx, par in enumerate(tree_parents):
+            if par < -1 or par >= idx:
+                raise ValueError(
+                    f"nemochonk tree_parents[{idx}]={par} out of range [-1, {idx - 1}]"
+                )
+        par_arr = mx.array(tree_parents, dtype=mx.int32)
+        anc = tree_anc_mask if tree_anc_mask is not None else build_tree_anc_mask(tree_parents)
+        if self._dflash_capture is not None:
+            hidden, caps = self.model(
+                verify_input,
+                cache=prompt_cache,
+                ssm_verify_sink=sink,
+                capture_layers=self._dflash_capture,
+                capture_tap_mode=self._dflash_tap_mode,
+                tree_parents=par_arr,
+                tree_anc_mask=anc,
+            )
+            return self._dflash_pack(hidden, caps), sink
+        hidden = self.model(
+            verify_input,
+            cache=prompt_cache,
+            ssm_verify_sink=sink,
+            tree_parents=par_arr,
+            tree_anc_mask=anc,
+        )
+        return hidden, sink
+
+    def commit_tree_verify(self, sink: list, accept_path: List[int]) -> None:
+        commit_tree_verify_sink(sink, accept_path)
 
     def rollback_speculative_cache(
         self, prompt_cache, gdn_states, accepted, block_size: int
@@ -263,6 +346,7 @@ class NemochonkSpecLM(NemochonkSpecHooks, nc.Model):
                 cache=cache,
                 input_embeddings=inputs_embeds,
                 capture_layers=self._dflash_capture,
+                capture_tap_mode=self._dflash_tap_mode,
             )
             logits = None if skip_logits else self._head(out)
             return _SpecOutput(

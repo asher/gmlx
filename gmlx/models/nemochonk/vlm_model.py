@@ -201,6 +201,7 @@ class LanguageModel(NemochonkSpecHooks, nn.Module):
                 cache=cache,
                 input_embeddings=inputs_embeds,
                 capture_layers=self._dflash_capture,
+                capture_tap_mode=self._dflash_tap_mode,
             )
             logits = None if skip_logits else self._head(out)
             return _SpecOutput(

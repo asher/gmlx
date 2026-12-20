@@ -1856,7 +1856,7 @@ def _dspark_head_keys(draft_gguf_path: str, meta: dict, arrays: dict,
     return rank, confidence, snr_range, anchor
 
 
-def _wire_dflash_capture(target, layer_ids) -> None:
+def _wire_dflash_capture(target, layer_ids, meta: dict | None = None) -> None:
     """Arm the target's packed-hidden capture for ``layer_ids``."""
     lm = getattr(target, "language_model", target)
     if not callable(getattr(lm, "set_dflash_capture", None)):
@@ -1865,7 +1865,25 @@ def _wire_dflash_capture(target, layer_ids) -> None:
             "(muse_glimmer, gemma4, owned qwen3_5, ricursive, inkling2, "
             f"qwen4_exp); got {type(lm).__name__}"
         )
-    lm.set_dflash_capture(layer_ids)
+    tap_mode = None
+    if meta is not None and meta.get("dflash.tap_mode") is not None:
+        from gmlx.load.gguf_meta import read_string
+
+        tap_mode = read_string(meta, "dflash.tap_mode")
+    if tap_mode is not None:
+        import inspect
+
+        if "tap_mode" in inspect.signature(lm.set_dflash_capture).parameters:
+            lm.set_dflash_capture(layer_ids, tap_mode=tap_mode)
+        elif tap_mode != "block_readout":
+            raise ValueError(
+                f"{type(lm).__name__}.set_dflash_capture does not support "
+                f"dflash.tap_mode={tap_mode!r}"
+            )
+        else:
+            lm.set_dflash_capture(layer_ids)
+    else:
+        lm.set_dflash_capture(layer_ids)
 
 
 def _load_plain_dflash_drafter(
@@ -1912,7 +1930,7 @@ def _load_plain_dflash_drafter(
         active_before=active_before,
     )
     drafter.bind(target)
-    _wire_dflash_capture(target, layer_ids)
+    _wire_dflash_capture(target, layer_ids, meta=meta)
 
     from .drafter_protocol import validate_drafter
 
@@ -2053,7 +2071,7 @@ def _load_dflash2_drafter(
         log(f"[mtp] drafter layers re-encoded in {_dd._LAYER_CODEC}: "
             f"{nbytes / 2**20:.1f} MiB")
     drafter.bind(target)
-    _wire_dflash_capture(target, layer_ids)
+    _wire_dflash_capture(target, layer_ids, meta=meta)
     drafter.row_floor = _dflash2_row_floor(target_config_dict.get("model_type"))
 
     from .drafter_protocol import validate_drafter
@@ -2109,7 +2127,7 @@ def _load_dflash_dspark_drafter(
         active_before=active_before,
     )
     drafter.bind(target)
-    _wire_dflash_capture(target, layer_ids)
+    _wire_dflash_capture(target, layer_ids, meta=meta)
 
     from .drafter_protocol import validate_drafter
 
@@ -2168,7 +2186,7 @@ def _load_inkling2_dspark_drafter(
                    "markov_w2.bias"),
     )
     drafter.bind(target)
-    _wire_dflash_capture(target, layer_ids)
+    _wire_dflash_capture(target, layer_ids, meta=meta)
 
     from .drafter_protocol import validate_drafter
 
@@ -2222,7 +2240,7 @@ def _load_lilicorr_drafter(
         fp32_keep=("lilicorr.",),
     )
     drafter.bind(target)
-    _wire_dflash_capture(target, layer_ids)
+    _wire_dflash_capture(target, layer_ids, meta=meta)
 
     from .drafter_protocol import validate_drafter
 

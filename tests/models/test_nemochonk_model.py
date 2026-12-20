@@ -1385,7 +1385,7 @@ def test_nemochonk_skinny_linear_router_and_switch_guards(monkeypatch):
     sw.fc2.weight, sw.fc2.scales = w2_q, s2_q
     sw.eval()
 
-    for t_rows in (4, 24):  # 4*8=32 (<192) and 24*8=192 (>=192)
+    for t_rows in (4, 14, 24):  # 4*8=32 (<88), 14*8=112 ([88,192)), 24*8=192 (>=192)
         sx = mx.random.normal((1, t_rows, 32), key=mx.random.key(29), dtype=mx.bfloat16)
         s_idx = mx.broadcast_to(mx.arange(8, dtype=mx.uint32)[None, None, :], (1, t_rows, 8))
         s_sc = mx.full((1, t_rows, 8), 0.125, dtype=mx.float32)
@@ -1419,7 +1419,7 @@ def test_nemochonk_skinny_linear_router_and_switch_guards(monkeypatch):
                 mx.eval(gi_ref, gs_ref, gi_got, gs_got)
                 assert set(gi_ref[0, 0].tolist()) == set(gi_got[0, 0].tolist())
                 assert abs(float(gs_ref[0, 0].sum().item()) - float(gs_got[0, 0].sum().item())) < 1e-2
-            for t_rows in (4, 24):
+            for t_rows in (4, 14, 24):
                 sx_g = mx.random.normal((1, t_rows, 32), key=mx.random.key(41 + t_rows), dtype=mx.bfloat16)
                 si_g = mx.broadcast_to(mx.arange(8, dtype=mx.uint32)[None, None, :], (1, t_rows, 8))
                 sc_g = mx.full((1, t_rows, 8), 0.125, dtype=mx.float32)
@@ -1430,6 +1430,28 @@ def test_nemochonk_skinny_linear_router_and_switch_guards(monkeypatch):
                 yg_slow = sw(sx_g, si_g, sc_g)
                 mx.eval(yg_fast, yg_slow)
                 assert mx.allclose(yg_fast.astype(mx.float32), yg_slow.astype(mx.float32), atol=3e-2).item()
+
+            # Verify sorted gather_mix / gather_qmm_seg stay off when _kq_cpu_only is set.
+            from gmlx.models.nemochonk import model as _m
+            sx_big = mx.random.normal((1, 24, 32), key=mx.random.key(77), dtype=mx.bfloat16)
+            si_big = mx.broadcast_to(mx.arange(8, dtype=mx.uint32)[None, None, :], (1, 24, 8))
+            sc_big = mx.full((1, 24, 8), 0.125, dtype=mx.float32)
+            called = {"sorted": False}
+            orig_sorted = _m._sorted_rows
+            def spy_sorted(*args, **kwargs):
+                called["sorted"] = True
+                return orig_sorted(*args, **kwargs)
+            monkeypatch.setenv("GMLX_FUSED_MOE", "1")
+            monkeypatch.setenv("GMLX_MOE_MIX_PREFILL", "1")
+            monkeypatch.setattr(_m, "_sorted_rows", spy_sorted)
+            sw._kq_cpu_only = True
+            try:
+                y_cpu_flag = sw(sx_big, si_big, sc_big)
+                mx.eval(y_cpu_flag)
+            finally:
+                delattr(sw, "_kq_cpu_only")
+            monkeypatch.setattr(_m, "_sorted_rows", orig_sorted)
+            assert called["sorted"] is False
 
             # Fast-path guards on NemochonkSwitchMLP._fast_qmv_ok: _kq_cpu_only,
             # _kq_lora, _kq_arena_rows, _gmlx_site_name, out_scale, training.
