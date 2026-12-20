@@ -3642,12 +3642,50 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
 
         signal.signal(signal.SIGHUP, _ignore_sighup)
     if reload_fn is not None:
-        def _on_sighup(_sig, _frame):
+        import asyncio as _asyncio
+
+        sighup_tasks: set = set()
+        sighup_running = False
+        sighup_again = False
+
+        def _run_sighup_reload():
             try:
                 print(f"[server] SIGHUP config reload: {reload_fn() or {}}", flush=True)
             except Exception as exc:
                 print(f"[server] SIGHUP config reload failed: {exc}",
                       file=sys.stderr, flush=True)
+
+        async def _sighup_task():
+            nonlocal sighup_running, sighup_again
+            try:
+                while True:
+                    sighup_again = False
+                    await _asyncio.to_thread(_run_sighup_reload)
+                    if not sighup_again:
+                        break
+            finally:
+                sighup_running = False
+
+        def _schedule_sighup():
+            nonlocal sighup_running, sighup_again
+            if sighup_running:
+                sighup_again = True
+                return
+            sighup_running = True
+            task = _asyncio.get_running_loop().create_task(_sighup_task())
+            sighup_tasks.add(task)
+            task.add_done_callback(sighup_tasks.discard)
+
+        def _on_sighup(_sig, _frame):
+            try:
+                running_loop = _asyncio.get_running_loop()
+            except RuntimeError:
+                _run_sighup_reload()
+                return
+            try:
+                running_loop.call_soon_threadsafe(_schedule_sighup)
+            except RuntimeError:
+                pass
 
         if hasattr(signal, "SIGHUP"):
             signal.signal(signal.SIGHUP, _on_sighup)

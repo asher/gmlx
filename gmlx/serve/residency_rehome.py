@@ -226,12 +226,15 @@ class _Rehome:
                 del self._rehome_runs[key]
         run.done.set()
 
-    def _cancel_rehomes(self, model_path=None) -> bool:
+    def _cancel_rehomes(self, model_path=None, *, skip_keys=()) -> bool:
         """Under _lock: mark any active re-homes (matching ``model_path``,
         or all when None) cancelled so an explicit unload or clear is not
-        undone by an in-flight re-home."""
+        undone by an in-flight re-home. Re-homes whose key is in ``skip_keys``
+        (kept as busy by ``clear``) stay active."""
         hit = False
-        for run in self._rehome_runs.values():
+        for key, run in self._rehome_runs.items():
+            if key in skip_keys:
+                continue
             if model_path is None or run.entry.model_path == model_path:
                 run.cancelled = True
                 hit = True
@@ -394,7 +397,7 @@ class _Rehome:
                     return True
             with self._lock:
                 if (run.retained_holds and not run.cancelled
-                        and got in self._entries.values()):
+                        and any(e is got for e in self._entries.values())):
                     self._transfer_retained_holds(run.retained_holds, got)
                     run.retained_holds = []
                 if got.split is None:

@@ -302,6 +302,8 @@ class _Entry:
     # prefix entries cloned from them, until each runs as a request's
     # cache, which its KV room prices.
     snapshot_bytes: int = 0
+    # Links currently attaching to this segment between acquire and segment_link.
+    attaching: int = 0
     # Being freed: a segment for a load of this Mac's, or a split entry
     # whose follower drains its segment. An acquire never returns one.
     draining: bool = False

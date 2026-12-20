@@ -93,7 +93,7 @@ _KEYS_NOTE = threading.local()
 _RECHECK_LOCK = threading.RLock()
 # Synchronizes _NODE publication with stop_cluster() so a lifespan shutdown
 # cancelling an in-flight to_thread(_start) stops the node instead of leaking it.
-_NODE_LOCK = threading.Lock()
+_NODE_LOCK = threading.RLock()
 _START_GEN = 0
 _LIFESPAN_GEN = threading.local()
 # Signaled once cluster startup finishes or is skipped; starts set so
@@ -426,6 +426,7 @@ def stop_cluster() -> None:
     with _NODE_LOCK:
         _START_GEN += 1
         node, _NODE = _NODE, None
+    _READY.set()
     if node is not None:
         node.stop()
 

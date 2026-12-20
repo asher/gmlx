@@ -737,3 +737,21 @@ def test_a_parse_prices_against_the_figure_read_in_its_turn(monkeypatch):
         asyncio.run(bi.read_json(_json_request(body)))
     assert e.value.status == 413
     assert bi.held_bytes() == 0
+
+
+def test_body_hold_admit_rolls_back_pool_body_bytes_on_snapshot_room_error(
+        monkeypatch):
+    """If _snapshot_room raises during BodyHold.admit, _tell_pool must be
+    rolled back to the previous held total so pool._body_bytes does not leak."""
+    told: list[int] = []
+    monkeypatch.setattr(bi, "_tell_pool", told.append)
+    monkeypatch.setattr(
+        bi, "_snapshot_room",
+        lambda _n: (_ for _ in ()).throw(RuntimeError("snapshot boom")),
+    )
+    hold = bi.BodyHold()
+    with pytest.raises(RuntimeError, match="snapshot boom"):
+        hold.admit(1024, 4096, lambda: RuntimeError("over"))
+    assert told == [1024, 0]
+    assert bi.held_bytes() == 0
+    assert hold.n == 0

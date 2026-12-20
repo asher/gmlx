@@ -574,6 +574,7 @@ class _PoolCore:
                     except BaseException:
                         with self._lock:
                             self._building = 0
+                            self._building_key = None
                             self._loading = None
                             self._publish()
                         raise
@@ -630,6 +631,7 @@ class _PoolCore:
                             entry.lora = lora
                             self._entries[cache_key] = entry
                             self._building = 0
+                            self._building_key = None
                             self._loading = None
                             inserted = True
                             self._touch(entry)
@@ -645,6 +647,7 @@ class _PoolCore:
                     if not inserted:
                         with self._lock:
                             self._building = 0
+                            self._building_key = None
                             self._loading = None
                             self._publish()
         # Without a byte budget, only the count cap evicts.
@@ -847,15 +850,18 @@ class _PoolCore:
         with self._teardown_window(released):
             try:
                 with self._lock:
+                    kept_keys = set()
                     for entry in list(self._entries.values()):
                         if self._live_count(entry, ignore_retained) > 0:
+                            kept_keys.add(entry.cache_key)
                             loadlog.verbose_print(
                                 f"[residency] unload skipping busy model "
                                 f"{os.path.basename(str(entry.model_path))} "
                                 f"({entry.busy} in-flight)")
                             continue
                         self._detach(entry, torn)
-                    cancelled = self._cancel_rehomes()
+                    cancelled = self._cancel_rehomes(
+                        skip_keys=() if ignore_retained else kept_keys)
                     cleared = bool(torn) or cancelled
                     self._publish()
             finally:
@@ -973,7 +979,7 @@ class _PoolCore:
             if path is not None and str(entry.model_path) != str(path):
                 return "skip", None, None
             if only_evicted:
-                if entry in self._entries.values():
+                if any(e is entry for e in self._entries.values()):
                     return "skip", None, None
                 if any(not r.cancelled and hold in r.retained_holds
                        for r in self._rehome_runs.values()):
@@ -1436,7 +1442,9 @@ class _PoolCore:
         ``extra``, taking the landed peer snapshots first, then victims
         in its order. Evicts nothing."""
         cap = self._budget
-        if not cap and extra > 0 and self._segment_reserve() > 0:
+        if not cap and extra > 0 and (
+            self._segment_reserve() > 0 or self._drains_hold() > 0
+        ):
             from gmlx.cluster.placement import local_room_bytes
 
             cap = local_room_bytes()
@@ -1512,8 +1520,10 @@ class _PoolCore:
                 self._detach(v, torn)
             return True
         cap = self._budget
-        if not cap and extra > 0 and self._segment_reserve() > 0:
-            # When budget_gb is 0 and a segment load reserves cluster.reserve_gb,
+        if not cap and extra > 0 and (
+            self._segment_reserve() > 0 or self._drains_hold() > 0
+        ):
+            # When budget_gb is 0 and a segment load carries reserve or drain holds,
             # evict idle models and snapshots against local_room_bytes() to match
             # _segment_room and _segment_over_capacity.
             from gmlx.cluster.placement import local_room_bytes

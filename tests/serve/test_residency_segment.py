@@ -968,3 +968,51 @@ def test_shared_segment_source_key_entries_are_counted_and_shed_together(monkeyp
         pd.forget_untracked_weights(s2.cache_key)
 
 
+def test_building_key_cleared_when_building_resets_and_during_segment_kv_bytes(
+        monkeypatch):
+    """Clearing _building or growing segment_kv_bytes must clear _building_key
+    so an earlier cold-load key is never treated as the active build."""
+    _, pool, _ = make_pool(64, {"/cold.gguf": 4})
+    entry = pool.acquire("/cold.gguf", None, "auto")
+    pool.release(entry)
+    assert pool.evict("/cold.gguf") is True
+    with pool._lock:
+        assert pool._building == 0
+        assert pool._building_key is None
+        pool._building_key = entry.cache_key
+        pool._drain_keys = {entry.cache_key: 10 * GB}
+        pool._drain_held = 10 * GB
+
+    seg_h = SimpleNamespace(spec=SimpleNamespace(weight_bytes=2 * GB, kv_bytes=1 * GB),
+                            cache_bytes=0, live=0, stopped=False, stop=lambda: None)
+    seg = pool._new_entry(
+        ("/s.gguf", None, SEGMENT_KIND, 0, 2, "fp16"), "/s.gguf", 3 * GB, None,
+        kind=SEGMENT_KIND, segment=seg_h,
+    )
+    with pool._lock:
+        pool._entries[seg.cache_key] = seg
+        pool._publish()
+
+    seen: list[tuple[int, object, bool, int]] = []
+    real_gate = pool._gate
+
+    def spy_gate(nbytes, path):
+        with pool._lock:
+            seen.append((
+                pool._building,
+                pool._building_key,
+                pool._builds(entry.cache_key),
+                pool._drains_hold(),
+            ))
+        return real_gate(nbytes, path)
+
+    monkeypatch.setattr(pool, "_gate", spy_gate)
+    pool.segment_kv_bytes(seg, 5 * GB)
+    assert seen == [(4 * GB, None, False, 10 * GB)]
+    with pool._lock:
+        assert pool._building == 0
+        assert pool._building_key is None
+        pool._drain_keys.pop(entry.cache_key, None)
+        pool._drain_held = 0
+
+

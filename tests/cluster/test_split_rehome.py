@@ -1834,3 +1834,74 @@ def test_close_splits_during_rehome_learn_claims_and_closes_kept_split(
     finally:
         m.alpha.close()
         m.beta.close()
+
+
+def test_entry_membership_checks_use_identity_not_value_equality():
+    """take_retained_hold and re-home residency checks must use object identity
+    so two _Entry records with identical keys and MLX arrays never raise
+    ValueError on dataclass __eq__."""
+    import mlx.core as mx
+
+    from gmlx.serve.residency import _BusyHold
+    from test_residency import GB, make_pool
+
+    _, pool, _ = make_pool(32, {"/a.gguf": 4})
+    arr = mx.zeros((2, 2))
+    e1 = pool._new_entry(("a", "/a.gguf"), "/a.gguf", 4 * GB, None)
+    e2 = pool._new_entry(("a", "/a.gguf"), "/a.gguf", 4 * GB, None)
+    e1.model_cache = [arr]
+    e2.model_cache = [arr]
+    hold = _BusyHold(pool, e1)
+    pool.mark_retained(hold)
+    with pool._lock:
+        pool._entries[e2.cache_key] = e2
+    # e1 is evicted (e2 replaced it at the same cache_key); identity check must
+    # recognize e1 as not resident without invoking dataclass value equality.
+    action, taken_entry, _end = pool.take_retained_hold(hold, only_evicted=True)
+    assert action == "release" and taken_entry is e1
+
+
+def test_clear_keeps_rehome_active_when_replacement_entry_is_busy(
+        make_node, gguf, monkeypatch):
+    """If pool.clear(ignore_retained=False) runs after re-home acquire inserts
+    the busy replacement entry got, clear skips got and must not cancel got's
+    re-home run or drop its preload holds."""
+    from gmlx.serve.patches import routes as patch_routes
+    from gmlx.serve.residency import _BusyHold
+
+    m = _macs(make_node, gguf, monkeypatch)
+    saved_holds = list(patch_routes._PRELOAD_HOLDS)
+    patch_routes._PRELOAD_HOLDS.clear()
+    try:
+        entry = m.alpha.pool.acquire(m.path, None, "auto", build_spec=Spec(cluster=PINNED))
+        assert entry.split is not None
+        hold = _BusyHold(m.alpha.pool, entry)
+        with patch_routes._PRELOAD_HOLDS_LOCK:
+            patch_routes._PRELOAD_HOLDS.append(hold)
+        m.alpha.pool.mark_retained(hold)
+
+        m.short["now"] = False
+        m.clock[0] += IDLE + 1.0
+        real_acquire = m.alpha.pool.acquire
+        cleared = [False]
+
+        def clear_after_acquire(path, *a, **kw):
+            got = real_acquire(path, *a, **kw)
+            if not cleared[0] and rehoming.get() is not None:
+                cleared[0] = True
+                assert m.alpha.pool.clear(ignore_retained=False) is False
+            return got
+
+        monkeypatch.setattr(m.alpha.pool, "acquire", clear_after_acquire)
+        assert m.alpha.pool.rehome_idle() == [m.path]
+        assert cleared[0]
+        whole = split_entry(m.alpha, m.path)
+        assert whole is not None and whole is not entry and whole.split is None
+        assert whole.busy == 1 and whole.retained == 1
+        assert hold._entry is whole
+        assert hold in patch_routes._PRELOAD_HOLDS
+    finally:
+        with patch_routes._PRELOAD_HOLDS_LOCK:
+            patch_routes._PRELOAD_HOLDS[:] = saved_holds
+        m.alpha.close()
+        m.beta.close()

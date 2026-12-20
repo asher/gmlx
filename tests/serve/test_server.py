@@ -2637,7 +2637,9 @@ def _stub_serving_stack(monkeypatch):
     monkeypatch.setattr(signal, "signal", on_signal)
     # The boot stamp writes the runfile of the port, which can be the
     # runfile of a real server on 127.0.0.1:8080.
+    import gmlx.cluster as cluster_mod
     import gmlx.serve.lifecycle as lifecycle_mod
+    monkeypatch.setattr(cluster_mod, "_server_env", cluster_mod._server_env)
     monkeypatch.setattr(lifecycle_mod, "stamp_run",
                         lambda host, port, **kw: calls.__setitem__("stamp", (host, port, kw)))
     return calls
@@ -2926,6 +2928,72 @@ def test_serve_sighup_triggers_reload_fn(monkeypatch, capsys):
     assert reloads == [1]
     out = capsys.readouterr().out
     assert "SIGHUP config reload" in out and "kill -HUP" in out
+
+
+def test_serve_sighup_defers_off_running_loop_without_deadlock(monkeypatch):
+    """When an asyncio loop is running, SIGHUP must schedule reload_fn onto a
+    worker thread instead of running inline in signal context, so holding a
+    non-reentrant lock on the main thread cannot deadlock, and repeated SIGHUPs
+    coalesce into one follow-up pass."""
+    import asyncio
+    import signal as signal_mod
+    import threading
+
+    calls = _stub_serving_stack(monkeypatch)
+    main_tid = threading.get_ident()
+    release_first = threading.Event()
+    threads: list[int] = []
+    loop_box: dict = {}
+
+    def reload_fn():
+        threads.append(threading.get_ident())
+        if len(threads) == 1:
+            loop_box["loop"].call_soon_threadsafe(loop_box["first"].set)
+            assert release_first.wait(5)
+        elif len(threads) == 2:
+            loop_box["loop"].call_soon_threadsafe(loop_box["second"].set)
+        return {"models": len(threads)}
+
+    assert srv._serve(_one_model_cfg(), _ns(), reload_fn) == 0
+    num, handler = calls["signal"]
+    assert num == signal_mod.SIGHUP
+
+    async def drive():
+        loop = asyncio.get_running_loop()
+        first = asyncio.Event()
+        second = asyncio.Event()
+        loop_box.update(loop=loop, first=first, second=second)
+        lock = threading.Lock()
+        with lock:
+            handler(num, None)
+            # Must not execute synchronously inside signal handler context.
+            assert threads == []
+        await asyncio.wait_for(first.wait(), timeout=5)
+        # Two signals arriving while reload is in flight coalesce into one rerun.
+        handler(num, None)
+        handler(num, None)
+        release_first.set()
+        await asyncio.wait_for(second.wait(), timeout=5)
+        # Drain any remaining pending task on the loop.
+        pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+
+    asyncio.run(drive())
+    assert len(threads) == 2
+    assert all(tid != main_tid for tid in threads)
+
+
+def test_stop_cluster_releases_ready_event(monkeypatch):
+    """stop_cluster must set _READY even when lifespan never ran."""
+    from gmlx.serve.patches import cluster as sc_patch
+
+    sc_patch._READY.clear()
+    try:
+        sc_patch.stop_cluster()
+        assert sc_patch._READY.is_set()
+    finally:
+        sc_patch._READY.set()
 
 
 def test_serve_records_the_config_file_it_read_at_its_start(monkeypatch, tmp_path):

@@ -200,7 +200,12 @@ class BodyHold:
             if need <= free - others:
                 add = max(0, need - self.n) if add is None else add
                 _tell_pool(_held + add)
-                if _snapshot_room(_held + add):
+                try:
+                    ok = _snapshot_room(_held + add)
+                except BaseException:
+                    _tell_pool(_held)
+                    raise
+                if ok:
                     _held += add
                     self.n += add
                     return

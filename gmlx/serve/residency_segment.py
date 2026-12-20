@@ -1298,7 +1298,7 @@ class _Segments:
         if self._budget:
             if held + incoming + reserve > self._budget:
                 return True
-        elif reserve > 0 and held + incoming + reserve > fallback_budget:
+        elif fallback_budget > 0 and held + incoming + reserve > fallback_budget:
             return True
         if not existing and self._max is not None and count >= self._max:
             return True
@@ -1313,12 +1313,13 @@ class _Segments:
         hold for them, once the landed peer snapshots, which go first, are
         taken. Evicts nothing."""
         reserve = self._segment_reserve()
+        drains = self._drains_hold()
         fallback_budget = 0
-        if not self._budget and reserve > 0:
+        if not self._budget and (reserve > 0 or drains > 0):
             from gmlx.cluster.placement import local_room_bytes
 
             fallback_budget = local_room_bytes()
-        held = self._resident_bytes() + self._drains_hold() - self._ready_snaps()
+        held = self._resident_bytes() + drains - self._ready_snaps()
         count = len(self._entries)
         for e in sorted((e for e in self._entries.values() if _peer_room(e)),
                         key=_victim_order):
@@ -1337,7 +1338,7 @@ class _Segments:
                          f"({self._budget / 1e9:.1f} GB less {reserve / 1e9:.1f} GB reserved)")
             else:
                 bound = f"the {self._budget / 1e9:.1f} GB budget"
-        elif reserve:
+        elif fallback_budget:
             bound = f"the {max(0, fallback_budget - reserve) / 1e9:.1f} GB cluster budget"
         else:
             bound = "the model count cap"
@@ -1347,13 +1348,30 @@ class _Segments:
             f"{held / 1e9:.1f} GB of models in use or pinned; nothing was "
             "evicted for them")
 
+    @contextlib.contextmanager
+    def segment_attaching(self, entry: _Entry):
+        """Mark a link as attaching to ``entry`` across KV resize and link
+        registration so concurrent LOADs see an attaching-aware shared count."""
+        with self._lock:
+            entry.attaching += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                entry.attaching = max(0, entry.attaching - 1)
+
     def segment_kv_bytes(self, entry: _Entry, kv_bytes: int, *,
                          shared: bool = False) -> None:
         """Adjust a kept segment's booked ``kv_bytes`` when a LOAD reuses it.
         Growing checks pool budget and live headroom (evicting idle entries
         first) and raises SegmentNoRoom when it does not fit; shrinking runs
-        only when no other link shares the segment."""
+        only when no other link shares or is attaching to the segment."""
         from .residency_workers import _holds_worker
+
+        def _is_shared() -> bool:
+            return bool(shared) or (
+                int(getattr(entry.segment, "links", 0)) + int(entry.attaching)
+            ) > 1
 
         kv_bytes = max(0, int(kv_bytes))
         with self._lock:
@@ -1363,7 +1381,7 @@ class _Segments:
                 raise SegmentNoRoom("the segment drains for a load of this "
                                     "Mac's own")
             spec = entry.segment.spec
-            target = max(int(spec.kv_bytes), kv_bytes) if shared else kv_bytes
+            target = max(int(spec.kv_bytes), kv_bytes) if _is_shared() else kv_bytes
             delta = target - int(spec.kv_bytes)
             if delta == 0:
                 return
@@ -1386,7 +1404,7 @@ class _Segments:
                                             "this Mac's own")
                     spec = entry.segment.spec
                     target = (max(int(spec.kv_bytes), kv_bytes)
-                              if shared else kv_bytes)
+                              if _is_shared() else kv_bytes)
                     delta = target - int(spec.kv_bytes)
                     if delta <= 0:
                         return
@@ -1409,7 +1427,7 @@ class _Segments:
                                         "Mac's own")
                                 spec = entry.segment.spec
                                 target = (max(int(spec.kv_bytes), kv_bytes)
-                                          if shared else kv_bytes)
+                                          if _is_shared() else kv_bytes)
                                 delta = target - int(spec.kv_bytes)
                                 if delta <= 0:
                                     return
@@ -1435,6 +1453,7 @@ class _Segments:
                                 # Reserve delta across teardown + _gate so
                                 # concurrent snapshots/uploads cannot take it.
                                 self._building = delta
+                                self._building_key = None
                                 booked = True
                                 self._publish()
                         finally:
@@ -1456,11 +1475,12 @@ class _Segments:
                                     "Mac's own")
                             spec = entry.segment.spec
                             target = (max(int(spec.kv_bytes), kv_bytes)
-                                      if shared else kv_bytes)
+                                      if _is_shared() else kv_bytes)
                             if target > int(spec.kv_bytes):
                                 spec.kv_bytes = target
                                 entry.footprint = int(spec.weight_bytes) + target
                             self._building = 0
+                            self._building_key = None
                             booked = False
                             self._publish()
                         return
@@ -1468,6 +1488,7 @@ class _Segments:
                         if booked:
                             with self._lock:
                                 self._building = 0
+                                self._building_key = None
                                 self._publish()
             raise SegmentNoRoom(
                 f"the layers of {os.path.basename(str(entry.model_path))} "
