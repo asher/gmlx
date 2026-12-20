@@ -1385,7 +1385,7 @@ def test_nemochonk_skinny_linear_router_and_switch_guards(monkeypatch):
     sw.fc2.weight, sw.fc2.scales = w2_q, s2_q
     sw.eval()
 
-    for t_rows in (4, 14, 24):  # 4*8=32 (<88), 14*8=112 ([88,192)), 24*8=192 (>=192)
+    for t_rows in (4, 9, 10, 14, 24):  # 9*8=72 (<80), 10*8=80 (>=80), 14*8=112, 24*8=192
         sx = mx.random.normal((1, t_rows, 32), key=mx.random.key(29), dtype=mx.bfloat16)
         s_idx = mx.broadcast_to(mx.arange(8, dtype=mx.uint32)[None, None, :], (1, t_rows, 8))
         s_sc = mx.full((1, t_rows, 8), 0.125, dtype=mx.float32)
@@ -1440,7 +1440,7 @@ def test_nemochonk_skinny_linear_router_and_switch_guards(monkeypatch):
             mx.eval(gi_8, gs_8)
             monkeypatch.setattr(_nc_mod, "_KQ_OPS_CACHE", orig_ops)
             monkeypatch.setenv("GMLX_KQ_SKINNY", "1")
-            for t_rows in (4, 14, 24):
+            for t_rows in (4, 9, 10, 14, 24):
                 sx_g = mx.random.normal((1, t_rows, 32), key=mx.random.key(41 + t_rows), dtype=mx.bfloat16)
                 si_g = mx.broadcast_to(mx.arange(8, dtype=mx.uint32)[None, None, :], (1, t_rows, 8))
                 sc_g = mx.full((1, t_rows, 8), 0.125, dtype=mx.float32)
@@ -2357,3 +2357,48 @@ def test_nemochonk_dflash_capture_layers_and_pack():
     m.set_dflash_capture(())
     assert m._dflash_capture is None
 
+
+def test_shortcut_preattn_routed_parity():
+    from gmlx.cache.kv_cache import make_prompt_cache
+    from gmlx.models.nemochonk.model import NemochonkBlock
+    from gmlx.models.nemochonk.mtp import NemochonkSpecLM
+
+    args = _tiny_args()
+    mx.random.seed(71)
+    lm = NemochonkSpecLM(args)
+    _randomize_model(lm, seed=71)
+    model = lm.model
+    inp = mx.array([[1, 2, 3, 4, 5]], dtype=mx.int32)
+    x_s = mx.random.normal((1, 5, args.hidden_size), dtype=mx.float32)
+    x_r = mx.random.normal((1, 5, args.hidden_size), dtype=mx.float32)
+
+    moe_layer = next(layer for layer in model.layers if layer.has_moe)
+    moe_layer.mlp.eval()
+    inds, scores, z = moe_layer.mlp._prepare_routed(x_r)
+    so_p, ro_p = moe_layer.mlp._call_parts_prepared(x_s, inds, scores, z)
+    so_r, ro_r = moe_layer.mlp._call_parts(x_s, x_r)
+    mx.eval(so_p, ro_p, so_r, ro_r)
+    assert mx.allclose(so_p, so_r, atol=1e-5).item()
+    assert mx.allclose(ro_p, ro_r, atol=1e-5).item()
+
+    # NemochonkBlock eval (pre-attention _prepare_routed) vs train (post-attention).
+    assert isinstance(moe_layer, NemochonkBlock)
+    h_in = tuple(
+        mx.random.normal((1, 5, args.hidden_size), dtype=mx.float32)
+        for _ in range(args.hyper_connection_count)
+    )
+    moe_layer.eval()
+    y_eval = moe_layer(h_in, mx.float32, mask=None, cache=None)
+    moe_layer.train()
+    y_train = moe_layer(h_in, mx.float32, mask=None, cache=None)
+    mx.eval(*y_eval, *y_train)
+    for a, b in zip(y_eval, y_train):
+        assert mx.allclose(a, b, atol=1e-5).item()
+
+    # Full NemochonkModel eval (pre-attention _prepare_routed) vs train.
+    model.eval()
+    out_eval = model(inp, cache=make_prompt_cache(lm))
+    model.train()
+    out_train = model(inp, cache=make_prompt_cache(lm))
+    mx.eval(out_eval, out_train)
+    assert mx.allclose(out_eval, out_train, atol=1e-5).item()

@@ -589,8 +589,9 @@ def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
     target's own head, so emitted tokens are unchanged (lossless). On targets
     whose output.weight is float (F16/BF16), the draft-head GEMV is
     bandwidth-bound, so halving its bytes roughly halves the draft phase.
-    Targets with an already-quantized head are left alone unless
-    GMLX_DRAFT_HEAD explicitly names a codec for a Planar INT8 head.
+    Targets with an already-quantized head are left alone, except Planar
+    INT8 heads (``KQuantInt8Linear``), which are patched when the codec is
+    ``q4_0``/``q4_k`` or when ``GMLX_DRAFT_HEAD`` names a codec explicitly.
     GMLX_DRAFT_HEAD=f16 restores the stock head; =q4 or =q4_k trades further
     bytes for acceptance risk (measurement-gated).
     ``head_attr`` names the drafter attribute its bind sets to the head.
@@ -607,7 +608,7 @@ def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
         head = getattr(drafter, head_attr, None)
         w = getattr(head, "weight", None)
         is_pi8 = (
-            explicit
+            (explicit or codec in ("q4_0", "q4_k"))
             and type(head).__name__ == "KQuantInt8Linear"
             and w is not None
             and w.dtype == mx.int8

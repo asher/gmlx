@@ -535,7 +535,9 @@ def test_head_rows_kq_head_and_pi8_draft_head_patch(monkeypatch):
             assert mx.allclose(got.astype(mx.float32), want.astype(mx.float32), atol=2e-2).item()
         assert head_rows(_kq_fn, x, 0, 64) is None
 
-    # _patch_draft_head_quantized skips KQuantInt8Linear by default, patches when explicit.
+    # _patch_draft_head_quantized skips KQuantInt8Linear for default="q8",
+    # patches automatically for default="q4", honors GMLX_DRAFT_HEAD=f16, and
+    # patches when explicit.
     wf = w_src.astype(mx.float32)
     qs = mx.maximum(mx.max(mx.abs(wf), axis=-1, keepdims=True) / 127.0, 1e-6)
     w8 = mx.clip(mx.round(wf / qs), -127.0, 127.0).astype(mx.int8)
@@ -557,6 +559,18 @@ def test_head_rows_kq_head_and_pi8_draft_head_patch(monkeypatch):
     _patch_draft_head_quantized(d_default, "lm_head")
     d_default.bind(target)
     assert d_default.lm_head is pi8_head
+
+    d_auto_q4 = _DummyDrafter()
+    _patch_draft_head_quantized(d_auto_q4, "lm_head", default="q4")
+    d_auto_q4.bind(target)
+    assert getattr(d_auto_q4.lm_head, "_kq_head", None) is not None
+    assert d_auto_q4.lm_head._kq_head[2] == "q4_0"
+
+    monkeypatch.setenv("GMLX_DRAFT_HEAD", "f16")
+    d_f16 = _DummyDrafter()
+    _patch_draft_head_quantized(d_f16, "lm_head", default="q4")
+    d_f16.bind(target)
+    assert d_f16.lm_head is pi8_head
 
     monkeypatch.setenv("GMLX_DRAFT_HEAD", "q4")
     d_q4 = _DummyDrafter()

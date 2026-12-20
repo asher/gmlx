@@ -87,8 +87,10 @@ from .hc_kernels import (
 _WEIGHT_SUM_FLOOR = 6.103515625e-5
 _PREFILL_EVAL_ROWS = 64
 _MAX_FLOAT_FUSE_ROWS = 1024
-_FAST_QMV_MAX_PAIRS = 88
-_SEG_PREFILL_MIN_PAIRS = 192
+# On real NemoChonk routing (~44 unique experts/L at M=8, ~80 at M=16),
+# gather_qmm_seg beats both qmv and qmm_sort starting at 80 pairs (M=8).
+_FAST_QMV_MAX_PAIRS = 80
+_SEG_PREFILL_MIN_PAIRS = 80
 
 PerLayerInt = Union[int, List[int]]
 
@@ -1509,9 +1511,9 @@ class NemochonkMoE(nn.Module):
             dim, exp_ff * int(args.num_shared_experts), args.relu_clamp
         )
 
-    def _call_parts(
-        self, shared_x: mx.array, routed_x: mx.array
-    ) -> Tuple[mx.array, mx.array]:
+    def _prepare_routed(
+        self, routed_x: mx.array
+    ) -> Tuple[mx.array, mx.array, mx.array]:
         inds, scores = self.gate(routed_x)
 
         if expert_controls_active(self):
@@ -1537,6 +1539,15 @@ class NemochonkMoE(nn.Module):
             object.__setattr__(self.switch_mlp, "_kq_la_input", la_x)
 
         z = self.latent_down(routed_x)
+        return inds, scores, z
+
+    def _call_parts_prepared(
+        self,
+        shared_x: mx.array,
+        inds: mx.array,
+        scores: mx.array,
+        z: mx.array,
+    ) -> Tuple[mx.array, mx.array]:
         if isinstance(self.switch_mlp, NemochonkSwitchMLP) or getattr(
             self.switch_mlp, "_kq_scores_sink", False
         ):
@@ -1550,6 +1561,12 @@ class NemochonkMoE(nn.Module):
         routed_out = self.latent_up(y)
         shared_out = self.shared_experts(shared_x)
         return shared_out, routed_out
+
+    def _call_parts(
+        self, shared_x: mx.array, routed_x: mx.array
+    ) -> Tuple[mx.array, mx.array]:
+        inds, scores, z = self._prepare_routed(routed_x)
+        return self._call_parts_prepared(shared_x, inds, scores, z)
 
     def __call__(self, shared_x: mx.array, routed_x: mx.array) -> mx.array:
         shared_out, routed_out = self._call_parts(shared_x, routed_x)
@@ -1633,6 +1650,15 @@ class NemochonkBlock(nn.Module):
             )
             shortcut = None
 
+        prep_routed = None
+        if (
+            self.has_moe
+            and not tr
+            and shortcut is not None
+            and hasattr(self.mlp, "_prepare_routed")
+        ):
+            prep_routed = self.mlp._prepare_routed(shortcut)
+
         if self.is_recurrent:
             attn_out = self.self_attn(
                 attn_in,
@@ -1659,7 +1685,11 @@ class NemochonkBlock(nn.Module):
             training=tr,
         )
         if self.has_moe:
-            ffn_out = self.mlp(ffn_in, shortcut)
+            if prep_routed is not None:
+                so, ro = self.mlp._call_parts_prepared(ffn_in, *prep_routed)
+                ffn_out = so + ro
+            else:
+                ffn_out = self.mlp(ffn_in, shortcut)
         else:
             ffn_out = self.mlp(ffn_in)
         return hc_write(
@@ -1765,6 +1795,14 @@ class NemochonkModel(nn.Module):
         captured: dict[int, mx.array] = {}
         for i, (layer, c) in enumerate(zip(self.layers, cache)):
             m = ssm_mask if layer.is_recurrent else fa_mask
+            prep_routed = None
+            if (
+                layer.has_moe
+                and not tr
+                and shortcut is not None
+                and hasattr(layer.mlp, "_prepare_routed")
+            ):
+                prep_routed = layer.mlp._prepare_routed(shortcut)
             if layer.is_recurrent:
                 attn_out = layer.self_attn(
                     attn_in,
@@ -1798,7 +1836,9 @@ class NemochonkModel(nn.Module):
                     act_dtype,
                     training=tr,
                 )
-                if layer.has_moe and hasattr(layer.mlp, "_call_parts"):
+                if prep_routed is not None:
+                    upd1, upd2 = layer.mlp._call_parts_prepared(ffn_in, *prep_routed)
+                elif layer.has_moe and hasattr(layer.mlp, "_call_parts"):
                     upd1, upd2 = layer.mlp._call_parts(ffn_in, shortcut)
                 elif layer.has_moe:
                     upd1, upd2 = layer.mlp(ffn_in, shortcut), None
