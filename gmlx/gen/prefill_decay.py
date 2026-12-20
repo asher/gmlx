@@ -864,9 +864,9 @@ def untracked_weight_bytes_excluding(owners) -> float:
     computed in one lock hold so a concurrent segment load cannot be credited
     without first being counted in the total."""
     owner_set = set(owners) if owners else set()
+    if not owner_set:
+        return untracked_weight_bytes()
     with _UNTRACKED_LOCK:
-        if not owner_set:
-            return sum(_UNTRACKED_WEIGHTS.values())
         total = 0.0
         for key, n in _UNTRACKED_WEIGHTS.items():
             ks = _UNTRACKED_OWNERS.get(key)
