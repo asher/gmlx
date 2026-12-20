@@ -447,15 +447,27 @@ class ClusterHome:
                 self._save([p for p in peers if p is not gone])
         return gone
 
-    def update_address(self, node_id: str, host: str, port: int | None) -> None:
+    def update_address(self, node_id: str, host: str, port: int | None, *,
+                       expected_key: str | None = None,
+                       preserve_non_loopback: bool = False) -> None:
         """Move the peer ``node_id`` to ``host``:``port``. A ``port`` of
         None keeps the port the store holds, read under its lock, so a
-        port a concurrent link saved is never put back."""
+        port a concurrent link saved is never put back. With
+        ``expected_key``, skips the update if the stored key changed (re-paired).
+        With ``preserve_non_loopback``, keeps a stored non-loopback host when
+        ``host`` is loopback (such as an SSH-forwarded connection)."""
+        from . import discovery
+
         with self.locked():
             peers = self.peers()
             for p in peers:
                 if p.node_id != node_id:
                     continue
+                if expected_key is not None and p.key != expected_key:
+                    return
+                if (preserve_non_loopback and discovery.is_loopback_bind(host)
+                        and not discovery.is_loopback_bind(p.host)):
+                    host = p.host
                 want = p.port if port is None else port
                 if (p.host, p.port) != (host, want):
                     p.host, p.port = host, want

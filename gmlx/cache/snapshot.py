@@ -3473,7 +3473,14 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
             return len(ids) if stored else 0
         entry.append(cloned)
     del snap
-    if manager.store_exact_cache(ids, entry, extra_hash=extra_hash,
-                                 materialize=pending):
+    from gmlx.cluster.errors import ClusterCacheMiss
+
+    try:
+        stored = manager.store_exact_cache(
+            ids, entry, extra_hash=extra_hash, materialize=pending
+        )
+    except ClusterCacheMiss:
+        return 0
+    if stored:
         return len(ids)
     return 0

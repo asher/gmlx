@@ -289,10 +289,14 @@ def test_split_admission_prices_state_only_coordinator_and_deep_window_skew(
     deep_v = sm.project_admission(g2, [_pending(2, 2000, 2000)])
     assert short_v is not None and deep_v is not None
     assert short_v.peer is not None and deep_v.peer is not None
-    # Coordinator is sliding-window capped at 128, while follower scales on the
-    # 256-token KVCache step grid (128 -> 256, 4000 -> 4096).
+    from gmlx.cache.kv_append import grid_capacity
+
+    # Coordinator is sliding-window capped at 128, while follower scales on
+    # kv_append.grid_capacity.
     assert deep_v[0] == pytest.approx(short_v[0])
-    assert deep_v.peer[0] - short_v.peer[0] == pytest.approx(2 * 2048.0 * (4096 - 256))
+    assert deep_v.peer[0] - short_v.peer[0] == pytest.approx(
+        2 * 2048.0 * (grid_capacity(4000, 256) - grid_capacity(128, 256))
+    )
     # Unaligned token count (100) rounds up to 256-token step matching live_kv.
     split_step = _PricedSplit(
         [("beta", 1.0, 500e6)],
@@ -402,8 +406,10 @@ def test_split_admission_uses_live_bytes_not_snapshots_and_tracks_remote_live_de
     assert g._kq_admit_live_depth == 16384
     v = sm.project_admission(g, [_pending(2, 50, 50)])
     assert v is not None and v.peer is not None
-    # width=2, tokens=max(16384, 100)=16384 -> total = 2 * 2048 * 16384 - 500_000.
-    assert v.peer[0] == pytest.approx(2 * 2048.0 * 16384 - 500_000.0)
+    from gmlx.cache.kv_append import grid_capacity
+
+    # width=2, tokens=max(16384, 100)=16384 -> total = 2 * 2048 * grid_capacity(16384, 256) - 500_000.
+    assert v.peer[0] == pytest.approx(2 * 2048.0 * grid_capacity(16384, 256) - 500_000.0)
 
 
 def test_fixed_rows_boot_rates_and_state_only_slack_and_governor_demand(monkeypatch):

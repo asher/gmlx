@@ -3798,11 +3798,13 @@ class APCManager:
             and size <= self.memory_max_bytes
             and self._make_room(size, retain_bytes=size)
         )
+        # gmlx: remote cluster stand-ins cannot spill to disk.
+        has_remote = any(getattr(c, "cluster_remote", False) for c in prompt_cache)
         if not retain:
             self._make_room()
             with self.lock:
                 self.stats.memory_skips += 1
-            if self.disk is None:
+            if self.disk is None or has_remote:
                 return False
             # Serialize the live state on its producer thread. It cannot be
             # queued by reference: generation will mutate it after this call.
@@ -3884,7 +3886,8 @@ class APCManager:
                 token_len=len(token_tuple),
                 layers=len(copied),
             )
-        if self.disk is not None:
+        # gmlx: remote cluster stand-ins are RAM-only and do not spill to disk.
+        if self.disk is not None and not has_remote:
             try:
                 self.disk.save_exact_cache(key, token_tuple, extra_hash, copied)
                 stored = True

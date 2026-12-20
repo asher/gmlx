@@ -144,7 +144,7 @@ def test_draining_on_a_reply_marks_the_link(nodes):
     link.request(Op.LEDGER)
     assert link.draining
     link.ping()
-    assert not link.draining
+    assert link.draining
     link.bye()
 
 
@@ -1477,3 +1477,73 @@ def test_proto_refusal_auth2_cap_pairing_epoch_and_transport_ipv6(nodes, monkeyp
     finally:
         link_ro.watch = None
         link_ro.bye()
+
+
+def test_link_draining_latches_and_fires_once_and_oversize_drain_is_capped(
+        make_node, monkeypatch):
+    """Link.draining must latch across replies and fire on_draining once;
+    Conn.recv(drain_oversize=True) must close links past MAX_DRAIN_BYTES;
+    update_address must honor expected_key and keep non-loopback hosts."""
+    from gmlx.cluster import pairing, transport
+
+    # 1. Link.draining latches and fires on_draining at most once.
+    replies = iter([
+        P.Frame(op=Op.PING | P.REPLY, seq=1, flags=Flag.DRAINING),
+        P.Frame(op=Op.PING | P.REPLY, seq=2, flags=0),
+        P.Frame(op=Op.PING | P.REPLY, seq=3, flags=Flag.DRAINING),
+    ])
+
+    class _FakeConn:
+        closed = False
+        peer = "beta"
+
+        def send(self, frame, deadline=None):
+            pass
+
+        def recv(self, deadline=None, preauth=False):
+            return next(replies)
+
+        def close(self):
+            self.closed = True
+
+        def hang_up(self):
+            self.closed = True
+
+    link = Link(_FakeConn(), peer="beta")
+    fired: list[int] = []
+    link.on_draining = lambda: fired.append(1)
+    link.request(Op.PING)
+    assert link.draining is True and fired == [1]
+    link.request(Op.PING)
+    assert link.draining is True and fired == [1]
+    link.request(Op.PING)
+    assert link.draining is True and fired == [1]
+
+    # 2. Conn.recv(drain_oversize=True) refuses and closes past MAX_DRAIN_BYTES.
+    conn, other = _socket_pair()
+    conn.payload_room = lambda: 1 << 20
+    monkeypatch.setattr(transport, "MAX_DRAIN_BYTES", 2 << 20)
+    other.sendall(_forward_head(4 << 20))
+    try:
+        with pytest.raises(ClusterLinkError, match="drain limit"):
+            conn.recv(deadline=None, stall_s=5.0, drain_oversize=True)
+        assert conn.closed
+    finally:
+        conn.close()
+        other.close()
+
+    # 3. update_address checks expected_key and preserves non-loopback host.
+    a = make_node("alpha")
+    rec = pairing.PeerRecord(
+        node_id="b" * 32, name="beta", key="11" * 32,
+        host="169.254.10.2", port=8790, paired_at=1.0,
+    )
+    a.home.add_peer(rec)
+    a.home.update_address("b" * 32, "127.0.0.1", 8791,
+                          expected_key="11" * 32, preserve_non_loopback=True)
+    got = a.home.find_id("b" * 32)
+    assert got is not None and got.host == "169.254.10.2" and got.port == 8791
+    a.home.update_address("b" * 32, "169.254.99.9", 8792,
+                          expected_key="22" * 32, preserve_non_loopback=True)
+    got2 = a.home.find_id("b" * 32)
+    assert got2 is not None and got2.host == "169.254.10.2" and got2.port == 8791

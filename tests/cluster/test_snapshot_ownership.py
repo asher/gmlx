@@ -1617,3 +1617,50 @@ def test_non_snapshot_cache_clone_unpools_arrays_releases_kv_own_and_buffered_tr
     assert ring_owned(brc, brc.keys, brc.values)
     brc.trim(2)
     assert not ring_owned(brc, brc.keys, brc.values)
+
+
+def test_disk_apc_skips_remote_standins_and_retirement_catches_miss(follower, caplog):
+    """When disk APC is enabled on a split model, store_exact_cache must not
+    schedule disk saves or log warnings on remote stand-ins, and
+    _exact_retirement must absorb a TOCTOU ClusterCacheMiss cleanly."""
+    import logging
+
+    from gmlx.cache import snapshot as snap_mod
+
+    f = follower
+    seg, entry = _ref(f)
+    disk_calls: list = []
+
+    class _FakeDisk:
+        def flush(self):
+            pass
+
+        def save_exact_cache(self, *a, **kw):
+            disk_calls.append((a, kw))
+            raise RuntimeError("disk cannot serialize remote stand-ins")
+
+    man = apc.APCManager(num_blocks=8, block_size=16)
+    man.disk = _FakeDisk()
+    live = _live(seg, entry)
+    with caplog.at_level(logging.WARNING):
+        assert man.store_exact_cache(list(range(32)), live) is True
+    assert disk_calls == []
+    assert "disk save scheduling failed" not in caplog.text
+
+    # When memory cannot retain, disk spill must also skip remote caches.
+    man.memory_max_bytes = 0
+    assert man.store_exact_cache(list(range(32, 64)), live) is False
+    assert disk_calls == []
+
+    # _exact_retirement absorbs a TOCTOU ClusterCacheMiss from store_exact_cache.
+    class _MissManager:
+        _exact_cache_max = 4
+        disk = None
+        exact_cache_min_tokens = 1
+
+        def store_exact_cache(self, *a, **kw):
+            raise ClusterCacheMiss("evicted in flight")
+
+    assert snap_mod._exact_retirement(
+        _MissManager(), list(range(32)), live, row=0, extra_hash=0, max_len=None
+    ) == 0

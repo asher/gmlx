@@ -246,8 +246,12 @@ class _Gemma4Loop(LayerLoop):
         caches = self._caches(trunk, cache_seg, start, end)
         first = trunk.first_kv_shared_layer_idx
         ple = carry.get("per_layer_inputs")
+        want_dim = int(getattr(trunk, "hidden_size_per_layer_input", 0) or 0)
+        if want_dim and ple is None and h.shape[1] > 0:
+            raise ClusterProtocolError(
+                f"a Gemma 4 forward for layers {start}-{end} requires per_layer_inputs"
+            )
         if ple is not None:
-            want_dim = int(trunk.hidden_size_per_layer_input or 0)
             if ple.ndim == 4 and ple.shape[2] != end - start:
                 # A coordinator of another build sends every layer's.
                 raise ClusterProtocolError(
@@ -1168,6 +1172,11 @@ class _HyV4FlashLoop(_WideLoop):
                     f"({h.shape[0]}, {h.shape[1]}) bool")
         slots = [trunk.layers[i].engram_slot for i in range(start, end)
                  if trunk.layers[i].engram is not None]
+        if slots and getattr(trunk, "engram_embed", None) is not None and h.shape[1] > 0:
+            if ids is None or live is None:
+                raise ClusterProtocolError(
+                    f"a HY4-Flash forward for layers {start}-{end} requires "
+                    "engram_ids and engram_live")
         if live is not None and slots and ids is None:
             raise ClusterProtocolError(
                 f"a HY4-Flash forward for layers {start}-{end} carries engram_live "
@@ -1192,12 +1201,18 @@ class _HyV4FlashLoop(_WideLoop):
     def layers(self, trunk, h, cache_seg, start, end, aux, carry):
         mod = trunk_module(trunk, self.trunk_classes)
         caches = segment_caches(cache_seg, start, end)
-        if mod.stamp_rows(caches) is None and "rows_at" in carry:
-            at = tuple(carry["rows_at"].tolist())
-            for c in caches:
-                latent, _ = mod.split_cache(c)
-                if isinstance(latent, mod.BatchRotatingKVCache):
-                    latent.__dict__["_hy4_at"] = at
+        if mod.stamp_rows(caches) is None:
+            if "rows_at" in carry:
+                at = tuple(carry["rows_at"].tolist())
+                for c in caches:
+                    latent, _ = mod.split_cache(c)
+                    if isinstance(latent, mod.BatchRotatingKVCache):
+                        latent.__dict__["_hy4_at"] = at
+            elif any(isinstance(mod.split_cache(c)[0], mod.BatchRotatingKVCache)
+                     for c in caches):
+                raise ClusterProtocolError(
+                    f"a HY4-Flash batch forward for sliding layers {start}-{end} "
+                    "requires rows_at")
         live = carry.get("engram_live")
         pending = prev = None
         for i, c in zip(range(start, end), caches):
@@ -1489,6 +1504,17 @@ class _DeepseekV41Loop(_WideLoop):
                     f"a DeepSeek-V4.1 forward carries engram_mask of shape "
                     f"{tuple(engram_mask.shape)} and dtype {engram_mask.dtype}, "
                     f"expected ({h.shape[0]}, {h.shape[1]}) bool")
+        engrams = [trunk.layers[i] for i in range(start, end)
+                   if getattr(trunk.layers[i], "engram", None) is not None]
+        if engrams and h.shape[1] > 0 and row_ids is None:
+            has_table = (
+                getattr(trunk, "engram_embed", None) is not None
+                or any(getattr(layer.engram, "embed", None) is not None for layer in engrams)
+            )
+            if has_table:
+                raise ClusterProtocolError(
+                    f"a DeepSeek-V4.1 forward for layers {start}-{end} requires engram_ids"
+                )
         streams = mod.SharedStreams()
         fused = (mod._hc_fused_route() and h.dtype in (mx.float16, mx.bfloat16)
                  and trunk.layers[start].attn_hc.m1_fused_ok(h))

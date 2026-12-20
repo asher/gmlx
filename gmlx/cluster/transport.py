@@ -41,6 +41,9 @@ CONNECT_TIMEOUT_S = 3.0
 # A part of a frame up to this size is read into a bytearray; a larger one
 # into an anonymous mapping. A discarded payload is read in pieces of it.
 RECV_CHUNK = 1 << 20
+# Largest oversize frame payload+body drained to keep a link open; past this
+# the link closes instead of reading unbounded bytes from the peer.
+MAX_DRAIN_BYTES = 64 << 20
 # The most bytes one send or receive call moves: macOS refuses a call of
 # more than 2 GiB with EINVAL.
 IO_MAX = 1 << 30
@@ -350,7 +353,17 @@ class TcpConn(Conn):
                     raise ClusterProtocolError(
                         f"{self.peer}: {big}, and the sender reads no reply that could "
                         "say so", peer=self.peer) from None
-                self._drain(h.body_len + h.payload_len, deadline, stall_s, started)
+                total = h.body_len + h.payload_len
+                if total > MAX_DRAIN_BYTES:
+                    raise ClusterLinkError(
+                        f"{self.peer}: {big}, past the {MAX_DRAIN_BYTES} byte drain limit",
+                        peer=self.peer) from None
+                drain_deadline = deadline
+                if drain_deadline is None:
+                    drain_deadline = time.monotonic() + (
+                        max(float(stall_s) * 4.0, 1.0) if stall_s is not None else 30.0
+                    )
+                self._drain(total, drain_deadline, stall_s, started)
                 raise
         except ClusterFrameTooLarge:
             raise                       # drained: the connection stays open

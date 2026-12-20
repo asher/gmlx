@@ -629,6 +629,9 @@ class RemoteSegmentRow(RemoteSegmentCache):
     def ensure(self) -> int:
         raise TypeError("a row view of a remote segment cache makes no cache")
 
+    def _ensure(self, *, sync: bool) -> int:
+        raise TypeError("a row view of a remote segment cache makes no cache")
+
     def extract(self, idx: int) -> "RemoteSegmentRow":
         return self._row_view(idx)
 

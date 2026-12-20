@@ -671,6 +671,10 @@ class SegmentHost:
         elif transient > 0:
             self._admit(transient, "a FORWARD")
         caches = held.caches if held is not None else None
+        if held is not None:
+            # Mark live before layers() mutates caches in place so an exception
+            # mid-forward cannot leave a partially mutated cache marked non-live.
+            held.live = True
         start, end = self.spec.start, self.spec.end
         aux = self.adapter.local_aux(trunk, h, caches, start, end, carry)
         h, carry = self.adapter.layers(trunk, h, caches, start, end, aux, carry)
@@ -680,7 +684,6 @@ class SegmentHost:
         meta: dict = {}
         if held is not None:
             _eval(held.caches)
-            held.live = True
             held.nbytes = _nbytes(held.caches)
             meta = _reply(held.caches, held.nbytes)
         out = [protocol.Tensor.from_mx(h, protocol.ROLE_HIDDEN)]
@@ -839,8 +842,6 @@ class SegmentHost:
         left = self.spec.kv_bytes - self.live_bytes
         if nbytes + promote <= left:
             return
-        if nbytes <= 0:
-            return
         room = self.headroom()
         if room is None:
             from .identity import ram_bytes
@@ -849,9 +850,10 @@ class SegmentHost:
         if nbytes <= int(room):
             return
         avail = max(left - promote, int(room), 0)
+        need = max(nbytes, promote)
         raise SegmentOpError(Status.E_NO_ROOM, (
             f"{what} would grow the caches of layers {self.spec.start}-{self.spec.end} by "
-            f"{nbytes / 1e9:.2f} GB, past the {avail / 1e9:.2f} GB this Mac has for them"))
+            f"{need / 1e9:.2f} GB, past the {avail / 1e9:.2f} GB this Mac has for them"))
 
     def _forward_transient(self, h, held: "_Held | None") -> int:
         """Estimated prefill transient bytes (hidden activation + attention
@@ -953,6 +955,7 @@ class SegmentHost:
         rates = self.spec.kv_rates
         if not rates:
             return held.rows * self._kv_for(cols, held)
+        from gmlx.cache.kv_append import grid_capacity
         from gmlx.serve.mem_preflight import FixedRows, StepTokens, span_tokens
         from gmlx.serve.memory import _STEP_BLOCK
 
@@ -966,10 +969,13 @@ class SegmentHost:
                 continue
             delta = span_tokens(win, size + cols) - span_tokens(win, size)
             if not isinstance(win, StepTokens):
-                before_step = (-(-size // _STEP_BLOCK) * _STEP_BLOCK
-                               if size > 0 else 0)
-                after_step = -(-(size + cols) // _STEP_BLOCK) * _STEP_BLOCK
-                if win is not None:
+                if win is None:
+                    before_step = grid_capacity(size, _STEP_BLOCK) if size > 0 else 0
+                    after_step = grid_capacity(size + cols, _STEP_BLOCK)
+                else:
+                    before_step = (-(-size // _STEP_BLOCK) * _STEP_BLOCK
+                                   if size > 0 else 0)
+                    after_step = -(-(size + cols) // _STEP_BLOCK) * _STEP_BLOCK
                     w_cap = -(-max(int(win), 1) // _STEP_BLOCK) * _STEP_BLOCK
                     before_step = min(before_step, w_cap)
                     after_step = min(after_step, w_cap)
@@ -1571,21 +1577,75 @@ def _clone_bytes(caches) -> int:
     return total
 
 
+def _slice_axis2_bytes(tree, n_tokens: int) -> int:
+    """Bytes of MLX arrays in ``tree`` sliced to ``n_tokens`` along axis 2,
+    computed from shapes without slicing or allocating."""
+    import mlx.core as mx
+
+    if tree is None:
+        return 0
+    if isinstance(tree, mx.array):
+        if tree.ndim >= 3 and tree.shape[2] > 0:
+            keep = max(0, min(int(n_tokens), int(tree.shape[2])))
+            return (int(tree.nbytes) // int(tree.shape[2])) * keep
+        return int(tree.nbytes)
+    if isinstance(tree, (list, tuple)):
+        return sum(_slice_axis2_bytes(v, n_tokens) for v in tree)
+    return 0
+
+
+def _quantized_deq_bytes(c, n_tokens: int) -> int | None:
+    """Float bytes a uniform-quantized cache would dequantize to for ``n_tokens``,
+    computed from packed shapes without calling ``dequantize_for_apc()``."""
+    bits = getattr(c, "bits", None)
+    if not isinstance(bits, int) or bits <= 0 or 32 % bits != 0:
+        return None
+    pack = 32 // bits
+    total = 0
+    for side in (getattr(c, "keys", None), getattr(c, "values", None)):
+        if not isinstance(side, (tuple, list)) or len(side) < 2:
+            return None
+        q, scales = side[0], side[1]
+        if q is None or scales is None or q.ndim < 4:
+            return None
+        toks = max(0, min(int(n_tokens), int(q.shape[2])))
+        elems = int(q.shape[0]) * int(q.shape[1]) * toks * int(q.shape[3]) * pack
+        total += elems * int(scales.dtype.size)
+    return total
+
+
 def _copied_bytes(c) -> int | None:
     """The bytes ``apc_adapters.clone_cache_entry`` copies for layer
-    ``c``, by its dispatch: a batch cache's one row, each part of a
-    composite, the cache's own snapshot (a window's whole buffer, a
-    chunk's, a packed quantized state), the float keys and values a
-    quantized cache with no snapshot of its own dequantizes to, or its
-    state. None where it names no copy."""
-    from gmlx._vendor.mlx_vlm import apc_adapters as ad
+    ``c``, computed from shapes and metadata with no allocations or side
+    effects (no ``extract(0)``, ``prefix_cache_snapshot()``, or
+    ``dequantize_for_apc()`` before ``_book()`` runs). None falls back to
+    source bytes in ``_clone_bytes``."""
     from gmlx.cache import kv_cache as kc
 
     if callable(getattr(c, "extract", None)) and callable(
             getattr(c, "is_single_row", None)):
         if not c.is_single_row():
             return None
-        return 0 if c.empty() else _copied_bytes(c.extract(0))
+        if c.empty():
+            return 0
+        if getattr(c, "holds_row_caches", False):
+            rows = getattr(c, "rows", None)
+            return _copied_bytes(rows[0]) if rows else 0
+        if isinstance(c, kc.BatchKVCache):
+            pad = int(c.left_padding[0].item())
+            end = c._idx if c._row_ends is None else c._row_ends[0]
+            toks = max(0, int(end) - pad)
+            return _slice_axis2_bytes(c.keys, toks) + _slice_axis2_bytes(c.values, toks)
+        if isinstance(c, kc.BatchRotatingKVCache):
+            pad = max(0, kc.host_row(c, "left_padding")[0])
+            end = c.max_size if c.rotated else c._idx
+            toks = max(0, int(end) - pad)
+            return _slice_axis2_bytes(c.keys, toks) + _slice_axis2_bytes(c.values, toks)
+        if isinstance(c, kc.BatchQuantizedKVCache):
+            pad = int(c.left_padding[0].item())
+            toks = max(0, int(c._idx) - pad)
+            return _slice_axis2_bytes(c.keys, toks) + _slice_axis2_bytes(c.values, toks)
+        return None
     if isinstance(c, (kc.CacheList, tuple)):
         parts = [_copied_bytes(s) for s in (c.caches if isinstance(c, kc.CacheList) else c)]
         if any(p is None for p in parts):
@@ -1593,8 +1653,6 @@ def _copied_bytes(c) -> int | None:
         return sum(p for p in parts if p is not None)
     if isinstance(c, kc.ArraysCache) and (
             type(c).prefix_cache_snapshot is kc.ArraysCache.prefix_cache_snapshot):
-        # Compute snapshot bytes directly so memory admission does not call
-        # ArraysCache.prefix_cache_snapshot() -> _unpool() before _book runs.
         if c._slots is not None and c._pool is not None:
             rows = len(c._slots)
             total = 0
@@ -1604,15 +1662,21 @@ def _copied_bytes(c) -> int | None:
         else:
             total = _array_bytes(c.cache)
         return total + _array_bytes(c.left_padding) + _array_bytes(c.lengths)
-    if ad._has_explicit_snapshot_contract(c):
-        return _array_bytes(c.prefix_cache_snapshot())
-    deq: Any = getattr(c, "dequantize_for_apc", None)
-    if callable(deq):
-        pair: Any = deq()
-        dk, dv = pair
-        return 0 if dk is None or dv is None else int(dk.nbytes + dv.nbytes)
-    if ad._custom_state_contract(c):
-        return _array_bytes(c.state)
+    if isinstance(c, (kc.RotatingKVCache, kc.ChunkedKVCache)):
+        return _array_bytes((c.keys, c.values))
+    if isinstance(c, kc.QuantizedKVCache):
+        return _slice_axis2_bytes(c.keys, c.offset) + _slice_axis2_bytes(c.values, c.offset)
+    if isinstance(c, kc.KVCache):
+        total = _slice_axis2_bytes(c.keys, c.offset) + _slice_axis2_bytes(c.values, c.offset)
+        ik = getattr(c, "ik", None)
+        if ik is not None:
+            total += _slice_axis2_bytes(ik, c.offset)
+        return total
+    if isinstance(c, kc.PoolingCache):
+        return _array_bytes((c.buf_kv, c.buf_gate, c.pooled))
+    if callable(getattr(c, "dequantize_for_apc", None)):
+        n_toks = int(getattr(c, "offset", getattr(c, "_idx", 0)) or 0)
+        return _quantized_deq_bytes(c, n_toks)
     return None
 
 
@@ -1926,14 +1990,24 @@ class Hosting:
                 mine = [h for h in handles if handle_ok(h, s.epoch)]
                 link.evicted.extend(mine)
 
-    def _reply_meta(self, s) -> dict:
+    def _reply_meta(self, s, reply: Frame | None = None) -> dict:
         """``evicted``: the snapshots of the link of ``s`` dropped since its
         last reply, which leave the link's handles. Called on the
-        connection's thread as the reply goes out."""
+        connection's thread as the reply goes out. If ``reply`` names a newly
+        created handle that was already evicted before the reply went out,
+        prioritize it ahead of truncation at ``MAX_EVICTED_PER_REPLY``."""
+        priority = None
+        if reply is not None and isinstance(reply.meta, dict):
+            h = reply.meta.get("handle")
+            if isinstance(h, int) and not isinstance(h, bool):
+                priority = h
         with self._lock:
             link = self._links.get(s)
             if link is None or not link.evicted:
                 return {}
+            if priority is not None and priority in link.evicted:
+                link.evicted.remove(priority)
+                link.evicted.insert(0, priority)
             gone = link.evicted[:MAX_EVICTED_PER_REPLY]
             del link.evicted[:MAX_EVICTED_PER_REPLY]
         for h in gone:
@@ -2554,13 +2628,13 @@ def _override(rope: dict | None):
 
 def _variant(vlm: dict | None, rope: dict | None, tables: str | None = None,
              dtype: str | None = None) -> str | None:
-    if vlm is None and rope is None and not tables and dtype is None:
+    if vlm is None and rope is None and tables is None and dtype is None:
         return None
     import hashlib
     import json
 
     doc = {"vlm": vlm and vlm["config"], "rope": rope}
-    if tables:
+    if tables is not None:
         doc["tables"] = tables
     if dtype is not None:
         doc["dtype"] = dtype

@@ -293,6 +293,7 @@ class Link:
         self._flushing = False           # a thread of the flusher sends them
         self.on_evicted: Callable[[list], object] | None = None
         self.on_draining: Callable[[], object] | None = None
+        self._draining_fired = False
         # The pairing this link proved; a link whose peer is removed or
         # paired again closes at its next request or look.
         self.watch: pairing.PairingWatch | None = None
@@ -454,15 +455,19 @@ class Link:
         """Send a request and return its final reply. A non-zero status
         raises :class:`ClusterRemoteError`; a broken link or a missed
         deadline closes the link and raises :class:`ClusterLinkError`."""
-        drained = self.draining
         try:
             return self._request(op, meta=meta, tensors=tensors, model=model, handle=handle,
                                  aux=aux, flags=flags, deadline=deadline,
                                  on_continue=on_continue, stats=stats, preauth=preauth)
         finally:
-            if self.draining and not drained and self.on_draining is not None:
+            fire = None
+            with self._lock:
+                if self.draining and not self._draining_fired and self.on_draining is not None:
+                    self._draining_fired = True
+                    fire = self.on_draining
+            if fire is not None:
                 try:
-                    self.on_draining()
+                    fire()
                 except Exception:  # noqa: BLE001 - the reply stands
                     _log.warning("cluster: the drain %s reported was not taken", self.peer,
                                  exc_info=True)
@@ -499,7 +504,8 @@ class Link:
                         f"{self.peer}: expected {protocol.op_name(op | protocol.REPLY)} "
                         f"seq {seq}, got {protocol.op_name(reply.op)} seq {reply.seq}",
                         peer=self.peer)
-                self.draining = bool(reply.flags & Flag.DRAINING)
+                if reply.flags & Flag.DRAINING:
+                    self.draining = True
                 if reply.flags & Flag.CONTINUE:
                     try:
                         state, nbytes = protocol.continue_state(reply)

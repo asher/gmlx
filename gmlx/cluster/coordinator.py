@@ -103,11 +103,20 @@ class Split:
                 raise ValueError(f"this split model takes {n + len(self.hops)} caches, "
                                  f"got {len(cache)}")
             local, remote = cache[:n], cache[n:]
+        from .hop import needs_row_keys
+        from .host import _row_sizes
+
         h, carry = adapter.begin(trunk, inputs, cache, kw)
         if self.embeds_first and _phase(h) == "prefill":
             # The tower runs here, so the first hop's local time, which
             # the profile learns as this Mac's layers, holds them alone.
             mx.eval(h)
+        row_keys = None
+        if local and h.ndim > 1 and h.shape[0] > 1 and needs_row_keys(adapter):
+            rows, cols = int(h.shape[0]), int(h.shape[1])
+            pre = _row_sizes(local, rows)
+            if pre is not None:
+                row_keys = tuple(s + cols for s in pre)
         given = adapter.carry_for(trunk, carry, 0, c)
         aux = adapter.local_aux(trunk, h, local, 0, c, given)
         h, back = adapter.layers(trunk, h, local, 0, c, aux, given)
@@ -124,7 +133,8 @@ class Split:
                     raise ValueError(f"a cache of another segment for layers "
                                      f"{hop.start}-{hop.end}")
             given = adapter.carry_for(trunk, carry, hop.start, hop.end)
-            h, back = hop.run(h, given, rc, carry_roles=self.spec.carry_roles, phase=phase)
+            h, back = hop.run(h, given, rc, carry_roles=self.spec.carry_roles,
+                              phase=phase, row_keys=row_keys)
             try:
                 carry = adapter.merge_carry(trunk, carry, back, hop.start, hop.end)
             except ClusterProtocolError as e:

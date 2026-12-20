@@ -744,3 +744,23 @@ def test_evicted_stand_in_with_none_handle_never_revives_and_deepcopy_guards_sam
     assert evicted_handles
     with cache_mod._HOLDERS_LOCK:
         assert (cache_mod._Same(seg), evicted_handles[-1]) not in cache_mod._HOLDERS
+
+
+def test_remote_segment_row_blocks_internal_ensure_and_batch_ops():
+    """RemoteSegmentRow must refuse _ensure(sync=False) as well as ensure() so
+    extend/filter/merge cannot silently issue CACHE_MAKE on a row view."""
+    from gmlx.cluster.cache import RemoteSegmentRow
+
+    seg = FakeSegment()
+    live = _live(seg, 16)
+    row = RemoteSegmentRow(live[2], 0)
+    n_ops = len(seg.ops)
+    with pytest.raises(TypeError, match="makes no cache"):
+        row._ensure(sync=False)
+    with pytest.raises(TypeError, match="makes no cache"):
+        row.extend(live[2])
+    with pytest.raises(TypeError, match="makes no cache"):
+        row.filter([0])
+    with pytest.raises(TypeError, match="makes no cache"):
+        RemoteSegmentCache.merge([row])
+    assert seg.ops[n_ops:] == []

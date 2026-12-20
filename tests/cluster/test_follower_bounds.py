@@ -1978,3 +1978,197 @@ def test_segment_enforces_drain_hold_when_budget_and_reserve_are_zero(monkeypatc
     spec_big = SimpleNamespace(footprint=25 * GB, weight_bytes=25 * GB, kv_bytes=0)
     with pytest.raises(SegmentNoRoom):
         pool.acquire("/s2.gguf", None, SEGMENT_KIND, build_spec=spec_big)
+
+
+def test_hop_ranges_enforces_per_row_bounds_and_missing_carries_fail_protocol():
+    """Hop._outputs forwards per-row bounds to carry_ranges, and missing
+    required family carries raise ClusterProtocolError instead of skipping."""
+    from types import SimpleNamespace
+
+    from gmlx.cluster import contract, hop as hop_mod, memory as cm
+    from gmlx.cluster.errors import ClusterProtocolError
+
+    # 1. Hop._outputs enforces per-row bounds on HyV4 top_k replies.
+    loop = contract.adapter_for("hy_v4")
+    trunk = SimpleNamespace(args=SimpleNamespace(index_topk=2))
+    closed: list[str] = []
+    hop = object.__new__(hop_mod.Hop)
+    hop.link = SimpleNamespace(close=lambda why="": closed.append(why), ended=lambda: False)
+    hop.peer = "beta"
+    hop.broken = None
+    class _FakeSplit:
+        def __init__(self, adapter, owner, hops):
+            self.adapter = adapter
+            self.owner = owner
+            self.hops = hops
+
+    fake_split = _FakeSplit(
+        SimpleNamespace(trunk_of=lambda o: o, carry_ranges=loop.carry_ranges),
+        trunk,
+        (hop,),
+    )
+    h = mx.zeros((2, 1, 1, 4), dtype=mx.float16)
+    hidden = P.Tensor.from_mx(h, P.ROLE_HIDDEN)
+    oob = P.Tensor.from_mx(mx.array([[[[0, 100]]], [[[0, 20]]]], dtype=mx.int32), P.ROLE_CARRY)
+    rep = P.Frame(op=Op.FORWARD | P.REPLY, seq=1, tensors=[hidden, oob], meta={"size": 100})
+    with cm.bound(fake_split):
+        # Row 1 length is 11; index 20 exceeds row 1's bound even though max is 101.
+        with pytest.raises(ClusterProtocolError, match="out of range"):
+            hop._outputs(rep, h, ("top_k",), cache=SimpleNamespace(size=lambda: 100),
+                         row_keys=(101, 11))
+    assert closed
+
+    # 2. Missing Gemma 4 per_layer_inputs raises ClusterProtocolError.
+    g4 = contract.adapter_for("gemma4_text")
+    g4_trunk = SimpleNamespace(
+        hidden_size_per_layer_input=16,
+        first_kv_shared_layer_idx=1,
+        config=SimpleNamespace(layer_types=["full_attention"]),
+        previous_kvs=[None],
+    )
+    with pytest.raises(ClusterProtocolError, match="per_layer_inputs"):
+        g4.layers(g4_trunk, mx.zeros((1, 2, 8), dtype=mx.float16), None, 0, 1,
+                  {"full_attention": None}, {})
+
+    # 3. Missing HY4-Flash engram_ids/engram_live and rows_at raise ClusterProtocolError.
+    hyf = contract.adapter_for("hy_v4_flash")
+    hyf_trunk = SimpleNamespace(
+        layers=[SimpleNamespace(engram=object(), engram_slot=0)],
+        engram_embed=object(),
+    )
+    with pytest.raises(ClusterProtocolError, match="engram_ids"):
+        hyf.local_aux(hyf_trunk, mx.zeros((1, 2, 1, 8), dtype=mx.float16), None, 0, 1, {})
+
+    from gmlx.cache import kv_cache as kc
+    from gmlx.models.hy_v4_flash import model as hyf_mod
+
+    rot = kc.BatchRotatingKVCache(8, [0, 0])
+    hyf_trunk2 = hyf_mod.HyV4FlashModel.__new__(hyf_mod.HyV4FlashModel)
+    hyf_trunk2["layers"] = [SimpleNamespace(engram=None)]
+    with pytest.raises(ClusterProtocolError, match="rows_at"):
+        hyf.layers(hyf_trunk2, mx.zeros((2, 1, 1, 8), dtype=mx.float16), [rot], 0, 1, None, {})
+
+    # 4. Missing DeepSeek-V4.1 engram_ids raises ClusterProtocolError.
+    dsv41 = contract.adapter_for("deepseek_v41")
+    dsv_trunk = SimpleNamespace(
+        layers=[SimpleNamespace(engram=SimpleNamespace(embed=object()), engram_slot=0)],
+        engram_embed=None,
+    )
+    with pytest.raises(ClusterProtocolError, match="engram_ids"):
+        dsv41.layers(
+            dsv_trunk, mx.zeros((1, 2, 4, 8), dtype=mx.float16), None, 0, 1,
+            {"mask": None, "offset": 0},
+            {"input_ids": mx.zeros((1, 2), dtype=mx.int32),
+             "pre_mix": mx.zeros((1, 2, 4), dtype=mx.float32)},
+        )
+
+
+def test_host_admit_promote_live_before_layers_reply_meta_grid_copied_bytes_and_variant():
+    """Verify host.py Medium fixes: _admit negative headroom on promote,
+    held.live set before layers() mutation, _reply_meta handle prioritization
+    past MAX_EVICTED_PER_REPLY, grid_capacity growth, side-effect-free
+    _copied_bytes, and _variant distinguishing tables=None vs ''."""
+    from types import SimpleNamespace
+
+    from gmlx.cache import kv_cache as kc
+    from gmlx.cache.kv_append import grid_capacity, mark_ring_own, ring_owned, seal_ring_own
+    from gmlx.cluster import host as hm, memory as cm
+    from gmlx.cluster.host import Hosting, SegmentHost, _Held, _Link, _copied_bytes, _variant
+
+    # 1. _admit refuses promote past kv_bytes when live headroom is negative.
+    h = object.__new__(SegmentHost)
+    h.spec = SimpleNamespace(start=0, end=2, kv_bytes=100, kv_rates=[(None, 1024)])
+    h.live_bytes = 90
+    h.cache_bytes = 200
+    h.headroom = lambda: -10
+    with pytest.raises(hm.SegmentOpError) as err:
+        h._admit(0, "a FORWARD", promote=50)
+    assert err.value.status == Status.E_NO_ROOM
+
+    # 2. _forward marks held.live = True before layers() runs so a mid-forward
+    # exception cannot leave a partially mutated cache marked live=False.
+    held = _Held([kc.KVCache()], live=False, rows=1)
+    h2 = object.__new__(SegmentHost)
+    h2.spec = SimpleNamespace(start=0, end=1, kv_bytes=1 << 30, kv_rates=None)
+    h2.model = object()
+    h2.dims = (8, None)
+    h2.kv_width = 8
+    h2.live_bytes = 0
+    h2.cache_bytes = 0
+    h2.headroom = lambda: 1 << 30
+    h2._forward_transient = lambda _h, _held: 0
+    h2._cluster_spec = lambda _t: SimpleNamespace(hidden_rank=3, carry_roles=())
+    h2.held = {1: held}
+
+    def boom_layers(*_a, **_kw):
+        assert held.live is True
+        raise RuntimeError("mid-forward boom")
+
+    h2.adapter = SimpleNamespace(
+        trunk_of=lambda m: m,
+        local_aux=lambda *a, **k: None,
+        layers=boom_layers,
+    )
+    step = P.Tensor.from_mx(mx.zeros((1, 1, 8), dtype=mx.float16), P.ROLE_HIDDEN)
+    with pytest.raises(RuntimeError, match="mid-forward boom"):
+        h2._forward(1, [step], 0)
+    assert held.live is True
+
+    # 3. _reply_meta prioritizes the newly created handle past MAX_EVICTED_PER_REPLY.
+    hosting = object.__new__(Hosting)
+    hosting._lock = threading.Lock()
+    s = object()
+    link_state = _Link()
+    new_h = 99999
+    link_state.evicted = list(range(1, hm.MAX_EVICTED_PER_REPLY + 50)) + [new_h]
+    hosting._links = {s: link_state}
+    rep = P.Frame(op=Op.CACHE_CLONE | P.REPLY, seq=1, meta={"handle": new_h})
+    extra = hosting._reply_meta(s, rep)
+    assert len(extra["evicted"]) == hm.MAX_EVICTED_PER_REPLY
+    assert extra["evicted"][0] == new_h
+
+    # 4. _grow_for and split_admission._peer_span use kv_append.grid_capacity.
+    kv_at_3840 = SimpleNamespace(size=lambda: 3840)
+    held_3840 = _Held([kv_at_3840], live=True, rows=1, nbytes=100)
+    want_delta = grid_capacity(3841, 256) - grid_capacity(3840, 256)
+    assert want_delta > 256  # grid step widens above 2048
+    assert h._grow_for(held_3840, 1) == want_delta * 1024
+
+    class _CostSplit:
+        closed = False
+
+        @staticmethod
+        def peer_kv_costs():
+            return [("beta", [(None, 1024.0)], 0.0, 1 << 40)]
+
+        @staticmethod
+        def peer_shares():
+            return []
+
+    split = _CostSplit()
+    model = SimpleNamespace(_gmlx_split=split)
+    _, best = cm.split_admission(model, 0, 0, 1 << 40, width=1, tokens=3841, live_rows=0)
+    assert best is not None and best[3] == pytest.approx(grid_capacity(3841, 256) * 1024.0)
+
+    # 5. _copied_bytes does not call extract(0), prefix_cache_snapshot(), or
+    # dequantize_for_apc(), and preserves RotatingKVCache ring ownership.
+    rot = kc.RotatingKVCache(32)
+    rot.update_and_fetch(mx.zeros((1, 2, 16, 8), dtype=mx.float16),
+                         mx.zeros((1, 2, 16, 8), dtype=mx.float16))
+    mark_ring_own(rot)
+    seal_ring_own(rot, mx.zeros((1,), dtype=mx.float32))
+    assert ring_owned(rot, rot.keys, rot.values)
+    assert _copied_bytes(rot) == rot.keys.nbytes + rot.values.nbytes
+    assert ring_owned(rot, rot.keys, rot.values)
+
+    bk = kc.BatchKVCache([2])
+    bk.update_and_fetch(mx.zeros((1, 2, 10, 8), dtype=mx.float16),
+                        mx.zeros((1, 2, 10, 8), dtype=mx.float16))
+    orig_extract = bk.extract
+    bk.extract = lambda _i: (_ for _ in ()).throw(AssertionError("extract called"))
+    assert _copied_bytes(bk) == orig_extract(0).keys.nbytes + orig_extract(0).values.nbytes
+
+    # 6. _variant distinguishes tables=None from tables="".
+    assert _variant(None, None, None) is None
+    assert _variant(None, None, "") is not None
+    assert _variant(None, None, "") != _variant(None, None, "memory")

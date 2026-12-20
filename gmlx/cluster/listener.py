@@ -857,7 +857,9 @@ class Listener:
         # on none) moves the host and keeps the stored port.
         port = identity.port_of(theirs.get("port"))
         try:
-            self.home.update_address(id_c, _host_of(conn.peer), port)
+            self.home.update_address(id_c, _host_of(conn.peer), port,
+                                     expected_key=peer.key,
+                                     preserve_non_loopback=True)
         except (pairing.PairingError, OSError):
             pass
         return session
@@ -1018,7 +1020,12 @@ class Listener:
         """``reply`` with what every reply on ``s`` carries: the session's
         flags and the host's fields."""
         reply.flags |= self._flags(s)
-        extra = self.reply_meta(s) if self.reply_meta is not None else None
+        extra = None
+        if self.reply_meta is not None:
+            try:
+                extra = self.reply_meta(s, reply)
+            except TypeError:
+                extra = self.reply_meta(s)
         if extra:
             reply.meta = {**(reply.meta or {}), **extra}
         return reply

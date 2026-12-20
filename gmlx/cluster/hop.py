@@ -356,7 +356,8 @@ class Hop(SegmentRef):
 
     # The forward.
 
-    def run(self, h, carry: dict, cache, *, carry_roles=(), phase: str | None = None):
+    def run(self, h, carry: dict, cache, *, carry_roles=(), phase: str | None = None,
+            row_keys=None):
         """Run the segment's layers on ``h`` and ``carry`` against ``cache``,
         the request's stand-in for this segment, or no caches for None.
         Returns the hidden state, every column of it, and the carry.
@@ -382,7 +383,7 @@ class Hop(SegmentRef):
             self._failed(e, request=True)
             raise
         t_reply = time.perf_counter_ns()
-        out, out_carry = self._outputs(reply, h, carry_roles, cache)
+        out, out_carry = self._outputs(reply, h, carry_roles, cache, row_keys=row_keys)
         self.ledger.record(phase or "decode", stage_of(
             t0_ns=t0, t_eval_ns=t_eval, t_ser_ns=t_ser, t_sent_ns=t_sent, t_reply_ns=t_reply,
             t_done_ns=time.perf_counter_ns(), stats=reply.stats,
@@ -402,7 +403,7 @@ class Hop(SegmentRef):
             self.live_bytes = int(reply.stats.cache_bytes)
         return out, out_carry
 
-    def _outputs(self, reply, h, carry_roles, cache=None):
+    def _outputs(self, reply, h, carry_roles, cache=None, *, row_keys=None):
         """The hidden state and carry of a FORWARD's reply: one hidden state
         of the sent shape and the carry roles of the segment, each integer
         one in the range its family declares (``carry_ranges``) for the
@@ -418,7 +419,7 @@ class Hop(SegmentRef):
                 raise self.bad_reply(
                     f"a FORWARD reply reports cache size {size}, past {max_keys}"
                 )
-        ranges = self._ranges(h, cache, meta)
+        ranges = self._ranges(h, cache, meta, row_keys=row_keys)
         hidden = [t for t in reply.tensors if t.role == protocol.ROLE_HIDDEN]
         bad = None
         if len(hidden) != 1 or tuple(hidden[0].shape) != want or hidden[0].dtype not in _FLOATS:
@@ -442,7 +443,7 @@ class Hop(SegmentRef):
             raise self.bad_reply(bad)
         return hidden[0].to_mx(), carry
 
-    def _ranges(self, h, cache, meta: dict) -> dict | None:
+    def _ranges(self, h, cache, meta: dict, *, row_keys=None) -> dict | None:
         """The carry ranges of the split model whose forward runs on this
         thread (``memory.bound``), for a hop of ``h`` over the stand-in
         ``cache``, bounded by ``cache.size() + cols`` (never widened by an
@@ -457,7 +458,7 @@ class Hop(SegmentRef):
         held = int(cache.size()) if cache is not None else 0
         keys = held + cols
         return carry_ranges(split.adapter, split.adapter.trunk_of(split.owner), rows=rows,
-                            cols=cols, keys=keys, batch=rows > 1)
+                            cols=cols, keys=keys, batch=rows > 1, row_keys=row_keys)
 
     def bad_reply(self, why: str) -> ClusterProtocolError:
         """Close the link over a reply that is not what the segment makes,
