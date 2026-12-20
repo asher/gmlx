@@ -84,9 +84,10 @@ def test_one_row_under_the_fused_width_materializes(dim, mask):
 @pytest.mark.parametrize("dim", [192, 512])
 def test_unfused_head_dims_materialize(dim):
     assert pd.fused_min_rows(dim) == 0
-    q_len, k_len = 1024, 8192
-    assert _score_bytes(dim, q_len, k_len, "causal") > (
-        0.5 * _dense(q_len, k_len))
+    # On MLX 0.32.5 non-NAX GPUs, dim=512 causal at q_len=1024 uses a chunked
+    # fallback (~0.25x dense), so check causal at 512 rows and array at 1024.
+    assert _score_bytes(dim, 512, 8192, "causal") > 0.5 * _dense(512, 8192)
+    assert _score_bytes(dim, 1024, 8192, "array") > 0.5 * _dense(1024, 8192)
 
 
 def test_head_dim_256_without_a_mask_materializes():

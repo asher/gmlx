@@ -6,6 +6,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `gmlx rl` and `gmlx.tune.rl.train_rl` run Dr.GRPO, GRPO, and DAPO LoRA
+  training on resident GGUFs with memory preflight, Python and subprocess
+  verifiers, checkpoints, and eval.
+
 ## [0.5.14] - 2026-12-20
 
 ### Added

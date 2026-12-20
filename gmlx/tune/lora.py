@@ -10,6 +10,7 @@ serving path with ``--adapter``.
 """
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Iterable
 
@@ -24,19 +25,34 @@ LORA_KEYS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
              "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
 
 
-def lora_scale(rank: int, scale: float | None = None, alpha: float | None = None) -> float:
-    """The multiplier on the low-rank product: ``alpha / rank`` when alpha is
-    given (the PEFT convention, so the update norm does not grow with the
-    rank), else ``scale`` as is (mlx-lm's convention; the GGUF adapter stores
-    ``alpha = scale * rank``). Exactly one of the two must be given."""
+def lora_scale(
+    rank: int,
+    scale: float | None = None,
+    alpha: float | None = None,
+    *,
+    rslora: bool = False,
+) -> float:
+    """The multiplier on the low-rank product: ``alpha / rank`` (or
+    ``alpha / sqrt(rank)`` when ``rslora`` is True) when alpha is given, else
+    ``scale`` as is (the GGUF adapter stores ``alpha = scale * rank``).
+    Exactly one of ``scale`` and ``alpha`` must be given, and ``rslora``
+    cannot be combined with raw ``scale``."""
     if rank < 1:
         raise ValueError(f"LoRA rank must be at least 1, got {rank}")
     if (alpha is None) == (scale is None):
         raise ValueError("give exactly one of scale and alpha")
+    if rslora and scale is not None:
+        raise ValueError("rslora cannot be combined with raw scale; pass alpha instead")
     if alpha is not None:
-        return float(alpha) / rank
+        a = float(alpha)
+        if not (math.isfinite(a) and a > 0.0):
+            raise ValueError(f"LoRA alpha must be finite and > 0, got {alpha}")
+        return a / math.sqrt(rank) if rslora else a / float(rank)
     assert scale is not None
-    return float(scale)
+    s = float(scale)
+    if not (math.isfinite(s) and s > 0.0):
+        raise ValueError(f"LoRA scale must be finite and > 0, got {scale}")
+    return s
 
 
 def _layer_list(model):

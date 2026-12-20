@@ -1,0 +1,290 @@
+"""Atomic, fingerprinted checkpoints for RLVR training and resume."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+from collections.abc import Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from gmlx.tune.rl import RLConfig
+
+
+def prompts_digest(prompts: Sequence[dict[str, Any]]) -> str:
+    """Stable SHA-256 digest of a prompt list."""
+    raw = json.dumps(
+        list(prompts), sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def model_file_identity(
+    path: str | None, *, base_arch: str | None = None
+) -> dict[str, Any]:
+    """Identify a GGUF base (or shard set) by total size and leading bytes."""
+    if path is None or not os.path.isfile(path):
+        return {"arch": base_arch}
+    from gmlx.load.preflight import find_split_shards
+
+    shards = find_split_shards(path) or [path]
+    total_size = 0
+    h = hashlib.sha256()
+    for p in shards:
+        total_size += os.path.getsize(p)
+        with open(p, "rb") as f:
+            h.update(f.read(65536))
+    return {"arch": base_arch, "size": total_size, "sha256_head": h.hexdigest()}
+
+
+def rl_fingerprint(
+    cfg: RLConfig,
+    *,
+    lora_mult: float,
+    model_ident: dict[str, Any],
+    prompts_hash: str,
+    rollout_batch_size: int | None = None,
+) -> dict[str, Any]:
+    """Fields that must match when resuming an RL checkpoint."""
+    norm_adv = (
+        bool(cfg.algo != "dr_grpo") if cfg.norm_adv is None else bool(cfg.norm_adv)
+    )
+    tis_cap = (
+        None
+        if cfg.tis_cap is None or float(cfg.tis_cap) == 0.0
+        else float(cfg.tis_cap)
+    )
+    reward_cmd = (
+        None
+        if cfg.reward_cmd is None
+        else (
+            cfg.reward_cmd
+            if isinstance(cfg.reward_cmd, str)
+            else list(cfg.reward_cmd)
+        )
+    )
+    return {
+        "algo": cfg.algo,
+        "steps": int(cfg.steps),
+        "prompts_per_step": int(cfg.prompts_per_step),
+        "group_size": int(cfg.group_size),
+        "rollout_batch_size": (
+            cfg.rollout_batch_size
+            if rollout_batch_size is None
+            else int(rollout_batch_size)
+        ),
+        "micro_batch": int(cfg.micro_batch),
+        "mu_steps": int(cfg.mu_steps),
+        "max_completion_tokens": int(cfg.max_completion_tokens),
+        "overlong_handling": cfg.overlong_handling,
+        "overlong_buffer": int(cfg.overlong_buffer),
+        "overlong_max_penalty": float(cfg.overlong_max_penalty),
+        "norm_adv": norm_adv,
+        "kl_beta": float(cfg.kl_beta),
+        "tis_cap": tis_cap,
+        "clip_low": float(cfg.clip_low),
+        "clip_high": float(cfg.clip_high),
+        "entropy_coef": float(cfg.entropy_coef),
+        "rank": int(cfg.rank),
+        "lora_scale": float(lora_mult),
+        "rslora": bool(cfg.rslora),
+        "learning_rate": float(cfg.learning_rate),
+        "lora_plus_ratio": float(cfg.lora_plus_ratio),
+        "warmup": float(cfg.warmup),
+        "weight_decay": float(cfg.weight_decay),
+        "grad_clip": float(cfg.grad_clip),
+        "num_layers": cfg.num_layers,
+        "keys": None if cfg.keys is None else list(cfg.keys),
+        "kv_bits": cfg.kv_bits,
+        "system_prompt": cfg.system_prompt,
+        "thinking": cfg.thinking,
+        "apply_chat_template": bool(cfg.apply_chat_template),
+        "reward_cmd": reward_cmd,
+        "on_reward_error": cfg.on_reward_error,
+        "seed": int(cfg.seed),
+        "hf_source": cfg.hf_source,
+        "prompts_hash": prompts_hash,
+        "model": dict(model_ident),
+    }
+
+
+def _probe_dir_writable(d: Path) -> None:
+    if d.exists() and not d.is_dir():
+        raise ValueError(f"checkpoint path {d} exists and is not a directory")
+    made: list[Path] = []
+    cur = d.resolve()
+    while not cur.exists() and cur.parent != cur:
+        made.append(cur)
+        cur = cur.parent
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        probe = d / ".write_probe"
+        with open(probe, "wb"):
+            pass
+        os.remove(probe)
+    except OSError as e:
+        raise OSError(f"cannot write checkpoint directory {d}: {e}") from e
+    finally:
+        for p in made:
+            try:
+                p.rmdir()
+            except OSError:
+                break
+
+
+def _restore_old_if_needed(ckpt_dir: Path) -> Path:
+    last = ckpt_dir / "last"
+    old = ckpt_dir / "last.old"
+    if not last.exists() and old.exists():
+        os.replace(old, last)
+    return last
+
+
+def check_ckpt_dir_ready(ckpt_dir: Path, *, resume: bool) -> Path | None:
+    """Validate ``ckpt_dir`` before model load or training.
+
+    Without ``resume``, refuses existing checkpoints so a fresh run never
+    overwrites an earlier run. With ``resume``, recovers ``last.old`` if needed
+    and returns the checkpoint directory to load from.
+    """
+    _probe_dir_writable(ckpt_dir)
+    if not resume:
+        held = [
+            name
+            for name in ("last", "last.old", "last.tmp", "state.json")
+            if (ckpt_dir / name).exists()
+        ]
+        if held:
+            raise ValueError(
+                f"checkpoint directory {ckpt_dir} already contains "
+                f"{', '.join(held)}; pass --resume to continue it, choose "
+                "another --ckpt-dir, or remove it"
+            )
+        return None
+    last = _restore_old_if_needed(ckpt_dir)
+    if not (last / "state.json").is_file():
+        raise ValueError(
+            f"--resume requested, but no checkpoint state.json found under {last}"
+        )
+    return last
+
+
+def _fsync_file(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_json_fsync(path: Path, payload: dict[str, Any]) -> None:
+    raw = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def check_ckpt_fingerprint(
+    ckpt_dir: Path, expected_fingerprint: dict[str, Any]
+) -> dict[str, Any]:
+    """Validate ``state.json`` fingerprint before spawning workers or loading."""
+    last = _restore_old_if_needed(ckpt_dir)
+    state_path = last / "state.json"
+    if not state_path.is_file():
+        raise ValueError(f"no checkpoint state.json found under {last}")
+    with open(state_path, encoding="utf-8") as f:
+        state = json.load(f)
+    saved_fp = state.get("fingerprint") or {}
+    diffs = [
+        f"{k}: {saved_fp.get(k)!r} -> {expected_fingerprint.get(k)!r}"
+        for k in sorted(set(saved_fp) | set(expected_fingerprint))
+        if saved_fp.get(k) != expected_fingerprint.get(k)
+    ]
+    if diffs:
+        raise ValueError(
+            "checkpoint fingerprint mismatch on --resume ("
+            + ", ".join(diffs)
+            + "); use a fresh --ckpt-dir or match the original settings"
+        )
+    return state
+
+
+def save_rl_checkpoint(
+    ckpt_dir: Path, model: Any, opt: Any, state: dict[str, Any]
+) -> None:
+    """Atomically write trainable weights, optimizer state, and run state to ``ckpt_dir/last``."""
+    import mlx.core as mx
+    from mlx.utils import tree_flatten
+
+    subs = getattr(opt, "optimizers", (opt,))
+    if not any(
+        set(getattr(sub, "state", None) or ()) - {"step", "learning_rate"}
+        for sub in subs
+    ):
+        opt.init(model.trainable_parameters())
+    mx.eval(model.trainable_parameters(), opt.state)
+
+    last = ckpt_dir / "last"
+    tmp = ckpt_dir / "last.tmp"
+    old = ckpt_dir / "last.old"
+    for stale in (tmp, old):
+        if stale.exists():
+            shutil.rmtree(stale)
+    tmp.mkdir(parents=True)
+    try:
+        params: dict[str, Any] = dict(tree_flatten(model.trainable_parameters()))
+        ostate: dict[str, Any] = dict(tree_flatten(opt.state))
+        mx.save_safetensors(str(tmp / "trainable.safetensors"), params)
+        mx.save_safetensors(str(tmp / "optimizer.safetensors"), ostate)
+        _fsync_file(tmp / "trainable.safetensors")
+        _fsync_file(tmp / "optimizer.safetensors")
+        _write_json_fsync(tmp / "state.json", state)
+        if last.exists():
+            os.replace(last, old)
+        os.replace(tmp, last)
+        _fsync_dir(ckpt_dir)
+        if old.exists():
+            shutil.rmtree(old)
+    except BaseException:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def load_rl_checkpoint(
+    ckpt_dir: Path,
+    model: Any,
+    opt: Any,
+    expected_fingerprint: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate fingerprint and restore trainable weights and optimizer state."""
+    import mlx.core as mx
+    from mlx.utils import tree_unflatten
+
+    state = check_ckpt_fingerprint(ckpt_dir, expected_fingerprint)
+    last = ckpt_dir / "last"
+    params = mx.load(str(last / "trainable.safetensors"))
+    if not isinstance(params, dict):
+        raise ValueError(f"unexpected trainable.safetensors payload in {last}")
+    model.update(tree_unflatten(list(params.items())))
+    ostate = mx.load(str(last / "optimizer.safetensors"))
+    if not isinstance(ostate, dict):
+        raise ValueError(f"unexpected optimizer.safetensors payload in {last}")
+    opt.state = tree_unflatten(list(ostate.items()))
+    mx.eval(model.trainable_parameters(), opt.state)
+    return state

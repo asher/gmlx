@@ -1,0 +1,613 @@
+"""``gmlx rl`` command line interface for RLVR LoRA post-training on GGUF models."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import sys
+from pathlib import Path
+
+from gmlx.tune.lora import LORA_KEYS, probe_writable, resolve_model_arg
+from gmlx.tune.rl import RLConfig, train_rl, validate_rl_config
+from gmlx.tune.rl_ckpt import check_ckpt_dir_ready
+from gmlx.tune.rl_preflight import RLMemoryRefused
+from gmlx.tune.rl_reward import (
+    RewardItemError,
+    RewardWorkerError,
+    load_prompts_jsonl,
+    load_reward_callable,
+    validate_prompt_items,
+)
+
+
+def _parse_keys(text: str) -> tuple[str, ...]:
+    parts = tuple(p.strip() for p in text.split(",") if p.strip())
+    if not parts:
+        raise argparse.ArgumentTypeError("keys list must not be empty")
+    return parts
+
+
+def _build_parser(prog: str) -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog=prog,
+        description=(
+            "Train a LoRA adapter with RLVR (Dr.GRPO, GRPO, or DAPO) over a "
+            "frozen resident GGUF model and export a GGUF adapter."
+        ),
+    )
+    p.add_argument(
+        "model",
+        help=(
+            "Base GGUF path (sharded ok), or a server-config model id or alias "
+            "resolved via --config or the default config."
+        ),
+    )
+    p.add_argument(
+        "--config",
+        default=None,
+        metavar="FILE",
+        help=(
+            "Server config YAML to resolve a model id or alias when model is "
+            "not a file on disk (default: first default config)."
+        ),
+    )
+    p.add_argument(
+        "--prompts",
+        required=True,
+        metavar="PATH",
+        help=(
+            "Training prompts JSONL path. Rows may include optional "
+            "'split': 'train' or 'eval'."
+        ),
+    )
+    p.add_argument(
+        "--eval-prompts",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Held-out eval prompts JSONL path, scored greedily at step 0, "
+            "every --eval-every steps, and at completion (default: None)."
+        ),
+    )
+    reward_grp = p.add_mutually_exclusive_group(required=True)
+    reward_grp.add_argument(
+        "--reward",
+        default=None,
+        metavar="SPEC",
+        help=(
+            "In-process Python verifier callable formatted as 'module:fn' or "
+            "'file.py:fn' (no kill timeout)."
+        ),
+    )
+    reward_grp.add_argument(
+        "--reward-cmd",
+        default=None,
+        metavar="CMD",
+        help=(
+            "Command string for a persistent JSONL reward worker subprocess "
+            "(parsed like a shell command, run directly without a shell, "
+            "started before model load)."
+        ),
+    )
+    p.add_argument(
+        "--reward-timeout",
+        type=float,
+        default=30.0,
+        metavar="SEC",
+        help="Per-step batch timeout in seconds for --reward-cmd (default: 30.0).",
+    )
+    p.add_argument(
+        "--on-reward-error",
+        choices=("abort", "mask", "zero"),
+        default="abort",
+        help=(
+            "Per-item verifier error policy: abort, mask, or zero "
+            "(default: abort). Worker crashes and timeouts always abort."
+        ),
+    )
+    p.add_argument(
+        "--adapter-out",
+        required=True,
+        metavar="PATH",
+        help=(
+            "Output path for the exported .gguf LoRA adapter "
+            "(checked for writability before loading the model)."
+        ),
+    )
+    p.add_argument(
+        "--algo",
+        choices=("dr_grpo", "grpo", "dapo"),
+        default="dr_grpo",
+        help="Policy-gradient algorithm: dr_grpo, grpo, or dapo (default: dr_grpo).",
+    )
+    p.add_argument(
+        "--steps",
+        type=int,
+        default=100,
+        metavar="N",
+        help="Number of RL training steps (default: 100).",
+    )
+    p.add_argument(
+        "--prompts-per-step",
+        type=int,
+        default=4,
+        metavar="N",
+        help="Prompt slots per RL step, cycling sequentially through --prompts (default: 4).",
+    )
+    p.add_argument(
+        "--group-size",
+        type=int,
+        default=8,
+        metavar="N",
+        help="Rollout completions generated per prompt (default: 8).",
+    )
+    p.add_argument(
+        "--rollout-batch-size",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Maximum concurrent decode rows during rollouts. Prefill always "
+            "runs one row at a time (default: device decode batch, usually 8)."
+        ),
+    )
+    p.add_argument(
+        "--micro-batch",
+        type=int,
+        default=1,
+        metavar="N",
+        help=(
+            "Trajectories per forward/backward gradient accumulation chunk, "
+            "right-padded when >= 2 (default: 1)."
+        ),
+    )
+    p.add_argument(
+        "--mu-steps",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Optimizer updates performed per rollout batch (default: 1).",
+    )
+    p.add_argument(
+        "--max-completion-tokens",
+        type=int,
+        default=1024,
+        metavar="N",
+        help="Maximum generated tokens per completion (default: 1024).",
+    )
+    p.add_argument(
+        "--overlong",
+        choices=("mask", "soft_penalty", "keep"),
+        default="mask",
+        help=(
+            "Handling for overlong completions: mask (drop truncated), "
+            "soft_penalty (penalize valid replies near the cap), or keep "
+            "(default: mask)."
+        ),
+    )
+    p.add_argument(
+        "--overlong-buffer",
+        type=int,
+        default=256,
+        metavar="N",
+        help=(
+            "Linear penalty ramp width in tokens for --overlong soft_penalty "
+            "(default: 256)."
+        ),
+    )
+    p.add_argument(
+        "--overlong-max-penalty",
+        type=float,
+        default=1.0,
+        metavar="F",
+        help="Maximum penalty subtracted by --overlong soft_penalty (default: 1.0).",
+    )
+    p.add_argument(
+        "--norm-adv",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Normalize group advantages by group standard deviation (default: "
+            "off for dr_grpo, on for grpo and dapo)."
+        ),
+    )
+    p.add_argument(
+        "--kl-beta",
+        type=float,
+        default=0.0,
+        metavar="F",
+        help=(
+            "Schulman k3 KL penalty weight against the frozen base policy. "
+            "0.0 skips the reference forward pass (default: 0.0)."
+        ),
+    )
+    p.add_argument(
+        "--tis-cap",
+        type=float,
+        default=2.0,
+        metavar="F",
+        help=(
+            "Truncated importance sampling cap for policy-gradient terms. "
+            "0 disables TIS (default: 2.0)."
+        ),
+    )
+    p.add_argument(
+        "--clip-low",
+        type=float,
+        default=0.2,
+        metavar="F",
+        help="Lower PPO/DAPO ratio clip bound in (0, 1) (default: 0.2).",
+    )
+    p.add_argument(
+        "--clip-high",
+        type=float,
+        default=0.28,
+        metavar="F",
+        help="Upper PPO/DAPO ratio clip bound > 0 (default: 0.28).",
+    )
+    p.add_argument(
+        "--entropy-coef",
+        type=float,
+        default=0.0,
+        metavar="F",
+        help="Subtracted per-token entropy bonus weight >= 0 (default: 0.0).",
+    )
+    p.add_argument(
+        "--rank",
+        type=int,
+        default=8,
+        metavar="N",
+        help="LoRA rank >= 1 (default: 8).",
+    )
+    p.add_argument(
+        "--lora-alpha",
+        type=float,
+        default=None,
+        metavar="F",
+        help=(
+            "LoRA alpha > 0, mutually exclusive with --scale "
+            "(default: 2 * rank)."
+        ),
+    )
+    p.add_argument(
+        "--scale",
+        type=float,
+        default=None,
+        metavar="F",
+        help=(
+            "Raw LoRA multiplier > 0, mutually exclusive with --lora-alpha "
+            "and --rslora (default: None)."
+        ),
+    )
+    p.add_argument(
+        "--rslora",
+        action="store_true",
+        default=False,
+        help="Use alpha / sqrt(rank) scaling. Incompatible with --scale (default: off).",
+    )
+    p.add_argument(
+        "--learning-rate",
+        type=float,
+        default=1e-4,
+        metavar="F",
+        help="Base AdamW learning rate (default: 1e-4).",
+    )
+    p.add_argument(
+        "--lora-plus-ratio",
+        type=float,
+        default=1.0,
+        metavar="F",
+        help="LoRA+ learning-rate multiplier on lora_b weights relative to lora_a (default: 1.0).",
+    )
+    p.add_argument(
+        "--warmup",
+        type=float,
+        default=0.05,
+        metavar="F",
+        help="Linear warmup fraction of steps * mu_steps in [0, 1] (default: 0.05).",
+    )
+    p.add_argument(
+        "--weight-decay",
+        type=float,
+        default=0.0,
+        metavar="F",
+        help="AdamW weight decay >= 0 (default: 0.0).",
+    )
+    p.add_argument(
+        "--grad-clip",
+        type=float,
+        default=1.0,
+        metavar="F",
+        help="Global L2 gradient-norm clip. 0 disables clipping (default: 1.0).",
+    )
+    p.add_argument(
+        "--num-layers",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Number of top decoder layers to adapt (default: all layers).",
+    )
+    p.add_argument(
+        "--keys",
+        type=_parse_keys,
+        default=LORA_KEYS,
+        metavar="LIST",
+        help=(
+            "Comma-separated layer-relative module paths to adapt, such as "
+            "self_attn.q_proj,mlp.down_proj. Output head keys are refused "
+            "(default: self_attn.{q,k,v,o}_proj and mlp.{gate,up,down}_proj)."
+        ),
+    )
+    p.add_argument(
+        "--grad-checkpoint",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Enable per-layer activation checkpointing during backward. "
+            "Unsupported architectures are refused even with "
+            "--no-grad-checkpoint (default: on)."
+        ),
+    )
+    p.add_argument(
+        "--kv-bits",
+        type=int,
+        default=None,
+        metavar="BITS",
+        help=(
+            "Optional uniform affine rollout KV cache quantization bits "
+            "(2, 3, 4, 6, or 8, group size 64). Unsupported stacks fall back "
+            "to fp16 or refuse (default: None)."
+        ),
+    )
+    p.add_argument(
+        "--system-prompt",
+        default=None,
+        metavar="STR",
+        help="Optional system message prepended before templated prompts (default: None).",
+    )
+    p.add_argument(
+        "--thinking",
+        choices=("on", "off", "adaptive"),
+        default=None,
+        help=(
+            "Thinking template control: on, off, or adaptive "
+            "(default: model template default)."
+        ),
+    )
+    p.add_argument(
+        "--no-chat-template",
+        action="store_true",
+        default=False,
+        help=(
+            "Treat each row's 'prompt' text as already templated. Refuses "
+            "'messages' rows, --system-prompt, and --thinking (default: off)."
+        ),
+    )
+    p.add_argument(
+        "--eval-every",
+        type=int,
+        default=25,
+        metavar="N",
+        help="Held-out greedy eval interval in steps (default: 25).",
+    )
+    p.add_argument(
+        "--ckpt-dir",
+        default="./rl-ckpt",
+        metavar="DIR",
+        help=(
+            "Checkpoint directory. Refuses existing checkpoints unless --resume "
+            "is passed (default: ./rl-ckpt)."
+        ),
+    )
+    p.add_argument(
+        "--no-ckpt",
+        action="store_true",
+        default=False,
+        help="Disable saving run checkpoints (default: off).",
+    )
+    p.add_argument(
+        "--save-every",
+        type=int,
+        default=25,
+        metavar="N",
+        help="Checkpoint save interval in steps (default: 25).",
+    )
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        default=False,
+        help="Resume training from the checkpoint in --ckpt-dir (default: off).",
+    )
+    p.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        metavar="N",
+        help="Master seed driving deterministic per-row rollouts and LoRA initialization (default: 0).",
+    )
+    p.add_argument(
+        "--cache-limit-gb",
+        type=float,
+        default=None,
+        metavar="F",
+        help="Optional upper ceiling in GB on MLX's buffer cache (default: auto).",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Proceed past whole-machine memory preflight refusals (default: off).",
+    )
+    p.add_argument(
+        "--chunk",
+        type=int,
+        default=512,
+        metavar="N",
+        help=(
+            "Row chunk size for the chunked LM head projection. Larger chunks "
+            "use more temporary logit memory (default: 512)."
+        ),
+    )
+    p.add_argument(
+        "--strict-gap-guard",
+        action="store_true",
+        default=False,
+        help="Raise an error instead of warning if rollout_learner_gap spikes (default: off).",
+    )
+    p.add_argument(
+        "--hf-source",
+        default=None,
+        metavar="ID",
+        help="Optional HF repo id or directory for tokenizer/config fallback (default: None).",
+    )
+    return p
+
+
+def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
+    parser = _build_parser(prog)
+    a = parser.parse_args(argv)
+
+    ckpt_dir = None if a.no_ckpt else a.ckpt_dir
+    if a.resume and a.no_ckpt:
+        print("error: --resume cannot be combined with --no-ckpt", file=sys.stderr)
+        return 2
+
+    adapter_out = os.path.abspath(os.path.expanduser(a.adapter_out))
+    if a.adapter_out.endswith(os.sep):
+        adapter_out += os.sep
+
+    try:
+        train_prompts, eval_prompts = load_prompts_jsonl(a.prompts, a.eval_prompts)
+        cfg = RLConfig(
+            algo=a.algo,
+            steps=a.steps,
+            prompts_per_step=a.prompts_per_step,
+            group_size=a.group_size,
+            rollout_batch_size=a.rollout_batch_size,
+            micro_batch=a.micro_batch,
+            mu_steps=a.mu_steps,
+            max_completion_tokens=a.max_completion_tokens,
+            overlong_handling=a.overlong,
+            overlong_buffer=a.overlong_buffer,
+            overlong_max_penalty=a.overlong_max_penalty,
+            norm_adv=a.norm_adv,
+            kl_beta=a.kl_beta,
+            tis_cap=None if a.tis_cap == 0.0 else a.tis_cap,
+            clip_low=a.clip_low,
+            clip_high=a.clip_high,
+            entropy_coef=a.entropy_coef,
+            rank=a.rank,
+            lora_alpha=a.lora_alpha,
+            scale=a.scale,
+            rslora=a.rslora,
+            learning_rate=a.learning_rate,
+            lora_plus_ratio=a.lora_plus_ratio,
+            warmup=a.warmup,
+            weight_decay=a.weight_decay,
+            grad_clip=a.grad_clip,
+            dropout=0.0,
+            num_layers=a.num_layers,
+            keys=a.keys,
+            grad_checkpoint=bool(a.grad_checkpoint),
+            kv_bits=a.kv_bits,
+            system_prompt=a.system_prompt,
+            thinking=a.thinking,
+            apply_chat_template=not a.no_chat_template,
+            eval_prompts=eval_prompts or None,
+            eval_every=a.eval_every,
+            reward_cmd=a.reward_cmd,
+            reward_timeout=a.reward_timeout,
+            on_reward_error=a.on_reward_error,
+            ckpt_dir=ckpt_dir,
+            save_every=a.save_every,
+            resume=a.resume,
+            seed=a.seed,
+            cache_limit_gb=a.cache_limit_gb,
+            force=a.force,
+            chunk=a.chunk,
+            strict_gap_guard=a.strict_gap_guard,
+            hf_source=a.hf_source,
+        )
+        validate_rl_config(cfg)
+        validate_prompt_items(
+            train_prompts,
+            system_prompt=cfg.system_prompt,
+            thinking=cfg.thinking,
+            apply_chat_template=cfg.apply_chat_template,
+        )
+        if eval_prompts:
+            validate_prompt_items(
+                eval_prompts,
+                system_prompt=cfg.system_prompt,
+                thinking=cfg.thinking,
+                apply_chat_template=cfg.apply_chat_template,
+            )
+        err = probe_writable(adapter_out)
+        if err is not None:
+            raise OSError(f"cannot write --adapter-out {adapter_out}: {err}")
+        if ckpt_dir is not None:
+            check_ckpt_dir_ready(Path(ckpt_dir).expanduser(), resume=cfg.resume)
+        reward_fn = load_reward_callable(a.reward) if a.reward is not None else None
+    except (ValueError, OSError, ImportError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+    base, note, res_err = resolve_model_arg(a.model, a.config)
+    if res_err is not None:
+        print(f"error: {res_err}", file=sys.stderr)
+        return 2
+    if note is not None:
+        print(f"[config] {note}")
+
+    stop_requested = False
+    prev_handler = None
+    has_sig = False
+
+    def _on_sigint(_signum, _frame):
+        nonlocal stop_requested
+        if not stop_requested:
+            stop_requested = True
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            try:
+                os.write(
+                    2,
+                    b"\nstopping after current step (press Ctrl-C again to abort immediately)\n",
+                )
+            except OSError:
+                pass
+
+    try:
+        try:
+            prev_handler = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, _on_sigint)
+            has_sig = True
+        except ValueError:
+            has_sig = False
+
+        out_path, n_modules = train_rl(
+            os.path.abspath(os.path.expanduser(base))
+            if os.path.exists(os.path.expanduser(base))
+            else base,
+            prompts=train_prompts,
+            reward_fn=reward_fn,
+            out_path=adapter_out,
+            config=cfg,
+            should_stop=lambda: stop_requested,
+            log_fn=print,
+        )
+    except (RLMemoryRefused, ValueError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    except (RewardWorkerError, RewardItemError, RuntimeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    finally:
+        if has_sig and prev_handler is not None:
+            signal.signal(signal.SIGINT, prev_handler)
+
+    if stop_requested:
+        print(f"[gmlx] stopped early; wrote {n_modules}-module LoRA adapter -> {out_path}")
+        return 130
+    print(f"[gmlx] wrote {n_modules}-module LoRA adapter -> {out_path}")
+    return 0
