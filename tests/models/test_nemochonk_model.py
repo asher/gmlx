@@ -1343,10 +1343,10 @@ def test_nemochonk_skinny_linear_router_and_switch_guards(monkeypatch):
     assert mx.allclose(y_odd.astype(mx.float32), (x_odd @ lin_odd.weight.T).astype(mx.float32), atol=2e-2).item()
     assert mx.allclose(y_bias.astype(mx.float32), (ref1 + lin_bias.bias).astype(mx.float32), atol=2e-2).item()
 
-    # 2. NemochonkMoEGate fused router (t <= 16 matmul_topk, t > 16 topk, logit-space fallback, scale=0/1/3.16).
+    # 2. NemochonkMoEGate fused router (1..6 matmul_topk, 7..16 skinny+topk, >16 topk, logit-space fallback, scale=0/1/3.16).
     for bias_space in ("score", "logit"):
         for scale in (0.0, 1.0, 3.16):
-            for t_rows in (1, 4, 20):
+            for t_rows in (1, 4, 6, 7, 8, 16, 20):
                 g_args = _tiny_args(
                     hidden_size=32,
                     num_experts=16,
@@ -1404,7 +1404,7 @@ def test_nemochonk_skinny_linear_router_and_switch_guards(monkeypatch):
             y_gpu = lin(x1)
             mx.eval(y_gpu)
             assert mx.allclose(y_gpu.astype(mx.float32), ref1.astype(mx.float32), atol=2e-2).item()
-            for t_rows in (1, 4, 20):
+            for t_rows in (1, 4, 6, 7, 8, 16, 20):
                 gate_g = NemochonkMoEGate(
                     _tiny_args(hidden_size=32, num_experts=16, num_experts_per_tok=4)
                 )
@@ -1415,10 +1415,31 @@ def test_nemochonk_skinny_linear_router_and_switch_guards(monkeypatch):
                 monkeypatch.setenv("GMLX_FUSED_MOE_ROUTER", "0")
                 gi_ref, gs_ref = gate_g(gx_g)
                 monkeypatch.setenv("GMLX_FUSED_MOE_ROUTER", "1")
+                monkeypatch.setenv("GMLX_KQ_SKINNY", "1")
                 gi_got, gs_got = gate_g(gx_g)
                 mx.eval(gi_ref, gs_ref, gi_got, gs_got)
-                assert set(gi_ref[0, 0].tolist()) == set(gi_got[0, 0].tolist())
-                assert abs(float(gs_ref[0, 0].sum().item()) - float(gs_got[0, 0].sum().item())) < 1e-2
+                for r in range(t_rows):
+                    assert set(gi_ref[0, r].tolist()) == set(gi_got[0, r].tolist())
+                    assert abs(float(gs_ref[0, r].sum().item()) - float(gs_got[0, r].sum().item())) < 1e-2
+            # Verify GMLX_KQ_SKINNY=0 bypasses skinny_matmul on the 7..16 router branch.
+            monkeypatch.setenv("GMLX_KQ_SKINNY", "0")
+            from gmlx.models.nemochonk import model as _nc_mod
+
+            orig_ops = dict(_nc_mod._KQ_OPS_CACHE)
+
+            def _no_skinny(*_a, **_kw):
+                raise AssertionError("skinny_matmul must not run when GMLX_KQ_SKINNY=0")
+
+            monkeypatch.setattr(_nc_mod, "_KQ_OPS_CACHE", {**orig_ops, "skinny_matmul": _no_skinny})
+            gate_8 = NemochonkMoEGate(
+                _tiny_args(hidden_size=32, num_experts=16, num_experts_per_tok=4)
+            )
+            gate_8.eval()
+            gx_8 = mx.random.normal((1, 8, 32), key=mx.random.key(99), dtype=mx.bfloat16)
+            gi_8, gs_8 = gate_8(gx_8)
+            mx.eval(gi_8, gs_8)
+            monkeypatch.setattr(_nc_mod, "_KQ_OPS_CACHE", orig_ops)
+            monkeypatch.setenv("GMLX_KQ_SKINNY", "1")
             for t_rows in (4, 14, 24):
                 sx_g = mx.random.normal((1, t_rows, 32), key=mx.random.key(41 + t_rows), dtype=mx.bfloat16)
                 si_g = mx.broadcast_to(mx.arange(8, dtype=mx.uint32)[None, None, :], (1, t_rows, 8))

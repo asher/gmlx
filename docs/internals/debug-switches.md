@@ -145,7 +145,10 @@ is already running does not see a variable you export later.
 | `GMLX_MOE_EXPERT_STORE_HOT=file.npz` | Bounded store: `counts` [blocks, experts] of use. The most used experts get the slots. Without it, the lowest ids. |
 | `GMLX_MOE_EXPERT_STORE_ROWS=2,16` | Bounded store: the row counts a block serves from the store. Other widths keep the in-place kernels. |
 | `GMLX_MOE_EXPERT_STORE_GLU_ROWS=8` | Bounded store: the fewest rows served by the store GLU. Below it, the in-place GLU feeds the store down. |
-| `GMLX_DRAFT_HEAD` | `q8` or `q4` drafts through a `q8_0` or `q4_0` copy of a float target head, `f16` as is. Default `q8` (`q4` on Hy4 DFly2 and NemoChonk). |
+| `GMLX_DRAFT_HEAD` | `q8`/`q8_0`/`q4`/`q4_0`/`q4_k` drafts via quantized head copy (planar INT8 if explicit), `f16` stock. Default `q8` (`q4` on Hy4 DFly2, NemoChonk MTP). |
+| `GMLX_DFLASH2_TREE=0` | Disable Tree-DFlash2 best-first candidate tree verification on supporting targets (NemoChonk) and fall back to linear DFlash 2 block drafting. Default `1`. |
+| `GMLX_DFLASH2_TREE_MAX_NODES=N` | Maximum drafted nodes (excluding anchor) in a Tree-DFlash2 verify pass, 1 to 15. Default `15` (trimmed by cost model unless `GMLX_DFLASH2_TREE_CAL` is raised). |
+| `GMLX_DFLASH2_TREE_CAL=F` | Multiplier on drafted node acceptance probabilities in the Tree-DFlash2 prefix cost model. Default `1.0`. |
 | `GMLX_DRAFT_BLOCK_SIZE` | Block size of each speculative round for `serve`, as `--draft-block-size` sets. A round drafts one token fewer. |
 | `GMLX_NEM_MTP_BLOCK=N` | Block of a Nemotron-H native head, drafts plus one: 8 on Nemotron 3.5 Transcribe, 3 on the others. `--draft-block-size` cannot go deeper. |
 | `GMLX_NEMOCHONK_MTP_BLOCK=N` | Block size of a NemoChonk MTP head, drafts plus one, 2 to 8. Unset sizes the block to fit `GMLX_NEMOCHONK_MTP_LADDER`. |

@@ -3,9 +3,9 @@
 A planar INT8 GGUF stores each quantized linear and MoE expert weight as a
 contiguous `GGML_TYPE_I8` matrix (`[-127, 127]` symmetric codes) paired with a
 separate `.qscale` tensor. On M5 and later Apple Silicon GPUs, gmlx maps the
-file zero-copy and feeds native INT8 neural-accelerator (NAX) kernels during
-prefill and speculative verification, at a slightly smaller disk footprint than
-`Q8_0`.
+file zero-copy through mmap and feeds native INT8 neural-accelerator
+([NAX](glossary.md)) kernels during prefill and speculative verification, at a
+slightly smaller disk footprint than `Q8_0`.
 
 ```sh
 python -m mlx_kquant.convert_int8 model-Q8_0.gguf model-Planar-I8.gguf
@@ -25,27 +25,44 @@ stock llama.cpp.
 
 ## When to choose planar INT8
 
-Choose planar INT8 when you run 8-bit models on an M5 or newer Mac and your
-workload spends significant time in prefill or speculative verification:
+What planar INT8 gives depends on whether you convert an 8-bit model or a mixed
+model that keeps float (`BF16`/`F16`) dense layers beside low-bit routed
+experts:
 
-- Coding agents, RAG pipelines and long-context sessions (64K to 128K prompts)
-  see about 25% faster cold prefill than `Q8_0` and 4-bit K-quants, and 11 to
-  15% faster at 1K.
-- Single-stream speculative decoding with MTP or DFlash 2 uses tiled NAX verify
-  kernels on M5 and later GPUs, running close to `Q8_0` at 1K and 2 to 7%
-  slower at long contexts (up to 12% slower on 128K greedy DFlash 2).
-- On batched decode across 8 and 16 streams, planar INT8 is 3 to 5% slower
-  than `Q8_0`, and a 4-bit K-quant such as `UD-Q4_K_S` leads 8-bit quants
-  because it reads fewer weight bytes per token.
-- On M1 through M4 GPUs without NAX units, stick to standard `Q8_0` or K-quant
-  GGUFs.
+| Source layout | Mode | M5 and later result | Trade-offs |
+|---------------|------|---------------------|------------|
+| `Q8_0` or uniform float (`F16`, `BF16`) | Default (full) | ~25% faster 64K-128K cold prefill (11-15% at 1K), ~3.4% smaller than `Q8_0`. | Decode near `Q8_0` at 1K, 2-7% slower deep, 3-5% slower at 8-16 streams. |
+| Mixed `BF16` dense + low-bit experts (`MXFP4`) | `--keep-codecs mxfp4` | Converts float layers to INT8 and keeps experts verbatim. NemoChonk Nano-95B +55-59% decode, +13-14% prefill. | Smaller file (51.9 vs 55.8 GiB), small KL shift on converted layers. |
+| M1 through M4 Macs (no NAX) | `Q8_0` or K-quants | Loads via ALU/CPU fallback without the NAX prefill speedup. | Prefer `Q8_0` or K-quants for speed and llama.cpp support. |
+
+Workloads that benefit most:
+
+- Coding agents, retrieval-augmented generation (RAG) pipelines, and long-context
+  sessions (64K to 128K prompts) running `Q8_0` or float models on M5 and later.
+- Hybrid MoE checkpoints that ship `BF16` attention, shared-expert, or dense
+  layers alongside `MXFP4` or `Q3_K` routed experts.
+- Single-stream speculative decoding with [MTP](glossary.md) or
+  [DFlash 2](speculative-decoding.md#dflash-drafters) on M5 and later GPUs.
 
 ## Converting a GGUF
 
-The converter lives in `mlx-kquant` (`mlx_kquant.convert_int8`), which
-installs with gmlx. Convert from a float (`F16`, `BF16`, `F32`) or `Q8_0` GGUF
-rather than a 4-bit quant, because re-quantizing from a low-bit file cannot
-recover lost precision.
+The converter lives in `mlx-kquant` (`mlx_kquant.convert_int8`). It needs the
+Python environment where `mlx-kquant` is installed together with `gguf` and
+`numpy`:
+
+- In a pip or source checkout venv with gmlx installed, `python -m
+  mlx_kquant.convert_int8` works directly (in a standalone `mlx-kquant` install,
+  install `mlx-kquant[tools]` first so `gguf` and `numpy` are present).
+- Homebrew and `uv tool install` place gmlx in an isolated environment, so run
+  the module with that environment's Python binary (for example, `uv run --with
+  "mlx-kquant[tools]" python -m mlx_kquant.convert_int8 ...` or the gmlx venv
+  Python).
+
+Convert from a float (`F16`, `BF16`, `F32`), a `Q8_0` GGUF, or a mixed GGUF
+whose routed experts you preserve with `--keep-codecs`. Avoid re-quantizing
+4-bit weights to INT8, because that adds memory without recovering lost
+precision. Run `gmlx validate <src.gguf>` first to see the exact codec names
+inside the file.
 
 ```sh
 # Single-file source GGUF.
@@ -57,22 +74,34 @@ python -m mlx_kquant.convert_int8 \
   Qwen4-35B-A3B-Planar-I8.gguf
 ```
 
-The converter streams tensor by tensor in bounded row chunks, so peak RAM stays
-under about 2 GB even for 35B and larger models. On Apple Silicon it runs
-dequantization and quantization on the GPU.
+The CLI always writes a single unsplit output file, so keep free disk space for
+both the source and the destination file while converting (for example, about
+52 to 54 GiB extra for a 35B `Q8_0` or NemoChonk Nano-95B file). The converter
+processes one tensor at a time in row chunks of 8,192 rows on the GPU when
+Metal is available (or CPU with `KQUANT_FORCE_CPU=1`). It holds each full
+converted output tensor in host RAM before writing it, so peak host RAM is
+bounded by the largest single converted tensor plus one FP32 chunk.
+
+Version note: `--keep-codecs` is available on the unreleased `mlx-kquant`
+branch past `0.6.2`. Earlier released wheels (`0.6.0` through `0.6.2`) do not
+accept `--keep-codecs`.
 
 ## Conversion options
 
 | Option | Default | Meaning |
 |--------|---------|---------|
-| `--group-size N` | `0` | Scale granularity: `0` for per-channel F32 scales, or a multiple of 32 such as `128` or `256` for grouped scales. |
-| `--scale-dtype {f32,f16}` | `f32` for `0`, `f16` for grouped | Dtype written for `.qscale` tensors. |
+| `--group-size N` | `0` | Scale granularity: `0` for per-channel scales (one scale per output row), or a multiple of 32 such as `128` or `256` for grouped scales. |
+| `--scale-dtype {f32,f16}` | `f32` for `0`, `f16` for grouped | Dtype written for `.qscale` tensors (`convert_int8` emits `F32` or `F16`, never `BF16`). |
 | `--quantize-embed` | off | Also quantize `token_embd.weight` to planar INT8 instead of keeping its source dtype. |
 | `--keep-lm-head` | off | Keep `output.weight` in its source dtype instead of quantizing it to planar INT8. |
-| `--keep-regex REGEX` | none | Additional regex of tensor names to leave in their source dtype verbatim. |
-| `--keep-codecs LIST` | none | Comma-separated GGML codec names to leave verbatim instead of re-quantizing (for example `mxfp4` or `mxfp4,q3_k`). |
-| `--alignment N` | `64` | GGUF tensor data alignment in bytes. |
+| `--keep-regex REGEX` | none | Additional Python `re.search` regex of tensor names to leave in their source dtype verbatim. |
+| `--keep-codecs LIST` | none | Comma-separated codecs to keep verbatim (for example `mxfp4,q3_k`). Typos are ignored, so copy names from `gmlx validate`. |
+| `--alignment N` | `64` | GGUF tensor data alignment in bytes (must be a power of 2 >= 32). |
 | `--quiet` | off | Suppress per-tensor progress lines on stderr. |
+
+Only 2D and 3D `.weight` tensors whose last dimension `K` is a multiple of 32
+(and a multiple of `--group-size` when grouped) are quantized. `nvfp4` tensors
+are always left verbatim because they carry an external `.scale` tensor.
 
 Start with the default `--group-size 0`. Per-channel scaling gives the smallest
 file (about 3.4% smaller than `Q8_0`) and the fastest prefill path because
@@ -80,20 +109,24 @@ matrix tiles multiply by one scale per output row. Pass `--group-size 128` if a
 model has wide weight outliers across input channels and you want finer 8-bit
 scaling at a small size and speed cost.
 
-Small control tensors stay in their source dtype automatically, including norms,
-biases, routers (`ffn_gate_inp`), conv1d weights, SSM scalars, hyper-connection
-weights (`hc_`), QSA indexer weights and streamed per-layer embedding tables
+Small control tensors stay in their source dtype automatically, including
+norms, biases, `.scale`, `.qscale`, routers (`ffn_gate_inp`), conv1d weights
+(`ssm_conv1d`, `ple_conv1d`), state-space model (SSM) scalars, hyper-connection
+weights (`hc_`, `output_hc_`), `attn_sinks`, `rope_freqs`, QSA indexer weights
+(`indexer.`), and streamed per-layer embedding tables
 (`per_layer_token_embd`).
 
-Convert a float or `Q8_0` model that already ships low-bit routed experts
-(such as `MXFP4` or `Q3_K`) into a hybrid file with `--keep-codecs`. The dense
-projections, attention layers, shared experts and LM head become planar INT8
-while the routed experts stay in their original codec verbatim:
+For a model whose file name says `MXFP4` or `Q3_K` but whose dense, attention,
+and shared-expert layers are stored in `BF16` or `F16`, pass `--keep-codecs` so
+only the float and 8-bit layers become planar INT8 while the routed experts
+stay verbatim:
 
 ```sh
+gmlx validate NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
 python -m mlx_kquant.convert_int8 --keep-codecs mxfp4 \
   NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-  NemoChonk-Nano-95B-MXFP4-PI8.gguf
+  NemoChonk-Nano-95B-MXFP4-Planar-I8.gguf
+gmlx validate NemoChonk-Nano-95B-MXFP4-Planar-I8.gguf
 ```
 
 Pass `--keep-codecs mxfp4,q3_k` when a checkpoint mixes two expert codecs.
@@ -119,6 +152,10 @@ gmlx run Qwen4-35B-A3B-Planar-I8.gguf --prompt "Explain Metal residency sets."
 gmlx serve Qwen4-35B-A3B-Planar-I8.gguf --speculative
 ```
 
+For a hybrid NemoChonk file paired with a DFlash 2 drafter, see
+[Speculative decoding](speculative-decoding.md) for converting the drafter and
+serving it with `--draft-gguf`.
+
 In [`gmlx.yaml`](config.md), point the model entry's `path` at the converted
 GGUF as usual:
 
@@ -129,9 +166,11 @@ models:
     speculative: true
 ```
 
-Planar INT8 files load zero-copy through mmap, pair with native MTP heads and
-companion DFlash 2 drafters, and work with the [prompt cache](prompt-cache.md)
-and [concurrent batching](concurrency.md).
+Planar INT8 files load zero-copy through mmap (runtime RAM is roughly the file
+size plus KV cache and scratch buffers). To verify zero-copy mapping in Python,
+compare `kq.zero_copy_view_count()` against the tensor count after load. They
+pair with native MTP heads and companion DFlash 2 drafters, and work with the
+[prompt cache](prompt-cache.md) and [concurrent batching](concurrency.md).
 
 ## How the layout works
 
@@ -156,7 +195,10 @@ A planar INT8 GGUF separates the two streams:
 
 Scoped measurements for Qwen4-35B-A3B served on an M5 Ultra (256 GB RAM,
 planar INT8 converted from `Q8_0` with `--group-size 0`, 54.0 GiB vs 55.9 GiB
-for `Q8_0` and 31.8 GiB for `UD-Q4_K_S`):
+for `Q8_0` and 31.8 GiB for `UD-Q4_K_S`). Recommended sampling is
+`temperature=0.6`, `top_p=0.95`, `top_k=20`. No quality/KL divergence figure
+for `Q8_0` to planar INT8 is recorded here yet, and you can measure one with
+[`gmlx kld`](cli.md#gmlx-kld):
 
 | Workload | Planar INT8 (`--group-size 0`) | `Q8_0` | `UD-Q4_K_S` |
 |----------|--------------------------------|--------|-------------|
@@ -176,15 +218,16 @@ clustered between 10,098 and 10,324 tok/s while planar INT8 reached
 12,774 tok/s (+24.7% over `Q8_0`, cutting 128K time to first token from
 12.72 s to 10.20 s). See
 [Benchmarks](benchmarks.md#qwen4-35b-a3b-on-m5-ultra) for the full five-quant
-matrix and charts, and [Performance tuning](performance.md) for general quant
-selection across models.
+matrix, spreads, and charts, and [Performance tuning](performance.md) for
+general quant selection across models.
 
 On NemoChonk Nano-95B-A7B MXFP4 (M5 Ultra, 256 GB RAM, converted with
-`--keep-codecs mxfp4`, 51.9 GiB vs 55.8 GiB stock `BF16+MXFP4`, `c=1`,
-`temperature=1.0`, `top_p=1.0`, `min_p=0.005`, 4 requests x 2 rounds):
+`--keep-codecs mxfp4`, 51.9 GiB vs 55.8 GiB stock `BF16+MXFP4`, concurrency 1,
+`temperature=1.0`, `top_p=1.0`, `min_p=0.005`, 4 requests x 2 rounds, no
+drafter, warm server):
 
-| Workload | Hybrid `PI8+MXFP4` | Stock `BF16+MXFP4` |
-|----------|--------------------|--------------------|
+| Workload | Hybrid planar INT8 + `MXFP4` | Stock `BF16+MXFP4` |
+|----------|------------------------------|--------------------|
 | Served prefill, 4K prompt | 6,288 tok/s | 5,547 tok/s |
 | Served prefill, 16K prompt | 7,186 tok/s | 6,290 tok/s |
 | Served prefill, 32K prompt | 7,160 tok/s | 6,322 tok/s |
@@ -193,6 +236,8 @@ On NemoChonk Nano-95B-A7B MXFP4 (M5 Ultra, 256 GB RAM, converted with
 | 1 stream plain decode, 32K | 125.4 tok/s | 80.5 tok/s |
 
 Across 192 teacher-forced tokens from 3 chat prompts (64 generated tokens
-each), hybrid `PI8+MXFP4` (`--group-size 0`) measured mean KL `0.00603`
-(median `0.00103`, p95 `0.02765`, max `0.05591`) and `95.8%` top-1 agreement
-(`184/192`) against the stock `BF16+MXFP4` file.
+each, separate check from `gmlx kld`), hybrid planar INT8 + `MXFP4`
+(`--group-size 0`) measured mean KL divergence `0.00603` (median `0.00103`,
+p95 `0.02765`, max `0.05591`) and `95.8%` top-1 agreement (`184/192`) against
+the stock `BF16+MXFP4` file. To check quality on your own conversion, run
+[`gmlx kld`](cli.md#gmlx-kld).

@@ -171,6 +171,27 @@ width cap is 1. On Qwen4 it drafts every request of a batch of up to 2 in
 one pass, and of up to 8 when `speculative_width_cap` raises its cap, with
 blocks of at most 4 tokens, 3 at 5 requests and 2 at 6 to 8.
 
+On NemoChonk, a DFlash 2 drafter with a candidate selector runs Tree-DFlash2
+by default (`GMLX_DFLASH2_TREE=1`): each round builds a best-first branching
+tree of up to 15 drafted nodes, trims it with a verify-cost model, and verifies
+the tree in one pass (`GMLX_DFLASH2_TREE=0` falls back to linear drafting).
+To convert a Hugging Face DFlash 2 checkpoint into a GGUF next to your target:
+
+```sh
+uv run scripts/convert_dflash2.py \
+  --checkpoint /path/to/NemoChonk-Nano-95B-A7B-DFlash2 \
+  --target-gguf NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --outtype q8_0 --keep-selector-bf16 --context-window 4096 \
+  --out NemoChonk-Nano-95B-DFlash2-Q8_0.gguf
+```
+
+Pass `--keep-selector-bf16` so the selector codebooks stay in `BF16` for
+direct codebook reads during tree construction. For Flash-422B DFlash 2
+checkpoints trained on unnormalized wide residual streams, also pass
+`--tap-mode wide_residual_readout`. Set `GMLX_DRAFT_HEAD=q4` to draft through
+a `q4_0` copy of a float or planar INT8 target head while keeping target
+verification on the target's own head.
+
 gmlx also runs the community DSpark drafters for Ternary Bonsai 2 27B,
 which draft a block in one pass too. The loader reports them as
 `dflash_dspark`. On Bonsai, the Qwen3.8-27B DFlash 2 drafter is faster for

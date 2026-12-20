@@ -208,6 +208,13 @@ decode writes the reply one token at a time. gmlx reports both speeds.
 The checks before a model loads: architecture, codecs, shards, and whether
 the model and its context fit in memory.
 
+## Planar INT8
+
+A gmlx and mlx-kquant GGUF layout storing quantized weights as contiguous
+`GGML_TYPE_I8` matrices paired with separate `.qscale` tensors so M5 and later
+NAX matrix units read 8-bit tiles zero-copy. See
+[Planar INT8 GGUFs](planar-int8.md).
+
 ## Prestage
 
 Reading the experts that the router is predicted to select before the

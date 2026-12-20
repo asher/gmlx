@@ -121,7 +121,12 @@ footprint than `Q8_0`. On Qwen4-35B-A3B served on an M5 Ultra, planar INT8
 (`--group-size 0`, 54.0 GiB) reached 13.3K tok/s at 64K cold prefill and
 12.8K tok/s at 128K, compared to 10.5K and 10.2K tok/s on `Q8_0` (55.9 GiB).
 On batched decode, planar INT8 was 3 to 5% slower than `Q8_0`, and `UD-Q4_K_S`
-(31.8 GiB) reached 977 tok/s settled across 16 streams at 1K context.
+(31.8 GiB) reached 977 tok/s settled across 16 streams at 1K context. For
+mixed checkpoints that store dense and attention layers in `BF16` beside
+low-bit routed experts (such as NemoChonk Nano-95B `MXFP4`), `--keep-codecs
+mxfp4` converts only the float layers to planar INT8 and keeps the experts
+verbatim (55 to 59% faster plain decode and 13 to 14% faster prefill on
+NemoChonk Nano-95B (requires unreleased `mlx-kquant` past `0.6.2`).
 [Planar INT8 GGUFs](planar-int8.md) covers conversion options and trade-offs,
 and [Benchmarks](benchmarks.md#qwen4-35b-a3b-on-m5-ultra) has the full matrix.
 

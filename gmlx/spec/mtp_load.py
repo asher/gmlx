@@ -570,8 +570,13 @@ _DFLY2_DRAFT_HEAD = "q4"
 def draft_head_codec(default: str = "q8") -> str | None:
     """The kq codec of a drafter's draft-side head copy: GMLX_DRAFT_HEAD,
     else ``default``; None keeps the stock head (``f16``)."""
-    return {"q8": "q8_0", "q4": "q4_0"}.get(
-        os.environ.get("GMLX_DRAFT_HEAD", default))
+    return {
+        "q8": "q8_0",
+        "q8_0": "q8_0",
+        "q4": "q4_0",
+        "q4_0": "q4_0",
+        "q4_k": "q4_k",
+    }.get(os.environ.get("GMLX_DRAFT_HEAD", default))
 
 
 def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
@@ -584,14 +589,16 @@ def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
     target's own head, so emitted tokens are unchanged (lossless). On targets
     whose output.weight is float (F16/BF16), the draft-head GEMV is
     bandwidth-bound, so halving its bytes roughly halves the draft phase.
-    Targets with an already-quantized head are left alone.
-    GMLX_DRAFT_HEAD=f16 restores the stock head; =q4 trades further
+    Targets with an already-quantized head are left alone unless
+    GMLX_DRAFT_HEAD explicitly names a codec for a Planar INT8 head.
+    GMLX_DRAFT_HEAD=f16 restores the stock head; =q4 or =q4_k trades further
     bytes for acceptance risk (measurement-gated).
     ``head_attr`` names the drafter attribute its bind sets to the head.
     """
     codec = draft_head_codec(default)
     if codec is None:
         return
+    explicit = "GMLX_DRAFT_HEAD" in os.environ
     orig_bind = drafter.bind
     quantized = {}
 
@@ -599,7 +606,15 @@ def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
         out = orig_bind(target_model)
         head = getattr(drafter, head_attr, None)
         w = getattr(head, "weight", None)
-        if w is None or not mx.issubdtype(w.dtype, mx.floating):
+        is_pi8 = (
+            explicit
+            and type(head).__name__ == "KQuantInt8Linear"
+            and w is not None
+            and w.dtype == mx.int8
+            and hasattr(head, "qscale")
+            and hasattr(kq, "planar_int8_dequantize")
+        )
+        if w is None or (not is_pi8 and not mx.issubdtype(w.dtype, mx.floating)):
             _mtp_dbg(f"[mtp] drafter head: skip (head={type(head).__name__}, "
                      f"w={'none' if w is None else w.dtype})")
             return out
@@ -609,11 +624,19 @@ def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
             return out
         key = id(w)
         if key not in quantized:
-            wq, sc = kq.quantize(w, codec)
+            if is_pi8:
+                w_src = kq.planar_int8_dequantize(
+                    w, head.qscale, dtype=mx.bfloat16
+                )
+                mx.eval(w_src)
+                wq, sc = kq.quantize(w_src, codec)
+                del w_src
+            else:
+                wq, sc = kq.quantize(w, codec)
             mx.eval(wq, sc)
 
             def _quant_head(h, _wq=wq, _sc=sc, _codec=codec):
-                return kq.quantized_matmul(h, _wq, _sc, _codec)
+                return kq.quantized_matmul(h, _wq, _sc, _codec, transpose=True)
 
             setattr(_quant_head, "_kq_head", (wq, sc, codec))
 

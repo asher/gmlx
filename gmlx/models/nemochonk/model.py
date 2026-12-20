@@ -1264,7 +1264,7 @@ class NemochonkMoEGate(nn.Module):
                 else self.routed_scaling_factor
             )
             if (
-                1 <= t <= 16
+                1 <= t <= 6
                 and d_in % 4 == 0
                 and _kq_router_supports_sigmoid("moe_router_matmul_topk")
             ):
@@ -1285,7 +1285,20 @@ class NemochonkMoEGate(nn.Module):
             if t >= 1 and _kq_router_supports_sigmoid("moe_router_topk"):
                 r_topk = _kq_op("moe_router_topk")
                 if r_topk is not None:
-                    logits = router_logits(x, self.weight, self.training)
+                    skinny = (
+                        _kq_op("skinny_matmul")
+                        if _flag_on("GMLX_KQ_SKINNY", True)
+                        else None
+                    )
+                    if (
+                        skinny is not None
+                        and 7 <= t <= 16
+                        and d_in % 4 == 0
+                        and x.dtype in (mx.bfloat16, mx.float16)
+                    ):
+                        logits = skinny(x.reshape(t, d_in), self.weight)
+                    else:
+                        logits = router_logits(x, self.weight, self.training)
                     inds, scores = r_topk(
                         logits.reshape(t, self.num_experts),
                         self.top_k,

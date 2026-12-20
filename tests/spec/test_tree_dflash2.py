@@ -497,3 +497,99 @@ def test_sparse_mqa_tree_attend_and_commit():
             assert bool(mx.all(mx.isfinite(y_tree_sel)).item())
             assert mx.allclose(y_tree_sel.astype(mx.float32), y_path.astype(mx.float32), atol=5e-2).item()
         assert c_tree.offset == c_path.offset == p_len + len(path)
+
+
+def test_head_rows_kq_head_and_pi8_draft_head_patch(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    import mlx_kquant as kq
+    from gmlx.load.planar_int8 import KQuantInt8Linear
+    from gmlx.spec.dflash_drafter import head_rows
+    from gmlx.spec.mtp_load import _patch_draft_head_quantized, draft_head_codec
+
+    # draft_head_codec accepts explicit codec aliases.
+    monkeypatch.setenv("GMLX_DRAFT_HEAD", "q4_k")
+    assert draft_head_codec() == "q4_k"
+    monkeypatch.setenv("GMLX_DRAFT_HEAD", "q4_0")
+    assert draft_head_codec() == "q4_0"
+
+    # head_rows slices _kq_head closures without copying or slicing dummy scales.
+    mx.random.seed(23)
+    w_src = mx.random.normal((64, 256)).astype(mx.bfloat16) * 0.2
+    x = mx.random.normal((1, 3, 256)).astype(mx.bfloat16) * 0.2
+    for codec in ("q4_0", "q8_0", "q4_k"):
+        wq, sc = kq.quantize(w_src, codec)
+        mx.eval(wq, sc, x)
+
+        def _kq_fn(h, _wq=wq, _sc=sc, _codec=codec):
+            return kq.quantized_matmul(h, _wq, _sc, _codec, transpose=True)
+
+        setattr(_kq_fn, "_kq_head", (wq, sc, codec))
+        full = _kq_fn(x)
+        for lo, hi in ((0, 16), (16, 40), (40, 64)):
+            got = head_rows(_kq_fn, x, lo, hi)
+            assert got is not None
+            want = mx.concatenate([full[..., :lo], full[..., hi:]], axis=-1)
+            mx.eval(got, want)
+            assert mx.allclose(got.astype(mx.float32), want.astype(mx.float32), atol=2e-2).item()
+        assert head_rows(_kq_fn, x, 0, 64) is None
+
+    # _patch_draft_head_quantized skips KQuantInt8Linear by default, patches when explicit.
+    wf = w_src.astype(mx.float32)
+    qs = mx.maximum(mx.max(mx.abs(wf), axis=-1, keepdims=True) / 127.0, 1e-6)
+    w8 = mx.clip(mx.round(wf / qs), -127.0, 127.0).astype(mx.int8)
+    mx.eval(w8, qs)
+    pi8_head = KQuantInt8Linear(256, 64)
+    pi8_head.weight = w8
+    pi8_head.qscale = qs.squeeze(-1)
+
+    class _DummyDrafter:
+        def __init__(self):
+            self.lm_head = None
+
+        def bind(self, target):
+            self.lm_head = target.lm_head
+
+    target = types.SimpleNamespace(lm_head=pi8_head)
+    monkeypatch.delenv("GMLX_DRAFT_HEAD", raising=False)
+    d_default = _DummyDrafter()
+    _patch_draft_head_quantized(d_default, "lm_head")
+    d_default.bind(target)
+    assert d_default.lm_head is pi8_head
+
+    monkeypatch.setenv("GMLX_DRAFT_HEAD", "q4")
+    d_q4 = _DummyDrafter()
+    _patch_draft_head_quantized(d_q4, "lm_head")
+    d_q4.bind(target)
+    assert getattr(d_q4.lm_head, "_kq_head", None) is not None
+    assert d_q4.lm_head._kq_head[2] == "q4_0"
+    sliced = head_rows(d_q4.lm_head, x, 20, 44)
+    assert sliced is not None
+    assert sliced.shape == (1, 3, 40)
+
+    # convert_dflash2.tensor_type keeps selector codebooks BF16 only when requested.
+    script = Path(__file__).resolve().parents[2] / "scripts" / "convert_dflash2.py"
+    spec = importlib.util.spec_from_file_location("convert_dflash2_test", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.tensor_type("selector_predecessor.weight", [128, 32], "q8_0", 5) == mod.Q.Q8_0
+    assert (
+        mod.tensor_type(
+            "selector_predecessor.weight", [128, 32], "q8_0", 5, keep_selector_bf16=True
+        )
+        == mod.Q.BF16
+    )
+    assert (
+        mod.tensor_type(
+            "selector_successor.weight", [128, 32], "q4_0", 5, keep_selector_bf16=True
+        )
+        == mod.Q.BF16
+    )
+    assert (
+        mod.tensor_type(
+            "blk.0.attn_q.weight", [64, 64], "q4_0", 5, keep_selector_bf16=True
+        )
+        == mod.Q.Q4_0
+    )

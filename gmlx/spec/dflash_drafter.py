@@ -279,6 +279,23 @@ def head_rows(head, x: mx.array, lo: int, hi: int) -> Optional[mx.array]:
     and after the range, joined. None for a head form it cannot slice,
     which then runs whole. Weight row slices are views, so no weight is
     copied."""
+    kq_head = getattr(head, "_kq_head", None)
+    if kq_head is not None:
+        import mlx_kquant as kq
+
+        wq, sc, codec = kq_head
+        n = int(wq.shape[0])
+        if not 0 <= lo < hi <= n or hi - lo >= n:
+            return None
+        parts = [(0, lo), (hi, n)]
+        return mx.concatenate(
+            [
+                kq.quantized_matmul(x, wq[a:b], sc, codec, transpose=True)
+                for a, b in parts
+                if b > a
+            ],
+            axis=-1,
+        )
     obj = getattr(head, "__self__", None)
     if obj is not None and getattr(head, "__name__", "") == "as_linear":
         mod = obj                      # a tied head: the embedding's rows
