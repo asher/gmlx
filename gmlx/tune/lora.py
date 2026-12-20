@@ -47,28 +47,93 @@ def _layer_list(model):
 def prepare_lora_student(model, *, rank: int = 8, scale: float | None = 20.0,
                          dropout: float = 0.0, num_layers: int | None = None,
                          keys: Iterable[str] | None = None,
-                         alpha: float | None = None) -> int:
+                         alpha: float | None = None,
+                         expert_lora: bool = False) -> int:
     """Adapt ``model`` in place: LoRA on the top ``num_layers`` decoder
     layers (every layer when None) at the module paths in ``keys``
     (mlx-lm's per-architecture defaults when None), the base frozen and the
     adapter factors trainable. Works on a gmlx K-quant base and on an MLX
     float checkpoint. An expert stack (a switch layer) named by the keys
-    is left as it was: a GGUF adapter holds matrices only, and the fused
-    expert paths stay in force. A row-fused projection pair is split back
-    into its members first, since the forward would call the fused module
-    in place of an adapted member. Returns the number of adapted modules."""
-    from gmlx._vendor.mlx_lm.tuner.lora import LoRALinear, LoRASwitchLinear
-    from gmlx._vendor.mlx_lm.tuner.utils import linear_to_lora_layers
+    is excluded before calling ``linear_to_lora_layers`` when
+    ``expert_lora`` is False, so no throwaway float ``SwitchLinear`` graph
+    is allocated. A row-fused projection pair is split back into its
+    members first, since the forward would call the fused module in place
+    of an adapted member. Returns the number of adapted modules."""
+    import mlx.nn as nn
+    from gmlx._vendor.mlx_lm.models.switch_layers import (
+        QuantizedSwitchLinear,
+        SwitchLinear,
+    )
+    from gmlx._vendor.mlx_lm.tuner.lora import (
+        LoRAEmbedding,
+        LoRALinear,
+        LoRASwitchLinear,
+    )
+    from mlx.utils import tree_unflatten
+    from mlx_kquant.nn import KQuantSwitchLinear
 
     from gmlx.load.modules import drop_fused_children
+    from gmlx.tune.kquant_lora import is_kquant, lora_from_kquant
+
+    if expert_lora:
+        raise ValueError("expert_lora is not supported yet")
 
     multiplier = lora_scale(rank, scale, alpha)
     drop_fused_children(model)
-    n = len(_layer_list(model)) if num_layers is None else num_layers
-    config = {"rank": rank, "scale": multiplier, "dropout": dropout}
-    if keys is not None:
-        config["keys"] = set(keys)
-    linear_to_lora_layers(model, n, config)
+    layers = _layer_list(model)
+    switch_types = (KQuantSwitchLinear, SwitchLinear, QuantizedSwitchLinear)
+    dense_types = (
+        nn.Linear,
+        nn.QuantizedLinear,
+        nn.Embedding,
+        nn.QuantizedEmbedding,
+    )
+
+    def _to_lora(layer):
+        if is_kquant(layer):
+            return lora_from_kquant(layer, r=rank, scale=multiplier, dropout=dropout)
+        if hasattr(layer, "to_lora"):
+            return layer.to_lora(r=rank, scale=multiplier, dropout=dropout)
+        if isinstance(layer, (nn.Linear, nn.QuantizedLinear)):
+            return LoRALinear.from_base(layer, r=rank, scale=multiplier, dropout=dropout)  # pyright: ignore[reportArgumentType]
+        if isinstance(layer, (nn.Embedding, nn.QuantizedEmbedding)):
+            return LoRAEmbedding.from_base(layer, r=rank, scale=multiplier, dropout=dropout)  # pyright: ignore[reportArgumentType]
+        raise ValueError(f"Can't convert layer of type {type(layer).__name__} to LoRA")
+
+    target_layers = (
+        layers if num_layers is None else layers[-max(int(num_layers), 0) :]
+    )
+    if keys is None:
+        key_set: set[str] = set()
+
+        def collect_dense(p, m):
+            if isinstance(m, switch_types):
+                return
+            if hasattr(m, "to_lora") or isinstance(m, dense_types) or is_kquant(m):
+                key_set.add(p)
+
+        for layer in layers:
+            layer.apply_to_modules(collect_dense)
+    else:
+        key_set = set(keys)
+
+    if key_set:
+        for layer in target_layers:
+            updates = [
+                (k, _to_lora(m))
+                for k, m in layer.named_modules()
+                if k in key_set and not isinstance(m, switch_types)
+            ]
+            if updates:
+                layer.update_modules(tree_unflatten(updates))
+        top_updates = [
+            (k, _to_lora(m))
+            for k, m in model.named_modules()
+            if k in key_set and not isinstance(m, switch_types)
+        ]
+        if top_updates:
+            model.update_modules(tree_unflatten(top_updates))
+
     for path, m in list(model.named_modules()):
         if isinstance(m, LoRASwitchLinear):
             _set_module(model, path, m.linear)

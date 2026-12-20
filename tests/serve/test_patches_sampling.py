@@ -1090,6 +1090,7 @@ def test_topk_filter_kernel_parity_and_sparse_row0(monkeypatch, dtype, B, k):
     if not mx.metal.is_available() or mx.default_device().type != mx.DeviceType.gpu:
         pytest.skip("fused top-k filter kernel requires Metal GPU")
     import numpy as np
+    from gmlx.gen import sampling as gs
     from gmlx.serve.patches import sampling as ps
 
     V = 8192
@@ -1105,7 +1106,7 @@ def test_topk_filter_kernel_parity_and_sparse_row0(monkeypatch, dtype, B, k):
     mx.eval(masked_gpu, ids_gpu)
 
     with monkeypatch.context() as mp:
-        mp.setattr(ps, "_topk_filter_kernel", lambda: None)
+        mp.setattr(gs, "_topk_filter_kernel", lambda: None)
         masked_ref, part_ref, order_ref = sampler._filtered(logits)
         ids_ref = (
             mx.take_along_axis(part_ref, order_ref, axis=-1)
@@ -1140,7 +1141,7 @@ def test_topk_filter_kernel_parity_and_sparse_row0(monkeypatch, dtype, B, k):
     sampler.temperature = 1.2
     m_gpu2, _, _ = sampler._filtered(logits)
     with monkeypatch.context() as mp:
-        mp.setattr(ps, "_topk_filter_kernel", lambda: None)
+        mp.setattr(gs, "_topk_filter_kernel", lambda: None)
         m_ref2, _, _ = sampler._filtered(logits)
     mx.eval(m_gpu2, m_ref2)
     np.testing.assert_allclose(

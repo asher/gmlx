@@ -182,8 +182,9 @@ def fake_load_mtp_model(monkeypatch):
     mtp_load.load_mtp_model = _fake
     monkeypatch.setitem(sys.modules, "gmlx.spec.mtp_load", mtp_load)
     # The processor builder reaches StoppingCriteria / detokenizer - keep CPU-cheap.
-    monkeypatch.setattr(serving, "_build_detokenizer", lambda backend: object())
-    monkeypatch.setattr(serving, "StoppingCriteria",
+    import gmlx.models.vlm_text_only as vlm_text_only
+    monkeypatch.setattr(vlm_text_only, "_build_detokenizer", lambda backend: object())
+    monkeypatch.setattr(vlm_text_only, "StoppingCriteria",
                         lambda eos, backend: object(), raising=True)
     return calls, drafter
 

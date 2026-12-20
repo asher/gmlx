@@ -67,6 +67,11 @@ def _get(cfg, name, default=None):
 
 def _lm_config(model):
     cfg = getattr(model, "config", None)
+    if cfg is None:
+        cfg = getattr(model, "args", None)
+    if cfg is None:
+        lm = getattr(model, "language_model", None)
+        cfg = getattr(lm, "config", None) or getattr(lm, "args", None)
     text = _get(cfg, "text_config")
     return text if text is not None else cfg
 

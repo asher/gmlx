@@ -5694,10 +5694,31 @@ def _layer_has_lora(layer) -> bool:
     """Whether a module under ``layer`` carries a LoRA: a wrapped linear,
     or an expert stack with a stamped adapter. Their deltas read a row
     vector published per forward, which a trace would freeze."""
+    from gmlx._vendor.mlx_lm.tuner.lora import (
+        LoRAEmbedding,
+        LoRALinear,
+        LoRASwitchLinear,
+    )
     from gmlx.load.modules import LoRAKQuantEmbedding, LoRAKQuantLinear
 
+    lora_names = (
+        "KQuantLoRASwitchLinear",
+        "StackedLoRALinear",
+        "StackedLoRASwitchLinear",
+    )
     for m in layer.modules():
-        if isinstance(m, (LoRAKQuantLinear, LoRAKQuantEmbedding)):
+        if isinstance(
+            m,
+            (
+                LoRAKQuantLinear,
+                LoRAKQuantEmbedding,
+                LoRALinear,
+                LoRASwitchLinear,
+                LoRAEmbedding,
+            ),
+        ):
+            return True
+        if type(m).__name__ in lora_names:
             return True
         if (getattr(m, "_kq_lora", None) is not None
                 or "_gmlx_site_name" in m.__dict__

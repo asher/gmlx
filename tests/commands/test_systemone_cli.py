@@ -183,14 +183,14 @@ class _LetterReader:
 def offline(monkeypatch, tmp_path):
     import gmlx.gen.diffusion as diffusion
     import gmlx.load.loader as loader
-    import gmlx.serve.bridge_vlm as bridge
+    import gmlx.models.vlm_text_only as vlm_text_only
     import gmlx.systemone.ar_reader as ar_reader
     from gmlx.config import SystemoneCfg
 
     model = types.SimpleNamespace(diffusion=False)
     monkeypatch.setattr(so, "_offline_settings", lambda path: (None, SystemoneCfg()))
     monkeypatch.setattr(loader, "load_model", lambda path, verbose: (model, None, None))
-    monkeypatch.setattr(bridge, "_make_text_processor", lambda tok: _CharTok())
+    monkeypatch.setattr(vlm_text_only, "make_text_processor", lambda tok: _CharTok())
     monkeypatch.setattr(diffusion, "is_diffusion_model", lambda m: m.diffusion)
     monkeypatch.setattr(ar_reader, "LetterReader", _LetterReader)
     monkeypatch.setattr(importlib.import_module("gmlx._vendor.mlx_lm.generate"), "wired_limit",

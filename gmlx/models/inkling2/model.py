@@ -690,6 +690,11 @@ class Attention(nn.Module):
 class Layer(nn.Module):
     """One physical layer: attention, the FFN, and their depth mixes."""
 
+    _gmlx_checkpoint_refusal = (
+        "each layer mutates a shared list of residual blocks in place across "
+        "visits, which a backward recompute cannot restore"
+    )
+
     def __init__(self, args: ModelArgs, layer_idx: int):
         super().__init__()
         dim = args.hidden_size

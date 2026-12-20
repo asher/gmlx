@@ -144,7 +144,7 @@ def _run_d1(body: dict, path: str, settings) -> dict:
     from types import SimpleNamespace
 
     from gmlx.load.loader import load_model
-    from gmlx.serve.bridge_vlm import _make_text_processor
+    from gmlx.models.vlm_text_only import make_text_processor
     from gmlx.serve.mem_preflight import preflight_decision
     from gmlx.systemone import d1
 
@@ -157,7 +157,7 @@ def _run_d1(body: dict, path: str, settings) -> dict:
         questions = d1.parse_questions(body, omni=True,
                                        max_questions=settings.max_questions)
         model, _config, tokenizer = load_model(path, verbose=False, decision=True)
-        fmt = d1.setup(_make_text_processor(tokenizer))
+        fmt = d1.setup(make_text_processor(tokenizer))
         if fmt is None:
             raise SystemExit(f"error: {path} names no d1 decision type")
         passes = d1.build_passes(fmt, questions, body.get("state"), DECISION_STATE_CAP)
@@ -194,10 +194,10 @@ def _run_offline(a, body: dict) -> dict:
 
     from gmlx.gen.diffusion import is_diffusion_model
     from gmlx.load.loader import load_model
-    from gmlx.serve.bridge_vlm import _make_text_processor
+    from gmlx.models.vlm_text_only import make_text_processor
 
     model, _config, tokenizer = load_model(path, verbose=False)
-    processor = _make_text_processor(tokenizer)
+    processor = make_text_processor(tokenizer)
     if not is_diffusion_model(model):
         return _run_letters(model, processor, parsed, path, a.model or "")
     schema, state, seed = parsed.get("diffusion")

@@ -484,8 +484,8 @@ def test_mla_decline_sees_a_layer_list_of_attentions(monkeypatch):
         moe_topk=2, expert_ffn_hidden_size=32, n_routed_experts=4,
         zero_expert_num=1, num_layers=3, vocab_size=64,
         max_position_embeddings=512, num_attention_heads=2, kv_lora_rank=64,
-        q_lora_rank=32, qk_rope_head_dim=64, qk_nope_head_dim=32,
-        v_head_dim=32, routed_scaling_factor=1.0, rms_norm_eps=1e-6,
+        q_lora_rank=32, qk_rope_head_dim=64, qk_nope_head_dim=64,
+        v_head_dim=64, routed_scaling_factor=1.0, rms_norm_eps=1e-6,
         rope_theta=10000.0, mla_scale_q_lora=True, mla_scale_kv_lora=True,
         attention_bias=False))
     rg = _rg(model=model)

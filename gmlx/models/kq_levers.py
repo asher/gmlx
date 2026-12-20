@@ -135,10 +135,31 @@ def module_leaves(node, out: list) -> list:
 
 def has_lora(module) -> bool:
     """Whether an adapter is installed under ``module``."""
+    from gmlx._vendor.mlx_lm.tuner.lora import (
+        LoRAEmbedding,
+        LoRALinear,
+        LoRASwitchLinear,
+    )
     from gmlx.load.modules import LoRAKQuantEmbedding, LoRAKQuantLinear
 
+    lora_names = (
+        "KQuantLoRASwitchLinear",
+        "StackedLoRALinear",
+        "StackedLoRASwitchLinear",
+    )
     for m in module.modules():
-        if isinstance(m, (LoRAKQuantLinear, LoRAKQuantEmbedding)):
+        if isinstance(
+            m,
+            (
+                LoRAKQuantLinear,
+                LoRAKQuantEmbedding,
+                LoRALinear,
+                LoRASwitchLinear,
+                LoRAEmbedding,
+            ),
+        ):
+            return True
+        if type(m).__name__ in lora_names:
             return True
         if getattr(m, "_kq_lora", None) is not None:
             return True

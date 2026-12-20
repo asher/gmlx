@@ -48,6 +48,17 @@ def test_prepare_num_layers_and_default_keys():
     assert all(".layers.2." in k for k in adapted)
 
 
+@pytest.mark.parametrize("num_layers", [0, -1])
+def test_prepare_num_layers_nonpositive_adapts_all_layers(num_layers):
+    ref = _model(layers=3)
+    n_ref = prepare_lora_student(ref, rank=2, scale=1.0, num_layers=None)
+    model = _model(layers=3)
+    n = prepare_lora_student(model, rank=2, scale=1.0, num_layers=num_layers)
+    assert n == n_ref
+    adapted = [k for k, m in model.named_modules() if isinstance(m, LoRALinear)]
+    assert len(adapted) == n_ref
+
+
 def test_lora_scale_rules():
     assert lora_scale(16, scale=2.0) == 2.0
     assert lora_scale(16, alpha=32.0) == 2.0
