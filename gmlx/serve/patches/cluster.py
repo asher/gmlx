@@ -78,8 +78,8 @@ _RECHECK = False
 # Whether the config the server started with is the one it registered,
 # so the cluster follows the config each reload registers.
 _FOLLOW = False
-# Set during a reload's look, and set again by a reload a signal handler
-# runs inside it, which the look then repeats.
+# Set during a reload's look, and set again if another look overlaps it,
+# which the look then repeats.
 _RECHECKING = False
 _AGAIN = False
 # Why the pairing store could not be read at the last look, or None.
@@ -88,8 +88,8 @@ _STORE_ERROR: str | None = None
 # Network keys, in ``note``, for its response (:func:`take_keys_note`).
 # Per thread, so a second reload never takes or clears the first one's.
 _KEYS_NOTE = threading.local()
-# Held by a reload's look and the lifespan's stop. Reentrant: a SIGHUP
-# runs on the thread of the event loop, which may hold it.
+# Held by a reload's look and the lifespan's stop. Reentrant so a nested
+# reload call on the same thread cannot self-deadlock.
 _RECHECK_LOCK = threading.RLock()
 # Synchronizes _NODE publication with stop_cluster() so a lifespan shutdown
 # cancelling an in-flight to_thread(_start) stops the node instead of leaking it.

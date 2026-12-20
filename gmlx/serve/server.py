@@ -3712,7 +3712,7 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
                 while True:
                     sighup_again = False
                     await _asyncio.to_thread(_run_sighup_reload)
-                    if not sighup_again:
+                    if not sighup_again or sighup_stopped:
                         break
             finally:
                 sighup_running = False
@@ -3756,9 +3756,10 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
                 _schedule_sighup()
 
         def _stop_sighup():
-            nonlocal sighup_stopped, sighup_pending
+            nonlocal sighup_stopped, sighup_pending, sighup_again
             sighup_stopped = True
             sighup_pending = False
+            sighup_again = False
 
         _SIGHUP_DRAIN = _drain_pending_sighup
         _SIGHUP_STOP = _stop_sighup

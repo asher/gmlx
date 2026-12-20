@@ -2949,16 +2949,14 @@ def test_serve_sighup_triggers_reload_fn(monkeypatch, capsys):
 
 def test_serve_sighup_pre_loop_post_loop_and_reload_serialization(monkeypatch):
     """Pre-loop SIGHUP never runs reload_fn synchronously in signal context and
-    drains once lifespan starts; post-loop SIGHUP is ignored; and concurrent
-    SIGHUP + POST /v1/reload serialize under _RELOAD_LOCK."""
+    drains once lifespan starts; _stop_sighup cancels any queued sighup_again
+    and ignores post-loop SIGHUP; and both SIGHUP and POST /v1/reload hold
+    _RELOAD_LOCK across reload_fn."""
     import asyncio
     import signal as signal_mod
     import threading
 
     calls = _stub_serving_stack(monkeypatch)
-    in_flight = 0
-    max_concurrent = 0
-    count_lock = threading.Lock()
     entered = threading.Event()
     release = threading.Event()
     ran: list[int] = []
@@ -2975,15 +2973,9 @@ def test_serve_sighup_pre_loop_post_loop_and_reload_serialization(monkeypatch):
     monkeypatch.setattr(sp_mod, "install_server_patches", capture_patches)
 
     def slow_reload():
-        nonlocal in_flight, max_concurrent
-        with count_lock:
-            in_flight += 1
-            max_concurrent = max(max_concurrent, in_flight)
         entered.set()
         assert release.wait(5)
-        with count_lock:
-            in_flight -= 1
-            ran.append(1)
+        ran.append(1)
         return {"models": len(ran)}
 
     assert srv._serve(_one_model_cfg(), _ns(), slow_reload) == 0
@@ -2996,24 +2988,41 @@ def test_serve_sighup_pre_loop_post_loop_and_reload_serialization(monkeypatch):
     assert ran == [] and not entered.is_set()
 
     async def drive():
+        loop = asyncio.get_running_loop()
         # Lifespan start drains the pending pre-loop SIGHUP onto a worker thread.
         srv._SIGHUP_DRAIN()
-        # Concurrent POST /v1/reload runs on another thread via the wrapped reload_fn.
-        t_http = threading.Thread(target=patches_reload[0])
         await asyncio.to_thread(entered.wait, 5)
-        t_http.start()
+        # Deterministically verify SIGHUP holds _RELOAD_LOCK on its worker thread.
+        assert srv._RELOAD_LOCK.acquire(blocking=False) is False
+        # Queue a follow-up SIGHUP while the first is in flight, then stop
+        # lifespan before releasing: shutdown must cancel sighup_again so no
+        # post-shutdown reload runs.
+        handler(num, None)
+        queued = asyncio.Event()
+        loop.call_soon(queued.set)
+        await asyncio.wait_for(queued.wait(), timeout=5)
+        srv._SIGHUP_STOP()
         release.set()
-        await asyncio.to_thread(t_http.join, 5)
         pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
         if pending:
             await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
-        # Post-loop stop ignores subsequent SIGHUPs.
-        srv._SIGHUP_STOP()
+        assert len(ran) == 1
+        # Post-loop SIGHUP is ignored.
         handler(num, None)
+        # Deterministically verify POST /v1/reload holds the same _RELOAD_LOCK.
+        entered.clear()
+        release.clear()
+        t_http = threading.Thread(target=patches_reload[0])
+        t_http.start()
+        try:
+            await asyncio.to_thread(entered.wait, 5)
+            assert srv._RELOAD_LOCK.acquire(blocking=False) is False
+        finally:
+            release.set()
+            await asyncio.to_thread(t_http.join, 5)
 
     asyncio.run(drive())
     assert len(ran) == 2
-    assert max_concurrent == 1
 
 
 def test_serve_sighup_defers_off_running_loop_without_deadlock(monkeypatch):
