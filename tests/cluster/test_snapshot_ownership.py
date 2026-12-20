@@ -1574,3 +1574,46 @@ def test_non_snapshot_cache_clone_releases_ring_ownership():
     assert cloned.snapshot is False
     for c in (top, nested, row_c, tup_c):
         assert not ring_owned(c, c.keys, c.values)
+
+
+def test_non_snapshot_cache_clone_unpools_arrays_releases_kv_own_and_buffered_trim():
+    """CACHE_CLONE(snapshot=False) must unpool pooled ArraysCache buffers so
+    later slot_write cannot alias the clone, release linear KVCache _kv_own,
+    and BufferedRotatingKVCache.trim must release ring ownership."""
+    import mlx.core as mx
+
+    from gmlx.cache import kv_cache as kc
+    from gmlx.cache.kv_append import mark_fresh, mark_ring_own, ring_owned, seal_ring_own
+    from gmlx.cluster.host import SegmentHost, _Held
+
+    arr = kc.ArraysCache(2, left_padding=[0, 0])
+    arr._init_pool(4)
+    arr[0] = mx.ones((2, 3, 4), dtype=mx.float16)
+    arr[1] = mx.full((2, 4, 4), 2.0, dtype=mx.float16)
+    mx.eval(*arr.pool_eval_arrays())
+    assert arr._slots is not None
+
+    lin = kc.KVCache()
+    lin.update_and_fetch(mx.zeros((1, 2, 4, 8), dtype=mx.float16),
+                         mx.zeros((1, 2, 4, 8), dtype=mx.float16))
+    mark_fresh(lin, lin.offset)
+    assert hasattr(lin, "_kv_own")
+
+    host = SegmentHost.__new__(SegmentHost)
+    host.held = {1: _Held([arr, lin], batch=True, live=True, rows=2)}
+    cloned = host._clone(host.held[1], False, new=None)
+    assert arr._slots is None
+    assert cloned.caches[0]._slots is None
+    assert not hasattr(lin, "_kv_own")
+    assert not hasattr(cloned.caches[1], "_kv_own")
+    arr[0] = mx.zeros((2, 3, 4), dtype=mx.float16)
+    assert mx.all(cloned.caches[0][0] == 1.0).item()
+
+    brc = kc.BufferedRotatingKVCache(32, keep=0)
+    brc.update_and_fetch(mx.zeros((1, 1, 8, 4), dtype=mx.float16),
+                         mx.zeros((1, 1, 8, 4), dtype=mx.float16))
+    mark_ring_own(brc)
+    seal_ring_own(brc, mx.zeros((1,), dtype=mx.float32))
+    assert ring_owned(brc, brc.keys, brc.values)
+    brc.trim(2)
+    assert not ring_owned(brc, brc.keys, brc.values)

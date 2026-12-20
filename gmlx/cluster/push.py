@@ -716,6 +716,7 @@ class Receiver:
                                       check, read))
         finally:
             if not check and not isinstance(out, _Push):
+                self._drop(s)
                 self._release(s, keys)
         if isinstance(out, _Push):
             return req.reply(meta={"have": False, "offsets": list(out.written)})

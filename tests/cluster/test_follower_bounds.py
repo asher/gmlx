@@ -1864,3 +1864,117 @@ def test_kept_segment_reuses_and_updates_kv_bytes_and_skips_redundant_forward_wa
     assert seg_h.spec.kv_bytes == 30 * GB and seg2.footprint == 40 * GB
     with p2._lock:
         assert img2.cache_key not in p2._entries
+
+
+def test_concurrent_attaching_loads_cannot_shrink_segment_kv_bytes():
+    """Two concurrent LOADs attaching to a kept idle segment (links == 0) must
+    treat the segment as shared inside segment_kv_bytes so neither shrinks
+    spec.kv_bytes under the other."""
+    from types import SimpleNamespace
+
+    from gmlx.serve.residency_types import SEGMENT_KIND
+    from test_residency import GB, make_pool
+
+    _, pool, _ = make_pool(64, {})
+    seg_h = SimpleNamespace(
+        spec=SimpleNamespace(weight_bytes=4 * GB, kv_bytes=2 * GB),
+        cache_bytes=0, live=0, links=0, stopped=False, stop=lambda: None,
+    )
+    entry = pool._new_entry(
+        ("/shared.gguf", None, SEGMENT_KIND, 0, 2, "fp16"), "/shared.gguf", 6 * GB,
+        None, kind=SEGMENT_KIND, segment=seg_h,
+    )
+    with pool._lock:
+        pool._entries[entry.cache_key] = entry
+        pool._publish()
+
+    # Single unshared attach on idle segment (attaching == 1, links == 0) may shrink.
+    with pool.segment_attaching(entry):
+        pool.segment_kv_bytes(entry, 1 * GB)
+    assert seg_h.spec.kv_bytes == 1 * GB and entry.attaching == 0
+
+    # Concurrent attaching links (attaching == 2, links == 0): link A grows to
+    # 10 GB, link B asks for 1 GB and must not shrink under link A.
+    with pool.segment_attaching(entry):
+        with pool.segment_attaching(entry):
+            assert entry.attaching == 2
+            pool.segment_kv_bytes(entry, 10 * GB)
+            pool.segment_kv_bytes(entry, 1 * GB)
+            assert seg_h.spec.kv_bytes == 10 * GB
+            assert entry.footprint == 14 * GB
+    assert entry.attaching == 0
+
+
+def test_cache_extend_and_merge_refuse_non_live_non_snapshot_clones(follower):
+    """A non-live copy (snapshot=False, reserve=None) lives in snapshot_room
+    with live=False and must be refused as a CACHE_EXTEND source or CACHE_MERGE
+    input so row caches cannot alias between live and non-live handles."""
+    f = follower
+    rep = _load(f)
+    h_live = f.link.request(Op.CACHE_MAKE, model=rep.model).meta["handle"]
+    h_dst = f.link.request(Op.CACHE_MAKE, model=rep.model,
+                           meta={"batch": True, "left_padding": [0]}).meta["handle"]
+    (entry,) = _segments(f.pool)
+    _fill(entry, h_live, tokens=8)
+    _fill(entry, h_dst, rows=1, tokens=8)
+    snap = f.link.request(Op.CACHE_CLONE, handle=h_live,
+                          meta={"snapshot": True}).meta["handle"]
+    non_live = f.link.request(Op.CACHE_CLONE, handle=snap,
+                              meta={"snapshot": False}).meta["handle"]
+    assert entry.segment.call(lambda: not entry.segment.held[non_live].live
+                              and not entry.segment.held[non_live].snapshot)
+    with pytest.raises(ClusterRemoteError) as e_ext:
+        f.link.request(Op.CACHE_EXTEND, model=rep.model,
+                       meta={"handles": [h_dst, non_live]})
+    assert e_ext.value.status == Status.E_REFUSED
+    with pytest.raises(ClusterRemoteError) as e_mrg:
+        f.link.request(Op.CACHE_MERGE, model=rep.model,
+                       meta={"handles": [h_live, non_live]})
+    assert e_mrg.value.status == Status.E_REFUSED
+
+
+def test_segment_enforces_drain_hold_when_budget_and_reserve_are_zero(monkeypatch):
+    """When both budget_gb and reserve_gb are 0, an active _drain_held must
+    still engage the local_room_bytes() fallback so incoming segments evict
+    idle models or get refused instead of bypassing the drain reservation."""
+    from types import SimpleNamespace
+
+    from gmlx.cluster import placement
+    from gmlx.serve.residency import SegmentNoRoom
+    from gmlx.serve.residency_types import IMAGE_KIND, SEGMENT_KIND
+    from test_residency import GB, make_pool
+
+    _, pool, _ = make_pool(0, {})
+    monkeypatch.setattr(pool, "_segment_reserve", lambda: 0)
+    monkeypatch.setattr(placement, "local_room_bytes", lambda: 50 * GB)
+    monkeypatch.setattr(
+        pool, "_build_segment",
+        lambda cache_key, model_path, footprint, *, ttl=None, build_spec=None: pool._new_entry(
+            cache_key, model_path, footprint, ttl, kind=SEGMENT_KIND,
+            segment=SimpleNamespace(
+                model=object(), cache_bytes=0, live=0, stopped=False, stop=lambda: None,
+            ),
+        ),
+    )
+    img = pool._new_entry(("img", "/m.gguf"), "/m.gguf", 25 * GB, None, kind=IMAGE_KIND)
+    with pool._lock:
+        pool._entries[img.cache_key] = img
+        pool._drain_held = 30 * GB
+        pool._publish()
+
+    # 25 GB idle image + 20 GB segment + 30 GB drain hold > 50 GB local_room:
+    # must evict the idle image so 20 + 30 <= 50 fits.
+    spec_ok = SimpleNamespace(footprint=20 * GB, weight_bytes=20 * GB, kv_bytes=0)
+    got = pool.acquire("/s1.gguf", None, SEGMENT_KIND, build_spec=spec_ok)
+    try:
+        with pool._lock:
+            assert img.cache_key not in pool._entries
+            assert got.cache_key in pool._entries
+    finally:
+        pool.release(got)
+
+    # A 25 GB segment beside 30 GB drain hold (55 > 50) must be refused even
+    # after evicting the 20 GB idle segment.
+    spec_big = SimpleNamespace(footprint=25 * GB, weight_bytes=25 * GB, kv_bytes=0)
+    with pytest.raises(SegmentNoRoom):
+        pool.acquire("/s2.gguf", None, SEGMENT_KIND, build_spec=spec_big)

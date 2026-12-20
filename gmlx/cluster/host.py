@@ -48,6 +48,7 @@ the moment its last live cache goes.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import gc
 import itertools
@@ -1040,6 +1041,9 @@ class SegmentHost:
         if op == Op.CACHE_EXTEND:
             if handles[0] == handles[1]:
                 raise SegmentOpError(Status.E_PROTO, "CACHE_EXTEND takes two distinct caches")
+            if not hs[1].live:
+                raise SegmentOpError(Status.E_REFUSED,
+                                     "CACHE_EXTEND requires a live source cache")
             if hs[0].rows + hs[1].rows > MAX_BATCH_ROWS:
                 raise SegmentOpError(Status.E_REFUSED, (
                     f"CACHE_EXTEND would hold {hs[0].rows + hs[1].rows} rows, past the "
@@ -1047,6 +1051,8 @@ class SegmentHost:
         elif op == Op.CACHE_MERGE:
             if len(set(handles)) != len(handles):
                 raise SegmentOpError(Status.E_PROTO, "CACHE_MERGE takes distinct caches")
+            if any(not h.live for h in hs):
+                raise SegmentOpError(Status.E_REFUSED, "CACHE_MERGE requires live caches")
             if len(hs) > MAX_BATCH_ROWS:
                 raise SegmentOpError(Status.E_REFUSED, (
                     f"CACHE_MERGE names {len(hs)} caches, past the {MAX_BATCH_ROWS} limit"))
@@ -1212,7 +1218,7 @@ class SegmentHost:
                                      "the prefix cache's clone refuses this cache")
             return _Held(list(caches), live=reserve is not None, snapshot=snapshot,
                          rows=src.rows)
-        _release_rings(src.caches)
+        _prepare_clone(src.caches)
         return _Held(copy.deepcopy(src.caches), batch=src.batch, live=src.live,
                      rows=src.rows)
 
@@ -1474,22 +1480,28 @@ def _eval(caches) -> None:
         eval_cache(c)
 
 
-def _release_rings(caches) -> None:
-    """Drop exclusive ring-buffer ownership before aliasing cache arrays."""
-    from gmlx.cache.kv_append import release_ring
+def _prepare_clone(caches) -> None:
+    """Drop in-place ownership and unpool mutable slot buffers before
+    aliasing cache arrays through deepcopy."""
+    from gmlx.cache.kv_append import eval_cache, release, release_ring
 
     for c in caches:
         if c is None:
             continue
         if isinstance(c, (tuple, list)):
-            _release_rings(c)
+            _prepare_clone(c)
             continue
         release_ring(c)
+        if hasattr(c, "__dict__"):
+            release(c)
+        if getattr(c, "_slots", None) is not None and callable(getattr(c, "_unpool", None)):
+            c._unpool()
+            eval_cache(c)
         subs = getattr(c, "caches", None)
         if isinstance(subs, (tuple, list)):
-            _release_rings(subs)
+            _prepare_clone(subs)
         if getattr(c, "holds_row_caches", False):
-            _release_rings(c.rows)
+            _prepare_clone(c.rows)
 
 
 def _nbytes(caches) -> int:
@@ -1976,8 +1988,7 @@ class Hosting:
                 from gmlx.serve.residency_types import SegmentNoRoom
 
                 try:
-                    self.pool.segment_kv_bytes(
-                        entry, kv_bytes, shared=entry.segment.links > 1)
+                    self.pool.segment_kv_bytes(entry, kv_bytes)
                 except SegmentNoRoom as e:
                     raise SegmentOpError(Status.E_NO_ROOM, str(e)) from None
             return self._loaded(req, mid, entry.segment)
@@ -1995,27 +2006,30 @@ class Hosting:
         _check_settings(settings, spec.model_type, vlm=vlm)
         entry = self._acquire(s, req, spec)
         try:
-            host = entry.segment
-            if kv_bytes != host.spec.kv_bytes and hasattr(self.pool, "segment_kv_bytes"):
-                from gmlx.serve.residency_types import SegmentNoRoom
+            attaching = (self.pool.segment_attaching(entry)
+                         if hasattr(self.pool, "segment_attaching")
+                         else contextlib.nullcontext())
+            with attaching:
+                host = entry.segment
+                if kv_bytes != host.spec.kv_bytes and hasattr(self.pool, "segment_kv_bytes"):
+                    from gmlx.serve.residency_types import SegmentNoRoom
 
-                try:
-                    self.pool.segment_kv_bytes(
-                        entry, kv_bytes, shared=host.links > 0)
-                except SegmentNoRoom as e:
-                    raise SegmentOpError(Status.E_NO_ROOM, str(e)) from None
-            with self._lock:
-                with host._lock:
-                    if host.stopped:
-                        raise SegmentOpError(Status.E_EVICTED,
-                                             "the segment was evicted from this Mac")
-                    host.count_rows = lambda d, e=entry: self.pool.segment_rows(e, d)
-                    host.on_evicted = self._evicted
-                    host.on_stopped = lambda e=entry: self._gone(e)
-                mid = link.next_model
-                link.next_model += 1
-                link.models[mid] = entry
-            self.pool.segment_link(entry, 1, self.keep_s)
+                    try:
+                        self.pool.segment_kv_bytes(entry, kv_bytes)
+                    except SegmentNoRoom as e:
+                        raise SegmentOpError(Status.E_NO_ROOM, str(e)) from None
+                with self._lock:
+                    with host._lock:
+                        if host.stopped:
+                            raise SegmentOpError(Status.E_EVICTED,
+                                                 "the segment was evicted from this Mac")
+                        host.count_rows = lambda d, e=entry: self.pool.segment_rows(e, d)
+                        host.on_evicted = self._evicted
+                        host.on_stopped = lambda e=entry: self._gone(e)
+                    mid = link.next_model
+                    link.next_model += 1
+                    link.models[mid] = entry
+                self.pool.segment_link(entry, 1, self.keep_s)
         finally:
             self.pool.release(entry)
         return self._loaded(req, mid, entry.segment)

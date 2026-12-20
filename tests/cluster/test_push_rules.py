@@ -2394,3 +2394,43 @@ def test_finish_serializes_concurrent_distinct_filename_placements(pushing, monk
     assert len(seen_locks) == 2 and seen_locks[0] is seen_locks[1]
     assert not errs and not overlap[0]
     assert (p.folder / "one.gguf").exists() and (p.folder / "two.gguf").exists()
+
+
+def test_file_stat_drops_opened_push_before_releasing_busy_on_continue_failure(
+        pushing, monkeypatch):
+    """If sending a CONTINUE frame fails after _stat_in opened and registered a
+    _Push in self._pushes, _stat must drop that push before releasing _busy so
+    no second link can collide on the same .push.part file."""
+    p = pushing
+    src = _gguf(p.src / "race.gguf", 1)
+    real_while = p.rx._while_writing
+    fail_once = [True]
+
+    def fail_after_open(s, req, nbytes, fn):
+        if fail_once[0]:
+            fail_once[0] = False
+            got = fn()
+            assert isinstance(got, push._Push)
+            assert s in p.rx._pushes
+            raise ClusterLinkError("simulated continue send failure")
+        return real_while(s, req, nbytes, fn)
+
+    monkeypatch.setattr(p.rx, "_while_writing", fail_after_open)
+    link1 = p.a.link_to(p.b)
+    try:
+        with pytest.raises(ClusterLinkError):
+            push.send(link1, src)
+    finally:
+        link1.bye()
+    p.b.settle()
+    with p.rx._lock:
+        assert not p.rx._pushes
+        assert not p.rx._busy
+
+    # A second link pushes cleanly with no lingering _Push or open FD.
+    link2 = p.a.link_to(p.b)
+    try:
+        push.send(link2, src)
+    finally:
+        link2.bye()
+    assert (p.folder / "race.gguf").exists()

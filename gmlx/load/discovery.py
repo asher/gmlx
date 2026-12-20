@@ -1338,9 +1338,12 @@ def _iter_gguf_files(root: str, recursive: bool, extra=None, heads=None):
             if listed not in found:
                 found.append(listed)
     for p in sorted(found):
+        base = os.path.basename(p)
+        if base.startswith("._"):
+            continue
         if not p.lower().endswith(".gguf"):
             continue
-        if not _is_first_shard(os.path.basename(p)):  # non-first shard -> skip
+        if not _is_first_shard(base):  # non-first shard -> skip
             continue
         yield p
 

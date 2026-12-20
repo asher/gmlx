@@ -677,14 +677,62 @@ def _offer(home, ccfg, name: str, port: int, addresses, bridge: str | bool = Tru
     return adv
 
 
+def _running_listener_addresses(port: int) -> list[str] | None:
+    """Actual bound cluster listener addresses of a running local gmlx server
+    holding ``port``, from its ``GET /v1/cluster`` endpoint, or None."""
+    import http.client
+    import os
+    import urllib.error
+
+    from gmlx.serve import lifecycle
+
+    try:
+        live = lifecycle.classify_runs()[0]
+    except Exception:  # noqa: BLE001
+        return None
+    for run in live:
+        bind = _run_bind(run)
+        if bind is None:
+            continue
+        host, http_port = bind
+        key = os.environ.get("GMLX_API_KEY") or _config_api_key(_run_config(run))
+        try:
+            where = lifecycle.host_port(_asked_at(host), http_port)
+            doc = lifecycle.get_json(
+                f"http://{where}/v1/cluster", api_key=key, timeout=1.0
+            )
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError,
+                TypeError, RecursionError):
+            continue
+        if (isinstance(doc, dict) and doc.get("listening") is True
+                and doc.get("port") == port and isinstance(doc.get("addresses"), list)):
+            return [str(h) for h in doc["addresses"] if isinstance(h, str)]
+    return None
+
+
 def _offer_handed(lst, home, ccfg, name: str, port: int):
     """:func:`_offer` for a pairing handed to the listener that holds
-    ``port``: at the addresses ``cluster.bind`` names, as this command's
-    own start looked them up, so it runs no second lookup, and under a
-    name of its own beside the server's advert."""
+    ``port``: queries the running server's bound addresses when reachable so
+    dead bridge addresses are never advertised, and warns if the running
+    server started before the bridge came up or rotated."""
     targets = lst.looked_up()
     bridge = next((dev for _, dev in targets if dev), None)
-    return _offer(home, ccfg, pairing_instance(name), port, [h for h, _ in targets], bridge)
+    wanted = [h for h, _ in targets]
+    bound = _running_listener_addresses(port)
+    if bound is not None:
+        wanted_non_lo = [h for h in wanted if h != "127.0.0.1"]
+        bound_non_lo = [h for h in bound if h != "127.0.0.1"]
+        if wanted_non_lo and not (set(wanted_non_lo) & set(bound_non_lo)):
+            print(
+                f"warning: the running gmlx serve listener on port {port} is bound to "
+                f"{', '.join(bound) or 'no address'}, not {', '.join(wanted_non_lo)}. "
+                "Restart `gmlx serve` so it listens on the Thunderbolt Bridge.",
+                file=sys.stderr, flush=True,
+            )
+            return None
+        return _offer(home, ccfg, pairing_instance(name), port, bound,
+                      bridge if bound_non_lo else None)
+    return _offer(home, ccfg, pairing_instance(name), port, wanted, bridge)
 
 
 _PAIRING_SUFFIX = " (pairing)"

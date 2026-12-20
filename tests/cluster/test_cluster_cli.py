@@ -1823,6 +1823,9 @@ def test_plan_doc_on_bare_gguf_applies_split_env_and_checks_ambient_kv_bits(
     _mint_tiny_llama(gguf_path, q8_0=True, untied=True, layers=4)
     a = make_node("alpha")
     ccfg = ClusterCfg(name="alpha")
+    import gmlx.cluster as cluster_mod
+
+    monkeypatch.setattr(cluster_mod, "_server_env", None)
     monkeypatch.setenv("KV_BITS", "4")
     doc = cli.plan_doc(gguf_path, gguf_path, None, ccfg, a.home)
     assert doc["plan"]["kind"] == "local"
@@ -2075,3 +2078,43 @@ def test_config_rejects_non_string_bind_push_dir_loopback_binds_and_bench_out_ti
                           "--config", _config(tmp_path)])
     assert rc == 0
     assert (tmp_path / "out-bench.json").exists()
+
+
+def test_offer_handed_checks_running_server_bound_addresses(monkeypatch, capsys):
+    """Pending pairing handoff advertises only addresses the running server is
+    actually listening on, and warns instead of advertising a dead bridge IP."""
+    from types import SimpleNamespace
+
+    from gmlx.config import ClusterCfg
+    from gmlx.serve import lifecycle
+
+    offered: list[tuple] = []
+    monkeypatch.setattr(
+        cli, "_offer",
+        lambda home, ccfg, name, port, addrs, bridge=True: (
+            offered.append((name, port, list(addrs), bridge)) or "adv"
+        ),
+    )
+    lst = SimpleNamespace(looked_up=lambda: [("169.254.10.20", "bridge0")])
+    ccfg = ClusterCfg()
+
+    # _running_listener_addresses reads GET /v1/cluster from a live local run.
+    with monkeypatch.context() as mp:
+        mp.setattr(lifecycle, "classify_runs", lambda: ([{"host": "127.0.0.1", "port": 8080}], []))
+        mp.setattr(lifecycle, "get_json", lambda url, **kw: {
+            "listening": True, "port": 8790, "addresses": ["169.254.10.20"],
+        })
+        assert cli._running_listener_addresses(8790) == ["169.254.10.20"]
+        assert cli._running_listener_addresses(8791) is None
+
+    # Running server bound only to loopback: refuse to advertise dead bridge IP.
+    monkeypatch.setattr(cli, "_running_listener_addresses", lambda port: ["127.0.0.1"])
+    assert cli._offer_handed(lst, None, ccfg, "alpha", 8790) is None
+    assert offered == []
+    err = capsys.readouterr().err
+    assert "169.254.10.20" in err and "Restart `gmlx serve`" in err
+
+    # Running server bound to the bridge IP: advertise its bound addresses.
+    monkeypatch.setattr(cli, "_running_listener_addresses", lambda port: ["169.254.10.20"])
+    assert cli._offer_handed(lst, None, ccfg, "alpha", 8790) == "adv"
+    assert offered == [(cli.pairing_instance("alpha"), 8790, ["169.254.10.20"], "bridge0")]

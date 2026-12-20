@@ -3352,3 +3352,15 @@ def test_companion_drafter_uses_resolved_model_type_over_unknown_header_arch(
               ("nemotron_h_moe.embedding_length", 4096)],
     )
     assert disc.companion_drafter("nemotron_h", h_target) == h_sidecar
+
+
+def test_iter_gguf_files_skips_appledouble_metadata_files(tmp_path, capsys):
+    """macOS AppleDouble ._*.gguf resource-fork files on external/exFAT volumes
+    are ignored during discovery so they never produce warnings or break
+    strict scans."""
+    _llama(tmp_path / "Good-Q4_K_M.gguf")
+    (tmp_path / "._Good-Q4_K_M.gguf").write_bytes(b"\x00\x05\x16\x07appledouble")
+    found = list(disc._iter_gguf_files(str(tmp_path), recursive=False))
+    assert [os.path.basename(p) for p in found] == ["Good-Q4_K_M.gguf"]
+    assert [m.id for m in _scan(tmp_path)] == ["good-q4"]
+    assert "._Good-Q4_K_M.gguf" not in capsys.readouterr().err
