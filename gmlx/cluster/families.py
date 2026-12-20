@@ -1644,6 +1644,7 @@ UNSUPPORTED: dict[str, str] = {
     "k2_horizon": _UNREAD,
     "granite_switch": _UNREAD,
     "glm_moe_dsa": _UNREAD,
+    "nemochonk": _UNREAD,
     # Llama-architecture GGUFs with an expert count (config synthesis).
     "mixtral": _UNREAD,
     "diffusion_gemma": "a block-diffusion encoder-decoder, not a causal layer stack",

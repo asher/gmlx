@@ -1534,3 +1534,43 @@ def test_anchor_and_exact_store_register_watch_before_insert_and_drop_evicted(mo
     man.store_exact_cache(list(range(32)), live)
     assert events[0] == "watch"
     assert not man._exact_cache
+
+
+def test_non_snapshot_cache_clone_releases_ring_ownership():
+    """CACHE_CLONE with snapshot=False aliases MLX ring buffers via deepcopy,
+    so it must release exclusive ring ownership on top-level, CacheList,
+    RowBatchCache and tuple-composite rotating caches before cloning."""
+    import mlx.core as mx
+
+    from gmlx.cache import kv_cache as kc
+    from gmlx.cache.kv_append import ring_owned, seal_ring_own
+    from gmlx.cache.row_batch import RowBatchCache
+    from gmlx.cluster.host import SegmentHost, _Held
+
+    top = _feed(kc.RotatingKVCache(32), 20, 1)
+    nested = _feed(kc.RotatingKVCache(32), 20, 1)
+    row_c = _feed(kc.RotatingKVCache(32), 20, 1)
+    tup_c = _feed(kc.RotatingKVCache(32), 20, 1)
+    dep = mx.zeros((1,), dtype=mx.float32)
+    for c in (top, nested, row_c, tup_c):
+        seal_ring_own(c, dep)
+        assert ring_owned(c, c.keys, c.values)
+
+    host = SegmentHost.__new__(SegmentHost)
+    host.held = {
+        1: _Held(
+            [
+                top,
+                kc.CacheList(kc.KVCache(), nested),
+                RowBatchCache([row_c]),
+                (kc.KVCache(), tup_c),
+            ],
+            live=True,
+            rows=1,
+        )
+    }
+    cloned = host._clone(host.held[1], False, new=None)
+    assert cloned.live is True
+    assert cloned.snapshot is False
+    for c in (top, nested, row_c, tup_c):
+        assert not ring_owned(c, c.keys, c.values)

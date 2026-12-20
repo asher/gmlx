@@ -1212,6 +1212,7 @@ class SegmentHost:
                                      "the prefix cache's clone refuses this cache")
             return _Held(list(caches), live=reserve is not None, snapshot=snapshot,
                          rows=src.rows)
+        _release_rings(src.caches)
         return _Held(copy.deepcopy(src.caches), batch=src.batch, live=src.live,
                      rows=src.rows)
 
@@ -1471,6 +1472,24 @@ def _eval(caches) -> None:
 
     for c in caches:
         eval_cache(c)
+
+
+def _release_rings(caches) -> None:
+    """Drop exclusive ring-buffer ownership before aliasing cache arrays."""
+    from gmlx.cache.kv_append import release_ring
+
+    for c in caches:
+        if c is None:
+            continue
+        if isinstance(c, (tuple, list)):
+            _release_rings(c)
+            continue
+        release_ring(c)
+        subs = getattr(c, "caches", None)
+        if isinstance(subs, (tuple, list)):
+            _release_rings(subs)
+        if getattr(c, "holds_row_caches", False):
+            _release_rings(c.rows)
 
 
 def _nbytes(caches) -> int:
