@@ -28,6 +28,17 @@ def lever_cache_on() -> None:
         _ON[0] = True
 
 
+def gpu_stream_key(*parts) -> tuple:
+    """Append the active default GPU stream to a record layout key.
+
+    ``kq.fuse_graph`` pins each tape to the active stream when recorded.
+    Keying by stream prevents a tape recorded on one stream from being
+    replayed inside a bound session on another stream (such as the
+    speculative generation stream).
+    """
+    return (*parts, repr(mx.default_stream(mx.gpu)))
+
+
 class RecordTable(dict):
     """A layer's kq records by layout. ``release`` releases the records
     the table holds and empties it. It also runs when the table goes (its

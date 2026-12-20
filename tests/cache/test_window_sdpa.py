@@ -8,7 +8,11 @@ import mlx.core as mx
 import pytest
 
 import gmlx.cache.window_sdpa as window_sdpa
-from gmlx.cache.kv_cache import BatchRotatingKVCache, RotatingKVCache
+from gmlx.cache.kv_cache import (
+    BatchRotatingKVCache,
+    BufferedRotatingKVCache,
+    RotatingKVCache,
+)
 
 _OUT = mx.zeros((1,))
 _WINDOW = 513
@@ -50,12 +54,15 @@ def _right_padded():
         (RotatingKVCache(_WINDOW), 64, _WINDOW, None, True),
         (RotatingKVCache(_WINDOW), 63, _WINDOW, None, False),
         (RotatingKVCache(_WINDOW, keep=4), 2048, _WINDOW, None, False),
+        (BufferedRotatingKVCache(_WINDOW), 2048, _WINDOW, None, True),
+        (BufferedRotatingKVCache(_WINDOW, keep=4), 2048, _WINDOW, None, False),
         (BatchRotatingKVCache(_WINDOW, [0]), 2048, _WINDOW, None, True),
         (_right_padded(), 2048, _WINDOW, None, False),
         (RotatingKVCache(_WINDOW), 2048, None, None, False),
         (RotatingKVCache(_WINDOW), 2048, _WINDOW, "0", False),
     ],
-    ids=["chunk", "one_block", "verify_width", "keep", "batch",
+    ids=["chunk", "one_block", "verify_width", "keep",
+         "buffered", "buffered_keep", "batch",
          "batch_right_padded", "no_window", "switch_off"],
 )
 def test_route(kernel, monkeypatch, cache, L, window, env, routed):
@@ -81,6 +88,17 @@ def test_window_kernel_matches_stock_over_a_rotating_cache():
     routed, stock = RotatingKVCache(_WINDOW), RotatingKVCache(_WINDOW)
     for n, L in enumerate(_CHUNKS):
         got, want = _chunk_pair(routed, stock, 1, L, seed=10 + n)
+        err = _max_err(got, want)
+        assert err < 2e-2, f"chunk {n}: max abs err {err:.3e}"
+
+
+def test_window_kernel_matches_stock_over_a_buffered_rotating_cache():
+    if window_sdpa._kq_window_kernel() is None or not window_sdpa._on_gpu():
+        pytest.skip("needs an mlx_kquant build with sdpa_prefill_window on NAX")
+    routed = BufferedRotatingKVCache(_WINDOW)
+    stock = BufferedRotatingKVCache(_WINDOW)
+    for n, L in enumerate(_CHUNKS):
+        got, want = _chunk_pair(routed, stock, 1, L, seed=30 + n)
         err = _max_err(got, want)
         assert err < 2e-2, f"chunk {n}: max abs err {err:.3e}"
 

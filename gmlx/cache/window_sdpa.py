@@ -24,7 +24,11 @@ import mlx.core as mx
 
 from gmlx.envflags import env_bool
 
-from .kv_cache import BatchRotatingKVCache, RotatingKVCache
+from .kv_cache import (
+    BatchRotatingKVCache,
+    BufferedRotatingKVCache,
+    RotatingKVCache,
+)
 
 _MIN_ROWS = 64
 _HD_OK = (64, 128, 256)
@@ -49,7 +53,7 @@ def _on_gpu() -> bool:
 
 
 def _cache_in_order(cache) -> bool:
-    if type(cache) is RotatingKVCache:
+    if type(cache) in (RotatingKVCache, BufferedRotatingKVCache):
         return cache.keep == 0
     # A right-padded batch (APC mixed prefill) holds pad keys between rows'
     # valid keys until finalize() rolls them out.

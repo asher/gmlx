@@ -346,6 +346,7 @@ class MessageFormatter:
             "glm5_next",
             "lfm3_omni",
             "lfm3_vl",
+            "muse_glimmer",  # gmlx: video support
         ] and kwargs.get("video"):
             return self._format_video_message(
                 prompt,

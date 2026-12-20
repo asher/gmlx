@@ -622,6 +622,9 @@ ARCH_PRIORITY_OVERRIDES: dict[str, list[tuple[re.Pattern, str | None, str]]] = {
         # collision; post_attention_norm and post_ffw_norm resolve canonically.
         (re.compile(r"^blk\.(\d+)\.ffn_norm\.weight$"),
          "model.layers.{bid}.pre_feedforward_layernorm.weight", "passthrough"),
+        # llama.cpp creates the NVFP4 input scales and never reads them.
+        (re.compile(r"^blk\.(\d+)\.ffn_(?:gate|up|down)\.input_scale$"),
+         None, "passthrough"),
         # Attention output gate (sigmoid(x_norm @ W_gate) * attn_out, before
         # o_proj). CANONICAL_HF homes ATTN_GATE on qwen3.5's linear_attn
         # in_proj_z, so claim it here for the afmoe-shaped self_attn.gate_proj.

@@ -261,11 +261,21 @@ def test_drafter_header_wins_the_logit_tail():
     assert own.output_multiplier == pytest.approx(0.19612)
     assert own.final_logit_softcapping == 20.0
     assert own.input_embedding_scale == 2.0
-    inherited, _ = _dflash_config_from_meta("d.gguf", _meta(), target, "dflash2",
+    # DFlash 2 reads logit transforms from its own header only; an omitted
+    # key stays neutral rather than inheriting the target's scale or softcap.
+    d2_absent, _ = _dflash_config_from_meta("d.gguf", _meta(), target, "dflash2",
                                             arrays=arrays)
-    assert inherited.output_multiplier == 0.5
-    assert inherited.final_logit_softcapping == 30.0
-    assert inherited.input_embedding_scale == 1.0
+    assert d2_absent.output_multiplier == 1.0
+    assert d2_absent.final_logit_softcapping is None
+    assert d2_absent.input_embedding_scale == 1.0
+    # Plain DFlash v1 still inherits the target's logit tail when omitted.
+    v1_inherited, _ = _dflash_config_from_meta(
+        "d.gguf", _meta(), _target_dict(model_type="muse_glimmer",
+                                        output_multiplier=0.5,
+                                        final_logit_softcapping=30.0),
+        "dflash", arrays=arrays)
+    assert v1_inherited.output_multiplier == 0.5
+    assert v1_inherited.final_logit_softcapping == 30.0
     bare, _ = _dflash_config_from_meta("d.gguf", _meta(), _target_dict(), "dflash2",
                                        arrays=arrays)
     assert bare.output_multiplier == 1.0 and bare.final_logit_softcapping is None

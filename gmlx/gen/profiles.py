@@ -323,6 +323,27 @@ FAMILIES: dict[str, dict] = {
             "reasoning-xhigh": {"chat_template_kwargs": {"reasoning_strength": "xhigh"}},
         },
     },
+    # Meta Muse Glimmer 1.5 shares the 'muse-glimmer' GGUF arch and sampling
+    # point (t=1.0, top_p=0.95, top_k=64), while its chat template spells the
+    # reasoning control reasoning_effort (low/medium/high/xhigh, default xhigh)
+    # and raises on any other value. Split off 'muse' by general.name.
+    "muse-1.5": {
+        "label": "Muse Glimmer 1.5",
+        "arches": (),
+        "base": {"sampling": {
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 64,
+            "thinking_start_token": "<|start|>assistant to=self<|message|>",
+            "thinking_end_token": "<|eom|>",
+        }},
+        "intents": {
+            "reasoning-low": {"chat_template_kwargs": {"reasoning_effort": "low"}},
+            "reasoning-medium": {"chat_template_kwargs": {"reasoning_effort": "medium"}},
+            "reasoning-high": {"chat_template_kwargs": {"reasoning_effort": "high"}},
+            "reasoning-xhigh": {"chat_template_kwargs": {"reasoning_effort": "xhigh"}},
+        },
+    },
     # Muse Spark: the sampling values are the GGUF's own general.sampling.*.
     # The chat template's reasoning_effort takes low/medium/high/xhigh,
     # defaults to xhigh and raises on any other value. The reasoning message
@@ -474,6 +495,7 @@ _NAME_REFINEMENTS: tuple = (
     # Moonshot's K2 line is MLA + fine-grained MoE, so it converts to the same
     # 'deepseek2' arch as DeepSeek V2/V3 but ships a different card.
     ("deepseek2", r"(?i)\bkimi", "kimi-k2"),
+    ("muse-glimmer", r"(?i)1\.5", "muse-1.5"),
     ("nemotron_h_moe", r"(?i)nemotron-3\.5-transcribe", "nemotron-transcribe"),
 )
 

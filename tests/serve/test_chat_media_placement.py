@@ -137,9 +137,38 @@ class _Gemma4:
         raise NotImplementedError
 
 
+def _muse_glimmer_processor():
+    """The processor class gmlx builds for a Muse Glimmer 1.5 pair."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from gmlx.load import vlm
+
+    specials = [
+        "<|patch|>", "<|image_start|>", "<|image_end|>",
+        "<|video|>", "<|vid_start|>", "<|vid_end|>", "<|vid_frame_separator|>",
+    ]
+    vocab = {"[UNK]": 0, **{t: 10 + i for i, t in enumerate(specials)}}
+    tok = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    tok.add_special_tokens(specials)
+    fast = PreTrainedTokenizerFast(tokenizer_object=tok, unk_token="[UNK]",
+                                   pad_token="[UNK]")
+    fast.chat_template = (_FIXTURES / "muse_template.jinja").read_text()
+    return vlm._synthesize_muse_glimmer_processor(fast, {
+        "clip.vision.projector_type": "muse-glimmer-1.5",
+        "clip.vision.patch_size": 14,
+        "clip.vision.spatial_merge_size": 2,
+        "clip.vision.image_mean": [0.5, 0.5, 0.5],
+        "clip.vision.image_std": [0.5, 0.5, 0.5],
+    })
+
+
 def _processor(model_type):
     if model_type in ("lfm3_omni", "lfm3_vl", "lfm3_audio"):
         return _lfm3_processor(model_type)
+    if model_type == "muse_glimmer":
+        return _muse_glimmer_processor()
     if model_type == "gemma4":
         return _Gemma4(model_type)
     return _Template("qwen35_template.jinja")
@@ -385,10 +414,28 @@ def test_a_listed_type_falls_back_when_a_video_has_no_mark(route,
     _order(call.prompt, _VIDEO, "What happens?")
 
 
+def test_muse_glimmer_keeps_videos_in_place_among_text_and_images(route):
+    call = route("muse_glimmer", [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": [
+            _text("AAA"), _video("a"), _text("BBB"), _image("x"),
+            _text("CCC"), _video("b")]}])
+    pos = 0
+    for piece in ("Be brief.", "AAA", "<|video|>", "BBB", "<|patch|>",
+                  "CCC", "<|video|>"):
+        found = call.prompt.find(piece, pos)
+        assert found >= 0, f"{piece!r} out of order in {call.prompt!r}"
+        pos = found + len(piece)
+    assert call.prompt.count("<|video|>") == 2
+    assert call.prompt.count("<|patch|>") == 1
+    assert call.videos == ["http://vid/a", "http://vid/b"]
+    assert call.images == ["http://img/x"]
+
+
 def test_the_lists_hold_the_checked_types():
     """A type renders a video or a clip in place only after a check
     through the route on its real processor class."""
-    assert render._IN_PLACE_VIDEOS == {"lfm3_omni", "lfm3_vl"}
+    assert render._IN_PLACE_VIDEOS == {"lfm3_omni", "lfm3_vl", "muse_glimmer"}
     assert render._IN_PLACE_AUDIO == {"lfm3_omni", "lfm3_audio"}
     assert render._IN_PLACE_VIDEOS <= render._IN_PLACE_IMAGES
     # LFM3-Audio takes no image, so it has no image order to keep.

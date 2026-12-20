@@ -53,6 +53,22 @@ class SpecHooks:
     both hosts carry the model's ``args`` on ``self.model.args``.
     """
 
+    ragged_spec_rollback = True
+    requires_uniform_batch_acceptance = False
+    speculative_rollback_repeatable = True
+    prefill_last_in_chunk = True
+    plain_step_capture = True
+
+    @property
+    def row_ends_rollback(self) -> bool:
+        """Arm O(1) BatchKVCache row-end rollback when kq.sdpa_fa_verify
+        supports batched GQA chunks on GPU."""
+        return (
+            mg._muse_kq_on()
+            and mg._on_gpu()
+            and mg._kq_sdpa_fa_verify_chunks() is not None
+        )
+
     # Set by the drafter loader: the trunk layer ids whose outputs the drafter
     # consumes. While set, every engine-facing hidden is packed.
     _dflash_capture: Optional[tuple] = None
@@ -100,39 +116,132 @@ class SpecHooks:
     def speculative_verify_hidden(self, verify_input: mx.array, prompt_cache):
         """The single verify forward (qL = drafts + 1): trunk only, no head -
         the walk computes logits/argmax from the returned hidden."""
-        if self._dflash_capture is not None:
-            h, caps = self.model(
-                verify_input, prompt_cache, capture_layers=self._dflash_capture)
-            return self._dflash_pack(h, caps), {}
-        return self.model(verify_input, prompt_cache), {}
+        from gmlx.cache.kv_cache import (
+            BatchRotatingKVCache,
+            MTP_UNDO_WIDTH,
+            RotatingKVCache,
+            set_undo_armed,
+        )
+
+        need_undo = bool(prompt_cache) and any(
+            type(c) in (BatchRotatingKVCache, RotatingKVCache)
+            for c in prompt_cache
+        )
+        if need_undo:
+            set_undo_armed(
+                True, max_width=max(MTP_UNDO_WIDTH, int(verify_input.shape[1]))
+            )
+        try:
+            if self._dflash_capture is not None:
+                h, caps = self.model(
+                    verify_input, prompt_cache, capture_layers=self._dflash_capture)
+                return self._dflash_pack(h, caps), {}
+            return self.model(verify_input, prompt_cache), {}
+        finally:
+            if need_undo:
+                set_undo_armed(False)
+
+    def speculative_round_check(self):
+        from gmlx.models.qwen4_exp import verify_bound as _vb
+
+        _vb.check()
 
     def rollback_speculative_cache(
-        self, prompt_cache, gdn_states, accepted: int, block_size: int
+        self, prompt_cache, gdn_states, accepted, block_size: int
     ) -> None:
         """Trim the rejected verify tail from every layer cache, two-phase:
-        verify ALL are trimmable before mutating ANY (the shared attention
+        verify all are trimmable before mutating any (the shared attention
         mask is built from one layer's offset, so a partial rollback would
-        desync layers and corrupt decode)."""
+        desync layers and corrupt decode). Supports both B=1 (int) and
+        ragged B>1 (sequence of per-row accept counts)."""
         del gdn_states
-        rejected = int(block_size) - int(accepted) - 1
-        if rejected <= 0:
+        if isinstance(accepted, mx.array):
+            accepted = accepted.reshape(-1).tolist()
+        if isinstance(accepted, (list, tuple)):
+            acc_list = [int(a) for a in accepted]
+        else:
+            acc_list = [int(accepted)]
+
+        if len(acc_list) == 1:
+            rejected = int(block_size) - acc_list[0] - 1
+            if rejected <= 0:
+                return
+            refused = []
+            for c in prompt_cache:
+                can = getattr(c, "_can_trim", None)
+                ok = can(rejected) if callable(can) else c.is_trimmable()
+                if not ok:
+                    refused.append(type(c).__name__)
+            if refused:
+                raise RuntimeError(
+                    f"Muse Glimmer MTP rollback: untrimmable cache leaves "
+                    f"{refused} (rejected={rejected}); the sliding leaves must be "
+                    f"BufferedRotatingKVCache by now"
+                )
+            for c in prompt_cache:
+                if c.trim(rejected) != rejected:
+                    raise RuntimeError(
+                        f"Muse Glimmer MTP rollback: {type(c).__name__}.trim"
+                        f"({rejected}) refused after is_trimmable() - cache state "
+                        f"is now inconsistent"
+                    )
+                # Keep linear-cache ownership intact across verify rollbacks so
+                # subsequent verify steps continue appending in place.
+                own = getattr(c, "_kv_own", None)
+                if (
+                    own is not None
+                    and own[0] == id(c)
+                    and own[1] is getattr(c, "keys", None)
+                    and own[2] is getattr(c, "values", None)
+                ):
+                    c._kv_hw = c._idx if hasattr(c, "_idx") else c.offset
             return
-        refused = [
-            type(c).__name__ for c in prompt_cache if not c.is_trimmable()
-        ]
+
+        rejected_rows = [int(block_size) - a - 1 for a in acc_list]
+        if all(r <= 0 for r in rejected_rows):
+            return
+        refused = []
+        for c in prompt_cache:
+            if callable(getattr(c, "trim_rows", None)):
+                if not c._can_trim_rows(rejected_rows):
+                    refused.append(type(c).__name__)
+            elif not c.is_trimmable():
+                refused.append(type(c).__name__)
         if refused:
             raise RuntimeError(
-                f"Muse Glimmer MTP rollback: untrimmable cache leaves "
-                f"{refused} (rejected={rejected}); the sliding leaves must be "
-                f"BufferedRotatingKVCache by now"
+                f"Muse Glimmer batched MTP rollback: untrimmable cache leaves "
+                f"{refused} (rejected={rejected_rows})"
             )
+
+        min_rej = min(rejected_rows)
+        extra = [r - min_rej for r in rejected_rows]
+        has_extra = any(e > 0 for e in extra)
         for c in prompt_cache:
-            if c.trim(rejected) != rejected:
+            if callable(getattr(c, "trim_rows", None)):
+                if c.trim_rows(rejected_rows) != rejected_rows:
+                    raise RuntimeError(
+                        f"Muse Glimmer batched MTP rollback: "
+                        f"{type(c).__name__}.trim_rows({rejected_rows}) refused "
+                        f"after _can_trim_rows() - cache state is now inconsistent"
+                    )
+                continue
+            if min_rej > 0 and c.trim(min_rej) != min_rej:
                 raise RuntimeError(
-                    f"Muse Glimmer MTP rollback: {type(c).__name__}.trim"
-                    f"({rejected}) refused after is_trimmable() - cache state "
-                    f"is now inconsistent"
+                    f"Muse Glimmer batched MTP rollback: {type(c).__name__}.trim"
+                    f"({min_rej}) refused - cache state is now inconsistent"
                 )
+            if has_extra:
+                c.prepare(right_padding=extra)
+                c.finalize()
+            else:
+                own = getattr(c, "_kv_own", None)
+                if (
+                    own is not None
+                    and own[0] == id(c)
+                    and own[1] is getattr(c, "keys", None)
+                    and own[2] is getattr(c, "values", None)
+                ):
+                    c._kv_hw = c._idx
 
 
 class MuseGlimmerSpecLM(SpecHooks, mg.Model):
