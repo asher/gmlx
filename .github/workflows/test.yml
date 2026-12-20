@@ -137,7 +137,7 @@ jobs:
           uv pip install --python "$py" "mlx==0.32.5"
           # Wheel, not sdist. Must satisfy the pyproject floor or the
           # editable install upgrades it; tests/test_ci_pins.py gates that.
-          uv pip install --python "$py" "mlx-kquant==0.6.0"
+          uv pip install --python "$py" "mlx-kquant==0.6.2"
           # `all` brings the chat, voice and assistant extras, so their tests
           # run instead of skipping themselves away.
           uv pip install --python "$py" -e ".[all]"
@@ -446,7 +446,7 @@ jobs:
           python -m pip install "uv==0.9.17"
           py="$(python -c 'import sys; print(sys.executable)')"
           uv pip install --python "$py" "mlx==0.32.5"
-          uv pip install --python "$py" "mlx-kquant==0.6.0"
+          uv pip install --python "$py" "mlx-kquant==0.6.2"
           uv pip install --python "$py" -e ".[all]"
           uv pip install --python "$py" --group test
       - name: Build the guest entry
