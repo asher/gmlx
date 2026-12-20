@@ -4271,5 +4271,895 @@
         }
       }
     }
+  },
+  "muse_glimmer_15_30b_m5_ultra": {
+    "model": "Muse-Glimmer-1.5-30B",
+    "quant": "NVFP4 vs Q8_0",
+    "hardware": "Apple M5 Ultra, 256 GB unified memory (Mac Studio)",
+    "builds": {
+      "gmlx": "0.5.13+1a28a8202",
+      "mlx-kquant": "0.6.1+ea0ce3f",
+      "mlx": "0.32.5"
+    },
+    "measured": "2026-12-19",
+    "files": {
+      "nvfp4_gguf": "Muse-Glimmer-1.5-30B-NVFP4.gguf",
+      "nvfp4_size_gib": 15.2,
+      "q8_0_gguf": "Muse-Glimmer-1.5-30B-Q8_0.gguf",
+      "q8_0_size_gib": 27.6,
+      "source": "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF",
+      "drafter_gguf": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+      "drafter_size_gib": 1.8
+    },
+    "methodology": {
+      "rounds": 2,
+      "round_order": "mirrored (NVFP4 then Q8_0 in round 0, reversed in round 1)",
+      "decode_batch": 16,
+      "dflash2_max_concurrency": 4,
+      "prompts": "Multi-turn HuggingFaceH4/ultrachat_200k conversation histories with ise-uiuc/Magicoder-Evol-Instruct-110K coding turns through the model chat template, EOS ignored",
+      "sampling_rec": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64
+      },
+      "sampling_greedy": {
+        "temperature": 0.0
+      },
+      "cold_prefill": {
+        "prompt_cache": "off (--no-prompt-cache)",
+        "drafter": "off",
+        "concurrency": 1,
+        "state": "cold (unique system nonce per request after 1k warmup)",
+        "sampling": "greedy (temperature 0.0)",
+        "output_tokens": 16,
+        "samples_per_cell": 2
+      },
+      "c1_decode": {
+        "prompt_cache": "on (cold 1k for plain below sliding window 2048; warm shared prefix for plain 64k/128k and DFlash 2 1k/64k/128k)",
+        "drafter": "Q4_K_M DFlash 2 (--draft-gguf, block size 16)",
+        "concurrency": 1,
+        "plain_output_tokens": 192,
+        "plain_samples_per_cell": "2 prompts x 2 rounds (n=4)",
+        "dflash2_output_tokens_by_depth": {
+          "1k": 256,
+          "64k": 192,
+          "128k": 160
+        },
+        "rec_samples_per_cell": "5 prompts x 2 rounds (n=10)",
+        "greedy_samples_per_cell": "3 distinct prompts x 2 rounds (n=6)"
+      },
+      "batched_decode": {
+        "prompt_cache": "on (cold 1k for plain below sliding window 2048; pre-warmed 64k and 128k)",
+        "plain_concurrencies": [
+          8,
+          16
+        ],
+        "dflash2_concurrencies": [
+          2,
+          4
+        ],
+        "sampling": "rec (temperature 1.0, top_p 0.95, top_k 64)",
+        "plain_output_tokens_per_stream": 288,
+        "dflash2_output_tokens_per_stream": 256,
+        "window": "settled full-batch SSE window (max(t_first)+0.5s, min(t_last)] with zero prefill and zero drain tail, plus 1.0s rolling peak inside [max(t_first), min(t_last)]",
+        "samples_per_cell": 2
+      }
+    },
+    "panels": {
+      "cold_prefill": {
+        "title": "Pure cold prefill (c=1, --no-prompt-cache)",
+        "subnote": "median tok/s across NVFP4 and Q8_0",
+        "order": [
+          "NVFP4",
+          "Q8_0"
+        ],
+        "series": {
+          "NVFP4": {
+            "sublabel": "15.2 GiB",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1873,
+                "cold_prefill_tps": 1891.9,
+                "cold_prefill_ttft_s": 0.99,
+                "range": {
+                  "cold_prefill_tps": [
+                    1889.9,
+                    1893.8
+                  ],
+                  "cold_prefill_ttft_s": [
+                    0.99,
+                    0.99
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 66261,
+                "cold_prefill_tps": 1915.4,
+                "cold_prefill_ttft_s": 34.59,
+                "range": {
+                  "cold_prefill_tps": [
+                    1913.9,
+                    1917.0
+                  ],
+                  "cold_prefill_ttft_s": [
+                    34.57,
+                    34.62
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 131994,
+                "cold_prefill_tps": 1640.6,
+                "cold_prefill_ttft_s": 80.46,
+                "range": {
+                  "cold_prefill_tps": [
+                    1640.5,
+                    1640.7
+                  ],
+                  "cold_prefill_ttft_s": [
+                    80.45,
+                    80.46
+                  ]
+                }
+              }
+            ]
+          },
+          "Q8_0": {
+            "sublabel": "27.6 GiB",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1874,
+                "cold_prefill_tps": 1755.8,
+                "cold_prefill_ttft_s": 1.07,
+                "range": {
+                  "cold_prefill_tps": [
+                    1755.6,
+                    1756.1
+                  ],
+                  "cold_prefill_ttft_s": [
+                    1.07,
+                    1.07
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 66262,
+                "cold_prefill_tps": 1850.8,
+                "cold_prefill_ttft_s": 35.8,
+                "range": {
+                  "cold_prefill_tps": [
+                    1850.5,
+                    1851.0
+                  ],
+                  "cold_prefill_ttft_s": [
+                    35.8,
+                    35.81
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 131995,
+                "cold_prefill_tps": 1590.6,
+                "cold_prefill_ttft_s": 82.99,
+                "range": {
+                  "cold_prefill_tps": [
+                    1590.5,
+                    1590.6
+                  ],
+                  "cold_prefill_ttft_s": [
+                    82.98,
+                    82.99
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      "c1_decode": {
+        "title": "Single-stream c=1 decode",
+        "subnote": "rec (bar) and greedy (diamond)",
+        "order": [
+          "NVFP4 plain",
+          "NVFP4 DFlash 2",
+          "Q8_0 plain",
+          "Q8_0 DFlash 2"
+        ],
+        "series": {
+          "NVFP4 plain": {
+            "sublabel": "no drafter",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1854,
+                "c1_rec_tps": 58.0,
+                "range": {
+                  "c1_rec_tps": [
+                    57.5,
+                    58.5
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 66242,
+                "c1_rec_tps": 54.9,
+                "range": {
+                  "c1_rec_tps": [
+                    54.9,
+                    55.0
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 131975,
+                "c1_rec_tps": 52.0,
+                "range": {
+                  "c1_rec_tps": [
+                    52.0,
+                    52.1
+                  ]
+                }
+              }
+            ]
+          },
+          "NVFP4 DFlash 2": {
+            "sublabel": "Q4_K_M drafter",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1854,
+                "c1_rec_tps": 166.9,
+                "c1_greedy_tps": 178.3,
+                "range": {
+                  "c1_rec_tps": [
+                    125.7,
+                    293.0
+                  ],
+                  "c1_greedy_tps": [
+                    141.4,
+                    229.7
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 66242,
+                "c1_rec_tps": 175.0,
+                "c1_greedy_tps": 142.8,
+                "range": {
+                  "c1_rec_tps": [
+                    130.5,
+                    247.7
+                  ],
+                  "c1_greedy_tps": [
+                    140.5,
+                    333.9
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 131975,
+                "c1_rec_tps": 166.9,
+                "c1_greedy_tps": 179.0,
+                "range": {
+                  "c1_rec_tps": [
+                    80.1,
+                    216.8
+                  ],
+                  "c1_greedy_tps": [
+                    112.5,
+                    414.2
+                  ]
+                }
+              }
+            ]
+          },
+          "Q8_0 plain": {
+            "sublabel": "no drafter",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1854,
+                "c1_rec_tps": 34.8,
+                "range": {
+                  "c1_rec_tps": [
+                    34.7,
+                    35.0
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 66242,
+                "c1_rec_tps": 25.9,
+                "range": {
+                  "c1_rec_tps": [
+                    17.9,
+                    33.5
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 131975,
+                "c1_rec_tps": 29.3,
+                "range": {
+                  "c1_rec_tps": [
+                    22.2,
+                    31.4
+                  ]
+                }
+              }
+            ]
+          },
+          "Q8_0 DFlash 2": {
+            "sublabel": "Q4_K_M drafter",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1854,
+                "c1_rec_tps": 90.1,
+                "c1_greedy_tps": 125.3,
+                "range": {
+                  "c1_rec_tps": [
+                    73.4,
+                    153.8
+                  ],
+                  "c1_greedy_tps": [
+                    98.4,
+                    197.3
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 66242,
+                "c1_rec_tps": 101.7,
+                "c1_greedy_tps": 126.2,
+                "range": {
+                  "c1_rec_tps": [
+                    80.0,
+                    172.7
+                  ],
+                  "c1_greedy_tps": [
+                    113.1,
+                    213.9
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 131975,
+                "c1_rec_tps": 237.4,
+                "c1_greedy_tps": 109.3,
+                "range": {
+                  "c1_rec_tps": [
+                    85.0,
+                    333.4
+                  ],
+                  "c1_greedy_tps": [
+                    87.9,
+                    304.5
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      "batch_plain": {
+        "title": "Batched plain decode (c=8, c=16)",
+        "subnote": "settled (bar) and 1.0s peak (diamond)",
+        "order": [
+          "NVFP4 c=8",
+          "NVFP4 c=16",
+          "Q8_0 c=8",
+          "Q8_0 c=16"
+        ],
+        "series": {
+          "NVFP4 c=8": {
+            "sublabel": "plain",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1859,
+                "settled_tps": 367.2,
+                "peak_1s_tps": 396.1,
+                "range": {
+                  "settled_tps": [
+                    366.3,
+                    368.2
+                  ],
+                  "peak_1s_tps": [
+                    396.1,
+                    396.1
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 66247,
+                "settled_tps": 286.9,
+                "peak_1s_tps": 299.1,
+                "range": {
+                  "settled_tps": [
+                    286.7,
+                    287.1
+                  ],
+                  "peak_1s_tps": [
+                    299.1,
+                    299.1
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 131980,
+                "settled_tps": 227.2,
+                "peak_1s_tps": 242.5,
+                "range": {
+                  "settled_tps": [
+                    226.8,
+                    227.5
+                  ],
+                  "peak_1s_tps": [
+                    242.5,
+                    242.5
+                  ]
+                }
+              }
+            ]
+          },
+          "NVFP4 c=16": {
+            "sublabel": "plain",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1859,
+                "settled_tps": 640.4,
+                "peak_1s_tps": 735.7,
+                "range": {
+                  "settled_tps": [
+                    639.5,
+                    641.4
+                  ],
+                  "peak_1s_tps": [
+                    727.6,
+                    743.8
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 66247,
+                "settled_tps": 438.2,
+                "peak_1s_tps": 469.0,
+                "range": {
+                  "settled_tps": [
+                    438.2,
+                    438.3
+                  ],
+                  "peak_1s_tps": [
+                    469.0,
+                    469.0
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 131980,
+                "settled_tps": 313.8,
+                "peak_1s_tps": 339.6,
+                "range": {
+                  "settled_tps": [
+                    313.0,
+                    314.6
+                  ],
+                  "peak_1s_tps": [
+                    339.6,
+                    339.7
+                  ]
+                }
+              }
+            ]
+          },
+          "Q8_0 c=8": {
+            "sublabel": "plain",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1859,
+                "settled_tps": 236.4,
+                "peak_1s_tps": 250.6,
+                "range": {
+                  "settled_tps": [
+                    236.3,
+                    236.4
+                  ],
+                  "peak_1s_tps": [
+                    250.6,
+                    250.6
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 66247,
+                "settled_tps": 201.1,
+                "peak_1s_tps": 210.2,
+                "range": {
+                  "settled_tps": [
+                    200.8,
+                    201.4
+                  ],
+                  "peak_1s_tps": [
+                    210.2,
+                    210.3
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 131980,
+                "settled_tps": 170.2,
+                "peak_1s_tps": 181.9,
+                "range": {
+                  "settled_tps": [
+                    169.6,
+                    170.8
+                  ],
+                  "peak_1s_tps": [
+                    177.9,
+                    185.9
+                  ]
+                }
+              }
+            ]
+          },
+          "Q8_0 c=16": {
+            "sublabel": "plain",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1859,
+                "settled_tps": 437.5,
+                "peak_1s_tps": 485.1,
+                "range": {
+                  "settled_tps": [
+                    436.8,
+                    438.2
+                  ],
+                  "peak_1s_tps": [
+                    485.1,
+                    485.1
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 66247,
+                "settled_tps": 331.5,
+                "peak_1s_tps": 355.8,
+                "range": {
+                  "settled_tps": [
+                    331.2,
+                    331.9
+                  ],
+                  "peak_1s_tps": [
+                    355.7,
+                    355.8
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 131980,
+                "settled_tps": 255.2,
+                "peak_1s_tps": 274.9,
+                "range": {
+                  "settled_tps": [
+                    255.0,
+                    255.4
+                  ],
+                  "peak_1s_tps": [
+                    274.9,
+                    274.9
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      "batch_dspark": {
+        "title": "Batched DFlash 2 decode (c=2, c=4)",
+        "subnote": "settled (bar) and 1.0s peak (diamond)",
+        "order": [
+          "NVFP4 c=2",
+          "NVFP4 c=4",
+          "Q8_0 c=2",
+          "Q8_0 c=4"
+        ],
+        "series": {
+          "NVFP4 c=2": {
+            "sublabel": "DFlash 2",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1762,
+                "settled_tps": 152.4,
+                "peak_1s_tps": 183.2,
+                "range": {
+                  "settled_tps": [
+                    148.6,
+                    156.2
+                  ],
+                  "peak_1s_tps": [
+                    181.1,
+                    185.2
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 66150,
+                "settled_tps": 153.7,
+                "peak_1s_tps": 221.6,
+                "range": {
+                  "settled_tps": [
+                    153.5,
+                    153.9
+                  ],
+                  "peak_1s_tps": [
+                    220.6,
+                    222.6
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 131883,
+                "settled_tps": 142.6,
+                "peak_1s_tps": 201.4,
+                "range": {
+                  "settled_tps": [
+                    142.6,
+                    142.7
+                  ],
+                  "peak_1s_tps": [
+                    201.4,
+                    201.4
+                  ]
+                }
+              }
+            ]
+          },
+          "NVFP4 c=4": {
+            "sublabel": "DFlash 2",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1735,
+                "settled_tps": 299.5,
+                "peak_1s_tps": 331.4,
+                "range": {
+                  "settled_tps": [
+                    293.3,
+                    305.7
+                  ],
+                  "peak_1s_tps": [
+                    326.9,
+                    335.9
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 66123,
+                "settled_tps": 276.1,
+                "peak_1s_tps": 312.7,
+                "range": {
+                  "settled_tps": [
+                    276.0,
+                    276.3
+                  ],
+                  "peak_1s_tps": [
+                    298.5,
+                    326.9
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 131856,
+                "settled_tps": 240.9,
+                "peak_1s_tps": 290.4,
+                "range": {
+                  "settled_tps": [
+                    233.3,
+                    248.5
+                  ],
+                  "peak_1s_tps": [
+                    272.2,
+                    308.6
+                  ]
+                }
+              }
+            ]
+          },
+          "Q8_0 c=2": {
+            "sublabel": "DFlash 2",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1762,
+                "settled_tps": 109.7,
+                "peak_1s_tps": 138.6,
+                "range": {
+                  "settled_tps": [
+                    108.6,
+                    110.8
+                  ],
+                  "peak_1s_tps": [
+                    135.6,
+                    141.7
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 66150,
+                "settled_tps": 115.1,
+                "peak_1s_tps": 163.9,
+                "range": {
+                  "settled_tps": [
+                    112.8,
+                    117.4
+                  ],
+                  "peak_1s_tps": [
+                    160.9,
+                    167.0
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 131883,
+                "settled_tps": 109.0,
+                "peak_1s_tps": 154.8,
+                "range": {
+                  "settled_tps": [
+                    108.8,
+                    109.1
+                  ],
+                  "peak_1s_tps": [
+                    154.8,
+                    154.8
+                  ]
+                }
+              }
+            ]
+          },
+          "Q8_0 c=4": {
+            "sublabel": "DFlash 2",
+            "opt_in": false,
+            "rows": [
+              {
+                "depth": 1024,
+                "depth_label": "1k",
+                "prompt_tokens": 1735,
+                "settled_tps": 205.9,
+                "peak_1s_tps": 250.4,
+                "range": {
+                  "settled_tps": [
+                    204.8,
+                    207.1
+                  ],
+                  "peak_1s_tps": [
+                    249.9,
+                    250.9
+                  ]
+                }
+              },
+              {
+                "depth": 65536,
+                "depth_label": "64k",
+                "prompt_tokens": 66123,
+                "settled_tps": 214.9,
+                "peak_1s_tps": 275.2,
+                "range": {
+                  "settled_tps": [
+                    211.9,
+                    217.9
+                  ],
+                  "peak_1s_tps": [
+                    274.2,
+                    276.2
+                  ]
+                }
+              },
+              {
+                "depth": 131072,
+                "depth_label": "128k",
+                "prompt_tokens": 131856,
+                "settled_tps": 202.9,
+                "peak_1s_tps": 253.5,
+                "range": {
+                  "settled_tps": [
+                    201.7,
+                    204.2
+                  ],
+                  "peak_1s_tps": [
+                    249.9,
+                    257.0
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
   }
 }

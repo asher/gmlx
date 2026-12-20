@@ -594,15 +594,15 @@ CLAIMS: tuple[Claim, ...] = (
           "patches.apc.install_apc_lone_harvest",
           wrappers=("gmlx.serve.patches.apc",)),
     Claim("gmlx._vendor.mlx_vlm.apc", "DiskBlockStore._snapshot_exact_cache_entry",
-          "apc_pooling, apc_qsa and kvarn_apc disk arms (each wraps the "
-          "method it found at install time)",
+          "apc_pooling, apc_qsa, nemochonk and kvarn_apc disk arms (each wraps "
+          "the method it found at install time)",
           wrappers=("gmlx.cache.apc_pooling", "gmlx.cache.apc_qsa",
-                    "gmlx.cache.kvarn_apc")),
+                    "gmlx.models.nemochonk.cache", "gmlx.cache.kvarn_apc")),
     Claim("gmlx._vendor.mlx_vlm.apc", "DiskBlockStore._load_exact_cache_entry",
-          "apc_pooling, apc_qsa and kvarn_apc disk arms (each wraps the "
-          "method it found at install time)",
+          "apc_pooling, apc_qsa, nemochonk and kvarn_apc disk arms (each wraps "
+          "the method it found at install time)",
           wrappers=("gmlx.cache.apc_pooling", "gmlx.cache.apc_qsa",
-                    "gmlx.cache.kvarn_apc")),
+                    "gmlx.models.nemochonk.cache", "gmlx.cache.kvarn_apc")),
     Claim("gmlx._vendor.mlx_vlm.apc", "APCManager.store_kv_blocks",
           "apc_manager.GmlxAPCManager.store_kv_blocks (mirror: re-sync "
           "the copy on change; each block hashes under the salt at its "

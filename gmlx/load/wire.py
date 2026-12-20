@@ -565,24 +565,24 @@ def strip_nextn_trunk_overflow(
 ) -> int:
     """Drop remapped weights of trailing NextN/MTP block(s) from the trunk tree.
 
-    nemotron_h_moe GGUFs carry the MTP layer as ``blk.{block_count - 1}`` with
-    the same tensor names as trunk blocks, so the trunk remap emits
-    ``backbone.layers.{N}.*`` entries for a layer index the trunk model does not
-    have (llama.cpp likewise excludes nextn layers from the trunk graph; the
-    stock nemotron_h ``sanitize`` only strips HF-named ``mtp.*`` keys). The MTP
-    drafter loads that block separately. Returns the number of entries dropped.
+    nemotron_h_moe and nemochonk GGUFs carry the MTP layer as
+    ``blk.{block_count - 1}`` with the same tensor names as trunk blocks, so
+    the trunk remap emits ``backbone.layers.{N}.*`` or ``model.layers.{N}.*``
+    entries (prefixed by ``language_model.`` on VLM loads) for a layer index
+    the trunk model does not have. The MTP drafter loads that block
+    separately. Returns the number of entries dropped.
     """
-    if arch != "nemotron_h_moe":
+    if arch not in ("nemotron_h_moe", "nemochonk"):
         return 0
     nextn = read_int(meta, f"{arch}.nextn_predict_layers") or 0
     block_count = read_int(meta, f"{arch}.block_count") or 0
     if nextn <= 0 or block_count <= nextn:
         return 0
     trunk = block_count - nextn
-    # backbone.*: the NEMOTRON_H_MOE override table; model.*: MTP-block
-    # tensors the override table does not claim (post_attention_norm) fall
-    # through to the canonical map's model.layers.{N}.* naming.
-    pat = re.compile(r"^(?:backbone|model)\.layers\.(\d+)\.")
+    # backbone.*: the NEMOTRON_H_MOE override table; model.*: NEMOCHONK and
+    # MTP-block tensors the override table does not claim; language_model.*:
+    # VLM loads prefixing the text tower.
+    pat = re.compile(r"^(?:language_model\.)?(?:backbone|model)\.layers\.(\d+)\.")
     dropped = 0
     for name in list(hf_weights):
         m = pat.match(name)

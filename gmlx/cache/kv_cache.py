@@ -856,9 +856,10 @@ def _rows_unpadded(cache) -> bool:
     return memo[1] <= 0
 
 
-def set_undo_armed(flag: bool) -> None:
+def set_undo_armed(flag: bool, max_width: int = MTP_UNDO_WIDTH) -> None:
     """Arm or disarm the rotating-cache undo stash (MTP verify forwards)."""
     _UNDO_ARMED.value = bool(flag)
+    _UNDO_ARMED.max_width = int(max_width) if flag else MTP_UNDO_WIDTH
 
 
 def _stash_value(field, value):
@@ -879,7 +880,8 @@ def _stash_undo(cache, keys, values, fields) -> None:
     rebinds the buffers, so plain references keep the values from before
     the update, and no copy of the ring is made.
     """
-    if (2 <= keys.shape[2] <= MTP_UNDO_WIDTH
+    max_w = getattr(_UNDO_ARMED, "max_width", MTP_UNDO_WIDTH)
+    if (2 <= keys.shape[2] <= max_w
             and getattr(_UNDO_ARMED, "value", False)):
         cls = type(cache)
         snap = {}
@@ -3731,8 +3733,11 @@ class BufferedRotatingKVCache(RotatingKVCache):
         needed = self._idx + incoming
         self._ensure_capacity(keys, values, needed)
 
+        self.keys = self.keys.__copy__()
+        self.values = self.values.__copy__()
         self.keys[..., self._idx : needed, :] = keys
         self.values[..., self._idx : needed, :] = values
+        mark_ring_own(self, sealed=False)
         self._idx = needed
         self.offset += incoming
         return self.keys[..., : self._idx, :], self.values[..., : self._idx, :]
@@ -3787,6 +3792,7 @@ class BufferedRotatingKVCache(RotatingKVCache):
 
     @state.setter
     def state(self, v):
+        release_ring(self)
         self.keys, self.values = v
         self._idx = 0 if self.keys is None else int(self.keys.shape[2])
         self.start_position = max(0, int(self.offset) - self._idx)

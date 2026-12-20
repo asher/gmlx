@@ -111,6 +111,8 @@ _MTP_WIDTH_LIMIT_BY_MODEL_TYPE = {
     # The DFlash2 loader stamps hard_limit=1 for every target outside
     # _DFLASH2_BATCH_LIMIT.
     "ricursive": 1,
+    # NemochonkMTPDrafter.make_cache raises on batched left_padding.
+    "nemochonk": 1,
 }
 # The Qwen4 native head batches up to 8 rows: its verify goes out in layer
 # groups as it is built and keeps B x block within 16 rows. Q4_K_S, summed
@@ -448,6 +450,52 @@ def _load_mtp_drafter(
         _patch_draft_head_quantized(drafter)
         _stamp_mtp_width_cap(drafter, model_type, target=target, log=log)
         return drafter
+    elif model_type == "nemochonk":
+        from gmlx.models.nemochonk.model import ModelArgs, install_row_fusion as nc_fuse
+        from gmlx.models.nemochonk.mtp import (
+            NemochonkMTPConfig,
+            NemochonkMTPDrafter,
+            default_block_size as nc_block_size,
+            remap_nemochonk_mtp_arrays,
+        )
+
+        drafter = NemochonkMTPDrafter(
+            NemochonkMTPConfig(
+                text_config=ModelArgs.from_dict(config_dict),
+                block_size=nc_block_size(),
+            )
+        )
+        log(
+            f"[mtp] drafter: NemochonkMTPDrafter layer_idx={first_mtp_block} "
+            f"block_size={drafter.config.block_size}"
+        )
+        d_weights, d_meta, d_stats = remap_nemochonk_mtp_arrays(
+            arrays,
+            kquant_meta,
+            first_mtp_block=first_mtp_block,
+        )
+        log(f"[mtp] drafter remap (block {first_mtp_block}): {d_stats}")
+        _stamp_store_block(drafter, first_mtp_block)
+        _install_and_load(
+            drafter,
+            d_weights,
+            d_meta,
+            log=log,
+            sanitize=False,
+            fp32_keep=_FP32_KEEP_BY_MODEL_TYPE["nemochonk"],
+            source_key=source_key,
+        )
+        n_fused = nc_fuse(drafter)
+        if n_fused:
+            log(f"[mtp] drafter row fusion on {n_fused} projection groups")
+        drafter.bind(target)
+        from .drafter_protocol import validate_drafter
+
+        validate_drafter(drafter)
+        log("[mtp] drafter bound to target embeddings + LM head")
+        _patch_draft_head_quantized(drafter, default="q4")
+        _stamp_mtp_width_cap(drafter, model_type, target=target, log=log)
+        return drafter
     else:
         cfg_mod = importlib.import_module(
             "gmlx._vendor.mlx_vlm.speculative.drafters.qwen3_5_mtp.config"
@@ -567,6 +615,8 @@ def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
 
             def _quant_head(h, _wq=wq, _sc=sc, _codec=codec):
                 return kq.quantized_matmul(h, _wq, _sc, _codec)
+
+            setattr(_quant_head, "_kq_head", (wq, sc, codec))
 
             # Keep w itself in the entry: the id() key is only stable while
             # the weight is alive, so pin it against id reuse.
@@ -1121,6 +1171,74 @@ def _load_nemotron_mtp_drafter(
     )
 
 
+def _load_nemochonk_mtp_drafter(
+    draft_gguf_path: str,
+    target,
+    target_config_dict: dict,
+    *,
+    zero_copy: bool = True,
+    log=loadlog.verbose_print,
+    target_gguf_path: str | None = None,
+):
+    """Build + load + bind the NemoChonk MTP drafter from a companion GGUF.
+
+    Converters that split the NextN head out of the trunk shards write a
+    same-arch sidecar (``mtp-*.gguf``, arch ``nemochonk``) holding
+    ``blk.{num_hidden_layers}.*`` plus the shared globals while the trunk
+    omits ``nextn_predict_layers``. Synthesize the head's dimensions from
+    the sidecar's own metadata and tensor shapes so the Shortcut MoE head
+    keeps its expert FFN width and pre-expert norm even when the trunk config
+    has no MTP keys, then delegate to the native-head loader."""
+    from gmlx.load.config_synth import synthesize_config
+
+    arrays, kquant_meta, d_arch, d_meta, d_shapes = load_gguf_wire_bytes(
+        draft_gguf_path, zero_copy=zero_copy
+    )
+    note_cross_checkpoint_drafter(
+        draft_gguf_path, d_meta, target_gguf_path, log=log
+    )
+    if d_arch != "nemochonk":
+        raise ValueError(
+            f"{draft_gguf_path}: expected a nemochonk MTP sidecar GGUF for a "
+            f"nemochonk target, got arch {d_arch!r}; pass a matching "
+            "nemochonk mtp-*.gguf sidecar or --no-mtp"
+        )
+    arrays, kquant_meta, _n = coalesce_split_experts(arrays, kquant_meta)
+    n_trunk = int(target_config_dict["num_hidden_layers"])
+    marker = f"blk.{n_trunk}.nextn."
+    if not any(n.startswith(marker) for n in arrays):
+        raise ValueError(
+            f"{draft_gguf_path}: expected {marker}* tensors for a {n_trunk}-layer "
+            "nemochonk target, found none; pass a matching MTP sidecar or --no-mtp"
+        )
+    sidecar_cfg = synthesize_config(d_meta, d_shapes)
+    if int(sidecar_cfg["num_hidden_layers"]) != n_trunk:
+        raise ValueError(
+            f"{draft_gguf_path}: expected trunk depth {n_trunk} in sidecar "
+            f"header, found {sidecar_cfg['num_hidden_layers']}; pass a "
+            "matching MTP sidecar or --no-mtp"
+        )
+    if int(sidecar_cfg["hidden_size"]) != int(target_config_dict["hidden_size"]):
+        raise ValueError(
+            f"{draft_gguf_path}: expected hidden_size "
+            f"{target_config_dict['hidden_size']} in sidecar header, found "
+            f"{sidecar_cfg['hidden_size']}; pass a matching MTP sidecar or --no-mtp"
+        )
+    log(f"[mtp] drafter gguf ({d_arch} sidecar): {len(arrays)} arrays, "
+        f"{len(kquant_meta)} kquant")
+    return _load_mtp_drafter(
+        arrays,
+        kquant_meta,
+        d_arch,
+        sidecar_cfg,
+        target,
+        n_head=read_int(d_meta, f"{d_arch}.attention.head_count"),
+        n_head_kv=first_nonzero_int(d_meta, f"{d_arch}.attention.head_count_kv"),
+        log=log,
+        source_key=weights_source_key(draft_gguf_path),
+    )
+
+
 # The closed per-stage tensor set of a deepseek4-dspark GGUF (81 tensors for
 # 3 stages, verified against both the antirez DSpark-support sidecar and the
 # scripts/convert_dspark_sidecar.py output). Stage entries land under
@@ -1555,8 +1673,19 @@ def _dflash_config_from_meta(
     scaling = rope_mod.resolve(meta, "dflash", rope_mod.active_override(),
                                n_ctx_train=n_ctx_train)
     causal = meta.get("dflash.attention.causal")
-    softcap = meta.get("dflash.final_logit_softcapping",
-                       target_config_dict.get("final_logit_softcapping"))
+    if container == "dflash2":
+        # DFlash 2 feeds logits to its candidate selector, so only transforms
+        # declared in the drafter's own header apply (matching llama.cpp
+        # dflash.cpp and SGLang DFlash2DraftModel; inheriting the target's
+        # logit scale shrinks unary logits relative to the selector codebook).
+        softcap = meta.get("dflash.final_logit_softcapping")
+        logit_scale = float(meta.get("dflash.logit_scale", 1.0))
+    else:
+        softcap = meta.get("dflash.final_logit_softcapping",
+                           target_config_dict.get("final_logit_softcapping"))
+        logit_scale = float(meta.get(
+            "dflash.logit_scale",
+            target_config_dict.get("output_multiplier", 1.0)))
     markov_rank, confidence, snr_range, anchor = 0, False, None, True
     runtime_block = (_measured_block(meta, block_total)
                      if container == "dflash2" else None)
@@ -1610,8 +1739,7 @@ def _dflash_config_from_meta(
         context_window=context_window,
         is_causal=None if causal is None else bool(causal),
         final_logit_softcapping=softcap or None,
-        output_multiplier=float(meta.get(
-            "dflash.logit_scale", target_config_dict.get("output_multiplier", 1.0))),
+        output_multiplier=logit_scale,
         input_embedding_scale=float(meta.get("dflash.embedding_scale", 1.0)),
         conv_kernel_size=int(meta.get("dflash.conv_kernel_size") or 0),
         conv_group_size=int(meta.get("dflash.conv_group_size") or 0),
@@ -1799,13 +1927,18 @@ _DFLASH2_ROW_FLOOR = {
 # Next included, stay one row (hard limit 1).
 _DFLASH2_BATCH_LIMIT = {
     "qwen4": 8,
+    "muse_glimmer": 8,
 }
 # The widest batch that speculates by default. Qwen4 Q4_K_S, summed tok/s
 # over plain: 2 streams code 1.37x, prose 1.00x; 4 streams code 1.19x,
-# prose 0.97x; 8 streams 0.97x to 1.00x. speculative_width_cap widens it
-# to the limit.
+# prose 0.97x; 8 streams 0.97x to 1.00x. Muse Glimmer 1.5 30B (NVFP4 and
+# Q8_0, recommended sampling): 1 stream 1.97x to 2.13x; 2 streams 1.57x to
+# 1.72x; 4 streams 1.48x to 1.75x at 180 and 4096 prompt tokens; 8 streams
+# 0.75x to 0.98x on NVFP4 and 1.02x to 1.14x on Q8_0. speculative_width_cap
+# widens it to the limit.
 _DFLASH2_BATCH_CAP = {
     "qwen4": 4,
+    "muse_glimmer": 4,
 }
 
 
@@ -1821,6 +1954,10 @@ def _dflash2_width_family(target_config_dict: dict) -> str:
 def _stamp_dflash2_width_cap(drafter, family: str, *, target=None,
                              log=loadlog.verbose_print):
     """The DFlash 2 drafter's width cap and limit on a ``family`` target."""
+    if family == "muse_glimmer":
+        lm = getattr(target, "language_model", target)
+        if target is None or bool(getattr(lm, "row_ends_rollback", False)):
+            object.__setattr__(drafter, "row_ends_rollback", True)
     limit = _DFLASH2_BATCH_LIMIT.get(family)
     return _stamp_mtp_width_cap(
         drafter, family, target=target, hard_limit=limit or 1,
@@ -2175,6 +2312,8 @@ def _assistant_kind(model_type: str | None, draft_gguf_path: str) -> str:
         return "qwen4exp"
     if model_type == "nemotron_h" and header_arch != "dflash":
         return "nemotron"
+    if model_type == "nemochonk" and header_arch != "dflash":
+        return "nemochonk"
     if model_type == "muse_glimmer" or header_arch == "dflash":
         return "dflash"
     return "gemma4"
@@ -2999,6 +3138,11 @@ def _load_assistant_drafter(draft_gguf_path: str, model, text_config_dict: dict,
         return _load_nemotron_mtp_drafter(
             draft_gguf_path, model, text_config_dict, zero_copy=zero_copy, log=log
         )
+    if kind == "nemochonk":
+        return _load_nemochonk_mtp_drafter(
+            draft_gguf_path, model, text_config_dict, zero_copy=zero_copy, log=log,
+            target_gguf_path=target_gguf_path,
+        )
     if kind == "dflash":
         return _load_dflash_drafter(
             draft_gguf_path, model, text_config_dict, zero_copy=zero_copy, log=log
@@ -3284,7 +3428,7 @@ def _arm_spec_target(model, text_config_dict: dict, *, log) -> None:
         log(f"[patch] qwen4_exp: fused GDN decode on {counts['gdn_fused']} "
             f"layers, verify on {counts['gdn_fused_verify']}, b/a cat on "
             f"{counts['gdn_ba_cat']}")
-    elif mt in ("inkling2", "deepseek_v4", "deepseek_v41"):
+    elif mt in ("inkling2", "deepseek_v4", "deepseek_v41", "nemochonk"):
         # The text MTP load skips install_view_rebinds; idempotent after
         # the VLM load ran it.
         from gmlx.load.loader import install_row_fusion

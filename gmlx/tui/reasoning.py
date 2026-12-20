@@ -83,6 +83,9 @@ _MARKERS: tuple[tuple[str, str], ...] = (
     # think-tag family (qwen3 / deepseek-r1 / glm / ...).
     ("<think>", _REASON),
     ("</think>", _ANSWER),
+    # Mistral Tekken thinking tags (NemoChonk / Magistral).
+    ("[THINK]", _REASON),
+    ("[/THINK]", _ANSWER),
     # Hy3: think tags carry the ':opensource' suffix; at reasoning_effort
     # low/high the chat template pre-fills the open tag, so generation streams
     # only the close (seed with start_in_thinking, like <think>).

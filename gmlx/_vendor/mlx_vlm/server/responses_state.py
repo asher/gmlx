@@ -46,6 +46,8 @@ class ThinkingStreamState:
     _DEFAULT_OPEN_CLOSE_MARKERS = (
         ("<|channel>thought", "<channel|>"),
         ("<think>", "</think>"),
+        # gmlx: Mistral Tekken thinking tags (NemoChonk / Magistral).
+        ("[THINK]", "[/THINK]"),
         ("<|START_THINKING|>", "<|END_THINKING|>"),
     )
 

@@ -106,7 +106,7 @@ projector and architecture that it found. gmlx supports these families:
 | gemma-4 E-series | `gemma4v`, `gemma4a` | gemma-4-E2B, gemma-4-E4B | It reads images and audio. |
 | gemma-4 unified | `gemma4uv`, `gemma4ua` | gemma-4-12B | It reads images, and audio when the companion has an audio encoder. |
 | GLM-5.3-Flash | `glm5v` with `glm5-next` | GLM-5.3-Flash | The first uploads name both files `glm5next`, and those load too. |
-| Muse Glimmer | `muse-glimmer` | Muse-Glimmer-30B | |
+| Muse Glimmer | `muse-glimmer` or `muse-glimmer-1.5` | Muse-Glimmer-30B, Muse-Glimmer-1.5-30B | It reads images and video. |
 | MiniCPM-V 4.6 and 4.7 | `minicpmv4_6` or `minicpmv4_7` with `qwen35` or `qwen35moe` | MiniCPM-V-4.6, MiniCPM-V-4.7-35B-A3B, MiniCPM-V-4.7-1B | Video input is refused. |
 | Nemotron 3.5 Bolt and Super VL | `nemotron_omni` with `nemotron_h_moe` | NVIDIA-Nemotron-3.5-Bolt-74B-A9B, NVIDIA-Nemotron-3.5-Super-VL-120B-A12B | Each image becomes 256 to 3328 tokens. Video input is refused. |
 | MiniMax-M3.1-Flash | `minimax_m3` with `minimax-m3` | MiniMax-M3.1-Flash | Each image becomes 8 to 576 tokens. Video input is refused. Larger than RAM on most Macs. Its experts stream from disk automatically when over budget. |
@@ -119,6 +119,7 @@ projector and architecture that it found. gmlx supports these families:
 | Hy4 | `hy_v4_vl` with `hy_v4` | Hy4 | Each image becomes at most 5,120 tokens. It is larger than RAM on most Macs, so its experts stream from disk. |
 | DeepSeek-V4-Flash-Vision-Exp | `deepseek4v` with `deepseek4` | The unsloth UD builds | |
 | DeepSeek-V4.1-Flash-Vision | `deepseek4-vision` or `deepseek41v` with `deepseek41` | The antirez encoder GGUF, the unsloth DeepSeek-V4.1-Flash-1017 and -1214 companions | unsloth puts the companion above the quant folders, and a folder scan pairs it with each quant. `--mmproj` works too. |
+| Mistral NemoChonk | `pixtral` with `nemochonk` | NemoChonk-Nano-95B-A7B-Preview | Pairs with its BF16 Pixtral mmproj beside the model or above the quant folders. `--mmproj` works too. |
 
 Qwen2-VL and Qwen2.5-VL companions, with the projector `qwen2vl_merger`,
 are not supported, and the load fails with a message that names the
@@ -173,5 +174,5 @@ Chat and the server keep each image with the user message that sent it,
 so a later question about an earlier image reads the right history. Once a
 conversation holds media, chat reads the whole conversation and encodes
 the media again on every turn. The server reuses the cached earlier turns
-when a turn adds an image, on Gemma-4 and on the qwen35, qwen35moe and
-sensenova_loop architectures.
+when a turn adds an image, on Gemma-4 and on the qwen35, qwen35moe,
+sensenova_loop, lfm3 and muse-glimmer architectures.

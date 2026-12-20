@@ -128,6 +128,8 @@ def resolve_vlm_model_type(llm_arch: str, mm_meta: dict) -> str:
                 "'minimax-m3')")
         return MINIMAX_M3_VISION
     if proj == "pixtral":
+        if llm_arch == "nemochonk":
+            return NEMOCHONK_VISION
         # Mistral Pixtral: a plain-float Pixtral ViT (2-D RoPE, RMSNorm, SiLU MLP)
         # + a 2-layer GELU projector onto a Mistral-Nemo (llama-arch) text tower.
         return "pixtral"
@@ -142,11 +144,11 @@ def resolve_vlm_model_type(llm_arch: str, mm_meta: dict) -> str:
             f"mmproj projectors {proj!r} / {audio!r} on LLM arch 'muse-spark' "
             "are not supported (only 'muse-glimmer' vision and "
             "'muse-spark-audio' audio)")
-    if proj == "muse-glimmer":
-        # Meta Muse Glimmer: a 50-layer window-attention ViT + a 2-layer GELU
-        # adapter onto the muse-glimmer text tower. Both halves are vendored
-        # (gmlx.models.muse_glimmer.vlm_model), which loads ahead of the
-        # muse_glimmer package mlx-vlm ships from 0.6.15.
+    if proj in ("muse-glimmer", "muse-glimmer-1.5"):
+        # Meta Muse Glimmer (1.0 and 1.5): a 50-layer window-attention ViT +
+        # a 2-layer GELU adapter onto the muse-glimmer text tower. Both halves
+        # are vendored (gmlx.models.muse_glimmer.vlm_model), which loads ahead
+        # of the muse_glimmer package mlx-vlm ships from 0.6.15.
         return "muse_glimmer"
     if proj in ("glm5v", "glm5next"):
         # GLM-5.3-Flash ("glm5v" upstream; "glm5next", the name of the closed
@@ -438,6 +440,44 @@ def _pixtral_vision_name(name: str):
     return f"{_PVM}.transformer.layers.{bid}.{tgt}.{leaf}", False
 
 
+NEMOCHONK_VISION = "nemochonk_vl"
+_NEMOCHONK_VISION_TOP_MAP = {
+    "v.pre_ln.weight": f"{_PVM}.ln_pre.weight",
+    "mm.input_norm.weight": "multi_modal_projector.norm.weight",
+    "mm.patch_merger.weight": "multi_modal_projector.patch_merger.merging_layer.weight",
+    "mm.1.weight": "multi_modal_projector.linear_1.weight",
+    "mm.1.bias": "multi_modal_projector.linear_1.bias",
+    "mm.2.weight": "multi_modal_projector.linear_2.weight",
+    "mm.2.bias": "multi_modal_projector.linear_2.bias",
+    "v.token_embd.img_break": "img_break",
+}
+
+
+def _remap_nemochonk_vision(arrays: dict[str, mx.array], out: dict[str, mx.array]) -> None:
+    """Remap a NemoChonk Pixtral mmproj onto gmlx.models.nemochonk.vlm_model."""
+    for name, arr in arrays.items():
+        if name.endswith(".scales") or name.endswith(".biases"):
+            continue
+        if name == "v.patch_embd.weight":
+            out[f"{_PVM}.patch_conv.weight"] = mx.transpose(arr, (0, 2, 3, 1))
+            continue
+        hit = _NEMOCHONK_VISION_TOP_MAP.get(name)
+        if hit is not None:
+            out[hit] = arr
+            continue
+        m = _VISION_BLK_RE.match(name)
+        if m is not None:
+            bid, rest = m.group(1), m.group(2)
+            sub, _, leaf = rest.rpartition(".")
+            tgt = _PIXTRAL_BLK_SUBMAP.get(sub)
+            if tgt is not None:
+                out[f"{_PVM}.transformer.layers.{bid}.{tgt}.{leaf}"] = arr
+                continue
+        raise UnsupportedVLMError(
+            f"nemochonk_vl mmproj: tensor {name!r} has no place in the "
+            "vision tower or projector")
+
+
 # Muse Glimmer: a LayerNorm/GELU ViT with 2-D RoPE and window attention, onto
 # the vendored gmlx.models.muse_glimmer.vlm_model tower. Every block tensor carries a
 # bias. Q/K stay un-permuted - the converter already emits the interleaved
@@ -476,6 +516,8 @@ def _muse_glimmer_vision_name(name: str):
         return hit, False
     if name == "v.patch_embd.weight":
         return "vision_tower.patch_embed.weight", True
+    if name == "v.patch_embd.weight.1":
+        return "vision_tower.patch_embed_1.weight", True
     m = _VISION_BLK_RE.match(name)
     if m is None:
         return None
@@ -1643,6 +1685,10 @@ def _remap_float_arrays(
             out[hf] = mx.transpose(arr, (0, 2, 3, 1)) if is_patch else arr
         return out, skipped
 
+    if model_type == NEMOCHONK_VISION:
+        _remap_nemochonk_vision(arrays, out)
+        return out, skipped
+
     if model_type in ("muse_glimmer", "muse_spark"):
         for name, arr in arrays.items():
             if name.endswith(".scales") or name.endswith(".biases"):
@@ -2378,6 +2424,72 @@ def _synthesize_pixtral_vlm_config(
     return config
 
 
+def _synthesize_nemochonk_vlm_config(
+    text_config: dict,
+    mm_meta: dict,
+    llm_meta: dict,
+    mm_tensor_names: set[str] | None = None,
+) -> dict:
+    """NemoChonk VLM config: the nemochonk text synth + Pixtral ViT + 2x2 merger."""
+    names = mm_tensor_names or set()
+    head_count = _mm_int(mm_meta, "clip.vision.attention.head_count")
+    hidden = _mm_int(mm_meta, "clip.vision.embedding_length")
+    image_size = int(
+        _mm(mm_meta, "clip.vision.preproc_image_size")
+        or _mm_int(mm_meta, "clip.vision.image_size")
+    )
+    patch_size = _mm_int(mm_meta, "clip.vision.patch_size")
+    rope_theta = float(
+        _mm(mm_meta, "clip.vision.rope.freq_base")
+        or _mm(mm_meta, "clip.rope.freq_base")
+        or 10000.0
+    )
+    merge = int(_mm(mm_meta, "clip.vision.spatial_merge_size") or 1)
+    vision_config: dict = {
+        "model_type": "pixtral",
+        "num_hidden_layers": _mm_int(mm_meta, "clip.vision.block_count"),
+        "hidden_size": hidden,
+        "head_dim": hidden // head_count,
+        "intermediate_size": _mm_int(mm_meta, "clip.vision.feed_forward_length"),
+        "num_attention_heads": head_count,
+        "image_size": image_size,
+        "patch_size": patch_size,
+        "spatial_merge_size": merge,
+        "num_channels": 3,
+        "rope_theta": rope_theta,
+    }
+    eps = _mm(mm_meta, "clip.vision.attention.layer_norm_epsilon")
+    if eps is not None:
+        vision_config["rms_norm_eps"] = float(eps)
+
+    img_id = _gguf_token_id(llm_meta, "[IMG]")
+    if img_id is None:
+        img_id = 10
+    img_break_id = _gguf_token_id(llm_meta, "[IMG_BREAK]")
+    if img_break_id is None:
+        img_break_id = 12
+    img_end_id = _gguf_token_id(llm_meta, "[IMG_END]")
+    if img_end_id is None:
+        img_end_id = 13
+
+    return {
+        "model_type": NEMOCHONK_VISION,
+        "text_config": text_config,
+        "vision_config": vision_config,
+        "image_token_index": img_id,
+        "image_token_id": img_id,
+        "image_break_token_id": img_break_id,
+        "image_end_token_id": img_end_id,
+        "spatial_merge_size": merge,
+        "multimodal_projector_bias": (
+            "mm.1.bias" in names or "mm.2.bias" in names
+        ),
+        "has_img_break_embed": "v.token_embd.img_break" in names,
+        "vision_feature_layer": -1,
+        "vocab_size": int(text_config.get("vocab_size", 131072)),
+    }
+
+
 def _synthesize_kimi_k25_vlm_config(
     text_config: dict, mm_meta: dict, llm_meta: dict
 ) -> dict:
@@ -2453,6 +2565,8 @@ def _synthesize_muse_glimmer_vlm_config(
     carries them: the learned position grid's length (llama.cpp likewise takes
     ``sqrt(position_embeddings->ne[1])``) and the adapter's hidden width.
     """
+    proj = _mm(mm_meta, "clip.vision.projector_type")
+    is_1_5 = proj == "muse-glimmer-1.5"
     vision_config: dict = {
         "model_type": "muse_glimmer",
         "num_hidden_layers": _mm_int(mm_meta, "clip.vision.block_count"),
@@ -2465,6 +2579,8 @@ def _synthesize_muse_glimmer_vlm_config(
         "projection_dim": _mm_int(mm_meta, "clip.vision.projection_dim"),
         "rope_theta": 10000.0,
         "sparse_factor": 4,
+        "has_temporal_patch": "v.patch_embd.weight.1" in (mm_shapes or {}),
+        "video_pool_factor": 2 if is_1_5 else 1,
     }
     merge = _mm(mm_meta, "clip.vision.spatial_merge_size")
     vision_config["spatial_merge_size"] = int(merge) if merge is not None else 2
@@ -2492,6 +2608,10 @@ def _synthesize_muse_glimmer_vlm_config(
     if img_id is not None:
         config["image_token_index"] = img_id
         config["image_token_id"] = img_id
+    vid_id = _gguf_token_id(llm_meta, "<|video|>")
+    if vid_id is not None:
+        config["video_token_index"] = vid_id
+        config["video_token_id"] = vid_id
     return config
 
 
@@ -3580,6 +3700,9 @@ def synthesize_vlm_config(
         return _synthesize_qwen3_omni_config(text_config, mm_meta, llm_meta)
     if model_type == "pixtral":
         return _synthesize_pixtral_vlm_config(text_config, mm_meta, llm_meta)
+    if model_type == NEMOCHONK_VISION:
+        return _synthesize_nemochonk_vlm_config(
+            text_config, mm_meta, llm_meta, names)
     if model_type == "kimi_k25":
         return _synthesize_kimi_k25_vlm_config(text_config, mm_meta, llm_meta)
     if model_type != "llava":
@@ -3785,6 +3908,7 @@ _OWNED_VLM_REGISTRARS = {
     HY4_VISION: ("gmlx.models.hy_v4.vlm_model",),
     INKLING2_VISION: ("gmlx.models.inkling2.vlm_model",),
     MINIMAX_M3_VISION: ("gmlx.models.minimax_m3",),
+    NEMOCHONK_VISION: ("gmlx.models.nemochonk.model",),
 }
 
 
@@ -3873,13 +3997,15 @@ def _synthesize_vlm_processor(model_type: str, tokenizer, mm_meta: dict,
         return _synthesize_qwen35_processor(tokenizer, mm_meta)
     if model_type == "qwen3_omni_moe":
         return _synthesize_qwen3_omni_processor(tokenizer, mm_meta)
-    if model_type == "pixtral":
+    if model_type in ("pixtral", NEMOCHONK_VISION):
         return _synthesize_pixtral_processor(tokenizer, mm_meta)
     if model_type == "muse_glimmer":
         return _synthesize_muse_glimmer_processor(tokenizer, mm_meta)
     if model_type == "muse_spark":
         return _synthesize_muse_glimmer_processor(
-            tokenizer, mm_meta, audio=bool(mm_meta.get("clip.has_audio_encoder")))
+            tokenizer, mm_meta,
+            audio=bool(mm_meta.get("clip.has_audio_encoder")),
+            video=False)
     if model_type == "glm5_next":
         return _synthesize_glm5next_processor(tokenizer, mm_meta)
     if model_type in ("minicpmv4_6", "minicpmv4_7"):
@@ -4229,24 +4355,98 @@ class _PixtralGgufImageProcessor(ImageProcessingMixin):
 
     model_input_names = ["pixel_values", "image_sizes"]
 
-    def __init__(self, image_mean, image_std, longest_edge=1024, patch_size=16):
+    def __init__(
+        self,
+        image_mean,
+        image_std,
+        longest_edge=1024,
+        patch_size=16,
+        spatial_merge_size=1,
+        resize_algo="pil_bicubic",
+    ):
         super().__init__()
         self.image_mean = list(image_mean)
         self.image_std = list(image_std)
         self.longest_edge = int(longest_edge)
         self.patch_size = int(patch_size)
+        self.spatial_merge_size = max(1, int(spatial_merge_size))
+        self.align_size = self.patch_size * self.spatial_merge_size
+        self.resize_algo = str(resize_algo)
         self.size = {"longest_edge": self.longest_edge}
 
     def _target_hw(self, h: int, w: int) -> tuple[int, int]:
         import math
+        import numpy as np
+
+        if self.resize_algo == "bicubic_opencv":
+            # Matches mtmd_image_preprocessor_longest_edge::get_target_size
+            # with image_round_half_even=true (llama.cpp mtmd-image.cpp).
+            ratio = float(max(w, h)) / float(self.longest_edge)
+            if ratio > 1.0:
+                w = max(1, int(round(w / ratio)))
+                h = max(1, int(round(h / ratio)))
+            eff = min(self.longest_edge, max(w, h))
+            scale = min(
+                np.float32(eff) / np.float32(w),
+                np.float32(eff) / np.float32(h),
+            )
+            f = self.align_size
+            f32 = np.float32(f)
+            w_out = int(math.ceil(float(np.float32(w) * scale / f32))) * f
+            h_out = int(math.ceil(float(np.float32(h) * scale / f32))) * f
+            return h_out, w_out
+
         ratio = max(h / self.longest_edge, w / self.longest_edge)
         if ratio > 1:
             h = int(math.floor(h / ratio))
             w = int(math.floor(w / ratio))
-        p = self.patch_size
+        p = self.align_size
         nh = (h - 1) // p + 1
         nw = (w - 1) // p + 1
         return nh * p, nw * p
+
+    @staticmethod
+    def _resize_bicubic_opencv_u8(arr_u8, h_out: int, w_out: int):
+        """Vectorized cv2.INTER_CUBIC on uint8 RGB pixels -> float32 in /255 scale.
+
+        Matches mtmd_image_f32::resize_bicubic_opencv (llama.cpp mtmd-image.cpp):
+        Keys cubic filter with a = -0.75, no antialiasing, no [0, 1] clipping.
+        """
+        import numpy as np
+
+        h_in, w_in, _ = arr_u8.shape
+        if h_in == h_out and w_in == w_out:
+            return arr_u8.astype(np.float32) / np.float32(255.0)
+
+        def _filters(n_in: int, n_out: int):
+            scale = float(n_in) / float(n_out)
+            i = np.arange(n_out, dtype=np.float64)
+            pos = ((i + 0.5) * scale - 0.5).astype(np.float32)
+            base = np.floor(pos).astype(np.int32)
+            x = (pos - base.astype(np.float32)).astype(np.float32)
+            y = (np.float32(1.0) - x).astype(np.float32)
+            a = np.float32(-0.75)
+            w0 = (a * x * y * y).astype(np.float32)
+            w1 = (((a + np.float32(2.0)) * x - (a + np.float32(3.0))) * x * x + np.float32(1.0)).astype(np.float32)
+            w2 = (((a + np.float32(2.0)) * y - (a + np.float32(3.0))) * y * y + np.float32(1.0)).astype(np.float32)
+            w3 = (np.float32(1.0) - w0 - w1 - w2).astype(np.float32)
+            offsets = np.array([-1, 0, 1, 2], dtype=np.int32)
+            idx = np.clip(base[:, None] + offsets[None, :], 0, n_in - 1)
+            w = np.stack([w0, w1, w2, w3], axis=-1)
+            return idx, w
+
+        col_idx, col_w = _filters(w_in, w_out)
+        row_idx, row_w = _filters(h_in, h_out)
+        src = arr_u8.astype(np.float32)
+        horiz = src[:, col_idx[:, 0], :] * col_w[None, :, 0:1]
+        for t in range(1, 4):
+            horiz += src[:, col_idx[:, t], :] * col_w[None, :, t : t + 1]
+        del src
+        out = horiz[row_idx[:, 0], :, :] * row_w[:, 0, None, None]
+        for t in range(1, 4):
+            out += horiz[row_idx[:, t], :, :] * row_w[:, t, None, None]
+        out /= np.float32(255.0)
+        return out
 
     def _one(self, img):
         import numpy as np
@@ -4256,8 +4456,12 @@ class _PixtralGgufImageProcessor(ImageProcessingMixin):
         if img.mode != "RGB":
             img = img.convert("RGB")
         h_out, w_out = self._target_hw(img.height, img.width)
-        img = img.resize((w_out, h_out), Image.Resampling.BICUBIC)  # PIL: (W, H)
-        arr = np.asarray(img, dtype=np.float32) / 255.0             # [H, W, C]
+        if self.resize_algo == "bicubic_opencv":
+            arr_u8 = np.asarray(img, dtype=np.uint8)
+            arr = self._resize_bicubic_opencv_u8(arr_u8, h_out, w_out)
+        else:
+            img = img.resize((w_out, h_out), Image.Resampling.BICUBIC)  # PIL: (W, H)
+            arr = np.asarray(img, dtype=np.float32) / 255.0             # [H, W, C]
         mean = np.array(self.image_mean, dtype=np.float32)
         std = np.array(self.image_std, dtype=np.float32)
         arr = (arr - mean) / std
@@ -4296,29 +4500,38 @@ def _synthesize_pixtral_processor(tokenizer, mm_meta: dict):
     Wraps mlx-vlm's ``PixtralProcessor`` (it owns the ``[IMG]`` grid expansion +
     ``[IMG_BREAK]``/``[IMG_END]`` insertion, keyed off the tokenizer's own token
     ids) around a torch-free image processor. Pixel normalization
-    (``image_mean``/``image_std``) and ``patch_size`` come from the mmproj's
-    ``clip.vision.*`` metadata; the longest-edge resize bound (1024) is a Pixtral
-    arch constant (llama.cpp clip.cpp). ``spatial_merge_size`` is 1 - Pixtral
-    emits one token per patch (no merge), so the grid math uses ``patch_size``
-    alone. The marker token ids ride on the GGUF-synthesized tokenizer."""
+    (``image_mean``/``image_std``), ``patch_size`` and ``spatial_merge_size``
+    come from the mmproj's ``clip.vision.*`` metadata; ``spatial_merge_size``
+    defaults to 1 when omitted. The marker token ids ride on the
+    GGUF-synthesized tokenizer."""
     from gmlx._vendor.mlx_vlm.models.pixtral.processing_pixtral import PixtralProcessor
 
     patch_size = _mm_int(mm_meta, "clip.vision.patch_size")
-    image_size = _mm_int(mm_meta, "clip.vision.image_size")
+    longest_edge = int(
+        _mm(mm_meta, "clip.vision.preproc_image_size")
+        or _mm_int(mm_meta, "clip.vision.image_size")
+    )
+    merge = max(1, int(_mm(mm_meta, "clip.vision.spatial_merge_size") or 1))
+    resize_algo = str(_mm(mm_meta, "clip.vision.image_resize_algo") or "pil_bicubic")
     image_mean = _mm_floats(mm_meta, "clip.vision.image_mean") or [
         0.48145466, 0.4578275, 0.40821073]
     image_std = _mm_floats(mm_meta, "clip.vision.image_std") or [
         0.26862954, 0.26130258, 0.27577711]
 
     image_processor = _PixtralGgufImageProcessor(
-        image_mean=image_mean, image_std=image_std,
-        longest_edge=image_size, patch_size=patch_size)
+        image_mean=image_mean,
+        image_std=image_std,
+        longest_edge=longest_edge,
+        patch_size=patch_size,
+        spatial_merge_size=merge,
+        resize_algo=resize_algo,
+    )
 
     processor = PixtralProcessor(
         image_processor=image_processor,
         tokenizer=tokenizer,
         patch_size=patch_size,
-        spatial_merge_size=1,
+        spatial_merge_size=merge,
         chat_template=getattr(tokenizer, "chat_template", None),
     )
 
@@ -4390,6 +4603,33 @@ def _synthesize_kimi_k25_processor(tokenizer, mm_meta: dict):
     return _attach_streaming_helpers(processor, tokenizer)
 
 
+def _muse_glimmer_target_hw(h: int, w: int, cell: int, cap: int) -> tuple[int, int]:
+    import math
+
+    i_nph = h / cell
+    i_npw = w / cell
+    ratio = (i_npw / i_nph) if i_nph > 0 else 1.0
+    if i_nph * i_npw > cap:
+        i_nph = math.sqrt(cap / ratio)
+        i_npw = i_nph * ratio
+    target_ar = h / w
+    best = None
+    for nph in (math.floor(i_nph), math.ceil(i_nph)):
+        for npw in (math.floor(i_npw), math.ceil(i_npw)):
+            if nph < 1 or npw < 1 or nph * npw > cap:
+                continue
+            d = abs(nph / npw - target_ar)
+            if best is None or d < best[0] or (
+                    d == best[0] and nph * npw > best[1] * best[2]):
+                best = (d, nph, npw)
+    if best is None:  # nothing fit under the cap: round and clamp
+        nph = max(1, math.floor(i_nph + 0.5))
+        npw = max(1, math.floor(i_npw + 0.5))
+    else:
+        _, nph, npw = best
+    return nph * cell, npw * cell
+
+
 class _MuseGlimmerGgufImageProcessor(ImageProcessingMixin):
     """Torch-free Muse Glimmer image preprocessing (numpy + PIL only).
 
@@ -4426,31 +4666,7 @@ class _MuseGlimmerGgufImageProcessor(ImageProcessingMixin):
         return (height // self.cell) * (width // self.cell)
 
     def _target_hw(self, h: int, w: int) -> tuple[int, int]:
-        import math
-        cell = self.cell
-        cap = self.max_image_tokens
-        i_nph = h / cell
-        i_npw = w / cell
-        ratio = (i_npw / i_nph) if i_nph > 0 else 1.0
-        if i_nph * i_npw > cap:
-            i_nph = math.sqrt(cap / ratio)
-            i_npw = i_nph * ratio
-        target_ar = h / w
-        best = None
-        for nph in (math.floor(i_nph), math.ceil(i_nph)):
-            for npw in (math.floor(i_npw), math.ceil(i_npw)):
-                if nph < 1 or npw < 1 or nph * npw > cap:
-                    continue
-                d = abs(nph / npw - target_ar)
-                if best is None or d < best[0] or (
-                        d == best[0] and nph * npw > best[1] * best[2]):
-                    best = (d, nph, npw)
-        if best is None:  # nothing fit under the cap: round and clamp
-            nph = max(1, math.floor(i_nph + 0.5))
-            npw = max(1, math.floor(i_npw + 0.5))
-        else:
-            _, nph, npw = best
-        return nph * cell, npw * cell
+        return _muse_glimmer_target_hw(h, w, self.cell, self.max_image_tokens)
 
     def _one(self, img):
         import numpy as np
@@ -4481,6 +4697,145 @@ class _MuseGlimmerGgufImageProcessor(ImageProcessingMixin):
         for i, (chw, (h, w)) in enumerate(zip(processed, sizes)):
             padded[i, :, :h, :w] = chw
         return {"pixel_values": padded, "image_sizes": sizes}
+
+
+def muse_glimmer_video_frame_indices(
+    total_frames: int,
+    source_fps: float,
+    fps: float = 2.0,
+    max_frames: int = 600,
+):
+    """Frame indices sampled from a video clip, matching llama.cpp
+    ``MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER`` and ``torch.linspace(...).long()``."""
+    import math
+    import numpy as np
+
+    if total_frames <= 0:
+        return np.zeros((0,), dtype=np.int64)
+    if not (math.isfinite(source_fps) and source_fps > 0):
+        raise ValueError(
+            f"the video's fps must be a positive number, got {source_fps}")
+    if not (math.isfinite(fps) and fps > 0):
+        raise ValueError(f"fps must be a positive number, got {fps}")
+    cap = min(int(max_frames), int(total_frames))
+    if cap <= 0:
+        return np.zeros((0,), dtype=np.int64)
+    if cap == 1:
+        return np.zeros((1,), dtype=np.int64)
+    n = int(float(total_frames) * float(fps) / float(source_fps))
+    n = min(n, cap)
+    n = max(2, (n // 2) * 2)
+    n = min(n, cap)
+    if n <= 1:
+        return np.zeros((1,), dtype=np.int64)
+    last = total_frames - 1
+    step = np.float32(last) / np.float32(n - 1)
+    out = np.empty(n, dtype=np.int64)
+    half = n // 2
+    for i in range(n - 1):
+        if i < half:
+            out[i] = int(np.float32(i) * step)
+        else:
+            # Float64 multiply-add of float32 operands equals float32 fma.
+            val = np.float32(float(last) - float(step) * float(np.float32(n - 1 - i)))
+            out[i] = int(val)
+    out[n - 1] = last
+    return out
+
+
+class _MuseGlimmerGgufVideoProcessor:
+    """Muse Glimmer video preprocessing (numpy + PIL only).
+
+    Ports ``mtmd_image_preprocessor_muse_glimmer::preprocess_video_frame``:
+    each frame resizes with Lanczos-3 under ``max_video_frame_tokens`` on a
+    cell of ``patch_size * spatial_merge_size * video_pool_factor`` pixels,
+    and consecutive frames pair temporally (``pt=2``), repeating the last
+    frame when a clip has an odd frame count.
+    """
+
+    model_input_names = ["pixel_values_videos", "video_grid_thw"]
+    sample_frames_in_loader = True
+
+    def __init__(self, image_mean, image_std, patch_size=14,
+                 spatial_merge_size=2, video_pool_factor=2,
+                 max_video_frame_tokens=256, fps=2.0, max_frames=600):
+        self.image_mean = list(image_mean)
+        self.image_std = list(image_std)
+        self.patch_size = int(patch_size)
+        self.spatial_merge_size = int(spatial_merge_size)
+        self.max_image_tokens = int(max_video_frame_tokens)
+        self.video_pool_factor = int(video_pool_factor)
+        self.temporal_patch_size = 2
+        self.fps = float(fps)
+        self.min_frames = 2
+        self.max_frames = int(max_frames)
+        self.cell = (self.patch_size * self.spatial_merge_size
+                     * self.video_pool_factor)
+        self.size = {"height": self.cell, "width": self.cell}
+
+    def _target_hw(self, h: int, w: int) -> tuple[int, int]:
+        return _muse_glimmer_target_hw(h, w, self.cell, self.max_image_tokens)
+
+    def sample_frames(self, metadata, fps=None, max_frames=None, **kwargs):
+        return muse_glimmer_video_frame_indices(
+            int(metadata.total_num_frames), float(metadata.fps),
+            self.fps if fps is None else float(fps),
+            self.max_frames if max_frames is None else int(max_frames))
+
+    def soft_tokens_grid(self, grid) -> int:
+        eff = self.spatial_merge_size * self.video_pool_factor
+        return (int(grid[1]) // eff) * (int(grid[2]) // eff)
+
+    def preprocess(self, videos, **kwargs) -> dict:
+        import numpy as np
+        from PIL import Image
+
+        clips, grids = [], []
+        for clip in videos:
+            arr = np.asarray(clip)
+            if arr.ndim != 4:
+                raise ValueError(
+                    "a video is an array of frames, [T, C, H, W], got shape "
+                    f"{arr.shape}")
+            count, _, height, width = arr.shape
+            if count <= 0:
+                raise ValueError("video clip has no frames")
+            h_out, w_out = self._target_hw(height, width)
+            mean = np.array(self.image_mean, dtype=np.float32)
+            std = np.array(self.image_std, dtype=np.float32)
+            frames = []
+            for frame in arr:
+                img = Image.fromarray(
+                    np.ascontiguousarray(frame.transpose(1, 2, 0)))
+                if img.mode != "RGB":
+                    img = img.convert("RGB")
+                img = img.resize((w_out, h_out), Image.Resampling.LANCZOS)
+                f = (np.asarray(img, dtype=np.float32) / 255.0 - mean) / std
+                frames.append(np.transpose(f, (2, 0, 1)))
+            if len(frames) % 2 == 1:
+                frames.append(frames[-1])
+            paired = np.stack(frames, axis=0).reshape(
+                len(frames) // 2, 2, 3, h_out, w_out)
+            clips.append(paired)
+            grids.append((
+                paired.shape[0], h_out // self.patch_size,
+                w_out // self.patch_size,
+            ))
+        max_h = max(c.shape[3] for c in clips)
+        max_w = max(c.shape[4] for c in clips)
+        total_pairs = sum(c.shape[0] for c in clips)
+        padded = np.zeros((total_pairs, 2, 3, max_h, max_w), dtype=np.float32)
+        pos = 0
+        for c in clips:
+            n, _, _, h, w = c.shape
+            padded[pos:pos + n, :, :, :h, :w] = c
+            pos += n
+        return {
+            "pixel_values_videos": padded,
+            "video_grid_thw": np.asarray(grids, dtype=np.int64),
+        }
+
+    __call__ = preprocess
 
 
 class _MuseSparkAudioFeatureExtractor:
@@ -4515,7 +4870,8 @@ class _MuseSparkAudioFeatureExtractor:
 
 
 def _synthesize_muse_glimmer_processor(tokenizer, mm_meta: dict, *,
-                                       audio: bool = False):
+                                       audio: bool = False,
+                                       video: bool = True):
     """Build the Muse Glimmer processor from the GGUFs alone - no HF download.
 
     mlx-vlm has no processor for this family either, so the marker expansion
@@ -4545,16 +4901,30 @@ def _synthesize_muse_glimmer_processor(tokenizer, mm_meta: dict, *,
 
     # An audio-only Spark mmproj still gets an image processor, and the
     # model refuses the images.
+    has_vision = bool(mm_meta.get("clip.has_vision_encoder", True))
     patch_size = (_mm_int(mm_meta, "clip.vision.patch_size")
-                  if mm_meta.get("clip.has_vision_encoder", True) else 14)
+                  if has_vision else 14)
     merge = _mm(mm_meta, "clip.vision.spatial_merge_size")
+    merge_int = int(merge) if merge is not None else 2
     image_mean = _mm_floats(mm_meta, "clip.vision.image_mean") or [0.5, 0.5, 0.5]
     image_std = _mm_floats(mm_meta, "clip.vision.image_std") or [0.5, 0.5, 0.5]
+    is_1_5 = _mm(mm_meta, "clip.vision.projector_type") == "muse-glimmer-1.5"
 
     image_processor = _MuseGlimmerGgufImageProcessor(
         image_mean=image_mean, image_std=image_std, patch_size=patch_size,
-        spatial_merge_size=int(merge) if merge is not None else 2,
-        max_image_tokens=4096)
+        spatial_merge_size=merge_int, max_image_tokens=4096)
+    video_processor = (
+        _MuseGlimmerGgufVideoProcessor(
+            image_mean=image_mean, image_std=image_std, patch_size=patch_size,
+            spatial_merge_size=merge_int,
+            video_pool_factor=2 if is_1_5 else 1,
+            max_video_frame_tokens=256 if is_1_5 else 144,
+            fps=2.0,
+            max_frames=600 if is_1_5 else 96,
+        )
+        if has_vision and video and not audio
+        else None
+    )
 
     class MuseGlimmerProcessor(ProcessorMixin):
         attributes = ["image_processor", "tokenizer"]
@@ -4564,26 +4934,42 @@ def _synthesize_muse_glimmer_processor(tokenizer, mm_meta: dict, *,
         image_token = "<|patch|>"
         image_start_token = "<|image_start|>"
         image_end_token = "<|image_end|>"
+        video_token = "<|video|>"
+        video_start_token = "<|vid_start|>"
+        video_end_token = "<|vid_end|>"
+        video_frame_separator = "<|vid_frame_separator|>"
 
-        # Images and text only; the base signature also names videos and
-        # audio, which reach the tokenizer through kwargs here.
         def __call__(  # pyright: ignore[reportIncompatibleMethodOverride]
-                self, images=None, text=None, **kwargs):
-            if text is None and images is None:
-                raise ValueError("You must provide either text or images.")
+                self, images=None, text=None, videos=None, fps=None,
+                video_metadata=None, **kwargs):
+            if text is None and images is None and videos is None:
+                raise ValueError("You must provide text, images, or videos.")
             if isinstance(text, str):
                 text = [text]
 
-            image_inputs = {}
+            media_inputs: dict = {}
             if images is not None:
                 if not isinstance(images, (list, tuple)):
                     images = [images]
                 image_inputs = self.image_processor(images)
+                media_inputs.update(image_inputs)
                 if text is not None:
                     text = self._expand(text, image_inputs["image_sizes"])
 
+            if videos is not None:
+                if self.video_processor is None:
+                    raise ValueError("this model has no vision tower for video")
+                if not isinstance(videos, (list, tuple)):
+                    videos = [videos]
+                video_inputs = self.video_processor.preprocess(videos)
+                media_inputs.update(video_inputs)
+                if text is not None:
+                    text = self._expand_video(
+                        text, video_inputs["video_grid_thw"],
+                        video_metadata=video_metadata, fps=fps)
+
             kwargs.pop("return_tensors", None)
-            data = dict(image_inputs)
+            data = dict(media_inputs)
             if text is not None:
                 if drops_duplicate_bos(self, text):
                     # The template already emits BOS; never add a second.
@@ -4612,6 +4998,62 @@ def _synthesize_muse_glimmer_processor(tokenizer, mm_meta: dict, *,
                 out.append(rebuilt)
             return out
 
+        def _video_timestamps(self, n_pairs: int, meta, fps) -> list[float]:
+            import math
+
+            src_fps = getattr(meta, "fps", None) if meta is not None else None
+            indices = (getattr(meta, "frames_indices", None)
+                       if meta is not None else None)
+            if (indices is not None and len(indices) > 0
+                    and src_fps is not None
+                    and math.isfinite(float(src_fps)) and float(src_fps) > 0):
+                rate = float(src_fps)
+                out = []
+                for g in range(n_pairs):
+                    fi = int(indices[min(2 * g, len(indices) - 1)])
+                    out.append(fi / rate)
+                return out
+            rate = (
+                float(fps)
+                if (fps is not None and math.isfinite(float(fps))
+                    and float(fps) > 0)
+                else self.video_processor.fps
+            )
+            return [(2 * g) / rate for g in range(n_pairs)]
+
+        def _expand_video(self, texts, grids, *, video_metadata=None, fps=None):
+            """Replace each ``<|video|>`` with its timestamped frame-pair
+            blocks, matching llama.cpp ``MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER``."""
+            metas = list(video_metadata) if video_metadata is not None else []
+            out, index = [], 0
+            for sample in texts:
+                parts = sample.split(self.video_token)
+                rebuilt = parts[0]
+                for part in parts[1:]:
+                    if index < len(grids):
+                        grid = grids[index]
+                        n_pairs = int(grid[0])
+                        n_soft = self.video_processor.soft_tokens_grid(grid)
+                        meta = metas[index] if index < len(metas) else None
+                        fps_i = (fps[index] if isinstance(fps, (list, tuple))
+                                 and index < len(fps) else fps)
+                        stamps = self._video_timestamps(n_pairs, meta, fps_i)
+                        groups = []
+                        for ts in stamps:
+                            groups.append(
+                                f"Time: {ts:.1f}s" + self.video_token * n_soft)
+                        rebuilt += (
+                            self.video_start_token
+                            + self.video_frame_separator.join(groups)
+                            + self.video_end_token
+                        )
+                        index += 1
+                    else:
+                        rebuilt += self.video_token
+                    rebuilt += part
+                out.append(rebuilt)
+            return out
+
         def batch_decode(self, *args, **kwargs):
             return self.tokenizer.batch_decode(*args, **kwargs)
 
@@ -4620,9 +5062,11 @@ def _synthesize_muse_glimmer_processor(tokenizer, mm_meta: dict, *,
 
         @property
         def model_input_names(self):
-            return list(dict.fromkeys(
-                list(self.tokenizer.model_input_names)
-                + list(self.image_processor.model_input_names)))
+            names = (list(self.tokenizer.model_input_names)
+                     + list(self.image_processor.model_input_names))
+            if getattr(self, "video_processor", None) is not None:
+                names += list(self.video_processor.model_input_names)
+            return list(dict.fromkeys(names))
 
     class MuseSparkProcessor(MuseGlimmerProcessor):
         # transformers reads the *_class hints off the class itself.
@@ -4635,9 +5079,12 @@ def _synthesize_muse_glimmer_processor(tokenizer, mm_meta: dict, *,
         supports_multiple_audio = True
 
         def __call__(  # pyright: ignore[reportIncompatibleMethodOverride]
-                self, images=None, text=None, audio=None, **kwargs):
+                self, images=None, text=None, audio=None, videos=None,
+                fps=None, video_metadata=None, **kwargs):
             if audio is None or len(audio) == 0:
-                return super().__call__(images=images, text=text, **kwargs)
+                return super().__call__(
+                    images=images, text=text, videos=videos, fps=fps,
+                    video_metadata=video_metadata, **kwargs)
             if not isinstance(audio, (list, tuple)):
                 audio = [audio]
             if isinstance(text, str):
@@ -4646,7 +5093,9 @@ def _synthesize_muse_glimmer_processor(tokenizer, mm_meta: dict, *,
             if text is not None:
                 text = self._expand_audio(
                     text, [fe.tokens(len(a)) for a in audio])
-            out = super().__call__(images=images, text=text, **kwargs)
+            out = super().__call__(
+                images=images, text=text, videos=videos, fps=fps,
+                video_metadata=video_metadata, **kwargs)
             out.update(to_mlx(fe(audio)))
             return out
 
@@ -4681,6 +5130,7 @@ def _synthesize_muse_glimmer_processor(tokenizer, mm_meta: dict, *,
     processor = cls(
         image_processor=image_processor, tokenizer=tokenizer,
         chat_template=getattr(tokenizer, "chat_template", None))
+    processor.video_processor = video_processor
     if audio:
         import math
 
@@ -6261,7 +6711,7 @@ def _swap_spec_language_model(model, model_type: str, *, log) -> None:
 # tower's transforms under language_model.*, which the text path gets
 # from sanitize=True (see load_vlm_model).
 _SANITIZED_VLM_TYPES = ("deepseek_v4_vl", "deepseek_v41_vl", HY4FLASH_VISION, HY4_VISION,
-                        INKLING2_VISION, MINIMAX_M3_VISION)
+                        INKLING2_VISION, MINIMAX_M3_VISION, NEMOCHONK_VISION)
 
 
 # Public entry point
@@ -6400,6 +6850,12 @@ def load_vlm_model(
         arrays, kquant_meta, llm_arch,
         target_prefix=lm_prefix, n_head=n_head, n_head_kv=n_head_kv,
         owned_names=owned_names)
+    from .wire import strip_nextn_trunk_overflow
+
+    n_nextn = strip_nextn_trunk_overflow(
+        hf_weights, hf_kquant_meta, llm_meta, llm_arch)
+    if n_nextn:
+        _log(f"[vlm] dropped {n_nextn} NextN/MTP block tensors from trunk")
 
     # 3. vision/audio remap. Float mmproj weights map straight through. A
     #    quantized mmproj keeps the wire bytes of each weight its family maps

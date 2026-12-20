@@ -782,6 +782,7 @@ FAMILY_ROWS = {
     "gpt-oss": FamilyRow(_HARMONY_SINGLES, header=True),
     "beam": FamilyRow(_HARMONY_SINGLES, header=True),
     "muse": FamilyRow(_ATEM_SINGLES, header=True),
+    "muse-1.5": FamilyRow(_ATEM_SINGLES, header=True),
     "muse-spark": FamilyRow(_ATEM_SINGLES, header=True),
     "kimi": FamilyRow(_XTML_SINGLES, header=True),
     "inkling": FamilyRow(_INKLING_SINGLES, header=True),
@@ -789,6 +790,7 @@ FAMILY_ROWS = {
     "hy3": FamilyRow(("<think:opensource>", "</think:opensource>")),
     "hy4": FamilyRow(("<think:6124c78e>", "</think:6124c78e>")),
     "hy4-flash": FamilyRow(("<think:6124c78e>", "</think:6124c78e>")),
+    "nemochonk": FamilyRow(("[THINK]", "[/THINK]")),
 }
 _ECHO = "{{ messages[-1]['content'] }}"
 

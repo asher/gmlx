@@ -489,6 +489,7 @@ _CENSUSED = (
     "gmlx.gen.prefill_decay",
     "gmlx.load.mlx_checkpoint",
     "gmlx.lora_rows",
+    "gmlx.models.nemochonk.cache",
     "gmlx.serve.admit_gate",
     "gmlx.serve.batch_sched",
     "gmlx.serve.bridge_lm",

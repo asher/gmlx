@@ -683,14 +683,14 @@ class _FastPositionedSampler:
         import mlx.core as mx
         b, v = logprobs.shape
         k = self.top_k if 0 < self.top_k < v else min(_TOPP_ONLY_CAP, v)
-        if (1 <= k <= 32 and v >= _HIER_MIN_V and v % 128 == 0
-                and v // 128 <= 2048
+        n_rows = (v + 127) // 128
+        if (1 <= k <= 32 and v >= _HIER_MIN_V and n_rows <= 2048
                 and mx.default_device().type == mx.DeviceType.gpu
                 and logprobs.dtype in (mx.bfloat16, mx.float16, mx.float32)):
             kern = _topk_filter_kernel()
             if kern is not None:
-                n_rows = v // 128
-                rm = logprobs.reshape(b, n_rows, 128).max(axis=2)
+                from gmlx.spec.topk import row_max_128
+                rm = row_max_128(logprobs)
                 par_key = (self.temperature, self.top_p, self.min_p)
                 cached = getattr(self, "_filter_par", None)
                 if cached is None or cached[0] != par_key:

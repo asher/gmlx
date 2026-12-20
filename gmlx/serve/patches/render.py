@@ -87,7 +87,7 @@ _IN_PLACE_IMAGES = frozenset((
 # sent it. Other types keep the stock rebuild, which puts every video of
 # the request at the start of every message. A type joins after a check
 # through the route on its real processor class.
-_IN_PLACE_VIDEOS = frozenset(("lfm3_omni", "lfm3_vl"))
+_IN_PLACE_VIDEOS = frozenset(("lfm3_omni", "lfm3_vl", "muse_glimmer"))
 # The same for an audio clip. Other types keep the stock rebuild, which
 # puts every clip after the text of the last user message.
 _IN_PLACE_AUDIO = frozenset(("lfm3_omni", "lfm3_audio"))

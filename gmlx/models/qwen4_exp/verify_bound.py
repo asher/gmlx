@@ -259,6 +259,13 @@ class Session:
         key = (self.li, why)
         stats["ended"][key] = stats["ended"].get(key, 0) + 1
 
+    def _drain(self) -> None:
+        try:
+            self.kq.bound_wait(self.sid)
+        except RuntimeError:
+            self._failed()
+            raise
+
     def call(self, handle: int, ins: list):
         kq = self.kq
         if not self.live:
@@ -284,6 +291,13 @@ class Session:
             raise
         if type(r) is int:
             self.lazy += 1
+            if r == 1:
+                # A handle recorded on another stream cannot see this stream's
+                # fences; wait for our session (including prior pipelined
+                # decode buffers) before falling back to it.
+                self._end(r)
+                self._drain()
+                return kq.fused_call(handle, ins)
             if r == 5 or (r == 4 and kq.fused_direct_info(handle).get(
                     "state") in ("new", "recorded")):
                 # A record still learning its program, or an input laid out
@@ -371,6 +385,12 @@ class Session:
                         self._failed()
                     raise
                 continue
+            if rc == 1:
+                # A handle recorded on another stream cannot see this stream's
+                # fences; wait for our session (including prior pipelined
+                # decode buffers) before the caller falls back.
+                self._end(rc)
+                self._drain()
             return pos, rc, carry, all_extras
         return pos, 0, carry, all_extras
 

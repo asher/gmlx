@@ -1,0 +1,248 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="890" viewBox="0 0 1360 890" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect x="0" y="0" width="1360" height="890" fill="#fcfcfb"/>
+<text x="34.0" y="42.0" font-size="21.0" fill="#0b0b0b" font-weight="700">Muse-Glimmer-1.5-30B (NVFP4 vs Q8_0)</text>
+<text x="34.0" y="64.0" font-size="12.8" fill="#52514e">Apple M5 Ultra, 256 GB unified memory (Mac Studio), gmlx 0.5.13+1a28a8202 / mlx-kquant 0.6.1+ea0ce3f, 2 mirrored rounds. Context depths: 1k, 64k and 128k.</text>
+<rect x="34.0" y="80.5" width="13.0" height="11.0" fill="#0072b2" rx="2.5"/>
+<text x="52.0" y="90.0" font-size="12.2" fill="#52514e">1k depth</text>
+<rect x="128.6" y="80.5" width="13.0" height="11.0" fill="#009e73" rx="2.5"/>
+<text x="146.6" y="90.0" font-size="12.2" fill="#52514e">64k depth</text>
+<rect x="230.3" y="80.5" width="13.0" height="11.0" fill="#e69f00" rx="2.5"/>
+<text x="248.3" y="90.0" font-size="12.2" fill="#52514e">128k depth</text>
+<rect x="339.1" y="81.0" width="20.0" height="10.0" fill="#52514e" rx="2.0" opacity="0.75"/>
+<text x="365.1" y="90.0" font-size="12.2" fill="#52514e">rec (c=1) / settled (batch)</text>
+<rect x="576.1" y="81.0" width="18.0" height="10.0" fill="#52514e" rx="2.0" opacity="0.25"/>
+<path d="M 594.1,80.8 L 599.4,86.0 L 594.1,91.2 L 588.9,86.0 Z" fill="#52514e" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="604.1" y="90.0" font-size="12.2" fill="#52514e">greedy (c=1) / 1.0s peak (batch)</text>
+<text x="34.0" y="125.0" font-size="13.0" fill="#0b0b0b" font-weight="600">Pure cold prefill (c=1, --no-prompt-cache)</text>
+<text x="663.0" y="125.0" font-size="10.5" fill="#898781" text-anchor="end">median tok/s across NVFP4 and Q8_0</text>
+<line x1="176.0" y1="138.0" x2="176.0" y2="446.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="176.0" y="461.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">0</text>
+<line x1="250.2" y1="138.0" x2="250.2" y2="446.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="250.2" y="461.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">1k</text>
+<line x1="324.4" y1="138.0" x2="324.4" y2="446.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="324.4" y="461.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">2k</text>
+<line x1="398.6" y1="138.0" x2="398.6" y2="446.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="398.6" y="461.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">3k</text>
+<line x1="472.8" y1="138.0" x2="472.8" y2="446.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="472.8" y="461.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">4k</text>
+<line x1="547.0" y1="138.0" x2="547.0" y2="446.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="547.0" y="461.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">5k</text>
+<line x1="176.0" y1="138.0" x2="176.0" y2="446.0" stroke="#c3c2b7" stroke-width="1.2"/>
+<line x1="176.0" y1="446.0" x2="547.0" y2="446.0" stroke="#c3c2b7" stroke-width="1.2"/>
+<text x="166.0" y="214.0" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">NVFP4</text>
+<text x="166.0" y="226.5" font-size="9.5" fill="#898781" text-anchor="end">15.2 GiB</text>
+<rect x="176.0" y="196.0" width="140.4" height="11.0" fill="#0072b2" rx="2.2"/>
+<text x="322.4" y="205.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">1,891.9</text>
+<rect x="176.0" y="209.5" width="142.1" height="11.0" fill="#009e73" rx="2.2"/>
+<text x="324.1" y="218.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">1,915.4</text>
+<rect x="176.0" y="223.0" width="121.7" height="11.0" fill="#e69f00" rx="2.2"/>
+<text x="303.7" y="232.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">1,640.6</text>
+<rect x="34.0" y="293.0" width="629.0" height="152.0" fill="#000000" rx="4.0" opacity="0.03"/>
+<text x="166.0" y="368.0" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">Q8_0</text>
+<text x="166.0" y="380.5" font-size="9.5" fill="#898781" text-anchor="end">27.6 GiB</text>
+<rect x="176.0" y="350.0" width="130.3" height="11.0" fill="#0072b2" rx="2.2"/>
+<text x="312.3" y="359.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">1,755.8</text>
+<rect x="176.0" y="363.5" width="137.3" height="11.0" fill="#009e73" rx="2.2"/>
+<text x="319.3" y="372.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">1,850.8</text>
+<rect x="176.0" y="377.0" width="118.0" height="11.0" fill="#e69f00" rx="2.2"/>
+<text x="300.0" y="386.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">1,590.6</text>
+<text x="697.0" y="125.0" font-size="13.0" fill="#0b0b0b" font-weight="600">Single-stream c=1 decode</text>
+<text x="1326.0" y="125.0" font-size="10.5" fill="#898781" text-anchor="end">rec (bar) and greedy (diamond)</text>
+<line x1="839.0" y1="138.0" x2="839.0" y2="446.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="839.0" y="461.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">0</text>
+<line x1="913.4" y1="138.0" x2="913.4" y2="446.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="913.4" y="461.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">50</text>
+<line x1="987.8" y1="138.0" x2="987.8" y2="446.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="987.8" y="461.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">100</text>
+<line x1="1062.3" y1="138.0" x2="1062.3" y2="446.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="1062.3" y="461.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">150</text>
+<line x1="1136.7" y1="138.0" x2="1136.7" y2="446.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="1136.7" y="461.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">200</text>
+<line x1="839.0" y1="138.0" x2="839.0" y2="446.0" stroke="#c3c2b7" stroke-width="1.2"/>
+<line x1="839.0" y1="446.0" x2="1210.0" y2="446.0" stroke="#c3c2b7" stroke-width="1.2"/>
+<text x="829.0" y="175.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">NVFP4 plain</text>
+<text x="829.0" y="188.0" font-size="9.5" fill="#898781" text-anchor="end">no drafter</text>
+<rect x="839.0" y="157.5" width="86.3" height="11.0" fill="#0072b2" rx="2.2"/>
+<text x="931.3" y="166.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">58.0</text>
+<rect x="839.0" y="171.0" width="81.7" height="11.0" fill="#009e73" rx="2.2"/>
+<text x="926.7" y="180.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">54.9</text>
+<rect x="839.0" y="184.5" width="77.4" height="11.0" fill="#e69f00" rx="2.2"/>
+<text x="922.4" y="193.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">52.0</text>
+<rect x="697.0" y="216.0" width="629.0" height="75.0" fill="#000000" rx="4.0" opacity="0.03"/>
+<text x="829.0" y="252.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">NVFP4 DFlash 2</text>
+<text x="829.0" y="265.0" font-size="9.5" fill="#898781" text-anchor="end">Q4_K_M drafter</text>
+<rect x="839.0" y="234.5" width="248.4" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="1087.4" y="234.5" width="17.0" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 1104.4,235.5 L 1108.9,240.0 L 1104.4,244.5 L 1099.9,240.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1111.9" y="243.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">166.9 (178.3)</text>
+<rect x="839.0" y="248.0" width="260.5" height="11.0" fill="#009e73" rx="2.2"/>
+<path d="M 1051.5,249.0 L 1056.0,253.5 L 1051.5,258.0 L 1047.0,253.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1107.0" y="257.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">175.0 (142.8)</text>
+<rect x="839.0" y="261.5" width="248.4" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="1087.4" y="261.5" width="18.0" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 1105.4,262.5 L 1109.9,267.0 L 1105.4,271.5 L 1100.9,267.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1112.9" y="270.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">166.9 (179.0)</text>
+<text x="829.0" y="329.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">Q8_0 plain</text>
+<text x="829.0" y="342.0" font-size="9.5" fill="#898781" text-anchor="end">no drafter</text>
+<rect x="839.0" y="311.5" width="51.8" height="11.0" fill="#0072b2" rx="2.2"/>
+<text x="896.8" y="320.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">34.8</text>
+<rect x="839.0" y="325.0" width="38.5" height="11.0" fill="#009e73" rx="2.2"/>
+<text x="883.5" y="334.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">25.9</text>
+<rect x="839.0" y="338.5" width="43.6" height="11.0" fill="#e69f00" rx="2.2"/>
+<text x="888.6" y="347.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">29.3</text>
+<rect x="697.0" y="370.0" width="629.0" height="75.0" fill="#000000" rx="4.0" opacity="0.03"/>
+<text x="829.0" y="406.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">Q8_0 DFlash 2</text>
+<text x="829.0" y="419.0" font-size="9.5" fill="#898781" text-anchor="end">Q4_K_M drafter</text>
+<rect x="839.0" y="388.5" width="134.1" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="973.1" y="388.5" width="52.4" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 1025.5,389.5 L 1030.0,394.0 L 1025.5,398.5 L 1021.0,394.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1033.0" y="397.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">90.1 (125.3)</text>
+<rect x="839.0" y="402.0" width="151.4" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="990.4" y="402.0" width="36.5" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 1026.8,403.0 L 1031.3,407.5 L 1026.8,412.0 L 1022.3,407.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1034.3" y="411.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">101.7 (126.2)</text>
+<rect x="839.0" y="415.5" width="353.3" height="11.0" fill="#e69f00" rx="2.2"/>
+<path d="M 1001.7,416.5 L 1006.2,421.0 L 1001.7,425.5 L 997.2,421.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1199.8" y="424.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">237.4 (109.3)</text>
+<text x="34.0" y="509.0" font-size="13.0" fill="#0b0b0b" font-weight="600">Batched plain decode (c=8, c=16)</text>
+<text x="663.0" y="509.0" font-size="10.5" fill="#898781" text-anchor="end">settled (bar) and 1.0s peak (diamond)</text>
+<line x1="176.0" y1="522.0" x2="176.0" y2="830.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="176.0" y="845.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">0</text>
+<line x1="272.1" y1="522.0" x2="272.1" y2="830.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="272.1" y="845.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">200</text>
+<line x1="368.1" y1="522.0" x2="368.1" y2="830.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="368.1" y="845.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">400</text>
+<line x1="464.2" y1="522.0" x2="464.2" y2="830.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="464.2" y="845.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">600</text>
+<line x1="176.0" y1="522.0" x2="176.0" y2="830.0" stroke="#c3c2b7" stroke-width="1.2"/>
+<line x1="176.0" y1="830.0" x2="547.0" y2="830.0" stroke="#c3c2b7" stroke-width="1.2"/>
+<text x="166.0" y="559.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">NVFP4 c=8</text>
+<text x="166.0" y="572.0" font-size="9.5" fill="#898781" text-anchor="end">plain</text>
+<rect x="176.0" y="541.5" width="176.4" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="352.4" y="541.5" width="13.9" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 366.2,542.5 L 370.7,547.0 L 366.2,551.5 L 361.7,547.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="373.7" y="550.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">367.2 (396.1)</text>
+<rect x="176.0" y="555.0" width="137.8" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="313.8" y="555.0" width="5.9" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 319.6,556.0 L 324.1,560.5 L 319.6,565.0 L 315.1,560.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="327.1" y="564.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">286.9 (299.1)</text>
+<rect x="176.0" y="568.5" width="109.1" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="285.1" y="568.5" width="7.3" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 292.5,569.5 L 297.0,574.0 L 292.5,578.5 L 288.0,574.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="300.0" y="577.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">227.2 (242.5)</text>
+<rect x="34.0" y="600.0" width="629.0" height="75.0" fill="#000000" rx="4.0" opacity="0.03"/>
+<text x="166.0" y="636.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">NVFP4 c=16</text>
+<text x="166.0" y="649.0" font-size="9.5" fill="#898781" text-anchor="end">plain</text>
+<rect x="176.0" y="618.5" width="307.6" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="483.6" y="618.5" width="45.8" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 529.3,619.5 L 533.8,624.0 L 529.3,628.5 L 524.8,624.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="536.8" y="627.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">640.4 (735.7)</text>
+<rect x="176.0" y="632.0" width="210.5" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="386.5" y="632.0" width="14.8" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 401.2,633.0 L 405.7,637.5 L 401.2,642.0 L 396.7,637.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="408.7" y="641.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">438.2 (469.0)</text>
+<rect x="176.0" y="645.5" width="150.7" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="326.7" y="645.5" width="12.4" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 339.1,646.5 L 343.6,651.0 L 339.1,655.5 L 334.6,651.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="346.6" y="654.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">313.8 (339.6)</text>
+<text x="166.0" y="713.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">Q8_0 c=8</text>
+<text x="166.0" y="726.0" font-size="9.5" fill="#898781" text-anchor="end">plain</text>
+<rect x="176.0" y="695.5" width="113.5" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="289.5" y="695.5" width="6.8" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 296.4,696.5 L 300.9,701.0 L 296.4,705.5 L 291.9,701.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="303.9" y="704.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">236.4 (250.6)</text>
+<rect x="176.0" y="709.0" width="96.6" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="272.6" y="709.0" width="4.4" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 277.0,710.0 L 281.5,714.5 L 277.0,719.0 L 272.5,714.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="284.5" y="718.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">201.1 (210.2)</text>
+<rect x="176.0" y="722.5" width="81.7" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="257.7" y="722.5" width="5.6" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 263.4,723.5 L 267.9,728.0 L 263.4,732.5 L 258.9,728.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="270.9" y="731.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">170.2 (181.9)</text>
+<rect x="34.0" y="754.0" width="629.0" height="75.0" fill="#000000" rx="4.0" opacity="0.03"/>
+<text x="166.0" y="790.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">Q8_0 c=16</text>
+<text x="166.0" y="803.0" font-size="9.5" fill="#898781" text-anchor="end">plain</text>
+<rect x="176.0" y="772.5" width="210.1" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="386.1" y="772.5" width="22.9" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 409.0,773.5 L 413.5,778.0 L 409.0,782.5 L 404.5,778.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="416.5" y="781.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">437.5 (485.1)</text>
+<rect x="176.0" y="786.0" width="159.2" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="335.2" y="786.0" width="11.7" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 346.9,787.0 L 351.4,791.5 L 346.9,796.0 L 342.4,791.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="354.4" y="795.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">331.5 (355.8)</text>
+<rect x="176.0" y="799.5" width="122.6" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="298.6" y="799.5" width="9.5" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 308.0,800.5 L 312.5,805.0 L 308.0,809.5 L 303.5,805.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="315.5" y="808.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">255.2 (274.9)</text>
+<text x="697.0" y="509.0" font-size="13.0" fill="#0b0b0b" font-weight="600">Batched DFlash 2 decode (c=2, c=4)</text>
+<text x="1326.0" y="509.0" font-size="10.5" fill="#898781" text-anchor="end">settled (bar) and 1.0s peak (diamond)</text>
+<line x1="839.0" y1="522.0" x2="839.0" y2="830.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="839.0" y="845.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">0</text>
+<line x1="945.6" y1="522.0" x2="945.6" y2="830.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="945.6" y="845.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">100</text>
+<line x1="1052.2" y1="522.0" x2="1052.2" y2="830.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="1052.2" y="845.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">200</text>
+<line x1="1158.9" y1="522.0" x2="1158.9" y2="830.0" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="1158.9" y="845.0" font-size="10.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">300</text>
+<line x1="839.0" y1="522.0" x2="839.0" y2="830.0" stroke="#c3c2b7" stroke-width="1.2"/>
+<line x1="839.0" y1="830.0" x2="1210.0" y2="830.0" stroke="#c3c2b7" stroke-width="1.2"/>
+<text x="829.0" y="559.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">NVFP4 c=2</text>
+<text x="829.0" y="572.0" font-size="9.5" fill="#898781" text-anchor="end">DFlash 2</text>
+<rect x="839.0" y="541.5" width="162.5" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="1001.5" y="541.5" width="32.8" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 1034.3,542.5 L 1038.8,547.0 L 1034.3,551.5 L 1029.8,547.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1041.8" y="550.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">152.4 (183.2)</text>
+<rect x="839.0" y="555.0" width="163.9" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="1002.9" y="555.0" width="72.4" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 1075.3,556.0 L 1079.8,560.5 L 1075.3,565.0 L 1070.8,560.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1082.8" y="564.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">153.7 (221.6)</text>
+<rect x="839.0" y="568.5" width="152.0" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="991.0" y="568.5" width="62.7" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 1053.7,569.5 L 1058.2,574.0 L 1053.7,578.5 L 1049.2,574.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1061.2" y="577.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">142.6 (201.4)</text>
+<rect x="697.0" y="600.0" width="629.0" height="75.0" fill="#000000" rx="4.0" opacity="0.03"/>
+<text x="829.0" y="636.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">NVFP4 c=4</text>
+<text x="829.0" y="649.0" font-size="9.5" fill="#898781" text-anchor="end">DFlash 2</text>
+<rect x="839.0" y="618.5" width="319.3" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="1158.3" y="618.5" width="34.0" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 1192.3,619.5 L 1196.8,624.0 L 1192.3,628.5 L 1187.8,624.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1199.8" y="627.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">299.5 (331.4)</text>
+<rect x="839.0" y="632.0" width="294.4" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="1133.4" y="632.0" width="39.0" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 1172.4,633.0 L 1176.9,637.5 L 1172.4,642.0 L 1167.9,637.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1179.9" y="641.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">276.1 (312.7)</text>
+<rect x="839.0" y="645.5" width="256.8" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="1095.8" y="645.5" width="52.8" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 1148.6,646.5 L 1153.1,651.0 L 1148.6,655.5 L 1144.1,651.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1156.1" y="654.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">240.9 (290.4)</text>
+<text x="829.0" y="713.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">Q8_0 c=2</text>
+<text x="829.0" y="726.0" font-size="9.5" fill="#898781" text-anchor="end">DFlash 2</text>
+<rect x="839.0" y="695.5" width="117.0" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="956.0" y="695.5" width="30.8" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 986.8,696.5 L 991.3,701.0 L 986.8,705.5 L 982.3,701.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="994.3" y="704.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">109.7 (138.6)</text>
+<rect x="839.0" y="709.0" width="122.7" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="961.7" y="709.0" width="52.0" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 1013.7,710.0 L 1018.2,714.5 L 1013.7,719.0 L 1009.2,714.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1021.2" y="718.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">115.1 (163.9)</text>
+<rect x="839.0" y="722.5" width="116.2" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="955.2" y="722.5" width="48.8" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 1004.0,723.5 L 1008.5,728.0 L 1004.0,732.5 L 999.5,728.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1011.5" y="731.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">109.0 (154.8)</text>
+<rect x="697.0" y="754.0" width="629.0" height="75.0" fill="#000000" rx="4.0" opacity="0.03"/>
+<text x="829.0" y="790.5" font-size="11.5" fill="#0b0b0b" text-anchor="end" font-weight="600">Q8_0 c=4</text>
+<text x="829.0" y="803.0" font-size="9.5" fill="#898781" text-anchor="end">DFlash 2</text>
+<rect x="839.0" y="772.5" width="219.5" height="11.0" fill="#0072b2" rx="2.2"/>
+<rect x="1058.5" y="772.5" width="47.4" height="11.0" fill="#0072b2" rx="1.5" opacity="0.28"/>
+<path d="M 1106.0,773.5 L 1110.5,778.0 L 1106.0,782.5 L 1101.5,778.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1113.5" y="781.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">205.9 (250.4)</text>
+<rect x="839.0" y="786.0" width="229.1" height="11.0" fill="#009e73" rx="2.2"/>
+<rect x="1068.1" y="786.0" width="64.3" height="11.0" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 1132.4,787.0 L 1136.9,791.5 L 1132.4,796.0 L 1127.9,791.5 Z" fill="#009e73" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1139.9" y="795.0" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">214.9 (275.2)</text>
+<rect x="839.0" y="799.5" width="216.3" height="11.0" fill="#e69f00" rx="2.2"/>
+<rect x="1055.3" y="799.5" width="53.9" height="11.0" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 1109.3,800.5 L 1113.8,805.0 L 1109.3,809.5 L 1104.8,805.0 Z" fill="#e69f00" stroke="#fcfcfb" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="1116.8" y="808.5" font-size="10.2" fill="#52514e" stroke="#fcfcfb" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">202.9 (253.5)</text>
+<text x="34.0" y="876.0" font-size="11.0" fill="#898781">Source: docs/benchmarks.json (muse_glimmer_15_30b_m5_ultra). c=1 rec and batched decode use temp 1.0, top_p 0.95. Opt-in rows are off by default. Batch panels use pure overlap windows.</text>
+</svg>

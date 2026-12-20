@@ -50,9 +50,9 @@ _CAUSAL_FLAG = "_kq_causal_serve_media"
 _WHOLE_BLOCK_TYPES = ("gemma4_text", "gemma4_unified_text")
 # "lfm3" is the text config of the LFM3-VL and LFM3-Omni containers. Its
 # attention and short convolutions are causal, and its positions are the
-# token positions.
+# token positions. "muse_glimmer" is likewise causal with plain positions.
 _CAUSAL_SERVE_TYPES = ("qwen3_5", "qwen3_5_moe", "minicpmv4_6", "minicpmv4_7",
-                       "lfm3", "sensenova_loop")
+                       "lfm3", "sensenova_loop", "muse_glimmer")
 
 
 class WholeMediaBlocks(set):

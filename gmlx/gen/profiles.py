@@ -323,6 +323,27 @@ FAMILIES: dict[str, dict] = {
             "reasoning-xhigh": {"chat_template_kwargs": {"reasoning_strength": "xhigh"}},
         },
     },
+    # Meta Muse Glimmer 1.5 shares the 'muse-glimmer' GGUF arch and sampling
+    # point (t=1.0, top_p=0.95, top_k=64), while its chat template spells the
+    # reasoning control reasoning_effort (low/medium/high/xhigh, default xhigh)
+    # and raises on any other value. Split off 'muse' by general.name.
+    "muse-1.5": {
+        "label": "Muse Glimmer 1.5",
+        "arches": (),
+        "base": {"sampling": {
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 64,
+            "thinking_start_token": "<|start|>assistant to=self<|message|>",
+            "thinking_end_token": "<|eom|>",
+        }},
+        "intents": {
+            "reasoning-low": {"chat_template_kwargs": {"reasoning_effort": "low"}},
+            "reasoning-medium": {"chat_template_kwargs": {"reasoning_effort": "medium"}},
+            "reasoning-high": {"chat_template_kwargs": {"reasoning_effort": "high"}},
+            "reasoning-xhigh": {"chat_template_kwargs": {"reasoning_effort": "xhigh"}},
+        },
+    },
     # Muse Spark: the sampling values are the GGUF's own general.sampling.*.
     # The chat template's reasoning_effort takes low/medium/high/xhigh,
     # defaults to xhigh and raises on any other value. The reasoning message
@@ -401,6 +422,26 @@ FAMILIES: dict[str, dict] = {
         "base": {"sampling": {"temperature": 0.15}},
         "intents": {},
     },
+    # https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview model
+    # card: temperature 1.0, top_p 1.0, min_p 0.005. The chat template's
+    # reasoning_effort takes low, high or max, defaults to high and raises on
+    # any other value. Thinking uses [THINK] and [/THINK].
+    "nemochonk": {
+        "label": "NemoChonk",
+        "arches": ("nemochonk",),
+        "base": {"sampling": {
+            "temperature": 1.0,
+            "top_p": 1.0,
+            "min_p": 0.005,
+            "thinking_start_token": "[THINK]",
+            "thinking_end_token": "[/THINK]",
+        }},
+        "intents": {
+            "reasoning-low": {"chat_template_kwargs": {"reasoning_effort": "low"}},
+            "reasoning-high": {"chat_template_kwargs": {"reasoning_effort": "high"}},
+            "reasoning-max": {"chat_template_kwargs": {"reasoning_effort": "max"}},
+        },
+    },
     # https://huggingface.co/thinkingmachines/Inkling-2-Mini, 2026-11:
     # temperature 1.0 with no truncation. The chat template's
     # reasoning_effort takes none, minimal, low, medium, high, xhigh, max or
@@ -454,6 +495,7 @@ _NAME_REFINEMENTS: tuple = (
     # Moonshot's K2 line is MLA + fine-grained MoE, so it converts to the same
     # 'deepseek2' arch as DeepSeek V2/V3 but ships a different card.
     ("deepseek2", r"(?i)\bkimi", "kimi-k2"),
+    ("muse-glimmer", r"(?i)1\.5", "muse-1.5"),
     ("nemotron_h_moe", r"(?i)nemotron-3\.5-transcribe", "nemotron-transcribe"),
 )
 

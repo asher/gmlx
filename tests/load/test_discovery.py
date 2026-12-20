@@ -113,6 +113,34 @@ def test_companion_finds_a_same_arch_sidecar_in_a_sibling_mtp_folder(
     assert disc.find_mtp_companion(str(target), arches) is None
 
 
+def test_companion_finds_repo_root_sidecar_from_quant_subfolder(
+        tmp_path, monkeypatch):
+    """Unsloth places mtp-*.gguf at the repo root one folder above a quant
+    subfolder (UD-Q8_K_XL/), while a non-quant folder never searches its
+    parent."""
+    quant = tmp_path / "UD-Q8_K_XL"
+    plain = tmp_path / "models"
+    quant.mkdir()
+    plain.mkdir()
+    target = quant / "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf"
+    other = plain / "NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+    sidecar = tmp_path / "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+    for p in (target, other, sidecar):
+        p.write_bytes(b"GGUF")
+    decl = ["nemochonk-nano-95b-a7b-preview"]
+    metas = {
+        str(target): {"arch": "nemochonk", "kind": "model", "mtp": False,
+                      "n_embd": 3072, "declared": decl},
+        str(other): {"arch": "nemochonk", "kind": "model", "mtp": False,
+                     "n_embd": 3072, "declared": decl},
+        str(sidecar): {"arch": "nemochonk", "kind": "drafter",
+                       "n_embd": 3072, "declared": decl},
+    }
+    monkeypatch.setattr(disc, "header_meta", lambda p: metas.get(str(p)))
+    assert disc.companion_drafter("nemochonk", str(target)) == str(sidecar)
+    assert disc.companion_drafter("nemochonk", str(other)) is None
+
+
 def test_companion_prefers_the_model_folder_over_an_mtp_folder(
         tmp_path, monkeypatch):
     (tmp_path / "MTP").mkdir()
