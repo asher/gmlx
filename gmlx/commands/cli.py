@@ -3483,7 +3483,7 @@ def _main(argv: list[str] | None, prog: str | None) -> int:
 # Verbs route to the per-area entry points (run == this module's `main`; serve /
 # init / sync-models / launch / stop / restart / status / logs / service ==
 # server.main; validate / pull / list / ps / profiles == manage; chat == chat;
-# train == train; distill == distill; kld == kld; image == image;
+# train == train; rl == rl; distill == distill; kld == kld; image == image;
 # comfyui == comfyui; systemone == systemone).
 # The macOS menu bar is `gmlx launch menubar`, not a top-level verb.
 _VERBS = (
@@ -3508,6 +3508,7 @@ _VERBS = (
     "profiles",
     "doctor",
     "train",
+    "rl",
     "capture",
     "distill",
     "kld",
@@ -3552,6 +3553,7 @@ def _print_umbrella_help(prog: str = "gmlx") -> None:
         "(add an id to resolve one model)\n"
         "  doctor       check the runtime, config, models, and services in one pass\n"
         "  train        finetune a LoRA adapter on a GGUF base (writes a GGUF adapter)\n"
+        "  rl           RLVR LoRA post-training on a resident GGUF base\n"
         "  capture      record the residual stream after each block over prompt files\n"
         "  distill      offline distillation: cache a teacher, align, train, eval\n"
         "  kld          KL divergence over a text from a reference GGUF to a model\n"
@@ -3708,7 +3710,7 @@ def _umbrella_impl(argv: list[str] | None = None) -> int:
             return server_main(
                 rest if verb == "serve" else [verb, *rest], prog=f"{prog} {verb}"
             )
-        if verb in ("train", "distill", "kld"):
+        if verb in ("train", "rl", "distill", "kld"):
             # MLX multiplies float32 matrices at TF32 precision on M5-class
             # GPUs by default; the chunked gated delta training scan needs
             # exact float32 (gmlx.tune.gdn.f32_gemm_exact), LoRA's float32
@@ -3719,6 +3721,10 @@ def _umbrella_impl(argv: list[str] | None = None) -> int:
             from .train import cmd_train
 
             return cmd_train(rest, prog=f"{prog} train")
+        if verb == "rl":
+            from .rl import cmd_rl
+
+            return cmd_rl(rest, prog=f"{prog} rl")
         if verb == "capture":
             from .capture import cmd_capture
 
