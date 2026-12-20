@@ -68,9 +68,11 @@ class _Stream:
         self.threads: list[threading.Thread] = []
         self.listeners: list = list(listeners)
         self._active = 0     # reader threads still running
+        self._eof = False
 
     def live(self) -> bool:
-        return any(t.is_alive() for t in self.threads)
+        return (not self._eof and self._active > 0
+                and any(t.is_alive() for t in self.threads))
 
     def covers(self, wants) -> bool:
         """Whether the stream reads every byte of ``wants``."""
@@ -192,6 +194,8 @@ def _reader(st: _Stream) -> None:
         while True:
             with _lock:
                 run = st.claim()
+                if run is None:
+                    st._eof = True
             if run is None:
                 return
             off, n = run
@@ -219,6 +223,7 @@ def _reader(st: _Stream) -> None:
             if st._active == 0:
                 # Drop listener closures and finished Thread objects once all
                 # readers exit so completed streams do not pin caller state.
+                st._eof = True
                 st.listeners.clear()
                 st.threads.clear()
 
@@ -291,19 +296,33 @@ def start_populate(paths: list[str], log=print, *, keep=None,
             if (resident or 0.0) >= _POPULATE_SKIP_RESIDENT:
                 continue
             skipped += st.size - st.want
-            st.threads = [
+            candidates = [
                 threading.Thread(target=_reader, args=(st,),
                                  name="gmlx-populate", daemon=True)
                 for _ in range(_POPULATE_WORKERS)
             ]
-            st._active = len(st.threads)
+            st.threads = []
+            st._active = 0
             # Prune dead stream entries if the registry grows large.
             if len(_streams) >= 64:
                 for sk in [k for k, v in _streams.items() if not v.live()]:
                     del _streams[sk]
-            _streams[(key, tuple(st.wants))] = st
-            for t in st.threads:
-                t.start()
+            skey = (key, tuple(st.wants))
+            _streams[skey] = st
+            for t in candidates:
+                st._active += 1
+                st.threads.append(t)
+                try:
+                    t.start()
+                except BaseException:
+                    st._active = max(0, st._active - 1)
+                    st.threads.pop()
+                    if st._active == 0:
+                        st._eof = True
+                        st.listeners.clear()
+                        if _streams.get(skey) is st:
+                            del _streams[skey]
+                    raise
             started += 1
     if started:
         what = ("the tensors this load does not read" if kept is not None

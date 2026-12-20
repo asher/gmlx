@@ -129,6 +129,7 @@ class Offer:
     node_id: str = ""
     chip: str = ""
     gpu_cores: int = 0
+    ram_bytes: int = field(default=0, compare=False)
 
 
 @dataclass(frozen=True)
@@ -980,8 +981,13 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
             if offer.local:
                 return int(overhead)
             nax = _chip_nax(offer.chip)
-            peer_cap = (max(2e9, 0.05 * float(offer.room_bytes))
-                        if offer.room_bytes > 0 else None)
+            if offer.ram_bytes > 0:
+                peer_ws = capacity.working_set_for_ram(float(offer.ram_bytes))
+                peer_cap = max(2e9, 0.05 * float(peer_ws))
+            elif offer.room_bytes > 0:
+                peer_cap = max(2e9, 0.05 * float(offer.room_bytes))
+            else:
+                peer_cap = None
             try:
                 return int(capacity._transient_bytes(
                     heads, ctx_i, decl=decl, kv_fp16=kv_fp16, rows=rows_i,
@@ -1061,14 +1067,19 @@ def peer_offer(name: str, stat: Mapping, node_id: str = "") -> Offer | None:
     cores = clean_cores(stat.get("gpu_cores"))
     quoted = _peer_bytes(stat, "offer_bytes")
     if quoted is not None:
-        return Offer(name, quoted, node_id=node_id, chip=chip, gpu_cores=cores)
+        try:
+            ram_q = _peer_bytes(stat, "ram") or 0
+        except ValueError:
+            ram_q = 0
+        return Offer(name, quoted, node_id=node_id, chip=chip, gpu_cores=cores,
+                     ram_bytes=ram_q)
     ram = _peer_bytes(stat, "ram")
     if not ram:
         return None
-    ram = float(ram)
-    room = capacity.ram_budget_bytes(ram) - admit_reserve_bytes(capacity.working_set_for_ram(ram))
+    ram_f = float(ram)
+    room = capacity.ram_budget_bytes(ram_f) - admit_reserve_bytes(capacity.working_set_for_ram(ram_f))
     return Offer(name, max(0, int(room)), estimated=True, node_id=node_id, chip=chip,
-                 gpu_cores=cores)
+                 gpu_cores=cores, ram_bytes=ram)
 
 
 @dataclass(frozen=True)

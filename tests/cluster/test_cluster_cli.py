@@ -2142,7 +2142,11 @@ def test_cli_url_no_config_key_leak_bench_save_merges_and_plan_respects_never(
                                               url="http://other.example:8080", config=None), cfg)
     assert root2 == "http://other.example:8080" and key2 == "explicit-key"
 
-    # 2. --save-profile merges into existing profile preserving peer gamma.
+    # 2. --save-profile merges into existing profile preserving untouched peer
+    # gamma (even when gamma is pinged in meta["links"] with samples == 0),
+    # preserving untouched phases on matching node_id, and dropping re-paired
+    # untouched peer delta whose node_id changed.
+    assert "save_bench" in profiles.__all__
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     home = pairing.ClusterHome()
     ident = "ef" * 32
@@ -2151,20 +2155,31 @@ def test_cli_url_no_config_key_leak_bench_save_merges_and_plan_respects_never(
         "updated": 1.0, "source": "bench", "best": {},
         "nodes": {
             "studio": profiles.node_entry(node_id=home.node_id(), decode_layer_s=2e-3,
-                                          decode_samples=3),
+                                          decode_samples=3, prefill_layer_s=1e-3,
+                                          prefill_fixed_s=5e-4, prefill_samples=6),
             "gamma": profiles.node_entry(node_id="c" * 32, decode_layer_s=5e-3,
                                          decode_samples=4),
+            "delta": profiles.node_entry(node_id="d" * 32, decode_layer_s=7e-3,
+                                         decode_samples=5),
         },
         "links": {
-            "gamma": {"tcp": {"rtt_s": 4e-4, "bytes_per_s": 3e9, "samples": 4}},
+            "gamma": {"tcp": {"rtt_s": 4e-4, "bytes_per_s": 3e9, "samples": 4,
+                              "rate_samples": 4}},
+            "delta": {"tcp": {"rtt_s": 6e-4, "bytes_per_s": 2e9, "samples": 5}},
         },
     }
     profiles.save(home, ident, existing)
     bench_doc = {
         "meta": {"node_id": home.node_id(), "node": "studio", "profile": None,
                  "skipped": [], "best": {}, "restore": "done",
-                 "links": {"beta": {"up": True, "node_id": "b" * 32, "chip": "Apple M2",
-                                    "transport": "tcp", "rtt_s": {"median": 3e-4}}}},
+                 "links": {
+                     "beta": {"up": True, "node_id": "b" * 32, "chip": "Apple M2",
+                              "transport": "tcp", "rtt_s": {"median": 3e-4}},
+                     "gamma": {"up": True, "node_id": "c" * 32, "chip": "Apple M3",
+                               "transport": "tcp", "rtt_s": {"median": 9e-4}},
+                     "delta": {"up": True, "node_id": "e" * 32, "chip": "Apple M4",
+                               "transport": "tcp", "rtt_s": {"median": 2e-4}},
+                 }},
         "models": [{"identity": ident, "file": "tiny.gguf", "model_type": "llama",
                     "n_layers": 4}],
         "results": {
@@ -2192,8 +2207,18 @@ def test_cli_url_no_config_key_leak_bench_save_merges_and_plan_respects_never(
     assert rc == 0
     saved = profiles.load(home, ident)
     assert set(saved["nodes"]) == {"studio", "beta", "gamma"}
+    assert "delta" not in saved["nodes"]
+    assert saved["nodes"]["studio"]["decode_layer_s"] == pytest.approx(1.5e-3)
+    assert saved["nodes"]["studio"]["prefill_layer_s"] == pytest.approx(1e-3)
+    assert saved["nodes"]["studio"]["prefill_fixed_s"] == pytest.approx(5e-4)
+    assert saved["nodes"]["studio"]["prefill_samples"] == 6
     assert saved["nodes"]["gamma"]["decode_layer_s"] == pytest.approx(5e-3)
     assert saved["links"]["gamma"]["tcp"]["rtt_s"] == pytest.approx(4e-4)
+    assert saved["links"]["gamma"]["tcp"]["bytes_per_s"] == pytest.approx(3e9)
+    assert saved["links"]["gamma"]["tcp"]["samples"] == 4
+    assert saved["links"]["gamma"]["tcp"]["rate_samples"] == 4
+    assert saved["links"]["delta"]["tcp"]["bytes_per_s"] is None
+    assert saved["links"]["delta"]["tcp"]["samples"] == 0
     assert saved["nodes"]["beta"]["decode_layer_s"] == pytest.approx(2.5e-3)
 
     # 3. plan_doc refuses --nodes/--cuts override on cluster: never models.
@@ -2204,3 +2229,24 @@ def test_cli_url_no_config_key_leak_bench_save_merges_and_plan_respects_never(
     with pytest.raises(ClusterRefusal, match="cluster: never"):
         cli.plan_doc("kept", str(tmp_path / "k.gguf"), None, ClusterCfg(split="never"),
                      home, cuts="2")
+
+
+def test_offer_handed_treats_ipv6_loopback_as_loopback_and_tailors_warning(
+        monkeypatch, capsys):
+    """_offer_handed treats ::1 as loopback (not a non-loopback address) and
+    tailors its restart warning to ccfg.bind."""
+    from types import SimpleNamespace
+
+    from gmlx.config import ClusterCfg
+
+    lst = SimpleNamespace(looked_up=lambda: [("10.0.0.5", None), ("::1", None)])
+    monkeypatch.setattr(cli, "_running_listener_addresses", lambda _p: ["::1"])
+    got = cli._offer_handed(lst, None, ClusterCfg(bind="en0"), "alpha", 8790)
+    assert got is None
+    err = capsys.readouterr().err
+    assert "configured cluster interface (en0)" in err
+    assert "Thunderbolt Bridge" not in err
+
+    # Experimental label appears in status/pair help.
+    assert "(experimental)" in cli._ACTION_DESC["status"]
+    assert "(experimental)" in cli._ACTION_DESC["pair"]

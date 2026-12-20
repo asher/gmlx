@@ -63,7 +63,7 @@ _FIXED = "prefill_fixed_s"
 _LINK_TIMES = ("rtt_s", "bytes_per_s")
 
 __all__ = ["TRANSPORT", "VERSION", "head_layers", "learn", "load", "measure", "merge",
-           "path_for", "planner_profile", "save"]
+           "path_for", "planner_profile", "save", "save_bench"]
 
 # The files a warning was logged for, by (path, mtime), so a bad file is
 # named once per change.
@@ -602,10 +602,14 @@ def learn(home, identity: str, got: dict, *, ids: dict, chips: dict, facts: dict
         return save(home, identity, doc)
 
 
-def save_bench(home, identity: str, pdoc: dict) -> Path:
+def save_bench(home, identity: str, pdoc: dict, *,
+               peer_ids: dict | None = None) -> Path:
     """Save a bench profile ``pdoc`` under ``_profile_lock``, merging its
     measured nodes and links into any existing profile so untouched peers in
-    a multi-Mac cluster are preserved."""
+    a multi-Mac cluster are preserved. Ping-only placeholders (``samples == 0``
+    and ``bytes_per_s is None``) never overwrite measured link entries, partial
+    node updates preserve existing non-None phase metrics when ``node_id``
+    matches, and ``peer_ids`` drops stale data for re-paired untouched peers."""
     with _profile_lock(home):
         existing = load(home, identity)
         if existing is None:
@@ -613,18 +617,69 @@ def save_bench(home, identity: str, pdoc: dict) -> Path:
         nodes = dict(existing.get("nodes") or {})
         links = {n: dict(by) for n, by in (existing.get("links") or {}).items()
                  if isinstance(by, dict)}
-        for name, entry in (pdoc.get("nodes") or {}).items():
+        for name, new_id in (peer_ids or {}).items():
+            if not new_id:
+                continue
             old = nodes.get(name)
             old_id = old.get("node_id") if isinstance(old, dict) else None
-            new_id = entry.get("node_id") if isinstance(entry, dict) else None
+            if old_id and old_id != new_id:
+                nodes.pop(name, None)
+                links.pop(name, None)
+        for name, entry in (pdoc.get("nodes") or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            old = nodes.get(name)
+            old_id = old.get("node_id") if isinstance(old, dict) else None
+            new_id = entry.get("node_id")
             if old_id and new_id and old_id != new_id:
                 links.pop(name, None)
-            nodes[name] = entry
+                nodes[name] = dict(entry)
+                continue
+            if isinstance(old, dict):
+                merged_node = dict(old)
+                if new_id:
+                    merged_node["node_id"] = new_id
+                if entry.get("chip"):
+                    merged_node["chip"] = entry["chip"]
+                if entry.get("decode_layer_s") is not None:
+                    merged_node["decode_layer_s"] = entry["decode_layer_s"]
+                    merged_node["decode_samples"] = entry.get("decode_samples") or 0
+                if entry.get("prefill_layer_s") is not None:
+                    merged_node["prefill_layer_s"] = entry["prefill_layer_s"]
+                    merged_node["prefill_fixed_s"] = entry.get("prefill_fixed_s")
+                    merged_node["prefill_samples"] = entry.get("prefill_samples") or 0
+                nodes[name] = merged_node
+            else:
+                nodes[name] = dict(entry)
         for name, by in (pdoc.get("links") or {}).items():
             if not isinstance(by, dict):
                 continue
             cur = links.setdefault(name, {})
-            cur.update(by)
+            for via, row in by.items():
+                if not isinstance(row, dict):
+                    continue
+                old_row = cur.get(via)
+                new_measured = ((row.get("samples") or 0) > 0
+                                or row.get("bytes_per_s") is not None)
+                old_measured = (isinstance(old_row, dict)
+                                and ((old_row.get("samples") or 0) > 0
+                                     or old_row.get("bytes_per_s") is not None))
+                if not new_measured and old_measured:
+                    continue
+                if isinstance(old_row, dict) and old_measured and new_measured:
+                    merged_link = dict(row)
+                    if (merged_link.get("bytes_per_s") is None
+                            and old_row.get("bytes_per_s") is not None):
+                        merged_link["bytes_per_s"] = old_row["bytes_per_s"]
+                        if ("rate_samples" in old_row
+                                and "rate_samples" not in merged_link):
+                            merged_link["rate_samples"] = old_row["rate_samples"]
+                    if (merged_link.get("rtt_s") is None
+                            and old_row.get("rtt_s") is not None):
+                        merged_link["rtt_s"] = old_row["rtt_s"]
+                    cur[via] = merged_link
+                else:
+                    cur[via] = dict(row)
         merged = {
             **existing,
             **pdoc,

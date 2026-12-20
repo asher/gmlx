@@ -671,12 +671,13 @@ class SegmentHost:
         elif transient > 0:
             self._admit(transient, "a FORWARD")
         caches = held.caches if held is not None else None
-        if held is not None:
-            # Mark live before layers() mutates caches in place so an exception
-            # mid-forward cannot leave a partially mutated cache marked non-live.
-            held.live = True
         start, end = self.spec.start, self.spec.end
         aux = self.adapter.local_aux(trunk, h, caches, start, end, carry)
+        if held is not None:
+            # Mark live right before layers() mutates caches in place so an
+            # error in local_aux leaves it non-live while a mid-forward error
+            # cannot leave a partially mutated cache marked non-live.
+            held.live = True
         h, carry = self.adapter.layers(trunk, h, caches, start, end, aux, carry)
         if keep:
             h = h[:, -keep:]
@@ -1631,19 +1632,22 @@ def _copied_bytes(c) -> int | None:
         if getattr(c, "holds_row_caches", False):
             rows = getattr(c, "rows", None)
             return _copied_bytes(rows[0]) if rows else 0
-        if isinstance(c, kc.BatchKVCache):
+        if isinstance(c, kc.BatchKVCache) and (
+                type(c).extract is kc.BatchKVCache.extract):
             pad = int(kc.host_row(c, "left_padding")[0])
             end = c._idx if c._row_ends is None else c._row_ends[0]
             end_i = int(end) if isinstance(end, (int, float)) else 0
             toks = max(0, end_i - pad)
             return _slice_axis2_bytes(c.keys, toks) + _slice_axis2_bytes(c.values, toks)
-        if isinstance(c, kc.BatchRotatingKVCache):
+        if isinstance(c, kc.BatchRotatingKVCache) and (
+                type(c).extract is kc.BatchRotatingKVCache.extract):
             pad = max(0, kc.host_row(c, "left_padding")[0])
             end = c.max_size if c.rotated else c._idx
             end_i = int(end) if isinstance(end, (int, float)) else 0
             toks = max(0, end_i - pad)
             return _slice_axis2_bytes(c.keys, toks) + _slice_axis2_bytes(c.values, toks)
-        if isinstance(c, kc.BatchQuantizedKVCache):
+        if isinstance(c, kc.BatchQuantizedKVCache) and (
+                type(c).extract is kc.BatchQuantizedKVCache.extract):
             pad = int(kc.host_row(c, "left_padding")[0])
             end = c._idx
             end_i = int(end) if isinstance(end, (int, float)) else 0
@@ -1663,20 +1667,29 @@ def _copied_bytes(c) -> int | None:
             for p in c._pool:
                 if p is not None and p.shape[0] > 0:
                     total += (int(p.nbytes) // int(p.shape[0])) * rows
+            if len(c.cache) > len(c._pool):
+                total += _array_bytes(c.cache[len(c._pool):])
         else:
             total = _array_bytes(c.cache)
         return total + _array_bytes(c.left_padding) + _array_bytes(c.lengths)
-    if isinstance(c, (kc.RotatingKVCache, kc.ChunkedKVCache)):
+    if isinstance(c, kc.RotatingKVCache) and (
+            type(c).prefix_cache_snapshot is kc.RotatingKVCache.prefix_cache_snapshot):
         return _array_bytes((c.keys, c.values))
-    if isinstance(c, kc.QuantizedKVCache):
+    if isinstance(c, kc.ChunkedKVCache) and (
+            type(c).prefix_cache_snapshot is kc.ChunkedKVCache.prefix_cache_snapshot):
+        return _array_bytes((c.keys, c.values))
+    if isinstance(c, kc.QuantizedKVCache) and (
+            type(c).prefix_cache_snapshot is kc.QuantizedKVCache.prefix_cache_snapshot):
         return _slice_axis2_bytes(c.keys, c.offset) + _slice_axis2_bytes(c.values, c.offset)
-    if isinstance(c, kc.KVCache):
+    if isinstance(c, kc.KVCache) and (
+            type(c).prefix_cache_snapshot is kc.KVCache.prefix_cache_snapshot):
         total = _slice_axis2_bytes(c.keys, c.offset) + _slice_axis2_bytes(c.values, c.offset)
         ik = getattr(c, "ik", None)
         if ik is not None:
             total += _slice_axis2_bytes(ik, c.offset)
         return total
-    if isinstance(c, kc.PoolingCache):
+    if isinstance(c, kc.PoolingCache) and (
+            type(c).prefix_cache_snapshot is kc.PoolingCache.prefix_cache_snapshot):
         return _array_bytes((c.buf_kv, c.buf_gate, c.pooled))
     if callable(getattr(c, "dequantize_for_apc", None)):
         n_toks = int(getattr(c, "offset", getattr(c, "_idx", 0)) or 0)
@@ -2084,10 +2097,10 @@ class Hosting:
         _check_settings(settings, spec.model_type, vlm=vlm)
         entry = self._acquire(s, req, spec)
         linked = False
+        attaching = (self.pool.segment_attaching(entry, acquired=True)
+                     if hasattr(self.pool, "segment_attaching")
+                     else contextlib.nullcontext())
         try:
-            attaching = (self.pool.segment_attaching(entry)
-                         if hasattr(self.pool, "segment_attaching")
-                         else contextlib.nullcontext())
             with attaching:
                 host = entry.segment
                 if kv_bytes != host.spec.kv_bytes and hasattr(self.pool, "segment_kv_bytes"):
@@ -2170,12 +2183,15 @@ class Hosting:
 
         done = threading.Event()
         box: dict = {}
+        use_attaching = hasattr(self.pool, "segment_attaching")
 
         def run() -> None:
             try:
+                kw: dict = {"cache_key_extra": spec.pool_key, "build_spec": spec}
+                if use_attaching:
+                    kw["attaching"] = True
                 box["entry"] = self.pool.acquire(
-                    spec.path, None, SEGMENT_KIND, cache_key_extra=spec.pool_key,
-                    build_spec=spec)
+                    spec.path, None, SEGMENT_KIND, **kw)
             except BaseException as e:  # noqa: BLE001 - to the LOAD
                 box["error"] = e
             finally:
@@ -2197,6 +2213,9 @@ class Hosting:
             done.wait()
             entry = box.get("entry")
             if entry is not None:
+                if use_attaching:
+                    with self.pool.segment_attaching(entry, acquired=True):
+                        pass
                 self.pool.segment_link(entry, 0, self.keep_s)
                 self.pool.release(entry)
             raise

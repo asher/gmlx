@@ -748,8 +748,8 @@ class Receiver:
             # Group sibling parts with their record so an active or recently
             # resumed multi-shard push does not age out earlier shards.
             protected: set[str] = set()
-            group_members: dict[str, tuple[str, ...]] = {}
-            group_keys: dict[str, tuple[tuple[str, str], ...]] = {}
+            group_members: dict[str, set[str]] = {}
+            group_keys: dict[str, set[tuple[str, str]]] = {}
             for n in names:
                 if n.startswith(".") or not n.endswith(RECORD):
                     continue
@@ -759,6 +759,9 @@ class Receiver:
                 if not isinstance(files_list, list):
                     continue
                 members = [n]
+                tmp_rec = base + rec_tmp
+                if tmp_rec in name_set:
+                    members.append(tmp_rec)
                 gkeys = [(folder, folded(base))]
                 for r in files_list:
                     fname = r.get("name") if isinstance(r, dict) else None
@@ -786,8 +789,8 @@ class Receiver:
                 if any_busy or any_fresh:
                     protected.update(mtuple)
                 for m in mtuple:
-                    group_members[m] = mtuple
-                    group_keys[m] = ktuple
+                    group_members.setdefault(m, set()).update(mtuple)
+                    group_keys.setdefault(m, set()).update(ktuple)
             for n in names:
                 if n.startswith("."):
                     continue
@@ -912,16 +915,19 @@ class Receiver:
                 if self._busy.get(key) is s:
                     del self._busy[key]
 
-    def _precheck_existing(self, folder: str, files: list) -> None:
+    def _precheck_existing(self, folder: str, identity: str, files: list) -> None:
         """Read-only check of existing target files in ``folder`` before
         taking over an older link, so a malformed FILE_STAT does not hang up
         a live push from the same Mac."""
+        from .identity import shards_identity
+
         me = self.listener.name
         try:
             dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except OSError:
             return
         try:
+            final = []
             for f in files:
                 try:
                     st = os.stat(f.name, dir_fd=dir_fd)
@@ -929,6 +935,7 @@ class Receiver:
                     try:
                         os.stat(f.name, dir_fd=dir_fd, follow_symlinks=False)
                     except FileNotFoundError:
+                        final.append(False)
                         continue
                     raise PushError(Status.E_REFUSED, (
                         f"{f.name} on {me} is a link to a file that is not there; {_NEVER}: "
@@ -938,6 +945,25 @@ class Receiver:
                     raise PushError(Status.E_REFUSED, (
                         f"{f.name} on {me} is another file ({there}, {f.size} bytes sent); "
                         f"{_NEVER}: remove or rename it there first"))
+                final.append(True)
+            if all(final):
+                try:
+                    same = (shards_identity([os.path.join(folder, f.name) for f in files])
+                            == identity)
+                except Exception:  # noqa: BLE001 - a file that is no GGUF is another file
+                    same = False
+                if not same:
+                    raise PushError(Status.E_REFUSED, (
+                        f"{files[0].name} on {me} is another file of the same size; {_NEVER}: "
+                        "remove or rename it there first"))
+            elif any(final):
+                rec = self._record(folder, files[0].name)
+                kept = rec if rec is not None and _recorded(rec, identity, files) else None
+                for i, f in enumerate(files):
+                    if final[i] and not (kept and kept["files"][i].get("verified") == f.size):
+                        raise PushError(Status.E_REFUSED, (
+                            f"{f.name} on {me} was there before this push, and the other files of "
+                            f"its GGUF are not; {_NEVER}: remove or rename it there first"))
         finally:
             os.close(dir_fd)
 
@@ -954,7 +980,7 @@ class Receiver:
                                    "others": 0, "reserve": self.reserve})
         if not check:
             if os.path.isdir(folder):
-                self._precheck_existing(folder, files)
+                self._precheck_existing(folder, identity, files)
             self._claim(s, keys, files)
             self._sweep(folder)
         os.makedirs(folder, exist_ok=True)

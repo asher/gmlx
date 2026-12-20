@@ -228,9 +228,15 @@ class _Sink:
             if not stat.S_ISREG(st.st_mode):
                 raise OSError(errno.EINVAL, "not a regular file", target)
             new = st.st_size == 0
-            self._file = os.fdopen(fd, "a", newline="", encoding="utf-8")
+            f = os.fdopen(fd, "a", newline="", encoding="utf-8")
+            fd = -1
+            self._file = f
         except BaseException:
-            os.close(fd)
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             raise
         self._writer = csv.writer(self._file)
         self._path = path
@@ -250,7 +256,20 @@ class _Sink:
 def _csv_cell(value: str) -> str:
     """Prefix spreadsheet formula trigger characters so a model or peer name
     cannot execute as a formula when the CSV is opened in a spreadsheet."""
-    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+    if not isinstance(value, str) or not value:
+        return value
+    if value[0] in ("\t", "\r", "\n"):
+        return "'" + value
+    stripped = value.lstrip(" \t\r\n")
+    if not stripped:
+        return value
+    if stripped[0] == "-" and value[0] == "-":
+        try:
+            float(value)
+        except ValueError:
+            return "'" + value
+        return value
+    if stripped[0] in ("=", "+", "-", "@"):
         return "'" + value
     return value
 

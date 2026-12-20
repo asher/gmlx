@@ -1647,6 +1647,43 @@ def test_populate_clears_listener_closures_and_streamed_ranges_disables_hold_rul
     gc.collect()
     assert ref() is None
 
+    # 1b. populate marks _eof when claim() hits EOF (live() becomes False),
+    # cleans up _active/_streams if t.start() raises, and strip_ggml_4d_padding
+    # preserves untrimmed 4-D tuple shapes.
+    st_eof = populate._Stream(str(f), 16, [])
+    st_eof._active = 1
+    assert st_eof.claim() == (0, 16)
+    assert st_eof.claim() is None
+    st_eof._eof = True
+    assert st_eof.live() is False
+
+    import threading as _thr
+
+    from gmlx.load.gguf_layout import strip_ggml_4d_padding
+
+    class _FailThread:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            raise RuntimeError("thread limit")
+
+        def is_alive(self):
+            return False
+
+    monkeypatch.setattr(_thr, "Thread", _FailThread)
+    monkeypatch.setattr(populate, "_streams", {})
+    with pytest.raises(RuntimeError, match="thread limit"):
+        populate.start_populate([str(f)], log=lambda _m: None)
+    assert populate._streams == {}
+
+    arrs = {"a": mx.zeros((1, 1, 2, 3), dtype=mx.float16)}
+    shapes = {"a": (3, 2, 1, 1), "untrimmed": (2, 3, 4, 5)}
+    assert strip_ggml_4d_padding(arrs, shapes) == 1
+    assert shapes["a"] == (3, 2)
+    assert shapes["untrimmed"] == (2, 3, 4, 5)
+    assert isinstance(shapes["untrimmed"], tuple)
+
     # 2. streamed_table_ranges disables arch hold rule when keep is given.
     shard = str(tmp_path / "m.gguf")
     monkeypatch.setattr("gmlx.load.headerscan.scan_gguf", lambda p, array_limit=0: SimpleNamespace(

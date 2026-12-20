@@ -247,10 +247,6 @@ class _Gemma4Loop(LayerLoop):
         first = trunk.first_kv_shared_layer_idx
         ple = carry.get("per_layer_inputs")
         want_dim = int(getattr(trunk, "hidden_size_per_layer_input", 0) or 0)
-        if want_dim and ple is None and h.shape[1] > 0:
-            raise ClusterProtocolError(
-                f"a Gemma 4 forward for layers {start}-{end} requires per_layer_inputs"
-            )
         if ple is not None:
             if ple.ndim == 4 and ple.shape[2] != end - start:
                 # A coordinator of another build sends every layer's.
@@ -1507,11 +1503,12 @@ class _DeepseekV41Loop(_WideLoop):
         engrams = [trunk.layers[i] for i in range(start, end)
                    if getattr(trunk.layers[i], "engram", None) is not None]
         if engrams and h.shape[1] > 0 and row_ids is None:
+            has_hash = getattr(trunk, "engram_hash", None) is not None
             has_table = (
                 getattr(trunk, "engram_embed", None) is not None
                 or any(getattr(layer.engram, "embed", None) is not None for layer in engrams)
             )
-            if has_table:
+            if has_hash and has_table:
                 raise ClusterProtocolError(
                     f"a DeepSeek-V4.1 forward for layers {start}-{end} requires engram_ids"
                 )

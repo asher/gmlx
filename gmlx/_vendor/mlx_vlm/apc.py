@@ -3791,15 +3791,15 @@ class APCManager:
         self._prefill_reserve_bytes = self.memory_plan.observe_cache(
             prompt_cache, len(token_tuple), live_bytes=size
         )
-        if self.disk is not None:
+        # gmlx: remote cluster stand-ins cannot spill to disk.
+        has_remote = any(getattr(c, "cluster_remote", False) for c in prompt_cache)
+        if self.disk is not None and not has_remote:
             self.disk.flush()
         retain = (
             self._exact_cache_max > 0
             and size <= self.memory_max_bytes
             and self._make_room(size, retain_bytes=size)
         )
-        # gmlx: remote cluster stand-ins cannot spill to disk.
-        has_remote = any(getattr(c, "cluster_remote", False) for c in prompt_cache)
         if not retain:
             self._make_room()
             with self.lock:

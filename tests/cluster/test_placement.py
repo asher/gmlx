@@ -1003,3 +1003,41 @@ def test_plan_split_orders_respect_per_peer_overhead_and_prefill_only_profile():
     )
     assert plan_pref.kind == "split"
     assert plan_pref.cuts == (1,)
+
+
+def test_node_overhead_uses_peer_ram_working_set_cap(monkeypatch):
+    """_node_overhead derives peer_cap from Offer.ram_bytes working set rather
+    than remaining room_bytes, so busy large-RAM peers are not underpriced."""
+    from types import SimpleNamespace
+
+    from gmlx.serve import capacity
+
+    seen_caps: list = []
+
+    def spy_transient(heads, depth, *, decl=None, kv_fp16=False, rows=1,
+                      cap=None, nax=None):
+        seen_caps.append(cap)
+        return 1024.0
+
+    monkeypatch.setattr(capacity, "_transient_bytes", spy_transient)
+    monkeypatch.setattr("gmlx.load.headerscan.scan_gguf", lambda _p, array_limit=0: SimpleNamespace(
+        kv={"general.architecture": "llama"},
+        tensors=[SimpleNamespace(name="blk.0.attn_q.weight", nbytes=1024,
+                                 shape=(8, 8))],
+    ))
+    monkeypatch.setattr("gmlx.commands.tool_preflight._shards", lambda p: [p])
+    monkeypatch.setattr("gmlx.stream.table_pread.deferred_tables", lambda *a, **k: {})
+    spec = ClusterSpec(n_layers=1, cuts=())
+    priced = ({"model_type": "llama", "num_hidden_layers": 1,
+               "num_attention_heads": 8}, [(None, 1024.0)], 8, True)
+    costs = placement.layer_costs_of("/m.gguf", spec, ctx=4096, width=1, priced=priced)
+    assert costs.overhead_for is not None
+    # Busy 128 GiB peer offering only 20 GiB remaining room:
+    offer = placement.peer_offer("studio", {"offer_bytes": 20 << 30,
+                                            "ram": 128 << 30,
+                                            "chip": "Apple M4 Max"})
+    assert offer is not None and offer.ram_bytes == (128 << 30)
+    seen_caps.clear()
+    costs.overhead_for(offer)
+    want_cap = max(2e9, 0.05 * capacity.working_set_for_ram(float(128 << 30)))
+    assert seen_caps == [pytest.approx(want_cap)]

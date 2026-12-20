@@ -376,9 +376,7 @@ class ClusterHome:
                     or (rec.host is not None and not isinstance(rec.host, str))
                     or (rec.port is not None
                         and (isinstance(rec.port, bool) or not isinstance(rec.port, int)))
-                    or isinstance(rec.paired_at, bool)
-                    or not isinstance(rec.paired_at, (int, float))
-                    or not math.isfinite(rec.paired_at)
+                    or not _is_finite_num(rec.paired_at)
                     or (rec.http_url is not None and not isinstance(rec.http_url, str))
                     or not isinstance(rec.extra, dict)):
                 raise PairingError(f"{self.peers_path}: a peer entry has invalid field types")
@@ -532,8 +530,7 @@ class ClusterHome:
             return None
         pid, expires = doc.get("pid"), doc.get("expires")
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 \
-                or isinstance(expires, bool) or not isinstance(expires, (int, float)) \
-                or not math.isfinite(expires):
+                or not _is_finite_num(expires):
             return None
         if expires + PORT_HOLD_GRACE_S < time.time() or not _alive(pid):
             return None
@@ -747,6 +744,17 @@ def _settled(doc: dict) -> bool:
     return "paired" in doc or "error" in doc
 
 
+def _is_finite_num(v) -> bool:
+    """Whether ``v`` is a finite int or float (excluding bool and huge ints
+    that overflow float conversion)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
+
+
 def _pending_doc(doc) -> dict | None:
     """A pending document of the written form, ``expires`` and any
     ``claimed`` floats, or None."""
@@ -754,8 +762,6 @@ def _pending_doc(doc) -> dict | None:
             or not _HEX64.fullmatch(doc["key"]):
         return None
     times = {k: doc[k] for k in ("expires", "claimed") if k in doc}
-    if "expires" not in times or any(
-            isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
-            for v in times.values()):
+    if "expires" not in times or any(not _is_finite_num(v) for v in times.values()):
         return None
     return {**doc, **{k: float(v) for k, v in times.items()}}

@@ -2561,20 +2561,31 @@ def test_push_verify_only_no_double_count_symlink_tidy_takeover_claim_and_sweep(
     p.rx._release(new_s, k_res)
     assert p.rx._in_flight(third_s, dev, False) == 0
 
-    # Wrong-size existing file in folder fails _precheck_existing before _claim.
+    # Wrong-size, same-size identity mismatch, and partial pre-existing shard
+    # all fail _precheck_existing before _claim hangs up an older link.
     (p.folder / "existing.gguf").write_bytes(b"short")
     with pytest.raises(push.PushError, match="is another file"):
-        p.rx._precheck_existing(str(p.folder), [push.FileSpec("existing.gguf", 999)])
+        p.rx._precheck_existing(str(p.folder), "0" * 64,
+                                 [push.FileSpec("existing.gguf", 999)])
+    with pytest.raises(push.PushError, match="same size"):
+        p.rx._precheck_existing(str(p.folder), "f" * 64,
+                                 [push.FileSpec("existing.gguf", 5)])
+    with pytest.raises(push.PushError, match="was there before this push"):
+        p.rx._precheck_existing(str(p.folder), "f" * 64,
+                                 [push.FileSpec("existing.gguf", 5),
+                                  push.FileSpec("missing.gguf", 10)])
     (p.folder / "existing.gguf").unlink()
 
     # 5. _sweep keeps old sibling shard when sibling + record are fresh,
-    # and sweeps stale .push.json.tmp.
+    # sweeps stale .push.json.tmp, keeps fresh .push.json.tmp sibling groups,
+    # and unions groups when two records reference a shared .push.part.
     sw_dir = tmp_path / "sweep_siblings"
     sw_dir.mkdir()
     old_t = time.time() - push.PART_MAX_AGE_S - 120
     sh1_part = sw_dir / "multi-00001-of-00002.gguf.push.part"
     sh2_part = sw_dir / "multi-00002-of-00002.gguf.push.part"
     rec_f = sw_dir / "multi-00001-of-00002.gguf.push.json"
+    rec_tmp_f = sw_dir / "multi-00001-of-00002.gguf.push.json.tmp"
     tmp_f = sw_dir / "stale.gguf.push.json.tmp"
     sh1_part.write_bytes(b"a")
     sh2_part.write_bytes(b"b")
@@ -2583,12 +2594,34 @@ def test_push_verify_only_no_double_count_symlink_tidy_takeover_claim_and_sweep(
         "files": [{"name": "multi-00001-of-00002.gguf", "size": 10, "verified": 1, "crcs": [0]},
                   {"name": "multi-00002-of-00002.gguf", "size": 10, "verified": 1, "crcs": [0]}],
     }))
+    rec_tmp_f.write_text("{")
     tmp_f.write_text("{")
     os.utime(sh1_part, (old_t, old_t))
+    os.utime(rec_tmp_f, (old_t, old_t))
     os.utime(tmp_f, (old_t, old_t))
-    p.rx._sweep(str(sw_dir))
-    assert sh1_part.exists() and sh2_part.exists() and rec_f.exists()
+    # Two records referencing a shared part: record A is busy, record B is stale.
+    shared_part = sw_dir / "shared.gguf.push.part"
+    rec_a = sw_dir / "rec_a.gguf.push.json"
+    rec_b = sw_dir / "rec_b.gguf.push.json"
+    shared_part.write_bytes(b"s")
+    for rf in (rec_a, rec_b):
+        rf.write_text(json.dumps({
+            "identity": "1" * 64, "block": CHUNK,
+            "files": [{"name": "shared.gguf", "size": 10, "verified": 1, "crcs": [0]}],
+        }))
+        os.utime(rf, (old_t, old_t))
+    os.utime(shared_part, (old_t, old_t))
+    busy_key = (str(sw_dir), folded("rec_a.gguf"))
+    with p.rx._lock:
+        p.rx._busy[busy_key] = _Sess("holder")
+    try:
+        p.rx._sweep(str(sw_dir))
+    finally:
+        with p.rx._lock:
+            p.rx._busy.pop(busy_key, None)
+    assert sh1_part.exists() and sh2_part.exists() and rec_f.exists() and rec_tmp_f.exists()
     assert not tmp_f.exists()
+    assert shared_part.exists() and rec_a.exists()
 
     # 6. _embeddings_files recognizes uppercase .GGUF.
     up = tmp_path / "EMB.GGUF"

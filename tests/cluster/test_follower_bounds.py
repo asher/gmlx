@@ -2019,17 +2019,30 @@ def test_hop_ranges_enforces_per_row_bounds_and_missing_carries_fail_protocol():
                          row_keys=(101, 11))
     assert closed
 
-    # 2. Missing Gemma 4 per_layer_inputs raises ClusterProtocolError.
+    # 2. Gemma 4 allows omitted per_layer_inputs (valid for inputs_embeds with
+    # inputs=None and per_layer_inputs=None), while rejecting malformed shapes.
     g4 = contract.adapter_for("gemma4_text")
+    seen_pli: list = []
+
+    def _g4_layer(x, _mask, _cache, per_layer_input=None, shared_kv=None,
+                  offset=None, window=None, **_kw):
+        seen_pli.append(per_layer_input)
+        return x, shared_kv, offset
+
     g4_trunk = SimpleNamespace(
         hidden_size_per_layer_input=16,
         first_kv_shared_layer_idx=1,
+        window_size=None,
         config=SimpleNamespace(layer_types=["full_attention"]),
+        layers=[_g4_layer],
         previous_kvs=[None],
     )
+    h_g4 = mx.zeros((1, 2, 8), dtype=mx.float16)
+    g4.layers(g4_trunk, h_g4, None, 0, 1, {"full_attention": None}, {})
+    assert seen_pli == [None]
     with pytest.raises(ClusterProtocolError, match="per_layer_inputs"):
-        g4.layers(g4_trunk, mx.zeros((1, 2, 8), dtype=mx.float16), None, 0, 1,
-                  {"full_attention": None}, {})
+        g4.layers(g4_trunk, h_g4, None, 0, 1, {"full_attention": None},
+                  {"per_layer_inputs": mx.zeros((1, 2, 1, 8), dtype=mx.float16)})
 
     # 3. Missing HY4-Flash engram_ids/engram_live and rows_at raise ClusterProtocolError.
     hyf = contract.adapter_for("hy_v4_flash")
@@ -2049,11 +2062,14 @@ def test_hop_ranges_enforces_per_row_bounds_and_missing_carries_fail_protocol():
     with pytest.raises(ClusterProtocolError, match="rows_at"):
         hyf.layers(hyf_trunk2, mx.zeros((2, 1, 1, 8), dtype=mx.float16), [rot], 0, 1, None, {})
 
-    # 4. Missing DeepSeek-V4.1 engram_ids raises ClusterProtocolError.
+    # 4. Missing DeepSeek-V4.1 engram_ids raises ClusterProtocolError when
+    # engram_hash is present, and is allowed when engram_hash is None
+    # (engram_token_map=None).
     dsv41 = contract.adapter_for("deepseek_v41")
     dsv_trunk = SimpleNamespace(
         layers=[SimpleNamespace(engram=SimpleNamespace(embed=object()), engram_slot=0)],
         engram_embed=None,
+        engram_hash=object(),
     )
     with pytest.raises(ClusterProtocolError, match="engram_ids"):
         dsv41.layers(
@@ -2062,6 +2078,31 @@ def test_hop_ranges_enforces_per_row_bounds_and_missing_carries_fail_protocol():
             {"input_ids": mx.zeros((1, 2), dtype=mx.int32),
              "pre_mix": mx.zeros((1, 2, 4), dtype=mx.float32)},
         )
+
+    from gmlx.models.deepseek_v41 import model as dsv_mod
+
+    dsv_no_hash = dsv_mod.DeepseekV41Model.__new__(dsv_mod.DeepseekV41Model)
+    dsv_called: list[bool] = []
+
+    class _DsvLayer:
+        engram = SimpleNamespace(embed=object())
+        engram_slot = 0
+        attn_hc = SimpleNamespace(m1_fused_ok=lambda _h: False, wide_fused_ok=lambda _h: False)
+
+        def __call__(self, h, pre_mix, *_a, **_kw):
+            dsv_called.append(True)
+            return h, pre_mix
+
+    dsv_no_hash["layers"] = [_DsvLayer()]
+    dsv_no_hash.engram_embed = None
+    dsv_no_hash.engram_hash = None
+    dsv41.layers(
+        dsv_no_hash, mx.zeros((1, 2, 4, 8), dtype=mx.float16), None, 0, 1,
+        {"mask": None, "offset": 0},
+        {"input_ids": mx.zeros((1, 2), dtype=mx.int32),
+         "pre_mix": mx.zeros((1, 2, 4), dtype=mx.float32)},
+    )
+    assert dsv_called == [True]
 
 
 def test_host_admit_promote_live_before_layers_reply_meta_grid_copied_bytes_and_variant():
@@ -2173,3 +2214,138 @@ def test_host_admit_promote_live_before_layers_reply_meta_grid_copied_bytes_and_
     assert _variant(None, None, None) is None
     assert _variant(None, None, "") is not None
     assert _variant(None, None, "") != _variant(None, None, "memory")
+
+
+def test_copied_bytes_pooled_size4_subclasses_local_aux_live_pairing_overflow_ledger_bench_and_apc(
+        tmp_path, monkeypatch):
+    """Verify follow-up fixes: _copied_bytes pooled ArraysCache(size=4) extra
+    slots and subclass guards, held.live after local_aux, pairing 10**400
+    OverflowError handling, ledger _csv_cell / fdopen safety, bench shared wait
+    deadline, and disk-APC skipping disk.flush() for remote stand-ins."""
+    import json
+    import os
+    from types import SimpleNamespace
+
+    from gmlx._vendor.mlx_vlm.apc import APCManager
+    from gmlx.cache import kv_cache as kc
+    from gmlx.cluster import bench as B, ledger as L, pairing as pair_mod
+    from gmlx.cluster.host import SegmentHost, _Held, _copied_bytes
+
+    # 1. _copied_bytes includes unpooled tail slots on pooled ArraysCache(size=4)
+    # and returns None for subclasses overriding extract / prefix_cache_snapshot.
+    ac4 = kc.ArraysCache(size=4, left_padding=[0])
+    ac4[0] = mx.zeros((1, 4, 8), dtype=mx.float16)
+    ac4[1] = mx.zeros((1, 4, 8), dtype=mx.float16)
+    extra2 = mx.zeros((1, 2, 8), dtype=mx.float16)
+    extra3 = mx.zeros((1, 3, 8), dtype=mx.float16)
+    ac4.cache[2] = extra2
+    ac4.cache[3] = extra3
+    ac4._pool = [mx.zeros((4, 4, 8), dtype=mx.float16),
+                 mx.zeros((4, 4, 8), dtype=mx.float16)]
+    ac4._slots = [0]
+    expected_ac4 = (2 * (4 * 8 * 2) + extra2.nbytes + extra3.nbytes
+                    + ac4.left_padding.nbytes)
+    assert _copied_bytes(ac4) == expected_ac4
+
+    class _SubKV(kc.KVCache):
+        def prefix_cache_snapshot(self):
+            return super().prefix_cache_snapshot()
+
+    sub_kv = _SubKV()
+    assert _copied_bytes(sub_kv) is None
+
+    class _SubBatchKV(kc.BatchKVCache):
+        def extract(self, idx):
+            return super().extract(idx)
+
+    sub_bk = _SubBatchKV([0])
+    sub_bk.update_and_fetch(mx.zeros((1, 2, 4, 8), dtype=mx.float16),
+                            mx.zeros((1, 2, 4, 8), dtype=mx.float16))
+    assert _copied_bytes(sub_bk) is None
+
+    # 2. _forward leaves held.live False if local_aux raises before layers().
+    held = _Held([kc.KVCache()], live=False, rows=1)
+    h = object.__new__(SegmentHost)
+    h.spec = SimpleNamespace(start=0, end=1, kv_bytes=1 << 30, kv_rates=None)
+    h.model = object()
+    h.dims = (8, None)
+    h.kv_width = 8
+    h.live_bytes = 0
+    h.cache_bytes = 0
+    h.headroom = lambda: 1 << 30
+    h._forward_transient = lambda _h, _held: 0
+    h._cluster_spec = lambda _t: SimpleNamespace(hidden_rank=3, carry_roles=())
+    h.held = {1: held}
+    h.adapter = SimpleNamespace(
+        trunk_of=lambda m: m,
+        local_aux=lambda *a, **k: (_ for _ in ()).throw(ValueError("bad aux")),
+        layers=lambda *a, **k: (_ for _ in ()).throw(AssertionError("layers ran")),
+    )
+    step = P.Tensor.from_mx(mx.zeros((1, 1, 8), dtype=mx.float16), P.ROLE_HIDDEN)
+    with pytest.raises(ValueError, match="bad aux"):
+        h._forward(1, [step], 0)
+    assert held.live is False
+
+    # 3. pairing.py rejects huge JSON integers (10**400) without OverflowError.
+    home = pair_mod.ClusterHome(tmp_path / "pair_overflow")
+    with pytest.raises(pair_mod.PairingError, match="invalid field types"):
+        home._parse_peers({"peers": [{
+            "node_id": "a" * 32, "name": "beta", "key": "0" * 64,
+            "paired_at": 10**400,
+        }]})
+    hold_p = home.port_hold_file(9123)
+    hold_p.parent.mkdir(parents=True, exist_ok=True)
+    hold_p.write_text(json.dumps({"port": 9123, "pid": os.getpid(), "expires": 10**400}))
+    assert home.pairing_holds(9123) is None
+    assert pair_mod._pending_doc({"key": "a" * 64, "expires": 10**400}) is None
+    assert pair_mod._pending_doc({"key": "a" * 64, "expires": 1.0,
+                                  "claimed": 10**400}) is None
+
+    # 4. ledger._csv_cell quotes leading space/newline formulas, keeps plain -42.
+    assert L._csv_cell(" =CMD()") == "' =CMD()"
+    assert L._csv_cell("\n=CMD()") == "'\n=CMD()"
+    assert L._csv_cell("-cmd") == "'-cmd"
+    assert L._csv_cell("-42") == "-42"
+    assert L._csv_cell(" -42") == "' -42"
+
+    # 5. bench.run_arm shares one deadline across initial send and post-settle re-confirm.
+    seen_deadlines: list = []
+
+    class _SpyPinner(B._Pinner):
+        def send(self, pin, extra=None, *, deadline=None):
+            seen_deadlines.append(deadline)
+            if len(seen_deadlines) == 1:
+                self.unsure = True
+                self.sent_state = B._pin_state(pin, extra)
+                raise B.BenchError("lost reply")
+            return {"pin": pin, "busy": False}
+
+        def settle(self):
+            self.unsure = False
+            self.last_state = self.sent_state
+            return None
+
+    fake_api = SimpleNamespace(
+        complete=lambda *a, **k: {"ttft_s": 0.01, "prompt_tokens": 4,
+                                  "completion_tokens": 2, "prefill_tok_s": 100.0,
+                                  "decode_tok_s": 50.0},
+        get=lambda path: {"seq": 1, "entries": []} if "ledger" in path else {},
+    )
+    pinner = _SpyPinner(fake_api, "m", None, wait=15.0, say=lambda _s: None)
+    arm = B.Arm("cut2", nodes=("alpha", "beta"), cuts=(2,), prompt_tokens=16)
+    B.run_arm(fake_api, "m", "m.gguf", arm, max_tokens=2, repeat=1, pinner=pinner)
+    assert len(seen_deadlines) == 2
+    assert seen_deadlines[0] is not None and seen_deadlines[0] == seen_deadlines[1]
+
+    # 6. APCManager.store_exact_cache skips disk.flush() for remote caches.
+    flushed: list[bool] = []
+    mgr = APCManager(num_blocks=0)
+    mgr._exact_cache_max = 0
+    mgr.exact_cache_min_tokens = 1
+    mgr.disk = SimpleNamespace(
+        flush=lambda: flushed.append(True),
+        save_exact_cache=lambda *a, **k: True,
+    )
+    remote = SimpleNamespace(cluster_remote=True, nbytes=1024)
+    assert mgr.store_exact_cache([1, 2, 3], [remote]) is False
+    assert flushed == []

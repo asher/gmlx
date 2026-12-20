@@ -459,16 +459,16 @@ class _Pinner:
         self.unsure = False
         return got
 
-    def send(self, pin, extra=None) -> dict:
+    def send(self, pin, extra=None, *, deadline: float | None = None) -> dict:
         """Set ``pin`` and send it again while the model is busy, for at
-        most ``wait`` seconds. ApiError 409 with the server's pin when
-        another client changed it."""
+        most ``wait`` seconds (or until ``deadline`` when given). ApiError 409
+        with the server's pin when another client changed it."""
+        until = time.monotonic() + self.wait if deadline is None else deadline
         got = self._post(pin, extra)
         raw_pin = got.get("pin")
         self.last = _pin_of(raw_pin)
         self.last_state = _pin_state(raw_pin, extra)
         self.moved = True
-        until = time.monotonic() + self.wait
         while got.get("busy") and time.monotonic() < until:
             time.sleep(_RETRY_S)
             got = self._post(pin, extra)
@@ -609,8 +609,9 @@ def run_arm(api, model: str, file: str, arm: Arm, *, max_tokens: int, repeat: in
         pin = {"nodes": list(arm.nodes), "cuts": list(arm.cuts)}
         extra = {"learn": False, "bench": True}
         want_state = _pin_state(pin, extra)
+        deadline = time.monotonic() + pinner.wait
         try:
-            got = pinner.send(pin, extra)
+            got = pinner.send(pin, extra, deadline=deadline)
         except ApiError as e:
             now = _changed(e)
             if now is None:
@@ -628,9 +629,10 @@ def run_arm(api, model: str, file: str, arm: Arm, *, max_tokens: int, repeat: in
             if pinner.last_state != want_state:
                 raise
             # Re-confirm with an idempotent pin POST so busy: True is not
-            # dropped when the lost reply was a busy retry.
+            # dropped when the lost reply was a busy retry, sharing the
+            # original wait deadline.
             try:
-                got = pinner.send(pin, extra)
+                got = pinner.send(pin, extra, deadline=deadline)
             except ApiError as e:
                 now = _changed(e)
                 if now is None:

@@ -394,7 +394,8 @@ def strip_ggml_4d_padding(arrays: dict, shapes: dict) -> int:
             trimmed = list(sh)
             while len(trimmed) > 1 and trimmed[-1] == 1:
                 trimmed.pop()
-            shapes[name] = trimmed
+            if len(trimmed) < len(sh):
+                shapes[name] = type(sh)(trimmed) if isinstance(sh, tuple) else trimmed
     return changed
 
 

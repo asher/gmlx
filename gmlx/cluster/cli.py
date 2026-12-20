@@ -11,8 +11,8 @@ from gmlx.textfmt import plural_s as _s
 
 ACTIONS = ("status", "pair", "remove", "plan", "bench", "push")
 _ACTION_DESC = {
-    "status": "show this Mac's cluster settings and its paired Macs",
-    "pair": "print a pairing code, or pair with the Mac that printed one",
+    "status": "show this Mac's cluster settings and its paired Macs (experimental)",
+    "pair": "print a pairing code, or pair with the Mac that printed one (experimental)",
     "remove": "forget a paired Mac",
     "plan": "show which layers of a model go to which Mac, and why",
     "bench": "measure a split model on the running server, and save its profile",
@@ -720,13 +720,15 @@ def _offer_handed(lst, home, ccfg, name: str, port: int):
     wanted = [h for h, _ in targets]
     bound = _running_listener_addresses(port)
     if bound is not None:
-        wanted_non_lo = [h for h in wanted if h != "127.0.0.1"]
-        bound_non_lo = [h for h in bound if h != "127.0.0.1"]
+        wanted_non_lo = [h for h in wanted if not _loopback(h)]
+        bound_non_lo = [h for h in bound if not _loopback(h)]
         if wanted_non_lo and not (set(wanted_non_lo) & set(bound_non_lo)):
+            where = ("the Thunderbolt Bridge" if ccfg.bind == "thunderbolt"
+                     else f"the configured cluster interface ({ccfg.bind})")
             print(
                 f"warning: the running gmlx serve listener on port {port} is bound to "
                 f"{', '.join(bound) or 'no address'}, not {', '.join(wanted_non_lo)}. "
-                "Restart `gmlx serve` so it listens on the Thunderbolt Bridge.",
+                f"Restart `gmlx serve` so it listens on {where}.",
                 file=sys.stderr, flush=True,
             )
             return None
@@ -958,7 +960,7 @@ def _wait(a, home, ccfg) -> int:
 def _cmd_pair(argv, prog: str) -> int:
     ap = argparse.ArgumentParser(
         prog=prog, description="Without CODE, print a pairing code and wait for the other "
-                               "Mac. With CODE, pair with the Mac that printed it.")
+                               "Mac. With CODE, pair with the Mac that printed it (experimental).")
     ap.add_argument("code", nargs="?", default=None, metavar="CODE",
                     help="The code `gmlx cluster pair` printed on the other Mac. Give - "
                          "to type it at a prompt, or to read it from stdin, so the "
@@ -1656,7 +1658,14 @@ def _cmd_bench(argv, prog: str) -> int:
                        for n in nodes_doc.values()):
                 raise BenchError("no arm succeeded with decode node measurements, so the "
                                  "existing profile was left unchanged")
-            doc["meta"]["profile"] = str(profiles.save_bench(home, identity, pdoc))
+            peer_ids = {
+                name: row["node_id"]
+                for name, row in (doc["meta"].get("links") or {}).items()
+                if isinstance(row, dict) and row.get("node_id")
+            }
+            doc["meta"]["profile"] = str(
+                profiles.save_bench(home, identity, pdoc, peer_ids=peer_ids)
+            )
         except (BenchError, PairingError, OSError, ValueError) as e:
             print(f"error: the profile was not saved: {e}", file=sys.stderr)
             rc = 1
