@@ -57,7 +57,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         required=True,
         metavar="PATH",
         help=(
-            "Training prompts JSONL path; rows may include optional "
+            "Training prompts JSONL path. Rows may include optional "
             "'split': 'train' or 'eval'."
         ),
     )
@@ -86,7 +86,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="CMD",
         help=(
             "Command string for a persistent JSONL reward worker subprocess "
-            "(parsed with shlex.split, shell=False, pre-spawned before model load)."
+            "(parsed like a shell command, run directly without a shell, "
+            "started before model load)."
         ),
     )
     p.add_argument(
@@ -109,7 +110,10 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         "--adapter-out",
         required=True,
         metavar="PATH",
-        help="Output path for the exported .gguf LoRA adapter (probed before load).",
+        help=(
+            "Output path for the exported .gguf LoRA adapter "
+            "(checked for writability before loading the model)."
+        ),
     )
     p.add_argument(
         "--algo",
@@ -129,7 +133,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         type=int,
         default=4,
         metavar="N",
-        help="Unique prompts sampled per RL step (default: 4).",
+        help="Prompt slots per RL step, cycling sequentially through --prompts (default: 4).",
     )
     p.add_argument(
         "--group-size",
@@ -144,7 +148,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help=(
-            "Maximum concurrent decode rows during rollouts; prefill always "
+            "Maximum concurrent decode rows during rollouts. Prefill always "
             "runs one row at a time (default: device decode batch, usually 8)."
         ),
     )
@@ -177,8 +181,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         choices=("mask", "soft_penalty", "keep"),
         default="mask",
         help=(
-            "Handling for length-truncated completions: mask, soft_penalty, "
-            "or keep (default: mask)."
+            "Handling for overlong completions: mask (drop truncated), "
+            "soft_penalty (penalize valid replies near the cap), or keep "
+            "(default: mask)."
         ),
     )
     p.add_argument(
@@ -213,7 +218,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=0.0,
         metavar="F",
         help=(
-            "Schulman k3 KL penalty weight against the frozen base policy; "
+            "Schulman k3 KL penalty weight against the frozen base policy. "
             "0.0 skips the reference forward pass (default: 0.0)."
         ),
     )
@@ -223,7 +228,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=2.0,
         metavar="F",
         help=(
-            "Truncated importance sampling cap for policy-gradient terms; "
+            "Truncated importance sampling cap for policy-gradient terms. "
             "0 disables TIS (default: 2.0)."
         ),
     )
@@ -279,7 +284,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         "--rslora",
         action="store_true",
         default=False,
-        help="Use alpha / sqrt(rank) scaling; incompatible with --scale (default: off).",
+        help="Use alpha / sqrt(rank) scaling. Incompatible with --scale (default: off).",
     )
     p.add_argument(
         "--learning-rate",
@@ -293,7 +298,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         metavar="F",
-        help="LoRA+ learning-rate multiplier for lora_b leaves (default: 1.0).",
+        help="LoRA+ learning-rate multiplier on lora_b weights relative to lora_a (default: 1.0).",
     )
     p.add_argument(
         "--warmup",
@@ -314,7 +319,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         metavar="F",
-        help="Global L2 gradient-norm clip; 0 disables clipping (default: 1.0).",
+        help="Global L2 gradient-norm clip. 0 disables clipping (default: 1.0).",
     )
     p.add_argument(
         "--num-layers",
@@ -329,8 +334,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=LORA_KEYS,
         metavar="LIST",
         help=(
-            "Comma-separated linear module suffixes to adapt; output head "
-            "keys are refused (default: all dense attention and MLP projections)."
+            "Comma-separated layer-relative module paths to adapt, such as "
+            "self_attn.q_proj,mlp.down_proj. Output head keys are refused "
+            "(default: self_attn.{q,k,v,o}_proj and mlp.{gate,up,down}_proj)."
         ),
     )
     p.add_argument(
@@ -339,7 +345,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=True,
         help=(
             "Enable per-layer activation checkpointing during backward. "
-            "Models declaring _gmlx_checkpoint_refusal are refused even with "
+            "Unsupported architectures are refused even with "
             "--no-grad-checkpoint (default: on)."
         ),
     )
@@ -349,8 +355,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=None,
         metavar="BITS",
         help=(
-            "Optional uniform rollout KV cache quantization bits; unsupported "
-            "stacks fall back to fp16 or refuse (default: None)."
+            "Optional uniform affine rollout KV cache quantization bits "
+            "(2, 3, 4, 6, or 8, group size 64). Unsupported stacks fall back "
+            "to fp16 or refuse (default: None)."
         ),
     )
     p.add_argument(
@@ -373,7 +380,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help=(
-            "Treat each row's 'prompt' text as already templated; refuses "
+            "Treat each row's 'prompt' text as already templated. Refuses "
             "'messages' rows, --system-prompt, and --thinking (default: off)."
         ),
     )
@@ -389,7 +396,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default="./rl-ckpt",
         metavar="DIR",
         help=(
-            "Checkpoint directory; refuses existing checkpoints unless --resume "
+            "Checkpoint directory. Refuses existing checkpoints unless --resume "
             "is passed (default: ./rl-ckpt)."
         ),
     )
@@ -417,7 +424,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         type=int,
         default=0,
         metavar="N",
-        help="Master seed driving deterministic per-row rollout seeds (default: 0).",
+        help="Master seed driving deterministic per-row rollouts and LoRA initialization (default: 0).",
     )
     p.add_argument(
         "--cache-limit-gb",
@@ -437,7 +444,10 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         type=int,
         default=512,
         metavar="N",
-        help="Row chunk size for the chunked LM head projection (default: 512).",
+        help=(
+            "Row chunk size for the chunked LM head projection. Larger chunks "
+            "use more temporary logit memory (default: 512)."
+        ),
     )
     p.add_argument(
         "--strict-gap-guard",

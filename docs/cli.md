@@ -37,7 +37,7 @@ gmlx help serve       # the same as gmlx serve --help
 | Media | [`gmlx video`](#gmlx-video) | Generate video clips with sound from MiniMax-H3 recipes. |
 | Media | [`gmlx comfyui`](#gmlx-comfyui) | Put the gmlx node pack into ComfyUI, or remove it. |
 | Training | [`gmlx train`](#gmlx-train) | Train a LoRA adapter on a GGUF base. |
-| Training | [`gmlx rl`](#gmlx-rl) | Train a LoRA adapter with RLVR over a resident GGUF base. |
+| Training | [`gmlx rl`](#gmlx-rl) | Train a LoRA adapter with verifiable-reward RL (RLVR) over a resident GGUF base. |
 | Training | [`gmlx distill`](#gmlx-distill) | Distill a teacher GGUF into a student adapter offline. |
 | Training | [`gmlx capture`](#gmlx-capture) | Record the residual stream after each block over sets of prompts. |
 | Training | [`gmlx kld`](#gmlx-kld) | Measure the KL divergence of a GGUF from a reference GGUF over a text. |
@@ -1133,17 +1133,17 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--adapter-out PATH` | Required | Write the exported GGUF LoRA adapter here. |
 | `--algo NAME` | `dr_grpo` | Select `dr_grpo`, `grpo`, or `dapo`. |
 | `--steps N` | `100` | Run this many RL training steps. |
-| `--prompts-per-step N` | `4` | Sample this many unique prompts per step. |
+| `--prompts-per-step N` | `4` | Take this many prompt slots per step, cycling sequentially through `--prompts`. |
 | `--group-size N` | `8` | Generate this many rollout completions per prompt. |
 | `--rollout-batch-size N` | Device default | Cap concurrent decode rows during rollouts (prefill stays 1 row). |
 | `--micro-batch N` | `1` | Accumulate this many right-padded trajectories per forward/backward chunk. |
 | `--mu-steps N` | `1` | Perform this many optimizer updates per rollout batch. |
 | `--max-completion-tokens N` | `1024` | Cap generated tokens per completion. |
-| `--overlong POLICY` | `mask` | Handle truncated completions with `mask`, `soft_penalty`, or `keep`. |
+| `--overlong POLICY` | `mask` | Handle overlong completions with `mask` (drop truncated), `soft_penalty` (penalize valid replies near the cap), or `keep`. |
 | `--overlong-buffer N` | `256` | Ramp `soft_penalty` linearly over this many tokens at the cap. |
 | `--overlong-max-penalty F` | `1.0` | Subtract at most this penalty under `soft_penalty`. |
 | `--norm-adv` / `--no-norm-adv` | Off for `dr_grpo`, on otherwise | Divide group advantages by group standard deviation. |
-| `--kl-beta F` | `0.0` | Weight Schulman k3 KL against the frozen base (`0.0` skips ref pass). |
+| `--kl-beta F` | `0.0` | Weight Schulman k3 KL against the frozen base (`0.0` skips reference pass). |
 | `--tis-cap F` | `2.0` | Cap truncated importance sampling weights (`0` disables). |
 | `--clip-low F` | `0.2` | Lower PPO/DAPO ratio clip bound in `(0, 1)`. |
 | `--clip-high F` | `0.28` | Upper PPO/DAPO ratio clip bound above `0`. |
@@ -1153,15 +1153,15 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--scale F` | None | Set the raw LoRA multiplier (not with `--lora-alpha` or `--rslora`). |
 | `--rslora` | Off | Use `alpha / sqrt(rank)` scaling instead of `alpha / rank`. |
 | `--learning-rate F` | `1e-4` | Set the base AdamW learning rate. |
-| `--lora-plus-ratio F` | `1.0` | Multiply the learning rate on `lora_b` leaves for LoRA+. |
+| `--lora-plus-ratio F` | `1.0` | Multiply the learning rate on `lora_b` weights relative to `lora_a` (LoRA+). |
 | `--warmup F` | `0.05` | Warm up linearly for this fraction of `steps * mu_steps`. |
 | `--weight-decay F` | `0.0` | Set AdamW weight decay. |
 | `--grad-clip F` | `1.0` | Clip global L2 gradient norm at this value (`0` disables). |
 | `--num-layers N` | All layers | Adapt only this many top decoder layers. |
-| `--keys LIST` | All dense linear keys | Comma-separated module suffixes to adapt (head keys refused). |
-| `--grad-checkpoint` | On | Recompute decoder-layer activations during Stage 2 backward. |
-| `--no-grad-checkpoint` | Off | Keep activations in memory during backward (`_gmlx_checkpoint_refusal` models are still refused). |
-| `--kv-bits BITS` | None | Quantize rollout KV cache with uniform affine quantization. |
+| `--keys LIST` | The 7 standard attention and MLP paths | Comma-separated layer-relative module paths to adapt, such as `self_attn.q_proj,mlp.down_proj` (head keys refused). |
+| `--grad-checkpoint` | On | Recompute layer activations during backward to reduce memory use. |
+| `--no-grad-checkpoint` | Off | Keep layer activations in memory during backward (unsupported architectures are still refused). |
+| `--kv-bits BITS` | None | Quantize rollout KV cache with affine uniform quantization (`2`, `3`, `4`, `6`, or `8` bits, group size 64). |
 | `--system-prompt STR` | None | Prepend this system message before templated user prompts. |
 | `--thinking MODE` | Template default | Set thinking control to `on`, `off`, or `adaptive`. |
 | `--no-chat-template` | Off | Tokenize `prompt` text directly (refuses `messages`, system, thinking). |
@@ -1173,7 +1173,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--seed N` | `0` | Seed deterministic per-row rollouts and initialization. |
 | `--cache-limit-gb F` | Auto | Cap MLX's buffer cache at this many GB. |
 | `--force` | Off | Proceed past whole-machine memory preflight refusals. |
-| `--chunk N` | `512` | Set the row chunk size for the chunked LM head. |
+| `--chunk N` | `512` | Row chunk size for the chunked LM head (larger chunks use more logit memory). |
 | `--strict-gap-guard` | Off | Raise an error instead of warning on a rollout/learner logprob spike. |
 | `--hf-source ID` | None | Fall back to this HF repo or directory for tokenizer/config metadata. |
 
@@ -1506,7 +1506,7 @@ These verbs also use other codes:
 | `systemone` | 1 when the file, the request or the model was refused, or no server was reachable. |
 | `capture` | 1 when the model fails to load or the run fails, 2 when a flag, the model path, a prompt file or an adapter file is wrong. |
 | `kld` | 1 when a model or tokenizer fails to load, 2 when a flag, file or tokenizer match is wrong, the text is short, `TMPDIR` lacks space or a head cannot be scored. |
-| `rl` | 1 on a runtime, reward-worker or gap-guard failure, 2 on a flag, validation or memory-preflight refusal, 130 on graceful stop after the first Ctrl-C. |
+| `rl` | 1 on a runtime, verifier or gap-guard failure, 2 on a flag, validation or memory-preflight refusal, 130 on graceful stop after the first Ctrl-C. |
 | `doctor` | 1 when a check failed, 2 when the `--config` file does not exist. |
 | `image` | 1 on a refusal or runtime failure, 2 on a usage error, 130 on interrupt. |
 | `video` | 1 on a refusal or runtime failure, 2 on a usage error, 130 on interrupt. |
