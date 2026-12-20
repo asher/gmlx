@@ -411,8 +411,9 @@ def test_engram_layers_price_as_window_capped():
     geo = stack_geometry(model, model.make_cache())
     for idx in args.engram_layer_ids:
         assert geo[idx].window == args.sliding_window
+        assert geo[idx].pool == 0.0
     for idx in args.kv_source_layers:
-        assert geo[idx].window is None  # the pooled rows grow with context
+        assert geo[idx].pool > 0.0  # the pooled rows grow with context
 
 
 def test_prompt_cache_restore_rejects_a_changed_layout():

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from gmlx.tune.head import trunk_hidden  # noqa: F401
+
 from .format import read_json
 from .tokens import llamacpp_bos_default
 
@@ -106,9 +108,6 @@ def load_mlx_student(path: str, adapter_path: str | None = None,
     return model, cfg, tokenizer
 
 
-def trunk_hidden(model, inputs):
-    """Final-norm hidden states [B, T, d] for an mlx-lm style model."""
-    inner = getattr(model, "model", model)
-    return inner(inputs)
+
 
 

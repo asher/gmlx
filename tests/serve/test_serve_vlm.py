@@ -168,10 +168,12 @@ def test_a_build_with_no_placement_serves_its_tables_from_the_file(
     raw = _FakeVLMModel()
     monkeypatch.setattr(serving, "load_model",
                         lambda *a, **k: (raw, {}, tokenizer))
+    import gmlx.models.vlm_text_only as vlm_text_only
+
     monkeypatch.setattr(serving, "TextOnlyModel",
                         lambda raw, config=None: types.SimpleNamespace(config={}))
-    monkeypatch.setattr(serving, "_build_detokenizer", lambda backend: object())
-    monkeypatch.setattr(serving, "StoppingCriteria",
+    monkeypatch.setattr(vlm_text_only, "_build_detokenizer", lambda backend: object())
+    monkeypatch.setattr(vlm_text_only, "StoppingCriteria",
                         lambda eos, backend: object())
     model, _proc, _config = serving.load_serveable_model(
         "/m/llm.gguf", mmproj_path=mmproj, feeder_prefill=True,
@@ -232,11 +234,13 @@ def test_text_branch_does_not_touch_vlm_loader(fake_load_vlm_model, monkeypatch)
     monkeypatch.setattr(serving, "load_model",
                         lambda *a, **k: (_FakeVLMModel(), {}, tokenizer),
                         raising=True)
+    import gmlx.models.vlm_text_only as vlm_text_only
+
     monkeypatch.setattr(serving, "TextOnlyModel",
                         lambda raw, config=None: types.SimpleNamespace(config={}),
                         raising=True)
-    monkeypatch.setattr(serving, "_build_detokenizer", lambda backend: object())
-    monkeypatch.setattr(serving, "StoppingCriteria",
+    monkeypatch.setattr(vlm_text_only, "_build_detokenizer", lambda backend: object())
+    monkeypatch.setattr(vlm_text_only, "StoppingCriteria",
                         lambda eos, backend: object(), raising=True)
     serving.load_serveable_model("/m/plain.gguf")  # no mmproj
     assert calls == []  # the VLM loader was never invoked for a text GGUF

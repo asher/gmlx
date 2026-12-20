@@ -3,12 +3,14 @@ its tail, ALM chunk-likelihood matching, optional CE, and the log-domain
 rules that keep every case finite."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-import numpy as np
-
-if TYPE_CHECKING:
-    import mlx.core as mx
+from gmlx.tune.head import (  # noqa: F401
+    detached,
+    gather_positions,
+    surrogate,
+    trunk_surrogate,
+)
 
 from .cache import log1mexp
 from .constants import DEFAULT_KNOBS, LOG_FLOOR, NEG_INF
@@ -196,41 +198,6 @@ def loss_from_head_outputs(onpath, Q_slot, log_bm, batch: dict, *, knobs: dict, 
     return loss, aux
 
 
-def detached(x) -> "mx.array":
-    """A copy of x outside any function transformation. Arrays made inside
-    a grad trace stay referenced by the tape until the outer eval, so a
-    head pass that must free each chunk's logits works on a detached copy
-    (host round trip, tens of MB per batch)."""
-    import mlx.core as mx
-    if x.dtype == mx.bfloat16:
-        return mx.array(np.asarray(x.astype(mx.float32))).astype(mx.bfloat16)
-    return mx.array(np.asarray(x))
-
-
-def surrogate(loss_value, pairs):
-    """loss_value + sum_i <x_i, dx_i> with the inner products' values
-    removed: the result equals loss_value and its gradient with respect to
-    each x_i is the detached dx_i. This is how a head pass computed outside
-    the tape hands its cotangents to the trunk's autodiff."""
-    import mlx.core as mx
-    out = mx.stop_gradient(loss_value)
-    for x, dx in pairs:
-        if dx is None:
-            continue
-        ip = mx.sum(x.astype(mx.float32) * mx.stop_gradient(dx).astype(mx.float32))
-        out = out + ip - mx.stop_gradient(ip)
-    return out
-
-
-def gather_positions(hidden_btd, positions):
-    """Hidden states at the batch's compute positions: [N, d] from [B, T, d]
-    (position t of row b predicts token t+1; the last position has none)."""
-    import mlx.core as mx
-    B, T, d = hidden_btd.shape
-    h = hidden_btd[:, :-1, :].reshape(B * (T - 1), d)
-    return mx.take(h, positions, axis=0)
-
-
 def head_pass(hg, batch: dict, head: HeadSpec, *, group_of, G: int, Kp: int, log_bmask, knobs: dict,
               B: int, Tm1: int, C: int = 512, head_trainable: bool = True, params_static=None,
               want_grad: bool = True, detach_inputs: bool = True):
@@ -296,21 +263,6 @@ def head_pass(hg, batch: dict, head: HeadSpec, *, group_of, G: int, Kp: int, log
         dparams = None
     mx.eval(dh, *([] if dparams is None else [dparams]))
     return loss, aux, dh, dparams
-
-
-def trunk_surrogate(hidden_btd, positions, head: HeadSpec, loss_value, dh, dparams=None):
-    """Inside the trunk's transform: a scalar equal to loss_value whose
-    gradient is dh at the gathered hidden states and dparams at the head's
-    live parameters (read through head.current(), so under
-    nn.value_and_grad they are the traced arrays)."""
-    from mlx.utils import tree_flatten
-    hg = gather_positions(hidden_btd, positions)
-    pairs = [(hg, dh)]
-    if dparams is not None:
-        lp = dict(tree_flatten(head.current()))
-        for k, dpar in tree_flatten(dparams):
-            pairs.append((lp[k], dpar))
-    return surrogate(loss_value, pairs)
 
 
 def distill_loss(hidden_btd, batch: dict, head: HeadSpec, *, group_of, G: int, Kp: int,

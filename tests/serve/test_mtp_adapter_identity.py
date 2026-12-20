@@ -28,10 +28,11 @@ def _static():
 @pytest.fixture
 def serving(monkeypatch):
     pytest.importorskip("gmlx._vendor.mlx_vlm")
+    import gmlx.models.vlm_text_only as vlm_text_only
     import gmlx.serve.bridge_vlm as serving
     serving.clear_resolved_models()
-    monkeypatch.setattr(serving, "_build_detokenizer", lambda backend: object())
-    monkeypatch.setattr(serving, "StoppingCriteria", lambda eos, backend: object())
+    monkeypatch.setattr(vlm_text_only, "_build_detokenizer", lambda backend: object())
+    monkeypatch.setattr(vlm_text_only, "StoppingCriteria", lambda eos, backend: object())
     yield serving
     serving.clear_resolved_models()
 

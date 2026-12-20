@@ -337,10 +337,6 @@ def resolve_kv_quant_policy(stack, *, kv_bits, kv_group_size=64,
             f"kv_group_size {group} unsupported (choose from "
             f"{', '.join(map(str, VALID_GROUPS))})",
             bits, None, mode, stack)
-    if head_dim is not None and head_dim % group:
-        return _error(
-            f"head_dim {head_dim} not divisible by kv_group_size {group}",
-            bits, group, mode, stack)
     if value_bits is not None:
         return _error(
             "split key/value KV bits are unsupported",
@@ -368,6 +364,11 @@ def resolve_kv_quant_policy(stack, *, kv_bits, kv_group_size=64,
             no_kv_reason if (not can_quantize_kv and no_kv_reason)
             else "cache stack has no quantizable layers",
             bits, group, mode, stack, kinds)
+
+    if head_dim is not None and head_dim % group:
+        return _error(
+            f"head_dim {head_dim} not divisible by kv_group_size {group}",
+            bits, group, mode, stack)
 
     from gmlx.cache.kv_cache import kv_policy_flags
 

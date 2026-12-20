@@ -162,7 +162,7 @@ class SwitchLoRA(nn.Module):
             return base(x)
         a, b = self[f"{p}_a"], self[f"{p}_b"]
         rows = x.size // x.shape[-1]
-        if (_LORA_STACK and type(base) is _KQuantLinear
+        if (not self.training and _LORA_STACK and type(base) is _KQuantLinear
                 and x.dtype in (mx.float16, mx.bfloat16)
                 and rows <= self.EPILOGUE_MAX_ROWS):
             if a.dtype != x.dtype:
@@ -248,6 +248,7 @@ class SlotRoute:
     allowed and both stay None."""
 
     SORT_MIN_ROWS = 16
+    _gmlx_closable = True
 
     def __init__(self, slots: mx.array, count_live: bool = False):
         self.slots = slots.reshape(-1)

@@ -3768,7 +3768,8 @@ def install_lora_adapter(model: nn.Module, plan,
         q4.invalidate_verify_compile()
     for name in ("gmlx.models.inkling2.records",
                  "gmlx.models.hy_v4_flash.records",
-                 "gmlx.models.deepseek_v41.records"):
+                 "gmlx.models.deepseek_v41.records",
+                 "gmlx.models.muse_glimmer.records"):
         recs = sys.modules.get(name)
         if recs is not None:
             recs.invalidate()
