@@ -41,6 +41,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Unsloth Muse Glimmer GGUFs padded to 4 GGML dimensions (such as
+  `Muse-Glimmer-1.5-30B-Q8_0.gguf`) now load without shape errors.
 - Bound Metal sessions reopen cleanly when a thread switches its default GPU
   stream.
 - Auto buffer-cache sizing now excludes disk-offloaded lookup tables such as
