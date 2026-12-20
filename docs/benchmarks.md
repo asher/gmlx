@@ -19,6 +19,7 @@ in [a JSON file](benchmarks.json), and the
 - [Per-model detail](#per-model-detail)
 - [Qwen4-35B-A3B on M5 Ultra](#qwen4-35b-a3b-on-m5-ultra)
 - [DeepSeek-V4.1-Flash-1214 on M5 Ultra](#deepseek-v41-flash-1214-on-m5-ultra)
+- [Muse-Glimmer-1.5-30B on M5 Ultra](#muse-glimmer-15-30b-on-m5-ultra)
 - [Image generation](#image-generation)
 - [Serving measurements](#serving-measurements)
 - [KV cache fidelity](#kv-cache-fidelity)
@@ -603,6 +604,103 @@ lossless default DSpark in multi-stream batches.
 | c=2 DSpark (opt-in `--typical-accept 0.15`) | 128k | 82.3 (81.8-82.8) | 90.8 (90.5-91.0) | 1.82 |
 | c=3 DSpark (default, lossless) | 128k | 100.7 (99.4-101.9) | 105.1 (105.0-105.1) | 0.89 |
 | c=3 DSpark (opt-in `--typical-accept 0.15`) | 128k | 102.7 (100.8-104.7) | 109.2 (107.1-111.3) | 1.05 |
+
+## Muse-Glimmer-1.5-30B on M5 Ultra
+
+Two quants of Muse-Glimmer-1.5-30B (`NVFP4` and `Q8_0`) with the `Q4_K_M`
+DFlash 2 companion drafter were measured through the HTTP SSE API on an Apple
+M5 Ultra. Every cell lives in [benchmarks.json](benchmarks.json) under
+`muse_glimmer_15_30b_m5_ultra` and renders through
+`bench/plot-bench.py mode-matrix`.
+
+| Item | Setting |
+|---|---|
+| Hardware | Apple M5 Ultra with 256 GB of unified memory (Mac Studio). |
+| Builds | gmlx `0.5.13+1a28a8202`, mlx-kquant `0.6.1+ea0ce3f` and mlx `0.32.5`. |
+| Rounds | Two mirrored rounds (`NVFP4` then `Q8_0` in round 0, reversed in round 1), decode batch 16 (DFlash 2 up to 4 concurrent streams). |
+| Prompt corpus | Multi-turn `ultrachat_200k` histories with `Magicoder-Evol-Instruct-110K` coding turns through the chat template, EOS ignored. |
+| Sampling | Recommended (temperature 1.0, top-p 0.95, top-k 64, seed 1234) and greedy (temperature 0.0). |
+| Cold prefill | Single stream, `--no-prompt-cache`, no drafter, unique system nonce after a 1k warmup, greedy, 16 output tokens. |
+| Single-stream decode | Cold 1k plain (below 2048 window), warm 64k/128k plain (192 tok, n=4) and warm DFlash 2 (256, 192, 160 tok, rec n=10, greedy n=6). |
+| Batched decode | Cold 1k for plain (below 2048 window) and warm 64k and 128k, rec sampling. Plain c=8/c=16 (288 tok) and DFlash 2 c=2/c=4 (256 tok). |
+
+The overview chart compares cold prefill, single-stream plain and DFlash 2
+decode, batched plain decode at 8 and 16 streams and batched DFlash 2 decode
+at 2 and 4 streams across both quants and three context depths.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/perf/muse-glimmer-15-30b-m5-ultra-overview-dark.svg">
+  <img src="assets/perf/muse-glimmer-15-30b-m5-ultra-overview.svg" alt="Muse-Glimmer-1.5-30B NVFP4 vs Q8_0 on M5 Ultra overview across cold prefill, single-stream decode, and batched plain and DFlash 2 decode">
+</picture>
+
+### Muse-Glimmer-1.5-30B files
+
+| Role | Size | GGUF file | Source |
+|---|--:|---|---|
+| Base (`NVFP4`) | 15.2 GiB | `Muse-Glimmer-1.5-30B-NVFP4.gguf` | [HF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) |
+| Base (`Q8_0`) | 27.6 GiB | `Muse-Glimmer-1.5-30B-Q8_0.gguf` | [HF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) |
+| DFlash 2 drafter (`Q4_K_M`) | 1.8 GiB | `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | [HF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) |
+
+### Muse-Glimmer-1.5-30B cold prefill
+
+Median cold prefill tokens per second with prompt caching disabled (lowest and
+highest sample in parentheses) and median 128k time to first token.
+
+| Quant | Size | 1k (1,873-1,874 tok) | 64k (66,261-66,262 tok) | 128k (131,994-131,995 tok) | 128k TTFT |
+|---|--:|--:|--:|--:|--:|
+| NVFP4 | 15.2 GiB | 1891.9 (1889.9-1893.8) | 1915.4 (1913.9-1917.0) | 1640.6 (1640.5-1640.7) | 80.46 s |
+| Q8_0 | 27.6 GiB | 1755.8 (1755.6-1756.1) | 1850.8 (1850.5-1851.0) | 1590.6 (1590.5-1590.6) | 82.99 s |
+
+### Muse-Glimmer-1.5-30B single-stream decode
+
+Median decode tokens per second on a single stream (lowest and highest sample
+in parentheses) across plain decoding and the `Q4_K_M` DFlash 2 drafter
+(block size 16). Recommended sampling ran five coding prompts per round
+(n=10), and greedy ran three distinct coding prompts per round (n=6). On
+`Q8_0` plain `c=1`, samples at 64k and 128k spanned wider ranges (17.9-33.5
+and 22.2-31.4 tok/s) than at 1k (34.7-35.0 tok/s). On `Q8_0` DFlash 2 at
+128k, recommended sampling ranged from 85.0 to 333.4 tok/s across the ten
+samples (median 237.4 tok/s).
+
+| Quant | Depth | Plain rec | DFlash 2 rec | DFlash 2 greedy |
+|---|---|--:|--:|--:|
+| NVFP4 | 1k | 58.0 (57.5-58.5) | 166.9 (125.7-293.0) | 178.3 (141.4-229.7) |
+| NVFP4 | 64k | 54.9 (54.9-55.0) | 175.0 (130.5-247.7) | 142.8 (140.5-333.9) |
+| NVFP4 | 128k | 52.0 (52.0-52.1) | 166.9 (80.1-216.8) | 179.0 (112.5-414.2) |
+| Q8_0 | 1k | 34.8 (34.7-35.0) | 90.1 (73.4-153.8) | 125.3 (98.4-197.3) |
+| Q8_0 | 64k | 25.9 (17.9-33.5) | 101.7 (80.0-172.7) | 126.2 (113.1-213.9) |
+| Q8_0 | 128k | 29.3 (22.2-31.4) | 237.4 (85.0-333.4) | 109.3 (87.9-304.5) |
+
+### Muse-Glimmer-1.5-30B batched decode
+
+Aggregate decode tokens per second across all active streams during full
+overlap, using the settled window `(max(t_first)+0.5s, min(t_last)]` and
+1.0 s rolling peak metric (lowest and highest round in parentheses).
+
+Plain batched decode (no drafter, temperature 1.0, top-p 0.95, top-k 64, 288
+output tokens per stream):
+
+| Quant | Depth | c=8 settled | c=8 peak | c=16 settled | c=16 peak |
+|---|---|--:|--:|--:|--:|
+| NVFP4 | 1k | 367.2 (366.3-368.2) | 396.1 (396.1-396.1) | 640.4 (639.5-641.4) | 735.7 (727.6-743.8) |
+| NVFP4 | 64k | 286.9 (286.7-287.1) | 299.1 (299.1-299.1) | 438.2 (438.2-438.3) | 469.0 (469.0-469.0) |
+| NVFP4 | 128k | 227.2 (226.8-227.5) | 242.5 (242.5-242.5) | 313.8 (313.0-314.6) | 339.6 (339.6-339.7) |
+| Q8_0 | 1k | 236.4 (236.3-236.4) | 250.6 (250.6-250.6) | 437.5 (436.8-438.2) | 485.1 (485.1-485.1) |
+| Q8_0 | 64k | 201.1 (200.8-201.4) | 210.2 (210.2-210.3) | 331.5 (331.2-331.9) | 355.8 (355.7-355.8) |
+| Q8_0 | 128k | 170.2 (169.6-170.8) | 181.9 (177.9-185.9) | 255.2 (255.0-255.4) | 274.9 (274.9-274.9) |
+
+Batched DFlash 2 decode (`Q4_K_M` drafter, temperature 1.0, top-p 0.95,
+top-k 64, 256 output tokens per stream). The width-cap probe parks batched
+speculation to plain decode when a batch is slower than plain decode:
+
+| Quant | Depth | c=2 settled | c=2 peak | c=4 settled | c=4 peak |
+|---|---|--:|--:|--:|--:|
+| NVFP4 | 1k | 152.4 (148.6-156.2) | 183.2 (181.1-185.2) | 299.5 (293.3-305.7) | 331.4 (326.9-335.9) |
+| NVFP4 | 64k | 153.7 (153.5-153.9) | 221.6 (220.6-222.6) | 276.1 (276.0-276.3) | 312.7 (298.5-326.9) |
+| NVFP4 | 128k | 142.6 (142.6-142.7) | 201.4 (201.4-201.4) | 240.9 (233.3-248.5) | 290.4 (272.2-308.6) |
+| Q8_0 | 1k | 109.7 (108.6-110.8) | 138.6 (135.6-141.7) | 205.9 (204.8-207.1) | 250.4 (249.9-250.9) |
+| Q8_0 | 64k | 115.1 (112.8-117.4) | 163.9 (160.9-167.0) | 214.9 (211.9-217.9) | 275.2 (274.2-276.2) |
+| Q8_0 | 128k | 109.0 (108.8-109.1) | 154.8 (154.8-154.8) | 202.9 (201.7-204.2) | 253.5 (249.9-257.0) |
 
 ## Image generation
 

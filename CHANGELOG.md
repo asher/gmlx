@@ -28,7 +28,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - DeepSeek-V4.1 prefill, single-stream decode, batched decode (up to 8
   requests) and DSpark speculation run faster across prompt lengths.
 - Sampled speculative decoding adapts draft sharpness to target sampling
-  temperature across all drafter families.
+  temperature across all drafter families and runs faster on wide vocabularies
+  in `gmlx serve`, `gmlx chat`, and `gmlx run`.
 - A prompt that prefills while another model decodes takes less memory when
   free memory is short, and that decode runs slower then.
 - Muse Glimmer decode, long-context verify, and batched DFlash 2 speculative
@@ -40,6 +41,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Unsloth Muse Glimmer GGUFs padded to 4 GGML dimensions (such as
+  `Muse-Glimmer-1.5-30B-Q8_0.gguf`) now load without shape errors.
 - Bound Metal sessions reopen cleanly when a thread switches its default GPU
   stream.
 - Auto buffer-cache sizing now excludes disk-offloaded lookup tables such as

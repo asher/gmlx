@@ -1048,7 +1048,7 @@ def _qm_draw_panel(svg, t, box, title, subnote, quant_order, quants_data,
                             col, t["surface"], sw=1.4)
                 end_x = pkx
             elif pk is not None:
-                draw_marker(svg, vx, cy, 3.6 if compact else 4.2, "diamond",
+                draw_marker(svg, fx(pk), cy, 3.6 if compact else 4.2, "diamond",
                             col, t["surface"], sw=1.4)
             txt, txt_col, txt_w = (
                 label_fn(qname, dlbl, row, val, pk)

@@ -555,18 +555,44 @@ def test_records_capture_layers_skips_out_of_range(monkeypatch):
         pytest.skip("requires Metal GPU and mlx_kquant direct/bound replay ops")
 
     lm, _ = _build_lm(seed=59, sliding_window=12, dtype=mx.bfloat16)
-    prompt = mx.array([[1, 2, 3, 4, 5]], dtype=mx.int32)
+    prompt = mx.array([list(range(1, 13))], dtype=mx.int32)
     c_rec = lm.make_cache()
     c_eag = lm.make_cache()
     lm(prompt, cache=c_rec)
     lm(prompt, cache=c_eag)
     tok = mx.array([[7]], dtype=mx.int32)
-    # Warm records and check out-of-range capture index is skipped as in eager.
-    for _ in range(3):
-        _, caps_r = lm.model(tok, cache=c_rec, capture_layers=(0, 99))
+    # Warm records and check out-of-range capture index is skipped on both the
+    # record/learn path and the bound_call_chain path, matching eager.
+    before_chains = mg_rec.STATS["bound_chains"]
+    for _ in range(6):
+        h_r, caps_r = lm.model(tok, cache=c_rec, capture_layers=(0, 99))
         with monkeypatch.context() as mp:
             mp.setattr(mg_rec, "enabled", lambda: False)
-            _, caps_e = lm.model(tok, cache=c_eag, capture_layers=(0, 99))
-        mx.eval(*caps_r, *caps_e)
+            h_e, caps_e = lm.model(tok, cache=c_eag, capture_layers=(0, 99))
+        mx.eval(h_r, *caps_r, h_e, *caps_e)
         assert len(caps_r) == len(caps_e) == 1
         assert _max_err(caps_r[0], caps_e[0]) < 2e-2
+    assert mg_rec.STATS["bound_chains"] > before_chains
+
+
+def test_normalize_strips_4d_ggml_padding_for_muse_glimmer():
+    """Unsloth Muse Glimmer 1.5 Q8_0 GGUFs pad every tensor to 4 dims with
+    trailing singletons; normalize must squeeze them for muse-glimmer."""
+    from gmlx.load.gguf_layout import normalize
+
+    arrays = {
+        "blk.0.attn_norm.weight": mx.ones((1, 1, 1, 64), dtype=mx.float32),
+        "blk.0.ffn_gate.weight": mx.zeros((1, 1, 128, 64), dtype=mx.uint8),
+        "output.weight": mx.zeros((1, 1, 256, 64), dtype=mx.uint8),
+    }
+    shapes = {
+        "blk.0.attn_norm.weight": [64, 1, 1, 1],
+        "blk.0.ffn_gate.weight": [64, 128, 1, 1],
+        "output.weight": [64, 256, 1, 1],
+    }
+    normalize(arrays, {}, {}, shapes, "muse-glimmer")
+    assert arrays["blk.0.attn_norm.weight"].shape == (64,)
+    assert arrays["blk.0.ffn_gate.weight"].shape == (128, 64)
+    assert arrays["output.weight"].shape == (256, 64)
+    assert shapes["blk.0.attn_norm.weight"] == [64]
+    assert shapes["blk.0.ffn_gate.weight"] == [64, 128]

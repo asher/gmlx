@@ -450,3 +450,204 @@ def test_stoch_walk_batch_preserves_target_distribution_per_row():
     for i in range(B):
         freq = counts[i] / n
         assert 0.5 * np.abs(freq - p_row[i]).sum() < 0.05
+
+
+@pytest.mark.parametrize("v", [8256, 8224, 8200])
+def test_row_max_128_and_topk_ids_non_multiple_of_128(v):
+    """Non-multiple-of-128 vocabs (gcd=64, 32, 8) compute exact per-128 row
+    maxes and top-k ids without padding copies, including masked -inf rows."""
+    from gmlx.spec import topk as kq_topk
+
+    logits = mx.random.normal((4, v), key=mx.random.key(v)) * 3.0
+    rm = np.array(kq_topk.row_max_128(logits))
+    raw = np.array(logits)
+    n_rows = (v + 127) // 128
+    assert rm.shape == (4, n_rows)
+    for r in range(n_rows):
+        lo, hi = r * 128, min((r + 1) * 128, v)
+        np.testing.assert_allclose(rm[:, r], raw[:, lo:hi].max(axis=1), atol=1e-6)
+
+    ids = np.array(kq_topk.topk_ids(logits, 20))
+    assert ids.shape == (4, 20)
+    assert ids.min() >= 0 and ids.max() < v
+    for b in range(4):
+        got_vals = np.sort(raw[b, ids[b]])
+        ref_vals = np.sort(raw[b])[-20:]
+        np.testing.assert_allclose(got_vals, ref_vals, atol=1e-6)
+
+    # Fewer than k finite entries (structured-output mask) in tail row.
+    masked = np.full((2, v), -np.inf, dtype=np.float32)
+    live = [v - 30, v - 10, v - 1]
+    masked[:, live] = [3.0, 2.0, 1.0]
+    m_ids = np.array(kq_topk.topk_ids(mx.array(masked), 20))
+    assert m_ids.min() >= 0 and m_ids.max() < v
+    for b in range(2):
+        assert set(live) <= set(m_ids[b].tolist())
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_fast_positioned_sampler_filtered_non_multiple_of_128(dtype):
+    """_FastPositionedSampler._filtered uses the fused Metal kernel on
+    non-multiple-of-128 vocabs (e.g. V=8256, gcd=64) and matches reference
+    top-k / top-p / min-p probabilities on both normal and -inf masked rows."""
+    v = 8256
+    logits = (mx.random.normal((4, v), key=mx.random.key(41)) * 2.5).astype(dtype)
+    sampler = _fast(temperature=0.8, top_p=0.95, top_k=20, min_p=0.05)
+    masked, part, order = sampler._filtered(logits)
+    if mx.default_device().type == mx.DeviceType.gpu and mx.metal.is_available():
+        assert order is None
+    ids = part if order is None else mx.take_along_axis(part, order, axis=-1)
+    pc = mx.softmax(masked, axis=-1)
+    got = np.array(mx.put_along_axis(mx.zeros((4, v), dtype=mx.float32), ids, pc, axis=-1))
+
+    # Reference over top-k candidates sorted descending (llama.cpp filter order).
+    raw = np.array(logits.astype(mx.float32))
+    ref = np.zeros_like(raw)
+    for b in range(4):
+        top = np.argsort(-raw[b])[:20]
+        vals = raw[b, top]
+        e = np.exp(vals - vals[0])
+        pr = e / e.sum()
+        keep = np.zeros(20, dtype=bool)
+        keep[0] = True
+        cum = 0.0
+        for i in range(20):
+            if i > 0 and cum < 0.95 and pr[i] >= pr[0] * 0.05:
+                keep[i] = True
+            cum += pr[i]
+        m = np.where(keep, vals / 0.8, -np.inf)
+        em = np.exp(m - m[0])
+        ref[b, top] = em / em.sum()
+    if dtype == mx.float32:
+        np.testing.assert_allclose(got, ref, atol=2e-4)
+    else:
+        # bfloat16 can tie at the k-th boundary, so compare sorted probabilities.
+        np.testing.assert_allclose(np.sort(got, axis=-1), np.sort(ref, axis=-1), atol=2e-4)
+
+    # Masked tail row with token 0 finite and fewer than K finite entries.
+    # Also exercises _stoch_target_probs with order=None and duplicate id=0 slots.
+    m_np = np.full((2, v), -np.inf, dtype=np.float32)
+    live = [0, v - 12, v - 1]
+    m_np[:, live] = [2.0, 1.5, 0.5]
+    m_arr = mx.array(m_np).astype(dtype)
+    mm, mp, mo = sampler._filtered(m_arr)
+    m_ids = mp if mo is None else mx.take_along_axis(mp, mo, axis=-1)
+    m_pc = np.array(mx.softmax(mm, axis=-1))
+    m_ids_np = np.array(m_ids)
+    assert m_ids_np.min() >= 0 and m_ids_np.max() < v
+    for b in range(2):
+        pos = m_pc[b] > 0
+        assert set(m_ids_np[b, pos].tolist()) <= set(live)
+        np.testing.assert_allclose(m_pc[b, pos].sum(), 1.0, atol=1e-5)
+    dense_p = np.array(sp._stoch_target_probs(sampler, m_arr))
+    assert dense_p[:, 0].min() > 0.4
+    np.testing.assert_allclose(dense_p[:, live].sum(axis=-1), 1.0, atol=1e-5)
+
+    # n_rows > 2048 guard (V=262208 -> 2049 rows): falls back cleanly off the
+    # 2048-slot Metal kernel without reading past rm_sh[2048].
+    if dtype == mx.float32:
+        big_v = 262208
+        big = mx.random.normal((1, big_v), key=mx.random.key(44))
+        _, _, big_order = sampler._filtered(big)
+        assert big_order is not None
+
+
+@pytest.mark.parametrize("v", [8256, 16384])
+def test_annotated_sampler_uses_cand_walk_with_no_full_vocab_sort(v, monkeypatch):
+    """Annotated make_sampler (gmlx chat / run) takes _stoch_walk_graph_cand
+    on wide vocabs without any full-vocab sort and matches _pq_probs,
+    including q_rows=None, cut, typical_eps, and dense fallback for top_k=0/65."""
+    widths = []
+    for name in ("argpartition", "argsort", "sort"):
+        orig = getattr(mx, name)
+
+        def wrap(x, *a, _orig=orig, **k):
+            widths.append(int(x.shape[-1]))
+            return _orig(x, *a, **k)
+
+        monkeypatch.setattr(mx, name, wrap)
+    logits = mx.random.normal((4, v), key=mx.random.key(42)) * 2.5
+    s = _annotated_sampler(temp=1.0, top_p=0.95, top_k=20, min_p=0.02)
+    ids, pc = sp._pq_cand(logits, 1.0, 20, 0.95, min_p=0.02)
+    got_p = np.array(mx.put_along_axis(mx.zeros((4, v), dtype=mx.float32), ids, pc, axis=-1))
+    from gmlx.spec.dflash_drafter import SparseQRow
+
+    q_rows = [SparseQRow(pc[i], ids[i], v) for i in range(3)]
+    drow = ids[:3, 0].astype(mx.int32)
+    cut = (int(ids[3, 0].item()), SparseQRow(pc[3], ids[3], v))
+    for qr, c, te in (
+        (q_rows, None, 0.0),
+        (None, None, 0.0),
+        (q_rows, cut, 0.05),
+    ):
+        graph = sp._stoch_walk_graph(s, logits, drow, qr, cut=c, typical_eps=te)
+        mx.eval(*graph)
+    assert widths and max(widths) < v
+
+    # Compare _pq_cand against full-vocab _pq_probs and verify accept-flag
+    # parity between _stoch_walk_graph_cand and the dense walk, plus dense
+    # fallback routing when top_k == 0 or top_k > 64.
+    monkeypatch.undo()
+    ref_p = np.array(_pq_probs(logits, 1.0, 20, 0.95, min_p=0.02))
+    np.testing.assert_allclose(got_p, ref_p, atol=1e-5)
+
+    # Exact parity on deterministic typical acceptance + seeded random walk.
+    orig_cand = sp._stoch_walk_graph_cand
+    for te in (0.0, 0.05):
+        mx.random.seed(123)
+        cand_out = orig_cand(s, logits, drow, q_rows, cut=None, typical_eps=te)
+        mx.eval(*cand_out)
+        with monkeypatch.context() as mp:
+            mp.setattr(sp, "_SHARP_CAND_MAX_K", 0)
+            mx.random.seed(123)
+            dense_out = sp._stoch_walk_graph(
+                s, logits, drow, q_rows, cut=None, typical_eps=te
+            )
+            mx.eval(*dense_out)
+        np.testing.assert_array_equal(np.array(cand_out[0]), np.array(dense_out[0]))
+
+    cand_calls = 0
+
+    def spy_cand(*a, **k):
+        nonlocal cand_calls
+        cand_calls += 1
+        return orig_cand(*a, **k)
+
+    monkeypatch.setattr(sp, "_stoch_walk_graph_cand", spy_cand)
+    for k_wide in (0, 65):
+        s_wide = _annotated_sampler(temp=1.0, top_p=0.95, top_k=k_wide)
+        g_wide = sp._stoch_walk_graph(s_wide, logits, drow, q_rows)
+        mx.eval(*g_wide)
+    assert cand_calls == 0
+
+    # Defensive v < HIER_ROW edge case for row_max_128.
+    from gmlx.spec.topk import row_max_128
+
+    for v_small in (1, 64, 77, 127):
+        small = mx.random.normal((2, v_small), key=mx.random.key(45))
+        np.testing.assert_allclose(
+            np.array(row_max_128(small)),
+            np.array(small.max(axis=1, keepdims=True)),
+            atol=1e-6,
+        )
+
+
+def test_draw_rows_stashes_sparse_q_without_support(monkeypatch):
+    """draw_rows with support=None and wide vocab stashes SparseQRow rather
+    than scattering a dense [L, V] float32 buffer, matching _pq_probs."""
+    from gmlx.spec.dflash_drafter import DraftStash, SparseQRow, draw_rows
+
+    monkeypatch.delenv("GMLX_MTP_DRAFT_SHARP", raising=False)
+    v = 8256
+    rows = mx.random.normal((3, v), key=mx.random.key(43)) * 2.5
+    s = _fast(temperature=1.0, top_p=0.95, top_k=20)
+    stash = DraftStash(q=[])
+    toks, idx = draw_rows(rows, None, vocab=v, greedy=False, sampler=s, stash=stash)
+    mx.eval(toks, idx)
+    assert len(stash.q) == 3
+    assert all(isinstance(r, SparseQRow) for r in stash.q)
+    assert all(r.probs.shape == (20,) and r.ids.shape == (20,) for r in stash.q)
+    ref = np.array(_pq_probs(rows, *sp._stoch_draft_cfg(s)))
+    for i, r in enumerate(stash.q):
+        np.testing.assert_allclose(np.array(r.to_dense()), ref[i], atol=1e-5)
+        assert float(r[int(toks[i].item())].item()) > 0
