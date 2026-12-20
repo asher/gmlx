@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gmlx"
-version = "0.5.13"
+version = "0.5.14"
 description = "Run, serve and fine-tune GGUF models natively on Apple Silicon."
 readme = "README.md"
 requires-python = ">=3.11.1"  # 3.10 EOLs 2026-10; 3.11.0 has gh-97545; mlx-kquant's lower floor is a library floor
@@ -36,10 +36,10 @@ classifiers = [
 # a stale venv resolves these constraints only once, so the pip pin alone
 # can't catch it. See docs/internals/upstream-upgrades.md.
 dependencies = [
-    # 0.6.0 on pins mlx 0.32.5, above the copied mlx-vlm's floor of 0.32.2
-    # (tests/test_ci_pins.py checks the CI pin), and sets command buffer
-    # caps per thread; <0.7 guards the next kquant breaking change.
-    "mlx-kquant>=0.6.0,<0.7",
+    # 0.6.2 pins mlx 0.32.5, above the copied mlx-vlm's floor of 0.32.2
+    # (tests/test_ci_pins.py checks the CI pin); pinned exact so a later
+    # 0.6.x mlx-kquant targeting mlx 0.33 does not pull into gmlx 0.5.14.
+    "mlx-kquant==0.6.2",
     # Direct imports of both throughout (mx.*, np.*).
     "mlx",
     "numpy",
