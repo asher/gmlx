@@ -739,3 +739,175 @@ def test_sparse_tree_attend_parity_and_guards(monkeypatch):
         assert sparse_tree_attend(q, kb, kt, vb, vt, bl, c.tail_len, kl, vl, anc, m.scale) is None
     finally:
         mx.set_default_device(prev)
+
+
+def test_tree_walk_cb_gpu_zerosync_parity_and_guard(monkeypatch):
+    from gmlx.models.nemochonk.mtp import NemochonkSpecHooks
+    from gmlx.spec import tree_dflash2 as td
+
+    # Host guards: mx.array tree_parents requires matching tree_anc_mask and int32 shape.
+    with pytest.raises(ValueError, match="tree_anc_mask"):
+        NemochonkSpecHooks().speculative_verify_tree(
+            mx.zeros((1, 2), dtype=mx.int32),
+            mx.array([-1, 0], dtype=mx.int32),
+            [],
+        )
+    with pytest.raises(ValueError, match="int32"):
+        NemochonkSpecHooks().speculative_verify_tree(
+            mx.zeros((1, 2), dtype=mx.int32),
+            mx.array([-1, 0], dtype=mx.float32),
+            [],
+            tree_anc_mask=mx.zeros((1, 1, 2, 2), dtype=mx.bool_),
+        )
+    with pytest.raises(ValueError, match="tree_anc_mask must have shape"):
+        NemochonkSpecHooks().speculative_verify_tree(
+            mx.zeros((1, 2), dtype=mx.int32),
+            mx.array([-1, 0], dtype=mx.int32),
+            [],
+            tree_anc_mask=mx.zeros((1, 1, 3, 3), dtype=mx.bool_),
+        )
+
+    if os.environ.get("KQUANT_FORCE_CPU") == "1" or not helpers._real_apple_gpu():
+        pytest.skip("requires real Apple GPU")
+
+    prev = mx.default_device()
+    try:
+        mx.set_default_device(mx.gpu)
+        V, K, R, L = 128, 16, 32, 8
+        mx.random.seed(211)
+        unary = mx.random.normal((L, K), dtype=mx.bfloat16)
+        hp = mx.random.normal((L, R), dtype=mx.bfloat16) * 0.2
+        cands = mx.tile(mx.arange(K, dtype=mx.int32)[None], (L, 1))
+        pw = mx.random.normal((V, R), dtype=mx.bfloat16) * 0.1
+        sw = mx.random.normal((V, R), dtype=mx.bfloat16) * 0.1
+        anc_tok = mx.array([5], dtype=mx.int32)
+        mx.eval(unary, hp, cands, pw, sw, anc_tok)
+
+        for max_n in (3, 5, 7, 15):
+            par = mx.array([float(max_n), 8.0, 4.0, 0.01, 1.0, 0.0, float(V)], dtype=mx.float32)
+            ot, op, _, oc = td._tree_walk_cb_kernel()(
+                inputs=[unary, hp, cands, pw, sw, anc_tok, par],
+                template=[("T", mx.bfloat16), ("C", mx.bfloat16), ("L", L), ("K", K), ("R", R), ("TG", 256)],
+                grid=(256, 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(max_n,), (max_n,), (max_n,), (1,)],
+                output_dtypes=[mx.int32, mx.int32, mx.float32, mx.int32],
+            )
+            nt = max_n + 1
+            ot2, op2, _, oc2, vt, vp, va = td._tree_walk_cb_gpu_kernel()(
+                inputs=[unary, hp, cands, pw, sw, anc_tok, par],
+                template=[("T", mx.bfloat16), ("C", mx.bfloat16), ("L", L), ("K", K), ("R", R), ("TG", 256)],
+                grid=(256, 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(max_n,), (max_n,), (max_n,), (1,), (1, nt), (nt,), (1, 1, nt, nt)],
+                output_dtypes=[mx.int32, mx.int32, mx.float32, mx.int32, mx.int32, mx.int32, mx.bool_],
+            )
+            mx.eval(ot, op, oc, ot2, op2, oc2, vt, vp, va)
+            n = int(oc[0].item())
+            assert int(oc2[0].item()) == n
+            vt_ref = [5] + ot.tolist()[:n] + [5] * (max_n - n)
+            vp_ref = [-1] + [p + 1 for p in op.tolist()[:n]] + [0] * (max_n - n)
+            assert vt[0].tolist() == vt_ref
+            assert vp.tolist() == vp_ref
+            assert mx.array_equal(va, build_tree_anc_mask(vp_ref)).item()
+
+        # Verify tree_dflash2_round ZEROSYNC=1 matches ZEROSYNC=0.
+        class _Cfg:
+            block_size = 8
+            mask_token_id = 1
+
+        class _Sel:
+            top_k = K
+            score_cap = 0.0
+            hidden_projection = nn.Identity()
+            predecessor_codebook = nn.Embedding(V, R)
+            successor_codebook = nn.Embedding(V, R)
+
+        sel = _Sel()
+        sel.predecessor_codebook.weight = pw
+        sel.successor_codebook.weight = sw
+        dl = mx.full((1, L, V), -10.0, dtype=mx.bfloat16)
+        dl[0, :, :K] = unary
+        mx.eval(dl)
+
+        class _Drafter:
+            config = _Cfg()
+            candidate_selector = sel
+
+            def note_bonus(self, _):
+                pass
+
+            def _block_tokens(self, a, bs, dt):
+                return mx.array([[a] + [1] * (bs - 1)], dtype=dt)
+
+            def _draft_hidden(self, blk):
+                return mx.concatenate([mx.zeros((1, 1, R), dtype=mx.bfloat16), hp[None]], axis=1)
+
+            def _draft_logits(self, _dh):
+                return dl, None
+
+            def _captures(self, ph):
+                return ph
+
+            def append_context(self, _c):
+                pass
+
+        expect_zs = [False]
+
+        class _Target:
+            supports_gpu_tree_verify = True
+
+            def speculative_verify_tree(self, v_inp, v_pars, _pc, tree_anc_mask=None):
+                assert isinstance(v_pars, mx.array) is expect_zs[0]
+                if tree_anc_mask is not None:
+                    assert tree_anc_mask.shape[-2:] == (v_inp.shape[1], v_inp.shape[1])
+                return v_inp.astype(mx.float32), []
+
+            def speculative_argmax_from_hidden(self, vh):
+                return (vh.astype(mx.int32) + 1) % V
+
+            def speculative_logits_from_hidden(self, vh):
+                ids = self.speculative_argmax_from_hidden(vh)[0]
+                return mx.eye(V, dtype=mx.float32)[ids][None] * 10.0
+
+            def commit_tree_verify(self, _sink, _path):
+                pass
+
+        monkeypatch.setenv("GMLX_DFLASH2_TREE_ZEROSYNC", "0")
+        expect_zs[0] = False
+        e0, a0 = td.tree_dflash2_round(_Target(), _Drafter(), [], 5, max_nodes=5, cal=100.0)
+        monkeypatch.setenv("GMLX_DFLASH2_TREE_ZEROSYNC", "1")
+        expect_zs[0] = True
+        e1, a1 = td.tree_dflash2_round(_Target(), _Drafter(), [], 5, max_nodes=5, cal=100.0)
+        assert (e0, a0) == (e1, a1)
+
+        # Sampled, defer_commit partial, logits_processors fallback, and anchor >= vocab.
+        mx.random.seed(7)
+        s_fn = lambda scores: mx.argmax(scores, axis=-1).reshape(-1, 1)  # noqa: E731
+        es, as_, cm = td.tree_dflash2_round(
+            _Target(), _Drafter(), [], 5, max_nodes=5, sampler=s_fn, temperature=1.0, defer_commit=True
+        )
+        assert es == e1 and as_ == a1
+        cm(1)
+
+        class _SyncOnlyTarget(_Target):
+            supports_gpu_tree_verify = False
+
+        expect_zs[0] = False
+        ep, ap = td.tree_dflash2_round(
+            _SyncOnlyTarget(), _Drafter(), [], 5, max_nodes=5, cal=100.0
+        )
+        assert (ep, ap) == (e0, a0)
+
+        el, al = td.tree_dflash2_round(
+            _Target(), _Drafter(), [], 5, max_nodes=5, cal=100.0,
+            logits_processors=[lambda _h, lr: lr],
+        )
+        assert (el, al) == (e0, a0)
+
+        # Anchor >= vocab emits 0 tree nodes and verifies just the anchor row.
+        expect_zs[0] = True
+        ev, av = td.tree_dflash2_round(_Target(), _Drafter(), [], V + 5, max_nodes=5)
+        assert len(ev) == 1 and av == ev[0]
+    finally:
+        mx.set_default_device(prev)

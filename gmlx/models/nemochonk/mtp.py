@@ -201,6 +201,7 @@ class NemochonkSpecHooks:
     spec_rollback_width = 16
     speculative_rollback_repeatable = True
     supports_tree_verify = True
+    supports_gpu_tree_verify = True
     _dflash_capture: Optional[tuple] = None
     _dflash_tap_mode: str = "block_readout"
 
@@ -256,18 +257,45 @@ class NemochonkSpecHooks:
     def speculative_verify_tree(
         self,
         verify_input: mx.array,
-        tree_parents: List[int],
+        tree_parents: List[int] | mx.array,
         prompt_cache,
         tree_anc_mask: Optional[mx.array] = None,
     ):
         sink: list = []
-        for idx, par in enumerate(tree_parents):
-            if par < -1 or par >= idx:
+        if isinstance(tree_parents, mx.array):
+            if tree_anc_mask is None:
                 raise ValueError(
-                    f"nemochonk tree_parents[{idx}]={par} out of range [-1, {idx - 1}]"
+                    "tree_anc_mask is required when tree_parents is an mx.array"
                 )
-        par_arr = mx.array(tree_parents, dtype=mx.int32)
-        anc = tree_anc_mask if tree_anc_mask is not None else build_tree_anc_mask(tree_parents)
+            L = int(verify_input.shape[1])
+            if (
+                tree_parents.dtype != mx.int32
+                or tree_parents.ndim != 1
+                or int(tree_parents.shape[0]) != L
+            ):
+                raise ValueError(
+                    f"nemochonk tree_parents array must be int32 ({L},); "
+                    f"got {tree_parents.dtype} {tuple(tree_parents.shape)}"
+                )
+            if tuple(tree_anc_mask.shape) != (1, 1, L, L):
+                raise ValueError(
+                    f"nemochonk tree_anc_mask must have shape (1, 1, {L}, {L}); "
+                    f"got {tuple(tree_anc_mask.shape)}"
+                )
+            par_arr = tree_parents
+            anc = tree_anc_mask
+        else:
+            for idx, par in enumerate(tree_parents):
+                if par < -1 or par >= idx:
+                    raise ValueError(
+                        f"nemochonk tree_parents[{idx}]={par} out of range [-1, {idx - 1}]"
+                    )
+            par_arr = mx.array(tree_parents, dtype=mx.int32)
+            anc = (
+                tree_anc_mask
+                if tree_anc_mask is not None
+                else build_tree_anc_mask(tree_parents)
+            )
         if self._dflash_capture is not None:
             hidden, caps = self.model(
                 verify_input,

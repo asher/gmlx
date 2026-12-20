@@ -367,6 +367,68 @@ _TREE_WALK_SRC = """
 """
 
 
+_TREE_WALK_CB_GPU_SRC = (
+    _TREE_WALK_CB_SRC.replace(
+        "    threadgroup uint f_len, emitted, exp_tok, exp_slot, done_flag;",
+        "    threadgroup uint f_len, emitted, exp_tok, exp_slot, done_flag;\n"
+        "    threadgroup int vt_tg[16];\n"
+        "    threadgroup int vp_tg[16];",
+    ).replace(
+        "    if (t == 0u) {\n        out_count[0] = int(emitted);\n    }",
+        "    if (t == 0u) {\n"
+        "        const uint nt = max_n + 1u;\n"
+        "        vt_tg[0] = int(anchor_tok);\n"
+        "        vp_tg[0] = -1;\n"
+        "        for (uint m = 0u; m < max_n; ++m) {\n"
+        "            if (m < emitted) {\n"
+        "                vt_tg[m + 1u] = out_toks[m];\n"
+        "                vp_tg[m + 1u] = out_pars[m] + 1;\n"
+        "            } else {\n"
+        "                vt_tg[m + 1u] = int(anchor_tok);\n"
+        "                vp_tg[m + 1u] = 0;\n"
+        "            }\n"
+        "        }\n"
+        "        out_count[0] = int(emitted);\n"
+        "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    const uint nt_f = max_n + 1u;\n"
+        "    if (t < nt_f) {\n"
+        "        v_toks[t] = vt_tg[t];\n"
+        "        v_pars[t] = vp_tg[t];\n"
+        "    }\n"
+        "    for (uint idx = t; idx < nt_f * nt_f; idx += TG) {\n"
+        "        int r = int(idx / nt_f);\n"
+        "        int c = int(idx % nt_f);\n"
+        "        int cur = r;\n"
+        "        bool hit = false;\n"
+        "        for (uint hop = 0u; hop < nt_f && cur >= 0; ++hop) {\n"
+        "            if (cur == c) { hit = true; break; }\n"
+        "            cur = vp_tg[cur];\n"
+        "        }\n"
+        "        v_anc[idx] = hit;\n"
+        "    }",
+    )
+)
+
+
+@lru_cache(maxsize=1)
+def _tree_walk_cb_gpu_kernel():
+    return mx.fast.metal_kernel(
+        name="dflash2_best_first_tree_walk_cb_gpu",
+        input_names=["unary", "hp", "cands", "pred_w", "succ_w", "anchor", "par"],
+        output_names=[
+            "out_toks",
+            "out_pars",
+            "out_probs",
+            "out_count",
+            "v_toks",
+            "v_pars",
+            "v_anc",
+        ],
+        source=_TREE_WALK_CB_GPU_SRC,
+    )
+
+
 @lru_cache(maxsize=1)
 def _tree_walk_cb_kernel():
     return mx.fast.metal_kernel(
@@ -708,6 +770,137 @@ def tree_dflash2_round(
     dh = drafter._draft_hidden(blk)[:, 1:]
     d_logits, skip = drafter._draft_logits(dh)
     inv_t = (1.0 / max(temperature, 1e-6)) if temperature > 0.0 else 1.0
+    zerosync = (
+        os.environ.get("GMLX_DFLASH2_TREE_ZEROSYNC", "1") != "0"
+        and bool(getattr(target_model, "supports_gpu_tree_verify", False))
+        and not logits_processors
+        and hasattr(drafter, "candidate_selector")
+    )
+    if zerosync:
+        sel = drafter.candidate_selector
+        k_s = int(sel.top_k)
+        L_s = int(d_logits[0].shape[0])
+        if d_logits[0].shape[-1] >= topk.HIER_MIN_V:
+            cols = topk.topk_ids(d_logits[0], k_s)
+        else:
+            cols = mx.argpartition(d_logits[0], -k_s, axis=-1)[..., -k_s:]
+        unary = mx.take_along_axis(d_logits[0], cols, axis=-1)
+        cands = cols
+        if skip is not None:
+            lo, hi = skip
+            cands = cols + (cols >= lo).astype(cols.dtype) * (hi - lo)
+        cands = cands.astype(mx.int32)
+        hp = sel.hidden_projection(dh[0]).astype(unary.dtype)
+        rank = int(hp.shape[-1])
+        pred_cb = sel.predecessor_codebook
+        succ_cb = sel.successor_codebook
+        direct_ok = (
+            mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and 2 <= k_s <= 32
+            and rank <= 256
+            and unary.dtype in (mx.bfloat16, mx.float16)
+            and type(pred_cb) is nn.Embedding
+            and type(succ_cb) is nn.Embedding
+            and pred_cb.weight.dtype == succ_cb.weight.dtype
+            and pred_cb.weight.dtype in (mx.bfloat16, mx.float16)
+            and pred_cb.weight.shape == succ_cb.weight.shape
+            and pred_cb.weight.shape[0] <= (1 << 24)
+            and pred_cb.weight.shape[1] == rank
+        )
+        if direct_ok:
+            max_n = max(1, min(int(max_nodes), L_s, 15))
+            nt = max_n + 1
+            softcap = float(getattr(sel, "score_cap", 0.0) or 0.0)
+            par = mx.array(
+                [
+                    float(max_n),
+                    float(root_branch),
+                    float(deep_branch),
+                    float(min_prob),
+                    float(inv_t),
+                    softcap,
+                    float(pred_cb.weight.shape[0]),
+                ],
+                dtype=mx.float32,
+            )
+            _, _, _, o_cnt, v_toks_arr, v_pars_arr, v_anc_arr = (
+                _tree_walk_cb_gpu_kernel()(
+                    inputs=[
+                        mx.contiguous(unary),
+                        mx.contiguous(hp),
+                        mx.contiguous(cands),
+                        mx.contiguous(pred_cb.weight),
+                        mx.contiguous(succ_cb.weight),
+                        blk[0, 0].reshape(1).astype(mx.int32),
+                        par,
+                    ],
+                    template=[
+                        ("T", unary.dtype),
+                        ("C", pred_cb.weight.dtype),
+                        ("L", L_s),
+                        ("K", k_s),
+                        ("R", rank),
+                        ("TG", 256),
+                    ],
+                    grid=(256, 1, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[
+                        (max_n,),
+                        (max_n,),
+                        (max_n,),
+                        (1,),
+                        (1, nt),
+                        (nt,),
+                        (1, 1, nt, nt),
+                    ],
+                    output_dtypes=[
+                        mx.int32,
+                        mx.int32,
+                        mx.float32,
+                        mx.int32,
+                        mx.int32,
+                        mx.int32,
+                        mx.bool_,
+                    ],
+                )
+            )
+            vh, sink = target_model.speculative_verify_tree(
+                v_toks_arr, v_pars_arr, prompt_cache, tree_anc_mask=v_anc_arr
+            )
+            if temperature <= 0.0 or sampler is None:
+                t_ids = target_model.speculative_argmax_from_hidden(vh)[0]
+            else:
+                t_lg = target_model.speculative_logits_from_hidden(vh)[0].astype(mx.float32)
+                raw_ok = bool(getattr(sampler, "accepts_raw_logits", False))
+                scores = (
+                    t_lg
+                    if raw_ok
+                    else (t_lg - mx.logsumexp(t_lg, axis=-1, keepdims=True))
+                )
+                t_ids = sampler(scores).reshape(-1)
+            mx.eval(t_ids, v_toks_arr, v_pars_arr, o_cnt)
+            n = int(o_cnt[0].item())
+            v_toks = v_toks_arr[0].tolist()[: n + 1]
+            v_pars = v_pars_arr.tolist()[: n + 1]
+            path, emitted = walk_verified_tree(v_toks, v_pars, t_ids.tolist()[: n + 1])
+
+            def _commit_zs(n_keep: int) -> None:
+                nk = max(0, min(int(n_keep), len(emitted)))
+                if nk <= 0:
+                    return
+                keep_path = path[:nk]
+                target_model.commit_tree_verify(sink, keep_path)
+                path_h = mx.take(vh, mx.array(keep_path, dtype=mx.int32), axis=1)
+                drafter.append_context(drafter._captures(path_h))
+                if hasattr(drafter, "note_bonus"):
+                    drafter.note_bonus(emitted[:nk])
+
+            if defer_commit:
+                return emitted, int(emitted[-1]), _commit_zs
+            _commit_zs(len(emitted))
+            return emitted, int(emitted[-1])
+
     t_toks, t_pars, t_probs = build_best_first_tree(
         drafter.candidate_selector,
         dh[0],
@@ -772,7 +965,8 @@ def tree_dflash2_round(
         target_model.commit_tree_verify(sink, keep_path)
         path_h = mx.take(vh, mx.array(keep_path, dtype=mx.int32), axis=1)
         drafter.append_context(drafter._captures(path_h))
-        drafter.note_bonus(emitted[:nk])
+        if hasattr(drafter, "note_bonus"):
+            drafter.note_bonus(emitted[:nk])
 
     if defer_commit:
         return emitted, int(emitted[-1]), _commit
