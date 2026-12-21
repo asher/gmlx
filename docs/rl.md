@@ -81,7 +81,10 @@ usually where you store reference answers or test cases.
 
 With `--no-chat-template`, each row must supply `"prompt"` already
 formatted as you want it tokenized. `"messages"` rows, `--system-prompt`,
-and `--thinking` are refused before the model loads.
+and `--thinking` are refused before the model loads. In chat mode,
+`--system-prompt` is refused on `"messages"` rows that already start with
+a `"system"` message. Any rendered prompt that tokenizes to zero tokens is
+refused before rollouts or training start.
 
 On thinking models, `--thinking` follows the model's chat template
 default, which is on for models like Qwen3. A model that thinks before
@@ -140,9 +143,11 @@ and reply read) for one JSON line on stdout:
 ```
 
 When a prompt row omits `"id"`, the worker receives
-`"<prompt_idx>:<sample_idx>"`. Held-out eval batches use the same protocol
-with the eval step label, so `"step": 0` appears for both eval step 0 and
-training step 0.
+`"<prompt_idx>:<sample_idx>"`, where `prompt_idx` is the 0-based index
+within the current step batch (not the line number in `--prompts`), so do
+not treat fallback IDs as global keys across steps. Held-out eval batches
+use the same protocol with the eval step label, so `"step": 0` appears
+for both eval step 0 and training step 0.
 
 Reply with one JSON object containing a `rewards` list matching the item
 count and an optional `errors` list of the same length:
@@ -214,6 +219,8 @@ Advantage std normalization defaults off for `dr_grpo` and on for `grpo`
 and `dapo`. Override it on any algorithm with `--norm-adv` or
 `--no-norm-adv`. Groups where every kept completion receives the same
 reward carry no learning signal and contribute zero gradient for that step.
+For `--algo dpo` and `--algo simpo`, see
+[Preference optimization (DPO and SimPO)](#preference-optimization-dpo-and-simpo).
 
 ### Overlong completions (`--overlong`)
 
@@ -278,8 +285,8 @@ reward carry no learning signal and contribute zero gradient for that step.
 ### Sampling and evaluation rules
 
 Training rollouts run at `--temperature` (default `1.0`, any finite value
-above `0`) with no truncation so the update matches the sampled
-distribution. `--temperature` scales rollout sampling and RLVR policy
+above `0` with finite `1/temperature`, rejecting underflowing values such as
+`1e-320`) with no truncation so the update matches the sampled distribution. `--temperature` scales rollout sampling and RLVR policy
 log-probabilities. DPO and SimPO score un-tempered (`1.0`)
 log-probabilities, and offline `--dpo-data` requires `--temperature 1.0`.
 `gmlx rl` does not expose sampling-truncation flags, and the Python rollout
@@ -330,7 +337,8 @@ have a programmatic scorer, offline DPO or SimPO when you already have
 fixed preference pairs, and online DPO or SimPO when you want live rollouts
 paired by reward instead of advantage updates. `--kl-beta` and
 `--entropy-coef` are refused on `dpo` and `simpo` (use `--dpo-beta`
-instead). Offline `--dpo-data` also disallows `--kv-bits`.
+instead), and RLVR-only flags `--tis-cap`, `--clip-low`, `--clip-high`, and
+`--norm-adv` are unused. Offline `--dpo-data` also disallows `--kv-bits`.
 
 Offline mode reads a JSONL file passed to `--dpo-data` (with optional
 `"split": "eval"` rows or `--eval-dpo-data`):
@@ -378,19 +386,26 @@ RLVR example:
 [rl] step 0: reward=0.594 len=152.0 trunc=0.03 loss=0.0124 kl=0.0000 gap=0.0012 eta=412s
 ```
 
-Preference (`dpo` or `simpo`) example:
+Offline preference (`dpo` or `simpo`) example:
 
 ```text
 [rl] eval step 0: loss=0.6931 acc=0.0000 margin=0.0000 (0.2s)
 [rl] step 0: loss=0.6931 acc=0.000 margin=0.000 eta=4s
 ```
 
+Online preference (`dpo` or `simpo`) prints a combined step line and uses
+the same eval line format as RLVR:
+
+```text
+[rl] step 0: reward=0.625 len=118.4 trunc=0.00 loss=0.4821 acc=0.750 margin=0.812 eta=240s
+```
+
 | Field | Meaning |
 |-------|---------|
-| `reward` | Mean verifier score across valid completions in the batch (RLVR). |
-| `len` | Mean completion length in tokens (RLVR). |
-| `trunc` | Fraction of completions that hit `--max-completion-tokens` (RLVR). |
-| `err` | Fraction of eval items that returned a verifier error (RLVR). |
+| `reward` | Mean verifier score across valid completions in the batch (RLVR and online DPO/SimPO). |
+| `len` | Mean completion length in tokens (RLVR and online DPO/SimPO). |
+| `trunc` | Fraction of completions that hit `--max-completion-tokens` (RLVR and online DPO/SimPO). |
+| `err` | Fraction of eval items that returned a verifier error (RLVR and online DPO/SimPO). |
 | `loss` | Policy-gradient loss for RLVR (zero when no group varies), or preference loss for `dpo` and `simpo`. |
 | `acc` | Fraction of preference pairs with positive raw beta-scaled margin (`dpo` and `simpo`, before subtracting `--simpo-gamma` on SimPO). |
 | `margin` | Mean raw beta-scaled chosen-minus-rejected margin (`dpo` and `simpo`, before subtracting `--simpo-gamma` on SimPO). |
@@ -417,24 +432,29 @@ across resident base weights, LoRA and optimizer state, the output-head
 cache (a cached bfloat16 copy of output-head weights when the base head is
 fp16 or quantized), rollout KV cache, training activations, and MLX's
 buffer cache limit (256 MiB to 4 GiB, up to 25% of remaining headroom,
-capped by `--cache-limit-gb`). Prefill runs one row at a time during rollouts, and rollout KV is
-released before the backward pass so rollout KV and training activations
-do not sit in memory together. In `dpo` and `simpo`, each preference pair
-packs chosen and rejected as two rows, so `--micro-batch 2` runs `4` rows
-and triggers the extrapolated `> 2` row warning. Adapted rollout decode
-runs slower than stock `gmlx serve` because fused decode projections are
-unfused while LoRA wrappers are attached.
+capped by `--cache-limit-gb`). Prefill runs one row at a time during
+rollouts, and rollout KV is released before the backward pass so rollout KV
+and training activations do not sit in memory together. In `dpo` and
+`simpo`, each preference pair packs chosen and rejected as two rows, so
+`--micro-batch 2` runs `4` rows and triggers the extrapolated `> 2` row
+warning. Adapted rollout decode runs slower than stock `gmlx serve` because
+fused decode projections are unfused while LoRA wrappers are attached.
 
 If the estimate exceeds available memory, training refuses to start and
 prints a GiB breakdown with suggested changes. Try these knobs in order:
 
-1. Lower `--rollout-batch-size` or pass `--kv-bits 8` when KV cache is the
-   largest term (if the model supports quantized KV).
-2. Lower `--max-completion-tokens` (and add `--thinking off` if appropriate).
+1. On rollout runs (RLVR and online DPO/SimPO), lower `--rollout-batch-size`
+   or pass `--kv-bits 8` when KV cache is the largest term (if the model
+   supports quantized KV). Offline `--dpo-data` has no rollout KV cache and
+   disallows `--kv-bits`.
+2. On rollout runs, lower `--max-completion-tokens` (and add `--thinking off`
+   if appropriate). These flags do not apply to offline `--dpo-data`.
 3. Keep `--micro-batch 1` and `--grad-checkpoint` enabled.
-4. Lower `--num-layers` or narrow `--keys` to adapt fewer projections.
-5. Set a tighter `--cache-limit-gb` to cap MLX's buffer cache.
-6. Pass `--force` only if you understand the estimate. Exceeding
+4. Lower `--chunk` to reduce temporary output-head logit memory.
+5. Lower `--num-layers` or narrow `--keys` to adapt fewer projections.
+6. Set a tighter `--cache-limit-gb` to cap MLX's buffer cache.
+7. Switch to a smaller model or lower quant when base weights dominate.
+8. Pass `--force` only if you understand the estimate. Exceeding
    whole-machine working memory can stall or crash macOS.
 
 Memory warnings appear when an estimate is extrapolated outside the

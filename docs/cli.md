@@ -1153,19 +1153,19 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--overlong-buffer N` | `256` | Ramp `soft_penalty` linearly over this many tokens at the cap. |
 | `--overlong-max-penalty F` | `1.0` | Subtract at most this penalty under `soft_penalty`. |
 | `--norm-adv` / `--no-norm-adv` | Off for `dr_grpo`, on for `grpo`/`dapo` | Divide group advantages by group standard deviation. |
-| `--kl-beta F` | `0.0` | Weight Schulman k3 KL against the frozen reference (`0.0` skips reference pass). |
+| `--kl-beta F` | `0.0` | Weight Schulman k3 KL against the frozen reference (`0.0` skips the reference pass, refused on `dpo` and `simpo`). |
 | `--dpo-beta F` | `0.1` | Set inverse temperature beta for DPO and SimPO. |
 | `--simpo-gamma F` | `0.5` | Set target reward margin gamma for SimPO. |
 | `--temperature F` | `1.0` | Rollout sampling (and RLVR policy logprob) temperature above `0` (offline DPO/SimPO requires `1.0`). |
 | `--tis-cap F` | `2.0` | Cap truncated importance sampling weights (`0` disables). |
 | `--clip-low F` | `0.2` | Lower PPO/DAPO ratio clip bound in `(0, 1)`. |
 | `--clip-high F` | `0.28` | Upper PPO/DAPO ratio clip bound above `0`. |
-| `--entropy-coef F` | `0.0` | Subtract this token entropy bonus weight from the loss. |
+| `--entropy-coef F` | `0.0` | Subtract this token entropy bonus weight from the loss (refused on `dpo` and `simpo`). |
 | `--rank N` | `8` (or `--init-adapter`) | Set the LoRA rank. |
 | `--lora-alpha F` | `2 * rank` | Set the LoRA alpha (mutually exclusive with `--scale`). |
 | `--scale F` | None | Set the raw LoRA multiplier (not with `--lora-alpha` or `--rslora`). |
 | `--rslora` | Off | Use `alpha / sqrt(rank)` scaling instead of `alpha / rank`. |
-| `--init-adapter PATH` | None | Start from an existing SFT GGUF LoRA adapter and hold it as the frozen reference policy. |
+| `--init-adapter PATH` | None | Start from an existing SFT GGUF LoRA adapter and hold it as the frozen reference policy (reference skipped on `simpo`). |
 | `--rescale-init-scale` | Off | Rescale initial `lora_b` weights when explicit scale flags differ from `--init-adapter`. |
 | `--learning-rate F` | `1e-4` | Set the base AdamW learning rate. |
 | `--lora-plus-ratio F` | `1.0` | Multiply the learning rate on `lora_b` weights relative to `lora_a` (LoRA+). |
@@ -1176,7 +1176,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--keys LIST` | The 7 standard attention and MLP paths | Comma-separated layer-relative module paths to adapt, such as `self_attn.q_proj,mlp.down_proj` (head keys refused). |
 | `--grad-checkpoint` | On | Recompute layer activations during backward to reduce memory use. |
 | `--no-grad-checkpoint` | Off | Keep layer activations in memory during backward (unsupported architectures are still refused). |
-| `--kv-bits BITS` | None | Quantize rollout KV cache with affine uniform quantization (`2`, `3`, `4`, `6`, or `8` bits, group size 64). |
+| `--kv-bits BITS` | None | Quantize rollout KV cache with affine uniform quantization (`2`, `3`, `4`, `6`, or `8` bits, group size 64, disallowed offline with `--dpo-data`). |
 | `--system-prompt STR` | None | Prepend this system message before templated user prompts. |
 | `--thinking MODE` | Template default | Set thinking control to `on`, `off`, or `adaptive`. |
 | `--no-chat-template` | Off | Tokenize `prompt` text directly (refuses `messages`, system, thinking). |
