@@ -46,7 +46,13 @@ and a join the tightest follower has no room for defers before the
 governor is asked: nothing evicted on this Mac gives a follower room.
 The deferral line names that follower and its price, and past the
 ceiling the handoff sheds here only when this Mac's own projection is
-short too, over its working set or its governed budget.
+short too, over its working set or its governed budget. When a request
+reaches the follower and hits its headroom limit, the follower tries to
+evict landed peer snapshots before answering ``E_NO_ROOM``, which arrives
+as ``ClusterNoRoomError`` (a ``ClusterMemoryError`` subclass). The tick
+guard contains a clean prefill-arm ``E_NO_ROOM`` to the joining row(s)
+without dropping live decode rows, while a decode-step or mid-extend
+refusal drops and replays the engine.
 
 The projection is conservative in one direction by design: a finished
 batch that has not yet released its footprint makes measured headroom

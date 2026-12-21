@@ -1546,10 +1546,13 @@ them from the bytes a cache holds a token, or, for a cache that holds
 none yet, a float16 key and value a layer at the model's width, or at
 its KV heads' width where that is wider. A cache
 allocates in steps, so the bytes it holds a token are never taken above
-that width price. An op
-past both the LOAD's `kv_bytes` that the live caches leave and this
+that width price. An op past both the LOAD's `kv_bytes` that the live caches leave and this
 Mac's headroom, as its reports give it to the coordinator's admission,
-is `E_NO_ROOM` with the caches as they were and the link open. Where
+first tries to drop the oldest landed peer snapshots (preferring the
+segment's own snapshots, all or none, keeping the op's own handles).
+Pending cross-segment drops are tracked by owner against the post-drop
+headroom read. When that still does not fit, the op is `E_NO_ROOM` with
+the live caches as they were and the link open. Where
 the header or a cache gives the price, a request inside the
 coordinator's admission is never refused here. The width price is only
 for a header with no KV costs, whose first prefill would else take any
@@ -2265,6 +2268,13 @@ A follower that runs out of memory answers `E_MEMORY`, which the link
 raises as `ClusterMemoryError`, a `RuntimeError`. The tick guard reads it
 as a memory error and as a command buffer that failed, since the local
 layers of the step already ran: the engine is dropped, its rows requeue,
+and the split stands. A follower admission refusal answers `E_NO_ROOM`,
+which the link raises as `ClusterNoRoomError`, a subclass of
+`ClusterMemoryError`. When it fires only in the prefill arm without
+spoiling a live decode batch, the tick guard keeps the decode batch and
+its salvaged tokens, drops only the joining prompt batch, and rebuilds
+those rows so a repeat refusal fails the joining row alone. A decode-step
+or mid-extend `E_NO_ROOM` drops and replays the engine like `E_MEMORY`,
 and the split stands. A follower's op that fails on any other command
 buffer failure answers `E_INTERNAL` with `command_buffer` true in its
 meta, which the link raises as `ClusterCommandBufferError`, a

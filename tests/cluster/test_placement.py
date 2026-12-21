@@ -892,9 +892,11 @@ def test_transient_overhead_scales_with_rows_handles_list_heads_and_peer_nax(mon
     from gmlx.gen import prefill_decay as pd
     from gmlx.serve import capacity
 
-    # 1. Dense unfused fallback scales with rows.
-    t1 = capacity._transient_bytes(8, 1024, decl=None, kv_fp16=True, rows=1)
-    t4 = capacity._transient_bytes(8, 1024, decl=None, kv_fp16=True, rows=4)
+    # 1. Dense unfused fallback scales with rows when requested by placement.
+    t1 = capacity._transient_bytes(8, 1024, decl=None, kv_fp16=True, rows=1,
+                                   scale_dense_rows=True)
+    t4 = capacity._transient_bytes(8, 1024, decl=None, kv_fp16=True, rows=4,
+                                   scale_dense_rows=True)
     assert t4 == pytest.approx(4 * t1)
 
     # 2. NAX and non-NAX peers at head_dim=256 price symmetrically in both
@@ -1015,7 +1017,7 @@ def test_node_overhead_uses_peer_ram_working_set_cap(monkeypatch):
     seen_caps: list = []
 
     def spy_transient(heads, depth, *, decl=None, kv_fp16=False, rows=1,
-                      cap=None, nax=None):
+                      cap=None, nax=None, scale_dense_rows=False):
         seen_caps.append(cap)
         return 1024.0
 
