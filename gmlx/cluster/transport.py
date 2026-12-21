@@ -172,9 +172,9 @@ class _PayloadLease:
 
     __slots__ = ("_nbytes", "_done")
 
-    def __init__(self, nbytes: int):
+    def __init__(self, nbytes: int, *, active: bool = False):
         self._nbytes = int(nbytes)
-        self._done = False
+        self._done = not active
 
     def release(self) -> None:
         global _RECV_RESERVED
@@ -201,8 +201,8 @@ def _reserve_payload(header: protocol.Header, room_fn) -> _PayloadLease:
             room = max(0, avail)
         else:
             _RECV_RESERVED += nbytes
+            lease._done = False
     if room is not None:
-        lease._done = True
         raise ClusterFrameTooLarge(
             f"a {protocol.op_name(header.op)} of {nbytes} payload bytes, past the "
             f"{room} bytes of memory that are free", header=header, room=room)
