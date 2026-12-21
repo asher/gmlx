@@ -263,7 +263,8 @@ def get_expert_cache_gb():
 
 
 def get_quantized_kv_bits():
-    kv_bits = float(os.environ.get("KV_BITS", 0))
+    # gmlx: treat empty string as unset (split_env masks ambient KV_BITS with "").
+    kv_bits = float(os.environ.get("KV_BITS") or 0)
     return kv_bits or None
 
 
@@ -288,7 +289,8 @@ def get_kv_quant_scheme():
 
 
 def get_max_kv_size(model: str):
-    max_kv_tokens = int(os.environ.get("MAX_KV_SIZE", 0))
+    # gmlx: treat empty string as unset (split_env masks ambient MAX_KV_SIZE with "").
+    max_kv_tokens = int(os.environ.get("MAX_KV_SIZE") or 0)
     if max_kv_tokens == 0:
         return None
     if get_quantized_kv_bits() is not None:
@@ -300,7 +302,8 @@ def get_max_kv_size(model: str):
 def get_configured_context_limit():
     if runtime.config.max_kv_size is not None:
         return runtime.config.max_kv_size or None
-    max_kv_tokens = int(os.environ.get("MAX_KV_SIZE", 0))
+    # gmlx: treat empty string as unset (split_env masks ambient MAX_KV_SIZE with "").
+    max_kv_tokens = int(os.environ.get("MAX_KV_SIZE") or 0)
     return max_kv_tokens or None
 
 

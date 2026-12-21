@@ -2962,3 +2962,146 @@ def test_push_release_bumps_gen_each_drops_handle_evictable_clears_expect_and_le
         assert target == f"{ro}.1" and new is True
     finally:
         os.chmod(ro, 0o600)
+
+
+def test_split_blank_env_capacity_width_noroom_snapshots_cycle_and_pair_port(
+        tmp_path, monkeypatch, capsys):
+    import gc
+    import queue
+    import threading
+    import weakref
+    from types import SimpleNamespace
+
+    from gmlx._vendor.mlx_vlm.server import generation as srv_gen
+    from gmlx.cluster import cli, errors, host as H, listener as lst_mod, pairing, prepare
+    from gmlx.serve import capacity, tick_guard
+
+    # 1 & 2. Blank KV_BITS / MAX_KV_SIZE (from split_env) do not crash generation.py.
+    senv = prepare.split_env({"KV_BITS": "4", "KV_QUANT_SCHEME": "turbo"}, None)
+    assert senv["KV_BITS"] == "" and senv["MAX_KV_SIZE"] == ""
+    monkeypatch.setenv("KV_BITS", senv["KV_BITS"])
+    monkeypatch.setenv("MAX_KV_SIZE", senv["MAX_KV_SIZE"])
+    monkeypatch.setattr(srv_gen.runtime.config, "max_kv_size", None)
+    assert srv_gen.get_quantized_kv_bits() is None
+    assert srv_gen.get_max_kv_size("m") is None
+    assert srv_gen.get_configured_context_limit() is None
+
+    # 3. capacity._transient_bytes scales dense fallback by rows only when requested.
+    one = capacity._transient_bytes(32, 4096, rows=1)
+    eight = capacity._transient_bytes(32, 4096, rows=8)
+    eight_place = capacity._transient_bytes(32, 4096, rows=8, scale_dense_rows=True)
+    assert eight == one
+    assert eight_place == 8 * one
+
+    # 4. E_NO_ROOM maps to ClusterNoRoomError (RuntimeError, caught by tick_guard).
+    err = errors.remote_error(errors.Status.E_NO_ROOM, "short", peer="b")
+    assert isinstance(err, errors.ClusterNoRoomError)
+    assert isinstance(err, RuntimeError)
+    assert tick_guard.is_memory_error(err)
+
+    # 5. SegmentHost._admit evicts oldest peer snapshots before refusing E_NO_ROOM.
+    h = object.__new__(H.SegmentHost)
+    h.spec = SimpleNamespace(start=0, end=2, kv_bytes=0)
+    h.live_bytes = 0
+    h.cache_bytes = 0
+    h.held = {}
+    h.priced = {}
+    h.on_evicted = None
+    h.model = None
+    freed_state = [False]
+    h.headroom = lambda: 2048 if freed_state[0] else 0
+    h.snapshot_room = SimpleNamespace(
+        take=lambda short, keep=None: [(h, 1, short)],
+        freeing=lambda _hs: None,
+        dropped=lambda _hs, **_k: None,
+    )
+    h._drop_snapshots = lambda _v: freed_state.__setitem__(0, True)
+    h._admit(1024, "a FORWARD")
+    assert freed_state[0] is True
+
+    # 6. SegmentHost.call clears job.error so failed job objects break reference cycles.
+    h2 = H.SegmentHost.__new__(H.SegmentHost)
+    h2._lock = threading.Lock()
+    h2.stopped = False
+    h2._exiting = True
+    h2.died = False
+    h2.on_died = None
+    h2.dropped = False
+    h2.spec = SimpleNamespace(start=0, end=2)
+    h2.live = 0
+    h2.model = None
+    h2.adapter = None
+    h2._spec_cache = None
+    h2.on_stopped = None
+    h2.held = {}
+    h2.priced = {}
+    h2.cache_bytes = 0
+    h2.live_bytes = 0
+    h2.handles = 0
+    h2._jobs = queue.Queue()
+    captured = []
+
+    class _Payload:
+        pass
+
+    def _boom():
+        payload = _Payload()
+        captured.append(weakref.ref(payload))
+        raise ValueError("fail 16")
+
+    t = threading.Thread(target=h2._run, daemon=True)
+    t.start()
+    try:
+        try:
+            h2.call(_boom)
+            raise AssertionError("expected ValueError")
+        except ValueError as got:
+            assert "fail 16" in str(got)
+    finally:
+        h2._jobs.put(None)
+        t.join(5)
+    gc.collect()
+    assert captured[0]() is None
+
+    # 8. Listener(port=8791, advertise_port=8790).mine() advertises 8790.
+    home = pairing.ClusterHome(tmp_path)
+    lst = lst_mod.Listener(home, name="alpha", port=8791, advertise_port=8790)
+    assert lst.mine()["port"] == 8790
+
+    # 9. _wait warns when bind is thunderbolt and only loopback addresses exist.
+    class _LoListener:
+        port = 8790
+        port_taken = False
+        addresses = ["127.0.0.1"]
+        refusal = None
+        pair_error = None
+        paired_record = None
+
+        def __init__(self, *a, **k):
+            self.paired = threading.Event()
+
+        def expect_pairing(self, *a, **k):
+            pass
+
+        def stop(self):
+            pass
+
+        def start(self, **_k):
+            return True
+
+        def paired_wait(self):
+            return False
+
+    monkeypatch.setattr(lst_mod, "Listener", _LoListener)
+    monkeypatch.setattr(cli, "_bind", lambda *_a, **_k: True)
+    monkeypatch.setattr(cli, "_wait_loop", None, raising=False)
+    # Smoke-check warning helper condition directly via cli._wait with immediate KeyboardInterrupt.
+    monkeypatch.setattr(cli, "_offer", lambda *_a, **_k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    ccfg = SimpleNamespace(
+        name="alpha", port=8790, bind="thunderbolt", discover=False,
+        timeout_s=5.0, forward_timeout_s=5.0, load_queue_timeout_s=5.0,
+        load_timeout_s=5.0,
+    )
+    args = SimpleNamespace(name=None, port=None)
+    assert cli._wait(args, home, ccfg) == 130
+    assert "no Thunderbolt Bridge address" in capsys.readouterr().out

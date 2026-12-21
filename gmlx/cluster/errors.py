@@ -98,6 +98,12 @@ class ClusterMemoryError(ClusterRemoteError, RuntimeError):
     so the tick's caches are spoiled and every row requeues."""
 
 
+class ClusterNoRoomError(ClusterMemoryError):
+    """The peer refused the op for lack of room (``E_NO_ROOM``). Subclasses
+    ClusterMemoryError (and RuntimeError) so the engine's tick guard contains
+    a FORWARD that hit it instead of failing every request on the split."""
+
+
 class ClusterCommandBufferError(ClusterRemoteError, RuntimeError):
     """A command buffer failed on the peer for a reason other than memory
     while it ran the op (``E_INTERNAL`` with ``command_buffer`` true in
@@ -112,6 +118,8 @@ def remote_error(status: int, message: str = "", *, peer: str | None = None,
     cls = ClusterRemoteError
     if int(status) == Status.E_MEMORY:
         cls = ClusterMemoryError
+    elif int(status) == Status.E_NO_ROOM:
+        cls = ClusterNoRoomError
     elif int(status) == Status.E_INTERNAL and (meta or {}).get("command_buffer") is True:
         cls = ClusterCommandBufferError
     return cls(status, message, peer=peer, meta=meta)

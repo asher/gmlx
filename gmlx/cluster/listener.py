@@ -193,10 +193,12 @@ class Listener:
                  bind: str = "thunderbolt", transport: Transport | None = None,
                  addresses: list[str] | None = None,
                  stat_provider: StatProvider | None = None,
-                 timeouts: Timeouts | None = None):
+                 timeouts: Timeouts | None = None,
+                 advertise_port: int | None = None):
         self.home = home
         self.name = name
         self.port = port
+        self._advertise_port = advertise_port
         self.bind = bind
         self.transport = transport or TcpTransport()
         self._want = addresses
@@ -269,8 +271,10 @@ class Listener:
 
     def mine(self) -> dict:
         if self._mine is None:
+            advertised = (self._advertise_port if self._advertise_port is not None
+                          else self.port)
             self._mine = {**identity.node_info(self.home.node_id(), self.name),
-                          "port": self.port}
+                          "port": advertised}
         return self._mine
 
     def handle(self, op: int, fn: Handler) -> None:
@@ -388,7 +392,7 @@ class Listener:
             _log.warning(self.refusal)
             return False
         self.port = port
-        if self._mine is not None:
+        if self._mine is not None and self._advertise_port is None:
             self._mine["port"] = port
         return True
 
@@ -1041,6 +1045,8 @@ class Listener:
         conn = s.conn
         stall = self.timeouts.timeout_s
         while not self._stop.is_set() and not conn.closed:
+            # Drop the previous request/reply payload before blocking on recv.
+            req = reply = None
             try:
                 req = conn.recv(deadline=None, stall_s=stall, drain_oversize=True)
             except ClusterFrameTooLarge as big:

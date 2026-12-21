@@ -227,6 +227,12 @@ class SnapshotRoom:
         self.pool = pool
         self.entry = entry
 
+    def take(self, short: int, keep: int | None = None) -> list:
+        """Take the oldest landed snapshots covering ``short`` bytes (aside
+        from ``keep`` on this segment), returning ``[(host, handle, nbytes)]``
+        for the caller to drop."""
+        return self.pool.take_snapshots(self.entry, short, keep)
+
     def book(self, handle: int, nbytes: int, source: int, *, min_self: int = 0) -> list:
         """Room for a snapshot of ``nbytes`` under ``handle``, before its
         clone from ``source``, which is used and never taken. Returns the
@@ -769,9 +775,15 @@ class _Segments:
 
     def _take_snaps(self, want: int, keep=None) -> list:
         """Under _lock: the oldest landed snapshots of segments in the
-        pool, ``keep`` aside, whose bytes cover ``want``, or all of them
-        when they cannot. Drops the records of segments that left the pool
-        on the way."""
+        pool, ``keep`` aside (one key or a collection of keys), whose bytes
+        cover ``want``, or all of them when they cannot. Drops the records
+        of segments that left the pool on the way."""
+        if isinstance(keep, (set, frozenset)):
+            keep_set = keep
+        elif keep is None:
+            keep_set = frozenset()
+        else:
+            keep_set = frozenset({keep})
         book = self._snap_book()
         out: list = []
         got = 0
@@ -780,7 +792,7 @@ class _Segments:
                 break
             if not self._in_pool(snap.entry):
                 del book[key]
-            elif snap.ready and key != keep:
+            elif snap.ready and key not in keep_set:
                 out.append(snap)
                 got += snap.nbytes
         return out
@@ -984,6 +996,27 @@ class _Segments:
             taken = self._taken(snaps)
             book[(entry.segment, handle)] = _Snap(entry, handle, nbytes)
             entry.snapshot_bytes += nbytes
+            self._publish()
+        return taken
+
+    def take_snapshots(self, entry: _Entry, short: int,
+                       keep_handles=None) -> list:
+        """Take the oldest landed peer snapshots covering ``short`` bytes
+        (keeping ``keep_handles`` on ``entry.segment``) and return
+        ``[(host, handle, nbytes)]`` for the caller to drop."""
+        if short <= 0:
+            return []
+        if keep_handles is None:
+            keep = frozenset()
+        elif isinstance(keep_handles, int):
+            keep = frozenset({(entry.segment, keep_handles)})
+        else:
+            keep = frozenset((entry.segment, h) for h in keep_handles)
+        with self._lock:
+            snaps = self._take_snaps(int(short), keep)
+            if not snaps:
+                return []
+            taken = self._taken(snaps)
             self._publish()
         return taken
 

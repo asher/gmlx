@@ -1616,7 +1616,8 @@ def test_non_snapshot_cache_clone_unpools_arrays_releases_kv_own_and_buffered_tr
     seal_ring_own(brc, mx.zeros((1,), dtype=mx.float32))
     assert ring_owned(brc, brc.keys, brc.values)
     brc.trim(2)
-    assert not ring_owned(brc, brc.keys, brc.values)
+    # trim() preserves ring ownership so MTP rejected-draft rollback stays on its fast path.
+    assert ring_owned(brc, brc.keys, brc.values)
 
 
 def test_disk_apc_skips_remote_standins_and_retirement_catches_miss(follower, caplog):

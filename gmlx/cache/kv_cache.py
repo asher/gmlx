@@ -3748,7 +3748,6 @@ class BufferedRotatingKVCache(RotatingKVCache):
         return v[..., : self._idx, :]
 
     def trim(self, n):
-        release_ring(self)
         n = min(int(n), self._idx, self.offset)
         self.offset -= n
         self._idx -= n

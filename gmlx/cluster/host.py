@@ -394,7 +394,10 @@ class SegmentHost:
                 job.done.wait()
                 raise
         if job.error is not None:
-            raise job.error
+            # Break the job <-> traceback reference cycle so freed caches drop
+            # immediately instead of waiting for cyclic GC.
+            err, job.error = job.error, None
+            raise err
         return job
 
     def post(self, fn: Callable[[], Any]) -> bool:
@@ -437,6 +440,7 @@ class SegmentHost:
                             # it goes back to its own caps.
                             cb_phase.idle()
                     finally:
+                        job.fn = None
                         job.ended_ns = time.monotonic_ns()
                         job.done.set()
         except Exception:  # noqa: BLE001 - logged; the host stops
@@ -759,6 +763,16 @@ class SegmentHost:
         if sizes or used:
             self.snapshot_room.changed(sizes, used)
 
+    def _drop_taken(self, taken: list) -> None:
+        by_host: dict = {}
+        for host, h, n in taken:
+            by_host.setdefault(host, []).append((h, n))
+        mine = by_host.pop(self, [])
+        for host, victims in by_host.items():
+            host.drop_snapshots(victims)
+        if mine:
+            self._drop_snapshots(mine)
+
     def _book(self, new: int, nbytes: int, source: int, *, min_self: int = 0) -> None:
         """Count a clone that runs as no request's cache yet with the pool
         before it is made, dropping the snapshots taken for its room.
@@ -773,14 +787,7 @@ class SegmentHost:
         except SegmentNoRoom as e:
             raise SegmentOpError(Status.E_NO_ROOM, str(e)) from None
         self.priced[new] = nbytes
-        by_host: dict = {}
-        for host, h, n in taken:
-            by_host.setdefault(host, []).append((h, n))
-        mine = by_host.pop(self, [])
-        for host, victims in by_host.items():
-            host.drop_snapshots(victims)
-        if mine:
-            self._drop_snapshots(mine)
+        self._drop_taken(taken)
 
     def drop_snapshots(self, victims: list) -> None:
         """Drop the snapshots ``[(handle, nbytes)]`` the pool took, on the
@@ -839,13 +846,16 @@ class SegmentHost:
 
     # The room of the request caches.
 
-    def _admit(self, nbytes: int, what: str, *, promote: int = 0) -> None:
+    def _admit(self, nbytes: int, what: str, *, promote: int = 0,
+               keep=None) -> None:
         """Refuse, E_NO_ROOM, ``what``, which allocates about ``nbytes`` of new
         memory (and promotes ``promote`` already-resident bytes from non-live
         to live), past both the KV room its LOAD booked and live headroom.
         Already-resident non-live caches are excluded from ``headroom()`` once,
         so only ``nbytes`` is checked against live headroom while
-        ``nbytes + promote`` is checked against booked ``kv_bytes``."""
+        ``nbytes + promote`` is checked against booked ``kv_bytes``. When
+        short of live headroom, oldest evictable prefix snapshots are dropped
+        before refusing."""
         if nbytes <= 0 and promote <= 0:
             return
         left = self.spec.kv_bytes - self.live_bytes
@@ -858,6 +868,19 @@ class SegmentHost:
             room = ram_bytes() - self.cache_bytes
         if nbytes <= int(room):
             return
+        take_fn = getattr(getattr(self, "snapshot_room", None), "take", None)
+        if callable(take_fn):
+            taken = take_fn(nbytes - int(room), keep)
+            if isinstance(taken, list) and taken:
+                self._drop_taken(taken)
+                _clear_idle_cache()
+                room = self.headroom()
+                if room is None:
+                    from .identity import ram_bytes
+
+                    room = ram_bytes() - self.cache_bytes
+                if nbytes <= int(room):
+                    return
         avail = max(left - promote, int(room), 0)
         need = max(nbytes, promote)
         raise SegmentOpError(Status.E_NO_ROOM, (
@@ -999,7 +1022,8 @@ class SegmentHost:
             grow += bpt * delta
         return held.rows * int(grow)
 
-    def _admit_op(self, op: Op, hs: list, meta: dict) -> None:
+    def _admit_op(self, op: Op, hs: list, meta: dict, *,
+                  keep=None) -> None:
         """:meth:`_admit` of what ``op`` on the caches ``hs`` allocates in
         memory before it runs: a reserve's growth, a live copy or row extract,
         or a copying join or merge. Zero-copy row-batch joins add nothing;
@@ -1045,7 +1069,7 @@ class SegmentHost:
         elif op == Op.CACHE_MERGE and hs:
             grow = _join_copy_bytes(hs, replace_first=False,
                                     prefix_lens=meta.get("prefix_lens") is not None)
-        self._admit(grow, protocol.op_name(op), promote=promote)
+        self._admit(grow, protocol.op_name(op), promote=promote, keep=keep)
 
     def _apply(self, op: Op, handles: list[int], meta: dict, new: int | None) -> dict:
         if op == Op.CACHE_FREE:
@@ -1084,7 +1108,7 @@ class SegmentHost:
             if len(hs) > MAX_BATCH_ROWS:
                 raise SegmentOpError(Status.E_REFUSED, (
                     f"CACHE_MERGE names {len(hs)} caches, past the {MAX_BATCH_ROWS} limit"))
-        self._admit_op(op, hs, meta)
+        self._admit_op(op, hs, meta, keep=frozenset(handles) if handles else None)
         if op == Op.CACHE_MAKE:
             stamp = _cascade_of(meta)
             held = self._make(meta)

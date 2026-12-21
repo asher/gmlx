@@ -975,7 +975,8 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
         ctx_i = int(ctx)
         rows_i = max(1, int(width))
         overhead = capacity._transient_bytes(heads, ctx_i, decl=decl,
-                                             kv_fp16=kv_fp16, rows=rows_i)
+                                             kv_fp16=kv_fp16, rows=rows_i,
+                                             scale_dense_rows=True)
 
         def _node_overhead(offer: Offer) -> int:
             if offer.local:
@@ -990,7 +991,7 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
             try:
                 return int(capacity._transient_bytes(
                     heads, ctx_i, decl=decl, kv_fp16=kv_fp16, rows=rows_i,
-                    cap=peer_cap, nax=nax))
+                    cap=peer_cap, nax=nax, scale_dense_rows=True))
             except Exception:
                 _log.debug("cluster: per-node overhead estimate failed for %s",
                            offer.name, exc_info=True)

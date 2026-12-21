@@ -356,11 +356,13 @@ def frontier_width(min_ctx: int = _FRONTIER_MIN_CTX) -> int | None:
 def _transient_bytes(heads: int | None, depth: int, *, decl=None,
                      kv_fp16: bool = False, rows: int = 1,
                      cap: float | None = None,
-                     nax: bool | None = None) -> float:
+                     nax: bool | None = None,
+                     scale_dense_rows: bool = False) -> float:
     """The prefill score transient at ``depth`` for ``rows`` prompts that
     prefill together: the declared fused price when the model type has
-    one that applies (``decl``, ``kv_fp16``), else the dense price, which
-    scales with ``rows``. The declared price is held at the cap, so
+    one that applies (``decl``, ``kv_fp16``), else the dense price. Only
+    cluster placement passes ``scale_dense_rows=True`` so single-Mac boot
+    tables keep full decode width. The declared price is held at the cap, so
     it never falls with depth and the table's search is sound. Optional
     ``cap`` and ``nax`` override this Mac's body cap and NAX check when
     pricing a peer node."""
@@ -377,7 +379,8 @@ def _transient_bytes(heads: int | None, depth: int, *, decl=None,
     if declared is not None:
         return declared
     step = min(_SCORE_CHUNK, max(1, depth))
-    return heads * step * (depth + step) * 2.0 * max(1, int(rows))
+    factor = max(1, int(rows)) if scale_dense_rows else 1
+    return heads * step * (depth + step) * 2.0 * factor
 
 
 def _kvarn_boot_pricing(geometry, e, raw, cfg, mtp):

@@ -728,8 +728,22 @@ def prepare_cluster(cfg, *, off: bool = False) -> None:
             async with original(app_) as state:
                 yield state
         finally:
-            with _RECHECK_LOCK:
-                _LIVE = _RECHECK = False
+            def _mark_stopping() -> None:
+                global _LIVE, _RECHECK
+                with _RECHECK_LOCK:
+                    _LIVE = _RECHECK = False
+
+            if _RECHECK_LOCK.acquire(blocking=False):
+                try:
+                    _LIVE = _RECHECK = False
+                finally:
+                    _RECHECK_LOCK.release()
+            else:
+                try:
+                    await asyncio.to_thread(_mark_stopping)
+                except asyncio.CancelledError:
+                    _mark_stopping()
+                    raise
             # A reload may have started it since, or startup may have been
             # cancelled or raised after _start() created _NODE.
             if on or _NODE is not None:

@@ -570,7 +570,7 @@ def _join(a, home, ccfg) -> int:
         rec = home.add_peer(PeerRecord(
             node_id=theirs["node_id"],
             name=alias or clean_name(peer_text(theirs.get("name"))) or "peer", key=key.hex(),
-            host=host, port=port_of(theirs.get("port")) or port, paired_at=time.time()),
+            host=host, port=port_of(theirs.get("port")) or ccfg.port, paired_at=time.time()),
             own=_name(ccfg))
     except (PairingError, OSError) as e:
         print(f"error: the other Mac stored the pairing and this one could not ({e}); "
@@ -830,6 +830,7 @@ def _wait(a, home, ccfg) -> int:
     name = _name(ccfg)
     port = ccfg.port if a.port is None else a.port
     lst = Listener(home, name=name, port=port, bind=ccfg.bind,
+                   advertise_port=ccfg.port,
                    timeouts=Timeouts.from_cfg(ccfg))
     # Armed before the port opens, so the other Mac can never connect
     # ahead of it.
@@ -862,6 +863,12 @@ def _wait(a, home, ccfg) -> int:
             print(f"Port {port} is in use on this Mac. If gmlx holds it, this pairing goes "
                   "through it. If another program holds it, press Ctrl-C and run again "
                   "with --port.")
+        elif ccfg.bind == "thunderbolt" and all(_loopback(h) for h in lst.addresses):
+            print(
+                "warning: no Thunderbolt Bridge address was found; pairing is listening "
+                "on loopback only. Connect the Thunderbolt cable before pairing two Macs.",
+                flush=True,
+            )
         print(f"pairing code: {code}")
         print(f"On the other Mac, run: gmlx cluster pair {code}")
         adv = _offer_handed(lst, home, ccfg, name, port) if handed else \
