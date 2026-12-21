@@ -637,10 +637,10 @@ def test_split_admission_zeroes_state_only_peer_transient_and_caps_stale_live_by
     assert hop.live_bytes == 123456
 
 
-def test_follower_snapshot_bytes_report_and_count_in_split_admission_and_floor(bound, monkeypatch):
+def test_follower_snapshot_bytes_report_and_count_in_split_admission_only(bound, monkeypatch):
     """Followers report snapshots_ready_bytes beside headroom_bytes on cache ops
-    and FORWARD; split_admission and memory.floor count them as room while
-    keeping raw hop.headroom_bytes unchanged."""
+    and FORWARD; split_admission counts them as room on both peer_kv_costs and
+    peer_shares paths while memory.floor keeps raw headroom_bytes."""
     import mlx.core as mx
 
     from gmlx.cluster import host as H, protocol
@@ -719,8 +719,8 @@ def test_follower_snapshot_bytes_report_and_count_in_split_admission_and_floor(b
     hop.run(mx.zeros((1, 1, 4), mx.float32), {}, None)
     assert hop.headroom_bytes == 100 and hop.snapshots_ready_bytes == 0
 
-    # Split.peer_snapshot_bytes feeds both memory.floor and split_admission
-    # (peer_shares and peer_kv_costs), while hop.headroom_bytes stays raw.
+    # Split.peer_snapshot_bytes feeds split_admission (peer_shares and
+    # peer_kv_costs), while memory.floor keeps raw headroom_bytes.
     split = object.__new__(Split)
     split.hops = [hop]
     split._shares = [1.0]
@@ -732,7 +732,7 @@ def test_follower_snapshot_bytes_report_and_count_in_split_admission_and_floor(b
     assert split.peer_snapshot_bytes() == {"beta": 700}
     model = SimpleNamespace(_gmlx_split=split)
     bound(split)
-    assert memory.floor(500) == 500 and memory.floor(1000) == 800
+    assert memory.floor(1000) == 100
     assert hop.headroom_bytes == 100
     local, best = memory.split_admission(model, 300.0, 50.0, 1000.0)
     assert local == 1000.0 and best == (350.0, 800.0, "beta", 300.0)
@@ -744,3 +744,32 @@ def test_follower_snapshot_bytes_report_and_count_in_split_admission_and_floor(b
     )
     assert local2 == 1000.0 and best2 is not None
     assert best2[1] == 800.0 and best2[2] == "beta"
+
+
+def test_moe_prefill_chunk_stays_stock_when_follower_raw_headroom_is_under_floor(
+        bound, monkeypatch):
+    """A follower under the MoE wide-chunk floor stays on the stock 2048 chunk
+    even when it holds 40 GiB of evictable snapshots."""
+    from gmlx.cluster.coordinator import Split
+    from gmlx.cluster.hop import Hop
+
+    hop = Hop(SimpleNamespace(peer="beta", on_evicted=None), 1, 2, 4)
+    hop.headroom_bytes = 8 << 30
+    hop.snapshots_ready_bytes = 40 << 30
+    split = object.__new__(Split)
+    split.hops = [hop]
+    split._shares = [1.0]
+    split._peer_kv_costs = None
+    split.closed = False
+    model = SimpleNamespace(_gmlx_split=split)
+    bound(split)
+
+    monkeypatch.setattr(pd, "_wide_step", lambda: 4096)
+    monkeypatch.setattr(pd, "_enabled", lambda: True)
+    monkeypatch.setattr(pd, "_moe_widths", lambda _m: (64, 2))
+    monkeypatch.setattr(pd, "_headroom_bytes", lambda: 64 << 30)
+    monkeypatch.setattr("gmlx.stream.expert_streaming.experts_streamed", lambda _m: False)
+
+    assert pd.moe_base_step(model, rows=1) is None
+    hop.headroom_bytes = 25 << 30
+    assert pd.moe_base_step(model, rows=1) == 4096
