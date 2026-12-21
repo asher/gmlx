@@ -1,9 +1,11 @@
 # Cluster internals
 
 The `gmlx/cluster` package links paired Macs and splits a model's layers
-between them. [Clusters](../cluster.md) is the user guide. This page
-covers the link: the frame format, the handshake, the deadlines and the
-peer store.
+between them. [Clusters](../cluster.md) is the user guide and
+[Tuning and monitoring a cluster](../cluster-tuning.md) covers planning
+and metrics. This page covers the wire format, handshake, pairing and
+Local Network signing, file push, layer adapters, hosting, memory hooks,
+placement and HTTP routes.
 
 ## Modules
 

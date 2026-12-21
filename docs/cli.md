@@ -1486,7 +1486,7 @@ off for another reason such as its config or `GMLX_CLUSTER=0`, is not named. A `
 no runfile, so one line always says to stop it and start it again.
 Where the gmlx menu bar app is on disk, `pair` also gives it the Local
 Network keys, which macOS reads at the menu bar's next start
-([Clusters](cluster.md#pair-two-macs)).
+([Clusters](cluster.md#quick-start)).
 A Mac does not pair with itself, nor two Macs that hold one copied
 `node.json`; each Mac keeps the other under a name other than its own.
 
@@ -1520,7 +1520,7 @@ refuses that Mac from then on. The other Mac keeps its record until
 
 `plan MODEL` prints which layers of the model each Mac would hold, what
 each share needs against the room that Mac offers, and why, as
-[Plan a split](cluster.md#plan-a-split) describes. It asks each paired Mac
+[Plan a split](cluster-tuning.md#plan-a-split) describes. It asks each paired Mac
 for its room and reads only the GGUF's header.
 
 | Flag | Default | Meaning |
@@ -1534,7 +1534,7 @@ for its room and reads only the GGUF's header.
 | `--config FILE` | The first default location | Read the cluster block and the model from this config. |
 
 `bench MODEL` measures a split model on the server running on this Mac,
-as [Tune a split](cluster.md#tune-a-split) describes. Each arm pins a
+as [Tune a split](cluster-tuning.md#tune-a-split) describes. Each arm pins a
 placement through `POST /v1/cluster/pin`, which reloads the model and
 may unload other models no request is using, then sends a warm request,
 which it does not count, and the timed ones. A request whose stream

@@ -61,7 +61,7 @@ Any variable not on either page is internal and may change between releases.
 | `GMLX_RESIDENCY_KEEPALIVE_S` | `600` | Seconds an idle server keeps model memory wired after a request so the next starts immediately. Yields to memory pressure and loads. `0` disables. |
 | `GMLX_IMAGE_CHAT_SHARE` | `0.5` | Chat's GPU share while an image runs, `0` to `0.9`, or `off`. A clip gives chat more, as [Video jobs](internals/image-serving.md#video-jobs) says. |
 | `GMLX_CLUSTER` | Unset | `0` turns the experimental [cluster](cluster.md) off in this process, over `cluster.enabled`, so a paired Mac runs alone. |
-| `GMLX_CLUSTER_LOG` | Unset | A file that each forward of each split appends its [stage times](cluster.md#watch-a-split) to, as a CSV row. |
+| `GMLX_CLUSTER_LOG` | Unset | A file that each forward of each split appends its [stage times](cluster-tuning.md#watch-a-split) to, as a CSV row. |
 | `GMLX_CLUSTER_ALLOW_SKEW` | `0` | `1` lets this Mac link to a paired Mac whose gmlx source differs at the same version. Set it on both Macs. Versions that differ still refuse. |
 
 ## Runtime

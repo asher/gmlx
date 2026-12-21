@@ -14,6 +14,7 @@ agent or chat app that does not connect, read its entry under
 - [Video generation](#video-generation)
 - [ComfyUI](#comfyui)
 - [Container mode](#container-mode)
+- [Clusters](#clusters)
 - [Voice](#voice)
 - [Distillation](#distillation)
 - [Logs and files](#logs-and-files)
@@ -628,6 +629,64 @@ memory refusals.
 [Container and agent troubleshooting](container-troubleshooting.md)
 covers Apple container setup, mounts, ports, image builds and custom
 agent failures.
+
+## Clusters
+
+Cluster mode is experimental. Multi-Mac Thunderbolt operation and macOS
+Local Network permission have not yet been tested on real two-Mac
+hardware.
+
+### `hint: macOS Local Network permission may be off`
+
+macOS holds back Thunderbolt Bridge traffic until the app that runs gmlx
+is allowed to reach the local network. `gmlx doctor` names the app that
+holds the permission (your terminal app for CLI commands, or the gmlx
+app for `gmlx service`).
+
+- Open System Settings, Privacy and Security, Local Network, and turn on
+  that app.
+- For the menu bar app, run `gmlx restart` in a terminal to add the
+  Local Network keys if the server log asks for them.
+- Terminal, SSH sessions, launchd daemons and root processes are exempt
+  and need no permission.
+
+### `warning: no Thunderbolt Bridge address was found`
+
+Or `warning: the running gmlx serve listener on port N is bound to ...`.
+The server listens on the bridge addresses that existed when its cluster
+started, so a cable plugged in later is not picked up automatically.
+
+- Connect the Thunderbolt cable and confirm `gmlx cluster status` shows
+  the bridge up with an address.
+- Restart the server with `gmlx restart`, or the `launchctl kickstart -k`
+  command that `gmlx restart` prints for a `--headless` service.
+
+### `The server at ... runs with its cluster off`
+
+A server that started before the first pairing stays in single-Mac mode
+until it restarts or reloads.
+
+- Restart it with the command `gmlx cluster pair` or `gmlx cluster status`
+  prints (`gmlx restart` for background servers, or stop and start a
+  foreground `gmlx serve` in its terminal).
+- Or reload the running server with `POST /v1/reload` or `kill -HUP` to
+  start its cluster with the latest config. A reload never stops a
+  cluster that is already running.
+
+### `has different source files` or `install the same releases`
+
+Every Mac in a cluster must run the same versions of `gmlx`,
+`mlx-kquant` and `mlx`, and the same source files.
+
+- Upgrade or reinstall so all Macs report the same versions in
+  `gmlx cluster status`.
+- For development builds with identical versions but different source
+  files, set `GMLX_CLUSTER_ALLOW_SKEW=1` on both Macs to link anyway.
+
+### `drain to make room; retry when they are unloaded` (503)
+
+Another Mac's split model holds layers in this Mac's memory while its
+requests run. See the 503 entries under [Memory](#memory).
 
 ## Voice
 

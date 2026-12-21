@@ -8,12 +8,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Experimental cluster mode: two Macs joined by a Thunderbolt cable and paired
-  with `gmlx cluster pair` split a model too big for one of them, and
-  `gmlx serve` runs it. Multi-Mac Thunderbolt operation and macOS Local
-  Network permission and menu bar app re-signing have not yet been tested on
-  real two-Mac hardware (existing multi-node tests run CPU-only over
-  loopback).
+- Experimental cluster mode: split a GGUF across Thunderbolt-paired Macs
+  with `gmlx cluster` and `gmlx serve` (CPU loopback tested only).
 - Experimental cluster pairing: the first pairing lets the gmlx menu bar app
   ask for the Local Network permission, and macOS asks once more for its
   microphone and notifications.

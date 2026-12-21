@@ -140,6 +140,7 @@ nav:
           - vlm.md
           - streaming.md
           - cluster.md
+          - cluster-tuning.md
           - long-context.md
           - lora.md
           - rl.md
