@@ -142,6 +142,7 @@ nav:
           - cluster.md
           - long-context.md
           - lora.md
+          - rl.md
           - capture.md
           - Model guides:
               - granite-switch.md

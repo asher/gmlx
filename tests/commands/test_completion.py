@@ -100,6 +100,22 @@ def test_choices_flag_value_completes_choices():
         ["on", "off", "adaptive"]
     assert completion._complete(["run", "--reasoning", ""]) == \
         ["show", "hide", "raw"]
+    assert completion._complete(["rl", "--algo", ""]) == \
+        ["dr_grpo", "grpo", "dapo"]
+    assert completion._complete(["rl", "--overlong", ""]) == \
+        ["mask", "soft_penalty", "keep"]
+    assert completion._complete(["rl", "--on-reward-error", ""]) == \
+        ["abort", "mask", "zero"]
+    assert completion._complete(["rl", "--thinking", ""]) == \
+        ["on", "off", "adaptive"]
+
+
+def test_rl_positional_completes_models_and_files(tmp_path):
+    cfg = _write_cfg(tmp_path)
+    lines = completion._complete(["rl", "--config", cfg, ""])
+    assert lines[0] == "::files"
+    vals = _vals(lines)
+    assert "qwen-fast" in vals and "gemma-vlm" in vals
 
 
 def test_theme_flag_value_completes_themes():

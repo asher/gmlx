@@ -150,6 +150,9 @@ install method, upgrading and
 - [LoRA training](https://asher.github.io/gmlx/lora.html) directly on
   quantized GGUF weights, writing GGUF adapters that can be served
   alongside the base model and mixed per request.
+- [Reinforcement learning (RLVR)](https://asher.github.io/gmlx/rl.html) with
+  Dr.GRPO, GRPO and DAPO (`gmlx rl`) directly over a frozen resident GGUF
+  base, using in-process Python verifiers or persistent subprocess workers.
 - Offline [distillation](https://asher.github.io/gmlx/distill.html) from a
   larger teacher GGUF into a small student LoRA.
 - [Activation capture and steering](https://asher.github.io/gmlx/capture.html)

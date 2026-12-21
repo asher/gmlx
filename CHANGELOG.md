@@ -25,6 +25,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Experimental cluster re-home: a model split while memory was short loads
   whole on its Mac once it fits there again and has sat idle for
   `cluster.rehome_idle_s` (300 s).
+- `gmlx rl` and `gmlx.tune.rl.train_rl` run Dr.GRPO, GRPO, and DAPO LoRA
+  training on resident GGUFs with memory preflight, Python and subprocess
+  verifiers, checkpoints, and eval.
 
 ### Fixed
 

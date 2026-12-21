@@ -625,11 +625,17 @@ def test_dspark_stage_direct_replay_counted_and_fused_append(monkeypatch):
         for k, v in segs.items()
         if isinstance(v, tuple)
     }
+    from gmlx.models.deepseek_v41 import model as v41
+
+    raw_grp = v41._nax_sparse_decode_enabled()
+    b1_key = ("boundary", 1) if raw_grp else ("boundary", 1, False)
+    b2_key = ("boundary", 2) if raw_grp else ("boundary", 2, False)
+    ch_key = "close_head" if raw_grp else ("close_head", False)
     assert states == {
         "front_0": "replay",
-        ("boundary", 1): "replay",
-        ("boundary", 2): "replay",
-        "close_head": "replay",
+        b1_key: "replay",
+        b2_key: "replay",
+        ch_key: "replay",
     }, states
 
     # reset() on same target keeps stage records warm.

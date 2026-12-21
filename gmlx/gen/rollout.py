@@ -47,6 +47,7 @@ class RolloutTrajectory:
     answer_text: str
     prompt_text: str
     meta: dict[str, Any]
+    prompt_id: str | None = None
 
 
 @dataclass
@@ -273,7 +274,7 @@ def rollout_batch(
     )
 
     try:
-        rendered_prompts: list[tuple[str, list[int], dict[str, Any]]] = []
+        rendered_prompts: list[tuple[str, list[int], dict[str, Any], str | None]] = []
         for item in prompt_items:
             prompt_text, prompt_ids = render_prompt(
                 item,
@@ -283,13 +284,15 @@ def rollout_batch(
                 apply_chat_template=apply_chat_template,
             )
             meta = dict(item.get("meta") or {})
-            rendered_prompts.append((prompt_text, prompt_ids, meta))
+            raw_id = item.get("id")
+            prompt_id = None if raw_id is None else str(raw_id)
+            rendered_prompts.append((prompt_text, prompt_ids, meta, prompt_id))
 
         row_specs: list[tuple[int, int]] = []
         prompt_id_lists: list[list[int]] = []
         prompt_kwargs: list[dict[str, Any]] = []
         row_settings: list[RowSettings] = []
-        for p_idx, (_ptext, pids, _meta) in enumerate(rendered_prompts):
+        for p_idx, (_ptext, pids, _meta, _pid) in enumerate(rendered_prompts):
             ids_arr = mx.array(pids, dtype=mx.int32)[None]
             embeds = lm.input_embeds(ids_arr)
             for s_idx in range(group_size):
@@ -368,7 +371,9 @@ def rollout_batch(
 
         results: list[RolloutTrajectory] = []
         spec_to_uid = {spec: uid for uid, spec in uid_to_spec.items()}
-        for p_idx, (prompt_text, prompt_ids, meta) in enumerate(rendered_prompts):
+        for p_idx, (prompt_text, prompt_ids, meta, prompt_id) in enumerate(
+            rendered_prompts
+        ):
             for s_idx in range(group_size):
                 uid = spec_to_uid[(p_idx, s_idx)]
                 text = detoks[uid].text
@@ -389,6 +394,7 @@ def rollout_batch(
                         answer_text=answer_text,
                         prompt_text=prompt_text,
                         meta=dict(meta),
+                        prompt_id=prompt_id,
                     )
                 )
         return results, stats
