@@ -597,13 +597,23 @@ def test_cli_help_validation_and_double_sigint(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(signal, "signal", fake_signal)
     monkeypatch.setattr(rl_cli.os, "write", lambda fd, data: written.append((fd, data)) or len(data))
 
+    killed = []
+    reraised = []
+    monkeypatch.setattr(rl_cli, "kill_active_workers_now", lambda: killed.append(True))
+    monkeypatch.setattr(rl_cli.os, "kill", lambda pid, sig: reraised.append((pid, sig)))
+
     def fake_train(_m, *, should_stop, out_path, **_kw):
         assert should_stop() is False
         first_handler = handlers["cur"]
         assert callable(first_handler)
         first_handler(signal.SIGINT, None)
         assert should_stop() is True
+        # First Ctrl-C keeps handler installed so a second Ctrl-C kills workers.
+        assert handlers["cur"] is first_handler
+        first_handler(signal.SIGINT, None)
+        assert killed == [True]
         assert handlers["cur"] == signal.SIG_DFL
+        assert reraised and reraised[-1][1] == signal.SIGINT
         captured_stop.append(should_stop())
         return out_path, 4
 
@@ -620,6 +630,8 @@ def test_cli_help_validation_and_double_sigint(tmp_path, monkeypatch, capsys):
     def _boom_write(_fd, _data):
         raise OSError("closed stderr")
 
+    killed.clear()
+    reraised.clear()
     monkeypatch.setattr(rl_cli.os, "write", _boom_write)
     rc3 = rl_cli.cmd_rl([
         "dummy.gguf", "--prompts", str(pfile), "--reward", "x:y",
@@ -701,6 +713,8 @@ def test_reward_worker_isolated_pgrp_and_immediate_crash(tmp_path):
 
 
 def test_adapter_out_path_safety_and_stop_before_step0(tmp_path, monkeypatch, capsys):
+    import os
+
     base_file = tmp_path / "base.gguf"
     base_file.write_bytes(b"BASE")
     init_file = tmp_path / "init.gguf"
@@ -746,8 +760,17 @@ def test_adapter_out_path_safety_and_stop_before_step0(tmp_path, monkeypatch, ca
     assert res["n_modules"] == 0
     assert out_file.read_bytes() == b"KEEP"
 
-    def _stop_early(_m, *, should_stop, out_path, **_kw):
-        return out_path, 0
+    # Case-insensitive alias / symlink / hardlink protection via samefile.
+    cap_base = tmp_path / "Scratch-Base.gguf"
+    cap_base.write_bytes(b"CAPBASE")
+    sym_base = tmp_path / "base-link.gguf"
+    sym_base.symlink_to(cap_base)
+    with pytest.raises(ValueError, match="must not overwrite base model"):
+        rl_mod._check_adapter_out_paths(str(sym_base), base_path=str(cap_base))
+    lower_base = tmp_path / "scratch-base.gguf"
+    if lower_base.exists() and os.path.samefile(cap_base, lower_base):
+        with pytest.raises(ValueError, match="must not overwrite base model"):
+            rl_mod._check_adapter_out_paths(str(lower_base), base_path=str(cap_base))
 
     handlers: dict[str, object] = {}
     orig_sig = signal.getsignal(signal.SIGINT)
@@ -765,6 +788,48 @@ def test_adapter_out_path_safety_and_stop_before_step0(tmp_path, monkeypatch, ca
     ])
     assert rc == 130
     assert "stopped before step 0; no adapter written" in capsys.readouterr().out
+
+
+def test_worker_kill_helper_and_slow_startup_crash_check(tmp_path):
+    # kill_active_workers_now terminates a hanging isolated worker and close clears tracking.
+    hang_py = tmp_path / "hang_kill.py"
+    hang_py.write_text("import time\nwhile True:\n    time.sleep(0.1)\n")
+    w = rl_reward.RewardWorker([sys.executable, str(hang_py)], timeout=5.0)
+    w.start()
+    assert w._proc is not None
+    pid = w._proc.pid
+    assert pid in rl_reward._ACTIVE_WORKER_PIDS
+    rl_reward.kill_active_workers_now()
+    assert w._proc.wait(timeout=3.0) != 0
+    w.close()
+    assert pid not in rl_reward._ACTIVE_WORKER_PIDS
+
+    # Slow-failing worker (survives initial 0.15s probe) is caught by check_alive().
+    slow_die = tmp_path / "slow_die.py"
+    slow_die.write_text("import sys, time\ntime.sleep(0.35)\nsys.exit(3)\n")
+    w_slow = rl_reward.RewardWorker([sys.executable, str(slow_die)], timeout=5.0)
+    w_slow.start()
+    assert w_slow._proc is not None
+    w_slow._proc.wait(timeout=3.0)
+    with pytest.raises(rl_reward.RewardWorkerError, match="exited unexpectedly with code 3"):
+        w_slow.check_alive()
+    assert w_slow._proc is None
+
+
+def test_user_error_location_skips_stdlib_frames(tmp_path):
+    ver_py = tmp_path / "bad_json_verif.py"
+    ver_py.write_text(
+        "import json\n"
+        "def score(meta, traj):\n"
+        "    json.loads('{bad')\n"
+        "    return 1.0\n"
+    )
+    fn = rl_reward.load_reward_callable(f"{ver_py}:score")
+    warns: list[str] = []
+    rl_mod._score_trajectories([_sample_traj()], fn, "zero", log_fn=warns.append)
+    assert len(warns) == 1
+    assert "bad_json_verif.py:3" in warns[0]
+    assert "decoder.py" not in warns[0]
 
 
 def test_validate_prompt_items_strict_and_reward_cwd_sibling_and_traceback(tmp_path, monkeypatch):

@@ -360,6 +360,21 @@ def _spawn_isolated_worker(argv: list[str]) -> _SpawnedProc | subprocess.Popen[b
     )
 
 
+_ACTIVE_WORKER_PIDS: set[int] = set()
+
+
+def kill_active_workers_now() -> None:
+    """Force-kill active isolated reward worker process groups immediately."""
+    for pid in list(_ACTIVE_WORKER_PIDS):
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
 class RewardWorker:
     """Persistent JSONL reward subprocess spawned with ``shell=False`` and ``stderr=None``.
 
@@ -402,6 +417,7 @@ class RewardWorker:
             raise RewardWorkerError(
                 f"failed to start reward worker {self.argv!r}: {e}"
             ) from e
+        _ACTIVE_WORKER_PIDS.add(self._proc.pid)
         self._buf = b""
         # Detect missing scripts or import-time crashes before loading the model.
         proc = self._proc
@@ -422,6 +438,18 @@ class RewardWorker:
             self.close()
             raise RewardWorkerError(
                 f"reward worker {self.argv!r} exited immediately with code {rc}"
+            )
+
+    def check_alive(self) -> None:
+        """Raise ``RewardWorkerError`` if the worker exited since startup."""
+        proc = self._proc
+        if proc is None:
+            raise RewardWorkerError("reward worker is not running")
+        rc = proc.poll()
+        if rc is not None:
+            self.close()
+            raise RewardWorkerError(
+                f"reward worker {self.argv!r} exited unexpectedly with code {rc}"
             )
 
     def close(self) -> None:
@@ -445,6 +473,7 @@ class RewardWorker:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=2.0)
+        _ACTIVE_WORKER_PIDS.discard(proc.pid)
 
     def __enter__(self) -> "RewardWorker":
         self.start()

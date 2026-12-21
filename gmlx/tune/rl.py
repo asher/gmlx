@@ -6,6 +6,7 @@ import contextlib
 import math
 import os
 import shlex
+import sysconfig
 import time
 import traceback
 from collections.abc import Callable, Sequence
@@ -46,6 +47,9 @@ from gmlx.tune.rl_ckpt import (
     adapter_file_identity,
     check_ckpt_dir_ready,
     check_ckpt_fingerprint,
+    effective_dpo_beta,
+    effective_learning_rate,
+    effective_steps,
     load_rl_checkpoint,
     model_file_identity,
     prompts_digest,
@@ -85,7 +89,7 @@ _SUPPORTED_OVERLONG = ("mask", "soft_penalty", "keep")
 @dataclass
 class RLConfig:
     algo: str = "dr_grpo"
-    steps: int = 100
+    steps: int | None = None
     prompts_per_step: int = 4
     group_size: int = 8
     rollout_batch_size: int | None = None
@@ -140,16 +144,22 @@ class RLConfig:
     hf_source: str | None = None
 
 
-def _effective_dpo_beta(cfg: RLConfig) -> float:
-    if cfg.dpo_beta is not None:
-        return float(cfg.dpo_beta)
-    return 2.0 if cfg.algo == "simpo" else 0.1
+_effective_dpo_beta = effective_dpo_beta
+_effective_learning_rate = effective_learning_rate
+_effective_steps = effective_steps
 
 
-def _effective_learning_rate(cfg: RLConfig) -> float:
-    if cfg.learning_rate is not None:
-        return float(cfg.learning_rate)
-    return 1e-5 if cfg.algo in _PREF_ALGOS else 1e-4
+def _same_path(a: str, b: str) -> bool:
+    ra = os.path.realpath(os.path.expanduser(a))
+    rb = os.path.realpath(os.path.expanduser(b))
+    if ra == rb:
+        return True
+    if os.path.exists(ra) and os.path.exists(rb):
+        try:
+            return os.path.samefile(ra, rb)
+        except OSError:
+            return False
+    return False
 
 
 def _check_adapter_out_paths(
@@ -160,13 +170,10 @@ def _check_adapter_out_paths(
 ) -> None:
     if out_path is None:
         return
-    out_real = os.path.realpath(os.path.expanduser(out_path))
-    if init_adapter is not None:
-        init_real = os.path.realpath(os.path.expanduser(init_adapter))
-        if out_real == init_real:
-            raise ValueError(
-                f"--adapter-out {out_path} must not overwrite --init-adapter {init_adapter}"
-            )
+    if init_adapter is not None and _same_path(out_path, init_adapter):
+        raise ValueError(
+            f"--adapter-out {out_path} must not overwrite --init-adapter {init_adapter}"
+        )
     if base_path is not None:
         base_exp = os.path.expanduser(base_path)
         candidates = [base_exp]
@@ -175,7 +182,7 @@ def _check_adapter_out_paths(
 
             candidates.extend(find_split_shards(base_exp))
         for cand in candidates:
-            if out_real == os.path.realpath(cand):
+            if _same_path(out_path, cand):
                 raise ValueError(
                     f"--adapter-out {out_path} must not overwrite base model file {cand}"
                 )
@@ -321,7 +328,7 @@ def validate_rl_config(cfg: RLConfig) -> None:
 
         if not os.path.isfile(os.path.expanduser(cfg.init_adapter)):
             raise ValueError(f"init_adapter file not found: {cfg.init_adapter}")
-    if cfg.steps < 0:
+    if cfg.steps is not None and int(cfg.steps) < 0:
         raise ValueError(f"steps must be >= 0, got {cfg.steps}")
     if cfg.prompts_per_step < 1:
         raise ValueError(f"prompts_per_step must be >= 1, got {cfg.prompts_per_step}")
@@ -353,8 +360,10 @@ def _effective_rank(cfg: RLConfig) -> int:
     return 8 if cfg.rank is None else int(cfg.rank)
 
 
-def _resolved_lora_multiplier(cfg: RLConfig) -> tuple[float, float]:
-    r = _effective_rank(cfg)
+def _resolved_lora_multiplier(
+    cfg: RLConfig, *, rank: int | None = None
+) -> tuple[float, float]:
+    r = _effective_rank(cfg) if rank is None else int(rank)
     if cfg.scale is not None:
         mult = lora_scale(r, scale=cfg.scale, rslora=cfg.rslora)
         return mult, float(cfg.scale)
@@ -428,6 +437,35 @@ def _advance_skipped_step(opt: Any, model: Any, mu_steps: int) -> None:
         mx.eval(sub.state["step"])
 
 
+def _user_error_location(
+    exc: BaseException, reward_fn: Callable[..., Any]
+) -> str:
+    frames = traceback.extract_tb(exc.__traceback__)
+    if not frames:
+        return "unknown"
+    target_file = getattr(getattr(reward_fn, "__code__", None), "co_filename", None)
+    if target_file:
+        target_real = os.path.realpath(target_file)
+        for frame in reversed(frames):
+            if os.path.realpath(frame.filename) == target_real:
+                return f"{frame.filename}:{frame.lineno}"
+    paths = sysconfig.get_paths()
+    skip_prefixes = [
+        os.path.realpath(p)
+        for p in (paths.get("stdlib"), paths.get("platstdlib"), paths.get("purelib"), paths.get("platlib"))
+        if p
+    ]
+    self_file = os.path.realpath(__file__)
+    for frame in reversed(frames):
+        fr = os.path.realpath(frame.filename)
+        if fr == self_file:
+            continue
+        if any(fr == pref or fr.startswith(pref + os.sep) for pref in skip_prefixes):
+            continue
+        return f"{frame.filename}:{frame.lineno}"
+    return f"{frames[-1].filename}:{frames[-1].lineno}"
+
+
 def _score_trajectories(
     trajs: Sequence[RolloutTrajectory],
     reward_fn: Callable[[dict[str, Any], RolloutTrajectory], float],
@@ -456,12 +494,7 @@ def _score_trajectories(
                     f"reward_fn failed: {type(exc).__name__}: {exc}\n{tb}"
                 ) from exc
             if not logged_err and log_fn is not None:
-                frames = traceback.extract_tb(exc.__traceback__)
-                loc = (
-                    f"{frames[-1].filename}:{frames[-1].lineno}"
-                    if frames
-                    else "unknown"
-                )
+                loc = _user_error_location(exc, reward_fn)
                 log_fn(
                     f"[rl] warn: reward_fn failed ({type(exc).__name__}: {exc} "
                     f"at {loc}); applying on_reward_error={on_reward_error}"
@@ -941,19 +974,7 @@ def train_rl_model(
             r_for_scale = (
                 int(cfg.rank) if cfg.rank is not None else int(init_info.modal_rank)
             )
-            if cfg.scale is not None:
-                eff_scale = lora_scale(
-                    r_for_scale, scale=cfg.scale, rslora=cfg.rslora
-                )
-            else:
-                alpha_t = (
-                    2.0 * float(r_for_scale)
-                    if cfg.lora_alpha is None
-                    else float(cfg.lora_alpha)
-                )
-                eff_scale = lora_scale(
-                    r_for_scale, alpha=alpha_t, rslora=cfg.rslora
-                )
+            eff_scale, _exp = _resolved_lora_multiplier(cfg, rank=r_for_scale)
         else:
             eff_scale = float(init_info.modal_scale)
         if eff_scale > 4.0:
@@ -1047,7 +1068,8 @@ def train_rl_model(
         sess_mb = (
             2 * int(cfg.micro_batch) if cfg.algo in _PREF_ALGOS else int(cfg.micro_batch)
         )
-    total_updates = max(1, int(cfg.steps) * int(cfg.mu_steps))
+    eff_steps = effective_steps(cfg, offline_pref=offline_pref)
+    total_updates = max(1, eff_steps * int(cfg.mu_steps))
     opt = _build_optimizer(cfg, total_updates)
 
     ident = model_identity if model_identity is not None else {"arch": base_arch}
@@ -1088,6 +1110,8 @@ def train_rl_model(
             active_worker = stack.enter_context(
                 RewardWorker(cfg.reward_cmd, timeout=cfg.reward_timeout)
             )
+        elif active_worker is not None:
+            active_worker.check_alive()
 
         def _score_batch(
             step_idx: int, trajs: Sequence[RolloutTrajectory]
@@ -1301,7 +1325,6 @@ def train_rl_model(
             _dispatch_eval(0)
 
         step_durations: list[float] = []
-        sat_streak = 0
         warned_sat = False
 
         def _finish_step(
@@ -1315,9 +1338,9 @@ def train_rl_model(
                 if eval_metrics
                 else 0.0
             )
-            rem_steps = max(0, cfg.steps - (step + 1))
+            rem_steps = max(0, eff_steps - (step + 1))
             rem_evals = _remaining_eval_count(
-                step + 1, cfg.steps, cfg.eval_every, has_eval
+                step + 1, eff_steps, cfg.eval_every, has_eval
             )
             rec["eta_s"] = rem_steps * avg_step_s + rem_evals * avg_eval_s
             metrics.append(rec)
@@ -1326,14 +1349,14 @@ def train_rl_model(
             if (
                 has_eval
                 and (step + 1) % cfg.eval_every == 0
-                and (step + 1) < cfg.steps
+                and (step + 1) < eff_steps
                 and not (should_stop and should_stop())
             ):
                 _dispatch_eval(step + 1)
             if (
                 ckpt_path is not None
                 and (step + 1) % cfg.save_every == 0
-                and (step + 1) < cfg.steps
+                and (step + 1) < eff_steps
             ):
                 save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(steps_done))
                 last_saved_step = steps_done
@@ -1342,7 +1365,7 @@ def train_rl_model(
                 return True
             return False
 
-        for step in range(start_step, cfg.steps):
+        for step in range(start_step, eff_steps):
             if should_stop is not None and should_stop():
                 stopped_early = True
                 break
@@ -1376,17 +1399,13 @@ def train_rl_model(
                     "n_pairs": len(batch_pairs),
                     "eta_s": 0.0,
                 }
-                if p_loss < 1e-3 and p_acc >= 1.0:
-                    sat_streak += 1
-                else:
-                    sat_streak = 0
-                if sat_streak == 3 and not warned_sat:
+                if p_loss < 0.01 and not warned_sat:
                     warned_sat = True
                     log(
-                        f"[rl] warn: preference loss saturated near 0 "
-                        f"(acc={p_acc:.3f}, margin={p_marg:.3f}); further steps "
-                        "can overfit and degrade general replies. Consider "
-                        "stopping early or lowering --steps or --learning-rate."
+                        f"[rl] warn: preference loss dropped below 0.01 "
+                        f"(loss={p_loss:.4f}, acc={p_acc:.3f}, margin={p_marg:.3f}); "
+                        "further steps can overfit and degrade general replies. "
+                        "Consider stopping early and checking replies with gmlx run."
                     )
                 if _finish_step(
                     step,
@@ -1994,6 +2013,8 @@ def train_rl(
             )
         if should_stop is not None and should_stop():
             return out_path, 0
+        if worker is not None:
+            worker.check_alive()
 
         summary = train_rl_model(
             model,

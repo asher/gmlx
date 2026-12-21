@@ -52,6 +52,27 @@ def adapter_file_identity(path: str | None) -> dict[str, Any] | None:
     return {"size": os.path.getsize(expanded), "sha256": digest}
 
 
+def effective_dpo_beta(cfg: Any) -> float:
+    """Resolve default ``dpo_beta`` (``0.1`` for DPO, ``2.0`` for SimPO)."""
+    if cfg.dpo_beta is not None:
+        return float(cfg.dpo_beta)
+    return 2.0 if cfg.algo == "simpo" else 0.1
+
+
+def effective_learning_rate(cfg: Any) -> float:
+    """Resolve default ``learning_rate`` (``1e-5`` for DPO/SimPO, ``1e-4`` for RLVR)."""
+    if cfg.learning_rate is not None:
+        return float(cfg.learning_rate)
+    return 1e-5 if cfg.algo in ("dpo", "simpo") else 1e-4
+
+
+def effective_steps(cfg: Any, *, offline_pref: bool) -> int:
+    """Resolve default ``steps`` (``20`` for offline preference mode, ``100`` otherwise)."""
+    if cfg.steps is not None:
+        return int(cfg.steps)
+    return 20 if offline_pref else 100
+
+
 def rl_fingerprint(
     cfg: RLConfig,
     *,
@@ -80,19 +101,12 @@ def rl_fingerprint(
             else list(cfg.reward_cmd)
         )
     )
-    eff_dpo_beta = (
-        (2.0 if cfg.algo == "simpo" else 0.1)
-        if cfg.dpo_beta is None
-        else float(cfg.dpo_beta)
-    )
-    eff_lr = (
-        (1e-5 if cfg.algo in ("dpo", "simpo") else 1e-4)
-        if cfg.learning_rate is None
-        else float(cfg.learning_rate)
-    )
+    eff_dpo_beta = effective_dpo_beta(cfg)
+    eff_lr = effective_learning_rate(cfg)
+    eff_steps = effective_steps(cfg, offline_pref=(dpo_pairs_hash is not None))
     return {
         "algo": cfg.algo,
-        "steps": int(cfg.steps),
+        "steps": eff_steps,
         "prompts_per_step": int(cfg.prompts_per_step),
         "group_size": int(cfg.group_size),
         "rollout_batch_size": (

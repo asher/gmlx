@@ -20,6 +20,7 @@ from gmlx.tune.rl_preflight import RLMemoryRefused
 from gmlx.tune.rl_reward import (
     RewardItemError,
     RewardWorkerError,
+    kill_active_workers_now,
     load_dpo_pairs_jsonl,
     load_prompts_jsonl,
     load_reward_callable,
@@ -152,9 +153,12 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     p.add_argument(
         "--steps",
         type=int,
-        default=100,
+        default=None,
         metavar="N",
-        help="Number of RL training steps (default: 100).",
+        help=(
+            "Number of RL training steps "
+            "(default: 100 for rollouts, 20 for offline --dpo-data)."
+        ),
     )
     p.add_argument(
         "--prompts-per-step",
@@ -673,7 +677,6 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
         nonlocal stop_requested
         if not stop_requested:
             stop_requested = True
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
             try:
                 os.write(
                     2,
@@ -681,6 +684,10 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
                 )
             except OSError:
                 pass
+        else:
+            kill_active_workers_now()
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGINT)
 
     try:
         try:

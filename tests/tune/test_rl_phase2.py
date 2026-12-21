@@ -1346,24 +1346,29 @@ def test_dpo_simpo_defaults_fingerprints_and_saturation_warning(monkeypatch):
     assert rl_mod._effective_learning_rate(rl_mod.RLConfig(algo="dr_grpo")) == 1e-4
     assert rl_mod._effective_learning_rate(rl_mod.RLConfig(algo="dpo")) == 1e-5
     assert rl_mod._effective_learning_rate(rl_mod.RLConfig(algo="simpo")) == 1e-5
+    assert rl_mod._effective_steps(rl_mod.RLConfig(algo="dr_grpo"), offline_pref=False) == 100
+    assert rl_mod._effective_steps(rl_mod.RLConfig(algo="dpo"), offline_pref=True) == 20
+    assert rl_mod._effective_steps(rl_mod.RLConfig(algo="simpo"), offline_pref=True) == 20
 
     for algo, beta, lr in (("dpo", 0.1, 1e-5), ("simpo", 2.0, 1e-5)):
         c_def = rl_mod.RLConfig(algo=algo)
-        c_exp = rl_mod.RLConfig(algo=algo, dpo_beta=beta, learning_rate=lr)
+        c_exp = rl_mod.RLConfig(algo=algo, dpo_beta=beta, learning_rate=lr, steps=20)
         fp_def = rl_ckpt.rl_fingerprint(
             c_def, lora_mult=rl_mod._fingerprint_lora_mult(c_def),
-            model_ident={"arch": "llama"}, prompts_hash="p", rollout_batch_size=0,
+            model_ident={"arch": "llama"}, prompts_hash="", rollout_batch_size=0,
+            dpo_pairs_hash="dp",
         )
         fp_exp = rl_ckpt.rl_fingerprint(
             c_exp, lora_mult=rl_mod._fingerprint_lora_mult(c_exp),
-            model_ident={"arch": "llama"}, prompts_hash="p", rollout_batch_size=0,
+            model_ident={"arch": "llama"}, prompts_hash="", rollout_batch_size=0,
+            dpo_pairs_hash="dp",
         )
         assert fp_def == fp_exp
 
     monkeypatch.setattr(
         rl_mod,
         "_run_preference_microbatches",
-        lambda *_a, **_kw: (0.0, 0.01, 1e-4, 1.0, 12.0, 0.1),
+        lambda *_a, **_kw: (0.0, 0.01, 0.005, 1.0, 6.0, 0.1),
     )
     model, args = _tiny_dense(seed=0)
     logs: list[str] = []
@@ -1373,12 +1378,12 @@ def test_dpo_simpo_defaults_fingerprints_and_saturation_warning(monkeypatch):
         args,
         dpo_pairs=[{"prompt": "hi", "chosen": "ok", "rejected": "no"}],
         config=rl_mod.RLConfig(
-            algo="dpo", steps=4, prompts_per_step=1, micro_batch=1,
+            algo="dpo", steps=2, prompts_per_step=1, micro_batch=1,
             grad_checkpoint=False, rank=2, seed=0,
         ),
         log_fn=logs.append,
     )
-    sat_warns = [m for m in logs if "saturated near 0" in m]
+    sat_warns = [m for m in logs if "dropped below 0.01" in m]
     assert len(sat_warns) == 1
 
 
