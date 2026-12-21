@@ -11,27 +11,20 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `gmlx rl` and `gmlx.tune.rl.train_rl` run Dr.GRPO, GRPO, and DAPO LoRA
   training on resident GGUFs with memory preflight, Python and subprocess
   verifiers, checkpoints, and eval.
-- Tree-DFlash2 best-first speculative decoding for NemoChonk (`GMLX_DFLASH2_TREE`,
-  parallel and tree GDP kernels, direct codebook walk, zero-sync GPU tree walk,
-  zero-copy `sparse_tree_attn`, and `wide_residual_readout` tap mode for
-  Flash-422B DFlash2 drafters via `convert_dflash2.py --tap-mode`).
-- Opt-in `RollingSuffixCopy` (`GMLX_CONTEXT_COPY_ROLLING=1`) to copy repeated
-  runs from both prompt and generated output on MTP and Tree-DFlash2
-  (`GMLX_DFLASH2_COPY=1`).
+- Tree-DFlash2 best-first candidate tree verification speeds up NemoChonk
+  DFlash 2 drafting on supporting GPUs, including wide residual readout taps
+  for Flash-422B drafters.
+- Opt-in rolling suffix context copy reuses repeated runs from both the prompt
+  and generated output on MTP and Tree-DFlash2 decoding.
 
 ### Changed
 
 - Mistral NemoChonk runs prefill and decode faster with chunked GDP attention,
-  fused clamped ReLU2 MoE and planar INT8 epilogues, pre-attention shortcut
-  routing overlap, auto-quantized `q4` draft head for planar INT8 MTP,
-  16-token GDP verify blocks, and hybrid MXFP4 plus planar INT8 GGUF support
-  (including `dflash2` drafter registration and `qscale` remapping).
-- NemoChonk streaming MoE keeps `gather_mix` and `gather_qmm_seg` off when an
-  expert stack is pinned to CPU streaming (`--stream-experts`), and switches
-  from gathered matvec to segmented `gather_qmm_seg` at 80 or more expert-token
-  pairs.
-- Positioned `min_p`-only GPU sampling (`top_p=1.0, top_k=0`) uses a fused
-  Metal Gumbel sampler kernel.
+  fused ReLU2 epilogues, pre-attention shortcut routing overlap, quantized `q4`
+  MTP draft heads, and hybrid MXFP4 plus planar INT8 GGUF support.
+- NemoChonk streaming MoE disables fused segmented and mix gathers when expert
+  stacks stream from CPU, and switches to segmented MoE matmul from 80 pairs.
+- GPU `min_p`-only sampling uses a fused Metal Gumbel sampler.
 
 ## [0.5.14] - 2026-12-20
 

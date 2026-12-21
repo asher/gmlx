@@ -147,7 +147,7 @@ is already running does not see a variable you export later.
 | `GMLX_MOE_EXPERT_STORE_GLU_ROWS=8` | Bounded store: the fewest rows served by the store GLU. Below it, the in-place GLU feeds the store down. |
 | `GMLX_DRAFT_HEAD` | `q8`/`q8_0`/`q4`/`q4_0`/`q4_k` quantized draft head (PI8 auto on `q4`, explicit on `q8`), `f16` stock. Default `q8` (`q4`: Hy4 DFly2, NemoChonk MTP). |
 | `GMLX_DFLASH2_TREE=0` | Disable Tree-DFlash2 best-first candidate tree verification on supporting targets (NemoChonk) and fall back to linear DFlash 2 block drafting. Default `1`. |
-| `GMLX_DFLASH2_TREE_MAX_NODES=N` | Max drafted nodes (excluding anchor) in Tree-DFlash2 verify, 1 to 15. Default `15` (trimmed when `GMLX_DFLASH2_TREE_ZEROSYNC=0`). |
+| `GMLX_DFLASH2_TREE_MAX_NODES=N` | Max drafted nodes (excluding anchor) in Tree-DFlash2 verify, 1 to 15. Default `5` when `GMLX_DFLASH2_TREE_ZEROSYNC=1`, `15` (trimmed) when `0`. |
 | `GMLX_DFLASH2_TREE_ZEROSYNC=0` | Sync draft tree to host before verify so `GMLX_DFLASH2_TREE_CAL` and `verify_costs` trim prefix length. Default `1`. |
 | `GMLX_DFLASH2_TREE_CAL=F` | Probability multiplier in the Tree-DFlash2 prefix cost model (used when `GMLX_DFLASH2_TREE_ZEROSYNC=0`). Default `1.0`. |
 | `GMLX_CONTEXT_COPY_ROLLING=1` | Use `RollingSuffixCopy` (prompt plus generated output) instead of prompt-only `PromptCopy` when context copy is enabled. Default `0`. |
