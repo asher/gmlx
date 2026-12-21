@@ -1147,3 +1147,87 @@ def test_topk_filter_kernel_parity_and_sparse_row0(monkeypatch, dtype, B, k):
     np.testing.assert_allclose(
         np.array(m_gpu2), np.array(m_ref2), rtol=1e-4, atol=1e-4
     )
+
+
+def test_minp_sample_kernel_parity_and_guards(monkeypatch):
+    import math
+    import os
+    import numpy as np
+    from gmlx.gen import sampling as gs
+    from gmlx.serve.patches import sampling as ps
+
+    if os.environ.get("KQUANT_FORCE_CPU") == "1" or not mx.metal.is_available():
+        pytest.skip("Metal GPU required for fused min_p sampler")
+
+    V = 8192
+    lp_np = np.full((1, 1, V), -20.0, dtype=np.float32)
+    lp_np[0, 0, [17, 1024, 4097, 7000]] = [4.0, 3.0, 2.0, -2.0]
+    lp = mx.array(lp_np, dtype=mx.bfloat16)
+    mx.eval(lp)
+
+    sampler = ps._FastPositionedSampler(
+        temperature=1.0, top_p=1.0, min_p=0.05, top_k=0
+    )
+    counts = {}
+    n_draw = 1500
+    for i in range(n_draw):
+        mx.random.seed(500 + i)
+        t = int(sampler(lp).item())
+        counts[t] = counts.get(t, 0) + 1
+    assert 7000 not in counts
+    exps = {17: math.exp(4.0), 1024: math.exp(3.0), 4097: math.exp(2.0)}
+    z = sum(exps.values())
+    for k, ev in exps.items():
+        assert abs(counts.get(k, 0) / n_draw - ev / z) < 0.04
+
+    # All -inf row returns 0 without NaN.
+    all_neg = mx.full((1, 1, V), -float("inf"), dtype=mx.float32)
+    assert int(sampler(all_neg).item()) == 0
+
+    # top_p < 1.0 bypasses _minp_sample_kernel.
+    called = {"minp": False}
+    orig_k = gs._minp_sample_kernel
+
+    def _spy():
+        called["minp"] = True
+        return orig_k()
+
+    monkeypatch.setattr(gs, "_minp_sample_kernel", _spy)
+    s_topp = ps._FastPositionedSampler(temperature=1.0, top_p=0.95, min_p=0.05, top_k=0)
+    mx.eval(s_topp(lp))
+    assert called["minp"] is False
+
+    # min_p=1.0 keeps only argmax (17).
+    s_one = ps._FastPositionedSampler(temperature=1.0, top_p=1.0, min_p=1.0, top_k=0)
+    assert int(s_one(lp).item()) == 17
+
+    # Float16, float32, batch > 1, and V % 128 != 0 with V % 4 == 0.
+    for dt in (mx.float16, mx.float32):
+        lpb = mx.repeat(lp.astype(dt), 2, axis=0)
+        out_b = s_one(lpb)
+        mx.eval(out_b)
+        assert out_b.shape == (2, 1) and out_b.tolist() == [[17], [17]]
+    lp_un = mx.array(np.full((1, 1, 8196), -20.0, dtype=np.float32), dtype=mx.bfloat16)
+    lp_un[0, 0, 8195] = 6.0
+    assert int(s_one(lp_un).item()) == 8195
+
+    # Guard bypasses: V % 4 != 0, top_k > 0, V < 8192, tiny temperature.
+    for args_lp, s_g in (
+        (mx.zeros((1, 1, 8194), dtype=mx.bfloat16), s_one),
+        (lp, ps._FastPositionedSampler(temperature=1.0, top_p=1.0, min_p=0.05, top_k=4)),
+        (mx.zeros((1, 1, 4096), dtype=mx.bfloat16), s_one),
+        (lp, ps._FastPositionedSampler(temperature=1e-40, top_p=1.0, min_p=0.05, top_k=0)),
+    ):
+        called["minp"] = False
+        mx.eval(s_g(args_lp))
+        assert called["minp"] is False
+
+    # CPU device bypass.
+    called["minp"] = False
+    prev_dev = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        mx.eval(s_one(lp))
+        assert called["minp"] is False
+    finally:
+        mx.set_default_device(prev_dev)

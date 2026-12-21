@@ -159,11 +159,70 @@ def _attn_leaves(prompt_cache: List[Any], sink_ids: set[int]) -> List[Any]:
     return leaves
 
 
+def build_tree_anc_mask(parents: List[int]) -> mx.array:
+    """Boolean ancestor matrix ``[1, 1, T, T]`` where ``[i, j]`` is True iff
+    ``j`` is an ancestor of ``i`` or ``j == i``."""
+    n = len(parents)
+    rows = []
+    for i in range(n):
+        row = [False] * n
+        cur = i
+        while cur >= 0:
+            row[cur] = True
+            cur = int(parents[cur])
+        rows.append(row)
+    return mx.array(rows, dtype=mx.bool_).reshape(1, 1, n, n)
+
+
+def commit_tree_verify_sink(sink: list, accept_path: List[int]) -> None:
+    """Commit the accepted path ``[0, n1, ..., n_{L-1}]`` into GDP and DSA caches."""
+    if not accept_path:
+        return
+    last = int(accept_path[-1])
+    path_idx = mx.array(accept_path, dtype=mx.int32)
+    n_acc = len(accept_path)
+    for entry in sink:
+        kind = entry.get("kind")
+        cache = entry["cache"]
+        if kind == "gdp":
+            cache[0] = entry["conv_tree"][:, last, :, :]
+            cache[1] = entry["ssm_tree"][:, last, :, :, :]
+            cache.advance(n_acc)
+        elif kind == "dsa":
+            k_acc = mx.take(entry["k"], path_idx, axis=2)
+            v_acc = mx.take(entry["v"], path_idx, axis=2)
+            ik_acc = mx.take(entry["ik"], path_idx, axis=1)
+            cache.append(k_acc, v_acc, ik_acc)
+
+
 class NemochonkSpecHooks:
     """Speculative target hooks shared by ``NemochonkSpecLM`` and ``vlm_model.LanguageModel``."""
 
-    spec_rollback_width = BLOCK_MAX
+    spec_rollback_width = 16
     speculative_rollback_repeatable = True
+    supports_tree_verify = True
+    supports_gpu_tree_verify = True
+    _dflash_capture: Optional[tuple] = None
+    _dflash_tap_mode: str = "block_readout"
+
+    def set_dflash_capture(self, layer_ids, tap_mode: str = "block_readout") -> None:
+        if tap_mode not in ("block_readout", "wide_residual_readout"):
+            raise ValueError(
+                f"nemochonk unsupported DFlash tap_mode {tap_mode!r}; "
+                "expected 'block_readout' or 'wide_residual_readout'"
+            )
+        object.__setattr__(
+            self, "_dflash_capture", tuple(int(i) for i in layer_ids) or None
+        )
+        object.__setattr__(self, "_dflash_tap_mode", str(tap_mode))
+
+    def _dflash_pack(self, h: mx.array, captures) -> mx.array:
+        return mx.concatenate([h, *captures], axis=-1)
+
+    def _dflash_trunk(self, hidden: mx.array) -> mx.array:
+        if self._dflash_capture is None:
+            return hidden
+        return mx.contiguous(hidden[..., : self.args.hidden_size])
 
     def _head(self, out: mx.array) -> mx.array:
         if getattr(self, "lm_head", None) is None or self.args.tie_word_embeddings:
@@ -174,17 +233,91 @@ class NemochonkSpecHooks:
         return True
 
     def speculative_logits_from_hidden(self, hidden: mx.array) -> mx.array:
-        return self._head(hidden)
+        return self._head(self._dflash_trunk(hidden))
 
     def speculative_argmax_from_hidden(self, hidden: mx.array) -> mx.array:
-        return mx.argmax(self._head(hidden), axis=-1)
+        return mx.argmax(self._head(self._dflash_trunk(hidden)), axis=-1)
 
     def speculative_verify_hidden(self, verify_input: mx.array, prompt_cache):
         sink: list = []
+        if self._dflash_capture is not None:
+            hidden, caps = self.model(
+                verify_input,
+                cache=prompt_cache,
+                ssm_verify_sink=sink,
+                capture_layers=self._dflash_capture,
+                capture_tap_mode=self._dflash_tap_mode,
+            )
+            return self._dflash_pack(hidden, caps), {}, sink
         hidden = self.model(
             verify_input, cache=prompt_cache, ssm_verify_sink=sink
         )
         return hidden, {}, sink
+
+    def speculative_verify_tree(
+        self,
+        verify_input: mx.array,
+        tree_parents: List[int] | mx.array,
+        prompt_cache,
+        tree_anc_mask: Optional[mx.array] = None,
+    ):
+        sink: list = []
+        if isinstance(tree_parents, mx.array):
+            if tree_anc_mask is None:
+                raise ValueError(
+                    "tree_anc_mask is required when tree_parents is an mx.array"
+                )
+            L = int(verify_input.shape[1])
+            if (
+                tree_parents.dtype != mx.int32
+                or tree_parents.ndim != 1
+                or int(tree_parents.shape[0]) != L
+            ):
+                raise ValueError(
+                    f"nemochonk tree_parents array must be int32 ({L},); "
+                    f"got {tree_parents.dtype} {tuple(tree_parents.shape)}"
+                )
+            if tuple(tree_anc_mask.shape) != (1, 1, L, L):
+                raise ValueError(
+                    f"nemochonk tree_anc_mask must have shape (1, 1, {L}, {L}); "
+                    f"got {tuple(tree_anc_mask.shape)}"
+                )
+            par_arr = tree_parents
+            anc = tree_anc_mask
+        else:
+            for idx, par in enumerate(tree_parents):
+                if par < -1 or par >= idx:
+                    raise ValueError(
+                        f"nemochonk tree_parents[{idx}]={par} out of range [-1, {idx - 1}]"
+                    )
+            par_arr = mx.array(tree_parents, dtype=mx.int32)
+            anc = (
+                tree_anc_mask
+                if tree_anc_mask is not None
+                else build_tree_anc_mask(tree_parents)
+            )
+        if self._dflash_capture is not None:
+            hidden, caps = self.model(
+                verify_input,
+                cache=prompt_cache,
+                ssm_verify_sink=sink,
+                capture_layers=self._dflash_capture,
+                capture_tap_mode=self._dflash_tap_mode,
+                tree_parents=par_arr,
+                tree_anc_mask=anc,
+            )
+            return self._dflash_pack(hidden, caps), sink
+        hidden = self.model(
+            verify_input,
+            cache=prompt_cache,
+            ssm_verify_sink=sink,
+            tree_parents=par_arr,
+            tree_anc_mask=anc,
+        )
+        return hidden, sink
+
+    def commit_tree_verify(self, sink: list, accept_path: List[int]) -> None:
+        commit_tree_verify_sink(sink, accept_path)
 
     def rollback_speculative_cache(
         self, prompt_cache, gdn_states, accepted, block_size: int
@@ -234,11 +367,25 @@ class NemochonkSpecLM(NemochonkSpecHooks, nc.Model):
     ):
         skip_logits = kwargs.pop("skip_logits", False)
         del n_to_process, kwargs
+        want_hidden = return_hidden or return_shared_kv
+        if want_hidden and self._dflash_capture is not None:
+            out, caps = self.model(
+                inputs,
+                cache=cache,
+                input_embeddings=inputs_embeds,
+                capture_layers=self._dflash_capture,
+                capture_tap_mode=self._dflash_tap_mode,
+            )
+            logits = None if skip_logits else self._head(out)
+            return _SpecOutput(
+                logits=logits,
+                hidden_states=[self._dflash_pack(out, caps)],
+            )
         out = self.model(
             inputs, cache=cache, input_embeddings=inputs_embeds
         )
         logits = None if skip_logits else self._head(out)
-        if not (return_hidden or return_shared_kv):
+        if not want_hidden:
             from gmlx._vendor.mlx_vlm.models.base import LanguageModelOutput
 
             return LanguageModelOutput(logits=logits)
@@ -910,6 +1057,7 @@ def remap_nemochonk_mtp_arrays(
     permutation, so all weights pass through unchanged. Unknown tensors in the
     MTP block raise a ``RuntimeError`` so converter changes fail loud at load.
     """
+    from gmlx.load.planar_int8 import PLANAR_INT8_CODEC
     from gmlx.load.remap import is_weight_scale
 
     def _strip_weight(name: str) -> str:
@@ -921,7 +1069,7 @@ def remap_nemochonk_mtp_arrays(
     prefix = f"blk.{int(first_mtp_block)}."
 
     for name, arr in arrays.items():
-        if name.endswith(".scales") or name.endswith(".biases"):
+        if name.endswith((".scales", ".biases", ".qscale")):
             continue
         if not name.startswith(prefix):
             if name in _NEMOCHONK_MTP_SHARED:
@@ -959,13 +1107,22 @@ def remap_nemochonk_mtp_arrays(
         hf_weights[target] = arr
         codec = kquant_meta.get(name)
         if codec is not None:
-            scales_key = _strip_weight(name) + ".scales"
-            if scales_key not in arrays:
-                raise RuntimeError(
-                    f"nemochonk MTP remap expected {scales_key!r} alongside "
-                    f"quantized tensor {name!r}, found missing scales entry"
-                )
-            hf_weights[_strip_weight(target) + ".scales"] = arrays[scales_key]
+            if codec == PLANAR_INT8_CODEC:
+                qscale_key = _strip_weight(name) + ".qscale"
+                if qscale_key not in arrays:
+                    raise RuntimeError(
+                        f"nemochonk MTP remap expected {qscale_key!r} alongside "
+                        f"planar int8 tensor {name!r}, found missing qscale entry"
+                    )
+                hf_weights[_strip_weight(target) + ".qscale"] = arrays[qscale_key]
+            else:
+                scales_key = _strip_weight(name) + ".scales"
+                if scales_key not in arrays:
+                    raise RuntimeError(
+                        f"nemochonk MTP remap expected {scales_key!r} alongside "
+                        f"quantized tensor {name!r}, found missing scales entry"
+                    )
+                hf_weights[_strip_weight(target) + ".scales"] = arrays[scales_key]
             hf_kquant_meta[target] = codec
         stats["mapped"] += 1
 

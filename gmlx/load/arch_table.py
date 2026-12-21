@@ -216,8 +216,9 @@ MTP_DRAFTER_ARCHES = {
     # NextN sidecar (Nemotron-3.5-Super-VL), which keeps the target's arch.
     "nemotron_h": ("dflash", "nemotron_h_moe"),
     # The llama.cpp mtp-*.gguf NextN sidecar (Unsloth NemoChonk), which keeps
-    # the target's arch when the trunk shards omit nextn_predict_layers.
-    "nemochonk": ("nemochonk",),
+    # the target's arch when the trunk shards omit nextn_predict_layers, and
+    # DFlash2 drafters in the dflash container.
+    "nemochonk": ("nemochonk", "dflash"),
     # The Ripple DFlash2 drafter, converted by scripts/convert_dflash2.py.
     "ricursive": ("dflash",),
     # The Inkling 2 DSpark drafter.
@@ -279,7 +280,7 @@ NATIVE_ASR_ENCODER_ARCHES = frozenset({"pee"})
 # pair one.
 DFLASH_CONTAINER_TARGETS = {
     "dflash2": ("qwen3_5", "qwen3_5_text", "muse_glimmer", "ricursive",
-                "qwen4_exp", "inkling2"),
+                "qwen4_exp", "inkling2", "nemochonk"),
     "dflash_dspark": ("qwen3_5", "qwen3_5_text", "qwen3_5_moe",
                       "qwen3_5_moe_text"),
     "dflash": ("muse_glimmer", "gemma4_text"),

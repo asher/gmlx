@@ -140,6 +140,117 @@ _TOPK_FILTER_SRC = r"""
 """
 
 _TOPK_FILTER_KERN: Any = None
+_MINP_SAMPLE_KERN: Any = None
+
+_MINP_SAMPLE_HEADER = r"""
+inline float gmlx_gumbel_hash(uint seed, uint idx) {
+    uint z = seed ^ (idx * 0x9E3779B9u + 0x7F4A7C15u);
+    z = (z ^ (z >> 16)) * 0x85EBCA6Bu;
+    z = (z ^ (z >> 13)) * 0xC2B2AE35u;
+    z = z ^ (z >> 16);
+    float u = (float(z >> 9) + 0.5f) * (1.0f / 8388608.0f);
+    return -metal::log(-metal::log(u));
+}
+"""
+
+_MINP_SAMPLE_SRC = r"""
+    const int b = (int)threadgroup_position_in_grid.y;
+    const int tid = (int)thread_position_in_threadgroup.x;
+    const int lane = (int)thread_index_in_simdgroup;
+    const int sg = (int)simdgroup_index_in_threadgroup;
+    const device InT* rmax = row_max + (size_t)b * NROWS;
+
+    float lm = -INFINITY;
+    for (int i = tid; i < NROWS; i += 256) {
+        lm = metal::max(lm, float(rmax[i]));
+    }
+    lm = metal::simd_max(lm);
+    threadgroup float sg_val[8];
+    threadgroup int sg_idx[8];
+    if (lane == 0) sg_val[sg] = lm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float vmax = sg_val[0];
+    if (tid == 0) {
+        for (int i = 1; i < 8; ++i) vmax = metal::max(vmax, sg_val[i]);
+        sg_val[0] = vmax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    vmax = sg_val[0];
+
+    const float inv_t = par[0];
+    const float thresh = vmax + par[1];
+    const uint seed = (uint)seeds[b];
+    const device InT* lrow = logits + (size_t)b * V;
+    const int v4 = V / 4;
+
+    float best_s = -INFINITY;
+    int best_i = 0;
+    if (metal::isfinite(vmax)) {
+        for (int q = tid; q < v4; q += 256) {
+            metal::vec<InT, 4> x4 = *reinterpret_cast<const device metal::vec<InT, 4>*>(lrow + q * 4);
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float xv = float(x4[c]);
+                if (xv >= thresh) {
+                    int idx = q * 4 + c;
+                    float s = (xv - vmax) * inv_t + gmlx_gumbel_hash(seed, (uint)idx);
+                    if (s > best_s) {
+                        best_s = s;
+                        best_i = idx;
+                    }
+                }
+            }
+        }
+    }
+
+    // Reduce (best_s, best_i) across simdgroup then across 8 simdgroups.
+    for (uint off = 16; off > 0; off >>= 1) {
+        float os = metal::simd_shuffle_down(best_s, off);
+        int oi = metal::simd_shuffle_down(best_i, off);
+        if (os > best_s || (os == best_s && oi < best_i)) {
+            best_s = os;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        sg_val[sg] = best_s;
+        sg_idx[sg] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        float bs = sg_val[0];
+        int bi = sg_idx[0];
+        for (int i = 1; i < 8; ++i) {
+            float os = sg_val[i];
+            int oi = sg_idx[i];
+            if (os > bs || (os == bs && oi < bi)) {
+                bs = os;
+                bi = oi;
+            }
+        }
+        out[b] = bi;
+    }
+"""
+
+
+def _minp_sample_kernel() -> Any:
+    global _MINP_SAMPLE_KERN
+    if _MINP_SAMPLE_KERN is None:
+        import mlx.core as mx
+        if mx.metal.is_available():
+            _MINP_SAMPLE_KERN = mx.fast.metal_kernel(
+                name="gmlx_fast_sample_minp",
+                input_names=["logits", "row_max", "par", "seeds"],
+                output_names=["out"],
+                source=_MINP_SAMPLE_SRC,
+                header=_MINP_SAMPLE_HEADER,
+                ensure_row_contiguous=True,
+            )
+        else:
+            _MINP_SAMPLE_KERN = False
+    return _MINP_SAMPLE_KERN or None
 
 
 def _topk_filter_kernel() -> Any:
@@ -280,6 +391,45 @@ class PositionedSampler:
             return mx.random.categorical(lp * (1.0 / self.temperature), axis=-1)
         lead = logprobs.shape[:-1]
         lp2 = logprobs.reshape(-1, logprobs.shape[-1])
+        b, v = lp2.shape
+        n_rows = (v + 127) // 128
+        if (
+            self.top_p >= 1.0
+            and self.top_k == 0
+            and 0.0 < self.min_p <= 1.0
+            and 1e-37 <= self.temperature < float("inf")
+            and v >= _HIER_MIN_V
+            and v % 4 == 0
+            and n_rows <= 2048
+            and mx.default_device().type == mx.DeviceType.gpu
+            and lp2.dtype in (mx.bfloat16, mx.float16, mx.float32)
+        ):
+            kern = _minp_sample_kernel()
+            if kern is not None:
+                import math
+                from gmlx.spec.topk import row_max_128
+
+                rm = row_max_128(lp2)
+                par_key = (self.temperature, self.min_p)
+                cached = getattr(self, "_minp_par", None)
+                if cached is None or cached[0] != par_key:
+                    par = mx.array(
+                        [1.0 / self.temperature, math.log(self.min_p)],
+                        dtype=mx.float32,
+                    )
+                    self._minp_par = (par_key, par)
+                else:
+                    par = cached[1]
+                seeds = mx.random.randint(0, 0x7FFFFFFF, (b,), dtype=mx.int32)
+                tok = kern(
+                    inputs=[lp2, rm, par, seeds],
+                    template=[("InT", lp2.dtype), ("V", v), ("NROWS", n_rows)],
+                    grid=(256, b, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[(b,)],
+                    output_dtypes=[mx.int32],
+                )[0]
+                return tok.reshape(lead)
         masked, part, order = self._filtered(lp2)
         tok = self._resolve(part, order, mx.random.categorical(masked, axis=-1))
         return tok.reshape(lead)

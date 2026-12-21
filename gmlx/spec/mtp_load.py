@@ -570,8 +570,13 @@ _DFLY2_DRAFT_HEAD = "q4"
 def draft_head_codec(default: str = "q8") -> str | None:
     """The kq codec of a drafter's draft-side head copy: GMLX_DRAFT_HEAD,
     else ``default``; None keeps the stock head (``f16``)."""
-    return {"q8": "q8_0", "q4": "q4_0"}.get(
-        os.environ.get("GMLX_DRAFT_HEAD", default))
+    return {
+        "q8": "q8_0",
+        "q8_0": "q8_0",
+        "q4": "q4_0",
+        "q4_0": "q4_0",
+        "q4_k": "q4_k",
+    }.get(os.environ.get("GMLX_DRAFT_HEAD", default))
 
 
 def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
@@ -584,14 +589,17 @@ def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
     target's own head, so emitted tokens are unchanged (lossless). On targets
     whose output.weight is float (F16/BF16), the draft-head GEMV is
     bandwidth-bound, so halving its bytes roughly halves the draft phase.
-    Targets with an already-quantized head are left alone.
-    GMLX_DRAFT_HEAD=f16 restores the stock head; =q4 trades further
+    Targets with an already-quantized head are left alone, except Planar
+    INT8 heads (``KQuantInt8Linear``), which are patched when the codec is
+    ``q4_0``/``q4_k`` or when ``GMLX_DRAFT_HEAD`` names a codec explicitly.
+    GMLX_DRAFT_HEAD=f16 restores the stock head; =q4 or =q4_k trades further
     bytes for acceptance risk (measurement-gated).
     ``head_attr`` names the drafter attribute its bind sets to the head.
     """
     codec = draft_head_codec(default)
     if codec is None:
         return
+    explicit = "GMLX_DRAFT_HEAD" in os.environ
     orig_bind = drafter.bind
     quantized = {}
 
@@ -599,7 +607,15 @@ def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
         out = orig_bind(target_model)
         head = getattr(drafter, head_attr, None)
         w = getattr(head, "weight", None)
-        if w is None or not mx.issubdtype(w.dtype, mx.floating):
+        is_pi8 = (
+            (explicit or codec in ("q4_0", "q4_k"))
+            and type(head).__name__ == "KQuantInt8Linear"
+            and w is not None
+            and w.dtype == mx.int8
+            and hasattr(head, "qscale")
+            and hasattr(kq, "planar_int8_dequantize")
+        )
+        if w is None or (not is_pi8 and not mx.issubdtype(w.dtype, mx.floating)):
             _mtp_dbg(f"[mtp] drafter head: skip (head={type(head).__name__}, "
                      f"w={'none' if w is None else w.dtype})")
             return out
@@ -609,11 +625,19 @@ def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
             return out
         key = id(w)
         if key not in quantized:
-            wq, sc = kq.quantize(w, codec)
+            if is_pi8:
+                w_src = kq.planar_int8_dequantize(
+                    w, head.qscale, dtype=mx.bfloat16
+                )
+                mx.eval(w_src)
+                wq, sc = kq.quantize(w_src, codec)
+                del w_src
+            else:
+                wq, sc = kq.quantize(w, codec)
             mx.eval(wq, sc)
 
             def _quant_head(h, _wq=wq, _sc=sc, _codec=codec):
-                return kq.quantized_matmul(h, _wq, _sc, _codec)
+                return kq.quantized_matmul(h, _wq, _sc, _codec, transpose=True)
 
             setattr(_quant_head, "_kq_head", (wq, sc, codec))
 
@@ -1509,11 +1533,13 @@ def remap_dflash_arrays(arrays: dict, kquant_meta: dict, container: str,
     surface at load, not as an unfilled param). A weight's ``.scale`` (NVFP4
     exports) lands on its module's ``out_scale``. ``n_layers`` and
     ``head_layers`` place LiLiCorr's head blocks after the backbone's."""
+    from gmlx.load.planar_int8 import PLANAR_INT8_CODEC
+
     hf_weights: dict[str, mx.array] = {}
     hf_kquant_meta: dict[str, str] = {}
     stats = {"mapped": 0}
     for name, arr in arrays.items():
-        if name.endswith((".scales", ".biases")):
+        if name.endswith((".scales", ".biases", ".qscale")):
             continue
         base, suffix = name, ""
         for s in (".weight", ".bias", ".scale"):
@@ -1539,7 +1565,21 @@ def remap_dflash_arrays(arrays: dict, kquant_meta: dict, container: str,
         hf_weights[target] = arr
         codec = kquant_meta.get(name)
         if codec is not None:
-            hf_weights[_strip_weight(target) + ".scales"] = _kq_scales(arrays, name)
+            if codec == PLANAR_INT8_CODEC:
+                qscale_key = _strip_weight(name) + ".qscale"
+                if qscale_key not in arrays:
+                    raise RuntimeError(
+                        f"{container} dflash remap expected {qscale_key!r} "
+                        f"alongside planar int8 tensor {name!r}, found missing "
+                        "qscale entry"
+                    )
+                hf_weights[_strip_weight(target) + ".qscale"] = arrays[
+                    qscale_key
+                ]
+            else:
+                hf_weights[_strip_weight(target) + ".scales"] = _kq_scales(
+                    arrays, name
+                )
             hf_kquant_meta[target] = codec
         stats["mapped"] += 1
     return hf_weights, hf_kquant_meta, stats
@@ -1840,7 +1880,7 @@ def _dspark_head_keys(draft_gguf_path: str, meta: dict, arrays: dict,
     return rank, confidence, snr_range, anchor
 
 
-def _wire_dflash_capture(target, layer_ids) -> None:
+def _wire_dflash_capture(target, layer_ids, meta: dict | None = None) -> None:
     """Arm the target's packed-hidden capture for ``layer_ids``."""
     lm = getattr(target, "language_model", target)
     if not callable(getattr(lm, "set_dflash_capture", None)):
@@ -1849,7 +1889,25 @@ def _wire_dflash_capture(target, layer_ids) -> None:
             "(muse_glimmer, gemma4, owned qwen3_5, ricursive, inkling2, "
             f"qwen4_exp); got {type(lm).__name__}"
         )
-    lm.set_dflash_capture(layer_ids)
+    tap_mode = None
+    if meta is not None and meta.get("dflash.tap_mode") is not None:
+        from gmlx.load.gguf_meta import read_string
+
+        tap_mode = read_string(meta, "dflash.tap_mode")
+    if tap_mode is not None:
+        import inspect
+
+        if "tap_mode" in inspect.signature(lm.set_dflash_capture).parameters:
+            lm.set_dflash_capture(layer_ids, tap_mode=tap_mode)
+        elif tap_mode != "block_readout":
+            raise ValueError(
+                f"{type(lm).__name__}.set_dflash_capture does not support "
+                f"dflash.tap_mode={tap_mode!r}"
+            )
+        else:
+            lm.set_dflash_capture(layer_ids)
+    else:
+        lm.set_dflash_capture(layer_ids)
 
 
 def _load_plain_dflash_drafter(
@@ -1896,7 +1954,7 @@ def _load_plain_dflash_drafter(
         active_before=active_before,
     )
     drafter.bind(target)
-    _wire_dflash_capture(target, layer_ids)
+    _wire_dflash_capture(target, layer_ids, meta=meta)
 
     from .drafter_protocol import validate_drafter
 
@@ -2037,7 +2095,7 @@ def _load_dflash2_drafter(
         log(f"[mtp] drafter layers re-encoded in {_dd._LAYER_CODEC}: "
             f"{nbytes / 2**20:.1f} MiB")
     drafter.bind(target)
-    _wire_dflash_capture(target, layer_ids)
+    _wire_dflash_capture(target, layer_ids, meta=meta)
     drafter.row_floor = _dflash2_row_floor(target_config_dict.get("model_type"))
 
     from .drafter_protocol import validate_drafter
@@ -2093,7 +2151,7 @@ def _load_dflash_dspark_drafter(
         active_before=active_before,
     )
     drafter.bind(target)
-    _wire_dflash_capture(target, layer_ids)
+    _wire_dflash_capture(target, layer_ids, meta=meta)
 
     from .drafter_protocol import validate_drafter
 
@@ -2152,7 +2210,7 @@ def _load_inkling2_dspark_drafter(
                    "markov_w2.bias"),
     )
     drafter.bind(target)
-    _wire_dflash_capture(target, layer_ids)
+    _wire_dflash_capture(target, layer_ids, meta=meta)
 
     from .drafter_protocol import validate_drafter
 
@@ -2206,7 +2264,7 @@ def _load_lilicorr_drafter(
         fp32_keep=("lilicorr.",),
     )
     drafter.bind(target)
-    _wire_dflash_capture(target, layer_ids)
+    _wire_dflash_capture(target, layer_ids, meta=meta)
 
     from .drafter_protocol import validate_drafter
 

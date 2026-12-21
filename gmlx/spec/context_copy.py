@@ -147,9 +147,9 @@ def copy_off_reason(lm) -> str | None:
     return None
 
 
-def _hash_rows(ids: np.ndarray, n_rows: int) -> np.ndarray:
+def _hash_rows(ids: np.ndarray, n_rows: int, key_len: int = KEY) -> np.ndarray:
     h = np.zeros(n_rows, dtype=np.uint64)
-    for j in range(KEY):
+    for j in range(key_len):
         h = h * _MUL + ids[j:j + n_rows].astype(np.uint64)
     return h
 
@@ -313,6 +313,219 @@ class PromptCopy:
         slow = (seconds is not None and seconds > 0
                 and self._draft_rate is not None
                 and (accepted + 1) / seconds < self._draft_rate)
+        if accepted * 4 < copied or slow:
+            self._wait = self._pause
+            self._pause = min(self._pause * 2, PAUSE_MAX)
+            self.length = min(START, self.longest)
+        elif accepted >= copied:
+            self.length = min(max(self.length, copied) * 2, self.longest)
+            self._pause = PAUSE
+
+
+class RollingSuffixCopy:
+    """O(1) rolling suffix lookup over both prompt and generated tokens.
+
+    Mirrors ``PromptCopy``'s public interface (``extend``, ``propose``,
+    ``record``, ``drafted``). Uses a vectorized NumPy hash table for the prompt
+    (zero Python loop at prefill/decode start even at long context) and an O(1)
+    per-bucket bounded hash map (up to ``CANDIDATES`` latest occurrences per
+    key) for newly generated tokens and the prompt/output boundary.
+    """
+
+    def __init__(
+        self,
+        prompt,
+        *,
+        longest: int | None = None,
+        sampled: bool = False,
+        key_len: int = KEY,
+        shortest_min: int = SHORTEST_USEFUL,
+        fixed_min: bool = False,
+    ):
+        self.key_len = max(2, int(key_len))
+        self.longest = longest if longest is not None else longest_copy()
+        self.sampled = sampled
+        self.shortest_min = max(1, int(shortest_min))
+        self.fixed_min = bool(fixed_min)
+        self.length = min(START, self.longest)
+        if isinstance(prompt, PromptIndex):
+            self._p_ids = prompt.ids
+            if self.key_len == KEY:
+                self._p_hash = prompt._hash
+            else:
+                n_p = max(len(self._p_ids) - self.key_len, 0)
+                self._p_hash = _hash_rows(self._p_ids, n_p, self.key_len)
+        else:
+            self._p_ids = np.asarray(prompt, dtype=np.int64).reshape(-1)
+            n_p = max(len(self._p_ids) - self.key_len, 0)
+            self._p_hash = _hash_rows(self._p_ids, n_p, self.key_len)
+        self._p_len = len(self._p_ids)
+        self._ov_start = max(self._p_len - self.key_len, 0)
+        self._buf: list[int] = self._p_ids[self._ov_start:].tolist()
+        self._table: dict[int, deque[int]] = {}
+        self._indexed = 0
+        self._generated = 0
+        self._wait = 0
+        self._pause = PAUSE
+        self._draft_rate: float | None = None
+        self._draft_yield = 0.0
+        self._kept = 0.0
+        self._lost = 0.0
+        self.rounds = 0
+        self.copied = 0
+        self.accepted = 0
+
+    def _tok_at(self, gpos: int) -> int:
+        if gpos < self._p_len:
+            return int(self._p_ids[gpos])
+        return self._buf[gpos - self._ov_start]
+
+    def _hash_buf(self, start: int) -> int:
+        k = self.key_len
+        h = 0
+        buf = self._buf
+        for j in range(k):
+            h = (h * 0x9E3779B97F4A7C15 + (buf[start + j] & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF
+        return h
+
+    def _index_new(self) -> None:
+        k = self.key_len
+        end = len(self._buf) - k
+        if end <= self._indexed:
+            return
+        tab = self._table
+        ov = self._ov_start
+        for start in range(self._indexed, end):
+            h = self._hash_buf(start)
+            dq = tab.get(h)
+            if dq is None:
+                dq = deque(maxlen=CANDIDATES)
+                tab[h] = dq
+            dq.append(ov + start + k)
+        self._indexed = end
+
+    def extend(self, tokens: Sequence[int]) -> None:
+        for t in tokens:
+            self._buf.append(int(t))
+        self._index_new()
+        self._generated += len(tokens)
+        self._wait -= len(tokens)
+
+    def _total_len(self) -> int:
+        return self._ov_start + len(self._buf)
+
+    def _lookup(self) -> int | None:
+        k = self.key_len
+        n = self._total_len()
+        if n < k + 1:
+            return None
+        cur_start = n - k
+        key_list = [self._tok_at(cur_start + j) for j in range(k)]
+        best, best_run = None, -1
+
+        def _score(gpos: int) -> None:
+            nonlocal best, best_run
+            lim = min(REACH, gpos - k, cur_start)
+            run = 0
+            while run < lim and self._tok_at(gpos - k - 1 - run) == self._tok_at(cur_start - 1 - run):
+                run += 1
+            if run > best_run or (run == best_run and best is not None and gpos > best):
+                best, best_run = gpos, run
+
+        # Check generated/boundary table first (latest positions win ties).
+        h_py = 0
+        for val in key_list:
+            h_py = (h_py * 0x9E3779B97F4A7C15 + (val & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF
+        dq = self._table.get(h_py)
+        if dq:
+            for gpos in reversed(dq):
+                if gpos >= n or gpos < k:
+                    continue
+                if [self._tok_at(gpos - k + j) for j in range(k)] == key_list:
+                    _score(gpos)
+
+        # Check vectorized prompt hash table.
+        if len(self._p_hash):
+            k_arr = np.asarray(key_list, dtype=np.int64)
+            rows = np.flatnonzero(self._p_hash == _hash_rows(k_arr, 1, k)[0])
+            if len(rows):
+                rows = rows[-CANDIDATES:]
+                same = (self._p_ids[rows[:, None] + np.arange(k)] == k_arr).all(axis=1)
+                for gpos in reversed((rows[same] + k).tolist()):
+                    _score(int(gpos))
+        return best
+
+    def _agreement(self, pos: int) -> tuple[int, int]:
+        k = self.key_len
+        cur_start = self._total_len() - k
+        limit = max(min(EVIDENCE, self._generated) - k, 0)
+        limit = min(limit, pos - k, cur_start)
+        run = 0
+        while run < limit and self._tok_at(pos - k - 1 - run) == self._tok_at(cur_start - 1 - run):
+            run += 1
+        return run, int(run < limit)
+
+    def accept_rate(self, matched: int = 0, missed: int = 0) -> float:
+        return (
+            (self._kept + PRIOR_KEPT + matched)
+            / (self._kept + self._lost + PRIOR_KEPT + PRIOR_LOST + matched + missed)
+        )
+
+    def _sampled_cap(self, r: float) -> int:
+        if r >= 1.0:
+            return self.longest
+        return max(1, min(self.longest, int(math.log(KEEP) / math.log(r))))
+
+    def propose(self, shortest: int, budget: int) -> list[int]:
+        s_min = self.shortest_min if self.fixed_min else max(shortest, self.shortest_min)
+        if not self.sampled and not self.fixed_min:
+            s_min = max(s_min, math.ceil(2 * self._draft_yield) - 1)
+        if self._wait > 0 or budget < s_min or s_min > self.longest:
+            return []
+        pos = self._lookup()
+        if pos is None:
+            return []
+        end = self._total_len() - pos
+        if self.sampled:
+            r = self.accept_rate(*self._agreement(pos))
+            n = min(self._sampled_cap(r), budget, end)
+            expected = 1 + (n if r >= 1.0 else r * (1 - r ** n) / (1 - r))
+            if (
+                n >= s_min
+                and self._draft_yield
+                and expected < SAMPLED_MARGIN * self._draft_yield
+            ):
+                return []
+        else:
+            n = min(max(self.length, s_min), budget, end)
+        if n < s_min:
+            return []
+        return [self._tok_at(pos + j) for j in range(n)]
+
+    def drafted(self, tokens: int, seconds: float) -> None:
+        if seconds <= 0:
+            return
+        self._kept *= FORGET
+        self._lost *= FORGET
+        rate = tokens / seconds
+        if self._draft_rate is None:
+            self._draft_rate, self._draft_yield = rate, float(tokens)
+            return
+        self._draft_rate += RATE_WEIGHT * (rate - self._draft_rate)
+        self._draft_yield += RATE_WEIGHT * (tokens - self._draft_yield)
+
+    def record(self, copied: int, accepted: int, seconds: float | None = None) -> None:
+        self.rounds += 1
+        self.copied += copied
+        self.accepted += accepted
+        self._kept = self._kept * DECAY + accepted
+        self._lost = self._lost * DECAY + (1 if accepted < copied else 0)
+        slow = (
+            seconds is not None
+            and seconds > 0
+            and self._draft_rate is not None
+            and (accepted + 1) / seconds < self._draft_rate
+        )
         if accepted * 4 < copied or slow:
             self._wait = self._pause
             self._pause = min(self._pause * 2, PAUSE_MAX)

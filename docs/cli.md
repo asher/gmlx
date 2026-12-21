@@ -859,7 +859,9 @@ gmlx pull qwen3.8-27b --verify
 remote file is range-read, so the check downloads a few megabytes. The
 report names the architecture, the quant codecs, the total size, whether it
 fits this Mac's RAM and, for a MoE model, the streaming plan and whether
-its experts stay in memory with the memory free now.
+its experts stay in memory with the memory free now. For
+[planar INT8 GGUFs](planar-int8.md), it also checks the layout metadata and
+verifies that every `I8` weight has a matching `.qscale` tensor.
 
 ```sh
 gmlx validate ~/models/Qwen3.8-27B-UD-Q6_K.gguf

@@ -71,8 +71,8 @@ from .helpers import (
     generation_stream,
 )
 from . import topk
-from .context_copy import (PromptCopy, PromptIndex, context_copy_enabled,
-                           copy_limit, copy_off_reason)
+from .context_copy import (PromptCopy, PromptIndex, RollingSuffixCopy,
+                           context_copy_enabled, copy_limit, copy_off_reason)
 from .park_ring import ParkRing
 from .row_procs import SpecRowProcessors, batch_processors
 
@@ -940,10 +940,14 @@ def _pq_cand(rows: mx.array, temp: float, top_k: int, top_p: float,
 
     Returns ``(ids [n, k], probs [n, k])`` in descending logprob order,
     matching _pq_probs exactly whenever 0 < top_k <= _SHARP_CAND_MAX_K."""
-    x = rows.astype(mx.float32)
-    lse = mx.logsumexp(x, axis=-1, keepdims=True)
-    ids = topk.topk_ids(x, top_k)                             # [n, k]
-    lp = mx.take_along_axis(x, ids, axis=-1) - lse
+    ids = topk.topk_ids(rows, top_k)                          # [n, k]
+    cand = mx.take_along_axis(rows, ids, axis=-1).astype(mx.float32)
+    if 0.0 < top_p < 1.0:
+        x = rows.astype(mx.float32)
+        lse = mx.logsumexp(x, axis=-1, keepdims=True)
+        lp = cand - lse
+    else:
+        lp = cand
     order = mx.argsort(-lp, axis=-1)
     ids = mx.take_along_axis(ids, order, axis=-1)
     lp = mx.take_along_axis(lp, order, axis=-1)               # descending
@@ -2105,6 +2109,169 @@ def _owned_decode_rounds(
     drafter.set_shared_kv(shared_kv, kv_offset,
                           position=_mtp_draft_position(kv_offset), kv_valid_len=kv_offset)
 
+    from .tree_dflash2 import tree_dflash2_enabled, tree_dflash2_round
+
+    if (
+        tree_dflash2_enabled(lm, drafter)
+        and row_procs is None
+        and not want_lp
+        and thinking_hook is None
+        and rope_deltas is None
+        and (draft_block_size is None or int(draft_block_size) >= 4)
+        and sidecar_ctx is None
+    ):
+        _t_max = min(
+            int(os.environ.get("GMLX_DFLASH2_TREE_MAX_NODES", "15")),
+            int(drafter.config.block_size) - 1,
+            (int(draft_block_size) - 1) if draft_block_size is not None else 15,
+        )
+        _t_rb = int(os.environ.get("GMLX_DFLASH2_TREE_ROOT", "8"))
+        _t_db = int(os.environ.get("GMLX_DFLASH2_TREE_DEEP", "4"))
+        _t_mp = float(os.environ.get("GMLX_DFLASH2_TREE_MIN_PROB", "0.01"))
+        _t_cal = float(os.environ.get("GMLX_DFLASH2_TREE_CAL", "1.0"))
+        _t_cfg = _stoch_draft_cfg(sampler) if not greedy else None
+        _t_temp = 0.0 if greedy else float(_t_cfg[0] if _t_cfg else 1.0)
+        _t_anchor = int(b)
+        def _env_int(name: str, default: int) -> int:
+            try:
+                return int(os.environ.get(name, str(default)))
+            except ValueError:
+                return default
+
+        _t_copier = None
+        _t_copy_cap = 0
+        _t_min = max(1, _env_int("GMLX_CONTEXT_COPY_MIN", 6))
+        _t_rollback = getattr(lm, "rollback_speculative_cache", None)
+        _t_use_copy = (
+            os.environ.get("GMLX_DFLASH2_COPY", "0") == "1"
+            and callable(_t_rollback)
+            and copy_prompt is not None
+            and len(copy_prompt)
+        )
+        if _t_use_copy:
+            _t_copy_cap = copy_limit(lm) or 0
+            if _t_copy_cap:
+                _t_roll = os.environ.get("GMLX_CONTEXT_COPY_ROLLING", "0") == "1"
+                _t_k = max(2, _env_int("GMLX_CONTEXT_COPY_KEY", 8))
+                if _t_roll:
+                    _t_copier = RollingSuffixCopy(
+                        copy_prompt,
+                        longest=_t_copy_cap,
+                        sampled=not greedy,
+                        key_len=_t_k,
+                        shortest_min=_t_min,
+                        fixed_min=os.environ.get("GMLX_CONTEXT_COPY_FIXED_MIN", "1") == "1",
+                    )
+                else:
+                    _t_copier = PromptCopy(
+                        copy_prompt, longest=_t_copy_cap, sampled=not greedy
+                    )
+                _t_copier.extend([_t_anchor])
+        while emitted < max_tokens:
+            _t_r0 = time.perf_counter()
+            if round_keys is not None:
+                round_keys.take(emitted)
+            _t_copied = (
+                _t_copier.propose(
+                    _t_min,
+                    min(max_tokens - emitted, _t_copy_cap),
+                )
+                if _t_copier is not None
+                else []
+            )
+            try:
+                with mx.stream(generation_stream), lora_rows.published([row_uid]):
+                    if _t_copied:
+                        if hasattr(drafter, "note_bonus"):
+                            drafter.note_bonus(int(_t_anchor))
+                        _v_in = mx.array([[_t_anchor] + _t_copied], dtype=token_dtype)
+                        _vh, _, _sink = lm.speculative_verify_hidden(_v_in, prompt_cache)
+                        if greedy or sampler is None:
+                            _t_ids = lm.speculative_argmax_from_hidden(_vh)[0]
+                        else:
+                            _t_lg = lm.speculative_logits_from_hidden(_vh)[0].astype(mx.float32)
+                            _raw_ok = bool(getattr(sampler, "accepts_raw_logits", False))
+                            _sc = (
+                                _t_lg
+                                if _raw_ok
+                                else (_t_lg - mx.logsumexp(_t_lg, axis=-1, keepdims=True))
+                            )
+                            _t_ids = sampler(_sc).reshape(-1)
+                        mx.eval(_t_ids)
+                        _ids_l = _t_ids.tolist()
+                        _acc = 0
+                        _t_toks = []
+                        while _acc < len(_t_copied):
+                            _want = int(_ids_l[_acc])
+                            _t_toks.append(_want)
+                            if _want != _t_copied[_acc]:
+                                break
+                            _acc += 1
+                        else:
+                            _t_toks.append(int(_ids_l[_acc]))
+                        _t_anchor = int(_t_toks[-1])
+                        _width = len(_t_copied) + 1
+
+                        def _t_commit(n_keep: int, _vh=_vh, _sink=_sink, _acc=_acc, _width=_width, _t_toks=_t_toks) -> None:
+                            _nk = max(0, min(int(n_keep), len(_t_toks)))
+                            if _nk <= 0:
+                                if callable(_t_rollback) and _width > 0:
+                                    _t_rollback(prompt_cache, _sink, -1, _width)
+                                return
+                            _k = min(_nk, _acc)
+                            _bonus_del = _nk > _acc
+                            _keep = _k if _bonus_del else max(_k - 1, 0)
+                            if callable(_t_rollback) and _keep < _width - 1:
+                                _t_rollback(prompt_cache, _sink, _keep, _width)
+                            drafter.append_context(drafter._captures(_vh[:, :_nk]))
+                            if hasattr(drafter, "note_bonus"):
+                                drafter.note_bonus(_t_toks[:_nk])
+                    else:
+                        _t_toks, _t_anchor, _t_commit = tree_dflash2_round(
+                            lm,
+                            drafter,
+                            prompt_cache,
+                            _t_anchor,
+                            sampler=None if greedy else sampler,
+                            temperature=_t_temp,
+                            max_nodes=_t_max,
+                            root_branch=_t_rb,
+                            deep_branch=_t_db,
+                            min_prob=_t_mp,
+                            cal=_t_cal,
+                            defer_commit=True,
+                        )
+            finally:
+                if round_keys is not None:
+                    round_keys.give()
+            _t_dt = time.perf_counter() - _t_r0
+            if _t_copier is not None:
+                if _t_copied:
+                    _t_copier.record(len(_t_copied), len(_t_toks) - 1, _t_dt)
+                else:
+                    _t_copier.drafted(len(_t_toks), _t_dt)
+            _t_chunk = _t_toks[: max_tokens - emitted]
+            _t_n = len(_t_chunk)
+            _t_yielded = 0
+            try:
+                for _t_j, _t_tok in enumerate(_t_chunk):
+                    if round_pos is not None:
+                        round_pos[:] = [_t_j, _t_n]
+                    emitted += 1
+                    _t_yielded += 1
+                    yield _t_tok
+            finally:
+                with mx.stream(generation_stream), lora_rows.published([row_uid]):
+                    _t_commit(_t_yielded)
+                if _t_copier is not None and _t_yielded:
+                    _t_copier.extend(_t_chunk[:_t_yielded])
+        if _t_copier is not None and _t_copier.rounds:
+            _round_log_note(
+                f"tree context copy rounds={_t_copier.rounds} "
+                f"copied={_t_copier.copied} accepted={_t_copier.accepted}"
+            )
+        return
+
     _accept_fn = getattr(drafter, "accept_verified_tokens", None)
     _has_accept = callable(_accept_fn)
     _rollback_fn = getattr(lm, "rollback_speculative_cache", None)
@@ -2255,10 +2422,27 @@ def _owned_decode_rounds(
         # A copy stays within the target's rollback reach.
         copy_cap = copy_limit(lm) or 0
         if copy_cap:
-            copier = PromptCopy(copy_prompt, longest=copy_cap,
-                                sampled=not greedy)
+            if os.environ.get("GMLX_CONTEXT_COPY_ROLLING", "0") == "1":
+                def _copy_env_int(name: str, default: int) -> int:
+                    try:
+                        return int(os.environ.get(name, str(default)))
+                    except ValueError:
+                        return default
+
+                copier = RollingSuffixCopy(
+                    copy_prompt,
+                    longest=copy_cap,
+                    sampled=not greedy,
+                    key_len=max(2, _copy_env_int("GMLX_CONTEXT_COPY_KEY", 8)),
+                    shortest_min=max(1, _copy_env_int("GMLX_CONTEXT_COPY_MIN", 6)),
+                    fixed_min=os.environ.get("GMLX_CONTEXT_COPY_FIXED_MIN", "1") == "1",
+                )
+                _log_spec_once("context copy: rolling suffix lookup")
+            else:
+                copier = PromptCopy(copy_prompt, longest=copy_cap,
+                                    sampled=not greedy)
+                _log_spec_once("context copy: drafting from the prompt")
             copier.extend([b])
-            _log_spec_once("context copy: drafting from the prompt")
         else:
             _log_spec_once(f"context copy: off, {copy_off_reason(lm)}")
 

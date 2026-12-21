@@ -66,6 +66,8 @@ from .gdp_fused import (
     gdp_out_norm,
     gdp_scan,
 )
+from .gdp_tree import gdp_par_fused_block, gdp_par_ok, gdp_tree_fused_block
+from .sparse_tree_attn import sparse_tree_attend
 from .hc_kernels import (
     Streams,
     hc_init,
@@ -86,7 +88,10 @@ from .hc_kernels import (
 _WEIGHT_SUM_FLOOR = 6.103515625e-5
 _PREFILL_EVAL_ROWS = 64
 _MAX_FLOAT_FUSE_ROWS = 1024
-_FAST_QMV_MAX_PAIRS = 96
+# On real NemoChonk routing (~44 unique experts/L at M=8, ~80 at M=16),
+# gather_qmm_seg beats both qmv and qmm_sort starting at 80 pairs (M=8).
+_FAST_QMV_MAX_PAIRS = 80
+_SEG_PREFILL_MIN_PAIRS = 80
 
 PerLayerInt = Union[int, List[int]]
 
@@ -397,6 +402,7 @@ class NemochonkGDP(nn.Module):
         mask: Optional[mx.array] = None,
         cache: Optional[ArraysCache] = None,
         ssm_verify_sink: Optional[list] = None,
+        tree_parents: Optional[mx.array] = None,
     ) -> mx.array:
         B, T, _ = x.shape
         if cache is not None:
@@ -407,6 +413,46 @@ class NemochonkGDP(nn.Module):
             conv_state = None
             ssm_state = None
             lengths = None
+
+        if tree_parents is not None and not self.training:
+            if mask is not None:
+                raise ValueError("nemochonk tree verify expects mask=None")
+            if (
+                B != 1
+                or self.qk_head_dim != 128
+                or self.v_head_dim != 64
+                or self.num_householder != 3
+                or self.conv_kernel != 4
+            ):
+                raise ValueError("nemochonk tree verify requires B=1, DK=128, DV=64, R=3, KW=4")
+            xq, xk, xv = self._project_qkv(x)
+            alpha, b_logit = self._project_ab(x)
+            gate = self.gate_proj(x)
+            y, conv_tree, ssm_tree = gdp_tree_fused_block(
+                xq,
+                xk,
+                xv,
+                conv_state,
+                self.conv1d.weight,
+                alpha,
+                self.dt_bias,
+                self.ssm_a,
+                b_logit,
+                gate,
+                ssm_state,
+                self.ssm_norm.weight,
+                tree_parents,
+                decay_min=self.decay_min,
+                q_scale=self.q_scale,
+                l2_eps=self.l2_eps,
+                norm_eps=self.rms_norm_eps,
+                num_heads=self.num_heads,
+            )
+            if ssm_verify_sink is not None and cache is not None:
+                ssm_verify_sink.append(
+                    {"kind": "gdp", "cache": cache, "conv_tree": conv_tree, "ssm_tree": ssm_tree}
+                )
+            return self.o_proj(y)
 
         if ssm_verify_sink is not None and cache is not None:
             ssm_verify_sink.append(
@@ -433,30 +479,60 @@ class NemochonkGDP(nn.Module):
             xq, xk, xv = self._project_qkv(x)
             alpha, b_logit = self._project_ab(x)
             gate = self.gate_proj(x)
-            y, conv_new, ssm_new, ssm_mid = gdp_decode_fused_block(
-                xq,
-                xk,
-                xv,
-                conv_state,
-                self.conv1d.weight,
-                alpha,
-                self.dt_bias,
-                self.ssm_a,
-                b_logit,
-                gate,
-                ssm_state,
-                self.ssm_norm.weight,
-                decay_min=self.decay_min,
-                q_scale=self.q_scale,
-                l2_eps=self.l2_eps,
-                norm_eps=self.rms_norm_eps,
+            if gdp_par_ok(
+                x,
+                mask,
                 num_heads=self.num_heads,
                 qk_head_dim=self.qk_head_dim,
                 v_head_dim=self.v_head_dim,
                 num_householder=self.num_householder,
                 conv_kernel=self.conv_kernel,
-            )
-            if ssm_verify_sink is not None:
+            ):
+                y, conv_new, ssm_new, ssm_mid = gdp_par_fused_block(
+                    xq,
+                    xk,
+                    xv,
+                    conv_state,
+                    self.conv1d.weight,
+                    alpha,
+                    self.dt_bias,
+                    self.ssm_a,
+                    b_logit,
+                    gate,
+                    ssm_state,
+                    self.ssm_norm.weight,
+                    decay_min=self.decay_min,
+                    q_scale=self.q_scale,
+                    l2_eps=self.l2_eps,
+                    norm_eps=self.rms_norm_eps,
+                    num_heads=self.num_heads,
+                    save_mid=(ssm_verify_sink is not None),
+                )
+            else:
+                y, conv_new, ssm_new, ssm_mid = gdp_decode_fused_block(
+                    xq,
+                    xk,
+                    xv,
+                    conv_state,
+                    self.conv1d.weight,
+                    alpha,
+                    self.dt_bias,
+                    self.ssm_a,
+                    b_logit,
+                    gate,
+                    ssm_state,
+                    self.ssm_norm.weight,
+                    decay_min=self.decay_min,
+                    q_scale=self.q_scale,
+                    l2_eps=self.l2_eps,
+                    norm_eps=self.rms_norm_eps,
+                    num_heads=self.num_heads,
+                    qk_head_dim=self.qk_head_dim,
+                    v_head_dim=self.v_head_dim,
+                    num_householder=self.num_householder,
+                    conv_kernel=self.conv_kernel,
+                )
+            if ssm_verify_sink is not None and ssm_mid is not None:
                 ssm_verify_sink[-1]["fused"] = (
                     conv_state,
                     ssm_state,
@@ -473,6 +549,72 @@ class NemochonkGDP(nn.Module):
             cache[1] = ssm_new
             cache.advance(T)
             return self.o_proj(y)
+
+        gdp_chunk = _kq_op("gdp_chunk_nax")
+        nax_fn = _kq_op("nax_available")
+        if (
+            gdp_chunk is not None
+            and nax_fn is not None
+            and not self.training
+            and ssm_verify_sink is None
+            and mask is None
+            and lengths is None
+            and T > 8
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and nax_fn()
+            and x.dtype in (mx.bfloat16, mx.float16)
+            and self.qk_head_dim == 128
+            and self.v_head_dim == 64
+            and self.num_householder == 3
+            and self.conv_kernel == 4
+            and _flag_on("GMLX_GDP_CHUNK_NAX", True)
+        ):
+            xq, xk, xv = self._project_qkv(x)
+            alpha, b_logit = self._project_ab(x)
+            gate = self.gate_proj(x)
+            c_all = self.q_dim + self.k_dim + self.v_dim
+            cs_in = (
+                conv_state
+                if conv_state is not None
+                else mx.zeros((B, self.conv_kernel - 1, c_all), dtype=x.dtype)
+            )
+            ss_in = (
+                ssm_state
+                if ssm_state is not None
+                else mx.zeros(
+                    (B, self.num_heads, self.v_head_dim, self.qk_head_dim),
+                    dtype=mx.float32,
+                )
+            )
+            cw_2d = self.conv1d.weight.reshape(c_all, self.conv_kernel)
+            y_c, conv_new, ssm_new = gdp_chunk(
+                xq,
+                xk,
+                xv,
+                cs_in,
+                cw_2d,
+                alpha,
+                self.dt_bias,
+                self.ssm_a,
+                b_logit,
+                gate,
+                ss_in,
+                self.ssm_norm.weight,
+                decay_min=self.decay_min,
+                q_scale=self.q_scale,
+                l2_eps=self.l2_eps,
+                norm_eps=self.rms_norm_eps,
+            )
+            if cache is not None:
+                cache[0] = conv_new
+                cache[1] = ssm_new
+                cache.advance(T)
+            out = self.o_proj(y_c.reshape(B, T, -1))
+            if cache is not None and T >= _PREFILL_EVAL_ROWS:
+                cache[0] = cache[0] * 1
+                mx.eval(out, [c for c in (cache[0], cache[1]) if c is not None])
+            return out
 
         xq, xk, xv = self._project_qkv(x)
         qkv = mx.concatenate([xq, xk, xv], axis=-1)
@@ -522,6 +664,14 @@ class NemochonkGDP(nn.Module):
         return out
 
 
+def _kq_indexer_supports_heads(op: Any, n_heads: int) -> bool:
+    if n_heads in (4, 16, 32, 64):
+        return True
+    if n_heads == 8 and op is not None:
+        return "4, 8, 16, 32, 64" in (getattr(op, "__doc__", "") or "")
+    return False
+
+
 class NemochonkIndexer(nn.Module):
     """4-head, 128-dim NoPE Lightning indexer for NemoChonk Sparse MQA."""
 
@@ -567,14 +717,19 @@ class NemochonkIndexer(nn.Module):
             and mx.metal.is_available()
             and iq.dtype in (mx.bfloat16, mx.float16)
             and self.head_dim == 128
-            and self.n_heads in (4, 16, 32, 64)
+            and self.n_heads in (4, 8, 16, 32, 64)
             and self.top_k in (512, 2048)
         )
         if on_gpu:
             score_dec = _kq_op("dsa_indexer_score_decode")
             topk_op = _kq_op("dsa_topk_indices")
             full_topk = _kq_op("dsa_indexer_topk")
-            if 1 <= q_len <= 8 and score_dec is not None and topk_op is not None:
+            if (
+                1 <= q_len <= 8
+                and score_dec is not None
+                and topk_op is not None
+                and _kq_indexer_supports_heads(score_dec, self.n_heads)
+            ):
                 bb, bt = cache.ik_segments(iq.dtype)
                 if bb.shape[1] > 0:
                     kt_arg = bt if bt.shape[1] > 0 else None
@@ -583,7 +738,9 @@ class NemochonkIndexer(nn.Module):
                     )
                     sel = topk_op(scores, self.top_k)
                     return sel.squeeze(1) if sel.ndim == 4 else sel
-            if full_topk is not None:
+            if full_topk is not None and _kq_indexer_supports_heads(
+                full_topk, self.n_heads
+            ):
                 ik = cache.ik_full()
                 if ik.dtype != iq.dtype:
                     ik = ik.astype(iq.dtype)
@@ -618,7 +775,7 @@ class NemochonkIndexer(nn.Module):
             and 1 <= q_len <= 8
             and iq.dtype in (mx.bfloat16, mx.float16)
             and self.head_dim == 128
-            and self.n_heads in (4, 16, 32, 64)
+            and _kq_indexer_supports_heads(batch_sel, self.n_heads)
             and self.top_k in (512, 2048)
         ):
             segs = [r.ik_segments(iq.dtype) for r in rows]
@@ -806,17 +963,158 @@ class NemochonkSparseMQA(nn.Module):
             )
         return mx.concatenate(outs, axis=0)
 
+    def _tree_attend(
+        self,
+        x: mx.array,
+        q: mx.array,
+        k: mx.array,
+        v: mx.array,
+        ik: mx.array,
+        cache: NemochonkAttnCache,
+        tree_anc_mask: mx.array,
+        ssm_verify_sink: Optional[list],
+    ) -> mx.array:
+        B, H, L, D = q.shape
+        if B != 1:
+            raise ValueError(f"nemochonk tree verify expects B=1, got {B}")
+        if ssm_verify_sink is not None:
+            ssm_verify_sink.append(
+                {"kind": "dsa", "cache": cache, "k": k, "v": v, "ik": ik}
+            )
+        prefix_len = cache.offset
+        top_k = self.indexer.top_k
+        dt = q.dtype
+        anc = tree_anc_mask.astype(mx.bool_).reshape(1, 1, L, L)
+        if prefix_len == 0:
+            fast = (
+                None
+                if self.training
+                else sparse_tree_attend(
+                    q, None, None, None, None, 0, 0, k, v, anc, self.scale
+                )
+            )
+            if fast is not None:
+                return fast
+            m = mx.where(
+                anc, mx.zeros((1, 1, L, L), dtype=dt), mx.array(-float("inf"), dtype=dt)
+            )
+            return mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=m)
+        if prefix_len <= top_k:
+            kb, kt, vb, vt, bl, _ln = cache.kv_segments()
+            tl = cache.tail_len
+            fast = (
+                None
+                if self.training
+                else sparse_tree_attend(
+                    q, kb, kt, vb, vt, bl, tl, k, v, anc, self.scale
+                )
+            )
+            if fast is not None:
+                return fast
+            if tl > 0:
+                kp = mx.concatenate([kb[..., :bl, :], kt[..., :tl, :]], axis=2)
+                vp = mx.concatenate([vb[..., :bl, :], vt[..., :tl, :]], axis=2)
+            else:
+                kp = kb[..., :bl, :]
+                vp = vb[..., :bl, :]
+            k_all = mx.concatenate([kp, k], axis=2)
+            v_all = mx.concatenate([vp, v], axis=2)
+            pref_ok = mx.ones((1, 1, L, prefix_len), dtype=mx.bool_)
+            full_ok = mx.concatenate([pref_ok, anc], axis=-1)
+            m = mx.where(
+                full_ok,
+                mx.zeros(full_ok.shape, dtype=dt),
+                mx.array(-float("inf"), dtype=dt),
+            )
+            return mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=self.scale, mask=m)
+        iq, iw = self.indexer.encode_q_weights(x)
+        ik_pref = cache.ik_full()
+        if ik_pref.dtype != iq.dtype:
+            ik_pref = ik_pref.astype(iq.dtype)
+        q_off = prefix_len - 1
+        on_gpu = (
+            not self.training
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and iq.dtype in (mx.bfloat16, mx.float16)
+            and self.indexer.head_dim == 128
+            and self.indexer.top_k in (512, 2048)
+        )
+        full_topk = _kq_op("dsa_indexer_topk") if on_gpu else None
+        if full_topk is not None and _kq_indexer_supports_heads(full_topk, self.indexer.n_heads):
+            sel = full_topk(
+                iq,
+                ik_pref[:, None, :, :],
+                iw,
+                topk=top_k,
+                causal=True,
+                causal_q_offset=q_off,
+                causal_ratio=1,
+            )
+            pages = sel.squeeze(1)
+        else:
+            pages = self.indexer.select_cpu(iq, [ik_pref], iw, [q_off])
+        kb, kt, vb, vt, bl, _ln = cache.kv_segments()
+        tl = cache.tail_len
+        fast = (
+            None
+            if self.training
+            else sparse_tree_attend(
+                q, kb, kt, vb, vt, bl, tl, k, v, anc, self.scale, pages=pages
+            )
+        )
+        if fast is not None:
+            return fast
+        if tl > 0:
+            kp = mx.concatenate([kb[..., :bl, :], kt[..., :tl, :]], axis=2)[0, 0]
+            vp = mx.concatenate([vb[..., :bl, :], vt[..., :tl, :]], axis=2)[0, 0]
+        else:
+            kp = kb[0, 0, :bl, :]
+            vp = vb[0, 0, :bl, :]
+        idx_flat = pages[0].reshape(-1)
+        k_sel = mx.take(kp, idx_flat, axis=0).reshape(L, 1, top_k, D)
+        v_sel = mx.take(vp, idx_flat, axis=0).reshape(L, 1, top_k, self.v_head_dim)
+        k_live_b = mx.broadcast_to(k, (L, 1, L, D))
+        v_live_b = mx.broadcast_to(v, (L, 1, L, self.v_head_dim))
+        k_cat = mx.concatenate([k_sel, k_live_b], axis=2)
+        v_cat = mx.concatenate([v_sel, v_live_b], axis=2)
+        q_b = q[0].transpose(1, 0, 2)[:, :, None, :]
+        pref_ok = mx.ones((L, 1, 1, top_k), dtype=mx.bool_)
+        anc_b = anc[0, 0][:, None, None, :]
+        full_ok = mx.concatenate([pref_ok, anc_b], axis=-1)
+        m = mx.where(
+            full_ok,
+            mx.zeros(full_ok.shape, dtype=dt),
+            mx.array(-float("inf"), dtype=dt),
+        )
+        out_b = mx.fast.scaled_dot_product_attention(q_b, k_cat, v_cat, scale=self.scale, mask=m)
+        return out_b[:, :, 0, :].transpose(1, 0, 2)[None]
+
     def __call__(
         self,
         x: mx.array,
         mask: Optional[Any] = None,
         cache: Optional[Any] = None,
+        tree_parents: Optional[mx.array] = None,
+        tree_anc_mask: Optional[mx.array] = None,
+        ssm_verify_sink: Optional[list] = None,
     ) -> mx.array:
         B, L, _ = x.shape
         q = self.q_proj(x).reshape(B, L, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
         k_raw, v_raw, ik = self._project_kvi(x)
         k = k_raw.reshape(B, L, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
         v = v_raw.reshape(B, L, self.n_kv_heads, self.v_head_dim).transpose(0, 2, 1, 3)
+
+        if tree_parents is not None:
+            if not isinstance(cache, NemochonkAttnCache):
+                raise ValueError(
+                    f"nemochonk tree verify requires NemochonkAttnCache, got {type(cache).__name__}"
+                )
+            if tree_anc_mask is None:
+                raise ValueError("tree_anc_mask is required when tree_parents is set")
+            out = self._tree_attend(x, q, k, v, ik, cache, tree_anc_mask, ssm_verify_sink)
+            out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
+            return self.o_proj(out)
 
         top_k = self.indexer.top_k
 
@@ -927,6 +1225,22 @@ class NemochonkDenseMLP(nn.Module):
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
+        up = self.up_proj
+        if (
+            not self.training
+            and self.limit >= 0.0
+            and type(up).__name__ == "KQuantInt8Linear"
+            and getattr(up, "bias", None) is None
+            and x.dtype in (mx.bfloat16, mx.float16, mx.float32)
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and _flag_on("GMLX_PI8_RELU2_FUSE", True)
+        ):
+            fn = _kq_op("planar_int8_matmul")
+            if fn is not None and "relu2_limit" in (getattr(fn, "__doc__", "") or ""):
+                # Match KQuantInt8Linear.__call__: cast float32 activations to bfloat16.
+                x_in = x.astype(mx.bfloat16) if x.dtype == mx.float32 else x
+                return self.down_proj(fn(x_in, up.weight, up.qscale, relu2_limit=self.limit))
         return self.down_proj(clamped_relu2(self.up_proj(x), self.limit))
 
 
@@ -996,7 +1310,7 @@ class NemochonkMoEGate(nn.Module):
                 else self.routed_scaling_factor
             )
             if (
-                1 <= t <= 16
+                1 <= t <= 6
                 and d_in % 4 == 0
                 and _kq_router_supports_sigmoid("moe_router_matmul_topk")
             ):
@@ -1017,7 +1331,20 @@ class NemochonkMoEGate(nn.Module):
             if t >= 1 and _kq_router_supports_sigmoid("moe_router_topk"):
                 r_topk = _kq_op("moe_router_topk")
                 if r_topk is not None:
-                    logits = router_logits(x, self.weight, self.training)
+                    skinny = (
+                        _kq_op("skinny_matmul")
+                        if _flag_on("GMLX_KQ_SKINNY", True)
+                        else None
+                    )
+                    if (
+                        skinny is not None
+                        and 7 <= t <= 16
+                        and d_in % 4 == 0
+                        and x.dtype in (mx.bfloat16, mx.float16)
+                    ):
+                        logits = skinny(x.reshape(t, d_in), self.weight)
+                    else:
+                        logits = router_logits(x, self.weight, self.training)
                     inds, scores = r_topk(
                         logits.reshape(t, self.num_experts),
                         self.top_k,
@@ -1055,7 +1382,7 @@ class NemochonkSwitchMLP(SwitchMLP):
                 indices.size >= _FAST_QMV_MAX_PAIRS
                 and not getattr(self, "_kq_arena_rows", False)
             )
-            or not _kq_fused_device_ok(self)
+            or not _kq_fused_device_ok(self, self.fc1, self.fc2)
             or not mx.metal.is_available()
             or x.dtype not in (mx.bfloat16, mx.float16)
             or _KQuantSwitchLinear is None
@@ -1116,6 +1443,8 @@ class NemochonkSwitchMLP(SwitchMLP):
         gather_mix = _kq_op("gather_mix")
         if (
             not self.training
+            and _kq_fused_device_ok(self, self.fc1, self.fc2)
+            and mx.metal.is_available()
             and not getattr(self, "_kq_arena_rows", False)
             and _flag_on("GMLX_MOE_MIX_PREFILL", True)
             and indices.size >= _FAST_QMV_MAX_PAIRS
@@ -1125,19 +1454,68 @@ class NemochonkSwitchMLP(SwitchMLP):
             and d_in % 4 == 0
         ):
             xs, idx, inv_order, rkw = _sorted_rows(x, indices, (self.fc1,))
+            use_seg = indices.size >= _SEG_PREFILL_MIN_PAIRS
             tmaps: dict = {}
             f1kw = (
                 {**rkw, "tile_maps": tmaps}
-                if getattr(self.fc1, "takes_tile_maps", False)
+                if use_seg and getattr(self.fc1, "takes_tile_maps", False)
                 else rkw
             )
             f2kw = (
                 {"tile_maps": tmaps}
-                if getattr(self.fc2, "takes_tile_maps", False)
+                if use_seg and getattr(self.fc2, "takes_tile_maps", False)
                 else {}
             )
-            h = self.fc1(xs, idx, sorted_indices=True, **f1kw)
-            h = self.activation(h)
+            seg_fn = _kq_op("gather_qmm_seg")
+            tmap_fn = _kq_op("expert_tile_map")
+            tr_fn = _kq_op("seg_tile_rows")
+            seg_nax_fn = _kq_op("seg_nax_enabled")
+            fused_fc1 = False
+            if (
+                indices.size >= _SEG_PREFILL_MIN_PAIRS
+                and seg_fn is not None
+                and tmap_fn is not None
+                and tr_fn is not None
+                and seg_nax_fn is not None
+                and "relu2_limit" in (getattr(seg_fn, "__doc__", "") or "")
+                and isinstance(self.activation, ClampedReLU2)
+                and _KQuantSwitchLinear is not None
+                and type(self.fc1) is _KQuantSwitchLinear
+                and "bias" not in self.fc1
+                and "_gmlx_site_name" not in self.fc1.__dict__
+                and getattr(self.fc1, "_kq_lora", None) is None
+                and mx.default_device() == mx.gpu
+                and mx.metal.is_available()
+                and seg_nax_fn(self.fc1.kquant_type, d_in)
+            ):
+                idx_u = idx if idx.dtype == mx.uint32 else idx.astype(mx.uint32)
+                w1 = self.fc1["weight"]
+                s1 = self.fc1["scales"]
+                c1 = self.fc1.kquant_type
+                tr = tr_fn(idx_u.size, w1.shape[0], d_in, c1)
+                key = (w1.shape[0], tr)
+                maps = tmaps.get(key)
+                if maps is None:
+                    maps = tmap_fn(idx_u, w1.shape[0], tile_rows=tr)
+                    tmaps[key] = maps
+                x_r = rkw.get("x_rows")
+                xf = xs.reshape(-1, d_in)
+                y1 = seg_fn(
+                    xf,
+                    w1,
+                    s1,
+                    c1,
+                    *maps,
+                    tile_rows=tr,
+                    x_rows=x_r,
+                    out_scale=self.fc1.get("out_scale"),
+                    relu2_limit=float(self.activation.limit),
+                )
+                h = y1[:, None, :]
+                fused_fc1 = True
+            if not fused_fc1:
+                h = self.fc1(xs, idx, sorted_indices=True, **f1kw)
+                h = self.activation(h)
             y = self.fc2(h, idx, sorted_indices=True, **f2kw)
             y_flat = y.reshape(indices.size, -1)
             if y_flat.dtype in (mx.bfloat16, mx.float16) and y_flat.shape[-1] % 4 == 0:
@@ -1177,9 +1555,9 @@ class NemochonkMoE(nn.Module):
             dim, exp_ff * int(args.num_shared_experts), args.relu_clamp
         )
 
-    def _call_parts(
-        self, shared_x: mx.array, routed_x: mx.array
-    ) -> Tuple[mx.array, mx.array]:
+    def _prepare_routed(
+        self, routed_x: mx.array
+    ) -> Tuple[mx.array, mx.array, mx.array]:
         inds, scores = self.gate(routed_x)
 
         if expert_controls_active(self):
@@ -1205,6 +1583,15 @@ class NemochonkMoE(nn.Module):
             object.__setattr__(self.switch_mlp, "_kq_la_input", la_x)
 
         z = self.latent_down(routed_x)
+        return inds, scores, z
+
+    def _call_parts_prepared(
+        self,
+        shared_x: mx.array,
+        inds: mx.array,
+        scores: mx.array,
+        z: mx.array,
+    ) -> Tuple[mx.array, mx.array]:
         if isinstance(self.switch_mlp, NemochonkSwitchMLP) or getattr(
             self.switch_mlp, "_kq_scores_sink", False
         ):
@@ -1218,6 +1605,12 @@ class NemochonkMoE(nn.Module):
         routed_out = self.latent_up(y)
         shared_out = self.shared_experts(shared_x)
         return shared_out, routed_out
+
+    def _call_parts(
+        self, shared_x: mx.array, routed_x: mx.array
+    ) -> Tuple[mx.array, mx.array]:
+        inds, scores, z = self._prepare_routed(routed_x)
+        return self._call_parts_prepared(shared_x, inds, scores, z)
 
     def __call__(self, shared_x: mx.array, routed_x: mx.array) -> mx.array:
         shared_out, routed_out = self._call_parts(shared_x, routed_x)
@@ -1301,6 +1694,15 @@ class NemochonkBlock(nn.Module):
             )
             shortcut = None
 
+        prep_routed = None
+        if (
+            self.has_moe
+            and not tr
+            and shortcut is not None
+            and hasattr(self.mlp, "_prepare_routed")
+        ):
+            prep_routed = self.mlp._prepare_routed(shortcut)
+
         if self.is_recurrent:
             attn_out = self.self_attn(
                 attn_in,
@@ -1327,7 +1729,11 @@ class NemochonkBlock(nn.Module):
             training=tr,
         )
         if self.has_moe:
-            ffn_out = self.mlp(ffn_in, shortcut)
+            if prep_routed is not None:
+                so, ro = self.mlp._call_parts_prepared(ffn_in, *prep_routed)
+                ffn_out = so + ro
+            else:
+                ffn_out = self.mlp(ffn_in, shortcut)
         else:
             ffn_out = self.mlp(ffn_in)
         return hc_write(
@@ -1362,7 +1768,11 @@ class NemochonkModel(nn.Module):
         cache: Optional[List[Any]] = None,
         input_embeddings: Optional[mx.array] = None,
         ssm_verify_sink: Optional[list] = None,
-    ) -> mx.array:
+        capture_layers: Optional[tuple] = None,
+        capture_tap_mode: str = "block_readout",
+        tree_parents: Optional[mx.array] = None,
+        tree_anc_mask: Optional[mx.array] = None,
+    ):
         h = (
             self.embed_tokens(inputs)
             if input_embeddings is None
@@ -1419,17 +1829,41 @@ class NemochonkModel(nn.Module):
             )
             shortcut = None
 
+        cap_set = set(capture_layers) if capture_layers else None
+        if capture_tap_mode not in ("block_readout", "wide_residual_readout"):
+            raise ValueError(
+                f"nemochonk unsupported capture_tap_mode {capture_tap_mode!r}; "
+                "expected 'block_readout' or 'wide_residual_readout'"
+            )
+        wide_tap = capture_tap_mode == "wide_residual_readout"
+        captured: dict[int, mx.array] = {}
         for i, (layer, c) in enumerate(zip(self.layers, cache)):
             m = ssm_mask if layer.is_recurrent else fa_mask
+            prep_routed = None
+            if (
+                layer.has_moe
+                and not tr
+                and shortcut is not None
+                and hasattr(layer.mlp, "_prepare_routed")
+            ):
+                prep_routed = layer.mlp._prepare_routed(shortcut)
             if layer.is_recurrent:
                 attn_out = layer.self_attn(
                     attn_in,
                     mask=m,
                     cache=c,
                     ssm_verify_sink=ssm_verify_sink,
+                    tree_parents=tree_parents,
                 )
             else:
-                attn_out = layer.self_attn(attn_in, mask=m, cache=c)
+                attn_out = layer.self_attn(
+                    attn_in,
+                    mask=m,
+                    cache=c,
+                    tree_parents=tree_parents,
+                    tree_anc_mask=tree_anc_mask,
+                    ssm_verify_sink=ssm_verify_sink,
+                )
 
             if not layer.has_ffn:
                 mix_w = layer.hc.attn_mix
@@ -1446,7 +1880,9 @@ class NemochonkModel(nn.Module):
                     act_dtype,
                     training=tr,
                 )
-                if layer.has_moe and hasattr(layer.mlp, "_call_parts"):
+                if prep_routed is not None:
+                    upd1, upd2 = layer.mlp._call_parts_prepared(ffn_in, *prep_routed)
+                elif layer.has_moe and hasattr(layer.mlp, "_call_parts"):
                     upd1, upd2 = layer.mlp._call_parts(ffn_in, shortcut)
                 elif layer.has_moe:
                     upd1, upd2 = layer.mlp(ffn_in, shortcut), None
@@ -1510,9 +1946,32 @@ class NemochonkModel(nn.Module):
                             training=tr,
                         )
                     shortcut = None
+                if cap_set is not None and i in cap_set:
+                    if wide_tap:
+                        f = self.hc_head_read
+                        captured[i] = (
+                            streams[0] * f[0] + streams[1] * f[1] + streams[2] * f[2]
+                        ).astype(act_dtype)
+                    else:
+                        captured[i] = attn_in
             else:
-                if upd2 is not None:
-                    return hc_write2_head_norm(
+                if wide_tap and cap_set is not None and i in cap_set:
+                    upd = (
+                        upd1.astype(mx.float32) + upd2.astype(mx.float32)
+                        if upd2 is not None
+                        else upd1
+                    )
+                    end_streams = hc_write(streams, mix_w, write_w, upd, training=tr)
+                    f = self.hc_head_read
+                    tap = (
+                        end_streams[0] * f[0]
+                        + end_streams[1] * f[1]
+                        + end_streams[2] * f[2]
+                    )
+                    captured[i] = tap.astype(act_dtype)
+                    h_final = self.norm(tap).astype(act_dtype)
+                elif upd2 is not None:
+                    h_final = hc_write2_head_norm(
                         streams,
                         mix_w,
                         write_w,
@@ -1523,16 +1982,22 @@ class NemochonkModel(nn.Module):
                         act_dtype,
                         training=tr,
                     )
-                return hc_write_head_norm(
-                    streams,
-                    mix_w,
-                    write_w,
-                    upd1,
-                    self.hc_head_read,
-                    self.norm,
-                    act_dtype,
-                    training=tr,
-                )
+                else:
+                    h_final = hc_write_head_norm(
+                        streams,
+                        mix_w,
+                        write_w,
+                        upd1,
+                        self.hc_head_read,
+                        self.norm,
+                        act_dtype,
+                        training=tr,
+                    )
+                if cap_set is not None and i in cap_set and i not in captured:
+                    captured[i] = h_final
+                if capture_layers:
+                    return h_final, [captured[idx] for idx in capture_layers]
+                return h_final
 
 
 class Model(nn.Module):
@@ -1617,6 +2082,29 @@ def _install_skinny_linears(model: nn.Module) -> int:
     return n
 
 
+def _fuse_any_rows(mods, hidden_size: int, max_float_rows: int):
+    fused = fuse_kquant_rows(mods, hidden_size)
+    if fused is not None:
+        return fused
+    from gmlx.load.gguf_layout import take_joined_rows
+    from gmlx.load.planar_int8 import KQuantInt8Linear, view_int8_rows
+
+    if all(type(m) is KQuantInt8Linear and "bias" not in m for m in mods):
+        ws = [m.weight for m in mods]
+        qs = [m.qscale for m in mods]
+        mw = ws[0]
+        mq = qs[0]
+        for i in range(1, len(ws)):
+            mw = take_joined_rows(mw, ws[i])
+            mq = take_joined_rows(mq, qs[i])
+            if mw is None or mq is None:
+                return None
+        return view_int8_rows(mods, mw, mq)
+    if sum(m.weight.shape[0] for m in mods) <= max_float_rows:
+        return fuse_float_rows(mods)
+    return None
+
+
 def install_row_fusion(model: nn.Module, max_float_rows: int = _MAX_FLOAT_FUSE_ROWS) -> int:
     """Fuse same-input skinny projections and arm 1-row half-precision GEMV."""
     model = getattr(model, "language_model", model)
@@ -1636,13 +2124,7 @@ def install_row_fusion(model: nn.Module, max_float_rows: int = _MAX_FLOAT_FUSE_R
                 if isinstance(attn, NemochonkGDP):
                     if attn.get("_ab_fused") is None:
                         ab_mods = (attn.alpha_proj, attn.beta_proj)
-                        fused = fuse_kquant_rows(ab_mods, attn.hidden_size)
-                        if (
-                            fused is None
-                            and sum(m.weight.shape[0] for m in ab_mods)
-                            <= max_float_rows
-                        ):
-                            fused = fuse_float_rows(ab_mods)
+                        fused = _fuse_any_rows(ab_mods, attn.hidden_size, max_float_rows)
                         if fused is not None:
                             attn._ab_fused = fused
                             members |= {
@@ -1652,7 +2134,7 @@ def install_row_fusion(model: nn.Module, max_float_rows: int = _MAX_FLOAT_FUSE_R
                             n += 1
                     if attn.get("_qkv_fused") is None:
                         qkv_mods = (attn.q_proj, attn.k_proj, attn.v_proj)
-                        fused = fuse_kquant_rows(qkv_mods, attn.hidden_size)
+                        fused = _fuse_any_rows(qkv_mods, attn.hidden_size, 0)
                         if fused is not None:
                             attn._qkv_fused = fused
                             members |= {
@@ -1664,13 +2146,7 @@ def install_row_fusion(model: nn.Module, max_float_rows: int = _MAX_FLOAT_FUSE_R
                 elif isinstance(attn, NemochonkSparseMQA):
                     if attn.get("_kvi_fused") is None:
                         kvi_mods = (attn.k_proj, attn.v_proj, attn.indexer.wk)
-                        fused = fuse_kquant_rows(kvi_mods, attn.hidden_size)
-                        if (
-                            fused is None
-                            and sum(m.weight.shape[0] for m in kvi_mods)
-                            <= max_float_rows
-                        ):
-                            fused = fuse_float_rows(kvi_mods)
+                        fused = _fuse_any_rows(kvi_mods, attn.hidden_size, max_float_rows)
                         if fused is not None:
                             attn._kvi_fused = fused
                             members |= {

@@ -26,6 +26,11 @@ Usage:
       --target-gguf Ripple-65B-Preview-AD-Q4_K_M.gguf \\
       --outtype q8_0 --out Ripple-65B-Preview-DFlash2-Q8_0.gguf
 
+Optional flags: ``--context-window N`` (required when the target name is not
+in ``CONTEXT_WINDOWS``), ``--tap-mode {block_readout,wide_residual_readout}``
+(stored in ``dflash.tap_mode``), and ``--keep-selector-bf16`` (keeps the
+selector codebooks in BF16 for direct codebook reads in Tree-DFlash2).
+
 ``--outtype`` is bf16, q8_0, q4_0 or q4_k_m. Q8_0 and Q4_0 bytes come from
 gguf-py, which matches llama-quantize. The K-quants come from mlx-kquant,
 so the script needs Apple Silicon for q4_k_m.
@@ -87,6 +92,7 @@ ROOT = {
 }
 # Tensors that stay F32 whatever the outtype, besides every 1-D tensor.
 F32_STEMS = ("attn_conv_base", "ffn_conv_base")
+SELECTOR_CODEBOOKS = ("selector_predecessor.weight", "selector_successor.weight")
 
 
 def die(msg: str) -> None:
@@ -153,9 +159,18 @@ def use_more_bits(i_layer: int, n_layers: int) -> bool:
             or (i_layer - n_layers // 8) % 3 == 2)
 
 
-def tensor_type(name: str, shape: list[int], outtype: str, n_layers: int) -> Q:
+def tensor_type(
+    name: str,
+    shape: list[int],
+    outtype: str,
+    n_layers: int,
+    *,
+    keep_selector_bf16: bool = False,
+) -> Q:
     if len(shape) == 1 or name.split(".")[-1] in F32_STEMS:
         return Q.F32
+    if keep_selector_bf16 and name in SELECTOR_CODEBOOKS:
+        return Q.BF16
     if outtype == "bf16":
         return Q.BF16
     if outtype == "q8_0":
@@ -270,6 +285,14 @@ def main(argv=None) -> int:
     ap.add_argument("--context-window", type=int, default=None,
                     help="context rows a full layer sees; 0 for none. "
                          "Defaults to the known value for the target")
+    ap.add_argument("--tap-mode", choices=("block_readout", "wide_residual_readout"),
+                    default=None,
+                    help="optional target tap mode stored in dflash.tap_mode "
+                         "(use wide_residual_readout for cglab-org Flash-422B)")
+    ap.add_argument("--keep-selector-bf16", action="store_true",
+                    help="keep selector_predecessor.weight and "
+                         "selector_successor.weight in BF16 for direct "
+                         "codebook reads in Tree-DFlash2")
     args = ap.parse_args(argv)
 
     cfg = json.loads((args.checkpoint / "config.json").read_text())
@@ -374,6 +397,8 @@ def main(argv=None) -> int:
                          [i not in no_rope for i in range(n_layers)])
     if context:
         writer.add_uint32(f"{arch}.attention.context_window", int(context))
+    if args.tap_mode:
+        writer.add_string(f"{arch}.tap_mode", str(args.tap_mode))
 
     copy_tokenizer(writer, reader)
     mask = dcfg.get("mask_token_id")
@@ -386,7 +411,13 @@ def main(argv=None) -> int:
     types = []
     for dst, src in plan:
         shape = st.shape(src)
-        qtype = tensor_type(dst, shape, args.outtype, n_layers)
+        qtype = tensor_type(
+            dst,
+            shape,
+            args.outtype,
+            n_layers,
+            keep_selector_bf16=args.keep_selector_bf16,
+        )
         types.append(qtype)
         info_shape, dtype, nbytes = info_args(shape, qtype)
         writer.add_tensor_info(dst, info_shape, dtype, nbytes, raw_dtype=qtype)

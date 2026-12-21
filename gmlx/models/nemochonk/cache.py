@@ -318,7 +318,7 @@ class NemochonkAttnCache(_BaseCache):
         self._tl = max(0, self._tl - n)
         return n
 
-    def memory_profile(self):
+    def memory_profile(self, token_count=None):
         return None
 
     def make_mask(self, N: int, return_array: bool = False, window_size: Optional[int] = None, **kwargs):
