@@ -771,8 +771,7 @@ The recommended models:
 | `qwen3.8-27b` | 27B | Apache 2.0 | documents, code and tool calls |
 | `ternary-bonsai-2-27b` | 27B | Apache 2.0 | 27B-class chat on a small Mac |
 | `granite-switch-4.1-30b` | 30B | Apache 2.0 | chat, decisions and audio |
-| `qwen3.6-35b-a3b` | 35B-A3B | Apache 2.0 | general chat |
-| `ornith-1.5-35b-a3b` | 35B-A3B | MIT | coding |
+| `qwen4-35b-a3b` | 35B-A3B | Apache 2.0 | chat, code and images |
 | `k2-horizon-mova-36b-a4b` | 36B-A4B | Apache 2.0 | chat with a 512K context |
 | `ornith-1.5-122b` | 122B-A10B | MIT | coding |
 | `nemotron-3.5-transcribe` | 30B-A4B | OpenMDW-1.1 | transcription and speech |

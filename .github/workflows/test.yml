@@ -62,7 +62,10 @@ jobs:
         # and 3.14, what uv and pipx select by default, split into two
         # shards (logic and numerics). A push to main runs both 3.14 shards.
         # The daily schedule runs 3.12 and 3.13 with the nightly tests.
-        include: ${{ fromJSON(github.event.schedule == '0 7 * * *' && '[{"python-version":"3.12","shard":"full"},{"python-version":"3.13","shard":"full"}]' || github.event_name == 'push' && '[{"python-version":"3.14","shard":"logic"},{"python-version":"3.14","shard":"numerics"}]' || '[{"python-version":"3.11","shard":"logic"},{"python-version":"3.14","shard":"logic"},{"python-version":"3.14","shard":"numerics"}]') }}
+        # 3.11 (logic) is temporarily disabled on PRs to shed macOS runner load.
+        # Uncomment the line below and remove the active one to re-enable.
+        # include: ${{ fromJSON(github.event.schedule == '0 7 * * *' && '[{"python-version":"3.12","shard":"full"},{"python-version":"3.13","shard":"full"}]' || github.event_name == 'push' && '[{"python-version":"3.14","shard":"logic"},{"python-version":"3.14","shard":"numerics"}]' || '[{"python-version":"3.11","shard":"logic"},{"python-version":"3.14","shard":"logic"},{"python-version":"3.14","shard":"numerics"}]') }}
+        include: ${{ fromJSON(github.event.schedule == '0 7 * * *' && '[{"python-version":"3.12","shard":"full"},{"python-version":"3.13","shard":"full"}]' || '[{"python-version":"3.14","shard":"logic"},{"python-version":"3.14","shard":"numerics"}]') }}
     env:
       CODE: ${{ needs.changes.outputs.code }}
       # A docs-only change runs only the 3.14 logic leg: the docs tests and

@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="810" viewBox="0 0 1200 810" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
 <rect x="0" y="0" width="1200" height="810" fill="#1a1a19"/>
 <text x="34.0" y="42.0" font-size="21.0" fill="#ffffff" font-weight="700">Qwen4-35B-A3B: cold prefill and pure consecutive c=16 decode</text>
-<text x="34.0" y="64.0" font-size="12.8" fill="#c3c2b7">Apple M5 Ultra, 256 GB unified memory (Mac Studio), gmlx 0.5.12+#333 / mlx-kquant 0.5.21+#146, 2 mirrored rounds. Consecutive decode excludes prefill and drain tail.</text>
+<text x="34.0" y="64.0" font-size="12.8" fill="#c3c2b7">Apple M5 Ultra, 256 GB unified memory (Mac Studio), gmlx 0.5.14 (dev, edfbbfd4b) / mlx-kquant 0.6.2 (dev, 5ae7b10), 2 mirrored rounds. Consecutive decode excludes prefill and drain tail.</text>
 <rect x="34.0" y="80.5" width="13.0" height="11.0" fill="#56b4e9" rx="2.5"/>
 <text x="52.0" y="90.0" font-size="12.2" fill="#c3c2b7">1k depth</text>
 <rect x="128.6" y="80.5" width="13.0" height="11.0" fill="#009e73" rx="2.5"/>
@@ -14,7 +14,7 @@
 <path d="M 530.4,80.8 L 535.7,86.0 L 530.4,91.2 L 525.2,86.0 Z" fill="#c3c2b7" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="540.4" y="90.0" font-size="12.2" fill="#c3c2b7">1.0s rolling peak</text>
 <text x="34.0" y="126.5" font-size="14.5" fill="#ffffff" font-weight="600">Pure cold prefill (c=1, --no-prompt-cache, median tok/s)</text>
-<text x="1166.0" y="126.5" font-size="11.5" fill="#898781" text-anchor="end">64k = 65,094 tok, 128k = 130,240 tok (TTFT in parentheses)</text>
+<text x="1166.0" y="126.5" font-size="11.5" fill="#898781" text-anchor="end">64k = 65,146 tok, 128k = 130,220 tok (TTFT in parentheses)</text>
 <line x1="178.0" y1="142.0" x2="178.0" y2="357.5" stroke="#2c2c2a" stroke-width="1.0"/>
 <text x="178.0" y="374.5" font-size="11.5" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">0</text>
 <line x1="295.4" y1="142.0" x2="295.4" y2="357.5" stroke="#2c2c2a" stroke-width="1.0"/>
@@ -35,36 +35,36 @@
 <line x1="178.0" y1="357.5" x2="1000.0" y2="357.5" stroke="#383835" stroke-width="1.2"/>
 <text x="168.0" y="162.5" font-size="13.0" fill="#ffffff" text-anchor="end" font-weight="600">Planar-I8</text>
 <text x="168.0" y="176.5" font-size="10.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">54.0 GiB</text>
-<rect x="178.0" y="147.0" width="781.6" height="14.5" fill="#009e73" rx="2.2"/>
-<text x="965.6" y="158.1" font-size="11.2" fill="#ffffff" font-weight="600" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">13,312 (4.9s)  +26% vs Q8_0</text>
-<rect x="178.0" y="165.5" width="750.0" height="14.5" fill="#e69f00" rx="2.2"/>
-<text x="934.0" y="176.6" font-size="11.2" fill="#ffffff" font-weight="600" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">12,774 (10.2s)  +25% vs Q8_0</text>
+<rect x="178.0" y="147.0" width="776.7" height="14.5" fill="#009e73" rx="2.2"/>
+<text x="960.7" y="158.1" font-size="11.2" fill="#ffffff" font-weight="600" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">13,229 (4.9s)  +26% vs Q8_0</text>
+<rect x="178.0" y="165.5" width="748.0" height="14.5" fill="#e69f00" rx="2.2"/>
+<text x="932.0" y="176.6" font-size="11.2" fill="#ffffff" font-weight="600" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">12,740 (10.2s)  +25% vs Q8_0</text>
 <rect x="34.0" y="186.1" width="1132.0" height="41.1" fill="#ffffff" rx="4.0" opacity="0.03"/>
 <text x="168.0" y="205.6" font-size="13.0" fill="#ffffff" text-anchor="end" font-weight="600">UD-Q4_K_S</text>
 <text x="168.0" y="219.6" font-size="10.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">31.8 GiB</text>
-<rect x="178.0" y="190.1" width="625.0" height="14.5" fill="#009e73" rx="2.2"/>
-<text x="809.0" y="201.2" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,646 (6.1s)</text>
-<rect x="178.0" y="208.6" width="606.2" height="14.5" fill="#e69f00" rx="2.2"/>
-<text x="790.2" y="219.7" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,324 (12.6s)</text>
+<rect x="178.0" y="190.1" width="619.9" height="14.5" fill="#009e73" rx="2.2"/>
+<text x="803.9" y="201.2" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,557 (6.2s)</text>
+<rect x="178.0" y="208.6" width="604.8" height="14.5" fill="#e69f00" rx="2.2"/>
+<text x="788.8" y="219.7" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,301 (12.6s)</text>
 <text x="168.0" y="248.7" font-size="13.0" fill="#ffffff" text-anchor="end" font-weight="600">Q8_0</text>
 <text x="168.0" y="262.7" font-size="10.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">55.9 GiB</text>
-<rect x="178.0" y="233.2" width="619.1" height="14.5" fill="#009e73" rx="2.2"/>
-<text x="803.1" y="244.3" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,545 (6.2s)</text>
-<rect x="178.0" y="251.7" width="601.2" height="14.5" fill="#e69f00" rx="2.2"/>
-<text x="785.2" y="262.8" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,240 (12.7s)</text>
+<rect x="178.0" y="233.2" width="614.2" height="14.5" fill="#009e73" rx="2.2"/>
+<text x="798.2" y="244.3" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,461 (6.2s)</text>
+<rect x="178.0" y="251.7" width="600.1" height="14.5" fill="#e69f00" rx="2.2"/>
+<text x="784.1" y="262.8" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,221 (12.7s)</text>
 <rect x="34.0" y="272.3" width="1132.0" height="41.1" fill="#ffffff" rx="4.0" opacity="0.03"/>
 <text x="168.0" y="291.8" font-size="13.0" fill="#ffffff" text-anchor="end" font-weight="600">UD-Q6_K_XL</text>
 <text x="168.0" y="305.8" font-size="10.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">48.6 GiB</text>
-<rect x="178.0" y="276.3" width="616.1" height="14.5" fill="#009e73" rx="2.2"/>
-<text x="800.1" y="287.4" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,493 (6.2s)</text>
-<rect x="178.0" y="294.8" width="595.7" height="14.5" fill="#e69f00" rx="2.2"/>
-<text x="779.7" y="305.9" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,146 (12.8s)</text>
+<rect x="178.0" y="276.3" width="610.5" height="14.5" fill="#009e73" rx="2.2"/>
+<text x="794.5" y="287.4" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,397 (6.3s)</text>
+<rect x="178.0" y="294.8" width="596.6" height="14.5" fill="#e69f00" rx="2.2"/>
+<text x="780.6" y="305.9" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,161 (12.8s)</text>
 <text x="168.0" y="334.9" font-size="13.0" fill="#ffffff" text-anchor="end" font-weight="600">UD-Q8_K_XL</text>
 <text x="168.0" y="348.9" font-size="10.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">58.0 GiB</text>
-<rect x="178.0" y="319.4" width="613.2" height="14.5" fill="#009e73" rx="2.2"/>
-<text x="797.2" y="330.5" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,444 (6.2s)</text>
-<rect x="178.0" y="337.9" width="592.9" height="14.5" fill="#e69f00" rx="2.2"/>
-<text x="776.9" y="349.0" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,098 (12.9s)</text>
+<rect x="178.0" y="319.4" width="600.7" height="14.5" fill="#009e73" rx="2.2"/>
+<text x="784.7" y="330.5" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,230 (6.4s)</text>
+<rect x="178.0" y="337.9" width="589.2" height="14.5" fill="#e69f00" rx="2.2"/>
+<text x="773.2" y="349.0" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">10,035 (13.0s)</text>
 <line x1="34.0" y1="397.5" x2="1166.0" y2="397.5" stroke="#2c2c2a" stroke-width="1.0"/>
 <text x="34.0" y="424.0" font-size="14.5" fill="#ffffff" font-weight="600">Pure consecutive c=16 decode (settled full-batch tok/s and 1.0s peak)</text>
 <text x="1166.0" y="424.0" font-size="11.5" fill="#898781" text-anchor="end">window: (max(t_first)+0.5s, min(t_last)] at full c=16 overlap</text>
@@ -85,75 +85,75 @@
 <line x1="178.0" y1="744.0" x2="1000.0" y2="744.0" stroke="#383835" stroke-width="1.2"/>
 <text x="168.0" y="468.9" font-size="13.0" fill="#ffffff" text-anchor="end" font-weight="600">UD-Q4_K_S</text>
 <text x="168.0" y="482.9" font-size="10.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">31.8 GiB</text>
-<rect x="178.0" y="446.2" width="757.5" height="13.5" fill="#56b4e9" rx="2.2"/>
-<rect x="935.5" y="446.2" width="36.9" height="13.5" fill="#56b4e9" rx="1.5" opacity="0.28"/>
-<path d="M 972.4,447.7 L 977.6,452.9 L 972.4,458.2 L 967.1,452.9 Z" fill="#56b4e9" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="979.9" y="456.7" font-size="11.2" fill="#ffffff" font-weight="600" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">977 (1,024 pk)</text>
-<rect x="178.0" y="463.2" width="683.3" height="13.5" fill="#009e73" rx="2.2"/>
-<rect x="861.3" y="463.2" width="18.1" height="13.5" fill="#009e73" rx="1.5" opacity="0.28"/>
-<path d="M 879.3,464.7 L 884.6,469.9 L 879.3,475.2 L 874.1,469.9 Z" fill="#009e73" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="886.8" y="473.7" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">881 (904 pk)</text>
-<rect x="178.0" y="480.2" width="652.2" height="13.5" fill="#e69f00" rx="2.2"/>
-<rect x="830.2" y="480.2" width="17.4" height="13.5" fill="#e69f00" rx="1.5" opacity="0.28"/>
-<path d="M 847.6,481.7 L 852.9,486.9 L 847.6,492.2 L 842.4,486.9 Z" fill="#e69f00" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="855.1" y="490.7" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">841 (864 pk)</text>
+<rect x="178.0" y="446.2" width="752.2" height="13.5" fill="#56b4e9" rx="2.2"/>
+<rect x="930.2" y="446.2" width="30.2" height="13.5" fill="#56b4e9" rx="1.5" opacity="0.28"/>
+<path d="M 960.4,447.7 L 965.6,452.9 L 960.4,458.2 L 955.1,452.9 Z" fill="#56b4e9" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="967.9" y="456.7" font-size="11.2" fill="#ffffff" font-weight="600" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">970 (1,009 pk)</text>
+<rect x="178.0" y="463.2" width="678.8" height="13.5" fill="#009e73" rx="2.2"/>
+<rect x="856.8" y="463.2" width="16.8" height="13.5" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 873.6,464.7 L 878.8,469.9 L 873.6,475.2 L 868.3,469.9 Z" fill="#009e73" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="881.1" y="473.7" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">875 (897 pk)</text>
+<rect x="178.0" y="480.2" width="643.4" height="13.5" fill="#e69f00" rx="2.2"/>
+<rect x="821.4" y="480.2" width="14.7" height="13.5" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 836.1,481.7 L 841.3,486.9 L 836.1,492.2 L 830.8,486.9 Z" fill="#e69f00" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="843.6" y="490.7" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">830 (849 pk)</text>
 <rect x="34.0" y="501.4" width="1132.0" height="58.9" fill="#ffffff" rx="4.0" opacity="0.03"/>
 <text x="168.0" y="529.8" font-size="13.0" fill="#ffffff" text-anchor="end" font-weight="600">UD-Q6_K_XL</text>
 <text x="168.0" y="543.8" font-size="10.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">48.6 GiB</text>
-<rect x="178.0" y="507.1" width="694.3" height="13.5" fill="#56b4e9" rx="2.2"/>
-<rect x="872.3" y="507.1" width="37.8" height="13.5" fill="#56b4e9" rx="1.5" opacity="0.28"/>
-<path d="M 910.0,508.6 L 915.3,513.8 L 910.0,519.1 L 904.8,513.8 Z" fill="#56b4e9" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="917.5" y="517.6" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">895 (944 pk)</text>
-<rect x="178.0" y="524.1" width="630.1" height="13.5" fill="#009e73" rx="2.2"/>
-<rect x="808.1" y="524.1" width="21.0" height="13.5" fill="#009e73" rx="1.5" opacity="0.28"/>
-<path d="M 829.2,525.6 L 834.4,530.8 L 829.2,536.1 L 823.9,530.8 Z" fill="#009e73" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="836.7" y="534.6" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">813 (840 pk)</text>
-<rect x="178.0" y="541.1" width="604.2" height="13.5" fill="#e69f00" rx="2.2"/>
-<rect x="782.2" y="541.1" width="22.6" height="13.5" fill="#e69f00" rx="1.5" opacity="0.28"/>
-<path d="M 804.8,542.6 L 810.1,547.8 L 804.8,553.1 L 799.6,547.8 Z" fill="#e69f00" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="812.3" y="551.6" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">779 (808 pk)</text>
+<rect x="178.0" y="507.1" width="684.0" height="13.5" fill="#56b4e9" rx="2.2"/>
+<rect x="862.0" y="507.1" width="42.0" height="13.5" fill="#56b4e9" rx="1.5" opacity="0.28"/>
+<path d="M 904.0,508.6 L 909.2,513.8 L 904.0,519.1 L 898.7,513.8 Z" fill="#56b4e9" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="911.5" y="517.6" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">882 (936 pk)</text>
+<rect x="178.0" y="524.1" width="623.1" height="13.5" fill="#009e73" rx="2.2"/>
+<rect x="801.1" y="524.1" width="22.0" height="13.5" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 823.1,525.6 L 828.4,530.8 L 823.1,536.1 L 817.9,530.8 Z" fill="#009e73" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="830.6" y="534.6" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">804 (832 pk)</text>
+<rect x="178.0" y="541.1" width="593.5" height="13.5" fill="#e69f00" rx="2.2"/>
+<rect x="771.5" y="541.1" width="15.1" height="13.5" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 786.7,542.6 L 791.9,547.8 L 786.7,553.1 L 781.4,547.8 Z" fill="#e69f00" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="794.2" y="551.6" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">765 (785 pk)</text>
 <text x="168.0" y="590.7" font-size="13.0" fill="#ffffff" text-anchor="end" font-weight="600">Q8_0</text>
 <text x="168.0" y="604.7" font-size="10.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">55.9 GiB</text>
-<rect x="178.0" y="568.0" width="640.7" height="13.5" fill="#56b4e9" rx="2.2"/>
-<rect x="818.7" y="568.0" width="41.7" height="13.5" fill="#56b4e9" rx="1.5" opacity="0.28"/>
-<path d="M 860.4,569.5 L 865.7,574.7 L 860.4,580.0 L 855.2,574.7 Z" fill="#56b4e9" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="867.9" y="578.5" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">826 (880 pk)</text>
-<rect x="178.0" y="585.0" width="587.8" height="13.5" fill="#009e73" rx="2.2"/>
-<rect x="765.8" y="585.0" width="26.7" height="13.5" fill="#009e73" rx="1.5" opacity="0.28"/>
-<path d="M 792.5,586.5 L 797.7,591.7 L 792.5,597.0 L 787.2,591.7 Z" fill="#009e73" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="800.0" y="595.5" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">758 (792 pk)</text>
-<rect x="178.0" y="602.0" width="564.2" height="13.5" fill="#e69f00" rx="2.2"/>
-<rect x="742.2" y="602.0" width="19.2" height="13.5" fill="#e69f00" rx="1.5" opacity="0.28"/>
-<path d="M 761.3,603.5 L 766.6,608.7 L 761.3,614.0 L 756.1,608.7 Z" fill="#e69f00" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="768.8" y="612.5" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">728 (752 pk)</text>
+<rect x="178.0" y="568.0" width="633.5" height="13.5" fill="#56b4e9" rx="2.2"/>
+<rect x="811.5" y="568.0" width="37.3" height="13.5" fill="#56b4e9" rx="1.5" opacity="0.28"/>
+<path d="M 848.8,569.5 L 854.0,574.7 L 848.8,580.0 L 843.5,574.7 Z" fill="#56b4e9" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="856.3" y="578.5" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">817 (865 pk)</text>
+<rect x="178.0" y="585.0" width="584.2" height="13.5" fill="#009e73" rx="2.2"/>
+<rect x="762.2" y="585.0" width="11.9" height="13.5" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 774.1,586.5 L 779.4,591.7 L 774.1,597.0 L 768.9,591.7 Z" fill="#009e73" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="781.6" y="595.5" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">753 (769 pk)</text>
+<rect x="178.0" y="602.0" width="561.1" height="13.5" fill="#e69f00" rx="2.2"/>
+<rect x="739.1" y="602.0" width="16.1" height="13.5" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 755.2,603.5 L 760.4,608.7 L 755.2,614.0 L 749.9,608.7 Z" fill="#e69f00" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="762.7" y="612.5" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">724 (744 pk)</text>
 <rect x="34.0" y="623.2" width="1132.0" height="58.9" fill="#ffffff" rx="4.0" opacity="0.03"/>
 <text x="168.0" y="651.6" font-size="13.0" fill="#ffffff" text-anchor="end" font-weight="600">Planar-I8</text>
 <text x="168.0" y="665.6" font-size="10.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">54.0 GiB</text>
-<rect x="178.0" y="628.9" width="606.7" height="13.5" fill="#56b4e9" rx="2.2"/>
-<rect x="784.7" y="628.9" width="38.4" height="13.5" fill="#56b4e9" rx="1.5" opacity="0.28"/>
-<path d="M 823.0,630.4 L 828.3,635.6 L 823.0,640.9 L 817.8,635.6 Z" fill="#56b4e9" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="830.5" y="639.5" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">782 (832 pk)</text>
-<rect x="178.0" y="645.9" width="557.7" height="13.5" fill="#009e73" rx="2.2"/>
-<rect x="735.7" y="645.9" width="25.7" height="13.5" fill="#009e73" rx="1.5" opacity="0.28"/>
-<path d="M 761.5,647.4 L 766.7,652.6 L 761.5,657.9 L 756.2,652.6 Z" fill="#009e73" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="769.0" y="656.5" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">719 (752 pk)</text>
-<rect x="178.0" y="662.9" width="537.4" height="13.5" fill="#e69f00" rx="2.2"/>
-<rect x="715.4" y="662.9" width="21.3" height="13.5" fill="#e69f00" rx="1.5" opacity="0.28"/>
-<path d="M 736.7,664.4 L 742.0,669.6 L 736.7,674.9 L 731.5,669.6 Z" fill="#e69f00" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="744.2" y="673.5" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">693 (720 pk)</text>
+<rect x="178.0" y="628.9" width="610.9" height="13.5" fill="#56b4e9" rx="2.2"/>
+<rect x="788.9" y="628.9" width="28.6" height="13.5" fill="#56b4e9" rx="1.5" opacity="0.28"/>
+<path d="M 817.5,630.4 L 822.8,635.6 L 817.5,640.9 L 812.3,635.6 Z" fill="#56b4e9" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="825.0" y="639.5" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">788 (825 pk)</text>
+<rect x="178.0" y="645.9" width="560.9" height="13.5" fill="#009e73" rx="2.2"/>
+<rect x="738.9" y="645.9" width="23.2" height="13.5" fill="#009e73" rx="1.5" opacity="0.28"/>
+<path d="M 762.1,647.4 L 767.3,652.6 L 762.1,657.9 L 756.8,652.6 Z" fill="#009e73" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="769.6" y="656.5" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">723 (753 pk)</text>
+<rect x="178.0" y="662.9" width="537.0" height="13.5" fill="#e69f00" rx="2.2"/>
+<rect x="715.0" y="662.9" width="15.7" height="13.5" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 730.8,664.4 L 736.0,669.6 L 730.8,674.9 L 725.5,669.6 Z" fill="#e69f00" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="738.3" y="673.5" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">692 (713 pk)</text>
 <text x="168.0" y="712.5" font-size="13.0" fill="#ffffff" text-anchor="end" font-weight="600">UD-Q8_K_XL</text>
 <text x="168.0" y="726.5" font-size="10.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">58.0 GiB</text>
-<rect x="178.0" y="689.8" width="588.5" height="13.5" fill="#56b4e9" rx="2.2"/>
-<rect x="766.5" y="689.8" width="38.2" height="13.5" fill="#56b4e9" rx="1.5" opacity="0.28"/>
-<path d="M 804.7,691.3 L 809.9,696.5 L 804.7,701.8 L 799.4,696.5 Z" fill="#56b4e9" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="812.2" y="700.4" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">759 (808 pk)</text>
-<rect x="178.0" y="706.8" width="460.6" height="13.5" fill="#009e73" rx="2.2"/>
-<rect x="638.6" y="706.8" width="23.3" height="13.5" fill="#009e73" rx="1.5" opacity="0.28"/>
+<rect x="178.0" y="689.8" width="589.5" height="13.5" fill="#56b4e9" rx="2.2"/>
+<rect x="767.5" y="689.8" width="37.8" height="13.5" fill="#56b4e9" rx="1.5" opacity="0.28"/>
+<path d="M 805.3,691.3 L 810.5,696.5 L 805.3,701.8 L 800.0,696.5 Z" fill="#56b4e9" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="812.8" y="700.4" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">760 (809 pk)</text>
+<rect x="178.0" y="706.8" width="462.2" height="13.5" fill="#009e73" rx="2.2"/>
+<rect x="640.2" y="706.8" width="21.8" height="13.5" fill="#009e73" rx="1.5" opacity="0.28"/>
 <path d="M 662.0,708.3 L 667.2,713.5 L 662.0,718.8 L 656.7,713.5 Z" fill="#009e73" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="669.5" y="717.4" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">594 (624 pk)</text>
-<rect x="178.0" y="723.8" width="521.6" height="13.5" fill="#e69f00" rx="2.2"/>
-<rect x="699.6" y="723.8" width="21.2" height="13.5" fill="#e69f00" rx="1.5" opacity="0.28"/>
-<path d="M 720.8,725.3 L 726.0,730.5 L 720.8,735.8 L 715.5,730.5 Z" fill="#e69f00" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="728.3" y="734.4" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">673 (700 pk)</text>
+<text x="669.5" y="717.4" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">596 (624 pk)</text>
+<rect x="178.0" y="723.8" width="521.5" height="13.5" fill="#e69f00" rx="2.2"/>
+<rect x="699.5" y="723.8" width="12.2" height="13.5" fill="#e69f00" rx="1.5" opacity="0.28"/>
+<path d="M 711.7,725.3 L 716.9,730.5 L 711.7,735.8 L 706.4,730.5 Z" fill="#e69f00" stroke="#1a1a19" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="719.2" y="734.4" font-size="11.2" fill="#c3c2b7" stroke="#1a1a19" stroke-width="3.5" stroke-linejoin="round" paint-order="stroke" style="font-variant-numeric: tabular-nums">672 (688 pk)</text>
 <text x="34.0" y="794.0" font-size="11.0" fill="#898781">Source: docs/benchmarks.json (qwen4_35b_a3b_m5_ultra). Measured via gmlx serve HTTP SSE with decode batch 16.</text>
 </svg>

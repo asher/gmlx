@@ -185,8 +185,9 @@ def test_declines_what_it_does_not_cover():
 
 
 def test_lever(monkeypatch):
-    """On from the M3 generation up, where its 256-thread groups are
-    validated; the lever forces either way."""
+    """On from the M3 generation up, where its 256-thread groups (512 on M5
+    and later with GMLX_GDN_V2_FAST) are validated; the lever forces either
+    way."""
     import gmlx.load.dtypes as dtypes
 
     monkeypatch.delenv("GMLX_GDN_VERIFY_V2", raising=False)
@@ -199,6 +200,115 @@ def test_lever(monkeypatch):
     monkeypatch.setattr(dtypes, "gpu_arch_gen", lambda: 13)
     monkeypatch.setenv("GMLX_GDN_VERIFY_V2", "1")
     assert gp.gdn_verify_v2_default() is True
+
+
+def test_v2_fast_default_and_invalid_override(monkeypatch):
+    """V2_FAST=1 matches V2_FAST=0 bit for bit on BA_FOLD=0 (at default
+    NSG/RIF and NSG=8), BA_FOLD=1 stays on the exact head-GEMV loop, and an
+    invalid GMLX_GDN_V2_NSG=0 falls back cleanly."""
+    B, S, Hk, Hv, Dk, Dv, K, XK = 1, 12, 2, 4, 128, 128, 4, 64
+    g = _Gdn(Hk, Hv, Dk, Dv, K, True, True)
+    mx.random.seed(99)
+    x = mx.random.normal((B, S, XK)).astype(mx.float32) * 0.2
+    w_ba = mx.random.normal((2 * Hv, XK)).astype(mx.float32) * 0.2
+    ba = gp._f16_head_gemv(x, w_ba)
+    qkv = mx.random.normal((B, S, g.conv_dim)).astype(mx.float32) * 0.2
+    z = mx.random.normal((B, S, Hv, Dv)).astype(mx.float32) * 0.2
+
+    def run(use_ba_w, fast, nsg=None, rif=None):
+        monkeypatch.setenv("GMLX_GDN_V2_FAST", fast)
+        if nsg is None:
+            monkeypatch.delenv("GMLX_GDN_V2_NSG", raising=False)
+        else:
+            monkeypatch.setenv("GMLX_GDN_V2_NSG", nsg)
+        if rif is None:
+            monkeypatch.delenv("GMLX_GDN_V2_RIF", raising=False)
+        else:
+            monkeypatch.setenv("GMLX_GDN_V2_RIF", rif)
+        c = _Cache([mx.zeros((B, K - 1, g.conv_dim)), mx.zeros((B, Hv, Dv, Dk))])
+        out = gp._gdn_verify_v2(
+            g, x, qkv, None if use_ba_w else ba, z, None, c, [],
+            ba_weight=w_ba if use_ba_w else None,
+        )
+        assert out is not None
+        mx.eval(out)
+        return out
+
+    y_ref = run(False, "0")
+    assert mx.array_equal(run(False, "1"), y_ref)
+    assert mx.array_equal(run(False, "1", "8", "2"), y_ref)
+    assert mx.array_equal(run(False, "1", "0", "2"), y_ref)
+    y_ba_ref = run(True, "0")
+    assert mx.array_equal(run(True, "1"), y_ba_ref)
+
+
+def test_v2_fast_q8_0_ba_fold_matches_v2_fast_0(monkeypatch):
+    """Packed q8_0 ba_weight (BA_FOLD=2) with V2_FAST=1 matches V2_FAST=0
+    bit for bit across 1 to 16 positions on output, records, and conv rows."""
+    import mlx_kquant as kq
+
+    B, Hk, Hv, Dk, Dv, K, XK = 2, 4, 8, 128, 128, 4, 256
+    g = _Gdn(Hk, Hv, Dk, Dv, K, True, True)
+    mx.random.seed(103)
+    w_f = (mx.random.normal((2 * Hv, XK)) * 0.05).astype(mx.float32)
+    w_q8, _ = kq.quantize(w_f, "q8_0")
+    mx.eval(w_q8)
+    for S in range(1, 17):
+        x = mx.random.normal((B, S, XK)).astype(mx.bfloat16) * 0.2
+        qkv = mx.random.normal((B, S, g.conv_dim)).astype(mx.bfloat16) * 0.2
+        z = mx.random.normal((B, S, Hv, Dv)).astype(mx.bfloat16) * 0.2
+        cb = mx.random.normal((B, K - 1, g.conv_dim)).astype(mx.bfloat16) * 0.2
+        st = mx.random.normal((B, Hv, Dv, Dk)).astype(mx.float32) * 0.05
+        mx.eval(x, qkv, z, cb, st)
+        outputs = {}
+        for fast in ("0", "1"):
+            monkeypatch.setenv("GMLX_GDN_V2_FAST", fast)
+            monkeypatch.delenv("GMLX_GDN_V2_NSG", raising=False)
+            monkeypatch.delenv("GMLX_GDN_V2_RIF", raising=False)
+            c = _Cache([cb, st])
+            sink: list = []
+            y = gp._gdn_verify_v2(g, x, qkv, None, z, None, c, sink, ba_weight=w_q8)
+            assert y is not None
+            conv, rec = sink[-1][9], sink[-1][11]
+            mx.eval(y, conv.rows, *rec.records, c[0], c[1])
+            outputs[fast] = (y, conv.rows, rec.records, c[0], c[1])
+        y0, cr0, recs0, c00, c10 = outputs["0"]
+        y1, cr1, recs1, c01, c11 = outputs["1"]
+        assert mx.array_equal(y1, y0), S
+        assert mx.array_equal(cr1, cr0), S
+        for a, b in zip(recs1, recs0, strict=True):
+            assert mx.array_equal(a, b), S
+        assert mx.array_equal(c01, c00) and mx.array_equal(c11, c10), S
+
+
+def test_v2_fast_default_nsg_stays_256_before_m5(monkeypatch):
+    """M3/M4 and unknown chips keep NSG=8 (256 threads) under V2_FAST=1
+    unless GMLX_GDN_V2_NSG overrides; M5+ defaults to NSG=16."""
+    import gmlx.load.dtypes as dtypes
+
+    B, S, Hk, Hv, Dk, Dv, K, XK = 1, 4, 2, 4, 128, 128, 4, 64
+    g = _Gdn(Hk, Hv, Dk, Dv, K, True, True)
+    seen = []
+    real = gp._gdn_verify_v2_kernel
+
+    def spy(*a, **kw):
+        seen.append(kw["threadgroup"])
+        return real(*a, **kw)
+
+    monkeypatch.setattr(gp, "_gdn_verify_v2_kernel", spy)
+    monkeypatch.setenv("GMLX_GDN_V2_FAST", "1")
+    monkeypatch.delenv("GMLX_GDN_V2_NSG", raising=False)
+    monkeypatch.delenv("GMLX_GDN_V2_RIF", raising=False)
+    x = mx.zeros((B, S, XK), mx.float32)
+    qkv = mx.zeros((B, S, g.conv_dim), mx.float32)
+    ba = mx.zeros((B, S, 2 * Hv), mx.float32)
+    z = mx.zeros((B, S, Hv, Dv), mx.float32)
+    for gen, want_nsg in ((0, 8), (15, 8), (16, 8), (17, 16)):
+        seen.clear()
+        monkeypatch.setattr(dtypes, "gpu_arch_gen", lambda g=gen: g)
+        c = _Cache([mx.zeros((B, K - 1, g.conv_dim)), mx.zeros((B, Hv, Dv, Dk))])
+        assert gp._gdn_verify_v2(g, x, qkv, ba, z, None, c, []) is not None
+        assert seen == [(32, want_nsg, 1)], (gen, seen)
 
 
 # -- qwen4exp verify and rollback ----------------------------------------

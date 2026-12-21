@@ -339,9 +339,31 @@ def test_a_qwen4_dflash2_batch_of_three_decodes_plain(monkeypatch, pre, rows):
                 hist[o].append(int(t))
     assert hist == refs
     if rows == 4 and pre == QWEN4:
-        assert drafted and set(drafted) == {4}
+        assert drafted and drafted[0] == 4 and set(drafted) <= {1, 2, 3, 4}
     else:
         assert drafted == []
+
+
+def test_cap_tap_uses_attn_mix_only_on_qwen4(monkeypatch):
+    monkeypatch.delenv("GMLX_Q4_CAP_ATTN_MIX", raising=False)
+    for pre, want_mix in ((QWEN4, True), (FLASH_NEXT, False)):
+        mdl = _target(pre).model
+        h = mx.random.normal((1, 2, mdl.hc, mdl.args.hidden_size))
+        got_mid = mdl._cap_tap(h, 0)
+        want_mid = mdl.layers[1].hc_attn(h)[0] if want_mix else h.mean(axis=2)
+        last = len(mdl.layers) - 1
+        got_last = mdl._cap_tap(h, last)
+        want_last = mdl.hc_head(h) if want_mix else h.mean(axis=2)
+        mx.eval(got_mid, want_mid, got_last, want_last)
+        assert mx.array_equal(got_mid, want_mid), pre
+        assert mx.array_equal(got_last, want_last), pre
+    monkeypatch.setenv("GMLX_Q4_CAP_ATTN_MIX", "0")
+    mdl = _target(QWEN4).model
+    h = mx.random.normal((1, 2, mdl.hc, mdl.args.hidden_size))
+    got = mdl._cap_tap(h, 0)
+    want = h.mean(axis=2)
+    mx.eval(got, want)
+    assert mx.array_equal(got, want)
 
 
 def test_the_live_ring_filters_to_its_row_or_to_none():

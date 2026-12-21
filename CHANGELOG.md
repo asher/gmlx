@@ -37,6 +37,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - NemoChonk streaming MoE disables fused segmented and mix gathers when expert
   stacks stream from CPU, and switches to segmented MoE matmul from 80 pairs.
 - GPU `min_p`-only sampling uses a fused Metal Gumbel sampler.
+- Qwen4-35B-A3B speculative decoding runs faster by default.
+- Add `qwen4-35b-a3b` (paired with `unsloth`'s Q8_0 DFlash 2 drafter) to the `gmlx pull` catalog, replacing `qwen3.6-35b-a3b` and `ornith-1.5-35b-a3b`.
 
 ### Fixed
 

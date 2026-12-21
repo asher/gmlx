@@ -202,21 +202,21 @@ for `Q8_0` to planar INT8 is recorded here yet, and you can measure one with
 
 | Workload | Planar INT8 (`--group-size 0`) | `Q8_0` | `UD-Q4_K_S` |
 |----------|--------------------------------|--------|-------------|
-| Cold prefill, 1K prompt (1,043 tokens) | 7,154 tok/s | 6,201 tok/s | 6,458 tok/s |
-| Cold prefill, 64K prompt (65,094 tokens) | 13,312 tok/s | 10,545 tok/s | 10,646 tok/s |
-| Cold prefill, 128K prompt (130,240 tokens) | 12,774 tok/s | 10,240 tok/s | 10,324 tok/s |
-| 128K cold time to first token | 10.20 s | 12.72 s | 12.61 s |
-| 1 stream MTP decode, 1K (recommended) | 216 tok/s | 211 tok/s | 226 tok/s |
-| 1 stream MTP decode, 128K (recommended) | 166 tok/s | 174 tok/s | 176 tok/s |
-| 8 streams settled decode, 1K | 542 tok/s | 562 tok/s | 659 tok/s |
-| 16 streams settled decode, 1K | 782 tok/s | 826 tok/s | 977 tok/s |
-| 16 streams settled decode, 128K | 693 tok/s | 728 tok/s | 841 tok/s |
+| Cold prefill, 1K prompt (1,040-1,042 tokens) | 7,383 tok/s | 6,335 tok/s | 6,611 tok/s |
+| Cold prefill, 64K prompt (65,146 tokens) | 13,229 tok/s | 10,461 tok/s | 10,557 tok/s |
+| Cold prefill, 128K prompt (130,220 tokens) | 12,740 tok/s | 10,221 tok/s | 10,301 tok/s |
+| 128K cold time to first token | 10.22 s | 12.74 s | 12.64 s |
+| 1 stream MTP decode, 1K (recommended) | 220 tok/s | 209 tok/s | 224 tok/s |
+| 1 stream MTP decode, 128K (recommended) | 167 tok/s | 162 tok/s | 181 tok/s |
+| 8 streams settled decode, 1K | 556 tok/s | 555 tok/s | 650 tok/s |
+| 16 streams settled decode, 1K | 788 tok/s | 817 tok/s | 970 tok/s |
+| 16 streams settled decode, 128K | 693 tok/s | 724 tok/s | 830 tok/s |
 
 Across all five measured Qwen4-35B-A3B quants at 128K cold prefill
 (`UD-Q4_K_S` through `UD-Q8_K_XL` and `Q8_0`), the four standard quants
-clustered between 10,098 and 10,324 tok/s while planar INT8 reached
-12,774 tok/s (+24.7% over `Q8_0`, cutting 128K time to first token from
-12.72 s to 10.20 s). See
+clustered between 10,035 and 10,301 tok/s while planar INT8 reached
+12,740 tok/s (+24.6% over `Q8_0`, cutting 128K time to first token from
+12.74 s to 10.22 s). See
 [Benchmarks](benchmarks.md#qwen4-35b-a3b-on-m5-ultra) for the full five-quant
 matrix, spreads, and charts, and [Performance tuning](performance.md) for
 general quant selection across models.

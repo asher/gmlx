@@ -244,7 +244,8 @@ def ensure_block_tail(cache, nt: int) -> None:
     cache._bt_fixed = True
 
 
-def graph(layer, h, cache, p, vals):
+def graph(layer, h, cache, p, vals, *, kq_fold: bool = False,
+          pend: bool = False):
     """The layer on ``h`` with its changing values read from ``p``:
     (layer output, key tail, value tail, indexer key tail, block key
     tail), or None where a kernel of the plain branch does not apply."""
@@ -255,9 +256,16 @@ def graph(layer, h, cache, p, vals):
     attn = layer.self_attn
     idx = attn.indexer
     off, tl, bl, nt = vals[:4]
-    B, L = h.shape[0], h.shape[1]
+    is_pend_in = isinstance(h, M._Pending)
+    h_arr = h.h if is_pend_in else h
+    B, L = h_arr.shape[0], h_arr.shape[1]
     r = attn.ratio
-    mixed, inject = layer.hc_attn(h)
+    if is_pend_in:
+        hp, mixed, inject = M._mix_after(
+            layer.hc_attn, h.h, h.out, h.inject, kern=True, kq_fold=kq_fold)
+    else:
+        hp = h
+        mixed, inject = layer.hc_attn(h)
     q, gate, k, v, ik = attn._project(mixed)
     half = (mx.float16, mx.bfloat16)
     float_types = (mx.float32,) + half
@@ -329,9 +337,9 @@ def graph(layer, h, cache, p, vals):
             page_rows=r, tail_page=True, params=p, base_len_slot=P_BASE)
     out = core.transpose(0, 2, 1, 3).reshape(B, L, -1)
     out = attn.o_proj(out * mx.sigmoid(gate))
-    h = M._hc_combine(h, out, inject, kern=True)
-    mixed, inj = layer.hc_ffn(h)
-    out = M._mlp_combine(layer, h, mixed, inj, kern=True)
+    hp2, mixed, inj = M._mix_after(
+        layer.hc_ffn, hp, out, inject, kern=True, kq_fold=kq_fold)
+    out = M._mlp_combine(layer, hp2, mixed, inj, kern=True, pend=pend)
     return out, kt, vt, it, bt
 
 
@@ -414,9 +422,15 @@ def _one_row(attn, idx, q, qi, blocks, bt, cache, kt, vt, p, off, bl, sdt):
     return M._kq_paged()(q, k_sel, v_sel, attn.scale, pages, tile_c=4)
 
 
-def commit(cache, outs, L: int, nb_new: int):
+def commit(cache, outs, L: int, nb_new: int, *, pend: bool = False):
     """Leave the cache as Attention._attend leaves it."""
-    out, kt, vt, it, bt = outs
+    if pend:
+        from . import model as M
+
+        out = M._Pending(outs[0], outs[1], outs[2])
+        kt, vt, it, bt = outs[3:]
+    else:
+        out, kt, vt, it, bt = outs
     cache._kt, cache._vt, cache._it, cache._bt = kt, vt, it, bt
     _mark(cache)
     cache._tl += L
@@ -530,7 +544,8 @@ def dense_ranges(cache, L: int, span):
             (P_BASE, 0, int(cache._kb.shape[2]))]
 
 
-def dense_graph(layer, h, cache, p, vals, cap: int):
+def dense_graph(layer, h, cache, p, vals, cap: int, *, kq_fold: bool = False,
+                pend: bool = False):
     """The layer at dense depth with its offsets read from ``p``: (layer
     output, key tail, value tail, indexer key tail)."""
     import mlx_kquant as kq
@@ -539,9 +554,16 @@ def dense_graph(layer, h, cache, p, vals, cap: int):
 
     attn = layer.self_attn
     _, tl, _, _, _ = vals
-    L = h.shape[1]
-    B = h.shape[0]
-    mixed, inject = layer.hc_attn(h)
+    is_pend_in = isinstance(h, M._Pending)
+    h_arr = h.h if is_pend_in else h
+    L = h_arr.shape[1]
+    B = h_arr.shape[0]
+    if is_pend_in:
+        hp, mixed, inject = M._mix_after(
+            layer.hc_attn, h.h, h.out, h.inject, kern=True, kq_fold=kq_fold)
+    else:
+        hp = h
+        mixed, inject = layer.hc_attn(h)
     q, gate, k, v, ik = attn._project(mixed)
     it0 = cache._it
     if attn._rope_scaled is not None or ik is None:
@@ -578,15 +600,21 @@ def dense_graph(layer, h, cache, p, vals, cap: int):
     core = core[0] if len(core) == 1 else mx.concatenate(core, axis=2)
     out = core.transpose(0, 2, 1, 3).reshape(B, L, -1)
     out = attn.o_proj(out * mx.sigmoid(gate))
-    h = M._hc_combine(h, out, inject, kern=True)
-    mixed, inj = layer.hc_ffn(h)
-    out = M._mlp_combine(layer, h, mixed, inj, kern=True)
+    hp2, mixed, inj = M._mix_after(
+        layer.hc_ffn, hp, out, inject, kern=True, kq_fold=kq_fold)
+    out = M._mlp_combine(layer, hp2, mixed, inj, kern=True, pend=pend)
     return out, kt, vt, it
 
 
-def dense_commit(cache, outs, L: int):
+def dense_commit(cache, outs, L: int, *, pend: bool = False):
     """Leave the cache as Attention._attend leaves it at dense depth."""
-    out, kt, vt, it = outs
+    if pend:
+        from . import model as M
+
+        out = M._Pending(outs[0], outs[1], outs[2])
+        kt, vt, it = outs[3:]
+    else:
+        out, kt, vt, it = outs
     cache._kt, cache._vt, cache._it = kt, vt, it
     _mark(cache)
     cache._tl += L

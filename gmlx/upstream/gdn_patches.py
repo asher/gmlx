@@ -1848,13 +1848,17 @@ def take_gdn_replay(cache):
 # stored; the gated output norm runs after it in the same threadgroup. The
 # conv window is read from the carried rows and the pending block's rows
 # (set_gdn_conv), so the forward builds no concatenated conv input, and a
-# rollback copies no state and no conv rows. Where b and a are float rows
-# the kernel takes their weight and x and computes them in the prologue, so
-# the layer runs no b/a GEMV.
+# rollback copies no state and no conv rows. Where b and a are float or
+# q8_0 rows the kernel takes their weight and x and computes them in the
+# prologue, so the layer runs no b/a GEMV.
 #
 # The float ops and their order are those of the scan and gate kernels
-# above (and of the head GEMV for b and a), so its outputs, records and
-# replayed states equal theirs bit for bit at every width.
+# above (and of the head GEMV for float b and a), so its outputs, records
+# and replayed states equal theirs bit for bit at every width. With
+# GMLX_GDN_V2_FAST (default on for Dk=128, float32 state, and BA_FOLD 0
+# or 2), the kernel uses float4 state loads/stores and picks NSG=16, RIF=4
+# on M5+ (NSG=8, RIF=2 on M3/M4 and unknown chips; override with
+# GMLX_GDN_V2_NSG and GMLX_GDN_V2_RIF), keeping the same bits.
 #
 # The layout (a threadgroup per value head, phases that hand operands over
 # in threadgroup memory, rows in flight) follows the verify_gdn_fused
@@ -2052,8 +2056,13 @@ _GDN_VERIFY_V2_SRC = r"""
     int row_base = (int)sg * RPSG;
     float st[RIF][n_per_t], nx[RIF][n_per_t];
     for (int r = 0; r < RIF; ++r) {
-        auto i_state = state_in + ((uint)(n * Dv + row_base + r)) * Dk;
-        for (int i = 0; i < n_per_t; ++i) st[r][i] = (float)i_state[n_per_t * lane + i];
+        if (V2_FAST && n_per_t == 4) {
+            float4 sv = *(const device float4*)(state_in + ((uint)(n * Dv + row_base + r)) * Dk + 4 * lane);
+            st[r][0] = sv.x; st[r][1] = sv.y; st[r][2] = sv.z; st[r][3] = sv.w;
+        } else {
+            auto i_state = state_in + ((uint)(n * Dv + row_base + r)) * Dk;
+            for (int i = 0; i < n_per_t; ++i) st[r][i] = (float)i_state[n_per_t * lane + i];
+        }
     }
     for (int bt = 0; bt < RPSG; bt += RIF) {
         int row0 = row_base + bt;
@@ -2061,7 +2070,12 @@ _GDN_VERIFY_V2_SRC = r"""
             uint rb = ((uint)b_idx * (uint)rd_shape[1] + p) * Hv + hv_idx;
             float gp = rg[rb];
             float kp[n_per_t];
-            for (int i = 0; i < n_per_t; ++i) kp[i] = rk[rb * Dk + n_per_t * lane + i];
+            if (V2_FAST && n_per_t == 4) {
+                int kb = (int)(rb * Dk + 4 * lane);
+                kp[0] = rk[kb]; kp[1] = rk[kb + 1]; kp[2] = rk[kb + 2]; kp[3] = rk[kb + 3];
+            } else {
+                for (int i = 0; i < n_per_t; ++i) kp[i] = rk[rb * Dk + n_per_t * lane + i];
+            }
             for (int r = 0; r < RIF; ++r) {
                 float dp = rd[rb * Dv + row0 + r];
                 for (int i = 0; i < n_per_t; ++i) { st[r][i] *= gp; st[r][i] += kp[i] * dp; }
@@ -2069,14 +2083,24 @@ _GDN_VERIFY_V2_SRC = r"""
         }
         if (bt + RIF < RPSG) {
             for (int r = 0; r < RIF; ++r) {
-                auto i_state = state_in + ((uint)(n * Dv + row0 + RIF + r)) * Dk;
-                for (int i = 0; i < n_per_t; ++i) nx[r][i] = (float)i_state[n_per_t * lane + i];
+                if (V2_FAST && n_per_t == 4) {
+                    float4 sv = *(const device float4*)(state_in + ((uint)(n * Dv + row0 + RIF + r)) * Dk + 4 * lane);
+                    nx[r][0] = sv.x; nx[r][1] = sv.y; nx[r][2] = sv.z; nx[r][3] = sv.w;
+                } else {
+                    auto i_state = state_in + ((uint)(n * Dv + row0 + RIF + r)) * Dk;
+                    for (int i = 0; i < n_per_t; ++i) nx[r][i] = (float)i_state[n_per_t * lane + i];
+                }
             }
         }
         if (REPLAY) {
             for (int r = 0; r < RIF; ++r) {
-                auto s_state = start + ((uint)(n * Dv + row0 + r)) * Dk;
-                for (int i = 0; i < n_per_t; ++i) s_state[n_per_t * lane + i] = (StT)st[r][i];
+                if (V2_FAST && n_per_t == 4) {
+                    *(device float4*)(start + ((uint)(n * Dv + row0 + r)) * Dk + 4 * lane) =
+                        float4(st[r][0], st[r][1], st[r][2], st[r][3]);
+                } else {
+                    auto s_state = start + ((uint)(n * Dv + row0 + r)) * Dk;
+                    for (int i = 0; i < n_per_t; ++i) s_state[n_per_t * lane + i] = (StT)st[r][i];
+                }
             }
         }
         for (uint t = 0; t < Tn; ++t) {
@@ -2255,7 +2279,8 @@ def take_gdn_conv(cache):
 def gdn_verify_v2_default() -> bool:
     """Whether the one-kernel verify is on: ``GMLX_GDN_VERIFY_V2`` when
     set (1 forces it on any GPU), else on from the M3 generation up. Its
-    256-thread groups are not validated on M1 and M2 (see gdn_sg)."""
+    256-thread groups (512 on M5 and later with ``GMLX_GDN_V2_FAST``) are
+    not validated on M1 and M2 (see gdn_sg)."""
     forced = env_int("GMLX_GDN_VERIFY_V2", -1)
     if forced >= 0:
         return forced > 0
@@ -2285,8 +2310,13 @@ def _gdn_verify_v2(self, inputs, mixed_qkv, ba, z, mask, cache, gdn_sink,
     form. None where it does not apply and the caller runs the two-kernel
     form: more than 16 positions, head dims that do not tile its grid, a
     ragged batch (``cache.lengths``), or a conv state of another dtype.
-    With ``ba_weight`` (b's rows then a's, float) ``ba`` is not read: the
-    kernel computes b and a from ``inputs``, with the head GEMV's bits.
+    With ``ba_weight`` (b's rows then a's, float or packed q8_0 uint8)
+    ``ba`` is not read: the kernel computes b and a from ``inputs``, with
+    the head GEMV's bits for float weights. With ``GMLX_GDN_V2_FAST`` on
+    (default), Dk=128 calls without float ``ba_weight`` use ``float4``
+    state loads/stores and ``NSG=16, RIF=4`` on M5+ (``NSG=8, RIF=2`` on
+    M3/M4 and unknown chips), overridable via ``GMLX_GDN_V2_NSG`` and
+    ``GMLX_GDN_V2_RIF``.
     A layer with ``_verify_row_cap`` set gets the fixed row capacity form:
     records and conv rows of 8 rows (16 past 8 positions) a batch row, of
     which the first S are written, and a pending conv window after a full
@@ -2296,6 +2326,29 @@ def _gdn_verify_v2(self, inputs, mixed_qkv, ba, z, mask, cache, gdn_sink,
     Hv, Hk = self.num_v_heads, self.num_k_heads
     K = self.conv_kernel_size
     NSG, RIF = _GDN_V2_NSG, _GDN_V2_RIF
+    # gmlx: vectorize state loads and widen verify v2 on M5+ for BA_FOLD 0/2.
+    # M3/M4 and unknown chips stay at 8 simdgroups (256 threads) unless
+    # GMLX_GDN_V2_NSG overrides, because 512-thread launches are untested there.
+    v2_fast = env_bool("GMLX_GDN_V2_FAST", True)
+    if v2_fast and Dk == 128 and (
+        ba_weight is None or ba_weight.dtype == mx.uint8
+    ):
+        from gmlx.load.dtypes import gpu_arch_gen
+
+        default_nsg = 16 if gpu_arch_gen() >= 17 else _GDN_V2_NSG
+        NSG = env_int("GMLX_GDN_V2_NSG", default_nsg)
+        RIF = env_int("GMLX_GDN_V2_RIF", 4 if NSG >= 16 else 2)
+        if (
+            NSG < 1
+            or NSG > 32
+            or RIF < 2
+            or Dv % (NSG * RIF) != 0
+            or not 2 <= K <= NSG + 1
+        ):
+            NSG, RIF = _GDN_V2_NSG, _GDN_V2_RIF
+            v2_fast = False
+    else:
+        v2_fast = False
     smax = 8 if S <= 8 else _GDN_V2_MAX_ROWS
     if (
         _gdn_verify_v2_kernel is None
@@ -2351,6 +2404,9 @@ def _gdn_verify_v2(self, inputs, mixed_qkv, ba, z, mask, cache, gdn_sink,
         conv_base, conv_rows, conv_steps = pend_conv
     fold = 0 if ba_weight is None else (2 if ba_weight.dtype == mx.uint8 else 1)
     x = mx.contiguous(inputs) if fold else _no_conv_rows(dtype)
+    v2_fast_t = int(
+        v2_fast and Dk == 128 and base.dtype == mx.float32 and fold != 1
+    )
     # Fixed row capacity form: see _GDN_V2_CAP_ROWS.
     cap = bool(getattr(self, "_verify_row_cap", False))
     rows = smax if cap else S
@@ -2376,6 +2432,7 @@ def _gdn_verify_v2(self, inputs, mixed_qkv, ba, z, mask, cache, gdn_sink,
             ("RIF", RIF),
             ("SMAX", smax),
             ("BA_FOLD", fold),
+            ("V2_FAST", v2_fast_t),
             ("XK", int(x.shape[-1])),
             ("TX", x.dtype),
         ],

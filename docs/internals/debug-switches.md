@@ -56,6 +56,8 @@ is already running does not see a variable you export later.
 | `GMLX_SPEC_GATE=X` | Run a greedy DFlash 2 round expected to emit fewer than X tokens as one plain step, with the same output. `auto` derives X from round costs. |
 | `GMLX_GDN_REPLAY=0` | Store the recurrent state after each verify position instead of records that the next step replays. Output is bit-identical. |
 | `GMLX_GDN_VERIFY_V2` | `0` runs a Flash-Next verify's gated-delta layers as two kernels, `1` as one. Default `1` from M3 on, `0` on M1 and M2. Same bits. |
+| `GMLX_GDN_V2_FAST` | `0` disables float4 state loads and widened groups in one-kernel gated-delta verify (default `1` for `Dk=128`, float32 state, non-float `ba_weight`). Same bits. |
+| `GMLX_GDN_V2_NSG`, `GMLX_GDN_V2_RIF` | Override simdgroups (`16` on M5+, else `8`) and rows in flight (`4` if `NSG>=16`, else `2`) for `GMLX_GDN_V2_FAST`. Invalid values fall back. |
 | `GMLX_GDN_STAGED_SCAN=0` | Run a Flash-Next prefill's gated-delta scan in the stock kernel, not the one that stages 16 tokens at a time. Output is bit-identical. |
 | `GMLX_MTP_DEBUG=1` | Log the MTP notices, including the verify branch the first time each branch runs. |
 | `GMLX_SPEC_ONE_STREAM=0` | Leave the drafter of a speculative round on the thread's default GPU stream instead of the verify's stream. Output is the same either way. |
@@ -113,6 +115,7 @@ is already running does not see a variable you export later.
 | `GMLX_DFLASH_WALK_KERNEL=0` | Run the DFlash 2 selector walk (picks, proposal rows, row cut) as an op chain, not one kernel. |
 | `GMLX_DFLASH_LATTICE_WALK=0` | Build the whole DFlash 2 lattice before the walk, not only the rows of the path the walk kernel takes. |
 | `GMLX_DFLASH_LATTICE_TOPK=0` | Take the DFlash 2 lattice candidates from a full-width argpartition, not the hierarchical top-k. |
+| `GMLX_DFLASH_SEL_OPT=0` | Run DFlash 2 walk codebook lookups through the module wrappers instead of merging predecessor lookups and keeping native float16 rows. |
 | `GMLX_DFLASH_HEAD_SUBSET=0` | A DFlash 2 draft reads the whole head every round, not skipping the token ids the request has not used. |
 | `GMLX_DFLASH_DRAFT_CODEC=q4_k` | Re-encode a DFlash 2 drafter's own quantized weights at load in this kq codec (q4_k, q5_k or q4_0) where they hold more bits. Other drafters ignore it. |
 | `GMLX_DFLASH_COMMIT_ASYNC=0` | A verified DFlash round's commit runs ahead of the next draft, not on the GPU as soon as it is built. |
@@ -127,6 +130,9 @@ is already running does not see a variable you export later.
 | `GMLX_Q4_VERIFY_FUSED_MAX_RECORDS`, `GMLX_Q4_VERIFY_FUSED_MAX_MB` | Cap on recorded verify graphs per process (4096 handles, 256 MB of programs), evicting least recently used first. |
 | `GMLX_SPEC_VERIFY_BOUND=0` | A B=1 qwen4_exp verify submitted at once goes to mlx as one graph, not encoding its records on kq command buffers of its own as they are reached. Same bits. |
 | `GMLX_Q4_VERIFY_FUSED_WHOLE=0` | A qwen4_exp verify records each attention layer and PLE block in parts, not whole. Same bits. On by default where the bound verify runs, off elsewhere. |
+| `GMLX_Q4_CAP_ATTN_MIX` | Capture the next layer's `hc_attn` mix (or `hc_head` on the last layer) instead of stream mean for DFlash 2. Default `1` on Qwen4, `0` on Flash-Next. |
+| `GMLX_Q4_KQ_FOLD_B1=0` | Disable combined hyper-connection mix folding across layers on single-stream verifies. Same bits. |
+| `GMLX_Q4_QSA_KF_B1=0` | Resolve pending hyper-connection combines before single-stream attention verifies instead of folding them inside the attention layer. Same bits. |
 | `GMLX_SPEC_VERIFY_BOUND_MARKS=1,2,4,8,16,32` | With `GMLX_SPEC_VERIFY_BOUND`, the layers a bound command buffer is committed ahead of. |
 | `GMLX_SPEC_VERIFY_BOUND_STATS=1` | With `GMLX_SPEC_VERIFY_BOUND`, print bound and lazy record calls and where verifies left the bound path at exit. |
 | `GMLX_SPEC_VERIFY_BOUND_TRACE=PATH` | With `GMLX_SPEC_VERIFY_BOUND`, append a line per session commit and mlx submission (perf_counter seconds) to PATH. |
