@@ -1093,7 +1093,7 @@ class SegmentHost:
             raise SegmentOpError(Status.E_REFUSED, "a remote segment's cache is not trimmed")
         target = hs[0]
         if op in (Op.CACHE_PREPARE, Op.CACHE_FINALIZE):
-            self._each(target, op, meta)
+            self._each(target, op, meta, handle=handles[0])
         elif op == Op.CACHE_EXTEND:
             stamp = _cascade_of(meta)
             self._extend(target, hs[1], handle=handles[0])
@@ -1152,7 +1152,8 @@ class SegmentHost:
         return _Held(ar._make_cache(SimpleNamespace(make_cache=lambda: layers), pads),
                      batch=True, rows=len(pads))
 
-    def _each(self, target: _Held, op: Op, meta: dict) -> None:
+    def _each(self, target: _Held, op: Op, meta: dict, *,
+              handle: int | None = None) -> None:
         """PREPARE or FINALIZE on every layer, as the engine runs each on
         its own caches; refused, with nothing changed, when a layer has
         none."""
@@ -1164,9 +1165,14 @@ class SegmentHost:
               for k in ("left_padding", "lengths", "right_padding")
               if name == "prepare" and meta.get(k) is not None}
         target.live = True
-        for f in fns:
-            f(**kw)
-        _eval(target.caches)
+        try:
+            for f in fns:
+                f(**kw)
+            _eval(target.caches)
+        except BaseException:
+            if handle is not None:
+                self.held.pop(handle, None)
+            raise
 
     def _extend(self, a: _Held, b: _Held, *, handle: int | None = None) -> None:
         from gmlx._vendor.mlx_vlm.generate import ar

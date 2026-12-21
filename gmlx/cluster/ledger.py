@@ -271,11 +271,31 @@ def _open_own_file(path: str, header: tuple) -> tuple[str, int, bool]:
     empty or starts with ``header``."""
     want = ",".join(header)
     candidate, n = path, 0
-    flags = (os.O_RDWR | os.O_CREAT | os.O_APPEND
-             | getattr(os, "O_NOFOLLOW", 0)
-             | getattr(os, "O_NONBLOCK", 0) | os.O_CLOEXEC)
+    rw_flags = (os.O_RDWR | os.O_CREAT | os.O_APPEND
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0) | os.O_CLOEXEC)
+    ro_flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0) | os.O_CLOEXEC)
     while True:
-        fd = os.open(candidate, flags, 0o600)
+        try:
+            fd = os.open(candidate, rw_flags, 0o600)
+        except PermissionError:
+            # Rotate past a read-only file owned with another header instead
+            # of failing outright; re-raise if unreadable or same header.
+            ro_fd = os.open(candidate, ro_flags)
+            try:
+                st = os.fstat(ro_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(errno.EINVAL, "not a regular file", candidate) from None
+                raw = os.pread(ro_fd, len(want) + 2, 0) if st.st_size > 0 else b""
+                first = raw.decode("utf-8", errors="replace").split("\n", 1)[0].rstrip("\r")
+            finally:
+                os.close(ro_fd)
+            if st.st_size == 0 or first == want:
+                raise
+            n += 1
+            candidate = f"{path}.{n}"
+            continue
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):

@@ -361,9 +361,11 @@ def _expected(body: dict):
     pins, _forced = plan_pins(*_pin_fields(v), None, flags=("expect.nodes", "expect.cuts"))
     flags = None
     if "learn" in v or "bench" in v:
-        e_learn = v.get("learn", True)
         e_bench = v.get("bench", False)
-        if not isinstance(e_learn, bool) or not isinstance(e_bench, bool):
+        if not isinstance(e_bench, bool):
+            raise PinError("expect.learn and expect.bench are true or false")
+        e_learn = v.get("learn", not e_bench)
+        if not isinstance(e_learn, bool):
             raise PinError("expect.learn and expect.bench are true or false")
         flags = (e_learn, e_bench)
     return True, pins, flags

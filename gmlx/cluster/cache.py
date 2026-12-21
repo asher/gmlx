@@ -448,9 +448,11 @@ class RemoteSegmentCache(_BaseCache):
         meta = {k: _ints(v) for k, v in (("left_padding", left_padding), ("lengths", lengths),
                                           ("right_padding", right_padding)) if v is not None}
         self._op(Op.CACHE_PREPARE, (self.ensure(),), meta)
+        self._evictable = False
 
     def finalize(self) -> None:
         self._op(Op.CACHE_FINALIZE, (self.ensure(),))
+        self._evictable = False
 
     def extend(self, other: "RemoteSegmentCache") -> None:
         if not isinstance(other, RemoteSegmentCache) or other.segment is not self.segment:
@@ -459,6 +461,7 @@ class RemoteSegmentCache(_BaseCache):
         # The stamp covers both sides' rows, as a batch cache's extend makes it.
         self._restamped(Op.CACHE_EXTEND, handles, {}, lambda: _cascade_extend(self, other))
         self.batch = True
+        self._evictable = False
 
     def filter(self, batch_indices) -> None:
         rows = _ints(batch_indices)
@@ -466,6 +469,7 @@ class RemoteSegmentCache(_BaseCache):
         # The stamp keeps the surviving rows, as a batch cache's filter does.
         self._restamped(Op.CACHE_FILTER, (handle,), {"rows": rows},
                         lambda: _cascade_filter(self, rows))
+        self._evictable = False
 
     def extract(self, idx: int) -> "RemoteSegmentCache":
         reply = self._op(Op.CACHE_EXTRACT, (self.ensure(),), {"row": int(idx)}, mine=False)
@@ -568,6 +572,7 @@ class RemoteSegmentCache(_BaseCache):
                 raise ClusterCacheMiss(f"the follower declined the reserve or no longer holds "
                                        f"the restored cache ({Status(e.status).name})") from e
             raise
+        self._evictable = False
         return ()
 
     def prefix_cache_merge(self, rows, prefix_lens):  # pyright: ignore[reportIncompatibleMethodOverride]

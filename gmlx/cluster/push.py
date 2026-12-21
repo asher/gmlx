@@ -914,6 +914,9 @@ class Receiver:
             for key in keys:
                 if self._busy.get(key) is s:
                     del self._busy[key]
+            # Bump generation so an overlapping _sweep() cannot unlink an older
+            # sibling shard against stale stats_by_name after a push refreshes one.
+            self._push_gen += 1
 
     def _precheck_existing(self, folder: str, identity: str, files: list) -> None:
         """Read-only check of existing target files in ``folder`` before

@@ -2855,3 +2855,90 @@ def test_offer_handed_stale_non_lo_chained_symlink_sweep_and_stop_typeerror(
     )
     with pytest.raises(TypeError, match="internal bug"):
         node.stop(shutdown=False)
+
+
+def test_push_release_bumps_gen_each_drops_handle_evictable_clears_expect_and_ledger(
+        tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    from gmlx.cluster import bench as B, cache as C, host as H, ledger as L, push, routes as R
+    from gmlx.cluster.protocol import Op
+
+    # 1. push._release bumps _push_gen so an overlapping _sweep aborts stale unlinks.
+    recv = push.Receiver(
+        SimpleNamespace(name="a", handle=lambda *_a: None, on_session_end=lambda *_a: None),
+        str(tmp_path), 0,
+    )
+    sess = object()
+    keys = ((str(tmp_path), "m.gguf"),)
+    recv._busy[keys[0]] = sess
+    before_gen = recv._push_gen
+    recv._release(sess, keys)
+    assert recv._push_gen > before_gen
+
+    # 2. SegmentHost._each pops handle on mid-loop failure after marking live=True.
+    h = object.__new__(H.SegmentHost)
+    seen_live: list[bool] = []
+
+    class _BadPrep:
+        def __init__(self, fail: bool):
+            self.fail = fail
+
+        def prepare(self):
+            seen_live.append(held.live)
+            if self.fail:
+                raise RuntimeError("mid-prepare")
+
+    held = H._Held([_BadPrep(False), _BadPrep(True)], live=False, rows=1)
+    h.held = {9: held}
+    with pytest.raises(RuntimeError, match="mid-prepare"):
+        h._each(held, Op.CACHE_PREPARE, {}, handle=9)
+    assert seen_live == [True, True]
+    assert 9 not in h.held
+
+    # 3. RemoteSegmentCache._evictable clears when a snapshot clone turns live.
+    seg = SimpleNamespace(cache_op=lambda *_a, **_k: {}, peer="b", one_row_prefill=False)
+    stand = C.RemoteSegmentCache(seg, handle=3)
+    stand._evictable = True
+    stand.prefix_cache_reserve(16)
+    assert stand._evictable is False
+
+    # 4. routes._expected defaults learn to False when expect sets bench=True only.
+    ok, _pins, flags = R._expected({"expect": {"nodes": ["a", "b"], "cuts": [2], "bench": True}})
+    assert ok and flags == (False, True)
+
+    # 5. bench._restore post-settle re-confirm failure reports busy-state message.
+    said: list[str] = []
+    before = {"nodes": ["a", "b"], "cuts": [2], "learn": True, "bench": False}
+    api = SimpleNamespace(get=lambda _p: {}, post=lambda _p, _b: {})
+    calls: list[int] = []
+
+    class _ReconfirmFail(B._Pinner):
+        def send(self, pin, extra=None, *, deadline=None):
+            calls.append(1)
+            self.unsure = len(calls) == 1
+            self.sent_state = B._pin_state(pin, extra)
+            raise B.BenchError("timeout")
+
+        def settle(self):
+            self.unsure = False
+            self.last_state = self.sent_state
+            return None
+
+    bp = _ReconfirmFail(api, "m", {"nodes": ["a", "b"], "cuts": [4]}, wait=5.0, say=said.append)
+    bp.moved = True
+    with pytest.raises(B.BenchError, match="timeout"):
+        B._restore(bp, before, said.append)
+    assert any("busy state could not be confirmed" in line for line in said), said
+
+    # 6. ledger._open_own_file rotates past a read-only file with a different header.
+    ro = tmp_path / "stages.csv"
+    ro.write_text("other,header\n", encoding="utf-8")
+    os.chmod(ro, 0o400)
+    try:
+        target, fd, new = L._open_own_file(str(ro), ("a", "b"))
+        os.close(fd)
+        assert target == f"{ro}.1" and new is True
+    finally:
+        os.chmod(ro, 0o600)

@@ -435,6 +435,7 @@ class Hop(SegmentRef):
         meta = reply.meta or {}
         if cache is not None:
             cache._note(meta)
+            cache._evictable = False
         self.headroom_bytes = _headroom(meta.get("headroom_bytes"))
         if reply.stats is not None:
             self.cache_bytes = int(reply.stats.cache_bytes)

@@ -583,12 +583,12 @@ def _restore(pinner: _Pinner, before, say) -> str:
                 raise
             return changed(now)
         except KeyboardInterrupt:
-            say(f"the pin of {model} may not be put back; to put it back: "
-                f"{_restore_command(api, model, before)}")
+            say(f"the pin of {model} was put back, but its busy state could not be confirmed; "
+                f"if it stays in use, run: {_restore_command(api, model, before)}")
             raise
         except BenchError:
-            say(f"the pin of {model} was not put back; to put it back: "
-                f"{_restore_command(api, model, before)}")
+            say(f"the pin of {model} was put back, but its busy state could not be confirmed; "
+                f"if it stays in use, run: {_restore_command(api, model, before)}")
             raise
     if got.get("busy"):
         say(f"{model} is still in use, so it keeps the bench's placement until it unloads; "
