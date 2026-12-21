@@ -8,6 +8,7 @@ steer replies toward chosen answers over rejected ones.
 - [Choose a training command](#choose-a-training-command)
 - [Key terms](#key-terms)
 - [A ten-minute smoke run](#a-ten-minute-smoke-run)
+- [Designing a good reward](#designing-a-good-reward)
 - [Time and memory](#time-and-memory)
 - [Reading the log and when to stop](#reading-the-log-and-when-to-stop)
 - [Troubleshooting](#troubleshooting)
@@ -79,40 +80,32 @@ def exact_int(meta, traj):
 EOF
 ```
 
-Create a multi-paragraph prose file (`sample.txt`) for checking drift
-with `gmlx kld`. Avoid repeating one sentence, because repeated text hides
-drift:
+Create a non-repeating prose file (`sample.txt`, at least 1,024 tokens) for
+checking drift with `gmlx kld`. Repeated text hides drift:
 
 ```sh
-python3 - <<'EOF'
-paras = [
-    "Harbor pilots learn the tide tables before they memorize buoy colors, because a narrow channel changes depth faster than a printed chart can show.",
-    "During dry winters the reservoir drops below the old stone bridge, exposing wheel ruts left by supply wagons before the dam was finished.",
-    "Library archivists photograph fragile ledger pages under raking light so faded pencil annotations remain readable without pressing the binding flat.",
-    "Alpine weather stations measure rime ice accumulation alongside wind speed, since frozen cups cause standard anemometers to underreport gusts.",
-    "Orchard growers prune pear trees after the hardest freeze passes, opening the canopy so summer air moves freely and leaves dry before dusk.",
-    "Bridge inspectors tap riveted steel plates with a light hammer and listen for dull rings that signal hidden rust between overlapping seams.",
-]
-text = "\n\n".join(paras * 10) + "\n"
-open("sample.txt", "w", encoding="utf-8").write(text)
-EOF
+python3 -c 'import pathlib, pydoc; open("sample.txt", "w").write(pydoc.render_doc(pathlib, renderer=pydoc.plaintext)[:10000])'
 ```
 
-Run four short RLVR steps, test a prompt, and measure KL drift against the
-base model:
+Run four short RLVR steps, compare the held-out eval prompt with and
+without the adapter, and measure KL drift against the base model:
 
 ```sh
 gmlx rl Qwen3-0.6B-Q8_0.gguf --prompts prompts.jsonl \
     --reward verifier.py:exact_int --adapter-out math-rl.gguf \
     --algo dr_grpo --steps 4 --prompts-per-step 2 --group-size 4 \
     --max-completion-tokens 192 --temperature 0.9 --thinking off
-gmlx run Qwen3-0.6B-Q8_0.gguf --adapter math-rl.gguf \
-    --prompt "Compute 283 * 19. End with 'ANSWER: <int>'."
+gmlx run Qwen3-0.6B-Q8_0.gguf --thinking off --temp 0 \
+    --prompt "Compute 283 * 19. Show brief steps and end with 'ANSWER: <int>'."
+gmlx run Qwen3-0.6B-Q8_0.gguf --adapter math-rl.gguf --thinking off --temp 0 \
+    --prompt "Compute 283 * 19. Show brief steps and end with 'ANSWER: <int>'."
 gmlx kld Qwen3-0.6B-Q8_0.gguf --adapter math-rl.gguf --text sample.txt
 ```
 
 What passing looks like:
 
+- Held-out `eval` reward climbs (for example, `0.0000` at step 0 to
+  `1.0000` at step 4).
 - `novar` is below `1.00` on at least one step, meaning the replies varied
   and training computed a non-zero update (`loss` is non-zero).
 - `trunc` stays low (`0.00` or near it) and `err` is `0.00`.
@@ -121,8 +114,24 @@ What passing looks like:
 
 Rerunning the same command refuses the existing `./rl-ckpt` folder once
 at least one step finished. Pass `--resume`, `--no-ckpt`, or a new
-`--ckpt-dir` for a fresh run. If a verifier bug stops step 0, no
-checkpoint is saved, so you can fix `verifier.py` and rerun directly.
+`--ckpt-dir` for a fresh run. A finished run cannot be extended by raising
+`--steps` on `--resume` (start a new run with `--init-adapter` pointing at
+the exported adapter). If a verifier bug stops step 0, no checkpoint is
+saved, so you can fix `verifier.py` and rerun directly.
+
+## Designing a good reward
+
+A verifier shapes everything the model learns:
+
+- Give partial credit for format (such as `0.25` for writing
+  `ANSWER: <int>` and `1.0` for the right integer) so groups vary early
+  instead of staying at `novar=1.00`.
+- Parse the output and compare exact values instead of substring matching
+  (`"42" in "142"` rewards wrong answers).
+- Keep scores bounded on a consistent range such as `[0.0, 1.0]` so one
+  outlier reply does not dominate the step.
+- Pick prompts at the edge of what the base model can do. Prompts it
+  always solves or never solves produce zero gradient.
 
 ## Time and memory
 
@@ -130,10 +139,12 @@ checkpoint is saved, so you can fix `verifier.py` and rerun directly.
 estimated peak memory exceeds free GPU working memory.
 
 - Small models (`0.6B` to `1B` at `Q8_0`): run comfortably on any Apple
-  Silicon Mac. Short 4-step smoke runs finish in under a minute on recent
-  chips.
-- Medium models (`4B` to `9B` at `Q4_K_M` or `Q8_0`): expect a few seconds
-  to tens of seconds per step depending on `--prompts-per-step`,
+  Silicon Mac. At default settings (`4 x 8 x 1024`) with thinking on, a
+  single step on `0.6B` can take around 80 seconds. Passing `--thinking off`
+  and `--max-completion-tokens 192` keeps the 4-step smoke run under a
+  minute.
+- Medium models (`4B` to `9B` at `Q4_K_M` or `Q8_0`): expect tens of
+  seconds to several minutes per step depending on `--prompts-per-step`,
   `--group-size`, and `--max-completion-tokens`.
 - Larger models: lower `--rollout-batch-size`, enable `--kv-bits 8` (for
   rollouts), keep `--micro-batch 1`, or lower `--num-layers`.
@@ -141,11 +152,13 @@ estimated peak memory exceeds free GPU working memory.
 ## Reading the log and when to stop
 
 `gmlx rl` flushes every line right away so redirected logs show live
-progress:
+progress. For the smoke run above (`--prompts-per-step 2 --group-size 4`),
+lines look like:
 
 ```text
-[rl] eval step 0: reward=0.2500 len=92.0 trunc=0.00 err=0.00 (1.8s)
-[rl] step 0: reward=0.312 len=104.5 trunc=0.00 novar=0.25 err=0.00 loss=0.0412 kl=0.0000 gap=0.2214 eta=48s
+[rl] eval step 0: reward=0.0000 len=92.0 trunc=0.00 err=0.00 (1.8s)
+[rl] step 0: reward=0.250 len=104.5 trunc=0.00 novar=0.50 err=0.00 loss=0.0412 kl=0.0000 gap=0.2214 eta=36s
+[rl] eval step 4: reward=1.0000 len=88.0 trunc=0.00 err=0.00 (1.6s)
 ```
 
 | Field | Meaning |
@@ -156,26 +169,28 @@ progress:
 | `novar` | Share of prompt groups whose kept replies all got the same score. |
 | `err` | Share of replies where the checker failed. |
 | `loss` | Policy update loss (or preference loss on DPO and SimPO). |
-| `kl` | Mean KL divergence from the reference model (`0.0` when `--kl-beta 0`). |
+| `kl` | Mean KL divergence from the reference model (always `0.0000` unless `--kl-beta` is above `0`). |
 | `gap` | Largest rollout-vs-learner log-probability difference in the step. |
 | `eta` | Estimated wall time left, including upcoming evals. |
 
-Values of `gap` around `0.2` to `0.5` are normal on quantized runs and are
-bounded by `--tis-cap`. Stop early with Ctrl-C once held-out `eval` stops
-improving. Pressing Ctrl-C once finishes the current step, writes a
-checkpoint if enabled, exports the adapter (if at least one step
-finished), and exits with code `130`.
+Values of `gap` around `0.2` to `0.5` are normal on quantized runs.
+`--tis-cap` limits the importance-sampling weights during policy updates
+so differences do not destabilize training (it does not cap `gap` itself).
+Stop early with Ctrl-C once held-out `eval` stops improving. Pressing
+Ctrl-C once finishes the current step, writes a checkpoint if enabled,
+exports the adapter (if at least one step finished), and exits with code
+`130`.
 
 ## Troubleshooting
 
 | Symptom | Likely cause | What to do |
 |---|---|---|
-| `novar=1.00` and `loss=0.0000` | Every reply in each group got the same score. | Use harder or more varied prompts, or raise `--group-size`. |
+| `novar=1.00` and `loss=0.0000` | Every reply in each group got the same score. | Use harder or more varied prompts, add partial credit, or raise `--group-size`. |
 | High `trunc`, or `all_truncated_step=1` | Replies hit `--max-completion-tokens` (common when thinking is on). | Pass `--thinking off` or raise `--max-completion-tokens`. |
 | `err` above `0.00` | Your verifier raised an error or returned invalid output. | Read the logged traceback or run without `--on-reward-error zero`. |
-| Preference `loss=0.0000`, `acc=1.000`, rising `margin` | Offline DPO or SimPO overfit the pair set. | Stop immediately and read replies with `gmlx run`. Lower `--steps` or `--learning-rate`. |
+| Preference `loss` below `0.01`, `acc=1.000`, rising `margin` | Offline DPO or SimPO is overfitting the pair set. | Stop immediately and read replies with `gmlx run`. Lower `--steps` or `--learning-rate`. |
 | Eval drops while train score rises | Overfitting to a small prompt or pair set. | Add more training rows, stop earlier, or lower `--learning-rate`. |
-| `kl` climbs and replies turn repetitive | Updates moved too far from the starting model. | Set `--kl-beta 0.01` to `0.04` or lower `--learning-rate`. |
+| Replies turn repetitive or `gmlx kld` climbs too far | Updates moved too far from the starting model. | Set `--kl-beta 0.01` to `0.04` or lower `--learning-rate`. |
 | High drift right after `--init-adapter` | Inherited `gmlx train` LoRA scale (`20.0`) is much higher than `2.0`. | Pass `--scale 2 --rescale-init-scale` or lower `--learning-rate`. |
 | `rollout_learner_gap` warning | Gap jumped above 5x the step-0 baseline and `0.05`. | Keep `--tis-cap 2.0` or retry without `--kv-bits`. |
 

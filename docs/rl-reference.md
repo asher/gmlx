@@ -172,7 +172,8 @@ Key RLVR and LoRA options:
 - `--rank` (default `8`), `--lora-alpha` (default `2 * rank`), `--scale`,
   `--rslora` (`alpha / sqrt(rank)`), `--lora-plus-ratio` (multiplier on
   `lora_b` LR), `--learning-rate` (`1e-4` for RLVR, `1e-5` for
-  `dpo`/`simpo`), `--warmup` (`0.05`).
+  `dpo`/`simpo`), `--steps` (`100` for rollouts, `20` offline), `--warmup`
+  (`0.05`).
 
 ## Memory preflight and tuning knobs
 
@@ -209,17 +210,20 @@ A fresh run refuses a non-empty checkpoint directory. Pass `--resume` to
 continue after verifying the run fingerprint (model, `--init-adapter`,
 training prompts or pairs, `--reward-cmd`, `--steps`, `--temperature`,
 `--dpo-beta`, `--simpo-gamma`, `--hf-source`, and core training and
-optimizer settings). Eval files, `--reward`, `--eval-every`,
+optimizer settings). A finished run cannot be extended by raising
+`--steps` on `--resume` (start a new run with `--init-adapter` pointing at
+the exported adapter). Eval files, `--reward`, `--eval-every`,
 `--save-every`, `--grad-checkpoint`, `--chunk`, `--cache-limit-gb`,
 `--force`, `--strict-gap-guard`, `--reward-timeout`, and `--adapter-out`
 are not fingerprinted.
 
 `--adapter-out` is refused if it matches `--init-adapter` or any base
-model shard. Pressing Ctrl-C once finishes the current step, saves a
-checkpoint if enabled and past step 0, exports the adapter if at least
-one step finished, and exits with code `130`. If Ctrl-C arrives before
-step 0 finishes (including during model load), no adapter is written.
-Pressing Ctrl-C a second time aborts immediately.
+model shard (including case-insensitive aliases and symlinks). Pressing
+Ctrl-C once finishes the current step, saves a checkpoint if enabled and
+past step 0, exports the adapter if at least one step finished, and exits
+with code `130`. If Ctrl-C arrives before step 0 finishes (including
+during model load), no adapter is written. Pressing Ctrl-C a second time
+kills the reward worker process group and aborts immediately.
 
 ## Python API
 

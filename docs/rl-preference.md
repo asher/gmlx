@@ -33,6 +33,9 @@ Each non-empty line in `--dpo-data` is a JSON object with a prompt (or
 ```sh
 cat <<'EOF' > pairs.jsonl
 {"prompt": "Explain binary search briefly.", "chosen": "Halve a sorted array until found.", "rejected": "Scan every item one by one."}
+{"prompt": "What does HTTP 404 mean?", "chosen": "The server could not find the requested resource.", "rejected": "HTTP is a long story about computers talking across oceans."}
+{"prompt": "Name a primary pigment or light color.", "chosen": "Blue.", "rejected": "There are so many shades to discuss that picking just one feels incomplete."}
+{"prompt": "Why use an index in SQL?", "chosen": "To speed up lookups on filtered or joined columns.", "rejected": "Indexes make tables look neat and organized for readers."}
 {"prompt": "Capital of Japan?", "chosen": "Tokyo.", "rejected": "Many cities exist in Japan.", "split": "eval"}
 EOF
 ```
@@ -50,11 +53,13 @@ Safe defaults:
   small pair sets.
 - `--dpo-beta` defaults to `0.1` for `dpo` and `2.0` for `simpo`.
 - `--simpo-gamma` defaults to `0.5` (SimPO target margin).
+- `--steps` defaults to `20` in offline `--dpo-data` mode (versus `100`
+  for rollout runs).
 
 ```sh
 gmlx rl model.gguf --algo dpo --dpo-data pairs.jsonl \
-    --init-adapter sft-lora.gguf --steps 20 --thinking off \
-    --adapter-out dpo-lora.gguf
+    --init-adapter sft-lora.gguf --scale 2 --rescale-init-scale \
+    --steps 20 --thinking off --adapter-out dpo-lora.gguf
 
 gmlx rl model.gguf --algo simpo --dpo-data pairs.jsonl \
     --steps 20 --thinking off --adapter-out simpo-lora.gguf
@@ -133,11 +138,10 @@ Online preference example (eval uses the same format as RLVR):
 `acc` and `margin` report the raw beta-scaled chosen-minus-rejected
 margin (before subtracting `--simpo-gamma` on SimPO).
 
-Watch out for saturation: if offline `loss` stays below `0.001` with
-`acc=1.000` for 3 consecutive steps, `gmlx rl` prints a warning. A run
-can log `loss=0.0000 acc=1.000` while damaging facts and fluency on
-normal prompts. Stop and inspect real replies with `gmlx run` before
-keeping the adapter.
+Watch out for saturation: the first time offline `loss` drops below `0.01`,
+`gmlx rl` prints a warning. A run can log `loss=0.0000 acc=1.000` while
+damaging facts and fluency on normal prompts. Stop and inspect real
+replies with `gmlx run` before keeping the adapter.
 
 ## Troubleshooting
 
