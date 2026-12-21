@@ -2865,9 +2865,13 @@ def test_push_release_bumps_gen_each_drops_handle_evictable_clears_expect_and_le
     from gmlx.cluster import bench as B, cache as C, host as H, ledger as L, push, routes as R
     from gmlx.cluster.protocol import Op
 
-    # 1. push._release bumps _push_gen so an overlapping _sweep aborts stale unlinks.
+    # 1. push._release, _drop, and _expire bump _push_gen so an overlapping
+    # _sweep aborts stale unlinks.
     recv = push.Receiver(
-        SimpleNamespace(name="a", handle=lambda *_a: None, on_session_end=lambda *_a: None),
+        SimpleNamespace(
+            name="a", handle=lambda *_a: None, on_session_end=lambda *_a: None,
+            timeouts=SimpleNamespace(timeout_s=0.0),
+        ),
         str(tmp_path), 0,
     )
     sess = object()
@@ -2876,6 +2880,22 @@ def test_push_release_bumps_gen_each_drops_handle_evictable_clears_expect_and_le
     before_gen = recv._push_gen
     recv._release(sess, keys)
     assert recv._push_gen > before_gen
+    before_drop = recv._push_gen
+    recv._pushes[sess] = SimpleNamespace(keys=keys, close=lambda: None)
+    recv._busy[keys[0]] = sess
+    recv._drop(sess)
+    assert recv._push_gen > before_drop
+    before_exp = recv._push_gen
+    class _FakeSess:
+        name = "b"
+        conn = SimpleNamespace(hang_up=lambda: None)
+
+    sess2 = _FakeSess()
+    recv._pushes[sess2] = SimpleNamespace(files=[SimpleNamespace(name="m.gguf")], close=lambda: None)
+    recv._last[sess2] = -10.0
+    recv._busy[keys[0]] = sess2
+    recv._expire(lambda *_a: True)
+    assert recv._push_gen > before_exp
 
     # 2. SegmentHost._each pops handle on mid-loop failure after marking live=True.
     h = object.__new__(H.SegmentHost)

@@ -655,6 +655,8 @@ class Receiver:
             for key in push.keys if push is not None else ():
                 if self._busy.get(key) is s:
                     del self._busy[key]
+            if push is not None:
+                self._push_gen += 1
         if push is not None:
             push.close()
 
@@ -681,6 +683,8 @@ class Receiver:
                 del self._last[o]
             for key in [k for k, v in self._busy.items() if v in dead]:
                 del self._busy[key]
+            if dead:
+                self._push_gen += 1
         for o, p in zip(dead, pushes):
             _log.info("cluster: the push of %s from %s sent nothing for %.0f s; its link "
                       "is hung up and the push ends", p.files[0].name if p else "?",
