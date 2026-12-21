@@ -12,18 +12,26 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   training on resident GGUFs with memory preflight, Python and subprocess
   verifiers, checkpoints, and eval.
 - Tree-DFlash2 best-first speculative decoding for NemoChonk (`GMLX_DFLASH2_TREE`,
-  parallel and tree GDP kernels, direct codebook walk, and `wide_residual_readout`
-  tap mode for Flash-422B DFlash2 drafters via `convert_dflash2.py --tap-mode`).
+  parallel and tree GDP kernels, direct codebook walk, zero-sync GPU tree walk,
+  zero-copy `sparse_tree_attn`, and `wide_residual_readout` tap mode for
+  Flash-422B DFlash2 drafters via `convert_dflash2.py --tap-mode`).
+- Opt-in `RollingSuffixCopy` (`GMLX_CONTEXT_COPY_ROLLING=1`) to copy repeated
+  runs from both prompt and generated output on MTP and Tree-DFlash2
+  (`GMLX_DFLASH2_COPY=1`).
 
 ### Changed
 
 - Mistral NemoChonk runs prefill and decode faster with chunked GDP attention,
-  fused clamped ReLU2 MoE epilogue, wider fast MoE decode threshold,
+  fused clamped ReLU2 MoE and planar INT8 epilogues, pre-attention shortcut
+  routing overlap, auto-quantized `q4` draft head for planar INT8 MTP,
   16-token GDP verify blocks, and hybrid MXFP4 plus planar INT8 GGUF support
   (including `dflash2` drafter registration and `qscale` remapping).
 - NemoChonk streaming MoE keeps `gather_mix` and `gather_qmm_seg` off when an
   expert stack is pinned to CPU streaming (`--stream-experts`), and switches
-  from gathered matvec to sorted `gather_qmm` at 88 or more expert-token pairs.
+  from gathered matvec to segmented `gather_qmm_seg` at 80 or more expert-token
+  pairs.
+- Positioned `min_p`-only GPU sampling (`top_p=1.0, top_k=0`) uses a fused
+  Metal Gumbel sampler kernel.
 
 ## [0.5.14] - 2026-12-20
 
