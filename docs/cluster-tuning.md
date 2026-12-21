@@ -4,9 +4,8 @@ This page covers planning, benchmarking, pinning and observing a split
 model across paired Macs. Start with [Clusters](cluster.md) to pair two
 Macs and run your first split.
 
-Cluster mode is experimental. Multi-Mac Thunderbolt operation has not
-yet been tested on real two-Mac hardware. Existing tests run on one Mac
-over loopback (two-process tests on CPU only).
+Cluster mode is experimental. See [Clusters](cluster.md) for current
+hardware testing status.
 
 - [Plan a split](#plan-a-split)
 - [Tune a split](#tune-a-split)

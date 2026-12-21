@@ -22,6 +22,7 @@ requests, `gmlx run` and `gmlx chat`.
 - [Voice](#voice)
 - [Assistant](#assistant)
 - [Launch](#launch)
+- [Cluster](#cluster)
 - [Chat themes](#chat-themes)
 - [Changing the file](#changing-the-file)
 - [Flags and environment variables](#flags-and-environment-variables)

@@ -52,7 +52,9 @@ Macs, gmlx listens on no cluster port and runs as a single-Mac server.
    cable, restart it so it picks up the pairing keys and bridge address
    (`gmlx restart`, or the `launchctl kickstart -k` command it prints
    for a `--headless` service).
-5. Copy the model to the other Mac while both servers are running:
+5. Copy the model to the other Mac while both servers are running (the
+   other Mac's config must set `cluster.push_dir` or `server.model_dirs`
+   so it has a folder to receive files into):
 
    ```sh
    gmlx cluster push big --to studio
@@ -61,9 +63,11 @@ Macs, gmlx listens on no cluster port and runs as a single-Mac server.
    `big` can be a model id from your config or a GGUF path. All shards
    of a split GGUF are sent. Re-run the command to resume a stopped
    push.
-6. Send a request to either Mac's server as usual. When the model does
-   not fit on that Mac alone, it splits across the paired Macs
-   automatically.
+6. Send a request to the Mac you pushed from. A push copies the file
+   without adding a model entry on the other Mac, which cannot serve
+   the model directly until its config lists it (or a discovery scan
+   picks it up on restart or reload). When the model does not fit on
+   this Mac alone, it splits across the paired Macs automatically.
 
 ## Check that it worked
 
@@ -83,16 +87,18 @@ Run `gmlx cluster plan big` to inspect the split before loading
 ```text
 /models/Big-Model-Q4_K_M.gguf: llama, 80 layers, legal cuts 1-79
 plan at 8192 tokens x 1: split over 2 Macs
-  laptop           layers 0-39      weights 24.0 GB, KV 0.8 GB, needs 25.1 GB of 48.0 GB
-  studio           layers 40-79     weights 24.0 GB, KV 0.8 GB, needs 25.1 GB of 96.0 GB
+  laptop           layers 0-46      weights 28.2 GB, KV 0.9 GB, needs 29.4 GB of 30.0 GB
+  studio           layers 47-79     weights 19.8 GB, KV 0.7 GB, needs 20.8 GB of 40.0 GB
 why:
-  - does not fit this Mac at 8192 tokens x 1: needs 50.2 GB of 48.0 GB
+  - does not fit this Mac at 8192 tokens x 1: needs 49.9 GB of 30.0 GB
+  - the fewest Macs that hold it: 2
+  - no profile covers these Macs: the most layers on this Mac
 ```
 
 When a split loads, the server log prints:
 
 ```text
-cluster: Big-Model-Q4_K_M.gguf is split over laptop, studio, cut at layer 40
+cluster: Big-Model-Q4_K_M.gguf is split over laptop, studio, cut at layer 47
 ```
 
 See [Tuning and monitoring a cluster](cluster-tuning.md) for planning
@@ -165,6 +171,7 @@ Mac lacks the file).
 - Splits disable the automatic drafter and disk prefix cache. One Mac
   coordinates each model.
 - A model split for temporary memory pressure loads whole again after
+  sitting idle for
   [`cluster.rehome_idle_s`](config.md#clusterrehome_idle_s) seconds
   (300 by default) once it fits. Set `0` to disable.
 

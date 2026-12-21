@@ -10,17 +10,14 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Experimental cluster mode: split a GGUF across Thunderbolt-paired Macs
   with `gmlx cluster` and `gmlx serve` (single-Mac loopback tested only).
-- Experimental cluster pairing: the first pairing lets the gmlx menu bar app
-  ask for the Local Network permission, and macOS asks once more for its
-  microphone and notifications.
-- Experimental cluster vision: a split model keeps its vision for Qwen3-VL,
-  Qwen3-Omni, Kimi K2.5, MiniMax M3, Pixtral and Llava, with the Mac that
-  coordinates running the tower.
+- Experimental cluster pairing: lets the menu bar app request Local Network
+  permission (macOS asks once more for microphone and notifications).
+- Experimental cluster vision: keeps vision for Qwen3-VL, Qwen3-Omni,
+  Kimi K2.5, MiniMax M3, Pixtral and Llava on the coordinating Mac.
 - Experimental cluster option `cluster.coordinate: never` keeps a Mac from
   splitting its own models, while it still holds layers for the other Macs.
-- Experimental cluster re-home: a model split while memory was short loads
-  whole on its Mac once it fits there again and has sat idle for
-  `cluster.rehome_idle_s` (300 s).
+- Experimental cluster re-home: reloads a temporarily split model whole
+  after `cluster.rehome_idle_s` (300 s) idle once it fits again.
 - `gmlx rl` and `gmlx.tune.rl.train_rl` run Dr.GRPO, GRPO, and DAPO LoRA
   training on resident GGUFs with memory preflight, Python and subprocess
   verifiers, checkpoints, and eval.
