@@ -105,7 +105,11 @@ def rl_fingerprint(
         "clip_low": float(cfg.clip_low),
         "clip_high": float(cfg.clip_high),
         "entropy_coef": float(cfg.entropy_coef),
-        "rank": None if cfg.rank is None else int(cfg.rank),
+        "rank": (
+            8
+            if cfg.rank is None and cfg.init_adapter is None
+            else (None if cfg.rank is None else int(cfg.rank))
+        ),
         "lora_alpha": None if cfg.lora_alpha is None else float(cfg.lora_alpha),
         "raw_scale": None if cfg.scale is None else float(cfg.scale),
         "lora_scale": float(lora_mult),

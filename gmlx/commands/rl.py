@@ -270,8 +270,10 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=1.0,
         metavar="F",
         help=(
-            "Sampling and log-probability temperature > 0 for rollouts and "
-            "updates (default: 1.0)."
+            "Rollout sampling temperature > 0 (also scales RLVR policy "
+            "log-probabilities). DPO and SimPO score un-tempered (1.0) "
+            "log-probabilities, and offline preference mode requires 1.0 "
+            "(default: 1.0)."
         ),
     )
     p.add_argument(
@@ -588,7 +590,11 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             lora_alpha=a.lora_alpha,
             scale=a.scale,
             rslora=a.rslora,
-            init_adapter=a.init_adapter,
+            init_adapter=(
+                os.path.expanduser(a.init_adapter)
+                if a.init_adapter is not None
+                else None
+            ),
             rescale_init_scale=a.rescale_init_scale,
             learning_rate=a.learning_rate,
             lora_plus_ratio=a.lora_plus_ratio,

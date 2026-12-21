@@ -284,7 +284,8 @@ def format_preflight_refusal(
     kv_binding = plan.rollout_kv_bytes >= plan.est_train_peak_bytes
     if plan.rollout_batch_size > 1 and kv_binding:
         remedies.append("--rollout-batch-size")
-    remedies.append("--max-completion-tokens")
+    if plan.rollout_batch_size > 0:
+        remedies.append("--max-completion-tokens")
     if plan.micro_batch > 1:
         remedies.append("--micro-batch 1")
     if not plan.grad_checkpoint:

@@ -10,6 +10,7 @@ the initial SFT policy exactly without keeping a second model copy in memory.
 from __future__ import annotations
 
 import math
+import os
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -204,7 +205,7 @@ def prepare_lora_student_from_init(
     if rank is not None and int(rank) < 1:
         raise ValueError(f"rank must be >= 1, got {rank}")
 
-    plan = load_lora_adapter(adapter_path, base_arch=base_arch)
+    plan = load_lora_adapter(os.path.expanduser(adapter_path), base_arch=base_arch)
     cfg = _config_as_dict(config)
     text_cfg = _config_as_dict(cfg.get("text_config") or {})
     n_head = cfg.get("num_attention_heads", text_cfg.get("num_attention_heads"))
@@ -312,9 +313,7 @@ def prepare_lora_student_from_init(
     id_to_root_path = {id(m): p for p, m in by_root.items()}
     layers = _layer_list(model)
     target_layers = (
-        layers
-        if num_layers is None
-        else ([] if int(num_layers) <= 0 else layers[-int(num_layers) :])
+        layers if num_layers is None else layers[-max(int(num_layers), 0) :]
     )
     rl_paths: set[str] = set()
     if keys is None:
@@ -419,6 +418,12 @@ def prepare_lora_student_from_init(
         r_t, s_t, a_t, b_init_t = init_specs[p]
         wrapped = _to_lora_linear(by_root[p], rank=r_t, scale=s_t, dropout=dropout)
         if a_t is not None and b_init_t is not None:
+            if a_t.shape != wrapped.lora_a.shape or b_init_t.shape != wrapped.lora_b.shape:
+                raise ValueError(
+                    f"--init-adapter factor shape mismatch on {p!r}: expected "
+                    f"lora_a {tuple(wrapped.lora_a.shape)} / lora_b {tuple(wrapped.lora_b.shape)}, "
+                    f"got {tuple(a_t.shape)} / {tuple(b_init_t.shape)}"
+                )
             wrapped.lora_a = a_t
             wrapped.lora_b = b_init_t
         updates.append((p, wrapped))

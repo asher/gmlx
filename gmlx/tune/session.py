@@ -262,6 +262,7 @@ def _lora_with_ref_factors(
     saved: list[tuple[Any, Any, Any, float]] = []
     saved_extra: list[tuple[Any, list]] = []
     seen: set[int] = set()
+    matched: set[str] = set()
 
     def _drop_tables(m: Any) -> None:
         for name in ("_kq_tables", "_tables"):
@@ -280,6 +281,7 @@ def _lora_with_ref_factors(
                     saved.append((m, m.lora_a, m.lora_b, m.scale))
                     ref = ref_factors.get(path)
                     if ref is not None:
+                        matched.add(path)
                         m.lora_a, m.lora_b, m.scale = ref
                     else:
                         m.scale = 0.0
@@ -296,6 +298,11 @@ def _lora_with_ref_factors(
                                 zeroed.append(entry)
                         m._kq_extra[:] = zeroed
                     _drop_tables(m)
+            missing = sorted(set(ref_factors) - matched)
+            if missing:
+                raise RuntimeError(
+                    f"ref_factors keys did not match any LoRA module: {missing}"
+                )
             yield
         finally:
             for m, orig_extra in saved_extra:

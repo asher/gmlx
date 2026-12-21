@@ -523,7 +523,7 @@ def _run_preference_microbatches(
                     head,
                     mb.next_ids,
                     C=cfg.chunk,
-                    temperature=cfg.temperature,
+                    temperature=1.0,
                     want_entropy=False,
                 )
                 r_lp_det = mx.stop_gradient(r_lp)
@@ -554,7 +554,7 @@ def _run_preference_microbatches(
                     head,
                     mb.next_ids,
                     C=cfg.chunk,
-                    temperature=cfg.temperature,
+                    temperature=1.0,
                     want_entropy=False,
                 )
                 ref_lp = ref_logp_by_mb[mb_idx] if cfg.algo == "dpo" else None
@@ -615,7 +615,7 @@ def _run_preference_microbatches(
                     d_logp=d_logp,
                     d_entropy=None,
                     C=cfg.chunk,
-                    temperature=cfg.temperature,
+                    temperature=1.0,
                 )
                 mx.eval(dh)
 
@@ -717,6 +717,11 @@ def _validate_data_mode(
             raise ValueError(
                 "eval_prompts cannot be used with offline preference training (--dpo-data); "
                 "use eval_dpo_pairs (--eval-dpo-data) instead"
+            )
+        if float(cfg.temperature) != 1.0:
+            raise ValueError(
+                "offline preference training (--dpo-data) does not run rollouts "
+                f"and requires temperature=1.0, got {cfg.temperature}"
             )
         return True
     if cfg.eval_dpo_pairs is not None:
@@ -1105,7 +1110,7 @@ def train_rl_model(
                             head,
                             mb.next_ids,
                             C=cfg.chunk,
-                            temperature=cfg.temperature,
+                            temperature=1.0,
                             want_entropy=False,
                         )
                         r_lp_det = mx.stop_gradient(r_lp)
@@ -1125,7 +1130,7 @@ def train_rl_model(
                         head,
                         mb.next_ids,
                         C=cfg.chunk,
-                        temperature=cfg.temperature,
+                        temperature=1.0,
                         want_entropy=False,
                     )
                     lc, ok_c, ms, mb_n = preference_batch_stats(

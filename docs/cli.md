@@ -38,7 +38,7 @@ gmlx help serve       # the same as gmlx serve --help
 | Media | [`gmlx video`](#gmlx-video) | Generate video clips with sound from MiniMax-H3 recipes. |
 | Media | [`gmlx comfyui`](#gmlx-comfyui) | Put the gmlx node pack into ComfyUI, or remove it. |
 | Training | [`gmlx train`](#gmlx-train) | Train a LoRA adapter on a GGUF base. |
-| Training | [`gmlx rl`](#gmlx-rl) | Train a LoRA adapter with verifiable-reward RL (RLVR) over a resident GGUF base. |
+| Training | [`gmlx rl`](#gmlx-rl) | Train a LoRA adapter with RLVR, DPO, or SimPO (optionally from `--init-adapter`) over a resident GGUF base. |
 | Training | [`gmlx distill`](#gmlx-distill) | Distill a teacher GGUF into a student adapter offline. |
 | Training | [`gmlx capture`](#gmlx-capture) | Record the residual stream after each block over sets of prompts. |
 | Training | [`gmlx kld`](#gmlx-kld) | Measure the KL divergence of a GGUF from a reference GGUF over a text. |
@@ -1155,7 +1155,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--kl-beta F` | `0.0` | Weight Schulman k3 KL against the frozen reference (`0.0` skips reference pass). |
 | `--dpo-beta F` | `0.1` | Set inverse temperature beta for DPO and SimPO. |
 | `--simpo-gamma F` | `0.5` | Set target reward margin gamma for SimPO. |
-| `--temperature F` | `1.0` | Set sampling and log-probability temperature above `0` for rollouts and updates. |
+| `--temperature F` | `1.0` | Rollout sampling (and RLVR policy logprob) temperature above `0` (offline DPO/SimPO requires `1.0`). |
 | `--tis-cap F` | `2.0` | Cap truncated importance sampling weights (`0` disables). |
 | `--clip-low F` | `0.2` | Lower PPO/DAPO ratio clip bound in `(0, 1)`. |
 | `--clip-high F` | `0.28` | Upper PPO/DAPO ratio clip bound above `0`. |

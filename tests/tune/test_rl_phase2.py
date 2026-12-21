@@ -263,7 +263,7 @@ def test_init_adapter_gdn_ssm_beta_alpha_reference_and_roundtrip(tmp_path):
 
     m_rl, cfg_rl = _tiny_gdn(seed=0)
     info = prepare_lora_student_from_init(
-        m_rl, cfg_rl, sft_path, base_arch="qwen35", num_layers=0, keys=lora_mod.LORA_KEYS
+        m_rl, cfg_rl, sft_path, base_arch="qwen35", num_layers=None, keys=()
     )
     assert info.modal_rank == r
     assert info.n_sft_modules == 2
@@ -391,6 +391,10 @@ def test_mixed_rank_and_k1_sibling_roundtrip(tmp_path):
         keys=("linear_attn.in_proj_a", "linear_attn.in_proj_b", "self_attn.q_proj"),
     )
     assert info.n_modules == 3
+    # Perturb the untrained sibling (in_proj_a) so K=1 -> K=2 re-export is non-zero.
+    sib_mod = dict(m_rl.named_modules())["language_model.model.layers.0.linear_attn.in_proj_a"]
+    sib_mod.lora_b = mx.full(sib_mod.lora_b.shape, 0.15, dtype=mx.float32)
+    mx.eval(sib_mod.lora_b)
     ids = mx.array([[1, 5, 9, 11]], dtype=mx.int32)
     expected = _forward_logits(m_rl, ids)
 
@@ -938,3 +942,159 @@ def test_recording_rollout_import_isolation_child_process():
         timeout=60,
     )
     assert res.returncode == 0, res.stderr
+
+
+@f32_exact
+def test_pr3_review_fixes(tmp_path, monkeypatch):
+    from gmlx.tune import rl_preflight
+
+    tok = _SimpleTok(eos_id=99)
+    # 1. Offline DPO refuses temperature != 1.0.
+    m, a = _tiny_dense(seed=0)
+    with pytest.raises(ValueError, match="temperature=1.0"):
+        rl_mod.train_rl_model(
+            m, tok, _cfg_dict(a),
+            dpo_pairs=[{"prompt": "hi", "chosen": "ok", "rejected": "no"}],
+            config=rl_mod.RLConfig(algo="dpo", temperature=0.8),
+        )
+
+    # 2. Online DPO at temperature=0.8 scores preference logprobs at T=1.0.
+    seen_lp_temps: list[float] = []
+    seen_vjp_temps: list[float] = []
+    orig_lp = rl_mod.chunked_token_logprobs
+    orig_vjp = rl_mod.chunked_token_logprobs_vjp
+
+    def spy_lp(*args, **kw):
+        seen_lp_temps.append(float(kw.get("temperature", 1.0)))
+        return orig_lp(*args, **kw)
+
+    def spy_vjp(*args, **kw):
+        seen_vjp_temps.append(float(kw.get("temperature", 1.0)))
+        return orig_vjp(*args, **kw)
+
+    monkeypatch.setattr(rl_mod, "chunked_token_logprobs", spy_lp)
+    monkeypatch.setattr(rl_mod, "chunked_token_logprobs_vjp", spy_vjp)
+    m_on, a_on = _tiny_dense(seed=0)
+    rl_mod.train_rl_model(
+        m_on, tok, _cfg_dict(a_on),
+        prompts=[{"prompt": "alpha"}],
+        reward_fn=lambda _m, t: float(t.sample_idx),
+        config=rl_mod.RLConfig(
+            algo="dpo", steps=1, prompts_per_step=1, group_size=2,
+            rollout_batch_size=2, max_completion_tokens=4, overlong_handling="keep",
+            temperature=0.8, grad_checkpoint=False, rank=2, learning_rate=1e-2, seed=4,
+        ),
+    )
+    assert seen_lp_temps and all(t == 1.0 for t in seen_lp_temps)
+    assert seen_vjp_temps and all(t == 1.0 for t in seen_vjp_temps)
+
+    # 3. ~/ expansion in prepare_lora_student_from_init.
+    _make_dense_sft_adapter(tmp_path, "sft_home.gguf", num_layers=2, rank=2, alpha=4.0)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    m_h, a_h = _tiny_dense(seed=0)
+    info_h = prepare_lora_student_from_init(
+        m_h, _cfg_dict(a_h), "~/sft_home.gguf", base_arch="llama", keys=lora_mod.LORA_KEYS
+    )
+    assert info_h.n_sft_modules == 2 * len(lora_mod.LORA_KEYS)
+
+    # 4. Factor-shape mismatch guard names module and shapes.
+    rng = np.random.default_rng(5)
+    bad_shape = _write_raw_adapter(
+        tmp_path / "bad_shape.gguf",
+        "llama",
+        4.0,
+        {
+            "blk.0.attn_q.weight.lora_a": rng.normal(0, 0.1, (2, 16)).astype(np.float32),
+            "blk.0.attn_q.weight.lora_b": rng.normal(0, 0.1, (32, 2)).astype(np.float32),
+        },
+    )
+    m_bs, a_bs = _tiny_dense(seed=0)
+    with pytest.raises(ValueError, match="shape mismatch.*q_proj"):
+        prepare_lora_student_from_init(m_bs, _cfg_dict(a_bs), bad_shape, base_arch="llama", keys=())
+
+    # 5. num_layers=0 aligns with prepare_lora_student (adapts all layers).
+    m_nl, a_nl = _tiny_dense(seed=0)
+    info_nl = prepare_lora_student_from_init(
+        m_nl, _cfg_dict(a_nl), str(tmp_path / "sft_home.gguf"),
+        base_arch="llama", num_layers=0, keys=lora_mod.LORA_KEYS,
+    )
+    assert info_nl.n_modules == 2 * len(lora_mod.LORA_KEYS)
+
+    # 6. Unmatched ref_factors key raises RuntimeError.
+    with TrainingSession(
+        m_h, grad_checkpoint=False, rollout_batch_size=0,
+        ref_factors={"does.not.exist": (mx.zeros((32, 2)), mx.zeros((2, 32)), 1.0)},
+    ) as sess:
+        with pytest.raises(RuntimeError, match="does.not.exist"):
+            with sess.reference():
+                pass
+
+    # 7. Default rank=None and explicit rank=8 produce identical fingerprints.
+    cfg_none = rl_mod.RLConfig(rank=None)
+    cfg_8 = rl_mod.RLConfig(rank=8)
+    fp_none = rl_ckpt.rl_fingerprint(
+        cfg_none, lora_mult=rl_mod._fingerprint_lora_mult(cfg_none),
+        model_ident={"arch": "llama"}, prompts_hash="p", rollout_batch_size=8,
+    )
+    fp_8 = rl_ckpt.rl_fingerprint(
+        cfg_8, lora_mult=rl_mod._fingerprint_lora_mult(cfg_8),
+        model_ident={"arch": "llama"}, prompts_hash="p", rollout_batch_size=8,
+    )
+    assert fp_none == fp_8
+
+    # 8. Offline preflight refusal omits --max-completion-tokens.
+    plan = rl_preflight.RLMemoryPlan(
+        family="dense", calibrated=True, n_layers=2, hidden_size=32, vocab_size=48,
+        has_softcap=False, max_total_tokens=128, micro_batch=2, grad_checkpoint=True,
+        rollout_batch_size=0, effective_kv_bits=None, working_budget=1e9,
+        base_bytes=0.5e9, lora_opt_bytes=0.1e9, head_cache_bytes=0.1e9,
+        rollout_kv_bytes=0.0, est_train_peak_bytes=0.5e9, cache_limit_bytes=0.25e9,
+        est_peak_bytes=1.45e9, exceeds_budget=True,
+    )
+    msg = rl_preflight.format_preflight_refusal(plan, can_suggest_kv_bits=False)
+    assert "--max-completion-tokens" not in msg
+
+
+@f32_exact
+def test_recording_sampler_mid_batch_eos_parity():
+    model, args = _tiny_dense(seed=0)
+    # Pick a token that the model actually generates in one row so EOS fires mid-batch.
+    probe_tok = _SimpleTok(eos_id=99)
+    with TrainingSession(model, grad_checkpoint=False, rollout_batch_size=4) as sess:
+        with sess.rollout():
+            probe_trajs, _ = rollout_batch(
+                model, probe_tok, args, [{"prompt": "hello"}, {"prompt": "world"}],
+                group_size=2, max_completion_tokens=6, rollout_batch_size=4,
+                seed=17, step=0, temperature=1.2,
+            )
+    eos_tok = int(probe_trajs[0].completion_ids[1])
+    assert any(t.completion_ids[1] != eos_tok for t in probe_trajs[1:])
+    tok = _SimpleTok(eos_id=eos_tok)
+    with TrainingSession(model, grad_checkpoint=False, rollout_batch_size=4) as sess:
+        with sess.rollout():
+            trajs, _ = rollout_batch(
+                model, tok, args, [{"prompt": "hello"}, {"prompt": "world"}],
+                group_size=2, max_completion_tokens=6, rollout_batch_size=4,
+                seed=17, step=0, temperature=1.2,
+            )
+    assert any(t.finish_reason == "stop" for t in trajs)
+    assert any(t.finish_reason == "length" for t in trajs)
+    head = head_spec_from_model(model)
+    for t in trajs:
+        if t.finish_reason == "stop":
+            assert t.completion_ids[-1] == eos_tok
+            assert t.loss_mask[-1] == 1
+        seq = mx.array([t.prompt_ids + t.completion_ids], dtype=mx.int32)
+        h = trunk_hidden(model, seq)
+        pos = mx.arange(
+            len(t.prompt_ids) - 1,
+            len(t.prompt_ids) - 1 + len(t.completion_ids),
+            dtype=mx.int32,
+        )
+        hg = gather_positions(h, pos)
+        lp, _ = chunked_token_logprobs(
+            hg, head, mx.array(t.completion_ids, dtype=mx.int32), C=4, temperature=1.2
+        )
+        mx.eval(lp)
+        gap = float(np.abs(np.array(lp) - np.array(t.rollout_logprobs, dtype=np.float32)).max())
+        assert gap < 1e-4

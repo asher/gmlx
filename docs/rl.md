@@ -265,9 +265,12 @@ reward carry no learning signal and contribute zero gradient for that step.
 
 Training rollouts run at `--temperature` (default `1.0`, any finite value
 above `0`) with no truncation so the update matches the sampled
-distribution. `gmlx rl` does not expose sampling-truncation flags, and the
-Python rollout API refuses non-positive temperature, `top_p`, `top_k`,
-`min_p`, `typical_p`, `top_n_sigma`, `p_less`, `logits_processors`, and
+distribution. `--temperature` scales rollout sampling and RLVR policy
+log-probabilities. DPO and SimPO score un-tempered (`1.0`)
+log-probabilities, and offline `--dpo-data` requires `--temperature 1.0`.
+`gmlx rl` does not expose sampling-truncation flags, and the Python rollout
+API refuses non-positive temperature, `top_p`, `top_k`, `min_p`,
+`typical_p`, `top_n_sigma`, `p_less`, `logits_processors`, and
 `thinking_budget`. Terminating stop tokens stay in training so the model
 learns when to stop, and are left out of detokenized `text` and
 `answer_text`.
@@ -307,7 +310,11 @@ gmlx rl model.gguf --prompts prompts.jsonl --reward verifier.py:score \
 ## Preference optimization (DPO and SimPO)
 
 Use `--algo dpo` or `--algo simpo` to train from `(chosen, rejected)`
-preference pairs rather than scalar verifier scores.
+preference pairs rather than scalar verifier scores. Pick RLVR when you
+have a programmatic scorer, offline DPO or SimPO when you already have
+fixed preference pairs, and online DPO or SimPO when you want live rollouts
+paired by reward instead of advantage updates. `--kl-beta` is refused on
+`dpo` and `simpo` (use `--dpo-beta` instead).
 
 Offline mode reads a JSONL file passed to `--dpo-data` (with optional
 `"split": "eval"` rows or `--eval-dpo-data`):
@@ -356,7 +363,7 @@ Training prints one line per step and one line per evaluation pass:
 | `trunc` | Fraction of completions that hit `--max-completion-tokens`. |
 | `err` | Fraction of eval items that returned a verifier error. |
 | `loss` | Policy-gradient loss for the step (zero when no group varies). |
-| `kl` | Mean KL divergence from the base model (`0.0` when `--kl-beta` is `0.0`). |
+| `kl` | Mean KL divergence from the reference policy (`0.0` when `--kl-beta` is `0.0`). |
 | `gap` | Largest rollout-vs-learner log-probability gap seen in the step. |
 | `eta` | Estimated wall time remaining, including future eval passes. |
 
@@ -367,7 +374,7 @@ Common failure patterns and what to try first:
 | `reward` stuck at one constant value and `loss=0.0000` | Every completion in each group received the same reward (zero variance). | Mix harder or easier prompts, or raise `--group-size`. |
 | High `trunc`, or `all_truncated_step=1` / `no kept trajectories` | Completions hit the cap before finishing, or were dropped by verifier errors. | Raise `--max-completion-tokens`, pass `--thinking off`, or inspect reward errors. |
 | Eval reward stalls while train reward rises | Overfitting to a small prompt set. | Add more prompts, stop earlier, or lower `--learning-rate`. |
-| `kl` rises steadily and replies lose fluency | Updates are drifting too far from the base model. | Set `--kl-beta 0.01` to `0.04` or lower `--learning-rate`. |
+| `kl` rises steadily and replies lose fluency | Updates are drifting too far from the reference policy. | Set `--kl-beta 0.01` to `0.04` or lower `--learning-rate`. |
 | `rollout_learner_gap` warning (or `--strict-gap-guard` error) | Gap exceeded 5x the step-0 baseline and 0.05. | Keep `--tis-cap 2.0`, or retry without `--kv-bits` to check drift. `--strict-gap-guard` exits without saving that step. |
 
 ## Memory and speed
@@ -456,10 +463,10 @@ from CLI flags: `overlong_handling` (`--overlong`),
 
 ## Example notebook
 
-[examples/rl/rlvr-and-dpo.ipynb](../examples/rl/rlvr-and-dpo.ipynb) walks
-through an RLVR run at `--temperature 0.9`, continuing from that adapter
-with `--init-adapter` and `--kl-beta`, offline DPO and SimPO, and checking
-drift with `gmlx kld`.
+[`examples/rl/rlvr-and-dpo.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb)
+walks through an RLVR run at `--temperature 0.9`, continuing from that
+adapter with `--init-adapter` and `--kl-beta`, offline DPO and SimPO, and
+checking drift with `gmlx kld`.
 
 ## Limitations
 
