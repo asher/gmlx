@@ -28,19 +28,38 @@ def _no_whole_load(model_path, adapter_path, *, model_kind="auto"):
     raise RuntimeError(f"a test node loads segments only, not {os.path.basename(model_path)}")
 
 
-def _serve_load(proxy):
-    """The stock load of a node that coordinates: the model through the
-    serve bridge, as the split its build publishes when it makes one."""
+def _prod_wire():
+    """Install the runtime seams ``gmlx serve`` installs, once per child
+    process: the server bridge, a ``_RuntimeProxy`` across every server
+    module holding the stock singleton, and stock ``get_cached_model`` /
+    ``unload_model_sync``."""
+    import importlib
+
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app")
+    if not hasattr(_prod_wire, "proxy"):
+        from gmlx.serve import bridge_vlm
+        from gmlx.serve.residency import _RUNTIME_MODULES, _RuntimeProxy
+
+        real = sys.modules["gmlx._vendor.mlx_vlm.server.runtime"].runtime
+        proxy = _RuntimeProxy(real)
+        for modname in _RUNTIME_MODULES:
+            mod = sys.modules.get(modname)
+            if mod is not None and getattr(mod, "runtime", None) is real:
+                setattr(mod, "runtime", proxy)
+        bridge_vlm.install_gguf_server_bridge()
+        _prod_wire.proxy = proxy
+        _prod_wire.get = app.get_cached_model
+        _prod_wire.unload = app.unload_model_sync
+    return _prod_wire
+
+
+def _serve_load(get_cached_model):
+    """The stock load of a node that coordinates: through ``gmlx serve``'s
+    real ``get_cached_model`` path."""
 
     def load(model_path, adapter_path, *, model_kind="auto"):
-        from gmlx.serve import bridge_vlm
+        get_cached_model(model_path, adapter_path, model_kind=model_kind)
 
-        model = bridge_vlm.load_serveable_model(
-            model_path, split=bridge_vlm.get_build_split())[0]
-        proxy.apc_manager = None
-        proxy.response_generator = None
-        proxy.model_cache = {"cache_key": (model_path, adapter_path, model_kind),
-                             "model_path": model_path, "model": model}
     return load
 
 
@@ -100,9 +119,13 @@ def main(argv=None) -> int:
     from gmlx.serve.residency import _ResidencyPool, _RuntimeProxy
 
     home = ClusterHome(Path(a.home))
-    proxy = _RuntimeProxy(SimpleNamespace(metrics=None))
-    pool = _ResidencyPool(proxy, _serve_load(proxy) if a.coordinate else _no_whole_load,
-                          lambda: True, int(a.budget_gb * (1 << 30)), ())
+    if a.coordinate:
+        wire = _prod_wire()
+        proxy, stock_get, unload = wire.proxy, _serve_load(wire.get), wire.unload
+    else:
+        proxy = _RuntimeProxy(SimpleNamespace(metrics=None))
+        stock_get, unload = _no_whole_load, lambda: True
+    pool = _ResidencyPool(proxy, stock_get, unload, int(a.budget_gb * (1 << 30)), ())
     lst = Listener(home, name=a.name, port=0, addresses=[LOOPBACK])
     hosting = Hosting(lst, pool, resolve_in([*([a.push_dir] if a.push_dir else []), *a.dir]))
     if a.push_dir:

@@ -552,3 +552,164 @@ def test_a_mac_whose_split_started_to_build_coordinates_it_whatever_the_ids(
     log = (tmp_path / "child.log").read_text()
     assert (f"cluster: {hi.name} coordinates a split of tiny.gguf; this Mac loads "
             "tiny.gguf as it does without a cluster") in log, log[-2000:]
+
+
+_MID_LOAD_PROBE = """
+import importlib, os, sys, threading
+from pathlib import Path
+
+import mlx.core as mx
+from fastapi.testclient import TestClient
+
+if os.environ.get("KQUANT_FORCE_CPU"):
+    mx.set_default_device(mx.cpu)
+
+from gmlx.cluster.pairing import ClusterHome
+from gmlx.cluster.prepare import Splits
+from gmlx.config import ClusterCfg, build_config
+from gmlx.serve import bridge_vlm, residency
+from gmlx.serve.patches import routes as sp_routes
+
+home_dir, whole_path, split_path = sys.argv[1], sys.argv[2], sys.argv[3]
+pkg = importlib.import_module("gmlx._vendor.mlx_vlm.server")
+app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app")
+bridge_vlm.install_gguf_server_bridge()
+residency.install_gguf_residency_pool(budget_bytes=64 * (1 << 30))
+sp_routes.install_runtime_snapshot_enrichment()
+
+cfg = build_config({
+    "cluster": {"name": "alpha"},
+    "models": {
+        "whole": {"path": whole_path, "cluster": {"split": "never"}},
+        "split": {"path": split_path, "cluster": {"split": "always", "cuts": [2]}},
+    },
+})
+bridge_vlm.register_resolved_models(cfg)
+pool = pkg._kq_residency_pool
+pool.splits = Splits(ClusterHome(Path(home_dir)), ClusterCfg(name="alpha", port=0),
+                     name="alpha")
+client = TestClient(app.app)
+entered, release = threading.Event(), threading.Event()
+orig_stock_get = pool._stock_get
+seen_env = {}
+box = {}
+
+
+def held_stock_get(model_path, adapter_path, *, model_kind="auto"):
+    if model_path == split_path:
+        seen_env["KV_BITS"] = os.environ.get("KV_BITS")
+        seen_env["MAX_KV_SIZE"] = os.environ.get("MAX_KV_SIZE")
+        entered.set()
+        assert release.wait(60), "timed out waiting to release split load"
+    return orig_stock_get(model_path, adapter_path, model_kind=model_kind)
+
+
+pool._stock_get = held_stock_get
+
+
+def load_split():
+    try:
+        app.get_cached_model("split")
+    except BaseException as err:  # noqa: BLE001 - reported to parent test
+        box["error"] = repr(err)
+    finally:
+        hold = residency._active_hold.get()
+        if hold is not None:
+            hold.release()
+            residency._active_hold.set(None)
+
+
+t = None
+try:
+    r0 = client.post(
+        "/v1/chat/completions",
+        json={"model": "whole", "messages": [{"role": "user", "content": "He"}],
+              "max_tokens": 2, "temperature": 0.0},
+    )
+    assert r0.status_code == 200, r0.text
+
+    t = threading.Thread(target=load_split, daemon=True)
+    t.start()
+    assert entered.wait(60), "split load never reached _stock_get"
+    assert seen_env == {"KV_BITS": "", "MAX_KV_SIZE": ""}, seen_env
+
+    for ep in ("/health", "/metrics", "/v1/metrics"):
+        r = client.get(ep)
+        assert r.status_code == 200, f"{ep}: {r.status_code} {r.text}"
+        if ep == "/health":
+            assert r.json()["status"] == "healthy", r.json()
+
+    r_chat = client.post(
+        "/v1/chat/completions",
+        json={"model": "whole", "messages": [{"role": "user", "content": "He"}],
+              "max_tokens": 2, "temperature": 0.0},
+    )
+    assert r_chat.status_code == 200, r_chat.text
+    assert r_chat.json()["choices"][0]["message"]["content"] is not None
+
+    release.set()
+    t.join(60)
+    assert not t.is_alive(), "split load thread did not finish"
+    assert "error" not in box, box["error"]
+    assert any(e.model_path == split_path and e.split is not None
+               for e in pool._entries.values()), "split entry was not loaded"
+finally:
+    release.set()
+    if t is not None:
+        t.join(60)
+    hold = residency._active_hold.get()
+    if hold is not None:
+        hold.release()
+        residency._active_hold.set(None)
+    pool.splits = None
+    pool.clear(ignore_retained=True)
+print("ok", flush=True)
+"""
+
+
+def test_health_metrics_and_loaded_model_serve_while_a_split_loads(
+        make_node, gguf, tmp_path):
+    """While a real split load holds the build window with split_env applied
+    in os.environ, /health, /metrics, /v1/metrics, and a request to a model
+    already in memory all succeed with 200."""
+    import shutil
+
+    whole_path = str(tmp_path / "whole.gguf")
+    split_dir = tmp_path / "split"
+    split_dir.mkdir()
+    split_path = str(split_dir / "tiny.gguf")
+    shutil.copy2(gguf[0], whole_path)
+    shutil.copy2(gguf[0], split_path)
+
+    a, b = make_node("alpha"), make_node("beta")
+    pair_both(a, b)
+    b.listener.stop()
+    b.listener = None
+    proc, port = _child(tmp_path, b.home, str(split_dir), "0")
+    try:
+        a.home.update_address(a.home.find("beta").node_id, LOOPBACK, port)
+        env = dict(
+            os.environ,
+            XDG_DATA_HOME=str(tmp_path / "coord-data"),
+            MLX_VLM_RESIDENT_TTL_DISABLE="1",
+            PYTHONPATH=os.pathsep.join(p for p in (ROOT, os.environ.get("PYTHONPATH"))
+                                       if p),
+        )
+        env.pop("GMLX_CLUSTER_LOG", None)
+        res = subprocess.run(
+            [sys.executable, "-c", _MID_LOAD_PROBE, str(a.home.path),
+             whole_path, split_path],
+            env=env, capture_output=True, text=True, timeout=180,
+        )
+        assert res.returncode == 0, (
+            f"probe failed ({res.returncode})\n"
+            f"stdout:\n{res.stdout[-2000:]}\nstderr:\n{res.stderr[-2000:]}\n"
+            f"follower:\n{(tmp_path / 'child.log').read_text()[-2000:]}"
+        )
+        assert res.stdout.strip().splitlines()[-1] == "ok"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(30)
+        proc.stdout.close()
+        proc.stdin.close()

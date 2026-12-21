@@ -1387,13 +1387,16 @@ def test_closing_the_hosting_unloads_its_segments_and_counts_no_peer_bytes(follo
 
 
 # H9: KV_BITS / KV_QUANT_SCHEME in os.environ must not skew split_env or
-# follower host._kv_rates away from fp16 KV pricing.
+# follower host._kv_rates away from fp16 KV pricing, and the blank overrides
+# split_env writes must parse as unset in generation.py instead of raising.
 
 def test_kv_bits_in_os_environ_does_not_skew_split_env_or_follower_kv_rates(
         gguf, monkeypatch):
+    from gmlx._vendor.mlx_vlm.server import generation as srv_gen
     from gmlx.cluster import host as cluster_host
     from gmlx.cluster import prepare
     from gmlx.cluster.segment import Segment
+    from gmlx.serve.residency_build import _ChatBuild
 
     path, _ident = gguf
     monkeypatch.delenv("KV_BITS", raising=False)
@@ -1405,13 +1408,22 @@ def test_kv_bits_in_os_environ_does_not_skew_split_env_or_follower_kv_rates(
     monkeypatch.setenv("KV_BITS", "4")
     monkeypatch.setenv("KV_QUANT_SCHEME", "turboquant")
     monkeypatch.setenv("MAX_KV_SIZE", "32")
+    monkeypatch.setattr(srv_gen.runtime.config, "max_kv_size", None)
 
     senv = prepare.split_env(None, None)
-    assert senv["KV_BITS"] == ""
-    assert senv["KV_QUANT_SCHEME"] == ""
-    assert senv["MAX_KV_SIZE"] == ""
     assert senv["MLX_VLM_GGUF_SPECULATIVE"] == "0"
     assert prepare.split_env({"MAX_KV_SIZE": "64"}, None)["MAX_KV_SIZE"] == "64"
+
+    # Applying split_env masks the ambient shell overrides while generation.py
+    # parses every masked key as unset instead of crashing on "" (Bugs #1/#2).
+    saved = _ChatBuild._apply_env(senv)
+    try:
+        assert srv_gen.get_quantized_kv_bits() is None
+        assert srv_gen.get_kv_quant_scheme() == srv_gen.DEFAULT_KV_QUANT_SCHEME
+        assert srv_gen.get_max_kv_size("m") is None
+        assert srv_gen.get_configured_context_limit() is None
+    finally:
+        _ChatBuild._restore_env(saved)
 
     under_env_rates = cluster_host._kv_rates(path, seg)
     assert under_env_rates == base_rates
