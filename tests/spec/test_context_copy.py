@@ -727,3 +727,56 @@ def test_copy_off_reason_names_the_cap_or_the_rollback(monkeypatch):
     assert "roll back" in cc.copy_off_reason(ns(spec_rollback_width=4))
     monkeypatch.setenv("GMLX_CONTEXT_COPY_MAX", "3")
     assert "GMLX_CONTEXT_COPY_MAX" in cc.copy_off_reason(ns())
+
+
+def test_rolling_suffix_copy_prompt_output_and_boundary():
+    from gmlx.spec.context_copy import PromptIndex, RollingSuffixCopy
+
+    prompt = list(range(100, 140))
+    # Prompt match via PromptIndex with key_len=8.
+    rc = RollingSuffixCopy(
+        PromptIndex(prompt), longest=15, key_len=8, shortest_min=4, fixed_min=True
+    )
+    rc.extend(prompt[5:13])
+    assert rc.propose(15, 15) == prompt[13:21]
+
+    # Output-only repeat (pattern never in prompt).
+    gen = list(range(500, 520))
+    rc2 = RollingSuffixCopy(
+        prompt, longest=15, key_len=6, shortest_min=4, fixed_min=True
+    )
+    rc2.extend(gen)
+    rc2.extend(gen[:6])
+    assert rc2.propose(4, 15) == gen[6:14]
+
+    # Match spanning the prompt -> generated boundary (continues seamlessly).
+    rc3 = RollingSuffixCopy(
+        prompt, longest=15, key_len=6, shortest_min=4, fixed_min=True
+    )
+    rc3.extend([900, 901, 902, 903, 904, 905, 906, 907])
+    rc3.extend(prompt[-3:] + [900, 901, 902])
+    assert rc3.propose(4, 15) == [903, 904, 905, 906, 907, 137, 138, 139]
+
+    # Respects misfire pause, sampled mode, and budget.
+    rc3.record(8, 1)
+    assert rc3.propose(4, 15) == []
+    rc_s = RollingSuffixCopy(
+        prompt, longest=15, sampled=True, key_len=6, shortest_min=4, fixed_min=True
+    )
+    rc_s.extend(prompt[:16])
+    assert len(rc_s.propose(4, 5)) == 5
+
+    # Empty/short prompt, negative ids, live-tail non-self-match, and SAMPLED_MARGIN.
+    rc_empty = RollingSuffixCopy([], longest=15, key_len=6, shortest_min=1, fixed_min=True)
+    rc_empty.extend([7] * 6)
+    assert rc_empty.propose(1, 15) == []
+    rc_empty.extend([7] * 4)
+    # Latest matching index is gpos=9 (1 token left), never the live tail (gpos=10).
+    assert rc_empty.propose(1, 15) == [7]
+    rc_neg = RollingSuffixCopy([-1, -2, -3, -4, -5, -6, 10, 11, 12, 13], longest=15, key_len=6, shortest_min=4, fixed_min=True)
+    rc_neg.extend([-1, -2, -3, -4, -5, -6])
+    assert rc_neg.propose(4, 15) == [10, 11, 12, 13, -1, -2, -3, -4]
+    rc_sm = RollingSuffixCopy(prompt, longest=15, sampled=True, key_len=6, shortest_min=4, fixed_min=True)
+    rc_sm.drafted(10, 0.05)
+    rc_sm.extend(prompt[:6])
+    assert rc_sm.propose(4, 5) == []

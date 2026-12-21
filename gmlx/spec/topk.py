@@ -37,7 +37,7 @@ def row_max_128(lp):
 
 
 def topk_ids(lp, k: int):
-    """Top-k vocab ids of each row of ``lp`` [B, V] f32, hierarchically.
+    """Top-k vocab ids of each row of ``lp`` [B, V] (f32/f16/bf16), hierarchically.
 
     ``mx.argpartition`` over a 200k vocab is a full-width sort on the GPU.
     Reshape each row to rows of ``HIER_ROW``, reduce those to their max (one

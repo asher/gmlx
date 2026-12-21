@@ -28,6 +28,20 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `gmlx rl` and `gmlx.tune.rl.train_rl` run Dr.GRPO, GRPO, and DAPO LoRA
   training on resident GGUFs with memory preflight, Python and subprocess
   verifiers, checkpoints, and eval.
+- Tree-DFlash2 best-first candidate tree verification speeds up NemoChonk
+  DFlash 2 drafting on supporting GPUs, including wide residual readout taps
+  for Flash-422B drafters.
+- Opt-in rolling suffix context copy reuses repeated runs from both the prompt
+  and generated output on MTP and Tree-DFlash2 decoding.
+
+### Changed
+
+- Mistral NemoChonk runs prefill and decode faster with chunked GDP attention,
+  fused ReLU2 epilogues, pre-attention shortcut routing overlap, quantized `q4`
+  MTP draft heads, and hybrid MXFP4 plus planar INT8 GGUF support.
+- NemoChonk streaming MoE disables fused segmented and mix gathers when expert
+  stacks stream from CPU, and switches to segmented MoE matmul from 80 pairs.
+- GPU `min_p`-only sampling uses a fused Metal Gumbel sampler.
 
 ### Fixed
 

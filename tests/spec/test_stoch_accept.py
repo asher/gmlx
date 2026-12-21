@@ -591,6 +591,21 @@ def test_annotated_sampler_uses_cand_walk_with_no_full_vocab_sort(v, monkeypatch
     ref_p = np.array(_pq_probs(logits, 1.0, 20, 0.95, min_p=0.02))
     np.testing.assert_allclose(got_p, ref_p, atol=1e-5)
 
+    for dt in (mx.bfloat16, mx.float16):
+        lh = logits.astype(dt)
+        ids_h, pc_h = sp._pq_cand(lh, 1.0, 20, 1.0, min_p=0.02)
+        got_h = np.array(
+            mx.put_along_axis(mx.zeros((4, v), dtype=mx.float32), ids_h, pc_h, axis=-1)
+        )
+        ref_h = np.array(_pq_probs(lh.astype(mx.float32), 1.0, 20, 1.0, min_p=0.02))
+        # Exact tie-breaks at rank k in half precision can swap equal-logit ids.
+        np.testing.assert_allclose(np.sort(got_h, axis=-1), np.sort(ref_h, axis=-1), atol=1e-5)
+        lh_np = np.array(lh.astype(mx.float32))
+        for r in range(4):
+            diff = np.where(np.abs(got_h[r] - ref_h[r]) > 1e-5)[0]
+            if len(diff):
+                assert len(set(lh_np[r, diff].tolist())) == 1
+
     # Exact parity on deterministic typical acceptance + seeded random walk.
     orig_cand = sp._stoch_walk_graph_cand
     for te in (0.0, 0.05):
