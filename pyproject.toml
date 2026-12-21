@@ -305,6 +305,7 @@ include = [
     "gmlx/systemone/engine.py",
     "gmlx/tui/chat.py",
     "gmlx/tune/gdn.py",
+    "gmlx/tune/init_adapter.py",
     "gmlx/tune/kquant_lora.py",
     "gmlx/tune/lora.py",
     "gmlx/tune/session.py",

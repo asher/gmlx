@@ -18,10 +18,13 @@ See [CLI reference](cli.md#gmlx-rl) for the full flag table.
 - [Prompts and thinking models](#prompts-and-thinking-models)
 - [Writing a verifier](#writing-a-verifier)
 - [Choosing an algorithm and training settings](#choosing-an-algorithm-and-training-settings)
+- [Continuing from an SFT adapter](#continuing-from-an-sft-adapter)
+- [Preference optimization (DPO and SimPO)](#preference-optimization-dpo-and-simpo)
 - [Reading the log and fixing a stuck run](#reading-the-log-and-fixing-a-stuck-run)
 - [Memory and speed](#memory-and-speed)
 - [Checkpoints, resume and stopping early](#checkpoints-resume-and-stopping-early)
 - [Python API](#python-api)
+- [Example notebook](#example-notebook)
 - [Limitations](#limitations)
 
 ## Quickstart
@@ -226,9 +229,10 @@ reward carry no learning signal and contribute zero gradient for that step.
 ### Stability and rollout reuse
 
 - `--kl-beta` (default `0.0`): adds a Schulman k3 KL penalty against the
-  frozen base model. Leaving it at `0.0` skips the reference pass for faster
-  steps. Turn it on at `0.01` to `0.04` if fluency drops, boilerplate repeats,
-  or `gmlx kld` climbs too far.
+  frozen reference policy (the base model, or `--init-adapter` when set).
+  Leaving it at `0.0` skips the reference pass for faster steps. Turn it
+  on at `0.01` to `0.04` if fluency drops, boilerplate repeats, or
+  `gmlx kld` climbs too far.
 - `--mu-steps` (default `1`): `1` runs strictly on-policy, one update per
   rollout batch. Raising it to `2` through `4` reuses each batch to get
   more updates per rollout and turns on asymmetric ratio clipping to
@@ -259,16 +263,82 @@ reward carry no learning signal and contribute zero gradient for that step.
 
 ### Sampling and evaluation rules
 
-Training rollouts run strictly at temperature `1.0` with no truncation so
-the update matches the sampled distribution. `gmlx rl` does not expose
-sampling-truncation flags, and the Python rollout API refuses
-`temperature != 1.0`, `top_p`, `top_k`, `min_p`, `typical_p`,
-`top_n_sigma`, `p_less`, `logits_processors`, and `thinking_budget`.
-Terminating stop tokens stay in training so the model learns when to stop,
-and are left out of detokenized `text` and `answer_text`.
+Training rollouts run at `--temperature` (default `1.0`, any finite value
+above `0`) with no truncation so the update matches the sampled
+distribution. `gmlx rl` does not expose sampling-truncation flags, and the
+Python rollout API refuses non-positive temperature, `top_p`, `top_k`,
+`min_p`, `typical_p`, `top_n_sigma`, `p_less`, `logits_processors`, and
+`thinking_budget`. Terminating stop tokens stay in training so the model
+learns when to stop, and are left out of detokenized `text` and
+`answer_text`.
 
 Held-out prompts from `--eval-prompts` (or `"split": "eval"` rows) run
 greedily at step 0, every `--eval-every` steps, and at the end of training.
+
+## Continuing from an SFT adapter
+
+Pass `--init-adapter path/to/sft.gguf` to start RLVR or DPO from an
+existing GGUF LoRA adapter instead of the raw base model. The starting
+adapter initializes the trainable weights and stays frozen in memory as
+the reference policy for `--kl-beta` and `--algo dpo`.
+
+```sh
+gmlx rl model.gguf --prompts prompts.jsonl --reward verifier.py:score \
+    --init-adapter sft-lora.gguf --kl-beta 0.02 --adapter-out rl-lora.gguf
+```
+
+- Covered layers keep their rank and scale from `--init-adapter`. Newly
+  added layers in the RL target set start at zero using `--rank` (or the
+  starting adapter's most common rank when `--rank` is omitted). When a
+  merged pair has only one trained sibling and the other sibling is
+  targeted, the untrained sibling inherits the trained sibling's rank.
+- If you pass `--rank`, `--lora-alpha`, `--scale`, or `--rslora` that
+  conflicts with the starting adapter, training refuses before step 0.
+  Pass `--rescale-init-scale` to rescale the starting `lora_b` weights
+  when you want to change the scale without changing initial outputs.
+- Merged shared-input pairs from llama.cpp (such as `ssm_beta_alpha` and
+  `attn_qkv_gate`) are unstacked automatically so re-export keeps their
+  rank stable. Mixed-rank exports rescale each tensor against the file's
+  single `adapter.lora.alpha`.
+- On `--resume`, gmlx checks the starting adapter's size and full SHA-256
+  before loading the model, and keeps the starting adapter as the frozen
+  reference after restoring the checkpoint.
+
+## Preference optimization (DPO and SimPO)
+
+Use `--algo dpo` or `--algo simpo` to train from `(chosen, rejected)`
+preference pairs rather than scalar verifier scores.
+
+Offline mode reads a JSONL file passed to `--dpo-data` (with optional
+`"split": "eval"` rows or `--eval-dpo-data`):
+
+```json
+{"prompt": "Explain binary search briefly.", "chosen": "Halve a sorted array until found.", "rejected": "Scan every item one by one."}
+{"prompt": "Capital of Japan?", "chosen": "Tokyo.", "rejected": "Many cities exist in Japan.", "split": "eval"}
+```
+
+```sh
+gmlx rl model.gguf --algo dpo --dpo-data pairs.jsonl \
+    --init-adapter sft-lora.gguf --dpo-beta 0.1 --adapter-out dpo-lora.gguf
+gmlx rl model.gguf --algo simpo --dpo-data pairs.jsonl \
+    --dpo-beta 2.0 --simpo-gamma 0.5 --adapter-out simpo-lora.gguf
+```
+
+Online mode passes `--prompts` with `--reward` or `--reward-cmd` (and
+`--group-size` of at least `2`), samples completions each step, and pairs
+the highest-scoring reply against the lowest-scoring reply in each group
+that varies.
+
+- `dpo` compares chosen and rejected log-probabilities against the frozen
+  reference policy (`--init-adapter`, or the base model when omitted)
+  using `--dpo-beta` (default `0.1`).
+- `simpo` skips the reference forward pass completely and uses
+  length-normalized log-probabilities with `--dpo-beta` and target margin
+  `--simpo-gamma` (default `0.5`).
+- `--dpo-data` cannot be combined with `--prompts`, `--reward`, or
+  `--reward-cmd`. Offline `chosen` and `rejected` strings are tokenized
+  without appending an end-of-sequence token. Preference step logs print
+  `loss`, `acc` (fraction of pairs with positive margin), and `margin`.
 
 ## Reading the log and fixing a stuck run
 
@@ -340,11 +410,13 @@ state so an old run is never overwritten by accident. Pass `--resume` to
 continue from `<ckpt-dir>/last`. On resume, gmlx checks the saved
 fingerprint before starting a reward worker or loading the model. It
 matches the model identity (architecture, total size, and the leading
-64 KiB of each shard), training prompts, `--reward-cmd`, `--steps`, and
-core training and optimizer settings. Changes to `--eval-prompts`,
-`--reward`, `--eval-every`, `--save-every`, `--grad-checkpoint`, `--chunk`,
-`--cache-limit-gb`, `--force`, `--strict-gap-guard`, `--reward-timeout`, or
-`--adapter-out` are not fingerprinted.
+64 KiB of each shard), `--init-adapter` (size and full SHA-256), training
+prompts or `--dpo-data`, `--reward-cmd`, `--steps`, `--temperature`,
+`--dpo-beta`, `--simpo-gamma`, and core training and optimizer settings.
+Changes to `--eval-prompts`, `--eval-dpo-data`, `--reward`, `--eval-every`,
+`--save-every`, `--grad-checkpoint`, `--chunk`, `--cache-limit-gb`,
+`--force`, `--strict-gap-guard`, `--reward-timeout`, or `--adapter-out` are
+not fingerprinted.
 
 In `gmlx rl`, pressing Ctrl-C once finishes the current step, saves a
 checkpoint if enabled, writes the exported adapter atomically to
@@ -375,10 +447,19 @@ out_path, n_modules = train_rl(
 
 In the Python API, `RLConfig.ckpt_dir` defaults to `None` (no checkpoints
 unless you set a directory). In the `gmlx rl` CLI, `--ckpt-dir` defaults to
-`./rl-ckpt`, and `--no-ckpt` turns checkpoints off. Three field names
-differ from CLI flags: `overlong_handling` (`--overlong`),
-`apply_chat_template=False` (`--no-chat-template`), and `tis_cap=None`
-(`--tis-cap 0`).
+`./rl-ckpt`, and `--no-ckpt` turns checkpoints off. Several names differ
+from CLI flags: `overlong_handling` (`--overlong`),
+`apply_chat_template=False` (`--no-chat-template`), `tis_cap=None`
+(`--tis-cap 0`), `dpo_pairs` (`--dpo-data`), `eval_dpo_pairs`
+(`--eval-dpo-data`), `reward_fn` (`--reward`), and `out_path`
+(`--adapter-out`).
+
+## Example notebook
+
+[examples/rl/rlvr-and-dpo.ipynb](../examples/rl/rlvr-and-dpo.ipynb) walks
+through an RLVR run at `--temperature 0.9`, continuing from that adapter
+with `--init-adapter` and `--kl-beta`, offline DPO and SimPO, and checking
+drift with `gmlx kld`.
 
 ## Limitations
 
@@ -386,6 +467,8 @@ differ from CLI flags: `overlong_handling` (`--overlong`),
   not supported for RL training.
 - Output head weights (`lm_head`, `output.weight`) and tied output
   embeddings cannot be adapted.
+- `--init-adapter` continue mode refuses `token_embd`, output head, and
+  3D expert LoRA pairs.
 - Architectures that do not support activation checkpointing (Kimi K3,
   DeepSeek-V4.1, Inkling 2, Hy4, Hy4-flash, and NemoChonk) are refused,
   even with `--no-grad-checkpoint`.

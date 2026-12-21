@@ -63,10 +63,10 @@ def load_reward_callable(spec: str) -> Callable[..., float]:
     return fn
 
 
-def _read_jsonl(path: str) -> list[dict[str, Any]]:
+def _read_jsonl(path: str, *, label: str = "prompts") -> list[dict[str, Any]]:
     expanded = os.path.expanduser(path)
     if not os.path.isfile(expanded):
-        raise ValueError(f"prompts file not found: {path}")
+        raise ValueError(f"{label} file not found: {path}")
     rows: list[dict[str, Any]] = []
     with open(expanded, encoding="utf-8") as f:
         for lineno, line in enumerate(f, 1):
@@ -150,6 +150,57 @@ def validate_prompt_items(
             raise ValueError(
                 f"prompt row {idx}: prompt row must contain 'messages' or 'prompt'"
             )
+
+
+def load_dpo_pairs_jsonl(
+    path: str, eval_path: str | None = None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load training and held-out eval preference pairs from JSONL.
+
+    Rows in ``path`` with ``"split": "eval"`` go to the eval list; other rows
+    (missing ``split`` or ``"split": "train"``) go to the train list. When
+    ``eval_path`` is provided, its rows are appended to the eval list.
+    """
+    train_rows: list[dict[str, Any]] = []
+    eval_rows: list[dict[str, Any]] = []
+    for row in _read_jsonl(path, label="preference pairs"):
+        split = row.get("split")
+        if split == "eval":
+            eval_rows.append(row)
+        elif split in (None, "train"):
+            train_rows.append(row)
+        else:
+            raise ValueError(
+                f"{path}: unsupported split {split!r}; expected 'train' or 'eval'"
+            )
+    if eval_path is not None:
+        eval_rows.extend(_read_jsonl(eval_path, label="preference pairs"))
+    if not train_rows:
+        raise ValueError(f"{path}: no training preference pairs found")
+    return train_rows, eval_rows
+
+
+def validate_dpo_pair_items(
+    pairs: Sequence[dict[str, Any]],
+    *,
+    system_prompt: str | None = None,
+    thinking: str | None = None,
+    apply_chat_template: bool = True,
+) -> None:
+    """Validate preference pair schema (prompt plus chosen/rejected text)."""
+    validate_prompt_items(
+        pairs,
+        system_prompt=system_prompt,
+        thinking=thinking,
+        apply_chat_template=apply_chat_template,
+    )
+    for idx, item in enumerate(pairs):
+        for field in ("chosen", "rejected"):
+            val = item.get(field)
+            if not isinstance(val, str) or not val:
+                raise ValueError(
+                    f"preference pair {idx}: {field!r} must be a non-empty string"
+                )
 
 
 class RewardWorker:

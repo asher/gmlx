@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections import Counter
 from collections.abc import Iterable
 
 from gmlx.load.adapter import adapter_tensor_names, save_lora_adapter
@@ -186,6 +187,34 @@ def _selected(path: str, keys: Iterable[str] | None) -> bool:
     return any(path == k or path.endswith("." + k) for k in keys)
 
 
+def lora_modules_with_meta(model, keys: Iterable[str] | None = None) -> list:
+    """Trained LoRA factors with per-module ``(rank, scale)`` metadata, as
+    ``(module_path, a, b, rank, scale)`` sorted by path in GGUF orientation."""
+    from mlx.utils import tree_flatten
+
+    params = dict(tree_flatten(model.trainable_parameters()))
+    a_by, b_by = {}, {}
+    for key, arr in params.items():
+        if key.endswith(_A):
+            a_by[key[: -len(_A)]] = arr
+        elif key.endswith(_B):
+            b_by[key[: -len(_B)]] = arr
+    mod_by_path = dict(model.named_modules())
+    paths = sorted(mp for mp in set(a_by) & set(b_by) if _selected(mp, keys))
+    out = []
+    for mp in paths:
+        a, b = a_by[mp], b_by[mp]
+        if a.ndim != 2 or b.ndim != 2:
+            raise ValueError(
+                f"the LoRA factors of {mp} have {a.ndim} and {b.ndim} axes, a GGUF "
+                "adapter holds matrices only (stacked expert factors cannot be exported)"
+            )
+        mod = mod_by_path.get(mp)
+        scale_t = float(getattr(mod, "scale", 1.0))
+        out.append((mp, a.T, b.T, int(a.shape[1]), scale_t))
+    return out
+
+
 def lora_modules_to_gguf(model, keys: Iterable[str] | None = None) -> list:
     """Trained LoRA factors from an mlx-lm-adapted model, in GGUF/PEFT
     orientation, as ``(module_path, a, b)`` sorted by path.
@@ -197,21 +226,7 @@ def lora_modules_to_gguf(model, keys: Iterable[str] | None = None) -> list:
     delta exactly. ``keys`` keeps only the module paths ending in one of
     the given dotted suffixes, which is how a MoE student's expert stacks
     stay out of an adapter meant for its dense projections."""
-    from mlx.utils import tree_flatten
-
-    params = dict(tree_flatten(model.trainable_parameters()))
-    a_by, b_by = {}, {}
-    for key, arr in params.items():
-        if key.endswith(_A):
-            a_by[key[: -len(_A)]] = arr
-        elif key.endswith(_B):
-            b_by[key[: -len(_B)]] = arr
-    paths = sorted(mp for mp in set(a_by) & set(b_by) if _selected(mp, keys))
-    for mp in paths:
-        if a_by[mp].ndim != 2 or b_by[mp].ndim != 2:
-            raise ValueError(f"the LoRA factors of {mp} have {a_by[mp].ndim} and {b_by[mp].ndim} axes, a GGUF "
-                             "adapter holds matrices only (stacked expert factors cannot be exported)")
-    return [(mp, a_by[mp].T, b_by[mp].T) for mp in paths]
+    return [(mp, a, b) for mp, a, b, _r, _s in lora_modules_with_meta(model, keys)]
 
 
 def adapter_refusals(model, *, base_arch: str, base_names,
@@ -225,25 +240,58 @@ def adapter_refusals(model, *, base_arch: str, base_names,
 
 
 def save_trained_adapter(model, config, *, base_arch: str, out_path: str,
-                         scale: float, rank: int | None = None,
+                         scale: float | None = None, rank: int | None = None,
                          keys: Iterable[str] | None = None,
                          base_names=None) -> int:
     """Write a model's trained LoRA layers as a llama.cpp GGUF adapter.
-    ``alpha`` is stored as ``scale * rank`` so the loader's ``alpha / rank``
-    recomputes the trained ``scale``; the rank is the factors' own, and a
-    ``rank`` given that differs from it is refused. A multimodal wrapper
-    is read at its ``language_model``, so the module paths match the text
-    base the adapter loads onto. ``base_names``, the base GGUF's tensor
-    names, key each pair to the tensor that loads into its module, which
-    every architecture the loader reads needs and gguf-py covers only for
-    its own. Returns the module count."""
-    modules = lora_modules_to_gguf(getattr(model, "language_model", model), keys)
-    if not modules:
+    When every module shares one ``(rank, scale)`` and ``scale`` is given,
+    ``alpha`` is stored as ``scale * rank`` with no factor rescaling. When
+    modules differ in rank or ``scale * rank`` (or ``scale`` is None), the
+    modal ``(rank, scale)`` sets ``alpha_file`` and each tensor's ``b`` is
+    rescaled by ``(s_t * r_t) / alpha_file``. A multimodal wrapper is read
+    at its ``language_model``, so module paths match the text base.
+    Returns the module count."""
+    import mlx.core as mx
+
+    meta_mods = lora_modules_with_meta(getattr(model, "language_model", model), keys)
+    if not meta_mods:
         raise ValueError("model has no trained LoRA layers to save")
-    trained = int(modules[0][1].shape[0])
-    if rank is not None and int(rank) != trained:
-        raise ValueError(f"rank {rank} differs from the trained factors' rank {trained}")
-    rank = trained
+    distinct_rs = {(r_t, s_t) for _mp, _a, _b, r_t, s_t in meta_mods}
+    distinct_ranks = {r_t for _mp, _a, _b, r_t, _s in meta_mods}
+    if rank is not None:
+        if len(distinct_ranks) > 1:
+            raise ValueError(
+                f"rank {rank} cannot match mixed-rank adapter with ranks "
+                f"{sorted(distinct_ranks)}"
+            )
+        trained = next(iter(distinct_ranks))
+        if int(rank) != trained:
+            raise ValueError(f"rank {rank} differs from the trained factors' rank {trained}")
+
+    if len(distinct_rs) == 1 and scale is not None:
+        trained = meta_mods[0][3]
+        alpha_file = float(scale) * int(trained)
+        modules = [(mp, a, b) for mp, a, b, _r, _s in meta_mods]
+    else:
+        counts = Counter((r_t, s_t) for _mp, _a, _b, r_t, s_t in meta_mods)
+        first_path: dict[tuple[int, float], str] = {}
+        for mp, _a, _b, r_t, s_t in meta_mods:
+            first_path.setdefault((r_t, s_t), mp)
+        r_ref, s_ref = min(
+            counts,
+            key=lambda rs: (-counts[rs], rs[0], first_path[rs]),
+        )
+        alpha_file = float(s_ref) * float(r_ref)
+        if not (math.isfinite(alpha_file) and alpha_file > 0.0):
+            raise ValueError(
+                f"exported adapter alpha must be finite and > 0, got {alpha_file}"
+            )
+        modules = []
+        for mp, a, b, r_t, s_t in meta_mods:
+            factor = (float(s_t) * float(r_t)) / alpha_file
+            b_exp = b if math.isclose(factor, 1.0, rel_tol=0.0, abs_tol=1e-12) else b.astype(mx.float32) * factor
+            modules.append((mp, a, b_exp))
+
     cfg = config.get("text_config", config)
     n_head = cfg["num_attention_heads"]
     n_head_kv = cfg.get("num_key_value_heads", n_head)
@@ -254,7 +302,7 @@ def save_trained_adapter(model, config, *, base_arch: str, out_path: str,
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     try:
         n = save_lora_adapter(
-            tmp, modules, alpha=float(scale) * int(rank), base_arch=base_arch,
+            tmp, modules, alpha=alpha_file, base_arch=base_arch,
             n_head=n_head, n_head_kv=n_head_kv, n_layers=n_layers, base_names=base_names)
         fd = os.open(tmp, os.O_RDONLY)
         try:

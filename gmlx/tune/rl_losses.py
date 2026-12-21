@@ -13,8 +13,27 @@ import mlx.core as mx
 if TYPE_CHECKING:
     from gmlx.gen.rollout import RolloutTrajectory
 
-_SUPPORTED_ALGOS = ("dr_grpo", "grpo", "dapo")
+_SUPPORTED_ALGOS = ("dr_grpo", "grpo", "dapo", "dpo", "simpo")
 _EPS = 1e-8
+
+
+@dataclass
+class PreferencePair:
+    prompt_ids: list[int]
+    chosen_ids: list[int]
+    rejected_ids: list[int]
+
+
+@dataclass
+class PairMicroBatch:
+    pair_indices: list[int]
+    input_ids: mx.array
+    positions: mx.array
+    next_ids: mx.array
+    chosen_slices: list[tuple[int, int]]
+    rejected_slices: list[tuple[int, int]]
+    chosen_lens: list[int]
+    rejected_lens: list[int]
 
 
 @dataclass
@@ -413,3 +432,214 @@ def build_microbatches(
             )
         )
     return batches
+
+
+def build_pair_microbatches(
+    pairs: Sequence[PreferencePair],
+    *,
+    micro_batch: int = 1,
+    pad_token_id: int = 0,
+) -> list[PairMicroBatch]:
+    """Pack ``(chosen, rejected)`` preference pairs into right-padded micro-batches.
+
+    Each pair contributes two rows (chosen then rejected), so a micro-batch of
+    ``k`` pairs produces ``input_ids`` of shape ``[2 * k, T]``. Flat positions
+    use stride ``T - 1`` matching ``gather_positions``.
+    """
+    if micro_batch < 1:
+        raise ValueError(f"micro_batch must be >= 1, got {micro_batch}")
+    batches: list[PairMicroBatch] = []
+    for s in range(0, len(pairs), micro_batch):
+        pair_idxs = list(range(s, min(s + micro_batch, len(pairs))))
+        seqs: list[list[int]] = []
+        for idx in pair_idxs:
+            p = pairs[idx]
+            if len(p.prompt_ids) < 1:
+                raise ValueError(
+                    f"pair {idx} has empty prompt_ids; at least 1 prompt token is required"
+                )
+            if len(p.chosen_ids) < 1 or len(p.rejected_ids) < 1:
+                raise ValueError(
+                    f"pair {idx} must have non-empty chosen_ids and rejected_ids"
+                )
+            seqs.append(list(p.prompt_ids) + list(p.chosen_ids))
+            seqs.append(list(p.prompt_ids) + list(p.rejected_ids))
+        t_max = max(len(seq) for seq in seqs)
+        stride = t_max - 1
+        rows: list[list[int]] = []
+        positions: list[int] = []
+        next_ids: list[int] = []
+        chosen_slices: list[tuple[int, int]] = []
+        rejected_slices: list[tuple[int, int]] = []
+        chosen_lens: list[int] = []
+        rejected_lens: list[int] = []
+        for b_pair, idx in enumerate(pair_idxs):
+            p = pairs[idx]
+            p_len = len(p.prompt_ids)
+            for is_chosen, comp in ((True, p.chosen_ids), (False, p.rejected_ids)):
+                b = 2 * b_pair + (0 if is_chosen else 1)
+                seq = seqs[b]
+                if len(seq) < t_max:
+                    seq = seq + [pad_token_id] * (t_max - len(seq))
+                rows.append(seq)
+                start = len(positions)
+                for k, tok in enumerate(comp):
+                    positions.append(b * stride + (p_len - 1 + k))
+                    next_ids.append(int(tok))
+                end = len(positions)
+                if is_chosen:
+                    chosen_slices.append((start, end))
+                    chosen_lens.append(len(comp))
+                else:
+                    rejected_slices.append((start, end))
+                    rejected_lens.append(len(comp))
+        batches.append(
+            PairMicroBatch(
+                pair_indices=pair_idxs,
+                input_ids=mx.array(rows, dtype=mx.int32),
+                positions=mx.array(positions, dtype=mx.int32),
+                next_ids=mx.array(next_ids, dtype=mx.int32),
+                chosen_slices=chosen_slices,
+                rejected_slices=rejected_slices,
+                chosen_lens=chosen_lens,
+                rejected_lens=rejected_lens,
+            )
+        )
+    return batches
+
+
+def dpo_loss(
+    logp: mx.array,
+    *,
+    ref_logp: mx.array,
+    chosen_slices: Sequence[tuple[int, int]],
+    rejected_slices: Sequence[tuple[int, int]],
+    n_pairs: int,
+    beta: float = 0.1,
+) -> mx.array:
+    """DPO loss summed over this micro-batch and divided by global ``n_pairs``."""
+    logp_f = logp.astype(mx.float32)
+    ref_f = mx.stop_gradient(ref_logp.astype(mx.float32))
+    beta_f = float(beta)
+    zero = mx.array(0.0, dtype=mx.float32)
+    total = zero
+    for (cw0, cw1), (cl0, cl1) in zip(chosen_slices, rejected_slices):
+        dw = mx.sum(logp_f[cw0:cw1]) - mx.sum(ref_f[cw0:cw1])
+        dl = mx.sum(logp_f[cl0:cl1]) - mx.sum(ref_f[cl0:cl1])
+        total = total + mx.logaddexp(zero, -beta_f * (dw - dl))
+    return total / float(max(n_pairs, 1))
+
+
+def simpo_loss(
+    logp: mx.array,
+    *,
+    chosen_slices: Sequence[tuple[int, int]],
+    rejected_slices: Sequence[tuple[int, int]],
+    n_pairs: int,
+    beta: float = 0.1,
+    gamma: float = 0.5,
+) -> mx.array:
+    """SimPO loss summed over this micro-batch and divided by global ``n_pairs``."""
+    logp_f = logp.astype(mx.float32)
+    beta_f = float(beta)
+    gamma_f = float(gamma)
+    zero = mx.array(0.0, dtype=mx.float32)
+    total = zero
+    for (cw0, cw1), (cl0, cl1) in zip(chosen_slices, rejected_slices):
+        avg_w = mx.sum(logp_f[cw0:cw1]) / float(max(cw1 - cw0, 1))
+        avg_l = mx.sum(logp_f[cl0:cl1]) / float(max(cl1 - cl0, 1))
+        margin = beta_f * (avg_w - avg_l) - gamma_f
+        total = total + mx.logaddexp(zero, -margin)
+    return total / float(max(n_pairs, 1))
+
+
+def preference_batch_stats(
+    logp: mx.array,
+    *,
+    chosen_slices: Sequence[tuple[int, int]],
+    rejected_slices: Sequence[tuple[int, int]],
+    n_pairs: int,
+    algo: str,
+    beta: float = 0.1,
+    gamma: float = 0.5,
+    ref_logp: mx.array | None = None,
+) -> tuple[float, int, float, int]:
+    """Return ``(loss_contrib, n_correct, margin_sum, n_pairs_in_mb)``."""
+    mb_n = len(chosen_slices)
+    if mb_n == 0:
+        return 0.0, 0, 0.0, 0
+    logp_f = logp.astype(mx.float32)
+    ref_f = ref_logp.astype(mx.float32) if ref_logp is not None else None
+    beta_f = float(beta)
+    gamma_f = float(gamma)
+    zero = mx.array(0.0, dtype=mx.float32)
+    loss_acc = zero
+    margin_acc = zero
+    correct_acc = mx.array(0, dtype=mx.int32)
+    for (cw0, cw1), (cl0, cl1) in zip(chosen_slices, rejected_slices):
+        if algo == "dpo":
+            if ref_f is None:
+                raise ValueError("dpo stats require ref_logp")
+            dw = mx.sum(logp_f[cw0:cw1]) - mx.sum(ref_f[cw0:cw1])
+            dl = mx.sum(logp_f[cl0:cl1]) - mx.sum(ref_f[cl0:cl1])
+            raw_margin = beta_f * (dw - dl)
+            eff_margin = raw_margin
+        elif algo == "simpo":
+            avg_w = mx.sum(logp_f[cw0:cw1]) / float(max(cw1 - cw0, 1))
+            avg_l = mx.sum(logp_f[cl0:cl1]) / float(max(cl1 - cl0, 1))
+            raw_margin = beta_f * (avg_w - avg_l)
+            eff_margin = raw_margin - gamma_f
+        else:
+            raise ValueError(f"unsupported preference algo {algo!r}")
+        loss_acc = loss_acc + mx.logaddexp(zero, -eff_margin)
+        margin_acc = margin_acc + raw_margin
+        correct_acc = correct_acc + (raw_margin > 0.0).astype(mx.int32)
+    loss_contrib = loss_acc / float(max(n_pairs, 1))
+    mx.eval(loss_contrib, correct_acc, margin_acc)
+    return (
+        float(loss_contrib.item()),
+        int(correct_acc.item()),
+        float(margin_acc.item()),
+        mb_n,
+    )
+
+
+def select_online_pairs(
+    trajs: Sequence[RolloutTrajectory],
+    rewards: Sequence[float],
+    kept: Sequence[bool],
+    group_ids: Sequence[int],
+) -> tuple[list[PreferencePair], float]:
+    """Select ``(best, worst)`` preference pairs per non-constant prompt group."""
+    groups: dict[int, list[int]] = defaultdict(list)
+    for i, gid in enumerate(group_ids):
+        groups[gid].append(i)
+    pairs: list[PreferencePair] = []
+    zero_var = 0
+    active = 0
+    for members in groups.values():
+        s_g = [
+            i
+            for i in members
+            if kept[i] and trajs[i].completion_ids and any(trajs[i].loss_mask)
+        ]
+        if not s_g:
+            continue
+        active += 1
+        if len(s_g) < 2:
+            zero_var += 1
+            continue
+        best = max(s_g, key=lambda i: float(rewards[i]))
+        worst = min(s_g, key=lambda i: float(rewards[i]))
+        if float(rewards[best]) == float(rewards[worst]):
+            zero_var += 1
+            continue
+        pairs.append(
+            PreferencePair(
+                prompt_ids=list(trajs[best].prompt_ids),
+                chosen_ids=list(trajs[best].completion_ids),
+                rejected_ids=list(trajs[worst].completion_ids),
+            )
+        )
+    zero_var_frac = float(zero_var) / float(active) if active > 0 else 1.0
+    return pairs, zero_var_frac

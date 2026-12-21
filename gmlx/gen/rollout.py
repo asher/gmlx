@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import math
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -18,7 +19,7 @@ import mlx.core as mx
 
 from gmlx._vendor.mlx_vlm.generate.ar import BatchGenerator
 from gmlx.gen.generation import encode_prompt
-from gmlx.gen.sampling import PositionedSampler
+from gmlx.gen.sampling import PositionedSampler, RecordingPositionedSampler
 from gmlx.models.vlm_text_only import (
     Model as TextOnlyModel,
     _as_dict,
@@ -81,9 +82,10 @@ def validate_rollout_sampling(
     """Refuse every biased or unsupported sampler knob on training rollouts."""
     if greedy:
         return
-    if float(temperature) != 1.0:
+    temp_f = float(temperature)
+    if not (math.isfinite(temp_f) and temp_f > 0.0):
         raise ValueError(
-            f"training rollouts require temperature=1.0, got {temperature}"
+            f"training rollouts require finite temperature > 0, got {temperature}"
         )
     if float(top_p) != 1.0:
         raise ValueError(
@@ -251,13 +253,22 @@ def rollout_batch(
         wrapped = model
 
     processor = make_text_processor(tokenizer)
-    sampler = (
-        None
-        if greedy
-        else PositionedSampler(
+    temp_f = float(temperature)
+    use_recorder = (not greedy) and temp_f != 1.0
+    sampler: PositionedSampler | None
+    if greedy:
+        sampler = None
+        sampler_key: tuple[Any, ...] = GREEDY_KEY
+    elif use_recorder:
+        sampler = RecordingPositionedSampler(
+            temperature=temp_f, top_p=1.0, top_k=0, min_p=0.0, seed=seed
+        )
+        sampler_key = ("rl_t", temp_f)
+    else:
+        sampler = PositionedSampler(
             temperature=1.0, top_p=1.0, top_k=0, min_p=0.0, seed=seed
         )
-    )
+        sampler_key = RL_SAMPLER_KEY
     lm = wrapped.language_model
     gen: BatchGenerator | None = BatchGenerator(
         lm,
@@ -267,7 +278,7 @@ def rollout_batch(
         completion_batch_size=batch_size,
         prefill_batch_size=1,
         kv_bits=kv_bits,
-        compute_logprobs=not greedy,
+        compute_logprobs=(not greedy) and (not use_recorder),
         top_logprobs_k=0,
         apc_manager=None,
         greedy_sampling=greedy,
@@ -307,9 +318,9 @@ def rollout_batch(
                     row_settings.append(
                         RowSettings(
                             sampler=sampler,
-                            key=RL_SAMPLER_KEY,
+                            key=sampler_key,
                             seed=row_seed(seed, step, p_idx, s_idx),
-                            logprobs=True,
+                            logprobs=not use_recorder,
                         )
                     )
 
@@ -354,15 +365,26 @@ def rollout_batch(
             for r in gen_resps:
                 uid = int(r.uid)
                 tok = int(r.token)
-                if not greedy and r.token_logprob is None:
-                    raise RuntimeError(
-                        f"missing token_logprob for uid={uid} during training rollout"
-                    )
+                tok_idx = len(comp_ids[uid])
+                if not greedy and use_recorder:
+                    assert isinstance(sampler, RecordingPositionedSampler)
+                    lp_arr = sampler.recorded_logprobs.pop((uid, tok_idx), None)
+                    if lp_arr is None:
+                        raise RuntimeError(
+                            f"missing recorded logprob for uid={uid}, pos={tok_idx}"
+                        )
+                    tok_lp = float(lp_arr.item())
+                elif not greedy:
+                    if r.token_logprob is None:
+                        raise RuntimeError(
+                            f"missing token_logprob for uid={uid} during training rollout"
+                        )
+                    tok_lp = float(r.token_logprob)
+                else:
+                    tok_lp = 0.0
                 comp_ids[uid].append(tok)
                 loss_masks[uid].append(1)
-                logprobs[uid].append(
-                    0.0 if greedy else float(r.token_logprob)
-                )
+                logprobs[uid].append(tok_lp)
                 if r.finish_reason != "stop":
                     detoks[uid].add_token(tok)
                 if r.finish_reason is not None:
@@ -399,6 +421,8 @@ def rollout_batch(
                 )
         return results, stats
     finally:
+        if isinstance(sampler, RecordingPositionedSampler):
+            sampler.recorded_logprobs.clear()
         if gen is not None:
             gen.close()
         gen = None

@@ -15,8 +15,10 @@ from gmlx.tune.rl_preflight import RLMemoryRefused
 from gmlx.tune.rl_reward import (
     RewardItemError,
     RewardWorkerError,
+    load_dpo_pairs_jsonl,
     load_prompts_jsonl,
     load_reward_callable,
+    validate_dpo_pair_items,
     validate_prompt_items,
 )
 
@@ -32,8 +34,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog=prog,
         description=(
-            "Train a LoRA adapter with RLVR (Dr.GRPO, GRPO, or DAPO) over a "
-            "frozen resident GGUF model and export a GGUF adapter."
+            "Train a LoRA adapter with RLVR (Dr.GRPO, GRPO, or DAPO) or "
+            "preference optimization (DPO or SimPO) over a frozen resident "
+            "GGUF model and export a GGUF adapter."
         ),
     )
     p.add_argument(
@@ -54,11 +57,11 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--prompts",
-        required=True,
+        default=None,
         metavar="PATH",
         help=(
-            "Training prompts JSONL path. Rows may include optional "
-            "'split': 'train' or 'eval'."
+            "Training prompts JSONL path for RLVR or online DPO/SimPO. Rows "
+            "may include optional 'split': 'train' or 'eval'."
         ),
     )
     p.add_argument(
@@ -70,7 +73,26 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
             "every --eval-every steps, and at completion (default: None)."
         ),
     )
-    reward_grp = p.add_mutually_exclusive_group(required=True)
+    p.add_argument(
+        "--dpo-data",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Offline preference pairs JSONL path for DPO or SimPO. Rows hold "
+            "prompt or messages plus chosen and rejected text, and may include "
+            "'split': 'train' or 'eval' (default: None)."
+        ),
+    )
+    p.add_argument(
+        "--eval-dpo-data",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Held-out preference pairs JSONL path scored at step 0, every "
+            "--eval-every steps, and at completion (default: None)."
+        ),
+    )
+    reward_grp = p.add_mutually_exclusive_group(required=False)
     reward_grp.add_argument(
         "--reward",
         default=None,
@@ -117,9 +139,12 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--algo",
-        choices=("dr_grpo", "grpo", "dapo"),
+        choices=("dr_grpo", "grpo", "dapo", "dpo", "simpo"),
         default="dr_grpo",
-        help="Policy-gradient algorithm: dr_grpo, grpo, or dapo (default: dr_grpo).",
+        help=(
+            "Training algorithm: dr_grpo, grpo, dapo, dpo, or simpo "
+            "(default: dr_grpo)."
+        ),
     )
     p.add_argument(
         "--steps",
@@ -133,7 +158,10 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         type=int,
         default=4,
         metavar="N",
-        help="Prompt slots per RL step, cycling sequentially through --prompts (default: 4).",
+        help=(
+            "Prompt or pair slots per step, cycling sequentially through "
+            "--prompts or --dpo-data (default: 4)."
+        ),
     )
     p.add_argument(
         "--group-size",
@@ -158,8 +186,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=1,
         metavar="N",
         help=(
-            "Trajectories per forward/backward gradient accumulation chunk, "
-            "right-padded when >= 2 (default: 1)."
+            "Trajectories (or preference pairs in DPO/SimPO) per "
+            "forward/backward chunk, right-padded when >= 2 (default: 1)."
         ),
     )
     p.add_argument(
@@ -218,8 +246,32 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=0.0,
         metavar="F",
         help=(
-            "Schulman k3 KL penalty weight against the frozen base policy. "
+            "Schulman k3 KL penalty weight against the frozen reference policy. "
             "0.0 skips the reference forward pass (default: 0.0)."
+        ),
+    )
+    p.add_argument(
+        "--dpo-beta",
+        type=float,
+        default=0.1,
+        metavar="F",
+        help="Inverse temperature beta for DPO and SimPO (default: 0.1).",
+    )
+    p.add_argument(
+        "--simpo-gamma",
+        type=float,
+        default=0.5,
+        metavar="F",
+        help="Target reward margin gamma for SimPO (default: 0.5).",
+    )
+    p.add_argument(
+        "--temperature",
+        type=float,
+        default=1.0,
+        metavar="F",
+        help=(
+            "Sampling and log-probability temperature > 0 for rollouts and "
+            "updates (default: 1.0)."
         ),
     )
     p.add_argument(
@@ -256,9 +308,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     p.add_argument(
         "--rank",
         type=int,
-        default=8,
+        default=None,
         metavar="N",
-        help="LoRA rank >= 1 (default: 8).",
+        help="LoRA rank >= 1 (default: 8, or inherited from --init-adapter).",
     )
     p.add_argument(
         "--lora-alpha",
@@ -285,6 +337,24 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Use alpha / sqrt(rank) scaling. Incompatible with --scale (default: off).",
+    )
+    p.add_argument(
+        "--init-adapter",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Existing SFT GGUF LoRA adapter to continue from and hold as the "
+            "reference policy (default: None)."
+        ),
+    )
+    p.add_argument(
+        "--rescale-init-scale",
+        action="store_true",
+        default=False,
+        help=(
+            "Rescale initial lora_b weights when explicit LoRA scale settings "
+            "differ from --init-adapter (default: off)."
+        ),
     )
     p.add_argument(
         "--learning-rate",
@@ -389,7 +459,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         type=int,
         default=25,
         metavar="N",
-        help="Held-out greedy eval interval in steps (default: 25).",
+        help="Held-out eval interval in steps (default: 25).",
     )
     p.add_argument(
         "--ckpt-dir",
@@ -478,7 +548,21 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
         adapter_out += os.sep
 
     try:
-        train_prompts, eval_prompts = load_prompts_jsonl(a.prompts, a.eval_prompts)
+        train_prompts = None
+        eval_prompts: list[dict] = []
+        train_dpo_pairs = None
+        eval_dpo_pairs: list[dict] = []
+        if a.prompts is not None:
+            train_prompts, eval_prompts = load_prompts_jsonl(a.prompts, a.eval_prompts)
+        elif a.eval_prompts is not None:
+            raise ValueError("--eval-prompts requires --prompts")
+        if a.dpo_data is not None:
+            train_dpo_pairs, eval_dpo_pairs = load_dpo_pairs_jsonl(
+                a.dpo_data, a.eval_dpo_data
+            )
+        elif a.eval_dpo_data is not None:
+            raise ValueError("--eval-dpo-data requires --dpo-data")
+
         cfg = RLConfig(
             algo=a.algo,
             steps=a.steps,
@@ -493,6 +577,9 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             overlong_max_penalty=a.overlong_max_penalty,
             norm_adv=a.norm_adv,
             kl_beta=a.kl_beta,
+            dpo_beta=a.dpo_beta,
+            simpo_gamma=a.simpo_gamma,
+            temperature=a.temperature,
             tis_cap=None if a.tis_cap == 0.0 else a.tis_cap,
             clip_low=a.clip_low,
             clip_high=a.clip_high,
@@ -501,6 +588,8 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             lora_alpha=a.lora_alpha,
             scale=a.scale,
             rslora=a.rslora,
+            init_adapter=a.init_adapter,
+            rescale_init_scale=a.rescale_init_scale,
             learning_rate=a.learning_rate,
             lora_plus_ratio=a.lora_plus_ratio,
             warmup=a.warmup,
@@ -515,6 +604,7 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             thinking=a.thinking,
             apply_chat_template=not a.no_chat_template,
             eval_prompts=eval_prompts or None,
+            eval_dpo_pairs=eval_dpo_pairs or None,
             eval_every=a.eval_every,
             reward_cmd=a.reward_cmd,
             reward_timeout=a.reward_timeout,
@@ -530,12 +620,20 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             hf_source=a.hf_source,
         )
         validate_rl_config(cfg)
-        validate_prompt_items(
-            train_prompts,
-            system_prompt=cfg.system_prompt,
-            thinking=cfg.thinking,
-            apply_chat_template=cfg.apply_chat_template,
-        )
+        if train_prompts is not None:
+            validate_prompt_items(
+                train_prompts,
+                system_prompt=cfg.system_prompt,
+                thinking=cfg.thinking,
+                apply_chat_template=cfg.apply_chat_template,
+            )
+        if train_dpo_pairs is not None:
+            validate_dpo_pair_items(
+                train_dpo_pairs,
+                system_prompt=cfg.system_prompt,
+                thinking=cfg.thinking,
+                apply_chat_template=cfg.apply_chat_template,
+            )
         if eval_prompts:
             validate_prompt_items(
                 eval_prompts,
@@ -543,6 +641,21 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
                 thinking=cfg.thinking,
                 apply_chat_template=cfg.apply_chat_template,
             )
+        if eval_dpo_pairs:
+            validate_dpo_pair_items(
+                eval_dpo_pairs,
+                system_prompt=cfg.system_prompt,
+                thinking=cfg.thinking,
+                apply_chat_template=cfg.apply_chat_template,
+            )
+        from gmlx.tune.rl import _validate_data_mode
+
+        _validate_data_mode(
+            cfg,
+            prompts=train_prompts,
+            dpo_pairs=train_dpo_pairs,
+            has_reward=(a.reward is not None or a.reward_cmd is not None),
+        )
         err = probe_writable(adapter_out)
         if err is not None:
             raise OSError(f"cannot write --adapter-out {adapter_out}: {err}")
@@ -590,6 +703,7 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             if os.path.exists(os.path.expanduser(base))
             else base,
             prompts=train_prompts,
+            dpo_pairs=train_dpo_pairs,
             reward_fn=reward_fn,
             out_path=adapter_out,
             config=cfg,

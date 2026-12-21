@@ -40,6 +40,18 @@ def model_file_identity(
     return {"arch": base_arch, "size": total_size, "sha256_head": h.hexdigest()}
 
 
+def adapter_file_identity(path: str | None) -> dict[str, Any] | None:
+    """Identify an ``--init-adapter`` GGUF file by total size and full SHA-256."""
+    if path is None:
+        return None
+    expanded = os.path.expanduser(path)
+    if not os.path.isfile(expanded):
+        return None
+    with open(expanded, "rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    return {"size": os.path.getsize(expanded), "sha256": digest}
+
+
 def rl_fingerprint(
     cfg: RLConfig,
     *,
@@ -47,6 +59,8 @@ def rl_fingerprint(
     model_ident: dict[str, Any],
     prompts_hash: str,
     rollout_batch_size: int | None = None,
+    init_adapter_ident: dict[str, Any] | None = None,
+    dpo_pairs_hash: str | None = None,
 ) -> dict[str, Any]:
     """Fields that must match when resuming an RL checkpoint."""
     norm_adv = (
@@ -84,13 +98,20 @@ def rl_fingerprint(
         "overlong_max_penalty": float(cfg.overlong_max_penalty),
         "norm_adv": norm_adv,
         "kl_beta": float(cfg.kl_beta),
+        "dpo_beta": float(cfg.dpo_beta),
+        "simpo_gamma": float(cfg.simpo_gamma),
+        "temperature": float(cfg.temperature),
         "tis_cap": tis_cap,
         "clip_low": float(cfg.clip_low),
         "clip_high": float(cfg.clip_high),
         "entropy_coef": float(cfg.entropy_coef),
-        "rank": int(cfg.rank),
+        "rank": None if cfg.rank is None else int(cfg.rank),
+        "lora_alpha": None if cfg.lora_alpha is None else float(cfg.lora_alpha),
+        "raw_scale": None if cfg.scale is None else float(cfg.scale),
         "lora_scale": float(lora_mult),
         "rslora": bool(cfg.rslora),
+        "init_adapter": init_adapter_ident,
+        "rescale_init_scale": bool(cfg.rescale_init_scale),
         "learning_rate": float(cfg.learning_rate),
         "lora_plus_ratio": float(cfg.lora_plus_ratio),
         "warmup": float(cfg.warmup),
@@ -107,6 +128,7 @@ def rl_fingerprint(
         "seed": int(cfg.seed),
         "hf_source": cfg.hf_source,
         "prompts_hash": prompts_hash,
+        "dpo_pairs_hash": dpo_pairs_hash,
         "model": dict(model_ident),
     }
 

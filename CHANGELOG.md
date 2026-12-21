@@ -28,6 +28,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for Flash-422B drafters.
 - Opt-in rolling suffix context copy reuses repeated runs from both the prompt
   and generated output on MTP and Tree-DFlash2 decoding.
+- `gmlx rl` adds `--init-adapter` continuation from SFT LoRAs with
+  mixed-rank export, offline and online DPO and SimPO, and non-unit rollout
+  `--temperature`.
 
 ### Changed
 
