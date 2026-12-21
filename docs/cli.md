@@ -256,9 +256,9 @@ how it is managed. It needs no API key. After the servers, it lists your
 ## gmlx restart
 
 `gmlx restart` stops the server and starts it again with the same
-arguments, from any directory. It checks the config and the model files
+argument, from any directory. It checks the config and the model files
 first, and if one is missing it leaves the server running. Once a peer is
-paired or `cluster.enabled` is set, it first gives the gmlx menu bar app
+paired or `cluster.enabled` is true, it first gives the gmlx menu bar app
 the Local Network keys the cluster needs, where the app does not have
 them yet. A `gmlx service install --headless` server is restarted by
 launchd: `gmlx restart` prints the `launchctl kickstart -k` command.
@@ -1452,7 +1452,7 @@ version, and `--json` prints the same as JSON.
 
 ## gmlx cluster
 
-`gmlx cluster` pairs Macs joined by a Thunderbolt cable, as
+`gmlx cluster` (experimental) pairs Macs joined by a Thunderbolt cable, as
 [Clusters](cluster.md) describes. Each action takes its own flags.
 
 ```sh

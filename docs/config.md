@@ -1058,12 +1058,12 @@ the client keys `image`, `build`, `seed` and `assistants`. The table lists
 
 ## Cluster
 
-The `cluster` block sets this Mac's part in a cluster: Macs joined by a
+The `cluster` block sets this Mac's part in an experimental cluster: Macs joined by a
 Thunderbolt cable and paired with `gmlx cluster pair`, which split the
 layers of a model too big for one of them. [Clusters](cluster.md) is the
-guide. A Mac with no peer paired ignores the block unless
-`cluster.enabled` is true, and every key has a default, so most setups
-leave it out.
+guide. A Mac with no peer paired does not start the cluster unless
+`cluster.enabled` is true, though invalid values still fail config load.
+Every key has a default, so most setups leave it out.
 
 ```yaml
 cluster:

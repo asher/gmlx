@@ -80,7 +80,7 @@ model. Errors return a JSON object with `error.type` and `error.message`:
 | `POST /v1/videos`, `GET` and `DELETE /v1/videos/{id}`, `GET /v1/videos/{id}/content` | Video jobs, with [video models](config.md#video-models) set up, as the [Video API](video-api.md) shows. These answer only with the `/v1` prefix. |
 | `POST /v1/systemone` | Probabilities for a fixed set of questions, as [Structured decisions](decisions.md) shows |
 | `POST /v1/prewarm` | Read a decision state ahead of its questions, as [Repeated states](decisions-reference.md#repeated-states) shows |
-| `GET /v1/cluster`, `POST /v1/cluster/plan`, `POST /v1/cluster/pin`, `GET /v1/cluster/ledger` | The [cluster](cluster.md#watch-a-split): its Macs and splits, a plan, a pin, and the stage times. Only with the `/v1` prefix. |
+| `GET /v1/cluster`, `POST /v1/cluster/plan`, `POST /v1/cluster/pin`, `GET /v1/cluster/ledger` | The experimental [cluster](cluster.md#watch-a-split): its Macs and splits, a plan, a pin, and the stage times. Only with the `/v1` prefix. |
 
 [Capacity and metrics](capacity.md) covers `/v1/metrics`, `/v1/estimate`
 and `/v1/capacity/plan`.

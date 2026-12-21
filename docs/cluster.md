@@ -413,8 +413,7 @@ adapters, `kv_bits` or `kv_quant_scheme`, `asr`, and an `mmproj` of a
 family that does not split with its vision. `KV_BITS` or
 `KV_QUANT_SCHEME` exported in the server's environment keeps a model on
 one Mac the same way, and the line names the variable. Unset those
-variables in the server's environment, or clear them in that model's
-`env:` block (for example `KV_BITS: ""`), to allow splitting. Under `auto`
+variables in the server's environment to allow splitting. Under `auto`
 such a model loads here as today, and one line names the setting. Under `always` the
 load is refused, with the setting to remove. An mmproj of such a family
 that gmlx paired from the model's folder, or that a pull named, keeps the
@@ -571,13 +570,13 @@ that proof, a Mac that connects learns this Mac's name, node id and
 protocol, and whether it is paired here, and nothing more.
 
 The handshake proves who is at the other end. What crosses the link
-after it is not encrypted or signed. The supported setup is a direct
+after it is not encrypted or signed. The intended setup is a direct
 Thunderbolt cable between your own Macs. When
 [`cluster.bind`](config.md#clusterbind) names another interface, such as
 Wi-Fi or Ethernet, a machine on that network can read and change the
 traffic of a link and act as the paired Mac.
 
-One paired Mac holds at most 16 links to another at once; one more is
+One paired Mac holds at most 16 links to another at once. One more is
 refused until a link closes. A server with no
 [`api_key`](config.md#serverapi_key) refuses `GET /v1/cluster?check=1`
 to a web page of another site.
