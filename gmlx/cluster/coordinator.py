@@ -153,6 +153,15 @@ class Split:
         reported it, or None before one did."""
         return [(hop.peer, hop.headroom_bytes) for hop in self.hops]
 
+    def peer_snapshot_bytes(self) -> dict[str, int]:
+        """``{peer: snapshots_ready_bytes}`` as each follower last reported
+        its landed evictable peer snapshots."""
+        out: dict[str, int] = {}
+        for hop in self.hops:
+            sb = max(0, int(getattr(hop, "snapshots_ready_bytes", 0)))
+            out[hop.peer] = max(out.get(hop.peer, 0), sb)
+        return out
+
     def peer_shares(self) -> list:
         """``(peer, share, headroom)`` of each follower: its KV bytes per
         byte of this Mac's KV, from the plan, and its headroom."""

@@ -41,18 +41,20 @@ the governor the join's uids, and clears that wait once one of them is
 admitted or none is still queued.
 
 A split model's join also runs on its followers. The projection prices
-each follower's share against that follower's last reported headroom,
-and a join the tightest follower has no room for defers before the
-governor is asked: nothing evicted on this Mac gives a follower room.
-The deferral line names that follower and its price, and past the
-ceiling the handoff sheds here only when this Mac's own projection is
-short too, over its working set or its governed budget. When a request
-reaches the follower and hits its headroom limit, the follower tries to
-evict landed peer snapshots before answering ``E_NO_ROOM``, which arrives
-as ``ClusterNoRoomError`` (a ``ClusterMemoryError`` subclass). The tick
-guard contains a clean prefill-arm ``E_NO_ROOM`` to the joining row(s)
-without dropping live decode rows, while a decode-step or mid-extend
-refusal drops and replays the engine.
+each follower's share against that follower's last reported headroom
+plus its reported evictable peer snapshot bytes, and a join the tightest
+follower has no room for defers before the governor is asked: local
+model or non-split evictions do not free follower room, though dropping
+prefix entries holding remote snapshots on this Mac can free those
+snapshots. The deferral line names that follower and its price, and past
+the ceiling the handoff sheds here only when this Mac's own projection
+is short too, over its working set or its governed budget. When a
+request reaches the follower and hits its headroom limit, the follower
+tries to evict landed peer snapshots before answering ``E_NO_ROOM``,
+which arrives as ``ClusterNoRoomError`` (a ``ClusterMemoryError``
+subclass). The tick guard contains a clean prefill-arm ``E_NO_ROOM`` to
+the joining row(s) without dropping live decode rows, while a
+decode-step or mid-extend refusal drops and replays the engine.
 
 The projection is conservative in one direction by design: a finished
 batch that has not yet released its footprint makes measured headroom
@@ -203,8 +205,10 @@ def _should_decline(gen) -> bool:
         # A holder that took its first step since that read is in the
         # headroom too: the tables of both reads stand.
         tables = tables | Held()
-        # A follower of a split model with no room for its share declines
-        # the join: nothing evicted here gives it room.
+        # A follower of a split model with no room for its share (including
+        # its reported evictable peer snapshots) declines before the governor
+        # runs: evicting local models here does not free follower room, though
+        # dropping coordinator prefix entries can free remote snapshots.
         peer = _short_peer(verdict)
         if peer is not None:
             here = projected

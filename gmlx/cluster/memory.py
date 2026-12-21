@@ -162,7 +162,8 @@ def split_admission(model, kv_bytes: float, transient: float, head: float, *,
     snapshots); otherwise each follower is priced at its plan KV share of
     ``kv_bytes``. Plus
     ``transient``; ``follower`` is ``(projected, headroom, node, kv)`` of
-    the one whose headroom less its price is least, or None."""
+    the one whose headroom (including its reported evictable peer snapshot
+    bytes) less its price is least, or None."""
     split = split_of(model)
     if split is None or split.closed:
         return head, None
@@ -170,6 +171,8 @@ def split_admission(model, kv_bytes: float, transient: float, head: float, *,
     if local is None:
         local = head
     best = None
+    snap_fn = getattr(split, "peer_snapshot_bytes", None)
+    snap_by_peer = snap_fn() if callable(snap_fn) else {}
     peer_costs_fn = getattr(split, "peer_kv_costs", None)
     peer_costs = (peer_costs_fn()
                   if width is not None and tokens is not None and callable(peer_costs_fn)
@@ -196,6 +199,7 @@ def split_admission(model, kv_bytes: float, transient: float, head: float, *,
         for name, entries, live_kv, h in peer_costs:
             if h is None:
                 continue
+            eff_h = h + max(0, int(snap_by_peer.get(name, 0)))
             per_row = sum(float(bpt) * _peer_span(win, tokens)
                           for win, bpt in entries)
             total = width * per_row
@@ -213,16 +217,17 @@ def split_admission(model, kv_bytes: float, transient: float, head: float, *,
             kv = max(0.0, total - already)
             has_attn = any(not isinstance(win, FixedRows) for win, _ in entries)
             mine = kv + (transient if has_attn else 0.0)
-            if best is None or h - mine < best[1] - best[0]:
-                best = (mine, h, name, kv)
+            if best is None or eff_h - mine < best[1] - best[0]:
+                best = (mine, eff_h, name, kv)
         return local, best
     for name, share, h in split.peer_shares():
         if h is None:
             continue
+        eff_h = h + max(0, int(snap_by_peer.get(name, 0)))
         kv = kv_bytes * share
         mine = kv + transient
-        if best is None or h - mine < best[1] - best[0]:
-            best = (mine, h, name, kv)
+        if best is None or eff_h - mine < best[1] - best[0]:
+            best = (mine, eff_h, name, kv)
     return local, best
 
 

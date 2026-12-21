@@ -635,3 +635,111 @@ def test_split_admission_zeroes_state_only_peer_transient_and_caps_stale_live_by
     hop = Hop(fake_link, 1, 2, 4)
     hop.cache_op(Op.CACHE_MAKE)
     assert hop.live_bytes == 123456
+
+
+def test_follower_snapshot_bytes_report_and_count_in_split_admission_only(bound, monkeypatch):
+    """Followers report snapshots_ready_bytes beside headroom_bytes on cache ops
+    and FORWARD; split_admission counts them as room on both peer_kv_costs and
+    peer_shares paths while memory.floor keeps raw headroom_bytes."""
+    import mlx.core as mx
+
+    from gmlx.cluster import host as H, protocol
+    from gmlx.cluster.coordinator import Split
+    from gmlx.cluster.hop import Hop
+    from gmlx.cluster.protocol import Op
+
+    # Hosting._snapshot_bytes reads pool.snapshot_bytes() safely.
+    hosting = object.__new__(H.Hosting)
+    hosting.pool = SimpleNamespace(snapshot_bytes=lambda: 700_000_000)
+    assert hosting._snapshot_bytes() == 700_000_000
+
+    # Hosting._cache emits snapshots_ready_bytes beside raw headroom_bytes.
+    monkeypatch.setattr(H, "_headroom", lambda: 100_000_000)
+    fake_host = SimpleNamespace(
+        stopped=False, live_bytes=50_000_000,
+        call=lambda fn, **_k: fn(),
+        op=lambda *_a, **_k: {"handle": 1},
+    )
+    fake_link = SimpleNamespace(models={1: SimpleNamespace(segment=fake_host)}, handles={})
+    hosting._link = lambda _s: fake_link
+    hosting._lock = threading.Lock()
+    hosting._ids = iter(range(1, 100))
+    hosting.pool.snapshot_bytes = lambda: 700_000_000
+    hosting.pool.segment_rows = lambda _e, _d: True
+    sess = SimpleNamespace(epoch=1)
+    req = protocol.Frame(op=Op.CACHE_MAKE, seq=1, model=1, handle=0, meta={})
+    rep = hosting._cache(sess, req)
+    assert rep.meta["headroom_bytes"] == 100_000_000
+    assert rep.meta["snapshots_ready_bytes"] == 700_000_000
+
+    # Hosting._forward emits snapshots_ready_bytes beside raw headroom_bytes.
+    monkeypatch.setattr(
+        memory, "node_memory_report",
+        lambda: {"headroom_bytes": 100_000_000, "wired_bytes": 200_000_000},
+    )
+    fwd_host = SimpleNamespace(
+        stopped=False, live_bytes=50_000_000, cache_bytes=750_000_000,
+        forward=lambda *_a: ([protocol.Tensor.from_mx(mx.zeros((1, 1, 4), mx.float32),
+                                                      protocol.ROLE_HIDDEN)], {}),
+        run=lambda fn, **_k: SimpleNamespace(
+            result=fn(), queued_ns=0, started_ns=1, ended_ns=2),
+    )
+    fake_link.models[1] = SimpleNamespace(segment=fwd_host)
+    hosting.listener = SimpleNamespace(timeouts=SimpleNamespace(timeout_s=5.0))
+    fwd_req = protocol.Frame(
+        op=Op.FORWARD, seq=2, model=1, handle=0,
+        tensors=[protocol.Tensor.from_mx(mx.zeros((1, 1, 4), mx.float32),
+                                         protocol.ROLE_HIDDEN)],
+        meta={},
+    )
+    fwd_rep = hosting._forward(sess, fwd_req)
+    assert fwd_rep.meta["headroom_bytes"] == 100_000_000
+    assert fwd_rep.meta["snapshots_ready_bytes"] == 700_000_000
+
+    # Hop tracks snapshots_ready_bytes and ignores invalid values / resets on FORWARD.
+    replies = [
+        SimpleNamespace(meta={"headroom_bytes": 100, "snapshots_ready_bytes": 700,
+                              "live_bytes": 10}),
+        SimpleNamespace(meta={"headroom_bytes": 100, "snapshots_ready_bytes": True}),
+        SimpleNamespace(meta={"headroom_bytes": 100, "live_bytes": 10},
+                        stats=None,
+                        tensors=[protocol.Tensor.from_mx(mx.zeros((1, 1, 4), mx.float32),
+                                                         protocol.ROLE_HIDDEN)]),
+    ]
+    idx = [0]
+    hop_link = SimpleNamespace(
+        peer="beta", on_evicted=None,
+        request=lambda op, **kw: replies[idx.__setitem__(0, idx[0] + 1) or (idx[0] - 1)],
+    )
+    hop = Hop(hop_link, 1, 2, 4)
+    hop.cache_op(Op.CACHE_MAKE)
+    assert hop.headroom_bytes == 100 and hop.snapshots_ready_bytes == 700
+    hop.cache_op(Op.CACHE_RESERVE)
+    assert hop.snapshots_ready_bytes == 700
+    hop.run(mx.zeros((1, 1, 4), mx.float32), {}, None)
+    assert hop.headroom_bytes == 100 and hop.snapshots_ready_bytes == 0
+
+    # Split.peer_snapshot_bytes feeds split_admission on both peer_shares and
+    # peer_kv_costs paths, while memory.floor keeps raw headroom_bytes.
+    split = object.__new__(Split)
+    split.hops = [hop]
+    split._shares = [1.0]
+    split._peer_kv_costs = None
+    split.closed = False
+    hop.headroom_bytes = 100
+    hop.snapshots_ready_bytes = 700
+    hop.live_bytes = 0
+    assert split.peer_snapshot_bytes() == {"beta": 700}
+    model = SimpleNamespace(_gmlx_split=split)
+    bound(split)
+    assert memory.floor(1000) == 100
+    local, best = memory.split_admission(model, 300.0, 50.0, 1000.0)
+    assert local == 1000.0 and best == (350.0, 800.0, "beta", 300.0)
+
+    # Same on the peer_kv_costs path.
+    split._peer_kv_costs = [[(None, 2.0)]]
+    local2, best2 = memory.split_admission(
+        model, 0.0, 50.0, 1000.0, width=1, tokens=100, live_rows=0
+    )
+    assert local2 == 1000.0 and best2 is not None
+    assert best2[1] == 800.0 and best2[2] == "beta"

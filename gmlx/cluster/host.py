@@ -2471,11 +2471,24 @@ class Hosting:
             link.handles[new] = mid
         if isinstance(out, dict):
             hb = _headroom()
-            extra = {"live_bytes": host.live_bytes}
+            extra = {
+                "live_bytes": host.live_bytes,
+                "snapshots_ready_bytes": self._snapshot_bytes(),
+            }
             if hb is not None and "headroom_bytes" not in out:
                 extra["headroom_bytes"] = hb
             out = {**out, **extra}
         return req.reply(meta=out, handle=new if new is not None else req.handle)
+
+    def _snapshot_bytes(self) -> int:
+        fn = getattr(self.pool, "snapshot_bytes", None)
+        if not callable(fn):
+            return 0
+        try:
+            got = fn()
+            return max(0, int(got)) if isinstance(got, (int, float)) else 0
+        except Exception:  # noqa: BLE001 - advisory reply field
+            return 0
 
     # FORWARD.
 
@@ -2529,7 +2542,8 @@ class Hosting:
         out, meta = job.result
         report = node_memory_report()
         meta = {**meta, "headroom_bytes": report["headroom_bytes"],
-                "live_bytes": host.live_bytes}
+                "live_bytes": host.live_bytes,
+                "snapshots_ready_bytes": self._snapshot_bytes()}
         hidden = out[0]
         stats = protocol.Stats(
             t_recv_ns=t_recv, compute_ns=job.ended_ns - job.started_ns,

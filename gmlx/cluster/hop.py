@@ -322,6 +322,7 @@ class Hop(SegmentRef):
         # From the last FORWARD's reply: the follower's headroom, None until
         # one reported it, and the bytes of the segment's caches there.
         self.headroom_bytes: int | None = None
+        self.snapshots_ready_bytes = 0
         self.cache_bytes = 0
         self.live_bytes = 0
         self.broken: str | None = None
@@ -341,6 +342,23 @@ class Hop(SegmentRef):
 
     # The cache ops of the stand-ins.
 
+    def _note_memory(self, reply_meta: dict, *, reset_absent: bool = False) -> None:
+        live = reply_meta.get("live_bytes")
+        if (isinstance(live, int) and not isinstance(live, bool)
+                and 0 <= live <= MAX_PEER_BYTES):
+            self.live_bytes = live
+        if reset_absent or "headroom_bytes" in reply_meta:
+            hb = _headroom(reply_meta.get("headroom_bytes"))
+            if reset_absent or hb is not None:
+                self.headroom_bytes = hb
+        if reset_absent or "snapshots_ready_bytes" in reply_meta:
+            sb = reply_meta.get("snapshots_ready_bytes")
+            if (isinstance(sb, int) and not isinstance(sb, bool)
+                    and 0 <= sb <= MAX_PEER_BYTES):
+                self.snapshots_ready_bytes = sb
+            elif reset_absent:
+                self.snapshots_ready_bytes = 0
+
     def cache_op(self, op: int, handles=(), meta: dict | None = None) -> dict:
         meta = dict(meta or {})
         if handles:
@@ -350,14 +368,7 @@ class Hop(SegmentRef):
         except (ClusterLinkError, ClusterRemoteError) as e:
             self._failed(e, request=not _prefix_op(op, meta))
             raise
-        live = reply_meta.get("live_bytes")
-        if (isinstance(live, int) and not isinstance(live, bool)
-                and 0 <= live <= MAX_PEER_BYTES):
-            self.live_bytes = live
-        if "headroom_bytes" in reply_meta:
-            hb = _headroom(reply_meta.get("headroom_bytes"))
-            if hb is not None:
-                self.headroom_bytes = hb
+        self._note_memory(reply_meta)
         return reply_meta
 
     def clone_evictable(self, handle: int) -> dict:
@@ -383,14 +394,7 @@ class Hop(SegmentRef):
         except ClusterLinkError as e:
             self._failed(e, request=True)
             raise
-        live = reply_meta.get("live_bytes")
-        if (isinstance(live, int) and not isinstance(live, bool)
-                and 0 <= live <= MAX_PEER_BYTES):
-            self.live_bytes = live
-        if "headroom_bytes" in reply_meta:
-            hb = _headroom(reply_meta.get("headroom_bytes"))
-            if hb is not None:
-                self.headroom_bytes = hb
+        self._note_memory(reply_meta)
         return reply_meta
 
     def queue_free(self, handle: int) -> None:
@@ -436,14 +440,12 @@ class Hop(SegmentRef):
         if cache is not None:
             cache._note(meta)
             cache._evictable = False
-        self.headroom_bytes = _headroom(meta.get("headroom_bytes"))
+        self._note_memory(meta, reset_absent=True)
         if reply.stats is not None:
             self.cache_bytes = int(reply.stats.cache_bytes)
         live = meta.get("live_bytes")
-        if (isinstance(live, int) and not isinstance(live, bool)
-                and 0 <= live <= MAX_PEER_BYTES):
-            self.live_bytes = live
-        elif reply.stats is not None:
+        if not (isinstance(live, int) and not isinstance(live, bool)
+                and 0 <= live <= MAX_PEER_BYTES) and reply.stats is not None:
             self.live_bytes = int(reply.stats.cache_bytes)
         return out, out_carry
 

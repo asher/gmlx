@@ -1168,9 +1168,10 @@ merge may name a snapshot the follower dropped before a reply said so;
 the stand-in makes that a prefix miss and the hop stands. A broken split
 is torn down and planned again.
 
-Each FORWARD reply carries the follower's headroom, total cache bytes
-and live request cache bytes (`live_bytes`, excluding prefix snapshots).
-Two hooks read them, and neither changes a number without a split:
+Each FORWARD reply carries the follower's headroom, total cache bytes,
+live request cache bytes (`live_bytes`, excluding prefix snapshots), and
+landed evictable peer snapshot bytes (`snapshots_ready_bytes`). Two hooks
+read them, and neither changes a number without a split:
 
 - `prefill_decay.split_headroom_bytes` returns `memory.floor` of this
   Mac's headroom. While a split model's forward or prefill sizing runs
@@ -1184,15 +1185,18 @@ Two hooks read them, and neither changes a number without a split:
   (`Split.peer_kv_costs`) at the joined batch width and depth
   (`max(live_depth, candidate_tokens)`, including remote cache depth on
   state-only coordinators), less its live request cache bytes
-  (`hop.live_bytes`), plus the transient, against its own headroom.
+  (`hop.live_bytes`), plus the transient, against its headroom plus its
+  reported evictable peer snapshot bytes (`Split.peer_snapshot_bytes`).
   When a split carries no per-layer peer costs it falls back to the
   plan's KV share ratio. This Mac keeps its projection against its own
   headroom. On a state-only coordinator, `admission_slack_bytes` and
   `governor._demand_bytes` respect `_kq_admit_state_only` and skip
   `FixedRows` boot entries so constant state is never billed per token.
   The admit gate defers a join the follower with the least room left
-  cannot hold, before the governor is asked, and the deferral line names
-  that follower with its share and transient. Otherwise the governor's
+  cannot hold, before the governor is asked (evicting local models here
+  does not free follower room, though dropping coordinator prefix
+  entries can free remote snapshots), and the deferral line names that
+  follower with its share and transient. Otherwise the governor's
   cover, the held tables' fit and the defer ceiling's handoff judge this
   Mac's projection against this Mac's headroom and governed budget, as
   without a split.
@@ -1535,7 +1539,7 @@ length is not the rows, or a `CACHE_MAKE`, `CACHE_PREPARE` or
 
 A follower trusts a paired coordinator with neither its memory nor its
 indices. Before it runs, each op that grows caches or allocates prefill
-transients is priced (`SegmentHost._admit`): a `FORWARD` at the greater
+transients is priced (`SegmentHost._admit`): a `FORWARD` at the sum
 of the KV its columns add and its prefill transient (hidden activation
 and attention score or fused mask bytes, also checked when `handle == 0`
 or KV growth is 0), a `CACHE_RESERVE`, a `CACHE_CLONE` with `reserve`, a
