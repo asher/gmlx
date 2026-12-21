@@ -2224,7 +2224,8 @@ def test_copied_bytes_pooled_size4_subclasses_local_aux_live_pairing_overflow_le
     """Verify follow-up fixes: _copied_bytes pooled ArraysCache(size=4) extra
     slots and subclass guards, held.live after local_aux, pairing 10**400
     OverflowError handling, ledger _csv_cell / fdopen safety, bench shared wait
-    deadline, and disk-APC skipping disk.flush() for remote stand-ins."""
+    deadline, and disk-APC flushing pending local writes while skipping
+    save_exact_cache for remote stand-ins."""
     import json
     import os
     from types import SimpleNamespace
@@ -2720,8 +2721,8 @@ def test_hop_cache_op_headroom_splits_learn_ids_and_evictable_clone(monkeypatch)
         pairing.PeerRecord(node_id="n", name="b", key="aa" * 16, host="127.0.0.1",
                            port=8790).key_bytes()
 
-    # table_stream.segment_table_context propagates tables="memory" to holds_tables.
-    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    # table_stream.segment_table_context propagates tables="memory" over ambient env.
+    monkeypatch.setenv("GMLX_STREAM_PLE", "0")
     with table_stream.segment_table_context(tables="memory"):
         assert table_stream.holds_tables("nonexistent_arch") is True
     with table_stream.segment_table_context(tables="disk"):
@@ -2729,3 +2730,80 @@ def test_hop_cache_op_headroom_splits_learn_ids_and_evictable_clone(monkeypatch)
 
     # placement._chip_nax returns None for unknown chip (treated as False in _node_overhead).
     assert placement._chip_nax("UnknownChip") is None
+
+    # Huge ints in CACHE_RESERVE / CACHE_CLONE return E_PROTO, and Hop caps live_bytes.
+    from gmlx.cluster import host as H, transport
+
+    h_big = object.__new__(H.SegmentHost)
+    h_big.spec = SimpleNamespace(kv_rates=None)
+    h_big.held = {1: H._Held([], live=True, nbytes=0, rows=1)}
+    with pytest.raises(H.SegmentOpError) as e_res:
+        h_big._admit_op(protocol.Op.CACHE_RESERVE, [h_big.held[1]], {"tokens": 10**400})
+    assert e_res.value.status == Status.E_PROTO
+    with pytest.raises(H.SegmentOpError) as e_cl:
+        h_big._admit_op(protocol.Op.CACHE_CLONE, [h_big.held[1]], {"reserve": 10**400})
+    assert e_cl.value.status == Status.E_PROTO
+    hop.live_bytes = 123
+    hop.link = SimpleNamespace(
+        peer="beta", on_evicted=None,
+        request=lambda *_a, **_k: SimpleNamespace(meta={"live_bytes": 10**400}),
+    )
+    hop.cache_op(protocol.Op.CACHE_RESERVE, (1,), {"tokens": 1})
+    assert hop.live_bytes == 123
+
+    # _reserve_payload clamps negative remaining room to 0.
+    hdr = protocol.Header(
+        op=protocol.Op.FORWARD, seq=1, flags=0, model=0, status=0,
+        handle=0, aux=0, n_tensors=1, meta_len=0,
+        payload_len=protocol.ROOM_FREE_MAX + 1024,
+    )
+    lease = transport._reserve_payload(hdr, lambda: protocol.ROOM_FREE_MAX + 2048)
+    try:
+        with pytest.raises(transport.ClusterFrameTooLarge) as neg_exc:
+            transport._reserve_payload(hdr, lambda: 0)
+        assert neg_exc.value.room == 0
+    finally:
+        lease.release()
+    assert transport._RECV_RESERVED == 0
+
+    # Hop.clone_evictable treats Status.E_MEMORY as ClusterCacheMiss without breaking hop.
+    def _oom_req(*_a, **_k):
+        raise ClusterRemoteError(Status.E_MEMORY, "oom")
+
+    hop.link = SimpleNamespace(peer="beta", on_evicted=None, request=_oom_req)
+    with pytest.raises(ClusterCacheMiss):
+        hop.clone_evictable(5)
+    assert hop.broken is None
+
+    # _rehome rollback unloads Hop objects (which have unload(), not close()).
+    from gmlx.serve import residency_teardown as rt
+    from test_residency import GB, make_pool
+
+    unloaded: list[str] = []
+
+    class _FakeHop:
+        def __init__(self, label: str):
+            self.label = label
+            self.link = SimpleNamespace(hang_up=lambda: None)
+
+        def unload(self) -> None:
+            unloaded.append(self.label)
+
+    _, rpool, _ = make_pool(100, {"/m.gguf": 10})
+    entry = rpool._new_entry(("chat", "/m.gguf"), "/m.gguf", 10 * GB, None)
+    entry.split = SimpleNamespace(hops=[_FakeHop("h1"), _FakeHop("h2")], closed=False, on_close=None)
+    entry.rebuild = SimpleNamespace(
+        adapter_path=None, model_kind="auto", extra=(), env=None,
+        build_spec=None, loaded_as=None,
+        prep=SimpleNamespace(again=lambda _hs: (_ for _ in ()).throw(RuntimeError("again fail"))),
+    )
+    with rpool._lock:
+        rpool._entries[entry.cache_key] = entry
+    monkeypatch.setattr(rpool, "_rehome_fits", lambda _e: True)
+    monkeypatch.setattr(rpool, "_live_spec", lambda _e: object())
+    monkeypatch.setattr(rpool, "_rehome_policy", lambda *_a: True)
+    monkeypatch.setattr(rpool, "_server_in_flight", lambda: 0)
+    with pytest.raises(RuntimeError, match="again fail"):
+        rpool._rehome(entry, SimpleNamespace())
+    assert rt.wait_split_closes(5.0) is True
+    assert unloaded == ["h1", "h2"]

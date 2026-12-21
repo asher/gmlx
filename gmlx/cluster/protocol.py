@@ -541,7 +541,7 @@ def check_limits(header: Header, *, preauth: bool = False,
 
 def read_frame(recv_exact: Callable[[int], Any], *, preauth: bool = False,
                payload_room: Callable[[], int] | None = None,
-               reserve_payload: Callable[[int, Callable[[], int]], Any] | None = None
+               reserve_payload: Callable[[Header, Callable[[], int]], Any] | None = None
                ) -> Frame:
     """Read one frame through ``recv_exact(n)``, which returns exactly ``n``
     bytes or raises. ``preauth`` holds a handshake frame to its limits, and

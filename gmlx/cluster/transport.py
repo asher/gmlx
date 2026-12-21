@@ -162,7 +162,7 @@ def _wait_s(deadline: float | None, stall_s: float | None, what: str,
     return stall_s if left is None else min(left, stall_s)
 
 
-_RECV_LOCK = threading.Lock()
+_RECV_LOCK = threading.RLock()
 _RECV_RESERVED = 0
 
 
@@ -193,14 +193,20 @@ def _reserve_payload(header: protocol.Header, room_fn) -> _PayloadLease:
     global _RECV_RESERVED
     nbytes = header.payload_len
     raw_room = int(room_fn())
+    lease = _PayloadLease(nbytes)
+    room: int | None = None
     with _RECV_LOCK:
-        room = raw_room - _RECV_RESERVED
-        if nbytes > room:
-            raise ClusterFrameTooLarge(
-                f"a {protocol.op_name(header.op)} of {nbytes} payload bytes, past the "
-                f"{room} bytes of memory that are free", header=header, room=room)
-        _RECV_RESERVED += nbytes
-        return _PayloadLease(nbytes)
+        avail = raw_room - _RECV_RESERVED
+        if nbytes > avail:
+            room = max(0, avail)
+        else:
+            _RECV_RESERVED += nbytes
+    if room is not None:
+        lease._done = True
+        raise ClusterFrameTooLarge(
+            f"a {protocol.op_name(header.op)} of {nbytes} payload bytes, past the "
+            f"{room} bytes of memory that are free", header=header, room=room)
+    return lease
 
 
 def payload_room() -> int:

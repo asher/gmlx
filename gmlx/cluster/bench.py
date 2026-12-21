@@ -396,8 +396,8 @@ def _split_of(ledger: dict, model: str, file: str) -> dict | None:
 
 
 def _pin_of(pin) -> dict | None:
-    """A pin as the routes show it, without ``learn`` and ``bench``
-    (which ``expect`` does not compare)."""
+    """A pin's placement fields (``nodes`` and ``cuts``) without ``learn``
+    and ``bench``; see :func:`_pin_state` for the full state."""
     if not isinstance(pin, dict):
         return None
     return {"nodes": list(pin.get("nodes") or ()), "cuts": list(pin.get("cuts") or ())}

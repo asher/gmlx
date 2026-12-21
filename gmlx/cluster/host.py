@@ -1017,7 +1017,10 @@ class SegmentHost:
                     f"left_padding names {len(pads)} rows, past the {MAX_BATCH_ROWS} limit"))
         elif op == Op.CACHE_RESERVE:
             t = hs[0]
-            want = t.rows * self._kv_for(_int(meta, "tokens"), t)
+            tokens = _int(meta, "tokens")
+            if tokens >= (1 << 63):
+                raise SegmentOpError(Status.E_PROTO, "tokens exceeds 63-bit range")
+            want = t.rows * self._kv_for(tokens, t)
             grow = max(0, want - t.nbytes)
             promote = 0 if t.live else t.nbytes
         elif op in (Op.CACHE_PREPARE, Op.CACHE_FINALIZE, Op.CACHE_FILTER):
@@ -1026,8 +1029,11 @@ class SegmentHost:
         elif op == Op.CACHE_CLONE:
             src = hs[0]
             if "reserve" in meta:
+                reserve = _int(meta, "reserve")
+                if reserve >= (1 << 63):
+                    raise SegmentOpError(Status.E_PROTO, "reserve exceeds 63-bit range")
                 grow = max(per_row(src) if "row" in meta else src.nbytes,
-                           self._kv_for(_int(meta, "reserve"), src))
+                           self._kv_for(reserve, src))
             elif not (meta.get("snapshot") or src.snapshot) and src.live:
                 grow = src.nbytes
         elif op == Op.CACHE_EXTRACT:

@@ -299,9 +299,12 @@ def stream_ple_env(env=None) -> str:
     ``1``, ``auto`` as unset."""
     from gmlx.envflags import env_value
 
-    raw = env_value("GMLX_STREAM_PLE", env)
-    if raw is None:
-        raw = getattr(_THREAD_STATE, "tables", None)
+    if env is not None and "GMLX_STREAM_PLE" in env:
+        raw = env["GMLX_STREAM_PLE"]
+    elif (tl := getattr(_THREAD_STATE, "tables", None)) is not None:
+        raw = tl
+    else:
+        raw = env_value("GMLX_STREAM_PLE", env)
     raw = (raw or "").strip().lower()
     return _PLACE_VALUES.get(raw, raw)
 

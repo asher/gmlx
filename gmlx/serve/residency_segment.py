@@ -1471,19 +1471,29 @@ class _Segments:
                                 delta = target - int(spec.kv_bytes)
                                 if delta <= 0:
                                     return
-                                reserve = self._segment_extra()
+                                body_snap = self._body_bytes
+                                reserve = self._segment_extra(body_bytes=body_snap)
+                                fallback_budget = 0
+                                if not self._budget and reserve > 0:
+                                    from gmlx.cluster.placement import local_room_bytes
+
+                                    fallback_budget = local_room_bytes()
                                 missing = frozenset(
                                     k for k in self._victim_kinds(
-                                        delta, extra=reserve, existing=True)
+                                        delta, extra=reserve, existing=True,
+                                        fallback_budget=fallback_budget)
                                     if not _holds_worker(k))
                                 if missing:
                                     force = force | missing
                                     continue
-                                self._segment_room(delta, entry.model_path,
-                                                   existing=True)
+                                self._segment_room(
+                                    delta, entry.model_path,
+                                    existing=True, body_bytes=body_snap,
+                                    fallback_budget=fallback_budget)
                                 if not self._evict_for_room(
                                         delta, torn=torn, extra=reserve,
-                                        existing=True):
+                                        existing=True,
+                                        fallback_budget=fallback_budget):
                                     raise SegmentNoRoom(
                                         f"the layers of "
                                         f"{os.path.basename(str(entry.model_path))} "

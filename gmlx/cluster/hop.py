@@ -351,7 +351,8 @@ class Hop(SegmentRef):
             self._failed(e, request=not _prefix_op(op, meta))
             raise
         live = reply_meta.get("live_bytes")
-        if isinstance(live, int) and not isinstance(live, bool) and live >= 0:
+        if (isinstance(live, int) and not isinstance(live, bool)
+                and 0 <= live <= MAX_PEER_BYTES):
             self.live_bytes = live
         if "headroom_bytes" in reply_meta:
             hb = _headroom(reply_meta.get("headroom_bytes"))
@@ -371,7 +372,8 @@ class Hop(SegmentRef):
             ).meta or {}
         except ClusterRemoteError as e:
             if e.status in (Status.E_NOT_FOUND, Status.E_STALE,
-                            Status.E_NO_ROOM, Status.E_REFUSED):
+                            Status.E_NO_ROOM, Status.E_REFUSED,
+                            Status.E_MEMORY):
                 raise ClusterCacheMiss(
                     f"the follower declined the copy or no longer holds its "
                     f"source ({Status(e.status).name})"
@@ -382,7 +384,8 @@ class Hop(SegmentRef):
             self._failed(e, request=True)
             raise
         live = reply_meta.get("live_bytes")
-        if isinstance(live, int) and not isinstance(live, bool) and live >= 0:
+        if (isinstance(live, int) and not isinstance(live, bool)
+                and 0 <= live <= MAX_PEER_BYTES):
             self.live_bytes = live
         if "headroom_bytes" in reply_meta:
             hb = _headroom(reply_meta.get("headroom_bytes"))
@@ -436,7 +439,8 @@ class Hop(SegmentRef):
         if reply.stats is not None:
             self.cache_bytes = int(reply.stats.cache_bytes)
         live = meta.get("live_bytes")
-        if isinstance(live, int) and not isinstance(live, bool) and live >= 0:
+        if (isinstance(live, int) and not isinstance(live, bool)
+                and 0 <= live <= MAX_PEER_BYTES):
             self.live_bytes = live
         elif reply.stats is not None:
             self.live_bytes = int(reply.stats.cache_bytes)

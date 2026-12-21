@@ -1187,9 +1187,10 @@ These commands keep your comments and formatting. Pass `--no-reload` to
 ## Flags and environment variables
 
 Some settings also have a `gmlx serve` flag or an environment variable.
-The flag wins, then the key in the file, then the variable. Two variables
-win over the file: `GMLX_CACHE_LIMIT_GB` over `server.cache_limit_gb`, and
-`GMLX_MTP_WIDTH_CAP` over each model's `speculative_width_cap`. For
+The flag wins, then the key in the file, then the variable. Three variables
+win over the file: `GMLX_CACHE_LIMIT_GB` over `server.cache_limit_gb`,
+`GMLX_MTP_WIDTH_CAP` over each model's `speculative_width_cap`, and
+`GMLX_CLUSTER=0` over `cluster.enabled`. For
 `typical_accept`, a model's own `typical_accept` key overrides `gmlx serve
 --typical-accept`, while the flag overrides `server.typical_accept` and
 `GMLX_SPEC_TYPICAL_ACCEPT`. The flags are in the

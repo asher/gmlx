@@ -1636,8 +1636,6 @@ def _cmd_bench(argv, prog: str) -> int:
                     restore_wait=a.restore_wait, log=lambda line: print(line, file=sys.stderr))
     except KeyboardInterrupt:
         return 130
-    except KeyboardInterrupt:
-        return 130
     except (BenchError, PairingError, OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

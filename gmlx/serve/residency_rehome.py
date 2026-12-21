@@ -341,6 +341,7 @@ class _Rehome:
         got = None
         released: list = []
         torn: list = []
+        failed_hops: list = []
         # The entry's unload keeps its misses (``_detach``).
         token = rehoming.set(run)
         try:
@@ -378,13 +379,28 @@ class _Rehome:
                         try:
                             run.kept = r.prep.again(hops)
                         except BaseException:
-                            for hop in hops:
-                                close_split_soon(hop)
+                            failed_hops = list(hops)
                             raise
                         self._rehomes[key] = run.done
                         self._rehome_runs[key] = run
                         self._publish()
                 finally:
+                    if failed_hops:
+                        class _FailedHops:
+                            def __init__(self, hs):
+                                self.hops = tuple(hs)
+
+                            def close(self) -> None:
+                                for hop in self.hops:
+                                    try:
+                                        hop.unload()
+                                    except Exception:  # noqa: BLE001 - close remaining hops
+                                        _log.warning(
+                                            "cluster: failed hop unload during rehome rollback",
+                                            exc_info=True,
+                                        )
+
+                        close_split_soon(_FailedHops(failed_hops))
                     self._teardown_all(torn, released)
             _log.warning("cluster: %s fits this Mac whole now: its split is closed and it "
                          "loads here whole", name)
