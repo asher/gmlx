@@ -1118,9 +1118,10 @@ in the formats mlx-lm's trainer accepts.
 
 `gmlx rl` trains a LoRA adapter with RLVR (Dr.GRPO, GRPO, or DAPO) or
 preference optimization (DPO or SimPO) over a frozen resident GGUF base
-and exports a GGUF adapter. See [Reinforcement learning and preference optimization](rl.md)
-for the verifier protocol, prompt and preference formats, `--init-adapter`,
-and memory guidance.
+and exports a GGUF adapter. See [Reinforcement learning](rl.md),
+[Preference optimization and SFT continuation](rl-preference.md), and
+[RL reference](rl-reference.md) for worked steps, protocols, and
+`--init-adapter` details.
 
 ```sh
 gmlx rl base-Q8_0.gguf --prompts prompts.jsonl --reward verifier.py:score \
@@ -1154,7 +1155,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--overlong-max-penalty F` | `1.0` | Subtract at most this penalty under `soft_penalty`. |
 | `--norm-adv` / `--no-norm-adv` | Off for `dr_grpo`, on for `grpo`/`dapo` | Divide group advantages by group standard deviation. |
 | `--kl-beta F` | `0.0` | Weight Schulman k3 KL against the frozen reference (`0.0` skips the reference pass, refused on `dpo` and `simpo`). |
-| `--dpo-beta F` | `0.1` | Set inverse temperature beta for DPO and SimPO. |
+| `--dpo-beta F` | `0.1` for `dpo`, `2.0` for `simpo` | Set inverse temperature beta for DPO and SimPO. |
 | `--simpo-gamma F` | `0.5` | Set target reward margin gamma for SimPO. |
 | `--temperature F` | `1.0` | Rollout sampling (and RLVR policy logprob) temperature above `0` (offline DPO/SimPO requires `1.0`). |
 | `--tis-cap F` | `2.0` | Cap truncated importance sampling weights (`0` disables). |
@@ -1167,7 +1168,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--rslora` | Off | Use `alpha / sqrt(rank)` scaling instead of `alpha / rank`. |
 | `--init-adapter PATH` | None | Start from an existing SFT GGUF LoRA adapter and hold it as the frozen reference policy (reference skipped on `simpo`). |
 | `--rescale-init-scale` | Off | Rescale initial `lora_b` weights when explicit scale flags differ from `--init-adapter`. |
-| `--learning-rate F` | `1e-4` | Set the base AdamW learning rate. |
+| `--learning-rate F` | `1e-4` for RLVR, `1e-5` for `dpo`/`simpo` | Set the base AdamW learning rate. |
 | `--lora-plus-ratio F` | `1.0` | Multiply the learning rate on `lora_b` weights relative to `lora_a` (LoRA+). |
 | `--warmup F` | `0.05` | Warm up linearly for this fraction of `steps * mu_steps`. |
 | `--weight-decay F` | `0.0` | Set AdamW weight decay. |

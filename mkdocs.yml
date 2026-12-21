@@ -143,7 +143,9 @@ nav:
           - cluster-tuning.md
           - long-context.md
           - lora.md
-          - rl.md
+          - Reinforcement learning:
+              - rl.md
+              - rl-preference.md
           - capture.md
           - Model guides:
               - granite-switch.md
@@ -169,6 +171,7 @@ nav:
       - cli.md
       - media-cli.md
       - distill-reference.md
+      - rl-reference.md
       - comfyui-reference.md
       - decisions-reference.md
       - api.md

@@ -75,6 +75,13 @@ that turns random noise into a picture or clip. At each [step](#steps) it
 predicts less noise, guided by the prompt. See
 [Image generation](images.md) and [Video generation](video.md).
 
+## DPO and SimPO
+
+Preference optimization methods that steer a model toward chosen replies
+over rejected ones. DPO compares against a frozen reference model, while
+SimPO skips the reference model and normalizes by reply length. See
+[Preference optimization and SFT continuation](rl-preference.md).
+
 ## Drafter
 
 The small predictor that [speculative decoding](#speculative-decoding-and-mtp)
@@ -133,6 +140,13 @@ admits it. The request waits only when they cannot give that much.
 
 See [Memory](memory.md) and [Capacity and metrics](capacity.md).
 
+## GRPO and Dr.GRPO
+
+Group-based reinforcement learning algorithms that sample several replies
+to the same prompt, compare their checker scores inside the group, and
+reward the better ones. Dr.GRPO avoids dividing by reward standard
+deviation or reply length. See [Reinforcement learning](rl.md).
+
 ## Guidance
 
 How strongly each image [step](#steps) is pushed toward the prompt and away
@@ -156,6 +170,12 @@ profile is a set of settings you write under
 A pinned model unloads only by `POST /unload`. A kept model skips the idle
 timeout but can still make room in the [budget](#budget). An idle model
 unloads after `ttl_s` seconds without a request.
+
+## KL divergence
+
+A measure of how far one model's next-token probabilities have moved from
+another model's. Zero means identical predictions, and higher values mean
+more drift. `gmlx kld` measures it on a text file.
 
 ## KV cache
 
@@ -275,6 +295,13 @@ and fits in memory again. See [Clusters](cluster.md#when-a-model-splits).
 Loaded and ready to answer. Several models can be resident within the
 [budget](#budget), and `gmlx ps` lists them.
 
+## RLVR
+
+Reinforcement learning with verifiable rewards. The model tries each
+prompt several times, a [verifier](#verifier) scores each try, and `gmlx rl`
+updates a LoRA adapter toward higher-scoring replies. See
+[Reinforcement learning](rl.md).
+
 ## RoPE and YaRN
 
 Rotary position embeddings (RoPE) encode token positions in attention.
@@ -286,6 +313,12 @@ length. See [Long context](long-context.md).
 The rule that takes the [DiT](#dit)'s prediction at one [step](#steps) and
 makes the next, less noisy image from it. gmlx has `euler`, the default,
 and `uni_pc_bh2`.
+
+## SFT
+
+Supervised fine-tuning, training a model directly on example target
+answers with `gmlx train` before optional RL or preference tuning. See
+[LoRA adapters](lora.md).
 
 ## Shed
 
@@ -343,6 +376,12 @@ wake phrase or key press.
 The part of an image or video model that turns the [DiT](#dit)'s result, a
 small grid of numbers called latents, into pixels or audio. It also turns
 an input image or frame into latents for editing.
+
+## Verifier
+
+A checker function (`--reward`) or external worker program (`--reward-cmd`)
+that scores replies during `gmlx rl` training. See
+[RL reference](rl-reference.md#verifier-protocols).
 
 ## Wired memory
 
