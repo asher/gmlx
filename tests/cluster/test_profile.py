@@ -620,7 +620,7 @@ def test_a_failure_while_learning_leaves_the_close_as_it_was(macs, gguf, monkeyp
 
     def broken(*a, **k):
         raise KeyError("a peer record")
-    for where, name in ((profile, "measure"), (alpha.node.home, "find")):
+    for where, name in ((profile, "measure"), (profile, "learn")):
         with monkeypatch.context() as m:
             m.setattr(where, name, broken)
             entry = alpha.acquire(gguf[0], PINNED)

@@ -162,6 +162,47 @@ def _wait_s(deadline: float | None, stall_s: float | None, what: str,
     return stall_s if left is None else min(left, stall_s)
 
 
+_RECV_LOCK = threading.Lock()
+_RECV_RESERVED = 0
+
+
+class _PayloadLease:
+    """Process-wide reservation for one in-flight frame payload past
+    ``ROOM_FREE_MAX``, released on receive failure or frame drop."""
+
+    __slots__ = ("_nbytes", "_done")
+
+    def __init__(self, nbytes: int):
+        self._nbytes = int(nbytes)
+        self._done = False
+
+    def release(self) -> None:
+        global _RECV_RESERVED
+        with _RECV_LOCK:
+            if self._done:
+                return
+            self._done = True
+            _RECV_RESERVED = max(0, _RECV_RESERVED - self._nbytes)
+
+    def __del__(self) -> None:
+        if not self._done:
+            self.release()
+
+
+def _reserve_payload(header: protocol.Header, room_fn) -> _PayloadLease:
+    global _RECV_RESERVED
+    nbytes = header.payload_len
+    raw_room = int(room_fn())
+    with _RECV_LOCK:
+        room = raw_room - _RECV_RESERVED
+        if nbytes > room:
+            raise ClusterFrameTooLarge(
+                f"a {protocol.op_name(header.op)} of {nbytes} payload bytes, past the "
+                f"{room} bytes of memory that are free", header=header, room=room)
+        _RECV_RESERVED += nbytes
+        return _PayloadLease(nbytes)
+
+
 def payload_room() -> int:
     """The most payload bytes one frame may carry into this process: the
     memory of this Mac that is not wired (``kernel_vm.unwired_bytes``, the
@@ -344,7 +385,8 @@ class TcpConn(Conn):
             try:
                 return protocol.read_frame(
                     lambda n: self._recv_exact(n, deadline, stall_s, started),
-                    preauth=preauth, payload_room=self.payload_room)
+                    preauth=preauth, payload_room=self.payload_room,
+                    reserve_payload=_reserve_payload)
             except ClusterFrameTooLarge as big:
                 h = big.header
                 if not drain_oversize:

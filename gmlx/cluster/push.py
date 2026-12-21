@@ -570,6 +570,7 @@ class Receiver:
         self._place_locks: dict[str, threading.Lock] = {}
         self._pushes: dict = {}
         self._busy: dict = {}
+        self._push_gen = 0
         # Bytes reserved by an older link taken over in _claim, kept across
         # readback until _open replaces them with _pushes[s] or _release drops.
         self._pending_space: dict = {}
@@ -734,6 +735,8 @@ class Receiver:
         from gmlx.safe_path import folded
 
         rec_tmp = RECORD + _TMP
+        # Group sibling parts with their record in O(N) so an active or
+        # recently resumed multi-shard push does not age out earlier shards.
         try:
             dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except OSError:
@@ -745,10 +748,28 @@ class Receiver:
                 return
             name_set = set(names)
             too_old = time.time() - PART_MAX_AGE_S
-            # Group sibling parts with their record so an active or recently
-            # resumed multi-shard push does not age out earlier shards.
-            protected: set[str] = set()
-            group_members: dict[str, set[str]] = {}
+            with self._lock:
+                gen = self._push_gen
+            stats_by_name: dict[str, os.stat_result] = {}
+            symlink_targets: set[str] = set()
+            for n in names:
+                try:
+                    st = os.stat(n, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                stats_by_name[n] = st
+                if stat.S_ISLNK(st.st_mode):
+                    try:
+                        tgt = os.readlink(n, dir_fd=dir_fd)
+                    except OSError:
+                        continue
+                    if os.path.dirname(tgt) in ("", "."):
+                        symlink_targets.add(os.path.basename(tgt))
+                    else:
+                        full = os.path.realpath(os.path.join(folder, tgt))
+                        if os.path.dirname(full) == os.path.realpath(folder):
+                            symlink_targets.add(os.path.basename(full))
+            protected: set[str] = set(symlink_targets)
             group_keys: dict[str, set[tuple[str, str]]] = {}
             for n in names:
                 if n.startswith(".") or not n.endswith(RECORD):
@@ -772,24 +793,19 @@ class Receiver:
                     part = fname + PART
                     if part in name_set:
                         members.append(part)
-                mtuple = tuple(members)
                 ktuple = tuple(dict.fromkeys(gkeys))
                 with self._lock:
                     any_busy = any(k in self._busy for k in ktuple)
                 any_fresh = False
                 if not any_busy:
-                    for m in mtuple:
-                        try:
-                            mst = os.stat(m, dir_fd=dir_fd, follow_symlinks=False)
-                        except OSError:
-                            continue
-                        if stat.S_ISREG(mst.st_mode) and mst.st_mtime >= too_old:
+                    for m in members:
+                        mst = stats_by_name.get(m)
+                        if mst is not None and stat.S_ISREG(mst.st_mode) and mst.st_mtime >= too_old:
                             any_fresh = True
                             break
-                if any_busy or any_fresh:
-                    protected.update(mtuple)
-                for m in mtuple:
-                    group_members.setdefault(m, set()).update(mtuple)
+                if any_busy or any_fresh or any(m in symlink_targets for m in members):
+                    protected.update(members)
+                for m in members:
                     group_keys.setdefault(m, set()).update(ktuple)
             for n in names:
                 if n.startswith("."):
@@ -804,43 +820,26 @@ class Receiver:
                     continue
                 if n in protected:
                     continue
+                st = stats_by_name.get(n)
+                if st is None or not (stat.S_ISREG(st.st_mode) and st.st_mtime < too_old):
+                    continue
                 key = (folder, folded(base))
                 check_keys = group_keys.get(n, (key,))
                 with self._lock:
                     if any(k in self._busy for k in check_keys):
                         continue
-                try:
-                    st = os.stat(n, dir_fd=dir_fd, follow_symlinks=False)
-                except OSError:
-                    continue
-                if not (stat.S_ISREG(st.st_mode) and st.st_mtime < too_old):
-                    continue
                 if n.endswith(RECORD) and self._places(folder, base):
                     continue
-                # Re-check _busy, sibling freshness, and file identity/mtime
-                # under _lock so a concurrent _claim cannot resume this file
-                # between stat and unlink.
+                # Re-check _busy, _push_gen, and file identity/mtime under
+                # _lock in O(1) so a concurrent _claim cannot race unlink.
                 with self._lock:
-                    if any(k in self._busy for k in check_keys):
+                    if self._push_gen != gen or any(k in self._busy for k in check_keys):
                         continue
                     try:
                         st2 = os.stat(n, dir_fd=dir_fd, follow_symlinks=False)
                         if (not stat.S_ISREG(st2.st_mode)
                                 or (st2.st_dev, st2.st_ino) != (st.st_dev, st.st_ino)
                                 or st2.st_mtime >= too_old):
-                            continue
-                        sibling_fresh = False
-                        for sib in group_members.get(n, ()):
-                            if sib == n:
-                                continue
-                            try:
-                                sst = os.stat(sib, dir_fd=dir_fd, follow_symlinks=False)
-                            except OSError:
-                                continue
-                            if stat.S_ISREG(sst.st_mode) and sst.st_mtime >= too_old:
-                                sibling_fresh = True
-                                break
-                        if sibling_fresh:
                             continue
                         os.unlink(n, dir_fd=dir_fd)
                     except OSError:
@@ -901,6 +900,7 @@ class Receiver:
                 self._pending_space[s] = pending
             for key in keys:
                 self._busy[key] = s
+            self._push_gen += 1
         for o, push in old.items():
             _log.info("cluster: a new link from %s takes over the push of %s its older "
                       "link left", s.name, files[0].name)

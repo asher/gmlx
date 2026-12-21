@@ -324,7 +324,7 @@ def continue_state(frame: Frame) -> tuple[str, int]:
     state = meta.get("state")
     nbytes = meta.get("bytes")
     if state not in CONTINUE_STATES or not isinstance(nbytes, int) \
-            or isinstance(nbytes, bool) or nbytes < 0:
+            or isinstance(nbytes, bool) or not 0 <= nbytes <= _U64:
         # The peer's values, cut: a meta may hold megabytes.
         raise ClusterProtocolError(
             f"a CONTINUE frame carries a state and a byte count, got state "
@@ -540,30 +540,51 @@ def check_limits(header: Header, *, preauth: bool = False,
 
 
 def read_frame(recv_exact: Callable[[int], Any], *, preauth: bool = False,
-               payload_room: Callable[[], int] | None = None) -> Frame:
+               payload_room: Callable[[], int] | None = None,
+               reserve_payload: Callable[[int, Callable[[], int]], Any] | None = None
+               ) -> Frame:
     """Read one frame through ``recv_exact(n)``, which returns exactly ``n``
     bytes or raises. ``preauth`` holds a handshake frame to its limits, and
-    ``payload_room`` bounds the payload (see :func:`check_limits`)."""
+    ``payload_room`` bounds the payload (see :func:`check_limits`). With
+    ``reserve_payload``, payloads past ``ROOM_FREE_MAX`` are atomically
+    checked and leased until receive fails or the returned frame is dropped."""
     header = parse_header(recv_exact(HEADER.size))
-    check_limits(header, preauth=preauth, payload_room=payload_room)
-    body = recv_exact(header.body_len) if header.body_len else b""
+    lease = None
+    if (not preauth and header.payload_len > ROOM_FREE_MAX
+            and payload_room is not None and reserve_payload is not None):
+        # Validate non-room limits before reserving bytes.
+        check_limits(header, preauth=preauth, payload_room=None)
+        lease = reserve_payload(header, payload_room)
+    else:
+        check_limits(header, preauth=preauth, payload_room=payload_room)
+    released_on_err = False
     try:
-        descs, stats, meta = parse_body(header, body)
-    finally:
-        close_body = getattr(body, "close", None)
-        if callable(close_body):
-            close_body()
-    payload = recv_exact(header.payload_len) if header.payload_len else b""
-    try:
-        # On success, Frame.tensors hold memoryview slices into payload (an
-        # anonymous mmap past RECV_CHUNK), so closing payload here would raise
-        # BufferError; it unmaps once the returned Frame is released.
-        return build(header, descs, stats, meta, payload)
+        body = recv_exact(header.body_len) if header.body_len else b""
+        try:
+            descs, stats, meta = parse_body(header, body)
+        finally:
+            close_body = getattr(body, "close", None)
+            if callable(close_body):
+                close_body()
+        payload = recv_exact(header.payload_len) if header.payload_len else b""
+        try:
+            # On success, Frame.tensors hold memoryview slices into payload (an
+            # anonymous mmap past RECV_CHUNK), so closing payload here would raise
+            # BufferError; it unmaps once the returned Frame is released.
+            frame = build(header, descs, stats, meta, payload)
+        except BaseException:
+            close_payload = getattr(payload, "close", None)
+            if callable(close_payload):
+                close_payload()
+            raise
     except BaseException:
-        close_payload = getattr(payload, "close", None)
-        if callable(close_payload):
-            close_payload()
+        released_on_err = True
+        if lease is not None:
+            lease.release()
         raise
+    if lease is not None and not released_on_err:
+        frame._payload_lease = lease  # type: ignore[attr-defined]
+    return frame
 
 
 def decode(data) -> Frame:

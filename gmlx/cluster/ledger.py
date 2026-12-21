@@ -217,17 +217,8 @@ class _Sink:
 
     def _open_locked(self, path: str) -> None:
         self._close_locked()
-        target = _own_file(path, self.HEADER)
-        flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
-                 | getattr(os, "O_NOFOLLOW", 0)
-                 | getattr(os, "O_NONBLOCK", 0)
-                 | os.O_CLOEXEC)
-        fd = os.open(target, flags, 0o600)
+        target, fd, new = _open_own_file(path, self.HEADER)
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise OSError(errno.EINVAL, "not a regular file", target)
-            new = st.st_size == 0
             f = os.fdopen(fd, "a", newline="", encoding="utf-8")
             fd = -1
             self._file = f
@@ -274,6 +265,35 @@ def _csv_cell(value: str) -> str:
     return value
 
 
+def _open_own_file(path: str, header: tuple) -> tuple[str, int, bool]:
+    """Open ``path`` (or ``path.1``, ``path.2``, ...) without following
+    symlinks, verifying on the same fd that it is a regular file that is
+    empty or starts with ``header``."""
+    want = ",".join(header)
+    candidate, n = path, 0
+    flags = (os.O_RDWR | os.O_CREAT | os.O_APPEND
+             | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0) | os.O_CLOEXEC)
+    while True:
+        fd = os.open(candidate, flags, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file", candidate)
+            if st.st_size == 0:
+                return candidate, fd, True
+            raw = os.pread(fd, len(want) + 2, 0)
+            first = raw.decode("utf-8", errors="replace").split("\n", 1)[0].rstrip("\r")
+            if first == want:
+                return candidate, fd, False
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+        n += 1
+        candidate = f"{path}.{n}"
+
+
 def _own_file(path: str, header: tuple) -> str:
     """``path``, unless it holds rows under another header: then the first
     of ``path.1``, ``path.2`` and so on that is empty or has this one."""
@@ -287,16 +307,16 @@ def _own_file(path: str, header: tuple) -> str:
         except FileNotFoundError:
             return candidate
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
                 raise OSError(errno.EINVAL, "not a regular file", candidate)
-            with os.fdopen(fd, "r", encoding="utf-8", errors="replace", newline="") as f:
-                fd = -1
-                # A bounded read: the target may be one long line.
-                first = f.readline(len(want) + 2).rstrip("\r\n")
+            if st.st_size == 0:
+                return candidate
+            raw = os.pread(fd, len(want) + 2, 0)
+            first = raw.decode("utf-8", errors="replace").split("\n", 1)[0].rstrip("\r")
         finally:
-            if fd >= 0:
-                os.close(fd)
-        if not first or first == want:
+            os.close(fd)
+        if first == want:
             return candidate
         n += 1
         candidate = f"{path}.{n}"

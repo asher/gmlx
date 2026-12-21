@@ -95,7 +95,8 @@ def test_a_cut_sweep_pins_each_arm_and_puts_the_pin_back(s):
     # Each pin expects the one before it and keeps its split from learning.
     pins = [b for p, b in api.posts if p == "/v1/cluster/pin"]
     assert pins == [_arm_pin(c, before) for c, before in ((1, None), (2, 1), (3, 2))] + [
-        {"model": "tiny", "expect": {"nodes": ["alpha", "beta"], "cuts": [3]}}]
+        {"model": "tiny", "expect": {"nodes": ["alpha", "beta"], "cuts": [3],
+                                     "learn": False, "bench": True}}]
     assert _pins(s) == []
     assert doc["meta"]["restore"] == "done"
     # Each prompt is new to the prefix cache.
@@ -112,7 +113,8 @@ def test_a_cut_sweep_pins_each_arm_and_puts_the_pin_back(s):
 def _arm_pin(cut, before):
     return {"model": "tiny", "nodes": ["alpha", "beta"], "cuts": [cut], "learn": False,
             "bench": True, "expect": None if before is None else {"nodes": ["alpha", "beta"],
-                                                   "cuts": [before]}}
+                                                   "cuts": [before], "learn": False,
+                                                   "bench": True}}
 
 
 def gguf_id(s):
@@ -139,7 +141,8 @@ def test_a_step_sweep_pins_once_and_runs_each_prompt_length(s):
     assert all(r["placed"]["cuts"] == [2] for r in doc["results"].values())
     pins = [b for p, b in api.posts if p == "/v1/cluster/pin"]
     assert pins == [_arm_pin(2, None),
-                    {"model": "tiny", "expect": {"nodes": ["alpha", "beta"], "cuts": [2]}}]
+                    {"model": "tiny", "expect": {"nodes": ["alpha", "beta"], "cuts": [2],
+                                                 "learn": False, "bench": True}}]
     assert doc["config"]["steps"] == [16, 64]
     assert len(api.prompts[2].split()) > len(api.prompts[0].split())
 
@@ -412,7 +415,8 @@ def test_ctrl_c_mid_arm_puts_the_pin_back(s):
     with pytest.raises(KeyboardInterrupt):
         B.bench(api, "tiny", cuts=((1,), (2,)), repeat=1)
     assert api.posts[-1] == ("/v1/cluster/pin", {
-        "model": "tiny", "expect": {"nodes": ["alpha", "beta"], "cuts": [2]}})
+        "model": "tiny", "expect": {"nodes": ["alpha", "beta"], "cuts": [2],
+                                    "learn": False, "bench": True}})
     assert _pins(s) == []
 
 
@@ -565,7 +569,8 @@ def test_a_model_in_use_is_pinned_once_its_requests_end(s):
     second = [b for p, b in api.posts if p == "/v1/cluster/pin" and b.get("cuts") == [2]]
     assert len(second) >= 2, second
     # Sent again, the pin expects itself.
-    assert second[-1]["expect"] == {"nodes": ["alpha", "beta"], "cuts": [2]}
+    assert second[-1]["expect"] == {"nodes": ["alpha", "beta"], "cuts": [2],
+                                    "learn": False, "bench": True}
     r = doc["results"]["alpha,beta|2"]
     assert "error" not in r and r["placed"]["cuts"] == [2]
 

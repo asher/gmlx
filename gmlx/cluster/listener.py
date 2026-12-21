@@ -209,6 +209,7 @@ class Listener:
         self.reply_meta: ReplyMeta | None = None
         self.timeouts = timeouts or Timeouts()
         self.addresses: list[str] = []
+        self._bound_non_loopback = False
         self.active = False
         self.refusal: str | None = None
         # The last start found the port held by another process.
@@ -380,6 +381,8 @@ class Listener:
                 port = sock.address[1]
             self._sockets.append(sock)
             self.addresses.append(host)
+            if not discovery.is_loopback_bind(host):
+                self._bound_non_loopback = True
         if not self._sockets:
             self.refusal = f"cluster: no address to listen on port {self.port}"
             _log.warning(self.refusal)
@@ -410,6 +413,7 @@ class Listener:
             socks = list(self._sockets)
             self._sockets.clear()
             self.addresses.clear()
+            self._bound_non_loopback = False
         for s in socks:
             s.close()
 
@@ -858,9 +862,7 @@ class Listener:
         # stored non-loopback host against loopback (e.g. SSH-forwarded)
         # connects when this listener itself binds a non-loopback address.
         port = identity.port_of(theirs.get("port"))
-        non_loopback_listener = any(
-            not discovery.is_loopback_bind(a) for a in self.addresses
-        )
+        non_loopback_listener = self._bound_non_loopback
         try:
             self.home.update_address(id_c, _host_of(conn.peer), port,
                                      expected_key=peer.key,

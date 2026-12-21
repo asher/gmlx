@@ -222,6 +222,8 @@ class _FreeFlusher:
 
     def _dispatch(self, due: set) -> None:
         for link in due:
+            if link.closed:
+                continue
             if link._flushing or not link._frees:
                 # Its own thread sends what is queued, this too.
                 continue
@@ -253,7 +255,7 @@ class _FreeFlusher:
             link._flushing = False
             # A request held the link, or frees were queued while this sent
             # the others; after a failure, the next free or request sends.
-            if held or (not failed and link._frees and not link.closed):
+            if (held or (not failed and link._frees)) and not link.closed:
                 self._q.put(link)
 
 
@@ -352,6 +354,8 @@ class Link:
         """Queue a CACHE_FREE; it goes out ahead of the next request, or
         within FREE_FLUSH_S while the link is idle. Takes no lock, so a
         finalizer may call it."""
+        if self.conn.closed:
+            return
         self._frees.append(int(handle))
         _FLUSHER.wake(self)
 
@@ -477,10 +481,10 @@ class Link:
         d = deadline or deadline_for(op, self.timeouts)
         with self._held(op):
             self._check_open()
-            if not preauth:
-                self._flush_locked()
-            seq = self._next_seq()
             clock = _Clock(d, time.monotonic())
+            if not preauth:
+                self._flush_locked(deadline=clock.due())
+            seq = self._next_seq()
             self.conn.send(Frame(op=op, seq=seq, flags=flags & ~Flag.NO_REPLY, model=model,
                                  handle=handle, aux=aux, meta=meta, stats=stats,
                                  tensors=list(tensors)), deadline=clock.due())

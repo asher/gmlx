@@ -353,6 +353,41 @@ class Hop(SegmentRef):
         live = reply_meta.get("live_bytes")
         if isinstance(live, int) and not isinstance(live, bool) and live >= 0:
             self.live_bytes = live
+        if "headroom_bytes" in reply_meta:
+            hb = _headroom(reply_meta.get("headroom_bytes"))
+            if hb is not None:
+                self.headroom_bytes = hb
+        return reply_meta
+
+    def clone_evictable(self, handle: int) -> dict:
+        """Clone a snapshot or non-live handle without breaking the split if
+        the follower evicted it for room or declined the clone."""
+        from .cache import ClusterCacheMiss
+
+        meta = {"handles": [int(handle)], "snapshot": False}
+        try:
+            reply_meta = self.link.request(
+                Op.CACHE_CLONE, model=self.model_id, meta=meta
+            ).meta or {}
+        except ClusterRemoteError as e:
+            if e.status in (Status.E_NOT_FOUND, Status.E_STALE,
+                            Status.E_NO_ROOM, Status.E_REFUSED):
+                raise ClusterCacheMiss(
+                    f"the follower declined the copy or no longer holds its "
+                    f"source ({Status(e.status).name})"
+                ) from e
+            self._failed(e, request=True)
+            raise
+        except ClusterLinkError as e:
+            self._failed(e, request=True)
+            raise
+        live = reply_meta.get("live_bytes")
+        if isinstance(live, int) and not isinstance(live, bool) and live >= 0:
+            self.live_bytes = live
+        if "headroom_bytes" in reply_meta:
+            hb = _headroom(reply_meta.get("headroom_bytes"))
+            if hb is not None:
+                self.headroom_bytes = hb
         return reply_meta
 
     def queue_free(self, handle: int) -> None:

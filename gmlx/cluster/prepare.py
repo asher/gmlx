@@ -508,7 +508,12 @@ class Splits:
         try:
             got = profiles.measure(split)
             ids = {self.name: self.node_id}
+            for o in prep.offers:
+                if o.node_id:
+                    ids[o.name] = o.node_id
             for name in set(got["nodes"]) | set(got["links"]):
+                if name in ids:
+                    continue
                 rec = self.home.find(name) if name != self.name else None
                 if rec is not None:
                     ids[name] = rec.node_id

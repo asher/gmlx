@@ -645,9 +645,14 @@ def save_bench(home, identity: str, pdoc: dict, *,
                     merged_node["decode_layer_s"] = entry["decode_layer_s"]
                     merged_node["decode_samples"] = entry.get("decode_samples") or 0
                 if entry.get("prefill_layer_s") is not None:
-                    merged_node["prefill_layer_s"] = entry["prefill_layer_s"]
-                    merged_node["prefill_fixed_s"] = entry.get("prefill_fixed_s")
-                    merged_node["prefill_samples"] = entry.get("prefill_samples") or 0
+                    new_fix = entry.get("prefill_fixed_s")
+                    old_fix = (merged_node.get("prefill_fixed_s")
+                               if merged_node.get("prefill_layer_s") is not None
+                               else None)
+                    if not (old_fix is not None and new_fix is None):
+                        merged_node["prefill_layer_s"] = entry["prefill_layer_s"]
+                        merged_node["prefill_fixed_s"] = new_fix
+                        merged_node["prefill_samples"] = entry.get("prefill_samples") or 0
                 nodes[name] = merged_node
             else:
                 nodes[name] = dict(entry)

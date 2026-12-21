@@ -667,7 +667,7 @@ class SegmentHost:
                     f"a hidden state of {rows} rows for a cache of {held.rows}"))
             grow = self._grow_for(held, int(h.shape[1]))
             promote = 0 if held.live else held.nbytes
-            self._admit(max(grow, transient), "a FORWARD", promote=promote)
+            self._admit(grow + transient, "a FORWARD", promote=promote)
         elif transient > 0:
             self._admit(transient, "a FORWARD")
         caches = held.caches if held is not None else None
@@ -802,11 +802,19 @@ class SegmentHost:
         handles = [h for h, _n in victims]
         if room is not None:
             room.freeing(handles)
+        promoted = {
+            h for h, _n in victims
+            if h in self.held and self.held[h].live
+        }
+        gone: list[int] = []
         try:
             gone = self._unhold(victims)
         finally:
             if room is not None:
-                room.dropped(handles)
+                room.dropped(
+                    handles,
+                    freed=[h for h in handles if h not in promoted],
+                )
         if gone and self.on_evicted is not None:
             self.on_evicted(gone)
 
@@ -864,6 +872,13 @@ class SegmentHost:
         rows, cols = int(h.shape[0]), int(h.shape[1])
         if cols <= 1:
             return 0
+        from gmlx.serve.mem_preflight import FixedRows
+
+        if (self.spec.kv_rates is not None
+                and not any(not isinstance(win, FixedRows)
+                            for win, _ in self.spec.kv_rates)):
+            # State-only or MLP-only segment: no attention score transient.
+            return int(h.nbytes)
         from gmlx.device import cpu_default_device
         from gmlx.envflags import env_bool
         from gmlx.gen.prefill_decay import (_live_rows, fused_mask_bytes,
@@ -1067,9 +1082,7 @@ class SegmentHost:
         if op == Op.CACHE_MAKE:
             stamp = _cascade_of(meta)
             held = self._make(meta)
-            out = self._made(new, held)
-            _restamp(held, stamp)
-            return out
+            return self._made(new, held, stamp=stamp, has_stamp=True)
         if op == Op.CACHE_TRIM:
             raise SegmentOpError(Status.E_REFUSED, "a remote segment's cache is not trimmed")
         target = hs[0]
@@ -1077,12 +1090,12 @@ class SegmentHost:
             self._each(target, op, meta)
         elif op == Op.CACHE_EXTEND:
             stamp = _cascade_of(meta)
-            self._extend(target, hs[1])
+            self._extend(target, hs[1], handle=handles[0])
             _restamp(target, stamp)
         elif op == Op.CACHE_FILTER:
             stamp = _cascade_of(meta)
             if "rows" in meta or stamp is _NO_STAMP:
-                self._filter(target, meta)
+                self._filter(target, meta, handle=handles[0])
             _restamp(target, stamp)
         elif op == Op.CACHE_EXTRACT:
             row = _row(meta.get("row"), "row", target)
@@ -1106,13 +1119,15 @@ class SegmentHost:
         target.nbytes = _nbytes(target.caches)
         return _reply(target.caches, target.nbytes)
 
-    def _made(self, new: int | None, held: _Held) -> dict:
+    def _made(self, new: int | None, held: _Held, *, stamp=None,
+              has_stamp: bool = False) -> dict:
         assert new is not None
         # Unstamped until the coordinator's stand-in sends its stamp.
-        _restamp(held, None)
+        _restamp(held, stamp if (has_stamp and stamp is not _NO_STAMP) else None)
         held.nbytes = _nbytes(held.caches)
+        meta = _reply(held.caches, held.nbytes)
         self.held[new] = held
-        return {"handle": new, **_reply(held.caches, held.nbytes)}
+        return {"handle": new, **meta}
 
     def _make(self, meta: dict) -> _Held:
         from types import SimpleNamespace
@@ -1142,19 +1157,25 @@ class SegmentHost:
         kw = {k: _counts(meta[k], k, target.rows)
               for k in ("left_padding", "lengths", "right_padding")
               if name == "prepare" and meta.get(k) is not None}
+        target.live = True
         for f in fns:
             f(**kw)
         _eval(target.caches)
-        target.live = True
 
-    def _extend(self, a: _Held, b: _Held) -> None:
+    def _extend(self, a: _Held, b: _Held, *, handle: int | None = None) -> None:
         from gmlx._vendor.mlx_vlm.generate import ar
 
-        a.caches = list(ar._extend_cache(a.caches, b.caches))
-        a.batch = a.live = True
+        a.live = True
+        try:
+            a.caches = list(ar._extend_cache(a.caches, b.caches))
+        except BaseException:
+            if handle is not None:
+                self.held.pop(handle, None)
+            raise
+        a.batch = True
         a.rows += b.rows
 
-    def _filter(self, target: _Held, meta: dict) -> None:
+    def _filter(self, target: _Held, meta: dict, *, handle: int | None = None) -> None:
         import mlx.core as mx
 
         if not target.batch:
@@ -1175,10 +1196,15 @@ class SegmentHost:
         if not all(callable(f) for f in fns):
             raise SegmentOpError(Status.E_REFUSED, "a layer's cache has no filter()")
         keep = mx.array(rows, mx.int32)
-        for f in fns:
-            f(keep)
-        _eval(target.caches)
         target.live = True
+        try:
+            for f in fns:
+                f(keep)
+            _eval(target.caches)
+        except BaseException:
+            if handle is not None:
+                self.held.pop(handle, None)
+            raise
         target.rows = len(rows)
 
     def _clone(self, src: _Held, snapshot: bool, new: int | None = None,
@@ -1261,11 +1287,11 @@ class SegmentHost:
         from gmlx._vendor.mlx_vlm.apc_adapters import reserve_checkpoint_capacity
 
         targets: list = []
+        target.live = True
         for c in target.caches:
             reserve_checkpoint_capacity(c, min_capacity_tokens=tokens, eval_targets=targets)
         if targets:
             mx.eval(targets)
-        target.live = True
 
 
 def _headroom() -> int | None:
@@ -1477,7 +1503,12 @@ def _extract(cache, row: int, *, lazy: bool = False):
         return ((lazy and _row_view(cache)) or cache.extract)(row)
     if row != 0:
         raise SegmentOpError(Status.E_PROTO, f"row {row} of a layer that holds one row")
-    return cache if lazy else _clone_row_faithful(cache)
+    if lazy:
+        return cache
+    cloned = _clone_row_faithful(cache)
+    if cloned is None:
+        raise SegmentOpError(Status.E_REFUSED, "the layer's cache could not be extracted")
+    return cloned
 
 
 def _eval(caches) -> None:
@@ -2042,14 +2073,18 @@ class Hosting:
         tables = _tables_meta(req.meta or {})
         dtype = _dtype_meta(req.meta or {})
         kind = None if vlm is None else vlm["model_type"]
-        want = (identity, start, end, kind, _variant(vlm, rope, tables, dtype), msa)
+        def _msa_key(msa):
+            return None if msa is None else (msa["dense"], msa["sidecar"])
+
+        want = (identity, start, end, kind, _variant(vlm, rope, tables, dtype),
+                _msa_key(msa))
         link = self._link(s)
         with self._lock:
             existing = list(link.models.items())
         for mid, entry in existing:
             spec = entry.segment.spec
             if (spec.identity, spec.start, spec.end, spec.kind, spec.variant,
-                    spec.msa) != want:
+                    _msa_key(spec.msa)) != want:
                 if entry.segment.stopped:
                     with self._lock:
                         link.models.pop(mid, None)
@@ -2362,7 +2397,11 @@ class Hosting:
         if new is not None:
             link.handles[new] = mid
         if isinstance(out, dict):
-            out = {**out, "live_bytes": host.live_bytes}
+            hb = _headroom()
+            extra = {"live_bytes": host.live_bytes}
+            if hb is not None and "headroom_bytes" not in out:
+                extra["headroom_bytes"] = hb
+            out = {**out, **extra}
         return req.reply(meta=out, handle=new if new is not None else req.handle)
 
     # FORWARD.
@@ -2499,8 +2538,10 @@ def _check_kv_bytes(kv_bytes: int) -> None:
 
     ram = ram_bytes()
     if ram and kv_bytes > ram:
+        shown = (f"{kv_bytes / 1e9:.1f} GB" if kv_bytes.bit_length() <= 63
+                 else "more than 2^63 bytes")
         raise SegmentOpError(Status.E_NO_ROOM, (
-            f"the LOAD names {kv_bytes / 1e9:.1f} GB of KV room, more than this Mac's "
+            f"the LOAD names {shown} of KV room, more than this Mac's "
             f"{ram / 1e9:.1f} GB of memory"))
 
 

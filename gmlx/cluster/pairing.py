@@ -158,10 +158,13 @@ class PeerRecord:
         return getattr(self, "_home", None)
 
     def key_bytes(self) -> bytes:
-        """The key; ValueError for a stored value that is not hex text."""
+        """The 32-byte key; ValueError for a stored value that is not 32-byte hex."""
         if not isinstance(self.key, str):
             raise ValueError("the stored key is not text")
-        return bytes.fromhex(self.key)
+        raw = bytes.fromhex(self.key)
+        if len(raw) != 32:
+            raise ValueError(f"the stored key is {len(raw)} bytes, expected 32")
+        return raw
 
     def public(self) -> dict:
         """The record without its key."""
@@ -481,7 +484,7 @@ class ClusterHome:
                 if expected_key is not None and p.key != expected_key:
                     return
                 if (preserve_non_loopback and discovery.is_loopback_bind(host)
-                        and not discovery.is_loopback_bind(p.host)):
+                        and bool(p.host) and not discovery.is_loopback_bind(p.host)):
                     host = p.host
                 want = p.port if port is None else port
                 if (p.host, p.port) != (host, want):

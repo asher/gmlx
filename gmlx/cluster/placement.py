@@ -980,12 +980,11 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
         def _node_overhead(offer: Offer) -> int:
             if offer.local:
                 return int(overhead)
-            nax = _chip_nax(offer.chip)
+            # Unknown chip defaults conservatively to non-NAX.
+            nax = bool(_chip_nax(offer.chip))
             if offer.ram_bytes > 0:
                 peer_ws = capacity.working_set_for_ram(float(offer.ram_bytes))
                 peer_cap = max(2e9, 0.05 * float(peer_ws))
-            elif offer.room_bytes > 0:
-                peer_cap = max(2e9, 0.05 * float(offer.room_bytes))
             else:
                 peer_cap = None
             try:

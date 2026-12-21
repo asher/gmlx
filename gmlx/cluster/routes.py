@@ -348,18 +348,25 @@ class PinChanged(Refused):
 
 
 def _expected(body: dict):
-    """``(whether the body has expect, the pin it expects)``."""
+    """``(whether the body has expect, the pin it expects, optional (learn, bench))``."""
     from .cli import PinError, plan_pins
 
     if "expect" not in body:
-        return False, None
+        return False, None, None
     v = body["expect"]
     if v is None:
-        return True, None
+        return True, None, None
     if not isinstance(v, dict):
         raise PinError(f"expect is a pin or null, got {v!r}")
     pins, _forced = plan_pins(*_pin_fields(v), None, flags=("expect.nodes", "expect.cuts"))
-    return True, pins
+    flags = None
+    if "learn" in v or "bench" in v:
+        e_learn = v.get("learn", True)
+        e_bench = v.get("bench", False)
+        if not isinstance(e_learn, bool) or not isinstance(e_bench, bool):
+            raise PinError("expect.learn and expect.bench are true or false")
+        flags = (e_learn, e_bench)
+    return True, pins, flags
 
 
 def pin(body: dict) -> dict:
@@ -387,17 +394,20 @@ def pin(body: dict) -> dict:
     for k, v in (("learn", learn), ("bench", bench)):
         if not isinstance(v, bool):
             raise ValueError(f"{k} is true or false, got {v!r}")
-    expects, expected = _expected(body)
+    expects, expected, expected_flags = _expected(body)
     check_pinned_nodes(pins, node.name, node.home.peers())
     if pins is not None:
         _check_pin(model, path, rm, pins)
+    effective_learn = learn and not bench
     with _PIN_LOCK:
         now, now_learn = node.splits.pin_state(path)
-        if expects and now != expected:
+        now_bench = node.splits.bench_pinned(path)
+        if expects and (now != expected or (
+                expected_flags is not None and (now_learn, now_bench) != expected_flags)):
             raise PinChanged(f"the pin of {model} is not the one expected: it is "
                              f"{_pin_text(now) if now is not None else 'none'}",
-                             _pin_doc(now, now_learn, node.splits.bench_pinned(path)))
-        node.splits.pin(path, pins, learn=learn, bench=bench)
+                             _pin_doc(now, now_learn, now_bench))
+        node.splits.pin(path, pins, learn=effective_learn, bench=bench)
     busy = False
     evicted = False
     try:
@@ -413,7 +423,7 @@ def pin(body: dict) -> dict:
               f"is pinned to {_pin_text(pins)}" if pins is not None else "has no pin",
               "; it loads so once its requests end and it unloads" if busy else "")
     return {"model": model, "file": os.path.basename(path),
-            "pin": _pin_doc(pins, learn, bench),
+            "pin": _pin_doc(pins, effective_learn, bench),
             "evicted": evicted, "busy": busy}
 
 

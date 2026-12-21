@@ -165,7 +165,10 @@ def test_a_first_forward_with_no_kv_rates_is_priced_by_the_models_width(follower
     assert e.status == Status.E_NO_ROOM and "FORWARD" in e.message
     rate = host.call(host._unmeasured_rate)
     assert rate == 4 * width * (host.spec.end - host.spec.start)
-    host.headroom = lambda: 64 * rate
+    transient = host.call(
+        lambda: host._forward_transient(mx.zeros((1, 64, width), mx.float16), None)
+    )
+    host.headroom = lambda: 64 * rate + transient
     f.link.request(Op.FORWARD, model=mid, handle=h, tensors=[t])
 
 
@@ -2337,15 +2340,392 @@ def test_copied_bytes_pooled_size4_subclasses_local_aux_live_pairing_overflow_le
     assert len(seen_deadlines) == 2
     assert seen_deadlines[0] is not None and seen_deadlines[0] == seen_deadlines[1]
 
-    # 6. APCManager.store_exact_cache skips disk.flush() for remote caches.
+    # 6. APCManager.store_exact_cache still flushes pending local disk writes
+    # before headroom checks, while skipping save_exact_cache for remote caches.
     flushed: list[bool] = []
+    saved: list[bool] = []
     mgr = APCManager(num_blocks=0)
     mgr._exact_cache_max = 0
     mgr.exact_cache_min_tokens = 1
     mgr.disk = SimpleNamespace(
         flush=lambda: flushed.append(True),
-        save_exact_cache=lambda *a, **k: True,
+        save_exact_cache=lambda *a, **k: saved.append(True) or True,
     )
     remote = SimpleNamespace(cluster_remote=True, nbytes=1024)
     assert mgr.store_exact_cache([1, 2, 3], [remote]) is False
-    assert flushed == []
+    assert flushed == [True]
+    assert saved == []
+
+
+def test_cluster_startup_rollback_and_splits_closed_fences(monkeypatch):
+    from types import SimpleNamespace
+
+    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.serve.patches import cluster as pc
+    from test_residency import GB, make_pool
+
+    _, pool, _ = make_pool(100, {"/m.gguf": 10})
+    monkeypatch.setattr(
+        pc, "_bind",
+        lambda _node, _retry: (_ for _ in ()).throw(RuntimeError("bind boom")),
+    )
+    cfg = SimpleNamespace(
+        cluster=SimpleNamespace(
+            enabled=True, name="alpha", port=0, bind="loopback", transport="tcp",
+            discover=False, coordinate="auto", reserve_gb=0.0,
+            push_reserve_gb=0.0, push_dir=None, drain_wait_s=5.0,
+            timeout_s=5.0, forward_timeout_s=5.0, load_queue_timeout_s=5.0,
+            load_timeout_s=5.0,
+        ),
+        model_dirs=[],
+    )
+    with pytest.raises(RuntimeError, match="bind boom"):
+        pc.start_cluster(cfg, pool, addresses=("127.0.0.1",), live=False)
+    assert pool._splits_closed is False
+
+    # _splits_closed blocks prep.splits.make inside pool.acquire.
+    made: list[bool] = []
+    prep = SimpleNamespace(
+        policy="always", tried=False, ready=False, yielded=None,
+        offer_room=0,
+        splits=SimpleNamespace(make=lambda *_a, **_k: made.append(True)),
+        close=lambda: None,
+    )
+    monkeypatch.setattr(pool, "_prepare_split", lambda *_a, **_k: prep)
+    with pool._lock:
+        pool._splits_closed = True
+    with pytest.raises(LoadDeferred, match="shutting down"):
+        pool.acquire("/m.gguf", None, "auto")
+    assert made == []
+    assert pool._building == 0
+
+    # ServeNode.listening() acquires pool._lock when resetting _splits_closed.
+    class _SpyLock:
+        def __init__(self):
+            self.depth = 0
+            self.seen_held = False
+
+        def __enter__(self):
+            self.depth += 1
+            return self
+
+        def __exit__(self, *_a):
+            self.depth -= 1
+
+    spy_lock = _SpyLock()
+
+    class _LockPool:
+        def __init__(self):
+            self._lock = spy_lock
+            self._splits_closed_val = True
+            self.splits = None
+            self.drain_wait_s = 0.0
+
+        @property
+        def _splits_closed(self):
+            return self._splits_closed_val
+
+        @_splits_closed.setter
+        def _splits_closed(self, v):
+            if v is False:
+                spy_lock.seen_held = spy_lock.depth > 0
+            self._splits_closed_val = v
+
+    lp = _LockPool()
+    node = pc.ServeNode(
+        SimpleNamespace(
+            port=9000, addresses=("127.0.0.1",), stop=lambda **_k: None,
+        ),
+        SimpleNamespace(close=lambda **_k: None),
+        pool=lp, home=SimpleNamespace(node_id=lambda: "n1"),
+        ccfg=cfg.cluster, name="alpha",
+    )
+    node.listening()
+    assert spy_lock.seen_held is True
+    assert lp._splits_closed is False
+    assert pool._budget == 100 * GB
+
+
+def test_payload_lease_reserves_concurrent_room_and_releases():
+    import gc
+    import io
+
+    from gmlx.cluster import protocol, transport
+
+    need = protocol.ROOM_FREE_MAX + 1024
+    raw_hdr = protocol.encode(
+        protocol.Frame(op=protocol.Op.FORWARD, seq=1, meta={"x": 1},
+                       tensors=[protocol.Tensor(0, protocol.Dtype.UINT8, (need,),
+                                                bytes(need))])
+    )
+    wire = b"".join(raw_hdr)
+
+    def make_reader(data: bytes):
+        buf = io.BytesIO(data)
+        return lambda n: buf.read(n)
+
+    room = need + 512
+    assert transport._RECV_RESERVED == 0
+    frame = protocol.read_frame(
+        make_reader(wire), payload_room=lambda: room,
+        reserve_payload=transport._reserve_payload,
+    )
+    assert transport._RECV_RESERVED == need
+    with pytest.raises(transport.ClusterFrameTooLarge) as exc_info:
+        protocol.read_frame(
+            make_reader(wire), payload_room=lambda: room,
+            reserve_payload=transport._reserve_payload,
+        )
+    assert exc_info.value.header.op == protocol.Op.FORWARD
+    assert exc_info.value.header.payload_len == need
+    assert exc_info.value.header.meta_len > 0
+    del frame
+    gc.collect()
+    assert transport._RECV_RESERVED == 0
+
+    # Failure mid-body releases the lease immediately.
+    with pytest.raises(Exception):
+        protocol.read_frame(
+            make_reader(wire[:protocol.HEADER.size]),
+            payload_room=lambda: room,
+            reserve_payload=transport._reserve_payload,
+        )
+    assert transport._RECV_RESERVED == 0
+
+
+def test_bench_restore_changed_flag_busy_reconfirm_and_routes_expect(monkeypatch):
+    from types import SimpleNamespace
+
+    from gmlx.cluster import bench as B, routes as R
+
+    # settle() seeing a learn/bench change sets changed=True and _restore skips POST.
+    posted: list[dict] = []
+    before = {"nodes": ["a", "b"], "cuts": [2], "learn": True, "bench": False}
+    api = SimpleNamespace(
+        get=lambda _path: {"pin": {"nodes": ["a", "b"], "cuts": [2],
+                                   "learn": False, "bench": False}},
+        post=lambda path, body: (posted.append(body) if path == "/v1/cluster/pin" else None)
+        or {"pin": body, "busy": False},
+    )
+    pinner = B._Pinner(api, "m", before, wait=5.0, say=lambda _s: None)
+    pinner.moved = True
+    pinner.unsure = True
+    pinner.sent_state = B._pin_state({"nodes": ["a", "b"], "cuts": [2]},
+                                     {"learn": False, "bench": True})
+    assert B._restore(pinner, before, lambda _s: None) == "changed"
+    assert pinner.changed is True
+    assert posted == []
+
+    # _restore re-confirms after lost reply settles to before, returning busy.
+    calls: list[tuple] = []
+
+    class _BusySpy(B._Pinner):
+        def send(self, pin, extra=None, *, deadline=None):
+            calls.append(deadline)
+            if len(calls) == 1:
+                self.unsure = True
+                self.sent_state = B._pin_state(pin, extra)
+                raise B.BenchError("lost")
+            return {"pin": pin, "busy": True}
+
+        def settle(self):
+            self.unsure = False
+            self.last_state = self.sent_state
+            return None
+
+    bp = _BusySpy(api, "m", {"nodes": ["a", "b"], "cuts": [4]}, wait=10.0,
+                  say=lambda _s: None)
+    bp.moved = True
+    assert B._restore(bp, before, lambda _s: None) == "busy"
+    assert len(calls) == 2 and calls[0] == calls[1]
+
+    # routes._expected parses learn/bench when present, and routes.pin enforces them.
+    ok, pins, flags = R._expected(
+        {"expect": {"nodes": ["a", "b"], "cuts": [2], "learn": True, "bench": False}}
+    )
+    assert ok and pins is not None and flags == (True, False)
+
+
+def test_host_partial_mutation_made_rollback_forward_admit_and_transient(monkeypatch):
+    import mlx.core as mx
+    from types import SimpleNamespace
+
+    from gmlx.cluster import host as H
+    from gmlx.cluster.errors import Status
+    from gmlx.serve.mem_preflight import FixedRows
+
+    # _made does not insert into held when _reply raises.
+    h = object.__new__(H.SegmentHost)
+    h.held = {}
+    monkeypatch.setattr(H, "_reply", lambda *_a: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        h._made(7, H._Held([]))
+    assert 7 not in h.held
+
+    # _filter marks live before mutation and drops the handle on mid-loop failure.
+    h2 = object.__new__(H.SegmentHost)
+    seen_live: list[bool] = []
+
+    class _BadFilter:
+        def __init__(self, fail: bool):
+            self.fail = fail
+
+        def filter(self, _keep):
+            seen_live.append(held.live)
+            if self.fail:
+                raise RuntimeError("mid-filter")
+
+    held = H._Held([_BadFilter(False), _BadFilter(True)], batch=True, live=False, rows=2)
+    h2.held = {11: held}
+    with pytest.raises(RuntimeError, match="mid-filter"):
+        h2._filter(held, {"rows": [0]}, handle=11)
+    assert seen_live == [True, True]
+    assert 11 not in h2.held
+
+    # _forward_transient returns only h.nbytes for state-only and MLP-only segments.
+    h3 = object.__new__(H.SegmentHost)
+    h3.spec = SimpleNamespace(kv_rates=((FixedRows(1), 1024.0),))
+    x = mx.zeros((2, 64, 16), dtype=mx.float16)
+    assert h3._forward_transient(x, None) == int(x.nbytes)
+    h3.spec = SimpleNamespace(kv_rates=())
+    assert h3._forward_transient(x, None) == int(x.nbytes)
+
+    # _check_kv_bytes handles huge ints without OverflowError.
+    with pytest.raises(H.SegmentOpError) as exc_info:
+        H._check_kv_bytes(10**4299)
+    assert exc_info.value.status == Status.E_NO_ROOM
+
+
+def test_hop_cache_op_headroom_splits_learn_ids_and_evictable_clone(monkeypatch):
+    from types import SimpleNamespace
+
+    from gmlx.cluster import (
+        cache as C,
+        hop as hop_mod,
+        identity,
+        ledger as L,
+        pairing,
+        placement,
+        prepare,
+        profile,
+        protocol,
+        push,
+    )
+    from gmlx.cluster.errors import ClusterCacheMiss, ClusterRemoteError, Status
+    from gmlx.stream import table_stream
+
+    # Hop.cache_op updates live_bytes and headroom_bytes together.
+    link = SimpleNamespace(
+        peer="beta", on_evicted=None,
+        request=lambda *_a, **_k: SimpleNamespace(
+            meta={"live_bytes": 4096, "headroom_bytes": 8192}
+        ),
+    )
+    hop = hop_mod.Hop(link, 1, 0, 2)
+    hop.cache_op(protocol.Op.CACHE_RESERVE, (1,), {"tokens": 8})
+    assert hop.live_bytes == 4096 and hop.headroom_bytes == 8192
+
+    # Hop.clone_evictable converts E_NOT_FOUND to ClusterCacheMiss without breaking hop.
+    def _gone_req(*_a, **_k):
+        raise ClusterRemoteError(Status.E_NOT_FOUND, "dropped")
+
+    hop.link = SimpleNamespace(peer="beta", on_evicted=None, request=_gone_req)
+    snap = C.RemoteSegmentCache(hop, handle=5)
+    snap._evictable = True
+    import copy
+
+    with pytest.raises(ClusterCacheMiss):
+        copy.deepcopy(snap)
+    assert hop.broken is None
+
+    # Splits.learn prefers prep.offers node_id over live home.find().
+    seen_ids: dict = {}
+    splits = object.__new__(prepare.Splits)
+    splits.name = "alpha"
+    splits.node_id = "id-alpha"
+    splits.ccfg = SimpleNamespace(learn=True)
+    splits.home = SimpleNamespace(
+        find=lambda _n: SimpleNamespace(node_id="new-beta-id")
+    )
+    monkeypatch.setattr(
+        profile, "measure",
+        lambda _s: {"nodes": {"alpha": {}, "beta": {}}, "links": {}},
+    )
+    monkeypatch.setattr(
+        profile, "learn",
+        lambda _h, _ident, _got, *, ids, **_k: seen_ids.update(ids),
+    )
+    prep = SimpleNamespace(
+        learn=True, identity="x" * 64, model_path="/m.gguf",
+        priced=SimpleNamespace(facts={}),
+        offers=(SimpleNamespace(name="beta", node_id="old-beta-id", chip="M4"),),
+    )
+    splits.learn(prep, object())
+    assert seen_ids["beta"] == "old-beta-id"
+
+    # profile.save_bench preserves calibrated 2-param prefill fit.
+    home = pairing.ClusterHome(Path_tmp := __import__("tempfile").mkdtemp())
+    try:
+        ident = "a" * 64
+        profile.save(home, ident, {
+            "nodes": {"alpha": {"node_id": "n1", "decode_layer_s": 0.01,
+                                "decode_samples": 4, "prefill_layer_s": 0.002,
+                                "prefill_fixed_s": 0.05, "prefill_samples": 3}},
+            "links": {},
+        })
+        profile.save_bench(home, ident, {
+            "nodes": {"alpha": {"node_id": "n1", "decode_layer_s": 0.009,
+                                "decode_samples": 2, "prefill_layer_s": 0.008,
+                                "prefill_fixed_s": None, "prefill_samples": 1}},
+            "links": {},
+        })
+        saved = profile.load(home, ident)
+        assert saved["nodes"]["alpha"]["prefill_fixed_s"] == 0.05
+        assert saved["nodes"]["alpha"]["prefill_layer_s"] == 0.002
+
+        # ledger._own_file skips a file starting with a blank line.
+        from pathlib import Path
+
+        led = Path(Path_tmp) / "stages.csv"
+        led.write_text("\nold\n", encoding="utf-8")
+        assert L._own_file(str(led), ("a", "b")) == f"{led}.1"
+
+        # push.Receiver._sweep protects symlinked .push.part files.
+        import os
+
+        pdir = Path(Path_tmp) / "push"
+        pdir.mkdir()
+        part = pdir / "m.gguf.push.part"
+        part.write_bytes(b"data")
+        old_ts = __import__("time").time() - push.PART_MAX_AGE_S - 100
+        os.utime(part, (old_ts, old_ts))
+        (pdir / "m.gguf").symlink_to(part.name)
+        recv = push.Receiver(
+            SimpleNamespace(name="a", handle=lambda *_a: None,
+                            on_session_end=lambda *_a: None),
+            str(pdir), 0,
+        )
+        recv._sweep(str(pdir))
+        assert part.exists()
+    finally:
+        __import__("shutil").rmtree(Path_tmp, ignore_errors=True)
+
+    # Bound checks in protocol.continue_state, identity.peer_node_fields, pairing.key_bytes.
+    bad_cont = protocol.Frame(op=protocol.Op.LOAD,
+                              meta={"state": protocol.STATE_LOADING, "bytes": 1 << 70})
+    with pytest.raises(protocol.ClusterProtocolError):
+        protocol.continue_state(bad_cont)
+    assert identity.peer_node_fields({"node": {"ram": 1 << 70}})["ram"] == 0
+    with pytest.raises(ValueError, match="32"):
+        pairing.PeerRecord(node_id="n", name="b", key="aa" * 16, host="127.0.0.1",
+                           port=8790).key_bytes()
+
+    # table_stream.segment_table_context propagates tables="memory" to holds_tables.
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    with table_stream.segment_table_context(tables="memory"):
+        assert table_stream.holds_tables("nonexistent_arch") is True
+    with table_stream.segment_table_context(tables="disk"):
+        assert table_stream.holds_tables("nonexistent_arch") is False
+
+    # placement._chip_nax returns None for unknown chip (treated as False in _node_overhead).
+    assert placement._chip_nax("UnknownChip") is None

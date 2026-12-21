@@ -219,7 +219,8 @@ def peer_node_fields(meta) -> dict | None:
         return None
     out: dict = {k: shown(node.get(k)) for k in NODE_FIELDS if k != "ram"}
     ram = node.get("ram")
-    out["ram"] = ram if isinstance(ram, int) and not isinstance(ram, bool) and ram >= 0 else 0
+    out["ram"] = (ram if isinstance(ram, int) and not isinstance(ram, bool)
+                  and 0 <= ram <= (1 << 64) - 1 else 0)
     return out
 
 

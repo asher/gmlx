@@ -261,6 +261,7 @@ class RemoteSegmentCache(_BaseCache):
         # caches hold (None: unstamped, as every cache an op makes is).
         self._casc_seen = None
         self._casc_sent: int | None = None
+        self._evictable = False
         self._lock = threading.Lock()
 
     # The surface the engine probes.
@@ -539,6 +540,8 @@ class RemoteSegmentCache(_BaseCache):
             raise ClusterCacheMiss(
                 "the follower evicted the new prefix snapshot before the clone reply arrived"
             )
+        if meta.get("snapshot"):
+            child._evictable = True
         return child
 
     def prefix_cache_snapshot(self):
@@ -588,12 +591,20 @@ class RemoteSegmentCache(_BaseCache):
             out = RemoteSegmentCache(self.segment, batch=self.batch,
                                      left_padding=self._left_padding)
         else:
-            reply = self._op(Op.CACHE_CLONE, (self.handle,), {"snapshot": False}, mine=False)
+            clone_evictable = getattr(self.segment, "clone_evictable", None)
+            if self._evictable and callable(clone_evictable):
+                reply = clone_evictable(self.handle)
+            else:
+                reply = self._op(Op.CACHE_CLONE, (self.handle,), {"snapshot": False}, mine=False)
+            if not isinstance(reply, dict):
+                raise self._bad(f"a cache op's reply is {type(reply).__name__}, not a map")
             out = self._child(reply, batch=self.batch)
             if out.evicted:
                 raise ClusterCacheMiss(
                     "the follower evicted the cloned cache before the clone reply arrived"
                 )
+            if self._evictable:
+                out._evictable = True
         # A deep copy keeps the stamp, as a local cache's does; the next op
         # or FORWARD sends it to the copy's caches.
         st = self.__dict__.get("_gmlx_cascade")

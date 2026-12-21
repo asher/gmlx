@@ -152,7 +152,7 @@ def split_of(model):
 
 def split_admission(model, kv_bytes: float, transient: float, head: float, *,
                     width: int | None = None, tokens: int | None = None,
-                    live_rows: int = 0):
+                    live_rows: int = 0, live_depth: int | None = None):
     """This Mac's headroom for an admission, and the follower of a split
     model with the least room left: ``(head, follower)``. ``head`` is the
     one :func:`floor` last read on this thread, this Mac's own. When the
@@ -199,7 +199,17 @@ def split_admission(model, kv_bytes: float, transient: float, head: float, *,
             per_row = sum(float(bpt) * _peer_span(win, tokens)
                           for win, bpt in entries)
             total = width * per_row
-            already = min(float(live_kv), live_rows * per_row) if live_rows > 0 else 0.0
+            if live_rows > 0:
+                if live_depth is not None:
+                    live_per_row = sum(
+                        float(bpt) * _peer_span(win, live_depth)
+                        for win, bpt in entries
+                    )
+                    already = min(float(live_kv), live_rows * live_per_row)
+                else:
+                    already = min(float(live_kv), live_rows * per_row)
+            else:
+                already = 0.0
             kv = max(0.0, total - already)
             has_attn = any(not isinstance(win, FixedRows) for win, _ in entries)
             mine = kv + (transient if has_attn else 0.0)

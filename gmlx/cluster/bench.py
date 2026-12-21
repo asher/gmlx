@@ -437,13 +437,15 @@ class _Pinner:
         self.last_state = _pin_state(before)
         self.moved = False
         self.unsure = False
+        self.changed = False
         self.sent = None
         self.sent_state = None
         self.wait = float(wait)
         self.say = say
 
     def body(self, pin, extra=None) -> dict:
-        return {"model": self.model, **(pin or {}), **(extra or {}), "expect": self.last}
+        expect = self.last_state if self.last_state is not None else self.last
+        return {"model": self.model, **(pin or {}), **(extra or {}), "expect": expect}
 
     def _post(self, pin, extra) -> dict:
         try:
@@ -491,6 +493,7 @@ class _Pinner:
             return None
         if now_state == self.last_state:
             return None
+        self.changed = True
         return _pin_text(now)
 
 
@@ -518,9 +521,13 @@ def _restore(pinner: _Pinner, before, say) -> str:
     model, api = pinner.model, pinner.api
 
     def changed(now: str) -> str:
+        pinner.changed = True
         say(f"the pin of {model} was changed while the bench ran ({now}); it is left as it is")
         return "changed"
 
+    if pinner.changed:
+        say(f"the pin of {model} was changed while the bench ran; it is left as it is")
+        return "changed"
     try:
         now = pinner.settle()
     except KeyboardInterrupt:
@@ -535,8 +542,9 @@ def _restore(pinner: _Pinner, before, say) -> str:
         return changed(now)
     if not pinner.moved:
         return "done"
+    deadline = time.monotonic() + pinner.wait
     try:
-        got = pinner.send(before)
+        got = pinner.send(before, deadline=deadline)
     except ApiError as e:
         now = _changed(e)
         if now is None:
@@ -567,7 +575,21 @@ def _restore(pinner: _Pinner, before, say) -> str:
             say(f"the pin of {model} was not put back; to put it back: "
                 f"{_restore_command(api, model, before)}")
             raise
-        return "done"
+        try:
+            got = pinner.send(before, deadline=deadline)
+        except ApiError as e:
+            now = _changed(e)
+            if now is None:
+                raise
+            return changed(now)
+        except KeyboardInterrupt:
+            say(f"the pin of {model} may not be put back; to put it back: "
+                f"{_restore_command(api, model, before)}")
+            raise
+        except BenchError:
+            say(f"the pin of {model} was not put back; to put it back: "
+                f"{_restore_command(api, model, before)}")
+            raise
     if got.get("busy"):
         say(f"{model} is still in use, so it keeps the bench's placement until it unloads; "
             f"once its requests end, put the pin back with: "
@@ -616,6 +638,7 @@ def run_arm(api, model: str, file: str, arm: Arm, *, max_tokens: int, repeat: in
             now = _changed(e)
             if now is None:
                 raise
+            pinner.changed = True
             raise BenchError(f"the pin of {model} was changed while the bench ran ({now}); "
                              "the bench stops") from None
         except BenchError:
@@ -637,6 +660,7 @@ def run_arm(api, model: str, file: str, arm: Arm, *, max_tokens: int, repeat: in
                 now = _changed(e)
                 if now is None:
                     raise
+                pinner.changed = True
                 raise BenchError(f"the pin of {model} was changed while the bench ran "
                                  f"({now}); the bench stops") from None
         if got.get("busy"):

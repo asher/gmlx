@@ -670,7 +670,7 @@ def _offer(home, ccfg, name: str, port: int, addresses, bridge: str | bool = Tru
             adv = discovery.advertise(name, port, dev,
                                       {"node": home.node_id(), "pairing": "1",
                                        "proto": str(PROTO)})
-    addrs = ", ".join(h for h in addresses if h != "127.0.0.1")
+    addrs = ", ".join(h for h in addresses if not _loopback(h))
     if addrs:
         print(f"If it does not find this Mac, add: --host {addrs.split(', ')[0]} "
               f"--port {port}   (this Mac: {addrs})", flush=True)
@@ -722,7 +722,7 @@ def _offer_handed(lst, home, ccfg, name: str, port: int):
     if bound is not None:
         wanted_non_lo = [h for h in wanted if not _loopback(h)]
         bound_non_lo = [h for h in bound if not _loopback(h)]
-        if wanted_non_lo and not (set(wanted_non_lo) & set(bound_non_lo)):
+        if wanted_non_lo and not (set(wanted_non_lo) <= set(bound_non_lo)):
             where = ("the Thunderbolt Bridge" if ccfg.bind == "thunderbolt"
                      else f"the configured cluster interface ({ccfg.bind})")
             print(
@@ -1166,7 +1166,7 @@ def _model_arg(raw: str, config: str | None):
     from gmlx.load.discovery import fill_families, merge_discovered
 
     p = os.path.expanduser(raw)
-    if os.path.exists(p) or raw.lower().endswith(".gguf") or os.sep in raw:
+    if os.path.isfile(p) or raw.lower().endswith(".gguf") or os.sep in raw:
         return p, None
     cfg, _path = load_cli_config(config)
     if cfg is None:
@@ -1323,7 +1323,7 @@ def plan_doc(model: str, path: str, rm, ccfg, home, *, ctx=None, width=None,
     ctx = ctx or (setting.ctx if setting is not None else None)
     width = width or (setting.width if setting is not None else None)
     me = _name(ccfg)
-    peers = check_pinned_nodes(pins, me, home.peers())
+    peers = [] if policy == "never" else check_pinned_nodes(pins, me, home.peers())
     mine = _mine(home, ccfg) if peers else None
     rows = [_peer_state(p, home, ccfg, mine) for p in peers]
     offers = [placement.Offer(me, placement.local_room_bytes(), local=True,
@@ -1634,6 +1634,10 @@ def _cmd_bench(argv, prog: str) -> int:
         doc = bench(api, a.model, sweep=a.sweep, cuts=cuts, steps=steps,
                     prompt_tokens=a.prompt_tokens, max_tokens=a.max_tokens, repeat=a.repeat,
                     restore_wait=a.restore_wait, log=lambda line: print(line, file=sys.stderr))
+    except KeyboardInterrupt:
+        return 130
+    except KeyboardInterrupt:
+        return 130
     except (BenchError, PairingError, OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
