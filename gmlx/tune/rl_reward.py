@@ -10,6 +10,7 @@ import os
 import selectors
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -45,6 +46,9 @@ def load_reward_callable(spec: str) -> Callable[..., float]:
     if expanded.endswith(".py") or os.path.isfile(expanded):
         if not os.path.isfile(expanded):
             raise ValueError(f"reward file not found: {expanded}")
+        parent_dir = os.path.dirname(os.path.abspath(expanded))
+        if parent_dir not in sys.path:
+            sys.path.insert(0, parent_dir)
         mod_spec = importlib.util.spec_from_file_location("_gmlx_rl_reward", expanded)
         if mod_spec is None or mod_spec.loader is None:
             raise ValueError(f"cannot load reward module from {expanded}")
@@ -56,6 +60,9 @@ def load_reward_callable(spec: str) -> Callable[..., float]:
             sys.modules.pop("_gmlx_rl_reward", None)
             raise
     else:
+        cwd = os.getcwd()
+        if "" not in sys.path and cwd not in sys.path:
+            sys.path.insert(0, cwd)
         mod = importlib.import_module(target)
     fn = getattr(mod, attr, None)
     if fn is None or not callable(fn):
@@ -135,6 +142,19 @@ def validate_prompt_items(
     for idx, item in enumerate(prompts):
         if not isinstance(item, dict):
             raise ValueError(f"prompt row {idx} must be a dict, got {type(item).__name__}")
+        row_id = item.get("id")
+        if row_id is not None and (
+            isinstance(row_id, bool) or not isinstance(row_id, (str, int))
+        ):
+            raise ValueError(
+                f"prompt row {idx}: 'id' must be a string or int, "
+                f"got {type(row_id).__name__}"
+            )
+        meta = item.get("meta")
+        if meta is not None and not isinstance(meta, dict):
+            raise ValueError(
+                f"prompt row {idx}: 'meta' must be a dict, got {type(meta).__name__}"
+            )
         if not apply_chat_template:
             if "messages" in item:
                 raise ValueError(
@@ -146,7 +166,39 @@ def validate_prompt_items(
                     f"prompt row {idx}: apply_chat_template=False (--no-chat-template) "
                     "requires a 'prompt' field"
                 )
-        elif "messages" not in item and "prompt" not in item:
+            if not isinstance(item["prompt"], str) or not item["prompt"]:
+                raise ValueError(
+                    f"prompt row {idx}: 'prompt' must be a non-empty string"
+                )
+        elif "messages" in item:
+            msgs = item["messages"]
+            if not isinstance(msgs, list) or not msgs:
+                raise ValueError(
+                    f"prompt row {idx}: 'messages' must be a non-empty list of dicts"
+                )
+            for m_idx, msg in enumerate(msgs):
+                if (
+                    not isinstance(msg, dict)
+                    or not isinstance(msg.get("role"), str)
+                    or not isinstance(msg.get("content"), str)
+                ):
+                    raise ValueError(
+                        f"prompt row {idx}: messages[{m_idx}] must be a dict with "
+                        "string 'role' and 'content'"
+                    )
+            if system_prompt is not None and msgs[0]["role"] == "system":
+                raise ValueError(
+                    f"prompt row {idx}: cannot combine system_prompt "
+                    "(--system-prompt) with a row that already starts with a "
+                    "'system' message"
+                )
+        elif "prompt" in item:
+            if not isinstance(item["prompt"], str):
+                raise ValueError(
+                    f"prompt row {idx}: 'prompt' must be a string, "
+                    f"got {type(item['prompt']).__name__}"
+                )
+        else:
             raise ValueError(
                 f"prompt row {idx}: prompt row must contain 'messages' or 'prompt'"
             )
@@ -203,12 +255,119 @@ def validate_dpo_pair_items(
                 )
 
 
+class _SpawnedProc:
+    """Minimal Popen-like handle for a process spawned in its own process group.
+
+    Uses ``os.posix_spawn(..., setpgroup=0)`` on POSIX so Python never calls
+    ``fork()`` beside Metal-mapped arenas on macOS and Ctrl-C sent to the
+    parent's terminal process group does not kill the reward worker.
+    """
+
+    def __init__(self, argv: list[str], pid: int, stdin: Any, stdout: Any):
+        self.argv = argv
+        self.pid = pid
+        self.stdin = stdin
+        self.stdout = stdout
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        if self.returncode is not None:
+            return self.returncode
+        wpid, status = os.waitpid(self.pid, os.WNOHANG)
+        if wpid == 0:
+            return None
+        self.returncode = os.waitstatus_to_exitcode(status)
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is not None:
+            return self.returncode
+        if timeout is None:
+            _wpid, status = os.waitpid(self.pid, 0)
+            self.returncode = os.waitstatus_to_exitcode(status)
+            return self.returncode
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            rc = self.poll()
+            if rc is not None:
+                return rc
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(self.argv, timeout)
+            time.sleep(0.01)
+
+    def _signal(self, sig: int) -> None:
+        if self.returncode is not None:
+            return
+        try:
+            os.killpg(self.pid, sig)
+        except OSError:
+            try:
+                os.kill(self.pid, sig)
+            except OSError:
+                pass
+
+    def terminate(self) -> None:
+        self._signal(signal.SIGTERM)
+
+    def kill(self) -> None:
+        self._signal(signal.SIGKILL)
+
+
+def _spawn_isolated_worker(argv: list[str]) -> _SpawnedProc | subprocess.Popen[bytes]:
+    if hasattr(os, "posix_spawn") and hasattr(os, "POSIX_SPAWN_DUP2"):
+        r_in, w_in = os.pipe()
+        r_out, w_out = os.pipe()
+        try:
+            file_actions = [
+                (os.POSIX_SPAWN_DUP2, r_in, 0),
+                (os.POSIX_SPAWN_DUP2, w_out, 1),
+                (os.POSIX_SPAWN_CLOSE, r_in),
+                (os.POSIX_SPAWN_CLOSE, w_in),
+                (os.POSIX_SPAWN_CLOSE, r_out),
+                (os.POSIX_SPAWN_CLOSE, w_out),
+            ]
+            pid = os.posix_spawn(
+                argv[0],
+                argv,
+                dict(os.environ),
+                file_actions=file_actions,
+                setpgroup=0,
+            )
+        except BaseException:
+            for fd in (r_in, w_in, r_out, w_out):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+        os.close(r_in)
+        os.close(w_out)
+        return _SpawnedProc(
+            argv,
+            pid,
+            os.fdopen(w_in, "wb", buffering=0),
+            os.fdopen(r_out, "rb", buffering=0),
+        )
+    return subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=None,
+        shell=False,
+        close_fds=False,
+        start_new_session=True,
+        bufsize=0,
+    )
+
+
 class RewardWorker:
     """Persistent JSONL reward subprocess spawned with ``shell=False`` and ``stderr=None``.
 
-    Enforces per-batch response deadlines with ``selectors`` on ``stdout`` so
-    slow workers abort without ``signal.alarm`` and heavy stderr output cannot
-    deadlock on an unread pipe.
+    Runs in its own process group so Ctrl-C in the parent terminal lets the
+    current step finish cleanly and export before shutdown. Enforces per-batch
+    response deadlines with ``selectors`` on ``stdout`` so slow workers abort
+    without ``signal.alarm`` and heavy stderr output cannot deadlock on an
+    unread pipe.
     """
 
     def __init__(self, cmd: str | Sequence[str], *, timeout: float = 30.0):
@@ -223,7 +382,7 @@ class RewardWorker:
             raise ValueError(f"reward_timeout must be finite and > 0, got {timeout}")
         self.argv = argv
         self.timeout = t
-        self._proc: subprocess.Popen[bytes] | None = None
+        self._proc: _SpawnedProc | subprocess.Popen[bytes] | None = None
         self._buf = b""
 
     def start(self) -> None:
@@ -232,25 +391,38 @@ class RewardWorker:
         argv = list(self.argv)
         if os.sep not in argv[0]:
             resolved = shutil.which(argv[0])
-            if resolved is not None:
-                argv[0] = resolved
+            if resolved is None:
+                raise RewardWorkerError(
+                    f"failed to start reward worker {self.argv!r}: executable not found"
+                )
+            argv[0] = resolved
         try:
-            # close_fds=False lets Python use posix_spawn instead of fork()
-            # beside Metal-mapped arenas on macOS.
-            self._proc = subprocess.Popen(
-                argv,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=None,
-                shell=False,
-                close_fds=False,
-                bufsize=0,
-            )
+            self._proc = _spawn_isolated_worker(argv)
         except OSError as e:
             raise RewardWorkerError(
                 f"failed to start reward worker {self.argv!r}: {e}"
             ) from e
         self._buf = b""
+        # Detect missing scripts or import-time crashes before loading the model.
+        proc = self._proc
+        rc = proc.poll()
+        if rc is None and proc.stdout is not None:
+            sel = selectors.DefaultSelector()
+            try:
+                sel.register(proc.stdout.fileno(), selectors.EVENT_READ)
+                events = sel.select(timeout=0.15)
+            finally:
+                sel.close()
+            if events:
+                try:
+                    rc = proc.wait(timeout=0.05)
+                except subprocess.TimeoutExpired:
+                    rc = None
+        if rc is not None:
+            self.close()
+            raise RewardWorkerError(
+                f"reward worker {self.argv!r} exited immediately with code {rc}"
+            )
 
     def close(self) -> None:
         proc = self._proc

@@ -668,7 +668,7 @@ def test_offline_dpo_simpo_and_online_dpo(tmp_path, monkeypatch):
 
     def stop_one():
         hits[0] += 1
-        return hits[0] >= 2
+        return hits[0] >= 3
 
     m_p, a_p = _tiny_dense(seed=0)
     rl_mod.train_rl_model(
@@ -1338,3 +1338,105 @@ def test_simpo_init_adapter_skips_ref_factors(tmp_path, monkeypatch):
         ),
     )
     assert seen == [None]
+
+
+def test_dpo_simpo_defaults_fingerprints_and_saturation_warning(monkeypatch):
+    assert rl_mod._effective_dpo_beta(rl_mod.RLConfig(algo="dpo")) == 0.1
+    assert rl_mod._effective_dpo_beta(rl_mod.RLConfig(algo="simpo")) == 2.0
+    assert rl_mod._effective_learning_rate(rl_mod.RLConfig(algo="dr_grpo")) == 1e-4
+    assert rl_mod._effective_learning_rate(rl_mod.RLConfig(algo="dpo")) == 1e-5
+    assert rl_mod._effective_learning_rate(rl_mod.RLConfig(algo="simpo")) == 1e-5
+
+    for algo, beta, lr in (("dpo", 0.1, 1e-5), ("simpo", 2.0, 1e-5)):
+        c_def = rl_mod.RLConfig(algo=algo)
+        c_exp = rl_mod.RLConfig(algo=algo, dpo_beta=beta, learning_rate=lr)
+        fp_def = rl_ckpt.rl_fingerprint(
+            c_def, lora_mult=rl_mod._fingerprint_lora_mult(c_def),
+            model_ident={"arch": "llama"}, prompts_hash="p", rollout_batch_size=0,
+        )
+        fp_exp = rl_ckpt.rl_fingerprint(
+            c_exp, lora_mult=rl_mod._fingerprint_lora_mult(c_exp),
+            model_ident={"arch": "llama"}, prompts_hash="p", rollout_batch_size=0,
+        )
+        assert fp_def == fp_exp
+
+    monkeypatch.setattr(
+        rl_mod,
+        "_run_preference_microbatches",
+        lambda *_a, **_kw: (0.0, 0.01, 1e-4, 1.0, 12.0, 0.1),
+    )
+    model, args = _tiny_dense(seed=0)
+    logs: list[str] = []
+    rl_mod.train_rl_model(
+        model,
+        _SimpleTok(eos_id=2),
+        args,
+        dpo_pairs=[{"prompt": "hi", "chosen": "ok", "rejected": "no"}],
+        config=rl_mod.RLConfig(
+            algo="dpo", steps=4, prompts_per_step=1, micro_batch=1,
+            grad_checkpoint=False, rank=2, seed=0,
+        ),
+        log_fn=logs.append,
+    )
+    sat_warns = [m for m in logs if "saturated near 0" in m]
+    assert len(sat_warns) == 1
+
+
+def test_init_adapter_high_scale_warning_and_quiet_share_dims(tmp_path, capsys):
+    # alpha = 40.0 with rank = 2 yields scale = 20.0 (matching gmlx train default).
+    sft_high = _make_dense_sft_adapter(tmp_path, "sft_scale20.gguf", num_layers=2, rank=2, alpha=40.0)
+    model, args = _tiny_dense(seed=0)
+    logs: list[str] = []
+    rl_mod.train_rl_model(
+        model,
+        _SimpleTok(eos_id=2),
+        args,
+        base_arch="llama",
+        dpo_pairs=[{"prompt": "hi", "chosen": "ok", "rejected": "no"}],
+        config=rl_mod.RLConfig(
+            algo="simpo", init_adapter=str(sft_high), steps=1,
+            prompts_per_step=1, micro_batch=1, grad_checkpoint=False, seed=0,
+        ),
+        log_fn=logs.append,
+    )
+    assert any("--scale 2 --rescale-init-scale" in m and "20" in m for m in logs)
+
+    # Square (32, 32) factors trigger _infer_rank's share dims diagnostic under verbose=True,
+    # which must stay silent during normal --init-adapter loading.
+    rng = np.random.default_rng(1)
+    sq_path = _write_raw_adapter(
+        tmp_path / "sq.gguf",
+        "llama",
+        64.0,
+        {
+            "blk.0.attn_q.weight.lora_a": rng.normal(0, 0.01, (32, 32)).astype(np.float32),
+            "blk.0.attn_q.weight.lora_b": rng.normal(0, 0.01, (32, 32)).astype(np.float32),
+        },
+    )
+    m_sq, a_sq = _tiny_dense(seed=0)
+    capsys.readouterr()
+    prepare_lora_student_from_init(m_sq, _cfg_dict(a_sq), sq_path, base_arch="llama", keys=())
+    assert "share dims" not in capsys.readouterr().out
+
+
+def test_step_log_includes_novar_and_err():
+    for algo in ("dr_grpo", "dpo"):
+        model, args = _tiny_dense(seed=0)
+        logs: list[str] = []
+        rl_mod.train_rl_model(
+            model,
+            _SimpleTok(eos_id=99),
+            args,
+            prompts=[{"prompt": "alpha"}],
+            reward_fn=lambda _m, t: float(t.sample_idx),
+            config=rl_mod.RLConfig(
+                algo=algo, steps=1, prompts_per_step=1, group_size=2,
+                rollout_batch_size=2, max_completion_tokens=4,
+                overlong_handling="keep", grad_checkpoint=False, rank=2, seed=4,
+            ),
+            log_fn=logs.append,
+        )
+        step_lines = [m for m in logs if m.startswith("[rl] step 0:")]
+        assert len(step_lines) == 1
+        assert "novar=" in step_lines[0]
+        assert "err=" in step_lines[0]

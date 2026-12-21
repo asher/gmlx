@@ -80,6 +80,16 @@ def rl_fingerprint(
             else list(cfg.reward_cmd)
         )
     )
+    eff_dpo_beta = (
+        (2.0 if cfg.algo == "simpo" else 0.1)
+        if cfg.dpo_beta is None
+        else float(cfg.dpo_beta)
+    )
+    eff_lr = (
+        (1e-5 if cfg.algo in ("dpo", "simpo") else 1e-4)
+        if cfg.learning_rate is None
+        else float(cfg.learning_rate)
+    )
     return {
         "algo": cfg.algo,
         "steps": int(cfg.steps),
@@ -98,7 +108,7 @@ def rl_fingerprint(
         "overlong_max_penalty": float(cfg.overlong_max_penalty),
         "norm_adv": norm_adv,
         "kl_beta": float(cfg.kl_beta),
-        "dpo_beta": float(cfg.dpo_beta),
+        "dpo_beta": eff_dpo_beta,
         "simpo_gamma": float(cfg.simpo_gamma),
         "temperature": float(cfg.temperature),
         "tis_cap": tis_cap,
@@ -116,7 +126,7 @@ def rl_fingerprint(
         "rslora": bool(cfg.rslora),
         "init_adapter": init_adapter_ident,
         "rescale_init_scale": bool(cfg.rescale_init_scale),
-        "learning_rate": float(cfg.learning_rate),
+        "learning_rate": eff_lr,
         "lora_plus_ratio": float(cfg.lora_plus_ratio),
         "warmup": float(cfg.warmup),
         "weight_decay": float(cfg.weight_decay),

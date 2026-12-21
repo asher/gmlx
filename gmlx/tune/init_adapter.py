@@ -20,6 +20,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_unflatten
 
+from gmlx.load import loadlog
 from gmlx.load.adapter import (
     LoraModule,
     _config_as_dict,
@@ -182,6 +183,13 @@ def _modal_rank_scale(
     return int(r_m), float(s_m)
 
 
+@loadlog.seeds
+def _load_init_adapter(
+    path: str, *, base_arch: str | None = None, verbose: bool = False
+) -> Any:
+    return load_lora_adapter(path, base_arch=base_arch)
+
+
 def prepare_lora_student_from_init(
     model: Any,
     config: Any,
@@ -220,7 +228,7 @@ def prepare_lora_student_from_init(
     if rank is not None and int(rank) < 1:
         raise ValueError(f"rank must be >= 1, got {rank}")
 
-    plan = load_lora_adapter(os.path.expanduser(adapter_path), base_arch=base_arch)
+    plan = _load_init_adapter(os.path.expanduser(adapter_path), base_arch=base_arch)
     cfg = _config_as_dict(config)
     text_cfg = _config_as_dict(cfg.get("text_config") or {})
     n_head = cfg.get("num_attention_heads", text_cfg.get("num_attention_heads"))

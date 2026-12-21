@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import math
+import os
 import shlex
 import time
+import traceback
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -95,7 +97,7 @@ class RLConfig:
     overlong_max_penalty: float = 1.0
     norm_adv: bool | None = None
     kl_beta: float = 0.0
-    dpo_beta: float = 0.1
+    dpo_beta: float | None = None
     simpo_gamma: float = 0.5
     temperature: float = 1.0
     tis_cap: float | None = 2.0
@@ -108,7 +110,7 @@ class RLConfig:
     rslora: bool = False
     init_adapter: str | None = None
     rescale_init_scale: bool = False
-    learning_rate: float = 1e-4
+    learning_rate: float | None = None
     lora_plus_ratio: float = 1.0
     warmup: float = 0.05
     weight_decay: float = 0.0
@@ -138,6 +140,47 @@ class RLConfig:
     hf_source: str | None = None
 
 
+def _effective_dpo_beta(cfg: RLConfig) -> float:
+    if cfg.dpo_beta is not None:
+        return float(cfg.dpo_beta)
+    return 2.0 if cfg.algo == "simpo" else 0.1
+
+
+def _effective_learning_rate(cfg: RLConfig) -> float:
+    if cfg.learning_rate is not None:
+        return float(cfg.learning_rate)
+    return 1e-5 if cfg.algo in _PREF_ALGOS else 1e-4
+
+
+def _check_adapter_out_paths(
+    out_path: str | None,
+    *,
+    base_path: str | None = None,
+    init_adapter: str | None = None,
+) -> None:
+    if out_path is None:
+        return
+    out_real = os.path.realpath(os.path.expanduser(out_path))
+    if init_adapter is not None:
+        init_real = os.path.realpath(os.path.expanduser(init_adapter))
+        if out_real == init_real:
+            raise ValueError(
+                f"--adapter-out {out_path} must not overwrite --init-adapter {init_adapter}"
+            )
+    if base_path is not None:
+        base_exp = os.path.expanduser(base_path)
+        candidates = [base_exp]
+        if os.path.isfile(base_exp):
+            from gmlx.load.preflight import find_split_shards
+
+            candidates.extend(find_split_shards(base_exp))
+        for cand in candidates:
+            if out_real == os.path.realpath(cand):
+                raise ValueError(
+                    f"--adapter-out {out_path} must not overwrite base model file {cand}"
+                )
+
+
 def validate_rl_config(cfg: RLConfig) -> None:
     """Validate RL config options before model load."""
     if cfg.algo not in _SUPPORTED_ALGOS:
@@ -146,7 +189,8 @@ def validate_rl_config(cfg: RLConfig) -> None:
         )
     if not (math.isfinite(float(cfg.kl_beta)) and float(cfg.kl_beta) >= 0.0):
         raise ValueError(f"kl_beta must be finite and >= 0, got {cfg.kl_beta}")
-    if not (math.isfinite(float(cfg.dpo_beta)) and float(cfg.dpo_beta) > 0.0):
+    eff_beta = _effective_dpo_beta(cfg)
+    if not (math.isfinite(eff_beta) and eff_beta > 0.0):
         raise ValueError(f"dpo_beta must be finite and > 0, got {cfg.dpo_beta}")
     if not (math.isfinite(float(cfg.simpo_gamma)) and float(cfg.simpo_gamma) >= 0.0):
         raise ValueError(
@@ -212,9 +256,8 @@ def validate_rl_config(cfg: RLConfig) -> None:
         math.isfinite(float(cfg.scale)) and float(cfg.scale) > 0.0
     ):
         raise ValueError(f"scale must be > 0, got {cfg.scale}")
-    if not (
-        math.isfinite(float(cfg.learning_rate)) and float(cfg.learning_rate) >= 0.0
-    ):
+    eff_lr = _effective_learning_rate(cfg)
+    if not (math.isfinite(eff_lr) and eff_lr >= 0.0):
         raise ValueError(
             f"learning_rate must be finite and >= 0, got {cfg.learning_rate}"
         )
@@ -358,11 +401,12 @@ def _lr_schedule(
 
 
 def _build_optimizer(cfg: RLConfig, total_updates: int) -> Any:
-    sched_a = _lr_schedule(cfg.learning_rate, total_updates, cfg.warmup)
+    lr = _effective_learning_rate(cfg)
+    sched_a = _lr_schedule(lr, total_updates, cfg.warmup)
     ratio = float(cfg.lora_plus_ratio)
     if ratio == 1.0:
         return optim.AdamW(learning_rate=sched_a, weight_decay=cfg.weight_decay)
-    sched_b = _lr_schedule(cfg.learning_rate * ratio, total_updates, cfg.warmup)
+    sched_b = _lr_schedule(lr * ratio, total_updates, cfg.warmup)
     return optim.MultiOptimizer(
         [
             optim.AdamW(learning_rate=sched_b, weight_decay=cfg.weight_decay),
@@ -388,10 +432,12 @@ def _score_trajectories(
     trajs: Sequence[RolloutTrajectory],
     reward_fn: Callable[[dict[str, Any], RolloutTrajectory], float],
     on_reward_error: str,
+    log_fn: Callable[[str], None] | None = None,
 ) -> tuple[list[float], list[bool], int]:
     rewards: list[float] = []
     valid: list[bool] = []
     errors = 0
+    logged_err = False
     for traj in trajs:
         try:
             raw = reward_fn(traj.meta, traj)
@@ -405,9 +451,22 @@ def _score_trajectories(
             if on_reward_error == "abort":
                 if isinstance(exc, RewardItemError):
                     raise
+                tb = traceback.format_exc().rstrip()
                 raise RewardItemError(
-                    f"reward_fn failed: {type(exc).__name__}: {exc}"
+                    f"reward_fn failed: {type(exc).__name__}: {exc}\n{tb}"
                 ) from exc
+            if not logged_err and log_fn is not None:
+                frames = traceback.extract_tb(exc.__traceback__)
+                loc = (
+                    f"{frames[-1].filename}:{frames[-1].lineno}"
+                    if frames
+                    else "unknown"
+                )
+                log_fn(
+                    f"[rl] warn: reward_fn failed ({type(exc).__name__}: {exc} "
+                    f"at {loc}); applying on_reward_error={on_reward_error}"
+                )
+                logged_err = True
             if on_reward_error == "mask":
                 rewards.append(0.0)
                 valid.append(False)
@@ -511,6 +570,7 @@ def _run_preference_microbatches(
     Returns ``(ref_s, train_s, loss_val, pref_acc, margin_mean, grad_norm)``.
     """
     ref_s = 0.0
+    eff_beta = _effective_dpo_beta(cfg)
     ref_logp_by_mb: list[mx.array] = []
     if cfg.algo == "dpo":
         tr0 = time.perf_counter()
@@ -574,7 +634,7 @@ def _run_preference_microbatches(
                             chosen_slices=_cw,
                             rejected_slices=_cl,
                             n_pairs=n_pairs,
-                            beta=cfg.dpo_beta,
+                            beta=eff_beta,
                         )
                 else:
 
@@ -588,7 +648,7 @@ def _run_preference_microbatches(
                             chosen_slices=_cw,
                             rejected_slices=_cl,
                             n_pairs=n_pairs,
-                            beta=cfg.dpo_beta,
+                            beta=eff_beta,
                             gamma=cfg.simpo_gamma,
                         )
 
@@ -600,7 +660,7 @@ def _run_preference_microbatches(
                     rejected_slices=mb.rejected_slices,
                     n_pairs=n_pairs,
                     algo=cfg.algo,
-                    beta=cfg.dpo_beta,
+                    beta=eff_beta,
                     gamma=cfg.simpo_gamma,
                     ref_logp=ref_lp,
                 )
@@ -755,39 +815,20 @@ def _validate_data_mode(
     return False
 
 
-def train_rl_model(
-    model: Any,
-    tokenizer: Any,
-    model_config: Any,
+def validate_rl_inputs(
+    cfg: RLConfig,
     *,
     prompts: Sequence[dict[str, Any]] | None = None,
     dpo_pairs: Sequence[dict[str, Any]] | None = None,
-    reward_fn: Callable[[dict[str, Any], RolloutTrajectory], float] | None = None,
-    reward_worker: RewardWorker | None = None,
-    config: RLConfig | None = None,
-    out_path: str | None = None,
-    base_arch: str | None = None,
-    base_names: Any = None,
-    model_identity: dict[str, Any] | None = None,
-    outside_wired: float | None = None,
-    unwired_pre: float | None = None,
-    base_bytes: float = 0.0,
-    should_stop: Callable[[], bool] | None = None,
-    prepare_lora: bool = True,
-    log_fn: Callable[[str], None] | None = None,
-) -> dict[str, Any]:
-    """Run RLVR (``dr_grpo``, ``grpo``, ``dapo``) or preference (``dpo``,
-    ``simpo``) training on a loaded model."""
-    cfg = config or RLConfig()
+    has_reward: bool = False,
+) -> bool:
+    """Validate config, data mode, and prompt/pair schemas before model load."""
     validate_rl_config(cfg)
-    has_cmd = reward_worker is not None or cfg.reward_cmd is not None
-    if reward_fn is not None and has_cmd:
-        raise ValueError("provide at most one of reward_fn and reward_cmd/reward_worker")
     offline_pref = _validate_data_mode(
         cfg,
         prompts=prompts,
         dpo_pairs=dpo_pairs,
-        has_reward=(reward_fn is not None or has_cmd),
+        has_reward=has_reward,
     )
     if prompts is not None:
         validate_prompt_items(
@@ -817,9 +858,46 @@ def train_rl_model(
             thinking=cfg.thinking,
             apply_chat_template=cfg.apply_chat_template,
         )
+    return offline_pref
+
+
+def train_rl_model(
+    model: Any,
+    tokenizer: Any,
+    model_config: Any,
+    *,
+    prompts: Sequence[dict[str, Any]] | None = None,
+    dpo_pairs: Sequence[dict[str, Any]] | None = None,
+    reward_fn: Callable[[dict[str, Any], RolloutTrajectory], float] | None = None,
+    reward_worker: RewardWorker | None = None,
+    config: RLConfig | None = None,
+    out_path: str | None = None,
+    base_arch: str | None = None,
+    base_names: Any = None,
+    model_identity: dict[str, Any] | None = None,
+    outside_wired: float | None = None,
+    unwired_pre: float | None = None,
+    base_bytes: float = 0.0,
+    should_stop: Callable[[], bool] | None = None,
+    prepare_lora: bool = True,
+    log_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Run RLVR (``dr_grpo``, ``grpo``, ``dapo``) or preference (``dpo``,
+    ``simpo``) training on a loaded model."""
+    cfg = config or RLConfig()
+    has_cmd = reward_worker is not None or cfg.reward_cmd is not None
+    if reward_fn is not None and has_cmd:
+        raise ValueError("provide at most one of reward_fn and reward_cmd/reward_worker")
+    offline_pref = validate_rl_inputs(
+        cfg,
+        prompts=prompts,
+        dpo_pairs=dpo_pairs,
+        has_reward=(reward_fn is not None or has_cmd),
+    )
     log = log_fn or (lambda _msg: None)
 
     if out_path is not None:
+        _check_adapter_out_paths(out_path, init_adapter=cfg.init_adapter)
         err = probe_writable(out_path)
         if err is not None:
             raise OSError(f"cannot write adapter to {out_path}: {err}")
@@ -859,6 +937,32 @@ def train_rl_model(
             keys=cfg.keys,
         )
         n_modules = init_info.n_modules
+        if cfg.scale is not None or cfg.lora_alpha is not None or cfg.rslora:
+            r_for_scale = (
+                int(cfg.rank) if cfg.rank is not None else int(init_info.modal_rank)
+            )
+            if cfg.scale is not None:
+                eff_scale = lora_scale(
+                    r_for_scale, scale=cfg.scale, rslora=cfg.rslora
+                )
+            else:
+                alpha_t = (
+                    2.0 * float(r_for_scale)
+                    if cfg.lora_alpha is None
+                    else float(cfg.lora_alpha)
+                )
+                eff_scale = lora_scale(
+                    r_for_scale, alpha=alpha_t, rslora=cfg.rslora
+                )
+        else:
+            eff_scale = float(init_info.modal_scale)
+        if eff_scale > 4.0:
+            log(
+                f"[rl] warn: --init-adapter uses LoRA scale {eff_scale:.4g} "
+                f"(about {eff_scale / 2.0:.1f}x higher than fresh RL scale 2.0); "
+                "updates can destabilize training. Consider passing --scale 2 "
+                "--rescale-init-scale or lowering --learning-rate proportionally."
+            )
         ref_factors = None if cfg.algo == "simpo" else init_info.ref_factors
         init_adapter_ident = {
             "size": init_info.adapter_identity["nbytes"],
@@ -994,11 +1098,18 @@ def train_rl_model(
                         step_idx, trajs, on_reward_error=cfg.on_reward_error
                     )
                 assert reward_fn is not None
-                return _score_trajectories(trajs, reward_fn, cfg.on_reward_error)
+                return _score_trajectories(
+                    trajs, reward_fn, cfg.on_reward_error, log_fn=log
+                )
             except Exception:
-                if ckpt_path is not None:
+                if ckpt_path is not None and steps_done > 0:
                     save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(step_idx))
                     log(f"[rl] saved checkpoint at step {step_idx} before aborting")
+                elif ckpt_path is not None:
+                    log(
+                        "[rl] error during reward scoring at step 0; no checkpoint "
+                        "written so you can fix the verifier and rerun without --resume"
+                    )
                 else:
                     log(
                         "[rl] error during reward scoring; no checkpoint "
@@ -1149,7 +1260,7 @@ def train_rl_model(
                         rejected_slices=mb.rejected_slices,
                         n_pairs=n_eval_pairs,
                         algo=cfg.algo,
-                        beta=cfg.dpo_beta,
+                        beta=_effective_dpo_beta(cfg),
                         gamma=cfg.simpo_gamma,
                         ref_logp=eval_refs[mb_idx] if cfg.algo == "dpo" else None,
                     )
@@ -1190,6 +1301,47 @@ def train_rl_model(
             _dispatch_eval(0)
 
         step_durations: list[float] = []
+        sat_streak = 0
+        warned_sat = False
+
+        def _finish_step(
+            step: int, ts0: float, rec: dict[str, Any], log_line: str
+        ) -> bool:
+            nonlocal steps_done, last_saved_step, stopped_early
+            step_durations.append(time.perf_counter() - ts0)
+            avg_step_s = sum(step_durations) / len(step_durations)
+            avg_eval_s = (
+                sum(e["eval_s"] for e in eval_metrics) / len(eval_metrics)
+                if eval_metrics
+                else 0.0
+            )
+            rem_steps = max(0, cfg.steps - (step + 1))
+            rem_evals = _remaining_eval_count(
+                step + 1, cfg.steps, cfg.eval_every, has_eval
+            )
+            rec["eta_s"] = rem_steps * avg_step_s + rem_evals * avg_eval_s
+            metrics.append(rec)
+            steps_done = step + 1
+            log(log_line.format(eta_s=rec["eta_s"]))
+            if (
+                has_eval
+                and (step + 1) % cfg.eval_every == 0
+                and (step + 1) < cfg.steps
+                and not (should_stop and should_stop())
+            ):
+                _dispatch_eval(step + 1)
+            if (
+                ckpt_path is not None
+                and (step + 1) % cfg.save_every == 0
+                and (step + 1) < cfg.steps
+            ):
+                save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(steps_done))
+                last_saved_step = steps_done
+            if should_stop is not None and should_stop():
+                stopped_early = True
+                return True
+            return False
+
         for step in range(start_step, cfg.steps):
             if should_stop is not None and should_stop():
                 stopped_early = True
@@ -1224,41 +1376,26 @@ def train_rl_model(
                     "n_pairs": len(batch_pairs),
                     "eta_s": 0.0,
                 }
-                step_durations.append(time.perf_counter() - ts0)
-                avg_step_s = sum(step_durations) / len(step_durations)
-                avg_eval_s = (
-                    sum(e["eval_s"] for e in eval_metrics) / len(eval_metrics)
-                    if eval_metrics
-                    else 0.0
-                )
-                rem_steps = max(0, cfg.steps - (step + 1))
-                rem_evals = _remaining_eval_count(
-                    step + 1, cfg.steps, cfg.eval_every, has_eval
-                )
-                rec["eta_s"] = rem_steps * avg_step_s + rem_evals * avg_eval_s
-                metrics.append(rec)
-                steps_done = step + 1
-                log(
+                if p_loss < 1e-3 and p_acc >= 1.0:
+                    sat_streak += 1
+                else:
+                    sat_streak = 0
+                if sat_streak == 3 and not warned_sat:
+                    warned_sat = True
+                    log(
+                        f"[rl] warn: preference loss saturated near 0 "
+                        f"(acc={p_acc:.3f}, margin={p_marg:.3f}); further steps "
+                        "can overfit and degrade general replies. Consider "
+                        "stopping early or lowering --steps or --learning-rate."
+                    )
+                if _finish_step(
+                    step,
+                    ts0,
+                    rec,
                     f"[rl] step {step}: loss={rec['pg_loss']:.4f} "
                     f"acc={rec['pref_acc']:.3f} margin={rec['pref_margin']:.3f} "
-                    f"eta={rec['eta_s']:.0f}s"
-                )
-                if (
-                    has_eval
-                    and (step + 1) % cfg.eval_every == 0
-                    and (step + 1) < cfg.steps
-                    and not (should_stop and should_stop())
+                    "eta={eta_s:.0f}s",
                 ):
-                    _dispatch_eval(step + 1)
-                if (
-                    ckpt_path is not None
-                    and (step + 1) % cfg.save_every == 0
-                    and (step + 1) < cfg.steps
-                ):
-                    save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(steps_done))
-                    last_saved_step = steps_done
-                if should_stop is not None and should_stop():
-                    stopped_early = True
                     break
                 continue
 
@@ -1371,43 +1508,18 @@ def train_rl_model(
                     rec["pref_acc"] = p_acc
                     rec["pref_margin"] = p_marg
                     rec["grad_norm"] = p_gnorm
-                step_durations.append(time.perf_counter() - ts0)
-                avg_step_s = sum(step_durations) / len(step_durations)
-                avg_eval_s = (
-                    sum(e["eval_s"] for e in eval_metrics) / len(eval_metrics)
-                    if eval_metrics
-                    else 0.0
-                )
-                rem_steps = max(0, cfg.steps - (step + 1))
-                rem_evals = _remaining_eval_count(
-                    step + 1, cfg.steps, cfg.eval_every, has_eval
-                )
-                rec["eta_s"] = rem_steps * avg_step_s + rem_evals * avg_eval_s
-                metrics.append(rec)
-                steps_done = step + 1
-                log(
+                if _finish_step(
+                    step,
+                    ts0,
+                    rec,
                     f"[rl] step {step}: reward={rec['reward_mean']:.3f} "
                     f"len={rec['mean_completion_len']:.1f} "
                     f"trunc={rec['truncated_frac']:.2f} "
+                    f"novar={rec['zero_var_group_frac']:.2f} "
+                    f"err={rec['reward_error_frac']:.2f} "
                     f"loss={rec['pg_loss']:.4f} acc={rec['pref_acc']:.3f} "
-                    f"margin={rec['pref_margin']:.3f} eta={rec['eta_s']:.0f}s"
-                )
-                if (
-                    has_eval
-                    and (step + 1) % cfg.eval_every == 0
-                    and (step + 1) < cfg.steps
-                    and not (should_stop and should_stop())
+                    f"margin={rec['pref_margin']:.3f} eta={{eta_s:.0f}}s",
                 ):
-                    _dispatch_eval(step + 1)
-                if (
-                    ckpt_path is not None
-                    and (step + 1) % cfg.save_every == 0
-                    and (step + 1) < cfg.steps
-                ):
-                    save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(steps_done))
-                    last_saved_step = steps_done
-                if should_stop is not None and should_stop():
-                    stopped_early = True
                     break
                 continue
             advantages, n_kept, zero_var_frac = compute_group_advantages(
@@ -1741,45 +1853,18 @@ def train_rl_model(
                         raise RuntimeError(msg)
                     log(f"[rl] warn: {msg}")
 
-            step_durations.append(time.perf_counter() - ts0)
-            avg_step_s = sum(step_durations) / len(step_durations)
-            avg_eval_s = (
-                sum(e["eval_s"] for e in eval_metrics) / len(eval_metrics)
-                if eval_metrics
-                else 0.0
-            )
-            rem_steps = max(0, cfg.steps - (step + 1))
-            rem_evals = _remaining_eval_count(
-                step + 1, cfg.steps, cfg.eval_every, bool(eval_prompts)
-            )
-            rec["eta_s"] = rem_steps * avg_step_s + rem_evals * avg_eval_s
-            metrics.append(rec)
-            steps_done = step + 1
-            log(
+            if _finish_step(
+                step,
+                ts0,
+                rec,
                 f"[rl] step {step}: reward={rec['reward_mean']:.3f} "
                 f"len={rec['mean_completion_len']:.1f} "
                 f"trunc={rec['truncated_frac']:.2f} "
+                f"novar={rec['zero_var_group_frac']:.2f} "
+                f"err={rec['reward_error_frac']:.2f} "
                 f"loss={rec['pg_loss']:.4f} kl={rec['kl']:.4f} "
-                f"gap={rec['rollout_learner_gap']:.4f} "
-                f"eta={rec['eta_s']:.0f}s"
-            )
-
-            if (
-                has_eval
-                and (step + 1) % cfg.eval_every == 0
-                and (step + 1) < cfg.steps
-                and not (should_stop and should_stop())
+                f"gap={rec['rollout_learner_gap']:.4f} eta={{eta_s:.0f}}s",
             ):
-                _dispatch_eval(step + 1)
-            if (
-                ckpt_path is not None
-                and (step + 1) % cfg.save_every == 0
-                and (step + 1) < cfg.steps
-            ):
-                save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(steps_done))
-                last_saved_step = steps_done
-            if should_stop is not None and should_stop():
-                stopped_early = True
                 break
 
         if (
@@ -1789,12 +1874,12 @@ def train_rl_model(
         ):
             _dispatch_eval(steps_done)
 
-        if ckpt_path is not None and last_saved_step != steps_done:
+        if ckpt_path is not None and steps_done > 0 and last_saved_step != steps_done:
             save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(steps_done))
 
         memory_plan = sess.memory_plan
 
-    if out_path is not None and base_arch is not None:
+    if out_path is not None and base_arch is not None and steps_done > 0:
         n_saved = save_trained_adapter(
             model,
             model_config,
@@ -1806,6 +1891,8 @@ def train_rl_model(
             base_names=base_names,
         )
         n_modules = n_saved
+    elif out_path is not None and steps_done == 0:
+        n_modules = 0
 
     return {
         "out_path": out_path,
@@ -1831,51 +1918,21 @@ def train_rl(
 ) -> tuple[str, int]:
     """Load a resident GGUF model, run RLVR or DPO/SimPO, and export a GGUF LoRA adapter."""
     cfg = config or RLConfig()
-    validate_rl_config(cfg)
     if reward_fn is not None and cfg.reward_cmd is not None:
         raise ValueError("provide at most one of reward_fn and config.reward_cmd")
-    offline_pref = _validate_data_mode(
+    offline_pref = validate_rl_inputs(
         cfg,
         prompts=prompts,
         dpo_pairs=dpo_pairs,
         has_reward=(reward_fn is not None or cfg.reward_cmd is not None),
     )
-    if prompts is not None:
-        validate_prompt_items(
-            prompts,
-            system_prompt=cfg.system_prompt,
-            thinking=cfg.thinking,
-            apply_chat_template=cfg.apply_chat_template,
-        )
-    if dpo_pairs is not None:
-        validate_dpo_pair_items(
-            dpo_pairs,
-            system_prompt=cfg.system_prompt,
-            thinking=cfg.thinking,
-            apply_chat_template=cfg.apply_chat_template,
-        )
-    if cfg.eval_prompts:
-        validate_prompt_items(
-            cfg.eval_prompts,
-            system_prompt=cfg.system_prompt,
-            thinking=cfg.thinking,
-            apply_chat_template=cfg.apply_chat_template,
-        )
-    if cfg.eval_dpo_pairs:
-        validate_dpo_pair_items(
-            cfg.eval_dpo_pairs,
-            system_prompt=cfg.system_prompt,
-            thinking=cfg.thinking,
-            apply_chat_template=cfg.apply_chat_template,
-        )
+    _check_adapter_out_paths(out_path, base_path=model_path, init_adapter=cfg.init_adapter)
     err = probe_writable(out_path)
     if err is not None:
         raise OSError(f"cannot write adapter to {out_path}: {err}")
     ckpt_path = Path(cfg.ckpt_dir).expanduser() if cfg.ckpt_dir is not None else None
     if ckpt_path is not None:
         check_ckpt_dir_ready(ckpt_path, resume=cfg.resume)
-
-    import os
 
     import gmlx.load.loadlog as loadlog
     from gmlx.load import expert_store
@@ -1887,6 +1944,7 @@ def train_rl(
     resolved, _note, res_err = resolve_model_arg(model_path)
     if res_err is not None:
         raise ValueError(res_err)
+    _check_adapter_out_paths(out_path, base_path=resolved, init_adapter=cfg.init_adapter)
 
     base_arch = preflight(resolved, hf_source=cfg.hf_source).arch
     ident = model_file_identity(resolved, base_arch=base_arch)
@@ -1934,6 +1992,8 @@ def train_rl(
             model, model_config, tokenizer = load_model(
                 resolved, hf_source=cfg.hf_source
             )
+        if should_stop is not None and should_stop():
+            return out_path, 0
 
         summary = train_rl_model(
             model,

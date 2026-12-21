@@ -9,7 +9,12 @@ import sys
 from pathlib import Path
 
 from gmlx.tune.lora import LORA_KEYS, probe_writable, resolve_model_arg
-from gmlx.tune.rl import RLConfig, train_rl, validate_rl_config
+from gmlx.tune.rl import (
+    RLConfig,
+    _check_adapter_out_paths,
+    train_rl,
+    validate_rl_inputs,
+)
 from gmlx.tune.rl_ckpt import check_ckpt_dir_ready
 from gmlx.tune.rl_preflight import RLMemoryRefused
 from gmlx.tune.rl_reward import (
@@ -18,8 +23,6 @@ from gmlx.tune.rl_reward import (
     load_dpo_pairs_jsonl,
     load_prompts_jsonl,
     load_reward_callable,
-    validate_dpo_pair_items,
-    validate_prompt_items,
 )
 
 
@@ -253,9 +256,12 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     p.add_argument(
         "--dpo-beta",
         type=float,
-        default=0.1,
+        default=None,
         metavar="F",
-        help="Inverse temperature beta for DPO and SimPO (default: 0.1).",
+        help=(
+            "Inverse temperature beta for DPO and SimPO "
+            "(default: 0.1 for dpo, 2.0 for simpo)."
+        ),
     )
     p.add_argument(
         "--simpo-gamma",
@@ -361,9 +367,12 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     p.add_argument(
         "--learning-rate",
         type=float,
-        default=1e-4,
+        default=None,
         metavar="F",
-        help="Base AdamW learning rate (default: 1e-4).",
+        help=(
+            "Base AdamW learning rate "
+            "(default: 1e-4 for RLVR, 1e-5 for dpo and simpo)."
+        ),
     )
     p.add_argument(
         "--lora-plus-ratio",
@@ -625,43 +634,13 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             strict_gap_guard=a.strict_gap_guard,
             hf_source=a.hf_source,
         )
-        validate_rl_config(cfg)
-        if train_prompts is not None:
-            validate_prompt_items(
-                train_prompts,
-                system_prompt=cfg.system_prompt,
-                thinking=cfg.thinking,
-                apply_chat_template=cfg.apply_chat_template,
-            )
-        if train_dpo_pairs is not None:
-            validate_dpo_pair_items(
-                train_dpo_pairs,
-                system_prompt=cfg.system_prompt,
-                thinking=cfg.thinking,
-                apply_chat_template=cfg.apply_chat_template,
-            )
-        if eval_prompts:
-            validate_prompt_items(
-                eval_prompts,
-                system_prompt=cfg.system_prompt,
-                thinking=cfg.thinking,
-                apply_chat_template=cfg.apply_chat_template,
-            )
-        if eval_dpo_pairs:
-            validate_dpo_pair_items(
-                eval_dpo_pairs,
-                system_prompt=cfg.system_prompt,
-                thinking=cfg.thinking,
-                apply_chat_template=cfg.apply_chat_template,
-            )
-        from gmlx.tune.rl import _validate_data_mode
-
-        _validate_data_mode(
+        validate_rl_inputs(
             cfg,
             prompts=train_prompts,
             dpo_pairs=train_dpo_pairs,
             has_reward=(a.reward is not None or a.reward_cmd is not None),
         )
+        _check_adapter_out_paths(adapter_out, init_adapter=cfg.init_adapter)
         err = probe_writable(adapter_out)
         if err is not None:
             raise OSError(f"cannot write --adapter-out {adapter_out}: {err}")
@@ -669,15 +648,22 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             check_ckpt_dir_ready(Path(ckpt_dir).expanduser(), resume=cfg.resume)
         reward_fn = load_reward_callable(a.reward) if a.reward is not None else None
     except (ValueError, OSError, ImportError) as e:
-        print(f"error: {e}", file=sys.stderr)
+        print(f"error: {e}", file=sys.stderr, flush=True)
         return 2
 
     base, note, res_err = resolve_model_arg(a.model, a.config)
     if res_err is not None:
-        print(f"error: {res_err}", file=sys.stderr)
+        print(f"error: {res_err}", file=sys.stderr, flush=True)
+        return 2
+    try:
+        _check_adapter_out_paths(
+            adapter_out, base_path=base, init_adapter=cfg.init_adapter
+        )
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr, flush=True)
         return 2
     if note is not None:
-        print(f"[config] {note}")
+        print(f"[config] {note}", flush=True)
 
     stop_requested = False
     prev_handler = None
@@ -714,20 +700,26 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             out_path=adapter_out,
             config=cfg,
             should_stop=lambda: stop_requested,
-            log_fn=print,
+            log_fn=lambda msg: print(msg, flush=True),
         )
     except (RLMemoryRefused, ValueError, OSError) as e:
-        print(f"error: {e}", file=sys.stderr)
+        print(f"error: {e}", file=sys.stderr, flush=True)
         return 2
     except (RewardWorkerError, RewardItemError, RuntimeError) as e:
-        print(f"error: {e}", file=sys.stderr)
+        print(f"error: {e}", file=sys.stderr, flush=True)
         return 1
     finally:
         if has_sig and prev_handler is not None:
             signal.signal(signal.SIGINT, prev_handler)
 
     if stop_requested:
-        print(f"[gmlx] stopped early; wrote {n_modules}-module LoRA adapter -> {out_path}")
+        if n_modules == 0:
+            print("[gmlx] stopped before step 0; no adapter written", flush=True)
+        else:
+            print(
+                f"[gmlx] stopped early; wrote {n_modules}-module LoRA adapter -> {out_path}",
+                flush=True,
+            )
         return 130
-    print(f"[gmlx] wrote {n_modules}-module LoRA adapter -> {out_path}")
+    print(f"[gmlx] wrote {n_modules}-module LoRA adapter -> {out_path}", flush=True)
     return 0
