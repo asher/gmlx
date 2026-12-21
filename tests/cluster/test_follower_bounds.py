@@ -3313,14 +3313,34 @@ def test_admit_snapshot_take_keeps_self_all_or_none_prefers_local_and_credits_po
     h_a._grow_for = lambda *_a: 100
     monkeypatch.setattr(H, "_clear_idle_cache", lambda: None)
     # _admit keeps handle 2, posts B's 300 B snapshot drop asynchronously, and
-    # credits posted_bytes so the forward succeeds without self-eviction.
+    # credits only takes not yet freeing so the forward succeeds without
+    # self-eviction.
     x = mx.zeros((1, 1, 4), dtype=mx.float32)
     h_a._forward(2, [H.protocol.Tensor.from_mx(x, H.protocol.ROLE_HIDDEN)], 0)
     assert 2 in h_a.held and h_a.held[2].live is True
+    # Mirror SegmentHost._restamp removing promoted handle 2 from SnapshotRoom.
+    h_a.snapshot_room.changed({2: None})
+    h_a.priced.pop(2, None)
     assert len(h_b.posted) == 1
     # Execute B's posted drop and verify B's snapshot is gone.
     h_b.posted[0]()
     assert 10 not in h_b.held
+
+    # Once B's drop has already run (or B is stopped), pending is 0 and _admit
+    # does not double-count B's bytes against headroom.
+    h_b.held[11] = H._Held([], batch=False, live=False, rows=1, nbytes=300)
+    h_b.priced[11] = 300
+    assert h_b.snapshot_room.book(11, 300, None) == []
+    h_b.snapshot_room.changed({11: 300})
+    orig_post = h_b.post
+    h_b.post = lambda fn: (fn(), True)[1]
+    try:
+        with pytest.raises(H.SegmentOpError) as exc:
+            h_a._admit(100, "a FORWARD")
+        assert exc.value.status == H.Status.E_NO_ROOM
+        assert 11 not in h_b.held
+    finally:
+        h_b.post = orig_post
 
 
 def test_lifespan_teardown_cancelled_during_contended_recheck_lock_still_stops_cluster(monkeypatch):
@@ -3385,9 +3405,9 @@ def test_lifespan_teardown_cancelled_during_contended_recheck_lock_still_stops_c
 
 
 def test_derive_table_width_join_port_and_serve_session_clears_payload(tmp_path, monkeypatch):
-    """Covers derive_table decode width (Bug #3), cli._join storing the
-    listener's advertised port (Bug #8), and _serve_session dropping payloads
-    before blocking on recv (Bug #10)."""
+    """Covers derive_table decode width, cli._join storing the listener's
+    advertised port, and _serve_session dropping payloads before blocking
+    on recv."""
     import gc
     import weakref
     from types import SimpleNamespace

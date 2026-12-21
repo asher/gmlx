@@ -875,20 +875,49 @@ class SegmentHost:
             room = ram_bytes() - self.cache_bytes
         if nbytes <= int(room):
             return
-        take_fn = getattr(getattr(self, "snapshot_room", None), "take", None)
+        sr = getattr(self, "snapshot_room", None)
+        take_fn = getattr(sr, "take", None)
         if callable(take_fn):
-            taken = take_fn(nbytes - int(room), keep)
+            coming_fn = getattr(sr, "coming", None)
+            if callable(coming_fn):
+                owner = object()
+                taken = take_fn(nbytes - int(room), keep, owner=owner)
+            else:
+                owner = None
+                taken = take_fn(nbytes - int(room), keep)
             if isinstance(taken, list) and taken:
-                posted_bytes = sum(n for host, _h, n in taken if host is not self)
+                from . import memory as cluster_memory
+
+                def _pending() -> int:
+                    if not callable(coming_fn):
+                        return 0
+                    got = coming_fn(owner)
+                    return int(got) if isinstance(got, (int, float)) else 0
+
                 self._drop_taken(taken)
+                seen = cluster_memory.peer_landings()
                 _clear_idle_cache()
                 room = self.headroom()
                 if room is None:
                     from .identity import ram_bytes
 
                     room = ram_bytes() - self.cache_bytes
-                if nbytes <= int(room) + posted_bytes:
-                    return
+                    if nbytes <= int(room):
+                        return
+                else:
+                    if nbytes <= int(room) + _pending():
+                        return
+                    if cluster_memory.peer_landings() != seen:
+                        _clear_idle_cache()
+                        room = self.headroom()
+                        if room is None:
+                            from .identity import ram_bytes
+
+                            room = ram_bytes() - self.cache_bytes
+                            if nbytes <= int(room):
+                                return
+                        elif nbytes <= int(room) + _pending():
+                            return
         avail = max(left - promote, int(room), 0)
         need = max(nbytes, promote)
         raise SegmentOpError(Status.E_NO_ROOM, (

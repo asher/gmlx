@@ -227,11 +227,16 @@ class SnapshotRoom:
         self.pool = pool
         self.entry = entry
 
-    def take(self, short: int, keep: int | None = None) -> list:
+    def take(self, short: int, keep: int | None = None, *, owner=None) -> list:
         """Take the oldest landed snapshots covering ``short`` bytes (aside
         from ``keep`` on this segment), returning ``[(host, handle, nbytes)]``
         for the caller to drop."""
-        return self.pool.take_snapshots(self.entry, short, keep)
+        return self.pool.take_snapshots(self.entry, short, keep, owner=owner)
+
+    def coming(self, owner) -> int:
+        """Bytes of the snapshots ``owner`` took whose drop has not started
+        freeing them yet."""
+        return self.pool._coming_bytes(owner)
 
     def book(self, handle: int, nbytes: int, source: int, *, min_self: int = 0) -> list:
         """Room for a snapshot of ``nbytes`` under ``handle``, before its
@@ -1013,7 +1018,7 @@ class _Segments:
         return taken
 
     def take_snapshots(self, entry: _Entry, short: int,
-                       keep_handles=None) -> list:
+                       keep_handles=None, *, owner=None) -> list:
         """Take the oldest landed peer snapshots covering ``short`` bytes
         (keeping ``keep_handles`` on ``entry.segment``, preferring
         ``entry.segment`` first) all or none, and return
@@ -1030,7 +1035,7 @@ class _Segments:
             snaps = self._take_snaps(int(short), keep, prefer_segment=entry.segment)
             if not snaps or sum(s.nbytes for s in snaps) < short:
                 return []
-            taken = self._taken(snaps)
+            taken = self._taken(snaps, owner)
             self._publish()
         return taken
 

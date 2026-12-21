@@ -1415,7 +1415,7 @@ def test_kv_bits_in_os_environ_does_not_skew_split_env_or_follower_kv_rates(
     assert prepare.split_env({"MAX_KV_SIZE": "64"}, None)["MAX_KV_SIZE"] == "64"
 
     # Applying split_env masks the ambient shell overrides while generation.py
-    # parses every masked key as unset instead of crashing on "" (Bugs #1/#2).
+    # parses every masked key as unset instead of crashing on "".
     saved = _ChatBuild._apply_env(senv)
     try:
         assert srv_gen.get_quantized_kv_bits() is None
