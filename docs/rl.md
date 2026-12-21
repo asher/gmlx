@@ -1,16 +1,18 @@
-# Reinforcement learning (RLVR)
+# Reinforcement learning and preference optimization
 
-Reinforcement learning with verifiable rewards (RLVR) trains a model by
-trying each prompt several times, scoring every attempt with a checker you
-write, and updating a LoRA adapter toward the higher-scoring replies. Use
-`gmlx rl` when you can check answers in code, such as math, code tests, or
-strict output formats.
+`gmlx rl` post-trains a LoRA adapter directly on a frozen resident GGUF
+base model on Apple Silicon and exports a standard GGUF LoRA adapter for
+`gmlx serve`, `gmlx run`, `gmlx chat`, and llama.cpp. It supports
+verifiable-reward RL (RLVR: `dr_grpo`, `grpo`, and `dapo`), offline and
+online preference optimization (`dpo` and `simpo`), and continuing from an
+existing SFT LoRA adapter (`--init-adapter`).
 
-Use [`gmlx train`](lora.md) when you already have good target replies to
-copy, and [`gmlx distill`](distill.md) when you want a smaller model to
-match a larger teacher's token probabilities. `gmlx rl` trains directly on
-a frozen resident GGUF base model on Apple Silicon and exports a standard
-GGUF LoRA adapter for `gmlx serve`, `gmlx run`, `gmlx chat`, and llama.cpp.
+Use RLVR when you can score replies in code, such as math, code tests, or
+strict output formats. Use DPO or SimPO when you have chosen and rejected
+preference pairs, or when you want online rollouts paired by reward. Use
+[`gmlx train`](lora.md) when you have target conversations to imitate, and
+[`gmlx distill`](distill.md) when you want a smaller model to match a
+larger teacher's token probabilities.
 
 See [CLI reference](cli.md#gmlx-rl) for the full flag table.
 
@@ -48,6 +50,7 @@ Run training, try the exported adapter, and measure how far it moved from
 the base model:
 
 ```sh
+python3 -c 'print("A hash table maps keys to array buckets. " * 160)' > sample.txt
 gmlx rl model.gguf --prompts prompts.jsonl --reward verifier.py:exact_match \
     --adapter-out math-rl.gguf --algo dr_grpo --steps 50
 gmlx run model.gguf --adapter math-rl.gguf --prompt "What is 7 * 8?"
@@ -173,9 +176,10 @@ buffered reply.
 ### Verifier errors
 
 Worker crashes, timeouts (covering both request write and reply read),
-invalid UTF-8 or malformed JSON, non-object replies, and missing, non-list,
-or wrong-length `rewards` lists always abort training cleanly and save a
-checkpoint first when checkpoints are enabled.
+invalid UTF-8 or malformed JSON, non-object replies, missing, non-list,
+or wrong-length `rewards` lists, and non-list or wrong-length `errors`
+lists always abort training cleanly and save a checkpoint first when
+checkpoints are enabled.
 
 Per-item errors are handled by `--on-reward-error`:
 
@@ -247,6 +251,16 @@ reward carry no learning signal and contribute zero gradient for that step.
 
 ### LoRA and optimizer settings
 
+- `--keys` (default: `self_attn.q_proj`, `self_attn.k_proj`,
+  `self_attn.v_proj`, `self_attn.o_proj`, `mlp.gate_proj`, `mlp.up_proj`,
+  `mlp.down_proj`): comma-separated layer-relative projections to adapt.
+  These 7 default dense projections skip GDN `linear_attn.*` projections
+  on Qwen3.5, Qwen3.6, and Qwen4 models and routed MoE expert stacks
+  (`ffn_down_exps`). Pass `--keys` explicitly to target other dense
+  projections. Output head keys (`lm_head`, `output.weight`) are refused.
+- `--num-layers` (default: all decoder layers): lower this to adapt only
+  the top N decoder layers when you want smaller adapters or lower
+  backward activation memory.
 - `--rank` (default `8`) and `--lora-alpha` (default `2 * rank`): raise
   rank to `16` or `32` if a larger task stops improving under rank `8`.
 - `--rslora`: scales LoRA by `alpha / sqrt(rank)` instead of `alpha / rank`.
@@ -280,10 +294,11 @@ greedily at step 0, every `--eval-every` steps, and at the end of training.
 
 ## Continuing from an SFT adapter
 
-Pass `--init-adapter path/to/sft.gguf` to start RLVR or DPO from an
-existing GGUF LoRA adapter instead of the raw base model. The starting
-adapter initializes the trainable weights and stays frozen in memory as
-the reference policy for `--kl-beta` and `--algo dpo`.
+Pass `--init-adapter path/to/sft.gguf` to start RLVR, DPO, or SimPO from
+an existing GGUF LoRA adapter instead of the raw base model. The starting
+adapter initializes the trainable weights. On RLVR and DPO it also stays
+frozen in memory as the reference policy for `--kl-beta` and `--algo dpo`.
+On SimPO it initializes trainable weights without running a reference pass.
 
 ```sh
 gmlx rl model.gguf --prompts prompts.jsonl --reward verifier.py:score \
@@ -313,8 +328,9 @@ Use `--algo dpo` or `--algo simpo` to train from `(chosen, rejected)`
 preference pairs rather than scalar verifier scores. Pick RLVR when you
 have a programmatic scorer, offline DPO or SimPO when you already have
 fixed preference pairs, and online DPO or SimPO when you want live rollouts
-paired by reward instead of advantage updates. `--kl-beta` is refused on
-`dpo` and `simpo` (use `--dpo-beta` instead).
+paired by reward instead of advantage updates. `--kl-beta` and
+`--entropy-coef` are refused on `dpo` and `simpo` (use `--dpo-beta`
+instead). Offline `--dpo-data` also disallows `--kv-bits`.
 
 Offline mode reads a JSONL file passed to `--dpo-data` (with optional
 `"split": "eval"` rows or `--eval-dpo-data`):
@@ -343,26 +359,41 @@ that varies.
   length-normalized log-probabilities with `--dpo-beta` and target margin
   `--simpo-gamma` (default `0.5`).
 - `--dpo-data` cannot be combined with `--prompts`, `--reward`, or
-  `--reward-cmd`. Offline `chosen` and `rejected` strings are tokenized
-  without appending an end-of-sequence token. Preference step logs print
-  `loss`, `acc` (fraction of pairs with positive margin), and `margin`.
+  `--reward-cmd`. Offline mode runs no rollouts, so `--group-size`,
+  `--rollout-batch-size`, `--max-completion-tokens`, and `--overlong*` are
+  unused. Offline `chosen` and `rejected` strings are tokenized without
+  appending an end-of-sequence token, while online pairs retain the
+  terminating stop token. Preference step logs print `loss`, `acc` (fraction
+  of pairs with positive raw beta-scaled margin), and `margin` (mean raw
+  beta-scaled margin, before subtracting `--simpo-gamma` on SimPO).
 
 ## Reading the log and fixing a stuck run
 
-Training prints one line per step and one line per evaluation pass:
+Training prints one line per step and one line per evaluation pass.
+
+RLVR example:
 
 ```text
 [rl] eval step 0: reward=0.6250 len=148.2 trunc=0.00 err=0.00 (8.4s)
 [rl] step 0: reward=0.594 len=152.0 trunc=0.03 loss=0.0124 kl=0.0000 gap=0.0012 eta=412s
 ```
 
+Preference (`dpo` or `simpo`) example:
+
+```text
+[rl] eval step 0: loss=0.6931 acc=0.0000 margin=0.0000 (0.2s)
+[rl] step 0: loss=0.6931 acc=0.000 margin=0.000 eta=4s
+```
+
 | Field | Meaning |
 |-------|---------|
-| `reward` | Mean verifier score across valid completions in the batch. |
-| `len` | Mean completion length in tokens. |
-| `trunc` | Fraction of completions that hit `--max-completion-tokens`. |
-| `err` | Fraction of eval items that returned a verifier error. |
-| `loss` | Policy-gradient loss for the step (zero when no group varies). |
+| `reward` | Mean verifier score across valid completions in the batch (RLVR). |
+| `len` | Mean completion length in tokens (RLVR). |
+| `trunc` | Fraction of completions that hit `--max-completion-tokens` (RLVR). |
+| `err` | Fraction of eval items that returned a verifier error (RLVR). |
+| `loss` | Policy-gradient loss for RLVR (zero when no group varies), or preference loss for `dpo` and `simpo`. |
+| `acc` | Fraction of preference pairs with positive raw beta-scaled margin (`dpo` and `simpo`, before subtracting `--simpo-gamma` on SimPO). |
+| `margin` | Mean raw beta-scaled chosen-minus-rejected margin (`dpo` and `simpo`, before subtracting `--simpo-gamma` on SimPO). |
 | `kl` | Mean KL divergence from the reference policy (`0.0` when `--kl-beta` is `0.0`). |
 | `gap` | Largest rollout-vs-learner log-probability gap seen in the step. |
 | `eta` | Estimated wall time remaining, including future eval passes. |
@@ -373,6 +404,8 @@ Common failure patterns and what to try first:
 |---------|--------------|----------------|
 | `reward` stuck at one constant value and `loss=0.0000` | Every completion in each group received the same reward (zero variance). | Mix harder or easier prompts, or raise `--group-size`. |
 | High `trunc`, or `all_truncated_step=1` / `no kept trajectories` | Completions hit the cap before finishing, or were dropped by verifier errors. | Raise `--max-completion-tokens`, pass `--thinking off`, or inspect reward errors. |
+| Preference `loss` stuck near `0.693` and `acc` near `0.50` | Pairs are too similar, `--dpo-beta` is too small, or `--learning-rate` is too low. | Inspect `chosen` vs `rejected` contrast, adjust `--dpo-beta`, or raise `--learning-rate`. |
+| `--init-adapter` rank or scale conflict error before step 0 | Explicit `--rank`, `--lora-alpha`, `--scale`, or `--rslora` differs from the starting adapter. | Omit the conflicting flag to inherit the adapter settings, or pass `--rescale-init-scale` for a scale change. |
 | Eval reward stalls while train reward rises | Overfitting to a small prompt set. | Add more prompts, stop earlier, or lower `--learning-rate`. |
 | `kl` rises steadily and replies lose fluency | Updates are drifting too far from the reference policy. | Set `--kl-beta 0.01` to `0.04` or lower `--learning-rate`. |
 | `rollout_learner_gap` warning (or `--strict-gap-guard` error) | Gap exceeded 5x the step-0 baseline and 0.05. | Keep `--tis-cap 2.0`, or retry without `--kv-bits` to check drift. `--strict-gap-guard` exits without saving that step. |
@@ -384,9 +417,13 @@ across resident base weights, LoRA and optimizer state, the output-head
 cache (a cached bfloat16 copy of output-head weights when the base head is
 fp16 or quantized), rollout KV cache, training activations, and MLX's
 buffer cache limit (256 MiB to 4 GiB, up to 25% of remaining headroom,
-capped by `--cache-limit-gb`). Prefill runs one row at a time during
-rollouts, and rollout KV is released before the backward pass so rollout KV
-and training activations do not sit in memory together.
+capped by `--cache-limit-gb`). Prefill runs one row at a time during rollouts, and rollout KV is
+released before the backward pass so rollout KV and training activations
+do not sit in memory together. In `dpo` and `simpo`, each preference pair
+packs chosen and rejected as two rows, so `--micro-batch 2` runs `4` rows
+and triggers the extrapolated `> 2` row warning. Adapted rollout decode
+runs slower than stock `gmlx serve` because fused decode projections are
+unfused while LoRA wrappers are attached.
 
 If the estimate exceeds available memory, training refuses to start and
 prints a GiB breakdown with suggested changes. Try these knobs in order:
@@ -395,8 +432,9 @@ prints a GiB breakdown with suggested changes. Try these knobs in order:
    largest term (if the model supports quantized KV).
 2. Lower `--max-completion-tokens` (and add `--thinking off` if appropriate).
 3. Keep `--micro-batch 1` and `--grad-checkpoint` enabled.
-4. Set a tighter `--cache-limit-gb` to cap MLX's buffer cache.
-5. Pass `--force` only if you understand the estimate. Exceeding
+4. Lower `--num-layers` or narrow `--keys` to adapt fewer projections.
+5. Set a tighter `--cache-limit-gb` to cap MLX's buffer cache.
+6. Pass `--force` only if you understand the estimate. Exceeding
    whole-machine working memory can stall or crash macOS.
 
 Memory warnings appear when an estimate is extrapolated outside the
@@ -419,7 +457,8 @@ fingerprint before starting a reward worker or loading the model. It
 matches the model identity (architecture, total size, and the leading
 64 KiB of each shard), `--init-adapter` (size and full SHA-256), training
 prompts or `--dpo-data`, `--reward-cmd`, `--steps`, `--temperature`,
-`--dpo-beta`, `--simpo-gamma`, and core training and optimizer settings.
+`--dpo-beta`, `--simpo-gamma`, `--hf-source`, and core training and
+optimizer settings.
 Changes to `--eval-prompts`, `--eval-dpo-data`, `--reward`, `--eval-every`,
 `--save-every`, `--grad-checkpoint`, `--chunk`, `--cache-limit-gb`,
 `--force`, `--strict-gap-guard`, `--reward-timeout`, or `--adapter-out` are
@@ -454,12 +493,14 @@ out_path, n_modules = train_rl(
 
 In the Python API, `RLConfig.ckpt_dir` defaults to `None` (no checkpoints
 unless you set a directory). In the `gmlx rl` CLI, `--ckpt-dir` defaults to
-`./rl-ckpt`, and `--no-ckpt` turns checkpoints off. Several names differ
-from CLI flags: `overlong_handling` (`--overlong`),
-`apply_chat_template=False` (`--no-chat-template`), `tis_cap=None`
-(`--tis-cap 0`), `dpo_pairs` (`--dpo-data`), `eval_dpo_pairs`
-(`--eval-dpo-data`), `reward_fn` (`--reward`), and `out_path`
-(`--adapter-out`).
+`./rl-ckpt`, and `--no-ckpt` turns checkpoints off. `RLConfig` fields that
+differ in name or convention from CLI flags are `overlong_handling`
+(`--overlong`), `apply_chat_template=False` (`--no-chat-template`),
+`tis_cap=None` (`--tis-cap 0`), and `eval_dpo_pairs` (`--eval-dpo-data`).
+`train_rl()` takes `reward_fn` (`--reward`), `dpo_pairs` (`--dpo-data`),
+`out_path` (`--adapter-out`), and optional `should_stop` and `log_fn`
+callbacks as keyword arguments. Use `train_rl_model` when you already hold
+a loaded model and tokenizer in memory.
 
 ## Example notebook
 
@@ -472,10 +513,15 @@ checking drift with `gmlx kld`.
 
 - Base weights must stay resident in memory. Over-RAM expert streaming is
   not supported for RL training.
+- Single-turn text-only prompts only. VLM `--mmproj` image or audio inputs
+  and multi-turn environment loops are not supported.
+- Group rollouts do not share prompt KV prefixes. Each completion prefills
+  its prompt separately.
+- Routed MoE expert-stack (`ffn_down_exps`) LoRA is not supported.
 - Output head weights (`lm_head`, `output.weight`) and tied output
   embeddings cannot be adapted.
-- `--init-adapter` continue mode refuses `token_embd`, output head, and
-  3D expert LoRA pairs.
+- `--init-adapter` refuses `token_embd`, output head, and 3D expert LoRA
+  pairs.
 - Architectures that do not support activation checkpointing (Kimi K3,
   DeepSeek-V4.1, Inkling 2, Hy4, Hy4-flash, and NemoChonk) are refused,
   even with `--no-grad-checkpoint`.

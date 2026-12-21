@@ -13,10 +13,10 @@ gmlx serve ~/models/unsloth__Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf --adapter ~/mo
 gmlx trains on the quantized GGUF as it is and keeps no full-precision
 copy, so you can fine-tune a model that fits in memory only when quantized.
 This page covers chat models. Image models take LoRAs too, as
-[Use a LoRA](images.md#use-a-lora) describes. For verifiable tasks where
-you score replies in code instead of supplying target conversations,
-[Reinforcement learning (RLVR)](rl.md) trains the same GGUF LoRA format
-with `gmlx rl`.
+[Use a LoRA](images.md#use-a-lora) describes. For verifiable tasks or preference pairs where you score replies in code
+or supply chosen and rejected answers,
+[Reinforcement learning and preference optimization](rl.md) trains the same
+GGUF LoRA format with `gmlx rl`.
 
 - [Training data](#training-data)
 - [Train an adapter](#train-an-adapter)
@@ -308,6 +308,8 @@ describes.
   stays the same.
 - An image model that borrows a chat model as its text encoder runs the
   encoder with every adapter off.
-- `--grad-checkpoint` is refused on Kimi K3 and DeepSeek-V4.1.
+- `--grad-checkpoint` is refused on Kimi K3, DeepSeek-V4.1, Inkling 2,
+  Hy4, Hy4-flash, and NemoChonk (`gmlx rl` refuses these architectures even
+  with `--no-grad-checkpoint`).
 - The loader checks that the adapter is for the model's architecture, but
   not that the model is the one it was trained on.

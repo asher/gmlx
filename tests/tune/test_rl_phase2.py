@@ -1098,3 +1098,235 @@ def test_recording_sampler_mid_batch_eos_parity():
         mx.eval(lp)
         gap = float(np.abs(np.array(lp) - np.array(t.rollout_logprobs, dtype=np.float32)).max())
         assert gap < 1e-4
+
+
+def test_offline_session_skips_kv_policy_and_runs_preflight(monkeypatch):
+    from gmlx.tune import rl_preflight
+    from gmlx.tune import session as sess_mod
+
+    model, _args = _tiny_dense(seed=0)
+    monkeypatch.setattr(
+        sess_mod,
+        "resolve_rollout_kv_policy",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("resolve_rollout_kv_policy must not run offline")
+        ),
+    )
+    monkeypatch.setattr(sess_mod, "cpu_default_device", lambda: False)
+    monkeypatch.setattr(sess_mod.mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(sess_mod.mx, "set_wired_limit", lambda _v: 0)
+    monkeypatch.setattr(sess_mod.mx, "set_cache_limit", lambda _v: 0)
+    monkeypatch.setattr(sess_mod.capacity, "working_set_bytes", lambda: 16e9)
+    monkeypatch.setattr(sess_mod.capacity, "cap_applies", lambda: False)
+    monkeypatch.setattr(sess_mod.capacity, "ceiling_bytes", lambda _ws, outside=0: 10e9)
+    monkeypatch.setattr(sess_mod.capacity, "reserve_bytes", lambda _mem: 1e9)
+    monkeypatch.setattr(sess_mod.kernel_vm, "wired_bytes", lambda: 1e9)
+    monkeypatch.setattr(sess_mod.kernel_vm, "unwired_bytes", lambda: 12e9)
+    monkeypatch.setattr(sess_mod, "metal_value", lambda _k: 16e9)
+
+    with TrainingSession(
+        model,
+        grad_checkpoint=False,
+        kv_bits=8,
+        rollout_batch_size=0,
+        max_total_tokens=16,
+        outside_wired=1e9,
+        unwired_pre=12e9,
+        base_bytes=0.5e9,
+        lora_opt_bytes=0.1e9,
+        head_cache_bytes=0.1e9,
+    ) as sess:
+        assert sess.effective_kv_bits is None
+        assert sess.kv_policy is None
+        assert sess.kv_costs == []
+        assert sess.memory_plan is not None
+        assert sess.memory_plan.rollout_kv_bytes == 0.0
+
+    # Refusal path on offline runs must also skip probing kv_bits=8.
+    monkeypatch.setattr(sess_mod.capacity, "ceiling_bytes", lambda _ws, outside=0: 0.2e9)
+    with pytest.raises(rl_preflight.RLMemoryRefused):
+        with TrainingSession(
+            model,
+            grad_checkpoint=False,
+            kv_bits=None,
+            rollout_batch_size=0,
+            max_total_tokens=16,
+            outside_wired=1e9,
+            unwired_pre=12e9,
+            base_bytes=0.5e9,
+            lora_opt_bytes=0.1e9,
+            head_cache_bytes=0.1e9,
+        ):
+            pass
+
+
+@pytest.mark.parametrize("algo", ["dpo", "simpo"])
+def test_preference_mode_refuses_entropy_coef_and_offline_kv_bits(algo):
+    pair = [{"prompt": "p", "chosen": "c", "rejected": "r"}]
+    prompt = [{"prompt": "p"}]
+    with pytest.raises(ValueError, match="entropy_coef"):
+        rl_mod._validate_data_mode(
+            rl_mod.RLConfig(algo=algo, entropy_coef=0.01),
+            prompts=None,
+            dpo_pairs=pair,
+            has_reward=False,
+        )
+    with pytest.raises(ValueError, match="entropy_coef"):
+        rl_mod._validate_data_mode(
+            rl_mod.RLConfig(algo=algo, entropy_coef=0.01, group_size=2),
+            prompts=prompt,
+            dpo_pairs=None,
+            has_reward=True,
+        )
+    with pytest.raises(ValueError, match="kv_bits"):
+        rl_mod._validate_data_mode(
+            rl_mod.RLConfig(algo=algo, kv_bits=8),
+            prompts=None,
+            dpo_pairs=pair,
+            has_reward=False,
+        )
+
+
+def test_extreme_small_temperature_refused():
+    with pytest.raises(ValueError, match="1/temperature"):
+        rl_mod.validate_rl_config(rl_mod.RLConfig(temperature=1e-320))
+    with pytest.raises(ValueError, match="1/temperature"):
+        validate_rollout_sampling(temperature=1e-320)
+
+
+def test_recording_sampler_skips_draw_lp_when_rows_unset(monkeypatch):
+    sampler = RecordingPositionedSampler(temperature=1.0)
+    monkeypatch.setattr(
+        mx,
+        "async_eval",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("async_eval must not run when _kq_rows is unset")
+        ),
+    )
+    toks = sampler.sample_target(
+        mx.zeros((2, 8), dtype=mx.float32), row_ids=[0, 1], positions=[0, 0]
+    )
+    mx.eval(toks)
+    assert toks.shape == (2,)
+    assert sampler.recorded_logprobs == {}
+
+
+def test_build_pair_microbatches_length_sorts():
+    pairs = [
+        PreferencePair(prompt_ids=[1, 2], chosen_ids=list(range(3, 15)), rejected_ids=[3, 4]),
+        PreferencePair(prompt_ids=[1], chosen_ids=[2, 3], rejected_ids=[4]),
+        PreferencePair(prompt_ids=[1, 2], chosen_ids=[3], rejected_ids=[4, 5]),
+        PreferencePair(prompt_ids=[1, 2], chosen_ids=list(range(3, 13)), rejected_ids=[3]),
+    ]
+    mbs = build_pair_microbatches(pairs, micro_batch=2)
+    assert len(mbs) == 2
+    assert mbs[0].pair_indices == [1, 2]
+    assert mbs[1].pair_indices == [3, 0]
+    assert mbs[0].input_ids.shape == (4, 4)
+    assert mbs[1].input_ids.shape == (4, 14)
+
+
+def test_init_adapter_keys_none_wraps_custom_to_lora(tmp_path):
+    class _CustomDense(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wrapped_with = None
+
+        def to_lora(self, *, r, scale, dropout=0.0):
+            out = nn.Linear(4, 4, bias=False)
+            out.lora_r = r
+            out.lora_scale = scale
+            out.lora_dropout = dropout
+            out.is_custom_lora = True
+            return out
+
+    adapter_path = _make_dense_sft_adapter(tmp_path, "sft_custom.gguf", num_layers=2, rank=2, alpha=4.0)
+    model, args = _tiny_dense(seed=0)
+    model.model.layers[0].custom_proj = _CustomDense()
+    prepare_lora_student_from_init(
+        model, _cfg_dict(args), adapter_path, base_arch="llama", keys=None
+    )
+    wrapped = model.model.layers[0].custom_proj
+    assert getattr(wrapped, "is_custom_lora", False) is True
+    assert wrapped.lora_r == 2
+
+
+def test_render_prompt_rejects_empty_and_duplicate_system():
+    from gmlx.gen.rollout import render_prompt
+
+    class _EmptyTok(_SimpleTok):
+        def encode(self, text, add_special_tokens=True):
+            return [3 + (ord(c) % 20) for c in text]
+
+    tok = _EmptyTok()
+    with pytest.raises(ValueError, match="zero tokens"):
+        render_prompt({"prompt": ""}, tok, apply_chat_template=False)
+    with pytest.raises(ValueError, match="system"):
+        render_prompt(
+            {"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]},
+            tok,
+            system_prompt="extra",
+        )
+
+
+def test_reward_worker_rejects_malformed_errors_field():
+    traj = RolloutTrajectory(
+        prompt_idx=0,
+        sample_idx=0,
+        prompt_id="p0",
+        prompt_text="q",
+        prompt_ids=[1, 2],
+        completion_ids=[3],
+        rollout_logprobs=[0.0],
+        loss_mask=[1],
+        text="a",
+        answer_text="a",
+        thinking_text="",
+        finish_reason="stop",
+        meta={},
+    )
+    for payload in (
+        '{"rewards": [1.0], "errors": "bad"}',
+        '{"rewards": [1.0], "errors": [null, null]}',
+    ):
+        script = (
+            "import sys\n"
+            "for _ in sys.stdin:\n"
+            f"    sys.stdout.write({payload!r} + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+        with rl_reward.RewardWorker([sys.executable, "-c", script], timeout=5.0) as worker:
+            with pytest.raises(rl_reward.RewardWorkerError, match="errors"):
+                worker.score_batch(0, [traj], on_reward_error="abort")
+
+
+def test_simpo_init_adapter_skips_ref_factors(tmp_path, monkeypatch):
+    adapter_path = _make_dense_sft_adapter(tmp_path, "sft_simpo.gguf", num_layers=2, rank=2, alpha=4.0)
+    model, args = _tiny_dense(seed=0)
+    tok = _SimpleTok(eos_id=2)
+    seen: list[object] = []
+    real_sess = rl_mod.TrainingSession
+
+    def _capture_sess(*a, **kw):
+        seen.append(kw.get("ref_factors"))
+        return real_sess(*a, **kw)
+
+    monkeypatch.setattr(rl_mod, "TrainingSession", _capture_sess)
+    rl_mod.train_rl_model(
+        model,
+        tok,
+        args,
+        base_arch="llama",
+        dpo_pairs=[{"prompt": "hi", "chosen": "ok", "rejected": "no"}],
+        config=rl_mod.RLConfig(
+            algo="simpo",
+            init_adapter=str(adapter_path),
+            steps=1,
+            prompts_per_step=1,
+            micro_batch=1,
+            grad_checkpoint=False,
+            learning_rate=1e-3,
+            seed=0,
+        ),
+    )
+    assert seen == [None]

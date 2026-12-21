@@ -1118,8 +1118,9 @@ in the formats mlx-lm's trainer accepts.
 
 `gmlx rl` trains a LoRA adapter with RLVR (Dr.GRPO, GRPO, or DAPO) or
 preference optimization (DPO or SimPO) over a frozen resident GGUF base
-and exports a GGUF adapter. See [Reinforcement learning (RLVR)](rl.md) for
-the verifier protocol, prompt format, `--init-adapter`, and memory guidance.
+and exports a GGUF adapter. See [Reinforcement learning and preference optimization](rl.md)
+for the verifier protocol, prompt and preference formats, `--init-adapter`,
+and memory guidance.
 
 ```sh
 gmlx rl base-Q8_0.gguf --prompts prompts.jsonl --reward verifier.py:score \

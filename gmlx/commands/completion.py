@@ -43,7 +43,7 @@ _VERB_DESC = {
     "profiles": "show per-family sampling defaults + @intents",
     "doctor": "check the runtime, config, models, and services",
     "train": "finetune a LoRA adapter on a GGUF base",
-    "rl": "RLVR LoRA post-training on a resident GGUF base",
+    "rl": "RLVR, DPO, and SimPO LoRA post-training on a resident GGUF base",
     "capture": "record the residual stream after each block",
     "distill": "offline distillation: gen, filter, cache, align, train, eval, census",
     "kld": "KL divergence over a text from a reference GGUF to a model",

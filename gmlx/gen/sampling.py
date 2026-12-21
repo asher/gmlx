@@ -492,11 +492,11 @@ class RecordingPositionedSampler(PositionedSampler):
 
         scaled = logprobs.astype(mx.float32) * (1.0 / self.temperature)
         tokens = mx.vmap(_cat, in_axes=(0, 0))(scaled, keys)
-        chosen = mx.take_along_axis(scaled, tokens[:, None], axis=-1)[:, 0]
-        draw_lp = chosen - mx.logsumexp(scaled, axis=-1)
-        mx.async_eval(draw_lp)
         rows = self._kq_rows
         if rows is not None and len(rows) == len(positions):
+            chosen = mx.take_along_axis(scaled, tokens[:, None], axis=-1)[:, 0]
+            draw_lp = chosen - mx.logsumexp(scaled, axis=-1)
+            mx.async_eval(draw_lp)
             for i, (u, pos) in enumerate(zip(rows, positions)):
                 self.recorded_logprobs[(int(u), int(pos))] = draw_lp[i]
         return tokens

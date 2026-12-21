@@ -413,11 +413,23 @@ class RewardWorker:
                         else ""
                     )
                 )
+            raw_errors = resp.get("errors")
+            if raw_errors is not None and (
+                not isinstance(raw_errors, list) or len(raw_errors) != len(trajs)
+            ):
+                raise RewardWorkerError(
+                    f"reward worker response 'errors' must be a list of length {len(trajs)}, "
+                    f"got {type(raw_errors).__name__}"
+                    + (
+                        f" of length {len(raw_errors)}"
+                        if isinstance(raw_errors, list)
+                        else ""
+                    )
+                )
         except RewardWorkerError:
             self.close()
             raise
-        raw_errors = resp.get("errors")
-        err_list = raw_errors if isinstance(raw_errors, list) else []
+        err_list = raw_errors if raw_errors is not None else []
 
         rewards: list[float] = []
         valid: list[bool] = []

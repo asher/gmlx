@@ -448,9 +448,16 @@ def build_pair_microbatches(
     """
     if micro_batch < 1:
         raise ValueError(f"micro_batch must be >= 1, got {micro_batch}")
+    order = sorted(
+        range(len(pairs)),
+        key=lambda i: (
+            len(pairs[i].prompt_ids)
+            + max(len(pairs[i].chosen_ids), len(pairs[i].rejected_ids))
+        ),
+    )
     batches: list[PairMicroBatch] = []
-    for s in range(0, len(pairs), micro_batch):
-        pair_idxs = list(range(s, min(s + micro_batch, len(pairs))))
+    for s in range(0, len(order), micro_batch):
+        pair_idxs = order[s : s + micro_batch]
         seqs: list[list[int]] = []
         for idx in pair_idxs:
             p = pairs[idx]

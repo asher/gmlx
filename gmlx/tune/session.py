@@ -435,13 +435,18 @@ class TrainingSession:
                     f"(even with grad_checkpoint=False): {why}"
                 )
         check_no_lm_head_lora(self.model)
-        (
-            self.effective_kv_bits,
-            self.kv_policy,
-            self.kv_costs,
-        ) = resolve_rollout_kv_policy(
-            self.model, self.kv_bits, model_name=self.model_name
-        )
+        if self.rollout_batch_size == 0:
+            self.effective_kv_bits = None
+            self.kv_policy = None
+            self.kv_costs = []
+        else:
+            (
+                self.effective_kv_bits,
+                self.kv_policy,
+                self.kv_costs,
+            ) = resolve_rollout_kv_policy(
+                self.model, self.kv_bits, model_name=self.model_name
+            )
 
         try:
             self._restore_attn = install_training_attention(self.model)
@@ -492,6 +497,7 @@ class TrainingSession:
                         )
                         * self.rollout_batch_size
                         if self.max_total_tokens is not None
+                        and self.rollout_batch_size > 0
                         else 0.0
                     )
                     est_train_peak = 0.0
@@ -566,7 +572,8 @@ class TrainingSession:
                         if exceeds:
                             can_suggest_kv = False
                             if (
-                                self.kv_bits is None
+                                self.rollout_batch_size > 0
+                                and self.kv_bits is None
                                 and attention_kv_decline(self.model) is None
                             ):
                                 try:

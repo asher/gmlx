@@ -3554,7 +3554,7 @@ def _print_umbrella_help(prog: str = "gmlx") -> None:
         "(add an id to resolve one model)\n"
         "  doctor       check the runtime, config, models, and services in one pass\n"
         "  train        finetune a LoRA adapter on a GGUF base (writes a GGUF adapter)\n"
-        "  rl           RLVR LoRA post-training on a resident GGUF base\n"
+        "  rl           RLVR, DPO, and SimPO LoRA post-training on a resident GGUF base\n"
         "  capture      record the residual stream after each block over prompt files\n"
         "  distill      offline distillation: cache a teacher, align, train, eval\n"
         "  kld          KL divergence over a text from a reference GGUF to a model\n"

@@ -83,9 +83,10 @@ def validate_rollout_sampling(
     if greedy:
         return
     temp_f = float(temperature)
-    if not (math.isfinite(temp_f) and temp_f > 0.0):
+    if not (math.isfinite(temp_f) and temp_f > 0.0 and math.isfinite(1.0 / temp_f)):
         raise ValueError(
-            f"training rollouts require finite temperature > 0, got {temperature}"
+            "training rollouts require finite temperature > 0 with finite "
+            f"1/temperature, got {temperature}"
         )
     if float(top_p) != 1.0:
         raise ValueError(
@@ -157,6 +158,11 @@ def render_prompt(
         else:
             raise ValueError("prompt row must contain 'messages' or 'prompt'")
         if system_prompt is not None:
+            if messages and messages[0].get("role") == "system":
+                raise ValueError(
+                    "cannot combine system_prompt (--system-prompt) with a row "
+                    "that already starts with a 'system' message"
+                )
             messages = [{"role": "system", "content": system_prompt}, *messages]
         from gmlx.tui.reasoning import map_thinking_controls
 
@@ -170,6 +176,8 @@ def render_prompt(
             messages, tokenize=False, add_generation_prompt=True, **extra
         )
     ids = [int(t) for t in encode_prompt(tokenizer, rendered)]
+    if not ids:
+        raise ValueError("rendered prompt tokenized to zero tokens")
     return rendered, ids
 
 

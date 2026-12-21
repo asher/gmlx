@@ -1,4 +1,4 @@
-"""RLVR training core (Dr.GRPO, GRPO, and DAPO over frozen K-quant LoRA)."""
+"""RL post-training core (Dr.GRPO, GRPO, DAPO, DPO, and SimPO over frozen K-quant LoRA)."""
 
 from __future__ import annotations
 
@@ -139,7 +139,7 @@ class RLConfig:
 
 
 def validate_rl_config(cfg: RLConfig) -> None:
-    """Validate RLVR config options before model load."""
+    """Validate RL config options before model load."""
     if cfg.algo not in _SUPPORTED_ALGOS:
         raise ValueError(
             f"unsupported algo {cfg.algo!r}; expected one of {_SUPPORTED_ALGOS}"
@@ -152,9 +152,10 @@ def validate_rl_config(cfg: RLConfig) -> None:
         raise ValueError(
             f"simpo_gamma must be finite and >= 0, got {cfg.simpo_gamma}"
         )
-    if not (math.isfinite(float(cfg.temperature)) and float(cfg.temperature) > 0.0):
+    temp_f = float(cfg.temperature)
+    if not (math.isfinite(temp_f) and temp_f > 0.0 and math.isfinite(1.0 / temp_f)):
         raise ValueError(
-            f"temperature must be finite and > 0, got {cfg.temperature}"
+            f"temperature must be finite and > 0 with finite 1/temperature, got {cfg.temperature}"
         )
     if int(cfg.mu_steps) < 1:
         raise ValueError(f"mu_steps must be >= 1, got {cfg.mu_steps}")
@@ -705,6 +706,10 @@ def _validate_data_mode(
         raise ValueError(
             f"kl_beta is unused for {cfg.algo!r}; use dpo_beta for DPO/SimPO"
         )
+    if float(cfg.entropy_coef) > 0.0:
+        raise ValueError(
+            f"entropy_coef is unused for {cfg.algo!r}; pass entropy_coef=0.0 for DPO/SimPO"
+        )
     if dpo_pairs is not None:
         if prompts is not None or has_reward:
             raise ValueError(
@@ -722,6 +727,11 @@ def _validate_data_mode(
             raise ValueError(
                 "offline preference training (--dpo-data) does not run rollouts "
                 f"and requires temperature=1.0, got {cfg.temperature}"
+            )
+        if cfg.kv_bits is not None:
+            raise ValueError(
+                "offline preference training (--dpo-data) does not allocate a rollout "
+                f"KV cache and disallows kv_bits, got {cfg.kv_bits}"
             )
         return True
     if cfg.eval_dpo_pairs is not None:
@@ -849,7 +859,7 @@ def train_rl_model(
             keys=cfg.keys,
         )
         n_modules = init_info.n_modules
-        ref_factors = init_info.ref_factors
+        ref_factors = None if cfg.algo == "simpo" else init_info.ref_factors
         init_adapter_ident = {
             "size": init_info.adapter_identity["nbytes"],
             "sha256": init_info.adapter_identity["sha256"],

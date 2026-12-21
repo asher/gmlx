@@ -136,11 +136,25 @@ def unstack_merged_pair(
     return active, untrained_ranks
 
 
+def _is_wrappable_dense(mod: Any, switch_types: tuple[type, ...]) -> bool:
+    if isinstance(mod, switch_types) or isinstance(
+        mod, (nn.Embedding, nn.QuantizedEmbedding)
+    ):
+        return False
+    return (
+        is_kquant(mod)
+        or isinstance(mod, (nn.Linear, nn.QuantizedLinear))
+        or hasattr(mod, "to_lora")
+    )
+
+
 def _to_lora_linear(layer: Any, *, rank: int, scale: float, dropout: float) -> Any:
     from gmlx._vendor.mlx_lm.tuner.lora import LoRALinear
 
     if is_kquant(layer):
         return lora_from_kquant(layer, r=rank, scale=scale, dropout=dropout)
+    if hasattr(layer, "to_lora"):
+        return layer.to_lora(r=rank, scale=scale, dropout=dropout)
     if isinstance(layer, (nn.Linear, nn.QuantizedLinear)):
         return LoRALinear.from_base(layer, r=rank, scale=scale, dropout=dropout)  # pyright: ignore[reportArgumentType]
     raise ValueError(
@@ -194,7 +208,7 @@ def prepare_lora_student_from_init(
         SwitchLinear,
     )
     from gmlx._vendor.mlx_lm.tuner.lora import LoRALinear
-    from mlx_kquant.nn import KQuantLinear, KQuantSwitchLinear
+    from mlx_kquant.nn import KQuantSwitchLinear
 
     from gmlx.load.modules import drop_fused_children
 
@@ -250,7 +264,6 @@ def prepare_lora_student_from_init(
     plan = _split_merged(root, plan)
 
     by_root = dict(root.named_modules())
-    wrappable_types = (KQuantLinear, nn.Linear, nn.QuantizedLinear)
     switch_types = (KQuantSwitchLinear, SwitchLinear, QuantizedSwitchLinear)
     for p in sorted(plan.modules):
         mod = by_root.get(p)
@@ -258,7 +271,7 @@ def prepare_lora_student_from_init(
             raise ValueError(
                 f"--init-adapter target {p!r} has no matching module in the model"
             )
-        if not isinstance(mod, wrappable_types):
+        if not _is_wrappable_dense(mod, switch_types):
             raise ValueError(
                 f"--init-adapter target {p!r} is a {type(mod).__name__}, "
                 "not a wrappable dense linear layer"
@@ -320,9 +333,7 @@ def prepare_lora_student_from_init(
         key_set: set[str] = set()
 
         def _collect_dense(p: str, m: Any) -> None:
-            if isinstance(m, switch_types):
-                return
-            if isinstance(m, (KQuantLinear, nn.Linear, nn.QuantizedLinear)):
+            if _is_wrappable_dense(m, switch_types):
                 key_set.add(p)
 
         for layer in layers:
@@ -333,22 +344,14 @@ def prepare_lora_student_from_init(
     if key_set:
         for layer in target_layers:
             for k, m in layer.named_modules():
-                if k in key_set and not isinstance(m, switch_types):
+                if k in key_set and _is_wrappable_dense(m, switch_types):
                     rp = id_to_root_path.get(id(m))
-                    if (
-                        rp is not None
-                        and isinstance(m, wrappable_types)
-                        and not _is_forbidden_head(rp)
-                    ):
+                    if rp is not None and not _is_forbidden_head(rp):
                         rl_paths.add(rp)
         for k, m in model.named_modules():
-            if k in key_set and not isinstance(m, switch_types):
+            if k in key_set and _is_wrappable_dense(m, switch_types):
                 rp = id_to_root_path.get(id(m))
-                if (
-                    rp is not None
-                    and isinstance(m, wrappable_types)
-                    and not _is_forbidden_head(rp)
-                ):
+                if rp is not None and not _is_forbidden_head(rp):
                     rl_paths.add(rp)
 
     all_targets = sorted(set(sft_entries) | rl_paths)

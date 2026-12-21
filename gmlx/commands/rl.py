@@ -1,4 +1,4 @@
-"""``gmlx rl`` command line interface for RLVR LoRA post-training on GGUF models."""
+"""``gmlx rl`` command line interface for RLVR, DPO, and SimPO LoRA post-training on GGUF models."""
 
 from __future__ import annotations
 

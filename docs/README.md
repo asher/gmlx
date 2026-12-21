@@ -105,9 +105,9 @@ These pages are the starting points:
   context with rope scaling.
 - [LoRA adapters](lora.md): Training an adapter, serving several on one
   base model and mixing them per request.
-- [Reinforcement learning (RLVR)](rl.md): Dr.GRPO, GRPO, DAPO, DPO, and
-  SimPO LoRA post-training (optionally from an SFT adapter) over a frozen
-  resident GGUF model.
+- [Reinforcement learning and preference optimization](rl.md): Dr.GRPO, GRPO,
+  DAPO, DPO, and SimPO LoRA post-training (optionally from an SFT adapter)
+  over a frozen resident GGUF model.
 - [Activation capture and steering](capture.md): Residual probing,
   closed-form LoRA editing on dense and MoE models, and KLD drift checks.
 - [Granite Switch](granite-switch.md): IBM's chat model with built-in
