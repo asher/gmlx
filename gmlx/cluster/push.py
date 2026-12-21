@@ -751,7 +751,7 @@ class Receiver:
             with self._lock:
                 gen = self._push_gen
             stats_by_name: dict[str, os.stat_result] = {}
-            symlink_targets: set[str] = set()
+            symlink_target_ids: set[tuple[int, int]] = set()
             for n in names:
                 try:
                     st = os.stat(n, dir_fd=dir_fd, follow_symlinks=False)
@@ -760,15 +760,15 @@ class Receiver:
                 stats_by_name[n] = st
                 if stat.S_ISLNK(st.st_mode):
                     try:
-                        tgt = os.readlink(n, dir_fd=dir_fd)
+                        tst = os.stat(n, dir_fd=dir_fd)
                     except OSError:
                         continue
-                    if os.path.dirname(tgt) in ("", "."):
-                        symlink_targets.add(os.path.basename(tgt))
-                    else:
-                        full = os.path.realpath(os.path.join(folder, tgt))
-                        if os.path.dirname(full) == os.path.realpath(folder):
-                            symlink_targets.add(os.path.basename(full))
+                    symlink_target_ids.add((tst.st_dev, tst.st_ino))
+            symlink_targets = {
+                n for n, st in stats_by_name.items()
+                if stat.S_ISREG(st.st_mode)
+                and (st.st_dev, st.st_ino) in symlink_target_ids
+            }
             protected: set[str] = set(symlink_targets)
             group_keys: dict[str, set[tuple[str, str]]] = {}
             for n in names:

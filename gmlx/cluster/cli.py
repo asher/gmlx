@@ -722,12 +722,14 @@ def _offer_handed(lst, home, ccfg, name: str, port: int):
     if bound is not None:
         wanted_non_lo = [h for h in wanted if not _loopback(h)]
         bound_non_lo = [h for h in bound if not _loopback(h)]
-        if wanted_non_lo and not (set(wanted_non_lo) <= set(bound_non_lo)):
+        if ((wanted_non_lo and not (set(wanted_non_lo) <= set(bound_non_lo)))
+                or (not wanted_non_lo and bound_non_lo)):
             where = ("the Thunderbolt Bridge" if ccfg.bind == "thunderbolt"
                      else f"the configured cluster interface ({ccfg.bind})")
+            want_txt = ", ".join(wanted_non_lo) if wanted_non_lo else "loopback only"
             print(
                 f"warning: the running gmlx serve listener on port {port} is bound to "
-                f"{', '.join(bound) or 'no address'}, not {', '.join(wanted_non_lo)}. "
+                f"{', '.join(bound) or 'no address'}, not {want_txt}. "
                 f"Restart `gmlx serve` so it listens on {where}.",
                 file=sys.stderr, flush=True,
             )

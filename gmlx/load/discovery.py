@@ -1309,6 +1309,7 @@ def _iter_gguf_files(root: str, recursive: bool, extra=None, heads=None):
         def unlisted(e: OSError) -> None:
             # The root is a model folder the config names, so it always counts.
             if e.filename is None:
+                _unlisted(root, e)
                 return
             if os.path.abspath(e.filename) == root:
                 _met(root, e)

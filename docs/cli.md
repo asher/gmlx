@@ -256,7 +256,7 @@ how it is managed. It needs no API key. After the servers, it lists your
 ## gmlx restart
 
 `gmlx restart` stops the server and starts it again with the same
-argument, from any directory. It checks the config and the model files
+arguments, from any directory. It checks the config and the model files
 first, and if one is missing it leaves the server running. Once a peer is
 paired or `cluster.enabled` is true, it first gives the gmlx menu bar app
 the Local Network keys the cluster needs, where the app does not have

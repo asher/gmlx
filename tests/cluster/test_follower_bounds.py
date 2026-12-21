@@ -2807,3 +2807,51 @@ def test_hop_cache_op_headroom_splits_learn_ids_and_evictable_clone(monkeypatch)
         rpool._rehome(entry, SimpleNamespace())
     assert rt.wait_split_closes(5.0) is True
     assert unloaded == ["h1", "h2"]
+
+
+def test_offer_handed_stale_non_lo_chained_symlink_sweep_and_stop_typeerror(
+        tmp_path, monkeypatch, capsys):
+    import os
+    import time
+    from types import SimpleNamespace
+
+    from gmlx.cluster import cli, push
+    from gmlx.serve.patches import cluster as pc
+
+    # 1. _offer_handed warns when wanted is loopback-only while server holds a stale bridge IP.
+    monkeypatch.setattr(cli, "_running_listener_addresses", lambda _p: ["127.0.0.1", "169.254.1.2"])
+    lst = SimpleNamespace(looked_up=lambda: [("127.0.0.1", None)])
+    ccfg = SimpleNamespace(bind="loopback", discover=False)
+    assert cli._offer_handed(lst, SimpleNamespace(node_id=lambda: "n1"), ccfg, "a", 8790) is None
+    assert "loopback only" in capsys.readouterr().err
+
+    # 2. _sweep protects .push.part reached via chained relative symlinks.
+    part = tmp_path / "m.gguf.push.part"
+    part.write_bytes(b"data")
+    old_ts = time.time() - push.PART_MAX_AGE_S - 100
+    os.utime(part, (old_ts, old_ts))
+    mid = tmp_path / "mid.gguf"
+    mid.symlink_to(part.name)
+    (tmp_path / "m.gguf").symlink_to(mid.name)
+    recv = push.Receiver(
+        SimpleNamespace(name="a", handle=lambda *_a: None, on_session_end=lambda *_a: None),
+        str(tmp_path), 0,
+    )
+    recv._sweep(str(tmp_path))
+    assert part.exists()
+
+    # 3. ServeNode.stop propagates TypeError raised inside close_splits(timeout_s, shutdown=...).
+    class _BoomPool:
+        splits = None
+
+        def close_splits(self, _timeout_s, *, shutdown=True):
+            raise TypeError("internal bug")
+
+    node = pc.ServeNode(
+        SimpleNamespace(port=9000, addresses=("127.0.0.1",), stop=lambda **_k: None),
+        SimpleNamespace(close=lambda **_k: None),
+        pool=_BoomPool(), home=SimpleNamespace(node_id=lambda: "n1"),
+        ccfg=ccfg, name="a",
+    )
+    with pytest.raises(TypeError, match="internal bug"):
+        node.stop(shutdown=False)

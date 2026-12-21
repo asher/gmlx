@@ -275,10 +275,15 @@ class ServeNode:
                 pool.splits = None
             close = getattr(pool, "close_splits", None)
             if callable(close):
-                try:
-                    closed = (close(CLOSE_WAIT_S) if shutdown
-                              else close(CLOSE_WAIT_S, shutdown=False))
-                except TypeError:
+                import inspect
+
+                params = inspect.signature(close).parameters
+                has_shutdown = ("shutdown" in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ))
+                if has_shutdown:
+                    closed = close(CLOSE_WAIT_S, shutdown=shutdown)
+                else:
                     closed = close(CLOSE_WAIT_S) if shutdown else True
                 if not closed:
                     _log.warning("cluster: a paired Mac did not answer the unload of its layers "
