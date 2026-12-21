@@ -1153,11 +1153,12 @@ def test_minp_sample_kernel_parity_and_guards(monkeypatch):
     import math
     import os
     import numpy as np
+    import helpers
     from gmlx.gen import sampling as gs
     from gmlx.serve.patches import sampling as ps
 
-    if os.environ.get("KQUANT_FORCE_CPU") == "1" or not mx.metal.is_available():
-        pytest.skip("Metal GPU required for fused min_p sampler")
+    if os.environ.get("KQUANT_FORCE_CPU") == "1" or not helpers._real_apple_gpu():
+        pytest.skip("Real Apple GPU required for fused min_p sampler")
 
     V = 8192
     lp_np = np.full((1, 1, V), -20.0, dtype=np.float32)
@@ -1165,20 +1166,23 @@ def test_minp_sample_kernel_parity_and_guards(monkeypatch):
     lp = mx.array(lp_np, dtype=mx.bfloat16)
     mx.eval(lp)
 
-    sampler = ps._FastPositionedSampler(
-        temperature=1.0, top_p=1.0, min_p=0.05, top_k=0
-    )
-    counts = {}
     n_draw = 1500
-    for i in range(n_draw):
-        mx.random.seed(500 + i)
-        t = int(sampler(lp).item())
-        counts[t] = counts.get(t, 0) + 1
-    assert 7000 not in counts
-    exps = {17: math.exp(4.0), 1024: math.exp(3.0), 4097: math.exp(2.0)}
-    z = sum(exps.values())
-    for k, ev in exps.items():
-        assert abs(counts.get(k, 0) / n_draw - ev / z) < 0.04
+    lp_batch = mx.repeat(lp.reshape(1, V), n_draw, axis=0)
+    mx.eval(lp_batch)
+    for temp in (1.0, 0.6):
+        sampler = ps._FastPositionedSampler(
+            temperature=temp, top_p=1.0, min_p=0.05, top_k=0
+        )
+        mx.random.seed(500 + int(temp * 100))
+        draws = sampler(lp_batch).tolist()
+        counts = {}
+        for t in draws:
+            counts[t] = counts.get(t, 0) + 1
+        assert 7000 not in counts
+        exps = {17: math.exp(4.0 / temp), 1024: math.exp(3.0 / temp), 4097: math.exp(2.0 / temp)}
+        z = sum(exps.values())
+        for k, ev in exps.items():
+            assert abs(counts.get(k, 0) / n_draw - ev / z) < 0.04
 
     # All -inf row returns 0 without NaN.
     all_neg = mx.full((1, 1, V), -float("inf"), dtype=mx.float32)
@@ -1211,15 +1215,20 @@ def test_minp_sample_kernel_parity_and_guards(monkeypatch):
     lp_un[0, 0, 8195] = 6.0
     assert int(s_one(lp_un).item()) == 8195
 
-    # Guard bypasses: V % 4 != 0, top_k > 0, V < 8192, tiny temperature.
+    # Guard bypasses: b == 0 (filtered and unfiltered), V % 4 != 0, top_k > 0, V < 8192, tiny temperature.
+    s_plain = ps._FastPositionedSampler(temperature=1.0, top_p=1.0, min_p=0.0, top_k=0)
     for args_lp, s_g in (
+        (mx.zeros((0, 1, V), dtype=mx.bfloat16), s_one),
+        (mx.zeros((0, 1, V), dtype=mx.bfloat16), s_plain),
         (mx.zeros((1, 1, 8194), dtype=mx.bfloat16), s_one),
         (lp, ps._FastPositionedSampler(temperature=1.0, top_p=1.0, min_p=0.05, top_k=4)),
         (mx.zeros((1, 1, 4096), dtype=mx.bfloat16), s_one),
         (lp, ps._FastPositionedSampler(temperature=1e-40, top_p=1.0, min_p=0.05, top_k=0)),
     ):
         called["minp"] = False
-        mx.eval(s_g(args_lp))
+        out_g = s_g(args_lp)
+        mx.eval(out_g)
+        assert out_g.shape == args_lp.shape[:-1]
         assert called["minp"] is False
 
     # CPU device bypass.

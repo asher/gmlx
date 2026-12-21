@@ -173,8 +173,11 @@ blocks of at most 4 tokens, 3 at 5 requests and 2 at 6 to 8.
 
 On NemoChonk, a DFlash 2 drafter with a candidate selector runs Tree-DFlash2
 by default (`GMLX_DFLASH2_TREE=1`): each round builds a best-first branching
-tree of up to 15 drafted nodes, trims it with a verify-cost model, and verifies
-the tree in one pass (`GMLX_DFLASH2_TREE=0` falls back to linear drafting).
+tree on the GPU and verifies up to 5 drafted nodes plus the anchor (6 rows)
+without syncing the tree to the host (`GMLX_DFLASH2_TREE_ZEROSYNC=1`).
+Setting `GMLX_DFLASH2_TREE_ZEROSYNC=0` defaults to up to 15 drafted nodes and
+trims each round with a verify-cost model, and `GMLX_DFLASH2_TREE=0` falls
+back to linear drafting.
 To convert a Hugging Face DFlash 2 checkpoint into a GGUF next to your target:
 
 ```sh

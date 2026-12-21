@@ -1220,6 +1220,36 @@ def test_metal_hc_and_gdp_fused_kernels_match_cpu_reference():
                     ).item()
                     assert mx.allclose(c_roll[1], c_step[1], atol=2e-2).item()
 
+        # rollback_verify_sink restores ArraysCache._lengths_advance / _left_padding_advance.
+        c_adv = ArraysCache(size=2)
+        c_adv.lengths = mx.array([20], dtype=mx.int32)
+        c_adv.left_padding = mx.array([4], dtype=mx.int32)
+        c_adv._lengths_advance = 3
+        c_adv._left_padding_advance = 1
+        z_qkv = mx.zeros((1, 4, 4), dtype=mx.float32)
+        fake_fused = (None, None, z_qkv, z_qkv, z_qkv, None, None, [None] * 4, 4, 3)
+        for keep, exp in ((0, 0), (2, 2), (4, 4)):
+            c_adv.advance(4)
+            rollback_verify_sink(
+                [{"cache": c_adv, "pre_adv": (3, 1), "fused": fake_fused}], keep
+            )
+            assert c_adv._lengths_advance == 3 + exp
+            assert c_adv._left_padding_advance == 1 + exp
+        c_adv.advance(4)
+        rollback_verify_sink(
+            [{"cache": c_adv, "pre_adv": (3, 1), "pre": (None, None), "states": [(None, None)] * 5}],
+            2,
+        )
+        assert c_adv._lengths_advance == 5
+        assert c_adv._left_padding_advance == 3
+        c_adv.advance(4)
+        rollback_verify_sink(
+            [{"cache": c_adv, "pre_adv": (3, 1), "pre": (None, None), "inputs": mx.zeros((1, 4, 1)), "mask": None, "layer": lambda x, mask=None, cache=None: cache.advance(int(x.shape[1]))}],
+            1,
+        )
+        assert c_adv._lengths_advance == 4
+        assert c_adv._left_padding_advance == 2
+
         # GPU Sparse MQA past top_k=512 (exercises dsa_indexer_score_decode,
         # dsa_topk_indices, qsa_batch_sparse_select, and qsa_batch_sparse_attend).
         s_args = _tiny_args(
@@ -2487,5 +2517,114 @@ def test_dense_mlp_pi8_relu2_fusion_parity(monkeypatch):
         ref_b = mlp(x1)
         mx.eval(got_b, ref_b)
         assert mx.allclose(got_b.astype(mx.float32), ref_b.astype(mx.float32), atol=1e-3).item()
+        del up.bias
+
+        # Site hook, LoRA, CPU-only offload, and non-finite/subnormal limit bypass fusion.
+        called_guard = {"n": 0, "limits": []}
+
+        def _spy_pi8(name):
+            if name == "planar_int8_matmul":
+                def _stub(*a, **kw):
+                    called_guard["n"] += 1
+                    called_guard["limits"].append(kw.get("relu2_limit"))
+                    return orig_kq_op(name)(*a, **kw)
+                _stub.__doc__ = getattr(orig_kq_op(name), "__doc__", "")
+                return _stub
+            return orig_kq_op(name)
+
+        monkeypatch.setattr(nc_mod, "_kq_op", _spy_pi8)
+        monkeypatch.setenv("GMLX_PI8_RELU2_FUSE", "1")
+        # Negative limit clamps to 0.0 when fused (only if kq supports relu2_limit).
+        has_pi8_r2 = "relu2_limit" in (
+            getattr(orig_kq_op("planar_int8_matmul"), "__doc__", "") or ""
+        )
+        mlp_neg = NemochonkDenseMLP(64, 128, -2.0)
+        mlp_neg.up_proj = up
+        mlp_neg.down_proj.weight = mlp.down_proj.weight
+        mlp_neg.eval()
+        mx.eval(mlp_neg(x1))
+        assert called_guard["limits"] == ([0.0] if has_pi8_r2 else [])
+
+        for bad_lim in (float("inf"), float("-inf"), float("nan"), 1e-42):
+            called_guard["n"] = 0
+            mlp_bad = NemochonkDenseMLP(64, 128, bad_lim)
+            mlp_bad.up_proj = up
+            mlp_bad.down_proj.weight = mlp.down_proj.weight
+            mlp_bad.eval()
+            mx.eval(mlp_bad(x1))
+            assert called_guard["n"] == 0
+
+        up._gmlx_site_name = "blk.0.ffn_up"
+        called_guard["n"] = 0
+        mx.eval(mlp(x1))
+        assert called_guard["n"] == 0
+        del up._gmlx_site_name
+
+        up._kq_lora = object()
+        called_guard["n"] = 0
+        mx.eval(mlp(x1))
+        assert called_guard["n"] == 0
+        del up._kq_lora
+
+        monkeypatch.setattr(nc_mod, "_kq_fused_device_ok", lambda *_a: False)
+        called_guard["n"] = 0
+        mx.eval(mlp(x1))
+        assert called_guard["n"] == 0
+        monkeypatch.setattr(nc_mod, "_kq_op", orig_kq_op)
+    finally:
+        mx.set_default_device(prev)
+
+
+def test_nemochonk_switch_mlp_relu2_limit_clamp_and_guards(monkeypatch):
+    from gmlx.models.nemochonk import model as nc_mod
+
+    if nc_mod._KQuantSwitchLinear is None or not _real_apple_gpu():
+        pytest.skip("Real Apple GPU and KQuantSwitchLinear required")
+
+    prev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        sw = NemochonkSwitchMLP(32, 64, 4, activation=nc_mod.ClampedReLU2(16.0))
+        wire, sc = _pack_mxfp4_wire_blocks((4, 64), 32, seed=21)
+        fc1 = nc_mod._KQuantSwitchLinear(4, 64, 32, False, "mxfp4")
+        fc1["weight"] = wire
+        fc1["scales"] = sc
+        wire2, sc2 = _pack_mxfp4_wire_blocks((4, 32), 64, seed=22)
+        fc2 = nc_mod._KQuantSwitchLinear(4, 32, 64, False, "mxfp4")
+        fc2["weight"] = wire2
+        fc2["scales"] = sc2
+        sw.fc1 = fc1
+        sw.fc2 = fc2
+        sw.eval()
+
+        seen = []
+        orig_kq_op = nc_mod._kq_op
+
+        def _spy_op(name):
+            if name == "gather_qmm_seg":
+                def _stub(*a, **kw):
+                    seen.append(kw.get("relu2_limit"))
+                    return mx.zeros((a[0].shape[0] if kw.get("x_rows") is None else kw["x_rows"].shape[0], a[1].shape[1]), dtype=a[0].dtype)
+                _stub.__doc__ = "relu2_limit"
+                return _stub
+            if name == "seg_nax_enabled":
+                return lambda *_a: True
+            return orig_kq_op(name)
+
+        monkeypatch.setattr(nc_mod, "_kq_op", _spy_op)
+        x = mx.random.normal((40, 32), dtype=mx.bfloat16) * 0.1
+        idx = mx.tile(mx.arange(4, dtype=mx.uint32)[None, :], (40, 1))[:, :2]
+        scores = mx.full((40, 2), 0.5, dtype=mx.float32)
+        mx.eval(x, idx, scores)
+
+        sw.activation.limit = -3.0
+        mx.eval(sw(x, idx, scores))
+        assert seen == [0.0]
+
+        for bad_lim in (float("inf"), float("-inf"), float("nan"), 1e-42):
+            seen.clear()
+            sw.activation.limit = bad_lim
+            mx.eval(sw(x, idx, scores))
+            assert seen == []
     finally:
         mx.set_default_device(prev)

@@ -25,6 +25,7 @@ Architecture components:
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from functools import partial
@@ -107,6 +108,16 @@ def _clamped_relu2_16(x: mx.array) -> mx.array:
     xf = mx.tanh(x.astype(mx.float32) * (1.0 / 16.0)) * 16.0
     yf = mx.maximum(xf, 0.0)
     return (yf * yf).astype(x.dtype)
+
+
+_F32_MIN_NORMAL = 1.1754943508222875e-38
+_F32_MAX = 3.4028234663852886e38
+
+
+def _f32_relu2_limit_ok(limit: float) -> bool:
+    return math.isfinite(limit) and (
+        limit <= 0.0 or (_F32_MIN_NORMAL <= limit <= _F32_MAX)
+    )
 
 
 def clamped_relu2(x: mx.array, limit: float = 16.0) -> mx.array:
@@ -460,6 +471,11 @@ class NemochonkGDP(nn.Module):
                     "layer": self,
                     "cache": cache,
                     "pre": (conv_state, ssm_state),
+                    "pre_adv": (
+                        (cache._lengths_advance, cache._left_padding_advance)
+                        if hasattr(cache, "_lengths_advance")
+                        else None
+                    ),
                     "inputs": x,
                     "mask": mask,
                 }
@@ -1047,8 +1063,8 @@ class NemochonkSparseMQA(nn.Module):
                 ik_pref[:, None, :, :],
                 iw,
                 topk=top_k,
-                causal=True,
-                causal_q_offset=q_off,
+                causal=False,
+                causal_q_offset=-1,
                 causal_ratio=1,
             )
             pages = sel.squeeze(1)
@@ -1228,9 +1244,12 @@ class NemochonkDenseMLP(nn.Module):
         up = self.up_proj
         if (
             not self.training
-            and self.limit >= 0.0
+            and _f32_relu2_limit_ok(self.limit)
             and type(up).__name__ == "KQuantInt8Linear"
             and getattr(up, "bias", None) is None
+            and "_gmlx_site_name" not in up.__dict__
+            and getattr(up, "_kq_lora", None) is None
+            and _kq_fused_device_ok(self, up)
             and x.dtype in (mx.bfloat16, mx.float16, mx.float32)
             and mx.default_device() == mx.gpu
             and mx.metal.is_available()
@@ -1240,7 +1259,8 @@ class NemochonkDenseMLP(nn.Module):
             if fn is not None and "relu2_limit" in (getattr(fn, "__doc__", "") or ""):
                 # Match KQuantInt8Linear.__call__: cast float32 activations to bfloat16.
                 x_in = x.astype(mx.bfloat16) if x.dtype == mx.float32 else x
-                return self.down_proj(fn(x_in, up.weight, up.qscale, relu2_limit=self.limit))
+                lim = max(0.0, float(self.limit))
+                return self.down_proj(fn(x_in, up.weight, up.qscale, relu2_limit=lim))
         return self.down_proj(clamped_relu2(self.up_proj(x), self.limit))
 
 
@@ -1479,6 +1499,7 @@ class NemochonkSwitchMLP(SwitchMLP):
                 and seg_nax_fn is not None
                 and "relu2_limit" in (getattr(seg_fn, "__doc__", "") or "")
                 and isinstance(self.activation, ClampedReLU2)
+                and _f32_relu2_limit_ok(self.activation.limit)
                 and _KQuantSwitchLinear is not None
                 and type(self.fc1) is _KQuantSwitchLinear
                 and "bias" not in self.fc1
@@ -1509,7 +1530,7 @@ class NemochonkSwitchMLP(SwitchMLP):
                     tile_rows=tr,
                     x_rows=x_r,
                     out_scale=self.fc1.get("out_scale"),
-                    relu2_limit=float(self.activation.limit),
+                    relu2_limit=max(0.0, float(self.activation.limit)),
                 )
                 h = y1[:, None, :]
                 fused_fc1 = True

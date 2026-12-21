@@ -2120,27 +2120,31 @@ def _owned_decode_rounds(
         and (draft_block_size is None or int(draft_block_size) >= 4)
         and sidecar_ctx is None
     ):
-        _t_max = min(
-            int(os.environ.get("GMLX_DFLASH2_TREE_MAX_NODES", "15")),
-            int(drafter.config.block_size) - 1,
-            (int(draft_block_size) - 1) if draft_block_size is not None else 15,
+        _t_zs = os.environ.get("GMLX_DFLASH2_TREE_ZEROSYNC", "1") != "0"
+        _t_def_max = 5 if _t_zs else 15
+        _t_max = max(
+            1,
+            min(
+                env_int("GMLX_DFLASH2_TREE_MAX_NODES", _t_def_max),
+                int(drafter.config.block_size) - 1,
+                (int(draft_block_size) - 1) if draft_block_size is not None else 15,
+            ),
         )
-        _t_rb = int(os.environ.get("GMLX_DFLASH2_TREE_ROOT", "8"))
-        _t_db = int(os.environ.get("GMLX_DFLASH2_TREE_DEEP", "4"))
-        _t_mp = float(os.environ.get("GMLX_DFLASH2_TREE_MIN_PROB", "0.01"))
-        _t_cal = float(os.environ.get("GMLX_DFLASH2_TREE_CAL", "1.0"))
+        _t_rb = env_int("GMLX_DFLASH2_TREE_ROOT", 8)
+        _t_db = env_int("GMLX_DFLASH2_TREE_DEEP", 4)
+        _t_mp = env_float("GMLX_DFLASH2_TREE_MIN_PROB", 0.01)
+        if not math.isfinite(_t_mp):
+            _t_mp = 0.01
+        _t_cal = env_float("GMLX_DFLASH2_TREE_CAL", 1.0)
+        if not math.isfinite(_t_cal):
+            _t_cal = 1.0
         _t_cfg = _stoch_draft_cfg(sampler) if not greedy else None
         _t_temp = 0.0 if greedy else float(_t_cfg[0] if _t_cfg else 1.0)
         _t_anchor = int(b)
-        def _env_int(name: str, default: int) -> int:
-            try:
-                return int(os.environ.get(name, str(default)))
-            except ValueError:
-                return default
 
         _t_copier = None
         _t_copy_cap = 0
-        _t_min = max(1, _env_int("GMLX_CONTEXT_COPY_MIN", 6))
+        _t_min = max(1, env_int("GMLX_CONTEXT_COPY_MIN", 6))
         _t_rollback = getattr(lm, "rollback_speculative_cache", None)
         _t_use_copy = (
             os.environ.get("GMLX_DFLASH2_COPY", "0") == "1"
@@ -2152,7 +2156,7 @@ def _owned_decode_rounds(
             _t_copy_cap = copy_limit(lm) or 0
             if _t_copy_cap:
                 _t_roll = os.environ.get("GMLX_CONTEXT_COPY_ROLLING", "0") == "1"
-                _t_k = max(2, _env_int("GMLX_CONTEXT_COPY_KEY", 8))
+                _t_k = max(2, env_int("GMLX_CONTEXT_COPY_KEY", 8))
                 if _t_roll:
                     _t_copier = RollingSuffixCopy(
                         copy_prompt,

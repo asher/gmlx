@@ -523,6 +523,45 @@ def _tree_walk_numpy(
     return toks, pars, probs_out
 
 
+def _prepare_selector_inputs(
+    selector,
+    hidden: mx.array,
+    logits: mx.array,
+    skip: Optional[tuple],
+):
+    k = int(selector.top_k)
+    L = int(logits.shape[0])
+    if logits.shape[-1] >= topk.HIER_MIN_V:
+        cols = topk.topk_ids(logits, k)
+    else:
+        cols = mx.argpartition(logits, -k, axis=-1)[..., -k:]
+    unary = mx.take_along_axis(logits, cols, axis=-1)
+    cands = cols
+    if skip is not None:
+        lo, hi = skip
+        cands = cols + (cols >= lo).astype(cols.dtype) * (hi - lo)
+    cands = cands.astype(mx.int32)
+    hp = selector.hidden_projection(hidden).astype(unary.dtype)
+    rank = int(hp.shape[-1])
+    pred_cb = selector.predecessor_codebook
+    succ_cb = selector.successor_codebook
+    direct_cb = (
+        mx.default_device() == mx.gpu
+        and mx.metal.is_available()
+        and 2 <= k <= 32
+        and rank <= 256
+        and unary.dtype in (mx.bfloat16, mx.float16)
+        and type(pred_cb) is nn.Embedding
+        and type(succ_cb) is nn.Embedding
+        and pred_cb.weight.dtype == succ_cb.weight.dtype
+        and pred_cb.weight.dtype in (mx.bfloat16, mx.float16)
+        and pred_cb.weight.shape == succ_cb.weight.shape
+        and pred_cb.weight.shape[0] <= (1 << 24)
+        and pred_cb.weight.shape[1] == rank
+    )
+    return k, L, unary, cands, hp, rank, pred_cb, succ_cb, direct_cb
+
+
 def build_best_first_tree(
     selector,
     hidden: mx.array,
@@ -542,40 +581,12 @@ def build_best_first_tree(
     child of the anchor token and ``0 <= parents[m] < m`` marks a child of an
     earlier drafted node.
     """
-    k = int(selector.top_k)
-    L = int(logits.shape[0])
-    if logits.shape[-1] >= topk.HIER_MIN_V:
-        cols = topk.topk_ids(logits, k)
-    else:
-        cols = mx.argpartition(logits, -k, axis=-1)[..., -k:]
-    unary = mx.take_along_axis(logits, cols, axis=-1)
-    cands = cols
-    if skip is not None:
-        lo, hi = skip
-        cands = cols + (cols >= lo).astype(cols.dtype) * (hi - lo)
-    cands = cands.astype(mx.int32)
-    hp = selector.hidden_projection(hidden).astype(unary.dtype)
-    rank = int(hp.shape[-1])
+    k, L, unary, cands, hp, rank, pred_cb, succ_cb, direct_cb = (
+        _prepare_selector_inputs(selector, hidden, logits, skip)
+    )
     anc_1 = anchor.reshape(1).astype(mx.int32)
     max_n = max(1, min(int(max_nodes), L, 15))
     softcap = float(getattr(selector, "score_cap", 0.0) or 0.0)
-
-    pred_cb = selector.predecessor_codebook
-    succ_cb = selector.successor_codebook
-    direct_cb = (
-        mx.default_device() == mx.gpu
-        and mx.metal.is_available()
-        and 2 <= k <= 32
-        and rank <= 256
-        and unary.dtype in (mx.bfloat16, mx.float16)
-        and type(pred_cb) is nn.Embedding
-        and type(succ_cb) is nn.Embedding
-        and pred_cb.weight.dtype == succ_cb.weight.dtype
-        and pred_cb.weight.dtype in (mx.bfloat16, mx.float16)
-        and pred_cb.weight.shape == succ_cb.weight.shape
-        and pred_cb.weight.shape[0] <= (1 << 24)
-        and pred_cb.weight.shape[1] == rank
-    )
     if direct_cb:
         tg = 256
         vocab = int(pred_cb.weight.shape[0])
@@ -778,35 +789,8 @@ def tree_dflash2_round(
     )
     if zerosync:
         sel = drafter.candidate_selector
-        k_s = int(sel.top_k)
-        L_s = int(d_logits[0].shape[0])
-        if d_logits[0].shape[-1] >= topk.HIER_MIN_V:
-            cols = topk.topk_ids(d_logits[0], k_s)
-        else:
-            cols = mx.argpartition(d_logits[0], -k_s, axis=-1)[..., -k_s:]
-        unary = mx.take_along_axis(d_logits[0], cols, axis=-1)
-        cands = cols
-        if skip is not None:
-            lo, hi = skip
-            cands = cols + (cols >= lo).astype(cols.dtype) * (hi - lo)
-        cands = cands.astype(mx.int32)
-        hp = sel.hidden_projection(dh[0]).astype(unary.dtype)
-        rank = int(hp.shape[-1])
-        pred_cb = sel.predecessor_codebook
-        succ_cb = sel.successor_codebook
-        direct_ok = (
-            mx.default_device() == mx.gpu
-            and mx.metal.is_available()
-            and 2 <= k_s <= 32
-            and rank <= 256
-            and unary.dtype in (mx.bfloat16, mx.float16)
-            and type(pred_cb) is nn.Embedding
-            and type(succ_cb) is nn.Embedding
-            and pred_cb.weight.dtype == succ_cb.weight.dtype
-            and pred_cb.weight.dtype in (mx.bfloat16, mx.float16)
-            and pred_cb.weight.shape == succ_cb.weight.shape
-            and pred_cb.weight.shape[0] <= (1 << 24)
-            and pred_cb.weight.shape[1] == rank
+        k_s, L_s, unary, cands, hp, rank, pred_cb, succ_cb, direct_ok = (
+            _prepare_selector_inputs(sel, dh[0], d_logits[0], skip)
         )
         if direct_ok:
             max_n = max(1, min(int(max_nodes), L_s, 15))

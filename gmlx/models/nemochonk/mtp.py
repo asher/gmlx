@@ -103,18 +103,31 @@ class _SpecOutput:
     gdn_states: Optional[list] = None
 
 
+def _restore_adv(cache, pre_adv, delta: int) -> None:
+    if pre_adv is None:
+        return
+    la, pa = pre_adv
+    if getattr(cache, "_lengths", None) is not None:
+        cache._lengths_advance = la + delta
+    if getattr(cache, "_left_padding", None) is not None:
+        cache._left_padding_advance = pa + delta
+
+
 def rollback_verify_sink(sink: list, keep: int) -> None:
     """Rewind GDP ``ArraysCache`` entries after a verify pass to ``keep`` tokens."""
     for entry in sink:
         cache = entry["cache"]
+        pre_adv = entry.get("pre_adv")
         fused = entry.get("fused")
         if fused is not None:
             conv_state, ssm_state, xq, xk, xv, conv_new, ssm_new, ssm_mid, t_len, ns = fused
             if keep <= 0:
                 cache[0], cache[1] = conv_state, ssm_state
+                _restore_adv(cache, pre_adv, 0)
                 continue
             if keep >= t_len:
                 cache[0], cache[1] = conv_new, ssm_new
+                _restore_adv(cache, pre_adv, t_len)
                 continue
             if keep >= ns:
                 c_mid = mx.concatenate(
@@ -136,12 +149,15 @@ def rollback_verify_sink(sink: list, keep: int) -> None:
                     )
                 c_mid = mx.concatenate([prev_tail, qkv_part], axis=1)
             cache[0], cache[1] = c_mid, ssm_mid[keep - 1]
+            _restore_adv(cache, pre_adv, keep)
             continue
         states = entry.get("states")
         if states is not None and 0 <= keep < len(states):
             cache[0], cache[1] = states[keep]
+            _restore_adv(cache, pre_adv, keep)
             continue
         cache[0], cache[1] = entry["pre"]
+        _restore_adv(cache, pre_adv, 0)
         if keep <= 0:
             continue
         mask = entry["mask"]

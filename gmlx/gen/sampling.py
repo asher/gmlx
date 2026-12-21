@@ -385,11 +385,13 @@ class PositionedSampler:
         # draft_block; flatten the leading dims for the 2-D filter, then restore
         # them so the returned ids keep the caller's shape (matches top_p_sampling).
         import mlx.core as mx
+        lead = logprobs.shape[:-1]
+        if 0 in lead:
+            return mx.zeros(lead, dtype=mx.int32)
         if not self._has_filter:
             # f32: float16 logprobs would otherwise reach categorical unwidened
             lp = logprobs.astype(mx.float32)
             return mx.random.categorical(lp * (1.0 / self.temperature), axis=-1)
-        lead = logprobs.shape[:-1]
         lp2 = logprobs.reshape(-1, logprobs.shape[-1])
         b, v = lp2.shape
         n_rows = (v + 127) // 128
@@ -398,6 +400,7 @@ class PositionedSampler:
             and self.top_k == 0
             and 0.0 < self.min_p <= 1.0
             and 1e-37 <= self.temperature < float("inf")
+            and b > 0
             and v >= _HIER_MIN_V
             and v % 4 == 0
             and n_rows <= 2048

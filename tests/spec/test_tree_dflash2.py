@@ -911,3 +911,280 @@ def test_tree_walk_cb_gpu_zerosync_parity_and_guard(monkeypatch):
         assert len(ev) == 1 and av == ev[0]
     finally:
         mx.set_default_device(prev)
+
+
+def test_owned_decode_rounds_tree_dflash2_and_context_copy(monkeypatch):
+    import gmlx.spec.speculative as spec
+    import gmlx.spec.tree_dflash2 as td
+    from gmlx.cache.kv_cache import ArraysCache
+
+    # Verify default max_nodes (5 under ZEROSYNC=1, 15 under ZEROSYNC=0) and bad env fallback.
+    seen_max: list[int] = []
+
+    def _fake_round(lm, drafter, pc, anchor, **kw):
+        seen_max.append(kw["max_nodes"])
+        def _cm(_nk):
+            pass
+        return [anchor + 1], anchor + 1, _cm
+
+    monkeypatch.setattr(td, "tree_dflash2_round", _fake_round)
+    monkeypatch.setattr(td, "tree_dflash2_enabled", lambda _lm, _dr: True)
+    monkeypatch.setattr(spec, "copy_limit", lambda _lm: 8)
+    monkeypatch.setattr(spec, "generation_stream", mx.cpu)
+
+    class _FakeLM:
+        supports_tree_verify = True
+        spec_rollback_width = 8
+
+        def __init__(self):
+            self.rollbacks: list[tuple[int, int]] = []
+            self.cache_obj = ArraysCache(size=2)
+            self.cache_obj.offset = 10
+
+        def speculative_verify_hidden(self, v_in, prompt_cache):
+            t_len = int(v_in.shape[1])
+            pre_off = self.cache_obj.offset
+            self.cache_obj.offset = pre_off + t_len
+            # Emit target token = input token + 1 for every row, matching the copy sequence.
+            sink = [{"cache": self.cache_obj, "pre_offset": pre_off, "t_len": t_len}]
+            return v_in.astype(mx.float32), None, sink
+
+        def speculative_argmax_from_hidden(self, vh):
+            return vh.astype(mx.int32) + 1
+
+        def speculative_logits_from_hidden(self, vh):
+            ids = self.speculative_argmax_from_hidden(vh)[0]
+            return mx.eye(64, dtype=mx.float32)[ids][None] * 12.0
+
+        def rollback_speculative_cache(self, _pc, sink, accepted, width):
+            self.rollbacks.append((int(accepted), int(width)))
+            keep = max(0, int(accepted) + 1)
+            for e in sink:
+                e["cache"].offset = e["pre_offset"] + keep
+
+    class _FakeDrafter:
+        config = types.SimpleNamespace(block_size=16)
+
+        def __init__(self):
+            self.bonus_notes: list = []
+            self.appended: list[int] = []
+
+        def reset(self, _model):
+            pass
+
+        def set_shared_kv(self, *_a, **_kw):
+            pass
+
+        def _captures(self, vh):
+            return vh
+
+        def append_context(self, cap):
+            self.appended.append(int(cap.shape[1]))
+
+        def note_bonus(self, tok):
+            self.bonus_notes.append(tok)
+
+    monkeypatch.delenv("GMLX_DFLASH2_TREE_MAX_NODES", raising=False)
+    monkeypatch.setenv("GMLX_DFLASH2_COPY", "0")
+    monkeypatch.setenv("GMLX_DFLASH2_TREE_ZEROSYNC", "1")
+    lm0 = _FakeLM()
+    dr0 = _FakeDrafter()
+    out0 = list(
+        spec._owned_decode_rounds(
+            None,
+            dr0,
+            lm0,
+            [lm0.cache_obj],
+            hidden=mx.zeros((1, 1, 4)),
+            b=10,
+            shared_kv=None,
+            seed_tokens=None,
+            emitted=0,
+            max_tokens=1,
+            sampler=None,
+            draft_block_size=None,
+        )
+    )
+    assert out0 == [11] and seen_max == [5]
+
+    seen_max.clear()
+    monkeypatch.setenv("GMLX_DFLASH2_TREE_ZEROSYNC", "0")
+    list(
+        spec._owned_decode_rounds(
+            None,
+            dr0,
+            lm0,
+            [lm0.cache_obj],
+            hidden=mx.zeros((1, 1, 4)),
+            b=10,
+            shared_kv=None,
+            seed_tokens=None,
+            emitted=0,
+            max_tokens=1,
+            sampler=None,
+            draft_block_size=None,
+        )
+    )
+    assert seen_max == [15]
+
+    seen_max.clear()
+    monkeypatch.setenv("GMLX_DFLASH2_TREE_MAX_NODES", "not-an-int")
+    monkeypatch.setenv("GMLX_DFLASH2_TREE_ROOT", "bad")
+    monkeypatch.setenv("GMLX_DFLASH2_TREE_DEEP", "bad")
+    monkeypatch.setenv("GMLX_DFLASH2_TREE_MIN_PROB", "bad")
+    monkeypatch.setenv("GMLX_DFLASH2_TREE_CAL", "bad")
+    list(
+        spec._owned_decode_rounds(
+            None,
+            dr0,
+            lm0,
+            [lm0.cache_obj],
+            hidden=mx.zeros((1, 1, 4)),
+            b=10,
+            shared_kv=None,
+            seed_tokens=None,
+            emitted=0,
+            max_tokens=1,
+            sampler=None,
+            draft_block_size=None,
+        )
+    )
+    assert seen_max == [15]
+
+    # Exercise GMLX_DFLASH2_COPY=1 with RollingSuffixCopy: copy verify (greedy + sampled),
+    # partial yield rollback, and n_keep == 0 full rollback restoring cache.offset.
+    monkeypatch.delenv("GMLX_DFLASH2_TREE_MAX_NODES", raising=False)
+    monkeypatch.setenv("GMLX_DFLASH2_TREE_ZEROSYNC", "1")
+    monkeypatch.setenv("GMLX_DFLASH2_COPY", "1")
+    monkeypatch.setenv("GMLX_CONTEXT_COPY_ROLLING", "1")
+    monkeypatch.setenv("GMLX_CONTEXT_COPY_KEY", "2")
+    monkeypatch.setenv("GMLX_CONTEXT_COPY_MIN", "2")
+    prompt = [1, 2, 3, 4, 5, 6, 7, 8, 2]
+
+    # Greedy full copy accept + partial yield close after 2 tokens.
+    lm1 = _FakeLM()
+    dr1 = _FakeDrafter()
+    gen = spec._owned_decode_rounds(
+        None,
+        dr1,
+        lm1,
+        [lm1.cache_obj],
+        hidden=mx.zeros((1, 1, 4)),
+        b=3,
+        shared_kv=None,
+        seed_tokens=None,
+        emitted=0,
+        max_tokens=6,
+        sampler=None,
+        draft_block_size=None,
+        copy_prompt=prompt,
+    )
+    got = [next(gen), next(gen)]
+    gen.close()
+    assert got == [4, 5]
+    assert lm1.rollbacks[-1][0] == 1
+    assert lm1.cache_obj.offset == 12
+    assert dr1.appended[-1] == 2
+
+    # Sampled copy accept path.
+    lm2 = _FakeLM()
+    dr2 = _FakeDrafter()
+    sampler_fn = lambda sc: mx.argmax(sc, axis=-1).reshape(-1, 1)  # noqa: E731
+    got_s = list(
+        spec._owned_decode_rounds(
+            None,
+            dr2,
+            lm2,
+            [lm2.cache_obj],
+            hidden=mx.zeros((1, 1, 4)),
+            b=3,
+            shared_kv=None,
+            seed_tokens=None,
+            emitted=0,
+            max_tokens=4,
+            sampler=sampler_fn,
+            draft_block_size=None,
+            copy_prompt=prompt,
+        )
+    )
+    assert got_s == [4, 5, 6, 7]
+    assert dr2.appended[-1] == 4
+
+    # n_keep == 0 full rollback when caller aborts before yielding.
+    class _AbortCopy:
+        rounds = 0
+        copied = 0
+        accepted = 0
+
+        def extend(self, _toks):
+            pass
+
+        def propose(self, _lo, _hi):
+            return [4, 5, 6]
+
+        def record(self, _c, _a, _dt):
+            self.rounds += 1
+
+        def drafted(self, _n, _dt):
+            pass
+
+    monkeypatch.setattr(spec, "RollingSuffixCopy", lambda *_a, **_kw: _AbortCopy())
+    lm4 = _FakeLM()
+    dr4 = _FakeDrafter()
+    start_off = lm4.cache_obj.offset
+    orig_vh = lm4.speculative_verify_hidden
+
+    def _vh_abort(v_in, pc):
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        lm4.speculative_verify_hidden = _vh_abort
+        next(
+            spec._owned_decode_rounds(
+                None,
+                dr4,
+                lm4,
+                [lm4.cache_obj],
+                hidden=mx.zeros((1, 1, 4)),
+                b=3,
+                shared_kv=None,
+                seed_tokens=None,
+                emitted=0,
+                max_tokens=4,
+                sampler=None,
+                draft_block_size=None,
+                copy_prompt=prompt,
+            )
+        )
+    assert lm4.cache_obj.offset == start_off
+    # Direct _t_commit(0) test via empty _t_toks slice (round_pos mutation aborts before yield).
+    lm5 = _FakeLM()
+    dr5 = _FakeDrafter()
+    lm5.speculative_verify_hidden = orig_vh
+
+    class _BoomPos(list):
+        def __setitem__(self, idx, val):
+            raise GeneratorExit()
+
+    with pytest.raises(GeneratorExit):
+        next(
+            spec._owned_decode_rounds(
+                None,
+                dr5,
+                lm5,
+                [lm5.cache_obj],
+                hidden=mx.zeros((1, 1, 4)),
+                b=3,
+                shared_kv=None,
+                seed_tokens=None,
+                emitted=0,
+                max_tokens=4,
+                sampler=None,
+                draft_block_size=None,
+                copy_prompt=prompt,
+                round_pos=_BoomPos([0, 0]),
+            )
+        )
+    assert lm5.rollbacks == [(-1, 4)]
+    assert lm5.cache_obj.offset == 10
+    assert dr5.appended == []

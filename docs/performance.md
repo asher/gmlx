@@ -126,7 +126,7 @@ mixed checkpoints that store dense and attention layers in `BF16` beside
 low-bit routed experts (such as NemoChonk Nano-95B `MXFP4`), `--keep-codecs
 mxfp4` converts only the float layers to planar INT8 and keeps the experts
 verbatim (55 to 59% faster plain decode and 13 to 14% faster prefill on
-NemoChonk Nano-95B (requires unreleased `mlx-kquant` past `0.6.2`).
+NemoChonk Nano-95B, requiring unreleased `mlx-kquant` past `0.6.2`).
 [Planar INT8 GGUFs](planar-int8.md) covers conversion options and trade-offs,
 and [Benchmarks](benchmarks.md#qwen4-35b-a3b-on-m5-ultra) has the full matrix.
 
