@@ -5,8 +5,8 @@ model across paired Macs. Start with [Clusters](cluster.md) to pair two
 Macs and run your first split.
 
 Cluster mode is experimental. Multi-Mac Thunderbolt operation has not
-yet been tested on real two-Mac hardware. Existing tests run CPU-only
-over loopback.
+yet been tested on real two-Mac hardware. Existing tests run on one Mac
+over loopback (two-process tests on CPU only).
 
 - [Plan a split](#plan-a-split)
 - [Tune a split](#tune-a-split)
@@ -40,9 +40,11 @@ A model that fits on this Mac stays here unless you pass `--nodes` or
 
 KV cache memory is priced at the model's context (or `--ctx`) for one
 request at a time (or `--width`). A paired Mac whose server is stopped
-quotes no room, so the plan estimates from its RAM and marks the line
-`(estimated)`. A paired Mac makes room by unloading idle models, leaving
-models marked [`pin: true`](config.md#modelspin) loaded.
+is left out of the plan as down. When a reachable listener reports RAM
+without `offer_bytes` (for example a waiting `gmlx cluster pair`), the
+plan estimates room from its RAM and marks the line `(estimated)`. A
+paired Mac makes room by unloading idle models, leaving models marked
+[`pin: true`](config.md#modelspin) loaded.
 
 ## Tune a split
 

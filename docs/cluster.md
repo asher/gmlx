@@ -8,8 +8,8 @@ cable on each step.
 
 Cluster mode is experimental. Multi-Mac Thunderbolt operation, macOS
 Local Network permission and menu bar app re-signing have not yet been
-tested on real two-Mac hardware. Existing tests run CPU-only over
-loopback.
+tested on real two-Mac hardware. Existing tests run on one Mac over
+loopback (two-process tests on CPU only).
 
 - [Quick start](#quick-start)
 - [Check that it worked](#check-that-it-worked)
@@ -86,7 +86,7 @@ plan at 8192 tokens x 1: split over 2 Macs
   laptop           layers 0-39      weights 24.0 GB, KV 0.8 GB, needs 25.1 GB of 48.0 GB
   studio           layers 40-79     weights 24.0 GB, KV 0.8 GB, needs 25.1 GB of 96.0 GB
 why:
-  - does not fit this Mac at 8192 x 1: needs 50.2 GB of 48.0 GB
+  - does not fit this Mac at 8192 tokens x 1: needs 50.2 GB of 48.0 GB
 ```
 
 When a split loads, the server log prints:

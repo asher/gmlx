@@ -647,8 +647,10 @@ app for `gmlx service`).
   that app.
 - For the menu bar app, run `gmlx restart` in a terminal to add the
   Local Network keys if the server log asks for them.
-- Terminal, SSH sessions, launchd daemons and root processes are exempt
-  and need no permission.
+- Terminal, SSH sessions and root processes are exempt and need no
+  permission. Note that `gmlx service install` (including `--headless`)
+  runs as a per-user launchd agent under the gmlx app, which is not
+  exempt.
 
 ### `warning: no Thunderbolt Bridge address was found`
 
@@ -686,7 +688,9 @@ Every Mac in a cluster must run the same versions of `gmlx`,
 ### `drain to make room; retry when they are unloaded` (503)
 
 Another Mac's split model holds layers in this Mac's memory while its
-requests run. See the 503 entries under [Memory](#memory).
+requests run. Retry after the `Retry-After` header once those requests
+finish. See [A LoRA is refused for memory](#a-lora-is-refused-for-memory)
+and [Requests get 503](#requests-get-503) for related 503 messages.
 
 ## Voice
 
