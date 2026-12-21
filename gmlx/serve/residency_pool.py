@@ -349,6 +349,9 @@ class _PoolCore:
         try:
             if prep is not None and not prep.tried:
                 if prep.policy == "always":
+                    with self._lock:
+                        if self._splits_closed:
+                            _defer("server is shutting down; retry shortly")
                     self._claim_split_make(cache_key, cold_ev, own_drain)
                     prep.offer_room = self.local_offer_bytes()
                     prep.splits.make(prep, None)
@@ -361,6 +364,9 @@ class _PoolCore:
                     if why is not None:
                         from .capacity import streamed_expert_bytes
 
+                        with self._lock:
+                            if self._splits_closed:
+                                _defer("server is shutting down; retry shortly")
                         self._claim_split_make(cache_key, cold_ev, own_drain)
                         self._hit("split")
                         prep.streams_alone = bool(streamed_expert_bytes(model_path))
@@ -399,6 +405,9 @@ class _PoolCore:
                             # A re-home's whole load: its split forms
                             # again from the segments it kept.
                             raise
+                        with self._lock:
+                            if self._splits_closed:
+                                _defer("server is shutting down; retry shortly")
                         self._claim_split_make(cache_key, cold_ev, own_drain)
                         self._hit("split")
                         t0 = time.monotonic()
@@ -526,10 +535,12 @@ class _PoolCore:
                 try:
                     with self._lock:
                         entry = self._entries.get(cache_key)
+                        dead_seg = 0
                         if entry is not None and _dead_segment(entry):
                             # Its thread has ended: it goes with the
                             # victims, and the build makes it afresh.
                             self._detach(entry, torn)
+                            dead_seg = entry.tearing
                             entry = None
                         if entry is not None:
                             # A draining entry's teardown takes the build
@@ -547,23 +558,37 @@ class _PoolCore:
                         self._rehome_pending(cache_key)
                         if model_kind != SEGMENT_KIND:
                             self._rehome_room(incoming, model_path)
-                        reserve = (self._segment_extra()
+                        body_snap = self._body_bytes
+                        reserve = (self._segment_extra(body_bytes=body_snap,
+                                                       exclude_tearing=dead_seg)
                                    if model_kind == SEGMENT_KIND else 0)
+                        fallback_budget = 0
+                        if not self._budget and reserve > 0:
+                            from gmlx.cluster.placement import local_room_bytes
+
+                            fallback_budget = local_room_bytes()
                         missing = frozenset(
-                            k for k in self._victim_kinds(incoming, extra=reserve)
+                            k for k in self._victim_kinds(
+                                incoming, extra=reserve,
+                                fallback_budget=fallback_budget)
                             if not _holds_worker(k))
                         if missing:
                             force = force | missing
                             continue
                         if model_kind == SEGMENT_KIND:
-                            self._segment_room(incoming, model_path)
+                            self._segment_room(
+                                incoming, model_path,
+                                body_bytes=body_snap,
+                                fallback_budget=fallback_budget,
+                                exclude_tearing=dead_seg)
                         self._drain_done(drained[0], cache_key)
                         drained[0] = 0
                         try:
                             self._evict_for_room(
                                 incoming, model_path=model_path,
                                 streaming=getattr(build_spec, "stream", None) == "experts",
-                                torn=torn, extra=reserve)
+                                torn=torn, extra=reserve,
+                                fallback_budget=fallback_budget)
                         finally:
                             self._publish()
                         self._hit("room")
@@ -600,6 +625,11 @@ class _PoolCore:
                             self._release_images(released)
                 inserted = False
                 try:
+                    prep_now = building_split.get()
+                    if prep_now is not None and prep_now.ready:
+                        with self._lock:
+                            if self._splits_closed:
+                                _defer("server is shutting down; retry shortly")
                     try:
                         entry = self._build(cache_key, model_path, adapter_path,
                                             model_kind, file_bytes, ttl=ttl, env=env,
@@ -644,6 +674,8 @@ class _PoolCore:
                         raise
                     try:
                         with self._lock:
+                            if entry.split is not None and self._splits_closed:
+                                _defer("server is shutting down; retry shortly")
                             self._rehome_insert_check(model_path)
                             self._hit("insert")
                             entry.lora = lora
@@ -1126,7 +1158,12 @@ class _PoolCore:
                     raise ModelBusyError(model_path, in_flight)
                 for k in keys:
                     self._detach(self._entries[k], torn)
-                cancelled = self._cancel_rehomes(model_path)
+                skip_keys = set()
+                if not ignore_retained:
+                    for rk, rrun in self._rehome_runs.items():
+                        if rrun.entry.model_path == model_path and rrun.retained_holds:
+                            skip_keys.add(rk)
+                cancelled = self._cancel_rehomes(model_path, skip_keys=skip_keys)
                 self._publish()
             if ignore_retained and torn:
                 self._drop_retained_holds(torn)
@@ -1464,16 +1501,21 @@ class _PoolCore:
         return False
 
     def _victim_kinds(self, incoming: int, extra: int = 0, *,
-                      existing: bool = False) -> frozenset:
+                      existing: bool = False,
+                      fallback_budget: int | None = None) -> frozenset:
         """Under _lock: the worker kinds of the entries
         :meth:`_evict_for_room` would evict to fit ``incoming`` plus
         ``extra``, taking the landed peer snapshots first, then victims
         in its order. Evicts nothing."""
         cap = self._budget
-        if not cap and extra > 0 and self._segment_extra() > 0:
-            from gmlx.cluster.placement import local_room_bytes
+        if not cap and extra > 0:
+            if fallback_budget is None:
+                if self._segment_extra() > 0:
+                    from gmlx.cluster.placement import local_room_bytes
 
-            cap = local_room_bytes()
+                    cap = local_room_bytes()
+            else:
+                cap = fallback_budget
         held = self._resident_bytes() - self._ready_snaps()
         count = len(self._entries)
         kinds = set()
@@ -1496,7 +1538,8 @@ class _PoolCore:
                         streaming: bool = False, torn: list,
                         strict: bool = False, extra: int = 0,
                         kind: str | None = None,
-                        existing: bool = False) -> bool:
+                        existing: bool = False,
+                        fallback_budget: int | None = None) -> bool:
         """Under _lock: take the landed peer snapshots, then LRU idle
         unpinned entries out of the pool, into ``torn``, until ``incoming``
         more bytes fit. The caller tears them down after _lock drops, under
@@ -1546,13 +1589,18 @@ class _PoolCore:
                 self._detach(v, torn)
             return True
         cap = self._budget
-        if not cap and extra > 0 and self._segment_extra() > 0:
-            # When budget_gb is 0 and a segment load carries reserve, drain, or
-            # pending body/tearing holds, evict idle models and snapshots
-            # against local_room_bytes() to match _segment_room.
-            from gmlx.cluster.placement import local_room_bytes
+        if not cap and extra > 0:
+            if fallback_budget is None:
+                if self._segment_extra() > 0:
+                    # When budget_gb is 0 and a segment load carries reserve,
+                    # drain, or pending body/tearing holds, evict idle models
+                    # and snapshots against local_room_bytes() to match
+                    # _segment_room.
+                    from gmlx.cluster.placement import local_room_bytes
 
-            cap = local_room_bytes()
+                    cap = local_room_bytes()
+            else:
+                cap = fallback_budget
         if cap:
             # A streaming load that the landed peer snapshots and every
             # idle entry cannot make room for takes no snapshot: it evicts

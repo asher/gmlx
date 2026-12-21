@@ -752,12 +752,13 @@ def project_admission(gen, candidates):
                                      tuple(c[0] for c in candidates))
     head, peer = split_admission(getattr(gen, "model", None), kv_new,
                                  transient, head, width=width, tokens=tokens,
-                                 live_rows=rows)
+                                 live_rows=rows, live_depth=live_depth)
     out = Projection((projected, head, parts))
     if peer is not None:
         theirs, room, node, kv = peer
+        peer_t = max(0.0, theirs - kv)
         out.peer = (theirs, room, f"kv {kv / 1e9:.1f} + transient"
-                    f" {transient / 1e9:.1f} on {node}")
+                    f" {peer_t / 1e9:.1f} on {node}")
     return out
 
 

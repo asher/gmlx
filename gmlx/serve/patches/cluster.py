@@ -155,9 +155,12 @@ class ServeNode:
             if self.splits is None:
                 self.splits = Splits(self.home, ccfg, name=self.name)
             if self.pool is not None:
-                self.pool.splits = self.splits
-                self.pool._splits_closed = False
-                self.pool.drain_wait_s = ccfg.drain_wait_s
+                pool_lock = getattr(self.pool, "_lock", None)
+                ctx = pool_lock if pool_lock is not None else contextlib.nullcontext()
+                with ctx:
+                    self.pool.splits = self.splits
+                    self.pool._splits_closed = False
+                    self.pool.drain_wait_s = ccfg.drain_wait_s
             # Clear waiting only once Splits is ready, so a failure here cannot
             # leave reason() returning None while self.splits is still None.
             self.waiting = None
@@ -248,7 +251,7 @@ class ServeNode:
         _log.warning(why)
         self.hosting.close()
 
-    def stop(self) -> None:
+    def stop(self, *, shutdown: bool = True) -> None:
         """Take the splits back from the pool, so no new split is made,
         and close the ones it holds, waiting up to CLOSE_WAIT_S for their
         UNLOADs (each follower frees its layers at once, where a link that
@@ -257,7 +260,9 @@ class ServeNode:
         retries, the advert, the listener and the hosting. All of it ends
         within STOP_S, and a fifth of a second more when the advert's shell
         has to be killed: no step waits past that for a thread or the build
-        lock. Each step runs whatever the one before it raised."""
+        lock. Each step runs whatever the one before it raised. With
+        ``shutdown=False`` (failed cluster startup rollback), the pool is
+        not marked ``_splits_closed`` so single-Mac models keep serving."""
         from gmlx.serve.residency_teardown import CLOSE_WAIT_S
 
         deadline = time.monotonic() + STOP_S
@@ -269,9 +274,15 @@ class ServeNode:
                     getattr(pool, "splits", None) is self.splits:
                 pool.splits = None
             close = getattr(pool, "close_splits", None)
-            if callable(close) and not close(CLOSE_WAIT_S):
-                _log.warning("cluster: a paired Mac did not answer the unload of its layers "
-                             "within %.0f s; it frees them at its keep time", CLOSE_WAIT_S)
+            if callable(close):
+                try:
+                    closed = (close(CLOSE_WAIT_S) if shutdown
+                              else close(CLOSE_WAIT_S, shutdown=False))
+                except TypeError:
+                    closed = close(CLOSE_WAIT_S) if shutdown else True
+                if not closed:
+                    _log.warning("cluster: a paired Mac did not answer the unload of its layers "
+                                 "within %.0f s; it frees them at its keep time", CLOSE_WAIT_S)
         finally:
             self._stop_rest(deadline)
 
@@ -383,7 +394,7 @@ def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
         # Nothing of a start that raised is left to hold the port or the
         # pool at a later start.
         if node is not None:
-            node.stop()
+            node.stop(shutdown=False)
         else:
             lst.stop()
             if hosting is not None:
@@ -697,7 +708,8 @@ def prepare_cluster(cfg, *, off: bool = False) -> None:
                     with _NODE_LOCK:
                         start_gen = _START_GEN
                     await asyncio.to_thread(_start_lifespan, cfg, _FOLLOW, start_gen)
-                    if _NODE is not None and _NODE.reason() is None:
+                    started = _NODE
+                    if started is not None and started.reason() is None:
                         # In the log, where the menu bar's start finds it.
                         await asyncio.to_thread(_note_app_keys, cfg, cfg.cluster, _KEYS_WHY_START)
                 else:

@@ -449,10 +449,11 @@ def _wait(pending: list[_Stream], tail: float, log) -> None:
     for st in pending:
         last_remaining = None
         last_progress = time.perf_counter()
-        while any(t.is_alive() for t in st.threads):
+        while True:
             with _lock:
+                alive = any(t.is_alive() for t in st.threads)
                 remaining = st.want - st.done
-            if remaining <= tail * st.want:
+            if not alive or remaining <= tail * st.want:
                 break
             now = time.perf_counter()
             if last_remaining is None or remaining < last_remaining:

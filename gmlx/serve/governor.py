@@ -1701,7 +1701,12 @@ def _governor_tick(gen) -> None:
     _read_outside_wired()
     _clear_landed()
     back = _shed_pending()
+    seen_land = cluster_memory.peer_landings()
     head, ws = _headroom_and_ws(margin)
+    if cluster_memory.peer_landings() != seen_land:
+        _clear_landed()
+        back = _shed_pending()
+        head, ws = _headroom_and_ws(margin)
     if head is None:
         return
     from gmlx.stream.table_hold import (dropped_for_others, dropping,
@@ -1809,7 +1814,11 @@ def _governor_tick(gen) -> None:
     # on a 128 GB box, governor green throughout).
     floor = _kernel_floor_bytes()
     back = _shed_pending_wired() if floor > 0 else 0
+    seen_kland = cluster_memory.peer_landings()
     unw = _kernel_sample(gen, st, floor)
+    if floor > 0 and cluster_memory.peer_landings() != seen_kland:
+        back = _shed_pending_wired()
+        unw = _kernel_sample(gen, st, floor)
     if unw is not None:
         # The peer bytes a shed took count as not wired until they are
         # back, as if they had left now, while they read as wired.

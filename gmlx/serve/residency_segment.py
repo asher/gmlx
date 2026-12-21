@@ -248,10 +248,10 @@ class SnapshotRoom:
         of: no measure reads them as coming free from now on."""
         self.pool.snapshots_freeing(self.entry.segment, handles)
 
-    def dropped(self, handles) -> None:
+    def dropped(self, handles, *, freed=None) -> None:
         """The snapshots ``handles`` the pool took are let go of: their
         bytes are back."""
-        self.pool.snapshots_dropped(self.entry.segment, handles)
+        self.pool.snapshots_dropped(self.entry.segment, handles, freed=freed)
 
 
 def _peer_room(e: _Entry) -> bool:
@@ -850,7 +850,7 @@ class _Segments:
                 out.append((pending, int(getattr(o, "weights", 0)) - here))
             return out
 
-    def _land(self, match, *, cleared: bool = False) -> None:
+    def _land(self, match, *, cleared: bool = False, credit=None) -> None:
         """Under _lock: the takes ``match(take)`` names are back, and
         MLX's cache may hold their buffers (``cluster_memory.note_landed``),
         a store's room among them: the new clone need not reuse them. A
@@ -861,9 +861,12 @@ class _Segments:
         if not landed:
             return
         self._takes = tuple(t for t in self._takes if not match(t))
+        credited = 0 if cleared else sum(
+            t.nbytes for t in landed if credit is None or credit(t)
+        )
         cluster_memory.note_landed(
-            0 if cleared else sum(t.nbytes for t in landed),
-            cached=not cleared,
+            credited,
+            cached=(not cleared and credited > 0),
             reset=False,
         )
         self._publish()
@@ -1017,12 +1020,19 @@ class _Segments:
                 if not t.seg and t.key in keys:
                     t.freeing = True
 
-    def snapshots_dropped(self, host, handles) -> None:
+    def snapshots_dropped(self, host, handles, *, freed=None) -> None:
         """The taken snapshots ``handles`` on ``host`` are let go of, their
-        arrays freed with no lock held: their bytes are back."""
+        arrays freed with no lock held: their bytes are back. When ``freed``
+        is given, only handles actually freed credit ``note_landed`` (a handle
+        promoted to live before ``_unhold`` freed nothing)."""
         keys = {(host, h) for h in handles}
+        freed_keys = None if freed is None else {(host, h) for h in freed}
         with self._lock:
-            self._land(lambda t: not t.seg and t.key in keys)
+            self._land(
+                lambda t: not t.seg and t.key in keys,
+                credit=(None if freed_keys is None
+                        else lambda t: t.key in freed_keys),
+            )
 
     def _coming_bytes(self, owner) -> int:
         """The bytes of the snapshots ``owner``, a load or turn, took whose
@@ -1300,11 +1310,14 @@ class _Segments:
         ceiling = min(int(budget), cap) if budget else cap
         return max(0, int(ceiling) - reserve - max(0, int(held)))
 
-    def _segment_extra(self) -> int:
+    def _segment_extra(self, *, body_bytes: int | None = None,
+                       exclude_tearing: int = 0) -> int:
         """Under _lock: non-entry bytes a segment load or KV growth must
         leave free alongside resident models, matching :meth:`_segment_room`."""
+        body = self._body_bytes if body_bytes is None else body_bytes
+        tearing = max(0, self._tearing - exclude_tearing)
         return (self._segment_reserve() + self._drains_hold()
-                + self._body_bytes + self._tearing + self._incoming)
+                + body + tearing + self._incoming)
 
     def _segment_over_capacity(self, incoming: int, held: int, count: int,
                                fallback_budget: int = 0, *,
@@ -1320,7 +1333,10 @@ class _Segments:
         return False
 
     def _segment_room(self, incoming: int, model_path, *,
-                      existing: bool = False) -> None:
+                      existing: bool = False,
+                      body_bytes: int | None = None,
+                      fallback_budget: int | None = None,
+                      exclude_tearing: int = 0) -> None:
         """Under _lock: raise SegmentNoRoom unless the idle entries a
         segment's load may take (``_peer_room``), in the evictors' order,
         make ``incoming`` bytes fit the budget less ``cluster_reserve_bytes``
@@ -1329,13 +1345,17 @@ class _Segments:
         taken. Evicts nothing."""
         reserve = self._segment_reserve()
         drains = self._drains_hold()
-        fallback_budget = 0
-        if not self._budget and self._segment_extra() > 0:
-            from gmlx.cluster.placement import local_room_bytes
+        body = self._body_bytes if body_bytes is None else body_bytes
+        tearing = max(0, self._tearing - exclude_tearing)
+        extra = reserve + drains + body + tearing + self._incoming
+        if fallback_budget is None:
+            fallback_budget = 0
+            if not self._budget and extra > 0:
+                from gmlx.cluster.placement import local_room_bytes
 
-            fallback_budget = local_room_bytes()
+                fallback_budget = local_room_bytes()
         held = (self._resident_bytes() + drains
-                + self._body_bytes + self._tearing + self._incoming
+                + body + tearing + self._incoming
                 - self._ready_snaps())
         count = len(self._entries)
         for e in sorted((e for e in self._entries.values() if _peer_room(e)),

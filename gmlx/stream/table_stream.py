@@ -299,7 +299,10 @@ def stream_ple_env(env=None) -> str:
     ``1``, ``auto`` as unset."""
     from gmlx.envflags import env_value
 
-    raw = (env_value("GMLX_STREAM_PLE", env) or "").strip().lower()
+    raw = env_value("GMLX_STREAM_PLE", env)
+    if raw is None:
+        raw = getattr(_THREAD_STATE, "tables", None)
+    raw = (raw or "").strip().lower()
     return _PLACE_VALUES.get(raw, raw)
 
 
@@ -323,10 +326,12 @@ def segment_table_context(path: str | None = None, tables: str | None = None):
     prev_experts = getattr(_THREAD_STATE, "experts_for_memory", None)
     prev_install = getattr(_THREAD_STATE, "install_follows", None)
     prev_untracked = getattr(_THREAD_STATE, "untracked", None)
+    prev_tables = getattr(_THREAD_STATE, "tables", None)
     raw = tables if tables is not None else (SHELL_STREAM_PLE or "")
     effective = raw.strip().lower()
     _THREAD_STATE.forced = False
     _THREAD_STATE.for_memory = False
+    _THREAD_STATE.tables = effective if tables is not None else None
     _THREAD_STATE.hold_allowed = (_PLACE_VALUES.get(effective, effective) == "memory")
     _THREAD_STATE.guarded = {}
     _THREAD_STATE.experts_for_memory = {}
@@ -342,6 +347,7 @@ def segment_table_context(path: str | None = None, tables: str | None = None):
         _THREAD_STATE.experts_for_memory = prev_experts
         _THREAD_STATE.install_follows = prev_install
         _THREAD_STATE.untracked = prev_untracked
+        _THREAD_STATE.tables = prev_tables
 
 
 def force_table_stream(on: bool = True) -> None:

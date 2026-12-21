@@ -375,7 +375,12 @@ class _Rehome:
                         # The split formed again claims the file before
                         # the lock drops, and the requests for the model
                         # wait for the re-home from here.
-                        run.kept = r.prep.again(hops)
+                        try:
+                            run.kept = r.prep.again(hops)
+                        except BaseException:
+                            for hop in hops:
+                                close_split_soon(hop)
+                            raise
                         self._rehomes[key] = run.done
                         self._rehome_runs[key] = run
                         self._publish()

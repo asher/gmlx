@@ -33,15 +33,18 @@ _DEADLINE: list = []
 class _Teardown:
     """Teardown of the entries the pool took out, with no _lock held."""
 
-    def close_splits(self, timeout_s: float = CLOSE_WAIT_S) -> bool:
+    def close_splits(self, timeout_s: float = CLOSE_WAIT_S, *,
+                     shutdown: bool = True) -> bool:
         """At the server's stop: close every split the pool holds, so each
         follower frees its layers at once, and wait up to ``timeout_s``
         for those closes and any a teardown began (:func:`end_split_closes`);
         False when one was still sending, and its links were hung up. A
         closed split's entry drains: no request takes it, and it is torn
-        down once its last one ends."""
+        down once its last one ends. With ``shutdown=False``, leaves
+        ``_splits_closed`` unchanged so non-split requests keep serving."""
         with self._lock:
-            self._splits_closed = True
+            if shutdown:
+                self._splits_closed = True
             self._cancel_rehomes()
             splits = []
             for run in self._rehome_runs.values():
@@ -93,12 +96,17 @@ class _Teardown:
                             self._releases += 1
                             self._idle.notify_all()
         finally:
-            for entry in torn:
-                entry.gone.set()
-            if any(e.draining for e in torn):
+            if torn:
                 with self._lock:
-                    self._releases += 1
-                    self._idle.notify_all()
+                    for entry in torn:
+                        n, entry.tearing = entry.tearing, 0
+                        if entry.kind == SEGMENT_KIND:
+                            self._seg_tearing = max(0, self._seg_tearing - n)
+                        self._torn(entry.kind if entry.is_image else None, n)
+                        entry.gone.set()
+                    if any(e.draining for e in torn):
+                        self._releases += 1
+                        self._idle.notify_all()
         if first is not None:
             raise first
 

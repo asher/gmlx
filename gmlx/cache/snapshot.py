@@ -632,7 +632,7 @@ def anchor_exact_lookup(
             # A copy that failed served nothing: put the anchor back in its
             # LRU place unless another store or hit came after it.
             with manager.lock:
-                if next(reversed(idx), None) == best_key:
+                if next(reversed(idx), None) == best_key and idx.get(best_key) is entry:
                     for k in later:
                         if k in idx:
                             idx.move_to_end(k)

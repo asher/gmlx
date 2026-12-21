@@ -3793,7 +3793,7 @@ class APCManager:
         )
         # gmlx: remote cluster stand-ins cannot spill to disk.
         has_remote = any(getattr(c, "cluster_remote", False) for c in prompt_cache)
-        if self.disk is not None and not has_remote:
+        if self.disk is not None:
             self.disk.flush()
         retain = (
             self._exact_cache_max > 0
