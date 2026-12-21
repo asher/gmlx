@@ -637,10 +637,10 @@ def test_split_admission_zeroes_state_only_peer_transient_and_caps_stale_live_by
     assert hop.live_bytes == 123456
 
 
-def test_follower_snapshot_bytes_report_and_count_in_split_admission_only(bound, monkeypatch):
+def test_follower_snapshot_bytes_report_and_count_in_split_admission_and_floor(bound, monkeypatch):
     """Followers report snapshots_ready_bytes beside headroom_bytes on cache ops
-    and FORWARD; split_admission counts them as room on both peer_kv_costs and
-    peer_shares paths while memory.floor keeps raw headroom_bytes."""
+    and FORWARD; split_admission and memory.floor count them as room while
+    keeping raw hop.headroom_bytes unchanged."""
     import mlx.core as mx
 
     from gmlx.cluster import host as H, protocol
@@ -719,8 +719,8 @@ def test_follower_snapshot_bytes_report_and_count_in_split_admission_only(bound,
     hop.run(mx.zeros((1, 1, 4), mx.float32), {}, None)
     assert hop.headroom_bytes == 100 and hop.snapshots_ready_bytes == 0
 
-    # Split.peer_snapshot_bytes feeds split_admission on both peer_shares and
-    # peer_kv_costs paths, while memory.floor keeps raw headroom_bytes.
+    # Split.peer_snapshot_bytes feeds both memory.floor and split_admission
+    # (peer_shares and peer_kv_costs), while hop.headroom_bytes stays raw.
     split = object.__new__(Split)
     split.hops = [hop]
     split._shares = [1.0]
@@ -732,7 +732,8 @@ def test_follower_snapshot_bytes_report_and_count_in_split_admission_only(bound,
     assert split.peer_snapshot_bytes() == {"beta": 700}
     model = SimpleNamespace(_gmlx_split=split)
     bound(split)
-    assert memory.floor(1000) == 100
+    assert memory.floor(500) == 500 and memory.floor(1000) == 800
+    assert hop.headroom_bytes == 100
     local, best = memory.split_admission(model, 300.0, 50.0, 1000.0)
     assert local == 1000.0 and best == (350.0, 800.0, "beta", 300.0)
 

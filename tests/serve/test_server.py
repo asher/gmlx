@@ -2600,6 +2600,7 @@ def _stub_serving_stack(monkeypatch):
 
     import gmlx.serve.residency as residency_mod
     import gmlx.serve.patches as sp_mod
+    import gmlx.serve.patches.cluster as sp_cluster_mod
     import gmlx.serve.bridge_vlm as serving_mod
 
     calls = {"order": []}
@@ -2614,6 +2615,8 @@ def _stub_serving_stack(monkeypatch):
                         lambda cfg, reload_fn=None:
                         (order.append("patches"),
                          calls.__setitem__("patches_cfg", cfg)))
+    monkeypatch.setattr(sp_cluster_mod, "prepare_cluster",
+                        lambda cfg, off=False: calls.__setitem__("cluster", (cfg, off)))
     monkeypatch.setattr(srv, "_freeze_startup_heap",
                         lambda: order.append("freeze"))
     monkeypatch.setattr(sp_mod, "spawn_preload_warm",

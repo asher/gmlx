@@ -122,17 +122,28 @@ def bound_split():
     return split
 
 
+def _peer_snap_bytes(split) -> dict:
+    snap_fn = getattr(split, "peer_snapshot_bytes", None)
+    return snap_fn() if callable(snap_fn) else {}
+
+
 def floor(local):
     """``local``, this Mac's headroom, or while a split model is bound to
     this thread the least of it and each follower's last reported
-    headroom. None stays None."""
+    headroom plus its reported evictable peer snapshot bytes. None stays
+    None."""
     _tl.local = local
     if local is None:
         return None
     split = bound_split()
     if split is None or split.closed:
         return local
-    peers = [h for _name, h in split.peer_headrooms() if h is not None]
+    snap_by_peer = _peer_snap_bytes(split)
+    peers = [
+        h + max(0, int(snap_by_peer.get(name, 0)))
+        for name, h in split.peer_headrooms()
+        if h is not None
+    ]
     return min([local, *peers]) if peers else local
 
 
@@ -171,8 +182,7 @@ def split_admission(model, kv_bytes: float, transient: float, head: float, *,
     if local is None:
         local = head
     best = None
-    snap_fn = getattr(split, "peer_snapshot_bytes", None)
-    snap_by_peer = snap_fn() if callable(snap_fn) else {}
+    snap_by_peer = _peer_snap_bytes(split)
     peer_costs_fn = getattr(split, "peer_kv_costs", None)
     peer_costs = (peer_costs_fn()
                   if width is not None and tokens is not None and callable(peer_costs_fn)

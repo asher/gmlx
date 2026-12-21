@@ -1176,7 +1176,8 @@ read them, and neither changes a number without a split:
 - `prefill_decay.split_headroom_bytes` returns `memory.floor` of this
   Mac's headroom. While a split model's forward or prefill sizing runs
   on the thread (`memory.bound`, let go of at the end), it returns the
-  least of this Mac's headroom and each follower's last headroom.
+  least of this Mac's headroom and each follower's last headroom plus
+  its reported evictable peer snapshot bytes (`snapshots_ready_bytes`).
   Anywhere else it returns the local figure. The prefill caps read it.
   The governor reads `headroom_bytes`, this Mac's alone, so a short
   follower never makes it shed this Mac's rows or peer bytes.
