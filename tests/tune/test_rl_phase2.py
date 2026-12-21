@@ -1250,6 +1250,14 @@ def test_init_adapter_keys_none_wraps_custom_to_lora(tmp_path):
     assert getattr(wrapped, "is_custom_lora", False) is True
     assert wrapped.lora_r == 2
 
+    from mlx_kquant.nn import KQuantEmbedding, KQuantSwitchLinear
+    from gmlx.tune.init_adapter import _is_wrappable_dense
+
+    assert _is_wrappable_dense(nn.Embedding(4, 4), (KQuantSwitchLinear,)) is False
+    assert _is_wrappable_dense(KQuantEmbedding.__new__(KQuantEmbedding), (KQuantSwitchLinear,)) is False
+    assert _is_wrappable_dense(nn.Linear(4, 4), (KQuantSwitchLinear,)) is True
+    assert _is_wrappable_dense(_CustomDense(), (KQuantSwitchLinear,)) is True
+
 
 def test_render_prompt_rejects_empty_and_duplicate_system():
     from gmlx.gen.rollout import render_prompt

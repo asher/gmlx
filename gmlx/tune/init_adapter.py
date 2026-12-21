@@ -137,13 +137,14 @@ def unstack_merged_pair(
 
 
 def _is_wrappable_dense(mod: Any, switch_types: tuple[type, ...]) -> bool:
+    from mlx_kquant.nn import KQuantEmbedding, KQuantLinear
+
     if isinstance(mod, switch_types) or isinstance(
-        mod, (nn.Embedding, nn.QuantizedEmbedding)
+        mod, (nn.Embedding, nn.QuantizedEmbedding, KQuantEmbedding)
     ):
         return False
     return (
-        is_kquant(mod)
-        or isinstance(mod, (nn.Linear, nn.QuantizedLinear))
+        isinstance(mod, (KQuantLinear, nn.Linear, nn.QuantizedLinear))
         or hasattr(mod, "to_lora")
     )
 
