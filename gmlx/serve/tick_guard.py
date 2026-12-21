@@ -96,13 +96,25 @@ def is_gpu_fault(e: BaseException) -> bool:
             and (any(m in str(e) for m in _GPU_MARKS) or _peer_command_buffer(e)))
 
 
+def _is_prefill_no_room(e: BaseException) -> bool:
+    """A follower E_NO_ROOM raised in the prefill arm alone, before any
+    decode or extend mutation spoiled the batch."""
+    from gmlx.cluster.errors import ClusterNoRoomError
+
+    return (isinstance(e, ClusterNoRoomError)
+            and bool(getattr(e, "_kq_prefill_broken", None))
+            and not getattr(e, "_kq_broken", None))
+
+
 def is_command_buffer_failure(e: BaseException) -> bool:
     """A command buffer failed, for memory or any other reason. Its
     outputs are not valid, and the wait that reports it can come a step
     after the failed work. A follower's counts: the layers before its own
-    ran, so the tick's caches are spoiled."""
+    ran, so the tick's caches are spoiled, except a clean prefill-arm
+    E_NO_ROOM, which rebuilds only the joining row(s)."""
     return isinstance(e, RuntimeError) and (
-        any(m in str(e) for m in _GPU_MARKS) or _peer_out_of_memory(e)
+        any(m in str(e) for m in _GPU_MARKS)
+        or (_peer_out_of_memory(e) and not _is_prefill_no_room(e))
         or _peer_command_buffer(e))
 
 

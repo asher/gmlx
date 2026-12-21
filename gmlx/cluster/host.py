@@ -394,10 +394,14 @@ class SegmentHost:
                 job.done.wait()
                 raise
         if job.error is not None:
-            # Break the job <-> traceback reference cycle so freed caches drop
-            # immediately instead of waiting for cyclic GC.
+            # Break both job <-> traceback and call-frame <-> err cycles so
+            # freed caches drop immediately instead of waiting for cyclic GC.
             err, job.error = job.error, None
-            raise err
+            job = None
+            try:
+                raise err
+            finally:
+                err = None
         return job
 
     def post(self, fn: Callable[[], Any]) -> bool:
@@ -427,10 +431,12 @@ class SegmentHost:
                         cb_phase.clear_thread()
                     job.result = job.fn()
                 except BaseException as e:  # noqa: BLE001 - to the caller
-                    job.error = e
                     if job.posted:
                         _log.warning("cluster: a job of layers %d-%d failed",
                                      self.spec.start, self.spec.end, exc_info=e)
+                        job.error = None
+                    else:
+                        job.error = e
                 finally:
                     try:
                         if not self.live:
@@ -443,6 +449,7 @@ class SegmentHost:
                         job.fn = None
                         job.ended_ns = time.monotonic_ns()
                         job.done.set()
+                        job = None
         except Exception:  # noqa: BLE001 - logged; the host stops
             self.died = True
             _log.exception("cluster: the thread of layers %d-%d of %s ended on an error, "
@@ -671,7 +678,7 @@ class SegmentHost:
                     f"a hidden state of {rows} rows for a cache of {held.rows}"))
             grow = self._grow_for(held, int(h.shape[1]))
             promote = 0 if held.live else held.nbytes
-            self._admit(grow + transient, "a FORWARD", promote=promote)
+            self._admit(grow + transient, "a FORWARD", promote=promote, keep=handle)
         elif transient > 0:
             self._admit(transient, "a FORWARD")
         caches = held.caches if held is not None else None
@@ -872,6 +879,7 @@ class SegmentHost:
         if callable(take_fn):
             taken = take_fn(nbytes - int(room), keep)
             if isinstance(taken, list) and taken:
+                posted_bytes = sum(n for host, _h, n in taken if host is not self)
                 self._drop_taken(taken)
                 _clear_idle_cache()
                 room = self.headroom()
@@ -879,7 +887,7 @@ class SegmentHost:
                     from .identity import ram_bytes
 
                     room = ram_bytes() - self.cache_bytes
-                if nbytes <= int(room):
+                if nbytes <= int(room) + posted_bytes:
                     return
         avail = max(left - promote, int(room), 0)
         need = max(nbytes, promote)

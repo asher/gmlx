@@ -285,7 +285,8 @@ def get_kv_group_size():
 
 
 def get_kv_quant_scheme():
-    return os.environ.get("KV_QUANT_SCHEME", DEFAULT_KV_QUANT_SCHEME)
+    # gmlx: treat empty string as unset (split_env masks ambient KV_QUANT_SCHEME with "").
+    return os.environ.get("KV_QUANT_SCHEME") or DEFAULT_KV_QUANT_SCHEME
 
 
 def get_max_kv_size(model: str):

@@ -211,12 +211,23 @@ def test_a_follower_gpu_fault_fails_the_tick_as_a_gpu_fault_here(split, monkeypa
     assert s.entry.split.broken is None
 
 
-@pytest.mark.parametrize("status", [Status.E_NO_ROOM, Status.E_INTERNAL, Status.E_EVICTED])
+@pytest.mark.parametrize("status", [Status.E_INTERNAL, Status.E_EVICTED])
 def test_a_follower_answer_other_than_out_of_memory_is_no_memory_error(status):
     e = remote_error(status, "beta: no", peer="beta")
     assert type(e) is ClusterRemoteError
     assert not tg.is_memory_error(e) and not tg.is_command_buffer_failure(e)
     assert not tg.is_gpu_fault(e)
+
+
+def test_a_follower_no_room_is_contained_as_no_room_memory_error():
+    from gmlx.cluster.errors import ClusterNoRoomError
+
+    e = remote_error(Status.E_NO_ROOM, "beta: no", peer="beta")
+    assert type(e) is ClusterNoRoomError
+    assert tg.is_memory_error(e) and tg.is_command_buffer_failure(e)
+    assert not tg.is_gpu_fault(e)
+    e._kq_prefill_broken = [1]
+    assert not tg.is_command_buffer_failure(e) and tg.is_allocator_refusal(e)
 
 
 def test_a_split_teardown_sends_its_unloads_off_the_build_lock(split):

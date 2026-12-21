@@ -1579,7 +1579,7 @@ def test_non_snapshot_cache_clone_releases_ring_ownership():
 def test_non_snapshot_cache_clone_unpools_arrays_releases_kv_own_and_buffered_trim():
     """CACHE_CLONE(snapshot=False) must unpool pooled ArraysCache buffers so
     later slot_write cannot alias the clone, release linear KVCache _kv_own,
-    and BufferedRotatingKVCache.trim must release ring ownership."""
+    and BufferedRotatingKVCache.trim must preserve ring ownership."""
     import mlx.core as mx
 
     from gmlx.cache import kv_cache as kc

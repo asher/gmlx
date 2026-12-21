@@ -773,11 +773,13 @@ class _Segments:
                   got / 1e9, why)
         return got
 
-    def _take_snaps(self, want: int, keep=None) -> list:
+    def _take_snaps(self, want: int, keep=None, *, prefer_segment=None) -> list:
         """Under _lock: the oldest landed snapshots of segments in the
         pool, ``keep`` aside (one key or a collection of keys), whose bytes
-        cover ``want``, or all of them when they cannot. Drops the records
-        of segments that left the pool on the way."""
+        cover ``want``, or all of them when they cannot. When
+        ``prefer_segment`` is given, ready snapshots on that segment are
+        taken first so same-segment drops run synchronously. Drops the
+        records of segments that left the pool on the way."""
         if isinstance(keep, (set, frozenset)):
             keep_set = keep
         elif keep is None:
@@ -786,13 +788,24 @@ class _Segments:
             keep_set = frozenset({keep})
         book = self._snap_book()
         out: list = []
+        other: list = []
         got = 0
         for key, snap in list(book.items()):
-            if got >= want:
-                break
             if not self._in_pool(snap.entry):
                 del book[key]
-            elif snap.ready and key not in keep_set:
+                continue
+            if not snap.ready or key in keep_set:
+                continue
+            if prefer_segment is not None and snap.entry.segment is not prefer_segment:
+                other.append(snap)
+                continue
+            if got < want:
+                out.append(snap)
+                got += snap.nbytes
+        if got < want and other:
+            for snap in other:
+                if got >= want:
+                    break
                 out.append(snap)
                 got += snap.nbytes
         return out
@@ -1002,7 +1015,8 @@ class _Segments:
     def take_snapshots(self, entry: _Entry, short: int,
                        keep_handles=None) -> list:
         """Take the oldest landed peer snapshots covering ``short`` bytes
-        (keeping ``keep_handles`` on ``entry.segment``) and return
+        (keeping ``keep_handles`` on ``entry.segment``, preferring
+        ``entry.segment`` first) all or none, and return
         ``[(host, handle, nbytes)]`` for the caller to drop."""
         if short <= 0:
             return []
@@ -1013,8 +1027,8 @@ class _Segments:
         else:
             keep = frozenset((entry.segment, h) for h in keep_handles)
         with self._lock:
-            snaps = self._take_snaps(int(short), keep)
-            if not snaps:
+            snaps = self._take_snaps(int(short), keep, prefer_segment=entry.segment)
+            if not snaps or sum(s.nbytes for s in snaps) < short:
                 return []
             taken = self._taken(snaps)
             self._publish()

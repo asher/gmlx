@@ -927,6 +927,12 @@ def _wait(a, home, ccfg) -> int:
                     handed = False
                     pending_written = False
                     print(f"Port {lst.port} is free again; this command waits on it now.")
+                    if ccfg.bind == "thunderbolt" and all(_loopback(h) for h in lst.addresses):
+                        print(
+                            "warning: no Thunderbolt Bridge address was found; pairing is listening "
+                            "on loopback only. Connect the Thunderbolt cable before pairing two Macs.",
+                            flush=True,
+                        )
                     if adv is not None:
                         adv.stop()
                         adv = None

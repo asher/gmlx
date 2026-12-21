@@ -2980,9 +2980,11 @@ def test_split_blank_env_capacity_width_noroom_snapshots_cycle_and_pair_port(
     senv = prepare.split_env({"KV_BITS": "4", "KV_QUANT_SCHEME": "turbo"}, None)
     assert senv["KV_BITS"] == "" and senv["MAX_KV_SIZE"] == ""
     monkeypatch.setenv("KV_BITS", senv["KV_BITS"])
+    monkeypatch.setenv("KV_QUANT_SCHEME", senv["KV_QUANT_SCHEME"])
     monkeypatch.setenv("MAX_KV_SIZE", senv["MAX_KV_SIZE"])
     monkeypatch.setattr(srv_gen.runtime.config, "max_kv_size", None)
     assert srv_gen.get_quantized_kv_bits() is None
+    assert srv_gen.get_kv_quant_scheme() == srv_gen.DEFAULT_KV_QUANT_SCHEME
     assert srv_gen.get_max_kv_size("m") is None
     assert srv_gen.get_configured_context_limit() is None
 
@@ -3051,17 +3053,66 @@ def test_split_blank_env_capacity_width_noroom_snapshots_cycle_and_pair_port(
 
     t = threading.Thread(target=h2._run, daemon=True)
     t.start()
+    was_enabled = gc.isenabled()
+    gc.disable()
     try:
         try:
             h2.call(_boom)
             raise AssertionError("expected ValueError")
         except ValueError as got:
             assert "fail 16" in str(got)
+        # Wait for _run to finish job = None and loop back to _jobs.get().
+        err_idle = threading.Event()
+        assert h2.post(err_idle.set) is True
+        assert err_idle.wait(5)
+        # No gc.collect(): breaking job/frame <-> traceback releases payload immediately
+        # while h2._run stays alive waiting on _jobs.get().
+        assert captured[0]() is None
+
+        # A failing posted job clears job.error immediately while _run stays idle.
+        # Stub warning so pytest's LogCaptureHandler does not pin record.exc_info.
+        logged_posted: list = []
+        monkeypatch.setattr(H._log, "warning", lambda *_a, **_k: logged_posted.append(1))
+        posted_ref = []
+        posted_done = threading.Event()
+
+        def _posted_boom():
+            payload = _Payload()
+            posted_ref.append(weakref.ref(payload))
+            try:
+                raise ValueError("posted fail")
+            finally:
+                posted_done.set()
+
+        assert h2.post(_posted_boom) is True
+        assert posted_done.wait(5)
+        # Wait for _run to finish logging and loop back to _jobs.get().
+        sync_done = threading.Event()
+        assert h2.post(sync_done.set) is True
+        assert sync_done.wait(5)
+        assert logged_posted == [1]
+        assert posted_ref[0]() is None
+
+        # A completed job's result is released while _run blocks in _jobs.get().
+        res_ref = []
+
+        def _return_payload():
+            payload = _Payload()
+            res_ref.append(weakref.ref(payload))
+            return payload
+
+        job = h2.call(_return_payload)
+        del job
+        # Post a barrier so _run has looped back to _jobs.get() after job = None.
+        idle_done = threading.Event()
+        assert h2.post(idle_done.set) is True
+        assert idle_done.wait(5)
+        assert res_ref[0]() is None
     finally:
+        if was_enabled:
+            gc.enable()
         h2._jobs.put(None)
         t.join(5)
-    gc.collect()
-    assert captured[0]() is None
 
     # 8. Listener(port=8791, advertise_port=8790).mine() advertises 8790.
     home = pairing.ClusterHome(tmp_path)
@@ -3105,3 +3156,322 @@ def test_split_blank_env_capacity_width_noroom_snapshots_cycle_and_pair_port(
     args = SimpleNamespace(name=None, port=None)
     assert cli._wait(args, home, ccfg) == 130
     assert "no Thunderbolt Bridge address" in capsys.readouterr().out
+
+
+def test_tick_guard_prefill_no_room_keeps_decode_batch_and_decode_no_room_drops(monkeypatch):
+    """Prefill-arm ClusterNoRoomError preserves the live decode batch and its
+    salvaged token, rebuilds only the joining row, and on repeat fails only
+    the joining row even when the decoding row is longer. A decode-step or
+    _kq_broken ClusterNoRoomError still drops the engine."""
+    from types import SimpleNamespace
+
+    from gmlx.cluster import errors
+    from gmlx.serve import tick_guard as tg
+
+    # Prefill-arm E_NO_ROOM: memory error, NOT command-buffer failure, allocator refusal.
+    err = errors.remote_error(errors.Status.E_NO_ROOM, "short", peer="b")
+    err._kq_prefill_broken = [2]
+    err._kq_salvage = [SimpleNamespace(uid=1, token=99, finish_reason=None)]
+    assert tg.is_memory_error(err)
+    assert not tg.is_command_buffer_failure(err)
+    assert tg.is_allocator_refusal(err)
+
+    # Decode-step (no _kq_prefill_broken) or mid-extend (_kq_broken) drops engine.
+    dec_err = errors.remote_error(errors.Status.E_NO_ROOM, "short", peer="b")
+    assert tg.is_command_buffer_failure(dec_err)
+    assert not tg.is_allocator_refusal(dec_err)
+    ext_err = errors.remote_error(errors.Status.E_NO_ROOM, "short", peer="b")
+    ext_err._kq_prefill_broken = [2]
+    ext_err._kq_broken = [1]
+    assert tg.is_command_buffer_failure(ext_err)
+
+    # Drive _contain directly: row 1 is longer (prompt 50 + committed 5) and decoding;
+    # row 2 is shorter (prompt 10) and joining via _prompt_batch.
+    st = tg._TickState()
+    row1 = tg._Row([1] * 50, 10, {}, None, None)
+    row1.committed = [2] * 5
+    st.ledger[1] = row1
+    st.ledger[2] = tg._Row([3] * 10, 10, {}, None, None)
+    dropped_engines: list = []
+    dropped_prompts: list = []
+    failed_uids: list = []
+    requeued_uids: list = []
+    gb = SimpleNamespace(uids=[1], _kq_extending=False, _kq_torn=False)
+    gen = SimpleNamespace(_generation_batch=gb, _prompt_batch=object())
+    monkeypatch.setattr(tg, "_drop_engine", lambda *_a, **_k: dropped_engines.append(1))
+    monkeypatch.setattr(tg, "_drop_prompt_batch", lambda *_a, **_k: dropped_prompts.append(1))
+    monkeypatch.setattr(
+        tg, "_fail_row_permanently",
+        lambda _g, _s, uid, _m, remove=False: failed_uids.append(uid),
+    )
+
+    def _requeue(_g, s, uids):
+        s.rebuilt.update(uids)
+        requeued_uids.extend(uids)
+        return list(uids)
+
+    monkeypatch.setattr(tg, "_requeue", _requeue)
+
+    # First strike: only row 2 is dropped and requeued; row 1 stays untouched.
+    tg._contain(gen, st, err)
+    assert dropped_engines == []
+    assert dropped_prompts == [1]
+    assert requeued_uids == [2]
+    assert failed_uids == []
+    assert gb.uids == [1]
+
+    # Second strike: row 2 fails permanently even though row 1 is longer.
+    tg._contain(gen, st, err)
+    assert dropped_engines == []
+    assert failed_uids == [2]
+
+    # Decode-step ClusterNoRoomError still routes to _drop_engine.
+    tg._contain(gen, st, dec_err)
+    assert dropped_engines == [1]
+
+
+def test_admit_snapshot_take_keeps_self_all_or_none_prefers_local_and_credits_posted(monkeypatch):
+    """Real SnapshotRoom + take_snapshots + SegmentHost._forward/_admit checks:
+    _forward keeps its own non-live handle, take_snapshots is all-or-none and
+    prefers the caller's segment first, and _admit credits cross-segment
+    posted drops."""
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+
+    from gmlx.cluster import host as H
+    from gmlx.serve.residency import _ResidencyPool
+    from gmlx.serve.residency_segment import SnapshotRoom
+    from gmlx.serve.residency_types import SEGMENT_KIND, _Entry
+
+    pool = _ResidencyPool(
+        SimpleNamespace(model_cache=None, response_generator=None, apc_manager=None),
+        lambda *_a, **_k: None, lambda: True, 10000, (),
+    )
+
+    def _make_seg(key, start, end):
+        h = object.__new__(H.SegmentHost)
+        h.spec = SimpleNamespace(start=start, end=end, kv_bytes=0, kv_rates=None)
+        h.held = {}
+        h.priced = {}
+        h.live = 0
+        h.handles = 0
+        h.cache_bytes = 0
+        h.live_bytes = 0
+        h.on_evicted = None
+        h.model = SimpleNamespace()
+        h.posted = []
+        h.post = lambda fn: (h.posted.append(fn), True)[1]
+        e = _Entry(
+            cache_key=key, model_path=f"/m{start}.gguf",
+            model_cache=None, response_generator=None, apc_manager=None,
+            footprint=0, last_access=0.0, kind=SEGMENT_KIND, segment=h,
+        )
+        h.snapshot_room = SnapshotRoom(pool, e)
+        pool._entries[key] = e
+        return h, e
+
+    h_a, _e_a = _make_seg(("seg", 0), 0, 2)
+    h_b, _e_b = _make_seg(("seg", 1), 2, 4)
+
+    # Book older snapshot on B (300 B) and newer snapshot on A (500 B).
+    assert h_b.snapshot_room.book(10, 300, None) == []
+    h_b.snapshot_room.changed({10: 300})
+    h_b.held[10] = H._Held([], batch=False, live=False, rows=1, nbytes=300)
+    h_b.priced[10] = 300
+
+    assert h_a.snapshot_room.book(1, 500, None) == []
+    h_a.snapshot_room.changed({1: 500})
+    h_a.held[1] = H._Held([], batch=False, live=False, rows=1, nbytes=500)
+    h_a.priced[1] = 500
+
+    # All-or-none: requesting more than total (800 B) takes nothing.
+    assert h_a.snapshot_room.take(900) == []
+    assert 10 in h_b.held and 1 in h_a.held
+
+    # Prefer caller's segment (A) even though B's snapshot is older.
+    taken_local = h_a.snapshot_room.take(400)
+    assert [(host, handle, n) for host, handle, n in taken_local] == [(h_a, 1, 500)]
+    h_a._drop_taken(taken_local)
+    assert 1 not in h_a.held and 10 in h_b.held
+
+    # _forward on a non-live booked handle passes keep=handle so it never self-evicts.
+    h_a.held[2] = H._Held([], batch=False, live=False, rows=1, nbytes=200)
+    h_a.priced[2] = 200
+    assert h_a.snapshot_room.book(2, 200, None) == []
+    h_a.snapshot_room.changed({2: 200})
+    h_a.headroom = lambda: 0
+    h_a.dims = (4, None)
+    h_a.adapter = SimpleNamespace(
+        trunk_of=lambda m: m,
+        local_aux=lambda *a: None,
+        layers=lambda _t, x, *_a: (x, {}),
+    )
+    h_a._cluster_spec = lambda _t: SimpleNamespace(hidden_rank=3, carry_roles=())
+    h_a._carry_ranges = lambda *_a: {}
+    h_a._forward_transient = lambda *_a: 0
+    h_a._grow_for = lambda *_a: 100
+    monkeypatch.setattr(H, "_clear_idle_cache", lambda: None)
+    # _admit keeps handle 2, posts B's 300 B snapshot drop asynchronously, and
+    # credits posted_bytes so the forward succeeds without self-eviction.
+    x = mx.zeros((1, 1, 4), dtype=mx.float32)
+    h_a._forward(2, [H.protocol.Tensor.from_mx(x, H.protocol.ROLE_HIDDEN)], 0)
+    assert 2 in h_a.held and h_a.held[2].live is True
+    assert len(h_b.posted) == 1
+    # Execute B's posted drop and verify B's snapshot is gone.
+    h_b.posted[0]()
+    assert 10 not in h_b.held
+
+
+def test_lifespan_teardown_cancelled_during_contended_recheck_lock_still_stops_cluster(monkeypatch):
+    """When shutdown cancels await asyncio.to_thread(_mark_stopping) while
+    _RECHECK_LOCK is held by a reload, lifespan still runs stop_cluster()."""
+    import asyncio
+    import contextlib
+    import importlib
+    import threading
+    from types import SimpleNamespace
+
+    from gmlx.serve.patches import cluster as pc
+
+    app_mod = importlib.import_module("gmlx._vendor.mlx_vlm.server.app")
+    saved_lifespan = app_mod.app.router.lifespan_context
+    saved_state = (pc._CFG, pc._FOLLOW, pc._OFF, pc._LIVE, pc._RECHECK, pc._NODE)
+    stopped: list = []
+    release_lock = threading.Event()
+    lock_held = threading.Event()
+
+    @contextlib.asynccontextmanager
+    async def _noop_lifespan(_app):
+        yield {}
+
+    app_mod.app.router.lifespan_context = _noop_lifespan
+    monkeypatch.setattr(pc, "_enabled", lambda _cfg: True)
+    monkeypatch.setattr(pc, "_start_lifespan", lambda *_a, **_k: None)
+    monkeypatch.setattr(pc, "stop_cluster", lambda: stopped.append(1))
+    cfg = SimpleNamespace(cluster=SimpleNamespace())
+
+    def _hold_lock():
+        with pc._RECHECK_LOCK:
+            lock_held.set()
+            release_lock.wait(5)
+
+    try:
+        pc.prepare_cluster(cfg)
+        pc._NODE = SimpleNamespace(reason=lambda: "test")
+
+        async def _run():
+            cm = app_mod.app.router.lifespan_context(app_mod.app)
+            await cm.__aenter__()
+            t = threading.Thread(target=_hold_lock, daemon=True)
+            t.start()
+            assert lock_held.wait(5)
+            exiting = asyncio.create_task(cm.__aexit__(None, None, None))
+            await asyncio.sleep(0)
+            exiting.cancel()
+            release_lock.set()
+            try:
+                await exiting
+            except asyncio.CancelledError:
+                pass
+            t.join(5)
+
+        asyncio.run(_run())
+        assert stopped == [1]
+    finally:
+        release_lock.set()
+        app_mod.app.router.lifespan_context = saved_lifespan
+        pc._CFG, pc._FOLLOW, pc._OFF, pc._LIVE, pc._RECHECK, pc._NODE = saved_state
+
+
+def test_derive_table_width_join_port_and_serve_session_clears_payload(tmp_path, monkeypatch):
+    """Covers derive_table decode width (Bug #3), cli._join storing the
+    listener's advertised port (Bug #8), and _serve_session dropping payloads
+    before blocking on recv (Bug #10)."""
+    import gc
+    import weakref
+    from types import SimpleNamespace
+
+    from gmlx.cluster import cli, listener as lst_mod, pairing, protocol
+    from gmlx.serve import capacity
+
+    # 3. derive_table uses scale_dense_rows=False (same width as rows=1 transient).
+    monkeypatch.setattr(
+        capacity, "boot_costs",
+        lambda *_a, **_k: ({}, [(None, 1024.0)], 32, True),
+    )
+    monkeypatch.setattr(capacity, "working_set_bytes", lambda: 16 * (1 << 30))
+    monkeypatch.setattr(capacity, "wired_cap_bytes", lambda ws: float(ws) * 0.75)
+    from gmlx.commands import tool_preflight
+    from gmlx import device
+    from gmlx.gen import prefill_decay
+
+    monkeypatch.setattr(tool_preflight, "_shards", lambda p: [p])
+    monkeypatch.setattr(device, "metal_info", lambda: {"max_buffer_length": 0, "resource_limit": 0})
+    monkeypatch.setattr(prefill_decay, "transient_declaration", lambda _cfg: None)
+    f = tmp_path / "m.gguf"
+    f.write_bytes(b"\x00" * 16)
+    seen_scale: list[bool] = []
+    real_tr = capacity._transient_bytes
+
+    def _spy_tr(*a, **kw):
+        seen_scale.append(bool(kw.get("scale_dense_rows", False)))
+        return real_tr(*a, **kw)
+
+    monkeypatch.setattr(capacity, "_transient_bytes", _spy_tr)
+    tbl = capacity.derive_table(str(f), weight_bytes=4e9)
+    assert tbl is not None and seen_scale and not any(seen_scale)
+
+    # 8. cli._join stores theirs["port"] instead of the temporary --port.
+    home = pairing.ClusterHome(tmp_path / "join-home")
+    ccfg = SimpleNamespace(
+        name="beta", port=8790, bind="thunderbolt", discover=False,
+        timeout_s=5.0, forward_timeout_s=5.0, load_queue_timeout_s=5.0,
+        load_timeout_s=5.0,
+    )
+    from gmlx.cluster import link
+
+    monkeypatch.setattr(
+        link, "pair_with",
+        lambda *_a, **_k: (
+            b"\x11" * 32,
+            {"node_id": "a" * 32, "name": "alpha", "port": 8790, "chip": "M4", "ram": 64e9},
+        ),
+    )
+    join_args = SimpleNamespace(host="127.0.0.1", port=8791, code=pairing.new_code(), name=None)
+    assert cli._join(join_args, home, ccfg) == 0
+    assert home.find("alpha").port == 8790
+
+    # 10. _serve_session drops previous request/reply payloads before blocking on recv.
+    class _Obj:
+        pass
+
+    lst = lst_mod.Listener(home, name="beta", port=0)
+    payload_ref: list = []
+
+    class _FakeConn:
+        closed = False
+
+        def __init__(self):
+            self.calls = 0
+
+        def recv(self, **_k):
+            self.calls += 1
+            if self.calls == 1:
+                req = protocol.Frame(op=protocol.Op.PING, seq=1)
+                obj = _Obj()
+                payload_ref.append(weakref.ref(obj))
+                req._payload_lease = obj
+                return req
+            gc.collect()
+            assert payload_ref[0]() is None
+            return protocol.Frame(op=protocol.Op.BYE, seq=2)
+
+        def send(self, _reply, **_k):
+            return None
+
+    sess = SimpleNamespace(conn=_FakeConn(), name="alpha", key=b"\x00" * 32, peer=None, kind="data")
+    lst._unpaired = lambda _s: None
+    lst._dispatch = lambda _s, r: protocol.Frame(op=r.op, seq=r.seq)
+    lst._serve_session(sess)
+    assert sess.conn.calls == 2
