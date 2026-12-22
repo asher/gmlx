@@ -237,8 +237,9 @@ def admit_reserve_bytes(ws_bytes: float, gen=None, *,
         rows = max(1, batch_rows(gen))
         n_caches = max(1, getattr(gen, "_kq_admit_n_caches", 1))
         shed_term = live / (rows * n_caches)
-        measured = max(max_cache + shed_term, step_bytes)
-        return max(1e9, measured) if tight else measured
+        if tight:
+            return max(1e9, max_cache + shed_term)
+        return max(max_cache + shed_term, step_bytes)
     if not tight:
         return step_bytes if gen is not None else 0.0
     return max(2e9, 0.05 * ws_bytes)

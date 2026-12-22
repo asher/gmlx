@@ -50,10 +50,11 @@ GB = 10**9
 
 
 def _v41_q4_costs(overhead_bytes: int = 0) -> LayerCosts:
-    """Synthetic DeepSeek-V4.1-Flash UD-Q4_K_XL costs: 40 layers, ~7.4 GB each."""
+    """Synthetic DeepSeek-V4.1-Flash UD-Q4_K_XL costs: 40 layers, ~7.4 GB each,
+    0.12 GB total KV at 32k tokens (~92 bytes/tok/layer)."""
     return LayerCosts(
         weights=(int(7.4 * GB),) * 40,
-        kv=(((None, 16384),),) * 40,
+        kv=(((None, 92),),) * 40,
         head_bytes=2 * GB,
         overhead_bytes=overhead_bytes,
         step_bytes=(int(1.0 * GB),) * 40,
@@ -114,7 +115,65 @@ def test_v41_q4_phase2_weights_fit_chooses_coordinator_last():
     assert plan.coordinator_index == 1
     assert plan.nodes == ("macbook", "studio")
     assert plan.cuts == (14,)
-    assert plan.fit_ctx is not None and plan.fit_ctx < 32768
+    assert plan.fit_ctx is not None and 0 < plan.fit_ctx < 32768
+
+
+def test_phase2_overhead_uses_tried_context_not_full_ctx():
+    """Phase 2 context search passes the tried context d (not ctx=None) to
+    overhead_for, avoiding both false fit_ctx=0 and worse layout choices."""
+    from gmlx.cluster.placement import _Pricer
+
+    costs_v41 = _v41_q4_costs()
+
+    def ov_v41(offer, *, ctx=None, hold_at_cap=False):
+        eff = 32768 if ctx is None else int(ctx)
+        # Exceeds 108.2 - 103.6 = 4.6 GB slack at full 32k, fits smaller ctx.
+        return int(eff * 200_000)
+
+    costs_v41_ov = LayerCosts(
+        weights=costs_v41.weights, kv=costs_v41.kv,
+        head_bytes=costs_v41.head_bytes, overhead_bytes=0,
+        overhead_for=ov_v41,
+    )
+    offers = [
+        Offer("studio", int(216.0 * GB), local=True),
+        Offer("macbook", int(108.2 * GB)),
+    ]
+    plan = plan_split(costs_v41_ov, _v41_spec(), offers, ctx=32768, width=1)
+    assert plan.kind == KIND_SPLIT and plan.fits
+    # MacBook slack is 4.6 GB, so ~22,500 tokens fit (not 0).
+    assert plan.fit_ctx is not None and 20_000 < plan.fit_ctx < 24_000
+
+    # Direct _Pricer check: hold_at_cap=True with ctx=None still passes self.ctx.
+    seen = []
+
+    def spy_ov(offer, *, ctx=None, hold_at_cap=False):
+        seen.append((ctx, hold_at_cap))
+        return 0
+
+    pr = _Pricer(
+        LayerCosts(weights=(GB,) * 2, kv=((),) * 2, overhead_for=spy_ov),
+        1234, 1, None, "decode", 0.5, 512,
+        weights_only=False, hold_at_cap=True, overcommit=False,
+    )
+    pr.overhead(offers[0])
+    assert seen == [(1234, True)]
+
+    # Layout selection: with buggy ctx=None (20 GB overhead on a), cut 3 gives
+    # fit_ctx=0 so cut 2 (2500) wins. With tried ctx, cut 3 fits 3000 > 2500.
+    spec2 = contract.ClusterSpec(n_layers=4, cuts=(1, 2, 3))
+    w_costs = LayerCosts(
+        weights=(10 * GB,) * 4,
+        kv=(((None, 1_000_000),),) * 4,
+        head_bytes=0,
+        overhead_for=lambda o, *, ctx=None, hold_at_cap=False: (
+            int((10000 if ctx is None else ctx) * (2_000_000 if o.name == "a" else 0))
+        ),
+    )
+    o_layout = [Offer("a", 45 * GB, local=True), Offer("b", 25 * GB)]
+    best = plan_split(w_costs, spec2, o_layout, ctx=10000, width=1, policy="always")
+    assert best.kind == KIND_SPLIT and best.cuts == (3,)
+    assert best.fit_ctx == 3000
 
 
 def test_planner_tie_breaks_coordinator_first_and_allows_pins_at_any_index():
@@ -866,3 +925,36 @@ def test_placement_reason_when_coordinator_not_first_says_most_layers_early():
     assert plan2.kind == KIND_SPLIT and plan2.coordinator_index == 1
     assert "the most layers early" in " ".join(plan2.reasons)
     assert "the most layers on this Mac" not in " ".join(plan2.reasons)
+
+
+def test_split_samples_local_ledger_during_decode(nodes, make_node, monkeypatch):
+    """When a hop precedes the coordinator, local_ledger records prefill and
+    only decode steps 0, 1, 32, ... instead of calling mx.eval on every token."""
+    ref = build("llama")
+    head, sp, parts = _install_positioned(
+        nodes, make_node, monkeypatch, ref, "llama", (2,), coord_idx=1
+    )
+    try:
+        cache = head.make_cache()
+        out = head(mx.array([PROMPT[0]]), cache=cache)
+        mx.eval(out)
+        for step in range(40):
+            tok = head(mx.array([[5 + (step % 7)]]), cache=cache)
+            mx.eval(tok)
+        assert sp.local_ledger is not None
+        assert len(sp.local_ledger.stages("prefill")) == 1
+        assert len(sp.local_ledger.stages("decode")) == 3
+        # A new prefill triggers one post-prefill decode sample even when fewer
+        # than 32 tokens follow (short bench runs).
+        from gmlx.cluster import ledger
+
+        since = ledger.seq()
+        cache2 = head.make_cache()
+        out2 = head(mx.array([PROMPT[0]]), cache=cache2)
+        mx.eval(out2)
+        for step in range(5):
+            tok = head(mx.array([[5 + (step % 7)]]), cache=cache2)
+            mx.eval(tok)
+        assert len(sp.local_ledger.stages("decode", since)) == 1
+    finally:
+        _cleanup(parts)

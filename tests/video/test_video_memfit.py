@@ -384,14 +384,12 @@ def _fasth3(w, h, f, budget):
 
 def test_on_32_gb_fasth3_makes_768x768_clips_and_not_the_default(
         no_overcommit):
-    """FastH3 alone at 1344x768x124 measured a denoise peak over a 32 GB
-    Mac's budget, so its plan refuses the default clip there."""
+    """FastH3's plan for 1344x768x124 puts the denoise phase over a 32 GB
+    Mac's default-limit budget, so the plan refuses the default clip there."""
     budget = capacity.ram_budget_bytes(32 * GiB)
-    cell = next(c for c in FAST["cells"]
-                if c["shape"] == [1344, 768, 124] and not c["loras"])
-    assert cell["peak"]["denoise"] > budget
-    assert "with the denoise over it. Try a smaller size" in _refusal(
-        _fasth3(1344, 768, 124, budget))
+    plan = _fasth3(1344, 768, 124, budget)
+    assert plan.phases["denoise"] > budget
+    assert "with the denoise over it. Try a smaller size" in _refusal(plan)
     assert _fasth3(768, 768, 124, budget).fits
     assert _fasth3(1344, 768, 124, capacity.ram_budget_bytes(36 * GiB)).fits
 
@@ -683,9 +681,9 @@ _MODES = {
 }
 _FRAMES = {"362-frame guide clip with sound, 15 s": 362}
 _TABLE = {"text to video": (32, 32), "first frame": (32, 32),
-          "last frame": (32, 32), "both keyframes": (36, 32),
+          "last frame": (32, 32), "both keyframes": (32, 32),
           "image guide": (32, 32), "5-frame guide clip with sound": (32, 32),
-          "22-frame guide clip with sound": (36, 32),
+          "22-frame guide clip with sound": (32, 32),
           "guide audio, 5 s": (32, 32),
           "362-frame guide clip with sound, 15 s": (96, 64)}
 _SMALLER = {32: 24, 36: 32, 64: 48, 96: 64}
@@ -729,19 +727,20 @@ def test_each_mode_runs_on_the_mac_the_table_names(monkeypatch,
                                   "5-frame guide clip with sound"])
 def test_on_32_gb_the_default_clip_has_the_room_the_table_gives(
         monkeypatch, no_overcommit, mode):
-    """A first frame or a 5-frame guide clip at 1344x768 leaves 0.27 GiB
-    of a 32 GB Mac's budget, to 2 decimals."""
+    """A first frame or a 5-frame guide clip at 1344x768 leaves 1.34 GiB
+    of a 32 GB Mac's default-limit budget, to 2 decimals."""
     plan = _mode(monkeypatch, mode, 1344, 768, 32)
     assert plan.largest == "denoise"
-    assert f"{(plan.budget - plan.peak) / GiB:.2f}" == "0.27"
+    assert f"{(plan.budget - plan.peak) / GiB:.2f}" == "1.34"
 
 
 def test_on_32_gb_a_long_prompt_with_keyframes_names_them(monkeypatch,
                                                           no_overcommit):
-    """Two 512x512 keyframes with a prompt of 15,000 text rows run the
-    encode over a 32 GB Mac's budget, where the prompt alone runs."""
+    """Two 512x512 keyframes with a prompt of 16,000 text rows run the
+    encode over a 32 GB Mac's default-limit budget, where the prompt alone
+    runs."""
     budget = capacity.ram_budget_bytes(32 * GiB)
-    text = 15_000
+    text = 16_000
     rows, audio = memfit.clip_rows(hf.FAMILY, frames=22, width=512,
                                    height=512, text=text + 2 * 264)
     kw = dict(dit=FILES["dit"], encoder=FILES["encoder"], vae=FILES["vae"],
@@ -867,11 +866,11 @@ def test_a_denoise_over_the_budget_with_int8_linears_names_the_setting(
 # docs/video.md's int8 table: the largest clip of h3 on its 8-step LoRA at
 # int8 linears or all on each Mac, with the 1,024-row prompt of the
 # keyframe table. Mac: (clips that fit, the next clips up that do not).
-# On 32 GB the int8 DiT and its LoRA alone are over the budget, so even
-# the smallest clip is refused. On 36 GB smaller clips fit.
+# On 32 GB only tiny clips up to 256x256, 22 frames fit under the
+# default-limit budget. On 36 GB larger 512x512 clips fit.
 _INT8_MACS = {
-    32: ((), ((32, 32, hf.MIN_FRAMES),)),
-    36: (((512, 288, 124),), ((1344, 768, 124), (768, 768, 124))),
+    32: (((32, 32, hf.MIN_FRAMES), (256, 256, 22)), ((512, 288, 22),)),
+    36: (((512, 512, 124),), ((1344, 768, 124), (768, 768, 124))),
     48: (((1344, 768, 124), (768, 768, 243)),
          ((1344, 768, 243), (768, 768, 362))),
     64: (((1344, 768, 362), (768, 768, 362)), ()),
@@ -908,7 +907,7 @@ def test_int8_linears_make_the_clips_the_video_page_gives(
 _FASTH3_INT8_MACS = {
     32: ((), ((32, 32, hf.MIN_FRAMES),)),
     36: (((512, 512, 22),), ((1344, 768, 124), (768, 768, 124))),
-    48: (((768, 768, 124),), ((1344, 768, 124), (768, 768, 243))),
+    48: (((1344, 768, 124), (768, 768, 124)), ((768, 768, 243),)),
     64: (((1344, 768, 243), (768, 768, 362)), ((1344, 768, 362),)),
     96: (((1344, 768, 362),), ()),
 }

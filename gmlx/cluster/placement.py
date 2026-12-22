@@ -396,6 +396,7 @@ class _Pricer:
                  hold_at_cap: bool | None = None) -> int:
         if self.weights_only:
             return 0
+        eff_ctx = self.ctx if ctx is None else ctx
         eff_hold = self.hold_at_cap if hold_at_cap is None else hold_at_cap
         ov_fn = self.costs.overhead_for
         if ov_fn is None:
@@ -403,7 +404,7 @@ class _Pricer:
         if ctx is None and not eff_hold:
             return int(ov_fn(offer))
         try:
-            return int(ov_fn(offer, ctx=ctx, hold_at_cap=eff_hold))
+            return int(ov_fn(offer, ctx=eff_ctx, hold_at_cap=eff_hold))
         except TypeError:
             return int(ov_fn(offer))
 

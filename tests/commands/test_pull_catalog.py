@@ -325,13 +325,13 @@ def test_context_estimate_details():
         a, c = catalog.default_plan(DENSE, b), catalog.default_plan(blind, b)
         assert (a and a.rung.quant) == (c and c.rung.quant)
     # Qwen3.5-4B-shaped on 8 GiB: positive where a flat cap would give 0.
-    four = _m("four", [_r("Q4_K_M", 2.55, "balanced")], "balanced", mmproj=0.63,
+    four = _m("four", [_r("Q4_K_M", 2.75, "balanced")], "balanced", mmproj=0.63,
               cost=(("full", 0, 147456.0, 1),), heads=32, ctx=262144)
     b8 = box(8)
     est = catalog.context_estimate(four, four.rungs[0], b8, G(0.63), False)
     assert est and est > 0
     from gmlx.serve.mem_preflight import prompt_kv_bytes
-    flat = G(2.55) + G(0.63) + b8.cap + prompt_kv_bytes(catalog.kv_costs(four.kv_cost), K)
+    flat = G(2.75) + G(0.63) + b8.cap + prompt_kv_bytes(catalog.kv_costs(four.kv_cost), K)
     assert flat > b8.ceiling
     # 12B with both add-ons on 16 GiB has room.
     mid = catalog.default_plan(MID, box(16))

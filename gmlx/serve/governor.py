@@ -140,6 +140,7 @@ Knobs (all calib values are U5's to tighten):
 
 from __future__ import annotations
 
+from collections import deque
 import enum
 import logging
 import math
@@ -328,6 +329,11 @@ class _GovState:
         # observed per-tick active growth (EMA); clamps claimed rate
         self.obs_delta_ema = 0.0
         self.last_active = None
+        # this model's recent per-tick live cache growth (window decays spikes)
+        self.last_live: float | None = None
+        self.last_live_rows = 0
+        self.last_live_uids: tuple = ()
+        self.step_growth_window: deque[float] = deque(maxlen=16)
         # cached slow samples
         self.reg_bytes = 0.0
         self.reg_sampled_tick = -999
@@ -1583,6 +1589,7 @@ def _fail_largest(gen, st: _GovState, why: str) -> bool:
 # ---------------------------------------------------------------- bands
 
 def _enter(gen, st: _GovState, band: int, ws: float, margin: float) -> None:
+    global _PEAK_HIGH
     if band == st.band:
         return
     up = band > st.band
@@ -1599,6 +1606,7 @@ def _enter(gen, st: _GovState, band: int, ws: float, margin: float) -> None:
             mx.reset_peak_memory()
         except Exception:  # noqa: S110 - peak reset is advisory
             pass
+        _PEAK_HIGH = 0.0
         st.rung_peak = 0.0
         st.rung_tick = st.tick_no
         st.rung_rate_before = None
@@ -1615,6 +1623,17 @@ def _enter(gen, st: _GovState, band: int, ws: float, margin: float) -> None:
         st.refused_until = 0.0
 
 
+_PEAK_HIGH = 0.0
+
+
+def note_peak_reset(peak: float) -> None:
+    """Keep the highest peak seen before an external mx.reset_peak_memory()
+    so yellow demand-rung measurement never observes a spurious drop."""
+    global _PEAK_HIGH
+    if peak > _PEAK_HIGH:
+        _PEAK_HIGH = float(peak)
+
+
 def _measure_rung(gen, st: _GovState) -> None:
     """Escalate the yellow demand ladder only on a measured miss: the
     peak-growth rate over the rung window did not fall."""
@@ -1622,7 +1641,7 @@ def _measure_rung(gen, st: _GovState) -> None:
     if st.tick_no - st.rung_tick < window:
         return
     try:
-        peak = float(mx.get_peak_memory())
+        peak = max(float(mx.get_peak_memory()), _PEAK_HIGH)
     except Exception:
         return
     rate = (peak - st.rung_peak) / max(1, st.tick_no - st.rung_tick)
@@ -1739,6 +1758,16 @@ def _governor_tick(gen) -> None:
     # boundary drops it, as it was before the ask, and so are the peer
     # bytes a shed took until they are back (``_headroom_again``).
     head += dropping() + back
+    from .memory import admit_reserve_bytes, update_kv_rates, walk_changed_batch
+
+    # Refresh this batch's live cache bytes (metadata only, no value sync)
+    # during decode so step_growth_window sees steady-state KV growth without
+    # folding rate estimates or reading process-wide active memory.
+    rows_now = batch_rows(gen)
+    if rows_now > 0:
+        update_kv_rates(gen, fold=False)
+    else:
+        walk_changed_batch(gen)
     _sample_registered(st)
     rate, oneshot = _demand_bytes(gen, st)
     # observation clamp: claimed rate may exceed measured growth by at
@@ -1748,10 +1777,24 @@ def _governor_tick(gen) -> None:
     if st.last_active is not None:
         delta = max(0.0, active - st.last_active)
         st.obs_delta_ema = 0.8 * st.obs_delta_ema + 0.2 * delta
-        if delta > 0:
-            prev_step = float(getattr(gen, "_kq_step_growth_bytes", 0.0) or 0.0)
-            gen._kq_step_growth_bytes = max(prev_step, delta)
     st.last_active = active
+    uids_now = tuple(
+        getattr(getattr(gen, "_generation_batch", None), "uids", None) or ()
+    )
+    if rows_now > 0:
+        cur_live = float(getattr(gen, "_kq_admit_live_bytes", 0.0) or 0.0)
+        if (st.last_live is not None and rows_now == st.last_live_rows
+                and uids_now == st.last_live_uids):
+            st.step_growth_window.append(max(0.0, cur_live - st.last_live))
+        st.last_live = cur_live
+        st.last_live_rows = rows_now
+        st.last_live_uids = uids_now
+        if st.step_growth_window:
+            gen._kq_step_growth_bytes = max(st.step_growth_window)
+    else:
+        st.last_live = None
+        st.last_live_rows = 0
+        st.last_live_uids = ()
     rate = min(rate, max(8.0 * st.obs_delta_ema, 64e6))
     demand = rate + oneshot
     # The headroom counts the tables held in memory as room. Where the
@@ -1767,11 +1810,6 @@ def _governor_tick(gen) -> None:
     # pending one-shot lands
     ttc = max(0.0, head - oneshot) / max(rate, 1.0)
 
-    from .memory import admit_reserve_bytes, walk_changed_batch
-
-    # The live figures the reserve and the shed price read follow the batch
-    # through every join and leave, not only the next projection.
-    walk_changed_batch(gen)
     reserve = admit_reserve_bytes(ws, gen)
     # escalation clock is rate-only: an oversized pending one-shot is
     # the admission gate's problem (it declines), and tight-but-stable
@@ -1925,8 +1963,44 @@ def _governor_tick(gen) -> None:
         return
     st.floor_prev = None
 
-    if red_now and (batch_rows(gen) > 0
-                    or getattr(gen, "_prompt_batch", None) is not None):
+    if red_now and batch_rows(gen) == 0 and getattr(gen, "_prompt_batch", None) is not None:
+        # Never stop a prompt-only batch on an estimate, max_tokens join
+        # projection, or a stale orange_failed from an earlier batch.
+        head_macos, ws_macos = _headroom_and_ws(0.0)
+        if head_macos is not None:
+            head_macos += dropping() + back
+        if head_macos is not None and head_macos <= 0.0:
+            _evict_registered(want=-head_macos if head_macos < 0.0 else 64e6)
+            _clear_cache()
+            head_macos, ws_macos = _headroom_and_ws(0.0)
+            if head_macos is not None:
+                head_macos += dropping() + _shed_pending()
+            if head_macos is not None and head_macos <= 0.0:
+                _enter(gen, st, RED, ws, margin)
+                if not _refusal_backoff(st) and _shed_allowed(st):
+                    pb = gen._prompt_batch
+                    cur_step = (getattr(pb, "_kq_prefill_step_cap", None)
+                                or getattr(pb, "prefill_step_size", None))
+                    min_step = max(1, int(_env_f("GMLX_PREFILL_MIN_STEP", 256)))
+                    if isinstance(cur_step, int) and cur_step > min_step:
+                        nxt = max(min_step, cur_step // 2)
+                        pb._kq_prefill_step_cap = nxt
+                        _STATS["last_action"] = (
+                            f"red prefill shrink {cur_step}->{nxt} "
+                            f"(free {head_macos / 1e9:.2f} GB)"
+                        )
+                    else:
+                        lim = _ceiling_bytes(ws_macos or ws, 0.0)
+                        why = (f"governor red: measured free memory "
+                               f"{head_macos / 1e9:.2f} GB at limit "
+                               f"{lim / 1e9:.2f} GB")
+                        _fail_prefill_batch(gen, st, why)
+                st.orange_failed = False
+                return
+        # Fall through so yellow entry, rung measurement, and green recovery
+        # continue while the prompt prefills.
+        st.orange_failed = False
+    if red_now and batch_rows(gen) > 0:
         _enter(gen, st, RED, ws, margin)
         if not _refusal_backoff(st) and _shed_allowed(st):
             static_red = head - demand < 0.0
@@ -2026,7 +2100,7 @@ def _governor_tick(gen) -> None:
         _enter(gen, st, YELLOW, ws, margin)
         if st.rung_rate_before is None and st.tick_no - st.rung_tick >= 1:
             try:
-                st.rung_peak = float(mx.get_peak_memory())
+                st.rung_peak = max(float(mx.get_peak_memory()), _PEAK_HIGH)
             except Exception:  # noqa: S110 - peak read is advisory; the rung measures without it
                 pass
         _measure_rung(gen, st)

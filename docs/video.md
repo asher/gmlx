@@ -248,9 +248,9 @@ The largest clip each Mac makes:
 
 | Mac memory | `h3` and `h3-fast` | `h3-base` | `fasth3` |
 |------------|--------------------|-----------|----------|
-| 32 GB | 1344x768, 5 s | 1344x768, 5 s, or 768x768 up to 10 s | 768x768, 5 s |
-| 36 GB | 1344x768, 5 s, or 768x768 up to 10 s | 1344x768 up to 10 s, or 768x768 up to 15 s | 1344x768, 5 s |
-| 48 GB | 1344x768 up to 10 s, or 768x768 up to 15 s | 1344x768 up to 15 s | 1344x768, 5 s, or 768x768 up to 15 s |
+| 32 GB | 1344x768, 5 s, or 768x768 up to 10 s | 1344x768, 5 s, or 768x768 up to 10 s | 768x768, 5 s |
+| 36 GB | 1344x768, 5 s, or 768x768 up to 15 s | 1344x768 up to 10 s, or 768x768 up to 15 s | 1344x768, 5 s, or 768x768 up to 10 s |
+| 48 GB | 1344x768 up to 15 s | 1344x768 up to 15 s | 1344x768 up to 10 s, or 768x768 up to 15 s |
 | 64 GB or more | 1344x768 up to 15 s | 1344x768 up to 15 s | 1344x768 up to 15 s |
 
 At [`--int8 linears` or `all`](#faster-clips-with-int8), each model
@@ -259,9 +259,9 @@ downloads:
 
 | Mac memory | `h3` and `h3-fast` at `linears` or `all` | `fasth3` at `linears` |
 |------------|-------------------------------------------|-----------------------|
-| 32 GB | No clip | No clip |
-| 36 GB | None at 768x768 or larger | None at 768x768 or larger |
-| 48 GB | 1344x768, 5 s, or 768x768 up to 10 s | 768x768, 5 s |
+| 32 GB | Up to 256x256, 22 frames | No clip |
+| 36 GB | Up to 512x512, 5 s | None at 768x768 or larger |
+| 48 GB | 1344x768, 5 s, or 768x768 up to 10 s | 1344x768, 5 s |
 | 64 GB | 1344x768 up to 15 s | 1344x768 up to 10 s, or 768x768 up to 15 s |
 | 96 GB or more | 1344x768 up to 15 s | 1344x768 up to 15 s |
 
@@ -274,10 +274,10 @@ images:
 |------|----------|---------|
 | Text alone | 32 GB | 32 GB |
 | A first frame or a last frame | 32 GB | 32 GB |
-| A first frame and a last frame | 36 GB | 32 GB |
+| A first frame and a last frame | 32 GB | 32 GB |
 | An image guide | 32 GB | 32 GB |
 | A 5-frame guide video with its sound | 32 GB | 32 GB |
-| A 22-frame guide video with its sound | 36 GB | 32 GB |
+| A 22-frame guide video with its sound | 32 GB | 32 GB |
 | 5 seconds of guide sound | 32 GB | 32 GB |
 | A 362-frame guide video with its sound, in a 15 second clip | 96 GB | 64 GB |
 

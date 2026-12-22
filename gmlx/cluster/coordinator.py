@@ -49,6 +49,7 @@ _log = logging.getLogger(__name__)
 # The subclasses made for a split, by (base class, role), made once each.
 _CLASSES: dict = {}
 _CLASSES_LOCK = threading.Lock()
+_LOCAL_SAMPLE_EVERY = 32
 
 
 class Split:
@@ -74,6 +75,8 @@ class Split:
             HopLedger(coord.node, self.local_start, self.local_end)
             if self.pre_hops else None
         )
+        self._local_decode_steps = 0
+        self._local_after_prefill = False
         self.closed = False
         # What a decode step reads of the head, in this Mac's layers, and
         # what runs after the close (gmlx.cluster.profile).
@@ -169,12 +172,25 @@ class Split:
         phase = _phase(h)
         for hop, rc in zip(self.pre_hops, pre_remote):
             h, carry = self._run_hop(adapter, trunk, hop, rc, h, carry, phase, row_keys)
-        t0 = time.perf_counter_ns() if self.local_ledger is not None else 0
+        sample_local = False
+        if self.local_ledger is not None:
+            if phase != "decode":
+                sample_local = True
+                self._local_after_prefill = True
+            else:
+                sample_local = (
+                    self._local_decode_steps < 2
+                    or self._local_after_prefill
+                    or self._local_decode_steps % _LOCAL_SAMPLE_EVERY == 0
+                )
+                self._local_after_prefill = False
+                self._local_decode_steps += 1
+        t0 = time.perf_counter_ns() if sample_local else 0
         given = adapter.carry_for(trunk, carry, s, e)
         aux = adapter.local_aux(trunk, h, local, s, e, given)
         h, back = adapter.layers(trunk, h, local, s, e, aux, given)
         carry = adapter.merge_carry(trunk, carry, back, s, e)
-        if self.local_ledger is not None:
+        if sample_local:
             mx.eval(h, *(v for v in carry.values() if isinstance(v, mx.array)))
             t_eval = time.perf_counter_ns()
             self.local_ledger.record(phase, Stage(

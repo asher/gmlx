@@ -1038,7 +1038,7 @@ def test_a_segment_counts_at_what_it_holds_not_its_kv_room(rig):
     tick reads 1 GB coming back, which leaves orange's test standing, and
     orange sheds again."""
     segs = [_peer_segment(rig, f"/peer{i}.gguf", 1, kv_gb=7) for i in range(2)]
-    assert segs[0].footprint == 8 * GB
+    assert segs[0].footprint == 1 * GB
     assert cm.peer_reclaimable_bytes() == 2 * GB
     g, _, failed = _governed(rig, segs, head_gb=26)
     st = gov._state(g)

@@ -1942,7 +1942,7 @@ def test_validate_local_moe_prints_streaming_plan(tmp_path, monkeypatch, capsys)
     assert rc == 0
     assert "  streaming: every-token weights 0.0 GB, routed experts 0.0 GB (1 layers, 8 experts, 2 per token)" in out
     assert "    every-token by group: " in out
-    assert "    this Mac: 64 GB RAM, ceiling 45.6 GB, KV room " in out
+    assert "    this Mac: 64 GB RAM, ceiling 48.0 GB, KV room " in out
     assert "    => the whole file fits in RAM; streaming is optional" in out
 
 
