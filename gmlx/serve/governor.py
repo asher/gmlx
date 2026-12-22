@@ -1758,16 +1758,12 @@ def _governor_tick(gen) -> None:
     # boundary drops it, as it was before the ask, and so are the peer
     # bytes a shed took until they are back (``_headroom_again``).
     head += dropping() + back
-    from .memory import admit_reserve_bytes, update_kv_rates, walk_changed_batch
+    from .memory import admit_reserve_bytes, live_cache_bytes, walk_changed_batch
 
-    # Refresh this batch's live cache bytes (metadata only, no value sync)
-    # during decode so step_growth_window sees steady-state KV growth without
-    # folding rate estimates or reading process-wide active memory.
+    # Walk full rates/live figures only when the batch membership changes,
+    # keeping steady-state decode ticks free of repeated update_kv_rates walks.
+    walk_changed_batch(gen)
     rows_now = batch_rows(gen)
-    if rows_now > 0:
-        update_kv_rates(gen, fold=False)
-    else:
-        walk_changed_batch(gen)
     _sample_registered(st)
     rate, oneshot = _demand_bytes(gen, st)
     # observation clamp: claimed rate may exceed measured growth by at
@@ -1782,7 +1778,7 @@ def _governor_tick(gen) -> None:
         getattr(getattr(gen, "_generation_batch", None), "uids", None) or ()
     )
     if rows_now > 0:
-        cur_live = float(getattr(gen, "_kq_admit_live_bytes", 0.0) or 0.0)
+        cur_live = live_cache_bytes(gen)
         if (st.last_live is not None and rows_now == st.last_live_rows
                 and uids_now == st.last_live_uids):
             st.step_growth_window.append(max(0.0, cur_live - st.last_live))

@@ -659,6 +659,29 @@ def update_kv_rates(gen, fold: bool = True) -> None:
     gen._kq_admit_layer_state = layer_state
 
 
+def live_cache_bytes(gen) -> float:
+    """Live cache bytes held by this generator's active decode batch, read
+    from array metadata and ``admit_bytes`` only (no sync, no rate fold)."""
+    batch = getattr(gen, "_generation_batch", None)
+    pc = getattr(batch, "prompt_cache", None) if batch is not None else None
+    if not pc:
+        return float(getattr(gen, "_kq_admit_live_bytes", 0.0) or 0.0)
+    from .memtrace import _leaf_caches
+
+    total = 0.0
+    for c in _leaf_caches(pc):
+        if getattr(c, "cluster_remote", False):
+            continue
+        acct = getattr(c, "admit_bytes", None)
+        if callable(acct):
+            per_token, depth, row_bytes = acct()
+            total += float(per_token * depth + row_bytes)
+            continue
+        for a in _cache_arrays(c):
+            total += float(a.nbytes)
+    return total
+
+
 def walk_changed_batch(gen) -> None:
     """Walk the batch for its live figures when its rows are not the ones
     the last walk saw: a join or a leave since then, in the batch or in
