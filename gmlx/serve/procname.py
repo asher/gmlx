@@ -504,9 +504,9 @@ def _sign_in_stage(exe: Path, script: bytes | None, info: str | None = None,
     stub, the plist text ``info`` and the trampoline ``script`` when there
     is one; give its executable its own LC_UUID when ``own`` (the cluster's
     plist); sign only the staged copies; and move them into the live bundle
-    only once ``codesign --verify`` passes. A failed sign leaves the live
-    bundle byte for byte as it was. Returns None once signed and swapped,
-    else why not."""
+    only once ``codesign --verify`` and the staged ``gmlx`` import check
+    pass. A failed sign or probe leaves the live bundle byte for byte as it
+    was. Returns None once signed and swapped, else why not."""
     contents = exe.parent.parent
     base = contents.parent.parent
     base.mkdir(parents=True, exist_ok=True)
@@ -856,7 +856,11 @@ def _menubar_bundle(cluster: bool | None, *, trampoline=_UNSET,
         except OSError:
             fresh = False
         sealed = False
-        if not retry and len(last) == 3 and last[0] == key and fresh:
+        use_cache = not retry and len(last) == 3 and last[0] == key and fresh
+        if use_cache and repair and last[1] == "runs":
+            if not (exe.is_file() and signed.exists() and _runs(exe)):
+                use_cache = False
+        if use_cache:
             why = last[2]
             last_runs = last[1] == "runs" and exe.is_file() and signed.exists()
             runs = not require_signed and last_runs

@@ -468,11 +468,12 @@ def test_the_bundle_is_signed_with_the_system_codesign(monkeypatch, tmp_path):
     # bundle checked, then the staged bundle run; the live trampoline is
     # never signed in place.
     codesign_calls = [a for a in signed if a[0] == "/usr/bin/codesign"]
+    assert len(signed) == 4 and signed[:3] == codesign_calls
     assert [a[1] for a in codesign_calls] == ["-s", "-s", "--verify"]
     assert codesign_calls[0][-1].endswith("Contents/MacOS/gmlx-agent")
     assert codesign_calls[0][-1] != tramp
     assert codesign_calls[1][-1].endswith("Contents/MacOS/gmlx")
-    assert signed[-1][1:4] == ["-P", "-c", "import gmlx"]
+    assert signed[3][1:4] == ["-P", "-c", "import gmlx"]
 
 
 def _codesign_verify(exe):
@@ -2495,6 +2496,7 @@ def test_unsigned_stampless_app_from_main_is_not_adopted(monkeypatch, tmp_path, 
     (exe.parent.parent / "Info.plist").write_text(lc.procname._INFO_PLIST)
     st = os.stat(src)
     (lc.procname._app_dir() / "gmlx.app.src").write_text(f"{src} {st.st_size} {st.st_mtime}")
+    assert not lc.procname._verifies(exe)
     tool = tmp_path / "codesign"
     tool.write_text("#!/bin/sh\necho no-sign >&2\nexit 1\n")
     tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
@@ -2518,7 +2520,8 @@ def test_old_trampoline_repairs_broken_app_via_serve_entry(real_stub, tmp_path):
     exe = Path(lc.procname.menubar_bundle(False))
     # Corrupt executable bytes while keeping stamps matching.
     data = bytearray(exe.read_bytes())
-    for i in range(0x4000, min(0x4040, len(data))):
+    start = min(0x4000, max(0, len(data) - 64))
+    for i in range(start, min(start + 64, len(data))):
         data[i] ^= 0xFF
     corrupt = exe.with_name("gmlx.corrupt")
     corrupt.write_bytes(bytes(data))
@@ -2614,6 +2617,57 @@ def test_menubar_foreground_reexecs_through_bundle(monkeypatch, capsys):
         lambda cluster=None, *, retry=False, repair=False: (
             seen.append((retry, repair)) or "/app/gmlx"))
     assert called[0][0]() == "/app/gmlx" and seen == [(True, True)]
+
+    # Stale GMLX_LAUNCHD_REEXEC when not inside gmlx.app refuses instead of
+    # falling through as plain Python.
+    monkeypatch.setenv("GMLX_LAUNCHD_REEXEC", "1")
+    monkeypatch.setattr(lc.procname, "launchd_reexec",
+                        lambda *a, **kw: pytest.fail("must refuse stale reexec flag"))
+    assert mb.cmd_menubar(["--foreground"]) == 1
+    assert "GMLX_LAUNCHD_REEXEC" not in os.environ
+    assert "codesign failed" in capsys.readouterr().err
+
+    # When already running inside gmlx.app, pops GMLX_LAUNCHD_REEXEC cleanly
+    # without calling launchd_reexec.
+    monkeypatch.setenv("GMLX_LAUNCHD_REEXEC", "1")
+    monkeypatch.setattr(lc.procname, "runs_bundle", lambda: True)
+    monkeypatch.setattr(lc.procname, "launchd_reexec",
+                        lambda *a, **kw: pytest.fail("already in bundle"))
+    monkeypatch.setattr(mb, "_MenuBarApp",
+                        lambda *a, **kw: types.SimpleNamespace(run=lambda: 0))
+    monkeypatch.setattr(lc, "write_menubar_run", lambda *a, **kw: None)
+    monkeypatch.setattr(lc, "remove_menubar_run", lambda: None)
+    assert mb.cmd_menubar(["--foreground"]) == 0
+    assert "GMLX_LAUNCHD_REEXEC" not in os.environ
+
+
+def test_repair_rechecks_cached_runs_stamp(monkeypatch, tmp_path, real_stub):
+    """When gmlx.app.unsigned caches 'runs' for a previous signed app and
+    that app later stops running, repair=True (used by auto starts) re-probes
+    and refuses or heals instead of returning the broken binary."""
+    import stat
+    from pathlib import Path
+
+    exe = Path(lc.procname.menubar_bundle(False))
+    tool = tmp_path / "codesign"
+    tool.write_text("#!/bin/sh\necho fail >&2\nexit 1\n")
+    tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(lc.procname, "_CODESIGN", str(tool))
+    monkeypatch.setattr(lc.procname, "_VERIFY_LOGGED", True)
+    # Fail an update sign while the old signed app still runs -> caches 'runs'.
+    assert lc.procname.menubar_bundle(True) == str(exe)
+    stamp = lc.procname._app_dir() / "gmlx.app.unsigned"
+    assert stamp.read_text().splitlines()[1] == "runs"
+    # Break the old signed app on disk.
+    exe.write_text("#!/bin/sh\nexit 1\n")
+    exe.chmod(0o755)
+    # With signing still failing, repair=True must re-probe, refuse, and cache 'fails'.
+    assert lc.procname.menubar_bundle(True, retry=False, repair=True) is None
+    assert stamp.read_text().splitlines()[1] == "fails"
+    # Once signing works again, repair=True rebuilds and heals it.
+    monkeypatch.setattr(lc.procname, "_CODESIGN", "/usr/bin/codesign")
+    assert lc.procname.menubar_bundle(True, retry=False, repair=True) == str(exe)
+    assert _codesign_verify(str(exe)).returncode == 0
 
 
 def test_trampoline_escapes_shell_metacharacters(tmp_path):
@@ -2731,7 +2785,7 @@ def test_trampoline_repairs_broken_app_and_handles_failure(tmp_path):
     bin_ok = write_exec(
         tmp_path / "bin_ok",
         f'#!/bin/sh\nif [ ! -f "{marker}" ]; then exit 1; fi\n'
-        f'if [ "$1" = "-c" ]; then exit 0; fi\n'
+        f'if [ "$1" = "-P" ] && [ "$2" = "-c" ]; then exit 0; fi\n'
         f'echo "BIN:$GMLX_LAUNCHD_REEXEC:$*" > "{out}"\n',
     )
     py_fix = write_exec(

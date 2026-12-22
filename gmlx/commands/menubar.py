@@ -1804,9 +1804,10 @@ def cmd_menubar(argv: list | None = None,
         import gmlx.serve.procname as procname
         if procname.runs_bundle():
             os.environ.pop("GMLX_LAUNCHD_REEXEC", None)
-        elif not procname.launchd_reexec(
-                lambda: procname.menubar_bundle(retry=True, repair=True),
-                ["launch", "menubar", *(argv or ())]):
+        elif (os.environ.pop("GMLX_LAUNCHD_REEXEC", None) is not None
+              or not procname.launchd_reexec(
+                  lambda: procname.menubar_bundle(retry=True, repair=True),
+                  ["launch", "menubar", *(argv or ())])):
             why = procname.bundle_sign_failure() or "signing failed"
             print(f"error: could not start the menu bar: gmlx.app could not be signed ({why})",
                   file=sys.stderr)
