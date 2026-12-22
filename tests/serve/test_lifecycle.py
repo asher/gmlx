@@ -234,8 +234,9 @@ def test_a_child_path_block_gives_its_path_to_the_server_and_the_menu_bar(monkey
         spawned.append(kw["env"]["PATH"])
         return _FakeProc(pid=7777)
     monkeypatch.setattr(lc.procname, "named_python", lambda: None)
-    monkeypatch.setattr(lc.procname, "menubar_bundle",
-                        lambda cluster=None, *, retry=False: "/app/gmlx.app/Contents/MacOS/gmlx")
+    monkeypatch.setattr(
+        lc.procname, "menubar_bundle",
+        lambda cluster=None, *, retry=False, repair=False: "/app/gmlx.app/Contents/MacOS/gmlx")
     monkeypatch.setattr(lc, "menubar_alive", lambda: False)
     monkeypatch.setattr(lc.subprocess, "Popen", fake_popen)
     other = []
@@ -427,6 +428,7 @@ def test_menubar_bundle_relocates_to_app_support(monkeypatch, tmp_path):
     src.write_bytes(b"stub v1")
     monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(src))
     monkeypatch.setattr(lc.procname, "_sign_bundle", lambda exe, script: None)
+    monkeypatch.setattr(lc.procname, "_runs_error", lambda exe: None)
     old = lc.procname._proc_dir() / "gmlx.app" / "Contents" / "MacOS"
     old.mkdir(parents=True)
     (old / "gmlx").write_bytes(b"old copy")
@@ -463,11 +465,14 @@ def test_the_bundle_is_signed_with_the_system_codesign(monkeypatch, tmp_path):
     assert tramp is not None
     assert lc.procname.menubar_bundle() is not None
     # The staged trampoline signed, then the staged bundle, then the staged
-    # bundle checked; the live trampoline is never signed in place.
-    assert [a[1] for a in signed] == ["-s", "-s", "--verify"]
-    assert signed[0][-1].endswith("Contents/MacOS/gmlx-agent") and signed[0][-1] != tramp
-    assert signed[1][-1].endswith("Contents/MacOS/gmlx")
-    assert all(argv[0] == "/usr/bin/codesign" for argv in signed)
+    # bundle checked, then the staged bundle run; the live trampoline is
+    # never signed in place.
+    codesign_calls = [a for a in signed if a[0] == "/usr/bin/codesign"]
+    assert [a[1] for a in codesign_calls] == ["-s", "-s", "--verify"]
+    assert codesign_calls[0][-1].endswith("Contents/MacOS/gmlx-agent")
+    assert codesign_calls[0][-1] != tramp
+    assert codesign_calls[1][-1].endswith("Contents/MacOS/gmlx")
+    assert signed[-1][1:4] == ["-P", "-c", "import gmlx"]
 
 
 def _codesign_verify(exe):
@@ -502,7 +507,7 @@ def test_a_bundle_whose_plist_changed_alone_is_signed_again(monkeypatch, real_st
     assert got.returncode == 0, got.stderr
 
 
-def test_the_bundle_verifies_with_the_service_trampoline_in_it(monkeypatch, real_stub):
+def test_the_bundle_verifies_with_the_service_trampoline_in_it(monkeypatch, tmp_path, real_stub):
     """`gmlx service` names the trampoline in the bundle. With the cluster's
     keys the bundle's one seal holds it, so the bundle verifies with it in,
     and a trampoline that changed, as when the venv's python moved, signs
@@ -512,9 +517,12 @@ def test_the_bundle_verifies_with_the_service_trampoline_in_it(monkeypatch, real
     assert tramp is not None and lc.procname.menubar_bundle() == exe
     got = _codesign_verify(exe)
     assert got.returncode == 0, got.stderr
-    monkeypatch.setattr(lc.procname, "stable_executable", lambda: "/opt/other/python3")
+    other_venv = tmp_path / "other_venv"
+    other_venv.symlink_to(sys.prefix)
+    other_py = other_venv / "bin" / os.path.basename(sys.executable)
+    monkeypatch.setattr(lc.procname, "stable_executable", lambda: str(other_py))
     assert lc.procname.agent_trampoline() == tramp
-    assert 'PY="/opt/other/python3"' in open(tramp).read()
+    assert f'PY="{other_py}"' in open(tramp).read()
     got = _codesign_verify(exe)
     assert got.returncode == 0, got.stderr
 
@@ -527,7 +535,7 @@ def _cdhash(exe):
 
 
 def test_the_menu_bar_from_another_venv_keeps_the_trampoline_and_the_signature(
-        monkeypatch, real_stub):
+        monkeypatch, tmp_path, real_stub):
     """The menu bar writes no trampoline; the service install does. A menu
     bar raised from another venv leaves the service's trampoline, so its
     agents keep their venv, and the signature, so the TCC grants hold.
@@ -542,12 +550,15 @@ def test_the_menu_bar_from_another_venv_keeps_the_trampoline_and_the_signature(
     assert lc.procname.agent_trampoline() == str(script)
     assert _cdhash(exe) == cdhash and _codesign_verify(str(script)).returncode == 0
     body = script.read_text()
-    monkeypatch.setattr(lc.procname, "stable_executable", lambda: "/opt/other/python3")
+    other_venv = tmp_path / "other_venv"
+    other_venv.symlink_to(sys.prefix)
+    other_py = other_venv / "bin" / os.path.basename(sys.executable)
+    monkeypatch.setattr(lc.procname, "stable_executable", lambda: str(other_py))
     assert lc.procname.menubar_bundle() == exe
-    assert script.read_text() == body and 'PY="/opt/other/python3"' not in body
+    assert script.read_text() == body and f'PY="{other_py}"' not in body
     assert _cdhash(exe) == cdhash
     assert lc.procname.agent_trampoline() == str(script)
-    assert 'PY="/opt/other/python3"' in script.read_text()
+    assert f'PY="{other_py}"' in script.read_text()
     assert _cdhash(exe) == cdhash and _codesign_verify(str(script)).returncode == 0
 
 
@@ -571,7 +582,7 @@ def test_a_mac_whose_codesign_does_not_sign_gives_no_bundle(monkeypatch, tmp_pat
     assert lc.procname.agent_trampoline() is None
     assert not lc.procname._bundle_exe().exists()
     why = (f"{tool} is missing" if codesign == "missing"
-           else "it does not verify after signing (no reason given)")
+           else "codesign failed (exit status 1)")
     assert [r.getMessage() for r in caplog.records] == [
         f"the gmlx.app bundle is not signed: {why}; no usable gmlx.app is available"]
 
@@ -632,9 +643,13 @@ def _main_made_bundle(monkeypatch, tmp_path, service=True):
             (exe.parent / "gmlx-agent").write_bytes(script)
         return None
 
+    def only_verify(argv, **kw):
+        if argv[:2] == ["/usr/bin/codesign", "--verify"] or argv[1:4] == ["-P", "-c", "import gmlx"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        pytest.fail(f"ran {argv}")
+
     monkeypatch.setattr(lc.procname, "_sign_in_stage", sign)
-    monkeypatch.setattr(lc.procname.subprocess, "run", lambda *a, **kw: pytest.fail(
-        f"ran {a[0]}"))
+    monkeypatch.setattr(lc.procname.subprocess, "run", only_verify)
     return exe, signs
 
 
@@ -683,14 +698,18 @@ def test_a_service_install_with_no_peer_signs_its_trampoline_alone(monkeypatch, 
         assert lc.procname.menubar_bundle() == str(exe)
     script = Path(exe).parent / "gmlx-agent"
     assert lc.procname.agent_trampoline() == str(script)
-    assert len(ran) == 1 and ran[0][:4] == ["/usr/bin/codesign", "-s", "-", "-f"]
-    assert Path(ran[0][4]).parent == lc.procname._app_dir() and ran[0][4] != str(script)
+    sign_calls = [a for a in ran if a[:2] == ["/usr/bin/codesign", "-s"]]
+    assert len(sign_calls) == 1 and sign_calls[0][:4] == ["/usr/bin/codesign", "-s", "-", "-f"]
+    assert Path(sign_calls[0][4]).parent == lc.procname._app_dir()
+    assert sign_calls[0][4] != str(script)
     assert signs == [] and script.is_file()
-    assert lc.procname.agent_trampoline() == str(script) and len(ran) == 1
+    assert lc.procname.agent_trampoline() == str(script)
+    assert len([a for a in ran if a[:2] == ["/usr/bin/codesign", "-s"]]) == 1
     monkeypatch.setattr(lc.procname, "stable_executable", lambda: "/opt/other/python3")
     assert lc.procname.agent_trampoline() == str(script)
     assert lc.procname.menubar_bundle() == str(exe)
-    assert len(ran) == 2 and signs == [] and exe.read_bytes() == b"stub v1"
+    assert len([a for a in ran if a[:2] == ["/usr/bin/codesign", "-s"]]) == 2
+    assert signs == [] and exe.read_bytes() == b"stub v1"
     assert 'PY="/opt/other/python3"' in script.read_text()
 
 
@@ -1032,7 +1051,7 @@ def test_a_launch_never_finds_a_patched_executable_awaiting_its_signature(monkey
     monkeypatch.setattr(lc.procname, "_VERIFY_LOGGED", True)
     assert lc.procname.menubar_bundle() is None
     seen = log.read_text().splitlines()
-    assert seen[0::2] == ["absent", "absent"] and not any(str(exe) in argv for argv in seen[1::2])
+    assert seen[0::2] == ["absent"] and not any(str(exe) in argv for argv in seen[1::2])
     assert not exe.exists()
     assert not list(base.glob("gmlx.app.stage.*"))
     # The system's codesign signs, and the signed copy takes the live path.
@@ -1287,6 +1306,7 @@ def test_a_failed_copy_from_another_python_leaves_an_earlier_signature(monkeypat
     assert not (app / "gmlx.app.unsigned").exists()
     monkeypatch.setattr(lc.procname.shutil, "copyfile", copyfile)
     monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(py))
+    monkeypatch.setattr(lc.procname, "_verifies", lambda exe: True)
     assert lc.procname.menubar_bundle() == str(exe)
     assert signs == [False] and exe.read_bytes() == b"stub v1"
     assert lc.procname.bundle_sign_failure() is None
@@ -1306,6 +1326,7 @@ def test_an_interrupt_mid_swap_keeps_the_sign_mark(monkeypatch, tmp_path):
     monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(other))
     monkeypatch.setattr(lc.procname, "_sign_in_stage", real_sign)
     monkeypatch.setattr(lc.procname, "_sign_bundle", lambda *a, **kw: None)
+    monkeypatch.setattr(lc.procname, "_runs_error", lambda exe: None)
     replace = os.replace
 
     def mid_swap(src, dst):
@@ -2004,8 +2025,9 @@ def test_start_menubar_spawns_foreground_child(monkeypatch):
         return _FakeProc(pid=7777)
 
     monkeypatch.setattr(lc, "menubar_alive", lambda: False)
-    monkeypatch.setattr(lc.procname, "menubar_bundle",
-                        lambda cluster=None, *, retry=False: "/app/gmlx.app/Contents/MacOS/gmlx")
+    monkeypatch.setattr(
+        lc.procname, "menubar_bundle",
+        lambda cluster=None, *, retry=False, repair=False: "/app/gmlx.app/Contents/MacOS/gmlx")
     monkeypatch.setattr(lc.subprocess, "Popen", fake_popen)
     rc = lc.start_menubar(extra=["--interval", "9"])
     assert rc == 0
@@ -2039,8 +2061,9 @@ def test_start_menubar_is_global_singleton(monkeypatch):
         spawns["n"] += 1
         return _FakeProc(pid=5555)
 
-    monkeypatch.setattr(lc.procname, "menubar_bundle",
-                        lambda cluster=None, *, retry=False: "/app/gmlx.app/Contents/MacOS/gmlx")
+    monkeypatch.setattr(
+        lc.procname, "menubar_bundle",
+        lambda cluster=None, *, retry=False, repair=False: "/app/gmlx.app/Contents/MacOS/gmlx")
     monkeypatch.setattr(lc.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(lc, "pid_alive", lambda pid: True)
     monkeypatch.setattr(
@@ -2353,7 +2376,7 @@ def test_agent_trampoline_execs_bundle_binary_first(monkeypatch, tmp_path):
     assert body.index('exec "$BIN"') < body.index('exec "$PY"')
     assert f'PY="{os.path.abspath(sys.executable)}"' in body
     assert 'export PYTHONEXECUTABLE="$PY"' in body      # before the probe
-    assert body.index("PYTHONEXECUTABLE") < body.index('if "$BIN" -c ""')
+    assert body.index("PYTHONEXECUTABLE") < body.index('if "$BIN" -P -c "import gmlx"')
     assert 'export GMLX_LAUNCHD_REEXEC=1' in body      # happy path: no re-exec
     assert 'exec "$PY" -P -m gmlx "$@"' in body        # headless cluster-off fallback
     assert 'GMLX_CLUSTER=0' in body and 'exit 0' in body
@@ -2414,6 +2437,185 @@ def test_stale_trampoline_error_clears_after_success(monkeypatch, tmp_path):
     assert lc.procname.bundle_sign_failure() is None
 
 
+def test_codesign_stderr_is_reported_even_when_verify_would_pass(monkeypatch, tmp_path,
+                                                                real_stub):
+    """If a codesign -s call fails, its own stderr is reported instead of
+    being discarded in favor of codesign --verify."""
+    import stat
+
+    tool = tmp_path / "codesign"
+    tool.write_text("#!/bin/sh\n"
+                    'if [ "$1" = "-s" ]; then echo "custom signing error" >&2; exit 1; fi\n'
+                    "exit 0\n")
+    tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(lc.procname, "_CODESIGN", str(tool))
+    monkeypatch.setattr(lc.procname, "_VERIFY_LOGGED", True)
+    assert lc.procname.menubar_bundle() is None
+    assert lc.procname.bundle_sign_failure() == "codesign failed (custom signing error)"
+
+
+def test_signed_app_that_does_not_run_never_replaces_working_app(monkeypatch, tmp_path,
+                                                                 real_stub):
+    """A staged bundle that signs and verifies yet fails to import gmlx
+    leaves the previously working signed bundle untouched."""
+    import stat
+    from pathlib import Path
+
+    exe = lc.procname.menubar_bundle()
+    assert exe is not None
+    app = Path(exe).parent.parent.parent
+    before = {str(p.relative_to(app)): p.read_bytes()
+              for p in sorted(app.rglob("*")) if p.is_file()}
+    bad_stub = tmp_path / "bad_stub"
+    bad_stub.write_text("#!/bin/sh\nexit 3\n")
+    bad_stub.chmod(bad_stub.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(bad_stub))
+    monkeypatch.setattr(lc.procname, "_VERIFY_LOGGED", True)
+    assert lc.procname.menubar_bundle(retry=True) == exe
+    after = {str(p.relative_to(app)): p.read_bytes()
+             for p in sorted(app.rglob("*")) if p.is_file()}
+    assert after == before
+    assert _codesign_verify(exe).returncode == 0
+    why = lc.procname.bundle_sign_failure() or ""
+    assert "the signed copy does not run" in why and "exit status 3" in why
+
+
+def test_unsigned_stampless_app_from_main_is_not_adopted(monkeypatch, tmp_path, real_stub):
+    """An app left without signed/unsigned stamps by an older gmlx is
+    adopted only if codesign --verify passes, never if it is unsigned."""
+    import shutil
+    import stat
+
+    exe = lc.procname._bundle_exe()
+    exe.parent.mkdir(parents=True)
+    src = lc.procname._stub_path()
+    shutil.copyfile(src, exe)
+    exe.chmod(0o755)
+    lc.procname._link_runtime_lib(exe, src)
+    (exe.parent.parent / "Info.plist").write_text(lc.procname._INFO_PLIST)
+    st = os.stat(src)
+    (lc.procname._app_dir() / "gmlx.app.src").write_text(f"{src} {st.st_size} {st.st_mtime}")
+    tool = tmp_path / "codesign"
+    tool.write_text("#!/bin/sh\necho no-sign >&2\nexit 1\n")
+    tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(lc.procname, "_CODESIGN", str(tool))
+    monkeypatch.setattr(lc.procname, "_VERIFY_LOGGED", True)
+    assert lc.procname.menubar_bundle(retry=True) is None
+    assert not (lc.procname._app_dir() / "gmlx.app.signed").exists()
+    monkeypatch.setattr(lc.procname, "_CODESIGN", "/usr/bin/codesign")
+    got = lc.procname.menubar_bundle(retry=True)
+    assert got == str(exe)
+    assert _codesign_verify(got).returncode == 0
+    assert lc.procname.bundle_sign_failure() is None
+
+
+def test_old_trampoline_repairs_broken_app_via_serve_entry(real_stub, tmp_path):
+    """Main's trampoline falls back directly to Python without repairing;
+    serve --launchd must pass repair=True so a broken app under matching
+    stamps is rebuilt instead of dying with signal 9."""
+    from pathlib import Path
+
+    exe = Path(lc.procname.menubar_bundle(False))
+    # Corrupt executable bytes while keeping stamps matching.
+    data = bytearray(exe.read_bytes())
+    for i in range(0x4000, min(0x4040, len(data))):
+        data[i] ^= 0xFF
+    corrupt = exe.with_name("gmlx.corrupt")
+    corrupt.write_bytes(bytes(data))
+    corrupt.chmod(0o755)
+    os.replace(corrupt, exe)
+    old_tramp = tmp_path / "old-agent"
+    old_tramp.write_text(
+        '#!/bin/sh\n'
+        f'BIN="{lc.procname._sh_dq(str(exe))}"\n'
+        f'PY="{lc.procname._sh_dq(lc.procname.stable_executable())}"\n'
+        'export PYTHONEXECUTABLE="$PY"\n'
+        'if "$BIN" -c "" 2>/dev/null; then\n'
+        '    export GMLX_LAUNCHD_REEXEC=1\n'
+        '    exec "$BIN" -P -m gmlx "$@"\n'
+        'fi\n'
+        'exec "$PY" -P -m gmlx "$@"\n')
+    old_tramp.chmod(0o755)
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = root
+    missing = tmp_path / "nonexistent.yaml"
+    r = subprocess.run(
+        [str(old_tramp), "serve", "--config", str(missing), "--host", "127.0.0.1",
+         "--port", "18999", "--foreground", "--launchd"],
+        env=env, capture_output=True, text=True, timeout=120, check=False)
+    assert r.returncode == 2, f"rc={r.returncode} stderr={r.stderr}"
+    assert "no such file" in r.stderr
+    assert _codesign_verify(str(exe)).returncode == 0
+
+
+def test_app_from_another_python_version_fails_probe_and_rebuilds(monkeypatch, tmp_path):
+    """An app that exits 0 on -c '' yet cannot import gmlx (e.g. built from
+    another Python minor version) must fail _runs and trigger trampoline repair."""
+    import stat
+
+    wrong_py = tmp_path / "wrong_py"
+    wrong_py.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = "-c" ]; then exit 0; fi\n'
+        'if [ "$1" = "-P" ] && [ "$2" = "-c" ]; then '
+        'echo "ModuleNotFoundError: No module named \'gmlx\'" >&2; exit 1; fi\n'
+        'exit 99\n')
+    wrong_py.chmod(wrong_py.stat().st_mode | stat.S_IXUSR)
+    assert lc.procname._runs(wrong_py) is False
+    # Trampoline repairs wrong_py instead of exec'ing it.
+    marker = tmp_path / "rebuilt"
+    out = tmp_path / "out.txt"
+    bin_swapped = tmp_path / "bin_swapped"
+    bin_swapped.write_text(
+        '#!/bin/sh\n'
+        f'if [ ! -f "{marker}" ]; then '
+        'if [ "$1" = "-c" ]; then exit 0; fi; exit 1; fi\n'
+        f'if [ "$1" = "-P" ] && [ "$2" = "-c" ]; then exit 0; fi\n'
+        f'echo "REBUILT:$*" > "{out}"\n')
+    bin_swapped.chmod(bin_swapped.stat().st_mode | stat.S_IXUSR)
+    py_fix = tmp_path / "py_fix"
+    py_fix.write_text(f'#!/bin/sh\ntouch "{marker}"\nexit 0\n')
+    py_fix.chmod(py_fix.stat().st_mode | stat.S_IXUSR)
+    tramp = tmp_path / "tramp"
+    tramp.write_text(lc.procname._trampoline_body(str(bin_swapped)).replace(
+        f'PY="{lc.procname._sh_dq(lc.procname.stable_executable())}"',
+        f'PY="{lc.procname._sh_dq(str(py_fix))}"'))
+    tramp.chmod(tramp.stat().st_mode | stat.S_IXUSR)
+    r = subprocess.run([str(tramp), "--version"], capture_output=True, text=True, check=False)
+    assert r.returncode == 0
+    assert out.read_text().strip() == "REBUILT:-P -m gmlx --version"
+
+
+def test_menubar_foreground_reexecs_through_bundle(monkeypatch, capsys):
+    """gmlx launch menubar --foreground (without --launchd) re-execs through
+    gmlx.app with retry=True, repair=True and refuses to run as plain Python."""
+    import types
+    import gmlx.commands.menubar as mb
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "rumps", types.SimpleNamespace())
+    monkeypatch.setattr(lc, "menubar_alive", lambda **kw: False)
+    monkeypatch.setattr(lc.procname, "runs_bundle", lambda: False)
+    monkeypatch.setattr(lc.procname, "bundle_sign_failure", lambda: "codesign failed")
+    called = []
+
+    def fake_reexec(refresh, tail):
+        called.append((refresh, tail))
+        return False
+
+    monkeypatch.setattr(lc.procname, "launchd_reexec", fake_reexec)
+    assert mb.cmd_menubar(["--foreground"]) == 1
+    assert "codesign failed" in capsys.readouterr().err
+    assert len(called) == 1 and called[0][1] == ["launch", "menubar", "--foreground"]
+    seen = []
+    monkeypatch.setattr(
+        lc.procname, "menubar_bundle",
+        lambda cluster=None, *, retry=False, repair=False: (
+            seen.append((retry, repair)) or "/app/gmlx"))
+    assert called[0][0]() == "/app/gmlx" and seen == [(True, True)]
+
+
 def test_trampoline_escapes_shell_metacharacters(tmp_path):
     """Paths containing $, quotes, backslashes, or backticks stay literal
     inside the generated trampoline script."""
@@ -2458,8 +2660,8 @@ def test_no_usable_app_refuses_menubar_and_retries_only_when_manual(monkeypatch,
     Only manual starts pass retry=True; automatic starts respect _RETRY_S."""
     retries = []
 
-    def fake_bundle(cluster=None, *, retry=False):
-        retries.append(retry)
+    def fake_bundle(cluster=None, *, retry=False, repair=False):
+        retries.append((retry, repair))
         return None if len(retries) == 1 else "/app/gmlx.app/Contents/MacOS/gmlx"
 
     monkeypatch.setattr(lc, "menubar_alive", lambda: False)
@@ -2469,10 +2671,10 @@ def test_no_usable_app_refuses_menubar_and_retries_only_when_manual(monkeypatch,
     monkeypatch.setattr(lc.subprocess, "Popen",
                         lambda argv, **kw: spawned.append(argv) or _FakeProc(pid=888))
     assert lc.start_menubar(auto=True) == 1
-    assert spawned == [] and retries == [False]
+    assert spawned == [] and retries == [(False, True)]
     assert "codesign failed" in capsys.readouterr().err
     assert lc.start_menubar(auto=False) == 0
-    assert retries == [False, True] and len(spawned) == 1
+    assert retries == [(False, True), (True, True)] and len(spawned) == 1
 
 
 @pytest.mark.parametrize("headless", [True, False])
@@ -2621,9 +2823,11 @@ def test_launchd_server_and_menubar_when_app_unavailable(monkeypatch, tmp_path, 
                                "--print-config"]) == 0
         assert len(called) == 1
         retries = []
-        monkeypatch.setattr(lc.procname, "menubar_bundle",
-                            lambda cluster=None, *, retry=False: retries.append(retry) or "/app/gmlx")
-        assert called[0]() == "/app/gmlx" and retries == [True]
+        monkeypatch.setattr(
+            lc.procname, "menubar_bundle",
+            lambda cluster=None, *, retry=False, repair=False: (
+                retries.append((retry, repair)) or "/app/gmlx"))
+        assert called[0]() == "/app/gmlx" and retries == [(True, True)]
     finally:
         os.environ.pop("GMLX_CLUSTER", None)
         os.environ.pop("GMLX_CLUSTER_OFF_REASON", None)
@@ -3012,8 +3216,9 @@ def test_menubar_run_auto_flag_round_trip():
 
 def test_start_menubar_auto_flag_reaches_child_argv(monkeypatch):
     monkeypatch.setattr(lc, "menubar_alive", lambda: False)
-    monkeypatch.setattr(lc.procname, "menubar_bundle",
-                        lambda cluster=None, *, retry=False: "/app/gmlx.app/Contents/MacOS/gmlx")
+    monkeypatch.setattr(
+        lc.procname, "menubar_bundle",
+        lambda cluster=None, *, retry=False, repair=False: "/app/gmlx.app/Contents/MacOS/gmlx")
     spawned = []
 
     def fake_popen(argv, **kw):

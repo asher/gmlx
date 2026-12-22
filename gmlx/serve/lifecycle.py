@@ -1081,7 +1081,7 @@ def start_menubar(*, extra: list | None = None, auto: bool = False,
         return 0
     # The gmlx.app-bundled stub makes the notification-permission prompt (and
     # ps / Activity Monitor) read "gmlx" instead of "Python".
-    exe = procname.menubar_bundle(cluster, retry=not auto)
+    exe = procname.menubar_bundle(cluster, retry=not auto, repair=True)
     if exe is None:
         why = procname.bundle_sign_failure() or "signing failed"
         print(f"error: could not start the menu bar: gmlx.app could not be signed ({why})",

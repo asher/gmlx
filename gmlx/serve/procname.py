@@ -457,10 +457,16 @@ def _sign_bundle(exe: Path, scripts: list[Path]) -> str | None:
         # so this never touches the exe's TCC-keyed CDHash.
         for argv in [[_CODESIGN, "-s", "-", "-f", str(s)] for s in scripts] + [
                 [_CODESIGN, "-s", "-", "-f", "--identifier", BUNDLE_ID, str(exe)]]:
-            subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=_CODESIGN_TIMEOUT, check=False)
+            signed = subprocess.run(argv, capture_output=True, text=True,
+                                    errors="replace", timeout=_CODESIGN_TIMEOUT,
+                                    check=False)
+            if signed.returncode != 0:
+                why = (" ".join((signed.stderr or signed.stdout or "").split())
+                       or f"exit status {signed.returncode}")
+                return f"codesign failed ({why})"
         done = subprocess.run([_CODESIGN, "--verify", str(exe)], capture_output=True,
-                              text=True, timeout=_CODESIGN_TIMEOUT, check=False)
+                              text=True, errors="replace",
+                              timeout=_CODESIGN_TIMEOUT, check=False)
     except FileNotFoundError:
         return f"{_CODESIGN} is missing"
     except subprocess.TimeoutExpired:
@@ -531,6 +537,9 @@ def _sign_in_stage(exe: Path, script: bytes | None, info: str | None = None,
         why = _sign_bundle(bin_, [tramp] if tramp is not None else [])
         if why is not None:
             return why
+        run_why = _runs_error(bin_)
+        if run_why is not None:
+            return f"the signed copy does not run ({run_why})"
         # Mark and clear the old signed stamp before mutating the live
         # bundle so a crash mid-swap forces a rebuild on every retry.
         _atomic_write(unsigned, "")
@@ -590,25 +599,43 @@ def _sign_script_staged(script: Path, body: bytes) -> str | None:
         tmp.unlink(missing_ok=True)
 
 
-def _runs(exe: Path) -> bool:
-    """Whether ``exe`` starts and exits 0 on an empty program, as a child
-    with :func:`child_env`. Logs exit status or signal on failure."""
+def _verifies(exe: Path) -> bool:
+    """Whether ``exe`` carries a valid code signature according to codesign."""
     try:
-        done = subprocess.run([str(exe), "-c", ""], env=child_env(), stdin=subprocess.DEVNULL,
+        return subprocess.run(
+            [_CODESIGN, "--verify", str(exe)],
+            capture_output=True, timeout=_CODESIGN_TIMEOUT, check=False,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _runs_error(exe: Path) -> str | None:
+    """Run ``exe -P -c 'import gmlx'`` under :func:`child_env`. Returns None
+    when it exits 0, else a short reason that is also logged."""
+    try:
+        done = subprocess.run([str(exe), "-P", "-c", "import gmlx"],
+                              env=child_env(), stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                               text=True, errors="replace", timeout=60, check=False)
     except (OSError, subprocess.SubprocessError) as e:
         _log.warning("%s did not run: %s", exe, e)
-        return False
+        return str(e)
     if done.returncode == 0:
-        return True
+        return None
     rc = done.returncode
     status = f"signal {-rc}" if rc < 0 else f"exit status {rc}"
     err = " ".join((done.stderr or "").split())
     if len(err) > 200:
         err = err[:200] + "..."
-    _log.warning("%s did not run (%s)%s", exe, status, f": {err}" if err else "")
-    return False
+    detail = f"{status}: {err}" if err else status
+    _log.warning("%s did not run (%s)", exe, detail)
+    return detail
+
+
+def _runs(exe: Path) -> bool:
+    """Whether ``exe`` imports gmlx under :func:`child_env` and exits 0."""
+    return _runs_error(exe) is None
 
 
 def _sh_dq(value: str) -> str:
@@ -628,7 +655,7 @@ def _trampoline_body(exe: str) -> str:
         f'BIN="{_sh_dq(exe)}"\n'
         f'PY="{_sh_dq(py)}"\n'
         'export PYTHONEXECUTABLE="$PY"\n'
-        'if "$BIN" -c "" 2>/dev/null; then\n'
+        'if "$BIN" -P -c "import gmlx" 2>/dev/null; then\n'
         '    export GMLX_LAUNCHD_REEXEC=1\n'
         '    exec "$BIN" -P -m gmlx "$@"\n'
         'fi\n'
@@ -637,7 +664,7 @@ def _trampoline_body(exe: str) -> str:
         'why = p.bundle_sign_failure() or \'signing failed\' if not ok else \'\'; '
         'print(\' \'.join(why.split())); '
         'raise SystemExit(0 if ok else 1)")\n'
-        'if [ $? -eq 0 ] && "$BIN" -c "" 2>/dev/null; then\n'
+        'if [ $? -eq 0 ] && "$BIN" -P -c "import gmlx" 2>/dev/null; then\n'
         '    export GMLX_LAUNCHD_REEXEC=1\n'
         '    exec "$BIN" -P -m gmlx "$@"\n'
         'fi\n'
@@ -808,7 +835,8 @@ def _menubar_bundle(cluster: bool | None, *, trampoline=_UNSET,
         except OSError:
             same = False
         if (not same and src_same and not lan and on_disk == info
-                and not signed.exists() and not unsigned_exists):
+                and not signed.exists() and not unsigned_exists
+                and _verifies(exe)):
             # Signed by a gmlx that kept no stamp, under this plist and
             # this stub: a new signature would only ask for its grants again.
             _atomic_write(src, src_stamp)
@@ -917,7 +945,8 @@ def agent_trampoline(cluster: bool | None = None) -> str | None:
     # A service install requires a signed bundle and retries immediately,
     # leaving any existing bundle and trampoline untouched on failure.
     exe_path, sealed = _menubar_bundle(cluster, trampoline=body,
-                                       require_signed=True, retry=True)
+                                       require_signed=True, retry=True,
+                                       repair=True)
     if exe_path is None:
         return None
     if not same and not sealed:

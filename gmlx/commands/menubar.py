@@ -1731,8 +1731,9 @@ def cmd_menubar(argv: list | None = None,
         # launchd-parented: re-exec through the (just refreshed) app bundle
         # so ps and TCC prompts read "gmlx" - see procname.launchd_reexec.
         import gmlx.serve.procname as procname
-        if not procname.launchd_reexec(lambda: procname.menubar_bundle(retry=True),
-                                       ["launch", "menubar", *(argv or ())]):
+        if not procname.launchd_reexec(
+                lambda: procname.menubar_bundle(retry=True, repair=True),
+                ["launch", "menubar", *(argv or ())]):
             why = procname.bundle_sign_failure() or "signing failed"
             print(f"error: gmlx.app could not run ({why}); menu bar agent exiting",
                   file=sys.stderr)
@@ -1799,6 +1800,17 @@ def cmd_menubar(argv: list | None = None,
         print("error: a menu bar is already running - stop it first "
               "(gmlx launch menubar --stop)", file=sys.stderr)
         return 1
+    if sys.platform == "darwin" and not a.launchd:
+        import gmlx.serve.procname as procname
+        if procname.runs_bundle():
+            os.environ.pop("GMLX_LAUNCHD_REEXEC", None)
+        elif not procname.launchd_reexec(
+                lambda: procname.menubar_bundle(retry=True, repair=True),
+                ["launch", "menubar", *(argv or ())]):
+            why = procname.bundle_sign_failure() or "signing failed"
+            print(f"error: could not start the menu bar: gmlx.app could not be signed ({why})",
+                  file=sys.stderr)
+            return 1
     lifecycle.write_menubar_run(os.getpid(), auto=a.auto_raised)
     if a.launchd:
         # First bar of this login starts the recorded server (off the GUI

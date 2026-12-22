@@ -427,11 +427,11 @@ once the cluster runs on this Mac by `gmlx.cluster.enabled` (a peer
 paired or `cluster.enabled` true, and `GMLX_CLUSTER` not 0, the callers
 that read a config passing its `cluster.enabled`), and stay once the
 plist on disk has the keys, decided from the plist and not from the
-pairing store, so the bundle is signed for them once. A bundle with no
-signed stamp, no unsigned stamp and the plist without the keys, as a
-gmlx before the cluster signed it, takes the stamp without signing when
-its stub is unchanged, so a Mac with no peer keeps its signature and its
-TCC grants. The launchd
+pairing store, so the bundle is signed for them once. A bundle with no signed stamp, no unsigned stamp and the plist without
+the keys, as a gmlx before the cluster signed it, takes the stamp
+without signing only when its stub is unchanged and `codesign --verify`
+passes, so a Mac with no peer keeps a valid signature and its TCC grants
+without adopting an unsigned copy. The launchd
 agents' trampoline, `Contents/MacOS/gmlx-agent`, is written only by the
 service install and its reinstall (`agent_trampoline`), with the
 interpreter of the venv that installs it. `menubar_bundle`, which every
@@ -447,7 +447,8 @@ rebuilds the bundle in a `gmlx.app.stage.*` folder beside it from the
 stub, the plist and the trampoline's text. When the plist has the
 cluster's keys, it patches the staged executable's UUID. It signs only
 the staged trampoline and staged bundle, verifies with
-`codesign --verify`, writes an empty `gmlx.app.unsigned` marker, and
+`codesign --verify`, runs the staged binary with `-P -c "import gmlx"`,
+writes an empty `gmlx.app.unsigned` marker, and
 only then moves the trampoline, seal, plist, runtime-lib link and
 executable into the live bundle, after removing `gmlx.app.signed`. A
 failed sign leaves the live bundle byte for byte as it was. The next

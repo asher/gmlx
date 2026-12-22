@@ -2730,8 +2730,9 @@ def _cmd_serve(argv: list, prog: str = "gmlx serve") -> int:
         if cluster.off_by_env() and os.environ.get("GMLX_CLUSTER_OFF_REASON"):
             print(f"warning: cluster is off: {os.environ['GMLX_CLUSTER_OFF_REASON']}",
                   file=sys.stderr)
-        elif not procname.launchd_reexec(lambda: procname.menubar_bundle(retry=True),
-                                         ["serve", *argv]):
+        elif not procname.launchd_reexec(
+                lambda: procname.menubar_bundle(retry=True, repair=True),
+                ["serve", *argv]):
             why = procname.bundle_sign_failure() or "signing failed"
             os.environ["GMLX_CLUSTER"] = "0"
             os.environ["GMLX_CLUSTER_OFF_REASON"] = f"gmlx.app could not run ({why})"
