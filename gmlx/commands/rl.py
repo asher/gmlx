@@ -20,6 +20,7 @@ from gmlx.tune.rl_preflight import RLMemoryRefused
 from gmlx.tune.rl_reward import (
     RewardItemError,
     RewardWorkerError,
+    has_active_workers,
     kill_active_workers_now,
     load_dpo_pairs_jsonl,
     load_prompts_jsonl,
@@ -157,7 +158,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="N",
         help=(
             "Number of RL training steps "
-            "(default: 100 for rollouts, 20 for offline --dpo-data)."
+            "(default: 100 for rollouts, 1 epoch for offline --dpo-data)."
         ),
     )
     p.add_argument(
@@ -677,10 +678,12 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
         nonlocal stop_requested
         if not stop_requested:
             stop_requested = True
+            if not has_active_workers():
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
             try:
                 os.write(
                     2,
-                    b"\nstopping after current step (press Ctrl-C again to abort immediately)\n",
+                    b"\nstopping after current step (press Ctrl-C again to abort)\n",
                 )
             except OSError:
                 pass

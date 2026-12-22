@@ -599,25 +599,23 @@ def test_cli_help_validation_and_double_sigint(tmp_path, monkeypatch, capsys):
 
     killed = []
     reraised = []
+    monkeypatch.setattr(rl_cli, "has_active_workers", lambda: False)
     monkeypatch.setattr(rl_cli, "kill_active_workers_now", lambda: killed.append(True))
     monkeypatch.setattr(rl_cli.os, "kill", lambda pid, sig: reraised.append((pid, sig)))
 
-    def fake_train(_m, *, should_stop, out_path, **_kw):
+    def fake_train_no_worker(_m, *, should_stop, out_path, **_kw):
         assert should_stop() is False
         first_handler = handlers["cur"]
         assert callable(first_handler)
         first_handler(signal.SIGINT, None)
         assert should_stop() is True
-        # First Ctrl-C keeps handler installed so a second Ctrl-C kills workers.
-        assert handlers["cur"] is first_handler
-        first_handler(signal.SIGINT, None)
-        assert killed == [True]
+        # Without a worker, restore SIG_DFL immediately on the first Ctrl-C.
         assert handlers["cur"] == signal.SIG_DFL
-        assert reraised and reraised[-1][1] == signal.SIGINT
+        assert killed == []
         captured_stop.append(should_stop())
         return out_path, 4
 
-    monkeypatch.setattr(rl_cli, "train_rl", fake_train)
+    monkeypatch.setattr(rl_cli, "train_rl", fake_train_no_worker)
     rc2 = rl_cli.cmd_rl([
         "dummy.gguf", "--prompts", str(pfile), "--reward", "x:y",
         "--adapter-out", out_gguf, "--no-ckpt",
@@ -627,11 +625,36 @@ def test_cli_help_validation_and_double_sigint(tmp_path, monkeypatch, capsys):
     assert any(fd == 2 and b"press Ctrl-C again" in msg for fd, msg in written)
     assert handlers["cur"] == orig_sig
 
+    # With an active worker, the first Ctrl-C keeps the handler so the second kills it.
+    monkeypatch.setattr(rl_cli, "has_active_workers", lambda: True)
+
+    def fake_train_with_worker(_m, *, should_stop, out_path, **_kw):
+        assert should_stop() is False
+        first_handler = handlers["cur"]
+        assert callable(first_handler)
+        first_handler(signal.SIGINT, None)
+        assert should_stop() is True
+        assert handlers["cur"] is first_handler
+        first_handler(signal.SIGINT, None)
+        assert killed == [True]
+        assert handlers["cur"] == signal.SIG_DFL
+        assert reraised and reraised[-1][1] == signal.SIGINT
+        return out_path, 4
+
+    monkeypatch.setattr(rl_cli, "train_rl", fake_train_with_worker)
+    assert rl_cli.cmd_rl([
+        "dummy.gguf", "--prompts", str(pfile), "--reward", "x:y",
+        "--adapter-out", out_gguf, "--no-ckpt",
+    ]) == 130
+    assert handlers["cur"] == orig_sig
+
     def _boom_write(_fd, _data):
         raise OSError("closed stderr")
 
     killed.clear()
     reraised.clear()
+    monkeypatch.setattr(rl_cli, "has_active_workers", lambda: False)
+    monkeypatch.setattr(rl_cli, "train_rl", fake_train_no_worker)
     monkeypatch.setattr(rl_cli.os, "write", _boom_write)
     rc3 = rl_cli.cmd_rl([
         "dummy.gguf", "--prompts", str(pfile), "--reward", "x:y",
@@ -804,12 +827,19 @@ def test_worker_kill_helper_and_slow_startup_crash_check(tmp_path):
     w.close()
     assert pid not in rl_reward._ACTIVE_WORKER_PIDS
 
-    # Slow-failing worker (survives initial 0.15s probe) is caught by check_alive().
-    slow_die = tmp_path / "slow_die.py"
-    slow_die.write_text("import sys, time\ntime.sleep(0.35)\nsys.exit(3)\n")
-    w_slow = rl_reward.RewardWorker([sys.executable, str(slow_die)], timeout=5.0)
+    # Unstarted worker passes check_alive() quietly and starts lazily in score_batch.
+    unstarted = rl_reward.RewardWorker([sys.executable, str(hang_py)], timeout=5.0)
+    unstarted.check_alive()
+    assert unstarted._proc is None
+
+    # Worker that dies after surviving the startup check is caught by check_alive() (no sleep).
+    late_die = tmp_path / "late_die.py"
+    late_die.write_text("import sys\nsys.stdin.readline()\nsys.exit(3)\n")
+    w_slow = rl_reward.RewardWorker([sys.executable, str(late_die)], timeout=5.0)
     w_slow.start()
-    assert w_slow._proc is not None
+    assert w_slow._proc is not None and w_slow._proc.stdin is not None
+    w_slow._proc.stdin.write(b"\n")
+    w_slow._proc.stdin.flush()
     w_slow._proc.wait(timeout=3.0)
     with pytest.raises(rl_reward.RewardWorkerError, match="exited unexpectedly with code 3"):
         w_slow.check_alive()

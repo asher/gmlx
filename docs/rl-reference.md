@@ -100,6 +100,7 @@ Minimal starting worker (`--reward-cmd "python3 worker.py"`):
 
 ```python
 import json
+import re
 import sys
 
 for line in sys.stdin:
@@ -107,8 +108,13 @@ for line in sys.stdin:
     rewards = []
     errors = []
     for item in req["items"]:
-        want = str(item["meta"]["answer"])
-        rewards.append(1.0 if want in item["answer_text"] else 0.0)
+        m = re.search(r"ANSWER:\s*(-?\d+)", item["answer_text"])
+        if not m:
+            rewards.append(0.0)
+        elif m.group(1) == str(item["meta"]["answer"]):
+            rewards.append(1.0)
+        else:
+            rewards.append(0.25)
         errors.append(None)
     sys.stdout.write(json.dumps({"rewards": rewards, "errors": errors}) + "\n")
     sys.stdout.flush()
@@ -172,8 +178,8 @@ Key RLVR and LoRA options:
 - `--rank` (default `8`), `--lora-alpha` (default `2 * rank`), `--scale`,
   `--rslora` (`alpha / sqrt(rank)`), `--lora-plus-ratio` (multiplier on
   `lora_b` LR), `--learning-rate` (`1e-4` for RLVR, `1e-5` for
-  `dpo`/`simpo`), `--steps` (`100` for rollouts, `20` offline), `--warmup`
-  (`0.05`).
+  `dpo`/`simpo`), `--steps` (`100` for rollouts, `1` epoch offline as
+  `ceil(n_pairs / --prompts-per-step)`), `--warmup` (`0.05`).
 
 ## Memory preflight and tuning knobs
 
@@ -202,9 +208,11 @@ If preflight refuses to start, try these knobs in order:
 
 The CLI writes atomic checkpoints to `<ckpt-dir>/last` (`./rl-ckpt` by
 default, disabled by `--no-ckpt`) every `--save-every` steps, at
-completion, on graceful stops, and on mid-run reward errors. If a reward
-error happens at step 0, no checkpoint is written so you can fix the
-verifier and rerun without `--resume`.
+completion, on graceful stops, and on mid-run reward errors. In offline
+preference mode, the first time `loss` drops below `0.01` it also saves
+an untouched snapshot to `<ckpt-dir>/pre-saturation`. If a reward error
+happens at step 0, no checkpoint is written so you can fix the verifier
+and rerun without `--resume`.
 
 A fresh run refuses a non-empty checkpoint directory. Pass `--resume` to
 continue after verifying the run fingerprint (model, `--init-adapter`,
@@ -223,19 +231,27 @@ Ctrl-C once finishes the current step, saves a checkpoint if enabled and
 past step 0, exports the adapter if at least one step finished, and exits
 with code `130`. If Ctrl-C arrives before step 0 finishes (including
 during model load), no adapter is written. Pressing Ctrl-C a second time
-kills the reward worker process group and aborts immediately.
+aborts the run. When no `--reward-cmd` worker is running, the default
+signal handler takes over on the first press so the second Ctrl-C stops
+right away. With a worker running, the second press waits for the
+current GPU call to return, kills the worker process group, and exits.
 
 ## Python API
 
 ```python
+import re
+
 from gmlx.tune.rl import RLConfig, RolloutTrajectory, train_rl
 
 def score(meta: dict, traj: RolloutTrajectory) -> float:
-    return 1.0 if meta["answer"] in traj.answer_text else 0.0
+    m = re.search(r"ANSWER:\s*(-?\d+)", traj.answer_text)
+    if not m:
+        return 0.0
+    return 1.0 if m.group(1) == str(meta["answer"]) else 0.25
 
 out_path, n_modules = train_rl(
     "model.gguf",
-    prompts=[{"prompt": "What is 6 * 7?", "meta": {"answer": "42"}}],
+    prompts=[{"prompt": "What is 6 * 7? End with 'ANSWER: <int>'.", "meta": {"answer": "42"}}],
     reward_fn=score,
     out_path="math-rl.gguf",
     config=RLConfig(algo="dr_grpo", steps=20, group_size=4, rank=8),

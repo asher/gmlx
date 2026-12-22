@@ -363,6 +363,11 @@ def _spawn_isolated_worker(argv: list[str]) -> _SpawnedProc | subprocess.Popen[b
 _ACTIVE_WORKER_PIDS: set[int] = set()
 
 
+def has_active_workers() -> bool:
+    """Return True if any isolated reward worker process group is active."""
+    return bool(_ACTIVE_WORKER_PIDS)
+
+
 def kill_active_workers_now() -> None:
     """Force-kill active isolated reward worker process groups immediately."""
     for pid in list(_ACTIVE_WORKER_PIDS):
@@ -441,10 +446,10 @@ class RewardWorker:
             )
 
     def check_alive(self) -> None:
-        """Raise ``RewardWorkerError`` if the worker exited since startup."""
+        """Raise ``RewardWorkerError`` if a started worker exited since startup."""
         proc = self._proc
         if proc is None:
-            raise RewardWorkerError("reward worker is not running")
+            return
         rc = proc.poll()
         if rc is not None:
             self.close()

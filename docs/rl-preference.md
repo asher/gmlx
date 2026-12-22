@@ -53,24 +53,27 @@ Safe defaults:
   small pair sets.
 - `--dpo-beta` defaults to `0.1` for `dpo` and `2.0` for `simpo`.
 - `--simpo-gamma` defaults to `0.5` (SimPO target margin).
-- `--steps` defaults to `20` in offline `--dpo-data` mode (versus `100`
-  for rollout runs).
+- `--steps` defaults to `1` epoch in offline `--dpo-data` mode
+  (`ceil(n_pairs / --prompts-per-step)`, versus `100` for rollout runs).
+  For example, `8` pairs at `--prompts-per-step 4` defaults to `2` steps,
+  and `200` pairs defaults to `50` steps.
 
 ```sh
 gmlx rl model.gguf --algo dpo --dpo-data pairs.jsonl \
     --init-adapter sft-lora.gguf --scale 2 --rescale-init-scale \
-    --steps 20 --thinking off --adapter-out dpo-lora.gguf
+    --thinking off --adapter-out dpo-lora.gguf
 
 gmlx rl model.gguf --algo simpo --dpo-data pairs.jsonl \
-    --steps 20 --thinking off --adapter-out simpo-lora.gguf
+    --thinking off --adapter-out simpo-lora.gguf
 ```
 
-Offline `chosen` and `rejected` strings are tokenized without appending a
-stop token. `--dpo-data` cannot be combined with `--prompts`, `--reward`,
-or `--reward-cmd`.
+The 4-pair `pairs.jsonl` snippet above is a format and smoke check (`1`
+step at default `--prompts-per-step 4`). Offline `chosen` and `rejected`
+strings are tokenized without appending a stop token. `--dpo-data` cannot
+be combined with `--prompts`, `--reward`, or `--reward-cmd`.
 
-Small pair sets overfit fast. Start with fewer `--steps` (such as `10` to
-`30`), check real replies with `gmlx run` and drift with `gmlx kld` on a
+Small pair sets overfit fast if you pass extra epochs with `--steps`.
+Check real replies with `gmlx run` and drift with `gmlx kld` on a
 diverse prose file, and stop as soon as `loss` collapses near zero.
 
 ## Online DPO and SimPO
@@ -139,9 +142,13 @@ Online preference example (eval uses the same format as RLVR):
 margin (before subtracting `--simpo-gamma` on SimPO).
 
 Watch out for saturation: the first time offline `loss` drops below `0.01`,
-`gmlx rl` prints a warning. A run can log `loss=0.0000 acc=1.000` while
-damaging facts and fluency on normal prompts. Stop and inspect real
-replies with `gmlx run` before keeping the adapter.
+`gmlx rl` prints a warning. When checkpoints are enabled, it also saves
+a separate snapshot to `<ckpt-dir>/pre-saturation` that later steps will
+not overwrite (so you can inspect or restore it by replacing
+`<ckpt-dir>/last` and passing `--resume`). A run can log
+`loss=0.0000 acc=1.000` while damaging facts and fluency on normal
+prompts. Stop and inspect real replies with `gmlx run` before keeping the
+adapter.
 
 ## Troubleshooting
 

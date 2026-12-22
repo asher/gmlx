@@ -1340,28 +1340,30 @@ def test_simpo_init_adapter_skips_ref_factors(tmp_path, monkeypatch):
     assert seen == [None]
 
 
-def test_dpo_simpo_defaults_fingerprints_and_saturation_warning(monkeypatch):
+def test_dpo_simpo_defaults_fingerprints_and_saturation_warning(tmp_path, monkeypatch):
     assert rl_mod._effective_dpo_beta(rl_mod.RLConfig(algo="dpo")) == 0.1
     assert rl_mod._effective_dpo_beta(rl_mod.RLConfig(algo="simpo")) == 2.0
     assert rl_mod._effective_learning_rate(rl_mod.RLConfig(algo="dr_grpo")) == 1e-4
     assert rl_mod._effective_learning_rate(rl_mod.RLConfig(algo="dpo")) == 1e-5
     assert rl_mod._effective_learning_rate(rl_mod.RLConfig(algo="simpo")) == 1e-5
     assert rl_mod._effective_steps(rl_mod.RLConfig(algo="dr_grpo"), offline_pref=False) == 100
-    assert rl_mod._effective_steps(rl_mod.RLConfig(algo="dpo"), offline_pref=True) == 20
-    assert rl_mod._effective_steps(rl_mod.RLConfig(algo="simpo"), offline_pref=True) == 20
+    assert rl_mod._effective_steps(rl_mod.RLConfig(algo="dpo", prompts_per_step=4), offline_pref=True, n_pairs=4) == 1
+    assert rl_mod._effective_steps(rl_mod.RLConfig(algo="dpo", prompts_per_step=4), offline_pref=True, n_pairs=8) == 2
+    assert rl_mod._effective_steps(rl_mod.RLConfig(algo="dpo", prompts_per_step=4), offline_pref=True, n_pairs=9) == 3
+    assert rl_mod._effective_steps(rl_mod.RLConfig(algo="simpo", prompts_per_step=4), offline_pref=True, n_pairs=200) == 50
 
     for algo, beta, lr in (("dpo", 0.1, 1e-5), ("simpo", 2.0, 1e-5)):
-        c_def = rl_mod.RLConfig(algo=algo)
-        c_exp = rl_mod.RLConfig(algo=algo, dpo_beta=beta, learning_rate=lr, steps=20)
+        c_def = rl_mod.RLConfig(algo=algo, prompts_per_step=4)
+        c_exp = rl_mod.RLConfig(algo=algo, prompts_per_step=4, dpo_beta=beta, learning_rate=lr, steps=2)
         fp_def = rl_ckpt.rl_fingerprint(
             c_def, lora_mult=rl_mod._fingerprint_lora_mult(c_def),
             model_ident={"arch": "llama"}, prompts_hash="", rollout_batch_size=0,
-            dpo_pairs_hash="dp",
+            dpo_pairs_hash="dp", n_dpo_pairs=8,
         )
         fp_exp = rl_ckpt.rl_fingerprint(
             c_exp, lora_mult=rl_mod._fingerprint_lora_mult(c_exp),
             model_ident={"arch": "llama"}, prompts_hash="", rollout_batch_size=0,
-            dpo_pairs_hash="dp",
+            dpo_pairs_hash="dp", n_dpo_pairs=8,
         )
         assert fp_def == fp_exp
 
@@ -1372,6 +1374,7 @@ def test_dpo_simpo_defaults_fingerprints_and_saturation_warning(monkeypatch):
     )
     model, args = _tiny_dense(seed=0)
     logs: list[str] = []
+    sat_ckpt = tmp_path / "sat_ckpt"
     rl_mod.train_rl_model(
         model,
         _SimpleTok(eos_id=2),
@@ -1379,12 +1382,23 @@ def test_dpo_simpo_defaults_fingerprints_and_saturation_warning(monkeypatch):
         dpo_pairs=[{"prompt": "hi", "chosen": "ok", "rejected": "no"}],
         config=rl_mod.RLConfig(
             algo="dpo", steps=2, prompts_per_step=1, micro_batch=1,
-            grad_checkpoint=False, rank=2, seed=0,
+            grad_checkpoint=False, rank=2, seed=0, ckpt_dir=str(sat_ckpt),
         ),
         log_fn=logs.append,
     )
     sat_warns = [m for m in logs if "dropped below 0.01" in m]
     assert len(sat_warns) == 1
+    assert "pre-saturation" in sat_warns[0]
+    pre_state = json.loads((sat_ckpt / "pre-saturation" / "state.json").read_text())
+    last_state = json.loads((sat_ckpt / "last" / "state.json").read_text())
+    assert pre_state["next_step"] == 1
+    assert last_state["next_step"] == 2
+    assert len(pre_state["metrics"]) == 1
+    # A fresh run refuses a checkpoint dir holding only pre-saturation.
+    only_pre = tmp_path / "only_pre"
+    (only_pre / "pre-saturation").mkdir(parents=True)
+    with pytest.raises(ValueError, match="pre-saturation"):
+        rl_ckpt.check_ckpt_dir_ready(only_pre, resume=False)
 
 
 def test_init_adapter_high_scale_warning_and_quiet_share_dims(tmp_path, capsys):

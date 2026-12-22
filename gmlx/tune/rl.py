@@ -1068,7 +1068,8 @@ def train_rl_model(
         sess_mb = (
             2 * int(cfg.micro_batch) if cfg.algo in _PREF_ALGOS else int(cfg.micro_batch)
         )
-    eff_steps = effective_steps(cfg, offline_pref=offline_pref)
+    n_dpo = len(dpo_pairs) if dpo_pairs is not None else None
+    eff_steps = effective_steps(cfg, offline_pref=offline_pref, n_pairs=n_dpo)
     total_updates = max(1, eff_steps * int(cfg.mu_steps))
     opt = _build_optimizer(cfg, total_updates)
 
@@ -1081,6 +1082,7 @@ def train_rl_model(
         rollout_batch_size=rollout_bs,
         init_adapter_ident=init_adapter_ident,
         dpo_pairs_hash=prompts_digest(dpo_pairs) if dpo_pairs is not None else None,
+        n_dpo_pairs=n_dpo,
     )
 
     metrics: list[dict[str, Any]] = []
@@ -1399,22 +1401,39 @@ def train_rl_model(
                     "n_pairs": len(batch_pairs),
                     "eta_s": 0.0,
                 }
-                if p_loss < 0.01 and not warned_sat:
-                    warned_sat = True
-                    log(
-                        f"[rl] warn: preference loss dropped below 0.01 "
-                        f"(loss={p_loss:.4f}, acc={p_acc:.3f}, margin={p_marg:.3f}); "
-                        "further steps can overfit and degrade general replies. "
-                        "Consider stopping early and checking replies with gmlx run."
-                    )
-                if _finish_step(
+                should_break = _finish_step(
                     step,
                     ts0,
                     rec,
                     f"[rl] step {step}: loss={rec['pg_loss']:.4f} "
                     f"acc={rec['pref_acc']:.3f} margin={rec['pref_margin']:.3f} "
                     "eta={eta_s:.0f}s",
-                ):
+                )
+                if p_loss < 0.01 and not warned_sat:
+                    warned_sat = True
+                    if ckpt_path is not None:
+                        sat_dir = ckpt_path / "pre-saturation"
+                        save_rl_checkpoint(
+                            ckpt_path,
+                            model,
+                            opt,
+                            _ckpt_state(steps_done),
+                            subdir="pre-saturation",
+                        )
+                        log(
+                            f"[rl] warn: preference loss dropped below 0.01 "
+                            f"(loss={p_loss:.4f}, acc={p_acc:.3f}, margin={p_marg:.3f}); "
+                            f"saved checkpoint to {sat_dir} before continuing. "
+                            "Further steps can overfit and degrade general replies."
+                        )
+                    else:
+                        log(
+                            f"[rl] warn: preference loss dropped below 0.01 "
+                            f"(loss={p_loss:.4f}, acc={p_acc:.3f}, margin={p_marg:.3f}); "
+                            "further steps can overfit and degrade general replies. "
+                            "Consider stopping early and checking replies with gmlx run."
+                        )
+                if should_break:
                     break
                 continue
 
@@ -1985,12 +2004,15 @@ def train_rl(
             rollout_batch_size=rollout_bs,
             init_adapter_ident=adapter_file_identity(cfg.init_adapter),
             dpo_pairs_hash=prompts_digest(dpo_pairs) if dpo_pairs is not None else None,
+            n_dpo_pairs=len(dpo_pairs) if dpo_pairs is not None else None,
         )
         check_ckpt_fingerprint(ckpt_path, expected_fp)
 
     with contextlib.ExitStack() as stack:
         worker: RewardWorker | None = None
         if cfg.reward_cmd is not None:
+            if should_stop is not None and should_stop():
+                return out_path, 0
             worker = stack.enter_context(
                 RewardWorker(cfg.reward_cmd, timeout=cfg.reward_timeout)
             )

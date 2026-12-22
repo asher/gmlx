@@ -156,9 +156,9 @@ progress. For the smoke run above (`--prompts-per-step 2 --group-size 4`),
 lines look like:
 
 ```text
-[rl] eval step 0: reward=0.0000 len=92.0 trunc=0.00 err=0.00 (1.8s)
-[rl] step 0: reward=0.250 len=104.5 trunc=0.00 novar=0.50 err=0.00 loss=0.0412 kl=0.0000 gap=0.2214 eta=36s
-[rl] eval step 4: reward=1.0000 len=88.0 trunc=0.00 err=0.00 (1.6s)
+[rl] eval step 0: reward=0.0000 len=95.0 trunc=0.00 err=0.00 (2.7s)
+[rl] step 0: reward=0.031 len=127.4 trunc=0.00 novar=0.50 err=0.00 loss=0.0015 kl=0.0000 gap=0.3965 eta=28s
+[rl] eval step 4: reward=1.0000 len=74.0 trunc=0.00 err=0.00 (2.9s)
 ```
 
 | Field | Meaning |

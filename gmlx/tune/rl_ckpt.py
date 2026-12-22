@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 from collections.abc import Sequence
@@ -66,11 +67,17 @@ def effective_learning_rate(cfg: Any) -> float:
     return 1e-5 if cfg.algo in ("dpo", "simpo") else 1e-4
 
 
-def effective_steps(cfg: Any, *, offline_pref: bool) -> int:
-    """Resolve default ``steps`` (``20`` for offline preference mode, ``100`` otherwise)."""
+def effective_steps(
+    cfg: Any, *, offline_pref: bool, n_pairs: int | None = None
+) -> int:
+    """Resolve default ``steps`` (1 epoch for offline preference mode when ``n_pairs`` is known, else ``100``)."""
     if cfg.steps is not None:
         return int(cfg.steps)
-    return 20 if offline_pref else 100
+    if offline_pref:
+        if n_pairs is not None and n_pairs > 0:
+            return max(1, math.ceil(int(n_pairs) / max(1, int(cfg.prompts_per_step))))
+        return 20
+    return 100
 
 
 def rl_fingerprint(
@@ -82,6 +89,7 @@ def rl_fingerprint(
     rollout_batch_size: int | None = None,
     init_adapter_ident: dict[str, Any] | None = None,
     dpo_pairs_hash: str | None = None,
+    n_dpo_pairs: int | None = None,
 ) -> dict[str, Any]:
     """Fields that must match when resuming an RL checkpoint."""
     norm_adv = (
@@ -103,7 +111,9 @@ def rl_fingerprint(
     )
     eff_dpo_beta = effective_dpo_beta(cfg)
     eff_lr = effective_learning_rate(cfg)
-    eff_steps = effective_steps(cfg, offline_pref=(dpo_pairs_hash is not None))
+    eff_steps = effective_steps(
+        cfg, offline_pref=(dpo_pairs_hash is not None), n_pairs=n_dpo_pairs
+    )
     return {
         "algo": cfg.algo,
         "steps": eff_steps,
@@ -204,7 +214,15 @@ def check_ckpt_dir_ready(ckpt_dir: Path, *, resume: bool) -> Path | None:
     if not resume:
         held = [
             name
-            for name in ("last", "last.old", "last.tmp", "state.json")
+            for name in (
+                "last",
+                "last.old",
+                "last.tmp",
+                "pre-saturation",
+                "pre-saturation.old",
+                "pre-saturation.tmp",
+                "state.json",
+            )
             if (ckpt_dir / name).exists()
         ]
         if held:
@@ -275,11 +293,19 @@ def check_ckpt_fingerprint(
 
 
 def save_rl_checkpoint(
-    ckpt_dir: Path, model: Any, opt: Any, state: dict[str, Any]
+    ckpt_dir: Path,
+    model: Any,
+    opt: Any,
+    state: dict[str, Any],
+    *,
+    subdir: str = "last",
 ) -> None:
-    """Atomically write trainable weights, optimizer state, and run state to ``ckpt_dir/last``."""
+    """Atomically write trainable weights, optimizer state, and run state to ``ckpt_dir/<subdir>``."""
     import mlx.core as mx
     from mlx.utils import tree_flatten
+
+    if subdir not in ("last", "pre-saturation"):
+        raise ValueError(f"unsupported checkpoint subdir {subdir!r}")
 
     subs = getattr(opt, "optimizers", (opt,))
     if not any(
@@ -289,9 +315,9 @@ def save_rl_checkpoint(
         opt.init(model.trainable_parameters())
     mx.eval(model.trainable_parameters(), opt.state)
 
-    last = ckpt_dir / "last"
-    tmp = ckpt_dir / "last.tmp"
-    old = ckpt_dir / "last.old"
+    target = ckpt_dir / subdir
+    tmp = ckpt_dir / f"{subdir}.tmp"
+    old = ckpt_dir / f"{subdir}.old"
     for stale in (tmp, old):
         if stale.exists():
             shutil.rmtree(stale)
@@ -304,9 +330,9 @@ def save_rl_checkpoint(
         _fsync_file(tmp / "trainable.safetensors")
         _fsync_file(tmp / "optimizer.safetensors")
         _write_json_fsync(tmp / "state.json", state)
-        if last.exists():
-            os.replace(last, old)
-        os.replace(tmp, last)
+        if target.exists():
+            os.replace(target, old)
+        os.replace(tmp, target)
         _fsync_dir(ckpt_dir)
         if old.exists():
             shutil.rmtree(old)

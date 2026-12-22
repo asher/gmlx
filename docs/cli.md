@@ -1143,7 +1143,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--on-reward-error POLICY` | `abort` | Handle per-item verifier errors with `abort`, `mask`, or `zero`. |
 | `--adapter-out PATH` | Required | Write the exported GGUF LoRA adapter here. |
 | `--algo NAME` | `dr_grpo` | Select `dr_grpo`, `grpo`, `dapo`, `dpo`, or `simpo`. |
-| `--steps N` | `100` (`20` offline) | Run this many RL training steps. |
+| `--steps N` | `100` (`1` epoch offline) | Run this many RL training steps. |
 | `--prompts-per-step N` | `4` | Take this many prompt or pair slots per step, cycling sequentially through `--prompts` or `--dpo-data`. |
 | `--group-size N` | `8` | Generate this many rollout completions per prompt. |
 | `--rollout-batch-size N` | Device default | Cap concurrent decode rows during rollouts (prefill stays 1 row). |
