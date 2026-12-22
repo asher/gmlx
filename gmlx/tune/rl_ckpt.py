@@ -214,15 +214,7 @@ def check_ckpt_dir_ready(ckpt_dir: Path, *, resume: bool) -> Path | None:
     if not resume:
         held = [
             name
-            for name in (
-                "last",
-                "last.old",
-                "last.tmp",
-                "pre-saturation",
-                "pre-saturation.old",
-                "pre-saturation.tmp",
-                "state.json",
-            )
+            for name in ("last", "last.old", "last.tmp", "state.json")
             if (ckpt_dir / name).exists()
         ]
         if held:
@@ -293,19 +285,11 @@ def check_ckpt_fingerprint(
 
 
 def save_rl_checkpoint(
-    ckpt_dir: Path,
-    model: Any,
-    opt: Any,
-    state: dict[str, Any],
-    *,
-    subdir: str = "last",
+    ckpt_dir: Path, model: Any, opt: Any, state: dict[str, Any]
 ) -> None:
-    """Atomically write trainable weights, optimizer state, and run state to ``ckpt_dir/<subdir>``."""
+    """Atomically write trainable weights, optimizer state, and run state to ``ckpt_dir/last``."""
     import mlx.core as mx
     from mlx.utils import tree_flatten
-
-    if subdir not in ("last", "pre-saturation"):
-        raise ValueError(f"unsupported checkpoint subdir {subdir!r}")
 
     subs = getattr(opt, "optimizers", (opt,))
     if not any(
@@ -315,9 +299,9 @@ def save_rl_checkpoint(
         opt.init(model.trainable_parameters())
     mx.eval(model.trainable_parameters(), opt.state)
 
-    target = ckpt_dir / subdir
-    tmp = ckpt_dir / f"{subdir}.tmp"
-    old = ckpt_dir / f"{subdir}.old"
+    last = ckpt_dir / "last"
+    tmp = ckpt_dir / "last.tmp"
+    old = ckpt_dir / "last.old"
     for stale in (tmp, old):
         if stale.exists():
             shutil.rmtree(stale)
@@ -330,9 +314,9 @@ def save_rl_checkpoint(
         _fsync_file(tmp / "trainable.safetensors")
         _fsync_file(tmp / "optimizer.safetensors")
         _write_json_fsync(tmp / "state.json", state)
-        if target.exists():
-            os.replace(target, old)
-        os.replace(tmp, target)
+        if last.exists():
+            os.replace(last, old)
+        os.replace(tmp, last)
         _fsync_dir(ckpt_dir)
         if old.exists():
             shutil.rmtree(old)

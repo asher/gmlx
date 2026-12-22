@@ -1367,6 +1367,9 @@ def train_rl_model(
                 return True
             return False
 
+        if offline_pref and n_dpo is not None and cfg.steps is None:
+            log(f"[rl] {n_dpo} pairs, {eff_steps} steps (1 epoch)")
+
         for step in range(start_step, eff_steps):
             if should_stop is not None and should_stop():
                 stopped_early = True
@@ -1411,28 +1414,12 @@ def train_rl_model(
                 )
                 if p_loss < 0.01 and not warned_sat:
                     warned_sat = True
-                    if ckpt_path is not None:
-                        sat_dir = ckpt_path / "pre-saturation"
-                        save_rl_checkpoint(
-                            ckpt_path,
-                            model,
-                            opt,
-                            _ckpt_state(steps_done),
-                            subdir="pre-saturation",
-                        )
-                        log(
-                            f"[rl] warn: preference loss dropped below 0.01 "
-                            f"(loss={p_loss:.4f}, acc={p_acc:.3f}, margin={p_marg:.3f}); "
-                            f"saved checkpoint to {sat_dir} before continuing. "
-                            "Further steps can overfit and degrade general replies."
-                        )
-                    else:
-                        log(
-                            f"[rl] warn: preference loss dropped below 0.01 "
-                            f"(loss={p_loss:.4f}, acc={p_acc:.3f}, margin={p_marg:.3f}); "
-                            "further steps can overfit and degrade general replies. "
-                            "Consider stopping early and checking replies with gmlx run."
-                        )
+                    log(
+                        f"[rl] warn: preference loss dropped below 0.01 "
+                        f"(loss={p_loss:.4f}, acc={p_acc:.3f}, margin={p_marg:.3f}); "
+                        "further steps can overfit and degrade general replies. "
+                        "Check replies with gmlx run, or rerun with fewer --steps."
+                    )
                 if should_break:
                     break
                 continue

@@ -142,13 +142,9 @@ Online preference example (eval uses the same format as RLVR):
 margin (before subtracting `--simpo-gamma` on SimPO).
 
 Watch out for saturation: the first time offline `loss` drops below `0.01`,
-`gmlx rl` prints a warning. When checkpoints are enabled, it also saves
-a separate snapshot to `<ckpt-dir>/pre-saturation` that later steps will
-not overwrite (so you can inspect or restore it by replacing
-`<ckpt-dir>/last` and passing `--resume`). A run can log
-`loss=0.0000 acc=1.000` while damaging facts and fluency on normal
-prompts. Stop and inspect real replies with `gmlx run` before keeping the
-adapter.
+`gmlx rl` prints a warning. A run can log `loss=0.0000 acc=1.000` while
+damaging facts and fluency on normal prompts. Check replies with `gmlx run`,
+or rerun with fewer `--steps`.
 
 ## Troubleshooting
 

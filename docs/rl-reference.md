@@ -208,11 +208,9 @@ If preflight refuses to start, try these knobs in order:
 
 The CLI writes atomic checkpoints to `<ckpt-dir>/last` (`./rl-ckpt` by
 default, disabled by `--no-ckpt`) every `--save-every` steps, at
-completion, on graceful stops, and on mid-run reward errors. In offline
-preference mode, the first time `loss` drops below `0.01` it also saves
-an untouched snapshot to `<ckpt-dir>/pre-saturation`. If a reward error
-happens at step 0, no checkpoint is written so you can fix the verifier
-and rerun without `--resume`.
+completion, on graceful stops, and on mid-run reward errors. If a reward
+error happens at step 0, no checkpoint is written so you can fix the
+verifier and rerun without `--resume`.
 
 A fresh run refuses a non-empty checkpoint directory. Pass `--resume` to
 continue after verifying the run fingerprint (model, `--init-adapter`,
