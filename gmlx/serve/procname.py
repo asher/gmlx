@@ -600,14 +600,20 @@ def _sign_script_staged(script: Path, body: bytes) -> str | None:
 
 
 def _verifies(exe: Path) -> bool:
-    """Whether ``exe`` carries a valid code signature according to codesign."""
+    """Whether ``exe`` carries a gmlx code-signature identifier."""
     try:
-        return subprocess.run(
-            [_CODESIGN, "--verify", str(exe)],
-            capture_output=True, timeout=_CODESIGN_TIMEOUT, check=False,
-        ).returncode == 0
+        done = subprocess.run(
+            [_CODESIGN, "-dv", str(exe)], capture_output=True, text=True,
+            errors="replace", timeout=_CODESIGN_TIMEOUT, check=False,
+        )
     except (OSError, subprocess.SubprocessError):
         return False
+    if done.returncode != 0:
+        return False
+    for line in (done.stderr + done.stdout).splitlines():
+        if line.startswith("Identifier="):
+            return line.split("=", 1)[1].startswith("org.gmlx.")
+    return False
 
 
 def _runs_error(exe: Path) -> str | None:

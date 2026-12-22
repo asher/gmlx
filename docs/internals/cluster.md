@@ -429,9 +429,9 @@ that read a config passing its `cluster.enabled`), and stay once the
 plist on disk has the keys, decided from the plist and not from the
 pairing store, so the bundle is signed for them once. A bundle with no signed stamp, no unsigned stamp and the plist without
 the keys, as a gmlx before the cluster signed it, takes the stamp
-without signing only when its stub is unchanged and `codesign --verify`
-passes, so a Mac with no peer keeps a valid signature and its TCC grants
-without adopting an unsigned copy. The launchd
+without signing only when its stub is unchanged and `codesign -dv`
+reports an `org.gmlx.` identifier, so a Mac with no peer keeps a valid
+signature and its TCC grants without adopting an unsigned copy. The launchd
 agents' trampoline, `Contents/MacOS/gmlx-agent`, is written only by the
 service install and its reinstall (`agent_trampoline`), with the
 interpreter of the venv that installs it. `menubar_bundle`, which every

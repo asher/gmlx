@@ -645,7 +645,9 @@ def _main_made_bundle(monkeypatch, tmp_path, service=True):
         return None
 
     def only_verify(argv, **kw):
-        if argv[:2] == ["/usr/bin/codesign", "--verify"] or argv[1:4] == ["-P", "-c", "import gmlx"]:
+        if argv[:2] == ["/usr/bin/codesign", "-dv"]:
+            return subprocess.CompletedProcess(argv, 0, "", f"Identifier={lc.procname.BUNDLE_ID}\n")
+        if argv[1:4] == ["-P", "-c", "import gmlx"]:
             return subprocess.CompletedProcess(argv, 0, "", "")
         pytest.fail(f"ran {argv}")
 
@@ -693,8 +695,13 @@ def test_a_service_install_with_no_peer_signs_its_trampoline_alone(monkeypatch, 
 
     exe, signs = _main_made_bundle(monkeypatch, tmp_path, service=False)
     ran = []
-    monkeypatch.setattr(lc.procname.subprocess, "run", lambda argv, **kw: ran.append(
-        list(argv)) or subprocess.CompletedProcess(argv, 0, "", ""))
+
+    def fake_run(argv, **kw):
+        ran.append(list(argv))
+        err = f"Identifier={lc.procname.BUNDLE_ID}\n" if argv[:2] == ["/usr/bin/codesign", "-dv"] else ""
+        return subprocess.CompletedProcess(argv, 0, "", err)
+
+    monkeypatch.setattr(lc.procname.subprocess, "run", fake_run)
     if first == "menu bar":
         assert lc.procname.menubar_bundle() == str(exe)
     script = Path(exe).parent / "gmlx-agent"
@@ -725,8 +732,13 @@ def test_a_service_install_whose_bundle_sign_fails_leaves_trampoline_untouched(m
     monkeypatch.setattr(lc.procname, "_sign_in_stage",
                         lambda *a, **kw: signs.append(False) or "staging failed")
     ran = []
-    monkeypatch.setattr(lc.procname.subprocess, "run", lambda argv, **kw: ran.append(
-        list(argv)) or subprocess.CompletedProcess(argv, 0, "", ""))
+
+    def fake_run(argv, **kw):
+        ran.append(list(argv))
+        err = f"Identifier={lc.procname.BUNDLE_ID}\n" if argv[:2] == ["/usr/bin/codesign", "-dv"] else ""
+        return subprocess.CompletedProcess(argv, 0, "", err)
+
+    monkeypatch.setattr(lc.procname.subprocess, "run", fake_run)
     assert lc.procname.agent_trampoline() is None
     assert lc.procname.bundle_sign_failure() == "staging failed"
     assert signs == [False] and ran == []
@@ -2483,7 +2495,8 @@ def test_signed_app_that_does_not_run_never_replaces_working_app(monkeypatch, tm
 
 def test_unsigned_stampless_app_from_main_is_not_adopted(monkeypatch, tmp_path, real_stub):
     """An app left without signed/unsigned stamps by an older gmlx is
-    adopted only if codesign --verify passes, never if it is unsigned."""
+    adopted only if codesign -dv reports an org.gmlx. identifier, never if
+    it is unsigned."""
     import shutil
     import stat
 
@@ -2509,6 +2522,52 @@ def test_unsigned_stampless_app_from_main_is_not_adopted(monkeypatch, tmp_path, 
     assert got == str(exe)
     assert _codesign_verify(got).returncode == 0
     assert lc.procname.bundle_sign_failure() is None
+
+
+def _make_legacy_signed_app(ident, plist_text, *, add_agent=False):
+    import shutil
+
+    exe = lc.procname._bundle_exe()
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    src = lc.procname._stub_path()
+    shutil.copyfile(src, exe)
+    exe.chmod(0o755)
+    lc.procname._link_runtime_lib(exe, src)
+    (exe.parent.parent / "Info.plist").write_text(plist_text)
+    subprocess.run(
+        ["/usr/bin/codesign", "-s", "-", "-f", "--identifier", ident, str(exe)],
+        capture_output=True, check=True)
+    st = os.stat(src)
+    (lc.procname._app_dir() / "gmlx.app.src").write_text(f"{src} {st.st_size} {st.st_mtime}")
+    if add_agent:
+        (exe.parent / "gmlx-agent").write_text(lc.procname._trampoline_body(str(exe)))
+        (exe.parent / "gmlx-agent").chmod(0o755)
+    return exe
+
+
+def test_main_signed_app_with_service_trampoline_keeps_cdhash(real_stub):
+    """An app signed the way main did it, then given main's gmlx-agent,
+    fails codesign --verify yet carries org.gmlx.commands.menubar and keeps
+    its CDHash through menubar_bundle() and agent_trampoline()."""
+    exe = _make_legacy_signed_app(lc.procname.BUNDLE_ID, lc.procname._INFO_PLIST, add_agent=True)
+    assert _codesign_verify(str(exe)).returncode != 0
+    before = _cdhash(str(exe))
+    assert lc.procname.menubar_bundle() == str(exe)
+    assert _cdhash(str(exe)) == before
+    assert lc.procname.agent_trampoline() == str(exe.parent / "gmlx-agent")
+    assert _cdhash(str(exe)) == before
+
+
+def test_older_org_gmlx_menubar_app_with_newer_plist_keeps_cdhash(real_stub):
+    """An app signed as org.gmlx.menubar whose Info.plist was later updated
+    without re-signing fails codesign --verify yet keeps its CDHash."""
+    old_plist = lc.procname._INFO_PLIST.replace(lc.procname.BUNDLE_ID, "org.gmlx.menubar")
+    exe = _make_legacy_signed_app("org.gmlx.menubar", old_plist)
+    (exe.parent.parent / "Info.plist").write_text(lc.procname._INFO_PLIST)
+    assert _codesign_verify(str(exe)).returncode != 0
+    before = _cdhash(str(exe))
+    assert lc.procname.menubar_bundle() == str(exe)
+    assert _cdhash(str(exe)) == before
 
 
 def test_old_trampoline_repairs_broken_app_via_serve_entry(real_stub, tmp_path):
