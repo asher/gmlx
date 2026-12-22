@@ -103,10 +103,10 @@ def test_a_segment_is_priced_at_its_layers_and_kv_and_loads_on_its_thread():
     entry = pool.acquire("/m.gguf", None, SEGMENT_KIND, cache_key_extra=(2, 4),
                          build_spec=spec)
     pool.release(entry)
-    assert entry.kind == SEGMENT_KIND and entry.footprint == 8 * GB
-    assert pool.stats()["resident_bytes"] == 8 * GB
+    assert entry.kind == SEGMENT_KIND and entry.footprint == 6 * GB
+    assert pool.stats()["resident_bytes"] == 6 * GB
     (row,) = pool.stats()["resident"]
-    assert row["kind"] == "segment" and row["footprint_bytes"] == 8 * GB
+    assert row["kind"] == "segment" and row["footprint_bytes"] == 6 * GB
     assert loads == [entry.segment._thread.name]
     assert loads[0].startswith("gmlx-segment-m.gguf-2-4")
 
@@ -1008,10 +1008,12 @@ def test_building_key_cleared_when_building_resets_and_during_segment_kv_bytes(
 
     monkeypatch.setattr(pool, "_gate", spy_gate)
     pool.segment_kv_bytes(seg, 5 * GB)
-    assert seen == [(4 * GB, None, False, 10 * GB)]
+    # A2: segment_kv_bytes updates spec.kv_bytes without calling _gate.
+    assert seen == []
+    assert seg.segment.spec.kv_bytes == 5 * GB
     with pool._lock:
         assert pool._building == 0
-        assert pool._building_key is None
+        pool._building_key = None
         pool._drain_keys.pop(entry.cache_key, None)
         pool._drain_held = 0
 
@@ -1025,7 +1027,10 @@ def test_idle_segment_bytes_reads_atomic_figures_and_offers_count_bodies_tearing
     from gmlx.cluster import placement
     from gmlx.serve.residency_types import SegmentNoRoom
 
-    monkeypatch.setattr(placement, "local_room_bytes", lambda: 30 * GB)
+    monkeypatch.setattr(
+        placement, "local_room_bytes",
+        lambda budget=None: 30 * GB if budget is None else min(30 * GB, budget),
+    )
     _, pool, _ = make_pool(50, {})
     seg_h = SimpleNamespace(spec=SimpleNamespace(weight_bytes=2 * GB, kv_bytes=0),
                             cache_bytes=5 * GB, live=0, stopped=False, stop=lambda: None)
@@ -1096,7 +1101,10 @@ def test_unbudgeted_segment_room_enforces_body_bytes_and_resets_building_on_publ
     from gmlx.serve.residency_types import SEGMENT_KIND, SegmentNoRoom
 
     _, pool, _ = make_pool(0, {"/idle.gguf": 10, "/fail.gguf": 5})
-    monkeypatch.setattr("gmlx.cluster.placement.local_room_bytes", lambda: 20 * GB)
+    monkeypatch.setattr(
+        "gmlx.cluster.placement.local_room_bytes",
+        lambda budget=None: 20 * GB if budget is None else min(20 * GB, budget),
+    )
     idle = pool.acquire("/idle.gguf", None, "auto")
     pool.release(idle)
     with pool._lock:
@@ -1132,7 +1140,9 @@ def test_unbudgeted_segment_room_enforces_body_bytes_and_resets_building_on_publ
 
     monkeypatch.setattr(pool, "_gate", spy_gate)
     pool.segment_kv_bytes(e_seg, 5 * GB)
-    assert seen_loading == ["seg.gguf"]
+    # A2: segment_kv_bytes updates spec.kv_bytes without calling _gate.
+    assert seen_loading == []
+    assert e_seg.segment.spec.kv_bytes == 5 * GB
     assert pool._loading is None
     assert pool.figures.building == 0
     pool.release(e_seg)

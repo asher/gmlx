@@ -166,7 +166,8 @@ def _rg(text_tokens):
 
 def test_the_memory_check_refuses_a_request_the_floor_cannot_fit(
         monkeypatch):
-    from gmlx._vendor.mlx_vlm.server.generation import PromptTooLongError
+    """A5: up-front _check_request_fit never refuses on prefill estimate or
+    max_tokens; prompt KV alone is checked in preflight_prompt_memory."""
     from gmlx.serve import mem_preflight as mp
 
     monkeypatch.setattr(pd, "request_held_bytes",
@@ -174,13 +175,9 @@ def test_the_memory_check_refuses_a_request_the_floor_cannot_fit(
     _weights(-200)  # room 300
     m = _model()
     args = SimpleNamespace(max_tokens=10)
-    assert mp._check_request_fit(_rg(30), m, "x" * 30, 0, 0, 0, args)
-    with pytest.raises(PromptTooLongError, match="max_tokens"):
-        mp._check_request_fit(_rg(100), m, "x" * 100, 0, 0, 0, args)
-    # What other requests hold leaves less room, and the check refuses.
-    with pytest.raises(PromptTooLongError):
-        mp._check_request_fit(_rg(30), m, "x" * 30, 0, 0, 50 * MIB, args)
-    # A model without a row cost takes the stock check.
+    assert not mp._check_request_fit(_rg(30), m, "x" * 30, 0, 0, 0, args)
+    assert not mp._check_request_fit(_rg(100), m, "x" * 100, 0, 0, 0, args)
+    assert not mp._check_request_fit(_rg(30), m, "x" * 30, 0, 0, 50 * MIB, args)
     assert not mp._check_request_fit(_rg(100), _model("dense_x"), "x", 0, 0,
                                      0, args)
 
@@ -286,5 +283,5 @@ def test_the_memory_check_skips_the_tokenize_when_the_bound_fits(monkeypatch):
         raise AssertionError("tokenized a prompt whose bound fits")
 
     rg = SimpleNamespace(tokenizer=SimpleNamespace(encode=boom))
-    assert mp._check_request_fit(rg, _model(), "x" * 30, 0, 0, 0,
-                                 SimpleNamespace(max_tokens=10))
+    assert not mp._check_request_fit(rg, _model(), "x" * 30, 0, 0, 0,
+                                     SimpleNamespace(max_tokens=10))

@@ -10,6 +10,8 @@ real unbound upstream method.
 
 from types import SimpleNamespace
 
+import pytest
+
 import mlx.core as mx
 from gmlx._vendor.mlx_vlm.apc import APCManager
 
@@ -21,6 +23,8 @@ from gmlx.spec.speculative import _sidecar_boundary
 from helpers import bind_stock_checkpoint_methods
 
 from test_ckpt_tier import make_hybrid_cache
+
+pytestmark = pytest.mark.host_gb(128)
 
 
 def _batch(step=2048):

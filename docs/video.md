@@ -394,9 +394,9 @@ caption.
 the chat model before loading the text encoder. `gmlx serve` also unloads
 the chat model before loading the video model, so on Macs without room for
 both, each prompt swaps them. Because captions can reach 6,144 tokens, a
-served entry with an upsampler reserves extra memory. On a 32 GB Mac, an
-`h3` entry with an upsampler fits at 768x768 (set `defaults.size: 768x768`)
-rather than 1344x768, while 36 GB Macs fit 1344x768.
+served entry with an upsampler reserves extra memory. With the default
+GPU limit, both 32 GB and 36 GB Macs fit an `h3` entry with an upsampler
+at 1344x768.
 
 [`POST /v1/videos`](video-api.md) rewrites prompts the same way as the CLI,
 and so does the server for the `gmlx MiniMax-H3 Image to Video` node in
@@ -459,8 +459,8 @@ entry's configured `adapters` and ignores per-request `adapters`). On a
 | LoRA | Beside `h3-base` | Beside `h3` |
 |------|------------------|-------------|
 | `--adapter` on `gmlx video generate` | A bf16 file of up to 5 GB | A bf16 file of up to 800 MB |
-| The `adapters` of a `gmlx serve` entry with that default clip | A bf16 file of up to 3 GB | None |
-| A ComfyUI step LoRA sent to that entry | About 1.4 GB of memory free | About 1.2 GB of memory free |
+| The `adapters` of a `gmlx serve` entry with that default clip | A bf16 file of up to 3 GB | A small bf16 file |
+| A ComfyUI step LoRA sent to that entry | About 2.6 GB of memory free | About 2.4 GB of memory free |
 
 A LoRA that does not fit is refused with the memory it needs, as the
 [LoRA refusal](troubleshooting.md#a-lora-is-refused-for-memory)

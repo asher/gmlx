@@ -7,6 +7,8 @@ import pytest
 import gmlx.gen.prefill_decay as pd
 from gmlx.cache import kv_cache as kc
 
+pytestmark = pytest.mark.host_gb(128)
+
 _NAX_PROBE = pd._nax_available
 
 

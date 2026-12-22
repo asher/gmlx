@@ -17,6 +17,8 @@ import gmlx.spec.ckpt as ckpt
 import prefill_loop
 from prefill_loop import Model, cost, install, run, stock_batch_class
 
+pytestmark = pytest.mark.host_gb(128)
+
 ROT = ("rot:2048:0", "kv")
 KVARN = ("rot:2048:0", "kvarn:4:4:64")
 # Score caps (GB) that keep the step flat, decay it with depth on a dense

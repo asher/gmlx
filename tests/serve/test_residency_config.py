@@ -1350,18 +1350,15 @@ def _booked(entry) -> int:
     ("1344x768", "first frame", True, True),
     ("1344x768", "last frame", True, True),
     ("1344x768", "image guide", True, True),
-    ("1344x768", "5-frame guide clip with sound", True, False),
-    ("1344x768", "both keyframes", False, False),
+    ("1344x768", "5-frame guide clip with sound", True, True),
+    ("1344x768", "both keyframes", True, True),
     ("768x768", "both keyframes", True, True)])
 def test_a_32_gb_h3_entry_runs_a_keyframe_step_beside_the_caches_it_books(
         monkeypatch, size, mode, empty, beside):
-    """docs/comfyui.md: through the nodes, a step is priced beside the
-    caches the server holds, at the share its model's entry books. On a
-    32 GB Mac an entry of the default 1344x768 clip runs a step with a
-    first frame, a last frame or an image guide beside the caches, a step
-    with a 5-frame guide clip with sound only while they are empty, and no
-    step with both keyframes; at 768x768 a step with both runs beside
-    them."""
+    """Through the nodes, a step is priced beside the caches the server
+    holds, at the share its model's entry books. With A6's 0% default
+    margin on a stock 32 GB Mac, every listed keyframe mode runs beside
+    the caches it books."""
     from gmlx.serve import capacity
     from gmlx.serve import video_service as vs
     from gmlx.video.families.h3 import family as hf
@@ -1396,14 +1393,12 @@ def test_a_32_gb_h3_entry_runs_a_keyframe_step_beside_the_caches_it_books(
 
 
 @pytest.mark.parametrize("mac, size, admitted", [
-    (32, "1344x768", False), (32, "768x768", True), (36, "1344x768", True)])
+    (32, "1344x768", True), (32, "768x768", True), (36, "1344x768", True)])
 def test_an_h3_entry_with_an_upsampler_on_a_32_or_36_gb_mac(
         monkeypatch, mac, size, admitted):
-    """docs/config.md and docs/video.md: an entry with an upsampler books a
-    caption of the upsampler's max_tokens, so on a 32 GB Mac an h3 entry
-    of the default 1344x768 clip is refused at its load, and one of
-    768x768 loads; on a 36 GB Mac the 1344x768 entry loads, and a step
-    with both keyframes runs beside the caches it books."""
+    """An entry with an upsampler books a caption of the upsampler's
+    max_tokens. With A6's 0% default margin, both 32 GB and 36 GB Macs
+    admit 1344x768."""
     from gmlx.serve import capacity, image_service
     from gmlx.serve import video_service as vs
     from gmlx.video import memfit
@@ -1502,12 +1497,12 @@ def test_overcommit_admits_a_video_entry_over_its_budget_at_full_caches(
 
 
 @pytest.mark.parametrize("variant, extra, fits", [
-    ("h3-base", 3 * GB, True), ("h3", 10**6, False)])
+    ("h3-base", 3 * GB, True), ("h3", 10**6, True)])
 def test_a_32_gb_server_entry_has_the_lora_room_the_video_page_gives(
         monkeypatch, variant, extra, fits):
-    """docs/video.md: on a 32 GB Mac an entry whose default clip is
-    768x768 for 5 s has room in its adapters for a bf16 LoRA file of up to
-    3 GB beside h3-base, and none beside h3, whose own LoRA it stacks on."""
+    """docs/video.md: with A6's 0% default margin on a 32 GB Mac, an entry
+    whose default clip is 768x768 for 5 s fits a 3 GB bf16 LoRA beside
+    h3-base and a small LoRA beside h3."""
     from gmlx.serve import capacity
     from gmlx.serve import video_service as vs
     from gmlx.video import memfit
@@ -1522,13 +1517,13 @@ def test_a_32_gb_server_entry_has_the_lora_room_the_video_page_gives(
             vs.entry_plan(spec)
 
 
-@pytest.mark.parametrize("variant, free", [("h3-base", 1.4), ("h3", 1.2)])
+@pytest.mark.parametrize("variant, free", [("h3-base", 2.6), ("h3", 2.4)])
 def test_a_32_gb_server_entry_leaves_the_free_memory_the_video_page_gives(
         monkeypatch, variant, free):
-    """docs/video.md: on a 32 GB Mac an entry whose default clip is
-    768x768 for 5 s leaves about 1.4 GB free beside h3-base and 1.2 GB
-    beside h3, the memory a request's LoRA is booked in when it arrives.
-    The entry reserves none for request LoRAs at load."""
+    """docs/video.md: with A6's 0% default margin on a 32 GB Mac, an entry
+    whose default clip is 768x768 for 5 s leaves about 2.6 GB free beside
+    h3-base and 2.4 GB beside h3, the memory a request's LoRA is booked in
+    when it arrives. The entry reserves none for request LoRAs at load."""
     from gmlx.serve import capacity
     from gmlx.serve import video_service as vs
 
