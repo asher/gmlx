@@ -456,11 +456,9 @@ def start_from_record(auto: dict, notify, subtitle: str) -> int:
         if notify is not None:
             notify("gmlx", subtitle, start_failure_text(why, doctor=True))
         return 1
-    # The recorded argv[0] may predate an interpreter swap; refresh the stub
-    # and point at it (falling back to whatever was recorded).
+    # The recorded argv[0] may predate an interpreter swap or be a broken copy.
     exe = procname.named_python()
-    if exe:
-        argv[0] = exe
+    argv[0] = exe or procname.stable_executable()
     err = io.StringIO()
     try:
         rc = lifecycle.launch_detached(argv, host=auto["host"], port=auto["port"],

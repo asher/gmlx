@@ -684,7 +684,19 @@ def _spawn_detached(child: list, *, host: str, port: int,
             return None
 
         # A restart or an autostart replays an argv an older gmlx recorded.
-        child = procname.with_safe_path(child)
+        child = procname.with_safe_path(list(child))
+        env = procname.child_env()
+        if sys.platform == "darwin" and child:
+            exe = procname.named_python()
+            if exe:
+                child[0] = exe
+            else:
+                why = procname.named_python_failure() or "could not prepare gmlx launcher"
+                child[0] = procname.stable_executable()
+                env["GMLX_CLUSTER"] = "0"
+                env["GMLX_CLUSTER_OFF_REASON"] = f"gmlx launcher could not run ({why})"
+                print(f"warning: gmlx launcher could not run ({why}); "
+                      "starting server with cluster off", file=err)
         lp = Path(os.path.expanduser(log)) if log else log_path(host, port)
         lp.parent.mkdir(parents=True, exist_ok=True)
         rotate_log(lp)
@@ -692,7 +704,7 @@ def _spawn_detached(child: list, *, host: str, port: int,
         try:
             proc = subprocess.Popen(child, stdout=logf, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, start_new_session=True,
-                                    env=procname.child_env(), cwd=cwd)
+                                    env=env, cwd=cwd)
         finally:
             logf.close()                      # the child holds its own dup of the fd
 

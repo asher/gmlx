@@ -1163,6 +1163,7 @@ def test_the_menu_bar_s_own_process_leaves_its_app_as_it_is(monkeypatch, tmp_pat
     lib = py.parent.parent / "lib"
     stamps = {p.name: p.read_bytes() for p in lc.procname._app_dir().glob("gmlx.app.*")}
     monkeypatch.setattr(lc.procname, "_stub_path", lambda: os.path.realpath(exe))
+    monkeypatch.setattr(lc.procname, "_runs_error", lambda p: None)
     server = lc.procname.named_python()
     assert server is not None
     assert lc.procname.menubar_bundle(cluster) == str(exe)
@@ -1439,6 +1440,7 @@ def test_a_start_repeats_the_services_a_missing_extra_turned_off(monkeypatch, tm
                        "installed. To add it: pip install 'gmlx[stt]'\n")
         return _FakeProc(pid=4242)
 
+    monkeypatch.setattr(lc.procname, "named_python", lambda: None)
     monkeypatch.setattr(lc.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(lc, "_ready", lambda h, p, k=None, expect_pid=None: True)
     monkeypatch.setattr(lc, "_served_model_count", lambda *a: None)
@@ -1450,6 +1452,7 @@ def test_a_start_repeats_the_services_a_missing_extra_turned_off(monkeypatch, tm
 
 # start_background: a child that dies before readiness fails fast and clears the runfile
 def test_start_background_child_death_fail_fast(monkeypatch):
+    monkeypatch.setattr(lc.procname, "named_python", lambda: None)
     monkeypatch.setattr(lc.subprocess, "Popen",
                         lambda argv, **kw: _FakeProc(pid=4242, poll_value=1))
     # never reached, but prove readiness isn't what returns 0 here
@@ -1460,6 +1463,7 @@ def test_start_background_child_death_fail_fast(monkeypatch):
 
 
 def test_start_background_port_in_use_names_the_port(monkeypatch, capsys):
+    monkeypatch.setattr(lc.procname, "named_python", lambda: None)
     monkeypatch.setattr(lc.subprocess, "Popen",
                         lambda argv, **kw: _FakeProc(pid=4242, poll_value=1))
     monkeypatch.setattr(lc, "_ready", lambda h, p, k=None, expect_pid=None: True)
@@ -1489,6 +1493,7 @@ def test_a_start_writes_why_it_failed_to_the_stream_it_is_given(
     standard error there would take the other threads' lines too."""
     import io
 
+    monkeypatch.setattr(lc.procname, "named_python", lambda: "/py")
     monkeypatch.setattr(lc.subprocess, "Popen",
                         lambda argv, **kw: _FakeProc(pid=4242, poll_value=2))
     monkeypatch.setattr(lc, "_log_tail", lambda log, n: tail)
@@ -1500,6 +1505,7 @@ def test_a_start_writes_why_it_failed_to_the_stream_it_is_given(
 
 
 def test_start_background_refuses_when_already_up(monkeypatch):
+    monkeypatch.setattr(lc.procname, "named_python", lambda: None)
     lc.write_run("127.0.0.1", 8080, {"pid": 7, "pgid": 7, "host": "127.0.0.1",
                                      "port": 8080, "managed_by": "detach"})
     monkeypatch.setattr(lc, "identity_ok", lambda run: True)
@@ -2004,6 +2010,7 @@ def test_spawn_detached_serializes_and_refuses_second(monkeypatch):
     # runfile exists (read_run is None on the first call, so the guard is skipped).
     monkeypatch.setattr(lc, "identity_ok", lambda run: True)
     spawns = []
+    monkeypatch.setattr(lc.procname, "named_python", lambda: None)
     monkeypatch.setattr(lc.subprocess, "Popen",
                         lambda *a, **k: spawns.append(1) or _FakeProc(pid=4242))
     first = lc._spawn_detached(["--config", "/abs/c.yaml"], host="127.0.0.1", port=8080)
@@ -2577,15 +2584,13 @@ def test_old_trampoline_repairs_broken_app_via_serve_entry(real_stub, tmp_path):
     from pathlib import Path
 
     exe = Path(lc.procname.menubar_bundle(False))
-    # Corrupt executable bytes while keeping stamps matching.
-    data = bytearray(exe.read_bytes())
-    start = min(0x4000, max(0, len(data) - 64))
-    for i in range(start, min(start + 64, len(data))):
-        data[i] ^= 0xFF
-    corrupt = exe.with_name("gmlx.corrupt")
-    corrupt.write_bytes(bytes(data))
-    corrupt.chmod(0o755)
-    os.replace(corrupt, exe)
+    # Replace the executable with one that fails on every architecture while
+    # keeping the stamps matching.
+    broken = exe.with_name("gmlx.broken")
+    broken.write_text("#!/bin/sh\nexit 1\n")
+    broken.chmod(0o755)
+    os.replace(broken, exe)
+    assert not lc.procname._runs(exe)
     old_tramp = tmp_path / "old-agent"
     old_tramp.write_text(
         '#!/bin/sh\n'
@@ -2608,7 +2613,7 @@ def test_old_trampoline_repairs_broken_app_via_serve_entry(real_stub, tmp_path):
         env=env, capture_output=True, text=True, timeout=120, check=False)
     assert r.returncode == 2, f"rc={r.returncode} stderr={r.stderr}"
     assert "no such file" in r.stderr
-    assert _codesign_verify(str(exe)).returncode == 0
+    assert _codesign_verify(str(exe)).returncode == 0, r.stderr
 
 
 def test_app_from_another_python_version_fails_probe_and_rebuilds(monkeypatch, tmp_path):
@@ -2963,6 +2968,138 @@ def test_named_python_runs():
                           timeout=60, check=False)
     assert done.returncode == 0, (
         f"named_python copy failed (returncode={done.returncode}): {done.stderr}")
+
+
+def test_named_python_repairs_broken_copy_and_keeps_working_copy(monkeypatch, tmp_path):
+    """A working copy keeps its exact bytes and inode across calls; a broken
+    copy beside a matching .src stamp is repaired; a failed replacement never
+    overwrites a working copy."""
+    import stat
+    from pathlib import Path
+
+    if sys.platform != "darwin":
+        pytest.skip("named_python is macOS-only")
+    exe = lc.procname.named_python()
+    assert exe is not None
+    path = Path(exe)
+    before = path.read_bytes()
+    ino = os.stat(path).st_ino
+    assert lc.procname.named_python() == exe
+    assert path.read_bytes() == before and os.stat(path).st_ino == ino
+
+    # Matching .src stamp beside a broken copy is repaired.
+    stamp = path.with_name(path.name + ".src")
+    saved_stamp = stamp.read_text()
+    path.write_text("#!/bin/sh\nexit 1\n")
+    path.chmod(0o755)
+    stamp.write_text(saved_stamp)
+    assert lc.procname._runs(path) is False
+    repaired = lc.procname.named_python()
+    assert repaired == exe
+    assert lc.procname._runs(Path(repaired)) is True
+
+    # A failing new stub never replaces the working copy.
+    bad_stub = tmp_path / "bad_stub"
+    bad_stub.write_text("#!/bin/sh\nexit 3\n")
+    bad_stub.chmod(bad_stub.stat().st_mode | stat.S_IXUSR)
+    tool = tmp_path / "codesign"
+    tool.write_text("#!/bin/sh\necho boom >&2\nexit 1\n")
+    tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(bad_stub))
+    monkeypatch.setattr(lc.procname, "_CODESIGN", str(tool))
+    before_working = path.read_bytes()
+    assert lc.procname.named_python() == exe
+    assert path.read_bytes() == before_working
+    assert lc.procname.named_python_failure() == "codesign failed (boom)"
+
+
+def test_named_python_signs_when_unsigned_copy_fails(monkeypatch, tmp_path):
+    """When an unsigned copy fails -P -c 'import gmlx' and signing fixes it,
+    named_python() stages and signs in proc/, swaps it in, and returns it."""
+    import stat
+    from pathlib import Path
+
+    if sys.platform != "darwin":
+        pytest.skip("named_python is macOS-only")
+    dest = lc.procname._proc_dir() / lc.procname.PROC_NAME
+    calls = []
+    real_runs_error = lc.procname._runs_error
+
+    def fake_runs_error(exe):
+        calls.append(Path(exe).name)
+        if len(calls) == 1:
+            return "signal 9"
+        return real_runs_error(exe)
+
+    tool = tmp_path / "codesign"
+    tool.write_text('#!/bin/sh\nexec /usr/bin/codesign "$@"\n')
+    tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(lc.procname, "_runs_error", fake_runs_error)
+    monkeypatch.setattr(lc.procname, "_CODESIGN", str(tool))
+    got = lc.procname.named_python()
+    assert got == str(dest)
+    assert len(calls) == 2 and calls[0] != dest.name
+    assert _codesign_verify(got).returncode == 0
+
+
+def test_named_python_failure_falls_back_with_cluster_off(monkeypatch, tmp_path, capsys):
+    """When named_python() returns None, detached starts from the CLI,
+    gmlx restart, and the menu bar all spawn stable_executable() with
+    GMLX_CLUSTER=0 and GMLX_CLUSTER_OFF_REASON set."""
+    import gmlx.commands.menubar as mb
+
+    monkeypatch.setattr(lc.sys, "platform", "darwin")
+    monkeypatch.setattr(lc.procname, "named_python", lambda: None)
+    monkeypatch.setattr(lc.procname, "named_python_failure", lambda: "codesign failed (boom)")
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    monkeypatch.delenv("GMLX_CLUSTER_OFF_REASON", raising=False)
+    spawned = []
+
+    def fake_popen(argv, **kw):
+        spawned.append((list(argv), dict(kw["env"])))
+        return _FakeProc(pid=4242)
+
+    monkeypatch.setattr(lc.subprocess, "Popen", fake_popen)
+
+    # 1. CLI start_background_nowait.
+    assert lc.start_background_nowait(["--config", "/abs/c.yaml"], host="127.0.0.1",
+                                      port=8080) is not None
+    # 2. gmlx restart with a recorded broken launcher argv[0].
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("{}\n")
+    lc.write_run("127.0.0.1", 8081, {
+        "pid": 555, "pgid": 555, "host": "127.0.0.1", "port": 8081,
+        "managed_by": "detach", "config_abspath": str(cfg),
+        "argv": ["/broken/proc/gmlx", "-P", "-m", "gmlx", "serve",
+                 "--config", str(cfg), "--host", "127.0.0.1", "--port", "8081",
+                 "--foreground"],
+    })
+    _restart_spies(monkeypatch)
+    monkeypatch.setattr(
+        lc, "launch_detached",
+        lambda argv, start_timeout=40.0, **kw: lc._spawn_detached(argv, **kw) and 0)
+    err = io.StringIO()
+    assert lc.restart("127.0.0.1", 8081, err=err) == 0
+    assert "codesign failed (boom)" in err.getvalue()
+    # 3. Menu bar autostart replay with a recorded broken launcher argv[0].
+    auto = {
+        "argv": ["/broken/proc/gmlx", "-P", "-m", "gmlx", "serve",
+                 "--config", str(cfg), "--host", "127.0.0.1", "--port", "8082",
+                 "--foreground"],
+        "host": "127.0.0.1", "port": 8082, "config_abspath": str(cfg),
+        "api_key_set": False, "cwd": None, "login": False,
+    }
+    monkeypatch.setattr(mb, "load_menubar_settings", lambda: {"autostart": auto})
+    monkeypatch.setattr(lc, "list_runs", lambda: [])
+    monkeypatch.setattr(lc, "app_keys_noted", lambda h, p: None)
+    assert mb.start_from_record(auto, None, "subtitle") == 0
+    assert "codesign failed (boom)" in capsys.readouterr().err
+
+    assert len(spawned) == 3
+    for argv, env in spawned:
+        assert argv[0] == lc.procname.stable_executable()
+        assert env["GMLX_CLUSTER"] == "0"
+        assert "codesign failed (boom)" in env["GMLX_CLUSTER_OFF_REASON"]
 
 
 def test_runs_logs_exit_status_and_signal(monkeypatch, tmp_path, caplog):
@@ -3824,6 +3961,7 @@ def test_a_gmlx_package_in_the_current_folder_never_runs(monkeypatch, tmp_path):
 def test_a_replayed_argv_from_an_older_gmlx_gets_safe_path(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     seen = []
+    monkeypatch.setattr(lc.procname, "named_python", lambda: "/stub")
     monkeypatch.setattr(lc.subprocess, "Popen",
                         lambda argv, **kw: seen.append(argv) or _FakeProc(pid=4244))
     lc._spawn_detached(["/stub", "-m", "gmlx", "serve", "--foreground"],

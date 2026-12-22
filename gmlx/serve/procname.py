@@ -86,6 +86,8 @@ _VERIFY_LOGGED = False
 _UNSET = object()
 # Last standalone trampoline signing error (when the app itself stayed signed).
 _LAST_TRAMPOLINE_ERROR: str | None = None
+# Last named_python() error when no runnable copy could be prepared.
+_LAST_NAMED_PYTHON_ERROR: str | None = None
 
 _INFO_PLIST = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -377,16 +379,115 @@ def with_safe_path(argv: list) -> list:
     return argv
 
 
+def named_python_failure() -> str | None:
+    """Why the last :func:`named_python` call returned None, or None."""
+    return _LAST_NAMED_PYTHON_ERROR
+
+
+def _restore_runtime_lib(dest: Path, prev_link: str | None) -> None:
+    link = dest.parent.parent / "lib"
+    with contextlib.suppress(OSError):
+        if link.is_symlink():
+            if prev_link is not None and os.readlink(link) == prev_link:
+                return
+            link.unlink()
+        elif link.exists():
+            return
+        if prev_link is not None:
+            link.symlink_to(prev_link)
+
+
+def _prepare_named_copy(dest: Path, src: str) -> tuple[bool, str | None]:
+    """Stage a copy of ``src`` in ``dest.parent`` (so uv's ``../lib`` link
+    resolves), verify it runs unsigned or else ad-hoc signed, and swap it
+    into ``dest`` only once it passes ``-P -c 'import gmlx'``."""
+    link = dest.parent.parent / "lib"
+    prev_link = None
+    if link.is_symlink():
+        with contextlib.suppress(OSError):
+            prev_link = os.readlink(link)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent),
+                                    prefix=dest.name + ".", suffix=".tmp")
+    os.close(fd)
+    tmp = Path(tmp_name)
+    swapped = False
+    try:
+        shutil.copyfile(src, tmp)
+        tmp.chmod(0o755)
+        _link_runtime_lib(dest, src)
+        run_why = _runs_error(tmp)
+        if run_why is not None:
+            try:
+                signed = subprocess.run([_CODESIGN, "-s", "-", "-f", str(tmp)],
+                                        capture_output=True, text=True,
+                                        errors="replace",
+                                        timeout=_CODESIGN_TIMEOUT, check=False)
+            except FileNotFoundError:
+                return False, f"{_CODESIGN} is missing"
+            except subprocess.TimeoutExpired:
+                return False, f"{_CODESIGN} did not finish in {_CODESIGN_TIMEOUT} s"
+            except Exception as e:  # noqa: BLE001 - report reason, never raise
+                return False, str(e)
+            if signed.returncode != 0:
+                why = (" ".join((signed.stderr or signed.stdout or "").split())
+                       or f"exit status {signed.returncode}")
+                return False, f"codesign failed ({why})"
+            run_why = _runs_error(tmp)
+            if run_why is not None:
+                return False, f"the signed copy does not run ({run_why})"
+        os.replace(tmp, dest)
+        swapped = True
+        return True, None
+    except OSError as e:
+        return False, str(e)
+    finally:
+        tmp.unlink(missing_ok=True)
+        if not swapped:
+            _restore_runtime_lib(dest, prev_link)
+
+
 def named_python() -> str | None:
-    """Path to a `gmlx`-named interpreter copy, or None (non-macOS / failure).
-    Spawn with :func:`child_env` so the child resolves this venv."""
+    """Path to a runnable `gmlx`-named interpreter copy, or None (non-macOS
+    or failure). Always probes the existing copy with ``-P -c 'import gmlx'``
+    even when its ``.src`` stamp matches. Leaves a working copy untouched
+    (so uv and Homebrew copies stay unsigned). If it does not run, stages a
+    replacement in ``proc/``, signs ad hoc only if the unsigned copy fails,
+    probes it, and swaps it in only once it runs. Spawn with
+    :func:`child_env` so the child resolves this venv."""
+    global _LAST_NAMED_PYTHON_ERROR
+
     if sys.platform != "darwin":
         return None
+    _LAST_NAMED_PYTHON_ERROR = None
     try:
         dest = _proc_dir() / PROC_NAME
-        _copy_stub(dest)
-        return str(dest)
-    except OSError:
+        src = _stub_path()
+        if _same_file(src, dest):
+            return str(dest)
+        st = os.stat(src)
+        stamp = dest.with_name(dest.name + ".src")
+        want = f"{src} {st.st_size} {st.st_mtime}"
+        try:
+            stamp_same = dest.is_file() and stamp.read_text() == want
+        except OSError:
+            stamp_same = False
+        if stamp_same:
+            _link_runtime_lib(dest, src)
+            if _runs_error(dest) is None:
+                return str(dest)
+        ok, why = _prepare_named_copy(dest, src)
+        if ok:
+            stamp.write_text(want)
+            return str(dest)
+        _LAST_NAMED_PYTHON_ERROR = why
+        _log.warning("could not prepare %s: %s", dest, why)
+        if dest.is_file() and _runs_error(dest) is None:
+            return str(dest)
+        return None
+    except OSError as e:
+        _LAST_NAMED_PYTHON_ERROR = str(e)
+        _log.warning("could not prepare %s: %s", PROC_NAME, e)
         return None
 
 

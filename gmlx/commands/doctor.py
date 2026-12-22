@@ -486,9 +486,11 @@ def check_launcher():
     import gmlx.serve.procname as procname
     stub = procname.named_python()
     if stub is None:
-        return _check("launcher", "WARN",
-                      "no interpreter copy (detached serve falls back to "
-                      'sys.executable; ps and Activity Monitor may show "Python")')
+        why = procname.named_python_failure()
+        detail = (f"no interpreter copy: {why}. Detached serve uses "
+                  "sys.executable with cluster off" if why else
+                  "no interpreter copy. Detached serve uses sys.executable with cluster off")
+        return _check("launcher", "WARN", detail)
     try:
         p = subprocess.run([stub, "-c", "pass"], env=procname.child_env(),
                            capture_output=True, text=True, timeout=30)
