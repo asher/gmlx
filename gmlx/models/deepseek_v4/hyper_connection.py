@@ -352,10 +352,6 @@ def fn_transposed(hc) -> mx.array:
 
 
 _HC_WIDE_FUSED_ENABLED = os.environ.get("GMLX_HC_WIDE_FUSED", "1") != "0"
-# Widest standalone front_wide call that uses the two-term MMA kernel.
-# Wider calls use the f32 kernel, which tiles twice as many rows per
-# threadgroup.
-_HC_FRONT_WIDE_MMA_MAX_ROWS = 128
 
 
 def _make_hc_front_wide_kernel():
@@ -1036,11 +1032,9 @@ class HyperConnection(nn.Module):
             and mx.default_device() == mx.gpu
             and mx.metal.is_available()
         ):
-            if (
-                M <= _HC_FRONT_WIDE_MMA_MAX_ROWS
-                and D % 64 == 0
-                and _wide_mma_ok(x.dtype)
-            ):
+            # Keep the MMA kernel at all widths. Sequential prefill calls do
+            # not overlap the way queued microbench calls do.
+            if D % 64 == 0 and _wide_mma_ok(x.dtype):
                 k = _kern("_hc_front_wide_mma_kernel")
                 if k is not None:
                     n_tg = (M + 15) // 16
