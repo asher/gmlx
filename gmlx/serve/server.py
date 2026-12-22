@@ -2723,10 +2723,18 @@ def _cmd_serve(argv: list, prog: str = "gmlx serve") -> int:
     a = ap.parse_args(argv)
 
     if a.launchd and a.foreground and sys.platform == "darwin":
-        # launchd-parented: re-exec through the (just refreshed) renamed stub
-        # so ps reads "gmlx" - see procname.launchd_reexec.
+        # launchd-parented: re-exec through the (just refreshed) app bundle
+        # so ps and TCC prompts read "gmlx" - see procname.launchd_reexec.
         from . import procname
-        procname.launchd_reexec(procname.named_python, ["serve", *argv])
+        if os.environ.get("GMLX_CLUSTER_OFF_REASON"):
+            print(f"warning: cluster is off: {os.environ['GMLX_CLUSTER_OFF_REASON']}",
+                  file=sys.stderr)
+        elif not procname.launchd_reexec(procname.menubar_bundle, ["serve", *argv]):
+            why = procname.bundle_sign_failure() or "signing failed"
+            os.environ["GMLX_CLUSTER"] = "0"
+            os.environ["GMLX_CLUSTER_OFF_REASON"] = f"gmlx.app could not run ({why})"
+            print(f"warning: gmlx.app could not run ({why}); starting server with cluster off",
+                  file=sys.stderr)
 
     n_modes = sum(bool(x) for x in (a.config, a.models_dir, a.model))
     if n_modes > 1:

@@ -523,7 +523,7 @@ def off_reason(cfg) -> str:
     from gmlx import cluster
 
     if cluster.off_by_env():
-        return f"{cluster.ENV}=0"
+        return os.environ.get("GMLX_CLUSTER_OFF_REASON", "").strip() or f"{cluster.ENV}=0"
     if getattr(cfg.cluster, "enabled", None) is False:
         return "cluster.enabled is false"
     # The store's path and the parser's words stay in the log: the reason

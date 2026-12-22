@@ -681,7 +681,7 @@ def test_a_bare_headless_agent_start_ends_with_success(monkeypatch, tmp_path, ca
     that cannot work until a config exists exits 0."""
     import gmlx.serve.procname as procname
     _no_default_config(monkeypatch, tmp_path)
-    monkeypatch.setattr(procname, "launchd_reexec", lambda *a, **kw: None)
+    monkeypatch.setattr(procname, "launchd_reexec", lambda *a, **kw: True)
     assert srv._cmd_serve(["--foreground", "--launchd"]) == 0
     assert capsys.readouterr().err == _NO_CONFIG
 
@@ -697,7 +697,7 @@ def test_a_headless_agent_with_a_relative_config_that_is_gone_ends_with_success(
     file, and starts it again after a failed exit, every 10 seconds."""
     import gmlx.serve.procname as procname
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(procname, "launchd_reexec", lambda *a, **kw: None)
+    monkeypatch.setattr(procname, "launchd_reexec", lambda *a, **kw: True)
     argv = ["--config", config, "--foreground"] + (["--launchd"] if launchd else [])
     assert srv._cmd_serve(argv) == rc
     err = capsys.readouterr().err

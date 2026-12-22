@@ -487,8 +487,8 @@ def check_launcher():
     stub = procname.named_python()
     if stub is None:
         return _check("launcher", "WARN",
-                      "no interpreter copy (detached starts fall back to "
-                      'sys.executable and show as "Python")')
+                      "no interpreter copy (detached serve falls back to "
+                      'sys.executable; ps and Activity Monitor may show "Python")')
     try:
         p = subprocess.run([stub, "-c", "pass"], env=procname.child_env(),
                            capture_output=True, text=True, timeout=30)

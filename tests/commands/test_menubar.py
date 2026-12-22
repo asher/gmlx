@@ -1211,7 +1211,7 @@ def test_a_launchd_restart_from_a_menu_bar_not_run_as_the_app_adds_the_keys(
     monkeypatch.setattr(lifecycle, "menubar_alive", lambda: False)
     order = []
     monkeypatch.setattr(lifecycle.procname, "menubar_bundle",
-                        lambda cluster=None: order.append(("build", cluster)) or
+                        lambda cluster=None, *, retry=False: order.append(("build", cluster)) or
                         (keys.append(1) if cluster else None))
     config = tmp_path / "gmlx.yaml"
     config.write_text(json.dumps({"cluster": {"enabled": True}}))
@@ -1258,7 +1258,7 @@ def test_a_launchd_restart_leaves_the_app_as_it_is_where_it_adds_no_keys(
                         lambda enabled: state == "keys in the app")
     order = []
     monkeypatch.setattr(lifecycle.procname, "menubar_bundle",
-                        lambda cluster=None: order.append("build"))
+                        lambda cluster=None, *, retry=False: order.append("build"))
     config = tmp_path / "gmlx.yaml"
     config.write_text(json.dumps({}))
     monkeypatch.setattr(subprocess, "run", lambda argv, **kw: order.append(argv[1]))

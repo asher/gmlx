@@ -1043,14 +1043,16 @@ def refresh_menubar_bundle(cluster: bool | None = None, out=None, *,
             say_app_keys_missing(cluster, out=out, host=host, port=port)
         return
     had = procname.cluster_keys_in_bundle()
-    procname.menubar_bundle(cluster)
-    if had or not procname.cluster_keys_in_bundle():
+    exe = procname.menubar_bundle(cluster, retry=True)
+    if had:
         return
-    why = procname.bundle_sign_failure()
-    if why is not None:
-        print(f"the gmlx app took the local network keys but could not be signed ({why}); "
-              "until a later start signs it, macOS may not name gmlx in its prompts",
-              file=out)
+    if not procname.cluster_keys_in_bundle():
+        why = procname.bundle_sign_failure()
+        if why is not None:
+            kept = ("keeping the previous signed app" if exe is not None
+                    else "no usable gmlx.app is available")
+            print(f"the gmlx app could not be signed with the local network keys ({why}); "
+                  f"{kept}", file=out)
         return
     print("the gmlx app can now use the local network. macOS asks to allow it, and once more "
           "for the microphone and notifications, the next time the gmlx menu bar starts",
@@ -1072,12 +1074,19 @@ def start_menubar(*, extra: list | None = None, auto: bool = False,
     no-op. By default it tracks the primary server (``auto_target``); ``extra`` may pin
     an explicit ``--url``/``--host``/``--port``. Idempotent and best-effort: returns 0
     whether it spawned or found one already running, and never raises into the serve
-    path. The GUI loop child resolves the api-key from the server's own config."""
+    path. With no usable signed gmlx.app bundle, refuses to start and prints the reason
+    to stderr (a manual start retries signing immediately; automatic starts respect
+    ``_RETRY_S``). The GUI loop child resolves the api-key from the server's own config."""
     if menubar_alive():
         return 0
     # The gmlx.app-bundled stub makes the notification-permission prompt (and
     # ps / Activity Monitor) read "gmlx" instead of "Python".
-    exe = procname.menubar_bundle(cluster) or procname.stable_executable()
+    exe = procname.menubar_bundle(cluster, retry=not auto)
+    if exe is None:
+        why = procname.bundle_sign_failure() or "signing failed"
+        print(f"error: could not start the menu bar: gmlx.app could not be signed ({why})",
+              file=sys.stderr)
+        return 1
     argv = [*procname.gmlx_argv(exe), "launch", "menubar",
             "--foreground", *(["--auto-raised"] if auto else []), *(extra or [])]
     # stdout/stderr to a log (crashed GUI threads used to vanish into DEVNULL);
@@ -1097,7 +1106,8 @@ def start_menubar(*, extra: list | None = None, auto: bool = False,
                                 stdin=subprocess.DEVNULL,
                                 start_new_session=True, env=env,
                                 cwd=os.path.expanduser("~"))
-    except OSError:
+    except OSError as e:
+        print(f"error: could not start the menu bar: {e}", file=sys.stderr)
         return 1
     finally:
         if log_f is not subprocess.DEVNULL:
@@ -1823,15 +1833,14 @@ def menubar_agent_loaded() -> bool:
     return agent_loaded(MENUBAR_AGENT_LABEL)
 
 
-def _agent_entry(cluster: bool | None = None) -> list:
-    """The plist ProgramArguments prefix: the gmlx.app trampoline (Login
-    Items then attribute the agent to gmlx, not "Python"), falling back to
-    the venv interpreter. Either way the entry point re-execs through a
-    refreshed stub - see procname.launchd_reexec."""
+def _agent_entry(cluster: bool | None = None) -> list | None:
+    """The plist ProgramArguments prefix: the signed gmlx.app trampoline
+    (Login Items then attribute the agent to gmlx, not "Python"), or None
+    when gmlx.app cannot be signed."""
     tramp = procname.agent_trampoline(cluster)
     if tramp:
         return [tramp]
-    return procname.gmlx_argv(procname.stable_executable())
+    return None
 
 
 def _load_agent(label: str, pp: Path) -> str | None:
@@ -1901,12 +1910,18 @@ def service_install(serve_args: list, *, host: str, port: int,
               f"(pid {existing.get('pid')}) - `gmlx stop` it first, then "
               f"re-run service install", file=sys.stderr)
         return 2
+    entry = _agent_entry(cluster_setting(config_abspath))
+    if entry is None:
+        why = procname.bundle_sign_failure() or "signing failed"
+        print(f"error: could not install the service: gmlx.app could not be signed ({why})",
+              file=sys.stderr)
+        return 1
     lp = Path(os.path.expanduser(log)) if log else log_path(host, port)
     lp.parent.mkdir(parents=True, exist_ok=True)
     # launchd appends to StandardOutPath across every respawn and login;
     # cap it here (the one point gmlx owns before launchd opens the file).
     rotate_log_if_large(lp)
-    child = [*_agent_entry(cluster_setting(config_abspath)), "serve",
+    child = [*entry, "serve",
              *serve_args, "--host", host, "--port", str(port),
              "--foreground", "--launchd"]        # launchd detaches; serve in place
     label = _label(host, port)
@@ -1980,6 +1995,13 @@ def service_install_menubar(serve_args: list, *, host: str, port: int,
               f"{'' if port == 8080 else f' --port {port}'}, then run gmlx service "
               "install again.", file=sys.stderr)
         return 2
+    entry = _agent_entry(cluster_setting(
+        (existing.get("config_abspath") if alive and existing else None) or config_abspath))
+    if entry is None:
+        why = procname.bundle_sign_failure() or "signing failed"
+        print(f"error: could not install the service: gmlx.app could not be signed ({why})",
+              file=sys.stderr)
+        return 1
     if not alive:
         rc = start_background(serve_args, host=host, port=port,
                               config_abspath=config_abspath, log=log,
@@ -2008,8 +2030,7 @@ def service_install_menubar(serve_args: list, *, host: str, port: int,
     rotate_log_if_large(lp, max_bytes=1_000_000)
     plist = render_plist(
         MENUBAR_AGENT_LABEL,
-        [*_agent_entry(cluster_setting(run.get("config_abspath") or config_abspath)),
-         "launch", "menubar", "--foreground", "--launchd"],
+        [*entry, "launch", "menubar", "--foreground", "--launchd"],
         lp, env={"PATH": _agent_path()})
     pp = _menubar_agent_plist_path()
     pp.parent.mkdir(parents=True, exist_ok=True)

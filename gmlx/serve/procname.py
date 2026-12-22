@@ -18,13 +18,13 @@ so it never leaks to grandchildren (MCP tool servers, launchd agents, ...).
 The menu bar additionally runs from a minimal app bundle: notification
 attribution follows NSBundle.mainBundle of the running executable, so a bare
 renamed stub still reports the interpreter's bundle. The bundle, with the
-launchd agents' trampoline in it, is signed ad hoc, best effort, in a
-staging copy whose signed files are then renamed into place; where
-codesign is missing or fails, it runs the stub as copied, under the stub's
-own signature, and a stamp keeps later launches from signing again until
-codesign or the stub changes or the service is installed again. Every
-helper degrades to ``None`` (caller falls back to ``sys.executable``)
-rather than raising into the serve path.
+launchd agents' trampoline in it, is signed ad hoc in a staging copy whose
+Info.plist, trampoline, seal, runtime-lib link and executable are moved into
+place only once signed and verified; where codesign is missing or fails, the
+last signed app stays untouched if it still runs, else ``None`` is returned
+(never the bare stub). A stamp keeps automatic starts from signing again
+until codesign or the stub changes, the retry interval elapses, a manual
+start asks to retry, or the service is installed again.
 
 TCC (microphone, notifications) keys its grants to the binary's code
 signature, and an ad-hoc signature is a per-binary hash: rewriting the copy
@@ -82,6 +82,10 @@ _UUID_NS = uuid.UUID("5d7a1f5e-3c2b-5e0a-9a41-6b0f6c7d8e21")
 _LC_UUID = 0x1B
 # Whether a bundle that did not verify after signing was logged.
 _VERIFY_LOGGED = False
+# Sentinel for callers of _menubar_bundle that do not supply trampoline bytes.
+_UNSET = object()
+# Last standalone trampoline signing error (when the app itself stayed signed).
+_LAST_TRAMPOLINE_ERROR: str | None = None
 
 _INFO_PLIST = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -324,32 +328,33 @@ def pythonpath_holds_cwd(value: str | None = None) -> bool:
     return bool(value) and any(not os.path.isabs(p) for p in value.split(os.pathsep))
 
 
-def launchd_reexec(refresh, argv_tail: list) -> None:
-    """Boot shim for launchd agents: their plists exec the venv interpreter
-    (a path that survives interpreter upgrades), and the entry point calls
-    this to re-exec the same pid through a freshly-refreshed stub/bundle so
+def launchd_reexec(refresh, argv_tail: list) -> bool:
+    """Boot shim for launchd agents: their plists run the gmlx.app trampoline
+    (or, for older installs, the venv interpreter), and the entry point calls
+    this to re-exec the same pid through a freshly-refreshed app bundle so
     ps and TCC see "gmlx". Refreshing *before* the exec is the point - a
     plist that execs a copied stub directly crash-loops in dyld forever
     after an interpreter swap, since no gmlx code runs before the exec.
 
-    ``refresh`` is :func:`named_python` or :func:`menubar_bundle`; on None
-    or exec failure this returns and the caller keeps running under the
-    venv interpreter (shows as "Python" - better than a crash loop). The
-    env guard keeps the exec'd process from re-execing in turn."""
+    Returns True when this process is already running inside the re-exec'd
+    target (``GMLX_LAUNCHD_REEXEC`` was set). Returns False when ``refresh``
+    gives no target, raises, or ``os.execve`` fails; the caller decides how
+    to handle it without prompting as plain Python."""
     if os.environ.pop("GMLX_LAUNCHD_REEXEC", None) is not None:
-        return
+        return True
     try:
         target = refresh()
     except Exception:
-        return
+        return False
     if not target:
-        return
+        return False
     env = child_env()
     env["GMLX_LAUNCHD_REEXEC"] = "1"
     try:
         os.execve(target, [*gmlx_argv(target), *argv_tail], env)
     except OSError:
-        return
+        return False
+    return True
 
 
 def gmlx_argv(exe: str) -> list[str]:
@@ -489,20 +494,17 @@ def _codesign_id() -> str:
 
 def _sign_in_stage(exe: Path, script: bytes | None, info: str | None = None,
                    own: bool = True) -> str | None:
-    """Build the bundle of ``exe`` again in a staging folder beside it,
-    from the stub, the plist text ``info`` and the trampoline ``script``
-    when there is one; give its executable its own LC_UUID when ``own``
-    (the cluster's plist); sign it; and rename its seal
-    and then its executable into the bundle. The patch breaks the stub's
-    own signature, and macOS kills a patched executable that awaits its
-    signature at exec, so the live path holds only the stub as copied or
-    the signed copy. The bundle's own trampoline is signed in place, as
-    the same text signs the same, and its text is never written here: a
-    service install that writes a new one while this signs keeps it, and
-    signs it alone or, with the cluster's keys, has the next launch sign
-    the bundle again. Returns None once signed, else why not."""
+    """Build the bundle of ``exe`` in a staging folder beside it, from the
+    stub, the plist text ``info`` and the trampoline ``script`` when there
+    is one; give its executable its own LC_UUID when ``own`` (the cluster's
+    plist); sign only the staged copies; and move them into the live bundle
+    only once ``codesign --verify`` passes. A failed sign leaves the live
+    bundle byte for byte as it was. Returns None once signed and swapped,
+    else why not."""
     contents = exe.parent.parent
     base = contents.parent.parent
+    base.mkdir(parents=True, exist_ok=True)
+    unsigned = base / f"{PROC_NAME}.app.unsigned"
     now = time.time()
     for old in base.glob(f"{PROC_NAME}.app.stage.*"):
         with contextlib.suppress(OSError):
@@ -514,6 +516,7 @@ def _sign_in_stage(exe: Path, script: bytes | None, info: str | None = None,
         bin_ = staged / "MacOS" / exe.name
         bin_.parent.mkdir(parents=True)
         (staged / "Info.plist").write_text(_INFO_PLIST if info is None else info)
+        (staged / "Info.plist").chmod(0o644)
         src = _stub_path()
         shutil.copyfile(src, bin_)
         bin_.chmod(0o755)
@@ -525,47 +528,122 @@ def _sign_in_stage(exe: Path, script: bytes | None, info: str | None = None,
             tramp.chmod(0o755)
         if own:
             _set_own_uuid(bin_)
-        why = _sign_bundle(bin_, [tramp, exe.parent / tramp.name] if tramp else [])
+        why = _sign_bundle(bin_, [tramp] if tramp is not None else [])
         if why is not None:
             return why
-        # The seal goes first: the stub as copied runs under its own
-        # signature whatever seal sits beside it.
+        # Mark before mutating the live bundle so a crash mid-swap forces
+        # the next launch to rebuild and sign instead of trusting mixed files.
+        _atomic_write(unsigned, "")
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        if tramp is not None:
+            os.replace(tramp, exe.parent / tramp.name)
         seal = staged / "_CodeSignature"
         if seal.is_dir():
-            (contents / "_CodeSignature").mkdir(exist_ok=True)
+            live_seal = contents / "_CodeSignature"
+            live_seal.mkdir(exist_ok=True)
+            keep = set()
             for f in seal.iterdir():
-                os.replace(f, contents / "_CodeSignature" / f.name)
+                keep.add(f.name)
+                os.replace(f, live_seal / f.name)
+            for f in live_seal.iterdir():
+                if f.name not in keep:
+                    with contextlib.suppress(OSError):
+                        f.unlink()
+        os.replace(staged / "Info.plist", contents / "Info.plist")
+        _link_runtime_lib(exe, src)
         os.replace(bin_, exe)
         return None
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
 
+def _sign_script_staged(script: Path, body: bytes) -> str | None:
+    """Write ``body`` to a temp file beside the bundle, sign it ad hoc, and
+    move it into ``script`` only once signing succeeds. Leaves any existing
+    ``script`` untouched on failure."""
+    base = _app_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(base), prefix=f"{PROC_NAME}-agent.",
+                                    suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(body)
+        tmp.chmod(0o755)
+        done = subprocess.run([_CODESIGN, "-s", "-", "-f", str(tmp)],
+                              capture_output=True, text=True, errors="replace",
+                              timeout=_CODESIGN_TIMEOUT, check=False)
+        if done.returncode != 0:
+            why = " ".join((done.stderr or done.stdout or "").split()) or "no reason given"
+            return f"the trampoline could not be signed ({why})"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(tmp, script)
+        return None
+    except FileNotFoundError:
+        return f"{_CODESIGN} is missing"
+    except subprocess.TimeoutExpired:
+        return f"{_CODESIGN} did not finish in {_CODESIGN_TIMEOUT} s"
+    except Exception as e:  # noqa: BLE001 - signing reports why, never raises
+        return str(e)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def _runs(exe: Path) -> bool:
     """Whether ``exe`` starts and exits 0 on an empty program, as a child
-    with :func:`child_env`."""
+    with :func:`child_env`. Logs exit status or signal on failure."""
     try:
         done = subprocess.run([str(exe), "-c", ""], env=child_env(), stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              timeout=60, check=False)
-    except (OSError, subprocess.SubprocessError):
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              text=True, errors="replace", timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError) as e:
+        _log.warning("%s did not run: %s", exe, e)
         return False
-    return done.returncode == 0
+    if done.returncode == 0:
+        return True
+    rc = done.returncode
+    status = f"signal {-rc}" if rc < 0 else f"exit status {rc}"
+    err = " ".join((done.stderr or "").split())
+    if len(err) > 200:
+        err = err[:200] + "..."
+    _log.warning("%s did not run (%s)%s", exe, status, f": {err}" if err else "")
+    return False
 
 
 def _trampoline_body(exe: str) -> str:
     """The sh script of :func:`agent_trampoline` for the bundle binary
-    ``exe``, with this venv's interpreter as the fallback."""
+    ``exe``. Repairs a broken bundle via a child Python before falling back
+    to cluster-off serving for headless ``serve`` or exiting 0 for the menu
+    bar agent so launchd does not crash-loop."""
     py = stable_executable()
-    return ('#!/bin/sh\n'
-            f'BIN="{exe}"\n'
-            f'PY="{py}"\n'
-            'export PYTHONEXECUTABLE="$PY"\n'
-            'if "$BIN" -c "" 2>/dev/null; then\n'
-            '    export GMLX_LAUNCHD_REEXEC=1\n'
-            '    exec "$BIN" -P -m gmlx "$@"\n'
-            'fi\n'
-            'exec "$PY" -P -m gmlx "$@"\n')
+    return (
+        '#!/bin/sh\n'
+        f'BIN="{exe}"\n'
+        f'PY="{py}"\n'
+        'export PYTHONEXECUTABLE="$PY"\n'
+        'if "$BIN" -c "" 2>/dev/null; then\n'
+        '    export GMLX_LAUNCHD_REEXEC=1\n'
+        '    exec "$BIN" -P -m gmlx "$@"\n'
+        'fi\n'
+        'REASON=$("$PY" -P -c "import gmlx.serve.procname as p; '
+        'ok = p.menubar_bundle(retry=True) is not None; '
+        'why = p.bundle_sign_failure() or \'signing failed\' if not ok else \'\'; '
+        'print(\' \'.join(why.split())); '
+        'raise SystemExit(0 if ok else 1)")\n'
+        'if [ $? -eq 0 ] && "$BIN" -c "" 2>/dev/null; then\n'
+        '    export GMLX_LAUNCHD_REEXEC=1\n'
+        '    exec "$BIN" -P -m gmlx "$@"\n'
+        'fi\n'
+        'REASON="${REASON:-gmlx.app could not be rebuilt or signed}"\n'
+        'if [ "$1" = "serve" ]; then\n'
+        '    echo "warning: gmlx.app could not run ($REASON); starting server with cluster off" >&2\n'
+        '    export GMLX_CLUSTER=0\n'
+        '    export GMLX_CLUSTER_OFF_REASON="gmlx.app could not run ($REASON)"\n'
+        '    exec "$PY" -P -m gmlx "$@"\n'
+        'fi\n'
+        'echo "error: gmlx.app could not run ($REASON); menu bar agent exiting" >&2\n'
+        'exit 0\n'
+    )
 
 
 def _bundle_exe() -> Path:
@@ -592,7 +670,8 @@ def cluster_keys_in_bundle() -> bool:
 
 def bundle_sign_failure() -> str | None:
     """Why the gmlx.app bundle on disk is not signed, as the last
-    :func:`menubar_bundle` recorded it, or None when it is signed."""
+    :func:`menubar_bundle` or :func:`agent_trampoline` recorded it, or None
+    when it is signed."""
     base = _app_dir()
     unsigned = base / f"{PROC_NAME}.app.unsigned"
     try:
@@ -600,7 +679,9 @@ def bundle_sign_failure() -> str | None:
     except OSError:
         why = None
     if why is None and (base / f"{PROC_NAME}.app.signed").exists():
-        return None
+        return _LAST_TRAMPOLINE_ERROR
+    if why is None and _LAST_TRAMPOLINE_ERROR is not None:
+        return _LAST_TRAMPOLINE_ERROR
     return (why[2].strip() if why and len(why) == 3 else "") or "no reason recorded"
 
 
@@ -623,7 +704,7 @@ def _cluster_wanted(enabled: bool | None) -> bool:
         return False
 
 
-def menubar_bundle(cluster: bool | None = None) -> str | None:
+def menubar_bundle(cluster: bool | None = None, *, retry: bool = False) -> str | None:
     """Executable path inside a minimal gmlx.app bundle (so notification
     prompts read "gmlx"), or None. Spawn with :func:`child_env`.
 
@@ -643,19 +724,21 @@ def menubar_bundle(cluster: bool | None = None) -> str | None:
     asked for once more. In the bundle's own process, as the menu bar
     runs, this changes nothing and gives the bundle's executable.
 
-    The executable takes its own LC_UUID in a staging copy that is signed
-    and then renamed into place (:func:`_sign_in_stage`). Where codesign
-    is missing or fails, the executable is the stub as copied, under its
-    own signature, with one line; when that copy does not run either,
-    this gives None, and the caller runs python. A stamp beside the
-    bundle records the failure, and later launches take its outcome
-    without signing until codesign, gmlx, the stub, the plist or the
-    trampoline changes, the service is installed again, or the stamp's
-    age, past or ahead of the clock, reaches _RETRY_S."""
-    return _menubar_bundle(cluster)[0]
+    The bundle is built and signed in a staging copy, and swapped into
+    place only once signed and verified (:func:`_sign_in_stage`). Where
+    codesign is missing or fails, the last signed app stays untouched and
+    is returned if it still runs; otherwise this returns None (never an
+    unsigned copy). A stamp beside the bundle records the failure, and
+    later automatic starts take its outcome without signing until
+    codesign, gmlx, the stub, the plist or the trampoline changes, the
+    caller passes ``retry=True`` (manual start or service install), or
+    the stamp's age reaches ``_RETRY_S``."""
+    return _menubar_bundle(cluster, retry=retry)[0]
 
 
-def _menubar_bundle(cluster: bool | None) -> tuple[str | None, bool]:
+def _menubar_bundle(cluster: bool | None, *, trampoline=_UNSET,
+                    require_signed: bool = False,
+                    retry: bool = False) -> tuple[str | None, bool]:
     """:func:`menubar_bundle`, and whether it signed the trampoline."""
     global _VERIFY_LOGGED
 
@@ -674,79 +757,95 @@ def _menubar_bundle(cluster: bool | None) -> tuple[str | None, bool]:
             on_disk = None
         lan = (on_disk is not None and _CLUSTER_MARK in on_disk) or _cluster_wanted(cluster)
         info = _info_plist(lan)
-        if on_disk != info:
-            # Atomic write: an interrupted write must not leave a truncated
-            # Info.plist for a later launch to read.
-            _atomic_write(plist, info, mode=0o644)
         # Stamps outside the bundle: codesign seals the bundle's
         # subcomponents and refuses to sign with a foreign file in
         # Contents/MacOS.
         src = base / f"{PROC_NAME}.app.src"
         signed = base / f"{PROC_NAME}.app.signed"
         unsigned = base / f"{PROC_NAME}.app.unsigned"
-        # A sign cut short leaves the unsigned stamp, so the bundle is
-        # never taken for one an earlier gmlx signed.
-        copied = _copy_stub(exe, stamp=src, mark=unsigned)
+        src_path = _stub_path()
+        st = os.stat(src_path)
+        src_stamp = f"{src_path} {st.st_size} {st.st_mtime}"
         try:
-            script = (exe.parent / f"{PROC_NAME}-agent").read_bytes()
-        except FileNotFoundError:
-            script = None
+            src_same = exe.is_file() and src.read_text() == src_stamp
+        except OSError:
+            src_same = False
+        if trampoline is _UNSET:
+            try:
+                script = (exe.parent / f"{PROC_NAME}-agent").read_bytes()
+            except FileNotFoundError:
+                script = None
+        else:
+            script = trampoline
         # Without the cluster's keys, as before them, a new trampoline is
         # signed alone (agent_trampoline) and the bundle keeps its signature.
         tramp = (hashlib.sha256(script).hexdigest() if script is not None else "none"
                  ) if lan else "-"
-        want = (hashlib.sha256(info.encode()).hexdigest() + " "
-                + (src.read_text() if src.exists() else "") + " " + tramp)
+        want = hashlib.sha256(info.encode()).hexdigest() + " " + src_stamp + " " + tramp
         try:
-            # An unsigned stamp beside a matching signed one is a sign cut
-            # short after a copy: the copy is not the signed executable.
-            same = signed.read_text() == want and not unsigned.exists()
+            unsigned_text = unsigned.read_text()
+            unsigned_exists = True
+        except OSError:
+            unsigned_text = ""
+            unsigned_exists = False
+        had_unswapped = unsigned_exists and unsigned_text == ""
+        try:
+            # An unsigned stamp beside a matching signed one is a swap cut
+            # short: the live bundle may hold mixed files.
+            same = (src_same and on_disk == info
+                    and signed.read_text() == want and not unsigned_exists)
         except OSError:
             same = False
-        if (not same and not copied and not lan and on_disk == info
-                and not signed.exists() and not unsigned.exists()):
+        if (not same and src_same and not lan and on_disk == info
+                and not signed.exists() and not unsigned_exists):
             # Signed by a gmlx that kept no stamp, under this plist and
             # this stub: a new signature would only ask for its grants again.
+            _atomic_write(src, src_stamp)
             _atomic_write(signed, want)
             same = True
+        if same:
+            _link_runtime_lib(exe, src_path)
+            _retire_cache_bundle()
+            return str(exe), False
+        key = f"{want} {_codesign_id()} {_gmlx_version()}"
+        last = unsigned_text.split("\n", 2) if unsigned_exists else []
+        try:
+            # A stamp dated ahead, from a clock set back, ages from now too.
+            fresh = unsigned_exists and abs(time.time() - unsigned.stat().st_mtime) < _RETRY_S
+        except OSError:
+            fresh = False
         sealed = False
-        if copied or not same:
-            key = f"{want} {_codesign_id()} {_gmlx_version()}"
-            try:
-                last = unsigned.read_text().split("\n", 2)
-                # A stamp dated ahead, from a clock set back, ages from now too.
-                fresh = abs(time.time() - unsigned.stat().st_mtime) < _RETRY_S
-            except OSError:
-                last, fresh = [], False
-            if len(last) == 3 and last[0] == key and fresh:
-                runs, why = last[1] == "runs", last[2]
+        if not retry and len(last) == 3 and last[0] == key and fresh:
+            why = last[2]
+            runs = (not require_signed and last[1] == "runs"
+                    and exe.is_file() and signed.exists())
+        else:
+            why = _sign_in_stage(exe, script, info, own=lan)
+            sealed = script is not None and why is None
+            if why is None:
+                unsigned.unlink(missing_ok=True)
+                _atomic_write(src, src_stamp)
+                _atomic_write(signed, want)
+                _retire_cache_bundle()
+                return str(exe), sealed
+            # Keep signed and the live bundle intact so a working signed app
+            # can still run until signing recovers.
+            last_runs = (not require_signed and not had_unswapped
+                         and exe.is_file() and signed.exists() and _runs(exe))
+            runs = last_runs
+            _atomic_write(unsigned, f"{key}\n{'runs' if last_runs else 'fails'}\n{why}")
+        if not _VERIFY_LOGGED:
+            _VERIFY_LOGGED = True
+            if runs:
+                _log.warning("the %s.app bundle could not be signed: %s; "
+                             "keeping the last signed app", PROC_NAME, why)
             else:
-                if not unsigned.exists():
-                    _atomic_write(unsigned, "")
-                why = _sign_in_stage(exe, script, info, own=lan)
-                # A failed sign sealed nothing: the trampoline is signed alone.
-                sealed = script is not None and why is None
-                if why is None:
-                    unsigned.unlink(missing_ok=True)
-                    _atomic_write(signed, want)
-                else:
-                    signed.unlink(missing_ok=True)
-                    if not copied:
-                        # A copy signed before, under the plist or the
-                        # trampoline it had then.
-                        _atomic_write(exe, Path(_stub_path()).read_bytes(), mode=0o755)
-                    runs = _runs(exe)
-                    _atomic_write(unsigned, f"{key}\n{'runs' if runs else 'fails'}\n{why}")
-            if why is not None:
-                if not _VERIFY_LOGGED:
-                    _VERIFY_LOGGED = True
-                    _log.warning("the %s.app bundle is not signed: %s; it runs the "
-                                 "interpreter as copied, and macOS may not name gmlx in "
-                                 "its prompts", PROC_NAME, why)
-                if not runs:
-                    return None, sealed
+                _log.warning("the %s.app bundle is not signed: %s; "
+                             "no usable %s.app is available", PROC_NAME, why, PROC_NAME)
+        if not runs:
+            return None, False
         _retire_cache_bundle()
-        return str(exe), sealed
+        return str(exe), False
     except OSError:
         return None, False
 
@@ -754,12 +853,14 @@ def _menubar_bundle(cluster: bool | None) -> tuple[str | None, bool]:
 def agent_trampoline(cluster: bool | None = None) -> str | None:
     """A signed sh trampoline inside gmlx.app that execs the bundle binary
     with the plist's arguments, which launchd agents name in their
-    ProgramArguments; None on other systems or on a failure. It is
-    written into the bundle. With the cluster's keys in the plist,
-    :func:`menubar_bundle` then signs the bundle, so its one seal holds
-    it; without them a new trampoline is signed alone and the bundle
-    keeps its signature and its TCC grants. Two attribution systems key
-    on two different things, and the trampoline is what satisfies both:
+    ProgramArguments; None on other systems or on a failure. The new script
+    is staged and signed before replacing any live file: with the cluster's
+    keys in the plist (or when the bundle itself needs signing),
+    :func:`menubar_bundle` signs the bundle and script together; without
+    them on an already signed bundle, only the new script is signed and
+    swapped in so the app keeps its signature and TCC grants. Two
+    attribution systems key on two different things, and the trampoline is
+    what satisfies both:
 
     - Login Items (BTM) names an agent after the plist's executable. The
       venv python there reads as a "Python" login item; a script inside
@@ -773,45 +874,41 @@ def agent_trampoline(cluster: bool | None = None) -> str | None:
 
     The stale-copy hazard (interpreter swap -> dyld abort -> KeepAlive
     crash loop) is handled by probing the bundle binary first: on failure
-    the script falls back to the venv python, which boots attributed as
-    python for that one session while its entry point refreshes the bundle
-    for the next launch (procname.launchd_reexec). The happy path sets the
-    reexec guard itself - it is already running the right binary.
+    a child Python rebuilds the bundle and retries it. If it still does not
+    run, headless ``serve`` starts with the cluster off and the menu bar
+    agent logs the reason and exits 0. The happy path sets the reexec guard
+    itself - it is already running the right binary.
 
     Only the service install calls this, so only it and its reinstall
     write the trampoline; the menu bar raised from another venv calls
     :func:`menubar_bundle` alone, which seals the trampoline as it is."""
+    global _LAST_TRAMPOLINE_ERROR
+
     if sys.platform != "darwin":
         return None
     try:
         exe = _bundle_exe()
         script = exe.parent / f"{PROC_NAME}-agent"
-        body = _trampoline_body(str(exe))
+        body_text = _trampoline_body(str(exe))
+        body = body_text.encode()
         try:
-            same = script.read_text() == body
+            same = script.read_bytes() == body
         except OSError:
             same = False
-        if not same:
-            _atomic_write(script, body, mode=0o755)
     except OSError:
         return None
-    # An install tries to sign again where an earlier launch could not. The
-    # stamp stays, emptied, so the bundle is not taken for one an earlier
-    # gmlx signed.
-    unsigned = _app_dir() / f"{PROC_NAME}.app.unsigned"
-    with contextlib.suppress(OSError):
-        if unsigned.exists():
-            _atomic_write(unsigned, "")
-    exe_path, sealed = _menubar_bundle(cluster)
+    # A service install requires a signed bundle and retries immediately,
+    # leaving any existing bundle and trampoline untouched on failure.
+    exe_path, sealed = _menubar_bundle(cluster, trampoline=body,
+                                       require_signed=True, retry=True)
     if exe_path is None:
         return None
     if not same and not sealed:
-        # A script's signature lives in its xattrs, so this never touches
-        # the exe's TCC-keyed CDHash.
-        with contextlib.suppress(Exception):
-            subprocess.run([_CODESIGN, "-s", "-", "-f", str(script)],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=_CODESIGN_TIMEOUT, check=False)
+        why = _sign_script_staged(script, body)
+        if why is not None:
+            _LAST_TRAMPOLINE_ERROR = why
+            return None
+    _LAST_TRAMPOLINE_ERROR = None
     return str(script) if script.is_file() else None
 
 
