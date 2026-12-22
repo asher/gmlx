@@ -38,8 +38,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Background `gmlx serve` now starts on python.org Python on macOS (signs the
-  launcher copy when needed, or uses `sys.executable` with cluster off).
+- Background `gmlx serve` now starts on python.org Python on macOS.
 - On macOS, menu bar and service prompts always name gmlx, never Python.
   Re-run `gmlx service install` to update existing services.
 - `gmlx train` and `gmlx distill eval` run every layer of a Falcon-H1 model,

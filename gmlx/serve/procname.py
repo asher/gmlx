@@ -418,7 +418,7 @@ def _prepare_named_copy(dest: Path, src: str) -> tuple[bool, str | None]:
         shutil.copyfile(src, tmp)
         tmp.chmod(0o755)
         _link_runtime_lib(dest, src)
-        run_why = _runs_error(tmp)
+        run_why = _runs_error(tmp, log=False)
         if run_why is not None:
             try:
                 signed = subprocess.run(
@@ -435,7 +435,7 @@ def _prepare_named_copy(dest: Path, src: str) -> tuple[bool, str | None]:
                 why = (" ".join((signed.stderr or signed.stdout or "").split())
                        or f"exit status {signed.returncode}")
                 return False, f"codesign failed ({why})"
-            run_why = _runs_error(tmp)
+            run_why = _runs_error(tmp, log=False)
             if run_why is not None:
                 return False, f"the signed copy does not run ({run_why})"
         os.replace(tmp, dest)
@@ -477,7 +477,7 @@ def named_python() -> str | None:
             stamp_same = False
         if stamp_same:
             _link_runtime_lib(dest, src)
-            if _runs_error(dest) is None:
+            if _runs_error(dest, log=False) is None:
                 return str(dest)
         ok, why = _prepare_named_copy(dest, src)
         if ok:
@@ -720,16 +720,17 @@ def _verifies(exe: Path) -> bool:
     return False
 
 
-def _runs_error(exe: Path) -> str | None:
+def _runs_error(exe: Path, *, log: bool = True) -> str | None:
     """Run ``exe -P -c 'import gmlx'`` under :func:`child_env`. Returns None
-    when it exits 0, else a short reason that is also logged."""
+    when it exits 0, else a short reason (logged when ``log`` is true)."""
     try:
         done = subprocess.run([str(exe), "-P", "-c", "import gmlx"],
                               env=child_env(), stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                               text=True, errors="replace", timeout=60, check=False)
     except (OSError, subprocess.SubprocessError) as e:
-        _log.warning("%s did not run: %s", exe, e)
+        if log:
+            _log.warning("%s did not run: %s", exe, e)
         return str(e)
     if done.returncode == 0:
         return None
@@ -739,7 +740,8 @@ def _runs_error(exe: Path) -> str | None:
     if len(err) > 200:
         err = err[:200] + "..."
     detail = f"{status}: {err}" if err else status
-    _log.warning("%s did not run (%s)", exe, detail)
+    if log:
+        _log.warning("%s did not run (%s)", exe, detail)
     return detail
 
 

@@ -1163,7 +1163,7 @@ def test_the_menu_bar_s_own_process_leaves_its_app_as_it_is(monkeypatch, tmp_pat
     lib = py.parent.parent / "lib"
     stamps = {p.name: p.read_bytes() for p in lc.procname._app_dir().glob("gmlx.app.*")}
     monkeypatch.setattr(lc.procname, "_stub_path", lambda: os.path.realpath(exe))
-    monkeypatch.setattr(lc.procname, "_runs_error", lambda p: None)
+    monkeypatch.setattr(lc.procname, "_runs_error", lambda p, *, log=True: None)
     server = lc.procname.named_python()
     assert server is not None
     assert lc.procname.menubar_bundle(cluster) == str(exe)
@@ -3039,9 +3039,10 @@ def test_named_python_repairs_broken_copy_and_keeps_working_copy(monkeypatch, tm
         lib_link.symlink_to(prev_target)
 
 
-def test_named_python_signs_when_unsigned_copy_fails(monkeypatch, tmp_path):
+def test_named_python_signs_when_unsigned_copy_fails(monkeypatch, tmp_path, caplog):
     """When an unsigned copy fails -P -c 'import gmlx' and signing fixes it,
-    named_python() stages and signs in proc/, swaps it in, and returns it."""
+    named_python() stages and signs in proc/, swaps it in, returns it, and
+    logs no alarming warning."""
     import stat
     from pathlib import Path
 
@@ -3051,21 +3052,23 @@ def test_named_python_signs_when_unsigned_copy_fails(monkeypatch, tmp_path):
     calls = []
     real_runs_error = lc.procname._runs_error
 
-    def fake_runs_error(exe):
-        calls.append(Path(exe).name)
+    def fake_runs_error(exe, *, log=True):
+        calls.append((Path(exe).name, log))
         if len(calls) == 1:
             return "signal 9"
-        return real_runs_error(exe)
+        return real_runs_error(exe, log=log)
 
     sign_log = tmp_path / "sign.log"
     tool = tmp_path / "codesign"
     tool.write_text(f'#!/bin/sh\necho "$@" >> "{sign_log}"\nexec /usr/bin/codesign "$@"\n')
     tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+    caplog.set_level("WARNING", logger="gmlx.serve.procname")
     monkeypatch.setattr(lc.procname, "_runs_error", fake_runs_error)
     monkeypatch.setattr(lc.procname, "_CODESIGN", str(tool))
     got = lc.procname.named_python()
     assert got == str(dest)
-    assert len(calls) == 2 and calls[0] != dest.name
+    assert len(calls) == 2 and calls[0][0] != dest.name and calls[0][1] is False
+    assert caplog.records == []
     logged = sign_log.read_text()
     assert "-s - -f --identifier gmlx" in logged
     assert _codesign_verify(got).returncode == 0
