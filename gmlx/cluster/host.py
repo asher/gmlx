@@ -3011,8 +3011,8 @@ def _spec(path: str, identity: str, start: int, end: int, kv_bytes: int, *,
           tables: str | None = None, dtype: str | None = None) -> SegmentSpec:
     """The spec of layers ``[start, end)`` of the GGUF at ``path``, from its
     headers, or with ``vlm`` of the language model its config builds, under
-    the rope options ``rope``. A range that is no segment of it, one that
-    holds layer 0, which stays on the coordinator, a carried config this
+    the rope options ``rope``. A range that is no segment of it, layer 0
+    on a ``coordinator_first_only`` model, a carried config this
     copy of the GGUF does not make, and options its architecture does not
     take are refused. ``tables`` is the table setting the layers are
     priced under, None this Mac's own."""
@@ -3039,12 +3039,16 @@ def _spec(path: str, identity: str, start: int, end: int, kv_bytes: int, *,
                                  f"build: {e!r}") from None
         else:
             model_type, cspec = model_spec(path)
-        seg = Segment.of(cspec, start, end)
-        if seg.on_coordinator:
-            raise SegmentOpError(Status.E_REFUSED, "layer 0 stays on the coordinator")
+        seg = Segment.of(cspec, start, end, coordinator=False)
+        if seg.start == 0 and cspec.coordinator_first_only:
+            raise SegmentOpError(
+                Status.E_REFUSED,
+                cspec.coordinator_reason or "layer 0 stays on the coordinator",
+            )
         # A range that starts or ends inside the layers a split keeps
         # together, a VLM's deepstack layers among them, is no segment.
-        if start not in cspec.cuts or (end != cspec.n_layers and end not in cspec.cuts):
+        if (start != 0 and start not in cspec.cuts) or (
+                end != cspec.n_layers and end not in cspec.cuts):
             raise ValueError(f"layers {start}-{end} are no segment of this model: its "
                              f"cuts are {_ranges(cspec.cuts)}")
     except (ClusterRefusal, ValueError, NotImplementedError) as e:

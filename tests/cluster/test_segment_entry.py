@@ -1026,7 +1026,7 @@ def test_a_load_that_hangs_once_its_bytes_are_read_fails_at_timeout_s(follower, 
 
 @pytest.mark.parametrize("ask, status, words", [
     ({"file": "other.gguf"}, Status.E_NOT_FOUND, "no copy of other.gguf"),
-    ({"start": 0}, Status.E_REFUSED, "layer 0 stays on the coordinator"),
+    ({"start": 0, "end": 0}, Status.E_REFUSED, "is not a range"),
     ({"end": 9}, Status.E_REFUSED, "is not a range"),
     ({"identity": "ab" * 32}, Status.E_NOT_FOUND, "no copy of tiny.gguf"),
     ({"kv_bytes": -1}, Status.E_PROTO, "kv_bytes"),
@@ -1197,9 +1197,9 @@ def test_each_load_of_a_split_says_how_the_coordinators_load_runs_the_attention(
     prep = SimpleNamespace(model_path=model, vision=None, rope=None, env=None,
                            identity="ab" * 32,
                            priced=SimpleNamespace(facts={"model_type": "minimax_m3"}))
-    plan = SimpleNamespace(placements=[None, *[SimpleNamespace(node=n, start=s, end=e,
-                                                               kv_bytes=0)
-                                               for n, s, e in (("beta", 2, 4), ("gamma", 4, 6))]])
+    remotes = [SimpleNamespace(node=n, start=s, end=e, kv_bytes=0)
+               for n, s, e in (("beta", 2, 4), ("gamma", 4, 6))]
+    plan = SimpleNamespace(placements=[None, *remotes], remote_placements=tuple(remotes))
     assert prepare.Splits._load(None, prep, plan, {"beta": None, "gamma": None}) is None
     side = gguf_identity(str(tmp_path / "alpha" / "m-indexer.gguf"))
     assert [kw["msa"] for kw in seen] == [
@@ -1233,8 +1233,8 @@ def test_each_load_of_a_split_runs_the_attention_under_the_models_env_window(
     prep = SimpleNamespace(model_path=model, vision=None, rope=None, env=env,
                            identity="ab" * 32,
                            priced=SimpleNamespace(facts={"model_type": "minimax_m3"}))
-    plan = SimpleNamespace(placements=[None, SimpleNamespace(node="beta", start=2, end=4,
-                                                             kv_bytes=0)])
+    remote = SimpleNamespace(node="beta", start=2, end=4, kv_bytes=0)
+    plan = SimpleNamespace(placements=[None, remote], remote_placements=(remote,))
     assert prepare.Splits._load(None, prep, plan, {"beta": None}) is None
     assert [kw["msa"] for kw in seen] == [want]
     assert "GMLX_MSA_DISABLE" not in os.environ and "GMLX_INDEXER_SIDECAR" not in os.environ
@@ -1292,8 +1292,8 @@ def test_each_load_of_a_split_carries_the_models_table_setting(monkeypatch, env,
     prep = SimpleNamespace(model_path="/m.gguf", vision=None, rope=None, env=env,
                            identity="ab" * 32,
                            priced=SimpleNamespace(facts={"model_type": "llama"}))
-    plan = SimpleNamespace(placements=[None, SimpleNamespace(node="beta", start=2, end=4,
-                                                             kv_bytes=0)])
+    remote = SimpleNamespace(node="beta", start=2, end=4, kv_bytes=0)
+    plan = SimpleNamespace(placements=[None, remote], remote_placements=(remote,))
     assert prepare.Splits._load(None, prep, plan, {"beta": None}) is None
     assert [kw["tables"] for kw in seen] == [want]
 
@@ -1360,9 +1360,9 @@ def test_a_split_whose_own_sidecar_cannot_be_read_closes_its_links_and_is_declin
     prep = SimpleNamespace(model_path=model, vision=None, rope=None, env=None,
                            identity="ab" * 32,
                            priced=SimpleNamespace(facts={"model_type": "minimax_m3"}))
-    plan = SimpleNamespace(placements=[None, *[SimpleNamespace(node=n, start=s, end=e,
-                                                               kv_bytes=0)
-                                               for n, s, e in (("beta", 2, 4), ("gamma", 4, 6))]])
+    remotes = [SimpleNamespace(node=n, start=s, end=e, kv_bytes=0)
+               for n, s, e in (("beta", 2, 4), ("gamma", 4, 6))]
+    plan = SimpleNamespace(placements=[None, *remotes], remote_placements=tuple(remotes))
     with pytest.raises(ClusterRefusal) as e:
         prepare.Splits._load(None, prep, plan, links)
     assert str(e.value) == (f"the indexer sidecar of m.gguf: GMLX_INDEXER_SIDECAR not found: "

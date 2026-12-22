@@ -1122,16 +1122,16 @@ of these keys:
 | Key | Default | Meaning |
 |-----|---------|---------|
 | <a id="modelsclustersplit"></a>`split` | `cluster.split` | `auto` splits only a model that does not fit this Mac, `never` keeps it on this Mac, `always` splits it or fails to load |
-| <a id="modelsclusternodes"></a>`nodes` | the plan's | The Macs to use, by name: this Mac first, then at least one paired Mac. One name alone is refused. |
+| <a id="modelsclusternodes"></a>`nodes` | the plan's | The Macs to use in layer order, by name: this Mac at any position and at least one paired Mac. One name alone is refused. |
 | <a id="modelsclustercuts"></a>`cuts` | the plan's | The layer each Mac after the first starts at, in rising order |
-| <a id="modelsclusterctx"></a>`ctx` | the model's context | Context length the plan reserves KV for |
+| <a id="modelsclusterctx"></a>`ctx` | the model's context | Target context length the plan aims to reserve KV for (not a refusal limit when weights fit) |
 | <a id="modelsclusterwidth"></a>`width` | `1` | Requests at once the plan reserves KV for |
 | <a id="modelsclusteroptimize"></a>`optimize` | `cluster.optimize` | What this model's cuts favor: `decode`, `prefill` or `balanced` |
 | <a id="modelsclusterprefill_weight"></a>`prefill_weight` | `cluster.prefill_weight` | The share of prompt time in `balanced` for this model |
 
 `cluster: false` means `never`. `nodes` and `cuts` under `split: never`
 are an error, and with both set there is one cut fewer than nodes. When
-`cluster.name` is set, the first of `nodes` must be that name.
+`cluster.name` is set, that name must appear in `nodes`, at any position.
 
 ## Chat themes
 

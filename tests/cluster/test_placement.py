@@ -294,12 +294,15 @@ def test_pins_fix_the_macs_and_the_cuts():
     too_big = _plan(offers, pins=Pins(("alpha", "beta"), (50,)))
     assert too_big.kind == "split" and not too_big.fits
     assert "the pinned plan does not fit: alpha needs" in too_big.reasons[-1]
-    for pins, why in ((Pins(("beta", "alpha"), ()), "first is this Mac, alpha"),
+    for pins, why in ((Pins(("beta", "gamma"), ()), "do not include this Mac, alpha"),
                       (Pins(("alpha", "zeta"), ()), "pinned zeta offers no room"),
                       (Pins((), (0,)), "not a legal cut"),
                       (Pins(("alpha", "beta"), (10, 20)), "2 pinned nodes take 1 cuts")):
         refused = _plan(offers, pins=pins)
         assert refused.kind == "local" and why in refused.reasons[-1], why
+    reversed_pin = _plan(offers, pins=Pins(("beta", "alpha"), ()))
+    assert reversed_pin.kind == "split" and reversed_pin.coordinator_index == 1
+    assert reversed_pin.nodes == ("beta", "alpha")
 
 
 def test_a_profile_puts_more_layers_on_the_faster_mac():
@@ -372,7 +375,8 @@ def test_the_pruned_search_plans_as_every_order_would():
     import itertools
 
     rng = random.Random(11)
-    every = lambda pr, me, peers, r, *_: itertools.permutations(peers, r)  # noqa: E731
+    every = lambda pr, me, peers, r, *a, coord_idx=0, **kw: (  # noqa: E731
+        (*p[:coord_idx], me, *p[coord_idx:]) for p in itertools.permutations(peers, r))
     pruned = placement._orders
     for _ in range(150):
         n = rng.randint(4, 24)
@@ -486,7 +490,7 @@ def test_a_search_that_finds_no_order_stops_at_its_step_limit(monkeypatch):
     plan = plan_split(costs, spec, [_me(2.5), *peers[1:]], ctx=10)
     said = " ".join(plan.reasons)
     assert plan.kind == "local" and not plan.fits
-    assert "300 partial orders for a split over 10 Macs: none of those holds it" in said
+    assert "300 partial orders for a split over 9, 10 Macs: none of those holds it" in said
     assert "best of those" not in said
 
 
@@ -518,7 +522,7 @@ def test_pinned_cuts_are_never_said_to_be_chosen_from_the_profile():
     assert "cuts pinned: 40" in said and "chosen" not in said and "fewest Macs" not in said
     assert "does not time" not in said
     cuts_only = _plan(offers, pins=Pins((), (40,)), profile=fast)
-    assert cuts_only.nodes == ("alpha", "gamma")
+    assert cuts_only.nodes == ("gamma", "alpha") and cuts_only.coordinator_index == 1
     said = " ".join(cuts_only.reasons)
     assert "the Macs chosen for the least estimated token time from the profile" in said
     assert "cuts chosen" not in said and "fewest Macs" not in said
@@ -529,7 +533,7 @@ def test_a_split_always_has_this_mac_at_layer_0_and_another_mac():
     there = Placement("beta", 30, 60, 1, 1, 2, 10)
     Plan("split", (Placement("alpha", 0, 30, 1, 1, 2, 10), there), 1000, 1, True)
     for placements in ((here,), (there, here)):
-        with pytest.raises(ValueError, match="layer 0 on this Mac"):
+        with pytest.raises(ValueError, match="layers from 0 on at least two Macs"):
             Plan("split", placements, 1000, 1, True)
     assert Plan("local", (here,), 1000, 1, True).nodes == ("alpha",)
 
@@ -835,7 +839,7 @@ def test_cluster_plan_prices_a_model_in_its_env_window(llama, paired, monkeypatc
 @pytest.mark.parametrize("argv, err", [
     (["--cuts", "3,2"], "must be positive and rise"),
     (["--nodes", "alpha,Beta"], "is not a node name"),
-    (["--nodes", "beta,alpha"], "the first node is this Mac, alpha"),
+    (["--nodes", "beta,gamma"], "must be among the pinned nodes"),
     (["--nodes", "alpha,zeta"], "zeta is not a paired Mac"),
     (["--nodes", "alpha,beta", "--cuts", "1,2"], "2 nodes take 1 cut"),
     (["--nodes", "alpha"], "at least one paired Mac, got only alpha; name two or more"),

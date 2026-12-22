@@ -724,7 +724,10 @@ def _short_now(macs, monkeypatch, room: int):
     monkeypatch.setattr(macs.alpha.pool, "_keep_check",
                         lambda *a, **k: (keep, SimpleNamespace(bytes=GB), 0))
     # This Mac with nothing else loaded would hold the whole model.
-    monkeypatch.setattr(placement, "local_room_bytes", lambda: 100 * GB)
+    monkeypatch.setattr(
+        placement, "local_room_bytes",
+        lambda budget=None: 100 * GB if budget is None else min(100 * GB, budget),
+    )
     calls: list = []
     monkeypatch.setattr(table_stream, "stream_experts_for_memory",
                         lambda path, why=None: why and calls.append((path, why)))
@@ -1121,12 +1124,16 @@ def test_splits_load_prioritizes_e_coordinator_over_lower_index_peer_error(monke
         rope=None,
         hops=None,
     )
+    remotes = (
+        SimpleNamespace(node="peer1", start=2, end=3, kv_bytes=1 << 20),
+        SimpleNamespace(node="peer2", start=3, end=4, kv_bytes=1 << 20),
+    )
     plan = SimpleNamespace(
         placements=[
             SimpleNamespace(node="alpha", start=0, end=2, kv_bytes=1 << 20),
-            SimpleNamespace(node="peer1", start=2, end=3, kv_bytes=1 << 20),
-            SimpleNamespace(node="peer2", start=3, end=4, kv_bytes=1 << 20),
-        ]
+            *remotes,
+        ],
+        remote_placements=remotes,
     )
     links = {
         "peer1": SimpleNamespace(peer="peer1", bye=lambda: None),
@@ -1142,7 +1149,10 @@ def test_local_offer_bytes_respects_budget_and_pinned_busy_models(monkeypatch):
     from gmlx.serve.residency_types import SEGMENT_KIND
     from test_residency import GB, make_pool
 
-    monkeypatch.setattr(placement, "local_room_bytes", lambda: 100 * GB)
+    monkeypatch.setattr(
+        placement, "local_room_bytes",
+        lambda budget=None: 100 * GB if budget is None else min(100 * GB, budget),
+    )
     _, pool, _ = make_pool(40, {
         "/pinned.gguf": 15, "/idle.gguf": 10, "/seg.gguf": 8, "/m.gguf": 15,
     })

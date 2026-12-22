@@ -216,16 +216,17 @@ class Prepared:
     @property
     def local(self):
         """This Mac's placement of the plan."""
-        return self.plan.placements[0] if self.plan is not None else None
+        return self.plan.coordinator if self.plan is not None else None
 
     def local_kv_costs(self) -> list:
-        from .placement import local_kv_costs
+        from .placement import range_kv_costs
 
-        return local_kv_costs(self.priced.costs, self.local.end)
+        local = self.local
+        return range_kv_costs(self.priced.costs, local.start, local.end)
 
     def segment(self):
         """This Mac's segment of the plan, which its load reads alone."""
-        return self.plan.segments(self.priced.spec)[0]
+        return self.plan.segments(self.priced.spec)[self.plan.coordinator_index]
 
     def start_build(self) -> None:
         """The split's build starts here: from now on every LOAD of the
@@ -253,7 +254,9 @@ class Prepared:
 
         self.split = coordinator.install(model, adapter, self.plan, self.hops,
                                          costs=self.priced.costs)
-        self.split.head_layers = head_layers(self.priced.costs, self.local.end)
+        self.split.head_layers = head_layers(
+            self.priced.costs, self.local.start, self.local.end
+        )
         self.split.embeds_first = self.vision is not None
         self.split.on_close = functools.partial(self.splits.learn, self)
         return self.split
@@ -638,11 +641,15 @@ class Splits:
             fit_ctx = getattr(prep.plan, "fit_ctx", None)
             if fit_ctx is not None and fit_ctx < prep.plan.ctx:
                 fit_note = f", fits up to {fit_ctx} tokens of {prep.plan.ctx}"
-            _log.warning("cluster: %s is split over %s, cut at layer%s %s%s", name,
+            coord_note = (
+                f", {prep.plan.coordinator.node} handles requests"
+                if prep.plan.coordinator_index != 0 else ""
+            )
+            _log.warning("cluster: %s is split over %s, cut at layer%s %s%s%s", name,
                          ", ".join(prep.plan.nodes), "" if len(prep.plan.cuts) == 1 else "s",
-                         ", ".join(str(c) for c in prep.plan.cuts), fit_note)
+                         ", ".join(str(c) for c in prep.plan.cuts), coord_note, fit_note)
             if prep.plan.thin:
-                peer = prep.plan.nodes[1]
+                peer = prep.plan.remote_nodes[0]
                 _log.warning("cluster: %s fits %s whole; a request sent to %s loads it there "
                              "with no hops, once requests on this split finish", name, peer,
                              peer)
@@ -846,7 +853,7 @@ class Splits:
                 _bye(links.values())
                 prep.declined = "; ".join(plan.reasons) or "no split fits"
                 return
-            _bye(link for n, link in links.items() if n not in plan.nodes[1:])
+            _bye(link for n, link in links.items() if n not in plan.remote_nodes)
             failed = self._load(prep, plan, links)
             if failed is None:
                 prep.plan, prep.offers = plan, offers
@@ -868,7 +875,7 @@ class Splits:
         """The paired Macs a plan may use: the pinned ones when pinned."""
         peers = list(self.home.peers())
         if pins is not None and pins.nodes:
-            peers = [p for p in peers if p.name in pins.nodes[1:]]
+            peers = [p for p in peers if p.name in pins.nodes and p.name != self.name]
         return peers
 
     def _up(self, pins: Pins | None, skipped: list) -> list:
@@ -966,7 +973,7 @@ class Splits:
         from .contract import adapter_for
         from .hop import dtype_block, load, msa_block, rope_block, tables_block
 
-        remote = plan.placements[1:]
+        remote = plan.remote_placements
         out: list = [None] * len(remote)
         errors: list = [None] * len(remote)
         name = os.path.basename(prep.model_path)

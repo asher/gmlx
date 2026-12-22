@@ -18,6 +18,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   splitting its own models, while it still holds layers for the other Macs.
 - Experimental cluster re-home: reloads a temporarily split model whole
   after `cluster.rehome_idle_s` (300 s) idle once it fits again.
+- Experimental cluster placement: either Mac can coordinate any allowed
+  layer range, and `cluster.ctx` is a target when weights fit.
 - `gmlx rl` and `gmlx.tune.rl.train_rl` run Dr.GRPO, GRPO, and DAPO LoRA
   training on resident GGUFs with memory preflight, Python and subprocess
   verifiers, checkpoints, and eval.

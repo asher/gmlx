@@ -121,8 +121,12 @@ def _split_of_stages(cut: int, stages):
                                   wire_us=0, deserialize_us=0, bytes_out=0, bytes_in=0,
                                   tokens=tokens))
     hop = SimpleNamespace(ledger=led, peer="beta", start=cut, end=8)
-    return SimpleNamespace(hops=[hop], plan=SimpleNamespace(nodes=("alpha", "beta")),
-                           head_layers=0.0)
+    return SimpleNamespace(
+        hops=[hop],
+        plan=SimpleNamespace(nodes=("alpha", "beta"),
+                             coordinator=SimpleNamespace(node="alpha", start=0, end=cut)),
+        head_layers=0.0,
+    )
 
 
 # A prefill stage costs alpha far more than beta whatever its tokens, and

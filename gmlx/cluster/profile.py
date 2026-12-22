@@ -441,11 +441,15 @@ def _link_times(ledger, since: int = 0) -> dict:
     return out
 
 
-def head_layers(costs, end: int) -> float:
-    """What a decode step reads of the head, in layers of ``[0, end)``:
-    its bytes over their mean step bytes (``LayerCosts.step_bytes``). 0
-    when the costs do not say."""
-    step = tuple(getattr(costs, "step_bytes", ()) or ())[:max(0, int(end))]
+def head_layers(costs, start_or_end: int, end: int | None = None) -> float:
+    """What a decode step reads of the head, in layers of ``[start, end)``
+    (or ``[0, end)`` when called with one index): its bytes over their mean
+    step bytes (``LayerCosts.step_bytes``). 0 when the costs do not say."""
+    if end is None:
+        a, b = 0, max(0, int(start_or_end))
+    else:
+        a, b = max(0, int(start_or_end)), max(0, int(end))
+    step = tuple(getattr(costs, "step_bytes", ()) or ())[a:b]
     head = getattr(costs, "head_step_bytes", 0) or 0
     mean = sum(step) / len(step) if step else 0.0
     return float(head) / mean if mean > 0 and head > 0 else 0.0
@@ -461,10 +465,18 @@ def measure(split, since: int = 0) -> dict:
     nodes: dict = {}
     links: dict = {}
     if hops:
-        first = hops[0]
+        coord = split.plan.coordinator
+        coord_layers = coord.end - coord.start
         head = float(getattr(split, "head_layers", 0.0) or 0.0)
-        nodes[split.plan.nodes[0]] = _node_times(first.ledger, lambda s: s.local_us,
-                                                 first.start, head, since)
+        local_ledger = getattr(split, "local_ledger", None)
+        if local_ledger is not None:
+            # local_ledger brackets only local_aux, layers and merge_carry;
+            # it never includes end or lm_head.
+            nodes[coord.node] = _node_times(local_ledger, lambda s: s.local_us,
+                                            coord_layers, 0.0, since)
+        else:
+            nodes[coord.node] = _node_times(hops[0].ledger, lambda s: s.local_us,
+                                            coord_layers, head, since)
     for hop in hops:
         peer = str(hop.peer)
         nodes[peer] = _node_times(hop.ledger, lambda s: s.follower_compute_us,

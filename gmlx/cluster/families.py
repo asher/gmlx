@@ -1071,8 +1071,8 @@ class _HyV4Loop(_WideLoop):
 
 class _HyV4FlashLoop(_WideLoop):
     """Engram layers read n-gram table rows hashed from the token ids and
-    a token history held on the first engram layer's cache. The history
-    stays on the coordinator: a cut lands after the first engram layer.
+    a token history held on the first engram layer's cache (or on the
+    coordinator via ``extra_caches`` when that layer runs on a peer).
     The row ids, the live mask and a prefill chunk's ids of the next chunk
     ride as carry. Each segment reads its own engram layers' rows from the
     table, which every segment holds, then holds the next chunk's, in the
@@ -1087,6 +1087,31 @@ class _HyV4FlashLoop(_WideLoop):
     takes the ops as ``expand_head`` does there."""
 
     made = ("head_ops",)
+
+    def spec(self, trunk) -> ClusterSpec:
+        base = super().spec(trunk)
+        full = tuple(i for i in range(base.n_layers) if not trunk.args.is_swa(i))
+        if not full:
+            return base
+        return replace(
+            base,
+            coordinator_needs_any=full,
+            coordinator_reason=(
+                "this model needs at least one full-attention layer on the coordinator"
+            ),
+        )
+
+    def extra_caches(self, owner, start: int, end: int) -> list:
+        trunk = self.trunk_of(owner)
+        ids = trunk.args.engram_layer_ids
+        if ids and getattr(trunk, "engram_hash", None) is not None and not (
+                start <= ids[0] < end):
+            from gmlx.cache.kv_cache import ArraysCache
+
+            slot = ArraysCache(1)
+            slot.kv_policy_exempt = True
+            return [slot]
+        return []
 
     def cut_ok(self, trunk, c):
         a = trunk.args
@@ -1119,7 +1144,9 @@ class _HyV4FlashLoop(_WideLoop):
 
     def begin(self, trunk, inputs, cache, kw):
         mod = trunk_module(trunk, self.trunk_classes)
-        slot = trunk._history_slot(cache)
+        kw = dict(kw)
+        extra_slot = kw.pop("_gmlx_history_slot", None)
+        slot = extra_slot if extra_slot is not None else trunk._history_slot(cache)
         if kw.get("slot_kinds") is not None or mod.rope_positions.active(slot):
             raise ValueError("a split HY4-Flash trunk runs text only: image positions do not "
                              "cross a cut")
@@ -1324,7 +1351,8 @@ class _DeepseekV41Loop(_WideLoop):
     streams that later layers read within one forward. A cut lands where
     every stream a later layer reads is published again at or after the
     cut, so each segment starts fresh streams; and after the first engram
-    layer, which holds the token history. The collapse weights of the last
+    layer, whose token history stays on the coordinator (via
+    ``extra_caches`` when that layer runs on a peer). The collapse weights of the last
     sublayer (``pre_mix``), the token ids and the engram row ids ride as
     carry; a segment sends back ``pre_mix`` alone. A segment reads the
     rows of its own engram layers from a shared table. A split runs every
@@ -1365,6 +1393,18 @@ class _DeepseekV41Loop(_WideLoop):
                 return False
         return True
 
+    def extra_caches(self, owner, start: int, end: int) -> list:
+        trunk = self.trunk_of(owner)
+        ids = trunk.args.engram_layer_ids
+        if ids and getattr(trunk, "engram_hash", None) is not None and not (
+                start <= ids[0] < end):
+            from gmlx.cache.kv_cache import ArraysCache
+
+            slot = ArraysCache(1)
+            slot.kv_policy_exempt = True
+            return [slot]
+        return []
+
     def carry_ranges(self, trunk, *, rows, cols, keys, batch):
         from .hop import CarryRange
 
@@ -1388,11 +1428,13 @@ class _DeepseekV41Loop(_WideLoop):
     def begin(self, trunk, inputs, cache, kw):
         from gmlx.cache.kv_cache import CacheList
 
+        kw = dict(kw)
+        extra_slot = kw.pop("_gmlx_history_slot", None)
         if kw.get("image_mask") is not None:
             raise ValueError("a split DeepSeek-V4.1 trunk runs text only")
         if kw.get("capture_layers") is not None:
             raise ValueError("a split DeepSeek-V4.1 trunk captures no layer outputs")
-        if cache is not None:
+        if cache is not None and cache[0] is not None:
             # Clears an armed prompt end as the trunk does; the split runs
             # every row.
             window, _, _ = trunk._split_cache(0, cache[0], CacheList)
@@ -1400,7 +1442,8 @@ class _DeepseekV41Loop(_WideLoop):
             trunk._tail_plan(cache[0], offset, inputs.shape[1], inputs.shape[0], False)
         carry = {"input_ids": inputs}
         if trunk.engram_hash is not None:
-            slot = trunk._history_slot(cache, CacheList)
+            slot = (extra_slot if extra_slot is not None
+                    else trunk._history_slot(cache, CacheList))
             history = None if slot is None else slot[0]
             left_pad_mask = None
             valid_lengths = None

@@ -134,9 +134,9 @@ class Offer:
 
 @dataclass(frozen=True)
 class Pins:
-    """Placement fixed by config or the command line: the Macs by name,
-    this Mac first and at least one paired Mac after it, and the layer
-    each Mac after the first starts at."""
+    """Placement fixed by config or the command line: the Macs by name in
+    layer order (including this Mac and at least one paired Mac), and the
+    layer each Mac after the first starts at."""
 
     nodes: tuple[str, ...] = ()
     cuts: tuple[int, ...] = ()
@@ -213,8 +213,9 @@ class Placement:
 class Plan:
     """A placement and the reason for each choice. ``kind`` is local (the
     model stays on this Mac, whether or not it fits) or split. A split
-    always has two Macs or more: this Mac first, holding layer 0 on, and
-    at least one paired Mac holding layers after a cut."""
+    always has two Macs or more in layer order from layer 0, with
+    ``coordinator_index`` naming this Mac (which handles requests, the
+    embedding and the head)."""
 
     kind: str
     placements: tuple[Placement, ...]
@@ -231,12 +232,18 @@ class Plan:
     chunk: int = CHUNK
     # Largest context (<= ctx) that fits weights + KV + transient.
     fit_ctx: int | None = None
+    coordinator_index: int = 0
 
     def __post_init__(self):
-        if self.kind == KIND_SPLIT and (len(self.placements) < 2
-                                        or self.placements[0].start != 0):
-            raise ValueError("a split places layer 0 on this Mac and the rest on at least "
-                             "one other Mac")
+        if self.kind == KIND_SPLIT and (
+            len(self.placements) < 2
+            or self.placements[0].start != 0
+            or not 0 <= self.coordinator_index < len(self.placements)
+        ):
+            raise ValueError(
+                "a split places layers from 0 on at least two Macs with a valid "
+                "coordinator_index"
+            )
 
     @property
     def cuts(self) -> tuple[int, ...]:
@@ -246,17 +253,35 @@ class Plan:
     def nodes(self) -> tuple[str, ...]:
         return tuple(p.node for p in self.placements)
 
+    @property
+    def coordinator(self) -> Placement:
+        return self.placements[self.coordinator_index]
+
+    @property
+    def remote_placements(self) -> tuple[Placement, ...]:
+        return tuple(p for i, p in enumerate(self.placements) if i != self.coordinator_index)
+
+    @property
+    def remote_nodes(self) -> tuple[str, ...]:
+        return tuple(p.node for p in self.remote_placements)
+
     def segments(self, spec: ClusterSpec) -> list[Segment]:
-        """The segments of a split, the coordinator's first."""
-        return split(spec, self.cuts)
+        """The segments of a split in layer order, with ``coordinator_index`` marked."""
+        return split(spec, self.cuts, coordinator_index=self.coordinator_index)
 
     def to_json(self) -> dict:
         out = {"kind": self.kind, "fits": self.fits, "thin": self.thin,
                "ctx": self.ctx, "width": self.width, "nodes": list(self.nodes),
-               "cuts": list(self.cuts), "est_token_s": self.est_token_s,
+               "cuts": list(self.cuts),
+               "coordinator_index": self.coordinator_index,
+               "coordinator": self.coordinator.node if self.placements else None,
+               "est_token_s": self.est_token_s,
                "est_prefill_s": self.est_prefill_s, "objective": self.objective,
                "chunk": self.chunk,
-               "placements": [p.to_json() for p in self.placements],
+               "placements": [
+                   {**p.to_json(), "coordinator": i == self.coordinator_index}
+                   for i, p in enumerate(self.placements)
+               ],
                "reasons": list(self.reasons)}
         if self.fit_ctx is not None:
             out["fit_ctx"] = self.fit_ctx
@@ -270,6 +295,16 @@ def _gb(n: float) -> str:
 def _span(layers) -> str:
     a, b = layers
     return f"layer {a}" if b - a == 1 else f"layers {a}-{b - 1}"
+
+
+def _coord_ok(spec: ClusterSpec | None, a: int, b: int, coord_idx: int) -> bool:
+    if spec is None:
+        return True
+    if spec.coordinator_first_only and coord_idx != 0:
+        return False
+    if spec.coordinator_needs_any and not any(a <= i < b for i in spec.coordinator_needs_any):
+        return False
+    return True
 
 
 class _Pricer:
@@ -393,20 +428,20 @@ class _Pricer:
         return self.place(offer, a, b, coordinator).fits
 
     def fit_ctx_for(self, order: Sequence[Offer], cuts: Sequence[int], *,
-                    overcommit: bool = False) -> int:
+                    coord_idx: int = 0, overcommit: bool = False) -> int:
         """Largest context (0..``self.ctx``) that fits every Mac in ``order``,
         or -1 when weights alone do not fit (unless ``overcommit``)."""
         bounds = list(zip((0, *cuts), (*cuts, self.n)))
-        if not all(self.weights_fit(o, a, b, j == 0, overcommit=overcommit)
+        if not all(self.weights_fit(o, a, b, j == coord_idx, overcommit=overcommit)
                    for j, (o, (a, b)) in enumerate(zip(order, bounds))):
             return -1
-        if all(self.place(o, a, b, j == 0).fits
+        if all(self.place(o, a, b, j == coord_idx).fits
                for j, (o, (a, b)) in enumerate(zip(order, bounds))):
             return self.ctx
 
         def fits_at(d: int) -> bool:
             return all(
-                self.place(o, a, b, j == 0, ctx=d, hold_at_cap=True).fits
+                self.place(o, a, b, j == coord_idx, ctx=d, hold_at_cap=True).fits
                 for j, (o, (a, b)) in enumerate(zip(order, bounds))
             )
 
@@ -436,13 +471,14 @@ class _Pricer:
         return [float(p.prefill_fixed_s.get(o.name) or 0.0)
                 + float(p.prefill_s[o.name]) * self.chunk for o in order], hops, per_byte
 
-    def times(self, order: Sequence[Offer], phase: str | None = None):
+    def times(self, order: Sequence[Offer], phase: str | None = None, *,
+              coord_idx: int = 0):
         """Costs per layer and per hop for each node of ``order``, integer
         nanoseconds of a decode token or of a prefill chunk, or under
         ``balanced`` their weighted sum, each over its time with every
-        layer on ``order[0]``; and the cost per byte of what a token crosses
-        the hop as (:meth:`wire`). None when the profile does not cover
-        every node."""
+        layer on ``order[coord_idx]``; and the cost per byte of what a token
+        crosses the hop as (:meth:`wire`). None when the profile does not
+        cover every node."""
         p = self.profile
         if p is None:
             return None
@@ -460,47 +496,49 @@ class _Pricer:
             return ([round(x * 1e9) for x in per], [round(x * 1e9) for x in hop],
                     [x * 1e9 for x in per_byte])
         (dp, dh, _), (pp, ph, pb) = self._phase(order, "decode"), self._phase(order, "prefill")
-        d0, p0 = dp[0] * self.n, pp[0] * self.n
+        d0, p0 = dp[coord_idx] * self.n, pp[coord_idx] * self.n
         if d0 <= 0 or p0 <= 0:
             # Only a Profile made by hand gets here: planner_profile's
             # times are all above 0 (load, measure and the estimates drop
             # the rest).
-            return self.times(order, "decode")
+            return self.times(order, "decode", coord_idx=coord_idx)
         w = self.weight
         mix = [((1 - w) * a / d0 + w * b / p0) * _SCALE for a, b in zip(dp, pp)]
         hops = [((1 - w) * a / d0 + w * b / p0) * _SCALE for a, b in zip(dh, ph)]
         return [round(x) for x in mix], [round(x) for x in hops], [w * x / p0 * _SCALE
                                                                     for x in pb]
 
-    def hop_cost(self, times, j: int, a: int, b: int) -> int:
+    def hop_cost(self, times, j: int, a: int, b: int, *, coord_idx: int = 0) -> int:
         """The cost of node ``j``'s hop for layers ``[a, b)`` (0 for the
         coordinator's range), in the units of ``times``."""
-        if not j:
+        if j == coord_idx:
             return 0
         return times[1][j] + (round(times[2][j] * (self.wire(a, b) + self.planned))
                               if times[2][j] else 0)
 
 
-def _token_ns(pr: _Pricer, times, order_len: int, bounds) -> int:
-    return sum((b - a) * times[0][j] + pr.hop_cost(times, j, a, b)
+def _token_ns(pr: _Pricer, times, order_len: int, bounds, *, coord_idx: int = 0) -> int:
+    return sum((b - a) * times[0][j] + pr.hop_cost(times, j, a, b, coord_idx=coord_idx)
                for j, (a, b) in enumerate(bounds[:order_len]))
 
 
-def _rank(pr: _Pricer, order: Sequence[Offer], cuts: Sequence[int], timed: bool = True):
+def _rank(pr: _Pricer, order: Sequence[Offer], cuts: Sequence[int], timed: bool = True, *,
+          coord_idx: int = 0):
     """The rank :func:`_best_cuts` gives ``cuts`` of ``order``."""
-    t = pr.times(order) if timed else None
+    t = pr.times(order, coord_idx=coord_idx) if timed else None
     bounds = list(zip((0, *cuts), (*cuts, pr.n)))
-    return (0, _token_ns(pr, t, len(order), bounds)) if t else (1, 0)
+    return (0, _token_ns(pr, t, len(order), bounds, coord_idx=coord_idx)) if t else (1, 0)
 
 
-def _best_cuts(pr: _Pricer, order: Sequence[Offer], legal: Sequence[int], timed: bool = True):
-    """The cuts of ``order`` (coordinator first) that fit, by least weight
-    overflow when overcommitting, then least token time when ``timed``,
-    then the most layers early. ``(rank, cuts)`` or None."""
+def _best_cuts(pr: _Pricer, order: Sequence[Offer], legal: Sequence[int], timed: bool = True, *,
+               coord_idx: int = 0, spec: ClusterSpec | None = None):
+    """The cuts of ``order`` (coordinator at ``coord_idx``) that fit, by
+    least weight overflow when overcommitting, then least token time when
+    ``timed``, then the most layers early. ``(rank, cuts)`` or None."""
     k, n = len(order), pr.n
     bnd = [0, *legal, n]
     last = len(bnd) - 1
-    times = pr.times(order) if timed else None
+    times = pr.times(order, coord_idx=coord_idx) if timed else None
     memo: dict = {}
 
     def best(j: int, x: int):
@@ -508,25 +546,31 @@ def _best_cuts(pr: _Pricer, order: Sequence[Offer], legal: Sequence[int], timed:
         if key in memo:
             return memo[key]
         a = bnd[x]
+        is_coord = j == coord_idx
         out = None
 
         def took(b: int) -> int:
-            return 0 if times is None else (b - a) * times[0][j] + pr.hop_cost(times, j, a, b)
+            return (0 if times is None
+                    else (b - a) * times[0][j] + pr.hop_cost(times, j, a, b,
+                                                             coord_idx=coord_idx))
 
         def overflow(b: int) -> int:
             if not (pr.overcommit and pr.weights_only):
                 return 0
-            return max(0, pr.weights(a, b, j == 0) - int(order[j].room_bytes))
+            return max(0, pr.weights(a, b, is_coord) - int(order[j].room_bytes))
 
         if j == k - 1:
-            if pr.fits(order[j], a, n, j == 0):
+            if pr.fits(order[j], a, n, is_coord) and (
+                    not is_coord or _coord_ok(spec, a, n, coord_idx)):
                 out = (overflow(n), took(n), ())
         else:
             # Leave one boundary for each Mac after this one.
             for y in range(x + 1, last - (k - 2 - j)):
                 b = bnd[y]
-                if not pr.fits(order[j], a, b, j == 0):
+                if not pr.fits(order[j], a, b, is_coord):
                     break
+                if is_coord and not _coord_ok(spec, a, b, coord_idx):
+                    continue
                 sub = best(j + 1, y)
                 if sub is None:
                     continue
@@ -544,43 +588,41 @@ def _best_cuts(pr: _Pricer, order: Sequence[Offer], legal: Sequence[int], timed:
 
 
 def _placements(pr: _Pricer, order: Sequence[Offer], cuts: Sequence[int], *,
-                ctx: int | None = None):
+                ctx: int | None = None, coord_idx: int = 0):
     bounds = list(zip((0, *cuts), (*cuts, pr.n)))
-    return tuple(pr.place(o, a, b, j == 0, ctx=ctx)
+    return tuple(pr.place(o, a, b, j == coord_idx, ctx=ctx)
                  for j, (o, (a, b)) in enumerate(zip(order, bounds)))
 
 
-def _est(pr: _Pricer, order, cuts, phase: str = "decode") -> float | None:
+def _est(pr: _Pricer, order, cuts, phase: str = "decode", *,
+         coord_idx: int = 0) -> float | None:
     if phase == "prefill" and not pr.prefill:
         return None
-    times = pr.times(order, phase)
+    times = pr.times(order, phase, coord_idx=coord_idx)
     if times is None:
         return None
-    return _token_ns(pr, times, len(order), list(zip((0, *cuts), (*cuts, pr.n)))) / 1e9
+    bounds = list(zip((0, *cuts), (*cuts, pr.n)))
+    return _token_ns(pr, times, len(order), bounds, coord_idx=coord_idx) / 1e9
 
 
 def _orders(pr: _Pricer, me: Offer, peers: Sequence[Offer], r: int, legal: Sequence[int],
-            budget: list, pinned: bool = False):
-    """The orders of ``r`` of ``peers`` after ``me`` that may hold the
-    model, each of the others ranked the same as one of these: a peer
-    whose room holds no single range between two legal cuts is left out;
-    an order whose Macs, filled as far as each holds, cannot reach the
-    last layer, or whose layers still to place need more than the
-    largest rooms left, or more legal ranges than the Macs left hold
-    from any start, is cut off where that shows; and peers of one room
-    and one set of times stand for each other, the first names first, as
-    the names break the plan's last tie. The largest rooms come first.
-    ``budget[0]`` is the orders still to give and ``budget[1]`` the
+            budget: list, pinned: bool = False, *, coord_idx: int = 0,
+            spec: ClusterSpec | None = None):
+    """The full orders of ``r`` of ``peers`` plus ``me`` at ``coord_idx``
+    that may hold the model, each of the others ranked the same as one of
+    these. ``budget[0]`` is the orders still to give and ``budget[1]`` the
     partial orders still to visit; at 0 either one stops the search.
     ``pinned``: ``legal`` are the pinned cuts, and each Mac holds the one
     range between two of them its place in the order gives it."""
     n = pr.n
+    k = r + 1
     bnd = [0, *legal, n]
     last = len(bnd) - 1
     c = pr.costs
     base_each = int(c.shared_bytes) + int(c.extra_bytes)
+    range_pairs = zip(bnd, bnd[1:]) if coord_idx > 0 else zip(bnd[1:], bnd[2:])
     least_base = min(pr.w[b] - pr.w[a] + pr.kv(a, b) + base_each
-                     for a, b in zip(bnd[1:], bnd[2:]))
+                     for a, b in range_pairs)
     p = pr.profile
     ov_by_name = {o.name: pr.overhead(o) for o in peers}
 
@@ -603,20 +645,47 @@ def _orders(pr: _Pricer, me: Offer, peers: Sequence[Offer], r: int, legal: Seque
     used = [0] * len(kinds)
     order: list = []
 
-    def reach(o: Offer, x: int, first: bool) -> int:
-        if pinned:
-            return x + 1 if x < last and pr.fits(o, bnd[x], bnd[x + 1], first) else x
+    def reach_raw(o: Offer, x: int, is_coord: bool) -> int:
         y = x
-        while y < last and pr.fits(o, bnd[x], bnd[y + 1], first):
+        while y < last and pr.fits(o, bnd[x], bnd[y + 1], is_coord):
             y += 1
         return y
 
+    def max_reach(o: Offer, x: int, j: int, is_coord: bool) -> int:
+        if pinned:
+            if x >= last:
+                return -1
+            if not pr.fits(o, bnd[x], bnd[x + 1], is_coord):
+                return -1
+            if is_coord and not _coord_ok(spec, bnd[x], bnd[x + 1], coord_idx):
+                return -1
+            return x + 1
+        hi_x = min(x, last - (k - j))
+        hi_y = last - (k - 1 - j)
+        if hi_x < j:
+            return -1
+        if x == hi_x and x < hi_y:
+            y = x
+            while y < hi_y and pr.fits(o, bnd[x], bnd[y + 1], is_coord):
+                y += 1
+            if y > x and (not is_coord or _coord_ok(spec, bnd[x], bnd[y], coord_idx)):
+                return y
+        best = -1
+        for xx in range(hi_x, j - 1, -1):
+            y = xx
+            while y < hi_y and pr.fits(o, bnd[xx], bnd[y + 1], is_coord):
+                y += 1
+            if y > xx and (not is_coord or _coord_ok(spec, bnd[xx], bnd[y], coord_idx)):
+                if y > best:
+                    best = y
+                if best == hi_y:
+                    return best
+        return best
+
     def span(g) -> int:
-        """The most legal ranges this kind's Mac holds from any one start:
-        a smaller range fits where a larger one does, so the reach moves
-        on with the start."""
         o, y, most = g[0], 0, 0
-        for x in range(1, last):
+        start_x = 0 if coord_idx > 0 else 1
+        for x in range(start_x, last):
             y = max(y, x)
             while y < last and pr.fits(o, bnd[x], bnd[y + 1], False):
                 y += 1
@@ -624,33 +693,57 @@ def _orders(pr: _Pricer, me: Offer, peers: Sequence[Offer], r: int, legal: Seque
         return most
 
     spans = [span(g) for g in kinds]
+    me_span = max(
+        (y - xx for xx in range(0, last)
+         for y in [reach_raw(me, xx, True)]
+         if y > xx and _coord_ok(spec, bnd[xx], bnd[y], coord_idx)),
+        default=0,
+    )
+    if me_span == 0:
+        return
+    me_eff = int(me.room_bytes) - pr.overhead(me) - int(c.head_bytes)
 
     def walk(x: int):
-        slots = r - len(order)
+        j = len(order)
         if budget[0] <= 0 or budget[1] <= 0:
             return
-        if not slots:
+        if j == k:
             if x == last:
                 budget[0] -= 1
                 yield tuple(order)
             return
+        slots = k - j
         a = bnd[x]
         # Less a byte a range for the rounding of each range's KV.
         need = pr.w[n] - pr.w[a] + pr.kv(a, n) + slots * (base_each - 1)
-        left = sorted((eff(g[i]) for g, u in zip(kinds, used) for i in range(u, len(g))),
-                      reverse=True)
-        if not skip_room_prune and (len(left) < slots or sum(left[:slots]) < need):
-            return
+        if not skip_room_prune:
+            left = [eff(g[i]) for g, u in zip(kinds, used) for i in range(u, len(g))]
+            if j <= coord_idx:
+                left.append(me_eff)
+            left.sort(reverse=True)
+            if len(left) < slots or sum(left[:slots]) < need:
+                return
         # The legal ranges left need as many from the Macs still to place.
         most = sorted((s for s, g, u in zip(spans, kinds, used) for _ in range(u, len(g))),
                       reverse=True)
-        if sum(most[:slots]) < last - x:
+        if j <= coord_idx:
+            if me_span + sum(most[:slots - 1]) < last - x:
+                return
+        elif sum(most[:slots]) < last - x:
+            return
+        if j == coord_idx:
+            y = max_reach(me, x, j, True)
+            if y < 0:
+                return
+            order.append(me)
+            yield from walk(y)
+            order.pop()
             return
         for i, g in enumerate(kinds):
             if used[i] < len(g):
                 o = g[used[i]]
-                y = reach(o, x, False)
-                if pinned and y == x:
+                y = max_reach(o, x, j, False)
+                if y < 0:
                     continue
                 if budget[1] <= 0:
                     return
@@ -661,27 +754,25 @@ def _orders(pr: _Pricer, me: Offer, peers: Sequence[Offer], r: int, legal: Seque
                 order.pop()
                 used[i] -= 1
 
-    x0 = reach(me, 0, True)
-    if x0:
-        yield from walk(x0)
+    yield from walk(0)
 
 
 def _split_plan(pr: _Pricer, order, cuts, ctx, width, fits, reasons, *, thin=False,
-                timed=True, fit_ctx: int | None = None) -> Plan:
-    prefill = _est(pr, order, cuts, "prefill") if timed else None
-    unrated = [o.name for o in order[1:] if o.name not in pr.rates] \
+                timed=True, fit_ctx: int | None = None, coord_idx: int = 0) -> Plan:
+    prefill = _est(pr, order, cuts, "prefill", coord_idx=coord_idx) if timed else None
+    unrated = [o.name for j, o in enumerate(order) if j != coord_idx and o.name not in pr.rates] \
         if prefill is not None and pr.hop_each else []
     if unrated:
         reasons = [*reasons, f"the {pr.profile.source} has no link rate for "
                    f"{', '.join(unrated)}, so a prefill chunk's hop there costs only its "
                    "round trip"]
     placed_ctx = fit_ctx if (fit_ctx is not None and fit_ctx < ctx) else None
-    return Plan(KIND_SPLIT, _placements(pr, order, cuts, ctx=placed_ctx),
+    return Plan(KIND_SPLIT, _placements(pr, order, cuts, ctx=placed_ctx, coord_idx=coord_idx),
                 ctx, width, fits, thin=thin,
-                est_token_s=_est(pr, order, cuts) if timed else None,
+                est_token_s=_est(pr, order, cuts, coord_idx=coord_idx) if timed else None,
                 reasons=tuple(reasons),
                 est_prefill_s=prefill, objective=pr.objective, chunk=pr.chunk,
-                fit_ctx=fit_ctx)
+                fit_ctx=fit_ctx, coordinator_index=coord_idx)
 
 
 def _chose(pr: _Pricer) -> str:
@@ -728,7 +819,7 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
     pins = pins or Pins()
     if len(pins.nodes) == 1:
         raise ValueError(f"the pinned nodes name only {pins.nodes[0]}: a split takes this "
-                         "Mac first and at least one paired Mac")
+                         "Mac and at least one paired Mac")
     offers = list(offers)
     mine = [o for o in offers if o.local]
     if len(mine) != 1:
@@ -774,21 +865,29 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
     if not peers:
         return local(whole_weights_fit, *reasons, "no paired Mac offers room")
 
+    pinned_coord: int | None = None
     if pins.nodes:
         if len(set(pins.nodes)) != len(pins.nodes):
             seen: set = set()
             dup = next(m for m in pins.nodes if m in seen or seen.add(m))
             return local(whole_weights_fit, *reasons,
                          f"the pinned nodes name {dup} more than once")
-        if pins.nodes[0] != me.name:
-            return local(whole_weights_fit, *reasons, f"the pinned nodes start with "
-                         f"{pins.nodes[0]}, and the first is this Mac, {me.name}")
+        if me.name not in pins.nodes:
+            return local(whole_weights_fit, *reasons,
+                         f"the pinned nodes ({', '.join(pins.nodes)}) do not include this "
+                         f"Mac, {me.name}")
+        pinned_coord = pins.nodes.index(me.name)
+        if spec.coordinator_first_only and pinned_coord != 0:
+            why = spec.coordinator_reason or "this model keeps layer 0 on the coordinator"
+            return local(whole_weights_fit, *reasons,
+                         f"the pinned nodes place {me.name} at position "
+                         f"{pinned_coord + 1}, but {why}")
         by_name = {o.name: o for o in peers}
-        missing = [m for m in pins.nodes[1:] if m not in by_name]
+        missing = [m for m in pins.nodes if m != me.name and m not in by_name]
         if missing:
             return local(whole_weights_fit, *reasons, f"pinned {missing[0]} offers no room: it is "
                          f"not paired or not up")
-        orders = [tuple(by_name[m] for m in pins.nodes[1:])]
+        orders = [tuple(me if m == me.name else by_name[m] for m in pins.nodes)]
         reasons.append(f"nodes pinned: {', '.join(pins.nodes)}")
     else:
         orders = None
@@ -800,17 +899,38 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
         if pins.nodes and len(pins.cuts) != len(pins.nodes) - 1:
             return local(whole_weights_fit, *reasons, f"{len(pins.nodes)} pinned nodes take "
                          f"{len(pins.nodes) - 1} cuts, and {len(pins.cuts)} are pinned")
+        if pinned_coord is not None:
+            bnds = list(zip((0, *pins.cuts), (*pins.cuts, n)))
+            ca, cb = bnds[pinned_coord]
+            if not _coord_ok(spec, ca, cb, pinned_coord):
+                why = spec.coordinator_reason or "the coordinator needs different layers"
+                return local(whole_weights_fit, *reasons,
+                             f"the pinned cuts place {me.name} on {_span((ca, cb))}, but {why}")
         reasons.append(f"cuts pinned: {', '.join(map(str, pins.cuts))}")
     reasons += _room_notes(peers)
 
     # A thin coordinator: this Mac keeps the fewest layers it may and one
     # Mac that fits the whole model holds the rest. It breaks a tie of the
     # times, never a difference; pinned cuts are never thin.
-    c0 = spec.cuts[0]
+    def thin_cut_for(coord_idx: int) -> tuple[int, ...] | None:
+        if coord_idx == 0:
+            return (spec.cuts[0],)
+        if coord_idx == 1:
+            return (spec.cuts[-1],)
+        return None
 
-    def thin_ok(order) -> bool:
-        return (not pins.cuts and len(order) == 1 and pr.place(order[0], 0, n, True).fits
-                and pr.fits(me, 0, c0, True))
+    def thin_ok(full, coord_idx: int) -> bool:
+        if pins.cuts or len(full) != 2 or not spec.cuts:
+            return False
+        tc = thin_cut_for(coord_idx)
+        if tc is None:
+            return False
+        c_thin = tc[0]
+        peer = full[1 - coord_idx]
+        span = (0, c_thin) if coord_idx == 0 else (c_thin, n)
+        return (pr.place(peer, 0, n, True).fits
+                and pr.fits(me, span[0], span[1], True)
+                and _coord_ok(spec, span[0], span[1], coord_idx))
 
     # The orders are counted over the whole search; the partial orders
     # visited anew for each count of Macs, so one count that holds none
@@ -828,82 +948,101 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
     if pins.cuts:
         counts = [len(pins.cuts) + 1]
     elif orders is not None:
-        counts = [len(orders[0]) + 1]
+        counts = [len(orders[0])]
     else:
         counts = list(range(2, len(peers) + 2))
     for k in counts:
         if k - 1 > len(spec.cuts):
             break
         budget[1] = MAX_STEPS
-        # Pinned cuts are the only ranges a walk may give, one a Mac.
-        pool = orders if orders is not None else _orders(
-            pr, me, peers, k - 1, pins.cuts or spec.cuts, budget, bool(pins.cuts))
+        coord_indices = (
+            [pinned_coord] if pinned_coord is not None
+            else ([0] if spec.coordinator_first_only else list(range(k)))
+        )
 
-        def ranked(full, timed: bool):
+        def ranked(full, coord_idx: int, timed: bool):
             """``(rank, thin, cuts, broke)``: ``thin`` 0 for a thin
             coordinator whose rank ties the best cuts', else 1; ``broke``
             when that tie replaced other cuts."""
             if pins.cuts:
-                return _rank(pr, full, pins.cuts, timed), 1, tuple(pins.cuts), False
-            got = _best_cuts(pr, full, spec.cuts, timed)
+                bnds = list(zip((0, *pins.cuts), (*pins.cuts, n)))
+                if not _coord_ok(spec, bnds[coord_idx][0], bnds[coord_idx][1], coord_idx):
+                    return None
+                return _rank(pr, full, pins.cuts, timed, coord_idx=coord_idx), 1, tuple(pins.cuts), False
+            got = _best_cuts(pr, full, spec.cuts, timed, coord_idx=coord_idx, spec=spec)
             if got is None:
                 return None
-            if thin_ok(full[1:]) and _rank(pr, full, (c0,), timed) == got[0]:
-                return got[0], 0, (c0,), got[1] != (c0,)
+            tc = thin_cut_for(coord_idx)
+            if tc is not None and thin_ok(full, coord_idx) and _rank(
+                    pr, full, tc, timed, coord_idx=coord_idx) == got[0]:
+                return got[0], 0, tc, got[1] != tc
             return got[0], 1, got[1], False
 
         found = []
-        for order in pool:
-            full = (me, *order)
-            if pins.cuts:
-                placed = _placements(pr, full, pins.cuts)
-                if not all(p.fits for p in placed):
-                    if orders is not None:     # nodes and cuts both pinned
-                        if all(pr.weights_fit(o, p.start, p.end, j == 0,
-                                              overcommit=bool(overcommit))
-                               for j, (o, p) in enumerate(zip(full, placed))):
-                            fc = pr.fit_ctx_for(full, pins.cuts,
-                                                overcommit=bool(overcommit))
-                            over = any(p.weight_bytes > p.room_bytes for p in placed)
-                            msg = ("GMLX_OVERCOMMIT=1 skipped the weight fit refusal"
-                                   if over else f"weights fit, up to {fc} tokens of {ctx}")
-                            return _split_plan(
-                                pr, full, pins.cuts, ctx, width, True,
-                                reasons + [msg],
-                                fit_ctx=fc)
-                        why = [f"{p.node} needs {_gb(p.weight_bytes)} of weights for "
-                               f"{_span((p.start, p.end))} and offers {_gb(p.room_bytes)}"
-                               for p in placed
-                               if p.weight_bytes > p.room_bytes]
-                        return _split_plan(pr, full, pins.cuts, ctx, width, False,
-                                           reasons + ["the pinned plan does not fit: "
-                                                      + "; ".join(why)
-                                                      + " (GMLX_OVERCOMMIT=1 skips this refusal)"])
-                    continue
-            got = ranked(full, True)
-            if got is not None:
-                found.append((order, full, got))
+        for coord_idx in coord_indices:
+            # Pinned cuts are the only ranges a walk may give, one a Mac.
+            pool = orders if orders is not None else _orders(
+                pr, me, peers, k - 1, pins.cuts or spec.cuts, budget, bool(pins.cuts),
+                coord_idx=coord_idx, spec=spec)
+            for full in pool:
+                if pins.cuts:
+                    placed = _placements(pr, full, pins.cuts, coord_idx=coord_idx)
+                    if not all(p.fits for p in placed):
+                        if orders is not None:     # nodes and cuts both pinned
+                            if all(pr.weights_fit(o, p.start, p.end, j == coord_idx,
+                                                  overcommit=bool(overcommit))
+                                   for j, (o, p) in enumerate(zip(full, placed))):
+                                fc = pr.fit_ctx_for(full, pins.cuts,
+                                                    coord_idx=coord_idx,
+                                                    overcommit=bool(overcommit))
+                                over = any(p.weight_bytes > p.room_bytes for p in placed)
+                                msg = ("GMLX_OVERCOMMIT=1 skipped the weight fit refusal"
+                                       if over else f"weights fit, up to {fc} tokens of {ctx}")
+                                return _split_plan(
+                                    pr, full, pins.cuts, ctx, width, True,
+                                    reasons + [msg],
+                                    fit_ctx=fc, coord_idx=coord_idx)
+                            why = [f"{p.node} needs {_gb(p.weight_bytes)} of weights for "
+                                   f"{_span((p.start, p.end))} and offers {_gb(p.room_bytes)}"
+                                   for p in placed
+                                   if p.weight_bytes > p.room_bytes]
+                            return _split_plan(pr, full, pins.cuts, ctx, width, False,
+                                               reasons + ["the pinned plan does not fit: "
+                                                          + "; ".join(why)
+                                                          + " (GMLX_OVERCOMMIT=1 skips this refusal)"],
+                                               coord_idx=coord_idx)
+                        continue
+                got = ranked(full, coord_idx, True)
+                if got is not None:
+                    found.append((coord_idx, full, got))
         if budget[1] <= 0:
             cut_short.append(k)
         # Times rank the orders only when the profile times every order
         # that fits; else each is ranked as without a profile.
-        timed = [pr.times(full) is not None for _o, full, _g in found]
+        timed = [pr.times(full, coord_idx=ci) is not None for ci, full, _g in found]
         best = None
-        for order, full, got in found:
+        for ci, full, got in found:
             if not all(timed):
-                got = ranked(full, False)
-            # The times first, then a thin coordinator, then the most
-            # layers early.
-            key = (got[0], got[1], tuple(-c for c in got[2]), tuple(o.name for o in order))
+                got = ranked(full, ci, False)
+                if got is None:
+                    continue
+            # The times first, then a thin coordinator, then coordinator
+            # earlier on a tie, then the most layers early.
+            key = (got[0], got[1], ci, tuple(-c for c in got[2]), tuple(o.name for o in full))
             if best is None or key < best[0]:
-                best = (key, full, got[2], got[3])
+                best = (key, ci, full, got[2], got[3])
         if best is not None:
-            _key, full, cuts, tie = best
-            thin = thin_ok(full[1:]) and tuple(cuts) == (c0,)
-            then = "a thin coordinator" if thin else "the most layers on this Mac"
+            _key, ci, full, cuts, tie = best
+            tc = thin_cut_for(ci)
+            thin = tc is not None and thin_ok(full, ci) and tuple(cuts) == tc
+            most_early = "the most layers on this Mac" if ci == 0 else "the most layers early"
+            then = "a thin coordinator" if thin else most_early
             reasons += stopped(True)
             if orders is None and not pins.cuts:
                 reasons.append(f"the fewest Macs that hold it: {k}")
+            if ci != 0 and orders is None:
+                bnds = list(zip((0, *cuts), (*cuts, n)))
+                reasons.append(f"{me.name} handles requests on {_span(bnds[ci])}")
             if profile is not None and all(timed) and (orders is None or not pins.cuts):
                 if pins.cuts:
                     reasons.append(f"the Macs chosen for {_chose(pr)} from the "
@@ -912,7 +1051,7 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
                     reasons.append(f"cuts chosen for {_chose(pr)} from the "
                                    f"{profile.source}, "
                                    + ("which does not tell them apart: a thin coordinator"
-                                      if tie else "then the most layers on this Mac"))
+                                      if tie else f"then {most_early}"))
                 if pr.objective != objective:
                     what = "Macs" if pins.cuts else "cuts"
                     reasons.append(f"the {profile.source} has no prefill time for every Mac, "
@@ -923,13 +1062,15 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
                                + ("the cuts are pinned" if pins.cuts else then))
             elif not pins.cuts:
                 reasons.append(f"no profile covers these Macs: {then}")
-            if thin:
-                peer = full[1].name
+            if thin and tc is not None:
+                peer = full[1 - ci].name
+                c_thin = tc[0]
+                kept_span = (0, c_thin) if ci == 0 else (c_thin, n)
                 reasons.append(f"{peer} fits the whole model: a thin coordinator, this Mac "
-                               f"keeps the embedding, the head and {_span((0, c0))}; "
+                               f"keeps the embedding, the head and {_span(kept_span)}; "
                                f"{peer} holds the rest")
             return _split_plan(pr, full, cuts, ctx, width, True, reasons, thin=thin,
-                               timed=all(timed), fit_ctx=ctx)
+                               timed=all(timed), fit_ctx=ctx, coord_idx=ci)
     # No layout holds the full planned context: if weights fit (or overcommit
     # is set), split anyway using the bounded order search and pick the
     # layout allowing the most context.
@@ -954,26 +1095,33 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
                 chunk, hold_at_cap=True, overcommit=bool(overcommit))
         return got
 
-    def best_for_order(full, min_fc: int):
+    def best_for_order(full, coord_idx: int, min_fc: int):
         if pins.cuts:
             cuts = tuple(pins.cuts)
-            fc = pr.fit_ctx_for(full, cuts, overcommit=bool(overcommit))
+            bnds = list(zip((0, *cuts), (*cuts, n)))
+            if not _coord_ok(spec, bnds[coord_idx][0], bnds[coord_idx][1], coord_idx):
+                return None
+            fc = pr.fit_ctx_for(full, cuts, coord_idx=coord_idx,
+                                overcommit=bool(overcommit))
             if fc < 0:
                 return None
             return fc, cuts
-        w_got = _best_cuts(w_pr, full, spec.cuts, True)
+        w_got = _best_cuts(w_pr, full, spec.cuts, True, coord_idx=coord_idx, spec=spec)
         if w_got is None:
             return None
         probe_d = max(0, min_fc)
-        if _best_cuts(pr_at(probe_d), full, spec.cuts, True) is None:
+        if _best_cuts(pr_at(probe_d), full, spec.cuts, True,
+                      coord_idx=coord_idx, spec=spec) is None:
             if min_fc > 0:
                 return None
             return 0, w_got[1]
         lo, hi = probe_d, max(0, ctx - 1)
-        best_cuts = (_best_cuts(pr_at(lo), full, spec.cuts, True) or w_got)[1]
+        best_cuts = (_best_cuts(pr_at(lo), full, spec.cuts, True,
+                                coord_idx=coord_idx, spec=spec) or w_got)[1]
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            got = _best_cuts(pr_at(mid), full, spec.cuts, True)
+            got = _best_cuts(pr_at(mid), full, spec.cuts, True,
+                             coord_idx=coord_idx, spec=spec)
             if got is not None:
                 lo, best_cuts = mid, got[1]
             else:
@@ -986,39 +1134,47 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
         if k - 1 > len(spec.cuts):
             break
         w_budget[1] = MAX_STEPS
-        w_pool = orders if orders is not None else _orders(
-            w_pr, me, peers, k - 1, pins.cuts or spec.cuts, w_budget,
-            bool(pins.cuts))
-        for order in w_pool:
-            full = (me, *order)
-            got = best_for_order(full, best_fc)
-            if got is None:
-                continue
-            fc, cuts = got
-            if fc > best_fc:
-                best_fc = fc
-            w_found.append((k, order, full, cuts, fc))
+        coord_indices = (
+            [pinned_coord] if pinned_coord is not None
+            else ([0] if spec.coordinator_first_only else list(range(k)))
+        )
+        for coord_idx in coord_indices:
+            w_pool = orders if orders is not None else _orders(
+                w_pr, me, peers, k - 1, pins.cuts or spec.cuts, w_budget,
+                bool(pins.cuts), coord_idx=coord_idx, spec=spec)
+            for full in w_pool:
+                got = best_for_order(full, coord_idx, best_fc)
+                if got is None:
+                    continue
+                fc, cuts = got
+                if fc > best_fc:
+                    best_fc = fc
+                w_found.append((k, coord_idx, full, cuts, fc))
         if w_budget[1] <= 0:
             w_cut_short.append(k)
     if w_found:
-        timed_all = all(pr.times(full) is not None for _k, _o, full, _c, _fc in w_found)
+        timed_all = all(
+            pr.times(full, coord_idx=ci) is not None
+            for _k, ci, full, _c, _fc in w_found
+        )
         best_w = None
-        for k, order, full, cuts, fc in w_found:
-            rk = _rank(pr, full, cuts, timed_all)
+        for k, ci, full, cuts, fc in w_found:
+            rk = _rank(pr, full, cuts, timed_all, coord_idx=ci)
             ov = sum(
-                max(0, pr.weights(a, b, j == 0) - int(o.room_bytes))
+                max(0, pr.weights(a, b, j == ci) - int(o.room_bytes))
                 for j, (o, (a, b)) in enumerate(
                     zip(full, zip((0, *cuts), (*cuts, n)))))
-            thin = thin_ok(order) and tuple(cuts) == (c0,)
-            cand = (-fc, ov, k, rk, 0 if thin else 1,
-                    tuple(-c for c in cuts), tuple(o.name for o in order))
+            tc = thin_cut_for(ci)
+            thin = tc is not None and thin_ok(full, ci) and tuple(cuts) == tc
+            cand = (-fc, ov, k, rk, 0 if thin else 1, ci,
+                    tuple(-c for c in cuts), tuple(o.name for o in full))
             if best_w is None or cand < best_w[0]:
-                best_w = (cand, full, cuts, fc, thin)
+                best_w = (cand, ci, full, cuts, fc, thin)
         assert best_w is not None
-        _cand, full, cuts, fc, thin = best_w
+        _cand, ci, full, cuts, fc, thin = best_w
         reasons += w_stopped(True)
         if overcommit and not all(
-                pr.weights_fit(o, a, b, j == 0, overcommit=False)
+                pr.weights_fit(o, a, b, j == ci, overcommit=False)
                 for j, (o, (a, b)) in enumerate(
                     zip(full, zip((0, *cuts), (*cuts, n))))):
             reasons.append("GMLX_OVERCOMMIT=1 skipped the weight fit refusal")
@@ -1026,9 +1182,14 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
             reasons.append(f"weights fit, up to {fc} tokens of {ctx}")
         if orders is None and not pins.cuts:
             reasons.append(f"the fewest Macs that hold it: {len(full)}")
+        if ci != 0 and orders is None:
+            bnds = list(zip((0, *cuts), (*cuts, n)))
+            reasons.append(f"{me.name} handles requests on {_span(bnds[ci])}")
         return _split_plan(pr, full, cuts, ctx, width, True, reasons,
-                           thin=thin, timed=timed_all, fit_ctx=fc)
+                           thin=thin, timed=timed_all, fit_ctx=fc, coord_idx=ci)
     reasons += w_stopped(False)
+    if (spec.coordinator_first_only or spec.coordinator_needs_any) and spec.coordinator_reason:
+        reasons.append(spec.coordinator_reason)
     rooms = ", ".join(f"{o.name} {_gb(o.room_bytes)}" for o in (me, *peers))
     return local(whole_weights_fit, *reasons,
                  f"no split over the paired Macs holds the weights {at} "

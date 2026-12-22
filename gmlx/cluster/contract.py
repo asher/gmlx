@@ -76,10 +76,12 @@ class ClusterSpec:
     """What the planner and the segment loader need to know of a trunk.
 
     ``cuts`` are the legal cut points: a cut at ``c`` ends one segment
-    before layer ``c``. The first segment stays on the coordinator and
-    holds at least ``min_head_layers`` layers. The tensor patterns are
-    GGUF names, matched with ``fnmatch``. ``hop`` is what a token crosses
-    a hop as, which ``placement.model_spec`` sets.
+    before layer ``c``. The coordinator's segment holds at least
+    ``min_head_layers`` layers (when ``coordinator_index == 0``), and
+    ``coordinator_first_only`` or ``coordinator_needs_any`` constrain
+    where the coordinator may sit. The tensor patterns are GGUF names,
+    matched with ``fnmatch``. ``hop`` is what a token crosses a hop as,
+    which ``placement.model_spec`` sets.
     """
 
     n_layers: int
@@ -92,6 +94,9 @@ class ClusterSpec:
     head_tensors: tuple[str, ...] = ("output_norm.*", "output.weight")
     segment_extra_tensors: tuple[str, ...] = ()
     hop: HopWire | None = None
+    coordinator_first_only: bool = False
+    coordinator_needs_any: tuple[int, ...] = ()
+    coordinator_reason: str = ""
 
 
 class PrunedLayer(nn.Module):
@@ -109,7 +114,7 @@ class PrunedLayer(nn.Module):
 
 class PrunedModule(nn.Module):
     """Stands where the embedding, the final norm or the head was on a
-    node whose segment does not start at layer 0."""
+    node whose segment is not the coordinator's."""
 
     def __init__(self, name: str):
         super().__init__()
@@ -219,6 +224,12 @@ class SegmentAdapter:
 
     def make_cache(self, owner, start, end) -> list:
         raise NotImplementedError
+
+    def extra_caches(self, owner, start: int, end: int) -> list:
+        """Extra coordinator-only caches (such as an engram token history)
+        when the coordinator's segment ``[start, end)`` omits the layer
+        that normally holds them."""
+        return []
 
     def cache_count(self, trunk, start, end) -> int:
         """How many caches layers ``[start, end)`` hold: one each, but in a
@@ -402,8 +413,8 @@ class LayerLoop(SegmentAdapter):
 
     def prune(self, owner, segment) -> None:
         """Replace every layer outside ``[segment.start, segment.end)``
-        with a :class:`PrunedLayer`, and on a segment that does not start
-        at 0 the embedding, final norm and head with a
+        with a :class:`PrunedLayer`, and on a segment that is not the
+        coordinator's the embedding, final norm and head with a
         :class:`PrunedModule`. Runs on the built model before its weights
         load, so the loader fills only what stays."""
         trunk = self.trunk_of(owner)
@@ -421,7 +432,7 @@ class LayerLoop(SegmentAdapter):
             nxt = layer.__dict__.get("_kq_next")
             if nxt is not None and not any(nxt is other for other in layers):
                 del layer.__dict__["_kq_next"]
-        if segment.start > 0:
+        if not segment.on_coordinator:
             for holder, name in self.head_modules(owner):
                 if name in holder:
                     setattr(holder, name, PrunedModule(name))

@@ -2,9 +2,8 @@
 GGUF tensors they read.
 
 A segment reads ``blk.N.*`` for its own layers, plus any block tensor its
-adapter names in ``segment_extra_tensors``. The segment that starts at
-layer 0 runs on the coordinator and also reads the embedding and the
-head. Every tensor outside the blocks that is neither (rope factors and
+adapter names in ``segment_extra_tensors``. The coordinator's segment
+(``Segment.on_coordinator``) also reads the embedding and the head. Every tensor outside the blocks that is neither (rope factors and
 the like) is read by every segment, since its layers may use it.
 
 ``gmlx.load.loader.load_model(..., segment=)`` passes the tensors a
@@ -47,6 +46,7 @@ class Segment:
     embed_tensors: tuple[str, ...] = ClusterSpec.embed_tensors
     head_tensors: tuple[str, ...] = ClusterSpec.head_tensors
     extra_tensors: tuple[str, ...] = ()
+    coordinator: bool | None = None
 
     def __post_init__(self):
         if not 0 <= self.start < self.end <= self.n_layers:
@@ -54,13 +54,15 @@ class Segment:
                              f"the {self.n_layers} layers")
 
     @classmethod
-    def of(cls, spec: ClusterSpec, start: int, end: int) -> "Segment":
+    def of(cls, spec: ClusterSpec, start: int, end: int, *,
+           coordinator: bool | None = None) -> "Segment":
         return cls(start, end, spec.n_layers, tuple(spec.embed_tensors),
-                   tuple(spec.head_tensors), tuple(spec.segment_extra_tensors))
+                   tuple(spec.head_tensors), tuple(spec.segment_extra_tensors),
+                   coordinator=coordinator)
 
     @property
     def on_coordinator(self) -> bool:
-        return self.start == 0
+        return (self.start == 0) if self.coordinator is None else bool(self.coordinator)
 
     @property
     def layers(self) -> range:
@@ -80,7 +82,7 @@ class Segment:
         return sorted(n for n in names if not self.holds(n))
 
 
-def split(spec: ClusterSpec, cuts) -> list[Segment]:
+def split(spec: ClusterSpec, cuts, *, coordinator_index: int = 0) -> list[Segment]:
     """The segments of ``spec``'s trunk cut at ``cuts``. Raises ValueError
     for a cut that is not legal for the adapter or out of order."""
     cuts = tuple(int(c) for c in cuts)
@@ -91,7 +93,8 @@ def split(spec: ClusterSpec, cuts) -> list[Segment]:
         raise ValueError(f"cut {bad[0]} is not a legal cut of this model "
                          f"(legal: {_ranges(spec.cuts)})")
     bounds = (0, *cuts, spec.n_layers)
-    return [Segment.of(spec, s, e) for s, e in zip(bounds, bounds[1:])]
+    return [Segment.of(spec, s, e, coordinator=(i == coordinator_index))
+            for i, (s, e) in enumerate(zip(bounds, bounds[1:]))]
 
 
 def _ranges(cuts) -> str:

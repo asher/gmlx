@@ -174,12 +174,14 @@ def test_the_load_cap_defaults_to_an_hour():
 
 
 def test_the_first_node_is_this_mac():
-    """``nodes`` lists this Mac first: a pin that names another Mac first is
-    refused once cluster.name says which Mac this is."""
+    """``nodes`` must include this Mac (at any position) once cluster.name
+    says which Mac this is."""
     ok = {**_doc(cluster={"nodes": ["studio", "laptop"]}), "cluster": {"name": "studio"}}
     assert _resolved(ok).cluster.nodes == ("studio", "laptop")
-    bad = {**_doc(cluster={"nodes": ["laptop", "studio"]}), "cluster": {"name": "studio"}}
-    with pytest.raises(ConfigError, match="first node is this Mac, 'studio'"):
+    last = {**_doc(cluster={"nodes": ["laptop", "studio"]}), "cluster": {"name": "studio"}}
+    assert _resolved(last).cluster.nodes == ("laptop", "studio")
+    bad = {**_doc(cluster={"nodes": ["laptop", "other"]}), "cluster": {"name": "studio"}}
+    with pytest.raises(ConfigError, match="this Mac, 'studio'"):
         build_config(bad)
 
 

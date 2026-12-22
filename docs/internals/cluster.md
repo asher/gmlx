@@ -952,12 +952,14 @@ type the arch table gains must be registered or listed in
 node's share of a split model from that node's own copy of the GGUF:
 
 - A segment reads `blk.N.*` for its layers, plus any block tensor its
-  adapter names in `segment_extra_tensors`. The segment that starts at
-  layer 0 is the coordinator's and also reads the embedding and the
-  head. Other tensors outside the blocks, such as rope factors, are read
-  by every segment. A block past the trunk, such as an MTP or nextn head
-  (`blk.N` with N of at least the layer count), is read by no segment:
-  a split model runs without its MTP head.
+  adapter names in `segment_extra_tensors`. The coordinator segment
+  (`Segment.on_coordinator`, marked by `coordinator=True` from
+  `Plan.coordinator_index`) also reads the embedding and the head,
+  whatever layer it starts at. Other tensors outside the blocks, such
+  as rope factors, are read by every segment. A block past the trunk,
+  such as an MTP or nextn head (`blk.N` with N of at least the layer
+  count), is read by no segment: a split model runs without its MTP
+  head.
 - The names it does not read come from the shards' headers and go to
   the wire loader as `extra_skip`, so they get no mmap view. Their shapes
   still reach config synthesis, so every segment builds the same config.
@@ -1019,7 +1021,8 @@ types of its pair: `qwen3_vl`, `qwen3_omni_moe`, `kimi_k25`,
   carry (`position_ids`), which it does not send back, and they are
   priced one way (`HopWire.out_each`). The deepstack
   features of Qwen3-VL join its first layers, so those layers stay on
-  the coordinator: the adapter's `min_head_layers` is their count.
+  the coordinator (`coordinator_first_only=True` with `min_head_layers`
+  as their count).
 - The mmproj's tensor bytes are priced in the coordinator's head bytes.
   The tower's transient while it encodes an image is not priced.
 - A split with vision evaluates a prefill's input embeddings before the
@@ -1123,19 +1126,24 @@ segment.
 ## A split model's forward
 
 `coordinator.install(model, adapter, plan, hops)` takes a model loaded
-with the coordinator's segment (layer 0 to the first cut, with the
-embedding, the final norm and the head) and one loaded `Hop` per remote
-placement of the plan, in order (`hop.load` sends the LOAD). It swaps
-the trunk's class for a subclass whose `__call__` runs the adapter's
-`begin`, the local layers, then `Hop.run` per remote segment, then `end`,
-with the trunk's signature, module and name, so the engine's probes read
-as before. Each segment gets the adapter's `carry_for` its range, and
+with the coordinator's segment (`Plan.coordinator`, with the embedding,
+the final norm and the head) and one loaded `Hop` per remote placement
+of the plan (`Plan.remote_placements`), in layer order (`hop.load` sends
+the LOAD). It swaps the trunk's class for a subclass whose `__call__`
+runs the adapter's `begin`, the remote hops before the coordinator, the
+local layers, the remote hops after the coordinator, then `end`, with
+the trunk's signature, module and name, so the engine's probes read as
+before. Each segment gets the adapter's `carry_for` its range, and
 `merge_carry` joins the carry it returns to the carry the coordinator
 holds, so a family can keep there what a segment need not send back:
 Gemma 4's per-layer inputs, Kimi-K3's bank entries made before the
-segment, the wide families' token ids and row ids. The model's class gets a `make_cache` that gives the local
-layers' caches and one `RemoteSegmentCache` per hop, and a
-`fused_greedy_decode` of None where the model has one, as that path runs
+segment, the wide families' token ids and row ids. The model's class
+gets a `make_cache` that returns caches in layer order (one
+`RemoteSegmentCache` per remote segment and the local layers' caches)
+plus any coordinator-only `adapter.extra_caches` (such as the engram
+token history of DeepSeek-V4.1 and HY4-Flash when layer `ids[0]` runs
+on a peer), and a `fused_greedy_decode` of None where the model has
+one, as that path runs
 every layer here. `Split.uninstall` gives both their classes back.
 
 `Hop.run` evaluates the hidden state and the carry, sends them in one
@@ -1330,8 +1338,8 @@ make, the plan, the profile it reads) and the follower's, is
 beside the path as given, before any link is followed, so a Hugging Face
 cache's links into its blob store hash every shard; it is read again
 when any shard's device, inode, size, modification or change time
-moves. A range that is no segment of the model,
-or one that holds layer 0, is `E_REFUSED`, and so is a LOAD whose
+moves. A range that is no segment of the model, or layer 0 on a
+`coordinator_first_only` model, is `E_REFUSED`, and so is a LOAD whose
 settings differ from the follower's own, with a message naming both
 values. While the pool builds the
 segment the follower sends a `CONTINUE` every 2 s, with the state
@@ -1860,11 +1868,13 @@ prices a split coordinator's capacity table.
   when every order of that many Macs that fits has them; else each order
   is ranked as without a profile, the plan has no estimates and its
   reason says the profile is not read.
-- A split always has two Macs or more: this Mac first, holding layer 0,
-  and at least one paired Mac. `nodes` names this Mac too, so one name is
-  refused by the config, by `gmlx cluster plan --nodes` and by
+- A split always has two Macs or more in layer order from layer 0,
+  with `Plan.coordinator_index` marking this Mac (ties break to the
+  earlier coordinator position). `nodes` names this Mac too, so one
+  name is refused by the config, by `gmlx cluster plan --nodes` and by
   `plan_split`.
-- `pins` fix the Macs (this Mac first), the cuts, or both. With both
+- `pins` fix the Macs (with this Mac at any position allowed by the
+  adapter), the cuts, or both. With both
   pinned, a plan that does not fit is returned with `fits` false and the
   Mac that is short. With only one pinned, no split that fits leaves a
   local plan whose reason says no split over the paired Macs holds it,
@@ -1994,13 +2004,15 @@ found fastest, which the planner does not read.
   picks, the config's top-k over its experts, every other tensor whole.
   `step_params` counts parameters the same way. `head_step_bytes` is
   `output.weight`, or `token_embd.weight` when the head is tied to it.
-- `measure(split)` reads the hops' ledgers: a follower's time is its
-  replies' `follower_compute_us`, this Mac's the first hop's `local_us`
-  over the layers before it. In decode that time also holds the last
-  step's head, so this Mac's decode layer time is `local_us` over the
-  layers plus `Split.head_layers`: `head_step_bytes` over the mean step
-  bytes of this Mac's layers (`head_layers(costs, end)`), which
-  `Prepared.install` sets. The embedding's row lookup and sampling stay
+- `measure(split)` reads the ledgers: a follower's time is its
+  replies' `follower_compute_us`, and this Mac's is `Split.local_ledger`
+  when remote hops precede it, else the first hop's `local_us`, over
+  `Plan.coordinator`'s layers. When reading `Split.local_ledger`, the
+  head is excluded (it brackets only `local_aux`, local layers and
+  `merge_carry`, so `head_layers` is 0). Otherwise decode time divides
+  by the layers plus `Split.head_layers`: `head_step_bytes` over the
+  mean step bytes of this Mac's layers (`head_layers(costs, start,
+  end)`), which `Prepared.install` sets. The embedding's row lookup and sampling stay
   in it. A decode time is the median per step. A prefill time is a line
   over the prefill stages, `prefill_fixed_s` plus `prefill_layer_s` per
   token, the Theil-Sen line of the last `FIT_MOST` (256) stages

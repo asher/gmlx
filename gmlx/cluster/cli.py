@@ -404,8 +404,12 @@ def _cluster_of(host, port: int, api_key: str | None = None) -> dict | None:
     if not isinstance(doc, dict) or not isinstance(doc.get("enabled"), bool):
         return None
     reason = doc.get("reason")
-    return {"url": where, "enabled": doc["enabled"],
-            "reason": _text(reason) if isinstance(reason, str) else None}
+    out = {"url": where, "enabled": doc["enabled"],
+           "reason": _text(reason) if isinstance(reason, str) else None}
+    splits = doc.get("splits")
+    if isinstance(splits, list) and splits:
+        out["splits"] = list(splits)
+    return out
 
 
 def _restart_tail(how: str | None) -> str:
@@ -440,10 +444,13 @@ def _cmd_status(argv, prog: str) -> int:
     # A server started before the first pairing runs with its cluster off
     # until it restarts: its own state is shown where it differs.
     server = _server_state(cfg, a.config) if on and not a.offline else None
+    running_splits = list(server.get("splits") or ()) if (server is not None and server["enabled"]) else []
     if server is not None and server["enabled"]:
         server = None
     if server is not None:
         doc["server"] = server
+    if running_splits:
+        doc["splits"] = running_splits
     if a.json:
         print(json.dumps(doc, indent=2))
         return 0
@@ -466,6 +473,26 @@ def _cmd_status(argv, prog: str) -> int:
               "one; remove its part file to give it up):")
         for p in parts:
             print(f"  {p['path']}  {size_text(p['bytes'])}")
+    if running_splits:
+        print(f"{len(running_splits)} active split{_s(len(running_splits))}:")
+        for sp in running_splits:
+            name = sp.get("model") or sp.get("file") or "unknown"
+            coord = sp.get("coordinator") or doc["name"]
+            rng = sp.get("coordinator_range")
+            segs: list[tuple[int, str]] = []
+            if isinstance(rng, list) and len(rng) == 2:
+                span = (f"layer {rng[0]}" if rng[1] - rng[0] == 1
+                        else f"layers {rng[0]}-{rng[1] - 1}")
+                segs.append((rng[0], f"{coord} {span} (requests)"))
+            for h in sp.get("hops") or ():
+                if isinstance(h, dict) and "start" in h and "end" in h:
+                    span = (f"layer {h['start']}" if h["end"] - h["start"] == 1
+                            else f"layers {h['start']}-{h['end'] - 1}")
+                    segs.append((h["start"], f"{h.get('peer', '?')} {span}"))
+            segs.sort(key=lambda item: item[0])
+            detail = ", ".join(text for _s_i, text in segs) if segs else ", ".join(
+                sp.get("nodes") or ())
+            print(f"  {name}: {detail}")
     if not rows:
         print("No paired Macs. Run `gmlx cluster pair` here and `gmlx cluster pair CODE` "
               "on the other Mac.")
@@ -1244,7 +1271,7 @@ def plan_pins(nodes, cuts, setting, *, flags=("--nodes", "--cuts")):
     if any(c <= 0 for c in cuts) or any(b <= a_ for a_, b in zip(cuts, cuts[1:])):
         raise PinError(f"{fc}: layer numbers must be positive and rise, got {list(cuts)}")
     if len(nodes) == 1:
-        raise PinError(f"{fn}: a split takes this Mac first and at least one paired "
+        raise PinError(f"{fn}: a split takes this Mac and at least one paired "
                        f"Mac, got only {nodes[0]}; name two or more, such as "
                        f"{fn} {nodes[0]},PEER, or drop {fn}")
     if nodes and cuts and len(cuts) != len(nodes) - 1:
@@ -1257,14 +1284,15 @@ def plan_pins(nodes, cuts, setting, *, flags=("--nodes", "--cuts")):
 
 def check_pinned_nodes(pins, me: str, peers) -> list:
     """The paired Macs a plan of ``pins`` may use: every paired Mac, or the
-    pinned ones. Raises PinError when the first pinned node is not this Mac
+    pinned ones. Raises PinError when this Mac is not among the pinned nodes
     or a pinned node is not paired."""
     if pins is None or not pins.nodes:
         return list(peers)
-    if pins.nodes[0] != me:
-        raise PinError(f"the first node is this Mac, {me}; got {pins.nodes[0]}")
+    if me not in pins.nodes:
+        raise PinError(f"this Mac, {me}, must be among the pinned nodes: "
+                       f"{', '.join(pins.nodes)}")
     paired = {p.name for p in peers}
-    unknown = [n for n in pins.nodes[1:] if n not in paired]
+    unknown = [n for n in pins.nodes if n != me and n not in paired]
     if unknown:
         raise PinError(f"{unknown[0]} is not a paired Mac")
     return [p for p in peers if p.name in pins.nodes]
@@ -1446,9 +1474,11 @@ def _print_plan(doc: dict) -> None:
         span = (f"layer {p['start']}" if p["end"] - p["start"] == 1 else
                 f"layers {p['start']}-{p['end'] - 1}")
         room = f"{p['room_bytes'] / 1e9:.1f} GB" + (" (estimated)" if p["room_estimated"] else "")
+        role = (" (requests, embed/head)"
+                if plan["kind"] == "split" and p.get("coordinator") else "")
         print(f"  {p['node']:<16} {span:<16} weights {p['weight_bytes'] / 1e9:.1f} GB, "
               f"KV {p['kv_bytes'] / 1e9:.1f} GB, needs {p['need_bytes'] / 1e9:.1f} GB "
-              f"of {room}")
+              f"of {room}{role}")
     if plan["est_token_s"] is not None:
         print(f"estimated token time {plan['est_token_s'] * 1e3:.1f} ms")
     if doc.get("profile"):
@@ -1488,8 +1518,9 @@ def _cmd_plan(argv, prog: str) -> int:
                     help="Requests at once to reserve KV for (default: the model's "
                          "cluster.width, else 1).")
     ap.add_argument("--nodes", default=None, metavar="A,B",
-                    help="Pin the Macs, this Mac first and at least one paired Mac, and "
-                         "plan a split even when the model fits here.")
+                    help="Pin the Macs in layer order (this Mac at any position and at "
+                         "least one paired Mac), and plan a split even when the model "
+                         "fits here.")
     ap.add_argument("--cuts", default=None, metavar="40,62",
                     help="Pin the layer each Mac after the first starts at, and plan a "
                          "split even when the model fits here.")

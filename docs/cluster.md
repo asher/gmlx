@@ -63,11 +63,15 @@ Macs, gmlx listens on no cluster port and runs as a single-Mac server.
    `big` can be a model id from your config or a GGUF path. All shards
    of a split GGUF are sent. Re-run the command to resume a stopped
    push.
-6. Send a request to the Mac you pushed from. A push copies the file
-   without adding a model entry on the other Mac, which cannot serve
-   the model directly until its config lists it (or a discovery scan
-   picks it up on restart or reload). When the model does not fit on
-   this Mac alone, it splits across the paired Macs automatically.
+6. Send a request to either Mac that can serve the model. For a model
+   you just pushed, send the request to the Mac you pushed from, because
+   a push copies the file without adding a model entry on the other Mac
+   (it cannot serve the model directly until its config lists it, or a
+   discovery scan picks it up on restart or reload). Whichever Mac
+   handles requests keeps the embedding and output head and can hold
+   any allowed layer range, even after the peer's layers. When the model
+   does not fit on this Mac alone, it splits across the paired Macs
+   automatically.
 
 ## Check that it worked
 
@@ -169,7 +173,12 @@ Mac lacks the file).
   exported `KV_BITS` or `KV_QUANT_SCHEME`). Under `auto` they load locally
   and under `always` they are refused.
 - Splits disable the automatic drafter and disk prefix cache. One Mac
-  coordinates each model.
+  coordinates each model (either Mac can handle requests, whichever
+  layers it runs, except models whose adapter requires layer 0 on the
+  coordinator such as Qwen3-VL and Qwen3-Omni).
+- `cluster.ctx` sets the context length the plan aims for. When the
+  weights fit, the model still splits and runs at the largest context
+  its memory allows.
 - A model split for temporary memory pressure loads whole again after
   sitting idle for
   [`cluster.rehome_idle_s`](config.md#clusterrehome_idle_s) seconds

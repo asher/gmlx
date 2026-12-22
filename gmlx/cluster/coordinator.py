@@ -1,28 +1,30 @@
 """The coordinator's end of a split model.
 
-The coordinator loads the model with its own segment, layer 0 up to the
-first cut, plus the embedding, the final norm and the head; the followers
-hold the other segments, each loaded over its own link
-(``gmlx.cluster.hop.load``). :func:`install` then makes that model the
-whole model's forward, and leaves its ``__call__`` untouched:
+The coordinator loads the model with its own segment (any contiguous
+range allowed by the adapter), plus the embedding, the final norm and the
+head; the followers hold the other segments, each loaded over its own
+link (``gmlx.cluster.hop.load``). :func:`install` then makes that model
+the whole model's forward, and leaves its ``__call__`` untouched:
 
 - The trunk's class becomes a subclass whose ``__call__`` runs the
-  adapter's ``begin``, the local layers, then one :meth:`Hop.run` per
-  remote segment in order, then ``end``. Each segment gets the adapter's
-  ``carry_for`` its range, and ``merge_carry`` joins what it returns to
-  the carry held here; a follower's carry that is not what its segment
-  makes closes that link. It keeps the trunk's signature, module and name,
-  so the engine's probes of the trunk read as before.
-  The last follower returns every column and ``end`` runs on the shape the
+  adapter's ``begin``, each segment in layer order (remote hops before
+  the coordinator, the local layers, and remote hops after it), then
+  ``end``. Each segment gets the adapter's ``carry_for`` its range, and
+  ``merge_carry`` joins what it returns to the carry held here; a
+  follower's carry that is not what its segment makes closes that link.
+  It keeps the trunk's signature, module and name, so the engine's probes
+  of the trunk read as before.
+  The last segment returns every column and ``end`` runs on the shape the
   whole model's trunk runs it on: a norm of fewer columns is not bit for
   bit the same at more than one row, so no column is cut before it. An
   adapter in the trunk's order (``trunk_order``) cuts the ``keep_last``
   columns where the trunk does, and its last segment still replies at
   the width it was sent.
-- The model's class becomes a subclass whose ``make_cache`` gives the local
-  layers' caches and one ``RemoteSegmentCache`` per remote segment, and
-  whose ``fused_greedy_decode``, where the model has one, is None, as that
-  path runs every layer here.
+- The model's class becomes a subclass whose ``make_cache`` gives the
+  caches in layer order (one ``RemoteSegmentCache`` per remote segment
+  and the local layers' caches), plus any coordinator-only extra caches,
+  and whose ``fused_greedy_decode``, where the model has one, is None, as
+  that path runs every layer here.
 
 While a split model's forward runs, its thread reads the followers'
 headroom through the memory hooks (``gmlx.cluster.memory.bound``).
@@ -32,12 +34,14 @@ from __future__ import annotations
 import functools
 import logging
 import threading
+import time
 
 import mlx.core as mx
 
 from . import memory
 from .cache import RemoteSegmentCache
 from .errors import ClusterProtocolError
+from .ledger import HopLedger, Stage
 from .placement import KIND_SPLIT
 
 _log = logging.getLogger(__name__)
@@ -58,8 +62,18 @@ class Split:
         self.plan = plan
         self.hops = list(hops)
         self.spec = adapter.spec(trunk)
-        self.local_end = plan.placements[0].end
-        self.local_caches = adapter.cache_count(trunk, 0, self.local_end)
+        self.coord_index = plan.coordinator_index
+        coord = plan.coordinator
+        self.local_start = coord.start
+        self.local_end = coord.end
+        self.local_caches = adapter.cache_count(trunk, self.local_start, self.local_end)
+        self.pre_hops = [h for h in self.hops if h.end <= self.local_start]
+        self.post_hops = [h for h in self.hops if h.start >= self.local_end]
+        self.extra_cache_count = len(adapter.extra_caches(owner, self.local_start, self.local_end))
+        self.local_ledger = (
+            HopLedger(coord.node, self.local_start, self.local_end)
+            if self.pre_hops else None
+        )
         self.closed = False
         # What a decode step reads of the head, in this Mac's layers, and
         # what runs after the close (gmlx.cluster.profile).
@@ -68,13 +82,13 @@ class Split:
         # Whether a prefill's input embeddings run before this Mac's layers:
         # a split with vision builds an image's rows there, in its tower.
         self.embeds_first = False
-        p0 = plan.placements[0]
-        self._shares = [_share(p, p0) for p in plan.placements[1:]]
+        remotes = plan.remote_placements
+        self._shares = [_share(p, coord) for p in remotes]
         if costs is not None:
             from .placement import range_kv_costs
 
             self._peer_kv_costs: list | None = [
-                range_kv_costs(costs, p.start, p.end) for p in plan.placements[1:]
+                range_kv_costs(costs, p.start, p.end) for p in remotes
             ]
         else:
             self._peer_kv_costs = None
@@ -93,20 +107,55 @@ class Split:
             out = out[:, -int(keep):]
         return out
 
+    def _run_hop(self, adapter, trunk, hop, rc, h, carry, phase, row_keys):
+        if rc is not None:
+            if not isinstance(rc, RemoteSegmentCache):
+                raise TypeError(f"layers {hop.start}-{hop.end} take a remote segment "
+                                f"cache, got {type(rc).__name__}")
+            if rc.segment is None:
+                rc.segment = hop
+            elif rc.segment is not hop:
+                raise ValueError(f"a cache of another segment for layers "
+                                 f"{hop.start}-{hop.end}")
+        given = adapter.carry_for(trunk, carry, hop.start, hop.end)
+        run_kw = {"row_keys": row_keys} if row_keys is not None else {}
+        h, back = hop.run(h, given, rc, carry_roles=self.spec.carry_roles,
+                          phase=phase, **run_kw)
+        try:
+            carry = adapter.merge_carry(trunk, carry, back, hop.start, hop.end)
+        except ClusterProtocolError as e:
+            raise hop.bad_reply(str(e)) from None
+        return h, carry
+
     def _run(self, trunk, adapter, inputs, cache, kw):
-        c, n = self.local_end, self.local_caches
+        s, e = self.local_start, self.local_end
+        n_pre, n_local, n_post = len(self.pre_hops), self.local_caches, len(self.post_hops)
+        n_extra = self.extra_cache_count
+        total = n_pre + n_local + n_post + n_extra
         if cache is None:
-            local, remote = None, [None] * len(self.hops)
+            pre_remote = [None] * n_pre
+            local = None
+            post_remote = [None] * n_post
+            extra: list = []
         else:
             cache = list(cache)
-            if len(cache) != n + len(self.hops):
-                raise ValueError(f"this split model takes {n + len(self.hops)} caches, "
+            if len(cache) != total:
+                raise ValueError(f"this split model takes {total} caches, "
                                  f"got {len(cache)}")
-            local, remote = cache[:n], cache[n:]
-        from .hop import needs_row_keys
+            pre_remote = cache[:n_pre]
+            local = cache[n_pre:n_pre + n_local]
+            post_remote = cache[n_pre + n_local:n_pre + n_local + n_post]
+            extra = cache[n_pre + n_local + n_post:]
+        from .hop import _tokens, needs_row_keys
         from .host import _row_sizes
 
-        h, carry = adapter.begin(trunk, inputs, cache, kw)
+        if extra:
+            kw = {**kw, "_gmlx_history_slot": extra[0]}
+        begin_cache = (
+            cache if (cache is None or s == 0)
+            else [*([None] * s), *local]
+        )
+        h, carry = adapter.begin(trunk, inputs, begin_cache, kw)
         if self.embeds_first and _phase(h) == "prefill":
             # The tower runs here, so the first hop's local time, which
             # the profile learns as this Mac's layers, holds them alone.
@@ -116,35 +165,36 @@ class Split:
             rows, cols = int(h.shape[0]), int(h.shape[1])
             pre = _row_sizes(local, rows)
             if pre is not None:
-                row_keys = tuple(s + cols for s in pre)
-        given = adapter.carry_for(trunk, carry, 0, c)
-        aux = adapter.local_aux(trunk, h, local, 0, c, given)
-        h, back = adapter.layers(trunk, h, local, 0, c, aux, given)
-        carry = adapter.merge_carry(trunk, carry, back, 0, c)
+                row_keys = tuple(sz + cols for sz in pre)
         phase = _phase(h)
-        for hop, rc in zip(self.hops, remote):
-            if rc is not None:
-                if not isinstance(rc, RemoteSegmentCache):
-                    raise TypeError(f"layers {hop.start}-{hop.end} take a remote segment "
-                                    f"cache, got {type(rc).__name__}")
-                if rc.segment is None:
-                    rc.segment = hop
-                elif rc.segment is not hop:
-                    raise ValueError(f"a cache of another segment for layers "
-                                     f"{hop.start}-{hop.end}")
-            given = adapter.carry_for(trunk, carry, hop.start, hop.end)
-            run_kw = {"row_keys": row_keys} if row_keys is not None else {}
-            h, back = hop.run(h, given, rc, carry_roles=self.spec.carry_roles,
-                              phase=phase, **run_kw)
-            try:
-                carry = adapter.merge_carry(trunk, carry, back, hop.start, hop.end)
-            except ClusterProtocolError as e:
-                raise hop.bad_reply(str(e)) from None
+        for hop, rc in zip(self.pre_hops, pre_remote):
+            h, carry = self._run_hop(adapter, trunk, hop, rc, h, carry, phase, row_keys)
+        t0 = time.perf_counter_ns() if self.local_ledger is not None else 0
+        given = adapter.carry_for(trunk, carry, s, e)
+        aux = adapter.local_aux(trunk, h, local, s, e, given)
+        h, back = adapter.layers(trunk, h, local, s, e, aux, given)
+        carry = adapter.merge_carry(trunk, carry, back, s, e)
+        if self.local_ledger is not None:
+            mx.eval(h, *(v for v in carry.values() if isinstance(v, mx.array)))
+            t_eval = time.perf_counter_ns()
+            self.local_ledger.record(phase, Stage(
+                local_us=(t_eval - t0) / 1e3,
+                serialize_us=0.0, rtt_us=0.0,
+                follower_queue_us=0.0, follower_compute_us=0.0,
+                wire_us=0.0, deserialize_us=0.0,
+                bytes_out=0, bytes_in=0, tokens=_tokens(h),
+            ))
+        for hop, rc in zip(self.post_hops, post_remote):
+            h, carry = self._run_hop(adapter, trunk, hop, rc, h, carry, phase, row_keys)
         return adapter.end(trunk, h, carry, kw)
 
     def make_cache(self) -> list:
-        local = self.adapter.make_cache(self.owner, 0, self.local_end)
-        return [*local, *(RemoteSegmentCache(hop) for hop in self.hops)]
+        local = self.adapter.make_cache(self.owner, self.local_start, self.local_end)
+        extra = self.adapter.extra_caches(self.owner, self.local_start, self.local_end)
+        return [*(RemoteSegmentCache(hop) for hop in self.pre_hops),
+                *local,
+                *(RemoteSegmentCache(hop) for hop in self.post_hops),
+                *extra]
 
     # What the memory hooks and the metrics read.
 
@@ -247,11 +297,12 @@ def install(model, adapter, plan, hops, *, costs=None) -> Split:
     adapter.check(model)
     trunk = adapter.trunk_of(model)
     segments = plan.segments(adapter.spec(trunk))
+    remote_segments = [s for s in segments if not s.on_coordinator]
     hops = list(hops)
-    if len(hops) != len(segments) - 1:
-        raise ValueError(f"the plan has {len(segments) - 1} remote segments, "
+    if len(hops) != len(remote_segments):
+        raise ValueError(f"the plan has {len(remote_segments)} remote segments, "
                          f"got {len(hops)} hops")
-    for seg, hop in zip(segments[1:], hops):
+    for seg, hop in zip(remote_segments, hops):
         if (hop.start, hop.end) != (seg.start, seg.end):
             raise ValueError(f"a hop of layers {hop.start}-{hop.end} where the plan has "
                              f"{seg.start}-{seg.end}")

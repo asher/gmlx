@@ -778,11 +778,13 @@ def test_vlm_split_validates_settings_for_minimax_m3_vision(monkeypatch):
         rope=None,
         hops=None,
     )
+    remote = SimpleNamespace(node="beta", start=2, end=4, kv_bytes=1 << 20)
     plan = SimpleNamespace(
         placements=[
             SimpleNamespace(node="alpha", start=0, end=2, kv_bytes=1 << 20),
-            SimpleNamespace(node="beta", start=2, end=4, kv_bytes=1 << 20),
-        ]
+            remote,
+        ],
+        remote_placements=(remote,),
     )
     splits = object.__new__(prepare.Splits)
     assert splits._load(prep, plan, {"beta": SimpleNamespace(bye=lambda: None)}) is None

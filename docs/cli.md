@@ -1528,7 +1528,7 @@ for its room and reads only the GGUF's header.
 | `MODEL`, positional | None | A GGUF, or a model id or alias of the config. |
 | `--ctx N` | The model's `cluster.ctx`, else its context | Context length to reserve KV for. |
 | `--width N` | The model's `cluster.width`, else `1` | Requests at once to reserve KV for. |
-| `--nodes A,B` | The plan's | Pin the Macs, this Mac first and at least one paired Mac, and plan a split even when the model fits here. |
+| `--nodes A,B` | The plan's | Pin the Macs in layer order (this Mac at any position and at least one paired Mac), and plan a split even when the model fits here. |
 | `--cuts 40,62` | The plan's | Pin the layer each Mac after the first starts at, and plan a split even when the model fits here. |
 | `--json` | Off | Emit JSON. |
 | `--config FILE` | The first default location | Read the cluster block and the model from this config. |

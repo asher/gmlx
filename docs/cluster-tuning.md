@@ -35,10 +35,20 @@ A model that fits on this Mac stays here unless you pass `--nodes` or
    with no profile), a cut that puts as much as possible on one paired
    Mac that fits the whole model. This Mac keeps the embedding, the
    output head and the fewest layers allowed.
-4. The most layers on this Mac.
+4. Coordinator position earlier in layer order, then the most layers
+   early.
 
-KV cache memory is priced at the model's context (or `--ctx`) for one
-request at a time (or `--width`). A paired Mac whose server is stopped
+Either Mac can handle requests, whichever allowed layer range it runs.
+Models such as Qwen3-VL and Qwen3-Omni keep layer 0 on the coordinator
+for their deepstack features, and HY4-Flash keeps at least one
+full-attention layer on the coordinator.
+
+`cluster.ctx` (or `--ctx`) sets what the plan aims for and is not a
+requirement. When the weights fit on every Mac in a split but the full
+context does not, the planner chooses the layout that allows the most
+context and prints how many tokens fit. KV cache memory is priced at
+that context for one request at a time (or `--width`). A paired Mac
+whose server is stopped
 is left out of the plan as down. When a reachable listener reports RAM
 without `offer_bytes` (for example a waiting `gmlx cluster pair`), the
 plan estimates room from its RAM and marks the line `(estimated)`. A

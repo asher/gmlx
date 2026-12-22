@@ -359,7 +359,7 @@ class _KimiLoop(LayerLoop):
         for i in range(len(layers)):
             if not segment.start <= i < segment.end:
                 layers[i] = PrunedLayer(i)
-        if segment.start > 0:
+        if not segment.on_coordinator:
             for holder, name in self.head_modules(owner):
                 setattr(holder, name, PrunedModule(name))
 
@@ -374,8 +374,15 @@ class _Qwen3VLLoop(LayerLoop):
     def spec(self, trunk) -> ClusterSpec:
         n = len(trunk.layers)
         cuts = tuple(range(self.min_head_layers, n))
-        return ClusterSpec(n_layers=n, cuts=cuts, min_head_layers=self.min_head_layers,
-                           carry_roles=(POSITIONS,))
+        return ClusterSpec(
+            n_layers=n, cuts=cuts, min_head_layers=self.min_head_layers,
+            carry_roles=(POSITIONS,),
+            coordinator_first_only=True,
+            coordinator_reason=(
+                "this vision model keeps layer 0 on the coordinator for its "
+                "deepstack features"
+            ),
+        )
 
     def carry_wire(self, trunk, wire, value_bytes):
         # An image turn's prefill token goes to the follower with three

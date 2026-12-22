@@ -89,9 +89,14 @@ def split_view(entry, *, ledger: bool = True) -> dict:
     and each hop, with the hop's stage ledger when ``ledger``."""
     split = entry.split
     plan = split.plan
+    coord = plan.coordinator
     file = os.path.basename(str(entry.model_path))
     return {"model": getattr(entry, "loaded_as", None) or file, "file": file,
-            "nodes": list(plan.nodes), "cuts": list(plan.cuts), "thin": bool(plan.thin),
+            "nodes": list(plan.nodes), "cuts": list(plan.cuts),
+            "coordinator": coord.node,
+            "coordinator_index": plan.coordinator_index,
+            "coordinator_range": [coord.start, coord.end],
+            "thin": bool(plan.thin),
             "broken": split.broken, "draining": bool(split.draining or entry.draining),
             "remote_bytes": split.remote_bytes(),
             "hops": [_hop_view(h, ledger=ledger) for h in split.hops]}
@@ -408,7 +413,7 @@ def pin(body: dict) -> dict:
     expects, expected, expected_flags = _expected(body)
     check_pinned_nodes(pins, node.name, node.home.peers())
     if pins is not None:
-        _check_pin(model, path, rm, pins)
+        _check_pin(model, path, rm, pins, me=node.name)
     effective_learn = learn and not bench
     with _PIN_LOCK:
         now, now_learn = node.splits.pin_state(path)
@@ -438,7 +443,36 @@ def pin(body: dict) -> dict:
             "evicted": evicted, "busy": busy}
 
 
-def _check_pin(model: str, path: str, rm, pins) -> None:
+def _check_coord(spec, pins, me: str | None) -> None:
+    """Validate coordinator placement constraints for ``pins`` on ``me``."""
+    from .cli import PinError
+    from .placement import _coord_ok
+
+    if not me:
+        return
+    if pins.nodes:
+        if me not in pins.nodes:
+            return
+        coord_idx = pins.nodes.index(me)
+        if spec.coordinator_first_only and coord_idx != 0:
+            why = spec.coordinator_reason or "this model keeps layer 0 on the coordinator"
+            raise PinError(f"nodes: {me} cannot sit at position {coord_idx + 1}: {why}")
+        if pins.cuts:
+            bnds = list(zip((0, *pins.cuts), (*pins.cuts, spec.n_layers)))
+            if coord_idx < len(bnds) and not _coord_ok(
+                    spec, bnds[coord_idx][0], bnds[coord_idx][1], coord_idx):
+                why = spec.coordinator_reason or "the coordinator needs different layers"
+                a, b = bnds[coord_idx]
+                span = f"layer {a}" if b - a == 1 else f"layers {a}-{b - 1}"
+                raise PinError(f"cuts: {me} cannot hold {span}: {why}")
+    elif pins.cuts:
+        bnds = list(zip((0, *pins.cuts), (*pins.cuts, spec.n_layers)))
+        if not any(_coord_ok(spec, a, b, i) for i, (a, b) in enumerate(bnds)):
+            why = spec.coordinator_reason or "no segment satisfies the coordinator constraints"
+            raise PinError(f"cuts: no position for {me} satisfies the model: {why}")
+
+
+def _check_pin(model: str, path: str, rm, pins, *, me: str | None = None) -> None:
     """Refuse, before the pin is stored or the model unloads, a pin that
     every later load would refuse: by the GGUF's layers and the model's
     settings, which do not change while the server runs. PinError (400)
@@ -470,22 +504,28 @@ def _check_pin(model: str, path: str, rm, pins) -> None:
                 spec = None
             else:
                 raise Refused(f"a pin cannot split {model}: {e}") from None
-        if spec is not None and pins.cuts:
+        if spec is not None:
             try:
-                split(spec, pins.cuts)
-            except ValueError as e:
+                if pins.cuts:
+                    split(spec, pins.cuts)
+                _check_coord(spec, pins, me)
+            except (ValueError, PinError) as e:
                 if getattr(rm, "mmproj_paired", False):
-                    # Check whether the cut is valid for text-only (for example
-                    # a cut inside Qwen3-VL deepstack layers); if not, refuse
-                    # with PinError instead of silently falling back.
+                    # Check whether the pin is valid for text-only (for example
+                    # a cut inside Qwen3-VL deepstack layers or non-first
+                    # coordinator); if not, refuse with PinError.
                     try:
                         _mt, text_spec = model_spec(path)
-                        split(text_spec, pins.cuts)
-                    except (ClusterRefusal, ValueError):
-                        raise PinError(f"cuts: {e}") from None
+                        if pins.cuts:
+                            split(text_spec, pins.cuts)
+                        _check_coord(text_spec, pins, me)
+                    except (ClusterRefusal, ValueError, PinError):
+                        msg = str(e) if isinstance(e, PinError) else f"cuts: {e}"
+                        raise PinError(msg) from None
                     spec = text_spec
                 else:
-                    raise PinError(f"cuts: {e}") from None
+                    msg = str(e) if isinstance(e, PinError) else f"cuts: {e}"
+                    raise PinError(msg) from None
     if spec is None:
         try:
             _model_type, spec = model_spec(path)
@@ -498,6 +538,7 @@ def _check_pin(model: str, path: str, rm, pins) -> None:
             split(spec, pins.cuts)
         except ValueError as e:
             raise PinError(f"cuts: {e}") from None
+    _check_coord(spec, pins, me)
 
 
 def _vision_spec(path: str, mmproj: str, rope=None, env=None):

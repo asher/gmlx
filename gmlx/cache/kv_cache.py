@@ -2062,7 +2062,7 @@ class ArraysCache(_BaseCache):
             if self._pooled
             else type(self)(len(self.cache))
         )
-        cache.cache = [c[idx : idx + 1] for c in self.cache]
+        cache.cache = [c[idx : idx + 1] if c is not None else None for c in self.cache]
         return cache
 
     def prepare(self, lengths=None, **kwargs):

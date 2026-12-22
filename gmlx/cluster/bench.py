@@ -302,7 +302,7 @@ def _spaced(legal, k: int) -> list:
 def _fitting(api, model: str, nodes, legal, at: int) -> list:
     """The legal cuts of a two-Mac split over ``nodes`` that fit, from
     ``legal[at]``, which fits: a run of the legal cuts, since the more
-    layers this Mac holds, the fewer the other does. Found by bisection,
+    layers ``nodes[0]`` holds, the fewer ``nodes[1]`` does. Found by bisection,
     with one plan per probe."""
     def fits(i: int) -> bool:
         try:

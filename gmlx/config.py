@@ -1163,7 +1163,7 @@ class ModelClusterCfg:
     ``prefill_weight``, None for the ``cluster`` block's, set what the
     cuts are chosen for."""
     split: str | None = None
-    # The Macs by name, this Mac first and at least one paired Mac after it.
+    # The Macs by name, including this Mac and at least one paired Mac.
     nodes: tuple = ()
     cuts: tuple = ()
     ctx: int | None = None
@@ -2947,7 +2947,7 @@ def _normalize_model_cluster(value, where: str = "model"):
     if split == "never" and (nodes or cuts):
         raise ConfigError(f"{key}: nodes and cuts have no effect with split: never")
     if len(nodes) == 1:
-        raise ConfigError(f"{key}.nodes: a split takes this Mac first and at least one "
+        raise ConfigError(f"{key}.nodes: a split takes this Mac and at least one "
                           f"paired Mac, got only {nodes[0]!r}; list two or more, such as "
                           f"[{nodes[0]}, PEER], or drop nodes")
     if nodes and cuts and len(cuts) != len(nodes) - 1:
@@ -4622,10 +4622,9 @@ def build_config(doc: dict) -> ServerCfg:
                               "under cluster.split: never; set split in the model's "
                               "cluster key")
         me = cfg.cluster.name
-        if eff is not None and eff.nodes and me and eff.nodes[0] != me:
-            raise ConfigError(f"model {mid!r}.cluster.nodes: the first node is this Mac, "
-                              f"{me!r} (cluster.name), got {eff.nodes[0]!r}; list this Mac "
-                              "first")
+        if eff is not None and eff.nodes and me and me not in eff.nodes:
+            raise ConfigError(f"model {mid!r}.cluster.nodes: this Mac, "
+                              f"{me!r} (cluster.name), must appear in {list(eff.nodes)}")
     _validate(cfg)
     return cfg
 

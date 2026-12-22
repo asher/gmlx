@@ -585,13 +585,14 @@ def test_project_admission_binds_cluster_split_for_score_transient_only(monkeypa
     assert verdict[1] == pytest.approx(local_head)
     assert memory.bound_split() is None
 
-    # mem_preflight._need_bytes also binds cluster_bound around score_transient_bytes.
+    # A5: mem_preflight._need_bytes checks KV bytes alone up front and does not
+    # invoke score_transient_bytes.
     import gmlx.serve.mem_preflight as mp
 
     seen_bound.clear()
     monkeypatch.setattr(pd, "drafter_held_bytes", lambda model, n_toks: 0.0)
-    mp._need_bytes(g.model, [], 500)
-    assert seen_bound == [(split, peer_head)]
+    assert mp._need_bytes(g.model, [], 500) == 0.0
+    assert seen_bound == []
     assert memory.bound_split() is None
 
 

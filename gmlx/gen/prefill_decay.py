@@ -1624,6 +1624,9 @@ class PrefillMemoryError(RuntimeError):
     ``GMLX_PREFILL_MIN_STEP``. Carries ``_kq_prefill_fail`` so the tick
     guard fails only that prompt's row(s) without disturbing other work."""
 
+    _kq_prefill_broken: list | None = None
+    _kq_prefill_fail: bool = False
+
 
 def _chunk_need_bytes(batch, step: int) -> tuple[float, bool]:
     """``(bytes, measured)`` predicted for the next prompt chunk of
@@ -2116,7 +2119,7 @@ def install_prefill_decay() -> bool:
         # again can merge the tail into one chunk that orig never runs.
         if not _folds(self) or "_gmlx_base_step" in vars(self):
             return orig_needs(self)
-        return with_decayed_step(self, orig_needs)
+        return bool(with_decayed_step(self, orig_needs))
 
     PromptProcessingBatch.prompt_step = link(_decay_prompt_step, orig_step, STEP_LAYER)
     PromptProcessingBatch.needs_processing = link(
