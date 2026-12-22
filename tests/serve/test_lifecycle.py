@@ -2998,8 +2998,13 @@ def test_named_python_repairs_broken_copy_and_keeps_working_copy(monkeypatch, tm
     assert repaired == exe
     assert lc.procname._runs(Path(repaired)) is True
 
-    # A failing new stub never replaces the working copy.
-    bad_stub = tmp_path / "bad_stub"
+    # A failing new stub never replaces the working copy or its ../lib link.
+    lib_link = path.parent.parent / "lib"
+    prev_target = os.readlink(lib_link) if lib_link.is_symlink() else None
+    bad_dir = tmp_path / "bad"
+    (bad_dir / "bin").mkdir(parents=True)
+    (bad_dir / "lib").mkdir()
+    bad_stub = bad_dir / "bin" / "python"
     bad_stub.write_text("#!/bin/sh\nexit 3\n")
     bad_stub.chmod(bad_stub.stat().st_mode | stat.S_IXUSR)
     tool = tmp_path / "codesign"
@@ -3011,6 +3016,27 @@ def test_named_python_repairs_broken_copy_and_keeps_working_copy(monkeypatch, tm
     assert lc.procname.named_python() == exe
     assert path.read_bytes() == before_working
     assert lc.procname.named_python_failure() == "codesign failed (boom)"
+    if prev_target is None:
+        assert not lib_link.is_symlink() and not lib_link.exists()
+    else:
+        assert lib_link.is_symlink() and os.readlink(lib_link) == prev_target
+
+    # Restoring a pre-existing ../lib symlink when a failing stub has no lib/.
+    no_lib_stub = tmp_path / "no_lib_stub"
+    no_lib_stub.write_text("#!/bin/sh\nexit 3\n")
+    no_lib_stub.chmod(no_lib_stub.stat().st_mode | stat.S_IXUSR)
+    fake_lib = tmp_path / "orig_lib"
+    fake_lib.mkdir()
+    if lib_link.is_symlink():
+        lib_link.unlink()
+    lib_link.symlink_to(fake_lib)
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(no_lib_stub))
+    ok, _why = lc.procname._prepare_named_copy(path, str(no_lib_stub))
+    assert not ok
+    assert lib_link.is_symlink() and os.readlink(lib_link) == str(fake_lib)
+    lib_link.unlink()
+    if prev_target is not None:
+        lib_link.symlink_to(prev_target)
 
 
 def test_named_python_signs_when_unsigned_copy_fails(monkeypatch, tmp_path):
@@ -3031,15 +3057,19 @@ def test_named_python_signs_when_unsigned_copy_fails(monkeypatch, tmp_path):
             return "signal 9"
         return real_runs_error(exe)
 
+    sign_log = tmp_path / "sign.log"
     tool = tmp_path / "codesign"
-    tool.write_text('#!/bin/sh\nexec /usr/bin/codesign "$@"\n')
+    tool.write_text(f'#!/bin/sh\necho "$@" >> "{sign_log}"\nexec /usr/bin/codesign "$@"\n')
     tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setattr(lc.procname, "_runs_error", fake_runs_error)
     monkeypatch.setattr(lc.procname, "_CODESIGN", str(tool))
     got = lc.procname.named_python()
     assert got == str(dest)
     assert len(calls) == 2 and calls[0] != dest.name
+    logged = sign_log.read_text()
+    assert "-s - -f --identifier gmlx" in logged
     assert _codesign_verify(got).returncode == 0
+    assert lc.procname._verifies(Path(got)) is False
 
 
 def test_named_python_failure_falls_back_with_cluster_off(monkeypatch, tmp_path, capsys):
@@ -3100,6 +3130,18 @@ def test_named_python_failure_falls_back_with_cluster_off(monkeypatch, tmp_path,
         assert argv[0] == lc.procname.stable_executable()
         assert env["GMLX_CLUSTER"] == "0"
         assert "codesign failed (boom)" in env["GMLX_CLUSTER_OFF_REASON"]
+
+    # Also verify menubar.py:461 replaces a broken recorded argv[0] itself
+    # even before _spawn_detached runs.
+    seen_argv = []
+    monkeypatch.setattr(
+        lc, "launch_detached",
+        lambda argv, **kw: seen_argv.append((list(argv), kw.get("named_exe"))) or 0)
+    assert mb.start_from_record(auto, None, "subtitle") == 0
+    assert seen_argv == [(
+        [lc.procname.stable_executable(), *auto["argv"][1:]],
+        None,
+    )]
 
 
 def test_runs_logs_exit_status_and_signal(monkeypatch, tmp_path, caplog):

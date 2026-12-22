@@ -464,7 +464,7 @@ def start_from_record(auto: dict, notify, subtitle: str) -> int:
         rc = lifecycle.launch_detached(argv, host=auto["host"], port=auto["port"],
                                        config_abspath=auto.get("config_abspath"),
                                        api_key_set=bool(auto.get("api_key_set")),
-                                       cwd=auto.get("cwd"), err=err)
+                                       cwd=auto.get("cwd"), err=err, named_exe=exe)
     except Exception:  # noqa: BLE001 - best-effort autostart replay; the menu stays usable without it
         rc = 0
     print(err.getvalue(), end="", file=sys.stderr)

@@ -380,7 +380,8 @@ def with_safe_path(argv: list) -> list:
 
 
 def named_python_failure() -> str | None:
-    """Why the last :func:`named_python` call returned None, or None."""
+    """Why the last :func:`named_python` call failed to prepare a new copy,
+    or None."""
     return _LAST_NAMED_PYTHON_ERROR
 
 
@@ -406,23 +407,24 @@ def _prepare_named_copy(dest: Path, src: str) -> tuple[bool, str | None]:
     if link.is_symlink():
         with contextlib.suppress(OSError):
             prev_link = os.readlink(link)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent),
-                                    prefix=dest.name + ".", suffix=".tmp")
-    os.close(fd)
-    tmp = Path(tmp_name)
+    tmp: Path | None = None
     swapped = False
     try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent),
+                                        prefix=dest.name + ".", suffix=".tmp")
+        os.close(fd)
+        tmp = Path(tmp_name)
         shutil.copyfile(src, tmp)
         tmp.chmod(0o755)
         _link_runtime_lib(dest, src)
         run_why = _runs_error(tmp)
         if run_why is not None:
             try:
-                signed = subprocess.run([_CODESIGN, "-s", "-", "-f", str(tmp)],
-                                        capture_output=True, text=True,
-                                        errors="replace",
-                                        timeout=_CODESIGN_TIMEOUT, check=False)
+                signed = subprocess.run(
+                    [_CODESIGN, "-s", "-", "-f", "--identifier", PROC_NAME, str(tmp)],
+                    capture_output=True, text=True, errors="replace",
+                    timeout=_CODESIGN_TIMEOUT, check=False)
             except FileNotFoundError:
                 return False, f"{_CODESIGN} is missing"
             except subprocess.TimeoutExpired:
@@ -442,7 +444,8 @@ def _prepare_named_copy(dest: Path, src: str) -> tuple[bool, str | None]:
     except OSError as e:
         return False, str(e)
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
         if not swapped:
             _restore_runtime_lib(dest, prev_link)
 
@@ -478,11 +481,11 @@ def named_python() -> str | None:
                 return str(dest)
         ok, why = _prepare_named_copy(dest, src)
         if ok:
-            stamp.write_text(want)
+            _atomic_write(stamp, want)
             return str(dest)
         _LAST_NAMED_PYTHON_ERROR = why
         _log.warning("could not prepare %s: %s", dest, why)
-        if dest.is_file() and _runs_error(dest) is None:
+        if not stamp_same and dest.is_file() and _runs_error(dest) is None:
             return str(dest)
         return None
     except OSError as e:

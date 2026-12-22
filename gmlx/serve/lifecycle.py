@@ -643,10 +643,13 @@ def reload_config_path(run: dict) -> str | None:
     return run_config_path(run)
 
 
+_UNSET = object()
+
+
 def _spawn_detached(child: list, *, host: str, port: int,
                     config_abspath: str | None = None, log=None,
                     api_key: str | None = None, api_key_set: bool = False,
-                    cwd: str | None = None, err=None):
+                    cwd: str | None = None, err=None, named_exe=_UNSET):
     """Spawn ``child`` as a detached background server and write its ``starting``
     runfile. Returns ``(proc, log_path)``, or ``None`` if an identity-OK server is
     already healthy at this bind (nothing spawned). The caller owns the readiness
@@ -687,7 +690,7 @@ def _spawn_detached(child: list, *, host: str, port: int,
         child = procname.with_safe_path(list(child))
         env = procname.child_env()
         if sys.platform == "darwin" and child:
-            exe = procname.named_python()
+            exe = procname.named_python() if named_exe is _UNSET else named_exe
             if exe:
                 child[0] = exe
             else:
@@ -782,7 +785,7 @@ def launch_detached(child: list, *, host: str, port: int,
                     config_abspath: str | None = None, log=None,
                     start_timeout: float = 40.0, api_key: str | None = None,
                     api_key_set: bool = False, cwd: str | None = None,
-                    err=None) -> int:
+                    err=None, named_exe=_UNSET) -> int:
     """Spawn ``child`` as a detached background server, wait for readiness, and record
     a runfile. Returns 0 on ready, non-zero on early child death. Errors and notes
     go to ``err``, standard error by default, so a caller on another thread can
@@ -793,7 +796,7 @@ def launch_detached(child: list, *, host: str, port: int,
     spawned = _spawn_detached(child, host=host, port=port,
                               config_abspath=config_abspath, log=log,
                               api_key=api_key, api_key_set=api_key_set, cwd=cwd,
-                              err=err)
+                              err=err, named_exe=named_exe)
     if spawned is None:
         return 1
     proc, lp = spawned
@@ -859,8 +862,8 @@ def start_background(serve_args: list, *, host: str, port: int,
     child runs ``--foreground`` so it serves in place rather than re-detaching."""
     host = host or "127.0.0.1"
     port = int(port or 8080)
-    child = child_argv([*serve_args, "--host", host, "--port", str(port),
-                        "--foreground"])
+    child = [*procname.gmlx_argv(procname.stable_executable()), "serve",
+             *serve_args, "--host", host, "--port", str(port), "--foreground"]
     return launch_detached(child, host=host, port=port,
                            config_abspath=config_abspath, log=log,
                            start_timeout=start_timeout, api_key=api_key, cwd=cwd)
@@ -874,8 +877,8 @@ def start_background_nowait(serve_args: list, *, host: str, port: int,
     wait. The caller polls for readiness itself (``launch`` does, with a spinner)."""
     host = host or "127.0.0.1"
     port = int(port or 8080)
-    child = child_argv([*serve_args, "--host", host, "--port", str(port),
-                        "--foreground"])
+    child = [*procname.gmlx_argv(procname.stable_executable()), "serve",
+             *serve_args, "--host", host, "--port", str(port), "--foreground"]
     return _spawn_detached(child, host=host, port=port,
                            config_abspath=config_abspath, log=log, api_key=api_key,
                            cwd=cwd)
