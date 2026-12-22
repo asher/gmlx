@@ -531,9 +531,10 @@ def _sign_in_stage(exe: Path, script: bytes | None, info: str | None = None,
         why = _sign_bundle(bin_, [tramp] if tramp is not None else [])
         if why is not None:
             return why
-        # Mark before mutating the live bundle so a crash mid-swap forces
-        # the next launch to rebuild and sign instead of trusting mixed files.
+        # Mark and clear the old signed stamp before mutating the live
+        # bundle so a crash mid-swap forces a rebuild on every retry.
         _atomic_write(unsigned, "")
+        (base / f"{PROC_NAME}.app.signed").unlink(missing_ok=True)
         exe.parent.mkdir(parents=True, exist_ok=True)
         if tramp is not None:
             os.replace(tramp, exe.parent / tramp.name)
@@ -610,6 +611,12 @@ def _runs(exe: Path) -> bool:
     return False
 
 
+def _sh_dq(value: str) -> str:
+    """Escape ``value`` for placement inside POSIX sh double quotes."""
+    return (value.replace("\\", "\\\\").replace('"', '\\"')
+            .replace("$", "\\$").replace("`", "\\`"))
+
+
 def _trampoline_body(exe: str) -> str:
     """The sh script of :func:`agent_trampoline` for the bundle binary
     ``exe``. Repairs a broken bundle via a child Python before falling back
@@ -618,15 +625,15 @@ def _trampoline_body(exe: str) -> str:
     py = stable_executable()
     return (
         '#!/bin/sh\n'
-        f'BIN="{exe}"\n'
-        f'PY="{py}"\n'
+        f'BIN="{_sh_dq(exe)}"\n'
+        f'PY="{_sh_dq(py)}"\n'
         'export PYTHONEXECUTABLE="$PY"\n'
         'if "$BIN" -c "" 2>/dev/null; then\n'
         '    export GMLX_LAUNCHD_REEXEC=1\n'
         '    exec "$BIN" -P -m gmlx "$@"\n'
         'fi\n'
         'REASON=$("$PY" -P -c "import gmlx.serve.procname as p; '
-        'ok = p.menubar_bundle(retry=True) is not None; '
+        'ok = p.menubar_bundle(retry=True, repair=True) is not None; '
         'why = p.bundle_sign_failure() or \'signing failed\' if not ok else \'\'; '
         'print(\' \'.join(why.split())); '
         'raise SystemExit(0 if ok else 1)")\n'
@@ -704,7 +711,8 @@ def _cluster_wanted(enabled: bool | None) -> bool:
         return False
 
 
-def menubar_bundle(cluster: bool | None = None, *, retry: bool = False) -> str | None:
+def menubar_bundle(cluster: bool | None = None, *, retry: bool = False,
+                   repair: bool = False) -> str | None:
     """Executable path inside a minimal gmlx.app bundle (so notification
     prompts read "gmlx"), or None. Spawn with :func:`child_env`.
 
@@ -732,15 +740,16 @@ def menubar_bundle(cluster: bool | None = None, *, retry: bool = False) -> str |
     later automatic starts take its outcome without signing until
     codesign, gmlx, the stub, the plist or the trampoline changes, the
     caller passes ``retry=True`` (manual start or service install), or
-    the stamp's age reaches ``_RETRY_S``."""
-    return _menubar_bundle(cluster, retry=retry)[0]
+    the stamp's age reaches ``_RETRY_S``. With ``repair=True``, a bundle
+    whose stamps match is probed with ``_runs`` and rebuilt if it fails."""
+    return _menubar_bundle(cluster, retry=retry, repair=repair)[0]
 
 
 def _menubar_bundle(cluster: bool | None, *, trampoline=_UNSET,
-                    require_signed: bool = False,
-                    retry: bool = False) -> tuple[str | None, bool]:
+                    require_signed: bool = False, retry: bool = False,
+                    repair: bool = False) -> tuple[str | None, bool]:
     """:func:`menubar_bundle`, and whether it signed the trampoline."""
-    global _VERIFY_LOGGED
+    global _VERIFY_LOGGED, _LAST_TRAMPOLINE_ERROR
 
     if sys.platform != "darwin":
         return None, False
@@ -789,6 +798,8 @@ def _menubar_bundle(cluster: bool | None, *, trampoline=_UNSET,
             unsigned_text = ""
             unsigned_exists = False
         had_unswapped = unsigned_exists and unsigned_text == ""
+        if had_unswapped:
+            signed.unlink(missing_ok=True)
         try:
             # An unsigned stamp beside a matching signed one is a swap cut
             # short: the live bundle may hold mixed files.
@@ -805,8 +816,10 @@ def _menubar_bundle(cluster: bool | None, *, trampoline=_UNSET,
             same = True
         if same:
             _link_runtime_lib(exe, src_path)
-            _retire_cache_bundle()
-            return str(exe), False
+            if not repair or _runs(exe):
+                _retire_cache_bundle()
+                return str(exe), False
+            same = False
         key = f"{want} {_codesign_id()} {_gmlx_version()}"
         last = unsigned_text.split("\n", 2) if unsigned_exists else []
         try:
@@ -817,26 +830,29 @@ def _menubar_bundle(cluster: bool | None, *, trampoline=_UNSET,
         sealed = False
         if not retry and len(last) == 3 and last[0] == key and fresh:
             why = last[2]
-            runs = (not require_signed and last[1] == "runs"
-                    and exe.is_file() and signed.exists())
+            last_runs = last[1] == "runs" and exe.is_file() and signed.exists()
+            runs = not require_signed and last_runs
         else:
             why = _sign_in_stage(exe, script, info, own=lan)
             sealed = script is not None and why is None
             if why is None:
+                _LAST_TRAMPOLINE_ERROR = None
                 unsigned.unlink(missing_ok=True)
                 _atomic_write(src, src_stamp)
                 _atomic_write(signed, want)
                 _retire_cache_bundle()
                 return str(exe), sealed
             # Keep signed and the live bundle intact so a working signed app
-            # can still run until signing recovers.
-            last_runs = (not require_signed and not had_unswapped
-                         and exe.is_file() and signed.exists() and _runs(exe))
-            runs = last_runs
+            # can still run until signing recovers. Record whether the last
+            # signed app runs regardless of require_signed so a failed service
+            # install does not block automatic menu bar starts for _RETRY_S.
+            last_runs = (not had_unswapped and exe.is_file()
+                         and signed.exists() and _runs(exe))
+            runs = not require_signed and last_runs
             _atomic_write(unsigned, f"{key}\n{'runs' if last_runs else 'fails'}\n{why}")
         if not _VERIFY_LOGGED:
             _VERIFY_LOGGED = True
-            if runs:
+            if last_runs:
                 _log.warning("the %s.app bundle could not be signed: %s; "
                              "keeping the last signed app", PROC_NAME, why)
             else:
@@ -886,6 +902,7 @@ def agent_trampoline(cluster: bool | None = None) -> str | None:
 
     if sys.platform != "darwin":
         return None
+    _LAST_TRAMPOLINE_ERROR = None
     try:
         exe = _bundle_exe()
         script = exe.parent / f"{PROC_NAME}-agent"

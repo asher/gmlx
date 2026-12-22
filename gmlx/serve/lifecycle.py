@@ -1892,9 +1892,9 @@ def service_install(serve_args: list, *, host: str, port: int,
                     keepalive: bool = True, api_key_set: bool = False,
                     cwd: str | None = None) -> int:
     """The --headless mode: a per-port LaunchAgent that runs `serve` itself
-    (no menu bar, works for SSH-only boxes). The plist execs the venv
-    interpreter and `serve --launchd` re-execs through a refreshed stub -
-    see procname.launchd_reexec."""
+    (no menu bar, works for SSH-only boxes). The plist runs the signed
+    gmlx.app trampoline, which rebuilds gmlx.app if needed and re-execs it
+    (older installs without the trampoline call procname.launchd_reexec)."""
     rc = _require_macos("service install")
     if rc:
         return rc

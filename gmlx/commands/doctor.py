@@ -476,7 +476,7 @@ def check_login_start():
 
 
 def check_launcher():
-    """None off macOS. Detached serve / menubar children exec a renamed copy
+    """None off macOS. Detached serve children exec a renamed copy
     of the interpreter (procname.py) so they show as "gmlx"; an interpreter
     swap under the venv can strand the copy (e.g. a relative-linked
     python-build-standalone binary), and then every detached start dies in

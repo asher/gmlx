@@ -1732,7 +1732,7 @@ def cmd_menubar(argv: list | None = None,
         # so ps and TCC prompts read "gmlx" - see procname.launchd_reexec.
         import gmlx.serve.procname as procname
         if not procname.launchd_reexec(lambda: procname.menubar_bundle(retry=True),
-                                       ["launch", "menubar", *argv]):
+                                       ["launch", "menubar", *(argv or ())]):
             why = procname.bundle_sign_failure() or "signing failed"
             print(f"error: gmlx.app could not run ({why}); menu bar agent exiting",
                   file=sys.stderr)

@@ -379,15 +379,15 @@ def test_launchd_reexec_guard_and_degrade(monkeypatch):
     monkeypatch.setattr(os, "execve", boom)
     # Second pass (post-exec): the guard is consumed and nothing happens.
     monkeypatch.setenv("GMLX_LAUNCHD_REEXEC", "1")
-    lc.procname.launchd_reexec(lambda: "/tmp/stub", ["serve"])
+    assert lc.procname.launchd_reexec(lambda: "/tmp/stub", ["serve"]) is True
     assert "GMLX_LAUNCHD_REEXEC" not in os.environ  # popped: no grandchild leak
-    # Refresh failure degrades to running under the venv interpreter.
-    lc.procname.launchd_reexec(lambda: None, ["serve"])
+    # Refresh failure returns False so the caller refuses to prompt as Python.
+    assert lc.procname.launchd_reexec(lambda: None, ["serve"]) is False
 
     def broken_refresh():
         raise OSError("no cache dir")
 
-    lc.procname.launchd_reexec(broken_refresh, ["serve"])
+    assert lc.procname.launchd_reexec(broken_refresh, ["serve"]) is False
 
 
 def test_launchd_reexec_exec_failure_returns(monkeypatch):
@@ -397,7 +397,7 @@ def test_launchd_reexec_exec_failure_returns(monkeypatch):
         raise OSError("exec format error")
 
     monkeypatch.setattr(os, "execve", fail_execve)
-    lc.procname.launchd_reexec(lambda: "/tmp/stub", ["serve"])   # no raise
+    assert lc.procname.launchd_reexec(lambda: "/tmp/stub", ["serve"]) is False
 
 
 # The bundle exe's stamp must live outside Contents/: codesign seals the
@@ -1004,6 +1004,7 @@ def test_a_bundle_that_did_not_sign_is_signed_again_once_something_changed(monke
     with_trampoline = ["-s", "-s", "--verify"]
     assert launch(lc.procname.agent_trampoline) == with_trampoline
     assert launch(lc.procname.agent_trampoline) == with_trampoline
+    assert launch(lambda: lc.procname.menubar_bundle(retry=True)) == signs
     assert launch() == []
 
 
@@ -1315,8 +1316,16 @@ def test_an_interrupt_mid_swap_keeps_the_sign_mark(monkeypatch, tmp_path):
     with pytest.raises(KeyboardInterrupt):
         real_sign(exe, None, lc.procname._INFO_PLIST, own=False)
     assert (app / "gmlx.app.unsigned").read_text() == ""
+    assert not (app / "gmlx.app.signed").exists()
     monkeypatch.setattr(os, "replace", replace)
-    assert lc.procname.menubar_bundle() == str(exe)
+    # Failing to re-sign twice (even with retry=True) must never resurrect
+    # the half-swapped bundle.
+    monkeypatch.setattr(lc.procname, "_sign_in_stage", lambda *a, **kw: "sign failed")
+    monkeypatch.setattr(lc.procname, "_runs", lambda *a, **kw: True)
+    assert lc.procname.menubar_bundle(retry=True) is None
+    assert lc.procname.menubar_bundle(retry=True) is None
+    monkeypatch.setattr(lc.procname, "_sign_in_stage", real_sign)
+    assert lc.procname.menubar_bundle(retry=True) == str(exe)
     assert exe.read_bytes() == b"stub other"
     assert lc.procname.bundle_sign_failure() is None
 
@@ -2384,6 +2393,64 @@ def test_failed_sign_leaves_last_signed_app_intact(monkeypatch, tmp_path, real_s
     assert lc.procname.bundle_sign_failure() is not None
     assert lc.procname.agent_trampoline(True) is None
     assert snapshot() == before
+    # Failed service install must not poison automatic menu bar starts.
+    assert lc.procname.menubar_bundle(True) == exe
+    assert snapshot() == before
+
+
+def test_stale_trampoline_error_clears_after_success(monkeypatch, tmp_path):
+    """A failed standalone trampoline sign must not leak through
+    bundle_sign_failure() after a later bundle sign succeeds."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    exe, _signs = _main_made_bundle(monkeypatch, tmp_path, service=False)
+    assert lc.procname.menubar_bundle() == str(exe)
+    monkeypatch.setattr(lc.procname, "_sign_script_staged",
+                        lambda *a, **kw: "script sign failed")
+    assert lc.procname.agent_trampoline() is None
+    assert lc.procname.bundle_sign_failure() == "script sign failed"
+    (tmp_path / "python-stub").write_bytes(b"stub v2")
+    assert lc.procname.menubar_bundle(retry=True) == str(exe)
+    assert lc.procname.bundle_sign_failure() is None
+
+
+def test_trampoline_escapes_shell_metacharacters(tmp_path):
+    """Paths containing $, quotes, backslashes, or backticks stay literal
+    inside the generated trampoline script."""
+    body = lc.procname._trampoline_body('/tmp/a$HOME"b`c\\d/gmlx')
+    assert 'BIN="/tmp/a\\$HOME\\"b\\`c\\\\d/gmlx"' in body
+    marker = tmp_path / "dollar$dir"
+    marker.mkdir()
+    out = tmp_path / "ran.txt"
+    fake = marker / "gmlx"
+    fake.write_text(f'#!/bin/sh\necho ok > "{out}"\n')
+    fake.chmod(0o755)
+    script = tmp_path / "tramp"
+    script.write_text(lc.procname._trampoline_body(str(fake)))
+    script.chmod(0o755)
+    r = subprocess.run([str(script), "--help"], capture_output=True, text=True, check=False)
+    assert r.returncode == 0
+    assert out.read_text().strip() == "ok"
+
+
+def test_trampoline_repairs_corrupted_signed_bundle_end_to_end(real_stub):
+    """With matching stamps on disk, a corrupted Contents/MacOS/gmlx fails
+    the trampoline probe and is genuinely rebuilt and executed by Python."""
+    from pathlib import Path
+
+    tramp = lc.procname.agent_trampoline()
+    exe = lc.procname.menubar_bundle()
+    assert tramp is not None and exe is not None
+    # Corrupt executable while keeping gmlx.app.src/signed/Info.plist intact.
+    Path(exe).write_text("#!/bin/sh\nexit 1\n")
+    Path(exe).chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    r = subprocess.run([tramp, "--version"], env=env, capture_output=True, text=True,
+                       timeout=120, check=False)
+    assert r.returncode == 0, r.stderr
+    assert _codesign_verify(exe).returncode == 0
 
 
 def test_no_usable_app_refuses_menubar_and_retries_only_when_manual(monkeypatch, capsys):
@@ -2534,12 +2601,29 @@ def test_launchd_server_and_menubar_when_app_unavailable(monkeypatch, tmp_path, 
             SimpleNamespace(cluster=SimpleNamespace(enabled=None))) == why
         assert "codesign failed" in capsys.readouterr().err
 
-        # When trampoline already set GMLX_CLUSTER_OFF_REASON, skip launchd_reexec.
+        # When trampoline already set GMLX_CLUSTER_OFF_REASON with GMLX_CLUSTER=0,
+        # skip launchd_reexec. Without GMLX_CLUSTER=0, still reexec with retry=True.
         monkeypatch.setattr(lc.procname, "launchd_reexec",
                             lambda *a, **kw: pytest.fail("should not retry reexec"))
         assert srv._cmd_serve(["--config", str(cfg), "--foreground", "--launchd",
                                "--print-config"]) == 0
         assert "cluster is off" in capsys.readouterr().err
+
+        os.environ.pop("GMLX_CLUSTER", None)
+        called = []
+
+        def fake_reexec(refresh, tail):
+            called.append(refresh)
+            return True
+
+        monkeypatch.setattr(lc.procname, "launchd_reexec", fake_reexec)
+        assert srv._cmd_serve(["--config", str(cfg), "--foreground", "--launchd",
+                               "--print-config"]) == 0
+        assert len(called) == 1
+        retries = []
+        monkeypatch.setattr(lc.procname, "menubar_bundle",
+                            lambda cluster=None, *, retry=False: retries.append(retry) or "/app/gmlx")
+        assert called[0]() == "/app/gmlx" and retries == [True]
     finally:
         os.environ.pop("GMLX_CLUSTER", None)
         os.environ.pop("GMLX_CLUSTER_OFF_REASON", None)

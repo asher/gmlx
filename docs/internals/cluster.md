@@ -449,23 +449,24 @@ cluster's keys, it patches the staged executable's UUID. It signs only
 the staged trampoline and staged bundle, verifies with
 `codesign --verify`, writes an empty `gmlx.app.unsigned` marker, and
 only then moves the trampoline, seal, plist, runtime-lib link and
-executable into the live bundle. A failed sign leaves the live bundle
-byte for byte as it was; the next signing removes a stage older than
-ten minutes. A menu bar raised from another venv changes neither the
-trampoline nor the signature. Each codesign call has 60 s, and one
-that runs longer is a signing failure. Where `/usr/bin/codesign` is
-missing, or signing or the check fails, the last signed app stays on
-disk and is returned if it still runs; otherwise `menubar_bundle` gives
-None and never runs an unsigned copy. A manual menu bar start and a
-service install retry signing immediately; automatic starts reuse the
-`gmlx.app.unsigned` outcome for 24 hours (`_RETRY_S`) unless codesign,
-the gmlx version, the stub, the plist or the trampoline changes. The
-trampoline tries to rebuild a broken bundle from a child Python before
-giving up; if it still fails, the menu bar agent logs the reason and
-exits 0, and a headless launchd server keeps serving with
-`GMLX_CLUSTER=0` and `GMLX_CLUSTER_OFF_REASON` set. Each new signature
-has a new CDHash, so the TCC grants keyed to it (microphone,
-notifications) are asked for once more.
+executable into the live bundle, after removing `gmlx.app.signed`. A
+failed sign leaves the live bundle byte for byte as it was. The next
+signing removes a stage older than ten minutes. A menu bar raised from
+another venv changes neither the trampoline nor the signature. Each
+codesign call has 60 s, and one that runs longer is a signing failure.
+Where `/usr/bin/codesign` is missing, or signing or the check fails, the
+last signed app stays on disk and is returned if it still runs.
+Otherwise `menubar_bundle` gives None and never runs an unsigned copy. A
+manual menu bar start and a service install retry signing immediately.
+Automatic starts reuse the `gmlx.app.unsigned` outcome for 24 hours
+(`_RETRY_S`) unless codesign, the gmlx version, the stub, the plist or
+the trampoline changes. The trampoline tries to rebuild a broken bundle
+from a child Python (with `repair=True`) before giving up. If it still
+fails, the menu bar agent logs the reason and exits 0, and a headless
+launchd server keeps serving with `GMLX_CLUSTER=0` and
+`GMLX_CLUSTER_OFF_REASON` set. Each new signature has a new CDHash, so
+the TCC grants keyed to it (microphone, notifications) are asked for
+once more.
 
 The tests stub the prompt for the whole directory (`conftest.py`) and
 read canned `ifconfig` output and stand-in sockets and bundles.

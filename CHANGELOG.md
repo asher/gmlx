@@ -39,7 +39,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - macOS `gmlx.app` signing now stages the whole bundle and drops unsigned
-  Python fallbacks; reinstall existing services to update their trampoline.
+  Python fallbacks. Reinstall existing services to update their trampoline.
 - `gmlx train` and `gmlx distill eval` run every layer of a Falcon-H1 model,
   where they ran its first layer alone and trained or scored the wrong output.
 - A GGUF header whose counts or lengths run past the end of its file is refused

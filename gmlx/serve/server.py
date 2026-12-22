@@ -2725,11 +2725,13 @@ def _cmd_serve(argv: list, prog: str = "gmlx serve") -> int:
     if a.launchd and a.foreground and sys.platform == "darwin":
         # launchd-parented: re-exec through the (just refreshed) app bundle
         # so ps and TCC prompts read "gmlx" - see procname.launchd_reexec.
+        from gmlx import cluster
         from . import procname
-        if os.environ.get("GMLX_CLUSTER_OFF_REASON"):
+        if cluster.off_by_env() and os.environ.get("GMLX_CLUSTER_OFF_REASON"):
             print(f"warning: cluster is off: {os.environ['GMLX_CLUSTER_OFF_REASON']}",
                   file=sys.stderr)
-        elif not procname.launchd_reexec(procname.menubar_bundle, ["serve", *argv]):
+        elif not procname.launchd_reexec(lambda: procname.menubar_bundle(retry=True),
+                                         ["serve", *argv]):
             why = procname.bundle_sign_failure() or "signing failed"
             os.environ["GMLX_CLUSTER"] = "0"
             os.environ["GMLX_CLUSTER_OFF_REASON"] = f"gmlx.app could not run ({why})"
