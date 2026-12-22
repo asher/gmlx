@@ -645,47 +645,54 @@ def prompt_kv_bytes(costs, tokens: int) -> float:
 
 
 def available_drained_bytes():
-    """Working set minus zero-copy weights, minus a streaming model's
-    decode arena, minus the admission reserve: what a lone request could
-    hold with the batch drained. The arena is MLX-tracked, sized at install
-    and never drained. Other MLX-tracked weight allocations are not
-    subtracted, which only admits more. In a process under the wired cap
-    (``capacity.cap_applies``), the cap takes the working set's place:
-    the buffer cache yields there, so it takes no share, and a cap of 0
-    is a known one that leaves no room. None when the device cannot be
-    read."""
+    """Governed ceiling minus zero-copy weights, minus a streaming model's
+    decode arena: all the room a lone request could hold with the batch
+    drained (no admission reserve subtracted). None when the device cannot
+    be read."""
     from gmlx.cluster.memory import idle_segment_owner_keys
-    from gmlx.device import metal_value
     from gmlx.gen.prefill_decay import untracked_weight_bytes_excluding
     from gmlx.stream.installs import live_arena_bytes
-    from .capacity import cap_applies, wired_cap_bytes
-    from .memory import admit_reserve_bytes
+    from .capacity import cap_applies, ceiling_bytes, wired_cap_bytes, working_set_bytes
 
     untracked = untracked_weight_bytes_excluding(idle_segment_owner_keys())
     if cap_applies():
         cap = wired_cap_bytes()
         if cap is None:
             return None
-        return (cap - untracked - live_arena_bytes()
-                - admit_reserve_bytes(cap))
+        return cap - untracked - live_arena_bytes()
+    ws = working_set_bytes()
+    if ws is None:
+        return None
+    return ceiling_bytes(ws) - untracked - live_arena_bytes()
+
+
+def _measured_kv_bytes(rg, prompt_tokens: int) -> float | None:
+    """KV bytes predicted from this model's measured per-cache rates, or
+    None when no batch walk has measured rates yet."""
+    model = getattr(rg, "model", None)
+    rates = getattr(model, "_kq_admit_kv_rates", None) if model is not None else None
+    if not rates:
+        return None
     try:
-        ws = float(metal_value("max_recommended_working_set_size"))
+        from .memory import _priced_rate, _span
+
+        return float(sum(_priced_rate(k) * _span(k, prompt_tokens)
+                         for k in rates.values()))
     except Exception:
         return None
-    if ws <= 0:
-        return None
-    return (ws - untracked - live_arena_bytes()
-            - admit_reserve_bytes(ws))
 
 
-def _need_bytes(model, costs, prompt_tokens: int, gen_tokens: int = 0):
-    from gmlx.cluster.memory import bound as cluster_bound, split_of as cluster_split_of
-    from gmlx.gen.prefill_decay import drafter_held_bytes, score_transient_bytes
-
-    kv = prompt_kv_bytes(costs, prompt_tokens + gen_tokens)
-    with cluster_bound(cluster_split_of(model)):
-        transient = score_transient_bytes(model, None, prompt_tokens)
-    return kv + transient + drafter_held_bytes(model, prompt_tokens)
+def _need_bytes(model, costs, prompt_tokens: int, gen_tokens: int = 0,
+                *, rg=None):
+    """Prompt KV bytes alone for up-front refusal: the lower of the
+    computed cost and what this model has measured (when available). No
+    prefill estimate or output budget is added up front."""
+    del model, gen_tokens
+    kv = prompt_kv_bytes(costs, prompt_tokens)
+    measured = _measured_kv_bytes(rg, prompt_tokens) if rg is not None else None
+    if measured is not None and measured > 0:
+        return min(kv, measured)
+    return kv
 
 
 def _audio_cost(model, audio) -> tuple[int, int] | None:
@@ -744,11 +751,8 @@ def preflight_prompt_memory(rg, prompt, images=None, audio=None,
         # A text token is at least one character, so the character count
         # bounds the token count; most requests never pay a tokenize.
         bound = len(prompt) + audio_tokens
-        if _need_bytes(model, costs, bound) <= avail:
-            pinned = _pinned_max_tokens(args)
-            if not pinned or _need_bytes(
-                    model, costs, bound, pinned) <= avail:
-                return
+        if _need_bytes(model, costs, bound, rg=rg) <= avail:
+            return
         if ids is not None:
             tokens = len(ids) + audio_tokens
         elif audio:
@@ -759,22 +763,16 @@ def preflight_prompt_memory(rg, prompt, images=None, audio=None,
             tokens = _count_prompt_tokens(rg._preprocess_request(prompt))
         if tokens <= 0:
             return
-        need = _need_bytes(model, costs, tokens)
-        pinned = _pinned_max_tokens(args)
-        need_pinned = (_need_bytes(model, costs, tokens, pinned)
-                       if pinned else 0.0)
-        if need <= avail and need_pinned <= avail:
+        need = _need_bytes(model, costs, tokens, rg=rg)
+        if need <= avail:
             return
-        what = ("prompt" if need > avail
-                else f"prompt + max_tokens {pinned}")
-        worst = max(need, need_pinned)
         raise _preflight_error_cls()(
-            f"prompt is too long for the memory available: {what} needs an "
-            f"estimated {worst / GB:.1f} GB of KV and prefill transient, but "
-            f"only {avail / GB:.1f} GB remains with the batch drained "
+            f"prompt is too long for the memory available: prompt KV needs an "
+            f"estimated {need / GB:.1f} GB, but only "
+            f"{max(0.0, avail) / GB:.1f} GB remains with the batch drained "
             f"(prompt_tokens={tokens}). Reduce the prompt"
             + (", its audio" if audio else "")
-            + (" or max_tokens" if need_pinned > avail else "") + ".")
+            + ", or set GMLX_PREFLIGHT_MEM=0 to skip this check.")
     except Exception as e:
         from gmlx._vendor.mlx_vlm.server.generation import PromptTooLongError
         if isinstance(e, PromptTooLongError):
@@ -820,7 +818,8 @@ def preflight_scoring(rg, tokens: int, reader=None) -> None:
             f"prompt is too long for the memory available: scoring it needs "
             f"an estimated {need / GB:.1f} GB of KV and transient, but only "
             f"{avail / GB:.1f} GB remains with the batch drained "
-            f"(prompt_tokens={tokens}). Reduce the prompt.")
+            f"(prompt_tokens={tokens}). Reduce the prompt, or set "
+            f"GMLX_PREFLIGHT_MEM=0 to skip this check.")
     except Exception as e:
         from gmlx._vendor.mlx_vlm.server.generation import PromptTooLongError
         if isinstance(e, PromptTooLongError):
@@ -873,49 +872,11 @@ def preflight_decision(rg, lengths, *, media_peak: int = 0,
 
 def _check_request_fit(rg, model, prompt, audio_tokens: int,
                        encode_bytes: int, others: int, args) -> bool:
-    """The check for an arch that prices its prefill rows: what the
-    request holds at its full length plus one chunk at its request step
-    (``prefill_decay.request_fit``) must fit the room the resident models
-    leave, less what other requests hold. True when it fits; raises when it
-    does not; False for any other arch."""
-    from gmlx.gen.prefill_decay import request_fit
-
-    # Output counts once the client sets a budget, as the stock check does.
-    gen = _pinned_max_tokens(args)
-    base = getattr(rg, "prefill_step_size", None)
-
-    def fits(tokens: int):
-        fit = request_fit(model, tokens, gen, int(audio_tokens), base)
-        if fit is None:
-            return None, 0.0, 0.0
-        step, need, room = fit
-        need = max(need, float(encode_bytes))
-        avail = room - float(others)
-        return step is not None and need <= avail, need, avail
-
-    # A text token is at least one character: most requests fit at that
-    # bound and never pay a tokenize.
-    ok, need, avail = fits(len(prompt) + int(audio_tokens))
-    if ok is None:
-        return False
-    if ok:
-        return True
-    tok = getattr(rg, "tokenizer", None)
-    if _token_ids(prompt) is not None or tok is None:
-        text = len(prompt)
-    else:
-        text = len(tok.encode(prompt))
-    tokens = text + int(audio_tokens)
-    ok, need, avail = fits(tokens)
-    if ok:
-        return True
-    output = f" and {gen:,} output tokens" if gen else ""
-    raise _preflight_error_cls()(
-        f"this request needs an estimated {need / GB:.2f} GB beside the "
-        f"model weights for {tokens:,} prompt tokens{output}, but only "
-        f"{avail / GB:.2f} GB is left under this Mac's memory ceiling. "
-        "Reduce the prompt" + (", its audio" if audio_tokens else "")
-        + (" or max_tokens." if gen else "."))
+    """Up-front refusal checks prompt KV alone against drained room
+    (``preflight_prompt_memory``), never a prefill chunk estimate or
+    output budget."""
+    del rg, model, prompt, audio_tokens, encode_bytes, others, args
+    return False
 
 
 def _pinned_max_tokens(args):

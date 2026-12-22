@@ -223,7 +223,8 @@ def ceiling_for(ram_bytes: float, ws_bytes: float) -> float:
     """``capacity.ceiling_bytes`` for a box of these sizes."""
     from gmlx.serve.capacity import margin, reserve_bytes
 
-    return min(ws_bytes * (1.0 - margin()), ram_bytes - reserve_bytes(ram_bytes))
+    return min(ws_bytes * (1.0 - margin(ws_bytes, ram_bytes, hypothetical=True)),
+               ram_bytes - reserve_bytes(ram_bytes))
 
 
 def weight_verdict(total_bytes: int, table_bytes: int, budget: int | None,

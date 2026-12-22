@@ -1295,7 +1295,8 @@ def _plan_vision(path: str, rm, env=None):
 
 
 def plan_doc(model: str, path: str, rm, ccfg, home, *, ctx=None, width=None,
-             nodes=None, cuts=None, flags=("--nodes", "--cuts"), step=None) -> dict:
+             nodes=None, cuts=None, flags=("--nodes", "--cuts"), step=None,
+             budget_bytes: int | None = None) -> dict:
     """The plan of the GGUF at ``path`` (named ``model``, the config's
     model ``rm`` or None), with its facts, its identity, the saved profile
     it read (``gmlx.cluster.profile``), the state of each paired Mac it
@@ -1341,7 +1342,9 @@ def plan_doc(model: str, path: str, rm, ccfg, home, *, ctx=None, width=None,
     peers = [] if policy == "never" else check_pinned_nodes(pins, me, home.peers())
     mine = _mine(home, ccfg) if peers else None
     rows = [_peer_state(p, home, ccfg, mine) for p in peers]
-    offers = [placement.Offer(me, placement.local_room_bytes(), local=True,
+    local_room = (placement.local_room_bytes(budget_bytes) if budget_bytes
+                  else placement.local_room_bytes())
+    offers = [placement.Offer(me, local_room, local=True,
                               node_id=home.node_id(), chip=chip(), gpu_cores=gpu_cores())]
     skipped = []
     for r in rows:
@@ -1435,6 +1438,9 @@ def _print_plan(doc: dict) -> None:
                 "the pinned split does not fit")
     else:
         head = "stays on this Mac" + ("" if plan["fits"] else ", and does not fit it")
+    fit_ctx = plan.get("fit_ctx")
+    if fit_ctx is not None and fit_ctx < plan["ctx"]:
+        head += f" (fits up to {fit_ctx} tokens)"
     print(f"plan at {plan['ctx']} tokens x {plan['width']}: {head}")
     for p in plan["placements"]:
         span = (f"layer {p['start']}" if p["end"] - p["start"] == 1 else
@@ -1451,6 +1457,25 @@ def _print_plan(doc: dict) -> None:
     print("why:")
     for line in doc["skipped"] + plan["reasons"]:
         print(f"  - {line}")
+
+
+def explicit_budget_bytes(cfg=None) -> int | None:
+    """Explicitly configured residency budget (``server.budget_gb`` or
+    ``MLX_VLM_RESIDENT_BUDGET_GB``), or None when unconfigured."""
+    import os
+
+    budget_gb = getattr(cfg, "budget_gb", None) if cfg is not None else None
+    if budget_gb:
+        return int(float(budget_gb) * 1024**3)
+    raw = os.environ.get("MLX_VLM_RESIDENT_BUDGET_GB", "").strip()
+    if raw:
+        try:
+            v = float(raw)
+            if v > 0:
+                return int(v * 1024**3)
+        except ValueError:
+            pass
+    return None
 
 
 def _cmd_plan(argv, prog: str) -> int:
@@ -1497,10 +1522,12 @@ def _cmd_plan(argv, prog: str) -> int:
         print(f"error: {a.model!r} is neither a GGUF nor a model of the config",
               file=sys.stderr)
         return 1
+    budget_bytes = explicit_budget_bytes(_cfg)
     try:
         doc = plan_doc(a.model, path, rm, ccfg, ClusterHome(), ctx=a.ctx,
                        width=a.width, nodes=a.nodes, cuts=a.cuts,
-                       step=getattr(_cfg, "prefill_step_size", None))
+                       step=getattr(_cfg, "prefill_step_size", None),
+                       budget_bytes=budget_bytes)
     except PinError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

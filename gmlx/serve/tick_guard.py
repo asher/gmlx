@@ -64,6 +64,39 @@ _MEM_MARKS = ("metal::malloc", "Insufficient Memory",
 _GPU_MARKS = ("Command buffer execution failed", "kIOGPUCommand")
 
 _row_failed_callbacks: list = []
+def prefill_step_cap_for(model, uids) -> int | None:
+    """Smallest retry step cap recorded on ``model`` for ``uids`` after
+    follower ``E_NO_ROOM`` refusals, or None."""
+    table = getattr(model, "_kq_prefill_step_caps", None)
+    if not table:
+        return None
+    caps = [table[u] for u in (uids or ()) if u in table]
+    return min(caps) if caps else None
+
+
+def _set_model_step_cap(gen, uid, step: int | None) -> None:
+    model = getattr(gen, "model", None)
+    if model is None:
+        return
+    table = getattr(model, "_kq_prefill_step_caps", None)
+    if step is None:
+        if table:
+            table.pop(uid, None)
+        return
+    if table is None:
+        try:
+            table = {}
+            model._kq_prefill_step_caps = table
+        except Exception:
+            return
+    table[uid] = int(step)
+
+
+def _clear_model_step_caps(gen) -> None:
+    model = getattr(gen, "model", None)
+    table = getattr(model, "_kq_prefill_step_caps", None) if model is not None else None
+    if table:
+        table.clear()
 
 
 def _peer_out_of_memory(e: BaseException) -> bool:
@@ -74,10 +107,12 @@ def _peer_out_of_memory(e: BaseException) -> bool:
 
 
 def is_memory_error(e: BaseException) -> bool:
-    """The allocator refused, Metal reported it ran out of memory, or a
-    split model's follower did."""
+    """The allocator refused, Metal reported it ran out of memory, the
+    prefill chunk guard stopped a prompt, or a split model's follower did."""
     return isinstance(e, RuntimeError) and (
-        any(m in str(e) for m in _MEM_MARKS) or _peer_out_of_memory(e))
+        any(m in str(e) for m in _MEM_MARKS)
+        or _peer_out_of_memory(e)
+        or bool(getattr(e, "_kq_prefill_fail", False)))
 
 
 def _peer_command_buffer(e: BaseException) -> bool:
@@ -181,6 +216,8 @@ def forget(gen, uid) -> None:
         return
     st.ledger.pop(uid, None)
     st.rebuilt.discard(uid)
+    st.prefill_step_caps.pop(uid, None)
+    _set_model_step_cap(gen, uid, None)
 
 
 def drop_prompt_batch(gen) -> None:
@@ -211,6 +248,7 @@ class _TickState:
         self.last_victim = None
         self.ticks = 0
         self.injected: set = set()
+        self.prefill_step_caps: dict = {}
 
 
 _INJECT_FIRED: set = set()
@@ -536,6 +574,8 @@ def _fail_row_permanently(gen, st: _TickState, uid, err: str, *,
                 # one, so the strike still sheds this row.
                 swept = [u for u in _drop_decode_batch(gen) if u != uid]
     row = st.ledger.pop(uid, None)
+    st.prefill_step_caps.pop(uid, None)
+    _set_model_step_cap(gen, uid, None)
     _requeue_rows(gen, st, swept)
     # A spoken reply's record closes on every path that ends its row.
     from . import speech_rows
@@ -567,7 +607,7 @@ def _resumed_processors(lp, committed):
             for p in lp]
 
 
-def _requeue(gen, st: _TickState, uids) -> list:
+def _requeue(gen, st: _TickState, uids, *, mark_rebuilt: bool = True) -> list:
     """Put rows the caller took out of the engine back at the head of the
     queue, in order. Each replays its prompt plus every token it
     delivered, with its criteria rewound and its processors resumed to
@@ -586,6 +626,8 @@ def _requeue(gen, st: _TickState, uids) -> list:
             if remaining == 0:
                 # the row had already delivered its budget; it is done
                 st.ledger.pop(uid, None)
+                st.prefill_step_caps.pop(uid, None)
+                _set_model_step_cap(gen, uid, None)
                 continue
         try:
             if speaks(gen, uid):
@@ -612,7 +654,8 @@ def _requeue(gen, st: _TickState, uids) -> list:
         entries.append((uid, row.prompt_ids + row.committed, remaining,
                         kwargs, _resumed_processors(row.lp, row.committed),
                         row.tc))
-        st.rebuilt.add(uid)
+        if mark_rebuilt:
+            st.rebuilt.add(uid)
         done.append(uid)
     gen._unprocessed_sequences[:0] = entries
     for uid in done:
@@ -770,6 +813,48 @@ def _rebuild_broken(gen, st: _TickState, e: BaseException) -> bool:
                 swept = [u for u in out if u not in decode]
                 break
     if prefill is not None:
+        # Explicit prefill-guard failure (already at min step with no real
+        # free memory): stop only this prompt without disturbing live rows.
+        if getattr(e, "_kq_prefill_fail", False):
+            _drop_prompt_batch(gen, e)
+            for uid in dict.fromkeys(prefill):
+                st.prefill_step_caps.pop(uid, None)
+                _set_model_step_cap(gen, uid, None)
+                _fail_row_permanently(gen, st, uid, str(e), remove=False)
+            _requeue_rows(gen, st, swept)
+            return True
+        if _is_prefill_no_room(e):
+            pb = getattr(gen, "_prompt_batch", None)
+            min_step = max(1, int(os.environ.get("GMLX_PREFILL_MIN_STEP", "256") or 256))
+            raw_caps = [st.prefill_step_caps.get(u) for u in prefill
+                        if st.prefill_step_caps.get(u)]
+            cur_step = (min(raw_caps) if raw_caps else
+                        getattr(pb, "_kq_prefill_step_cap", None)
+                        or getattr(pb, "prefill_step_size", None)
+                        or 2048)
+            cur_step = int(cur_step)
+            _drop_prompt_batch(gen, e)
+            if cur_step <= min_step:
+                for uid in dict.fromkeys(prefill):
+                    st.prefill_step_caps.pop(uid, None)
+                    _set_model_step_cap(gen, uid, None)
+                    _fail_row_permanently(
+                        gen, st, uid,
+                        f"follower out of room even at {cur_step}-token chunk: {e}",
+                        remove=False)
+                _requeue_rows(gen, st, swept)
+                return True
+            next_step = max(min_step, cur_step // 2)
+            for uid in dict.fromkeys(prefill):
+                st.prefill_step_caps[uid] = next_step
+                _set_model_step_cap(gen, uid, next_step)
+            done = _requeue(gen, st, list(dict.fromkeys(prefill)),
+                            mark_rebuilt=False)
+            _requeue_rows(gen, st, swept)
+            _log.warning("[tick-guard] follower E_NO_ROOM during prefill. "
+                         "Retrying %d row(s) with %d-token chunks",
+                         len(done), next_step)
+            return True
         _drop_prompt_batch(gen, e)
     done = _rebuild_group(gen, st, decode + list(prefill or ()), str(e))
     _requeue_rows(gen, st, swept)
@@ -839,6 +924,8 @@ def _drop_engine(gen, st: _TickState, e: BaseException, leave=(),
             _log.warning("[tick-guard] APC window eviction failed",
                          exc_info=True)
     uids = [u for u in dict.fromkeys(uids + list(also)) if u not in leave]
+    st.prefill_step_caps.clear()
+    _clear_model_step_caps(gen)
     done = _rebuild_group(gen, st, uids, str(e))
     _log.warning("[tick-guard] command buffer failure: requeued %d row(s), "
                  "evicted %d APC entries stored since tick %d", len(done),
@@ -892,7 +979,7 @@ def _contain(gen, st: _TickState, e: RuntimeError) -> None:
         _rebuild_row(gen, st, victim, str(e), strike=True)
 
 
-def _harvest_responses(st: _TickState, generation_responses) -> None:
+def _harvest_responses(st: _TickState, generation_responses, gen=None) -> None:
     for r in generation_responses:
         row = st.ledger.get(getattr(r, "uid", None))
         if row is None:
@@ -903,6 +990,9 @@ def _harvest_responses(st: _TickState, generation_responses) -> None:
         if getattr(r, "finish_reason", None):
             st.ledger.pop(r.uid, None)
             st.rebuilt.discard(r.uid)
+            st.prefill_step_caps.pop(r.uid, None)
+            if gen is not None:
+                _set_model_step_cap(gen, r.uid, None)
 
 
 def _install_store_owner(cls) -> None:
@@ -944,6 +1034,13 @@ def install_tick_guard() -> bool:
         st = _state(self)
         st.ticks += 1
         _harvest_pending(self, st)
+        pb = getattr(self, "_prompt_batch", None)
+        if pb is not None and st.prefill_step_caps:
+            caps = [st.prefill_step_caps[u]
+                    for u in (getattr(pb, "uids", ()) or ())
+                    if u in st.prefill_step_caps]
+            if caps:
+                pb._kq_prefill_step_cap = min(caps)
         mark = getattr(getattr(self, "apc_manager", None), "kq_mark_tick", None)
         if mark is not None:
             mark(st.ticks, getattr(self, "_prompt_batch", None))
@@ -964,13 +1061,13 @@ def install_tick_guard() -> bool:
                 # out, and a rebuild below replays after it.
                 saved = (list(getattr(e, "_kq_salvage", ()))
                          if is_allocator_refusal(e) else [])
-                _harvest_responses(st, saved)
+                _harvest_responses(st, saved, self)
                 _contain(self, st, e)
                 contained = [], saved
         else:
             st.fail_streak = 0
             st.fault_streak = 0
-            _harvest_responses(st, out[1])
+            _harvest_responses(st, out[1], self)
             return out
         # The error's frames held the batches the guard dropped, and they
         # are gone only out here.

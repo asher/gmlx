@@ -2357,19 +2357,7 @@ class Model(nn.Module):
         return predicate
 
 
-def _prefill_score_profile(model, prompt_cache):
-    """What a prefill chunk's scores hold, for the chunk sizing in
-    ``prefill_decay``. No layer scores a query against the whole depth: a
-    window layer sees its window, a sparse layer the keys its indexer
-    picked, and the indexer one row per pool of ``index_kpool`` tokens. On
-    kq's chunk kernel the head sum runs inside, so a chunk holds one
-    16-bit score per query and pool, priced as fp32 for the select beside
-    it. The ops path scores 512 queries at a time against every head in
-    fp32. A batched pool keeps the dense model."""
-    for c in _prefill_decay._walk_caches(prompt_cache):
-        if isinstance(c, DS4BatchPoolingCache):
-            return None
-    cfg = getattr(model, "config", model)
+def _hy4f_score_profile_for_cfg(cfg):
     kpool = int(_prefill_decay._config_value(cfg, "index_kpool") or 0)
     heads = int(_prefill_decay._config_value(cfg, "index_n_heads") or 0)
     if kpool < 2 or heads < 1:
@@ -2384,4 +2372,28 @@ def _prefill_score_profile(model, prompt_cache):
         heads=heads + 1, bytes_per_elem=4, depth_divisor=kpool, rows=512)
 
 
+def _prefill_score_profile(model, prompt_cache):
+    """What a prefill chunk's scores hold, for the chunk sizing in
+    ``prefill_decay``. No layer scores a query against the whole depth: a
+    window layer sees its window, a sparse layer the keys its indexer
+    picked, and the indexer one row per pool of ``index_kpool`` tokens. On
+    kq's chunk kernel the head sum runs inside, so a chunk holds one
+    16-bit score per query and pool, priced as fp32 for the select beside
+    it. The ops path scores 512 queries at a time against every head in
+    fp32. A batched pool keeps the dense model."""
+    for c in _prefill_decay._walk_caches(prompt_cache):
+        if isinstance(c, DS4BatchPoolingCache):
+            return None
+    return _hy4f_score_profile_for_cfg(getattr(model, "config", model))
+
+
+def _transient_declaration(config):
+    prof = _hy4f_score_profile_for_cfg(config)
+    if prof is None:
+        return None
+    return _prefill_decay.TransientDeclaration(profile=prof)
+
+
 _prefill_decay.register_score_profile("hy_v4_flash", _prefill_score_profile)
+_prefill_decay.register_transient_declaration(
+    "hy_v4_flash", _transient_declaration)

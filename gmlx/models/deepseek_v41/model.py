@@ -1215,8 +1215,23 @@ def _prefill_score_profile(model, prompt_cache):
     return prof._replace(base_step=_ds41_base_step(model))
 
 
+def _transient_declaration(config):
+    if mx.default_device().type != mx.DeviceType.gpu:
+        return None
+    if not (_v4._dsa_probe("indexer") and _v4._sparse_kernel_ok()):
+        return None
+    return _prefill_decay.TransientDeclaration(
+        profile=_prefill_decay.ScoreTransientProfile(
+            heads=1, bytes_per_elem=4, depth_divisor=1,
+            rows=4 * _v4._prefill_block(), base_step=_ds41_base_step(None)))
+
+
 _prefill_decay.register_score_profile("deepseek_v41", _prefill_score_profile)
 _prefill_decay.register_score_profile("deepseek_v41_vl", _prefill_score_profile)
+_prefill_decay.register_transient_declaration(
+    "deepseek_v41", _transient_declaration)
+_prefill_decay.register_transient_declaration(
+    "deepseek_v41_vl", _transient_declaration)
 
 
 def _batch_left_padding(local_cache, B: int) -> Optional[mx.array]:

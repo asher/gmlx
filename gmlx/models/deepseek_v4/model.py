@@ -180,7 +180,20 @@ def _prefill_score_profile(model, prompt_cache):
     return prof._replace(base_step=_v4_base_step(model))
 
 
+def _transient_declaration(config):
+    if mx.default_device().type != mx.DeviceType.gpu:
+        return None
+    if not all(_dsa_probe(p) for p in ("window", "sparse", "indexer")):
+        return None
+    return _prefill_decay.TransientDeclaration(
+        profile=_prefill_decay.ScoreTransientProfile(
+            heads=1, bytes_per_elem=4, depth_divisor=4,
+            base_step=_v4_base_step(None)))
+
+
 _prefill_decay.register_score_profile("deepseek_v4", _prefill_score_profile)
+_prefill_decay.register_transient_declaration(
+    "deepseek_v4", _transient_declaration)
 
 
 def _cacheless_pool_mask(n_pooled: int, L: int, offset, ratio: int):

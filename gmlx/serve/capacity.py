@@ -66,11 +66,98 @@ def overcommit() -> bool:
     return os.environ.get("GMLX_OVERCOMMIT", "0") == "1"
 
 
-def margin() -> float:
+RAISED_OUTSIDE_MIN_BYTES = 32e9
+
+
+def wired_limit_mb() -> int:
+    """macOS ``iogpu.wired_limit_mb`` sysctl (0 at default or off Darwin)."""
+    import ctypes
+    import sys
+
+    if sys.platform != "darwin":
+        return 0
     try:
-        return float(os.environ.get("GMLX_GOV_MARGIN", "0.05"))
+        libc = ctypes.CDLL(None)
+        val = ctypes.c_uint64(0)
+        size = ctypes.c_size_t(ctypes.sizeof(val))
+        rc = libc.sysctlbyname(
+            b"iogpu.wired_limit_mb",
+            ctypes.byref(val),
+            ctypes.byref(size),
+            None,
+            0,
+        )
+        if rc != 0:
+            return 0
+        if size.value == 4:
+            return int(ctypes.c_uint32.from_buffer(val).value)
+        return int(val.value)
+    except Exception:
+        return 0
+
+
+def _explicit_margin() -> float | None:
+    if "GMLX_GOV_MARGIN" not in os.environ:
+        return None
+    raw = os.environ.get("GMLX_GOV_MARGIN", "").strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
     except ValueError:
         return 0.05
+
+
+def tight_raised_limit(ws: float | None = None, mem: float | None = None,
+                       wired_mb: int | None = None, *,
+                       hypothetical: bool = False) -> bool:
+    """Whether a raised GPU wired limit leaves under 32 GB of RAM outside it.
+
+    At the macOS default (``iogpu.wired_limit_mb == 0``), or when a raised
+    limit leaves at least 32 GB of RAM outside it, the ceiling is the limit
+    itself with no extra percentage held back. Callers pricing an arbitrary
+    box (``stream.plan.ceiling_for``) pass ``hypothetical=True`` so a ``ws``
+    above Apple's default ratio counts as raised.
+    """
+    from gmlx.device import metal_value
+
+    if mem is None:
+        try:
+            mem = float(metal_value("memory_size"))
+        except Exception:
+            mem = None
+    if hypothetical:
+        if ws is None or mem is None or mem <= 0:
+            return False
+        if ws <= working_set_for_ram(mem) * 1.01:
+            return False
+        return (mem - ws) < RAISED_OUTSIDE_MIN_BYTES
+    if wired_mb is None:
+        wired_mb = wired_limit_mb()
+    if wired_mb <= 0:
+        return False
+    if mem is None or mem <= 0:
+        return True
+    limit_bytes = float(wired_mb) * (1 << 20)
+    if ws is not None:
+        limit_bytes = max(limit_bytes, float(ws))
+    return (mem - limit_bytes) < RAISED_OUTSIDE_MIN_BYTES
+
+
+def margin(ws: float | None = None, mem: float | None = None,
+           wired_mb: int | None = None, *,
+           hypothetical: bool = False) -> float:
+    """Margin fraction taken off the GPU working set.
+
+    Explicit ``GMLX_GOV_MARGIN`` always wins. Otherwise returns 0.0 at the
+    default macOS limit or when a raised limit leaves at least 32 GB of RAM
+    outside, and 0.05 when a raised limit leaves less than 32 GB outside.
+    """
+    explicit = _explicit_margin()
+    if explicit is not None:
+        return explicit
+    return 0.05 if tight_raised_limit(
+        ws, mem, wired_mb, hypothetical=hypothetical) else 0.0
 
 
 def working_set_bytes() -> float | None:
@@ -97,19 +184,19 @@ def reserve_bytes(mem_size: float) -> float:
 def ceiling_bytes(ws: float, m: float | None = None,
                   outside: float = 0.0) -> float:
     """The one ceiling on tracked bytes: Metal's recommended working
-    set less the margin, but never closer to physical RAM than the
-    reserve plus ``outside``, the memory wired outside this process.
-    Metal's recommendation assumes the GPU owns the box; a serve
-    process sharing it with the kernel and the user does not
-    (2026-08-24: WS x 0.95 = 114 GB on a 128 GB box, box panicked).
-    ``outside`` comes off the RAM term only: Apple's stock working set
-    already leaves room for the system, so only a raised one meets it."""
+    set less the margin (0 at default macOS limit or with >= 32 GB outside
+    a raised limit, 5% when a raised limit leaves less than 32 GB outside,
+    or ``GMLX_GOV_MARGIN`` when set), never closer to physical RAM than
+    the reserve plus ``outside``, the memory wired outside this process."""
     from gmlx.device import metal_value
 
-    cap = ws * (1.0 - (margin() if m is None else m))
     try:
         mem = float(metal_value("memory_size"))
     except Exception:
+        mem = None
+    eff_m = margin(ws, mem, wired_mb=wired_limit_mb()) if m is None else m
+    cap = ws * (1.0 - eff_m)
+    if mem is None:
         return cap
     return min(cap, mem - reserve_bytes(mem) - outside)
 
@@ -320,7 +407,8 @@ def working_set_for_ram(ram: float) -> float:
 def ram_budget_bytes(ram: float) -> float:
     """The working budget of a Mac with ``ram`` bytes of RAM: its working
     set less the margin, and never closer to the RAM than the reserve."""
-    return min(working_set_for_ram(ram) * (1.0 - margin()),
+    ws = working_set_for_ram(ram)
+    return min(ws * (1.0 - margin(ws, ram, wired_mb=0)),
                ram - reserve_bytes(ram))
 
 
@@ -357,30 +445,35 @@ def _transient_bytes(heads: int | None, depth: int, *, decl=None,
                      kv_fp16: bool = False, rows: int = 1,
                      cap: float | None = None,
                      nax: bool | None = None,
-                     scale_dense_rows: bool = False) -> float:
+                     scale_dense_rows: bool = False,
+                     hold_at_cap: bool = True) -> float:
     """The prefill score transient at ``depth`` for ``rows`` prompts that
     prefill together: the declared fused price when the model type has
-    one that applies (``decl``, ``kv_fp16``), else the dense price. Only
-    cluster placement passes ``scale_dense_rows=True`` so single-Mac boot
-    tables keep full decode width. The declared price is held at the cap, so
-    it never falls with depth and the table's search is sound. Optional
-    ``cap`` and ``nax`` override this Mac's body cap and NAX check when
-    pricing a peer node."""
+    one that applies (``decl``, ``kv_fp16``), else the capped dense price
+    from ``prefill_decay._transient_price``. Only cluster placement passes
+    ``scale_dense_rows=True`` so single-Mac boot tables keep full decode
+    width. ``hold_at_cap`` keeps the price at the cap once reached so
+    binary searches stay monotonic; callers comparing against runtime
+    pass ``hold_at_cap=False``. Optional ``cap`` and ``nax`` override this
+    Mac's body cap and NAX check when pricing a peer node."""
     from gmlx.commands.tool_preflight import _SCORE_CHUNK
-    from gmlx.gen.prefill_decay import declared_transient_bytes
+    from gmlx.gen.prefill_decay import (_transient_price,
+                                        declared_transient_bytes)
 
     if not heads:
         return 0.0
-    kw: dict = {"hold_at_cap": True}
+    kw: dict = {"hold_at_cap": hold_at_cap}
     if nax is not None:
         kw["nax"] = nax
     declared = declared_transient_bytes(
         decl, heads, kv_fp16, depth, rows, cap, _SCORE_CHUNK, **kw)
     if declared is not None:
         return declared
-    step = min(_SCORE_CHUNK, max(1, depth))
+    if depth <= 0:
+        return 0.0
     factor = max(1, int(rows)) if scale_dense_rows else 1
-    return heads * step * (depth + step) * 2.0 * factor
+    return (_transient_price(None, int(depth), int(heads), _SCORE_CHUNK,
+                             cap=cap, hold_at_cap=hold_at_cap) * factor)
 
 
 def _kvarn_boot_pricing(geometry, e, raw, cfg, mtp):
@@ -1281,11 +1374,13 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     if budget is not None and weight_bytes > budget:
         lower = (", or RAM less the reserve and the memory wired outside "
                  "the server when lower" if engaged else "")
+        m = margin(ws)
+        limit_desc = (f"working set x {1 - m:.2f}{lower}" if m > 0
+                      else f"working set{lower}")
         raise RuntimeError(
             f"model does not fit: {model_id} {what} "
             f"{weight_bytes / GB:.1f} GB exceed this box's working "
-            f"budget {budget / GB:.1f} GB (working set x "
-            f"{1 - margin():.2f}{lower}). GMLX_OVERCOMMIT=1 "
+            f"budget {budget / GB:.1f} GB ({limit_desc}). GMLX_OVERCOMMIT=1 "
             f"overrides; {fix}")
     if head is not None and weight_bytes > head:
         _defer(

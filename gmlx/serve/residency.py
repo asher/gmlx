@@ -562,9 +562,14 @@ def install_gguf_residency_pool(budget_bytes=None, max_models=None, pinned=None)
     if getattr(package, _INSTALL_FLAG, False):
         return
 
+    explicit_budget = budget_bytes is not None
     if budget_bytes is None:
         env_gb = os.environ.get("MLX_VLM_RESIDENT_BUDGET_GB")
-        budget_bytes = int(float(env_gb) * 1024**3) if env_gb else _default_budget_bytes()
+        if env_gb:
+            budget_bytes = int(float(env_gb) * 1024**3)
+            explicit_budget = True
+        else:
+            budget_bytes = _default_budget_bytes()
     if max_models is None:
         env_max = os.environ.get("MLX_VLM_MAX_RESIDENT_MODELS")
         max_models = int(env_max) if env_max else None
@@ -582,6 +587,7 @@ def install_gguf_residency_pool(budget_bytes=None, max_models=None, pinned=None)
         pinned_paths,
         max_models=max_models,
     )
+    pool._explicit_budget = explicit_budget
     # Startup banner, not an ops message: install runs before uvicorn's
     # dictConfig wires the gmlx logger, so an INFO record here would be
     # dropped silently. print keeps the resolved budget visible.

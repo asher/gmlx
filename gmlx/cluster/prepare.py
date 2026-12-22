@@ -634,9 +634,13 @@ class Splits:
             skipped = []
             self._price_and_load(prep, short, skipped)
         if prep.ready:
-            _log.warning("cluster: %s is split over %s, cut at layer%s %s", name,
+            fit_note = ""
+            fit_ctx = getattr(prep.plan, "fit_ctx", None)
+            if fit_ctx is not None and fit_ctx < prep.plan.ctx:
+                fit_note = f", fits up to {fit_ctx} tokens of {prep.plan.ctx}"
+            _log.warning("cluster: %s is split over %s, cut at layer%s %s%s", name,
                          ", ".join(prep.plan.nodes), "" if len(prep.plan.cuts) == 1 else "s",
-                         ", ".join(str(c) for c in prep.plan.cuts))
+                         ", ".join(str(c) for c in prep.plan.cuts), fit_note)
             if prep.plan.thin:
                 peer = prep.plan.nodes[1]
                 _log.warning("cluster: %s fits %s whole; a request sent to %s loads it there "

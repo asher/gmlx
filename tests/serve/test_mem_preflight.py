@@ -157,14 +157,12 @@ def test_small_prompt_never_tokenizes(tight):
     assert not rg._pre_calls
 
 
-def test_pinned_max_impossible_rejects(tight, monkeypatch):
+def test_pinned_max_not_rejected_up_front(tight, monkeypatch):
     monkeypatch.setattr(
         "gmlx._vendor.mlx_vlm.server.generation.get_server_max_tokens", lambda: 512)
-    rg = _rg(DENSE, tokens=30_000)  # 0.24 GB prompt
-    args = SimpleNamespace(max_tokens=40_000)  # +0.32 GB pinned
-    with pytest.raises(PromptTooLongError) as e:
-        mp.preflight_prompt_memory(rg, "x" * 60_000, args=args)
-    assert "max_tokens" in str(e.value)
+    rg = _rg(DENSE, tokens=30_000)  # 0.24 GB prompt < 0.5 GB room
+    args = SimpleNamespace(max_tokens=40_000)  # ignored up front
+    mp.preflight_prompt_memory(rg, "x" * 60_000, args=args)
 
 
 def test_default_max_never_generation_rejects(tight, monkeypatch):
@@ -186,16 +184,14 @@ def test_media_requests_skip(tight):
     mp.preflight_prompt_memory(rg, "x" * 200_000, images=["img"])
 
 
-def test_a_drafter_capture_counts_toward_the_prompt(tight):
-    # 30k tokens of KV is 0.24 GB; a drafter holding 0.3 GB of the prompt
-    # tips it past the 0.5 GB room.
+def test_a_drafter_capture_does_not_reject_up_front(tight):
+    # Up-front preflight checks prompt KV alone (0.24 GB < 0.5 GB room).
     rg = _rg(DENSE, tokens=30_000)
     mp.preflight_prompt_memory(rg, "x" * 60_000)
     model = SimpleNamespace(config=DENSE.config,
                             drafter_held_bytes=lambda n: 10_000 * n)
     rg = _rg(model, tokens=30_000)
-    with pytest.raises(PromptTooLongError):
-        mp.preflight_prompt_memory(rg, "x" * 60_000)
+    mp.preflight_prompt_memory(rg, "x" * 60_000)
 
 
 def _hearing(tokens_per_clip=10_000, encoder_bytes=0):
@@ -696,17 +692,17 @@ def test_available_drained_charges_live_arena(monkeypatch, engaged):
 
     import gmlx.gen.prefill_decay as pd
     import gmlx.serve.capacity as capacity
-    import gmlx.serve.memory as sm
     from gmlx.stream import installs
 
     monkeypatch.setattr(mx, "device_info", lambda: {
         "max_recommended_working_set_size": 100e9})
     monkeypatch.setattr(pd, "untracked_weight_bytes", lambda: 10e9)
     monkeypatch.setattr(pd, "_NOTED_CACHE_LIMIT", int(4e9))
-    monkeypatch.setattr(sm, "admit_reserve_bytes", lambda ws, gen=None: 2e9)
     monkeypatch.setattr(installs, "_ARENAS", [])
     monkeypatch.setattr(capacity, "_CAP", engaged)
-    base = 83e9 if engaged else 88e9
+    monkeypatch.setattr(capacity, "wired_limit_mb", lambda: 0)
+    # No admission reserve is subtracted from drained room under A5/A6.
+    base = 90e9
     assert mp.available_drained_bytes() == pytest.approx(base)
     arena = _Arena(30e9)
     installs.record_arena(arena)
@@ -732,14 +728,16 @@ def small_mac(monkeypatch):
     """A 5.7 GB working set with 2.5 GB of weights: 1.2 GB of room."""
     import mlx.core as mx
 
+    import gmlx.serve.capacity as capacity
     import gmlx.gen.prefill_decay as pd
     from gmlx.stream import installs
 
     monkeypatch.delenv("GMLX_ADMIT_RESERVE_GB", raising=False)
     monkeypatch.delenv("GMLX_PREFLIGHT_MEM", raising=False)
+    monkeypatch.setattr(capacity, "wired_limit_mb", lambda: 0)
     monkeypatch.setattr(mx, "device_info", lambda: {
         "max_recommended_working_set_size": 5.7e9})
-    monkeypatch.setattr(pd, "untracked_weight_bytes", lambda: 2.5e9)
+    monkeypatch.setattr(pd, "untracked_weight_bytes", lambda: 4.5e9)
     monkeypatch.setattr(installs, "_ARENAS", [])
     monkeypatch.setattr("gmlx.stream.expert_streaming.experts_streamed",
                         lambda m: False)

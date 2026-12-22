@@ -1744,30 +1744,29 @@ def test_kept_segment_reuses_and_updates_kv_bytes_and_skips_redundant_forward_wa
     host = seg.segment
     w = host.spec.weight_bytes
     assert rep1.meta["kv_bytes"] == 1 << 20
-    assert seg.footprint == w + (1 << 20)
+    assert seg.footprint == w
 
-    # M4: Re-LOAD on the same link with a larger kv_bytes grows spec.kv_bytes and
-    # entry.footprint and replies with the updated kv_bytes.
+    # M4: Re-LOAD on the same link with a larger kv_bytes grows spec.kv_bytes
+    # while keeping entry.footprint at weight_bytes (A2).
     rep2 = _load(f, kv=4 << 20)
     assert rep2.model == mid and rep2.meta["kv_bytes"] == 4 << 20
-    assert host.spec.kv_bytes == 4 << 20 and seg.footprint == w + (4 << 20)
+    assert host.spec.kv_bytes == 4 << 20 and seg.footprint == w
 
-    # Shrinking on an unshared link updates spec.kv_bytes and entry.footprint down.
+    # Shrinking on an unshared link updates spec.kv_bytes down.
     rep3 = _load(f, kv=2 << 20)
     assert rep3.model == mid and rep3.meta["kv_bytes"] == 2 << 20
-    assert host.spec.kv_bytes == 2 << 20 and seg.footprint == w + (2 << 20)
+    assert host.spec.kv_bytes == 2 << 20 and seg.footprint == w
 
-    # Growing past pool budget refuses with E_NO_ROOM and keeps the old kv_bytes.
+    # Growing estimated kv_bytes past pool budget is allowed when weights fit (A2).
     with f.pool._lock:
         saved_budget = f.pool._budget
         f.pool._budget = w + (3 << 20)
     try:
-        e = _refused(f.link, Op.LOAD, meta={
-            "identity": f.ident, "file": "tiny.gguf", "start": 2, "end": 4,
-            "kv_bytes": 8 << 20,
-        })
-        assert e.status == Status.E_NO_ROOM
-        assert host.spec.kv_bytes == 2 << 20 and seg.footprint == w + (2 << 20)
+        rep_over = _load(f, kv=8 << 20)
+        assert rep_over.model == mid and rep_over.meta["kv_bytes"] == 8 << 20
+        assert host.spec.kv_bytes == 8 << 20 and seg.footprint == w
+        rep_reset = _load(f, kv=2 << 20)
+        assert rep_reset.model == mid and host.spec.kv_bytes == 2 << 20
     finally:
         with f.pool._lock:
             f.pool._budget = saved_budget
@@ -1794,7 +1793,7 @@ def test_kept_segment_reuses_and_updates_kv_bytes_and_skips_redundant_forward_wa
             "kv_bytes": 6 << 20,
         })
         assert rep_reused.meta["kv_bytes"] == 6 << 20
-        assert host.spec.kv_bytes == 6 << 20 and seg.footprint == w + (6 << 20)
+        assert host.spec.kv_bytes == 6 << 20 and seg.footprint == w
         # L6 & L7: Plain Llama FORWARD skips _row_sizes (empty carry_roles) and walks
         # _nbytes only once per successful FORWARD.
         h = link3.request(Op.CACHE_MAKE, model=rep_reused.model).meta["handle"]
@@ -1845,18 +1844,16 @@ def test_kept_segment_reuses_and_updates_kv_bytes_and_skips_redundant_forward_wa
         return real_gate(nbytes, path)
 
     monkeypatch.setattr(p2, "_gate", spy_gate)
-    # Growing kv_bytes from 5 GB to 25 GB (+20 GB) must evict the 30 GB idle
-    # IMAGE_KIND entry and hold _building == 20 GB during _gate.
+    # Updating estimated kv_bytes never gates or evicts resident models (A2).
     p2.segment_kv_bytes(seg2, 25 * GB)
-    assert seen_building == [20 * GB]
+    assert seen_building == []
     assert p2._building == 0
-    assert seg_h.spec.kv_bytes == 25 * GB and seg2.footprint == 35 * GB
+    assert seg_h.spec.kv_bytes == 25 * GB and seg2.footprint == 10 * GB
     with p2._lock:
-        assert img.cache_key not in p2._entries
+        assert img.cache_key in p2._entries
 
-    # Under budget=0 with cluster.reserve_gb=10 GB and local_room=45 GB, growing
-    # kv_bytes from 25 GB to 30 GB (+5 GB -> total 40 GB + 10 GB reserve > 45 GB)
-    # must evict an idle 10 GB model to fit.
+    # Under budget=0 with cluster.reserve_gb=10 GB and local_room=50 GB,
+    # updating kv_bytes still does not evict resident models on an estimate.
     img2 = p2._new_entry(("img", "/img2.gguf"), "/img2.gguf", 10 * GB, None, kind=IMAGE_KIND)
     with p2._lock:
         p2._budget = 0
@@ -1865,9 +1862,9 @@ def test_kept_segment_reuses_and_updates_kv_bytes_and_skips_redundant_forward_wa
     monkeypatch.setattr(p2, "_segment_reserve", lambda: 10 * GB)
     monkeypatch.setattr(placement, "local_room_bytes", lambda: 50 * GB)
     p2.segment_kv_bytes(seg2, 30 * GB)
-    assert seg_h.spec.kv_bytes == 30 * GB and seg2.footprint == 40 * GB
+    assert seg_h.spec.kv_bytes == 30 * GB and seg2.footprint == 10 * GB
     with p2._lock:
-        assert img2.cache_key not in p2._entries
+        assert img2.cache_key in p2._entries
 
 
 def test_concurrent_attaching_loads_cannot_shrink_segment_kv_bytes():
@@ -1905,7 +1902,7 @@ def test_concurrent_attaching_loads_cannot_shrink_segment_kv_bytes():
             pool.segment_kv_bytes(entry, 10 * GB)
             pool.segment_kv_bytes(entry, 1 * GB)
             assert seg_h.spec.kv_bytes == 10 * GB
-            assert entry.footprint == 14 * GB
+            assert entry.footprint == 4 * GB
     assert entry.attaching == 0
 
 
@@ -3205,22 +3202,25 @@ def test_tick_guard_prefill_no_room_keeps_decode_batch_and_decode_no_room_drops(
         lambda _g, _s, uid, _m, remove=False: failed_uids.append(uid),
     )
 
-    def _requeue(_g, s, uids):
-        s.rebuilt.update(uids)
+    def _requeue(_g, s, uids, *, mark_rebuilt=True):
+        if mark_rebuilt:
+            s.rebuilt.update(uids)
         requeued_uids.extend(uids)
         return list(uids)
 
     monkeypatch.setattr(tg, "_requeue", _requeue)
 
-    # First strike: only row 2 is dropped and requeued; row 1 stays untouched.
+    # First strike (2048): only row 2 is dropped and requeued with 1024-token chunks.
     tg._contain(gen, st, err)
     assert dropped_engines == []
     assert dropped_prompts == [1]
     assert requeued_uids == [2]
     assert failed_uids == []
+    assert st.prefill_step_caps[2] == 1024
     assert gb.uids == [1]
 
-    # Second strike: row 2 fails permanently even though row 1 is longer.
+    # Once at min_step (256), row 2 fails permanently even though row 1 is longer.
+    st.prefill_step_caps[2] = 256
     tg._contain(gen, st, err)
     assert dropped_engines == []
     assert failed_uids == [2]

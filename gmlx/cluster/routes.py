@@ -325,10 +325,19 @@ def plan(body: dict) -> dict:
     pinned = current if nodes is None and cuts is None else None
     if pinned is not None:
         nodes, cuts = list(pinned.nodes), list(pinned.cuts)
+    from .cli import explicit_budget_bytes
+
+    pool = node.pool if node is not None else None
+    pool_budget = (getattr(pool, "_budget", None)
+                   if (pool is not None and getattr(pool, "_explicit_budget", True))
+                   else None)
+    budget_bytes = int(pool_budget) if pool_budget else explicit_budget_bytes(cfg)
     doc = plan_doc(model, path, rm, ccfg, home,
                    ctx=_int_or_none(body, "ctx", hi=_MAX_PLAN_CTX),
                    width=_int_or_none(body, "width", hi=_MAX_PLAN_WIDTH),
-                   nodes=nodes, cuts=cuts, flags=("nodes", "cuts"))
+                   nodes=nodes, cuts=cuts, flags=("nodes", "cuts"),
+                   step=getattr(cfg, "prefill_step_size", None) if cfg is not None else None,
+                   budget_bytes=budget_bytes)
     doc["pinned"] = pinned is not None
     doc["pin"] = _pin_doc(current, learn, splits is not None and splits.bench_pinned(path))
     return doc

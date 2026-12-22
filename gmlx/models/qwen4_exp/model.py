@@ -8059,4 +8059,12 @@ _prefill_score_profile = _prefill_decay.build_score_profile(
 )
 
 
+def _transient_declaration(config):
+    if _kq_bs_prefill() is None:
+        return None
+    return _prefill_decay.TransientDeclaration(profile=_q4_score_profile())
+
+
 _prefill_decay.register_score_profile("qwen4_exp", _prefill_score_profile)
+_prefill_decay.register_transient_declaration(
+    "qwen4_exp", _transient_declaration)

@@ -185,7 +185,8 @@ def test_the_cuts_are_legal_ones():
 def test_nothing_fits_stays_local_and_says_why():
     plan = _plan([_me(50), _peer("beta", 50)])
     assert plan.kind == "local" and not plan.fits
-    assert "no split over the paired Macs holds it" in plan.reasons[-1]
+    assert "no split over the paired Macs holds the weights" in plan.reasons[-1]
+    assert "GMLX_OVERCOMMIT=1" in plan.reasons[-1]
     assert "alpha 50.0 GB" in plan.reasons[-1] and "beta 50.0 GB" in plan.reasons[-1]
     alone = _plan([_me(50)])
     assert alone.kind == "local" and alone.reasons[-1] == "no paired Mac offers room"
@@ -198,7 +199,10 @@ def test_kv_is_priced_at_the_context_and_width():
     short = _plan([_me(200), _peer("beta", 300)], costs=costs, ctx=100)
     assert short.kind == "local"
     long = _plan([_me(200), _peer("beta", 300)], costs=costs, ctx=1000)
-    assert long.kind == "split"                 # 182 GB + 120 GB of KV
+    assert long.kind == "local" and long.fits and long.fit_ctx < 1000
+    long_split = _plan([_me(200), _peer("beta", 300)], costs=costs, ctx=1000,
+                       policy="always")
+    assert long_split.kind == "split"         # 182 GB + 120 GB of KV
     one, three = (_plan([_me(400)], costs=costs, ctx=100, width=w) for w in (1, 3))
     assert three.placements[0].kv_bytes == 3 * one.placements[0].kv_bytes == 36 * GB
     sliding = LayerCosts(weights=(3 * GB,) * 60, kv=(((16, 2e6),),) * 60, head_bytes=2 * GB)
@@ -594,7 +598,12 @@ def test_a_gguf_is_priced_from_its_header(llama):
     assert plan.kind == "local" and plan.fits and facts["cuts"] == [1, 2, 3]
     need = plan.placements[0].need_bytes
     tight = Offer("alpha", need - 1, local=True)
-    split_plan, _ = placement.plan_for(llama, [tight, _peer("beta", 100)], ctx=64)
+    # Weights alone still fit alpha, so auto keeps it local and reports fit_ctx;
+    # policy="always" splits it.
+    kept, _ = placement.plan_for(llama, [tight, _peer("beta", 100)], ctx=64)
+    assert kept.kind == "local" and kept.fits
+    split_plan, _ = placement.plan_for(llama, [tight, _peer("beta", 100)], ctx=64,
+                                       policy="always")
     assert split_plan.kind == "split" and split_plan.nodes == ("alpha", "beta")
 
 
@@ -963,7 +972,10 @@ def test_plan_split_orders_respect_per_peer_overhead_and_prefill_only_profile():
         placement.Offer("a_m4", 25 * gb, chip="Apple M4 Max"),
         placement.Offer("b_m5", 25 * gb, chip="Apple M5 Max"),
     ]
-    plan_het = placement.plan_split(costs, spec, offers_het, ctx=1024, width=1)
+    # Weights alone fit alpha (20 GB <= 25 GB), so auto keeps it local;
+    # policy="always" tests peer ordering with per-peer overhead.
+    plan_het = placement.plan_split(costs, spec, offers_het, ctx=1024, width=1,
+                                    policy="always")
     assert plan_het.kind == "split"
     assert plan_het.nodes == ("alpha", "b_m5")
 
@@ -975,7 +987,8 @@ def test_plan_split_orders_respect_per_peer_overhead_and_prefill_only_profile():
         placement.Offer("alpha", 26 * gb, local=True, chip="Apple M5 Max"),
         placement.Offer("mini", 18 * gb, chip="Apple M5"),
     ]
-    plan_small = placement.plan_split(costs, spec, offers_small, ctx=1024, width=1)
+    plan_small = placement.plan_split(costs, spec, offers_small, ctx=1024, width=1,
+                                      policy="always")
     assert plan_small.kind == "split"
     assert plan_small.nodes == ("alpha", "mini")
 
@@ -1017,7 +1030,8 @@ def test_node_overhead_uses_peer_ram_working_set_cap(monkeypatch):
     seen_caps: list = []
 
     def spy_transient(heads, depth, *, decl=None, kv_fp16=False, rows=1,
-                      cap=None, nax=None, scale_dense_rows=False):
+                      cap=None, nax=None, scale_dense_rows=False,
+                      hold_at_cap=True):
         seen_caps.append(cap)
         return 1024.0
 

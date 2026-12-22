@@ -320,7 +320,7 @@ def test_a_load_over_a_link_holds_real_caches_and_counts_the_live_ones(follower)
     (seg,) = _segments(f.pool)
     want = held_bytes([f.path], Segment(2, 4, 4))
     assert mid == reply.meta["model"] == 1 and reply.meta["weight_bytes"] == want
-    assert seg.footprint == want + (1 << 20) and seg.segment.links == 1 and seg.ttl is None
+    assert seg.footprint == want and seg.segment.links == 1 and seg.ttl is None
     assert _load(f).model == mid and _segments(f.pool) == [seg]     # LOAD is idempotent
 
     batch = f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": True,
@@ -592,6 +592,9 @@ def test_an_evicted_segment_hangs_up_its_link_before_the_next_op(follower):
     mid = _load(f, kv=4 * GB).model
     live = f.link.request(Op.CACHE_MAKE, model=mid, meta={}).meta["handle"]
     (seg,) = _segments(f.pool)
+    with f.pool._lock:
+        seg.footprint = 4 * GB
+        f.pool._publish()
     _fill(seg, live)
     f.link.request(Op.CACHE_CLONE, handle=live, meta={"snapshot": True})
     f.link.queue_free(live)
@@ -621,6 +624,9 @@ def test_a_draining_segment_says_so_on_its_links_replies_and_goes_with_its_last_
     mid = _load(f, kv=4 * GB).model
     live = f.link.request(Op.CACHE_MAKE, model=mid, meta={}).meta["handle"]
     (seg,) = _segments(f.pool)
+    with f.pool._lock:
+        seg.footprint = 4 * GB
+        f.pool._publish()
     _fill(seg, live)
     f.link.ping()
     assert not f.link.draining
@@ -676,6 +682,9 @@ def test_an_op_queued_on_the_segments_thread_holds_it(follower, monkeypatch):
     f.pool._budget = 5 * GB
     mid = _load(f, kv=4 * GB).model
     (seg,) = _segments(f.pool)
+    with f.pool._lock:
+        seg.footprint = 4 * GB
+        f.pool._publish()
     host = seg.segment
     running, gate, queued = threading.Event(), threading.Event(), threading.Event()
     call = host.call
@@ -844,13 +853,22 @@ def test_a_load_whose_link_fails_meanwhile_is_left_to_its_keep_time(follower, mo
     assert seg.busy == 0 and seg.segment.links == 0 and seg.ttl == host_mod.SEGMENT_KEEP_S
 
 
-def test_a_load_this_mac_has_no_room_for_is_answered_no_room(follower):
+def test_a_load_this_mac_has_no_room_for_is_answered_no_room(follower, monkeypatch):
+    from gmlx.cluster import segment
+
     f = follower
     f.pool._budget = 2 * GB
+    # Weights alone exceeding the budget refuse E_NO_ROOM.
+    orig_held = segment.held_bytes
+    monkeypatch.setattr(segment, "held_bytes", lambda *a, **k: 3 * GB)
     with pytest.raises(ClusterRemoteError) as e:
-        _load(f, kv=4 * GB)
+        _load(f, kv=1 << 20)
     assert e.value.status == Status.E_NO_ROOM and "nothing was evicted" in e.value.message
     assert not f.link.closed and _segments(f.pool) == []
+    # Estimated kv_bytes alone does not refuse LOAD when weights fit (A2).
+    monkeypatch.setattr(segment, "held_bytes", orig_held)
+    ok = _load(f, kv=4 * GB)
+    assert ok.model == 1
 
 
 def test_a_load_queued_behind_a_build_of_this_mac_says_so(follower, monkeypatch):

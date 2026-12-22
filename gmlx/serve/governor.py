@@ -504,8 +504,10 @@ def _admission_shortfall(gen, st: "_GovState", projected: float):
     test: what the clock needs with the join charged, less the headroom
     there is, a held table this worker asked for counted as room until its
     drop. Negative when the join fits. None without a reading."""
+    from .capacity import margin as _cap_margin
+
     _clear_landed()
-    head, _ = _headroom_and_ws(_env_f("GMLX_GOV_MARGIN", 0.05))
+    head, _ = _headroom_and_ws(_cap_margin())
     if head is None:
         return None
     from gmlx.stream.table_hold import dropping
@@ -1685,11 +1687,31 @@ def _kernel_sample(gen, st: "_GovState", floor: float):
     return st.kernel_last
 
 
+def _fail_prefill_batch(gen, st: _GovState, why: str) -> bool:
+    """Red with no decode rows to fail: stop the in-flight prompt batch
+    alone with ``why`` so other queued requests and the server carry on."""
+    pb = getattr(gen, "_prompt_batch", None)
+    if pb is None:
+        return False
+    uids = list(getattr(pb, "uids", ()) or ())
+    from . import tick_guard as tg
+
+    tg_st = tg._state(gen)
+    tg._drop_prompt_batch(gen, RuntimeError(why))
+    for uid in uids:
+        tg._fail_row_permanently(gen, tg_st, uid, why, remove=False)
+    _STATS["red_failures"] += len(uids) or 1
+    _STATS["last_action"] = f"red fail prefill uids={uids}"
+    return bool(uids)
+
+
 def _governor_tick(gen) -> None:
+    from .capacity import margin as _cap_margin
+
     drop_gone_throttles()
     st = _state(gen)
     st.tick_no += 1
-    margin = _env_f("GMLX_GOV_MARGIN", 0.05)
+    margin = _cap_margin()
     ky = _env_f("GMLX_GOV_KY", 16.0)
     dy = int(_env_f("GMLX_GOV_DY", 8))
     ko = _env_f("GMLX_GOV_KO", 4.0)
@@ -1726,6 +1748,9 @@ def _governor_tick(gen) -> None:
     if st.last_active is not None:
         delta = max(0.0, active - st.last_active)
         st.obs_delta_ema = 0.8 * st.obs_delta_ema + 0.2 * delta
+        if delta > 0:
+            prev_step = float(getattr(gen, "_kq_step_growth_bytes", 0.0) or 0.0)
+            gen._kq_step_growth_bytes = max(prev_step, delta)
     st.last_active = active
     rate = min(rate, max(8.0 * st.obs_delta_ema, 64e6))
     demand = rate + oneshot
@@ -1888,17 +1913,20 @@ def _governor_tick(gen) -> None:
                      "< %.2f GB and collapsing (prev %.2f GB); evicted "
                      "%.2f GB", cur / 1e9, floor / 1e9,
                      (prev or 0) / 1e9, freed / 1e9)
-        if (batch_rows(gen) > 0 and not _refusal_backoff(st)
-                and _shed_allowed(st)):
-            _fail_largest(gen, st, (
-                f"governor red: memory not wired "
-                f"{cur / 1e9:.2f} GB below floor "
-                f"{floor / 1e9:.2f} GB and collapsing"))
+        if not _refusal_backoff(st) and _shed_allowed(st):
+            why = (f"governor red: memory not wired "
+                   f"{cur / 1e9:.2f} GB below floor "
+                   f"{floor / 1e9:.2f} GB and collapsing")
+            if batch_rows(gen) > 0:
+                _fail_largest(gen, st, why)
+            elif getattr(gen, "_prompt_batch", None) is not None:
+                _fail_prefill_batch(gen, st, why)
         st.orange_failed = False
         return
     st.floor_prev = None
 
-    if red_now and batch_rows(gen) > 0:
+    if red_now and (batch_rows(gen) > 0
+                    or getattr(gen, "_prompt_batch", None) is not None):
         _enter(gen, st, RED, ws, margin)
         if not _refusal_backoff(st) and _shed_allowed(st):
             static_red = head - demand < 0.0
@@ -1941,7 +1969,10 @@ def _governor_tick(gen) -> None:
                    if static_red else
                    f"orange recovery failed with headroom "
                    f"{head / 1e9:.2f} GB, demand {demand / 1e9:.2f} GB")
-            _fail_largest(gen, st, f"governor red: {why}")
+            if batch_rows(gen) > 0:
+                _fail_largest(gen, st, f"governor red: {why}")
+            else:
+                _fail_prefill_batch(gen, st, f"governor red: {why}")
         st.orange_failed = False
         return
     if orange_now and batch_rows(gen) > 0:
@@ -2217,7 +2248,9 @@ def install_governor() -> bool:
     global _ARMED_FLOOR
     _ARMED_FLOOR = 0.0 if floor_note.startswith("off") else floor
     try:
-        margin = _env_f("GMLX_GOV_MARGIN", 0.05)
+        from .capacity import margin as _cap_margin
+
+        margin = _cap_margin()
         ws = float(metal_value("max_recommended_working_set_size"))
         ceiling = f"{_ceiling_bytes(ws, margin) / 1e9:.1f} GB"
     except Exception:

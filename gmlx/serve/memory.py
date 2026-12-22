@@ -209,26 +209,38 @@ def _reserve_env() -> float | None:
     return None
 
 
-def admit_reserve_bytes(ws_bytes: float, gen=None) -> float:
-    """Headroom held back beyond the projection, geometry-derived when a
-    measured batch walk is available: one cache's transient (a filter
-    gather or a join holds one layer's old and new arrays together) plus
-    the whole-shed term (a single-row drop under per-cache eval holds
-    live / (rows x caches) extra). The old constant (max of 2 GB and 5
-    percent of the working set) stands in until the first walk, and
-    GMLX_ADMIT_RESERVE_GB overrides everything. Decimal GB (1e9)
-    throughout; GiB consumers convert at the edge."""
+def admit_reserve_bytes(ws_bytes: float, gen=None, *,
+                        tight: bool | None = None) -> float:
+    """Headroom held back beyond the projection.
+
+    Explicit ``GMLX_ADMIT_RESERVE_GB`` always wins. At the default macOS
+    wired limit, or when a raised limit leaves at least 32 GB of RAM
+    outside, nothing is held back at load or split-offer time (``gen`` is
+    None), and while running only the measured next-step room is kept. When
+    a raised limit leaves less than 32 GB outside (``tight``), the legacy
+    values stand: geometry-derived ``max(1e9, max_cache + shed_term)``
+    once walked, or ``max(2e9, 0.05 * ws_bytes)`` before the first walk.
+    Decimal GB (1e9) throughout; GiB consumers convert at the edge."""
+    from .capacity import tight_raised_limit
+
     env = _reserve_env()
     if env is not None:
         return env
+    if tight is None:
+        tight = tight_raised_limit(ws_bytes)
     max_cache = getattr(gen, "_kq_admit_max_cache_bytes", 0.0) if gen \
         else 0.0
+    step_bytes = float(getattr(gen, "_kq_step_growth_bytes", 0.0) or 0.0) \
+        if gen else 0.0
     if max_cache > 0:
         live = getattr(gen, "_kq_admit_live_bytes", 0.0)
         rows = max(1, batch_rows(gen))
         n_caches = max(1, getattr(gen, "_kq_admit_n_caches", 1))
         shed_term = live / (rows * n_caches)
-        return max(1e9, max_cache + shed_term)
+        measured = max(max_cache + shed_term, step_bytes)
+        return max(1e9, measured) if tight else measured
+    if not tight:
+        return step_bytes if gen is not None else 0.0
     return max(2e9, 0.05 * ws_bytes)
 
 
@@ -621,9 +633,21 @@ def update_kv_rates(gen, fold: bool = True) -> None:
                         merged[name][key] = k[key]
             gen._kq_admit_kv_rates = merged
             gen._kq_admit_state_only = False
+            model = getattr(gen, "model", None)
+            if model is not None:
+                try:
+                    model._kq_admit_kv_rates = dict(merged)
+                except Exception:  # noqa: S110 - model may reject dynamic attrs
+                    pass
         elif state_row_bytes > 0:
             gen._kq_admit_kv_rates = {}
             gen._kq_admit_state_only = True
+            model = getattr(gen, "model", None)
+            if model is not None:
+                try:
+                    model._kq_admit_kv_rates = {}
+                except Exception:  # noqa: S110 - model may reject dynamic attrs
+                    pass
     gen._kq_admit_live_bytes = live_bytes
     gen._kq_admit_live_depth = live_depth
     row_const = spec_row_const + state_row_bytes

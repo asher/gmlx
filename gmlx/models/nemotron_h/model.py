@@ -649,6 +649,24 @@ def _row_bytes(cfg) -> float:
     return get("mamba_num_heads") * scan + REST_BYTES_PER_HIDDEN * get("hidden_size")
 
 
+def _transient_declaration(config):
+    dim = prefill_decay_val(config, "head_dim")
+    if not dim:
+        hidden = prefill_decay_val(config, "hidden_size")
+        heads = prefill_decay_val(config, "num_attention_heads")
+        if hidden and heads:
+            dim = int(hidden) // int(heads)
+    from gmlx.gen.prefill_decay import TransientDeclaration
+
+    return TransientDeclaration(int(dim)) if dim else None
+
+
+def prefill_decay_val(config, name: str):
+    from gmlx.gen.prefill_decay import _config_value
+
+    return _config_value(config, name)
+
+
 def _register_prefill_costs() -> None:
     from gmlx.gen import prefill_decay
 
@@ -657,6 +675,8 @@ def _register_prefill_costs() -> None:
     for mt in ("nemotron_h", "nemotron_h_transcribe"):
         prefill_decay.register_score_profile(
             mt, prefill_decay.fused_attention_profile)
+        prefill_decay.register_transient_declaration(
+            mt, _transient_declaration)
 
 
 _register_prefill_costs()

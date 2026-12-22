@@ -102,7 +102,7 @@ class LayerCosts:
     hop: HopWire = HopWire()
     # Optional per-offer transient overhead estimator (pricing a peer's own
     # room cap and NAX capability instead of the coordinator's).
-    overhead_for: Callable[["Offer"], int] | None = field(
+    overhead_for: Callable[..., int] | None = field(
         default=None, compare=False, repr=False)
 
     def __post_init__(self):
@@ -229,6 +229,8 @@ class Plan:
     est_prefill_s: float | None = None
     objective: str = "decode"
     chunk: int = CHUNK
+    # Largest context (<= ctx) that fits weights + KV + transient.
+    fit_ctx: int | None = None
 
     def __post_init__(self):
         if self.kind == KIND_SPLIT and (len(self.placements) < 2
@@ -249,13 +251,16 @@ class Plan:
         return split(spec, self.cuts)
 
     def to_json(self) -> dict:
-        return {"kind": self.kind, "fits": self.fits, "thin": self.thin,
-                "ctx": self.ctx, "width": self.width, "nodes": list(self.nodes),
-                "cuts": list(self.cuts), "est_token_s": self.est_token_s,
-                "est_prefill_s": self.est_prefill_s, "objective": self.objective,
-                "chunk": self.chunk,
-                "placements": [p.to_json() for p in self.placements],
-                "reasons": list(self.reasons)}
+        out = {"kind": self.kind, "fits": self.fits, "thin": self.thin,
+               "ctx": self.ctx, "width": self.width, "nodes": list(self.nodes),
+               "cuts": list(self.cuts), "est_token_s": self.est_token_s,
+               "est_prefill_s": self.est_prefill_s, "objective": self.objective,
+               "chunk": self.chunk,
+               "placements": [p.to_json() for p in self.placements],
+               "reasons": list(self.reasons)}
+        if self.fit_ctx is not None:
+            out["fit_ctx"] = self.fit_ctx
+        return out
 
 
 def _gb(n: float) -> str:
@@ -272,11 +277,16 @@ class _Pricer:
 
     def __init__(self, costs: LayerCosts, ctx: int, width: int, profile: Profile | None,
                  objective: str = "decode", weight: float = PREFILL_WEIGHT,
-                 chunk: int = CHUNK):
+                 chunk: int = CHUNK, *, weights_only: bool = False,
+                 hold_at_cap: bool = False, overcommit: bool = False):
         from gmlx.serve.mem_preflight import span_tokens
 
         n = costs.n_layers
         self.costs, self.n, self.profile = costs, n, profile
+        self.ctx, self.width = int(ctx), int(width)
+        self.weights_only = weights_only
+        self.hold_at_cap = hold_at_cap
+        self.overcommit = overcommit
         self.weight, self.chunk = float(weight), max(1, int(chunk))
         # A prefill-only profile plans for prefill when objective is prefill;
         # a profile with decode times requires prefill times for every decoded
@@ -331,20 +341,85 @@ class _Pricer:
                 + (c.head_bytes if coordinator else 0))
 
     def kv(self, a: int, b: int) -> int:
+        if self.weights_only or self.ctx <= 0:
+            return 0
         return int(self.k[b] - self.k[a] + self.spread * (b - a) / max(1, self.n))
 
-    def overhead(self, offer: Offer) -> int:
-        ov_fn = self.costs.overhead_for
-        return int(ov_fn(offer)) if ov_fn is not None else int(self.costs.overhead_bytes)
+    def kv_at(self, a: int, b: int, ctx: int) -> int:
+        if ctx <= 0:
+            return 0
+        from gmlx.serve.mem_preflight import span_tokens
 
-    def place(self, offer: Offer, a: int, b: int, coordinator: bool) -> Placement:
-        w, kv = self.weights(a, b, coordinator), self.kv(a, b)
-        ov = self.overhead(offer)
+        total = 0.0
+        for i in range(a, b):
+            total += sum(bpt * span_tokens(win, ctx) for win, bpt in self.costs.kv[i])
+        spread = sum(bpt * span_tokens(win, ctx)
+                     for win, bpt in self.costs.spread_kv) * ((b - a) / max(1, self.n))
+        return int((total + spread) * self.width)
+
+    def overhead(self, offer: Offer, *, ctx: int | None = None,
+                 hold_at_cap: bool | None = None) -> int:
+        if self.weights_only:
+            return 0
+        eff_hold = self.hold_at_cap if hold_at_cap is None else hold_at_cap
+        ov_fn = self.costs.overhead_for
+        if ov_fn is None:
+            return int(self.costs.overhead_bytes)
+        if ctx is None and not eff_hold:
+            return int(ov_fn(offer))
+        try:
+            return int(ov_fn(offer, ctx=ctx, hold_at_cap=eff_hold))
+        except TypeError:
+            return int(ov_fn(offer))
+
+    def place(self, offer: Offer, a: int, b: int, coordinator: bool, *,
+              ctx: int | None = None, hold_at_cap: bool | None = None) -> Placement:
+        w = self.weights(a, b, coordinator)
+        kv = self.kv(a, b) if ctx is None else self.kv_at(a, b, ctx)
+        ov = self.overhead(offer, ctx=ctx, hold_at_cap=hold_at_cap)
         return Placement(offer.name, a, b, w, kv, w + kv + ov,
                          int(offer.room_bytes), offer.estimated)
 
+    def weights_fit(self, offer: Offer, a: int, b: int, coordinator: bool, *,
+                    overcommit: bool | None = None) -> bool:
+        oc = self.overcommit if overcommit is None else overcommit
+        if oc:
+            return True
+        return self.weights(a, b, coordinator) <= int(offer.room_bytes)
+
     def fits(self, offer: Offer, a: int, b: int, coordinator: bool) -> bool:
+        if self.overcommit and self.weights_only:
+            return True
         return self.place(offer, a, b, coordinator).fits
+
+    def fit_ctx_for(self, order: Sequence[Offer], cuts: Sequence[int], *,
+                    overcommit: bool = False) -> int:
+        """Largest context (0..``self.ctx``) that fits every Mac in ``order``,
+        or -1 when weights alone do not fit (unless ``overcommit``)."""
+        bounds = list(zip((0, *cuts), (*cuts, self.n)))
+        if not all(self.weights_fit(o, a, b, j == 0, overcommit=overcommit)
+                   for j, (o, (a, b)) in enumerate(zip(order, bounds))):
+            return -1
+        if all(self.place(o, a, b, j == 0).fits
+               for j, (o, (a, b)) in enumerate(zip(order, bounds))):
+            return self.ctx
+
+        def fits_at(d: int) -> bool:
+            return all(
+                self.place(o, a, b, j == 0, ctx=d, hold_at_cap=True).fits
+                for j, (o, (a, b)) in enumerate(zip(order, bounds))
+            )
+
+        if not fits_at(0):
+            return 0
+        lo, hi = 0, max(0, self.ctx - 1)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fits_at(mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
 
     def _phase(self, order: Sequence[Offer], phase: str):
         """Seconds per layer, per hop and per byte a token crosses the hop
@@ -419,9 +494,9 @@ def _rank(pr: _Pricer, order: Sequence[Offer], cuts: Sequence[int], timed: bool 
 
 
 def _best_cuts(pr: _Pricer, order: Sequence[Offer], legal: Sequence[int], timed: bool = True):
-    """The cuts of ``order`` (coordinator first) that fit, by the least
-    token time when ``timed``, then the most layers early. ``(rank,
-    cuts)`` or None."""
+    """The cuts of ``order`` (coordinator first) that fit, by least weight
+    overflow when overcommitting, then least token time when ``timed``,
+    then the most layers early. ``(rank, cuts)`` or None."""
     k, n = len(order), pr.n
     bnd = [0, *legal, n]
     last = len(bnd) - 1
@@ -438,9 +513,14 @@ def _best_cuts(pr: _Pricer, order: Sequence[Offer], legal: Sequence[int], timed:
         def took(b: int) -> int:
             return 0 if times is None else (b - a) * times[0][j] + pr.hop_cost(times, j, a, b)
 
+        def overflow(b: int) -> int:
+            if not (pr.overcommit and pr.weights_only):
+                return 0
+            return max(0, pr.weights(a, b, j == 0) - int(order[j].room_bytes))
+
         if j == k - 1:
             if pr.fits(order[j], a, n, j == 0):
-                out = (took(n), ())
+                out = (overflow(n), took(n), ())
         else:
             # Leave one boundary for each Mac after this one.
             for y in range(x + 1, last - (k - 2 - j)):
@@ -450,7 +530,7 @@ def _best_cuts(pr: _Pricer, order: Sequence[Offer], legal: Sequence[int], timed:
                 sub = best(j + 1, y)
                 if sub is None:
                     continue
-                cand = (took(b) + sub[0], (-b,) + sub[1])
+                cand = (overflow(b) + sub[0], took(b) + sub[1], (-b,) + sub[2])
                 if out is None or cand < out:
                     out = cand
         memo[key] = out
@@ -459,13 +539,15 @@ def _best_cuts(pr: _Pricer, order: Sequence[Offer], legal: Sequence[int], timed:
     got = best(0, 0)
     if got is None:
         return None
-    t, neg = got
+    _ov, t, neg = got
     return ((0, t) if times is not None else (1, 0)), tuple(-c for c in neg)
 
 
-def _placements(pr: _Pricer, order: Sequence[Offer], cuts: Sequence[int]):
+def _placements(pr: _Pricer, order: Sequence[Offer], cuts: Sequence[int], *,
+                ctx: int | None = None):
     bounds = list(zip((0, *cuts), (*cuts, pr.n)))
-    return tuple(pr.place(o, a, b, j == 0) for j, (o, (a, b)) in enumerate(zip(order, bounds)))
+    return tuple(pr.place(o, a, b, j == 0, ctx=ctx)
+                 for j, (o, (a, b)) in enumerate(zip(order, bounds)))
 
 
 def _est(pr: _Pricer, order, cuts, phase: str = "decode") -> float | None:
@@ -511,9 +593,10 @@ def _orders(pr: _Pricer, me: Offer, peers: Sequence[Offer], r: int, legal: Seque
             p.prefill_fixed_s.get(o.name), pr.rates.get(o.name))
         return int(o.room_bytes), ov_by_name[o.name], o.estimated, t
 
+    skip_room_prune = bool(pr.overcommit and pr.weights_only)
     groups: dict = {}
     for o in peers:
-        if eff(o) >= least_base:
+        if skip_room_prune or eff(o) >= least_base:
             groups.setdefault(same(o), []).append(o)
     kinds = sorted(groups.values(),
                    key=lambda g: (-eff(g[0]), -int(g[0].room_bytes), g[0].name))
@@ -556,7 +639,7 @@ def _orders(pr: _Pricer, me: Offer, peers: Sequence[Offer], r: int, legal: Seque
         need = pr.w[n] - pr.w[a] + pr.kv(a, n) + slots * (base_each - 1)
         left = sorted((eff(g[i]) for g, u in zip(kinds, used) for i in range(u, len(g))),
                       reverse=True)
-        if len(left) < slots or sum(left[:slots]) < need:
+        if not skip_room_prune and (len(left) < slots or sum(left[:slots]) < need):
             return
         # The legal ranges left need as many from the Macs still to place.
         most = sorted((s for s, g, u in zip(spans, kinds, used) for _ in range(u, len(g))),
@@ -584,7 +667,7 @@ def _orders(pr: _Pricer, me: Offer, peers: Sequence[Offer], r: int, legal: Seque
 
 
 def _split_plan(pr: _Pricer, order, cuts, ctx, width, fits, reasons, *, thin=False,
-                timed=True) -> Plan:
+                timed=True, fit_ctx: int | None = None) -> Plan:
     prefill = _est(pr, order, cuts, "prefill") if timed else None
     unrated = [o.name for o in order[1:] if o.name not in pr.rates] \
         if prefill is not None and pr.hop_each else []
@@ -592,9 +675,13 @@ def _split_plan(pr: _Pricer, order, cuts, ctx, width, fits, reasons, *, thin=Fal
         reasons = [*reasons, f"the {pr.profile.source} has no link rate for "
                    f"{', '.join(unrated)}, so a prefill chunk's hop there costs only its "
                    "round trip"]
-    return Plan(KIND_SPLIT, _placements(pr, order, cuts), ctx, width, fits, thin=thin,
-                est_token_s=_est(pr, order, cuts) if timed else None, reasons=tuple(reasons),
-                est_prefill_s=prefill, objective=pr.objective, chunk=pr.chunk)
+    placed_ctx = fit_ctx if (fit_ctx is not None and fit_ctx < ctx) else None
+    return Plan(KIND_SPLIT, _placements(pr, order, cuts, ctx=placed_ctx),
+                ctx, width, fits, thin=thin,
+                est_token_s=_est(pr, order, cuts) if timed else None,
+                reasons=tuple(reasons),
+                est_prefill_s=prefill, objective=pr.objective, chunk=pr.chunk,
+                fit_ctx=fit_ctx)
 
 
 def _chose(pr: _Pricer) -> str:
@@ -617,7 +704,7 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
                ctx: int, width: int = 1, policy: str = "auto", pins: Pins | None = None,
                profile: Profile | None = None, short: str | None = None,
                objective: str = "balanced", prefill_weight: float = PREFILL_WEIGHT,
-               chunk: int = CHUNK) -> Plan:
+               chunk: int = CHUNK, overcommit: bool | None = None) -> Plan:
     """The plan for a model of ``layer_costs`` cut as ``spec`` allows,
     over ``offers`` (this Mac's is the one marked ``local``), with KV for
     ``width`` requests of ``ctx`` tokens. ``policy`` is the model's split
@@ -653,42 +740,53 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
     ctx, width = int(ctx), max(1, int(width))
     if ctx < 1:
         raise ValueError(f"ctx must be >= 1, got {ctx}")
+    if overcommit is None:
+        from gmlx.serve.capacity import overcommit as _overcommit
+
+        overcommit = _overcommit()
     pr = _Pricer(layer_costs, ctx, width, profile, objective, prefill_weight, chunk)
     n = spec.n_layers
     whole = pr.place(me, 0, n, True)
+    whole_weights_fit = whole.weight_bytes <= whole.room_bytes
     at = f"at {ctx} tokens x {width}"
 
-    def local(fits: bool, *why: str) -> Plan:
+    def local(fits: bool, *why: str, fit_ctx: int | None = None) -> Plan:
         return Plan(KIND_LOCAL, (whole,), ctx, width, fits, reasons=tuple(why),
-                    objective=pr.objective, chunk=pr.chunk)
+                    objective=pr.objective, chunk=pr.chunk, fit_ctx=fit_ctx)
 
     if policy == "never":
-        return local(whole.fits, "split: never keeps the model on this Mac")
+        return local(bool(overcommit) or whole_weights_fit,
+                     "split: never keeps the model on this Mac")
     here = f"{'fits' if whole.fits else 'does not fit'} this Mac {at}: needs " \
            f"{_gb(whole.need_bytes)} of {_gb(whole.room_bytes)}"
     if policy == "auto" and short:
         here = f"does not fit this Mac: {short}"
-    elif policy == "auto" and whole.fits:
-        return local(True, here)
+    elif policy == "auto" and whole_weights_fit:
+        if whole.fits:
+            return local(True, here, fit_ctx=ctx)
+        fit_ctx = pr.fit_ctx_for((me,), (), overcommit=bool(overcommit))
+        note = (f"weights fit this Mac ({_gb(whole.weight_bytes)} of "
+                f"{_gb(whole.room_bytes)}), up to {fit_ctx} tokens of {ctx}")
+        return local(True, note, fit_ctx=fit_ctx)
     reasons = [here if policy == "auto" else f"split: always splits it ({here})"]
     if not spec.cuts:
-        return local(whole.fits, *reasons, "this model has no legal cut")
+        return local(whole_weights_fit, *reasons, "this model has no legal cut")
     if not peers:
-        return local(whole.fits, *reasons, "no paired Mac offers room")
+        return local(whole_weights_fit, *reasons, "no paired Mac offers room")
 
     if pins.nodes:
         if len(set(pins.nodes)) != len(pins.nodes):
             seen: set = set()
             dup = next(m for m in pins.nodes if m in seen or seen.add(m))
-            return local(whole.fits, *reasons,
+            return local(whole_weights_fit, *reasons,
                          f"the pinned nodes name {dup} more than once")
         if pins.nodes[0] != me.name:
-            return local(whole.fits, *reasons, f"the pinned nodes start with "
+            return local(whole_weights_fit, *reasons, f"the pinned nodes start with "
                          f"{pins.nodes[0]}, and the first is this Mac, {me.name}")
         by_name = {o.name: o for o in peers}
         missing = [m for m in pins.nodes[1:] if m not in by_name]
         if missing:
-            return local(whole.fits, *reasons, f"pinned {missing[0]} offers no room: it is "
+            return local(whole_weights_fit, *reasons, f"pinned {missing[0]} offers no room: it is "
                          f"not paired or not up")
         orders = [tuple(by_name[m] for m in pins.nodes[1:])]
         reasons.append(f"nodes pinned: {', '.join(pins.nodes)}")
@@ -698,9 +796,9 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
         try:
             split(spec, pins.cuts)
         except ValueError as e:
-            return local(whole.fits, *reasons, f"the pinned cuts: {e}")
+            return local(whole_weights_fit, *reasons, f"the pinned cuts: {e}")
         if pins.nodes and len(pins.cuts) != len(pins.nodes) - 1:
-            return local(whole.fits, *reasons, f"{len(pins.nodes)} pinned nodes take "
+            return local(whole_weights_fit, *reasons, f"{len(pins.nodes)} pinned nodes take "
                          f"{len(pins.nodes) - 1} cuts, and {len(pins.cuts)} are pinned")
         reasons.append(f"cuts pinned: {', '.join(map(str, pins.cuts))}")
     reasons += _room_notes(peers)
@@ -761,11 +859,26 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
                 placed = _placements(pr, full, pins.cuts)
                 if not all(p.fits for p in placed):
                     if orders is not None:     # nodes and cuts both pinned
-                        why = [f"{p.node} needs {_gb(p.need_bytes)} for {_span((p.start, p.end))} "
-                               f"and offers {_gb(p.room_bytes)}" for p in placed if not p.fits]
+                        if all(pr.weights_fit(o, p.start, p.end, j == 0,
+                                              overcommit=bool(overcommit))
+                               for j, (o, p) in enumerate(zip(full, placed))):
+                            fc = pr.fit_ctx_for(full, pins.cuts,
+                                                overcommit=bool(overcommit))
+                            over = any(p.weight_bytes > p.room_bytes for p in placed)
+                            msg = ("GMLX_OVERCOMMIT=1 skipped the weight fit refusal"
+                                   if over else f"weights fit, up to {fc} tokens of {ctx}")
+                            return _split_plan(
+                                pr, full, pins.cuts, ctx, width, True,
+                                reasons + [msg],
+                                fit_ctx=fc)
+                        why = [f"{p.node} needs {_gb(p.weight_bytes)} of weights for "
+                               f"{_span((p.start, p.end))} and offers {_gb(p.room_bytes)}"
+                               for p in placed
+                               if p.weight_bytes > p.room_bytes]
                         return _split_plan(pr, full, pins.cuts, ctx, width, False,
                                            reasons + ["the pinned plan does not fit: "
-                                                      + "; ".join(why)])
+                                                      + "; ".join(why)
+                                                      + " (GMLX_OVERCOMMIT=1 skips this refusal)"])
                     continue
             got = ranked(full, True)
             if got is not None:
@@ -816,11 +929,111 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
                                f"keeps the embedding, the head and {_span((0, c0))}; "
                                f"{peer} holds the rest")
             return _split_plan(pr, full, cuts, ctx, width, True, reasons, thin=thin,
-                               timed=all(timed))
-    reasons += stopped(False)
+                               timed=all(timed), fit_ctx=ctx)
+    # No layout holds the full planned context: if weights fit (or overcommit
+    # is set), split anyway using the bounded order search and pick the
+    # layout allowing the most context.
+    w_pr = _Pricer(layer_costs, ctx, width, profile, objective, prefill_weight,
+                   chunk, weights_only=True, overcommit=bool(overcommit))
+    w_budget = [MAX_ORDERS, MAX_STEPS]
+    w_cut_short: list[int] = []
+    pr_cache: dict[int, _Pricer] = {}
+
+    def w_stopped(found: bool) -> list:
+        at = ([f"{MAX_ORDERS} orders of the paired Macs"] if w_budget[0] <= 0 else []) + \
+            ([f"{MAX_STEPS} partial orders for a split over "
+              f"{', '.join(map(str, w_cut_short))} Macs"] if w_cut_short else [])
+        tail = "the plan is the best of those" if found else "none of those holds it"
+        return [f"the search stopped at {', and at '.join(at)}: {tail}"] if at else []
+
+    def pr_at(d: int) -> _Pricer:
+        got = pr_cache.get(d)
+        if got is None:
+            got = pr_cache[d] = _Pricer(
+                layer_costs, d, width, profile, objective, prefill_weight,
+                chunk, hold_at_cap=True, overcommit=bool(overcommit))
+        return got
+
+    def best_for_order(full, min_fc: int):
+        if pins.cuts:
+            cuts = tuple(pins.cuts)
+            fc = pr.fit_ctx_for(full, cuts, overcommit=bool(overcommit))
+            if fc < 0:
+                return None
+            return fc, cuts
+        w_got = _best_cuts(w_pr, full, spec.cuts, True)
+        if w_got is None:
+            return None
+        probe_d = max(0, min_fc)
+        if _best_cuts(pr_at(probe_d), full, spec.cuts, True) is None:
+            if min_fc > 0:
+                return None
+            return 0, w_got[1]
+        lo, hi = probe_d, max(0, ctx - 1)
+        best_cuts = (_best_cuts(pr_at(lo), full, spec.cuts, True) or w_got)[1]
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            got = _best_cuts(pr_at(mid), full, spec.cuts, True)
+            if got is not None:
+                lo, best_cuts = mid, got[1]
+            else:
+                hi = mid - 1
+        return lo, best_cuts
+
+    w_found = []
+    best_fc = -1
+    for k in counts:
+        if k - 1 > len(spec.cuts):
+            break
+        w_budget[1] = MAX_STEPS
+        w_pool = orders if orders is not None else _orders(
+            w_pr, me, peers, k - 1, pins.cuts or spec.cuts, w_budget,
+            bool(pins.cuts))
+        for order in w_pool:
+            full = (me, *order)
+            got = best_for_order(full, best_fc)
+            if got is None:
+                continue
+            fc, cuts = got
+            if fc > best_fc:
+                best_fc = fc
+            w_found.append((k, order, full, cuts, fc))
+        if w_budget[1] <= 0:
+            w_cut_short.append(k)
+    if w_found:
+        timed_all = all(pr.times(full) is not None for _k, _o, full, _c, _fc in w_found)
+        best_w = None
+        for k, order, full, cuts, fc in w_found:
+            rk = _rank(pr, full, cuts, timed_all)
+            ov = sum(
+                max(0, pr.weights(a, b, j == 0) - int(o.room_bytes))
+                for j, (o, (a, b)) in enumerate(
+                    zip(full, zip((0, *cuts), (*cuts, n)))))
+            thin = thin_ok(order) and tuple(cuts) == (c0,)
+            cand = (-fc, ov, k, rk, 0 if thin else 1,
+                    tuple(-c for c in cuts), tuple(o.name for o in order))
+            if best_w is None or cand < best_w[0]:
+                best_w = (cand, full, cuts, fc, thin)
+        assert best_w is not None
+        _cand, full, cuts, fc, thin = best_w
+        reasons += w_stopped(True)
+        if overcommit and not all(
+                pr.weights_fit(o, a, b, j == 0, overcommit=False)
+                for j, (o, (a, b)) in enumerate(
+                    zip(full, zip((0, *cuts), (*cuts, n))))):
+            reasons.append("GMLX_OVERCOMMIT=1 skipped the weight fit refusal")
+        else:
+            reasons.append(f"weights fit, up to {fc} tokens of {ctx}")
+        if orders is None and not pins.cuts:
+            reasons.append(f"the fewest Macs that hold it: {len(full)}")
+        return _split_plan(pr, full, cuts, ctx, width, True, reasons,
+                           thin=thin, timed=timed_all, fit_ctx=fc)
+    reasons += w_stopped(False)
     rooms = ", ".join(f"{o.name} {_gb(o.room_bytes)}" for o in (me, *peers))
-    return local(whole.fits, *reasons, f"no split over the paired Macs holds it {at} "
-                 f"(rooms: {rooms}; the model needs {_gb(whole.need_bytes)})")
+    return local(whole_weights_fit, *reasons,
+                 f"no split over the paired Macs holds the weights {at} "
+                 f"(rooms: {rooms}, model weights need "
+                 f"{_gb(whole.weight_bytes)}, GMLX_OVERCOMMIT=1 skips this refusal)")
 
 
 # Pricing a GGUF.
@@ -976,11 +1189,18 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
         rows_i = max(1, int(width))
         overhead = capacity._transient_bytes(heads, ctx_i, decl=decl,
                                              kv_fp16=kv_fp16, rows=rows_i,
-                                             scale_dense_rows=True)
+                                             scale_dense_rows=True,
+                                             hold_at_cap=False)
 
-        def _node_overhead(offer: Offer) -> int:
+        def _node_overhead(offer: Offer, *, ctx: int | None = None,
+                           hold_at_cap: bool = False) -> int:
+            eff_ctx = ctx_i if ctx is None else int(ctx)
             if offer.local:
-                return int(overhead)
+                if ctx is None and not hold_at_cap:
+                    return int(overhead)
+                return int(capacity._transient_bytes(
+                    heads, eff_ctx, decl=decl, kv_fp16=kv_fp16, rows=rows_i,
+                    scale_dense_rows=True, hold_at_cap=hold_at_cap))
             # Unknown chip defaults conservatively to non-NAX.
             nax = bool(_chip_nax(offer.chip))
             if offer.ram_bytes > 0:
@@ -990,8 +1210,9 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
                 peer_cap = None
             try:
                 return int(capacity._transient_bytes(
-                    heads, ctx_i, decl=decl, kv_fp16=kv_fp16, rows=rows_i,
-                    cap=peer_cap, nax=nax, scale_dense_rows=True))
+                    heads, eff_ctx, decl=decl, kv_fp16=kv_fp16, rows=rows_i,
+                    cap=peer_cap, nax=nax, scale_dense_rows=True,
+                    hold_at_cap=hold_at_cap))
             except Exception:
                 _log.debug("cluster: per-node overhead estimate failed for %s",
                            offer.name, exc_info=True)
@@ -1019,9 +1240,10 @@ def _top_k(cfg) -> int:
     return _width(text if text is not None else cfg, *_TOP_K)
 
 
-def local_room_bytes() -> int:
+def local_room_bytes(budget_bytes: int | None = None) -> int:
     """What this Mac can hold for one model with nothing else loaded: the
-    serve working budget less the admission reserve. Without Metal, the
+    serve working budget less the admission reserve, capped by
+    ``budget_bytes`` (``server.budget_gb``) when set. Without Metal, the
     budget a Mac of this RAM plans under."""
     from gmlx.serve import capacity
     from gmlx.serve.memory import admit_reserve_bytes
@@ -1033,7 +1255,10 @@ def local_room_bytes() -> int:
     if not ws or budget is None:
         ram = float(ram_bytes())
         ws, budget = capacity.working_set_for_ram(ram), capacity.ram_budget_bytes(ram)
-    return max(0, int(budget - admit_reserve_bytes(ws)))
+    room = max(0, int(budget - admit_reserve_bytes(ws)))
+    if budget_bytes:
+        room = min(room, max(0, int(budget_bytes)))
+    return room
 
 
 # The most bytes a peer's STAT may quote as its room or its RAM.
@@ -1077,7 +1302,8 @@ def peer_offer(name: str, stat: Mapping, node_id: str = "") -> Offer | None:
     if not ram:
         return None
     ram_f = float(ram)
-    room = capacity.ram_budget_bytes(ram_f) - admit_reserve_bytes(capacity.working_set_for_ram(ram_f))
+    ws_peer = capacity.working_set_for_ram(ram_f)
+    room = capacity.ram_budget_bytes(ram_f) - admit_reserve_bytes(ws_peer, tight=False)
     return Offer(name, max(0, int(room)), estimated=True, node_id=node_id, chip=chip,
                  gpu_cores=cores, ram_bytes=ram)
 

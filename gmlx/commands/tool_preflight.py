@@ -103,17 +103,21 @@ def _need_at(weights: float, costs, heads: int | None, ctx: int, *,
     """Bytes a prompt of ``ctx`` tokens needs. ``decl`` and ``kv_fp16``
     price a declared model type's fused transient on the cache the tool
     builds: ``rows`` 0 for one prompt on a plain cache, else the rows of
-    a batch."""
-    from gmlx.gen.prefill_decay import declared_transient_bytes
+    a batch. Uses ``prefill_decay._transient_price`` held at the cap so
+    context binary searches stay monotonic."""
+    from gmlx.gen.prefill_decay import (_transient_price,
+                                        declared_transient_bytes)
     from gmlx.serve.mem_preflight import prompt_kv_bytes
 
     kv = prompt_kv_bytes(costs, ctx)
     transient = 0.0
-    if heads:
+    if heads and ctx > 0:
         transient = declared_transient_bytes(
-            decl, heads, kv_fp16, ctx, rows, None, _SCORE_CHUNK)
+            decl, heads, kv_fp16, ctx, rows, None, _SCORE_CHUNK,
+            hold_at_cap=True)
         if transient is None:
-            transient = heads * _SCORE_CHUNK * (ctx + _SCORE_CHUNK) * 2.0
+            transient = _transient_price(
+                None, int(ctx), int(heads), _SCORE_CHUNK, hold_at_cap=True)
     return weights + kv + transient
 
 

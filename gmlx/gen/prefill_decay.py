@@ -308,10 +308,13 @@ def declared_transient_bytes(decl: TransientDeclaration | None, heads: int,
             return None
         if cap is None:
             cap = _body_cap_bytes()
-        price = _transient_price(p, int(ctx), int(heads), int(base), cap)
+        eff_base = int(base)
+        if p.base_step and eff_base == _STOCK_BASE and "PREFILL_STEP_SIZE" not in os.environ:
+            eff_base = int(p.base_step)
+        price = _transient_price(p, int(ctx), int(heads), eff_base, cap)
         undecayed = (float(p.fixed_bytes) if p.fixed_bytes else
-                     p.heads * _live_rows(int(base), p.rows)
-                     * (int(ctx) + int(base)) * p.bytes_per_elem
+                     p.heads * _live_rows(eff_base, p.rows)
+                     * (int(ctx) + eff_base) * p.bytes_per_elem
                      / p.depth_divisor)
         if hold_at_cap and undecayed > cap:
             price = max(price, float(cap))
@@ -1272,9 +1275,17 @@ def score_transient_bytes(model, prompt_cache, depth: int,
         if not cpu_default_device():
             # A declared model type runs fused on the batch cache the
             # request will get, so the fused price is the price.
+            decl = transient_declaration(model)
+            # Keep a streamed model's adopted step instead of overriding it
+            # with the config declaration's in-RAM base step.
+            adopted = getattr(model, "_gmlx_adopted_prefill_step", None)
+            decl_base = _run_base(
+                model,
+                decl.profile if (decl is not None and not adopted) else None,
+                base_step, rows)
             declared = declared_transient_bytes(
-                transient_declaration(model), heads, runtime_kv_fp16(model),
-                depth, rows, None, _run_base(model, None, base_step, rows))
+                decl, heads, runtime_kv_fp16(model),
+                depth, rows, None, decl_base)
             if declared is not None:
                 return declared
         dense = _transient_price(
@@ -1323,8 +1334,11 @@ def _run_base(model, profile, base: int | None, rows: int = 1) -> int:
 
 def _transient_price(profile: ScoreTransientProfile | None, depth: int,
                      heads: int, base: int,
-                     cap: float | None = None) -> float:
-    """``cap`` is the body score cap, None for this Mac's."""
+                     cap: float | None = None,
+                     *, hold_at_cap: bool = False) -> float:
+    """``cap`` is the body score cap, None for this Mac's.
+    ``hold_at_cap`` keeps the price at ``cap`` once the undecayed base
+    crosses it, so context binary searches never see a drop."""
     if cap is None:
         cap = _body_cap_bytes()
     if profile is not None and profile.fixed_bytes:
@@ -1341,7 +1355,10 @@ def _transient_price(profile: ScoreTransientProfile | None, depth: int,
         return h * _live_rows(s, rows) * (depth + s) * bpe / div
 
     if profile is None or not profile.fused_min_step:
-        return scores(step)
+        price = scores(step)
+        if hold_at_cap and scores(base) > cap:
+            price = max(price, float(cap))
+        return price
     fused = profile.fused_min_step
     held = (float(profile.fused_mask_bytes * step * (depth + step))
             if step >= fused else scores(step))
@@ -1349,7 +1366,10 @@ def _transient_price(profile: ScoreTransientProfile | None, depth: int,
     # the cap, else at most the floor chunk.
     min_step = max(1, env_int("GMLX_PREFILL_MIN_STEP", 256))
     cut = min(scores(fused - 1), max(cap, scores(min_step)))
-    return max(held, cut)
+    price = max(held, cut)
+    if hold_at_cap and float(profile.fused_mask_bytes * base * (depth + base)) > cap:
+        price = max(price, float(cap))
+    return price
 
 
 def _seed_cap_bytes() -> float:
@@ -1599,19 +1619,141 @@ def decayed_for_batch(batch) -> int | None:
     return step
 
 
-def with_decayed_step(batch, fn):
+class PrefillMemoryError(RuntimeError):
+    """A prompt chunk cannot run within measured free memory even at
+    ``GMLX_PREFILL_MIN_STEP``. Carries ``_kq_prefill_fail`` so the tick
+    guard fails only that prompt's row(s) without disturbing other work."""
+
+
+def _chunk_need_bytes(batch, step: int) -> tuple[float, bool]:
+    """``(bytes, measured)`` predicted for the next prompt chunk of
+    ``step`` tokens. Returns measured per-token growth when a previous
+    chunk ran on this batch; otherwise falls back to the score transient
+    estimate (never used alone to fail a prompt)."""
+    per_tok = getattr(batch, "_kq_chunk_bytes_per_tok", None)
+    if per_tok is not None and per_tok > 0:
+        return float(per_tok) * max(1, int(step)), True
+    model = getattr(batch, "model", None)
+    cache = getattr(batch, "prompt_cache", None)
+    if model is None:
+        return 0.0, False
+    profile = resolve_score_profile(model, cache)
+    heads = score_heads(model)
+    depth = kv_depth(cache)
+    est = _transient_price(profile, depth, heads, max(1, int(step)))
+    return float(est), False
+
+
+def _prefill_chunk_guard(batch, step: int) -> int:
+    """Before running a prompt chunk, check real free memory under the
+    governor's ceiling. Evict caches and halve ``step`` down to
+    ``GMLX_PREFILL_MIN_STEP`` when needed. Fail this prompt alone only
+    when real free memory cannot hold the smallest chunk (never on an
+    unmeasured estimate)."""
+    if not step or step <= 0:
+        return step
+    from gmlx.serve import capacity, governor
+
+    head, ws = governor._headroom_and_ws(capacity.margin())
+    if head is None:
+        return step
+    min_step = max(1, env_int("GMLX_PREFILL_MIN_STEP", 256))
+    need, measured = _chunk_need_bytes(batch, step)
+    if head > 0 and need <= head:
+        return step
+    # Real free memory is short for this chunk: evict caches first.
+    governor._evict_registered(1.0)
+    try:
+        mx.clear_cache()
+    except Exception:  # noqa: S110 - cache clear is best-effort
+        pass
+    head2, ws2 = governor._headroom_and_ws(capacity.margin())
+    if head2 is not None:
+        head, ws = head2, ws2
+    if head > 0 and need <= head:
+        return step
+    cur = int(step)
+    while cur > min_step:
+        cur = max(min_step, cur // 2)
+        need, measured = _chunk_need_bytes(batch, cur)
+        if head > 0 and need <= head:
+            return cur
+    # Never fail a prompt solely on an unmeasured estimate when real free
+    # memory is still positive.
+    if head <= 0 or (measured and need > head):
+        ceil_b = governor._ceiling_bytes(ws, capacity.margin()) if ws else 0.0
+        err = PrefillMemoryError(
+            f"prompt stopped mid-prefill: measured free memory "
+            f"{head / 1e9:.2f} GB under the {ceil_b / 1e9:.2f} GB ceiling "
+            f"cannot run a {cur}-token chunk"
+            + (f" (measured chunk need {need / 1e9:.2f} GB)"
+               if measured else "")
+        )
+        err._kq_prefill_broken = list(getattr(batch, "uids", ()) or ())
+        err._kq_prefill_fail = True
+        raise err
+    return cur
+
+
+def _chunk_cache_bytes(batch) -> float | None:
+    from gmlx.cache.kv_cache import cache_nbytes
+
+    cache = getattr(batch, "prompt_cache", None)
+    if cache is None:
+        return None
+    try:
+        return float(cache_nbytes(cache))
+    except Exception:
+        return None
+
+
+def _record_chunk_growth(batch, cols: int, before: float | None) -> None:
+    if before is None or cols <= 0:
+        return
+    after = _chunk_cache_bytes(batch)
+    if after is None:
+        return
+    delta = after - before
+    if delta <= 0:
+        return
+    per_tok = delta / float(cols)
+    prev = getattr(batch, "_kq_chunk_bytes_per_tok", None)
+    batch._kq_chunk_bytes_per_tok = (
+        per_tok if prev is None else 0.7 * float(prev) + 0.3 * per_tok
+    )
+
+
+def with_decayed_step(batch, fn, *, guard: bool = False):
     """Runs ``fn(batch)`` with the batch's step swapped for the decayed one,
     as the decay's prompt_step layer runs the layers under it."""
     base = batch.prefill_step_size
     step = decayed_for_batch(batch)
+    # Honor any retry step cap set after a follower E_NO_ROOM.
+    caps = getattr(batch, "_kq_prefill_step_cap", None)
+    if not (isinstance(caps, int) and caps > 0):
+        from gmlx.serve.tick_guard import prefill_step_cap_for
+
+        caps = prefill_step_cap_for(
+            getattr(batch, "model", None), getattr(batch, "uids", None))
+    if isinstance(caps, int) and caps > 0 and (step is None or caps < step):
+        step = caps
+    if guard and step:
+        step = _prefill_chunk_guard(batch, int(step))
+    before = _chunk_cache_bytes(batch) if guard else None
     if step == base:
-        return fn(batch)
+        out = fn(batch)
+        if guard and isinstance(out, int):
+            _record_chunk_growth(batch, out, before)
+        return out
     # A checkpoint schedule armed inside fn (the MTP body) reads the base,
     # not this chunk's width.
     batch._gmlx_base_step = base
     batch.prefill_step_size = step
     try:
-        return fn(batch)
+        out = fn(batch)
+        if guard and isinstance(out, int):
+            _record_chunk_growth(batch, out, before)
+        return out
     finally:
         batch.prefill_step_size = base
         vars(batch).pop("_gmlx_base_step", None)
@@ -1967,7 +2109,7 @@ def install_prefill_decay() -> bool:
     orig_needs = PromptProcessingBatch.needs_processing
 
     def _decay_prompt_step(self):
-        return with_decayed_step(self, orig_step)
+        return with_decayed_step(self, orig_step, guard=True)
 
     def _decay_needs_processing(self):
         # Inside a swapped prompt_step the step is sized already: sizing it

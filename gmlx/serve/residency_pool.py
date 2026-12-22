@@ -559,23 +559,28 @@ class _PoolCore:
                         if model_kind != SEGMENT_KIND:
                             self._rehome_room(incoming, model_path)
                         body_snap = self._body_bytes
+                        is_seg = model_kind == SEGMENT_KIND
                         reserve = (self._segment_extra(body_bytes=body_snap,
                                                        exclude_tearing=dead_seg)
-                                   if model_kind == SEGMENT_KIND else 0)
+                                   if is_seg else 0)
                         fallback_budget = 0
-                        if not self._budget and reserve > 0:
+                        eff_budget = self._segment_budget() if is_seg else self._budget
+                        if not eff_budget and (
+                                (is_seg and not getattr(self, "_explicit_budget", True))
+                                or reserve > 0):
                             from gmlx.cluster.placement import local_room_bytes
 
                             fallback_budget = local_room_bytes()
                         missing = frozenset(
                             k for k in self._victim_kinds(
                                 incoming, extra=reserve,
-                                fallback_budget=fallback_budget)
+                                fallback_budget=fallback_budget,
+                                segment=is_seg)
                             if not _holds_worker(k))
                         if missing:
                             force = force | missing
                             continue
-                        if model_kind == SEGMENT_KIND:
+                        if is_seg:
                             self._segment_room(
                                 incoming, model_path,
                                 body_bytes=body_snap,
@@ -588,7 +593,8 @@ class _PoolCore:
                                 incoming, model_path=model_path,
                                 streaming=getattr(build_spec, "stream", None) == "experts",
                                 torn=torn, extra=reserve,
-                                fallback_budget=fallback_budget)
+                                fallback_budget=fallback_budget,
+                                segment=is_seg)
                         finally:
                             self._publish()
                         self._hit("room")
@@ -723,8 +729,8 @@ class _PoolCore:
         it. A segment's are its layers' tensors and the KV room its load
         names."""
         if model_kind == SEGMENT_KIND:
-            n = int(build_spec.weight_bytes) + int(build_spec.kv_bytes)
-            return n, n
+            w = int(build_spec.weight_bytes)
+            return w, w
         if model_kind in _WORKER_KINDS:
             # From the headers: a file that is no model of the kind is
             # refused here, before any eviction.
@@ -946,12 +952,10 @@ class _PoolCore:
 
     def local_offer_bytes(self) -> int:
         """The room this Mac offers for its own split coordinator placement:
-        its budget (capped by ``local_room_bytes()``, or ``local_room_bytes()``
-        when unbudgeted) less non-evictable resident bytes (pinned or busy
-        non-segment entries, in-flight builds and drain holds)."""
+        ``local_room_bytes(budget)`` less non-evictable resident bytes (pinned
+        or busy non-segment entries, in-flight builds and drain holds)."""
         from gmlx.cluster.placement import local_room_bytes
 
-        cap = local_room_bytes()
         with self._lock:
             held = (self._resident_bytes() + self._drains_hold()
                     + self._body_bytes + self._tearing + self._incoming
@@ -959,8 +963,9 @@ class _PoolCore:
             for e in self._entries.values():
                 if e.kind == SEGMENT_KIND or (not e.pinned and e.busy == 0):
                     held -= self._entry_bytes(e) - self._ready_of(e)
-            budget = self._budget
-        ceiling = min(int(budget), cap) if budget else cap
+            budget = self._budget if getattr(self, "_explicit_budget", True) else 0
+        ceiling = (local_room_bytes(int(budget)) if budget
+                   else local_room_bytes())
         return max(0, int(ceiling) - max(0, int(held)))
 
     def mark_retained(self, hold) -> None:
@@ -1502,15 +1507,16 @@ class _PoolCore:
 
     def _victim_kinds(self, incoming: int, extra: int = 0, *,
                       existing: bool = False,
-                      fallback_budget: int | None = None) -> frozenset:
+                      fallback_budget: int | None = None,
+                      segment: bool = False) -> frozenset:
         """Under _lock: the worker kinds of the entries
         :meth:`_evict_for_room` would evict to fit ``incoming`` plus
         ``extra``, taking the landed peer snapshots first, then victims
         in its order. Evicts nothing."""
-        cap = self._budget
-        if not cap and extra > 0:
+        cap = self._segment_budget() if segment else self._budget
+        if not cap and (extra > 0 or (segment and not getattr(self, "_explicit_budget", True))):
             if fallback_budget is None:
-                if self._segment_extra() > 0:
+                if (segment and not getattr(self, "_explicit_budget", True)) or self._segment_extra() > 0:
                     from gmlx.cluster.placement import local_room_bytes
 
                     cap = local_room_bytes()
@@ -1522,10 +1528,15 @@ class _PoolCore:
         for e in sorted((e for e in self._entries.values()
                          if not e.pinned and e.busy == 0),
                         key=_victim_order):
-            over = (bool(cap) and held + incoming + extra > cap) or (
-                self._over_capacity(incoming + extra, held, count,
-                                    existing=existing)
-            )
+            if segment:
+                over = (bool(cap) and held + incoming + extra > cap) or (
+                    not existing and self._max is not None and count >= self._max
+                )
+            else:
+                over = (bool(cap) and held + incoming + extra > cap) or (
+                    self._over_capacity(incoming + extra, held, count,
+                                        existing=existing)
+                )
             if not over:
                 break
             if e.is_image:
@@ -1539,7 +1550,8 @@ class _PoolCore:
                         strict: bool = False, extra: int = 0,
                         kind: str | None = None,
                         existing: bool = False,
-                        fallback_budget: int | None = None) -> bool:
+                        fallback_budget: int | None = None,
+                        segment: bool = False) -> bool:
         """Under _lock: take the landed peer snapshots, then LRU idle
         unpinned entries out of the pool, into ``torn``, until ``incoming``
         more bytes fit. The caller tears them down after _lock drops, under
@@ -1588,10 +1600,10 @@ class _PoolCore:
                           v.footprint / 1e9, v.model_path)
                 self._detach(v, torn)
             return True
-        cap = self._budget
-        if not cap and extra > 0:
+        cap = self._segment_budget() if segment else self._budget
+        if not cap and (extra > 0 or (segment and not getattr(self, "_explicit_budget", True))):
             if fallback_budget is None:
-                if self._segment_extra() > 0:
+                if (segment and not getattr(self, "_explicit_budget", True)) or self._segment_extra() > 0:
                     # When budget_gb is 0 and a segment load carries reserve,
                     # drain, or pending body/tearing holds, evict idle models
                     # and snapshots against local_room_bytes() to match
@@ -1619,6 +1631,9 @@ class _PoolCore:
         def _over_room() -> bool:
             if cap and self._resident_bytes() + incoming + extra > cap:
                 return True
+            if segment:
+                return (not existing and self._max is not None
+                        and len(self._entries) >= self._max)
             return self._over_capacity(incoming + extra, existing=existing)
 
         while self._entries and _over_room():

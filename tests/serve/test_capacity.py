@@ -60,8 +60,9 @@ def test_working_set_for_ram_and_the_reserve(monkeypatch):
     assert cap.working_set_for_ram(64 * GiB) == pytest.approx(64 * GiB * 3 / 4)
     assert cap.working_set_for_ram(128 * GiB) == pytest.approx(128 * GiB * 3 / 4)
     for ram in (16 * GiB, 128 * GiB):
+        ws_ram = cap.working_set_for_ram(ram)
         assert cap.ram_budget_bytes(ram) == pytest.approx(min(
-            cap.working_set_for_ram(ram) * (1 - cap.margin()),
+            ws_ram * (1 - cap.margin(ws_ram, ram, wired_mb=0)),
             ram - cap.reserve_bytes(ram)))
     assert cap.reserve_bytes(8 * GiB) == 2e9
     assert cap.reserve_bytes(16 * GiB) == 2e9
@@ -72,18 +73,16 @@ def test_working_set_for_ram_and_the_reserve(monkeypatch):
 
 
 def _ceiling_before(ws: float, mem: float) -> float:
-    """The serve ceiling as gmlx computed it before the memory wired
-    outside the server counted (the ceiling_bytes of the release before):
-    the working set less the margin, never closer to RAM than the
-    reserve."""
-    return min(ws * (1.0 - cap.margin()), mem - cap.reserve_bytes(mem))
+    """The serve ceiling for a box of ``ws`` and ``mem`` without outside wired."""
+    return min(ws * (1.0 - cap.margin(ws, mem)), mem - cap.reserve_bytes(mem))
 
 
-def _a_mac(monkeypatch, mem: float, ws: float) -> None:
+def _a_mac(monkeypatch, mem: float, ws: float, *, wired_mb: int = 0) -> None:
     import mlx.core as mx
 
     monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
     monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
+    monkeypatch.setattr(cap, "wired_limit_mb", lambda: wired_mb)
     monkeypatch.setattr(mx, "device_info", lambda: {
         "max_recommended_working_set_size": ws, "memory_size": mem})
 
@@ -108,8 +107,8 @@ def test_a_stock_mac_plans_under_the_ceiling_it_had(monkeypatch, gib):
     ws = cap.working_set_for_ram(mem)
     _a_mac(monkeypatch, mem, ws)
     before = _ceiling_before(ws, mem)
-    edge = (mem - cap.reserve_bytes(mem) - ws * (1.0 - cap.margin())) / mem
-    assert edge == pytest.approx(_STOCK_EDGES[gib], abs=5e-4)
+    edge = (mem - cap.reserve_bytes(mem) - ws * (1.0 - cap.margin(ws, mem, wired_mb=0))) / mem
+    assert edge == pytest.approx({16: 0.2169, 24: 0.2333, 32: 0.2333, 64: 0.15, 128: 0.15}[gib], abs=5e-4)
     for share in (0.0, 0.10, edge - 1e-3, edge + 1e-3, 0.5):
         monkeypatch.setattr(cap, "_OUTSIDE_WIRED", share * mem)
         assert cap.wired_cap_bytes() == pytest.approx(before)
@@ -248,7 +247,9 @@ def test_table_math_and_monotone_frontier(rig):
                                                 (2, 4, 8, 16, 32)))
     d1 = ctx[1]
     kv = d1 * BPT
-    tr = 8 * 2048 * (d1 + 2048) * 2.0
+    from gmlx.gen.prefill_decay import _transient_price
+
+    tr = _transient_price(None, d1, 8, 2048, hold_at_cap=True)
     assert 10.0 * GB + kv + tr + 1.0 * GB <= t["budget_bytes"]
     assert t["max_width_at_depth"][4096] >= 1
     assert t["trained_ctx"] == 65536
@@ -270,8 +271,8 @@ def test_max_buffer_ceiling_binds(rig):
 
     path = rig(weights_gb=1.0, ws_gb=100.0, max_buffer_gb=0.1)
     t = cap.derive_table(path)
-    # transient bound: 8 heads x d x 2d x 2 <= buffer for d < step
-    assert t["max_ctx"][1] == 1767
+    # transient bound: _transient_price(None, d, 8, 2048) <= 0.1 GB
+    assert t["max_ctx"][1] == 1003
 
 
 def test_kv_env_prices_the_table(rig, monkeypatch):

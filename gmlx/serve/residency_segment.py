@@ -76,7 +76,7 @@ from contextvars import ContextVar
 from gmlx.cluster import memory as cluster_memory
 from gmlx.cluster.memory import ANY
 
-from .residency_types import (SEGMENT_KIND, SegmentNoRoom, _WORKER_ORDER,
+from .residency_types import (SEGMENT_KIND, SegmentNoRoom,
                               _Drained, _DrainWait, _Entry, _log,
                               _victim_order, rehoming_load)
 
@@ -936,8 +936,11 @@ class _Segments:
 
                 if cap_applies():
                     head = head + landed_in_cache()
+        seg_budget = self._segment_budget()
         fallback_budget = 0
-        if not self._budget and head is None and nbytes > 0:
+        if not seg_budget and (
+                not getattr(self, "_explicit_budget", True)
+                or (head is None and nbytes > 0)):
             from gmlx.cluster.placement import local_room_bytes
 
             fallback_budget = local_room_bytes()
@@ -954,10 +957,10 @@ class _Segments:
             reserve = self._segment_reserve()
             held = (self._resident_bytes() + self._drains_hold()
                     + self._body_bytes + self._tearing + self._incoming)
-            eff_budget = max(0, self._budget - reserve) if self._budget else (
+            eff_budget = max(0, seg_budget - reserve) if seg_budget else (
                 max(0, fallback_budget - reserve) if fallback_budget else 0)
             budget_short = (held + nbytes - eff_budget) if (
-                self._budget or fallback_budget) else 0
+                seg_budget or fallback_budget) else 0
             head_short = 0
             head_room = 0
             if head is not None and nbytes > 0:
@@ -1357,10 +1360,15 @@ class _Segments:
                     count -= 1
             if self._max is not None and count >= self._max:
                 return 0
-            budget = self._budget
+            budget = self._segment_budget()
             reserve = self._segment_reserve()
         ceiling = min(int(budget), cap) if budget else cap
         return max(0, int(ceiling) - reserve - max(0, int(held)))
+
+    def _segment_budget(self) -> int:
+        """Explicit budget for segment placement, or 0 when using the
+        multi-model default (so segments see ``local_room_bytes()``)."""
+        return int(self._budget) if getattr(self, "_explicit_budget", True) else 0
 
     def _segment_extra(self, *, body_bytes: int | None = None,
                        exclude_tearing: int = 0) -> int:
@@ -1375,8 +1383,9 @@ class _Segments:
                                fallback_budget: int = 0, *,
                                existing: bool = False) -> bool:
         reserve = self._segment_reserve()
-        if self._budget:
-            if held + incoming + reserve > self._budget:
+        seg_budget = self._segment_budget()
+        if seg_budget:
+            if held + incoming + reserve > seg_budget:
                 return True
         elif fallback_budget > 0 and held + incoming + reserve > fallback_budget:
             return True
@@ -1400,9 +1409,11 @@ class _Segments:
         body = self._body_bytes if body_bytes is None else body_bytes
         tearing = max(0, self._tearing - exclude_tearing)
         extra = reserve + drains + body + tearing + self._incoming
+        seg_budget = self._segment_budget()
         if fallback_budget is None:
             fallback_budget = 0
-            if not self._budget and extra > 0:
+            if not seg_budget and (
+                    not getattr(self, "_explicit_budget", True) or extra > 0):
                 from gmlx.cluster.placement import local_room_bytes
 
                 fallback_budget = local_room_bytes()
@@ -1421,12 +1432,16 @@ class _Segments:
         if not self._segment_over_capacity(incoming, held, count,
                                            fallback_budget, existing=existing):
             return
-        if self._budget:
+        from .capacity import overcommit
+
+        if overcommit():
+            return
+        if seg_budget:
             if reserve:
-                bound = (f"the {max(0, self._budget - reserve) / 1e9:.1f} GB cluster budget "
-                         f"({self._budget / 1e9:.1f} GB less {reserve / 1e9:.1f} GB reserved)")
+                bound = (f"the {max(0, seg_budget - reserve) / 1e9:.1f} GB cluster budget "
+                         f"({seg_budget / 1e9:.1f} GB less {reserve / 1e9:.1f} GB reserved)")
             else:
-                bound = f"the {self._budget / 1e9:.1f} GB budget"
+                bound = f"the {seg_budget / 1e9:.1f} GB budget"
         elif fallback_budget:
             bound = f"the {max(0, fallback_budget - reserve) / 1e9:.1f} GB cluster budget"
         else:
@@ -1455,11 +1470,9 @@ class _Segments:
     def segment_kv_bytes(self, entry: _Entry, kv_bytes: int, *,
                          shared: bool = False) -> None:
         """Adjust a kept segment's booked ``kv_bytes`` when a LOAD reuses it.
-        Growing checks pool budget and live headroom (evicting idle entries
-        first) and raises SegmentNoRoom when it does not fit; shrinking runs
-        only when no other link shares or is attaching to the segment."""
-        from .residency_workers import _holds_worker
-
+        Never refuses on an estimate; runtime allocation and
+        ``SegmentHost._admit`` enforce real memory bounds. Shrinking runs only
+        when no other link shares or is attaching to the segment."""
         def _is_shared() -> bool:
             return bool(shared) or (
                 int(getattr(entry.segment, "links", 0)) + int(entry.attaching)
@@ -1474,132 +1487,10 @@ class _Segments:
                                     "Mac's own")
             spec = entry.segment.spec
             target = max(int(spec.kv_bytes), kv_bytes) if _is_shared() else kv_bytes
-            delta = target - int(spec.kv_bytes)
-            if delta == 0:
-                return
-            if delta < 0:
-                spec.kv_bytes = target
-                entry.footprint = int(spec.weight_bytes) + target
-                self._publish()
-                return
-            # Hold entry busy across eviction so it cannot evict itself.
-            entry.busy += 1
+            spec.kv_bytes = target
+            entry.footprint = int(spec.weight_bytes)
             self._publish()
-        try:
-            force: frozenset = frozenset()
-            for _attempt in range(len(_WORKER_ORDER) + 1):
-                with self._lock:
-                    if not self._in_pool(entry) or entry.segment is None:
-                        raise SegmentNoRoom("the segment left this Mac's pool")
-                    if entry.draining:
-                        raise SegmentNoRoom("the segment drains for a load of "
-                                            "this Mac's own")
-                    spec = entry.segment.spec
-                    target = (max(int(spec.kv_bytes), kv_bytes)
-                              if _is_shared() else kv_bytes)
-                    delta = target - int(spec.kv_bytes)
-                    if delta <= 0:
-                        return
-                    reserve_est = self._segment_extra()
-                with self._worker_for(SEGMENT_KIND, incoming=delta,
-                                      force=force, extra=reserve_est), \
-                        self._build_lock:
-                    torn: list = []
-                    released: list = []
-                    booked = False
-                    try:
-                        try:
-                            with self._lock:
-                                if not self._in_pool(entry) or entry.segment is None:
-                                    raise SegmentNoRoom(
-                                        "the segment left this Mac's pool")
-                                if entry.draining:
-                                    raise SegmentNoRoom(
-                                        "the segment drains for a load of this "
-                                        "Mac's own")
-                                spec = entry.segment.spec
-                                target = (max(int(spec.kv_bytes), kv_bytes)
-                                          if _is_shared() else kv_bytes)
-                                delta = target - int(spec.kv_bytes)
-                                if delta <= 0:
-                                    return
-                                body_snap = self._body_bytes
-                                reserve = self._segment_extra(body_bytes=body_snap)
-                                fallback_budget = 0
-                                if not self._budget and reserve > 0:
-                                    from gmlx.cluster.placement import local_room_bytes
-
-                                    fallback_budget = local_room_bytes()
-                                missing = frozenset(
-                                    k for k in self._victim_kinds(
-                                        delta, extra=reserve, existing=True,
-                                        fallback_budget=fallback_budget)
-                                    if not _holds_worker(k))
-                                if missing:
-                                    force = force | missing
-                                    continue
-                                self._segment_room(
-                                    delta, entry.model_path,
-                                    existing=True, body_bytes=body_snap,
-                                    fallback_budget=fallback_budget)
-                                if not self._evict_for_room(
-                                        delta, torn=torn, extra=reserve,
-                                        existing=True,
-                                        fallback_budget=fallback_budget):
-                                    raise SegmentNoRoom(
-                                        f"the layers of "
-                                        f"{os.path.basename(str(entry.model_path))} "
-                                        f"could not free {delta / 1e9:.1f} GB of "
-                                        "additional KV room")
-                                # Reserve delta across teardown + _gate so
-                                # concurrent snapshots/uploads cannot take it.
-                                self._building = delta
-                                self._building_key = None
-                                self._loading = os.path.basename(
-                                    str(entry.model_path))
-                                booked = True
-                                self._publish()
-                        finally:
-                            try:
-                                self._teardown_all(torn, released)
-                            finally:
-                                self._release_images(released)
-                        try:
-                            self._gate(delta, entry.model_path)
-                        except RuntimeError as e:
-                            raise SegmentNoRoom(str(e)) from e
-                        with self._lock:
-                            if not self._in_pool(entry) or entry.segment is None:
-                                raise SegmentNoRoom(
-                                    "the segment left this Mac's pool")
-                            if entry.draining:
-                                raise SegmentNoRoom(
-                                    "the segment drains for a load of this "
-                                    "Mac's own")
-                            spec = entry.segment.spec
-                            target = (max(int(spec.kv_bytes), kv_bytes)
-                                      if _is_shared() else kv_bytes)
-                            if target > int(spec.kv_bytes):
-                                spec.kv_bytes = target
-                                entry.footprint = int(spec.weight_bytes) + target
-                            self._building = 0
-                            self._building_key = None
-                            self._loading = None
-                            booked = False
-                            self._publish()
-                        return
-                    finally:
-                        if booked:
-                            with self._lock:
-                                self._building = 0
-                                self._building_key = None
-                                self._loading = None
-                                self._publish()
-            raise SegmentNoRoom(
-                f"the layers of {os.path.basename(str(entry.model_path))} "
-                "could not reserve worker slots for additional KV room")
-        finally:
-            self.release(entry)
+        return
 
     def _build_segment(self, cache_key, model_path, footprint, *, ttl=None,
                        build_spec=None) -> _Entry:
