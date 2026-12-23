@@ -871,14 +871,16 @@ both counts. A split Gemma 4
 trunk refuses a caller mask, token types, hidden-state and
 shared-KV captures, and `logits_to_keep`.
 
-The wide adapters run trunks whose residual is `hc_mult` streams from
-the embedding to the head: deepseek_v4, deepseek_v41, hy_v4,
-hy_v4_flash and glm5_next. Their spec has `hidden_rank` 4, so the
+The wide adapters run trunks whose residual is several streams from the
+embedding to the head: deepseek_v4, deepseek_v41, hy_v4, hy_v4_flash
+and glm5_next (`hc_mult` streams) and nemochonk (three float32 streams,
+`hyper_connection_count`). Their spec has `hidden_rank` 4, so the
 hidden state crosses as `[B, L, hc, D]`. The head of deepseek_v4, hy_v4
-and hy_v4_flash reads the `output_hc_*` collapse tensors; glm5_next's
-takes the streams' mean. A layer may hand its last expand to the next
-layer to fold into its first collapse; a segment applies it before the
-cut, with the same bits. hy_v4_flash's coordinator runs the head's mix
+and hy_v4_flash reads the `output_hc_*` collapse tensors, glm5_next's
+takes the streams' mean, and nemochonk's reads `hc_head_read.weight`
+(kept on the coordinator via `head_tensors` and `head_modules`). A layer
+may hand its last expand to the next layer to fold into its first
+collapse; a segment applies it before the cut, with the same bits. hy_v4_flash's coordinator runs the head's mix
 and the final norm as the trunk's `expand_head` does after its last
 expand: where its kernels apply, in the head's collapse kernel with the
 norm in its rounding (`_flash_head`). Where the last segment's last FFN
@@ -905,9 +907,11 @@ layer; each segment reads its own engram layers' rows from the n-gram
 table and then holds the next chunk's, as the whole model does. The
 others cut at any layer. A split Hy4 or Hy4-flash trunk refuses image
 positions, a split DeepSeek-V4 trunk refuses image spans and layer
-captures, and a split GLM-5 Next trunk refuses the delta-state
-rollback. deepseek_v4, glm5_next and hy_v4 caches have no batch form,
-so the engine prefills their rows one at a time and merges them.
+captures, a split GLM-5 Next trunk refuses the delta-state rollback,
+and a split NemoChonk trunk refuses recurrent verify states, layer
+captures and tree verify. deepseek_v4, glm5_next, hy_v4 and nemochonk
+caches have no batch form, so the engine prefills their rows one at a
+time and merges them.
 hy_v4_flash requests decode in one batch, each row at its own position.
 A segment's sliding layers read the rows' positions off its first full
 layer, as the whole model does, and a segment of sliding layers alone is
@@ -925,6 +929,13 @@ runs fewer rows in the layers after the last source, and runs every
 row: its prefill, caches and later steps equal the whole model's with
 the tail off, and differ from the armed whole's by rounding. A split
 DeepSeek-V4.1 trunk refuses image positions.
+
+nemochonk carries its three streams in float32 across cuts regardless
+of activation dtype, cuts at any layer, and lets the coordinator sit at
+any position. Each segment infers its activation dtype from its live
+layers (including the `_act_dtype` tag `cast_fp32_norm_outputs` sets
+under `GMLX_NORM_DTYPE=fp32`), so normal forwards send no carry. Only
+when the embedding disagrees does `act_dtype` travel out as one int32.
 
 A split is meant to be refused at its LOAD, before any request runs:
 the adapter's check of the trunk class (the Qwen3.5 vision trunk, an
@@ -1893,9 +1904,10 @@ prices a split coordinator's capacity table.
   (`_Pricer.wire(a, b) * chunk / rate`; no rate, no such charge, and a
   reason names the peers without one). `LayerCosts.hop` is the
   adapter's `HopWire` (`SegmentAdapter.hop_wire`, which `model_spec`
-  sets on the spec at this Mac's activation dtype): the hidden state
-  (`hidden_dims`, times `hc_mult` on a wide residual) each way, and the
-  carry by the hop's layers (`carry_wire`): Gemma 4's per-layer inputs
+  sets on the spec at this Mac's activation dtype, or float32 for
+  NemoChonk's three residual streams): the hidden state (`hidden_dims`,
+  times the stream count on a wide residual) each way, and the carry by
+  the hop's layers (`carry_wire`): Gemma 4's per-layer inputs
   of its range out, Kimi-K3's bank entries made before it out and in
   it back, the token ids out (DeepSeek-V4), the ids and n-gram row ids
   out and `pre_mix` each way (DeepSeek-V4.1), the key picks (HY4, whose

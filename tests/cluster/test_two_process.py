@@ -210,6 +210,171 @@ def deepseek4_gguf(tmp_path_factory):
     return str(path)
 
 
+_NEMOCHONK_LAYERS = 6
+_NEMOCHONK_LONG = [(i * 37 + 11) % 300 for i in range(2300)]
+
+
+def _mint_nemochonk(path):
+    """A quantized Q8_0 NemoChonk GGUF (D=256, 6 trunk layers + blk.6 MTP):
+    dense GDP, attention-only GDP, attention-only Sparse MQA, MoE GDP,
+    MoE Sparse MQA and MoE GDP, with indexer top_k=512 so long prompts
+    exercise the sparse attention path through the real loader."""
+    from gguf import GGUFWriter, GGMLQuantizationType, quants
+    from mlx.utils import tree_flatten
+    from tokenizers import pre_tokenizers
+
+    from gmlx.load import remap
+    from gmlx.load.config_synth import synthesize_config
+    from gmlx.load.loader import build_model
+    from test_config_synth import _nemochonk_meta
+
+    toks = ["<s>", "</s>", "<pad>", *sorted(pre_tokenizers.ByteLevel.alphabet()), "He", "wo"]
+    toks += [f"zz{i}" for i in range(320 - len(toks))]
+    arch = "nemochonk"
+    dim = 256
+    n_layers = _NEMOCHONK_LAYERS
+    meta = {k: v for k, v in _nemochonk_meta().items() if not k.startswith("tokenizer.")}
+    meta.update({
+        f"{arch}.vocab_size": len(toks),
+        f"{arch}.embedding_length": dim,
+        f"{arch}.block_count": n_layers + 1,
+        f"{arch}.feed_forward_length": [512, 0, 0, 0, 0, 0, 0],
+        f"{arch}.attention.head_count_kv": [0, 0, 1, 0, 1, 0, 1],
+        f"{arch}.expert_feed_forward_length": [0, 0, 0, 96, 96, 96, 96],
+        f"{arch}.attention.key_length": 32,
+        f"{arch}.attention.value_length": 32,
+        f"{arch}.attention.indexer.key_length": 128,
+        f"{arch}.attention.indexer.head_count": 4,
+        f"{arch}.attention.indexer.top_k": 512,
+        f"{arch}.moe_latent_size": 64,
+        f"{arch}.ssm.state_size": 16,
+        f"{arch}.ssm.inner_size": 64,
+    })
+    cfg = synthesize_config(
+        meta,
+        tensor_shapes={
+            "output.weight": [dim, len(toks)],
+            "blk.0.attn_k.weight": [dim, 3 * 2 * 16],
+            f"blk.{n_layers}.ffn_pre_exp_norm.weight": [dim],
+        },
+    )
+    mx.random.seed(3)
+    model, _ = build_model(cfg)
+    rules = []
+    for pat, target, _how in remap.ARCH_PRIORITY_OVERRIDES["NEMOCHONK"]:
+        if not target:
+            continue
+        name = pat.pattern[1:-1].replace(r"(\d+)", "{bid}").replace(r"(?:\.weight)?", "")
+        name = (
+            name.replace("(?:attn_q_b|wq_b)", "attn_q_b")
+            .replace("(?:attn_k|wk)", "attn_k")
+            .replace("\\.", ".")
+        )
+        rules.append((
+            re.compile(re.escape(target).replace(r"\{bid\}", r"(?P<bid>\d+)") + "$"),
+            name,
+        ))
+    w = GGUFWriter(path, arch)
+    for k, v in meta.items():
+        if k == "general.architecture":
+            continue
+        add = (w.add_bool if isinstance(v, bool) else w.add_uint32 if isinstance(v, int)
+               else w.add_float32 if isinstance(v, float)
+               else w.add_string if isinstance(v, str) else w.add_array)
+        add(k, v)
+    w.add_string("tokenizer.ggml.model", "gpt2")
+    w.add_string("tokenizer.ggml.pre", "qwen2")
+    w.add_array("tokenizer.ggml.tokens", toks)
+    w.add_array("tokenizer.ggml.merges", ["H e", "w o"])
+    w.add_array("tokenizer.ggml.token_type", [3, 3, 3] + [1] * (len(toks) - 3))
+    w.add_uint32("tokenizer.ggml.bos_token_id", 0)
+    w.add_uint32("tokenizer.ggml.eos_token_id", 1)
+    qt = GGMLQuantizationType.Q8_0
+
+    def put(name, arr):
+        if (arr.ndim >= 2 and arr.shape[-1] % 32 == 0
+                and ".hc_" not in name and "conv1d" not in name):
+            w.add_tensor(name, quants.quantize(arr, qt), raw_dtype=qt)
+        else:
+            w.add_tensor(name, arr)
+
+    for k, v in tree_flatten(model.parameters()):
+        if not mx.any(v).item():
+            v = mx.random.normal(v.shape) * 0.02
+        elif ".hc." in k or k.endswith("hc_head_read"):
+            v = v + mx.random.normal(v.shape) * 0.05
+        name = next(x.format(**m.groupdict()) for rx, x in rules if (m := rx.match(k)))
+        arr = np.array(v).astype(np.float32)
+        if "conv1d" in name:
+            arr = arr[..., 0]
+        put(name, arr)
+        # MTP block at blk.{n_layers} shares layer 4's shape (Sparse MQA + MoE).
+        if k.startswith("model.layers.4."):
+            put(name.replace("blk.4.", f"blk.{n_layers}."), arr)
+    rng = np.random.default_rng(1)
+    for x, shape in (
+        ("eh_proj", (dim, 2 * dim)),
+        ("enorm", (dim,)),
+        ("hnorm", (dim,)),
+        ("shared_head_norm", (dim,)),
+    ):
+        put(f"blk.{n_layers}.nextn.{x}.weight", rng.normal(size=shape).astype(np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+@pytest.fixture(scope="module")
+def nemochonk_gguf(tmp_path_factory):
+    import process_state
+
+    path = tmp_path_factory.mktemp("two-nemo") / "tiny.gguf"
+    state = process_state.capture()
+    try:
+        _mint_nemochonk(str(path))
+    finally:
+        process_state.hold(state)
+        process_state.restore(state)
+    return str(path)
+
+
+def _long_nemochonk_row(model):
+    """Chunked prefill past indexer_top_k=512, decode steps, a second chunk
+    and a final decode."""
+    c = model.make_cache()
+    outs = []
+    for a in range(0, len(_NEMOCHONK_LONG), 512):
+        outs.append(_step(model, [_NEMOCHONK_LONG[a:a + 512]], c))
+    for tok in (11, 19, 40, 7, 8):
+        outs.append(_step(model, [[tok]], c))
+    outs.append(_step(model, [_NEMOCHONK_LONG[:130]], c))
+    outs.append(_step(model, [[3]], c))
+    return outs
+
+
+@pytest.fixture(scope="module")
+def nemochonk_whole_ref(nemochonk_gguf):
+    """Whole-model reference outputs for the minted NemoChonk GGUF, computed
+    once for the module."""
+    import process_state
+
+    state = process_state.capture()
+    try:
+        whole, _, _ = load_model(nemochonk_gguf)
+        ref = (
+            whole.args,
+            _long_nemochonk_row(whole),
+            merged_rows(whole, _step),
+            _restored(whole),
+        )
+        del whole
+    finally:
+        process_state.hold(state)
+        process_state.restore(state)
+    return ref
+
+
 @pytest.fixture(scope="module")
 def qwen35_gguf(tmp_path_factory):
     path = tmp_path_factory.mktemp("two-q35") / "tiny.gguf"
@@ -297,8 +462,9 @@ def _restored(model):
     assert man.store_exact_cache(prompt, snap)
     restored, n = man.lookup_exact_cache(prompt + [11])
     assert n == len(prompt)
-    if isinstance(caches[-1], RemoteSegmentCache):
-        assert restored[-1].handle not in (None, caches[-1].handle, snap[-1].handle)
+    for c, r, s in zip(caches, restored, snap):
+        if isinstance(c, RemoteSegmentCache):
+            assert r.handle not in (None, c.handle, s.handle)
     for tok in (11, 19, 40):
         outs.append(_step(model, [[tok]], restored))
     return outs
@@ -307,7 +473,9 @@ def _restored(model):
 def _same(want, got, what):
     assert len(want) == len(got), what
     for i, (u, v) in enumerate(zip(want, got)):
-        assert u.shape == v.shape and mx.array_equal(u, v), f"{what} step {i}"
+        assert u.shape == v.shape and u.dtype == v.dtype and mx.array_equal(u, v), (
+            f"{what} step {i}"
+        )
 
 
 def test_a_follower_in_its_own_process_runs_a_hybrid_split_as_the_whole_model(
@@ -372,6 +540,84 @@ def test_a_follower_in_its_own_process_runs_a_wide_residual_split_as_the_whole_m
         _same(_one_row(whole), _one_row(split.owner), "one row")
         _same(merged_rows(whole, _step), merged_rows(split.owner, _step), "three rows")
         _same(_restored(whole), _restored(split.owner), "restored")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(30)
+        proc.stdout.close()
+        proc.stdin.close()
+        if alpha is not None:
+            alpha.close()
+
+
+_NEMOCHONK_CASES = (
+    [((c,), ("alpha", "beta")) for c in range(1, _NEMOCHONK_LAYERS)]
+    + [((2,), ("beta", "alpha")), ((4,), ("beta", "alpha"))]
+)
+
+
+@pytest.mark.parametrize(
+    "cuts,nodes",
+    _NEMOCHONK_CASES,
+    ids=[f"{n[0]}-cut{c[0]}" for c, n in _NEMOCHONK_CASES],
+)
+def test_a_nemochonk_gguf_split_matches_the_whole_model_across_cuts_and_coordinator_positions(
+        make_node, nemochonk_gguf, nemochonk_whole_ref, cuts, nodes):
+    """A quantized Q8_0 NemoChonk GGUF (with an MTP block that splits skip)
+    loaded across two nodes matches the whole model bit for bit at every cut
+    and with coordinator first or last: chunked sparse prefill past top_k=512,
+    merged multi-row decode, and exact prefix restore."""
+    from helpers import _real_apple_gpu
+    from gmlx.models.nemochonk import model as nm
+
+    whole_args, want_long, want_merged, want_restored = nemochonk_whole_ref
+    if _real_apple_gpu():
+        assert nm._sparse_prefill_ready(whole_args)
+    a, b = make_node("alpha"), make_node("beta")
+    pair_both(a, b)
+    folder = os.path.dirname(nemochonk_gguf)
+    alpha, beta = Mac(a, [folder]), Mac(b, [folder])
+    try:
+        split = alpha.acquire(
+            nemochonk_gguf,
+            Spec(cluster=ModelClusterCfg(split="always", cuts=cuts, nodes=nodes)),
+        ).split
+        assert split is not None
+        assert split.plan.nodes == nodes and split.plan.cuts == cuts
+        assert type(split.trunk).__name__ == "NemochonkModel"
+        assert split.spec.n_layers == _NEMOCHONK_LAYERS
+        assert split.spec.hidden_rank == 4
+        _same(want_long, _long_nemochonk_row(split.owner), "long row")
+        _same(want_merged, merged_rows(split.owner, _step), "merged rows")
+        _same(want_restored, _restored(split.owner), "restored")
+    finally:
+        alpha.close()
+        beta.close()
+
+
+def test_a_follower_in_its_own_process_runs_a_nemochonk_gguf_split_as_the_whole_model(
+        make_node, nemochonk_gguf, nemochonk_whole_ref, tmp_path):
+    """Quantized Q8_0 NemoChonk GGUF across two OS processes: layers 2-6 on
+    the child follower, verifying 3-stream fp32 hops, merged rows and exact
+    prefix restore."""
+    _, _, want_merged, want_restored = nemochonk_whole_ref
+    path = nemochonk_gguf
+    folder = os.path.dirname(path)
+    a, b = make_node("alpha"), make_node("beta")
+    pair_both(a, b)
+    b.listener.stop()
+    b.listener = None
+    proc, port = _child(tmp_path, b.home, folder, "0")
+    alpha = None
+    try:
+        a.home.update_address(a.home.find("beta").node_id, LOOPBACK, port)
+        alpha = Mac(a, [folder])
+        split = alpha.acquire(path, Spec(cluster=ALWAYS)).split
+        assert split is not None and split.plan.nodes == ("alpha", "beta")
+        assert type(split.trunk).__name__ == "NemochonkModel"
+        assert split.spec.hidden_rank == 4 and split.spec.carry_roles == ("act_dtype",)
+        _same(want_merged, merged_rows(split.owner, _step), "merged rows")
+        _same(want_restored, _restored(split.owner), "restored")
     finally:
         if proc.poll() is None:
             proc.kill()
