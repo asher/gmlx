@@ -685,6 +685,31 @@ Every Mac in a cluster must run the same versions of `gmlx`,
 - For development builds with identical versions but different source
   files, set `GMLX_CLUSTER_ALLOW_SKEW=1` on both Macs to link anyway.
 
+### A large MoE model streams from disk instead of splitting
+
+`gmlx init`, `gmlx pull` and `gmlx sync-models` automatically add
+`stream: experts` to any MoE model larger than one Mac's memory budget,
+and entries with `stream:` stay local and never split.
+
+- Open `~/.config/gmlx/gmlx.yaml` and delete the `stream: experts` line
+  under that model.
+- Reload or restart the server (`POST /v1/reload` or `gmlx restart`),
+  then check `gmlx cluster plan <model>`.
+
+### `no split over the paired Macs holds the weights`
+
+The combined memory offered by your paired Macs is smaller than the
+model's weights.
+
+- Check `gmlx cluster status` to make sure every paired Mac's server is
+  up and that idle models are not locked in RAM with `pin: true`.
+- If the gap is small, raise macOS's GPU memory limit
+  (`iogpu.wired_limit_mb`) on one or both Macs as described in
+  [The GPU memory limit](memory.md#the-gpu-memory-limit).
+- As a last resort, setting `GMLX_OVERCOMMIT=1` on a Mac bypasses its
+  weight-fit check. Loading past physical RAM can trigger heavy swap or
+  freeze macOS.
+
 ### `drain to make room; retry when they are unloaded` (503)
 
 Another Mac's split model holds layers in this Mac's memory while its
@@ -756,6 +781,7 @@ Paths under `~/.cache` and `~/.local/share` follow `XDG_CACHE_HOME` and
 | `~/.cache/gmlx/talk/` | The wake-word and voice-activity models of `gmlx talk`. |
 | `~/.cache/huggingface/` | The files that `hf:` references resolve from. |
 | `~/.local/share/gmlx/chats/` | Saved chat sessions. |
+| `~/.local/share/gmlx/cluster/` | Cluster identity (`node.json`), pairing keys (`peers.json`) and saved split profiles (`profiles/`). |
 | `~/.local/share/gmlx/assistant-memory.db` | The assistant's memory, with an `assistant-<id>.db` beside it for each served assistant. |
 | `~/Library/Application Support/gmlx/` | The menu bar app bundle. |
 | `~/Library/LaunchAgents/com.gmlx.*.plist` | Login items from `gmlx service install`. |

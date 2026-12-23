@@ -1,8 +1,8 @@
 # Tuning and monitoring a cluster
 
-This page covers planning, benchmarking, pinning and observing a split
-model across paired Macs. Start with [Clusters](cluster.md) to pair two
-Macs and run your first split.
+This page covers planning, benchmarking, locking placements and
+observing a split model across paired Macs. Start with
+[Clusters](cluster.md) to pair two Macs and run your first split.
 
 Cluster mode is experimental. See [Clusters](cluster.md) for current
 hardware testing status.
@@ -38,28 +38,52 @@ A model that fits on this Mac stays here unless you pass `--nodes` or
 4. Coordinator position earlier in layer order, then the most layers
    early.
 
-Either Mac can handle requests, whichever allowed layer range it runs.
+Either Mac can coordinate (handle requests), whichever allowed layer
+range it runs. For example, a larger Mac (`studio`) can coordinate and
+run the later layers while a smaller Mac (`laptop`) runs the early
+layers:
+
+```text
+/models/Big-Model-Q4_K_M.gguf: llama, 80 layers, legal cuts 1-79
+plan at 32768 tokens x 1: split over 2 Macs
+  laptop           layers 0-39      weights 24.0 GB, KV 1.4 GB, needs 25.8 GB of 30.0 GB
+  studio           layers 40-79     weights 24.0 GB, KV 1.4 GB, needs 26.2 GB of 40.0 GB (requests, embed/head)
+why:
+  - does not fit this Mac at 32768 tokens x 1: needs 51.6 GB of 40.0 GB
+  - the fewest Macs that hold it: 2
+  - studio handles requests on layers 40-79
+  - no profile covers these Macs: the most layers early
+```
+
 Models such as Qwen3-VL and Qwen3-Omni keep layer 0 on the coordinator
-for their deepstack features, and HY4-Flash keeps at least one
+for their early vision features, and HY4-Flash keeps at least one
 full-attention layer on the coordinator.
 
-`cluster.ctx` (or `--ctx`) sets what the plan aims for and is not a
-requirement. When the weights fit on every Mac in a split but the full
-context does not, the planner chooses the layout that allows the most
-context and prints how many tokens fit. KV cache memory is priced at
-that context for one request at a time (or `--width`). A paired Mac
-whose server is stopped
-is left out of the plan as down. When a reachable listener reports RAM
-without `offer_bytes` (for example a waiting `gmlx cluster pair`), the
-plan estimates room from its RAM and marks the line `(estimated)`. A
-paired Mac makes room by unloading idle models, leaving models marked
-[`pin: true`](config.md#modelspin) loaded.
+[`models.<id>.cluster.ctx`](config.md#modelsclusterctx) (or `--ctx`)
+sets what the plan aims for and is not a hard refusal limit. When the
+weights fit on every Mac in a split but the full context does not, the
+planner chooses the layout that allows the most context and prints
+`(fits up to N tokens)`. KV cache memory is priced at that context for
+one request at a time (or `--width`). A paired Mac whose server is
+stopped is left out of the plan as down. When a reachable listener
+reports RAM without offered memory (for example a waiting
+`gmlx cluster pair`), the plan estimates room from its RAM and marks the
+line `(estimated)`. A paired Mac makes room by unloading idle models,
+leaving models locked in RAM with [`pin: true`](config.md#modelspin)
+loaded.
 
 ## Tune a split
 
+Chip estimates plus automatic learning (`cluster.learn: true`) pick good
+cuts for most setups without running a benchmark. Use
+`gmlx cluster bench` when you want measured cuts ahead of time, or want
+to compare specific cuts or prefill chunk sizes.
+
 `gmlx cluster bench` times a split model on the running server by
-pinning each arm, reloading, running one warm request and then the
-timed requests:
+pinning each candidate cut, reloading the model, running one warm
+request and then the timed requests. A default cut sweep reloads the
+model up to 6 times (the planner's cut plus up to 5 others), which takes
+several minutes on 100+ GB models:
 
 ```sh
 gmlx cluster bench big --save-profile
@@ -67,13 +91,13 @@ gmlx cluster bench big --cuts 30 --cuts 40 --out bench.json
 gmlx cluster bench big --sweep prefill-step --steps 512,1024,2048
 ```
 
-Run it while nothing else uses the model. Each pin waits up to
+Run it while nothing else uses the model. Each candidate waits up to
 `--restore-wait` seconds (default 120) for active requests to finish,
-and stops without overwriting if another client changes the pin mid-run.
-When the bench finishes, it restores the prior pin (or prints the
-command to restore it and exits with status 1). Run the server with
-`--ignore-eos` if you want every timed request to generate the full
-`--max-tokens`.
+and stops without overwriting if another client changes the split pin
+mid-run. When the bench finishes, it restores the prior split pin (or
+prints the command to restore it and exits with status 1). Run the
+server with `--ignore-eos` if you want every timed request to generate
+the full `--max-tokens`.
 
 ### Profiles and learning
 
@@ -85,38 +109,56 @@ Profiles key on GGUF contents, so renaming a file keeps its profile.
   skipped it.
 - If a profile covers only some Macs in a split, the planner fills in
   untimed Macs from chip estimates scaled to the timed ones.
-- Served traffic also updates profiles when a split closes or re-homes.
-  Bench arms are excluded from automatic learning.
+- Served traffic also updates profiles when a split closes or reloads
+  whole on one Mac (re-homes). Bench runs are excluded from automatic
+  learning.
 - Set [`cluster.learn`](config.md#clusterlearn) to `false` and remove
   the file under `profiles/` to plan without learned timings.
 - [`cluster.optimize`](config.md#clusteroptimize) picks whether cuts
   favor `decode` (token speed), `prefill` (prompt speed) or `balanced`
   (default).
-- Set `transport` under a peer's entry in
-  [`cluster.peers`](config.md#clusterpeers) to choose how this Mac
-  reaches that peer.
 
-Pins and `cluster: never` override profiles.
+Cluster placement pins and `cluster: never` override profiles.
 
 ## Pin a split
 
-Use `POST /v1/cluster/pin` (behind your API key when configured) to pin
-a model's Macs, cuts or both until the server stops:
+Cluster placement pinning locks which Macs and cuts a split uses (this
+is separate from residency [`pin: true`](config.md#modelspin), which
+keeps a model loaded in RAM).
 
-```json
-{"model": "big", "nodes": ["laptop", "studio"], "cuts": [40]}
+For a permanent placement across restarts, set `nodes` and `cuts` under
+[`models.<id>.cluster`](config.md#modelscluster) in
+`~/.config/gmlx/gmlx.yaml`:
+
+```yaml
+models:
+  big:
+    path: Big-Model-Q4_K_M.gguf
+    cluster:
+      nodes: [laptop, studio]
+      cuts: [40]
+```
+
+For a temporary pin until the server stops, call `POST /v1/cluster/pin`
+(add `-H "Authorization: Bearer <key>"` when `server.api_key` is set):
+
+```sh
+curl -X POST http://127.0.0.1:8080/v1/cluster/pin \
+  -H "Content-Type: application/json" \
+  -d '{"model": "big", "nodes": ["laptop", "studio"], "cuts": [40]}'
 ```
 
 - A pinned model splits on its next load as under `cluster: always`.
 - If no request is using the model, the route unloads it right away.
   Otherwise it answers `"busy": true` and keeps the current split until
   it unloads.
-- Send neither `nodes` nor `cuts` to clear the pin.
+- Send neither `nodes` nor `cuts` (for example `{"model": "big"}`) to
+  clear the temporary pin.
 - A model with `cluster: never` refuses pins.
 - Illegal cuts return 400 with the legal range. Settings that keep a
   model on one Mac (such as `stream:`) return 409 naming the setting.
-- A model kept with [`POST /v1/keep`](api.md) stays kept when the pin
-  reloads it.
+- A model kept with [`POST /v1/keep`](api.md#endpoints) stays kept when
+  the pin reloads it.
 
 ## Watch a split
 
@@ -142,14 +184,14 @@ and p95):
 | Field | Measures |
 |-------|----------|
 | `local_us` | This Mac's layers before the hop |
-| `serialize_us` | Packing the hidden state into request tensors |
+| `serialize_us` | Packing layer activations into request tensors |
 | `rtt_us` | Total request round trip |
 | `follower_queue_us` | Wait on the follower's segment thread |
 | `follower_compute_us` | Time running the follower's layers |
 | `wire_us` | Round trip minus the follower's request-to-reply time |
-| `deserialize_us` | Unpacking reply tensors into the hidden state |
+| `deserialize_us` | Unpacking reply tensors into layer activations |
 | `bytes_out`, `bytes_in` | Tensor bytes sent and received |
-| `tokens` | Tokens in the hidden state sent |
+| `tokens` | Tokens in the activations sent |
 
 The `cluster` section of [`/v1/metrics`](capacity.md#live-metrics)
 exposes the same numbers (Prometheus exports them as `gmlx_cluster_*`).

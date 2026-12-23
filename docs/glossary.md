@@ -40,10 +40,22 @@ mix codecs, and `gmlx validate` lists them.
 The context is everything in the model's input, in tokens: the conversation,
 pasted files and the reply so far. Depth is how many tokens it holds now.
 
+## Coordinator and follower
+
+In a [cluster](cluster.md), the coordinator is the Mac that receives
+your requests and holds the model's embedding and output head. Each
+paired Mac holding other layers for that split is a follower.
+
 ## Custom agent
 
 A program of your own, defined under `launch.agents`, that `gmlx launch`
 runs in a container. See [Custom agents](launch-agents.md).
+
+## Cut and segment
+
+In a [cluster](cluster.md), a segment is the contiguous slice of model
+layers held by one Mac, and a cut is the layer index where one Mac's
+segment ends and the next Mac's segment starts.
 
 ## DFlash
 
@@ -251,6 +263,12 @@ of using a wake phrase.
 A compressed version of a model. The GGUF name suffix, such as `Q4_K_M`,
 `IQ2_M`, `Q8_0` or `MXFP4`, gives the type. Fewer bits per weight make a
 smaller file that loses more quality.
+
+## Re-home
+
+Reloading a temporarily split model whole on one Mac after it sits idle
+for [`cluster.rehome_idle_s`](config.md#clusterrehome_idle_s) seconds
+and fits in memory again. See [Clusters](cluster.md#when-a-model-splits).
 
 ## Resident
 

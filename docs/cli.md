@@ -1465,30 +1465,26 @@ gmlx cluster bench big --save-profile
 gmlx cluster push big --to studio
 ```
 
-`pair` without a code prints a code, offers this Mac on the Thunderbolt
-bridge and waits ten minutes for the other Mac. With the code, it finds the
-waiting Mac on the bridge, proves that both sides hold the code and stores
-a key on both Macs. Where discovery finds nothing, pass the address that the
-first Mac printed. When the cluster port on this Mac is in use, `pair`
-hands its code to the process that holds it, says so in one line, offers
-this Mac at that process's port and prints the address to pass, and waits
-on the port itself once that process exits. A gmlx server or
-another `gmlx cluster pair` there takes the pairing. `pair` does not
-check that the holder is gmlx: if another program holds the port,
-nothing takes the code, so press Ctrl-C and run `pair` again with
-`--port`. Up to 4 codes wait on one Mac at once. A server started before
-this Mac's first pairing runs with its cluster off, so after the first
-pairing `pair` names each background or service server on this Mac with
-the `gmlx restart --port N` (with `--host H` for a server bound to
-another address) that starts its cluster, or the `launchctl kickstart -k`
-command for a `--headless` service. A server whose cluster runs, or is
-off for another reason such as its config or `GMLX_CLUSTER=0`, is not named. A `gmlx serve` in a terminal writes
-no runfile, so one line always says to stop it and start it again.
-Where the gmlx menu bar app is on disk, `pair` also gives it the Local
-Network keys, which macOS reads at the menu bar's next start
-([Clusters](cluster.md#quick-start)).
-A Mac does not pair with itself, nor two Macs that hold one copied
-`node.json`; each Mac keeps the other under a name other than its own.
+`pair` without a code prints a ten-character code, offers this Mac on
+the Thunderbolt bridge and waits ten minutes for the other Mac. With the
+code, it finds the waiting Mac on the bridge, verifies both sides hold
+the code and stores pairing keys on both Macs.
+
+- If discovery finds nothing, pass `--host` and `--port` from the first
+  Mac's output. Up to 4 codes can wait on one Mac at once.
+- When this Mac's cluster port is already held (for example by a running
+  `gmlx serve` or another `gmlx cluster pair`), `pair` hands its code to
+  that listener and waits on the port itself if that process exits. If
+  an unrelated program holds the port, press Ctrl-C and run `pair` again
+  with `--port`.
+- A server started before this Mac's first pairing stays in single-Mac
+  mode, so `pair` prints the exact restart command (`gmlx restart` for
+  background servers, `launchctl kickstart -k` for a `--headless`
+  service, or stop and start for a foreground terminal server).
+- Where the gmlx menu bar app is on disk, `pair` adds the macOS Local
+  Network keys for its next start ([Clusters](cluster.md#quick-start)).
+- A Mac never pairs with itself or with another Mac sharing a copied
+  `node.json`, and each Mac stores peers under distinct names.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -1499,14 +1495,12 @@ A Mac does not pair with itself, nor two Macs that hold one copied
 | `--config FILE` | The first default location | Read the cluster block from this config. |
 
 `status` prints this Mac's name, whether the cluster is on and why, the
-Thunderbolt bridge and its addresses, the part files of pushes to this
-Mac that did not finish, with their sizes, and for each paired Mac
-whether it answers, with its round trip, chip, RAM and gmlx version. A
-paired Mac answers only while a gmlx process there holds the cluster
-port. When a peer is paired and the gmlx server on this Mac runs with
-its cluster off, as one started before the first pairing and not
-restarted since does, `status` says so with the server's reason and,
-where a restart starts its cluster, the command `pair` names for it.
+Thunderbolt bridge and its addresses, active splits, unfinished push
+part files with their sizes, and each paired Mac's reachability, round
+trip, chip, RAM and gmlx version. A paired Mac answers only while a gmlx
+process there holds the cluster port. When a peer is paired and the gmlx
+server on this Mac runs with its cluster off, `status` reports the
+reason and prints the restart command that starts its cluster.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -1635,6 +1629,7 @@ These verbs also use other codes:
 | `status` | 0 when a server is running, 3 when none is. |
 | `restart` | 1 when a file the server needs is gone or its config does not load. The old server keeps running. |
 | `comfyui` | 1 for no ComfyUI, a `--comfyui-dir` that is not one, one too old, a `status` problem or no install, or a settings file that is not a JSON object. 2 for several. |
+| `cluster` | 1 on a failed action, missing file in `push --verify-only`, or unrecovered `bench` pin or profile. 130 on Ctrl-C during `pair`, `bench` or `push`. |
 | `list` | 2 when no config was found or it failed to load. |
 | `run` | 1 when the model fails to load or to generate, 2 when a flag, id or file is wrong and nothing has loaded yet, 130 when interrupted. |
 | `validate` | 0 when the file will load or the quants are listed, 1 when it will not load, 2 when the reference cannot be read. |
