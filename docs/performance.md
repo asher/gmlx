@@ -33,7 +33,7 @@ or exact output.
 | Feature | What it gains | What it costs | Page |
 |---------|---------------|---------------|------|
 | A uniform K-quant file | It decodes faster than a mixed file of the same model. | It can take more memory than a mixed low-bit build. | [Choosing a quant for speed](#choosing-a-quant-for-speed) |
-| A planar INT8 GGUF | About 25% faster long-context prefill at 8-bit precision on M5 and later GPUs. | Specific to gmlx and mlx-kquant, and 3 to 5% slower on batched decode than `Q8_0`. | [Planar INT8 GGUFs](planar-int8.md) |
+| A planar INT8 GGUF | About 25% faster long-context prefill at 8-bit precision on M5 and later GPUs. | Specific to gmlx and mlx-kquant, and about 4% slower on 16-stream batched decode than `Q8_0`. | [Planar INT8 GGUFs](planar-int8.md) |
 | Speculative decoding | The model decodes faster with the same output. | The drafter takes memory, and the gain shrinks with many streams. | [Speculative decoding](speculative-decoding.md) |
 | The prompt cache | The server skips prefill for the start of a prompt that it has seen before. | The entries take memory or SSD space. | [Prompt cache](prompt-cache.md) |
 | Batched serving and admission pacing | Several clients get more total throughput, and streams stay steady while a long prompt arrives. | A new request starts a little later. | [Concurrent requests](concurrency.md) |
@@ -118,10 +118,11 @@ python -m mlx_kquant.convert_int8 model-Q8_0.gguf model-Planar-I8.gguf
 The file loads zero-copy in gmlx and feeds native INT8 neural-accelerator
 kernels during prefill and speculative verification, at a slightly smaller
 footprint than `Q8_0`. On Qwen4-35B-A3B served on an M5 Ultra, planar INT8
-(`--group-size 0`, 54.0 GiB) reached 13.3K tok/s at 64K cold prefill and
-12.8K tok/s at 128K, compared to 10.5K and 10.2K tok/s on `Q8_0` (55.9 GiB).
-On batched decode, planar INT8 was 3 to 5% slower than `Q8_0`, and `UD-Q4_K_S`
-(31.8 GiB) reached 977 tok/s settled across 16 streams at 1K context. For
+(`--group-size 0`, 54.0 GiB) reached 13.2K tok/s at 64K cold prefill and
+12.7K tok/s at 128K, compared to 10.5K and 10.2K tok/s on `Q8_0` (55.9 GiB).
+On batched decode, planar INT8 was about 4% slower than `Q8_0` on 16 streams
+(within 1.5% at 8 streams), and `UD-Q4_K_S`
+(31.8 GiB) reached 970 tok/s settled across 16 streams at 1K context. For
 mixed checkpoints that store dense and attention layers in `BF16` beside
 low-bit routed experts (such as NemoChonk Nano-95B `MXFP4`), `--keep-codecs
 mxfp4` converts only the float layers to planar INT8 and keeps the experts

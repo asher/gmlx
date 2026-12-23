@@ -2,7 +2,7 @@ name: gate
 
 # Sets the gate/gpu commit status of a pull request from the GPU gate
 # results that scripts/gate.py records on a Mac and pushes to origin as
-# refs/gmlx-gate/<tree>/<run>. test.yml calls it when its test legs end.
+# refs/gmlx-gate/<tree>/<run>. test.yml calls it on pull requests.
 # Pushing results alone starts no workflow, so after a push of results
 # that comes later, or for a pull request from a fork, refresh the status
 # with:
@@ -10,7 +10,7 @@ name: gate
 #   gh workflow run gate.yml -f pr=<number>
 #
 # The results come from this repository's refs, never a fork's, and the
-# decision is scripts/gate.py decide, which docs/internals/testing.md
+# decision is scripts/gate.py decide, which docs/internals/ci.md
 # describes. The job only reads the pull request's commits with git. Never
 # check out or run its code here.
 

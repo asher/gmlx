@@ -831,9 +831,8 @@ class CandidateSelector(nn.Module):
             edges = mx.tanh(edges / cap) * cap
         return cands, first, edges
 
-    def _parts(self, hidden, logits, anchor, skip):
-        """Candidates [L, k], their logits, the projected hidden [L, r] and
-        the successor rows [L, k, r] and anchor predecessor row [1, r]."""
+    def _cands_hp(self, hidden, logits, skip):
+        """Candidates [L, k], their logits, and the projected hidden [L, r]."""
         k = self.top_k
         if _LATTICE_TOPK and logits.shape[-1] >= topk.HIER_MIN_V:
             # Same ids as the flat argpartition but for ties at the k-th
@@ -847,6 +846,12 @@ class CandidateSelector(nn.Module):
             lo, hi = skip
             cands = cols + (cols >= lo).astype(cols.dtype) * (hi - lo)
         hp = self.hidden_projection(hidden).astype(unary.dtype)
+        return cands, unary, hp
+
+    def _parts(self, hidden, logits, anchor, skip):
+        """Candidates [L, k], their logits, the projected hidden [L, r] and
+        the successor rows [L, k, r] and anchor predecessor row [1, r]."""
+        cands, unary, hp = self._cands_hp(hidden, logits, skip)
         succ = self.successor_codebook(cands).astype(unary.dtype)          # [L, k, r]
         pred0 = self.predecessor_codebook(anchor.reshape(1)).astype(unary.dtype)
         return cands, unary, hp, succ, pred0
@@ -914,11 +919,24 @@ class CandidateSelector(nn.Module):
         temp, top_k, top_p, min_p = proposal if sample else (1.0, 0, 0.0, 0.0)
         if sample and not temp > 0.0:
             return None
-        cands, unary, hp, succ, pred0 = self._parts(hidden, logits, anchor, skip)
-        rank = int(hp.shape[-1])
-        if rank > _LWALK_MAX_RANK:
-            return None
-        preds = self.predecessor_codebook(cands[:-1]).astype(unary.dtype)  # [L-1, k, r]
+        if env_bool("GMLX_DFLASH_SEL_OPT", True):
+            cands, unary, hp = self._cands_hp(hidden, logits, skip)
+            rank = int(hp.shape[-1])
+            if rank > _LWALK_MAX_RANK:
+                return None
+            succ = _sel_cb_rows(self.successor_codebook, cands, unary.dtype)
+            p_ids = mx.concatenate(
+                [anchor.reshape(1).astype(cands.dtype), cands[:-1].reshape(-1)],
+                axis=0)
+            p_all = _sel_cb_rows(self.predecessor_codebook, p_ids, unary.dtype)
+            pred0 = p_all[:1]
+            preds = p_all[1:].reshape(L - 1, k, rank)
+        else:
+            cands, unary, hp, succ, pred0 = self._parts(hidden, logits, anchor, skip)
+            rank = int(hp.shape[-1])
+            if rank > _LWALK_MAX_RANK:
+                return None
+            preds = self.predecessor_codebook(cands[:-1]).astype(unary.dtype)  # [L-1, k, r]
         par = mx.array([temp, top_p, min_p,
                         math.log(floor) if floor > 0 else -math.inf,
                         self.score_cap], dtype=mx.float32)
@@ -1123,6 +1141,25 @@ _LWALK_TG = 256
 _LWALK_MAX_RANK = 4096
 _walk_kerns = None
 _lwalk_kerns = None
+
+
+def _sel_cb_rows(cb, idx: mx.array, fallback_dtype):
+    """Gather codebook rows keeping KQuantEmbedding's native float16 decode
+    dtype (avoiding float16 -> bfloat16 copy before the walk kernel)."""
+    if (
+        hasattr(cb, "kquant_type")
+        and hasattr(cb, "decode_dtype")
+        and not hasattr(cb, "lora_a")
+    ):
+        if cb.decode_dtype() is None:
+            import mlx_kquant as kq
+
+            gathered = cb["weight"][idx]
+            flat = gathered.reshape(-1, gathered.shape[-1])
+            deq = kq.dequantize(
+                flat, cb["scales"], cb.kquant_type, dtype=mx.float16)
+            return deq.reshape(*gathered.shape[:-1], cb.dims)
+    return cb(idx).astype(fallback_dtype)
 
 
 def _lattice_walk_kernels():

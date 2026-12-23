@@ -541,3 +541,76 @@ def test_a_handout_before_the_rollback_keeps_its_rows(monkeypatch):
     for a, tl, want in held:
         assert np.array_equal(
             np.array(a[..., :tl, :].astype(mx.float32)), want)
+
+
+@pytest.mark.parametrize("dense", [False, True], ids=["sparse", "dense"])
+@pytest.mark.parametrize("pend_in", [False, True], ids=["plain_in", "pend_in"])
+@pytest.mark.parametrize("pend_out", [False, True], ids=["plain_out", "pend_out"])
+@pytest.mark.parametrize("kq_fold", [False, True], ids=["no_fold", "kq_fold"])
+def test_whole_and_dense_pending_input_and_output(
+    monkeypatch, dense, pend_in, pend_out, kq_fold
+):
+    """Whole-layer attention records (both sparse and dense depth) accept a
+    _Pending input and emit a _Pending output with the bits of the resolved
+    call, on both record creation and replay."""
+    import copy
+
+    monkeypatch.setenv("GMLX_Q4_KV_TAIL", "256")
+    monkeypatch.setattr(q4, "_VERIFY_FUSED", True)
+    monkeypatch.setattr(q4, "_FUSED_WHOLE", True)
+    kq.env_cache(True)
+    lm, args = _lm(mx.bfloat16, quant=True)
+    prompt = 700 if dense else PROMPT
+    mx.random.seed(19)
+    cache = lm.make_cache()
+    mx.eval(lm(mx.random.randint(0, args.vocab_size, (1, prompt)),
+               cache=cache).logits)
+    # One decode step opens the tail buffers that dense_state expects.
+    mx.eval(lm(mx.random.randint(0, args.vocab_size, (1, 1)),
+               cache=cache).logits)
+    att_idx, layer = next(
+        (i, la) for i, la in enumerate(lm.model.layers) if not la.is_linear)
+    c0 = cache[att_idx]
+    assert type(c0) is q4.QSAKVCache
+    L, D = 4, args.hidden_size
+    h_raw = mx.random.normal((1, L, 4, D)).astype(mx.float32) * 0.1
+    p_out = mx.random.normal((1, L, D)).astype(mx.bfloat16) * 0.1
+    p_inj = mx.random.normal((1, L, 4)).astype(mx.float32) * 0.1
+    mx.eval(h_raw, p_out, p_inj)
+    resolved_in = h_raw + p_out[:, :, None, :].astype(mx.float32) * p_inj[..., None]
+    mx.eval(resolved_in)
+
+    def run_once(fn_cache, table, h_arg, pend, kq_fold):
+        if dense:
+            return q4._fused_qsa_whole_dense(
+                layer, h_arg, fn_cache, table, pend=pend, kq_fold=kq_fold)
+        return q4._fused_qsa_whole(
+            layer, h_arg, fn_cache, None, None, table, pend=pend, kq_fold=kq_fold)
+
+    c_ref = copy.deepcopy(c0)
+    t_ref: dict = {}
+    assert run_once(c_ref, t_ref, resolved_in, False, False) is None
+    ref_rec = run_once(c_ref, t_ref, resolved_in, False, False)
+    assert ref_rec is not None and not isinstance(ref_rec, q4._Pending)
+    mx.eval(ref_rec)
+
+    c_test = copy.deepcopy(c0)
+    t_test: dict = {}
+    h_arg = q4._Pending(h_raw, p_out, p_inj) if pend_in else resolved_in
+    # First call registers the layout, second records, third replays.
+    assert run_once(c_test, t_test, h_arg, pend_out, kq_fold) is None
+    out_build = run_once(c_test, t_test, h_arg, pend_out, kq_fold)
+    assert out_build is not None
+    assert isinstance(out_build, q4._Pending) is pend_out
+    got_build = out_build.resolve() if isinstance(out_build, q4._Pending) else out_build
+    mx.eval(got_build)
+    assert mx.array_equal(got_build, ref_rec)
+    recs = [v for v in t_test.values() if isinstance(v, tuple) and v[2] == "whole"]
+    assert len(recs) == 1 and recs[0][1] is pend_out
+    c_replay = copy.deepcopy(c0)
+    out_replay = run_once(c_replay, t_test, h_arg, pend_out, kq_fold)
+    assert out_replay is not None
+    assert isinstance(out_replay, q4._Pending) is pend_out
+    got_rep = out_replay.resolve() if isinstance(out_replay, q4._Pending) else out_replay
+    mx.eval(got_rep)
+    assert mx.array_equal(got_rep, got_build)

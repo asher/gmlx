@@ -6227,17 +6227,19 @@ def _fused_ple_verify(layer, ple, h, emb, cache):
     return out, conv_input
 
 
-def _whole_key(h_shape, h_dtype, c, L: int) -> tuple:
+def _whole_key(h_shape, h_dtype, c, L: int, fold_tag=0) -> tuple:
     # one row: its core follows the decode lever, and where it gathers,
     # its tail rows are a shape of the gather
-    return ("whole", h_shape, h_dtype, c._kb.shape, c._kb.dtype,
+    base = ("whole", h_shape, h_dtype, c._kb.shape, c._kb.dtype,
             c._vb.shape, c._ib.shape, c._nbb,
             ((c.offset + 1) % c.ratio, _qsa_rows_decode()) if L == 1 else 0)
+    return base if fold_tag == 0 else base + (fold_tag,)
 
 
-def _whole_d_key(h_shape, h_dtype, c, cap: int) -> tuple:
-    return ("whole-d", h_shape, h_dtype, c._kb.shape, c._kb.dtype,
+def _whole_d_key(h_shape, h_dtype, c, cap: int, fold_tag=0) -> tuple:
+    base = ("whole-d", h_shape, h_dtype, c._kb.shape, c._kb.dtype,
             c._vb.shape, c._kt.shape, c._it.shape, cap)
+    return base if fold_tag == 0 else base + (fold_tag,)
 
 
 def _bound_prepare(model, cache, h, vb) -> None:
@@ -6266,16 +6268,17 @@ def _bound_prepare(model, cache, h, vb) -> None:
         if hin is None:
             continue
         h_shape = (h.shape[0], L) + hin[0]
+        ftag = hin[2]
         W.cut_base(c)
         st = W.state(layer.self_attn, c, L)
         if st is not None:
-            if type(recs[1].get(_whole_key(h_shape, hin[1], c, L))) is not tuple:
+            if type(recs[1].get(_whole_key(h_shape, hin[1], c, L, ftag))) is not tuple:
                 continue
             W.ensure_block_tail(c, st[0][3])
         else:
             st = W.dense_state(layer.self_attn, c, L)
             if st is None or type(recs[1].get(
-                    _whole_d_key(h_shape, hin[1], c, st[1]))) is not tuple:
+                    _whole_d_key(h_shape, hin[1], c, st[1], ftag))) is not tuple:
                 continue
         if not W.owned(c):
             todo.append(c)
@@ -6299,20 +6302,26 @@ def _bound_prepare(model, cache, h, vb) -> None:
         W._mark(c)
 
 
-def _fused_qsa_whole_dense(layer, h, c, table):
+def _fused_qsa_whole_dense(layer, h, c, table, *, pend: bool = False,
+                            kq_fold: bool = False):
     """_fused_qsa_whole below the sparse depth: the attention over every
     key at a fixed key count, or None (qsa_whole.dense_state)."""
     import mlx_kquant as kq
 
     from . import qsa_whole as W
 
-    L = h.shape[1]
+    is_pend_in = isinstance(h, _Pending)
+    h_arr = h.h if is_pend_in else h
+    L = h_arr.shape[1]
     st = W.dense_state(layer.self_attn, c, L)
     if st is None:
         _vb.note(layer, "no dense form")
         return None
     vals, cap, span = st
-    key = _whole_d_key(h.shape, h.dtype, c, cap)
+    ftag = (is_pend_in, bool(pend), bool(kq_fold),
+            (h.out.dtype, h.inject.dtype) if is_pend_in else None) if (
+        is_pend_in or pend or kq_fold) else 0
+    key = _whole_d_key(h_arr.shape, h_arr.dtype, c, cap, ftag)
     rec = table.get(key)
     if rec is None:
         if not _on_gpu():
@@ -6328,36 +6337,43 @@ def _fused_qsa_whole_dense(layer, h, c, table):
     _vb.note(layer, "dense whole" if rec is not False else "dense recorded")
     W.own(c)
     p = W.params(vals)
-    ins = [h, c._kt, c._vt, c._it, c._kb, c._vb, p]
+    ins = ([h.h, h.out, h.inject] if is_pend_in else [h]) + [
+        c._kt, c._vt, c._it, c._kb, c._vb, p]
     if rec is False:
         table[key] = "plain"
         try:
-            outs = W.dense_graph(layer, h, c, p, vals, cap)
+            outs = W.dense_graph(layer, h, c, p, vals, cap,
+                                 kq_fold=kq_fold, pend=pend)
         except (ValueError, RuntimeError, TypeError):
             outs = None
         if outs is None:
             return None
+        is_pend_out = isinstance(outs[0], _Pending)
+        outs_flat = (
+            [outs[0].h, outs[0].out, outs[0].inject, *outs[1:]]
+            if is_pend_out else list(outs))
         try:
             handle = kq.fuse_graph(
-                ins, list(outs), params=len(ins) - 1,
+                ins, outs_flat, params=len(ins) - 1,
                 param_ranges=W.dense_ranges(c, L, span), **_fused_kw())
         except (ValueError, RuntimeError, TypeError):
             handle = None
         if handle is not None:
-            table[key] = (handle, None, "whole", _fused_use())
+            table[key] = (handle, is_pend_out, "whole", _fused_use())
             _fused_note_new(1)
-        return W.dense_commit(c, outs, L)
+        return W.dense_commit(c, outs_flat, L, pend=is_pend_out)
     _FUSED_TICK[0] += 1
     rec[-1][0] = _FUSED_TICK[0]
-    object.__setattr__(layer, "_whole_hin", (h.shape[2:], h.dtype))
+    object.__setattr__(layer, "_whole_hin", (h_arr.shape[2:], h_arr.dtype, ftag))
     try:
         outs = _vb.call(rec[0], ins)
     except ValueError:
         return None
-    return W.dense_commit(c, outs, L)
+    return W.dense_commit(c, outs, L, pend=bool(rec[1]))
 
 
-def _fused_qsa_whole(layer, h, c, mask, positions, table):
+def _fused_qsa_whole(layer, h, c, mask, positions, table, *,
+                     pend: bool = False, kq_fold: bool = False):
     """One attention layer of a verify as one record, or None where the
     split form or the plain call must run: a layout at its first use, a
     depth the record does not cover, a cache about to fold its tail or
@@ -6366,11 +6382,13 @@ def _fused_qsa_whole(layer, h, c, mask, positions, table):
 
     from . import qsa_whole as W
 
+    is_pend_in = isinstance(h, _Pending)
+    h_arr = h.h if is_pend_in else h
     if (positions is not None or isinstance(mask, mx.array)
-            or h.shape[0] != 1):
+            or h_arr.shape[0] != 1):
         _vb.note(layer, "positions" if positions is not None else "mask")
         return None
-    L = h.shape[1]
+    L = h_arr.shape[1]
     W.cut_base(c)
     st = W.state(layer.self_attn, c, L)
     if st is None:
@@ -6380,9 +6398,13 @@ def _fused_qsa_whole(layer, h, c, mask, positions, table):
             _vb.note(layer, f"topk {topk}" if topk != 512 else
                      "dense depth" if (c.offset + 1) // r <= topk else
                      "state: " + W._state(a, c, L))
-        return _fused_qsa_whole_dense(layer, h, c, table)
+        return _fused_qsa_whole_dense(layer, h, c, table,
+                                      pend=pend, kq_fold=kq_fold)
     vals, nb_new = st
-    key = _whole_key(h.shape, h.dtype, c, L)
+    ftag = (is_pend_in, bool(pend), bool(kq_fold),
+            (h.out.dtype, h.inject.dtype) if is_pend_in else None) if (
+        is_pend_in or pend or kq_fold) else 0
+    key = _whole_key(h_arr.shape, h_arr.dtype, c, L, ftag)
     rec = table.get(key)
     if rec is None:
         if not _on_gpu():
@@ -6399,36 +6421,39 @@ def _fused_qsa_whole(layer, h, c, mask, positions, table):
     W.ensure_block_tail(c, vals[3])
     W.own(c)
     p = W.params(vals)
+    ins = ([h.h, h.out, h.inject] if is_pend_in else [h]) + [
+        c._kt, c._vt, c._it, c._bt, c._kb, c._vb, c._ib, c.blocks, p]
     if rec is False:
         table[key] = "plain"
         try:
-            outs = W.graph(layer, h, c, p, vals)
+            outs = W.graph(layer, h, c, p, vals,
+                           kq_fold=kq_fold, pend=pend)
         except (ValueError, RuntimeError, TypeError):
             outs = None
         if outs is None:
             return None
-        ins = [h, c._kt, c._vt, c._it, c._bt, c._kb, c._vb, c._ib,
-               c.blocks, p]
+        is_pend_out = isinstance(outs[0], _Pending)
+        outs_flat = (
+            [outs[0].h, outs[0].out, outs[0].inject, *outs[1:]]
+            if is_pend_out else list(outs))
         try:
             handle = kq.fuse_graph(
-                ins, list(outs), params=len(ins) - 1,
+                ins, outs_flat, params=len(ins) - 1,
                 param_ranges=W.ranges(layer.self_attn, c, L), **_fused_kw())
         except (ValueError, RuntimeError, TypeError):
             handle = None
         if handle is not None:
-            table[key] = (handle, None, "whole", _fused_use())
+            table[key] = (handle, is_pend_out, "whole", _fused_use())
             _fused_note_new(1)
-        return W.commit(c, outs, L, nb_new)
+        return W.commit(c, outs_flat, L, nb_new, pend=is_pend_out)
     _FUSED_TICK[0] += 1
     rec[-1][0] = _FUSED_TICK[0]
-    object.__setattr__(layer, "_whole_hin", (h.shape[2:], h.dtype))
+    object.__setattr__(layer, "_whole_hin", (h_arr.shape[2:], h_arr.dtype, ftag))
     try:
-        outs = _vb.call(
-            rec[0], [h, c._kt, c._vt, c._it, c._bt, c._kb, c._vb, c._ib,
-                     c.blocks, p])
+        outs = _vb.call(rec[0], ins)
     except ValueError:
         return None
-    return W.commit(c, outs, L, nb_new)
+    return W.commit(c, outs, L, nb_new, pend=bool(rec[1]))
 
 
 def _fused_gdn_decode(layer, h, c, *, pend: bool = False, fold=None,
@@ -6716,8 +6741,10 @@ def _fused_qsa_verify(layer, h, c, mask, positions, *, pend: bool = False,
                 _layer_leaves(layer, []))
         object.__setattr__(layer, "_verify_fused", recs)
     table = recs[1]
-    if _fused_whole() and not isinstance(c, BatchQSAKVCache) and not is_pend_in:
-        out = _fused_qsa_whole(layer, h_arr, c, mask, positions, table)
+    if _fused_whole() and not isinstance(c, BatchQSAKVCache) and (
+            not is_pend_in or kq_fold):
+        out = _fused_qsa_whole(layer, h, c, mask, positions, table,
+                               pend=pend, kq_fold=kq_fold)
         if out is not None:
             return out
     key = ((h_arr.shape, h_arr.dtype)
@@ -7598,6 +7625,16 @@ class Qwen4ExpModel(nn.Module):
         self._qsa_dense_batch = (bool(attn) and attn[0].ratio > 0
                                  and not self._all_qsa)
 
+    def _cap_tap(self, h: mx.array, li: int) -> mx.array:
+        # Qwen4 DFlash2 captures the next layer's attention mix (or hc_head on
+        # the last layer). Qwen3.8-Flash-Next keeps h.mean(axis=2) unless
+        # GMLX_Q4_CAP_ATTN_MIX overrides.
+        if not env_bool("GMLX_Q4_CAP_ATTN_MIX", is_qwen4(self.args)):
+            return h.mean(axis=2)
+        if li + 1 < len(self.layers):
+            return self.layers[li + 1].hc_attn(h)[0]
+        return self.hc_head(h)
+
     def _fold_form_later(self, later):
         """The fold's form of a model loaded off the GPU: kept from the
         first call on the GPU, None before it."""
@@ -7641,9 +7678,10 @@ class Qwen4ExpModel(nn.Module):
     def __call__(self, inputs: mx.array, cache=None, input_embeddings=None,
                  return_streams: bool = False, gdn_sink=None, position_ids=None,
                  capture=None, keep_last: int | None = None):
-        """``capture`` is ``(layer_ids, sink)``: the output of each listed
-        layer, averaged over its streams, is appended to ``sink`` (the
-        DFlash drafter's taps, llama.cpp's hc_stream_mean)."""
+        """``capture`` is ``(layer_ids, sink)``: each listed layer's capture
+        tap (next layer's ``hc_attn`` mix, or ``hc_head`` on the last layer,
+        on Qwen4; ``hc_stream_mean`` elsewhere) is appended to
+        ``sink`` for the DFlash drafter."""
         cap_ids, cap_sink = capture if capture is not None else ((), None)
         # One device read a forward: a forward off the GPU after calls on
         # it drops the kernel choices they kept.
@@ -7711,10 +7749,11 @@ class Qwen4ExpModel(nn.Module):
             fold = self._fold_form_later(fold)
         nxt = self._fold_next() if fold is not None else None
         hc_max = _kq_hc_mix_max_rows()
-        kq_fold = ((gdn_sink is None or B > 1) and 1 <= B * T <= hc_max
+        kq_fold = ((gdn_sink is None or B > 1 or env_bool("GMLX_Q4_KQ_FOLD_B1", True)) and 1 <= B * T <= hc_max
                    and not pipeline and not self.training
                    and _kq_hc_mix_has_combine())
         kq_nxt = self._kq_fold_next() if kq_fold else None
+        qsa_kf_b1 = env_bool("GMLX_Q4_QSA_KF_B1", True)
         from gmlx.upstream.gdn_patches import _mask_excludes_nothing as _gdn_noop
         n_layers = len(self.layers)
         try:
@@ -7774,7 +7813,10 @@ class Qwen4ExpModel(nn.Module):
                     and li + 1 < n_layers
                     and "ple" not in self.layers[li + 1]
                     and (self.layers[li + 1].is_linear
-                         or (type(cache[li + 1]) is BatchQSAKVCache
+                         or ((type(cache[li + 1]) is BatchQSAKVCache
+                              or (qsa_kf_b1
+                                  and type(cache[li + 1]) is QSAKVCache
+                                  and _verify_fused_qsa()))
                              and "indexer" in self.layers[li + 1].self_attn)))
                 if (gdn_sink is not None and layer.is_linear and ssm_ok
                         and B * T <= hc_max and "ple" in layer and _verify_fused()
@@ -7808,7 +7850,7 @@ class Qwen4ExpModel(nn.Module):
                     if li in cap_ids:
                         if isinstance(h, _Pending):
                             h = h.resolve()
-                        cap_sink.append(h.mean(axis=2))
+                        cap_sink.append(self._cap_tap(h, li))
                     if vpipe_cut:
                         if isinstance(h, _Pending):
                             h = h.resolve()
@@ -7828,7 +7870,7 @@ class Qwen4ExpModel(nn.Module):
                         if li in cap_ids:
                             if isinstance(h, _Pending):
                                 h = h.resolve()
-                            cap_sink.append(h.mean(axis=2))
+                            cap_sink.append(self._cap_tap(h, li))
                         if vpipe_cut:
                             if isinstance(h, _Pending):
                                 h = h.resolve()
@@ -7840,7 +7882,8 @@ class Qwen4ExpModel(nn.Module):
                         and "ple" not in layer
                         and type(c) in (QSAKVCache, BatchQSAKVCache)
                         and "indexer" in layer.self_attn and _verify_fused_qsa()):
-                    qsa_kf = kq_fold and isinstance(c, BatchQSAKVCache)
+                    qsa_kf = kq_fold and (
+                        isinstance(c, BatchQSAKVCache) or qsa_kf_b1)
                     if isinstance(h, _Pending) and not qsa_kf:
                         h = h.resolve()
                     out = _fused_qsa_verify(
@@ -7852,7 +7895,7 @@ class Qwen4ExpModel(nn.Module):
                         if li in cap_ids:
                             if isinstance(h, _Pending):
                                 h = h.resolve()
-                            cap_sink.append(h.mean(axis=2))
+                            cap_sink.append(self._cap_tap(h, li))
                         if vpipe_cut:
                             if isinstance(h, _Pending):
                                 h = h.resolve()
@@ -7902,7 +7945,7 @@ class Qwen4ExpModel(nn.Module):
                         if li in cap_ids:
                             if isinstance(h, _Pending):
                                 h = h.resolve()
-                            cap_sink.append(h.mean(axis=2))
+                            cap_sink.append(self._cap_tap(h, li))
                         li += 1
                         continue
                 h_cur = h.h if isinstance(h, _Pending) else h
@@ -7925,7 +7968,7 @@ class Qwen4ExpModel(nn.Module):
                           pend=pend, kq_fold=kq_fold)
                 if isinstance(h, _Pending) and not pend:
                     h = h.resolve()
-                tap = h.mean(axis=2) if li in cap_ids else None
+                tap = self._cap_tap(h, li) if li in cap_ids else None
                 if tap is not None:
                     cap_sink.append(tap)
                 if pipeline and (li != lazy or tap is not None):

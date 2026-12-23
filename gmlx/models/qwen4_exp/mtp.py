@@ -161,7 +161,9 @@ class Qwen4ExpSpecHooks:
 
     # Set by the DFlash drafter loader. While set, every engine-facing
     # hidden is ``[out | cap ...]``: the mixed final hidden, then the
-    # stream mean of each captured layer's output. Unset, it is the four
+    # captured tap of each layer's output (next layer's hc_attn mix, or
+    # hc_head on the last layer, on Qwen4; stream mean on Qwen3.8-Flash-Next;
+    # GMLX_Q4_CAP_ATTN_MIX overrides). Unset, it is the four
     # pre-mixer streams the native head reads.
     _dflash_capture: Optional[tuple] = None
     # rollback_speculative_cache may run again on one verify with a shorter
