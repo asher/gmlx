@@ -14,7 +14,7 @@ $GITHUB_OUTPUT. The diff runs from the merge-base of BASE and HEAD, so a
 branch behind main counts only its own changes. A base that is empty,
 all zeros or not a commit here reports both as changed.
 
-The file also holds the two test selections the CI legs, the GPU gate and
+The file also holds the two test selections the local gate and
 scripts/affected_tests.py share: the numerics folders and the docs tests.
 
 Stdlib only.
@@ -32,8 +32,8 @@ DOCS_FILES = ("mkdocs.yml",)
 CODE_DIRS = ("gmlx/", "tests/")
 PACK_PATHS = ("gmlx/comfyui_pack/", "tests/comfyui_pack/",
               "gmlx/commands/comfyui.py", ".github/workflows/test.yml")
-# Test folders whose results depend on the device. The 3.11 leg skips them;
-# the GPU gate runs them.
+# Test folders whose results depend on the device. The logic tier skips them;
+# the GPU tier runs them.
 NUMERICS = ("models", "cache", "image", "gen", "spec", "distill", "tune", "load", "stream")
 DOCS_TESTS = ("tests/test_docs_*.py", "tests/test_ascii_hygiene.py", "tests/test_mkdocs_hooks.py")
 

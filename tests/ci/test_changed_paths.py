@@ -89,3 +89,9 @@ def test_a_rename_out_of_code_counts_as_code(tmp_path):
     _git(tmp_path, "commit", "-q", "-m", "mv")
     paths = cp.changed(base, "HEAD", cwd=str(tmp_path))
     assert cp.classify(paths)["code"] is True
+
+
+def test_each_numerics_folder_exists():
+    """A renamed folder would drop out of the logic exclusion and gate set."""
+    missing = [d for d in cp.NUMERICS if not (_ROOT / "tests" / d).is_dir()]
+    assert not missing, missing

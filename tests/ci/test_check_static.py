@@ -81,3 +81,36 @@ def test_find_tool_prefers_symlinked_venv_over_base_interpreter(tmp_path, monkey
         p.chmod(0o755)
     monkeypatch.setattr(cs.sys, "executable", str(venv_py))
     assert cs._find_tool("ruff") == str(venv_ruff)
+
+
+def test_main_runs_steps_in_parallel_and_skips_tests_on_failure(monkeypatch, capsys):
+    import threading
+
+    started = []
+    lock = threading.Lock()
+    both_started = threading.Barrier(2, timeout=10.0)
+    tests_called = []
+
+    monkeypatch.setattr(cs.os, "cpu_count", lambda: 4)
+
+    monkeypatch.setattr(
+        cs,
+        "_steps",
+        lambda **kwargs: ([("slow-ok", ["ok"]), ("fast-fail", ["fail"])], []),
+    )
+
+    def fake_run_step(name, cmd, env, *, emit=True):
+        with lock:
+            started.append(name)
+        both_started.wait()
+        if name == "slow-ok":
+            return True, f"{name}: ok (0.1s)"
+        return False, f"{name}: FAILED (exit 1, 0.0s)"
+
+    monkeypatch.setattr(cs, "_run_step", fake_run_step)
+    monkeypatch.setattr(cs, "_run_tests", lambda *args, **kwargs: tests_called.append(True) or True)
+    assert cs.main(["--deps-free", "--tests"]) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert out == ["slow-ok: ok (0.1s)", "fast-fail: FAILED (exit 1, 0.0s)"]
+    assert set(started) == {"slow-ok", "fast-fail"}
+    assert tests_called == []

@@ -22,8 +22,7 @@ or types Ctrl-Z in its terminal, holds that lock while it does.
 A test that hangs fails at --timeout with every thread's stack. A failed
 round keeps its log, a `ps` listing of the tree and any FIFOs left in its
 temporary folders under --out. The failing test ids go to
-<out>/flaky.json with their failure messages, which `scripts/ci_tests.py
-issues` reads. A round whose
+<out>/flaky.json with their failure messages. A round whose
 pytest exits nonzero with no failing test, as when a plugin is missing or
 nothing is collected, fails too.
 

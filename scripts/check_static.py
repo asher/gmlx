@@ -17,6 +17,7 @@ versions with ``pip install --group lint``. Stdlib only.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import os
 import shutil
 import subprocess
@@ -69,26 +70,29 @@ def _run_step(
     *,
     root: Path = ROOT,
     ok_codes: tuple[int, ...] = (0,),
-) -> bool:
+    emit: bool = True,
+) -> tuple[bool, str]:
     t0 = time.monotonic()
     r = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True)
     dt = time.monotonic() - t0
     if r.returncode in ok_codes:
-        print(f"{name}: ok ({dt:.1f}s)", flush=True)
-        return True
-    print(f"{name}: FAILED (exit {r.returncode}, {dt:.1f}s)", flush=True)
+        text = f"{name}: ok ({dt:.1f}s)"
+        if emit:
+            print(text, flush=True)
+        return True, text
+    buf = [f"{name}: FAILED (exit {r.returncode}, {dt:.1f}s)"]
     out = (r.stdout or "") + (r.stderr or "")
     lines = [ln for ln in out.splitlines() if ln.strip()]
     if len(lines) <= 60:
-        for ln in lines:
-            print(f"  {ln}", flush=True)
+        buf.extend(f"  {ln}" for ln in lines)
     else:
-        for ln in lines[:15]:
-            print(f"  {ln}", flush=True)
-        print(f"  ... ({len(lines) - 60} lines omitted)", flush=True)
-        for ln in lines[-45:]:
-            print(f"  {ln}", flush=True)
-    return False
+        buf.extend(f"  {ln}" for ln in lines[:15])
+        buf.append(f"  ... ({len(lines) - 60} lines omitted)")
+        buf.extend(f"  {ln}" for ln in lines[-45:])
+    text = "\n".join(buf)
+    if emit:
+        print(text, flush=True)
+    return False, text
 
 
 def _steps(
@@ -151,7 +155,7 @@ def _run_tests(base: str, workers: int, env: dict[str, str], *, root: Path = ROO
     if top:
         cmd = [py, "-m", "pytest", "-q", "-n", str(workers), "--dist", "worksteal",
                "-m", "not nightly", *top]
-        ok = _run_step(f"top-level tests ({len(top)} files)", cmd, test_env, root=root) and ok
+        ok = _run_step(f"top-level tests ({len(top)} files)", cmd, test_env, root=root)[0] and ok
 
     paths = affected_tests.changed(base, root=root)
     test_map, notes = affected_tests.load_map(root=root)
@@ -177,7 +181,7 @@ def _run_tests(base: str, workers: int, env: dict[str, str], *, root: Path = ROO
         ok = _run_step(
             f"affected tests ({len(rest)} targets)", cmd, test_env,
             root=root, ok_codes=(0, 5),
-        ) and ok
+        )[0] and ok
     else:
         print("affected tests: none", flush=True)
     return ok
@@ -242,8 +246,17 @@ def main(argv: list[str] | None = None) -> int:
     for msg in missing:
         print(f"MISSING: {msg}", flush=True)
         ok = False
-    for name, cmd in steps:
-        ok = _run_step(name, cmd, env) and ok
+    if len(steps) > 1:
+        max_w = min(len(steps), os.cpu_count() or 4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as ex:
+            futs = [ex.submit(_run_step, name, cmd, env, emit=False) for name, cmd in steps]
+            for fut in futs:
+                step_ok, text = fut.result()
+                print(text, flush=True)
+                ok = step_ok and ok
+    else:
+        for name, cmd in steps:
+            ok = _run_step(name, cmd, env)[0] and ok
     if a.tests and ok:
         ok = _run_tests(a.base, a.workers, env) and ok
     return 0 if ok else 1
