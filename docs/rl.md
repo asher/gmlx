@@ -229,8 +229,9 @@ at least one step finished), and exits with code `130`.
 - [LoRA adapters](lora.md#use-the-adapter): serving and mixing exported
   GGUF adapters across `gmlx run`, `gmlx chat`, and `gmlx serve`.
 - [RL reference](rl-reference.md): JSONL schemas, `--reward` and
-  `--reward-cmd` protocols, algorithm choices, memory knobs, checkpoints,
-  Python API, and limitations.
+  `--reward-cmd` protocols, algorithm choices, MoE `--expert-lora`,
+  VeRA and TinyLoRA adapters, memory knobs, checkpoints, Python API, and
+  limitations.
 - [CLI reference](cli.md#gmlx-rl): every `gmlx rl` flag and default.
 - [Example notebook](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb):
   end-to-end RLVR, `--init-adapter`, DPO, SimPO, and `gmlx kld`.

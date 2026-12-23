@@ -153,6 +153,42 @@ Important behavior when starting from `gmlx train`:
 - `--adapter-out` must differ from both `--init-adapter` and the base
   model files.
 
+### Stacking instead of editing
+
+By default, `--init-adapter` initializes the trainable LoRA weights and
+updates them in place, so every covered layer keeps the starting
+adapter's rank and scale (unless `--rescale-init-scale` is set). Pass
+`--stack-init-adapter` to hold the starting adapter frozen beside a
+fresh trainable RL LoRA adapter at its own `--rank` and `--scale` (or
+`--lora-alpha` and `--rslora`):
+
+```sh
+gmlx rl model.gguf --algo dpo --dpo-data pairs.jsonl \
+    --init-adapter sft-lora.gguf --stack-init-adapter \
+    --rank 4 --scale 2 --thinking off \
+    --ckpt-dir ./ckpt-dpo-stack --adapter-out combined-lora.gguf
+```
+
+When to use `--stack-init-adapter`:
+
+- You want a different rank or scale for the RL stage without rescaling
+  or modifying the SFT adapter's weights (for example, keeping a
+  scale-20 `gmlx train` adapter untouched while training a fresh rank-4,
+  scale-2 RL adapter on top).
+- You want to export only the RL delta with `--export-delta-only` so you
+  can compose the SFT and RL adapters separately at serve time.
+- Your starting adapter includes `token_embd` LoRA pairs (on models with
+  untied output weights). Standard in-place continuation refuses
+  `token_embd`, while `--stack-init-adapter --export-delta-only` holds
+  the `token_embd` adapter frozen during rollouts and training and
+  exports only the dense/expert RL layers.
+
+Without `--export-delta-only`, saving merges each layer's frozen SFT
+factors and trainable RL factors into one rank-concatenated GGUF LoRA
+pair (`r_sft + r_rl`), so the exported file loads in `gmlx run`,
+`gmlx serve`, and llama.cpp as a single standard adapter.
+`--stack-init-adapter` cannot be combined with `--rescale-init-scale`.
+
 ## Reading preference logs and stopping early
 
 Offline DPO example (for an 8-pair dataset at default `--prompts-per-step 4`):

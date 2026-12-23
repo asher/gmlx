@@ -72,6 +72,8 @@ def _is_lora_wrapper(m: Any) -> bool:
         "KQuantLoRASwitchLinear",
         "StackedLoRALinear",
         "StackedLoRASwitchLinear",
+        "VeRALinear",
+        "TinyLoRALinear",
     )
 
 
@@ -209,7 +211,10 @@ def _lora_disabled(model: Any):
         if id(m) in seen:
             return
         seen.add(id(m))
-        if hasattr(m, "lora_a") and hasattr(m, "scale"):
+        if hasattr(m, "scale") and (
+            hasattr(m, "lora_a")
+            or (_is_lora_wrapper(m) and (hasattr(m, "lambda_d") or hasattr(m, "v")))
+        ):
             saved.append((m, m.scale))
             m.scale = 0.0
             _drop_tables(m)
@@ -249,6 +254,48 @@ def _lora_disabled(model: Any):
                 m.scale = s
                 _drop_tables(m)
             saved_extra.clear()
+            saved.clear()
+
+    return _ctx()
+
+
+def _lora_rl_disabled(model: Any):
+    """Temporarily zero trainable RL LoRA adapter scales while keeping frozen
+    SFT factors (``StackedLoRA*._sft_scale`` and frozen ``LoRAKQuantEmbedding``)
+    active so ``sess.reference()`` computes the exact SFT reference policy."""
+    from gmlx._vendor.mlx_lm.tuner.lora import LoRALinear, LoRASwitchLinear
+    from gmlx.tune.kquant_lora import (
+        KQuantLoRASwitchLinear,
+        StackedLoRALinear,
+        StackedLoRASwitchLinear,
+    )
+
+    rl_types = (
+        LoRALinear,
+        LoRASwitchLinear,
+        KQuantLoRASwitchLinear,
+        StackedLoRALinear,
+        StackedLoRASwitchLinear,
+    )
+    saved: list[tuple[Any, float]] = []
+    seen: set[int] = set()
+
+    def _off(_k: str, m: Any) -> None:
+        if id(m) in seen:
+            return
+        if isinstance(m, rl_types) and getattr(m, "_has_rl", True):
+            seen.add(id(m))
+            saved.append((m, m.scale))
+            m.scale = 0.0
+
+    @contextlib.contextmanager
+    def _ctx():
+        try:
+            model.apply_to_modules(_off)
+            yield
+        finally:
+            for m, s in saved:
+                m.scale = s
             saved.clear()
 
     return _ctx()
@@ -343,6 +390,7 @@ class TrainingSession:
         log_fn: Callable[[str], None] | None = None,
         model_name: str = "model",
         ref_factors: dict[str, tuple[mx.array, mx.array, float]] | None = None,
+        stacked_init: bool = False,
     ):
         self.model = model
         self.grad_checkpoint = bool(grad_checkpoint)
@@ -368,6 +416,7 @@ class TrainingSession:
         self._log_fn = log_fn
         self.model_name = model_name
         self.ref_factors = ref_factors
+        self.stacked_init = bool(stacked_init)
 
         self.effective_kv_bits: int | None = None
         self.kv_policy: KvQuantPolicy | None = None
@@ -631,11 +680,12 @@ class TrainingSession:
         under FINE command-buffer caps."""
         self.model.train()
         set_checkpointing(self.model, False)
-        ref_ctx = (
-            _lora_with_ref_factors(self.model, self.ref_factors)
-            if self.ref_factors is not None
-            else _lora_disabled(self.model)
-        )
+        if self.ref_factors is not None:
+            ref_ctx = _lora_with_ref_factors(self.model, self.ref_factors)
+        elif self.stacked_init:
+            ref_ctx = _lora_rl_disabled(self.model)
+        else:
+            ref_ctx = _lora_disabled(self.model)
         with cb_phase.hold(), ref_ctx:
             restore_gemm = install_training_switch_gemm()
             try:

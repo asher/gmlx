@@ -43,6 +43,13 @@ from gmlx.tune.lora import (
     save_trained_adapter,
 )
 from gmlx.tune.init_adapter import prepare_lora_student_from_init
+from gmlx.tune.tiny_lora import (
+    frozen_adapter_nbytes,
+    prepare_tinylora_student,
+    prepare_vera_student,
+    sync_tied_tinylora_grads,
+    tinylora_tie_groups,
+)
 from gmlx.tune.rl_ckpt import (
     adapter_file_identity,
     check_ckpt_dir_ready,
@@ -84,6 +91,7 @@ _FORBIDDEN_HEAD_KEYS = frozenset({"lm_head", "output.weight"})
 _SUPPORTED_ALGOS = ("dr_grpo", "grpo", "dapo", "dpo", "simpo")
 _PREF_ALGOS = ("dpo", "simpo")
 _SUPPORTED_OVERLONG = ("mask", "soft_penalty", "keep")
+_SUPPORTED_ADAPTER_TYPES = ("lora", "vera", "tinylora")
 
 
 @dataclass
@@ -112,8 +120,16 @@ class RLConfig:
     lora_alpha: float | None = None
     scale: float | None = None
     rslora: bool = False
+    adapter_type: str = "lora"
+    vera_d_init: float = 0.1
+    tinylora_u: int = 1
+    tinylora_tie: int = 1
     init_adapter: str | None = None
     rescale_init_scale: bool = False
+    stack_init_adapter: bool = False
+    export_delta_only: bool = False
+    expert_lora: bool = False
+    expert_rank: int | None = None
     learning_rate: float | None = None
     lora_plus_ratio: float = 1.0
     warmup: float = 0.05
@@ -194,6 +210,45 @@ def validate_rl_config(cfg: RLConfig) -> None:
         raise ValueError(
             f"unsupported algo {cfg.algo!r}; expected one of {_SUPPORTED_ALGOS}"
         )
+    if cfg.adapter_type not in _SUPPORTED_ADAPTER_TYPES:
+        raise ValueError(
+            f"unsupported adapter_type {cfg.adapter_type!r}; expected one of "
+            f"{_SUPPORTED_ADAPTER_TYPES}"
+        )
+    if cfg.adapter_type != "lora":
+        if cfg.init_adapter is not None:
+            raise ValueError(
+                f"--init-adapter is not supported with --adapter-type {cfg.adapter_type}"
+            )
+        if cfg.expert_lora:
+            raise ValueError(
+                f"--expert-lora is not supported with --adapter-type {cfg.adapter_type}"
+            )
+        if cfg.lora_alpha is not None or cfg.rslora:
+            raise ValueError(
+                f"--lora-alpha and --rslora apply only to --adapter-type lora "
+                f"(use --scale for {cfg.adapter_type})"
+            )
+        if float(cfg.lora_plus_ratio) != 1.0:
+            raise ValueError(
+                f"--lora-plus-ratio applies only to --adapter-type lora "
+                f"(got {cfg.lora_plus_ratio})"
+            )
+    if cfg.adapter_type == "vera":
+        if not (math.isfinite(float(cfg.vera_d_init)) and float(cfg.vera_d_init) != 0.0):
+            raise ValueError(
+                f"vera_d_init must be finite and non-zero, got {cfg.vera_d_init}"
+            )
+    elif float(cfg.vera_d_init) != 0.1:
+        raise ValueError("vera_d_init requires adapter_type='vera'")
+    if cfg.adapter_type == "tinylora":
+        if int(cfg.tinylora_u) < 1:
+            raise ValueError(f"tinylora_u must be >= 1, got {cfg.tinylora_u}")
+        if int(cfg.tinylora_tie) < 0:
+            raise ValueError(f"tinylora_tie must be >= 0, got {cfg.tinylora_tie}")
+    else:
+        if int(cfg.tinylora_u) != 1 or int(cfg.tinylora_tie) != 1:
+            raise ValueError("tinylora_u and tinylora_tie require adapter_type='tinylora'")
     if not (math.isfinite(float(cfg.kl_beta)) and float(cfg.kl_beta) >= 0.0):
         raise ValueError(f"kl_beta must be finite and >= 0, got {cfg.kl_beta}")
     eff_beta = _effective_dpo_beta(cfg)
@@ -323,9 +378,21 @@ def validate_rl_config(cfg: RLConfig) -> None:
             )
     if cfg.rank is not None and cfg.rank < 1:
         raise ValueError(f"rank must be >= 1, got {cfg.rank}")
+    if cfg.expert_rank is not None:
+        if int(cfg.expert_rank) < 1:
+            raise ValueError(f"expert_rank must be >= 1, got {cfg.expert_rank}")
+        if not cfg.expert_lora:
+            raise ValueError("expert_rank requires expert_lora=True")
+    if cfg.stack_init_adapter and cfg.init_adapter is None:
+        raise ValueError("stack_init_adapter requires init_adapter")
+    if cfg.export_delta_only and not cfg.stack_init_adapter:
+        raise ValueError("export_delta_only requires stack_init_adapter")
+    if cfg.stack_init_adapter and cfg.rescale_init_scale:
+        raise ValueError(
+            "rescale_init_scale cannot be combined with stack_init_adapter "
+            "(stacked RL layers use their own scale directly)"
+        )
     if cfg.init_adapter is not None:
-        import os
-
         if not os.path.isfile(os.path.expanduser(cfg.init_adapter)):
             raise ValueError(f"init_adapter file not found: {cfg.init_adapter}")
     if cfg.steps is not None and int(cfg.steps) < 0:
@@ -357,12 +424,21 @@ def validate_rl_config(cfg: RLConfig) -> None:
 
 
 def _effective_rank(cfg: RLConfig) -> int:
-    return 8 if cfg.rank is None else int(cfg.rank)
+    if cfg.rank is not None:
+        return int(cfg.rank)
+    if cfg.adapter_type == "vera":
+        return 64
+    if cfg.adapter_type == "tinylora":
+        return 2
+    return 8
 
 
 def _resolved_lora_multiplier(
     cfg: RLConfig, *, rank: int | None = None
 ) -> tuple[float, float]:
+    if cfg.adapter_type != "lora":
+        s = 1.0 if cfg.scale is None else float(cfg.scale)
+        return s, s
     r = _effective_rank(cfg) if rank is None else int(rank)
     if cfg.scale is not None:
         mult = lora_scale(r, scale=cfg.scale, rslora=cfg.rslora)
@@ -373,7 +449,7 @@ def _resolved_lora_multiplier(
 
 
 def _fingerprint_lora_mult(cfg: RLConfig) -> float:
-    if cfg.init_adapter is not None:
+    if cfg.init_adapter is not None and not cfg.stack_init_adapter:
         if cfg.scale is not None:
             return float(cfg.scale)
         if cfg.lora_alpha is not None:
@@ -423,6 +499,46 @@ def _build_optimizer(cfg: RLConfig, total_updates: int) -> Any:
         ],
         filters=[lambda p, _g: p == "lora_b" or p.endswith(".lora_b")],
     )
+
+
+def _finalize_and_step_grads(
+    acc_grads: Any,
+    opt: Any,
+    model: Any,
+    *,
+    grad_clip: float,
+    tie_groups: dict[int, list[str]],
+) -> float:
+    """Sync tied TinyLoRA gradients, clip global L2 norm, and step optimizer."""
+    if tie_groups:
+        acc_grads = sync_tied_tinylora_grads(acc_grads, tie_groups)
+        flat_g = dict(tree_flatten(acc_grads))
+        dup_paths: set[str] = set()
+        for paths in tie_groups.values():
+            present = [p for p in paths if p in flat_g]
+            dup_paths.update(present[1:])
+        sq = sum(
+            float(mx.sum(g.astype(mx.float32) * g.astype(mx.float32)).item())
+            for k, g in flat_g.items()
+            if k not in dup_paths
+        )
+        norm = math.sqrt(sq)
+        if grad_clip > 0.0 and norm > grad_clip:
+            factor = float(grad_clip) / norm
+            acc_grads = tree_map(lambda g: g * factor, acc_grads)
+    elif grad_clip > 0.0:
+        acc_grads, gnorm = optim.clip_grad_norm(acc_grads, grad_clip)
+        norm = float(gnorm.item())
+    else:
+        sq = sum(
+            float(mx.sum(g.astype(mx.float32) * g.astype(mx.float32)).item())
+            for _k, g in tree_flatten(acc_grads)
+        )
+        norm = math.sqrt(sq)
+    opt.update(model, acc_grads)
+    mx.eval(model.trainable_parameters(), opt.state)
+    mx.clear_cache()
+    return norm
 
 
 def _advance_skipped_step(opt: Any, model: Any, mu_steps: int) -> None:
@@ -597,6 +713,7 @@ def _run_preference_microbatches(
     n_pairs: int,
     cfg: RLConfig,
     opt: Any,
+    tie_groups: dict[int, list[str]] | None = None,
 ) -> tuple[float, float, float, float, float, float]:
     """Run optional DPO reference pass plus ``mu_steps`` preference updates.
 
@@ -732,20 +849,13 @@ def _run_preference_microbatches(
                     else tree_map(mx.add, acc_grads, grads)
                 )
 
-            if cfg.grad_clip > 0.0:
-                acc_grads, gnorm = optim.clip_grad_norm(acc_grads, cfg.grad_clip)
-                last_gnorm = float(gnorm.item())
-            else:
-                sq = sum(
-                    float(
-                        mx.sum(g.astype(mx.float32) * g.astype(mx.float32)).item()
-                    )
-                    for _k, g in tree_flatten(acc_grads)
-                )
-                last_gnorm = math.sqrt(sq)
-            opt.update(model, acc_grads)
-            mx.eval(model.trainable_parameters(), opt.state)
-            mx.clear_cache()
+            last_gnorm = _finalize_and_step_grads(
+                acc_grads,
+                opt,
+                model,
+                grad_clip=cfg.grad_clip,
+                tie_groups=tie_groups or {},
+            )
 
             last_loss = pass_loss
             last_correct = pass_correct
@@ -952,6 +1062,8 @@ def train_rl_model(
     mx.random.seed(cfg.seed)
     ref_factors: dict[str, tuple[mx.array, mx.array, float]] | None = None
     init_adapter_ident: dict[str, Any] | None = None
+    stacked_init = False
+    sft_bytes = 0.0
     eff_rank = _effective_rank(cfg)
     export_scale: float | None
     if cfg.init_adapter is not None:
@@ -968,16 +1080,24 @@ def train_rl_model(
             dropout=0.0,
             num_layers=cfg.num_layers,
             keys=cfg.keys,
+            expert_lora=cfg.expert_lora,
+            expert_rank=cfg.expert_rank,
+            stack_init_adapter=cfg.stack_init_adapter,
+            export_delta_only=cfg.export_delta_only,
         )
         n_modules = init_info.n_modules
-        if cfg.scale is not None or cfg.lora_alpha is not None or cfg.rslora:
+        stacked_init = bool(init_info.stacked)
+        sft_bytes = float(init_info.sft_bytes)
+        if stacked_init:
+            eff_scale = float(init_info.rl_scale)
+        elif cfg.scale is not None or cfg.lora_alpha is not None or cfg.rslora:
             r_for_scale = (
                 int(cfg.rank) if cfg.rank is not None else int(init_info.modal_rank)
             )
             eff_scale, _exp = _resolved_lora_multiplier(cfg, rank=r_for_scale)
         else:
             eff_scale = float(init_info.modal_scale)
-        if eff_scale > 4.0:
+        if eff_scale > 4.0 and not stacked_init:
             log(
                 f"[rl] warn: --init-adapter uses LoRA scale {eff_scale:.4g} "
                 f"(about {eff_scale / 2.0:.1f}x higher than fresh RL scale 2.0); "
@@ -990,8 +1110,40 @@ def train_rl_model(
             "sha256": init_info.adapter_identity["sha256"],
         }
         export_scale = None
+    elif prepare_lora and cfg.adapter_type == "vera":
+        multiplier, export_scale = _resolved_lora_multiplier(cfg)
+        n_modules = prepare_vera_student(
+            model,
+            rank=eff_rank,
+            d_init=cfg.vera_d_init,
+            scale=multiplier,
+            num_layers=cfg.num_layers,
+            keys=cfg.keys,
+            seed=cfg.seed,
+        )
+    elif prepare_lora and cfg.adapter_type == "tinylora":
+        multiplier, export_scale = _resolved_lora_multiplier(cfg)
+        n_modules, eff_params = prepare_tinylora_student(
+            model,
+            rank=eff_rank,
+            u_dim=cfg.tinylora_u,
+            tie=cfg.tinylora_tie,
+            scale=multiplier,
+            num_layers=cfg.num_layers,
+            keys=cfg.keys,
+            seed=cfg.seed,
+        )
+        log(
+            f"[rl] tinylora: {n_modules} modules, rank={eff_rank}, "
+            f"u={cfg.tinylora_u}, tie={cfg.tinylora_tie} "
+            f"({eff_params} effective trainable params)"
+        )
     elif prepare_lora:
         multiplier, export_scale = _resolved_lora_multiplier(cfg)
+        exp_rank = eff_rank if cfg.expert_rank is None else int(cfg.expert_rank)
+        exp_mult, _ = _resolved_lora_multiplier(cfg, rank=exp_rank)
+        if cfg.expert_lora and exp_rank != eff_rank:
+            export_scale = None
         n_modules = prepare_lora_student(
             model,
             rank=eff_rank,
@@ -999,7 +1151,9 @@ def train_rl_model(
             dropout=0.0,
             num_layers=cfg.num_layers,
             keys=cfg.keys,
-            expert_lora=False,
+            expert_lora=cfg.expert_lora,
+            expert_rank=exp_rank,
+            expert_scale=exp_mult,
         )
         if n_modules == 0:
             raise ValueError(
@@ -1009,8 +1163,15 @@ def train_rl_model(
         from gmlx.tune.session import _is_lora_wrapper
 
         multiplier, export_scale = _resolved_lora_multiplier(cfg)
-        n_modules = sum(1 for _k, m in model.named_modules() if _is_lora_wrapper(m))
+        n_modules = sum(
+            1
+            for _k, m in model.named_modules()
+            if _is_lora_wrapper(m) and getattr(m, "_has_rl", True)
+        )
 
+    export_keys = (
+        None if (cfg.init_adapter is not None or cfg.expert_lora) else cfg.keys
+    )
     if base_arch and base_names is not None:
         from gmlx.load.adapter import refusal_summary
 
@@ -1018,7 +1179,8 @@ def train_rl_model(
             model,
             base_arch=base_arch,
             base_names=base_names,
-            keys=None if cfg.init_adapter is not None else cfg.keys,
+            keys=export_keys,
+            export_delta_only=cfg.export_delta_only,
         )
         if refused:
             raise ValueError(
@@ -1035,7 +1197,8 @@ def train_rl_model(
         if ref_factors is not None
         else 0.0
     )
-    lora_opt_bytes = float(n_trainable) * 16.0 + ref_bytes
+    aux_frozen_bytes = frozen_adapter_nbytes(model)
+    lora_opt_bytes = float(n_trainable) * 16.0 + ref_bytes + sft_bytes + aux_frozen_bytes
     head_mod = head.module
     head_w = getattr(head_mod, "weight", None) if head_mod is not None else None
     if head_w is not None and head_w.dtype in (mx.float32, mx.bfloat16):
@@ -1072,6 +1235,7 @@ def train_rl_model(
     eff_steps = effective_steps(cfg, offline_pref=offline_pref, n_pairs=n_dpo)
     total_updates = max(1, eff_steps * int(cfg.mu_steps))
     opt = _build_optimizer(cfg, total_updates)
+    tie_groups = tinylora_tie_groups(model) if cfg.adapter_type == "tinylora" else {}
 
     ident = model_identity if model_identity is not None else {"arch": base_arch}
     fingerprint = rl_fingerprint(
@@ -1162,6 +1326,7 @@ def train_rl_model(
                 force=cfg.force,
                 log_fn=log,
                 ref_factors=ref_factors,
+                stacked_init=stacked_init,
             )
         )
 
@@ -1391,6 +1556,7 @@ def train_rl_model(
                         n_pairs=len(batch_pairs),
                         cfg=cfg,
                         opt=opt,
+                        tie_groups=tie_groups,
                     )
                 )
                 rec = {
@@ -1525,6 +1691,7 @@ def train_rl_model(
                             n_pairs=len(online_pairs),
                             cfg=cfg,
                             opt=opt,
+                            tie_groups=tie_groups,
                         )
                     )
                     rec["ref_s"] = ref_s
@@ -1826,20 +1993,13 @@ def train_rl_model(
                                 else tree_map(mx.add, acc_grads, grads)
                             )
 
-                        if cfg.grad_clip > 0.0:
-                            acc_grads, gnorm = optim.clip_grad_norm(
-                                acc_grads, cfg.grad_clip
-                            )
-                            last_gnorm = float(gnorm.item())
-                        else:
-                            sq = sum(
-                                float(mx.sum(g.astype(mx.float32) * g.astype(mx.float32)).item())
-                                for _k, g in tree_flatten(acc_grads)
-                            )
-                            last_gnorm = math.sqrt(sq)
-                        opt.update(model, acc_grads)
-                        mx.eval(model.trainable_parameters(), opt.state)
-                        mx.clear_cache()
+                        last_gnorm = _finalize_and_step_grads(
+                            acc_grads,
+                            opt,
+                            model,
+                            grad_clip=cfg.grad_clip,
+                            tie_groups=tie_groups,
+                        )
 
                         last_pg_loss = pass_pg_loss
                         last_kl_sum = pass_kl_sum
@@ -1911,9 +2071,18 @@ def train_rl_model(
             base_arch=base_arch,
             out_path=out_path,
             scale=export_scale,
-            rank=None if cfg.init_adapter is not None else eff_rank,
-            keys=None if cfg.init_adapter is not None else cfg.keys,
+            rank=(
+                None
+                if (
+                    cfg.init_adapter is not None
+                    or cfg.expert_lora
+                    or cfg.adapter_type != "lora"
+                )
+                else eff_rank
+            ),
+            keys=export_keys,
             base_names=base_names,
+            export_delta_only=cfg.export_delta_only,
         )
         n_modules = n_saved
     elif out_path is not None and steps_done == 0:

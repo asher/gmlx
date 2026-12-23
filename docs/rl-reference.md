@@ -187,14 +187,44 @@ Key RLVR and LoRA options:
   are refused.
 - `--num-layers` (default: all layers): adapt only the top N decoder
   layers.
+- `--expert-lora` and `--expert-rank`: adapt supported MoE `SwitchGLU`
+  routed expert `down_proj` stacks (`ffn_down_exps`) with 3D LoRA
+  alongside dense layers (default rank matches `--rank`). Unsupported MoE
+  containers (planar int8, native MXFP4/NVFP4 expert stacks, and non-GLU
+  `SwitchMLP` blocks) are refused before training starts. Exported 3D
+  LoRA adapters load directly in `gmlx` and llama.cpp.
+- `--adapter-type`: choose how trainable updates are parameterized. Every
+  option exports as a standard GGUF LoRA file with no special runtime
+  support needed:
+  - `lora` (default, default rank `8`): standard per-layer `lora_a` and
+    `lora_b` matrices. Best general default and required for
+    `--init-adapter`, `--expert-lora`, `--rslora`, and `--lora-plus-ratio`.
+  - `vera` (default rank `64`): freezes one shared random projection pair
+    across all adapted layers and trains only two diagonal vectors per
+    layer (`--vera-d-init`, default `0.1`). Much smaller optimizer state
+    when training high-rank adapters on tight memory.
+  - `tinylora` (default rank `2`): computes a frozen top-r SVD of each
+    target weight matrix without full dequantization and trains only a
+    tiny projection vector `v` of length `--tinylora-u` (default `1`).
+    Set `--tinylora-tie 0` to share one vector across every adapted
+    module (for example, `--tinylora-u 13 --tinylora-tie 0` trains 13
+    total parameters across the whole model), `1` (default) to keep each
+    module untied, or `N > 1` to share one vector per group of `N`
+    modules. Useful for ultra-low-parameter RLVR experiments with minimal
+    drift.
 - `--rslora` and `--lora-plus-ratio`: enable `--rslora` (`alpha / sqrt(rank)`)
   when experimenting with higher ranks (`32` and above) so update scale
   stays steady, and raise `--lora-plus-ratio` (for example `4.0` to `8.0`)
   to give `lora_b` a faster learning rate than `lora_a`.
 - `--init-adapter`: external GGUF adapters from llama.cpp with merged
-  shared-input pairs (such as `ssm_beta_alpha` and `attn_qkv_gate`) are
-  unpacked automatically. See [CLI reference](cli.md#gmlx-rl) for all
-  rank, scale, learning rate, and schedule defaults.
+  shared-input pairs (such as `ssm_beta_alpha` and `attn_qkv_gate`) and
+  3D `ffn_down_exps` expert pairs are unpacked automatically. Pass
+  `--stack-init-adapter` to keep the starting adapter frozen beside a
+  fresh trainable RL adapter at an independent rank and scale, and
+  `--export-delta-only` to write only the RL delta. See
+  [Preference optimization and SFT continuation](rl-preference.md#stacking-instead-of-editing)
+  and [CLI reference](cli.md#gmlx-rl) for all rank, scale, learning rate,
+  and schedule defaults.
 
 ## Memory preflight and tuning knobs
 
@@ -230,14 +260,16 @@ verifier and rerun without `--resume`.
 A fresh run refuses a checkpoint directory that already contains
 checkpoint files (`last`, `last.old`, `last.tmp`, or `state.json`). Pass
 `--resume` to continue after verifying the run fingerprint (model,
-`--init-adapter`, training prompts or pairs, `--reward-cmd`, `--steps`,
+`--init-adapter`, `--stack-init-adapter`, `--adapter-type`,
+`--vera-d-init`, `--tinylora-u`, `--tinylora-tie`, `--expert-lora`,
+`--expert-rank`, training prompts or pairs, `--reward-cmd`, `--steps`,
 `--temperature`, `--dpo-beta`, `--simpo-gamma`, `--hf-source`, and core
 training and optimizer settings). A finished run cannot be extended by
 raising `--steps` on `--resume` (start a new run with `--init-adapter`
 pointing at the exported adapter). Eval files, `--reward`, `--eval-every`,
 `--save-every`, `--grad-checkpoint`, `--chunk`, `--cache-limit-gb`,
-`--force`, `--strict-gap-guard`, `--reward-timeout`, and `--adapter-out`
-are not fingerprinted.
+`--force`, `--strict-gap-guard`, `--reward-timeout`, `--adapter-out`, and
+`--export-delta-only` are not fingerprinted.
 
 `--adapter-out` is refused if it matches `--init-adapter` or any base
 model shard (including case-insensitive aliases and symlinks). Pressing
@@ -289,8 +321,9 @@ out_path, n_modules = train_rl(
 
 In the Python API, `RLConfig.ckpt_dir` defaults to `None` (no checkpoints
 unless set), `RLConfig.steps` defaults to `None` (`100` for rollouts, `1`
-epoch offline), `RLConfig.rank` defaults to `None` (`8`, or inherited
-from `init_adapter`), `RLConfig.dpo_beta` defaults to `None` (`0.1` for
+epoch offline), `RLConfig.rank` defaults to `None` (`8` for `lora` or stacked
+`init_adapter`, `64` for `vera`, `2` for `tinylora`, or inherited from
+in-place `init_adapter`), `RLConfig.dpo_beta` defaults to `None` (`0.1` for
 `dpo`, `2.0` for `simpo`), and `RLConfig.learning_rate` defaults to
 `None` (`1e-4` for RLVR, `1e-5` for `dpo`/`simpo`). `RLConfig` fields
 that differ from CLI flags are `overlong_handling` (`--overlong`),
@@ -319,11 +352,18 @@ second and `model_config` third, and returns a summary `dict`.
   `--top-p`, `--top-k`, `--min-p`, or `--thinking-budget`).
 - Group rollouts do not share prompt KV prefixes. Each completion prefills
   its prompt separately.
-- Routed MoE expert-stack (`ffn_down_exps`) LoRA is not supported.
+- Routed MoE expert-stack LoRA (`--expert-lora`) adapts `SwitchGLU`
+  `down_proj` (`ffn_down_exps`) only. `gate_proj`, `up_proj`, planar int8
+  experts, native MXFP4/NVFP4 expert stacks, and non-GLU `SwitchMLP`
+  containers are not supported.
 - Output head weights (`lm_head`, `output.weight`) and tied output
   embeddings cannot be adapted.
-- `--init-adapter` refuses `token_embd`, output head, and routed-expert
-  LoRA pairs.
+- `--init-adapter` refuses output head LoRA pairs. `token_embd` LoRA
+  pairs require untied embeddings with `--stack-init-adapter
+  --export-delta-only`.
+- `--adapter-type vera` and `--adapter-type tinylora` do not support
+  `--init-adapter`, `--expert-lora`, `--lora-alpha`, `--rslora`, or
+  `--lora-plus-ratio`.
 - Kimi K3, DeepSeek-V4.1, Inkling 2, Hy4, Hy4-flash, and NemoChonk are
   refused, even with `--no-grad-checkpoint`.
 - LoRA dropout must stay `0.0`.

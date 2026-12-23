@@ -1,10 +1,18 @@
-"""Unified Continue/Superset SFT ``--init-adapter`` setup for RL training.
+"""SFT ``--init-adapter`` setup for RL training (Continue/Superset and Stacked modes).
 
 Loads an existing GGUF LoRA adapter through :func:`gmlx.load.adapter.load_lora_adapter`,
 unstacks merged shared-input pairs (``ssm_beta_alpha``, ``attn_qkv_gate``) with
-rank invariance, wraps the union of SFT and requested RL dense linear targets,
-and captures immutable float32 reference factors so ``sess.reference()`` matches
-the initial SFT policy exactly without keeping a second model copy in memory.
+rank invariance, supports dense and 3D ``SwitchGLU.down_proj`` expert stacks,
+and builds either:
+
+- **Unified Continue/Superset mode** (default): SFT targets inherit their
+  resolved rank and scale, non-SFT RL targets initialize at zero, and immutable
+  float32 reference factors preserve the initial SFT policy.
+- **Explicit Stacked mode** (``stack_init_adapter=True``): bare base leaves are
+  wrapped in :class:`StackedLoRALinear` / :class:`StackedLoRASwitchLinear`
+  holding frozen SFT factors beside fresh trainable RL factors at independent
+  rank and scale (and optional frozen ``LoRAKQuantEmbedding`` for ``token_embd``
+  pairs when ``export_delta_only=True`` and ``lora_rows`` is in ``static`` mode).
 """
 
 from __future__ import annotations
@@ -20,6 +28,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_unflatten
 
+from gmlx import lora_rows
 from gmlx.load import loadlog
 from gmlx.load.adapter import (
     LoraModule,
@@ -32,20 +41,36 @@ from gmlx.load.adapter import (
 )
 from gmlx.load.transforms import qk_permute_wire
 from gmlx.tune.checkpoint import layer_list
-from gmlx.tune.kquant_lora import is_kquant, lora_from_kquant
-from gmlx.tune.lora import _set_module, lora_scale
+from gmlx.tune.kquant_lora import (
+    KQuantLoRASwitchLinear,
+    StackedLoRALinear,
+    StackedLoRASwitchLinear,
+    is_kquant,
+    lora_from_kquant,
+)
+from gmlx.tune.lora import (
+    _all_switch_types,
+    _set_module,
+    collect_expert_down_targets,
+    lora_scale,
+    validate_expert_down_target,
+)
 
 _FORBIDDEN_HEAD_KEYS = frozenset({"lm_head", "output.weight"})
 
 
 @dataclass
 class ResolvedInitAdapter:
-    ref_factors: dict[str, tuple[mx.array, mx.array, float]]
+    ref_factors: dict[str, tuple[mx.array, mx.array, float]] | None
     n_modules: int
     n_sft_modules: int
     modal_rank: int
     modal_scale: float
     adapter_identity: dict[str, Any]
+    stacked: bool = False
+    has_token_embd: bool = False
+    sft_bytes: float = 0.0
+    rl_scale: float = 2.0
 
 
 def _is_all_zero(arr: mx.array) -> bool:
@@ -150,6 +175,24 @@ def _is_wrappable_dense(mod: Any, switch_types: tuple[type, ...]) -> bool:
     )
 
 
+def _dense_dims(mod: Any) -> tuple[int, int] | None:
+    """Return ``(in_dims, out_dims)`` for standard dense linear modules, or None."""
+    from mlx_kquant.codec_geometry import in_features
+    from mlx_kquant.nn import KQuantLinear
+
+    if isinstance(mod, KQuantLinear):
+        out_dims, row_bytes = mod.weight.shape
+        return int(in_features(mod.kquant_type, row_bytes)), int(out_dims)
+    if isinstance(mod, nn.QuantizedLinear):
+        out_dims = int(mod.weight.shape[0])
+        in_dims = int(mod.weight.shape[1]) * 32 // int(mod.bits)
+        return in_dims, out_dims
+    if isinstance(mod, nn.Linear):
+        out_dims, in_dims = mod.weight.shape
+        return int(in_dims), int(out_dims)
+    return None
+
+
 def _to_lora_linear(layer: Any, *, rank: int, scale: float, dropout: float) -> Any:
     from gmlx._vendor.mlx_lm.tuner.lora import LoRALinear
 
@@ -190,6 +233,28 @@ def _load_init_adapter(
     return load_lora_adapter(path, base_arch=base_arch)
 
 
+def _is_tied_embeddings(model: Any, cfg: dict[str, Any], text_cfg: dict[str, Any]) -> bool:
+    inner = getattr(model, "language_model", model)
+    if getattr(inner, "lm_head", None) is None:
+        return True
+    tied = cfg.get("tie_word_embeddings")
+    if tied is None:
+        tied = text_cfg.get("tie_word_embeddings")
+    if tied is None:
+        args = getattr(inner, "args", None) or getattr(inner, "config", None)
+        tied = getattr(args, "tie_word_embeddings", None)
+    return tied is True
+
+
+def _apply_root_updates(root: Any, updates: list[tuple[str, Any]]) -> None:
+    root_updates = [(p, m) for p, m in updates if "." not in p]
+    nested_updates = [(p, m) for p, m in updates if "." in p]
+    if nested_updates:
+        root.update_modules(tree_unflatten(nested_updates))
+    for p, m in root_updates:
+        _set_module(root, p, m)
+
+
 def prepare_lora_student_from_init(
     model: Any,
     config: Any,
@@ -204,22 +269,19 @@ def prepare_lora_student_from_init(
     dropout: float = 0.0,
     num_layers: int | None = None,
     keys: Iterable[str] | None = None,
+    expert_lora: bool = False,
+    expert_rank: int | None = None,
+    stack_init_adapter: bool = False,
+    export_delta_only: bool = False,
 ) -> ResolvedInitAdapter:
     """Adapt ``model`` in place starting from an SFT GGUF LoRA adapter.
 
-    Uses Unified Continue/Superset mode: SFT targets inherit their resolved
-    rank and scale, non-SFT RL targets initialize at zero with the requested
-    (or modal SFT) rank and scale, and immutable reference factors preserve
-    the exact initial SFT policy.
+    Supports both Continue/Superset mode (``stack_init_adapter=False``) and
+    explicit Stacked Mode (``stack_init_adapter=True``), across dense linear
+    projections and 3D ``SwitchGLU.down_proj`` expert stacks.
     """
-    from gmlx._vendor.mlx_lm.models.switch_layers import (
-        QuantizedSwitchLinear,
-        SwitchLinear,
-    )
     from gmlx._vendor.mlx_lm.tuner.lora import LoRALinear
-    from mlx_kquant.nn import KQuantSwitchLinear
-
-    from gmlx.load.modules import drop_fused_children
+    from gmlx.load.modules import LoRAKQuantEmbedding, drop_fused_children
 
     if lora_alpha is not None and scale is not None:
         raise ValueError("specify at most one of lora_alpha and scale")
@@ -227,6 +289,10 @@ def prepare_lora_student_from_init(
         raise ValueError("rslora cannot be combined with raw scale; pass lora_alpha")
     if rank is not None and int(rank) < 1:
         raise ValueError(f"rank must be >= 1, got {rank}")
+    if expert_rank is not None and int(expert_rank) < 1:
+        raise ValueError(f"expert_rank must be >= 1, got {expert_rank}")
+    if export_delta_only and not stack_init_adapter:
+        raise ValueError("--export-delta-only requires --stack-init-adapter")
 
     plan = _load_init_adapter(os.path.expanduser(adapter_path), base_arch=base_arch)
     cfg = _config_as_dict(config)
@@ -240,22 +306,33 @@ def prepare_lora_student_from_init(
     prefix = "language_model." if root is not model else ""
     plan = _fold_loop(plan, _visit_loop(cfg, text_cfg))
 
-    for p, lm in plan.modules.items():
+    emb_paths: list[str] = []
+    for p, lm in sorted(plan.modules.items()):
         if _is_forbidden_head(p):
             raise ValueError(
                 f"--init-adapter targets output head module {p!r}, which RL "
                 "training cannot adapt"
             )
         if lm.embedding:
-            raise ValueError(
-                f"--init-adapter targets embedding module {p!r} "
-                "(token_embd LoRA pairs are not supported by gmlx rl)"
-            )
-        if lm.experts:
-            raise ValueError(
-                f"--init-adapter targets routed-expert module {p!r}, "
-                "which gmlx rl does not support"
-            )
+            if not stack_init_adapter:
+                raise ValueError(
+                    f"--init-adapter targets embedding module {p!r}; pass "
+                    "--stack-init-adapter --export-delta-only to train on top "
+                    "of an adapter with token_embd pairs"
+                )
+            if not export_delta_only:
+                raise ValueError(
+                    f"--init-adapter targets embedding module {p!r}; pass "
+                    "--export-delta-only when stacking an adapter with "
+                    "token_embd pairs"
+                )
+            if _is_tied_embeddings(model, cfg, text_cfg):
+                raise ValueError(
+                    f"--init-adapter targets tied embedding module {p!r}, "
+                    "which also acts as the output head and cannot be used "
+                    "in RL training"
+                )
+            emb_paths.append(p)
 
     merged_pairs: list[tuple[str, str]] = []
     seen_pairs: set[tuple[str, str]] = set()
@@ -272,29 +349,52 @@ def prepare_lora_student_from_init(
     plan = _split_merged(root, plan)
 
     by_root = dict(root.named_modules())
-    switch_types = (KQuantSwitchLinear, SwitchLinear, QuantizedSwitchLinear)
+    switch_types = _all_switch_types()
+
     for p in sorted(plan.modules):
+        lm = plan.modules[p]
         mod = by_root.get(p)
         if mod is None:
+            kind = "expert target" if lm.experts else "target"
             raise ValueError(
-                f"--init-adapter target {p!r} has no matching module in the model"
+                f"--init-adapter {kind} {p!r} has no matching module in the model"
             )
-        if not _is_wrappable_dense(mod, switch_types):
+        if lm.embedding:
+            continue
+        if lm.experts:
+            if lm.transform != "passthrough":
+                raise ValueError(
+                    f"--init-adapter expert target {p!r} has unsupported "
+                    f"transform {lm.transform!r}"
+                )
+            validate_expert_down_target(by_root, p)
+        elif not _is_wrappable_dense(mod, switch_types):
             raise ValueError(
                 f"--init-adapter target {p!r} is a {type(mod).__name__}, "
                 "not a wrappable dense linear layer"
             )
 
-    non_merged_ranks = [
-        int(lm.rank) for p, lm in plan.modules.items() if p not in merged_paths
+    non_merged_dense_ranks = [
+        int(lm.rank)
+        for p, lm in plan.modules.items()
+        if p not in merged_paths and not lm.embedding and not lm.experts
     ]
-    r_modal_non_merged = _modal_rank(non_merged_ranks)
+    r_modal_non_merged = _modal_rank(non_merged_dense_ranks)
 
-    sft_entries: dict[str, tuple[mx.array, mx.array, int, float]] = {}
+    sft_dense: dict[str, tuple[mx.array, mx.array, int, float]] = {}
+    sft_experts: dict[str, tuple[mx.array, mx.array, int, float]] = {}
     untrained_sibling_ranks: dict[str, int] = {}
 
     for p, lm in sorted(plan.modules.items()):
-        if p in merged_paths:
+        if p in merged_paths or lm.embedding:
+            continue
+        if lm.experts:
+            sft_experts[p] = (
+                lm.a.astype(mx.float32),
+                lm.b.astype(mx.float32),
+                int(lm.rank),
+                float(lm.scale),
+            )
             continue
         b = lm.b.astype(mx.float32)
         if lm.transform == "qk_permute":
@@ -310,7 +410,7 @@ def prepare_lora_student_from_init(
                 f"--init-adapter target {p!r} has unsupported transform "
                 f"{lm.transform!r}"
             )
-        sft_entries[p] = (
+        sft_dense[p] = (
             lm.a.astype(mx.float32),
             b,
             int(lm.rank),
@@ -326,17 +426,25 @@ def prepare_lora_student_from_init(
             alpha=float(plan.alpha),
             r_modal=r_modal_non_merged,
         )
-        sft_entries.update(active_pair)
+        sft_dense.update(active_pair)
         untrained_sibling_ranks.update(sibling_ranks)
 
-    modal_rank, modal_scale = _modal_rank_scale(sft_entries)
+    all_sft_entries = {**sft_dense, **sft_experts}
+    if all_sft_entries:
+        modal_rank, modal_scale = _modal_rank_scale(all_sft_entries)
+    elif emb_paths:
+        first_emb = plan.modules[emb_paths[0]]
+        modal_rank, modal_scale = int(first_emb.rank), float(first_emb.scale)
+    else:
+        raise ValueError("--init-adapter contained no supported LoRA modules")
 
     id_to_root_path = {id(m): p for p, m in by_root.items()}
     layers = _layer_list(model)
     target_layers = (
         layers if num_layers is None else layers[-max(int(num_layers), 0) :]
     )
-    rl_paths: set[str] = set()
+
+    rl_dense_paths: set[str] = set()
     if keys is None:
         key_set: set[str] = set()
 
@@ -355,18 +463,22 @@ def prepare_lora_student_from_init(
                 if k in key_set and _is_wrappable_dense(m, switch_types):
                     rp = id_to_root_path.get(id(m))
                     if rp is not None and not _is_forbidden_head(rp):
-                        rl_paths.add(rp)
+                        rl_dense_paths.add(rp)
         for k, m in model.named_modules():
             if k in key_set and _is_wrappable_dense(m, switch_types):
                 rp = id_to_root_path.get(id(m))
                 if rp is not None and not _is_forbidden_head(rp):
-                    rl_paths.add(rp)
+                    rl_dense_paths.add(rp)
 
-    all_targets = sorted(set(sft_entries) | rl_paths)
-    if not all_targets:
-        raise ValueError(
-            "no module matched --init-adapter or requested LoRA keys; nothing would train"
-        )
+    rl_expert_paths: set[str] = set()
+    if expert_lora:
+        exp_targets = collect_expert_down_targets(root, target_layers)
+        if not exp_targets:
+            raise ValueError(
+                "expert_lora=True found no supported SwitchGLU down_proj "
+                "expert stacks to adapt"
+            )
+        rl_expert_paths = {dp for dp, _c, _d in exp_targets}
 
     has_scale_override = (scale is not None) or (lora_alpha is not None) or bool(rslora)
 
@@ -376,27 +488,185 @@ def prepare_lora_student_from_init(
         alpha_t = 2.0 * float(r_t) if lora_alpha is None else float(lora_alpha)
         return lora_scale(r_t, alpha=alpha_t, rslora=rslora)
 
+    adapter_identity = {
+        "sha256": plan.sha256,
+        "nbytes": plan.nbytes,
+        "arch": plan.arch,
+    }
+
+    # --- Explicit Stacked Mode ---
+    if stack_init_adapter:
+        if emb_paths and lora_rows.mode() != "static":
+            raise RuntimeError(
+                "Stacked Mode with token_embd requires lora_rows static mode "
+                f"(got {lora_rows.mode()!r})"
+            )
+        r_rl = 8 if rank is None else int(rank)
+        s_rl = _requested_scale(r_rl)
+        r_exp = r_rl if expert_rank is None else int(expert_rank)
+        s_exp = _requested_scale(r_exp)
+
+        all_dense = sorted(set(sft_dense) | rl_dense_paths)
+        all_experts = sorted(set(sft_experts) | rl_expert_paths)
+        if not (rl_dense_paths or rl_expert_paths):
+            raise ValueError(
+                "no trainable RL target matched requested LoRA keys; nothing would train"
+            )
+
+        updates: list[tuple[str, Any]] = []
+        sft_bytes = 0.0
+
+        if emb_paths:
+            from gmlx.load.modules import _EMBEDDING_LEAVES, _embedding_refusal
+
+            for ep in emb_paths:
+                lm_e = plan.modules[ep]
+                base_emb = by_root[ep]
+                if not isinstance(base_emb, _EMBEDDING_LEAVES):
+                    raise ValueError(
+                        f"--init-adapter token_embd target {ep!r} is unsupported "
+                        f"type {type(base_emb).__name__}"
+                    )
+                why = _embedding_refusal(base_emb, lm_e, cfg)
+                if why is not None:
+                    raise ValueError(f"--init-adapter token_embd rejected: {why}")
+                wrapped_emb = LoRAKQuantEmbedding(
+                    base_emb, lm_e.a, lm_e.b, lm_e.scale, slot=0
+                )
+                sft_bytes += float(lm_e.a.nbytes + lm_e.b.nbytes)
+                updates.append((ep, wrapped_emb))
+
+        for p in all_dense:
+            base_mod = by_root[p]
+            if p in sft_dense:
+                a_sft, b_sft, _r_m, s_m = sft_dense[p]
+                a_sft_t = mx.contiguous(a_sft.T.astype(mx.float32))
+                b_sft_t = mx.contiguous(b_sft.T.astype(mx.float32))
+                dims = _dense_dims(base_mod)
+                if dims is not None and (
+                    a_sft_t.shape[0] != dims[0] or b_sft_t.shape[1] != dims[1]
+                ):
+                    raise ValueError(
+                        f"--init-adapter factor shape mismatch on {p!r}: base "
+                        f"expects ({dims[0]}, r) / (r, {dims[1]}), got "
+                        f"{tuple(a_sft_t.shape)} / {tuple(b_sft_t.shape)}"
+                    )
+                want_rl = p in rl_dense_paths
+                wrapped = StackedLoRALinear(
+                    base_mod,
+                    sft_a_t=a_sft_t,
+                    sft_b_t=b_sft_t,
+                    sft_scale=s_m,
+                    r_rl=r_rl if want_rl else 0,
+                    scale_rl=s_rl if want_rl else 0.0,
+                    dropout=dropout,
+                )
+                sft_bytes += float(wrapped.sft_nbytes)
+                updates.append((p, wrapped))
+            else:
+                updates.append(
+                    (p, _to_lora_linear(base_mod, rank=r_rl, scale=s_rl, dropout=dropout))
+                )
+
+        for p in all_experts:
+            base_mod = by_root[p]
+            if p in sft_experts:
+                a_sft, b_sft, _r_m, s_m = sft_experts[p]
+                a_sft_t = mx.contiguous(mx.swapaxes(a_sft, 1, 2).astype(mx.float32))
+                b_sft_t = mx.contiguous(mx.swapaxes(b_sft, 1, 2).astype(mx.float32))
+                want_rl = p in rl_expert_paths
+                wrapped = StackedLoRASwitchLinear(
+                    base_mod,
+                    sft_a_t=a_sft_t,
+                    sft_b_t=b_sft_t,
+                    sft_scale=s_m,
+                    r_rl=r_exp if want_rl else 0,
+                    scale_rl=s_exp if want_rl else 0.0,
+                    dropout=dropout,
+                )
+                sft_bytes += float(wrapped.sft_nbytes)
+                updates.append((p, wrapped))
+            else:
+                updates.append(
+                    (
+                        p,
+                        KQuantLoRASwitchLinear.from_base(
+                            base_mod, r=r_exp, scale=s_exp, dropout=dropout
+                        ),
+                    )
+                )
+
+        _apply_root_updates(root, updates)
+        model.freeze()
+        count = 0
+
+        def _unfreeze_stacked(_k: str, m: Any) -> None:
+            nonlocal count
+            if isinstance(m, (LoRALinear, KQuantLoRASwitchLinear)):
+                m.unfreeze(keys=["lora_a", "lora_b"], recurse=False)
+                count += 1
+            elif isinstance(m, (StackedLoRALinear, StackedLoRASwitchLinear)) and m._has_rl:
+                m.unfreeze(keys=["lora_a", "lora_b"], recurse=False)
+                count += 1
+
+        model.apply_to_modules(_unfreeze_stacked)
+        return ResolvedInitAdapter(
+            ref_factors=None,
+            n_modules=count,
+            n_sft_modules=len(all_sft_entries) + len(emb_paths),
+            modal_rank=r_rl,
+            modal_scale=s_rl,
+            adapter_identity=adapter_identity,
+            stacked=True,
+            has_token_embd=bool(emb_paths),
+            sft_bytes=sft_bytes,
+            rl_scale=s_rl,
+        )
+
+    # --- Unified Continue / Superset Mode ---
+    all_dense = sorted(set(sft_dense) | rl_dense_paths)
+    all_experts = sorted(set(sft_experts) | rl_expert_paths)
+    if not (all_dense or all_experts):
+        raise ValueError(
+            "no module matched --init-adapter or requested LoRA keys; nothing would train"
+        )
+
     if rank is not None:
         req_r = int(rank)
-        for p, (_a, _b, r_m, _s_m) in sorted(sft_entries.items()):
+        for p, (_a, _b, r_m, _s_m) in sorted(sft_dense.items()):
             if r_m != req_r:
                 raise ValueError(
                     f"--rank {req_r} conflicts with --init-adapter target {p!r} "
                     f"(resolved rank {r_m})"
                 )
-        for p in sorted(all_targets):
+        for p in all_dense:
             if p in untrained_sibling_ranks and untrained_sibling_ranks[p] != req_r:
                 raise ValueError(
                     f"--rank {req_r} conflicts with untrained merged-pair sibling "
                     f"{p!r} (must inherit sibling rank {untrained_sibling_ranks[p]})"
                 )
+        if expert_rank is None:
+            for p, (_a, _b, r_m, _s_m) in sorted(sft_experts.items()):
+                if r_m != req_r:
+                    raise ValueError(
+                        f"--rank {req_r} conflicts with --init-adapter expert "
+                        f"target {p!r} (resolved rank {r_m})"
+                    )
+    if expert_rank is not None:
+        req_er = int(expert_rank)
+        for p, (_a, _b, r_m, _s_m) in sorted(sft_experts.items()):
+            if r_m != req_er:
+                raise ValueError(
+                    f"--expert-rank {req_er} conflicts with --init-adapter expert "
+                    f"target {p!r} (resolved rank {r_m})"
+                )
 
-    init_specs: dict[str, tuple[int, float, mx.array | None, mx.array | None]] = {}
     ref_factors: dict[str, tuple[mx.array, mx.array, float]] = {}
+    updates_cont: list[tuple[str, Any]] = []
 
-    for p in all_targets:
-        if p in sft_entries:
-            a_sft, b_sft, r_m, s_m = sft_entries[p]
+    for p in all_dense:
+        if p in sft_dense:
+            a_sft, b_sft, r_m, s_m = sft_dense[p]
             s_new = _requested_scale(r_m) if has_scale_override else s_m
             if not math.isclose(s_new, s_m, rel_tol=1e-6, abs_tol=1e-9):
                 if not rescale_init_scale:
@@ -412,23 +682,7 @@ def prepare_lora_student_from_init(
             b_ref_t = mx.contiguous(b_sft.T.astype(mx.float32))
             b_init_t = mx.contiguous(b_init.T.astype(mx.float32))
             mx.eval(a_t, b_ref_t, b_init_t)
-            ref_factors[prefix + p] = (a_t, b_ref_t, float(s_m))
-            init_specs[p] = (r_m, float(s_new), a_t, b_init_t)
-        else:
-            if p in untrained_sibling_ranks:
-                r_t = untrained_sibling_ranks[p]
-            elif rank is not None:
-                r_t = int(rank)
-            else:
-                r_t = modal_rank
-            s_t = _requested_scale(r_t) if has_scale_override else modal_scale
-            init_specs[p] = (r_t, float(s_t), None, None)
-
-    updates = []
-    for p in all_targets:
-        r_t, s_t, a_t, b_init_t = init_specs[p]
-        wrapped = _to_lora_linear(by_root[p], rank=r_t, scale=s_t, dropout=dropout)
-        if a_t is not None and b_init_t is not None:
+            wrapped = _to_lora_linear(by_root[p], rank=r_m, scale=float(s_new), dropout=dropout)
             if a_t.shape != wrapped.lora_a.shape or b_init_t.shape != wrapped.lora_b.shape:
                 raise ValueError(
                     f"--init-adapter factor shape mismatch on {p!r}: expected "
@@ -437,35 +691,88 @@ def prepare_lora_student_from_init(
                 )
             wrapped.lora_a = a_t
             wrapped.lora_b = b_init_t
-        updates.append((p, wrapped))
-    root_updates = [(p, m) for p, m in updates if "." not in p]
-    nested_updates = [(p, m) for p, m in updates if "." in p]
-    if nested_updates:
-        root.update_modules(tree_unflatten(nested_updates))
-    for p, m in root_updates:
-        _set_module(root, p, m)
+            ref_factors[prefix + p] = (a_t, b_ref_t, float(s_m))
+            updates_cont.append((p, wrapped))
+        else:
+            if p in untrained_sibling_ranks:
+                r_t = untrained_sibling_ranks[p]
+            elif rank is not None:
+                r_t = int(rank)
+            else:
+                r_t = modal_rank
+            s_t = _requested_scale(r_t) if has_scale_override else modal_scale
+            wrapped = _to_lora_linear(by_root[p], rank=r_t, scale=float(s_t), dropout=dropout)
+            updates_cont.append((p, wrapped))
 
+    exp_modal_rank, exp_modal_scale = (
+        _modal_rank_scale(sft_experts) if sft_experts else (modal_rank, modal_scale)
+    )
+    for p in all_experts:
+        if p in sft_experts:
+            a_sft, b_sft, r_m, s_m = sft_experts[p]
+            s_new = _requested_scale(r_m) if has_scale_override else s_m
+            if not math.isclose(s_new, s_m, rel_tol=1e-6, abs_tol=1e-9):
+                if not rescale_init_scale:
+                    raise ValueError(
+                        f"requested LoRA scale {s_new:.6g} conflicts with "
+                        f"--init-adapter expert scale {s_m:.6g} on {p!r}; pass "
+                        "--rescale-init-scale to rescale initial lora_b"
+                    )
+                b_init = b_sft * (s_m / s_new)
+            else:
+                b_init = b_sft
+            a_t = mx.contiguous(mx.swapaxes(a_sft, 1, 2).astype(mx.float32))
+            b_ref_t = mx.contiguous(mx.swapaxes(b_sft, 1, 2).astype(mx.float32))
+            b_init_t = mx.contiguous(mx.swapaxes(b_init, 1, 2).astype(mx.float32))
+            mx.eval(a_t, b_ref_t, b_init_t)
+            wrapped = KQuantLoRASwitchLinear.from_base(
+                by_root[p], r=r_m, scale=float(s_new), dropout=dropout
+            )
+            if a_t.shape != wrapped.lora_a.shape or b_init_t.shape != wrapped.lora_b.shape:
+                raise ValueError(
+                    f"--init-adapter expert factor shape mismatch on {p!r}: expected "
+                    f"lora_a {tuple(wrapped.lora_a.shape)} / lora_b {tuple(wrapped.lora_b.shape)}, "
+                    f"got {tuple(a_t.shape)} / {tuple(b_init_t.shape)}"
+                )
+            wrapped.lora_a = a_t
+            wrapped.lora_b = b_init_t
+            ref_factors[prefix + p] = (a_t, b_ref_t, float(s_m))
+            updates_cont.append((p, wrapped))
+        else:
+            if expert_rank is not None:
+                r_t = int(expert_rank)
+            elif rank is not None:
+                r_t = int(rank)
+            else:
+                r_t = exp_modal_rank
+            s_t = _requested_scale(r_t) if has_scale_override else exp_modal_scale
+            wrapped = KQuantLoRASwitchLinear.from_base(
+                by_root[p], r=r_t, scale=float(s_t), dropout=dropout
+            )
+            updates_cont.append((p, wrapped))
+
+    _apply_root_updates(root, updates_cont)
     model.freeze()
     count = 0
 
-    def _unfreeze(_k: str, m: Any) -> None:
+    def _unfreeze_cont(_k: str, m: Any) -> None:
         nonlocal count
-        if isinstance(m, LoRALinear):
+        if isinstance(m, (LoRALinear, KQuantLoRASwitchLinear)):
             m.unfreeze(keys=["lora_a", "lora_b"], recurse=False)
             count += 1
 
-    model.apply_to_modules(_unfreeze)
+    model.apply_to_modules(_unfreeze_cont)
     return ResolvedInitAdapter(
         ref_factors=ref_factors,
         n_modules=count,
-        n_sft_modules=len(sft_entries),
+        n_sft_modules=len(all_sft_entries),
         modal_rank=modal_rank,
         modal_scale=modal_scale,
-        adapter_identity={
-            "sha256": plan.sha256,
-            "nbytes": plan.nbytes,
-            "arch": plan.arch,
-        },
+        adapter_identity=adapter_identity,
+        stacked=False,
+        has_token_embd=False,
+        sft_bytes=0.0,
+        rl_scale=modal_scale,
     )
 
 

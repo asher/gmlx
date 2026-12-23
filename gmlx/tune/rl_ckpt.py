@@ -140,16 +140,30 @@ def rl_fingerprint(
         "clip_high": float(cfg.clip_high),
         "entropy_coef": float(cfg.entropy_coef),
         "rank": (
-            8
-            if cfg.rank is None and cfg.init_adapter is None
+            (
+                64
+                if cfg.adapter_type == "vera"
+                else (2 if cfg.adapter_type == "tinylora" else 8)
+            )
+            if cfg.rank is None
+            and (cfg.init_adapter is None or cfg.stack_init_adapter)
             else (None if cfg.rank is None else int(cfg.rank))
         ),
+        "adapter_type": cfg.adapter_type,
+        "vera_d_init": float(cfg.vera_d_init),
+        "tinylora_u": int(cfg.tinylora_u),
+        "tinylora_tie": int(cfg.tinylora_tie),
         "lora_alpha": None if cfg.lora_alpha is None else float(cfg.lora_alpha),
         "raw_scale": None if cfg.scale is None else float(cfg.scale),
         "lora_scale": float(lora_mult),
         "rslora": bool(cfg.rslora),
         "init_adapter": init_adapter_ident,
         "rescale_init_scale": bool(cfg.rescale_init_scale),
+        "stack_init_adapter": bool(cfg.stack_init_adapter),
+        "expert_lora": bool(cfg.expert_lora),
+        "expert_rank": (
+            None if cfg.expert_rank is None else int(cfg.expert_rank)
+        ),
         "learning_rate": eff_lr,
         "lora_plus_ratio": float(cfg.lora_plus_ratio),
         "warmup": float(cfg.warmup),

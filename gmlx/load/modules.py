@@ -1149,6 +1149,7 @@ def _make_fused_kquant(base_cls, caps):
                     and not getattr(self, "_kq_weights_swapped", False)
                     and getattr(self, "_kq_shexp_mod", None) is None
                     and getattr(self, "_kq_glu_act", "silu") != "swiglu_clamp"
+                    and isinstance(down, KQuantSwitchLinear)
                     and "bias" not in down)
 
         def dedupes_rows(self, rows: int, pairs: int) -> bool:
@@ -1161,6 +1162,7 @@ def _make_fused_kquant(base_cls, caps):
                     and pairs < getattr(self, "_kq_fused_pairs", 64)
                     and not self.training
                     and _kq_fused_device_ok(self)
+                    and isinstance(self.down_proj, KQuantSwitchLinear)
                     and isinstance(self.gate_proj.kquant_type, str)
                     and not caps.qf_codec(self.gate_proj.kquant_type))
 
@@ -1169,6 +1171,7 @@ def _make_fused_kquant(base_cls, caps):
             and any subclass that owns its own forward (the LoRA wrap)."""
             return (
                 _FUSED_MOE_ENABLED
+                and isinstance(self.down_proj, KQuantSwitchLinear)
                 and (indices.size < getattr(self, "_kq_fused_pairs", 64)
                      or getattr(self, "_kq_arena_rows", False))
                 and x.dtype in (mx.bfloat16, mx.float16, mx.float32)
@@ -2476,8 +2479,10 @@ def _make_fused_gemma_experts(base_cls, caps):
 
         def _kq_lora_on(self):
             """Whether an adapted ``switch_glu`` has a slot on in this
-            forward. A stamped down leaf with no slots on record counts as
-            on."""
+            forward. A training LoRA wrapper or stamped down leaf with no
+            slots on record counts as on."""
+            if not isinstance(self.switch_glu.down_proj, KQuantSwitchLinear):
+                return True
             slots = self.__dict__.get("_kq_lora_slots")
             if slots is None:
                 return getattr(self.switch_glu.down_proj, "_kq_lora",
