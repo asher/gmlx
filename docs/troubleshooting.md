@@ -17,6 +17,7 @@ agent or chat app that does not connect, read its entry under
 - [Clusters](#clusters)
 - [Voice](#voice)
 - [Distillation](#distillation)
+- [Reinforcement learning](#reinforcement-learning)
 - [Logs and files](#logs-and-files)
 
 ## Installing
@@ -750,6 +751,16 @@ you trust a folder that only an earlier session shared, run
 [Distillation troubleshooting](distill-troubleshooting.md)
 covers each step, and [gmlx distill](distill-reference.md) lists the exit
 codes.
+
+## Reinforcement learning
+
+### An RL or preference run stalls, truncates, or overfits
+
+[Reinforcement learning troubleshooting](rl.md#troubleshooting) covers
+RLVR runs (`novar=1.00`, truncation, verifier errors, and drift),
+[Preference troubleshooting](rl-preference.md#troubleshooting) covers
+DPO, SimPO, and `--init-adapter` issues, and
+[Exit codes](cli.md#exit-codes) lists `gmlx rl` exit codes.
 
 ## Logs and files
 

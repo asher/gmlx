@@ -63,7 +63,7 @@ function receives `(meta, traj)` and returns a finite `int` or `float`
 | `completion_ids` | Generated token ids, including any terminating stop token. |
 | `meta` | Copy of the prompt row's `meta` dictionary. |
 | `prompt_text` | Rendered prompt string passed to the model. |
-| `prompt_id` | Optional `id` from the prompt row, or `None`. |
+| `prompt_id` | Optional `id` from the prompt row (integer ids are converted to `str`), or `None`. |
 
 Score `traj.answer_text` rather than `traj.text` on thinking models so an
 answer inside the scratchpad does not earn credit by mistake.
@@ -71,9 +71,9 @@ answer inside the scratchpad does not earn credit by mistake.
 ### Subprocess worker (`--reward-cmd`)
 
 The worker spawns once before the model loads, directly without a shell
-(pipes, redirects, environment variables, and `~` expansion do not apply).
-It runs in its own process group so Ctrl-C lets the current step finish
-cleanly. A missing executable or immediate startup crash fails before
+(pipes, redirects, shell `$VAR` expansion, and `~` expansion do not apply,
+though the worker still inherits the parent process environment). It runs
+in its own process group so Ctrl-C lets the current step finish cleanly. A missing executable or immediate startup crash fails before
 model load. Its stderr prints directly to your terminal.
 
 Each step writes one JSON line to stdin and waits up to
@@ -168,8 +168,8 @@ Key RLVR and LoRA options:
 - `--kl-beta` (default `0.0`): Schulman k3 KL penalty against the frozen
   reference model (`0.0` skips the reference pass, refused on `dpo` and
   `simpo`).
-- `--mu-steps` (default `1`): optimizer updates per rollout batch. Values
-  above `1` apply ratio clipping via `--clip-low` (`0.2`) and
+- `--mu-steps` (default `1`): optimizer updates per rollout batch. In
+  RLVR, values above `1` apply ratio clipping via `--clip-low` (`0.2`) and
   `--clip-high` (`0.28`).
 - `--tis-cap` (default `2.0`): caps truncated importance sampling weights
   (`0` disables).
@@ -182,8 +182,9 @@ Key RLVR and LoRA options:
 - `--keys` (default: `self_attn.q_proj`, `self_attn.k_proj`,
   `self_attn.v_proj`, `self_attn.o_proj`, `mlp.gate_proj`, `mlp.up_proj`,
   `mlp.down_proj`): layer-relative Python module paths to adapt. These 7
-  defaults skip GDN `linear_attn.*` projections on Qwen3.5/3.6/3.8/4 and
-  routed MoE expert stacks. Output head keys are refused.
+  defaults skip [GDN](glossary.md#gdn) `linear_attn.*` projections on
+  Qwen3.5, 3.6, 3.8, and 4 and routed MoE expert stacks. Output head keys
+  are refused.
 - `--num-layers` (default: all layers): adapt only the top N decoder
   layers.
 - `--rslora` and `--lora-plus-ratio`: enable `--rslora` (`alpha / sqrt(rank)`)
@@ -241,13 +242,14 @@ are not fingerprinted.
 `--adapter-out` is refused if it matches `--init-adapter` or any base
 model shard (including case-insensitive aliases and symlinks). Pressing
 Ctrl-C once finishes the current step, saves a checkpoint if enabled and
-past step 0, exports the adapter if at least one step finished, and exits
-with code `130`. If Ctrl-C arrives before step 0 finishes (including
-during model load), no adapter is written. Pressing Ctrl-C a second time
-aborts the run. When no `--reward-cmd` worker is running, the default
-signal handler takes over on the first press so the second Ctrl-C stops
-right away. With a worker running, the second press waits for the
-current GPU call to return, kills the worker process group, and exits.
+at least one step finished, exports the adapter, and exits with code
+`130`. If Ctrl-C arrives before step 0 starts (during model load, startup
+checks, or step-0 eval), no checkpoint and no adapter are written.
+Pressing Ctrl-C a second time aborts the run. When no `--reward-cmd`
+worker is running, the default signal handler takes over on the first
+press so the second Ctrl-C stops right away. With a worker running, the
+second press waits for the current GPU call to return, kills the worker
+process group, and exits.
 
 ## Python API
 
@@ -264,27 +266,48 @@ def score(meta: dict, traj: RolloutTrajectory) -> float:
 
 out_path, n_modules = train_rl(
     "model.gguf",
-    prompts=[{"prompt": "What is 6 * 7? End with 'ANSWER: <int>'.", "meta": {"answer": "42"}}],
+    prompts=[
+        {
+            "prompt": "Compute 347 * 29. Show brief steps and end with 'ANSWER: <int>'.",
+            "meta": {"answer": "10063"},
+        }
+    ],
     reward_fn=score,
     out_path="math-rl.gguf",
-    config=RLConfig(algo="dr_grpo", steps=20, group_size=4, rank=8),
+    config=RLConfig(
+        algo="dr_grpo",
+        steps=4,
+        prompts_per_step=1,
+        group_size=4,
+        max_completion_tokens=192,
+        thinking="off",
+        rank=8,
+    ),
+    log_fn=print,
 )
 ```
 
 In the Python API, `RLConfig.ckpt_dir` defaults to `None` (no checkpoints
-unless set), `RLConfig.dpo_beta` defaults to `None` (`0.1` for `dpo`,
-`2.0` for `simpo`), and `RLConfig.learning_rate` defaults to `None`
-(`1e-4` for RLVR, `1e-5` for `dpo`/`simpo`). `RLConfig` fields that
-differ from CLI flags are `overlong_handling` (`--overlong`),
+unless set), `RLConfig.steps` defaults to `None` (`100` for rollouts, `1`
+epoch offline), `RLConfig.rank` defaults to `None` (`8`, or inherited
+from `init_adapter`), `RLConfig.dpo_beta` defaults to `None` (`0.1` for
+`dpo`, `2.0` for `simpo`), and `RLConfig.learning_rate` defaults to
+`None` (`1e-4` for RLVR, `1e-5` for `dpo`/`simpo`). `RLConfig` fields
+that differ from CLI flags are `overlong_handling` (`--overlong`),
 `apply_chat_template=False` (`--no-chat-template`), `tis_cap=None`
-(`--tis-cap 0`), and `eval_dpo_pairs` (`--eval-dpo-data`). Both
-`RLConfig.eval_prompts` and `RLConfig.eval_dpo_pairs` take sequences of
-row dicts rather than JSONL file paths.
+(`--tis-cap 0`), and `eval_dpo_pairs` (`--eval-dpo-data`). All prompt and
+pair arguments (`prompts`, `dpo_pairs`, `RLConfig.eval_prompts`, and
+`RLConfig.eval_dpo_pairs`) take sequences of row dicts rather than JSONL
+file paths.
 
 `train_rl()` requires `out_path` and accepts `prompts`, `dpo_pairs`,
 `reward_fn`, `config`, `should_stop`, and `log_fn` as keyword arguments,
-returning `(out_path, n_modules)`. Use `train_rl_model()` when you already
-hold a loaded model and tokenizer (it returns a summary `dict`).
+returning `(out_path, n_modules)`. Pass `log_fn=print` to stream step
+logs (the default is silent). Use `train_rl_model(model, tokenizer,
+model_config, ...)` when you already hold a loaded model from
+`load_model()`. Note that `load_model()` returns
+`(model, config, tokenizer)`, while `train_rl_model()` takes `tokenizer`
+second and `model_config` third, and returns a summary `dict`.
 
 ## Limitations
 
@@ -292,6 +315,8 @@ hold a loaded model and tokenizer (it returns a summary `dict`).
   streaming).
 - Single-turn text-only prompts only (no VLM `--mmproj` image or audio
   inputs, and no multi-turn environment loops).
+- Rollouts sample from the full vocabulary at `--temperature` only (no
+  `--top-p`, `--top-k`, `--min-p`, or `--thinking-budget`).
 - Group rollouts do not share prompt KV prefixes. Each completion prefills
   its prompt separately.
 - Routed MoE expert-stack (`ffn_down_exps`) LoRA is not supported.
@@ -303,4 +328,8 @@ hold a loaded model and tokenizer (it returns a summary `dict`).
   refused, even with `--no-grad-checkpoint`.
 - LoRA dropout must stay `0.0`.
 - `--kv-bits` uses affine uniform quantization only (`2`, `3`, `4`, `6`,
-  or `8` bits, group size 64, head dimension divisible by 64).
+  or `8` bits, group size 64, head dimension divisible by 64). Invalid
+  bit widths and head dimensions not divisible by 64 are refused.
+  Attention stacks that do not support uniform KV quantization (such as
+  MLA, pooled caches, or rotating caches with kept sink tokens) warn and
+  fall back to fp16.

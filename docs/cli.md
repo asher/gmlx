@@ -1134,11 +1134,11 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `model`, positional | Required | Train on this base GGUF or config id. |
 | `--config FILE` | First default location | Resolve a model id or alias against this YAML config. |
 | `--prompts PATH` | None | Read training prompts from this JSONL file for RLVR or online DPO/SimPO (`split: eval` goes to eval). |
-| `--eval-prompts PATH` | None | Read held-out greedy eval prompts from this JSONL file. |
+| `--eval-prompts PATH` | None | Read held-out greedy eval prompts from this JSONL file (RLVR or online DPO/SimPO, refused with `--dpo-data`). |
 | `--dpo-data PATH` | None | Read offline preference pairs JSONL (`chosen`, `rejected`, optional `split: eval`) for DPO or SimPO. |
-| `--eval-dpo-data PATH` | None | Read held-out preference pairs JSONL scored at step 0, every `--eval-every` steps, and at completion. |
-| `--reward SPEC` | For RLVR / online DPO/SimPO | Load an in-process Python verifier (`module:fn` or `file.py:fn`). |
-| `--reward-cmd CMD` | For RLVR / online DPO/SimPO | Spawn a persistent JSONL reward worker command before model load. |
+| `--eval-dpo-data PATH` | None | Read held-out preference pairs JSONL scored at step 0, every `--eval-every` steps, and at completion (offline `--dpo-data` only). |
+| `--reward SPEC` | None | Load an in-process Python verifier (`module:fn` or `file.py:fn`) for RLVR or online DPO/SimPO (mutually exclusive with `--reward-cmd`). |
+| `--reward-cmd CMD` | None | Spawn a persistent JSONL reward worker before model load for RLVR or online DPO/SimPO (mutually exclusive with `--reward`). |
 | `--reward-timeout SEC` | `30.0` | Timeout each `--reward-cmd` step batch after this many seconds. |
 | `--on-reward-error POLICY` | `abort` | Handle per-item verifier errors with `abort`, `mask`, or `zero`. |
 | `--adapter-out PATH` | Required | Write the exported GGUF LoRA adapter here. |
@@ -1150,7 +1150,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--micro-batch N` | `1` | Accumulate this many right-padded trajectories (or pairs in DPO/SimPO) per chunk. |
 | `--mu-steps N` | `1` | Perform this many optimizer updates per rollout batch. |
 | `--max-completion-tokens N` | `1024` | Cap generated tokens per completion. |
-| `--overlong POLICY` | `mask` | Handle overlong completions with `mask` (drop truncated), `soft_penalty` (penalize valid replies near the cap), or `keep`. |
+| `--overlong POLICY` | `mask` | Handle overlong completions with `mask` (drop truncated), `soft_penalty` (keep truncated at full penalty and ramp near cap), or `keep`. |
 | `--overlong-buffer N` | `256` | Ramp `soft_penalty` linearly over this many tokens at the cap. |
 | `--overlong-max-penalty F` | `1.0` | Subtract at most this penalty under `soft_penalty`. |
 | `--norm-adv` / `--no-norm-adv` | Off for `dr_grpo`, on for `grpo`/`dapo` | Divide group advantages by group standard deviation. |
@@ -1166,7 +1166,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--lora-alpha F` | `2 * rank` (or `--init-adapter`) | Set the LoRA alpha (mutually exclusive with `--scale`). |
 | `--scale F` | None | Set the raw LoRA multiplier (not with `--lora-alpha` or `--rslora`). |
 | `--rslora` | Off | Use `alpha / sqrt(rank)` scaling instead of `alpha / rank`. |
-| `--init-adapter PATH` | None | Start from an existing SFT GGUF LoRA adapter and hold it as the frozen reference policy (reference skipped on `simpo`). |
+| `--init-adapter PATH` | None | Start from an existing GGUF LoRA adapter, held as the frozen reference on `dpo` and on RLVR when `--kl-beta > 0` (skipped on `simpo`). |
 | `--rescale-init-scale` | Off | Rescale initial `lora_b` weights when explicit scale flags differ from `--init-adapter`. |
 | `--learning-rate F` | `1e-4` for RLVR, `1e-5` for `dpo`/`simpo` | Set the base AdamW learning rate. |
 | `--lora-plus-ratio F` | `1.0` | Multiply the learning rate on `lora_b` weights relative to `lora_a` (LoRA+). |
@@ -1175,9 +1175,8 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--grad-clip F` | `1.0` | Clip global L2 gradient norm at this value (`0` disables). |
 | `--num-layers N` | All layers | Adapt only this many top decoder layers. |
 | `--keys LIST` | The 7 standard attention and MLP paths | Comma-separated layer-relative module paths to adapt, such as `self_attn.q_proj,mlp.down_proj` (head keys refused). |
-| `--grad-checkpoint` | On | Recompute layer activations during backward to reduce memory use. |
-| `--no-grad-checkpoint` | Off | Keep layer activations in memory during backward (unsupported architectures are still refused). |
-| `--kv-bits BITS` | None | Quantize rollout KV cache with affine uniform quantization (`2`, `3`, `4`, `6`, or `8` bits, group size 64, disallowed offline with `--dpo-data`). |
+| `--grad-checkpoint` / `--no-grad-checkpoint` | On | Recompute layer activations during backward to reduce memory (unsupported architectures are still refused with `--no-grad-checkpoint`). |
+| `--kv-bits BITS` | None | Quantize rollout KV cache (`2`, `3`, `4`, `6`, or `8` bits, `head_dim % 64 == 0`, warns and falls back to fp16 on unsupported stacks, disallowed offline). |
 | `--system-prompt STR` | None | Prepend this system message before templated user prompts. |
 | `--thinking MODE` | Template default | Set thinking control to `on`, `off`, or `adaptive`. |
 | `--no-chat-template` | Off | Tokenize `prompt` text directly (refuses `messages`, system, thinking). |

@@ -37,8 +37,8 @@ Short definitions also live in the [glossary](glossary.md):
   (`--reward-cmd`) that scores each reply.
 - SFT: supervised fine-tuning, training on target answers directly with
   `gmlx train`.
-- Dr.GRPO and GRPO: group-based RL algorithms that compare several replies
-  to the same prompt and reward the better ones.
+- Dr.GRPO, GRPO, and DAPO: group-based RL algorithms that compare several
+  replies to the same prompt and reward the better ones.
 - DPO and SimPO: preference algorithms that push chosen replies above
   rejected ones.
 - KL divergence: how far the adapted model's next-token probabilities have
@@ -48,7 +48,8 @@ Short definitions also live in the [glossary](glossary.md):
 
 This smoke run trains Qwen3-0.6B on multi-step arithmetic with
 `--thinking off` so replies stay short and include a mix of right and
-wrong answers. Run it in an empty folder:
+wrong answers. Any `gmlx rl` command accepts either a GGUF file path or a
+`gmlx.yaml` model id or alias. Run this smoke check in an empty folder:
 
 ```sh
 gmlx pull hf:unsloth/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf --to .
@@ -86,7 +87,8 @@ EOF
 ```
 
 Create a non-repeating prose file (`sample.txt`, at least 1,024 tokens) for
-checking drift with `gmlx kld`. Repeated text hides drift:
+checking drift with [gmlx kld](cli.md#gmlx-kld). Repeated text hides
+drift:
 
 ```sh
 python3 -c 'import pathlib, pydoc; open("sample.txt", "w").write(pydoc.render_doc(pathlib, renderer=pydoc.plaintext)[:10000])'
@@ -109,12 +111,13 @@ gmlx kld Qwen3-0.6B-Q8_0.gguf --adapter math-rl.gguf --text sample.txt
 
 What passing looks like:
 
-- `novar` is below `1.00` on at least one step, meaning the replies varied
-  and training computed a non-zero update (`loss` is non-zero).
+- `novar` is below `1.00` on at least one step, meaning replies in at
+  least one group received different scores and produced a gradient
+  update.
 - `trunc` stays low (`0.00` or near it) and `err` is `0.00`.
 - Held-out `eval` reward typically climbs (for example, `0.0000` at step 0
   to `1.0000` at step 4 on this single eval prompt).
-- `gmlx rl` prints `[gmlx] wrote ...-module LoRA adapter -> math-rl.gguf`
+- `gmlx rl` prints `[gmlx] wrote ...-module LoRA adapter -> .../math-rl.gguf`
   and `gmlx kld` completes on `sample.txt` with small positive drift.
   `gmlx kld` prints `Mean KLD` (in nats) and `Same top p`. A few
   hundredths to about `0.1` is typical small drift, while values climbing
@@ -149,8 +152,12 @@ example, `50` to `200`). Eval runs automatically at step 0, every
 
 ## Time and memory
 
-`gmlx rl` keeps base weights resident in memory and refuses to start if
-estimated peak memory exceeds free GPU working memory.
+`gmlx rl` keeps base weights resident in memory (no over-RAM expert
+streaming) and refuses to start if estimated peak memory exceeds free GPU
+working memory. Runs are text-only and single-turn. See
+[Memory preflight and tuning knobs](rl-reference.md#memory-preflight-and-tuning-knobs)
+and [Limitations](rl-reference.md#limitations) for supported architectures
+and memory knobs.
 
 - Small models (`0.6B` to `1B` at `Q8_0`): run comfortably on any Apple
   Silicon Mac. At default settings (`4` prompts x `8` replies x `1024`
@@ -172,6 +179,7 @@ lines look like:
 ```text
 [rl] eval step 0: reward=0.0000 len=95.0 trunc=0.00 err=0.00 (2.7s)
 [rl] step 0: reward=0.031 len=127.4 trunc=0.00 novar=0.50 err=0.00 loss=0.0015 kl=0.0000 gap=0.3965 eta=28s
+...
 [rl] eval step 4: reward=1.0000 len=74.0 trunc=0.00 err=0.00 (2.9s)
 ```
 
@@ -187,6 +195,11 @@ lines look like:
 | `gap` | Largest rollout-vs-learner log-probability difference in the step. |
 | `eta` | Estimated wall time left, including upcoming evals. |
 
+In RLVR, `loss` is a policy-gradient surrogate that stays near `0` and
+can be positive or negative even on healthy updates. Judge progress by
+`reward` and held-out `eval` reward rather than expecting `loss` to fall
+(unlike `gmlx train`, DPO, or SimPO).
+
 Values of `gap` around `0.2` to `0.5` are normal on quantized runs because
 KV-cached rollout decode and full-sequence training forwards round
 slightly differently on quantized weights. `--tis-cap` limits the
@@ -200,9 +213,9 @@ at least one step finished), and exits with code `130`.
 
 | Symptom | Likely cause | What to do |
 |---|---|---|
-| `novar=1.00` and `loss=0.0000` | Every reply in each group got the same score. | Use harder or more varied prompts, add partial credit, or raise `--group-size`. |
+| `novar=1.00` and `loss=0.0000` | Every kept reply in each group got the same score (or high `trunc` left fewer than 2 kept replies). | Use harder or more varied prompts, add partial credit, raise `--group-size`, or fix truncation. |
 | High `trunc`, or `all_truncated_step=1` | Replies hit `--max-completion-tokens` (common when thinking is on). | Pass `--thinking off` or raise `--max-completion-tokens`. |
-| `err` above `0.00` | Your verifier raised an error or returned invalid output. | Check the logged error (`file:line` for `--reward`, stderr for `--reward-cmd`), or rerun with `--on-reward-error abort` to stop on the first failure. |
+| Verifier abort, or `err` above `0.00` | Your verifier raised an error or returned invalid output (`abort` is default, while `mask` and `zero` log `err`). | Fix the error shown (traceback or `file:line` for `--reward`, stderr for `--reward-cmd`). |
 | Preference `loss` below `0.01`, `acc=1.000`, rising `margin` | Offline DPO or SimPO is overfitting the pair set. | Stop immediately and read replies with `gmlx run`. Lower `--steps` or `--learning-rate`. |
 | Eval drops while train score rises | Overfitting to a small prompt or pair set. | Add more training rows, stop earlier, or lower `--learning-rate`. |
 | Replies turn repetitive or `gmlx kld` climbs too far | Updates moved too far from the starting model. | Set `--kl-beta 0.01` to `0.04` or lower `--learning-rate`. |

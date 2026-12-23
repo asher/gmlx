@@ -237,6 +237,10 @@ inside the Metal kernel.
 each layer whose weight has a codec, whatever the architecture, so a custom
 loader can use it on any model.
 
+For programmatic RL and preference training (`gmlx.tune.rl.train_rl`,
+`train_rl_model`, and `RLConfig`), see
+[RL reference](rl-reference.md#python-api).
+
 Other modules, such as the VLM loader and the server, are internal and
 change without notice. So do the experimental `generate` arguments that
 this page does not list.

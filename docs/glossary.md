@@ -140,12 +140,13 @@ admits it. The request waits only when they cannot give that much.
 
 See [Memory](memory.md) and [Capacity and metrics](capacity.md).
 
-## GRPO and Dr.GRPO
+## GRPO, Dr.GRPO and DAPO
 
 Group-based reinforcement learning algorithms that sample several replies
 to the same prompt, compare their checker scores inside the group, and
 reward the better ones. Dr.GRPO avoids dividing by reward standard
-deviation or reply length. See [Reinforcement learning](rl.md).
+deviation or reply length, and DAPO averages per token across all kept
+replies in the step batch. See [Reinforcement learning](rl.md).
 
 ## Guidance
 

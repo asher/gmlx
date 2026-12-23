@@ -66,7 +66,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="PATH",
         help=(
             "Training prompts JSONL path for RLVR or online DPO/SimPO. Rows "
-            "may include optional 'split': 'train' or 'eval'."
+            "may include optional 'split': 'train' or 'eval' (default: None)."
         ),
     )
     p.add_argument(
@@ -104,7 +104,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="SPEC",
         help=(
             "In-process Python verifier callable formatted as 'module:fn' or "
-            "'file.py:fn' (no kill timeout)."
+            "'file.py:fn' (no kill timeout, default: None)."
         ),
     )
     reward_grp.add_argument(
@@ -114,7 +114,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         help=(
             "Command string for a persistent JSONL reward worker subprocess "
             "(parsed like a shell command, run directly without a shell, "
-            "started before model load)."
+            "started before model load, default: None)."
         ),
     )
     p.add_argument(
@@ -218,8 +218,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default="mask",
         help=(
             "Handling for overlong completions: mask (drop truncated), "
-            "soft_penalty (penalize valid replies near the cap), or keep "
-            "(default: mask)."
+            "soft_penalty (keep truncated at full penalty and ramp near the "
+            "cap), or keep (default: mask)."
         ),
     )
     p.add_argument(
@@ -255,7 +255,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="F",
         help=(
             "Schulman k3 KL penalty weight against the frozen reference policy. "
-            "0.0 skips the reference forward pass (default: 0.0)."
+            "0.0 skips the reference forward pass, refused on dpo and simpo "
+            "(default: 0.0)."
         ),
     )
     p.add_argument(
@@ -316,7 +317,10 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         metavar="F",
-        help="Subtracted per-token entropy bonus weight >= 0 (default: 0.0).",
+        help=(
+            "Subtracted per-token entropy bonus weight >= 0, refused on dpo "
+            "and simpo (default: 0.0)."
+        ),
     )
     p.add_argument(
         "--rank",
@@ -356,8 +360,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=None,
         metavar="PATH",
         help=(
-            "Existing SFT GGUF LoRA adapter to continue from and hold as the "
-            "reference policy (default: None)."
+            "Existing GGUF LoRA adapter to continue from, held as the frozen "
+            "reference policy on dpo and on RLVR when --kl-beta > 0 (skipped "
+            "on simpo, default: None)."
         ),
     )
     p.add_argument(
