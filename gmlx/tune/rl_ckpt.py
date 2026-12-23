@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 from collections.abc import Sequence
@@ -40,6 +41,45 @@ def model_file_identity(
     return {"arch": base_arch, "size": total_size, "sha256_head": h.hexdigest()}
 
 
+def adapter_file_identity(path: str | None) -> dict[str, Any] | None:
+    """Identify an ``--init-adapter`` GGUF file by total size and full SHA-256."""
+    if path is None:
+        return None
+    expanded = os.path.expanduser(path)
+    if not os.path.isfile(expanded):
+        return None
+    with open(expanded, "rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    return {"size": os.path.getsize(expanded), "sha256": digest}
+
+
+def effective_dpo_beta(cfg: Any) -> float:
+    """Resolve default ``dpo_beta`` (``0.1`` for DPO, ``2.0`` for SimPO)."""
+    if cfg.dpo_beta is not None:
+        return float(cfg.dpo_beta)
+    return 2.0 if cfg.algo == "simpo" else 0.1
+
+
+def effective_learning_rate(cfg: Any) -> float:
+    """Resolve default ``learning_rate`` (``1e-5`` for DPO/SimPO, ``1e-4`` for RLVR)."""
+    if cfg.learning_rate is not None:
+        return float(cfg.learning_rate)
+    return 1e-5 if cfg.algo in ("dpo", "simpo") else 1e-4
+
+
+def effective_steps(
+    cfg: Any, *, offline_pref: bool, n_pairs: int | None = None
+) -> int:
+    """Resolve default ``steps`` (1 epoch for offline preference mode when ``n_pairs`` is known, else ``100``)."""
+    if cfg.steps is not None:
+        return int(cfg.steps)
+    if offline_pref:
+        if n_pairs is not None and n_pairs > 0:
+            return max(1, math.ceil(int(n_pairs) / max(1, int(cfg.prompts_per_step))))
+        return 20
+    return 100
+
+
 def rl_fingerprint(
     cfg: RLConfig,
     *,
@@ -47,6 +87,9 @@ def rl_fingerprint(
     model_ident: dict[str, Any],
     prompts_hash: str,
     rollout_batch_size: int | None = None,
+    init_adapter_ident: dict[str, Any] | None = None,
+    dpo_pairs_hash: str | None = None,
+    n_dpo_pairs: int | None = None,
 ) -> dict[str, Any]:
     """Fields that must match when resuming an RL checkpoint."""
     norm_adv = (
@@ -66,9 +109,14 @@ def rl_fingerprint(
             else list(cfg.reward_cmd)
         )
     )
+    eff_dpo_beta = effective_dpo_beta(cfg)
+    eff_lr = effective_learning_rate(cfg)
+    eff_steps = effective_steps(
+        cfg, offline_pref=(dpo_pairs_hash is not None), n_pairs=n_dpo_pairs
+    )
     return {
         "algo": cfg.algo,
-        "steps": int(cfg.steps),
+        "steps": eff_steps,
         "prompts_per_step": int(cfg.prompts_per_step),
         "group_size": int(cfg.group_size),
         "rollout_batch_size": (
@@ -84,14 +132,25 @@ def rl_fingerprint(
         "overlong_max_penalty": float(cfg.overlong_max_penalty),
         "norm_adv": norm_adv,
         "kl_beta": float(cfg.kl_beta),
+        "dpo_beta": eff_dpo_beta,
+        "simpo_gamma": float(cfg.simpo_gamma),
+        "temperature": float(cfg.temperature),
         "tis_cap": tis_cap,
         "clip_low": float(cfg.clip_low),
         "clip_high": float(cfg.clip_high),
         "entropy_coef": float(cfg.entropy_coef),
-        "rank": int(cfg.rank),
+        "rank": (
+            8
+            if cfg.rank is None and cfg.init_adapter is None
+            else (None if cfg.rank is None else int(cfg.rank))
+        ),
+        "lora_alpha": None if cfg.lora_alpha is None else float(cfg.lora_alpha),
+        "raw_scale": None if cfg.scale is None else float(cfg.scale),
         "lora_scale": float(lora_mult),
         "rslora": bool(cfg.rslora),
-        "learning_rate": float(cfg.learning_rate),
+        "init_adapter": init_adapter_ident,
+        "rescale_init_scale": bool(cfg.rescale_init_scale),
+        "learning_rate": eff_lr,
         "lora_plus_ratio": float(cfg.lora_plus_ratio),
         "warmup": float(cfg.warmup),
         "weight_decay": float(cfg.weight_decay),
@@ -107,6 +166,7 @@ def rl_fingerprint(
         "seed": int(cfg.seed),
         "hf_source": cfg.hf_source,
         "prompts_hash": prompts_hash,
+        "dpo_pairs_hash": dpo_pairs_hash,
         "model": dict(model_ident),
     }
 

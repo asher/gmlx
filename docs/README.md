@@ -105,8 +105,12 @@ These pages are the starting points:
   context with rope scaling.
 - [LoRA adapters](lora.md): Training an adapter, serving several on one
   base model and mixing them per request.
-- [Reinforcement learning (RLVR)](rl.md): Dr.GRPO, GRPO and DAPO LoRA
-  post-training over a frozen resident GGUF model.
+- [Reinforcement learning](rl.md): Training a LoRA adapter with a
+  verifier (Dr.GRPO, GRPO, DAPO), with a smoke run and troubleshooting
+  guide.
+- [Preference optimization and SFT continuation](rl-preference.md):
+  Offline and online DPO and SimPO, and continuing from a `gmlx train`
+  adapter with `--init-adapter`.
 - [Activation capture and steering](capture.md): Residual probing,
   closed-form LoRA editing on dense and MoE models, and KLD drift checks.
 - [Granite Switch](granite-switch.md): IBM's chat model with built-in
@@ -156,6 +160,8 @@ These pages are the starting points:
   `gmlx image` and `gmlx video`.
 - [Distillation reference](distill-reference.md): The flags of every
   `gmlx distill` action.
+- [RL reference](rl-reference.md): Prompt and pair schemas, verifier
+  protocols, algorithms, checkpoints, and the Python API for `gmlx rl`.
 - [ComfyUI reference](comfyui-reference.md): ComfyUI launch options, how
   the gmlx nodes find the server and what they refuse.
 - [Structured decisions reference](decisions-reference.md): Every field of a

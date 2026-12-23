@@ -101,7 +101,7 @@ def test_choices_flag_value_completes_choices():
     assert completion._complete(["run", "--reasoning", ""]) == \
         ["show", "hide", "raw"]
     assert completion._complete(["rl", "--algo", ""]) == \
-        ["dr_grpo", "grpo", "dapo"]
+        ["dr_grpo", "grpo", "dapo", "dpo", "simpo"]
     assert completion._complete(["rl", "--overlong", ""]) == \
         ["mask", "soft_penalty", "keep"]
     assert completion._complete(["rl", "--on-reward-error", ""]) == \

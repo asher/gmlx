@@ -892,9 +892,9 @@ def test_ckpt_formation_serializes_prefill(monkeypatch):
         def __init__(self, model, processor, **kwargs):
             self.prefill_batch_size = kwargs.get("prefill_batch_size", 8)
 
+    se._bind_l1_view()
     monkeypatch.setattr(ar, "BatchGenerator", _ProbeBG)
     se._install_apc_manager_stash()
-    se._bind_l1_view()
     man = APCManager(num_blocks=64, block_size=16)
 
     hybrid = SimpleNamespace(make_cache=lambda: make_hybrid_cache(0))

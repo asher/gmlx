@@ -1,396 +1,236 @@
-# Reinforcement learning (RLVR)
+# Reinforcement learning
 
-Reinforcement learning with verifiable rewards (RLVR) trains a model by
-trying each prompt several times, scoring every attempt with a checker you
-write, and updating a LoRA adapter toward the higher-scoring replies. Use
-`gmlx rl` when you can check answers in code, such as math, code tests, or
-strict output formats.
+`gmlx rl` trains a LoRA adapter on a frozen GGUF model and exports a
+standard GGUF adapter for `gmlx run`, `gmlx chat`, `gmlx serve`, and
+llama.cpp. Use it when you can check answers in code, or when you want to
+steer replies toward chosen answers over rejected ones.
 
-Use [`gmlx train`](lora.md) when you already have good target replies to
-copy, and [`gmlx distill`](distill.md) when you want a smaller model to
-match a larger teacher's token probabilities. `gmlx rl` trains directly on
-a frozen resident GGUF base model on Apple Silicon and exports a standard
-GGUF LoRA adapter for `gmlx serve`, `gmlx run`, `gmlx chat`, and llama.cpp.
+- [Choose a training command](#choose-a-training-command)
+- [Key terms](#key-terms)
+- [A ten-minute smoke run](#a-ten-minute-smoke-run)
+- [Designing a good reward](#designing-a-good-reward)
+- [Time and memory](#time-and-memory)
+- [Reading the log and when to stop](#reading-the-log-and-when-to-stop)
+- [Troubleshooting](#troubleshooting)
+- [Where to go next](#where-to-go-next)
 
-See [CLI reference](cli.md#gmlx-rl) for the full flag table.
+## Choose a training command
 
-- [Quickstart](#quickstart)
-- [Prompts and thinking models](#prompts-and-thinking-models)
-- [Writing a verifier](#writing-a-verifier)
-- [Choosing an algorithm and training settings](#choosing-an-algorithm-and-training-settings)
-- [Reading the log and fixing a stuck run](#reading-the-log-and-fixing-a-stuck-run)
-- [Memory and speed](#memory-and-speed)
-- [Checkpoints, resume and stopping early](#checkpoints-resume-and-stopping-early)
-- [Python API](#python-api)
-- [Limitations](#limitations)
+| Command | Best for | What you supply |
+|---|---|---|
+| [`gmlx train`](lora.md) | Imitating a style, format, or target answers you already have. | Conversations, prompt-completion pairs, or plain text. |
+| [`gmlx distill`](distill.md) | Teaching a smaller student model from a larger teacher model. | A document, prompts, and a teacher GGUF. |
+| `gmlx rl` | Verifiable tasks (math, code tests, strict formats) or preference tuning. | Prompts plus a checker, or chosen/rejected reply pairs. |
 
-## Quickstart
+If you already trained a starter adapter with `gmlx train`, pass it to
+`gmlx rl` with `--init-adapter` as described in
+[Preference optimization and SFT continuation](rl-preference.md).
 
-Save a few prompts and expected answers in `prompts.jsonl`:
+## Key terms
 
-```json
-{"id": "p1", "messages": [{"role": "user", "content": "What is 6 * 7?"}], "meta": {"answer": "42"}}
-{"id": "p2", "messages": [{"role": "user", "content": "What is 9 + 15?"}], "meta": {"answer": "24"}}
-{"id": "e1", "prompt": "What is 8 * 7?", "meta": {"answer": "56"}, "split": "eval"}
-```
+Short definitions also live in the [glossary](glossary.md):
 
-Write a Python function in `verifier.py` that returns a float score:
+- RLVR: reinforcement learning with verifiable rewards. The model tries
+  each prompt several times, a checker scores each try, and training
+  pushes future replies toward higher scores.
+- Verifier: the checker function (`--reward`) or external worker program
+  (`--reward-cmd`) that scores each reply.
+- SFT: supervised fine-tuning, training on target answers directly with
+  `gmlx train`.
+- Dr.GRPO, GRPO, and DAPO: group-based RL algorithms that compare several
+  replies to the same prompt and reward the better ones.
+- DPO and SimPO: preference algorithms that push chosen replies above
+  rejected ones.
+- KL divergence: how far the adapted model's next-token probabilities have
+  moved from a reference model. Lower means closer to the starting model.
 
-```python
-def exact_match(meta, traj):
-    return 1.0 if meta["answer"] in traj.answer_text else 0.0
-```
+## A ten-minute smoke run
 
-Run training, try the exported adapter, and measure how far it moved from
-the base model:
+This smoke run trains Qwen3-0.6B on multi-step arithmetic with
+`--thinking off` so replies stay short and include a mix of right and
+wrong answers. Any `gmlx rl` command accepts either a GGUF file path or a
+`gmlx.yaml` model id or alias. Run this smoke check in an empty folder:
 
 ```sh
-gmlx rl model.gguf --prompts prompts.jsonl --reward verifier.py:exact_match \
-    --adapter-out math-rl.gguf --algo dr_grpo --steps 50
-gmlx run model.gguf --adapter math-rl.gguf --prompt "What is 7 * 8?"
-gmlx kld model.gguf --adapter math-rl.gguf --text sample.txt
+gmlx pull hf:unsloth/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf --to .
 ```
 
-This substring check is minimal for a quick smoke test. Use parsed exact
-equality for real math verifiers so `"142"` does not match `"42"`.
-Running the command a second time refuses the existing `./rl-ckpt` folder
-unless you pass `--resume`, `--no-ckpt`, or a new `--ckpt-dir`.
-`gmlx kld` needs `sample.txt` to hold at least two 512-token chunks.
+Save prompts with one held-out eval row in `prompts.jsonl`:
 
-## Prompts and thinking models
-
-Each non-empty line in `--prompts` or `--eval-prompts` is a JSON object:
-
-| Row format | Example |
-|------------|---------|
-| Chat | `{"id": "p1", "messages": [{"role": "user", "content": "..."}], "meta": {...}}` |
-| Prompt | `{"id": "p2", "prompt": "...", "meta": {...}}` |
-
-A `prompt` row is wrapped as a single user message through the model's chat
-template unless `--no-chat-template` is set. Set `"split": "eval"` on rows
-inside `--prompts` to hold them out for evaluation, or pass a separate
-file with `--eval-prompts`. Missing `"split"` or `"split": "train"` marks
-a training row. `"id"` and `"meta"` are optional, though `"meta"` is
-usually where you store reference answers or test cases.
-
-With `--no-chat-template`, each row must supply `"prompt"` already
-formatted as you want it tokenized. `"messages"` rows, `--system-prompt`,
-and `--thinking` are refused before the model loads.
-
-On thinking models, `--thinking` follows the model's chat template
-default, which is on for models like Qwen3. A model that thinks before
-answering can easily spend more than the default `--max-completion-tokens`
-of `1024` tokens on a single chain of thought. With the default
-`--overlong mask`, those cut-off replies are dropped from training and the
-run can stall with little or no signal. Either raise
-`--max-completion-tokens` above your task's reasoning length, or pass
-`--thinking off` when the task does not need extended reasoning.
-
-## Writing a verifier
-
-Choose between two verifier modes:
-
-- `--reward module:fn` (or `path/to/file.py:fn`) calls a Python function
-  inside the training process. It is fast and easy to set up, with no kill
-  timeout if your code hangs.
-- `--reward-cmd CMD` runs a persistent subprocess outside the training
-  process. Pick it when your grader needs another language, an isolated
-  environment, untrusted code execution, or a hard per-step timeout.
-
-### In-process Python verifiers
-
-An in-process verifier receives `(meta, traj)` and returns a finite number
-(`int` or `float`, not `bool`).
-`traj` is a `RolloutTrajectory` with these verifier-facing fields:
-
-| Field | Contents |
-|-------|----------|
-| `answer_text` | Final reply text after stripping reasoning tags when present. |
-| `thinking_text` | Reasoning text captured inside thinking tags or headers, or empty. |
-| `text` | Full detokenized reply without the terminating stop token. |
-| `finish_reason` | `"stop"` if the model stopped on its own, or `"length"` if capped. |
-| `completion_ids` | List of generated token ids, including any terminating stop token. |
-| `meta` | Copy of the prompt row's `meta` dictionary. |
-| `prompt_text` | Rendered prompt string passed to the model. |
-| `prompt_id` | Optional `id` from the prompt row, or `None`. |
-
-Score `traj.answer_text` rather than `traj.text` on thinking models so an
-answer mentioned inside the scratchpad does not earn credit by mistake.
-
-### Subprocess worker protocol (`--reward-cmd`)
-
-The worker starts once before the model loads. Quotes are parsed like
-shell arguments, and the command runs directly without a shell, so pipes,
-redirects, environment variables, and `~` expansion do not work. Its stderr
-prints straight to your terminal, so verbose logging will not stall
-training.
-
-On each step, `gmlx rl` writes one JSON line to stdin and waits up to
-`--reward-timeout` seconds (default `30.0`, covering both request write
-and reply read) for one JSON line on stdout:
-
-```json
-{"step": 0, "items": [{"id": "p1", "prompt": "...", "text": "...", "answer_text": "...", "thinking_text": "...", "finish_reason": "stop", "meta": {"answer": "42"}}]}
+```sh
+cat <<'EOF' > prompts.jsonl
+{"id": "m1", "prompt": "Compute 347 * 29. Show brief steps and end with 'ANSWER: <int>'.", "meta": {"answer": "10063"}}
+{"id": "m2", "prompt": "Compute 418 * 37. Show brief steps and end with 'ANSWER: <int>'.", "meta": {"answer": "15466"}}
+{"id": "m3", "prompt": "Compute 729 // 27 + 19 * 14. Show brief steps and end with 'ANSWER: <int>'.", "meta": {"answer": "293"}}
+{"id": "m4", "prompt": "Compute 684 * 17 - 953. Show brief steps and end with 'ANSWER: <int>'.", "meta": {"answer": "10675"}}
+{"id": "e1", "prompt": "Compute 283 * 19. Show brief steps and end with 'ANSWER: <int>'.", "meta": {"answer": "5377"}, "split": "eval"}
+EOF
 ```
 
-When a prompt row omits `"id"`, the worker receives
-`"<prompt_idx>:<sample_idx>"`. Held-out eval batches use the same protocol
-with the eval step label, so `"step": 0` appears for both eval step 0 and
-training step 0.
+Write an exact-match checker in `verifier.py`. `gmlx rl` passes each
+prompt row's `"meta"` dictionary and a trajectory object whose
+`traj.answer_text` holds the final reply with any reasoning tags
+stripped. Use `--reward` for a fast Python function in the same process,
+or `--reward-cmd` for a separate worker process with a per-step timeout
+or a non-Python checker:
 
-Reply with one JSON object containing a `rewards` list matching the item
-count and an optional `errors` list of the same length:
+```sh
+cat <<'EOF' > verifier.py
+import re
 
-```json
-{"rewards": [1.0], "errors": [null]}
+def exact_int(meta, traj):
+    m = re.search(r"ANSWER:\s*(-?\d+)", traj.answer_text)
+    if not m:
+        return 0.0
+    return 1.0 if m.group(1) == str(meta["answer"]) else 0.25
+EOF
 ```
 
-Use this minimal Python loop in `worker.py` as a starting point and pass
-`--reward-cmd "python3 worker.py"`:
+Create a non-repeating prose file (`sample.txt`, at least 1,024 tokens) for
+checking drift with [gmlx kld](cli.md#gmlx-kld). Repeated text hides
+drift:
 
-```python
-import json
-import sys
-
-for line in sys.stdin:
-    req = json.loads(line)
-    rewards = []
-    errors = []
-    for item in req["items"]:
-        want = str(item["meta"]["answer"])
-        rewards.append(1.0 if want in item["answer_text"] else 0.0)
-        errors.append(None)
-    sys.stdout.write(json.dumps({"rewards": rewards, "errors": errors}) + "\n")
-    sys.stdout.flush()
+```sh
+python3 -c 'import pathlib, pydoc; open("sample.txt", "w").write(pydoc.render_doc(pathlib, renderer=pydoc.plaintext)[:10000])'
 ```
 
-Flush stdout after every line so the training process never waits on a
-buffered reply.
+Run four short RLVR steps, compare the held-out eval prompt with and
+without the adapter, and measure KL drift against the base model:
 
-### Verifier errors
+```sh
+gmlx rl Qwen3-0.6B-Q8_0.gguf --prompts prompts.jsonl \
+    --reward verifier.py:exact_int --adapter-out math-rl.gguf \
+    --algo dr_grpo --steps 4 --prompts-per-step 2 --group-size 4 \
+    --max-completion-tokens 192 --temperature 0.9 --thinking off
+gmlx run Qwen3-0.6B-Q8_0.gguf --thinking off --temp 0 \
+    --prompt "Compute 283 * 19. Show brief steps and end with 'ANSWER: <int>'."
+gmlx run Qwen3-0.6B-Q8_0.gguf --adapter math-rl.gguf --thinking off --temp 0 \
+    --prompt "Compute 283 * 19. Show brief steps and end with 'ANSWER: <int>'."
+gmlx kld Qwen3-0.6B-Q8_0.gguf --adapter math-rl.gguf --text sample.txt
+```
 
-Worker crashes, timeouts (covering both request write and reply read),
-invalid UTF-8 or malformed JSON, non-object replies, and missing, non-list,
-or wrong-length `rewards` lists always abort training cleanly and save a
-checkpoint first when checkpoints are enabled.
+What passing looks like:
 
-Per-item errors are handled by `--on-reward-error`:
+- `novar` is below `1.00` on at least one step, meaning replies in at
+  least one group received different scores and produced a gradient
+  update.
+- `trunc` stays low (`0.00` or near it) and `err` is `0.00`.
+- Held-out `eval` reward typically climbs (for example, `0.0000` at step 0
+  to `1.0000` at step 4 on this single eval prompt).
+- `gmlx rl` prints `[gmlx] wrote ...-module LoRA adapter -> .../math-rl.gguf`
+  and `gmlx kld` completes on `sample.txt` with small positive drift.
+  `gmlx kld` prints `Mean KLD` (in nats) and `Same top p`. A few
+  hundredths to about `0.1` is typical small drift, while values climbing
+  toward `0.5` or higher warrant checking general replies with `gmlx run`.
 
-- `abort` (default): stop cleanly and save a checkpoint if enabled.
-- `mask`: drop the bad item from that step's group statistics and loss.
-- `zero`: score the bad item as `0.0` and keep it in training.
+Rerunning the same command refuses the existing `./rl-ckpt` folder once
+at least one step finished. Pass `--resume`, `--no-ckpt`, or a new
+`--ckpt-dir` for a fresh run. A finished run cannot be extended by raising
+`--steps` on `--resume` (start a new run with `--init-adapter` pointing at
+the exported adapter). If a verifier bug stops step 0, no checkpoint is
+saved, so you can fix `verifier.py` and rerun directly.
 
-For `--reward`, exceptions, booleans, and non-numeric or non-finite return
-values count as per-item errors. For `--reward-cmd`, `null`, booleans, and
-non-numeric or non-finite entries in `rewards` count as per-item errors.
-Non-null, non-empty entries in `errors` also count as per-item errors, even
-when the matching `rewards` entry is a finite number.
+## Designing a good reward
 
-## Choosing an algorithm and training settings
+A verifier shapes everything the model learns:
 
-Each step takes `--prompts-per-step` prompt slots in order, wrapping
-around the file, and generates `--group-size` completions per prompt
-(default `4 x 8 = 32` completions). Start with the defaults
-(`--algo dr_grpo`, `--kl-beta 0.0`, `--overlong mask`, `--mu-steps 1`,
-`--tis-cap 2.0`) and change one knob at a time when a run shows a clear
-reason.
+- Give partial credit for format (such as `0.25` for writing
+  `ANSWER: <int>` and `1.0` for the right integer) so groups vary early
+  instead of staying at `novar=1.00`.
+- Parse the output and compare exact values instead of substring matching
+  (`"42" in "142"` rewards wrong answers).
+- Keep scores bounded on a consistent range such as `[0.0, 1.0]` so one
+  outlier reply does not dominate the step.
+- Pick prompts at the edge of what the base model can do. Prompts it
+  always solves or never solves produce zero gradient.
 
-### Algorithm (`--algo`)
+When moving from the 4-prompt smoke run to a real run, prepare a few
+dozen to a few hundred diverse training prompts plus a held-out
+`"split": "eval"` slice (or `--eval-prompts`), and raise `--steps` (for
+example, `50` to `200`). Eval runs automatically at step 0, every
+`--eval-every` steps (default `25`), and at completion.
 
-| Setting | How it scores | When to choose it |
-|---------|---------------|-------------------|
-| `dr_grpo` (default) | Centers rewards within each group and divides by kept completions times `--max-completion-tokens`. | Best default for pass/fail or fixed-scale verifiers. Avoids favoring short wrong answers and noisy std division. |
-| `grpo` | Divides each group's advantage by its reward std and averages per completion. | Try when reward scales vary widely across prompts and every completion should carry equal weight. |
-| `dapo` | Averages loss per token across all kept completions in the step batch. | Good fit for variable-length tasks, especially when reusing rollouts with `--mu-steps` above `1`. |
+## Time and memory
 
-Advantage std normalization defaults off for `dr_grpo` and on for `grpo`
-and `dapo`. Override it on any algorithm with `--norm-adv` or
-`--no-norm-adv`. Groups where every kept completion receives the same
-reward carry no learning signal and contribute zero gradient for that step.
+`gmlx rl` keeps base weights resident in memory (no over-RAM expert
+streaming) and refuses to start if estimated peak memory exceeds free GPU
+working memory. Runs are text-only and single-turn. See
+[Memory preflight and tuning knobs](rl-reference.md#memory-preflight-and-tuning-knobs)
+and [Limitations](rl-reference.md#limitations) for supported architectures
+and memory knobs.
 
-### Overlong completions (`--overlong`)
+- Small models (`0.6B` to `1B` at `Q8_0`): run comfortably on any Apple
+  Silicon Mac. At default settings (`4` prompts x `8` replies x `1024`
+  tokens) with thinking on, a single step on `0.6B` can take around 80
+  seconds. Passing `--thinking off` and `--max-completion-tokens 192`
+  keeps the 4-step smoke run under a minute.
+- Medium models (`4B` to `9B` at `Q4_K_M` or `Q8_0`): expect tens of
+  seconds to several minutes per step depending on `--prompts-per-step`,
+  `--group-size`, and `--max-completion-tokens`.
+- Larger models: lower `--rollout-batch-size`, enable `--kv-bits 8` (for
+  rollouts), keep `--micro-batch 1`, or lower `--num-layers`.
 
-- `mask` (default): drop completions that hit `--max-completion-tokens`
-  before stopping. Pick this first so incomplete replies do not distort
-  rewards.
-- `soft_penalty`: keep all valid completions (stopped or truncated) and
-  subtract a linear penalty starting at
-  `max_completion_tokens - overlong_buffer`, reaching
-  `--overlong-max-penalty` at `--max-completion-tokens`. Requires
-  `--overlong-buffer` of at least `1`. The logged `reward` stays the raw
-  verifier score before this penalty. Pick this when you want shorter
-  answers that still finish cleanly inside the budget.
-- `keep`: score cut-off completions as they are. Use this only when your
-  verifier already accounts for truncation.
+## Reading the log and when to stop
 
-### Stability and rollout reuse
-
-- `--kl-beta` (default `0.0`): adds a Schulman k3 KL penalty against the
-  frozen base model. Leaving it at `0.0` skips the reference pass for faster
-  steps. Turn it on at `0.01` to `0.04` if fluency drops, boilerplate repeats,
-  or `gmlx kld` climbs too far.
-- `--mu-steps` (default `1`): `1` runs strictly on-policy, one update per
-  rollout batch. Raising it to `2` through `4` reuses each batch to get
-  more updates per rollout and turns on asymmetric ratio clipping to
-  `[1 - clip_low, 1 + clip_high]` (default `[0.8, 1.28]` from
-  `--clip-low 0.2` and `--clip-high 0.28`).
-- `--tis-cap` (default `2.0`): caps truncated importance sampling weights on
-  the policy-gradient term to keep rollout and learner differences bounded.
-  Leave it on unless debugging. Passing `0` turns it off.
-- `--entropy-coef` (default `0.0`): subtracts a small entropy bonus from the
-  loss. Leave it at `0.0` unless the model collapses onto one repetitive
-  answer too early, then try `0.001` to `0.01`.
-
-### LoRA and optimizer settings
-
-- `--rank` (default `8`) and `--lora-alpha` (default `2 * rank`): raise
-  rank to `16` or `32` if a larger task stops improving under rank `8`.
-- `--rslora`: scales LoRA by `alpha / sqrt(rank)` instead of `alpha / rank`.
-  Useful at larger ranks such as `16` or `32` so adapter updates stay
-  balanced. Cannot be combined with `--scale`.
-- `--lora-plus-ratio` (default `1.0`): multiplies the learning rate on
-  `lora_b` weights relative to `lora_a`. Values from `2.0` to `4.0` often
-  converge faster without lowering stability.
-- `--learning-rate` (default `1e-4`): lower to `5e-5` if `kl` or reward
-  swings sharply between steps.
-- `--warmup` (default `0.05`): fraction of total updates
-  (`steps * mu_steps`) spent ramping up the learning rate before cosine
-  decay.
-
-### Sampling and evaluation rules
-
-Training rollouts run strictly at temperature `1.0` with no truncation so
-the update matches the sampled distribution. `gmlx rl` does not expose
-sampling-truncation flags, and the Python rollout API refuses
-`temperature != 1.0`, `top_p`, `top_k`, `min_p`, `typical_p`,
-`top_n_sigma`, `p_less`, `logits_processors`, and `thinking_budget`.
-Terminating stop tokens stay in training so the model learns when to stop,
-and are left out of detokenized `text` and `answer_text`.
-
-Held-out prompts from `--eval-prompts` (or `"split": "eval"` rows) run
-greedily at step 0, every `--eval-every` steps, and at the end of training.
-
-## Reading the log and fixing a stuck run
-
-Training prints one line per step and one line per evaluation pass:
+`gmlx rl` flushes every line right away so redirected logs show live
+progress. For the smoke run above (`--prompts-per-step 2 --group-size 4`),
+lines look like:
 
 ```text
-[rl] eval step 0: reward=0.6250 len=148.2 trunc=0.00 err=0.00 (8.4s)
-[rl] step 0: reward=0.594 len=152.0 trunc=0.03 loss=0.0124 kl=0.0000 gap=0.0012 eta=412s
+[rl] eval step 0: reward=0.0000 len=95.0 trunc=0.00 err=0.00 (2.7s)
+[rl] step 0: reward=0.031 len=127.4 trunc=0.00 novar=0.50 err=0.00 loss=0.0015 kl=0.0000 gap=0.3965 eta=28s
+...
+[rl] eval step 4: reward=1.0000 len=74.0 trunc=0.00 err=0.00 (2.9s)
 ```
 
 | Field | Meaning |
-|-------|---------|
-| `reward` | Mean verifier score across valid completions in the batch. |
-| `len` | Mean completion length in tokens. |
-| `trunc` | Fraction of completions that hit `--max-completion-tokens`. |
-| `err` | Fraction of eval items that returned a verifier error. |
-| `loss` | Policy-gradient loss for the step (zero when no group varies). |
-| `kl` | Mean KL divergence from the base model (`0.0` when `--kl-beta` is `0.0`). |
-| `gap` | Largest rollout-vs-learner log-probability gap seen in the step. |
-| `eta` | Estimated wall time remaining, including future eval passes. |
+|---|---|
+| `reward` | Mean checker score across valid replies (RLVR and online DPO/SimPO). |
+| `len` | Mean reply length in tokens (RLVR and online DPO/SimPO). |
+| `trunc` | Share of replies cut at `--max-completion-tokens`. |
+| `novar` | Share of prompt groups whose kept replies all got the same score. |
+| `err` | Share of replies where the checker failed. |
+| `loss` | Policy update loss (or preference loss on DPO and SimPO). |
+| `kl` | Mean KL divergence from the reference model (always `0.0000` unless `--kl-beta` is above `0`). |
+| `gap` | Largest rollout-vs-learner log-probability difference in the step. |
+| `eta` | Estimated wall time left, including upcoming evals. |
 
-Common failure patterns and what to try first:
+In RLVR, `loss` is a policy-gradient surrogate that stays near `0` and
+can be positive or negative even on healthy updates. Judge progress by
+`reward` and held-out `eval` reward rather than expecting `loss` to fall
+(unlike `gmlx train`, DPO, or SimPO).
 
-| Symptom | Likely cause | What to change |
-|---------|--------------|----------------|
-| `reward` stuck at one constant value and `loss=0.0000` | Every completion in each group received the same reward (zero variance). | Mix harder or easier prompts, or raise `--group-size`. |
-| High `trunc`, or `all_truncated_step=1` / `no kept trajectories` | Completions hit the cap before finishing, or were dropped by verifier errors. | Raise `--max-completion-tokens`, pass `--thinking off`, or inspect reward errors. |
-| Eval reward stalls while train reward rises | Overfitting to a small prompt set. | Add more prompts, stop earlier, or lower `--learning-rate`. |
-| `kl` rises steadily and replies lose fluency | Updates are drifting too far from the base model. | Set `--kl-beta 0.01` to `0.04` or lower `--learning-rate`. |
-| `rollout_learner_gap` warning (or `--strict-gap-guard` error) | Gap exceeded 5x the step-0 baseline and 0.05. | Keep `--tis-cap 2.0`, or retry without `--kv-bits` to check drift. `--strict-gap-guard` exits without saving that step. |
+Values of `gap` around `0.2` to `0.5` are normal on quantized runs because
+KV-cached rollout decode and full-sequence training forwards round
+slightly differently on quantized weights. `--tis-cap` limits the
+importance-sampling weights during policy updates so differences do not
+destabilize training (it does not cap `gap` itself). Stop early with
+Ctrl-C once held-out `eval` stops improving. Pressing Ctrl-C once finishes
+the current step, writes a checkpoint if enabled, exports the adapter (if
+at least one step finished), and exits with code `130`.
 
-## Memory and speed
+## Troubleshooting
 
-Before training starts, `gmlx rl` estimates peak whole-machine memory
-across resident base weights, LoRA and optimizer state, the output-head
-cache (a cached bfloat16 copy of output-head weights when the base head is
-fp16 or quantized), rollout KV cache, training activations, and MLX's
-buffer cache limit (256 MiB to 4 GiB, up to 25% of remaining headroom,
-capped by `--cache-limit-gb`). Prefill runs one row at a time during
-rollouts, and rollout KV is released before the backward pass so rollout KV
-and training activations do not sit in memory together.
+| Symptom | Likely cause | What to do |
+|---|---|---|
+| `novar=1.00` and `loss=0.0000` | Every kept reply in each group got the same score (or high `trunc` left fewer than 2 kept replies). | Use harder or more varied prompts, add partial credit, raise `--group-size`, or fix truncation. |
+| High `trunc`, or `all_truncated_step=1` | Replies hit `--max-completion-tokens` (common when thinking is on). | Pass `--thinking off` or raise `--max-completion-tokens`. |
+| Verifier abort, or `err` above `0.00` | Your verifier raised an error or returned invalid output (`abort` is default, while `mask` and `zero` log `err`). | Fix the error shown (traceback or `file:line` for `--reward`, stderr for `--reward-cmd`). |
+| Preference `loss` below `0.01`, `acc=1.000`, rising `margin` | Offline DPO or SimPO is overfitting the pair set. | Stop immediately and read replies with `gmlx run`. Lower `--steps` or `--learning-rate`. |
+| Eval drops while train score rises | Overfitting to a small prompt or pair set. | Add more training rows, stop earlier, or lower `--learning-rate`. |
+| Replies turn repetitive or `gmlx kld` climbs too far | Updates moved too far from the starting model. | Set `--kl-beta 0.01` to `0.04` or lower `--learning-rate`. |
+| High drift right after `--init-adapter` | Inherited `gmlx train` LoRA scale (`20.0`) is much higher than `2.0`. | Pass `--scale 2 --rescale-init-scale` or lower `--learning-rate`. |
+| `rollout_learner_gap` warning | Gap jumped above 5x the step-0 baseline and `0.05`. | Keep `--tis-cap 2.0` or retry without `--kv-bits`. |
 
-If the estimate exceeds available memory, training refuses to start and
-prints a GiB breakdown with suggested changes. Try these knobs in order:
+## Where to go next
 
-1. Lower `--rollout-batch-size` or pass `--kv-bits 8` when KV cache is the
-   largest term (if the model supports quantized KV).
-2. Lower `--max-completion-tokens` (and add `--thinking off` if appropriate).
-3. Keep `--micro-batch 1` and `--grad-checkpoint` enabled.
-4. Set a tighter `--cache-limit-gb` to cap MLX's buffer cache.
-5. Pass `--force` only if you understand the estimate. Exceeding
-   whole-machine working memory can stall or crash macOS.
-
-Memory warnings appear when an estimate is extrapolated outside the
-calibrated range: `--no-grad-checkpoint`, `--micro-batch` above `2`, total
-sequence length above `4096`, incomplete model geometry, or an uncalibrated
-architecture family.
-
-## Checkpoints, resume and stopping early
-
-The CLI saves checkpoints under `./rl-ckpt` by default. Pass `--ckpt-dir`
-to pick another path, or `--no-ckpt` to disable checkpoints. When enabled,
-`gmlx rl` writes `trainable.safetensors`, `optimizer.safetensors`, and
-`state.json` atomically to `<ckpt-dir>/last` every `--save-every` steps,
-at completion, before aborting on a reward error, and on graceful stops.
-
-A fresh run refuses a checkpoint directory that already contains saved
-state so an old run is never overwritten by accident. Pass `--resume` to
-continue from `<ckpt-dir>/last`. On resume, gmlx checks the saved
-fingerprint before starting a reward worker or loading the model. It
-matches the model identity (architecture, total size, and the leading
-64 KiB of each shard), training prompts, `--reward-cmd`, `--steps`, and
-core training and optimizer settings. Changes to `--eval-prompts`,
-`--reward`, `--eval-every`, `--save-every`, `--grad-checkpoint`, `--chunk`,
-`--cache-limit-gb`, `--force`, `--strict-gap-guard`, `--reward-timeout`, or
-`--adapter-out` are not fingerprinted.
-
-In `gmlx rl`, pressing Ctrl-C once finishes the current step, saves a
-checkpoint if enabled, writes the exported adapter atomically to
-`--adapter-out`, and exits with code `130`. Pressing Ctrl-C a second time
-stops immediately.
-
-## Python API
-
-```python
-from gmlx.tune.rl import RLConfig, RolloutTrajectory, train_rl
-
-train_prompts = [
-    {"prompt": "What is 6 * 7?", "meta": {"answer": "42"}},
-    {"prompt": "What is 9 + 15?", "meta": {"answer": "24"}},
-]
-
-def reward_fn(meta: dict, traj: RolloutTrajectory) -> float:
-    return 1.0 if meta["answer"] in traj.answer_text else 0.0
-
-out_path, n_modules = train_rl(
-    "model.gguf",
-    prompts=train_prompts,
-    reward_fn=reward_fn,
-    out_path="math-rl.gguf",
-    config=RLConfig(algo="dr_grpo", steps=50, group_size=8, rank=8),
-)
-```
-
-In the Python API, `RLConfig.ckpt_dir` defaults to `None` (no checkpoints
-unless you set a directory). In the `gmlx rl` CLI, `--ckpt-dir` defaults to
-`./rl-ckpt`, and `--no-ckpt` turns checkpoints off. Three field names
-differ from CLI flags: `overlong_handling` (`--overlong`),
-`apply_chat_template=False` (`--no-chat-template`), and `tis_cap=None`
-(`--tis-cap 0`).
-
-## Limitations
-
-- Base weights must stay resident in memory. Over-RAM expert streaming is
-  not supported for RL training.
-- Output head weights (`lm_head`, `output.weight`) and tied output
-  embeddings cannot be adapted.
-- Architectures that do not support activation checkpointing (Kimi K3,
-  DeepSeek-V4.1, Inkling 2, Hy4, Hy4-flash, and NemoChonk) are refused,
-  even with `--no-grad-checkpoint`.
-- LoRA dropout must stay `0.0`.
-- `--kv-bits` uses affine uniform quantization only (`2`, `3`, `4`, `6`,
-  or `8` bits, group size 64, head dimension divisible by 64). Unsupported
-  cache stacks either fall back to fp16 with a warning or refuse invalid
-  geometry.
+- [Preference optimization and SFT continuation](rl-preference.md):
+  offline and online DPO and SimPO, plus continuing from `gmlx train`.
+- [LoRA adapters](lora.md#use-the-adapter): serving and mixing exported
+  GGUF adapters across `gmlx run`, `gmlx chat`, and `gmlx serve`.
+- [RL reference](rl-reference.md): JSONL schemas, `--reward` and
+  `--reward-cmd` protocols, algorithm choices, memory knobs, checkpoints,
+  Python API, and limitations.
+- [CLI reference](cli.md#gmlx-rl): every `gmlx rl` flag and default.
+- [Example notebook](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb):
+  end-to-end RLVR, `--init-adapter`, DPO, SimPO, and `gmlx kld`.

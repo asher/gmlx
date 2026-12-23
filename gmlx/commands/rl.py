@@ -1,4 +1,4 @@
-"""``gmlx rl`` command line interface for RLVR LoRA post-training on GGUF models."""
+"""``gmlx rl`` command line interface for RLVR, DPO, and SimPO LoRA post-training on GGUF models."""
 
 from __future__ import annotations
 
@@ -9,15 +9,22 @@ import sys
 from pathlib import Path
 
 from gmlx.tune.lora import LORA_KEYS, probe_writable, resolve_model_arg
-from gmlx.tune.rl import RLConfig, train_rl, validate_rl_config
+from gmlx.tune.rl import (
+    RLConfig,
+    _check_adapter_out_paths,
+    train_rl,
+    validate_rl_inputs,
+)
 from gmlx.tune.rl_ckpt import check_ckpt_dir_ready
 from gmlx.tune.rl_preflight import RLMemoryRefused
 from gmlx.tune.rl_reward import (
     RewardItemError,
     RewardWorkerError,
+    has_active_workers,
+    kill_active_workers_now,
+    load_dpo_pairs_jsonl,
     load_prompts_jsonl,
     load_reward_callable,
-    validate_prompt_items,
 )
 
 
@@ -32,8 +39,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog=prog,
         description=(
-            "Train a LoRA adapter with RLVR (Dr.GRPO, GRPO, or DAPO) over a "
-            "frozen resident GGUF model and export a GGUF adapter."
+            "Train a LoRA adapter with RLVR (Dr.GRPO, GRPO, or DAPO) or "
+            "preference optimization (DPO or SimPO) over a frozen resident "
+            "GGUF model and export a GGUF adapter."
         ),
     )
     p.add_argument(
@@ -54,11 +62,11 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--prompts",
-        required=True,
+        default=None,
         metavar="PATH",
         help=(
-            "Training prompts JSONL path. Rows may include optional "
-            "'split': 'train' or 'eval'."
+            "Training prompts JSONL path for RLVR or online DPO/SimPO. Rows "
+            "may include optional 'split': 'train' or 'eval' (default: None)."
         ),
     )
     p.add_argument(
@@ -70,14 +78,33 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
             "every --eval-every steps, and at completion (default: None)."
         ),
     )
-    reward_grp = p.add_mutually_exclusive_group(required=True)
+    p.add_argument(
+        "--dpo-data",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Offline preference pairs JSONL path for DPO or SimPO. Rows hold "
+            "prompt or messages plus chosen and rejected text, and may include "
+            "'split': 'train' or 'eval' (default: None)."
+        ),
+    )
+    p.add_argument(
+        "--eval-dpo-data",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Held-out preference pairs JSONL path scored at step 0, every "
+            "--eval-every steps, and at completion (default: None)."
+        ),
+    )
+    reward_grp = p.add_mutually_exclusive_group(required=False)
     reward_grp.add_argument(
         "--reward",
         default=None,
         metavar="SPEC",
         help=(
             "In-process Python verifier callable formatted as 'module:fn' or "
-            "'file.py:fn' (no kill timeout)."
+            "'file.py:fn' (no kill timeout, default: None)."
         ),
     )
     reward_grp.add_argument(
@@ -87,7 +114,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         help=(
             "Command string for a persistent JSONL reward worker subprocess "
             "(parsed like a shell command, run directly without a shell, "
-            "started before model load)."
+            "started before model load, default: None)."
         ),
     )
     p.add_argument(
@@ -117,23 +144,32 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--algo",
-        choices=("dr_grpo", "grpo", "dapo"),
+        choices=("dr_grpo", "grpo", "dapo", "dpo", "simpo"),
         default="dr_grpo",
-        help="Policy-gradient algorithm: dr_grpo, grpo, or dapo (default: dr_grpo).",
+        help=(
+            "Training algorithm: dr_grpo, grpo, dapo, dpo, or simpo "
+            "(default: dr_grpo)."
+        ),
     )
     p.add_argument(
         "--steps",
         type=int,
-        default=100,
+        default=None,
         metavar="N",
-        help="Number of RL training steps (default: 100).",
+        help=(
+            "Number of RL training steps "
+            "(default: 100 for rollouts, 1 epoch for offline --dpo-data)."
+        ),
     )
     p.add_argument(
         "--prompts-per-step",
         type=int,
         default=4,
         metavar="N",
-        help="Prompt slots per RL step, cycling sequentially through --prompts (default: 4).",
+        help=(
+            "Prompt or pair slots per step, cycling sequentially through "
+            "--prompts or --dpo-data (default: 4)."
+        ),
     )
     p.add_argument(
         "--group-size",
@@ -158,8 +194,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=1,
         metavar="N",
         help=(
-            "Trajectories per forward/backward gradient accumulation chunk, "
-            "right-padded when >= 2 (default: 1)."
+            "Trajectories (or preference pairs in DPO/SimPO) per "
+            "forward/backward chunk, right-padded when >= 2 (default: 1)."
         ),
     )
     p.add_argument(
@@ -182,8 +218,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default="mask",
         help=(
             "Handling for overlong completions: mask (drop truncated), "
-            "soft_penalty (penalize valid replies near the cap), or keep "
-            "(default: mask)."
+            "soft_penalty (keep truncated at full penalty and ramp near the "
+            "cap), or keep (default: mask)."
         ),
     )
     p.add_argument(
@@ -218,8 +254,38 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=0.0,
         metavar="F",
         help=(
-            "Schulman k3 KL penalty weight against the frozen base policy. "
-            "0.0 skips the reference forward pass (default: 0.0)."
+            "Schulman k3 KL penalty weight against the frozen reference policy. "
+            "0.0 skips the reference forward pass, refused on dpo and simpo "
+            "(default: 0.0)."
+        ),
+    )
+    p.add_argument(
+        "--dpo-beta",
+        type=float,
+        default=None,
+        metavar="F",
+        help=(
+            "Inverse temperature beta for DPO and SimPO "
+            "(default: 0.1 for dpo, 2.0 for simpo)."
+        ),
+    )
+    p.add_argument(
+        "--simpo-gamma",
+        type=float,
+        default=0.5,
+        metavar="F",
+        help="Target reward margin gamma for SimPO (default: 0.5).",
+    )
+    p.add_argument(
+        "--temperature",
+        type=float,
+        default=1.0,
+        metavar="F",
+        help=(
+            "Rollout sampling temperature > 0 (also scales RLVR policy "
+            "log-probabilities). DPO and SimPO score un-tempered (1.0) "
+            "log-probabilities, and offline preference mode requires 1.0 "
+            "(default: 1.0)."
         ),
     )
     p.add_argument(
@@ -251,14 +317,17 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         metavar="F",
-        help="Subtracted per-token entropy bonus weight >= 0 (default: 0.0).",
+        help=(
+            "Subtracted per-token entropy bonus weight >= 0, refused on dpo "
+            "and simpo (default: 0.0)."
+        ),
     )
     p.add_argument(
         "--rank",
         type=int,
-        default=8,
+        default=None,
         metavar="N",
-        help="LoRA rank >= 1 (default: 8).",
+        help="LoRA rank >= 1 (default: 8, or inherited from --init-adapter).",
     )
     p.add_argument(
         "--lora-alpha",
@@ -267,7 +336,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="F",
         help=(
             "LoRA alpha > 0, mutually exclusive with --scale "
-            "(default: 2 * rank)."
+            "(default: 2 * rank, or inherited from --init-adapter)."
         ),
     )
     p.add_argument(
@@ -287,11 +356,33 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         help="Use alpha / sqrt(rank) scaling. Incompatible with --scale (default: off).",
     )
     p.add_argument(
+        "--init-adapter",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Existing GGUF LoRA adapter to continue from, held as the frozen "
+            "reference policy on dpo and on RLVR when --kl-beta > 0 (skipped "
+            "on simpo, default: None)."
+        ),
+    )
+    p.add_argument(
+        "--rescale-init-scale",
+        action="store_true",
+        default=False,
+        help=(
+            "Rescale initial lora_b weights when explicit LoRA scale settings "
+            "differ from --init-adapter (default: off)."
+        ),
+    )
+    p.add_argument(
         "--learning-rate",
         type=float,
-        default=1e-4,
+        default=None,
         metavar="F",
-        help="Base AdamW learning rate (default: 1e-4).",
+        help=(
+            "Base AdamW learning rate "
+            "(default: 1e-4 for RLVR, 1e-5 for dpo and simpo)."
+        ),
     )
     p.add_argument(
         "--lora-plus-ratio",
@@ -389,7 +480,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         type=int,
         default=25,
         metavar="N",
-        help="Held-out greedy eval interval in steps (default: 25).",
+        help="Held-out eval interval in steps (default: 25).",
     )
     p.add_argument(
         "--ckpt-dir",
@@ -478,7 +569,21 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
         adapter_out += os.sep
 
     try:
-        train_prompts, eval_prompts = load_prompts_jsonl(a.prompts, a.eval_prompts)
+        train_prompts = None
+        eval_prompts: list[dict] = []
+        train_dpo_pairs = None
+        eval_dpo_pairs: list[dict] = []
+        if a.prompts is not None:
+            train_prompts, eval_prompts = load_prompts_jsonl(a.prompts, a.eval_prompts)
+        elif a.eval_prompts is not None:
+            raise ValueError("--eval-prompts requires --prompts")
+        if a.dpo_data is not None:
+            train_dpo_pairs, eval_dpo_pairs = load_dpo_pairs_jsonl(
+                a.dpo_data, a.eval_dpo_data
+            )
+        elif a.eval_dpo_data is not None:
+            raise ValueError("--eval-dpo-data requires --dpo-data")
+
         cfg = RLConfig(
             algo=a.algo,
             steps=a.steps,
@@ -493,6 +598,9 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             overlong_max_penalty=a.overlong_max_penalty,
             norm_adv=a.norm_adv,
             kl_beta=a.kl_beta,
+            dpo_beta=a.dpo_beta,
+            simpo_gamma=a.simpo_gamma,
+            temperature=a.temperature,
             tis_cap=None if a.tis_cap == 0.0 else a.tis_cap,
             clip_low=a.clip_low,
             clip_high=a.clip_high,
@@ -501,6 +609,12 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             lora_alpha=a.lora_alpha,
             scale=a.scale,
             rslora=a.rslora,
+            init_adapter=(
+                os.path.expanduser(a.init_adapter)
+                if a.init_adapter is not None
+                else None
+            ),
+            rescale_init_scale=a.rescale_init_scale,
             learning_rate=a.learning_rate,
             lora_plus_ratio=a.lora_plus_ratio,
             warmup=a.warmup,
@@ -515,6 +629,7 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             thinking=a.thinking,
             apply_chat_template=not a.no_chat_template,
             eval_prompts=eval_prompts or None,
+            eval_dpo_pairs=eval_dpo_pairs or None,
             eval_every=a.eval_every,
             reward_cmd=a.reward_cmd,
             reward_timeout=a.reward_timeout,
@@ -529,20 +644,13 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             strict_gap_guard=a.strict_gap_guard,
             hf_source=a.hf_source,
         )
-        validate_rl_config(cfg)
-        validate_prompt_items(
-            train_prompts,
-            system_prompt=cfg.system_prompt,
-            thinking=cfg.thinking,
-            apply_chat_template=cfg.apply_chat_template,
+        validate_rl_inputs(
+            cfg,
+            prompts=train_prompts,
+            dpo_pairs=train_dpo_pairs,
+            has_reward=(a.reward is not None or a.reward_cmd is not None),
         )
-        if eval_prompts:
-            validate_prompt_items(
-                eval_prompts,
-                system_prompt=cfg.system_prompt,
-                thinking=cfg.thinking,
-                apply_chat_template=cfg.apply_chat_template,
-            )
+        _check_adapter_out_paths(adapter_out, init_adapter=cfg.init_adapter)
         err = probe_writable(adapter_out)
         if err is not None:
             raise OSError(f"cannot write --adapter-out {adapter_out}: {err}")
@@ -550,15 +658,22 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             check_ckpt_dir_ready(Path(ckpt_dir).expanduser(), resume=cfg.resume)
         reward_fn = load_reward_callable(a.reward) if a.reward is not None else None
     except (ValueError, OSError, ImportError) as e:
-        print(f"error: {e}", file=sys.stderr)
+        print(f"error: {e}", file=sys.stderr, flush=True)
         return 2
 
     base, note, res_err = resolve_model_arg(a.model, a.config)
     if res_err is not None:
-        print(f"error: {res_err}", file=sys.stderr)
+        print(f"error: {res_err}", file=sys.stderr, flush=True)
+        return 2
+    try:
+        _check_adapter_out_paths(
+            adapter_out, base_path=base, init_adapter=cfg.init_adapter
+        )
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr, flush=True)
         return 2
     if note is not None:
-        print(f"[config] {note}")
+        print(f"[config] {note}", flush=True)
 
     stop_requested = False
     prev_handler = None
@@ -568,14 +683,19 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
         nonlocal stop_requested
         if not stop_requested:
             stop_requested = True
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            if not has_active_workers():
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
             try:
                 os.write(
                     2,
-                    b"\nstopping after current step (press Ctrl-C again to abort immediately)\n",
+                    b"\nstopping after current step (press Ctrl-C again to abort)\n",
                 )
             except OSError:
                 pass
+        else:
+            kill_active_workers_now()
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGINT)
 
     try:
         try:
@@ -590,24 +710,31 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             if os.path.exists(os.path.expanduser(base))
             else base,
             prompts=train_prompts,
+            dpo_pairs=train_dpo_pairs,
             reward_fn=reward_fn,
             out_path=adapter_out,
             config=cfg,
             should_stop=lambda: stop_requested,
-            log_fn=print,
+            log_fn=lambda msg: print(msg, flush=True),
         )
     except (RLMemoryRefused, ValueError, OSError) as e:
-        print(f"error: {e}", file=sys.stderr)
+        print(f"error: {e}", file=sys.stderr, flush=True)
         return 2
     except (RewardWorkerError, RewardItemError, RuntimeError) as e:
-        print(f"error: {e}", file=sys.stderr)
+        print(f"error: {e}", file=sys.stderr, flush=True)
         return 1
     finally:
         if has_sig and prev_handler is not None:
             signal.signal(signal.SIGINT, prev_handler)
 
     if stop_requested:
-        print(f"[gmlx] stopped early; wrote {n_modules}-module LoRA adapter -> {out_path}")
+        if n_modules == 0:
+            print("[gmlx] stopped before step 0; no adapter written", flush=True)
+        else:
+            print(
+                f"[gmlx] stopped early; wrote {n_modules}-module LoRA adapter -> {out_path}",
+                flush=True,
+            )
         return 130
-    print(f"[gmlx] wrote {n_modules}-module LoRA adapter -> {out_path}")
+    print(f"[gmlx] wrote {n_modules}-module LoRA adapter -> {out_path}", flush=True)
     return 0

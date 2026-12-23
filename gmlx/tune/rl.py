@@ -1,11 +1,14 @@
-"""RLVR training core (Dr.GRPO, GRPO, and DAPO over frozen K-quant LoRA)."""
+"""RL post-training core (Dr.GRPO, GRPO, DAPO, DPO, and SimPO over frozen K-quant LoRA)."""
 
 from __future__ import annotations
 
 import contextlib
 import math
+import os
 import shlex
+import sysconfig
 import time
+import traceback
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,9 +42,14 @@ from gmlx.tune.lora import (
     resolve_model_arg,
     save_trained_adapter,
 )
+from gmlx.tune.init_adapter import prepare_lora_student_from_init
 from gmlx.tune.rl_ckpt import (
+    adapter_file_identity,
     check_ckpt_dir_ready,
     check_ckpt_fingerprint,
+    effective_dpo_beta,
+    effective_learning_rate,
+    effective_steps,
     load_rl_checkpoint,
     model_file_identity,
     prompts_digest,
@@ -49,26 +57,39 @@ from gmlx.tune.rl_ckpt import (
     save_rl_checkpoint,
 )
 from gmlx.tune.rl_losses import (
+    PairMicroBatch,
+    PreferencePair,
     apply_overlong_handling,
     build_microbatches,
+    build_pair_microbatches,
     compute_group_advantages,
+    dpo_loss,
+    preference_batch_stats,
     rlvr_loss,
     rlvr_token_stats,
+    select_online_pairs,
+    simpo_loss,
 )
-from gmlx.tune.rl_reward import RewardItemError, RewardWorker, validate_prompt_items
+from gmlx.tune.rl_reward import (
+    RewardItemError,
+    RewardWorker,
+    validate_dpo_pair_items,
+    validate_prompt_items,
+)
 from gmlx.tune.session import TrainingSession
 
 __all__ = ["RLConfig", "RolloutTrajectory", "train_rl", "train_rl_model", "validate_rl_config"]
 
 _FORBIDDEN_HEAD_KEYS = frozenset({"lm_head", "output.weight"})
-_SUPPORTED_ALGOS = ("dr_grpo", "grpo", "dapo")
+_SUPPORTED_ALGOS = ("dr_grpo", "grpo", "dapo", "dpo", "simpo")
+_PREF_ALGOS = ("dpo", "simpo")
 _SUPPORTED_OVERLONG = ("mask", "soft_penalty", "keep")
 
 
 @dataclass
 class RLConfig:
     algo: str = "dr_grpo"
-    steps: int = 100
+    steps: int | None = None
     prompts_per_step: int = 4
     group_size: int = 8
     rollout_batch_size: int | None = None
@@ -80,15 +101,20 @@ class RLConfig:
     overlong_max_penalty: float = 1.0
     norm_adv: bool | None = None
     kl_beta: float = 0.0
+    dpo_beta: float | None = None
+    simpo_gamma: float = 0.5
+    temperature: float = 1.0
     tis_cap: float | None = 2.0
     clip_low: float = 0.2
     clip_high: float = 0.28
     entropy_coef: float = 0.0
-    rank: int = 8
+    rank: int | None = None
     lora_alpha: float | None = None
     scale: float | None = None
     rslora: bool = False
-    learning_rate: float = 1e-4
+    init_adapter: str | None = None
+    rescale_init_scale: bool = False
+    learning_rate: float | None = None
     lora_plus_ratio: float = 1.0
     warmup: float = 0.05
     weight_decay: float = 0.0
@@ -102,6 +128,7 @@ class RLConfig:
     thinking: str | None = None
     apply_chat_template: bool = True
     eval_prompts: Sequence[dict[str, Any]] | None = None
+    eval_dpo_pairs: Sequence[dict[str, Any]] | None = None
     eval_every: int = 25
     reward_cmd: str | Sequence[str] | None = None
     reward_timeout: float = 30.0
@@ -117,14 +144,70 @@ class RLConfig:
     hf_source: str | None = None
 
 
+_effective_dpo_beta = effective_dpo_beta
+_effective_learning_rate = effective_learning_rate
+_effective_steps = effective_steps
+
+
+def _same_path(a: str, b: str) -> bool:
+    ra = os.path.realpath(os.path.expanduser(a))
+    rb = os.path.realpath(os.path.expanduser(b))
+    if ra == rb:
+        return True
+    if os.path.exists(ra) and os.path.exists(rb):
+        try:
+            return os.path.samefile(ra, rb)
+        except OSError:
+            return False
+    return False
+
+
+def _check_adapter_out_paths(
+    out_path: str | None,
+    *,
+    base_path: str | None = None,
+    init_adapter: str | None = None,
+) -> None:
+    if out_path is None:
+        return
+    if init_adapter is not None and _same_path(out_path, init_adapter):
+        raise ValueError(
+            f"--adapter-out {out_path} must not overwrite --init-adapter {init_adapter}"
+        )
+    if base_path is not None:
+        base_exp = os.path.expanduser(base_path)
+        candidates = [base_exp]
+        if os.path.isfile(base_exp):
+            from gmlx.load.preflight import find_split_shards
+
+            candidates.extend(find_split_shards(base_exp))
+        for cand in candidates:
+            if _same_path(out_path, cand):
+                raise ValueError(
+                    f"--adapter-out {out_path} must not overwrite base model file {cand}"
+                )
+
+
 def validate_rl_config(cfg: RLConfig) -> None:
-    """Validate RLVR config options before model load."""
+    """Validate RL config options before model load."""
     if cfg.algo not in _SUPPORTED_ALGOS:
         raise ValueError(
             f"unsupported algo {cfg.algo!r}; expected one of {_SUPPORTED_ALGOS}"
         )
     if not (math.isfinite(float(cfg.kl_beta)) and float(cfg.kl_beta) >= 0.0):
         raise ValueError(f"kl_beta must be finite and >= 0, got {cfg.kl_beta}")
+    eff_beta = _effective_dpo_beta(cfg)
+    if not (math.isfinite(eff_beta) and eff_beta > 0.0):
+        raise ValueError(f"dpo_beta must be finite and > 0, got {cfg.dpo_beta}")
+    if not (math.isfinite(float(cfg.simpo_gamma)) and float(cfg.simpo_gamma) >= 0.0):
+        raise ValueError(
+            f"simpo_gamma must be finite and >= 0, got {cfg.simpo_gamma}"
+        )
+    temp_f = float(cfg.temperature)
+    if not (math.isfinite(temp_f) and temp_f > 0.0 and math.isfinite(1.0 / temp_f)):
+        raise ValueError(
+            f"temperature must be finite and > 0 with finite 1/temperature, got {cfg.temperature}"
+        )
     if int(cfg.mu_steps) < 1:
         raise ValueError(f"mu_steps must be >= 1, got {cfg.mu_steps}")
     if cfg.overlong_handling not in _SUPPORTED_OVERLONG:
@@ -180,9 +263,8 @@ def validate_rl_config(cfg: RLConfig) -> None:
         math.isfinite(float(cfg.scale)) and float(cfg.scale) > 0.0
     ):
         raise ValueError(f"scale must be > 0, got {cfg.scale}")
-    if not (
-        math.isfinite(float(cfg.learning_rate)) and float(cfg.learning_rate) >= 0.0
-    ):
+    eff_lr = _effective_learning_rate(cfg)
+    if not (math.isfinite(eff_lr) and eff_lr >= 0.0):
         raise ValueError(
             f"learning_rate must be finite and >= 0, got {cfg.learning_rate}"
         )
@@ -239,9 +321,14 @@ def validate_rl_config(cfg: RLConfig) -> None:
             raise ValueError(
                 f"RL training cannot adapt output head keys {bad}; remove them from keys"
             )
-    if cfg.rank < 1:
+    if cfg.rank is not None and cfg.rank < 1:
         raise ValueError(f"rank must be >= 1, got {cfg.rank}")
-    if cfg.steps < 0:
+    if cfg.init_adapter is not None:
+        import os
+
+        if not os.path.isfile(os.path.expanduser(cfg.init_adapter)):
+            raise ValueError(f"init_adapter file not found: {cfg.init_adapter}")
+    if cfg.steps is not None and int(cfg.steps) < 0:
         raise ValueError(f"steps must be >= 0, got {cfg.steps}")
     if cfg.prompts_per_step < 1:
         raise ValueError(f"prompts_per_step must be >= 1, got {cfg.prompts_per_step}")
@@ -269,13 +356,31 @@ def validate_rl_config(cfg: RLConfig) -> None:
         )
 
 
-def _resolved_lora_multiplier(cfg: RLConfig) -> tuple[float, float]:
+def _effective_rank(cfg: RLConfig) -> int:
+    return 8 if cfg.rank is None else int(cfg.rank)
+
+
+def _resolved_lora_multiplier(
+    cfg: RLConfig, *, rank: int | None = None
+) -> tuple[float, float]:
+    r = _effective_rank(cfg) if rank is None else int(rank)
     if cfg.scale is not None:
-        mult = lora_scale(cfg.rank, scale=cfg.scale, rslora=cfg.rslora)
+        mult = lora_scale(r, scale=cfg.scale, rslora=cfg.rslora)
         return mult, float(cfg.scale)
-    alpha = 2.0 * cfg.rank if cfg.lora_alpha is None else float(cfg.lora_alpha)
-    mult = lora_scale(cfg.rank, alpha=alpha, rslora=cfg.rslora)
+    alpha = 2.0 * r if cfg.lora_alpha is None else float(cfg.lora_alpha)
+    mult = lora_scale(r, alpha=alpha, rslora=cfg.rslora)
     return mult, mult
+
+
+def _fingerprint_lora_mult(cfg: RLConfig) -> float:
+    if cfg.init_adapter is not None:
+        if cfg.scale is not None:
+            return float(cfg.scale)
+        if cfg.lora_alpha is not None:
+            return float(cfg.lora_alpha)
+        return 0.0
+    mult, _exp = _resolved_lora_multiplier(cfg)
+    return mult
 
 
 def _lr_schedule(
@@ -305,11 +410,12 @@ def _lr_schedule(
 
 
 def _build_optimizer(cfg: RLConfig, total_updates: int) -> Any:
-    sched_a = _lr_schedule(cfg.learning_rate, total_updates, cfg.warmup)
+    lr = _effective_learning_rate(cfg)
+    sched_a = _lr_schedule(lr, total_updates, cfg.warmup)
     ratio = float(cfg.lora_plus_ratio)
     if ratio == 1.0:
         return optim.AdamW(learning_rate=sched_a, weight_decay=cfg.weight_decay)
-    sched_b = _lr_schedule(cfg.learning_rate * ratio, total_updates, cfg.warmup)
+    sched_b = _lr_schedule(lr * ratio, total_updates, cfg.warmup)
     return optim.MultiOptimizer(
         [
             optim.AdamW(learning_rate=sched_b, weight_decay=cfg.weight_decay),
@@ -331,14 +437,45 @@ def _advance_skipped_step(opt: Any, model: Any, mu_steps: int) -> None:
         mx.eval(sub.state["step"])
 
 
+def _user_error_location(
+    exc: BaseException, reward_fn: Callable[..., Any]
+) -> str:
+    frames = traceback.extract_tb(exc.__traceback__)
+    if not frames:
+        return "unknown"
+    target_file = getattr(getattr(reward_fn, "__code__", None), "co_filename", None)
+    if target_file:
+        target_real = os.path.realpath(target_file)
+        for frame in reversed(frames):
+            if os.path.realpath(frame.filename) == target_real:
+                return f"{frame.filename}:{frame.lineno}"
+    paths = sysconfig.get_paths()
+    skip_prefixes = [
+        os.path.realpath(p)
+        for p in (paths.get("stdlib"), paths.get("platstdlib"), paths.get("purelib"), paths.get("platlib"))
+        if p
+    ]
+    self_file = os.path.realpath(__file__)
+    for frame in reversed(frames):
+        fr = os.path.realpath(frame.filename)
+        if fr == self_file:
+            continue
+        if any(fr == pref or fr.startswith(pref + os.sep) for pref in skip_prefixes):
+            continue
+        return f"{frame.filename}:{frame.lineno}"
+    return f"{frames[-1].filename}:{frames[-1].lineno}"
+
+
 def _score_trajectories(
     trajs: Sequence[RolloutTrajectory],
     reward_fn: Callable[[dict[str, Any], RolloutTrajectory], float],
     on_reward_error: str,
+    log_fn: Callable[[str], None] | None = None,
 ) -> tuple[list[float], list[bool], int]:
     rewards: list[float] = []
     valid: list[bool] = []
     errors = 0
+    logged_err = False
     for traj in trajs:
         try:
             raw = reward_fn(traj.meta, traj)
@@ -352,9 +489,17 @@ def _score_trajectories(
             if on_reward_error == "abort":
                 if isinstance(exc, RewardItemError):
                     raise
+                tb = traceback.format_exc().rstrip()
                 raise RewardItemError(
-                    f"reward_fn failed: {type(exc).__name__}: {exc}"
+                    f"reward_fn failed: {type(exc).__name__}: {exc}\n{tb}"
                 ) from exc
+            if not logged_err and log_fn is not None:
+                loc = _user_error_location(exc, reward_fn)
+                log_fn(
+                    f"[rl] warn: reward_fn failed ({type(exc).__name__}: {exc} "
+                    f"at {loc}); applying on_reward_error={on_reward_error}"
+                )
+                logged_err = True
             if on_reward_error == "mask":
                 rewards.append(0.0)
                 valid.append(False)
@@ -403,6 +548,216 @@ def _max_total_tokens(
     return max_p + int(cfg.max_completion_tokens)
 
 
+def _encode_completion(tokenizer: Any, text: str) -> list[int]:
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    out = [int(t) for t in ids]
+    if not out:
+        raise ValueError("preference completion tokenized to zero tokens")
+    return out
+
+
+def _encode_dpo_pairs(
+    items: Sequence[dict[str, Any]], tokenizer: Any, cfg: RLConfig
+) -> list[PreferencePair]:
+    pairs: list[PreferencePair] = []
+    for item in items:
+        _rendered, pids = render_prompt(
+            item,
+            tokenizer,
+            system_prompt=cfg.system_prompt,
+            thinking=cfg.thinking,
+            apply_chat_template=cfg.apply_chat_template,
+        )
+        pairs.append(
+            PreferencePair(
+                prompt_ids=pids,
+                chosen_ids=_encode_completion(tokenizer, str(item["chosen"])),
+                rejected_ids=_encode_completion(tokenizer, str(item["rejected"])),
+            )
+        )
+    return pairs
+
+
+def _max_total_tokens_pairs(pairs: Sequence[PreferencePair]) -> int:
+    max_len = 0
+    for p in pairs:
+        longest = len(p.prompt_ids) + max(len(p.chosen_ids), len(p.rejected_ids))
+        if longest > max_len:
+            max_len = longest
+    return max_len
+
+
+def _run_preference_microbatches(
+    model: Any,
+    inner: Any,
+    head: Any,
+    sess: TrainingSession,
+    mbs: Sequence[PairMicroBatch],
+    *,
+    n_pairs: int,
+    cfg: RLConfig,
+    opt: Any,
+) -> tuple[float, float, float, float, float, float]:
+    """Run optional DPO reference pass plus ``mu_steps`` preference updates.
+
+    Returns ``(ref_s, train_s, loss_val, pref_acc, margin_mean, grad_norm)``.
+    """
+    ref_s = 0.0
+    eff_beta = _effective_dpo_beta(cfg)
+    ref_logp_by_mb: list[mx.array] = []
+    if cfg.algo == "dpo":
+        tr0 = time.perf_counter()
+        with sess.reference():
+            for mb in mbs:
+                hidden = trunk_hidden(inner, mb.input_ids)
+                mx.eval(hidden)
+                hg = gather_positions(hidden, mb.positions)
+                r_lp, _ = chunked_token_logprobs(
+                    hg,
+                    head,
+                    mb.next_ids,
+                    C=cfg.chunk,
+                    temperature=1.0,
+                    want_entropy=False,
+                )
+                r_lp_det = mx.stop_gradient(r_lp)
+                mx.eval(r_lp_det)
+                ref_logp_by_mb.append(r_lp_det)
+        ref_s = time.perf_counter() - tr0
+
+    tt0 = time.perf_counter()
+    last_loss = 0.0
+    last_correct = 0
+    last_margin_sum = 0.0
+    last_count = 0
+    last_gnorm = 0.0
+
+    with sess.train_step():
+        for _inner_pass in range(cfg.mu_steps):
+            acc_grads: Any = None
+            pass_loss = 0.0
+            pass_correct = 0
+            pass_margin = 0.0
+            pass_count = 0
+            for mb_idx, mb in enumerate(mbs):
+                hidden = trunk_hidden(inner, mb.input_ids)
+                mx.eval(hidden)
+                hg = gather_positions(hidden, mb.positions)
+                logp, _ = chunked_token_logprobs(
+                    hg,
+                    head,
+                    mb.next_ids,
+                    C=cfg.chunk,
+                    temperature=1.0,
+                    want_entropy=False,
+                )
+                ref_lp = ref_logp_by_mb[mb_idx] if cfg.algo == "dpo" else None
+                if cfg.algo == "dpo":
+                    assert ref_lp is not None
+
+                    def _pref_loss(
+                        lp,
+                        _ref=ref_lp,
+                        _cw=mb.chosen_slices,
+                        _cl=mb.rejected_slices,
+                    ):
+                        return dpo_loss(
+                            lp,
+                            ref_logp=_ref,
+                            chosen_slices=_cw,
+                            rejected_slices=_cl,
+                            n_pairs=n_pairs,
+                            beta=eff_beta,
+                        )
+                else:
+
+                    def _pref_loss(
+                        lp,
+                        _cw=mb.chosen_slices,
+                        _cl=mb.rejected_slices,
+                    ):
+                        return simpo_loss(
+                            lp,
+                            chosen_slices=_cw,
+                            rejected_slices=_cl,
+                            n_pairs=n_pairs,
+                            beta=eff_beta,
+                            gamma=cfg.simpo_gamma,
+                        )
+
+                loss, d_logp = mx.value_and_grad(_pref_loss, argnums=0)(logp)
+                mx.eval(loss, d_logp)
+                lc, n_ok, m_sum, mb_n = preference_batch_stats(
+                    logp,
+                    chosen_slices=mb.chosen_slices,
+                    rejected_slices=mb.rejected_slices,
+                    n_pairs=n_pairs,
+                    algo=cfg.algo,
+                    beta=eff_beta,
+                    gamma=cfg.simpo_gamma,
+                    ref_logp=ref_lp,
+                )
+                pass_loss += lc
+                pass_correct += n_ok
+                pass_margin += m_sum
+                pass_count += mb_n
+
+                dh = chunked_token_logprobs_vjp(
+                    hg,
+                    head,
+                    mb.next_ids,
+                    d_logp=d_logp,
+                    d_entropy=None,
+                    C=cfg.chunk,
+                    temperature=1.0,
+                )
+                mx.eval(dh)
+
+                def _trunk_loss(
+                    mdl,
+                    _inp=mb.input_ids,
+                    _pos=mb.positions,
+                    _loss=loss,
+                    _dh=dh,
+                ):
+                    h = trunk_hidden(getattr(mdl, "language_model", mdl), _inp)
+                    return trunk_surrogate(h, _pos, head, _loss, _dh)
+
+                with sess.grad_checkpoint_enabled():
+                    _val, grads = nn.value_and_grad(model, _trunk_loss)(model)
+                    mx.eval(grads)
+                acc_grads = (
+                    grads
+                    if acc_grads is None
+                    else tree_map(mx.add, acc_grads, grads)
+                )
+
+            if cfg.grad_clip > 0.0:
+                acc_grads, gnorm = optim.clip_grad_norm(acc_grads, cfg.grad_clip)
+                last_gnorm = float(gnorm.item())
+            else:
+                sq = sum(
+                    float(
+                        mx.sum(g.astype(mx.float32) * g.astype(mx.float32)).item()
+                    )
+                    for _k, g in tree_flatten(acc_grads)
+                )
+                last_gnorm = math.sqrt(sq)
+            opt.update(model, acc_grads)
+            mx.eval(model.trainable_parameters(), opt.state)
+            mx.clear_cache()
+
+            last_loss = pass_loss
+            last_correct = pass_correct
+            last_margin_sum = pass_margin
+            last_count = pass_count
+
+    train_s = time.perf_counter() - tt0
+    pref_acc = float(last_correct) / float(last_count) if last_count > 0 else 0.0
+    margin_mean = last_margin_sum / float(last_count) if last_count > 0 else 0.0
+    return ref_s, train_s, last_loss, pref_acc, margin_mean, last_gnorm
+
+
 def _remaining_eval_count(last_step_done: int, total_steps: int, eval_every: int, has_eval: bool) -> int:
     if not has_eval or last_step_done >= total_steps:
         return 0
@@ -413,12 +768,139 @@ def _remaining_eval_count(last_step_done: int, total_steps: int, eval_every: int
     return count + 1
 
 
+def _validate_data_mode(
+    cfg: RLConfig,
+    *,
+    prompts: Sequence[dict[str, Any]] | None,
+    dpo_pairs: Sequence[dict[str, Any]] | None,
+    has_reward: bool,
+) -> bool:
+    """Validate prompt/pair/reward combinations. Returns ``True`` for offline preference mode."""
+    is_pref = cfg.algo in _PREF_ALGOS
+    has_prompts = prompts is not None and len(prompts) > 0
+    if not is_pref:
+        if dpo_pairs is not None:
+            raise ValueError(
+                f"dpo_pairs is only valid for algo in {_PREF_ALGOS}, got {cfg.algo!r}"
+            )
+        if cfg.eval_dpo_pairs is not None:
+            raise ValueError(
+                f"eval_dpo_pairs is only valid for offline algo in {_PREF_ALGOS}, "
+                f"got {cfg.algo!r}"
+            )
+        if not has_prompts:
+            raise ValueError("prompts must be non-empty")
+        if not has_reward:
+            raise ValueError(
+                "provide exactly one of reward_fn and config.reward_cmd"
+            )
+        return False
+    if float(cfg.kl_beta) > 0.0:
+        raise ValueError(
+            f"kl_beta is unused for {cfg.algo!r}; use dpo_beta for DPO/SimPO"
+        )
+    if float(cfg.entropy_coef) > 0.0:
+        raise ValueError(
+            f"entropy_coef is unused for {cfg.algo!r}; pass entropy_coef=0.0 for DPO/SimPO"
+        )
+    if dpo_pairs is not None:
+        if prompts is not None or has_reward:
+            raise ValueError(
+                "offline preference training (--dpo-data) cannot be combined with "
+                "--prompts, --reward, or --reward-cmd"
+            )
+        if len(dpo_pairs) == 0:
+            raise ValueError("dpo_pairs must be non-empty")
+        if cfg.eval_prompts is not None:
+            raise ValueError(
+                "eval_prompts cannot be used with offline preference training (--dpo-data); "
+                "use eval_dpo_pairs (--eval-dpo-data) instead"
+            )
+        if float(cfg.temperature) != 1.0:
+            raise ValueError(
+                "offline preference training (--dpo-data) does not run rollouts "
+                f"and requires temperature=1.0, got {cfg.temperature}"
+            )
+        if cfg.kv_bits is not None:
+            raise ValueError(
+                "offline preference training (--dpo-data) does not allocate a rollout "
+                f"KV cache and disallows kv_bits, got {cfg.kv_bits}"
+            )
+        return True
+    if cfg.eval_dpo_pairs is not None:
+        raise ValueError(
+            "eval_dpo_pairs (--eval-dpo-data) requires offline preference pairs (--dpo-data)"
+        )
+    if not has_prompts:
+        raise ValueError(
+            f"algo {cfg.algo!r} requires either dpo_pairs (offline) or "
+            "prompts plus a reward verifier (online)"
+        )
+    if not has_reward:
+        raise ValueError(
+            f"online {cfg.algo!r} requires exactly one of reward_fn and "
+            "config.reward_cmd"
+        )
+    if cfg.group_size < 2:
+        raise ValueError(
+            f"online {cfg.algo!r} requires group_size >= 2, got {cfg.group_size}"
+        )
+    return False
+
+
+def validate_rl_inputs(
+    cfg: RLConfig,
+    *,
+    prompts: Sequence[dict[str, Any]] | None = None,
+    dpo_pairs: Sequence[dict[str, Any]] | None = None,
+    has_reward: bool = False,
+) -> bool:
+    """Validate config, data mode, and prompt/pair schemas before model load."""
+    validate_rl_config(cfg)
+    offline_pref = _validate_data_mode(
+        cfg,
+        prompts=prompts,
+        dpo_pairs=dpo_pairs,
+        has_reward=has_reward,
+    )
+    if prompts is not None:
+        validate_prompt_items(
+            prompts,
+            system_prompt=cfg.system_prompt,
+            thinking=cfg.thinking,
+            apply_chat_template=cfg.apply_chat_template,
+        )
+    if dpo_pairs is not None:
+        validate_dpo_pair_items(
+            dpo_pairs,
+            system_prompt=cfg.system_prompt,
+            thinking=cfg.thinking,
+            apply_chat_template=cfg.apply_chat_template,
+        )
+    if cfg.eval_prompts:
+        validate_prompt_items(
+            cfg.eval_prompts,
+            system_prompt=cfg.system_prompt,
+            thinking=cfg.thinking,
+            apply_chat_template=cfg.apply_chat_template,
+        )
+    if cfg.eval_dpo_pairs:
+        validate_dpo_pair_items(
+            cfg.eval_dpo_pairs,
+            system_prompt=cfg.system_prompt,
+            thinking=cfg.thinking,
+            apply_chat_template=cfg.apply_chat_template,
+        )
+    return offline_pref
+
+
 def train_rl_model(
     model: Any,
     tokenizer: Any,
     model_config: Any,
     *,
-    prompts: Sequence[dict[str, Any]],
+    prompts: Sequence[dict[str, Any]] | None = None,
+    dpo_pairs: Sequence[dict[str, Any]] | None = None,
     reward_fn: Callable[[dict[str, Any], RolloutTrajectory], float] | None = None,
     reward_worker: RewardWorker | None = None,
     config: RLConfig | None = None,
@@ -433,30 +915,22 @@ def train_rl_model(
     prepare_lora: bool = True,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run RLVR training (``dr_grpo``, ``grpo``, or ``dapo``) on a loaded model."""
+    """Run RLVR (``dr_grpo``, ``grpo``, ``dapo``) or preference (``dpo``,
+    ``simpo``) training on a loaded model."""
     cfg = config or RLConfig()
-    validate_rl_config(cfg)
-    if not prompts:
-        raise ValueError("prompts must be non-empty")
-    validate_prompt_items(
-        prompts,
-        system_prompt=cfg.system_prompt,
-        thinking=cfg.thinking,
-        apply_chat_template=cfg.apply_chat_template,
-    )
-    if cfg.eval_prompts:
-        validate_prompt_items(
-            cfg.eval_prompts,
-            system_prompt=cfg.system_prompt,
-            thinking=cfg.thinking,
-            apply_chat_template=cfg.apply_chat_template,
-        )
     has_cmd = reward_worker is not None or cfg.reward_cmd is not None
-    if (reward_fn is None) == (not has_cmd):
-        raise ValueError("provide exactly one of reward_fn and reward_cmd/reward_worker")
+    if reward_fn is not None and has_cmd:
+        raise ValueError("provide at most one of reward_fn and reward_cmd/reward_worker")
+    offline_pref = validate_rl_inputs(
+        cfg,
+        prompts=prompts,
+        dpo_pairs=dpo_pairs,
+        has_reward=(reward_fn is not None or has_cmd),
+    )
     log = log_fn or (lambda _msg: None)
 
     if out_path is not None:
+        _check_adapter_out_paths(out_path, init_adapter=cfg.init_adapter)
         err = probe_writable(out_path)
         if err is not None:
             raise OSError(f"cannot write adapter to {out_path}: {err}")
@@ -476,11 +950,51 @@ def train_rl_model(
             )
 
     mx.random.seed(cfg.seed)
-    multiplier, export_scale = _resolved_lora_multiplier(cfg)
-    if prepare_lora:
+    ref_factors: dict[str, tuple[mx.array, mx.array, float]] | None = None
+    init_adapter_ident: dict[str, Any] | None = None
+    eff_rank = _effective_rank(cfg)
+    export_scale: float | None
+    if cfg.init_adapter is not None:
+        init_info = prepare_lora_student_from_init(
+            model,
+            model_config,
+            cfg.init_adapter,
+            base_arch=base_arch,
+            rank=cfg.rank,
+            lora_alpha=cfg.lora_alpha,
+            scale=cfg.scale,
+            rslora=cfg.rslora,
+            rescale_init_scale=cfg.rescale_init_scale,
+            dropout=0.0,
+            num_layers=cfg.num_layers,
+            keys=cfg.keys,
+        )
+        n_modules = init_info.n_modules
+        if cfg.scale is not None or cfg.lora_alpha is not None or cfg.rslora:
+            r_for_scale = (
+                int(cfg.rank) if cfg.rank is not None else int(init_info.modal_rank)
+            )
+            eff_scale, _exp = _resolved_lora_multiplier(cfg, rank=r_for_scale)
+        else:
+            eff_scale = float(init_info.modal_scale)
+        if eff_scale > 4.0:
+            log(
+                f"[rl] warn: --init-adapter uses LoRA scale {eff_scale:.4g} "
+                f"(about {eff_scale / 2.0:.1f}x higher than fresh RL scale 2.0); "
+                "updates can destabilize training. Consider passing --scale 2 "
+                "--rescale-init-scale or lowering --learning-rate proportionally."
+            )
+        ref_factors = None if cfg.algo == "simpo" else init_info.ref_factors
+        init_adapter_ident = {
+            "size": init_info.adapter_identity["nbytes"],
+            "sha256": init_info.adapter_identity["sha256"],
+        }
+        export_scale = None
+    elif prepare_lora:
+        multiplier, export_scale = _resolved_lora_multiplier(cfg)
         n_modules = prepare_lora_student(
             model,
-            rank=cfg.rank,
+            rank=eff_rank,
             scale=multiplier,
             dropout=0.0,
             num_layers=cfg.num_layers,
@@ -494,13 +1008,17 @@ def train_rl_model(
     else:
         from gmlx.tune.session import _is_lora_wrapper
 
+        multiplier, export_scale = _resolved_lora_multiplier(cfg)
         n_modules = sum(1 for _k, m in model.named_modules() if _is_lora_wrapper(m))
 
     if base_arch and base_names is not None:
         from gmlx.load.adapter import refusal_summary
 
         refused = adapter_refusals(
-            model, base_arch=base_arch, base_names=base_names, keys=cfg.keys
+            model,
+            base_arch=base_arch,
+            base_names=base_names,
+            keys=None if cfg.init_adapter is not None else cfg.keys,
         )
         if refused:
             raise ValueError(
@@ -512,7 +1030,12 @@ def train_rl_model(
     head = head_spec_from_model(inner)
 
     n_trainable = sum(int(v.size) for _, v in tree_flatten(model.trainable_parameters()))
-    lora_opt_bytes = float(n_trainable) * 16.0
+    ref_bytes = (
+        sum(float(a.nbytes + b.nbytes) for a, b, _s in ref_factors.values())
+        if ref_factors is not None
+        else 0.0
+    )
+    lora_opt_bytes = float(n_trainable) * 16.0 + ref_bytes
     head_mod = head.module
     head_w = getattr(head_mod, "weight", None) if head_mod is not None else None
     if head_w is not None and head_w.dtype in (mx.float32, mx.bfloat16):
@@ -521,22 +1044,45 @@ def train_rl_model(
         head_cache_bytes = float(head.V) * float(h_dim(inner)) * 2.0
 
     eval_prompts = list(cfg.eval_prompts or ())
-    max_total = _max_total_tokens([*prompts, *eval_prompts], tokenizer, cfg)
-    rollout_bs = (
-        decode_batch()
-        if cfg.rollout_batch_size is None
-        else int(cfg.rollout_batch_size)
+    eval_dpo_items = list(cfg.eval_dpo_pairs or ())
+    encoded_pairs = (
+        _encode_dpo_pairs(dpo_pairs, tokenizer, cfg)
+        if offline_pref and dpo_pairs is not None
+        else []
     )
-    total_updates = max(1, int(cfg.steps) * int(cfg.mu_steps))
+    encoded_eval_pairs = (
+        _encode_dpo_pairs(eval_dpo_items, tokenizer, cfg) if eval_dpo_items else []
+    )
+    if offline_pref:
+        max_total = _max_total_tokens_pairs([*encoded_pairs, *encoded_eval_pairs])
+        rollout_bs = 0
+        sess_mb = 2 * int(cfg.micro_batch)
+    else:
+        assert prompts is not None
+        max_total = _max_total_tokens([*prompts, *eval_prompts], tokenizer, cfg)
+        rollout_bs = (
+            decode_batch()
+            if cfg.rollout_batch_size is None
+            else int(cfg.rollout_batch_size)
+        )
+        sess_mb = (
+            2 * int(cfg.micro_batch) if cfg.algo in _PREF_ALGOS else int(cfg.micro_batch)
+        )
+    n_dpo = len(dpo_pairs) if dpo_pairs is not None else None
+    eff_steps = effective_steps(cfg, offline_pref=offline_pref, n_pairs=n_dpo)
+    total_updates = max(1, eff_steps * int(cfg.mu_steps))
     opt = _build_optimizer(cfg, total_updates)
 
     ident = model_identity if model_identity is not None else {"arch": base_arch}
     fingerprint = rl_fingerprint(
         cfg,
-        lora_mult=multiplier,
+        lora_mult=_fingerprint_lora_mult(cfg),
         model_ident=ident,
-        prompts_hash=prompts_digest(prompts),
+        prompts_hash=prompts_digest(prompts or ()),
         rollout_batch_size=rollout_bs,
+        init_adapter_ident=init_adapter_ident,
+        dpo_pairs_hash=prompts_digest(dpo_pairs) if dpo_pairs is not None else None,
+        n_dpo_pairs=n_dpo,
     )
 
     metrics: list[dict[str, Any]] = []
@@ -566,6 +1112,8 @@ def train_rl_model(
             active_worker = stack.enter_context(
                 RewardWorker(cfg.reward_cmd, timeout=cfg.reward_timeout)
             )
+        elif active_worker is not None:
+            active_worker.check_alive()
 
         def _score_batch(
             step_idx: int, trajs: Sequence[RolloutTrajectory]
@@ -576,11 +1124,18 @@ def train_rl_model(
                         step_idx, trajs, on_reward_error=cfg.on_reward_error
                     )
                 assert reward_fn is not None
-                return _score_trajectories(trajs, reward_fn, cfg.on_reward_error)
+                return _score_trajectories(
+                    trajs, reward_fn, cfg.on_reward_error, log_fn=log
+                )
             except Exception:
-                if ckpt_path is not None:
+                if ckpt_path is not None and steps_done > 0:
                     save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(step_idx))
                     log(f"[rl] saved checkpoint at step {step_idx} before aborting")
+                elif ckpt_path is not None:
+                    log(
+                        "[rl] error during reward scoring at step 0; no checkpoint "
+                        "written so you can fix the verifier and rerun without --resume"
+                    )
                 else:
                     log(
                         "[rl] error during reward scoring; no checkpoint "
@@ -595,7 +1150,7 @@ def train_rl_model(
                 kv_bits=cfg.kv_bits,
                 rollout_batch_size=rollout_bs,
                 max_total_tokens=max_total,
-                micro_batch=cfg.micro_batch,
+                micro_batch=sess_mb,
                 chunk=cfg.chunk,
                 cache_limit_gb=cfg.cache_limit_gb,
                 outside_wired=outside_wired,
@@ -606,6 +1161,7 @@ def train_rl_model(
                 base_arch=base_arch,
                 force=cfg.force,
                 log_fn=log,
+                ref_factors=ref_factors,
             )
         )
 
@@ -683,20 +1239,192 @@ def train_rl_model(
             )
             return erec
 
+        def _run_dpo_eval(step_label: int) -> dict[str, Any]:
+            te0 = time.perf_counter()
+            embs = build_pair_microbatches(
+                encoded_eval_pairs, micro_batch=cfg.micro_batch
+            )
+            n_eval_pairs = len(encoded_eval_pairs)
+            eval_refs: list[mx.array] = []
+            if cfg.algo == "dpo":
+                with sess.reference():
+                    for mb in embs:
+                        hidden = trunk_hidden(inner, mb.input_ids)
+                        mx.eval(hidden)
+                        hg = gather_positions(hidden, mb.positions)
+                        r_lp, _ = chunked_token_logprobs(
+                            hg,
+                            head,
+                            mb.next_ids,
+                            C=cfg.chunk,
+                            temperature=1.0,
+                            want_entropy=False,
+                        )
+                        r_lp_det = mx.stop_gradient(r_lp)
+                        mx.eval(r_lp_det)
+                        eval_refs.append(r_lp_det)
+            loss_sum = 0.0
+            n_ok = 0
+            m_sum = 0.0
+            n_seen = 0
+            with sess.train_step():
+                for mb_idx, mb in enumerate(embs):
+                    hidden = trunk_hidden(inner, mb.input_ids)
+                    mx.eval(hidden)
+                    hg = gather_positions(hidden, mb.positions)
+                    lp, _ = chunked_token_logprobs(
+                        hg,
+                        head,
+                        mb.next_ids,
+                        C=cfg.chunk,
+                        temperature=1.0,
+                        want_entropy=False,
+                    )
+                    lc, ok_c, ms, mb_n = preference_batch_stats(
+                        lp,
+                        chosen_slices=mb.chosen_slices,
+                        rejected_slices=mb.rejected_slices,
+                        n_pairs=n_eval_pairs,
+                        algo=cfg.algo,
+                        beta=_effective_dpo_beta(cfg),
+                        gamma=cfg.simpo_gamma,
+                        ref_logp=eval_refs[mb_idx] if cfg.algo == "dpo" else None,
+                    )
+                    loss_sum += lc
+                    n_ok += ok_c
+                    m_sum += ms
+                    n_seen += mb_n
+            eval_s = time.perf_counter() - te0
+            eacc = float(n_ok) / float(n_seen) if n_seen > 0 else 0.0
+            emarg = m_sum / float(n_seen) if n_seen > 0 else 0.0
+            erec = {
+                "step": step_label,
+                "eval_loss": loss_sum,
+                "eval_pref_acc": eacc,
+                "eval_margin_mean": emarg,
+                "eval_s": eval_s,
+            }
+            eval_metrics.append(erec)
+            log(
+                f"[rl] eval step {step_label}: loss={loss_sum:.4f} "
+                f"acc={eacc:.4f} margin={emarg:.4f} ({eval_s:.1f}s)"
+            )
+            return erec
+
+        has_eval = bool(encoded_eval_pairs) if offline_pref else bool(eval_prompts)
+
+        def _dispatch_eval(step_label: int) -> dict[str, Any]:
+            if offline_pref:
+                return _run_dpo_eval(step_label)
+            return _run_eval(step_label)
+
         if (
-            eval_prompts
+            has_eval
             and start_step == 0
             and not any(e.get("step") == 0 for e in eval_metrics)
             and not (should_stop and should_stop())
         ):
-            _run_eval(0)
+            _dispatch_eval(0)
 
         step_durations: list[float] = []
-        for step in range(start_step, cfg.steps):
+        warned_sat = False
+
+        def _finish_step(
+            step: int, ts0: float, rec: dict[str, Any], log_line: str
+        ) -> bool:
+            nonlocal steps_done, last_saved_step, stopped_early
+            step_durations.append(time.perf_counter() - ts0)
+            avg_step_s = sum(step_durations) / len(step_durations)
+            avg_eval_s = (
+                sum(e["eval_s"] for e in eval_metrics) / len(eval_metrics)
+                if eval_metrics
+                else 0.0
+            )
+            rem_steps = max(0, eff_steps - (step + 1))
+            rem_evals = _remaining_eval_count(
+                step + 1, eff_steps, cfg.eval_every, has_eval
+            )
+            rec["eta_s"] = rem_steps * avg_step_s + rem_evals * avg_eval_s
+            metrics.append(rec)
+            steps_done = step + 1
+            log(log_line.format(eta_s=rec["eta_s"]))
+            if (
+                has_eval
+                and (step + 1) % cfg.eval_every == 0
+                and (step + 1) < eff_steps
+                and not (should_stop and should_stop())
+            ):
+                _dispatch_eval(step + 1)
+            if (
+                ckpt_path is not None
+                and (step + 1) % cfg.save_every == 0
+                and (step + 1) < eff_steps
+            ):
+                save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(steps_done))
+                last_saved_step = steps_done
+            if should_stop is not None and should_stop():
+                stopped_early = True
+                return True
+            return False
+
+        if offline_pref and n_dpo is not None and cfg.steps is None:
+            log(f"[rl] {n_dpo} pairs, {eff_steps} steps (1 epoch)")
+
+        for step in range(start_step, eff_steps):
             if should_stop is not None and should_stop():
                 stopped_early = True
                 break
             ts0 = time.perf_counter()
+            if offline_pref:
+                batch_pairs = [
+                    encoded_pairs[(step * cfg.prompts_per_step + j) % len(encoded_pairs)]
+                    for j in range(cfg.prompts_per_step)
+                ]
+                pmbs = build_pair_microbatches(batch_pairs, micro_batch=cfg.micro_batch)
+                ref_s, train_s, p_loss, p_acc, p_marg, p_gnorm = (
+                    _run_preference_microbatches(
+                        model,
+                        inner,
+                        head,
+                        sess,
+                        pmbs,
+                        n_pairs=len(batch_pairs),
+                        cfg=cfg,
+                        opt=opt,
+                    )
+                )
+                rec = {
+                    "step": step,
+                    "ref_s": ref_s,
+                    "train_s": train_s,
+                    "pg_loss": p_loss,
+                    "pref_acc": p_acc,
+                    "pref_margin": p_marg,
+                    "grad_norm": p_gnorm,
+                    "n_pairs": len(batch_pairs),
+                    "eta_s": 0.0,
+                }
+                should_break = _finish_step(
+                    step,
+                    ts0,
+                    rec,
+                    f"[rl] step {step}: loss={rec['pg_loss']:.4f} "
+                    f"acc={rec['pref_acc']:.3f} margin={rec['pref_margin']:.3f} "
+                    "eta={eta_s:.0f}s",
+                )
+                if p_loss < 0.01 and not warned_sat:
+                    warned_sat = True
+                    log(
+                        f"[rl] warn: preference loss dropped below 0.01 "
+                        f"(loss={p_loss:.4f}, acc={p_acc:.3f}, margin={p_marg:.3f}); "
+                        "further steps can overfit and degrade general replies. "
+                        "Check replies with gmlx run, or rerun with fewer --steps."
+                    )
+                if should_break:
+                    break
+                continue
+
+            assert prompts is not None
             batch_prompts = [
                 prompts[(step * cfg.prompts_per_step + j) % len(prompts)]
                 for j in range(cfg.prompts_per_step)
@@ -723,6 +1451,7 @@ def train_rl_model(
                     system_prompt=cfg.system_prompt,
                     thinking=cfg.thinking,
                     apply_chat_template=cfg.apply_chat_template,
+                    temperature=cfg.temperature,
                 )
 
             tv0 = time.perf_counter()
@@ -738,6 +1467,86 @@ def train_rl_model(
                 overlong_buffer=cfg.overlong_buffer,
                 overlong_max_penalty=cfg.overlong_max_penalty,
             )
+            if cfg.algo in _PREF_ALGOS:
+                online_pairs, zero_var_frac = select_online_pairs(
+                    trajs, adj_rewards, kept, group_ids
+                )
+                mean_len = (
+                    sum(len(t.completion_ids) for t in trajs) / len(trajs)
+                    if trajs
+                    else 0.0
+                )
+                trunc_frac = float(truncated) / len(trajs) if trajs else 0.0
+                err_frac = float(n_err) / len(trajs) if trajs else 0.0
+                valid_raw = [r for r, ok in zip(raw_rewards, reward_valid) if ok]
+                r_mean = sum(valid_raw) / len(valid_raw) if valid_raw else 0.0
+                r_var = (
+                    sum((r - r_mean) ** 2 for r in valid_raw) / len(valid_raw)
+                    if valid_raw
+                    else 0.0
+                )
+                rec = {
+                    "step": step,
+                    "reward_mean": r_mean,
+                    "reward_std": math.sqrt(r_var),
+                    "mean_completion_len": mean_len,
+                    "truncated_frac": trunc_frac,
+                    "zero_var_group_frac": zero_var_frac,
+                    "reward_error_frac": err_frac,
+                    "n_pairs": len(online_pairs),
+                    "prefill_s": rstats.prefill_s,
+                    "decode_s": rstats.decode_s,
+                    "verify_s": verify_s,
+                    "ref_s": 0.0,
+                    "train_s": 0.0,
+                    "pg_loss": 0.0,
+                    "pref_acc": 0.0,
+                    "pref_margin": 0.0,
+                    "grad_norm": 0.0,
+                    "eta_s": 0.0,
+                }
+                if not online_pairs:
+                    _advance_skipped_step(opt, model, cfg.mu_steps)
+                    log(
+                        f"[rl] step {step}: no non-constant preference pairs "
+                        f"(truncated={truncated}, reward_errors={n_err})"
+                    )
+                else:
+                    pmbs = build_pair_microbatches(
+                        online_pairs, micro_batch=cfg.micro_batch
+                    )
+                    ref_s, train_s, p_loss, p_acc, p_marg, p_gnorm = (
+                        _run_preference_microbatches(
+                            model,
+                            inner,
+                            head,
+                            sess,
+                            pmbs,
+                            n_pairs=len(online_pairs),
+                            cfg=cfg,
+                            opt=opt,
+                        )
+                    )
+                    rec["ref_s"] = ref_s
+                    rec["train_s"] = train_s
+                    rec["pg_loss"] = p_loss
+                    rec["pref_acc"] = p_acc
+                    rec["pref_margin"] = p_marg
+                    rec["grad_norm"] = p_gnorm
+                if _finish_step(
+                    step,
+                    ts0,
+                    rec,
+                    f"[rl] step {step}: reward={rec['reward_mean']:.3f} "
+                    f"len={rec['mean_completion_len']:.1f} "
+                    f"trunc={rec['truncated_frac']:.2f} "
+                    f"novar={rec['zero_var_group_frac']:.2f} "
+                    f"err={rec['reward_error_frac']:.2f} "
+                    f"loss={rec['pg_loss']:.4f} acc={rec['pref_acc']:.3f} "
+                    f"margin={rec['pref_margin']:.3f} eta={{eta_s:.0f}}s",
+                ):
+                    break
+                continue
             advantages, n_kept, zero_var_frac = compute_group_advantages(
                 adj_rewards,
                 kept,
@@ -823,7 +1632,7 @@ def train_rl_model(
                                 head,
                                 mb.next_ids,
                                 C=cfg.chunk,
-                                temperature=1.0,
+                                temperature=cfg.temperature,
                                 want_entropy=False,
                             )
                             _cache_by_traj(ref_logp_by_traj, mb.traj_slices, r_lp)
@@ -858,7 +1667,7 @@ def train_rl_model(
                                 head,
                                 mb.next_ids,
                                 C=cfg.chunk,
-                                temperature=1.0,
+                                temperature=cfg.temperature,
                                 want_entropy=want_ent,
                             )
                             if inner_pass == 0:
@@ -990,7 +1799,7 @@ def train_rl_model(
                                 d_logp=d_logp,
                                 d_entropy=d_ent,
                                 C=cfg.chunk,
-                                temperature=1.0,
+                                temperature=cfg.temperature,
                             )
                             mx.eval(dh)
 
@@ -1069,71 +1878,46 @@ def train_rl_model(
                         raise RuntimeError(msg)
                     log(f"[rl] warn: {msg}")
 
-            step_durations.append(time.perf_counter() - ts0)
-            avg_step_s = sum(step_durations) / len(step_durations)
-            avg_eval_s = (
-                sum(e["eval_s"] for e in eval_metrics) / len(eval_metrics)
-                if eval_metrics
-                else 0.0
-            )
-            rem_steps = max(0, cfg.steps - (step + 1))
-            rem_evals = _remaining_eval_count(
-                step + 1, cfg.steps, cfg.eval_every, bool(eval_prompts)
-            )
-            rec["eta_s"] = rem_steps * avg_step_s + rem_evals * avg_eval_s
-            metrics.append(rec)
-            steps_done = step + 1
-            log(
+            if _finish_step(
+                step,
+                ts0,
+                rec,
                 f"[rl] step {step}: reward={rec['reward_mean']:.3f} "
                 f"len={rec['mean_completion_len']:.1f} "
                 f"trunc={rec['truncated_frac']:.2f} "
+                f"novar={rec['zero_var_group_frac']:.2f} "
+                f"err={rec['reward_error_frac']:.2f} "
                 f"loss={rec['pg_loss']:.4f} kl={rec['kl']:.4f} "
-                f"gap={rec['rollout_learner_gap']:.4f} "
-                f"eta={rec['eta_s']:.0f}s"
-            )
-
-            if (
-                eval_prompts
-                and (step + 1) % cfg.eval_every == 0
-                and (step + 1) < cfg.steps
-                and not (should_stop and should_stop())
+                f"gap={rec['rollout_learner_gap']:.4f} eta={{eta_s:.0f}}s",
             ):
-                _run_eval(step + 1)
-            if (
-                ckpt_path is not None
-                and (step + 1) % cfg.save_every == 0
-                and (step + 1) < cfg.steps
-            ):
-                save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(steps_done))
-                last_saved_step = steps_done
-            if should_stop is not None and should_stop():
-                stopped_early = True
                 break
 
         if (
             not stopped_early
-            and eval_prompts
+            and has_eval
             and (not eval_metrics or eval_metrics[-1]["step"] != steps_done)
         ):
-            _run_eval(steps_done)
+            _dispatch_eval(steps_done)
 
-        if ckpt_path is not None and last_saved_step != steps_done:
+        if ckpt_path is not None and steps_done > 0 and last_saved_step != steps_done:
             save_rl_checkpoint(ckpt_path, model, opt, _ckpt_state(steps_done))
 
         memory_plan = sess.memory_plan
 
-    if out_path is not None and base_arch is not None:
+    if out_path is not None and base_arch is not None and steps_done > 0:
         n_saved = save_trained_adapter(
             model,
             model_config,
             base_arch=base_arch,
             out_path=out_path,
             scale=export_scale,
-            rank=cfg.rank,
-            keys=cfg.keys,
+            rank=None if cfg.init_adapter is not None else eff_rank,
+            keys=None if cfg.init_adapter is not None else cfg.keys,
             base_names=base_names,
         )
         n_modules = n_saved
+    elif out_path is not None and steps_done == 0:
+        n_modules = 0
 
     return {
         "out_path": out_path,
@@ -1149,41 +1933,31 @@ def train_rl_model(
 def train_rl(
     model_path: str,
     *,
-    prompts: Sequence[dict[str, Any]],
+    prompts: Sequence[dict[str, Any]] | None = None,
+    dpo_pairs: Sequence[dict[str, Any]] | None = None,
     reward_fn: Callable[[dict[str, Any], RolloutTrajectory], float] | None = None,
     out_path: str,
     config: RLConfig | None = None,
     should_stop: Callable[[], bool] | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> tuple[str, int]:
-    """Load a resident GGUF model, run RLVR, and export a GGUF LoRA adapter."""
+    """Load a resident GGUF model, run RLVR or DPO/SimPO, and export a GGUF LoRA adapter."""
     cfg = config or RLConfig()
-    validate_rl_config(cfg)
-    if not prompts:
-        raise ValueError("prompts must be non-empty")
-    validate_prompt_items(
-        prompts,
-        system_prompt=cfg.system_prompt,
-        thinking=cfg.thinking,
-        apply_chat_template=cfg.apply_chat_template,
+    if reward_fn is not None and cfg.reward_cmd is not None:
+        raise ValueError("provide at most one of reward_fn and config.reward_cmd")
+    offline_pref = validate_rl_inputs(
+        cfg,
+        prompts=prompts,
+        dpo_pairs=dpo_pairs,
+        has_reward=(reward_fn is not None or cfg.reward_cmd is not None),
     )
-    if cfg.eval_prompts:
-        validate_prompt_items(
-            cfg.eval_prompts,
-            system_prompt=cfg.system_prompt,
-            thinking=cfg.thinking,
-            apply_chat_template=cfg.apply_chat_template,
-        )
-    if (reward_fn is None) == (cfg.reward_cmd is None):
-        raise ValueError("provide exactly one of reward_fn and config.reward_cmd")
+    _check_adapter_out_paths(out_path, base_path=model_path, init_adapter=cfg.init_adapter)
     err = probe_writable(out_path)
     if err is not None:
         raise OSError(f"cannot write adapter to {out_path}: {err}")
     ckpt_path = Path(cfg.ckpt_dir).expanduser() if cfg.ckpt_dir is not None else None
     if ckpt_path is not None:
         check_ckpt_dir_ready(ckpt_path, resume=cfg.resume)
-
-    import os
 
     import gmlx.load.loadlog as loadlog
     from gmlx.load import expert_store
@@ -1195,28 +1969,37 @@ def train_rl(
     resolved, _note, res_err = resolve_model_arg(model_path)
     if res_err is not None:
         raise ValueError(res_err)
+    _check_adapter_out_paths(out_path, base_path=resolved, init_adapter=cfg.init_adapter)
 
     base_arch = preflight(resolved, hf_source=cfg.hf_source).arch
     ident = model_file_identity(resolved, base_arch=base_arch)
     if cfg.resume and ckpt_path is not None:
-        multiplier, _export_scale = _resolved_lora_multiplier(cfg)
         rollout_bs = (
-            decode_batch()
-            if cfg.rollout_batch_size is None
-            else int(cfg.rollout_batch_size)
+            0
+            if offline_pref
+            else (
+                decode_batch()
+                if cfg.rollout_batch_size is None
+                else int(cfg.rollout_batch_size)
+            )
         )
         expected_fp = rl_fingerprint(
             cfg,
-            lora_mult=multiplier,
+            lora_mult=_fingerprint_lora_mult(cfg),
             model_ident=ident,
-            prompts_hash=prompts_digest(prompts),
+            prompts_hash=prompts_digest(prompts or ()),
             rollout_batch_size=rollout_bs,
+            init_adapter_ident=adapter_file_identity(cfg.init_adapter),
+            dpo_pairs_hash=prompts_digest(dpo_pairs) if dpo_pairs is not None else None,
+            n_dpo_pairs=len(dpo_pairs) if dpo_pairs is not None else None,
         )
         check_ckpt_fingerprint(ckpt_path, expected_fp)
 
     with contextlib.ExitStack() as stack:
         worker: RewardWorker | None = None
         if cfg.reward_cmd is not None:
+            if should_stop is not None and should_stop():
+                return out_path, 0
             worker = stack.enter_context(
                 RewardWorker(cfg.reward_cmd, timeout=cfg.reward_timeout)
             )
@@ -1237,12 +2020,17 @@ def train_rl(
             model, model_config, tokenizer = load_model(
                 resolved, hf_source=cfg.hf_source
             )
+        if should_stop is not None and should_stop():
+            return out_path, 0
+        if worker is not None:
+            worker.check_alive()
 
         summary = train_rl_model(
             model,
             tokenizer,
             model_config,
             prompts=prompts,
+            dpo_pairs=dpo_pairs,
             reward_fn=reward_fn,
             reward_worker=worker,
             config=cfg,

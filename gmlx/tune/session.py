@@ -254,6 +254,71 @@ def _lora_disabled(model: Any):
     return _ctx()
 
 
+def _lora_with_ref_factors(
+    model: Any, ref_factors: dict[str, tuple[mx.array, mx.array, float]]
+):
+    """Temporarily swap trainable LoRA weights to immutable reference factors
+    (zeroing scale on non-reference modules) while keeping training kernels."""
+    saved: list[tuple[Any, Any, Any, float]] = []
+    saved_extra: list[tuple[Any, list]] = []
+    seen: set[int] = set()
+    matched: set[str] = set()
+
+    def _drop_tables(m: Any) -> None:
+        for name in ("_kq_tables", "_tables"):
+            t = getattr(m, name, None)
+            if isinstance(t, dict):
+                t.clear()
+
+    @contextlib.contextmanager
+    def _ctx():
+        try:
+            for path, m in model.named_modules():
+                if id(m) in seen:
+                    continue
+                if hasattr(m, "lora_a") and hasattr(m, "lora_b") and hasattr(m, "scale"):
+                    seen.add(id(m))
+                    saved.append((m, m.lora_a, m.lora_b, m.scale))
+                    ref = ref_factors.get(path)
+                    if ref is not None:
+                        matched.add(path)
+                        m.lora_a, m.lora_b, m.scale = ref
+                    else:
+                        m.scale = 0.0
+                    extra = getattr(m, "_kq_extra", None)
+                    if isinstance(extra, list) and extra:
+                        saved_extra.append((m, list(extra)))
+                        zeroed = []
+                        for entry in extra:
+                            if isinstance(entry, tuple) and len(entry) == 4:
+                                zeroed.append((entry[0], entry[1], 0.0, entry[3]))
+                            elif isinstance(entry, tuple) and len(entry) == 3:
+                                zeroed.append((entry[0], 0.0, entry[2]))
+                            else:
+                                zeroed.append(entry)
+                        m._kq_extra[:] = zeroed
+                    _drop_tables(m)
+            missing = sorted(set(ref_factors) - matched)
+            if missing:
+                raise RuntimeError(
+                    f"ref_factors keys did not match any LoRA module: {missing}"
+                )
+            yield
+        finally:
+            for m, orig_extra in saved_extra:
+                m._kq_extra[:] = orig_extra
+                _drop_tables(m)
+            for m, a, b, s in saved:
+                m.lora_a = a
+                m.lora_b = b
+                m.scale = s
+                _drop_tables(m)
+            saved_extra.clear()
+            saved.clear()
+
+    return _ctx()
+
+
 class TrainingSession:
     """Lifecycle manager for resident RL rollout, reference, and update phases."""
 
@@ -277,6 +342,7 @@ class TrainingSession:
         force: bool = False,
         log_fn: Callable[[str], None] | None = None,
         model_name: str = "model",
+        ref_factors: dict[str, tuple[mx.array, mx.array, float]] | None = None,
     ):
         self.model = model
         self.grad_checkpoint = bool(grad_checkpoint)
@@ -301,6 +367,7 @@ class TrainingSession:
         self.force = bool(force)
         self._log_fn = log_fn
         self.model_name = model_name
+        self.ref_factors = ref_factors
 
         self.effective_kv_bits: int | None = None
         self.kv_policy: KvQuantPolicy | None = None
@@ -368,13 +435,18 @@ class TrainingSession:
                     f"(even with grad_checkpoint=False): {why}"
                 )
         check_no_lm_head_lora(self.model)
-        (
-            self.effective_kv_bits,
-            self.kv_policy,
-            self.kv_costs,
-        ) = resolve_rollout_kv_policy(
-            self.model, self.kv_bits, model_name=self.model_name
-        )
+        if self.rollout_batch_size == 0:
+            self.effective_kv_bits = None
+            self.kv_policy = None
+            self.kv_costs = []
+        else:
+            (
+                self.effective_kv_bits,
+                self.kv_policy,
+                self.kv_costs,
+            ) = resolve_rollout_kv_policy(
+                self.model, self.kv_bits, model_name=self.model_name
+            )
 
         try:
             self._restore_attn = install_training_attention(self.model)
@@ -425,6 +497,7 @@ class TrainingSession:
                         )
                         * self.rollout_batch_size
                         if self.max_total_tokens is not None
+                        and self.rollout_batch_size > 0
                         else 0.0
                     )
                     est_train_peak = 0.0
@@ -499,7 +572,8 @@ class TrainingSession:
                         if exceeds:
                             can_suggest_kv = False
                             if (
-                                self.kv_bits is None
+                                self.rollout_batch_size > 0
+                                and self.kv_bits is None
                                 and attention_kv_decline(self.model) is None
                             ):
                                 try:
@@ -553,11 +627,16 @@ class TrainingSession:
 
     @contextlib.contextmanager
     def reference(self):
-        """Training kernels on the frozen base policy with ckpt disabled under
-        FINE command-buffer caps."""
+        """Training kernels on the frozen reference policy with ckpt disabled
+        under FINE command-buffer caps."""
         self.model.train()
         set_checkpointing(self.model, False)
-        with cb_phase.hold(), _lora_disabled(self.model):
+        ref_ctx = (
+            _lora_with_ref_factors(self.model, self.ref_factors)
+            if self.ref_factors is not None
+            else _lora_disabled(self.model)
+        )
+        with cb_phase.hold(), ref_ctx:
             restore_gemm = install_training_switch_gemm()
             try:
                 yield

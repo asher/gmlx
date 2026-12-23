@@ -453,3 +453,50 @@ class PositionedSampler:
         masked, part, order = self._filtered(logprobs)
         pos = mx.vmap(_cat, in_axes=(0, 0))(masked, keys)
         return self._resolve(part, order, pos)
+
+
+class RecordingPositionedSampler(PositionedSampler):
+    """Unfiltered positioned sampler that records each draw's exact
+    temperature-scaled log-probability keyed by ``(uid, position)``.
+
+    Only ``sample_target`` records (when rows carry seeds and ``_kq_rows`` is
+    published); inherited ``__call__`` does not record."""
+
+    def __init__(self, *, temperature, top_p=1.0, top_k=0, min_p=0.0, seed=None):
+        super().__init__(
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            seed=seed,
+        )
+        if self._has_filter:
+            raise ValueError(
+                "RecordingPositionedSampler disallows top_p, top_k, and min_p truncation"
+            )
+        self.recorded_logprobs: dict[tuple[int, int], Any] = {}
+
+    def sample_target(self, logprobs, *, row_ids, positions):
+        import mlx.core as mx
+
+        if self._has_filter:
+            raise ValueError(
+                "RecordingPositionedSampler disallows top_p, top_k, and min_p truncation"
+            )
+        if logprobs.shape[0] != len(row_ids) or len(row_ids) != len(positions):
+            raise ValueError("row_ids and positions must match logprobs batch size.")
+        keys = self._row_keys(row_ids, positions)
+
+        def _cat(row, key):
+            return mx.random.categorical(row, key=key)
+
+        scaled = logprobs.astype(mx.float32) * (1.0 / self.temperature)
+        tokens = mx.vmap(_cat, in_axes=(0, 0))(scaled, keys)
+        rows = self._kq_rows
+        if rows is not None and len(rows) == len(positions):
+            chosen = mx.take_along_axis(scaled, tokens[:, None], axis=-1)[:, 0]
+            draw_lp = chosen - mx.logsumexp(scaled, axis=-1)
+            mx.async_eval(draw_lp)
+            for i, (u, pos) in enumerate(zip(rows, positions)):
+                self.recorded_logprobs[(int(u), int(pos))] = draw_lp[i]
+        return tokens

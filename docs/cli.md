@@ -38,7 +38,7 @@ gmlx help serve       # the same as gmlx serve --help
 | Media | [`gmlx video`](#gmlx-video) | Generate video clips with sound from MiniMax-H3 recipes. |
 | Media | [`gmlx comfyui`](#gmlx-comfyui) | Put the gmlx node pack into ComfyUI, or remove it. |
 | Training | [`gmlx train`](#gmlx-train) | Train a LoRA adapter on a GGUF base. |
-| Training | [`gmlx rl`](#gmlx-rl) | Train a LoRA adapter with verifiable-reward RL (RLVR) over a resident GGUF base. |
+| Training | [`gmlx rl`](#gmlx-rl) | Train a LoRA adapter with a verifier (RLVR) or preference pairs (DPO, SimPO). |
 | Training | [`gmlx distill`](#gmlx-distill) | Distill a teacher GGUF into a student adapter offline. |
 | Training | [`gmlx capture`](#gmlx-capture) | Record the residual stream after each block over sets of prompts. |
 | Training | [`gmlx kld`](#gmlx-kld) | Measure the KL divergence of a GGUF from a reference GGUF over a text. |
@@ -1116,10 +1116,12 @@ in the formats mlx-lm's trainer accepts.
 
 ## gmlx rl
 
-`gmlx rl` trains a LoRA adapter with RLVR (Dr.GRPO, GRPO, or DAPO) over a
-frozen resident GGUF base and exports a GGUF adapter. See
-[Reinforcement learning (RLVR)](rl.md) for the verifier protocol, prompt
-format, and memory guidance.
+`gmlx rl` trains a LoRA adapter with RLVR (Dr.GRPO, GRPO, or DAPO) or
+preference optimization (DPO or SimPO) over a frozen resident GGUF base
+and exports a GGUF adapter. See [Reinforcement learning](rl.md),
+[Preference optimization and SFT continuation](rl-preference.md), and
+[RL reference](rl-reference.md) for worked steps, protocols, and
+`--init-adapter` details.
 
 ```sh
 gmlx rl base-Q8_0.gguf --prompts prompts.jsonl --reward verifier.py:score \
@@ -1131,48 +1133,54 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 |------|---------|---------|
 | `model`, positional | Required | Train on this base GGUF or config id. |
 | `--config FILE` | First default location | Resolve a model id or alias against this YAML config. |
-| `--prompts PATH` | Required | Read training prompts from this JSONL file (`split: eval` goes to eval). |
-| `--eval-prompts PATH` | None | Read held-out greedy eval prompts from this JSONL file. |
-| `--reward SPEC` | One of `--reward` or `--reward-cmd` | Load an in-process Python verifier (`module:fn` or `file.py:fn`). |
-| `--reward-cmd CMD` | One of `--reward` or `--reward-cmd` | Spawn a persistent JSONL reward worker command before model load. |
+| `--prompts PATH` | None | Read training prompts from this JSONL file for RLVR or online DPO/SimPO (`split: eval` goes to eval). |
+| `--eval-prompts PATH` | None | Read held-out greedy eval prompts from this JSONL file (RLVR or online DPO/SimPO, refused with `--dpo-data`). |
+| `--dpo-data PATH` | None | Read offline preference pairs JSONL (`chosen`, `rejected`, optional `split: eval`) for DPO or SimPO. |
+| `--eval-dpo-data PATH` | None | Read held-out preference pairs JSONL scored at step 0, every `--eval-every` steps, and at completion (offline `--dpo-data` only). |
+| `--reward SPEC` | None | Load an in-process Python verifier (`module:fn` or `file.py:fn`) for RLVR or online DPO/SimPO (mutually exclusive with `--reward-cmd`). |
+| `--reward-cmd CMD` | None | Spawn a persistent JSONL reward worker before model load for RLVR or online DPO/SimPO (mutually exclusive with `--reward`). |
 | `--reward-timeout SEC` | `30.0` | Timeout each `--reward-cmd` step batch after this many seconds. |
 | `--on-reward-error POLICY` | `abort` | Handle per-item verifier errors with `abort`, `mask`, or `zero`. |
 | `--adapter-out PATH` | Required | Write the exported GGUF LoRA adapter here. |
-| `--algo NAME` | `dr_grpo` | Select `dr_grpo`, `grpo`, or `dapo`. |
-| `--steps N` | `100` | Run this many RL training steps. |
-| `--prompts-per-step N` | `4` | Take this many prompt slots per step, cycling sequentially through `--prompts`. |
+| `--algo NAME` | `dr_grpo` | Select `dr_grpo`, `grpo`, `dapo`, `dpo`, or `simpo`. |
+| `--steps N` | `100` (`1` epoch offline) | Run this many RL training steps. |
+| `--prompts-per-step N` | `4` | Take this many prompt or pair slots per step, cycling sequentially through `--prompts` or `--dpo-data`. |
 | `--group-size N` | `8` | Generate this many rollout completions per prompt. |
 | `--rollout-batch-size N` | Device default | Cap concurrent decode rows during rollouts (prefill stays 1 row). |
-| `--micro-batch N` | `1` | Accumulate this many right-padded trajectories per forward/backward chunk. |
+| `--micro-batch N` | `1` | Accumulate this many right-padded trajectories (or pairs in DPO/SimPO) per chunk. |
 | `--mu-steps N` | `1` | Perform this many optimizer updates per rollout batch. |
 | `--max-completion-tokens N` | `1024` | Cap generated tokens per completion. |
-| `--overlong POLICY` | `mask` | Handle overlong completions with `mask` (drop truncated), `soft_penalty` (penalize valid replies near the cap), or `keep`. |
+| `--overlong POLICY` | `mask` | Handle overlong completions with `mask` (drop truncated), `soft_penalty` (keep truncated at full penalty and ramp near cap), or `keep`. |
 | `--overlong-buffer N` | `256` | Ramp `soft_penalty` linearly over this many tokens at the cap. |
 | `--overlong-max-penalty F` | `1.0` | Subtract at most this penalty under `soft_penalty`. |
-| `--norm-adv` / `--no-norm-adv` | Off for `dr_grpo`, on otherwise | Divide group advantages by group standard deviation. |
-| `--kl-beta F` | `0.0` | Weight Schulman k3 KL against the frozen base (`0.0` skips reference pass). |
+| `--norm-adv` / `--no-norm-adv` | Off for `dr_grpo`, on for `grpo`/`dapo` | Divide group advantages by group standard deviation. |
+| `--kl-beta F` | `0.0` | Weight Schulman k3 KL against the frozen reference (`0.0` skips the reference pass, refused on `dpo` and `simpo`). |
+| `--dpo-beta F` | `0.1` for `dpo`, `2.0` for `simpo` | Set inverse temperature beta for DPO and SimPO. |
+| `--simpo-gamma F` | `0.5` | Set target reward margin gamma for SimPO. |
+| `--temperature F` | `1.0` | Rollout sampling (and RLVR policy logprob) temperature above `0` (offline DPO/SimPO requires `1.0`). |
 | `--tis-cap F` | `2.0` | Cap truncated importance sampling weights (`0` disables). |
 | `--clip-low F` | `0.2` | Lower PPO/DAPO ratio clip bound in `(0, 1)`. |
 | `--clip-high F` | `0.28` | Upper PPO/DAPO ratio clip bound above `0`. |
-| `--entropy-coef F` | `0.0` | Subtract this token entropy bonus weight from the loss. |
-| `--rank N` | `8` | Set the LoRA rank. |
-| `--lora-alpha F` | `2 * rank` | Set the LoRA alpha (mutually exclusive with `--scale`). |
+| `--entropy-coef F` | `0.0` | Subtract this token entropy bonus weight from the loss (refused on `dpo` and `simpo`). |
+| `--rank N` | `8` (or `--init-adapter`) | Set the LoRA rank. |
+| `--lora-alpha F` | `2 * rank` (or `--init-adapter`) | Set the LoRA alpha (mutually exclusive with `--scale`). |
 | `--scale F` | None | Set the raw LoRA multiplier (not with `--lora-alpha` or `--rslora`). |
 | `--rslora` | Off | Use `alpha / sqrt(rank)` scaling instead of `alpha / rank`. |
-| `--learning-rate F` | `1e-4` | Set the base AdamW learning rate. |
+| `--init-adapter PATH` | None | Start from an existing GGUF LoRA adapter, held as the frozen reference on `dpo` and on RLVR when `--kl-beta > 0` (skipped on `simpo`). |
+| `--rescale-init-scale` | Off | Rescale initial `lora_b` weights when explicit scale flags differ from `--init-adapter`. |
+| `--learning-rate F` | `1e-4` for RLVR, `1e-5` for `dpo`/`simpo` | Set the base AdamW learning rate. |
 | `--lora-plus-ratio F` | `1.0` | Multiply the learning rate on `lora_b` weights relative to `lora_a` (LoRA+). |
 | `--warmup F` | `0.05` | Warm up linearly for this fraction of `steps * mu_steps`. |
 | `--weight-decay F` | `0.0` | Set AdamW weight decay. |
 | `--grad-clip F` | `1.0` | Clip global L2 gradient norm at this value (`0` disables). |
 | `--num-layers N` | All layers | Adapt only this many top decoder layers. |
 | `--keys LIST` | The 7 standard attention and MLP paths | Comma-separated layer-relative module paths to adapt, such as `self_attn.q_proj,mlp.down_proj` (head keys refused). |
-| `--grad-checkpoint` | On | Recompute layer activations during backward to reduce memory use. |
-| `--no-grad-checkpoint` | Off | Keep layer activations in memory during backward (unsupported architectures are still refused). |
-| `--kv-bits BITS` | None | Quantize rollout KV cache with affine uniform quantization (`2`, `3`, `4`, `6`, or `8` bits, group size 64). |
+| `--grad-checkpoint` / `--no-grad-checkpoint` | On | Recompute layer activations during backward to reduce memory (unsupported architectures are still refused with `--no-grad-checkpoint`). |
+| `--kv-bits BITS` | None | Quantize rollout KV cache (`2`, `3`, `4`, `6`, or `8` bits, `head_dim % 64 == 0`, warns and falls back to fp16 on unsupported stacks, disallowed offline). |
 | `--system-prompt STR` | None | Prepend this system message before templated user prompts. |
 | `--thinking MODE` | Template default | Set thinking control to `on`, `off`, or `adaptive`. |
 | `--no-chat-template` | Off | Tokenize `prompt` text directly (refuses `messages`, system, thinking). |
-| `--eval-every N` | `25` | Run held-out greedy eval every N steps (plus step 0 and final). |
+| `--eval-every N` | `25` | Run held-out eval every N steps (plus step 0 and final). |
 | `--ckpt-dir DIR` | `./rl-ckpt` | Write atomic resumable checkpoints under this directory. |
 | `--no-ckpt` | Off | Disable saving run checkpoints. |
 | `--save-every N` | `25` | Save a checkpoint every N steps. |

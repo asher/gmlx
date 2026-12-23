@@ -158,7 +158,7 @@ Fits a LoRA adapter on the student against one or more views.
 | `--lora-scale F` | `2.0` | LoRA multiplier. |
 | `--lora-alpha F` | None | Set the multiplier as alpha over rank instead of `--lora-scale`. |
 | `--lora-dropout F` | `0.0` | LoRA dropout, below 1. |
-| `--grad-checkpoint` | Off | Recompute activations in the backward pass, to save memory. Not on Kimi K3 or DeepSeek-V4.1. |
+| `--grad-checkpoint` | Off | Recompute activations in the backward pass, to save memory. Not on Kimi K3, DeepSeek-V4.1, Inkling 2, Hy4, Hy4-flash, or NemoChonk. |
 | `--lr F` | `1e-4` | Peak learning rate. |
 | `--batch-size N` | `8` | Rows per step. |
 | `--warmup F` | `0.05` | Warm up over this fraction of the steps, then decay by cosine. `0` starts at the peak. |

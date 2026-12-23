@@ -149,7 +149,8 @@ assert not present, f"forbidden modules loaded: {present}"
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"temperature": 0.7},
+        {"temperature": 0.0},
+        {"temperature": -1.0},
         {"top_p": 0.9},
         {"top_k": 40},
         {"min_p": 0.05},
