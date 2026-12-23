@@ -68,6 +68,8 @@ def _has_model_class(e, have_class: dict[str, bool]) -> bool:
 
 
 def build_rows():
+    from gmlx.cluster import contract as cluster_contract
+
     have_class = mlx_lm_model_types()
     rows = []
     for arch, e in sorted(arch_table.ARCH_TABLE.items()):
@@ -81,10 +83,11 @@ def build_rows():
             status = "loadable"
         else:
             status = "needs synth (hf_source)"
+        cluster = cluster_contract.adapter_for(e.model_type) is not None
         rows.append({
             "arch": arch, "model_type": e.model_type, "family": e.family,
             "backend": e.backend, "cls": cls, "synth": synth, "status": status,
-            "caveat": e.caveat,
+            "cluster": cluster, "caveat": e.caveat,
         })
     return rows, have_class
 
@@ -92,6 +95,7 @@ def build_rows():
 def render_md(rows) -> str:
     loadable = sum(1 for r in rows if r["status"] == "loadable")
     all_loadable = loadable == len(rows)
+    cluster_count = sum(1 for r in rows if r["cluster"])
 
     def para(text: str) -> str:
         return textwrap.fill(text, width=79, break_long_words=False,
@@ -102,9 +106,11 @@ def render_md(rows) -> str:
         "",
         para(f"gmlx maps {len(rows)} GGUF architectures to model types, and "
              f"{'all ' if all_loadable else ''}{loadable} of them load "
-             "end-to-end with no `hf_source`. `scripts/check-coverage.py` "
-             "generates this page from the architecture table and the mlx-lm "
-             "that gmlx carries, so do not edit it by hand."),
+             f"end-to-end with no `hf_source`. {cluster_count} of them split "
+             "across paired Macs in [cluster mode](cluster.md). "
+             "`scripts/check-coverage.py` generates this page from the "
+             "architecture table, the cluster registry and the mlx-lm that "
+             "gmlx carries, so do not edit it by hand."),
         "",
         para("A GGUF loads when gmlx maps its `general.architecture` to a model "
              "type, the backend has a model class for that type, and a config "
@@ -125,31 +131,34 @@ def render_md(rows) -> str:
             "| needs mlx-lm (or another backend) | The backend has no model class for the architecture. |",
             "| disabled (no known-good GGUF) | The code is complete, but each available GGUF is broken at conversion, so the loader refuses the architecture. |",
             "",
-            para("The caveat column names the limit a user is most likely to hit, "
-                 "and an empty cell means none is known. Each mapped GGUF "
-                 "architecture has one row, with its family, backend, status and "
-                 "caveat:"),
+            para("The cluster column marks architectures that split across "
+                 "paired Macs. The caveat column names the limit a user is most "
+                 "likely to hit, and an empty cell means none is known. Each "
+                 "mapped GGUF architecture has one row, with its family, "
+                 "backend, status, cluster support and caveat:"),
             "",
-            "| GGUF arch | Family | Backend | Status | Caveat |",
-            "|-----------|--------|---------|--------|--------|",
+            "| GGUF arch | Family | Backend | Status | Cluster | Caveat |",
+            "|-----------|--------|---------|--------|---------|--------|",
         ]
         for r in rows:
             lines.append(
                 f"| `{r['arch']}` | {r['family']} | {r['backend']} | "
-                f"{r['status']} | {r['caveat']} |")
+                f"{r['status']} | {'yes' if r['cluster'] else 'no'} | {r['caveat']} |")
     else:
         lines += [
-            para("The caveat column names the limit a user is most likely to hit, "
-                 "and an empty cell means none is known. Each mapped GGUF "
-                 "architecture has one row, with its family, backend and caveat:"),
+            para("The cluster column marks architectures that split across "
+                 "paired Macs. The caveat column names the limit a user is most "
+                 "likely to hit, and an empty cell means none is known. Each "
+                 "mapped GGUF architecture has one row, with its family, "
+                 "backend, cluster support and caveat:"),
             "",
-            "| GGUF arch | Family | Backend | Caveat |",
-            "|-----------|--------|---------|--------|",
+            "| GGUF arch | Family | Backend | Cluster | Caveat |",
+            "|-----------|--------|---------|---------|--------|",
         ]
         for r in rows:
             lines.append(
                 f"| `{r['arch']}` | {r['family']} | {r['backend']} | "
-                f"{r['caveat']} |")
+                f"{'yes' if r['cluster'] else 'no'} | {r['caveat']} |")
     lines.append("")
     return "\n".join(lines)
 

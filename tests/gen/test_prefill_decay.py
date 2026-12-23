@@ -1213,6 +1213,22 @@ def test_a_prefill_beside_a_decode_reads_the_buffers_its_last_step_freed_as_room
     assert pd.beside_cap_mb(2048) == 2048
 
 
+def test_a_split_prefill_beside_a_decode_prices_its_score_cap_from_this_macs_room(
+        monkeypatch):
+    """Under GMLX_PREFILL_HEADROOM_CAP the score transient cap follows the
+    free working set. On the engine thread of a split model the prefill
+    caps read the least room of its Macs, but the size cap of a prefill
+    beside a decode sizes the buffers of a thread here: its score cap
+    follows this Mac's room, as its own budget does."""
+    _hcap(monkeypatch, room=52 * GIB, legacy=1.0 * GB)
+    # A follower with 4 GiB free: the split's floor.
+    monkeypatch.setattr(pd, "cluster_floor", lambda room: min(room, 4 * GIB))
+    assert pd._body_cap_bytes() == 2 * GIB
+    # Half of 52 less an 8 GiB score cap holds 18 GiB: 1024 MB, not the
+    # 2048 that half of 52 less 2 would hold at 24 GiB.
+    assert pd.beside_cap_mb(2048) == 1024
+
+
 @pytest.mark.parametrize("held,under_cap", [("table", False), ("build", False),
                                              ("table", True), ("build", True)],
                          ids=["table", "build", "table-under-cap",

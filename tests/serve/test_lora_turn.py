@@ -832,9 +832,7 @@ def test_a_turn_waits_for_a_chat_model_in_use_and_runs_on_its_release(
                    lambda: pool.lora_turn(x, 3 * GB, subject="s"))
     w.waiting.wait()
     assert t.is_alive()
-    with pool._lock:
-        c.busy = 0
-    pool.release(SimpleNamespace(busy=0))
+    pool.release(c)
     finish(t, out)
     assert x.lora.pending == 3 * GB
     assert not pool.entry_resident(c)
@@ -853,6 +851,335 @@ def test_a_turn_waits_at_most_the_retry_and_names_the_models_in_use(
     assert ei.value.status == 503 and ei.value.retry_after == 1
     assert ("need 3.0 GB of memory, and 2.0 GB is free beside the models "
             "in use (c); retry when one is idle" in ei.value.message)
+
+
+def busy_segment(pool, path, fp_gb):
+    """A segment another Mac placed here, priced at ``fp_gb``, whose link
+    holds one live request cache."""
+    from gmlx.cluster.protocol import Op
+    from test_residency_segment import GB as GIB
+    from test_residency_segment import _op, _segment
+
+    seg = _segment(pool, path, fp_gb * GB / GIB)
+    assert seg.footprint == int(fp_gb * GB)
+    live = _op(seg, Op.CACHE_MAKE)["handle"]
+    assert seg.busy == 1
+    return seg, live
+
+
+def free_cache(seg, live):
+    from gmlx.cluster.protocol import Op
+    from test_residency_segment import _op
+
+    _op(seg, Op.CACHE_FREE, [live])
+
+
+def test_a_turn_drains_the_busy_segments_it_needs_and_books_once_they_go(
+        monkeypatch):
+    """Two segments other Macs placed here hold the bytes a turn needs
+    while their links hold live request caches. The turn drains both and
+    waits. Between their teardowns a peer's load asks for the room the
+    first one freed: the drain holds it for the turn, so the peer's load
+    is refused and re-plans. Once the second goes the turn books, and the
+    room it held is anyone's."""
+    from gmlx.serve.residency import SegmentNoRoom
+    from test_residency_segment import _segment
+
+    pool = make_pool(monkeypatch, 10, retry=LONG)
+    x = image(pool, "x", 4, busy=True)
+    a, live_a = busy_segment(pool, "/a.gguf", 3)
+    b, live_b = busy_segment(pool, "/b.gguf", 3)
+    w = waits(pool)
+    t, out = start("image-worker-test",
+                   lambda: pool.lora_turn(x, 5 * GB, subject="s"))
+    w.waiting.wait()
+    assert a.draining and b.draining and t.is_alive()
+    free_cache(a, live_a)
+    assert a.gone.wait(LONG) and t.is_alive()
+    with pytest.raises(SegmentNoRoom, match="nothing was evicted"):
+        _segment(pool, "/c.gguf", 3 * GB / (1 << 30))
+    free_cache(b, live_b)
+    finish(t, out)
+    assert x.lora.pending == 5 * GB and b.gone.is_set()
+    assert not pool.entry_resident(a) and not pool.entry_resident(b)
+    assert pool._drain_held == 0
+    _segment(pool, "/d.gguf", 1 * GB / (1 << 30))
+
+
+def test_a_turn_short_of_measured_room_drains_the_busy_segment_that_holds_it(
+        monkeypatch):
+    """The budget has room for the turn, but the working set is 3 GB
+    short, and a busy segment other Macs placed here holds 4 GB of it.
+    Measured room is room: the turn drains it, waits, and books once its
+    teardown frees the room; the room it held is anyone's after."""
+    pool = make_pool(monkeypatch, 40, retry=LONG)
+    x = image(pool, "x", 4, busy=True)
+    seg, live = busy_segment(pool, "/peer.gguf", 4)
+    pool._headroom_fn = lambda: (7 if seg.gone.is_set() else 3) * GB
+    w = waits(pool)
+    t, out = start("image-worker-test",
+                   lambda: pool.lora_turn(x, 6 * GB, subject="s"))
+    assert w.waiting.wait(60)
+    assert seg.draining and t.is_alive()
+    free_cache(seg, live)
+    finish(t, out)
+    assert x.lora.pending == 6 * GB and seg.gone.is_set()
+    assert pool._drain_held == 0
+
+
+def test_a_turn_short_of_measured_room_takes_an_idle_segment_before_a_busy_one(
+        monkeypatch):
+    """The working set is 3 GB short. An idle segment other Macs placed
+    here holds 4 GB of it, and a busy one used less recently 4 GB more:
+    the idle one is torn down, the turn books once its teardown frees the
+    room, and the busy one keeps serving."""
+    from test_residency_segment import GB as GIB
+    from test_residency_segment import _segment
+
+    pool = make_pool(monkeypatch, 40, retry=10)
+    x = image(pool, "x", 4, busy=True)
+    seg, live = busy_segment(pool, "/busy.gguf", 4)
+    idle = _segment(pool, "/idle.gguf", 4 * GB / GIB)
+    pool._headroom_fn = lambda: (7 if idle.gone.is_set() else 3) * GB
+    turn(pool, x, 6 * GB)
+    assert x.lora.pending == 6 * GB and idle.gone.is_set()
+    assert not seg.draining and pool._drain_held == 0
+    free_cache(seg, live)
+
+
+def test_a_measured_drain_past_the_turns_limit_names_no_file_of_a_peer(
+        monkeypatch):
+    """The 503 of a turn whose measured drain outlasts its limit says the
+    layers other Macs placed here drain, names no file of theirs, and
+    ends by itself: a retry once the segment is gone books."""
+    pool = make_pool(monkeypatch, 40, retry=1)
+    x = image(pool, "x", 4, busy=True)
+    seg, live = busy_segment(pool, "/peer.gguf", 4)
+    pool._headroom_fn = lambda: (7 if seg.gone.is_set() else 3) * GB
+    with pytest.raises(LoraRefused) as ei:
+        turn(pool, x, 6 * GB)
+    assert (ei.value.status, ei.value.retry_after) == (503, 1)
+    assert ei.value.transient
+    assert ei.value.message == (
+        "the test's LoRA need 6.0 GB of memory, and 3.0 GB is free in the "
+        "working set now beside layers other Macs placed here, which drain "
+        "to make room; retry when they are unloaded")
+    assert seg.draining and pool._drain_held == 0
+    free_cache(seg, live)
+    for h in threading.enumerate():
+        if h.name == "gmlx-segment-drained":
+            h.join(60)
+    turn(pool, x, 6 * GB)
+    assert x.lora.pending == 6 * GB
+
+
+def test_a_turn_short_of_measured_room_waits_for_chat_in_use_before_it_drains(
+        monkeypatch):
+    """The working set is 3 GB short while a chat model is in use: the
+    turn waits for that model first and drains no segment. Once the chat
+    model is done, the turn drains the busy segment that covers the
+    shortfall and books once its teardown frees the room."""
+    pool = make_pool(monkeypatch, 40, retry=LONG)
+    x = image(pool, "x", 4, busy=True)
+    c = chat(pool, "c", 3, busy=1)
+    seg, live = busy_segment(pool, "/peer.gguf", 4)
+    pool._headroom_fn = lambda: (7 if seg.gone.is_set() else 3) * GB
+    w = waits(pool)
+    released, again = threading.Event(), threading.Event()
+    wait = w.wait
+
+    def wait_after_release(timeout=None):
+        if released.is_set():
+            again.set()
+        return wait(timeout)
+    w.wait = wait_after_release
+    t, out = start("image-worker-test",
+                   lambda: pool.lora_turn(x, 6 * GB, subject="s"))
+    assert w.waiting.wait(60)
+    assert not seg.draining and t.is_alive()
+    with pool._lock:
+        released.set()
+        pool.release(c)
+    assert again.wait(60)
+    assert seg.draining and t.is_alive()
+    free_cache(seg, live)
+    finish(t, out)
+    assert x.lora.pending == 6 * GB and seg.gone.is_set()
+    assert pool._drain_held == 0
+
+
+def test_a_turn_short_of_its_budget_counts_an_idle_segment_that_drains_once(
+        monkeypatch):
+    """An idle segment that drains counts among the idle entries the turn
+    frees, once: the rest of the shortfall drains the busy segment that
+    covers it, and the turn books once both are gone."""
+    from test_residency_segment import GB as GIB
+    from test_residency_segment import _segment
+
+    pool = make_pool(monkeypatch, 10, retry=LONG)
+    x = image(pool, "x", 4, busy=True)
+    idle = _segment(pool, "/idle.gguf", 2 * GB / GIB)
+    with pool._lock:
+        # Idle and draining: its own teardown waits behind a build.
+        idle.draining = True
+    seg, live = busy_segment(pool, "/peer.gguf", 2)
+    w = waits(pool)
+    t, out = start("image-worker-test",
+                   lambda: pool.lora_turn(x, 6 * GB, subject="s"))
+    assert w.waiting.wait(60)
+    assert seg.draining and t.is_alive()
+    free_cache(seg, live)
+    finish(t, out)
+    assert x.lora.pending == 6 * GB
+    assert not pool.entry_resident(idle) and seg.gone.is_set()
+
+
+def test_a_turn_that_measures_before_its_drained_segment_goes_wakes_on_it(
+        monkeypatch):
+    """The segment's last request cache goes, which wakes the turn, and
+    the turn measures again before the segment's teardown has freed its
+    bytes. The teardown counts as a release: it wakes the turn, which
+    books, with no other release to come."""
+    pool = make_pool(monkeypatch, 40, retry=LONG)
+    x = image(pool, "x", 4, busy=True)
+    seg, live = busy_segment(pool, "/peer.gguf", 4)
+    pool._headroom_fn = lambda: (7 if seg.gone.is_set() else 3) * GB
+    w = waits(pool)
+    freed, remeasured, rewaited = (threading.Event() for _ in range(3))
+    wait = w.wait
+
+    def wait_after_the_measure(timeout=None):
+        if remeasured.is_set():
+            rewaited.set()
+        return wait(timeout)
+    w.wait = wait_after_the_measure
+
+    def seam(name):
+        if (name == "measure" and freed.is_set()
+                and threading.current_thread().name == "image-worker-test"):
+            remeasured.set()
+    pool._seam = seam
+    retire = pool.retire_draining
+
+    def retire_after_the_measure(entry):
+        assert rewaited.wait(60)
+        return retire(entry)
+    pool.retire_draining = retire_after_the_measure
+    t, out = start("image-worker-test",
+                   lambda: pool.lora_turn(x, 6 * GB, subject="s"))
+    assert w.waiting.wait(60)
+    assert seg.draining
+    freed.set()
+    free_cache(seg, live)
+    t.join(60)
+    if t.is_alive():
+        with pool._lock:
+            pool._releases += 1
+            pool._idle.notify_all()
+        t.join(60)
+        pytest.fail("the turn slept past the teardown of the segment it "
+                    "drained")
+    finish(t, out)
+    assert x.lora.pending == 6 * GB and seg.gone.is_set()
+    assert rewaited.is_set() and pool._drain_held == 0
+
+
+def test_an_image_load_the_measure_defers_drains_the_busy_segment_for_it(
+        monkeypatch):
+    """An image model's load whose measure is 3 GB short drains the busy
+    segment that covers it, as a chat model's does. Past its deadline,
+    here at once, it answers as today, and its retry loads once the
+    segment is gone."""
+    from gmlx.serve import capacity as cap
+
+    pool = make_pool(monkeypatch, 40)
+    pool.drain_wait_s = 0
+    seg, live = busy_segment(pool, "/peer.gguf", 4)
+
+    def gate(nbytes, model_id, **kw):
+        if not seg.gone.is_set():
+            cap._defer(f"{model_id} does not fit the measured room",
+                       short=3 * GB)
+    monkeypatch.setattr(cap, "preload_gate", gate)
+    with pytest.raises(cap.LoadDeferred, match="the measured room"):
+        image(pool, "y", 4)
+    assert seg.draining
+    free_cache(seg, live)
+    for h in threading.enumerate():
+        if h.name == "gmlx-segment-drained":
+            h.join(60)
+    assert seg.gone.is_set()
+    image(pool, "y", 4)
+
+
+def test_a_turn_measures_once_the_segments_the_governor_took_are_freed(
+        monkeypatch):
+    """The governor took an idle segment whose teardown still frees its
+    bytes, off the build lock, when a turn measures: the turn waits for
+    it, as a load's gate does, and books on the room it frees instead of
+    a 503 for it."""
+    from test_residency_segment import _segment
+
+    pool = make_pool(monkeypatch, 40, retry=LONG)
+    x = image(pool, "x", 4, busy=True)
+    seg = _segment(pool, "/peer.gguf", 4 * GB / (1 << 30))
+    pool._headroom_fn = lambda: (7 if seg.gone.is_set() else 3) * GB
+    go, held, reached = (threading.Event() for _ in range(3))
+
+    def seam(name):
+        me = threading.current_thread().name
+        if name == "teardown" and me == "gmlx-segment-shed":
+            held.set()
+            assert go.wait(60)
+        elif name in ("shed-wait", "measure") and me == "image-worker-test":
+            reached.set()
+    pool._seam = seam
+    assert pool.shed_segments(1) == seg.footprint
+    assert held.wait(60)
+    t, out = start("image-worker-test",
+                   lambda: pool.lora_turn(x, 6 * GB, subject="s"))
+    assert reached.wait(60)
+    go.set()
+    finish(t, out)
+    assert x.lora.pending == 6 * GB and seg.gone.is_set()
+
+
+def test_a_turn_past_its_limit_beside_segments_names_no_file_of_a_peer(
+        monkeypatch):
+    """The 503 of a turn whose drain outlasts its limit says the layers
+    other Macs placed here drain, names no file of theirs as one to
+    unload, and ends by itself: the segment keeps draining, and a retry
+    finds the room. A busy segment that cannot make the room is not
+    drained, and the 503 names this Mac's models in use alone."""
+    pool = make_pool(monkeypatch, 10, retry=1)
+    x = image(pool, "x", 4, busy=True)
+    seg, live = busy_segment(pool, "/peer.gguf", 4)
+    with pytest.raises(LoraRefused) as ei:
+        turn(pool, x, 3 * GB)
+    assert (ei.value.status, ei.value.retry_after) == (503, 1)
+    assert ei.value.transient
+    assert ei.value.message == (
+        "the test's LoRA need 3.0 GB of memory, and 2.0 GB is free beside "
+        "layers other Macs placed here, which drain to make room; retry "
+        "when they are unloaded")
+    assert seg.draining and pool._drain_held == 0
+    free_cache(seg, live)
+    assert seg.gone.wait(LONG)
+    turn(pool, x, 3 * GB)
+    assert x.lora.pending == 3 * GB
+
+    pool = make_pool(monkeypatch, 10, retry=5)
+    x = image(pool, "x", 3, busy=True)
+    image(pool, "y", 3, busy=True)
+    seg, live = busy_segment(pool, "/peer.gguf", 1)
+    w = waits(pool)
+    with pytest.raises(LoraRefused) as ei:
+        turn(pool, x, 5 * GB)
+    assert w.timeouts == [] and not seg.draining
+    assert ei.value.message == (
+        "the test's LoRA need 5.0 GB of memory, and 3.0 GB is free beside "
+        "the models in use (y); retry when one is idle")
+    free_cache(seg, live)
 
 
 def test_no_wait_on_a_worker_entry_in_use_or_a_preload(monkeypatch):
@@ -1774,3 +2101,246 @@ def test_two_workers_turn_at_once_and_never_release_on_each_other(
         want = "video-worker" if kinds[name] == VIDEO_KIND else "image-worker"
         assert "worker" not in thread or thread.startswith(want), (name,
                                                                    thread)
+
+
+class _Deadlines:
+    """Each deadline a wait of the pool reads, beside the clock then."""
+
+    def __init__(self, monkeypatch, pool):
+        import time
+
+        self.seen: list = []
+        real = pool._wait_deadline
+
+        def read():
+            d = real()
+            self.seen.append((d, time.monotonic()))
+            return d
+        monkeypatch.setattr(pool, "_wait_deadline", read)
+
+
+def test_an_uploads_admission_its_measure_and_its_turn_share_one_deadline(
+        monkeypatch):
+    """An upload the budget is short for measures at its admission, then
+    takes a store turn on the image worker, which measures again and
+    evicts an idle model for it. Every measure and the turn run in the
+    one deadline of the upload, so a slow free costs it one window."""
+    from gmlx.serve.patches import image_steps as routes
+
+    pool = make_pool(monkeypatch, 10, retry=30)
+    idle = image(pool, "idle", 4)
+    image(pool, "x", 4)
+    seen: list = []
+    pool._seam = lambda name: seen.append((name, pool._scope_end())) \
+        if name in ("measure", "turn") else None
+    w = StoreWorker(monkeypatch)
+    try:
+        routes._admit(pool, 3 * GB)
+    finally:
+        w.drain()
+    assert pool._incoming == 3 * GB and not pool.entry_resident(idle)
+    names = [n for n, _d in seen]
+    assert names[0] == "measure" and names.count("turn") == 1
+    assert len({d for _n, d in seen}) == 1 and seen[0][1] is not None
+
+
+def test_the_503_of_a_turn_that_never_started_measures_without_a_wait(
+        monkeypatch):
+    """The turn's deadline passed before its worker started it: the 503's
+    measure reads the deadline as passed, so a shed teardown still in
+    flight costs it no second wait."""
+    import time
+
+    from gmlx.serve.residency_segment import _Take
+
+    pool = make_pool(monkeypatch, 10)
+    pool.drain_wait_s = 0.5
+    image(pool, "x", 4, busy=True)
+    # A shed segment whose host dropped its caches: its zero-copy weights
+    # are coming back until its teardown lands.
+    pool._takes = (_Take(SimpleNamespace(model_path="/shed.gguf", segment=None),
+                         GB, None, time.monotonic(), seg=True, weights=GB),)
+    deadlines = _Deadlines(monkeypatch, pool)
+    try:
+        with pytest.raises(LoraRefused) as e:
+            pool.lora_late(STORE, 7 * GB, "the upload")
+    finally:
+        pool._takes = ()
+    assert e.value.status == 503
+    assert deadlines.seen and all(d <= t for d, t in deadlines.seen)
+    assert time.monotonic() >= deadlines.seen[0][0]
+
+
+def test_a_store_turn_keeps_the_retry_of_its_own_start_with_no_cluster(
+        monkeypatch):
+    """No cluster. An upload's store turn waits behind a step on the image
+    worker that runs 1.5 s of the 2 s retry, then for a chat model in
+    use. As without a cluster, the upload waits for the worker up to the
+    whole retry, and the turn's own wait runs to the retry from its start,
+    not to the upload's deadline, and nothing is capped at drain_wait_s:
+    the release admits it. The clock is the test's, moved by the step."""
+    import time
+
+    from gmlx.serve import residency_segment
+    from gmlx.serve.patches import image_steps as routes
+
+    pool = make_pool(monkeypatch, 10, retry=2)
+    pool.drain_wait_s = 0.5
+    image(pool, "x", 4, busy=True)
+    c = chat(pool, "c", 4, busy=1)
+    ahead = [0.0]
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + ahead[0],
+                            sleep=time.sleep, time=time.time)
+    monkeypatch.setattr(residency_lora, "time", clock)
+    monkeypatch.setattr(residency_segment, "time", clock)
+    w = StoreWorker(monkeypatch)
+    worker_waits: list = []
+    queued = threading.Event()
+    submit = w.submit
+
+    def recorded(fn, *a, **k):
+        fut = submit(fn, *a, **k)
+        result = fut.result
+
+        def timed(timeout=None):
+            worker_waits.append(timeout)
+            return result(timeout)
+        fut.result = timed
+        queued.set()
+        return fut
+    w.submit = recorded
+    go = threading.Event()
+
+    def step():
+        assert go.wait(60)
+        ahead[0] += 1.5
+    w.real.submit(step)
+    turn_waits = waits(pool)
+    t, out = start("upload", lambda: routes._admit(pool, 3 * GB))
+    try:
+        assert queued.wait(60)
+        go.set()
+        assert turn_waits.waiting.wait(60)
+        pool.release(c)
+        finish(t, out)
+    finally:
+        go.set()
+        w.drain()
+    assert worker_waits[0] == 2
+    assert turn_waits.timeouts[0] > 1.5
+    assert pool._incoming == 3 * GB
+
+
+# H19: Measured-room LoRA turns reclaim ready peer snapshots covering the
+# shortfall, pass need + unfreed into refusal/drain, and drain idle peer
+# segments even while an unrelated chat model is busy.
+
+def test_measured_room_reclaims_ready_snaps_counts_unfreed_and_drains_idle_segments(
+        monkeypatch):
+    from gmlx.serve.residency_types import SEGMENT_KIND, _Entry
+
+    class _Host:
+        def __init__(self, pool, head_box):
+            self.pool = pool
+            self.head_box = head_box
+            self.dropped: list = []
+            self.stopped = False
+
+        def drop_snapshots(self, victims):
+            self.dropped += victims
+            self.head_box[0] += sum(n for _, n in victims)
+            self.pool.snapshots_dropped(self, [h for h, _n in victims])
+
+        def stop(self):
+            self.stopped = True
+
+    def add_seg(pool, path, fp_gb, host, *, busy=0, snaps=()):
+        seg = _Entry(cache_key=(path, None, SEGMENT_KIND, 2, 4), model_path=path,
+                     footprint=int(fp_gb * GB), busy=busy, kind=SEGMENT_KIND,
+                     segment=host)
+        with pool._lock:
+            pool._entries[seg.cache_key] = seg
+            pool._touch(seg)
+            pool._publish()
+        for h, n in enumerate(snaps, 1):
+            pool.book_snapshot(seg, h, int(n * GB))
+            pool.snapshots_changed(seg, {h: int(n * GB)})
+        return seg
+
+    # Case 1: unfreed == 0, initial shortfall exceeds ready peer snapshots,
+    # then LoRA shedding lowers the residual measured shortfall into ready
+    # peer snapshots; turn must reclaim them instead of raising 503.
+    pool = make_pool(monkeypatch, 64, retry=5)
+    v = video(pool, "v", 4, busy=True)
+    head_box = [1 * GB]
+    host = _Host(pool, head_box)
+    seg = add_seg(pool, "/s1.gguf", 2, host, busy=1, snaps=(2,))
+    pool.caches["v"] = Cache()
+    pool.caches["v"].items["drop"] = 2 * GB
+    real_shed = pool._lora_shed
+
+    def shed_and_free(e, n, hold, own):
+        freed = real_shed(e, n, hold, own)
+        head_box[0] += freed
+        return freed
+
+    pool._lora_shed = shed_and_free
+    pool._headroom_fn = lambda: head_box[0]
+    on_worker(lambda: pool.lora_turn(v, 5 * GB, subject="lora"), VIDEO_KIND)
+    assert seg.snapshot_bytes == 0 and host.dropped == [(1, 2 * GB)]
+
+    # Case 2: unfreed > 0 (from a held chat table that fails to drop) makes
+    # need <= room < need + unfreed; refusal must pass need + unfreed and
+    # drain a peer segment rather than raising immediate 503.
+    import gmlx.stream.table_hold as th
+
+    class _StuckHeld:
+        nbytes = 2 * GB
+
+        def __init__(self, early=None):
+            pass
+
+        def unfreed(self):
+            return 2 * GB
+
+    monkeypatch.setattr(th, "Held", _StuckHeld)
+    monkeypatch.setattr(th, "reclaimable_bytes", lambda early=None: 2 * GB)
+    monkeypatch.setattr(th, "reclaim_held_tables", lambda need, **kw: 0)
+    pool2 = make_pool(monkeypatch, 64, retry=5)
+    v2 = video(pool2, "v2", 4, busy=True)
+    head_box2 = [4 * GB]
+    host2 = _Host(pool2, head_box2)
+    seg2 = add_seg(pool2, "/s2.gguf", 2, host2, busy=0)
+    real_td2 = pool2._teardown_segment
+
+    def td_seg2(entry):
+        real_td2(entry)
+        head_box2[0] += entry.footprint
+
+    pool2._teardown_segment = td_seg2
+    pool2._headroom_fn = lambda: head_box2[0]
+    on_worker(lambda: pool2.lora_turn(v2, 3 * GB, subject="lora"), VIDEO_KIND)
+    assert seg2.draining and seg2.gone.wait(10)
+    assert not pool2.entry_resident(seg2)
+
+    monkeypatch.undo()
+    # Case 3: busy unrelated chat model + idle peer segment covering measured shortfall.
+    pool3 = make_pool(monkeypatch, 64, retry=5)
+    v3 = video(pool3, "v3", 4, busy=True)
+    chat(pool3, "c3", 4, busy=1)
+    head_box3 = [2 * GB]
+    host3 = _Host(pool3, head_box3)
+    seg3 = add_seg(pool3, "/s3.gguf", 3, host3, busy=0)
+    pool3._headroom_fn = lambda: head_box3[0]
+
+    real_teardown_seg = pool3._teardown_segment
+
+    def td_seg(entry):
+        real_teardown_seg(entry)
+        head_box3[0] += entry.footprint
+
+    pool3._teardown_segment = td_seg
+    on_worker(lambda: pool3.lora_turn(v3, 4 * GB, subject="lora"), VIDEO_KIND)
+    assert seg3.draining and seg3.gone.wait(10)
+    assert not pool3.entry_resident(seg3)
+

@@ -1026,9 +1026,11 @@ def _load_owned(path: str, mmproj: str | None = None):
     from gmlx.gen import prefill_decay as pd
 
     owner = None
-    if pd.untracked_weights_owner() is None:
+    # Check only the thread-local owner so a concurrent chat build's global
+    # _WEIGHTS_OWNER never hijacks this encoder's weight attribution.
+    if pd.thread_untracked_weights_owner() is None:
         owner = object()
-        pd.set_untracked_weights_owner(owner)
+        pd.set_thread_untracked_weights_owner(owner)
     try:
         if mmproj is None:
             from gmlx.load.loader import load_model
@@ -1041,7 +1043,7 @@ def _load_owned(path: str, mmproj: str | None = None):
         return model, config, tokenizer, processor, owner
     finally:
         if owner is not None:
-            pd.set_untracked_weights_owner(None)
+            pd.set_thread_untracked_weights_owner(None)
 
 
 # The multimodal model types whose language model is the text tower of a

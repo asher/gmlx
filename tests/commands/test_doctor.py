@@ -502,8 +502,11 @@ def test_launcher_warn_when_no_stub(monkeypatch):
         pytest.skip("launcher stub is macOS-only")
     import gmlx.serve.procname as procname
     monkeypatch.setattr(procname, "named_python", lambda: None)
+    monkeypatch.setattr(procname, "named_python_failure", lambda: "codesign failed (boom)")
     c = _real_check_launcher()
     assert c["status"] == "WARN"
+    assert "codesign failed (boom)" in c["detail"]
+    assert "cluster off" in c["detail"]
 
 
 # Extras follow the RUNNING server's config too: `serve --config talk.yaml`

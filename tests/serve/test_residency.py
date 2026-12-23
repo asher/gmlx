@@ -8,6 +8,7 @@ from contextvars import copy_context
 from types import SimpleNamespace
 
 import os
+import threading
 
 import pytest
 
@@ -81,6 +82,67 @@ def resident(pool):
 def busy_count(pool, path):
     return next(e["busy"] for e in pool.stats()["resident"]
                 if e["model_path"] == path)
+
+
+def split_resolver(pool, drain_at=None):
+    """A pooled resolver over ``pool`` for the route tests, as the
+    server's seam is: its hold rides ``_active_hold`` and a deferred load
+    is the typed 503. Call ``drain_at`` finds the first entry it handed
+    out draining, as a follower's drain marks a split model between the
+    warm and the handler's own resolve. Returns the resolver and the
+    entries it handed out."""
+    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.serve.residency import _http_from_load_deferred
+
+    got: list = []
+    calls: list = []
+
+    def resolve(model_id, *_a, **_k):
+        calls.append(model_id)
+        if len(calls) == drain_at:
+            pool.mark_draining(got[0])
+        try:
+            entry = pool.acquire(model_id, None, "auto")
+        except LoadDeferred as e:
+            raise _http_from_load_deferred(model_id, e) from e
+        got.append(entry)
+        prev = _active_hold.get()
+        if prev is not None:
+            prev.release()
+        _active_hold.set(_BusyHold(pool, entry))
+        return entry.model_cache["model"], None, None
+    return resolve, got
+
+
+def retire_held(pool, entry):
+    """End the drain of ``entry`` while a warm still holds it."""
+    pool.release(entry)
+    pool.retire_draining(entry)
+
+
+def post_within(client, path, body, unstick=None, bound_s=30):
+    """``client.post`` on a thread, joined with a bound: a route whose
+    resolve waited out a drain while its warm held the entry would never
+    answer. A post still waiting fails the test after ``unstick`` ends
+    the drain, so no executor thread is left waiting at exit."""
+    box: dict = {}
+
+    def run():
+        try:
+            box["reply"] = client.post(path, json=body)
+        except BaseException as e:  # noqa: BLE001 - to the test
+            box["error"] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(bound_s)
+    if t.is_alive():
+        if unstick is not None:
+            unstick()
+            t.join(bound_s)
+        pytest.fail(f"{path} waited out the drain")
+    if "error" in box:
+        raise box["error"]
+    return box["reply"]
 
 
 def test_byte_budget_evicts_lru_unpinned():
@@ -2257,6 +2319,55 @@ def test_a_build_repriced_up_beside_a_busy_model_defers(monkeypatch):
                      build_spec=SimpleNamespace(stream="experts"))
     assert torn == ["a"]
     assert list(pool._entries) == [("b", None, "auto")]
+    assert not pool._entries[("b", None, "auto")].draining
+
+
+def test_a_build_repriced_up_beside_a_busy_segment_drains_it_and_defers(
+        monkeypatch):
+    """The refit defers for bytes only a busy segment another Mac placed
+    here holds: that segment is marked draining, so a retry finds the
+    room, as a load that drains finds it."""
+    import pytest
+
+    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.serve.residency import SEGMENT_KIND, _Entry
+
+    pool, _tables, torn = _repriced_up(monkeypatch, busy=1)
+    del pool._entries[("b", None, "auto")]
+    key = ("b", None, SEGMENT_KIND, 2, 4)
+    seg = _Entry(cache_key=key, model_path="b", footprint=160 * GB, busy=1,
+                 kind=SEGMENT_KIND)
+    pool._entries[key] = seg
+    with pytest.raises(LoadDeferred, match="does not fit the"):
+        pool.acquire("a", None, "auto",
+                     build_spec=SimpleNamespace(stream="experts"))
+    assert torn == ["a"] and seg.draining
+    assert list(pool._entries) == [key]
+
+
+def test_an_interrupt_in_one_teardown_wakes_the_waiters_of_the_rest(
+        monkeypatch):
+    """An exception that is no Exception, such as an interrupt, ends the
+    teardown of the first of two victims and leaves the second untried:
+    the waiters on both wake all the same."""
+    import pytest
+
+    _, pool, _ = make_pool(64, {"A": 4, "B": 4})
+    a, b = acquire(pool, "A"), acquire(pool, "B")
+
+    class Stop(BaseException):
+        pass
+
+    def teardown_chat(entry):
+        raise Stop
+    monkeypatch.setattr(pool, "_teardown_chat", teardown_chat)
+    torn: list = []
+    with pool._lock:
+        pool._detach(a, torn)
+        pool._detach(b, torn)
+    with pytest.raises(Stop):
+        pool._teardown_all(torn, [])
+    assert a.gone.is_set() and b.gone.is_set()
 
 
 def test_a_build_repriced_up_releases_an_evicted_image_off_the_lock(
@@ -2972,7 +3083,7 @@ def test_text_adapters_price_twice_their_files_in_every_figure(monkeypatch,
         return SimpleNamespace(fits=True)
 
     monkeypatch.setattr(bmod, "check_wire_with_tables", check)
-    monkeypatch.setattr(bmod, "settled_wire_check", lambda f: f())
+    monkeypatch.setattr(bmod, "settled_wire_check", lambda f, **k: f())
     pool._keep_check("m", build_spec=spec)
     assert seen["text"] == 5 * GB + add
     pool._keep_check("m", build_spec=bare)
@@ -3022,7 +3133,7 @@ def test_a_found_dfly2_companion_holds_the_experts_as_a_named_one(
         return SimpleNamespace(fits=True)
 
     monkeypatch.setattr(bmod, "check_wire_with_tables", check)
-    monkeypatch.setattr(bmod, "settled_wire_check", lambda f: f())
+    monkeypatch.setattr(bmod, "settled_wire_check", lambda f, **k: f())
     _proxy, pool, _ = make_pool(64, {"hy4.gguf": 10})
     spec = SimpleNamespace(effective_adapters=lambda: (), stream=None,
                            mmproj=None, speculative=True,

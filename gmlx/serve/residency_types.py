@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 # One logger for every residency module.
@@ -89,6 +90,12 @@ VIDEO_KIND = "gmlx_video"
 _WORKER_KINDS = frozenset({IMAGE_KIND, VIDEO_KIND})
 
 
+# The cache-key kind of a segment another Mac placed here: some layers of
+# a split model, on a thread of its own, priced and evicted by this pool.
+# It is no worker kind, and no model this Mac serves.
+SEGMENT_KIND = "gmlx_segment"
+
+
 # The workers in the order a thread that holds both takes them.
 _WORKER_ORDER = (IMAGE_KIND, VIDEO_KIND)
 
@@ -100,6 +107,75 @@ _WORKER_WORDS = {IMAGE_KIND: "image", VIDEO_KIND: "video"}
 
 
 _STOCK_IMAGE_KINDS = frozenset({"image_generation", "image_edit"})
+
+
+class SegmentNoRoom(RuntimeError):
+    """A segment's load that does not fit: the idle entries cannot make its
+    room, or the load gate refused. Nothing was evicted for it when the
+    room check refused."""
+
+
+# The split a cold load of a chat model may take (gmlx.cluster.prepare),
+# read by its build on the acquiring thread.
+building_split: ContextVar[Any] = ContextVar("gmlx_building_split", default=None)
+
+# Set on the thread that loads a split model whole once it fits, to the
+# re-home it runs (``residency_rehome._Run``): the split entry it closed,
+# the split's remote segments it keeps loaded, and whether that split
+# forms again.
+rehoming: ContextVar[Any] = ContextVar("gmlx_rehoming", default=None)
+
+
+def rehoming_load() -> bool:
+    """Whether this thread runs a re-home's load, the whole model's or its
+    split's formed again: either takes room from nothing."""
+    return rehoming.get() is not None
+
+
+def rehoming_whole() -> bool:
+    """Whether this thread runs a re-home's whole load: where it would
+    take room, split or stream the experts, it raises NeedsPeers instead,
+    and the split forms again from the segments kept loaded."""
+    run = rehoming.get()
+    return run is not None and not run.forming
+
+# Set where the caller waits for a draining entry itself, on a thread of
+# its own: an acquire that meets one raises _Drained to it.
+drained_raises: ContextVar[bool] = ContextVar("gmlx_drained_raises",
+                                              default=False)
+
+
+class _Drained(Exception):
+    """An acquire met a draining entry for its key: it waits on ``gone``
+    with no lock held and tries again. ``why`` names a split's broken hop,
+    else the entry drains for a follower's load of its own."""
+
+    def __init__(self, gone: threading.Event, why: str | None = None):
+        super().__init__("the entry is draining")
+        self.gone = gone
+        self.why = why
+
+
+class _Rehoming(Exception):
+    """An acquire met a re-home of its key running on another thread: it
+    waits on ``done`` with no lock held and tries again."""
+
+    def __init__(self, done: threading.Event):
+        super().__init__("the model is re-homing")
+        self.done = done
+
+
+class _DrainWait(Exception):
+    """A measure of a load of this Mac's own found the room that peer
+    snapshots and busy segments hold: the snapshots ``taken`` are coming
+    free and the segments ``drain`` are draining. The load leaves the
+    build lock and its worker reservation, waits for them with no lock
+    held, holding its room, and measures again."""
+
+    def __init__(self, drain: list, taken: int = 0):
+        super().__init__("waiting for peer bytes to come free")
+        self.drain = drain
+        self.taken = taken
 
 
 class LoraRefused(Exception):
@@ -180,10 +256,15 @@ class _Figures:
     building: int = 0
     tearing: int = 0            # the victims whose teardown runs
     incoming: int = 0           # the upload bodies admitted, not put
+    snapshots: int = 0          # the segments' peer snapshots
+    snapshots_ready: int = 0    # those whose clone landed, which go first
+    entry_snapshots: tuple = () # each entry's snapshot_bytes, aligned with ``entries``
+    takes: tuple = ()           # pending snapshot/segment takes, aligned with ``entry_snapshots``
 
     @property
     def resident(self) -> int:
-        return self.footprints + self.lora + self.building + self.tearing
+        return (self.footprints + self.lora + self.building + self.tearing
+                + self.snapshots)
 
 
 @dataclass
@@ -204,11 +285,34 @@ class _Entry:
     retained: int = 0           # of ``busy``: process-lifetime holds (preload), not requests
     loaded_as: str | None = None  # the configured ``id[@profile]`` whose request built it
     kv_policy: Any = None       # ServeKvPolicy (None when kv-bits is off)
-    kind: str = "chat"          # "chat", IMAGE_KIND or VIDEO_KIND
+    kind: str = "chat"          # "chat", IMAGE_KIND, VIDEO_KIND or SEGMENT_KIND
     pipeline: Any = None        # an image or video entry's served pipeline
     priced_up: bool = False     # the install streamed less than predicted
     lora: _Ledger | None = None  # an image or video entry's LoRA bytes
     tearing: int = 0            # counted until its teardown or release ends
+    segment: Any = None         # a segment entry's SegmentHost
+    # A split model's Split (gmlx.cluster.coordinator): its layers on the
+    # followers, whose bytes are theirs to price.
+    split: Any = None
+    # A whole load made on giving way to the Mac of this node id, which
+    # makes the split: that Mac's LOAD of the file is not turned away.
+    gave_way_to: str | None = None
+    # A split model's acquire, which loads it whole once it fits
+    # (``_Rebuild``).
+    rebuild: Any = None
+    # A segment's prefix-cache bytes held for its peer: snapshots and the
+    # prefix entries cloned from them, until each runs as a request's
+    # cache, which its KV room prices.
+    snapshot_bytes: int = 0
+    # Links currently attaching to this segment between acquire and segment_link.
+    attaching: int = 0
+    # Being freed: a segment for a load of this Mac's, or a split entry
+    # whose follower drains its segment. An acquire never returns one.
+    draining: bool = False
+    # Set once the entry's teardown has ended, however it ended. An image
+    # or video entry's ends as its pipeline is handed to its release,
+    # which may run after.
+    gone: threading.Event = field(default_factory=threading.Event)
 
     def __post_init__(self):
         if self.model_cache is None:
@@ -220,12 +324,25 @@ class _Entry:
         the image worker or a video model on the video worker."""
         return self.kind in _WORKER_KINDS
 
+    @property
+    def is_chat(self) -> bool:
+        """Whether the entry is a model this Mac serves chat on: neither a
+        worker's pipeline nor a segment another Mac placed here."""
+        return self.kind == "chat"
+
 
 def _owner_kind(owner) -> str:
     """The worker kind of a turn's owner: the upload store's is the image
     worker's, where its store turn runs."""
     kind = getattr(owner, "kind", None)
     return kind if kind in _WORKER_KINDS else IMAGE_KIND
+
+
+def _victim_order(e) -> tuple:
+    """The order idle entries are taken in, by every evictor and its
+    forecast: segments other Macs placed here first, then the least
+    recently used."""
+    return (e.kind != SEGMENT_KIND, e.seq)
 
 
 def _mine(e, kind: str) -> bool:

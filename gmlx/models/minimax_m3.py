@@ -205,7 +205,8 @@ class MSAKVCache(KVCache):
 
     @property
     def state(self):
-        if self.offset == self.keys.shape[2]:
+        # An empty cache has no arrays yet, as KVCache's state allows.
+        if self.keys is None or self.offset == self.keys.shape[2]:
             return self.keys, self.values, self.ik
         return (
             self.keys[..., : self.offset, :],
@@ -216,7 +217,7 @@ class MSAKVCache(KVCache):
     @state.setter
     def state(self, v):
         self.keys, self.values, self.ik = v
-        self.offset = self.keys.shape[2]
+        self.offset = 0 if self.keys is None else self.keys.shape[2]
 
     def to_quantized(self, group_size: int = 64, bits: int = 4):
         raise NotImplementedError(
@@ -228,6 +229,8 @@ class MSAKVCache(KVCache):
     def nbytes(self):
         n = super().nbytes
         return n if self.ik is None else n + self.ik.nbytes
+
+    row_batch_merge = True
 
     @classmethod
     def merge(cls, caches, prefix_lens=None):

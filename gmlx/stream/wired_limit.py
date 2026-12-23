@@ -44,6 +44,41 @@ _WANT = 0
 _REAL = None
 
 
+# The wired limit MLX holds, as the function under every wrapper of
+# mx.set_wired_limit this module builds saw it set: 0, MLX's own at start,
+# until a call raises it.
+_LIMIT_NOW = 0
+
+
+def track_wired_limit() -> None:
+    """Put a recorder of each limit that reaches MLX under
+    ``mx.set_wired_limit``. Idempotent; called at this module's import,
+    before any of its wrappers goes on."""
+    with _HOLD_LOCK:
+        fn = mx.set_wired_limit
+        if wrapped_with(fn, "_kq_tracked"):
+            return
+
+        def _tracked(limit, *a, **k):
+            global _LIMIT_NOW
+            prev = fn(limit, *a, **k)
+            try:
+                _LIMIT_NOW = max(0, int(limit))
+            except (TypeError, ValueError):
+                pass
+            return prev
+        mx.set_wired_limit = link(_tracked, fn, "_kq_tracked")
+
+
+def wired_limit_raised() -> bool:
+    """Whether MLX's wired limit is raised now, so the buffers of its
+    cache read as wired to the kernel: the last limit set is above 0, no
+    hold keeps it at 0 (``wired_limit_held``) and no pin does
+    (``_neutralize_wired_limit_sweep``). Read with no lock."""
+    return (_LIMIT_NOW > 0 and not _HOLDS
+            and not wrapped_with(mx.set_wired_limit, "_kq_no_sweep"))
+
+
 def _say(msg: str) -> None:
     if _ANNOUNCE:
         print(msg)
@@ -455,3 +490,6 @@ def configure_cpu_device():
         if hasattr(mod, "wired_limit"):
             mod.wired_limit = _wired_noop
     print("[device] cpu (mmap-streamed weights; fused-GDN Metal patch off)")
+
+
+track_wired_limit()

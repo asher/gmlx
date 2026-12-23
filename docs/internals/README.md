@@ -28,6 +28,8 @@ setup is in the [contributing guide](../../CONTRIBUTING.md).
 - [Image step routes](image-steps.md): The HTTP step contract that lets an
   external sampler such as ComfyUI run image and video models one step at a
   time.
+- [Cluster internals](cluster.md): The link between paired Macs, its
+  frames, handshake and deadlines.
 
 ## Working on gmlx
 

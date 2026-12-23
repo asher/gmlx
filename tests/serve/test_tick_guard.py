@@ -8,6 +8,7 @@ from gmlx._vendor.mlx_vlm.generate import ar
 
 import gmlx.eval_guard as eg
 import gmlx.serve.tick_guard as tg
+from gmlx.cluster.errors import ClusterRemoteError, Status, remote_error
 
 
 class FakeGB:
@@ -56,6 +57,11 @@ TIMEOUT_ERR = RuntimeError(
 PAGE_FAULT_ERR = RuntimeError(
     "[METAL] Command buffer execution failed: Caused GPU Page Fault Error "
     "(00000003:kIOGPUCommandBufferCallbackErrorPageFault).")
+
+# A split model's follower ran out of memory running its layers.
+PEER_OOM_ERR = remote_error(
+    Status.E_MEMORY, "beta: FORWARD: [metal::malloc] Attempting to allocate 1 bytes",
+    peer="beta")
 
 
 @pytest.fixture
@@ -415,7 +421,9 @@ def test_resumed_processors_resume_every_processor_that_can():
 
 
 def _salvaged(err, *responses):
-    e = RuntimeError(str(err))
+    # A fresh error of the same kind, so no salvage outlives its test.
+    e = (remote_error(err.status, err.message, peer=err.peer)
+         if isinstance(err, ClusterRemoteError) else RuntimeError(str(err)))
     e._kq_salvage = list(responses)
     return e
 
@@ -958,8 +966,8 @@ def _droppable(gen, seen):
     gen._kq_empty_generation_batch = empty
 
 
-@pytest.mark.parametrize("err", [OOM_ERR, TIMEOUT_ERR],
-                         ids=["cb-oom", "gpu-fault"])
+@pytest.mark.parametrize("err", [OOM_ERR, TIMEOUT_ERR, PEER_OOM_ERR],
+                         ids=["cb-oom", "gpu-fault", "peer-oom"])
 def test_a_command_buffer_failure_requeues_every_row(wrapped, monkeypatch, err):
     gen, script, drains = wrapped
     monkeypatch.setattr(tg.mx, "clear_cache", lambda: None)

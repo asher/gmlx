@@ -139,6 +139,8 @@ nav:
           - arch-coverage.md
           - vlm.md
           - streaming.md
+          - cluster.md
+          - cluster-tuning.md
           - long-context.md
           - lora.md
           - rl.md
@@ -187,6 +189,7 @@ nav:
           - internals/distill.md
           - internals/image-serving.md
           - internals/image-steps.md
+          - internals/cluster.md
       - Working on gmlx:
           - internals/adding-architectures.md
           - internals/testing.md

@@ -1517,3 +1517,33 @@ def test_small_gather_from_file_matches_mapped_gather(tmp_path, monkeypatch):
     got = emb(wide)
     assert calls == [8]
     assert mx.array_equal(got, want).item()
+
+
+def test_segment_table_context_isolates_guarded_experts_install_and_untracked(tmp_path):
+    path = str(tmp_path / "model.gguf")
+    ts.guard_resident_wire(path, True, room="r", extra=123)
+    ts.stream_experts_for_memory(path, "short")
+    ts.table_install_follows(path, True)
+    ts.note_untracked_load(path, ["per_layer_token_embd.weight"])
+    try:
+        with ts.segment_table_context(path, tables="disk"):
+            # Global latches of a concurrent local build are invisible inside the context.
+            assert not ts.resident_wire_guarded(path)
+            assert ts.guarded_wire_keep(path) == (None, 0)
+            assert ts.experts_stream_for_memory(path) == ""
+            assert not ts.install_follows(path)
+            # Clearing or mutating state inside the context leaves globals untouched.
+            ts.guard_resident_wire(path, False)
+            ts.stream_experts_for_memory(path, "")
+            ts.table_install_follows(path, False)
+            ts.note_untracked_load(path, ())
+        assert ts.resident_wire_guarded(path)
+        assert ts.guarded_wire_keep(path) == ("r", 123)
+        assert ts.experts_stream_for_memory(path) == "short"
+        assert ts.install_follows(path)
+        assert ts._UNTRACKED.get(ts._key(path)) == frozenset({"per_layer_token_embd.weight"})
+    finally:
+        ts.guard_resident_wire(path, False)
+        ts.stream_experts_for_memory(path, "")
+        ts.table_install_follows(path, False)
+        ts.note_untracked_load(path, ())

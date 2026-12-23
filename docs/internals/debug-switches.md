@@ -36,6 +36,7 @@ is already running does not see a variable you export later.
 | `GMLX_DECODE_PREFILL_FLOOR` | Decode-rate floor that `auto` pacing protects, as a share of a stream's batched rate. The default is `0.5`. |
 | `GMLX_PREFILL_TICK_MS` | Same as `server.prefill_tick_ms`. |
 | `GMLX_PREFILL_MIN_STEP` | Smallest chunk, in tokens, that the tick budget may halve a chunk down to. The default is `256`. |
+| `GMLX_PREFILL_WAIT_S` | Seconds a prompt at `GMLX_PREFILL_MIN_STEP` waits for free memory under the macOS limit to recover before stopping. Default `2`, clamped to `0` to `60`. |
 | `GMLX_MOE_WIDE_STEP` | Chunk of a sparse MoE with 20 GiB free and at most 128 tokens per expert per 2048 rows: `4096` from the M5 on, `2048` before. Set it to force a chunk. |
 | `GMLX_DECODE_BATCH` | Same as in [Environment variables](../env-vars.md#server). The default is the capacity table's widest fit when that is under `8`. |
 | `GMLX_SSE_KEEPALIVE_S` | Interval in seconds of the SSE keepalive comment while a stream is silent. The default is `15`, and `0` disables it. |
@@ -43,7 +44,7 @@ is already running does not see a variable you export later.
 | `GMLX_IGNORE_EOS=1` | Never stop on end-of-sequence in `serve`, as `--ignore-eos` does. |
 | `GMLX_GOV_KERNEL_FLOOR_GB` | GB of memory not wired under which the governor goes red and reclaims caches. The default is the lower of `4` and 10% of RAM, and `0` disables it. |
 | `GMLX_GOV_RESERVE_GB` | RAM the server leaves to the kernel and other processes, in its memory limit and in its wired cap when it has one. Default: the larger of `2` and 10% of RAM. |
-| `MLX_VLM_RESIDENT_TTL_DISABLE` | `1`, `true`, `yes` or `on` disables the idle-TTL reaper. LRU eviction under pressure still applies. |
+| `MLX_VLM_RESIDENT_TTL_DISABLE` | `1`, `true`, `yes` or `on` disables the idle-TTL reaper, and the re-home of a split model with it. LRU eviction still applies. |
 | `MLX_VLM_RESIDENT_TTL_TICK` | Interval in seconds at which the idle reaper wakes. The default is `30`. |
 
 ## Speculative decoding
@@ -265,8 +266,8 @@ log the attention route.
 | `GMLX_KV_GROW_CAP` | The largest KV cache growth step, in rows. The default is `8192`, and `0` means no cap. |
 | `GMLX_ROUTE_LOG=1` | Print per-route attention call counts at process exit. Models that build their own bias add their own names, such as `inkling2_dense_sliding`. |
 | `KV_KEY_BITS`, `KV_VALUE_BITS` | Upstream mlx-vlm widths for kvarn keys and values, for the whole server. They override [`GMLX_KVARN_BITS`](../env-vars.md#runtime). |
-| `GMLX_CASCADE_SDPA=0` | Disable the shared-prefix cascade decode route, which reads a shared prefix once per step for the whole batch. |
-| `GMLX_CASCADE_MIN_P` | Shortest shared prefix, in tokens, that the cascade route handles. The default is `1024`. |
+| `GMLX_CASCADE_SDPA=0` | Disable the shared-prefix cascade decode route, which reads a shared prefix once per step for the whole batch. A split model follows the coordinator. |
+| `GMLX_CASCADE_MIN_P` | Shortest shared prefix, in tokens, that the cascade route handles. The default is `1024`. A split model follows the coordinator. |
 | `GMLX_GQA_SDPA_MINKV128` | Fewest keys at which one-row head dim 128 decode at GQA group 8 or 10, as in Flint and Ripple, takes the mlx-kquant decode kernel. The default is `1024`. |
 | `GMLX_GQA_SDPA_MINKV128_MID` | Fewest keys at which one-row head dim 128 decode at GQA group 5 to 7 takes the mlx-kquant decode kernel. The default is `2048`. |
 | `GMLX_GQA_SDPA_MINKV128_MASK` | Fewest keys at which head dim 128 decode takes the mlx-kquant kernel at 1 row and GQA group 2 to 4, or in a served batch at 2 to 8 or 10. Default 4096. |

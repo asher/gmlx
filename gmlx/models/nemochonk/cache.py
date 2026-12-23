@@ -31,6 +31,7 @@ class NemochonkAttnCache(_BaseCache):
     kv_quant_unsupported = True
     holds_config_pools = True
     preserve_auxiliary_kv_state = True
+    row_batch_merge = True
     to_batch = refusals.refuse_batch
     extract = refusals.no_extract
 
@@ -361,6 +362,9 @@ class BatchNemochonkAttnCache(_BaseCache):
 
     def __init__(self, rows: List[NemochonkAttnCache] | tuple = ()):
         self.rows: List[NemochonkAttnCache] = list(rows)
+
+    def is_single_row(self) -> bool:
+        return len(self.rows) == 1
 
     @property
     def left_padding(self) -> mx.array:

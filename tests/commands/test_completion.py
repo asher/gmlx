@@ -640,6 +640,31 @@ def test_comfyui_completes_actions_then_their_flags():
     assert "--json" in _vals(completion._complete(["comfyui", "status", "--"]))
 
 
+def test_cluster_completes_actions_flags_and_paired_macs(tmp_path, monkeypatch):
+    from gmlx.cluster import pairing
+
+    home = pairing.ClusterHome(tmp_path / "cluster")
+    monkeypatch.setattr(pairing, "default_home", lambda: home.path)
+    home.add_peer(pairing.PeerRecord(node_id="n1", name="studio", key="00"))
+    assert _vals(completion._complete(["cluster", ""])) == ["status", "pair", "remove", "plan",
+                                                            "bench", "push"]
+    assert {"--sweep", "--cuts", "--steps", "--save-profile", "--out"} <= set(
+        _vals(completion._complete(["cluster", "bench", "--"])))
+    assert completion._complete(["cluster", "plan", ""])[0] == "::files"
+    assert completion._complete(["cluster", "push", ""])[0] == "::files"
+    assert {"--to", "--verify-only", "--config"} <= set(
+        _vals(completion._complete(["cluster", "push", "--"])))
+    assert _vals(completion._complete(["cluster", "push", "--to", ""])) == ["studio"]
+    assert {"--ctx", "--width", "--nodes", "--cuts", "--json"} <= set(
+        _vals(completion._complete(["cluster", "plan", "--"])))
+    assert {"--json", "--offline", "--config"} <= set(
+        _vals(completion._complete(["cluster", "status", "--"])))
+    assert {"--host", "--port", "--name"} <= set(
+        _vals(completion._complete(["cluster", "pair", "--"])))
+    assert _vals(completion._complete(["cluster", "remove", ""])) == ["studio"]
+    assert completion._complete(["cluster", "remove", "studio", ""]) == []
+
+
 def test_validate_positional_defers_to_files():
     assert completion._complete(["validate", ""]) == ["::files"]
 

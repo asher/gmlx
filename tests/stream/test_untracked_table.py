@@ -456,7 +456,7 @@ def test_a_step_that_copies_the_table_fails_the_install_check(
 # call the CLI's decision, as (file, function): a census by call name.
 # That a declared load hands its install the table it mapped is the drive
 # test's (test_the_declared_load_hands_the_mapped_table_to_its_install).
-_DECLARERS = {("serve/residency_build.py", "_build_chat"),
+_DECLARERS = {("serve/residency_build.py", "_load_chat"),
               ("commands/cli.py", "_decide_table_cap")}
 # The functions that decide the wired cap: serve at start, from its
 # configured models, and the CLI's decision, from a command's one model.

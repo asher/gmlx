@@ -169,6 +169,11 @@ def test_verb_flags_documented(verb, capture):
         flags = set()
         for action in HANDLERS:
             flags |= _long_options(capture(cmd_image, [action]))
+    elif verb == "cluster":
+        from gmlx.cluster.cli import HANDLERS, cmd_cluster
+        flags = set()
+        for action in HANDLERS:
+            flags |= _long_options(capture(cmd_cluster, [action]))
     elif verb == "video":
         from gmlx.commands.video import HANDLERS, cmd_video
         flags = set()

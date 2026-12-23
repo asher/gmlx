@@ -67,6 +67,14 @@ def _model(streamed):
     return _Marked(streamed)
 
 
+class _Width:
+    """A segment adapter that gives only the hidden state's dims."""
+
+    @staticmethod
+    def hidden_dims(owner):
+        return 32, None
+
+
 @pytest.fixture
 def distinct_prefill(monkeypatch):
     """STREAMED_PREFILL as caps no other phase sets. The shipped value is
@@ -607,6 +615,34 @@ def test_a_prefill_beside_a_decode_takes_the_size_cap_its_free_memory_prices(
     finally:
         done.set()
         other.join(timeout=60)
+        cb_phase.clear_thread()
+
+
+def test_a_segment_prefill_beside_a_decode_takes_the_cap_this_macs_memory_prices(
+        monkeypatch, fake_kq):
+    """A follower runs the prefill ops of another Mac's request on the
+    thread of the segment it hosts. Beside a decode on the follower, each
+    op takes the size cap the follower's own free memory prices, as a
+    local prefill does."""
+    import gmlx.serve.cb_phase as cb_phase
+    from gmlx.cluster.host import SegmentHost, SegmentSpec
+    from gmlx.cluster.segment import Segment
+
+    host = SegmentHost(SegmentSpec(
+        path="/m.gguf", identity="ab" * 32, segment=Segment(2, 4, 4),
+        model_type="llama", weight_bytes=0, kv_bytes=0,
+        loader=lambda spec: (_model(False), _Width())))
+    ops = cb_phase.RAM_DECODE[0]
+    cb_phase.flip("decode", _model(False))
+    try:
+        host.load()
+        seen = []
+        for free in (64, 10, 4):
+            _room(monkeypatch, free * GIB)
+            seen.append(host.call(fake_kq.get_cb_caps, phase="prefill"))
+        assert seen == [(ops, 2048), (ops, 256), cb_phase.FINE]
+    finally:
+        host.stop()
         cb_phase.clear_thread()
 
 
@@ -1435,6 +1471,7 @@ def test_a_load_on_a_thread_that_flipped_runs_on_the_global_caps(
     caps, which reach only threads with none."""
     import gmlx.serve.cb_phase as cb_phase
     import gmlx.serve.residency_build as rb
+    import gmlx.stream.table_stream as table_stream
 
     cb_phase.flip("prefill")
     seen = []
@@ -1448,9 +1485,7 @@ def test_a_load_on_a_thread_that_flipped_runs_on_the_global_caps(
         cb_phase.lift()
         cb_phase.flip("prefill")
 
-        import gmlx.stream.table_stream as table_stream
-
-        def stop(*_):
+        def stop(*_a, **_k):
             seen.append(fake_kq.get_cb_caps())
             raise LookupError
 

@@ -136,9 +136,12 @@ def concurrency_stats() -> dict:
         pool = getattr(pkg, "_kq_residency_pool", None)
         if pool is not None:
             # in_flight excludes process-lifetime holds (the primary
-            # preload); older pool stats without it fall back to busy.
+            # preload); older pool stats without it fall back to busy. A
+            # segment another Mac placed here serves none of this Mac's
+            # requests.
             out["in_flight"] = sum(int(e.get("in_flight", e.get("busy")) or 0)
-                                   for e in pool.stats().get("resident", []))
+                                   for e in pool.stats().get("resident", [])
+                                   if e.get("kind") != "segment")
     except Exception:  # noqa: S110 - in_flight stays None
         pass
     try:

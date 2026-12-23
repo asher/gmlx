@@ -49,6 +49,20 @@ def test_models_payload_marks_resident_from_pool():
     assert m["resident"] is True and m["pinned"] is True
 
 
+def test_models_payload_leaves_out_another_macs_segment_of_the_file():
+    _register({"models": {"qwen": {"path": "/abs/qwen.gguf"}}})
+
+    class _FakePool:
+        def stats(self):
+            return {"resident": [{"model_path": "/abs/qwen.gguf", "kind": "segment",
+                                  "pinned": False, "kv_quant": {"bits": 4},
+                                  "loaded_as": "qwen"}]}
+
+    _PKG._kq_residency_pool = _FakePool()
+    m = sp_routes._models_payload()["data"][0]
+    assert m["resident"] is False and m["kv_quant"] is None
+
+
 def test_models_payload_lists_aliases_as_pickable_entries():
     _register({
         "profiles": {"coder": {"sampling": {"temperature": 0.2}}},

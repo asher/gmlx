@@ -335,9 +335,22 @@ class APCCoordinator:
         snapshot = snapshot_prompt_cache_row(prompt_cache, batch_idx or 0, clone=False)
         if snapshot is None:
             return False
-        return self.manager.store_exact_cache(
-            token_ids, snapshot, extra_hash=extra_hash
-        )
+        # gmlx: checkpointing is best-effort. A declined remote snapshot or
+        # cache miss must not abort a live prefill.
+        try:
+            return self.manager.store_exact_cache(
+                token_ids, snapshot, extra_hash=extra_hash
+            )
+        except Exception as e:
+            from gmlx.cluster.cache import _DECLINED, _GONE
+            from gmlx.cluster.errors import ClusterCacheMiss, ClusterRemoteError
+
+            if isinstance(e, ClusterCacheMiss) or (
+                isinstance(e, ClusterRemoteError)
+                and (e.status in _GONE or e.status in _DECLINED)
+            ):
+                return False
+            raise
 
     def commit(
         self,

@@ -80,6 +80,7 @@ from gmlx.upstream.gdn_patches import (
     gguf_v_heads_tiled,
     require_tiled_gdn,
 )
+from .gguf_layout import clear_joined_after
 from .gguf_meta import first_nonzero_int, read_int
 from .mtp_target import _build_mtp_target
 from .transforms import coalesce_split_experts, fuse_shexp_gate_up
@@ -785,15 +786,20 @@ def install_view_rebinds(model, model_type: str | None) -> tuple[dict | None, in
     their last materialize_module_arrays. Returns the qwen4_exp counts
     (None for any other model type) and the row-fused pairs."""
     counts = None
-    if model_type == "qwen4_exp":
-        from gmlx.models.qwen4_exp.model import prepare_runtime
+    try:
+        if model_type == "qwen4_exp":
+            from gmlx.models.qwen4_exp.model import prepare_runtime
 
-        counts = prepare_runtime(getattr(model, "language_model", model))
-    elif model_type == "sensenova_loop":
-        # Owned qwen3.5 tree on every path: arm its fused GDN routes.
-        from gmlx.models.qwen35.gdn import prepare_gdn
+            counts = prepare_runtime(getattr(model, "language_model", model))
+        elif model_type == "sensenova_loop":
+            # Owned qwen3.5 tree on every path: arm its fused GDN routes.
+            from gmlx.models.qwen35.gdn import prepare_gdn
 
-        prepare_gdn(model)
+            prepare_gdn(model)
+    finally:
+        from .gguf_layout import clear_joined_rows
+
+        clear_joined_rows()
     return counts, install_row_fusion(model, model_type)
 
 
@@ -859,10 +865,23 @@ def weights_source_key(*paths: str) -> tuple | None:
     return tuple(os.path.abspath(p) for p in paths) or None
 
 
+def segment_source_key(paths, segment) -> tuple:
+    """The registry key of a segment's weights: the shards and the range,
+    so a whole load of the file and a segment of another range each
+    register their own bytes (see weights_source_key)."""
+    return (*(weights_source_key(*paths) or ()), ("layers", segment.start, segment.end))
+
+
+def source_key_paths(source_key: tuple | None) -> list[str]:
+    """The file paths of a weights source key, without a segment's range."""
+    return [p for p in source_key or () if isinstance(p, str)]
+
+
 def _warm_mmap_residency(
     model, *, log=print, paths: list[str] | None = None,
     batch_bytes: int = 4 << 30, threshold_bytes: int | None = None,
     active_before: float | None = None, source_key: tuple | None = None,
+    keep=None, on_read=None,
 ) -> None:
     """Pre-wire GPU residency of mmap-backed weights in small batches.
 
@@ -883,6 +902,7 @@ def _warm_mmap_residency(
     the page-cache populate runs. On the CPU default device nothing is
     wired, so only the populate runs there as well. GMLX_RESIDENCY_WARM=0
     disables everything, =1 forces the GPU touch regardless of size.
+    ``keep`` and ``on_read`` go to the populate (``start_populate``).
     """
     pairs = cast(list[tuple[str, mx.array]], tree_flatten(model.parameters()))
     total = sum(a.nbytes for _, a in pairs)
@@ -900,7 +920,7 @@ def _warm_mmap_residency(
                                           untracked_table_array_ids,
                                           warm_touch_exclusions)
 
-    _paths = list(paths or source_key or ())
+    _paths = list(paths or source_key_paths(source_key))
     # A table the load mapped outside MLX's tracker is never wired and in
     # no MLX count: neither touched here nor registered below.
     untracked_tables = mark_untracked_tables(model, _paths)
@@ -910,7 +930,8 @@ def _warm_mmap_residency(
     try:
         _warm_touch_pass(arrays, total, log=log, paths=paths,
                          batch_bytes=batch_bytes,
-                         threshold_bytes=threshold_bytes)
+                         threshold_bytes=threshold_bytes, keep=keep,
+                         on_read=on_read)
     finally:
         # Register on every exit path: the headroom estimate needs weight
         # bytes counted whether or not the touch pass ran. Only bytes
@@ -940,7 +961,8 @@ def _warm_mmap_residency(
 
 
 def _warm_touch_pass(
-    arrays, total, *, log, paths, batch_bytes, threshold_bytes,
+    arrays, total, *, log, paths, batch_bytes, threshold_bytes, keep=None,
+    on_read=None,
 ) -> None:
     mode = os.environ.get("GMLX_RESIDENCY_WARM", "")
     if mode == "0":
@@ -955,12 +977,14 @@ def _warm_touch_pass(
     if mode != "1" and budget is not None and total > budget:
         return  # streaming-bound: bytes are page cache, never wired
     if paths:
-        start_populate(paths, log=log)
+        # A segment's populate reads its own tensors (``keep``), not the
+        # file: ``total`` is the segment's, and the file may be past RAM.
+        start_populate(paths, log=log, keep=keep, on_read=on_read)
     if mode != "1" and total < threshold_bytes:
         return
     if cpu_default_device() or not arrays:
         return  # nothing is wired on the CPU device, or nothing to touch
-    t0 = time.time()
+    t0 = time.perf_counter()
     pending, acc = [], 0
     for a in arrays:
         pending.append(a.sum())
@@ -971,7 +995,7 @@ def _warm_touch_pass(
     if pending:
         mx.eval(pending)
     log(f"[load_weights] residency warm: {total / 1e9:.1f} GB wired "
-        f"in {time.time() - t0:.1f}s")
+        f"in {time.perf_counter() - t0:.1f}s")
 
 
 # Per-model_type target-name substrings whose params must stay float32
@@ -1161,7 +1185,8 @@ def cast_fp32_norm_outputs(model, act_dtype) -> int:
                 return _base.__call__(self, x, *a, **k).astype(out)
 
             sub = type(cls.__name__, (cls,), {"__call__": __call__,
-                                              "OUTPUT_IN_INPUT_DTYPE": True})
+                                              "OUTPUT_IN_INPUT_DTYPE": True,
+                                              "_act_dtype": act_dtype})
             _NORM_OUT_CLASSES[(cls, act_dtype)] = sub
         m.__class__ = sub  # pyright: ignore[reportAttributeAccessIssue]
         n += 1
@@ -1430,6 +1455,7 @@ def _install_and_load(
     hadamard: dict | None = None,
     act_dtype: mx.Dtype | None = None,
     text_patches: bool = True,
+    before_load=None,
 ) -> None:
     """Sanitize -> de-interleave native-fp -> swap kquant leaves -> cast -> load.
 
@@ -1469,7 +1495,9 @@ def _install_and_load(
     ``act_dtype``: the dtype the float cast targets, default
     ``activation_dtype()``. ``text_patches=False`` skips the text-model
     installs of ``_install_text_patches`` for a model that is not a text
-    model. The kquant swap still runs.
+    model. The kquant swap still runs. ``before_load``, when given, runs
+    after the installs and before the weights load: a segment of a split
+    model prunes the modules it does not hold there.
     """
     loadlog.stage("loading weights")
     if active_before is None:
@@ -1536,6 +1564,8 @@ def _install_and_load(
 
     if text_patches:
         _install_text_patches(model, log)
+    if before_load is not None:
+        before_load()
 
     # 7. partition by what the constructed model actually defines + load.
     model.eval()
@@ -1596,7 +1626,7 @@ def _install_and_load(
     from . import expert_store
 
     expert_store.build_at_load(model, drop=(loadable, hf_weights),
-                                paths=source_key)
+                                paths=source_key_paths(source_key) or None)
     _warm_mmap_residency(model, log=log, active_before=active_before,
                          source_key=source_key)
 
@@ -1649,47 +1679,63 @@ _INDEXER_SIDECAR_ARCHS = frozenset({"minimax-m3"})
 
 
 def _resolve_indexer_sidecar(
-    gguf_path: str, arch: str | None, tensor_shapes: dict
+    gguf_path: str, arch: str | None, tensor_shapes: dict, env=None
 ) -> str | None:
-    """Path of the MSA indexer sidecar GGUF to merge, or None.
+    """Path of the MSA indexer sidecar GGUF to merge, or None
+    (:func:`indexer_sidecar`), with a warning when there is none or more
+    than one."""
+    return indexer_sidecar(gguf_path, arch, tensor_shapes, warn=loadlog.warn, env=env)
+
+
+def indexer_sidecar(gguf_path: str, arch: str | None, tensor_names, *,
+                    warn=None, env=None) -> str | None:
+    """Path of the MSA indexer sidecar GGUF a load of ``gguf_path`` merges,
+    or None.
 
     Only fires for ``_INDEXER_SIDECAR_ARCHS`` models whose GGUF lacks the
-    indexer tensors (either spelling). ``GMLX_INDEXER_SIDECAR`` overrides
-    discovery - a path, or ``0``/``off``/``none`` to disable; otherwise the
-    model's directory is scanned for ``*indexer*.gguf``. A sidecar-less
-    indexless model loads dense with a one-time quality warning.
-    ``GMLX_MSA_DISABLE=1`` skips the sidecar (and the warning) entirely.
+    indexer tensors (either spelling) among ``tensor_names``.
+    ``GMLX_INDEXER_SIDECAR`` overrides discovery - a path, or
+    ``0``/``off``/``none`` to disable; otherwise the model's directory is
+    scanned for ``*indexer*.gguf`` (:func:`discovery.indexer_sidecars`) and
+    the first taken. A sidecar-less indexless model loads dense with a
+    one-time quality warning through ``warn``, which also hears of more
+    than one sidecar. ``GMLX_MSA_DISABLE=1`` skips the sidecar (and the
+    warning) entirely. Each is read from ``env``, a model's env window,
+    before ``os.environ``.
     """
+    from gmlx.envflags import env_value
+
     if arch not in _INDEXER_SIDECAR_ARCHS:
         return None
-    if os.environ.get("GMLX_MSA_DISABLE", "") == "1":
+    if (env_value("GMLX_MSA_DISABLE", env) or "") == "1":
         return None  # MSA off: sanitize would drop the merged tensors anyway
-    if any(".indexer." in n or ".index_q_proj." in n for n in tensor_shapes):
+    if any(".indexer." in n or ".index_q_proj." in n for n in tensor_names):
         return None  # native MSA GGUF - nothing to merge
-    env = os.environ.get("GMLX_INDEXER_SIDECAR")
-    if env is not None:
-        if env.strip().lower() in ("", "0", "off", "none"):
+    named = env_value("GMLX_INDEXER_SIDECAR", env)
+    if named is not None:
+        if named.strip().lower() in ("", "0", "off", "none"):
             return None
-        p = os.path.abspath(os.path.expanduser(env))
+        p = os.path.abspath(os.path.expanduser(named))
         if not os.path.isfile(p):
             raise FileNotFoundError(f"GMLX_INDEXER_SIDECAR not found: {p}")
         return p
-    import glob
+    from gmlx.load.discovery import indexer_sidecars
 
     model_dir = os.path.dirname(os.path.abspath(gguf_path))
-    cand = sorted(glob.glob(os.path.join(model_dir, "*indexer*.gguf")))
+    cand = indexer_sidecars(model_dir)
     if not cand:
-        loadlog.warn(
-            f"{arch}: no MSA indexer tensors in the GGUF and no "
-            "*indexer*.gguf sidecar next to it - running DENSE attention. "
-            "The model is trained with sparse attention; dense output "
-            "degrades at long context (reasoning loops). Use an MSA-converted "
-            "GGUF or place an indexer sidecar beside the model "
-            "(GMLX_INDEXER_SIDECAR overrides discovery)."
-        )
+        if warn is not None:
+            warn(
+                f"{arch}: no MSA indexer tensors in the GGUF and no "
+                "*indexer*.gguf sidecar next to it - running DENSE attention. "
+                "The model is trained with sparse attention; dense output "
+                "degrades at long context (reasoning loops). Use an MSA-converted "
+                "GGUF or place an indexer sidecar beside the model "
+                "(GMLX_INDEXER_SIDECAR overrides discovery)."
+            )
         return None
-    if len(cand) > 1:
-        loadlog.warn(
+    if len(cand) > 1 and warn is not None:
+        warn(
             f"multiple indexer sidecars in {model_dir}; using {cand[0]} "
             "(set GMLX_INDEXER_SIDECAR to pick)"
         )
@@ -1697,16 +1743,35 @@ def _resolve_indexer_sidecar(
 
 
 def merge_indexer_sidecar(gguf_path, arch, arrays, kquant_meta, meta,
-                          tensor_shapes, *, zero_copy=True, log=None) -> None:
+                          tensor_shapes, *, zero_copy=True, log=None,
+                          keep=None) -> None:
     """Merge the indexer sidecar that ``_resolve_indexer_sidecar`` finds
     into the wire set in place, ahead of remap and config synthesis, so its
-    tensors flow like a native MSA GGUF's. The text and VLM loads share it."""
+    tensors flow like a native MSA GGUF's. The text and VLM loads share it.
+    ``keep``, when given, says which sidecar tensors a segment load reads."""
     sidecar = _resolve_indexer_sidecar(gguf_path, arch, tensor_shapes)
     if not sidecar:
         return
+    extra_skip: tuple[str, ...] = ()
+    if keep is not None:
+        from gmlx.load.headerscan import scan_gguf
+        from gmlx.load.preflight import find_split_shards
+
+        try:
+            extra_skip = tuple(
+                t.name
+                for shard in find_split_shards(sidecar)
+                for t in scan_gguf(shard, array_limit=0).tensors
+                if not keep(t.name)
+            )
+        except OSError:
+            extra_skip = ()
     s_arrays, s_kmeta, _s_arch, s_meta, s_shapes = load_gguf_wire_bytes(
-        sidecar, zero_copy=zero_copy, expect_quant=False
+        sidecar, zero_copy=zero_copy, expect_quant=False, extra_skip=extra_skip
     )
+    if keep is not None:
+        s_arrays = {k: v for k, v in s_arrays.items() if keep(k)}
+        s_kmeta = {k: v for k, v in s_kmeta.items() if keep(k)}
     arrays.update(s_arrays)
     kquant_meta.update(s_kmeta)
     tensor_shapes.update(s_shapes)
@@ -1755,6 +1820,7 @@ def warm_family_kernels(model, model_type, act_dtype, log) -> int:
 
 @loadlog.seeds
 @rope_scaling.scoped
+@clear_joined_after
 def load_model(
     gguf_path: str,
     *,
@@ -1768,6 +1834,8 @@ def load_model(
     verbose: bool = False,
     rope_override: rope_scaling.RopeOverride | None = None,
     decision: bool = False,
+    segment=None,
+    on_read=None,
 ):
     """Load a text-only GGUF K-quant file into an mlx-lm model.
 
@@ -1797,6 +1865,15 @@ def load_model(
         decision: the caller runs the decision forward, so a decision
             model loads (``gmlx.load.decision``). Every other caller
             gets ``DecisionModelOnly`` for one.
+        segment: a ``gmlx.cluster.segment.Segment``: read and keep only
+            that segment's layers of a split model. The tensors it does
+            not hold get no mmap view, and the built model is pruned to
+            the segment before its weights load. The model type must have
+            a cluster adapter. Its page-cache populate reads only the
+            tensors it holds.
+        on_read: called with the bytes of each run the page-cache populate
+            reads, from its reader threads: the load's progress through
+            its weights.
     """
 
     _log = loadlog.verbose_print
@@ -1823,7 +1900,8 @@ def load_model(
     # Kick off the page-cache populate as early as the shard list exists so
     # the disk stream overlaps the whole CPU-bound remainder of load (the
     # phase-7 residency warm dedupes via the populate registry).
-    maybe_populate_for_load(pf.shards, log=_log)
+    keep = None if segment is None else segment.holds
+    maybe_populate_for_load(pf.shards, log=_log, keep=keep, on_read=on_read)
 
     # Larger-than-RAM shards leave a stale cache remnant that taxes the next
     # process's fault path; sweep it back to the free list at exit.
@@ -1833,8 +1911,16 @@ def load_model(
     # 1. load wire bytes via kq.load_gguf (now known IQ-free; shards reused).
     loadlog.stage("reading tensors")
     t0 = time.perf_counter()
+    extra_skip: list[str] = []
+    if segment is not None:
+        from gmlx.cluster.segment import wire_skip
+
+        extra_skip = wire_skip(pf.shards, segment)
+        _log(f"[segment] layers {segment.start}-{segment.end - 1} of "
+             f"{segment.n_layers}: skipping {len(extra_skip)} tensors")
     arrays, kquant_meta, _arch_meta, meta, tensor_shapes = load_gguf_wire_bytes(
-        gguf_path, zero_copy=zero_copy, shards=pf.shards, arch=arch
+        gguf_path, zero_copy=zero_copy, shards=pf.shards, arch=arch,
+        extra_skip=extra_skip,
     )
     _log(
         f"[gguf] {len(arrays)} arrays, {len(kquant_meta)} kquant "
@@ -1848,7 +1934,8 @@ def load_model(
     #     its contents merge into the wire set ahead of remap/synth so they
     #     flow exactly like a native MSA GGUF's.
     merge_indexer_sidecar(gguf_path, arch, arrays, kquant_meta, meta,
-                          tensor_shapes, zero_copy=zero_copy, log=_log)
+                          tensor_shapes, zero_copy=zero_copy, log=_log,
+                          keep=None if segment is None else segment.holds)
 
     # 1b. coalesce legacy per-expert MoE weights (old Mixtral split format) into
     #     the stacked `_exps` form the remap + SwitchGLU expect. No-op otherwise.
@@ -1920,6 +2007,11 @@ def load_model(
         config_dict = synthesize_config(meta, tensor_shapes)
     model, config = build_model(config_dict)
     loadlog.fact("model_type", config.get("model_type"))
+    seg_adapter = None
+    if segment is not None:
+        from gmlx.cluster.segment import segment_adapter
+
+        seg_adapter = segment_adapter(model, config.get("model_type"), segment)
     if config.get("use_sparse_attention"):
         loadlog.fact(
             "attn",
@@ -2041,7 +2133,8 @@ def load_model(
     # 6. swap leaves with kquant equivalents.
     loadlog.stage("installing quantized weights")
     from gmlx.stream.table_pread import load_table_sources
-    deferred = load_table_sources(pf.shards, arch)
+    deferred = load_table_sources(
+        pf.shards, arch, holds=None if segment is None else segment.holds)
     dequant = dequantize_unattachable_leaves(model, hf_weights, hf_kquant_meta)
     if dequant:
         _log(f"[install] dequantized {len(dequant)} raw-array leaves to f32: "
@@ -2103,6 +2196,12 @@ def load_model(
     if n_occ:
         _log(f"[install] occupancy fusion (qkv + gate/up decode) on "
              f"{n_occ} modules")
+
+    # 6b. a segment of a split model: the layers other nodes hold, and off
+    #     the coordinator the embedding, norm and head, leave the tree now,
+    #     after sanitize and the installs saw the whole skeleton.
+    if seg_adapter is not None:
+        seg_adapter.prune(model, segment)
 
     # 7. partition by what the constructed model actually defines + load.
     loadlog.stage("loading weights")
@@ -2178,7 +2277,10 @@ def load_model(
             _log(f"[dtype] {n_norms} norms keep float32 weights and return "
                  f"{act_name} ({NORM_ENV_VAR}=activation casts them)")
     _warm_mmap_residency(model, log=_log, paths=pf.shards,
-                         active_before=active_before)
+                         active_before=active_before, keep=keep,
+                         on_read=on_read,
+                         source_key=(None if segment is None
+                                     else segment_source_key(pf.shards, segment)))
 
     # DiffusionGemma's denoiser needs a dense float embedding table for its
     # probability-weighted soft-embedding step; dequantize it post-load.

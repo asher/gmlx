@@ -937,6 +937,7 @@ def test_opencv_bicubic_resize_patch_merger_and_vlm_forward():
         "token_embd.weight": [4, 8, 1, 1],
         "output_norm.weight": [4, 1, 1, 1],
         "blk.3.ffn_up_exps.weight": [4, 8, 2, 1],
+        "blk.0.extra_skip.weight": [4, 8, 1, 1],
     }
     assert strip_ggml_4d_padding(padded, padded_shapes) == 3
     assert padded["token_embd.weight"].shape == (8, 4)
@@ -944,6 +945,7 @@ def test_opencv_bicubic_resize_patch_merger_and_vlm_forward():
     assert padded["blk.3.ffn_up_exps.weight"].shape == (2, 8, 4)
     assert padded_shapes["output_norm.weight"] == [4]
     assert padded_shapes["blk.3.ffn_up_exps.weight"] == [4, 8, 2]
+    assert padded_shapes["blk.0.extra_skip.weight"] == [4, 8]
 
     normal = {
         "one_row.weight": mx.zeros((1, 4)),

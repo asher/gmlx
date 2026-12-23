@@ -174,21 +174,19 @@ def test_plan_path_none_for_dense(tmp_path):
 def test_ceiling_for_margin_and_reserve(monkeypatch):
     monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
     monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
-    # 128 GiB box, 3/4 working set: the margin binds.
+    # Default stock ratios (3/4 on 128 GiB, 2/3 on 8/16 GiB): ceiling is ws itself.
     ram = 128 * GiB
-    assert sp.ceiling_for(ram, ram * 0.75) == pytest.approx(ram * 0.75 * 0.95)
-    # 16 and 8 GiB boxes, 2/3 working set: the margin binds, since the
-    # reserve is 2 GB or 10% of RAM.
+    assert sp.ceiling_for(ram, ram * 0.75) == pytest.approx(ram * 0.75)
     for ram in (16 * GiB, 8 * GiB):
-        assert sp.ceiling_for(ram, ram * 2 / 3) == pytest.approx(
-            ram * 2 / 3 * 0.95)
-    # At the 0.84 working set macOS 26 reports, the margin binds on 32 GiB
-    # (25.54 GiB against a 28.8 GiB reserve arm) and the reserve on 8 GiB
-    # (6.14 GiB against a 6.38 GiB margin arm).
+        assert sp.ceiling_for(ram, ram * 2 / 3) == pytest.approx(ram * 2 / 3)
+    # Raised limits leaving < 32 GB outside keep the 5% margin and reserve floor.
     ram = 32 * GiB
     assert sp.ceiling_for(ram, ram * 0.84) == pytest.approx(ram * 0.84 * 0.95)
     ram = 8 * GiB
     assert sp.ceiling_for(ram, ram * 0.84) == pytest.approx(ram - 2e9)
+    # Raised limit leaving >= 32 GB outside (256 GiB at 229376 MB = 224 GiB) keeps 0 margin.
+    ram = 256 * GiB
+    assert sp.ceiling_for(ram, 224 * GiB) == pytest.approx(224 * GiB)
 
 
 def test_weight_verdict_is_the_rule_box_plan_reads(flat_room, monkeypatch):

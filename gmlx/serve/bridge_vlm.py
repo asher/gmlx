@@ -192,9 +192,13 @@ def _resolve_mtp_spec(model_path: str) -> dict | None:
     return None
 
 
+def _same_file(a: str, b: str) -> bool:
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
 def _load_serveable_vlm(
     gguf_path: str, mmproj_path: str, *, hf_source: str | None = None,
-    decision: bool = False,
+    decision: bool = False, split=None,
 ) -> tuple[object, object, object]:
     """Load a two-GGUF VLM (K-quant LLM + float mmproj) for the batched engine.
 
@@ -208,14 +212,23 @@ def _load_serveable_vlm(
     ``image_processor`` / ``feature_extractor`` ``prepare_inputs`` needs. Only
     the return order differs (``load_vlm_model`` yields ``(model, config,
     processor)``; the server wants ``(model, processor, config)``).
+
+    ``split`` (a ``gmlx.cluster.prepare.Prepared`` with vision) loads this
+    Mac's segment of the language model, with the towers, from the
+    split's config, and installs the split on the language model.
     """
     from gmlx.load.vlm import load_vlm_model
 
+    seg: dict = {}
+    if split is not None:
+        seg = {"segment": split.segment(), "vlm_config": split.vision.config}
     loaded = load_vlm_model(
         gguf_path, mmproj_path, hf_source=hf_source, verbose=False,
-        decision=decision,
+        decision=decision, **seg,
     )
     model, processor = loaded[0], loaded[2]
+    if split is not None:
+        split.install(model)
     # Return the model's own dataclass config (what stock load_model_resources
     # returns as the 3rd element), not the synthesized dict.
     return model, processor, model.config
@@ -501,6 +514,7 @@ def load_serveable_model(
     fast_disk: str | None = None,
     rope_override=None,
     decision: bool = False,
+    split=None,
 ) -> tuple[object, object, object]:
     """Load a GGUF model into the form mlx-vlm's server expects.
 
@@ -547,7 +561,30 @@ def load_serveable_model(
     ``decision=True`` lets a decision model load (``gmlx.load.decision``):
     the server passes it for a registered model, whose generating routes
     refuse one. Every other caller gets ``DecisionModelOnly`` for one.
+
+    ``split`` (``gmlx.cluster.prepare.Prepared``, its remote segments
+    loaded) loads the text path's model with this Mac's segment alone and
+    installs the split on it, or with the split's mmproj, the VLM with
+    its towers and this Mac's segment of the language model. Every other
+    shape raises ``ClusterRefusal``.
     """
+    if split is not None:
+        from gmlx.cluster.errors import ClusterRefusal
+
+        vision = getattr(split, "vision", None)
+        kept = ("mmproj" if mmproj_path is not None and vision is None else
+                f"mmproj but {os.path.basename(vision.mmproj)}"
+                if mmproj_path is not None and not _same_file(mmproj_path, vision.mmproj) else
+                "drafter" if speculative else
+                "stream setting" if stream else
+                "adapter" if adapter_gguf else None)
+        if kept is not None:
+            raise ClusterRefusal(f"{os.path.basename(gguf_path)} is split, so it "
+                                 f"loads with no {kept}")
+        if vision is not None and mmproj_path is None:
+            raise ClusterRefusal(
+                f"{os.path.basename(gguf_path)} is split with the vision of "
+                f"{os.path.basename(vision.mmproj)}, which its load does not name")
     def _reject_unwired(base_kind: str, *, streamable: bool = False,
                         adapter_ok: bool = False) -> None:
         # Raising beats silently dropping the option on bases that don't
@@ -595,7 +632,7 @@ def load_serveable_model(
     if mmproj_path is not None:
         _reject_unwired("VLM", streamable=True)
         model, processor, config = _load_serveable_vlm(
-            gguf_path, mmproj_path, hf_source=hf_source, decision=decision)
+            gguf_path, mmproj_path, hf_source=hf_source, decision=decision, split=split)
         _install_stream_placement(
             getattr(model, "language_model", model), gguf_path=gguf_path,
             stream=stream, feeder_prefill=feeder_prefill,
@@ -610,7 +647,10 @@ def load_serveable_model(
 
     raw_model, config, tokenizer = load_model(
         gguf_path, chat_template=chat_template, verbose=False,
-        decision=decision)
+        decision=decision,
+        **({"segment": split.segment()} if split is not None else {}))
+    if split is not None:
+        split.install(raw_model)
 
     from gmlx.gen.diffusion import is_diffusion_model
 
@@ -930,6 +970,26 @@ def install_gguf_server_bridge() -> None:
             # MTP-registered GGUF (the lossless-oracle case) resolves to None here.
             vlm = _resolve_vlm_spec(model_path)
             mtp = _resolve_mtp_spec(model_path)
+            # A split's build loads its text model, or with the split's
+            # vision its VLM, and no drafter: cluster: always leaves out
+            # an mmproj its folder paired that no split covers.
+            split = get_build_split()
+            if split is not None:
+                from gmlx.cluster.errors import ClusterRefusal
+
+                if split.drop_vision:
+                    vlm = None
+                vision = getattr(split, "vision", None)
+                name = os.path.basename(model_path)
+                if vlm is not None and vision is None:
+                    raise ClusterRefusal(f"{name} is split, so it loads with no mmproj")
+                if mtp is not None:
+                    raise ClusterRefusal(f"{name} is split, so it loads with no drafter")
+                if vlm is None and vision is not None:
+                    raise ClusterRefusal(
+                        f"{name} is split with the vision of "
+                        f"{os.path.basename(vision.mmproj)}, which its load does not name")
+                feeders["split"] = split
             if decision and mtp is not None:
                 raise NotImplementedError(
                     f"{os.path.basename(model_path)} is a decision model and "
@@ -1698,6 +1758,22 @@ def get_build_spec():
     """The ResolvedModel for the in-flight build, or ``None`` (single-model mode, or
     no build in progress). Safe to read from any thread - set under the build lock."""
     return _current_build_spec
+
+
+# The split the in-flight build installs (gmlx.cluster.prepare.Prepared), its
+# remote segments loaded. Same thread-crossing contract as the build spec.
+_current_build_split = None
+
+
+def set_build_split(split) -> None:
+    """Publish the split the model now being built installs, or None after."""
+    global _current_build_split
+    _current_build_split = split
+
+
+def get_build_split():
+    """The split of the in-flight build, or None."""
+    return _current_build_split
 
 
 # The APC manager the load bridge built for the model now loading. Same

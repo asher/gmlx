@@ -16,7 +16,7 @@ def test_the_free_figure_is_the_budget_less_the_resident_and_incoming(
     """The resident bytes and the upload bodies admitted both count, and
     GMLX_OVERCOMMIT or a pool with no budget leaves the body unpriced."""
     figures = SimpleNamespace(budget=100 << 20, resident=30 << 20,
-                              incoming=20 << 20)
+                              incoming=20 << 20, snapshots_ready=0)
     monkeypatch.setattr(_common, "_get_pool",
                         lambda: SimpleNamespace(figures=figures))
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
@@ -580,7 +580,8 @@ def test_a_json_body_sent_in_small_pieces_holds_its_bytes_not_theirs():
 
 def _pool(monkeypatch, free: int) -> SimpleNamespace:
     """A pool with ``free`` bytes of its budget free, and none admitted."""
-    figures = SimpleNamespace(budget=free, resident=0, incoming=0)
+    figures = SimpleNamespace(budget=free, resident=0, incoming=0,
+                              snapshots_ready=0)
     monkeypatch.setattr(_common, "_get_pool",
                         lambda: SimpleNamespace(figures=figures))
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
@@ -666,7 +667,13 @@ def test_a_body_with_no_length_is_counted_a_step_at_a_time(monkeypatch):
                            "headers": [(b"content-type",
                                         b"application/json")]}, receive)
         task = asyncio.create_task(bi.read_json(request))
-        await waiting.wait()
+        asked = asyncio.create_task(waiting.wait())
+        done, _ = await asyncio.wait({task, asked},
+                                     return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            asked.cancel()
+            task.result()                 # a read that failed fails here
+            raise AssertionError("the read ended before its body did")
         held = bi.held_bytes()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -678,6 +685,42 @@ def test_a_body_with_no_length_is_counted_a_step_at_a_time(monkeypatch):
     monkeypatch.setenv("GMLX_OVERCOMMIT", "1")
     assert asyncio.run(main()) == 0
     assert figures.incoming == 0
+
+
+def test_a_figure_that_raises_fails_the_read_at_once_and_ends_its_count(
+        monkeypatch):
+    """The pool's figure raises as a body with no length arrives, as one
+    missing a field the intake reads would: the read fails with that
+    error at once, asks for no more of the body, and its count ends."""
+    import asyncio
+
+    from starlette.requests import Request
+
+    from gmlx.serve import image_steps
+
+    monkeypatch.setattr(image_steps, "BODY_STEP", 64 << 10)
+    calls: list = []
+
+    def figure():
+        calls.append(1)
+        if len(calls) > 1:
+            raise AttributeError("snapshots_ready")
+        return 1 << 30
+    monkeypatch.setattr(bi, "_pool_free", figure)
+    parts = [b"a" * (100 << 10), b'{"prompt": "']
+
+    async def receive():
+        if not parts:
+            raise AssertionError("the read asked for more after it failed")
+        return {"type": "http.request", "body": parts.pop(),
+                "more_body": True}
+    request = Request({"type": "http", "method": "POST",
+                       "path": "/v1/videos", "query_string": b"",
+                       "headers": [(b"content-type", b"application/json")]},
+                      receive)
+    with pytest.raises(AttributeError, match="snapshots_ready"):
+        asyncio.run(bi.read_json(request))
+    assert len(calls) == 2 and parts == [] and bi.held_bytes() == 0
 
 
 def test_a_parse_prices_against_the_figure_read_in_its_turn(monkeypatch):
@@ -694,3 +737,21 @@ def test_a_parse_prices_against_the_figure_read_in_its_turn(monkeypatch):
         asyncio.run(bi.read_json(_json_request(body)))
     assert e.value.status == 413
     assert bi.held_bytes() == 0
+
+
+def test_body_hold_admit_rolls_back_pool_body_bytes_on_snapshot_room_error(
+        monkeypatch):
+    """If _snapshot_room raises during BodyHold.admit, _tell_pool must be
+    rolled back to the previous held total so pool._body_bytes does not leak."""
+    told: list[int] = []
+    monkeypatch.setattr(bi, "_tell_pool", told.append)
+    monkeypatch.setattr(
+        bi, "_snapshot_room",
+        lambda _n: (_ for _ in ()).throw(RuntimeError("snapshot boom")),
+    )
+    hold = bi.BodyHold()
+    with pytest.raises(RuntimeError, match="snapshot boom"):
+        hold.admit(1024, 4096, lambda: RuntimeError("over"))
+    assert told == [1024, 0]
+    assert bi.held_bytes() == 0
+    assert hold.n == 0

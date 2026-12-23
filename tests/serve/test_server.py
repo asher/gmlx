@@ -163,6 +163,11 @@ def test_no_prompt_cache_needs_a_positional_model(mode, capsys):
     assert "--no-prompt-cache applies to a positional GGUF" in capsys.readouterr().err
 
 
+def test_serve_no_cluster_survives_the_background_re_exec():
+    assert "--no-cluster" in srv._bg_serve_args(_serve_args("--no-cluster"), None)
+    assert "--no-cluster" not in srv._bg_serve_args(_serve_args(), None)
+
+
 def test_bg_serve_args_forwards_thinking_flags():
     """--thinking / --thinking-budget must survive the background re-exec."""
     import argparse
@@ -676,7 +681,7 @@ def test_a_bare_headless_agent_start_ends_with_success(monkeypatch, tmp_path, ca
     that cannot work until a config exists exits 0."""
     import gmlx.serve.procname as procname
     _no_default_config(monkeypatch, tmp_path)
-    monkeypatch.setattr(procname, "launchd_reexec", lambda *a, **kw: None)
+    monkeypatch.setattr(procname, "launchd_reexec", lambda *a, **kw: True)
     assert srv._cmd_serve(["--foreground", "--launchd"]) == 0
     assert capsys.readouterr().err == _NO_CONFIG
 
@@ -692,7 +697,7 @@ def test_a_headless_agent_with_a_relative_config_that_is_gone_ends_with_success(
     file, and starts it again after a failed exit, every 10 seconds."""
     import gmlx.serve.procname as procname
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(procname, "launchd_reexec", lambda *a, **kw: None)
+    monkeypatch.setattr(procname, "launchd_reexec", lambda *a, **kw: True)
     argv = ["--config", config, "--foreground"] + (["--launchd"] if launchd else [])
     assert srv._cmd_serve(argv) == rc
     err = capsys.readouterr().err
@@ -1707,11 +1712,14 @@ def _vlm_entries(qwen_extra="", bonsai_extra=""):
         f"Ternary-Bonsai-2-27B-PQ2_0.gguf\n{bonsai_extra}")
 
 
+@pytest.mark.parametrize("peer", [True, False], ids=["peer", "no-peer"])
 def test_sync_add_companions_adds_an_mmproj_to_an_entry(monkeypatch,
-                                                        tmp_path):
+                                                        tmp_path, peer):
     """An mmproj that arrived after its model's entry joins it, from the
-    repository root over the quant folders and from beside the model."""
+    repository root over the quant folders and from beside the model. The
+    scan's mark is written beside a paired peer only."""
     from gmlx.config import load_config
+    monkeypatch.setattr(srv.discovery, "paired_mark_matters", lambda: peer)
     cfg_path, lib = _sync_config(tmp_path, _vlm_entries())
     _vlm_library(monkeypatch, lib)
     assert srv._cmd_sync(["--config", str(cfg_path), "--add-companions",
@@ -1723,9 +1731,12 @@ def test_sync_add_companions_adds_an_mmproj_to_an_entry(monkeypatch,
     assert cfg.models["qwen3.8-27b-ud-q8"].mmproj == \
         "unsloth__Qwen3.8-27B-GGUF/mmproj-BF16.gguf"   # first by name
     note = srv.discovery.COMPANION_MARK_NOTE
+    # The scan paired it: a split under cluster: always drops it.
     assert (f"    mmproj: unsloth__Qwen3.8-27B-GGUF/mmproj-BF16.gguf  # {note}\n"
-            "  # sampling: t=1 top_p=0.95\n  ternary-bonsai-2-27b-pq2:"
+            + ("    mmproj_paired: true\n" if peer else "")
+            + "  # sampling: t=1 top_p=0.95\n  ternary-bonsai-2-27b-pq2:"
             ) in cfg_path.read_text()
+    assert cfg.models["qwen3.8-27b-ud-q8"].mmproj_paired is peer
 
 
 def test_sync_without_add_companions_leaves_entries_alone(monkeypatch,
@@ -1864,6 +1875,7 @@ def test_sync_add_companions_writes_into_a_flow_style_entry(monkeypatch,
     _mmproj_beside(monkeypatch, lib, ["muse"])
     assert srv._cmd_sync(["--config", str(cfg_path), "--add-companions",
                           "--no-reload"]) == 0
+    # No peer is paired: the scan's mark is left out.
     assert cfg_path.read_text().endswith(
         "  muse: {path: muse.gguf, mmproj: mmproj-muse.gguf, pin: true}\n")
     assert load_config(cfg_path).models["muse"].mmproj == "mmproj-muse.gguf"
@@ -2588,6 +2600,7 @@ def _stub_serving_stack(monkeypatch):
 
     import gmlx.serve.residency as residency_mod
     import gmlx.serve.patches as sp_mod
+    import gmlx.serve.patches.cluster as sp_cluster_mod
     import gmlx.serve.bridge_vlm as serving_mod
 
     calls = {"order": []}
@@ -2602,6 +2615,8 @@ def _stub_serving_stack(monkeypatch):
                         lambda cfg, reload_fn=None:
                         (order.append("patches"),
                          calls.__setitem__("patches_cfg", cfg)))
+    monkeypatch.setattr(sp_cluster_mod, "prepare_cluster",
+                        lambda cfg, off=False: calls.__setitem__("cluster", (cfg, off)))
     monkeypatch.setattr(srv, "_freeze_startup_heap",
                         lambda: order.append("freeze"))
     monkeypatch.setattr(sp_mod, "spawn_preload_warm",
@@ -2625,7 +2640,9 @@ def _stub_serving_stack(monkeypatch):
     monkeypatch.setattr(signal, "signal", on_signal)
     # The boot stamp writes the runfile of the port, which can be the
     # runfile of a real server on 127.0.0.1:8080.
+    import gmlx.cluster as cluster_mod
     import gmlx.serve.lifecycle as lifecycle_mod
+    monkeypatch.setattr(cluster_mod, "_server_env", cluster_mod._server_env)
     monkeypatch.setattr(lifecycle_mod, "stamp_run",
                         lambda host, port, **kw: calls.__setitem__("stamp", (host, port, kw)))
     return calls
@@ -2901,19 +2918,180 @@ def test_serve_gpu_keepwarm_is_an_on_off_switch(monkeypatch):
 
 
 def test_serve_sighup_triggers_reload_fn(monkeypatch, capsys):
+    import asyncio
     import signal as signal_mod
 
     calls = _stub_serving_stack(monkeypatch)
     reloads = []
-    rc = srv._serve(_one_model_cfg(), _ns(),
-                    lambda: reloads.append(1) or {"models": 1})
+    box: dict = {}
+
+    def on_reload():
+        reloads.append(1)
+        box["loop"].call_soon_threadsafe(box["done"].set)
+        return {"models": 1}
+
+    rc = srv._serve(_one_model_cfg(), _ns(), on_reload)
     assert rc == 0
     num, handler = calls["signal"]
     assert num == signal_mod.SIGHUP
-    handler(num, None)
+
+    async def drive():
+        box["loop"] = asyncio.get_running_loop()
+        box["done"] = asyncio.Event()
+        handler(num, None)
+        await asyncio.wait_for(box["done"].wait(), timeout=5)
+        pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+
+    asyncio.run(drive())
     assert reloads == [1]
     out = capsys.readouterr().out
     assert "SIGHUP config reload" in out and "kill -HUP" in out
+
+
+def test_serve_sighup_pre_loop_post_loop_and_reload_serialization(monkeypatch):
+    """Pre-loop SIGHUP never runs reload_fn synchronously in signal context and
+    drains once lifespan starts; _stop_sighup cancels any queued sighup_again
+    and ignores post-loop SIGHUP; and both SIGHUP and POST /v1/reload hold
+    _RELOAD_LOCK across reload_fn."""
+    import asyncio
+    import signal as signal_mod
+    import threading
+
+    calls = _stub_serving_stack(monkeypatch)
+    entered = threading.Event()
+    release = threading.Event()
+    ran: list[int] = []
+    patches_reload: list = []
+
+    import gmlx.serve.patches as sp_mod
+
+    orig_install = sp_mod.install_server_patches
+
+    def capture_patches(cfg, reload_fn=None):
+        patches_reload.append(reload_fn)
+        return orig_install(cfg, reload_fn=reload_fn)
+
+    monkeypatch.setattr(sp_mod, "install_server_patches", capture_patches)
+
+    def slow_reload():
+        entered.set()
+        assert release.wait(5)
+        ran.append(1)
+        return {"models": len(ran)}
+
+    assert srv._serve(_one_model_cfg(), _ns(), slow_reload) == 0
+    num, handler = calls["signal"]
+    assert num == signal_mod.SIGHUP
+    assert patches_reload and callable(patches_reload[0])
+
+    # Pre-loop SIGHUP must not execute reload_fn synchronously.
+    handler(num, None)
+    assert ran == [] and not entered.is_set()
+
+    async def drive():
+        loop = asyncio.get_running_loop()
+        # Lifespan start drains the pending pre-loop SIGHUP onto a worker thread.
+        srv._SIGHUP_DRAIN()
+        await asyncio.to_thread(entered.wait, 5)
+        # Deterministically verify SIGHUP holds _RELOAD_LOCK on its worker thread.
+        assert srv._RELOAD_LOCK.acquire(blocking=False) is False
+        # Queue a follow-up SIGHUP while the first is in flight, then stop
+        # lifespan before releasing: shutdown must cancel sighup_again so no
+        # post-shutdown reload runs.
+        handler(num, None)
+        queued = asyncio.Event()
+        loop.call_soon(queued.set)
+        await asyncio.wait_for(queued.wait(), timeout=5)
+        srv._SIGHUP_STOP()
+        release.set()
+        pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+        assert len(ran) == 1
+        # Post-loop SIGHUP is ignored.
+        handler(num, None)
+        # Deterministically verify POST /v1/reload holds the same _RELOAD_LOCK.
+        entered.clear()
+        release.clear()
+        t_http = threading.Thread(target=patches_reload[0])
+        t_http.start()
+        try:
+            await asyncio.to_thread(entered.wait, 5)
+            assert srv._RELOAD_LOCK.acquire(blocking=False) is False
+        finally:
+            release.set()
+            await asyncio.to_thread(t_http.join, 5)
+
+    asyncio.run(drive())
+    assert len(ran) == 2
+
+
+def test_serve_sighup_defers_off_running_loop_without_deadlock(monkeypatch):
+    """When an asyncio loop is running, SIGHUP must schedule reload_fn onto a
+    worker thread instead of running inline in signal context, so holding a
+    non-reentrant lock on the main thread cannot deadlock, and repeated SIGHUPs
+    coalesce into one follow-up pass."""
+    import asyncio
+    import signal as signal_mod
+    import threading
+
+    calls = _stub_serving_stack(monkeypatch)
+    main_tid = threading.get_ident()
+    release_first = threading.Event()
+    threads: list[int] = []
+    loop_box: dict = {}
+
+    def reload_fn():
+        threads.append(threading.get_ident())
+        if len(threads) == 1:
+            loop_box["loop"].call_soon_threadsafe(loop_box["first"].set)
+            assert release_first.wait(5)
+        elif len(threads) == 2:
+            loop_box["loop"].call_soon_threadsafe(loop_box["second"].set)
+        return {"models": len(threads)}
+
+    assert srv._serve(_one_model_cfg(), _ns(), reload_fn) == 0
+    num, handler = calls["signal"]
+    assert num == signal_mod.SIGHUP
+
+    async def drive():
+        loop = asyncio.get_running_loop()
+        first = asyncio.Event()
+        second = asyncio.Event()
+        loop_box.update(loop=loop, first=first, second=second)
+        lock = threading.Lock()
+        with lock:
+            handler(num, None)
+            # Must not execute synchronously inside signal handler context.
+            assert threads == []
+        await asyncio.wait_for(first.wait(), timeout=5)
+        # Two signals arriving while reload is in flight coalesce into one rerun.
+        handler(num, None)
+        handler(num, None)
+        release_first.set()
+        await asyncio.wait_for(second.wait(), timeout=5)
+        # Drain any remaining pending task on the loop.
+        pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+
+    asyncio.run(drive())
+    assert len(threads) == 2
+    assert all(tid != main_tid for tid in threads)
+
+
+def test_stop_cluster_releases_ready_event(monkeypatch):
+    """stop_cluster must set _READY even when lifespan never ran."""
+    from gmlx.serve.patches import cluster as sc_patch
+
+    sc_patch._READY.clear()
+    try:
+        sc_patch.stop_cluster()
+        assert sc_patch._READY.is_set()
+    finally:
+        sc_patch._READY.set()
 
 
 def test_serve_records_the_config_file_it_read_at_its_start(monkeypatch, tmp_path):
@@ -2938,6 +3116,25 @@ def test_serve_records_the_config_file_it_read_at_its_start(monkeypatch, tmp_pat
     assert calls["stamp"][2]["launchd"] is True
 
 
+def _drive_sighup(num, handler):
+    """Deliver SIGHUP inside a running asyncio event loop (as uvicorn runs)
+    and wait for the scheduled reload task to finish."""
+    import asyncio
+
+    async def _run():
+        loop = asyncio.get_running_loop()
+        handler(num, None)
+        # Flush the call_soon_threadsafe callback queued by handler().
+        queued = asyncio.Event()
+        loop.call_soon(queued.set)
+        await asyncio.wait_for(queued.wait(), timeout=5)
+        pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+
+    asyncio.run(_run())
+
+
 def test_a_bare_start_records_the_default_config_it_read(monkeypatch, tmp_path):
     """An older gmlx installed a headless agent with no --config when no
     config existed. After gmlx init, the agent reads the default config, so
@@ -2959,7 +3156,7 @@ def test_a_bare_start_records_the_default_config_it_read(monkeypatch, tmp_path):
     assert calls["stamp"][2] == {"config_given": str(conf), "config_real": real,
                                  "bare": True, "launchd": False}
     num, handler = calls["signal"]
-    handler(num, None)
+    _drive_sighup(num, handler)
     assert noted == [{"config_given": str(conf), "config_real": real, "launchd": False}]
 
 
@@ -2982,7 +3179,7 @@ def test_a_reload_records_the_config_file_it_read(monkeypatch, tmp_path):
     link.unlink()
     link.symlink_to(dots / "b.yaml")
     num, handler = calls["signal"]
-    handler(num, None)
+    _drive_sighup(num, handler)
     assert noted == [("127.0.0.1", 8080, {"config_given": str(link),
                                           "config_real": str((dots / "b.yaml").resolve()),
                                           "launchd": False})]
@@ -2990,7 +3187,7 @@ def test_a_reload_records_the_config_file_it_read(monkeypatch, tmp_path):
     assert srv._serve(_one_model_cfg(), _ns(config=str(link), launchd=True),
                       lambda: {"models": 1}) == 0
     num, handler = calls["signal"]
-    handler(num, None)
+    _drive_sighup(num, handler)
     assert noted[-1][2]["launchd"] is True
 
 
@@ -3689,6 +3886,7 @@ def test_register_downloads_writes_the_pairs_onto_a_new_entry(
     folder, which no scan rule pairs, lands on the new entry with the
     tower, and the catalog name becomes a marked alias in a new block
     after `models:`. Every line says faster replies and image input."""
+    monkeypatch.setattr(srv.discovery, "paired_mark_matters", lambda: True)
     from gmlx.config import load_config
     from helpers import banned_words
     cfg_path, lib = _reg_config(tmp_path)
@@ -3699,13 +3897,15 @@ def test_register_downloads_writes_the_pairs_onto_a_new_entry(
     assert got == srv.Registered({str(model): "ternary-bonsai-2-27b-pq2"},
                                  "ternary-bonsai-2-27b", None)
     text = cfg_path.read_text()
+    # The pull paired the tower: a split under cluster: always drops it.
     assert (f"    path: {_BONSAI_MODEL}\n    mmproj: {_BONSAI_MMPROJ}\n"
-            f"    draft_gguf: {_BONSAI_DRAFTER}\n") in text
+            f"    mmproj_paired: true\n    draft_gguf: {_BONSAI_DRAFTER}\n") in text
     assert ("\n\naliases:\n  ternary-bonsai-2-27b: ternary-bonsai-2-27b-pq2"
             f"  # {srv.discovery.PULL_ALIAS_NOTE}\n") in text
     assert "speculative:" not in text          # draft_gguf turns it on
     cfg = load_config(cfg_path)
     assert cfg.aliases == {"ternary-bonsai-2-27b": "ternary-bonsai-2-27b-pq2"}
+    assert cfg.models["ternary-bonsai-2-27b-pq2"].mmproj_paired
     out = capsys.readouterr()
     assert ("registered ternary-bonsai-2-27b-pq2 in "
             f"{cfg_path}  (images, faster replies)\n") in out.out
@@ -3751,6 +3951,7 @@ def test_register_downloads_writes_the_pairs_onto_an_open_entry(
     """A re-pull of a configured model adds the companions its entry
     has no key for, leaves the user's other keys alone, and reports the
     configured id with the alias."""
+    monkeypatch.setattr(srv.discovery, "paired_mark_matters", lambda: True)
     from gmlx.config import load_config
     cfg_path, lib = _reg_config(
         tmp_path,
@@ -3764,10 +3965,12 @@ def test_register_downloads_writes_the_pairs_onto_an_open_entry(
     text = cfg_path.read_text()
     # A paired drafter turns speculation on as `auto`, the value main writes.
     assert (f"  bonsai:\n    path: {_BONSAI_MODEL}\n    mmproj: {_BONSAI_MMPROJ}\n"
+            f"    mmproj_paired: true\n"
             f"    draft_gguf: {_BONSAI_DRAFTER}\n    speculative: auto\n"
             "    overrides:\n      load:\n        kv_bits: 4\n") in text
     cfg = load_config(cfg_path)
     assert cfg.models["bonsai"].overrides == {"load": {"kv_bits": 4}}
+    assert cfg.models["bonsai"].mmproj_paired
     assert cfg.aliases == {"ternary-bonsai-2-27b": "bonsai"}
     out = capsys.readouterr().out
     assert ("registered Qwen3.8-27B-DFlash2-Q8_0.gguf for faster replies on "

@@ -569,16 +569,18 @@ def load_running() -> bool:
     return _LOADS > 0
 
 
-def reclaimable_bytes(early: bool | None = None) -> int:
+def reclaimable_bytes(early: bool | None = None, *, but=()) -> int:
     """Bytes of the held tables a reclaim can drop: those of models a
     worker steps that no reclaim asked for yet. A ``run`` or ``chat`` has
     none, and its table is a weight. ``early``: only those ``hold``
-    marked so, or only the others."""
+    marked so, or only the others. ``but``: models whose tables are left
+    out."""
     _reap()
+    skip = {id(m) for m in but if m is not None}
     with _LOCK:
         return sum(h.nbytes for h in _HOLDERS.values()
                    if h.steps and not h.asked and h.ref() is not None
-                   and _of(h, early))
+                   and _of(h, early) and h.key not in skip)
 
 
 class Held:

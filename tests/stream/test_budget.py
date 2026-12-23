@@ -338,11 +338,16 @@ def test_ceiling_and_governor_headroom(monkeypatch):
     import gmlx.gen.prefill_decay as pd
 
     monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
+    monkeypatch.setattr(cap, "wired_limit_mb", lambda: 0)
     monkeypatch.setattr(cap, "working_set_bytes", lambda: 100.0 * GB)
     monkeypatch.setattr(mx, "device_info", lambda: {"memory_size": 128.0 * GB})
-    # 0.95 x ws binds below RAM minus the 10% reserve (115.2 GB).
-    assert budget.ceiling_bytes() == pytest.approx(95.0 * GB)
     monkeypatch.setattr(pd, "headroom_bytes", lambda m=None: 30.0 * GB)
+    # Default macOS wired limit (0% margin): ws binds below RAM minus 10% reserve.
+    assert budget.ceiling_bytes() == pytest.approx(100.0 * GB)
+    assert budget.governor_headroom_bytes() == pytest.approx(30.0 * GB)
+    # Tight raised limit (5% margin): 0.95 x ws binds below RAM minus 10% reserve.
+    monkeypatch.setattr(cap, "wired_limit_mb", lambda: 100000)
+    assert budget.ceiling_bytes() == pytest.approx(95.0 * GB)
     assert budget.governor_headroom_bytes() == pytest.approx(25.0 * GB)
     # In a process under the wired cap, the headroom is measured
     # under the wired cap: the governor reads it as is.

@@ -28,7 +28,10 @@ last physical layer, the layout of a plain qwen35 file.
 
 from __future__ import annotations
 
+import functools
 import re
+import threading
+from collections.abc import MutableMapping
 
 import mlx.core as mx
 
@@ -87,12 +90,47 @@ def shared_input_rows(name: str, total: int, meta: dict,
     return total - n_second, n_second
 
 
-# The merged k-quant ``attn_qkv_gate`` tensors of the latest load, by the
-# id of their first part: (merged, first part, second part). Each part is
-# a row view of the merged array, so a qwen4_exp install can run both
-# parts as one call on the file's rows with no copy (take_joined_rows).
-# Each load with merged tensors starts it over; an install empties it.
-_JOINED_ROWS: dict = {}
+# The merged k-quant ``attn_qkv_gate`` tensors of this thread's latest load,
+# by the id of their first part: (merged, first part, second part). Each part
+# is a row view of the merged array, so a qwen4_exp install can run both parts
+# as one call on the file's rows with no copy (take_joined_rows). Scoped per
+# thread so concurrent follower segment loads never wipe a local build's rows.
+class _ThreadLocalDict(MutableMapping):
+    def __init__(self) -> None:
+        self._tls = threading.local()
+
+    def _cur(self) -> dict:
+        d = getattr(self._tls, "data", None)
+        if d is None:
+            d = {}
+            self._tls.data = d
+        return d
+
+    def __getitem__(self, key):
+        return self._cur()[key]
+
+    def __setitem__(self, key, value) -> None:
+        self._cur()[key] = value
+
+    def __delitem__(self, key) -> None:
+        del self._cur()[key]
+
+    def __iter__(self):
+        return iter(self._cur())
+
+    def __len__(self) -> int:
+        return len(self._cur())
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, _ThreadLocalDict):
+            return self._cur() == other._cur()
+        return self._cur() == other
+
+    def __repr__(self) -> str:
+        return repr(self._cur())
+
+
+_JOINED_ROWS = _ThreadLocalDict()
 
 
 def take_joined_rows(first: mx.array, second: mx.array) -> mx.array | None:
@@ -108,6 +146,22 @@ def clear_joined_rows() -> None:
     _JOINED_ROWS.clear()
 
 
+def clear_joined_after(fn):
+    """Ensure per-thread ``_JOINED_ROWS`` references are cleared when a loader
+    returns or raises so worker threads never pin mmap views after eviction."""
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            clear_joined_rows()
+
+    return _wrapped
+
+
+_JOINED_ARCHS = frozenset({"qwen4exp", "qwen4_exp"})
+
+
 def _float_inject(name: str) -> bool:
     """Whether merged tensor ``name`` holds hyper-connection inject rows
     that load as float32."""
@@ -119,6 +173,7 @@ def split_shared_input(arrays: dict, kquant_meta: dict, meta: dict,
                        shapes: dict, arch: str | None) -> int:
     """Split every merged shared-input tensor in place. Returns the count."""
     merged = [n for n in arrays if _MERGE_RE.match(n)]
+    record_joined = arch in _JOINED_ARCHS
     if merged:
         _JOINED_ROWS.clear()
     for name in merged:
@@ -144,7 +199,7 @@ def split_shared_input(arrays: dict, kquant_meta: dict, meta: dict,
             for part in parts:
                 kquant_meta[part] = codec
                 arrays[_scales_name(part)] = mx.zeros((1,), dtype=mx.uint8)
-            if _MERGE_RE.match(name).group(2) == "attn_qkv_gate":
+            if record_joined and _MERGE_RE.match(name).group(2) == "attn_qkv_gate":
                 _JOINED_ROWS[id(arrays[a_name])] = (
                     arr, arrays[a_name], arrays[b_name])
         elif qscale is not None:
@@ -165,7 +220,7 @@ def split_shared_input(arrays: dict, kquant_meta: dict, meta: dict,
                 arrays[b_qs_name] = b_qs
                 if codec is not None:
                     kquant_meta[b_name] = codec
-            if _MERGE_RE.match(name).group(2) == "attn_qkv_gate" and arr.ndim == 2:
+            if record_joined and _MERGE_RE.match(name).group(2) == "attn_qkv_gate" and arr.ndim == 2:
                 _JOINED_ROWS[id(arrays[a_name])] = (
                     arr, arrays[a_name], arrays[b_name])
                 _JOINED_ROWS[id(a_qs)] = (qscale, a_qs, b_qs)
@@ -177,7 +232,7 @@ def split_shared_input(arrays: dict, kquant_meta: dict, meta: dict,
                     shapes[b_qs_name] = qs_shape[:-1] + [n_second]
         elif _float_inject(name) and arrays[b_name].dtype != mx.float32:
             arrays[b_name] = arrays[b_name].astype(mx.float32)
-        elif _MERGE_RE.match(name).group(2) == "attn_qkv_gate" and arr.ndim == 2:
+        elif record_joined and _MERGE_RE.match(name).group(2) == "attn_qkv_gate" and arr.ndim == 2:
             _JOINED_ROWS[id(arrays[a_name])] = (
                 arr, arrays[a_name], arrays[b_name])
         shape = shapes.pop(name, None)
@@ -185,7 +240,26 @@ def split_shared_input(arrays: dict, kquant_meta: dict, meta: dict,
             shape = list(shape)
             shapes[a_name] = shape[:-1] + [n_first]
             shapes[b_name] = shape[:-1] + [n_second]
-    return len(merged)
+    # Skipped layers (for example segment loads via extra_skip) remain only in
+    # shapes. Split their merged shape entries too so Hadamard target lookup and
+    # config synthesis (gdn_split_layout) see the unmerged tensor names.
+    shape_only = [n for n in shapes if _MERGE_RE.match(n)]
+    for name in shape_only:
+        shape = list(shapes.pop(name))
+        a_name, b_name = shared_input_parts(name)
+        total = int(shape[-1]) if len(shape) >= 2 else 0
+        n_first, n_second = shared_input_rows(name, total, meta, arch)
+        shapes[a_name] = shape[:-1] + [n_first]
+        shapes[b_name] = shape[:-1] + [n_second]
+        qscale_key = _qscale_name(name)
+        qs_shape = shapes.pop(qscale_key, None)
+        if qs_shape is not None:
+            a_qs_name, b_qs_name = _qscale_name(a_name), _qscale_name(b_name)
+            qs_shape = list(qs_shape)
+            shapes[a_qs_name] = qs_shape[:-1] + [n_first]
+            if not _float_inject(name):
+                shapes[b_qs_name] = qs_shape[:-1] + [n_second]
+    return len(merged) + len(shape_only)
 
 
 def sensenova_loop_physical(visit: int, start: int, end: int,
@@ -313,12 +387,15 @@ def strip_ggml_4d_padding(arrays: dict, shapes: dict) -> int:
         if i:
             arrays[name] = arr.reshape(s[i:])
             changed += 1
-        sh = shapes.get(name)
-        if sh is not None and len(sh) == 4:
+    # Also trim 4-D padding from shape-only entries (e.g. tensors skipped via
+    # extra_skip) so callers reading shapes see consistent unpadded dims.
+    for name, sh in list(shapes.items()):
+        if sh is not None and len(sh) == 4 and not name.endswith((".scales", ".biases")):
             trimmed = list(sh)
             while len(trimmed) > 1 and trimmed[-1] == 1:
                 trimmed.pop()
-            shapes[name] = trimmed
+            if len(trimmed) < len(sh):
+                shapes[name] = type(sh)(trimmed) if isinstance(sh, tuple) else trimmed
     return changed
 
 

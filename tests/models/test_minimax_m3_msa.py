@@ -141,6 +141,15 @@ def test_msa_cache_refuses_quantization():
         raise AssertionError("MSAKVCache.to_quantized must refuse")
 
 
+def test_an_empty_msa_cache_has_a_state():
+    """Before its first token the cache holds no arrays, and its state says
+    so instead of raising, as a plain KVCache's does."""
+    c = MSAKVCache()
+    assert c.state == (None, None, None)
+    c.state = (None, None, None)
+    assert c.offset == 0
+
+
 # -- M3.1 layout: MSA on every layer that carries the indexer -----------------
 
 _M31 = dict(msa_layers=[0, 1, 2])   # indexer on the dense-lead layer too

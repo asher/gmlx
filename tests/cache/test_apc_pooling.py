@@ -709,7 +709,7 @@ def test_a_stack_that_fails_to_build_is_built_again_for_the_next_engine():
     """A make_cache that raises gates nothing for that batch engine, and the
     next engine builds the stack again, so a stack that refuses prompt
     batches still gets one row at a time."""
-    from gmlx.cache.apc_pooling import _model_refuses_prompt_batch
+    from gmlx.cache.apc_pooling import model_prefills_one_row
     from gmlx.cache.kv_cache import KVCache
     from gmlx.models.minimax_m3 import MSAKVCache
 
@@ -722,9 +722,9 @@ def test_a_stack_that_fails_to_build_is_built_again_for_the_next_engine():
         return [KVCache(), MSAKVCache()]
 
     model = SimpleNamespace(make_cache=make)
-    assert _model_refuses_prompt_batch(model) is False
-    assert _model_refuses_prompt_batch(model) is True
-    assert _model_refuses_prompt_batch(model) is True
+    assert model_prefills_one_row(model) is False
+    assert model_prefills_one_row(model) is True
+    assert model_prefills_one_row(model) is True
     assert len(calls) == 2
 
 

@@ -1125,7 +1125,7 @@ def test_post_takes_no_pool_lock_and_no_acquire(routes, monkeypatch):
     pool = SimpleNamespace(
         _lock=Refuses(), _build_lock=Refuses(),
         figures=SimpleNamespace(budget=100 << 30, resident=0, incoming=0,
-                                entries=()))
+                                snapshots_ready=0, entries=()))
     monkeypatch.setattr(residency, "acquire_video_model", refuse)
     monkeypatch.setattr(residency, "_installed_pool", lambda: pool)
     monkeypatch.setattr(_common, "_get_pool", lambda: pool)
@@ -2104,7 +2104,7 @@ def _body_pool(monkeypatch, free: int) -> SimpleNamespace:
     from gmlx.serve.patches import _common
 
     pool = SimpleNamespace(figures=SimpleNamespace(
-        budget=free, resident=0, incoming=0))
+        budget=free, resident=0, incoming=0, snapshots_ready=0))
     monkeypatch.setattr(_common, "_get_pool", lambda: pool)
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
     return pool

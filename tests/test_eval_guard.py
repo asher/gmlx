@@ -119,6 +119,50 @@ def test_no_bare_eval_under_except_anywhere():
         "through gmlx.eval_guard.guard instead:\n  " + "\n  ".join(offenders))
 
 
+def _bad_guard_calls(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text(), filename=str(path))
+    aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.ImportFrom)
+                and (node.module or "").endswith("eval_guard")):
+            for alias in node.names:
+                if alias.name == "guard":
+                    aliases.add(alias.asname or alias.name)
+    if not aliases:
+        return []
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if (isinstance(f, ast.Attribute) and f.attr in BARE_EVAL
+                and isinstance(f.value, ast.Name) and f.value.id in aliases):
+            kws = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+            has_unpack = any(kw.arg is None for kw in node.keywords)
+            if not has_unpack and ("site" not in kws or "owner" not in kws):
+                hits.append(f"{path.name}:{node.lineno} {f.value.id}.{f.attr} "
+                            "missing site or owner keyword")
+            elif ("owner" in kws and isinstance(kws["owner"], ast.Constant)
+                  and kws["owner"].value not in ("scratch", "owned")):
+                hits.append(f"{path.name}:{node.lineno} {f.value.id}.{f.attr} "
+                            f"invalid owner {kws['owner'].value!r}")
+    return hits
+
+
+def test_guard_eval_calls_pass_site_and_owner():
+    offenders: list[str] = []
+    for p in sorted(GMLX_DIR.rglob("*.py")):
+        if p.name == "eval_guard.py":
+            continue
+        rel = p.relative_to(GMLX_DIR).as_posix()
+        for hit in _bad_guard_calls(p):
+            offenders.append(rel + hit[len(p.name):])
+    assert not offenders, (
+        "guard.eval/guard.async_eval call missing required site/owner "
+        "keywords (would raise TypeError inside except):\n  "
+        + "\n  ".join(offenders))
+
+
 def test_ban_scanner_sees_the_pattern(tmp_path):
     bad = tmp_path / "bad.py"
     bad.write_text(

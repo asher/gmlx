@@ -34,6 +34,9 @@ from __future__ import annotations
 
 import logging
 import os
+import time
+
+from gmlx.cluster.memory import split_admission
 
 from .batch_rows import batch_rows
 
@@ -206,26 +209,39 @@ def _reserve_env() -> float | None:
     return None
 
 
-def admit_reserve_bytes(ws_bytes: float, gen=None) -> float:
-    """Headroom held back beyond the projection, geometry-derived when a
-    measured batch walk is available: one cache's transient (a filter
-    gather or a join holds one layer's old and new arrays together) plus
-    the whole-shed term (a single-row drop under per-cache eval holds
-    live / (rows x caches) extra). The old constant (max of 2 GB and 5
-    percent of the working set) stands in until the first walk, and
-    GMLX_ADMIT_RESERVE_GB overrides everything. Decimal GB (1e9)
-    throughout; GiB consumers convert at the edge."""
+def admit_reserve_bytes(ws_bytes: float, gen=None, *,
+                        tight: bool | None = None) -> float:
+    """Headroom held back beyond the projection.
+
+    Explicit ``GMLX_ADMIT_RESERVE_GB`` always wins. At the default macOS
+    wired limit, or when a raised limit leaves at least 32 GB of RAM
+    outside, nothing is held back at load or split-offer time (``gen`` is
+    None), and while running only the measured next-step room is kept. When
+    a raised limit leaves less than 32 GB outside (``tight``), the legacy
+    values stand: geometry-derived ``max(1e9, max_cache + shed_term)``
+    once walked, or ``max(2e9, 0.05 * ws_bytes)`` before the first walk.
+    Decimal GB (1e9) throughout; GiB consumers convert at the edge."""
+    from .capacity import tight_raised_limit
+
     env = _reserve_env()
     if env is not None:
         return env
+    if tight is None:
+        tight = tight_raised_limit(ws_bytes)
     max_cache = getattr(gen, "_kq_admit_max_cache_bytes", 0.0) if gen \
         else 0.0
+    step_bytes = float(getattr(gen, "_kq_step_growth_bytes", 0.0) or 0.0) \
+        if gen else 0.0
     if max_cache > 0:
         live = getattr(gen, "_kq_admit_live_bytes", 0.0)
         rows = max(1, batch_rows(gen))
         n_caches = max(1, getattr(gen, "_kq_admit_n_caches", 1))
         shed_term = live / (rows * n_caches)
-        return max(1e9, max_cache + shed_term)
+        if tight:
+            return max(1e9, max_cache + shed_term)
+        return max(max_cache + shed_term, step_bytes)
+    if not tight:
+        return step_bytes if gen is not None else 0.0
     return max(2e9, 0.05 * ws_bytes)
 
 
@@ -240,13 +256,20 @@ def _priced_rate(kind: dict) -> float:
 
 def _span(kind: dict, tokens: int) -> int:
     """Tokens of capacity a kind holds at ``tokens`` of context."""
+    from .mem_preflight import FixedRows, StepTokens
+
+    window = kind.get("window")
+    if isinstance(window, FixedRows):
+        return int(window) if tokens > 0 else 0
+    if isinstance(window, StepTokens):
+        step = int(window)
+        return -(-max(int(tokens), 1) // step) * step if tokens > 0 else 0
     if kind.get("grid"):
         from gmlx.cache.kv_append import grid_capacity
 
         cap = grid_capacity(max(int(tokens), 1), _STEP_BLOCK)
     else:
         cap = _round_block(tokens)
-    window = kind.get("window")
     return cap if window is None else min(cap, _round_block(window))
 
 
@@ -519,6 +542,19 @@ def update_kv_rates(gen, fold: bool = True) -> None:
     layer = (0.0, None, 1.0, False)
     layer_state = 0.0
     for c in _leaf_caches(pc):
+        if getattr(c, "cluster_remote", False):
+            # Remote layers hold their KV on the follower (local nbytes == 0),
+            # but their token depth still sets the batch padding depth when
+            # local layers are state-only (ArraysCache).
+            rsize = getattr(c, "size", None)
+            if callable(rsize):
+                try:
+                    rd = int(rsize())
+                except Exception:
+                    rd = 0
+                if rd > 0:
+                    live_depth = max(live_depth, rd)
+            continue
         acct = getattr(c, "admit_bytes", None)
         if callable(acct):
             per_token, depth, row_bytes = acct()
@@ -572,7 +608,9 @@ def update_kv_rates(gen, fold: bool = True) -> None:
         if nbytes / tokens / rows > layer[0]:
             layer = (nbytes / tokens / rows, kind["window"], fill,
                      kind["grid"])
-    if not fresh:
+    if not fresh and not state_row_bytes:
+        if live_depth > 0:
+            gen._kq_admit_live_depth = live_depth
         return
     spec_depth_bytes, spec_row_const, spec_shared = _spec_state(gen)
     if (spec_depth_bytes or spec_shared) and live_depth > 0:
@@ -582,18 +620,35 @@ def update_kv_rates(gen, fold: bool = True) -> None:
     live_bytes += spec_depth_bytes + spec_row_const
     gen._kq_admit_spec_shared = spec_shared
     if fold:
-        prev = getattr(gen, "_kq_admit_kv_rates", None) or {}
-        merged = {}
-        for name, k in fresh.items():
-            old = prev.get(name)
-            rate = (k["rate"] if old is None else
-                    (1 - _KV_EWM_ALPHA) * old["rate"]
-                    + _KV_EWM_ALPHA * k["rate"])
-            merged[name] = {"rate": rate, "window": k["window"]}
-            for key in ("fill", "grid"):
-                if key in k:
-                    merged[name][key] = k[key]
-        gen._kq_admit_kv_rates = merged
+        if fresh:
+            prev = getattr(gen, "_kq_admit_kv_rates", None) or {}
+            merged = {}
+            for name, k in fresh.items():
+                old = prev.get(name)
+                rate = (k["rate"] if old is None else
+                        (1 - _KV_EWM_ALPHA) * old["rate"]
+                        + _KV_EWM_ALPHA * k["rate"])
+                merged[name] = {"rate": rate, "window": k["window"]}
+                for key in ("fill", "grid"):
+                    if key in k:
+                        merged[name][key] = k[key]
+            gen._kq_admit_kv_rates = merged
+            gen._kq_admit_state_only = False
+            model = getattr(gen, "model", None)
+            if model is not None:
+                try:
+                    model._kq_admit_kv_rates = dict(merged)
+                except Exception:  # noqa: S110 - model may reject dynamic attrs
+                    pass
+        elif state_row_bytes > 0:
+            gen._kq_admit_kv_rates = {}
+            gen._kq_admit_state_only = True
+            model = getattr(gen, "model", None)
+            if model is not None:
+                try:
+                    model._kq_admit_kv_rates = {}
+                except Exception:  # noqa: S110 - model may reject dynamic attrs
+                    pass
     gen._kq_admit_live_bytes = live_bytes
     gen._kq_admit_live_depth = live_depth
     row_const = spec_row_const + state_row_bytes
@@ -602,6 +657,29 @@ def update_kv_rates(gen, fold: bool = True) -> None:
     gen._kq_admit_n_caches = n_caches
     gen._kq_admit_layer = layer
     gen._kq_admit_layer_state = layer_state
+
+
+def live_cache_bytes(gen) -> float:
+    """Live cache bytes held by this generator's active decode batch, read
+    from array metadata and ``admit_bytes`` only (no sync, no rate fold)."""
+    batch = getattr(gen, "_generation_batch", None)
+    pc = getattr(batch, "prompt_cache", None) if batch is not None else None
+    if not pc:
+        return float(getattr(gen, "_kq_admit_live_bytes", 0.0) or 0.0)
+    from .memtrace import _leaf_caches
+
+    total = 0.0
+    for c in _leaf_caches(pc):
+        if getattr(c, "cluster_remote", False):
+            continue
+        acct = getattr(c, "admit_bytes", None)
+        if callable(acct):
+            per_token, depth, row_bytes = acct()
+            total += float(per_token * depth + row_bytes)
+            continue
+        for a in _cache_arrays(c):
+            total += float(a.nbytes)
+    return total
 
 
 def walk_changed_batch(gen) -> None:
@@ -620,25 +698,31 @@ def project_admission(gen, candidates):
     """Projected bytes committing ``candidates`` on top of the live batch,
     against measured headroom.
 
-    Returns ``(projected, headroom, parts)`` with parts a human-readable
-    breakdown, or None when there is no basis to project (no boot table
-    and no measured batch, probe failure): the gate must admit then. A
+    Returns ``(projected, headroom, parts)`` for this Mac, with parts a
+    human-readable breakdown, as a :class:`Projection` whose ``peer``
+    holds the follower of a split model with the least room left; or None
+    when there is no basis to project (no boot table and no measured
+    batch, probe failure): the gate must admit then. A
     fresh model prices from the boot table's rates until the first batch
     is measured.
     ``candidates`` are pending-queue tuples (uid, prompt, max_tokens, ...).
     """
+    from gmlx.cluster.memory import bound as cluster_bound
     from gmlx.device import metal_value
-    from gmlx.gen.prefill_decay import headroom_bytes, score_transient_bytes
+    from gmlx.gen.prefill_decay import (cluster_split_of, score_transient_bytes,
+                                        split_headroom_bytes)
 
     update_kv_rates(gen)
     rates = getattr(gen, "_kq_admit_kv_rates", None)
-    if not rates:
+    state_only = bool(getattr(gen, "_kq_admit_state_only", False))
+    if not rates and not state_only:
         from .capacity import boot_kv_rates
 
         rates = boot_kv_rates(getattr(gen, "model", None))
-    if not rates:
+    if not rates and not state_only:
         return None
-    head = headroom_bytes()
+    rates = rates or {}
+    head = split_headroom_bytes()
     if head is None:
         return None
     cand_tokens = []
@@ -670,10 +754,18 @@ def project_admission(gen, candidates):
     # Self-consistency: the rate model evaluated at the live batch must
     # reproduce the measured bytes. A model that overstates the present
     # overstates the future by the same factor; rescale and say so.
+    from .mem_preflight import FixedRows, StepTokens
+
     model_now = getattr(gen, "_kq_admit_spec_row_const", 0.0) * rows
     for k in rates.values():
-        capped = live_depth if k["window"] is None else min(
-            live_depth, _round_block(k["window"]))
+        w = k["window"]
+        if isinstance(w, FixedRows):
+            capped = int(w) if live_depth > 0 or rows > 0 else 0
+        elif isinstance(w, StepTokens):
+            step = int(w)
+            capped = -(-live_depth // step) * step if live_depth > 0 else 0
+        else:
+            capped = live_depth if w is None else min(live_depth, _round_block(w))
         model_now += k["rate"] * rows * capped
     scale = 1.0
     measured = live_bytes + shared
@@ -686,10 +778,11 @@ def project_admission(gen, candidates):
             "[admit] projection rescaled x%.3f: model %.1f GB vs measured"
             " %.1f GB", scale, model_now / 1e9, measured / 1e9)
     kv_new = max(0.0, kv_total - live_bytes)
-    transient = score_transient_bytes(
-        gen.model, getattr(gen._generation_batch, "prompt_cache", None),
-        max(cand_tokens), prefill_rows=len(cand_tokens),
-        base_step=getattr(gen, "prefill_step_size", None))
+    with cluster_bound(cluster_split_of(getattr(gen, "model", None))):
+        transient = score_transient_bytes(
+            gen.model, getattr(gen._generation_batch, "prompt_cache", None),
+            max(cand_tokens), prefill_rows=len(cand_tokens),
+            base_step=getattr(gen, "prefill_step_size", None))
     try:
         ws = float(metal_value("max_recommended_working_set_size"))
     except Exception:
@@ -703,11 +796,27 @@ def project_admission(gen, candidates):
     # pending (or its prompt batch is in flight) the declared next-tick
     # peak includes this projection, without re-walking anything. The
     # candidates' uids tie it to that join.
-    import time
-
     gen._kq_admit_last_projection = (time.perf_counter(), projected,
                                      tuple(c[0] for c in candidates))
-    return projected, head, parts
+    head, peer = split_admission(getattr(gen, "model", None), kv_new,
+                                 transient, head, width=width, tokens=tokens,
+                                 live_rows=rows, live_depth=live_depth)
+    out = Projection((projected, head, parts))
+    if peer is not None:
+        theirs, room, node, kv = peer
+        peer_t = max(0.0, theirs - kv)
+        out.peer = (theirs, room, f"kv {kv / 1e9:.1f} + transient"
+                    f" {peer_t / 1e9:.1f} on {node}")
+    return out
+
+
+class Projection(tuple):
+    """``(projected, headroom, parts)`` of a join on this Mac. ``peer`` is
+    the same triple for the follower of a split model with the least room
+    left, or None: a follower holds no reserve of this Mac's, so its parts
+    are its share of the new KV and the transient."""
+
+    peer = None
 
 
 def admission_slack_bytes(gen, n_candidates: int) -> float:
@@ -715,13 +824,20 @@ def admission_slack_bytes(gen, n_candidates: int) -> float:
     more block of KV for every row of the joined batch, at the rates the
     projection prices with. The rows decoding grow by less than that
     before the join lands."""
+    from .mem_preflight import FixedRows
+
     rates = getattr(gen, "_kq_admit_kv_rates", None)
-    if not rates:
+    state_only = bool(getattr(gen, "_kq_admit_state_only", False))
+    if not rates and not state_only:
         from .capacity import boot_kv_rates
 
         rates = boot_kv_rates(getattr(gen, "model", None))
     width = batch_rows(gen) + n_candidates
-    return sum(k["rate"] for k in (rates or {}).values()) * width * _STEP_BLOCK
+    per_token = sum(
+        k["rate"] for k in (rates or {}).values()
+        if not isinstance(k.get("window"), FixedRows)
+    )
+    return per_token * width * _STEP_BLOCK
 
 
 def apply_cache_limit(cfg) -> None:

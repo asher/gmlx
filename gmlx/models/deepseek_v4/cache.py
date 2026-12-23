@@ -67,6 +67,23 @@ def pool_arrays(pooled):
     return pooled
 
 
+def dense_pool_keys(cache, pooled):
+    """The keys a kernel that needs dense batch rows reads for ``pooled``.
+
+    A batch pool narrowed after a row left is the first columns of its
+    buffer, and a kernel that steps batches by the pool's width copies
+    such a slice whole on every call. For a batch of two or more rows this
+    returns the dense buffer when it is wider than ``pooled``; the caller
+    scores it and slices the scores back to ``pooled``'s width. Anything
+    else returns ``pooled``."""
+    buf = getattr(cache, "buffer", None)
+    if (buf is None or not isinstance(pooled, mx.array) or pooled.ndim != 3
+            or pooled.shape[0] < 2 or buf.shape[0] != pooled.shape[0]
+            or buf.shape[1] <= pooled.shape[1]):
+        return pooled
+    return buf
+
+
 class DS4PoolingCache(_BaseCache):
     """Cache for pooled (compressed) KV tokens with a remainder buffer.
 
@@ -725,9 +742,11 @@ class DS4BatchPoolingCache(_BaseCache):
 
     ``pooled`` [B, P, D] is as wide as the longest row's pools. Its buffer
     grows in steps of ``grow_step`` pools (1: to the width, a copy of the
-    whole buffer each time the longest row completes a pool); past 1,
-    ``buffer`` is the dense buffer of which ``pooled`` is the first P
-    columns, for a reader that takes the columns past P as hidden."""
+    whole buffer each time the longest row completes a pool past the
+    buffer's columns). ``buffer`` is the dense buffer of which ``pooled``
+    is the first P columns, for a reader that takes the columns past P as
+    hidden. A rollback or a filter narrows ``pooled`` and keeps the
+    buffer's columns."""
 
     grow_step = 1
 
@@ -781,6 +800,7 @@ class DS4BatchPoolingCache(_BaseCache):
     def pooled(self, v):
         self._buf = v
         self._n = 0 if v is None else v.shape[1]
+        self._high_n = self._n
 
     @property
     def buffer(self):
@@ -999,7 +1019,11 @@ class DS4BatchPoolingCache(_BaseCache):
                 return mx.zeros((B, 0, D), dtype=px.dtype)
             return self.pooled
 
-        max_pool = max(self._pool_lengths) + max_new
+        # The widest row after this update, not the widest row before it
+        # plus the most any row added: a shorter row completing a window
+        # must not open an empty column past every row's pools.
+        max_pool = max(pl + max(nc, 0)
+                       for pl, nc in zip(self._pool_lengths, new_counts))
         step = max(1, int(self.grow_step))
         cap = -(-max_pool // step) * step
 
@@ -1018,7 +1042,8 @@ class DS4BatchPoolingCache(_BaseCache):
                 self._pool_lengths[i] = pl + nc
 
         self._buf = buf
-        self._n = max(self._n, max_pool)
+        self._n = max_pool
+        self._high_n = max(self._high_n, max_pool)
         return self.pooled
 
     def make_mask(self, L: int = 1, offset=0):
@@ -1026,6 +1051,8 @@ class DS4BatchPoolingCache(_BaseCache):
             return None
 
         B, P, _ = self.pooled.shape
+        if L == 1 and all(pl == P for pl in self._pool_lengths):
+            return None
         pool_lengths = mx.array(self._pool_lengths)
 
         # Length based mask
@@ -1034,8 +1061,6 @@ class DS4BatchPoolingCache(_BaseCache):
 
         # Decode so no need for causal masking
         if L == 1:
-            if all(pl == P for pl in self._pool_lengths):
-                return None
             return valid
 
         # Prompt so we need to combine with causal. Clamp negative left-pad
@@ -1187,7 +1212,7 @@ class DS4BatchPoolingCache(_BaseCache):
             self.buf_gate = buf_gate
             self._prev_kv = prev_kv
             self._prev_gate = prev_gate
-            self._n = max(self._pool_lengths) if self._pool_lengths else 0
+            self._fit_width()
             return ns
 
         if ratio == 2 and not self.lookback:
@@ -1256,14 +1281,13 @@ class DS4BatchPoolingCache(_BaseCache):
                 self.buf_gate = mx.zeros_like(buf_gate)
             self._prev_kv = prev_kv
             self._prev_gate = prev_gate
-            self._n = max(self._pool_lengths) if self._pool_lengths else 0
+            self._fit_width()
             return ns
 
         new_buf_kv = mx.zeros_like(buf_kv)
         new_buf_gate = mx.zeros_like(buf_gate)
         new_prev_kv = None if prev_kv is None else mx.array(prev_kv)
         new_prev_gate = None if prev_gate is None else mx.array(prev_gate)
-
         for i in range(B):
             r = self.remainder[i]
             s = min(self._pad_left[i], kv.shape[1])
@@ -1306,18 +1330,26 @@ class DS4BatchPoolingCache(_BaseCache):
                 new_buf_gate[i, :new_rem] = seq_gate[0, -new_rem:]
             self.remainder[i] = new_rem
             self._processed[i] += k
-
         self.buf_kv = new_buf_kv
         self.buf_gate = new_buf_gate
         self._prev_kv = new_prev_kv
         self._prev_gate = new_prev_gate
-        self._n = max(self._pool_lengths) if self._pool_lengths else 0
+        self._fit_width()
         return ns
 
     def trim(self, n):
         if not self.remainder:
             return 0
         return self.trim_rows([int(n)] * len(self.remainder))[0]
+
+    def _fit_width(self):
+        # pooled is as wide as the widest row present. The columns past it
+        # stay in the buffer: a trim replay moves watermarks over them.
+        P = max(self._pool_lengths, default=0)
+        if P == 0:
+            self.pooled = None
+        elif self._buf is not None:
+            self._n = min(P, self._buf.shape[1])
 
     def size(self):
         return 0 if self.pooled is None else self.pooled.shape[1]
@@ -1343,16 +1375,23 @@ class DS4BatchPoolingCache(_BaseCache):
         if self.buf_kv is not None:
             self.buf_kv = self.buf_kv[batch_indices]
             self.buf_gate = self.buf_gate[batch_indices]
-        if self.pooled is not None:
-            self.pooled = self.pooled[batch_indices]
-        else:
-            self.pooled = None
+        self._pool_lengths = [self._pool_lengths[i] for i in idx_list]
+        if self._buf is not None:
+            # Narrow to the widest row left: a departed row's columns would
+            # keep every row on the masked route and steer the dense or
+            # top-k choice for the rest of the batch. The buffer keeps its
+            # columns, so the rows left grow into them without a copy.
+            P = max(self._pool_lengths, default=0)
+            if P > 0:
+                self._buf = self._buf[batch_indices]
+                self._n = min(P, self._buf.shape[1])
+            else:
+                self.pooled = None
         if self._prev_kv is not None:
             self._prev_kv = self._prev_kv[batch_indices]
             self._prev_gate = self._prev_gate[batch_indices]
 
         self.remainder = [self.remainder[i] for i in idx_list]
-        self._pool_lengths = [self._pool_lengths[i] for i in idx_list]
         self._lengths = [self._lengths[i] for i in idx_list]
         self._processed = [self._processed[i] for i in idx_list]
         self._left_padding = [self._left_padding[i] for i in idx_list]
@@ -1593,7 +1632,7 @@ class DS4BatchPoolingCache(_BaseCache):
     def admit_bytes(self):
         """Accounting for the serve admission rate model: ``(per_token,
         depth, row_bytes)`` in raw tokens summed over batch rows."""
-        plen = max(self._n, max(self._pool_lengths, default=0))
+        plen = max(self._high_n, self._n, max(self._pool_lengths, default=0))
         return _pool_admit_bytes(self, self._buf, plen, self.ratio)
 
 

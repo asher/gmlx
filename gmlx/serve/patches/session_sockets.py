@@ -56,6 +56,7 @@ from gmlx.safe_path import read_json_object
 from gmlx.serve.session_paths import (ID_BYTES, SESSION_CONNECTIONS_MAX, SOCKET_NAME,
                                       SOCKET_NAME_LEN, SOCKET_PATH_MAX, owned_folder,
                                       socket_folders)
+from gmlx.upstream.patching import link
 
 from ._common import SESSION_BODY_KEY, SESSION_SCOPE_KEY, _error_content, _remove_routes
 
@@ -827,4 +828,4 @@ def prepare_session_sockets(host: str, port) -> None:
                 stop_sessions()
                 clear_session_sockets(host, port)
 
-    app.router.lifespan_context = lifespan
+    app.router.lifespan_context = link(lifespan, original)

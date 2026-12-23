@@ -136,6 +136,7 @@ sections and fields.
 | `rates` | Decode rate now, means over recent requests, and the lifetime mean. |
 | `images` | OpenAI image route job counts (done, failed, cancelled, active) and median times. Excludes [step route](internals/image-steps.md) work. |
 | `videos` | Jobs of `POST /v1/videos` done, failed and cancelled, queued and running, the queue's bound and the median seconds per clip. A restart's failed jobs count. |
+| `cluster` | While [cluster](cluster-tuning.md#watch-a-split) runs: listener, splits with hop stage times, and segments held for peers. |
 
 In a request row, `cache.tier` is where its prefix hit in the
 [prompt cache](prompt-cache.md): `exact`, `block`, `ckpt`, `anchor` or

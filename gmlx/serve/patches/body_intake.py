@@ -107,7 +107,9 @@ def _mib(n: int, up: bool = False) -> str:
 def _pool_free() -> int | None:
     """The bytes free beside what the pool holds and the uploads admitted,
     from its figures with no lock, or None with no budget to price by
-    (no pool, no working budget, or GMLX_OVERCOMMIT set)."""
+    (no pool, no working budget, or GMLX_OVERCOMMIT set). The landed
+    snapshots other Macs keep here count as free: they are the first
+    bytes any room check takes, a body's too (:func:`_snapshot_room`)."""
     from ..capacity import overcommit
 
     if overcommit():
@@ -120,14 +122,42 @@ def _pool_free() -> int | None:
     f = pool.figures
     if not f.budget:
         return None
-    return max(0, f.budget - f.resident - f.incoming)
+    return max(0, f.budget - f.resident + f.snapshots_ready - f.incoming)
+
+
+def _snapshot_room(total: int) -> bool:
+    """Bodies of ``total`` bytes held that reach into the room of the
+    landed peer snapshots, which :func:`_pool_free` counts as free, take
+    those snapshots, all or none (the pool's ``take_body_room``). False,
+    with nothing taken, when they cannot make it; True with no pool or
+    none needed."""
+    from ._common import _get_pool
+
+    pool = _get_pool()
+    f = getattr(pool, "figures", None)
+    if f is None or not f.budget or not f.snapshots_ready:
+        return True
+    if total <= f.budget - f.resident - f.incoming:
+        return True
+    return pool.take_body_room(total, "for request bodies")
 
 
 # The bytes the request bodies being read hold in RAM, each counted by its
-# BodyHold. The intake's own count, under its own lock: the pool never
-# sees it.
+# BodyHold. The intake's own count, under its own lock. The pool sees it
+# only as the room a peer snapshot books beside (:func:`_tell_pool`).
 _HELD_LOCK = threading.Lock()
 _held = 0
+
+
+def _tell_pool(total: int) -> None:
+    """Under _HELD_LOCK: tell the pool the bodies hold ``total`` bytes, so
+    a snapshot a peer stores here books beside them. Told before a body
+    takes room and again as bodies drop."""
+    from ._common import _get_pool
+
+    note = getattr(_get_pool(), "note_body_bytes", None)
+    if note is not None:
+        note(total)
 
 
 def held_bytes() -> int:
@@ -158,20 +188,33 @@ class BodyHold:
     def admit(self, need: int, free: int, over, add: int | None = None):
         """Count ``add`` more bytes, by default up to ``need``, when
         ``need``, what the body holds at its peak, fits ``free``, the
-        pool's figure, beside what the other bodies hold. Raises
-        ``over()``, its 413, when it does not fit alone, and a 503 when it
-        fits once the others are read."""
+        pool's figure, beside what the other bodies hold. Bodies that
+        reach into the room of the landed peer snapshots take them first.
+        Raises ``over()``, its 413, when it does not fit alone, and a 503
+        when it fits once the others are read, or the snapshots it counted
+        are gone."""
         global _held
+        busy = False
         with _HELD_LOCK:
             others = _held - self.n
             if need <= free - others:
                 add = max(0, need - self.n) if add is None else add
-                _held += add
-                self.n += add
-                return
-        if need > free:
-            raise over()
-        raise _busy(need, free, others)
+                _tell_pool(_held + add)
+                try:
+                    ok = _snapshot_room(_held + add)
+                except BaseException:
+                    _tell_pool(_held)
+                    raise
+                if ok:
+                    _held += add
+                    self.n += add
+                    return
+                _tell_pool(_held)
+                # Release _HELD_LOCK before _busy() calls readiness() -> pool._lock.
+                busy = True
+        if busy or need <= free:
+            raise _busy(need, free, others)
+        raise over()
 
     def _turn(self) -> None:
         with _HELD_LOCK:
@@ -194,6 +237,7 @@ class BodyHold:
         if self._ended and not self._turns:
             _held -= self.n
             self.n = 0
+            _tell_pool(_held)
 
 
 def free_beside(hold: BodyHold) -> int | None:

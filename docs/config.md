@@ -22,6 +22,7 @@ requests, `gmlx run` and `gmlx chat`.
 - [Voice](#voice)
 - [Assistant](#assistant)
 - [Launch](#launch)
+- [Cluster](#cluster)
 - [Chat themes](#chat-themes)
 - [Changing the file](#changing-the-file)
 - [Flags and environment variables](#flags-and-environment-variables)
@@ -107,6 +108,7 @@ Every block is optional. A server needs models, from `models` or from a
 | [`talk`](#voice) | The voice client's model, voice, wake phrase and listening thresholds |
 | [`assistant`](#assistant) | Tool servers and long-term memory of the built-in assistant |
 | [`launch`](#launch) | How `gmlx launch` runs clients in containers |
+| [`cluster`](#cluster) | This Mac's part in a cluster of Macs that split one model |
 | [`theme`, `themes`](#chat-themes) | Colors of the terminal chat |
 
 A key is named by its full path, such as `server.port`. `models.*.pin`
@@ -142,6 +144,7 @@ keeps running. `gmlx sync-models` removes such entries.
 | <a id="modelsoverrides"></a>`overrides` | none | Settings that win over every profile, for this model only. Takes every profile key except `extends`. |
 | <a id="modelsfamily"></a>`family` | detected | The [family defaults](family-defaults.md) to start from. Set it only when detection picks the wrong family. |
 | <a id="modelsmmproj"></a>`mmproj` | none | Vision or audio projector GGUF that makes the model [multimodal](vlm.md) |
+| <a id="modelsmmproj_paired"></a>`mmproj_paired` | `false` | A scan or pull paired the `mmproj` (written only with a peer). [`cluster: always`](#modelscluster) splits without it unless its family splits with vision. |
 | <a id="modelsasr"></a>`asr` | found beside the model | Speech companion GGUF for a model that reads audio through one, such as [Granite Switch](granite-switch.md). `false` pairs none. |
 | <a id="modelsspeculative"></a>`speculative` | `false` | Speculative decoding with the GGUF's MTP head, or with `draft_gguf`. On a MoE, `auto` loads the drafter only when the experts fit in memory beside it. |
 | <a id="modelsdraft_gguf"></a>`draft_gguf` | none | A separate [drafter](glossary.md#drafter) GGUF. Setting it turns on `speculative`. |
@@ -154,6 +157,7 @@ keeps running. `gmlx sync-models` removes such entries.
 | <a id="modelspin"></a>`pin` | `false` | Load at start and stay loaded. Only `POST /unload` unloads a pinned model. |
 | <a id="modelsttl_s"></a>`ttl_s` | `server.defaults.ttl_s` | Seconds without a request before the model unloads. `null` or `0` turns off the timeout. |
 | <a id="modelsstream"></a>`stream` | none | Run a model larger than memory. `experts` streams the routed experts from disk, `cpu` runs the whole model on the CPU. |
+| <a id="modelscluster"></a>`cluster` | `auto` | Split the model across [paired Macs](#cluster): `auto`, `never`, `always`, or a mapping that also sets the Macs and the cuts |
 | <a id="modelstables"></a>`tables` | `auto` | Where lookup tables such as engram live: `memory`, `disk` or `auto`, as the paragraph under this table describes. |
 
 `tables: memory` keeps a model's lookup tables in RAM whenever the full
@@ -1053,6 +1057,82 @@ the client keys `image`, `build`, `seed` and `assistants`. The table lists
 [what the agent gets](launch-agents.md#what-the-agent-gets) and
 [a browser interface](launch-agents.md#a-browser-interface).
 
+## Cluster
+
+The `cluster` block sets this Mac's part in an experimental cluster: Macs joined by a
+Thunderbolt cable and paired with `gmlx cluster pair`, which split the
+layers of a model too big for one of them. [Clusters](cluster.md) is the
+guide. A Mac with no peer paired does not start the cluster unless
+`cluster.enabled` is true, though invalid values still fail config load.
+Every key has a default, so most setups leave it out.
+
+```yaml
+cluster:
+  name: studio
+  port: 8790
+  bind: thunderbolt
+  timeout_s: 60
+models:
+  big:
+    path: Big-Model-Q4_K_M.gguf
+    cluster:
+      split: always
+      nodes: [studio, laptop]
+      cuts: [40]
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| <a id="clusterenabled"></a>`enabled` | on when a Mac is paired | Run the cluster port in this process. `false` keeps a paired Mac out of every cluster. Turning a running cluster off takes a restart. |
+| <a id="clustername"></a>`name` | the computer name | This Mac's name in `gmlx cluster status` on the other Macs, in lowercase letters, digits and dashes |
+| <a id="clusterport"></a>`port` | `8790` | TCP port of the cluster link. When another process holds it, the cluster is off in this one, with one log line. |
+| <a id="clusterbind"></a>`bind` | `thunderbolt` | Where the port listens: `thunderbolt` for the Thunderbolt bridge, `loopback`, an interface name such as `en0`, or one address. Loopback is always bound as well. |
+| <a id="clusterdiscover"></a>`discover` | `true` | Offer this Mac on the Thunderbolt bridge while `gmlx cluster pair` waits, so the other Mac finds it without an address, and while the server's cluster runs |
+| <a id="clustertransport"></a>`transport` | `tcp` | How tensors cross the cable. `tcp` is the only one so far. |
+| <a id="clusterpeers"></a>`peers` | none | Settings of each paired Mac, under the name `gmlx cluster status` lists: `transport`, how this Mac reaches that one, over `transport` above |
+| <a id="clustercoordinate"></a>`coordinate` | `auto` | `never`: this Mac splits no model of its own and loads each one as it does without a cluster; it still holds layers for other Macs |
+| <a id="clustersplit"></a>`split` | `auto` | The default of every model's `cluster` key |
+| <a id="clusteroptimize"></a>`optimize` | `balanced` | What a split model's cuts favor, from its profile's times: `decode` for the fastest tokens, `prefill` for the fastest prompts, `balanced` for both |
+| <a id="clusterprefill_weight"></a>`prefill_weight` | `0.5` | The share of prompt time in `balanced`, from `0`, as `decode`, to `1`, as `prefill` |
+| <a id="clusterlearn"></a>`learn` | `true` | Save a split's measured times to its profile when the split closes. `false` keeps each profile as it is ([Tune a split](cluster-tuning.md#tune-a-split)). |
+| <a id="clusterreserve_gb"></a>`reserve_gb` | `0` | Memory this Mac keeps back from what it offers to the other Macs |
+| <a id="clustertimeout_s"></a>`timeout_s` | `60` | Seconds a cache request may take, and seconds without progress before a model load or file transfer fails. Above `2`. |
+| <a id="clusterforward_timeout_s"></a>`forward_timeout_s` | `300` | Most seconds one forward pass on another Mac may take |
+| <a id="clusterload_queue_timeout_s"></a>`load_queue_timeout_s` | `600` | Most seconds a model load waits in another Mac's queue before it starts, summed over each time it waits |
+| <a id="clusterload_timeout_s"></a>`load_timeout_s` | `3600` | Most seconds one model load or file transfer to another Mac may take, however it progresses |
+| <a id="clusterdrain_wait_s"></a>`drain_wait_s` | `120` | Seconds a load on this Mac waits for a busy part of another Mac's model to finish and free its memory |
+| <a id="clusterrehome_idle_s"></a>`rehome_idle_s` | `300` | Seconds a split model sits idle before it loads whole on this Mac once it fits here again. `0` keeps it split. |
+| <a id="clusterpush_dir"></a>`push_dir` | the first `server.model_dirs` folder | Folder that receives the GGUFs another Mac sends |
+| <a id="clusterpush_reserve_gb"></a>`push_reserve_gb` | `20` | Free disk space, in GB, that a received file must leave |
+
+The keys in seconds and GB take a finite number of at least `0`. The
+`timeout_s` keys take a finite number above `0`, and `cluster.timeout_s`
+takes one above `2`. A value such as `.inf` or `.nan` fails the config
+load, on a Mac with no peer paired too.
+
+`bind` never takes a wildcard such as `0.0.0.0`, `::` or an empty value,
+which would listen on every network of the Mac. The port's addresses are
+read when it opens, so an address the bridge gets later, as when the
+cable is plugged in after the server starts, is listened on after a
+restart.
+
+A model's `cluster` key takes `auto`, `never` or `always`, or a mapping
+of these keys:
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| <a id="modelsclustersplit"></a>`split` | `cluster.split` | `auto` splits only a model that does not fit this Mac, `never` keeps it on this Mac, `always` splits it or fails to load |
+| <a id="modelsclusternodes"></a>`nodes` | the plan's | The Macs to use in layer order, by name: this Mac at any position and at least one paired Mac. One name alone is refused. |
+| <a id="modelsclustercuts"></a>`cuts` | the plan's | The layer each Mac after the first starts at, in rising order |
+| <a id="modelsclusterctx"></a>`ctx` | the model's context | Target context length the plan aims to reserve KV for (not a refusal limit when weights fit) |
+| <a id="modelsclusterwidth"></a>`width` | `1` | Requests at once the plan reserves KV for |
+| <a id="modelsclusteroptimize"></a>`optimize` | `cluster.optimize` | What this model's cuts favor: `decode`, `prefill` or `balanced` |
+| <a id="modelsclusterprefill_weight"></a>`prefill_weight` | `cluster.prefill_weight` | The share of prompt time in `balanced` for this model |
+
+`cluster: false` means `never`. `nodes` and `cuts` under `split: never`
+are an error, and with both set there is one cut fewer than nodes. When
+`cluster.name` is set, that name must appear in `nodes`, at any position.
+
 ## Chat themes
 
 The `theme` and `themes` keys set the colors of [`gmlx chat`](chat.md).
@@ -1108,9 +1188,10 @@ These commands keep your comments and formatting. Pass `--no-reload` to
 ## Flags and environment variables
 
 Some settings also have a `gmlx serve` flag or an environment variable.
-The flag wins, then the key in the file, then the variable. Two variables
-win over the file: `GMLX_CACHE_LIMIT_GB` over `server.cache_limit_gb`, and
-`GMLX_MTP_WIDTH_CAP` over each model's `speculative_width_cap`. For
+The flag wins, then the key in the file, then the variable. Three variables
+win over the file: `GMLX_CACHE_LIMIT_GB` over `server.cache_limit_gb`,
+`GMLX_MTP_WIDTH_CAP` over each model's `speculative_width_cap`, and
+`GMLX_CLUSTER=0` over `cluster.enabled`. For
 `typical_accept`, a model's own `typical_accept` key overrides `gmlx serve
 --typical-accept`, while the flag overrides `server.typical_accept` and
 `GMLX_SPEC_TYPICAL_ACCEPT`. The flags are in the

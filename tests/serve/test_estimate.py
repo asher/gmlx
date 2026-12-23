@@ -557,6 +557,9 @@ class _HoldPool:
     def busy_paths(self):
         return []
 
+    def busy_segments(self):
+        return []
+
 
 def test_release_preload_holds_scoped_and_all():
     a, b = _Hold("/abs/a.gguf"), _Hold("/abs/b.gguf")

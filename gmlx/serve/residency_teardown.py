@@ -2,37 +2,111 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
+import threading
+import time
 
 from gmlx.stream.installs import streaming_owner as _streaming_owner
 
 from .residency_build import _clear_table_step
-from .residency_types import _Entry, _Scratch, _build_scratch, _log
+from .residency_types import (SEGMENT_KIND, _Entry, _Scratch, _build_scratch,
+                              _log)
 from .residency_workers import _holds_worker
+
+# How long the server's stop and the process's exit wait, together, for
+# the splits that still send their UNLOADs: one deadline, set by the first
+# of the two to wait, after which the links of the closes still sending
+# are hung up. It fits the cluster's share of gmlx serve stop's 15 s.
+CLOSE_WAIT_S = 2.0
+# How long a close whose links were hung up gets to end.
+_HUNG_UP_JOIN_S = 0.5
+# The threads of those closes and their splits, by the id of the split.
+_CLOSES: dict = {}
+_CLOSES_LOCK = threading.Lock()
+_AT_EXIT: list = []
+# The deadline the stop or the exit set and the closes in flight then, as
+# (deadline, ids). It holds only while one of those closes is in flight.
+_DEADLINE: list = []
 
 
 class _Teardown:
     """Teardown of the entries the pool took out, with no _lock held."""
 
+    def close_splits(self, timeout_s: float = CLOSE_WAIT_S, *,
+                     shutdown: bool = True) -> bool:
+        """At the server's stop: close every split the pool holds, so each
+        follower frees its layers at once, and wait up to ``timeout_s``
+        for those closes and any a teardown began (:func:`end_split_closes`);
+        False when one was still sending, and its links were hung up. A
+        closed split's entry drains: no request takes it, and it is torn
+        down once its last one ends. With ``shutdown=False``, leaves
+        ``_splits_closed`` unchanged so non-split requests keep serving."""
+        with self._lock:
+            if shutdown:
+                self._splits_closed = True
+            self._cancel_rehomes()
+            splits = []
+            for run in self._rehome_runs.values():
+                kept = run.kept
+                if kept is not None and not kept.taken:
+                    run.kept = None
+                    splits.append(kept)
+            for e in self._entries.values():
+                if e.split is None or e.split.closed:
+                    continue
+                splits.append(e.split)
+                if not e.draining:
+                    e.draining = True
+                    self._retire_if_drained(e)
+            if splits:
+                self._publish()
+        for split in splits:
+            close_split_soon(split)
+        return end_split_closes(timeout_s)
+
     def _teardown_all(self, torn: list, released: list) -> None:
         """Tear down the entries taken out of the pool, with no _lock held:
         every one is tried, and the first failure raises after. Each one's
         bytes leave the tearing count once its teardown ends, an image
-        entry's once its pipeline's release ends."""
+        entry's once its pipeline's release ends. An exit past the loop,
+        such as an interrupt, leaves the rest untried, and their waiters
+        wake all the same."""
         first = None
-        while torn:
-            entry = torn.pop(0)
-            try:
-                self._teardown(entry, released)
-            except Exception as e:  # noqa: BLE001 - raised after the rest
-                _log.warning("teardown of %s failed", entry.model_path,
-                             exc_info=True)
-                first = first or e
-            finally:
-                # An image entry's bytes went with its pipeline.
+        try:
+            while torn:
+                entry = torn.pop(0)
+                try:
+                    self._teardown(entry, released)
+                except Exception as e:  # noqa: BLE001 - raised after the rest
+                    _log.warning("teardown of %s failed", entry.model_path,
+                                 exc_info=True)
+                    first = first or e
+                finally:
+                    # An image entry's bytes went with its pipeline. A
+                    # draining entry's teardown, by any path, counts as a
+                    # release: the turns and loads that wait for its room
+                    # wake.
+                    with self._lock:
+                        n, entry.tearing = entry.tearing, 0
+                        if entry.kind == SEGMENT_KIND:
+                            self._seg_tearing = max(0, self._seg_tearing - n)
+                        self._torn(entry.kind if entry.is_image else None, n)
+                        if entry.draining:
+                            self._releases += 1
+                            self._idle.notify_all()
+        finally:
+            if torn:
                 with self._lock:
-                    n, entry.tearing = entry.tearing, 0
-                    self._torn(entry.kind if entry.is_image else None, n)
+                    for entry in torn:
+                        n, entry.tearing = entry.tearing, 0
+                        if entry.kind == SEGMENT_KIND:
+                            self._seg_tearing = max(0, self._seg_tearing - n)
+                        self._torn(entry.kind if entry.is_image else None, n)
+                        entry.gone.set()
+                    if any(e.draining for e in torn):
+                        self._releases += 1
+                        self._idle.notify_all()
         if first is not None:
             raise first
 
@@ -61,18 +135,25 @@ class _Teardown:
         ``released``, which the caller hands to :meth:`_release_images`
         once it drops ``_lock``: the release waits on its worker, and
         a collection there can finalize a hold whose release takes
-        ``_lock``. Called with no _lock held."""
-        self._hit("teardown")
-        if entry.is_image:
-            pipe, entry.pipeline = entry.pipeline, None
-            # The bytes it counts as tearing go with the pipeline.
-            item, entry.tearing = (entry.kind, pipe, entry.tearing), 0
-            if released is None:
-                self._release_images([item])
-            else:
-                released.append(item)
-            return
-        self._teardown_chat(entry)
+        ``_lock``. Called with no _lock held. ``gone`` is set however it
+        ends, so a caller that waits on it is never left waiting."""
+        try:
+            self._hit("teardown")
+            if entry.is_image:
+                pipe, entry.pipeline = entry.pipeline, None
+                # The bytes it counts as tearing go with the pipeline.
+                item, entry.tearing = (entry.kind, pipe, entry.tearing), 0
+                if released is None:
+                    self._release_images([item])
+                else:
+                    released.append(item)
+                return
+            if entry.kind == SEGMENT_KIND:
+                self._teardown_segment(entry)
+                return
+            self._teardown_chat(entry)
+        finally:
+            entry.gone.set()
 
     @contextlib.contextmanager
     def _teardown_window(self, released: list, which=None):
@@ -97,6 +178,12 @@ class _Teardown:
 
     def _teardown_chat(self, entry: _Entry):
         from . import bridge_vlm as _serving
+
+        split, entry.split = entry.split, None
+        if split is not None:
+            # Its UNLOADs go out on a thread of their own: a teardown holds
+            # the build lock, and a follower's reply never waits on it.
+            close_split_soon(split)
 
         # Drop any stashed in-memory MTP drafter for this path, or its weights
         # stay referenced after the model is gone.
@@ -209,3 +296,98 @@ class _Teardown:
         from .governor import drop_gone_throttles
 
         drop_gone_throttles()
+
+
+def _close_split(split) -> None:
+    """Unload a torn-down split's remote segments and close its links."""
+    try:
+        split.close()
+    except Exception:  # noqa: BLE001 - the thread's end
+        _log.warning("cluster: the remote segments of a split did not unload",
+                     exc_info=True)
+
+
+def close_split_soon(split) -> threading.Thread:
+    """Close ``split`` on a thread of its own, which the server's stop
+    and the process's exit wait for up to CLOSE_WAIT_S in all
+    (:func:`end_split_closes`): each follower then frees the layers at
+    once, as an UNLOAD asks, where a link that only drops leaves them for
+    the follower's keep time. A split already closing keeps its thread."""
+    key = id(split)
+
+    def run() -> None:
+        try:
+            _close_split(split)
+        finally:
+            with _CLOSES_LOCK:
+                _CLOSES.pop(key, None)
+                if not _CLOSES:
+                    _DEADLINE.clear()
+
+    with _CLOSES_LOCK:
+        got = _CLOSES.get(key)
+        if got is not None:
+            return got[0]
+        if not _AT_EXIT:
+            _AT_EXIT.append(atexit.register(end_split_closes))
+        t = threading.Thread(target=run, daemon=True, name="gmlx-split-close")
+        # Snapshot hops before starting t so Prepared.close() clearing self.hops
+        # cannot hide stuck links from end_split_closes() during shutdown.
+        hops = tuple(getattr(split, "hops", ()))
+        # Started under the lock: a wait never joins a thread not started.
+        _CLOSES[key] = (t, split, hops)
+        t.start()
+    return t
+
+
+def wait_split_closes(timeout_s: float = CLOSE_WAIT_S) -> bool:
+    """Wait up to ``timeout_s`` for the split closes in flight; False when
+    one is still sending."""
+    return _wait_until(time.monotonic() + timeout_s)
+
+
+def _wait_until(end: float) -> bool:
+    while True:
+        with _CLOSES_LOCK:
+            pending = [entry[0] for entry in _CLOSES.values()]
+        if not pending:
+            return True
+        left = end - time.monotonic()
+        if left <= 0:
+            return False
+        pending[0].join(left)
+
+
+def end_split_closes(timeout_s: float = CLOSE_WAIT_S) -> bool:
+    """At the server's stop and at the process's exit: wait for the split
+    closes in flight until one deadline, ``timeout_s`` from the first of
+    these calls, then hang up the links of the closes still sending, so
+    each ends at once and its follower frees the layers at its keep time.
+    A later call while one of them is still in flight waits only what is
+    left of that deadline. False when a close was still sending at the
+    deadline."""
+    with _CLOSES_LOCK:
+        if not _CLOSES:
+            _DEADLINE.clear()
+            return True
+        if not _DEADLINE or not (_DEADLINE[0][1] & _CLOSES.keys()):
+            # No deadline yet, or every close it was set for has ended: a
+            # close begun since gets a deadline of its own.
+            _DEADLINE[:] = [(time.monotonic() + timeout_s, set(_CLOSES))]
+        end = _DEADLINE[0][0]
+    if _wait_until(end):
+        return True
+    with _CLOSES_LOCK:
+        pending = list(_CLOSES.values())
+    for _t, split, hops in pending:
+        seen_hops: set = set()
+        for hop in (*hops, *getattr(split, "hops", ())):
+            if id(hop) in seen_hops:
+                continue
+            seen_hops.add(id(hop))
+            try:
+                hop.link.close("this Mac's server stops")
+            except Exception:  # noqa: BLE001 - the stop goes on
+                _log.debug("cluster: a split's link did not close", exc_info=True)
+    _wait_until(time.monotonic() + _HUNG_UP_JOIN_S)
+    return False

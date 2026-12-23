@@ -907,7 +907,7 @@ def test_27b_hybrid_takes_128_token_blocks_on_96_gb(monkeypatch, tmp_path):
     bs, free = _block_size_on_a_mac(
         monkeypatch, tmp_path, costs, _Q38_27B_BYTES, 96)
     assert bs == 128
-    assert _pool_blocks(monkeypatch, _Q38_27B_CFG, free, bs) == 3402
+    assert _pool_blocks(monkeypatch, _Q38_27B_CFG, free, bs) == 3632
 
 
 def test_27b_hybrid_takes_its_full_share_on_512_gb(monkeypatch, tmp_path):

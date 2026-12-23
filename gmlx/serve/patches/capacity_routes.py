@@ -97,7 +97,8 @@ def _any_model_has_headroom(width: int) -> bool:
         if pool is None:
             return False
         per = [int(e.get("in_flight", e.get("busy")) or 0)
-               for e in pool.stats().get("resident", [])]
+               for e in pool.stats().get("resident", [])
+               if e.get("kind") != "segment"]
         return bool(per) and any(x < width for x in per)
     except Exception:
         return False

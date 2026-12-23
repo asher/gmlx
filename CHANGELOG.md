@@ -8,6 +8,18 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Experimental cluster mode: split a GGUF across Thunderbolt-paired Macs
+  with `gmlx cluster` and `gmlx serve` (single-Mac loopback tested only).
+- Experimental cluster pairing: lets the menu bar app request Local Network
+  permission (macOS asks once more for microphone and notifications).
+- Experimental cluster vision: keeps vision for Qwen3-VL, Qwen3-Omni,
+  Kimi K2.5, MiniMax M3, Pixtral and Llava on the coordinating Mac.
+- Experimental cluster option `cluster.coordinate: never` keeps a Mac from
+  splitting its own models, while it still holds layers for the other Macs.
+- Experimental cluster re-home: reloads a temporarily split model whole
+  after `cluster.rehome_idle_s` (300 s) idle once it fits again.
+- Experimental cluster placement: either Mac can coordinate any allowed
+  layer range, and `cluster.ctx` is a target when weights fit.
 - `gmlx rl` and `gmlx.tune.rl.train_rl` run Dr.GRPO, GRPO, and DAPO LoRA
   training on resident GGUFs with memory preflight, Python and subprocess
   verifiers, checkpoints, and eval.
@@ -25,6 +37,20 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - NemoChonk streaming MoE disables fused segmented and mix gathers when expert
   stacks stream from CPU, and switches to segmented MoE matmul from 80 pairs.
 - GPU `min_p`-only sampling uses a fused Metal Gumbel sampler.
+
+### Fixed
+
+- Background `gmlx serve` now starts on python.org Python on macOS.
+- On macOS, menu bar and service prompts always name gmlx, never Python.
+  Re-run `gmlx service install` to update existing services.
+- `gmlx train` and `gmlx distill eval` run every layer of a Falcon-H1 model,
+  where they ran its first layer alone and trained or scored the wrong output.
+- A GGUF header whose counts or lengths run past the end of its file is refused
+  at once, where a scan walked it and held memory in step with the file's size.
+- DeepSeek-V4, V4.1 and GLM-5 Next requests batched with ones of other
+  lengths match their output alone, also after the longest finishes.
+- A GGUF header that claims more than 8 dimensions for a tensor is refused at
+  once, where the scan could run for hours.
 
 ## [0.5.14] - 2026-12-20
 

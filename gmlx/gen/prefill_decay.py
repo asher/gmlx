@@ -75,7 +75,10 @@ times the cap, above the most measured on MoE, dense and hybrid models,
 and halves the cap, down to BESIDE_FLOOR_MB, until it fits half this Mac's
 free working set less the score transient cap, so two prefills beside a
 decode, each with its own score transient, fit the room together. When
-none fits, the prefill takes its own prefill caps. The room leaves out the
+none fits, the prefill takes its own prefill caps. It reads this Mac's
+headroom, never a split's floor, for the score transient cap too: the
+caps size the buffers of a thread here, and the thread of a segment on
+a follower prices its own Mac's room. The room leaves out the
 held tables and the open build credit the headroom counts: nothing drops
 them before a step spends it. Under the wired cap, where the headroom
 counts MLX's buffer cache as used, the pricing reads the cache as room: a
@@ -86,6 +89,10 @@ Knobs:
     GMLX_PREFILL_SCORE_CAP_GB   transient cap (default 5% of the GPU
                                     working set, floor 2 GB)
     GMLX_PREFILL_MIN_STEP       decay floor, both terms (default 256)
+    GMLX_PREFILL_WAIT_S         seconds to wait at GMLX_PREFILL_MIN_STEP for
+                                    other work to free memory when headroom
+                                    under the macOS limit is zero or below
+                                    (default 2, clamped to 0..60)
     GMLX_PREFILL_TICK_MS        chunk wall-clock budget under live decode
                                     (default 500; 0 disables the tick term)
     GMLX_PREFILL_SCORE_PROFILE=0  ignore arch score profiles (dense model
@@ -108,12 +115,17 @@ Knobs:
 
 from __future__ import annotations
 
+import math
 import os
 import threading
+import time
 from typing import Callable, NamedTuple, Optional
 
 import mlx.core as mx
 
+from gmlx.cluster.memory import bound as cluster_bound
+from gmlx.cluster.memory import floor as cluster_floor
+from gmlx.cluster.memory import split_of as cluster_split_of
 from gmlx.device import cpu_default_device, metal_value
 from gmlx.envflags import env_bool, env_float, env_int
 from gmlx.upstream.patching import link
@@ -272,7 +284,8 @@ def fused_mask_bytes(rows: int) -> int:
 def declared_transient_bytes(decl: TransientDeclaration | None, heads: int,
                              kv_fp16: bool, ctx: int, rows: int,
                              cap: float | None, base: int, *,
-                             hold_at_cap: bool = False) -> float | None:
+                             hold_at_cap: bool = False,
+                             nax: bool | None = None) -> float | None:
     """The fused prefill transient at ``ctx`` tokens for a declared model
     type, or None when the declaration does not apply and the reader's own
     dense price stands: no declaration, a quantized or KVarN cache, a head
@@ -301,15 +314,18 @@ def declared_transient_bytes(decl: TransientDeclaration | None, heads: int,
             return None
         if cap is None:
             cap = _body_cap_bytes()
-        price = _transient_price(p, int(ctx), int(heads), int(base), cap)
+        eff_base = int(base)
+        if p.base_step and eff_base == _STOCK_BASE and "PREFILL_STEP_SIZE" not in os.environ:
+            eff_base = int(p.base_step)
+        price = _transient_price(p, int(ctx), int(heads), eff_base, cap)
         undecayed = (float(p.fixed_bytes) if p.fixed_bytes else
-                     p.heads * _live_rows(int(base), p.rows)
-                     * (int(ctx) + int(base)) * p.bytes_per_elem
+                     p.heads * _live_rows(eff_base, p.rows)
+                     * (int(ctx) + eff_base) * p.bytes_per_elem
                      / p.depth_divisor)
         if hold_at_cap and undecayed > cap:
             price = max(price, float(cap))
         return price
-    fused = fused_min_rows(decl.head_dim)
+    fused = fused_min_rows(decl.head_dim, nax=nax)
     if not fused:
         return None
     profile = ScoreTransientProfile(
@@ -355,7 +371,7 @@ def resolve_score_profile(model, prompt_cache) -> Optional[ScoreTransientProfile
         return None
 
 
-def fused_min_rows(head_dim: int) -> int:
+def fused_min_rows(head_dim: int, *, nax: bool | None = None) -> int:
     """Narrowest causal or array-masked prefill chunk of 16-bit activations
     that stock MLX runs through its fused attention kernel at this head dim
     on this GPU for any head count, where no [heads, step, S] score tensor
@@ -364,16 +380,17 @@ def fused_min_rows(head_dim: int) -> int:
     installed MLX on the GPU."""
     if head_dim in (64, 72, 80, 96, 128):
         return 9
-    if head_dim == 256 and _fused_256():
+    if head_dim == 256 and _fused_256(nax=nax):
         return 1024
     return 0
 
 
-def _fused_256() -> bool:
+def _fused_256(*, nax: bool | None = None) -> bool:
     # MLX 0.32.x runs head dim 256 fused at 1024+ rows only on NAX GPUs.
     if not env_bool("GMLX_PREFILL_FUSED_256", True):
         return False
-    return (0, 32, 3) <= _mlx_version() < (0, 33) and _nax_available()
+    has_nax = _nax_available() if nax is None else bool(nax)
+    return (0, 32, 3) <= _mlx_version() < (0, 33) and has_nax
 
 
 def _nax_available() -> bool:
@@ -451,7 +468,11 @@ def fused_attention_profile(model, prompt_cache):
         return None
     plain = _plain_kv_types()
     batch_rows = 0
+    local_caches = 0
     for c in caches:
+        if getattr(c, "cluster_remote", False):
+            continue
+        local_caches += 1
         # Recurrent ArraysCache subclasses hold no attention keys.
         if type(c) not in plain and not isinstance(c, ArraysCache):
             return None
@@ -460,6 +481,8 @@ def fused_attention_profile(model, prompt_cache):
         lp = getattr(c, "left_padding", None)
         if isinstance(lp, mx.array):
             batch_rows = max(batch_rows, int(lp.size))
+    if not local_caches:
+        return None
     return ScoreTransientProfile(
         heads=score_heads(model), bytes_per_elem=2,
         fused_min_step=max(rows),
@@ -587,7 +610,8 @@ def _body_cap_bytes(room: float | None = None) -> float:
     raised to min(half the live free working set, the cache limit) -- big
     boxes stop over-decaying, held transients stay recyclable. Without both
     conditions (or on probe failure) the legacy cap is returned unchanged.
-    The free working set is ``room`` when given, else ``_headroom_bytes``."""
+    The free working set is ``room`` when given, else the prefill caps'
+    (``_prefill_room``)."""
     env = _env_cap_bytes()
     if env is not None:
         return env
@@ -596,7 +620,7 @@ def _body_cap_bytes(room: float | None = None) -> float:
     if not cap_follows_headroom() or limit is None:
         return legacy
     if room is None:
-        room = _headroom_bytes()
+        room = _prefill_room()
     if room is None:
         return legacy
     cap = max(legacy, min(_HEADROOM_FRACTION * room, limit))
@@ -741,6 +765,7 @@ _UNTRACKED_WEIGHTS: dict[object, float] = {}
 _UNTRACKED_OWNERS: dict[object, set] = {}
 _UNTRACKED_LOCK = threading.Lock()
 _WEIGHTS_OWNER: object | None = None
+_THREAD_WEIGHTS_OWNER = threading.local()
 _HEADROOM_FRACTION = 0.5
 
 
@@ -754,9 +779,23 @@ def set_untracked_weights_owner(owner: object | None) -> None:
     _WEIGHTS_OWNER = owner
 
 
+def set_thread_untracked_weights_owner(owner: object | None) -> None:
+    """Open (or close, with None) a thread-local untracked-weights owner
+    window so loads on their own thread (follower segments, image/video
+    encoders) never collide with the global chat-build window."""
+    _THREAD_WEIGHTS_OWNER.owner = owner
+
+
+def thread_untracked_weights_owner() -> object | None:
+    """The thread-local untracked-weights owner of the current thread, or None
+    (without falling back to the global chat-build window)."""
+    return getattr(_THREAD_WEIGHTS_OWNER, "owner", None)
+
+
 def untracked_weights_owner() -> object | None:
     """The owner of the open ownership window, or None when none is open."""
-    return _WEIGHTS_OWNER
+    own = getattr(_THREAD_WEIGHTS_OWNER, "owner", None)
+    return own if own is not None else _WEIGHTS_OWNER
 
 
 def note_untracked_weights(nbytes: float, key: object = None) -> None:
@@ -771,10 +810,11 @@ def note_untracked_weights(nbytes: float, key: object = None) -> None:
     miniature."""
     if key is None:
         return
+    owner = untracked_weights_owner()
     with _UNTRACKED_LOCK:
         _UNTRACKED_WEIGHTS.setdefault(key, float(nbytes))
-        if _WEIGHTS_OWNER is not None:
-            _UNTRACKED_OWNERS.setdefault(key, set()).add(_WEIGHTS_OWNER)
+        if owner is not None:
+            _UNTRACKED_OWNERS.setdefault(key, set()).add(owner)
 
 
 def forget_untracked_weights(owner: object) -> None:
@@ -830,9 +870,86 @@ def untracked_weight_bytes() -> float:
         return sum(_UNTRACKED_WEIGHTS.values())
 
 
+def untracked_weight_bytes_excluding(owners) -> float:
+    """Total untracked weight bytes excluding keys owned solely by ``owners``,
+    computed in one lock hold so a concurrent segment load cannot be credited
+    without first being counted in the total."""
+    owner_set = set(owners) if owners else set()
+    if not owner_set:
+        return untracked_weight_bytes()
+    with _UNTRACKED_LOCK:
+        total = 0.0
+        for key, n in _UNTRACKED_WEIGHTS.items():
+            ks = _UNTRACKED_OWNERS.get(key)
+            if ks and ks <= owner_set:
+                continue
+            total += n
+        return total
+
+
 def untracked_weight_bytes_for(key: object) -> float:
     with _UNTRACKED_LOCK:
         return _UNTRACKED_WEIGHTS.get(key, 0.0)
+
+
+def untracked_weight_bytes_of(owner: object) -> tuple[float, float]:
+    """``(sole, held)`` for ``owner``: the bytes of the keys it alone
+    holds, which its teardown's forget takes out of the estimate, and the
+    bytes of every key attributed to it, shared ones included."""
+    return untracked_weight_bytes_of_owners((owner,))
+
+
+def untracked_weight_bytes_of_owners(owners) -> tuple[float, float]:
+    """``(sole, held)`` across ``owners``: the bytes of keys whose owners
+    are all inside ``owners`` (freed when every one of them tears down),
+    and the bytes of every key any of them holds."""
+    owner_set = set(owners)
+    if not owner_set:
+        return 0.0, 0.0
+    sole = held = 0.0
+    with _UNTRACKED_LOCK:
+        for key, ks in _UNTRACKED_OWNERS.items():
+            if ks & owner_set:
+                n = _UNTRACKED_WEIGHTS.get(key, 0.0)
+                held += n
+                if ks <= owner_set:
+                    sole += n
+    return sole, held
+
+
+def untracked_sheddable_groups(owners) -> list[tuple[frozenset, float]]:
+    """Connected owner groups inside ``owners`` that co-own at least one
+    untracked weight key whose entire owner set is inside ``owners`` (and
+    which has more than one owner). Each tuple is ``(group_owners, shared_bytes)``
+    counting only multi-owner keys fully covered by that group."""
+    owner_set = set(owners)
+    if len(owner_set) < 2:
+        return []
+    shared_keys: list[tuple[frozenset, float]] = []
+    with _UNTRACKED_LOCK:
+        for key, ks in _UNTRACKED_OWNERS.items():
+            if len(ks) > 1 and ks <= owner_set:
+                n = _UNTRACKED_WEIGHTS.get(key, 0.0)
+                if n > 0:
+                    shared_keys.append((frozenset(ks), float(n)))
+    if not shared_keys:
+        return []
+    # Merge overlapping co-owner sets into connected components so shedding a
+    # component frees all of its shared weight keys cleanly.
+    groups: list[tuple[set, float]] = []
+    for ks, n in shared_keys:
+        merged_owners = set(ks)
+        merged_bytes = n
+        keep: list[tuple[set, float]] = []
+        for g_owners, g_bytes in groups:
+            if g_owners & merged_owners:
+                merged_owners |= g_owners
+                merged_bytes += g_bytes
+            else:
+                keep.append((g_owners, g_bytes))
+        keep.append((merged_owners, merged_bytes))
+        groups = keep
+    return [(frozenset(g), b) for g, b in groups]
 
 
 # The untracked registry's mirror image: bytes mx.get_active_memory counts
@@ -866,8 +983,9 @@ def _note_streamed_locked(nbytes: float, key: object, source: str,
     _STREAMED_TRACKED.setdefault(key, {}).setdefault(source, float(nbytes))
     if cap is not None:
         _STREAMED_CAP[key] = max(_STREAMED_CAP.get(key, 0.0), float(cap))
-    if window and _WEIGHTS_OWNER is not None:
-        _UNTRACKED_OWNERS.setdefault(key, set()).add(_WEIGHTS_OWNER)
+    owner = untracked_weights_owner()
+    if window and owner is not None:
+        _UNTRACKED_OWNERS.setdefault(key, set()).add(owner)
 
 
 def credit_streamed(key: object, nbytes: float, tracked: float,
@@ -972,8 +1090,9 @@ def _build_owners_locked(key: object, window: bool = True) -> list:
     the key's owners and, unless ``window`` is False, the open window's
     owner."""
     owners: set[object] = set(_UNTRACKED_OWNERS.get(key, ()))
-    if window and _WEIGHTS_OWNER is not None:
-        owners.add(_WEIGHTS_OWNER)
+    owner = untracked_weights_owner()
+    if window and owner is not None:
+        owners.add(owner)
     return [o for o in owners if o in _BUILD_CREDIT]
 
 
@@ -1021,7 +1140,9 @@ def headroom_bytes(m: float | None = None) -> float | None:
     (``capacity.wired_cap_bytes``, ``m`` its margin), and the buffer
     cache counts as used. Sampled fresh per call, never memoized. The one
     shared accounting: the governor, the prefill caps, the serve memory
-    trace, the load gate and the admission gate all read this."""
+    trace, the load gate and the admission gate all read this. It is this
+    Mac's alone; the prefill caps and the admission projection read it
+    through :func:`split_headroom_bytes`."""
     from gmlx.serve.capacity import cap_applies, wired_cap_bytes
 
     try:
@@ -1048,6 +1169,21 @@ def headroom_bytes(m: float | None = None) -> float | None:
 
 
 _headroom_bytes = headroom_bytes
+
+
+def split_headroom_bytes(m: float | None = None) -> float | None:
+    """:func:`headroom_bytes`, or on the engine thread of a split model the
+    least of it and each follower's last reported headroom
+    (``gmlx.cluster.memory.floor``): a prefill chunk and a join run on every
+    Mac of the split. What the prefill caps and the admission projection
+    read; the governor sheds and evicts on this Mac and reads its own."""
+    return cluster_floor(headroom_bytes() if m is None else headroom_bytes(m))
+
+
+def _prefill_room() -> float | None:
+    """The prefill caps' headroom: :func:`split_headroom_bytes` of the
+    ``_headroom_bytes`` hook."""
+    return cluster_floor(_headroom_bytes())
 
 
 # What a prefill beside a decode holds over FINE, per MB of its buffer size
@@ -1145,9 +1281,17 @@ def score_transient_bytes(model, prompt_cache, depth: int,
         if not cpu_default_device():
             # A declared model type runs fused on the batch cache the
             # request will get, so the fused price is the price.
+            decl = transient_declaration(model)
+            # Keep a streamed model's adopted step instead of overriding it
+            # with the config declaration's in-RAM base step.
+            adopted = getattr(model, "_gmlx_adopted_prefill_step", None)
+            decl_base = _run_base(
+                model,
+                decl.profile if (decl is not None and not adopted) else None,
+                base_step, rows)
             declared = declared_transient_bytes(
-                transient_declaration(model), heads, runtime_kv_fp16(model),
-                depth, rows, None, _run_base(model, None, base_step, rows))
+                decl, heads, runtime_kv_fp16(model),
+                depth, rows, None, decl_base)
             if declared is not None:
                 return declared
         dense = _transient_price(
@@ -1196,8 +1340,11 @@ def _run_base(model, profile, base: int | None, rows: int = 1) -> int:
 
 def _transient_price(profile: ScoreTransientProfile | None, depth: int,
                      heads: int, base: int,
-                     cap: float | None = None) -> float:
-    """``cap`` is the body score cap, None for this Mac's."""
+                     cap: float | None = None,
+                     *, hold_at_cap: bool = False) -> float:
+    """``cap`` is the body score cap, None for this Mac's.
+    ``hold_at_cap`` keeps the price at ``cap`` once the undecayed base
+    crosses it, so context binary searches never see a drop."""
     if cap is None:
         cap = _body_cap_bytes()
     if profile is not None and profile.fixed_bytes:
@@ -1214,7 +1361,10 @@ def _transient_price(profile: ScoreTransientProfile | None, depth: int,
         return h * _live_rows(s, rows) * (depth + s) * bpe / div
 
     if profile is None or not profile.fused_min_step:
-        return scores(step)
+        price = scores(step)
+        if hold_at_cap and scores(base) > cap:
+            price = max(price, float(cap))
+        return price
     fused = profile.fused_min_step
     held = (float(profile.fused_mask_bytes * step * (depth + step))
             if step >= fused else scores(step))
@@ -1222,7 +1372,10 @@ def _transient_price(profile: ScoreTransientProfile | None, depth: int,
     # the cap, else at most the floor chunk.
     min_step = max(1, env_int("GMLX_PREFILL_MIN_STEP", 256))
     cut = min(scores(fused - 1), max(cap, scores(min_step)))
-    return max(held, cut)
+    price = max(held, cut)
+    if hold_at_cap and float(profile.fused_mask_bytes * base * (depth + base)) > cap:
+        price = max(price, float(cap))
+    return price
 
 
 def _seed_cap_bytes() -> float:
@@ -1238,7 +1391,7 @@ def _seed_cap_bytes() -> float:
             return max(0.1, float(env)) * 1e9
         except ValueError:
             pass
-    room = _headroom_bytes()
+    room = _prefill_room()
     if room is None:
         return _body_cap_bytes()
     return max(_body_cap_bytes(), _HEADROOM_FRACTION * room)
@@ -1334,7 +1487,7 @@ def moe_base_step(model, rows: int = 1) -> int | None:
             return None
     except Exception:
         return None
-    room = _headroom_bytes()
+    room = _prefill_room()
     if room is None or room < _MOE_WIDE_FLOOR_BYTES:
         return None
     return wide
@@ -1380,8 +1533,12 @@ def fit_cut(batch, n: int) -> int:
     profile = resolve_score_profile(model, cache)
     if profile is None or not profile.fused_min_step:
         return n
-    return decayed_step(n, kv_depth(cache), score_heads(model),
-                        profile=profile)
+    from gmlx.cluster.memory import bound as cluster_bound
+    from gmlx.cluster.memory import split_of as cluster_split_of
+
+    with cluster_bound(cluster_split_of(model)):
+        return decayed_step(n, kv_depth(cache), score_heads(model),
+                            profile=profile)
 
 
 def size_chunk(model, profile, base: int, depth: int, cols, cut,
@@ -1440,10 +1597,13 @@ def decayed_for_batch(batch) -> int | None:
     # when the last chunk and the last token run as one.
     cols = None if embeds is None else (
         lambda: embeds.shape[1] - (0 if _folds(batch) else 1))
-    step, run_base, ticked = size_chunk(
-        batch.model, profile, base, depth, cols,
-        lambda s: _cut_chunk(batch, s), prompt_rows(batch),
-        request=lambda b: batch_request_step(batch, b))
+    # A split model's chunk runs on every Mac of the split: its caps read
+    # the followers' headroom too.
+    with cluster_bound(cluster_split_of(batch.model)):
+        step, run_base, ticked = size_chunk(
+            batch.model, profile, base, depth, cols,
+            lambda s: _cut_chunk(batch, s), prompt_rows(batch),
+            request=lambda b: batch_request_step(batch, b))
     global _LAST_STEP
     _LAST_STEP = int(step or 0)
     if env_bool("GMLX_PREFILL_DECAY_LOG", False):
@@ -1465,20 +1625,313 @@ def decayed_for_batch(batch) -> int | None:
     return step
 
 
-def with_decayed_step(batch, fn):
+class PrefillMemoryError(RuntimeError):
+    """A prompt chunk cannot run within measured free memory even at
+    ``GMLX_PREFILL_MIN_STEP``. Carries ``_kq_prefill_fail`` so the tick
+    guard fails only that prompt's row(s) without disturbing other work."""
+
+    _kq_prefill_broken: list | None = None
+    _kq_prefill_fail: bool = False
+
+
+_PREFILL_WAIT_S = 2.0
+_PREFILL_POLL_S = 0.05
+_poll_sleep = time.sleep
+
+
+def _chunk_est_bytes(batch, step: int) -> float:
+    model = getattr(batch, "model", None)
+    cache = getattr(batch, "prompt_cache", None)
+    if model is None:
+        return 0.0
+    profile = resolve_score_profile(model, cache)
+    heads = score_heads(model)
+    depth = kv_depth(cache)
+    return float(_transient_price(profile, depth, heads, max(1, int(step))))
+
+
+def _chunk_peaks(batch) -> dict[int, float]:
+    peaks = getattr(batch, "_kq_chunk_peaks", None)
+    return peaks if isinstance(peaks, dict) else {}
+
+
+def _chunk_need_bytes(batch, step: int) -> tuple[float, bool]:
+    """``(bytes, measured)`` for a prompt chunk of ``step`` tokens. Uses only
+    a peak measured at ``step`` itself (never scaled up from a smaller chunk);
+    otherwise returns the score transient estimate."""
+    size = max(1, int(step))
+    peaks = _chunk_peaks(batch)
+    if size in peaks:
+        return float(peaks[size]), True
+    return _chunk_est_bytes(batch, size), False
+
+
+def _credit_pending(head: float | None, governor) -> float | None:
+    if head is None:
+        return None
+    try:
+        from gmlx.stream.table_hold import dropping
+
+        return head + dropping() + governor._shed_pending()
+    except Exception:
+        return head
+
+
+def _remaining_cols(batch, step: int) -> int:
+    embeds = getattr(batch, "_inputs_embeds", None)
+    if embeds is not None and getattr(embeds, "ndim", 0) >= 2:
+        rem = int(embeds.shape[1]) - (0 if _folds(batch) else 1)
+        if rem > 0:
+            return min(int(step), rem)
+    return int(step)
+
+
+def _evict_want(head: float, need: float, measured: bool) -> float:
+    deficit = (need if measured else 0.0) - head
+    if deficit > 0:
+        return deficit
+    # At exact head == 0 with unmeasured need, evict a bounded quantum rather
+    # than zero or an unverified multi-GB estimate.
+    return min(need, 256e6) if need > 0 else 64e6
+
+
+def _chunk_tiers(min_step: int, step: int) -> list[int]:
+    if step <= min_step:
+        return [step]
+    tiers: list[int] = []
+    t = min_step
+    while t < step:
+        tiers.append(t)
+        t *= 2
+    tiers.append(step)
+    return tiers
+
+
+def _choose_chunk_step(batch, head: float, step: int,
+                       min_step: int) -> tuple[int, bool]:
+    """Return ``(chosen_step, should_evict)``. Never scales a small chunk's
+    peak up to a larger size; grows one doubling at a time across unmeasured
+    tiers; evicts only when ``head <= 0`` or the smallest chunk is measured
+    over ``head``."""
+    tiers = _chunk_tiers(min_step, step)
+    if head <= 0:
+        return tiers[0], True
+    peaks = _chunk_peaks(batch)
+    if not any(t in peaks for t in tiers):
+        for t in reversed(tiers):
+            if _chunk_est_bytes(batch, _remaining_cols(batch, t)) <= head:
+                return t, False
+        return tiers[0], False
+    best_fit: int | None = None
+    for t in tiers:
+        if t in peaks:
+            if peaks[t] <= head:
+                best_fit = t
+            else:
+                if best_fit is not None:
+                    return best_fit, False
+                smaller = [s for s in tiers if s < t and s not in peaks]
+                if smaller:
+                    return smaller[-1], False
+                return tiers[0], True
+        elif best_fit is not None:
+            # Grow one doubling above the largest fitting measured tier.
+            return t, False
+    return (best_fit if best_fit is not None else tiers[0]), False
+
+
+def _prefill_wait_s() -> float:
+    raw = os.environ.get("GMLX_PREFILL_WAIT_S")
+    if raw is None or raw == "":
+        return _PREFILL_WAIT_S
+    try:
+        val = float(raw)
+    except ValueError:
+        return _PREFILL_WAIT_S
+    if not math.isfinite(val):
+        return _PREFILL_WAIT_S
+    return min(max(0.0, val), 60.0)
+
+
+def _wait_for_macos_room(governor, head_macos: float,
+                         ws_macos: float) -> tuple[float, float]:
+    wait_s = _prefill_wait_s()
+    if wait_s <= 0:
+        return head_macos, ws_macos
+    deadline = time.monotonic() + wait_s
+    while head_macos <= 0 and time.monotonic() < deadline:
+        _poll_sleep(min(_PREFILL_POLL_S, max(0.0, deadline - time.monotonic())))
+        governor._clear_cache()
+        head2, ws2 = governor._headroom_and_ws(0.0)
+        if head2 is not None:
+            credited = _credit_pending(head2, governor)
+            if credited is not None:
+                head_macos, ws_macos = credited, ws2
+    return head_macos, ws_macos
+
+
+def _prefill_chunk_guard(batch, step: int) -> int:
+    """Before running a prompt chunk, choose a chunk size from real free
+    memory under the governor's ceiling and peaks measured at each size
+    (never scaled up from a smaller chunk). Evict only when headroom is
+    non-positive or the smallest chunk is measured over the ceiling. Never
+    stop a prompt on a chunk peak: at the smallest chunk, run whenever free
+    memory under the macOS limit is above zero, and otherwise wait briefly
+    for other in-process work to release memory before stopping."""
+    if not step or step <= 0:
+        return step
+    from gmlx.serve import capacity, governor
+
+    margin = capacity.margin()
+    head, ws = governor._headroom_and_ws(margin)
+    head = _credit_pending(head, governor)
+    if head is None:
+        return step
+    min_step = max(1, env_int("GMLX_PREFILL_MIN_STEP", 256))
+    cur, need_evict = _choose_chunk_step(batch, head, int(step), min_step)
+    if not need_evict:
+        return cur
+    peaks = _chunk_peaks(batch)
+    measured = cur in peaks
+    need = peaks[cur] if measured else _chunk_est_bytes(
+        batch, _remaining_cols(batch, cur))
+    want = _evict_want(head, need, measured)
+    governor._evict_registered(want=want)
+    governor._clear_cache()
+    head_macos, ws_macos = governor._headroom_and_ws(0.0)
+    head_macos = _credit_pending(head_macos, governor)
+    if head_macos is None:
+        head_macos, ws_macos = head, ws
+    if head_macos is not None and head_macos <= 0:
+        head_macos, ws_macos = _wait_for_macos_room(
+            governor, head_macos, ws_macos)
+    if head_macos is not None and head_macos <= 0:
+        limit_b = governor._ceiling_bytes(ws_macos, 0.0) if ws_macos else 0.0
+        err = PrefillMemoryError(
+            f"prompt stopped mid-prefill: measured free memory "
+            f"{head_macos / 1e9:.2f} GB under the {limit_b / 1e9:.2f} GB "
+            f"limit cannot run a {cur}-token chunk"
+        )
+        err._kq_prefill_broken = list(getattr(batch, "uids", ()) or ())
+        err._kq_prefill_fail = True
+        raise err
+    return cur
+
+
+def _chunk_cache_bytes(batch) -> float | None:
+    from gmlx.cache.kv_cache import cache_nbytes
+
+    cache = getattr(batch, "prompt_cache", None)
+    if cache is None:
+        return None
+    try:
+        return float(cache_nbytes(cache))
+    except Exception:
+        return None
+
+
+def _chunk_mem_before(batch) -> tuple[float | None, float | None, float | None]:
+    before_cache = _chunk_cache_bytes(batch)
+    try:
+        before_active = float(mx.get_active_memory())
+        outer_peak = float(mx.get_peak_memory())
+        mx.reset_peak_memory()
+    except Exception:
+        before_active = None
+        outer_peak = None
+    return before_cache, before_active, outer_peak
+
+
+def _record_chunk_growth(batch, cols: int, before_cache: float | None,
+                         before_active: float | None = None,
+                         outer_peak: float | None = None,
+                         step_ran: int | None = None) -> None:
+    after_peak = None
+    if outer_peak is not None:
+        try:
+            after_peak = float(mx.get_peak_memory())
+        except Exception:
+            after_peak = None
+        try:
+            from gmlx.serve import governor
+
+            governor.note_peak_reset(max(outer_peak, after_peak or 0.0))
+        except Exception:  # noqa: S110 - peak relay is advisory
+            pass
+    if cols <= 0:
+        return
+    kv_delta = 0.0
+    if before_cache is not None:
+        after_cache = _chunk_cache_bytes(batch)
+        if after_cache is not None:
+            kv_delta = max(0.0, after_cache - before_cache)
+    peak_delta = 0.0
+    if before_active is not None and after_peak is not None:
+        peak_delta = max(0.0, after_peak - before_active)
+    used = max(kv_delta, peak_delta)
+    if used <= 0:
+        return
+    size = int(step_ran if step_ran and step_ran > 0 else cols)
+    min_step = max(1, env_int("GMLX_PREFILL_MIN_STEP", 256))
+    # Only record full/majority chunks under their own tier so short boundary
+    # cuts never overwrite a larger tier's peak.
+    if cols < min(64, min_step) or cols * 2 <= size:
+        return
+    peaks = getattr(batch, "_kq_chunk_peaks", None)
+    if not isinstance(peaks, dict):
+        peaks = {}
+        batch._kq_chunk_peaks = peaks
+    peaks[size] = used
+
+
+def _chunk_cols(res) -> int:
+    return res if isinstance(res, int) and not isinstance(res, bool) else 0
+
+
+def with_decayed_step(batch, fn, *, guard: bool = False):
     """Runs ``fn(batch)`` with the batch's step swapped for the decayed one,
     as the decay's prompt_step layer runs the layers under it."""
     base = batch.prefill_step_size
     step = decayed_for_batch(batch)
+    # Honor any retry step cap set after a follower E_NO_ROOM.
+    caps = getattr(batch, "_kq_prefill_step_cap", None)
+    if not (isinstance(caps, int) and caps > 0):
+        from gmlx.serve.tick_guard import prefill_step_cap_for
+
+        caps = prefill_step_cap_for(
+            getattr(batch, "model", None), getattr(batch, "uids", None))
+    if isinstance(caps, int) and caps > 0 and (step is None or caps < step):
+        step = caps
+    if guard and step:
+        step = _prefill_chunk_guard(batch, int(step))
+    before_cache, before_active, outer_peak = (
+        _chunk_mem_before(batch) if guard else (None, None, None)
+    )
     if step == base:
-        return fn(batch)
+        cols_ran = 0
+        try:
+            res = fn(batch)
+            cols_ran = _chunk_cols(res)
+            return res
+        finally:
+            if guard:
+                _record_chunk_growth(
+                    batch, cols_ran, before_cache, before_active, outer_peak,
+                    step_ran=int(step) if step else None)
     # A checkpoint schedule armed inside fn (the MTP body) reads the base,
     # not this chunk's width.
     batch._gmlx_base_step = base
     batch.prefill_step_size = step
+    cols_ran = 0
     try:
-        return fn(batch)
+        res = fn(batch)
+        cols_ran = _chunk_cols(res)
+        return res
     finally:
+        if guard:
+            _record_chunk_growth(
+                batch, cols_ran, before_cache, before_active, outer_peak,
+                step_ran=int(step) if step else None)
         batch.prefill_step_size = base
         vars(batch).pop("_gmlx_base_step", None)
 
@@ -1564,29 +2017,63 @@ def forget_resident_model(key: int) -> None:
             _RESIDENCY[0] += 1
 
 
+def resident_model_bytes_of_keys(model_keys) -> int:
+    """Array bytes in ``_RESIDENT`` held exclusively by ``model_keys`` (an
+    iterable of ``id(model)`` keys): tearing down all of those models returns
+    this many bytes to :func:`prefill_room_bytes`."""
+    drop = set(model_keys)
+    if not drop:
+        return 0
+    with _RESIDENT_LOCK:
+        if not _RESIDENT:
+            return 0
+        kept_arrays: set[int] = set()
+        drop_arrays: dict[int, int] = {}
+        for k, arrays in _RESIDENT.items():
+            if k in drop:
+                drop_arrays.update(arrays)
+            else:
+                kept_arrays.update(arrays)
+        return sum(v for aid, v in drop_arrays.items() if aid not in kept_arrays)
+
+
 def prefill_room_bytes() -> float | None:
     """The ceiling this process plans under
-    (``capacity.wired_cap_bytes``) less the resident models' weights, or
-    None before any model registers or without Metal."""
-    with _RESIDENT_LOCK:
-        if _ROOM:
-            return _ROOM[0]
-        if not _RESIDENT:
-            return None
-        union: dict[int, int] = {}
-        for arrays in _RESIDENT.values():
-            union.update(arrays)
-        resident = sum(union.values())
-        seen = _RESIDENCY[0]
-    from gmlx.serve.capacity import wired_cap_bytes
+    (``capacity.wired_cap_bytes``) less the resident models' weights
+    (excluding sheddable idle peer segment weights), or None before any
+    model registers or without Metal."""
+    from gmlx.cluster.memory import idle_segment_model_ids
 
-    cap = wired_cap_bytes()
-    room = None if cap is None else cap - resident
+    drop = set(idle_segment_model_ids())
+    room: float | None = None
+    hit = False
+    resident = 0
+    seen = 0
     with _RESIDENT_LOCK:
-        # A load or unload since the sum makes this room stale: keep it
-        # out of the cache.
-        if _RESIDENCY[0] == seen and not _ROOM:
-            _ROOM.append(room)
+        if not drop and _ROOM:
+            room = _ROOM[0]
+            hit = True
+        elif not _RESIDENT:
+            return None
+        else:
+            union: dict[int, int] = {}
+            for k, arrays in _RESIDENT.items():
+                if k in drop:
+                    continue
+                union.update(arrays)
+            resident = sum(union.values())
+            seen = _RESIDENCY[0]
+    if not hit:
+        from gmlx.serve.capacity import wired_cap_bytes
+
+        cap = wired_cap_bytes()
+        room = None if cap is None else cap - resident
+        if not drop:
+            with _RESIDENT_LOCK:
+                # A load or unload since the sum makes this room stale: keep it
+                # out of the cache.
+                if _RESIDENCY[0] == seen and not _ROOM:
+                    _ROOM.append(room)
     return room
 
 
@@ -1647,9 +2134,20 @@ def request_held_bytes(model, prompt_tokens: int, gen_tokens: int,
         _lm_config,
         kv_layer_costs,
         prompt_kv_bytes,
+        stack_geometry,
     )
 
-    costs = kv_layer_costs(model, 2.0) or []
+    geometry = None
+    if cluster_split_of(model) is not None:
+        # A split coordinator holds only its local layers' caches; probe the
+        # stack so remote stand-ins (kv_policy_exempt=True) are not billed here.
+        try:
+            from gmlx.serve.kv_policy import _probe_stack
+
+            geometry = stack_geometry(model, _probe_stack(model))
+        except Exception:  # noqa: BLE001 - fall back to config geometry
+            geometry = None
+    costs = kv_layer_costs(model, 2.0, geometry=geometry) or []
     gen = output_budget(model, prompt_tokens, gen_tokens)
     held = prompt_kv_bytes(costs, int(prompt_tokens) + gen)
     held += drafter_held_bytes(model, prompt_tokens)
@@ -1788,14 +2286,14 @@ def install_prefill_decay() -> bool:
     orig_needs = PromptProcessingBatch.needs_processing
 
     def _decay_prompt_step(self):
-        return with_decayed_step(self, orig_step)
+        return with_decayed_step(self, orig_step, guard=True)
 
     def _decay_needs_processing(self):
         # Inside a swapped prompt_step the step is sized already: sizing it
         # again can merge the tail into one chunk that orig never runs.
         if not _folds(self) or "_gmlx_base_step" in vars(self):
             return orig_needs(self)
-        return with_decayed_step(self, orig_needs)
+        return bool(with_decayed_step(self, orig_needs))
 
     PromptProcessingBatch.prompt_step = link(_decay_prompt_step, orig_step, STEP_LAYER)
     PromptProcessingBatch.needs_processing = link(

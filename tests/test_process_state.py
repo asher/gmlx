@@ -601,6 +601,33 @@ def test_restore_wraps_every_function_fixture_whatever_its_name(tmp_path):
     assert r.returncode == 0, r.stdout[-4000:] + r.stderr[-2000:]
 
 
+_TRACKER_TESTS = '''
+import mlx.core as mx
+
+from gmlx.upstream.patching import wrapped_with
+
+
+def test_a_first_test_reads_the_wired_limit():
+    from gmlx.stream import wired_limit
+
+    assert not wired_limit.wired_limit_raised()
+
+
+def test_b_the_next_test_finds_the_recorder_under_the_setter():
+    assert wrapped_with(mx.set_wired_limit, "_kq_tracked")
+'''
+
+
+def test_each_test_finds_the_wired_limit_recorder_under_the_setter(tmp_path):
+    # The first test of a fresh process to read the wired limit hands the
+    # setter back with the recorder still under it, so the limit a later
+    # test raises reads as raised.
+    root = _inner_tree(tmp_path)
+    (root / "test_tracker.py").write_text(_TRACKER_TESTS)
+    r = _inner_pytest(root, "test_tracker.py")
+    assert r.returncode == 0, r.stdout[-4000:] + r.stderr[-2000:]
+
+
 _VLM_WRAPS = '''
 import importlib
 

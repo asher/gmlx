@@ -29,6 +29,7 @@ def load_gguf_wire_bytes(
     shards: list[str] | None = None,
     expect_quant: bool = True,
     arch: str | None = None,
+    extra_skip=(),
 ) -> tuple[dict[str, mx.array], dict[str, str], str | None, dict, dict]:
     """Load GGUF tensors as raw kquant wire bytes via the C++ ``kq.load_gguf``.
 
@@ -57,11 +58,18 @@ def load_gguf_wire_bytes(
     budget. The model reads their rows from the GGUF instead
     (``stream.table_pread``), and the loader attaches the sources with
     ``install_deferred_tables``.
+
+    ``extra_skip`` names more tensors that get no array, as for the
+    layers of a split model that another node holds. Their shapes and
+    codecs are still returned, except on a later shard that holds only
+    skipped tensors: that shard is not opened (``_table_only_shapes``),
+    so its tensors come back with shapes only.
     """
     if shards is None:
         shards = find_split_shards(gguf_path)
     arch = _arch_of(shards, arch)
-    skip = _deferred_table_names(shards, arch)
+    tables = _deferred_table_names(shards, arch, extra_skip)
+    skip = sorted(set(tables) | set(extra_skip)) if extra_skip else tables
     arrays: dict[str, mx.array] = {}
     kquant_meta: dict[str, str] = {}
     meta: dict = {}
@@ -78,9 +86,13 @@ def load_gguf_wire_bytes(
         except TypeError as e:
             if not skip:
                 raise
+            if not tables:
+                raise RuntimeError(
+                    "loading part of a model's layers needs an mlx-kquant "
+                    "with load_gguf(skip=...)") from e
             raise RuntimeError(
                 f"this model has a tensor past the device buffer ceiling "
-                f"({', '.join(sorted(skip))}); reading it needs an "
+                f"({', '.join(tables)}); reading it needs an "
                 f"mlx-kquant with load_gguf(skip=...)") from e
         except RuntimeError as e:
             _raise_if_oversize(shard, skip, e)
@@ -250,11 +262,13 @@ def _raise_if_oversize(shard: str, skip, err: Exception) -> None:
         f"tensor needs a smaller quant or a machine with more memory") from err
 
 
-def _deferred_table_names(shards: list[str], arch: str | None) -> list[str]:
+def _deferred_table_names(shards: list[str], arch: str | None,
+                          extra_skip=()) -> list[str]:
     """Wire names of the streamable tables the load reads from the file:
     too large for one array, or read there to bring the load under the
     stream budget; and of those it holds as their bytes, which it reads
-    itself (``table_pread.load_table_sources``)."""
+    itself (``table_pread.load_table_sources``). A load that skips
+    ``extra_skip`` prices what it holds."""
     from gmlx.stream.table_pread import load_table_sources
 
     if arch is None:
@@ -262,7 +276,9 @@ def _deferred_table_names(shards: list[str], arch: str | None) -> list[str]:
         arch = scan_gguf(
             shards[0], include_tensors=False, array_limit=0
         ).kv.get("general.architecture")
-    return sorted(load_table_sources(shards, arch))
+    skipped = frozenset(extra_skip)
+    holds = (lambda name: name not in skipped) if skipped else None
+    return sorted(load_table_sources(shards, arch, holds=holds))
 
 
 def _split_qscale_gate_up(qs: mx.array) -> tuple[mx.array, mx.array]:

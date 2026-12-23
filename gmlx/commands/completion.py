@@ -50,6 +50,7 @@ _VERB_DESC = {
     "image": "generate images from GGUF diffusion models",
     "video": "generate clips with sound from GGUF diffusion models",
     "comfyui": "put the gmlx node pack into ComfyUI",
+    "cluster": "pair Macs to split a model across them",
     "completion": "print a shell completion script",
 }
 
@@ -62,6 +63,7 @@ _DISTILL_ACTIONS = ("gen", "filter", "cache", "align", "train", "eval", "census"
 _IMAGE_ACTIONS = ("generate", "bench", "pack-vae")
 _VIDEO_ACTIONS = ("generate", "bench", "pull")
 _COMFYUI_ACTIONS = ("install", "uninstall", "status")
+_CLUSTER_ACTIONS = ("status", "pair", "remove", "plan", "bench", "push")
 
 
 # A candidate value is typed into the user's command line, and some come from
@@ -116,7 +118,8 @@ def _verb_options(verb: str) -> tuple[tuple[str, str, str], ...]:
     if verb == "service":
         verb = "serve"
     text = _capture_help(verb)
-    if verb.startswith(("distill ", "image ", "video ", "comfyui ")) and not text.strip():
+    if verb.startswith(("distill ", "image ", "video ", "comfyui ", "cluster ")) \
+            and not text.strip():
         return ()
     out: list[list[str]] = []
     current: list[int] = []                  # out indices whose help is still wrapping
@@ -194,6 +197,8 @@ def _named_value_candidates(flag: str, words: list[str] = ()) -> list[str]:
             return _dsh_profile_candidates(_container_launch(words), words)
         if flag == "--quant":
             return _quant_candidates(list(words))
+        if flag == "--to" and words and words[0] == "cluster push":
+            return _cluster_peer_candidates()
     except Exception:  # noqa: BLE001 - value candidates are best-effort
         return []
     return []
@@ -505,6 +510,17 @@ def _positionals_filled(verb: str, after_verb: list[str]) -> int:
     return count
 
 
+def _cluster_peer_candidates() -> list[str]:
+    """``name<TAB>paired Mac`` for each peer in this Mac's peer store."""
+    try:
+        from gmlx.cluster.pairing import ClusterHome
+
+        return [f"{p.name}\tpaired Mac" for p in ClusterHome().peers()
+                if _SAFE_NAME.fullmatch(p.name)]
+    except Exception:  # noqa: BLE001 - completion must never raise
+        return []
+
+
 def _positional_candidates(verb: str, after_verb: list[str]) -> list[str]:
     """Candidates for the positional the user is currently typing (the trailing,
     in-progress word is *not* in ``after_verb``)."""
@@ -532,6 +548,14 @@ def _positional_candidates(verb: str, after_verb: list[str]) -> list[str]:
         return [] if filled else [f"{a}\tvideo action" for a in _VIDEO_ACTIONS]
     if verb == "comfyui":
         return [] if filled else [f"{a}\tcomfyui action" for a in _COMFYUI_ACTIONS]
+    if verb == "cluster":
+        return [] if filled else [f"{a}\tcluster action" for a in _CLUSTER_ACTIONS]
+    if verb == "cluster remove":
+        return [] if filled else _cluster_peer_candidates()
+    if verb in ("cluster plan", "cluster push"):
+        return [] if filled else ["::files", *_model_candidates(after_verb)]
+    if verb == "cluster bench":
+        return [] if filled else _model_candidates(after_verb)
     if verb in ("image generate", "image bench"):
         # an image_models id of the config, or a DiT GGUF
         return [] if filled else ["::files", *_image_model_candidates(after_verb)]
@@ -584,6 +608,9 @@ def _complete(argv: list[str]) -> list[str]:
         pre = [verb, *pre[2:]]
     elif verb == "comfyui" and len(pre) > 1 and pre[1] in _COMFYUI_ACTIONS:
         verb = f"comfyui {pre[1]}"
+        pre = [verb, *pre[2:]]
+    elif verb == "cluster" and len(pre) > 1 and pre[1] in _CLUSTER_ACTIONS:
+        verb = f"cluster {pre[1]}"
         pre = [verb, *pre[2:]]
 
     if cur.startswith("-"):                  # completing a flag

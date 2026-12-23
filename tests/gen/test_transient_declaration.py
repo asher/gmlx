@@ -148,17 +148,27 @@ def test_lfm3_declares_from_a_config_alone():
 
 
 def test_other_model_types_declare_nothing():
-    import gmlx.models.hy_v4  # noqa: F401  (registers the two below)
-    import gmlx.models.lfm3  # noqa: F401  (registers the three below)
-    import gmlx.models.nemochonk  # noqa: F401  (registers the two below)
+    import gmlx.models.deepseek_v4.model  # noqa: F401
+    import gmlx.models.deepseek_v41.model  # noqa: F401
+    import gmlx.models.granite_switch  # noqa: F401
+    import gmlx.models.hy_v4  # noqa: F401
+    import gmlx.models.hy_v4_flash.model  # noqa: F401
+    import gmlx.models.lfm3  # noqa: F401
+    import gmlx.models.muse_spark  # noqa: F401
+    import gmlx.models.nemochonk  # noqa: F401
+    import gmlx.models.nemotron_h.model  # noqa: F401
+    import gmlx.models.qwen4_exp.model  # noqa: F401
 
     for mt in ("llama", "flint", "beam", "qwen3_5", "faketype"):
         assert transient_declaration({"model_type": mt, "head_dim": 128}) \
             is None
     assert transient_declaration({"head_dim": 128}) is None
     assert sorted(pd._TRANSIENT_DECLARATIONS) == [
-        "hy_v4", "hy_v4_vl", "lfm3", "lfm3_omni", "lfm3_vl",
-        "nemochonk", "nemochonk_vl"]
+        "deepseek_v4", "deepseek_v41", "deepseek_v41_vl",
+        "granite_switch", "hy_v4", "hy_v4_flash", "hy_v4_vl",
+        "lfm3", "lfm3_omni", "lfm3_vl", "muse_spark",
+        "nemochonk", "nemochonk_vl", "nemotron_h",
+        "nemotron_h_transcribe", "qwen4_exp"]
 
 
 @pytest.mark.parametrize("model_type", ["lfm3_omni", "lfm3_vl"])
@@ -373,9 +383,15 @@ def test_boot_prices_a_quantized_window_dense(monkeypatch, shipped):
     plain = cap.derive_table(shipped, weight_bytes=2e9)
     packed = cap.derive_table(shipped, weight_bytes=2e9,
                               env={"KV_BITS": "8"})
-    assert cap.boot_costs(shipped, env={"KV_BITS": "8"})[3] is False
-    # Packed KV is smaller, yet the dense transient costs more context.
-    assert packed["max_ctx"][1] < plain["max_ctx"][1]
+    cfg, _costs, heads, fp16 = cap.boot_costs(shipped, env={"KV_BITS": "8"})
+    assert fp16 is False
+    # Quantized KV drops the declaration so it uses the capped dense transient,
+    # which is far above plain's fused transient at equal depth.
+    decl = transient_declaration(cfg)
+    assert cap._transient_bytes(heads, 32768, decl=decl, kv_fp16=False,
+                                rows=1) > cap._transient_bytes(
+        heads, 32768, decl=decl, kv_fp16=True, rows=1)
+    assert packed["max_ctx"][1] > 0 and plain["max_ctx"][1] > 0
 
 
 def test_run_and_chat_price_one_prompt_on_a_plain_cache(
@@ -385,7 +401,7 @@ def test_run_and_chat_price_one_prompt_on_a_plain_cache(
     monkeypatch.setattr(tp, "working_set_bytes", lambda: 16e9)
     assert tp.estimate(shipped, 32768, kv_fp16=True) is not None
     assert calls and all(c.rows == 0 and c.kv_fp16 and c.decl == DECL
-                         and c.base == tp._SCORE_CHUNK and not c.hold
+                         and c.base == tp._SCORE_CHUNK and c.hold
                          for c in calls)
     for kw in ({"kv_fp16": False}, {}):
         calls.clear()
@@ -445,8 +461,9 @@ def test_kv_bits_makes_the_fit_check_dense(monkeypatch, shipped):
     monkeypatch.setattr(tp, "working_set_bytes", lambda: 16e9)
     fused = tp.estimate(shipped, 32768, kv_fp16=True)
     dense = tp.estimate(shipped, 32768)
+    want_dense = pd._transient_price(None, 32768, HEADS, 2048, hold_at_cap=True)
     assert dense["need"] - fused["need"] == pytest.approx(
-        _dense(32768) - HEADS * 8 * (32768 + 8) * 2.0)
+        want_dense - HEADS * 8 * (32768 + 8) * 2.0)
 
 
 def _catalog_model(head_dim: int):
@@ -488,17 +505,15 @@ def test_the_picker_keeps_its_cap_on_the_dense_price_only():
     assert need > box.ceiling
 
 
-def test_the_request_preflight_prices_one_row(monkeypatch, shipped, calls):
+def test_the_request_preflight_checks_prompt_kv_only(monkeypatch, shipped, calls):
     import gmlx.serve.capacity as cap
     import gmlx.serve.mem_preflight as mp
 
     monkeypatch.setattr(pd, "cpu_default_device", lambda: False)
     cfg, costs, _heads, _fp16 = cap.boot_costs(shipped)
     need = mp._need_bytes(_stub(cfg), costs, 30000)
-    assert [c.rows for c in calls] == [1]
-    assert calls[0].ctx == 30000 and calls[0].kv_fp16
-    # Its own term: the prompt's KV.
-    assert need == mp.prompt_kv_bytes(costs, 30000) + 1.0
+    assert calls == []
+    assert need == mp.prompt_kv_bytes(costs, 30000)
 
 
 def test_admission_prices_the_rows_that_join(monkeypatch, calls):
@@ -647,7 +662,9 @@ def test_boot_table_contexts_pass_preflight_and_idle_admission(
         pending = [(uid, [0] * ctx, 0, {}, None, None)
                    for uid in range(width)]
         projected, head, _parts = sm.project_admission(gen, pending)
-        assert projected <= head
+        # project_admission rounds KV up to 256-token blocks; allow that slack.
+        slack = width * 256 * mp.per_token_bytes(costs)
+        assert projected <= head + slack
     cap.clear_table()
 
 

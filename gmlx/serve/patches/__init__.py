@@ -126,6 +126,7 @@ from .routes import (
     install_audio_translation_route,
     install_audio_voices_route,
     install_auto_docs_removal,
+    install_cluster_routes,
     install_embeddings_route,
     install_hf_download_gate,
     install_keep_route,
@@ -197,6 +198,7 @@ __all__ = [
     "install_openai_stop_sequences",
     "install_optional_request_model",
     "install_pool_aware_unload",
+    "install_cluster_routes",
     "install_reload_route",
     "install_request_profile_capture",
     "install_request_timing_log",
@@ -367,6 +369,7 @@ def install_server_patches(cfg, *, reload_fn=None) -> None:
     install_scoped_cache_reset()
     install_capacity_plan()
     install_estimate()
+    install_cluster_routes()
     # Render-wrap nesting per target: role(seed(retire(prefill(faithful(orig))))).
     # Faithful innermost so the retire capture memoizes it and predictions
     # see the render the server produces. Seed outermost for two reasons:

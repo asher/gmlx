@@ -211,12 +211,13 @@ LoRA memory is reserved in two stages:
   and idle models. If required bytes still exceed the budget beside the
   model, its encoder and pinned models, the server returns HTTP 413.
 - Transient contention (HTTP 503 with `Retry-After`): if memory is
-  temporarily held by an in-flight model load, active chat models, or
-  macOS working-set pressure, the turn waits briefly for active chat models
-  and then returns HTTP 503 naming the cause (active model load, busy
-  models, or working-set shortfall). If an eviction dropped LoRA pairs or
-  matrices for an active patch table, the next step returns HTTP 409 with
-  the size so the client re-uploads them.
+  temporarily held by an in-flight model load, active chat models, layers
+  other Macs placed here, or macOS working-set pressure, the turn waits
+  briefly for active chat models and drains those layers, then returns
+  HTTP 503 naming the cause (active model load, busy models, layers other
+  Macs placed here, or working-set shortfall). If an eviction dropped LoRA
+  pairs or matrices for an active patch table, the next step returns HTTP
+  409 with the size so the client re-uploads them.
 
 ## Access
 

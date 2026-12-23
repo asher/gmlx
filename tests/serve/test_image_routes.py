@@ -1215,7 +1215,7 @@ def _body_pool(monkeypatch, free: int) -> SimpleNamespace:
     from gmlx.serve.patches import _common
 
     pool = SimpleNamespace(figures=SimpleNamespace(
-        budget=free, resident=0, incoming=0))
+        budget=free, resident=0, incoming=0, snapshots_ready=0))
     monkeypatch.setattr(_common, "_get_pool", lambda: pool)
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
     return pool

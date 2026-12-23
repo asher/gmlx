@@ -81,6 +81,21 @@ def _private_basetemp(config) -> None:
     os.environ.setdefault("GMLX_PYTEST_OUTER", "1")
 
 
+def _private_cache() -> None:
+    """Give the run a cache folder of its own, so no test, and no process
+    a test starts, writes the cache folder of the user running the suite:
+    the header-meta cache, the prefix store and every other gmlx cache
+    follow XDG_CACHE_HOME. Under /tmp, as the socket paths in it must stay
+    short. It is removed at exit after every writer a test leaves for the
+    exit, such as the chat's prompt history, since exit handlers run last
+    to first."""
+    import atexit
+
+    root = os.path.realpath(tempfile.mkdtemp(prefix="gmlx-xc-", dir="/tmp"))
+    os.environ["XDG_CACHE_HOME"] = root
+    atexit.register(shutil.rmtree, root, True)
+
+
 def pytest_configure(config):
     _private_basetemp(config)
     # Every test sees the CI runner unless it declares a Mac with
@@ -104,7 +119,12 @@ def pytest_configure(config):
     # No test writes to the user's Hugging Face cache (hf_cache_guard.py).
     import hf_cache_guard
 
-    hf_cache_guard.install(os.environ)
+    # The first process of the run keeps the user's XDG_CACHE_HOME before
+    # the move below; xdist workers start with the moved one and guard
+    # from the value kept.
+    os.environ.setdefault(hf_cache_guard.USER_CACHE_ENV, os.environ.get("XDG_CACHE_HOME", ""))
+    hf_cache_guard.install(hf_cache_guard.users_environ(os.environ))
+    _private_cache()
 
     # gmlx first, as the console entry point does. The import loads no MLX.
     import gmlx  # noqa: F401
@@ -592,6 +612,17 @@ def _isolated_comfyui_record(_isolated_root, monkeypatch):
     # install record; keep every test away from the user's real one.
     folder = tempfile.mkdtemp(prefix="comfyui", dir=_isolated_root)
     monkeypatch.setenv("GMLX_COMFY_SETTINGS", os.path.join(folder, "comfyui.json"))
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cluster_env(monkeypatch):
+    # GMLX_CLUSTER=0 in the caller's shell turns the cluster off in every
+    # process the suite starts; the other two let nodes with different
+    # gmlx source link and append every stage to a CSV file. Each test
+    # starts with all three unset, and so do the children it starts. A
+    # test that wants one sets it itself.
+    for k in ("GMLX_CLUSTER", "GMLX_CLUSTER_ALLOW_SKEW", "GMLX_CLUSTER_LOG"):
+        monkeypatch.delenv(k, raising=False)
 
 
 @pytest.fixture(autouse=True)

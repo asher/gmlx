@@ -3484,7 +3484,7 @@ def _main(argv: list[str] | None, prog: str | None) -> int:
 # init / sync-models / launch / stop / restart / status / logs / service ==
 # server.main; validate / pull / list / ps / profiles == manage; chat == chat;
 # train == train; rl == rl; distill == distill; kld == kld; image == image;
-# comfyui == comfyui; systemone == systemone).
+# comfyui == comfyui; cluster == gmlx.cluster.cli; systemone == systemone).
 # The macOS menu bar is `gmlx launch menubar`, not a top-level verb.
 _VERBS = (
     "run",
@@ -3515,6 +3515,7 @@ _VERBS = (
     "image",
     "video",
     "comfyui",
+    "cluster",
     "completion",
 )
 
@@ -3560,6 +3561,7 @@ def _print_umbrella_help(prog: str = "gmlx") -> None:
         "  image        generate images from GGUF diffusion models\n"
         "  video        generate clips with sound from GGUF diffusion models\n"
         "  comfyui      put the gmlx node pack into ComfyUI (install, uninstall, status)\n"
+        "  cluster      pair Macs on a Thunderbolt cable to split a model across them\n"
         "  completion   print a shell completion script (zsh, bash, fish)\n\n"
         f"first run:  {prog} init   (scaffold a config) ->  {prog} pull   "
         f"(download a model)\n"
@@ -3679,7 +3681,8 @@ def _umbrella_impl(argv: list[str] | None = None) -> int:
             # --help` keeps the action so the action's help prints, not the
             # umbrella's. `launch pi --help` keeps the client, which the help
             # describes.
-            keep = ([rest[0]] if verb in ("distill", "image", "video", "launch", "comfyui") and rest
+            keep = ([rest[0]] if verb in ("distill", "image", "video", "launch", "comfyui",
+                                          "cluster") and rest
                     and not rest[0].startswith("-") else [])
             rest = [*keep, tok]
             break
@@ -3749,6 +3752,10 @@ def _umbrella_impl(argv: list[str] | None = None) -> int:
             from .comfyui import cmd_comfyui
 
             return cmd_comfyui(rest, prog=f"{prog} comfyui")
+        if verb == "cluster":
+            from gmlx.cluster.cli import cmd_cluster
+
+            return cmd_cluster(rest, prog=f"{prog} cluster")
         if verb == "completion":
             from .completion import cmd_completion
 

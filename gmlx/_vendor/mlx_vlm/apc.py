@@ -326,19 +326,36 @@ def _clone_cache_entry_for_apc(
     *,
     min_capacity_tokens: Optional[int],
     eval_targets: List[mx.array],
+    _remote_miss: Optional[List[bool]] = None,
 ) -> Optional[Any]:
     """Deep-copy one prompt-cache entry via the registered cache adapter."""
     from .apc_adapters import clone_cache_entry
+    from gmlx.cluster.errors import ClusterCacheMiss
 
-    return clone_cache_entry(
-        c, min_capacity_tokens=min_capacity_tokens, eval_targets=eval_targets
-    )
+    # gmlx: a split model's stand-in for its remote layers copies itself
+    # in one clone on the other Mac (prefix_cache_clone), and raises
+    # ClusterCacheMiss when that Mac declined the copy or no longer holds
+    # its source. The clone is then None, as for any cache that cannot be
+    # cloned: a store is declined and a lookup is a miss.
+    try:
+        clone = getattr(c, "prefix_cache_clone", None)
+        if callable(clone):
+            return clone(min_capacity_tokens=min_capacity_tokens)
+        return clone_cache_entry(
+            c, min_capacity_tokens=min_capacity_tokens, eval_targets=eval_targets
+        )
+    except ClusterCacheMiss as e:
+        logger.info("APC: remote segment snapshot unavailable (%s)", e)
+        if _remote_miss is not None:
+            _remote_miss.append(True)
+        return None
 
 
 def _clone_prompt_cache_for_apc(
     prompt_cache: Sequence[Any],
     *,
     min_capacity_tokens: Optional[int] = None,
+    _remote_miss: Optional[List[bool]] = None,
 ) -> Optional[List[Any]]:
     eval_targets: List[mx.array] = []
     out: List[Any] = []
@@ -347,6 +364,7 @@ def _clone_prompt_cache_for_apc(
             c,
             min_capacity_tokens=min_capacity_tokens,
             eval_targets=eval_targets,
+            _remote_miss=_remote_miss,
         )
         if copied is None:
             return None
@@ -3737,6 +3755,11 @@ class APCManager:
             min_capacity_tokens=prompt_capacity_tokens,
         )
         if prompt_cache is None:
+            # gmlx: an entry that cloned when it was stored and no longer
+            # does holds a remote snapshot the other Mac dropped: drop it.
+            with self.lock:
+                if best_key is not None and self._exact_cache.get(best_key) is best_entry:
+                    self._exact_cache.pop(best_key, None)
             return None, 0
         with self.lock:
             self.stats.exact_hits += 1
@@ -3768,6 +3791,8 @@ class APCManager:
         self._prefill_reserve_bytes = self.memory_plan.observe_cache(
             prompt_cache, len(token_tuple), live_bytes=size
         )
+        # gmlx: remote cluster stand-ins cannot spill to disk.
+        has_remote = any(getattr(c, "cluster_remote", False) for c in prompt_cache)
         if self.disk is not None:
             self.disk.flush()
         retain = (
@@ -3779,7 +3804,7 @@ class APCManager:
             self._make_room()
             with self.lock:
                 self.stats.memory_skips += 1
-            if self.disk is None:
+            if self.disk is None or has_remote:
                 return False
             # Serialize the live state on its producer thread. It cannot be
             # queued by reference: generation will mutate it after this call.
@@ -3792,6 +3817,7 @@ class APCManager:
                 with self.lock:
                     self.stats.exact_stores += 1
             return stored
+        remote_miss = False
         if materialize is not None:
             if materialize:
                 from gmlx.eval_guard import guard
@@ -3801,8 +3827,19 @@ class APCManager:
                 guard.eval(*materialize, site="exact-retirement", owner="owned")
             copied = list(prompt_cache)
         else:
-            copied = _clone_prompt_cache_for_apc(prompt_cache)
+            # gmlx: distinguish a follower snapshot decline (ClusterCacheMiss)
+            # from an unclonable local cache type.
+            miss_flag: List[bool] = []
+            copied = _clone_prompt_cache_for_apc(prompt_cache, _remote_miss=miss_flag)
+            remote_miss = bool(miss_flag)
         if copied is None:
+            if remote_miss:
+                with self.lock:
+                    self.stats.record_reject(
+                        "remote_unavailable",
+                        token_len=len(token_tuple),
+                    )
+                return False
             types = [type(c).__name__ for c in prompt_cache]
             logger.warning(
                 "APC exact-cache store rejected: unclonable prompt cache types %s "
@@ -3820,6 +3857,17 @@ class APCManager:
         key = _sequence_hash(token_tuple, extra_hash, self.block_size)
         stored = False
         with self.lock:
+            # gmlx: refuse to insert already-evicted remote snapshots so a race
+            # between clone and lock acquisition never displaces a live LRU slot.
+            if any(
+                getattr(c, "cluster_remote", False) and getattr(c, "evicted", False)
+                for c in copied
+            ):
+                self.stats.record_reject(
+                    "remote_unavailable",
+                    token_len=len(token_tuple),
+                )
+                return False
             if self._exact_cache_max > 0:
                 self._exact_cache[key] = APCExactCacheEntry(
                     token_ids=token_tuple,
@@ -3838,7 +3886,8 @@ class APCManager:
                 token_len=len(token_tuple),
                 layers=len(copied),
             )
-        if self.disk is not None:
+        # gmlx: remote cluster stand-ins are RAM-only and do not spill to disk.
+        if self.disk is not None and not has_remote:
             try:
                 self.disk.save_exact_cache(key, token_tuple, extra_hash, copied)
                 stored = True
@@ -4565,8 +4614,16 @@ def _merge_exact_cache_entries(
 ) -> Any:
     """Merge single-row exact snapshots via the registered cache adapter."""
     from .apc_adapters import merge_cache_entries
+    from gmlx.cluster.errors import ClusterCacheMiss
 
-    return merge_cache_entries(entries, prefix_lens)
+    # gmlx: a split model's row that the other Mac no longer holds is a
+    # miss: None, so the warm batch prefills cold, as for any merge that
+    # cannot be made.
+    try:
+        return merge_cache_entries(entries, prefix_lens)
+    except ClusterCacheMiss as e:
+        logger.info("APC: remote segment row unavailable for a warm merge (%s)", e)
+        return None
 
 
 def _empty_quant_batch_cache(left_padding: List[int], kv_quant_config: dict) -> Any:
@@ -4676,12 +4733,21 @@ def make_warm_batch_exact_cache_multi(
 def extract_prompt_cache_from_batch(
     batch_caches: Sequence[Any],
     batch_idx: int,
+    *,
+    lazy: bool = False,
 ) -> Optional[List[Any]]:
     """Extract one row from batch-aware caches as single-row cache objects."""
 
     out: List[Any] = []
     eval_targets: List[mx.array] = []
     for c in batch_caches:
+        # gmlx: borrow remote stand-ins as row views when storing a snapshot
+        # so the follower makes one snapshot clone instead of extract + clone.
+        if lazy and getattr(c, "cluster_remote", False):
+            row_view = getattr(c, "_row_view", None)
+            if callable(row_view):
+                out.append(row_view(batch_idx))
+                continue
         extract = getattr(c, "extract", None)
         if not callable(extract):
             return None
@@ -4728,7 +4794,11 @@ def snapshot_prompt_cache_row(
         return []
     source: Sequence[Any] = caches
     if _prompt_cache_is_batch_shaped(caches):
-        row = extract_prompt_cache_from_batch(caches, batch_idx)
+        # gmlx: use lazy row views for snapshot stores so remote stand-ins do
+        # not issue a live CACHE_EXTRACT before the snapshot CACHE_CLONE.
+        row = extract_prompt_cache_from_batch(
+            caches, batch_idx, lazy=(min_capacity_tokens is None)
+        )
         if row is None:
             return None
         source = row

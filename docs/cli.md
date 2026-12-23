@@ -28,6 +28,7 @@ gmlx help serve       # the same as gmlx serve --help
 | Server | [`gmlx ps`](#gmlx-ps) | Show the models resident in a running server. |
 | Server | [`gmlx logs`](#gmlx-logs) | Print or follow a background server's log. |
 | Server | [`gmlx service`](#gmlx-service) | Install the server and menu bar as a login item. |
+| Server | [`gmlx cluster`](#gmlx-cluster) | Pair Macs on a Thunderbolt cable, show or remove them, plan a split, or copy a model to one. |
 | Inference | [`gmlx run`](#gmlx-run) | Generate from, benchmark or inspect one GGUF. |
 | Inference | [`gmlx chat`](#gmlx-chat) | Chat with a model in the terminal. |
 | Inference | [`gmlx talk`](#gmlx-talk) | Voice chat with a served model. |
@@ -130,6 +131,7 @@ These flags control the process:
 | `--log FILE` | `~/.cache/gmlx/server-<host>-<port>.log` | Write the background log here. Each start rotates the last one to `.1`. |
 | `--log-level LEVEL` | `info` | Set the log level to `critical`, `error`, `warning`, `info`, `debug` or `trace`. |
 | `--start-timeout S` | `40` | A background start waits this many seconds for readiness before it returns. |
+| `--no-cluster` | Off | Keep the [cluster](cluster.md) off in this server, as `GMLX_CLUSTER=0` does: no cluster port, and every model loads on this Mac. |
 
 `serve` has no `--api-key` flag. The key lives in the config, as
 [Address and authentication](config.md#address-and-authentication)
@@ -255,7 +257,11 @@ how it is managed. It needs no API key. After the servers, it lists your
 
 `gmlx restart` stops the server and starts it again with the same
 arguments, from any directory. It checks the config and the model files
-first, and if one is missing it leaves the server running.
+first, and if one is missing it leaves the server running. Once a peer is
+paired or `cluster.enabled` is true, it first gives the gmlx menu bar app
+the Local Network keys the cluster needs, where the app does not have
+them yet. A `gmlx service install --headless` server is restarted by
+launchd: `gmlx restart` prints the `launchctl kickstart -k` command.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -1444,6 +1450,127 @@ again, it refreshes the copy and the links it made before.
 prints the copy, the gmlx command the nodes run and each ComfyUI with its
 version, and `--json` prints the same as JSON.
 
+## gmlx cluster
+
+`gmlx cluster` (experimental) pairs Macs joined by a Thunderbolt cable, as
+[Clusters](cluster.md) describes. Each action takes its own flags.
+
+```sh
+gmlx cluster pair                  # on the first Mac: prints a code
+gmlx cluster pair K7QD2MX9PT       # on the second Mac
+gmlx cluster status
+gmlx cluster remove studio
+gmlx cluster plan big
+gmlx cluster bench big --save-profile
+gmlx cluster push big --to studio
+```
+
+`pair` without a code prints a ten-character code, offers this Mac on
+the Thunderbolt bridge and waits ten minutes for the other Mac. With the
+code, it finds the waiting Mac on the bridge, verifies both sides hold
+the code and stores pairing keys on both Macs.
+
+- If discovery finds nothing, pass `--host` and `--port` from the first
+  Mac's output. Up to 4 codes can wait on one Mac at once.
+- When this Mac's cluster port is already held (for example by a running
+  `gmlx serve` or another `gmlx cluster pair`), `pair` hands its code to
+  that listener and waits on the port itself if that process exits. If
+  an unrelated program holds the port, press Ctrl-C and run `pair` again
+  with `--port`.
+- A server started before this Mac's first pairing stays in single-Mac
+  mode, so `pair` prints the exact restart command (`gmlx restart` for
+  background servers, `launchctl kickstart -k` for a `--headless`
+  service, or stop and start for a foreground terminal server).
+- Where the gmlx menu bar app is on disk, `pair` adds the macOS Local
+  Network keys for its next start ([Clusters](cluster.md#quick-start)).
+- A Mac never pairs with itself or with another Mac sharing a copied
+  `node.json`, and each Mac stores peers under distinct names.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `CODE`, positional | None | The code `gmlx cluster pair` printed on the other Mac, or `-` to read it from a prompt or stdin without putting it on the command line. |
+| `--host HOST` | Found on the Thunderbolt bridge | The other Mac's address. |
+| `--port N` | `cluster.port` | With a code, the other Mac's cluster port; without one, this Mac's. |
+| `--name NAME` | The name the other Mac reports | The name this Mac keeps for the other Mac, made a node name of lowercase letters, digits and dashes: `Studio Mac` is kept as `studio-mac`. |
+| `--config FILE` | The first default location | Read the cluster block from this config. |
+
+`status` prints this Mac's name, whether the cluster is on and why, the
+Thunderbolt bridge and its addresses, active splits, unfinished push
+part files with their sizes, and each paired Mac's reachability, round
+trip, chip, RAM and gmlx version. A paired Mac answers only while a gmlx
+process there holds the cluster port. When a peer is paired and the gmlx
+server on this Mac runs with its cluster off, `status` reports the
+reason and prints the restart command that starts its cluster.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--json` | Off | Emit JSON. |
+| `--offline` | Off | Read this Mac's records only, without connecting to the paired Macs. |
+| `--config FILE` | The first default location | Read the cluster block from this config. |
+
+`remove NAME` forgets a paired Mac, by its name or node id. This Mac
+refuses that Mac from then on. The other Mac keeps its record until
+`gmlx cluster remove` runs there too.
+
+`plan MODEL` prints which layers of the model each Mac would hold, what
+each share needs against the room that Mac offers, and why, as
+[Plan a split](cluster-tuning.md#plan-a-split) describes. It asks each paired Mac
+for its room and reads only the GGUF's header.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `MODEL`, positional | None | A GGUF, or a model id or alias of the config. |
+| `--ctx N` | The model's `cluster.ctx`, else its context | Context length to reserve KV for. |
+| `--width N` | The model's `cluster.width`, else `1` | Requests at once to reserve KV for. |
+| `--nodes A,B` | The plan's | Pin the Macs in layer order (this Mac at any position and at least one paired Mac), and plan a split even when the model fits here. |
+| `--cuts 40,62` | The plan's | Pin the layer each Mac after the first starts at, and plan a split even when the model fits here. |
+| `--json` | Off | Emit JSON. |
+| `--config FILE` | The first default location | Read the cluster block and the model from this config. |
+
+`bench MODEL` measures a split model on the server running on this Mac,
+as [Tune a split](cluster-tuning.md#tune-a-split) describes. Each arm pins a
+placement through `POST /v1/cluster/pin`, which reloads the model and
+may unload other models no request is using, then sends a warm request,
+which it does not count, and the timed ones. A request whose stream
+fails is kept in the results with its error and left out of the medians.
+It prints each arm's time to the first token, prefill and decode rates,
+and puts back the pin the model had. Run it while nothing else uses the
+model. A prefill-step sweep measures chunks up to the server's
+`prefill_step_size` and says when a prompt length is above it; measuring
+larger chunks needs a server started with a larger
+`server.prefill_step_size`. It exits with status 1 when the old pin could
+not be put back (the printed command does it) or the profile could not be
+saved; the `--out` file is written either way.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `MODEL`, positional | None | A model id of the running server's config. |
+| `--sweep cuts\|prefill-step` | `cuts` | `cuts`: one arm per cut list. `prefill-step`: one arm per prompt length of `--steps`, at one placement. |
+| `--cuts LIST` | The planner's cut and up to 5 more, spread over the cuts that fit | The cuts of one arm, such as `40` or `30,60`. Repeat the flag for more arms. With `--sweep prefill-step`, the one placement every arm runs at. |
+| `--steps LIST` | `256,512,1024,2048` | Each arm's prompt tokens, for `--sweep prefill-step`. A prompt up to [`prefill_step_size`](config.md#serverprefill_step_size) is one chunk. |
+| `--prompt-tokens N` | `512` | About how many tokens each prompt of a cut sweep has. |
+| `--max-tokens N` | `64` | Most tokens each request generates. A request ends sooner at its text's end unless the server runs with `--ignore-eos`; the results hold each count. |
+| `--repeat N` | `3` | Timed requests per arm, and checks of each paired Mac's round trip. |
+| `--out FILE` | None | Write the results as JSON, with the top level of `bench/serve-bench.py`: `meta`, `config`, `models` and `results`. |
+| `--save-profile` | Off | Save the measured times as the model's profile, which the planner reads at its next load. |
+| `--url URL` | The running server, else the config's host and port | The server's base URL. |
+| `--api-key KEY` | `GMLX_API_KEY`, else the config's `server.api_key` | The server's API key. A key given here shows in the process list, so prefer `GMLX_API_KEY`. |
+| `--restore-wait S` | `120` | Seconds to send a pin again while the model is still in use, for each arm and to put the old pin back. |
+| `--config FILE` | The running server, else the first default location | Read the server's address and key from this config. |
+
+`push MODEL` copies the GGUF, every shard of a split one, over the cable
+to a paired Mac whose gmlx server is running, into that Mac's
+`cluster.push_dir`, as [Copy a model to another Mac](cluster.md#copy-a-model-to-another-mac)
+describes. It sends nothing when that Mac holds the same GGUF, never
+overwrites a file, and resumes a push that stopped.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `MODEL`, positional | None | A GGUF, or a model id or alias of the config. |
+| `--to NAME` | The only paired Mac | The paired Mac to copy it to, by name or node id. |
+| `--verify-only` | Off | Check if that Mac holds the GGUF with the same identity and enough free disk space with `cluster.push_reserve_gb`, sending nothing. Exits 1 when absent. |
+| `--config FILE` | The first default location | Read the cluster block and the model from this config. |
+
 ## gmlx doctor
 
 `gmlx doctor` checks what a working setup needs and prints a PASS, WARN,
@@ -1456,7 +1583,9 @@ one family. Once `gmlx comfyui install` has run, its `comfyui` check reads
 each ComfyUI folder's link to the gmlx nodes and its version against the
 range the nodes were tested on. Its `stream marks` check warns about a
 `stream: experts` key that a folder scan wrote for a model that now fits
-in memory, which `gmlx sync-models` drops. No check uses the network.
+in memory, which `gmlx sync-models` drops. Once a Mac is paired, its
+`cluster` check reads the peer store's file mode and the Thunderbolt
+bridge's addresses. No check uses the network.
 
 ```sh
 gmlx doctor
@@ -1500,6 +1629,7 @@ These verbs also use other codes:
 | `status` | 0 when a server is running, 3 when none is. |
 | `restart` | 1 when a file the server needs is gone or its config does not load. The old server keeps running. |
 | `comfyui` | 1 for no ComfyUI, a `--comfyui-dir` that is not one, one too old, a `status` problem or no install, or a settings file that is not a JSON object. 2 for several. |
+| `cluster` | 1 on a failed action, missing file in `push --verify-only`, or unrecovered `bench` pin or profile. 130 on Ctrl-C during `pair`, `bench` or `push`. |
 | `list` | 2 when no config was found or it failed to load. |
 | `run` | 1 when the model fails to load or to generate, 2 when a flag, id or file is wrong and nothing has loaded yet, 130 when interrupted. |
 | `validate` | 0 when the file will load or the quants are listed, 1 when it will not load, 2 when the reference cannot be read. |

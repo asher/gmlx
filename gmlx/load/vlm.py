@@ -20,6 +20,7 @@ only through :func:`load_vlm_model` (CLI ``--mmproj``).
 
 from __future__ import annotations
 
+import copy
 import importlib
 import math
 import re
@@ -33,6 +34,7 @@ from . import loadlog, rope_scaling, rope_swap
 from .config_synth import synthesize_config
 from .dtypes import activation_dtype
 from gmlx.upstream.gdn_patches import require_tiled_gdn
+from .gguf_layout import clear_joined_after
 from .gguf_meta import first_nonzero_int, read_int
 from .loader import (
     _active_now,
@@ -6705,10 +6707,19 @@ def _swap_spec_language_model(model, model_type: str, *, log) -> None:
     log(f"[vlm] spec target: language_model -> {cls.__name__}")
 
 
+# The containers whose own sanitize runs at load: it applies the text
+# tower's transforms under language_model.*, which the text path gets
+# from sanitize=True (see load_vlm_model).
+_SANITIZED_VLM_TYPES = ("deepseek_v4_vl", "deepseek_v41_vl", HY4FLASH_VISION, HY4_VISION,
+                        INKLING2_VISION, MINIMAX_M3_VISION, NEMOCHONK_VISION)
+
+
 # Public entry point
+
 
 @loadlog.seeds
 @rope_scaling.scoped
+@clear_joined_after
 def load_vlm_model(
     gguf_path: str,
     mmproj_path: str,
@@ -6721,6 +6732,8 @@ def load_vlm_model(
     spec_target: bool = False,
     rope_override: rope_scaling.RopeOverride | None = None,
     decision: bool = False,
+    segment=None,
+    vlm_config: dict | None = None,
 ):
     """Load a K-quant LLM GGUF + an mmproj GGUF into an mlx-vlm ``Model``.
 
@@ -6745,6 +6758,14 @@ def load_vlm_model(
     ``decision=True``: the caller runs the decision forward, so a decision
     model loads (``gmlx.load.decision``); every other caller gets
     ``DecisionModelOnly`` for one.
+
+    ``segment`` (``gmlx.cluster.segment.Segment``, starting at layer 0)
+    loads the coordinator's share of a split model: the towers, the
+    embedding, the head and the language model's layers of the segment.
+    The text tensors of the other layers are not read, and those layers
+    are pruned before the weights load. ``vlm_config`` is the container's
+    config every Mac of the split builds (``gmlx.cluster.vision``), used
+    in place of the one synthesized here.
     """
     _log = loadlog.verbose_print
 
@@ -6770,12 +6791,21 @@ def load_vlm_model(
         scan_gguf(pf.shards[0], include_tensors=False).kv, llm_arch, mm_head)
     loadlog.stage("reading tensors")
     active_before = _active_now()
+    extra_skip: list[str] = []
+    if segment is not None:
+        from gmlx.cluster.segment import wire_skip
+
+        extra_skip = wire_skip(pf.shards, segment)
+        _log(f"[segment] layers {segment.start}-{segment.end - 1} of "
+             f"{segment.n_layers}: skipping {len(extra_skip)} tensors")
     arrays, kquant_meta, _arch, llm_meta, llm_shapes = load_gguf_wire_bytes(
-        gguf_path, zero_copy=zero_copy, shards=pf.shards, arch=llm_arch)
+        gguf_path, zero_copy=zero_copy, shards=pf.shards, arch=llm_arch,
+        extra_skip=extra_skip)
     from .loader import merge_indexer_sidecar
 
     merge_indexer_sidecar(gguf_path, llm_arch, arrays, kquant_meta, llm_meta,
-                          llm_shapes, zero_copy=zero_copy, log=_log)
+                          llm_shapes, zero_copy=zero_copy, log=_log,
+                          keep=None if segment is None else segment.holds)
     arrays, kquant_meta, n_coalesced = coalesce_split_experts(arrays, kquant_meta)
     if n_coalesced:
         _log(f"[vlm] coalesced {n_coalesced} split-expert groups -> stacked _exps")
@@ -6838,9 +6868,15 @@ def load_vlm_model(
 
     # 4. synth config + build the mlx-vlm Model (no nn.quantize).
     loadlog.stage("building model")
-    config = synthesize_vlm_config(
-        model_type, llm_meta, llm_shapes, mm_meta,
-        mm_tensor_names=set(mm_arrays), mm_shapes=mm_shapes)
+    if vlm_config is not None:
+        if vlm_config.get("model_type") != model_type:
+            raise ValueError(f"the split's config is for {vlm_config.get('model_type')!r}, "
+                             f"and these files make {model_type!r}")
+        config = copy.deepcopy(vlm_config)
+    else:
+        config = synthesize_vlm_config(
+            model_type, llm_meta, llm_shapes, mm_meta,
+            mm_tensor_names=set(mm_arrays), mm_shapes=mm_shapes)
     text_config = config.get("text_config", {})
     model, config = build_vlm_model(config)
     loadlog.fact("model_type", config.get("model_type"))
@@ -6864,6 +6900,18 @@ def load_vlm_model(
     #     swap replaces with the owned classes.
     if spec_target:
         _swap_spec_language_model(model, model_type, log=_log)
+
+    # Bind segment_owner after any language-model swap so pruning targets the
+    # active language model rather than the discarded one.
+    before_load = None
+    if segment is not None:
+        from gmlx.cluster.vision import segment_owner
+
+        owner, seg_adapter = segment_owner(model, model_type, vlm_config or config, segment)
+
+        def prune() -> None:
+            seg_adapter.prune(owner, segment)
+        before_load = prune
 
     # 3a. GGUF V-head order for asymmetric linear-attention K/V heads
     #     (hybrid SSM+attn text towers, e.g. Qwen3.5/3.6). convert_hf_to_gguf
@@ -6898,21 +6946,24 @@ def load_vlm_model(
     # minimax_m3_vision: the same, for the indexer gating and narrowing.
     # hy_v4_flash_vl, hy_v4_vl: the same, to drop the blocks past the trunk.
     # inkling2_vl: the same, to split the packed loop message queries.
+    if segment is None:
+        source_key = weights_source_key(*pf.shards, mmproj_path)
+    else:
+        from .loader import segment_source_key
+
+        source_key = segment_source_key((*pf.shards, mmproj_path), segment)
     _install_and_load(model, hf_weights, hf_kquant_meta, log=_log,
-                      sanitize=(model_type in ("deepseek_v4_vl",
-                                                 "deepseek_v41_vl",
-                                                 HY4FLASH_VISION,
-                                                 HY4_VISION,
-                                                 INKLING2_VISION,
-                                                 MINIMAX_M3_VISION,
-                                                 NEMOCHONK_VISION)),
+                      sanitize=model_type in _SANITIZED_VLM_TYPES,
                       no_alias=owned_names,
                       **float_dtype_rules(model_type),
-                      source_key=weights_source_key(*pf.shards, mmproj_path),
+                      source_key=source_key,
                       active_before=active_before,
-                      deferred_tables=load_table_sources(pf.shards, llm_arch),
+                      deferred_tables=load_table_sources(
+                          pf.shards, llm_arch,
+                          holds=None if segment is None else segment.holds),
                       hadamard=hadamard_targets_for(
-                          llm_meta, llm_arch, llm_shapes))
+                          llm_meta, llm_arch, llm_shapes),
+                      before_load=before_load)
     counts, n_fused_gemv = install_view_rebinds(model, model_type)
     if counts is not None:
         _log(f"[vlm] qwen4_exp: fused GDN decode on {counts['gdn_fused']} "
@@ -6978,3 +7029,94 @@ def load_vlm_model(
     if return_tokenizer:
         return model, config, processor, mtp_tokenizer
     return model, config, processor
+
+
+@loadlog.seeds
+@clear_joined_after
+def load_vlm_segment(gguf_path: str, config: dict, segment, *, zero_copy: bool = True,
+                     verbose: bool = False, on_read=None):
+    """Layers ``segment`` of the language model of a split VLM, on a Mac
+    that runs no tower and may hold no mmproj. ``config`` is the
+    container's config as the coordinator builds it (its LOAD carries
+    it), so every Mac of the split runs the same language model class.
+    The container is built from it, its towers and the other Macs' layers
+    are pruned before the weights load, and only the segment's tensors of
+    the text GGUF are read.
+
+    Returns ``(owner, adapter)``: the language model and its cluster
+    adapter. Raises ClusterRefusal for a container type no split covers,
+    or a layer count other than the one the segment was planned for."""
+    from gmlx.cluster import vision
+    from gmlx.cluster.segment import wire_skip
+
+    from .loader import merge_indexer_sidecar, segment_source_key
+    from .populate import maybe_populate_for_load, wait_for
+
+    _log = loadlog.verbose_print
+    model_type = str(config["model_type"])
+    loadlog.stage("reading gguf metadata")
+    pf = preflight(gguf_path)
+    llm_arch = pf.arch
+    maybe_populate_for_load(pf.shards, log=_log, keep=segment.holds, on_read=on_read)
+    loadlog.stage("reading tensors")
+    active_before = _active_now()
+    extra_skip = wire_skip(pf.shards, segment)
+    _log(f"[segment] layers {segment.start}-{segment.end - 1} of {segment.n_layers} "
+         f"of a {model_type} language model: skipping {len(extra_skip)} tensors")
+    arrays, kquant_meta, _arch, llm_meta, llm_shapes = load_gguf_wire_bytes(
+        gguf_path, zero_copy=zero_copy, shards=pf.shards, arch=llm_arch,
+        extra_skip=extra_skip)
+    merge_indexer_sidecar(gguf_path, llm_arch, arrays, kquant_meta, llm_meta,
+                          llm_shapes, zero_copy=zero_copy, log=_log, keep=segment.holds)
+    arrays, kquant_meta, _n = coalesce_split_experts(arrays, kquant_meta)
+    owned_names: set[str] = set()
+    hf_weights, hf_kquant_meta, _stats = remap_arrays(
+        arrays, kquant_meta, llm_arch, target_prefix=vision.lm_path(model_type),
+        n_head=read_int(llm_meta, f"{llm_arch}.attention.head_count"),
+        n_head_kv=first_nonzero_int(llm_meta, f"{llm_arch}.attention.head_count_kv"),
+        owned_names=owned_names)
+
+    loadlog.stage("building model")
+    model, built = build_vlm_model(copy.deepcopy(config))
+    loadlog.fact("model_type", model_type)
+    owner, adapter = vision.segment_owner(model, model_type, config, segment)
+    require_tiled_gdn(model, built.get("text_config", {}))
+    scale_text_rope(model, built)
+
+    def prune():
+        vision.prune_towers(model, model_type)
+        adapter.prune(owner, segment)
+
+    _install_and_load(model, hf_weights, hf_kquant_meta, log=_log,
+                      sanitize=model_type in _SANITIZED_VLM_TYPES,
+                      no_alias=owned_names,
+                      **float_dtype_rules(model_type),
+                      source_key=segment_source_key(pf.shards, segment),
+                      active_before=active_before,
+                      deferred_tables=load_table_sources(pf.shards, llm_arch,
+                                                         holds=segment.holds),
+                      hadamard=hadamard_targets_for(llm_meta, llm_arch, llm_shapes),
+                      before_load=prune)
+    install_view_rebinds(model, model_type)
+    materialize_module_arrays(model)
+    wait_for(pf.shards, log=_log)
+    collect_after_load()
+    if owner is not model:
+        import weakref
+
+        # Transfer container-level load metadata onto the returned language-model
+        # owner so dropping the VLM wrapper keeps weights keys and expert-store
+        # back-references alive.
+        for attr in ("_kq_weights_key", "_kq_resident_arrays"):
+            if attr in model.__dict__:
+                object.__setattr__(owner, attr, model.__dict__[attr])
+        for _, mod in owner.named_modules():
+            src = mod.__dict__.get("_kq_store_src")
+            if (isinstance(src, tuple) and len(src) == 3 and src[2] is not None
+                    and src[2]() is model):
+                object.__setattr__(mod, "_kq_store_src",
+                                   (src[0], src[1], weakref.ref(owner)))
+    from gmlx.gen.prefill_decay import note_resident_model
+
+    note_resident_model(owner)
+    return owner, adapter

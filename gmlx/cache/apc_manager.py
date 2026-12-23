@@ -639,11 +639,37 @@ class GmlxAPCManager(_apc.APCManager):
     def store_exact_cache(self, token_ids, prompt_cache, *, extra_hash=0,
                           materialize=None):
         salt = salt_at(extra_hash, len(token_ids)) ^ self._exact_extra_salt
+        has_remote = any(getattr(c, "cluster_remote", False) for c in prompt_cache)
+        if has_remote:
+            if materialize is not None and any(
+                getattr(c, "cluster_remote", False) and getattr(c, "evicted", False)
+                for c in prompt_cache
+            ):
+                return False
+            # Register before inserting into _exact_cache so an eviction
+            # arriving right after prefix_cache_clone is not missed.
+            from gmlx.cluster.cache import watch_prefix_cache
+
+            watch_prefix_cache(self, prompt_cache)
         out = super().store_exact_cache(
             token_ids, prompt_cache, extra_hash=salt, materialize=materialize)
         if out:
-            self.kq_record("exact", _apc._sequence_hash(
-                tuple(int(t) for t in token_ids), salt, self.block_size))
+            key = _apc._sequence_hash(
+                tuple(int(t) for t in token_ids), salt, self.block_size)
+            self.kq_record("exact", key)
+            if has_remote:
+                from gmlx.cluster.cache import drop_evicted_prefix_entries
+
+                seen_segs: set[int] = set()
+                for c in prompt_cache:
+                    seg = getattr(c, "segment", None)
+                    if (getattr(c, "cluster_remote", False) and seg is not None
+                            and id(seg) not in seen_segs):
+                        seen_segs.add(id(seg))
+                        drop_evicted_prefix_entries(self, seg)
+                with self.lock:
+                    if key not in self._exact_cache:
+                        out = False
         self._trim_exact_to_budget()
         return out
 
@@ -762,13 +788,17 @@ class GmlxAPCManager(_apc.APCManager):
         tests never stop a store). A block store runs as one
         uninterrupted call between governed ticks (~30 s for an
         80k-token row), so it checks the floor itself per block and
-        stops storing rather than wiring the box past it."""
+        stops storing rather than wiring the box past it. MLX's cache is
+        cleared first when a take of peer bytes landed since the last
+        clear, as its buffers may read as wired."""
+        from gmlx.cluster import memory as cluster_memory
         from gmlx.serve.governor import armed_kernel_floor_bytes
         from gmlx.serve.kernel_vm import unwired_bytes
 
         floor = armed_kernel_floor_bytes()
         if floor <= 0:
             return False
+        cluster_memory.clear_if_dirty()
         unw = unwired_bytes()
         return unw is not None and unw < floor
 

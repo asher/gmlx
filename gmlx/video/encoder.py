@@ -101,7 +101,7 @@ def attach_tower(handle, path: str, mmproj: str) -> None:
     from gmlx.gen import prefill_decay as pd
     from gmlx.image import text_encoder as te
     from gmlx.load import loadlog, vlm
-    from gmlx.load.headerscan import scan_gguf
+    from gmlx.load.headerscan import scan_gguf, scan_shards
     from gmlx.load.loader import (collect_after_load,
                                   materialize_module_arrays,
                                   weights_source_key)
@@ -117,7 +117,7 @@ def attach_tower(handle, path: str, mmproj: str) -> None:
     if getattr(text, "vision_tower", None) is not None:
         raise RuntimeError("the encoder holds its vision tower already")
     shards = find_split_shards(path)
-    scans = [scan_gguf(s, array_limit=1 << 62) for s in shards]
+    scans = scan_shards(shards, array_limit=1 << 62)
     kv = scans[0].kv
     arch = kv["general.architecture"]
     shapes = {t.name: list(t.shape) for s in scans for t in s.tensors}
@@ -176,17 +176,19 @@ def attach_tower(handle, path: str, mmproj: str) -> None:
                for v in dict(tree_flatten(tower.parameters())).values())
     # The tower's 32-bit tensors stay views of the file, which MLX's
     # active memory does not count.
+    # Check only the thread-local owner so a concurrent chat build's global
+    # _WEIGHTS_OWNER does not claim the vision tower's untracked weights.
     window = (handle.weights_owner is not None
-              and pd.untracked_weights_owner() is None)
+              and pd.thread_untracked_weights_owner() is None)
     if window:
-        pd.set_untracked_weights_owner(handle.weights_owner)
+        pd.set_thread_untracked_weights_owner(handle.weights_owner)
     try:
         pd.note_untracked_weights(
             max(0, held - max(0, mx.get_active_memory() - active)),
             key=weights_source_key(mmproj))
     finally:
         if window:
-            pd.set_untracked_weights_owner(None)
+            pd.set_thread_untracked_weights_owner(None)
     object.__setattr__(model, "_kq_weights_key",
                        getattr(text, "_kq_weights_key", None))
     materialize_module_arrays(model)

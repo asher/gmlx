@@ -287,7 +287,7 @@ def oversize_tables(shards: list[str], arch: str | None,
 def deferred_tables(shards: list[str], arch: str | None,
                     cap: int | None = None, *, budget: int | None = None,
                     latched: bool | None = None, env=None,
-                    hold: bool = True) -> dict[str, TableSource]:
+                    hold: bool = True, holds=None) -> dict[str, TableSource]:
     """Streamable tables of ``arch`` in ``shards`` that a load reads from
     the file, as wire name -> source: the oversize ones, and, on an arch
     that reads its tables ahead (``table_stream.tables_read_ahead``), all
@@ -298,23 +298,33 @@ def deferred_tables(shards: list[str], arch: str | None,
     streams the tables instead. ``hold`` False reads from the file the
     tables a load would hold as their bytes (``ram_tables``): a load no
     check before it cleared for the hold. ``budget`` defaults to the
-    device stream budget. A function of the files, the build and the
-    budget: the wire load calls it for the skip list, the model install
-    for the sources."""
+    device stream budget. ``holds``, a test on tensor names, is a load of
+    part of the file (a split model's segment): its tables and the bytes
+    it reads stand for the file's, and no arch's hold rule applies to it
+    (``table_stream.holds_tables``), so it reads them from the file
+    whenever the rest of it fits, as the planner prices each range; a
+    model set to ``tables: memory`` still holds them. A function of the
+    files, the build and the budget: the wire load calls it for the skip
+    list, the model install for the sources."""
     from .table_stream import latched as table_latch
     from .table_stream import tables_read_ahead, unflagged_tables_stream
 
     if cap is None:
         cap = max_buffer_bytes()
     sources, held = _table_sources(shards, arch, cap)
+    if holds is not None:
+        sources = {n: s for n, s in sources.items() if holds(n)}
+        held &= sources.keys()
     if not sources:
         return {}
     if latched is None:
         latched = table_latch()
+    # The arch whose hold rule the load follows: none for a segment.
+    rule = arch if holds is None else None
     # The tables the load may hold as their bytes, when nothing reads them
     # from the file: a stream flag leaves them to the file, as before.
     ram = (set() if latched or not hold else
-           {n for n in held if _ram_candidate(arch, sources[n], cap, env)})
+           {n for n in held if _ram_candidate(rule, sources[n], cap, env)})
     if (not latched and len(held) - len(ram) < len(sources)
             and tables_read_ahead(arch)):
         if budget is None:
@@ -323,10 +333,13 @@ def deferred_tables(shards: list[str], arch: str | None,
             budget = stream_budget_bytes()
         from gmlx.load.discovery import text_tensor_bytes
 
-        text = text_tensor_bytes(shards[0]) if shards else None
+        if holds is None:
+            text = text_tensor_bytes(shards[0]) if shards else None
+        else:
+            text = _held_bytes(shards, holds)
         tbytes = sum(s.nbytes for s in sources.values())
         if text and unflagged_tables_stream(shards[0], text, tbytes, budget,
-                                            env, arch):
+                                            env, rule):
             return sources
         if budget is None or not text or text > budget:
             # A load over the budget whole reads them from the file.
@@ -336,7 +349,8 @@ def deferred_tables(shards: list[str], arch: str | None,
 
 def ram_tables(shards: list[str], arch: str | None, cap: int | None = None,
                *, budget: int | None = None, latched: bool | None = None,
-               env=None, hold: bool = True) -> dict[str, TableSource]:
+               env=None, hold: bool = True,
+               holds=None) -> dict[str, TableSource]:
     """Streamable tables of ``arch`` in ``shards`` that a load holds in
     memory as their file bytes, as wire name -> source: the F8_E4M3
     tables of an arch that holds its tables when they fit, or of a model
@@ -345,18 +359,21 @@ def ram_tables(shards: list[str], arch: str | None, cap: int | None = None,
     if cap is None:
         cap = max_buffer_bytes()
     sources, held = _table_sources(shards, arch, cap)
+    if holds is not None:
+        sources = {n: s for n, s in sources.items() if holds(n)}
+        held &= sources.keys()
     if not held or not hold:
         return {}
     deferred = deferred_tables(shards, arch, cap, budget=budget,
-                               latched=latched, env=env)
+                               latched=latched, env=env, holds=holds)
     return {n: s for n, s in sources.items()
             if n in held and n not in deferred}
 
 
 def load_table_sources(shards: list[str], arch: str | None,
                        cap: int | None = None, *, env=None,
-                       latched: bool | None = None, hold: bool | None = None
-                       ) -> dict[str, TableSource]:
+                       latched: bool | None = None, hold: bool | None = None,
+                       holds=None) -> dict[str, TableSource]:
     """The tables the wire load of ``shards`` skips, as wire name ->
     source: those it reads from the file (``deferred_tables``) and those
     it holds as their bytes (``ram_tables``, flagged ``in_ram``). The
@@ -368,16 +385,25 @@ def load_table_sources(shards: list[str], arch: str | None,
 
     if hold is None:
         hold = bool(shards) and table_hold_allowed(shards[0])
-    kw = dict(env=env, latched=latched, hold=hold)
+    kw = dict(env=env, latched=latched, hold=hold, holds=holds)
     out = dict(deferred_tables(shards, arch, cap, **kw))
     for name, src in ram_tables(shards, arch, cap, **kw).items():
         src.in_ram = True
         out[name] = src
     if not hold:
-        for name in ram_tables(shards, arch, cap, env=env, latched=latched):
+        for name in ram_tables(shards, arch, cap, env=env, latched=latched,
+                               holds=holds):
             if name in out:
                 out[name].unchecked = True
     return out
+
+
+def _held_bytes(shards: list[str], holds) -> int:
+    """Bytes of the tensors of ``shards`` whose names pass ``holds``."""
+    from gmlx.load.headerscan import scan_gguf
+
+    return sum(int(t.nbytes) for shard in shards
+               for t in scan_gguf(shard, array_limit=0).tensors if holds(t.name))
 
 
 def oversize_names(path: str, cap: int | None = None) -> list[str]:

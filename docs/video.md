@@ -237,7 +237,7 @@ gmlx video generate h3 --size 768x1344 --seconds 10 --prompt "..."
 ```
 
 This portrait clip needs 48 GB with `h3`, 36 GB with `h3-base`, or
-64 GB with `fasth3`.
+48 GB with `fasth3`.
 
 The Turbo LoRAs were made for a short side of 768, as in 1344x768,
 768x1344 and 768x768. A longer or larger clip takes more memory, and its
@@ -248,9 +248,9 @@ The largest clip each Mac makes:
 
 | Mac memory | `h3` and `h3-fast` | `h3-base` | `fasth3` |
 |------------|--------------------|-----------|----------|
-| 32 GB | 1344x768, 5 s | 1344x768, 5 s, or 768x768 up to 10 s | 768x768, 5 s |
-| 36 GB | 1344x768, 5 s, or 768x768 up to 10 s | 1344x768 up to 10 s, or 768x768 up to 15 s | 1344x768, 5 s |
-| 48 GB | 1344x768 up to 10 s, or 768x768 up to 15 s | 1344x768 up to 15 s | 1344x768, 5 s, or 768x768 up to 15 s |
+| 32 GB | 1344x768, 5 s, or 768x768 up to 10 s | 1344x768, 5 s, or 768x768 up to 15 s | 768x768, 5 s |
+| 36 GB | 1344x768, 5 s, or 768x768 up to 15 s | 1344x768 up to 10 s, or 768x768 up to 15 s | 1344x768, 5 s, or 768x768 up to 10 s |
+| 48 GB | 1344x768 up to 15 s | 1344x768 up to 15 s | 1344x768 up to 10 s, or 768x768 up to 15 s |
 | 64 GB or more | 1344x768 up to 15 s | 1344x768 up to 15 s | 1344x768 up to 15 s |
 
 At [`--int8 linears` or `all`](#faster-clips-with-int8), each model
@@ -259,9 +259,9 @@ downloads:
 
 | Mac memory | `h3` and `h3-fast` at `linears` or `all` | `fasth3` at `linears` |
 |------------|-------------------------------------------|-----------------------|
-| 32 GB | No clip | No clip |
-| 36 GB | None at 768x768 or larger | None at 768x768 or larger |
-| 48 GB | 1344x768, 5 s, or 768x768 up to 10 s | 768x768, 5 s |
+| 32 GB | Up to 256x256, 22 frames | No clip |
+| 36 GB | Up to 512x512, 5 s | None at 768x768 or larger |
+| 48 GB | 1344x768, 5 s, or 768x768 up to 10 s | 1344x768, 5 s |
 | 64 GB | 1344x768 up to 15 s | 1344x768 up to 10 s, or 768x768 up to 15 s |
 | 96 GB or more | 1344x768 up to 15 s | 1344x768 up to 15 s |
 
@@ -274,10 +274,10 @@ images:
 |------|----------|---------|
 | Text alone | 32 GB | 32 GB |
 | A first frame or a last frame | 32 GB | 32 GB |
-| A first frame and a last frame | 36 GB | 32 GB |
+| A first frame and a last frame | 32 GB | 32 GB |
 | An image guide | 32 GB | 32 GB |
 | A 5-frame guide video with its sound | 32 GB | 32 GB |
-| A 22-frame guide video with its sound | 36 GB | 32 GB |
+| A 22-frame guide video with its sound | 32 GB | 32 GB |
 | 5 seconds of guide sound | 32 GB | 32 GB |
 | A 362-frame guide video with its sound, in a 15 second clip | 96 GB | 64 GB |
 
@@ -394,9 +394,9 @@ caption.
 the chat model before loading the text encoder. `gmlx serve` also unloads
 the chat model before loading the video model, so on Macs without room for
 both, each prompt swaps them. Because captions can reach 6,144 tokens, a
-served entry with an upsampler reserves extra memory. On a 32 GB Mac, an
-`h3` entry with an upsampler fits at 768x768 (set `defaults.size: 768x768`)
-rather than 1344x768, while 36 GB Macs fit 1344x768.
+served entry with an upsampler reserves extra memory. With the default
+GPU limit, both 32 GB and 36 GB Macs fit an `h3` entry with an upsampler
+at 1344x768.
 
 [`POST /v1/videos`](video-api.md) rewrites prompts the same way as the CLI,
 and so does the server for the `gmlx MiniMax-H3 Image to Video` node in
@@ -459,8 +459,8 @@ entry's configured `adapters` and ignores per-request `adapters`). On a
 | LoRA | Beside `h3-base` | Beside `h3` |
 |------|------------------|-------------|
 | `--adapter` on `gmlx video generate` | A bf16 file of up to 5 GB | A bf16 file of up to 800 MB |
-| The `adapters` of a `gmlx serve` entry with that default clip | A bf16 file of up to 3 GB | None |
-| A ComfyUI step LoRA sent to that entry | About 1.4 GB of memory free | About 1.2 GB of memory free |
+| The `adapters` of a `gmlx serve` entry with that default clip | A bf16 file of up to 3 GB | A small bf16 file |
+| A ComfyUI step LoRA sent to that entry | About 2.6 GB of memory free | About 2.4 GB of memory free |
 
 A LoRA that does not fit is refused with the memory it needs, as the
 [LoRA refusal](troubleshooting.md#a-lora-is-refused-for-memory)

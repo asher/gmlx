@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import threading
 import time
 
 from fastapi import Request  # module-level so stringized annotations resolve
@@ -69,6 +70,8 @@ def _models_payload() -> dict:
     pool = _get_pool()
     if pool is not None:
         for e in pool.stats()["resident"]:
+            if e.get("kind") == "segment":   # another Mac's layers, no model here
+                continue
             resident.add(e["model_path"])
             if e["pinned"]:
                 pinned.add(e["model_path"])
@@ -502,6 +505,8 @@ def _resident_models_view() -> list:
     out = []
     for e in pool.stats()["resident"]:
         kind = e.get("kind", "chat")
+        if kind == "segment":           # another Mac's layers, no model here
+            continue
         if kind == "image":
             ids = serving.image_ids_for_path(e["model_path"])
         elif kind == "video":
@@ -522,6 +527,7 @@ def _resident_models_view() -> list:
             "idle_s": round(e.get("idle_s", 0.0), 1),
             "ttl_s": e.get("ttl_s"),
             "kv_quant": e.get("kv_quant"),
+            **({"remote_bytes": e["remote_bytes"]} if "remote_bytes" in e else {}),
         })
     return out
 
@@ -648,10 +654,30 @@ def install_runtime_snapshot_enrichment() -> None:
             base["requests"] = live_requests_view()
         except Exception:
             _log.debug("metrics snapshot: requests unavailable", exc_info=True)
+        try:
+            from . import cluster as serve_cluster
+
+            node = serve_cluster.node()
+            if node is not None:
+                from gmlx.cluster.routes import node_view
+
+                base["cluster"] = node_view(node)
+        except Exception:
+            _log.debug("metrics snapshot: cluster unavailable", exc_info=True)
         return base
 
     snapshot.__dict__[_PATCH_FLAG] = True
     app._server_runtime_snapshot = link(snapshot, original)
+
+
+# The cluster's routes
+def install_cluster_routes() -> None:
+    """``GET /v1/cluster``, ``POST /v1/cluster/plan``, ``POST
+    /v1/cluster/pin`` and ``GET /v1/cluster/ledger``
+    (``gmlx.cluster.routes``). Idempotent."""
+    from gmlx.cluster import routes as cluster_routes
+
+    cluster_routes.install(importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app)
 
 
 # Pool-aware /unload + /v1/reload
@@ -714,9 +740,12 @@ def install_pool_aware_unload() -> None:
             # Same rule: a model skipped as busy keeps its preload hold.
             _release_preload_holds(pool, None, only_evicted=True)
         busy = pool.busy_paths() if pool is not None else []
-        if busy:
+        # The layers another Mac runs a request on stay too.
+        segments = pool.busy_segments() if pool is not None else []
+        if busy or segments:
             return {"status": "success" if cleared else "busy",
-                    "skipped_busy": [os.path.basename(p) for p in busy]}
+                    "skipped_busy": [os.path.basename(p) for p in busy],
+                    **({"skipped_segments": segments} if segments else {})}
         return {"status": "success" if cleared else "no_model_loaded"}
 
     _remove_routes(app, "/unload")
@@ -1180,6 +1209,7 @@ _WARM_DEFAULT = object()
 # lives as long as the lifespan context - here, as long as this module). An
 # explicit ``/unload`` releases them (see _release_preload_holds).
 _PRELOAD_HOLDS: list = []
+_PRELOAD_HOLDS_LOCK = threading.Lock()
 
 
 def _accepts_ignore_retained(fn) -> bool:
@@ -1211,6 +1241,14 @@ def _clear_ignoring_retained(pool) -> bool:
     return pool.clear()
 
 
+def _prune_preload_holds(holds) -> None:
+    """Drop stale holds from ``_PRELOAD_HOLDS`` after forced teardown or
+    failed re-home (their refcounts were already cleaned up by the pool)."""
+    dead = {id(h) for h in holds}
+    with _PRELOAD_HOLDS_LOCK:
+        _PRELOAD_HOLDS[:] = [h for h in _PRELOAD_HOLDS if id(h) not in dead]
+
+
 def _release_preload_holds(pool, path, *, only_evicted: bool = False) -> int:
     """Drop the preload's lifetime hold(s) on ``path`` (every path when
     None). With ``only_evicted`` the holds whose entry is still resident
@@ -1220,10 +1258,46 @@ def _release_preload_holds(pool, path, *, only_evicted: bool = False) -> int:
     it is TTL/LRU-managed like any other until a ``/v1/reload`` with
     ``preload`` re-pins it."""
     released = 0
-    for hold in list(_PRELOAD_HOLDS):
+    taker = getattr(pool, "take_retained_hold", None)
+    with _PRELOAD_HOLDS_LOCK:
+        snapshot = list(_PRELOAD_HOLDS)
+    for hold in snapshot:
+        if callable(taker) and hasattr(hold, "_pool"):
+            action, entry, end = taker(hold, path, only_evicted=only_evicted)
+            if action == "skip":
+                continue
+            if action == "gone":
+                with _PRELOAD_HOLDS_LOCK:
+                    try:
+                        _PRELOAD_HOLDS.remove(hold)
+                    except ValueError:
+                        pass
+                continue
+            try:
+                if entry is not None:
+                    pool.release(entry)
+            except Exception:
+                _log.warning("preload hold release failed", exc_info=True)
+            finally:
+                if end is not None:
+                    try:
+                        end()
+                    except Exception:
+                        _log.warning("preload hold end hook failed", exc_info=True)
+            with _PRELOAD_HOLDS_LOCK:
+                try:
+                    _PRELOAD_HOLDS.remove(hold)
+                except ValueError:
+                    pass
+            released += 1
+            continue
         entry = getattr(hold, "_entry", None)
         if entry is None:
-            _PRELOAD_HOLDS.remove(hold)
+            with _PRELOAD_HOLDS_LOCK:
+                try:
+                    _PRELOAD_HOLDS.remove(hold)
+                except ValueError:
+                    pass
             continue
         if path is not None and str(entry.model_path) != str(path):
             continue
@@ -1245,7 +1319,11 @@ def _release_preload_holds(pool, path, *, only_evicted: bool = False) -> int:
             _log.warning("preload hold release failed; keeping it tracked",
                          exc_info=True)
             continue
-        _PRELOAD_HOLDS.remove(hold)
+        with _PRELOAD_HOLDS_LOCK:
+            try:
+                _PRELOAD_HOLDS.remove(hold)
+            except ValueError:
+                pass
         released += 1
     return released
 
@@ -1352,7 +1430,8 @@ def _load_deferral(exc: BaseException):
     return None
 
 
-def spawn_preload_warm(model_id: str | None, extras=(), *, retain: bool = True):
+def spawn_preload_warm(model_id: str | None, extras=(), *, retain: bool = True,
+                       ready=None):
     """Background-load the preload set without blocking startup. With
     ``retain`` (a pinned primary), ``model_id`` keeps its busy hold for the
     process lifetime so it stays eviction-proof - the same effect mlx-vlm's
@@ -1372,6 +1451,12 @@ def spawn_preload_warm(model_id: str | None, extras=(), *, retain: bool = True):
     import threading
 
     def _run():
+        if ready is not None:
+            ready.wait()
+        else:
+            from .cluster import wait_cluster_ready
+
+            wait_cluster_ready()
         _warm_context_lengths()
         if model_id:
             try:
@@ -1386,7 +1471,8 @@ def spawn_preload_warm(model_id: str | None, extras=(), *, retain: bool = True):
                     if hold is not None and not retain:
                         hold.release()
                     elif hold is not None:
-                        _PRELOAD_HOLDS.append(hold)   # retain -> eviction-proof
+                        with _PRELOAD_HOLDS_LOCK:
+                            _PRELOAD_HOLDS.append(hold)   # retain -> eviction-proof
                         pool = _get_pool()
                         if pool is not None and hasattr(pool, "mark_retained"):
                             pool.mark_retained(hold)  # not an in-flight stream

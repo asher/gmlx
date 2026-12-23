@@ -863,7 +863,7 @@ def _hint(capsys) -> str:
 
 @pytest.mark.parametrize("recipe, variant, argv, size", [
     ("fasth3", hf.FASTH3, (), "768x768"),
-    ("h3-base", None, ("--size", "1344x1344"), "1344x768"),
+    ("h3-base", None, ("--size", "1408x1408"), "1344x768"),
     ("h3-base", None, ("--size", "1088x1920"), "768x1344")])
 def test_a_clip_too_large_for_the_mac_names_the_largest_size_inside_it(
         run, monkeypatch, files, capsys, recipe, variant, argv, size):
@@ -878,32 +878,32 @@ def test_a_clip_too_large_for_the_mac_names_the_largest_size_inside_it(
     assert run("--size", size, variant=variant) == "encoder"
 
 
-@pytest.mark.parametrize("argv", [("--seconds", "10"), ("--frames", "175")])
+@pytest.mark.parametrize("argv", [("--seconds", "10"), ("--frames", "209")])
 def test_a_length_no_size_fits_names_the_longest_768x768_clip(
         run, monkeypatch, files, capsys, argv):
-    """FastH3 on a 32 GB Mac fits 768x768 up to 158 frames."""
+    """FastH3 on a 32 GB Mac fits 768x768 up to 192 frames."""
     vsa_kernel(monkeypatch)
     _pinned(files, "fasth3", monkeypatch, 32)
     assert run(*argv, variant=hf.FASTH3) == 1
     assert run.loads == []
     assert _hint(capsys) == (
         "No 768x768 clip fits at this length; try --size 768x768 --frames "
-        "158 (6.58 s), the longest 768x768 clip that fits")
-    assert run("--size", "768x768", "--frames", "158",
+        "192 (8.00 s), the longest 768x768 clip that fits")
+    assert run("--size", "768x768", "--frames", "192",
                variant=hf.FASTH3) == "encoder"
 
 
 def test_a_clip_under_768x768_names_its_own_longest_clip(run, monkeypatch,
                                                          files, capsys):
-    """FastH3 at 640x640 on a 32 GB Mac fits up to 226 frames."""
+    """FastH3 at 640x640 on a 32 GB Mac fits up to 277 frames."""
     vsa_kernel(monkeypatch)
     _pinned(files, "fasth3", monkeypatch, 32)
     assert run("--size", "640x640", "--seconds", "15",
                variant=hf.FASTH3) == 1
     assert run.loads == []
     assert _hint(capsys) == (
-        "Try --frames 226 (9.41 s), the longest 640x640 clip that fits")
-    assert run("--size", "640x640", "--frames", "226",
+        "Try --frames 277 (11.54 s), the longest 640x640 clip that fits")
+    assert run("--size", "640x640", "--frames", "277",
                variant=hf.FASTH3) == "encoder"
 
 
@@ -919,13 +919,13 @@ def _bf16_lora(path, size: int) -> str:
 
 def test_a_large_lora_names_the_107_frame_768x768_clip(
         run, monkeypatch, files, tmp_path, capsys):
-    """FastH3 with a 2.2 GB bf16 LoRA on a 32 GB Mac: a 768x768 clip
+    """FastH3 with a 2.2 GB bf16 LoRA on a 30 GB Mac: a 768x768 clip
     fits at 107 frames and not at 124."""
     from gmlx.video import pipeline
 
     monkeypatch.setattr(pipeline, "vet_adapter", lambda *a, **k: None)
     vsa_kernel(monkeypatch)
-    _pinned(files, "fasth3", monkeypatch, 32)
+    _pinned(files, "fasth3", monkeypatch, 30)
     lora = _bf16_lora(tmp_path / "style.safetensors", 2_200_000_000)
     assert run("--adapter", str(lora), variant=hf.FASTH3) == 1
     assert run.loads == []
@@ -937,8 +937,8 @@ def test_a_large_lora_names_the_107_frame_768x768_clip(
 
 
 @pytest.mark.parametrize("recipe, variant, gb, base", [
-    ("fasth3", hf.FASTH3, 2.0, ", or with h3-base"),
-    ("h3-base", catalog.RECIPES["h3-base"].variant, 2.5, "")])
+    ("fasth3", hf.FASTH3, 2.3, ", or with h3-base"),
+    ("h3-base", catalog.RECIPES["h3-base"].variant, 2.8, "")])
 def test_stacked_loras_that_leave_no_clip_name_their_memory(
         run, monkeypatch, files, tmp_path, capsys, recipe, variant, gb,
         base):
@@ -965,7 +965,7 @@ def test_stacked_loras_that_leave_no_clip_name_their_memory(
 
 def test_stacked_loras_that_leave_a_clip_under_768x768_keep_the_hint(
         run, monkeypatch, files, tmp_path, capsys):
-    """FastH3 with two 1.9 GB bf16 LoRAs on a 32 GB Mac: no 768x768 clip
+    """FastH3 with two 2.18 GB bf16 LoRAs on a 32 GB Mac: no 768x768 clip
     fits down to 5 frames, and a 512x512 one does."""
     from gmlx.video import pipeline
 
@@ -974,7 +974,7 @@ def test_stacked_loras_that_leave_a_clip_under_768x768_keep_the_hint(
     _pinned(files, "fasth3", monkeypatch, 32)
     argv = [x for name in ("style", "subject") for x in (
         "--adapter", _bf16_lora(tmp_path / f"{name}.safetensors",
-                                1_900_000_000))]
+                                2_180_000_000))]
     assert run(*argv, variant=hf.FASTH3) == 1
     assert run.loads == []
     assert _hint(capsys) == "Try a smaller size or a shorter clip"
@@ -985,12 +985,12 @@ def test_stacked_loras_that_leave_a_clip_under_768x768_keep_the_hint(
 @pytest.mark.parametrize("adapter", [False, True])
 def test_a_dit_file_that_fits_no_clip_alone_names_its_memory(
         run, monkeypatch, files, tmp_path, capsys, adapter):
-    """unsloth's fl2va Q8_0 DiT on a 32 GB Mac, alone or with the Turbo
+    """unsloth's fl2va Q8_0 DiT on a 30 GB Mac, alone or with the Turbo
     LoRA: the DiT alone leaves even the smallest clip over the budget."""
     from gmlx.video import pipeline
 
     monkeypatch.setattr(pipeline, "vet_adapter", lambda *a, **k: None)
-    _pinned(files, "h3-base", monkeypatch, 32)
+    _pinned(files, "h3-base", monkeypatch, 30)
     os.truncate(files["model"], 21_437_786_208)
     argv = (["--adapter", _bf16_lora(tmp_path / "turbo.safetensors",
                                      catalog.RECIPES["h3"].lora.size)]
@@ -1037,7 +1037,7 @@ video_models:
     monkeypatch.setattr(encoder, "load_encoder", lambda *a, **k: None)
     monkeypatch.setattr(pipeline, "vet_adapter", lambda *a, **k: None)
     monkeypatch.setattr(capacity, "working_budget_bytes",
-                        lambda: capacity.ram_budget_bytes(32 << 30))
+                        lambda: capacity.ram_budget_bytes(30 << 30))
     monkeypatch.setattr(capacity, "overcommit", lambda: False)
     assert cmd.cmd_generate(["h3", "--config", str(cfg), "--prompt", "a cat",
                              "--frames-dir", str(tmp_path / "out"),
@@ -1515,7 +1515,7 @@ def test_a_run_with_anchors_hints_no_shorter_clip(run, monkeypatch, files,
                                                   tmp_path, capsys):
     """A shorter clip moves the last frame and can drop a guide, so the
     hint of a run with anchors names no shorter clip: with a 7 GB LoRA on
-    a 32 GB Mac a 768x768 clip fits at 73 frames and not at 124. A LoRA
+    a 32 GB Mac a 768x768 clip fits at 107 frames and not at 124. A LoRA
     that leaves no clip at all is named with anchors as without."""
     from gmlx.video import pipeline
 
@@ -1526,7 +1526,7 @@ def test_a_run_with_anchors_hints_no_shorter_clip(run, monkeypatch, files,
     assert run("--adapter", lora) == 1
     assert _hint(capsys) == (
         "No 768x768 clip fits at this length; try --size 768x768 --frames "
-        "73 (3.04 s), the longest 768x768 clip that fits")
+        "107 (4.45 s), the longest 768x768 clip that fits")
     assert run("--adapter", lora, "--guide", f"{still}@60") == 1
     assert _hint(capsys) == "Try a smaller size or a shorter clip"
     lora = _bf16_lora(tmp_path / "style.safetensors", 20_000_000_000)

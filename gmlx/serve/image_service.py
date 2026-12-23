@@ -2038,16 +2038,18 @@ def store_turn(pool, n: int, subject: str, hold=()) -> None:
     """An upload's store turn: the image worker sheds idle uploads, then
     the entries' idle LoRA bytes, evicts idle models as a cold load does
     and admits ``n`` bytes into the store. The upload waits for the worker
-    up to the turn's deadline: a turn that has not started by then is
-    cancelled and raises the turn's own 503, and one that started runs to
-    its end, which its own deadline bounds, so no upload leaves with bytes
-    admitted for it."""
+    up to the retry: a turn that has not started by then is cancelled and
+    raises the turn's own 503, and one that started runs to its end,
+    which its own deadline bounds, so no upload leaves with bytes admitted
+    for it. The turn runs in its caller's context, so its cluster waits
+    share the deadline of the scope the upload's admission opened."""
     import concurrent.futures
+    import contextvars
 
     from .residency import STORE
 
-    fut = WORKER.submit(pool.lora_turn, STORE, n, subject=subject,
-                        store=tuple(hold))
+    fut = WORKER.submit(contextvars.copy_context().run, pool.lora_turn,
+                        STORE, n, subject=subject, store=tuple(hold))
     try:
         fut.result(timeout=pool._retry())
         return

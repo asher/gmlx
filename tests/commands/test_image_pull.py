@@ -387,7 +387,7 @@ def test_the_fit_line_says_when_the_parts_fit_in_stages(lib, monkeypatch,
     out = capsys.readouterr().out
     assert "which are too much to load together in this Mac's 16 GB RAM" in out
     assert ("in stages, the encoder alone and then the DiT and the VAE, a "
-            "1024x1024 image needs 8.2 GB at its peak, which fits the 10.1 GB "
+            "1024x1024 image needs 8.2 GB at its peak, which fits the 10.7 GB "
             "working budget of this Mac's 16 GB RAM") in out
 
 

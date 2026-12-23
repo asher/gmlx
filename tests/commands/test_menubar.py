@@ -1058,6 +1058,447 @@ def test_a_refused_restart_posts_its_reason(monkeypatch, capsys):
     assert "The server keeps running." in capsys.readouterr().err
 
 
+
+@pytest.mark.parametrize("rc, host, command", [
+    (0, "127.0.0.1", "gmlx restart --port 8080"),
+    (0, "0.0.0.0", "gmlx restart --host 0.0.0.0 --port 8080"),
+    (1, "127.0.0.1", None)])
+def test_a_restart_says_by_notification_that_the_app_lacks_its_keys(monkeypatch, rc, host,
+                                                                    command):
+    """A restart from the menu bar whose app lacks the cluster's keys posts
+    the step that adds them, the gmlx restart of the server it tracks; a
+    restart that fails posts its own reason."""
+    import sys
+    import threading
+
+    import gmlx.serve.lifecycle as lifecycle
+
+    def restart(host, port, *, err, on_start):
+        print(lifecycle.app_keys_missing(host, port), file=err)
+        if rc:
+            print("error: gmlx.yaml: bad key", file=err)
+        return rc
+    monkeypatch.setattr(lifecycle, "restart", restart)
+    monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(
+        AppHelper=types.SimpleNamespace(callAfter=lambda fn: fn())))
+    posted = []
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.host, app.port = host, 8080
+    app._notify = mb.DownNotifier()
+    app._runinfo = lambda: {"argv": ["gmlx", "serve"]}
+    app._spawn = lambda fn: fn()
+    app._restarting = threading.Event()
+    app._rumps = types.SimpleNamespace(notification=lambda *a: posted.append(a))
+    app._restart()
+    if rc:
+        assert posted == [("gmlx", "The server did not restart", "gmlx.yaml: bad key")]
+    else:
+        assert posted == [("gmlx", "The server restarted",
+                           "The gmlx app has no Local Network keys for the cluster, and "
+                           "the menu bar cannot add them to the app it runs as. To add "
+                           f"them, run {command} in a terminal")]
+
+
+def test_a_failed_restart_leaves_the_keys_step_for_the_next_restart(monkeypatch):
+    """A failed Restart posts its own reason in place of the keys step, so
+    the next Restart that succeeds still posts the step, once."""
+    import sys
+    import threading
+
+    import gmlx.serve.lifecycle as lifecycle
+
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    monkeypatch.setattr(lifecycle, "_APP_KEYS_MISSING_SAID", False)
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(lifecycle.procname, "cluster_keys_in_bundle", lambda: False)
+    rcs = [1, 0, 0]
+
+    def restart(host, port, *, err, on_start):
+        lifecycle.say_app_keys_missing(True, out=err, host=host, port=port)
+        rc = rcs.pop(0)
+        if rc:
+            print("error: gmlx.yaml: bad key", file=err)
+        return rc
+    monkeypatch.setattr(lifecycle, "restart", restart)
+    monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(
+        AppHelper=types.SimpleNamespace(callAfter=lambda fn: fn())))
+    posted = []
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.host, app.port = "127.0.0.1", 8080
+    app._notify = mb.DownNotifier()
+    app._runinfo = lambda: {"argv": ["gmlx", "serve"]}
+    app._spawn = lambda fn: fn()
+    app._restarting = threading.Event()
+    app._rumps = types.SimpleNamespace(notification=lambda *a: posted.append(a))
+    for _ in range(3):
+        app._restart()
+    assert posted == [("gmlx", "The server did not restart", "gmlx.yaml: bad key"),
+                      ("gmlx", "The server restarted",
+                       "The gmlx app has no Local Network keys for the cluster, and "
+                       "the menu bar cannot add them to the app it runs as. To add "
+                       "them, run gmlx restart --port 8080 in a terminal")]
+
+
+@pytest.mark.parametrize("enabled", [True, None])
+def test_a_launchd_restart_says_by_notification_that_the_app_lacks_its_keys(
+        monkeypatch, tmp_path, enabled):
+    """The menu bar's Restart of a server launchd manages kickstarts it and,
+    where cluster.enabled is on and the app lacks its keys, posts the step
+    that adds them. With the cluster off and no peer it posts nothing."""
+    import json
+    import subprocess
+    import sys
+    import threading
+
+    import gmlx.serve.lifecycle as lifecycle
+
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    monkeypatch.setattr(lifecycle, "_APP_KEYS_MISSING_SAID", False)
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(lifecycle.procname, "cluster_keys_in_bundle", lambda: False)
+    monkeypatch.setattr(lifecycle.procname, "runs_bundle", lambda: True)
+    config = tmp_path / "gmlx.yaml"
+    config.write_text(json.dumps({} if enabled is None else {"cluster": {"enabled": enabled}}))
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: ran.append(argv[:2]))
+    monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(
+        AppHelper=types.SimpleNamespace(callAfter=lambda fn: fn())))
+    posted = []
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.host, app.port = "127.0.0.1", 8080
+    app._notify = mb.DownNotifier()
+    app._runinfo = lambda: {"managed_by": "launchd", "label": "com.example.gmlx",
+                            "config_abspath": str(config)}
+    app._spawn = lambda fn: fn()
+    app._restarting = threading.Event()
+    app._rumps = types.SimpleNamespace(notification=lambda *a: posted.append(a))
+    app._restart()
+    app._restart()
+    assert ran == [["/bin/launchctl", "kickstart"]] * 2
+    if enabled:
+        assert posted == [("gmlx", "The server restarted",
+                           "The gmlx app has no Local Network keys for the cluster, and "
+                           "the menu bar cannot add them to the app it runs as. To add "
+                           "them, run gmlx restart --port 8080 in a terminal")]
+    else:
+        assert posted == []
+
+
+def test_a_launchd_restart_from_a_menu_bar_not_run_as_the_app_adds_the_keys(
+        monkeypatch, tmp_path):
+    """A menu bar that does not run as the gmlx app builds it again before
+    the kickstart, as gmlx restart does, so the server launchd starts again
+    has the keys. It posts the line that says when macOS asks, as on main,
+    and no line that says it cannot add them."""
+    import json
+    import subprocess
+    import sys
+    import threading
+
+    import gmlx.serve.lifecycle as lifecycle
+
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    monkeypatch.setattr(lifecycle, "_APP_KEYS_MISSING_SAID", False)
+    keys = []
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(lifecycle.procname, "cluster_keys_in_bundle", lambda: bool(keys))
+    monkeypatch.setattr(lifecycle.procname, "runs_bundle", lambda: False)
+    monkeypatch.setattr(lifecycle.procname, "bundle_sign_failure", lambda: None)
+    monkeypatch.setattr(lifecycle, "menubar_alive", lambda: False)
+    order = []
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle",
+                        lambda cluster=None, *, retry=False: order.append(("build", cluster)) or
+                        (keys.append(1) if cluster else None))
+    config = tmp_path / "gmlx.yaml"
+    config.write_text(json.dumps({"cluster": {"enabled": True}}))
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: order.append(argv[1]))
+    monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(
+        AppHelper=types.SimpleNamespace(callAfter=lambda fn: fn())))
+    posted = []
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.host, app.port = "127.0.0.1", 8080
+    app._notify = mb.DownNotifier()
+    app._runinfo = lambda: {"managed_by": "launchd", "label": "com.example.gmlx",
+                            "config_abspath": str(config)}
+    app._spawn = lambda fn: fn()
+    app._restarting = threading.Event()
+    app._rumps = types.SimpleNamespace(notification=lambda *a: posted.append(a))
+    app._restart()
+    assert order == [("build", True), "kickstart"]
+    assert keys and [p[:2] for p in posted] == [("gmlx", "The server restarted")]
+    assert posted[0][2].startswith("The gmlx app can now use the local network")
+
+
+@pytest.mark.parametrize("state", ["no peer", "keys in the app"])
+def test_a_launchd_restart_leaves_the_app_as_it_is_where_it_adds_no_keys(
+        monkeypatch, tmp_path, state):
+    """With no peer and cluster.enabled unset, or with the keys already in
+    the app, a launchd Restart from a menu bar not run as the app only
+    kickstarts the server: the bundle is not built or signed again."""
+    import json
+    import subprocess
+    import sys
+    import threading
+
+    import gmlx.serve.lifecycle as lifecycle
+
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    monkeypatch.setattr(lifecycle, "_APP_KEYS_MISSING_SAID", False)
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(lifecycle.procname, "cluster_keys_in_bundle",
+                        lambda: state == "keys in the app")
+    monkeypatch.setattr(lifecycle.procname, "runs_bundle", lambda: False)
+    monkeypatch.setattr(lifecycle.procname, "_cluster_wanted",
+                        lambda enabled: state == "keys in the app")
+    order = []
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle",
+                        lambda cluster=None, *, retry=False: order.append("build"))
+    config = tmp_path / "gmlx.yaml"
+    config.write_text(json.dumps({}))
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: order.append(argv[1]))
+    monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(
+        AppHelper=types.SimpleNamespace(callAfter=lambda fn: fn())))
+    posted = []
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.host, app.port = "127.0.0.1", 8080
+    app._notify = mb.DownNotifier()
+    app._runinfo = lambda: {"managed_by": "launchd", "label": "com.example.gmlx",
+                            "config_abspath": str(config)}
+    app._spawn = lambda fn: fn()
+    app._restarting = threading.Event()
+    app._rumps = types.SimpleNamespace(notification=lambda *a: posted.append(a))
+    app._restart()
+    assert order == ["kickstart"] and posted == []
+
+
+def test_a_restart_that_raises_leaves_the_keys_step_for_the_next_restart(monkeypatch):
+    """A Restart that raises once it said the keys step posts nothing, so
+    the next Restart still posts the step."""
+    import sys
+    import threading
+
+    import gmlx.serve.lifecycle as lifecycle
+
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    monkeypatch.setattr(lifecycle, "_APP_KEYS_MISSING_SAID", False)
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(lifecycle.procname, "cluster_keys_in_bundle", lambda: False)
+    raises = [True, False]
+
+    def restart(host, port, *, err, on_start):
+        lifecycle.say_app_keys_missing(True, out=err, host=host, port=port)
+        if raises.pop(0):
+            raise RuntimeError("stop failed")
+        return 0
+    monkeypatch.setattr(lifecycle, "restart", restart)
+    monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(
+        AppHelper=types.SimpleNamespace(callAfter=lambda fn: fn())))
+    posted = []
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.host, app.port = "127.0.0.1", 8080
+    app._notify = mb.DownNotifier()
+    app._runinfo = lambda: {"argv": ["gmlx", "serve"]}
+    app._spawn = lambda fn: fn()
+    app._restarting = threading.Event()
+    app._rumps = types.SimpleNamespace(notification=lambda *a: posted.append(a))
+    with pytest.raises(RuntimeError):
+        app._restart()
+    app._restart()
+    assert posted == [("gmlx", "The server restarted",
+                       "The gmlx app has no Local Network keys for the cluster, and "
+                       "the menu bar cannot add them to the app it runs as. To add "
+                       "them, run gmlx restart --port 8080 in a terminal")]
+
+
+def test_a_launchd_restart_that_raises_leaves_the_keys_step_for_the_next_restart(
+        monkeypatch, tmp_path):
+    """A Restart of a server launchd manages whose kickstart raises once the
+    keys step was said posts nothing, so the next Restart still posts it."""
+    import json
+    import subprocess
+    import sys
+    import threading
+
+    import gmlx.serve.lifecycle as lifecycle
+
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    monkeypatch.setattr(lifecycle, "_APP_KEYS_MISSING_SAID", False)
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(lifecycle.procname, "cluster_keys_in_bundle", lambda: False)
+    monkeypatch.setattr(lifecycle.procname, "runs_bundle", lambda: True)
+    config = tmp_path / "gmlx.yaml"
+    config.write_text(json.dumps({"cluster": {"enabled": True}}))
+    raises = [True, False]
+
+    def run(argv, **kw):
+        if raises.pop(0):
+            raise OSError("launchctl failed")
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(
+        AppHelper=types.SimpleNamespace(callAfter=lambda fn: fn())))
+    posted = []
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.host, app.port = "127.0.0.1", 8080
+    app._notify = mb.DownNotifier()
+    app._runinfo = lambda: {"managed_by": "launchd", "label": "com.example.gmlx",
+                            "config_abspath": str(config)}
+    app._spawn = lambda fn: fn()
+    app._restarting = threading.Event()
+    app._rumps = types.SimpleNamespace(notification=lambda *a: posted.append(a))
+    with pytest.raises(OSError):
+        app._restart()
+    app._restart()
+    assert posted == [("gmlx", "The server restarted",
+                       "The gmlx app has no Local Network keys for the cluster, and "
+                       "the menu bar cannot add them to the app it runs as. To add "
+                       "them, run gmlx restart --port 8080 in a terminal")]
+
+
+def test_a_restart_whose_keys_line_raises_still_allows_the_next_restart(monkeypatch):
+    """A Restart that raises while it builds the keys line clears its guard,
+    so a later Restart click still runs."""
+    import threading
+
+    import gmlx.serve.lifecycle as lifecycle
+
+    calls = []
+
+    def keys(host, port, *a):
+        calls.append(port)
+        if len(calls) == 1:
+            raise ValueError("bad port")
+        return "keys"
+    monkeypatch.setattr(lifecycle, "app_keys_missing", keys)
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.host, app.port = "127.0.0.1", 8080
+    app._notify = mb.DownNotifier()
+    app._runinfo = lambda: None
+    app._spawn = lambda fn: fn()
+    app._restarting = threading.Event()
+    ran = []
+    app._restart_work = lambda *a: ran.append(a)
+    with pytest.raises(ValueError):
+        app._restart()
+    assert not app._restarting.is_set()
+    app._restart()
+    assert len(calls) == 2 and len(ran) == 1
+
+
+def test_a_long_keys_line_keeps_its_restart_command_whole():
+    """A host long enough to push the keys line past a notification's
+    length cuts the reason, never the gmlx restart to run."""
+    import gmlx.serve.lifecycle as lifecycle
+
+    host = "fd12:3456:789a:1::42%bridge0"
+    line = lifecycle.app_keys_missing(host, 8123, "so macOS may not name gmlx when it "
+                                      "asks about the local network, and a reload does "
+                                      "not add them")
+    body = mb.keys_text(line)
+    assert len(line) > 240 and len(body) == 240
+    assert body.startswith("The gmlx app has no Local Network keys")
+    assert body.endswith(f"... To add them, run gmlx restart --host {host} --port 8123 "
+                         "in a terminal")
+    short = lifecycle.app_keys_missing("127.0.0.1", 8080)
+    assert mb.keys_text(short) == mb.notification_text(short)
+
+
+@pytest.mark.parametrize("logged", [True, False])
+def test_a_login_start_and_a_start_after_a_stop_post_the_keys_line_once(
+        tmp_path, monkeypatch, capsys, logged):
+    """A login start, or Start after a Stop, of a server whose cluster runs
+    as the gmlx app without its keys posts the line the server logged,
+    once per menu bar. A server that logged none, as on a Mac with no
+    peer, posts nothing."""
+    import sys
+    import threading
+
+    import gmlx.serve.lifecycle as lifecycle
+
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    monkeypatch.setattr(lifecycle, "_APP_KEYS_MISSING_SAID", False)
+    monkeypatch.setattr(lifecycle.procname, "menubar_bundle_exists", lambda: True)
+    monkeypatch.setattr(lifecycle.procname, "cluster_keys_in_bundle", lambda: False)
+    note = lifecycle.app_keys_missing("127.0.0.1", 8080, "so macOS may not name gmlx when "
+                                      "it asks about the local network")
+    launched = []
+    _seed_autostart(tmp_path, monkeypatch, launched)
+
+    def launch(argv, **kw):
+        launched.append(argv)
+        text = "[server] loading config /abs/c.yaml\n"
+        if logged:
+            text += f"cluster: {note}\n"
+        lifecycle.log_path(kw["host"], kw["port"]).write_text(text)
+        return 0
+    monkeypatch.setattr(lifecycle, "launch_detached", launch)
+    monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(
+        AppHelper=types.SimpleNamespace(callAfter=lambda fn: fn())))
+    posted = []
+    mb._autostart_server_once(lambda *n: posted.append(n))
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.host, app.port = "127.0.0.1", 8080
+    app._notify = mb.DownNotifier()
+    app._runinfo = lambda: None                   # after a Stop: no runfile
+    app._spawn = lambda fn: fn()
+    app._restarting = threading.Event()
+    app._starting = threading.Event()
+    app._last_start = None
+    app._rumps = types.SimpleNamespace(notification=lambda *a: posted.append(a))
+    app._start()
+    assert len(launched) == 2
+    want = [("gmlx", "The server started", mb.notification_text(note))]
+    assert posted == (want if logged else [])
+    assert (note in capsys.readouterr().err) is logged
+    # A first start after the menu bar starts, from Start after a Stop.
+    monkeypatch.setattr(lifecycle, "_APP_KEYS_MISSING_SAID", False)
+    posted.clear()
+    app._start()
+    assert posted == (want if logged else [])
+
+
+@pytest.mark.parametrize("reply", [
+    {"status": "success", "models": 1, "cluster": "on",
+     "cluster_note": "the gmlx app has no Local Network keys for the cluster, so macOS "
+                     "may not name gmlx when it asks about the local network, and a "
+                     "reload does not add them. To add them, run gmlx restart --port "
+                     "8080 in a terminal"},
+    {"status": "success", "models": 1, "cluster": "on"}])
+def test_a_reload_posts_the_keys_step_the_server_returns(monkeypatch, reply):
+    """Save & Reload of a config that turns the cluster on by
+    cluster.enabled posts the step the server's reload returns for the
+    gmlx app's keys; a reload that returns none posts nothing."""
+    import sys
+
+    monkeypatch.setattr(mb, "_post_json", lambda url, payload, **kw: reply)
+    monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(
+        AppHelper=types.SimpleNamespace(callAfter=lambda fn: fn())))
+    posted = []
+    app = mb._MenuBarApp.__new__(mb._MenuBarApp)
+    app.url, app._api_key = "http://127.0.0.1:8080/v1", None
+    app._resolve_key = lambda host=None, port=None: None
+    app._spawn = lambda fn: fn()
+    app._rumps = types.SimpleNamespace(notification=lambda *a: posted.append(a))
+    app._reload()
+    if "cluster_note" in reply:
+        assert posted == [("gmlx", "The server reloaded",
+                           "The gmlx app has no Local Network keys for the cluster, so "
+                           "macOS may not name gmlx when it asks about the local network, "
+                           "and a reload does not add them. To add them, run gmlx "
+                           "restart --port 8080 in a terminal")]
+    else:
+        assert posted == []
+
+
 def _start_app(tmp_path, monkeypatch, *, port=8080):
     import sys
     import threading

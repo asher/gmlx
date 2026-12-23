@@ -44,21 +44,45 @@ from gmlx.envflags import env_bool, env_float
 _POPULATE_CHUNK = 32 << 20
 _POPULATE_WORKERS = 8
 _POPULATE_SKIP_RESIDENT = 0.95
+# Kept tensors closer than this read as one run: the gap is alignment
+# padding or a small tensor between them.
+_KEEP_GAP = 64 << 10
 
 
 class _Stream:
-    """One file's populate: a shared file-order chunk frontier that steps
-    over the ``skip`` byte ranges (sorted, absolute)."""
+    """One populate of a file: a shared file-order chunk frontier that
+    steps over the ``skip`` byte ranges (sorted, absolute, disjoint) and
+    reads the rest, ``wants``. Each listener ``(fn, ranges)`` is called
+    with the bytes of every run a reader reads, or with those of the run
+    inside ``ranges`` when it names some."""
 
     def __init__(self, path: str, size: int,
-                 skip: list[tuple[int, int]] | None = None):
+                 skip: list[tuple[int, int]] | None = None, listeners=()):
         self.path = path
         self.size = size
         self.skip = skip or []
         self.want = size - sum(min(b, size) - min(a, size) for a, b in self.skip)
+        self.wants = _complement(_merge(self.skip), size)
         self.next = 0        # first unclaimed byte (frontier)
         self.done = 0        # bytes actually read
         self.threads: list[threading.Thread] = []
+        self.listeners: list = list(listeners)
+        self._active = 0     # reader threads still running
+        self._eof = False
+
+    def live(self) -> bool:
+        return (not self._eof and self._active > 0
+                and any(t.is_alive() for t in self.threads))
+
+    def covers(self, wants) -> bool:
+        """Whether the stream reads every byte of ``wants``."""
+        return all(any(a <= x and y <= b for a, b in self.wants) for x, y in wants)
+
+    def listen(self, fn, wants) -> None:
+        """Count ``fn`` in once, with the bytes of ``wants`` the stream
+        reads. Call under ``_lock``."""
+        if not any(f == fn for f, _ in self.listeners):
+            self.listeners.append((fn, None if wants == self.wants else list(wants)))
 
     def claim(self) -> tuple[int, int] | None:
         """The next run to read, ``(offset, length)``, or None at the end.
@@ -81,14 +105,29 @@ class _Stream:
         return off, end - off
 
 
-_streams: dict[str, _Stream] = {}
+# By real path and the byte ranges the stream reads.
+_streams: dict[tuple, _Stream] = {}
 _lock = threading.Lock()
 
 
-def resident_fraction(path: str, samples: int = 512) -> float | None:
+def _streams_of(path: str) -> list[_Stream]:
+    """The streams of ``path``'s file, live or finished. Call under
+    ``_lock``."""
+    key = os.path.realpath(path)
+    return [st for (p, _), st in _streams.items() if p == key]
+
+
+def _overlap(lo: int, hi: int, ranges) -> int:
+    """The bytes of ``[lo, hi)`` inside ``ranges``."""
+    return sum(max(0, min(hi, b) - max(lo, a)) for a, b in ranges)
+
+
+def resident_fraction(path: str, samples: int = 512,
+                      ranges: list[tuple[int, int]] | None = None) -> float | None:
     """Sampled page-cache residency of a file via mincore (macOS reports
     UBC residency for an untouched PROT_READ mapping). None on any failure.
     Costs ~1 ms: one mmap + `samples` strided mincore calls, no page touches.
+    With ``ranges`` (absolute byte ranges), only their pages are sampled.
     """
     import ctypes
     import ctypes.util
@@ -115,16 +154,28 @@ def resident_fraction(path: str, samples: int = 512) -> float | None:
         if addr in (None, ctypes.c_void_p(-1).value):
             return None
         try:
-            step = max(1, npages // samples)
+            if ranges is None:
+                spans = [(0, npages)]
+            else:
+                spans = [(a // pg, min(npages, (b + pg - 1) // pg)) for a, b in ranges]
+            count = sum(max(0, y - x) for x, y in spans)
+            if count == 0:
+                return None
+            step = max(1, count // samples)
             vec = ctypes.create_string_buffer(1)
             hit = tot = 0
-            for p in range(0, npages, step):
-                if libc.mincore(
-                    ctypes.c_void_p(addr + p * pg), ctypes.c_size_t(pg), vec
-                ) != 0:
-                    return None
-                hit += vec.raw[0] & 1
-                tot += 1
+            due = 0                     # pages into the next span before a sample
+            for x, y in spans:
+                p = x + due
+                while p < y:
+                    if libc.mincore(
+                        ctypes.c_void_p(addr + p * pg), ctypes.c_size_t(pg), vec
+                    ) != 0:
+                        return None
+                    hit += vec.raw[0] & 1
+                    tot += 1
+                    p += step
+                due = max(0, p - y)
             return hit / tot
         finally:
             libc.munmap(ctypes.c_void_p(addr), ctypes.c_size_t(size))
@@ -135,16 +186,16 @@ def resident_fraction(path: str, samples: int = 512) -> float | None:
 
 
 def _reader(st: _Stream) -> None:
+    fd = None
     try:
         fd = os.open(st.path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
         buf = bytearray(_POPULATE_CHUNK)
         mv = memoryview(buf)
         while True:
             with _lock:
                 run = st.claim()
+                if run is None:
+                    st._eof = True
             if run is None:
                 return
             off, n = run
@@ -153,19 +204,40 @@ def _reader(st: _Stream) -> None:
                 return
             with _lock:
                 st.done += r
+                listeners = list(st.listeners)
+            for fn, ranges in listeners:
+                n = r if ranges is None else _overlap(off, off + r, ranges)
+                if n <= 0:
+                    continue
+                try:
+                    fn(n)
+                except Exception:  # noqa: S110 - a listener never stops the read
+                    pass
     except OSError:
         pass
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
+        with _lock:
+            st._active = max(0, st._active - 1)
+            if st._active == 0:
+                # Drop listener closures and finished Thread objects once all
+                # readers exit so completed streams do not pin caller state.
+                st._eof = True
+                st.listeners.clear()
+                st.threads.clear()
 
 
-def start_populate(paths: list[str], log=print) -> None:
+def start_populate(paths: list[str], log=print, *, keep=None,
+                   on_read=None) -> None:
     """Stream GGUF shard(s) into the page cache on daemon reader threads.
 
     Readers claim 32 MB runs off one file-order frontier per shard, so
-    coverage always grows front-to-back (~forward-pass order). A live
-    stream is deduped (the phase-7 residency-warm re-kick is a no-op while
-    the preflight kick is in flight); a finished one is retriable, so a
+    coverage always grows front-to-back (~forward-pass order). A kick
+    joins a live stream of the file that reads all it wants (the phase-7
+    residency-warm re-kick joins the preflight kick's stream, and a load
+    of some tensors joins a stream of the whole file), and starts its own
+    otherwise; a finished one is retriable, so a
     later load in the same process re-streams a file whose pages were
     evicted in between (served: TTL unload, neighbor loads evict, then a
     re-request). Already-resident shards are skipped (a warm re-read is a
@@ -175,45 +247,136 @@ def start_populate(paths: list[str], log=print) -> None:
     threads own the fds. Registry insert and thread start share one lock
     hold so a concurrent kick or wait never sees a stream without live
     readers.
+
+    ``keep(name)``, when given, limits the read to the tensors it selects
+    (a segment of a split model reads its own layers), and the residency
+    test samples only their pages. ``on_read(nbytes)`` is called from the
+    readers with the bytes they read of what this kick wants, also when
+    it joins a live stream.
     """
     started = 0
     skipped = 0
-    tables = _streamed_tables(paths)
+    tables = _streamed_tables(paths, keep=keep)
     for key, ranges in _stored_stacks(paths).items():
         tables[key] = sorted(tables.get(key, []) + ranges)
+    kept = None
+    if keep is not None:
+        kept = kept_ranges(paths, keep)
+        if kept is None:
+            return
+    listeners = () if on_read is None else (on_read,)
     with _lock:
         for path in paths:
             key = os.path.realpath(path)
-            st = _streams.get(key)
-            if st is not None and any(t.is_alive() for t in st.threads):
-                continue
             try:
-                st = _Stream(path, os.path.getsize(path), tables.get(key))
+                size = os.path.getsize(path)
             except OSError:
                 continue
+            skip = list(tables.get(key, []))
+            ranges = None
+            if kept is not None:
+                ranges = kept.get(key, [])
+                skip += _complement(ranges, size)
+            skip = _merge(skip)
+            wants = _complement(skip, size)
+            live = next((st for st in _streams_of(path)
+                         if st.live() and st.covers(wants)), None)
+            if live is not None:
+                for fn in listeners:
+                    live.listen(fn, wants)
+                continue
+            st = _Stream(path, size, skip)
+            for fn in listeners:
+                st.listen(fn, wants)
             if st.want <= 0:
                 skipped += st.size
                 continue
-            if (resident_fraction(path) or 0.0) >= _POPULATE_SKIP_RESIDENT:
+            resident = (resident_fraction(path) if ranges is None
+                        else resident_fraction(path, ranges=wants))
+            if (resident or 0.0) >= _POPULATE_SKIP_RESIDENT:
                 continue
             skipped += st.size - st.want
-            st.threads = [
+            candidates = [
                 threading.Thread(target=_reader, args=(st,),
                                  name="gmlx-populate", daemon=True)
                 for _ in range(_POPULATE_WORKERS)
             ]
-            _streams[key] = st
-            for t in st.threads:
-                t.start()
+            st.threads = []
+            st._active = 0
+            # Prune dead stream entries if the registry grows large.
+            if len(_streams) >= 64:
+                for sk in [k for k, v in _streams.items() if not v.live()]:
+                    del _streams[sk]
+            skey = (key, tuple(st.wants))
+            _streams[skey] = st
+            for t in candidates:
+                st._active += 1
+                st.threads.append(t)
+                try:
+                    t.start()
+                except BaseException:
+                    st._active = max(0, st._active - 1)
+                    st.threads.pop()
+                    if st._active == 0:
+                        st._eof = True
+                        st.listeners.clear()
+                        if _streams.get(skey) is st:
+                            del _streams[skey]
+                    raise
             started += 1
     if started:
-        left = (f"; {skipped / 1e9:.1f} GB of streamed tables left out"
+        what = ("the tensors this load does not read" if kept is not None
+                else "streamed tables")
+        left = (f"; {skipped / 1e9:.1f} GB of {what} left out"
                 if skipped else "")
         log(f"[load_weights] page-cache populate started ({started} file(s), "
             f"{_POPULATE_WORKERS} readers{left})")
 
 
-def _streamed_tables(paths: list[str]) -> dict[str, list[tuple[int, int]]]:
+def kept_ranges(paths: list[str], keep) -> dict[str, list[tuple[int, int]]] | None:
+    """The absolute byte ranges, by real path, of the tensors of ``paths``
+    that ``keep(name)`` selects, from the headers alone. Tensors closer
+    than ``_KEEP_GAP`` share a range. None when a header cannot be read."""
+    try:
+        from gmlx.load.headerscan import scan_gguf
+
+        out: dict[str, list[tuple[int, int]]] = {}
+        for path in paths:
+            h = scan_gguf(path, array_limit=0)
+            runs = [(h.data_offset + t.offset, h.data_offset + t.offset + t.nbytes)
+                    for t in h.tensors if keep(t.name)]
+            out[os.path.realpath(path)] = _merge(runs, gap=_KEEP_GAP)
+        return out
+    except Exception:
+        return None
+
+
+def _merge(ranges, gap: int = 0) -> list[tuple[int, int]]:
+    """``ranges`` sorted and joined where they overlap or lie within
+    ``gap`` bytes of each other."""
+    out: list[tuple[int, int]] = []
+    for a, b in sorted(ranges):
+        if out and a <= out[-1][1] + gap:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def _complement(ranges, size: int) -> list[tuple[int, int]]:
+    """The byte ranges of ``[0, size)`` outside the sorted, disjoint
+    ``ranges``."""
+    out, at = [], 0
+    for a, b in ranges:
+        if a > at:
+            out.append((at, min(a, size)))
+        at = max(at, b)
+    if at < size:
+        out.append((at, size))
+    return [(a, b) for a, b in out if b > a]
+
+
+def _streamed_tables(paths: list[str], keep=None) -> dict[str, list[tuple[int, int]]]:
     """The streamed tables' byte ranges in ``paths``, by real path
     (``table_stream.streamed_table_ranges`` at the budget this module's
     gate uses). Empty when the headers cannot be read: the populate is
@@ -223,7 +386,8 @@ def _streamed_tables(paths: list[str]) -> dict[str, list[tuple[int, int]]]:
         from gmlx.stream.table_stream import streamed_table_ranges
 
         budget = int(0.9 * metal_value("max_recommended_working_set_size"))
-        ranges = streamed_table_ranges(list(paths), budget)
+        ranges = (streamed_table_ranges(list(paths), budget) if keep is None
+                  else streamed_table_ranges(list(paths), budget, keep=keep))
     except Exception:
         return {}
     return {os.path.realpath(p): r for p, r in ranges.items()}
@@ -259,10 +423,7 @@ def wait_for(paths: list[str], log=print) -> None:
     if not env_bool("GMLX_POPULATE_WAIT", True):
         return
     with _lock:
-        pending = [
-            st for p in paths
-            if (st := _streams.get(os.path.realpath(p))) is not None
-        ]
+        pending = [st for p in paths for st in _streams_of(p)]
     _wait(pending, env_float("GMLX_POPULATE_WAIT_TAIL", 0.25), log)
 
 
@@ -288,10 +449,11 @@ def _wait(pending: list[_Stream], tail: float, log) -> None:
     for st in pending:
         last_remaining = None
         last_progress = time.perf_counter()
-        while any(t.is_alive() for t in st.threads):
+        while True:
             with _lock:
+                alive = any(t.is_alive() for t in st.threads)
                 remaining = st.want - st.done
-            if remaining <= tail * st.want:
+            if not alive or remaining <= tail * st.want:
                 break
             now = time.perf_counter()
             if last_remaining is None or remaining < last_remaining:
@@ -307,14 +469,23 @@ def _wait(pending: list[_Stream], tail: float, log) -> None:
             f"page-cache populate")
 
 
-def maybe_populate_for_load(paths: list[str], log=print) -> None:
-    """Kick off populate for an in-budget load; no-op for streaming models."""
+def maybe_populate_for_load(paths: list[str], log=print, *, keep=None,
+                            on_read=None) -> None:
+    """Kick off populate for an in-budget load; no-op for streaming models.
+    With ``keep``, the bytes of the tensors it selects are the ones the
+    budget weighs and the ones read (``start_populate``)."""
     if os.environ.get("GMLX_RESIDENCY_WARM", "") == "0":
         return
     if not env_bool("GMLX_POPULATE_EARLY", True):
         return
     try:
-        total = sum(os.path.getsize(p) for p in paths)
+        if keep is None:
+            total = sum(os.path.getsize(p) for p in paths)
+        else:
+            kept = kept_ranges(paths, keep)
+            if kept is None:
+                return
+            total = sum(b - a for runs in kept.values() for a, b in runs)
         from gmlx.device import metal_value
 
         budget = int(0.9 * metal_value("max_recommended_working_set_size"))
@@ -322,4 +493,4 @@ def maybe_populate_for_load(paths: list[str], log=print) -> None:
         return
     if not paths or total > budget:
         return
-    start_populate(paths, log=log)
+    start_populate(paths, log=log, keep=keep, on_read=on_read)

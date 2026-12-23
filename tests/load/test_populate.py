@@ -262,3 +262,178 @@ def test_over_budget_streaming_model_never_populates(tmp_path, monkeypatch):
         lambda: {"max_recommended_working_set_size": 1 << 40})
     populate.maybe_populate_for_load([str(p)])
     assert called == [[str(p)]]
+
+
+def _layered_gguf(path: str) -> None:
+    """Three layers of two tensors, a shared table between the first two,
+    the embedding before them and the norm after."""
+    import numpy as np
+
+    gguf = pytest.importorskip("gguf")
+    w = gguf.GGUFWriter(path, "llama")
+    w.add_tensor("token_embd.weight", np.ones((64, 64), np.float32))
+    for i in range(3):
+        if i == 1:
+            w.add_tensor("rope_freqs.weight", np.ones((32,), np.float32))
+        w.add_tensor(f"blk.{i}.attn_q.weight", np.full((64, 64), i, np.float32))
+        w.add_tensor(f"blk.{i}.attn_k.weight", np.full((64, 64), i, np.float32))
+    w.add_tensor("output_norm.weight", np.ones((64,), np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def _span(path: str, *names: str) -> tuple[int, int]:
+    from gmlx.load.headerscan import scan_gguf
+
+    h = scan_gguf(path)
+    ts = [t for t in h.tensors if t.name in names]
+    return (h.data_offset + min(t.offset for t in ts),
+            h.data_offset + max(t.offset + t.nbytes for t in ts))
+
+
+def test_a_kept_set_reads_only_its_tensors_and_counts_each_run(tmp_path, monkeypatch):
+    """A segment's populate reads its layer and the shared table, in runs
+    each counted to ``on_read``, and nothing else of the file."""
+    import os
+
+    from gmlx.cluster.segment import Segment
+
+    path = str(tmp_path / "s.gguf")
+    _layered_gguf(path)
+    keep = Segment(1, 2, 3).holds
+    lo, hi = _span(path, "rope_freqs.weight", "blk.1.attn_q.weight", "blk.1.attn_k.weight")
+    assert populate.kept_ranges([path], keep) == {os.path.realpath(path): [(lo, hi)]}
+    monkeypatch.setattr(populate, "resident_fraction", lambda p, **kw: 0.0)
+    monkeypatch.setattr(populate, "_POPULATE_CHUNK", 4096)
+    reads, counted = [], []
+    real = os.preadv
+
+    def preadv(fd, bufs, off):
+        r = real(fd, bufs, off)
+        reads.append((off, off + r))
+        return r
+    monkeypatch.setattr(os, "preadv", preadv)
+    populate.start_populate([path], log=lambda *a: None, keep=keep, on_read=counted.append)
+    populate.finish_all(log=lambda *a: None)
+    assert sorted(reads)[0][0] == lo and max(b for _, b in reads) == hi
+    assert sum(b - a for a, b in reads) == sum(counted) == hi - lo
+    assert len(counted) == len(reads) > 1
+
+
+def test_a_kick_that_joins_a_live_stream_adds_its_count_once(tmp_path, fake_threads):
+    """The phase-7 kick of a load joins the early kick's live stream: its
+    counter is on that stream once, however often it joins."""
+    p = tmp_path / "m.gguf"
+    p.write_bytes(b"x" * 8192)
+    counted: list = []
+    populate.start_populate([str(p)], log=lambda *a: None)
+    for _ in range(2):
+        populate.start_populate([str(p)], log=lambda *a: None, on_read=counted.append)
+    (st,) = populate._streams.values()
+    assert st.listeners == [(counted.append, None)]
+    assert len(fake_threads) == populate._POPULATE_WORKERS
+    populate._reader(st)
+    assert sum(counted) == st.done == 8192
+
+
+def test_a_kick_joins_only_a_stream_that_reads_all_it_wants(tmp_path, fake_threads,
+                                                            monkeypatch):
+    """A segment's kick joins a live stream of the whole file and counts
+    only the bytes of its own tensors that stream reads. A whole load's
+    kick beside a live segment stream starts its own, which reads the
+    whole file, and the segment's count stays its own."""
+    import os
+
+    from gmlx.cluster.segment import Segment
+
+    path = str(tmp_path / "s.gguf")
+    _layered_gguf(path)
+    size = os.path.getsize(path)
+    keep = Segment(1, 2, 3).holds
+    lo, hi = _span(path, "rope_freqs.weight", "blk.1.attn_q.weight", "blk.1.attn_k.weight")
+    monkeypatch.setattr(populate, "resident_fraction", lambda p, **kw: 0.0)
+    monkeypatch.setattr(populate, "_POPULATE_CHUNK", 4096)
+    quiet = dict(log=lambda *a: None)
+
+    whole: list = []
+    part: list = []
+    populate.start_populate([path], on_read=whole.append, **quiet)
+    populate.start_populate([path], keep=keep, on_read=part.append, **quiet)
+    (st,) = populate._streams.values()
+    assert len(fake_threads) == populate._POPULATE_WORKERS
+    assert st.listeners == [(whole.append, None), (part.append, [(lo, hi)])]
+    populate._reader(st)
+    assert sum(whole) == st.done == size and sum(part) == hi - lo
+
+    populate._streams.clear()
+    whole.clear()
+    part.clear()
+    populate.start_populate([path], keep=keep, on_read=part.append, **quiet)
+    populate.start_populate([path], on_read=whole.append, **quiet)
+    seg, full = populate._streams.values()
+    assert len(fake_threads) == 3 * populate._POPULATE_WORKERS
+    assert seg.wants == [(lo, hi)] and full.wants == [(0, size)]
+    assert seg.listeners == [(part.append, None)] and full.listeners == [(whole.append, None)]
+    with populate._lock:
+        assert populate._streams_of(path) == [seg, full]
+    for s in (seg, full):
+        populate._reader(s)
+    assert sum(part) == hi - lo and sum(whole) == size
+
+
+def test_wait_for_waits_on_every_stream_of_a_file(tmp_path, fake_threads,
+                                                  monkeypatch):
+    """A segment's stream and a whole load's stream of one file: a wait
+    for the file waits on each until it is read. Each poll here reads the
+    next stream to its end."""
+    from gmlx.cluster.segment import Segment
+
+    path = str(tmp_path / "s.gguf")
+    _layered_gguf(path)
+    monkeypatch.setattr(populate, "resident_fraction", lambda p, **kw: 0.0)
+    monkeypatch.setenv("GMLX_POPULATE_WAIT_TAIL", "0")
+    quiet = dict(log=lambda *a: None)
+    populate.start_populate([path], keep=Segment(1, 2, 3).holds, **quiet)
+    populate.start_populate([path], **quiet)
+    streams = list(populate._streams.values())
+    assert len(streams) == 2
+
+    def read_next():
+        st = next(s for s in streams if s.done < s.want)
+        st.done = st.want
+        for t in st.threads:
+            t.alive = False
+
+    clock = _Clock(on_poll=read_next)
+    monkeypatch.setattr(populate, "time", clock)
+    lines: list = []
+    populate.wait_for([path], log=lines.append)
+    assert clock.polls == 2 and all(s.done == s.want for s in streams)
+    assert lines and "waited" in lines[0]
+
+
+def test_the_budget_weighs_only_the_kept_bytes(tmp_path, monkeypatch):
+    """A file past the budget whose kept tensors fit is populated for them."""
+    import os
+
+    import mlx.core as mx
+
+    from gmlx.cluster.segment import Segment
+
+    path = str(tmp_path / "s.gguf")
+    _layered_gguf(path)
+    lo, hi = _span(path, "rope_freqs.weight", "blk.1.attn_q.weight", "blk.1.attn_k.weight")
+    called = []
+    monkeypatch.setattr(populate, "start_populate",
+                        lambda paths, log=print, **kw: called.append(kw["keep"]))
+    ws = int((hi - lo) / 0.9) + 1024
+    assert os.path.getsize(path) > 0.9 * ws
+    monkeypatch.setattr(mx, "device_info",
+                        lambda: {"max_recommended_working_set_size": ws})
+    populate.maybe_populate_for_load([path])
+    assert called == []
+    keep = Segment(1, 2, 3).holds
+    populate.maybe_populate_for_load([path], keep=keep)
+    assert called == [keep]

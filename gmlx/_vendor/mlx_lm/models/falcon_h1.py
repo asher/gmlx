@@ -422,7 +422,9 @@ class FalconH1Model(nn.Module):
         h = h
 
         if cache is None:
-            cache = [(None, None) * len(self.layers)]
+            # gmlx: one pair per layer; a list of one long tuple ran only the
+            # first layer.
+            cache = [(None, None)] * len(self.layers)
 
         mamba_mask = create_ssm_mask(h, cache[0][0])
         attn_mask = create_attention_mask(h, cache[0][1])
@@ -458,8 +460,11 @@ class Model(nn.Module):
 
     def sanitize(self, weights):
         # Check if needs sanitization
-        c1d = weights["model.layers.0.mamba.conv1d.weight"]
-        if c1d.shape[-1] <= c1d.shape[1]:
+        # gmlx: any layer's conv1d tells, so the weights of a run of layers
+        # without layer 0 (a split model's segment) sanitize too.
+        c1d = next((v for k, v in weights.items() if k.endswith(".mamba.conv1d.weight")),
+                   None)
+        if c1d is None or c1d.shape[-1] <= c1d.shape[1]:
             return weights
 
         sanitized_weights = {}

@@ -928,7 +928,7 @@ def _wide_mma_ok(dtype) -> bool:
             )
             from gmlx.eval_guard import guard
 
-            guard.eval(mixes, ssq)
+            guard.eval(mixes, ssq, site="hc-wide-mma-probe", owner="scratch")
             ok = (
                 abs(float(mixes[0, 0, 0].item()) - 320.0) < 1e-2
                 and abs(float(ssq[0, 0, 0].item()) - 256.0) < 1e-2
@@ -1032,6 +1032,8 @@ class HyperConnection(nn.Module):
             and mx.default_device() == mx.gpu
             and mx.metal.is_available()
         ):
+            # Keep the MMA kernel at all widths. Sequential prefill calls do
+            # not overlap the way queued microbench calls do.
             if D % 64 == 0 and _wide_mma_ok(x.dtype):
                 k = _kern("_hc_front_wide_mma_kernel")
                 if k is not None:

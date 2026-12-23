@@ -28,12 +28,33 @@ rest re-project next tick, so past-ceiling admission stays serialized
 for as long as the projection keeps failing.
 
 Before it declines, the gate has the governor evict what the join is
-over the governed budget from the prompt cache pool, the coldest blocks
-first, then from a drafter's prefix layer
-(governor.cover_admission_shortfall), and admits on the same tick when
-that covers it. Both are plain active memory to the budget, so full
-caches would otherwise defer every join. Caches that cannot cover the
-whole shortfall together are left alone and the deferral above stands.
+over the governed budget: the bytes this Mac holds for other Macs of a
+cluster first, then the prompt cache pool, the coldest blocks first,
+then a drafter's prefix layer (governor.cover_admission_shortfall), and
+admits on the same tick when that covers it. All of them are plain
+active memory to the budget, so full caches would otherwise defer every
+join. Caches that cannot cover the whole shortfall together are left
+alone and the deferral above stands. When the bytes come back only as a
+peer's segment finishes its teardown, the join defers until it does and
+is admitted on the governor's measure on the pass after; the gate passes
+the governor the join's uids, and clears that wait once one of them is
+admitted or none is still queued.
+
+A split model's join also runs on its followers. The projection prices
+each follower's share against that follower's last reported headroom
+plus its reported evictable peer snapshot bytes, and a join the tightest
+follower has no room for defers before the governor is asked: local
+model or non-split evictions do not free follower room, though dropping
+prefix entries holding remote snapshots on this Mac can free those
+snapshots. The deferral line names that follower and its price, and past
+the ceiling the handoff sheds here only when this Mac's own projection
+is short too, over its working set or its governed budget. When a
+request reaches the follower and hits its headroom limit, the follower
+tries to evict landed peer snapshots before answering ``E_NO_ROOM``,
+which arrives as ``ClusterNoRoomError`` (a ``ClusterMemoryError``
+subclass). The tick guard contains a clean prefill-arm ``E_NO_ROOM`` to
+the joining row(s) without dropping live decode rows, while a
+decode-step or mid-extend refusal drops and replays the engine.
 
 The projection is conservative in one direction by design: a finished
 batch that has not yet released its footprint makes measured headroom
@@ -108,6 +129,9 @@ def _candidate_uids(gen) -> list:
 
 
 def _prune_state(gen, pending_uids) -> None:
+    from .governor import shortfall_join_queued
+
+    shortfall_join_queued(gen, pending_uids)
     deferred = getattr(gen, "_kq_admit_deferred_s", None)
     if deferred:
         for uid in [u for u in deferred if u not in pending_uids]:
@@ -140,6 +164,11 @@ def _should_decline(gen) -> bool:
     # Nothing to wait for: admitting is the only way to make progress.
     if batch_rows(gen) == 0:
         _price_lone_join(gen)
+        # The join admits alone: a wait for peer bytes and their booking
+        # end with it, as on the admitting line.
+        from .governor import shortfall_join_admitted
+
+        shortfall_join_admitted(gen, _candidate_uids(gen))
         return False
 
     uids = _candidate_uids(gen)
@@ -152,6 +181,8 @@ def _should_decline(gen) -> bool:
 
     cands = pending[: len(uids)]
     hold = admission_hold_reason(gen)
+    peer = None
+    waiting_peer = False
     if hold:
         projected, headroom, parts = 0.0, 0.0, hold
         if _evict_shortfall_held(gen, cands):
@@ -174,13 +205,30 @@ def _should_decline(gen) -> bool:
         # A holder that took its first step since that read is in the
         # headroom too: the tables of both reads stand.
         tables = tables | Held()
+        # A follower of a split model with no room for its share (including
+        # its reported evictable peer snapshots) declines before the governor
+        # runs: evicting local models here does not free follower room, though
+        # dropping coordinator prefix entries can free remote snapshots.
+        peer = _short_peer(verdict)
+        if peer is not None:
+            here = projected
+            here_fits = projected <= headroom
+            projected, headroom, parts = peer
         # A join over the governed budget takes its shortfall from the
         # prompt cache pool first, also when it fits the working set: the
-        # governor would hold every join behind it.
-        if (_evict_shortfall(gen, cands, projected)
-                or _fits_with_tables(projected, headroom, tables)):
-            _log_admit(gen, uids, deferred)
-            return False
+        # governor would hold every join behind it. When cover started an
+        # async peer-segment teardown for this join, defer until it lands
+        # rather than falling through to _fits_with_tables.
+        else:
+            from .governor import shortfall_waiting
+
+            if _evict_shortfall(gen, cands, projected):
+                _log_admit(gen, uids, deferred)
+                return False
+            waiting_peer = shortfall_waiting(gen, uids)
+            if not waiting_peer and _fits_with_tables(projected, headroom, tables):
+                _log_admit(gen, uids, deferred)
+                return False
 
     waited = max((deferred.get(u, 0.0) for u in uids), default=0.0)
     if waited > _defer_max_s():
@@ -190,13 +238,18 @@ def _should_decline(gen) -> bool:
         # row, not a full prompt batch: flag the tick so the wrapper
         # trims pending to the head row, and the rest re-project next
         # tick (admitting one by one only while the projection fails).
-        from .governor import make_room_for_admission
+        from .governor import admission_over_budget, make_room_for_admission
 
-        try:
-            make_room_for_admission(gen)
-        except Exception:
-            _log.warning("[admit] ceiling handoff shed failed",
-                         exc_info=True)
+        # Only for this Mac's own shortfall, over the working set or the
+        # governed budget: a short follower's is not this Mac's to shed
+        # for.
+        if (hold or peer is None or not here_fits
+                or admission_over_budget(gen, here)):
+            try:
+                make_room_for_admission(gen)
+            except Exception:
+                _log.warning("[admit] ceiling handoff shed failed",
+                             exc_info=True)
         gen._kq_admit_ceiling_tick = True
         _log.warning(
             "[admit] defer ceiling %.0fs hit: admitting one row past "
@@ -213,7 +266,10 @@ def _should_decline(gen) -> bool:
 
     if hold:
         _LAST_DEFER = hold
-    elif dropping():
+    elif waiting_peer and projected <= headroom:
+        _LAST_DEFER = (f"waiting for peer teardown to cover governed shortfall "
+                       f"(projected {projected / 1e9:.1f} GB, {parts})")
+    elif peer is None and dropping():
         _LAST_DEFER = ("a lookup table another model holds in memory is "
                        "dropped at its next step")
     else:
@@ -241,6 +297,13 @@ def _price_lone_join(gen) -> None:
             gen, gen._unprocessed_sequences[:len(_candidate_uids(gen))])
     except Exception:
         _log.debug("[admit] lone join projection failed", exc_info=True)
+
+
+def _short_peer(verdict):
+    """The ``(projected, headroom, parts)`` of the follower of a split
+    model that has no room for its share of the join, or None."""
+    peer = getattr(verdict, "peer", None)
+    return peer if peer is not None and peer[0] > peer[1] else None
 
 
 def _fits_with_tables(projected: float, headroom: float, tables) -> bool:
@@ -271,10 +334,11 @@ def _evict_shortfall(gen, cands, projected: float) -> bool:
     from .governor import cover_admission_shortfall, shortfall_eviction_due
     from .memory import admission_slack_bytes
 
-    if not shortfall_eviction_due(gen):
+    if not shortfall_eviction_due(gen, [s[0] for s in cands]):
         return False
     return cover_admission_shortfall(
-        gen, projected, admission_slack_bytes(gen, len(cands)))
+        gen, projected, admission_slack_bytes(gen, len(cands)),
+        [s[0] for s in cands])
 
 
 def _evict_shortfall_held(gen, cands) -> bool:
@@ -284,11 +348,12 @@ def _evict_shortfall_held(gen, cands) -> bool:
     from .governor import shortfall_eviction_due
     from .memory import project_admission
 
-    if not shortfall_eviction_due(gen):
+    if not shortfall_eviction_due(gen, [s[0] for s in cands]):
         return False
     stamp = getattr(gen, "_kq_admit_last_projection", None)
     verdict = project_admission(gen, cands)
-    if verdict is not None and _evict_shortfall(gen, cands, verdict[0]):
+    if (verdict is not None and _short_peer(verdict) is None
+            and _evict_shortfall(gen, cands, verdict[0])):
         return True
     gen._kq_admit_last_projection = stamp
     return False
@@ -297,7 +362,11 @@ def _evict_shortfall_held(gen, cands) -> bool:
 def _log_admit(gen, uids, deferred) -> None:
     """Mark deferred candidates for the admitting line, which the wrapper
     logs once the tick has taken them (_log_taken). The pacer inside the
-    gate can still hold a join the gate lets through."""
+    gate can still hold a join the gate lets through. A join the governor
+    held for a peer's teardown no longer waits for it."""
+    from .governor import shortfall_join_admitted
+
+    shortfall_join_admitted(gen, uids)
     waited = {u: deferred[u] for u in uids if u in deferred}
     gen._kq_admit_announce = waited or None
 

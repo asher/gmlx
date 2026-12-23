@@ -50,6 +50,7 @@ from gmlx.models.deepseek_v4.cache import (
     DS4BatchPoolingCache,
     PackedPool,
     DS4PoolingCache,
+    dense_pool_keys,
 )
 from gmlx.models.deepseek_v4.hyper_connection import (
     HyperConnection,
@@ -179,7 +180,20 @@ def _prefill_score_profile(model, prompt_cache):
     return prof._replace(base_step=_v4_base_step(model))
 
 
+def _transient_declaration(config):
+    if mx.default_device().type != mx.DeviceType.gpu:
+        return None
+    if not all(_dsa_probe(p) for p in ("window", "sparse", "indexer")):
+        return None
+    return _prefill_decay.TransientDeclaration(
+        profile=_prefill_decay.ScoreTransientProfile(
+            heads=1, bytes_per_elem=4, depth_divisor=4,
+            base_step=_v4_base_step(None)))
+
+
 _prefill_decay.register_score_profile("deepseek_v4", _prefill_score_profile)
+_prefill_decay.register_transient_declaration(
+    "deepseek_v4", _transient_declaration)
 
 
 def _cacheless_pool_mask(n_pooled: int, L: int, offset, ratio: int):
@@ -967,7 +981,15 @@ def _apply_score_mask(scores: mx.array, mask: Optional[mx.array]) -> mx.array:
 
 def _extend_mask(mask: Optional[mx.array], pool_mask: Optional[mx.array], N: int):
     if mask is None:
-        return None
+        if pool_mask is None:
+            return None
+        # gmlx: a decode batch of unpadded rows gets no window mask, but
+        # rows with fewer pooled entries than the widest still need their
+        # zero-filled pooled columns masked out.
+        if pool_mask.ndim == 3:
+            pool_mask = pool_mask[:, None]
+        local = mx.ones((*pool_mask.shape[:-1], N - pool_mask.shape[-1]), dtype=mx.bool_)
+        return mx.concatenate([local, pool_mask.astype(mx.bool_)], axis=-1)
 
     if mask.ndim == 2:
         mask = mask[None, None]
@@ -2237,6 +2259,7 @@ class Indexer(nn.Module):
                 x, q, pooled, pmask, k,
                 offset if pool_cache is not None else None,
                 q_quant=q_quant,
+                dense=dense_pool_keys(pool_cache, pooled),
             )
             if topk is not None:
                 return topk
@@ -2266,6 +2289,7 @@ class Indexer(nn.Module):
         k: int,
         offset: Optional[int] = None,
         q_quant: Optional[tuple] = None,
+        dense: Optional[mx.array] = None,
     ) -> Optional[mx.array]:
         """Native indexer scores + radix top-k (mlx-kquant).
 
@@ -2281,7 +2305,10 @@ class Indexer(nn.Module):
         QAT codes+scales and the indexer_q path is armed, scoring runs the
         int8 tensor-op kernel on quantized operands (bit-equal scores,
         certified by the pool grid check); any failure falls back to the
-        fp16 kernel, then inline. Returns [B, L, k] uint32, or None to fall
+        fp16 kernel, then inline. ``dense`` is the dense buffer whose first
+        columns are ``pooled`` (see dense_pool_keys): prefill widths score
+        its columns and slice back, where a narrowed slice would be copied
+        whole by the kernel. Returns [B, L, k] uint32, or None to fall
         back."""
         B, H, L, D = q.shape
         P = pooled.shape[1]
@@ -2329,11 +2356,12 @@ class Indexer(nn.Module):
             import mlx_kquant as kq
 
             weights = self.weights_proj(x) * (self.n_heads**-0.5)
-            keys = pooled[:, None]
-            pad_n = (-P) % 64
-            if pad_n:
+            keys = (pooled if dense is None else dense)[:, None]
+            pad_n = keys.shape[2] - P + (-keys.shape[2]) % 64
+            if keys.shape[2] < P + pad_n:
                 keys = mx.concatenate(
-                    [keys, mx.zeros((B, 1, pad_n, D), dtype=keys.dtype)],
+                    [keys, mx.zeros((B, 1, P + pad_n - keys.shape[2], D),
+                                    dtype=keys.dtype)],
                     axis=2,
                 )
             pad_l = (-L) % 64
@@ -2633,16 +2661,26 @@ class CompressedAttention(nn.Module):
             from_kernel = out is not None
         if out is None and _COMPILE_DENSE and L <= 4:
             if mask is None and kv.shape[2] == self.config.sliding_window:
-                # mask None means the pooled visibility mask is dead
-                # (_extend_mask returns None), so the compiled route skips
-                # building it.
-                out = (
-                    _dense_sinks_attention_pooled_c(
+                # mask None leaves only the pooled validity mask, which a
+                # batch makes when its rows hold different pooled lengths.
+                pooled_mask = (
+                    pool_cache.make_mask(L, offset)
+                    if pool_cache is not None and pooled.shape[1] > 0
+                    else None
+                )
+                if pooled_mask is not None:
+                    mask_ext = _extend_mask(
+                        None, pooled_mask, kv.shape[2] + pooled.shape[1]
+                    )
+                    out = _dense_sinks_attention_pooled_masked_c(
+                        q, kv, pooled, mask_ext, sinks, self.scale
+                    )
+                elif pooled.shape[1] > 0:
+                    out = _dense_sinks_attention_pooled_c(
                         q, kv, pooled, sinks, self.scale
                     )
-                    if pooled.shape[1] > 0
-                    else _dense_sinks_attention_c(q, kv, sinks, self.scale)
-                )
+                else:
+                    out = _dense_sinks_attention_c(q, kv, sinks, self.scale)
             elif (
                 mask is not None
                 and kv.shape[2] == self.config.sliding_window + L - 1

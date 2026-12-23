@@ -26,6 +26,10 @@ on a live ``GGUFReader`` or a plain metadata dict (the latter keeps this CPU-tes
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import errno
+import fnmatch
 import os
 import re
 import sys
@@ -42,6 +46,155 @@ from .preflight import is_first_shard as _is_first_shard
 from .preflight import shard_names as _shard_names
 from .preflight import strip_shard_suffix as _strip_shard_suffix
 from . import arch_table as _arch_table
+
+# Set while a scan runs that prints none of its lines (``quiet``).
+_QUIET = contextvars.ContextVar("gmlx_discover_quiet", default=False)
+
+
+@contextlib.contextmanager
+def quiet():
+    """The scans run in this block, on this thread, print none of their
+    ``[discover]`` lines."""
+    token = _QUIET.set(True)
+    try:
+        yield
+    finally:
+        _QUIET.reset(token)
+
+
+def _say(*args, **kw) -> None:
+    """``print``, unless a ``quiet`` block runs."""
+    if not _QUIET.get():
+        print(*args, **kw)
+
+
+# Set while the companion searches see files as if in place (``as_if``):
+# their paths, and the file each header is read from.
+_AS_IF: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "gmlx_discover_as_if", default=None)
+# Set while the scans and searches record the errors they meet (``recording``).
+_MET: contextvars.ContextVar[list | None] = contextvars.ContextVar(
+    "gmlx_discover_met", default=None)
+
+
+@contextlib.contextmanager
+def as_if(extra: dict):
+    """The companion searches run in this block, on this thread, list each
+    path of ``extra`` in its folder and read its header from the file the
+    path maps to, as :func:`scan_dirs` lists its ``extra``. A path is
+    known by its folder, matched as :func:`parts_below` matches one: by
+    its real path (:func:`_placed`), so a search that reaches the folder
+    through a link lists it too, or by file identity, as the folder named
+    in another case on a volume that ignores case."""
+    token = _AS_IF.set({_placed(p): src for p, src in (extra or {}).items()})
+    try:
+        yield
+    finally:
+        _AS_IF.reset(token)
+
+
+def _placed(path: str) -> str:
+    """``path`` in its folder's real path, with its own name kept: how
+    :func:`as_if` knows a file that is not in its folder yet."""
+    ap = os.path.abspath(os.path.expanduser(path))
+    return os.path.join(os.path.realpath(os.path.dirname(ap)), os.path.basename(ap))
+
+
+def _same_folder(a: str, b: str) -> bool:
+    """Whether the real paths ``a`` and ``b`` name one folder: the same
+    path, or one file identity."""
+    if a == b:
+        return True
+    try:
+        return os.path.samestat(os.stat(a), os.stat(b))
+    except OSError:
+        return False
+
+
+def _as_if_names(folder: str) -> list[str]:
+    """The names ``as_if`` lists in ``folder``."""
+    extra = _AS_IF.get()
+    if not extra:
+        return []
+    here = os.path.realpath(folder)
+    return [os.path.basename(p) for p in extra if _same_folder(os.path.dirname(p), here)]
+
+
+def _as_if_src(path: str) -> str | None:
+    """The file ``as_if`` reads ``path`` from, or None when it lists no such
+    path."""
+    extra = _AS_IF.get()
+    if not extra:
+        return None
+    placed = _placed(path)
+    if placed in extra:
+        return extra[placed]
+    folder, name = os.path.split(placed)
+    for p, src in extra.items():
+        if os.path.basename(p) == name and _same_folder(os.path.dirname(p), folder):
+            return src
+    return None
+
+
+@contextlib.contextmanager
+def recording():
+    """Yield a list that receives ``(path, OSError)`` for each error that
+    the scans and companion searches run in this block, on this thread,
+    meet in a folder or a file they list, which they skip as ever: each
+    entry that could hold a model they find once it reads. An entry that
+    never can is not recorded: a folder where a GGUF file is read, which
+    no scan or search reads as one (a flat scan never lists what is in
+    it, a recursive one walks it), and a folder other than a scan's root
+    that this user can never list (:func:`_unlisted`). A search that
+    looks into a folder that is not there meets none."""
+    met: list = []
+    token = _MET.set(met)
+    try:
+        yield met
+    finally:
+        _MET.reset(token)
+
+
+def _met(path, e: OSError) -> None:
+    met = _MET.get()
+    if met is not None and e.errno != errno.EISDIR:
+        met.append((os.fspath(path), e))
+
+
+def _unlisted(folder, e: OSError) -> None:
+    """Record that ``folder`` cannot be listed (``recording``), unless this
+    user can never list it, so that no scan or search of the server ever
+    finds a model in it: the system keeps it from every process of the
+    user whatever its mode (EPERM: a volume's Spotlight index, a folder
+    the privacy settings guard), or another user owns it and its mode
+    keeps this one out (EACCES), which only its owner can change. A
+    folder of this user's that its mode keeps out is recorded, as chmod
+    opens it."""
+    if e.errno == errno.EPERM:
+        return
+    if e.errno == errno.EACCES:
+        try:
+            if os.stat(folder).st_uid != os.geteuid():
+                return
+        except OSError:
+            pass
+    _met(folder, e)
+
+
+def _names(folder: str, *, looked: bool = True) -> list[str] | None:
+    """The sorted names in ``folder``, with those ``as_if`` lists there, or
+    None when it cannot be read. The error is recorded (:func:`_unlisted`),
+    unless the folder is not there and a search only ``looked`` into it."""
+    try:
+        names = os.listdir(folder)
+    except OSError as e:
+        if not (looked and e.errno in (errno.ENOENT, errno.ENOTDIR)):
+            _unlisted(folder, e)
+        names = None
+    added = _as_if_names(folder)
+    if added:
+        names = list(dict.fromkeys((names or []) + added))
+    return None if names is None else sorted(names)
 
 # Assistant-shape drafter arches (a separate GGUF that drafts for a target whose
 # hidden size it carries as a "backbone" field). The set is the fast path; the
@@ -308,7 +461,7 @@ def _image_dit_arch(arch: str | None) -> bool:
     return arch in image_arches()
 
 
-def _probe_mtp_only(path: str, kv) -> bool:
+def _probe_mtp_only(path: str, kv, strict: bool = False) -> bool:
     """True when ``path`` is a NextN/MTP sidecar (llama.cpp ``mtp-*.gguf``,
     e.g. nemotron_h_moe): it carries the SAME arch + metadata as its base
     model, differing only in the tensor table (nextn block, no trunk). Probe
@@ -323,6 +476,8 @@ def _probe_mtp_only(path: str, kv) -> bool:
     try:
         names = {t.name for t in scan_gguf(path, include_tensors=True).tensors}
     except Exception:
+        if strict:
+            raise
         return False
     return (any(".nextn." in n for n in names)
             and not any(n.startswith("blk.0.") for n in names))
@@ -370,7 +525,9 @@ _DSPARK_NORM_TENSORS = (
 )
 
 
-def _probe_drafter_tensors(path: str, kv) -> tuple[str | None, int | None]:
+def _probe_drafter_tensors(
+    path: str, kv, strict: bool = False
+) -> tuple[str | None, int | None]:
     """The ``dflash`` container and, for a DSpark sidecar whose KV omits
     ``embedding_length``, the hidden width read off its 1D norm tensors.
     Other files keep a header-only read."""
@@ -385,6 +542,8 @@ def _probe_drafter_tensors(path: str, kv) -> tuple[str | None, int | None]:
     try:
         tensors = scan_gguf(path, include_tensors=True).tensors
     except Exception:
+        if strict:
+            raise
         return None, None
     container = (
         _arch_table.dflash_container(t.name for t in tensors)
@@ -401,31 +560,55 @@ def _probe_drafter_tensors(path: str, kv) -> tuple[str | None, int | None]:
     return container, embd
 
 
-def classify_gguf(path: str) -> ClassifiedGguf | None:
+def _why(e: Exception, src: str) -> str:
+    """``e``'s words without the path of ``src`` it starts with."""
+    text = str(e)
+    return text[len(src) + 2:] if text.startswith(f"{src}: ") else text
+
+
+def classify_gguf(path: str, *, header: str | None = None,
+                  strict: bool = False) -> ClassifiedGguf | None:
     """Read ``path``'s header and classify it. ``None`` if it can't be opened/read
     as a GGUF, or its header does not classify, as a value of the wrong type
-    (skipped by the scanner, with one line). Cheap on multi-GB files - header only."""
+    (skipped by the scanner, with one line). With ``strict`` either raises a
+    ValueError naming the file instead, a scan the memory free cannot hold
+    included. Cheap on multi-GB files - header only.
+    ``header`` is another path to read the file from, for a file classified
+    under a name it does not hold yet; without it, a path ``as_if`` lists
+    reads from the file it maps to, as a companion search finds one."""
     from .headerscan import scan_gguf
+    src = header or _as_if_src(path) or path
     try:
-        kv = scan_gguf(path, include_tensors=False).kv
+        kv = scan_gguf(src, include_tensors=False).kv
     except Exception as e:                       # not a GGUF / unreadable
-        print(f"[discover] skipping {path}: {e}", file=sys.stderr)
+        if strict:
+            raise ValueError(f"{os.path.basename(path)}: its header cannot be read: "
+                             f"{_why(e, src)}") from e
+        if isinstance(e, OSError):
+            _met(path, e)
+        _say(f"[discover] skipping {path}: {e}", file=sys.stderr)
         return None
     try:
-        container, n_embd = _probe_drafter_tensors(path, kv)
+        container, n_embd = _probe_drafter_tensors(src, kv, strict)
         c = _classify_meta(kv, basename=os.path.basename(path), path=path,
-                           mtp_only=_probe_mtp_only(path, kv),
+                           mtp_only=_probe_mtp_only(src, kv, strict),
                            container=container, n_embd=n_embd)
     except Exception as e:                       # noqa: BLE001 - one odd header
-        print(f"[discover] skipping {path}: its header does not classify: {e}",
-              file=sys.stderr)
+        if strict:
+            raise ValueError(f"{os.path.basename(path)}: its header does not classify: "
+                             f"{_why(e, src)}") from e
+        _say(f"[discover] skipping {path}: its header does not classify: {e}",
+             file=sys.stderr)
         return None
     if c.kind == "model" and c.arch is None:
         # Some DiT GGUFs carry no arch; their tensors tell.
         from gmlx.image.preflight import classify as image_kind
         try:
-            dit = image_kind(path) == "image_dit"
-        except Exception:                        # noqa: BLE001 - stays a model
+            dit = image_kind(src) == "image_dit"
+        except Exception as e:                   # noqa: BLE001 - stays a model
+            if strict:
+                raise ValueError(f"{os.path.basename(path)}: its tensor table cannot be "
+                                 f"read: {_why(e, src)}") from e
             dit = False
         if dit:
             return ClassifiedGguf(c.path, "image-dit", None, False, c.quant,
@@ -514,16 +697,28 @@ def _read_sampling(kv) -> dict:
     return out
 
 
-def _read_header(path: str) -> tuple:
-    """The slow path behind :func:`header_meta`: open the GGUF and return
-    ``(ClassifiedGguf, general.name, sampling)``. Raises when unreadable."""
+def _read_header(path: str, src: str | None = None) -> tuple:
+    """The slow path behind :func:`header_meta`: open the GGUF (from
+    ``src`` when given) and return ``(ClassifiedGguf, general.name,
+    sampling)``. Raises when unreadable."""
     from .headerscan import scan_gguf
-    kv = scan_gguf(path, include_tensors=False).kv
-    container, n_embd = _probe_drafter_tensors(path, kv)
+    src = src or path
+    kv = scan_gguf(src, include_tensors=False).kv
+    container, n_embd = _probe_drafter_tensors(src, kv)
     c = _classify_meta(kv, basename=os.path.basename(path), path=path,
-                       mtp_only=_probe_mtp_only(path, kv),
+                       mtp_only=_probe_mtp_only(src, kv),
                        container=container, n_embd=n_embd)
     return c, read_string(kv, "general.name"), _read_sampling(kv)
+
+
+def _meta_of(c, name, sampling) -> dict:
+    return {"arch": c.arch, "name": name, "kind": c.kind, "mtp": c.mtp,
+            "sampling": sampling, "drafter_kind": c.drafter_kind,
+            "declared": list(c.declared),
+            "speech_checkpoint": c.speech_checkpoint,
+            "decision": c.decision,
+            "n_embd": c.n_embd,
+            "container": c.container}
 
 
 _HEADER_CACHE_V = 9
@@ -539,13 +734,22 @@ def header_meta(path: str) -> dict | None:
     Unlike :func:`classify_gguf` this is **silent** on failure - registration
     over a config that references a not-yet-pulled file must not spam stderr.
     A sharded model's configured path is its first shard, which carries the
-    full KV block, so a plain read of the given path suffices."""
+    full KV block, so a plain read of the given path suffices. A path
+    ``as_if`` lists reads from its file, uncached; a file that cannot be
+    read is recorded (``recording``)."""
     ap = os.path.abspath(os.path.expanduser(path))
+    src = _as_if_src(ap)
+    if src is not None:
+        try:
+            return _meta_of(*_read_header(ap, src))
+        except Exception:                        # noqa: BLE001 - as header_meta
+            return None
     if ap in _HEADER_MEMO:
         return _HEADER_MEMO[ap]
     try:
         st = os.stat(ap)
-    except OSError:
+    except OSError as e:
+        _met(ap, e)
         return None                              # not memoized: it may appear later
     disk = _load_header_cache()
     ent = disk.get(ap)
@@ -560,16 +764,13 @@ def header_meta(path: str) -> dict | None:
         return meta
     try:
         c, name, sampling = _read_header(ap)
+    except OSError as e:
+        _met(ap, e)
+        return None                              # not memoized: it may pass
     except Exception:
         _HEADER_MEMO[ap] = None                  # unreadable-as-GGUF is stable
         return None
-    meta = {"arch": c.arch, "name": name, "kind": c.kind, "mtp": c.mtp,
-            "sampling": sampling, "drafter_kind": c.drafter_kind,
-            "declared": list(c.declared),
-            "speech_checkpoint": c.speech_checkpoint,
-            "decision": c.decision,
-            "n_embd": c.n_embd,
-            "container": c.container}
+    meta = _meta_of(c, name, sampling)
     _HEADER_MEMO[ap] = meta
     disk[ap] = {"mtime": int(st.st_mtime), "size": st.st_size,
                 "v": _HEADER_CACHE_V, **meta}
@@ -651,9 +852,8 @@ def _pick_drafter(
     t_ids = _meta_target_ids(target)
     best: tuple[int, str] | None = None
     for folder in dict.fromkeys(folders):
-        try:
-            names = sorted(os.listdir(folder))
-        except OSError:
+        names = _names(folder)
+        if names is None:
             continue
         for name in names:
             if not name.endswith(".gguf"):
@@ -761,6 +961,13 @@ def companion_drafter(model_type: str | None, path: str) -> str | None:
         path, _arch_table.drafter_arches(model_type), model_type=model_type)
 
 
+def indexer_sidecars(folder: str) -> list[str]:
+    """The ``*indexer*.gguf`` files in ``folder``, sorted: the MSA indexer
+    sidecars a load of a model there chooses from (the first)."""
+    return [os.path.join(folder, n) for n in _names(folder, looked=False) or []
+            if not n.startswith(".") and fnmatch.fnmatch(n, "*indexer*.gguf")]
+
+
 def companion_only(model_type: str | None, path: str) -> bool:
     """Whether a load of the GGUF at ``path``, of ``model_type``, drafts
     only with a companion drafter and refuses without one
@@ -793,9 +1000,8 @@ def find_asr_companion(path: str) -> str | None:
         return None
     ap = os.path.abspath(os.path.expanduser(path))
     for folder in [os.path.dirname(ap)] + _asr_repo_folders(ap, repo):
-        try:
-            names = sorted(os.listdir(folder))
-        except OSError:
+        names = _names(folder)
+        if names is None:
             continue
         for name in names:
             p = os.path.join(folder, name)
@@ -869,6 +1075,9 @@ def find_speech_encoder(path: str) -> str | None:
         return None
     ap = os.path.abspath(os.path.expanduser(path))
     folder = os.path.dirname(ap)
+    if _AS_IF.get() or _MET.get() is not None:
+        names = _names(folder, looked=False)
+        return None if names is None else _speech_encoder_in(folder, names, ap, want)
     try:
         # Serve resolves a model per request: scan the folder once per change.
         key = (ap, os.stat(folder).st_mtime_ns)
@@ -903,24 +1112,13 @@ def _asr_repo_folders(ap: str, repo: str) -> list:
         if parts[i].startswith("models--"):
             root = os.sep.join(parts[:i])
             out = []
-            try:
-                dirs = sorted(os.listdir(root))
-            except OSError:
-                return []
-            for d in dirs:
+            for d in _names(root) or []:
                 if d.startswith("models--") and d.lower().endswith("--" + repo.lower()):
                     snaps = os.path.join(root, d, "snapshots")
-                    try:
-                        out += [os.path.join(snaps, r) for r in sorted(os.listdir(snaps))]
-                    except OSError:
-                        continue
+                    out += [os.path.join(snaps, r) for r in _names(snaps) or []]
             return out
     base = os.path.dirname(os.path.dirname(ap))
-    try:
-        dirs = sorted(os.listdir(base))
-    except OSError:
-        return []
-    return [os.path.join(base, d) for d in dirs
+    return [os.path.join(base, d) for d in _names(base) or []
             if d.lower() == repo.lower() or d.lower().endswith("__" + repo.lower())]
 
 
@@ -932,10 +1130,7 @@ def _sibling_drafter_folders(ap: str) -> list:
             out = []
             for repo in _marked_repo_names(parts[i]):
                 snaps = os.path.join(root, repo, "snapshots")
-                try:
-                    revs = sorted(os.listdir(snaps))
-                except OSError:
-                    continue
+                revs = _names(snaps) or []
                 # The commit main names first, as a cache scan reads it, then
                 # the others: a drafter cached only at another commit loads.
                 main = _cache_main_commit(os.path.join(root, repo))
@@ -1048,15 +1243,80 @@ def _id_codecs(filename: str) -> tuple[str, str]:
 
 
 # Directory scan
-def _iter_gguf_files(root: str, recursive: bool):
-    """Yield canonical *.gguf paths under ``root`` (first shard only), sorted."""
+def parts_below(path: str, folder: str) -> list[str] | None:
+    """The names from ``folder`` down to ``path`` when it lies in it: by
+    the real path of each, or by file identity, as one folder named in
+    another case on a volume that ignores case does; None when it does
+    not. A symlink entry inside ``folder`` keeps its location in ``folder``
+    while parent-directory symlinks resolve first."""
+    stripped = path.rstrip(os.sep) if path != os.sep else path
+    if os.altsep:
+        stripped = stripped.rstrip(os.altsep) or stripped
+    leaf = os.path.basename(stripped)
+    if leaf and leaf not in (os.curdir, os.pardir) and os.path.islink(stripped):
+        parent = os.path.dirname(stripped) or os.curdir
+        real_path = os.path.normpath(os.path.join(os.path.realpath(parent), leaf))
+    else:
+        real_path = os.path.normpath(os.path.realpath(path))
+    real_folder = os.path.normpath(os.path.realpath(folder))
+    rel = os.path.relpath(real_path, real_folder)
+    if rel != os.pardir and not rel.startswith(os.pardir + os.sep):
+        return rel.split(os.sep)
+    try:
+        folder_st = os.stat(real_folder)
+    except OSError:
+        return None
+    # On case-insensitive volumes, os.path.realpath preserves input casing, so
+    # real_path and real_folder can name the same directory even when relpath
+    # starts with "..". Walk real_path so relative inputs and <symlink>/..
+    # paths resolve before matching.
+    try:
+        if not os.path.islink(real_path) and os.path.samestat(os.stat(real_path), folder_st):
+            return [os.curdir]
+    except OSError:
+        pass
+    parts = [os.path.basename(real_path)]
+    d = os.path.dirname(real_path)
+    while True:
+        try:
+            if os.path.samestat(os.stat(d), folder_st):
+                return parts[::-1]
+        except OSError:
+            pass
+        up = os.path.dirname(d)
+        if up == d:
+            return None
+        parts.append(os.path.basename(d))
+        d = up
+
+
+def _iter_gguf_files(root: str, recursive: bool, extra=None, heads=None):
+    """Yield canonical *.gguf paths under ``root`` (first shard only), sorted.
+    ``extra`` maps paths to list as if present to the file to read each
+    from: each is listed where it lies under ``root`` (:func:`parts_below`),
+    spelled from ``root``, and ``heads`` (a dict) gets the path as listed
+    and that file."""
     root = os.path.abspath(os.path.expanduser(os.path.expandvars(root)))
     if not os.path.isdir(root):
-        print(f"[discover] not a directory: {root}", file=sys.stderr)
+        try:
+            os.listdir(root)
+        except OSError as e:
+            _met(root, e)
+        _say(f"[discover] not a directory: {root}", file=sys.stderr)
         return
     found = []
     if recursive:
-        for dirpath, dirs, files in os.walk(root):
+        def unlisted(e: OSError) -> None:
+            # The root is a model folder the config names, so it always counts.
+            if e.filename is None:
+                _unlisted(root, e)
+                return
+            if os.path.abspath(e.filename) == root:
+                _met(root, e)
+            else:
+                _unlisted(e.filename, e)
+
+        for dirpath, dirs, files in os.walk(root, onerror=unlisted):
             # A video pull's staging folders hold unchecked downloads.
             dirs[:] = [d for d in dirs if not d.startswith(".gmlx-pull-")]
             found += [os.path.join(dirpath, f) for f in files]
@@ -1066,24 +1326,42 @@ def _iter_gguf_files(root: str, recursive: bool):
         except OSError as e:
             # Mirror the recursive branch (os.walk swallows errors): an
             # unreadable dir is skipped with a note, it must not abort serve/init.
-            print(f"[discover] cannot read {root}: {e.strerror}", file=sys.stderr)
+            _met(root, e)
+            _say(f"[discover] cannot read {root}: {e.strerror}", file=sys.stderr)
             return
+    if extra:
+        for p, src in extra.items():
+            parts = parts_below(os.path.abspath(p), root)
+            if parts is None or (len(parts) > 1 and not recursive) or any(
+                    d.startswith(".gmlx-pull-") for d in parts[:-1]):
+                continue
+            listed = os.path.join(root, *parts)
+            if heads is not None:
+                heads[listed] = src
+            if listed not in found:
+                found.append(listed)
     for p in sorted(found):
+        base = os.path.basename(p)
+        if base.startswith("._"):
+            continue
         if not p.lower().endswith(".gguf"):
             continue
-        if not _is_first_shard(os.path.basename(p)):  # non-first shard -> skip
+        if not _is_first_shard(base):  # non-first shard -> skip
             continue
         yield p
 
 
-def discovered_models(cfg, *, progress=False, images=None) -> list[ModelCfg]:
+def discovered_models(cfg, *, progress=False, images=None, extra=None,
+                      raises=False) -> list[ModelCfg]:
     """The models the config's ``discover`` scans find beyond ``cfg.models``.
 
     Configured entries win: the scan skips their ids and their resolved paths.
     A scan that fails prints one warning and finds nothing, so a flaky folder
-    never stops the caller. ``images``, when a list, receives the image
-    models the scans pair (see :func:`scan_dirs`) beyond
-    ``cfg.image_models``."""
+    never stops the caller, or raises with ``raises``, as does a file of
+    ``extra`` whose header does not classify. ``images``, when a
+    list, receives the image models the scans pair (see :func:`scan_dirs`)
+    beyond ``cfg.image_models``. ``extra`` lists files as if present (see
+    :func:`scan_dirs`)."""
     if not cfg.discover:
         return []
     from gmlx.config import ConfigError, resolve_path
@@ -1126,15 +1404,36 @@ def discovered_models(cfg, *, progress=False, images=None) -> list[ModelCfg]:
                                     | set(cfg.video_models)),
                          known_paths=known_paths, progress=progress,
                          images=images, encoder_ids=encoder_ids,
-                         tower_ids=tower_ids, named_drafters=named)
+                         tower_ids=tower_ids, named_drafters=named, extra=extra,
+                         raises=raises)
     except Exception as e:                       # noqa: BLE001 - a flaky scan dir
-        print(f"warning: discover scan failed: {e}", file=sys.stderr)
+        if raises:
+            raise
+        _say(f"warning: discover scan failed: {e}", file=sys.stderr)
         return []
+
+
+def before_discovery(cfg):
+    """``cfg`` as its file or flags give it, before :func:`merge_discovered`
+    added the models its scans found: the config a reload or a restart
+    scans again (:func:`keep_before_discovery`)."""
+    return getattr(cfg, "_before_discovery", cfg)
+
+
+def keep_before_discovery(cfg, base) -> None:
+    """Keep ``base``, ``cfg`` before the models its scans found were added,
+    for :func:`before_discovery`."""
+    setattr(cfg, "_before_discovery", base)
 
 
 def merge_discovered(cfg, *, progress=False) -> list[ModelCfg]:
     """Add :func:`discovered_models` to ``cfg.models``, and the image models
     the scans pair to ``cfg.image_models``, and return the chat models."""
+    import copy
+
+    base = copy.copy(cfg)
+    base.models, base.image_models = dict(cfg.models), dict(cfg.image_models)
+    keep_before_discovery(cfg, base)
     images: list = []
     found = discovered_models(cfg, progress=progress, images=images)
     for m in found:
@@ -1158,6 +1457,8 @@ def scan_dirs(
     encoder_ids=None,
     tower_ids=None,
     named_drafters=None,
+    extra=None,
+    raises=False,
 ) -> list[ModelCfg]:
     """Discover servable models from ``specs`` (each a :class:`config.DiscoverSpec`).
 
@@ -1194,7 +1495,14 @@ def scan_dirs(
     ``tower_ids`` are the configured ones with an ``mmproj``.
     ``named_drafters`` are the resolved drafter paths that configured
     entries name, for a caller that passes no ``known_models``: the scan
-    tells the user to configure none of them."""
+    tells the user to configure none of them.
+    ``extra`` maps a path to the file to read it from: each is listed as
+    if present at that path, in every root that holds the folder it lies
+    in, and classified and paired from the other file (a file not under
+    its name yet); with ``raises``, the header of such a file that does
+    not classify raises (:func:`classify_gguf`)."""
+    extra = {os.path.abspath(p): src for p, src in (extra or {}).items()}
+    sources: dict[str, str] = {}
     known_paths = {os.path.abspath(os.path.expanduser(p)) for p in known_paths}
     named_drafters = {os.path.abspath(os.path.expanduser(p))
                       for p in named_drafters or ()}
@@ -1214,10 +1522,11 @@ def scan_dirs(
         roots = [spec.dir] if spec.dir else list(model_dirs)
         for root in roots:
             if progress:
-                print(f"[discover] scanning {root} ...", file=sys.stderr)
+                _say(f"[discover] scanning {root} ...", file=sys.stderr)
             paths = []
+            heads: dict[str, str] = {}
             walked = []
-            for p in _iter_gguf_files(root, spec.recursive):
+            for p in _iter_gguf_files(root, spec.recursive, extra, heads):
                 ap = os.path.abspath(p)
                 if ap in configured:
                     walked.append(ap)
@@ -1225,7 +1534,10 @@ def scan_dirs(
                     continue
                 seen.add(ap)
                 paths.append(p)
-            classified = [c for c in _classify_each(paths, progress=progress) if c]
+            sources.update(heads)
+            classified = [c for c in _classify_each(paths, progress=progress, heads=heads,
+                                                    strict=raises)
+                          if c]
             skipped += len(paths) - len(classified)
             every += classified
             _emit_dir(classified, spec, used_ids, out,
@@ -1234,7 +1546,7 @@ def scan_dirs(
                       walked=walked)
     if any(c.kind == "image-dit" for c in every):
         _pair_images(every, out, used_ids, images, encoder_ids or {},
-                     tower_ids or set())
+                     tower_ids or set(), sources=sources)
     if stats is not None:
         stats["skipped"] = skipped
         stats["draft_pairs"] = draft_pairs
@@ -1243,7 +1555,8 @@ def scan_dirs(
 
 
 def _pair_images(classified, chat, used_ids: set, images,
-                 encoder_ids: dict, tower_ids: set = frozenset()) -> None:
+                 encoder_ids: dict, tower_ids: set = frozenset(), *,
+                 sources=None) -> None:
     """Pair each image DiT in ``classified`` with the text encoder and VAE
     of its family, matched by weight identity and nearest folder first. A
     whole set appends an ImageModelCfg to ``images`` (when a list); a set
@@ -1251,18 +1564,40 @@ def _pair_images(classified, chat, used_ids: set, images,
     is named by its chat model id when it is one of ``chat`` (this scan's
     models) or of ``encoder_ids`` (the configured ones), so the entry
     shares it, unless the family wants a vision tower that chat model has
-    not (``tower_ids`` names the configured ones that have one)."""
+    not (``tower_ids`` names the configured ones that have one).
+    ``sources`` maps a path listed before it holds its file to the file
+    its weights are read from."""
     from gmlx.config import ImageModelCfg
     from gmlx.image import catalog
+
+    sources = sources or {}
+
+    def read(path: str) -> str:
+        return sources.get(path, path)
+
+    def shards(path: str) -> list | None:
+        """The file of each shard of a split DiT a shard of which is
+        listed before it holds its name, as ``sources`` maps them, so its
+        identity reads all of them; None for any other."""
+        folder, base = os.path.split(path)
+        try:
+            paths = [os.path.join(folder, n) for n in _shard_names(base)]
+        except ValueError:
+            return None
+        if len(paths) < 2 or not any(p in sources for p in paths):
+            return None
+        return [read(p) for p in paths]
 
     dits = []
     for c in classified:
         if c.kind != "image-dit":
             continue
-        got = catalog.dit_identity(c.path)
+        parts = shards(c.path)
+        got = (catalog.dit_identity(read(c.path), shards=parts) if parts
+               else catalog.dit_identity(read(c.path)))
         if got is None:
-            print(f"[discover] skip (an image GGUF gmlx does not load): "
-                  f"{c.path}", file=sys.stderr)
+            _say(f"[discover] skip (an image GGUF gmlx does not load): "
+                 f"{c.path}", file=sys.stderr)
             continue
         dits.append((c, got[0], got[1]))
     if not dits:
@@ -1271,7 +1606,7 @@ def _pair_images(classified, chat, used_ids: set, images,
     vaes = []
     for c in classified:
         if c.kind == "image-vae":
-            got = catalog.vae_identity(c.path)
+            got = catalog.vae_identity(read(c.path))
             if got is not None:
                 vaes += [catalog.ImageFile(c.path, "vae", f, sha256=got[1])
                          for f in catalog.vae_families(got[0])]
@@ -1287,12 +1622,15 @@ def _pair_images(classified, chat, used_ids: set, images,
         texts = [c.path for c in classified if c.kind == "model"
                  and c.arch == spec.arch and c.n_embd in (None, spec.hidden)]
         for p in dict.fromkeys(texts + list(encoder_ids)):
-            if catalog.encoder_matches(p, fam):
+            parts = shards(p)
+            matched = (catalog.encoder_matches(read(p), fam, shards=parts) if parts
+                       else catalog.encoder_matches(read(p), fam))
+            if matched:
                 encs.append(catalog.ImageFile(p, "encoder", fam))
         if catalog.wants_tower(fam):
             towers += [catalog.ImageFile(c.path, "mmproj", fam)
                        for c in classified if c.kind == "mmproj"
-                       and catalog.mmproj_matches(c.path, fam)]
+                       and catalog.mmproj_matches(read(c.path), fam)]
     id_for = _assign_ids([c for c, _f, _v in dits], used_ids)
     for c, fam, variant in dits:
         enc = catalog.nearest(c.path, [e for e in encs if e.family == fam])
@@ -1308,9 +1646,9 @@ def _pair_images(classified, chat, used_ids: set, images,
                 quant = f" --quant {q}" if q else ""
                 hint = (f"; `gmlx pull {r.name}{quant} --only "
                         f"{','.join(missing)}` fetches it")
-            print(f"[discover] image DiT without its "
-                  f"{' and '.join(missing)} in the model folders{hint}: "
-                  f"{c.path}", file=sys.stderr)
+            _say(f"[discover] image DiT without its "
+                 f"{' and '.join(missing)} in the model folders{hint}: "
+                 f"{c.path}", file=sys.stderr)
             continue
         chat_id = chat_ids.get(os.path.abspath(enc[0].path))
         if chat_id is not None and catalog.wants_tower(fam) and \
@@ -1326,9 +1664,9 @@ def _pair_images(classified, chat, used_ids: set, images,
                            vae=vae[0].path, encoder_mmproj=mmproj)
         if images is not None:
             images.append(im)
-        print(f"[discover] image model {im.id} (encoder "
-              f"{chat_id or os.path.basename(enc[0].path)}): {c.path}",
-              file=sys.stderr)
+        _say(f"[discover] image model {im.id} (encoder "
+             f"{chat_id or os.path.basename(enc[0].path)}): {c.path}",
+             file=sys.stderr)
 
 
 def find_retrieval_models(dirs, *, recursive=True):
@@ -1415,15 +1753,16 @@ def embedder_mmproj_beside(path: str) -> str | None:
         return None
     folder = os.path.dirname(ap)
     found = []
-    for name in sorted(os.listdir(folder)):
+    for name in _names(folder, looked=False) or []:
         fp = os.path.join(folder, name)
-        if not name.lower().endswith(".gguf") or fp == ap or not os.path.isfile(fp):
+        src = _as_if_src(fp)
+        if not name.lower().endswith(".gguf") or fp == ap or not (src or os.path.isfile(fp)):
             continue
-        c = classify_gguf(fp)
+        c = classify_gguf(fp, header=src) if src else classify_gguf(fp)
         if c is None or c.kind != "mmproj":
             continue
         try:
-            kv = scan_gguf(fp, include_tensors=False).kv
+            kv = scan_gguf(src or fp, include_tensors=False).kv
         except Exception:                   # noqa: BLE001 (an unreadable file)
             continue
         if mmproj_mismatch(kv, int(width)) is None:
@@ -1462,13 +1801,13 @@ def scan_hf_cache(*, known_ids=frozenset(), known_refs=frozenset(),
     try:
         from huggingface_hub import scan_cache_dir
     except ImportError:
-        print("[discover] huggingface_hub not installed; skipping hf-cache scan",
-              file=sys.stderr)
+        _say("[discover] huggingface_hub not installed; skipping hf-cache scan",
+             file=sys.stderr)
         return []
     try:
         info = scan_cache_dir()
     except Exception as e:                       # corrupt cache / no cache dir
-        print(f"[discover] could not scan the hf cache: {e}", file=sys.stderr)
+        _say(f"[discover] could not scan the hf cache: {e}", file=sys.stderr)
         return []
 
     ref_by_path: dict[str, str] = {}
@@ -1485,9 +1824,9 @@ def scan_hf_cache(*, known_ids=frozenset(), known_refs=frozenset(),
         if not ggufs:
             continue
         if progress:
-            print(f"[discover] hf cache: {repo.repo_id}@{rev_name} "
-                  f"({len(ggufs)} GGUF model "
-                  f"file{plural_s(len(ggufs))})", file=sys.stderr)
+            _say(f"[discover] hf cache: {repo.repo_id}@{rev_name} "
+                 f"({len(ggufs)} GGUF model "
+                 f"file{plural_s(len(ggufs))})", file=sys.stderr)
         for f in sorted(ggufs, key=lambda f: f.file_name):
             suffix = "" if rev_name == "main" else f"@{rev_name}"
             # The file's path in the repo, so one in a subfolder resolves.
@@ -1528,17 +1867,20 @@ def _hf_cache_ref(path: str) -> str | None:
     return None
 
 
-def _classify_each(paths, *, progress):
+def _classify_each(paths, *, progress, heads=None, strict=False):
     """Classify each GGUF in turn, reporting per-file progress to stderr when
-    ``progress`` is set (header reads on a large directory are otherwise silent)."""
+    ``progress`` is set (header reads on a large directory are otherwise silent).
+    ``heads`` maps a path to the file its header is read from; with
+    ``strict``, the header of such a file that does not classify raises."""
     n = len(paths)
     if progress:
-        print(f"[discover] {n} GGUF file{plural_s(n)} to inspect",
-              file=sys.stderr)
+        _say(f"[discover] {n} GGUF file{plural_s(n)} to inspect",
+             file=sys.stderr)
     for i, p in enumerate(paths, 1):
         if progress:
-            print(f"[discover]   ({i}/{n}) {os.path.basename(p)}", file=sys.stderr)
-        yield classify_gguf(p)
+            _say(f"[discover]   ({i}/{n}) {os.path.basename(p)}", file=sys.stderr)
+        head = (heads or {}).get(p)
+        yield classify_gguf(p, header=head, strict=strict) if head else classify_gguf(p)
 
 
 # Memory fit - a model whose weights exceed the stream budget cannot run
@@ -1820,11 +2162,11 @@ def _fit_in_memory(mc: ModelCfg, c: ClassifiedGguf,
         if mc.speculative:
             mc.speculative = False
             note = ", faster replies off (they need the whole model in memory)"
-        print(f"[discover] larger than memory ({size}): runs from the SSD "
-              f"(stream: experts){note}: {c.path}", file=sys.stderr)
+        _say(f"[discover] larger than memory ({size}): runs from the SSD "
+             f"(stream: experts){note}: {c.path}", file=sys.stderr)
     else:
-        print(f"[discover] over-RAM model ({size}): consider `stream: cpu` "
-              f"on its entry: {c.path}", file=sys.stderr)
+        _say(f"[discover] over-RAM model ({size}): consider `stream: cpu` "
+             f"on its entry: {c.path}", file=sys.stderr)
 
 
 # The end-of-line comment on a ``stream:`` key that discovery wrote. Sync
@@ -1891,21 +2233,21 @@ def _emit_dir(classified, spec, used_ids, out, *, configured=None,
         models = [c for c in group if c.kind == "model" and c.loadable]
         for c in group:
             if c.kind == "model" and not c.loadable:
-                print(f"[discover] skip (unsupported arch {c.arch!r}): {c.path}",
-                      file=sys.stderr)
+                _say(f"[discover] skip (unsupported arch {c.arch!r}): {c.path}",
+                     file=sys.stderr)
             if c.kind in ("embedding", "reranker"):
                 wire = ("server.embeddings:" if c.kind == "embedding"
                         else "the /v1/rerank endpoint")
-                print(f"[discover] {c.kind} model - not a chat model (serve via "
-                      f"{wire}): {c.path}", file=sys.stderr)
+                _say(f"[discover] {c.kind} model - not a chat model (serve via "
+                     f"{wire}): {c.path}", file=sys.stderr)
             if c.kind == "adapter":
-                print(f"[discover] LoRA adapter - not a chat model (attach via "
-                      f"`adapter:` per model, or run/chat/serve --adapter): "
-                      f"{c.path}", file=sys.stderr)
+                _say(f"[discover] LoRA adapter - not a chat model (attach via "
+                     f"`adapter:` per model, or run/chat/serve --adapter): "
+                     f"{c.path}", file=sys.stderr)
             if c.kind == "asr":
-                print(f"[discover] speech companion - not a chat model (pairs "
-                      f"with its text model, or run/chat/serve --asr): {c.path}",
-                      file=sys.stderr)
+                _say(f"[discover] speech companion - not a chat model (pairs "
+                     f"with its text model, or run/chat/serve --asr): {c.path}",
+                     file=sys.stderr)
 
         made: list[tuple[ModelCfg, ClassifiedGguf]] = []
         for c in models:
@@ -1913,9 +2255,9 @@ def _emit_dir(classified, spec, used_ids, out, *, configured=None,
             if spec_flag and not _arch_table.mtp_wired(c.arch):
                 # The GGUF carries an MTP head, but no target class is wired
                 # for the arch - `speculative: true` would fail at load.
-                print(f"[discover] faster-replies head present but not wired "
-                      f"for arch {c.arch!r}; speculative stays off: {c.path}",
-                      file=sys.stderr)
+                _say(f"[discover] faster-replies head present but not wired "
+                     f"for arch {c.arch!r}; speculative stays off: {c.path}",
+                     file=sys.stderr)
                 spec_flag = False
             fam = _family_profiles.detect_family(c.arch, c.name)
             mc = ModelCfg(id=id_for[c.path], path=c.path, speculative=spec_flag,
@@ -1933,6 +2275,7 @@ def _emit_dir(classified, spec, used_ids, out, *, configured=None,
                 for tgt in _mmproj_targets(mm, made):
                     if tgt.mmproj is None:
                         tgt.mmproj = mm.path
+                        tgt.mmproj_paired = True
                 if old_mm:
                     # Quiet when the call above said why already, or when
                     # an entry here names an mmproj: the user chose.
@@ -2000,8 +2343,8 @@ def _emit_dir(classified, spec, used_ids, out, *, configured=None,
                 if mc.id in all_old_ids and loser != dr.path:
                     draft_pairs[mc.id] = dr.path
                 if loser and loser != dr.path:
-                    print(f"[discover] faster-replies file replaced for "
-                          f"{mc.id}: {loser} -> {dr.path}", file=sys.stderr)
+                    _say(f"[discover] faster-replies file replaced for "
+                         f"{mc.id}: {loser} -> {dr.path}", file=sys.stderr)
             if targets:
                 unpaired = [d for d in unpaired if d.path != dr.path]
         # A model the passes above left plain drafts with the drafter its
@@ -2051,12 +2394,12 @@ def _emit_dir(classified, spec, used_ids, out, *, configured=None,
             paired.setdefault(mc.draft_gguf, []).append(mc.id)
     for dpath in drafter_kinds:
         if dpath in paired:
-            print(f"[discover] faster replies paired (speculative on for "
-                  f"{', '.join(paired[dpath])}): {dpath}", file=sys.stderr)
+            _say(f"[discover] faster replies paired (speculative on for "
+                 f"{', '.join(paired[dpath])}): {dpath}", file=sys.stderr)
     for dr in unpaired:
         if dr.path not in named:
-            print(f"[discover] drafter not paired (configure via "
-                  f"draft_gguf: on its model): {dr.path}", file=sys.stderr)
+            _say(f"[discover] drafter not paired (configure via "
+                 f"draft_gguf: on its model): {dr.path}", file=sys.stderr)
 
 
 def _assign_ids(models, used_ids: set) -> dict[str, str]:
@@ -2124,17 +2467,17 @@ def _mmproj_targets(mm: ClassifiedGguf, made, *, quiet=False) -> list:
         hits = [(mc, c) for mc, c in made
                 if c.speech_checkpoint == mm.speech_checkpoint]
         if not hits and not quiet:
-            print(f"[discover] speech encoder unpaired (no model of NeMo "
-                  f"checkpoint {mm.speech_checkpoint}): {mm.path}",
-                  file=sys.stderr)
+            _say(f"[discover] speech encoder unpaired (no model of NeMo "
+                 f"checkpoint {mm.speech_checkpoint}): {mm.path}",
+                 file=sys.stderr)
         return _same_width(mm, hits, quiet=quiet) if hits else []
     core = _mmproj_name(mm)
     if not core:                                     # generic projector, no name
         if len({_model_name(c) for _mc, c in made}) == 1:
             return _same_width(mm, made, quiet=quiet)
         if not quiet:
-            print(f"[discover] mmproj unpaired (ambiguous; several models): "
-                  f"{mm.path}", file=sys.stderr)
+            _say(f"[discover] mmproj unpaired (ambiguous; several models): "
+                 f"{mm.path}", file=sys.stderr)
         return []
     best, best_c, best_len = None, None, 0
     for mc, c in made:
@@ -2147,8 +2490,8 @@ def _mmproj_targets(mm: ClassifiedGguf, made, *, quiet=False) -> list:
                                 if _model_name(c) == _model_name(best_c)],
                            quiet=quiet)
     if not quiet:
-        print(f"[discover] mmproj unpaired (no model name matches {core!r}): "
-              f"{mm.path}", file=sys.stderr)
+        _say(f"[discover] mmproj unpaired (no model name matches {core!r}): "
+             f"{mm.path}", file=sys.stderr)
     return []
 
 
@@ -2164,11 +2507,11 @@ def _same_width(mm: ClassifiedGguf, made, *, quiet=False) -> list:
     off = [(mc, c) for mc, c in made
            if mm.n_embd and c.n_embd and mm.n_embd != c.n_embd]
     if off and not quiet:
-        print(f"[discover] mmproj unpaired (it projects to a hidden size "
-              f"of {mm.n_embd}, {', '.join(mc.id for mc, _c in off)} "
-              f"{'has' if len(off) == 1 else 'have'} "
-              f"{', '.join(sorted({str(c.n_embd) for _mc, c in off}))}): "
-              f"{mm.path}", file=sys.stderr)
+        _say(f"[discover] mmproj unpaired (it projects to a hidden size "
+             f"of {mm.n_embd}, {', '.join(mc.id for mc, _c in off)} "
+             f"{'has' if len(off) == 1 else 'have'} "
+             f"{', '.join(sorted({str(c.n_embd) for _mc, c in off}))}): "
+             f"{mm.path}", file=sys.stderr)
     return [mc for mc, c in made if not any(mc is o for o, _c in off)]
 
 
@@ -2237,28 +2580,28 @@ def _pair_parent_mmproj(by_dir, made, configured, mmproj_pairs) -> None:
         widths = {c.n_embd for c in below if c.n_embd}
         for mm in mmprojs:
             if len(names) > 1:
-                print(f"[discover] mmproj unpaired (the models in the folders "
-                      f"below differ in name or arch): {mm.path}",
-                      file=sys.stderr)
+                _say(f"[discover] mmproj unpaired (the models in the folders "
+                     f"below differ in name or arch): {mm.path}",
+                     file=sys.stderr)
                 continue
             if mm.n_embd and widths and widths != {mm.n_embd}:
-                print(f"[discover] mmproj unpaired (it projects to a hidden "
-                      f"size of {mm.n_embd}, the models below have "
-                      f"{', '.join(map(str, sorted(widths)))}): {mm.path}",
-                      file=sys.stderr)
+                _say(f"[discover] mmproj unpaired (it projects to a hidden "
+                     f"size of {mm.n_embd}, the models below have "
+                     f"{', '.join(map(str, sorted(widths)))}): {mm.path}",
+                     file=sys.stderr)
                 continue
             if mm.declared and ids and not any(
                     _same_model_named(a, b) for a in mm.declared for b in ids):
-                print(f"[discover] mmproj unpaired (its header names "
-                      f"{mm.declared[0]!r}, not the models below): {mm.path}",
-                      file=sys.stderr)
+                _say(f"[discover] mmproj unpaired (its header names "
+                     f"{mm.declared[0]!r}, not the models below): {mm.path}",
+                     file=sys.stderr)
                 continue
             core = _mmproj_name(mm)
             hits = [mc for mc in targets + old_mcs
                     if not core or _mmproj_name_matches(core, mc.id)]
             if not hits:
-                print(f"[discover] mmproj unpaired (no model name matches "
-                      f"{core!r}): {mm.path}", file=sys.stderr)
+                _say(f"[discover] mmproj unpaired (no model name matches "
+                     f"{core!r}): {mm.path}", file=sys.stderr)
             for mc in hits:
                 if mc.mmproj is not None:
                     continue
@@ -2266,6 +2609,7 @@ def _pair_parent_mmproj(by_dir, made, configured, mmproj_pairs) -> None:
                     mmproj_pairs.setdefault(mc.id, mm.path)
                 else:
                     mc.mmproj = mm.path
+                    mc.mmproj_paired = True
 
 
 def _configured_in_dir(dirpath: str, configured) -> list:
@@ -2478,6 +2822,19 @@ def _rel(path: str, model_dirs) -> str:
     return ap
 
 
+def paired_mark_matters() -> bool:
+    """Whether a config this Mac writes keeps the scan's ``mmproj_paired``
+    mark: only a split reads it, so only a Mac with a peer paired writes
+    it, and a config written with no peer loads on a release that does
+    not know the key. A config that has it is read as before."""
+    try:
+        from gmlx.cluster.pairing import ClusterHome
+
+        return ClusterHome().has_peers()
+    except Exception:  # noqa: BLE001 - an unreadable store pairs nothing
+        return False
+
+
 def model_to_entry(mc: ModelCfg, model_dirs) -> dict:
     """A plain config-entry dict for one :class:`ModelCfg` (``path`` plus any
     companions), for ``sync-models`` to splice into a YAML ``models:`` block. Paths render
@@ -2485,6 +2842,9 @@ def model_to_entry(mc: ModelCfg, model_dirs) -> dict:
     entry: dict = {"path": _rel(mc.path, model_dirs)}
     if mc.mmproj:
         entry["mmproj"] = _rel(mc.mmproj, model_dirs)
+        # The scan's mark on an mmproj it paired outlives the write.
+        if mc.mmproj_paired and paired_mark_matters():
+            entry["mmproj_paired"] = True
     if mc.draft_gguf:
         entry["draft_gguf"] = _rel(mc.draft_gguf, model_dirs)
     # A `draft_gguf` turns speculative decoding on at config load, so only
@@ -2631,6 +2991,7 @@ def drop_no_models_comment(doc) -> None:
 def _scaffold_models_block(models, dirs) -> list[str]:
     """One entry per discovered model, each under its sampling comment."""
     lines = ["models:"]
+    mark = any(m.mmproj_paired for m in models) and paired_mark_matters()
     if not models:
         lines.append("  # No models yet. `gmlx pull` adds one. For GGUF files you copy "
                      "into model_dirs, run `gmlx sync-models`.")
@@ -2644,6 +3005,8 @@ def _scaffold_models_block(models, dirs) -> list[str]:
             lines.append(f"    profile: {mc.profile}")
         if mc.mmproj:
             lines.append(f"    mmproj: {_rel(mc.mmproj, dirs)}")
+            if mc.mmproj_paired and mark:
+                lines.append("    mmproj_paired: true")
         if mc.draft_gguf:
             # The drafter key turns speculative decoding on at load.
             lines.append(f"    draft_gguf: {_rel(mc.draft_gguf, dirs)}")

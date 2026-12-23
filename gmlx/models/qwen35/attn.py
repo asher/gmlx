@@ -54,6 +54,12 @@ from .verify_linear import verify_linear, verify_linears
 __all__ = ["owned_attn_active", "rebind_attn", "OwnedQwen3_5Attention"]
 
 
+def _cascade_route_on(cache) -> bool:
+    from gmlx.upstream.cascade_sdpa import route_on
+
+    return route_on(cache)
+
+
 # --- verbatim upstream copies (source-equality-tested; see
 #     tests/models/test_qwen35_attn.py) ---
 
@@ -665,7 +671,7 @@ def _left_padded_attention(queries, keys, values, *, cache, scale, mask):
     if (
         queries.shape[0] > 1
         and queries.shape[2] == 1
-        and env_bool("GMLX_CASCADE_SDPA", True)
+        and _cascade_route_on(cache)
     ):
         from gmlx.upstream.cascade_sdpa import _claim as _cascade_claim
 
@@ -833,7 +839,7 @@ def _verify_attention(queries, keys, values, *, cache, scale, mask):
             )
     pads = getattr(cache, "_qwen3_5_decode_left_padding", None)
     padded = pads is not None and len(pads) > 0 and max(pads) > 0
-    if batched and env_bool("GMLX_CASCADE_SDPA", True):
+    if batched and _cascade_route_on(cache):
         # Layer masks on this tree are always cache-derived (the owned
         # model call drops any caller mask), so at verify width they
         # encode pad visibility + end-aligned causal -- exactly what

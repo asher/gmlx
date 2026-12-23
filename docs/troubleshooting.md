@@ -14,6 +14,7 @@ agent or chat app that does not connect, read its entry under
 - [Video generation](#video-generation)
 - [ComfyUI](#comfyui)
 - [Container mode](#container-mode)
+- [Clusters](#clusters)
 - [Voice](#voice)
 - [Distillation](#distillation)
 - [Logs and files](#logs-and-files)
@@ -437,6 +438,11 @@ and the room or what holds the request up. Each 503 carries
   once they are idle. The server waits for a chat model among them up to
   the `Retry-After` seconds before it answers. Send the request again
   when one finishes. In ComfyUI, queue the prompt again.
+- `... and ... GB is free beside layers other Macs placed here, which
+  drain to make room; retry when they are unloaded` (503): the layers of
+  a model split across Macs hold the memory while their requests run.
+  They unload once those finish, and the server waits for them up to the
+  `Retry-After` seconds before it answers. Send the request again then.
 - `... and the image worker is busy with ...; retry when it is idle`
   (503): an upload waited the `Retry-After` seconds for a job of the
   image models named, with the memory free. Send it again when the job
@@ -624,6 +630,94 @@ memory refusals.
 covers Apple container setup, mounts, ports, image builds and custom
 agent failures.
 
+## Clusters
+
+Cluster mode is experimental. Multi-Mac Thunderbolt operation and macOS
+Local Network permission have not yet been tested on real two-Mac
+hardware.
+
+### `hint: macOS Local Network permission may be off`
+
+macOS holds back Thunderbolt Bridge traffic until the app that runs gmlx
+is allowed to reach the local network. `gmlx doctor` names the app that
+holds the permission (your terminal app for CLI commands, or the gmlx
+app for `gmlx service`).
+
+- Open System Settings, Privacy and Security, Local Network, and turn on
+  that app.
+- For the menu bar app, run `gmlx restart` in a terminal to add the
+  Local Network keys if the server log asks for them.
+- Terminal, SSH sessions and root processes are exempt and need no
+  permission. Note that `gmlx service install` (including `--headless`)
+  runs as a per-user launchd agent under the gmlx app, which is not
+  exempt.
+
+### `warning: no Thunderbolt Bridge address was found`
+
+Or `warning: the running gmlx serve listener on port N is bound to ...`.
+The server listens on the bridge addresses that existed when its cluster
+started, so a cable plugged in later is not picked up automatically.
+
+- Connect the Thunderbolt cable and confirm `gmlx cluster status` shows
+  the bridge up with an address.
+- Restart the server with `gmlx restart`, or the `launchctl kickstart -k`
+  command that `gmlx restart` prints for a `--headless` service.
+
+### `The server at ... runs with its cluster off`
+
+A server that started before the first pairing stays in single-Mac mode
+until it restarts or reloads.
+
+- Restart it with the command `gmlx cluster pair` or `gmlx cluster status`
+  prints (`gmlx restart` for background servers, or stop and start a
+  foreground `gmlx serve` in its terminal).
+- Or reload the running server with `POST /v1/reload` or `kill -HUP` to
+  start its cluster with the latest config. A reload never stops a
+  cluster that is already running.
+
+### `has different source files` or `install the same releases`
+
+Every Mac in a cluster must run the same versions of `gmlx`,
+`mlx-kquant` and `mlx`, and the same source files.
+
+- Upgrade or reinstall so all Macs report the same versions in
+  `gmlx cluster status`.
+- For development builds with identical versions but different source
+  files, set `GMLX_CLUSTER_ALLOW_SKEW=1` on both Macs to link anyway.
+
+### A large MoE model streams from disk instead of splitting
+
+`gmlx init`, `gmlx pull` and `gmlx sync-models` automatically add
+`stream: experts` to any MoE model larger than one Mac's memory budget,
+and entries with `stream:` stay local and never split.
+
+- Open `~/.config/gmlx/gmlx.yaml` and delete the `stream: experts` line
+  under that model.
+- Reload or restart the server (`POST /v1/reload` or `gmlx restart`),
+  then check `gmlx cluster plan <model>`.
+
+### `no split over the paired Macs holds the weights`
+
+The combined memory offered by your paired Macs is smaller than the
+model's weights.
+
+- Check `gmlx cluster status` to make sure every paired Mac's server is
+  up and that idle models are not locked in RAM with `pin: true`.
+- If the gap is small, raise macOS's GPU memory limit
+  (`iogpu.wired_limit_mb`) on one or both Macs as described in
+  [The GPU memory limit](memory.md#the-gpu-memory-limit).
+- As a last resort, set `GMLX_OVERCOMMIT=1` for the server on the Mac
+  that gets the request, and also on the other Mac if its own share is
+  over its limit. Loading past physical RAM can trigger heavy swap or
+  freeze macOS.
+
+### `drain to make room; retry when they are unloaded` (503)
+
+Another Mac's split model holds layers in this Mac's memory while its
+requests run. Retry after the `Retry-After` header once those requests
+finish. See [A LoRA is refused for memory](#a-lora-is-refused-for-memory)
+and [Requests get 503](#requests-get-503) for related 503 messages.
+
 ## Voice
 
 ### The mic never works in talk
@@ -688,6 +782,7 @@ Paths under `~/.cache` and `~/.local/share` follow `XDG_CACHE_HOME` and
 | `~/.cache/gmlx/talk/` | The wake-word and voice-activity models of `gmlx talk`. |
 | `~/.cache/huggingface/` | The files that `hf:` references resolve from. |
 | `~/.local/share/gmlx/chats/` | Saved chat sessions. |
+| `~/.local/share/gmlx/cluster/` | Cluster identity (`node.json`), pairing keys (`peers.json`) and saved split profiles (`profiles/`). |
 | `~/.local/share/gmlx/assistant-memory.db` | The assistant's memory, with an `assistant-<id>.db` beside it for each served assistant. |
 | `~/Library/Application Support/gmlx/` | The menu bar app bundle. |
 | `~/Library/LaunchAgents/com.gmlx.*.plist` | Login items from `gmlx service install`. |

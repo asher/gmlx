@@ -441,6 +441,18 @@ def model_has_pools(model) -> bool:
     return found
 
 
+def _members(caches):
+    """Every cache of ``caches``, through CacheList and tuple members."""
+    stack = list(caches or [])
+    while stack:
+        c = stack.pop()
+        subs = c if isinstance(c, (list, tuple)) else getattr(c, "caches", None)
+        if subs is not None:
+            stack.extend(subs)
+        else:
+            yield c
+
+
 def _member_refuses(c) -> bool:
     """True if mlx-vlm's batch constructor has no batch form for ``c``.
 
@@ -481,11 +493,25 @@ def refuses_prompt_batch(caches) -> bool:
     return any(_member_refuses(c) for c in caches)
 
 
-def _model_refuses_prompt_batch(model) -> bool:
-    """``refuses_prompt_batch`` on the model's ``make_cache()``, memoized on
-    the model. A model without ``make_cache`` gets BatchKVCache layers from
-    the constructor, and a stack that cannot be built gates nothing and is
-    built again when the next batch engine is made."""
+def prefills_one_row(caches) -> bool:
+    """True if a prompt batch over ``caches``, one model's cache list,
+    must hold one row. A remote segment's stand-in answers for its
+    follower's caches, as the follower found them at the segment's LOAD
+    with this same function (``one_row_prefill``); the caches here answer
+    by :func:`refuses_prompt_batch`. A stand-in's own ``to_batch`` builds
+    its batch form, so that walk passes it."""
+    caches = list(caches or [])
+    if any(getattr(c, "one_row_prefill", False) is True
+           for c in _members(caches) if getattr(c, "cluster_remote", False)):
+        return True
+    return refuses_prompt_batch(caches)
+
+
+def model_prefills_one_row(model) -> bool:
+    """:func:`prefills_one_row` on the model's ``make_cache()``, memoized
+    on the model. A model without ``make_cache`` gets BatchKVCache layers
+    from the constructor, and a stack that cannot be built gates nothing
+    and is built again when the next batch engine is made."""
     cached = getattr(model, "_kq_one_row_prompts", None)
     if cached is not None:
         return cached
@@ -493,7 +519,7 @@ def _model_refuses_prompt_batch(model) -> bool:
     found = False
     if callable(make):
         try:
-            found = refuses_prompt_batch(make() or [])
+            found = prefills_one_row(make() or [])
         except Exception:
             _log.warning("prompt batch gate: make_cache failed; prompt "
                          "batches keep their width", exc_info=True)
@@ -522,7 +548,9 @@ def install_pooled_prefill_batch_gate() -> None:
     batched vs 120s serialized). Groups of short-lived rows go to one row too.
 
     Same lever the ckpt tier already pulls in spec_engine, applied for a
-    different reason. Idempotent. Kill switch: GMLX_POOLED_PREFILL_B1=0.
+    different reason. The question is :func:`model_prefills_one_row`, so a
+    split model counts the layers on its followers as well.
+    Idempotent. Kill switch: GMLX_POOLED_PREFILL_B1=0.
     """
     import os
 
@@ -538,7 +566,7 @@ def install_pooled_prefill_batch_gate() -> None:
     def _gated_init(self, model, processor, **kwargs):
         _orig_init(self, model, processor, **kwargs)
         try:
-            if _model_refuses_prompt_batch(model):
+            if model_prefills_one_row(model):
                 self._kq_short_group_width = 1
                 if self.prefill_batch_size != 1:
                     self.prefill_batch_size = 1
@@ -556,7 +584,9 @@ def _is_batched_cache(c) -> bool:
     Batch caches carry ``left_padding``; their scalar counterparts do not.
     A CacheList carries nothing of its own, so ask its members. An
     ArraysCache carries ``left_padding`` in either form, so it answers only
-    for a list of nothing else.
+    for a list of nothing else. Another Mac's layers join on that Mac,
+    whose extend takes a single row as well, so they pass unmerged, as
+    stock's test passes them.
     """
     subs = getattr(c, "caches", None)
     if subs is not None:
@@ -564,6 +594,8 @@ def _is_batched_cache(c) -> bool:
 
         keyed = [s for s in subs if not isinstance(s, ArraysCache)]
         return any(_is_batched_cache(s) for s in keyed or subs)
+    if getattr(c, "cluster_remote", False):
+        return True
     return hasattr(c, "left_padding")
 
 

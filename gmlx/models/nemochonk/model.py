@@ -1802,15 +1802,23 @@ class NemochonkModel(nn.Module):
         act_dtype = h.dtype
         if act_dtype == mx.float32:
             if self.layers:
-                for cand in (
-                    getattr(self.layers[0].self_attn.q_proj, "weight", None),
-                    getattr(self.layers[0].input_layernorm, "weight", None),
-                ):
-                    if cand is not None and cand.dtype in (mx.bfloat16, mx.float16):
-                        act_dtype = cand.dtype
-                        break
-            elif self.norm.weight.dtype in (mx.bfloat16, mx.float16):
-                act_dtype = self.norm.weight.dtype
+                norm_dt = getattr(self.layers[0].input_layernorm, "_act_dtype", None)
+                if isinstance(norm_dt, mx.Dtype) and norm_dt in (mx.bfloat16, mx.float16):
+                    act_dtype = norm_dt
+                else:
+                    for cand in (
+                        getattr(self.layers[0].self_attn.q_proj, "weight", None),
+                        getattr(self.layers[0].input_layernorm, "weight", None),
+                    ):
+                        if cand is not None and cand.dtype in (mx.bfloat16, mx.float16):
+                            act_dtype = cand.dtype
+                            break
+            else:
+                norm_dt = getattr(self.norm, "_act_dtype", None)
+                if isinstance(norm_dt, mx.Dtype) and norm_dt in (mx.bfloat16, mx.float16):
+                    act_dtype = norm_dt
+                elif self.norm.weight.dtype in (mx.bfloat16, mx.float16):
+                    act_dtype = self.norm.weight.dtype
 
         if cache is None:
             cache = [None] * len(self.layers)
@@ -2239,19 +2247,34 @@ def _sparse_prefill_half_precision(model, prompt_cache) -> bool:
                 act_dtype = ew.dtype
     if act_dtype is None or act_dtype == mx.float32:
         if layers:
-            l0 = layers[0]
-            for cand in (
-                getattr(getattr(l0, "self_attn", None), "q_proj", None),
-                getattr(l0, "input_layernorm", None),
-            ):
-                w = getattr(cand, "weight", None)
-                if isinstance(w, mx.array) and w.dtype in _HALF_DTYPES:
-                    act_dtype = w.dtype
-                    break
+            l0 = next((lyr for lyr in layers if hasattr(lyr, "self_attn")), None)
+            if l0 is not None:
+                norm = getattr(l0, "input_layernorm", None)
+                norm_dt = getattr(norm, "_act_dtype", None)
+                if isinstance(norm_dt, mx.Dtype) and norm_dt in _HALF_DTYPES:
+                    act_dtype = norm_dt
+                else:
+                    for cand in (
+                        getattr(getattr(l0, "self_attn", None), "q_proj", None),
+                        norm,
+                    ):
+                        w = getattr(cand, "weight", None)
+                        if isinstance(w, mx.array) and w.dtype in _HALF_DTYPES:
+                            act_dtype = w.dtype
+                            break
+                    if act_dtype is None:
+                        nw = getattr(norm, "weight", None)
+                        if isinstance(nw, mx.array) and nw.dtype == mx.float32:
+                            act_dtype = mx.float32
         else:
-            nw = getattr(getattr(inner, "norm", None), "weight", None)
-            if isinstance(nw, mx.array) and nw.dtype in _HALF_DTYPES:
-                act_dtype = nw.dtype
+            norm = getattr(inner, "norm", None)
+            norm_dt = getattr(norm, "_act_dtype", None)
+            if isinstance(norm_dt, mx.Dtype) and norm_dt in _HALF_DTYPES:
+                act_dtype = norm_dt
+            else:
+                nw = getattr(norm, "weight", None)
+                if isinstance(nw, mx.array) and nw.dtype in _HALF_DTYPES + (mx.float32,):
+                    act_dtype = nw.dtype
     if act_dtype is not None and act_dtype not in _HALF_DTYPES:
         return False
 

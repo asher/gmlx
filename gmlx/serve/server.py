@@ -39,6 +39,7 @@ import dataclasses
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 import gmlx.load.discovery as discovery
@@ -73,6 +74,42 @@ from gmlx.serve import exit_join  # noqa: F401
 
 NO_CONFIG_LINE = ("No gmlx config yet. Run gmlx init to create ~/.config/gmlx/gmlx.yaml, "
                   "or serve one model with gmlx serve <file.gguf>.")
+
+# Serialize concurrent SIGHUP and POST /v1/reload runs across global route,
+# missing-service, model-registry, and cluster recheck mutations.
+_RELOAD_LOCK = threading.RLock()
+_SIGHUP_DRAIN = None
+_SIGHUP_STOP = None
+
+
+def _install_sighup_lifespan() -> None:
+    """Wrap the FastAPI lifespan once so a SIGHUP delivered before uvicorn's
+    event loop starts is scheduled once the loop is live, and SIGHUPs after
+    shutdown are ignored."""
+    import importlib
+
+    from gmlx.upstream.patching import link, wrapped_with
+
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
+    original = app.router.lifespan_context
+    if wrapped_with(original, "_gmlx_sighup_lifespan"):
+        return
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app_):
+        drain = _SIGHUP_DRAIN
+        if drain is not None:
+            drain()
+        try:
+            async with original(app_) as state:
+                yield state
+        finally:
+            stop = _SIGHUP_STOP
+            if stop is not None:
+                stop()
+
+    app.router.lifespan_context = link(lifespan, original,
+                                       "_gmlx_sighup_lifespan")
 
 
 def _refuse_bare_without_config(a) -> bool:
@@ -1482,6 +1519,9 @@ def _apply_sync(path, removed, discovered, dirs, new_roots=(),
                 _insert_key_keep_trailing(ent, "path", "mmproj",
                                           discovery._rel(mpath, dirs),
                                           companion_note)
+                # The scan paired it, as it marks the mmproj of a new entry.
+                if discovery.paired_mark_matters():
+                    _insert_key_keep_trailing(ent, "mmproj", "mmproj_paired", True)
         if not models:
             _empty_models_block(doc, models)
 
@@ -1708,7 +1748,9 @@ def register_downloads(paths: list, config_path=None, *,
         for m in newly:
             pr = pairs.get(os.path.abspath(m.path), {})
             if pr.get("mmproj"):
+                # The pull pairs it, as the scan pairs its own.
                 m.mmproj = pr["mmproj"]
+                m.mmproj_paired = True
             if pr.get("speculative") is False:
                 m.speculative = m.speculative_auto = False
             if pr.get("draft_gguf"):
@@ -1870,6 +1912,9 @@ def _add_serve_args(ap: argparse.ArgumentParser) -> None:
                     help="Serve a single positional model without the in-memory "
                          "prompt cache, which is on for it by default (config "
                          "mode: `server.cache.enabled`).")
+    ap.add_argument("--no-cluster", action="store_true",
+                    help="Keep the cluster off in this server, as GMLX_CLUSTER=0 does: "
+                         "no cluster port, and every model loads on this Mac.")
     ap.add_argument("--hf-source", default=None,
                     help="Processor/config override for a single VLM model (rarely "
                          "needed; the processor is synthesized from the GGUFs).")
@@ -2265,6 +2310,8 @@ def _bg_serve_args(a, cfg_path) -> list:
         out.append("--no-asr")
     if getattr(a, "no_prompt_cache", False):
         out.append("--no-prompt-cache")
+    if getattr(a, "no_cluster", False):
+        out.append("--no-cluster")
     if a.hf_source:
         out += ["--hf-source", a.hf_source]
     if a.speculative:
@@ -2676,10 +2723,21 @@ def _cmd_serve(argv: list, prog: str = "gmlx serve") -> int:
     a = ap.parse_args(argv)
 
     if a.launchd and a.foreground and sys.platform == "darwin":
-        # launchd-parented: re-exec through the (just refreshed) renamed stub
-        # so ps reads "gmlx" - see procname.launchd_reexec.
+        # launchd-parented: re-exec through the (just refreshed) app bundle
+        # so ps and TCC prompts read "gmlx" - see procname.launchd_reexec.
+        from gmlx import cluster
         from . import procname
-        procname.launchd_reexec(procname.named_python, ["serve", *argv])
+        if cluster.off_by_env() and os.environ.get("GMLX_CLUSTER_OFF_REASON"):
+            print(f"warning: cluster is off: {os.environ['GMLX_CLUSTER_OFF_REASON']}",
+                  file=sys.stderr)
+        elif not procname.launchd_reexec(
+                lambda: procname.menubar_bundle(retry=True, repair=True),
+                ["serve", *argv]):
+            why = procname.bundle_sign_failure() or "signing failed"
+            os.environ["GMLX_CLUSTER"] = "0"
+            os.environ["GMLX_CLUSTER_OFF_REASON"] = f"gmlx.app could not run ({why})"
+            print(f"warning: gmlx.app could not run ({why}); starting server with cluster off",
+                  file=sys.stderr)
 
     n_modes = sum(bool(x) for x in (a.config, a.models_dir, a.model))
     if n_modes > 1:
@@ -2757,7 +2815,8 @@ def _cmd_serve(argv: list, prog: str = "gmlx serve") -> int:
             cwd=os.getcwd())
         if rc == 0 and menubar and not a.no_menubar \
                 and lifecycle.gui_session_available():
-            lifecycle.start_menubar(auto=True)  # one machine-wide bar; tracks the primary
+            # one machine-wide bar; tracks the primary
+            lifecycle.start_menubar(auto=True, cluster=lifecycle.cluster_setting(cfg_path))
         return rc
 
     try:
@@ -2833,34 +2892,48 @@ def _make_reload_fn(path, a=None):
     service on, off or to another model as the file now says. A service
     that fails to resolve fails the reload and changes nothing. The result
     names, under ``services_off``, each configured speech service the reload
-    left off because its extra is missing, with the command that adds it."""
+    left off because its extra is missing, with the command that adds it.
+    A cluster off by the config, for want of a paired peer or after a
+    start that failed starts once the config and the pairing store turn
+    it on (``patches.cluster.recheck``), and the result says
+    ``cluster: on``.
+    Under ``cluster_note`` it carries what that start said about the gmlx
+    app's Local Network keys, for the menu bar to post."""
     def _reload():
         from .bridge_vlm import register_resolved_models
+        from .patches import cluster as serve_cluster
         from .patches import routes
-        cfg = _load_with_discover(path)
-        off: dict = {}
-        if a is not None:
-            if getattr(a, "no_family_defaults", False):
-                cfg.family_defaults = False
-            missing = routes.clear_missing_services()
-            try:
-                _resolve_service_models(cfg, a)
-            except Exception:
-                # What the failed resolve noted goes; what was noted before
-                # comes back.
-                routes.clear_missing_services()
-                for key, extra in missing.items():
-                    routes.note_missing_service(key, extra=extra)
-                raise
-            off = routes.missing_extras()
-        register_resolved_models(cfg)        # warm entries persist (keyed by path)
-        if a is not None:
-            routes.install_service_routes(cfg)
-            _warm_service_models(cfg)
-        out: dict = {"models": len(cfg.models)}
-        if off:
-            out["services_off"] = off
-        return out
+        with _RELOAD_LOCK:
+            cfg = _load_with_discover(path)
+            off: dict = {}
+            if a is not None:
+                if getattr(a, "no_family_defaults", False):
+                    cfg.family_defaults = False
+                missing = routes.clear_missing_services()
+                try:
+                    _resolve_service_models(cfg, a)
+                except Exception:
+                    # What the failed resolve noted goes; what was noted before
+                    # comes back.
+                    routes.clear_missing_services()
+                    for key, extra in missing.items():
+                        routes.note_missing_service(key, extra=extra)
+                    raise
+                off = routes.missing_extras()
+            register_resolved_models(cfg)        # warm entries persist (keyed by path)
+            cluster_on = serve_cluster.recheck()
+            if a is not None:
+                routes.install_service_routes(cfg)
+                _warm_service_models(cfg)
+            out: dict = {"models": len(cfg.models)}
+            if off:
+                out["services_off"] = off
+            if cluster_on:
+                out["cluster"] = "on"
+            note = serve_cluster.take_keys_note()
+            if note:
+                out["cluster_note"] = note
+            return out
     return _reload
 
 
@@ -2984,11 +3057,21 @@ def _dump_cfg_yaml(cfg: ServerCfg) -> str:
     profiles = {n: {k: v for k, v in p.items() if k != "name"}
                 for n, p in d.pop("profiles").items()}
     models = {}
+    mark = discovery.paired_mark_matters()
     for mid, m in d.pop("models").items():
         m.pop("id")
+        # The folder scan's mark on an mmproj it paired prints with it, as
+        # a write of the entry keeps it; a mark the file set always prints.
+        written = m.pop("mmproj_paired_written")
+        if not (m.get("mmproj_paired") and m.get("mmproj") and (mark or written)):
+            m.pop("mmproj_paired", None)
         if m.pop("speculative_auto") and m.get("speculative"):
             m["speculative"] = "auto"
         m["adapters"] = [{"path": p, "strength": st} for p, st in m["adapters"]]
+        cl = {k: list(v) if isinstance(v, tuple) else v
+              for k, v in (m["cluster"] or {}).items() if v not in (None, (), [])}
+        cl["split"] = cl.get("split") or cfg.cluster.split
+        m["cluster"] = cl["split"] if len(cl) == 1 else cl
         models[mid] = m
     images = {}
     for iid, m in d.pop("image_models").items():
@@ -3014,7 +3097,8 @@ def _dump_cfg_yaml(cfg: ServerCfg) -> str:
            "discover": d.pop("discover"), "talk": talk,
            "launch": d.pop("launch"),
            "assistant": d.pop("assistant"),
-           "theme": d.pop("theme"), "themes": d.pop("themes")}
+           "theme": d.pop("theme"), "themes": d.pop("themes"),
+           "cluster": d.pop("cluster")}
     assert not d, f"ServerCfg fields missing from --print-config: {sorted(d)}"
     body = yaml.safe_dump(doc, sort_keys=False, default_flow_style=False,
                           width=2 ** 16)
@@ -3026,7 +3110,7 @@ def _discovery_cfg(dirs: list, a) -> ServerCfg:
     specs = [DiscoverSpec(dir=d, recursive=a.recursive) for d in dirs]
     images: list = []
     models = discovery.scan_dirs(specs, dirs, images=images)
-    return ServerCfg(
+    cfg = ServerCfg(
         host=a.host or "127.0.0.1",
         port=a.port or 8080,
         model_dirs=list(dirs),
@@ -3037,6 +3121,10 @@ def _discovery_cfg(dirs: list, a) -> ServerCfg:
         models={m.id: m for m in models},
         image_models={im.id: im for im in images},
     )
+    # A restart scans the folders again: as a config whose discover
+    # entries are these folders, with no model of its own.
+    discovery.keep_before_discovery(cfg, ServerCfg(model_dirs=list(dirs), discover=specs))
+    return cfg
 
 
 def _single_model_cfg(a) -> ServerCfg:
@@ -3315,6 +3403,10 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
         register_resolved_models,
     )
 
+    # The KV keys a split reads as the server inherited them, noted before
+    # anything here can open a model's build window in os.environ.
+    from gmlx.cluster import note_server_env
+    note_server_env()
     register_resolved_models(cfg)
     # One decision before any load: the server runs under the wired cap
     # for its life when a configured model is predicted to map its table
@@ -3567,9 +3659,17 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
         config_given = a.config_default
     # A login agent owns a runfile that records no pid.
     launchd = bool(getattr(a, "launchd", False))
-    if reload_fn is not None and config_given:
-        reload_fn = _recording_reload(reload_fn, host, port, config_given,
-                                      launchd=launchd)
+    if reload_fn is not None:
+        if config_given:
+            reload_fn = _recording_reload(reload_fn, host, port, config_given,
+                                          launchd=launchd)
+        _inner_reload = reload_fn
+
+        def _serialized_reload():
+            with _RELOAD_LOCK:
+                return _inner_reload()
+
+        reload_fn = _serialized_reload
     # A request may name media files in this folder, and in no other.
     from gmlx.serve.media_sinks import ensure_media_root
     ensure_media_root()
@@ -3598,14 +3698,82 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
                   "so there is nothing to reload")
 
         signal.signal(signal.SIGHUP, _ignore_sighup)
+    global _SIGHUP_DRAIN, _SIGHUP_STOP
+    _SIGHUP_DRAIN = None
+    _SIGHUP_STOP = None
     if reload_fn is not None:
-        def _on_sighup(_sig, _frame):
+        import asyncio as _asyncio
+
+        sighup_tasks: set = set()
+        sighup_running = False
+        sighup_again = False
+        sighup_pending = False
+        sighup_stopped = False
+
+        def _run_sighup_reload():
             try:
                 print(f"[server] SIGHUP config reload: {reload_fn() or {}}", flush=True)
             except Exception as exc:
                 print(f"[server] SIGHUP config reload failed: {exc}",
                       file=sys.stderr, flush=True)
 
+        async def _sighup_task():
+            nonlocal sighup_running, sighup_again
+            try:
+                while True:
+                    sighup_again = False
+                    await _asyncio.to_thread(_run_sighup_reload)
+                    if not sighup_again or sighup_stopped:
+                        break
+            finally:
+                sighup_running = False
+
+        def _schedule_sighup():
+            nonlocal sighup_running, sighup_again, sighup_pending
+            sighup_pending = False
+            if sighup_stopped:
+                return
+            if sighup_running:
+                sighup_again = True
+                return
+            sighup_running = True
+            try:
+                task = _asyncio.get_running_loop().create_task(_sighup_task())
+            except BaseException:
+                sighup_running = False
+                raise
+            sighup_tasks.add(task)
+            task.add_done_callback(sighup_tasks.discard)
+
+        def _on_sighup(_sig, _frame):
+            nonlocal sighup_pending
+            if sighup_stopped:
+                return
+            try:
+                running_loop = _asyncio.get_running_loop()
+            except RuntimeError:
+                # Never run reload_fn synchronously in signal context before
+                # uvicorn's event loop starts or after shutdown; remember the
+                # signal so lifespan schedules it once the loop is live.
+                sighup_pending = True
+                return
+            try:
+                running_loop.call_soon_threadsafe(_schedule_sighup)
+            except RuntimeError:
+                pass
+
+        def _drain_pending_sighup():
+            if sighup_pending and not sighup_stopped:
+                _schedule_sighup()
+
+        def _stop_sighup():
+            nonlocal sighup_stopped, sighup_pending, sighup_again
+            sighup_stopped = True
+            sighup_pending = False
+            sighup_again = False
+
+        _SIGHUP_DRAIN = _drain_pending_sighup
+        _SIGHUP_STOP = _stop_sighup
         if hasattr(signal, "SIGHUP"):
             signal.signal(signal.SIGHUP, _on_sighup)
             print(f"[server] config reload: POST /v1/reload, or "
@@ -3677,9 +3845,6 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
             extras.append(m)
     if preload or extras:
         os.environ.pop("MLX_VLM_PRELOAD_MODEL", None)
-        patches.spawn_preload_warm(preload, extras, retain=preload_pinned)
-        if extras:
-            print(f"[server] preload: warming {', '.join(extras)} in background")
 
     # Record what code this server actually booted with. The launcher stamps
     # at spawn, but launchd respawns bypass it (login, crash recovery); the
@@ -3704,6 +3869,18 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     # and this run's sockets when the server stops.
     from .patches.session_sockets import prepare_session_sockets
     prepare_session_sockets(host, port)
+    # Drain any SIGHUP received before uvicorn's loop starts, inside cluster
+    # lifespan so recheck() sees _LIVE = True.
+    if reload_fn is not None:
+        _install_sighup_lifespan()
+    # Paired Macs reach this one on its cluster listener while it serves.
+    # Register before spawning preload warm so preload waits for pool.splits.
+    from .patches.cluster import prepare_cluster
+    prepare_cluster(cfg, off=bool(getattr(a, "no_cluster", False)))
+    if preload or extras:
+        patches.spawn_preload_warm(preload, extras, retain=preload_pinned)
+        if extras:
+            print(f"[server] preload: warming {', '.join(extras)} in background")
 
     loop = "uvloop" if _has_uvloop() else "auto"
     _serve_uvicorn("gmlx._vendor.mlx_vlm.server:app", host=host, port=port,

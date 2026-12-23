@@ -421,6 +421,53 @@ def test_a_load_into_the_held_table_s_room_drops_it_first(monkeypatch):
         hy.stop()
 
 
+@pytest.mark.parametrize("ask", [False, True], ids=["load", "question"])
+@pytest.mark.parametrize("leg", ["headroom", "memory not wired"])
+def test_a_load_that_may_drop_no_table_defers_beside_it(monkeypatch, leg,
+                                                        ask):
+    # A load whose room a held table takes, which may drop none (a split
+    # model's whole load on its coordinator): it defers and the table
+    # stays, by the headroom and by the memory not wired, and a question
+    # reads the table as held by either. Only the leg named binds.
+    def kernel(*a, freeing_bytes=0.0, **k):
+        if cap.freeing_now(freeing_bytes) < TABLE and th.reclaimable_bytes():
+            raise cap.LoadDeferred("short")
+
+    if leg == "headroom":
+        _gate(monkeypatch, 50)
+    else:
+        _gate(monkeypatch, 150, kernel)
+    hy = _Worker(monkeypatch, TABLE, early=leg != "headroom")
+    load = (80 if leg == "headroom" else 40) * GB
+    try:
+        with pytest.raises(cap.LoadDeferred):
+            cap.preload_gate(load, "large", ask=ask, reclaim=False)
+        assert hy.drops == [] and th.reclaimable_bytes() == TABLE
+        cap.preload_gate(load, "large", ask=ask)
+        assert len(hy.drops) == (0 if ask else 1)
+    finally:
+        hy.stop()
+
+
+def test_a_question_that_may_drop_no_table_reads_its_own_freed_table_as_room(
+        monkeypatch):
+    # A split's re-home asks with the split's bytes freeing, and those
+    # carry a table the split's share holds as a weight. The headroom
+    # counts every held table as room, and the question takes them all
+    # off: the split's own table counts once, through what it frees.
+    _gate(monkeypatch, 50)
+    hy = _Worker(monkeypatch, TABLE)
+    try:
+        cap.preload_gate(50 * GB + TABLE - GB, "whole", ask=True,
+                         reclaim=False, freeing_bytes=TABLE)
+        with pytest.raises(cap.LoadDeferred):
+            cap.preload_gate(50 * GB + TABLE + GB, "whole", ask=True,
+                             reclaim=False, freeing_bytes=TABLE)
+        assert hy.drops == []
+    finally:
+        hy.stop()
+
+
 def test_a_load_the_kernel_gate_defers_drops_the_table_and_is_judged_again(
         monkeypatch):
     # The memory not wired holds Qwen4's table, which a load that cannot
@@ -549,7 +596,7 @@ def test_a_build_beside_hy4_flash_s_table_is_judged_settled_as_main(
     def keep_check(path, env=None, build_spec=None, settle=True):
         checks.append(settle)
         check = SimpleNamespace(fits=settle, table_bytes=0, mtp_off=False,
-                                reason="short")
+                                reason="short", unwired_bytes=None)
         return check, SimpleNamespace(bytes=0), 0
 
     monkeypatch.setattr(pool, "_keep_check", keep_check)
@@ -578,7 +625,8 @@ def test_a_build_short_by_qwen4_s_table_beside_hy4_flash_s_drops_only_it(
     def keep_check(path, env=None, build_spec=None, settle=True):
         checks.append(settle)
         check = SimpleNamespace(fits=not th.reclaimable_bytes(early=True),
-                                table_bytes=0, mtp_off=False, reason="short")
+                                table_bytes=0, mtp_off=False, reason="short",
+                                unwired_bytes=None)
         return check, SimpleNamespace(bytes=0), 0
 
     monkeypatch.setattr(pool, "_keep_check", keep_check)
@@ -1600,7 +1648,8 @@ def test_a_join_short_of_room_asks_for_the_held_table_and_evicts_nothing_yet(
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
     events = []
     short = {"bytes": 2e9}
-    monkeypatch.setattr(gov, "shortfall_eviction_due", lambda gen: True)
+    monkeypatch.setattr(gov, "shortfall_eviction_due",
+                        lambda gen, uids=(): True)
     monkeypatch.setattr(gov, "_admission_shortfall",
                         lambda gen, st, projected: short["bytes"])
     monkeypatch.setattr(gov, "_shortfall_spec", lambda gen: None)
@@ -1673,7 +1722,8 @@ def _join_beside(monkeypatch, free, projected, pool=0):
 
     monkeypatch.setattr(sm, "project_admission", lambda gen, cands: (
         projected, free["b"] + th.reclaimable_bytes(), "kv"))
-    monkeypatch.setattr(gov, "shortfall_eviction_due", lambda gen: True)
+    monkeypatch.setattr(gov, "shortfall_eviction_due",
+                        lambda gen, uids=(): True)
     monkeypatch.setattr(gov, "_headroom_and_ws", lambda margin: (
         free["b"] + th.reclaimable_bytes(), 120e9))
     monkeypatch.setattr(gov, "_demand_bytes", lambda gen, st: (0.0, 0.0))
@@ -1750,7 +1800,8 @@ def test_a_join_the_pool_covers_beside_a_drop_a_load_asked_for_is_admitted(
 
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
     short = {"b": 2e9}
-    monkeypatch.setattr(gov, "shortfall_eviction_due", lambda gen: True)
+    monkeypatch.setattr(gov, "shortfall_eviction_due",
+                        lambda gen, uids=(): True)
     monkeypatch.setattr(gov, "_admission_shortfall",
                         lambda gen, st, projected: short["b"])
     monkeypatch.setattr(gov, "_shortfall_spec", lambda gen: None)
@@ -2455,7 +2506,7 @@ def test_a_build_short_of_memory_drops_the_held_table_and_is_judged_again(
         held = bool(th.reclaimable_bytes())
         checks.append((held, settle))
         check = SimpleNamespace(fits=True, table_bytes=0, mtp_off=False,
-                                reason="")
+                                reason="", unwired_bytes=None)
         if held and short == "experts":
             check.fits, check.reason = False, "short"
         elif held and short == "tables":
@@ -2584,7 +2635,7 @@ def test_a_build_short_beside_the_drop_the_pool_did_not_wait_for_waits(
         owed = bool(th.reclaimable_bytes() or th.dropping())
         checks.append((owed, settle))
         check = SimpleNamespace(fits=not owed, table_bytes=0, mtp_off=False,
-                                reason="short")
+                                reason="short", unwired_bytes=None)
         return check, SimpleNamespace(bytes=0), 0
 
     monkeypatch.setattr(pool, "_keep_check", keep_check)
@@ -4159,10 +4210,10 @@ def _parses(monkeypatch):
     parses: list = []
     real = hs._scan
 
-    def scan(buf, path, size, tensors, limit, until=None):
+    def scan(buf, path, size, tensors, limit, until=None, **kw):
         if until is None:
             parses.append(path)
-        return real(buf, path, size, tensors, limit, until)
+        return real(buf, path, size, tensors, limit, until, **kw)
 
     monkeypatch.setattr(hs, "_scan", scan)
     return parses

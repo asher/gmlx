@@ -92,6 +92,55 @@ def test_anchor_entries_cap_lru(monkeypatch):
     assert anchor_exact_lookup(man, c)[1] == 64
 
 
+def test_an_anchor_being_copied_is_not_the_one_a_store_evicts(monkeypatch):
+    """A lookup refreshes its anchor before the copy: a store that lands
+    while the copy runs evicts the other, older anchor."""
+    from gmlx._vendor.mlx_vlm import apc
+
+    monkeypatch.setattr(cs, "_ANCHOR_ENTRIES", 2)
+    man = APCManager(num_blocks=8, block_size=16)
+    a, b, c = ([i] + IDS for i in (1, 2, 3))
+    anchor_exact_store(man, a[:64], make_kv_cache(64))
+    anchor_exact_store(man, b[:64], make_kv_cache(64))
+    real = apc._clone_prompt_cache_for_apc
+    landed = []
+
+    def clone(*args, **kw):
+        if not landed:
+            landed.append(True)
+            anchor_exact_store(man, c[:64], make_kv_cache(64))
+        return real(*args, **kw)
+    monkeypatch.setattr(apc, "_clone_prompt_cache_for_apc", clone)
+    assert anchor_exact_lookup(man, a)[1] == 64
+    monkeypatch.setattr(apc, "_clone_prompt_cache_for_apc", real)
+    assert anchor_exact_lookup(man, b) == (None, 0)
+    assert anchor_exact_lookup(man, a)[1] == 64
+    assert anchor_exact_lookup(man, c)[1] == 64
+
+
+def test_an_anchor_whose_copy_fails_keeps_its_lru_place(monkeypatch):
+    """A copy that raises serves nothing, so the anchor stays the older
+    one: the next store evicts it, not the anchor stored after it."""
+    from gmlx._vendor.mlx_vlm import apc
+
+    monkeypatch.setattr(cs, "_ANCHOR_ENTRIES", 2)
+    man = APCManager(num_blocks=8, block_size=16)
+    a, b, c = ([i] + IDS for i in (1, 2, 3))
+    anchor_exact_store(man, a[:64], make_kv_cache(64))
+    anchor_exact_store(man, b[:64], make_kv_cache(64))
+    real = apc._clone_prompt_cache_for_apc
+
+    def clone(*args, **kw):
+        raise MemoryError("no room for the copy")
+    monkeypatch.setattr(apc, "_clone_prompt_cache_for_apc", clone)
+    assert anchor_exact_lookup(man, a) == (None, 0)
+    monkeypatch.setattr(apc, "_clone_prompt_cache_for_apc", real)
+    anchor_exact_store(man, c[:64], make_kv_cache(64))
+    assert anchor_exact_lookup(man, a) == (None, 0)
+    assert anchor_exact_lookup(man, b)[1] == 64
+    assert anchor_exact_lookup(man, c)[1] == 64
+
+
 def test_anchor_byte_budget_newest_survives(monkeypatch):
     monkeypatch.setattr(cs, "_ANCHOR_BUDGET_BYTES", 1)
     man = APCManager(num_blocks=8, block_size=16)

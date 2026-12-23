@@ -643,10 +643,13 @@ def reload_config_path(run: dict) -> str | None:
     return run_config_path(run)
 
 
+_UNSET = object()
+
+
 def _spawn_detached(child: list, *, host: str, port: int,
                     config_abspath: str | None = None, log=None,
                     api_key: str | None = None, api_key_set: bool = False,
-                    cwd: str | None = None, err=None):
+                    cwd: str | None = None, err=None, named_exe=_UNSET):
     """Spawn ``child`` as a detached background server and write its ``starting``
     runfile. Returns ``(proc, log_path)``, or ``None`` if an identity-OK server is
     already healthy at this bind (nothing spawned). The caller owns the readiness
@@ -684,7 +687,19 @@ def _spawn_detached(child: list, *, host: str, port: int,
             return None
 
         # A restart or an autostart replays an argv an older gmlx recorded.
-        child = procname.with_safe_path(child)
+        child = procname.with_safe_path(list(child))
+        env = procname.child_env()
+        if sys.platform == "darwin" and child:
+            exe = procname.named_python() if named_exe is _UNSET else named_exe
+            if exe:
+                child[0] = exe
+            else:
+                why = procname.named_python_failure() or "could not prepare gmlx launcher"
+                child[0] = procname.stable_executable()
+                env["GMLX_CLUSTER"] = "0"
+                env["GMLX_CLUSTER_OFF_REASON"] = f"gmlx launcher could not run ({why})"
+                print(f"warning: gmlx launcher could not run ({why}); "
+                      "starting server with cluster off", file=err)
         lp = Path(os.path.expanduser(log)) if log else log_path(host, port)
         lp.parent.mkdir(parents=True, exist_ok=True)
         rotate_log(lp)
@@ -692,7 +707,7 @@ def _spawn_detached(child: list, *, host: str, port: int,
         try:
             proc = subprocess.Popen(child, stdout=logf, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, start_new_session=True,
-                                    env=procname.child_env(), cwd=cwd)
+                                    env=env, cwd=cwd)
         finally:
             logf.close()                      # the child holds its own dup of the fd
 
@@ -770,7 +785,7 @@ def launch_detached(child: list, *, host: str, port: int,
                     config_abspath: str | None = None, log=None,
                     start_timeout: float = 40.0, api_key: str | None = None,
                     api_key_set: bool = False, cwd: str | None = None,
-                    err=None) -> int:
+                    err=None, named_exe=_UNSET) -> int:
     """Spawn ``child`` as a detached background server, wait for readiness, and record
     a runfile. Returns 0 on ready, non-zero on early child death. Errors and notes
     go to ``err``, standard error by default, so a caller on another thread can
@@ -781,7 +796,7 @@ def launch_detached(child: list, *, host: str, port: int,
     spawned = _spawn_detached(child, host=host, port=port,
                               config_abspath=config_abspath, log=log,
                               api_key=api_key, api_key_set=api_key_set, cwd=cwd,
-                              err=err)
+                              err=err, named_exe=named_exe)
     if spawned is None:
         return 1
     proc, lp = spawned
@@ -847,8 +862,8 @@ def start_background(serve_args: list, *, host: str, port: int,
     child runs ``--foreground`` so it serves in place rather than re-detaching."""
     host = host or "127.0.0.1"
     port = int(port or 8080)
-    child = child_argv([*serve_args, "--host", host, "--port", str(port),
-                        "--foreground"])
+    child = [*procname.gmlx_argv(procname.stable_executable()), "serve",
+             *serve_args, "--host", host, "--port", str(port), "--foreground"]
     return launch_detached(child, host=host, port=port,
                            config_abspath=config_abspath, log=log,
                            start_timeout=start_timeout, api_key=api_key, cwd=cwd)
@@ -862,8 +877,8 @@ def start_background_nowait(serve_args: list, *, host: str, port: int,
     wait. The caller polls for readiness itself (``launch`` does, with a spinner)."""
     host = host or "127.0.0.1"
     port = int(port or 8080)
-    child = child_argv([*serve_args, "--host", host, "--port", str(port),
-                        "--foreground"])
+    child = [*procname.gmlx_argv(procname.stable_executable()), "serve",
+             *serve_args, "--host", host, "--port", str(port), "--foreground"]
     return _spawn_detached(child, host=host, port=port,
                            config_abspath=config_abspath, log=log, api_key=api_key,
                            cwd=cwd)
@@ -933,18 +948,160 @@ def remove_menubar_run() -> None:
         pass
 
 
-def start_menubar(*, extra: list | None = None, auto: bool = False) -> int:
+def cluster_setting(config_abspath: str | None) -> bool | None:
+    """``cluster.enabled`` of the config at ``config_abspath``, or None when
+    it is unset, there is no config, or the config does not load."""
+    if not config_abspath:
+        return None
+    try:
+        from gmlx.config import load_config
+
+        want = getattr(load_config(config_abspath).cluster, "enabled", None)
+    except Exception:  # noqa: BLE001 - the bundle decides from the pairing store
+        return None
+    return want if isinstance(want, bool) else None
+
+
+# What the menu bar's Restart says, once per menu bar, when the cluster
+# runs on this Mac and the app it runs as has no Local Network keys.
+MENUBAR_CANNOT_ADD = "and the menu bar cannot add them to the app it runs as"
+APP_KEYS_MARK = "the gmlx app has no Local Network keys for the cluster"
+_APP_KEYS_MISSING_SAID = False
+
+
+def app_keys_missing(host: str, port: int, why: str = MENUBAR_CANNOT_ADD) -> str:
+    """The line that says the gmlx app lacks the cluster's Local Network
+    keys, ``why`` it matters here, and the gmlx restart of the server at
+    ``host``:``port`` that adds them."""
+    from gmlx.cluster.cli import _restart_command
+
+    return (f"{APP_KEYS_MARK}, {why}. To add "
+            f"them, run {_restart_command(host, int(port))} in a terminal")
+
+
+def app_keys_may_be_missing() -> bool:
+    """Whether :func:`refresh_menubar_bundle` can say or add anything about
+    the gmlx app's Local Network keys: the app is on disk without them, and
+    a process that runs as the app has not said so yet. A caller reads the
+    config for ``cluster.enabled`` only then."""
+    return (sys.platform == "darwin" and procname.menubar_bundle_exists()
+            and not procname.cluster_keys_in_bundle()
+            and not (_APP_KEYS_MISSING_SAID and procname.runs_bundle()))
+
+
+def app_keys_noted(host: str, port: int) -> str | None:
+    """The line the server at ``host``:``port`` logged at its start about
+    the gmlx app's missing Local Network keys, for the menu bar that
+    started it to post, once per process as :func:`say_app_keys_missing`
+    says its line, or None. The server logs it only where it runs as the
+    app and its cluster runs; its log starts fresh with each start."""
+    global _APP_KEYS_MISSING_SAID
+
+    if (_APP_KEYS_MISSING_SAID or sys.platform != "darwin"
+            or not procname.menubar_bundle_exists() or procname.cluster_keys_in_bundle()):
+        return None
+    try:
+        with open(log_path(host, port), errors="replace") as f:
+            line = next((ln for ln in f if APP_KEYS_MARK in ln), None)
+    except OSError:
+        return None
+    if line is None:
+        return None
+    _APP_KEYS_MISSING_SAID = True
+    return line[line.index(APP_KEYS_MARK):].strip()
+
+
+def say_app_keys_missing(cluster: bool | None = None, out=None, *, host: str,
+                         port: int) -> str | None:
+    """Print :func:`app_keys_missing` for the server at ``host``:``port``
+    once per process where the gmlx.app bundle is on disk without the
+    Local Network keys and the cluster runs on this Mac by ``cluster``
+    (``cluster.enabled``) and the pairing store, and return it. It only
+    reads: the bundle is never built or signed here."""
+    global _APP_KEYS_MISSING_SAID
+
+    if (_APP_KEYS_MISSING_SAID or sys.platform != "darwin"
+            or not procname.menubar_bundle_exists() or procname.cluster_keys_in_bundle()
+            or not procname._cluster_wanted(cluster)):
+        return None
+    _APP_KEYS_MISSING_SAID = True
+    line = app_keys_missing(host, port)
+    print(line, file=sys.stdout if out is None else out)
+    return line
+
+
+def unsay_app_keys_missing() -> None:
+    """Let :func:`say_app_keys_missing` print again, for a caller that
+    dropped the line it printed (the menu bar's failed Restart)."""
+    global _APP_KEYS_MISSING_SAID
+    _APP_KEYS_MISSING_SAID = False
+
+
+def refresh_menubar_bundle(cluster: bool | None = None, out=None, *,
+                           host: str | None = None, port: int | None = None) -> None:
+    """Build the gmlx.app bundle again where it changed (see
+    procname.menubar_bundle), for a server restart: a live menu bar skips
+    it at a start. When this gives the bundle the cluster's keys, say when
+    macOS asks for its permissions and how to restart a live menu bar, or
+    that the sign failed. A Mac with no bundle gets none here:
+    the menu bar builds it at its first start. The menu bar's own Restart
+    leaves the bundle it runs as it is (procname.runs_bundle): the pair
+    command and gmlx restart from a terminal build it. Where the cluster
+    runs and the app lacks the keys, it says so once
+    (:func:`say_app_keys_missing`), naming the restart of the server at
+    ``host``:``port``."""
+    if sys.platform != "darwin" or not procname.menubar_bundle_exists():
+        return
+    out = sys.stdout if out is None else out
+    if procname.runs_bundle():
+        if host is not None and port is not None:
+            say_app_keys_missing(cluster, out=out, host=host, port=port)
+        return
+    had = procname.cluster_keys_in_bundle()
+    exe = procname.menubar_bundle(cluster, retry=True)
+    if had:
+        return
+    if not procname.cluster_keys_in_bundle():
+        why = procname.bundle_sign_failure()
+        if why is not None:
+            kept = ("keeping the previous signed app" if exe is not None
+                    else "no usable gmlx.app is available")
+            print(f"the gmlx app could not be signed with the local network keys ({why}); "
+                  f"{kept}", file=out)
+        return
+    print("the gmlx app can now use the local network. macOS asks to allow it, and once more "
+          "for the microphone and notifications, the next time the gmlx menu bar starts",
+          file=out)
+    if not menubar_alive():
+        return
+    if menubar_agent_loaded():
+        print("  restart the menu bar now with: launchctl kickstart -k "
+              f"gui/{os.getuid()}/{MENUBAR_AGENT_LABEL}", file=out)
+    else:
+        print("  restart the menu bar now with: gmlx launch menubar --stop, then "
+              "gmlx launch menubar", file=out)
+
+
+def start_menubar(*, extra: list | None = None, auto: bool = False,
+                  cluster: bool | None = None) -> int:
     """Spawn the single machine-wide menu-bar monitor detached, recording a pidfile so a
     later call - from a second `serve` on any port, or a manual `launch menubar` - is a
     no-op. By default it tracks the primary server (``auto_target``); ``extra`` may pin
     an explicit ``--url``/``--host``/``--port``. Idempotent and best-effort: returns 0
     whether it spawned or found one already running, and never raises into the serve
-    path. The GUI loop child resolves the api-key from the server's own config."""
+    path. With no usable signed gmlx.app bundle, refuses to start and prints the reason
+    to stderr (a manual start retries signing immediately; automatic starts respect
+    ``_RETRY_S``). The GUI loop child resolves the api-key from the server's own config."""
     if menubar_alive():
         return 0
     # The gmlx.app-bundled stub makes the notification-permission prompt (and
     # ps / Activity Monitor) read "gmlx" instead of "Python".
-    exe = procname.menubar_bundle() or procname.stable_executable()
+    exe = procname.menubar_bundle(cluster, retry=not auto, repair=True)
+    if exe is None:
+        why = procname.bundle_sign_failure() or "signing failed"
+        print(f"error: could not start the menu bar: gmlx.app could not be signed ({why})",
+              file=sys.stderr)
+        return 1
     argv = [*procname.gmlx_argv(exe), "launch", "menubar",
             "--foreground", *(["--auto-raised"] if auto else []), *(extra or [])]
     # stdout/stderr to a log (crashed GUI threads used to vanish into DEVNULL);
@@ -964,7 +1121,8 @@ def start_menubar(*, extra: list | None = None, auto: bool = False) -> int:
                                 stdin=subprocess.DEVNULL,
                                 start_new_session=True, env=env,
                                 cwd=os.path.expanduser("~"))
-    except OSError:
+    except OSError as e:
+        print(f"error: could not start the menu bar: {e}", file=sys.stderr)
         return 1
     finally:
         if log_f is not subprocess.DEVNULL:
@@ -1311,6 +1469,8 @@ def restart(host: str, port, *, timeout: float = 15.0,
         return 1
     if run.get("managed_by") == "launchd":
         label = run.get("label", _label(host, port))
+        refresh_menubar_bundle(cluster_setting(run.get("config_abspath")), out=err,
+                               host=host, port=port)
         print("launchd manages this server, so gmlx restart does not restart it. Restart "
               f"it with: launchctl kickstart -k gui/{os.getuid()}/{label}", file=err)
         return 1
@@ -1324,6 +1484,7 @@ def restart(host: str, port, *, timeout: float = 15.0,
     if plan is None:
         return 1
     argv, config_abspath = plan
+    refresh_menubar_bundle(cluster_setting(config_abspath), out=err, host=host, port=port)
     # The menu bar stays up across the stop: it can be the process that runs
     # this restart, and it shows the result.
     stop(host, port, timeout=timeout, keep_menubar=True, err=err)
@@ -1687,15 +1848,14 @@ def menubar_agent_loaded() -> bool:
     return agent_loaded(MENUBAR_AGENT_LABEL)
 
 
-def _agent_entry() -> list:
-    """The plist ProgramArguments prefix: the gmlx.app trampoline (Login
-    Items then attribute the agent to gmlx, not "Python"), falling back to
-    the venv interpreter. Either way the entry point re-execs through a
-    refreshed stub - see procname.launchd_reexec."""
-    tramp = procname.agent_trampoline()
+def _agent_entry(cluster: bool | None = None) -> list | None:
+    """The plist ProgramArguments prefix: the signed gmlx.app trampoline
+    (Login Items then attribute the agent to gmlx, not "Python"), or None
+    when gmlx.app cannot be signed."""
+    tramp = procname.agent_trampoline(cluster)
     if tramp:
         return [tramp]
-    return procname.gmlx_argv(procname.stable_executable())
+    return None
 
 
 def _load_agent(label: str, pp: Path) -> str | None:
@@ -1747,9 +1907,9 @@ def service_install(serve_args: list, *, host: str, port: int,
                     keepalive: bool = True, api_key_set: bool = False,
                     cwd: str | None = None) -> int:
     """The --headless mode: a per-port LaunchAgent that runs `serve` itself
-    (no menu bar, works for SSH-only boxes). The plist execs the venv
-    interpreter and `serve --launchd` re-execs through a refreshed stub -
-    see procname.launchd_reexec."""
+    (no menu bar, works for SSH-only boxes). The plist runs the signed
+    gmlx.app trampoline, which rebuilds gmlx.app if needed and re-execs it
+    (older installs without the trampoline call procname.launchd_reexec)."""
     rc = _require_macos("service install")
     if rc:
         return rc
@@ -1765,12 +1925,18 @@ def service_install(serve_args: list, *, host: str, port: int,
               f"(pid {existing.get('pid')}) - `gmlx stop` it first, then "
               f"re-run service install", file=sys.stderr)
         return 2
+    entry = _agent_entry(cluster_setting(config_abspath))
+    if entry is None:
+        why = procname.bundle_sign_failure() or "signing failed"
+        print(f"error: could not install the service: gmlx.app could not be signed ({why})",
+              file=sys.stderr)
+        return 1
     lp = Path(os.path.expanduser(log)) if log else log_path(host, port)
     lp.parent.mkdir(parents=True, exist_ok=True)
     # launchd appends to StandardOutPath across every respawn and login;
     # cap it here (the one point gmlx owns before launchd opens the file).
     rotate_log_if_large(lp)
-    child = [*_agent_entry(), "serve",
+    child = [*entry, "serve",
              *serve_args, "--host", host, "--port", str(port),
              "--foreground", "--launchd"]        # launchd detaches; serve in place
     label = _label(host, port)
@@ -1844,6 +2010,13 @@ def service_install_menubar(serve_args: list, *, host: str, port: int,
               f"{'' if port == 8080 else f' --port {port}'}, then run gmlx service "
               "install again.", file=sys.stderr)
         return 2
+    entry = _agent_entry(cluster_setting(
+        (existing.get("config_abspath") if alive and existing else None) or config_abspath))
+    if entry is None:
+        why = procname.bundle_sign_failure() or "signing failed"
+        print(f"error: could not install the service: gmlx.app could not be signed ({why})",
+              file=sys.stderr)
+        return 1
     if not alive:
         rc = start_background(serve_args, host=host, port=port,
                               config_abspath=config_abspath, log=log,
@@ -1872,7 +2045,7 @@ def service_install_menubar(serve_args: list, *, host: str, port: int,
     rotate_log_if_large(lp, max_bytes=1_000_000)
     plist = render_plist(
         MENUBAR_AGENT_LABEL,
-        [*_agent_entry(), "launch", "menubar", "--foreground", "--launchd"],
+        [*entry, "launch", "menubar", "--foreground", "--launchd"],
         lp, env={"PATH": _agent_path()})
     pp = _menubar_agent_plist_path()
     pp.parent.mkdir(parents=True, exist_ok=True)

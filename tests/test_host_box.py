@@ -44,12 +44,14 @@ def device_before_the_gate():
 def test_a_test_on_local_ggufs_sees_this_mac_from_its_setup(
         device_before_the_gate, gguf_dir):
     import host_box
+    from gmlx.serve import capacity
 
     real = host_box.real_device_info()
     assert device_before_the_gate == real
     assert _metal() == real
     pages = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     assert pages == real["memory_size"]
+    assert capacity.wired_limit_mb() == host_box.real("wired_limit_mb")()
 
 
 def test_a_test_on_local_ggufs_reads_the_free_ram_of_this_mac(gguf_dir):
@@ -88,3 +90,22 @@ def test_a_declared_mac_reports_its_free_ram_through_every_read():
 
     vm = host_box.mac(64)[1]
     assert set(_reads()) == {vm["free"] + vm["inactive"]}
+
+
+@pytest.mark.parametrize("box", [
+    "runner", pytest.param("mac", marks=pytest.mark.host_gb(64))])
+def test_simulated_boxes_report_default_wired_limit(box):
+    from gmlx.serve import capacity
+
+    assert capacity.wired_limit_mb() == 0
+
+
+def test_use_real_passes_through_wired_limit(monkeypatch):
+    import host_box
+    from gmlx.serve import capacity
+
+    assert capacity.wired_limit_mb() == 0
+    monkeypatch.setitem(host_box._current, "real", True)
+    got = capacity.wired_limit_mb()
+    assert isinstance(got, int)
+    assert got == host_box.real("wired_limit_mb")()

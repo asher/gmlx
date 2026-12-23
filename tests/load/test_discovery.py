@@ -347,6 +347,9 @@ def test_scan_pairs_sibling_mmproj(tmp_path, fake_classify):
     models = _scan(root)
     assert len(models) == 1                       # mmproj is a companion, not a model
     assert models[0].mmproj.endswith("mmproj-qwen3.6-27b-bf16.gguf")
+    # The scan paired it, not the config: a split under cluster: always
+    # drops it.
+    assert models[0].mmproj_paired
 
 
 def test_scan_skips_unsupported_arch(tmp_path, fake_classify):
@@ -1229,7 +1232,8 @@ def test_root_mmproj_pairs_into_every_quant_folder_of_one_model(
     assert sorted(os.path.basename(os.path.dirname(m.path)) for m in models) \
         == ["UD-IQ2_XXS", "UD-Q4_K_XL"]
     # the first projector in scan order wins, as beside a model
-    assert all(m.mmproj == str(root / "mmproj-BF16.gguf") for m in models)
+    assert all(m.mmproj == str(root / "mmproj-BF16.gguf") and m.mmproj_paired
+               for m in models)
 
 
 def test_root_mmproj_unpaired_when_a_quant_folder_holds_another_model(
@@ -1760,19 +1764,26 @@ def test_scan_embedding_with_stray_mmproj_no_pairing(tmp_path, fake_classify):
 
 
 # scaffold_yaml - parses back through the loader
-def test_scaffold_round_trips_through_build_config():
+@pytest.mark.parametrize("peer", [True, False], ids=["peer", "no-peer"])
+def test_scaffold_round_trips_through_build_config(monkeypatch, peer):
     import yaml
+    monkeypatch.setattr(disc, "paired_mark_matters", lambda: peer)
     models = [
         ModelCfg(id="qwen3.6-27b", path="/models/qwen3.6-27b/m-Q4_K_S.gguf",
                  speculative=True),
         ModelCfg(id="gemma-e4b-vlm", path="/models/gemma/llm-Q6_K.gguf",
-                 mmproj="/models/gemma/mmproj-bf16.gguf"),
+                 mmproj="/models/gemma/mmproj-bf16.gguf", mmproj_paired=True),
     ]
     text = disc.scaffold_yaml(models, model_dirs=["/models"])
     cfg = build_config(yaml.safe_load(text))
     assert set(cfg.models) == {"qwen3.6-27b", "gemma-e4b-vlm"}
     assert cfg.models["qwen3.6-27b"].speculative is True
     assert cfg.models["gemma-e4b-vlm"].mmproj.endswith("mmproj-bf16.gguf")
+    # The scan paired it, and a config written beside a peer says so;
+    # with no peer, which no split reads, the key is left out.
+    assert cfg.models["gemma-e4b-vlm"].mmproj_paired is peer
+    assert ("mmproj_paired" in text) is peer
+    assert not cfg.models["qwen3.6-27b"].mmproj_paired
     # Paths rendered relative to the model_dirs root.
     assert cfg.models["qwen3.6-27b"].path == "qwen3.6-27b/m-Q4_K_S.gguf"
 
@@ -1934,6 +1945,39 @@ def test_model_to_entry_includes_mmproj_and_speculative():
         "mmproj": "mmproj-bf16.gguf",
         "speculative": True,
     }
+
+
+@pytest.mark.parametrize("peer", [True, False], ids=["peer", "no-peer"])
+def test_model_to_entry_marks_an_mmproj_the_scan_paired(tmp_path, monkeypatch, peer):
+    """The mark a split under cluster: always reads outlives the write on
+    a Mac with a peer paired, and the config written loads with it. With
+    no peer the entry leaves it out, so a release that does not know the
+    key loads the config."""
+    from gmlx.config import build_config, resolve_model
+
+    monkeypatch.setattr(disc, "paired_mark_matters", lambda: peer)
+
+    for name in ("llm-Q6_K.gguf", "mmproj-bf16.gguf"):
+        (tmp_path / name).write_bytes(b"")
+    d = str(tmp_path)
+    mc = ModelCfg(id="g", path=f"{d}/llm-Q6_K.gguf",
+                  mmproj=f"{d}/mmproj-bf16.gguf", mmproj_paired=True)
+    entry = disc.model_to_entry(mc, [d])
+    want = {"path": "llm-Q6_K.gguf", "mmproj": "mmproj-bf16.gguf"}
+    assert entry == ({**want, "mmproj_paired": True} if peer else want)
+    cfg = build_config({"server": {"model_dirs": [d]}, "models": {"g": entry}})
+    assert resolve_model("g", cfg).mmproj_paired is peer
+
+
+def test_the_paired_mark_is_written_only_beside_a_paired_peer(tmp_path, monkeypatch):
+    """paired_mark_matters reads this Mac's pairing store: none, or a
+    damaged one, writes no mark."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    assert not disc.paired_mark_matters()
+    home = tmp_path / "gmlx" / "cluster"
+    home.mkdir(parents=True)
+    (home / "peers.json").write_text("{not json")
+    assert not disc.paired_mark_matters()
 
 
 def test_model_to_entry_draft_gguf_implies_speculative():
@@ -2214,6 +2258,15 @@ def test_header_meta_invalidates_on_mtime_size_change(_hm, tmp_path):
     f.write_bytes(b"xy")                         # size change
     disc.header_meta(str(f))
     assert _hm["n"] == 2
+
+
+def test_no_test_writes_the_header_cache_of_the_user_running_the_suite():
+    """The suite runs with a cache folder of its own (conftest.py), so the
+    header-meta cache that every scan of a test writes lands there, out of
+    the home folder of the user running it."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    got = os.path.realpath(disc._header_cache_path())
+    assert not (got + os.sep).startswith(home + os.sep), got
 
 
 def test_header_meta_unreadable_is_silent_none(monkeypatch, tmp_path, capsys):
@@ -3299,3 +3352,15 @@ def test_companion_drafter_uses_resolved_model_type_over_unknown_header_arch(
               ("nemotron_h_moe.embedding_length", 4096)],
     )
     assert disc.companion_drafter("nemotron_h", h_target) == h_sidecar
+
+
+def test_iter_gguf_files_skips_appledouble_metadata_files(tmp_path, capsys):
+    """macOS AppleDouble ._*.gguf resource-fork files on external/exFAT volumes
+    are ignored during discovery so they never produce warnings or break
+    strict scans."""
+    _llama(tmp_path / "Good-Q4_K_M.gguf")
+    (tmp_path / "._Good-Q4_K_M.gguf").write_bytes(b"\x00\x05\x16\x07appledouble")
+    found = list(disc._iter_gguf_files(str(tmp_path), recursive=False))
+    assert [os.path.basename(p) for p in found] == ["Good-Q4_K_M.gguf"]
+    assert [m.id for m in _scan(tmp_path)] == ["good-q4"]
+    assert "._Good-Q4_K_M.gguf" not in capsys.readouterr().err

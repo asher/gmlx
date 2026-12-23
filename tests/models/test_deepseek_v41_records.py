@@ -952,6 +952,15 @@ def test_ffn_in_fused_greedy_token_parity_and_window_l16_route(recs, monkeypatch
         engram_token_map=None,
     )
     _kquant(model, expert_codec="q6_k")
+    # Give each layer's top-2 experts a clear bias lead so 1-ULP bf16 rounding
+    # across chips cannot flip a near-tie router pick over the 7-step chain.
+    # Gate weights still govern the normalized expert weights.
+    for idx, layer in enumerate(model.model.layers):
+        bias = np.array(layer.ffn.gate.e_score_correction_bias, dtype=np.float32)
+        bias[(2 * idx) % len(bias)] += 2.0
+        bias[(2 * idx + 1) % len(bias)] += 2.0
+        layer.ffn.gate.e_score_correction_bias = mx.array(bias)
+    mx.eval(model.parameters())
 
     # Feed identical token sequence through =0 and =1 and check step logits +
     # top-1 agreement whenever the top-2 margin exceeds bf16 rounding.

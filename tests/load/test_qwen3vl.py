@@ -846,8 +846,9 @@ def test_a_vision_cache_is_filled_once_and_read_by_key():
 _FILE_LAYOUTS = ["bf16", "f16", "all_bf16", "all_f16"]
 
 
-def _mint_tiny_qwen3vl_pair(text_path, mmproj_path, layout):
-    """A loadable Qwen3-VL pair. The text file is float32. ``layout`` is how
+def _mint_tiny_qwen3vl_pair(text_path, mmproj_path, layout, layers=2):
+    """A loadable Qwen3-VL pair. The text file is float32, with ``layers``
+    decoder layers. ``layout`` is how
     the mmproj stores its floats: ``bf16`` and ``f16`` as llama.cpp writes
     those files (the matrices of the blocks and the mergers in the 16-bit
     type, with the patch slices too in F16; the position table and every
@@ -859,7 +860,7 @@ def _mint_tiny_qwen3vl_pair(text_path, mmproj_path, layout):
     from tokenizers import pre_tokenizers
 
     tokens = _MARKERS + sorted(pre_tokenizers.ByteLevel.alphabet()) + ["He"]
-    hid, layers, heads, kv, ffn, hd = 64, 2, 4, 2, 128, 16
+    hid, heads, kv, ffn, hd = 64, 4, 2, 128, 16
     rng = np.random.default_rng(5)
 
     def values(name, shape):

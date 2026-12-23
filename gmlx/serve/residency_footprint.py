@@ -90,9 +90,9 @@ def _env_arena_cap(model, box, env, held_bytes: int) -> int | None:
     if (str(force).strip().lower() in ("1", "true", "yes", "on")
             or room is None or not getattr(box, "ram_bytes", 0)):
         return None
-    from gmlx.stream.budget import host_floor_bytes, unwired_ram_bytes
+    from gmlx.stream.budget import host_floor_bytes, unwired_cleared
 
-    avail = unwired_ram_bytes()
+    avail = unwired_cleared()
     if avail is None:
         return None
     ring = int(model.ring_bytes) if box.ring_fits else 0

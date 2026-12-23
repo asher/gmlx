@@ -32,6 +32,7 @@ def rig(monkeypatch, tmp_path):
         monkeypatch.setattr(cap.os.path, "getsize",
                             lambda p: int(weights_gb * GB))
         monkeypatch.setattr(tp, "_synth_config", lambda p: dict(cfg))
+        monkeypatch.setattr(cap, "wired_limit_mb", lambda: 0)
         monkeypatch.setattr(cap, "working_set_bytes", lambda: box["ws"])
         import mlx.core as mx
         monkeypatch.setattr(mx, "device_info", lambda: {
@@ -60,8 +61,9 @@ def test_working_set_for_ram_and_the_reserve(monkeypatch):
     assert cap.working_set_for_ram(64 * GiB) == pytest.approx(64 * GiB * 3 / 4)
     assert cap.working_set_for_ram(128 * GiB) == pytest.approx(128 * GiB * 3 / 4)
     for ram in (16 * GiB, 128 * GiB):
+        ws_ram = cap.working_set_for_ram(ram)
         assert cap.ram_budget_bytes(ram) == pytest.approx(min(
-            cap.working_set_for_ram(ram) * (1 - cap.margin()),
+            ws_ram * (1 - cap.margin(ws_ram, ram, wired_mb=0)),
             ram - cap.reserve_bytes(ram)))
     assert cap.reserve_bytes(8 * GiB) == 2e9
     assert cap.reserve_bytes(16 * GiB) == 2e9
@@ -72,18 +74,16 @@ def test_working_set_for_ram_and_the_reserve(monkeypatch):
 
 
 def _ceiling_before(ws: float, mem: float) -> float:
-    """The serve ceiling as gmlx computed it before the memory wired
-    outside the server counted (the ceiling_bytes of the release before):
-    the working set less the margin, never closer to RAM than the
-    reserve."""
-    return min(ws * (1.0 - cap.margin()), mem - cap.reserve_bytes(mem))
+    """The serve ceiling for a box of ``ws`` and ``mem`` without outside wired."""
+    return min(ws * (1.0 - cap.margin(ws, mem)), mem - cap.reserve_bytes(mem))
 
 
-def _a_mac(monkeypatch, mem: float, ws: float) -> None:
+def _a_mac(monkeypatch, mem: float, ws: float, *, wired_mb: int = 0) -> None:
     import mlx.core as mx
 
     monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
     monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
+    monkeypatch.setattr(cap, "wired_limit_mb", lambda: wired_mb)
     monkeypatch.setattr(mx, "device_info", lambda: {
         "max_recommended_working_set_size": ws, "memory_size": mem})
 
@@ -108,8 +108,8 @@ def test_a_stock_mac_plans_under_the_ceiling_it_had(monkeypatch, gib):
     ws = cap.working_set_for_ram(mem)
     _a_mac(monkeypatch, mem, ws)
     before = _ceiling_before(ws, mem)
-    edge = (mem - cap.reserve_bytes(mem) - ws * (1.0 - cap.margin())) / mem
-    assert edge == pytest.approx(_STOCK_EDGES[gib], abs=5e-4)
+    edge = (mem - cap.reserve_bytes(mem) - ws * (1.0 - cap.margin(ws, mem, wired_mb=0))) / mem
+    assert edge == pytest.approx({16: 0.2169, 24: 0.2333, 32: 0.2333, 64: 0.15, 128: 0.15}[gib], abs=5e-4)
     for share in (0.0, 0.10, edge - 1e-3, edge + 1e-3, 0.5):
         monkeypatch.setattr(cap, "_OUTSIDE_WIRED", share * mem)
         assert cap.wired_cap_bytes() == pytest.approx(before)
@@ -187,12 +187,15 @@ def test_serve_decides_from_the_paths_its_builds_load(
     goes under the cap."""
     import huggingface_hub
 
+    import gmlx.cluster as cluster_mod
     import gmlx.serve.bridge_vlm as serving
     import gmlx.serve.memory as sm
     import gmlx.stream.table_stream as ts
     import gmlx.stream.wired_limit as wl
     from gmlx.config import build_config
     from gmlx.serve.server import _serve
+
+    monkeypatch.setattr(cluster_mod, "_server_env", cluster_mod._server_env)
 
     root = tmp_path / "models"
     (root / "sub").mkdir(parents=True)
@@ -234,21 +237,27 @@ def test_serve_decides_from_the_paths_its_builds_load(
     assert cap.cap_applies()
 
 
-def test_table_math_and_monotone_frontier(rig):
+def test_table_math_and_monotone_frontier(rig, monkeypatch):
+    monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
     path = rig(weights_gb=10.0, ws_gb=20.0)
     t = cap.derive_table(path)
-    # budget 19, minus weights 10 and reserve 1 leaves 8 GB for
-    # w*kv(d) + transient(d)
-    assert t["budget_bytes"] == int(20.0 * GB * 0.95)
+    # Default macOS wired limit (0% margin): budget 20, minus weights 10
+    # and reserve 1 leaves 9 GB for w*kv(d) + transient(d).
+    assert t["budget_bytes"] == int(20.0 * GB)
     ctx = t["max_ctx"]
     assert all(ctx[a] >= ctx[b] for a, b in zip((1, 2, 4, 8, 16),
                                                 (2, 4, 8, 16, 32)))
     d1 = ctx[1]
     kv = d1 * BPT
-    tr = 8 * 2048 * (d1 + 2048) * 2.0
+    from gmlx.gen.prefill_decay import _transient_price
+
+    tr = _transient_price(None, d1, 8, 2048, hold_at_cap=True)
     assert 10.0 * GB + kv + tr + 1.0 * GB <= t["budget_bytes"]
     assert t["max_width_at_depth"][4096] >= 1
     assert t["trained_ctx"] == 65536
+    # Explicit margin still trims the working-set budget.
+    monkeypatch.setenv("GMLX_GOV_MARGIN", "0.05")
+    assert cap.derive_table(path)["budget_bytes"] == int(20.0 * GB * 0.95)
 
 
 def test_max_buffer_ceiling_binds(rig):
@@ -267,8 +276,8 @@ def test_max_buffer_ceiling_binds(rig):
 
     path = rig(weights_gb=1.0, ws_gb=100.0, max_buffer_gb=0.1)
     t = cap.derive_table(path)
-    # transient bound: 8 heads x d x 2d x 2 <= buffer for d < step
-    assert t["max_ctx"][1] == 1767
+    # transient bound: _transient_price(None, d, 8, 2048) <= 0.1 GB
+    assert t["max_ctx"][1] == 1003
 
 
 def test_kv_env_prices_the_table(rig, monkeypatch):
@@ -519,8 +528,10 @@ def test_preload_gate_judges_the_serve_ceiling(rig, monkeypatch):
     monkeypatch.setattr(cap, "working_budget_bytes", lambda: 18.0 * GB)
     monkeypatch.setattr(cap, "_kernel_gate", lambda *a, **k: None)
     cap.preload_gate(3.0 * GB, "fits")                   # 5 - (20 - 18) = 3
-    with pytest.raises(cap.LoadDeferred, match="free working set 3.0 GB"):
+    with pytest.raises(cap.LoadDeferred, match="free working set 3.0 GB") as ei:
         cap.preload_gate(3.5 * GB, "edge")
+    # What the measure is short by, for the drain of a load of this Mac's.
+    assert ei.value.short_bytes == pytest.approx(0.5 * GB)
 
 
 @pytest.mark.parametrize("engaged", [True, False])
@@ -548,13 +559,13 @@ def test_preload_gate_judges_the_wired_cap(rig, monkeypatch, engaged):
     monkeypatch.setattr(cap, "_kernel_gate", lambda *a, **k: None)
     if engaged:
         # The cap: 22 GB of RAM less the 2.2 GB reserve and 1 GB wired
-        # outside the server, 18.8 GB, under the 19 GB of the working set
-        # term; 14 GB is held.
+        # outside the server, 18.8 GB, under the 20 GB working set;
+        # 14 GB is held.
         fits, free = 4.7, 4.8
     else:
-        # The 20 GB working set less the 14 GB held, less the 1 GB the
-        # ceiling (19 GB, the working set term) keeps back.
-        fits, free = 4.9, 5.0
+        # The 20 GB working set less the 14 GB held, less the 0.2 GB the
+        # ceiling (19.8 GB, RAM minus the 2.2 GB reserve) keeps back.
+        fits, free = 5.7, 5.8
     cap.preload_gate(fits * GB, "fits")
     with pytest.raises(cap.LoadDeferred,
                        match=f"free working set {free:.1f} GB"):
@@ -592,10 +603,56 @@ def test_preload_gate_kernel_floor(rig, monkeypatch):
     monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 3.0 * GB)
     cap.preload_gate(3.0 * GB, "fits")                   # 6 - 3 floor = 3
     with pytest.raises(cap.LoadDeferred,
-                       match="the 6.0 GB of memory not wired less the 3.0 GB"):
+                       match="the 6.0 GB of memory not wired less the 3.0 GB") as ei:
         cap.preload_gate(4.0 * GB, "squeezed")
+    assert ei.value.short_bytes == pytest.approx(1.0 * GB)
     monkeypatch.setattr(kv, "unwired_bytes", lambda: None)
     cap.preload_gate(4.0 * GB, "no-probe")               # probe unavailable admits
+
+
+def test_preload_gate_reads_memory_coming_free_as_free(rig, monkeypatch):
+    # Snapshot drops still in flight on a segment's thread are memory
+    # coming free: both the MLX measure and the kernel's read them as free,
+    # so a load that fits once they land does not wait for them.
+    rig(weights_gb=10.0, ws_gb=20.0)
+    import time as _time
+
+    import gmlx.gen.prefill_decay as pd
+    import gmlx.serve.governor as gov
+    import gmlx.serve.kernel_vm as kv
+    monkeypatch.setattr(_time, "sleep", lambda s: None)
+    monkeypatch.setattr(pd, "headroom_bytes", lambda: 5.0 * GB)
+    monkeypatch.setattr(cap, "working_budget_bytes", lambda: 20.0 * GB)
+    monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 0.0)
+    with pytest.raises(cap.LoadDeferred, match="free working set 5.0 GB"):
+        cap.preload_gate(6.0 * GB, "short")
+    cap.preload_gate(6.0 * GB, "coming", freeing_bytes=1.0 * GB)
+    monkeypatch.setattr(pd, "headroom_bytes", lambda: 50.0 * GB)
+    monkeypatch.setattr(kv, "unwired_bytes", lambda: 6.0 * GB)
+    monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 3.0 * GB)
+    with pytest.raises(cap.LoadDeferred, match="6.0 GB of memory not wired"):
+        cap.preload_gate(4.0 * GB, "squeezed")
+    cap.preload_gate(4.0 * GB, "coming", freeing_bytes=1.0 * GB)
+
+
+def test_preload_gate_reads_coming_bytes_after_the_headroom(rig, monkeypatch):
+    # Bytes coming free are read after each memory read: a drop that lands
+    # between the two reads is then in the memory and no longer coming, so
+    # it counts once.
+    rig(weights_gb=10.0, ws_gb=20.0)
+    import gmlx.gen.prefill_decay as pd
+    import gmlx.serve.governor as gov
+    import gmlx.serve.kernel_vm as kv
+    reads: list = []
+
+    def read(name, v):
+        return lambda: reads.append(name) or v
+    monkeypatch.setattr(pd, "headroom_bytes", read("memory", 5.0 * GB))
+    monkeypatch.setattr(kv, "unwired_bytes", read("unwired", 50.0 * GB))
+    monkeypatch.setattr(cap, "working_budget_bytes", lambda: 20.0 * GB)
+    monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 3.0 * GB)
+    cap.preload_gate(6.0 * GB, "coming", freeing_bytes=read("coming", GB))
+    assert reads == ["memory", "coming", "unwired", "coming"]
 
 
 def test_kernel_gate_judges_the_whole_model_against_unwired_memory(

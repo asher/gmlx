@@ -57,8 +57,8 @@ def _language_model(model_type, text):
     ("qwen3_5", None, 8),
     # DSv4 VL attends bidirectionally inside an image block, and its
     # pooled caches get groups of one from the apc_pooling gate
-    # (refuses_prompt_batch). The probe generator skips that gate, so it
-    # shows 8.
+    # (model_prefills_one_row, through refuses_prompt_batch). The probe
+    # generator skips that gate, so it shows 8.
     ("deepseek_v4_vl", None, 8),
 ])
 def test_prefix_cache_groups_follow_the_decode_width(

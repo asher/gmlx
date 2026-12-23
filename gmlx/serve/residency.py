@@ -56,6 +56,8 @@ from .residency_types import (  # noqa: F401 - re-exported
     _owner_kind,
     profile_label,
     _Scratch,
+    SEGMENT_KIND,
+    SegmentNoRoom,
     _STOCK_IMAGE_KINDS,
     STORE,
     _Store,
@@ -104,6 +106,8 @@ from .residency_pool import (  # noqa: F401 - re-exported
     _default_lora_figures,
     _PoolCore,
 )
+from .residency_rehome import _Rehome
+from .residency_segment import _Segments
 
 _log = logging.getLogger(__name__)
 
@@ -161,11 +165,11 @@ class _BusyHold:
 
     def release(self):
         pool, self._pool = self._pool, None
+        entry, self._entry = self._entry, None
         end, self._end = self._end, None
         try:
-            if pool is not None:
-                pool.release(self._entry)
-                self._entry = None
+            if pool is not None and entry is not None:
+                pool.release(entry)
         finally:
             if end is not None:
                 end()
@@ -321,7 +325,8 @@ class _RuntimeProxy:
         return getattr(self._original, name)
 
 
-class _ResidencyPool(_PoolCore, _LoraTurn, _Workers, _Teardown, _ChatBuild):
+class _ResidencyPool(_PoolCore, _LoraTurn, _Workers, _Teardown, _ChatBuild,
+                     _Segments, _Rehome):
     """Pinned + LRU pool of resident models, backed by stock load/teardown."""
 
 
@@ -557,9 +562,14 @@ def install_gguf_residency_pool(budget_bytes=None, max_models=None, pinned=None)
     if getattr(package, _INSTALL_FLAG, False):
         return
 
+    explicit_budget = budget_bytes is not None
     if budget_bytes is None:
         env_gb = os.environ.get("MLX_VLM_RESIDENT_BUDGET_GB")
-        budget_bytes = int(float(env_gb) * 1024**3) if env_gb else _default_budget_bytes()
+        if env_gb:
+            budget_bytes = int(float(env_gb) * 1024**3)
+            explicit_budget = True
+        else:
+            budget_bytes = _default_budget_bytes()
     if max_models is None:
         env_max = os.environ.get("MLX_VLM_MAX_RESIDENT_MODELS")
         max_models = int(env_max) if env_max else None
@@ -577,6 +587,7 @@ def install_gguf_residency_pool(budget_bytes=None, max_models=None, pinned=None)
         pinned_paths,
         max_models=max_models,
     )
+    pool._explicit_budget = explicit_budget
     # Startup banner, not an ops message: install runs before uvicorn's
     # dictConfig wires the gmlx logger, so an INFO record here would be
     # dropped silently. print keeps the resolved budget visible.
@@ -705,6 +716,8 @@ def install_gguf_residency_pool(budget_bytes=None, max_models=None, pinned=None)
                 time.sleep(tick)
                 try:
                     pool.reap_idle()
+                    # A split model loads whole once it fits again.
+                    pool.rehome_idle()
                 except Exception as exc:  # never let the reaper kill its thread
                     _log.error("TTL reaper error: %s", exc)
 

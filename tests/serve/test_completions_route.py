@@ -835,3 +835,27 @@ def test_scoring_requests_take_turns_and_a_leaver_gets_499(scoring, monkeypatch)
     assert queued == [1, 2]
     assert hold.released == 3
     assert job_route._TURNS == {}
+
+
+@pytest.mark.host_gb(64)
+def test_a_drain_met_at_the_handlers_resolve_is_a_503_that_frees_the_warm():
+    """The follower's drain marks the split model between the warm and
+    the handler's resolve on its worker thread. The resolve does not wait:
+    the warm's hold is still on the entry, and the teardown waits for it.
+    The request is the retryable 503, its hold goes with it, and the
+    coordinator retires the entry."""
+    from test_residency import (busy_count, make_pool, post_within,
+                                retire_held, split_resolver)
+
+    _proxy, pool, teardowns = make_pool(64, {"/split.gguf": 8})
+    client, rg = _client()
+    _APP.get_cached_model, got = split_resolver(pool, drain_at=2)
+    sp.install_chat_load_offload()
+    r = post_within(client, "/v1/completions",
+                    {"model": "/split.gguf", "prompt": "hi"},
+                    unstick=lambda: retire_held(pool, got[0]))
+    assert r.status_code == 503 and "is draining" in r.text, r.text
+    assert int(r.headers["Retry-After"]) >= 1
+    assert len(got) == 1 and busy_count(pool, "/split.gguf") == 0
+    assert pool.retire_draining(got[0]) and teardowns == ["/split.gguf"]
+    assert rg.calls == []

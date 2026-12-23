@@ -476,7 +476,7 @@ def check_login_start():
 
 
 def check_launcher():
-    """None off macOS. Detached serve / menubar children exec a renamed copy
+    """None off macOS. Detached serve children exec a renamed copy
     of the interpreter (procname.py) so they show as "gmlx"; an interpreter
     swap under the venv can strand the copy (e.g. a relative-linked
     python-build-standalone binary), and then every detached start dies in
@@ -486,9 +486,11 @@ def check_launcher():
     import gmlx.serve.procname as procname
     stub = procname.named_python()
     if stub is None:
-        return _check("launcher", "WARN",
-                      "no interpreter copy (detached starts fall back to "
-                      'sys.executable and show as "Python")')
+        why = procname.named_python_failure()
+        detail = (f"no interpreter copy: {why}. Detached serve uses "
+                  "sys.executable with cluster off" if why else
+                  "no interpreter copy. Detached serve uses sys.executable with cluster off")
+        return _check("launcher", "WARN", detail)
     try:
         p = subprocess.run([stub, "-c", "pass"], env=procname.child_env(),
                            capture_output=True, text=True, timeout=30)
@@ -1079,6 +1081,78 @@ def check_disk(cfg) -> dict:
     return _check("disk", "PASS", detail)
 
 
+def check_cluster(cfg, home=None):
+    """Paired Macs, the peer store's mode and the Thunderbolt bridge, from
+    this Mac's records only. None when no peer is paired and the config
+    leaves the cluster at its defaults. Never raises: a check that fails
+    is a WARN naming why."""
+    try:
+        return _check_cluster(cfg, home)
+    except Exception as e:  # noqa: BLE001 - one check never ends the doctor
+        return _check("cluster", "WARN", f"the cluster could not be checked: {e}")
+
+
+def _check_cluster(cfg, home):
+    import gmlx.cluster as cluster
+    from gmlx.cluster import discovery
+    from gmlx.cluster.pairing import ClusterHome, PairingError
+    from gmlx.config import ClusterCfg
+
+    ccfg = getattr(cfg, "cluster", None) or ClusterCfg()
+    home = home or ClusterHome()
+    try:
+        peers = home.peers()
+    except PairingError as e:
+        return _check("cluster", "FAIL", str(e))
+    if not peers and ccfg == ClusterCfg():
+        return None
+    if home.peers_path.exists():
+        mode = home.peers_path.stat().st_mode & 0o777
+        if mode & 0o077:
+            return _check("cluster", "FAIL",
+                          f"{home.peers_path} holds pairing keys and is mode {mode:o}; "
+                          f"run chmod 600 {home.peers_path}")
+    names = ", ".join(p.name for p in peers)
+    if cluster.off_by_env():
+        return _check("cluster", "PASS", f"off (GMLX_CLUSTER=0); paired: {names or 'none'}")
+    if not cluster.enabled(ccfg, home):
+        why = "cluster.enabled" if ccfg.enabled is False else "no peer is paired"
+        return _check("cluster", "PASS", f"off ({why}); paired: {names or 'none'}")
+    if not peers:
+        return _check("cluster", "WARN",
+                      "cluster.enabled is on but no Mac is paired; run `gmlx cluster pair`")
+    head = f"{len(peers)} Mac{_s(len(peers))} paired ({names}), port {ccfg.port}"
+    if discovery.is_loopback_bind(ccfg.bind):
+        return _check("cluster", "PASS", f"{head}, bind {ccfg.bind}")
+    if ccfg.bind != "thunderbolt":
+        return _check("cluster", "PASS",
+                      f"{head}, bind {ccfg.bind}; {_local_network_note()}")
+    bridge = discovery.thunderbolt_bridge()
+    if not bridge:
+        return _check("cluster", "WARN", f"{head}; this Mac has no Thunderbolt bridge, so "
+                      "only loopback is bound")
+    a = discovery.interface_addrs(bridge)
+    if not (a.up and (a.ipv4 or a.ipv6_link_local)):
+        return _check("cluster", "WARN", f"{head}; the Thunderbolt bridge {bridge} has no "
+                      "address: connect the Thunderbolt cable")
+    return _check("cluster", "PASS",
+                  f"{head} on {bridge} ({', '.join((*a.ipv4, *a.ipv6_link_local))}); "
+                  f"{_local_network_note()}")
+
+
+def _local_network_note() -> str:
+    """Which app holds the macOS Local Network permission a server here
+    needs: gmlx for the server of `gmlx service`, and the app this shell
+    runs in for one started from it."""
+    from gmlx.cluster import localnet
+
+    h = localnet.holder()
+    shell = (f"one started from this shell needs none: it {h.exempt}" if h.exempt
+             else f"one started from this shell holds it as {h.app or 'the app it runs in'}")
+    return ("Local Network permission: the server of `gmlx service` holds it as gmlx; "
+            f"{shell} ({localnet.SETTINGS})")
+
+
 def _run_checks(config_path, *, deep: bool) -> list[dict]:
     cfg_check, cfg, path = check_config(config_path)
     running = _running_configs(path)
@@ -1088,7 +1162,7 @@ def _run_checks(config_path, *, deep: bool) -> list[dict]:
               *check_homes(),
               check_image(cfg), check_comfyui(),
               check_services(cfg), check_extras(cfg, running), check_ffmpeg(cfg, running),
-              check_mcp(cfg), check_assistant_exposure(cfg)):
+              check_mcp(cfg), check_assistant_exposure(cfg), check_cluster(cfg)):
         if c is not None:
             checks.append(c)
     checks += [check_hf_token(), check_memory(cfg)]

@@ -259,6 +259,15 @@ def _row_view(cache: Any):
     return None
 
 
+def extracts_rows(cache: Any) -> bool:
+    """Whether ``cache.extract`` takes a row: it has one, and so does each
+    member of a cache list (whose extract asks its members)."""
+    if not callable(getattr(cache, "extract", None)):
+        return False
+    members = getattr(cache, "caches", None)
+    return members is None or all(extracts_rows(m) for m in members)
+
+
 def _row_snapshot(prompt_cache: list[Any], row: int, *,
                   lazy: bool) -> list[Any] | None:
     """``row_snapshot``; with ``lazy`` nothing is copied yet, for a caller
@@ -270,19 +279,18 @@ def _row_snapshot(prompt_cache: list[Any], row: int, *,
     snaps: list[Any] = []
     for cache in prompt_cache:
         extract = getattr(cache, "extract", None)
+        if callable(extract) and not extracts_rows(cache):
+            # CacheList.extract delegates to sub-caches, and single-row
+            # sub-caches (e.g. RotatingKVCache in an unbatched deepseek4
+            # stack) don't implement it. Row 0 of a single-row stack is
+            # the whole stack; any other row doesn't exist.
+            if row != 0:
+                return None
+            extract = None
         if lazy and callable(extract):
             extract = _row_view(cache) or extract
         if callable(extract):
-            try:
-                snap = extract(row)
-            except AttributeError:
-                # CacheList.extract delegates to sub-caches, and single-row
-                # sub-caches (e.g. RotatingKVCache in an unbatched deepseek4
-                # stack) don't implement it. Row 0 of a single-row stack is
-                # the whole stack; any other row doesn't exist.
-                if row != 0:
-                    return None
-                snap = _clone_row_faithful(cache, [] if lazy else None)
+            snap = extract(row)
         else:
             # Already single-row (B=1 without a batch wrapper); clone so the
             # stored copy is decoupled from the live decode cache.
@@ -553,7 +561,20 @@ def anchor_exact_store(
         if pending:
             from gmlx.eval_guard import guard
             guard.eval(*pending, site="anchor-store", owner="owned")
+        has_remote = any(getattr(c, "cluster_remote", False) for c in prompt_cache)
+        if has_remote:
+            # Register before inserting into idx so an eviction arriving right
+            # after prefix_cache_clone is not missed.
+            from gmlx.cluster.cache import watch_prefix_cache
+
+            watch_prefix_cache(manager, prompt_cache)
         with manager.lock:
+            if has_remote and any(
+                getattr(c, "cluster_remote", False) and getattr(c, "evicted", False)
+                for c in clones
+            ):
+                _ckpt_decline(manager, "anchor_evicted")
+                return False
             idx[key] = (clones, nbytes)
             idx.move_to_end(key)
         _ckpt_bump(manager, "anchor_stores")
@@ -583,8 +604,14 @@ def anchor_exact_lookup(
         n = len(ids)
         idx = _anchor_index(manager)
         best_key = None
+        # The keys after the best match, for a failed copy to restore its
+        # LRU place: the refresh below loses the order, and other drops
+        # move positions, so they are gathered on the one walk.
+        later: list = []
         with manager.lock:
             for key in idx:
+                if best_key is not None:
+                    later.append(key)
                 kids, kh = key
                 p = len(kids)
                 if (kh != int(salt_at(extra_hash, p))
@@ -592,15 +619,30 @@ def anchor_exact_lookup(
                         or ids[:p] != kids):
                     continue
                 if best_key is None or p > len(best_key[0]):
-                    best_key = key
+                    best_key, later = key, []
             if best_key is None:
                 return None, 0
-            clones = idx[best_key][0]
+            entry = idx[best_key]
             idx.move_to_end(best_key)
         from gmlx._vendor.mlx_vlm import apc as _apc
-        warm = _apc._clone_prompt_cache_for_apc(
-            clones, min_capacity_tokens=n + 1)
+        try:
+            warm = _apc._clone_prompt_cache_for_apc(
+                entry[0], min_capacity_tokens=n + 1)
+        except Exception:
+            # A copy that failed served nothing: put the anchor back in its
+            # LRU place unless another store or hit came after it.
+            with manager.lock:
+                if next(reversed(idx), None) == best_key and idx.get(best_key) is entry:
+                    for k in later:
+                        if k in idx:
+                            idx.move_to_end(k)
+            raise
         if warm is None:
+            # An entry that cannot be copied (a follower dropped its half)
+            # is no anchor: it goes, rather than outliving live ones.
+            with manager.lock:
+                if idx.get(best_key) is entry:
+                    del idx[best_key]
             return None, 0
         p = len(best_key[0])
         with manager.lock:
@@ -3366,6 +3408,13 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
     """
     from gmlx._vendor.mlx_vlm import apc as _apc
 
+    capped = max_len is not None and max_len < len(ids)
+    if capped and any(getattr(c, "cluster_remote", False) for c in prompt_cache):
+        # Decided before the snapshot: a remote segment's copy would be
+        # made on its follower only to be dropped here.
+        _log.info("APC retirement skipped: a remote segment's snapshot is not "
+                  "truncatable to the replayable prefix %d", max_len)
+        return 0
     snap = _row_snapshot(prompt_cache, row, lazy=True)
     if snap is None:
         return 0
@@ -3386,15 +3435,52 @@ def _exact_retirement(manager: Any, ids: list[int], prompt_cache: list[Any],
                       "the replayable prefix %d", max_len)
             return 0
         ids = ids[:max_len]
+    if len(ids) < getattr(manager, "exact_cache_min_tokens", 1):
+        return 0
+    exact_max = getattr(manager, "_exact_cache_max", None)
+    disk = getattr(manager, "disk", None)
+    if exact_max is not None and exact_max <= 0 and disk is None:
+        return 0
+    has_remote = any(getattr(c, "cluster_remote", False) for c in snap)
+    if has_remote:
+        # Remote stand-ins cannot spill to disk; check local retention before
+        # issuing follower CACHE_CLONE RPCs so unretained stores do not
+        # allocate or evict peer snapshots on followers.
+        if exact_max is not None and exact_max <= 0:
+            return 0
+        if hasattr(manager, "memory_max_bytes") and hasattr(manager, "_make_room"):
+            size = _apc._cache_nbytes(snap)
+            if size > manager.memory_max_bytes:
+                with manager.lock:
+                    manager.stats.memory_skips += 1
+                return 0
+            if not manager._make_room(size, retain_bytes=size):
+                manager._make_room()
+                with manager.lock:
+                    manager.stats.memory_skips += 1
+                return 0
     pending: list = []
-    entry = [_apc._clone_cache_entry_for_apc(
-        c, min_capacity_tokens=None, eval_targets=pending) for c in snap]
-    if any(c is None for c in entry):
-        # The tier's own clone declines the row too, and books the reject.
-        stored = manager.store_exact_cache(ids, snap, extra_hash=extra_hash)
-        return len(ids) if stored else 0
+    entry = []
+    for c in snap:
+        cloned = _apc._clone_cache_entry_for_apc(
+            c, min_capacity_tokens=None, eval_targets=pending)
+        if cloned is None:
+            if has_remote:
+                del entry, pending
+                return 0
+            # The tier's own clone declines the row too, and books the reject.
+            stored = manager.store_exact_cache(ids, snap, extra_hash=extra_hash)
+            return len(ids) if stored else 0
+        entry.append(cloned)
     del snap
-    if manager.store_exact_cache(ids, entry, extra_hash=extra_hash,
-                                 materialize=pending):
+    from gmlx.cluster.errors import ClusterCacheMiss
+
+    try:
+        stored = manager.store_exact_cache(
+            ids, entry, extra_hash=extra_hash, materialize=pending
+        )
+    except ClusterCacheMiss:
+        return 0
+    if stored:
         return len(ids)
     return 0

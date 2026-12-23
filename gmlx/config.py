@@ -11,12 +11,13 @@ Shape (see ``docs/config.md`` for the full reference)::
     server:    {host, port, api_key, no_auth, media_urls, cors_origins, model_dirs, budget_gb, max_models, hf_cache, cache, defaults, stt, tts, embeddings, embeddings_mmproj, rerank, systemone, menubar, token_queue_timeout_s, prefill_step_size, dtype, decode_prefill_ratio, prefill_tick_ms, cache_limit_gb, family_defaults, stochastic_mtp, typical_accept, gpu_keepwarm, assistants, assistant_allow_remote}
     profiles:  {<name>: {extends, sampling, load, cache, system}}
     rules:     [{match: <glob>, profile: <name>}]
-    models:    {<id>: {path, profile, family, profiles, mmproj, asr, draft_gguf, adapter, adapters, stream, moe_experts, moe_expert_mass, moe_miss_shed, moe_layer_shed, moe_prestage, stream_fast_disk, tables, speculative, speculative_width_cap, context_copy, typical_accept, rope_scaling, overrides, pin, ttl_s}}
+    models:    {<id>: {path, profile, family, profiles, mmproj, asr, draft_gguf, adapter, adapters, stream, moe_experts, moe_expert_mass, moe_miss_shed, moe_layer_shed, moe_prestage, stream_fast_disk, tables, speculative, speculative_width_cap, context_copy, typical_accept, rope_scaling, cluster, overrides, pin, ttl_s}}
     aliases:   {<name>: <id> | <id>@<profile>}    # friendly name / profile preset
     discover:  [{dir, recursive, pair_mmproj, speculative}]
     talk:      {model, voice, speed, system, language, max_tokens, mode, wake_word, wake_threshold, vad, input_device, output_device, chime, brain, push_to_talk_modifier}
     launch:    {container: {enabled, mount_cwd, mounts, volumes, forward, network, cpus, memory, ssh_agent, env, open_browser, paste_copy_max, clients}}
     assistant: {max_tool_rounds, tool_timeout_s, mcp, memory}   # shared tool-loop assistant
+    cluster:   {enabled, name, port, bind, discover, transport, peers, coordinate, split, optimize, prefill_weight, learn, reserve_gb, timeout_s, forward_timeout_s, load_queue_timeout_s, load_timeout_s, drain_wait_s, rehome_idle_s, push_dir, push_reserve_gb}
     theme:     <name>                             # chat default theme (--theme overrides)
     themes:    {<name>: {<slot>: {bold, dim, italic, underline, fg16, rgb}, extends, code_theme, ptk_toolbar}}
 
@@ -135,7 +136,7 @@ CACHE_DISK_ENV = {
 _TOP_KEYS = frozenset({"server", "profiles", "rules", "models", "aliases",
                        "image_models", "video_models", "discover", "talk",
                        "assistant",
-                       "theme", "themes", "launch"})
+                       "theme", "themes", "launch", "cluster"})
 _SERVER_KEYS = frozenset({"host", "port", "api_key", "no_auth", "media_urls",
                           "cors_origins", "model_dirs",
                           "budget_gb", "max_models", "hf_cache", "cache",
@@ -199,8 +200,8 @@ TEMPLATE_CALL_KEYS = frozenset({
     "tokenizer_kwargs", "sanitize_control_tokens", "return_messages",
     "num_images", "num_audios", "video", "max_pixels", "fps", "audio_token",
     "processor_kwargs", "load_audio_from_video"})
-_MODEL_KEYS = frozenset({"path", "profile", "family", "profiles", "mmproj", "asr",
-                         "draft_gguf", "native_mtp", "adapter", "adapters", "stream",
+_MODEL_KEYS = frozenset({"path", "profile", "family", "profiles", "mmproj", "mmproj_paired",
+                         "asr", "draft_gguf", "native_mtp", "adapter", "adapters", "stream",
                          "cpu_moe",  # deprecated alias for `stream:`
                          "moe_experts", "moe_expert_mass",
                          "moe_miss_shed", "moe_layer_shed", "moe_prestage",
@@ -208,7 +209,7 @@ _MODEL_KEYS = frozenset({"path", "profile", "family", "profiles", "mmproj", "asr
                          "stream_fast_disk", "tables", "speculative",
                          "speculative_width_cap", "context_copy",
                          "typical_accept", "rope_scaling", "overrides", "pin",
-                         "ttl_s"})
+                         "ttl_s", "cluster"})
 _RULE_KEYS = frozenset({"match", "profile"})
 _DISCOVER_KEYS = frozenset({"dir", "recursive", "pair_mmproj", "speculative"})
 _CACHE_KEYS = frozenset(set(CACHE_ENV) | {"disk"})
@@ -224,6 +225,22 @@ _MCP_KEYS = frozenset({"name", "command", "url", "env"})
 _MEMORY_KEYS = frozenset({"enabled", "path", "top_k", "extract",
                           "ttl_days", "max_items"})
 _ASSISTANT_ALIAS_KEYS = frozenset({"model", "memory", "mcp"})
+_CLUSTER_KEYS = frozenset({"enabled", "name", "port", "bind", "discover",
+                           "transport", "peers", "coordinate", "split", "optimize",
+                           "prefill_weight", "learn", "reserve_gb", "timeout_s",
+                           "forward_timeout_s", "load_queue_timeout_s",
+                           "load_timeout_s", "drain_wait_s", "rehome_idle_s",
+                           "push_dir", "push_reserve_gb"})
+_MODEL_CLUSTER_KEYS = frozenset({"split", "nodes", "cuts", "ctx", "width", "optimize",
+                                 "prefill_weight"})
+CLUSTER_SPLITS = ("auto", "never", "always")
+CLUSTER_COORDINATE = ("auto", "never")
+# A paired Mac's own settings under cluster.peers.
+_PEER_KEYS = frozenset({"transport"})
+# What a split's profile times choose its cuts for (gmlx.cluster.placement).
+CLUSTER_OPTIMIZE = ("balanced", "decode", "prefill")
+CLUSTER_TRANSPORTS = ("tcp",)
+CLUSTER_PORT = 8790
 TALK_MODES = ("wake", "vad", "ptt", "text")
 TALK_BRAINS = ("chat", "assistant")
 
@@ -657,6 +674,12 @@ class ModelCfg:
     # `@coding` means for this one model.
     profiles: dict = field(default_factory=dict)
     mmproj: str | None = None
+    # The folder scan or a catalog pull paired the mmproj, not the user.
+    # Written with it to the config as `mmproj_paired: true`.
+    mmproj_paired: bool = False
+    # The config file set the mark (vs the scan setting it in memory), so
+    # --print-config prints it on a Mac with no peer paired too.
+    mmproj_paired_written: bool = field(default=False, compare=False, repr=False)
     # Speech companion GGUF for a model that reads audio through one; False
     # turns off the one discovery would pair.
     asr: str | bool | None = None
@@ -715,6 +738,8 @@ class ModelCfg:
     overrides: dict = field(default_factory=dict)   # {sampling, load, cache, system}
     pin: bool = False
     ttl_s: float | None = None      # None => server default; 0 => never
+    # Split across paired Macs (a ModelClusterCfg). None: cluster.split.
+    cluster: Any = None
 
     def adapter_paths(self) -> tuple:
         """The adapter paths as written, in config order."""
@@ -1130,6 +1155,79 @@ class LaunchCfg:
         return view
 
 
+@dataclass(frozen=True)
+class ModelClusterCfg:
+    """A model's ``cluster:`` setting. ``split`` is auto, never or always,
+    None for ``cluster.split``; ``nodes`` and ``cuts`` pin the placement;
+    ``ctx`` and ``width`` size the KV the plan reserves; ``optimize`` and
+    ``prefill_weight``, None for the ``cluster`` block's, set what the
+    cuts are chosen for."""
+    split: str | None = None
+    # The Macs by name, including this Mac and at least one paired Mac.
+    nodes: tuple = ()
+    cuts: tuple = ()
+    ctx: int | None = None
+    width: int | None = None
+    optimize: str | None = None
+    prefill_weight: float | None = None
+
+    def is_default(self) -> bool:
+        return self == ModelClusterCfg()
+
+
+def effective_cluster(model, server) -> ModelClusterCfg | None:
+    """The cluster setting a model loads under: its own ``cluster`` key
+    over ``cluster.split``. None for a plain ``auto``, so a config without
+    the key keeps the load signature it had before clusters."""
+    import dataclasses
+
+    out = dataclasses.replace(model or ModelClusterCfg(),
+                              split=(model.split if model and model.split else server.split))
+    return None if out == ModelClusterCfg(split="auto") else out
+
+
+@dataclass
+class ClusterCfg:
+    """The top-level ``cluster:`` block (docs/config.md#cluster)."""
+    # None: on when a peer is paired. GMLX_CLUSTER=0 turns it off.
+    enabled: bool | None = None
+    name: str | None = None          # None: the computer name
+    port: int = CLUSTER_PORT
+    # thunderbolt (the Thunderbolt bridge), loopback, an interface name or an
+    # address, never a wildcard. Loopback is always bound beside it.
+    bind: str = "thunderbolt"
+    discover: bool = True
+    transport: str = "tcp"
+    # Each paired Mac's own settings by its name: {"transport": ...}, over
+    # the one above.
+    peers: dict = field(default_factory=dict)
+    # never: this Mac makes no split; it holds layers for the Macs that do.
+    coordinate: str = "auto"
+    split: str = "auto"
+    # What a split's profile times choose its cuts for: balanced, decode or
+    # prefill, and the share of prefill in balanced.
+    optimize: str = "balanced"
+    prefill_weight: float = 0.5
+    # Whether a split saves the times it measured when it closes.
+    learn: bool = True
+    reserve_gb: float = 0.0
+    timeout_s: float = 60.0
+    forward_timeout_s: float = 300.0
+    load_queue_timeout_s: float = 600.0
+    # Most seconds a model load or a file transfer may take in all.
+    load_timeout_s: float = 3600.0
+    drain_wait_s: float = 120.0
+    # Seconds a split model sits idle before it loads whole here once it
+    # fits; 0 keeps it split until it unloads.
+    rehome_idle_s: float = 300.0
+    push_dir: str | None = None      # None: the first server.model_dirs entry
+    push_reserve_gb: float = 20.0
+
+    def transport_for(self, name: str) -> str:
+        """The transport this Mac reaches the paired Mac ``name`` by."""
+        return (self.peers.get(name) or {}).get("transport") or self.transport
+
+
 @dataclass
 class ServerCfg:
     host: str = "127.0.0.1"
@@ -1272,6 +1370,8 @@ class ServerCfg:
     # malformed theme warns in chat instead of failing serve.
     theme: str | None = None
     themes: dict = field(default_factory=dict)
+    # Paired Macs that split a model too big for one of them.
+    cluster: ClusterCfg = field(default_factory=ClusterCfg)
 
 
 @dataclass(frozen=True)
@@ -1363,6 +1463,12 @@ class ResolvedModel:
     # affecting: the rope tables are built at load, and KV made under one
     # scaling is wrong under another.
     rope_scaling: Any = None
+    # ModelCfg.cluster (None = auto). Load-affecting: it decides whether the
+    # model loads whole or as a split, and where the split cuts.
+    cluster: Any = None
+    # The folder scan or a catalog pull paired the mmproj, not the user: a
+    # split under cluster: always drops it rather than refuse the model.
+    mmproj_paired: bool = False
 
     def effective_adapters(self) -> tuple:
         """The adapters the resident entry serving this id carries: the
@@ -1432,6 +1538,7 @@ class ResolvedModel:
             tuple(sorted((k, str(v)) for k, v in self.load.items())),
             tuple(sorted((k, str(v)) for k, v in _flatten_cache(self.cache).items())),
             *((self.rope_scaling,) if self.rope_scaling is not None else ()),
+            *((("cluster", self.cluster),) if self.cluster is not None else ()),
             *(("tables", place) if place != "auto" else ()),
             *(("typical_accept", self.typical_accept)
               if self.typical_accept is not None else ()),
@@ -2279,6 +2386,7 @@ def resolve_model(
         context_copy=model.context_copy,
         typical_accept=model.typical_accept,
         mmproj=resolve_path(model.mmproj, cfg.model_dirs),
+        mmproj_paired=bool(model.mmproj_paired and model.mmproj),
         asr=(resolve_path(model.asr, cfg.model_dirs)
              if isinstance(model.asr, str) else None),
         no_asr=model.asr is False,
@@ -2297,6 +2405,7 @@ def resolve_model(
         stream_fast_disk=model.stream_fast_disk,
         tables=model.tables,
         rope_scaling=model.rope_scaling,
+        cluster=effective_cluster(model.cluster, cfg.cluster),
         pin=bool(model.pin),
         ttl_s=ttl_s,
         profile_name=effective,
@@ -2752,6 +2861,243 @@ def _normalize_rope_scaling(value, where: str = "model"):
     return None if ov.is_empty() else ov
 
 
+def _cluster_split(value, where: str) -> str:
+    if value is False:
+        return "never"
+    if value is True:
+        raise ConfigError(f"{where}: true is ambiguous; write auto or always")
+    split = str(value).strip().lower()
+    if split not in CLUSTER_SPLITS:
+        raise ConfigError(f"{where}: {value!r} is not one of {', '.join(CLUSTER_SPLITS)}")
+    return split
+
+
+def _positive_int(value, where: str) -> int:
+    try:
+        if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+            raise ValueError
+        n = int(value)
+    except (TypeError, ValueError):
+        n = 0
+    if n <= 0:
+        raise ConfigError(f"{where}: expected a whole number above 0, got {value!r}")
+    return n
+
+
+def _normalize_model_cluster(value, where: str = "model"):
+    """A model's ``cluster`` key: auto, never, always, or a mapping of
+    ``split``, ``nodes``, ``cuts``, ``ctx``, ``width``, ``optimize`` and
+    ``prefill_weight``. None when absent.
+    YAML reads ``off`` and ``false`` as False, which means never."""
+    if value is None:
+        return None
+    key = f"{where}.cluster"
+    if value is False:
+        value = "never"
+    elif value is True:
+        raise ConfigError(f"{key}: true is ambiguous; write auto or always")
+    if isinstance(value, str):
+        return ModelClusterCfg(split=_cluster_split(value, key))
+    if not isinstance(value, dict):
+        raise ConfigError(f"{key}: expected auto, never, always or a mapping of "
+                          f"{', '.join(sorted(_MODEL_CLUSTER_KEYS))}, got {value!r}")
+    _warn_unknown_keys(key, value, _MODEL_CLUSTER_KEYS, strict=True)
+    split = value.get("split")
+    split = None if split is None else _cluster_split(split, f"{key}.split")
+    raw_nodes = value.get("nodes")
+    if raw_nodes is None:
+        nodes = ()
+    elif isinstance(raw_nodes, str):
+        if not raw_nodes.strip():
+            raise ConfigError(f"{key}.nodes: expected a list of node names, got {raw_nodes!r}")
+        nodes = [n.strip() for n in raw_nodes.split(",")]
+    elif isinstance(raw_nodes, (list, tuple)):
+        nodes = list(raw_nodes)
+    else:
+        raise ConfigError(f"{key}.nodes: expected a list of node names, got {raw_nodes!r}")
+    if any(not isinstance(n, str) for n in nodes):
+        bad_n = next(n for n in nodes if not isinstance(n, str))
+        raise ConfigError(f"{key}.nodes: {bad_n!r} is not a node name; `gmlx cluster "
+                          "status` lists the names")
+    nodes = tuple(n.strip() for n in nodes)
+    from gmlx.cluster.identity import clean_name
+
+    odd = [n for n in nodes if clean_name(n) != n or not n]
+    if odd:
+        raise ConfigError(f"{key}.nodes: {odd[0]!r} is not a node name; `gmlx cluster "
+                          "status` lists the names")
+    raw_cuts = value.get("cuts")
+    if raw_cuts is None:
+        cuts = ()
+    elif isinstance(raw_cuts, bool):
+        raise ConfigError(f"{key}.cuts: expected a list of layer numbers, got {raw_cuts!r}")
+    elif isinstance(raw_cuts, int):
+        cuts = [raw_cuts]
+    elif isinstance(raw_cuts, str):
+        if not raw_cuts.strip():
+            raise ConfigError(f"{key}.cuts: expected a list of layer numbers, got {raw_cuts!r}")
+        cuts = [c.strip() for c in raw_cuts.split(",")]
+    elif isinstance(raw_cuts, (list, tuple)):
+        cuts = list(raw_cuts)
+    else:
+        raise ConfigError(f"{key}.cuts: expected a list of layer numbers, got {raw_cuts!r}")
+    cuts = tuple(_positive_int(c, f"{key}.cuts") for c in cuts)
+    if any(b <= a for a, b in zip(cuts, cuts[1:])):
+        raise ConfigError(f"{key}.cuts: layer numbers must rise, got {list(cuts)}")
+    if split == "never" and (nodes or cuts):
+        raise ConfigError(f"{key}: nodes and cuts have no effect with split: never")
+    if len(nodes) == 1:
+        raise ConfigError(f"{key}.nodes: a split takes this Mac and at least one "
+                          f"paired Mac, got only {nodes[0]!r}; list two or more, such as "
+                          f"[{nodes[0]}, PEER], or drop nodes")
+    if nodes and cuts and len(cuts) != len(nodes) - 1:
+        raise ConfigError(f"{key}: {len(nodes)} nodes take {len(nodes) - 1} "
+                          f"cut{'' if len(nodes) == 2 else 's'}, got {list(cuts)}")
+    if len(set(nodes)) != len(nodes):
+        raise ConfigError(f"{key}.nodes: a node is named twice in {list(nodes)}")
+    ctx = value.get("ctx")
+    width = value.get("width")
+    optimize = value.get("optimize")
+    weight = value.get("prefill_weight")
+    out = ModelClusterCfg(
+        split=split, nodes=nodes, cuts=cuts,
+        ctx=None if ctx is None else _positive_int(ctx, f"{key}.ctx"),
+        width=None if width is None else _positive_int(width, f"{key}.width"),
+        optimize=None if optimize is None else _cluster_optimize(optimize, f"{key}.optimize"),
+        prefill_weight=None if weight is None else _prefill_weight(weight,
+                                                                   f"{key}.prefill_weight"))
+    return None if out.is_default() else out
+
+
+def _cluster_optimize(value, key: str) -> str:
+    v = str(value).strip().lower()
+    if v not in CLUSTER_OPTIMIZE:
+        raise ConfigError(f"{key}: expected {', '.join(CLUSTER_OPTIMIZE)}, got {value!r}")
+    return v
+
+
+def _prefill_weight(value, key: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not 0 <= float(value) <= 1:
+        raise ConfigError(f"{key}: expected a number from 0 to 1, got {value!r}")
+    return float(value)
+
+
+def _cluster_transport(value, key: str) -> str:
+    transport = str(value).strip().lower()
+    if transport not in CLUSTER_TRANSPORTS:
+        raise ConfigError(f"{key}: {transport!r} is not available; this "
+                          f"release has {', '.join(CLUSTER_TRANSPORTS)}")
+    return transport
+
+
+def _cluster_peers(value) -> dict:
+    """``cluster.peers``: each paired Mac's own settings, by its name."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError(f"cluster.peers: expected a mapping of Mac names to their settings, "
+                          f"such as {{studio: {{transport: tcp}}}}, got {value!r}")
+    from gmlx.cluster.identity import clean_name
+
+    out = {}
+    for name, cfg in value.items():
+        key = f"cluster.peers.{name}"
+        if not isinstance(name, str) or not name or clean_name(name) != name:
+            raise ConfigError(f"{key}: {name!r} is not a Mac's name as `gmlx cluster status` "
+                              f"lists it")
+        if not isinstance(cfg, dict):
+            raise ConfigError(f"{key}: expected a mapping such as {{transport: tcp}}, "
+                              f"got {cfg!r}")
+        _warn_unknown_keys(key, cfg, _PEER_KEYS, strict=True)
+        if cfg.get("transport") is not None:
+            out[name] = {"transport": _cluster_transport(cfg["transport"], f"{key}.transport")}
+    return out
+
+
+def _parse_cluster(raw) -> ClusterCfg:
+    """Parse and validate the top-level ``cluster:`` block."""
+    raw = _section_mapping("cluster", raw)
+    _warn_unknown_keys("cluster", raw, _CLUSTER_KEYS, strict=True)
+    d = ClusterCfg()
+
+    def get(key: str):
+        v = raw.get(key)
+        return getattr(d, key) if v is None else v
+
+    enabled = raw.get("enabled")
+    if enabled is not None and not isinstance(enabled, bool):
+        raise ConfigError(f"cluster.enabled: expected true or false, got {enabled!r}")
+    name = raw.get("name")
+    if name is not None:
+        if not isinstance(name, str):
+            raise ConfigError(f"cluster.name: expected a string, got {name!r}")
+        from gmlx.cluster.identity import clean_name
+
+        if not name or clean_name(name) != name:
+            raise ConfigError(
+                f"cluster.name: {name!r} is not a node name; use lowercase letters, "
+                f"digits and dashes, such as {clean_name(name) or 'studio'!r}")
+    port = _coerce_num("port", get("port"), int, where="cluster")
+    if not 1 <= port <= 65535:
+        raise ConfigError(f"cluster.port: {port} is not a TCP port")
+    raw_bind = get("bind")
+    if not isinstance(raw_bind, str):
+        raise ConfigError(f"cluster.bind: expected a string, got {raw_bind!r}")
+    bind = raw_bind.strip()
+    from gmlx.cluster.discovery import wildcard_refusal
+
+    why = wildcard_refusal(bind)
+    if why is not None:
+        raise ConfigError(why)
+    transport = _cluster_transport(get("transport"), "cluster.transport")
+
+    def num(key: str, *, positive: bool = False) -> float:
+        v = _coerce_num(key, get(key), float, where="cluster")
+        if not math.isfinite(v) or v < 0 or (positive and v == 0):
+            raise ConfigError(f"cluster.{key}: expected a finite number "
+                              f"{'above' if positive else 'of at least'} 0, got {v:g}")
+        return v
+
+    timeout_s = num("timeout_s", positive=True)
+    if raw.get("timeout_s") is not None:
+        from gmlx.cluster.link import CONTINUE_EVERY_S
+
+        # Another Mac shows a long request is alive every CONTINUE_EVERY_S,
+        # so a shorter wait fails every load and every long forward.
+        if timeout_s <= CONTINUE_EVERY_S:
+            raise ConfigError(
+                f"cluster.timeout_s: expected more than {CONTINUE_EVERY_S:g}, the seconds "
+                f"between the progress reports of another Mac, got {timeout_s:g}")
+
+    discover = get("discover")
+    if not isinstance(discover, bool):
+        raise ConfigError(f"cluster.discover: expected true or false, got {discover!r}")
+    learn = get("learn")
+    if not isinstance(learn, bool):
+        raise ConfigError(f"cluster.learn: expected true or false, got {learn!r}")
+    coordinate = str(get("coordinate")).strip().lower()
+    if coordinate not in CLUSTER_COORDINATE:
+        raise ConfigError(f"cluster.coordinate: {get('coordinate')!r} is not one of "
+                          f"{', '.join(CLUSTER_COORDINATE)}")
+    push_dir = raw.get("push_dir")
+    if push_dir is not None and not isinstance(push_dir, str):
+        raise ConfigError(f"cluster.push_dir: expected a string path, got {push_dir!r}")
+    return ClusterCfg(
+        enabled=enabled, name=name, port=port, bind=bind, discover=discover,
+        transport=transport, peers=_cluster_peers(raw.get("peers")), coordinate=coordinate,
+        split=_cluster_split(get("split"), "cluster.split"),
+        optimize=_cluster_optimize(get("optimize"), "cluster.optimize"),
+        prefill_weight=_prefill_weight(get("prefill_weight"), "cluster.prefill_weight"),
+        learn=learn, reserve_gb=num("reserve_gb"), timeout_s=timeout_s,
+        forward_timeout_s=num("forward_timeout_s", positive=True),
+        load_queue_timeout_s=num("load_queue_timeout_s", positive=True),
+        load_timeout_s=num("load_timeout_s", positive=True),
+        drain_wait_s=num("drain_wait_s"), rehome_idle_s=num("rehome_idle_s"),
+        push_dir=push_dir,
+        push_reserve_gb=num("push_reserve_gb"))
+
+
 def _normalize_moe_prestage(value, where: str = "model"):
     """Validate a ``moe_prestage`` targeting mode: "ranked" or "keepers"."""
     if value is None:
@@ -3123,6 +3469,8 @@ def _parse_model(model_id: str, raw: dict) -> ModelCfg:
         family=raw.get("family"),
         profiles=norm_tweaks,
         mmproj=raw.get("mmproj"),
+        mmproj_paired=bool(raw.get("mmproj_paired", False)),
+        mmproj_paired_written=bool(raw.get("mmproj_paired", False)),
         asr=_normalize_asr(raw.get("asr"), f"model {model_id!r}"),
         draft_gguf=raw.get("draft_gguf"),
         native_mtp=bool(raw.get("native_mtp", False)),
@@ -3156,6 +3504,7 @@ def _parse_model(model_id: str, raw: dict) -> ModelCfg:
             raw.get("typical_accept"), f"model {model_id!r}"),
         rope_scaling=_normalize_rope_scaling(
             raw.get("rope_scaling"), f"model {model_id!r}"),
+        cluster=_normalize_model_cluster(raw.get("cluster"), f"model {model_id!r}"),
         overrides=dict(ov),
         pin=bool(raw.get("pin", False)),
         # An explicit `ttl_s: null` means never unload, as it does in
@@ -4263,8 +4612,19 @@ def build_config(doc: dict) -> ServerCfg:
         assistant_allow_remote=bool(srv.get("assistant_allow_remote", False)),
         theme=str(doc["theme"]) if doc.get("theme") else None,
         themes=_section_mapping("themes", doc.get("themes")),
+        cluster=_parse_cluster(doc.get("cluster")),
     )
     cfg.talk.assistant = cfg.assistant   # one shared settings object
+    for mid, m in cfg.models.items():
+        eff = effective_cluster(m.cluster, cfg.cluster)
+        if eff is not None and eff.split == "never" and (eff.nodes or eff.cuts):
+            raise ConfigError(f"model {mid!r}.cluster: nodes and cuts have no effect "
+                              "under cluster.split: never; set split in the model's "
+                              "cluster key")
+        me = cfg.cluster.name
+        if eff is not None and eff.nodes and me and me not in eff.nodes:
+            raise ConfigError(f"model {mid!r}.cluster.nodes: this Mac, "
+                              f"{me!r} (cluster.name), must appear in {list(eff.nodes)}")
     _validate(cfg)
     return cfg
 

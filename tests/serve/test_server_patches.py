@@ -1763,6 +1763,161 @@ def test_a_warmed_model_stays_held_until_its_handler_returns(monkeypatch, reply)
     assert busy_count(pool, "A") == 0
 
 
+def test_a_drain_wait_ends_its_thread_with_its_cancelled_request(monkeypatch):
+    """A client that goes while its warm waits out a drain: the wait's
+    thread ends with the request, not when the drain does."""
+    import threading
+
+    monkeypatch.setattr(sp_flow, "_DRAIN_WAIT_SLICE_S", 0.05, raising=False)
+    gone = threading.Event()
+    before = set(threading.enumerate())
+    mine: list = []
+
+    async def go():
+        task = asyncio.ensure_future(sp_flow._wait_gone(gone))
+        for _ in range(1000):
+            mine[:] = [t for t in threading.enumerate()
+                       if t.name == "gmlx-drain-wait" and t not in before]
+            if mine:
+                break
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    asyncio.run(go())
+    (t,) = mine
+    t.join(10)
+    assert not t.is_alive() and not gone.is_set()
+
+
+def _split_resolver(pool, monkeypatch, drain_first):
+    """The pooled resolver's hold on a split model whose follower's drain
+    marks it: right after the warm's acquire with ``drain_first``. Returns
+    the entries it handed out."""
+    from gmlx.serve.residency import _BusyHold, _active_hold
+
+    got = []
+
+    def pooled_get_cached_model(model_id, *_a, **_k):
+        entry = pool.acquire(model_id, None, "auto")
+        got.append(entry)
+        if drain_first and len(got) == 1:
+            pool.mark_draining(entry)
+        prev = _active_hold.get()
+        if prev is not None:
+            prev.release()
+        _active_hold.set(_BusyHold(pool, entry))
+        return entry.model_cache["model"], None, None
+
+    monkeypatch.setattr(_APP, "get_cached_model", pooled_get_cached_model)
+    return got
+
+
+@pytest.mark.host_gb(64)
+@pytest.mark.parametrize("when", ["after-the-warm", "before-the-warm"])
+def test_a_warm_whose_model_drains_waits_off_the_executor_and_takes_a_fresh_one(
+        monkeypatch, when):
+    """The follower's drain marks the split entry as the warm takes it, or
+    before. The warm lets its hold go, so the coordinator can retire the
+    entry, and waits for the teardown on a thread of its own: a token step
+    on the one default executor worker runs meanwhile. Then it acquires a
+    fresh entry, which the handler's own resolve finds; no row lands on
+    the drained one."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from test_residency import busy_count, make_pool
+
+    from gmlx.serve.residency import _active_hold
+
+    _proxy, pool, teardowns = make_pool(64, {"/split.gguf": 8})
+    got = _split_resolver(pool, monkeypatch, drain_first=when == "after-the-warm")
+    if when == "before-the-warm":
+        old = pool.acquire("/split.gguf", None, "auto")      # a live request
+        pool.mark_draining(old)
+        met = threading.Event()
+        pool._seam = lambda n: met.set() if n == "drained" else None
+    seen = {}
+
+    async def fake_handler(request, http_request):
+        _APP.get_cached_model(request.model)            # the stock resolve
+        seen["entry"] = _active_hold.get()._entry
+        return {"ok": True}
+
+    _register_fake_chat(fake_handler)
+    sp.install_chat_load_offload()
+
+    def warm_waits():
+        if when == "before-the-warm":
+            return met.wait(60)
+        with pool._idle:
+            return pool._idle.wait_for(lambda: got and got[0].busy == 0, 60)
+
+    def retire():
+        if when == "before-the-warm":
+            pool.release(old)
+            return pool.retire_draining(old)
+        return pool.retire_draining(got[0])
+
+    async def serve():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(1))
+        call = asyncio.ensure_future(
+            _chat_endpoint()(_FakeReq(model="/split.gguf"), object()))
+        with ThreadPoolExecutor(1) as side:
+            assert await loop.run_in_executor(side, warm_waits)
+        try:
+            step = await asyncio.wait_for(asyncio.to_thread(lambda: "token"), 30)
+        finally:
+            seen["retired"] = retire()
+        return step, await asyncio.wait_for(call, 60)
+
+    assert asyncio.run(serve()) == ("token", {"ok": True})
+    assert seen["retired"] and teardowns == ["/split.gguf"]
+    # The warms, then the handler's resolve, which finds the last warm's.
+    assert len(got) == (3 if when == "after-the-warm" else 2)
+    assert seen["entry"] is got[-1] is got[-2] and not seen["entry"].draining
+    assert busy_count(pool, "/split.gguf") == 0
+
+
+@pytest.mark.host_gb(64)
+def test_a_resolve_on_the_loop_that_meets_a_drain_is_a_503_and_frees_the_warm(
+        monkeypatch):
+    """The drain lands after the warm and before the handler's own resolve.
+    The resolve on the event loop does not wait: its typed 503 takes the
+    floor Retry-After with no readiness read, and the warm's hold goes with
+    the request, so the coordinator can retire the entry."""
+    from test_residency import busy_count, make_pool
+
+    import gmlx.serve.patches.capacity_routes as cr
+    from gmlx.serve.capacity import DrainDeferred
+    from gmlx.serve.residency import _http_from_load_deferred
+
+    _proxy, pool, _ = make_pool(64, {"/split.gguf": 8})
+    got = _split_resolver(pool, monkeypatch, drain_first=False)
+
+    async def fake_handler(request, http_request):
+        pool.mark_draining(got[0])
+        _APP.get_cached_model(request.model)
+
+    _register_fake_chat(fake_handler)
+    sp.install_chat_load_offload()
+    with pytest.raises(DrainDeferred, match="is draining"):
+        asyncio.run(_chat_endpoint()(_FakeReq(model="/split.gguf"), object()))
+    assert len(got) == 1 and busy_count(pool, "/split.gguf") == 0
+    assert pool.retire_draining(got[0])
+
+    reads = []
+
+    def readiness():
+        reads.append(1)
+        return False, "busy", 30
+    monkeypatch.setattr(cr, "readiness", readiness)
+    err = _http_from_load_deferred("m", DrainDeferred("m is draining"))
+    assert err.status_code == 503 and err.headers["Retry-After"] == "2"
+    assert reads == []
+
+
 def test_warm_and_release_drops_hold(monkeypatch):
     import gmlx.serve.residency as residency
     released = []
@@ -2185,6 +2340,9 @@ def test_unload_409_keeps_the_preload_hold(monkeypatch):
 
         def busy_paths(self):
             return ["/abs/qwen.gguf"]
+
+        def busy_segments(self):
+            return []
 
         resident = True
 

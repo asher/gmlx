@@ -63,8 +63,14 @@ def rig(monkeypatch):
     monkeypatch.setattr(gov, "_headroom_and_ws",
                         lambda margin: (box["head"] - margin * box["ws"],
                                         box["ws"]))
-    # The machine behind the scripted working set, so the ceiling reads it
-    # and not the host.
+    # The machine behind the scripted working set (a 128 GiB Mac with a
+    # raised 120 GB wired limit, giving the 5% margin), so the ceiling reads
+    # it and not the host.
+    import gmlx.serve.capacity as cap
+
+    monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
+    monkeypatch.setattr(cap, "wired_limit_mb",
+                        lambda: int(box["ws"] / (1 << 20)))
     monkeypatch.setattr(gov.mx, "device_info", lambda *a, **k: {
         "max_recommended_working_set_size": box["ws"],
         "memory_size": box["ws"] / 0.875})
@@ -377,6 +383,24 @@ def test_throttle_cache_env_zero_disables_caching(rig, monkeypatch):
     gov._governor_tick(gen)
     assert st.band == gov.YELLOW
     assert rig["cache_limits"] == [0]
+
+
+def test_yellow_at_default_wired_limit_uses_zero_margin(rig, monkeypatch):
+    import gmlx.serve.capacity as cap
+
+    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
+    monkeypatch.setattr(cap, "wired_limit_mb", lambda: 0)
+    gen = FakeGen(rows=2, rate=3.0e9)
+    st = gov._state(gen)
+    st.obs_delta_ema = 1e9
+    # Full 100 GB headroom (0% margin): 100 / 6 = 16.7 > KY=16 stays green.
+    gov._governor_tick(gen)
+    assert st.band == gov.GREEN
+    # 100 / 6.4 = 15.6 <= KY=16 enters yellow and throttles at full ws + untracked.
+    gen._kq_admit_kv_rates["layers.0.k"]["rate"] = 3.2e9
+    gov._governor_tick(gen)
+    assert st.band == gov.YELLOW
+    assert rig["mem_limits"] == [int(120e9 + 50e9)]
 
 
 def test_disarm_leaves_the_limits_a_later_owner_set(rig):
@@ -1416,6 +1440,39 @@ def test_kernel_floor_quarter_floor_reclaims_everything(rig, monkeypatch):
     assert evicted == [1.0]
 
 
+@pytest.mark.parametrize("landed", [True, False], ids=["landed", "no landing"])
+def test_the_kernel_floor_clears_a_landed_drop_before_it_reads(rig, monkeypatch,
+                                                               landed):
+    """No wired cap. A drop of peer bytes landed and its buffers sit in
+    MLX's cache, which reads as wired while a generation holds MLX's wired
+    limit raised: the kernel reads 5 GB not wired, under the rig's 8 GB
+    floor. The tick clears the cache before it reads, reads 11 GB, and the
+    floor rung neither reds nor evicts. With no landing the read comes
+    first, and the rung evicts and clears as it does today."""
+    import gmlx.cluster.memory as cm
+    import gmlx.serve.capacity as capmod
+
+    monkeypatch.setattr(capmod, "cap_applies", lambda: False)
+    monkeypatch.setattr(cm, "_dirty", False)
+    clears: list = []
+
+    def clear():
+        clears.append(rig["kernel"])
+        rig["kernel"] = 11e9
+    monkeypatch.setattr(gov.mx, "clear_cache", clear)
+    evicted: list = []
+    gov.register_cache("apc", lambda: 30e9,
+                       lambda f: (evicted.append(f), 30e9)[1])
+    rig["kernel"] = 5e9
+    if landed:
+        cm.note_landed()
+    gov._governor_tick(FakeGen(rows=2))
+    assert clears == [5e9]
+    assert gov._STATS["kernel_floor_reds"] == (0 if landed else 1)
+    assert (evicted == []) == landed
+    assert gov._STATS["kernel_unwired_bytes"] == int(11e9 if landed else 5e9)
+
+
 def test_governor_stats_samples_the_kernel_live(monkeypatch):
     # /v1/metrics at idle must not show the last decode tick's sample.
     monkeypatch.setitem(gov._STATS, "kernel_unwired_bytes", int(2e9))
@@ -1429,7 +1486,8 @@ def test_governor_stats_samples_the_kernel_live(monkeypatch):
 
 def test_floor_evict_fraction_without_registrants_is_full():
     gov._REG.clear()
-    assert gov._floor_evict_fraction(3.9e9, 4e9) == 1.0
+    assert gov._bytes_fraction(gov._floor_deficit(3.9e9, 4e9),
+                               gov._registered_bytes()) == 1.0
 
 
 def test_kernel_floor_off_never_samples(rig, monkeypatch):

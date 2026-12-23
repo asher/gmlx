@@ -38,7 +38,7 @@ import os
 import time
 import weakref
 from collections import deque
-from typing import NoReturn
+from typing import Callable, NoReturn, TypeAlias
 from types import SimpleNamespace
 
 _log = logging.getLogger(__name__)
@@ -66,11 +66,98 @@ def overcommit() -> bool:
     return os.environ.get("GMLX_OVERCOMMIT", "0") == "1"
 
 
-def margin() -> float:
+RAISED_OUTSIDE_MIN_BYTES = 32e9
+
+
+def wired_limit_mb() -> int:
+    """macOS ``iogpu.wired_limit_mb`` sysctl (0 at default or off Darwin)."""
+    import ctypes
+    import sys
+
+    if sys.platform != "darwin":
+        return 0
     try:
-        return float(os.environ.get("GMLX_GOV_MARGIN", "0.05"))
+        libc = ctypes.CDLL(None)
+        val = ctypes.c_uint64(0)
+        size = ctypes.c_size_t(ctypes.sizeof(val))
+        rc = libc.sysctlbyname(
+            b"iogpu.wired_limit_mb",
+            ctypes.byref(val),
+            ctypes.byref(size),
+            None,
+            0,
+        )
+        if rc != 0:
+            return 0
+        if size.value == 4:
+            return int(ctypes.c_uint32.from_buffer(val).value)
+        return int(val.value)
+    except Exception:
+        return 0
+
+
+def _explicit_margin() -> float | None:
+    if "GMLX_GOV_MARGIN" not in os.environ:
+        return None
+    raw = os.environ.get("GMLX_GOV_MARGIN", "").strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
     except ValueError:
         return 0.05
+
+
+def tight_raised_limit(ws: float | None = None, mem: float | None = None,
+                       wired_mb: int | None = None, *,
+                       hypothetical: bool = False) -> bool:
+    """Whether a raised GPU wired limit leaves under 32 GB of RAM outside it.
+
+    At the macOS default (``iogpu.wired_limit_mb == 0``), or when a raised
+    limit leaves at least 32 GB of RAM outside it, the ceiling is the limit
+    itself with no extra percentage held back. Callers pricing an arbitrary
+    box (``stream.plan.ceiling_for``) pass ``hypothetical=True`` so a ``ws``
+    above Apple's default ratio counts as raised.
+    """
+    from gmlx.device import metal_value
+
+    if mem is None:
+        try:
+            mem = float(metal_value("memory_size"))
+        except Exception:
+            mem = None
+    if hypothetical:
+        if ws is None or mem is None or mem <= 0:
+            return False
+        if ws <= working_set_for_ram(mem) * 1.01:
+            return False
+        return (mem - ws) < RAISED_OUTSIDE_MIN_BYTES
+    if wired_mb is None:
+        wired_mb = wired_limit_mb()
+    if wired_mb <= 0:
+        return False
+    if mem is None or mem <= 0:
+        return True
+    limit_bytes = float(wired_mb) * (1 << 20)
+    if ws is not None:
+        limit_bytes = max(limit_bytes, float(ws))
+    return (mem - limit_bytes) < RAISED_OUTSIDE_MIN_BYTES
+
+
+def margin(ws: float | None = None, mem: float | None = None,
+           wired_mb: int | None = None, *,
+           hypothetical: bool = False) -> float:
+    """Margin fraction taken off the GPU working set.
+
+    Explicit ``GMLX_GOV_MARGIN`` always wins. Otherwise returns 0.0 at the
+    default macOS limit or when a raised limit leaves at least 32 GB of RAM
+    outside, and 0.05 when a raised limit leaves less than 32 GB outside.
+    """
+    explicit = _explicit_margin()
+    if explicit is not None:
+        return explicit
+    return 0.05 if tight_raised_limit(
+        ws, mem, wired_mb, hypothetical=hypothetical) else 0.0
 
 
 def working_set_bytes() -> float | None:
@@ -97,19 +184,19 @@ def reserve_bytes(mem_size: float) -> float:
 def ceiling_bytes(ws: float, m: float | None = None,
                   outside: float = 0.0) -> float:
     """The one ceiling on tracked bytes: Metal's recommended working
-    set less the margin, but never closer to physical RAM than the
-    reserve plus ``outside``, the memory wired outside this process.
-    Metal's recommendation assumes the GPU owns the box; a serve
-    process sharing it with the kernel and the user does not
-    (2026-08-24: WS x 0.95 = 114 GB on a 128 GB box, box panicked).
-    ``outside`` comes off the RAM term only: Apple's stock working set
-    already leaves room for the system, so only a raised one meets it."""
+    set less the margin (0 at default macOS limit or with >= 32 GB outside
+    a raised limit, 5% when a raised limit leaves less than 32 GB outside,
+    or ``GMLX_GOV_MARGIN`` when set), never closer to physical RAM than
+    the reserve plus ``outside``, the memory wired outside this process."""
     from gmlx.device import metal_value
 
-    cap = ws * (1.0 - (margin() if m is None else m))
     try:
         mem = float(metal_value("memory_size"))
     except Exception:
+        mem = None
+    eff_m = margin(ws, mem, wired_mb=wired_limit_mb()) if m is None else m
+    cap = ws * (1.0 - eff_m)
+    if mem is None:
         return cap
     return min(cap, mem - reserve_bytes(mem) - outside)
 
@@ -320,7 +407,8 @@ def working_set_for_ram(ram: float) -> float:
 def ram_budget_bytes(ram: float) -> float:
     """The working budget of a Mac with ``ram`` bytes of RAM: its working
     set less the margin, and never closer to the RAM than the reserve."""
-    return min(working_set_for_ram(ram) * (1.0 - margin()),
+    ws = working_set_for_ram(ram)
+    return min(ws * (1.0 - margin(ws, ram, wired_mb=0)),
                ram - reserve_bytes(ram))
 
 
@@ -354,24 +442,38 @@ def frontier_width(min_ctx: int = _FRONTIER_MIN_CTX) -> int | None:
 
 
 def _transient_bytes(heads: int | None, depth: int, *, decl=None,
-                     kv_fp16: bool = False, rows: int = 1) -> float:
+                     kv_fp16: bool = False, rows: int = 1,
+                     cap: float | None = None,
+                     nax: bool | None = None,
+                     scale_dense_rows: bool = False,
+                     hold_at_cap: bool = True) -> float:
     """The prefill score transient at ``depth`` for ``rows`` prompts that
     prefill together: the declared fused price when the model type has
-    one that applies (``decl``, ``kv_fp16``), else the dense price, which
-    is the same at every width. The declared price is held at the cap, so
-    it never falls with depth and the table's search is sound."""
+    one that applies (``decl``, ``kv_fp16``), else the capped dense price
+    from ``prefill_decay._transient_price``. Only cluster placement passes
+    ``scale_dense_rows=True`` so single-Mac boot tables keep full decode
+    width. ``hold_at_cap`` keeps the price at the cap once reached so
+    binary searches stay monotonic; callers comparing against runtime
+    pass ``hold_at_cap=False``. Optional ``cap`` and ``nax`` override this
+    Mac's body cap and NAX check when pricing a peer node."""
     from gmlx.commands.tool_preflight import _SCORE_CHUNK
-    from gmlx.gen.prefill_decay import declared_transient_bytes
+    from gmlx.gen.prefill_decay import (_transient_price,
+                                        declared_transient_bytes)
 
     if not heads:
         return 0.0
+    kw: dict = {"hold_at_cap": hold_at_cap}
+    if nax is not None:
+        kw["nax"] = nax
     declared = declared_transient_bytes(
-        decl, heads, kv_fp16, depth, rows, None, _SCORE_CHUNK,
-        hold_at_cap=True)
+        decl, heads, kv_fp16, depth, rows, cap, _SCORE_CHUNK, **kw)
     if declared is not None:
         return declared
-    step = min(_SCORE_CHUNK, max(1, depth))
-    return heads * step * (depth + step) * 2.0
+    if depth <= 0:
+        return 0.0
+    factor = max(1, int(rows)) if scale_dense_rows else 1
+    return (_transient_price(None, int(depth), int(heads), _SCORE_CHUNK,
+                             cap=cap, hold_at_cap=hold_at_cap) * factor)
 
 
 def _kvarn_boot_pricing(geometry, e, raw, cfg, mtp):
@@ -521,11 +623,13 @@ def _affine_bpe_vector(geometry, e, raw):
 
 
 def derive_table(gguf_path: str, weight_bytes: float | None = None,
-                 env: dict | None = None) -> dict | None:
+                 env: dict | None = None, kv_costs=None) -> dict | None:
     """The capacity table for serving ``gguf_path`` on this box, or None
     when the header or the device cannot be read (callers keep stock
     behavior then). ``env`` is the model's residency env window; its kv
-    params reprice the quantized layers."""
+    params reprice the quantized layers. ``kv_costs`` replaces the
+    header's KV cost entries: a split model's coordinator holds the KV of
+    its own layers alone."""
     from gmlx.device import metal_info
 
     from .mem_preflight import prompt_kv_bytes, span_tokens
@@ -541,6 +645,8 @@ def derive_table(gguf_path: str, weight_bytes: float | None = None,
         if not (priced and ws):
             return None
         cfg, costs, heads, kv_fp16 = priced
+        if kv_costs is not None:
+            costs = [(w, float(bpt)) for w, bpt in kv_costs]
         from gmlx.gen.prefill_decay import transient_declaration
 
         decl = transient_declaration(cfg)
@@ -642,7 +748,15 @@ def boot_costs(gguf_path: str | None, env: dict | None = None, *,
     if not (cfg and costs):
         return None
     heads = _get(_lm_config(model), "num_attention_heads")
-    heads = heads if isinstance(heads, int) and heads > 0 else None
+    if isinstance(heads, (list, tuple)):
+        heads = max(
+            (int(h) for h in heads
+             if isinstance(h, int) and not isinstance(h, bool) and h > 0),
+            default=None,
+        )
+    else:
+        heads = (heads if isinstance(heads, int) and not isinstance(heads, bool)
+                 and heads > 0 else None)
     return cfg, costs, heads, kv_fp16
 
 
@@ -1121,7 +1235,42 @@ class LoadDeferred(RuntimeError):
     """The load gate's retryable refusal: the weights would fit this box,
     but not next to what is resident and pinned or busy right now. A
     ``RuntimeError`` so every existing handler still sees a load failure;
-    the chat pre-warm turns it into a typed 503 with ``Retry-After``."""
+    the chat pre-warm turns it into a typed 503 with ``Retry-After``.
+    ``short_bytes`` is what the measured room was short by, where a
+    measure refused."""
+
+    short_bytes: float | None = None
+
+
+class DrainDeferred(LoadDeferred):
+    """A request's resolve on the event loop met its model draining for a
+    load on another Mac it is split across. Its 503 takes the floor
+    ``Retry-After``: the readiness read would hold the loop."""
+
+
+# Bytes already let go of and not yet freed, which a measure reads as
+# free: a number, or a callable the measure reads after its memory read.
+Freeing: TypeAlias = "float | Callable[[], float]"
+
+
+def freeing_now(freeing) -> float:
+    """``freeing``, a number or a callable read now, as bytes. A measure
+    reads it after it reads memory: bytes that free in between are no
+    longer in it, so no byte reads as free twice."""
+    v = freeing() if callable(freeing) else freeing
+    return max(0.0, float(v or 0.0))
+
+
+def over_budget(weight_bytes: float) -> float | None:
+    """The working budget ``weight_bytes`` exceed, which the load gate
+    refuses outright whatever is resident, or None: they fit it, it
+    cannot be read, or GMLX_OVERCOMMIT=1 skips the gate."""
+    if overcommit() or weight_bytes <= 0:
+        return None
+    budget = working_budget_bytes()
+    if budget is None or weight_bytes <= budget:
+        return None
+    return float(budget)
 
 
 def preload_gate(weight_bytes: float, model_id: str, *,
@@ -1129,7 +1278,9 @@ def preload_gate(weight_bytes: float, model_id: str, *,
                  reserved_bytes: float = 0.0,
                  reserved_ram_bytes: float = 0.0,
                  ram_floor_bytes: float = 0.0,
-                 quiet: bool = False) -> None:
+                 quiet: bool = False,
+                 freeing_bytes: Freeing = 0.0, ask: bool = False,
+                 reclaim: bool = True) -> None:
     """The same headroom check a request takes, at model load and swap:
     a build whose weights cannot fit the measured free working set (the
     pool has already evicted what it may) refuses with numbers instead
@@ -1145,7 +1296,15 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     kernel gate holds both back from the memory not wired.
     ``image`` names the bytes as an image model's weights and the memory
     of one image at its default size. ``quiet`` defers without the log
-    line, for a caller that asks whether a build fits."""
+    line, for a caller that asks whether a build fits. ``freeing_bytes``
+    are bytes already let go of and not yet freed, which both measures
+    read as free, after each memory read (``freeing_now``). ``ask``
+    measures for a question before a load, which changes nothing: the
+    kept buffers and the memory the residency keep-alive holds read as
+    held, and the memory not wired is read once, with no wait for it to
+    settle. ``reclaim`` False drops no table another model holds in
+    memory: the load defers where it would drop one, and a question
+    reads those tables as held."""
     if overcommit() or weight_bytes <= 0:
         return
     if image:
@@ -1164,18 +1323,21 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     from .idle_release import before_load_gate
     from .residency_keepalive import yield_for_load
 
-    # Buffers GMLX_SPEC_KEEP_BUFFERS holds read as used below; the load is
-    # measured without them, as it is with the lever off.
-    before_load_gate()
-    # The memory the residency keep-alive holds wired reads as used by the
-    # kernel gate; the load waits until it has lapsed.
-    yield_for_load()
+    if not ask:
+        # Buffers GMLX_SPEC_KEEP_BUFFERS holds read as used below; the
+        # load is measured without them, as it is with the lever off.
+        before_load_gate()
+        # The memory the residency keep-alive holds wired reads as used
+        # by the kernel gate; the load waits until it has lapsed.
+        yield_for_load()
     engaged = cap_applies()
     budget = working_budget_bytes()
     ws = working_set_bytes()
 
     def measure():
         head = headroom_bytes()
+        if head is not None:
+            head += freeing_now(freeing_bytes)
         if (not engaged and head is not None and budget is not None
                 and ws is not None):
             # headroom_bytes() is measured against Metal's full
@@ -1198,20 +1360,27 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     head = measure()
     if head is not None and weight_bytes > head and dropping():
         # A table a reclaim asked for without waiting is still in memory
-        # until its worker's next step: the load short of it waits.
-        await_dropping()
-        head = measure()
+        # until its worker's next step: the load short of it waits, and a
+        # question reads it as freed.
+        if ask:
+            head += dropping()
+        else:
+            await_dropping()
+            head = measure()
     kept = (f" less the {reserved_bytes / GB:.1f} GB ring and KV room a "
             "resident streamed model keeps"
             if reserved_bytes > 0 else "")
+    # The refusal over_budget names, whatever is resident.
     if budget is not None and weight_bytes > budget:
         lower = (", or RAM less the reserve and the memory wired outside "
                  "the server when lower" if engaged else "")
+        m = margin(ws)
+        limit_desc = (f"working set x {1 - m:.2f}{lower}" if m > 0
+                      else f"working set{lower}")
         raise RuntimeError(
             f"model does not fit: {model_id} {what} "
             f"{weight_bytes / GB:.1f} GB exceed this box's working "
-            f"budget {budget / GB:.1f} GB (working set x "
-            f"{1 - margin():.2f}{lower}). GMLX_OVERCOMMIT=1 "
+            f"budget {budget / GB:.1f} GB ({limit_desc}). GMLX_OVERCOMMIT=1 "
             f"overrides; {fix}")
     if head is not None and weight_bytes > head:
         _defer(
@@ -1219,7 +1388,30 @@ def preload_gate(weight_bytes: float, model_id: str, *,
             f"{weight_bytes / GB:.1f} GB exceed the measured free "
             f"working set {head / GB:.1f} GB{kept} (resident models are "
             f"pinned or busy). Retry when a slot frees, or "
-            f"GMLX_OVERCOMMIT=1 overrides.", quiet=quiet)
+            f"GMLX_OVERCOMMIT=1 overrides.", quiet=quiet,
+            short=weight_bytes - head)
+    if ask:
+        if not reclaim and head is not None:
+            # The headroom counts the held tables as room, which a load
+            # that drops none never gets: the question reads them as
+            # held, as that load's check below does.
+            held = reclaimable_bytes()
+            if held and weight_bytes > head - held:
+                _defer(f"model load deferred: {model_id} {what} "
+                       f"{weight_bytes / GB:.1f} GB need room a lookup "
+                       "table another model holds in memory takes.",
+                       quiet=quiet, short=weight_bytes - (head - held))
+        # A question takes nothing and waits for nothing: the tables a
+        # reclaim would drop, and those it asked for, read as freed, as
+        # the load drops them before it judges the memory not wired.
+        _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
+                     ram_floor_bytes, streaming=streaming, quiet=quiet,
+                     freeing_bytes=lambda: (freeing_now(freeing_bytes)
+                                            + (reclaimable_bytes()
+                                               if reclaim else 0)
+                                            + dropping()),
+                     settle=False)
+        return
     # The headroom counts the tables held in memory as room: the load
     # takes it only once they are dropped. One that left since the read
     # is freed room.
@@ -1227,7 +1419,7 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     held = tables.nbytes
     if held and head is not None and weight_bytes > head - held:
         want = int(weight_bytes - (head - held))
-        if tables.freed() < want:
+        if reclaim and tables.freed() < want:
             reclaim_held_tables(want - tables.freed())
         if tables.freed() < want:
             _defer(f"model load deferred: {model_id} {what} "
@@ -1242,44 +1434,59 @@ def preload_gate(weight_bytes: float, model_id: str, *,
         try:
             _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
                          ram_floor_bytes, streaming=streaming, quiet=True,
-                         settle=False)
+                         freeing_bytes=freeing_bytes, settle=False)
             return
         except LoadDeferred:
-            reclaim_held_tables(reclaimable_bytes(early=True), early=True)
+            if reclaim:
+                reclaim_held_tables(reclaimable_bytes(early=True),
+                                    early=True)
             await_dropping(early=True)
     tables = Held()
     try:
         _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
                      ram_floor_bytes, streaming=streaming,
-                     quiet=quiet or bool(tables.nbytes))
+                     quiet=quiet or (reclaim and bool(tables.nbytes)),
+                     freeing_bytes=freeing_bytes)
     except LoadDeferred:
         # The memory not wired holds the tables: drop them, and judge
         # again.
-        if not (reclaim_held_tables(reclaimable_bytes())
+        if not ((reclaim and reclaim_held_tables(reclaimable_bytes()))
                 or tables.freed()):
             raise
         _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
-                     ram_floor_bytes, streaming=streaming, quiet=quiet)
+                     ram_floor_bytes, streaming=streaming, quiet=quiet,
+                     freeing_bytes=freeing_bytes)
 
 
 _DEFER_WARN_S = 10.0
 _defer_warned_at = 0.0
 
 
-def _defer(msg: str, *, quiet: bool = False) -> NoReturn:
+def _defer(msg: str, *, quiet: bool = False,
+           short: float | None = None) -> NoReturn:
     """Log and raise a LoadDeferred. The 503 body reaches only the client,
     so without this line a refusing gate leaves no server-side trace at
     all (2026-08-26: two bench arms deferred for their whole 240 s startup
     window with an empty log). Rate-limited so a client retry loop cannot
-    flood. ``quiet`` raises without the line."""
+    flood. ``quiet`` raises without the line; ``short`` is the measured
+    room's shortfall (``LoadDeferred.short_bytes``)."""
+    err = LoadDeferred(msg)
+    err.short_bytes = short
+    if not quiet:
+        say_deferred(err)
+    raise err
+
+
+def say_deferred(err: LoadDeferred) -> None:
+    """The line of a deferral raised quiet, for a caller that logs only
+    the last of several reads; rate limited with every other."""
     global _defer_warned_at
     import time
 
     now = time.monotonic()
-    if not quiet and now - _defer_warned_at >= _DEFER_WARN_S:
+    if now - _defer_warned_at >= _DEFER_WARN_S:
         _defer_warned_at = now
-        _log.warning("[capacity] %s", msg)
-    raise LoadDeferred(msg)
+        _log.warning("[capacity] %s", err)
 
 
 _SETTLE_S = 3.0          # how long a short load waits for memory on its way
@@ -1319,7 +1526,7 @@ def _kernel_gate(weight_bytes: float, model_id: str,
                  reserved_bytes: float = 0.0,
                  floor_bytes: float = 0.0, *,
                  streaming: bool = False, quiet: bool = False,
-                 settle: bool = True) -> None:
+                 freeing_bytes: Freeing = 0.0, settle: bool = True) -> None:
     """The kernel's side of the same question: MLX accounting cannot see
     other processes' pages (2026-08-25: another process's wired memory
     let an 81 GB load through and Metal OOM'd). The weights wire once
@@ -1332,9 +1539,15 @@ def _kernel_gate(weight_bytes: float, model_id: str,
     keeps (``preload_gate``), held back too, and ``floor_bytes`` the host
     floor its arena leaves free. Both floors are free RAM kept for the
     system, so the larger one applies. ``streaming`` marks a load whose
-    every-token weights are mlocked. ``settle`` False judges the memory
-    once, without waiting for it to rise (``_settle_unwired``)."""
+    every-token weights are mlocked. ``freeing_bytes`` read as unwired,
+    after each sample. Each sample clears MLX's cache first when a take of
+    peer bytes landed since the last clear, cap or not: while a generation
+    holds MLX's wired limit raised, the cache reads as wired
+    (``gmlx.cluster.memory.clear_if_dirty``). ``settle`` False judges the
+    memory once, without waiting for it to rise (``_settle_unwired``)."""
     try:
+        from gmlx.cluster import memory as cluster_memory
+
         from .governor import armed_kernel_floor_bytes
         from .kernel_vm import unwired_bytes
 
@@ -1342,7 +1555,11 @@ def _kernel_gate(weight_bytes: float, model_id: str,
                     float(floor_bytes))
         if floor <= 0 and reserved_bytes <= 0:
             return
-        free = unwired_bytes()
+        def sample():
+            cluster_memory.clear_if_dirty()
+            v = unwired_bytes()
+            return None if v is None else v + freeing_now(freeing_bytes)
+        free = sample()
     except Exception:
         return
     need = float(weight_bytes)
@@ -1350,7 +1567,7 @@ def _kernel_gate(weight_bytes: float, model_id: str,
     if need <= 0 or free is None or need <= free - hold:
         return
     if settle:
-        free = _settle_unwired(unwired_bytes, free, need + hold)
+        free = _settle_unwired(sample, free, need + hold)
     if free is None or need <= free - hold:
         return
     kept = (f" and the {reserved_bytes / GB:.1f} GB of KV room, ring and "
@@ -1362,16 +1579,18 @@ def _kernel_gate(weight_bytes: float, model_id: str,
         f"exceed the {free / GB:.1f} GB of memory not wired less the "
         f"{floor / GB:.1f} GB floor{kept} (other processes hold the rest "
         f"wired). Retry when memory frees, or GMLX_OVERCOMMIT=1 "
-        f"overrides.", quiet=quiet)
+        f"overrides.", quiet=quiet, short=need - (free - hold))
 
 
 def install_boot_table(gguf_path: str, weight_bytes: float | None,
-                       model_id: str, env: dict | None = None) -> dict | None:
+                       model_id: str, env: dict | None = None,
+                       kv_costs=None) -> dict | None:
     """Derive, log, install, and gate the capacity table after a build.
     Raises with the numbers when the configuration cannot fit at width
-    1 (unless GMLX_OVERCOMMIT=1, which logs that it is armed)."""
+    1 (unless GMLX_OVERCOMMIT=1, which logs that it is armed).
+    ``kv_costs`` as for :func:`derive_table`."""
     global _TABLE
-    t = derive_table(gguf_path, weight_bytes, env=env)
+    t = derive_table(gguf_path, weight_bytes, env=env, kv_costs=kv_costs)
     if t is None:
         _log.info("[capacity] no table for %s (header or device "
                   "unreadable); stock behavior kept", model_id)

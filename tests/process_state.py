@@ -6,8 +6,9 @@ run, ``gmlx serve`` exports its settings, ``--stream-cpu`` lifts the MLX
 command buffer caps, the umbrella replaces ``warnings.formatwarning``, and
 library entry points set the MLX default device, seed the RNG, set the
 memory, cache and wired limits and the mlx-kquant command buffer caps,
-global and the test thread's own, and rebind ``mx.set_wired_limit``. The
-caps come back with the test thread's phase and caps in
+global and the test thread's own, and rebind ``mx.set_wired_limit``,
+over the recorder of the limit MLX holds, which goes on at session start.
+The caps come back with the test thread's phase and caps in
 ``gmlx.serve.cb_phase``, since a flip to the caps a thread already holds
 sets nothing, with its record of the CLI's caps lift, and with the
 threads it counts in their decode phase, which set a prefill's caps.
@@ -30,7 +31,8 @@ serve governor saved when it armed its throttle, the cache limit the
 server noted for the prefill decay, the table stream's latch and its
 declared installs, the reading of the memory wired outside the process
 that the first load takes for the wired cap, the MLX memory limit the
-cap replaced, and the prefill decay's weight registries (untracked and
+cap replaced, the wired limit its recorder last saw reach MLX, and the
+prefill decay's weight registries (untracked and
 streamed bytes, their owners, the open build credits), which a build
 leaves keyed to a model the next test never holds. A governor state
 that outlives the test goes back to the saved limits it held when the
@@ -178,6 +180,11 @@ def start_session() -> None:
         fn = getattr(mx, name)
         _setters[name] = fn
         setattr(mx, name, _record(name, fn))
+    # The recorder of each wired limit that reaches MLX goes on under
+    # ``mx.set_wired_limit`` at its module's import, as in a server, so
+    # every capture holds it: a first import inside a test would hand back
+    # the setter from before it, and the limit would read as never raised.
+    importlib.import_module("gmlx.stream.wired_limit")
     _setters["seed"] = mx.random.seed
     mx.random.seed = _record_seed(mx.random.seed)
     # Held here, since a test may stand a stub in for mlx_kquant.
@@ -346,7 +353,7 @@ def _wired_limit():
 _DECAY_REGISTRIES = ("_UNTRACKED_WEIGHTS", "_UNTRACKED_OWNERS",
                      "_STREAMED_TRACKED", "_STREAMED_CAP", "_BUILD_CREDIT")
 _WIRED_LIMIT_FIELDS = {"_CAP_MEMORY_LIMIT": None, "_CLAMP_LOGGED": False,
-                       "_ANNOUNCE": False}
+                       "_ANNOUNCE": False, "_LIMIT_NOW": 0}
 
 
 # A governor state's throttle fields: the limits it saved and the ones it

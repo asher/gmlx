@@ -581,11 +581,11 @@ SIZE_HINT = "Try a smaller size or a shorter clip"
      "the encode and the denoise", ENCODER_HINT),
     (24, False, "512x512x22", "this bench", "the encode", ENCODER_HINT),
     # The shape with the larger peak has the smaller decode.
-    (32, True, "1024x768x192,1344x768x56", "the 1024x768x192 shape",
+    (30, True, "1024x768x192,1344x768x56", "the 1024x768x192 shape",
      "the denoise", SIZE_HINT),
-    (32, True, "1344x768x56,1024x768x192", "the 1024x768x192 shape",
+    (30, True, "1344x768x56,1024x768x192", "the 1024x768x192 shape",
      "the denoise", SIZE_HINT),
-    (32, True, "960x768x209,768x768x124", "the 960x768x209 shape",
+    (30, True, "960x768x209,768x768x124", "the 960x768x209 shape",
      "the denoise", SIZE_HINT),
 ])
 def test_the_largest_phases_name_the_refused_shape(
