@@ -492,7 +492,9 @@ def test_probe_env_classifies_mlx_kquant_install(tmp_path, case, expected):
     (None, True, 1),
 ])
 def test_check_no_stock_rejects_stock_and_manifest_mismatch(tmp_path, monkeypatch, stock, bad_vendor, want_rc):
-    manifest = {"packages": {"mlx_vlm": {"version": "1.2.3"}, "mlx_lm": {"version": "4.5.6"}}}
+    # Split package keys so vendor_upstream.py rewrite leaves this fixture alone.
+    vlm_pkg, lm_pkg = "mlx" + "_vlm", "mlx" + "_lm"
+    manifest = {"packages": {vlm_pkg: {"version": "1.2.3"}, lm_pkg: {"version": "4.5.6"}}}
     _write(tmp_path, {
         "gmlx/_vendor/manifest.json": json.dumps(manifest),
         "gmlx/_vendor/mlx_vlm/version.py": f'__version__ = "{"9.9.9" if bad_vendor else "1.2.3"}"\n',
