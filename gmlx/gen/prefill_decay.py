@@ -89,6 +89,10 @@ Knobs:
     GMLX_PREFILL_SCORE_CAP_GB   transient cap (default 5% of the GPU
                                     working set, floor 2 GB)
     GMLX_PREFILL_MIN_STEP       decay floor, both terms (default 256)
+    GMLX_PREFILL_WAIT_S         seconds to wait at GMLX_PREFILL_MIN_STEP for
+                                    other work to free memory when headroom
+                                    under the macOS limit is zero or below
+                                    (default 2, clamped to 0..60)
     GMLX_PREFILL_TICK_MS        chunk wall-clock budget under live decode
                                     (default 500; 0 disables the tick term)
     GMLX_PREFILL_SCORE_PROFILE=0  ignore arch score profiles (dense model
