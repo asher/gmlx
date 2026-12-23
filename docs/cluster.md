@@ -191,13 +191,13 @@ These GGUF architectures split: `deepseek2`, `deepseek4`, `deepseek41`,
 `glm4`, `glm4moe`, `glm5-next`, `glm5next`, `gpt-oss`, `granite`,
 `granitehybrid`, `hunyuan-moe`, `hy_v3`, `hy_v4`, `hy_v4_flash`,
 `hyv4`, `kimi-k3`, `lfm3`, `llama`, `minimax-m2`, `minimax-m3`,
-`mistral3`, `nemotron_h_moe`, `phi3`, `qwen2`, `qwen2moe`, `qwen3`,
-`qwen3moe`, `qwen35`, `qwen35moe`, `qwen3next`, `qwen3vl`,
+`mistral3`, `nemochonk`, `nemotron_h_moe`, `phi3`, `qwen2`, `qwen2moe`,
+`qwen3`, `qwen3moe`, `qwen35`, `qwen35moe`, `qwen3next`, `qwen3vl`,
 `qwen3vlmoe`, `seed_oss` and `smollm3`.
 
 - Mixtral (`llama` with an expert count) and LFM3 decision models do
-  not split. DeepSeek-V4, DeepSeek-V4.1, Hy4 and Hy4-flash split text
-  only.
+  not split. DeepSeek-V4, DeepSeek-V4.1, Hy4, Hy4-flash and NemoChonk
+  split text only.
 - DeepSeek-V4.1 cuts only at layers publishing compressed KV (Flash: 2,
   8, 14 or 20 from 0). Gemma 4 E2B cuts at 1 to 13 and E4B at 1 to 22.
 - Vision splits cover Qwen3-VL, Qwen3-Omni (with audio), Kimi K2.5,

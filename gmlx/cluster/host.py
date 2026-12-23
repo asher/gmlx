@@ -1605,6 +1605,8 @@ def _prepare_clone(caches) -> None:
         release_ring(c)
         if hasattr(c, "__dict__"):
             release(c)
+        if getattr(c, "_tail_own", None) is not None:
+            c._tail_own = None
         if getattr(c, "_slots", None) is not None and callable(getattr(c, "_unpool", None)):
             c._unpool()
             eval_cache(c)
@@ -1893,6 +1895,9 @@ def _kv_width(adapter, model) -> int:
 
     def num(name):
         v = _config_value(trunk, model, name)
+        if isinstance(v, (list, tuple)):
+            vals = [x for x in v if isinstance(x, int) and not isinstance(x, bool) and x > 0]
+            return max(vals) if vals else 0
         return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
 
     heads = num("num_key_value_heads") or num("num_attention_heads")

@@ -1607,6 +1607,330 @@ class _DeepseekV41Loop(_WideLoop):
         return mod.Model.make_cache(owner)[start:end]
 
 
+_NEMOCHONK_HEAD = ("output_norm.*", "output.weight", "hc_head_read.weight")
+_NEMOCHONK_DTYPES = (mx.float32, mx.float16, mx.bfloat16)
+_NEMOCHONK_DTYPE_CODE = {dt: i for i, dt in enumerate(_NEMOCHONK_DTYPES)}
+
+
+class _NemochonkLoop(_WideLoop):
+    """3-stream fp32 wide residual over Gated DeltaProduct recurrent layers
+    and NoPE Sparse MQA layers. No state crosses between layers outside the
+    residual streams, so every cut is legal and the coordinator may hold any
+    contiguous segment. Segments infer ``act_dtype`` from their live layers
+    (including the ``_act_dtype`` tag set by ``cast_fp32_norm_outputs`` under
+    ``GMLX_NORM_DTYPE=fp32``); only when the embedding disagrees does
+    ``act_dtype`` travel as a scalar int32 carry."""
+
+    def kind(self, trunk, i):
+        return SSM if trunk.args.is_recurrent(i) else FULL
+
+    def hidden_dims(self, owner) -> tuple[int, int | None]:
+        from .contract import _config_value
+
+        trunk = self.trunk_of(owner)
+        width = _config_value(trunk, owner, "hidden_size")
+        streams = _config_value(trunk, owner, "hyper_connection_count")
+        if not isinstance(width, int) or not isinstance(streams, int):
+            raise ClusterRefusal(
+                f"the config of {type(owner).__name__} gives no hidden "
+                "width and stream count"
+            )
+        return width, streams
+
+    def hop_wire(self, owner, value_bytes: int):
+        from .contract import HopWire
+
+        width, streams = self.hidden_dims(owner)
+        # NemoChonk carries its 3-stream residual in float32 across cuts.
+        wire = HopWire(each=width * (streams or 1) * 4)
+        return self.carry_wire(self.trunk_of(owner), wire, 4)
+
+    def head_modules(self, owner):
+        trunk = self.trunk_of(owner)
+        extra = [(trunk, "hc_head_read")] if "hc_head_read" in trunk else []
+        return [(trunk, "embed_tokens"), (trunk, "norm"), *extra, (owner, "lm_head")]
+
+    def carry_ranges(self, trunk, *, rows, cols, keys, batch):
+        from .hop import CarryRange
+
+        return {"act_dtype": CarryRange(0, len(_NEMOCHONK_DTYPES), ((),))}
+
+    @staticmethod
+    def _layer_act_dtype(trunk):
+        live = next(
+            (lyr for lyr in trunk.layers if hasattr(lyr, "self_attn")),
+            None,
+        )
+        if live is not None:
+            norm = getattr(live, "input_layernorm", None)
+            norm_dt = getattr(norm, "_act_dtype", None)
+            if isinstance(norm_dt, mx.Dtype) and norm_dt in (mx.bfloat16, mx.float16):
+                return norm_dt
+            for cand in (
+                getattr(live.self_attn.q_proj, "weight", None),
+                getattr(norm, "weight", None),
+            ):
+                if cand is not None and cand.dtype in (mx.bfloat16, mx.float16):
+                    return cand.dtype
+        else:
+            norm = getattr(trunk, "norm", None)
+            norm_dt = getattr(norm, "_act_dtype", None)
+            if isinstance(norm_dt, mx.Dtype) and norm_dt in (mx.bfloat16, mx.float16):
+                return norm_dt
+            nw = getattr(norm, "weight", None)
+            if nw is not None and nw.dtype in (mx.bfloat16, mx.float16):
+                return nw.dtype
+        return mx.float32
+
+    @classmethod
+    def _act_dtype(cls, trunk, h_dtype):
+        if h_dtype != mx.float32:
+            return h_dtype
+        return cls._layer_act_dtype(trunk)
+
+    @staticmethod
+    def _decode_act_dtype(carry, start: int, end: int):
+        dt_arr = carry.get("act_dtype")
+        if dt_arr is None:
+            raise ClusterProtocolError(
+                f"a NemoChonk forward for layers {start}-{end} requires act_dtype"
+            )
+        if dt_arr.dtype != mx.int32 or tuple(dt_arr.shape) != ():
+            raise ClusterProtocolError(
+                f"a NemoChonk forward carries act_dtype of shape "
+                f"{tuple(dt_arr.shape)} and dtype {dt_arr.dtype}, expected () int32"
+            )
+        dt_code = int(dt_arr.item())
+        if not 0 <= dt_code < len(_NEMOCHONK_DTYPES):
+            raise ClusterProtocolError(
+                f"a NemoChonk forward carries act_dtype code {dt_code}"
+            )
+        return _NEMOCHONK_DTYPES[dt_code]
+
+    def begin(self, trunk, inputs, cache, kw):
+        if kw.get("ssm_verify_sink") is not None:
+            raise ValueError("a split NemoChonk trunk keeps no recurrent verify states")
+        if kw.get("capture_layers") is not None:
+            raise ValueError("a split NemoChonk trunk captures no layer outputs")
+        if kw.get("tree_parents") is not None or kw.get("tree_anc_mask") is not None:
+            raise ValueError("a split NemoChonk trunk runs no tree verify")
+        tap_mode = kw.get("capture_tap_mode", "block_readout")
+        if tap_mode not in ("block_readout", "wide_residual_readout"):
+            raise ValueError(
+                f"nemochonk unsupported capture_tap_mode {tap_mode!r}; "
+                "expected 'block_readout' or 'wide_residual_readout'"
+            )
+        emb = kw.get("input_embeddings")
+        h = trunk.embed_tokens(inputs) if emb is None else emb
+        act_dtype = self._act_dtype(trunk, h.dtype)
+        default_dt = self._layer_act_dtype(trunk)
+        carry: dict = {}
+        if act_dtype != default_dt:
+            code = _NEMOCHONK_DTYPE_CODE.get(act_dtype)
+            if code is None:
+                raise ClusterProtocolError(
+                    f"a split NemoChonk trunk does not support activation dtype {act_dtype}"
+                )
+            carry["act_dtype"] = mx.array(code, dtype=mx.int32)
+        mod = trunk_module(trunk, self.trunk_classes)
+        streams = mod.hc_init(h)
+        wide = mx.contiguous(mx.stack(streams, axis=2))
+        return wide, carry
+
+    def local_aux(self, trunk, h, cache_seg, start, end, carry):
+        mod = trunk_module(trunk, self.trunk_classes)
+        first: dict = {}
+        for i, c in zip(range(start, end), segment_caches(cache_seg, start, end)):
+            first.setdefault(self.kind(trunk, i), c)
+        h0 = h[:, :, 0, :]
+        aux = {}
+        if SSM in first:
+            aux[SSM] = mod.create_ssm_mask(h0, first[SSM])
+        if FULL in first:
+            aux[FULL] = mod.create_attention_mask(h0, first[FULL])
+        return aux
+
+    def layers(self, trunk, h, cache_seg, start, end, aux, carry):
+        if h.dtype != mx.float32:
+            raise ClusterProtocolError(
+                f"a NemoChonk forward expects float32 hidden streams, got {h.dtype}"
+            )
+        act_dtype = (
+            self._decode_act_dtype(carry, start, end)
+            if "act_dtype" in carry
+            else self._layer_act_dtype(trunk)
+        )
+        mod = trunk_module(trunk, self.trunk_classes)
+        caches = segment_caches(cache_seg, start, end)
+        tr = trunk.training
+        l0 = trunk.layers[start]
+        if start == 0:
+            h0 = h[:, :, 0, :]
+            if l0.has_moe:
+                streams, attn_in, shortcut = mod.hc_init_read2_norm(
+                    h0,
+                    l0.hc.attn_read,
+                    l0.input_layernorm,
+                    l0.hc.moe_read,
+                    l0.pre_exp_norm,
+                    act_dtype,
+                    training=tr,
+                )
+            else:
+                streams, attn_in = mod.hc_init_read_norm(
+                    h0, l0.hc.attn_read, l0.input_layernorm, act_dtype, training=tr
+                )
+                shortcut = None
+        else:
+            streams = (h[:, :, 0, :], h[:, :, 1, :], h[:, :, 2, :])
+            if l0.has_moe:
+                attn_in, shortcut = mod.hc_read2_norm(
+                    streams,
+                    l0.hc.attn_read,
+                    l0.input_layernorm,
+                    l0.hc.moe_read,
+                    l0.pre_exp_norm,
+                    act_dtype,
+                    training=tr,
+                )
+            else:
+                attn_in = mod.hc_read_norm(
+                    streams, l0.hc.attn_read, l0.input_layernorm, act_dtype, training=tr
+                )
+                shortcut = None
+
+        for i, c in zip(range(start, end), caches):
+            layer = trunk.layers[i]
+            m = aux[SSM if layer.is_recurrent else FULL]
+            prep_routed = None
+            if (
+                layer.has_moe
+                and not tr
+                and shortcut is not None
+                and hasattr(layer.mlp, "_prepare_routed")
+            ):
+                prep_routed = layer.mlp._prepare_routed(shortcut)
+            attn_out = layer.self_attn(attn_in, mask=m, cache=c)
+
+            if not layer.has_ffn:
+                mix_w = layer.hc.attn_mix
+                write_w = layer.hc.attn_write
+                upd1, upd2 = attn_out, None
+            else:
+                streams, ffn_in = mod.hc_write_read_norm(
+                    streams,
+                    layer.hc.attn_mix,
+                    layer.hc.attn_write,
+                    attn_out,
+                    layer.hc.ffn_read,
+                    layer.post_attention_layernorm,
+                    act_dtype,
+                    training=tr,
+                )
+                if prep_routed is not None:
+                    upd1, upd2 = layer.mlp._call_parts_prepared(ffn_in, *prep_routed)
+                elif layer.has_moe and hasattr(layer.mlp, "_call_parts"):
+                    upd1, upd2 = layer.mlp._call_parts(ffn_in, shortcut)
+                elif layer.has_moe:
+                    upd1, upd2 = layer.mlp(ffn_in, shortcut), None
+                else:
+                    upd1, upd2 = layer.mlp(ffn_in), None
+                mix_w = layer.hc.ffn_mix
+                write_w = layer.hc.ffn_write
+
+            if i + 1 < end:
+                nxt = trunk.layers[i + 1]
+                if nxt.has_moe:
+                    if upd2 is not None:
+                        streams, attn_in, shortcut = mod.hc_write2_read2_norm(
+                            streams,
+                            mix_w,
+                            write_w,
+                            upd1,
+                            upd2,
+                            nxt.hc.attn_read,
+                            nxt.input_layernorm,
+                            nxt.hc.moe_read,
+                            nxt.pre_exp_norm,
+                            act_dtype,
+                            training=tr,
+                        )
+                    else:
+                        streams, attn_in, shortcut = mod.hc_write_read2_norm(
+                            streams,
+                            mix_w,
+                            write_w,
+                            upd1,
+                            nxt.hc.attn_read,
+                            nxt.input_layernorm,
+                            nxt.hc.moe_read,
+                            nxt.pre_exp_norm,
+                            act_dtype,
+                            training=tr,
+                        )
+                else:
+                    if upd2 is not None:
+                        streams, attn_in = mod.hc_write2_read_norm(
+                            streams,
+                            mix_w,
+                            write_w,
+                            upd1,
+                            upd2,
+                            nxt.hc.attn_read,
+                            nxt.input_layernorm,
+                            act_dtype,
+                            training=tr,
+                        )
+                    else:
+                        streams, attn_in = mod.hc_write_read_norm(
+                            streams,
+                            mix_w,
+                            write_w,
+                            upd1,
+                            nxt.hc.attn_read,
+                            nxt.input_layernorm,
+                            act_dtype,
+                            training=tr,
+                        )
+                    shortcut = None
+            else:
+                if upd2 is not None:
+                    if upd1.dtype != upd2.dtype:
+                        from gmlx.models.nemochonk.hc_kernels import _write2_op
+
+                        streams = _write2_op(*streams, mix_w, write_w, upd1, upd2)
+                    else:
+                        upd = upd1.astype(mx.float32) + upd2.astype(mx.float32)
+                        streams = mod.hc_write(streams, mix_w, write_w, upd, training=tr)
+                else:
+                    streams = mod.hc_write(streams, mix_w, write_w, upd1, training=tr)
+        return mx.contiguous(mx.stack(streams, axis=2)), {}
+
+    def end(self, trunk, h, carry, kw):
+        if h.dtype != mx.float32:
+            raise ClusterProtocolError(
+                f"a NemoChonk end expects float32 hidden streams, got {h.dtype}"
+            )
+        act_dtype = (
+            self._decode_act_dtype(carry, len(trunk.layers), len(trunk.layers))
+            if "act_dtype" in carry
+            else self._layer_act_dtype(trunk)
+        )
+        mod = trunk_module(trunk, self.trunk_classes)
+        streams = (h[:, :, 0, :], h[:, :, 1, :], h[:, :, 2, :])
+        return mod.hc_read_norm(
+            streams, trunk.hc_head_read, trunk.norm, act_dtype, training=trunk.training
+        )
+
+    def layer_cache(self, owner, trunk, i):
+        from gmlx.cache.kv_cache import ArraysCache
+        from gmlx.models.nemochonk.cache import NemochonkAttnCache
+
+        if self.kind(trunk, i) == SSM:
+            return ArraysCache(size=2, pooled=True)
+        return NemochonkAttnCache()
+
+
 def _own_slots(row_ids, engrams):
     """``row_ids`` [B, L, slots, cols] at the slots of ``engrams`` alone,
     and each slot's place among them."""
@@ -1629,6 +1953,9 @@ def _wide() -> dict:
                                          carry=("input_ids", "pre_mix", "engram_ids",
                                                 "engram_mask"),
                                          settings=_ds41_settings),
+        "nemochonk": _NemochonkLoop("nemochonk.model.NemochonkModel",
+                                    carry=("act_dtype",),
+                                    head_tensors=_NEMOCHONK_HEAD),
     }
 
 
@@ -1710,7 +2037,6 @@ UNSUPPORTED: dict[str, str] = {
     "k2_horizon": _UNREAD,
     "granite_switch": _UNREAD,
     "glm_moe_dsa": _UNREAD,
-    "nemochonk": _UNREAD,
     # Llama-architecture GGUFs with an expert count (config synthesis).
     "mixtral": _UNREAD,
     "diffusion_gemma": "a block-diffusion encoder-decoder, not a causal layer stack",

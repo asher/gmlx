@@ -186,6 +186,17 @@ CONFIGS = {
                          engram_multipliers=[3, 5, 7, 11, 13, 17, 19, 23],
                          engram_primes=[7] * 12, engram_offsets=[0, 7, 14, 21, 28, 35] * 2,
                          engram_token_map=[(i * 7) % 11 for i in range(64)]),
+    # GDP+dense, GDP+MoE, Sparse MQA (no FFN, matching NemoChonk Nano; top_k=4
+    # triggers sparse on 7-tok prompt and dense on 3-tok prompt), GDP+MoE;
+    # 3-stream fp32 wide residual.
+    "nemochonk": _cfg("nemochonk", num_key_value_heads=[0, 0, 1, 0], head_dim=8,
+                      v_head_dim=8, intermediate_size=[64, 0, 0, 0],
+                      moe_intermediate_size=[0, 16, 0, 16], moe_latent_size=16,
+                      num_experts=4, num_experts_per_tok=2, num_shared_experts=1,
+                      indexer_n_heads=2, indexer_head_dim=8, indexer_top_k=4,
+                      ssm_n_group=2, ssm_state_size=8, ssm_time_step_rank=2,
+                      ssm_inner_size=16, ssm_householder_count=3, ssm_conv_kernel=4,
+                      hyper_connection_count=3),
 }
 
 # Gemma 4 E2B and E4B shaped: 35 layers whose last 20 share KV, a full
@@ -201,9 +212,9 @@ GEMMA4_SHAPES = {
 F32 = {"deepseek_v3", "ernie4_5_moe", "glm4_moe", "gpt_oss", "hunyuan", "minimax",
        "minimax_m3", "qwen3_moe", "qwen2_moe", "hy_v3", "qwen3_5_moe", "qwen3_next",
        "granitemoehybrid", "nemotron_h", "deepseek_v4", "hy_v4", "hy_v4_flash", "glm5_next",
-       "deepseek_v41", "kimi_k3"}
+       "deepseek_v41", "kimi_k3", "nemochonk"}
 # The families whose residual is several streams.
-WIDE = {"deepseek_v4", "hy_v4", "hy_v4_flash", "glm5_next", "deepseek_v41"}
+WIDE = {"deepseek_v4", "hy_v4", "hy_v4_flash", "glm5_next", "deepseek_v41", "nemochonk"}
 # Families whose hyper-connection, routing or residual-score tables start
 # at zero: random values make every stream, expert and banked layer differ.
 ZEROS = WIDE | {"kimi_k3"}
@@ -218,6 +229,8 @@ def _fill_zeros(model):
     for k, v in tree_flatten(model.parameters()):
         if v.dtype == mx.float32 and not mx.any(v).item():
             v = mx.random.normal(v.shape) * 0.02
+        elif v.dtype == mx.float32 and (".hc." in k or k.endswith("hc_head_read")):
+            v = v + mx.random.normal(v.shape) * 0.05
         elif k.endswith("tid2eid"):
             v = mx.random.randint(0, 4, v.shape).astype(v.dtype)
         new.append((k, v))

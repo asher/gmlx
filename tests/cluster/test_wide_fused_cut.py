@@ -165,3 +165,49 @@ def test_deepseek_v41_wide_prefill_chains_fused_handoff_within_segments(monkeypa
     assert mx.array_equal(want_e, got_e)
     assert all((i, True, True) in seen_calls for i in (3, 4, 5))
     assert kernels.count("_hc_expand_lag_front_wide_kernel") == 9
+
+
+@pytest.mark.parametrize("layer0_moe", [False, True], ids=["dense0", "moe0"])
+def test_nemochonk_metal_hc_jit_split_matches_unsplit(layer0_moe, monkeypatch):
+    """On Metal with D=256 and bfloat16 activations (fp32 HC/router pins),
+    NemoChonk runs its fused Metal HC JIT kernels across every sublayer and
+    layer boundary. Splitting at any cut (single or multi-cut, dense or MoE
+    layer 0) matches the unsplit model bit for bit, caches included."""
+    from gmlx.models.nemochonk import hc_kernels
+
+    cfg = {
+        **tiny_families.CONFIGS["nemochonk"],
+        "hidden_size": 256,
+        "intermediate_size": [0, 64, 0, 0] if layer0_moe else [64, 0, 0, 0],
+        "moe_intermediate_size": [16, 0, 0, 16] if layer0_moe else [0, 16, 0, 16],
+    }
+    monkeypatch.setitem(tiny_families.CONFIGS, "nemochonk", cfg)
+    ref = _served(tiny_families.build("nemochonk"))
+
+    def copy(r, _mt):
+        model, _ = build_model(cfg)
+        model.load_weights(tree_flatten(r.parameters()))
+        model.eval()
+        mx.eval(model.parameters())
+        return model
+
+    monkeypatch.setattr(conformance, "copy", copy)
+    adapter = contract.adapter_for("nemochonk")
+    trunk = adapter.trunk_of(ref)
+    assert hc_kernels._jit_ok(mx.zeros((1, 1, 256), mx.float32), mx.bfloat16)
+
+    seen_ops: list[str] = []
+    orig_reduce = hc_kernels._run_reduce
+
+    def spy_reduce(name, *a, **kw):
+        seen_ops.append(name)
+        return orig_reduce(name, *a, **kw)
+
+    monkeypatch.setattr(hc_kernels, "_run_reduce", spy_reduce)
+    spec = adapter.spec(trunk)
+    for cuts in conformance._plans(spec):
+        seen_ops.clear()
+        conformance._check_split(ref, adapter, "nemochonk", cuts, spec.n_layers, batch=False)
+        assert ("init_read2" if layer0_moe else "init_read1") in seen_ops
+        assert "read1" in seen_ops or "read2" in seen_ops
+    conformance._check_split(ref, adapter, "nemochonk", (spec.cuts[0],), spec.n_layers, batch=True)

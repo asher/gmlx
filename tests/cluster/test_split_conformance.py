@@ -39,11 +39,12 @@ P3 = [14, 27, 4, 55, 9]
 # them (MERGED). HY4-Flash's rows decode in one batch, each at its own
 # position (FLASH_CUTS).
 BATCHED = sorted(set(CONFIGS) - {"minimax_m3"} - WIDE)
-MERGED = ["deepseek_v4", "deepseek_v41", "glm5_next", "hy_v4", "minimax_m3"]
+MERGED = ["deepseek_v4", "deepseek_v41", "glm5_next", "hy_v4", "minimax_m3",
+          "nemochonk"]
 # Families whose merged rows decode on a cache per row (BatchHyV4KVCache,
-# BatchMSAKVCache), each with its own mask and key picks: a segment may
-# open on such a layer, so they run at every cut.
-ROWS = ["hy_v4", "minimax_m3"]
+# BatchMSAKVCache, BatchNemochonkAttnCache), each with its own mask and key
+# picks: a segment may open on such a layer, so they run at every cut.
+ROWS = ["hy_v4", "minimax_m3", "nemochonk"]
 # Families whose trunk takes keep_last itself and whose adapter cuts the
 # columns in the trunk's own order.
 TRUNK_ORDER = frozenset({"gemma4_text"})
@@ -225,6 +226,8 @@ _WIRE_AT_2 = {
                               out_before=(0, 16, -16, 0), back_layer=(0, 0, 0, -16)),
     # A planned prefill chunk also sends the next chunk's row ids.
     "hy_v4_flash": contract.HopWire(each=32 * 4 * 2, out_each=8 * 8 + 1, out_planned=8 * 8),
+    # 3-stream fp32 wide residual crosses cuts at 4 bytes per value regardless of act_dtype.
+    "nemochonk": contract.HopWire(each=32 * 3 * 4),
 }
 
 
@@ -615,7 +618,7 @@ def _wide_join_as_whole(env):
 
 # Splits whose layers with no batch form (pooled, MSA) all sit on the
 # follower: the coordinator's own layers hold none.
-POOLS_THERE = [("deepseek_v4", 1), ("glm5_next", 1), ("minimax_m3", 1)]
+POOLS_THERE = [("deepseek_v4", 1), ("glm5_next", 1), ("minimax_m3", 1), ("nemochonk", 1)]
 
 
 @pytest.mark.parametrize("fam,cut", POOLS_THERE, ids=[f"{f}-cut{c}" for f, c in POOLS_THERE])
@@ -789,7 +792,8 @@ def test_a_prefix_copy_of_a_segment_of_recurrent_layers_only_restores_as_the_who
 # masks, collapse weights and engram row ids crossing the link as carry.
 RESTORED = [("llama", 2), ("ministral3", 2), ("gemma3_text", 2), ("gpt_oss", 2),
             ("deepseek_v4", 1), ("deepseek_v4", 2), ("glm5_next", 2), ("hy_v4", 1),
-            ("hy_v4", 2), ("hy_v4_flash", 2), ("deepseek_v41", 2), ("deepseek_v41", 4)]
+            ("hy_v4", 2), ("hy_v4_flash", 2), ("deepseek_v41", 2), ("deepseek_v41", 4),
+            ("nemochonk", 1), ("nemochonk", 2)]
 
 
 @pytest.mark.parametrize("fam,cut", RESTORED, ids=[f"{f}-cut{c}" for f, c in RESTORED])
@@ -863,7 +867,8 @@ def test_a_follower_refuses_a_hidden_state_of_another_width(fam):
     host = _follower(fam)
     try:
         host.load()
-        width, streams = CONFIGS[fam]["hidden_size"], CONFIGS[fam].get("hc_mult")
+        width = CONFIGS[fam]["hidden_size"]
+        streams = CONFIGS[fam].get("hc_mult") or CONFIGS[fam].get("hyper_connection_count")
         shape = (1, 2, width + 1) if streams is None else (1, 2, streams, width + 1)
         h = protocol.Tensor.from_mx(mx.zeros(shape, mx.float32), protocol.ROLE_HIDDEN)
         with pytest.raises(SegmentOpError) as e:

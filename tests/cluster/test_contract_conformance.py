@@ -220,6 +220,19 @@ def _check_split(ref, adapter, model_type, cuts, n, batch):
     if batch and model_type not in WIDE:
         want_caches = [_to_batch(c) for c in want_caches]
         got_caches = [_to_batch(c) for c in got_caches]
+    elif batch and model_type == "nemochonk":
+        from gmlx.models.nemochonk.cache import BatchNemochonkAttnCache, NemochonkAttnCache
+
+        want_caches = [
+            BatchNemochonkAttnCache([NemochonkAttnCache(), NemochonkAttnCache()])
+            if isinstance(c, NemochonkAttnCache) else c
+            for c in want_caches
+        ]
+        got_caches = [
+            BatchNemochonkAttnCache([NemochonkAttnCache(), NemochonkAttnCache()])
+            if isinstance(c, NemochonkAttnCache) else c
+            for c in got_caches
+        ]
 
     want = _drive(base, want_caches, batch)
     _install(adapter, owners, bounds)
@@ -881,3 +894,152 @@ def test_a_planned_chunk_with_no_prefill_step_is_priced_on_its_own_tokens():
     plan_rows_ahead reads None: the price is the chunk's, not an error."""
     wire = contract.HopWire(out_planned=3)
     assert wire.sent_planned(5, None) == 15 and wire.sent_planned(5, 8) == 24
+
+
+def test_a_split_nemochonk_keeps_hc_head_read_on_the_coordinator():
+    """Only the coordinator holds hc_head_read.weight, and hop_wire prices
+    the 3-stream residual in float32 regardless of activation dtype."""
+    mt = "nemochonk"
+    adapter = contract.adapter_for(mt)
+    ref = build(mt)
+    spec = adapter.spec(adapter.trunk_of(ref))
+    assert spec.cuts == (1, 2, 3)
+    assert spec.hidden_rank == 4
+    assert adapter.hidden_dims(ref) == (32, 3)
+    assert adapter.hop_wire(ref, 2).each == 32 * 3 * 4
+    tail = copy(ref, mt)
+    adapter.prune(tail, Segment(spec.cuts[0], spec.n_layers, spec.n_layers))
+    assert isinstance(adapter.trunk_of(tail).hc_head_read, PrunedModule)
+    seg = Segment.of(spec, spec.cuts[0], spec.n_layers)
+    assert not seg.holds("hc_head_read.weight")
+    assert Segment.of(spec, 0, spec.cuts[0]).holds("hc_head_read.weight")
+
+
+def test_a_split_nemochonk_refuses_unsupported_kwargs_and_bad_carry():
+    """Unsupported trunk kwargs raise ValueError in begin; malformed
+    act_dtype carry or non-float32 stream tensors raise ClusterProtocolError."""
+    from gmlx.cluster.errors import ClusterProtocolError
+
+    mt = "nemochonk"
+    adapter = contract.adapter_for(mt)
+    ref = build(mt)
+    trunk = adapter.trunk_of(ref)
+    ids = mx.array([[1, 2]])
+    for kw, msg in [
+        ({"ssm_verify_sink": []}, "recurrent verify"),
+        ({"capture_layers": (0,)}, "captures no layer outputs"),
+        ({"tree_parents": mx.array([-1, 0], mx.int32)}, "tree verify"),
+        ({"tree_anc_mask": mx.ones((1, 1, 2, 2), mx.bool_)}, "tree verify"),
+        ({"capture_tap_mode": "bogus"}, "unsupported capture_tap_mode"),
+    ]:
+        with pytest.raises(ValueError, match=msg):
+            adapter.begin(trunk, ids, None, kw)
+    h_f32 = mx.zeros((1, 2, 3, 32), mx.float32)
+    h_bf16 = mx.zeros((1, 2, 3, 32), mx.bfloat16)
+    aux = adapter.local_aux(trunk, h_f32, None, 1, 2, {})
+    with pytest.raises(ClusterProtocolError, match="float32"):
+        adapter.layers(trunk, h_bf16, None, 1, 2, aux,
+                       {"act_dtype": mx.array(0, mx.int32)})
+    for bad_carry in [
+        {"act_dtype": mx.array([0], mx.int32)},
+        {"act_dtype": mx.array(0, mx.int64)},
+        {"act_dtype": mx.array(9, mx.int32)},
+    ]:
+        with pytest.raises(ClusterProtocolError, match="act_dtype"):
+            adapter.layers(trunk, h_f32, None, 1, 2, aux, bad_carry)
+    with pytest.raises(ClusterProtocolError, match="float32"):
+        adapter.end(trunk, h_bf16, {}, {})
+
+
+def test_a_nemochonk_split_carries_act_dtype_when_embeddings_differ_and_recovers_fp32_norm_tag(
+        monkeypatch):
+    """Normally act_dtype is inferred on each segment with zero carry,
+    including quantized followers with GMLX_NORM_DTYPE=fp32 via the _act_dtype
+    tag set by cast_fp32_norm_outputs; when input_embeddings differs, act_dtype
+    travels as carry so follower layers and end match unsplit bit for bit."""
+    from gmlx.cluster.host import _kv_width
+    from gmlx.load.loader import cast_fp32_norm_outputs
+    from gmlx.models.nemochonk.model import _sparse_prefill_half_precision
+
+    mt = "nemochonk"
+    # Dense-only so bf16 runs on both CPU and GPU without GatherMM dtype limits.
+    dense_cfg = {
+        **CONFIGS[mt],
+        "intermediate_size": [64, 64, 0, 64],
+        "moe_intermediate_size": [0, 0, 0, 0],
+    }
+    monkeypatch.setitem(CONFIGS, mt, dense_cfg)
+    ref = build(mt)
+    adapter = contract.adapter_for(mt)
+    trunk = adapter.trunk_of(ref)
+    spec = adapter.spec(trunk)
+    # Per-layer num_key_value_heads=[0, 0, 1, 0] gives kv_width=1*8, not 4*8.
+    assert _kv_width(adapter, ref) == 8
+    # Normal fp32 forward sends no carry.
+    _, carry_plain = adapter.begin(trunk, mx.array(PROMPT[:1]), None, {})
+    assert carry_plain == {}
+    # input_embeddings in bfloat16 on a float32 model emits act_dtype carry
+    # and matches unsplit bit for bit.
+    emb_bf16 = trunk.embed_tokens(mx.array(PROMPT[:1])).astype(mx.bfloat16)
+    _, carry_emb = adapter.begin(trunk, None, None, {"input_embeddings": emb_bf16})
+    assert set(carry_emb) == {"act_dtype"}
+    want = copy(ref, mt)(None, input_embeddings=emb_bf16)
+    owners, bounds, _ = _segments(ref, adapter, mt, (2,), spec.n_layers)
+    _install(adapter, owners, bounds)
+    got = owners[0](None, input_embeddings=emb_bf16)
+    assert got.dtype == want.dtype and mx.array_equal(got, want)
+
+    # Pruned quantized follower (uint8 q_proj weights, fp32 norms):
+    # - loaded at fp32 (no _act_dtype tag): _layer_act_dtype is fp32 and
+    #   _sparse_prefill_half_precision returns False.
+    # - loaded at bf16 with GMLX_NORM_DTYPE=fp32 (cast_fp32_norm_outputs tags
+    #   _act_dtype=bfloat16): _layer_act_dtype recovers bfloat16 with zero carry
+    #   and _sparse_prefill_half_precision returns True.
+    tail = copy(ref, mt)
+    adapter.prune(tail, Segment(2, spec.n_layers, spec.n_layers))
+    tail_trunk = adapter.trunk_of(tail)
+    for i in range(2, spec.n_layers):
+        attn = tail_trunk.layers[i].self_attn
+        for pname in ("q_proj", "k_proj", "v_proj"):
+            proj = getattr(attn, pname)
+            proj.weight = mx.zeros((1, 1), dtype=mx.uint8)
+        idx = getattr(attn, "indexer", None)
+        if idx is not None:
+            idx.wq_b.weight = mx.zeros((1, 1), dtype=mx.uint8)
+            idx.wk.weight = mx.zeros((1, 1), dtype=mx.uint8)
+    assert adapter._layer_act_dtype(tail_trunk) == mx.float32
+    assert _sparse_prefill_half_precision(tail, None) is False
+    assert cast_fp32_norm_outputs(tail, mx.bfloat16) > 0
+    assert adapter._layer_act_dtype(tail_trunk) == mx.bfloat16
+    assert _sparse_prefill_half_precision(tail, None) is True
+
+
+def test_nemochonk_prepare_clone_drops_tail_ownership_and_clones_single_row_batch():
+    """host._prepare_clone clears NemochonkAttnCache._tail_own (also inside
+    BatchNemochonkAttnCache), and a 1-row BatchNemochonkAttnCache clones via
+    APC after filter."""
+    from gmlx._vendor.mlx_vlm.apc import _clone_prompt_cache_for_apc
+    from gmlx.cluster.host import _prepare_clone, _row_join_layer
+    from gmlx.models.nemochonk.cache import BatchNemochonkAttnCache, NemochonkAttnCache
+
+    c0 = NemochonkAttnCache()
+    c1 = NemochonkAttnCache()
+    assert _row_join_layer(c0) is True
+    for c in (c0, c1):
+        k = mx.ones((1, 1, 4, 8), mx.float32)
+        v = mx.ones((1, 1, 4, 8), mx.float32)
+        ik = mx.ones((1, 4, 8), mx.float32)
+        c.append(k, v, ik)
+        c.append(mx.ones((1, 1, 1, 8), mx.float32),
+                 mx.ones((1, 1, 1, 8), mx.float32),
+                 mx.ones((1, 1, 8), mx.float32))
+        assert c._tail_own is not None
+    batch = BatchNemochonkAttnCache.merge([c0, c1])
+    _prepare_clone([batch])
+    assert all(r._tail_own is None for r in batch.rows)
+    assert not batch.is_single_row()
+    batch.filter(mx.array([0], mx.int32))
+    assert batch.is_single_row()
+    cloned = _clone_prompt_cache_for_apc([batch])
+    assert cloned is not None and isinstance(cloned[0], NemochonkAttnCache)
+    assert cloned[0].offset == 5

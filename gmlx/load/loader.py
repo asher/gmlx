@@ -1185,7 +1185,8 @@ def cast_fp32_norm_outputs(model, act_dtype) -> int:
                 return _base.__call__(self, x, *a, **k).astype(out)
 
             sub = type(cls.__name__, (cls,), {"__call__": __call__,
-                                              "OUTPUT_IN_INPUT_DTYPE": True})
+                                              "OUTPUT_IN_INPUT_DTYPE": True,
+                                              "_act_dtype": act_dtype})
             _NORM_OUT_CLASSES[(cls, act_dtype)] = sub
         m.__class__ = sub  # pyright: ignore[reportAttributeAccessIssue]
         n += 1
