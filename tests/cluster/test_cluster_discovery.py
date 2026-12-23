@@ -215,10 +215,14 @@ def test_an_advert_ends_with_a_ctrl_backslash_to_its_terminal(tmp_path):
     fake = _stand_in(tmp_path)
     # A terminal's process has SIGQUIT at its default; a pytest started in
     # the background by a shell that is not interactive has it ignored.
-    code = ("import signal, sys, time\nsignal.signal(signal.SIGQUIT, signal.SIG_DFL)\n"
+    # Confirm advertise leaves SIG_DFL intact, then exit via os._exit on
+    # SIGQUIT so cleanup is skipped without triggering a macOS crash report.
+    code = ("import os, signal, sys, time\nsignal.signal(signal.SIGQUIT, signal.SIG_DFL)\n"
             "from gmlx.cluster import discovery\n"
             f"discovery.DNS_SD = {str(fake)!r}\n"
             "a = discovery.advertise('studio', 8790, 'bridge0', {'pairing': '1'})\n"
+            "assert signal.getsignal(signal.SIGQUIT) == signal.SIG_DFL\n"
+            "signal.signal(signal.SIGQUIT, lambda *_: os._exit(128 + signal.SIGQUIT))\n"
             "print('up', flush=True)\ntime.sleep(600)\n")
     proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
                             start_new_session=True)
@@ -228,6 +232,7 @@ def test_an_advert_ends_with_a_ctrl_backslash_to_its_terminal(tmp_path):
         pid, _ = _pid_of(tmp_path)
         os.killpg(proc.pid, signal.SIGQUIT)
         proc.wait(30)
+        assert proc.returncode == 128 + signal.SIGQUIT
         gone = _gone(pid)
         assert gone, "the advert outlived its process"
     finally:
