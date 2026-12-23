@@ -105,9 +105,9 @@ These pages are the starting points:
   context with rope scaling.
 - [LoRA adapters](lora.md): Training an adapter, serving several on one
   base model and mixing them per request.
-- [Reinforcement learning](rl.md): Dr.GRPO, GRPO, and DAPO LoRA
-  post-training over a frozen resident GGUF model, with a smoke run and
-  troubleshooting guide.
+- [Reinforcement learning](rl.md): Training a LoRA adapter with a
+  verifier (Dr.GRPO, GRPO, DAPO), with a smoke run and troubleshooting
+  guide.
 - [Preference optimization and SFT continuation](rl-preference.md):
   Offline and online DPO and SimPO, and continuing from a `gmlx train`
   adapter with `--init-adapter`.

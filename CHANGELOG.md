@@ -20,17 +20,15 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   after `cluster.rehome_idle_s` (300 s) idle once it fits again.
 - Experimental cluster placement: either Mac can coordinate any allowed
   layer range, and `cluster.ctx` is a target when weights fit.
-- `gmlx rl` and `gmlx.tune.rl.train_rl` run Dr.GRPO, GRPO, and DAPO LoRA
-  training on resident GGUFs with memory preflight, Python and subprocess
-  verifiers, checkpoints, and eval.
+- `gmlx rl` and `gmlx.tune.rl.train_rl` run Dr.GRPO, GRPO, DAPO, DPO, and
+  SimPO LoRA training on resident GGUFs with memory preflight, Python and
+  subprocess verifiers, `--init-adapter` continuation with mixed-rank
+  export, non-unit rollout `--temperature`, checkpoints, and eval.
 - Tree-DFlash2 best-first candidate tree verification speeds up NemoChonk
   DFlash 2 drafting on supporting GPUs, including wide residual readout taps
   for Flash-422B drafters.
 - Opt-in rolling suffix context copy reuses repeated runs from both the prompt
   and generated output on MTP and Tree-DFlash2 decoding.
-- `gmlx rl` adds `--init-adapter` continuation from SFT LoRAs with
-  mixed-rank export, offline and online DPO and SimPO, and non-unit rollout
-  `--temperature`.
 
 ### Changed
 

@@ -129,11 +129,14 @@ if enabled and at least one step finished).
 
 Per-item errors follow `--on-reward-error`:
 
-- `abort` (default): stop cleanly and print the exception traceback.
-- `mask`: drop the bad item from group statistics and loss (logs the
-  first failure per batch with its file and line).
-- `zero`: score the bad item as `0.0` and keep it in training (logs the
-  first failure per batch with its file and line).
+- `abort` (default): stop cleanly, printing the traceback for `--reward`
+  or the worker error message for `--reward-cmd`.
+- `mask`: drop the bad item from group statistics and loss. For
+  `--reward`, logs the first failure per batch with its file and line.
+  `--reward-cmd` prints only its own stderr and reports `err` on the step
+  line.
+- `zero`: score the bad item as `0.0` and keep it in training (same
+  logging as `mask`).
 
 Exceptions, booleans, non-numeric or non-finite scores, and non-null
 non-empty entries in `errors` (even beside a finite score) all count as
@@ -149,11 +152,19 @@ per-item errors.
 | `dpo` | Reference-anchored preference loss (`--dpo-beta`, default `0.1`). | Unused |
 | `simpo` | Reference-free length-normalized preference loss (`--dpo-beta`, default `2.0`, `--simpo-gamma`, default `0.5`). | Unused |
 
+Start with `dr_grpo` (default), which avoids length bias and noisy
+standard-deviation division on small groups. Choose `grpo` when reward
+scale shifts across prompts and you want group-normalized advantages.
+Choose `dapo` when reply lengths vary widely and you want every token
+weighted equally across the step batch. For `dpo` and `simpo`, see
+[Preference optimization and SFT continuation](rl-preference.md).
+
 Key RLVR and LoRA options:
 
 - `--overlong`: `mask` (default, drops truncated replies), `soft_penalty`
-  (linear penalty over `--overlong-buffer` tokens up to
-  `--overlong-max-penalty`; logged `reward` stays raw), or `keep`.
+  (keeps truncated replies with the full `--overlong-max-penalty` and
+  ramps a linear penalty over `--overlong-buffer` tokens near the cap,
+  while logged `reward` stays raw), or `keep`.
 - `--kl-beta` (default `0.0`): Schulman k3 KL penalty against the frozen
   reference model (`0.0` skips the reference pass, refused on `dpo` and
   `simpo`).
@@ -170,16 +181,19 @@ Key RLVR and LoRA options:
   requires `1.0`.
 - `--keys` (default: `self_attn.q_proj`, `self_attn.k_proj`,
   `self_attn.v_proj`, `self_attn.o_proj`, `mlp.gate_proj`, `mlp.up_proj`,
-  `mlp.down_proj`): dense projections to adapt. These 7 defaults skip GDN
-  `linear_attn.*` projections on Qwen3.5/3.6/4 and routed MoE expert
-  stacks (`ffn_down_exps`). Output head keys are refused.
+  `mlp.down_proj`): layer-relative Python module paths to adapt. These 7
+  defaults skip GDN `linear_attn.*` projections on Qwen3.5/3.6/3.8/4 and
+  routed MoE expert stacks. Output head keys are refused.
 - `--num-layers` (default: all layers): adapt only the top N decoder
   layers.
-- `--rank` (default `8`), `--lora-alpha` (default `2 * rank`), `--scale`,
-  `--rslora` (`alpha / sqrt(rank)`), `--lora-plus-ratio` (multiplier on
-  `lora_b` LR), `--learning-rate` (`1e-4` for RLVR, `1e-5` for
-  `dpo`/`simpo`), `--steps` (`100` for rollouts, `1` epoch offline as
-  `ceil(n_pairs / --prompts-per-step)`), `--warmup` (`0.05`).
+- `--rslora` and `--lora-plus-ratio`: enable `--rslora` (`alpha / sqrt(rank)`)
+  when experimenting with higher ranks (`32` and above) so update scale
+  stays steady, and raise `--lora-plus-ratio` (for example `4.0` to `8.0`)
+  to give `lora_b` a faster learning rate than `lora_a`.
+- `--init-adapter`: external GGUF adapters from llama.cpp with merged
+  shared-input pairs (such as `ssm_beta_alpha` and `attn_qkv_gate`) are
+  unpacked automatically. See [CLI reference](cli.md#gmlx-rl) for all
+  rank, scale, learning rate, and schedule defaults.
 
 ## Memory preflight and tuning knobs
 
@@ -212,13 +226,14 @@ completion, on graceful stops, and on mid-run reward errors. If a reward
 error happens at step 0, no checkpoint is written so you can fix the
 verifier and rerun without `--resume`.
 
-A fresh run refuses a non-empty checkpoint directory. Pass `--resume` to
-continue after verifying the run fingerprint (model, `--init-adapter`,
-training prompts or pairs, `--reward-cmd`, `--steps`, `--temperature`,
-`--dpo-beta`, `--simpo-gamma`, `--hf-source`, and core training and
-optimizer settings). A finished run cannot be extended by raising
-`--steps` on `--resume` (start a new run with `--init-adapter` pointing at
-the exported adapter). Eval files, `--reward`, `--eval-every`,
+A fresh run refuses a checkpoint directory that already contains
+checkpoint files (`last`, `last.old`, `last.tmp`, or `state.json`). Pass
+`--resume` to continue after verifying the run fingerprint (model,
+`--init-adapter`, training prompts or pairs, `--reward-cmd`, `--steps`,
+`--temperature`, `--dpo-beta`, `--simpo-gamma`, `--hf-source`, and core
+training and optimizer settings). A finished run cannot be extended by
+raising `--steps` on `--resume` (start a new run with `--init-adapter`
+pointing at the exported adapter). Eval files, `--reward`, `--eval-every`,
 `--save-every`, `--grad-checkpoint`, `--chunk`, `--cache-limit-gb`,
 `--force`, `--strict-gap-guard`, `--reward-timeout`, and `--adapter-out`
 are not fingerprinted.
@@ -262,10 +277,14 @@ unless set), `RLConfig.dpo_beta` defaults to `None` (`0.1` for `dpo`,
 (`1e-4` for RLVR, `1e-5` for `dpo`/`simpo`). `RLConfig` fields that
 differ from CLI flags are `overlong_handling` (`--overlong`),
 `apply_chat_template=False` (`--no-chat-template`), `tis_cap=None`
-(`--tis-cap 0`), and `eval_dpo_pairs` (`--eval-dpo-data`). `train_rl()`
-accepts `reward_fn`, `dpo_pairs`, `out_path`, `should_stop`, and `log_fn`
-as keyword arguments. Use `train_rl_model` when you already hold a loaded
-model and tokenizer.
+(`--tis-cap 0`), and `eval_dpo_pairs` (`--eval-dpo-data`). Both
+`RLConfig.eval_prompts` and `RLConfig.eval_dpo_pairs` take sequences of
+row dicts rather than JSONL file paths.
+
+`train_rl()` requires `out_path` and accepts `prompts`, `dpo_pairs`,
+`reward_fn`, `config`, `should_stop`, and `log_fn` as keyword arguments,
+returning `(out_path, n_modules)`. Use `train_rl_model()` when you already
+hold a loaded model and tokenizer (it returns a summary `dict`).
 
 ## Limitations
 
@@ -278,8 +297,8 @@ model and tokenizer.
 - Routed MoE expert-stack (`ffn_down_exps`) LoRA is not supported.
 - Output head weights (`lm_head`, `output.weight`) and tied output
   embeddings cannot be adapted.
-- `--init-adapter` refuses `token_embd`, output head, and 3D expert LoRA
-  pairs.
+- `--init-adapter` refuses `token_embd`, output head, and routed-expert
+  LoRA pairs.
 - Kimi K3, DeepSeek-V4.1, Inkling 2, Hy4, Hy4-flash, and NemoChonk are
   refused, even with `--no-grad-checkpoint`.
 - LoRA dropout must stay `0.0`.

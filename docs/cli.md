@@ -38,7 +38,7 @@ gmlx help serve       # the same as gmlx serve --help
 | Media | [`gmlx video`](#gmlx-video) | Generate video clips with sound from MiniMax-H3 recipes. |
 | Media | [`gmlx comfyui`](#gmlx-comfyui) | Put the gmlx node pack into ComfyUI, or remove it. |
 | Training | [`gmlx train`](#gmlx-train) | Train a LoRA adapter on a GGUF base. |
-| Training | [`gmlx rl`](#gmlx-rl) | Train a LoRA adapter with RLVR, DPO, or SimPO (optionally from `--init-adapter`) over a resident GGUF base. |
+| Training | [`gmlx rl`](#gmlx-rl) | Train a LoRA adapter with a verifier (RLVR) or preference pairs (DPO, SimPO). |
 | Training | [`gmlx distill`](#gmlx-distill) | Distill a teacher GGUF into a student adapter offline. |
 | Training | [`gmlx capture`](#gmlx-capture) | Record the residual stream after each block over sets of prompts. |
 | Training | [`gmlx kld`](#gmlx-kld) | Measure the KL divergence of a GGUF from a reference GGUF over a text. |
@@ -1163,7 +1163,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--clip-high F` | `0.28` | Upper PPO/DAPO ratio clip bound above `0`. |
 | `--entropy-coef F` | `0.0` | Subtract this token entropy bonus weight from the loss (refused on `dpo` and `simpo`). |
 | `--rank N` | `8` (or `--init-adapter`) | Set the LoRA rank. |
-| `--lora-alpha F` | `2 * rank` | Set the LoRA alpha (mutually exclusive with `--scale`). |
+| `--lora-alpha F` | `2 * rank` (or `--init-adapter`) | Set the LoRA alpha (mutually exclusive with `--scale`). |
 | `--scale F` | None | Set the raw LoRA multiplier (not with `--lora-alpha` or `--rslora`). |
 | `--rslora` | Off | Use `alpha / sqrt(rank)` scaling instead of `alpha / rank`. |
 | `--init-adapter PATH` | None | Start from an existing SFT GGUF LoRA adapter and hold it as the frozen reference policy (reference skipped on `simpo`). |

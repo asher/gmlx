@@ -66,7 +66,12 @@ cat <<'EOF' > prompts.jsonl
 EOF
 ```
 
-Write an exact-match checker in `verifier.py`:
+Write an exact-match checker in `verifier.py`. `gmlx rl` passes each
+prompt row's `"meta"` dictionary and a trajectory object whose
+`traj.answer_text` holds the final reply with any reasoning tags
+stripped. Use `--reward` for a fast Python function in the same process,
+or `--reward-cmd` for a separate worker process with a per-step timeout
+or a non-Python checker:
 
 ```sh
 cat <<'EOF' > verifier.py
@@ -104,13 +109,16 @@ gmlx kld Qwen3-0.6B-Q8_0.gguf --adapter math-rl.gguf --text sample.txt
 
 What passing looks like:
 
-- Held-out `eval` reward climbs (for example, `0.0000` at step 0 to
-  `1.0000` at step 4).
 - `novar` is below `1.00` on at least one step, meaning the replies varied
   and training computed a non-zero update (`loss` is non-zero).
 - `trunc` stays low (`0.00` or near it) and `err` is `0.00`.
+- Held-out `eval` reward typically climbs (for example, `0.0000` at step 0
+  to `1.0000` at step 4 on this single eval prompt).
 - `gmlx rl` prints `[gmlx] wrote ...-module LoRA adapter -> math-rl.gguf`
-  and `gmlx kld` completes on `sample.txt` with a small positive drift.
+  and `gmlx kld` completes on `sample.txt` with small positive drift.
+  `gmlx kld` prints `Mean KLD` (in nats) and `Same top p`. A few
+  hundredths to about `0.1` is typical small drift, while values climbing
+  toward `0.5` or higher warrant checking general replies with `gmlx run`.
 
 Rerunning the same command refuses the existing `./rl-ckpt` folder once
 at least one step finished. Pass `--resume`, `--no-ckpt`, or a new
@@ -133,16 +141,22 @@ A verifier shapes everything the model learns:
 - Pick prompts at the edge of what the base model can do. Prompts it
   always solves or never solves produce zero gradient.
 
+When moving from the 4-prompt smoke run to a real run, prepare a few
+dozen to a few hundred diverse training prompts plus a held-out
+`"split": "eval"` slice (or `--eval-prompts`), and raise `--steps` (for
+example, `50` to `200`). Eval runs automatically at step 0, every
+`--eval-every` steps (default `25`), and at completion.
+
 ## Time and memory
 
 `gmlx rl` keeps base weights resident in memory and refuses to start if
 estimated peak memory exceeds free GPU working memory.
 
 - Small models (`0.6B` to `1B` at `Q8_0`): run comfortably on any Apple
-  Silicon Mac. At default settings (`4 x 8 x 1024`) with thinking on, a
-  single step on `0.6B` can take around 80 seconds. Passing `--thinking off`
-  and `--max-completion-tokens 192` keeps the 4-step smoke run under a
-  minute.
+  Silicon Mac. At default settings (`4` prompts x `8` replies x `1024`
+  tokens) with thinking on, a single step on `0.6B` can take around 80
+  seconds. Passing `--thinking off` and `--max-completion-tokens 192`
+  keeps the 4-step smoke run under a minute.
 - Medium models (`4B` to `9B` at `Q4_K_M` or `Q8_0`): expect tens of
   seconds to several minutes per step depending on `--prompts-per-step`,
   `--group-size`, and `--max-completion-tokens`.
@@ -173,13 +187,14 @@ lines look like:
 | `gap` | Largest rollout-vs-learner log-probability difference in the step. |
 | `eta` | Estimated wall time left, including upcoming evals. |
 
-Values of `gap` around `0.2` to `0.5` are normal on quantized runs.
-`--tis-cap` limits the importance-sampling weights during policy updates
-so differences do not destabilize training (it does not cap `gap` itself).
-Stop early with Ctrl-C once held-out `eval` stops improving. Pressing
-Ctrl-C once finishes the current step, writes a checkpoint if enabled,
-exports the adapter (if at least one step finished), and exits with code
-`130`.
+Values of `gap` around `0.2` to `0.5` are normal on quantized runs because
+KV-cached rollout decode and full-sequence training forwards round
+slightly differently on quantized weights. `--tis-cap` limits the
+importance-sampling weights during policy updates so differences do not
+destabilize training (it does not cap `gap` itself). Stop early with
+Ctrl-C once held-out `eval` stops improving. Pressing Ctrl-C once finishes
+the current step, writes a checkpoint if enabled, exports the adapter (if
+at least one step finished), and exits with code `130`.
 
 ## Troubleshooting
 
@@ -187,7 +202,7 @@ exports the adapter (if at least one step finished), and exits with code
 |---|---|---|
 | `novar=1.00` and `loss=0.0000` | Every reply in each group got the same score. | Use harder or more varied prompts, add partial credit, or raise `--group-size`. |
 | High `trunc`, or `all_truncated_step=1` | Replies hit `--max-completion-tokens` (common when thinking is on). | Pass `--thinking off` or raise `--max-completion-tokens`. |
-| `err` above `0.00` | Your verifier raised an error or returned invalid output. | Read the logged traceback or run without `--on-reward-error zero`. |
+| `err` above `0.00` | Your verifier raised an error or returned invalid output. | Check the logged error (`file:line` for `--reward`, stderr for `--reward-cmd`), or rerun with `--on-reward-error abort` to stop on the first failure. |
 | Preference `loss` below `0.01`, `acc=1.000`, rising `margin` | Offline DPO or SimPO is overfitting the pair set. | Stop immediately and read replies with `gmlx run`. Lower `--steps` or `--learning-rate`. |
 | Eval drops while train score rises | Overfitting to a small prompt or pair set. | Add more training rows, stop earlier, or lower `--learning-rate`. |
 | Replies turn repetitive or `gmlx kld` climbs too far | Updates moved too far from the starting model. | Set `--kl-beta 0.01` to `0.04` or lower `--learning-rate`. |
@@ -198,6 +213,8 @@ exports the adapter (if at least one step finished), and exits with code
 
 - [Preference optimization and SFT continuation](rl-preference.md):
   offline and online DPO and SimPO, plus continuing from `gmlx train`.
+- [LoRA adapters](lora.md#use-the-adapter): serving and mixing exported
+  GGUF adapters across `gmlx run`, `gmlx chat`, and `gmlx serve`.
 - [RL reference](rl-reference.md): JSONL schemas, `--reward` and
   `--reward-cmd` protocols, algorithm choices, memory knobs, checkpoints,
   Python API, and limitations.

@@ -332,7 +332,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="F",
         help=(
             "LoRA alpha > 0, mutually exclusive with --scale "
-            "(default: 2 * rank)."
+            "(default: 2 * rank, or inherited from --init-adapter)."
         ),
     )
     p.add_argument(

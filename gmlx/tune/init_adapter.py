@@ -248,14 +248,13 @@ def prepare_lora_student_from_init(
             )
         if lm.embedding:
             raise ValueError(
-                f"--init-adapter targets embedding module {p!r}; continue mode "
-                "does not support token_embd pairs (use stacked mode with "
-                "--export-delta-only when available)"
+                f"--init-adapter targets embedding module {p!r} "
+                "(token_embd LoRA pairs are not supported by gmlx rl)"
             )
         if lm.experts:
             raise ValueError(
-                f"--init-adapter targets 3D expert module {p!r}, which is not "
-                "supported in continue mode"
+                f"--init-adapter targets routed-expert module {p!r}, "
+                "which gmlx rl does not support"
             )
 
     merged_pairs: list[tuple[str, str]] = []

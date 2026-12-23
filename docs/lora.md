@@ -95,7 +95,9 @@ its adapter applies on every pass.
 memory, and the defaults of 8 layers at rank 8 are a good start. When a
 longer `--max-seq-length` runs out of memory, add `--grad-checkpoint`,
 which needs `--dropout 0` and costs time. [gmlx train](cli.md#gmlx-train)
-lists the flags.
+lists the flags. You can continue training an exported SFT adapter with
+RL or preference pairs via `gmlx rl --init-adapter`, as described in
+[Continuing from an SFT adapter](rl-preference.md#continuing-from-an-sft-adapter).
 
 ## Use the adapter
 

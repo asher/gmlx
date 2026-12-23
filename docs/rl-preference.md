@@ -11,6 +11,7 @@ from an existing LoRA adapter with `--init-adapter`. Start with
 - [Continuing from an SFT adapter](#continuing-from-an-sft-adapter)
 - [Reading preference logs and stopping early](#reading-preference-logs-and-stopping-early)
 - [Troubleshooting](#troubleshooting)
+- [Where to go next](#where-to-go-next)
 
 ## Choose offline DPO, SimPO, or online pairs
 
@@ -51,7 +52,9 @@ Safe defaults:
 - `--learning-rate` defaults to `1e-5` for `dpo` and `simpo` (versus
   `1e-4` for RLVR). Higher rates quickly distort general knowledge on
   small pair sets.
-- `--dpo-beta` defaults to `0.1` for `dpo` and `2.0` for `simpo`.
+- `--dpo-beta` defaults to `0.1` for `dpo` and `2.0` for `simpo`. Raising
+  `--dpo-beta` keeps DPO closer to the reference policy and sharpens the
+  chosen-versus-rejected margin on SimPO.
 - `--simpo-gamma` defaults to `0.5` (SimPO target margin).
 - `--steps` defaults to `1` epoch in offline `--dpo-data` mode
   (`ceil(n_pairs / --prompts-per-step)`, versus `100` for rollout runs).
@@ -60,17 +63,21 @@ Safe defaults:
 
 ```sh
 gmlx rl model.gguf --algo dpo --dpo-data pairs.jsonl \
-    --init-adapter sft-lora.gguf --scale 2 --rescale-init-scale \
-    --thinking off --adapter-out dpo-lora.gguf
+    --thinking off --ckpt-dir ./ckpt-dpo --adapter-out dpo-lora.gguf
 
 gmlx rl model.gguf --algo simpo --dpo-data pairs.jsonl \
-    --thinking off --adapter-out simpo-lora.gguf
+    --thinking off --ckpt-dir ./ckpt-simpo --adapter-out simpo-lora.gguf
+
+gmlx run model.gguf --adapter dpo-lora.gguf --thinking off \
+    --prompt "Capital of Japan?"
 ```
 
 The 4-pair `pairs.jsonl` snippet above is a format and smoke check (`1`
-step at default `--prompts-per-step 4`). Offline `chosen` and `rejected`
-strings are tokenized without appending a stop token. `--dpo-data` cannot
-be combined with `--prompts`, `--reward`, or `--reward-cmd`.
+step at default `--prompts-per-step 4`). For a real offline run, prepare
+a few hundred to a few thousand diverse pairs and keep training to 1 or 2
+epochs. Offline `chosen` and `rejected` strings are tokenized without
+appending a stop token. `--dpo-data` cannot be combined with `--prompts`,
+`--reward`, or `--reward-cmd`.
 
 Small pair sets overfit fast if you pass extra epochs with `--steps`.
 Check real replies with `gmlx run` and drift with `gmlx kld` on a
@@ -117,18 +124,21 @@ Important behavior when starting from `gmlx train`:
   reference policy (`kl=0.0000` at step 0). On SimPO, it only initializes
   trainable weights and skips the reference pass.
 - Covered layers keep their rank from `--init-adapter`. Newly targeted
-  layers start at zero using `--rank` (or the adapter's most common rank
-  when omitted). Merged shared-input pairs from llama.cpp (such as
-  `ssm_beta_alpha` and `attn_qkv_gate`) are unstacked automatically.
+  layers start at zero with the adapter's most common rank when `--rank`
+  is omitted. Passing `--rank` is allowed only when it matches every
+  covered layer (otherwise omit `--rank`). External GGUF LoRA adapters
+  from llama.cpp work too, and merged projection pairs are unpacked
+  automatically.
 - `--adapter-out` must differ from both `--init-adapter` and the base
   model files.
 
 ## Reading preference logs and stopping early
 
-Offline preference example:
+Offline DPO example:
 
 ```text
 [rl] eval step 0: loss=0.6931 acc=0.0000 margin=0.0000 (0.2s)
+[rl] 8 pairs, 2 steps (1 epoch)
 [rl] step 0: loss=0.6931 acc=0.000 margin=0.000 eta=4s
 ```
 
@@ -138,8 +148,18 @@ Online preference example (eval uses the same format as RLVR):
 [rl] step 0: reward=0.625 len=118.4 trunc=0.00 novar=0.25 err=0.00 loss=0.4821 acc=0.750 margin=0.812 eta=240s
 ```
 
-`acc` and `margin` report the raw beta-scaled chosen-minus-rejected
-margin (before subtracting `--simpo-gamma` on SimPO).
+| Field | Meaning |
+|---|---|
+| `loss` | Preference objective loss. Lower means chosen replies outscore rejected replies by a wider margin. |
+| `acc` | Share of pairs (`0` to `1`) whose raw beta-scaled chosen-minus-rejected margin is strictly above `0`. |
+| `margin` | Mean raw beta-scaled chosen-minus-rejected margin (before subtracting `--simpo-gamma` on SimPO). |
+
+At step 0 on DPO, the policy matches the frozen reference model, so the
+margin is `0.0000`, `acc` is `0.0000` (not strictly positive), and `loss`
+is `ln(2) = 0.6931`. SimPO skips the reference pass and scores the base
+model directly, so step-0 `acc` and `margin` can be non-zero (equal chosen
+and rejected scores give neutral loss near `0.974` at default
+`--simpo-gamma 0.5`).
 
 Watch out for saturation: the first time offline `loss` drops below `0.01`,
 `gmlx rl` prints a warning. A run can log `loss=0.0000 acc=1.000` while
@@ -151,7 +171,17 @@ or rerun with fewer `--steps`.
 | Symptom | Likely cause | What to do |
 |---|---|---|
 | `loss=0.0000`, `acc=1.000`, rising `margin` | Overfitting on a small pair set. | Stop early, test normal prompts with `gmlx run`, lower `--steps` or `--learning-rate`. |
-| `loss` stuck near `0.693`, `acc` near `0.50` | Pairs look too similar, `--dpo-beta` is too small, or `--learning-rate` is too low. | Check `chosen` vs `rejected` contrast, adjust `--dpo-beta`, or raise `--learning-rate`. |
+| `loss` stuck near `0.693` (DPO) or `0.974` (SimPO), `acc` near `0.50` | Pairs look too similar, `--dpo-beta` is too small, or `--learning-rate` is too low. | Check `chosen` vs `rejected` contrast, adjust `--dpo-beta`, or raise `--learning-rate`. |
 | Rank or scale conflict before step 0 | Explicit `--rank`, `--lora-alpha`, `--scale`, or `--rslora` differs from `--init-adapter`. | Omit the conflicting flag, or pass `--rescale-init-scale` to change scale safely. |
 | Large drift when continuing from `gmlx train` | Inherited scale `20.0` amplifies every update. | Add `--scale 2 --rescale-init-scale` or lower `--learning-rate` by 10x. |
 | Empty or nonsensical replies after offline DPO | Missing `--thinking off` on a thinking model, or too many steps. | Add `--thinking off`, lower `--steps`, and check `gmlx kld` on prose. |
+
+## Where to go next
+
+- [RL reference](rl-reference.md): JSONL schemas, verifier protocols,
+  memory preflight, checkpoints, and the Python API.
+- [LoRA adapters](lora.md#use-the-adapter): serving and mixing exported
+  GGUF adapters across `gmlx run`, `gmlx chat`, and `gmlx serve`.
+- [CLI reference](cli.md#gmlx-rl): every `gmlx rl` flag and default.
+- [Example notebook](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb):
+  end-to-end RLVR, `--init-adapter`, DPO, SimPO, and `gmlx kld`.

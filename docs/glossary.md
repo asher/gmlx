@@ -175,7 +175,8 @@ unloads after `ttl_s` seconds without a request.
 
 A measure of how far one model's next-token probabilities have moved from
 another model's. Zero means identical predictions, and higher values mean
-more drift. `gmlx kld` measures it on a text file.
+more drift. `gmlx kld` measures it on a text file. See
+[gmlx kld](cli.md#gmlx-kld) and [Reinforcement learning](rl.md).
 
 ## KV cache
 

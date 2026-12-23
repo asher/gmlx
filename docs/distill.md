@@ -31,6 +31,9 @@ In [the worked run](internals/distill.md#the-worked-run), a 9B student
 learned a database schema this way. With the adapter it came close to the same
 student with the schema pasted into every prompt. The same steps also train
 a student on plain text, or on a behavior such as a fixed answer format.
+If you have a programmatic checker for a task or format without a teacher
+model, [Reinforcement learning](rl.md) (`gmlx rl`) trains an adapter
+directly from the student's own rollouts.
 
 - [What you need](#what-you-need)
 - [The actions](#the-actions)
@@ -193,7 +196,9 @@ step, add steps.
 A behavior, such as a fixed answer format, is
 [round one](distill-walkthrough.md#round-one) without a document. Write
 prompts that call for the behavior, run `gen` without `--context`, and give
-`filter` a checker for the format.
+`filter` a checker for the format. When you want to train a verifiable
+behavior directly without a teacher model, see
+[Reinforcement learning](rl.md).
 
 ## Disk use
 
