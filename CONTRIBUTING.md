@@ -15,8 +15,8 @@ copy takes upstream changes and how the mlx version is held.
 
 Dev setup is a venv, a clone, an editable install with the `chat` and
 `assistant` extras, and the `test` group of pinned test plugins. Without
-`assistant`, the MCP tool-server tests skip themselves. CI installs the
-`all` extra. These commands create the dev setup:
+`assistant`, the MCP tool-server tests skip themselves. The local gate
+installs the `all` extra. These commands create the dev setup:
 
 ```sh
 python3 -m venv .venv && source .venv/bin/activate
@@ -65,17 +65,20 @@ KQUANT_TEST_GGUF_DIR=~/llm/gguf pytest   # adds numerical parity against real GG
 python tests/e2e/run_server_e2e.py       # server end-to-end harness, needs the GPU
 ```
 
-A PR needs the CI test legs and the `gate/gpu` status, a GPU run on a Mac
-that you push with the branch:
+A PR needs Linux CI (`test-summary`) and the `gate/gpu` status from a local
+gate run on a Mac. Commit first, run the gate, then push once:
 
 ```sh
 python scripts/gate.py setup   # once per clone
-python scripts/gate.py run     # after you commit
-git push                       # a plain push carries the result
+git commit ...
+python scripts/gate.py run     # clean uv venvs on the Mac
+git push                       # publishes branch and gate result together
 ```
 
-From a fork, a push can't carry the result. Run the gate anyway and say
-in the pull request that it passed.
+If you push a result after the pull request workflow already ran, refresh
+`gate/gpu` with `gh workflow run gate.yml -f pr=<number>`. From a fork, a
+push can't carry the result. Run the gate anyway and say in the pull
+request that it passed.
 
 [CI and the GPU gate](docs/internals/ci.md) explains the gate and what CI
 runs. If your change

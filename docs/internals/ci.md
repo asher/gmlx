@@ -1,9 +1,10 @@
 # CI and the GPU gate
 
-A pull request needs two kinds of check before it can merge. The CI test
-legs run the suite on GitHub's macOS runners, which have no usable GPU, so
-they run it on the CPU. The `gate/gpu` status comes from a run of the GPU
-tests on a Mac, recorded in git and pushed with the branch.
+A pull request needs two checks before it can merge: `test-summary` from
+Linux CI and `gate/gpu` from a local run of `scripts/gate.py` on a Mac,
+recorded in git and pushed with the branch. The macOS CI test legs have
+moved into `scripts/gate.py` so pull requests do not wait on hosted macOS
+runners.
 
 - [Gate a branch](#gate-a-branch)
 - [Gate a pull request from a fork](#gate-a-pull-request-from-a-fork)
@@ -14,38 +15,35 @@ tests on a Mac, recorded in git and pushed with the branch.
 - [Required checks](#required-checks)
 - [Flaky tests](#flaky-tests)
 - [Nightly tests](#nightly-tests)
-- [Suite growth](#suite-growth)
 
 ## Gate a branch
 
-Set up the clone once, then run the gate on the commit you push:
+Set up the clone once. Commit your change, run the gate, then push once so
+CI reads the recorded result when the pull request event starts:
 
 ```sh
 python scripts/gate.py setup    # once per clone
-git push                        # CI starts
-python scripts/gate.py run      # meanwhile, on the Mac
-git push                        # publishes the result
+git commit ...                  # run tests the committed HEAD
+python scripts/gate.py run      # clean uv venvs on the Mac
+git push                        # publishes branch and gate result together
 ```
 
-`run` tests the committed HEAD, so commit first. It runs
-`scripts/check_static.py` (ruff, vendor copy checks, docs and timing
-checks, arch coverage and pyright) before starting the GPU suite, so a
-static failure aborts right away without recording a gate result. Pass
-`--no-static` only when you need to skip that preflight. Once the GPU
-suite finishes, `run` records a pass or a failure for the commit's tree,
-and the second `git push` publishes it. When CI ends, it reads the result
-and sets `gate/gpu`.
+`run` needs `uv` on `PATH` and both Python 3.14 and 3.11 for code changes.
+It builds fresh `uv` venvs with the `mlx`, `mlx-kquant` and `uv` pins in
+`scripts/gate.py`, `.[all]`, and the `test` and `lint` dependency groups.
+It records `static` as a tier along with the Python, `mlx` and `mlx-kquant`
+versions and paths, and whether `mlx-kquant` came from the pinned wheel.
 
-When the gate ends after CI, nothing reads the result yet. Push again, or
-refresh the status:
+If you push a result after the pull request workflow has already run,
+`gate/gpu` does not refresh on its own. Refresh it with:
 
 ```sh
 gh workflow run gate.yml -f pr=<number>
 ```
 
 Every code push needs a new gate run, including a rebase onto a newer
-main. A push that changes only docs keeps the status of the tree it builds
-on, so it needs no run.
+main. A docs-only push also needs a gate run unless it builds on a tree
+whose qualifying result already passed.
 
 ## Gate a pull request from a fork
 
@@ -69,27 +67,44 @@ Use that push, not a plain `git push`, which would also publish the
 
 ## What the gate runs
 
-The gate runs the tests whose results depend on the device, on the GPU,
-with 8 workers:
+For a code change, the gate runs:
 
-- the numerics folders under `tests/`: `models`, `cache`, `image`, `gen`,
-  `spec`, `distill`, `tune`, `load` and `stream`
-- every other test file that imports `mlx` or `mlx_kquant`, or runs code
-  that does in a child interpreter
+- `static` on Python 3.14: `scripts/check_static.py` (ruff, vendor copy
+  checks, docs and timing checks, arch coverage and pyright) and the check
+  that no stock `mlx-vlm`, `mlx-lm` or `mlx-embeddings` is installed and
+  the copied version files match `gmlx/_vendor/manifest.json`
+- `gpu` on Python 3.14: the numerics folders under `tests/` (`models`,
+  `cache`, `image`, `gen`, `spec`, `distill`, `tune`, `load` and `stream`),
+  every other test file that imports `mlx` or `mlx_kquant` (or runs code
+  that does in a child interpreter), and `GPU_EXTRA`
+- `logic` on Python 3.14 and `logic-3.11` on Python 3.11: every test file
+  outside the GPU set and `tests/comfyui_pack`, with `-m "not nightly"`,
+  `KQUANT_FORCE_CPU=1`, and single-threaded BLAS, OpenMP and mlx-kquant
+  CPU pools (`OMP_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`,
+  `OPENBLAS_NUM_THREADS`, `KQ_CPU_THREADS` set to `1`)
 
-CI runs everything else. To list the gate's tests:
+Venv setup and the native guest entry build run in parallel. Static checks
+run first and abort before any test tier starts when they fail. Pass
+`--no-static` only when you need to skip them during iteration. `decide`
+still refuses a result without `static`.
+
+On Macs with at least 12 CPU cores and 32 GiB of memory, `gpu` runs beside
+the sequential `logic` then `logic-3.11` lane (their test sets are
+disjoint, and the two logic runs never overlap each other). Worker counts
+scale from CPU cores and memory unless `--workers` is given. When the
+change touches concurrency code, such as `gmlx/container`, `gmlx/stream`
+or the server lifecycle, the `stress` tier runs alone after the test lanes
+finish.
+
+For a docs-only change, `run` detects it through `scripts/changed_paths.py`
+and runs only `static` and `docs` (`DOCS_TESTS`: `tests/test_docs_*.py`,
+`tests/test_ascii_hygiene.py`, `tests/test_mkdocs_hooks.py`).
+
+To list the GPU-tier tests:
 
 ```sh
 python scripts/gate.py scope
 ```
-
-When the change touches concurrency code, such as `gmlx/container`,
-`gmlx/stream` or the server lifecycle, the gate also runs those tests
-under load, three times each.
-
-A test that reaches the GPU through gmlx code, without importing mlx
-itself, falls outside the gate. Such a test still runs the same Python on
-CI's CPU backend. The full run before each release covers it.
 
 ### The full run
 
@@ -97,26 +112,22 @@ CI's CPU backend. The full run before each release covers it.
 python scripts/gate.py run --full
 ```
 
-The full run takes every test, nightly ones included, on the GPU and then
-on the CPU. It also does two jobs for later runs:
-
-- It checks the gate's scope against the two runs. A test file whose cases
-  skip on one device and run on the other, outside the gate's tests,
-  fails the run. Add the file to `GPU_EXTRA` in `scripts/gate.py`.
-- It writes the test map that `scripts/affected_tests.py` reads, from the
-  coverage of the GPU run.
-
-Run it before each release, and when `affected_tests.py` reports a test
-map over four weeks old.
+The full run takes every test, nightly ones included, on the GPU with
+coverage and then on the CPU, checks the gate scope against both reports,
+writes the test map that `scripts/affected_tests.py` reads, and runs
+`logic-3.11`. Run it before each release, and when `affected_tests.py`
+reports a test map over four weeks old.
 
 ## The gate/gpu status
 
 | Status | Meaning |
 |--------|---------|
-| success, `passed in 4m` | The newest run on this exact tree passed. |
-| failure, `failed` | The newest run on this exact tree failed. Fix it, commit and run the gate again. |
-| success, `inherited from <commit>, docs-only delta` | This tree differs only in docs from a tree that passed. |
-| success, `no code change` | The pull request changes only docs. |
+| success, `passed in 4m` | The newest run on this tree passed the required tiers on the pinned `mlx-kquant` wheel. |
+| failure, `failed` | The newest run on this tree failed. Fix it, commit and run the gate again. |
+| success, `inherited from <commit>, docs-only delta` | This tree differs only in docs from a tree with a qualifying pass. |
+| pending, `unreleased mlx-kquant (<ver>); needs pinned wheel` | Tests ran on an unreleased or editable `mlx-kquant`. Rerun on the pinned wheel. |
+| pending, `missing mlx-kquant pin info; rerun gate` | An older result lacks `mlx-kquant` pin metadata. Rerun the gate. |
+| pending, `missing tiers: <tiers>` | The result lacks required tiers (`static`, `gpu`, `logic` or the full tiers for code, or `static`, `docs` for docs-only). |
 | pending, `no gate result for this tree` | No Mac has gated this tree. Run the gate and push. |
 
 A result for the exact tree always wins over an inherited one. When the
@@ -148,20 +159,19 @@ git push origin 'refs/gmlx-gate-mine/*:refs/gmlx-gate/*'
 
 Results stay on the Mac that ran the gate. When you push from another
 machine, push the results from the Mac, then refresh the status with
-`gh workflow run`.
+`gh workflow run gate.yml -f pr=<number>`.
 
 `python scripts/gate.py prune` deletes results older than four weeks, on
 this Mac and on GitHub.
 
 ## What CI runs
 
-| Event | Test legs |
-|-------|-----------|
-| Pull request that changes code | `test (3.14, logic)` (pyright, wheel), `test (3.14, numerics)`, `test-summary` and `test (3.11, logic)` (non-numerics). |
-| Pull request that changes only docs | `test (3.14, logic)` runs the docs tests, then `test-summary`. The other test legs pass without running. |
+All GitHub Actions checks in `test.yml` run on Linux:
+
+| Event | Jobs |
+|-------|------|
+| Pull request or push to main | `changes`, `guest-entry`, `lint`, `test-summary` and `gate` (pull requests only). |
 | Pull request that changes the ComfyUI pack | Adds `comfyui-pack (pin)`. |
-| Push to main | `test (3.14, logic)`, `test (3.14, numerics)` and `test-summary`. |
-| Daily | `test (3.12, full)` and `test (3.13, full)` with the nightly tests, and the stress run. |
 | Weekly | The drift report and the four ComfyUI pack legs. |
 | Release tag | Three ComfyUI pack legs. |
 
@@ -169,34 +179,28 @@ Docs are `docs/`, `overrides/`, `mkdocs.yml` and Markdown files outside
 `gmlx/` and `tests/`. Everything else counts as code.
 `scripts/changed_paths.py` holds this rule for CI and the gate.
 
-Installs on the test, stress and ComfyUI pack jobs go through uv, backed by
-a wheel cache keyed on the runner image, Python version and dependency files.
-The ComfyUI pack job runs on Linux with CPU-only PyTorch wheels. The wheel
-completeness, arch coverage, pyright and no-stock checks run once per event
-on `test (3.14, logic)` (and on `test (3.13, full)` for daily runs, without
-pyright). Every test leg caps BLAS, OpenMP and mlx-kquant's CPU pool to one
-thread inside each xdist worker.
+`lint` runs the deps-free checks (`scripts/check_static.py --deps-free`)
+and `mkdocs build --strict`. `guest-entry` runs the Rust crate tests,
+builds the sdist and wheel on `ubuntu-24.04-arm`, checks that both ship
+the guest entry, and checks wheel completeness (every tracked module,
+package-data file and ComfyUI pack file, and nothing untracked). The
+`comfyui-pack` job runs on Linux with CPU-only PyTorch wheels.
 
 ## Required checks
 
 Branch protection needs two checks: `test-summary` and `gate/gpu`.
-`test-summary` waits for the test legs, `guest-entry`, `lint` and
+`test-summary` waits for `changes`, `guest-entry`, `lint` and
 `comfyui-pack`, and fails when any of them failed or was cancelled. A job
 that did not run, such as `comfyui-pack` on a pull request that leaves the
-pack alone, counts as passed. A docs-only pull request passes it too once
-its docs tests pass. Name no matrix leg as required: the legs change with
-the event, and a required check that never reports blocks the merge.
+pack alone, counts as passed. `gate/gpu` is posted by GitHub Actions via
+`gate.yml`.
 
 ## Flaky tests
 
-When tests fail, CI reruns the failed ones alone. A test that passes on
-the rerun is flaky: the leg passes with a warning, and CI opens an issue
-labeled `flaky` for the test, quoting the failure. The issue closes itself
-after 20 green runs in a row on main, or after 5 daily runs that no longer
-have the test.
-
-The daily stress run reports only through these issues. A test that fails
-under its stalls opens or reopens the issue and never fails the workflow.
+When tests fail in the `logic` or `logic-3.11` tier, `gate.py` reruns the
+failed tests alone, serially. A test that passes on the rerun is recorded
+under `flaky` in the gate result JSON and printed in the run output, and
+the tier passes. A test that fails again fails the gate.
 
 ## Nightly tests
 
@@ -208,12 +212,4 @@ def test_every_import_order_binds_the_owned_classes():
     ...
 ```
 
-Pull requests, pushes to main and the regular gate skip it. The daily legs
-and the full gate run it.
-
-## Suite growth
-
-The `test-summary` job of a pull request merges the 3.14 shard reports and
-compares their test count and test time with the last run on main, in the
-job summary. A notice in the check names a change of 100 tests or more, or
-60 seconds or more of new tests.
+Regular gate runs skip it. `gate.py run --full` runs it.
