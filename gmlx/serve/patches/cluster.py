@@ -387,11 +387,13 @@ def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
     try:
         # Its handlers are in place before the port opens, so no peer meets
         # a listener that serves no segment.
-        hosting = Hosting(lst, pool, resolve_in(_live_dirs(cfg, model_paths, live)),
+        dirs = _live_dirs(cfg, model_paths, live)
+        hosting = Hosting(lst, pool, resolve_in(dirs),
                           coordinate=ccfg.coordinate,
                           reserve_bytes=int(ccfg.reserve_gb * (1 << 30)))
         Receiver(lst, push_folder(cfg), int(ccfg.push_reserve_gb * GB),
                  model_dirs=getattr(cfg, "model_dirs", None) or (),
+                 held_dirs=dirs,
                  config=_live_config(cfg, live))
         node = ServeNode(lst, hosting, pool=pool, home=home, ccfg=ccfg, name=name)
         return _bind(node, retry_s)

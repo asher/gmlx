@@ -550,15 +550,20 @@ class Receiver:
     found in. ``config``, the server's config or a call that gives it as
     its last reload left it, gives the ``discover`` scans whose model ids
     a push may not take, and the model folders in place of
-    ``model_dirs``; None checks no id. ``free(folder)`` gives the free
-    disk space, for tests."""
+    ``model_dirs``; None checks no id. ``held_dirs``, a sequence of
+    folders or a callable returning them (such as ``_live_dirs`` from
+    ``start_cluster``), names every folder where split loads look for a
+    GGUF so :meth:`_held` checks the same places across reloads.
+    ``free(folder)`` gives the free disk space, for tests."""
 
     def __init__(self, listener, folder: str | None, reserve_bytes: int, *,
-                 model_dirs=(), config=None, free: Callable[[str], int] | None = None):
+                 model_dirs=(), held_dirs=None, config=None,
+                 free: Callable[[str], int] | None = None):
         self.listener = listener
         self.folder = folder
         self.reserve = max(0, int(reserve_bytes))
         self._model_dirs = model_dirs
+        self._held_dirs_src = held_dirs
         self.config = config
         self._free = free or _free_bytes
         self._lock = threading.Lock()
@@ -1053,6 +1058,45 @@ class Receiver:
                        if pdev == dev and not (excl and (excl & pkeys))]
         return sum(p.left() for p in pushes if p.dev == dev) + sum(pending)
 
+    def _held_dirs(self) -> list[str]:
+        """Folders where split loads look for a GGUF: ``held_dirs`` when
+        given (such as ``_live_dirs`` from ``start_cluster``, following
+        reloads), else ``model_dirs`` plus each configured model's folder
+        from ``config``."""
+        if self._held_dirs_src is not None:
+            raw = self._held_dirs_src() if callable(self._held_dirs_src) else self._held_dirs_src
+            return [os.path.abspath(os.path.expanduser(os.path.expandvars(str(d))))
+                    for d in raw or () if d]
+        model_dirs = list(self.model_dirs)
+        out = list(model_dirs)
+        cfg = self._config()
+        if cfg is not None:
+            from gmlx.config import ConfigError, resolve_path
+
+            ccfg = getattr(cfg, "cluster", None)
+            pdir = getattr(ccfg, "push_dir", None) if ccfg is not None else None
+            if pdir:
+                ap = os.path.abspath(os.path.expanduser(os.path.expandvars(str(pdir))))
+                if ap not in out:
+                    out.append(ap)
+            models = getattr(cfg, "models", None) or {}
+            entries = models.values() if isinstance(models, dict) else ()
+            for m in entries:
+                p = getattr(m, "path", None)
+                if not p:
+                    continue
+                exp = os.path.expanduser(os.path.expandvars(str(p)))
+                try:
+                    resolved = resolve_path(str(p), model_dirs, cwd=False)
+                except (ConfigError, OSError, TypeError):
+                    if not os.path.isabs(exp):
+                        continue
+                    resolved = os.path.abspath(exp)
+                d = os.path.dirname(resolved)
+                if d and d not in out:
+                    out.append(d)
+        return out
+
     def _held(self, folder: str, identity: str, files: list) -> str | None:
         """The path of this GGUF in a model folder of this Mac other than
         the push folder, under the names sent, or None."""
@@ -1062,13 +1106,18 @@ class Receiver:
             home = os.stat(folder)
         except OSError:
             home = None
-        for d in self.model_dirs:
+        seen: set[tuple[int, int]] = set()
+        for d in self._held_dirs():
             try:
                 st = os.stat(d)
             except OSError:
                 continue
             if home is not None and _same_file(st, home):
                 continue
+            key = (st.st_dev, st.st_ino)
+            if key in seen:
+                continue
+            seen.add(key)
             paths = [os.path.join(d, f.name) for f in files]
             try:
                 stats = [os.stat(p) for p in paths]

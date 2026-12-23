@@ -39,20 +39,23 @@ A model that fits on this Mac stays here unless you pass `--nodes` or
    early.
 
 Either Mac can coordinate (handle requests), whichever allowed layer
-range it runs. For example, a larger Mac (`studio`) can coordinate and
-run the later layers while a smaller Mac (`laptop`) runs the early
-layers:
+range it runs. For example, on `studio`, pinning `--nodes laptop,studio`
+with `--cuts 40` lets `studio` coordinate and run the later layers while
+`laptop` runs layers 0 to 39:
+
+```sh
+gmlx cluster plan big --nodes laptop,studio --cuts 40
+```
 
 ```text
 /models/Big-Model-Q4_K_M.gguf: llama, 80 layers, legal cuts 1-79
 plan at 32768 tokens x 1: split over 2 Macs
-  laptop           layers 0-39      weights 24.0 GB, KV 1.4 GB, needs 25.8 GB of 30.0 GB
-  studio           layers 40-79     weights 24.0 GB, KV 1.4 GB, needs 26.2 GB of 40.0 GB (requests, embed/head)
+  laptop           layers 0-39      weights 24.0 GB, KV 0.6 GB, needs 25.0 GB of 30.0 GB
+  studio           layers 40-79     weights 24.4 GB, KV 0.6 GB, needs 25.4 GB of 40.0 GB (requests, embed/head)
 why:
-  - does not fit this Mac at 32768 tokens x 1: needs 51.6 GB of 40.0 GB
-  - the fewest Macs that hold it: 2
-  - studio handles requests on layers 40-79
-  - no profile covers these Macs: the most layers early
+  - split: always splits it (does not fit this Mac at 32768 tokens x 1: needs 49.9 GB of 40.0 GB)
+  - nodes pinned: laptop, studio
+  - cuts pinned: 40
 ```
 
 Models such as Qwen3-VL and Qwen3-Omni keep layer 0 on the coordinator

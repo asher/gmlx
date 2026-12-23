@@ -706,8 +706,9 @@ model's weights.
 - If the gap is small, raise macOS's GPU memory limit
   (`iogpu.wired_limit_mb`) on one or both Macs as described in
   [The GPU memory limit](memory.md#the-gpu-memory-limit).
-- As a last resort, setting `GMLX_OVERCOMMIT=1` on a Mac bypasses its
-  weight-fit check. Loading past physical RAM can trigger heavy swap or
+- As a last resort, set `GMLX_OVERCOMMIT=1` for the server on the Mac
+  that gets the request, and also on the other Mac if its own share is
+  over its limit. Loading past physical RAM can trigger heavy swap or
   freeze macOS.
 
 ### `drain to make room; retry when they are unloaded` (503)

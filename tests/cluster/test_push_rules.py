@@ -2631,3 +2631,98 @@ def test_push_verify_only_no_double_count_symlink_tidy_takeover_claim_and_sweep(
         embeddings=str(up), embeddings_mmproj=None, model_dirs=())) == {
         push._EMBEDDINGS: {"mmproj": None}
     }
+
+
+def test_a_push_finds_a_multi_shard_gguf_in_a_configured_model_subfolder_across_reloads(
+        nodes, tmp_path, monkeypatch, capsys):
+    """A multi-shard GGUF living in a subfolder of model_dirs (as sync-models
+    adds) is used by split loads via segment_dirs: once a config reload adds
+    it, push --verify-only exits 0 and push sends nothing."""
+    from gmlx.cluster.listener import LOOPBACK
+    from gmlx.config import ModelCfg, ServerCfg
+    from gmlx.serve import bridge_vlm
+    from gmlx.serve.patches import cluster as sc
+    from test_residency import make_pool
+
+    a, b = nodes
+    b.listener.stop()
+    b.listener = None
+    src_dir = tmp_path / "src"
+    models_root = tmp_path / "models"
+    sub = models_root / "org__repo"
+    models_root.mkdir()
+    names = [f"big-{i:05d}-of-00002.gguf" for i in (1, 2)]
+    src_shards = [_gguf(src_dir / n, i + 10) for i, n in enumerate(names)]
+    for i, n in enumerate(names):
+        _gguf(sub / n, i + 10)
+
+    started = ServerCfg(
+        model_dirs=[str(models_root)],
+        cluster=ClusterCfg(name="beta", port=0, bind="thunderbolt"),
+    )
+    monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", started)
+    monkeypatch.setattr(bridge_vlm, "_RESOLVED_MODELS", {})
+    _, pool, _ = make_pool(64, {})
+    node = sc.start_cluster(started, pool, home=b.home, addresses=[LOOPBACK])
+    assert node is not None
+    try:
+        beta_id = a.home.find("beta").node_id
+        a.home.update_address(beta_id, LOOPBACK, node.listener.port)
+        monkeypatch.setattr(pairing, "default_home", lambda: a.home.path)
+        monkeypatch.setattr(identity, "default_name", lambda: "alpha")
+        cfg_a = tmp_path / "alpha.yaml"
+        cfg_a.write_text(json.dumps({"cluster": {"name": "alpha"}}))
+        args = ["push", src_shards[0], "--to", "beta", "--config", str(cfg_a)]
+
+        # Before reload, beta has no configured model in sub, so --verify-only exits 1.
+        assert cli.cmd_cluster([*args, "--verify-only"]) == 1
+        assert capsys.readouterr().out == f"beta does not hold {names[0]}\n"
+
+        # Simulate sync-models + config reload adding the multi-shard model in sub.
+        reloaded = ServerCfg(
+            model_dirs=[str(models_root)],
+            models={"big": ModelCfg(id="big", path=str(sub / names[0]))},
+            cluster=started.cluster,
+        )
+        monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", reloaded)
+        monkeypatch.setattr(
+            bridge_vlm,
+            "_RESOLVED_MODELS",
+            {"big": SimpleNamespace(path=str(sub / names[0]))},
+        )
+
+        # After reload, --verify-only exits 0 and push sends nothing.
+        assert cli.cmd_cluster([*args, "--verify-only"]) == 0
+        assert capsys.readouterr().out == (
+            f"beta holds {names[0]} already, in another of its model folders; "
+            "nothing was sent\n"
+        )
+        assert cli.cmd_cluster(args) == 0
+        assert capsys.readouterr().out == (
+            f"beta holds {names[0]} already, in another of its model folders; "
+            "nothing was sent\n"
+        )
+        assert sorted(os.listdir(models_root)) == ["org__repo"]
+    finally:
+        node.stop()
+
+    # Fallback (held_dirs=None, config given) also finds the configured subfolder
+    # and ignores missing relative model paths instead of pulling in os.getcwd().
+    fallback_cfg = ServerCfg(
+        model_dirs=[str(models_root)],
+        models={
+            "big": ModelCfg(id="big", path=f"org__repo/{names[0]}"),
+            "ghost": ModelCfg(id="ghost", path="nonexistent-relative.gguf"),
+        },
+        cluster=started.cluster,
+    )
+    rx_fb = push.Receiver(
+        SimpleNamespace(handle=lambda *a: None, on_session_end=lambda *a: None),
+        str(models_root),
+        0,
+        model_dirs=fallback_cfg.model_dirs,
+        config=fallback_cfg,
+    )
+    held_dirs = rx_fb._held_dirs()
+    assert str(sub) in held_dirs
+    assert os.path.abspath(os.getcwd()) not in held_dirs
