@@ -3084,6 +3084,7 @@ def test_named_python_failure_falls_back_with_cluster_off(monkeypatch, tmp_path,
     monkeypatch.setattr(lc.sys, "platform", "darwin")
     monkeypatch.setattr(lc.procname, "named_python", lambda: None)
     monkeypatch.setattr(lc.procname, "named_python_failure", lambda: "codesign failed (boom)")
+    monkeypatch.setattr(lc, "pid_alive", lambda pid: False)
     monkeypatch.delenv("GMLX_CLUSTER", raising=False)
     monkeypatch.delenv("GMLX_CLUSTER_OFF_REASON", raising=False)
     spawned = []
@@ -3108,6 +3109,7 @@ def test_named_python_failure_falls_back_with_cluster_off(monkeypatch, tmp_path,
                  "--foreground"],
     })
     _restart_spies(monkeypatch)
+    monkeypatch.setattr(lc, "stop", lambda h, p, **kw: lc._remove_run(h, p) or 0)
     monkeypatch.setattr(
         lc, "launch_detached",
         lambda argv, start_timeout=40.0, **kw: lc._spawn_detached(argv, **kw) and 0)
