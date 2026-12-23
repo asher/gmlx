@@ -63,8 +63,14 @@ def rig(monkeypatch):
     monkeypatch.setattr(gov, "_headroom_and_ws",
                         lambda margin: (box["head"] - margin * box["ws"],
                                         box["ws"]))
-    # The machine behind the scripted working set, so the ceiling reads it
-    # and not the host.
+    # The machine behind the scripted working set (a 128 GiB Mac with a
+    # raised 120 GB wired limit, giving the 5% margin), so the ceiling reads
+    # it and not the host.
+    import gmlx.serve.capacity as cap
+
+    monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
+    monkeypatch.setattr(cap, "wired_limit_mb",
+                        lambda: int(box["ws"] / (1 << 20)))
     monkeypatch.setattr(gov.mx, "device_info", lambda *a, **k: {
         "max_recommended_working_set_size": box["ws"],
         "memory_size": box["ws"] / 0.875})
@@ -377,6 +383,24 @@ def test_throttle_cache_env_zero_disables_caching(rig, monkeypatch):
     gov._governor_tick(gen)
     assert st.band == gov.YELLOW
     assert rig["cache_limits"] == [0]
+
+
+def test_yellow_at_default_wired_limit_uses_zero_margin(rig, monkeypatch):
+    import gmlx.serve.capacity as cap
+
+    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
+    monkeypatch.setattr(cap, "wired_limit_mb", lambda: 0)
+    gen = FakeGen(rows=2, rate=3.0e9)
+    st = gov._state(gen)
+    st.obs_delta_ema = 1e9
+    # Full 100 GB headroom (0% margin): 100 / 6 = 16.7 > KY=16 stays green.
+    gov._governor_tick(gen)
+    assert st.band == gov.GREEN
+    # 100 / 6.4 = 15.6 <= KY=16 enters yellow and throttles at full ws + untracked.
+    gen._kq_admit_kv_rates["layers.0.k"]["rate"] = 3.2e9
+    gov._governor_tick(gen)
+    assert st.band == gov.YELLOW
+    assert rig["mem_limits"] == [int(120e9 + 50e9)]
 
 
 def test_disarm_leaves_the_limits_a_later_owner_set(rig):

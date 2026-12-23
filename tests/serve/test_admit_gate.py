@@ -668,19 +668,27 @@ def test_projection_prices_spec_growth(monkeypatch):
 
 
 def test_reserve_geometry_derived_after_walk(monkeypatch):
+    import gmlx.serve.capacity as cap
+
     monkeypatch.delenv("GMLX_ADMIT_RESERVE_GB", raising=False)
+    monkeypatch.setattr(cap, "wired_limit_mb", lambda: 0)
     g = FakeGen(rows=1)
     sm.update_kv_rates(g)
     kv = g._generation_batch.prompt_cache[0]
     cache_bytes = kv.keys.nbytes + kv.values.nbytes
-    want = max(1e9, cache_bytes + g._kq_admit_live_bytes / (1 * 1))
-    assert sm.admit_reserve_bytes(120e9, g) == pytest.approx(want)
-    # no walk yet: the old constant stands in
-    assert sm.admit_reserve_bytes(120e9, FakeGen(rows=1)) == \
+    geom = cache_bytes + g._kq_admit_live_bytes / (1 * 1)
+    # Default macOS wired limit (tight=False): geometry/step without the 1 GB floor.
+    assert sm.admit_reserve_bytes(120e9, g) == pytest.approx(geom)
+    assert sm.admit_reserve_bytes(120e9, FakeGen(rows=1)) == 0.0
+    # Tight raised limit (tight=True): legacy 1 GB floor and 5% pre-walk constant.
+    assert sm.admit_reserve_bytes(120e9, g, tight=True) == pytest.approx(
+        max(1e9, geom))
+    assert sm.admit_reserve_bytes(120e9, FakeGen(rows=1), tight=True) == \
         pytest.approx(max(2e9, 0.05 * 120e9))
     # env still wins
     monkeypatch.setenv("GMLX_ADMIT_RESERVE_GB", "3")
     assert sm.admit_reserve_bytes(120e9, g) == 3e9
+    assert sm.admit_reserve_bytes(120e9, g, tight=True) == 3e9
 
 
 class _AcctKV:

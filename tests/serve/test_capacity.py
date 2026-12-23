@@ -32,6 +32,7 @@ def rig(monkeypatch, tmp_path):
         monkeypatch.setattr(cap.os.path, "getsize",
                             lambda p: int(weights_gb * GB))
         monkeypatch.setattr(tp, "_synth_config", lambda p: dict(cfg))
+        monkeypatch.setattr(cap, "wired_limit_mb", lambda: 0)
         monkeypatch.setattr(cap, "working_set_bytes", lambda: box["ws"])
         import mlx.core as mx
         monkeypatch.setattr(mx, "device_info", lambda: {
@@ -236,12 +237,13 @@ def test_serve_decides_from_the_paths_its_builds_load(
     assert cap.cap_applies()
 
 
-def test_table_math_and_monotone_frontier(rig):
+def test_table_math_and_monotone_frontier(rig, monkeypatch):
+    monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
     path = rig(weights_gb=10.0, ws_gb=20.0)
     t = cap.derive_table(path)
-    # budget 19, minus weights 10 and reserve 1 leaves 8 GB for
-    # w*kv(d) + transient(d)
-    assert t["budget_bytes"] == int(20.0 * GB * 0.95)
+    # Default macOS wired limit (0% margin): budget 20, minus weights 10
+    # and reserve 1 leaves 9 GB for w*kv(d) + transient(d).
+    assert t["budget_bytes"] == int(20.0 * GB)
     ctx = t["max_ctx"]
     assert all(ctx[a] >= ctx[b] for a, b in zip((1, 2, 4, 8, 16),
                                                 (2, 4, 8, 16, 32)))
@@ -253,6 +255,9 @@ def test_table_math_and_monotone_frontier(rig):
     assert 10.0 * GB + kv + tr + 1.0 * GB <= t["budget_bytes"]
     assert t["max_width_at_depth"][4096] >= 1
     assert t["trained_ctx"] == 65536
+    # Explicit margin still trims the working-set budget.
+    monkeypatch.setenv("GMLX_GOV_MARGIN", "0.05")
+    assert cap.derive_table(path)["budget_bytes"] == int(20.0 * GB * 0.95)
 
 
 def test_max_buffer_ceiling_binds(rig):
@@ -554,13 +559,13 @@ def test_preload_gate_judges_the_wired_cap(rig, monkeypatch, engaged):
     monkeypatch.setattr(cap, "_kernel_gate", lambda *a, **k: None)
     if engaged:
         # The cap: 22 GB of RAM less the 2.2 GB reserve and 1 GB wired
-        # outside the server, 18.8 GB, under the 19 GB of the working set
-        # term; 14 GB is held.
+        # outside the server, 18.8 GB, under the 20 GB working set;
+        # 14 GB is held.
         fits, free = 4.7, 4.8
     else:
-        # The 20 GB working set less the 14 GB held, less the 1 GB the
-        # ceiling (19 GB, the working set term) keeps back.
-        fits, free = 4.9, 5.0
+        # The 20 GB working set less the 14 GB held, less the 0.2 GB the
+        # ceiling (19.8 GB, RAM minus the 2.2 GB reserve) keeps back.
+        fits, free = 5.7, 5.8
     cap.preload_gate(fits * GB, "fits")
     with pytest.raises(cap.LoadDeferred,
                        match=f"free working set {free:.1f} GB"):

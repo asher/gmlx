@@ -126,6 +126,7 @@ def is_gate(fixture_function) -> bool:
 def install() -> None:
     """Report the current machine from the lowest reads: MLX's
     ``device_info``, ``os.sysconf("SC_PHYS_PAGES")``,
+    ``gmlx.serve.capacity.wired_limit_mb``,
     ``gmlx.serve.kernel_vm.snapshot``, its live sysctl reads
     (``live_reclaimable_bytes``, ``unwired_bytes``) and the free-RAM reads
     under it.
@@ -134,16 +135,25 @@ def install() -> None:
         return
     import mlx.core as mx
 
-    from gmlx.serve import kernel_vm
+    from gmlx.serve import capacity, kernel_vm
 
     use(*default())
     real_info, real_sysconf = mx.device_info, os.sysconf
+    real_wired = capacity.wired_limit_mb
     real_snapshot, real_selfcheck = kernel_vm.snapshot, kernel_vm.selfcheck
     real_live = kernel_vm.live_reclaimable_bytes
     real_unwired = kernel_vm.unwired_bytes
     _real.update(device_info=real_info, sysconf=real_sysconf,
+                 wired_limit_mb=real_wired,
                  snapshot=real_snapshot, live_reclaimable=real_live,
                  unwired=real_unwired)
+
+    def wired_limit_mb() -> int:
+        if _current["real"]:
+            return real_wired()
+        return 0
+
+    capacity.wired_limit_mb = wired_limit_mb
 
     # A test turns the counters off with kernel_vm._disabled. The reported
     # counters are consistent, so the sysctl cross-check passes; run
@@ -230,13 +240,18 @@ def free_ram_bytes() -> int:
 def real(name: str):
     """The real read ``install`` replaced: ``apc_free_ram`` (the copied
     mlx-vlm apc's stock read), ``vm_stat_free_ram`` (gmlx's
-    /usr/bin/vm_stat read), ``snapshot`` (the mach counters),
-    ``live_reclaimable``, ``unwired`` (their sysctl reads) or ``sysconf``.
+    /usr/bin/vm_stat read), ``wired_limit_mb`` (the macOS iogpu sysctl),
+    ``snapshot`` (the mach counters), ``live_reclaimable``, ``unwired``
+    (their sysctl reads) or ``sysconf``.
     Without the simulation, the bound one."""
     if name in _real:
         return _real[name]
     if name == "sysconf":
         return os.sysconf
+    if name == "wired_limit_mb":
+        from gmlx.serve import capacity
+
+        return capacity.wired_limit_mb
     if name == "apc_free_ram":
         from gmlx._vendor.mlx_vlm import apc
 

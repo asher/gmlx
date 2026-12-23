@@ -880,10 +880,6 @@ def test_chunk_guard_measures_working_peak_and_evicts_deficit_only(monkeypatch):
 
     # Smallest chunk (256) measured over 0.6 GB -> evicts only the deficit (0.2 GB).
     batch._kq_chunk_peaks[256] = 0.8e9
-    monkeypatch.setattr(
-        governor, "_headroom_and_ws",
-        lambda m: (0.6e9 if m else 10e9, 100e9),
-    )
     assert pd._prefill_chunk_guard(batch, 1024) == 256
     assert evicted == [(None, pytest.approx(0.8e9 - 0.6e9))]
 
