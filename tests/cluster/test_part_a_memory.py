@@ -312,6 +312,7 @@ def test_a5_chunk_guard_does_not_fail_on_100x_estimate_and_shrinks_on_real_press
     evicts only the deficit and fails this prompt alone with measured
     numbers."""
     monkeypatch.setenv("GMLX_PREFILL_MIN_STEP", "256")
+    monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "0")
     evicted = []
     monkeypatch.setattr(
         governor, "_evict_registered",
@@ -705,21 +706,31 @@ def test_step_growth_tracks_own_batch_decays_and_tight_keeps_legacy_reserve(
     governor._governor_tick(gen)
     assert getattr(gen, "_kq_step_growth_bytes", 0.0) == 0.0
 
-    # A 1 GB KV growth on the same uids refreshes without changing walk_key.
+    # A 1 GB KV growth on the same uids with active growth > 1 MB refreshes
+    # live_cache_bytes immediately without repeating update_kv_rates.
     cache.offset = 20
+    active[0] = 11e9
     governor._governor_tick(gen)
     assert gen._kq_step_growth_bytes == pytest.approx(1e9)
 
     # Swapping uid at the same row count does not record a join delta as growth.
     gen._generation_batch.uids = [2]
     cache.offset = 50
+    active[0] = 14e9
     governor._governor_tick(gen)
     assert gen._kq_step_growth_bytes == pytest.approx(1e9)
 
-    # Sixteen quiet ticks decay the 1 GB spike back to zero.
+    # Sixteen quiet ticks decay the 1 GB spike back to zero without polling
+    # live_cache_bytes on every tick.
+    calls = []
+    orig_live = memory.live_cache_bytes
+    monkeypatch.setattr(
+        memory, "live_cache_bytes", lambda g: calls.append(1) or orig_live(g)
+    )
     for _ in range(16):
         governor._governor_tick(gen)
     assert gen._kq_step_growth_bytes == 0.0
+    assert len(calls) == 1
 
     # Tight raised limits ignore _kq_step_growth_bytes and keep legacy reserve.
     gen._kq_step_growth_bytes = 40e9
@@ -794,7 +805,23 @@ def test_governor_does_not_fail_prompt_only_batch_on_estimate(monkeypatch):
     assert evicted and evicted[0] > 0
     assert failed == [] and pb._kq_prefill_step_cap == 512
 
-    # Measured headroom <= 0 stops at min_step.
+    # Momentary <= 0 dip at min_step recovers during the bounded wait.
+    head = [-1e8]
+    slept = []
+
+    def fake_sleep(dt):
+        slept.append(dt)
+        head[0] = 2e9
+
+    monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "2.0")
+    monkeypatch.setattr(pd, "_poll_sleep", fake_sleep)
+    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (head[0], 100e9))
+    pb._kq_prefill_step_cap = 256
+    governor._governor_tick(gen)
+    assert slept and failed == []
+
+    # Measured headroom <= 0 that persists stops at min_step.
+    monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "0")
     monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (-1e8, 100e9))
     pb._kq_prefill_step_cap = 256
     governor._governor_tick(gen)
@@ -802,11 +829,12 @@ def test_governor_does_not_fail_prompt_only_batch_on_estimate(monkeypatch):
 
 
 def test_chunk_guard_measures_working_peak_and_evicts_deficit_only(monkeypatch):
-    """A chunk with 0 KV growth that works in 1.0 GB keeps chunk 2 shrunk at
-    256 when 0.6 GB is free, evicts only the deficit, and preserves outer peaks
-    for governor rung measurement."""
+    """Peaks are recorded per chunk size (never scaled up from a smaller tier),
+    chunks grow one doubling at a time, eviction happens only at the smallest
+    chunk or non-positive headroom, and outer peaks stay preserved."""
     monkeypatch.setenv("GMLX_PREFILL_MIN_STEP", "256")
     monkeypatch.setenv("GMLX_PREFILL_DECAY", "0")
+    monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "0")
     evicted = []
     monkeypatch.setattr(
         governor, "_evict_registered",
@@ -843,23 +871,39 @@ def test_chunk_guard_measures_working_peak_and_evicts_deficit_only(monkeypatch):
     pd.with_decayed_step(batch, fn, guard=True)
     assert seen_steps == [512]
     assert evicted == []
-    assert batch._kq_chunk_bytes_per_tok == pytest.approx(1.0e9 / 512)
+    assert batch._kq_chunk_peaks == {512: pytest.approx(1.0e9)}
     assert governor._PEAK_HIGH == pytest.approx(5e9)
 
-    # Chunk 2: measured peak says 1024 needs 2.0 GB > 0.6 GB -> evicts 1.4 GB deficit and shrinks to 256.
-    # Use a tighter free figure so 512 still exceeds it (1.0 GB > 0.6 GB), forcing 256.
-    batch2 = SimpleNamespace(
-        uids=[8], model=SimpleNamespace(config=SimpleNamespace(num_attention_heads=8)),
-        prompt_cache=[], prefill_step_size=1024,
-        _kq_chunk_bytes_per_tok=1.0e9 / 256,
-    )
+    # Chunk 2: 512 is measured over 0.6 GB and 256 is unmeasured -> tries 256 without evicting.
+    assert pd._prefill_chunk_guard(batch, 1024) == 256
+    assert evicted == []
+
+    # Smallest chunk (256) measured over 0.6 GB -> evicts only the deficit (0.2 GB).
+    batch._kq_chunk_peaks[256] = 0.8e9
     monkeypatch.setattr(
         governor, "_headroom_and_ws",
         lambda m: (0.6e9 if m else 10e9, 100e9),
     )
-    step2 = pd._prefill_chunk_guard(batch2, 1024)
-    assert step2 == 256
-    assert evicted == [(None, pytest.approx(4.0e9 - 0.6e9))]
+    assert pd._prefill_chunk_guard(batch, 1024) == 256
+    assert evicted == [(None, pytest.approx(0.8e9 - 0.6e9))]
+
+    # E4B doubling: a 256-token peak of 0.24 GB with 1.5 GB free grows one
+    # doubling at a time (256 -> 512 -> 1024 -> 2048) with zero eviction.
+    evicted.clear()
+    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (1.5e9, 100e9))
+    e4b = SimpleNamespace(
+        uids=[11], model=SimpleNamespace(config=SimpleNamespace(num_attention_heads=8)),
+        prompt_cache=[], prefill_step_size=2048,
+        _kq_chunk_peaks={256: 0.24e9},
+    )
+    assert pd._prefill_chunk_guard(e4b, 2048) == 512
+    e4b._kq_chunk_peaks[512] = 0.35e9
+    assert pd._prefill_chunk_guard(e4b, 2048) == 1024
+    e4b._kq_chunk_peaks[1024] = 0.55e9
+    assert pd._prefill_chunk_guard(e4b, 2048) == 2048
+    e4b._kq_chunk_peaks[2048] = 0.85e9
+    assert pd._prefill_chunk_guard(e4b, 2048) == 2048
+    assert evicted == []
 
     # Exact head == 0.0 on an unmeasured chunk still triggers a positive evict.
     evicted.clear()
@@ -870,15 +914,57 @@ def test_chunk_guard_measures_working_peak_and_evicts_deficit_only(monkeypatch):
         pd._prefill_chunk_guard(batch, 1024)
     assert evicted and evicted[0][1] > 0 and cleared
 
-    # Short cut chunk does not amplify fixed working peak per token, and bool
-    # return from fn does not record cols=1.
+    # Short cut chunk does not record under a larger tier, and bool return
+    # from fn does not record cols=1.
     batch_short = SimpleNamespace(
         uids=[10], model=SimpleNamespace(config=SimpleNamespace(num_attention_heads=8)),
         prompt_cache=[], prefill_step_size=1024,
     )
-    pd._record_chunk_growth(batch_short, 8, 0.0, active[0], 0.0)
-    assert getattr(batch_short, "_kq_chunk_bytes_per_tok", None) is None
+    pd._record_chunk_growth(batch_short, 8, 0.0, active[0], 0.0, step_ran=1024)
+    assert getattr(batch_short, "_kq_chunk_peaks", None) is None
     assert pd._chunk_cols(True) == 0
+
+
+def test_chunk_guard_never_stops_on_foreign_peak_and_waits_out_dip(monkeypatch):
+    """Other work taking 4 GB during a 256-token chunk with 3 GB free must not
+    stop the prompt. A momentary dip to <= 0 recovers via the bounded wait."""
+    monkeypatch.setenv("GMLX_PREFILL_MIN_STEP", "256")
+    monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "2.0")
+    monkeypatch.setattr(governor, "_evict_registered", lambda *a, **k: 0.0)
+    monkeypatch.setattr(governor, "_clear_cache", lambda: None)
+    monkeypatch.setattr(governor, "_ceiling_bytes", lambda ws, m: ws)
+
+    # Foreign 4 GB peak attributed to the 256-token chunk while 3 GB is free:
+    # peak never stops the prompt; it runs 256.
+    batch = SimpleNamespace(
+        uids=[12], model=SimpleNamespace(config=SimpleNamespace(num_attention_heads=8)),
+        prompt_cache=[], prefill_step_size=2048,
+        _kq_chunk_peaks={256: 4.0e9},
+    )
+    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (3.0e9, 100e9))
+    assert pd._prefill_chunk_guard(batch, 2048) == 256
+
+    # Free memory dips to 0.0 for a moment and comes back during the wait.
+    head = [0.0]
+    slept = []
+
+    def fake_sleep(dt):
+        slept.append(dt)
+        head[0] = 1.5e9
+
+    monkeypatch.setattr(pd, "_poll_sleep", fake_sleep)
+    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (head[0], 100e9))
+    assert pd._prefill_chunk_guard(batch, 2048) == 256
+    assert slept
+
+    # Persistent <= 0 stops only after the wait, without citing chunk peak.
+    monkeypatch.setattr(pd, "_poll_sleep", lambda dt: None)
+    monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "0")
+    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (-0.2e9, 100e9))
+    with pytest.raises(pd.PrefillMemoryError) as exc:
+        pd._prefill_chunk_guard(batch, 2048)
+    assert "-0.20 GB" in str(exc.value)
+    assert "measured chunk need" not in str(exc.value)
 
 
 def test_chunk_guard_shrinks_at_governed_stops_at_macos_limit(monkeypatch):
@@ -886,6 +972,7 @@ def test_chunk_guard_shrinks_at_governed_stops_at_macos_limit(monkeypatch):
     between the two shrinks chunks to min_step without stopping the prompt.
     Stopping happens only when free memory drops past the 120.3 GB limit."""
     monkeypatch.setenv("GMLX_PREFILL_MIN_STEP", "256")
+    monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "0")
     monkeypatch.setattr(capacity, "margin", lambda *a, **k: 0.05)
     monkeypatch.setattr(governor, "_evict_registered", lambda *a, **k: 0.0)
     monkeypatch.setattr(governor, "_ceiling_bytes", lambda ws, m: ws * (1.0 - m))

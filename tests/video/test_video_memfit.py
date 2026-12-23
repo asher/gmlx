@@ -382,6 +382,34 @@ def _fasth3(w, h, f, budget):
         audio_latents=audio, pixels=w * h, variant=hf.FASTH3, budget=budget)
 
 
+def _h3_base(w, h, f, text=1024, budget=None):
+    """An h3-base plan on the measured files with no LoRA."""
+    rows, audio = memfit.clip_rows(hf.FAMILY, frames=f, width=w, height=h,
+                                   text=text)
+    return memfit.plan_memory(
+        "h3", dit=FILES["dit"], encoder=FILES["encoder"], vae=FILES["vae"],
+        audio_vae=FILES["audio_vae"], rows=rows, text=text,
+        audio_latents=audio, pixels=w * h, budget=budget)
+
+
+def test_h3_base_and_portrait_clips_match_the_video_page(no_overcommit):
+    """docs/video.md's h3-base column and 768x1344 10 s portrait example."""
+    b32 = capacity.ram_budget_bytes(32 * GiB)
+    b36 = capacity.ram_budget_bytes(36 * GiB)
+    b48 = capacity.ram_budget_bytes(48 * GiB)
+    assert _h3_base(1344, 768, 124, budget=b32).fits
+    assert _h3_base(768, 768, 362, budget=b32).fits
+    assert not _h3_base(1344, 768, 243, budget=b32).fits
+    assert _h3_base(1344, 768, 243, budget=b36).fits
+    assert _h3_base(1344, 768, 362, budget=b48).fits
+    assert _h3(768, 1344, 243, text=1024, budget=b48).fits
+    assert not _h3(768, 1344, 243, text=1024, budget=b36).fits
+    assert _h3_base(768, 1344, 243, text=1024, budget=b36).fits
+    assert not _h3_base(768, 1344, 243, text=1024, budget=b32).fits
+    assert _fasth3(768, 1344, 243, b48).fits
+    assert not _fasth3(768, 1344, 243, b36).fits
+
+
 def test_on_32_gb_fasth3_makes_768x768_clips_and_not_the_default(
         no_overcommit):
     """FastH3's plan for 1344x768x124 puts the denoise phase over a 32 GB

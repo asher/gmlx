@@ -237,7 +237,7 @@ gmlx video generate h3 --size 768x1344 --seconds 10 --prompt "..."
 ```
 
 This portrait clip needs 48 GB with `h3`, 36 GB with `h3-base`, or
-64 GB with `fasth3`.
+48 GB with `fasth3`.
 
 The Turbo LoRAs were made for a short side of 768, as in 1344x768,
 768x1344 and 768x768. A longer or larger clip takes more memory, and its
@@ -248,7 +248,7 @@ The largest clip each Mac makes:
 
 | Mac memory | `h3` and `h3-fast` | `h3-base` | `fasth3` |
 |------------|--------------------|-----------|----------|
-| 32 GB | 1344x768, 5 s, or 768x768 up to 10 s | 1344x768, 5 s, or 768x768 up to 10 s | 768x768, 5 s |
+| 32 GB | 1344x768, 5 s, or 768x768 up to 10 s | 1344x768, 5 s, or 768x768 up to 15 s | 768x768, 5 s |
 | 36 GB | 1344x768, 5 s, or 768x768 up to 15 s | 1344x768 up to 10 s, or 768x768 up to 15 s | 1344x768, 5 s, or 768x768 up to 10 s |
 | 48 GB | 1344x768 up to 15 s | 1344x768 up to 15 s | 1344x768 up to 10 s, or 768x768 up to 15 s |
 | 64 GB or more | 1344x768 up to 15 s | 1344x768 up to 15 s | 1344x768 up to 15 s |

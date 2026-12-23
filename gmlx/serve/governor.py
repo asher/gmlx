@@ -145,6 +145,7 @@ import enum
 import logging
 import math
 import os
+import sys
 import threading
 import time
 import weakref
@@ -333,6 +334,7 @@ class _GovState:
         self.last_live: float | None = None
         self.last_live_rows = 0
         self.last_live_uids: tuple = ()
+        self.live_sampled_tick = -999
         self.step_growth_window: deque[float] = deque(maxlen=16)
         # cached slow samples
         self.reg_bytes = 0.0
@@ -1770,6 +1772,7 @@ def _governor_tick(gen) -> None:
     # most 8x, so a wrong demand model can throttle but cannot shed
     # until real allocations corroborate it
     active = float(mx.get_active_memory())
+    active_grew = st.last_active is not None and (active - st.last_active) > 1e6
     if st.last_active is not None:
         delta = max(0.0, active - st.last_active)
         st.obs_delta_ema = 0.8 * st.obs_delta_ema + 0.2 * delta
@@ -1778,19 +1781,31 @@ def _governor_tick(gen) -> None:
         getattr(getattr(gen, "_generation_batch", None), "uids", None) or ()
     )
     if rows_now > 0:
-        cur_live = live_cache_bytes(gen)
-        if (st.last_live is not None and rows_now == st.last_live_rows
-                and uids_now == st.last_live_uids):
-            st.step_growth_window.append(max(0.0, cur_live - st.last_live))
-        st.last_live = cur_live
-        st.last_live_rows = rows_now
-        st.last_live_uids = uids_now
+        same_batch = (
+            st.last_live is not None
+            and rows_now == st.last_live_rows
+            and uids_now == st.last_live_uids
+        )
+        # Re-read cache metadata only on batch change, active growth > 1 MB,
+        # or every 16 ticks, avoiding a full layer walk on quiet decode ticks.
+        if (not same_batch or active_grew
+                or st.tick_no - st.live_sampled_tick >= 16):
+            cur_live = live_cache_bytes(gen)
+            st.live_sampled_tick = st.tick_no
+            if same_batch:
+                st.step_growth_window.append(max(0.0, cur_live - (st.last_live or 0.0)))
+            st.last_live = cur_live
+            st.last_live_rows = rows_now
+            st.last_live_uids = uids_now
+        else:
+            st.step_growth_window.append(0.0)
         if st.step_growth_window:
             gen._kq_step_growth_bytes = max(st.step_growth_window)
     else:
         st.last_live = None
         st.last_live_rows = 0
         st.last_live_uids = ()
+        st.live_sampled_tick = -999
     rate = min(rate, max(8.0 * st.obs_delta_ema, 64e6))
     demand = rate + oneshot
     # The headroom counts the tables held in memory as room. Where the
@@ -1971,6 +1986,17 @@ def _governor_tick(gen) -> None:
             head_macos, ws_macos = _headroom_and_ws(0.0)
             if head_macos is not None:
                 head_macos += dropping() + _shed_pending()
+            if head_macos is not None and head_macos <= 0.0:
+                pb = gen._prompt_batch
+                cur_step = (getattr(pb, "_kq_prefill_step_cap", None)
+                            or getattr(pb, "prefill_step_size", None))
+                min_step = max(1, int(_env_f("GMLX_PREFILL_MIN_STEP", 256)))
+                if not (isinstance(cur_step, int) and cur_step > min_step):
+                    from gmlx.gen import prefill_decay as _pd
+
+                    head_macos, ws_macos = _pd._wait_for_macos_room(
+                        sys.modules[__name__], head_macos, ws_macos or ws
+                    )
             if head_macos is not None and head_macos <= 0.0:
                 _enter(gen, st, RED, ws, margin)
                 if not _refusal_backoff(st) and _shed_allowed(st):
