@@ -78,6 +78,13 @@ _TOUCH_STEP = 1024
 # governor's floor can be read as 0.
 _WARM_BLOCK = 8 << 20
 _WARM_FLOOR = 4 << 30
+# Pages per mincore span (16384 * 16 KiB = 256 MiB) and minimum sampling period.
+_RESIDENT_SPAN_PAGES = 16384
+_SAMPLE_PERIOD_S = 10.0
+_SAMPLE_LOCK = threading.Lock()
+_LIVE: weakref.WeakSet["TableReadAhead"] = weakref.WeakSet()
+_LIVE_GEN = 0
+_SAMPLE: dict = {"bytes": None, "at": None, "busy": False}
 
 
 def readahead_enabled() -> bool:
@@ -87,7 +94,7 @@ def readahead_enabled() -> bool:
 def _free_bytes() -> int | None:
     """Free memory now, file cache not counted."""
     try:
-        from gmlx.serve.kernel_vm import _sysctl_count
+        from gmlx.memory.kernel import _sysctl_count
 
         n = _sysctl_count("vm.page_free_count")
     except Exception:
@@ -174,6 +181,7 @@ class TableReadAhead:
         # close's shutdown of it, so no job is queued behind the stop and
         # no read is handed to a pool that is shut down.
         self._lock = threading.Lock()
+        self._map_lock = threading.Lock()
         self._idle = threading.Condition()
         self._pending = 0
         self.stats = {"submits": 0, "tokens": 0, "pages": 0, "cold": 0,
@@ -185,6 +193,10 @@ class TableReadAhead:
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="gmlx-table-ahead-hash")
         self._thread.start()
+        with _SAMPLE_LOCK:
+            global _LIVE_GEN
+            _LIVE.add(self)
+            _LIVE_GEN += 1
 
     def submit(self, spans) -> None:
         """Queue ``spans``, each ``(tokens, start, end)``. Returns at
@@ -402,6 +414,23 @@ class TableReadAhead:
                   os.path.basename(self.path), read / 2**30,
                   (end - lo) / 2**30, self.stats["warm_seconds"], why)
 
+    def resident_bytes(self) -> int | None:
+        """Bytes of the table resident in the OS file cache via chunked mincore."""
+        lo = self.offset // self.page * self.page
+        hi = min(self._size, self.offset + self.rows * self.row_bytes)
+        span = _RESIDENT_SPAN_PAGES * self.page
+        pages = 0
+        for off in range(lo, hi, span):
+            n = min(span, hi - off)
+            vec = (ctypes.c_ubyte * -(-n // self.page))()
+            with self._map_lock:
+                if self._closed:
+                    return None
+                if self._libc.mincore(self._addr + off, n, vec) != 0:
+                    return None
+            pages += int((np.frombuffer(vec, dtype=np.uint8) & 1).sum())
+        return pages * self.page
+
     def close(self) -> None:
         """Stop the threads, unmap, close. Idempotent. The coordinator
         drops what is still queued and exits. A worker inside a touch
@@ -421,13 +450,72 @@ class TableReadAhead:
         with self._idle:
             clear = self._idle.wait_for(lambda: self._touching == 0, 5.0)
         self._table_bytes = None
+        with _SAMPLE_LOCK:
+            global _LIVE_GEN
+            _LIVE.discard(self)
+            _LIVE_GEN += 1
+            if not _LIVE:
+                _SAMPLE.update(bytes=None, at=None)
         if not clear:
             _log.warning("table read-ahead: a reader is still on %s; its "
                          "mapping stays", os.path.basename(self.path))
             return
         self._bytes = None
-        self._libc.munmap(self._addr, self._size)
+        with self._map_lock:
+            self._libc.munmap(self._addr, self._size)
         os.close(self._fd)
+
+
+def _sample_resident() -> None:
+    """Take one residency sample of every open read-ahead's table."""
+    total: int | None = None
+    with _SAMPLE_LOCK:
+        gen = _LIVE_GEN
+        live = list(_LIVE)
+    try:
+        for ra in live:
+            n = ra.resident_bytes()
+            if n is not None:
+                total = n if total is None else total + n
+    except Exception:
+        _log.debug("table residency sample failed", exc_info=True)
+    finally:
+        with _SAMPLE_LOCK:
+            if _LIVE and gen == _LIVE_GEN:
+                _SAMPLE.update(bytes=total, at=time.monotonic(), busy=False)
+            else:
+                _SAMPLE.update(bytes=None, at=None, busy=False)
+
+
+def table_cache_bytes() -> int | None:
+    """Last sampled file-cache residency of streamed lookup tables.
+
+    Starts a one-shot background thread at most once per _SAMPLE_PERIOD_S
+    so /v1/metrics never blocks on mincore. None with no live table read-ahead
+    or until the first sample completes.
+    """
+    with _SAMPLE_LOCK:
+        if not _LIVE:
+            _SAMPLE.update(bytes=None, at=None)
+            return None
+        at = _SAMPLE["at"]
+        due = not _SAMPLE["busy"] and (
+            at is None or time.monotonic() - at >= _SAMPLE_PERIOD_S
+        )
+        if due:
+            _SAMPLE["busy"] = True
+        last = _SAMPLE["bytes"]
+    if due:
+        try:
+            threading.Thread(
+                target=_sample_resident,
+                daemon=True,
+                name="gmlx-table-resident",
+            ).start()
+        except Exception:
+            with _SAMPLE_LOCK:
+                _SAMPLE["busy"] = False
+    return last
 
 
 def readahead_of(model):

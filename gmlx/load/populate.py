@@ -382,10 +382,12 @@ def _streamed_tables(paths: list[str], keep=None) -> dict[str, list[tuple[int, i
     gate uses). Empty when the headers cannot be read: the populate is
     a speedup, so it then reads whole files as before."""
     try:
-        from gmlx.device import metal_value
+        from gmlx.device import stream_budget_bytes
         from gmlx.stream.table_stream import streamed_table_ranges
 
-        budget = int(0.9 * metal_value("max_recommended_working_set_size"))
+        budget = stream_budget_bytes()
+        if budget is None:
+            return {}
         ranges = (streamed_table_ranges(list(paths), budget) if keep is None
                   else streamed_table_ranges(list(paths), budget, keep=keep))
     except Exception:
@@ -486,9 +488,11 @@ def maybe_populate_for_load(paths: list[str], log=print, *, keep=None,
             if kept is None:
                 return
             total = sum(b - a for runs in kept.values() for a, b in runs)
-        from gmlx.device import metal_value
+        from gmlx.device import stream_budget_bytes
 
-        budget = int(0.9 * metal_value("max_recommended_working_set_size"))
+        budget = stream_budget_bytes()
+        if budget is None:
+            return
     except Exception:
         return
     if not paths or total > budget:

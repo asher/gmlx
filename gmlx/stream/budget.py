@@ -84,9 +84,9 @@ def reclaimable_ram_bytes() -> int | None:
     The governor's floor measure; the loader's read when the mach
     counters are unavailable."""
     try:
-        from gmlx.serve.kernel_vm import reclaimable_bytes
+        from gmlx.memory import kernel as _kernel
 
-        v = reclaimable_bytes()
+        v = _kernel.reclaimable_bytes()
     except Exception:
         v = None
     if v is not None:
@@ -124,11 +124,11 @@ def unwired_ram_bytes() -> int | None:
     cache, does not. Falls back to RAM less the mach counters' wired and
     compressor pages, then to ``reclaimable_ram_bytes``."""
     try:
-        from gmlx.serve import kernel_vm
+        from gmlx.memory import kernel as _kernel
 
-        v = kernel_vm.unwired_bytes()
+        v = _kernel.unwired_bytes()
         if v is None:
-            s = kernel_vm.snapshot()
+            s = _kernel.snapshot()
             ram = ram_bytes()
             if s is not None and ram:
                 v = ram - s["wired"] - s["compressor"]
@@ -141,9 +141,9 @@ def unwired_ram_bytes() -> int | None:
 
 def kernel_floor_bytes() -> float:
     """The governor's kernel reclaimable floor."""
-    from gmlx.serve.governor import _kernel_floor_bytes
+    from gmlx.memory import kernel as _kernel
 
-    return float(_kernel_floor_bytes())
+    return float(_kernel.kernel_floor_bytes())
 
 
 def host_floor_bytes(ram: int | None) -> int:
@@ -532,13 +532,13 @@ def _available_ram_bytes(include_inactive: bool = True) -> int | None:
     ``include_inactive=False`` is the stricter set (free + purgeable;
     Mach's free holds the speculative pages) for a caller that must not
     take the page cache."""
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as _kernel
 
     if include_inactive:
-        live = kernel_vm.live_reclaimable_bytes()
+        live = _kernel.live_reclaimable_bytes()
         if live is not None:
             return int(live)
-    s = kernel_vm.snapshot()
+    s = _kernel.snapshot()
     if s is not None:
         if include_inactive:
             return (s["free"] - s["speculative"] + s["purgeable"]

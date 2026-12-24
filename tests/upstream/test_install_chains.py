@@ -47,13 +47,12 @@ _REPLACEMENTS = {
     # it after.
     "serve/patches/chat_behavior.py::install_thinking_budget_fix"
     "::_make_thinking_budget_criteria",
-    # The wired limit sweep: a no-op setter, and wired_limit bodies that
-    # skip the sweep or warn once.
-    "stream/wired_limit.py::_neutralize_wired_limit_sweep::_no_sweep",
-    "stream/wired_limit.py::_neutralize_wired_limit_sweep::_quiet_wired_limit",
-    "stream/wired_limit.py::_install_wired_limit_warn_once"
+    # The wired limit sweep: wired_limit bodies that skip the sweep or
+    # warn once.
+    "memory/limits.py::pin_wired::_quiet_wired_limit",
+    "memory/limits.py::install_wired_limit_warn_once"
     "::_warn_once_wired_limit",
-    "stream/wired_limit.py::configure_cpu_device::_wired_noop",
+    "memory/limits.py::configure_cpu_device::_wired_noop",
     # Fields of the chat backend each builder makes.
     "tui/chat.py::_backend_mtp_text::_new_text_cache",
     "tui/chat.py::_backend_plain_text::_new_text_cache",

@@ -368,16 +368,14 @@ def _small_moe(monkeypatch, budget_bytes):
 def test_stream_experts_streams_a_model_under_the_budget(monkeypatch):
     import types
 
-    import mlx.core as mx
-
-    from gmlx.upstream.patching import wrapped_with
+    from gmlx.memory import limits as mem_limits
 
     model, glu = _small_moe(monkeypatch, 1 << 40)
     cli._apply_placement(types.SimpleNamespace(stream_experts=True, gguf=None), model)
     assert glu.__class__.__name__.endswith("_CPUOffload")       # wrapped
     assert getattr(glu, "_kq_cpu_only", False)                  # experts stream
     assert model._kq_streaming is True
-    assert wrapped_with(mx.set_wired_limit, "_kq_no_sweep")     # sweep neutralized
+    assert mem_limits.wired_pinned()                            # sweep neutralized
 
 
 def test_stream_flags_price_the_prefill_step_the_run_asks_for(monkeypatch):

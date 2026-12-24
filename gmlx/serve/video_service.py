@@ -134,6 +134,15 @@ class ServedVideo:
         builds them."""
         return int(self.plan.lora_term)
 
+    def cache_figures(self) -> tuple:
+        """(adapter bytes, cache bytes, cache room) beside weights."""
+        from .image_service import cache_figures
+
+        adapters, caches, room = cache_figures(self.pipe)
+        with self.captions_lock:
+            rows = sum(int(a.nbytes) for a in self.captions.values())
+        return adapters, caches + rows, room + int(self.plan.captions)
+
 
 def _log_line(*parts) -> None:
     _log.info(" ".join(str(p) for p in parts))

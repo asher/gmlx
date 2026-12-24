@@ -637,7 +637,8 @@ def _modeled_memory(monkeypatch, *, cap: bool, wired_cache: bool):
     import time
 
     from gmlx.cluster import memory as cm
-    from gmlx.serve import governor, idle_release, kernel_vm, residency_keepalive
+    from gmlx.memory import ceiling as mem_ceiling, kernel as mem_kernel
+    from gmlx.serve import governor, idle_release, residency_keepalive
 
     m = SimpleNamespace(landed=0, cache=0, clears=0, on_yield=None)
 
@@ -645,12 +646,12 @@ def _modeled_memory(monkeypatch, *, cap: bool, wired_cache: bool):
         m.clears += 1
         m.cache = 0
     monkeypatch.setattr(mx, "clear_cache", clear)
-    monkeypatch.setattr(capacity, "cap_applies", lambda: cap)
-    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 60 * GB)
-    monkeypatch.setattr(capacity, "working_set_bytes", lambda: 60 * GB)
-    monkeypatch.setattr(pd, "headroom_bytes", lambda m_=None: (
+    monkeypatch.setattr(mem_ceiling, "cap_applies", lambda: cap)
+    monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: 60 * GB)
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: 60 * GB)
+    monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda m_=None: (
         5 * GB + m.landed - (m.cache if cap else 0)))
-    monkeypatch.setattr(kernel_vm, "unwired_bytes", lambda: int(
+    monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: int(
         6 * GB + m.landed - (m.cache if wired_cache else 0)))
     monkeypatch.setattr(governor, "armed_kernel_floor_bytes", lambda: 1 * GB)
     monkeypatch.setattr(capacity, "_SETTLE_S", 0.0)
@@ -863,12 +864,13 @@ def test_build_segment_isolates_env_table_hold_and_weights_owner_per_thread(
         monkeypatch):
     import os
 
+    from gmlx.memory import ceiling as mem_ceiling
     from gmlx.stream import table_stream as ts
 
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
     for name in ("_UNTRACKED_WEIGHTS", "_UNTRACKED_OWNERS"):
-        monkeypatch.setattr(pd, name, {})
-    monkeypatch.setattr(pd, "_WEIGHTS_OWNER", None)
+        monkeypatch.setattr(mem_ceiling, name, {})
+    monkeypatch.setattr(mem_ceiling, "_WEIGHTS_OWNER", None)
 
     entered = threading.Event()
     release = threading.Event()
@@ -903,26 +905,27 @@ def test_build_segment_isolates_env_table_hold_and_weights_owner_per_thread(
         assert ts.stream_ple_env() == ""
         assert ts.table_hold_allowed("/iso.gguf") is False
         pd.note_untracked_weights(5678, key=("other", "/enc.gguf"))
-        assert ("/iso.gguf", None, SEGMENT_KIND, 2, 4) not in pd._UNTRACKED_OWNERS.get(
+        assert ("/iso.gguf", None, SEGMENT_KIND, 2, 4) not in mem_ceiling._UNTRACKED_OWNERS.get(
             ("other", "/enc.gguf"), set())
     finally:
         release.set()
         t.join(30)
     entry = box["entry"]
     assert inside == {"ple": "memory", "hold": True}
-    assert entry.cache_key in pd._UNTRACKED_OWNERS.get(("seg", "/iso.gguf"), set())
+    assert entry.cache_key in mem_ceiling._UNTRACKED_OWNERS.get(("seg", "/iso.gguf"), set())
     pool.release(entry)
     pool.evict(entry.cache_key)
     # Segment eviction forgets only segment weights, not concurrent encoder weights.
-    assert ("other", "/enc.gguf") in pd._UNTRACKED_WEIGHTS
+    assert ("other", "/enc.gguf") in mem_ceiling._UNTRACKED_WEIGHTS
 
 
 def test_shared_segment_source_key_entries_are_counted_and_shed_together(monkeypatch):
     from gmlx.cluster import memory as cm
+    from gmlx.memory import ceiling as mem_ceiling
 
     for name in ("_UNTRACKED_WEIGHTS", "_UNTRACKED_OWNERS"):
-        monkeypatch.setattr(pd, name, {})
-    monkeypatch.setattr(pd, "_WEIGHTS_OWNER", None)
+        monkeypatch.setattr(mem_ceiling, name, {})
+    monkeypatch.setattr(mem_ceiling, "_WEIGHTS_OWNER", None)
     _, pool, _ = make_pool(64, {})
     shared_key = ("/shared.gguf", 2, 4)
 

@@ -26,14 +26,14 @@ def landed(monkeypatch):
     recorded in order."""
     import mlx.core as mx
 
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as mem_kernel
 
     events: list = []
     monkeypatch.setattr(cm, "_dirty", True)
     monkeypatch.setattr(cm, "_landed_bytes", LANDED)
     monkeypatch.setattr(mx, "clear_cache", lambda: events.append("clear"))
     monkeypatch.setattr(mx, "get_cache_memory", lambda: CACHED)
-    monkeypatch.setattr(kernel_vm, "unwired_bytes", lambda: events.append("read") or BASE)
+    monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: events.append("read") or BASE)
     return events
 
 
@@ -98,10 +98,10 @@ def test_a_read_off_the_decode_path_clears_mlx_cache_first(site, landed, monkeyp
 @pytest.fixture(params=[True, False], ids=["limit raised", "limit 0"])
 def raised(request, monkeypatch):
     """MLX's wired limit raised, as a generation holds it, or at 0."""
-    from gmlx.stream import wired_limit
+    from gmlx.memory import limits as mem_limits
 
-    monkeypatch.setattr(wired_limit, "_LIMIT_NOW", GB if request.param else 0)
-    assert wired_limit.wired_limit_raised() is request.param
+    monkeypatch.setattr(mem_limits, "_LIMIT_NOW", GB if request.param else 0)
+    assert mem_limits.wired_limit_raised() is request.param
     return request.param
 
 
@@ -141,10 +141,12 @@ def test_a_follower_report_never_clears(cap, landed, monkeypatch):
     Under the wired cap the headroom counts MLX's cache as used, so the
     landed bytes it holds read as free; off the cap the report reads the
     headroom as it stands."""
-    monkeypatch.setattr("gmlx.serve.capacity.cap_applies", lambda: cap)
-    monkeypatch.setattr("gmlx.gen.prefill_decay.headroom_bytes",
+    from gmlx.memory import ceiling as mem_ceiling
+
+    monkeypatch.setattr(mem_ceiling, "cap_applies", lambda: cap)
+    monkeypatch.setattr(mem_ceiling, "headroom_bytes",
                         lambda: landed.append("read") or BASE)
-    monkeypatch.setattr("gmlx.gen.prefill_decay.own_wired_bytes", lambda: 0)
+    monkeypatch.setattr(mem_ceiling, "own_wired_bytes", lambda: 0)
     for _ in range(2):
         assert cm.node_memory_report()["headroom_bytes"] == (
             BASE + min(LANDED, CACHED) if cap else BASE)
@@ -158,9 +160,9 @@ def test_at_wired_limit_0_the_chunk_guard_answers_the_same_across_a_clear(landed
     a clear does not turn its answer."""
     import mlx.core as mx
 
-    from gmlx.stream import wired_limit
+    from gmlx.memory import limits as mem_limits
 
-    monkeypatch.setattr(wired_limit, "_LIMIT_NOW", 0)
+    monkeypatch.setattr(mem_limits, "_LIMIT_NOW", 0)
     monkeypatch.setattr(cm, "_landed_bytes", GB)
     monkeypatch.setattr(mx, "get_cache_memory", lambda: GB)
     keep = BASE + GB // 2
@@ -192,7 +194,7 @@ def test_the_wired_limit_reads_raised_only_while_mlx_holds_it_raised(monkeypatch
     reaches MLX; a hold that keeps it at 0 reads as not raised."""
     import mlx.core as mx
 
-    from gmlx.stream import wired_limit
+    from gmlx.memory import limits as mem_limits
 
     asked: list = []
 
@@ -202,18 +204,18 @@ def test_the_wired_limit_reads_raised_only_while_mlx_holds_it_raised(monkeypatch
         return prev
 
     monkeypatch.setattr(mx, "set_wired_limit", fake)
-    monkeypatch.setattr(wired_limit, "_LIMIT_NOW", 0)
-    wired_limit.track_wired_limit()
-    wired_limit.track_wired_limit()             # once
+    monkeypatch.setattr(mem_limits, "_LIMIT_NOW", 0)
+    mem_limits.track_wired_limit()
+    mem_limits.track_wired_limit()             # once
     mx.set_wired_limit(8 * GB)
-    assert asked == [8 * GB] and wired_limit.wired_limit_raised()
-    with wired_limit.wired_limit_held():
-        assert not wired_limit.wired_limit_raised()
+    assert asked == [8 * GB] and mem_limits.wired_limit_raised()
+    with mem_limits.wired_limit_held():
+        assert not mem_limits.wired_limit_raised()
         mx.set_wired_limit(4 * GB)              # recorded, held at 0
-        assert not wired_limit.wired_limit_raised()
-    assert asked == [8 * GB, 0, 4 * GB] and wired_limit.wired_limit_raised()
+        assert not mem_limits.wired_limit_raised()
+    assert asked == [8 * GB, 0, 4 * GB] and mem_limits.wired_limit_raised()
     mx.set_wired_limit(0)
-    assert not wired_limit.wired_limit_raised()
+    assert not mem_limits.wired_limit_raised()
 
 
 def test_the_landed_bytes_count_until_the_clear_and_no_further_than_the_cache(

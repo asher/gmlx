@@ -111,7 +111,26 @@ sections and fields.
     "concurrency": {"decode_batch": 8, "queue_cap": 16, "in_flight": 2, "waiting": 0},
     "queue": {"waiting": 0, "cap": 16, "eta_s": 0, "rejections": 0, "last_reject_reason": null},
     "governor": {"band": "green", "enabled": true},
-    "memory": {"active_bytes": 24696061952, "cache_bytes": 1073741824, "headroom_bytes": 60129542144},
+    "memory": {
+      "active_bytes": 24696061952,
+      "cache_bytes": 1073741824,
+      "headroom_bytes": 60129542144,
+      "ceiling_bytes": 85899345920,
+      "owners": [
+        {"owner": "weights", "bytes": 21474836480, "room_bytes": null,
+         "evictable": false, "evictions_total": 0, "evicted_bytes_total": 0},
+        {"owner": "buffer_cache", "bytes": 1073741824, "room_bytes": 6442450944,
+         "evictable": false, "evictions_total": 0, "evicted_bytes_total": 0}
+      ],
+      "limits": {
+        "wired_bytes": 85899345920,
+        "wired_holder": "generation",
+        "memory_bytes": 85899345920,
+        "memory_holder": null,
+        "cache_bytes": 6442450944,
+        "cache_holder": "startup"
+      }
+    },
     "rates": {"decode_tok_s": 41.3, "decode_streams": 2, "prefill_tok_s_recent": 612.0,
               "decode_tok_s_recent": 21.8, "decode_tok_s_lifetime": 22.4},
     "requests": [
@@ -131,7 +150,7 @@ sections and fields.
 | `requests` | One row per request, queued rows first. `state` is `queued`, `prefill` or `decode`. |
 | `resident_models` | Each loaded model, with its own `in_flight` and its `kind`, `chat` or `image`. Each model decodes on its own engine, so compare it with `decode_batch`. |
 | `governor` | The memory band, `green`, `yellow`, `orange` or `red`, and what the governor has done. |
-| `memory` | Active and cached bytes, free working set, and for a [streamed](streaming.md) model its [arena](glossary.md#arena). |
+| `memory` | Active, cached, headroom, ceiling, per-owner bytes, active MLX limits, and any [streamed](streaming.md) [arena](glossary.md#arena). |
 | `capacity` | The capacity table that the plan route reads. |
 | `rates` | Decode rate now, means over recent requests, and the lifetime mean. |
 | `images` | OpenAI image route job counts (done, failed, cancelled, active) and median times. Excludes [step route](internals/image-steps.md) work. |

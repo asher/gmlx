@@ -9,7 +9,7 @@ import mlx.nn as nn
 import pytest
 
 import gmlx.gen.prefill_decay as pd
-import gmlx.serve.capacity as capacity
+import gmlx.memory.ceiling as mem_ceiling
 
 MIB = 2**20
 ROW = 1 * MIB
@@ -23,8 +23,8 @@ def _room(monkeypatch):
     monkeypatch.delenv("GMLX_PREFILL_MIN_STEP", raising=False)
     monkeypatch.delenv("GMLX_PREFILL_DECAY", raising=False)
     monkeypatch.delenv("PREFILL_STEP_SIZE", raising=False)
-    monkeypatch.setattr(capacity, "working_set_bytes", lambda: 100 * MIB)
-    monkeypatch.setattr(capacity, "ceiling_bytes",
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: 100 * MIB)
+    monkeypatch.setattr(mem_ceiling, "ceiling_bytes",
                         lambda ws, m=None, outside=0.0: ws)
 
 
@@ -233,7 +233,7 @@ def test_a_load_during_the_room_sum_leaves_no_stale_room(monkeypatch):
             _weights(20)            # a model loads while the room is summed
         return 100 * MIB
 
-    monkeypatch.setattr(capacity, "working_set_bytes", ws)
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", ws)
     assert pd.prefill_room_bytes() == 90 * MIB     # the sum it started from
     assert pd.prefill_room_bytes() == 70 * MIB     # not cached: re-summed
 

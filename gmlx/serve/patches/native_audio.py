@@ -171,6 +171,15 @@ def row_cache(model) -> _RowCache:
         return cache
 
 
+def cache_figures() -> tuple[int, int | None]:
+    """Return (bytes, room_bytes) of audio row caches for /v1/metrics."""
+    with _lock:
+        caches = list(_CACHES.values())
+    if not caches:
+        return 0, None
+    return sum(int(c.bytes) for c in caches), sum(int(c.cap) for c in caches)
+
+
 def held_bytes(skip=()) -> int:
     """Encoder rows the server holds: every row cache, the clips of
     requests in flight that no cache holds, and the captures waiting for

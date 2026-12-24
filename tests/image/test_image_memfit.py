@@ -1832,7 +1832,7 @@ def test_bounded_cache_lowers_the_limit_for_its_span(cache_limit):
     with memfit.bounded_cache(5 << 20):
         assert _limit_now() == 5 << 20
         with memfit.bounded_cache(1 << 20):
-            assert _limit_now() == 5 << 20
+            assert _limit_now() == 1 << 20
         assert _limit_now() == 5 << 20
     assert _limit_now() == 1 << 40
     with pytest.raises(KeyError):

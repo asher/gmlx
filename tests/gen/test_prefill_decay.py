@@ -204,9 +204,11 @@ def test_seed_step_honors_kill_switch(monkeypatch):
 
 
 def _fresh_registry(monkeypatch):
-    monkeypatch.setattr(pd, "_UNTRACKED_WEIGHTS", {})
-    monkeypatch.setattr(pd, "_UNTRACKED_OWNERS", {})
-    monkeypatch.setattr(pd, "_WEIGHTS_OWNER", None)
+    import gmlx.memory.ceiling as mem_ceiling
+
+    monkeypatch.setattr(mem_ceiling, "_UNTRACKED_WEIGHTS", {})
+    monkeypatch.setattr(mem_ceiling, "_UNTRACKED_OWNERS", {})
+    monkeypatch.setattr(mem_ceiling, "_WEIGHTS_OWNER", None)
 
 
 def test_note_untracked_weights_unkeyed_dropped(monkeypatch):
@@ -221,7 +223,9 @@ def test_note_untracked_weights_unkeyed_dropped(monkeypatch):
 def test_note_untracked_weights_same_key_first_wins(monkeypatch):
     # a drafter reloading the target's GGUF maps the same pages: the
     # re-registration must not double the count (it serialized admissions)
-    monkeypatch.setattr(pd, "_UNTRACKED_WEIGHTS", {})
+    import gmlx.memory.ceiling as mem_ceiling
+
+    monkeypatch.setattr(mem_ceiling, "_UNTRACKED_WEIGHTS", {})
     key = ("/models/a.gguf",)
     pd.note_untracked_weights(87 * GB, key=key)
     pd.note_untracked_weights(87 * GB, key=key)
@@ -234,7 +238,9 @@ def test_note_untracked_weights_first_wins_over_phantom(monkeypatch):
     # when active memory tracks the wire bytes, the bracketed first walk
     # registers ~0; a re-walk with no read of its own sees no delta and
     # would register the full bytes again - it must not override the first
-    monkeypatch.setattr(pd, "_UNTRACKED_WEIGHTS", {})
+    import gmlx.memory.ceiling as mem_ceiling
+
+    monkeypatch.setattr(mem_ceiling, "_UNTRACKED_WEIGHTS", {})
     key = ("/models/a.gguf",)
     pd.note_untracked_weights(0, key=key)
     pd.note_untracked_weights(28 * GB, key=key)
@@ -309,10 +315,12 @@ def test_deduct_shrinks_registration_floored_at_zero(monkeypatch):
 
 
 def _fresh_streamed(monkeypatch):
+    import gmlx.memory.ceiling as mem_ceiling
+
     _fresh_registry(monkeypatch)
-    monkeypatch.setattr(pd, "_STREAMED_TRACKED", {})
-    monkeypatch.setattr(pd, "_STREAMED_CAP", {})
-    monkeypatch.setattr(pd, "_BUILD_CREDIT", {})
+    monkeypatch.setattr(mem_ceiling, "_STREAMED_TRACKED", {})
+    monkeypatch.setattr(mem_ceiling, "_STREAMED_CAP", {})
+    monkeypatch.setattr(mem_ceiling, "_BUILD_CREDIT", {})
 
 
 def test_streamed_credit_raises_headroom(monkeypatch):
@@ -371,7 +379,7 @@ def test_headroom_reads_the_wired_cap_only_where_it_applies(monkeypatch,
     # the buffer cache as free. One under the wired cap measures it
     # under the cap, at the margin passed, and counts the cache
     # as used: MLX wires it beside the active bytes.
-    import gmlx.serve.capacity as capacity
+    import gmlx.memory.ceiling as mem_ceiling
 
     _fresh_streamed(monkeypatch)
     _active(monkeypatch)                  # 120 GB working set, 10 GB active
@@ -382,8 +390,8 @@ def test_headroom_reads_the_wired_cap_only_where_it_applies(monkeypatch,
         margins.append(m)
         return 100 * GB
 
-    monkeypatch.setattr(capacity, "wired_cap_bytes", cap)
-    monkeypatch.setattr(capacity, "_CAP", engaged)
+    monkeypatch.setattr(mem_ceiling, "wired_cap_bytes", cap)
+    monkeypatch.setattr(mem_ceiling, "_CAP", engaged)
     if engaged:
         assert pd.headroom_bytes(0.07) == 100 * GB - 10 * GB - 3 * GB
         assert margins == [0.07]
@@ -467,9 +475,11 @@ def test_release_takes_back_credit_and_cap(monkeypatch):
                                    cap=170 * GB)
     pd.note_streamed_tracked_bytes(109 * GB, key=key, source="experts",
                                    cap=170 * GB)
+    import gmlx.memory.ceiling as mem_ceiling
+
     pd.release_streamed_tracked_bytes(100 * GB, key, "experts")
     assert pd.streamed_tracked_bytes() == 63 * GB
-    assert pd._STREAMED_CAP[key] == 70 * GB
+    assert mem_ceiling._STREAMED_CAP[key] == 70 * GB
     pd.release_streamed_tracked_bytes(50 * GB, key, "experts")
     # The experts credit clamps at zero, and the cap falls by all 50 GB:
     # the tracker stopped counting each freed byte.
@@ -970,9 +980,11 @@ GIB = float(1 << 30)
 
 def _hcap(monkeypatch, *, gate=True, noted=8 * GIB, room=55 * GB,
           legacy=6.0 * GB):
+    import gmlx.memory.ceiling as mem_ceiling
+
     monkeypatch.delenv("GMLX_PREFILL_SCORE_CAP_GB", raising=False)
     monkeypatch.setenv("GMLX_PREFILL_HEADROOM_CAP", "1" if gate else "0")
-    monkeypatch.setattr(pd, "_NOTED_CACHE_LIMIT", noted)
+    monkeypatch.setattr(mem_ceiling, "_NOTED_CACHE_LIMIT", noted)
     monkeypatch.setattr(pd, "_headroom_bytes", lambda: room)
     monkeypatch.setattr(pd, "_WS_CAP_BYTES", legacy)
 
@@ -1020,11 +1032,13 @@ def test_headroom_cap_never_below_legacy(monkeypatch):
 
 
 def test_note_cache_limit_none_clears(monkeypatch):
-    monkeypatch.setattr(pd, "_NOTED_CACHE_LIMIT", None)
+    import gmlx.memory.ceiling as mem_ceiling
+
+    monkeypatch.setattr(mem_ceiling, "_NOTED_CACHE_LIMIT", None)
     pd.note_cache_limit(8 * GIB)
-    assert pd._NOTED_CACHE_LIMIT == 8 * GIB
+    assert mem_ceiling._NOTED_CACHE_LIMIT == 8 * GIB
     pd.note_cache_limit(None)
-    assert pd._NOTED_CACHE_LIMIT is None
+    assert mem_ceiling._NOTED_CACHE_LIMIT is None
 
 
 def test_seed_cap_unchanged_by_gate(monkeypatch):
@@ -1186,23 +1200,23 @@ def test_a_prefill_beside_a_decode_reads_the_buffers_its_last_step_freed_as_room
     the cap."""
     import mlx.core as mx
 
-    import gmlx.serve.capacity as capacity
+    import gmlx.memory.ceiling as mem_ceiling
 
     monkeypatch.setenv("GMLX_PREFILL_SCORE_CAP_GB", "1")
-    monkeypatch.setattr(pd, "untracked_weight_bytes", lambda: 0.0)
-    monkeypatch.setattr(pd, "streamed_tracked_bytes", lambda: 0.0)
+    monkeypatch.setattr(mem_ceiling, "untracked_weight_bytes", lambda: 0.0)
+    monkeypatch.setattr(mem_ceiling, "streamed_tracked_bytes", lambda: 0.0)
     mx.clear_cache()
     mx.synchronize()
     # Room for 2048 MB with half a GiB to spare, which a freed GiB uses up.
     need = 2 * (pd.beside_transient_bytes(2048) + pd._body_cap_bytes()) + 0.5 * GIB
     base = need + mx.get_active_memory() + mx.get_cache_memory()
     if under_cap:
-        monkeypatch.setattr(capacity, "_CAP", True)
-        monkeypatch.setattr(capacity, "wired_cap_bytes", lambda ws=None, m=None: base)
+        monkeypatch.setattr(mem_ceiling, "_CAP", True)
+        monkeypatch.setattr(mem_ceiling, "wired_cap_bytes",
+                            lambda ws=None, m=None: base)
     else:
-        monkeypatch.setattr(capacity, "_CAP", False)
-        monkeypatch.setattr(pd, "metal_value",
-                            lambda k: base if k == "max_recommended_working_set_size" else None)
+        monkeypatch.setattr(mem_ceiling, "_CAP", False)
+        monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: base)
     assert pd.beside_cap_mb(2048) == 2048
     a = mx.ones((int(GIB) // 4,), dtype=mx.float32)
     mx.eval(a)
@@ -1244,12 +1258,12 @@ def test_a_prefill_beside_a_decode_spends_no_room_a_held_table_or_build_holds(
     the top."""
     import mlx.core as mx
 
-    import gmlx.serve.capacity as capacity
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.stream.table_hold as table_hold
 
     monkeypatch.setenv("GMLX_PREFILL_SCORE_CAP_GB", "1")
-    monkeypatch.setattr(pd, "untracked_weight_bytes", lambda: 0.0)
-    monkeypatch.setattr(pd, "streamed_tracked_bytes", lambda: 0.0)
+    monkeypatch.setattr(mem_ceiling, "untracked_weight_bytes", lambda: 0.0)
+    monkeypatch.setattr(mem_ceiling, "streamed_tracked_bytes", lambda: 0.0)
     mx.clear_cache()
     free = {"bytes": 0.0}
 
@@ -1257,18 +1271,16 @@ def test_a_prefill_beside_a_decode_spends_no_room_a_held_table_or_build_holds(
         return (free["bytes"] + mx.get_active_memory()
                 + (mx.get_cache_memory() if under_cap else 0))
 
-    monkeypatch.setattr(capacity, "_CAP", under_cap)
+    monkeypatch.setattr(mem_ceiling, "_CAP", under_cap)
     if under_cap:
-        monkeypatch.setattr(capacity, "wired_cap_bytes",
+        monkeypatch.setattr(mem_ceiling, "wired_cap_bytes",
                             lambda ws=None, m=None: base())
     else:
-        monkeypatch.setattr(
-            pd, "metal_value",
-            lambda k: base() if k == "max_recommended_working_set_size" else None)
+        monkeypatch.setattr(mem_ceiling, "working_set_bytes", base)
     hold = 63 * GIB
     monkeypatch.setattr(table_hold, "reclaimable_bytes",
                         lambda early=None: hold if held == "table" else 0)
-    monkeypatch.setattr(pd, "_build_credit_locked",
+    monkeypatch.setattr(mem_ceiling, "_build_credit_locked",
                         lambda active: hold if held == "build" else 0.0)
     free["bytes"] = 2 * GIB
     assert pd.headroom_bytes() == pytest.approx(65 * GIB, rel=1e-3)

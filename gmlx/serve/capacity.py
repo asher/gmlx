@@ -35,20 +35,20 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-import time
 import weakref
-from collections import deque
-from typing import Callable, NoReturn, TypeAlias
 from types import SimpleNamespace
+from typing import Callable, NoReturn, TypeAlias
+
+from gmlx.memory import ceiling as _mem_ceiling
+from gmlx.memory import kernel as _mem_kernel
+from gmlx.memory.ceiling import (
+    GB as GB,
+    OVER_SHARE as OVER_SHARE,
+    RAISED_OUTSIDE_MIN_BYTES as RAISED_OUTSIDE_MIN_BYTES,
+    TIGHT_SHARE as TIGHT_SHARE,
+)
 
 _log = logging.getLogger(__name__)
-
-GB = 1e9
-
-# memfit's share bars, moved here so the user-facing accounting and the
-# boot accounting read one source (values preserved).
-TIGHT_SHARE = 0.65   # above this share of RAM, KV headroom gets scarce
-OVER_SHARE = 0.85    # above this, the GPU path can't hold weights+cache
 
 _WIDTHS = (1, 2, 4, 8, 16, 32)
 _DEPTHS = (4096, 16384, 65536)
@@ -63,364 +63,98 @@ _UNSTAMPED_WARNED: dict = {}
 
 
 def overcommit() -> bool:
-    return os.environ.get("GMLX_OVERCOMMIT", "0") == "1"
-
-
-RAISED_OUTSIDE_MIN_BYTES = 32e9
+    return _mem_ceiling.overcommit()
 
 
 def wired_limit_mb() -> int:
-    """macOS ``iogpu.wired_limit_mb`` sysctl (0 at default or off Darwin)."""
-    import ctypes
-    import sys
-
-    if sys.platform != "darwin":
-        return 0
-    try:
-        libc = ctypes.CDLL(None)
-        val = ctypes.c_uint64(0)
-        size = ctypes.c_size_t(ctypes.sizeof(val))
-        rc = libc.sysctlbyname(
-            b"iogpu.wired_limit_mb",
-            ctypes.byref(val),
-            ctypes.byref(size),
-            None,
-            0,
-        )
-        if rc != 0:
-            return 0
-        if size.value == 4:
-            return int(ctypes.c_uint32.from_buffer(val).value)
-        return int(val.value)
-    except Exception:
-        return 0
+    return _mem_ceiling.wired_limit_mb()
 
 
 def _explicit_margin() -> float | None:
-    if "GMLX_GOV_MARGIN" not in os.environ:
-        return None
-    raw = os.environ.get("GMLX_GOV_MARGIN", "").strip()
-    if not raw:
-        return None
-    try:
-        return float(raw)
-    except ValueError:
-        return 0.05
+    return _mem_ceiling._explicit_margin()
 
 
 def tight_raised_limit(ws: float | None = None, mem: float | None = None,
                        wired_mb: int | None = None, *,
                        hypothetical: bool = False) -> bool:
-    """Whether a raised GPU wired limit leaves under 32 GB of RAM outside it.
-
-    At the macOS default (``iogpu.wired_limit_mb == 0``), or when a raised
-    limit leaves at least 32 GB of RAM outside it, the ceiling is the limit
-    itself with no extra percentage held back. Callers pricing an arbitrary
-    box (``stream.plan.ceiling_for``) pass ``hypothetical=True`` so a ``ws``
-    above Apple's default ratio counts as raised.
-    """
-    from gmlx.device import metal_value
-
-    if mem is None:
-        try:
-            mem = float(metal_value("memory_size"))
-        except Exception:
-            mem = None
-    if hypothetical:
-        if ws is None or mem is None or mem <= 0:
-            return False
-        if ws <= working_set_for_ram(mem) * 1.01:
-            return False
-        return (mem - ws) < RAISED_OUTSIDE_MIN_BYTES
-    if wired_mb is None:
-        wired_mb = wired_limit_mb()
-    if wired_mb <= 0:
-        return False
-    if mem is None or mem <= 0:
-        return True
-    limit_bytes = float(wired_mb) * (1 << 20)
-    if ws is not None:
-        limit_bytes = max(limit_bytes, float(ws))
-    return (mem - limit_bytes) < RAISED_OUTSIDE_MIN_BYTES
+    return _mem_ceiling.tight_raised_limit(
+        ws, mem, wired_mb, hypothetical=hypothetical)
 
 
 def margin(ws: float | None = None, mem: float | None = None,
            wired_mb: int | None = None, *,
            hypothetical: bool = False) -> float:
-    """Margin fraction taken off the GPU working set.
-
-    Explicit ``GMLX_GOV_MARGIN`` always wins. Otherwise returns 0.0 at the
-    default macOS limit or when a raised limit leaves at least 32 GB of RAM
-    outside, and 0.05 when a raised limit leaves less than 32 GB outside.
-    """
-    explicit = _explicit_margin()
-    if explicit is not None:
-        return explicit
-    return 0.05 if tight_raised_limit(
-        ws, mem, wired_mb, hypothetical=hypothetical) else 0.0
+    return _mem_ceiling.margin(ws, mem, wired_mb, hypothetical=hypothetical)
 
 
 def working_set_bytes() -> float | None:
-    from gmlx.device import metal_value
-
-    try:
-        ws = float(metal_value("max_recommended_working_set_size"))
-    except Exception:
-        return None
-    return ws if ws > 0 else None
+    return _mem_ceiling.working_set_bytes()
 
 
 def reserve_bytes(mem_size: float) -> float:
-    """Bytes left to the kernel and every other process on the box
-    (GMLX_GOV_RESERVE_GB, default max(2 GB, 10% of RAM))."""
-    default = max(2e9, 0.10 * mem_size)
-    try:
-        return float(os.environ.get("GMLX_GOV_RESERVE_GB",
-                                    str(default / 1e9))) * 1e9
-    except ValueError:
-        return default
+    return _mem_ceiling.reserve_bytes(mem_size)
 
 
 def ceiling_bytes(ws: float, m: float | None = None,
                   outside: float = 0.0) -> float:
-    """The one ceiling on tracked bytes: Metal's recommended working
-    set less the margin (0 at default macOS limit or with >= 32 GB outside
-    a raised limit, 5% when a raised limit leaves less than 32 GB outside,
-    or ``GMLX_GOV_MARGIN`` when set), never closer to physical RAM than
-    the reserve plus ``outside``, the memory wired outside this process."""
-    from gmlx.device import metal_value
-
-    try:
-        mem = float(metal_value("memory_size"))
-    except Exception:
-        mem = None
-    eff_m = margin(ws, mem, wired_mb=wired_limit_mb()) if m is None else m
-    cap = ws * (1.0 - eff_m)
-    if mem is None:
-        return cap
-    return min(cap, mem - reserve_bytes(mem) - outside)
+    return _mem_ceiling.ceiling_bytes(ws, m, outside)
 
 
-# The kernel's wired bytes before this process wired any of its own, read
-# once per process (note_outside_wired); None until then.
-_OUTSIDE_WIRED: float | None = None
+def ceiling_in_force() -> dict | None:
+    return _mem_ceiling.ceiling_in_force()
 
 
 def note_outside_wired() -> float:
-    """Read the memory wired outside this process, once: the kernel's
-    wired page count, taken by ``decide_cap`` in a process it puts under
-    the wired cap, before its first load wires anything (MLX wires
-    nothing until a wired limit is set). Later calls return the first
-    reading. 0 when the counters cannot be read."""
-    global _OUTSIDE_WIRED
-    if _OUTSIDE_WIRED is None:
-        from . import kernel_vm
-
-        snap = kernel_vm.snapshot()
-        _OUTSIDE_WIRED = float(snap["wired"]) if snap else 0.0
-    return _OUTSIDE_WIRED
+    return _mem_ceiling.note_outside_wired()
 
 
 def outside_wired_bytes() -> float:
-    """The reading ``note_outside_wired`` took, 0 before it ran."""
-    return _OUTSIDE_WIRED or 0.0
-
-
-# The memory wired outside this process as the governor's tick last priced
-# it live, the kernel wired count of the last reading, the most this
-# process held wired since that count, and the readings of the counts
-# within the window (note_live_outside_wired); None and empty until the
-# first read. No lock: every caller and the governor tick run on the
-# generation thread.
-_OUTSIDE_LIVE: float | None = None
-_WIRED_SEEN: float | None = None
-_OWN_PEAK: float | None = None
-# (_now(), reading) of each new count, oldest first.
-_LIVE_READS: deque = deque()
-# How long a rise in the live reading holds before the cap prices it:
-# longer than the driver takes to release a buffer the process freed.
-_LIVE_WINDOW_S = 1.0
-_now = time.monotonic
+    return _mem_ceiling.outside_wired_bytes()
 
 
 def note_live_outside_wired(wired: float, own: float) -> None:
-    """Book the memory wired outside this process, read live: the kernel's
-    wired bytes ``wired`` less what the process holds wired
-    (``prefill_decay.own_wired_bytes``, passed as ``own``). The governor's
-    tick calls it in a process under the wired cap, with one
-    host_statistics64 read and no device sync. To a process outside the
-    platform, that call returns a fresh count about once a second and a
-    cached reply in between, so a count equal to the last one is a stale
-    read: it adds no reading and keeps the most the process held. A new
-    count is read against the most the process held since the last one,
-    at the ticks and just before each clear of MLX's cache
-    (``note_own_before_clear``), so its own frees never read as memory
-    wired outside it.
-
-    The driver also releases a buffer the process freed a few hundred ms
-    after the process stops counting it, and a new count that lands
-    before the driver has finished holds that buffer as if it were wired
-    outside. The reading priced is the least of the readings in force
-    over the last ``_LIVE_WINDOW_S`` (W): a fall prices at once, and a
-    rise, such a release among them, prices once the reading has held
-    for W. A rise counts as held when no lower reading is left in the
-    window, so a count read W after the last lower one prices as it is.
-
-    Two limits follow, each bounded. A low reading prices until W after
-    the next new count, up to D + W after it was read, where D is the gap
-    to that count: about a second between dense ticks, 1.5 to 2.5 s in a
-    deep prefill and longer on an idle server. The cap stays bounded by
-    max(startup, live) through it (``priced_outside_wired_bytes``). And
-    when the process frees what it held and the driver releases it
-    before the next new count, that count reads short of the memory
-    wired outside by up to the free. The window holds that under-read W
-    longer than the count alone would, with the startup reading as its
-    floor."""
-    global _OUTSIDE_LIVE, _WIRED_SEEN, _OWN_PEAK
-    now = _now()
-    peak = own if _OWN_PEAK is None else max(_OWN_PEAK, own)
-    if wired == _WIRED_SEEN:
-        _OWN_PEAK = peak
-    else:
-        _WIRED_SEEN = wired
-        _OWN_PEAK = own
-        _LIVE_READS.append((now, max(0.0, float(wired) - float(peak))))
-    # Keep the newest reading at least the window old, and each later one.
-    while (len(_LIVE_READS) > 1
-           and _LIVE_READS[1][0] <= now - _LIVE_WINDOW_S):
-        _LIVE_READS.popleft()
-    if _LIVE_READS:
-        _OUTSIDE_LIVE = min(v for _, v in _LIVE_READS)
+    _mem_ceiling.note_live_outside_wired(wired, own)
 
 
 def note_own_held(own: float) -> None:
-    """Raise the most this process held since the last kernel count to
-    ``own``, read off the governor's tick."""
-    global _OWN_PEAK
-    _OWN_PEAK = own if _OWN_PEAK is None else max(_OWN_PEAK, own)
+    _mem_ceiling.note_own_held(own)
 
 
 def note_own_before_clear() -> None:
-    """Book what this process holds just before the generation thread
-    clears MLX's cache: the most it held through the chunk or step,
-    whose transients sit in the cache until the clear. The tick after
-    the clear reads a count from the driver's release lag, or one cached
-    from mid-chunk, and prices it against at least that
-    (``note_live_outside_wired``). Nothing outside the wired cap."""
-    if not cap_applies():
-        return
-    from gmlx.gen.prefill_decay import own_wired_bytes
-
-    own = own_wired_bytes()
-    if own is not None:
-        note_own_held(own)
+    _mem_ceiling.note_own_before_clear()
 
 
 def priced_outside_wired_bytes() -> float:
-    """The memory wired outside this process that the wired cap is priced
-    from: the startup reading (``note_outside_wired``), or the governor's
-    live one (``note_live_outside_wired``) while it is higher. A rise
-    outside lowers the cap; a fall lifts it back no further than the
-    startup figure."""
-    start = outside_wired_bytes()
-    live = _OUTSIDE_LIVE
-    return start if live is None else max(start, live)
-
-
-# Whether this process plans and limits under the wired cap, decided once
-# before its first load (decide_cap); None until then.
-_CAP: bool | None = None
+    return _mem_ceiling.priced_outside_wired_bytes()
 
 
 def decide_cap(loads, env=None, announce: bool = False) -> bool:
-    """Decide once, before the process loads anything, whether it plans
-    and limits under the wired cap for its whole life: when the load of
-    any of ``loads``, (path, stream placement) pairs, is predicted to map
-    a streamable table outside MLX's tracker
-    (``table_stream.predicts_untracked``). A load may carry its own env
-    window as a third item, else ``env`` prices it. Serve passes its
-    configured models at start; a command passes its one model. The cap
-    then goes in at once (``stream.wired_limit.install_wired_cap``),
-    after the memory wired outside the process is read. Later calls keep
-    the first decision, so a model it did not predict maps its table
-    tracked."""
-    global _CAP
-    if _CAP is None:
-        from gmlx.stream.table_stream import predicts_untracked
-
-        _CAP = any(predicts_untracked(load[0], load[1],
-                                      load[2] if len(load) > 2 else env)
-                   for load in loads)
-        if _CAP:
-            from gmlx.stream.wired_limit import install_wired_cap
-
-            note_outside_wired()
-            install_wired_cap(announce=announce)
-    return _CAP
+    return _mem_ceiling.decide_cap(loads, env=env, announce=announce)
 
 
 def cap_applies() -> bool:
-    """Whether this process plans and limits under the wired cap
-    (``decide_cap``). Every other process plans under ``ceiling_bytes``
-    and keeps MLX's own memory limit."""
-    return bool(_CAP)
+    return _mem_ceiling.cap_applies()
 
 
 def wired_cap_bytes(ws: float | None = None,
                     m: float | None = None) -> float | None:
-    """The ceiling this process plans under. In a process under the wired
-    cap ``decide_cap`` decided (``cap_applies``), the cap: the lower of
-    the working set less the margin and the RAM less the reserve and the
-    memory wired outside the process (``ceiling_bytes``), read before its
-    first load and live on the governor's tick, whichever is higher
-    (``priced_outside_wired_bytes``), so the cap never rises past its
-    startup figure. The governor plans under it, and
-    ``stream.wired_limit.install_wired_cap`` clamps ``mx.set_wired_limit``
-    to it and sets the MLX memory limit to it, so the buffer cache yields
-    there instead of taking a fixed share. The memory limit is set once,
-    at the startup figure: while memory wired outside holds the cap below
-    it, the buffer cache can fill past the cap until a governor tick reads
-    yellow and its throttle sets the limit from the live cap. In any
-    other process, ``ceiling_bytes``. None when the device cannot be
-    read."""
-    if ws is None:
-        ws = working_set_bytes()
-    if ws is None:
-        return None
-    if not cap_applies():
-        return ceiling_bytes(ws, m)
-    return max(0.0, ceiling_bytes(ws, m, priced_outside_wired_bytes()))
+    return _mem_ceiling.wired_cap_bytes(ws, m)
 
 
 def working_budget_bytes() -> float | None:
-    """The serve working budget: ``wired_cap_bytes``."""
-    return wired_cap_bytes()
+    return _mem_ceiling.working_budget_bytes()
 
 
 def working_set_for_ram(ram: float) -> float:
-    """Metal's recommended working set on a Mac with ``ram`` bytes of RAM,
-    as the planner assumes it without Metal: 2/3 of the RAM, and 3/4 from
-    64 GB."""
-    return ram * (3 / 4 if ram >= 64 << 30 else 2 / 3)
+    return _mem_ceiling.working_set_for_ram(ram)
 
 
 def ram_budget_bytes(ram: float) -> float:
-    """The working budget of a Mac with ``ram`` bytes of RAM: its working
-    set less the margin, and never closer to the RAM than the reserve."""
-    ws = working_set_for_ram(ram)
-    return min(ws * (1.0 - margin(ws, ram, wired_mb=0)),
-               ram - reserve_bytes(ram))
+    return _mem_ceiling.ram_budget_bytes(ram)
 
 
 def classify_weight_share(size_bytes: int, ram_bytes: int) -> str:
-    """memfit's fit classes, derived here: fits / tight / over
-    (boundaries inclusive on the safe side, matching memfit)."""
-    share = size_bytes / ram_bytes if ram_bytes else 0.0
-    if share <= TIGHT_SHARE:
-        return "fits"
-    if share <= OVER_SHARE:
-        return "tight"
-    return "over"
+    return _mem_ceiling.classify_weight_share(size_bytes, ram_bytes)
 
 
 def get_table() -> dict | None:
@@ -1549,7 +1283,6 @@ def _kernel_gate(weight_bytes: float, model_id: str,
         from gmlx.cluster import memory as cluster_memory
 
         from .governor import armed_kernel_floor_bytes
-        from .kernel_vm import unwired_bytes
 
         floor = max(float(armed_kernel_floor_bytes() or 0.0),
                     float(floor_bytes))
@@ -1557,7 +1290,7 @@ def _kernel_gate(weight_bytes: float, model_id: str,
             return
         def sample():
             cluster_memory.clear_if_dirty()
-            v = unwired_bytes()
+            v = _mem_kernel.unwired_bytes()
             return None if v is None else v + freeing_now(freeing_bytes)
         free = sample()
     except Exception:

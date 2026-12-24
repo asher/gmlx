@@ -83,13 +83,9 @@ def synth_config_from_scans(scans) -> dict | None:
 
 
 def working_set_bytes() -> float | None:
-    from gmlx.device import metal_value
+    from gmlx.memory import ceiling as _ceiling
 
-    try:
-        ws = float(metal_value("max_recommended_working_set_size"))
-    except Exception:
-        return None
-    return ws if ws > 0 else None
+    return _ceiling.working_set_bytes()
 
 
 def _kv_costs(cfg: dict):

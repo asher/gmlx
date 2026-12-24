@@ -690,17 +690,16 @@ def test_available_drained_charges_live_arena(monkeypatch, engaged):
     the buffer cache yields at the cap, so its limit takes no share."""
     import mlx.core as mx
 
-    import gmlx.gen.prefill_decay as pd
-    import gmlx.serve.capacity as capacity
+    import gmlx.memory.ceiling as mem_ceiling
     from gmlx.stream import installs
 
     monkeypatch.setattr(mx, "device_info", lambda: {
         "max_recommended_working_set_size": 100e9})
-    monkeypatch.setattr(pd, "untracked_weight_bytes", lambda: 10e9)
-    monkeypatch.setattr(pd, "_NOTED_CACHE_LIMIT", int(4e9))
+    monkeypatch.setattr(mem_ceiling, "untracked_weight_bytes", lambda: 10e9)
+    monkeypatch.setattr(mem_ceiling, "_NOTED_CACHE_LIMIT", int(4e9))
     monkeypatch.setattr(installs, "_ARENAS", [])
-    monkeypatch.setattr(capacity, "_CAP", engaged)
-    monkeypatch.setattr(capacity, "wired_limit_mb", lambda: 0)
+    monkeypatch.setattr(mem_ceiling, "_CAP", engaged)
+    monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 0)
     # No admission reserve is subtracted from drained room under A5/A6.
     base = 90e9
     assert mp.available_drained_bytes() == pytest.approx(base)
@@ -728,16 +727,15 @@ def small_mac(monkeypatch):
     """A 5.7 GB working set with 2.5 GB of weights: 1.2 GB of room."""
     import mlx.core as mx
 
-    import gmlx.serve.capacity as capacity
-    import gmlx.gen.prefill_decay as pd
+    import gmlx.memory.ceiling as mem_ceiling
     from gmlx.stream import installs
 
     monkeypatch.delenv("GMLX_ADMIT_RESERVE_GB", raising=False)
     monkeypatch.delenv("GMLX_PREFLIGHT_MEM", raising=False)
-    monkeypatch.setattr(capacity, "wired_limit_mb", lambda: 0)
+    monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 0)
     monkeypatch.setattr(mx, "device_info", lambda: {
         "max_recommended_working_set_size": 5.7e9})
-    monkeypatch.setattr(pd, "untracked_weight_bytes", lambda: 4.5e9)
+    monkeypatch.setattr(mem_ceiling, "untracked_weight_bytes", lambda: 4.5e9)
     monkeypatch.setattr(installs, "_ARENAS", [])
     monkeypatch.setattr("gmlx.stream.expert_streaming.experts_streamed",
                         lambda m: False)

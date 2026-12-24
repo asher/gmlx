@@ -35,6 +35,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for Flash-422B drafters.
 - Opt-in rolling suffix context copy reuses repeated runs from both the prompt
   and generated output on MTP and Tree-DFlash2 decoding.
+- `/v1/metrics` now reports `server.memory` (ceiling, machine VM counters,
+  per-owner memory inventory, table cache bytes, and active MLX limits) and
+  kernel floor action metrics under `server.governor`.
 
 ### Changed
 
@@ -72,6 +75,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   512 MB cache limit.
 - `gmlx serve` leaves SIGTERM ignored when the program that started it had
   ignored it.
+- An image job on a server short of memory no longer leaves MLX's buffer cache
+  stuck at the image job's 2 GiB limit after it finishes.
+- Two overlapping generations no longer drop the GPU wired limit to zero while
+  the second generation is still running.
 
 ## [0.5.14] - 2026-12-20
 

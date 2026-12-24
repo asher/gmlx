@@ -215,6 +215,9 @@ class PrefillFeeder:
         self._sources: dict[int, object] = {}  # li -> ArenaSources to copy
         self._bytes_staged = 0
         self._bytes_copied = 0
+        from .installs import record_ring
+
+        record_ring(self)
 
     def _alloc_slots(self) -> None:
         import mlx_kquant as kq
@@ -309,6 +312,13 @@ class PrefillFeeder:
             li, ((k, mod, path, off, rng.length)
                  for k, (mod, path, off, _, rng) in self._layers[li].items()),
             self._fds)
+
+    def held_bytes(self) -> tuple[int, int]:
+        """Return (live_bytes, full_prefill_room_bytes) of staging ring."""
+        room = self.n_slots * self.slot_bytes
+        if self._nocache:
+            room += _READ_WORKERS * BOUNCE_BYTES
+        return (room if self._slots else 0), room
 
     def covers(self, li: int) -> bool:
         """True when layer ``li`` stages through the ring. False for every

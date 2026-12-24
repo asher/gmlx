@@ -135,14 +135,14 @@ def install() -> None:
         return
     import mlx.core as mx
 
-    from gmlx.serve import capacity, kernel_vm
+    from gmlx.memory import kernel as mem_kernel
 
     use(*default())
     real_info, real_sysconf = mx.device_info, os.sysconf
-    real_wired = capacity.wired_limit_mb
-    real_snapshot, real_selfcheck = kernel_vm.snapshot, kernel_vm.selfcheck
-    real_live = kernel_vm.live_reclaimable_bytes
-    real_unwired = kernel_vm.unwired_bytes
+    real_wired = mem_kernel.wired_limit_mb
+    real_snapshot, real_selfcheck = mem_kernel.snapshot, mem_kernel.selfcheck
+    real_live = mem_kernel.live_reclaimable_bytes
+    real_unwired = mem_kernel.unwired_bytes
     _real.update(device_info=real_info, sysconf=real_sysconf,
                  wired_limit_mb=real_wired,
                  snapshot=real_snapshot, live_reclaimable=real_live,
@@ -153,29 +153,29 @@ def install() -> None:
             return real_wired()
         return 0
 
-    capacity.wired_limit_mb = wired_limit_mb
+    mem_kernel.wired_limit_mb = wired_limit_mb
 
-    # A test turns the counters off with kernel_vm._disabled. The reported
+    # A test turns the counters off with kernel._disabled. The reported
     # counters are consistent, so the sysctl cross-check passes; run
     # against the real sysctl it would turn them off for the session.
     def snapshot():
         if _current["real"]:
             return real_snapshot()
-        return None if kernel_vm._disabled is not None else dict(_current["vm"])
+        return None if mem_kernel._disabled is not None else dict(_current["vm"])
 
     # On this Mac the real cross-check runs, and a failure it records
     # stays in that call, so it cannot turn the counters off for the
     # tests after it.
     def selfcheck():
         if not _current["real"]:
-            return kernel_vm._disabled
-        before = kernel_vm._disabled
+            return mem_kernel._disabled
+        before = mem_kernel._disabled
         try:
             return real_selfcheck()
         finally:
-            kernel_vm._disabled = before
+            mem_kernel._disabled = before
 
-    kernel_vm.snapshot, kernel_vm.selfcheck = snapshot, selfcheck
+    mem_kernel.snapshot, mem_kernel.selfcheck = snapshot, selfcheck
 
     # The sysctl counts of the same pages. The reported free and
     # file-backed counts are Mach's, which both hold the speculative
@@ -183,25 +183,25 @@ def install() -> None:
     def live_reclaimable_bytes():
         if _current["real"]:
             return real_live()
-        if kernel_vm._disabled is not None:
+        if mem_kernel._disabled is not None:
             return None
         vm = _current["vm"]
         return int(vm["free"] - vm["speculative"] + vm["purgeable"]
                    + vm["filebacked"])
 
-    kernel_vm.live_reclaimable_bytes = live_reclaimable_bytes
+    mem_kernel.live_reclaimable_bytes = live_reclaimable_bytes
 
     # RAM less the wired and compressor pages.
     def unwired_bytes():
         if _current["real"]:
             return real_unwired()
-        if kernel_vm._disabled is not None:
+        if mem_kernel._disabled is not None:
             return None
         vm = _current["vm"]
         return int(_current["box"]["memory_size"] - vm["wired"]
                    - vm["compressor"])
 
-    kernel_vm.unwired_bytes = unwired_bytes
+    mem_kernel.unwired_bytes = unwired_bytes
 
     def device_info(*args, **kwargs):
         info = dict(real_info(*args, **kwargs))

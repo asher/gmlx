@@ -16,10 +16,10 @@ import pytest
 import mlx.core as mx
 import mlx.nn as nn
 
+import gmlx.memory.ceiling as mem_ceiling
+import gmlx.memory.limits as mem_limits
 import gmlx.serve.capacity as capacity
 import gmlx.stream.table_stream as ts
-import gmlx.stream.wired_limit as wired_limit
-from gmlx.upstream.patching import wrapped_with
 from helpers import _real_apple_gpu
 
 gguf = pytest.importorskip("gguf")
@@ -49,8 +49,7 @@ def _own_limits(monkeypatch):
     clamp on mx.set_wired_limit, the MLX memory limit and the decision,
     which each test starts without."""
     monkeypatch.setattr(mx, "set_wired_limit", mx.set_wired_limit)
-    monkeypatch.setattr(capacity, "_CAP", None)
-    monkeypatch.setattr(wired_limit, "_CAP_MEMORY_LIMIT", None)
+    monkeypatch.setattr(mem_ceiling, "_CAP", None)
     limit = mx.get_memory_limit()
     yield
     mx.set_memory_limit(limit)
@@ -109,7 +108,7 @@ def _under_the_cap(path, monkeypatch, stream=None) -> None:
     one that cannot."""
     monkeypatch.setattr(ts, "untracked_tables_supported", lambda: True)
     assert capacity.decide_cap([(path, stream)])
-    assert wrapped_with(mx.set_wired_limit, "_kq_wired_cap")
+    assert mem_limits.wired_capped()
 
 
 @pytest.mark.skipif(not ts.untracked_tables_supported(),
@@ -139,7 +138,7 @@ def test_a_streamed_table_loads_untracked_and_leaves_the_limit_free(
     assert capacity.cap_applies()
     limit = mx.set_wired_limit
     ts.install_table_streaming(model)
-    assert not wrapped_with(mx.set_wired_limit, "_kq_no_sweep")
+    assert not mem_limits.wired_pinned()
     assert mx.set_wired_limit is limit
     ids = mx.array([[0, 7, 2048], [4095, 7, 1]], dtype=mx.int32)
     got = model.model.ple_embed(ids)
@@ -187,7 +186,7 @@ def test_a_table_that_cannot_load_untracked_loads_tracked_and_pins(
     model = _model(arrays)
     assert ts.mark_untracked_tables(model, [path]) == 0
     ts.install_table_streaming(model)
-    assert wrapped_with(mx.set_wired_limit, "_kq_no_sweep")
+    assert mem_limits.wired_pinned()
 
 
 def test_a_load_no_caller_follows_with_the_install_maps_the_table_tracked(
@@ -257,7 +256,7 @@ def test_a_stream_placement_predicts_the_map(flash_next_gguf, monkeypatch):
     assert ts.predicts_untracked(path, "cpu")
     assert ts.predicts_untracked(path, "experts")
     assert capacity.decide_cap([("/models/dense.gguf", None), (path, "cpu")])
-    assert wrapped_with(mx.set_wired_limit, "_kq_wired_cap")
+    assert mem_limits.wired_capped()
 
 
 @pytest.mark.parametrize("flash_next_gguf", ["F16"], indirect=True)
@@ -274,7 +273,7 @@ def test_a_table_the_loader_casts_loads_tracked_and_pins(flash_next_gguf,
     monkeypatch.setenv("GMLX_ACTIVATION_DTYPE", "bfloat16")
     monkeypatch.setattr(ts, "untracked_tables_supported", lambda: True)
     assert not ts.predicts_untracked(path)
-    monkeypatch.setattr(capacity, "_CAP", True)
+    monkeypatch.setattr(mem_ceiling, "_CAP", True)
     ts.table_install_follows(path)
     assert not ts.tables_load_untracked(path)
     model, mapped, asked = _load_to_the_install(path, monkeypatch,
@@ -284,7 +283,7 @@ def test_a_table_the_loader_casts_loads_tracked_and_pins(flash_next_gguf,
     assert emb.weight is not mapped and emb.weight.dtype == mx.bfloat16
     assert not emb._kq_table_untracked
     ts.install_table_streaming(model)
-    assert wrapped_with(mx.set_wired_limit, "_kq_no_sweep")
+    assert mem_limits.wired_pinned()
 
 
 def test_the_iq4_nl_table_is_predicted_to_map_untracked(flash_next_gguf,
@@ -295,7 +294,7 @@ def test_the_iq4_nl_table_is_predicted_to_map_untracked(flash_next_gguf,
     path, _ = flash_next_gguf
     monkeypatch.setattr(ts, "untracked_tables_supported", lambda: True)
     assert ts.predicts_untracked(path)
-    monkeypatch.setattr(capacity, "_CAP", True)
+    monkeypatch.setattr(mem_ceiling, "_CAP", True)
     ts.table_install_follows(path)
     assert ts.tables_load_untracked(path)
 
@@ -413,7 +412,7 @@ def _install_takes_the_map(model, mapped) -> None:
     assert emb._kq_table_untracked
     assert capacity.cap_applies()
     ts.install_table_streaming(model)
-    assert not wrapped_with(mx.set_wired_limit, "_kq_no_sweep")
+    assert not mem_limits.wired_pinned()
 
 
 _LOADERS = ["load_model", "load_mtp_model", "load_vlm_model"]
@@ -461,6 +460,7 @@ _DECLARERS = {("serve/residency_build.py", "_load_chat"),
 # The functions that decide the wired cap: serve at start, from its
 # configured models, and the CLI's decision, from a command's one model.
 _DECIDERS = {("serve/server.py", "_serve"),
+             ("serve/capacity.py", "decide_cap"),
              ("commands/cli.py", "_decide_table_cap")}
 _CLI_DECLARERS = {("commands/cli.py", "_main"), ("tui/chat.py", "cmd_chat"),
                   ("commands/capture.py", "cmd_capture"),
@@ -520,14 +520,13 @@ def test_a_serve_build_credits_a_table_that_fell_back_to_tracked(
     credit. When the load falls back to a tracked buffer, the table is
     credited to the build's owner from there, so the headroom does not
     read it as live memory before its install credits it."""
-    import gmlx.gen.prefill_decay as pd
     from gmlx.load.wire import load_gguf_wire_bytes
 
     path, wire = flash_next_gguf
     _under_the_cap(path, monkeypatch)
     ts.table_install_follows(path)
-    monkeypatch.setattr(pd, "_WEIGHTS_OWNER", "entry")
-    monkeypatch.setattr(pd, "_BUILD_CREDIT", {})
+    monkeypatch.setattr(mem_ceiling, "_WEIGHTS_OWNER", "entry")
+    monkeypatch.setattr(mem_ceiling, "_BUILD_CREDIT", {})
     _spy_kq_load(monkeypatch, RuntimeError("untracked: no buffer view"))
     load_gguf_wire_bytes(path, zero_copy=True, shards=[path])
-    assert pd._BUILD_CREDIT["entry"][1] == wire.nbytes
+    assert mem_ceiling._BUILD_CREDIT["entry"][1] == wire.nbytes

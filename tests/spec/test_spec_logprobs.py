@@ -774,13 +774,12 @@ def test_the_rounds_book_what_the_process_held_before_a_clear(monkeypatch,
     # Every 256 tokens the rounds clear MLX's cache. Under the wired cap
     # the clear books what the process holds first, for the governor's
     # next count of memory wired outside it.
-    import gmlx.gen.prefill_decay as pd
-    import gmlx.serve.capacity as cap
+    import gmlx.memory.ceiling as mem_ceiling
 
     order = []
-    monkeypatch.setattr(cap, "_CAP", True)
-    monkeypatch.setattr(cap, "_OWN_PEAK", None)
-    monkeypatch.setattr(pd, "own_wired_bytes",
+    monkeypatch.setattr(mem_ceiling, "_CAP", True)
+    monkeypatch.setattr(mem_ceiling, "_OWN_PEAK", None)
+    monkeypatch.setattr(mem_ceiling, "own_wired_bytes",
                         lambda: order.append("own") or 99.6e9)
     monkeypatch.setattr(spec.mx, "clear_cache",
                         lambda: order.append("clear"))
@@ -791,4 +790,4 @@ def test_the_rounds_book_what_the_process_held_before_a_clear(monkeypatch,
     assert "clear" in order
     assert all(order[i - 1] == "own"
                for i, step in enumerate(order) if step == "clear")
-    assert cap._OWN_PEAK == 99.6e9
+    assert mem_ceiling._OWN_PEAK == 99.6e9

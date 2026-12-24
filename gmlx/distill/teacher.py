@@ -454,15 +454,14 @@ def teacher_over_budget(model, budget: int | None = None) -> tuple[bool, int, in
     nothing is wired and the teacher loads resident."""
     from mlx.utils import tree_flatten
 
-    from gmlx.device import cpu_default_device, metal_value
+    from gmlx.device import cpu_default_device, stream_budget_bytes
     flat: Any = tree_flatten(model.parameters())
     total = sum(int(a.nbytes) for _k, a in flat)
     if budget is None:
         if cpu_default_device():
             return False, total, 0
-        try:
-            budget = int(0.9 * int(metal_value("max_recommended_working_set_size")))
-        except Exception:  # noqa: BLE001
+        budget = stream_budget_bytes()
+        if budget is None:
             return False, total, 0
     return total > budget, total, budget
 
@@ -560,7 +559,7 @@ def run_cache(opts: CacheOptions) -> int:
     chunk, 4 when the validator finds a problem in what was written."""
     import mlx.core as mx
 
-    from gmlx.device import cpu_default_device, metal_value
+    from gmlx.device import cpu_default_device
 
     out = Path(opts.out).expanduser()
     t0 = time.perf_counter()
@@ -757,15 +756,27 @@ def run_cache(opts: CacheOptions) -> int:
         if feeder is None and opts.require_feeder:
             log("[cache] refuse: streaming teacher requested and no prefill feeder is installed")
             return 2
+    from gmlx.memory import ceiling as _ceiling
+    from gmlx.memory import limits as _limits
+
     # A teacher on the CPU device has nothing to wire.
     if not streaming and not opts.no_wired_limit and not cpu_default_device():
         try:
-            mx.set_wired_limit(int(metal_value("max_recommended_working_set_size")))
+            ws_bytes = _ceiling.working_set_bytes()
+            if ws_bytes is not None:
+                _limits.hold_wired_limit(
+                    "distill_teacher", int(ws_bytes), holder="distill_teacher"
+                )
         except Exception as e:  # noqa: BLE001
             log(f"[cache] warn: wired limit not set: {e}")
     # shard rows pad to a per-shard length, so freed buffers of many sizes
     # would otherwise accumulate in MLX's cache up to the memory limit
-    mx.set_cache_limit(int(opts.cache_limit_gb * GB))
+    _limits.hold_cache_limit(
+        "distill_teacher",
+        int(opts.cache_limit_gb * GB),
+        how="set",
+        holder="distill_teacher",
+    )
     from gmlx.gen.prefill_plan import prefill_plan
     plan = prefill_plan(model, V=V, cap_gb=opts.logits_cap_gb, floor=opts.floor, streaming=streaming,
                         requested_trunk=opts.trunk)

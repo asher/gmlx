@@ -335,26 +335,26 @@ def test_flat_room_when_header_unpriceable(header, monkeypatch):
 
 def test_ceiling_and_governor_headroom(monkeypatch):
     import mlx.core as mx
-    import gmlx.gen.prefill_decay as pd
+    import gmlx.memory.ceiling as mem_ceiling
 
     monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
-    monkeypatch.setattr(cap, "wired_limit_mb", lambda: 0)
-    monkeypatch.setattr(cap, "working_set_bytes", lambda: 100.0 * GB)
+    monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 0)
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: 100.0 * GB)
     monkeypatch.setattr(mx, "device_info", lambda: {"memory_size": 128.0 * GB})
-    monkeypatch.setattr(pd, "headroom_bytes", lambda m=None: 30.0 * GB)
+    monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda m=None: 30.0 * GB)
     # Default macOS wired limit (0% margin): ws binds below RAM minus 10% reserve.
     assert budget.ceiling_bytes() == pytest.approx(100.0 * GB)
     assert budget.governor_headroom_bytes() == pytest.approx(30.0 * GB)
     # Tight raised limit (5% margin): 0.95 x ws binds below RAM minus 10% reserve.
-    monkeypatch.setattr(cap, "wired_limit_mb", lambda: 100000)
+    monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 100000)
     assert budget.ceiling_bytes() == pytest.approx(95.0 * GB)
     assert budget.governor_headroom_bytes() == pytest.approx(25.0 * GB)
     # In a process under the wired cap, the headroom is measured
     # under the wired cap: the governor reads it as is.
-    monkeypatch.setattr(cap, "_CAP", True)
+    monkeypatch.setattr(mem_ceiling, "_CAP", True)
     assert budget.governor_headroom_bytes() == pytest.approx(30.0 * GB)
-    monkeypatch.setattr(cap, "_CAP", False)
-    monkeypatch.setattr(cap, "working_set_bytes", lambda: None)
+    monkeypatch.setattr(mem_ceiling, "_CAP", False)
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: None)
     assert budget.ceiling_bytes() is None
     assert budget.governor_headroom_bytes() is None
 
@@ -387,7 +387,7 @@ def test_transient_bytes_follows_the_decay_cap(monkeypatch):
 
 
 def test_reclaimable_ram_bytes_prefers_the_kernel_counters(monkeypatch):
-    import gmlx.serve.kernel_vm as kv
+    import gmlx.memory.kernel as kv
 
     monkeypatch.setattr(kv, "reclaimable_bytes", lambda: 12.5e9)
     monkeypatch.setattr(budget, "_available_ram_bytes", lambda include_inactive=True: 3)
@@ -405,7 +405,7 @@ _MACH = {"free": 10 << 30, "inactive": 0, "purgeable": 1 << 30,
 
 def test_the_kernel_reclaimable_sum_counts_the_speculative_pages_once(
         monkeypatch):
-    import gmlx.serve.kernel_vm as kv
+    import gmlx.memory.kernel as kv
 
     monkeypatch.setattr(kv, "snapshot", lambda: dict(_MACH))
     assert kv.reclaimable_bytes() == 27 << 30
@@ -415,7 +415,7 @@ def test_the_kernel_reclaimable_sum_counts_the_speculative_pages_once(
 def test_the_arena_sizing_read_is_live(monkeypatch):
     # The mach snapshot can be a second old, and a wire of tens of GB
     # commits within one refresh.
-    import gmlx.serve.kernel_vm as kv
+    import gmlx.memory.kernel as kv
 
     monkeypatch.setattr(kv, "snapshot", lambda: dict(_MACH))
     monkeypatch.setattr(kv, "live_reclaimable_bytes", lambda: 9 << 30)
@@ -478,7 +478,7 @@ def test_the_arena_takes_other_apps_memory_but_not_another_models(
     it."""
     import mlx.core as mx
 
-    import gmlx.serve.kernel_vm as kv
+    import gmlx.memory.kernel as kv
     import gmlx.stream.budget as budget
 
     for k in ("GMLX_DECODE_ARENA_GB", "GMLX_DECODE_ARENA_RAM_FRAC",

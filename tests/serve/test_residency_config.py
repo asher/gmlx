@@ -863,12 +863,13 @@ def test_an_image_request_after_a_chat_turn_holds_mlxs_wired_limit_at_0_from_its
     back, and everything the build loaded wired at once."""
     import mlx.core as mx
 
+    from gmlx.memory import limits as mem_limits
     from gmlx.serve import capacity as cap
     from gmlx.serve import image_service as svc
-    from gmlx.stream import wired_limit
 
-    real = mx.set_wired_limit
-    assert real is not wired_limit._recorder
+    mem_limits.cover_outside_asks()
+    real = mem_limits._wired_down()
+    assert real is not mx.set_wired_limit
     ws = mx.device_info()["max_recommended_working_set_size"]
     monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
     proxy, pool, _env, _td = make_pool()
@@ -893,7 +894,7 @@ def test_an_image_request_after_a_chat_turn_holds_mlxs_wired_limit_at_0_from_its
         seen["released"] = _mlx_wired_limit(real)
     assert seen == {"turn": ws, "build": 0, "after the build": 0, "job": 0,
                     "after the job": 0, "released": ws}
-    assert mx.set_wired_limit is real
+    assert mem_limits._wired_down() is real
     assert _mlx_wired_limit(real) == found
 
 
@@ -910,10 +911,12 @@ def test_an_image_request_that_ends_without_its_job_gives_the_wired_limit_back(
     from fastapi import HTTPException
 
     from gmlx.image.vae import VAEError
+    from gmlx.memory import limits as mem_limits
     from gmlx.serve import capacity as cap
     from gmlx.serve import image_service as svc
 
-    real = mx.set_wired_limit
+    mem_limits.cover_outside_asks()
+    real = mem_limits._wired_down()
     ws = mx.device_info()["max_recommended_working_set_size"]
     monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
     proxy, pool, _env, _td = make_pool()
@@ -936,7 +939,7 @@ def test_an_image_request_that_ends_without_its_job_gives_the_wired_limit_back(
             residency.acquire_image_model("zit", pool=pool,
                                           hold_wired=True).release()
         assert _mlx_wired_limit(real) == ws
-        assert mx.set_wired_limit is real
+        assert mem_limits._wired_down() is real
 
 
 _VIDEO = {**_MIXED, "video_models": {"h3": {

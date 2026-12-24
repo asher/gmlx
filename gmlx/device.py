@@ -43,9 +43,16 @@ def metal_value(key: str) -> Any:
     return info[key]
 
 
+def has_working_set(info: dict[str, Any] | None) -> bool:
+    """Whether ``info`` reports Metal's recommended working set."""
+    return bool(info and "max_recommended_working_set_size" in info)
+
+
 def stream_budget_for(ws_bytes: float) -> int:
     """The stream budget of a box with this Metal working set."""
-    return int(0.9 * ws_bytes)
+    from gmlx.memory.ceiling import stream_budget_for as _stream_budget_for
+
+    return _stream_budget_for(ws_bytes)
 
 
 def stream_budget_bytes() -> int | None:

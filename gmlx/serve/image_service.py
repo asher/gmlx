@@ -160,6 +160,10 @@ class ServedImage:
     # their excess.
     lora_own_term: int = 0
 
+    def cache_figures(self) -> tuple:
+        """(adapter bytes, cache bytes, cache room) beside weights."""
+        return cache_figures(self.pipe)
+
 
 def family_matches(name: str, family, variant: str) -> bool:
     """Whether a configured ``family`` value names this family, as
@@ -203,15 +207,36 @@ def configure_caches(settings) -> None:
                              if getattr(settings, "steps_api", True) else 0)
 
 
+def run_state_bytes() -> int:
+    """Reference K and V bytes held by active step-route runs."""
+    from .image_steps import STATE
+
+    with STATE.lock:
+        runs = list(STATE.runs.values())
+    return sum(c.nbytes for r in runs for c in list(r.ref_cache.values()))
+
+
 def _steps_cache_bytes() -> int:
     """What the step routes' caches hold now, the reference K and V of
     their runs too."""
     from .image_steps import STATE
 
-    with STATE.lock:
-        runs = list(STATE.runs.values())
-    return (STATE.tensors.bytes + STATE.adapters.bytes
-            + sum(c.nbytes for r in runs for c in r.ref_cache.values()))
+    return STATE.tensors.bytes + STATE.adapters.bytes + run_state_bytes()
+
+
+def cache_figures(pipe) -> tuple:
+    """(adapter bytes, cache bytes, cache room) of a served pipeline."""
+    caches = (
+        pipe.conditionings,
+        pipe.captions,
+        pipe.modulations,
+        pipe.reference_latents,
+    )
+    return (
+        pipe.adapters.bytes + pipe.tables.bytes,
+        sum(c.bytes for c in caches),
+        sum(c.max_bytes for c in caches),
+    )
 
 
 def held_bytes(pipe) -> tuple:

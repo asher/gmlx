@@ -1581,6 +1581,38 @@ def test_an_upsampler_rewrites_the_prompt_before_the_encoder_reads_it(
     assert (rec["prompt"], rec["revised_prompt"]) == ("a cat", "the caption")
 
 
+def test_video_upsampler_runs_outside_bounded_cache(
+        stubbed, monkeypatch, tmp_path):
+    """gmlx video generate enters bounded_cache() after the prompt upsampler
+    finishes so the upsampler's own cache limit is not capped to 2 GiB."""
+    from gmlx.commands import image as image_cmd
+    from gmlx.memory import limits as mem_limits
+    from gmlx.video import encoder
+
+    guide = tmp_path / "guide.md"
+    guide.write_text("the guide")
+    monkeypatch.setattr(image_cmd, "_upsampler_path", lambda a: "/up.gguf")
+    seen_holders: dict[str, str | None] = {}
+
+    def run_upsampler(path, fam, prompt, log, quiet=False, system=None,
+                      tag="image"):
+        seen_holders["upsample"] = mem_limits.limits_snapshot()["cache_holder"]
+        return "the caption"
+
+    monkeypatch.setattr(image_cmd, "run_upsampler", run_upsampler)
+
+    class Handle(_Handle):
+        def encode(self, prompt):
+            seen_holders["encode"] = mem_limits.limits_snapshot()["cache_holder"]
+            return super().encode(prompt)
+
+    monkeypatch.setattr(encoder, "load_encoder", lambda *a, **k: Handle())
+    assert stubbed("--upsampler", "chat", "--upsample-prompt", str(guide),
+                   "--frames-dir", str(tmp_path / "f")) == 0
+    assert seen_holders["upsample"] != "image_job"
+    assert seen_holders["encode"] == "image_job"
+
+
 def test_no_upsample_or_no_guide_keeps_the_typed_prompt_or_says_why(
         stubbed, monkeypatch, tmp_path, capsys):
     from gmlx.commands import image as image_cmd

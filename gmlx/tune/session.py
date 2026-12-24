@@ -430,18 +430,22 @@ class TrainingSession:
         self._restore_attn = None
         self._saved_cb = None
         self._prev_wired: int | None = None
-        self._prev_cache_limit: int | None = None
+        self._wired_hold_key: object | None = None
+        self._cache_hold_key: object | None = None
 
     def _rollback(self) -> None:
+        from gmlx.memory import limits as _limits
+
         steps = []
-        if self._prev_cache_limit is not None:
-            prev_c = self._prev_cache_limit
-            self._prev_cache_limit = None
-            steps.append(lambda v=prev_c: mx.set_cache_limit(v))
-        if self._prev_wired is not None:
-            prev_w = self._prev_wired
+        if self._cache_hold_key is not None:
+            ck = self._cache_hold_key
+            self._cache_hold_key = None
+            steps.append(lambda k=ck: _limits.release_cache_limit(k))
+        if self._wired_hold_key is not None:
+            wk = self._wired_hold_key
+            self._wired_hold_key = None
             self._prev_wired = None
-            steps.append(lambda v=prev_w: mx.set_wired_limit(v))
+            steps.append(lambda k=wk: _limits.release_wired_limit(k))
         if self._saved_cb is not None:
             saved_cb = self._saved_cb
             self._saved_cb = None
@@ -462,7 +466,9 @@ class TrainingSession:
     ) -> tuple[float, float | None]:
         if wired_now is None or unwired_now is None:
             return 0.0, None
-        recorded = capacity._OUTSIDE_WIRED
+        from gmlx.memory import ceiling as _ceiling
+
+        recorded = _ceiling.outside_wired_raw()
         if recorded is not None:
             outside = float(recorded)
             return outside, float(unwired_now) + max(0.0, float(wired_now) - outside)
@@ -509,11 +515,16 @@ class TrainingSession:
             cb_phase.install_cb_phase_flips()
 
             if not cpu_default_device() and mx.metal.is_available():
+                from gmlx.memory import limits as _limits
+
                 ws = capacity.working_set_bytes()
                 wired_now = kernel_vm.wired_bytes()
                 unwired_now = kernel_vm.unwired_bytes()
                 if ws is not None:
-                    self._prev_wired = mx.set_wired_limit(int(ws))
+                    self._wired_hold_key = object()
+                    self._prev_wired = _limits.hold_wired_limit(
+                        self._wired_hold_key, int(ws), holder="rl_session"
+                    )
 
                 if self.outside_wired is not None and self.unwired_pre is not None:
                     outside = float(self.outside_wired)
@@ -649,10 +660,22 @@ class TrainingSession:
                             else:
                                 _log.warning(msg)
                     self.cache_limit_bytes = int(cache_limit)
-                    self._prev_cache_limit = mx.set_cache_limit(self.cache_limit_bytes)
+                    self._cache_hold_key = object()
+                    _limits.hold_cache_limit(
+                        self._cache_hold_key,
+                        self.cache_limit_bytes,
+                        how="set",
+                        holder="rl_session",
+                    )
                 elif self.cache_limit_gb is not None:
                     self.cache_limit_bytes = int(self.cache_limit_gb * 1e9)
-                    self._prev_cache_limit = mx.set_cache_limit(self.cache_limit_bytes)
+                    self._cache_hold_key = object()
+                    _limits.hold_cache_limit(
+                        self._cache_hold_key,
+                        self.cache_limit_bytes,
+                        how="set",
+                        holder="rl_session",
+                    )
             return self
         except BaseException:
             self._rollback()

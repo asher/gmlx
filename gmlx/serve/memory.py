@@ -37,140 +37,39 @@ import os
 import time
 
 from gmlx.cluster.memory import split_admission
+from gmlx.memory import ceiling as _mem_ceiling
+from gmlx.memory.ceiling import (
+    _AUTO_CEIL as _AUTO_CEIL,
+    _AUTO_FLOOR as _AUTO_FLOOR,
+    _AUTO_PRESSURE as _AUTO_PRESSURE,
+    _AUTO_SLACK_FRACTION as _AUTO_SLACK_FRACTION,
+    _AUTO_SLACK_SHARE as _AUTO_SLACK_SHARE,
+    _UNLIMITED_WORDS as _UNLIMITED_WORDS,
+    GIB as GIB,
+    _parse_explicit as _parse_explicit,
+)
+from gmlx.memory.limits import cache_release_gate as cache_release_gate
 
 from .batch_rows import batch_rows
 
 _log = logging.getLogger(__name__)
 
-GIB = 1 << 30
-_AUTO_PRESSURE = 0.6      # pressure formula when weights > 60% of WS
-_AUTO_SLACK_FRACTION = 0.25
-_AUTO_SLACK_SHARE = 0.05  # otherwise: 5% of the working set
-_AUTO_FLOOR = 4 * GIB
-_AUTO_CEIL = 12 * GIB
-_UNLIMITED_WORDS = ("off", "none", "unlimited")
-
 
 def model_weight_bytes(path: str, stream: str | None = None,
                        env=None, held_room: bool = True) -> int:
-    """On-disk bytes of a GGUF (all shards) its load under the stream
-    placement ``stream`` (None, ``"experts"`` or ``"cpu"``) and the model's
-    table env ``env`` (``config.table_env``; None reads os.environ) can
-    wire, never under the one the last load latched: the file,
-    less, in a process under the wired cap (``capacity.cap_applies``),
-    the streamable tables a served load maps outside MLX's tracker
-    (``table_stream.untracked_tables_supported`` and
-    ``tables_stream_for_sure``), which MLX never wires, or holds by its
-    arch's rule until a reclaim maps them so
-    (``capacity.gathered_hold_bytes``, not with ``held_room`` False),
-    and, in any process, the tables the load skips and reads from the file
-    instead of mapping (``capacity.pread_table_bytes``: tables no array can
-    hold unless kept as their bytes, plus read-ahead tables deferred to
-    pread). Held by the arch's rule, those kept in memory as their bytes are
-    room a reclaim drops (``capacity.reclaimable_table_bytes``), except in a
-    process with no reclaim (``held_room`` False: ``run``, ``chat``). A
-    table the load writes into a buffer of its own
-    (``table_stream.copied_table_bytes``) counts. 0 when unresolvable
-    (hf: refs not yet pulled, missing files) - auto policy then treats
-    the model as weightless rather than guessing."""
-    if not path or str(path).startswith("hf:"):
-        return 0
-    try:
-        from gmlx.load.preflight import find_split_shards
-
-        total = sum(os.path.getsize(p) for p in find_split_shards(str(path)))
-    except Exception:
-        return 0
-    from gmlx.stream.table_stream import (copied_table_bytes,
-                                          tables_stream_for_sure,
-                                          untracked_tables_supported)
-
-    from .capacity import cap_applies, gathered_hold_bytes
-
-    forced = stream in ("cpu", "experts")
-    try:
-        # A per-layer table held by its arch's rule maps outside MLX's
-        # tracker when a reclaim drops it, as main maps it. Outside the
-        # cap a drop leaves it tracked, so it counts, as on main.
-        if (cap_applies() and untracked_tables_supported()
-                and (tables_stream_for_sure(str(path), env, forced=forced,
-                                            latched=False)
-                     or (held_room
-                         and gathered_hold_bytes(str(path), env=env)))):
-            from .capacity import streamed_table_bytes
-
-            total -= (streamed_table_bytes(str(path))
-                      - copied_table_bytes(str(path), env))
-        else:
-            from .capacity import pread_table_bytes, reclaimable_table_bytes
-
-            # Tables the load skips and reads from the file are never
-            # mapped. Those held in memory as their file bytes by the arch's
-            # rule are reclaimable room in a serve process, not weight.
-            total -= (pread_table_bytes(str(path), latched=forced, env=env)
-                      + (reclaimable_table_bytes(str(path), latched=forced,
-                                                 env=env, gathered=False)
-                         if held_room else 0))
-    except Exception:
-        _log.debug("untracked table bytes unread; the whole file counts",
-                   exc_info=True)
-    return max(0, total)
+    return _mem_ceiling.model_weight_bytes(path, stream, env, held_room)
 
 
 def auto_cache_limit_bytes(ws_bytes: float, weight_bytes: float) -> int | None:
-    """The auto policy value; None only when the working set is unknown."""
-    if ws_bytes <= 0:
-        return None
-    if weight_bytes > _AUTO_PRESSURE * ws_bytes:
-        raw = _AUTO_SLACK_FRACTION * (ws_bytes - weight_bytes)
-    else:
-        raw = _AUTO_SLACK_SHARE * ws_bytes
-    return int(min(max(raw, _AUTO_FLOOR), _AUTO_CEIL))
-
-
-def _parse_explicit(raw: str) -> tuple[bool, int | None]:
-    """(handled, bytes|None). None with handled=True means force-unlimited."""
-    raw = raw.strip().lower()
-    if not raw:
-        return False, None
-    if raw in _UNLIMITED_WORDS:
-        return True, None
-    try:
-        gb = float(raw)
-    except ValueError:
-        return False, None
-    if gb < 0:
-        return True, None
-    return True, int(gb * GIB)
+    return _mem_ceiling.auto_cache_limit_bytes(ws_bytes, weight_bytes)
 
 
 def _placed_weight_bytes(entry) -> int:
-    """``model_weight_bytes`` of a path, or of a ``(path, stream)``,
-    ``(path, stream, env)`` or ``(path, stream, env, held_room)``
-    tuple."""
-    if not isinstance(entry, tuple):
-        return model_weight_bytes(entry)
-    return model_weight_bytes(*entry)
+    return _mem_ceiling._placed_weight_bytes(entry)
 
 
 def resolve_cache_limit(cfg_gb, model_paths, ws_bytes) -> tuple[int | None, str]:
-    """(cache limit bytes | None, human-readable source). None => leave the
-    MLX default (unlimited) in place. ``model_paths`` are paths, or
-    ``(path, stream)`` pairs for a load under a stream placement, or
-    ``(path, stream, env)`` with the model's table env."""
-    handled, val = _parse_explicit(os.environ.get("GMLX_CACHE_LIMIT_GB", ""))
-    if handled:
-        return val, "env"
-    if cfg_gb is not None:
-        if float(cfg_gb) < 0:
-            return None, "config"
-        return int(float(cfg_gb) * GIB), "config"
-    weights = max((_placed_weight_bytes(p) for p in model_paths), default=0)
-    auto = auto_cache_limit_bytes(ws_bytes, weights)
-    if auto is not None:
-        return auto, (f"auto: weights {weights / GIB:.1f} GiB of "
-                      f"{ws_bytes / GIB:.1f} GiB working set")
-    return None, "unlimited (working set unknown)"
+    return _mem_ceiling.resolve_cache_limit(cfg_gb, model_paths, ws_bytes)
 
 
 # ---- Admission headroom projection ----------------------------------------
@@ -322,39 +221,6 @@ def priced_admit_reserve_bytes(costs, depth: int, rows: int) -> float:
     rows = max(1, int(rows))
     shed_term = sum(per_row) / len(per_row)
     return max(1e9, rows * max(per_row) + shed_term)
-
-
-class cache_release_gate:
-    """Pre-armed cache gate for a mutation seam that frees big arrays:
-    pin the cache limit at its current fill immediately before the
-    mutation, so every byte the mutation frees releases straight to the
-    OS instead of growing the pool; synchronize the seam's stream on
-    exit (a bare synchronize covers only the default stream), then
-    restore the previous limit. Used after the fact the same call can
-    no-op or evict the wrong end, so arm it before, never after."""
-
-    def __init__(self, stream=None):
-        self._stream = stream
-        self._old = None
-
-    def __enter__(self):
-        import mlx.core as mx
-
-        self._old = mx.set_cache_limit(int(mx.get_cache_memory()))
-        return self
-
-    def __exit__(self, *exc):
-        import mlx.core as mx
-
-        try:
-            if self._stream is not None:
-                mx.synchronize(self._stream)
-            else:
-                mx.synchronize()
-        finally:
-            if self._old is not None:
-                mx.set_cache_limit(self._old)
-        return False
 
 
 def _cache_arrays(c):
@@ -708,7 +574,6 @@ def project_admission(gen, candidates):
     ``candidates`` are pending-queue tuples (uid, prompt, max_tokens, ...).
     """
     from gmlx.cluster.memory import bound as cluster_bound
-    from gmlx.device import metal_value
     from gmlx.gen.prefill_decay import (cluster_split_of, score_transient_bytes,
                                         split_headroom_bytes)
 
@@ -783,10 +648,7 @@ def project_admission(gen, candidates):
             gen.model, getattr(gen._generation_batch, "prompt_cache", None),
             max(cand_tokens), prefill_rows=len(cand_tokens),
             base_step=getattr(gen, "prefill_step_size", None))
-    try:
-        ws = float(metal_value("max_recommended_working_set_size"))
-    except Exception:
-        ws = 0.0
+    ws = _mem_ceiling.working_set_bytes() or 0.0
     reserve = join_reserve_bytes(gen, ws, len(cand_tokens), max(prompts),
                                  tokens, width, scale)
     projected = kv_new + transient + reserve
@@ -841,50 +703,10 @@ def admission_slack_bytes(gen, n_candidates: int) -> float:
 
 
 def apply_cache_limit(cfg) -> None:
-    """Resolve and apply the server's cache limit; called once at startup.
-    Working-set source: capacity (the one accounting, U4)."""
-    import mlx.core as mx
-
-    from gmlx.config import table_env
-
-    from .capacity import working_set_bytes
-
-    ws = working_set_bytes() or 0.0
-    # Each under its own tables key, not the shell's.
-    paths = [(str(mc.path), getattr(mc, "stream", None), table_env(mc))
-             for mc in getattr(cfg, "models", {}).values()]
-    limit, source = resolve_cache_limit(
-        getattr(cfg, "cache_limit_gb", None), paths, ws)
-    if limit is None:
-        if source != "unlimited":
-            print(f"[serve] MLX cache limit: unlimited ({source})")
-        return
-    mx.set_cache_limit(limit)
-    from gmlx.gen.prefill_decay import note_cache_limit
-
-    note_cache_limit(limit)
-    print(f"[serve] MLX cache limit: {limit / GIB:.1f} GiB ({source})")
+    _mem_ceiling.apply_cache_limit(cfg)
 
 
 def apply_local_cache_limit(model_paths, verbose: bool = False,
                             stream: str | None = None) -> None:
-    """The serve policy for the in-process verbs (run, chat), set before
-    the load under the stream placement ``stream``: GMLX_CACHE_LIMIT_GB,
-    else the auto policy. A later owner (expert streaming's allocator)
-    replaces it."""
-    import mlx.core as mx
-
-    from .capacity import working_set_bytes
-
-    ws = working_set_bytes() or 0.0
-    # No worker steps the model here, so nothing reclaims a held table.
-    paths = [(str(p), stream, None, False) for p in model_paths if p]
-    limit, source = resolve_cache_limit(None, paths, ws)
-    if limit is None:
-        return
-    mx.set_cache_limit(limit)
-    from gmlx.gen.prefill_decay import note_cache_limit
-
-    note_cache_limit(limit)
-    if verbose:
-        print(f"[cache] MLX cache limit: {limit / GIB:.1f} GiB ({source})")
+    _mem_ceiling.apply_local_cache_limit(
+        model_paths, verbose=verbose, stream=stream)

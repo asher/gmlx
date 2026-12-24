@@ -24,13 +24,11 @@ from helpers import _real_apple_gpu
 from test_config_synth import _QWEN4EXP_SHAPES, _qwen4exp_meta
 
 import gmlx.device as device
-import gmlx.gen.prefill_decay as pd
 import gmlx.load.headerscan as hs
 import gmlx.serve.capacity as capacity
 import gmlx.stream.table_hold as th
 import gmlx.stream.table_pread as tpr
 import gmlx.stream.table_stream as ts
-import gmlx.stream.wired_limit as wired_limit
 from gmlx.load.config_synth import synthesize_config
 
 pytestmark = pytest.mark.skipif(
@@ -73,8 +71,10 @@ def table_gguf(tmp_path, monkeypatch):
                         ("_GUARDED", {}), ("_EXPERTS_FOR_MEMORY", {}),
                         ("_INSTALL_FOLLOWS", set())):
         monkeypatch.setattr(ts, name, value)
+    from gmlx.memory import ceiling as mem_ceiling
+
     for name in ("_STREAMED_TRACKED", "_STREAMED_CAP", "_BUILD_CREDIT"):
-        monkeypatch.setattr(pd, name, {})
+        monkeypatch.setattr(mem_ceiling, name, {})
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
     monkeypatch.setattr(device, "stream_budget_bytes",
                         lambda: text_tensor_bytes(path))
@@ -84,8 +84,7 @@ def table_gguf(tmp_path, monkeypatch):
     # Row reads another test failed on purpose are not this test's.
     monkeypatch.setattr(ts, "_FILE_ROWS_MAX", None)
     monkeypatch.setattr(mx, "set_wired_limit", mx.set_wired_limit)
-    monkeypatch.setattr(capacity, "_CAP", None)
-    monkeypatch.setattr(wired_limit, "_CAP_MEMORY_LIMIT", None)
+    monkeypatch.setattr(mem_ceiling, "_CAP", None)
     limit = mx.get_memory_limit()
     ts.table_install_follows(path)
 

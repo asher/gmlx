@@ -19,13 +19,13 @@ import mlx.nn as nn
 
 import gmlx.device as device
 import gmlx.gen.prefill_decay as pd
+import gmlx.memory.ceiling as mem_ceiling
 import gmlx.serve.capacity as capacity
 import gmlx.serve.idle_release as idle_release
 import gmlx.serve.residency_keepalive as keepalive
 import gmlx.spec.helpers as spec_helpers
 import gmlx.stream.table_hold as th
 import gmlx.stream.table_stream as ts
-import gmlx.stream.wired_limit as wired_limit
 from helpers import _real_apple_gpu
 
 gguf = pytest.importorskip("gguf")
@@ -53,11 +53,10 @@ def _fresh(monkeypatch):
     monkeypatch.setattr(th, "_PASSES", threading.local())
     monkeypatch.setattr(th, "_BLOCKED", {})
     for name in ("_STREAMED_TRACKED", "_STREAMED_CAP", "_BUILD_CREDIT"):
-        monkeypatch.setattr(pd, name, {})
+        monkeypatch.setattr(mem_ceiling, name, {})
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
     monkeypatch.setattr(mx, "set_wired_limit", mx.set_wired_limit)
-    monkeypatch.setattr(capacity, "_CAP", None)
-    monkeypatch.setattr(wired_limit, "_CAP_MEMORY_LIMIT", None)
+    monkeypatch.setattr(mem_ceiling, "_CAP", None)
     limit = mx.get_memory_limit()
     yield
     mx.set_memory_limit(limit)

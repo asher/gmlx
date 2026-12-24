@@ -453,7 +453,9 @@ def test_a6_stock_macos26_84pct_ws_with_default_limit_has_zero_margin(monkeypatc
     monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
     mem = 128 * GiB
     ws = int(mem * 0.84)
-    monkeypatch.setattr(capacity, "wired_limit_mb", lambda: 0)
+    import gmlx.memory.ceiling as mem_ceiling
+
+    monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 0)
     monkeypatch.setattr(mx, "device_info", lambda: {
         "max_recommended_working_set_size": ws, "memory_size": mem})
     assert capacity.margin(ws, mem) == 0.0
@@ -620,7 +622,9 @@ def test_a6_default_limit_uses_full_gpu_limit_and_zero_load_reserve(monkeypatch,
     monkeypatch.delenv("GMLX_ADMIT_RESERVE_GB", raising=False)
     mem = gib * GiB
     ws = capacity.working_set_for_ram(mem)
-    monkeypatch.setattr(capacity, "wired_limit_mb", lambda: 0)
+    import gmlx.memory.ceiling as mem_ceiling
+
+    monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 0)
     monkeypatch.setattr(mx, "device_info", lambda: {
         "max_recommended_working_set_size": ws, "memory_size": mem})
     assert capacity.margin(ws, mem) == 0.0
@@ -634,10 +638,12 @@ def test_a6_raised_limits_128gb_vs_256gb(monkeypatch):
     monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
     monkeypatch.delenv("GMLX_ADMIT_RESERVE_GB", raising=False)
 
+    import gmlx.memory.ceiling as mem_ceiling
+
     # 128 GiB at 114688 MB (112 GiB): 16 GiB outside (< 32 GB) -> keeps 5% + reserve.
     mem128 = 128 * GiB
     ws128 = 114688 * (1 << 20)
-    monkeypatch.setattr(capacity, "wired_limit_mb", lambda: 114688)
+    monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 114688)
     monkeypatch.setattr(mx, "device_info", lambda: {
         "max_recommended_working_set_size": ws128, "memory_size": mem128})
     assert capacity.margin() == 0.05
@@ -647,7 +653,7 @@ def test_a6_raised_limits_128gb_vs_256gb(monkeypatch):
     # 256 GiB at 229376 MB (224 GiB): 32 GiB outside (>= 32 GB) -> 0 margin + 0 load reserve.
     mem256 = 256 * GiB
     ws256 = 229376 * (1 << 20)
-    monkeypatch.setattr(capacity, "wired_limit_mb", lambda: 229376)
+    monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 229376)
     monkeypatch.setattr(mx, "device_info", lambda: {
         "max_recommended_working_set_size": ws256, "memory_size": mem256})
     assert capacity.margin() == 0.0
@@ -967,9 +973,11 @@ def test_chunk_guard_shrinks_at_governed_stops_at_macos_limit(monkeypatch):
     """On a tight MacBook (114.2 GB governed, 120.3 GB macOS limit), pressure
     between the two shrinks chunks to min_step without stopping the prompt.
     Stopping happens only when free memory drops past the 120.3 GB limit."""
+    import gmlx.memory.ceiling as mem_ceiling
+
     monkeypatch.setenv("GMLX_PREFILL_MIN_STEP", "256")
     monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "0")
-    monkeypatch.setattr(capacity, "margin", lambda *a, **k: 0.05)
+    monkeypatch.setattr(mem_ceiling, "margin", lambda *a, **k: 0.05)
     monkeypatch.setattr(governor, "_evict_registered", lambda *a, **k: 0.0)
     monkeypatch.setattr(governor, "_ceiling_bytes", lambda ws, m: ws * (1.0 - m))
     monkeypatch.setattr(mx, "clear_cache", lambda: None)

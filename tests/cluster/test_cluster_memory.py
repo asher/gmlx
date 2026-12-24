@@ -12,7 +12,6 @@ import pytest
 
 from gmlx.cluster import memory
 from gmlx.gen import prefill_decay as pd
-from gmlx.serve import capacity
 
 
 class _Split:
@@ -63,14 +62,14 @@ def test_a_short_follower_moves_the_prefill_and_admission_reads_and_not_the_gove
     sheds and evicts on this Mac only, so it reads this Mac's own."""
     import mlx.core as mx
 
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.governor as gov
     import gmlx.serve.memory as sm
     from gmlx.stream import budget
     from test_admit_gate import FakeGen, _pending
 
-    monkeypatch.setattr(capacity, "cap_applies", lambda: False)
-    monkeypatch.setattr(capacity, "working_set_bytes", lambda: 64e9)
-    monkeypatch.setattr(pd, "metal_value", lambda key: 64e9)
+    monkeypatch.setattr(mem_ceiling, "cap_applies", lambda: False)
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: 64e9)
     monkeypatch.setattr(mx, "get_active_memory", lambda: 4e9)
     monkeypatch.delenv("GMLX_MTP_SEED_SCORE_CAP_GB", raising=False)
     g = FakeGen(rows=1)
@@ -144,8 +143,10 @@ def test_the_gate_projects_a_split_models_join_here_and_on_its_tightest_follower
 
 
 def test_a_node_reports_its_own_headroom_whatever_split_its_thread_runs(bound, monkeypatch):
-    monkeypatch.setattr(capacity, "cap_applies", lambda: False)
-    monkeypatch.setattr(pd, "metal_value", lambda key: 64e9)
+    import gmlx.memory.ceiling as mem_ceiling
+
+    monkeypatch.setattr(mem_ceiling, "cap_applies", lambda: False)
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: 64e9)
     bound(_Split([("beta", 1.0, 5)]))
     report = _on_other_thread(memory.node_memory_report)
     assert report["headroom_bytes"] > 1e9 and set(report) == {"headroom_bytes", "wired_bytes"}
@@ -473,7 +474,7 @@ def test_preflight_and_prefill_room_credit_idle_peer_segments_and_split_request_
         monkeypatch):
     import mlx.core as mx
 
-    import gmlx.serve.capacity as cap
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.mem_preflight as mp
     from gmlx.cache.kv_cache import KVCache
     from gmlx.serve.residency_types import SEGMENT_KIND
@@ -490,9 +491,9 @@ def test_preflight_and_prefill_room_credit_idle_peer_segments_and_split_request_
         pool._entries[seg_entry.cache_key] = seg_entry
         pool._publish()
     monkeypatch.setattr(memory, "_pool", lambda: pool)
-    monkeypatch.setattr(cap, "cap_applies", lambda: True)
-    monkeypatch.setattr(cap, "wired_cap_bytes", lambda *a, **k: float(48 * GB))
-    monkeypatch.setattr(pd, "_UNTRACKED_WEIGHTS", {})
+    monkeypatch.setattr(mem_ceiling, "cap_applies", lambda: True)
+    monkeypatch.setattr(mem_ceiling, "wired_cap_bytes", lambda *a, **k: float(48 * GB))
+    monkeypatch.setattr(mem_ceiling, "_UNTRACKED_WEIGHTS", {})
     monkeypatch.setattr(pd, "_RESIDENT", {})
     monkeypatch.setattr(mx, "get_active_memory", lambda: 0)
 

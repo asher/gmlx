@@ -36,6 +36,8 @@ _LIVE: list[tuple[weakref.ref, int]] = []
 # Weakrefs to the live decode feeders: their arenas are MLX-tracked and
 # the admission preflight and /v1/metrics read them live.
 _ARENAS: list[weakref.ref] = []
+# Weakrefs to the live prefill feeders (staging rings) for /v1/metrics.
+_RINGS: list[weakref.ref] = []
 
 
 def streaming_owner(model):
@@ -123,6 +125,19 @@ def live_arenas() -> list:
     """The decode feeders still open, dead and closed refs pruned."""
     _ARENAS[:] = [r for r in _ARENAS if _open(r())]
     return [f for f in (r() for r in _ARENAS) if f is not None]
+
+
+def record_ring(feeder) -> None:
+    try:
+        _RINGS.append(weakref.ref(feeder))
+    except TypeError:
+        return
+
+
+def live_rings() -> list:
+    """The prefill feeders still held, dead refs pruned."""
+    _RINGS[:] = [r for r in _RINGS if r() is not None]
+    return [f for f in (r() for r in _RINGS) if f is not None]
 
 
 def live_arena_bytes() -> int:

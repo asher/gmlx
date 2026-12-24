@@ -671,7 +671,7 @@ def test_the_stream_flag_streams_the_experts_over_the_budget(monkeypatch):
     model, glu = _moe_table_model()
     total = sum(a.nbytes for _, a in tree_flatten(model.parameters()))
     _fake_budget(monkeypatch, total - ts.table_bytes(model) // 2)
-    monkeypatch.setattr("gmlx.gen.prefill_decay.deduct_untracked_weights",
+    monkeypatch.setattr("gmlx.memory.ceiling.deduct_untracked_weights",
                         lambda n, key=None: None)
     install_expert_streaming(model, explicit=True)
     assert ts.table_streaming_active(model)
@@ -711,7 +711,7 @@ def test_the_stream_flag_streams_the_experts_beside_a_table_read_from_the_file(
     monkeypatch.setattr(mx, "set_wired_limit", mx.set_wired_limit)
     model, glu, rest, tbytes = _file_table_model()
     _fake_budget(monkeypatch, rest + tbytes // 2)
-    monkeypatch.setattr("gmlx.gen.prefill_decay.deduct_untracked_weights",
+    monkeypatch.setattr("gmlx.memory.ceiling.deduct_untracked_weights",
                         lambda n, key=None: None)
     install_expert_streaming(model, explicit=True)
     assert getattr(glu, "_kq_cpu_only", False)
@@ -728,7 +728,7 @@ def test_the_stream_flag_s_arena_share_keys_on_the_tables_streaming(
     still over it gets the full arena, and its line names the budget."""
     import types
 
-    import gmlx.gen.prefill_decay as decay
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.load.loadlog as loadlog
     import gmlx.stream.budget as sbudget
     import gmlx.stream.pin_weights as pins
@@ -747,9 +747,9 @@ def test_the_stream_flag_s_arena_share_keys_on_the_tables_streaming(
     monkeypatch.setattr(pins, "maybe_pin_weights", lambda *a, **kw: None)
     monkeypatch.setattr(sbudget, "kv_room_bytes",
                         lambda p, **kw: types.SimpleNamespace(bytes=0))
-    monkeypatch.setattr(decay, "note_streamed_tracked_bytes",
+    monkeypatch.setattr(mem_ceiling, "note_streamed_tracked_bytes",
                         lambda *a, **kw: None)
-    monkeypatch.setattr("gmlx.gen.prefill_decay.deduct_untracked_weights",
+    monkeypatch.setattr("gmlx.memory.ceiling.deduct_untracked_weights",
                         lambda n, key=None: None)
     seen = []
 
@@ -780,7 +780,7 @@ def test_a_streamed_expert_adapter_counts_in_the_arena_not_the_plan(monkeypatch)
     without the adapter."""
     import types
 
-    import gmlx.gen.prefill_decay as decay
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.stream.budget as sbudget
     import gmlx.stream.pin_weights as pins
     import gmlx.stream.prefetch as prefetch
@@ -797,9 +797,9 @@ def test_a_streamed_expert_adapter_counts_in_the_arena_not_the_plan(monkeypatch)
     monkeypatch.setattr(pins, "maybe_pin_weights", lambda *a, **kw: None)
     monkeypatch.setattr(sbudget, "kv_room_bytes",
                         lambda p, **kw: types.SimpleNamespace(bytes=0))
-    monkeypatch.setattr(decay, "note_streamed_tracked_bytes",
+    monkeypatch.setattr(mem_ceiling, "note_streamed_tracked_bytes",
                         lambda *a, **kw: None)
-    monkeypatch.setattr("gmlx.gen.prefill_decay.deduct_untracked_weights",
+    monkeypatch.setattr("gmlx.memory.ceiling.deduct_untracked_weights",
                         lambda n, key=None: None)
     seen: dict = {}
     plan = ts.stream_plan
@@ -842,7 +842,7 @@ def test_the_stream_flag_under_the_budget_streams_table_and_experts(monkeypatch)
     monkeypatch.setattr(mx, "set_wired_limit", mx.set_wired_limit)
     model, glu = _moe_table_model()
     _fake_budget(monkeypatch, 1 << 40)
-    monkeypatch.setattr("gmlx.gen.prefill_decay.deduct_untracked_weights",
+    monkeypatch.setattr("gmlx.memory.ceiling.deduct_untracked_weights",
                         lambda n, key=None: None)
     install_expert_streaming(model, explicit=True)
     assert ts.table_streaming_active(model)
@@ -876,11 +876,12 @@ def test_the_stream_plan_is_the_ladder(monkeypatch):
 
 def _fresh_accounting(monkeypatch):
     import gmlx.gen.prefill_decay as pd
+    import gmlx.memory.ceiling as mem_ceiling
 
     for name in ("_UNTRACKED_WEIGHTS", "_UNTRACKED_OWNERS", "_STREAMED_TRACKED",
                  "_STREAMED_CAP", "_BUILD_CREDIT"):
-        monkeypatch.setattr(pd, name, {})
-    monkeypatch.setattr(pd, "_WEIGHTS_OWNER", None)
+        monkeypatch.setattr(mem_ceiling, name, {})
+    monkeypatch.setattr(mem_ceiling, "_WEIGHTS_OWNER", None)
     return pd
 
 
@@ -974,7 +975,7 @@ def _serve_build(monkeypatch, tracked_parts, table_rows=8, ws=1 << 40):
     monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
     monkeypatch.setattr(mx, "device_info",
                         lambda: {"max_recommended_working_set_size": ws})
-    monkeypatch.setattr("gmlx.serve.capacity._OUTSIDE_WIRED", 0.0)
+    monkeypatch.setattr("gmlx.memory.ceiling._OUTSIDE_WIRED", 0.0)
     pd.set_untracked_weights_owner("entry")
     pd.note_build_credit("entry", float(size["T"] + size["E"]))
     tracked = sum(size[p] for p in tracked_parts)
@@ -1078,11 +1079,13 @@ def test_a_tracked_or_untracked_table_leaves_the_same_resident_weights(
     monkeypatch.setattr(mx, "device_info",
                         lambda: {"max_recommended_working_set_size": ws})
     monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
-    monkeypatch.setattr("gmlx.serve.capacity._OUTSIDE_WIRED", 0.0)
+    monkeypatch.setattr("gmlx.memory.ceiling._OUTSIDE_WIRED", 0.0)
     path = "/models/Flash-Next-Q4.gguf"
+    import gmlx.memory.ceiling as mem_ceiling
+
     # The untracked map installs the wired cap; a tracked load keeps the
     # working set.
-    monkeypatch.setattr(capacity, "_CAP", untracked)
+    monkeypatch.setattr(mem_ceiling, "_CAP", untracked)
     if untracked:
         ts.note_untracked_load(path, ["per_layer_token_embd.weight"])
     # The load's arrays in active memory: all of them, or all but the

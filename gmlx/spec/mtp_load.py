@@ -26,7 +26,7 @@ from gmlx.load import expert_store
 import gmlx.load.rope_scaling as rope_mod
 import gmlx.load.rope_swap as rope_swap
 from gmlx.load.dtypes import activation_dtype, activation_dtype_name
-from gmlx.device import cpu_default_device, metal_value
+from gmlx.device import cpu_default_device
 from gmlx.envflags import env_float, env_int
 from gmlx.upstream.gdn_patches import (
     _patch_dense_head_verify,
@@ -3723,12 +3723,16 @@ def _wire_big_model(model) -> None:
         # A model on the CPU device has nothing to wire.
         if not mx.metal.is_available() or cpu_default_device():
             return
-        max_rec_size = int(
-            metal_value("max_recommended_working_set_size")
-        )
+        from gmlx.memory import ceiling as _ceiling
+        from gmlx.memory import limits as _limits
+
+        ws = _ceiling.working_set_bytes()
+        if ws is None:
+            return
+        max_rec_size = int(ws)
         # Unconditional, like mlx-lm's wired_limit (its 0.9x threshold only
         # gates a warning): the limit is a cap, not an allocation.
-        mx.set_wired_limit(max_rec_size)
+        _limits.hold_wired_limit("mtp", max_rec_size, holder="mtp")
         loadlog.verbose_print(
             f"[wire] wired limit set to {max_rec_size / 2**30:.1f} GiB "
             "(sticky; MTP engines run outside mlx-lm's wired_limit context)"

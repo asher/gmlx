@@ -374,6 +374,26 @@ def _sidecar_nbytes(caches) -> int:
     return cache_nbytes(list(caches or ()))
 
 
+def side_budget(manager: Any, what: str) -> int:
+    """Byte budget of ``manager``'s anchor or sidecar side index."""
+    fixed = _ANCHOR_BUDGET_BYTES if what == "anchor" else _SIDECAR_BUDGET_BYTES
+    share = getattr(manager, f"_kq_{what}_budget_bytes", None)
+    return fixed if not share else min(fixed, int(share))
+
+
+def side_index_bytes(manager: Any) -> tuple[int, int]:
+    """Return (sidecar_bytes, anchor_bytes) held beside ``manager``'s pool.
+
+    Caller holds the manager lock. Attribute math only.
+    """
+    side = getattr(manager, "_kq_sidecar_cache", None) or {}
+    anchors = getattr(manager, "_kq_anchor_cache", None) or {}
+    return (
+        sum(_sidecar_nbytes(v) for v in side.values()),
+        sum(int(v[1]) for v in anchors.values()),
+    )
+
+
 def drafter_sidecar_store(
     manager: Any,
     drafter: Any,

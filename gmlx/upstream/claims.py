@@ -732,10 +732,10 @@ CLAIMS: tuple[Claim, ...] = (
     # replacement holds gmlx.device's device checks, so its chain holds
     # that module. ---
     Claim("gmlx._vendor.mlx_lm.generate", "wired_limit",
-          "stream.wired_limit._install_wired_limit_warn_once (replaced: "
+          "memory.limits.install_wired_limit_warn_once (replaced: "
           "the near-budget warning prints once per process)",
-          install="gmlx.stream.wired_limit:_install_wired_limit_warn_once",
-          wrappers=("gmlx.device", "gmlx.stream.wired_limit")),
+          install="gmlx.memory.limits:install_wired_limit_warn_once",
+          wrappers=("gmlx.device", "gmlx.memory.limits")),
     # --- engine jobs ---
     Claim("gmlx._vendor.mlx_vlm.server.generation",
           "ResponseGenerator._generate_diffusion",

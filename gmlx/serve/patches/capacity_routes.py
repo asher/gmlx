@@ -173,6 +173,9 @@ def _entry_label(entry: dict, index: int) -> dict:
     ids = entry.get("ids")
     if isinstance(ids, list) and ids:
         return {"model": str(ids[0]), **extra}
+    owner = entry.get("owner")
+    if isinstance(owner, str) and owner:
+        return {"owner": owner, **extra}
     for key in ("id", "model"):
         if isinstance(entry.get(key), str):
             return {"model": entry[key], **extra}

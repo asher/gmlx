@@ -207,8 +207,10 @@ def test_a_cap_that_follows_headroom_keeps_mains_schedule(loop,
     m = loop.model("dense", folds=True)
     monkeypatch.delenv("GMLX_PREFILL_SCORE_CAP_GB")
     monkeypatch.setenv("GMLX_PREFILL_HEADROOM_CAP", "1")
+    from gmlx.memory import ceiling as mem_ceiling
+
     monkeypatch.setattr(pd, "_cap_bytes", lambda: 5.5e9)
-    monkeypatch.setattr(pd, "_NOTED_CACHE_LIMIT", 40e9)
+    monkeypatch.setattr(mem_ceiling, "_NOTED_CACHE_LIMIT", 40e9)
     live = {}
     make = prefill_loop.make_batch
 
@@ -225,7 +227,7 @@ def test_a_cap_that_follows_headroom_keeps_mains_schedule(loop,
     assert cost(head["chunks"]) == cost(main["chunks"]) == (8, 0)
     # With no cache limit noted the cap stays fixed, so the schedule is
     # priced again.
-    monkeypatch.setattr(pd, "_NOTED_CACHE_LIMIT", None)
+    monkeypatch.setattr(mem_ceiling, "_NOTED_CACHE_LIMIT", None)
     head = loop.run(m, 24783, 7299)
     main = loop.run(m, 24783, 7299, arm=main_arm)
     assert cost(head["chunks"]) < cost(main["chunks"])
