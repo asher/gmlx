@@ -114,9 +114,9 @@ python scripts/gate.py run --full
 
 The full run takes every test, nightly ones included, on the GPU with
 coverage and then on the CPU, checks the gate scope against both reports,
-writes the test map that `scripts/affected_tests.py` reads, and runs
-`logic-3.11`. Run it before each release, and when `affected_tests.py`
-reports a test map over four weeks old.
+writes the test map that `scripts/affected_tests.py` reads, and runs the
+logic tier on Python 3.11, 3.12 and 3.13. Run it before each release, and
+when `affected_tests.py` reports a test map over four weeks old.
 
 ## The gate/gpu status
 
