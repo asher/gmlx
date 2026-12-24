@@ -16,6 +16,7 @@ of the serve step (``GMLX_SPEC_CLEAR_IN_FLIGHT``, gmlx.spec.admission), so
 the step's responses go out first. A prefill in the same step runs it
 before it allocates.
 """
+import sys
 import threading
 
 import mlx.core as mx
@@ -51,11 +52,49 @@ def clear_now() -> None:
     _clears += 1
 
 
+def can_defer() -> bool:
+    """Whether both host and GPU working-set ceilings allow deferring a
+    prompt-chunk cache clear until the next GPU submit.
+
+    Requires the governor in GREEN (when loaded), kernel unwired RAM above
+    ``capacity.reserve_bytes(mem_size)``, and GPU active plus cached bytes
+    below ``capacity.ceiling_bytes(ws)``. On hosts without Metal counters
+    (e.g. CPU-only Linux CI), returns True."""
+    gov = sys.modules.get("gmlx.serve.governor")
+    if gov is not None:
+        stats = getattr(gov, "_STATS", None)
+        if isinstance(stats, dict) and stats.get("band", "green") != "green":
+            return False
+
+    try:
+        from gmlx.device import metal_value
+        from gmlx.serve import capacity, kernel_vm
+
+        ws = capacity.working_set_bytes()
+        unwired = kernel_vm.unwired_bytes()
+        if unwired is not None:
+            try:
+                mem_size = float(metal_value("memory_size"))
+            except Exception:
+                mem_size = None
+            if mem_size and unwired <= capacity.reserve_bytes(mem_size):
+                return False
+        if ws is not None:
+            tracked_plus_cache = (
+                float(mx.get_active_memory()) + float(mx.get_cache_memory())
+            )
+            if tracked_plus_cache >= capacity.ceiling_bytes(ws):
+                return False
+    except Exception:
+        return False
+    return True
+
+
 def at_chunk_end() -> None:
     """A prefill chunk has ended: clear now, or leave it to the next
-    submit."""
+    submit when memory headroom allows."""
     global _pending
-    if enabled():
+    if enabled() and can_defer():
         _pending = True
     else:
         clear_now()

@@ -93,3 +93,62 @@ def test_two_threads_ending_steps_together_run_a_held_clear_once(calls, monkeypa
     b.join(5)
     assert not a.is_alive() and not b.is_alive()
     assert calls == ["clear"] and not deferred_clear.step_end_held()
+
+
+def test_can_defer_honors_governor_unwired_and_working_set_ceilings(
+    calls, monkeypatch
+):
+    """Deferral requires governor GREEN, kernel unwired RAM above
+    capacity.reserve_bytes(mem_size), and GPU active plus cached bytes below
+    capacity.ceiling_bytes(ws), including when unwired RAM sits well above
+    reserve while GPU memory hits the working-set ceiling."""
+    import gmlx.device as device
+    import gmlx.serve.governor as governor
+    import gmlx.serve.kernel_vm as kernel_vm
+
+    GB = 1 << 30
+    mem_size = 512 * GB
+    ws = 384 * GB
+    state = {
+        "band": "green",
+        "unwired": 128 * GB,
+        "active": 200 * GB,
+        "cache": 8 * GB,
+    }
+    monkeypatch.setattr(deferred_clear, "_ENABLED", True)
+    monkeypatch.setattr(governor, "_STATS", state)
+    monkeypatch.setattr(capacity, "working_set_bytes", lambda: float(ws))
+    monkeypatch.setattr(kernel_vm, "unwired_bytes", lambda: state["unwired"])
+    monkeypatch.setattr(device, "metal_value", lambda _k: mem_size)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: state["active"])
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: state["cache"])
+
+    assert deferred_clear.can_defer() is True
+    deferred_clear.at_chunk_end()
+    assert deferred_clear.pending() and calls == []
+    deferred_clear.settled()
+
+    # Non-green governor band forces an immediate clear.
+    state["band"] = "yellow"
+    assert deferred_clear.can_defer() is False
+    deferred_clear.at_chunk_end()
+    assert not deferred_clear.pending() and calls == ["book", "clear"]
+    calls.clear()
+    state["band"] = "green"
+
+    # Unwired RAM at or below reserve_bytes(mem_size) forces immediate clear.
+    state["unwired"] = int(capacity.reserve_bytes(mem_size))
+    assert deferred_clear.can_defer() is False
+    deferred_clear.at_chunk_end()
+    assert not deferred_clear.pending() and calls == ["book", "clear"]
+    calls.clear()
+    state["unwired"] = 128 * GB
+
+    # 512 GB box / 384 GB GPU working-set gap: unwired is 128 GB (well above
+    # reserve), yet active + cache reaches ceiling_bytes(ws).
+    ceil = capacity.ceiling_bytes(float(ws))
+    state["active"] = int(ceil) - 4 * GB
+    state["cache"] = 6 * GB
+    assert deferred_clear.can_defer() is False
+    deferred_clear.at_chunk_end()
+    assert not deferred_clear.pending() and calls == ["book", "clear"]

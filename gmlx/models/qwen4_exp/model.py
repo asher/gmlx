@@ -7980,9 +7980,14 @@ class Qwen4ExpModel(nn.Module):
                         mx.async_eval(h.h, h.out, h.inject)
                     else:
                         mx.async_eval(*((h,) if tap is None else (h, tap)))
-                    # The clear a chunk before this one left for the GPU's
-                    # next work (gmlx.gen.deferred_clear).
-                    deferred_clear.run()
+                    # Wait until enough rows are queued on the GPU before
+                    # freeing a prior chunk's scratch, so a short tail chunk
+                    # does not stall the GPU behind mx.clear_cache().
+                    clear_after = min(
+                        max(0, n_layers - 2), (2048 - 1) // max(1, B * T)
+                    )
+                    if li >= clear_after:
+                        deferred_clear.run()
                 elif vpipe and (li + 1) % vpipe == 0 and li + 1 < len(self.layers):
                     mx.async_eval(h, *(cap_sink or ()))
                 li += 1
