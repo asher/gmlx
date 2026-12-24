@@ -647,6 +647,7 @@ class GenerationArguments:
     seed: Optional[int] = None
     logprobs: bool = False
     top_logprobs: int = 0  # gmlx: the request's alternatives per token
+    return_sampled_logprobs: bool = False  # gmlx: exact active-sampler logprobs
     repetition_penalty: Optional[float] = None
     repetition_context_size: Optional[int] = DEFAULT_REPETITION_CONTEXT_SIZE
     presence_penalty: Optional[float] = None
@@ -895,6 +896,7 @@ class StreamingToken:
     # or end, and ``audio`` holds the float32 samples the slot adds.
     speech_kind: Optional[str] = None
     audio: Optional[Any] = None
+    sampled_logprob: Optional[float] = None  # gmlx: exact sampled log-prob
 
 
 class _DiffusionBlockEmitter:
@@ -1811,6 +1813,7 @@ class ResponseGenerator:
             seed = None
         cap = int(self.top_logprobs_k or 0)
         logprobs = bool(getattr(args, "logprobs", False))
+        sampled_logprobs = bool(getattr(args, "return_sampled_logprobs", False))
         top_k = min(int(getattr(args, "top_logprobs", 0) or 0), cap) if logprobs else 0
         # gmlx: the row's adapter scales, salted from the adapters this
         # copy loaded. A missing identity raises into the insert's except.
@@ -1823,6 +1826,7 @@ class ResponseGenerator:
             sampler=sampler,
             seed=None if seed is None else int(seed),
             logprobs=logprobs,
+            sampled_logprobs=sampled_logprobs,
             top_k=max(0, top_k),
             key=key,
             lora=lora,
@@ -2676,6 +2680,7 @@ class ResponseGenerator:
                     emitted_at=emitted_at,
                     speech_kind=None if speech is None else speech.kind,
                     audio=None if speech is None else speech.audio,
+                    sampled_logprob=getattr(r, "sampled_logprob", None),  # gmlx
                 )
             )
             # gmlx: the step of the row's first token (_step).

@@ -577,8 +577,12 @@ def test_completions_rejects_out_of_scope(wire):
         "model": MODEL_ID, "prompt": ["a", 1]})
     assert r.status_code == 400
     r = wire.client.post("/v1/completions", json={
-        "model": MODEL_ID, "prompt": "hi", "n": 2})
+        "model": MODEL_ID, "prompt": "hi", "n": 2, "stream": True})
     assert r.status_code == 400
+    r = wire.client.post("/v1/completions", json={
+        "model": MODEL_ID, "prompt": "hi", "n": 2})
+    assert r.status_code == 200, r.text
+    assert len(r.json()["choices"]) == 2
 
 
 # 4a. thinking-budget fields (sampling): llama-server's names reach the

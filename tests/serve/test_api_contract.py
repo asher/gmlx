@@ -124,8 +124,13 @@ def test_gmlx_extras_allowlist_matches_patch_reads():
 
 def test_known_ignored_params_do_warn():
     """The headline ignored params draw the warning on their dialect."""
-    for name in ("n", "user", "parallel_tool_calls"):
+    for name in ("user", "parallel_tool_calls"):
         assert name not in sp_api.CHAT_CONSUMED
+    assert "n" in sp_api.CHAT_CONSUMED
+    assert "return_sampled_logprobs" in sp_api.CHAT_CONSUMED
+    assert "return_sampled_logprobs" in sp_api.COMPLETIONS_CONSUMED
+    assert "n" not in sp_api.RESPONSES_CONSUMED
+    assert "n" not in sp_api.ANTHROPIC_CONSUMED
     assert "metadata" not in sp_api.ANTHROPIC_CONSUMED
     # stop is chat-only: the stop filter wraps only the chat routes
     assert "stop" in sp_api.CHAT_CONSUMED
@@ -244,7 +249,8 @@ def test_chat_warns_once_listing_ignored_fields():
         assert r.status_code == 200
         warns = [m for m in records if "ignoring unsupported" in m]
         assert len(warns) == 1
-        assert "n, parallel_tool_calls, user" in warns[0]
+        assert "parallel_tool_calls, user" in warns[0]
+        assert " n," not in warns[0]
         assert "/v1/chat/completions" in warns[0]
     finally:
         logger.removeHandler(handler)
@@ -259,18 +265,28 @@ def test_chat_consumed_fields_never_warn():
             "model": "m", "messages": [{"role": "user", "content": "x"}],
             "temperature": 0.5, "stop": "END", "profile": "fast",
             "xtc_probability": 0, "chat_template_kwargs": {},
-            "tool_choice": "auto", "seed": 3})
+            "tool_choice": "auto", "seed": 3, "n": 2,
+            "return_sampled_logprobs": True})
         assert r.status_code == 200
         assert not [m for m in records if "ignoring unsupported" in m]
     finally:
         logger.removeHandler(handler)
 
 
-def test_return_token_ids_is_read_on_chat_only():
+def test_return_token_ids_is_read_on_chat_and_completions():
     assert "return_token_ids" in sp_api.CHAT_CONSUMED
-    for consumed in (sp_api.COMPLETIONS_CONSUMED, sp_api.RESPONSES_CONSUMED,
+    assert "return_token_ids" in sp_api.COMPLETIONS_CONSUMED
+    for consumed in (sp_api.RESPONSES_CONSUMED,
                      sp_api.ANTHROPIC_CONSUMED, sp_api.SYSTEMONE_CONSUMED):
         assert "return_token_ids" not in consumed
+
+
+def test_return_sampled_logprobs_is_read_on_chat_and_completions():
+    assert "return_sampled_logprobs" in sp_api.CHAT_CONSUMED
+    assert "return_sampled_logprobs" in sp_api.COMPLETIONS_CONSUMED
+    for consumed in (sp_api.RESPONSES_CONSUMED,
+                     sp_api.ANTHROPIC_CONSUMED, sp_api.SYSTEMONE_CONSUMED):
+        assert "return_sampled_logprobs" not in consumed
 
 
 def test_return_tokens_as_token_ids_is_read_on_chat_and_completions():

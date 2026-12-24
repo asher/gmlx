@@ -380,23 +380,31 @@ class PositionedSampler:
         chosen = mx.take_along_axis(order, pos[:, None], axis=-1)   # rank -> sorted
         return mx.take_along_axis(part, chosen, axis=-1)[:, 0]      # -> vocab id
 
-    def __call__(self, logprobs):
+    def __call__(self, logprobs, *, return_logprobs: bool = False) -> Any:
         # logprobs is [B, V] on the main path but [B, 1, V] from a drafter's
         # draft_block; flatten the leading dims for the 2-D filter, then restore
         # them so the returned ids keep the caller's shape (matches top_p_sampling).
         import mlx.core as mx
         lead = logprobs.shape[:-1]
         if 0 in lead:
-            return mx.zeros(lead, dtype=mx.int32)
+            zeros = mx.zeros(lead, dtype=mx.int32)
+            if return_logprobs:
+                return zeros, mx.zeros(lead, dtype=mx.float32)
+            return zeros
         if not self._has_filter:
             # f32: float16 logprobs would otherwise reach categorical unwidened
-            lp = logprobs.astype(mx.float32)
-            return mx.random.categorical(lp * (1.0 / self.temperature), axis=-1)
+            scaled = logprobs.astype(mx.float32) * (1.0 / self.temperature)
+            toks = mx.random.categorical(scaled, axis=-1)
+            if not return_logprobs:
+                return toks
+            chosen = mx.take_along_axis(scaled, toks[..., None], axis=-1)[..., 0]
+            return toks, chosen - mx.logsumexp(scaled, axis=-1)
         lp2 = logprobs.reshape(-1, logprobs.shape[-1])
         b, v = lp2.shape
         n_rows = (v + 127) // 128
         if (
-            self.top_p >= 1.0
+            not return_logprobs
+            and self.top_p >= 1.0
             and self.top_k == 0
             and 0.0 < self.min_p <= 1.0
             and 1e-37 <= self.temperature < float("inf")
@@ -434,10 +442,22 @@ class PositionedSampler:
                 )[0]
                 return tok.reshape(lead)
         masked, part, order = self._filtered(lp2)
-        tok = self._resolve(part, order, mx.random.categorical(masked, axis=-1))
-        return tok.reshape(lead)
+        pos = mx.random.categorical(masked, axis=-1)
+        tok = self._resolve(part, order, pos)
+        if not return_logprobs:
+            return tok.reshape(lead)
+        chosen = mx.take_along_axis(masked, pos[:, None], axis=-1)[:, 0]
+        lps = (chosen - mx.logsumexp(masked, axis=-1)).reshape(lead)
+        return tok.reshape(lead), lps
 
-    def sample_target(self, logprobs, *, row_ids, positions):
+    def sample_target(
+        self,
+        logprobs,
+        *,
+        row_ids,
+        positions,
+        return_logprobs: bool = False,
+    ) -> Any:
         import mlx.core as mx
         if logprobs.shape[0] != len(row_ids) or len(row_ids) != len(positions):
             raise ValueError("row_ids and positions must match logprobs batch size.")
@@ -448,11 +468,21 @@ class PositionedSampler:
 
         if not self._has_filter:
             scaled = logprobs.astype(mx.float32) * (1.0 / self.temperature)
-            return mx.vmap(_cat, in_axes=(0, 0))(scaled, keys)
+            toks = mx.vmap(_cat, in_axes=(0, 0))(scaled, keys)
+            if not return_logprobs:
+                return toks
+            chosen = mx.take_along_axis(scaled, toks[:, None], axis=-1)[:, 0]
+            lps = chosen - mx.logsumexp(scaled, axis=-1)
+            return toks, lps
         # only this tiny categorical-over-k is per-row keyed; the filter is batched.
         masked, part, order = self._filtered(logprobs)
         pos = mx.vmap(_cat, in_axes=(0, 0))(masked, keys)
-        return self._resolve(part, order, pos)
+        toks = self._resolve(part, order, pos)
+        if not return_logprobs:
+            return toks
+        chosen = mx.take_along_axis(masked, pos[:, None], axis=-1)[:, 0]
+        lps = chosen - mx.logsumexp(masked, axis=-1)
+        return toks, lps
 
 
 class RecordingPositionedSampler(PositionedSampler):
@@ -476,7 +506,14 @@ class RecordingPositionedSampler(PositionedSampler):
             )
         self.recorded_logprobs: dict[tuple[int, int], Any] = {}
 
-    def sample_target(self, logprobs, *, row_ids, positions):
+    def sample_target(
+        self,
+        logprobs,
+        *,
+        row_ids,
+        positions,
+        return_logprobs: bool = False,
+    ) -> Any:
         import mlx.core as mx
 
         if self._has_filter:
@@ -499,4 +536,9 @@ class RecordingPositionedSampler(PositionedSampler):
             mx.async_eval(draw_lp)
             for i, (u, pos) in enumerate(zip(rows, positions)):
                 self.recorded_logprobs[(int(u), int(pos))] = draw_lp[i]
+            return (tokens, draw_lp) if return_logprobs else tokens
+        if return_logprobs:
+            chosen = mx.take_along_axis(scaled, tokens[:, None], axis=-1)[:, 0]
+            draw_lp = chosen - mx.logsumexp(scaled, axis=-1)
+            return tokens, draw_lp
         return tokens

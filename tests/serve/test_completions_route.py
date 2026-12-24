@@ -266,9 +266,13 @@ def test_default_max_tokens_matches_chat_default():
     ({"prompt": "p", "max_tokens": 0}, "needs 'echo'"),
     ({"prompt": "p", "stream": True, "echo": True, "logprobs": 0}, "does not stream"),
     ({"prompt": ["a", "b"], "stream": True}, "does not stream"),
-    ({"prompt": "p", "n": 2}, "'n' greater than 1"),
+    ({"prompt": "p", "n": 0}, "integer of 1 or more"),
+    ({"prompt": "p", "n": True}, "integer of 1 or more"),
+    ({"prompt": "p", "n": 2, "stream": True}, "does not stream"),
     ({"prompt": "p", "suffix": "tail"}, "'suffix'"),
     ({"prompt": "p", "best_of": 4}, "'best_of' greater than 1"),
+    ({"prompt": "p", "n": 2, "best_of": 2}, "'best_of' greater than 1"),
+    ({"prompt": "p", "n": 2, "best_of": 1}, "'best_of' must equal 'n'"),
 ])
 def test_rejected_shapes_get_400(payload, fragment):
     client, rg = _client()

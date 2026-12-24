@@ -63,7 +63,11 @@ def _inject_profile_sampling(args, request, spec):
         if not hasattr(args, key):
             continue
         request_fields = _GEN_ARG_REQUEST_FIELDS.get(key, (key,))
-        if any(f in fields_set for f in request_fields):
+        if any(
+            f in fields_set
+            and (key != "seed" or getattr(request, f, None) is not None)
+            for f in request_fields
+        ):
             continue                     # client set it -> request wins
         setattr(args, key, value)
     return args
@@ -463,9 +467,11 @@ def _attach_xtc(args, request, processor):
     def xtc_processor(_tokens, logits):
         return apply_xtc(logits, p, threshold, special)
 
+    xtc_processor._kq_is_xtc = True
     procs = list(args.logits_processors or [])
     procs.append(xtc_processor)
     args.logits_processors = procs
+    args._kq_has_xtc = True
     return args
 
 

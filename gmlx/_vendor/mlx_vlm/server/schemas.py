@@ -787,7 +787,8 @@ class VLMRequest(FlexibleBaseModel):
     typical_p: float = Field(
         1.0, description="Locally typical sampling. 1.0 disables; typical ~0.2-0.95."
     )
-    seed: int = Field(DEFAULT_SEED, description="Seed for random generation.")
+    # gmlx: accept explicit null as unset so multi-sample requests can omit seeding.
+    seed: Optional[int] = Field(DEFAULT_SEED, description="Seed for random generation.")
     repetition_penalty: Optional[float] = Field(None, description="Repetition penalty.")
     repetition_context_size: Optional[int] = Field(
         None, description="Repetition penalty context size."
@@ -926,6 +927,18 @@ class ChatRequest(GenerationRequest):
             "Return the prompt's token ids and each choice's generated token ids."
         ),
     )
+    # gmlx: multi-sample rollouts and exact sampled logprobs.
+    n: Optional[Any] = Field(
+        None,
+        description="Number of chat completion choices to generate.",
+    )
+    return_sampled_logprobs: Optional[bool] = Field(
+        None,
+        description=(
+            "Return each generated token's log-probability under the active "
+            "sampling distribution."
+        ),
+    )
     # gmlx: OpenAI's audio output fields, for a model that speaks.
     modalities: Optional[List[str]] = Field(
         None, description='Output kinds. ["text", "audio"] asks for a spoken reply.'
@@ -936,13 +949,13 @@ class ChatRequest(GenerationRequest):
 
 
 class _TokenIdFields(BaseModel):
-    """gmlx: the token-id fields appear only when the request asked for them."""
+    """gmlx: the token-id and sampled-logprob fields appear only when requested."""
 
     @model_serializer(mode="wrap")
     def _omit_unasked_ids(self, handler):
         out = handler(self)
         if isinstance(out, dict):
-            for key in ("prompt_token_ids", "token_ids"):
+            for key in ("prompt_token_ids", "token_ids", "sampled_logprobs"):
                 if key in out and out[key] is None:
                     del out[key]
         return out
@@ -971,6 +984,7 @@ class ChatChoice(_TokenIdFields):
     message: ChatMessage
     logprobs: Optional[ChatLogprobs] = None
     token_ids: Optional[List[int]] = None  # gmlx
+    sampled_logprobs: Optional[List[float]] = None  # gmlx
 
 
 class ChatResponse(_TokenIdFields):
@@ -990,6 +1004,14 @@ class ChatStreamChoice(BaseModel):
     delta: ChatMessage
     logprobs: Optional[ChatLogprobs] = None
     token_ids: Optional[List[int]] = None  # gmlx
+    sampled_logprobs: Optional[List[float]] = None  # gmlx
+
+    @model_serializer(mode="wrap")
+    def _omit_unasked_sampled_logprobs(self, handler):  # gmlx
+        out = handler(self)
+        if isinstance(out, dict) and out.get("sampled_logprobs") is None:
+            out.pop("sampled_logprobs", None)
+        return out
 
 
 class ChatStreamChunk(BaseModel):

@@ -947,6 +947,70 @@ def _trim_chat_response(resp, stops: list):
     return resp
 
 
+def _stash_held(st: dict, obj: dict, choice: dict) -> None:
+    """Buffer token-level metadata from an SSE event held back by StopScanner."""
+    tids = choice.get("token_ids")
+    if isinstance(tids, list) and tids:
+        st.setdefault("held_token_ids", []).extend(tids)
+    slps = choice.get("sampled_logprobs")
+    if isinstance(slps, list) and slps:
+        st.setdefault("held_sampled_logprobs", []).extend(slps)
+    lp = choice.get("logprobs")
+    if isinstance(lp, dict):
+        lp_content = lp.get("content")
+        if isinstance(lp_content, list) and lp_content:
+            st.setdefault("held_logprobs", []).extend(lp_content)
+    pids = obj.get("prompt_token_ids")
+    if pids is not None and st.get("held_prompt_token_ids") is None:
+        st["held_prompt_token_ids"] = pids
+
+
+def _drain_held(st: dict, obj: dict, choice: dict) -> bool:
+    """Prepend buffered token-level metadata onto the next emitted SSE event."""
+    attached = False
+    held_tids = st.get("held_token_ids")
+    if held_tids:
+        cur = choice.get("token_ids")
+        choice["token_ids"] = held_tids + (
+            list(cur) if isinstance(cur, list) else []
+        )
+        st["held_token_ids"] = []
+        attached = True
+    held_slps = st.get("held_sampled_logprobs")
+    if held_slps:
+        cur = choice.get("sampled_logprobs")
+        choice["sampled_logprobs"] = held_slps + (
+            list(cur) if isinstance(cur, list) else []
+        )
+        st["held_sampled_logprobs"] = []
+        attached = True
+    held_lps = st.get("held_logprobs")
+    if held_lps:
+        lp = choice.get("logprobs")
+        cur = lp.get("content") if isinstance(lp, dict) else None
+        choice["logprobs"] = {
+            "content": held_lps + (list(cur) if isinstance(cur, list) else [])
+        }
+        st["held_logprobs"] = []
+        attached = True
+    held_pids = st.get("held_prompt_token_ids")
+    if held_pids is not None:
+        if obj.get("prompt_token_ids") is None:
+            obj["prompt_token_ids"] = held_pids
+        st["held_prompt_token_ids"] = None
+        attached = True
+    return attached
+
+
+def _has_held(st: dict) -> bool:
+    return bool(
+        st.get("held_token_ids")
+        or st.get("held_sampled_logprobs")
+        or st.get("held_logprobs")
+        or st.get("held_prompt_token_ids") is not None
+    )
+
+
 def _filter_sse_event(event: str, st: dict) -> tuple:
     """Filter one SSE event through the scanner. Returns ``(events, done)`` -
     the (possibly rewritten / synthesized) events to emit, and whether the
@@ -958,7 +1022,19 @@ def _filter_sse_event(event: str, st: dict) -> tuple:
         return [event + "\n\n"], False
     payload = event[len("data: "):]
     if payload.strip() == "[DONE]":
-        return [event + "\n\n"], True
+        events = []
+        tail = scanner.flush()
+        if (tail or _has_held(st)) and st.get("meta"):
+            ch = {
+                "index": 0,
+                "delta": {"content": tail} if tail else {},
+                "finish_reason": None,
+            }
+            flush_obj = {**st["meta"], "choices": [ch]}
+            _drain_held(st, flush_obj, ch)
+            events.append(f"data: {json.dumps(flush_obj)}\n\n")
+        events.append(event + "\n\n")
+        return events, True
     try:
         obj = json.loads(payload)
     except ValueError:
@@ -984,20 +1060,33 @@ def _filter_sse_event(event: str, st: dict) -> tuple:
         if content is not None or text:
             delta["content"] = text
             choice["delta"] = delta
+        _drain_held(st, obj, choice)
         return [f"data: {json.dumps(obj)}\n\n"], False
 
     if not isinstance(content, str) or not content:
-        return [event + "\n\n"], False          # role / empty delta
+        # Empty-content chunk (role, reasoning, or EOS token carrying metadata):
+        # flush any buffered token metadata ahead of this chunk so token order
+        # stays exact.
+        if _drain_held(st, obj, choice):
+            return [f"data: {json.dumps(obj)}\n\n"], False
+        return [event + "\n\n"], False
     text, hit = scanner.feed(content)
     events = []
     if text:
+        _drain_held(st, obj, choice)
         delta["content"] = text
         choice["delta"] = delta
         events.append(f"data: {json.dumps(obj)}\n\n")
+    else:
+        _stash_held(st, obj, choice)
     if hit:
-        fin = {**st["meta"],
-               "choices": [{"index": choice.get("index", 0),
-                            "delta": {}, "finish_reason": "stop"}]}
+        fin_choice = {
+            "index": choice.get("index", 0),
+            "delta": {},
+            "finish_reason": "stop",
+        }
+        fin = {**st["meta"], "choices": [fin_choice]}
+        _drain_held(st, fin, fin_choice)
         events.append(f"data: {json.dumps(fin)}\n\n")
         events.append("data: [DONE]\n\n")
         return events, True
@@ -1025,14 +1114,18 @@ async def _stop_filter_sse(body, stops: list):
         if pending:
             yield pending
         # Upstream ended without a finish_reason chunk (engine error/cancel):
-        # release the scanner's held-back tail so those characters aren't lost.
-        # No [DONE] is synthesized - an abnormal end should look abnormal.
+        # release the scanner's held-back tail and any buffered metadata so
+        # those tokens are not lost. No [DONE] is synthesized.
         tail = st["scanner"].flush()
-        if tail and st["meta"]:
+        if (tail or _has_held(st)) and st["meta"]:
             import json
-            obj = {**st["meta"],
-                   "choices": [{"index": 0, "delta": {"content": tail},
-                                "finish_reason": None}]}
+            ch = {
+                "index": 0,
+                "delta": {"content": tail} if tail else {},
+                "finish_reason": None,
+            }
+            obj = {**st["meta"], "choices": [ch]}
+            _drain_held(st, obj, ch)
             yield f"data: {json.dumps(obj)}\n\n"
     finally:
         aclose = getattr(body, "aclose", None)

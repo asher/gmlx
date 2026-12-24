@@ -47,6 +47,7 @@ class RowSettings:
     sampler: Callable | None = None   # None is greedy; this row's own instance
     seed: int | None = None
     logprobs: bool = False
+    sampled_logprobs: bool = False    # exact log-prob under the active sampling dist
     top_k: int = 0                    # logprob alternatives, 0..cap
     key: tuple = GREEDY_KEY           # sampler config without the seed
     lora: Any = None                  # gmlx.serve.lora_request.RowLora, salted
@@ -57,11 +58,15 @@ class RowSettings:
 def sampler_key(args) -> tuple:
     """The sampler config of a request's ``GenerationArguments``, without
     its seed. Rows with equal keys draw through one sampler call."""
+    want_slp = bool(getattr(args, "return_sampled_logprobs", False))
     if float(getattr(args, "temperature", 0.0) or 0.0) == 0.0:
-        return GREEDY_KEY
-    return tuple(getattr(args, name, None) for name in (
+        return GREEDY_KEY + (("sampled_logprobs", True),) if want_slp else GREEDY_KEY
+    key = tuple(getattr(args, name, None) for name in (
         "temperature", "top_p", "top_k", "min_p", "top_n_sigma", "p_less",
         "typical_p"))
+    if want_slp:
+        key = key + (("sampled_logprobs", True),)
+    return key
 
 
 def takes_row_seeds(sampler) -> bool:
@@ -73,10 +78,23 @@ def register_seed(sampler, uid, seed) -> None:
         sampler._kq_row_seeds[uid] = int(seed)
 
 
-def _draw(sampler, lp: mx.array, row_ids, positions) -> mx.array:
+def _draw(
+    sampler,
+    lp: mx.array,
+    row_ids,
+    positions,
+    *,
+    return_logprobs: bool = False,
+):
     target = getattr(sampler, "sample_target", None)
     if callable(target) and row_ids is not None and positions is not None:
+        if return_logprobs:
+            return target(
+                lp, row_ids=row_ids, positions=positions, return_logprobs=True
+            )
         return target(lp, row_ids=row_ids, positions=positions)
+    if return_logprobs:
+        return sampler(lp, return_logprobs=True)
     return sampler(lp)
 
 
@@ -148,19 +166,37 @@ class RowSampler:
         """None when every bound row is greedy; the one sampler when every
         row shares its config and no row is seeded; else this sampler."""
         rows = self.rows()
+        if any(r.sampled_logprobs for r in rows):
+            return self
         if all(r.sampler is None for r in rows):
             return None
         if len({r.key for r in rows}) == 1 and all(r.seed is None for r in rows):
             return rows[0].sampler
         return self
 
-    def __call__(self, lp: mx.array) -> mx.array:
-        return self._sample(lp, None, None)
+    def __call__(self, lp: mx.array, *, return_logprobs: bool = False):
+        return self._sample(lp, None, None, return_logprobs=return_logprobs)
 
-    def sample_target(self, lp: mx.array, *, row_ids, positions) -> mx.array:
-        return self._sample(lp, row_ids, positions)
+    def sample_target(
+        self,
+        lp: mx.array,
+        *,
+        row_ids,
+        positions,
+        return_logprobs: bool = False,
+    ):
+        return self._sample(
+            lp, row_ids, positions, return_logprobs=return_logprobs
+        )
 
-    def _sample(self, lp: mx.array, row_ids, positions) -> mx.array:
+    def _sample(
+        self,
+        lp: mx.array,
+        row_ids,
+        positions,
+        *,
+        return_logprobs: bool = False,
+    ):
         uids = self._uids or []
         n, m = len(uids), int(lp.shape[0])
         if n == 0 or m % n:
@@ -169,32 +205,58 @@ class RowSampler:
         row_uids = [uids[j // rep] for j in range(m)]
         groups: dict[tuple, list[int]] = {}
         for j, u in enumerate(row_uids):
-            groups.setdefault(self.row(u).key, []).append(j)
+            rs = self.row(u)
+            gkey = (rs.key, rs.sampled_logprobs) if return_logprobs else rs.key
+            groups.setdefault(gkey, []).append(j)
         parts = []
-        for key, js in groups.items():
+        lp_parts = []
+        for gkey, js in groups.items():
             sub = lp if len(js) == m else lp[mx.array(js, dtype=mx.int32)]
-            if key == GREEDY_KEY:
-                parts.append((js, mx.argmax(sub, axis=-1)))
-                continue
+            if return_logprobs:
+                key, want_slp = gkey
+            else:
+                key, want_slp = gkey, False
             g_uids = [row_uids[j] for j in js]
-            sampler = self.row(g_uids[0]).sampler
+            sampler = (
+                None if key[:1] == GREEDY_KEY else self.row(g_uids[0]).sampler
+            )
             if sampler is None:
-                parts.append((js, mx.argmax(sub, axis=-1)))
+                parts.append((js, mx.argmax(sub, axis=-1).reshape(-1)))
+                if return_logprobs:
+                    lp_parts.append(mx.zeros((len(js),), dtype=mx.float32))
                 continue
             seeds = {u: self.row(u).seed for u in g_uids
                      if self.row(u).seed is not None}
             g_rows = None if row_ids is None else [row_ids[j] for j in js]
             g_pos = None if positions is None else [positions[j] for j in js]
             with _seeded(sampler, g_uids, seeds):
-                parts.append((js, _draw(sampler, sub, g_rows, g_pos).reshape(-1)))
+                if want_slp:
+                    toks, slps = _draw(
+                        sampler, sub, g_rows, g_pos, return_logprobs=True
+                    )
+                    parts.append((js, toks.reshape(-1)))
+                    lp_parts.append(slps.astype(mx.float32).reshape(-1))
+                else:
+                    parts.append(
+                        (js, _draw(sampler, sub, g_rows, g_pos).reshape(-1))
+                    )
+                    if return_logprobs:
+                        lp_parts.append(mx.zeros((len(js),), dtype=mx.float32))
         if len(parts) == 1:
+            if return_logprobs:
+                return parts[0][1], lp_parts[0]
             return parts[0][1]
         order = [j for js, _ in parts for j in js]
         inverse = [0] * m
         for pos, j in enumerate(order):
             inverse[j] = pos
+        inv_arr = mx.array(inverse, dtype=mx.int32)
         joined = mx.concatenate([t.astype(mx.int32) for _, t in parts])
-        return joined[mx.array(inverse, dtype=mx.int32)]
+        toks_out = joined[inv_arr]
+        if not return_logprobs:
+            return toks_out
+        joined_lps = mx.concatenate(lp_parts)
+        return toks_out, joined_lps[inv_arr]
 
 
 def live_uids(gen) -> set:

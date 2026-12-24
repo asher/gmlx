@@ -135,6 +135,18 @@ def test_a_request_counts_its_prompts(monkeypatch):
     assert qc.check_queue_depth(qc.incoming_requests([body])) is None
     body.prompt = [1, 2, 3]
     assert qc.incoming_requests([body]) == 1
+    # Multi-sample requests count n (chat) or len(prompts) * n (completions).
+    body_n = SimpleNamespace(model_fields_set={"prompt", "n"}, prompt=[[1], [2]], n=3)
+    assert qc.incoming_requests([body_n]) == 6
+    chat_n = SimpleNamespace(model_fields_set={"messages", "n"}, n=4)
+    assert qc.incoming_requests([chat_n]) == 4
+    chat_bool = SimpleNamespace(model_fields_set={"messages", "n"}, n=True)
+    assert qc.incoming_requests([chat_bool]) == 1
+    # Ignored n in model_extra on routes that do not declare n (Responses/Messages) counts as 1.
+    ignored_n = SimpleNamespace(
+        model_fields_set={"input", "n"}, model_extra={"n": 16}, n=16
+    )
+    assert qc.incoming_requests([ignored_n]) == 1
     # More prompts than the cap reach the route, which answers 400.
     _census(monkeypatch, rg_qsize=0, pending=0)
     assert qc.check_queue_depth(9) is None

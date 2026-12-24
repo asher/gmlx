@@ -145,8 +145,10 @@ async def chat_result(http_request, model_id: str, capture, transcript: str) -> 
 def refusal(request, clips: int) -> str | None:
     """Why a chat request cannot have word timestamps, or None: they need
     one completion and one recording."""
-    n = (getattr(request, "model_extra", None) or {}).get("n")
-    if isinstance(n, int) and n > 1:
+    n = getattr(request, "n", None)
+    if n is None:
+        n = (getattr(request, "model_extra", None) or {}).get("n")
+    if isinstance(n, int) and not isinstance(n, bool) and n > 1:
         return "word timestamps need n = 1"
     if clips != 1:
         return f"word timestamps need exactly one audio clip, not {clips}"

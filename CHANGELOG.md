@@ -43,6 +43,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `/v1/metrics` now reports `server.memory` (ceiling, machine VM counters,
   per-owner memory inventory, table cache bytes, and active MLX limits) and
   kernel floor action metrics under `server.governor`.
+- `/v1/chat/completions` and `/v1/completions` now support non-streaming
+  multi-sample rollouts (`n > 1`) with per-choice seeding and prefix-cache
+  staging, `return_sampled_logprobs` for exact active-sampler logprobs, and
+  `return_token_ids` on `/v1/completions`.
 
 ### Changed
 
