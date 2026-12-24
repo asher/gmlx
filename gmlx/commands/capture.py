@@ -29,6 +29,8 @@ import types
 import numpy as np
 
 from .adapter_flag import add_adapter_flag, adapter_paths, duplicate_adapter
+from .cvec_flag import (add_cvec_flags, cvec_paths, duplicate_cvec,
+                        resolve_layer_range)
 
 _SET_NAME = re.compile(r"[A-Za-z0-9_-]+")
 # Config entry settings that capture takes in and does not apply: the KV
@@ -96,6 +98,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     add_adapter_flag(ap, help="Capture with this GGUF LoRA adapter applied at "
                               "this strength (default 1). Repeat for more "
                               "adapters.")
+    add_cvec_flags(ap, help="Capture with this GGUF control vector applied at "
+                            "this strength (default 1). Repeat for more "
+                            "control vectors.")
     ap.add_argument("--json", action="store_true",
                     help="Print one JSON line per prompt and a last result "
                          "line on stdout, each with an \"event\" key of "
@@ -586,6 +591,25 @@ def load(args):
     if is_diffusion_model(model):
         raise ValueError("gmlx capture runs causal text models, and "
                          f"{os.path.basename(args.gguf)} is a diffusion model")
+    cvecs = getattr(args, "control_vector", None)
+    if cvecs:
+        from gmlx.load.cvec_runtime import apply_gguf_control_vectors
+        from gmlx.load.discovery import header_meta
+
+        arch = (header_meta(args.gguf) or {}).get("arch")
+        lr = resolve_layer_range(getattr(args, "control_vector_layer_range", None))
+        per_ranges = getattr(args, "_cvec_ranges", None)
+        trunk = getattr(model, "language_model", model)
+        apply_gguf_control_vectors(
+            trunk,
+            config,
+            [(os.path.abspath(os.path.expanduser(p)), float(st)) for p, st in cvecs],
+            base_arch=str(arch or ""),
+            layer_range=lr,
+            layer_ranges=per_ranges,
+            mode="rows",
+            slot_offset=len(adapters),
+        )
     return model, processor, config
 
 
@@ -811,6 +835,24 @@ def adapter_metadata(model, items: list[tuple[str, float]] | None) -> list:
     return out
 
 
+def cvec_metadata(model, cvecs: list[tuple[str, float]] | None) -> list[dict]:
+    """Metadata entries for applied control vectors on ``model``."""
+    from gmlx.load.cvec_runtime import cvec_state
+
+    cv_st = cvec_state(getattr(model, "language_model", model))
+    identities = tuple(cv_st.identities) if cv_st is not None else ()
+    items = list(cvecs or ())
+    return [
+        {
+            "file": os.path.basename(ident.path),
+            "strength": float(st),
+            "sha256": ident.sha256,
+            "layers": list(ident.active_layers),
+        }
+        for ident, (_p, st) in zip(identities, items)
+    ]
+
+
 def save(path: str, arrays: dict, metadata: dict) -> None:
     """Write ``arrays`` as safetensors at ``path``, through a temporary file
     in the same folder (mlx adds the suffix to a name without one)."""
@@ -877,6 +919,23 @@ def cmd_capture(argv: list | None = None, prog: str = "gmlx capture") -> int:
         if twice is not None:
             print(f"error: --adapter: {twice} is given twice", file=sys.stderr)
             return 2
+        cvecs: list[tuple[str, float]] = list(
+            getattr(args, "control_vector", None) or ()
+        )
+        for p in cvec_paths(cvecs):
+            if not os.path.isfile(os.path.expanduser(p)):
+                print(f"error: --control-vector: no such file: {p}",
+                      file=sys.stderr)
+                return 2
+        twice_cv = duplicate_cvec(cvecs)
+        if twice_cv is not None:
+            print(f"error: --control-vector: {twice_cv} is given twice",
+                  file=sys.stderr)
+            return 2
+        if getattr(args, "control_vector_layer_range", None) is not None and not cvecs:
+            print("error: --control-vector-layer-range requires --control-vector",
+                  file=sys.stderr)
+            return 2
         ignored = [k for k in _IGNORED if getattr(args, k) is not None]
         if ignored:
             print(f"[config] gmlx capture does not apply: {', '.join(ignored)}",
@@ -897,6 +956,23 @@ def cmd_capture(argv: list | None = None, prog: str = "gmlx capture") -> int:
             print(f"error: {e}", file=sys.stderr)
             return 2
         facts = gguf_facts(path)
+        if cvecs:
+            from gmlx.load.cvec import cvec_load_refusal
+
+            per_ranges = getattr(args, "_cvec_ranges", None)
+            try:
+                lr = resolve_layer_range(
+                    getattr(args, "control_vector_layer_range", None),
+                    facts["n_layer"],
+                )
+                specs = [
+                    (p, per_ranges[i] if per_ranges is not None else lr)
+                    for i, (p, _st) in enumerate(cvecs)
+                ]
+                cvec_load_refusal(path, specs)
+            except (OSError, ValueError) as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
         planned_sites: list[tuple[str, str, str]] | None = None
         if site_kinds:
             try:
@@ -925,6 +1001,10 @@ def cmd_capture(argv: list | None = None, prog: str = "gmlx capture") -> int:
 
         out = os.path.expanduser(args.out)
         sizes_map = {name: len(prompts) for name, prompts in sets}
+        cvec_meta = cvec_metadata(model, cvecs)
+        all_strengths = tuple(st for _p, st in args.adapter or ()) + tuple(
+            st for _p, st in cvecs or ()
+        )
         metadata = {
             "format": "gmlx.capture",
             "arch": str(facts["arch"]),
@@ -936,6 +1016,8 @@ def cmd_capture(argv: list | None = None, prog: str = "gmlx capture") -> int:
             "adapters": json.dumps(adapter_metadata(model, args.adapter)),
             "gmlx_version": gmlx.__version__,
         }
+        if cvec_meta:
+            metadata["control_vectors"] = json.dumps(cvec_meta)
         site_names: list[str] = []
         if site_kinds:
             try:
@@ -960,14 +1042,14 @@ def cmd_capture(argv: list | None = None, prog: str = "gmlx capture") -> int:
                 n_layer=facts["n_layer"], emit=emit, site_mods=site_mods,
                 out_path=out, metadata=metadata, f32=args.f32,
                 effort=args.reasoning_effort, template_extra=extra,
-                strengths=tuple(st for _p, st in args.adapter or ()))
+                strengths=all_strengths)
         else:
             arrays, sizes, n_embd, n_layer = run_capture(
                 model, processor, config, sets, positions=args.positions,
                 rows=rows, system=system, think=think,
                 n_layer=facts["n_layer"], emit=emit,
                 effort=args.reasoning_effort, template_extra=extra,
-                strengths=tuple(st for _p, st in args.adapter or ()))
+                strengths=all_strengths)
             metadata["sets"] = json.dumps(sizes)
             save(out, arrays, metadata)
     result_body = {"out": out, "n_layer": n_layer, "n_embd": n_embd,

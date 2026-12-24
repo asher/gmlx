@@ -165,4 +165,14 @@ def has_lora(module) -> bool:
             return True
         if getattr(m, "_kq_lora", None) is not None:
             return True
+        if getattr(m, "cvec", None) is not None:
+            return True
+        cvec_st = getattr(m, "__dict__", {}).get("_gmlx_cvec_state")
+        if (
+            cvec_st is not None
+            and cvec_st.enabled
+            and cvec_st.mode == "static"
+            and bool(cvec_st.layers)
+        ):
+            return True
     return False

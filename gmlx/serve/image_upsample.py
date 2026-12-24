@@ -214,7 +214,11 @@ def _upsampler_identity(up: str) -> tuple:
         raise (_http_from_resolver_error(e) or e) from e
     kwargs = getattr(spec, "chat_template_kwargs", None) or {}
     adapters = tuple((a.path, a.strength) for a in getattr(spec, "adapter_list", ()))
-    return (spec.load_signature(), adapters,
+    cvecs = tuple(
+        (c.path, c.strength, c.layer_range)
+        for c in getattr(spec, "cvec_list", ())
+    )
+    return (spec.load_signature(), adapters, cvecs,
             tuple(sorted((k, repr(v)) for k, v in kwargs.items())),
             repr(getattr(spec, "thinking", None)))
 

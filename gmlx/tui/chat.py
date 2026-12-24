@@ -87,6 +87,8 @@ from typing import Any, cast
 
 from gmlx.commands.adapter_flag import (add_adapter_flag, adapter_paths,
                                         duplicate_adapter)
+from gmlx.commands.cvec_flag import (add_cvec_flags, cvec_paths,
+                                     duplicate_cvec, resolve_layer_range)
 
 
 class _ChatExit(Exception):
@@ -196,6 +198,13 @@ def _build_parser(prog: str = "gmlx chat") -> argparse.ArgumentParser:
         "this strength (default 1); base stays K-quant, no merge. Repeat "
         "for more adapters. /adapter changes the strength live. Text path "
         "only, not --mmproj.",
+    )
+    add_cvec_flags(
+        ap,
+        help="GGUF control vector applied to the residual stream at load, "
+        "at this strength (default 1, negative values invert steering). "
+        "Repeat to sum multiple vectors. /cvec changes the strength live. "
+        "Text path only (not --mmproj).",
     )
     mmproj_group = ap.add_mutually_exclusive_group()
     mmproj_group.add_argument(
@@ -435,6 +444,10 @@ class ChatState:
     # --adapter strengths, and the strengths /adapter put in effect.
     adapter_strengths: tuple | None = None
     adapter_live: tuple | None = None
+    # --control-vector strengths, live strengths, and bound model for /cvec.
+    cvec_strengths: tuple | None = None
+    cvec_live: tuple | None = None
+    cvec_model: Any = None
 
     # staged input for the next turn
     staged: list = dataclasses.field(default_factory=list)         # /! blocks
@@ -912,6 +925,7 @@ def _print_shim_help(state: ChatState) -> None:
     print("- '/thinking [on|off|adaptive|default]' the model's reasoning switch")
     print("- '/thinking-budget [N|off]' cap thinking tokens per reply")
     print("- '/adapter [on|off|STRENGTH]' set the --adapter strength live")
+    print("- '/cvec [on|off|STRENGTH]' set the --control-vector strength live")
     print(
         "- '/reasoning [show|hide|raw]' control how thinking is displayed "
         "(Ctrl-O collapses/expands it live during a reply)"
@@ -1172,6 +1186,9 @@ def _build_model_info(args, config, drafter, vlm_mtp: bool) -> dict:
     if getattr(args, "adapter", None):
         info["adapter"] = ", ".join(f"{p} at strength {st:g}"
                                     for p, st in args.adapter)
+    if getattr(args, "control_vector", None):
+        info["cvec"] = ", ".join(f"{p} at strength {st:g}"
+                                 for p, st in args.control_vector)
     if drafter is not None:
         kind = _drafter_kind_label(drafter, args)
         block = getattr(getattr(drafter, "config", None), "block_size", None)
@@ -1225,6 +1242,8 @@ def _print_model_info(state: ChatState) -> None:
         print(f"  mmproj   {info['mmproj']}")
     if info.get("adapter"):
         print(f"  adapter  {info['adapter']}")
+    if info.get("cvec"):
+        print(f"  cvec     {info['cvec']}")
 
 
 def _strip_thinking(text: str, start_in_thinking: bool = False,
@@ -1453,6 +1472,44 @@ def _slash_adapter(cmd, arg, state):
     state.adapter_live = tuple(live)
     _publish_adapter(state)
     print(f"[chat] adapter strength: {_adapter_strength_text(live)}")
+    return None
+
+
+def _slash_cvec(cmd, arg, state):
+    """Set the --control-vector strength for the next turns without a reload.
+    ``on`` restores the command-line strength, ``off`` sets 0, and a number
+    applies to every loaded control vector."""
+    import math
+
+    if state.cvec_strengths is None:
+        print("[chat] no control vector is loaded; start chat with "
+              "--control-vector PATH[:STRENGTH]")
+        return None
+    if not arg:
+        print(f"[chat] cvec strength: "
+              f"{_adapter_strength_text(state.cvec_live)}")
+        return None
+    if arg == "on":
+        live = state.cvec_strengths
+    elif arg == "off":
+        live = (0.0,) * len(state.cvec_strengths)
+    else:
+        try:
+            value = float(arg)
+        except ValueError:
+            value = math.nan
+        if not math.isfinite(value) or "_" in arg:
+            print("[chat] usage: /cvec [on|off|STRENGTH]")
+            return None
+        live = (value,) * len(state.cvec_strengths)
+    from gmlx.load.cvec_runtime import cvec_state
+
+    model = getattr(state, "cvec_model", None)
+    st = cvec_state(model) if model is not None else None
+    if st is not None:
+        st.set_static_strengths(live)
+    state.cvec_live = tuple(live)
+    print(f"[chat] cvec strength: {_adapter_strength_text(live)}")
     return None
 
 
@@ -1812,6 +1869,7 @@ _SLASH_HANDLERS = {
     "/reset": _slash_reset,
     "/system": _slash_system,
     "/adapter": _slash_adapter,
+    "/cvec": _slash_cvec,
     "/memory": _slash_memory,
     "/thinking": _slash_thinking,
     "/thinking-budget": _slash_thinking_budget,
@@ -2656,6 +2714,8 @@ _ASSISTANT_SAMPLING = {
 # --assistant is a hard error rather than a silently different conversation.
 _ASSISTANT_REJECT = (
     ("adapter", "--adapter"),
+    ("control_vector", "--control-vector"),
+    ("control_vector_layer_range", "--control-vector-layer-range"),
     ("mmproj", "--mmproj"),
     ("no_mmproj", "--no-mmproj"),
     ("asr", "--asr"),
@@ -3796,6 +3856,12 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
                 file=sys.stderr,
             )
             return 2
+        if args.control_vector and args.mmproj:
+            print(
+                "error: --control-vector on a --mmproj base is not supported yet.",
+                file=sys.stderr,
+            )
+            return 2
         for path in adapter_paths(args.adapter):
             if not os.path.exists(os.path.expanduser(path)):
                 print(f"error: --adapter: no such file: {path}", file=sys.stderr)
@@ -3804,6 +3870,26 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
         if twice is not None:
             print(f"error: --adapter: {twice} is given twice", file=sys.stderr)
             return 2
+        for path in cvec_paths(args.control_vector):
+            if not os.path.exists(os.path.expanduser(path)):
+                print(f"error: --control-vector: no such file: {path}",
+                      file=sys.stderr)
+                return 2
+        twice_cv = duplicate_cvec(args.control_vector)
+        if twice_cv is not None:
+            print(f"error: --control-vector: {twice_cv} is given twice",
+                  file=sys.stderr)
+            return 2
+        if args.control_vector_layer_range is not None:
+            if not args.control_vector:
+                print("error: --control-vector-layer-range requires "
+                      "--control-vector", file=sys.stderr)
+                return 2
+            try:
+                resolve_layer_range(args.control_vector_layer_range)
+            except ValueError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
         if args.mmproj and (
             args.stream_cpu
             or args.moe_experts is not None
@@ -3897,6 +3983,9 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
         lora_rows.configure("static", len(args.adapter))
         state.adapter_strengths = tuple(float(st) for _p, st in args.adapter)
         state.adapter_live = state.adapter_strengths
+    if args.control_vector:
+        state.cvec_strengths = tuple(float(st) for _p, st in args.control_vector)
+        state.cvec_live = state.cvec_strengths
     from gmlx.commands.cli import is_speech_encoder
     if is_speech_encoder(args.mmproj):
         from gmlx.models.nemotron_h.transcription import transcription_instruction
@@ -4060,6 +4149,13 @@ def cmd_chat(argv: list[str] | None = None, prog: str = "gmlx chat") -> int:
         state.model_info = _build_model_info(args, config, drafter, vlm_mtp)
         state.session_meta["arch"] = (
             state.model_info.get("arch") or args.arch)
+        state.cvec_model = model
+        if state.cvec_live is not None and model is not None:
+            from gmlx.load.cvec_runtime import cvec_state
+
+            st = cvec_state(model)
+            if st is not None:
+                st.set_static_strengths(state.cvec_live)
 
     state.session_meta = {
         "path": model_key,

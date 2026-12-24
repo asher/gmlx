@@ -45,6 +45,9 @@ from pathlib import Path
 import gmlx.load.discovery as discovery
 from gmlx.commands.adapter_flag import (add_adapter_flag, adapter_paths,
                                         duplicate_adapter, format_adapter)
+from gmlx.commands.cvec_flag import (add_cvec_flags, cvec_paths,
+                                     duplicate_cvec, format_control_vector,
+                                     resolve_layer_range)
 from gmlx.config import (
     DEFAULT_CONFIG_WRITE,
     LOAD_ENV,
@@ -860,8 +863,9 @@ def _dit_paths(cfg) -> set:
 
 def _encoder_ids(known_models: dict) -> dict:
     """Resolved path -> id of the configured chat models an image entry
-    may share as its encoder: those without adapters."""
-    return {p: mc.id for p, mc in known_models.items() if not mc.adapters}
+    may share as its encoder: those without adapters or control vectors."""
+    return {p: mc.id for p, mc in known_models.items()
+            if not mc.adapters and not mc.control_vectors}
 
 
 def _image_entry(im, dirs) -> dict:
@@ -1515,7 +1519,7 @@ def _apply_sync(path, removed, discovered, dirs, new_roots=(),
         for mid, mpath in (mmproj_pairs or {}).items():
             ent = models.get(mid)
             if (isinstance(ent, dict) and "path" in ent
-                    and "mmproj" not in ent):
+                    and "mmproj" not in ent and not ent.get("control_vectors")):
                 _insert_key_keep_trailing(ent, "path", "mmproj",
                                           discovery._rel(mpath, dirs),
                                           companion_note)
@@ -1986,6 +1990,12 @@ def _add_serve_args(ap: argparse.ArgumentParser) -> None:
                  "adapters or lora field sets its own. Base stays K-quant, no "
                  "merge. Repeat for more adapters (config mode: set "
                  "`adapters:` per model instead).")
+    add_cvec_flags(
+        ap, help="GGUF control vector applied to the residual stream over a "
+                 "single positional model at this default strength (default "
+                 "1). A request's control_vectors field sets its own. Repeat "
+                 "for more control vectors. Text path only (not --mmproj). "
+                 "In config mode, set `control_vectors:` per model instead.")
     ap.add_argument("--system-prompt", default=None, metavar="STR",
                     help="System prompt for a single positional model, used when "
                          "a request sends none (config mode: the per-profile/model "
@@ -2333,6 +2343,11 @@ def _bg_serve_args(a, cfg_path) -> list:
                 _abs(ct) if os.path.exists(os.path.expanduser(ct)) else ct]
     for path, strength in a.adapter or ():
         out += ["--adapter", format_adapter(_abs(path), strength)]
+    for path, strength in getattr(a, "control_vector", None) or ():
+        out += ["--control-vector", format_control_vector(_abs(path), strength)]
+    if getattr(a, "control_vector_layer_range", None) is not None:
+        lr = a.control_vector_layer_range
+        out += ["--control-vector-layer-range", str(lr[0]), str(lr[1])]
     if getattr(a, "thinking", None) is not None:
         out += ["--thinking", a.thinking]
     if getattr(a, "thinking_budget", None) is not None:
@@ -2657,6 +2672,8 @@ def _cmd_service(argv: list, prog: str = "gmlx service") -> int:
         for flag, value in (("model", a.model), ("--mmproj", a.mmproj),
                             ("--asr", a.asr), ("--draft-gguf", a.draft_gguf),
                             *(("--adapter", p) for p in adapter_paths(a.adapter)),
+                            *(("--control-vector", p) for p in cvec_paths(
+                                getattr(a, "control_vector", None))),
                             ("--config", a.config)):
             if value and not os.path.exists(os.path.expanduser(value)):
                 print(f"error: {flag}: no such file: {value}", file=sys.stderr)
@@ -2750,9 +2767,22 @@ def _cmd_serve(argv: list, prog: str = "gmlx serve") -> int:
     # forward (gemma4 needs --draft-gguf; qwen3.5/3.6 use the native head).
     if a.model and a.mmproj and a.adapter:
         ap.error("--adapter (live GGUF LoRA) on a VLM (--mmproj) is not supported yet.")
+    if a.model and a.mmproj and getattr(a, "control_vector", None):
+        ap.error("--control-vector on a VLM (--mmproj) is not supported yet.")
     twice = duplicate_adapter(a.adapter)
     if twice is not None:
         ap.error(f"--adapter: {twice} is given twice")
+    cvecs = getattr(a, "control_vector", None)
+    twice_cv = duplicate_cvec(cvecs)
+    if twice_cv is not None:
+        ap.error(f"--control-vector: {twice_cv} is given twice")
+    if getattr(a, "control_vector_layer_range", None) is not None:
+        if not cvecs:
+            ap.error("--control-vector-layer-range requires --control-vector")
+        try:
+            resolve_layer_range(a.control_vector_layer_range)
+        except ValueError as e:
+            ap.error(str(e))
 
     # Validate every positional/flag file cheaply before the engine import and
     # the port bind, so a path typo gets one clear line instead of a half-up
@@ -2760,6 +2790,7 @@ def _cmd_serve(argv: list, prog: str = "gmlx serve") -> int:
     for flag, value in (("model", a.model), ("--mmproj", a.mmproj),
                         ("--asr", a.asr), ("--draft-gguf", a.draft_gguf),
                         *(("--adapter", p) for p in adapter_paths(a.adapter)),
+                        *(("--control-vector", p) for p in cvec_paths(cvecs)),
                         ("--config", a.config)):
         if value and not os.path.exists(os.path.expanduser(value)):
             hint = ""
@@ -3068,6 +3099,11 @@ def _dump_cfg_yaml(cfg: ServerCfg) -> str:
         if m.pop("speculative_auto") and m.get("speculative"):
             m["speculative"] = "auto"
         m["adapters"] = [{"path": p, "strength": st} for p, st in m["adapters"]]
+        m["control_vectors"] = [
+            {"path": p, "strength": st,
+             **({"layer_range": list(lr)} if lr is not None else {})}
+            for p, st, lr in m.get("control_vectors") or ()
+        ]
         cl = {k: list(v) if isinstance(v, tuple) else v
               for k, v in (m["cluster"] or {}).items() if v not in (None, (), [])}
         cl["split"] = cl.get("split") or cfg.cluster.split
@@ -3173,6 +3209,11 @@ def _single_model_cfg(a) -> ServerCfg:
         native_mtp=native_mtp,
         adapters=tuple((os.path.abspath(os.path.expanduser(p)), float(st))
                        for p, st in a.adapter or ()),
+        control_vectors=tuple(
+            (os.path.abspath(os.path.expanduser(p)), float(st),
+             resolve_layer_range(getattr(a, "control_vector_layer_range", None)))
+            for p, st in getattr(a, "control_vector", None) or ()
+        ),
         speculative=speculative,
         overrides=overrides,
         stream=("cpu" if getattr(a, "stream_cpu", False)
@@ -3190,13 +3231,13 @@ def _single_model_cfg(a) -> ServerCfg:
         pin=True,                            # the single model is always pinned
     )
     models = {mid: model}
-    if model.adapters:
-        # The bare base under `<id>-base` on the same resident entry (the
-        # adapter is a per-request slot, not a second load), so a client or a
-        # bench config can address both without a config file. Ids may not
-        # carry `@` (it addresses profiles), hence the `-base` suffix.
-        models[f"{mid}-base"] = dataclasses.replace(model, id=f"{mid}-base",
-                                                    adapters=())
+    if model.adapters or model.control_vectors:
+        # The bare base under `<id>-base` on the same resident entry (adapters
+        # and control vectors are per-request slots, not a second load), so a
+        # client or a bench config can address both without a config file.
+        models[f"{mid}-base"] = dataclasses.replace(
+            model, id=f"{mid}-base", adapters=(), control_vectors=()
+        )
     return ServerCfg(
         host=a.host or "127.0.0.1",
         port=a.port or 8080,

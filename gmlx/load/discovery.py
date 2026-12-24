@@ -254,6 +254,7 @@ class ClassifiedGguf:
     """The header-only verdict for one GGUF file."""
     path: str               # absolute path
     # "model" | "mmproj" | "drafter" | "embedding" | "reranker" | "adapter"
+    # | "controlvector" | "asr" | "image-dit" | "image-vae"
     # | "image-dit" | "image-vae"
     kind: str
     arch: str | None
@@ -420,6 +421,12 @@ def _classify_meta(
     if (read_string(meta, "general.type") == "adapter"
             or read_string(meta, "adapter.type") is not None):
         return ClassifiedGguf(ap, "adapter", arch, False, quant, False)
+    # A llama.cpp control vector carries `general.architecture = "controlvector"`
+    # (and no `general.type`); classify it before the model fallback so folder
+    # discovery never registers it as a chat model.
+    if arch == "controlvector" or read_string(meta, "general.type") == "controlvector":
+        return ClassifiedGguf(ap, "controlvector", arch, False, quant, False,
+                              n_embd=n_embd)
     if _looks_like_drafter(meta, arch) or mtp_only:
         return ClassifiedGguf(ap, "drafter", arch, False, quant, False,
                               n_embd=_drafter_hidden_size(meta, arch) or n_embd,
@@ -2244,6 +2251,10 @@ def _emit_dir(classified, spec, used_ids, out, *, configured=None,
                 _say(f"[discover] LoRA adapter - not a chat model (attach via "
                      f"`adapter:` per model, or run/chat/serve --adapter): "
                      f"{c.path}", file=sys.stderr)
+            if c.kind == "controlvector":
+                _say(f"[discover] control vector - not a chat model (attach "
+                     f"via `control_vectors:` per model, or run/chat/serve "
+                     f"--control-vector): {c.path}", file=sys.stderr)
             if c.kind == "asr":
                 _say(f"[discover] speech companion - not a chat model (pairs "
                      f"with its text model, or run/chat/serve --asr): {c.path}",
@@ -2273,7 +2284,7 @@ def _emit_dir(classified, spec, used_ids, out, *, configured=None,
             old_mm = _configured_in_dir(_dir, configured) if mms else []
             for mm in mms:
                 for tgt in _mmproj_targets(mm, made):
-                    if tgt.mmproj is None:
+                    if tgt.mmproj is None and not getattr(tgt, "control_vectors", ()):
                         tgt.mmproj = mm.path
                         tgt.mmproj_paired = True
                 if old_mm:
@@ -2284,6 +2295,7 @@ def _emit_dir(classified, spec, used_ids, out, *, configured=None,
                             quiet=bool(made) or any(mc.mmproj for mc, _c in old_mm)):
                         if (any(tgt is mc for mc, _c in old_mm)
                                 and tgt.mmproj is None
+                                and not getattr(tgt, "control_vectors", ())
                                 and tgt.id not in mmproj_pairs):
                             mmproj_pairs[tgt.id] = mm.path
 
@@ -2603,7 +2615,7 @@ def _pair_parent_mmproj(by_dir, made, configured, mmproj_pairs) -> None:
                 _say(f"[discover] mmproj unpaired (no model name matches "
                      f"{core!r}): {mm.path}", file=sys.stderr)
             for mc in hits:
-                if mc.mmproj is not None:
+                if mc.mmproj is not None or getattr(mc, "control_vectors", ()):
                     continue
                 if any(mc is o for o in old_mcs):
                     mmproj_pairs.setdefault(mc.id, mm.path)

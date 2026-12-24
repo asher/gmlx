@@ -18,7 +18,7 @@ sets up the server is in [Configuration](config.md).
 - [Request features](#request-features)
   - [Tool calling](#tool-calling)
   - [Parameter support](#parameter-support)
-  - [Adapters](#adapters)
+  - [Adapters and control vectors](#adapters)
   - [Thinking budget](#thinking-budget)
   - [Structured output](#structured-output)
   - [Logprobs](#logprobs)
@@ -88,8 +88,10 @@ and `/v1/capacity/plan`.
 `GET /v1/models` lists the configured ids, discovered ids and aliases, never
 the Hugging Face cache. Each entry carries the markers `resident`, `pinned`,
 `speculative`, `vlm`, `profile` and `default`. A chat entry also lists its
-`adapters`, each with the `index`, file `name`, default `strength` and the
-`sha256` of the loaded file, as [Adapters](#adapters) describes.
+`adapters` and `control_vectors`, each with the `index`, file `name`,
+default `strength` and the `sha256` of the loaded file (`null` while the
+model is not resident, plus `layer_range` on control vectors when
+configured), as [Adapters and control vectors](#adapters) describes.
 
 A chat entry's `modalities` names what the model reads and writes: `text`,
 `vision`, `audio` for audio input, and `speech` for speech output. An
@@ -184,9 +186,10 @@ and 0 or no value counts all of them. The other fields differ by route:
 | `xtc_probability` | Honored | Honored | Honored | XTC sampling, with `xtc_threshold` |
 | `adapters` | Honored | Honored | Honored | Adapter strengths for the request, by path or file name, as [Adapters](#adapters) shows |
 | `lora` | Honored | Honored | Honored | Adapter strengths by index, in the llama-server form, as [Adapters](#adapters) shows |
+| `control_vectors` | Honored | Honored | Honored | Control-vector strengths for the request, by path or file name, as [Adapters](#adapters) shows |
 
 `/v1/completions` honors the sampling parameters, `seed`, `profile`,
-`adapters` and `lora`, and these fields:
+`adapters`, `lora` and `control_vectors`, and these fields:
 
 | Parameter | Notes |
 |-----------|-------|
@@ -197,7 +200,8 @@ and 0 or no value counts all of them. The other fields differ by route:
 | `stop` | Trims the text at the first stop string. The logprob entries keep every generated token. |
 | `stream_options` | `include_usage` adds a final usage chunk |
 
-### Adapters
+<a id="adapters"></a>
+### Adapters and control vectors
 
 A model entry with [`adapters`](config.md#modelsadapters) takes a strength
 for each of them in each request. `adapters` names an adapter by its path
@@ -218,6 +222,18 @@ so do `/v1/systemone` and `/v1/prewarm`. A request that sets both, or names
 an adapter its model does not load, gets a 400.
 [Mixing adapters per request](lora.md#mixing-adapters-per-request) lists the
 rules.
+
+A model entry with [`control_vectors`](config.md#modelscontrol_vectors) also
+accepts `"control_vectors": [{"id": "mood.gguf", "strength": 1.5}]` (or a
+bare id string for strength `1`, or an object omitting `strength` for `1`)
+on the same six routes. `id` matches the config relative path, unique file
+name or stem, or a relative path inside `server.model_dirs`. Absolute paths,
+`~`, `..`, unknown or duplicate ids, strengths outside `-100` to `100`, or a
+non-empty list on a model with no configured control vectors return 400.
+Control vectors not listed keep their configured default strength, may be
+combined with `adapters` or `lora` in the same request, and share bare
+prompt-cache entries when all active adapters and control vectors on the
+request are at strength `0`.
 
 ### Thinking budget
 

@@ -50,6 +50,16 @@ _FLAG = "_gmlx_capture"
 _IDX = "_gmlx_capture_idx"
 _RECORDER: contextvars.ContextVar = contextvars.ContextVar(
     "gmlx_capture_recorder", default=None)
+
+
+def capture_active() -> bool:
+    """True while a ``layer_capture`` recorder is active on this context."""
+    return _RECORDER.get() is not None
+
+
+def active_recorder():
+    """The active ``layer_capture`` ``Recorder`` on this context, or None."""
+    return _RECORDER.get()
 _SITE_FLAG = "_gmlx_site_capture"
 _SITE_NAME = "_gmlx_site_name"
 _EXPERT_SITE_FLAG = "_gmlx_expert_site_capture"

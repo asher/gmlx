@@ -14,6 +14,8 @@ import sys
 import time
 
 from .adapter_flag import add_adapter_flag, adapter_paths, duplicate_adapter
+from .cvec_flag import (add_cvec_flags, cvec_paths, duplicate_cvec,
+                        resolve_layer_range)
 
 
 def _prog() -> str:
@@ -1221,6 +1223,12 @@ def _build_parser(prog: str = "gmlx run") -> argparse.ArgumentParser:
         "this strength (default 1); base stays K-quant, no merge. Repeat "
         "for more adapters. Text path only (not --mmproj).",
     )
+    add_cvec_flags(
+        ap,
+        help="GGUF control vector applied to the residual stream at load, "
+        "at this strength (default 1, negative values invert steering). "
+        "Repeat to sum multiple vectors. Text path only (not --mmproj).",
+    )
 
     add_speculative_args(ap)
     add_verbosity_arg(ap)
@@ -1612,12 +1620,29 @@ def _run_bench_depths(args) -> int:
 
 
 def _check_cli_adapter(args):
-    """``--adapter`` on the run/chat/bench trunks: refuse, from the base and
-    adapter headers and before the load, an adapter the base cannot take
-    (an embedding adapter on a tied model, say). Exits with the reason.
+    """``--adapter`` and ``--control-vector`` on the run/chat/bench trunks:
+    refuse, from the base and companion headers and before the load, an
+    adapter or control vector the base cannot take. Exits with the reason.
     Returns the context the load runs in: no expert store when an adapter
     takes a block's experts or shared expert (expert_store.adapter_scope)."""
     import contextlib
+
+    cvecs = getattr(args, "control_vector", None)
+    if cvecs:
+        from gmlx.load.cvec import cvec_load_refusal
+
+        per_ranges = getattr(args, "_cvec_ranges", None)
+        try:
+            lr = resolve_layer_range(
+                getattr(args, "control_vector_layer_range", None)
+            )
+            specs = [
+                (p, per_ranges[i] if per_ranges is not None else lr)
+                for i, (p, _st) in enumerate(cvecs)
+            ]
+            cvec_load_refusal(args.gguf, specs)
+        except (OSError, ValueError) as e:
+            raise SystemExit(f"error: {e}") from None
 
     if not getattr(args, "adapter", None):
         return contextlib.nullcontext()
@@ -1632,10 +1657,50 @@ def _check_cli_adapter(args):
     return expert_store.adapter_scope(paths)
 
 
+def _apply_cli_cvec(args, model, config) -> None:
+    """``--control-vector`` on the run/chat/bench trunks: install static
+    control vectors on the text trunk (or VLM text tower)."""
+    items = getattr(args, "control_vector", None)
+    if not items:
+        return
+    from gmlx.load.cvec_runtime import apply_gguf_control_vectors
+    from gmlx.load.discovery import header_meta
+
+    trunk = getattr(model, "language_model", model)
+    per_ranges = getattr(args, "_cvec_ranges", None)
+    key = (
+        tuple((os.path.abspath(os.path.expanduser(p)), float(st)) for p, st in items),
+        tuple(getattr(args, "control_vector_layer_range", None) or ()),
+        tuple(per_ranges) if per_ranges is not None else None,
+    )
+    if trunk.__dict__.get("_kq_cli_cvec") == key:
+        return
+    base_arch = (getattr(args, "arch", None)
+                 or (header_meta(args.gguf) or {}).get("arch"))
+    lr = resolve_layer_range(getattr(args, "control_vector_layer_range", None))
+    state = apply_gguf_control_vectors(
+        trunk,
+        config,
+        [(os.path.abspath(os.path.expanduser(p)), float(st)) for p, st in items],
+        base_arch=str(base_arch or ""),
+        layer_range=lr,
+        layer_ranges=per_ranges,
+        mode="static",
+    )
+    import gmlx.load.loadlog as loadlog
+
+    desc = ", ".join(f"{os.path.basename(p)}:{st:g}" for p, st in items)
+    loadlog.note(
+        f"[cvec] applied {len(items)} control vector(s) ({desc}) over "
+        f"{len(state.steered_indices)} layer(s)"
+    )
+    object.__setattr__(trunk, "_kq_cli_cvec", key)
+
+
 def _apply_cli_adapter(args, model, config, *, fold: bool = True) -> None:
-    """``--adapter`` on the run/chat/bench trunks: install each live GGUF
-    LoRA, adapter i in row-channel slot i, on the text trunk
-    (``model.language_model`` on an MTP target, whose leaf paths the
+    """``--adapter`` and ``--control-vector`` on the run/chat/bench trunks:
+    install each live GGUF LoRA, adapter i in row-channel slot i, on the text
+    trunk (``model.language_model`` on an MTP target, whose leaf paths the
     adapter remap targets) before placement, so the installer sees the
     plain SwitchGLU owners (it refuses offload wrappers in the owner's
     MRO). An MTP load runs it through ``before_wire``. A trunk that already
@@ -1647,31 +1712,31 @@ def _apply_cli_adapter(args, model, config, *, fold: bool = True) -> None:
     run, which publishes no row vector. Chat installs at strength 1 and
     publishes the strengths instead, so ``/adapter`` can change them."""
     items = getattr(args, "adapter", None)
-    if not items:
-        return
-    from gmlx.load.adapter import apply_gguf_adapter
-    from gmlx.load.discovery import header_meta
+    if items:
+        from gmlx.load.adapter import apply_gguf_adapter
+        from gmlx.load.discovery import header_meta
 
-    paths = tuple(os.path.abspath(os.path.expanduser(p)) for p, _ in items)
-    trunk = getattr(model, "language_model", model)
-    if trunk.__dict__.get("_kq_cli_adapter") == paths:
-        return
-    base_arch = (getattr(args, "arch", None)
-                 or (header_meta(args.gguf) or {}).get("arch"))
-    import gmlx.load.loadlog as loadlog
+        paths = tuple(os.path.abspath(os.path.expanduser(p)) for p, _ in items)
+        trunk = getattr(model, "language_model", model)
+        if trunk.__dict__.get("_kq_cli_adapter") != paths:
+            base_arch = (getattr(args, "arch", None)
+                         or (header_meta(args.gguf) or {}).get("arch"))
+            import gmlx.load.loadlog as loadlog
 
-    for slot, (adapter, (_p, strength)) in enumerate(zip(paths, items)):
-        n = apply_gguf_adapter(trunk, config, adapter, base_arch=base_arch,
-                               slot=slot, strength=strength if fold else 1.0)
-        loadlog.note(f"[adapter] applied {n}-module GGUF LoRA from {adapter} "
-                     f"at strength {strength:g}")
-    object.__setattr__(trunk, "_kq_cli_adapter", paths)
+            for slot, (adapter, (_p, strength)) in enumerate(zip(paths, items)):
+                n = apply_gguf_adapter(trunk, config, adapter, base_arch=base_arch,
+                                       slot=slot, strength=strength if fold else 1.0)
+                loadlog.note(f"[adapter] applied {n}-module GGUF LoRA from {adapter} "
+                             f"at strength {strength:g}")
+            object.__setattr__(trunk, "_kq_cli_adapter", paths)
+    _apply_cli_cvec(args, model, config)
 
 
 def _cli_adapter_hook(args, *, fold: bool = True):
-    """The ``before_wire`` hook of an MTP load: the ``--adapter`` install on
-    the trunk before the table install and the wire, or None."""
-    if not getattr(args, "adapter", None):
+    """The ``before_wire`` hook of an MTP load: the ``--adapter`` and
+    ``--control-vector`` install on the trunk before the table install and
+    the wire, or None."""
+    if not getattr(args, "adapter", None) and not getattr(args, "control_vector", None):
         return None
     return lambda trunk, config: _apply_cli_adapter(args, trunk, config,
                                                     fold=fold)
@@ -2411,6 +2476,18 @@ def _apply_resolved_to_args(args, rm, explicit: set) -> list[str]:
         _set("mmproj", rm.mmproj, "mmproj")
     items = tuple(getattr(rm, "adapter_list", ()) or ())
     _set("adapter", [(a.path, a.strength) for a in items] or None, "adapter")
+    cvec_items: tuple = tuple(getattr(rm, "cvec_list", ()) or ())
+    if cvec_items and "control_vector" not in explicit:
+        _set("control_vector",
+             [(c.path, c.strength) for c in cvec_items], "control_vector")
+        if "control_vector_layer_range" not in explicit:
+            ranges = [getattr(c, "layer_range", None) for c in cvec_items]
+            if any(r is not None for r in ranges):
+                if len(set(ranges)) == 1 and ranges[0] is not None:
+                    _set("control_vector_layer_range", list(ranges[0]),
+                         "control_vector_layer_range")
+                else:
+                    args._cvec_ranges = ranges
     _set("draft_gguf", rm.draft_gguf, "draft_gguf")
     _set("typical_accept", getattr(rm, "typical_accept", None), "typical_accept")
     if not getattr(args, "no_asr", False):
@@ -3317,6 +3394,13 @@ def _main(argv: list[str] | None, prog: str | None) -> int:
             file=sys.stderr,
         )
         return 2
+    if getattr(args, "control_vector", None) and (args.mmproj or getattr(args, "_transcribes", False)):
+        print(
+            "error: --control-vector on a --mmproj or speech base is not "
+            "supported yet.",
+            file=sys.stderr,
+        )
+        return 2
     if args.speculative and args.stream_cpu:
         # --stream-experts composes with MTP (streaming placement after
         # load_mtp_model; auto-MTP still defers under streaming, explicit
@@ -3386,6 +3470,7 @@ def _main(argv: list[str] | None, prog: str | None) -> int:
         ("--mmproj", args.mmproj),
         ("--draft-gguf", args.draft_gguf),
         *(("--adapter", p) for p in adapter_paths(args.adapter)),
+        *(("--control-vector", p) for p in cvec_paths(args.control_vector)),
     ):
         if val and not os.path.exists(os.path.expanduser(val)):
             print(f"error: {flag}: no such file: {val}", file=sys.stderr)
@@ -3394,6 +3479,21 @@ def _main(argv: list[str] | None, prog: str | None) -> int:
     if twice is not None:
         print(f"error: --adapter: {twice} is given twice", file=sys.stderr)
         return 2
+    twice_cv = duplicate_cvec(args.control_vector)
+    if twice_cv is not None:
+        print(f"error: --control-vector: {twice_cv} is given twice",
+              file=sys.stderr)
+        return 2
+    if args.control_vector_layer_range is not None:
+        if not args.control_vector:
+            print("error: --control-vector-layer-range requires --control-vector",
+                  file=sys.stderr)
+            return 2
+        try:
+            resolve_layer_range(args.control_vector_layer_range)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
     normalize_kv_scheme(args)
     rc = apply_family_defaults(args, parser, argv)
     if rc is not None:
@@ -3510,6 +3610,7 @@ _VERBS = (
     "train",
     "rl",
     "capture",
+    "cvec",
     "distill",
     "kld",
     "image",
@@ -3556,6 +3657,7 @@ def _print_umbrella_help(prog: str = "gmlx") -> None:
         "  train        finetune a LoRA adapter on a GGUF base (writes a GGUF adapter)\n"
         "  rl           RLVR, DPO, and SimPO LoRA post-training on a resident GGUF base\n"
         "  capture      record the residual stream after each block over prompt files\n"
+        "  cvec         build and inspect llama.cpp-compatible control-vector GGUFs\n"
         "  distill      offline distillation: cache a teacher, align, train, eval\n"
         "  kld          KL divergence over a text from a reference GGUF to a model\n"
         "  image        generate images from GGUF diffusion models\n"
@@ -3681,7 +3783,7 @@ def _umbrella_impl(argv: list[str] | None = None) -> int:
             # --help` keeps the action so the action's help prints, not the
             # umbrella's. `launch pi --help` keeps the client, which the help
             # describes.
-            keep = ([rest[0]] if verb in ("distill", "image", "video", "launch", "comfyui",
+            keep = ([rest[0]] if verb in ("distill", "cvec", "image", "video", "launch", "comfyui",
                                           "cluster") and rest
                     and not rest[0].startswith("-") else [])
             rest = [*keep, tok]
@@ -3732,6 +3834,10 @@ def _umbrella_impl(argv: list[str] | None = None) -> int:
             from .capture import cmd_capture
 
             return cmd_capture(rest, prog=f"{prog} capture")
+        if verb == "cvec":
+            from .cvec import main as cmd_cvec
+
+            return cmd_cvec(rest, prog=f"{prog} cvec")
         if verb == "distill":
             from .distill import cmd_distill
 

@@ -161,6 +161,7 @@ _IMAGE_MODEL_KEYS = frozenset({"path", "family", "variant", "encoder",
 _IMAGE_DEFAULTS_KEYS = frozenset({"size", "steps", "guidance", "sampler",
                                   "negative_prompt", "int8"})
 _IMAGE_ADAPTER_KEYS = frozenset({"path", "strength"})
+_CVEC_KEYS = frozenset({"path", "strength", "layer_range"})
 # An image_models adapter entry also declares the adapter's schedule
 # (gmlx.image.lora.schedule).
 _IMAGE_SCHEDULE_KEYS = frozenset({"sigmas", "heads", "size"})
@@ -201,7 +202,8 @@ TEMPLATE_CALL_KEYS = frozenset({
     "num_images", "num_audios", "video", "max_pixels", "fps", "audio_token",
     "processor_kwargs", "load_audio_from_video"})
 _MODEL_KEYS = frozenset({"path", "profile", "family", "profiles", "mmproj", "mmproj_paired",
-                         "asr", "draft_gguf", "native_mtp", "adapter", "adapters", "stream",
+                         "asr", "draft_gguf", "native_mtp", "adapter", "adapters",
+                         "control_vectors", "stream",
                          "cpu_moe",  # deprecated alias for `stream:`
                          "moe_experts", "moe_expert_mass",
                          "moe_miss_shed", "moe_layer_shed", "moe_prestage",
@@ -690,6 +692,9 @@ class ModelCfg:
     # GGUF LoRA adapters applied live at load, as (written path, default
     # strength) pairs in config order. `adapter: X` is ((X, 1.0),).
     adapters: tuple = ()
+    # GGUF control vectors applied to the residual stream at load, as
+    # (written path, default strength, layer_range | None) triples.
+    control_vectors: tuple = ()
     # Execution placement (normalized by _normalize_stream): "experts" streams
     # only the routed-expert stacks from disk (every-token layers + KV cache
     # stay on GPU); "cpu" runs the whole model on the CPU device, all weights
@@ -744,6 +749,10 @@ class ModelCfg:
     def adapter_paths(self) -> tuple:
         """The adapter paths as written, in config order."""
         return tuple(p for p, _st in self.adapters)
+
+    def cvec_paths(self) -> tuple:
+        """The control-vector paths as written, in config order."""
+        return tuple(p for p, _st, _lr in self.control_vectors)
 
 
 @dataclass
@@ -1383,6 +1392,16 @@ class AdapterRef:
     strength: float
 
 
+@dataclass(frozen=True)
+class ControlVectorRef:
+    """One control vector of a text entry: written path, resolved path,
+    default strength, and optional 0-based inclusive layer_range."""
+    written: str
+    path: str
+    strength: float
+    layer_range: tuple[int, int] | None = None
+
+
 @dataclass
 class ResolvedModel:
     """A model with every layer merged - what the server actually serves. ``sampling``
@@ -1420,6 +1439,11 @@ class ResolvedModel:
     adapter_list: tuple = ()
     adapters: tuple = ()
     adapter_slots: tuple = ()
+    # Control vectors (ControlVectorRef) for this id, plus the resident
+    # union of (path, layer_range) pairs across sibling ids sharing the base.
+    cvec_list: tuple = ()
+    control_vectors: tuple = ()
+    cvec_slots: tuple = ()
     # Speech companion: a resolved abspath, or None to let discovery pair one;
     # no_asr turns pairing off. Loaded on first audio, not load-affecting.
     asr: str | None = None
@@ -1475,16 +1499,26 @@ class ResolvedModel:
         registry-filled union, else this id's own adapters, sorted."""
         return tuple(self.adapters) or tuple(sorted({a.path for a in self.adapter_list}))
 
+    def effective_control_vectors(self) -> tuple:
+        """The control vectors the resident entry carries, as sorted
+        ``(path, layer_range)`` pairs."""
+        if self.control_vectors:
+            return tuple(self.control_vectors)
+        return tuple(sorted(
+            {(c.path, c.layer_range) for c in self.cvec_list},
+            key=lambda item: (item[0], item[1] or (-1, -1)),
+        ))
+
     def base_signature(self) -> tuple:
-        """:meth:`load_signature` with the adapter component blanked: ids
-        that agree on it can share one resident entry (their adapters
-        become that entry's slots)."""
-        return self._signature(None)
+        """:meth:`load_signature` with the adapter and control-vector
+        components blanked: ids that agree on it can share one resident entry
+        (their adapters and control vectors become that entry's slots)."""
+        return self._signature(None, None)
 
     def load_signature(self) -> tuple:
         """Identity for the residency cache_key: two ids backed by the same GGUF but
         loaded differently (kv bits, mmproj, drafter, speculative, chat template,
-        adapters) are distinct resident entries. ``chat_template`` is load-affecting
+        adapters, control vectors) are distinct resident entries. ``chat_template`` is load-affecting
         (baked into the tokenizer). The adapter component is the entry's adapter
         union (:meth:`effective_adapters`): ids differing only in adapter share
         the entry and select their slot per request, so a union that changes
@@ -1504,9 +1538,10 @@ class ResolvedModel:
         started), and only when it is not the arch's auto. The env reads happen in the serving
         process, which is also where the load happens, so signature and load
         always see the same values."""
-        return self._signature(self.effective_adapters())
+        return self._signature(self.effective_adapters(),
+                               self.effective_control_vectors())
 
-    def _signature(self, adapters) -> tuple:
+    def _signature(self, adapters, cvecs=None) -> tuple:
         stream = self.stream or None
         prestage = self.moe_prestage if self.moe_prestage == "keepers" else None
         if self.moe_miss_shed is None:
@@ -1542,6 +1577,7 @@ class ResolvedModel:
             *(("tables", place) if place != "auto" else ()),
             *(("typical_accept", self.typical_accept)
               if self.typical_accept is not None else ()),
+            *(("control_vectors", cvecs) if cvecs else ()),
         )
 
 
@@ -2240,9 +2276,27 @@ def _resolve_adapter_list(model: ModelCfg, model_dirs) -> tuple:
     return refs
 
 
+def _resolve_cvec_list(model: ModelCfg, model_dirs) -> tuple:
+    """The entry's control vectors as :class:`ControlVectorRef` in config order."""
+    refs = tuple(
+        ControlVectorRef(written, resolve_path(written, model_dirs), float(st), lr)
+        for written, st, lr in getattr(model, "control_vectors", ()) or ()
+    )
+    seen: dict = {}
+    for i, ref in enumerate(refs):
+        real = os.path.realpath(ref.path)
+        if real in seen:
+            raise ConfigError(
+                f"model {model.id!r}: control_vectors[{seen[real]}] and "
+                f"control_vectors[{i}] name the same file"
+            )
+        seen[real] = i
+    return refs
+
+
 def resolve_model(
     model_id: str, cfg: ServerCfg, request_profile: str | None = None,
-    *, adapter_list=None,
+    *, adapter_list=None, cvec_list=None,
 ) -> ResolvedModel:
     """Merge every layer for ``model_id`` into a :class:`ResolvedModel`.
 
@@ -2394,6 +2448,8 @@ def resolve_model(
                     else resolve_path(model.draft_gguf, cfg.model_dirs)),
         adapter_list=(tuple(adapter_list) if adapter_list is not None
                       else _resolve_adapter_list(model, cfg.model_dirs)),
+        cvec_list=(tuple(cvec_list) if cvec_list is not None
+                   else _resolve_cvec_list(model, cfg.model_dirs)),
         stream=model.stream or None,
         moe_experts=model.moe_experts,
         moe_expert_mass=model.moe_expert_mass,
@@ -3375,6 +3431,50 @@ def _parse_profile(name: str, raw: dict) -> Profile:
     )
 
 
+def _parse_cvec_list(where: str, raw) -> tuple:
+    """Parse ``control_vectors:`` as ``(path, strength, layer_range)`` triples."""
+    from gmlx.load.cvec import parse_layer_range
+
+    out = []
+    seen: set = set()
+    for i, entry in enumerate(_section_list(where, raw)):
+        here = f"{where}[{i}]"
+        if isinstance(entry, str):
+            entry = {"path": entry}
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            raise ConfigError(
+                f"{here}: expected a path or a mapping with `path`, got {entry!r}"
+            )
+        _warn_unknown_keys(here, entry, _CVEC_KEYS, strict=True)
+        strength = _coerce_num("strength", entry.get("strength", 1.0), float,
+                               where=here)
+        if strength is None or not math.isfinite(strength):
+            raise ConfigError(
+                f"{here}.strength: expected a finite number, got "
+                f"{entry.get('strength')!r}"
+            )
+        lr_raw = entry.get("layer_range")
+        lr = None
+        if lr_raw is not None:
+            if (not isinstance(lr_raw, (list, tuple)) or len(lr_raw) != 2
+                    or any(isinstance(x, bool) or not isinstance(x, int) for x in lr_raw)):
+                raise ConfigError(
+                    f"{here}.layer_range: expected [start, end] integers, got {lr_raw!r}"
+                )
+            try:
+                lr = parse_layer_range(lr_raw[0], lr_raw[1])
+            except ValueError as e:
+                raise ConfigError(f"{here}.layer_range: {e}") from None
+        norm = os.path.normpath(entry["path"])
+        if norm in seen:
+            raise ConfigError(
+                f"{here}: path {entry['path']!r} is listed twice"
+            )
+        seen.add(norm)
+        out.append((entry["path"], strength, lr))
+    return tuple(out)
+
+
 def _model_adapters(model_id: str, raw: dict) -> tuple:
     """A text entry's ``adapters:`` list, or its ``adapter:`` shorthand as
     one item at strength 1."""
@@ -3462,6 +3562,12 @@ def _parse_model(model_id: str, raw: dict) -> ModelCfg:
         _warn_unknown_keys(f"model {model_id!r} profiles.{pname!r} load",
                            pv.get("load") or {}, LOAD_ENV)
         norm_tweaks[str(pname)] = pv
+    control_vectors = _parse_cvec_list(
+        f"model {model_id!r}.control_vectors", raw.get("control_vectors"))
+    if raw.get("mmproj") and control_vectors:
+        raise ConfigError(
+            f"model {model_id!r}: control_vectors cannot be combined with "
+            "mmproj (vision/audio VLM models do not support control vectors)")
     return ModelCfg(
         id=model_id,
         path=raw["path"],
@@ -3475,6 +3581,7 @@ def _parse_model(model_id: str, raw: dict) -> ModelCfg:
         draft_gguf=raw.get("draft_gguf"),
         native_mtp=bool(raw.get("native_mtp", False)),
         adapters=_model_adapters(model_id, raw),
+        control_vectors=control_vectors,
         stream=_normalize_stream(raw.get("stream"), f"model {model_id!r}",
                                  legacy=raw.get("cpu_moe")),
         moe_experts=_normalize_moe_experts(
@@ -4645,10 +4752,12 @@ def _validate_image_models(cfg: ServerCfg) -> None:
                                   f"{what}; rename one")
         shared = cfg.models.get(m.encoder)
         if shared is not None:
-            if shared.adapter_paths():
+            if shared.adapter_paths() or shared.cvec_paths():
+                what = ("adapters" if shared.adapter_paths()
+                        else "control vectors")
                 raise ConfigError(
                     f"image model {iid!r} shares the encoder {m.encoder!r}, "
-                    "which loads adapters; name its GGUF as `encoder` "
+                    f"which loads {what}; name its GGUF as `encoder` "
                     "instead")
             if m.encoder_mmproj:
                 raise ConfigError(

@@ -34,7 +34,7 @@ same fields as the letter readout.
 The d1 models read each question as a prompt of its own, as llama-server
 does. They read only the request's `model`, `profile`, `state`,
 `questions`, `images` and `files`, and name any other field in the
-warning. `adapters` and `lora` get a 400.
+warning. `adapters`, `lora` and `control_vectors` get a 400.
 
 | Field | DiffusionGemma | Letter readout | d1 |
 |-------|----------------|----------------|----|
@@ -72,6 +72,7 @@ warning. `adapters` and `lora` get a 400.
 | `seed` | `42` | The random tokens that each DiffusionGemma read starts from. |
 | `adapters` | The entry's strengths | Adapter strengths for the reads, as [Mixing adapters per request](lora.md#mixing-adapters-per-request) describes. |
 | `lora` | The entry's strengths | Adapter strengths by index, in the llama-server form. |
+| `control_vectors` | The entry's strengths | Control-vector strengths for the reads, as [Adapters and control vectors](api.md#adapters) describes. |
 | `images`, `files` | None | On d1, data URLs of images, video or audio, as [Media on d1](#media-on-d1) describes. |
 
 `samples` and `auto_max` above
@@ -238,7 +239,7 @@ with the cache off the tier is `"off"`.
 |--------|-------|
 | 400 | The body is not a JSON object, carries `images` on a model other than d1, or does not fit the context or memory budget. |
 | 400 | On the letter readout, the tokenizer has no single token for each option letter, or an object `state` holds an image. |
-| 400 | On d1: media the model cannot read, more than 8 items, `adapters` or `lora`, a question prompt over 65,536 tokens, or more memory than is free. |
+| 400 | On d1: media the model cannot read, more than 8 items, `adapters`, `lora` or `control_vectors`, a prompt over 65,536 tokens, or not enough free memory. |
 | 400 | `decision_model_only`: a route other than this one names a d1 model. |
 | 400 | `unknown_profile`: `profile` names no profile. `no_model_specified`: `model` is absent and there is no fallback. |
 | 401 | The server has an API key, and the request does not present it. |

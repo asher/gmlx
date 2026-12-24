@@ -108,6 +108,9 @@ def kept_here(spec, env, policy: str, model_path=None) -> tuple[str | None, bool
     effective = getattr(spec, "effective_adapters", None)
     if callable(effective) and effective():
         return "adapters", False
+    effective_cvecs = getattr(spec, "effective_control_vectors", None)
+    if callable(effective_cvecs) and effective_cvecs():
+        return "control_vectors", False
     # The build window sets its keys over the process env, which the
     # build reads: a KV setting exported to the server counts too. It is
     # read as the server inherited it, since another model's window may be

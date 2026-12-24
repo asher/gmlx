@@ -2141,7 +2141,10 @@ class HyV4FlashModel(nn.Module):
             h[:, :, None, :],
             (h.shape[0], h.shape[1], self.args.hc_mult, h.shape[2])))
 
-        if pos is None and at is None and have_cache and _records.enabled():
+        from gmlx.tune.capture import capture_active
+
+        if (pos is None and at is None and have_cache and _records.enabled()
+                and not capture_active()):
             out = _records.run(self, h, cache, rows, live)
             if out is not None:
                 return out
@@ -2225,6 +2228,9 @@ class HyV4FlashModel(nn.Module):
         ``h``. ``first`` is layer ``start``'s mix and attention front of
         ``h``, built ahead; dropped where the hook hands back other
         streams."""
+        from gmlx.tune.capture import active_recorder
+
+        rec = active_recorder()
         prev = self.layers[start - 1] if pending is not None else None
         tap = self.layer_tap
         hook = _VERIFY_LAYER_HOOK
@@ -2248,6 +2254,10 @@ class HyV4FlashModel(nn.Module):
             pending, prev = layer.body(
                 h, pending, layer_cache, pos,
                 first=first if i == start else None), layer
+            if rec is not None:
+                cap_idx = layer.__dict__.get("_gmlx_capture_idx")
+                if cap_idx is not None:
+                    rec.record(cap_idx, layer.close(pending))
             if tap is not None:
                 tap(i, layer_cache, layer.self_attn)
         if pending is not None:

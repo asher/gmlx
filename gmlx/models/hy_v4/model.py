@@ -1245,6 +1245,9 @@ class HyV4Model(nn.Module):
             h[:, :, None, :],
             (h.shape[0], h.shape[1], self.args.hc_mult, h.shape[2])))
 
+        from gmlx.tune.capture import active_recorder
+
+        rec = active_recorder()
         # Each layer's last expand rides in the next layer's first collapse.
         top_k = pending = prev = None
         tap = self.layer_tap
@@ -1258,6 +1261,10 @@ class HyV4Model(nn.Module):
                     h = hook(i, h)
             pending, top_k = layer.body(h, pending, mask, layer_cache,
                                         top_k=top_k, pos=pos)
+            if rec is not None:
+                cap_idx = layer.__dict__.get("_gmlx_capture_idx")
+                if cap_idx is not None:
+                    rec.record(cap_idx, layer.close(pending))
             if tap is not None:
                 tap(i, layer_cache, top_k)
             prev = layer

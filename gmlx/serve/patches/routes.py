@@ -126,6 +126,7 @@ def _models_payload() -> dict:
             # Index (the lora id), file name, default strength and the
             # sha256 of the loaded bytes; never a path.
             "adapters": serving.adapter_listing(spec or rm, pool),
+            "control_vectors": serving.cvec_listing(spec or rm, pool),
             **({"alias_of": alias_of} if alias_of else {}),
         }
 
