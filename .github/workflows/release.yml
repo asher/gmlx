@@ -8,9 +8,11 @@ name: release
 # the sdist and the wheel.
 #
 # After the publish, the homebrew job regenerates the formula and pushes it to
-# the asher/homebrew-gmlx tap. homebrew-verify then installs and tests it on
-# macOS and reverts the push if that fails. To retry only these two jobs, run
-# the workflow on the release tag with homebrew_only set.
+# the asher/homebrew-gmlx tap. Verify the formula locally on Apple Silicon in
+# an isolated scratch prefix with `python scripts/verify_homebrew.py --version X.Y.Z`
+# (zero GitHub macOS runners; never mutates live /opt/homebrew or ComfyUI).
+# To retry only the tap update, run the workflow on the release tag with
+# homebrew_only set.
 #
 # The docs job builds the site from docs/ at the tag and deploys it to GitHub
 # Pages, so the site always describes the latest release. It is skipped on a
@@ -181,72 +183,3 @@ jobs:
           git commit -m "gmlx $VERSION"
           git push origin HEAD
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-  homebrew-verify:
-    name: verify the Homebrew formula
-    needs: [homebrew]
-    if: ${{ needs.homebrew.outputs.commit != '' }}
-    # The formula requires macOS 26: mlx-kquant publishes macosx_26_0 wheels only.
-    runs-on: macos-26
-    env:
-      COMMIT: ${{ needs.homebrew.outputs.commit }}
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          repository: asher/homebrew-gmlx
-          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
-          ref: ${{ needs.homebrew.outputs.commit }}
-          fetch-depth: 2
-          path: tap
-      - name: Audit, install and test the formula
-        run: |
-          brew tap asher/gmlx "$GITHUB_WORKSPACE/tap"
-          brew trust asher/gmlx
-          brew style asher/gmlx
-          brew audit --strict --formula asher/gmlx/gmlx
-          brew install asher/gmlx/gmlx
-          brew test asher/gmlx/gmlx
-      - name: The ComfyUI node pack installs from the formula
-        # gmlx comfyui install finds the pack inside the Homebrew install,
-        # copies it, links it into a fake ComfyUI folder and records the
-        # install kind and Homebrew's gmlx link. Uninstall removes the link
-        # again. The copy and the record go to the runner's temporary folder.
-        run: |
-          export XDG_DATA_HOME="$RUNNER_TEMP/xdg"
-          export GMLX_COMFY_SETTINGS="$RUNNER_TEMP/comfyui.json"
-          comfy="$RUNNER_TEMP/ComfyUI"
-          mkdir -p "$comfy/custom_nodes"
-          touch "$comfy/main.py"
-          tested=$( (gmlx comfyui status --json || true) \
-            | python3 -c 'import json, sys; print(json.load(sys.stdin)["comfyui_tested"])')
-          echo "__version__ = \"$tested\"" > "$comfy/comfyui_version.py"
-          gmlx comfyui install --comfyui-dir "$comfy"
-          test -f "$comfy/custom_nodes/comfyui-gmlx/__init__.py"
-          test -f "$comfy/custom_nodes/comfyui-gmlx/example_workflows/z-image-turbo-t2i.json"
-          # status exits 1 on a problem; the check below names it.
-          gmlx comfyui status --json > "$RUNNER_TEMP/comfyui-status.json" || true
-          python3 - "$RUNNER_TEMP/comfyui-status.json" "$(brew --prefix)/bin/gmlx" <<'EOF'
-          import json, sys
-          s = json.load(open(sys.argv[1]))
-          assert s["copy"] == "current" and s["gmlx_install"] == "homebrew", s
-          assert s["gmlx_command"] == sys.argv[2], (s["gmlx_command"], sys.argv[2])
-          assert not s["problems"], s["problems"]
-          EOF
-          gmlx comfyui uninstall
-          test ! -e "$comfy/custom_nodes/comfyui-gmlx"
-      - name: Revert the formula
-        if: failure()
-        working-directory: tap
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin main
-          if [ "$(git rev-parse origin/main)" != "$COMMIT" ]; then
-            echo "::error::the tap moved past $COMMIT, so it was not reverted"
-            exit 1
-          fi
-          git revert --no-edit "$COMMIT"
-          git push origin HEAD:main
-          echo "::error::the formula failed its install check and was reverted"
