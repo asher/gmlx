@@ -108,6 +108,10 @@ class _Rehome:
         """Re-home each idle split model that fits this Mac whole now, as
         the module says. Returns the paths whose split it closed. Called
         on the reaper's tick; directly callable in tests."""
+        from .subservice import serving_ended
+
+        if serving_ended():
+            return []
         splits = self.splits
         if splits is None or not splits.ccfg.rehome_idle_s > 0:
             return []

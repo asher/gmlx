@@ -101,9 +101,12 @@ def failure(e: BaseException) -> JobFailed:
     from .image_service import ImageRequestError
     from .image_steps import StepError
     from .residency import LoraRefused
+    from .subservice import ServerExiting
 
     if isinstance(e, JobFailed):
         return e
+    if isinstance(e, ServerExiting):
+        raise e
     if isinstance(e, StepError):
         return JobFailed(e.status, str(e), retry_after=e.retry_after,
                          transient=getattr(e, "transient", False))
@@ -600,9 +603,14 @@ class VideoJobs:
     # The driver.
 
     def drive(self, job: Job) -> None:
-        """Run ``job`` on the driver thread, unless DELETE ended it."""
+        """Run ``job`` on the driver thread, unless DELETE ended it or the
+        server has stopped serving. A job cut off by server exit keeps its
+        record so the next server marks it as server_restarted."""
         from .image_service import JobStopped
+        from .subservice import ServerExiting, serving_ended
 
+        if serving_ended():
+            return
         with self.lock:
             if job.record["status"] != QUEUED:
                 return
@@ -633,7 +641,7 @@ class VideoJobs:
                     self._end(job, DONE)
                     # A clip counts once its completed record is written.
                     self.book.timed(took)
-        except JobStopped:
+        except (JobStopped, ServerExiting):
             pass
         except BaseException as e:  # noqa: BLE001 - the job's failure
             f = failure(e)

@@ -343,6 +343,16 @@ def _capacity():
     return sys.modules.get("gmlx.serve.capacity")
 
 
+def _subservice():
+    """gmlx.serve.subservice, or None before it is imported."""
+    return sys.modules.get("gmlx.serve.subservice")
+
+
+def _exit_join():
+    """gmlx.serve.exit_join, or None before it is imported."""
+    return sys.modules.get("gmlx.serve.exit_join")
+
+
 def _wired_limit():
     """gmlx.stream.wired_limit, or None before it is imported."""
     return sys.modules.get("gmlx.stream.wired_limit")
@@ -582,6 +592,8 @@ def capture() -> dict:
                          getattr(_capacity(), "_OWN_PEAK", None),
                          tuple(getattr(_capacity(), "_LIVE_READS", ()))),
         "cap_decision": getattr(_capacity(), "_CAP", None),
+        "serving_ended": getattr(_subservice(), "_SERVING_ENDED", False),
+        "exit_join_also": list(getattr(_exit_join(), "_also", ())),
         "wired_limit_fields": {
             name: getattr(_wired_limit(), name)
             for name in _WIRED_LIMIT_FIELDS if _wired_limit() is not None},
@@ -722,6 +734,15 @@ def restore(state: dict) -> list:
     if capacity is not None and capacity._CAP != state["cap_decision"]:
         changed.append("wired cap decision")
         capacity._CAP = state["cap_decision"]
+    subservice = _subservice()
+    if subservice is not None and \
+            subservice._SERVING_ENDED != state["serving_ended"]:
+        changed.append("serving ended")
+        subservice._SERVING_ENDED = state["serving_ended"]
+    ej = _exit_join()
+    if ej is not None and ej._also != state["exit_join_also"]:
+        changed.append("exit_join at_exit hooks")
+        ej._also[:] = state["exit_join_also"]
     wired = _wired_limit()
     if wired is not None:
         for name, fresh in _WIRED_LIMIT_FIELDS.items():

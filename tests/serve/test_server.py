@@ -3469,16 +3469,26 @@ def test_serve_starts_when_the_embeddings_folder_cannot_be_read(
         (folder / "config.json").chmod(0)
         if os.access(folder / "config.json", os.R_OK):
             pytest.skip("the file stays readable to this user")
+    import uvicorn
+
     calls = _stub_serving_stack(monkeypatch)
+    stub_run = uvicorn.run
+    statuses = []
+
+    def serve_and_request(*a, **kw):
+        stub_run(*a, **kw)
+        with pytest.raises(emb.EmbeddingsModelError) as ei:
+            emb.run_embeddings("hi", configured_model=cfg.embeddings)
+        statuses.append(ei.value.status_code)
+
+    monkeypatch.setattr(uvicorn, "run", serve_and_request)
     cfg = _one_model_cfg(embeddings=str(folder))
     assert srv._serve(cfg, _ns(), None) == 0
     assert "uvicorn" in calls
     assert cfg.embeddings == str(folder)
     assert "[server] embeddings: the configured `server.embeddings` model " \
            "cannot load: " in capsys.readouterr().err
-    with pytest.raises(emb.EmbeddingsModelError) as ei:
-        emb.run_embeddings("hi", configured_model=cfg.embeddings)
-    assert ei.value.status_code == 501
+    assert statuses == [501]
 
 
 # register_downloads: `gmlx pull` auto-register (a mini sync-models scoped

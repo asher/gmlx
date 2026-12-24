@@ -1186,14 +1186,11 @@ class _PoolCore:
                 self._keep_paths.discard(model_path)
 
     def flush_all(self) -> int:
-        """Drain + stop every resident model's APC disk writer so shard writes
-        still queued are landed before the process exits. Eviction already
-        flushes per-model (see _teardown); this covers models that are still
-        resident at graceful shutdown, where nothing else calls close(). The
-        on-disk shards persist regardless - close() never deletes them. Models
-        are left in the table (the process is exiting); a manager closed here is
-        never closed again from this path, so there is no double-close. Returns
-        the number of managers flushed."""
+        """Drain and stop every resident model's APC disk writer so shard
+        writes still queued land before the process exits. Eviction already
+        flushes per-model (see _teardown). This covers models left resident
+        at graceful shutdown, where nothing else calls close(). Returns the
+        number of managers flushed."""
         with self._lock:
             managers = [e.apc_manager for e in self._entries.values()
                         if e.apc_manager is not None]
@@ -1250,11 +1247,15 @@ class _PoolCore:
             }
 
     def reap_idle(self) -> list:
-        """Tear down non-pinned entries idle past their TTL - but only when the
-        server is **drained** (zero in-flight requests), so an idle reap can never
-        race a live generation (in-flight 0 <=> no entry's generator is mid-stream).
-        Returns the unloaded model paths. Called on a bounded tick by the daemon
-        the installer starts; directly callable (with an injected clock) in tests."""
+        """Tear down non-pinned entries idle past their TTL when the server
+        is drained (zero in-flight requests), so an idle reap never races a
+        live generation. Returns the unloaded model paths. A server that has
+        stopped serving reaps nothing: its models go with the process, and a
+        worker asked to release one may take no job by then."""
+        from .subservice import serving_ended
+
+        if serving_ended():
+            return []
         in_flight = self._server_in_flight()
         if in_flight is None or in_flight != 0:
             return []                    # busy or unknown -> skip this tick

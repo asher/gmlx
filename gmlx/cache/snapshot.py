@@ -347,6 +347,33 @@ def _side_room(idx: "OrderedDict", key: Any, nbytes: int, entries: int,
         total -= size_of(victim)
 
 
+def _first_rows(cache: Any, offset: int, rows: int) -> Any | None:
+    """Views of the first ``rows`` of the ``offset`` rows a single-row plain
+    KV cache holds, so a clone of them holds those rows alone. Returns None
+    for any other cache kind, whose clone is trimmed and keeps trailing rows
+    in its backing buffers."""
+    from .kv_cache import BatchKVCache, KVCache
+
+    if type(cache) not in (KVCache, BatchKVCache) or cache.keys is None:
+        return None
+    if int(cache.keys.shape[0]) != 1:
+        return None
+    view = cache._row_view(0)
+    if int(view.offset) != int(offset):
+        return None
+    view.offset = int(rows)
+    return view
+
+
+def _sidecar_nbytes(caches) -> int:
+    """Bytes of the backing buffers a sidecar holds. A trimmed clone keeps
+    any trailing rows in its buffers, where ``state`` shows only the rows in
+    use. Attribute math only."""
+    from .kv_cache import cache_nbytes
+
+    return cache_nbytes(list(caches or ()))
+
+
 def drafter_sidecar_store(
     manager: Any,
     drafter: Any,
@@ -383,10 +410,13 @@ def drafter_sidecar_store(
                     "APC sidecar store skipped: head offset %d < %d",
                     offset, store_len)
                 return False
-            clone = _clone_row_faithful(c, pending)
+            excess = offset - store_len
+            rows = _first_rows(c, offset, store_len)
+            clone = _clone_row_faithful(c if rows is None else rows, pending)
             if clone is None:
                 return False
-            excess = offset - store_len
+            if rows is not None:
+                excess = 0
             if excess and int(clone.trim(excess) or 0) != excess:
                 # kvarn trim returns 0 on refusal without raising; an
                 # untrimmed clone must not be stored under a shorter key.
@@ -400,8 +430,8 @@ def drafter_sidecar_store(
         idx = _sidecar_index(manager)
         record = getattr(manager, "kq_record", None)
         with manager.lock:
-            _side_room(idx, key, _caches_nbytes(clones), _SIDECAR_ENTRIES,
-                       _SIDECAR_BUDGET_BYTES, _caches_nbytes)
+            _side_room(idx, key, _sidecar_nbytes(clones), _SIDECAR_ENTRIES,
+                       _SIDECAR_BUDGET_BYTES, _sidecar_nbytes)
         if pending:
             from gmlx.eval_guard import guard
             guard.eval(*pending, site="sidecar-store", owner="owned")
@@ -480,8 +510,10 @@ def drafter_sidecar_lookup(
         cache_hash, plen = match
         if plen != prefix_len:
             return None
-        loaded = disk.load_exact_cache(
-            cache_hash, min_capacity_tokens=len(ids) + 1)
+        # Load with no spare rows for the continuation length: the index
+        # caches this entry and must not pin oversized buffers for short
+        # prefixes.
+        loaded = disk.load_exact_cache(cache_hash)
         if loaded is None:
             return None
         stored_tokens, stored_extra, caches = loaded
@@ -491,8 +523,8 @@ def drafter_sidecar_lookup(
         # The load serves this restore either way; the index keeps it
         # within both of its bounds.
         with manager.lock:
-            _side_room(idx, key, _caches_nbytes(caches), _SIDECAR_ENTRIES,
-                       _SIDECAR_BUDGET_BYTES, _caches_nbytes)
+            _side_room(idx, key, _sidecar_nbytes(caches), _SIDECAR_ENTRIES,
+                       _SIDECAR_BUDGET_BYTES, _sidecar_nbytes)
             idx[key] = caches
         return [_clone_row_faithful(c) for c in caches]
     except Exception:

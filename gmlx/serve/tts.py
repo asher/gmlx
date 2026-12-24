@@ -509,6 +509,10 @@ def run_synthesis(text: str, *, configured_model: str, model: str = "",
     except TTSRequestError:
         raise
     except Exception as exc:
+        from .subservice import ServerExiting
+
+        if isinstance(exc, ServerExiting):
+            raise
         raise RuntimeError(f"synthesis failed: {exc}") from exc
     content = encode_audio(audio, sample_rate, fmt)        # pure numpy/io
     return content, _MEDIA_TYPES[fmt]

@@ -33,7 +33,6 @@ with stock ``from_env`` pinned dead for the load's duration.
 
 from __future__ import annotations
 
-import atexit
 import logging
 import os
 import threading
@@ -692,15 +691,12 @@ def install_gguf_residency_pool(budget_bytes=None, max_models=None, pinned=None)
     setattr(package, _INSTALL_FLAG, True)
 
     # Graceful-shutdown flush: drain each resident model's APC disk writer so
-    # shard writes queued at exit aren't lost. After its graceful shutdown
-    # uvicorn raises SIGTERM again under the handler serve installed
-    # (gmlx.serve.exit_join.exit_on_sigterm), which exits through SystemExit,
-    # so atexit fires; SIGKILL can't be caught (nothing can flush there).
-    # Eviction handles still-running models; this handles the ones left
-    # resident when the server stops. A stop during a load ends the process
-    # at once and skips this (exit_join.end_if_loading); the ready workers'
-    # stops drain their APC writers first.
-    atexit.register(pool.flush_all)
+    # shard writes queued at exit are not lost. Register through exit_join
+    # without first=True so user-data hooks (such as assistant memory saves)
+    # still run ahead of prompt cache drains during end_if_loading.
+    from . import exit_join
+
+    exit_join.at_exit(pool.flush_all)
 
     # Idle-TTL reaper: a daemon that periodically unloads non-pinned models gone
     # unused past their resolved ttl_s (gated on the server being drained - see
@@ -712,12 +708,18 @@ def install_gguf_residency_pool(budget_bytes=None, max_models=None, pinned=None)
         tick = env_float("MLX_VLM_RESIDENT_TTL_TICK", 30.0)
 
         def _ttl_reaper():
-            while True:
+            from .subservice import ServerExiting, serving_ended
+
+            while not serving_ended():
                 time.sleep(tick)
+                if serving_ended():
+                    break
                 try:
                     pool.reap_idle()
                     # A split model loads whole once it fits again.
                     pool.rehome_idle()
+                except ServerExiting:
+                    break
                 except Exception as exc:  # never let the reaper kill its thread
                     _log.error("TTL reaper error: %s", exc)
 

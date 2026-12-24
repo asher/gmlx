@@ -42,6 +42,7 @@ def hooks(monkeypatch):
     monkeypatch.setattr(exit_join, "_exiting", False)
     monkeypatch.setattr(exit_join, "_left", False)
     monkeypatch.setattr(exit_join, "_code", 1)
+    monkeypatch.setattr(exit_join, "_also", [])
     return seen
 
 
@@ -449,3 +450,71 @@ def test_an_error_that_ends_the_serve_during_a_load_is_logged(tmp_path):
     assert proc.returncode == 1, err[-800:]
     assert "the server stopped on an error with a model loading" in err
     assert "RuntimeError: the serve failed" in err
+
+
+def test_exit_on_sigterm_preserves_ignored_and_custom_handlers():
+    prior = signal.getsignal(signal.SIGTERM)
+
+    def custom(signum, frame):
+        return None
+
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        exit_join.exit_on_sigterm()
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+
+        signal.signal(signal.SIGTERM, custom)
+        exit_join.exit_on_sigterm()
+        assert signal.getsignal(signal.SIGTERM) is custom
+
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        exit_join.exit_on_sigterm()
+        installed = signal.getsignal(signal.SIGTERM)
+        assert callable(installed) and installed is not custom
+        with pytest.raises(SystemExit) as ei:
+            installed(signal.SIGTERM, None)
+        assert ei.value.code == 128 + signal.SIGTERM
+    finally:
+        if prior is not None:
+            signal.signal(signal.SIGTERM, prior)
+
+
+def test_residency_flush_all_registers_with_exit_join(monkeypatch):
+    """install_gguf_residency_pool registers pool.flush_all via
+    exit_join.at_exit without first=True so end_if_loading runs it after
+    user-data hooks."""
+    import types
+
+    from gmlx.serve import residency
+
+    pkg = types.ModuleType("gmlx._vendor.mlx_vlm.server")
+    app = types.ModuleType("gmlx._vendor.mlx_vlm.server.app")
+    rt = types.ModuleType("gmlx._vendor.mlx_vlm.server.runtime")
+    rt.runtime = object()
+    app._INHERIT_ADAPTER = object()
+    app.get_cached_model = lambda *a, **k: None
+    app.unload_model_sync = lambda: True
+    monkeypatch.setitem(sys.modules, "gmlx._vendor.mlx_vlm.server", pkg)
+    monkeypatch.setitem(sys.modules, "gmlx._vendor.mlx_vlm.server.app", app)
+    monkeypatch.setitem(sys.modules, "gmlx._vendor.mlx_vlm.server.runtime", rt)
+    monkeypatch.setenv("MLX_VLM_RESIDENT_TTL_DISABLE", "1")
+    recorded = []
+    monkeypatch.setattr(
+        exit_join, "at_exit",
+        lambda fn, *, first=False: recorded.append((fn, first)))
+    residency.install_gguf_residency_pool(budget_bytes=1 << 30)
+    pool = pkg._kq_residency_pool
+    assert recorded == [(pool.flush_all, False)]
+
+
+def test_serve_uvicorn_marks_serving_ended_on_return(monkeypatch):
+    import uvicorn
+
+    from gmlx.serve import server, subservice
+
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: None)
+    monkeypatch.setattr(exit_join, "exit_on_sigterm", lambda: None)
+    monkeypatch.setattr(exit_join, "end_if_loading", lambda code, err: None)
+    assert subservice.serving_ended() is False
+    server._serve_uvicorn(None)
+    assert subservice.serving_ended() is True

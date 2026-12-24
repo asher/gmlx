@@ -969,6 +969,121 @@ def test_flush_all_closes_resident_apc():
     assert sorted(closed) == ["/m/a.gguf", "/m/b.gguf"]
 
 
+def test_flush_all_drains_queued_disk_writes_for_running_worker(tmp_path):
+    """When a worker outlasts its shutdown join and is still running,
+    flush_all still closes its APC manager so queued disk writes reach
+    disk instead of being dropped."""
+    import mlx.core as mx
+    from gmlx._vendor.mlx_vlm.apc import APCManager, DiskBlockStore
+    from gmlx.cache.kv_cache import KVCache
+
+    disk_dir = tmp_path / "apc"
+    gate = threading.Event()
+    started = threading.Event()
+    mgr = APCManager(
+        num_blocks=16, block_size=16,
+        disk=DiskBlockStore(disk_dir, namespace="busy"),
+    )
+    orig_write = mgr.disk._write_exact_cache_snapshot
+
+    def gated_write(*args, **kwargs):
+        started.set()
+        gate.wait(10)
+        return orig_write(*args, **kwargs)
+
+    mgr.disk._write_exact_cache_snapshot = gated_write
+
+    class _AliveThread:
+        def is_alive(self) -> bool:
+            return True
+
+    proxy = _RuntimeProxy(_FakeOriginal())
+
+    def fake_stock_get(model_path, adapter_path, *, model_kind="auto"):
+        proxy.apc_manager = mgr
+        proxy.response_generator = SimpleNamespace(_thread=_AliveThread())
+        proxy.model_cache = {
+            "cache_key": (model_path, adapter_path, model_kind),
+            "model_path": model_path,
+            "model": f"M:{model_path}",
+        }
+
+    pool = _ResidencyPool(
+        proxy, fake_stock_get, lambda: True, int(100 * GB), (),
+        footprint_fn=lambda p: int(10 * GB),
+    )
+    try:
+        acquire(pool, "/m/busy.gguf")
+        for i in range(4):
+            c = KVCache()
+            k = mx.ones((1, 2, 4, 8), dtype=mx.float32) * (i + 1)
+            c.update_and_fetch(k, k + 1.0)
+            mx.eval(c.keys, c.values)
+            assert mgr.disk.save_exact_cache(
+                1000 + i, [100 + i, 200 + i, 300 + i, 400 + i], 0, [c])
+        assert started.wait(10)
+        assert len(list(disk_dir.rglob("*.safetensors"))) == 0
+        # All 4 writes are queued behind the gated writer; flush_all must
+        # wait until the disk writer has drained every queued write to disk.
+        closing = threading.Event()
+        orig_close = mgr.close
+
+        def close_and_signal():
+            closing.set()
+            return orig_close()
+
+        mgr.close = close_and_signal
+        flushed = []
+
+        def do_flush():
+            flushed.append(pool.flush_all())
+
+        t = threading.Thread(target=do_flush)
+        t.start()
+        assert closing.wait(10)
+        assert len(list(disk_dir.rglob("*.safetensors"))) == 0
+        gate.set()
+        t.join(10)
+        assert not t.is_alive()
+        assert flushed == [1]
+        assert not any(w.is_alive() for w in mgr.disk._workers)
+        assert len(list(disk_dir.rglob("*.safetensors"))) == 4
+    finally:
+        gate.set()
+        mgr.close()
+
+
+def test_reap_idle_skips_once_serving_ended():
+    """The background TTL reaper takes nothing once the server has stopped
+    serving so it never submits release work to shut-down workers."""
+    from gmlx.serve.subservice import end_serving
+
+    now = [1000.0]
+    proxy = _RuntimeProxy(_FakeOriginal())
+
+    def fake_stock_get(model_path, adapter_path, *, model_kind="auto"):
+        proxy.apc_manager = None
+        proxy.response_generator = f"RG:{model_path}"
+        proxy.model_cache = {
+            "cache_key": (model_path, adapter_path, model_kind),
+            "model_path": model_path,
+            "model": f"M:{model_path}",
+        }
+
+    pool = _ResidencyPool(
+        proxy, fake_stock_get, lambda: True, int(100 * GB), (),
+        footprint_fn=lambda p: int(10 * GB),
+        time_fn=lambda: now[0],
+        in_flight_fn=lambda: 0,
+    )
+    entry = acquire(pool, "/m/a.gguf")
+    entry.ttl = 10.0
+    now[0] += 100.0
+    end_serving()
+    assert pool.reap_idle() == []
+    assert resident(pool) == {"/m/a.gguf"}
+
+
 def test_a_gemma2_load_logs_no_line_against_batching(monkeypatch, caplog, capsys):
     """Gemma 2 batches requests of different lengths as any model does, so
     its load says nothing about serving it one request at a time."""

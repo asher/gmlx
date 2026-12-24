@@ -57,6 +57,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lengths match their output alone, also after the longest finishes.
 - A GGUF header that claims more than 8 dimensions for a tensor is refused at
   once, where the scan could run for hours.
+- Stopping `gmlx serve` while a video job runs no longer marks the job as
+  failed. After a restart it reads `server_restarted`.
+- Speculative decoding with an MTP drafter no longer holds several times its
+  512 MB cache limit.
+- `gmlx serve` leaves SIGTERM ignored when the program that started it had
+  ignored it.
 
 ## [0.5.14] - 2026-12-20
 
