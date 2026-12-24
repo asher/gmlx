@@ -53,7 +53,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   deferring prompt cache clears until the next GPU submit when headroom allows.
 - `gmlx serve` decodes up to 16 requests together by default (`GMLX_DECODE_BATCH=16`,
   queue cap 32, capped lower near capacity) and keeps Qwen4 fused decode active
-  through 32 rows.
+  through 32 rows. `gmlx rl` now defaults `--rollout-batch-size` to 8 instead of
+  reading `GMLX_DECODE_BATCH` (pass `--rollout-batch-size` to resume a run saved
+  with `GMLX_DECODE_BATCH` set).
 - Speculative decoding avoids DFlash 2 Metal shader recompiles on shorter tail
   blocks and removes per-step host syncs in the Gemma 4 assistant drafter.
 - Add `qwen4-35b-a3b` (paired with `unsloth`'s Q8_0 DFlash 2 drafter) to the `gmlx pull` catalog, replacing `qwen3.6-35b-a3b` and `ornith-1.5-35b-a3b`.

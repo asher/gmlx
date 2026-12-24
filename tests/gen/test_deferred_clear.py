@@ -20,6 +20,7 @@ def calls(monkeypatch):
 
 def test_a_chunk_end_leaves_the_clear_for_one_later_run(calls, monkeypatch):
     monkeypatch.setattr(deferred_clear, "_ENABLED", True)
+    monkeypatch.setattr(deferred_clear, "can_defer", lambda: True)
     deferred_clear.run()
     assert calls == []
     deferred_clear.at_chunk_end()
@@ -32,6 +33,7 @@ def test_a_chunk_end_leaves_the_clear_for_one_later_run(calls, monkeypatch):
 
 def test_a_clear_by_other_code_settles_the_one_left_waiting(calls, monkeypatch):
     monkeypatch.setattr(deferred_clear, "_ENABLED", True)
+    monkeypatch.setattr(deferred_clear, "can_defer", lambda: True)
     deferred_clear.at_chunk_end()
     deferred_clear.settled()
     deferred_clear.run()
@@ -104,9 +106,9 @@ def test_can_defer_honors_governor_unwired_and_working_set_ceilings(
     unwired RAM sits well above reserve while zero-copy weights push own
     wired bytes past the working-set ceiling."""
     import gmlx.device as device
-    import gmlx.gen.prefill_decay as prefill_decay
+    import gmlx.memory.ceiling as mem_ceiling
+    import gmlx.memory.kernel as mem_kernel
     import gmlx.serve.governor as governor
-    import gmlx.serve.kernel_vm as kernel_vm
 
     GB = 1 << 30
     mem_size = 512 * GB
@@ -121,16 +123,16 @@ def test_can_defer_honors_governor_unwired_and_working_set_ceilings(
     monkeypatch.setattr(deferred_clear, "_ENABLED", True)
     monkeypatch.setattr(governor, "_STATS", state)
     monkeypatch.setattr(device, "metal_value", lambda _k: mem_size)
-    budget = capacity.ceiling_bytes(float(ws))
-    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: float(budget))
-    monkeypatch.setattr(capacity, "working_set_bytes", lambda: float(ws))
-    monkeypatch.setattr(kernel_vm, "unwired_bytes", lambda: state["unwired"])
+    budget = mem_ceiling.ceiling_bytes(float(ws))
+    monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: float(budget))
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: float(ws))
+    monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: state["unwired"])
     monkeypatch.setattr(mx, "get_active_memory", lambda: state["active"])
     monkeypatch.setattr(mx, "get_cache_memory", lambda: state["cache"])
     monkeypatch.setattr(
-        prefill_decay, "untracked_weight_bytes", lambda: float(state["untracked"])
+        mem_ceiling, "untracked_weight_bytes", lambda: float(state["untracked"])
     )
-    monkeypatch.setattr(prefill_decay, "streamed_tracked_bytes", lambda: 0.0)
+    monkeypatch.setattr(mem_ceiling, "streamed_tracked_bytes", lambda: 0.0)
 
     assert deferred_clear.can_defer() is True
     deferred_clear.at_chunk_end()

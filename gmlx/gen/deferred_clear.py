@@ -57,9 +57,10 @@ def can_defer() -> bool:
     prompt-chunk cache clear until the next GPU submit.
 
     Requires the governor in GREEN (when loaded), kernel unwired RAM above
-    ``capacity.reserve_bytes(mem_size)``, and this process's wired bytes
-    (active, cache, and zero-copy weights via ``prefill_decay.own_wired_bytes``)
-    below ``capacity.working_budget_bytes()`` (or ``capacity.ceiling_bytes(ws)``).
+    ``gmlx.memory.ceiling.reserve_bytes(mem_size)``, and this process's wired
+    bytes (active, cache, and zero-copy weights via
+    ``gmlx.memory.ceiling.own_wired_bytes``) below
+    ``gmlx.memory.ceiling.working_budget_bytes()`` (or ``ceiling_bytes(ws)``).
     On hosts without Metal counters (e.g. CPU-only Linux CI), returns True."""
     gov = sys.modules.get("gmlx.serve.governor")
     if gov is not None:
@@ -69,24 +70,24 @@ def can_defer() -> bool:
 
     try:
         from gmlx.device import metal_value
-        from gmlx.gen import prefill_decay
-        from gmlx.serve import capacity, kernel_vm
+        from gmlx.memory import ceiling as mem_ceiling
+        from gmlx.memory import kernel as mem_kernel
 
-        unwired = kernel_vm.unwired_bytes()
+        unwired = mem_kernel.unwired_bytes()
         if unwired is not None:
             try:
                 mem_size = float(metal_value("memory_size"))
             except Exception:
                 mem_size = None
-            if mem_size and unwired <= capacity.reserve_bytes(mem_size):
+            if mem_size and unwired <= mem_ceiling.reserve_bytes(mem_size):
                 return False
-        budget = capacity.working_budget_bytes()
+        budget = mem_ceiling.working_budget_bytes()
         if budget is None:
-            ws = capacity.working_set_bytes()
+            ws = mem_ceiling.working_set_bytes()
             if ws is not None:
-                budget = capacity.ceiling_bytes(ws)
+                budget = mem_ceiling.ceiling_bytes(ws)
         if budget is not None:
-            own = prefill_decay.own_wired_bytes()
+            own = mem_ceiling.own_wired_bytes()
             if own is not None and own >= budget:
                 return False
     except Exception:

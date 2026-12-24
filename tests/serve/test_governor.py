@@ -112,10 +112,18 @@ def rig(monkeypatch):
     gov._REG.clear()
     gov._INJECT_FIRED.clear()
     tg._INJECT_FIRED.clear()
+    orig_stats = dict(gov._STATS)
     for k in gov._STATS:
         if isinstance(gov._STATS[k], int):
             gov._STATS[k] = 0
-    return box
+    gov._STATS["band"] = "green"
+    gov._STATS["last_action"] = None
+    try:
+        yield box
+    finally:
+        gov._STATS.clear()
+        gov._STATS.update(orig_stats)
+        gov._STATS["band"] = "green"
 
 
 def test_green_when_headroom_flat(rig):
@@ -1783,18 +1791,24 @@ def test_a_count_read_after_a_clear_is_priced_against_what_the_chunk_held(
 @pytest.mark.parametrize("capped", [True, False], ids=["capped", "uncapped"])
 def test_a_prefill_chunk_books_what_it_held_before_its_clear(monkeypatch,
                                                              capped):
-    """prompt_step ends each chunk with a clear of MLX's cache. Under the
-    wired cap it books what the process holds just before the clear, the
-    most the chunk held. A process outside the cap reads nothing."""
+    """prompt_step ends each chunk with a clear of MLX's cache (or defers it
+    to the next submit). Under the wired cap it books what the process holds
+    just before the clear, the most the chunk held. A process outside the cap
+    books nothing."""
     from gmlx._vendor.mlx_vlm.generate import ar
     from gmlx._vendor.mlx_vlm.models.cache import BatchKVCache
+    from gmlx.gen import deferred_clear
     import gmlx.memory.ceiling as mem_ceiling
 
     order = []
+    real_note = mem_ceiling.note_own_held
     monkeypatch.setattr(mem_ceiling, "_CAP", capped)
     monkeypatch.setattr(mem_ceiling, "_OWN_PEAK", None)
-    monkeypatch.setattr(mem_ceiling, "own_wired_bytes",
-                        lambda: order.append("own") or 99.6e9)
+    monkeypatch.setattr(mem_ceiling, "own_wired_bytes", lambda: 99.6e9)
+    monkeypatch.setattr(
+        mem_ceiling, "note_own_held",
+        lambda b: order.append("book") or real_note(b),
+    )
     monkeypatch.setattr(ar.mx, "clear_cache", lambda: order.append("clear"))
     monkeypatch.setenv("GMLX_PREFILL_DECAY", "0")
     monkeypatch.setenv("GMLX_CB_PHASE", "0")
@@ -1812,10 +1826,11 @@ def test_a_prefill_chunk_books_what_it_held_before_its_clear(monkeypatch,
         _Model(), [0], [ids], [4], mx.zeros((1, len(ids), 4)), {},
         warm_cache=[BatchKVCache(left_padding=[0])], prefill_step_size=4)
     assert batch.prompt_step() == 4
+    deferred_clear.run()
     if capped:
-        assert order[:2] == ["own", "clear"] and mem_ceiling._OWN_PEAK == 99.6e9
+        assert order[:2] == ["book", "clear"] and mem_ceiling._OWN_PEAK == 99.6e9
     else:
-        assert "own" not in order and mem_ceiling._OWN_PEAK is None
+        assert order == ["clear"] and mem_ceiling._OWN_PEAK is None
 
 
 def test_arm_throttle_limit_uses_ceiling(rig, monkeypatch):
@@ -2165,3 +2180,63 @@ def test_kernel_floor_retries_a_failed_read_next_tick(rig, monkeypatch):
     assert gen._kq_governor.kernel_last == 40e9
     gov._governor_tick(gen)                      # above 2 x floor: reused
     assert gen._kq_governor.kernel_last == 40e9
+
+
+def test_pending_deferred_clear_flushes_before_governor_leaves_green(
+    rig, monkeypatch
+):
+    """A held deferred prompt clear counts against headroom under the wired cap;
+    the governor must flush it and re-read headroom before triggering yellow,
+    orange, red, or kernel-floor reclaim, while leaving comfortable green ticks
+    free to overlap the clear with GPU work."""
+    from gmlx.gen import deferred_clear
+
+    held_cache = [4.5e9]
+    evictions = []
+
+    def clear_cache():
+        rig["head"] += held_cache[0]
+        rig["kernel"] += held_cache[0]
+        held_cache[0] = 0.0
+
+    monkeypatch.setattr(mx, "clear_cache", clear_cache)
+    monkeypatch.setattr(gov.mx, "clear_cache", clear_cache)
+    gov.register_cache(
+        "apc",
+        bytes_fn=lambda: 4e9,
+        evict_fn=lambda frac: evictions.append(frac) or 4e9,
+    )
+
+    gen = FakeGen(rows=2, rate=500e6, live=2e9)
+    # 1. Comfortable green tick: pending deferred clear stays waiting.
+    rig["head"] = 50e9 + 0.05 * rig["ws"]
+    monkeypatch.setattr(deferred_clear, "_pending", True)
+    gov._governor_tick(gen)
+    assert gen._kq_governor.band == gov.GREEN
+    assert deferred_clear.pending() is True
+    assert evictions == []
+
+    # 2. Tight wired-cap tick (0.5 GB free + 4.5 GB held scratch = 5.0 GB free
+    #    after clear): without flushing deferred_clear, headroom reads 0.5 GB
+    #    and trips ORANGE + APC eviction + throttle. With the fix, it flushes
+    #    deferred_clear, re-reads 5.0 GB headroom, and stays GREEN.
+    rig["head"] = 0.5e9 + 0.05 * rig["ws"]
+    held_cache[0] = 4.5e9
+    monkeypatch.setattr(deferred_clear, "_pending", True)
+    gov._governor_tick(gen)
+    assert not deferred_clear.pending()
+    assert gen._kq_governor.band == gov.GREEN
+    assert evictions == []
+    assert rig["mem_limits"] == []
+
+    # 3. Kernel-floor dip caused by held scratch: flushes and stays GREEN.
+    rig["head"] = 50e9 + 0.05 * rig["ws"]
+    rig["kernel"] = 6e9  # below 8 GB floor until 4.5 GB scratch is freed
+    gen._kq_governor.kernel_last = None
+    held_cache[0] = 4.5e9
+    monkeypatch.setattr(deferred_clear, "_pending", True)
+    gov._governor_tick(gen)
+    assert not deferred_clear.pending()
+    assert gen._kq_governor.band == gov.GREEN
+    assert evictions == []
+    assert gov._STATS["kernel_floor_reds"] == 0

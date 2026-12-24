@@ -63,9 +63,11 @@ def release(why: str) -> int:
     from .capacity import note_own_before_clear
 
     held = int(mx.get_cache_memory())
+    # Clear pending before mx.clear_cache() so a concurrent worker arming a
+    # new deferred clear after the cache flush is not wiped out.
+    deferred_clear.settled()
     note_own_before_clear()
     mx.clear_cache()
-    deferred_clear.settled()
     _log.info("[idle-release] %s: released %.2f GB of kept buffers",
               why, held / 1e9)
     return held

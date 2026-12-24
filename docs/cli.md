@@ -1159,7 +1159,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--steps N` | `100` (`1` epoch offline) | Run this many RL training steps. |
 | `--prompts-per-step N` | `4` | Take this many prompt or pair slots per step, cycling sequentially through `--prompts` or `--dpo-data`. |
 | `--group-size N` | `8` | Generate this many rollout completions per prompt. |
-| `--rollout-batch-size N` | Device default | Cap concurrent decode rows during rollouts (prefill stays 1 row). |
+| `--rollout-batch-size N` | `8` | Cap concurrent decode rows during rollouts (prefill stays 1 row). |
 | `--micro-batch N` | `1` | Accumulate this many right-padded trajectories (or pairs in DPO/SimPO) per chunk. |
 | `--mu-steps N` | `1` | Perform this many optimizer updates per rollout batch. |
 | `--max-completion-tokens N` | `1024` | Cap generated tokens per completion. |

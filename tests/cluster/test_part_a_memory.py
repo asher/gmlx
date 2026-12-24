@@ -752,6 +752,7 @@ def test_governor_does_not_fail_prompt_only_batch_on_estimate(monkeypatch):
     import time
 
     monkeypatch.setenv("GMLX_PREFILL_MIN_STEP", "256")
+    monkeypatch.setitem(governor._STATS, "band", "green")
     monkeypatch.setattr(governor, "_read_outside_wired", lambda: None)
     monkeypatch.setattr(governor, "_kernel_sample", lambda *a, **k: None)
     monkeypatch.setattr(governor, "_maybe_register_apc", lambda gen: None)

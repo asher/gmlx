@@ -1859,6 +1859,32 @@ def _governor_tick(gen) -> None:
     # without a wait: the worker's running rows go on.
     st.tick_asked_from = time.monotonic()
     held = reclaimable_bytes()
+    reserve = admit_reserve_bytes(ws, gen)
+    # A waiting deferred prompt clear holds scratch in MLX's cache, which
+    # counts as used under the wired cap. Flush it and re-read headroom
+    # whenever the tick would otherwise reclaim tables or leave green, while
+    # leaving comfortable green ticks free to overlap the clear with the GPU.
+    from gmlx.gen import deferred_clear as _dc
+
+    if _dc.pending():
+        _ttc = max(0.0, head - oneshot) / max(rate, 1.0)
+        _clock = head / max(rate, 1.0)
+        _would_act = (
+            _ttc <= ky
+            or (held and max(0.0, head - held - oneshot) / max(rate, 1.0) <= ky)
+            or (_clock <= ky and (
+                head - oneshot - ko * rate
+                < _shed_transient_bytes(gen, st) + reserve
+                or head - demand < 0.0
+            ))
+        )
+        if _would_act:
+            _dc.run()
+            head2, ws2 = _headroom_and_ws(margin)
+            if head2 is not None:
+                head = head2 + dropping() + back
+                ws = ws2
+                reserve = admit_reserve_bytes(ws, gen)
     if held and max(0.0, head - held - oneshot) / max(rate, 1.0) <= ky:
         reclaim_held_tables(held, wait=False)
     if st.throttle_mem_limit is not None:
@@ -1867,7 +1893,6 @@ def _governor_tick(gen) -> None:
     # pending one-shot lands
     ttc = max(0.0, head - oneshot) / max(rate, 1.0)
 
-    reserve = admit_reserve_bytes(ws, gen)
     # escalation clock is rate-only: an oversized pending one-shot is
     # the admission gate's problem (it declines), and tight-but-stable
     # levels hold and throttle. Only observed recurring growth can run
@@ -1944,6 +1969,13 @@ def _governor_tick(gen) -> None:
         # back, as if they had left now, while they read as wired.
         unw += back
     _STATS["kernel_unwired_bytes"] = None if unw is None else int(unw)
+    if unw is not None and unw < floor and _dc.pending():
+        _dc.run()
+        unw2 = _kernel_unwired()
+        if unw2 is not None:
+            unw = unw2 + back
+            st.kernel_last = unw2
+            _STATS["kernel_unwired_bytes"] = int(unw)
     if unw is not None and unw < floor:
         _STATS["kernel_floor_reds"] += 1
         # Reclaim on the first sub-floor sample and while collapsing. A

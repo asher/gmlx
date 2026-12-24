@@ -22,7 +22,7 @@ scores. ``GMLX_ROUTER_ONE=0`` keeps the op. Both levers are read once.
 
 The lane form (``router_topk_lane``) is the same kernel with the logits
 summed in another order, on bfloat16 rows: the logits' low float32 bits
-differ from kq's, so a near-tied expert can change. It takes 1 to 16
+differ from kq's, so a near-tied expert can change. It takes 1 to 32
 rows, each with the sums it has alone; past one row the logits and kq's
 top-k are two kernels. A model opts in by passing ``lane_rows`` of its
 router.
