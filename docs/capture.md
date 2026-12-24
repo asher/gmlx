@@ -36,7 +36,7 @@ listed in [gmlx capture](cli.md#gmlx-capture).
 | Goal | Flags to pass | Tensors written |
 |------|---------------|-----------------|
 | Mean steering vector per layer | `--prompts set=file.jsonl` | `<set>.mean` (`[n_layer, n_embd]` float32) |
-| Linear probe or per-prompt analysis | Add `--rows set` | `<set>.rows` (`[n_layer, n_prompts, n_embd]` float16) |
+| Linear probe, paired PCA control vector or per-prompt analysis | Add `--rows set` | `<set>.rows` (`[n_layer, n_prompts, n_embd]` float16) |
 | Closed-form dense LoRA edit | Add `--sites attn_output,ffn_down --layers A-B` | `<set>.blk.<L>.<kind>.in` and `.out` |
 | Routed-expert analysis or MoE LoRA | Include `ffn_down_exps` in `--sites` | 3D `.in`, `.out` and int32 `.experts` |
 
@@ -313,12 +313,12 @@ A control vector adds a small learned or captured direction to the residual
 stream after chosen decoder blocks, compatible with llama.cpp's
 `controlvector` GGUF format. To build and apply one end to end:
 
-1. Capture positive and negative prompt sets (`--rows` is not needed for mean
-   differences):
+1. Capture positive and negative prompt sets (`--rows` is not needed for
+   `--method mean`, and is required for `--method pca`):
 
 ```sh
 gmlx capture model.gguf --prompts pos=pos.jsonl --prompts neg=neg.jsonl \
-    --no-think --out capture.safetensors
+    --rows pos,neg --no-think --out capture.safetensors
 ```
 
 2. Build a vector and check each layer's original difference norm (`raw_l2`):
@@ -328,18 +328,48 @@ gmlx cvec make capture.safetensors --pos pos --neg neg --out mood.gguf
 ```
 
 Capture row `L` maps directly to `direction.L` for 0-based block indices `1`
-through `n_layer - 1` (block 0 is never steered in llama.cpp's format). By
-default each layer vector is scaled to unit L2 length 1.0, matching
-`llama-cvector-generator`. Early layers often have a much smaller `raw_l2`
-than middle and late layers, so scaling every layer to length 1 amplifies
-early noise unless you narrow `--layers` to blocks with strong separation.
-Re-run with `--layers` once you pick a range, or pass `--no-normalize` to
-keep raw differences:
+through `n_layer - 1` (block 0 is never steered in llama.cpp's format). Early
+layers often have a much smaller `raw_l2` than middle and late layers, so
+scaling every layer to length 1 amplifies early noise unless you narrow
+`--layers` to blocks with strong separation. Re-run with `--layers` once you
+pick a range, or pass `--no-normalize` with `--method mean` to keep raw
+differences:
 
 ```sh
 gmlx cvec make capture.safetensors --pos pos --neg neg --layers 10-20 --out mood.gguf
-gmlx cvec inspect mood.gguf
-gmlx validate mood.gguf
+```
+
+Start with `mean`. It computes `pos.mean - neg.mean` and scales each layer
+vector to unit L2 length 1.0, matching `llama-cvector-generator`. Use `pca`
+when you have matched prompt pairs and want the direction most pairs share.
+On clean pairs the two are nearly the same. With `--method pca`, `gmlx cvec
+make` reads `<pos>.rows` and `<neg>.rows` (written by
+`gmlx capture --rows pos,neg`) and extracts the first principal component of
+the line-for-line paired differences `pos[i] - neg[i]` for each layer:
+
+```sh
+gmlx cvec make capture.safetensors --pos pos --neg neg --method pca --layers 10-20 \
+    --out mood-pca.gguf
+```
+
+Positive and negative prompt files must align line by line and hold at least
+two prompts. The `pca` table prints `cos_mean`, the cosine similarity between
+each principal component and `pos.mean - neg.mean`. A low `cos_mean` on active
+layers is a sign that the two prompt files do not align line by line. Because
+a principal component is unit-length by definition, `--method pca` refuses
+`--no-normalize`.
+
+To combine or subtract existing control vectors offline, run `gmlx cvec merge`
+with optional `:WEIGHT` suffixes (default weight 1.0, negative weights
+subtract). All inputs must come from the same base model so their hidden sizes
+and layer directions match. In the example below, `mood.gguf` and
+`concise.gguf` are two vectors built for `model.gguf`. Output vectors keep
+weighted sums verbatim unless you pass `--normalize`:
+
+```sh
+gmlx cvec merge mood.gguf:1.0 concise.gguf:-0.5 --out combined.gguf
+gmlx cvec inspect combined.gguf
+gmlx validate combined.gguf
 ```
 
 3. Score drift with `gmlx kld` (see below), then apply one or more vectors at

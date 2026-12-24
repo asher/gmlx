@@ -41,7 +41,7 @@ gmlx help serve       # the same as gmlx serve --help
 | Training | [`gmlx rl`](#gmlx-rl) | Train a LoRA adapter or control vector with a verifier (RLVR) or preference pairs (DPO, SimPO). |
 | Training | [`gmlx distill`](#gmlx-distill) | Distill a teacher GGUF into a student adapter offline. |
 | Training | [`gmlx capture`](#gmlx-capture) | Record the residual stream after each block over sets of prompts. |
-| Training | [`gmlx cvec`](#gmlx-cvec) | Build and inspect llama.cpp-compatible control-vector GGUFs. |
+| Training | [`gmlx cvec`](#gmlx-cvec) | Build, merge and inspect llama.cpp-compatible control-vector GGUFs. |
 | Training | [`gmlx kld`](#gmlx-kld) | Measure the KL divergence of a GGUF from a reference GGUF over a text. |
 
 `gmlx ls` is an alias for `gmlx list`. Sampling flags you leave unset take
@@ -1328,29 +1328,54 @@ prompts in each set:
 
 ## gmlx cvec
 
-`gmlx cvec` builds and inspects llama.cpp-compatible control-vector GGUF files
-without loading a base model. [Control vectors](capture.md#control-vectors)
-explains how to choose layers and apply the output.
+`gmlx cvec` builds, merges and inspects llama.cpp-compatible control-vector
+GGUF files without loading a base model.
+[Control vectors](capture.md#control-vectors) explains how to choose layers
+and apply the output.
 
 ```sh
 gmlx cvec make capture.safetensors --pos pos --neg neg --layers 10-20 --out mood.gguf
+gmlx cvec make capture.safetensors --pos pos --neg neg --method pca --out mood-pca.gguf
+gmlx cvec merge mood.gguf:1.0 other.gguf:-0.5 --out combined.gguf
 gmlx cvec inspect mood.gguf
 gmlx cvec inspect mood.gguf --json
 ```
 
-`gmlx cvec make CAPTURE` computes `pos.mean - neg.mean` per layer, prints each
-layer's raw L2 norm, scales each non-zero layer to length 1.0 by default, and
-writes `direction.<L>` for 0-based blocks `L` in `1..n_layer-1`:
+`gmlx cvec make CAPTURE` extracts a per-layer steering vector, prints each
+layer's raw mean difference norm (`raw_l2`) and output norm (`out_l2`), and
+writes `direction.<L>` for 0-based blocks `L` in `1..n_layer-1`. With
+`--method mean` (default), it computes `pos.mean - neg.mean` and scales each
+non-zero layer to length 1.0 unless `--no-normalize` is set. With
+`--method pca`, it reads `<pos>.rows` and `<neg>.rows` (from
+`gmlx capture --rows <pos>,<neg>`), pairs prompts line by line by index
+(`pos[i] - neg[i]`), and takes the first principal component of the paired
+differences per layer. Positive and negative prompt files must align line by
+line and contain at least 2 prompts.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `CAPTURE`, positional | Required | Safetensors file written by `gmlx capture`. |
-| `--pos SET` | Required | Positive set name (`<SET>.mean`). |
-| `--neg SET` | Required | Negative set name (`<SET>.mean`). |
+| `--pos SET` | Required | Positive set name (`<SET>.mean` for `mean`, `<SET>.rows` for `pca`). |
+| `--neg SET` | Required | Negative set name (`<SET>.mean` for `mean`, `<SET>.rows` for `pca`). |
 | `--out FILE` | Required | Output control-vector GGUF path. |
+| `--method {mean,pca}` | `mean` | `mean` (`pos.mean - neg.mean`) or `pca` (first PC of line-for-line `pos[i] - neg[i]`, needs `--rows`). |
 | `--layers SPEC` | `1..n_layer-1` | 0-based block indices or inclusive ranges, such as `10-20` or `8,12-18`. |
 | `--arch ARCH` | From metadata | Architecture written to `controlvector.model_hint`. |
-| `--no-normalize` | Off | Keep raw differences instead of scaling each layer to L2 norm 1.0. |
+| `--no-normalize` | Off | Keep raw mean differences instead of scaling to L2 norm 1.0 (refused with `--method pca`). |
+
+`gmlx cvec merge CVEC[:WEIGHT] CVEC[:WEIGHT] [...]` combines two or more
+control-vector GGUFs as a weighted linear sum per layer (`sum(w_i * v_i)`),
+preserves `controlvector.layer_count`, and writes a new control-vector GGUF.
+Omitting `:WEIGHT` uses weight `1.0`, and negative weights subtract.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `CVEC[:WEIGHT]`, positional | Required (2+) | Input control-vector GGUFs with optional finite weights (default `1.0`, negative subtracts). |
+| `--out FILE` | Required | Output path for the merged control-vector GGUF (cannot overwrite an input file). |
+| `--layers SPEC` | From `--layer-policy` | 0-based block indices or inclusive ranges to export (`1..n_layer-1`). |
+| `--arch ARCH` | From inputs | Architecture written to `controlvector.model_hint` (suppresses mismatch warning). |
+| `--normalize` | Off | Scale each surviving output layer to unit L2 length 1.0 instead of keeping weighted sums. |
+| `--layer-policy {union,intersect}` | `union` | `union` treats missing layers as zero, `intersect` keeps only layers in every input. |
 
 `gmlx cvec inspect CVEC` prints `model_hint`, `layer_count`, `n_embd`,
 `sha256`, and per-layer L2 norm, min and max (`--json` outputs JSON).
@@ -1706,7 +1731,7 @@ These verbs also use other codes:
 | `ps` | 1 when the server answered with an error or is not gmlx, 3 when no server was reachable. |
 | `systemone` | 1 when the file, the request or the model was refused, or no server was reachable. |
 | `capture` | 1 when the model fails to load or the run fails, 2 when a flag, the model path, a prompt file, an adapter or a control vector is wrong. |
-| `cvec` | 1 when reading, writing or inspecting fails or a difference is NaN, Inf or all zero, 2 when a flag, capture file, set name or `--layers` spec is wrong. |
+| `cvec` | 1 on read, write, inspect, width mismatch, non-finite values or empty result, 2 on bad flags, missing file, set or `.rows`, overwrite or `--layers`. |
 | `kld` | 1 when a model or tokenizer fails to load, 2 when a flag, file or tokenizer match is wrong, the text is short, `TMPDIR` lacks space or a head cannot be scored. |
 | `rl` | 1 on a runtime, verifier or gap-guard failure, 2 on a flag, validation or memory-preflight refusal, 130 on graceful stop after the first Ctrl-C. |
 | `doctor` | 1 when a check failed, 2 when the `--config` file does not exist. |

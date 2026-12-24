@@ -1,14 +1,16 @@
 """Tests for llama.cpp-compatible control-vector GGUF I/O, discovery,
-``gmlx validate``, and ``gmlx cvec`` (make / inspect)."""
+``gmlx validate``, and ``gmlx cvec`` (make / merge / inspect)."""
 from __future__ import annotations
 
 import json
 import logging
+import warnings
 from pathlib import Path
 
 import gguf
 import numpy as np
 import pytest
+from f32_exact import f32_exact
 from safetensors.numpy import save_file as save_safetensors
 
 from gmlx.commands import cvec as cvec_cmd
@@ -319,3 +321,449 @@ def test_wrong_width_does_not_warn_hidden_size_matches_and_save_cleans_tmp(
         monkeypatch.setattr(gguf.GGUFWriter, "write_tensors_to_file", orig_write)
     leftovers = [p.name for p in tmp_path.iterdir() if p.name != "wide.gguf"]
     assert leftovers == []
+
+
+@f32_exact
+def test_cli_cvec_make_pca_recovery_sign_and_guards(tmp_path: Path, capsys):
+    cap_path = tmp_path / "pca_cap.safetensors"
+    out_path = tmp_path / "pca.gguf"
+
+    # 6 layers, 6 paired prompts, 8 dims.
+    n_layer, n_prompts, n_embd = 6, 6, 8
+    pos_rows = np.zeros((n_layer, n_prompts, n_embd), dtype=np.float32)
+    neg_rows = np.zeros((n_layer, n_prompts, n_embd), dtype=np.float32)
+
+    # Layer 1: constant steering vector u + small orthogonal noise.
+    # If mean(D) were subtracted, u would vanish and PCA would pick orthogonal noise.
+    u1 = np.array([1.0, -2.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    u1 /= np.linalg.norm(u1)
+    orth = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    base1 = np.arange(n_prompts * n_embd, dtype=np.float64).reshape(n_prompts, n_embd) * 0.1
+    noise_scales = np.array([-0.05, 0.05, -0.04, 0.04, -0.03, 0.03], dtype=np.float64)
+    neg_rows[1] = base1.astype(np.float32)
+    pos_rows[1] = (base1 + 3.0 * u1[None, :] + noise_scales[:, None] * orth[None, :]).astype(np.float32)
+
+    # Layer 2: zero-variance paired diffs -> skipped with warning.
+    pos_rows[2] = 4.0
+    neg_rows[2] = 4.0
+
+    # Layer 3: exact zero mean (mu == 0) with majority negative projection along +e0:
+    # diffs are [-1, -1, -1, -1, +2, +2] * e0 -> sum = 0, majority is along -e0.
+    e0 = np.zeros(n_embd, dtype=np.float64)
+    e0[0] = 1.0
+    coeffs3 = np.array([-1.0, -1.0, -1.0, -1.0, 2.0, 2.0], dtype=np.float64)
+    pos_rows[3] = (coeffs3[:, None] * e0[None, :]).astype(np.float32)
+
+    # Layer 4: varied positive amplitudes along a known negative-leading unit direction
+    # to verify sign disambiguation aligns with mu = D.mean(axis=0).
+    u4 = np.array([-0.6, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    amps4 = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float64)
+    pos_rows[4] = (amps4[:, None] * u4[None, :]).astype(np.float32)
+
+    # Layer 5: exact zero mean (mu == 0) with opposite majority (+e0):
+    # guarantees the v = -v tie-breaker runs regardless of BLAS singular vector sign.
+    coeffs5 = np.array([1.0, 1.0, 1.0, 1.0, -2.0, -2.0], dtype=np.float64)
+    pos_rows[5] = (coeffs5[:, None] * e0[None, :]).astype(np.float32)
+
+    save_safetensors(
+        {
+            "pos.mean": pos_rows.mean(axis=1),
+            "neg.mean": neg_rows.mean(axis=1),
+            "pos.rows": pos_rows.astype(np.float16),
+            "neg.rows": neg_rows.astype(np.float16),
+        },
+        str(cap_path),
+        metadata={"arch": "qwen3"},
+    )
+
+    rc = cvec_cmd.main([
+        "make", str(cap_path),
+        "--pos", "pos", "--neg", "neg",
+        "--method", "pca",
+        "--out", str(out_path),
+    ])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "raw_l2" in captured.out
+    assert "out_l2" in captured.out
+    assert "zero variance" in captured.err
+    # Layers 3 and 5 have raw_l2 == 0.0 but non-zero variance, so they must not be marked skipped.
+    lines_by_layer = {
+        int(ln.split()[0]): ln
+        for ln in captured.out.splitlines()
+        if ln.strip() and ln.strip()[0].isdigit()
+    }
+    assert "(skipped)" in lines_by_layer[2]
+    assert "(skipped)" not in lines_by_layer[3]
+    assert "(skipped)" not in lines_by_layer[5]
+
+    cv = load_control_vector(str(out_path), base_arch="qwen3", n_layer=n_layer, n_embd=n_embd)
+    assert cv.active_layers == (1, 3, 4, 5)
+
+    # Layer 1 matches u1 closely (proving mean(D) was not subtracted).
+    v1 = np.asarray(cv.layers[1], dtype=np.float64)
+    assert float(np.linalg.norm(v1)) == pytest.approx(1.0, abs=1e-5)
+    assert float(np.dot(v1, u1)) > 0.999
+
+    # Layer 3 tie-breaker picks -e0; layer 5 tie-breaker picks +e0.
+    v3 = np.asarray(cv.layers[3], dtype=np.float64)
+    np.testing.assert_allclose(v3, -e0, atol=1e-5)
+    v5 = np.asarray(cv.layers[5], dtype=np.float64)
+    np.testing.assert_allclose(v5, e0, atol=1e-5)
+
+    # Layer 4 matches exact float64 PCA of the float16-stored rows and aligns with mu.
+    v4 = np.asarray(cv.layers[4], dtype=np.float64)
+    d4_f16 = (pos_rows[4].astype(np.float16).astype(np.float64)
+              - neg_rows[4].astype(np.float16).astype(np.float64))
+    _, _, vt4_ref = np.linalg.svd(d4_f16, full_matrices=False)
+    ref4 = vt4_ref[0]
+    if float(np.dot(ref4, d4_f16.mean(axis=0))) < 0.0:
+        ref4 = -ref4
+    np.testing.assert_allclose(v4, ref4, atol=1e-6)
+    assert float(np.dot(v4, u4)) > 0.9999
+
+    # PCA table prints cos_mean: ~1.0 on aligned layers, 0.0 on zero-mean layers.
+    assert "cos_mean" in captured.out
+    assert float(lines_by_layer[1].split()[2]) == pytest.approx(1.0, abs=1e-3)
+    assert float(lines_by_layer[3].split()[2]) == pytest.approx(0.0, abs=1e-6)
+    assert float(lines_by_layer[4].split()[2]) == pytest.approx(1.0, abs=1e-3)
+
+
+def test_cli_cvec_make_pca_errors_and_refusals(tmp_path: Path, capsys):
+    # 1. Missing .rows -> exit 2 with actionable gmlx capture --rows hint.
+    no_rows = tmp_path / "no_rows.safetensors"
+    save_safetensors(
+        {
+            "pos.mean": np.ones((4, 8), dtype=np.float32),
+            "neg.mean": np.zeros((4, 8), dtype=np.float32),
+        },
+        str(no_rows),
+    )
+    rc = cvec_cmd.main([
+        "make", str(no_rows),
+        "--pos", "pos", "--neg", "neg",
+        "--method", "pca",
+        "--out", str(tmp_path / "out.gguf"),
+    ])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "gmlx capture" in err and "--rows pos,neg" in err
+
+    # 2. --no-normalize with --method pca -> exit 2.
+    rc = cvec_cmd.main([
+        "make", str(no_rows),
+        "--pos", "pos", "--neg", "neg",
+        "--method", "pca",
+        "--no-normalize",
+        "--out", str(tmp_path / "out.gguf"),
+    ])
+    assert rc == 2
+    assert "--no-normalize" in capsys.readouterr().err
+
+    # 2b. Overwriting the input capture file (direct or symlink, mean or pca) -> exit 2.
+    before_bytes = no_rows.read_bytes()
+    cap_link = tmp_path / "cap_link.safetensors"
+    cap_link.symlink_to(no_rows)
+    for method, target in (("mean", no_rows), ("mean", cap_link), ("pca", no_rows)):
+        rc = cvec_cmd.main([
+            "make", str(no_rows),
+            "--pos", "pos", "--neg", "neg",
+            "--method", method,
+            "--out", str(target),
+        ])
+        assert rc == 2
+        assert "must not overwrite" in capsys.readouterr().err
+    assert no_rows.read_bytes() == before_bytes
+
+    # 3. Single prompt (n_prompts < 2) -> exit 2.
+    one_prompt = tmp_path / "one.safetensors"
+    save_safetensors(
+        {
+            "pos.rows": np.ones((3, 1, 8), dtype=np.float16),
+            "neg.rows": np.zeros((3, 1, 8), dtype=np.float16),
+        },
+        str(one_prompt),
+    )
+    rc = cvec_cmd.main([
+        "make", str(one_prompt),
+        "--pos", "pos", "--neg", "neg",
+        "--method", "pca",
+        "--out", str(tmp_path / "out.gguf"),
+    ])
+    assert rc == 2
+    assert "at least 2" in capsys.readouterr().err
+
+    # 4. Mismatched prompt counts -> exit 2.
+    mismatch = tmp_path / "mismatch.safetensors"
+    save_safetensors(
+        {
+            "pos.rows": np.ones((3, 4, 8), dtype=np.float16),
+            "neg.rows": np.zeros((3, 3, 8), dtype=np.float16),
+        },
+        str(mismatch),
+    )
+    rc = cvec_cmd.main([
+        "make", str(mismatch),
+        "--pos", "pos", "--neg", "neg",
+        "--method", "pca",
+        "--out", str(tmp_path / "out.gguf"),
+    ])
+    assert rc == 2
+    assert "line by line" in capsys.readouterr().err
+
+    # 5. Non-finite (NaN) paired diff -> exit 1 before SVD, nothing written.
+    nan_cap = tmp_path / "nan.safetensors"
+    p_nan = np.ones((3, 3, 8), dtype=np.float16)
+    p_nan[1, 0, 2] = np.nan
+    save_safetensors(
+        {
+            "pos.rows": p_nan,
+            "neg.rows": np.zeros((3, 3, 8), dtype=np.float16),
+        },
+        str(nan_cap),
+    )
+    nan_out = tmp_path / "nan.gguf"
+    rc = cvec_cmd.main([
+        "make", str(nan_cap),
+        "--pos", "pos", "--neg", "neg",
+        "--method", "pca",
+        "--out", str(nan_out),
+    ])
+    assert rc == 1
+    assert "NaN or Inf" in capsys.readouterr().err
+    assert not nan_out.exists()
+
+    # 6. All selected layers zero-variance -> exit 1, nothing written.
+    zero_cap = tmp_path / "zero.safetensors"
+    same = np.ones((3, 4, 8), dtype=np.float16)
+    save_safetensors({"pos.rows": same, "neg.rows": same}, str(zero_cap))
+    zero_out = tmp_path / "zero_pca.gguf"
+    rc = cvec_cmd.main([
+        "make", str(zero_cap),
+        "--pos", "pos", "--neg", "neg",
+        "--method", "pca",
+        "--out", str(zero_out),
+    ])
+    assert rc == 1
+    assert "zero variance" in capsys.readouterr().err
+    assert not zero_out.exists()
+
+
+@f32_exact
+def test_cli_cvec_merge_weighted_policies_normalize_and_layer_count(
+    tmp_path: Path, capsys
+):
+    # Partial vectors on a 32-layer model (controlvector.layer_count = 31):
+    # a has layers {10, 12}, b has layers {12, 15}.
+    va10 = np.array([1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    va12 = np.array([0.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    vb12 = np.array([0.0, 2.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    vb15 = np.array([0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    pa = tmp_path / "a.gguf"
+    pb = tmp_path / "b.gguf"
+    save_control_vector({10: va10, 12: va12}, str(pa), base_arch="qwen3", n_layer=32)
+    save_control_vector({12: vb12, 15: vb15}, str(pb), base_arch="qwen3", n_layer=32)
+
+    # Default union, negative subtraction (a*1.0 + b*-0.5), preserves weights and layer_count=31.
+    out_union = tmp_path / "union.gguf"
+    rc = cvec_cmd.main([
+        "merge", str(pa), f"{pb}:-0.5",
+        "--out", str(out_union),
+    ])
+    assert rc == 0
+    out_txt = capsys.readouterr().out
+    assert "out_l2" in out_txt
+    info = inspect_control_vector(str(out_union))
+    assert info["layer_count"] == 31
+    assert info["model_hint"] == "qwen3"
+    assert [row["layer"] for row in info["layers"]] == [10, 12, 15]
+    cv = load_control_vector(str(out_union), base_arch="qwen3", n_layer=32, n_embd=8)
+    np.testing.assert_allclose(np.asarray(cv.layers[10]), va10, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(cv.layers[12]), va12 - 0.5 * vb12, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(cv.layers[15]), -0.5 * vb15, atol=1e-6)
+
+    # Intersect + --normalize + --layers spanning up to preserved layer_count (31).
+    out_inter = tmp_path / "inter.gguf"
+    rc = cvec_cmd.main([
+        "merge", f"{pa}:2.0", f"{pb}:0.5",
+        "--layer-policy", "intersect",
+        "--layers", "10-31",
+        "--normalize",
+        "--out", str(out_inter),
+    ])
+    assert rc == 0
+    capsys.readouterr()
+    info_i = inspect_control_vector(str(out_inter))
+    assert info_i["layer_count"] == 31
+    assert [row["layer"] for row in info_i["layers"]] == [12]
+    assert info_i["layers"][0]["norm"] == pytest.approx(1.0, abs=1e-5)
+    expected12 = 2.0 * va12.astype(np.float64) + 0.5 * vb12.astype(np.float64)
+    expected12 /= np.linalg.norm(expected12)
+    cv_i = load_control_vector(str(out_inter), base_arch="qwen3", n_layer=32, n_embd=8)
+    np.testing.assert_allclose(np.asarray(cv_i.layers[12]), expected12, atol=1e-5)
+
+
+def test_cli_cvec_merge_understated_header_and_guards(tmp_path: Path, capsys):
+    # Understated header: controlvector.layer_count = 2 even though direction.6 exists.
+    under = tmp_path / "understated.gguf"
+    w = gguf.GGUFWriter(str(under), "controlvector", use_temp_file=False)
+    w.add_string("controlvector.model_hint", "qwen3")
+    w.add_int32("controlvector.layer_count", 2)
+    w.add_tensor("direction.1", np.ones(8, dtype=np.float32))
+    w.add_tensor("direction.6", np.full(8, 2.0, dtype=np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+    other = tmp_path / "other.gguf"
+    save_control_vector(
+        {1: np.full(8, 3.0, dtype=np.float32)},
+        str(other),
+        base_arch="llama",
+        n_layer=4,
+    )
+
+    # Merging warns on disagreeing model_hint and hardens layer_count to >= max(layers)=6.
+    merged = tmp_path / "merged.gguf"
+    rc = cvec_cmd.main(["merge", str(under), str(other), "--out", str(merged)])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "different model_hint" in captured.err
+    info = inspect_control_vector(str(merged))
+    assert info["layer_count"] == 6
+    assert info["model_hint"] == "qwen3"
+    assert [row["layer"] for row in info["layers"]] == [1, 6]
+
+    # Passing --arch suppresses the model_hint disagreement warning.
+    merged_arch = tmp_path / "merged_arch.gguf"
+    rc = cvec_cmd.main([
+        "merge", str(under), str(other),
+        "--arch", "qwen35",
+        "--out", str(merged_arch),
+    ])
+    assert rc == 0
+    assert "different model_hint" not in capsys.readouterr().err
+    assert inspect_control_vector(str(merged_arch))["model_hint"] == "qwen35"
+
+    # Overwrite refusal: direct path and symlink -> exit 2, input untouched.
+    before_sha = inspect_control_vector(str(other))["sha256"]
+    rc = cvec_cmd.main(["merge", str(under), str(other), "--out", str(other)])
+    assert rc == 2
+    assert "must not overwrite" in capsys.readouterr().err
+    sym = tmp_path / "link_to_other.gguf"
+    sym.symlink_to(other)
+    rc = cvec_cmd.main(["merge", str(under), str(other), "--out", str(sym)])
+    assert rc == 2
+    assert "must not overwrite" in capsys.readouterr().err
+    assert inspect_control_vector(str(other))["sha256"] == before_sha
+
+    # Fewer than 2 inputs -> exit 2.
+    rc = cvec_cmd.main(["merge", str(other), "--out", str(tmp_path / "one.gguf")])
+    assert rc == 2
+    assert "at least 2" in capsys.readouterr().err
+
+    # Mismatched n_embd -> exit 1.
+    wide = tmp_path / "wide16.gguf"
+    save_control_vector({1: np.ones(16, dtype=np.float32)}, str(wide), base_arch="qwen3", n_layer=4)
+    rc = cvec_cmd.main(["merge", str(other), str(wide), "--out", str(tmp_path / "bad.gguf")])
+    assert rc == 1
+    assert "hidden size mismatch" in capsys.readouterr().err
+
+    # Cancellation to exact zero norm -> skipped layer warning, or exit 1 if all zero.
+    rc_all_zero = cvec_cmd.main([
+        "merge", f"{other}:1.0", f"{other}:-1.0",
+        "--out", str(tmp_path / "cancelled.gguf"),
+    ])
+    assert rc_all_zero == 1
+    assert "zero norm" in capsys.readouterr().err
+    assert not (tmp_path / "cancelled.gguf").exists()
+
+    # Partial cancellation: layer 1 cancels (3 - 3 = 0), layer 6 survives.
+    partial_cancel = tmp_path / "partial_cancel.gguf"
+    rc_part = cvec_cmd.main([
+        "merge", f"{under}:3.0", f"{other}:-1.0",
+        "--arch", "qwen3",
+        "--out", str(partial_cancel),
+    ])
+    assert rc_part == 0
+    cap_part = capsys.readouterr()
+    assert "zero norm" in cap_part.err
+    assert "(skipped)" in cap_part.out
+    assert [r["layer"] for r in inspect_control_vector(str(partial_cancel))["layers"]] == [6]
+
+    # Overflow weights: 1e200 (non-finite float64 norm) and 1e40 (float32 overflow) -> exit 1.
+    for bad_w, tag, expected_err in (
+        ("1e200", "ovf64", "non-finite"),
+        ("1e40", "ovf32", "overflows float32"),
+    ):
+        ovf_out = tmp_path / f"{tag}.gguf"
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            rc_ovf = cvec_cmd.main([
+                "merge", f"{other}:{bad_w}", f"{other}:{bad_w}",
+                "--out", str(ovf_out),
+            ])
+        assert rc_ovf == 1
+        assert expected_err in capsys.readouterr().err
+        assert not any(issubclass(w.category, RuntimeWarning) for w in caught)
+        assert not ovf_out.exists()
+
+    # Float32 underflow weight (1e-50): all underflow -> exit 1, nothing written.
+    uf_all_out = tmp_path / "uf_all.gguf"
+    rc_uf_all = cvec_cmd.main([
+        "merge", f"{other}:1e-50", f"{other}:1e-50",
+        "--out", str(uf_all_out),
+    ])
+    assert rc_uf_all == 1
+    assert "zero norm" in capsys.readouterr().err
+    assert not uf_all_out.exists()
+
+    # Float32 underflow on one layer only -> underflowing layer skipped, surviving layer kept.
+    big_other = tmp_path / "big_other.gguf"
+    save_control_vector(
+        {
+            1: np.ones(8, dtype=np.float32),
+            6: np.full(8, 1e20, dtype=np.float32),
+        },
+        str(big_other),
+        base_arch="qwen3",
+        n_layer=8,
+    )
+    uf_part_out = tmp_path / "uf_part.gguf"
+    rc_uf_part = cvec_cmd.main([
+        "merge", f"{other}:1e-50", f"{big_other}:1e-50",
+        "--arch", "qwen3",
+        "--out", str(uf_part_out),
+    ])
+    assert rc_uf_part == 0
+    cap_uf = capsys.readouterr()
+    assert "zero norm" in cap_uf.err
+    assert "(skipped)" in cap_uf.out
+    assert [r["layer"] for r in inspect_control_vector(str(uf_part_out))["layers"]] == [6]
+
+    # Disjoint layer sets under --layer-policy intersect -> exit 1, nothing written.
+    disjoint_a = tmp_path / "disjoint_a.gguf"
+    disjoint_b = tmp_path / "disjoint_b.gguf"
+    save_control_vector({1: np.ones(8, dtype=np.float32)}, str(disjoint_a), base_arch="qwen3", n_layer=4)
+    save_control_vector({2: np.ones(8, dtype=np.float32)}, str(disjoint_b), base_arch="qwen3", n_layer=4)
+    disjoint_out = tmp_path / "disjoint.gguf"
+    rc_disj = cvec_cmd.main([
+        "merge", str(disjoint_a), str(disjoint_b),
+        "--layer-policy", "intersect",
+        "--out", str(disjoint_out),
+    ])
+    assert rc_disj == 1
+    assert "no layers remain" in capsys.readouterr().err
+    assert not disjoint_out.exists()
+
+    # Non-existent input path -> exit 2, nothing written.
+    missing_out = tmp_path / "missing_out.gguf"
+    rc_miss = cvec_cmd.main([
+        "merge", str(other), str(tmp_path / "does_not_exist.gguf"),
+        "--out", str(missing_out),
+    ])
+    assert rc_miss == 2
+    assert "not found" in capsys.readouterr().err
+    assert not missing_out.exists()

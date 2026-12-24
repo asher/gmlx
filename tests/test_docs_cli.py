@@ -85,9 +85,6 @@ def _entry(verb):
     if verb == "capture":
         from gmlx.commands.capture import cmd_capture
         return cmd_capture, [], set()
-    if verb == "cvec":
-        from gmlx.commands.cvec import main as cmd_cvec
-        return cmd_cvec, ["make"], set()
     if verb == "doctor":
         from gmlx.commands.doctor import cmd_doctor
         return cmd_doctor, [], set()
@@ -187,6 +184,14 @@ def test_verb_flags_documented(verb, capture):
         flags = set()
         for action in HANDLERS:
             flags |= _long_options(capture(cmd_comfyui, [action]))
+    elif verb == "cvec":
+        from gmlx.commands.cvec import main as cmd_cvec
+        parser = capture(cmd_cvec, ["make"])
+        flags = _long_options(parser)
+        for act in parser._actions:
+            if isinstance(act, argparse._SubParsersAction):
+                for subp in act.choices.values():
+                    flags |= _long_options(subp)
     else:
         fn, argv, subtract = _entry(verb)
         flags = _long_options(capture(fn, argv)) - subtract

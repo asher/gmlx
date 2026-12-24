@@ -43,9 +43,9 @@ _VERB_DESC = {
     "profiles": "show per-family sampling defaults + @intents",
     "doctor": "check the runtime, config, models, and services",
     "train": "finetune a LoRA adapter on a GGUF base",
-    "rl": "RLVR, DPO, and SimPO LoRA post-training on a resident GGUF base",
+    "rl": "RLVR, DPO, and SimPO post-training on a resident GGUF base",
     "capture": "record the residual stream after each block",
-    "cvec": "build and inspect control-vector GGUFs",
+    "cvec": "build, merge, and inspect control-vector GGUFs",
     "distill": "offline distillation: gen, filter, cache, align, train, eval, census",
     "kld": "KL divergence over a text from a reference GGUF to a model",
     "image": "generate images from GGUF diffusion models",
@@ -60,7 +60,7 @@ _MODEL_POSITIONAL_VERBS = frozenset({"run", "chat", "serve", "rm", "rl", "captur
 # Verbs whose first positional is a path / remote ref (no config lookup).
 _FILE_POSITIONAL_VERBS = frozenset({"validate", "pull", "systemone"})
 _SERVICE_ACTIONS = ("install", "uninstall", "status")
-_CVEC_ACTIONS = ("make", "inspect")
+_CVEC_ACTIONS = ("make", "merge", "inspect")
 _DISTILL_ACTIONS = ("gen", "filter", "cache", "align", "train", "eval", "census")
 _IMAGE_ACTIONS = ("generate", "bench", "pack-vae")
 _VIDEO_ACTIONS = ("generate", "bench", "pull")
@@ -546,6 +546,8 @@ def _positional_candidates(verb: str, after_verb: list[str]) -> list[str]:
         return [] if filled else [f"{a}\tcontrol-vector action" for a in _CVEC_ACTIONS]
     if verb in ("cvec make", "cvec inspect"):
         return [] if filled else ["::files"]
+    if verb == "cvec merge":
+        return ["::files"]
     if verb == "distill":
         return [] if filled else [f"{a}\tdistill action" for a in _DISTILL_ACTIONS]
     if verb == "image":
