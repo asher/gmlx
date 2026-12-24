@@ -28,7 +28,8 @@ python scripts/gate.py run      # clean uv venvs on the Mac
 git push                        # publishes branch and gate result together
 ```
 
-`run` needs `uv` on `PATH` and both Python 3.14 and 3.11 for code changes.
+`run` needs `uv` on `PATH` and both Python 3.14 and 3.11 for code changes
+(and Python 3.12 and 3.13 as well for `run --full`).
 It builds fresh `uv` venvs with the `mlx`, `mlx-kquant` and `uv` pins in
 `scripts/gate.py`, `.[all]`, and the `test` and `lint` dependency groups.
 It records `static` as a tier along with the Python, `mlx` and `mlx-kquant`
@@ -114,9 +115,9 @@ python scripts/gate.py run --full
 
 The full run takes every test, nightly ones included, on the GPU with
 coverage and then on the CPU, checks the gate scope against both reports,
-writes the test map that `scripts/affected_tests.py` reads, and runs
-`logic-3.11`. Run it before each release, and when `affected_tests.py`
-reports a test map over four weeks old.
+writes the test map that `scripts/affected_tests.py` reads, and runs the
+logic tier on Python 3.11, 3.12 and 3.13. Run it before each release, and
+when `affected_tests.py` reports a test map over four weeks old.
 
 ## The gate/gpu status
 
@@ -197,8 +198,9 @@ pack alone, counts as passed. `gate/gpu` is posted by GitHub Actions via
 
 ## Flaky tests
 
-When tests fail in the `logic` or `logic-3.11` tier, `gate.py` reruns the
-failed tests alone, serially. A test that passes on the rerun is recorded
+When tests fail in a logic tier (`logic` or `logic-3.11`, plus `logic-3.12`
+and `logic-3.13` under `run --full`), `gate.py` reruns the failed tests
+alone, serially. A test that passes on the rerun is recorded
 under `flaky` in the gate result JSON and printed in the run output, and
 the tier passes. A test that fails again fails the gate.
 

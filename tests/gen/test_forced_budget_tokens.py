@@ -247,7 +247,9 @@ def _requeue_run(model, prompt, crit, n, cut, *, lost=0):
     tg._harvest_pending(gen, st)
     delivered = []
     if cut == 0:
-        assert gen.next()[1] == []      # the prefill: no token out yet
+        # Prefill emits token 1 when alone; drop it from committed so the
+        # row retires before any delivered token reaches the client.
+        gen.next()
     while len(delivered) < cut:
         delivered += [r.token for r in gen.next()[1]]
     for _ in range(lost):

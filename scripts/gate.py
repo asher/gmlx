@@ -19,8 +19,8 @@ beside the sequential 3.14 -> 3.11 logic lane. A docs-only change runs only
 static checks and DOCS_TESTS. `run --full` runs every test, nightly ones
 too, on the GPU with coverage and then on the CPU, checks the gate set
 against both reports (`scope --check`), writes the test map that
-scripts/affected_tests.py reads, and runs the 3.11 logic tier. Either
-adds the stress tier when concurrency code changed.
+scripts/affected_tests.py reads, and runs the logic tier on Python 3.11,
+3.12 and 3.13. Either adds the stress tier when concurrency code changed.
 
 A result is a JSON blob under refs/gmlx-gate-mine/<tree>/<run>, where
 <run> is a random name for that run, so a ref never names a machine. After
@@ -81,6 +81,7 @@ KQUANT_PIN = "0.6.2"
 UV_PIN = "0.9.17"
 GATE_PYTHON = "3.14"
 LOGIC_EXTRA_PYTHON = "3.11"
+FULL_EXTRA_PYTHONS = ("3.11", "3.12", "3.13")
 LOGIC_ENV = {
     "KQUANT_FORCE_CPU": "1",
     "OMP_NUM_THREADS": "1",
@@ -481,12 +482,20 @@ def _changed_since_main() -> list[str] | None:
     return changed_paths.changed(base, "HEAD") if base else None
 
 
+def _logic_python(tier: str) -> str | None:
+    return tier.removeprefix("logic-") if tier.startswith("logic-") else None
+
+
+def _is_logic_tier(tier: str) -> bool:
+    return tier == "logic" or tier.startswith("logic-")
+
+
 def _tiers(paths: list[str] | None, *, full: bool, stress: bool | None) -> list[str]:
     def touches(prefixes):
         return paths is None or any(p == x or (x.endswith("/") and p.startswith(x)) for p in paths for x in prefixes)
     if not full and _is_docs_only(paths):
         return ["docs", "stress"] if stress else ["docs"]
-    tiers = ["gpu-full", "cpu-full", "scope", f"logic-{LOGIC_EXTRA_PYTHON}"] if full \
+    tiers = ["gpu-full", "cpu-full", "scope", *(f"logic-{v}" for v in FULL_EXTRA_PYTHONS)] if full \
         else ["gpu", "logic", f"logic-{LOGIC_EXTRA_PYTHON}"]
     if stress if stress is not None else touches(STRESS):
         tiers.append("stress")
@@ -506,12 +515,11 @@ def _parallel_plan(
     tier runs beside the sequential 3.14 -> 3.11 logic lane (disjoint test
     files, and the two logic runs stay serialized against each other). Stress
     always runs alone afterwards. Full runs stay sequential because gpu-full
-    and cpu-full overlap every test file with logic-3.11.
+    and cpu-full overlap every test file with the extra Python logic tiers.
     """
     cpus = cpus if cpus is not None else (os.cpu_count() or WORKERS)
     mem_gib = mem_gib if mem_gib is not None else _memory_gib()
-    logic_names = ("logic", f"logic-{LOGIC_EXTRA_PYTHON}")
-    logic_lane = [t for t in tiers if t in logic_names]
+    logic_lane = [t for t in tiers if _is_logic_tier(t)]
     stress_lane = [t for t in tiers if t == "stress"]
     can_parallel = (
         "gpu" in tiers
@@ -651,7 +659,7 @@ def _tier_command(
         env["COVERAGE_FILE"] = str(_state_dir() / "coverage" / ".coverage")
         return [*cmd, "--cov=gmlx", "--cov-context=test", "--cov-report="], env
     env.update(LOGIC_ENV)
-    if tier in ("logic", f"logic-{LOGIC_EXTRA_PYTHON}"):
+    if _is_logic_tier(tier):
         return [*cmd, "-m", "not nightly", *logic_set()], env
     if tier == "docs":
         return [*cmd, *docs_set()], env
@@ -731,7 +739,7 @@ def run_tier(
     if tier == "scope":
         return _check_scope(log), 0.0
     cache_dir = log.with_name(f"{log.stem}-cache")
-    if tier in ("logic", f"logic-{LOGIC_EXTRA_PYTHON}"):
+    if _is_logic_tier(tier):
         code, took, _ = _run_logic_with_rerun(
             tier, workers, log, python=python, cache_dir=cache_dir, entry_bin=entry_bin
         )
@@ -767,7 +775,7 @@ def _exec_tier(
     python: Path | None,
     entry_bin: str | None,
 ) -> tuple[int, float, list[str]]:
-    if run_tier is _DEFAULT_RUN_TIER and tier in ("logic", f"logic-{LOGIC_EXTRA_PYTHON}"):
+    if run_tier is _DEFAULT_RUN_TIER and _is_logic_tier(tier):
         cache_dir = log.with_name(f"{log.stem}-cache")
         return _run_logic_with_rerun(
             tier, workers, log, python=python, cache_dir=cache_dir, entry_bin=entry_bin
@@ -802,8 +810,10 @@ def _format_counts(counts: dict[str, int] | None) -> str:
 
 def _run_with_venvs(a, head: str, tree: str, logs: Path, tiers: list[str]) -> int:
     t_gate_start = time.monotonic()
-    need_311 = f"logic-{LOGIC_EXTRA_PYTHON}" in tiers
-    need_entry = any(t in ("logic", f"logic-{LOGIC_EXTRA_PYTHON}", "gpu-full", "cpu-full", "stress") for t in tiers)
+    extra_pythons = list(dict.fromkeys(
+        ver for t in tiers if (ver := _logic_python(t)) is not None
+    ))
+    need_entry = any(_is_logic_tier(t) or t in ("gpu-full", "cpu-full", "stress") for t in tiers)
     lanes, gpu_w, logic_w = _parallel_plan(tiers, workers=getattr(a, "workers", None))
     venvs_dir = _state_dir() / "venvs"
     venvs_dir.mkdir(parents=True, exist_ok=True)
@@ -825,9 +835,9 @@ def _run_with_venvs(a, head: str, tree: str, logs: Path, tiers: list[str]) -> in
             _log(f"guest-entry: ready in {time.monotonic() - t0:.1f}s")
             return path
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2 + len(extra_pythons)) as ex:
             f314 = ex.submit(setup_venv, GATE_PYTHON)
-            f311 = ex.submit(setup_venv, LOGIC_EXTRA_PYTHON) if need_311 else None
+            extra_futs = {ver: ex.submit(setup_venv, ver) for ver in extra_pythons}
             fentry = ex.submit(build_entry) if need_entry else None
 
             py314, probe314 = f314.result()
@@ -841,7 +851,7 @@ def _run_with_venvs(a, head: str, tree: str, logs: Path, tiers: list[str]) -> in
                     _log(slog.read_text(errors="replace"))
                     _log("static checks failed; fix them before running the test tiers.")
                     # Let background venv/entry jobs finish before tmp cleanup.
-                    for fut in (f311, fentry):
+                    for fut in (*extra_futs.values(), fentry):
                         if fut is not None:
                             try:
                                 fut.result()
@@ -853,17 +863,18 @@ def _run_with_venvs(a, head: str, tree: str, logs: Path, tiers: list[str]) -> in
                     "log": str(slog), "summary": _summary_lines(slog), "counts": None,
                 }
 
-            py311, probe311 = f311.result() if f311 is not None else (None, None)
+            extra_venvs = {ver: fut.result() for ver, fut in extra_futs.items()}
             entry_bin = fentry.result() if fentry is not None else None
 
         _log(f"python {probe314['python']['version']}: {probe314['python']['path']}")
         _log(f"mlx {probe314['mlx']['version']}: {probe314['mlx']['path']}")
         kq_info = dict(probe314["mlx_kquant"])
-        if probe311 is not None and not probe311["mlx_kquant"]["pinned"]:
-            kq_info["pinned"] = False
+        for _, probe in extra_venvs.values():
+            if not probe["mlx_kquant"]["pinned"]:
+                kq_info["pinned"] = False
         _log(f"mlx-kquant {kq_info['version']} (pinned={kq_info['pinned']}): {kq_info['path']}")
-        if probe311 is not None:
-            _log(f"python {probe311['python']['version']}: {probe311['python']['path']}")
+        for _, probe in extra_venvs.values():
+            _log(f"python {probe['python']['version']}: {probe['python']['path']}")
 
         tier_order = (["static"] if "static" in done_by_tier else []) + tiers
         if len(lanes) > 1:
@@ -881,8 +892,9 @@ def _run_with_venvs(a, head: str, tree: str, logs: Path, tiers: list[str]) -> in
             for tier in lane:
                 log = logs / f"{tree[:12]}-{tier}.log"
                 _log(f"{tier}: log {log}")
-                is_logic = tier in ("logic", f"logic-{LOGIC_EXTRA_PYTHON}")
-                tier_py = py311 if tier == f"logic-{LOGIC_EXTRA_PYTHON}" else py314
+                is_logic = _is_logic_tier(tier)
+                ver = _logic_python(tier)
+                tier_py = extra_venvs[ver][0] if ver is not None else py314
                 tier_w = logic_w if is_logic else gpu_w
                 code, took, flaky = _exec_tier(tier, tier_w, log, python=tier_py, entry_bin=entry_bin)
                 counts = _junit_counts(log.with_suffix(".xml")) if tier not in ("scope", "stress") else None
@@ -939,10 +951,14 @@ def _run_with_venvs(a, head: str, tree: str, logs: Path, tiers: list[str]) -> in
             "flaky": flaky_by_tier,
             "log": [line for t in done for line in [f"{t['tier']}: exit {t['exit']}", *t["summary"]]],
         }
-        if probe311 is not None:
-            result["python_311"] = probe311["python"]
-            if probe311["mlx_kquant"] != probe314["mlx_kquant"]:
-                result["mlx_kquant_311"] = probe311["mlx_kquant"]
+        for ver, (_, probe) in extra_venvs.items():
+            tag = ver.replace(".", "")
+            result[f"python_{tag}"] = probe["python"]
+            if (
+                probe["mlx_kquant"].get("version") != probe314["mlx_kquant"].get("version")
+                or probe["mlx_kquant"].get("pinned") != probe314["mlx_kquant"].get("pinned")
+            ):
+                result[f"mlx_kquant_{tag}"] = probe["mlx_kquant"]
         ref = record(result, tree)
         label = "passed" if passed else "failed"
         if passed and not kq_info.get("pinned"):
@@ -1027,7 +1043,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--workers", type=int, default=None,
                    help="pytest-xdist workers (default: sized from CPU cores and memory)")
     r.add_argument("--full", action="store_true",
-                   help="every test on the GPU with coverage, then on the CPU, the scope check, and 3.11 logic")
+                   help="every test on the GPU with coverage, then on the CPU, the scope check, and 3.11, 3.12 and 3.13 logic")
     r.add_argument("--stress", action=argparse.BooleanOptionalAction, default=None,
                    help="force the stress tier on or off (default: when concurrency paths change)")
     r.add_argument("--static", action=argparse.BooleanOptionalAction, default=True,

@@ -73,9 +73,15 @@ def _fake_probe(version: str = "3.14.5", *, pinned: bool = True, kq_ver: str | N
 
 def _stub_venvs(monkeypatch, *, pinned: bool = True):
     monkeypatch.setattr(gate, "_create_venv", lambda ver, dest, log: dest / "bin" / "python")
-    monkeypatch.setattr(gate, "_probe_env", lambda py: _fake_probe(
-        "3.11.14" if "3.11" in str(py) else "3.14.5", pinned=pinned
-    ))
+
+    def fake_probe(py):
+        s = str(py)
+        for ver, full in (("3.11", "3.11.14"), ("3.12", "3.12.11"), ("3.13", "3.13.7")):
+            if f"py{ver}" in s:
+                return _fake_probe(full, pinned=pinned)
+        return _fake_probe("3.14.5", pinned=pinned)
+
+    monkeypatch.setattr(gate, "_probe_env", fake_probe)
     monkeypatch.setattr(gate, "_build_guest_entry", lambda py, log: "/fake/gmlx-entry")
 
 
@@ -376,7 +382,9 @@ def test_tier_selection_covers_code_docs_full_and_stress():
     assert gate._tiers(["gmlx/a.py"], full=False, stress=None) == ["gpu", "logic", "logic-3.11"]
     assert gate._tiers(["docs/a.md"], full=False, stress=None) == ["docs"]
     assert gate._tiers([], full=False, stress=None) == ["gpu", "logic", "logic-3.11"]
-    assert gate._tiers([], full=True, stress=None) == ["gpu-full", "cpu-full", "scope", "logic-3.11"]
+    assert gate._tiers([], full=True, stress=None) == [
+        "gpu-full", "cpu-full", "scope", "logic-3.11", "logic-3.12", "logic-3.13"
+    ]
     assert gate._tiers(["gmlx/spinner.py"], full=True, stress=None)[-1] == "stress"
 
 
@@ -399,9 +407,10 @@ def test_parallel_plan_overlaps_gpu_and_logic_only_when_safe():
     assert lanes == [["gpu", "logic", "logic-3.11"]]
 
     lanes, _, _ = gate._parallel_plan(
-        ["gpu-full", "cpu-full", "scope", "logic-3.11"], workers=None, cpus=36, mem_gib=256
+        ["gpu-full", "cpu-full", "scope", "logic-3.11", "logic-3.12", "logic-3.13"],
+        workers=None, cpus=36, mem_gib=256
     )
-    assert lanes == [["gpu-full", "cpu-full", "scope", "logic-3.11"]]
+    assert lanes == [["gpu-full", "cpu-full", "scope", "logic-3.11", "logic-3.12", "logic-3.13"]]
 
     lanes, gpu_w, logic_w = gate._parallel_plan(
         ["gpu", "logic", "logic-3.11"], workers=11, cpus=12, mem_gib=64
@@ -657,3 +666,29 @@ def test_a_full_run_writes_the_test_map(clones, monkeypatch):
     test_map, _ = gate.affected_tests.load_map(clones[0])
     assert test_map["tests"] == ["tests/test_a.py"]
     assert test_map["files"] == {"gmlx/a.py": [0]}
+    r = next(iter(gate.results(clones[0]).values()))
+    assert r["tiers"] == [
+        "static", "gpu-full", "cpu-full", "scope", "logic-3.11", "logic-3.12", "logic-3.13"
+    ]
+    assert r["python"]["version"] == "3.14.5"
+    assert r["python_311"]["version"] == "3.11.14"
+    assert r["python_312"]["version"] == "3.12.11"
+    assert r["python_313"]["version"] == "3.13.7"
+
+
+def test_full_run_executes_each_extra_python_with_its_own_venv(clones, monkeypatch):
+    seen_py: dict[str, str] = {}
+
+    def fake_exec(tier, workers, log, *, python, entry_bin):
+        seen_py[tier] = str(python)
+        return 0, 1.0, []
+
+    _stub_venvs(monkeypatch)
+    monkeypatch.setattr(gate, "_run_static", lambda log, python=None: (0, 0.5))
+    monkeypatch.setattr(gate, "_exec_tier", fake_exec)
+    monkeypatch.setattr(gate, "_changed_since_main", lambda: ["gmlx/a.py"])
+    assert gate.run(SimpleNamespace(workers=2, full=True, stress=None, static=True)) == 0
+    assert "py3.14" in seen_py["gpu-full"]
+    assert "py3.11" in seen_py["logic-3.11"]
+    assert "py3.12" in seen_py["logic-3.12"]
+    assert "py3.13" in seen_py["logic-3.13"]

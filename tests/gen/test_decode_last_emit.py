@@ -127,7 +127,7 @@ class Rig:
             try:
                 t = 0
                 while t < ticks and (t == 0 or gen.has_work
-                                     or any(r[0] > t for r in rows)):
+                                     or any(r[0] >= t for r in rows)):
                     due = [r for r in rows if r[0] == t]
                     if due:
                         crit = [r[3] for r in due]
@@ -149,10 +149,13 @@ class Rig:
 
 
 @contextlib.contextmanager
-def _no_skip(monkeypatch):
+def _no_skip(monkeypatch, *, no_early: bool = False):
     with monkeypatch.context() as m:
         m.setattr(ar.GenerationBatch, "_ends_on_this_emit",
                   lambda self: False)
+        if no_early:
+            m.setattr(ar.BatchGenerator, "_kq_first_now",
+                      lambda self, alone: [])
         yield
 
 
@@ -191,8 +194,9 @@ def rig(monkeypatch):
 A, B, C = [3, 9, 4, 7], [5, 6, 2], [40, 41]
 
 
-def test_a_one_token_row_makes_one_forward(rig):
-    ref, ref_ticks = rig.run([(0, A, 1, None)], skip=False)
+def test_a_one_token_row_makes_one_forward(rig, monkeypatch):
+    with _no_skip(monkeypatch, no_early=True):
+        ref, ref_ticks = rig.run([(0, A, 1, None)])
     n_ref = len(rig.calls)
     rig.calls.clear()
     got, ticks = rig.run([(0, A, 1, None)])
@@ -218,19 +222,25 @@ def test_rows_give_the_stock_tokens(rig, rows):
     assert _view(got) == _view(ref)
     for rs in got.values():
         assert rs[-1].finish_reason == "length"
-    skips = sum(1 for a, b in zip(ticks, ref_ticks) if b and not a)
+    skips = _decodes(ref_ticks) - _decodes(ticks)
     assert skips >= 1
-    assert _decodes(ticks) == _decodes(ref_ticks) - skips
 
 
 def test_a_row_that_continues_keeps_the_forward(rig):
-    """B ends on the first emit while A goes on, so that step forwards both
+    """B ends on the second emit while A goes on, so that step forwards both
     rows. A's last emit skips."""
+    _, ticks = rig.run([(0, A, 3, None), (0, B, 2, None)])
+    assert ticks[0] == []                    # prefill emits token 1
+    assert ticks[1] == [(2, 1), (2, 1)]      # prime tok2 + forward tok3
+    assert ticks[2] == []                    # A's last emit skips
+
+
+def test_a_one_token_row_leaves_at_prefill_beside_a_longer_row(rig):
+    """B finishes on the prefill emit, so tick 1 forwards only A."""
     _, ticks = rig.run([(0, A, 3, None), (0, B, 1, None)])
-    assert ticks[0] == []                    # the prefill tick
-    assert ticks[1] == [(2, 1)]
-    assert ticks[2] == [(1, 1)]
-    assert ticks[3] == []
+    assert ticks[0] == []
+    assert ticks[1] == [(1, 1), (1, 1)]
+    assert ticks[2] == []
 
 
 def test_a_speech_row_keeps_the_forward(rig, monkeypatch):
@@ -329,11 +339,12 @@ def _off_budget():
 
 
 @pytest.mark.parametrize("max_tokens", [1, 3])
-def test_a_budget_zero_thinking_off_row_skips(rig, max_tokens):
+def test_a_budget_zero_thinking_off_row_skips(rig, monkeypatch, max_tokens):
     """Thinking off as a budget of 0 forces the close from the first token.
     The row's last emit skips, and the close it forces before then lands."""
     ref_crit, _ = _off_budget()
-    ref, ref_ticks = rig.run([(0, A, max_tokens, ref_crit)], skip=False)
+    with _no_skip(monkeypatch, no_early=(max_tokens == 1)):
+        ref, ref_ticks = rig.run([(0, A, max_tokens, ref_crit)])
     crit, popped = _off_budget()
     got, ticks = rig.run([(0, A, max_tokens, crit)])
     assert popped and popped[0] == NL
@@ -378,29 +389,30 @@ class _Mx:
 
 
 def test_an_emit_failure_after_a_skip_owes_the_token(rig, monkeypatch):
-    ref, _ = rig.run([(0, A, 1, None)], skip=False)
+    ref, _ = rig.run([(0, A, 2, None)], skip=False)
     proxy = _Mx(ar.mx)
     monkeypatch.setattr(ar, "mx", proxy)
     rig.calls.clear()
     gen = rig.make()
     try:
-        rig.insert(gen, [A], 1)
-        gen.next()                            # the prefill tick
+        rig.insert(gen, [A], 2)
+        _, first = gen.next()                 # prefill emits token 1
+        assert len(first) == 1
         gb = gen._generation_batch
         proxy.armed = True
         with pytest.raises(RuntimeError, match="malloc"):
-            gen.next()
+            gen.next()                        # tick 1 primes tok2, skips tok3, fails emit
         assert gb._kq_owed is not None and gb._next_tokens is None
-        assert gb._num_tokens == [0]
+        assert gb._num_tokens == [1]
         proxy.step_async = 0
-        _, resps = gen.next()
+        _, second = gen.next()
         assert proxy.step_async == 0
         assert gb._kq_owed is None
-        assert _view({0: resps}) == _view(ref)
+        assert _view({0: first + second}) == _view(ref)
         assert not gen.has_work
     finally:
         gen.close()
-    assert len(rig.calls) == 1
+    assert len(rig.calls) == 2
 
 
 def test_a_failed_filter_after_a_skip_drops_the_rows_next_call(
@@ -421,8 +433,9 @@ def test_a_failed_filter_after_a_skip_drops_the_rows_next_call(
     monkeypatch.setattr(ar.GenerationBatch, "filter", filt)
     gen = rig.make()
     try:
-        ua, ub = rig.insert(gen, [A, B], 1)
-        gen.next()
+        ua, ub = rig.insert(gen, [A, B], 2)
+        _, first = gen.next()
+        assert len(first) == 2
         gb = gen._generation_batch
         shot["armed"] = True
         with pytest.raises(RuntimeError, match="malloc") as err:
@@ -472,17 +485,21 @@ def retire_hooks(monkeypatch):
     return seen
 
 
-def _stash_plan(prompts, mode, man):
-    def plan(t, gen):
-        if t == 1:
-            gb = gen._generation_batch
-            # uids count from 0 in insert order; the batch may reorder.
-            gb._kq_apc_retire_rows = {
-                uid: {"full_ids": list(prompts[uid]), "extra_hash": 0,
-                      "mode": mode, "manager": man, "render_ctx": None,
-                      "snap_ok": False, "gen": []}
-                for uid in gb.uids}
-    return plan
+def _stash_plan(monkeypatch, prompts, mode, man):
+    orig_gen = ar.PromptProcessingBatch.generate
+
+    def gen_with_stash(self, *a, **k):
+        gb = orig_gen(self, *a, **k)
+        # uids count from 0 in insert order; the batch may reorder.
+        gb.prompt_cache[0]._kq_apc_retire_multi = {
+            uid: {"full_ids": list(prompts[uid]), "extra_hash": 0,
+                  "mode": mode, "manager": man, "render_ctx": None,
+                  "snap_ok": False, "gen": []}
+            for uid in gb.uids}
+        return gb
+
+    monkeypatch.setattr(ar.PromptProcessingBatch, "generate", gen_with_stash)
+    return None
 
 
 @pytest.mark.parametrize("prompts", [
@@ -497,7 +514,7 @@ def test_a_ckpt_row_retires_without_its_last_token(
     rig = Rig(monkeypatch, "qwen3_next")
     man = APCManager(num_blocks=64, block_size=16)
     rows = [(0, p, 3, None) for p in prompts]
-    out, ticks = rig.run(rows, plan=_stash_plan(prompts, "ckpt", man))
+    out, ticks = rig.run(rows, plan=_stash_plan(monkeypatch, prompts, "ckpt", man))
     assert ticks[-1] == []                       # the last emit skipped
     assert (retire_hooks["extract"] > 0) == (len(prompts) > 1)
     for uid, p in enumerate(prompts):
@@ -517,7 +534,7 @@ def test_a_pooling_row_retires_exact_without_its_last_token(
     man = APCManager(num_blocks=64, block_size=16)
     prompt = list(range(1, 20))
     out, ticks = rig.run([(0, prompt, 3, None)],
-                         plan=_stash_plan([prompt], "exact", man))
+                         plan=_stash_plan(monkeypatch, [prompt], "exact", man))
     assert ticks[-1] == []
     assert retire_hooks["extract"] == 0
     gen = [r.token for r in out[0]]

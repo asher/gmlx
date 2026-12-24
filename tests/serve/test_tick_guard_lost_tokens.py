@@ -203,9 +203,14 @@ def run(make, *, plan=None, b_max=6, c_at=None, c_max=2, forcing=False,
             st = tg._state(gen)
             if st.fail_streak or st.fault_streak:
                 continue    # a failed tick can owe a token it computed
+            pending = (
+                1
+                if getattr(gen._generation_batch, "_kq_pending_inputs", None) is not None
+                else 0
+            )
             for uid, off in _offsets(gen).items():
                 n = len(out.get(uid, []))
-                gaps.setdefault(uid, set()).add(off - len(prompts[uid]) - n)
+                gaps.setdefault(uid, set()).add(off + pending - len(prompts[uid]) - n)
     finally:
         gen.close()
     return out, finishes, gaps
