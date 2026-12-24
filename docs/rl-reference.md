@@ -226,12 +226,12 @@ or `control_vectors:`. `vera` and `tinylora` need higher learning rates
 than LoRA, while `cvec` defaults to a conservative `1e-5` so sensitive
 models do not drift on the first update:
 
-| Type | Default `--rank` | Default `--learning-rate` (RLVR / DPO & SimPO) | Best for |
+| Type | Default `--rank` | Default `--learning-rate` (RLVR / DPO and SimPO) | Best for |
 |---|---|---|---|
 | `lora` (default) | `8` | `3e-5` / `1e-5` | General use. Required for `--init-adapter`, `--expert-lora`, `--rslora`, and `--lora-plus-ratio`. |
 | `vera` | `64` | `1e-2` / `1e-3` | Lower optimizer state at high rank over shared frozen bases (`--vera-d-init`, default `0.1`). |
 | `tinylora` | `2` | `3e-3` / `3e-3` | Ultra-few trainable parameters over frozen top-r SVD (`--tinylora-u`, default `1`), small rank-2 export. |
-| `cvec` | None | `1e-5` / `1e-5` | Residual steering vectors (`--cvec-layers`, default `1..n_layer-1`), exported as a tiny control-vector GGUF. |
+| `cvec` | Refused | `1e-5` / `1e-5` | Residual steering vectors (`--cvec-layers`, default `1..n_layer-1`), exported as a tiny control-vector GGUF. |
 
 Three practical notes when picking `vera`, `tinylora`, or `cvec`:
 
@@ -242,16 +242,17 @@ Three practical notes when picking `vera`, `tinylora`, or `cvec`:
 - `tinylora` perturbs the top singular directions of each weight matrix,
   so check drift with `gmlx kld` and lower `--learning-rate` if KLD
   climbs.
-- `cvec` writes one float32 vector per steered layer (block `0` is never
-  steered in llama.cpp's format) at unit scale `1.0`. Residual-stream
-  sensitivity varies widely across model families: Gemma 4 12B and Qwen3.5
-  models can drift quickly above `1e-5` to `1e-4`, while smaller Qwen3
-  models learn slowly at `1e-5`. Start from a short run and check drift
-  with `gmlx kld --control-vector`. Lower `--learning-rate` if KLD climbs
-  or replies degrade, and raise it (for example `1e-4` on Qwen3.5 or
-  `1e-3` to `3e-3` on Qwen3-0.6B) when loss or reward barely moves. Pass
-  `--cvec-layers` (for example `10-24`) to focus updates on middle and
-  late blocks, and load the result with
+- `cvec` trains one float32 vector per steered layer (block `0` is never
+  steered in llama.cpp's format) at fixed steering strength `1.0` (no
+  `--scale` flag) and exports the raw trained vectors without unit-L2
+  normalization. Residual-stream sensitivity varies widely across model
+  families: Gemma 4 12B and Qwen3.5 models can drift quickly above `1e-5`
+  to `1e-4`, while smaller Qwen3 models learn slowly at `1e-5`. Start
+  from a short run and check drift with `gmlx kld --control-vector`.
+  Lower `--learning-rate` if KLD climbs or replies degrade, and raise it
+  (for example `1e-4` on Qwen3.5 or `1e-3` to `3e-3` on Qwen3-0.6B) when
+  loss or reward barely moves. Pass `--cvec-layers` (for example `10-24`)
+  to focus updates on middle and late blocks, and load the result with
   `gmlx run --control-vector PATH[:STRENGTH]` or `gmlx serve`.
 
 VeRA example:
@@ -294,7 +295,8 @@ gmlx run Qwen3-0.6B-Q8_0.gguf --control-vector math-cvec.gguf:1.0 \
 The command above raises `--learning-rate` to `3e-3` because Qwen3-0.6B
 has low residual sensitivity. On larger or more sensitive models such as
 Gemma 4 or Qwen3.5, start at the `1e-5` default and verify drift with
-`gmlx kld --control-vector` before raising it.
+`gmlx kld --control-vector` before raising it. Long runs on Gemma 4 12B
+may need a lower rate than `1e-5`.
 
 See [Control vectors](capture.md#control-vectors) for building contrast
 vectors with `gmlx cvec make`, inspecting files with `gmlx cvec inspect`,
@@ -303,9 +305,10 @@ and serving per-request strengths.
 ## Memory preflight and tuning knobs
 
 Before training starts, `gmlx rl` estimates peak whole-machine memory
-across resident base weights, LoRA and optimizer state, any cached output
-head copy, rollout KV cache (zero in offline `--dpo-data` mode), training
-activations, and MLX's buffer cache (capped by `--cache-limit-gb`).
+across resident base weights, trainable adapter or control-vector and
+optimizer state, any cached output head copy, rollout KV cache (zero in
+offline `--dpo-data` mode), training activations, and MLX's buffer cache
+(capped by `--cache-limit-gb`).
 
 If preflight refuses to start, try these knobs in order:
 
@@ -317,7 +320,7 @@ If preflight refuses to start, try these knobs in order:
 3. Keep `--micro-batch 1` and `--grad-checkpoint` enabled. In `dpo` and
    `simpo`, each pair packs two rows (`2 x --micro-batch`).
 4. Lower `--chunk` to reduce temporary output-head logit memory.
-5. Lower `--num-layers` or narrow `--keys`.
+5. Lower `--num-layers`, narrow `--keys`, or narrow `--cvec-layers`.
 6. Set a tighter `--cache-limit-gb`.
 7. Use a smaller model or lower quant when base weights dominate.
 8. Pass `--force` only if you understand the risk. Exceeding whole-machine
@@ -340,8 +343,9 @@ checkpoint files (`last`, `last.old`, `last.tmp`, or `state.json`). Pass
 `--reward-cmd`, `--steps`,
 `--temperature`, `--dpo-beta`, `--simpo-gamma`, `--hf-source`, and core
 training and optimizer settings). A finished run cannot be extended by
-raising `--steps` on `--resume` (start a new run with `--init-adapter`
-pointing at the exported adapter). Eval files, `--reward`, `--eval-every`,
+raising `--steps` on `--resume` (for `--adapter-type lora`, start a new
+run with `--init-adapter` pointing at the exported adapter. `vera`,
+`tinylora`, and `cvec` do not support `--init-adapter`). Eval files, `--reward`, `--eval-every`,
 `--save-every`, `--grad-checkpoint`, `--chunk`, `--cache-limit-gb`,
 `--force`, `--strict-gap-guard`, `--reward-timeout`, `--adapter-out`, and
 `--export-delta-only` are not fingerprinted.
@@ -397,22 +401,25 @@ out_path, n_modules = train_rl(
 In the Python API, `RLConfig.ckpt_dir` defaults to `None` (no checkpoints
 unless set), `RLConfig.steps` defaults to `None` (`100` for rollouts, `1`
 epoch offline), `RLConfig.rank` defaults to `None` (`8` for `lora` or stacked
-`init_adapter`, `64` for `vera`, `2` for `tinylora`, unused for `cvec`, or
-inherited from in-place `init_adapter`), `RLConfig.dpo_beta` defaults to
-`None` (`0.1` for `dpo`, `2.0` for `simpo`), and `RLConfig.learning_rate`
-defaults to `None` (`3e-5` for `lora` RLVR, `1e-5` for `lora` `dpo`/`simpo`,
-`1e-2` for `vera` RLVR, `1e-3` for `vera` `dpo`/`simpo`, `3e-3` for
-`tinylora`, and `1e-5` for `cvec`). `RLConfig` fields
-that differ from CLI flags are `overlong_handling` (`--overlong`),
-`apply_chat_template=False` (`--no-chat-template`), `tis_cap=None`
-(`--tis-cap 0`), and `eval_dpo_pairs` (`--eval-dpo-data`). All prompt and
-pair arguments (`prompts`, `dpo_pairs`, `RLConfig.eval_prompts`, and
+`init_adapter`, `64` for `vera`, `2` for `tinylora`, must stay `None` for
+`cvec`, or inherited from in-place `init_adapter`), `RLConfig.dpo_beta`
+defaults to `None` (`0.1` for `dpo`, `2.0` for `simpo`), and
+`RLConfig.learning_rate` defaults to `None` (`3e-5` for `lora` RLVR,
+`1e-5` for `lora` `dpo`/`simpo`, `1e-2` for `vera` RLVR, `1e-3` for
+`vera` `dpo`/`simpo`, `3e-3` for `tinylora`, and `1e-5` for `cvec`).
+`RLConfig.cvec_layers` takes the same string spec as `--cvec-layers`
+(such as `"10-27"`). `RLConfig` fields that differ from CLI flags are
+`overlong_handling` (`--overlong`), `apply_chat_template=False`
+(`--no-chat-template`), `tis_cap=None` (`--tis-cap 0`), and
+`eval_dpo_pairs` (`--eval-dpo-data`). All prompt and pair arguments
+(`prompts`, `dpo_pairs`, `RLConfig.eval_prompts`, and
 `RLConfig.eval_dpo_pairs`) take sequences of row dicts rather than JSONL
 file paths.
 
 `train_rl()` requires `out_path` and accepts `prompts`, `dpo_pairs`,
 `reward_fn`, `config`, `should_stop`, and `log_fn` as keyword arguments,
-returning `(out_path, n_modules)`. Pass `log_fn=print` to stream step
+returning `(out_path, n_modules)` (for `adapter_type="cvec"`, `n_modules`
+is the number of exported steered layers). Pass `log_fn=print` to stream step
 logs (the default is silent). Use `train_rl_model(model, tokenizer,
 model_config, ...)` when you already hold a loaded model from
 `load_model()`. Note that `load_model()` returns
@@ -442,8 +449,9 @@ second and `model_config` third, and returns a summary `dict`.
   `--init-adapter`, `--expert-lora`, `--lora-alpha`, `--rslora`, or
   `--lora-plus-ratio`.
 - `--adapter-type cvec` trains only verified text architectures on the
-  control-vector RL allowlist (all inference control-vector families
-  except Kimi K3) and refuses LoRA-only flags (`--init-adapter`,
+  control-vector RL allowlist (all
+  [inference control-vector families](capture.md#limitations) except Kimi
+  K3) and refuses LoRA-only flags (`--init-adapter`,
   `--stack-init-adapter`, `--export-delta-only`, `--rescale-init-scale`,
   `--expert-lora`, `--expert-rank`, `--rank`, `--lora-alpha`, `--scale`,
   `--rslora`, `--lora-plus-ratio`, `--num-layers`, `--keys`,

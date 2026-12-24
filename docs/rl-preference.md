@@ -252,9 +252,12 @@ or rerun with fewer `--steps`.
 ## Where to go next
 
 - [RL reference](rl-reference.md): JSONL schemas, verifier protocols,
-  memory preflight, checkpoints, and the Python API.
+  adapter types (`lora`, `vera`, `tinylora`, `cvec`), memory preflight,
+  checkpoints, and the Python API.
 - [LoRA adapters](lora.md#use-the-adapter): serving and mixing exported
   GGUF adapters across `gmlx run`, `gmlx chat`, and `gmlx serve`.
+- [Control vectors](capture.md#control-vectors): applying, inspecting,
+  and serving exported control-vector GGUFs.
 - [CLI reference](cli.md#gmlx-rl): every `gmlx rl` flag and default.
 - [Example notebook](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb):
   end-to-end RLVR, `--init-adapter`, DPO, SimPO, and `gmlx kld`.
