@@ -1556,8 +1556,9 @@ class GenerationBatch:
         wants_lp = any(r.logprobs for r in rows)
         k = _logprobs_cap(self) if any(r.top_k > 0 for r in rows) else 0
 
-        # gmlx: from the forward to the sample, a failure leaves the KV and
-        # a grammar holding ``inputs``; a retry would feed it again.
+        # gmlx: from the forward through building the sampled outputs, a
+        # failure leaves the KV and grammar holding ``inputs``; mark broken
+        # so a retry rebuilds instead of reusing partial state.
         try:
             # gmlx: a speaking row needs the hidden state, which the fused
             # step does not give.
@@ -1579,45 +1580,45 @@ class GenerationBatch:
             lazy_proc_quiet = getattr(self, "_kq_lazy_proc_quiet", None)
             self._kq_lazy_proc_states = ()
             self._kq_lazy_proc_quiet = None
+
+            if forced and any(t is not None for t in forced):
+                force_mask = mx.array(
+                    [t is not None for t in forced], dtype=mx.bool_
+                )
+                replacements = mx.array(
+                    [t if t is not None else 0 for t in forced],
+                    dtype=sampled.dtype,
+                )
+                sampled = mx.where(force_mask, replacements, sampled)
+
+            if fused:
+                return sampled, None, None, None, None, [sampled], None, True
+
+            eval_targets = [sampled]
+            if lazy_proc_states:
+                # gmlx: keep lazy penalty counts bounded in graph depth.
+                eval_targets.extend(lazy_proc_states)
+            if wants_lp:
+                next_lps = raw[mx.arange(sampled.shape[0]), sampled]
+                eval_targets.append(next_lps)
+                next_raw = (
+                    raw
+                    if any(c is not None for c in self.thinking_budget_criteria)
+                    else None
+                )
+            else:
+                next_lps = None
+                next_raw = None
+
+            if k > 0:
+                top_idx, top_lp = top_logprobs(raw, k)
+                eval_targets.extend([top_idx, top_lp])
+            else:
+                top_idx = None
+                top_lp = None
         except BaseException as e:
             _mark_broken(e, self.uids)
             raise
-
-        if forced and any(t is not None for t in forced):
-            force_mask = mx.array(
-                [t is not None for t in forced], dtype=mx.bool_
-            )
-            replacements = mx.array(
-                [t if t is not None else 0 for t in forced],
-                dtype=sampled.dtype,
-            )
-            sampled = mx.where(force_mask, replacements, sampled)
-
-        if fused:
-            return sampled, None, None, None, None, [sampled], None, True
-
-        eval_targets = [sampled]
-        if lazy_proc_states:
-            # gmlx: keep lazy penalty counts bounded in graph depth.
-            eval_targets.extend(lazy_proc_states)
-        if wants_lp:
-            next_lps = raw[mx.arange(sampled.shape[0]), sampled]
-            eval_targets.append(next_lps)
-            next_raw = (
-                raw
-                if any(c is not None for c in self.thinking_budget_criteria)
-                else None
-            )
-        else:
-            next_lps = None
-            next_raw = None
-
-        if k > 0:
-            top_idx, top_lp = top_logprobs(raw, k)
-            eval_targets.extend([top_idx, top_lp])
-        else:
-            top_idx = None
-            top_lp = None
 
         return (
             sampled,
@@ -1647,18 +1648,22 @@ class GenerationBatch:
             lazy_proc_quiet,
             _fused,
         ) = self._run_forward(pending_inputs, pos_offset=0, forced=forced)
+        if lazy_proc_quiet is not None:
+            # gmlx: token 1 is already materialized; mirror it into
+            # token_context before async_eval so a refusal leaves state aligned.
+            try:
+                self._ensure_token_context()
+                for i, token in enumerate(pending_inputs.tolist()):
+                    if i not in lazy_proc_quiet:
+                        self.token_context[i].append(token)
+            except BaseException as e:
+                _mark_broken(e, self.uids)
+                raise
         self._next_tokens = sampled
         self._next_lps = next_lps
         self._next_top_idx = top_idx
         self._next_top_lp = top_lp
         self._next_raw = None
-        if lazy_proc_quiet is not None:
-            # gmlx: token 1 is already materialized; mirror it into
-            # token_context before async_eval so a refusal leaves state aligned.
-            self._ensure_token_context()
-            for i, token in enumerate(pending_inputs.tolist()):
-                if i not in lazy_proc_quiet:
-                    self.token_context[i].append(token)
         mx.async_eval(*eval_targets)
 
     def _step(self):
@@ -1971,8 +1976,18 @@ class GenerationBatch:
         assert getattr(self, "_kq_owed", None) is None
         # gmlx: if this batch emitted token 1 without submitting step 1,
         # prime token 2 before concatenating with a newcomer's _next_tokens.
+        # Publish lora rows and flip cb_phase to decode, since extend runs
+        # outside the _step wrappers (after prefill_arm or direct extend).
         if getattr(self, "_kq_pending_inputs", None) is not None and len(other.uids) > 0:
-            self._prime_pending()
+            _cb = sys.modules.get("gmlx.serve.cb_phase")
+            if _cb is not None and callable(getattr(_cb, "flip", None)):
+                _cb.flip("decode", getattr(self, "model", None))
+            _lr = sys.modules.get("gmlx.lora_rows")
+            if _lr is not None and callable(getattr(_lr, "published", None)):
+                with _lr.published(getattr(self, "uids", [])):
+                    self._prime_pending()
+            else:
+                self._prime_pending()
         self_was_empty = len(self.uids) == 0
         if not self_was_empty and len(other.uids) > 0:
             self._eval_pending_state()
@@ -2352,6 +2367,9 @@ class GenerationBatch:
         batch._next_top_idx = None
         batch._next_top_lp = None
         batch._next_raw = None
+        batch._kq_emit_only = False
+        batch._kq_pending_inputs = None
+        batch._kq_forced_next = None
         batch._rope_deltas = None
         batch._row_settings = None
         batch._default_row = None

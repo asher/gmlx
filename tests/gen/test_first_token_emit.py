@@ -413,3 +413,93 @@ def test_owed_fault_recovery_on_prefill_emit(monkeypatch, max_tokens):
             assert len(calls) == 1
     finally:
         gen.close()
+
+
+def test_owed_tick_zero_followed_by_arrival_under_lora_rows_and_cb_phase(monkeypatch):
+    """Tick-0 emit refusal followed by a tick-1 arrival primes token 2 inside
+    extend() with lora_rows published and cb_phase flipped to decode."""
+    import gmlx.lora_rows as lora_rows
+    import gmlx.serve.cb_phase as cb_phase
+    from gmlx.serve.row_sampling import RowSettings
+
+    make, lm, _ = _make_rig(monkeypatch)
+    proxy = _FailFirstEmit(ar.mx)
+    monkeypatch.setattr(ar, "mx", proxy)
+
+    seen_published: list[list[int]] = []
+    seen_flips: list[str] = []
+
+    @contextlib.contextmanager
+    def spy_published(uids):
+        seen_published.append(list(uids))
+        yield
+
+    monkeypatch.setattr(lora_rows, "published", spy_published)
+    monkeypatch.setattr(cb_phase, "flip", lambda phase, model=None: seen_flips.append(phase))
+
+    gen = make()
+    try:
+        (ua,) = gen.insert(
+            [A],
+            3,
+            prompt_kwargs=[{"inputs_embeds": lm.input_embeds(mx.array([A]))}],
+            row_settings=[RowSettings(logprobs=True, top_k=3)],
+        )
+        proxy.armed = True
+        with pytest.raises(RuntimeError, match="malloc"):
+            gen.next()
+        assert gen._generation_batch._kq_owed is not None
+        assert gen._generation_batch._kq_pending_inputs is not None
+
+        # Newcomer arrives before tick 1: tick 1 replays owed tok1_A, then
+        # prefill_arm extends gb with row B, calling _prime_pending inside extend().
+        (ub,) = gen.insert(
+            [B],
+            2,
+            prompt_kwargs=[{"inputs_embeds": lm.input_embeds(mx.array([B]))}],
+            row_settings=[RowSettings(logprobs=True, top_k=3)],
+        )
+        seen_published.clear()
+        seen_flips.clear()
+        _, tick1 = gen.next()
+        assert [r.uid for r in tick1] == [ua]
+        assert seen_published == [[ua]]
+        assert "decode" in seen_flips
+
+        out = {ua: list(tick1)}
+        while gen.has_work:
+            _, resps = gen.next()
+            for r in resps:
+                out.setdefault(r.uid, []).append(r)
+        assert len(out[ua]) == 3 and len(out[ub]) == 2
+    finally:
+        gen.close()
+
+
+def test_post_forward_failure_in_prime_pending_marks_batch_broken(monkeypatch):
+    """A failure in top_logprobs after _forward_and_sample inside _prime_pending
+    still calls _mark_broken so tick_guard rebuilds instead of crashing on None."""
+    from gmlx.serve.row_sampling import RowSettings
+
+    make, lm, _ = _make_rig(monkeypatch)
+    gen = make()
+    try:
+        (ua,) = gen.insert(
+            [A],
+            3,
+            prompt_kwargs=[{"inputs_embeds": lm.input_embeds(mx.array([A]))}],
+            row_settings=[RowSettings(logprobs=True, top_k=3)],
+        )
+        _, first = gen.next()
+        assert len(first) == 1
+        assert gen._generation_batch._kq_pending_inputs is not None
+
+        def boom(*a, **k):
+            raise RuntimeError(MEM)
+
+        monkeypatch.setattr(ar, "top_logprobs", boom)
+        with pytest.raises(RuntimeError, match="malloc") as err:
+            gen.next()
+        assert getattr(err.value, "_kq_broken", None) == [ua]
+    finally:
+        gen.close()

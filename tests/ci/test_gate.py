@@ -77,7 +77,7 @@ def _stub_venvs(monkeypatch, *, pinned: bool = True):
     def fake_probe(py):
         s = str(py)
         for ver, full in (("3.11", "3.11.14"), ("3.12", "3.12.11"), ("3.13", "3.13.7")):
-            if ver in s:
+            if f"py{ver}" in s:
                 return _fake_probe(full, pinned=pinned)
         return _fake_probe("3.14.5", pinned=pinned)
 

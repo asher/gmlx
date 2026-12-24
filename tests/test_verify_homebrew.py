@@ -112,3 +112,25 @@ def test_revert_tap_commit_reverts_only_matching_head(tmp_path):
     # Matching commit reverts cleanly.
     vh.revert_tap_commit(tap, bad)
     assert (tap / "gmlx.rb").read_text() == "v1\n"
+
+    # Dirty checkout refuses to revert.
+    (tap / "gmlx.rb").write_text("dirty\n")
+    with pytest.raises(RuntimeError, match="uncommitted changes"):
+        vh.revert_tap_commit(tap, bad)
+
+
+def test_parse_formula_rejects_empty_resources_and_cli_rejects_half_revert():
+    text = (
+        'class Gmlx < Formula\n'
+        '  url "https://files/gmlx-0.5.14.tar.gz"\n'
+        '  sha256 "' + "a" * 64 + '"\n'
+        '  depends_on "python@3.13"\n'
+        'end\n'
+    )
+    with pytest.raises(ValueError, match="no resource blocks"):
+        vh.parse_formula(text)
+
+    with pytest.raises(SystemExit):
+        vh.main(["--version", "0.5.14", "--tap-dir", "/tmp/tap"])
+    with pytest.raises(SystemExit):
+        vh.main(["--version", "0.5.14", "--push-revert"])

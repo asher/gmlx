@@ -33,9 +33,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 EXTRAS = "all,video"
 
-_URL_RE = re.compile(r'^\s{2}url\s+"([^"]+)"', re.M)
-_SHA_RE = re.compile(r'^\s{2}sha256\s+"([0-9a-f]{64})"', re.M)
-_PY_RE = re.compile(r'^\s{2}depends_on\s+"python@([0-9]+\.[0-9]+)"', re.M)
+_URL_RE = re.compile(r'^  url\s+"([^"]+)"', re.M)
+_SHA_RE = re.compile(r'^  sha256\s+"([0-9a-f]{64})"', re.M)
+_PY_RE = re.compile(r'^  depends_on\s+"python@([0-9]+\.[0-9]+)"', re.M)
 _RES_RE = re.compile(
     r'resource\s+"([^"]+)"\s+do\s+'
     r'url\s+"([^"]+)"\s+'
@@ -81,6 +81,8 @@ def parse_formula(text: str) -> FormulaSpec:
         FormulaAsset(m.group(1), m.group(2), m.group(3))
         for m in _RES_RE.finditer(text)
     )
+    if not resources:
+        raise ValueError("formula has no resource blocks")
     return FormulaSpec(source=source, python_version=m_py.group(1), resources=resources)
 
 
@@ -154,17 +156,21 @@ def verify_isolated_install(
     gmlx_bin = venv / "bin" / "gmlx"
     build_dir = _unpack_sdist(sdist, tmp_dir / "src")
 
-    # Isolated environment: never leak live XDG, ComfyUI or PYTHONPATH paths.
+    # Isolated environment: never leak live XDG, ComfyUI, pip, uv or PYTHONPATH paths.
     clean_env = {
         k: v
         for k, v in os.environ.items()
         if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")
+        and not k.startswith(("PIP_", "UV_", "XDG_"))
     }
     clean_env["XDG_DATA_HOME"] = str(tmp_dir / "xdg")
+    clean_env["XDG_CONFIG_HOME"] = str(tmp_dir / "xdg-config")
+    clean_env["XDG_CACHE_HOME"] = str(tmp_dir / "xdg-cache")
     clean_env["GMLX_COMFY_SETTINGS"] = str(tmp_dir / "comfyui.json")
 
     subprocess.run(
         [uv, "venv", str(venv), "--python", spec.python_version, "--seed"],
+        cwd=tmp_dir,
         env=clean_env,
         check=True,
     )
@@ -175,16 +181,18 @@ def verify_isolated_install(
         f"--find-links={dist_dir}",
         "--no-build-isolation",
     ]
-    subprocess.run([*pip, *offline, "setuptools"], env=clean_env, check=True)
+    subprocess.run([*pip, *offline, "setuptools"], cwd=tmp_dir, env=clean_env, check=True)
     subprocess.run(
         [*pip, *offline, f"{build_dir}[{EXTRAS}]"],
+        cwd=tmp_dir,
         env=clean_env,
         check=True,
     )
-    subprocess.run([*pip, "check"], env=clean_env, check=True)
+    subprocess.run([*pip, "check"], cwd=tmp_dir, env=clean_env, check=True)
 
     ver_out = subprocess.run(
         [str(gmlx_bin), "--version"],
+        cwd=tmp_dir,
         env=clean_env,
         capture_output=True,
         text=True,
@@ -205,17 +213,25 @@ def verify_isolated_install(
     comfy = tmp_dir / "ComfyUI"
     (comfy / "custom_nodes").mkdir(parents=True)
     (comfy / "main.py").write_text("")
-    status_raw = subprocess.run(
+    pre_proc = subprocess.run(
         [str(gmlx_bin), "comfyui", "status", "--json"],
+        cwd=tmp_dir,
         env=clean_env,
         capture_output=True,
         text=True,
-    ).stdout
-    tested = json.loads(status_raw)["comfyui_tested"]
+    )
+    try:
+        tested = json.loads(pre_proc.stdout)["comfyui_tested"]
+    except (ValueError, KeyError) as exc:
+        raise RuntimeError(
+            f"gmlx comfyui status --json failed (rc={pre_proc.returncode}): "
+            f"stdout={pre_proc.stdout!r} stderr={pre_proc.stderr!r}"
+        ) from exc
     (comfy / "comfyui_version.py").write_text(f'__version__ = "{tested}"\n')
 
     subprocess.run(
         [str(gmlx_bin), "comfyui", "install", "--comfyui-dir", str(comfy)],
+        cwd=tmp_dir,
         env=clean_env,
         check=True,
     )
@@ -225,35 +241,63 @@ def verify_isolated_install(
     if not (pack / "example_workflows" / "z-image-turbo-t2i.json").is_file():
         raise RuntimeError(f"ComfyUI example workflow missing under {pack}")
 
-    post = json.loads(
-        subprocess.run(
-            [str(gmlx_bin), "comfyui", "status", "--json"],
-            env=clean_env,
-            capture_output=True,
-            text=True,
-        ).stdout
+    post_proc = subprocess.run(
+        [str(gmlx_bin), "comfyui", "status", "--json"],
+        cwd=tmp_dir,
+        env=clean_env,
+        capture_output=True,
+        text=True,
     )
+    try:
+        post = json.loads(post_proc.stdout)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"gmlx comfyui status --json after install failed (rc={post_proc.returncode}): "
+            f"stdout={post_proc.stdout!r} stderr={post_proc.stderr!r}"
+        ) from exc
     if post.get("copy") != "current" or post.get("problems"):
         raise RuntimeError(f"unexpected ComfyUI status after install: {post}")
 
-    subprocess.run([str(gmlx_bin), "comfyui", "uninstall"], env=clean_env, check=True)
+    subprocess.run(
+        [str(gmlx_bin), "comfyui", "uninstall"],
+        cwd=tmp_dir,
+        env=clean_env,
+        check=True,
+    )
     if pack.exists():
         raise RuntimeError(f"ComfyUI node pack still present after uninstall: {pack}")
 
 
 def revert_tap_commit(tap_dir: Path, commit: str, *, push: bool = False) -> None:
-    """Revert ``commit`` in ``tap_dir`` when ``origin/main`` is still at it."""
+    """Revert ``commit`` in ``tap_dir`` when clean and both HEAD and origin/main match."""
+    dirty = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=tap_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    if dirty:
+        raise RuntimeError(f"tap checkout {tap_dir} has uncommitted changes; refusing to revert")
     subprocess.run(["git", "fetch", "origin", "main"], cwd=tap_dir, check=True)
-    head = subprocess.run(
+    local_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=tap_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    remote_head = subprocess.run(
         ["git", "rev-parse", "origin/main"],
         cwd=tap_dir,
         capture_output=True,
         text=True,
         check=True,
     ).stdout.strip()
-    if head != commit:
+    if local_head != commit or remote_head != commit:
         raise RuntimeError(
-            f"tap origin/main is at {head}, not {commit}; refusing to revert"
+            f"tap HEAD ({local_head}) or origin/main ({remote_head}) does not match "
+            f"{commit}; refusing to revert"
         )
     subprocess.run(["git", "revert", "--no-edit", commit], cwd=tap_dir, check=True)
     if push:
@@ -295,6 +339,10 @@ def main(argv: list[str] | None = None) -> int:
         help="push the revert commit to origin/main when --tap-dir reverts",
     )
     a = ap.parse_args(argv)
+    if bool(a.tap_dir) != bool(a.commit):
+        ap.error("--tap-dir and --commit must be passed together")
+    if a.push_revert and not a.tap_dir:
+        ap.error("--push-revert requires --tap-dir and --commit")
 
     with tempfile.TemporaryDirectory(prefix="gmlx-brew-verify-") as tmp:
         tmp_path = Path(tmp)

@@ -515,7 +515,7 @@ def _parallel_plan(
     tier runs beside the sequential 3.14 -> 3.11 logic lane (disjoint test
     files, and the two logic runs stay serialized against each other). Stress
     always runs alone afterwards. Full runs stay sequential because gpu-full
-    and cpu-full overlap every test file with logic-3.11.
+    and cpu-full overlap every test file with the extra Python logic tiers.
     """
     cpus = cpus if cpus is not None else (os.cpu_count() or WORKERS)
     mem_gib = mem_gib if mem_gib is not None else _memory_gib()
@@ -954,7 +954,10 @@ def _run_with_venvs(a, head: str, tree: str, logs: Path, tiers: list[str]) -> in
         for ver, (_, probe) in extra_venvs.items():
             tag = ver.replace(".", "")
             result[f"python_{tag}"] = probe["python"]
-            if probe["mlx_kquant"] != probe314["mlx_kquant"]:
+            if (
+                probe["mlx_kquant"].get("version") != probe314["mlx_kquant"].get("version")
+                or probe["mlx_kquant"].get("pinned") != probe314["mlx_kquant"].get("pinned")
+            ):
                 result[f"mlx_kquant_{tag}"] = probe["mlx_kquant"]
         ref = record(result, tree)
         label = "passed" if passed else "failed"
