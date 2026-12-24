@@ -15,7 +15,6 @@ import mlx.core as mx
 import mlx_kquant as kq
 import numpy as np
 import pytest
-from f32_exact import f32_exact
 from mlx.utils import tree_flatten
 from video_fixtures import (FASTH3_FV_GEOMETRY, FIXTURES, H3_IDENTITY_FASTH3,
                             fasth3_view, load_json)
@@ -387,7 +386,6 @@ def test_the_pin_hook_reads_back_and_replays_the_routing(monkeypatch):
 
 
 @nax_only
-@f32_exact
 def test_the_hook_keeps_the_shipped_bits_with_float32_scores(monkeypatch):
     """On a GPU that multiplies float32 at TF32, mlx-kquant scores the
     routing on split operands: qh @ kh.T + (qh @ kl.T + ql @ kh.T), k
@@ -396,7 +394,8 @@ def test_the_hook_keeps_the_shipped_bits_with_float32_scores(monkeypatch):
     with the direct product."""
     if f32_products_exact():
         pytest.skip("this GPU multiplies float32 at float32")
-    lay = _layout(*_CLIP, text=8)
+    # 19 tiles (3 dense + 16 video), past MLX 0.33's 16-row TF32 threshold.
+    lay = _layout(512, 256, 22, text=8)
     geom = vsa.geometry(vsa.segments(lay, hf.CONSTANTS.values["patch_size"]))
     q, k, v, gate = (mx.random.normal((lay.rows, 2, 128),
                                       key=mx.random.key(i)).astype(

@@ -39,9 +39,9 @@ def _attention(copy: str):
     return attn
 
 
-@f32_exact
 @pytest.mark.parametrize("rows", [2, 3, 4])
 @pytest.mark.parametrize("copy", ["lm", "vlm"])
+@f32_exact
 def test_each_row_of_a_left_padded_batch_attends_on_its_own_mask(copy, rows):
     attn = _attention(copy)
     n = 6
