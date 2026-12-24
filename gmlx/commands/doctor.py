@@ -168,7 +168,8 @@ def check_models(cfg, *, deep: bool = False) -> dict:
     misses: list[str] = []
     entries = [(mid, (("path", m.path), ("mmproj", m.mmproj),
                       ("draft", m.draft_gguf),
-                      *(("adapter", a) for a in m.adapter_paths())))
+                      *(("adapter", a) for a in m.adapter_paths()),
+                      *(("control vector", c) for c in m.cvec_paths())))
                for mid, m in cfg.models.items()]
     entries += [(iid, _image_files(cfg, m))
                 for iid, m in cfg.image_models.items()]

@@ -1,24 +1,27 @@
 # Activation capture and steering
 
 `gmlx capture` records internal activations from a GGUF model as it reads
-sets of prompts. Pair it with `gmlx kld` and GGUF LoRA adapters to locate
-where a concept or behavior separates across layers, fit low-rank weight
-edits directly from quantized activations without backpropagation, and check
-how much an edit shifts the base model's next-token distribution on held-out
-text.
+sets of prompts. Pair it with `gmlx cvec`, `gmlx kld` and GGUF LoRA adapters
+to locate where a concept or behavior separates across layers, build
+llama.cpp-compatible control vectors, fit low-rank weight edits directly
+from quantized activations without backpropagation, and check how much an
+edit shifts the base model's next-token distribution on held-out text.
 
 ```sh
 gmlx capture model.gguf --prompts pos=pos.jsonl --prompts neg=neg.jsonl \
     --rows pos,neg --no-think --out capture.safetensors
 ```
 
-All three tools load the GGUF directly, including MoE models whose experts
-stream from disk (`--stream-experts` and `--stream-cpu`).
+`gmlx capture`, `gmlx kld` and inference load the GGUF directly, including
+MoE models whose experts stream from disk (`--stream-experts` and
+`--stream-cpu`). `gmlx cvec` works offline on the capture and vector files
+without loading a base model.
 
 - [Choose what to capture](#choose-what-to-capture)
 - [Linear probes on the residual stream](#linear-probes-on-the-residual-stream)
 - [Closed-form LoRA editing](#closed-form-lora-editing)
 - [Routed experts on MoE models](#routed-experts-on-moe-models)
+- [Control vectors](#control-vectors)
 - [Measure drift with gmlx kld](#measure-drift-with-gmlx-kld)
 - [Example notebooks](#example-notebooks)
 - [Limitations](#limitations)
@@ -304,23 +307,103 @@ expert ids automatically, and unmapped expert stacks are never wired into
 GPU memory. See [Models larger than memory](streaming.md) for how expert
 streaming chooses its placement.
 
+## Control vectors
+
+A control vector adds a small learned or captured direction to the residual
+stream after chosen decoder blocks, compatible with llama.cpp's
+`controlvector` GGUF format. To build and apply one end to end:
+
+1. Capture positive and negative prompt sets (`--rows` is not needed for mean
+   differences):
+
+```sh
+gmlx capture model.gguf --prompts pos=pos.jsonl --prompts neg=neg.jsonl \
+    --no-think --out capture.safetensors
+```
+
+2. Build a vector and check each layer's original difference norm (`raw_l2`):
+
+```sh
+gmlx cvec make capture.safetensors --pos pos --neg neg --out mood.gguf
+```
+
+Capture row `L` maps directly to `direction.L` for 0-based block indices `1`
+through `n_layer - 1` (block 0 is never steered in llama.cpp's format). By
+default each layer vector is scaled to unit L2 length 1.0, matching
+`llama-cvector-generator`. Early layers often have a much smaller `raw_l2`
+than middle and late layers, so scaling every layer to length 1 amplifies
+early noise unless you narrow `--layers` to blocks with strong separation.
+Re-run with `--layers` once you pick a range, or pass `--no-normalize` to
+keep raw differences:
+
+```sh
+gmlx cvec make capture.safetensors --pos pos --neg neg --layers 10-20 --out mood.gguf
+gmlx cvec inspect mood.gguf
+gmlx validate mood.gguf
+```
+
+3. Score drift with `gmlx kld` (see below), then apply one or more vectors at
+   inference, chat or serve. Repeating `--control-vector` sums vectors
+   linearly, negative strengths invert steering, and
+   `--control-vector-layer-range START END` restricts all CLI control vectors
+   to blocks `START..END`:
+
+```sh
+gmlx run model.gguf --control-vector mood.gguf:1.5 --prompt "Write a short greeting."
+gmlx run model.gguf --control-vector mood.gguf:-1.5 --control-vector-layer-range 12 18 \
+    --prompt "Write a short greeting."
+gmlx chat model.gguf --control-vector mood.gguf:1.0
+gmlx serve model.gguf --control-vector mood.gguf:1.5
+```
+
+In `gmlx chat`, `/cvec` prints the current strengths, `/cvec STRENGTH` sets
+every loaded vector to `STRENGTH`, `/cvec on` restores command-line
+strengths, and `/cvec off` sets them to 0 without reloading the model.
+
+Positional `gmlx serve` with `--control-vector` also exposes `<id>-base`
+unsteered on the same loaded model. In `gmlx.yaml`, configure
+`control_vectors:` per model entry (see
+[models.control_vectors](config.md#modelscontrol_vectors)) and override
+strengths per request (see [Adapters and control vectors](api.md#adapters)):
+
+```yaml
+models:
+  qwen3-steered:
+    path: Qwen3-4B-Q8_0.gguf
+    control_vectors:
+      - path: mood.gguf
+        strength: 0.0
+        layer_range: [10, 20]
+```
+
+```sh
+curl localhost:8080/v1/chat/completions -d '{
+  "model": "qwen3-steered",
+  "control_vectors": [{"id": "mood.gguf", "strength": 1.5}],
+  "messages": [{"role": "user", "content": "Write a short greeting."}]
+}'
+```
+
 ## Measure drift with gmlx kld
 
-Score a steering adapter against held-out text before using it so you catch
-over-steering early. `gmlx kld` loads the model once and accepts repeatable
-`--text` files (for example prose, code and chat) and one or more
-`--adapter PATH[:STRENGTH]` flags:
+Score a steering adapter or control vector against held-out text before using
+it so you catch over-steering early. `gmlx kld` loads the model once and
+accepts repeatable `--text` files (for example prose, code and chat) and one
+or more `--adapter PATH[:STRENGTH]` or `--control-vector PATH[:STRENGTH]`
+flags:
 
 ```sh
 gmlx kld model.gguf --adapter concise-think.gguf:2.0 \
     --text prose.txt --text code.txt --ctx 512 --chunks 4 --json
+gmlx kld model.gguf --control-vector mood.gguf:1.0 --control-vector mood.gguf:2.0 \
+    --control-vector-layer-range 10 20 --text prose.txt --ctx 512 --chunks 4
 ```
 
-Each `--text` file and adapter strength prints its own `mean_kld`,
-standard error and `same_top_p` (one table section per text file, or one
-JSON result record per `(text, adapter)` pair with `--json`), all in one
+Each `--text` file and adapter or control-vector strength prints its own
+`mean_kld`, standard error and `same_top_p` (one table section per text file,
+or one JSON result record per `(text, point)` pair with `--json`), all in one
 model load. Keeping KLD below roughly `0.005` to `0.01` on reference text
-preserves base fluency and knowledge while letting stronger adapters shift
+preserves base fluency and knowledge while letting stronger edits shift
 target behavior. See [gmlx kld](cli.md#gmlx-kld) for the full option list
 and parity details against `llama-perplexity`.
 
@@ -353,3 +436,16 @@ downloads required):
 - Every selected site must run exactly once on the last prefill chunk.
 - `gmlx capture` records prefill activations only. It does not capture
   token-by-token autoregressive decode traces.
+- On NemoChonk, `gmlx capture` records the unweighted float32 mean across the
+  three post-block hyper-connection streams.
+- Control-vector steering supports verified autoregressive text architectures
+  on the allowlist (Llama, Mixtral, Mistral 3, SmolLM3, Qwen2, Qwen3, Qwen3.5,
+  Qwen3-Next, Phi-3, Gemma 1 to 4, GLM-4, DeepSeek-V3, gpt-oss, Granite 3,
+  Granite 4, Granite Switch, Muse Glimmer, and Kimi K3). Multi-stream
+  hyper-connection, AltUp, looped and diffusion architectures are refused
+  before load.
+- Control vectors apply to text models only (refused with `--mmproj` and on
+  speech models) and are refused on cluster-split models (`cluster:`). With
+  speculative decoding, the drafter runs unsteered while target verification
+  is steered, so output stays exact though strong steering can lower draft
+  acceptance.

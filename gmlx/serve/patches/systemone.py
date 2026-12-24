@@ -357,9 +357,9 @@ def make_systemone_endpoint(installed):
         is_d1 = _d1_target(body.get("model"), profile, cfg)
         d1_questions: list = []
         if is_d1:
-            if body.get("adapters") or body.get("lora"):
+            if body.get("adapters") or body.get("lora") or body.get("control_vectors"):
                 return fail(400, "invalid_request_error",
-                            "a d1 decision runs no adapters")
+                            "a d1 decision runs no adapters or control vectors")
             try:
                 d1_questions = d1.parse_questions(
                     body, omni=True, max_questions=limits.max_questions)

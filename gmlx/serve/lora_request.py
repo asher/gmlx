@@ -59,11 +59,11 @@ def _model_dirs() -> list:
     return list(getattr(cfg, "model_dirs", None) or ())
 
 
-def _refuse_outside_roots(aid: str) -> None:
+def _refuse_outside_roots(aid: str, *, kind: str = "adapter") -> None:
     if os.path.isabs(aid) or aid.startswith("~") or ".." in aid.split("/") \
             or "\\" in aid:
         raise AdapterRequestError(
-            f"adapter {aid!r}: an id is a configured adapter or a path inside "
+            f"{kind} {aid!r}: an id is a configured {kind} or a path inside "
             "a model folder, never an absolute path")
 
 
@@ -83,18 +83,23 @@ class _Index:
                 self.names.setdefault(name, []).append(i)
 
 
-def _match(aid: str, index: _Index, model_id: str, model_dirs) -> int:
-    """The config index ``aid`` names among the entry's adapters."""
-    _refuse_outside_roots(aid)
+def _match(aid: str, index: _Index, model_id: str, model_dirs, *,
+           kind: str = "adapter") -> int:
+    """The config index ``aid`` names among the entry's items."""
+    _refuse_outside_roots(aid, kind=kind)
     at = index.written.get(os.path.normpath(aid))
     if at is not None:
         return at
     hits = index.names.get(aid, [])
     if len(hits) > 1:
+        hint = (
+            "name it by its path in the config, or use lora with its index"
+            if kind == "adapter"
+            else "name it by its path in the config"
+        )
         raise AdapterRequestError(
-            f"adapter {aid!r} matches adapters {hits[0]} and {hits[1]} of model "
-            f"{model_id!r}; name it by its path in the config, or use lora "
-            "with its index")
+            f"{kind} {aid!r} matches {kind}s {hits[0]} and {hits[1]} of model "
+            f"{model_id!r}; {hint}")
     if hits:
         return hits[0]
     real = {os.path.realpath(ref.path): i for i, ref in enumerate(index.items)}
@@ -103,9 +108,10 @@ def _match(aid: str, index: _Index, model_id: str, model_dirs) -> int:
         cand = os.path.realpath(os.path.join(root, aid))
         if cand.startswith(root + os.sep) and cand in real:
             return real[cand]
+    article = "an" if kind[:1].lower() in "aeiou" else "a"
     raise AdapterRequestError(
-        f"adapter {aid!r} is not an adapter of model {model_id!r}; a request "
-        "sets the strength of the adapters its model entry loads (see "
+        f"{kind} {aid!r} is not {article} {kind} of model {model_id!r}; a request "
+        f"sets the strength of the {kind}s its model entry loads (see "
         "/v1/models)")
 
 
@@ -157,34 +163,80 @@ def _from_lora(value, items, model_id: str) -> dict:
     return out
 
 
+def _from_cvecs(value, items, model_id: str, model_dirs) -> dict:
+    if not isinstance(value, list):
+        raise AdapterRequestError(
+            "control_vectors must be a list of {id, strength}")
+    out: dict = {}
+    index = _Index(items)
+    for n, item in enumerate(value):
+        if isinstance(item, str):
+            item = {"id": item}
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) \
+                or not item["id"].strip():
+            raise AdapterRequestError(
+                "each control_vector is {id, strength}, with id a string")
+        unknown = set(item) - {"id", "strength"}
+        if unknown:
+            raise AdapterRequestError(
+                f"control_vector fields {sorted(unknown)} are unknown; a "
+                "control_vector is {id, strength}")
+        st = item.get("strength")
+        st = 1.0 if st is None else _strength(
+            st, f"control_vectors[{n}].strength")
+        cid = item["id"].strip()
+        i = _match(cid, index, model_id, model_dirs, kind="control vector")
+        if i in out:
+            raise AdapterRequestError(
+                f"control vector {cid!r} is listed twice")
+        out[i] = st
+    return out
+
+
 def request_lora(spec, request, *, model_dirs=None) -> RowLora:
-    """The request's scales over its entry's adapter union. Parse and match
-    only; raises :class:`AdapterRequestError` for a client error. The salt
-    is 0 for a row with every slot at 0 and None otherwise, until
-    :func:`salted` sets it on the engine. A spec whose adapter union lacks
-    one of its own adapters raises :class:`AdapterIdentityMissing`."""
+    """The request's scales over its entry's adapter and control-vector
+    unions. Parse and match only; raises :class:`AdapterRequestError` for a
+    client error. The salt is 0 for a row with every slot at 0 and None
+    otherwise, until :func:`salted` sets it on the engine. A spec whose union
+    lacks one of its own items raises :class:`AdapterIdentityMissing`."""
     from gmlx.serve.patches._common import refuse_both_spellings
 
     adapters = _present(request, "adapters")
     lora = _present(request, "lora")
+    cvecs = _present(request, "control_vectors")
     refuse_both_spellings({k for k, v in (("adapters", adapters), ("lora", lora))
                            if v is not None}, "adapters", "lora")
     model_id = getattr(spec, "id", "") if spec is not None else ""
     items = tuple(getattr(spec, "adapter_list", ()) or ()) if spec is not None else ()
     union = tuple(getattr(spec, "adapters", ()) or ()) if spec is not None else ()
     slots = tuple(getattr(spec, "adapter_slots", ()) or ()) if spec is not None else ()
-    if not items:
-        if (adapters is not None and adapters != []) or (lora is not None and lora != []):
-            if not isinstance(adapters if adapters is not None else lora, list):
-                raise AdapterRequestError(
-                    "adapters must be a list of {id, strength}" if adapters is not None
-                    else "lora must be a list of {id, scale}")
+    cvec_items = tuple(getattr(spec, "cvec_list", ()) or ()) if spec is not None else ()
+    cvec_union = tuple(getattr(spec, "control_vectors", ()) or ()) if spec is not None else ()
+    cvec_slots = tuple(getattr(spec, "cvec_slots", ()) or ()) if spec is not None else ()
+
+    if not items and ((adapters is not None and adapters != [])
+                      or (lora is not None and lora != [])):
+        if not isinstance(adapters if adapters is not None else lora, list):
             raise AdapterRequestError(
-                f"model {model_id!r} loads no adapters; adapters and lora apply "
-                "only to a model entry with adapters")
-        scales = (0.0,) * len(union)
-        return RowLora(scales, np.zeros((len(scales),), np.float32), 0, model_id)
-    if len(slots) != len(items):
+                "adapters must be a list of {id, strength}" if adapters is not None
+                else "lora must be a list of {id, scale}")
+        raise AdapterRequestError(
+            f"model {model_id!r} loads no adapters; adapters and lora apply "
+            "only to a model entry with adapters")
+    if not cvec_items and cvecs is not None and cvecs != []:
+        if not isinstance(cvecs, list):
+            raise AdapterRequestError(
+                "control_vectors must be a list of {id, strength}")
+        raise AdapterRequestError(
+            f"model {model_id!r} loads no control vectors; control_vectors "
+            "applies only to a model entry with control_vectors")
+
+    if not items and not cvec_items:
+        total = len(union) + len(cvec_union)
+        scales = (0.0,) * total
+        return RowLora(scales, np.zeros((total,), np.float32), 0, model_id)
+
+    if items and len(slots) != len(items):
         effective = getattr(spec, "effective_adapters", None)
         if callable(effective):
             union = tuple(effective())
@@ -194,17 +246,43 @@ def request_lora(spec, request, *, model_dirs=None) -> RowLora:
                     f"model {model_id!r}: adapter {ref.path!r} is not in its "
                     "adapter union; this is a gmlx defect")
         slots = tuple(union.index(ref.path) for ref in items)
-    by_index = {i: ref.strength for i, ref in enumerate(items)}
-    if adapters is not None:
-        dirs = _model_dirs() if model_dirs is None else model_dirs
-        by_index.update(_from_adapters(adapters, items, model_id, dirs))
-    elif lora is not None:
-        got = _from_lora(lora, items, model_id)
-        if got:
-            by_index = {i: got.get(i, 0.0) for i in range(len(items))}
-    vals = [0.0] * len(union)
-    for i, st in by_index.items():
-        vals[slots[i]] = float(st)
+
+    if cvec_items and len(cvec_slots) != len(cvec_items):
+        effective_cv = getattr(spec, "effective_control_vectors", None)
+        if callable(effective_cv):
+            cvec_union = tuple(effective_cv())
+        for ref in cvec_items:
+            key = (ref.path, getattr(ref, "layer_range", None))
+            if key not in cvec_union:
+                raise AdapterIdentityMissing(
+                    f"model {model_id!r}: control vector {ref.path!r} is not "
+                    "in its control-vector union; this is a gmlx defect")
+        cvec_slots = tuple(
+            cvec_union.index((ref.path, getattr(ref, "layer_range", None)))
+            for ref in cvec_items
+        )
+
+    vals = [0.0] * (len(union) + len(cvec_union))
+    if items:
+        by_index = {i: ref.strength for i, ref in enumerate(items)}
+        if adapters is not None:
+            dirs = _model_dirs() if model_dirs is None else model_dirs
+            by_index.update(_from_adapters(adapters, items, model_id, dirs))
+        elif lora is not None:
+            got = _from_lora(lora, items, model_id)
+            if got:
+                by_index = {i: got.get(i, 0.0) for i in range(len(items))}
+        for i, st in by_index.items():
+            vals[slots[i]] = float(st)
+    if cvec_items:
+        cv_by_index = {i: ref.strength for i, ref in enumerate(cvec_items)}
+        if cvecs is not None:
+            dirs = _model_dirs() if model_dirs is None else model_dirs
+            cv_by_index.update(_from_cvecs(cvecs, cvec_items, model_id, dirs))
+        offset = len(union)
+        for i, st in cv_by_index.items():
+            vals[offset + cvec_slots[i]] = float(st)
+
     scales = tuple(vals)
     row = np.asarray(scales, np.float32).reshape(-1)
     return RowLora(scales, row, 0 if not row.any() else None, model_id)

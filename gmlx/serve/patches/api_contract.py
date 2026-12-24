@@ -68,9 +68,9 @@ _GMLX_CONSUMED = frozenset({
     "profile", "chat_template_kwargs", "xtc_probability", "xtc_threshold",
     # z.ai / GLM API spelling of the thinking switch: {"type": "enabled"|"disabled"}
     "thinking",
-    # Per-request adapter strengths (lora_request.py): the gmlx spelling,
-    # by path or file name, and the llama-server spelling, by index.
-    "adapters", "lora",
+    # Per-request adapter and control-vector strengths (lora_request.py): the
+    # gmlx spellings, by path or file name, and llama-server's lora by index.
+    "adapters", "lora", "control_vectors",
     # the budget message, and llama-server's names for the two budget fields
     "thinking_budget_message", "reasoning_budget_tokens",
     "reasoning_budget_message",
@@ -133,7 +133,7 @@ COMPLETIONS_CONSUMED = (
 
 SYSTEMONE_CONSUMED = frozenset({
     "model", "state", "questions", "seed", "images", "profile",
-    "adapters", "lora",
+    "adapters", "lora", "control_vectors",
 }) | frozenset(JEV_EXTENSIONS) | frozenset(GMLX_EXTENSIONS)
 
 

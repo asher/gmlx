@@ -276,12 +276,15 @@ def _batched_padded_prefill(self, inputs, h, cache, position_ids):
             else:
                 current_cache.append(_extract_row_cache(cache_entry, row))
 
-        row_out = self(
-            row_inputs,
-            inputs_embeds=row_embeds,
-            cache=current_cache,
-            position_ids=row_position_ids,
-        )
+        from gmlx import lora_rows
+
+        with lora_rows.row_slice(row):
+            row_out = self(
+                row_inputs,
+                inputs_embeds=row_embeds,
+                cache=current_cache,
+                position_ids=row_position_ids,
+            )
         if pad > 0:
             row_out = _pad_row_time(row_out, pad, h.shape[1])
         row_outputs.append(row_out)

@@ -112,7 +112,8 @@ These pages are the starting points:
   Offline and online DPO and SimPO, and continuing from a `gmlx train`
   adapter with `--init-adapter`.
 - [Activation capture and steering](capture.md): Residual probing,
-  closed-form LoRA editing on dense and MoE models, and KLD drift checks.
+  llama.cpp-compatible control vectors (`gmlx cvec`), closed-form LoRA
+  editing on dense and MoE models, and KLD drift checks.
 - [Granite Switch](granite-switch.md): IBM's chat model with built-in
   safety and decision adapters, and audio through its speech companion.
 - [LFM3](lfm3.md): Liquid AI's small models that hear, see and speak, for

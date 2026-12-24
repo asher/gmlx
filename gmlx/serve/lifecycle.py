@@ -1381,13 +1381,17 @@ def _missing_start_file(args: list) -> str | None:
     None. gmlx serve refuses a missing model, --mmproj, --draft-gguf or
     --adapter file, so restart checks them before it stops the server."""
     from gmlx.commands.adapter_flag import parse_adapter
+    from gmlx.commands.cvec_flag import parse_control_vector
 
     named = [("model", args[0])] if args and not args[0].startswith("-") else []
     named += [(f"{w} file", args[j + 1]) for j, w in enumerate(args[:-1])
               if w in ("--mmproj", "--draft-gguf")]
-    # An --adapter value may end in :STRENGTH.
+    # An --adapter or --control-vector value may end in :STRENGTH.
     named += [("--adapter file", _adapter_path(parse_adapter, args[j + 1]))
               for j, w in enumerate(args[:-1]) if w == "--adapter"]
+    named += [("--control-vector file",
+               _adapter_path(parse_control_vector, args[j + 1]))
+              for j, w in enumerate(args[:-1]) if w == "--control-vector"]
     for what, value in named:
         if not os.path.exists(os.path.expanduser(value)):
             return f"{value}, the {what} this server started with, is gone"

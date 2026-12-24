@@ -2677,6 +2677,12 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
             and self.layers[0].attn_hc.wide_fused_ok(h)
         )
         n_layers = len(self.layers)
+        from gmlx.tune.capture import capture_active
+
+        if capture_active():
+            fused = False
+            wide_fused = False
+            tail = None
         self._limit_feeder_pass(tail, offset, L)
         cap_set = set(capture_layers) if capture_layers is not None else ()
         captures = {} if cap_set else None

@@ -687,9 +687,13 @@ class MuseGlimmerModel(nn.Module):
         h = self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
         h = mx.fast.rms_norm(h, None, self.args.rms_norm_eps)
 
+        from gmlx.load.cvec_runtime import cvec_active_for_model
+        from gmlx.tune.capture import capture_active
+
+        cvec_or_cap = capture_active() or cvec_active_for_model(self)
         if cache is None:
             cache = [None] * len(self.layers)
-        else:
+        elif not cvec_or_cap:
             from . import records as _mg_rec
 
             rec_out = _mg_rec.run(self, h, cache, capture_layers)
@@ -734,7 +738,7 @@ class MuseGlimmerModel(nn.Module):
         n_layers = len(self.layers)
         if n_layers == 0:
             x_norm = self.norm(h)
-        elif self.training:
+        elif self.training or cvec_or_cap:
             for idx, (layer, c) in enumerate(zip(self.layers, cache)):
                 h = layer(h, swa_mask if layer.use_sliding else fa_mask, cache=c)
                 if idx in cap_set:

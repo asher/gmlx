@@ -1864,6 +1864,9 @@ class NemochonkModel(nn.Module):
                 f"nemochonk unsupported capture_tap_mode {capture_tap_mode!r}; "
                 "expected 'block_readout' or 'wide_residual_readout'"
             )
+        from gmlx.tune.capture import active_recorder
+
+        rec = active_recorder()
         wide_tap = capture_tap_mode == "wide_residual_readout"
         captured: dict[int, mx.array] = {}
         for i, (layer, c) in enumerate(zip(self.layers, cache)):
@@ -1975,6 +1978,10 @@ class NemochonkModel(nn.Module):
                             training=tr,
                         )
                     shortcut = None
+                if rec is not None:
+                    cap_idx = layer.__dict__.get("_gmlx_capture_idx")
+                    if cap_idx is not None:
+                        rec.record(cap_idx, mx.stack(streams, axis=2))
                 if cap_set is not None and i in cap_set:
                     if wide_tap:
                         f = self.hc_head_read
@@ -1984,20 +1991,28 @@ class NemochonkModel(nn.Module):
                     else:
                         captured[i] = attn_in
             else:
-                if wide_tap and cap_set is not None and i in cap_set:
+                cap_idx = (
+                    layer.__dict__.get("_gmlx_capture_idx")
+                    if rec is not None
+                    else None
+                )
+                if (wide_tap and cap_set is not None and i in cap_set) or cap_idx is not None:
                     upd = (
                         upd1.astype(mx.float32) + upd2.astype(mx.float32)
                         if upd2 is not None
                         else upd1
                     )
                     end_streams = hc_write(streams, mix_w, write_w, upd, training=tr)
+                    if cap_idx is not None and rec is not None:
+                        rec.record(cap_idx, mx.stack(end_streams, axis=2))
                     f = self.hc_head_read
                     tap = (
                         end_streams[0] * f[0]
                         + end_streams[1] * f[1]
                         + end_streams[2] * f[2]
                     )
-                    captured[i] = tap.astype(act_dtype)
+                    if wide_tap and cap_set is not None and i in cap_set:
+                        captured[i] = tap.astype(act_dtype)
                     h_final = self.norm(tap).astype(act_dtype)
                 elif upd2 is not None:
                     h_final = hc_write2_head_norm(

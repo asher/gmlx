@@ -45,6 +45,7 @@ _VERB_DESC = {
     "train": "finetune a LoRA adapter on a GGUF base",
     "rl": "RLVR, DPO, and SimPO LoRA post-training on a resident GGUF base",
     "capture": "record the residual stream after each block",
+    "cvec": "build and inspect control-vector GGUFs",
     "distill": "offline distillation: gen, filter, cache, align, train, eval, census",
     "kld": "KL divergence over a text from a reference GGUF to a model",
     "image": "generate images from GGUF diffusion models",
@@ -59,6 +60,7 @@ _MODEL_POSITIONAL_VERBS = frozenset({"run", "chat", "serve", "rm", "rl", "captur
 # Verbs whose first positional is a path / remote ref (no config lookup).
 _FILE_POSITIONAL_VERBS = frozenset({"validate", "pull", "systemone"})
 _SERVICE_ACTIONS = ("install", "uninstall", "status")
+_CVEC_ACTIONS = ("make", "inspect")
 _DISTILL_ACTIONS = ("gen", "filter", "cache", "align", "train", "eval", "census")
 _IMAGE_ACTIONS = ("generate", "bench", "pack-vae")
 _VIDEO_ACTIONS = ("generate", "bench", "pull")
@@ -118,7 +120,7 @@ def _verb_options(verb: str) -> tuple[tuple[str, str, str], ...]:
     if verb == "service":
         verb = "serve"
     text = _capture_help(verb)
-    if verb.startswith(("distill ", "image ", "video ", "comfyui ", "cluster ")) \
+    if verb.startswith(("cvec ", "distill ", "image ", "video ", "comfyui ", "cluster ")) \
             and not text.strip():
         return ()
     out: list[list[str]] = []
@@ -540,6 +542,10 @@ def _positional_candidates(verb: str, after_verb: list[str]) -> list[str]:
         return [] if filled else _harness_candidates()
     if verb == "service":
         return [] if filled else [f"{a}\tlaunchd action" for a in _SERVICE_ACTIONS]
+    if verb == "cvec":
+        return [] if filled else [f"{a}\tcontrol-vector action" for a in _CVEC_ACTIONS]
+    if verb in ("cvec make", "cvec inspect"):
+        return [] if filled else ["::files"]
     if verb == "distill":
         return [] if filled else [f"{a}\tdistill action" for a in _DISTILL_ACTIONS]
     if verb == "image":
@@ -596,7 +602,10 @@ def _complete(argv: list[str]) -> list[str]:
     if "--" in pre[1:]:
         # After a bare --, the words belong to the client, never to gmlx.
         return ["::files"] if verb == "launch" else []
-    if verb == "distill" and len(pre) > 1 and pre[1] in _DISTILL_ACTIONS:
+    if verb == "cvec" and len(pre) > 1 and pre[1] in _CVEC_ACTIONS:
+        verb = f"cvec {pre[1]}"
+        pre = [verb, *pre[2:]]
+    elif verb == "distill" and len(pre) > 1 and pre[1] in _DISTILL_ACTIONS:
         # the action's own parser carries the flags: scrape `distill <action> --help`
         verb = f"distill {pre[1]}"
         pre = [verb, *pre[2:]]

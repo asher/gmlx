@@ -41,6 +41,7 @@ gmlx help serve       # the same as gmlx serve --help
 | Training | [`gmlx rl`](#gmlx-rl) | Train a LoRA adapter with a verifier (RLVR) or preference pairs (DPO, SimPO). |
 | Training | [`gmlx distill`](#gmlx-distill) | Distill a teacher GGUF into a student adapter offline. |
 | Training | [`gmlx capture`](#gmlx-capture) | Record the residual stream after each block over sets of prompts. |
+| Training | [`gmlx cvec`](#gmlx-cvec) | Build and inspect llama.cpp-compatible control-vector GGUFs. |
 | Training | [`gmlx kld`](#gmlx-kld) | Measure the KL divergence of a GGUF from a reference GGUF over a text. |
 
 `gmlx ls` is an alias for `gmlx list`. Sampling flags you leave unset take
@@ -166,6 +167,8 @@ the [`sampling` keys](config.md#sampling):
 | `--no-asr` | Off | Pair no speech companion. |
 | `--no-prompt-cache` | Off | Run without the in-memory [prompt cache](prompt-cache.md), which a positional GGUF has on. A config sets [`cache.enabled`](config.md#cacheenabled). |
 | `--adapter PATH[:STRENGTH]` | None | Load this GGUF LoRA adapter, for text only, at this default strength, 1 when left out. A request can set its own. Repeat the flag for more. |
+| `--control-vector PATH[:STRENGTH]` | None | Load this GGUF control vector, for text only, at this default strength, 1 when left out. A request can set its own. Repeat for more. |
+| `--control-vector-layer-range START END` | All in file | Apply `--control-vector` only to 0-based blocks START..END inclusive (`1..n_layer-1`, matching llama.cpp). |
 | `--profile NAME` | None | Apply a built-in intent such as `coding` or `reasoning-high`, resolved for the model's family. |
 | `--system-prompt STR` | None | Use this system prompt when the request has none. |
 | `--thinking-budget N` | Unlimited | Cap reasoning tokens for each request. `0` closes thinking at once, and `-1` sets no budget. |
@@ -350,8 +353,9 @@ gmlx run coder --prompt "Refactor this loop."    # a config id, with its setting
 
 The positional argument is a path, or a model id or alias from your server
 config. A config id brings its path, sampling, system prompt, template,
-adapters at their strengths, drafter and streaming settings, and flags you
-pass still win. A typed `--adapter` replaces the entry's adapters.
+adapters and control vectors at their strengths, drafter and streaming
+settings, and flags you pass still win. A typed `--adapter` replaces the
+entry's adapters, and a typed `--control-vector` replaces its control vectors.
 
 These flags control generation:
 
@@ -409,6 +413,8 @@ These flags control loading:
 | `--no-remap` | Off | Keep raw GGUF tensor names. |
 | `--no-zero-copy` | Off | Copy tensors out of the mmap instead of viewing them. |
 | `--adapter PATH[:STRENGTH]` | None | Apply this GGUF LoRA adapter at load at this strength, 1 when left out, for text only. Repeat for more adapters. |
+| `--control-vector PATH[:STRENGTH]` | None | Apply this GGUF control vector at load, for text only, at this strength (default 1, negative inverts). Repeat to sum vectors. |
+| `--control-vector-layer-range START END` | All in file | Restrict `--control-vector` to 0-based blocks START..END inclusive (`1..n_layer-1`, matching llama.cpp). |
 
 These flags control multimodal input, as [Vision and audio](vlm.md)
 describes. Under `--mmproj`, the bench and report flags and `--stream-cpu`
@@ -550,9 +556,11 @@ These flags say where the model runs:
 | `--no-family-defaults` | Off | Do not apply the family's sampling defaults on a bare path. |
 
 Slash commands in the chat change the system prompt, sampling, penalties,
-`--reasoning`, `--thinking`, `--thinking-budget` and the `--adapter`
-strength as you go, as [Use the adapter](lora.md#use-the-adapter) shows for
-`/adapter`. The other flags last for the whole chat.
+`--reasoning`, `--thinking`, `--thinking-budget`, `--adapter` and
+`--control-vector` strength as you go, as
+[Use the adapter](lora.md#use-the-adapter) shows for `/adapter` and
+[Control vectors](capture.md#control-vectors) shows for `/cvec`. The other
+flags last for the whole chat.
 
 These flags control display and sessions:
 
@@ -573,7 +581,8 @@ These [`gmlx run`](#gmlx-run) flags mean the same as they do there:
 | Generation | `--system-prompt`, `--max-tokens`, `--temp`, `--top-p`, `--top-k`, `--min-p`, `--seed`, `--stop`, `--logit-bias`, `--xtc-probability`, `--xtc-threshold` |
 | Penalties | `--repetition-penalty`, `--repetition-context-size`, `--presence-penalty`, `--frequency-penalty` |
 | Reasoning | `--reasoning`, `--thinking`, `--reasoning-effort`, `--thinking-budget`, `--thinking-start-token`, `--thinking-end-token` |
-| Loading | `--arch`, `--hf-source`, `--chat-template`, `--no-chat-template`, `--chat-template-config`, `--no-remap`, `--no-zero-copy`, `--adapter` |
+| Loading | `--arch`, `--hf-source`, `--chat-template`, `--no-chat-template`, `--chat-template-config`, `--no-remap`, `--no-zero-copy` |
+| Adapters and steering | `--adapter`, `--control-vector`, `--control-vector-layer-range` |
 | Memory | `--max-kv-size`, `--kv-bits`, `--kv-group-size`, `--kv-quant-scheme`, `--kv-tail-tokens`, `--quantized-kv-start`, `--prefill-step-size`, `--dtype` |
 | Multimodal | `--mmproj`, `--no-mmproj`, `--asr`, `--no-asr`, `--resize-shape` |
 | Speculation | `--speculative`, `--mtp`, `--no-speculative`, `--no-mtp`, `--draft-gguf`, `--native-mtp`, `--draft-block-size` |
@@ -584,9 +593,10 @@ These [`gmlx run`](#gmlx-run) flags mean the same as they do there:
 | Rope scaling | `--rope-scaling`, `--rope-scale`, `--rope-freq-base`, `--rope-freq-scale` |
 | YaRN | `--yarn-orig-ctx`, `--yarn-ext-factor`, `--yarn-attn-factor`, `--yarn-beta-slow`, `--yarn-beta-fast` |
 
-A server client refuses `--adapter`, `--mmproj`, `--no-mmproj`, `--asr`, `--no-asr`, `--chat-template`,
-`--no-chat-template`, `--chat-template-config` and the rope scaling flags,
-and ignores the other
+A server client refuses `--adapter`, `--control-vector`,
+`--control-vector-layer-range`, `--mmproj`, `--no-mmproj`, `--asr`,
+`--no-asr`, `--chat-template`, `--no-chat-template`,
+`--chat-template-config` and the rope scaling flags, and ignores the other
 loading, memory, speculation and streaming flags. A base model with no
 chat template needs `--chat-template` or `--no-chat-template`.
 
@@ -866,7 +876,10 @@ report names the architecture, the quant codecs, the total size, whether it
 fits this Mac's RAM and, for a MoE model, the streaming plan and whether
 its experts stay in memory with the memory free now. For
 [planar INT8 GGUFs](planar-int8.md), it also checks the layout metadata and
-verifies that every `I8` weight has a matching `.qscale` tensor.
+verifies that every `I8` weight has a matching `.qscale` tensor. Companion
+GGUFs (vision or audio projectors, LoRA adapters, control vectors and
+drafters) are identified by role, checked for loadable codecs, and exit 0
+when usable.
 
 ```sh
 gmlx validate ~/models/Qwen3.8-27B-UD-Q6_K.gguf
@@ -1223,9 +1236,9 @@ kept between prompts.
 
 The positional argument is a path, or a model id or alias from your server
 config. A config id brings its path, chat template, streaming settings,
-system message, thinking controls, `chat_template_kwargs` and adapters,
-and flags you pass still win. A MoE that does not fit in memory streams its
-experts, as in `gmlx run`.
+system message, thinking controls, `chat_template_kwargs`, adapters and
+control vectors, and flags you pass still win. A MoE that does not fit in
+memory streams its experts, as in `gmlx run`.
 
 `--adapter PATH[:STRENGTH]` captures the model with that GGUF LoRA adapter
 applied, at strength 1 when left out.
@@ -1255,6 +1268,8 @@ count is the GGUF's block count less its nextn layers.
 | `--chat-template STR_OR_PATH` | The GGUF's | Replace the chat template with inline Jinja or a `.jinja` or `.txt` file. |
 | `--config FILE` | The first default location | Resolve a model id against this config. |
 | `--adapter PATH[:STRENGTH]` | The entry's, else none | Capture with this GGUF LoRA adapter at this strength, 1 when left out. Repeat for more adapters. |
+| `--control-vector PATH[:STRENGTH]` | The entry's, else none | Capture with this GGUF control vector applied at this strength, 1 when left out. Repeat for more vectors. |
+| `--control-vector-layer-range START END` | All in file | Restrict `--control-vector` to 0-based blocks START..END inclusive (`1..n_layer-1`). |
 | `--json` | Off | Print one JSON line for each prompt and a last result line. |
 | `-v`, `--verbose` | Off | Print the full load diagnostics. |
 | `--stream-experts`, `--stream-cpu` | Off | Stream a model bigger than memory, as in [run](#streaming-flags). |
@@ -1292,6 +1307,7 @@ The file's metadata holds these keys, each a string:
 | `positions` | The `--positions` value |
 | `think` | `on`, `off`, `default`, or the thinking mode of a config entry |
 | `adapters` | A JSON list with the `file` name, `strength` and loaded `sha256` of each adapter, or `[]` |
+| `control_vectors` | When `--control-vector` is used, a JSON list with `file`, `strength`, `sha256` and active `layers` |
 | `sites`, `site_dtype` | With `--sites`, a JSON list of captured GGUF site names and their dtype (`F16` or `F32`) |
 | `expert_sites` | When `--sites` includes routed-expert `down_proj` sites, a JSON map from site name to expert count |
 | `gmlx_version` | The gmlx version that wrote the file |
@@ -1308,6 +1324,35 @@ prompts in each set:
 {"event": "result", "out": "capture.safetensors", "n_layer": 30, "n_embd": 576, "sets": {"harmful": 2, "harmless": 2}, "rows": ["harmless"]}
 ```
 
+## gmlx cvec
+
+`gmlx cvec` builds and inspects llama.cpp-compatible control-vector GGUF files
+without loading a base model. [Control vectors](capture.md#control-vectors)
+explains how to choose layers and apply the output.
+
+```sh
+gmlx cvec make capture.safetensors --pos pos --neg neg --layers 10-20 --out mood.gguf
+gmlx cvec inspect mood.gguf
+gmlx cvec inspect mood.gguf --json
+```
+
+`gmlx cvec make CAPTURE` computes `pos.mean - neg.mean` per layer, prints each
+layer's raw L2 norm, scales each non-zero layer to length 1.0 by default, and
+writes `direction.<L>` for 0-based blocks `L` in `1..n_layer-1`:
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `CAPTURE`, positional | Required | Safetensors file written by `gmlx capture`. |
+| `--pos SET` | Required | Positive set name (`<SET>.mean`). |
+| `--neg SET` | Required | Negative set name (`<SET>.mean`). |
+| `--out FILE` | Required | Output control-vector GGUF path. |
+| `--layers SPEC` | `1..n_layer-1` | 0-based block indices or inclusive ranges, such as `10-20` or `8,12-18`. |
+| `--arch ARCH` | From metadata | Architecture written to `controlvector.model_hint`. |
+| `--no-normalize` | Off | Keep raw differences instead of scaling each layer to L2 norm 1.0. |
+
+`gmlx cvec inspect CVEC` prints `model_hint`, `layer_count`, `n_embd`,
+`sha256`, and per-layer L2 norm, min and max (`--json` outputs JSON).
+
 ## gmlx distill
 
 `gmlx distill` trains a LoRA adapter for a small GGUF on a larger model's
@@ -1320,9 +1365,10 @@ and every action's flags are in the
 
 `gmlx kld` measures how far a GGUF's next-token distribution is from a
 reference GGUF's over a text, such as a quant against the BF16 file of the
-same model. It also measures how far LoRA adapters at given strengths move
-a model. It computes the numbers that `llama-perplexity --kl-divergence`
-reports, so the two runtimes give comparable results.
+same model. It also measures how far LoRA adapters or control vectors at
+given strengths move a model. It computes the numbers that
+`llama-perplexity --kl-divergence` reports, so the two runtimes give
+comparable results.
 
 ```sh
 gmlx kld Qwen3.5-9B-Q4_K_M.gguf --reference Qwen3.5-9B-BF16.gguf --text page.txt
@@ -1330,17 +1376,20 @@ gmlx kld Qwen3.5-9B-Q4_K_M.gguf --reference Qwen3.5-9B-BF16.gguf --text page.txt
     --ctx 512 --chunks 16 --json
 gmlx kld Qwen3.5-9B-Q4_K_M.gguf --text page.txt \
     --adapter a.gguf:0.5 --adapter a.gguf:1.5 --adapter b.gguf
+gmlx kld Qwen3.5-9B-Q4_K_M.gguf --text page.txt \
+    --control-vector mood.gguf:1.0 --control-vector mood.gguf:2.0 \
+    --control-vector-layer-range 10 20
 ```
 
-Each `--adapter PATH[:STRENGTH]` flag is one scored point: MODEL with that
-adapter at that strength, 1 when left out. The flags and `--reference`
-decide what is scored:
+Each `--adapter PATH[:STRENGTH]` or `--control-vector PATH[:STRENGTH]` flag
+is one scored point: MODEL with that adapter or vector at that strength, 1
+when left out. The flags and `--reference` decide what is scored:
 
 | Flags | Reference | Points |
 |-------|-----------|--------|
 | `--reference` | The reference GGUF | MODEL |
-| `--reference` and `--adapter` | The reference GGUF | MODEL, then MODEL with each adapter point |
-| `--adapter` | MODEL without adapters | Each adapter point |
+| `--reference` and `--adapter` or `--control-vector` | The reference GGUF | MODEL, then MODEL with each point |
+| `--adapter` or `--control-vector` | MODEL bare | Each adapter or control-vector point |
 | Neither | None | The command stops. |
 
 With `--reference`, the reference loads first, alone, and scores the text
@@ -1359,8 +1408,10 @@ stops before any load.
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `MODEL`, positional | Required | Score this GGUF, or this model id or alias from the config. |
-| `--reference FILE` | MODEL without adapters, with `--adapter` | Score MODEL against this GGUF or config id. |
+| `--reference FILE` | MODEL bare, with `--adapter` or `--control-vector` | Score MODEL against this GGUF or config id. |
 | `--adapter PATH[:STRENGTH]` | None | Score MODEL with this GGUF LoRA adapter at this strength, 1 when left out. Repeat for more points. |
+| `--control-vector PATH[:STRENGTH]` | None | Score MODEL with this GGUF control vector at this strength, 1 when left out. Repeat for more points. |
+| `--control-vector-layer-range START END` | All in file | Restrict `--control-vector` points to 0-based blocks START..END inclusive (`1..n_layer-1`). |
 | `--text FILE` | Required | Score this UTF-8 text. One trailing newline is dropped, as llama.cpp does. Repeat to score several texts in one model load. |
 | `--ctx N` | `512` | Cut the text into chunks of N tokens. |
 | `--chunks N` | Every whole chunk | Score at most N chunks. |
@@ -1378,11 +1429,11 @@ The placement flags apply to each model in turn, as the
 
 A model given as a config id loads with the placement of its config entry,
 `stream:` and the MoE settings, where you typed no placement flag. The
-command stops before any load when the entry sets `adapters` (or
-`adapter`) or `rope_scaling`, which `gmlx kld` does not apply. Pass the
-GGUF path to score the bare file, with `--adapter` for each adapter point.
-An adapter on the output head also stops the command, because the head
-runs in float32 without adapters.
+command stops before any load when the entry sets `adapters` (or `adapter`),
+`control_vectors` or `rope_scaling`, which `gmlx kld` does not apply. Pass
+the GGUF path to score the bare file, with `--adapter` or `--control-vector`
+for each point. An adapter on the output head also stops the command,
+because the head runs in float32 without adapters.
 
 The table gives two numbers for each point, each with its standard error:
 
@@ -1419,7 +1470,8 @@ for each point comes last, in the order of the table:
 | `chunk`, `chunks` | On a progress line, the chunk it scored and the chunk count. |
 | `model`, `reference` | The two GGUF paths. |
 | `text` | On a result line (and on a progress line when scoring several texts), the scored text path. |
-| `adapter`, `strength` | On a result line, the adapter path and strength of the point, or `null` for MODEL without adapters. |
+| `adapter`, `strength` | On a result line, the adapter path (`null` for MODEL bare or a control-vector point) and the point's strength (`null` for MODEL bare). |
+| `control_vector` | Present on a `--control-vector` result line: the control-vector path (with `adapter` set to `null`). |
 | `mean_kld`, `mean_kld_unc` | Mean KLD and its standard error. |
 | `same_top_p`, `same_top_p_unc` | Same top p and its standard error, as a fraction from 0 to 1. |
 | `positions`, `chunks`, `ctx` | The positions scored, the chunks and the chunk length. |
@@ -1651,7 +1703,8 @@ These verbs also use other codes:
 | `rm` | 1 when you declined or a file could not be deleted, 2 for an unknown id, a bad config, or a missing `--yes`. |
 | `ps` | 1 when the server answered with an error or is not gmlx, 3 when no server was reachable. |
 | `systemone` | 1 when the file, the request or the model was refused, or no server was reachable. |
-| `capture` | 1 when the model fails to load or the run fails, 2 when a flag, the model path, a prompt file or an adapter file is wrong. |
+| `capture` | 1 when the model fails to load or the run fails, 2 when a flag, the model path, a prompt file, an adapter or a control vector is wrong. |
+| `cvec` | 1 when reading, writing or inspecting fails or a difference is NaN, Inf or all zero, 2 when a flag, capture file, set name or `--layers` spec is wrong. |
 | `kld` | 1 when a model or tokenizer fails to load, 2 when a flag, file or tokenizer match is wrong, the text is short, `TMPDIR` lacks space or a head cannot be scored. |
 | `rl` | 1 on a runtime, verifier or gap-guard failure, 2 on a flag, validation or memory-preflight refusal, 130 on graceful stop after the first Ctrl-C. |
 | `doctor` | 1 when a check failed, 2 when the `--config` file does not exist. |

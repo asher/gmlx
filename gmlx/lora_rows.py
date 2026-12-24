@@ -61,6 +61,7 @@ class _Local(threading.local):
     def __init__(self):
         self.current: mx.array | None = None   # (B, S) float32 for the forward in flight
         self.off: tuple | None = None          # per slot: every published row has scale 0
+        self.rows_np: np.ndarray | None = None  # CPU (B, S) float32 when published via uid/tuple
         self.derived: dict = {}                # per-publish cache of cast/expanded factors
 
 
@@ -83,7 +84,7 @@ def configure(mode: str, n_slots: int = 1) -> None:
     if n_slots < 1:
         raise ValueError(f"lora_rows n_slots {n_slots} (expected >= 1)")
     _mode, _n_slots = mode, int(n_slots)
-    _local.current, _local.off = None, None
+    _local.current, _local.off, _local.rows_np = None, None, None
     _local.derived = {}
 
 
@@ -116,6 +117,7 @@ def set_rows(scales, n: int | None = None) -> None:
     never the other way round."""
     _local.derived.clear()
     _local.off = None
+    _local.rows_np = None
     if scales is None:
         _local.current = None
         return
@@ -307,14 +309,15 @@ def adapters_off():
     wrappers take the base path and read no row vector. Binds fresh
     state and binds the saved objects again at exit, so a publish inside
     the scope never touches the outer state. Nests."""
-    saved = (_local.current, _local.off, _local.derived)
+    saved = (_local.current, _local.off, _local.derived, _local.rows_np)
     _local.current = None
     _local.off = (True,) * _n_slots
+    _local.rows_np = None
     _local.derived = {}
     try:
         yield
     finally:
-        _local.current, _local.off, _local.derived = saved
+        _local.current, _local.off, _local.derived, _local.rows_np = saved
 
 
 def publish_tuple(scales, rows: int) -> None:
@@ -327,7 +330,9 @@ def publish_tuple(scales, rows: int) -> None:
         raise LoraRowsError(
             f"scale tuple has {vals.size} entries, the channel has {n} slots")
     vec[:vals.size] = vals
-    set_rows(mx.array(np.tile(vec, (int(rows), 1))), n=n)
+    rows_np = np.tile(vec, (int(rows), 1))
+    set_rows(mx.array(rows_np), n=n)
+    _local.rows_np = rows_np
     _local.off = tuple((vec == 0).tolist())
 
 
@@ -384,17 +389,84 @@ def row_tuple(settings) -> tuple:
 # Row salt
 
 
+def cvec_row_scales(slots: tuple[int, ...], batch_rows: int, stream=None) -> mx.array | None:
+    """The ``(B, len(slots))`` float32 scale matrix for control-vector slots
+    in the forward in flight, or ``None`` in ``static`` mode with nothing
+    published. Cached per publish and per stream (for ``--stream-cpu``)."""
+    current = _local.current
+    if current is None:
+        if _mode == "rows":
+            raise LoraRowsError(
+                "no LoRA/cvec row vector published for this forward (rows mode); "
+                "the model call path is missing a lora_rows publish")
+        return None
+    check_rows(batch_rows)
+    s_key = stream if stream is not None else mx.default_stream(mx.default_device())
+    key = ("cvec", tuple(int(s) for s in slots), s_key)
+    derived = _local.derived
+    arr = derived.get(key)
+    if arr is None:
+        idx = mx.array(slots, dtype=mx.int32)
+        arr = mx.take(current, idx, axis=1, stream=stream)
+        derived[key] = arr
+    return arr
+
+
+@contextlib.contextmanager
+def row_slice(row_index: int):
+    """Temporarily narrow the thread's published ``(B, S)`` row vector to a
+    single row ``row_index`` (shape ``(1, S)``), for models that split a
+    padded batch into per-row forwards (e.g. Qwen3.5 heterogeneous prefill).
+    No-op when nothing is published or ``B == 1``."""
+    current = _local.current
+    if current is None or int(current.shape[0]) <= 1:
+        yield
+        return
+    saved = (_local.current, _local.off, _local.derived, _local.rows_np)
+    row_vec = current[row_index : row_index + 1, :]
+    _local.current = row_vec
+    rows_np = saved[3]
+    if rows_np is not None and 0 <= row_index < rows_np.shape[0]:
+        sub_np = rows_np[row_index : row_index + 1, :]
+        _local.rows_np = sub_np
+        _local.off = tuple((sub_np[0] == 0).tolist())
+    else:
+        _local.rows_np = None
+        _local.off = saved[1]
+    _local.derived = {}
+    try:
+        yield
+    finally:
+        _local.current, _local.off, _local.derived, _local.rows_np = saved
+
+
 def row_salt(identities, scales) -> int:
-    """A stable salt for a row's adapter scales, folded into the row's APC
-    hash. It names each adapter that is on by the sha256 of its loaded
-    bytes and its strength at float32, never by slot, so a new union, a
-    rewritten file or a restart cannot reuse another adapter's KV. 0 when
-    every slot is 0."""
-    on = sorted((identities[i].sha256, float(np.float32(s)))
-                for i, s in enumerate(scales) if s != 0.0)
-    if not on:
+    """A stable salt for a row's adapter and control-vector scales, folded
+    into the row's APC hash. It names each active adapter by the sha256 of
+    its loaded bytes and its strength at float32 (and each active control
+    vector by ``(sha256, f32_strength, active_layers)``), never by slot, so
+    a new union, a rewritten file, a different layer range, or a restart
+    cannot reuse another entry's KV. 0 when every slot is 0."""
+    on_lora = []
+    on_cvec = []
+    for i, s in enumerate(scales):
+        if s == 0.0:
+            continue
+        ident = identities[i]
+        active_layers = getattr(ident, "active_layers", None)
+        if active_layers is not None:
+            on_cvec.append((ident.sha256, float(np.float32(s)),
+                            tuple(int(k) for k in active_layers)))
+        else:
+            on_lora.append((ident.sha256, float(np.float32(s))))
+    if not on_lora and not on_cvec:
         return 0
-    key = repr(("gmlx-lora", 1, tuple(on)))
+    on_lora.sort()
+    if not on_cvec:
+        key = repr(("gmlx-lora", 1, tuple(on_lora)))
+    else:
+        on_cvec.sort()
+        key = repr(("gmlx-lora-cvec", 1, tuple(on_lora), tuple(on_cvec)))
     return int.from_bytes(hashlib.blake2b(key.encode(), digest_size=8).digest(), "little")
 
 
@@ -527,6 +599,7 @@ def publish_uids(uids) -> None:
     n = _n_slots
     rows = _rows_array(uids, n)
     set_rows(mx.array(rows), n=n)
+    _local.rows_np = rows
     if uids:
         _local.off = tuple((rows == 0).all(axis=0).tolist())
 

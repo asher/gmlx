@@ -238,6 +238,7 @@ def _load_serveable_mtp(
     gguf_path: str, *, draft_gguf_path: str | None = None,
     chat_template: str | None = None,
     adapter_gguf: str | tuple[str, ...] | None = None,
+    cvec_specs: tuple | None = None,
 ) -> tuple[object, object, object]:
     """Load an MTP (speculative) text target + drafter for the batched engine.
 
@@ -265,13 +266,21 @@ def _load_serveable_mtp(
         # installs before the load's table install and wire, which would
         # wrap the expert owners.
         nonlocal identities
-        identities = _apply_gguf_adapter(trunk, config, adapter_gguf,
-                                         base_gguf_path=gguf_path)
+        a_ids: tuple = ()
+        if adapter_gguf is not None:
+            a_ids = _apply_gguf_adapter(trunk, config, adapter_gguf,
+                                        base_gguf_path=gguf_path)
+        c_ids: tuple = ()
+        if cvec_specs:
+            c_ids = _apply_gguf_cvec(trunk, config, cvec_specs,
+                                     base_gguf_path=gguf_path,
+                                     slot_offset=len(a_ids))
+        identities = a_ids + c_ids
 
     model, drafter, _config, tokenizer = load_mtp_model(
         gguf_path, draft_gguf_path=draft_gguf_path,
         chat_template=chat_template, verbose=False,
-        before_wire=_install if adapter_gguf is not None else None,
+        before_wire=_install if (adapter_gguf is not None or cvec_specs) else None,
     )
     _stamp_adapter_identities(model, identities)
     # MTPTextTarget.config is a plain dict (the CLI path only reads it
@@ -360,6 +369,51 @@ def _apply_gguf_adapter(raw_model, config, adapter_gguf,
     return tuple(out)
 
 
+def _apply_gguf_cvec(raw_model, config, cvec_specs, *,
+                     base_gguf_path: str | None = None,
+                     slot_offset: int = 0) -> tuple:
+    """Attach control vectors in ``rows`` mode starting at ``slot_offset``.
+    ``cvec_specs`` is a sequence of ``(path, layer_range)`` pairs (or bare
+    paths). Returns ``tuple[CvecIdentity, ...]``."""
+    from gmlx.load.cvec import load_control_vector
+    from gmlx.load.cvec_runtime import (
+        _model_hidden_and_layers,
+        install_control_vectors,
+    )
+    from gmlx.load.discovery import header_meta
+
+    specs = tuple(cvec_specs or ())
+    if not specs:
+        return ()
+    base_arch = None
+    if base_gguf_path:
+        base_arch = (header_meta(base_gguf_path) or {}).get("arch")
+    n_layer, n_embd = _model_hidden_and_layers(raw_model, config)
+    loaded = []
+    for item in specs:
+        path, lr = (item, None) if isinstance(item, str) else item
+        cv = load_control_vector(
+            path,
+            base_arch=base_arch,
+            n_layer=n_layer,
+            n_embd=n_embd,
+            layer_range=lr,
+        )
+        loaded.append((cv, 1.0))
+    state = install_control_vectors(
+        raw_model,
+        loaded,
+        base_arch=str(base_arch or ""),
+        config=config,
+        mode="rows",
+        slot_offset=slot_offset,
+    )
+    for slot, ident in zip(state.slots, state.identities):
+        _log.info("[cvec] loaded %s into slot %d (%d layers)",
+                  ident.path, slot, len(ident.active_layers))
+    return state.identities
+
+
 def _stamp_adapter_identities(model, identities: tuple) -> None:
     # Outside the module tree: a tuple attribute would join the parameters.
     object.__setattr__(model, "gmlx_adapter_identities", tuple(identities))
@@ -398,6 +452,43 @@ def adapter_listing(rm, pool=None) -> list:
             digest = loaded[slots[i]].sha256
         out.append({"index": i, "name": os.path.basename(ref.path),
                     "strength": float(ref.strength), "sha256": digest})
+    return out
+
+
+def cvec_listing(rm, pool=None) -> list:
+    """The ``/v1/models`` control_vectors of ``rm``: config index, file name,
+    default strength, layer_range, and sha256 of loaded bytes (None when not
+    resident). Never a path."""
+    items = tuple(getattr(rm, "cvec_list", ()) or ())
+    if not items:
+        return []
+    loaded = None
+    finder = getattr(pool, "resident_chat_entry", None)
+    if callable(finder):
+        entry = finder(rm.path, rm.load_signature())
+        loaded = loaded_adapters(entry) if entry is not None else None
+    a_union = tuple(getattr(rm, "adapters", ()) or ())
+    if not a_union and getattr(rm, "adapter_list", ()):
+        effective = getattr(rm, "effective_adapters", None)
+        a_union = tuple(effective()) if callable(effective) else ()
+    offset = len(a_union)
+    slots = tuple(getattr(rm, "cvec_slots", ()) or ())
+    out = []
+    for i, ref in enumerate(items):
+        digest = None
+        if loaded is not None and i < len(slots):
+            idx = offset + slots[i]
+            if idx < len(loaded):
+                digest = loaded[idx].sha256
+        entry_dict: dict[str, Any] = {
+            "index": i,
+            "name": os.path.basename(ref.path),
+            "strength": float(ref.strength),
+            "sha256": digest,
+        }
+        if getattr(ref, "layer_range", None) is not None:
+            entry_dict["layer_range"] = list(ref.layer_range)
+        out.append(entry_dict)
     return out
 
 
@@ -503,6 +594,7 @@ def load_serveable_model(
     draft_gguf_path: str | None = None,
     chat_template: str | None = None,
     adapter_gguf: str | tuple[str, ...] | None = None,
+    cvec_specs: tuple | None = None,
     stream=None,
     moe_experts: int | None = None,
     moe_expert_mass: float | None = None,
@@ -577,7 +669,8 @@ def load_serveable_model(
                 if mmproj_path is not None and not _same_file(mmproj_path, vision.mmproj) else
                 "drafter" if speculative else
                 "stream setting" if stream else
-                "adapter" if adapter_gguf else None)
+                "adapter" if adapter_gguf else
+                "control vector" if cvec_specs else None)
         if kept is not None:
             raise ClusterRefusal(f"{os.path.basename(gguf_path)} is split, so it "
                                  f"loads with no {kept}")
@@ -587,17 +680,14 @@ def load_serveable_model(
                 f"{os.path.basename(vision.mmproj)}, which its load does not name")
     def _reject_unwired(base_kind: str, *, streamable: bool = False,
                         adapter_ok: bool = False) -> None:
-        # Raising beats silently dropping the option on bases that don't
-        # wire it yet. A streamable base accepts stream: experts, which goes
-        # on the text tower. It refuses stream: cpu, because that mode moves
-        # the process to the CPU device and moves the vision tower with it.
-        # A speculative base refuses both, because the engine loads the
-        # drafter after this function, and the drafter gets no placement.
-        # The MTP text base takes the adapter (installed on its trunk).
         if adapter_gguf is not None and not adapter_ok:
             raise NotImplementedError(
                 f"live GGUF LoRA on a {base_kind} base is not wired yet; "
                 f"adapter={adapter_gguf!r}")
+        if cvec_specs and not adapter_ok:
+            raise NotImplementedError(
+                f"control vectors on a {base_kind} base are not wired yet; "
+                f"control_vectors={cvec_specs!r}")
         if stream and not (streamable and stream == "experts"):
             raise NotImplementedError(
                 f"stream placement on a {base_kind} base is not wired yet; "
@@ -643,7 +733,8 @@ def load_serveable_model(
         _reject_unwired("speculative/MTP", adapter_ok=True)
         return _load_serveable_mtp(
             gguf_path, draft_gguf_path=draft_gguf_path,
-            chat_template=chat_template, adapter_gguf=adapter_gguf)
+            chat_template=chat_template, adapter_gguf=adapter_gguf,
+            **({"cvec_specs": cvec_specs} if cvec_specs else {}))
 
     raw_model, config, tokenizer = load_model(
         gguf_path, chat_template=chat_template, verbose=False,
@@ -667,6 +758,11 @@ def load_serveable_model(
     if adapter_gguf is not None:
         identities = _apply_gguf_adapter(raw_model, config, adapter_gguf,
                                          base_gguf_path=gguf_path)
+    if cvec_specs:
+        c_ids = _apply_gguf_cvec(raw_model, config, cvec_specs,
+                                 base_gguf_path=gguf_path,
+                                 slot_offset=len(identities))
+        identities = identities + c_ids
     _install_stream_placement(
         raw_model, gguf_path=gguf_path, stream=stream,
         feeder_prefill=feeder_prefill, feeder_decode=feeder_decode,
@@ -939,6 +1035,12 @@ def install_gguf_server_bridge() -> None:
                 tuple(effective()) if callable(effective)
                 else tuple(getattr(spec, "adapters", None) or ()))
             adapter_gguf = adapters or None
+            effective_cv: Callable[[], tuple] | None = getattr(
+                spec, "effective_control_vectors", None)
+            cvec_specs = (
+                tuple(effective_cv()) if callable(effective_cv)
+                else tuple(getattr(spec, "control_vectors", None) or ())
+            ) or None
             # The stream placement rides the same build-spec channel (config
             # `stream:` / `serve --stream-experts` / `--stream-cpu`): it is
             # applied to the loaded base in load_serveable_model (text path;
@@ -963,6 +1065,8 @@ def install_gguf_server_bridge() -> None:
             # flags) act before the model is built.
             if getattr(spec, "rope_scaling", None) is not None:
                 feeders["rope_override"] = spec.rope_scaling
+            if cvec_specs:
+                feeders["cvec_specs"] = cvec_specs
             # Path registry + the per-build MLX_VLM_GGUF_SPECULATIVE env window
             # (set by residency) decide MTP vs plain - both process-global, so they
             # reach this bridge in the engine's generation worker thread, unlike the
@@ -1004,6 +1108,9 @@ def install_gguf_server_bridge() -> None:
                 # VLM base refuses every adapter on its own.
                 from gmlx.load.adapter import adapter_load_refusal
                 adapter_load_refusal(model_path, adapter_gguf)
+            if vlm is None and cvec_specs:
+                from gmlx.load.cvec import cvec_load_refusal
+                cvec_load_refusal(model_path, cvec_specs)
             if vlm is not None and mtp is not None:
                 # VLM x MTP: a resident VLM whose text-only requests speculate. Arm
                 # the drafter-load block (keyed to this GGUF -> the patched
@@ -1311,7 +1418,8 @@ def _clear_registries() -> None:
     _MTP_DRAFTER_STASH.clear()
 
 
-def _resolve_served(mid: str, cfg, request_profile=None, adapter_list=None):
+def _resolve_served(mid: str, cfg, request_profile=None, adapter_list=None,
+                    cvec_list=None):
     """``resolve_model`` for serve, with a speech decoder's encoder GGUF
     paired from its folder when the entry sets no ``mmproj``. Family
     detection off (``server.family_defaults: false``) reads no headers, so
@@ -1319,7 +1427,7 @@ def _resolve_served(mid: str, cfg, request_profile=None, adapter_list=None):
     from gmlx.config import resolve_model
 
     rm = resolve_model(mid, cfg, request_profile=request_profile,
-                       adapter_list=adapter_list)
+                       adapter_list=adapter_list, cvec_list=cvec_list)
     if rm.mmproj is None and cfg.family_defaults:
         from gmlx.load.discovery import find_speech_encoder
         rm.mmproj = find_speech_encoder(rm.path)
@@ -1340,20 +1448,29 @@ def _register_one(mid: str, rm, models: dict, path_to_ids: dict) -> None:
 
 
 def _fill_adapters(rm, models: dict) -> None:
-    """Set ``rm.adapters`` to the sorted union of the adapter paths of the
-    ids in ``models`` on the same path whose remaining load signature
-    matches (they share one resident entry; slot i of the row channel holds
-    adapters[i]), and ``rm.adapter_slots`` to the union slot of each of its
-    own adapters. The union is in the load signature, so a reload or
-    re-resolve that adds an id with a new adapter yields a new signature,
-    hence a new entry; the old one ages out under normal eviction."""
+    """Set ``rm.adapters`` and ``rm.control_vectors`` to the sorted unions
+    across sibling ids in ``models`` on the same path whose remaining load
+    signature matches, plus per-id slot indices ``rm.adapter_slots`` and
+    ``rm.cvec_slots``."""
     base = rm.base_signature()
     union = {a.path for a in rm.adapter_list}
+    cvec_union = {(c.path, c.layer_range) for c in getattr(rm, "cvec_list", ())}
     for sib in models.values():
-        if sib.path == rm.path and sib.adapter_list and sib.base_signature() == base:
-            union.update(a.path for a in sib.adapter_list)
+        if sib.path == rm.path and sib.base_signature() == base:
+            if sib.adapter_list:
+                union.update(a.path for a in sib.adapter_list)
+            sib_cv = getattr(sib, "cvec_list", ())
+            if sib_cv:
+                cvec_union.update((c.path, c.layer_range) for c in sib_cv)
     rm.adapters = tuple(sorted(union))
     rm.adapter_slots = tuple(rm.adapters.index(a.path) for a in rm.adapter_list)
+    rm.control_vectors = tuple(sorted(
+        cvec_union, key=lambda item: (item[0], item[1] or (-1, -1))
+    ))
+    rm.cvec_slots = tuple(
+        rm.control_vectors.index((c.path, c.layer_range))
+        for c in getattr(rm, "cvec_list", ())
+    )
 
 
 def _register_image(iid: str, rm, images: dict, image_path_to_ids: dict) -> None:
@@ -1593,7 +1710,9 @@ def resolve_request_model(model_field: str | None, *,
     try:
         rm = _resolve_served(model_id, cfg, request_profile=request_profile,
                              adapter_list=(registered.adapter_list
-                                           if registered is not None else None))
+                                           if registered is not None else None),
+                             cvec_list=(registered.cvec_list
+                                        if registered is not None else None))
     except MissingModelFile as e:
         raise ModelFileMissing(model_id, str(e)) from None
     _fill_adapters(rm, reg.models)

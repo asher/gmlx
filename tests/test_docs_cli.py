@@ -85,6 +85,9 @@ def _entry(verb):
     if verb == "capture":
         from gmlx.commands.capture import cmd_capture
         return cmd_capture, [], set()
+    if verb == "cvec":
+        from gmlx.commands.cvec import main as cmd_cvec
+        return cmd_cvec, ["make"], set()
     if verb == "doctor":
         from gmlx.commands.doctor import cmd_doctor
         return cmd_doctor, [], set()

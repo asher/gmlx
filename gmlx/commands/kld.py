@@ -30,6 +30,7 @@ import numpy as np
 from gmlx.gen import kld as K
 
 from .adapter_flag import add_adapter_flag
+from .cvec_flag import add_cvec_flags, resolve_layer_range
 
 # The float32 logits of one head pass stay under this budget.
 ROW_BUDGET_BYTES = 1 << 30
@@ -60,7 +61,8 @@ def build_parser(prog: str = "gmlx kld") -> argparse.ArgumentParser:
     ap.add_argument("--reference", metavar="FILE", default=None,
                     help="The GGUF to score MODEL against, such as the BF16 "
                     "file of the same model. Without it, MODEL is the "
-                    "reference and only the --adapter points are scored.")
+                    "reference and only the --adapter or --control-vector "
+                    "points are scored.")
     ap.add_argument("--text", action="append", metavar="FILE", required=True,
                     help="A UTF-8 text to score. Each text must hold at least "
                     "2 x --ctx tokens. Repeat to score several texts in one "
@@ -81,6 +83,9 @@ def build_parser(prog: str = "gmlx kld") -> argparse.ArgumentParser:
     add_adapter_flag(ap, help="Score MODEL with this GGUF LoRA adapter at this "
                               "strength (default 1). Repeat the flag for more "
                               "points; each flag is one point.")
+    add_cvec_flags(ap, help="Score MODEL with this GGUF control vector at this "
+                            "strength (default 1). Repeat the flag for more "
+                            "points. Each flag is one point.")
     add_placement_args(ap)
     add_verbosity_arg(ap)
     return ap
@@ -120,35 +125,43 @@ def resolve_model(raw: str, config: str | None) -> Source | None:
     if rm is None:
         return None
     unsupported = [k for k, v in (("adapter", getattr(rm, "adapter_list", ()) or None),
+                                  ("control_vectors", getattr(rm, "cvec_list", ()) or None),
                                   ("rope_scaling", getattr(rm, "rope_scaling", None)))
                    if v is not None]
     if unsupported:
         raise Refusal(f"{raw}: the config entry sets {' and '.join(unsupported)}, "
                       "which gmlx kld does not apply; pass the GGUF path, "
-                      "with --adapter for each adapter point")
+                      "with --adapter or --control-vector for each point")
     return Source(rm.path, rm)
 
 
 @dataclass
 class Point:
-    """One scored row kind: MODEL bare (``adapter`` None) or with one
-    adapter at a strength. ``scales`` holds the strength of every slot."""
+    """One scored row kind: MODEL bare (``adapter`` and ``control_vector``
+    both None), with one adapter at a strength, or with one control vector
+    at a strength. ``scales`` holds the strength of every slot."""
 
     uid: int
     adapter: str | None
     strength: float | None
     scales: tuple
+    control_vector: str | None = None
 
 
 def adapter_points(items: list[tuple[str, float]] | None, model_path: str,
-                   with_bare: bool):
-    """``(slots, points)`` for the ``--adapter`` flags: ``slots`` holds
-    ``(path, sha256)`` per distinct file in the order first named, read and
-    checked against MODEL's architecture; ``points`` holds MODEL bare when
-    ``with_bare``, then one point per flag. The tensors are not kept: the
-    MODEL load reads them again. Raises Refusal."""
+                   with_bare: bool,
+                   cvec_items: list[tuple[str, float]] | None = None,
+                   cvec_layer_range: tuple[int, int] | None = None):
+    """``(adapter_slots, cvec_slots, points)`` for ``--adapter`` and
+    ``--control-vector`` flags: ``adapter_slots`` holds ``(path, sha256)``
+    for each distinct LoRA adapter; ``cvec_slots`` holds ``(path, sha256)``
+    for each distinct control vector; ``points`` holds MODEL bare when
+    ``with_bare``, then one point per ``--adapter`` flag, then one point per
+    ``--control-vector`` flag. Raises Refusal."""
     from gmlx.load.adapter import load_lora_adapter
+    from gmlx.load.cvec import load_control_vector
     from gmlx.load.discovery import header_meta
+    from gmlx.load.headerscan import scan_gguf
 
     arch = (header_meta(model_path) or {}).get("arch")
     order: list[str] = []
@@ -169,13 +182,53 @@ def adapter_points(items: list[tuple[str, float]] | None, model_path: str,
             raise Refusal(f"--adapter {path}: it adapts the output head, which "
                           "gmlx kld scores in float32 without adapters")
         slots.append((path, plan.sha256))
-    points = [Point(BARE, None, None, ())] if with_bare else []
-    for uid, (raw, st) in enumerate(items or (), start=BARE + 1):
+
+    cvec_order: list[str] = []
+    for raw, _st in cvec_items or ():
         path = os.path.abspath(os.path.expanduser(raw))
-        scales = [0.0] * len(order)
+        if not os.path.isfile(path):
+            raise Refusal(f"--control-vector: no such file: {raw}")
+        if path not in cvec_order:
+            cvec_order.append(path)
+    cvec_slots = []
+    if cvec_order:
+        kv = scan_gguf(model_path, include_tensors=False).kv
+        blocks = kv.get(f"{arch}.block_count") if arch else None
+        nextn = (kv.get(f"{arch}.nextn_predict_layers") or 0) if arch else 0
+        n_layer = int(blocks) - int(nextn) if isinstance(blocks, int) else None
+        n_embd = kv.get(f"{arch}.embedding_length") if arch else None
+        for path in cvec_order:
+            try:
+                cv = load_control_vector(
+                    path,
+                    base_arch=arch,
+                    n_layer=n_layer,
+                    n_embd=int(n_embd) if isinstance(n_embd, int) else None,
+                    layer_range=cvec_layer_range,
+                )
+            except (OSError, ValueError) as e:
+                raise Refusal(f"--control-vector {path}: {e}") from None
+            cvec_slots.append((path, cv.sha256))
+
+    total_slots = len(order) + len(cvec_order)
+    points = [Point(BARE, None, None, ())] if with_bare else []
+    next_uid = BARE + 1
+    for raw, st in items or ():
+        path = os.path.abspath(os.path.expanduser(raw))
+        scales = [0.0] * total_slots
         scales[order.index(path)] = float(st)
-        points.append(Point(uid, path, float(st), tuple(scales)))
-    return slots, points
+        points.append(Point(next_uid, path, float(st), tuple(scales)))
+        next_uid += 1
+    for raw, st in cvec_items or ():
+        path = os.path.abspath(os.path.expanduser(raw))
+        scales = [0.0] * total_slots
+        scales[len(order) + cvec_order.index(path)] = float(st)
+        points.append(Point(next_uid, None, float(st), tuple(scales),
+                            control_vector=path))
+        next_uid += 1
+    if cvec_items is None and cvec_layer_range is None:
+        return slots, points
+    return slots, cvec_slots, points
 
 
 def point_registry(points):
@@ -385,6 +438,8 @@ class Plan:
     width: int
     slots: list = field(default_factory=list)
     points: list = field(default_factory=list)
+    cvec_slots: list = field(default_factory=list)
+    cvec_layer_range: tuple[int, int] | None = None
 
     @property
     def tokens(self) -> np.ndarray:
@@ -496,9 +551,10 @@ def _model_args(src: Source, args) -> argparse.Namespace:
     return ns
 
 
-def _load(src: Source, args, slots=()) -> tuple[object, argparse.Namespace]:
-    """Load one model, with each adapter of ``slots`` in its slot. Returns
-    it and the flags it loaded under."""
+def _load(src: Source, args, slots=(), *, cvec_slots=(),
+          cvec_layer_range=None) -> tuple[object, argparse.Namespace]:
+    """Load one model, with each adapter of ``slots`` and control vector of
+    ``cvec_slots`` in its slot. Returns it and the flags it loaded under."""
     import gmlx.load.loadlog as loadlog
     from gmlx.load.loader import load_model
     from gmlx.serve.cb_phase import relift
@@ -515,9 +571,11 @@ def _load(src: Source, args, slots=()) -> tuple[object, argparse.Namespace]:
     scope = expert_store.adapter_scope([path for path, _ in slots or ()])
     with loadlog.load_ui(args.verbose, src.path), scope:
         model, config, _tok = load_model(src.path)
-    if slots:
+    if slots or cvec_slots:
         from gmlx import lora_rows
         from gmlx.load import adapter as lora
+        from gmlx.load.cvec import load_control_vector
+        from gmlx.load.cvec_runtime import install_control_vectors
         from gmlx.load.discovery import header_meta
 
         arch = (header_meta(src.path) or {}).get("arch")
@@ -532,7 +590,35 @@ def _load(src: Source, args, slots=()) -> tuple[object, argparse.Namespace]:
                 raise Refusal(f"--adapter {path}: the file changed after "
                               "the run started")
             lora.install_gguf_adapter(trunk, config, plan, slot=slot)
-        lora_rows.ensure_rows(len(slots))
+        if cvec_slots:
+            from gmlx.load.cvec_runtime import _model_hidden_and_layers
+
+            loaded_cvecs = []
+            n_layer, n_embd = _model_hidden_and_layers(trunk, config)
+            for path, sha256 in cvec_slots:
+                try:
+                    cv = load_control_vector(
+                        path,
+                        base_arch=arch,
+                        n_layer=n_layer,
+                        n_embd=n_embd,
+                        layer_range=cvec_layer_range,
+                    )
+                except (OSError, ValueError) as e:
+                    raise Refusal(f"--control-vector {path}: {e}") from None
+                if cv.sha256 != sha256:
+                    raise Refusal(f"--control-vector {path}: the file changed "
+                                  "after the run started")
+                loaded_cvecs.append((cv, 1.0))
+            install_control_vectors(
+                trunk,
+                loaded_cvecs,
+                base_arch=str(arch or ""),
+                config=config,
+                mode="rows",
+                slot_offset=len(slots),
+            )
+        lora_rows.ensure_rows(len(slots) + len(cvec_slots))
     _apply_placement(ns, model)
     return model, ns
 
@@ -603,10 +689,18 @@ def prepare(args) -> tuple[Source, Source, Plan]:
         raise Refusal("--ctx must be at least 3")
     if args.chunks is not None and args.chunks < 1:
         raise Refusal("--chunks must be at least 1")
-    if not args.reference and not args.adapter:
+    cvecs = getattr(args, "control_vector", None)
+    raw_lr = getattr(args, "control_vector_layer_range", None)
+    if raw_lr is not None and not cvecs:
+        raise Refusal("--control-vector-layer-range requires --control-vector")
+    try:
+        cvec_lr = resolve_layer_range(raw_lr)
+    except ValueError as e:
+        raise Refusal(str(e)) from None
+    if not args.reference and not args.adapter and not cvecs:
         raise Refusal("give --reference FILE, the GGUF to score MODEL "
-                      "against, or --adapter PATH[:STRENGTH] points to score "
-                      "against MODEL, or both")
+                      "against, or --adapter / --control-vector points to "
+                      "score against MODEL, or both")
     model = resolve_model(args.model, args.config)
     if model is None:
         raise Refusal(f"no such file or config model: {args.model}")
@@ -669,10 +763,17 @@ def prepare(args) -> tuple[Source, Source, Plan]:
             raise Refusal(f"{prefix}{e}") from None
         text_plans.append(TextPlan(path=tp, tokens=ref_ids, bos=bos,
                                    n_chunk=n_chunk))
-    slots, points = adapter_points(args.adapter, model_path,
-                                   with_bare=bool(args.reference))
+    if cvecs:
+        slots, cvec_slots, points = adapter_points(
+            args.adapter, model_path, with_bare=bool(args.reference),
+            cvec_items=cvecs, cvec_layer_range=cvec_lr)
+    else:
+        slots, points = adapter_points(args.adapter, model_path,
+                                       with_bare=bool(args.reference))
+        cvec_slots = []
     plan = Plan(texts=text_plans, n_ctx=args.ctx, width=width, slots=slots,
-                points=points)
+                points=points, cvec_slots=cvec_slots,
+                cvec_layer_range=cvec_lr)
     need_list = [K.reference_bytes(args.ctx, width, tp.n_chunk)
                  for tp in text_plans]
     need = sum(need_list) if args.reference else max(need_list)
@@ -723,13 +824,16 @@ def run(args, emit: Callable[[dict], None],
         for point, s in zip(plan.points, sums):
             mean, mean_unc = s.mean_kld()
             top, top_unc = s.same_top()
-            out.append({"event": "result", "model": model_path,
-                        "reference": ref_path, "text": tp.path,
-                        "adapter": point.adapter, "strength": point.strength,
-                        "mean_kld": mean, "mean_kld_unc": mean_unc,
-                        "same_top_p": top, "same_top_p_unc": top_unc,
-                        "positions": s.count, "chunks": tp.n_chunk,
-                        "ctx": args.ctx})
+            rec = {"event": "result", "model": model_path,
+                   "reference": ref_path, "text": tp.path,
+                   "adapter": point.adapter, "strength": point.strength,
+                   "mean_kld": mean, "mean_kld_unc": mean_unc,
+                   "same_top_p": top, "same_top_p_unc": top_unc,
+                   "positions": s.count, "chunks": tp.n_chunk,
+                   "ctx": args.ctx}
+            if point.control_vector is not None:
+                rec["control_vector"] = point.control_vector
+            out.append(rec)
     return out
 
 
@@ -768,7 +872,12 @@ def _passes(args, plan: Plan, model_src: Source, ref_src: Source,
                 model = None
                 _unload()
         log(f"[kld] model {os.path.basename(model_path)}")
-        model, ns = _load(model_src, args, plan.slots)
+        if plan.cvec_slots:
+            model, ns = _load(model_src, args, plan.slots,
+                              cvec_slots=plan.cvec_slots,
+                              cvec_layer_range=plan.cvec_layer_range)
+        else:
+            model, ns = _load(model_src, args, plan.slots)
         scorer = Scorer(model, args.ctx)
         _check_head(scorer, plan, "MODEL")
         out: list[list[K.KldSums]] = []
@@ -791,6 +900,8 @@ def _passes(args, plan: Plan, model_src: Source, ref_src: Source,
 
 
 def _label(result: dict) -> str:
+    if result.get("control_vector") is not None:
+        return f"{os.path.basename(result['control_vector'])}:{result['strength']:g}"
     if result.get("adapter") is None:
         return "MODEL"
     return f"{os.path.basename(result['adapter'])}:{result['strength']:g}"

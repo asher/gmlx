@@ -327,9 +327,14 @@ class _PoolCore:
             # so it evicts nothing. A segment loads none.
             if model_kind != SEGMENT_KIND:
                 from gmlx.load.adapter import adapter_load_refusal
+                from gmlx.load.cvec import cvec_load_refusal
                 effective = getattr(build_spec, "effective_adapters", None)
                 adapter_load_refusal(
                     model_path, effective() if callable(effective) else ())
+                effective_cv = getattr(
+                    build_spec, "effective_control_vectors", None)
+                cvec_load_refusal(
+                    model_path, effective_cv() if callable(effective_cv) else ())
         # Image pipelines a post-build refit evicts. The worker reservation
         # was decided before the build, which may have seen them busy, so
         # they are released after the build lock drops: a reservation taken

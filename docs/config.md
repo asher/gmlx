@@ -154,6 +154,7 @@ keeps running. `gmlx sync-models` removes such entries.
 | <a id="modelstypical_accept"></a>`typical_accept` | `null` | [Typical acceptance](speculative-decoding.md#typical-acceptance) threshold in 0 to 1, such as `0.15`. `null` inherits `server.typical_accept`, `0` disables it. |
 | <a id="modelsadapters"></a>`adapters` | none | [LoRA](lora.md) GGUFs, each a path or `{path, strength}`, strength 1 by default. A path listed twice is an error. |
 | <a id="modelsadapter"></a>`adapter` | none | Shorthand for one `adapters` entry at strength 1. Set `adapter` or `adapters`, not both. |
+| <a id="modelscontrol_vectors"></a>`control_vectors` | none | Control-vector GGUFs, each a path or `{path, strength, layer_range}`, strength 1 by default and optional `[start, end]` blocks in `1..n_layer-1`. |
 | <a id="modelspin"></a>`pin` | `false` | Load at start and stay loaded. Only `POST /unload` unloads a pinned model. |
 | <a id="modelsttl_s"></a>`ttl_s` | `server.defaults.ttl_s` | Seconds without a request before the model unloads. `null` or `0` turns off the timeout. |
 | <a id="modelsstream"></a>`stream` | none | Run a model larger than memory. `experts` streams the routed experts from disk, `cpu` runs the whole model on the CPU. |
@@ -177,10 +178,14 @@ Each drafter has its own default `speculative_width_cap`, which
 [Several requests at once](speculative-decoding.md#several-requests-at-once)
 lists.
 
-Ids with the same `path` and different `adapters` share one loaded copy.
-The strength in `adapters` is the default of a request, and a request can
-set another without a reload, as
-[Mixing adapters per request](lora.md#mixing-adapters-per-request) shows.
+Ids with the same `path` and different `adapters` or `control_vectors` share
+one loaded copy. Listing the same control-vector path twice on one model
+entry is an error, while sibling entries on the same base GGUF may use the
+same file with different `layer_range` values (each gets its own slot and
+prompt-cache salt). The strength in `adapters` or `control_vectors` is the
+default of a request, and a request can set another without a reload, as
+[Mixing adapters per request](lora.md#mixing-adapters-per-request) and
+[Control vectors](capture.md#control-vectors) show.
 
 `profiles` changes one profile for one model. Here `@coding` also sets
 `min_p` on this model, and other models keep the plain intent:
@@ -690,7 +695,7 @@ which run on the Mac, so prefer one extension's own origin to a wildcard.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| <a id="servermodel_dirs"></a>`model_dirs` | none | Folders searched in order for a relative `path`, `mmproj`, `asr`, `draft_gguf` or adapter. `gmlx pull` downloads into the first. |
+| <a id="servermodel_dirs"></a>`model_dirs` | none | Folders searched in order for a relative `path`, `mmproj`, `asr`, `draft_gguf`, adapter or control vector. `gmlx pull` downloads into the first. |
 | <a id="serverhf_cache"></a>`hf_cache` | `false` | Run the Hugging Face libraries offline, so the server never downloads. `gmlx init --from-hf-cache` sets it. |
 
 ### Services

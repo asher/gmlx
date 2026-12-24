@@ -23,6 +23,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `gmlx rl` and `gmlx.tune.rl.train_rl` train LoRA adapters on resident GGUFs
   with RLVR (Dr.GRPO, GRPO, DAPO) or preference pairs (DPO, SimPO), supporting
   verifiers, SFT adapter continuation, eval, and resumable checkpoints.
+- Control-vector steering (`gmlx cvec make` and `inspect`, `--control-vector`,
+  and `control_vectors:` in `gmlx.yaml`) across `run`, `chat` (`/cvec`),
+  `serve`, `kld`, `capture` and `validate`.
 - `gmlx rl` supports 3D MoE `ffn_down_exps` LoRA (`--expert-lora`), stacked
   frozen SFT continuation (`--stack-init-adapter`, `--export-delta-only`), and
   VeRA and TinyLoRA (`--adapter-type vera` and `tinylora`), exporting standard
@@ -46,6 +49,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `gmlx capture` now records activations cleanly on Muse Glimmer, NemoChonk,
+  Hy4, Hy4-flash and DeepSeek-V4.1.
+- Batched Qwen3.5 prefill with per-request adapters or control vectors applies
+  each row's strengths instead of failing or mixing rows.
 - Background `gmlx serve` now starts on python.org Python on macOS.
 - On macOS, menu bar and service prompts always name gmlx, never Python.
   Re-run `gmlx service install` to update existing services.

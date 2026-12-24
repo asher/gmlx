@@ -321,17 +321,19 @@ def _verdict(ref: remote.Ref, report: remote.HeaderReport, *,
     # A LoRA adapter carries its base model's arch (general.type = "adapter"),
     # so like mmproj it's a valid companion file, never a standalone model.
     adapter = report.gguf_type == "adapter"
+    controlvector = (report.arch == "controlvector"
+                     or report.gguf_type == "controlvector")
     # A draft model (MTP / DSpark / assistant) is likewise a companion: it
     # rides a target model, so the standalone arch gate doesn't apply.
     from gmlx.load.discovery import is_drafter_arch
-    drafter = not (mmproj or adapter) and is_drafter_arch(report.arch)
+    drafter = not (mmproj or adapter or controlvector) and is_drafter_arch(report.arch)
     # A speech companion transcribes audio for a text model (Granite Switch).
     from gmlx.load.arch_table import ASR_ARCHES
     speech = report.arch in ASR_ARCHES
     # An image DiT or VAE loads through gmlx image, beside its companions,
     # so the chat arch gate does not apply; a DiT's fit counts its text
     # encoder and VAE too.
-    image, image_family = ((None, None) if mmproj or adapter or drafter or speech
+    image, image_family = ((None, None) if mmproj or adapter or controlvector or drafter or speech
                            else _image_role(report, scans))
     # A DiT this chip does not run is refused like an unloadable file; its
     # cast below then counts 0.
@@ -353,7 +355,7 @@ def _verdict(ref: remote.Ref, report: remote.HeaderReport, *,
             from .image_preflight import cast_of
             cast = cast_of(view_from_scans(scans), image_family)
         combined = size_bytes + cast + extra if extra else None
-    if mmproj or adapter or drafter or speech or image:
+    if mmproj or adapter or controlvector or drafter or speech or image:
         arch_ok, arch_err = False, None
     else:
         arch_ok, arch_err = _arch_status(report.arch, hf_source=hf_source)
@@ -365,7 +367,7 @@ def _verdict(ref: remote.Ref, report: remote.HeaderReport, *,
     stream = (_stream_plan(scans,
                            os.path.expanduser(ref.raw)
                            if ref.kind == "local" else None)
-              if not (mmproj or adapter or drafter or speech or image) else None)
+              if not (mmproj or adapter or controlvector or drafter or speech or image) else None)
     # A load that reads its tables from the file holds the rest.
     resident = None
     if size_bytes and stream and _tables_from_file(stream):
@@ -379,7 +381,7 @@ def _verdict(ref: remote.Ref, report: remote.HeaderReport, *,
         # unknown); companions (mmproj/adapter) ride a base model, so their
         # standalone fit is not judged.
         "fit": (classify_fit(combined or resident or size_bytes, ram)
-                if size_bytes and not (mmproj or adapter or drafter or speech
+                if size_bytes and not (mmproj or adapter or controlvector or drafter or speech
                                        or image == "vae")
                 else None),
         # The bytes a load keeps in memory when it reads the tables from
@@ -390,6 +392,7 @@ def _verdict(ref: remote.Ref, report: remote.HeaderReport, *,
         "arch_error": arch_err,
         "mmproj": mmproj,
         "adapter": adapter,
+        "controlvector": controlvector,
         "drafter": drafter,
         "speech": speech,
         # "dit" or "vae" for an image GGUF, with its image family, and for
@@ -411,9 +414,9 @@ def _verdict(ref: remote.Ref, report: remote.HeaderReport, *,
         "stream": stream,
         "loadable": runs,
         # loadable = runs standalone; usable also admits a healthy companion
-        # (mmproj / LoRA adapter).
+        # (mmproj / LoRA adapter / control vector).
         "usable": runs
-                  or (bool(mmproj or adapter or drafter or speech or image)
+                  or (bool(mmproj or adapter or controlvector or drafter or speech or image)
                       and report.loadable_codecs and chip_error is None),
     }
 
@@ -460,6 +463,8 @@ def _print_report(v: dict) -> None:
         print(f"  architecture: {arch}  [mmproj companion]")
     elif v.get("adapter"):
         print(f"  architecture: {arch}  [LoRA adapter]")
+    elif v.get("controlvector"):
+        print(f"  architecture: {arch}  [control vector]")
     elif v.get("drafter"):
         print(f"  architecture: {arch}  [draft-model companion]")
     elif v.get("speech"):
@@ -512,6 +517,11 @@ def _print_report(v: dict) -> None:
         print("  => adapter companion: a LoRA adapter, not a standalone model -")
         print("     attach it to its base GGUF: --adapter on run/chat/serve, or")
         print("     `adapter:` per model in the server config.")
+    elif v.get("controlvector") and v["codecs_loadable"]:
+        print("  => control-vector companion: a residual steering vector, not a")
+        print("     standalone model - attach it to its base GGUF: --control-vector")
+        print("     on run/chat/serve, or `control_vectors:` per model in the")
+        print("     server config.")
     elif v.get("image") == "dit" and v["codecs_loadable"] \
             and not v.get("chip_error"):
         print("  => image DiT: it runs with its text encoder and VAE. `gmlx pull`")
@@ -530,6 +540,7 @@ def _print_report(v: dict) -> None:
                             for k, n in v["unsupported_codecs"].items())
             reasons.append(f"unsupported codecs ({bad})")
         if not v["arch_supported"] and not (v.get("mmproj") or v.get("adapter")
+                                            or v.get("controlvector")
                                             or v.get("drafter")
                                             or v.get("image")):
             reasons.append("architecture not supported")
@@ -1539,6 +1550,7 @@ def _refusal(v: dict, force: bool) -> str | None:
         reasons.append(
             "no kernel for codec(s): " + ", ".join(v["unsupported_codecs"]))
     if not v["arch_supported"] and not (v.get("mmproj") or v.get("adapter")
+                                        or v.get("controlvector")
                                         or v.get("drafter") or v.get("image")):
         reasons.append(f"unsupported arch: {v['arch'] or '?'}")
     if v.get("chip_error") and not reasons:
@@ -2527,9 +2539,10 @@ def _rm_resolve_target(cfg, requested):
 
 def _chat_files(mc) -> tuple:
     """The files a chat model entry names: its GGUF, mmproj, draft,
-    adapters, and the speech companion ``asr`` names as a path."""
+    adapters, control vectors, and the speech companion ``asr`` names as a path."""
     asr = mc.asr if isinstance(mc.asr, str) else None
-    return (mc.path, mc.mmproj, mc.draft_gguf, *mc.adapter_paths(), asr)
+    return (mc.path, mc.mmproj, mc.draft_gguf, *mc.adapter_paths(),
+            *mc.cvec_paths(), asr)
 
 
 def _rm_deletion_plan(cfg, target, m, disc, *, keep_files, notes,
@@ -2570,7 +2583,8 @@ def _rm_deletion_plan(cfg, target, m, disc, *, keep_files, notes,
                              "what an interrupted pull left of it")
             to_delete += files
         for label, comp in (("mmproj", m.mmproj), ("draft", m.draft_gguf),
-                            *(("adapter", a) for a, _st in m.adapters)):
+                            *(("adapter", a) for a, _st in m.adapters),
+                            *(("control vector", c) for c in m.cvec_paths())):
             if not comp or str(comp).startswith("hf:"):
                 continue
             state, files = _rm_files(comp, cfg.model_dirs, ref_paths)
@@ -3065,6 +3079,8 @@ def _model_flags(m) -> list[str]:
         flags.append("mtp")
     if getattr(m, "adapters", None):
         flags.append("lora")
+    if getattr(m, "control_vectors", None):
+        flags.append("cvec")
     stream = getattr(m, "stream", None)
     if stream == "cpu":
         flags.append("stream-cpu")
