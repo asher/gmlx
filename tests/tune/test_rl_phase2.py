@@ -1343,7 +1343,7 @@ def test_simpo_init_adapter_skips_ref_factors(tmp_path, monkeypatch):
 def test_dpo_simpo_defaults_fingerprints_and_saturation_warning(monkeypatch):
     assert rl_mod._effective_dpo_beta(rl_mod.RLConfig(algo="dpo")) == 0.1
     assert rl_mod._effective_dpo_beta(rl_mod.RLConfig(algo="simpo")) == 2.0
-    assert rl_mod._effective_learning_rate(rl_mod.RLConfig(algo="dr_grpo")) == 1e-4
+    assert rl_mod._effective_learning_rate(rl_mod.RLConfig(algo="dr_grpo")) == 3e-5
     assert rl_mod._effective_learning_rate(rl_mod.RLConfig(algo="dpo")) == 1e-5
     assert rl_mod._effective_learning_rate(rl_mod.RLConfig(algo="simpo")) == 1e-5
     assert rl_mod._effective_steps(rl_mod.RLConfig(algo="dr_grpo"), offline_pref=False) == 100

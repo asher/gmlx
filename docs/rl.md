@@ -101,7 +101,8 @@ without the adapter, and measure KL drift against the base model:
 gmlx rl Qwen3-0.6B-Q8_0.gguf --prompts prompts.jsonl \
     --reward verifier.py:exact_int --adapter-out math-rl.gguf \
     --algo dr_grpo --steps 4 --prompts-per-step 2 --group-size 4 \
-    --max-completion-tokens 192 --temperature 0.9 --thinking off
+    --learning-rate 1e-4 --max-completion-tokens 192 \
+    --temperature 0.9 --thinking off
 gmlx run Qwen3-0.6B-Q8_0.gguf --thinking off --temp 0 \
     --prompt "Compute 283 * 19. Show brief steps and end with 'ANSWER: <int>'."
 gmlx run Qwen3-0.6B-Q8_0.gguf --adapter math-rl.gguf --thinking off --temp 0 \

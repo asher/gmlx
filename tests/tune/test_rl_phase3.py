@@ -1250,7 +1250,7 @@ def test_phase3_config_refusals_and_fingerprints(tmp_path):
         rl_mod.validate_rl_config(rl_mod.RLConfig(tinylora_u=4))
 
     # Default learning rates by (adapter_type, algo).
-    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dr_grpo", adapter_type="lora")) == 1e-4
+    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dr_grpo", adapter_type="lora")) == 3e-5
     assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dpo", adapter_type="lora")) == 1e-5
     assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="simpo", adapter_type="lora")) == 1e-5
     assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dr_grpo", adapter_type="vera")) == 1e-2

@@ -63,7 +63,7 @@ def effective_dpo_beta(cfg: Any) -> float:
 def effective_learning_rate(cfg: Any) -> float:
     """Resolve default ``learning_rate`` by adapter type and algorithm.
 
-    - ``lora``: ``1e-5`` for DPO/SimPO, ``1e-4`` for RLVR
+    - ``lora``: ``1e-5`` for DPO/SimPO, ``3e-5`` for RLVR
     - ``vera``: ``1e-3`` for DPO/SimPO, ``1e-2`` for RLVR
     - ``tinylora``: ``3e-3`` for all algorithms
     """
@@ -75,7 +75,7 @@ def effective_learning_rate(cfg: Any) -> float:
         return 3e-3
     if adapter_type == "vera":
         return 1e-3 if is_pref else 1e-2
-    return 1e-5 if is_pref else 1e-4
+    return 1e-5 if is_pref else 3e-5
 
 
 def effective_steps(

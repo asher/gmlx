@@ -226,7 +226,7 @@ parameters than standard LoRA and need higher learning rates, so
 
 | Type | Default `--rank` | Default `--learning-rate` (RLVR / DPO & SimPO) | Best for |
 |---|---|---|---|
-| `lora` (default) | `8` | `1e-4` / `1e-5` | General use. Required for `--init-adapter`, `--expert-lora`, `--rslora`, and `--lora-plus-ratio`. |
+| `lora` (default) | `8` | `3e-5` / `1e-5` | General use. Required for `--init-adapter`, `--expert-lora`, `--rslora`, and `--lora-plus-ratio`. |
 | `vera` | `64` | `1e-2` / `1e-3` | Lower optimizer state at high rank over shared frozen bases (`--vera-d-init`, default `0.1`). |
 | `tinylora` | `2` | `3e-3` / `3e-3` | Ultra-few trainable parameters over frozen top-r SVD (`--tinylora-u`, default `1`), small rank-2 export. |
 
@@ -262,8 +262,7 @@ By default `--tinylora-tie` is `1` (one vector per adapted module).
 Setting `--tinylora-tie` to `N > 1` shares one vector per group of `N`
 modules, and `--tinylora-tie 0` shares a single vector across the whole
 model (for example, `--tinylora-u 13 --tinylora-tie 0` is an
-experimental 13-parameter mode that usually needs larger datasets and
-careful learning-rate tuning).
+experimental 13-parameter mode that may not learn your task).
 
 ## Memory preflight and tuning knobs
 
@@ -364,7 +363,7 @@ epoch offline), `RLConfig.rank` defaults to `None` (`8` for `lora` or stacked
 `init_adapter`, `64` for `vera`, `2` for `tinylora`, or inherited from
 in-place `init_adapter`), `RLConfig.dpo_beta` defaults to `None` (`0.1` for
 `dpo`, `2.0` for `simpo`), and `RLConfig.learning_rate` defaults to
-`None` (`1e-4` for `lora` RLVR, `1e-5` for `lora` `dpo`/`simpo`, `1e-2`
+`None` (`3e-5` for `lora` RLVR, `1e-5` for `lora` `dpo`/`simpo`, `1e-2`
 for `vera` RLVR, `1e-3` for `vera` `dpo`/`simpo`, and `3e-3` for
 `tinylora`). `RLConfig` fields
 that differ from CLI flags are `overlong_handling` (`--overlong`),
