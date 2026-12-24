@@ -1,4 +1,4 @@
-"""``gmlx rl`` command line interface for RLVR, DPO, and SimPO LoRA post-training on GGUF models."""
+"""``gmlx rl`` command line interface for RLVR, DPO, and SimPO post-training (LoRA, VeRA, TinyLoRA, and control vectors) on GGUF models."""
 
 from __future__ import annotations
 
@@ -375,7 +375,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help=(
-            "Adapter rank >= 1 (default: 8 for lora or inherited from "
+            "Adapter rank >= 1 for lora, vera, and tinylora, refused with "
+            "--adapter-type cvec (default: 8 for lora or inherited from "
             "--init-adapter, 64 for vera, 2 for tinylora)."
         ),
     )
@@ -395,8 +396,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=None,
         metavar="F",
         help=(
-            "Raw adapter multiplier > 0, mutually exclusive with --lora-alpha "
-            "and --rslora (default: None for lora, 1.0 for vera and tinylora)."
+            "Raw adapter multiplier > 0 for lora, vera, and tinylora, mutually "
+            "exclusive with --lora-alpha and --rslora, and refused with "
+            "--adapter-type cvec (default: None for lora, 1.0 for vera and tinylora)."
         ),
     )
     p.add_argument(
@@ -505,7 +507,11 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="Number of top decoder layers to adapt (default: all layers).",
+        help=(
+            "Number of top decoder layers to adapt for lora, vera, and "
+            "tinylora. Refused with --adapter-type cvec, which uses "
+            "--cvec-layers instead (default: all layers)."
+        ),
     )
     p.add_argument(
         "--keys",
@@ -513,8 +519,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=None,
         metavar="LIST",
         help=(
-            "Comma-separated layer-relative module paths to adapt, such as "
-            "self_attn.q_proj,mlp.down_proj. Output head keys are refused "
+            "Comma-separated layer-relative module paths to adapt for lora, "
+            "vera, and tinylora, such as self_attn.q_proj,mlp.down_proj. "
+            "Output head keys and --adapter-type cvec are refused "
             "(default: self_attn.{q,k,v,o}_proj and mlp.{gate,up,down}_proj)."
         ),
     )
@@ -603,7 +610,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         type=int,
         default=0,
         metavar="N",
-        help="Master seed driving deterministic per-row rollouts and LoRA initialization (default: 0).",
+        help="Master seed driving deterministic per-row rollouts and adapter initialization (default: 0).",
     )
     p.add_argument(
         "--cache-limit-gb",

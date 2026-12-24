@@ -642,6 +642,25 @@ def test_comfyui_completes_actions_then_their_flags():
     assert "--json" in _vals(completion._complete(["comfyui", "status", "--"]))
 
 
+def test_cvec_completes_actions_flags_and_merge_positionals():
+    assert _vals(completion._complete(["cvec", ""])) == ["make", "merge", "inspect"]
+    assert "merge" in completion._VERB_DESC["cvec"]
+    assert "LoRA" not in completion._VERB_DESC["rl"]
+    assert completion._complete(["cvec", "make", "--method", ""]) == ["mean", "pca"]
+    assert completion._complete(["cvec", "make", ""]) == ["::files"]
+    assert completion._complete(["cvec", "make", "cap.safetensors", ""]) == []
+    assert completion._complete(["cvec", "inspect", ""]) == ["::files"]
+    assert completion._complete(["cvec", "inspect", "a.gguf", ""]) == []
+    merge_flags = _vals(completion._complete(["cvec", "merge", "--"]))
+    assert {"--out", "--layers", "--arch", "--normalize", "--layer-policy"} <= set(merge_flags)
+    assert completion._complete(["cvec", "merge", "--layer-policy", ""]) == [
+        "union", "intersect"
+    ]
+    assert completion._complete(["cvec", "merge", ""]) == ["::files"]
+    assert completion._complete(["cvec", "merge", "a.gguf", ""]) == ["::files"]
+    assert completion._complete(["cvec", "merge", "a.gguf", "b.gguf:0.5", ""]) == ["::files"]
+
+
 def test_cluster_completes_actions_flags_and_paired_macs(tmp_path, monkeypatch):
     from gmlx.cluster import pairing
 

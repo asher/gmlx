@@ -28,6 +28,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `serve`, `kld`, `capture` and `validate`, plus `gmlx rl --adapter-type cvec`
   (with `--cvec-layers`) to train llama.cpp-compatible control vectors with
   RLVR, DPO, or SimPO.
+- `gmlx cvec make --method pca` extracts control vectors from line-for-line
+  paired prompt rows (`gmlx capture --rows`), and `gmlx cvec merge` combines
+  control-vector GGUFs linearly with per-input weights.
 - `gmlx rl` supports 3D MoE `ffn_down_exps` LoRA (`--expert-lora`), stacked
   frozen SFT continuation (`--stack-init-adapter`, `--export-delta-only`), and
   VeRA and TinyLoRA (`--adapter-type vera` and `tinylora`), exporting standard
