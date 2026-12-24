@@ -4,6 +4,7 @@ does, and waits only for chat models in use (residency). The pool here
 holds image entries whose pipelines are stand-ins, so no model loads;
 their caches are dicts of keys and bytes."""
 
+from gmlx.memory import policy as _mem_policy
 import contextlib
 import gc
 import random
@@ -78,9 +79,8 @@ class Store:
 
 
 def make_pool(monkeypatch, budget_gb, retry=1):
-    from gmlx.serve import capacity as cap
 
-    monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
     monkeypatch.setattr(residency_workers, "_holds_image_worker", lambda: True)
     monkeypatch.setattr(residency_workers, "_holds_video_worker", lambda: True)
@@ -1100,7 +1100,7 @@ def test_an_image_load_the_measure_defers_drains_the_busy_segment_for_it(
         if not seg.gone.is_set():
             cap._defer(f"{model_id} does not fit the measured room",
                        short=3 * GB)
-    monkeypatch.setattr(cap, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     with pytest.raises(cap.LoadDeferred, match="the measured room"):
         image(pool, "y", 4)
     assert seg.draining

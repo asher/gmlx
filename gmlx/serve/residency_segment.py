@@ -73,8 +73,8 @@ import weakref
 from collections import OrderedDict
 from contextvars import ContextVar
 
-from gmlx.cluster import memory as cluster_memory
-from gmlx.cluster.memory import ANY
+from gmlx.memory import reclaim as cluster_memory
+from gmlx.memory.reclaim import ANY
 
 from .residency_types import (SEGMENT_KIND, SegmentNoRoom,
                               _Drained, _DrainWait, _Entry, _log,
@@ -930,7 +930,7 @@ class _Segments:
             # snapshots still sitting in MLX's cache are reusable space.
             reclaimable = reclaimable_bytes()
             if self._headroom_fn is None:
-                from gmlx.cluster.memory import landed_in_cache
+                from gmlx.memory.reclaim import landed_in_cache
 
                 from .capacity import cap_applies
 

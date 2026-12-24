@@ -7,6 +7,7 @@ caches from a stand-in model, and the chat models are the fake stock
 loads of the pool tests."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import contextlib
 import threading
 from types import SimpleNamespace
@@ -141,7 +142,7 @@ def test_the_load_gate_refuses_a_segment_as_no_room(monkeypatch):
 
     def gate(nbytes, model_id, **kw):
         raise capacity.LoadDeferred(f"{model_id}: {nbytes} bytes do not fit")
-    monkeypatch.setattr(capacity, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     with pytest.raises(SegmentNoRoom, match="do not fit"):
         _segment(pool, "/m.gguf", 4)
     assert resident(pool) == set()
@@ -208,7 +209,7 @@ def test_a_load_that_measures_while_a_shed_segment_frees_waits_for_it(
         if not shed.gone.is_set():
             capacity._defer(f"{model_id} does not fit beside the shed "
                             "segment", short=4 * GB)
-    monkeypatch.setattr(capacity, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     assert pool.shed_segments(1) == 4 * GB
     assert held.wait(60)
     box: dict = {}
@@ -256,7 +257,7 @@ def test_a_gate_woken_before_the_shed_bytes_leave_wakes_again_when_they_do(
         elif name == "shed-wait":
             reached.set()
     pool._seam = seam
-    monkeypatch.setattr(capacity, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     assert pool.shed_segments(1) == 4 * GB
     assert held.wait(60)
     box: dict = {}
@@ -311,7 +312,7 @@ def test_the_keep_check_measures_after_the_shed_settles(monkeypatch):
         seen.append(pool.shed_segment_bytes())
         go.set()
     monkeypatch.setattr(pool, "_keep_check", keep_check)
-    monkeypatch.setattr(capacity, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     monkeypatch.setattr(residency_build, "_clear_table_step", lambda p: None)
     monkeypatch.setattr(residency_pool, "_clear_table_step", lambda p: None)
     assert pool.shed_segments(1) == 4 * GB
@@ -357,7 +358,7 @@ def test_every_settle_of_a_load_shares_its_one_deadline(monkeypatch):
         elif name == "shed-wait":
             settles.append(name)
     pool._seam = seam
-    monkeypatch.setattr(capacity, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     assert pool.shed_segments(1) == 4 * GB
     assert held.wait(60)
     box: dict = {}
@@ -398,7 +399,7 @@ def test_a_shed_teardown_that_hangs_holds_no_later_load(monkeypatch, caplog):
             held.set()
             assert go.wait(60)
     pool._seam = seam
-    monkeypatch.setattr(capacity, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     try:
         assert pool.shed_segments(1) == 4 * GB
         assert held.wait(60)
@@ -636,9 +637,9 @@ def _modeled_memory(monkeypatch, *, cap: bool, wired_cache: bool):
     too. ``on_yield`` runs once, in the keep-alive wait of the load gate."""
     import time
 
-    from gmlx.cluster import memory as cm
+    from gmlx.memory import reclaim as cm
     from gmlx.memory import ceiling as mem_ceiling, kernel as mem_kernel
-    from gmlx.serve import governor, idle_release, residency_keepalive
+    from gmlx.serve import residency_keepalive
 
     m = SimpleNamespace(landed=0, cache=0, clears=0, on_yield=None)
 
@@ -653,9 +654,9 @@ def _modeled_memory(monkeypatch, *, cap: bool, wired_cache: bool):
         5 * GB + m.landed - (m.cache if cap else 0)))
     monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: int(
         6 * GB + m.landed - (m.cache if wired_cache else 0)))
-    monkeypatch.setattr(governor, "armed_kernel_floor_bytes", lambda: 1 * GB)
-    monkeypatch.setattr(capacity, "_SETTLE_S", 0.0)
-    monkeypatch.setattr(idle_release, "before_load_gate", lambda: 0)
+    monkeypatch.setattr(_mem_policy, "armed_kernel_floor_bytes", lambda: 1 * GB)
+    monkeypatch.setattr(_mem_policy, "_SETTLE_S", 0.0)
+    monkeypatch.setattr(_mem_policy, "before_load_gate", lambda: 0)
 
     def yield_for_load(now=None, sleep=time.sleep):
         hook, m.on_yield = m.on_yield, None
@@ -712,7 +713,7 @@ def test_the_keep_check_reads_a_landed_drop_as_unwired(monkeypatch):
     MLX's cache read as wired: a MoE's keep check would stream the experts
     of a set that fits. Its read of the memory not wired clears them first,
     once."""
-    from gmlx.cluster import memory as cm
+    from gmlx.memory import reclaim as cm
     from gmlx.stream import budget as bmod
 
     m = _modeled_memory(monkeypatch, cap=False, wired_cache=True)
@@ -920,7 +921,7 @@ def test_build_segment_isolates_env_table_hold_and_weights_owner_per_thread(
 
 
 def test_shared_segment_source_key_entries_are_counted_and_shed_together(monkeypatch):
-    from gmlx.cluster import memory as cm
+    from gmlx.memory import reclaim as cm
     from gmlx.memory import ceiling as mem_ceiling
 
     for name in ("_UNTRACKED_WEIGHTS", "_UNTRACKED_OWNERS"):

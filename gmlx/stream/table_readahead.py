@@ -81,7 +81,7 @@ _WARM_FLOOR = 4 << 30
 # Pages per mincore span (16384 * 16 KiB = 256 MiB) and minimum sampling period.
 _RESIDENT_SPAN_PAGES = 16384
 _SAMPLE_PERIOD_S = 10.0
-_SAMPLE_LOCK = threading.Lock()
+_SAMPLE_LOCK = threading.RLock()
 _LIVE: weakref.WeakSet["TableReadAhead"] = weakref.WeakSet()
 _LIVE_GEN = 0
 _SAMPLE: dict = {"bytes": None, "at": None, "busy": False}
@@ -469,10 +469,11 @@ class TableReadAhead:
 def _sample_resident() -> None:
     """Take one residency sample of every open read-ahead's table."""
     total: int | None = None
-    with _SAMPLE_LOCK:
-        gen = _LIVE_GEN
-        live = list(_LIVE)
+    gen: int | None = None
     try:
+        with _SAMPLE_LOCK:
+            gen = _LIVE_GEN
+            live = list(_LIVE)
         for ra in live:
             n = ra.resident_bytes()
             if n is not None:

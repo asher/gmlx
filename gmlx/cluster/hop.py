@@ -495,7 +495,7 @@ class Hop(SegmentRef):
         ``cache``, bounded by ``cache.size() + cols`` (never widened by an
         untrusted ``meta['size']``); None outside one. Its rows may be a
         batch's whatever the stand-in says, as a prefix merge makes one."""
-        from .memory import bound_split
+        from gmlx.memory.reclaim import bound_split
 
         split = bound_split()
         if split is None or self not in getattr(split, "hops", ()):

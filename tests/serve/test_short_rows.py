@@ -6,6 +6,7 @@ Every other row, and every row on a block-tier or exact-tier model, keeps
 the path it had.
 """
 
+from gmlx.memory import policy as _mem_policy
 import dataclasses
 import importlib
 import types
@@ -18,7 +19,6 @@ import gmlx.cache.fresh_gate as fg
 import gmlx.serve.admit_gate as ag
 import gmlx.serve.bridge_vlm as serving
 import gmlx.serve.governor as gov
-import gmlx.serve.memory as server_memory
 import gmlx.serve.short_rows as sr
 import gmlx.spec.engine as engine
 import gmlx.spec.mtp_prefill as mtp_prefill
@@ -568,7 +568,7 @@ def test_the_stock_body_takes_the_group(monkeypatch):
 def test_the_admit_gate_prices_the_group(monkeypatch):
     gen = _site_gen(monkeypatch, _SEVEN)
     priced = []
-    monkeypatch.setattr(server_memory, "project_admission",
+    monkeypatch.setattr(_mem_policy, "project_admission",
                         lambda g, cands: priced.append(
                             [s[0] for s in cands]))
     assert ag._should_decline(gen) is False
@@ -597,7 +597,7 @@ def test_the_fresh_gate_walks_the_group(monkeypatch):
 
 def test_the_governor_sees_the_group(monkeypatch):
     gen = _site_gen(monkeypatch, _SEVEN)
-    monkeypatch.setattr(gov, "admission_hold_reason", lambda g: None)
+    monkeypatch.setattr(_mem_policy, "admission_hold_reason", lambda g: None)
     assert gov._prompt_may_step(gen) is True
     assert sr.admit_width(gen) == 3
     assert _pending(gen) == _AFTER

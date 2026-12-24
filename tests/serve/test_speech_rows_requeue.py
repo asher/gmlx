@@ -15,6 +15,7 @@ the real engine on a tiny LFM3."""
 
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import types
 
 import mlx.core as mx
@@ -132,7 +133,7 @@ def test_the_orange_retire_passes_over_a_speaking_row(rows, monkeypatch):
     retired = []
     monkeypatch.setattr(tg, "_rebuild_row",
                         lambda g, st, uid: retired.append(uid) or True)
-    monkeypatch.setattr(governor, "_shed_transient_bytes", lambda g, st: 0.0)
+    monkeypatch.setattr(_mem_policy, "_shed_transient_bytes", lambda g, st: 0.0)
     outcome = governor._retire_largest(gen, governor._state(gen))
     assert outcome is governor.RetireOutcome.RETIRED
     assert retired == [WRITES]

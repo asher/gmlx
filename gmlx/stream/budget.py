@@ -100,8 +100,8 @@ def _unwired_plus(freeing_bytes: Freeing) -> int | None:
     is cleared first when a take of peer bytes landed since the last
     clear, cap or not, as it reads as wired while a generation holds MLX's
     wired limit raised (``gmlx.cluster.memory.clear_if_dirty``)."""
-    from gmlx.cluster import memory as cluster_memory
     from gmlx.gen import deferred_clear
+    from gmlx.memory import reclaim as cluster_memory
     from gmlx.serve.capacity import freeing_now
 
     cluster_memory.clear_if_dirty()
@@ -215,8 +215,8 @@ def governor_headroom_bytes() -> float | None:
     """What the governor reads at its tick: ``prefill_decay.headroom_bytes``
     shifted from the full working set down to the governor ceiling, or
     measured under the wired cap where it applies."""
-    from gmlx.serve.capacity import margin
-    from gmlx.serve.governor import _headroom_and_ws
+    from gmlx.memory.ceiling import margin
+    from gmlx.memory.policy import _headroom_and_ws
 
     return _headroom_and_ws(margin())[0]
 
@@ -432,7 +432,7 @@ def price_room(costs, trained_ctx, ws: float, transient: float,
     place of ``GMLX_STREAM_KV_CTX``."""
     from gmlx.serve.decode_batch import decode_batch
     from gmlx.serve.mem_preflight import prompt_kv_bytes
-    from gmlx.serve.memory import priced_admit_reserve_bytes
+    from gmlx.memory.policy import priced_admit_reserve_bytes
 
     depth = room_depth(depth)
     width = max(1, env_int("GMLX_STREAM_KV_WIDTH", 1))

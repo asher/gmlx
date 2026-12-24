@@ -124,7 +124,7 @@ def capacity_plan(width: int, depth: int) -> dict:
     ``admit_now`` is the timing on top of it: governor not orange/red,
     nothing waiting, and at least ``width`` free decode slots (one under
     yellow). ``reason`` names the first condition that fails."""
-    from .governor import governor_stats
+    from gmlx.memory.metrics import governor_stats
     from .queue_cap import concurrency_stats
 
     width = max(1, int(width))
@@ -365,7 +365,7 @@ def estimate_request(body: dict, *, tenant_id=None) -> tuple:
            "band": None, "waiting": None, "in_flight": None,
            "decode_batch": None, "estimate_ms": None}
     try:
-        from .governor import governor_stats
+        from gmlx.memory.metrics import governor_stats
         from .queue_cap import concurrency_stats
 
         out["band"] = governor_stats().get("band")

@@ -4,6 +4,7 @@ it holds once loaded, refusal text, overcommit, and budgets of a 16 GiB
 and a 128 GiB machine. CPU."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import dataclasses
 import json
 import math
@@ -439,11 +440,10 @@ def test_overcommit_returns_the_plan(z_view, monkeypatch):
 
 def test_the_weights_gate_refuses_over_budget_and_defers_to_capacity(
         z_view, monkeypatch):
-    from gmlx.serve import capacity
 
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
     seen = []
-    monkeypatch.setattr(capacity, "preload_gate",
+    monkeypatch.setattr(_mem_policy, "preload_gate",
                         lambda b, m: seen.append((b, m)))
     p = _z(z_view, height=1024, width=1024, budget=BUDGET_16)
     memfit.gate_weights(p, "z.gguf")

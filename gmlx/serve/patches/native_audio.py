@@ -145,6 +145,28 @@ class _RowCache:
                     return True
         return False
 
+    def evict_bytes(self, want: int, keep=()) -> int:
+        """Drop least recently used entries not in ``keep`` until at least
+        ``want`` bytes have been freed. Returns exact freed bytes."""
+        want = int(want)
+        if want <= 0:
+            return 0
+        freed = 0
+        with self.lock:
+            while freed < want:
+                victim = None
+                for digest in self.entries:
+                    if digest not in keep:
+                        victim = digest
+                        break
+                if victim is None:
+                    break
+                _, old, _ = self.entries.pop(victim)
+                nb = int(old.nbytes)
+                self.bytes -= nb
+                freed += nb
+        return freed
+
 
 # id(model) -> its row cache; an entry leaves with its model.
 _CACHES: dict[int, _RowCache] = {}
@@ -160,15 +182,41 @@ _lock = threading.Lock()
 
 def row_cache(model) -> _RowCache:
     key = id(model)
+    created = False
     with _lock:
         cache = _CACHES.get(key)
         if cache is None:
             cache = _CACHES[key] = _RowCache()
+            created = True
             try:
                 weakref.finalize(model, _CACHES.pop, key, None)
             except TypeError:
                 pass             # a stand-in model: the cache stays
-        return cache
+    if created:
+        from gmlx.memory import reclaim as _reclaim
+
+        _reclaim.register_reclaimable(
+            "audio_rows",
+            "audio_rows",
+            lambda: cache_figures()[0],
+            evict_bytes,
+        )
+    return cache
+
+
+def evict_bytes(want: int) -> int:
+    """Evict least-recently-used audio row cache entries up to ``want`` bytes."""
+    want = int(want)
+    if want <= 0:
+        return 0
+    freed = 0
+    with _lock:
+        caches = list(_CACHES.values())
+    for cache in caches:
+        if freed >= want:
+            break
+        freed += cache.evict_bytes(want - freed)
+    return freed
 
 
 def cache_figures() -> tuple[int, int | None]:

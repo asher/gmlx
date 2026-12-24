@@ -5,6 +5,7 @@ unused (pinned APC_ENABLED=0 around the stock load; the effective enablement
 crosses as GMLX_APC_ENABLED). CPU-only, fake stock loads, no model files."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import os
 from types import SimpleNamespace
 
@@ -1088,13 +1089,12 @@ def test_store_stops_at_kernel_floor(monkeypatch):
     # A block store is one call between governed ticks; it must stop
     # wiring pages itself when the kernel is below the floor.
     import mlx.core as mx
-    import gmlx.serve.kernel_vm as kv
+    from gmlx.memory import kernel as _mem_kernel
     from gmlx.cache.apc_manager import GmlxAPCManager
 
-    import gmlx.serve.governor as gov
 
     monkeypatch.delenv("GMLX_APC_PAGED", raising=False)
-    monkeypatch.setattr(gov, "_ARMED_FLOOR", 8e9)   # as install_governor arms it
+    monkeypatch.setattr(_mem_policy, "_ARMED_FLOOR", 8e9)   # as install_governor arms it
     man = GmlxAPCManager(num_blocks=16, block_size=16)
     ids = list(range(96))
     lk = [mx.random.normal((1, 2, 96, 8)).astype(mx.float16)]
@@ -1105,13 +1105,13 @@ def test_store_stops_at_kernel_floor(monkeypatch):
         calls.append(1)
         return 100e9 if len(calls) <= 2 else 1e9   # floor hit at block 3
 
-    monkeypatch.setattr(kv, "unwired_bytes", scripted)
+    monkeypatch.setattr(_mem_kernel, "unwired_bytes", scripted)
     blocks = man.store_kv_blocks(ids, lk, lv, extra_hash=0)
     man.release(blocks)
     assert len(blocks) == 2
     assert man.stats.rejects_by_reason.get("kernel_floor") == 1
 
-    monkeypatch.setattr(gov, "_ARMED_FLOOR", 0.0)   # no governor installed
+    monkeypatch.setattr(_mem_policy, "_ARMED_FLOOR", 0.0)   # no governor installed
     man2 = GmlxAPCManager(num_blocks=16, block_size=16)
     blocks = man2.store_kv_blocks(ids, lk, lv, extra_hash=0)
     man2.release(blocks)
@@ -1124,15 +1124,14 @@ def test_store_beside_other_apps_memory_stores_every_block(monkeypatch):
     # near empty, but their memory is the kernel's to compress, so every
     # block stores.
     import mlx.core as mx
-    import gmlx.serve.kernel_vm as kv
+    from gmlx.memory import kernel as _mem_kernel
     from gmlx.cache.apc_manager import GmlxAPCManager
 
-    import gmlx.serve.governor as gov
 
     monkeypatch.delenv("GMLX_APC_PAGED", raising=False)
-    monkeypatch.setattr(gov, "_ARMED_FLOOR", 8e9)
-    monkeypatch.setattr(kv, "unwired_bytes", lambda: 40e9)
-    monkeypatch.setattr(kv, "reclaimable_bytes", lambda: 1e9)
+    monkeypatch.setattr(_mem_policy, "_ARMED_FLOOR", 8e9)
+    monkeypatch.setattr(_mem_kernel, "unwired_bytes", lambda: 40e9)
+    monkeypatch.setattr(_mem_kernel, "reclaimable_bytes", lambda: 1e9)
     man = GmlxAPCManager(num_blocks=16, block_size=16)
     lk = [mx.random.normal((1, 2, 96, 8)).astype(mx.float16)]
     lv = [mx.random.normal((1, 2, 96, 8)).astype(mx.float16)]

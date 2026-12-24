@@ -2,6 +2,7 @@
 under memory pressure and when other apps are being squeezed, and a model
 load waits out the lapse first."""
 
+from gmlx.memory import policy as _mem_policy
 import queue
 
 import pytest
@@ -20,9 +21,9 @@ def rig(monkeypatch):
     monkeypatch.setattr(rk, "_reclaimable", lambda: state["reclaimable"])
     monkeypatch.setattr(rk, "_ram", lambda: 128e9)
     monkeypatch.setattr(rk, "_baseline", None)
-    monkeypatch.setattr(ir, "_pressure_level", lambda: state["level"])
-    monkeypatch.setattr(ir, "_unwired", lambda: state["unwired"])
-    monkeypatch.setattr(ir, "_floor", lambda: 4e9)
+    monkeypatch.setattr(_mem_policy, "_idle_pressure_level", lambda: state["level"])
+    monkeypatch.setattr(_mem_policy, "_idle_unwired", lambda: state["unwired"])
+    monkeypatch.setattr(_mem_policy, "_idle_floor", lambda: 4e9)
     monkeypatch.setattr(rk, "_last_active", None)
     monkeypatch.setattr(rk, "_last_beat", None)
     monkeypatch.setattr(rk, "_yielded", False)
@@ -127,3 +128,15 @@ def test_the_idle_engine_loop_runs_the_keepalive(rig, monkeypatch):
     clock["t"] = 101.5
     collect(rg, active=False, idle_timeout=0.01)
     assert rig["beats"] == [1]
+
+
+def test_real_memory_helpers_import_and_return_expected_types():
+    """Real unstubbed helpers resolve cleanly without ImportError."""
+    recl = rk._reclaimable()
+    ram = rk._ram()
+    comp = rk._compressor()
+    press = rk._pressure()
+    assert recl is None or isinstance(recl, int)
+    assert ram is None or isinstance(ram, int)
+    assert comp is None or isinstance(comp, int)
+    assert isinstance(press, bool)

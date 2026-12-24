@@ -7,6 +7,7 @@ load that waited for it and measures the memory then is not refused for
 them, and the other threads run while it waits."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import contextlib
 import threading
 import time
@@ -21,7 +22,6 @@ import gmlx.device as device
 import gmlx.gen.prefill_decay as pd
 import gmlx.memory.ceiling as mem_ceiling
 import gmlx.serve.capacity as capacity
-import gmlx.serve.idle_release as idle_release
 import gmlx.serve.residency_keepalive as keepalive
 import gmlx.spec.helpers as spec_helpers
 import gmlx.stream.table_hold as th
@@ -180,10 +180,10 @@ def test_a_load_that_waits_for_the_drop_measures_the_table_gone(
     held = ts.hold_gathered_tables(model, path)
     assert held == table
     launches, iters = _launches_for(STEP_S)
-    monkeypatch.setattr(idle_release, "before_load_gate", lambda: 0)
+    monkeypatch.setattr(_mem_policy, "before_load_gate", lambda: 0)
     monkeypatch.setattr(keepalive, "yield_for_load", lambda *a, **k: 0.0)
     monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 1e15)
-    monkeypatch.setattr(capacity, "_kernel_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "_kernel_gate", lambda *a, **k: None)
 
     ready, go, done = threading.Event(), threading.Event(), threading.Event()
     measured = threading.Event()

@@ -7,6 +7,7 @@ footprint + clock + in-flight reader, so no GPU and no model files - save the
 media wired hold tests, which read MLX's own wired limit on a Metal device."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import contextlib
 import contextvars
 import os
@@ -773,9 +774,8 @@ def test_an_image_route_naming_an_unknown_model_is_a_404(monkeypatch, mixed_cfg)
 
 
 def test_acquire_image_model_builds_the_image_kind(monkeypatch, mixed_cfg):
-    from gmlx.serve import capacity as cap
 
-    monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     proxy, pool, seen_env, _td = make_pool()
     specs = []
     pool._image_fns = (lambda spec: 9 * GB,
@@ -864,14 +864,13 @@ def test_an_image_request_after_a_chat_turn_holds_mlxs_wired_limit_at_0_from_its
     import mlx.core as mx
 
     from gmlx.memory import limits as mem_limits
-    from gmlx.serve import capacity as cap
     from gmlx.serve import image_service as svc
 
     mem_limits.cover_outside_asks()
     real = mem_limits._wired_down()
     assert real is not mx.set_wired_limit
     ws = mx.device_info()["max_recommended_working_set_size"]
-    monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     proxy, pool, _env, _td = make_pool()
     seen = {}
 
@@ -912,13 +911,12 @@ def test_an_image_request_that_ends_without_its_job_gives_the_wired_limit_back(
 
     from gmlx.image.vae import VAEError
     from gmlx.memory import limits as mem_limits
-    from gmlx.serve import capacity as cap
     from gmlx.serve import image_service as svc
 
     mem_limits.cover_outside_asks()
     real = mem_limits._wired_down()
     ws = mx.device_info()["max_recommended_working_set_size"]
-    monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     proxy, pool, _env, _td = make_pool()
 
     def build(spec):
@@ -954,11 +952,10 @@ def test_a_video_model_loads_and_releases_through_its_own_kind(monkeypatch,
     runtime view names it by its id, and its eviction releases it through
     the video release."""
     from gmlx.config import build_config
-    from gmlx.serve import capacity as cap
 
     serving.register_resolved_models(build_config(_VIDEO))
     request.addfinalizer(serving.clear_resolved_models)
-    monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     proxy, pool, seen_env, _td = make_pool()
     calls = []
     pool._image_fns = tuple(
@@ -990,14 +987,13 @@ def test_two_video_entries_apart_only_in_int8_load_apart(monkeypatch,
     turn, each load at their own setting: the pool does not hand one the
     other's DiT."""
     from gmlx.config import build_config
-    from gmlx.serve import capacity as cap
 
     h3 = _VIDEO["video_models"]["h3"]
     serving.register_resolved_models(build_config({**_VIDEO, "video_models": {
         "h3": {**h3, "defaults": {"int8": "off"}},
         "h3-int8": {**h3, "defaults": {"int8": "all"}}}}))
     request.addfinalizer(serving.clear_resolved_models)
-    monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     proxy, pool, seen_env, _td = make_pool()
     loads = []
     pool._video_fns = (lambda spec: 30 * GB,
@@ -1580,9 +1576,8 @@ def test_the_chat_warm_never_loads_an_image_model(monkeypatch, mixed_cfg):
 
 
 def _image_pool(monkeypatch, footprint):
-    from gmlx.serve import capacity as cap
 
-    monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     proxy, pool, _seen, _td = make_pool()
     pool._image_fns = (footprint, lambda spec: "PIPE", lambda box: box.clear())
     return pool
@@ -1627,7 +1622,7 @@ def test_a_deferred_image_load_is_the_typed_503(monkeypatch, mixed_cfg):
     def deferred(*a, **k):
         raise cap.LoadDeferred("model load deferred: zit")
 
-    monkeypatch.setattr(cap, "preload_gate", deferred)
+    monkeypatch.setattr(_mem_policy, "preload_gate", deferred)
     monkeypatch.setattr(
         residency, "_http_from_load_deferred",
         lambda mid, e: HTTPException(status_code=503, detail={"error": {

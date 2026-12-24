@@ -10,6 +10,7 @@ tests, with a stand-in template, so no file loads."""
 
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import logging
 import threading
 
@@ -46,7 +47,7 @@ def d1_app(app, monkeypatch):  # noqa: F811
                       lambda t: [i % 64 for i in _encode(t)])
     monkeypatch.setattr(route, "_d1_target", lambda *a, **k: True)
     monkeypatch.setattr(route, "_d1_for", lambda rg: fmt)
-    monkeypatch.setattr(mem_preflight, "available_drained_bytes", lambda: 10 ** 12)
+    monkeypatch.setattr(_mem_policy, "available_drained_bytes", lambda: 10 ** 12)
     client = app.use(diffusion_model=False)
     app.rg.model = _model(mx)
     app.client = client
@@ -55,13 +56,13 @@ def d1_app(app, monkeypatch):  # noqa: F811
 
 def test_a_d1_request_answers_from_the_decision_forward(d1_app, monkeypatch):
     seen = []
-    real = mem_preflight.preflight_decision
+    real = _mem_policy.preflight_decision
 
     def preflight(*a, **k):
         seen.append(job_route.decision_turn_held())
         return real(*a, **k)
 
-    monkeypatch.setattr(mem_preflight, "preflight_decision", preflight)
+    monkeypatch.setattr(_mem_policy, "preflight_decision", preflight)
     r = d1_app.client.post("/v1/systemone", json=_body())
     assert r.status_code == 200, r.text
     out = r.json()
@@ -100,7 +101,7 @@ def test_a_prompt_over_the_cap_is_a_400(d1_app, monkeypatch):
 
 
 def test_a_decision_that_does_not_fit_in_memory_is_a_400(d1_app, monkeypatch):
-    monkeypatch.setattr(mem_preflight, "available_drained_bytes", lambda: 1)
+    monkeypatch.setattr(_mem_policy, "available_drained_bytes", lambda: 1)
     r = d1_app.client.post("/v1/systemone", json=_body())
     assert r.status_code == 400
     assert "memory ceiling" in r.text
@@ -116,7 +117,7 @@ def test_unread_fields_are_named_in_the_warning(d1_app, caplog):
 
 
 def test_the_row_cap_from_the_preflight_splits_the_batch(d1_app, monkeypatch):
-    monkeypatch.setattr(mem_preflight, "preflight_decision",
+    monkeypatch.setattr(_mem_policy, "preflight_decision",
                         lambda *a, **k: (lambda n: 1))
     r = d1_app.client.post("/v1/systemone", json=_body())
     assert r.status_code == 200, r.text
@@ -169,7 +170,7 @@ def test_the_preflight_caps_rows_by_the_price(monkeypatch):
                            intermediate_size=7680)
     rg = SimpleNamespace(model=SimpleNamespace(args=args))
     room = price_bytes(args, 3, 8192)
-    monkeypatch.setattr(mem_preflight, "available_drained_bytes", lambda: room)
+    monkeypatch.setattr(_mem_policy, "available_drained_bytes", lambda: room)
     cap = mem_preflight.preflight_decision(rg, [8192, 100])
     assert cap(8192) == 3
     assert cap(100) > 3
@@ -181,5 +182,5 @@ def test_the_preflight_caps_rows_by_the_price(monkeypatch):
     with pytest.raises(_GEN.PromptTooLongError, match="memory ceiling"):
         mem_preflight.preflight_decision(rg, [100], media_peak=room + 1)
     # Without a memory probe, each batch holds one row.
-    monkeypatch.setattr(mem_preflight, "available_drained_bytes", lambda: None)
+    monkeypatch.setattr(_mem_policy, "available_drained_bytes", lambda: None)
     assert mem_preflight.preflight_decision(rg, [100])(100) == 1

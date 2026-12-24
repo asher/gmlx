@@ -3,6 +3,7 @@
 it may hold, the governor's release, the drafter state it reads, the
 worker that runs it and the switch that stores before the last token."""
 
+from gmlx.memory import reclaim as _mem_reclaim
 import threading
 from types import SimpleNamespace
 
@@ -21,7 +22,7 @@ def held(monkeypatch):
     monkeypatch.setattr(spec, "_STORE_WHEN_IDLE", True)
     monkeypatch.setattr(spec, "_RETIRE_AFTER_FINAL", True)
     monkeypatch.setattr(spec, "_held_stores", [])
-    monkeypatch.setattr(gov, "_REG", dict(gov._REG))
+    monkeypatch.setattr(_mem_reclaim, "_REG", dict(gov._REG))
     free = {"bytes": 8 << 30}
     monkeypatch.setattr(kvm, "available_bytes", lambda: free["bytes"])
     stored = []

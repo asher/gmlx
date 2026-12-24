@@ -4,6 +4,8 @@ resolution). CPU-only - fake stock load/teardown and injected footprints, so no
 GPU, no model files, no mlx_vlm.server mutation."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
+from gmlx.memory import reclaim as _mem_reclaim
 from contextvars import copy_context
 from types import SimpleNamespace
 
@@ -211,8 +213,8 @@ def test_unload_leaves_no_drafter_prefix_layer_with_the_governor(monkeypatch):
     import gmlx.serve.governor as gov
     import gmlx.spec.engine as eng
 
-    monkeypatch.setattr(gov, "_REG", {})
-    monkeypatch.setattr(gov, "_SPEC_PREFIX_REFS", {})
+    monkeypatch.setattr(_mem_reclaim, "_REG", {})
+    monkeypatch.setattr(_mem_reclaim, "_SPEC_PREFIX_REFS", {})
     monkeypatch.setattr(eng, "_SPEC_APC_DISABLED", False)
     proxy = _RuntimeProxy(_FakeOriginal())
     layers = {}
@@ -264,8 +266,8 @@ def test_a_swap_hands_the_governor_the_next_models_prompt_cache_pool(
     pool the server holds, not the one it unloaded."""
     import gmlx.serve.governor as gov
 
-    monkeypatch.setattr(gov, "_REG", {})
-    monkeypatch.setattr(gov, "_APC_REFS", {})
+    monkeypatch.setattr(_mem_reclaim, "_REG", {})
+    monkeypatch.setattr(_mem_reclaim, "_APC_REFS", {})
     proxy = _RuntimeProxy(_FakeOriginal())
     pools = {}
 
@@ -571,7 +573,7 @@ def test_streaming_build_lowers_the_wired_limit_and_credits_the_walk(monkeypatch
     monkeypatch.setattr(cap, "streamed_expert_bytes", lambda p: 330 * GB)
     monkeypatch.setattr(cap, "install_boot_table",
                         lambda path, b, label, env=None: None)
-    monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     monkeypatch.setenv("GMLX_DECODE_ARENA_GB", "60")
     seen = []
     monkeypatch.setattr(wired_limit, "_neutralize_wired_limit_sweep",
@@ -660,7 +662,7 @@ def test_a_build_credits_no_table_it_reads_from_the_file(
     monkeypatch.setattr(cap, "streamed_expert_bytes", lambda p: int(experts))
     monkeypatch.setattr(cap, "install_boot_table",
                         lambda path, b, label, env=None: None)
-    monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     monkeypatch.setattr(wired_limit, "_neutralize_wired_limit_sweep",
                         lambda: None)
     seen = []
@@ -736,7 +738,7 @@ def test_a_table_only_build_with_an_untracked_table_leaves_the_limit_free(
     monkeypatch.setattr(cap, "install_boot_table",
                         lambda path, b, label, env=None: None)
     seen = []
-    monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: seen.append(
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: seen.append(
         ("gate", cap.cap_applies())))
     monkeypatch.setattr(wired_limit, "_neutralize_wired_limit_sweep",
                         lambda: seen.append("pinned"))
@@ -1362,7 +1364,7 @@ def test_load_gate_keeps_the_resident_streams_ring_and_kv_room(monkeypatch):
 
     seen = []
     monkeypatch.setattr(
-        cap, "preload_gate",
+        _mem_policy, "preload_gate",
         lambda w, m, streaming=False, reserved_bytes=0.0, **k:
             seen.append(int(reserved_bytes)))
     monkeypatch.setattr(cap, "install_boot_table",
@@ -1412,15 +1414,14 @@ def _ds41_beside(monkeypatch, *, ws, budget, headroom, unwired,
     import gmlx.memory.ceiling as mem_ceiling
     import gmlx.memory.kernel as mem_kernel
     import gmlx.serve.capacity as cap
-    import gmlx.serve.governor as gov
 
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
     monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: headroom)
     monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: ws)
     monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: budget)
-    monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 4e9)
+    monkeypatch.setattr(_mem_policy, "armed_kernel_floor_bytes", lambda: 4e9)
     monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: unwired)
-    monkeypatch.setattr(cap, "_settle_unwired", lambda f, free, n: free)
+    monkeypatch.setattr(_mem_policy, "_settle_unwired", lambda f, free, n: free)
     monkeypatch.setattr(cap, "install_boot_table",
                         lambda path, b, label, env=None: None)
     proxy = _RuntimeProxy(_FakeOriginal())
@@ -1528,7 +1529,7 @@ def test_streaming_entry_is_priced_at_every_token_plus_arena(monkeypatch):
                                                    ring_fits=True)))
     monkeypatch.setattr(cap, "install_boot_table",
                         lambda path, b, label, env=None: None)
-    monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     proxy = _RuntimeProxy(_FakeOriginal())
     feeder = SimpleNamespace(nominal_bytes=70 * GB)
     stock = SimpleNamespace(_kq_decode_feeder=feeder,
@@ -1604,7 +1605,7 @@ def _table_only_header(monkeypatch, budget=130 * GB, unwired=1000 * GB,
     monkeypatch.setattr(bmod, "unwired_ram_bytes",
                         unwired if callable(unwired) else lambda: unwired)
     monkeypatch.setattr(bmod, "kernel_floor_bytes", lambda: 0.0)
-    monkeypatch.setattr(cap, "_SETTLE_STEP_S", 0)
+    monkeypatch.setattr(_mem_policy, "_SETTLE_STEP_S", 0)
     # A streamed chunk's room would be 50 GB larger.
     monkeypatch.setattr(
         bmod, "kv_room_bytes", lambda *a, resident=False, **k: SimpleNamespace(
@@ -1640,7 +1641,7 @@ def _table_only_pool(monkeypatch, streamed_model, evict=False):
     tables = []
     monkeypatch.setattr(cap, "install_boot_table",
                         lambda path, b, label, env=None: tables.append(b))
-    monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     proxy = _RuntimeProxy(_FakeOriginal())
     credits = []
 
@@ -1687,7 +1688,7 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
         if gate_bytes > 130 * GB:
             raise cap.LoadDeferred("short of the memory free now")
 
-    monkeypatch.setattr(cap, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     with caplog.at_level("WARNING", logger="gmlx.serve.residency"):
         entry = pool.acquire("a.gguf", None, "auto",
                              build_spec=SimpleNamespace(stream=None))
@@ -1709,7 +1710,7 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
     def defer(*a, **k):
         raise cap.LoadDeferred("short of the memory free now")
 
-    monkeypatch.setattr(cap, "preload_gate", defer)
+    monkeypatch.setattr(_mem_policy, "preload_gate", defer)
     with caplog.at_level("WARNING", logger="gmlx.serve.residency"), \
             pytest.raises(cap.LoadDeferred):
         pool.acquire("a.gguf", None, "auto",
@@ -1718,7 +1719,7 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
     if whole:
         # Then built with the memory to hold it whole: the table is held
         # again, and the build is priced the same.
-        monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
+        monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
         with caplog.at_level("WARNING", logger="gmlx.serve.residency"):
             entry = pool.acquire("a.gguf", None, "auto",
                                  build_spec=SimpleNamespace(stream=None))
@@ -1795,7 +1796,7 @@ def test_a_hy4_flash_build_says_where_its_engram_table_is(
     table = 96 << 20
     monkeypatch.setattr(bmod, "unwired_ram_bytes", lambda: 1000 * GB)
     monkeypatch.setattr(bmod, "kernel_floor_bytes", lambda: 0.0)
-    monkeypatch.setattr(cap, "_SETTLE_STEP_S", 0)
+    monkeypatch.setattr(_mem_policy, "_SETTLE_STEP_S", 0)
     monkeypatch.setattr(
         bmod, "kv_room_bytes", lambda *a, **k: SimpleNamespace(
             bytes=0, priced=False, depth=0))
@@ -1981,7 +1982,6 @@ def test_a_build_right_after_an_unload_keeps_its_experts_in_memory(
     build unwires its pages, and 200 GB once they land: the 150 GB set
     beside its 20 GB room is judged on the memory that landed, and its
     experts stay in memory, its table held as the room a reclaim frees."""
-    import gmlx.serve.capacity as cap
     import gmlx.stream.table_stream as ts
 
     monkeypatch.setattr(ts, "_FOR_MEMORY", set())
@@ -1994,7 +1994,7 @@ def test_a_build_right_after_an_unload_keeps_its_experts_in_memory(
         landed.append(True)
         return sample()
 
-    monkeypatch.setattr(cap, "_settle_unwired", settle)
+    monkeypatch.setattr(_mem_policy, "_settle_unwired", settle)
     model = SimpleNamespace(_kq_streaming=False, tables=False)
     pool, tables, _credits, _asked = _table_only_pool(monkeypatch, model)
     entry = pool.acquire("a.gguf", None, "auto",
@@ -2773,10 +2773,9 @@ def make_mixed_pool(budget_gb, footprints_gb, image_gb, monkeypatch=None):
     """A pool whose chat builds take the fake stock loaders and whose image
     builds take injected (footprint, load, release) functions sized from
     ``image_gb``: image path -> GB."""
-    from gmlx.serve import capacity as cap
 
     if monkeypatch is not None:
-        monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
+        monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     proxy, pool, teardowns = make_pool(budget_gb, footprints_gb)
     loads, releases = [], []
 
@@ -3052,12 +3051,11 @@ def test_an_image_gguf_takes_no_chat_preflight(monkeypatch, tmp_path):
 
 
 def test_an_image_build_takes_the_load_gate_as_an_image(monkeypatch):
-    from gmlx.serve import capacity as cap
 
     _, pool, _, loads, _ = make_mixed_pool(
         100, {}, {"/dit.safetensors": 9}, monkeypatch)
     gated = []
-    monkeypatch.setattr(cap, "preload_gate",
+    monkeypatch.setattr(_mem_policy, "preload_gate",
                         lambda b, m, **k: gated.append((b, m, k.get("image"))))
     acquire_image(pool, "/dit.safetensors")
     assert gated == [(9 * GB, "/dit.safetensors", True)]
@@ -3095,7 +3093,7 @@ def test_a_refused_chat_load_installs_no_boot_table(monkeypatch):
         order.append("gate")
         raise RuntimeError("model does not fit")
 
-    monkeypatch.setattr(cap, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     monkeypatch.setattr(cap, "install_boot_table",
                         lambda *a, **k: order.append("table"))
     with pytest.raises(RuntimeError, match="does not fit"):
@@ -3167,7 +3165,7 @@ def test_text_adapters_price_twice_their_files_in_every_figure(monkeypatch,
     assert residency.text_adapter_bytes(spec) == add
     assert residency.text_adapter_bytes(bare) == 0
     gates, tables = [], []
-    monkeypatch.setattr(cap, "preload_gate",
+    monkeypatch.setattr(_mem_policy, "preload_gate",
                         lambda w, m, **k: gates.append(int(w)))
     monkeypatch.setattr(cap, "install_boot_table",
                         lambda path, b, label, env=None: tables.append(int(b)))

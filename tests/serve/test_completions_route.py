@@ -5,6 +5,7 @@ accounting and the default max_tokens. CPU-only - the engine is a stub
 ResponseGenerator whose tokenizer is a real GGUF one, no model load."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import importlib
 import json
 import threading
@@ -527,7 +528,7 @@ def scoring(monkeypatch):
     run_on_engine that drives the job's steps on this thread, and a
     preflight that records its calls."""
     from gmlx.gen import score_reader
-    from gmlx.serve import engine_jobs, mem_preflight
+    from gmlx.serve import engine_jobs
 
     state = types.SimpleNamespace(reader=_Reader(), runs=[], priced=[],
                                   kept=None)
@@ -544,7 +545,7 @@ def scoring(monkeypatch):
             return e.value
 
     monkeypatch.setattr(engine_jobs, "run_on_engine", run)
-    monkeypatch.setattr(mem_preflight, "preflight_scoring",
+    monkeypatch.setattr(_mem_policy, "preflight_scoring",
                         lambda rg, n, reader=None: state.priced.append(n))
     return state
 
@@ -675,7 +676,7 @@ def test_a_refused_model_gets_a_400_that_names_it(scoring):
 
 
 def test_scoring_failures_map_to_http_errors(scoring, monkeypatch):
-    from gmlx.serve import engine_jobs, mem_preflight
+    from gmlx.serve import engine_jobs
 
     client, _ = _client()
     body = {"model": "m", "prompt": [5, 6], "echo": True, "logprobs": 0,
@@ -684,11 +685,11 @@ def test_scoring_failures_map_to_http_errors(scoring, monkeypatch):
     def too_long(rg, n, reader=None):
         raise _GEN.PromptTooLongError("prompt is too long for the memory")
 
-    monkeypatch.setattr(mem_preflight, "preflight_scoring", too_long)
+    monkeypatch.setattr(_mem_policy, "preflight_scoring", too_long)
     r = client.post("/v1/completions", json=body)
     assert r.status_code == 400 and "too long" in r.json()["detail"]
     assert not scoring.runs
-    monkeypatch.setattr(mem_preflight, "preflight_scoring",
+    monkeypatch.setattr(_mem_policy, "preflight_scoring",
                         lambda rg, n, reader=None: None)
 
     def timeout(rg, job, **kw):

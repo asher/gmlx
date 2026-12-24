@@ -10,6 +10,8 @@ snapshot store and the prompt cache pool are stand-ins, and the headroom
 is scripted from what each holder gave back."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
+from gmlx.memory import reclaim as _mem_reclaim
 import contextlib
 import importlib
 import threading
@@ -18,12 +20,11 @@ from types import SimpleNamespace
 
 import pytest
 
-import gmlx.cluster.memory as cm
+import gmlx.memory.reclaim as cm
 import gmlx.gen.prefill_decay as pd
 import gmlx.memory.ceiling as mem_ceiling
 import gmlx.serve.admit_gate as ag
 import gmlx.serve.governor as gov
-import gmlx.serve.memory as sm
 from gmlx._vendor.mlx_vlm.generate import ar
 from gmlx.serve.residency import SEGMENT_KIND
 from test_admit_gate import FakeBatch, FakeGen, FakeKV, _Clock, _fake_next, _pending
@@ -102,12 +103,12 @@ def rig(monkeypatch):
     clock = _Clock()
     monkeypatch.setattr(ag, "time", SimpleNamespace(perf_counter=clock))
     ag.install_admit_headroom_gate()
-    monkeypatch.setattr(sm, "admission_slack_bytes", lambda gen, n: 0.0)
+    monkeypatch.setattr(_mem_policy, "admission_slack_bytes", lambda gen, n: 0.0)
     monkeypatch.setitem(gov._STATS, "shortfall_evictions", 0)
-    monkeypatch.setattr(gov, "_REG", {})
-    monkeypatch.setattr(gov, "_PEER_BOOK", [])
+    monkeypatch.setattr(_mem_reclaim, "_REG", {})
+    monkeypatch.setattr(_mem_policy, "_PEER_BOOK", [])
     monkeypatch.setattr(cm, "_dirty", False)
-    monkeypatch.setattr(gov, "_SHEDS", [])
+    monkeypatch.setattr(_mem_policy, "_SHEDS", [])
     # An empty weight estimate: the segments' zero-copy layers count in it.
     for name in ("_UNTRACKED_WEIGHTS", "_UNTRACKED_OWNERS",
                  "_STREAMED_TRACKED", "_STREAMED_CAP", "_BUILD_CREDIT"):
@@ -175,13 +176,13 @@ def _join(rig, projected_gb, free_gb, store=None, segs=(), prompt=None,
                 + snaps0 - (store.nbytes() if store is not None else 0)
                 + prompt0 - (prompt.held if prompt is not None else 0))
 
-    rig.mp.setattr(gov, "_headroom_and_ws", lambda margin: (head(), 100e9))
+    rig.mp.setattr(_mem_policy, "_headroom_and_ws", lambda margin: (head(), 100e9))
 
     def project(gen, cands):
         gen._kq_admit_last_projection = (time.perf_counter(), box.projected)
         return box.projected, box.gate_head, "kv"
 
-    rig.mp.setattr(sm, "project_admission", project)
+    rig.mp.setattr(_mem_policy, "project_admission", project)
     g = FakeGen(rows=1, pending=(1,))
     g._kq_admit_kv_rates = {"k": {"rate": 1.0, "window": None}}
     if prompt is not None:
@@ -221,7 +222,7 @@ def _wired(rig, segs):
             back.append(e)
     _under_the_wired_cap(rig)
     rig.mp.setattr(gov.mx, "clear_cache", clear)
-    rig.mp.setattr(gov, "_headroom_and_ws",
+    rig.mp.setattr(_mem_policy, "_headroom_and_ws",
                    lambda margin: ((1 + 4 * len(back)) * GB, 100e9))
     return clears
 
@@ -452,7 +453,7 @@ def test_a_row_requeued_during_the_wait_evicts_once_for_its_own_need(rig):
     admitted, then the join."""
     _, segs = _peers(rig, segs=(4, 4, 4))
     g, _ = _join(rig, 3, 1, segs=segs)
-    rig.mp.setattr(gov, "time", SimpleNamespace(perf_counter=rig.clock))
+    rig.mp.setattr(_mem_policy, "time", SimpleNamespace(perf_counter=rig.clock))
     st = gov._state(g)
     with _teardowns_held(rig.pool):
         _pass(rig, g)
@@ -560,8 +561,8 @@ def test_a_landing_that_fits_clears_the_retry_stamp_of_the_wait(rig):
     to free, which stamps the retry. Back at its size, it fits once the
     teardown lands, and the landing clears the stamp: the next join, over
     by less than the prompt cache pool holds, takes it from there at once."""
-    rig.mp.setattr(gov, "_SHORTFALL_RETRY_S", 3600.0)
-    rig.mp.setattr(sm, "admission_slack_bytes", lambda gen, n: 0.25 * GB)
+    rig.mp.setattr(_mem_policy, "_SHORTFALL_RETRY_S", 3600.0)
+    rig.mp.setattr(_mem_policy, "admission_slack_bytes", lambda gen, n: 0.25 * GB)
     _, segs = _peers(rig, segs=(4,))
     prompt = _PromptPool(4)
     g, box = _join(rig, 3, 1, segs=segs, prompt=prompt)
@@ -589,7 +590,7 @@ def test_a_shed_takes_peer_bytes_first_and_the_caches_only_the_rest(rig):
     2.5 GB of it."""
     store, segs = _peers(rig, snaps=(1,), segs=(2,))
     reg = _Registered(8)
-    rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    rig.mp.setattr(_mem_reclaim, "_REG", {"local": (reg.nbytes, reg.evict)})
     with _teardowns_held(rig.pool):
         assert gov._evict_registered(0.5) == 5.5 * GB
         assert cm.peer_pending_bytes() == 2 * GB
@@ -603,7 +604,7 @@ def test_peer_bytes_that_cover_the_need_spare_the_caches(rig):
     and the other segment stay."""
     store, segs = _peers(rig, snaps=(1,), segs=(2, 1))
     reg = _Registered(8)
-    rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    rig.mp.setattr(_mem_reclaim, "_REG", {"local": (reg.nbytes, reg.evict)})
     assert gov._evict_registered(0.25) == 3 * GB
     assert reg.asked == [] and store.held == []
     assert [rig.pool._in_pool(e) for e in segs] == [False, True]
@@ -625,7 +626,7 @@ def test_a_byte_deficit_that_peer_bytes_cover_spares_the_caches(rig):
     By bytes, the 3 GB snapshot covers it and the rest stays."""
     store, segs = _peers(rig, snaps=(3,), segs=(4,))
     reg = _Registered(1)
-    rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    rig.mp.setattr(_mem_reclaim, "_REG", {"local": (reg.nbytes, reg.evict)})
     want = gov._floor_deficit(3.5 * GB, 4 * GB)
     assert 1 * GB < want <= 3 * GB
     assert gov._evict_registered(want=want) == 3 * GB
@@ -636,7 +637,7 @@ def test_a_byte_deficit_that_peer_bytes_cover_spares_the_caches(rig):
 def test_a_byte_deficit_past_the_peer_bytes_sheds_the_rest_of_the_caches(rig):
     store, segs = _peers(rig, snaps=(1,))
     reg = _Registered(8)
-    rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    rig.mp.setattr(_mem_reclaim, "_REG", {"local": (reg.nbytes, reg.evict)})
     assert gov._evict_registered(want=3 * GB) == 3 * GB
     assert reg.asked == [2 / 8] and store.held == []
 
@@ -648,19 +649,19 @@ def test_a_first_floor_dip_frees_its_deficit_from_peer_bytes(rig, raised):
     At wired limit 0, as a streamed model pins it, the order is the same:
     peer snapshots first, then the local caches. The kernel's second read
     gains only the bytes the shed freed."""
-    rig.mp.setattr(gov, "_wired_limit_raised", lambda: raised)
-    rig.mp.setattr(gov, "_ARMED_FLOOR", gov._ARMED_FLOOR)
+    rig.mp.setattr(_mem_policy, "_wired_limit_raised", lambda: raised)
+    rig.mp.setattr(_mem_policy, "_ARMED_FLOOR", gov._ARMED_FLOOR)
     rig.mp.setitem(gov._STATS, "kernel_floor", gov._STATS.get("kernel_floor"))
     rig.mp.setenv("GMLX_GOV_KERNEL_FLOOR_GB", "4")
     store, _ = _peers(rig, snaps=(3, 1))
     reg = _Registered(1)
-    rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    rig.mp.setattr(_mem_reclaim, "_REG", {"local": (reg.nbytes, reg.evict)})
     held0 = store.nbytes() + reg.held
 
     def kernel_unwired():
         return 3.5e9 + held0 - store.nbytes() - reg.held
-    rig.mp.setattr(gov, "_kernel_unwired", kernel_unwired)
-    rig.mp.setattr(gov, "_headroom_and_ws", lambda margin: (50 * GB, 100e9))
+    rig.mp.setattr(_mem_policy, "_kernel_unwired", kernel_unwired)
+    rig.mp.setattr(_mem_policy, "_headroom_and_ws", lambda margin: (50 * GB, 100e9))
     g = FakeGen(rows=1)
     st = gov._state(g)
     gov._governor_tick(g)
@@ -674,7 +675,7 @@ def test_a_first_floor_dip_frees_its_deficit_from_peer_bytes(rig, raised):
 def test_a_full_shed_takes_every_peer_byte_and_every_cache(rig):
     store, segs = _peers(rig, snaps=(1, 1), segs=(2, 2))
     reg = _Registered(8)
-    rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    rig.mp.setattr(_mem_reclaim, "_REG", {"local": (reg.nbytes, reg.evict)})
     assert gov._evict_registered(1.0) == 14 * GB
     assert reg.asked == [1.0] and store.held == []
     assert not any(rig.pool._in_pool(e) for e in segs)
@@ -713,7 +714,7 @@ def test_no_cluster_means_todays_numbers(monkeypatch, server):
     assert cm.evict_peer_bytes(4 * GB) == (0, 0)
 
     reg = _Registered(8)
-    monkeypatch.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    monkeypatch.setattr(_mem_reclaim, "_REG", {"local": (reg.nbytes, reg.evict)})
     for f in (0.3, 0.0, 1.0):
         reg.held = 8.0 * GB
         assert gov._evict_registered(f) == f * 8.0 * GB
@@ -724,7 +725,7 @@ def test_no_cluster_means_todays_numbers(monkeypatch, server):
         assert reg.asked[-1] == min(1.0, max(0.0, want / (8.0 * GB)))
 
     prompt = _PromptPool(4)
-    monkeypatch.setattr(gov, "_headroom_and_ws", lambda margin: (
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda margin: (
         1 * GB + 4 * GB - prompt.held, 100e9))
     g = FakeGen(rows=1, pending=(1,))
     g._kq_admit_kv_rates = {"k": {"rate": 1.0, "window": None}}
@@ -782,7 +783,7 @@ def test_a_row_whose_own_bytes_land_after_the_waiting_join_left_fits(rig, n_segs
     the room they gave back and fits: it takes no third segment."""
     _, segs = _peers(rig, segs=(4,) * n_segs)
     g, _ = _join(rig, 3, 1, segs=segs)
-    rig.mp.setattr(gov, "time", SimpleNamespace(perf_counter=rig.clock))
+    rig.mp.setattr(_mem_policy, "time", SimpleNamespace(perf_counter=rig.clock))
     clears = _wired(rig, segs)
     gates = _held_per_segment(rig, segs)
     st = gov._state(g)
@@ -818,7 +819,7 @@ def test_two_generators_each_count_only_their_own_bytes_coming_back(rig):
 
     _, segs = _peers(rig, segs=(4, 4, 4))
     g1, _ = _join(rig, 3, 1, segs=segs)
-    rig.mp.setattr(gov, "_headroom_and_ws", lambda margin: (
+    rig.mp.setattr(_mem_policy, "_headroom_and_ws", lambda margin: (
         (1 + 4 * segs[0].gone.is_set()) * GB, 100e9))
     g2 = FakeGen(rows=1, pending=(11,))
     g2._kq_admit_kv_rates = {"k": {"rate": 1.0, "window": None}}
@@ -853,7 +854,7 @@ def test_the_bytes_a_shed_took_count_for_no_join(rig):
     while the shed's teardown still runs."""
     _, segs = _peers(rig, segs=(4, 4))
     reg = _Registered(8)
-    rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    rig.mp.setattr(_mem_reclaim, "_REG", {"local": (reg.nbytes, reg.evict)})
     g, _ = _join(rig, 3, 1, segs=segs)
     st = gov._state(g)
     gates = _held_per_segment(rig, segs)
@@ -883,7 +884,7 @@ def test_a_generator_that_goes_takes_its_joins_booking_with_it(rig, how):
     throttles that every tick makes."""
     for name in ("_next", "close", "__del__"):
         rig.mp.setattr(ar.BatchGenerator, name, ar.BatchGenerator.__dict__[name])
-    rig.mp.setattr(gov, "_ARMED_FLOOR", gov._ARMED_FLOOR)
+    rig.mp.setattr(_mem_policy, "_ARMED_FLOOR", gov._ARMED_FLOOR)
     rig.mp.setitem(gov._STATS, "kernel_floor", gov._STATS.get("kernel_floor"))
     rig.mp.setenv("GMLX_GOV_KERNEL_FLOOR_GB", "0")
     _, segs = _peers(rig, segs=(4,))
@@ -952,7 +953,7 @@ def _governed(rig, segs=(), head_gb=28.0, kernel_gb=40.0, floor_gb=0.0,
 
     def left():
         return (u0 - pd.untracked_weight_bytes()) + (a0 - active())
-    rig.mp.setattr(gov, "_headroom_and_ws",
+    rig.mp.setattr(_mem_policy, "_headroom_and_ws",
                    lambda margin: (box.head + left(), 120e9))
     rig.mp.setattr(gov.mx, "get_active_memory", active)
     rig.mp.setattr(gov.mx, "get_peak_memory", active)
@@ -965,17 +966,17 @@ def _governed(rig, segs=(), head_gb=28.0, kernel_gb=40.0, floor_gb=0.0,
     rig.mp.setattr(gov.mx, "set_cache_limit",
                    lambda v: (box.cache, setattr(box, "cache", v))[0])
     rig.mp.setattr(gov.mx, "get_memory_limit", lambda: box.mem)
-    rig.mp.setattr(gov, "_HOLDERS", [])
-    rig.mp.setattr(gov, "_wired_limit_raised", lambda: raised)
-    rig.mp.setattr(gov, "_maybe_register_apc", lambda g: None)
-    rig.mp.setattr(gov, "_maybe_register_arena", lambda g: None)
-    rig.mp.setattr(gov, "_maybe_register_snaps", lambda: None)
-    rig.mp.setattr(gov, "_kernel_unwired", lambda: box.kernel + left())
+    rig.mp.setattr(_mem_policy, "_HOLDERS", [])
+    rig.mp.setattr(_mem_policy, "_wired_limit_raised", lambda: raised)
+    rig.mp.setattr(_mem_reclaim, "_maybe_register_apc", lambda g: None)
+    rig.mp.setattr(_mem_reclaim, "_maybe_register_arena", lambda g: None)
+    rig.mp.setattr(_mem_reclaim, "_maybe_register_snaps", lambda: None)
+    rig.mp.setattr(_mem_policy, "_kernel_unwired", lambda: box.kernel + left())
     rig.mp.setenv("GMLX_GOV_KERNEL_FLOOR_GB", str(floor_gb))
     rig.mp.setenv("GMLX_GOV_MIN_DWELL_S", "0")
     rig.mp.delenv("GMLX_OOM_INJECT", raising=False)
-    rig.mp.setattr(sm, "admit_reserve_bytes", lambda ws, gen=None: 2e9)
-    rig.mp.setattr(gov, "_STATS", {k: (0 if isinstance(v, int) else v)
+    rig.mp.setattr(_mem_policy, "admit_reserve_bytes", lambda ws, gen=None: 2e9)
+    rig.mp.setattr(_mem_policy, "_STATS", {k: (0 if isinstance(v, int) else v)
                                    for k, v in gov._STATS.items()})
     failed: list = []
     rig.mp.setattr(tg, "_row_failed_callbacks",
@@ -992,8 +993,8 @@ def _governed(rig, segs=(), head_gb=28.0, kernel_gb=40.0, floor_gb=0.0,
 def _retires(rig):
     """The APC disk tier armed and every retire done: a dry full shed
     retires a row instead of falling to red, and is measured."""
-    rig.mp.setattr(gov, "_apc_disk_armed", lambda gen: True)
-    rig.mp.setattr(gov, "_retire_largest",
+    rig.mp.setattr(_mem_policy, "_apc_disk_armed", lambda gen: True)
+    rig.mp.setattr(_mem_policy, "_retire_largest",
                    lambda gen, st: gov.RetireOutcome.RETIRED)
 
 
@@ -1275,7 +1276,8 @@ def _lands_at_read(rig, at):
                     gate["now"] = threading.Event()
             return v
         return read
-    for mod, name in ((gov, "_headroom_and_ws"), (gov, "_kernel_unwired"),
+    for mod, name in ((_mem_policy, "_headroom_and_ws"),
+                      (_mem_policy, "_kernel_unwired"),
                       (gov.mx, "get_active_memory"),
                       (cm, "peer_pending_bytes"), (cm, "peer_shed_figures"),
                       (cm, "peer_unlanded_weights")):
@@ -1559,6 +1561,6 @@ def test_governor_records_kernel_unwired_bytes_including_pending_shed(rig):
     after adding _shed_pending_wired()."""
     g, box, _failed = _governed(rig, floor_gb=4.0)
     box.kernel = 3 * GB
-    rig.mp.setattr(gov, "_shed_pending_wired", lambda: 2 * GB)
+    rig.mp.setattr(_mem_policy, "_shed_pending_wired", lambda: 2 * GB)
     gov._governor_tick(g)
     assert gov._STATS["kernel_unwired_bytes"] == int(5 * GB)

@@ -145,7 +145,7 @@ def _run_d1(body: dict, path: str, settings) -> dict:
 
     from gmlx.load.loader import load_model
     from gmlx.models.vlm_text_only import make_text_processor
-    from gmlx.serve.mem_preflight import preflight_decision
+    from gmlx.memory.policy import preflight_decision
     from gmlx.systemone import d1
 
     too_long = importlib.import_module(

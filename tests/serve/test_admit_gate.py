@@ -1,5 +1,7 @@
 """Admission headroom gate: decision rules, stash nesting, projection."""
 
+from gmlx.memory import ceiling as _mem_ceiling
+from gmlx.memory import policy as _mem_policy
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -85,7 +87,7 @@ def gated(monkeypatch):
 
 def _always_decline(monkeypatch, projected=100e9, headroom=10e9):
     monkeypatch.setattr(
-        sm, "project_admission",
+        _mem_policy, "project_admission",
         lambda gen, cands: (projected, headroom, "kv 90.0"))
 
 
@@ -142,10 +144,9 @@ def test_an_idle_server_prices_the_lone_join_it_admits(gated, monkeypatch):
     # stamps the join's projection, which the governor charges a deep
     # lone prefill with. A batch that has finished leaves its live bytes
     # and depth behind, and the join is priced its whole KV all the same.
-    import gmlx.gen.prefill_decay as pd
 
     wrapped, _ = gated
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 10e9)
     # 100 KB per row token over an 80000-token prompt and 2000 more to
     # write, 82176 tokens on the block grid: 8.2 GB of KV in the stamp.
     rate, kv = 100e3, 100e3 * 82176
@@ -166,7 +167,7 @@ def test_an_idle_server_prices_the_lone_join_it_admits(gated, monkeypatch):
 def test_never_declines_with_prompt_batch_live(gated, monkeypatch):
     wrapped, _ = gated
     calls = []
-    monkeypatch.setattr(sm, "project_admission",
+    monkeypatch.setattr(_mem_policy, "project_admission",
                         lambda gen, cands: calls.append(1) or None)
     g = FakeGen(rows=1)
     g._prompt_batch = object()
@@ -194,7 +195,7 @@ def test_decision_failure_degrades_to_admission(gated, monkeypatch):
     def _boom(gen, cands):
         raise RuntimeError("probe broke")
 
-    monkeypatch.setattr(sm, "project_admission", _boom)
+    monkeypatch.setattr(_mem_policy, "project_admission", _boom)
     g = FakeGen(rows=1)
     wrapped(g)
     assert g.admitted == [1]
@@ -236,7 +237,6 @@ def _held_then_green(monkeypatch, bands):
     last chunk took 3 s and just ran, so the pacer owes 3 s of decode
     before the next. ``bands`` gives the governor band tick by tick: a
     hold while yellow, and a join that fits while green."""
-    import gmlx.serve.governor as gov
 
     monkeypatch.setenv("GMLX_DECODE_PREFILL_RATIO", "1.0")
     clock = _Clock()
@@ -252,7 +252,7 @@ def _held_then_green(monkeypatch, bands):
     batch_sched.install_decode_priority_sched()
     ag.install_admit_headroom_gate()
     band = iter(bands)
-    monkeypatch.setattr(gov, "admission_hold_reason",
+    monkeypatch.setattr(_mem_policy, "admission_hold_reason",
                         lambda gen: next(band) or None)
     monkeypatch.setattr(ag, "_evict_shortfall", lambda *a: False)
     monkeypatch.setattr(ag, "_evict_shortfall_held", lambda *a: False)
@@ -313,7 +313,7 @@ def test_update_kv_rates_and_projection(monkeypatch):
     assert rates["FakeKV"]["rate"] == pytest.approx(per_tok)
     assert g._kq_admit_live_depth == 100
 
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 10e9)
     out = sm.project_admission(g, [_pending(2, 300, 200)])
     assert out is not None
     projected, head, parts = out
@@ -388,7 +388,6 @@ def test_update_kv_rates_counts_a_decoding_cache_once():
 
 
 def test_update_kv_rates_takes_the_cache_accounting(monkeypatch, caplog):
-    import gmlx.gen.prefill_decay as pd
 
     g = FakeGen(rows=2)
     kv = FakeAcctKV()
@@ -399,7 +398,7 @@ def test_update_kv_rates_takes_the_cache_accounting(monkeypatch, caplog):
     assert g._kq_admit_spec_row_const == pytest.approx(2500.0)
     assert g._kq_admit_live_bytes == pytest.approx(1000.0 * 300 + 5000.0)
     # the model reproduces the measurement at the live width: no rescale
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 10e9)
     with caplog.at_level("WARNING", logger=sm._log.name):
         out = sm.project_admission(g, [_pending(2, 300, 200)])
     assert out is not None
@@ -427,7 +426,7 @@ def test_state_cache_is_row_const_not_rate(monkeypatch):
     assert g._kq_admit_spec_row_const == pytest.approx(state_bytes)
     assert g._kq_admit_live_depth == 100
 
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 10e9)
     per_tok = (kv.keys.nbytes + kv.values.nbytes) / kv.offset
     projected, head, parts = sm.project_admission(g, [_pending(2, 300, 200)])
     kv_total = per_tok * 2 * 512 + state_bytes * 2
@@ -466,7 +465,6 @@ def _zoo_gen():
 
 
 def test_cache_zoo_rates_and_consistency(monkeypatch, caplog):
-    import gmlx.gen.prefill_decay as pd
 
     monkeypatch.setenv("GMLX_ADMIT_RESERVE_GB", "2")
     g = _zoo_gen()
@@ -476,7 +474,7 @@ def test_cache_zoo_rates_and_consistency(monkeypatch, caplog):
     assert rates["FakeRotKV"]["window"] == 128
     assert g._kq_admit_spec_row_const > 0  # state cache landed here
 
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 10e9)
     with caplog.at_level("WARNING"):
         out = sm.project_admission(g, [_pending(2, 300, 200)])
     assert out is not None
@@ -493,7 +491,7 @@ def test_poisoned_rate_is_rescaled(monkeypatch, caplog):
     # Poison the live kind: the EWMA merge keeps only kinds present in
     # the fresh walk, so the bad rate must ride an existing kind.
     g._kq_admit_kv_rates = {"FakeKV": {"rate": 1e9, "window": None}}
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 10e9)
     with caplog.at_level("WARNING"):
         projected, head, parts = sm.project_admission(
             g, [_pending(2, 300, 200)])
@@ -506,7 +504,6 @@ def test_poisoned_rate_is_rescaled(monkeypatch, caplog):
 
 
 def test_understated_rate_is_rescaled_up(monkeypatch, caplog):
-    import gmlx.gen.prefill_decay as pd
 
     monkeypatch.setenv("GMLX_ADMIT_RESERVE_GB", "2")
     g = FakeGen(rows=1)
@@ -514,7 +511,7 @@ def test_understated_rate_is_rescaled_up(monkeypatch, caplog):
     honest_per_tok = (kv.keys.nbytes + kv.values.nbytes) / kv.offset
     g._kq_admit_kv_rates = {"FakeKV": {"rate": honest_per_tok * 1e-3,
                                        "window": None}}
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 10e9)
     with caplog.at_level("WARNING"):
         projected, head, parts = sm.project_admission(
             g, [_pending(2, 300, 200)])
@@ -592,11 +589,10 @@ def test_spec_state_skips_shared_kv_a_cache_holds(monkeypatch):
 def test_join_prices_the_shared_kv_the_cache_holds(monkeypatch):
     # The live bytes leave out the snapshot's views of the cache, and a
     # join is still priced for them: it copies the snapshot out.
-    import gmlx.gen.prefill_decay as pd
     import mlx_kquant as kq
 
     monkeypatch.setenv("GMLX_ADMIT_RESERVE_GB", "2")
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 10e9)
     monkeypatch.delattr(kq, "buffer_id", raising=False)
     full = _shared_view_gen()
     p_full = sm.project_admission(full, [_pending(2, 300, 200)])[0]
@@ -653,10 +649,9 @@ def test_update_kv_rates_folds_spec_state():
 
 
 def test_projection_prices_spec_growth(monkeypatch):
-    import gmlx.gen.prefill_decay as pd
 
     monkeypatch.setenv("GMLX_ADMIT_RESERVE_GB", "2")
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 10e9)
     plain, spec = FakeGen(rows=1), _spec_gen()
     p_plain = sm.project_admission(plain, [_pending(2, 300, 200)])[0]
     p_spec = sm.project_admission(spec, [_pending(2, 300, 200)])[0]
@@ -748,7 +743,7 @@ def test_projection_window_caps_rotating_kinds(monkeypatch):
     g = FakeGen(rows=1)
     g._generation_batch.prompt_cache = [
         FakeKV(offset=100, window=128)]
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 10e9)
     out = sm.project_admission(g, [_pending(2, 5000, 1000)])
     projected, _, _ = out
     kv = g._generation_batch.prompt_cache[0]
@@ -774,7 +769,7 @@ def test_a_join_on_the_grid_is_priced_at_the_grid_point(monkeypatch):
     from gmlx.cache.kv_append import grid_capacity
 
     monkeypatch.setenv("GMLX_ADMIT_RESERVE_GB", "2")
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 10e9)
     monkeypatch.setattr(pd, "score_transient_bytes", lambda *a, **k: 0.0)
     g = FakeGen(rows=1)
     kv = FakeGridKV(length=80384, offset=80000)
@@ -814,7 +809,7 @@ def test_a_join_reserves_its_own_caches_or_one_layer_at_the_final_depth(
     import gmlx.gen.prefill_decay as pd
 
     monkeypatch.delenv("GMLX_ADMIT_RESERVE_GB", raising=False)
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 200e9)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 200e9)
     monkeypatch.setattr(pd, "score_transient_bytes", lambda *a, **k: 0.0)
     bpt, layers = 16384.0, 16
     g = FakeGen(rows=rows)
@@ -890,7 +885,7 @@ def test_fresh_model_projects_from_boot_rates(monkeypatch):
 
     monkeypatch.setenv("GMLX_ADMIT_RESERVE_GB", "2")
     g = FakeGen(rows=0)
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 10e9)
     monkeypatch.setattr(cap, "_TABLE", None)
     assert sm.project_admission(g, [_pending(2, 300, 200)]) is None
     monkeypatch.setattr(g.model, "_kq_boot_kv_costs", [(None, 1000.0)],
@@ -934,7 +929,7 @@ def _pooled_gen(monkeypatch, projected_blocks, band=None, fits_ws=False):
     def head():
         return 2 * block + full - m.resident_bytes()
 
-    monkeypatch.setattr(gov, "_headroom_and_ws",
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws",
                         lambda margin: (head(), 100e9))
     def project(gen, cands):
         # Stamped for the governor's charge, as the real projection is.
@@ -943,7 +938,7 @@ def _pooled_gen(monkeypatch, projected_blocks, band=None, fits_ws=False):
         return (projected_blocks * block,
                 head() + (1e9 if fits_ws else 0), "kv")
 
-    monkeypatch.setattr(sm, "project_admission", project)
+    monkeypatch.setattr(_mem_policy, "project_admission", project)
     monkeypatch.setitem(gov._STATS, "shortfall_evictions", 0)
     g = FakeGen(rows=1)
     g.apc_manager = m
@@ -1014,7 +1009,6 @@ def _with_prefix_layer(monkeypatch, g, m, block, entry_blocks):
     hand the headroom what the layer frees beside what the pool frees."""
     from gmlx.cache.prefix_cache import SpecPrefixCache
 
-    import gmlx.serve.governor as gov
 
     layer = SpecPrefixCache(max_entries=8, max_bytes=1 << 40)
     for i, n in enumerate(entry_blocks):
@@ -1022,7 +1016,7 @@ def _with_prefix_layer(monkeypatch, g, m, block, entry_blocks):
                     mx.zeros((1, n * block // 4), mx.float32))
     monkeypatch.setattr(g.model, "_spec_prefix_cache", layer, raising=False)
     full, held = m.resident_bytes(), layer.governor_bytes()
-    monkeypatch.setattr(gov, "_headroom_and_ws", lambda margin: (
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda margin: (
         2 * block + full - m.resident_bytes() + held - layer.governor_bytes(),
         100e9))
     return layer
@@ -1103,7 +1097,7 @@ def _split_join(monkeypatch, g, block, here_blocks, peer_blocks, peer_room,
                     "kv 0.0 + transient 0.0 on beta")
         return out
 
-    monkeypatch.setattr(sm, "project_admission", project)
+    monkeypatch.setattr(_mem_policy, "project_admission", project)
 
 
 @pytest.mark.parametrize("band", [0, 1], ids=["green", "held-in-yellow"])
@@ -1153,14 +1147,13 @@ def test_past_the_ceiling_a_short_follower_sheds_nothing_here(
     row, as any; the handoff sheds this Mac's caches only when this Mac's
     own join is short too, over its working set or, inside it, over the
     governed budget."""
-    import gmlx.serve.governor as gov
 
     wrapped, clock = gated
     monkeypatch.setenv("GMLX_ADMIT_DEFER_MAX_S", "1")
     g, m, block = _pooled_gen(monkeypatch, 50, band=0)
     _split_join(monkeypatch, g, block, here_blocks, 12, 5, fits_ws)
     shed = []
-    monkeypatch.setattr(gov, "make_room_for_admission", shed.append)
+    monkeypatch.setattr(_mem_policy, "make_room_for_admission", shed.append)
     for _ in range(5):
         clock.advance(0.6)
         wrapped(g)
@@ -1263,7 +1256,6 @@ def test_spec_state_treats_windowed_drafter_cache_as_row_const(monkeypatch):
     """Fixed-window drafter ring caches (BufferedRotatingKVCache / _BatchRingCache
     with max_size > 0) charge as per-row constants while non-windowed drafter
     caches stay depth-scaled."""
-    import gmlx.gen.prefill_decay as pd
     from gmlx.cache.kv_cache import (
         BatchRotatingKVCache,
         BufferedRotatingKVCache,
@@ -1272,7 +1264,7 @@ def test_spec_state_treats_windowed_drafter_cache_as_row_const(monkeypatch):
     from gmlx.models.deepseek_v41.dspark import _BatchRingCache
 
     monkeypatch.setenv("GMLX_ADMIT_RESERVE_GB", "1")
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 50e9)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 50e9)
 
     # Target ring cache that just rotated (_idx == 1, _offset == 129).
     rot = BatchRotatingKVCache(max_size=128, left_padding=[0])
@@ -1333,7 +1325,6 @@ def test_ds4_pooling_caches_admit_bytes_and_deep_join(monkeypatch):
     """DS4PoolingCache (fp16, FP4, quantized, empty/trimmed) and
     DS4BatchPoolingCache (including post-filter padded width) report raw-token
     rates and exact allocated totals via admit_bytes()."""
-    import gmlx.gen.prefill_decay as pd
     from gmlx.cache.kv_cache import BatchRotatingKVCache, BufferedRotatingKVCache, CacheList
     from gmlx.models.deepseek_v4.cache import (
         DS4BatchPoolingCache,
@@ -1342,7 +1333,7 @@ def test_ds4_pooling_caches_admit_bytes_and_deep_join(monkeypatch):
     )
 
     monkeypatch.delenv("GMLX_ADMIT_RESERVE_GB", raising=False)
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 50e9)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 50e9)
 
     def _fill_pool(ratio, n_pools, dim=64, fp4=False, q8=False):
         c = DS4PoolingCache(ratio, batch_prefill=True)

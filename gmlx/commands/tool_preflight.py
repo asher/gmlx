@@ -247,9 +247,9 @@ def check_or_exit(gguf_path: str, ctx_tokens: int | None = None,
             return None
     est = estimate(gguf_path, ctx_tokens, limit=limit, kv_fp16=kv_fp16,
                    rows=rows)
-    if est is not None and not est["fits"]:
-        print(f"error: {refusal_text(est)}", file=sys.stderr)
-        raise SystemExit(2)
+    from gmlx.memory.policy import check_tool_fit
+
+    check_tool_fit(est, refusal_text)
     return est
 
 

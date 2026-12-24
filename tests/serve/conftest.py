@@ -19,7 +19,7 @@ try:
     from gmlx.serve.patches import hardening as sp_hardening
     from gmlx.serve.patches import media_gate
     from gmlx.serve.patches import routes as sp_routes
-    from gmlx.serve import governor
+    from gmlx.memory import policy as mem_policy
     from gmlx.serve import media_sinks
     from gmlx.serve import server as srv
     _APP = importlib.import_module("gmlx._vendor.mlx_vlm.server.app")
@@ -105,17 +105,23 @@ def _snapshot_engine_seams() -> dict:
     # or sets its env key to 0 when the sampler self-check fails. A module
     # fixture does either before any test's capture, so the per-test
     # restore would keep it for every later test in the process.
+    from gmlx.memory import kernel as mem_kernel
+
     apc = importlib.import_module("gmlx._vendor.mlx_vlm.apc")
     salt = ("hash_image_payload", "semantic_extra_hash",
             media_salt._INSTALLED_FLAG)
     return {"classes": [(cls, dict(vars(cls))) for cls in _engine_classes()],
             "lora_channel": lora_rows._channel_installed,
             "media_salt": {n: vars(apc).get(n, _UNSET) for n in salt},
-            "armed_floor": governor._ARMED_FLOOR,
+            "armed_floor": mem_policy._ARMED_FLOOR,
+            "kernel_state": (mem_kernel._disabled, mem_kernel._ARMED_FLOOR,
+                             mem_kernel._FLOOR_DISABLED_REASON),
             "floor_env": os.environ.get(_FLOOR_ENV, _UNSET)}
 
 
 def _restore_engine_seams(saved: dict) -> None:
+    from gmlx.memory import kernel as mem_kernel
+
     for cls, attrs in saved["classes"]:
         _restore_class(cls, attrs)
     lora_rows._channel_installed = saved["lora_channel"]
@@ -125,7 +131,9 @@ def _restore_engine_seams(saved: dict) -> None:
             vars(apc).pop(name, None)
         else:
             setattr(apc, name, value)
-    governor._ARMED_FLOOR = saved["armed_floor"]
+    mem_policy._ARMED_FLOOR = saved["armed_floor"]
+    (mem_kernel._disabled, mem_kernel._ARMED_FLOOR,
+     mem_kernel._FLOOR_DISABLED_REASON) = saved["kernel_state"]
     if saved["floor_env"] is _UNSET:
         os.environ.pop(_FLOOR_ENV, None)
     else:

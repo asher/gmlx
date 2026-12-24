@@ -45,6 +45,7 @@ _KIND = {
     "peer_snapshots": "peer_snapshots",
     "peer_segments": "peer_segments",
     "held_tables": "table_hold",
+    # audio_rows is not evicted by the governor yet, so evictable stays False.
 }
 
 _LAST = "_kq_metrics_bytes"
@@ -191,19 +192,18 @@ def _audio_row() -> tuple[int, int | None]:
 
 def _cluster_rows() -> tuple[tuple[int, None], tuple[int, None]]:
     """Return ((peer_snapshots_bytes, None), (peer_segments_bytes, None))."""
-    cmod = sys.modules.get("gmlx.cluster.memory")
-    if cmod is None:
-        return (0, None), (0, None)
+    from . import reclaim as _reclaim
+
     snaps_b = 0
     segs_b = 0
     try:
-        store = cmod.snapshot_store()
+        store = _reclaim.snapshot_store()
         if store is not None:
             snaps_b = int(store.nbytes())
     except Exception:
         _log.debug("owner row: peer snapshots could not be read", exc_info=True)
     try:
-        pool = cmod._pool()
+        pool = _reclaim._pool()
         if pool is not None and hasattr(pool, "idle_segment_bytes"):
             segs_b = int(pool.idle_segment_bytes())
     except Exception:
@@ -225,21 +225,22 @@ def _held_tables_row() -> tuple[int, None]:
 def _held() -> dict[str, tuple[int | float | None, int | None]]:
     import mlx.core as mx
 
-    from gmlx.serve import governor as gov
+    from . import policy as _policy
+    from . import reclaim as _reclaim
     from gmlx.stream.installs import live_arenas, live_rings
 
-    pools = gov.registered_holders("apc")
-    layers = gov.registered_holders("spec_prefix")
+    pools = _reclaim.registered_holders("apc")
+    layers = _reclaim.registered_holders("spec_prefix")
     arenas = live_arenas()
     rings = live_rings()
     media_adapters, media_caches = _media_rows()
     peer_snapshots, peer_segments = _cluster_rows()
-    known = gov.governor_enabled()
+    known = _policy.governor_enabled()
     snaps = sys.modules.get("gmlx.cache.snapshot")
     anchors, sidecars = _side_rows(pools, snaps, known)
     return {
         "weights": (_ceiling.tracked_weight_bytes(), None),
-        "live_kv": (gov.live_kv_bytes(), None),
+        "live_kv": (_policy.live_kv_bytes(), None),
         "prompt_cache": (
             _cached(pools) if known else None,
             _total(pools, lambda m: m.memory_max_bytes),
@@ -276,9 +277,9 @@ def owners_view() -> tuple[list[dict], int | None]:
     """Return (owner_rows, mlx_unowned_bytes_or_None)."""
     import mlx.core as mx
 
-    from gmlx.serve import governor as gov
+    from . import reclaim as _reclaim
 
-    evicted = gov.evicted_by_kind()
+    evicted = _reclaim.evicted_by_kind()
     rows: list[dict] = []
     for owner, (nbytes, room) in _held().items():
         kind = _KIND.get(owner)

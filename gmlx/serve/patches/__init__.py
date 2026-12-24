@@ -344,7 +344,7 @@ def install_server_patches(cfg, *, reload_fn=None) -> None:
     from .systemone import install_systemone_route
 
     install_engine_jobs()
-    from gmlx.serve.idle_release import install_idle_release
+    from gmlx.memory.policy import install_idle_release
 
     install_idle_release()
     install_systemone_route(getattr(cfg, "systemone", None) or SystemoneCfg())
@@ -434,7 +434,7 @@ def install_server_patches(cfg, *, reload_fn=None) -> None:
     # time, which the trace should attribute) and inside the tick guard
     # (a memory error a governor action itself trips must be contained
     # like any other).
-    from ..governor import install_governor
+    from gmlx.memory.policy import install_governor
     install_governor()
     # The rows the guard or the governor fail permanently must reach
     # their handlers (typed error + close on the response queue).

@@ -7,6 +7,7 @@ Qwen-Image 2.1 ships no system prompt and takes the user's. The chat
 model and the image pipeline are stubs."""
 from __future__ import annotations
 
+from gmlx.memory import ceiling as _mem_ceiling
 import contextlib
 import gc
 import hashlib
@@ -450,7 +451,6 @@ def cli(tmp_path, monkeypatch):
     import gmlx.gen.generation as generation
     import gmlx.load.loader as loader
     import gmlx.load.loadlog as loadlog
-    import gmlx.serve.memory as memory
     from gmlx.commands import image_preflight, tool_preflight
     from gmlx.image import api
 
@@ -505,7 +505,7 @@ def cli(tmp_path, monkeypatch):
     monkeypatch.setattr(generation, "generate", generate)
     monkeypatch.setattr(loadlog, "load_ui",
                         lambda verbose, path: contextlib.nullcontext())
-    monkeypatch.setattr(memory, "resolve_cache_limit",
+    monkeypatch.setattr(_mem_ceiling, "resolve_cache_limit",
                         lambda *a: (None, "test"))
     monkeypatch.setattr(tool_preflight, "check_or_exit", lambda *a, **k: None)
     monkeypatch.setattr(image_preflight, "identify_dit",
@@ -675,7 +675,6 @@ def h3_cli(cli, tmp_path, monkeypatch, h3_prompts):
 
     import gmlx._vendor.mlx_vlm as mlx_vlm
     import gmlx.load.vlm as vlm
-    import gmlx.serve.memory as memory
     from gmlx.commands import cli as cli_mod
     from gmlx.commands import tool_preflight
 
@@ -709,7 +708,7 @@ def h3_cli(cli, tmp_path, monkeypatch, h3_prompts):
     from gmlx.image import api
 
     monkeypatch.setattr(api, "encode_references", lambda pipe, c, plan=None: c)
-    monkeypatch.setattr(memory, "resolve_cache_limit",
+    monkeypatch.setattr(_mem_ceiling, "resolve_cache_limit",
                         lambda r, files, ws: (rec.priced.append(files)
                                               or (None, "test")))
     monkeypatch.setattr(tool_preflight, "check_or_exit",

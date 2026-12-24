@@ -227,7 +227,7 @@ def _admit(rg, rt, tokens, schema) -> int:
     """Check the largest prompt the decision can build against the memory
     and context budgets. Returns its token count."""
     gen = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
-    from gmlx.serve.mem_preflight import preflight_prompt_memory
+    from gmlx.memory.policy import preflight_prompt_memory
 
     resolver = rt.resolver
     # With think "auto", the second run's thought is the largest prompt.
@@ -249,7 +249,7 @@ def _admit_letters(rg, tokens, texts: list[str], extra: int) -> int:
     context budgets, with ``extra`` tokens of room past it. Returns its
     token count."""
     gen = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
-    from gmlx.serve.mem_preflight import preflight_prompt_memory
+    from gmlx.memory.policy import preflight_prompt_memory
 
     longest = max(texts, key=lambda t: len(tokens.ids(t)))
     n = len(tokens.ids(longest))
@@ -301,7 +301,7 @@ def _d1_passes(rg, fmt, questions, body):
     preflight."""
     from gmlx.load.decision import DECISION_STATE_CAP
     from gmlx.serve import d1_media
-    from gmlx.serve.mem_preflight import preflight_decision
+    from gmlx.memory.policy import preflight_decision
 
     media = None
     d1.check_spoken(fmt, questions)

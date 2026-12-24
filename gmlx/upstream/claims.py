@@ -86,7 +86,7 @@ CLAIMS: tuple[Claim, ...] = (
           "tests)",
           wrappers=("gmlx.cache.fresh_gate", "gmlx.lora_rows",
                     "gmlx.serve.admit_gate",
-                    "gmlx.serve.batch_sched", "gmlx.serve.governor",
+                    "gmlx.serve.batch_sched", "gmlx.memory.policy",
                     "gmlx.serve.patches.mtp_thinking",
                     "gmlx.serve.queue_cap", "gmlx.serve.tick_guard",
                     "gmlx.spec.mtp_prefill")),
@@ -133,14 +133,14 @@ CLAIMS: tuple[Claim, ...] = (
           wrappers=("gmlx.cache.apc_pooling", "gmlx.cache.kvarn_serve",
                     "gmlx.spec.engine")),
     Claim("gmlx._vendor.mlx_vlm.generate.ar", "BatchGenerator.close",
-          "governor.install_governor (a closed generator takes its "
+          "memory.policy.install_governor (a closed generator takes its "
           "throttle off the holders, so the limits the oldest throttle "
           "found come back)",
-          wrappers=("gmlx.serve.governor",)),
+          wrappers=("gmlx.memory.policy",)),
     Claim("gmlx._vendor.mlx_vlm.generate.ar", "BatchGenerator.__del__",
-          "governor.install_governor (a generator collected unclosed marks "
+          "memory.policy.install_governor (a generator collected unclosed marks "
           "its throttle and takes no lock; the copy's calls close)",
-          wrappers=("gmlx.serve.governor",)),
+          wrappers=("gmlx.memory.policy",)),
     # cache.refusals relies on it too: to_batch is tried before the
     # isinstance chain.
     Claim("gmlx._vendor.mlx_vlm.generate.ar", "_make_cache",
@@ -278,7 +278,7 @@ CLAIMS: tuple[Claim, ...] = (
           "the Messages catch-all and reach the app's handler)",
           wrappers=("gmlx.serve.patches.api_contract",)),
     Claim("gmlx._vendor.mlx_vlm.server.generation", "ResponseGenerator.generate",
-          "mem_preflight.install_memory_preflight; "
+          "memory.policy.install_memory_preflight; "
           "patches.mtp_thinking (thinking budget deferral); "
           "patches.spec_processors (moves an MTP model's logits_processors "
           "aside past the speculative refusal, and back on return); "
@@ -286,7 +286,7 @@ CLAIMS: tuple[Claim, ...] = (
           "hash_image_payload(pixel_values=raw['pixel_values']) after "
           "_preprocess_request, then semantic_extra_hash, before the "
           "request queues)",
-          wrappers=("gmlx.cache.media_salt", "gmlx.serve.mem_preflight",
+          wrappers=("gmlx.cache.media_salt", "gmlx.memory.policy",
                     "gmlx.serve.patches.mtp_thinking",
                     "gmlx.serve.patches.spec_processors")),
     Claim("gmlx._vendor.mlx_vlm.server.generation",
@@ -746,10 +746,10 @@ CLAIMS: tuple[Claim, ...] = (
           "ResponseGenerator._collect_pending_requests",
           "engine_jobs.install_engine_jobs (wrapped: step jobs run "
           "between batch steps; active=True never blocks, capacity 0 "
-          "reads nothing); idle_release.install_idle_release (wrapped: an "
+          "reads nothing); memory.policy.install_idle_release (wrapped: an "
           "idle pass checks for memory pressure and keeps the GPU memory "
           "resident)",
-          wrappers=("gmlx.serve.engine_jobs", "gmlx.serve.idle_release")),
+          wrappers=("gmlx.serve.engine_jobs", "gmlx.memory.policy")),
     # --- mlx-lm ---
     Claim("gmlx._vendor.mlx_lm.server", "ModelProvider._load",
           "bridge_lm (GGUF ModelProvider)",
@@ -855,10 +855,10 @@ CLAIMS: tuple[Claim, ...] = (
     # --- memory preflight: the context budget check ---
     Claim("gmlx._vendor.mlx_vlm.server.generation",
           "ResponseGenerator.validate_context_budget",
-          "mem_preflight.install_memory_preflight (wrapped: the media "
+          "memory.policy.install_memory_preflight (wrapped: the media "
           "check and the prompt memory preflight run with the budget "
           "check)",
-          wrappers=("gmlx.serve.mem_preflight",)),
+          wrappers=("gmlx.memory.policy",)),
     # --- request timing log ---
     Claim("gmlx._vendor.mlx_vlm.server.generation",
           "ServerMetricsStore.record_success",

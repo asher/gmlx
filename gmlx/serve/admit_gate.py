@@ -129,7 +129,7 @@ def _candidate_uids(gen) -> list:
 
 
 def _prune_state(gen, pending_uids) -> None:
-    from .governor import shortfall_join_queued
+    from gmlx.memory.policy import shortfall_join_queued
 
     shortfall_join_queued(gen, pending_uids)
     deferred = getattr(gen, "_kq_admit_deferred_s", None)
@@ -166,7 +166,7 @@ def _should_decline(gen) -> bool:
         _price_lone_join(gen)
         # The join admits alone: a wait for peer bytes and their booking
         # end with it, as on the admitting line.
-        from .governor import shortfall_join_admitted
+        from gmlx.memory.policy import shortfall_join_admitted
 
         shortfall_join_admitted(gen, _candidate_uids(gen))
         return False
@@ -176,8 +176,8 @@ def _should_decline(gen) -> bool:
     now = time.perf_counter()
     deferred = getattr(gen, "_kq_admit_deferred_s", {})
 
-    from .governor import admission_hold_reason
-    from .memory import project_admission
+    from gmlx.memory.policy import admission_hold_reason
+    from gmlx.memory.policy import project_admission
 
     cands = pending[: len(uids)]
     hold = admission_hold_reason(gen)
@@ -220,7 +220,7 @@ def _should_decline(gen) -> bool:
         # async peer-segment teardown for this join, defer until it lands
         # rather than falling through to _fits_with_tables.
         else:
-            from .governor import shortfall_waiting
+            from gmlx.memory.policy import shortfall_waiting
 
             if _evict_shortfall(gen, cands, projected):
                 _log_admit(gen, uids, deferred)
@@ -238,7 +238,7 @@ def _should_decline(gen) -> bool:
         # row, not a full prompt batch: flag the tick so the wrapper
         # trims pending to the head row, and the rest re-project next
         # tick (admitting one by one only while the projection fails).
-        from .governor import admission_over_budget, make_room_for_admission
+        from gmlx.memory.policy import admission_over_budget, make_room_for_admission
 
         # Only for this Mac's own shortfall, over the working set or the
         # governed budget: a short follower's is not this Mac's to shed
@@ -290,7 +290,7 @@ def _price_lone_join(gen) -> None:
     """Project the join an idle server admits without a decision: the
     projection's stamp is what the governor charges a deep prefill with
     while it runs alone."""
-    from .memory import project_admission
+    from gmlx.memory.policy import project_admission
 
     try:
         project_admission(
@@ -331,8 +331,8 @@ def _evict_shortfall(gen, cands, projected: float) -> bool:
     """Have the governor evict what the join is over budget from the
     prompt cache pool and the drafter's prefix layer. True when the join
     then fits."""
-    from .governor import cover_admission_shortfall, shortfall_eviction_due
-    from .memory import admission_slack_bytes
+    from gmlx.memory.policy import cover_admission_shortfall, shortfall_eviction_due
+    from gmlx.memory.policy import admission_slack_bytes
 
     if not shortfall_eviction_due(gen, [s[0] for s in cands]):
         return False
@@ -345,8 +345,8 @@ def _evict_shortfall_held(gen, cands) -> bool:
     """The same under a yellow hold, where the gate does not project. A
     join still held keeps the stamp of its last projection, so the
     governor's charge for it ages as it does today."""
-    from .governor import shortfall_eviction_due
-    from .memory import project_admission
+    from gmlx.memory.policy import shortfall_eviction_due
+    from gmlx.memory.policy import project_admission
 
     if not shortfall_eviction_due(gen, [s[0] for s in cands]):
         return False
@@ -364,7 +364,7 @@ def _log_admit(gen, uids, deferred) -> None:
     logs once the tick has taken them (_log_taken). The pacer inside the
     gate can still hold a join the gate lets through. A join the governor
     held for a peer's teardown no longer waits for it."""
-    from .governor import shortfall_join_admitted
+    from gmlx.memory.policy import shortfall_join_admitted
 
     shortfall_join_admitted(gen, uids)
     waited = {u: deferred[u] for u in uids if u in deferred}

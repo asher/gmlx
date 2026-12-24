@@ -10,6 +10,7 @@ for the test, and the coordinator's end of the segment is a stand-in
 over the link."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import gc
 import importlib
 import threading
@@ -21,7 +22,7 @@ import pytest
 from helpers import _real_apple_gpu
 from gmlx._vendor.mlx_vlm import apc
 from gmlx.cluster import link as link_mod
-from gmlx.cluster import memory as cm
+from gmlx.memory import reclaim as cm
 from gmlx.cluster.cache import RemoteSegmentCache, SegmentRef, mark_evicted
 from gmlx.cluster.errors import ClusterCacheMiss, ClusterProtocolError, ClusterRemoteError, \
     Status
@@ -1161,7 +1162,7 @@ def test_the_load_gate_and_the_keep_check_read_a_drop_in_flight_as_free(
     go = threading.Event()
     assert seg.segment.post(lambda: go.wait(60))
     seen: list = []
-    monkeypatch.setattr(cap, "preload_gate", lambda w, m, **k: seen.append(
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda w, m, **k: seen.append(
         ("gate", cap.freeing_now(k["freeing_bytes"]))))
     monkeypatch.setattr(cap, "streamed_expert_bytes", lambda p: 1)
     monkeypatch.setattr("gmlx.load.discovery.text_tensor_bytes", lambda p: 5 * GB)
@@ -1247,7 +1248,7 @@ def test_a_gate_logs_the_deferral_of_its_last_read_alone(second, monkeypatch, ca
     import gmlx.serve.capacity as cap
 
     _, pool, _ = make_pool(10, {})
-    monkeypatch.setattr(cap, "_defer_warned_at", 0.0)
+    monkeypatch.setattr(_mem_policy, "_defer_warned_at", 0.0)
     reads: list = []
 
     def gate(w, m, *, quiet, **k):
@@ -1257,7 +1258,7 @@ def test_a_gate_logs_the_deferral_of_its_last_read_alone(second, monkeypatch, ca
             cap._defer(f"model load deferred: read {len(reads)}", quiet=quiet, short=1)
         if second == "defers":
             cap._defer(f"model load deferred: read {len(reads)}", quiet=quiet, short=1)
-    monkeypatch.setattr(cap, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     with caplog.at_level("WARNING", logger="gmlx.serve.capacity"):
         if second == "defers":
             with pytest.raises(cap.LoadDeferred):

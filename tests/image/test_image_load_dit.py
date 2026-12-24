@@ -3,6 +3,7 @@ any bytes are read, strict name equality, the owned casts, and the text
 patches kept out of an image load."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import numpy as np
 import pytest
 
@@ -462,7 +463,7 @@ def test_the_memory_gate_runs_on_header_sizes_before_any_bytes_are_read(
         raise capacity.LoadDeferred("busy")
 
     monkeypatch.setattr(capacity, "working_budget_bytes", lambda: size)
-    monkeypatch.setattr(capacity, "preload_gate", defer)
+    monkeypatch.setattr(_mem_policy, "preload_gate", defer)
     with pytest.raises(capacity.LoadDeferred):
         _load(p)
     assert seen == [(float(size), str(p))]
@@ -490,7 +491,7 @@ def test_the_memory_gate_counts_the_tensors_the_load_casts(toy, tmp_path,
         raise capacity.LoadDeferred("busy")
 
     monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 1 << 30)
-    monkeypatch.setattr(capacity, "preload_gate", defer)
+    monkeypatch.setattr(_mem_policy, "preload_gate", defer)
     _forbid_tensor_reads(monkeypatch)
     with pytest.raises(capacity.LoadDeferred):
         _load(p)
@@ -505,6 +506,6 @@ def test_overcommit_skips_the_memory_gate(toy, tmp_path, monkeypatch):
 
     monkeypatch.setenv("GMLX_OVERCOMMIT", "1")
     monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 1)
-    monkeypatch.setattr(capacity, "preload_gate", boom)
+    monkeypatch.setattr(_mem_policy, "preload_gate", boom)
     _, info = _load(write_gguf(tmp_path / "toy.gguf", _tensors()))
     assert info.n_kquant == 1

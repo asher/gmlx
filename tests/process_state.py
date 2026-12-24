@@ -155,9 +155,9 @@ def _record_seed(fn):
 
 
 def _track_governor_states() -> None:
-    from gmlx.serve import governor
+    from gmlx.memory import policy
 
-    cls = governor._GovState
+    cls = policy._GovState
     init = cls.__init__
     if getattr(init, "_gmlx_test_recorder", None) is not None:
         return
@@ -359,8 +359,13 @@ def _table_stream():
 
 
 def _governor():
-    """gmlx.serve.governor, or None before it is imported."""
-    return sys.modules.get("gmlx.serve.governor")
+    """gmlx.memory.policy, or None before it is imported."""
+    return sys.modules.get("gmlx.memory.policy")
+
+
+def _mem_reclaim():
+    """gmlx.memory.reclaim, or None before it is imported."""
+    return sys.modules.get("gmlx.memory.reclaim")
 
 
 def _subservice():
@@ -661,6 +666,7 @@ def capture() -> dict:
     kern = _mem_kernel()
     lim = _mem_limits()
     gov = _governor()
+    rec = _mem_reclaim()
     routes = _routes_mod()
     ra = _table_readahead()
     state = {
@@ -685,8 +691,11 @@ def capture() -> dict:
         "cb_phase_bindings": cb_phase_bindings(),
         "governor": {st: _throttle_fields(st) for st in _governor_states},
         "throttle_holders": list(getattr(gov, "_HOLDERS", ())),
-        "governor_evicted": ({k: list(v) for k, v in gov._EVICTED.items()}
-                             if gov is not None else None),
+        "governor_evicted": ({k: list(v) for k, v in rec._EVICTED.items()}
+                             if rec is not None else None),
+        "reclaim_reg": (dict(rec._REG) if rec is not None else None),
+        "reclaim_participants": (dict(rec._PARTICIPANTS)
+                                 if rec is not None else None),
         "governor_live_kv": (dict(gov._LIVE_KV) if gov is not None else None),
         "governor_floor_stats": (
             (gov._STATS["kernel_floor_bytes"],
@@ -822,12 +831,26 @@ def restore(state: dict) -> list:
     if gov is not None and gov._ARMED_FLOOR != state["armed_floor"]:
         changed.append("governor armed floor")
         gov._ARMED_FLOOR = state["armed_floor"]
-    if gov is not None:
+    rec = _mem_reclaim()
+    if rec is not None:
         want_ev = state["governor_evicted"] or {}
-        if gov._EVICTED != want_ev:
+        if rec._EVICTED != want_ev:
             changed.append("governor evicted")
-            gov._EVICTED.clear()
-            gov._EVICTED.update({k: list(v) for k, v in want_ev.items()})
+            rec._EVICTED.clear()
+            rec._EVICTED.update({k: list(v) for k, v in want_ev.items()})
+        want_reg = state["reclaim_reg"] or {}
+        if rec._REG != want_reg:
+            changed.append("reclaim reg")
+            with rec._REG_LOCK:
+                rec._REG.clear()
+                rec._REG.update(want_reg)
+        want_part = state["reclaim_participants"] or {}
+        if rec._PARTICIPANTS != want_part:
+            changed.append("reclaim participants")
+            with rec._REG_LOCK:
+                rec._PARTICIPANTS.clear()
+                rec._PARTICIPANTS.update(want_part)
+    if gov is not None:
         want_kv = state["governor_live_kv"] or {}
         if gov._LIVE_KV != want_kv:
             changed.append("governor live kv")

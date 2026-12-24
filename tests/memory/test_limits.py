@@ -1,4 +1,4 @@
-"""Tests for gmlx.memory.limits: keyed holds, Bug 5 fix, overlap safety, and parity."""
+"""Tests for gmlx.memory.limits: keyed holds, cache-cap restoration, overlap safety, and parity."""
 
 from __future__ import annotations
 
@@ -74,7 +74,7 @@ def fake_mlx(monkeypatch):
 def test_bug5_image_job_overlapping_governor_throttle_restores_base_cache_limit(
     fake_mlx,
 ):
-    """Bug 5 fix: overlapping image bounded_cache and governor throttle restore
+    """Overlapping image bounded_cache and governor throttle restore
     the startup cache limit regardless of release order."""
     from gmlx.image.memfit import bounded_cache
 
@@ -138,8 +138,8 @@ def test_lower_above_mlx_base_does_not_raise_cache_limit(fake_mlx):
 
 
 def test_overlapping_generations_keep_wired_limit_until_last_finishes(fake_mlx):
-    """PR 2a booked change #2: two overlapping generations keep the wired limit
-    raised when the first exits, and drop to 0 when the second exits."""
+    """Two overlapping generations keep the wired limit raised when the first
+    exits, and drop to 0 when the second exits."""
     held, _ = fake_mlx()
     # Keyed raise path (owned gmlx callers).
     limits.hold_wired_limit("gen-a", 120 * GiB, holder="generation")
@@ -190,7 +190,7 @@ def test_overlapping_generations_keep_wired_limit_until_last_finishes(fake_mlx):
 def test_memory_limit_newest_wins_parity_with_cap_throttle_pin_and_streaming(
     fake_mlx,
 ):
-    """PR 2a parity: newest memory hold wins; pin releases wired_cap under throttle."""
+    """Newest memory hold wins; pin releases wired_cap under throttle."""
     held, _ = fake_mlx()
     limits.install_wired_cap()
     assert held["memory"] == CAP

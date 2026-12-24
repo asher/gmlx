@@ -4,6 +4,7 @@ release of the preload hold."""
 
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import importlib
 from types import SimpleNamespace
 
@@ -44,8 +45,7 @@ def _restore(monkeypatch):
 
 
 def _env(monkeypatch, *, band="green", width=4, in_flight=0, waiting=0, table=True):
-    import gmlx.serve.governor as gov
-    monkeypatch.setattr(gov, "governor_stats", lambda: {"band": band})
+    monkeypatch.setattr(_mem_policy, "governor_stats", lambda: {"band": band})
     monkeypatch.setattr(qc, "concurrency_stats", lambda: {
         "decode_batch": width, "queue_cap": 2 * width,
         "in_flight": in_flight, "waiting": waiting})
@@ -213,7 +213,6 @@ def test_estimate_validation_and_non_resident():
 def test_estimate_resident_prices_like_the_preflight(monkeypatch):
     import mlx.core as mx
 
-    import gmlx.serve.mem_preflight as mp
     import gmlx.gen.prefill_decay as pd
 
     serving.register_resolved_models(build_config(
@@ -242,15 +241,14 @@ def test_estimate_resident_prices_like_the_preflight(monkeypatch):
     monkeypatch.setattr(app_mod, "_build_gen_args", lambda req, processor=None, tenant_id=None:
                         SimpleNamespace(to_template_kwargs=lambda: {}, max_tokens=256))
     # deterministic memory: 1 KB per token, 10 KB drained, 4 KB now
-    monkeypatch.setattr(mp, "_need_bytes", lambda m, c, t, g=0: 1024.0 * (t + g))
-    monkeypatch.setattr(mp, "available_drained_bytes", lambda: 10 * 1024.0)
+    monkeypatch.setattr(_mem_policy, "_need_bytes", lambda m, c, t, g=0: 1024.0 * (t + g))
+    monkeypatch.setattr(_mem_policy, "available_drained_bytes", lambda: 10 * 1024.0)
     monkeypatch.setattr(pd, "headroom_bytes", lambda: 4 * 1024.0)
     gen_mod = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
     monkeypatch.setattr(gen_mod, "get_configured_context_limit", lambda: 8)
     monkeypatch.setattr(_RUNTIME, "metrics", SimpleNamespace(
         _recent=[{"prefill_tok_s": 100.0}], _requests_completed=0), raising=False)
-    import gmlx.serve.governor as gov
-    monkeypatch.setattr(gov, "governor_stats", lambda: {"band": "green"})
+    monkeypatch.setattr(_mem_policy, "governor_stats", lambda: {"band": "green"})
     monkeypatch.setattr(qc, "concurrency_stats", lambda: {
         "decode_batch": 4, "queue_cap": 8, "in_flight": 1, "waiting": 0})
 

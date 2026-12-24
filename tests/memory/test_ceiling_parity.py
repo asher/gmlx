@@ -70,7 +70,7 @@ def test_ceiling_box_table_parity(
 
 
 def test_arm_kernel_floor_failure_does_not_mutate_os_environ(monkeypatch):
-    """PR 2a: failing kernel selfcheck records internal reason without touching env."""
+    """Failing kernel selfcheck records internal reason without touching env."""
     monkeypatch.delenv("GMLX_GOV_KERNEL_FLOOR_GB", raising=False)
     monkeypatch.setattr(kernel, "ram_bytes", lambda: float(128 * GiB))
     monkeypatch.setattr(kernel, "selfcheck", lambda: "layout mismatch")

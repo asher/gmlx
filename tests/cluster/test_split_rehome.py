@@ -4,6 +4,7 @@ test clock and no request in flight. CPU only: the GGUFs are minted for
 the test."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import contextlib
 import dataclasses
 import logging
@@ -29,7 +30,7 @@ pytestmark = pytest.mark.host_gb(64)
 PINNED = ModelClusterCfg(cuts=(2,))
 IDLE = 300.0
 CLOSED = "cluster: tiny.gguf fits this Mac whole now: its split is closed and it loads here whole"
-REAL_GATE = capacity.preload_gate
+REAL_GATE = _mem_policy.preload_gate
 
 
 @pytest.fixture(scope="module")
@@ -113,7 +114,7 @@ def gate(monkeypatch):
             e.short_bytes = state["short_bytes"]
             raise e
 
-    monkeypatch.setattr(capacity, "preload_gate", check)
+    monkeypatch.setattr(_mem_policy, "preload_gate", check)
     return state
 
 
@@ -389,7 +390,7 @@ def test_a_rehome_s_whole_load_and_its_question_may_drop_no_table(macs, gate, mo
     _split(m)
     m.short["now"] = False
     seen: list = []
-    inner = capacity.preload_gate
+    inner = _mem_policy.preload_gate
 
     def gate_of(weight_bytes, model_id, **kw):
         run = rehoming.get()
@@ -397,7 +398,7 @@ def test_a_rehome_s_whole_load_and_its_question_may_drop_no_table(macs, gate, mo
             seen.append((bool(kw.get("ask")), kw.get("reclaim", True)))
         return inner(weight_bytes, model_id, **kw)
 
-    monkeypatch.setattr(capacity, "preload_gate", gate_of)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate_of)
     m.clock[0] += IDLE
     assert m.alpha.pool.rehome_idle() == [m.path]
     assert {ask for ask, _ in seen} == {True, False}
@@ -594,10 +595,10 @@ def test_the_question_leaves_the_keepalive_beating(macs, gate, monkeypatch, capl
         asked.append(k.get("ask", False))
         return REAL_GATE(*a, **k)
 
-    monkeypatch.setattr(capacity, "preload_gate", measured)
-    from gmlx.gen import prefill_decay
+    monkeypatch.setattr(_mem_policy, "preload_gate", measured)
+    from gmlx.memory import ceiling as _mem_ceiling
 
-    monkeypatch.setattr(prefill_decay, "headroom_bytes", lambda *a, **k: 1.0)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda *a, **k: 1.0)
     beats = []
     monkeypatch.setenv("GMLX_RESIDENCY_KEEPALIVE_S", "600")
     monkeypatch.setattr(residency_keepalive, "_last_active", 100.0)

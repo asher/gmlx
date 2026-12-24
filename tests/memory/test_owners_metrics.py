@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
+from gmlx.memory import reclaim as _mem_reclaim
 import threading
 import types
 
@@ -34,9 +36,9 @@ def _setup_owners(monkeypatch, live_kv: int | None = 6 * GiB):
     )
     arena = types.SimpleNamespace(arena_bytes=5 * GiB, nominal_bytes=9 * GiB)
     ring = types.SimpleNamespace(held_bytes=lambda: (1 * GiB, 2 * GiB))
-    monkeypatch.setattr(gov, "governor_enabled", lambda: True)
+    monkeypatch.setattr(_mem_policy, "governor_enabled", lambda: True)
     monkeypatch.setattr(
-        gov,
+        _mem_reclaim,
         "registered_holders",
         lambda kind: {"apc": [pool], "spec_prefix": [layer]}.get(kind, []),
     )
@@ -46,9 +48,9 @@ def _setup_owners(monkeypatch, live_kv: int | None = 6 * GiB):
     monkeypatch.setattr(image_steps.STATE, "runs", {})
     monkeypatch.setattr(native_audio, "_CACHES", {})
     monkeypatch.setattr(ceiling, "tracked_weight_bytes", lambda: 40.0 * GiB)
-    monkeypatch.setattr(gov, "live_kv_bytes", lambda: live_kv)
+    monkeypatch.setattr(_mem_policy, "live_kv_bytes", lambda: live_kv)
     monkeypatch.setattr(
-        gov,
+        _mem_reclaim,
         "evicted_by_kind",
         lambda: {"apc": (3, 7 * GiB), "arena": (1, GiB)},
     )
@@ -283,7 +285,7 @@ def test_direct_arm_kernel_floor_syncs_governor_mirror(monkeypatch):
     monkeypatch.setattr(
         kernel, "_FLOOR_DISABLED_REASON", kernel._FLOOR_DISABLED_REASON
     )
-    monkeypatch.setattr(governor, "_ARMED_FLOOR", governor._ARMED_FLOOR)
+    monkeypatch.setattr(_mem_policy, "_ARMED_FLOOR", governor._ARMED_FLOOR)
     monkeypatch.setattr(kernel, "kernel_floor_bytes", lambda: 3e9)
     monkeypatch.setattr(kernel, "selfcheck", lambda: None)
     armed, _ = kernel.arm_kernel_floor()

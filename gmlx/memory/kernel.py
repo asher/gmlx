@@ -246,9 +246,9 @@ def armed_kernel_floor_bytes() -> float:
 
 
 def _sync_governor_armed_floor(value: float) -> None:
-    gov = sys.modules.get("gmlx.serve.governor")
-    if gov is not None:
-        gov._ARMED_FLOOR = value
+    pol = sys.modules.get("gmlx.memory.policy")
+    if pol is not None:
+        pol._ARMED_FLOOR = value
 
 
 def arm_kernel_floor() -> tuple[float, str]:

@@ -5,6 +5,8 @@ GPU wired limit ceiling."""
 
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
+from gmlx.memory import reclaim as _mem_reclaim
 import os
 from types import SimpleNamespace
 
@@ -284,7 +286,7 @@ def test_a5_upfront_refusal_uses_kv_only_and_names_override(monkeypatch):
     from gmlx._vendor.mlx_vlm.server.generation import PromptTooLongError
 
     monkeypatch.delenv("GMLX_PREFLIGHT_MEM", raising=False)
-    monkeypatch.setattr(mem_preflight, "available_drained_bytes", lambda: 1.0e9)
+    monkeypatch.setattr(_mem_policy, "available_drained_bytes", lambda: 1.0e9)
     monkeypatch.setattr(pd, "score_transient_bytes", lambda *a, **k: 100e9)
     cfg = SimpleNamespace(
         model_type="llama", num_hidden_layers=10, num_attention_heads=8,
@@ -315,10 +317,10 @@ def test_a5_chunk_guard_does_not_fail_on_100x_estimate_and_shrinks_on_real_press
     monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "0")
     evicted = []
     monkeypatch.setattr(
-        governor, "_evict_registered",
+        _mem_policy, "_evict_registered",
         lambda fraction=None, *, want=None, shed=None: evicted.append((fraction, want)) or 0.0,
     )
-    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (10e9, 100e9))
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda m: (10e9, 100e9))
     monkeypatch.setattr(pd, "_transient_price", lambda *a, **k: 1000e9)
     batch = SimpleNamespace(
         uids=[1], model=SimpleNamespace(config=SimpleNamespace(num_attention_heads=8)),
@@ -329,8 +331,8 @@ def test_a5_chunk_guard_does_not_fail_on_100x_estimate_and_shrinks_on_real_press
     assert step == 256 and evicted == []
 
     # Real free memory exhausted (<= 0) evicts deficit only and fails this prompt alone.
-    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (-5e8, 100e9))
-    monkeypatch.setattr(governor, "_ceiling_bytes", lambda ws, m: ws)
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda m: (-5e8, 100e9))
+    monkeypatch.setattr(_mem_policy, "_ceiling_bytes", lambda ws, m: ws)
     with pytest.raises(pd.PrefillMemoryError) as exc:
         pd._prefill_chunk_guard(batch, 2048)
     assert evicted == [(None, pytest.approx(5e8))]
@@ -595,7 +597,7 @@ def test_a5_32k_v41_prompt_admitted_on_macbook_share(monkeypatch):
     monkeypatch.setattr(pd, "cpu_default_device", lambda: False)
     monkeypatch.setitem(dsv4._dsa_state, "indexer", True)
     monkeypatch.setitem(dsv4._SPARSE_KERNEL, "on", True)
-    monkeypatch.setattr(mem_preflight, "available_drained_bytes",
+    monkeypatch.setattr(_mem_policy, "available_drained_bytes",
                         lambda: (108.2 - 105.6) * GB)
     # 14 layers, ~1 KB/token KV latent (V4.1 MLA compressed) = 0.033 GB at 32k.
     v41_cfg = SimpleNamespace(
@@ -668,12 +670,12 @@ def test_step_growth_tracks_own_batch_decays_and_tight_keeps_legacy_reserve(
     the window, spikes decay after 16 quiet ticks, and tight raised limits
     keep the pre-A6 geometry reserve."""
     monkeypatch.delenv("GMLX_ADMIT_RESERVE_GB", raising=False)
-    monkeypatch.setattr(governor, "_read_outside_wired", lambda: None)
-    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (50e9, 100e9))
-    monkeypatch.setattr(governor, "_kernel_sample", lambda *a, **k: None)
-    monkeypatch.setattr(governor, "_maybe_register_apc", lambda gen: None)
-    monkeypatch.setattr(governor, "_maybe_register_arena", lambda gen: None)
-    monkeypatch.setattr(governor, "_maybe_register_snaps", lambda: None)
+    monkeypatch.setattr(_mem_policy, "_read_outside_wired", lambda: None)
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda m: (50e9, 100e9))
+    monkeypatch.setattr(_mem_policy, "_kernel_sample", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_reclaim, "_maybe_register_apc", lambda gen: None)
+    monkeypatch.setattr(_mem_reclaim, "_maybe_register_arena", lambda gen: None)
+    monkeypatch.setattr(_mem_reclaim, "_maybe_register_snaps", lambda: None)
 
     class _FakeCache:
         def __init__(self, bpt: float, offset: int = 10):
@@ -729,9 +731,9 @@ def test_step_growth_tracks_own_batch_decays_and_tight_keeps_legacy_reserve(
     # Sixteen quiet ticks decay the 1 GB spike back to zero without polling
     # live_cache_bytes on every tick.
     calls = []
-    orig_live = memory.live_cache_bytes
+    orig_live = _mem_policy.live_cache_bytes
     monkeypatch.setattr(
-        memory, "live_cache_bytes", lambda g: calls.append(1) or orig_live(g)
+        _mem_policy, "live_cache_bytes", lambda g: calls.append(1) or orig_live(g)
     )
     for _ in range(16):
         governor._governor_tick(gen)
@@ -752,17 +754,17 @@ def test_governor_does_not_fail_prompt_only_batch_on_estimate(monkeypatch):
     import time
 
     monkeypatch.setenv("GMLX_PREFILL_MIN_STEP", "256")
-    monkeypatch.setitem(governor._STATS, "band", "green")
-    monkeypatch.setattr(governor, "_read_outside_wired", lambda: None)
-    monkeypatch.setattr(governor, "_kernel_sample", lambda *a, **k: None)
-    monkeypatch.setattr(governor, "_maybe_register_apc", lambda gen: None)
-    monkeypatch.setattr(governor, "_maybe_register_arena", lambda gen: None)
-    monkeypatch.setattr(governor, "_maybe_register_snaps", lambda: None)
-    monkeypatch.setattr(governor, "_evict_registered", lambda *a, **k: 0.0)
-    monkeypatch.setattr(governor, "_clear_cache", lambda: None)
-    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (20e9, 100e9))
-    monkeypatch.setattr(governor, "_ceiling_bytes", lambda ws, m: ws)
-    monkeypatch.setattr(memory, "walk_changed_batch", lambda gen: None)
+    monkeypatch.setitem(_mem_policy._STATS, "band", "green")
+    monkeypatch.setattr(_mem_policy, "_read_outside_wired", lambda: None)
+    monkeypatch.setattr(_mem_policy, "_kernel_sample", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_reclaim, "_maybe_register_apc", lambda gen: None)
+    monkeypatch.setattr(_mem_reclaim, "_maybe_register_arena", lambda gen: None)
+    monkeypatch.setattr(_mem_reclaim, "_maybe_register_snaps", lambda: None)
+    monkeypatch.setattr(_mem_policy, "_evict_registered", lambda *a, **k: 0.0)
+    monkeypatch.setattr(_mem_policy, "_clear_cache", lambda: None)
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda m: (20e9, 100e9))
+    monkeypatch.setattr(_mem_policy, "_ceiling_bytes", lambda ws, m: ws)
+    monkeypatch.setattr(_mem_policy, "walk_changed_batch", lambda gen: None)
 
     pb = SimpleNamespace(uids=[42], prefill_step_size=1024, prompt_cache=[])
     gen = SimpleNamespace(
@@ -780,7 +782,7 @@ def test_governor_does_not_fail_prompt_only_batch_on_estimate(monkeypatch):
     st.band = governor.RED
     st.band_entered = 0.0
     failed = []
-    monkeypatch.setattr(governor, "_fail_prefill_batch",
+    monkeypatch.setattr(_mem_policy, "_fail_prefill_batch",
                         lambda g, s, why: failed.append(why) or True)
 
     governor._governor_tick(gen)
@@ -803,10 +805,10 @@ def test_governor_does_not_fail_prompt_only_batch_on_estimate(monkeypatch):
     # Exact 0.0 headroom still triggers a positive eviction target before shrinking.
     evicted = []
     monkeypatch.setattr(
-        governor, "_evict_registered",
+        _mem_policy, "_evict_registered",
         lambda fraction=None, *, want=None, shed=None: evicted.append(want) or 0.0,
     )
-    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (0.0, 100e9))
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda m: (0.0, 100e9))
     st.orange_failed = True
     governor._governor_tick(gen)
     assert evicted and evicted[0] > 0
@@ -821,15 +823,15 @@ def test_governor_does_not_fail_prompt_only_batch_on_estimate(monkeypatch):
         head[0] = 2e9
 
     monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "2.0")
-    monkeypatch.setattr(pd, "_poll_sleep", fake_sleep)
-    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (head[0], 100e9))
+    monkeypatch.setattr(_mem_policy, "_poll_sleep", fake_sleep)
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda m: (head[0], 100e9))
     pb._kq_prefill_step_cap = 256
     governor._governor_tick(gen)
     assert slept and failed == []
 
     # Measured headroom <= 0 that persists stops at min_step.
     monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "0")
-    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (-1e8, 100e9))
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda m: (-1e8, 100e9))
     pb._kq_prefill_step_cap = 256
     governor._governor_tick(gen)
     assert len(failed) == 1 and "-0.10 GB" in failed[0]
@@ -844,16 +846,16 @@ def test_chunk_guard_measures_working_peak_and_evicts_deficit_only(monkeypatch):
     monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "0")
     evicted = []
     monkeypatch.setattr(
-        governor, "_evict_registered",
+        _mem_policy, "_evict_registered",
         lambda fraction=None, *, want=None, shed=None: evicted.append((fraction, want)) or 0.0,
     )
-    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (0.6e9, 100e9))
-    monkeypatch.setattr(governor, "_ceiling_bytes", lambda ws, m: 100e9)
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda m: (0.6e9, 100e9))
+    monkeypatch.setattr(_mem_policy, "_ceiling_bytes", lambda ws, m: 100e9)
     monkeypatch.setattr(
         pd, "_transient_price",
         lambda profile, depth, heads, s, *a, **k: 1.0e9 * (s / 1024.0),
     )
-    monkeypatch.setattr(pd, "_chunk_cache_bytes", lambda batch: 0.0)
+    monkeypatch.setattr(_mem_policy, "_chunk_cache_bytes", lambda batch: 0.0)
     monkeypatch.setattr(mx, "clear_cache", lambda: None)
 
     peak = [5e9]
@@ -861,7 +863,7 @@ def test_chunk_guard_measures_working_peak_and_evicts_deficit_only(monkeypatch):
     monkeypatch.setattr(mx, "get_active_memory", lambda: active[0])
     monkeypatch.setattr(mx, "get_peak_memory", lambda: peak[0])
     monkeypatch.setattr(mx, "reset_peak_memory", lambda: peak.__setitem__(0, active[0]))
-    governor._PEAK_HIGH = 0.0
+    _mem_policy._PEAK_HIGH = 0.0
 
     batch = SimpleNamespace(
         uids=[7], model=SimpleNamespace(config=SimpleNamespace(num_attention_heads=8)),
@@ -879,7 +881,7 @@ def test_chunk_guard_measures_working_peak_and_evicts_deficit_only(monkeypatch):
     assert seen_steps == [512]
     assert evicted == []
     assert batch._kq_chunk_peaks == {512: pytest.approx(1.0e9)}
-    assert governor._PEAK_HIGH == pytest.approx(5e9)
+    assert _mem_policy._PEAK_HIGH == pytest.approx(5e9)
 
     # Chunk 2: 512 is measured over 0.6 GB and 256 is unmeasured -> tries 256 without evicting.
     assert pd._prefill_chunk_guard(batch, 1024) == 256
@@ -893,7 +895,7 @@ def test_chunk_guard_measures_working_peak_and_evicts_deficit_only(monkeypatch):
     # E4B doubling: a 256-token peak of 0.24 GB with 1.5 GB free grows one
     # doubling at a time (256 -> 512 -> 1024 -> 2048) with zero eviction.
     evicted.clear()
-    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (1.5e9, 100e9))
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda m: (1.5e9, 100e9))
     e4b = SimpleNamespace(
         uids=[11], model=SimpleNamespace(config=SimpleNamespace(num_attention_heads=8)),
         prompt_cache=[], prefill_step_size=2048,
@@ -911,8 +913,8 @@ def test_chunk_guard_measures_working_peak_and_evicts_deficit_only(monkeypatch):
     # Exact head == 0.0 on an unmeasured chunk still triggers a positive evict.
     evicted.clear()
     cleared = []
-    monkeypatch.setattr(governor, "_clear_cache", lambda: cleared.append(1))
-    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (0.0, 100e9))
+    monkeypatch.setattr(_mem_policy, "_clear_cache", lambda: cleared.append(1))
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda m: (0.0, 100e9))
     with pytest.raises(pd.PrefillMemoryError):
         pd._prefill_chunk_guard(batch, 1024)
     assert evicted and evicted[0][1] > 0 and cleared
@@ -933,9 +935,9 @@ def test_chunk_guard_never_stops_on_foreign_peak_and_waits_out_dip(monkeypatch):
     stop the prompt. A momentary dip to <= 0 recovers via the bounded wait."""
     monkeypatch.setenv("GMLX_PREFILL_MIN_STEP", "256")
     monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "2.0")
-    monkeypatch.setattr(governor, "_evict_registered", lambda *a, **k: 0.0)
-    monkeypatch.setattr(governor, "_clear_cache", lambda: None)
-    monkeypatch.setattr(governor, "_ceiling_bytes", lambda ws, m: ws)
+    monkeypatch.setattr(_mem_policy, "_evict_registered", lambda *a, **k: 0.0)
+    monkeypatch.setattr(_mem_policy, "_clear_cache", lambda: None)
+    monkeypatch.setattr(_mem_policy, "_ceiling_bytes", lambda ws, m: ws)
 
     # Foreign 4 GB peak attributed to the 256-token chunk while 3 GB is free:
     # peak never stops the prompt; it runs 256.
@@ -944,7 +946,7 @@ def test_chunk_guard_never_stops_on_foreign_peak_and_waits_out_dip(monkeypatch):
         prompt_cache=[], prefill_step_size=2048,
         _kq_chunk_peaks={256: 4.0e9},
     )
-    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (3.0e9, 100e9))
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda m: (3.0e9, 100e9))
     assert pd._prefill_chunk_guard(batch, 2048) == 256
 
     # Free memory dips to 0.0 for a moment and comes back during the wait.
@@ -955,15 +957,15 @@ def test_chunk_guard_never_stops_on_foreign_peak_and_waits_out_dip(monkeypatch):
         slept.append(dt)
         head[0] = 1.5e9
 
-    monkeypatch.setattr(pd, "_poll_sleep", fake_sleep)
-    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (head[0], 100e9))
+    monkeypatch.setattr(_mem_policy, "_poll_sleep", fake_sleep)
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda m: (head[0], 100e9))
     assert pd._prefill_chunk_guard(batch, 2048) == 256
     assert slept
 
     # Persistent <= 0 stops only after the wait, without citing chunk peak.
-    monkeypatch.setattr(pd, "_poll_sleep", lambda dt: None)
+    monkeypatch.setattr(_mem_policy, "_poll_sleep", lambda dt: None)
     monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "0")
-    monkeypatch.setattr(governor, "_headroom_and_ws", lambda m: (-0.2e9, 100e9))
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda m: (-0.2e9, 100e9))
     with pytest.raises(pd.PrefillMemoryError) as exc:
         pd._prefill_chunk_guard(batch, 2048)
     assert "-0.20 GB" in str(exc.value)
@@ -979,8 +981,8 @@ def test_chunk_guard_shrinks_at_governed_stops_at_macos_limit(monkeypatch):
     monkeypatch.setenv("GMLX_PREFILL_MIN_STEP", "256")
     monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "0")
     monkeypatch.setattr(mem_ceiling, "margin", lambda *a, **k: 0.05)
-    monkeypatch.setattr(governor, "_evict_registered", lambda *a, **k: 0.0)
-    monkeypatch.setattr(governor, "_ceiling_bytes", lambda ws, m: ws * (1.0 - m))
+    monkeypatch.setattr(_mem_policy, "_evict_registered", lambda *a, **k: 0.0)
+    monkeypatch.setattr(_mem_policy, "_ceiling_bytes", lambda ws, m: ws * (1.0 - m))
     monkeypatch.setattr(mx, "clear_cache", lambda: None)
 
     ws = 120.3e9
@@ -989,13 +991,13 @@ def test_chunk_guard_shrinks_at_governed_stops_at_macos_limit(monkeypatch):
         prompt_cache=[], prefill_step_size=1024,
     )
     monkeypatch.setattr(
-        governor, "_headroom_and_ws",
+        _mem_policy, "_headroom_and_ws",
         lambda m: (ws * (1.0 - m) - 115.2e9, ws),
     )
     assert pd._prefill_chunk_guard(batch, 1024) == 256
 
     monkeypatch.setattr(
-        governor, "_headroom_and_ws",
+        _mem_policy, "_headroom_and_ws",
         lambda m: (ws * (1.0 - m) - 120.4e9, ws),
     )
     with pytest.raises(pd.PrefillMemoryError) as exc:
@@ -1018,14 +1020,14 @@ def test_chunk_guard_flushes_pending_deferred_clear_before_shrinking(
     monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "0")
     evicted = []
     monkeypatch.setattr(
-        governor, "_evict_registered",
+        _mem_policy, "_evict_registered",
         lambda fraction=None, *, want=None, shed=None: evicted.append(want) or 0.0,
     )
     monkeypatch.setattr(
         pd, "_transient_price",
         lambda profile, depth, heads, s, *a, **k: 2.0e9 * (s / 2048.0),
     )
-    monkeypatch.setattr(pd, "_chunk_cache_bytes", lambda batch: 0.0)
+    monkeypatch.setattr(_mem_policy, "_chunk_cache_bytes", lambda batch: 0.0)
 
     state = {"head": 10.0e9, "held": 4.0e9}
 
@@ -1034,9 +1036,9 @@ def test_chunk_guard_flushes_pending_deferred_clear_before_shrinking(
         state["held"] = 0.0
 
     monkeypatch.setattr(mx, "clear_cache", clear_cache)
-    monkeypatch.setattr(governor, "_headroom_and_ws",
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws",
                         lambda m: (state["head"], 100e9))
-    monkeypatch.setattr(governor, "_ceiling_bytes", lambda ws, m: 100e9)
+    monkeypatch.setattr(_mem_policy, "_ceiling_bytes", lambda ws, m: 100e9)
 
     batch = SimpleNamespace(
         uids=[13],

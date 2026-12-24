@@ -3466,7 +3466,7 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     # MLX buffer-cache limit: explicit env/config wins, else the auto policy
     # bounds the cache when the biggest configured model leaves little slack
     # (deep-context safety; see server_memory).
-    from .memory import apply_cache_limit
+    from gmlx.memory.ceiling import apply_cache_limit
     apply_cache_limit(cfg)
     from .cb_phase import (FINE, STREAMED_DECODE, STREAMED_PREFILL, beside_top_caps,
                            decode_caps, install_cb_phase_flips)

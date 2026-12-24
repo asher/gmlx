@@ -66,7 +66,7 @@ from typing import Any, Callable, Iterable
 from . import protocol
 from .errors import ClusterLinkError, ClusterRefusal, Status
 from .link import CONTINUE_EVERY_S
-from .memory import ANY
+from gmlx.memory.reclaim import ANY
 from .protocol import Flag, Frame, Op
 from .segment import Segment
 
@@ -886,7 +886,7 @@ class SegmentHost:
                 owner = None
                 taken = take_fn(nbytes - int(room), keep)
             if isinstance(taken, list) and taken:
-                from . import memory as cluster_memory
+                from gmlx.memory import reclaim as cluster_memory
 
                 def _pending() -> int:
                     if not callable(coming_fn):
@@ -1033,7 +1033,7 @@ class SegmentHost:
             return held.rows * self._kv_for(cols, held)
         from gmlx.cache.kv_append import grid_capacity
         from gmlx.serve.mem_preflight import FixedRows, StepTokens, span_tokens
-        from gmlx.serve.memory import _STEP_BLOCK
+        from gmlx.memory.policy import _STEP_BLOCK
 
         size = _size(held.caches)
         made = held.nbytes > 0
@@ -1369,7 +1369,7 @@ class SegmentHost:
 
 def _headroom() -> int | None:
     """This Mac's headroom as a FORWARD reply reports it, or None."""
-    from .memory import node_memory_report
+    from gmlx.memory.reclaim import node_memory_report
 
     return node_memory_report()["headroom_bytes"]
 
@@ -2014,7 +2014,7 @@ class Hosting:
                  reserve_bytes: int | None = None):
         from gmlx.stream.wired_limit import track_wired_limit
 
-        from .memory import set_snapshot_store
+        from gmlx.memory.reclaim import set_snapshot_store
 
         # The readers of the landed peer bytes ask whether MLX's wired
         # limit is raised (memory.landed_wired).
@@ -2504,7 +2504,7 @@ class Hosting:
         frames in state ``running``. The reply carries the hidden state,
         the carry, the cache's ``size`` and ``bytes``, this Mac's memory
         report and the run's times."""
-        from .memory import node_memory_report
+        from gmlx.memory.reclaim import node_memory_report
 
         t_recv = time.monotonic_ns()
         link = self._link(s)

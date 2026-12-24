@@ -1408,7 +1408,7 @@ def local_room_bytes(budget_bytes: int | None = None) -> int:
     ``budget_bytes`` (``server.budget_gb``) when set. Without Metal, the
     budget a Mac of this RAM plans under."""
     from gmlx.serve import capacity
-    from gmlx.serve.memory import admit_reserve_bytes
+    from gmlx.memory.policy import admit_reserve_bytes
 
     from .identity import ram_bytes
 
@@ -1446,7 +1446,7 @@ def peer_offer(name: str, stat: Mapping, node_id: str = "") -> Offer | None:
     and GPU cores it reports. None when it reports neither room nor
     RAM. Raises ValueError for a room or RAM that is not a byte count."""
     from gmlx.serve import capacity
-    from gmlx.serve.memory import admit_reserve_bytes
+    from gmlx.memory.policy import admit_reserve_bytes
 
     from .identity import clean_cores, peer_text
 

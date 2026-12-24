@@ -5,12 +5,13 @@ reads this Mac's own. On every other thread, and with no split, both
 give the numbers they give without a cluster."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import threading
 from types import SimpleNamespace
 
 import pytest
 
-from gmlx.cluster import memory
+from gmlx.memory import reclaim as memory
 from gmlx.gen import prefill_decay as pd
 
 
@@ -122,10 +123,11 @@ def test_the_gate_projects_a_split_models_join_here_and_on_its_tightest_follower
     pair as without a split, and the follower with the least room left
     priced at its share of the new KV and the transient, with no reserve
     of this Mac's, named in its parts."""
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.memory as sm
     from test_admit_gate import FakeGen, _pending
 
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: 10e9)
     g = FakeGen(rows=1)
     sm.update_kv_rates(g)
     alone = sm.project_admission(g, [_pending(2, 300, 200)])
@@ -238,12 +240,13 @@ def test_split_admission_prices_state_only_coordinator_and_deep_window_skew(
         bound, monkeypatch):
     import mlx.core as mx
 
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.memory as sm
     from gmlx.cache.kv_cache import ArraysCache, BatchRotatingKVCache
     from gmlx.serve.mem_preflight import FixedRows
     from test_admit_gate import FakeBatch, FakeGen, _pending
 
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: 10e9)
 
     # Part 1: State-only coordinator (ArraysCache only, no KV layers) + full-attention follower.
     state_cache = ArraysCache(size=2)
@@ -389,8 +392,9 @@ def test_split_admission_uses_live_bytes_not_snapshots_and_tracks_remote_live_de
     # depth 16384): update_kv_rates must record live_depth=16384 so joining a short
     # 100-token candidate prices the 16384-token batch padding expansion on the follower.
     import gmlx.gen.prefill_decay as prefill_decay
+    import gmlx.memory.ceiling as mem_ceiling
 
-    monkeypatch.setattr(prefill_decay, "split_headroom_bytes", lambda: 1e12)
+    monkeypatch.setattr(mem_ceiling, "split_headroom_bytes", lambda: 1e12)
     monkeypatch.setattr(prefill_decay, "score_transient_bytes", lambda *a, **k: 0.0)
     ac = ArraysCache(1)
     ac[0] = mx.zeros((1, 4, 8), mx.float16)
@@ -415,15 +419,16 @@ def test_split_admission_uses_live_bytes_not_snapshots_and_tracks_remote_live_de
 
 def test_fixed_rows_boot_rates_and_state_only_slack_and_governor_demand(monkeypatch):
     import gmlx.gen.prefill_decay as prefill_decay
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.capacity as cap
     import gmlx.serve.governor as gov
     import gmlx.serve.memory as sm
     from gmlx.serve.mem_preflight import FixedRows
     from test_admit_gate import FakeGen, _pending
 
-    monkeypatch.setattr(prefill_decay, "split_headroom_bytes", lambda: 1e12)
+    monkeypatch.setattr(mem_ceiling, "split_headroom_bytes", lambda: 1e12)
     monkeypatch.setattr(prefill_decay, "score_transient_bytes", lambda *a, **k: 0.0)
-    monkeypatch.setattr(sm, "join_reserve_bytes", lambda *a, **k: 0.0)
+    monkeypatch.setattr(_mem_policy, "join_reserve_bytes", lambda *a, **k: 0.0)
     monkeypatch.setattr(
         cap, "boot_kv_rates",
         lambda model: {
@@ -561,6 +566,7 @@ def test_preflight_and_prefill_room_credit_idle_peer_segments_and_split_request_
 
 
 def test_project_admission_binds_cluster_split_for_score_transient_only(monkeypatch):
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.memory as sm
     from test_admit_gate import FakeGen, _pending
 
@@ -574,8 +580,9 @@ def test_project_admission_binds_cluster_split_for_score_transient_only(monkeypa
         return 1e9
 
     monkeypatch.setattr(pd, "headroom_bytes", lambda: local_head)
+    monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: local_head)
     monkeypatch.setattr(pd, "score_transient_bytes", spy_transient)
-    monkeypatch.setattr(sm, "join_reserve_bytes", lambda *a, **k: 0.0)
+    monkeypatch.setattr(_mem_policy, "join_reserve_bytes", lambda *a, **k: 0.0)
     g = FakeGen(rows=1)
     monkeypatch.setattr(g.model, "_gmlx_split", split, raising=False)
     verdict = sm.project_admission(g, [_pending(2, 500, 500)])

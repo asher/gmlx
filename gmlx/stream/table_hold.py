@@ -201,6 +201,14 @@ def hold(model, nbytes: int, record=None, early: bool = False) -> None:
     with _LOCK:
         _HOLDERS[h.key] = h
     weakref.finalize(model, _collected, weakref.ref(h))
+    from gmlx.memory import reclaim as _reclaim
+
+    _reclaim.register_reclaimable(
+        "table_hold",
+        "table_hold",
+        reclaimable_bytes,
+        lambda want: reclaim_held_tables(int(want), wait=False),
+    )
 
 
 def _leave(h: _Holder, freed: bool) -> None:

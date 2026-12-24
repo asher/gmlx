@@ -1,5 +1,7 @@
 """Governor band ladder: sampling, rungs, shed paths, client bridge."""
 
+from gmlx.memory import policy as _mem_policy
+from gmlx.memory import reclaim as _mem_reclaim
 import queue
 import time
 import types
@@ -13,11 +15,11 @@ import gmlx.serve.tick_guard as tg
 from gmlx.serve.patches.row_failed import RowShedError
 
 # The kernel readers the rig scripts, kept to run against kernel_vm.
-_READERS = (gov._kernel_unwired,)
+_READERS = (_mem_policy._kernel_unwired,)
 # The headroom read the rig scripts, kept for the tests that price it.
-_HEADROOM_AND_WS = gov._headroom_and_ws
+_HEADROOM_AND_WS = _mem_policy._headroom_and_ws
 # The decode snapshot rings' registrant, which the rig turns off.
-_REGISTER_SNAPS = gov._maybe_register_snaps
+_REGISTER_SNAPS = _mem_reclaim._maybe_register_snaps
 
 
 class FakeGB:
@@ -60,7 +62,7 @@ def rig(monkeypatch):
     monkeypatch.delenv("GMLX_GOVERNOR", raising=False)
     box = {"head": 100e9, "ws": 120e9, "active": 20e9, "peak": 20e9,
            "mem_limits": [], "cache_limits": []}
-    monkeypatch.setattr(gov, "_headroom_and_ws",
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws",
                         lambda margin: (box["head"] - margin * box["ws"],
                                         box["ws"]))
     # The machine behind the scripted working set (a 128 GiB Mac with a
@@ -93,15 +95,14 @@ def rig(monkeypatch):
     monkeypatch.setattr(gov.mx, "set_memory_limit", _setter("mem_limit"))
     monkeypatch.setattr(gov.mx, "set_cache_limit", _setter("cache_limit"))
     monkeypatch.setattr(gov.mx, "get_memory_limit", lambda: box["mem_limit"])
-    monkeypatch.setattr(gov, "_HOLDERS", [])
-    monkeypatch.setattr(gov, "_maybe_register_apc", lambda gen: None)
-    monkeypatch.setattr(gov, "_maybe_register_snaps", lambda: None)
+    monkeypatch.setattr(_mem_policy, "_HOLDERS", [])
+    monkeypatch.setattr(_mem_reclaim, "_maybe_register_apc", lambda gen: None)
+    monkeypatch.setattr(_mem_reclaim, "_maybe_register_snaps", lambda: None)
     box["kernel"] = 40e9
-    monkeypatch.setattr(gov, "_kernel_unwired", lambda: box["kernel"])
+    monkeypatch.setattr(_mem_policy, "_kernel_unwired", lambda: box["kernel"])
     monkeypatch.setenv("GMLX_GOV_KERNEL_FLOOR_GB", "8")
     monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
-    import gmlx.serve.memory as sm
-    monkeypatch.setattr(sm, "admit_reserve_bytes",
+    monkeypatch.setattr(_mem_policy, "admit_reserve_bytes",
                         lambda ws, gen=None: 2e9)
     # An empty weight registry: a model another test loaded leaves its
     # streamed bytes there, and the throttle limit adds them.
@@ -222,8 +223,8 @@ def test_a_row_joined_at_an_idle_server_prices_its_shed_at_the_first_tick(
     assert gen._kq_admit_live_bytes == 0.0
     live = _land(gen, [7], 1000)
     walks = []
-    walk = sm.update_kv_rates
-    monkeypatch.setattr(sm, "update_kv_rates",
+    walk = _mem_policy.update_kv_rates
+    monkeypatch.setattr(_mem_policy, "update_kv_rates",
                         lambda g, **kw: walks.append(1) or walk(g, **kw))
     st = gov._state(gen)
     for _ in range(3):
@@ -464,7 +465,7 @@ def test_a_model_unloaded_while_armed_leaves_the_throttles(
     for name in ("_next", "close", "__del__"):
         monkeypatch.setattr(ar.BatchGenerator, name,
                             ar.BatchGenerator.__dict__[name])
-    monkeypatch.setattr(gov, "_ARMED_FLOOR", gov._ARMED_FLOOR)
+    monkeypatch.setattr(_mem_policy, "_ARMED_FLOOR", gov._ARMED_FLOOR)
     monkeypatch.setitem(gov._STATS, "kernel_floor",
                         gov._STATS.get("kernel_floor"))
     monkeypatch.setenv("GMLX_GOV_KERNEL_FLOOR_GB", "0")
@@ -505,7 +506,7 @@ def test_a_collected_generators_throttle_goes_with_no_other_disarm(
     for name in ("_next", "close", "__del__"):
         monkeypatch.setattr(ar.BatchGenerator, name,
                             ar.BatchGenerator.__dict__[name])
-    monkeypatch.setattr(gov, "_ARMED_FLOOR", gov._ARMED_FLOOR)
+    monkeypatch.setattr(_mem_policy, "_ARMED_FLOOR", gov._ARMED_FLOOR)
     monkeypatch.setitem(gov._STATS, "kernel_floor",
                         gov._STATS.get("kernel_floor"))
     monkeypatch.setenv("GMLX_GOV_KERNEL_FLOOR_GB", "0")
@@ -763,7 +764,7 @@ def test_an_orange_retire_refused_at_every_try_backs_off(rig, monkeypatch):
     monkeypatch.setattr(tg, "_row_failed_callbacks",
                         [lambda uid, info: failed.append(uid)])
     clock = _Clock()
-    monkeypatch.setattr(gov, "time", clock)
+    monkeypatch.setattr(_mem_policy, "time", clock)
     gen, st = _dry_orange(rig, monkeypatch, None, None)
     remove = gen.remove
     tries = _refusing(gen, monkeypatch)
@@ -802,7 +803,7 @@ def test_a_red_failure_refused_at_every_try_backs_off(rig, monkeypatch):
     monkeypatch.setattr(tg, "_row_failed_callbacks",
                         [lambda uid, info: failed.append(uid)])
     clock = _Clock()
-    monkeypatch.setattr(gov, "time", clock)
+    monkeypatch.setattr(_mem_policy, "time", clock)
     gen, st = _dry_orange(rig, monkeypatch, None, None)
     tries = _refusing(gen, monkeypatch)
     assert not gov._fail_largest(gen, st, "test")
@@ -834,7 +835,7 @@ def test_an_orange_refusal_holds_red_back_inside_its_window(rig,
     monkeypatch.setattr(tg, "_row_failed_callbacks",
                         [lambda uid, info: failed.append(uid)])
     clock = _Clock()
-    monkeypatch.setattr(gov, "time", clock)
+    monkeypatch.setattr(_mem_policy, "time", clock)
     gen, st = _dry_orange(rig, monkeypatch, None, None)
     tries = _refusing(gen, monkeypatch)
     gov._governor_tick(gen)
@@ -884,7 +885,7 @@ def test_the_kernel_floor_collapse_backs_off_only_its_failure(rig,
     monkeypatch.setattr(tg, "_row_failed_callbacks",
                         [lambda uid, info: failed.append(uid)])
     clock = _Clock()
-    monkeypatch.setattr(gov, "time", clock)
+    monkeypatch.setattr(_mem_policy, "time", clock)
     cleared = []
     monkeypatch.setattr(gov.mx, "clear_cache", lambda: cleared.append(1))
     evicted = []
@@ -1252,7 +1253,7 @@ def test_red_reclaim_frees_the_decode_snapshot_rings(rig, monkeypatch):
     tick(136)
     tick(232)
     assert [s[0] for s in stash["snaps"]] == [136, 232]
-    monkeypatch.setattr(gov, "_maybe_register_snaps", _REGISTER_SNAPS)
+    monkeypatch.setattr(_mem_reclaim, "_maybe_register_snaps", _REGISTER_SNAPS)
     gov._REG["pool"] = (lambda: 50e9,
                         lambda fraction: (rig.__setitem__("head", 200e9),
                                           50e9)[1])
@@ -1412,7 +1413,7 @@ def test_kernel_floor_reclaim_alone_can_clear(rig, monkeypatch):
     monkeypatch.setattr(tg, "_row_failed_callbacks",
                         [lambda uid, info: failed.append((uid, info))])
     samples = iter([2e9, 20e9])
-    monkeypatch.setattr(gov, "_kernel_unwired", lambda: next(samples))
+    monkeypatch.setattr(_mem_policy, "_kernel_unwired", lambda: next(samples))
     gen = FakeGen(rows=2)
     tg_st = tg._state(gen)
     tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
@@ -1430,7 +1431,7 @@ def test_kernel_floor_first_dip_reclaims_the_deficit(rig, monkeypatch):
     gov.register_cache("arena", lambda: 60e9,
                        lambda f: (evicted.append(f), f * 60e9)[1])
     samples = iter([7.95e9, 20e9])
-    monkeypatch.setattr(gov, "_kernel_unwired", lambda: next(samples))
+    monkeypatch.setattr(_mem_policy, "_kernel_unwired", lambda: next(samples))
     gen = FakeGen(rows=2)
     gov._governor_tick(gen)
     assert len(evicted) == 1
@@ -1445,7 +1446,7 @@ def test_kernel_floor_quarter_floor_reclaims_everything(rig, monkeypatch):
     gov.register_cache("arena", lambda: 60e9,
                        lambda f: (evicted.append(f), f * 60e9)[1])
     samples = iter([1.5e9, 20e9])
-    monkeypatch.setattr(gov, "_kernel_unwired", lambda: next(samples))
+    monkeypatch.setattr(_mem_policy, "_kernel_unwired", lambda: next(samples))
     gov._governor_tick(FakeGen(rows=2))
     assert evicted == [1.0]
 
@@ -1459,7 +1460,7 @@ def test_the_kernel_floor_clears_a_landed_drop_before_it_reads(rig, monkeypatch,
     floor. The tick clears the cache before it reads, reads 11 GB, and the
     floor rung neither reds nor evicts. With no landing the read comes
     first, and the rung evicts and clears as it does today."""
-    import gmlx.cluster.memory as cm
+    import gmlx.memory.reclaim as cm
     import gmlx.memory.ceiling as mem_ceiling
 
     monkeypatch.setattr(mem_ceiling, "cap_applies", lambda: False)
@@ -1486,11 +1487,11 @@ def test_the_kernel_floor_clears_a_landed_drop_before_it_reads(rig, monkeypatch,
 def test_governor_stats_samples_the_kernel_live(monkeypatch):
     # /v1/metrics at idle must not show the last decode tick's sample.
     monkeypatch.setitem(gov._STATS, "kernel_unwired_bytes", int(2e9))
-    monkeypatch.setattr(gov, "_ARMED_FLOOR", 4e9)
-    monkeypatch.setattr(gov, "_kernel_unwired", lambda: 31e9)
+    monkeypatch.setattr(_mem_policy, "_ARMED_FLOOR", 4e9)
+    monkeypatch.setattr(_mem_policy, "_kernel_unwired", lambda: 31e9)
     assert gov.governor_stats()["kernel_unwired_bytes"] == int(31e9)
     assert gov._STATS["kernel_unwired_bytes"] == int(2e9)
-    monkeypatch.setattr(gov, "_ARMED_FLOOR", 0.0)
+    monkeypatch.setattr(_mem_policy, "_ARMED_FLOOR", 0.0)
     assert gov.governor_stats()["kernel_unwired_bytes"] == int(2e9)
 
 
@@ -1503,7 +1504,7 @@ def test_floor_evict_fraction_without_registrants_is_full():
 def test_kernel_floor_off_never_samples(rig, monkeypatch):
     monkeypatch.setenv("GMLX_GOV_KERNEL_FLOOR_GB", "0")
     calls = []
-    monkeypatch.setattr(gov, "_kernel_unwired",
+    monkeypatch.setattr(_mem_policy, "_kernel_unwired",
                         lambda: (calls.append(1), 0)[1])
     gen = FakeGen(rows=2)
     gov._governor_tick(gen)
@@ -1541,7 +1542,7 @@ def test_other_apps_memory_beside_a_model_leaves_its_caches_alone(
     # little is wired. The prefix cache and the arena stay; no red.
     from gmlx.memory import kernel as mem_kernel
 
-    monkeypatch.setattr(gov, "_kernel_unwired", _READERS[0])
+    monkeypatch.setattr(_mem_policy, "_kernel_unwired", _READERS[0])
     monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: 48e9)
     monkeypatch.setattr(mem_kernel, "reclaimable_bytes", lambda: 1.2e9)
     evicted = []
@@ -1625,7 +1626,7 @@ def test_the_tick_prices_the_cap_from_memory_wired_outside_the_server_now(
     import gmlx.memory.ceiling as mem_ceiling
     import gmlx.memory.kernel as mem_kernel
 
-    monkeypatch.setattr(gov, "_headroom_and_ws", _HEADROOM_AND_WS)
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", _HEADROOM_AND_WS)
     monkeypatch.setattr(mem_ceiling, "_CAP", True)
     monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", 6e9)
     monkeypatch.setattr(mem_ceiling, "_OUTSIDE_LIVE", None, raising=False)
@@ -1989,7 +1990,7 @@ def test_dead_arena_entry_is_replaced(rig, monkeypatch):
     gen = FakeGen(rows=2)
     arena = _FakeArena(rig, 50e9)
     gen.model = types.SimpleNamespace(_kq_decode_feeder=arena)
-    monkeypatch.setattr(gov, "_arena_name", lambda f: "arena:fixed")
+    monkeypatch.setattr(_mem_reclaim, "_arena_name", lambda f: "arena:fixed")
     gov.register_cache("arena:fixed", lambda: 0, lambda f: 0)
     gov._ARENA_REFS.pop("arena:fixed", None)     # no live ref: dead entry
     gov._maybe_register_arena(gen)
@@ -2005,8 +2006,8 @@ def spec_engine(monkeypatch):
     governor registry and the layer's default switches."""
     import gmlx.spec.engine as eng
 
-    monkeypatch.setattr(gov, "_REG", {})
-    monkeypatch.setattr(gov, "_SPEC_PREFIX_REFS", {})
+    monkeypatch.setattr(_mem_reclaim, "_REG", {})
+    monkeypatch.setattr(_mem_reclaim, "_SPEC_PREFIX_REFS", {})
     monkeypatch.setattr(eng, "_SPEC_APC_DISABLED", False)
     monkeypatch.delenv("GMLX_SPEC_APC_ENTRIES", raising=False)
     monkeypatch.delenv("GMLX_SPEC_APC_BUDGET_MB", raising=False)
@@ -2062,7 +2063,7 @@ def test_a_teardown_inside_a_governor_tick_leaves_the_tick_the_other_caches(
     """Another model's teardown can unregister its caches while this
     model's tick is inside a registrant. The tick skips the name that is
     gone and still counts or evicts the rest, so its decision stands."""
-    monkeypatch.setattr(gov, "_REG", {})
+    monkeypatch.setattr(_mem_reclaim, "_REG", {})
 
     def teardown_lands(result):
         gov.unregister_cache("b")
@@ -2081,7 +2082,7 @@ def test_kernel_floor_reads_every_16_ticks_above_the_floor(rig, monkeypatch):
     # it runs on the first tick and every 16th after; a tick in between
     # reuses the last read.
     reads = []
-    monkeypatch.setattr(gov, "_kernel_unwired",
+    monkeypatch.setattr(_mem_policy, "_kernel_unwired",
                         lambda: (reads.append(1), rig["kernel"])[1])
     gen = FakeGen(rows=2)
     for _ in range(33):
@@ -2094,7 +2095,7 @@ def test_kernel_floor_reads_every_tick_under_the_floor(rig, monkeypatch):
     # A breach is watched tick by tick until a read comes back above the
     # floor; then the slow cadence resumes.
     reads = []
-    monkeypatch.setattr(gov, "_kernel_unwired",
+    monkeypatch.setattr(_mem_policy, "_kernel_unwired",
                         lambda: (reads.append(1), rig["kernel"])[1])
     gen = FakeGen(rows=2)
     gov._governor_tick(gen)
@@ -2123,7 +2124,7 @@ def test_kernel_floor_reads_live_near_the_floor_and_under_a_prompt(rig, monkeypa
     # Within twice the floor every tick reads; so does a tick with a
     # prompt in flight, since a prompt chunk can wire GBs at once.
     reads = []
-    monkeypatch.setattr(gov, "_kernel_unwired",
+    monkeypatch.setattr(_mem_policy, "_kernel_unwired",
                         lambda: (reads.append(1), rig["kernel"])[1])
     gen = FakeGen(rows=2)
     rig["kernel"] = 15e9                         # under 2 x the 8 GB floor
@@ -2172,7 +2173,7 @@ def test_kernel_floor_reads_live_near_the_floor_and_under_a_prompt(rig, monkeypa
 
 def test_kernel_floor_retries_a_failed_read_next_tick(rig, monkeypatch):
     samples = iter([None, 40e9])          # a third read would raise
-    monkeypatch.setattr(gov, "_kernel_unwired", lambda: next(samples))
+    monkeypatch.setattr(_mem_policy, "_kernel_unwired", lambda: next(samples))
     gen = FakeGen(rows=2)
     gov._governor_tick(gen)                      # sysctl failed: None
     assert gen._kq_governor.kernel_last is None

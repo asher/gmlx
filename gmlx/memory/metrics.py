@@ -8,12 +8,23 @@ import sys
 from . import ceiling as _ceiling
 from . import limits as _limits
 from . import owners as _owners
+from . import policy as _policy
 
 _log = logging.getLogger(__name__)
 
 
+def governor_stats() -> dict:
+    """Live governor statistics snapshot for /v1/metrics and readiness."""
+    return _policy.governor_stats()
+
+
+def readiness_pressure() -> bool:
+    """Whether memory pressure makes the server not ready."""
+    return governor_stats().get("band") in ("orange", "red")
+
+
 def memory_view(failed=None) -> dict:
-    """Build the PR 2a additions to the /v1/metrics memory section.
+    """Build the /v1/metrics memory section.
 
     Each part is isolated: a part that raises is omitted and ``failed(name)``
     is called so ``metrics.section_errors_total`` counts it.

@@ -3688,7 +3688,7 @@ def _load_chat_backend(args, kv_kwargs, *, speculative: bool,
                   streaming=getattr(args, "stream_experts", False),
                   kv_fp16=args_kv_fp16(args))
     from gmlx.commands.cli import stream_placement
-    from gmlx.serve.memory import apply_local_cache_limit
+    from gmlx.memory.ceiling import apply_local_cache_limit
 
     apply_local_cache_limit(
         (args.gguf, args.mmproj, getattr(args, "draft_gguf", None)),
