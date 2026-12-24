@@ -23,6 +23,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `gmlx rl` and `gmlx.tune.rl.train_rl` train LoRA adapters on resident GGUFs
   with RLVR (Dr.GRPO, GRPO, DAPO) or preference pairs (DPO, SimPO), supporting
   verifiers, SFT adapter continuation, eval, and resumable checkpoints.
+- `gmlx rl` supports 3D MoE `ffn_down_exps` LoRA (`--expert-lora`), stacked
+  frozen SFT continuation (`--stack-init-adapter`, `--export-delta-only`), and
+  VeRA and TinyLoRA (`--adapter-type vera` and `tinylora`), exporting standard
+  GGUF LoRA files.
 - Tree-DFlash2 best-first candidate tree verification speeds up NemoChonk
   DFlash 2 drafting on supporting GPUs, including wide residual readout taps
   for Flash-422B drafters.

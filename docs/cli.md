@@ -1162,13 +1162,21 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--clip-low F` | `0.2` | Lower PPO/DAPO ratio clip bound in `(0, 1)`. |
 | `--clip-high F` | `0.28` | Upper PPO/DAPO ratio clip bound above `0`. |
 | `--entropy-coef F` | `0.0` | Subtract this token entropy bonus weight from the loss (refused on `dpo` and `simpo`). |
-| `--rank N` | `8` (or `--init-adapter`) | Set the LoRA rank. |
+| `--adapter-type NAME` | `lora` | Select adapter parameterization: `lora`, `vera` (shared frozen bases), or `tinylora` (frozen SVD + vector `v`). All export standard GGUF LoRA. |
+| `--vera-d-init F` | `0.1` | Set initial value for VeRA `lambda_d` vector (requires `--adapter-type vera`). |
+| `--tinylora-u N` | `1` | Set projection count `u` per TinyLoRA vector `v` (requires `--adapter-type tinylora`). |
+| `--tinylora-tie N` | `1` | Modules sharing each TinyLoRA vector `v`: `1` untied, `0` tie all modules, or `N > 1` per group (requires `--adapter-type tinylora`). |
+| `--rank N` | `8` (`64` `vera`, `2` `tinylora`, or `--init-adapter`) | Set the adapter rank. |
 | `--lora-alpha F` | `2 * rank` (or `--init-adapter`) | Set the LoRA alpha (mutually exclusive with `--scale`). |
-| `--scale F` | None | Set the raw LoRA multiplier (not with `--lora-alpha` or `--rslora`). |
+| `--scale F` | None (`1.0` `vera`/`tinylora`) | Set the raw adapter multiplier (not with `--lora-alpha` or `--rslora`). |
 | `--rslora` | Off | Use `alpha / sqrt(rank)` scaling instead of `alpha / rank`. |
 | `--init-adapter PATH` | None | Start from an existing GGUF LoRA adapter, held as the frozen reference on `dpo` and on RLVR when `--kl-beta > 0` (skipped on `simpo`). |
 | `--rescale-init-scale` | Off | Rescale initial `lora_b` weights when explicit scale flags differ from `--init-adapter`. |
-| `--learning-rate F` | `1e-4` for RLVR, `1e-5` for `dpo`/`simpo` | Set the base AdamW learning rate. |
+| `--stack-init-adapter` | Off | Keep `--init-adapter` frozen beside fresh trainable RL LoRA factors at independent rank and scale. |
+| `--export-delta-only` | Off | With `--stack-init-adapter`, export only the trainable RL delta (required when `--init-adapter` has `token_embd` pairs). |
+| `--expert-lora` | Off | Also adapt supported MoE routed expert down-projection stacks (`ffn_down_exps`) with 3D LoRA. |
+| `--expert-rank N` | Match `--rank` | Set the 3D LoRA rank for `--expert-lora` expert stacks. |
+| `--learning-rate F` | `lora`: `3e-5` / `1e-5`, `vera`: `1e-2` / `1e-3`, `tinylora`: `3e-3` | Set the base AdamW learning rate (RLVR / `dpo` and `simpo`). |
 | `--lora-plus-ratio F` | `1.0` | Multiply the learning rate on `lora_b` weights relative to `lora_a` (LoRA+). |
 | `--warmup F` | `0.05` | Warm up linearly for this fraction of `steps * mu_steps`. |
 | `--weight-decay F` | `0.0` | Set AdamW weight decay. |

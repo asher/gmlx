@@ -1,12 +1,13 @@
-"""LoRA student setup and adapter export, shared by ``gmlx train`` and the
-distillation trainer.
+"""LoRA student setup and adapter export, shared by ``gmlx train``, ``gmlx rl``,
+and the distillation trainer.
 
-The base stays a frozen K-quant GGUF: the vendored tuner wraps each
-K-quant leaf through gmlx.tune.kquant_lora, and the extension's matmul
-``vjp`` carries the gradient to the adapter, so the base holds no float
-copy and no optimizer state. Trained factors are written as a llama.cpp GGUF adapter
-through ``gmlx.load.adapter.save_lora_adapter`` and load back into the
-serving path with ``--adapter``.
+The base stays a frozen K-quant GGUF: the tuner wraps each K-quant dense leaf
+and (when ``expert_lora=True``) each supported ``SwitchGLU.down_proj`` expert
+stack through ``gmlx.tune.kquant_lora``, and the extension's matmul ``vjp``
+carries the gradient to the adapter, so the base holds no float copy and no
+optimizer state. Trained factors are written as a llama.cpp GGUF adapter
+through ``gmlx.load.adapter.save_lora_adapter`` and load back into the serving
+path with ``--adapter``.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import math
 import os
 from collections import Counter
 from collections.abc import Iterable
+from typing import Any
 
 from gmlx.load.adapter import adapter_tensor_names, save_lora_adapter
 
@@ -61,44 +63,205 @@ def _layer_list(model):
     return layer_list(model)
 
 
+def _all_switch_types() -> tuple[type, ...]:
+    from gmlx._vendor.mlx_lm.models.switch_layers import (
+        QuantizedSwitchLinear,
+        SwitchLinear,
+    )
+    from gmlx._vendor.mlx_vlm.models import switch_layers as vlm_sl
+    from mlx_kquant.nn import KQuantSwitchLinear
+
+    from gmlx.load.modules import KQuantInt8SwitchLinear, NativeFPSwitchLinear
+
+    return (
+        KQuantSwitchLinear,
+        SwitchLinear,
+        QuantizedSwitchLinear,
+        vlm_sl.SwitchLinear,
+        vlm_sl.QuantizedSwitchLinear,
+        NativeFPSwitchLinear,
+        KQuantInt8SwitchLinear,
+    )
+
+
+def _supported_expert_leaf_types() -> tuple[type, ...]:
+    from gmlx._vendor.mlx_lm.models.switch_layers import (
+        QuantizedSwitchLinear,
+        SwitchLinear,
+    )
+    from gmlx._vendor.mlx_vlm.models import switch_layers as vlm_sl
+    from mlx_kquant.nn import KQuantSwitchLinear
+
+    return (
+        KQuantSwitchLinear,
+        SwitchLinear,
+        QuantizedSwitchLinear,
+        vlm_sl.SwitchLinear,
+        vlm_sl.QuantizedSwitchLinear,
+    )
+
+
+def validate_expert_down_target(
+    by_root: dict[str, Any], path: str
+) -> tuple[Any, Any]:
+    """Validate that ``path`` is a supported ``SwitchGLU.down_proj`` expert leaf.
+
+    Returns ``(container, leaf)`` and clears any shared-expert fold stamp on
+    ``container``. Refuses ``NativeFPSwitchLinear`` (gpt-oss),
+    ``KQuantInt8SwitchLinear`` (planar_int8), non-``SwitchGLU`` containers
+    (``SwitchMLP`` / ``fc2``), non-``down_proj`` leaves, and blocked wrappers.
+    """
+    from gmlx.load.modules import (
+        KQuantInt8SwitchLinear,
+        NativeFPSwitchLinear,
+        _lora_container_blocked,
+        _release_stores,
+        switch_layer_types,
+    )
+
+    leaf = by_root.get(path)
+    if leaf is None:
+        raise ValueError(
+            f"expert LoRA target {path!r} has no matching module in the model"
+        )
+    if isinstance(leaf, NativeFPSwitchLinear):
+        raise ValueError(
+            f"expert LoRA does not support gpt-oss NativeFPSwitchLinear ({path!r})"
+        )
+    if isinstance(leaf, KQuantInt8SwitchLinear):
+        raise ValueError(
+            f"expert LoRA does not support planar_int8 KQuantInt8SwitchLinear ({path!r})"
+        )
+    if not isinstance(leaf, _supported_expert_leaf_types()):
+        raise ValueError(
+            f"expert LoRA target {path!r} is a {type(leaf).__name__}, not a "
+            "supported expert SwitchLinear"
+        )
+    cpath, _, proj = path.rpartition(".")
+    if proj != "down_proj":
+        raise ValueError(
+            f"expert LoRA only supports SwitchGLU down_proj targets (got {path!r})"
+        )
+    _lin_types, glu_types = switch_layer_types()
+    container = by_root.get(cpath)
+    if container is None or not isinstance(container, glu_types):
+        owner_name = type(container).__name__ if container is not None else "None"
+        raise ValueError(
+            f"expert LoRA only supports SwitchGLU down_proj experts "
+            f"({path!r} is owned by {owner_name})"
+        )
+    parent = by_root.get(cpath.rpartition(".")[0])
+    blocked = (
+        _lora_container_blocked(container, parent)
+        if parent is not None
+        else _lora_container_blocked(container)
+    )
+    if blocked:
+        raise ValueError(
+            f"expert LoRA cannot adapt {path!r}: owner runs through {blocked}"
+        )
+    _release_stores(by_root, [path])
+    if getattr(container, "_kq_shexp_mod", None) is not None:
+        object.__setattr__(container, "_kq_shexp_mod", None)
+    return container, leaf
+
+
+def collect_expert_down_targets(
+    root: Any, target_layers: Iterable[Any]
+) -> list[tuple[str, Any, Any]]:
+    """Find and validate all ``SwitchGLU.down_proj`` leaves in ``target_layers``.
+
+    Raises ``ValueError`` loudly if ``target_layers`` contains refused expert
+    types (``NativeFPSwitchLinear``, ``KQuantInt8SwitchLinear``, or
+    non-``SwitchGLU`` ``SwitchMLP`` / ``fc2`` containers) or blocked wrappers.
+    Returns ``[(root_path, container, down_leaf), ...]`` in deterministic order.
+    """
+    from gmlx.load.modules import (
+        KQuantInt8SwitchLinear,
+        NativeFPSwitchLinear,
+        switch_layer_types,
+        switch_mlp_types,
+    )
+
+    by_root = dict(root.named_modules())
+    id_to_path = {id(m): p for p, m in by_root.items()}
+    _lin_types, glu_types = switch_layer_types()
+    mlp_types = switch_mlp_types()
+    seen: set[str] = set()
+    targets: list[tuple[str, Any, Any]] = []
+
+    for layer in target_layers:
+        for _k, mod in layer.named_modules():
+            rp = id_to_path.get(id(mod))
+            if rp is None:
+                continue
+            if isinstance(mod, NativeFPSwitchLinear):
+                raise ValueError(
+                    f"expert LoRA does not support gpt-oss NativeFPSwitchLinear ({rp!r})"
+                )
+            if isinstance(mod, KQuantInt8SwitchLinear):
+                raise ValueError(
+                    f"expert LoRA does not support planar_int8 KQuantInt8SwitchLinear ({rp!r})"
+                )
+            if isinstance(mod, mlp_types):
+                raise ValueError(
+                    f"expert LoRA only supports SwitchGLU down_proj experts "
+                    f"({rp!r} is a {type(mod).__name__} with fc2)"
+                )
+        for _k, mod in layer.named_modules():
+            if not isinstance(mod, glu_types):
+                continue
+            down = getattr(mod, "down_proj", None)
+            if down is None:
+                continue
+            dp = id_to_path.get(id(down))
+            if dp is None or dp in seen:
+                continue
+            seen.add(dp)
+            container, leaf = validate_expert_down_target(by_root, dp)
+            targets.append((dp, container, leaf))
+
+    return targets
+
+
 def prepare_lora_student(model, *, rank: int = 8, scale: float | None = 20.0,
                          dropout: float = 0.0, num_layers: int | None = None,
                          keys: Iterable[str] | None = None,
                          alpha: float | None = None,
-                         expert_lora: bool = False) -> int:
+                         rslora: bool = False,
+                         expert_lora: bool = False,
+                         expert_rank: int | None = None,
+                         expert_scale: float | None = None) -> int:
     """Adapt ``model`` in place: LoRA on the top ``num_layers`` decoder
     layers (every layer when None) at the module paths in ``keys``
     (mlx-lm's per-architecture defaults when None), the base frozen and the
     adapter factors trainable. Works on a gmlx K-quant base and on an MLX
     float checkpoint. An expert stack (a switch layer) named by the keys
-    is excluded before calling ``linear_to_lora_layers`` when
-    ``expert_lora`` is False, so no throwaway float ``SwitchLinear`` graph
-    is allocated. A row-fused projection pair is split back into its
-    members first, since the forward would call the fused module in place
-    of an adapted member. Returns the number of adapted modules."""
+    is excluded before wrapping dense leaves when ``expert_lora`` is False,
+    so no throwaway float ``SwitchLinear`` graph is allocated. When
+    ``expert_lora`` is True, supported ``SwitchGLU.down_proj`` leaves in
+    the target layers are wrapped with ``KQuantLoRASwitchLinear`` while
+    ``gate_proj`` and ``up_proj`` switch leaves stay unwrapped. Returns the
+    number of adapted modules."""
     import mlx.nn as nn
-    from gmlx._vendor.mlx_lm.models.switch_layers import (
-        QuantizedSwitchLinear,
-        SwitchLinear,
-    )
     from gmlx._vendor.mlx_lm.tuner.lora import (
         LoRAEmbedding,
         LoRALinear,
         LoRASwitchLinear,
     )
     from mlx.utils import tree_unflatten
-    from mlx_kquant.nn import KQuantSwitchLinear
 
     from gmlx.load.modules import drop_fused_children
-    from gmlx.tune.kquant_lora import is_kquant, lora_from_kquant
+    from gmlx.tune.kquant_lora import (
+        KQuantLoRASwitchLinear,
+        is_kquant,
+        lora_from_kquant,
+    )
 
-    if expert_lora:
-        raise ValueError("expert_lora is not supported yet")
-
-    multiplier = lora_scale(rank, scale, alpha)
+    multiplier = lora_scale(rank, scale, alpha, rslora=rslora)
     drop_fused_children(model)
     layers = _layer_list(model)
-    switch_types = (KQuantSwitchLinear, SwitchLinear, QuantizedSwitchLinear)
+    switch_types = _all_switch_types()
     dense_types = (
         nn.Linear,
         nn.QuantizedLinear,
@@ -120,6 +283,17 @@ def prepare_lora_student(model, *, rank: int = 8, scale: float | None = 20.0,
     target_layers = (
         layers if num_layers is None else layers[-max(int(num_layers), 0) :]
     )
+
+    expert_targets: list[tuple[str, Any, Any]] = []
+    if expert_lora:
+        root = getattr(model, "language_model", model)
+        expert_targets = collect_expert_down_targets(root, target_layers)
+        if not expert_targets:
+            raise ValueError(
+                "--expert-lora requires a MoE model; no routed expert stacks "
+                "were found in the target layers"
+            )
+
     if keys is None:
         key_set: set[str] = set()
 
@@ -151,6 +325,18 @@ def prepare_lora_student(model, *, rank: int = 8, scale: float | None = 20.0,
         if top_updates:
             model.update_modules(tree_unflatten(top_updates))
 
+    if expert_targets:
+        e_rank = int(rank if expert_rank is None else expert_rank)
+        if e_rank < 1:
+            raise ValueError(f"expert_rank must be >= 1, got {e_rank}")
+        e_scale = float(multiplier if expert_scale is None else expert_scale)
+        if not (math.isfinite(e_scale) and e_scale > 0.0):
+            raise ValueError(f"expert_scale must be finite and > 0, got {e_scale}")
+        for _dp, container, down in expert_targets:
+            container.down_proj = KQuantLoRASwitchLinear.from_base(
+                down, r=e_rank, scale=e_scale, dropout=dropout
+            )
+
     for path, m in list(model.named_modules()):
         if isinstance(m, LoRASwitchLinear):
             _set_module(model, path, m.linear)
@@ -159,7 +345,7 @@ def prepare_lora_student(model, *, rank: int = 8, scale: float | None = 20.0,
 
     def unfreeze(_k, m):
         nonlocal count
-        if isinstance(m, LoRALinear):
+        if isinstance(m, (LoRALinear, KQuantLoRASwitchLinear)):
             m.unfreeze(keys=["lora_a", "lora_b"], recurse=False)
             count += 1
 
@@ -187,75 +373,184 @@ def _selected(path: str, keys: Iterable[str] | None) -> bool:
     return any(path == k or path.endswith("." + k) for k in keys)
 
 
-def lora_modules_with_meta(model, keys: Iterable[str] | None = None) -> list:
-    """Trained LoRA factors with per-module ``(rank, scale)`` metadata, as
-    ``(module_path, a, b, rank, scale)`` sorted by path in GGUF orientation."""
-    from mlx.utils import tree_flatten
+def lora_modules_with_meta(
+    model,
+    keys: Iterable[str] | None = None,
+    *,
+    export_delta_only: bool = False,
+) -> list:
+    """Trained (and, in Stacked Mode combined export, frozen SFT) LoRA factors
+    with per-module ``(rank, scale)`` metadata, as
+    ``(module_path, a, b, rank, scale)`` sorted by path in GGUF orientation.
 
-    params = dict(tree_flatten(model.trainable_parameters()))
-    a_by, b_by = {}, {}
-    for key, arr in params.items():
-        if key.endswith(_A):
-            a_by[key[: -len(_A)]] = arr
-        elif key.endswith(_B):
-            b_by[key[: -len(_B)]] = arr
-    mod_by_path = dict(model.named_modules())
-    paths = sorted(mp for mp in set(a_by) & set(b_by) if _selected(mp, keys))
+    Dispatches on module instances so 3D expert wrappers with ``in == r``
+    cannot mis-transpose."""
+    from gmlx._vendor.mlx_lm.tuner.lora import LoRALinear, LoRASwitchLinear
+    from gmlx.load.modules import LoRAKQuantEmbedding, LoRAKQuantLinear
+    from gmlx.tune.kquant_lora import (
+        KQuantLoRASwitchLinear,
+        StackedLoRALinear,
+        StackedLoRASwitchLinear,
+    )
+
     out = []
-    for mp in paths:
-        a, b = a_by[mp], b_by[mp]
-        if a.ndim != 2 or b.ndim != 2:
-            raise ValueError(
-                f"the LoRA factors of {mp} have {a.ndim} and {b.ndim} axes, a GGUF "
-                "adapter holds matrices only (stacked expert factors cannot be exported)"
-            )
-        mod = mod_by_path.get(mp)
-        scale_t = float(getattr(mod, "scale", 1.0))
-        out.append((mp, a.T, b.T, int(a.shape[1]), scale_t))
+    seen_paths: set[str] = set()
+    for mp, mod in sorted(model.named_modules()):
+        if not mp or mp in seen_paths or not _selected(mp, keys):
+            continue
+        if isinstance(
+            mod,
+            (KQuantLoRASwitchLinear, StackedLoRALinear, StackedLoRASwitchLinear),
+        ):
+            pair = mod.to_gguf_pair(export_delta_only=export_delta_only)
+            if pair is not None:
+                a, b, r_t, s_t = pair
+                out.append((mp, a, b, int(r_t), float(s_t)))
+                seen_paths.add(mp)
+        elif isinstance(mod, LoRALinear):
+            a = mod.lora_a
+            b = mod.lora_b
+            out.append((mp, a.T, b.T, int(a.shape[1]), float(mod.scale)))
+            seen_paths.add(mp)
+        elif isinstance(mod, LoRASwitchLinear):
+            # Vendored LoRASwitchLinear stores (E, r, in) / (E, out, r) directly.
+            a = mod.lora_a
+            b = mod.lora_b
+            out.append((mp, a, b, int(a.shape[1]), float(mod.scale)))
+            seen_paths.add(mp)
+        elif (
+            hasattr(mod, "to_gguf_pair")
+            and not isinstance(mod, (LoRAKQuantLinear, LoRAKQuantEmbedding))
+        ):
+            pair = mod.to_gguf_pair(export_delta_only=export_delta_only)
+            if pair is not None:
+                a, b, r_t, s_t = pair
+                out.append((mp, a, b, int(r_t), float(s_t)))
+                seen_paths.add(mp)
+        elif (
+            hasattr(mod, "lora_a")
+            and hasattr(mod, "lora_b")
+            and not isinstance(mod, (LoRAKQuantLinear, LoRAKQuantEmbedding))
+        ):
+            a = mod.lora_a
+            b = mod.lora_b
+            if a.ndim != 2 or b.ndim != 2:
+                raise ValueError(
+                    f"the LoRA factors of {mp} have {a.ndim} and {b.ndim} axes; "
+                    "wrap 3D expert layers in KQuantLoRASwitchLinear or StackedLoRASwitchLinear"
+                )
+            out.append((mp, a.T, b.T, int(a.shape[1]), float(getattr(mod, "scale", 1.0))))
+            seen_paths.add(mp)
     return out
 
 
-def lora_modules_to_gguf(model, keys: Iterable[str] | None = None) -> list:
-    """Trained LoRA factors from an mlx-lm-adapted model, in GGUF/PEFT
-    orientation, as ``(module_path, a, b)`` sorted by path.
+def lora_modules_to_gguf(
+    model,
+    keys: Iterable[str] | None = None,
+    *,
+    export_delta_only: bool = False,
+) -> list:
+    """Trained LoRA factors from an adapted model, in GGUF/PEFT orientation,
+    as ``(module_path, a, b)`` sorted by path.
 
-    mlx-lm's ``LoRALinear`` stores ``lora_a`` ``(in, rank)`` and ``lora_b``
-    ``(rank, out)`` with forward ``z = (x @ lora_a) @ lora_b``; the GGUF
-    format is ``a = lora_a.T`` ``(rank, in)`` and ``b = lora_b.T``
-    ``(out, rank)``, so the loader's ``(x @ a.T) @ b.T`` reproduces the
-    delta exactly. ``keys`` keeps only the module paths ending in one of
-    the given dotted suffixes, which is how a MoE student's expert stacks
-    stay out of an adapter meant for its dense projections."""
-    return [(mp, a, b) for mp, a, b, _r, _s in lora_modules_with_meta(model, keys)]
+    Dense modules export ``a (rank, in)`` and ``b (out, rank)``. 3D expert
+    modules export ``a (E, rank, in)`` and ``b (E, out, rank)``."""
+    return [
+        (mp, a, b)
+        for mp, a, b, _r, _s in lora_modules_with_meta(
+            model, keys, export_delta_only=export_delta_only
+        )
+    ]
 
 
 def adapter_refusals(model, *, base_arch: str, base_names,
-                     keys: Iterable[str] | None = None) -> dict:
+                     keys: Iterable[str] | None = None,
+                     export_delta_only: bool = False) -> dict:
     """The adapted modules :func:`save_trained_adapter` could not write,
     as path -> reason, empty when the export will succeed. The trainers
     call it before the first step, so a run whose adapter cannot be written
     stops before it trains."""
-    paths = [mp for mp, _a, _b in lora_modules_to_gguf(getattr(model, "language_model", model), keys)]
+    paths = [
+        mp
+        for mp, _a, _b in lora_modules_to_gguf(
+            getattr(model, "language_model", model),
+            keys,
+            export_delta_only=export_delta_only,
+        )
+    ]
     return adapter_tensor_names(paths, base_arch=base_arch, base_names=base_names)[1]
+
+
+def _pad_merged_siblings(
+    meta_mods: list,
+    *,
+    base_arch: str,
+    base_names: Any,
+) -> list:
+    """Zero-pad sibling parts of any merged GGUF tensor whose ranks differ
+    (for example, Stacked Mode combined export where one part was RL-adapted
+    to ``r_sft + r_rl`` and its sibling stayed SFT-only at ``r_sft``)."""
+    import mlx.core as mx
+
+    if base_names is None or not meta_mods:
+        return meta_mods
+    paths = [mp for mp, *_ in meta_mods]
+    names, _ = adapter_tensor_names(paths, base_arch=base_arch, base_names=base_names)
+    by_tensor: dict[str, list[int]] = {}
+    for idx, (mp, *_rest) in enumerate(meta_mods):
+        target = names.get(mp)
+        if target is not None and target.rows:
+            by_tensor.setdefault(target.tensor, []).append(idx)
+
+    padded = list(meta_mods)
+    for idxs in by_tensor.values():
+        if len(idxs) < 2:
+            continue
+        r_max = max(int(padded[i][3]) for i in idxs)
+        for i in idxs:
+            mp, a, b, r_t, s_t = padded[i]
+            if r_t < r_max:
+                pad_r = r_max - r_t
+                a_f = a.astype(mx.float32)
+                b_f = b.astype(mx.float32)
+                a_p = mx.concatenate(
+                    [a_f, mx.zeros((pad_r, int(a_f.shape[1])), dtype=mx.float32)],
+                    axis=0,
+                )
+                b_p = mx.concatenate(
+                    [b_f, mx.zeros((int(b_f.shape[0]), pad_r), dtype=mx.float32)],
+                    axis=1,
+                )
+                padded[i] = (mp, a_p, b_p, r_max, s_t)
+    return padded
 
 
 def save_trained_adapter(model, config, *, base_arch: str, out_path: str,
                          scale: float | None = None, rank: int | None = None,
                          keys: Iterable[str] | None = None,
-                         base_names=None) -> int:
+                         base_names=None,
+                         export_delta_only: bool = False) -> int:
     """Write a model's trained LoRA layers as a llama.cpp GGUF adapter.
     When every module shares one ``(rank, scale)`` and ``scale`` is given,
     ``alpha`` is stored as ``scale * rank`` with no factor rescaling. When
     modules differ in rank or ``scale * rank`` (or ``scale`` is None), the
     modal ``(rank, scale)`` sets ``alpha_file`` and each tensor's ``b`` is
-    rescaled by ``(s_t * r_t) / alpha_file``. A multimodal wrapper is read
-    at its ``language_model``, so module paths match the text base.
-    Returns the module count."""
+    rescaled by ``(s_t * r_t) / alpha_file``. Supports both 2D dense and 3D
+    expert pairs, and zero-pads unequal-rank merged-pair siblings before
+    export. A multimodal wrapper is read at its ``language_model``, so module
+    paths match the text base. Returns the module count."""
     import mlx.core as mx
 
-    meta_mods = lora_modules_with_meta(getattr(model, "language_model", model), keys)
+    meta_mods = lora_modules_with_meta(
+        getattr(model, "language_model", model),
+        keys,
+        export_delta_only=export_delta_only,
+    )
     if not meta_mods:
         raise ValueError("model has no trained LoRA layers to save")
+    meta_mods = _pad_merged_siblings(
+        meta_mods, base_arch=base_arch, base_names=base_names
+    )
     distinct_rs = {(r_t, s_t) for _mp, _a, _b, r_t, s_t in meta_mods}
     distinct_ranks = {r_t for _mp, _a, _b, r_t, _s in meta_mods}
     if rank is not None:

@@ -61,10 +61,21 @@ def effective_dpo_beta(cfg: Any) -> float:
 
 
 def effective_learning_rate(cfg: Any) -> float:
-    """Resolve default ``learning_rate`` (``1e-5`` for DPO/SimPO, ``1e-4`` for RLVR)."""
+    """Resolve default ``learning_rate`` by adapter type and algorithm.
+
+    - ``lora``: ``1e-5`` for DPO/SimPO, ``3e-5`` for RLVR
+    - ``vera``: ``1e-3`` for DPO/SimPO, ``1e-2`` for RLVR
+    - ``tinylora``: ``3e-3`` for all algorithms
+    """
     if cfg.learning_rate is not None:
         return float(cfg.learning_rate)
-    return 1e-5 if cfg.algo in ("dpo", "simpo") else 1e-4
+    adapter_type = getattr(cfg, "adapter_type", "lora")
+    is_pref = cfg.algo in ("dpo", "simpo")
+    if adapter_type == "tinylora":
+        return 3e-3
+    if adapter_type == "vera":
+        return 1e-3 if is_pref else 1e-2
+    return 1e-5 if is_pref else 3e-5
 
 
 def effective_steps(
@@ -140,16 +151,30 @@ def rl_fingerprint(
         "clip_high": float(cfg.clip_high),
         "entropy_coef": float(cfg.entropy_coef),
         "rank": (
-            8
-            if cfg.rank is None and cfg.init_adapter is None
+            (
+                64
+                if cfg.adapter_type == "vera"
+                else (2 if cfg.adapter_type == "tinylora" else 8)
+            )
+            if cfg.rank is None
+            and (cfg.init_adapter is None or cfg.stack_init_adapter)
             else (None if cfg.rank is None else int(cfg.rank))
         ),
+        "adapter_type": cfg.adapter_type,
+        "vera_d_init": float(cfg.vera_d_init),
+        "tinylora_u": int(cfg.tinylora_u),
+        "tinylora_tie": int(cfg.tinylora_tie),
         "lora_alpha": None if cfg.lora_alpha is None else float(cfg.lora_alpha),
         "raw_scale": None if cfg.scale is None else float(cfg.scale),
         "lora_scale": float(lora_mult),
         "rslora": bool(cfg.rslora),
         "init_adapter": init_adapter_ident,
         "rescale_init_scale": bool(cfg.rescale_init_scale),
+        "stack_init_adapter": bool(cfg.stack_init_adapter),
+        "expert_lora": bool(cfg.expert_lora),
+        "expert_rank": (
+            None if cfg.expert_rank is None else int(cfg.expert_rank)
+        ),
         "learning_rate": eff_lr,
         "lora_plus_ratio": float(cfg.lora_plus_ratio),
         "warmup": float(cfg.warmup),

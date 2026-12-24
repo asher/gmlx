@@ -101,7 +101,8 @@ without the adapter, and measure KL drift against the base model:
 gmlx rl Qwen3-0.6B-Q8_0.gguf --prompts prompts.jsonl \
     --reward verifier.py:exact_int --adapter-out math-rl.gguf \
     --algo dr_grpo --steps 4 --prompts-per-step 2 --group-size 4 \
-    --max-completion-tokens 192 --temperature 0.9 --thinking off
+    --learning-rate 1e-4 --max-completion-tokens 192 \
+    --temperature 0.9 --thinking off
 gmlx run Qwen3-0.6B-Q8_0.gguf --thinking off --temp 0 \
     --prompt "Compute 283 * 19. Show brief steps and end with 'ANSWER: <int>'."
 gmlx run Qwen3-0.6B-Q8_0.gguf --adapter math-rl.gguf --thinking off --temp 0 \
@@ -147,7 +148,9 @@ A verifier shapes everything the model learns:
 When moving from the 4-prompt smoke run to a real run, prepare a few
 dozen to a few hundred diverse training prompts plus a held-out
 `"split": "eval"` slice (or `--eval-prompts`), and raise `--steps` (for
-example, `50` to `200`). Eval runs automatically at step 0, every
+example, `50` to `200`). Drop `--learning-rate 1e-4` too. The smoke run
+uses a higher rate so that four steps show a change, and the default is
+steadier over longer runs. Eval runs automatically at step 0, every
 `--eval-every` steps (default `25`), and at completion.
 
 ## Time and memory
@@ -229,8 +232,9 @@ at least one step finished), and exits with code `130`.
 - [LoRA adapters](lora.md#use-the-adapter): serving and mixing exported
   GGUF adapters across `gmlx run`, `gmlx chat`, and `gmlx serve`.
 - [RL reference](rl-reference.md): JSONL schemas, `--reward` and
-  `--reward-cmd` protocols, algorithm choices, memory knobs, checkpoints,
-  Python API, and limitations.
+  `--reward-cmd` protocols, algorithm choices, MoE `--expert-lora`,
+  VeRA and TinyLoRA adapters, memory knobs, checkpoints, Python API, and
+  limitations.
 - [CLI reference](cli.md#gmlx-rl): every `gmlx rl` flag and default.
 - [Example notebook](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb):
   end-to-end RLVR, `--init-adapter`, DPO, SimPO, and `gmlx kld`.

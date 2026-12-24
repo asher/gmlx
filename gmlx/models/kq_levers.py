@@ -146,6 +146,8 @@ def has_lora(module) -> bool:
         "KQuantLoRASwitchLinear",
         "StackedLoRALinear",
         "StackedLoRASwitchLinear",
+        "VeRALinear",
+        "TinyLoRALinear",
     )
     for m in module.modules():
         if isinstance(

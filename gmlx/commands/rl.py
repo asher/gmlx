@@ -323,11 +323,50 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--adapter-type",
+        choices=("lora", "vera", "tinylora"),
+        default="lora",
+        help=(
+            "Trainable adapter parameterization: lora (standard), vera "
+            "(shared frozen random bases + diagonal vectors), or tinylora "
+            "(frozen top-r SVD + tiny projected vector v). All export as "
+            "standard GGUF LoRA (default: lora)."
+        ),
+    )
+    p.add_argument(
+        "--vera-d-init",
+        type=float,
+        default=0.1,
+        metavar="F",
+        help="Initial value for VeRA lambda_d vector (requires --adapter-type vera, default: 0.1).",
+    )
+    p.add_argument(
+        "--tinylora-u",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Projection count u >= 1 per TinyLoRA vector v (requires --adapter-type tinylora, default: 1).",
+    )
+    p.add_argument(
+        "--tinylora-tie",
+        type=int,
+        default=1,
+        metavar="N",
+        help=(
+            "Modules sharing each TinyLoRA vector v: 1 = untied, 0 = tie all "
+            "modules into one vector, > 1 = tie every N modules (requires "
+            "--adapter-type tinylora, default: 1)."
+        ),
+    )
+    p.add_argument(
         "--rank",
         type=int,
         default=None,
         metavar="N",
-        help="LoRA rank >= 1 (default: 8, or inherited from --init-adapter).",
+        help=(
+            "Adapter rank >= 1 (default: 8 for lora or inherited from "
+            "--init-adapter, 64 for vera, 2 for tinylora)."
+        ),
     )
     p.add_argument(
         "--lora-alpha",
@@ -345,8 +384,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=None,
         metavar="F",
         help=(
-            "Raw LoRA multiplier > 0, mutually exclusive with --lora-alpha "
-            "and --rslora (default: None)."
+            "Raw adapter multiplier > 0, mutually exclusive with --lora-alpha "
+            "and --rslora (default: None for lora, 1.0 for vera and tinylora)."
         ),
     )
     p.add_argument(
@@ -375,13 +414,50 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--stack-init-adapter",
+        action="store_true",
+        default=False,
+        help=(
+            "Keep --init-adapter frozen beside fresh trainable RL LoRA "
+            "factors at independent rank and scale (default: off)."
+        ),
+    )
+    p.add_argument(
+        "--export-delta-only",
+        action="store_true",
+        default=False,
+        help=(
+            "With --stack-init-adapter, export only the trainable RL delta "
+            "without merging the frozen --init-adapter (required when "
+            "--init-adapter has token_embd pairs, default: off)."
+        ),
+    )
+    p.add_argument(
+        "--expert-lora",
+        action="store_true",
+        default=False,
+        help=(
+            "Also adapt supported MoE routed expert down-projection stacks "
+            "(ffn_down_exps) with 3D LoRA (default: off)."
+        ),
+    )
+    p.add_argument(
+        "--expert-rank",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "LoRA rank >= 1 for --expert-lora stacks (default: match --rank)."
+        ),
+    )
+    p.add_argument(
         "--learning-rate",
         type=float,
         default=None,
         metavar="F",
         help=(
-            "Base AdamW learning rate "
-            "(default: 1e-4 for RLVR, 1e-5 for dpo and simpo)."
+            "Base AdamW learning rate (default: lora 3e-5 RLVR / 1e-5 dpo and "
+            "simpo; vera 1e-2 RLVR / 1e-3 dpo and simpo; tinylora 3e-3)."
         ),
     )
     p.add_argument(
@@ -609,12 +685,20 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             lora_alpha=a.lora_alpha,
             scale=a.scale,
             rslora=a.rslora,
+            adapter_type=a.adapter_type,
+            vera_d_init=a.vera_d_init,
+            tinylora_u=a.tinylora_u,
+            tinylora_tie=a.tinylora_tie,
             init_adapter=(
                 os.path.expanduser(a.init_adapter)
                 if a.init_adapter is not None
                 else None
             ),
             rescale_init_scale=a.rescale_init_scale,
+            stack_init_adapter=a.stack_init_adapter,
+            export_delta_only=a.export_delta_only,
+            expert_lora=a.expert_lora,
+            expert_rank=a.expert_rank,
             learning_rate=a.learning_rate,
             lora_plus_ratio=a.lora_plus_ratio,
             warmup=a.warmup,

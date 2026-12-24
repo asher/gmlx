@@ -56,6 +56,7 @@ _SWITCH_CLASS_NAMES = frozenset(
         "QuantizedSwitchLinear",
         "LoRASwitchLinear",
         "KQuantLoRASwitchLinear",
+        "StackedLoRASwitchLinear",
     }
 )
 

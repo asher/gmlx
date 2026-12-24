@@ -192,9 +192,77 @@ Key RLVR and LoRA options:
   stays steady, and raise `--lora-plus-ratio` (for example `4.0` to `8.0`)
   to give `lora_b` a faster learning rate than `lora_a`.
 - `--init-adapter`: external GGUF adapters from llama.cpp with merged
-  shared-input pairs (such as `ssm_beta_alpha` and `attn_qkv_gate`) are
-  unpacked automatically. See [CLI reference](cli.md#gmlx-rl) for all
-  rank, scale, learning rate, and schedule defaults.
+  shared-input pairs (such as `ssm_beta_alpha` and `attn_qkv_gate`) and
+  3D `ffn_down_exps` expert pairs are unpacked automatically. Pass
+  `--stack-init-adapter` to keep the starting adapter frozen beside a
+  fresh trainable RL adapter at an independent rank and scale, and
+  `--export-delta-only` to write only the RL delta. See
+  [Preference optimization and SFT continuation](rl-preference.md#stacking-instead-of-editing)
+  and [CLI reference](cli.md#gmlx-rl) for all rank, scale, learning rate,
+  and schedule defaults.
+
+### Expert LoRA
+
+Pass `--expert-lora` to adapt routed MoE expert down-projection stacks
+(`ffn_down_exps`) with 3D LoRA alongside dense layers (`--expert-rank`
+defaults to `--rank`). Works on standard gated-MLP MoE models such as
+Qwen3-MoE, Qwen3.5/4 MoE, Gemma 4 MoE, DeepSeek, and GLM-5. NemoChonk
+and Nemotron-H expert blocks are refused before training starts, and
+passing `--expert-lora` on a dense model is refused. Exported 3D LoRA
+adapters load directly in `gmlx` and llama.cpp:
+
+```sh
+gmlx rl moe-model.gguf --algo dpo --dpo-data pairs.jsonl \
+    --expert-lora --rank 8 --expert-rank 4 --thinking off \
+    --adapter-out moe-dpo.gguf
+```
+
+### Adapter types
+
+Every `--adapter-type` option exports as a standard GGUF LoRA file with
+no special runtime support needed. VeRA and TinyLoRA train far fewer
+parameters than standard LoRA and need higher learning rates, so
+`gmlx rl` picks a higher default `--learning-rate` automatically:
+
+| Type | Default `--rank` | Default `--learning-rate` (RLVR / DPO & SimPO) | Best for |
+|---|---|---|---|
+| `lora` (default) | `8` | `3e-5` / `1e-5` | General use. Required for `--init-adapter`, `--expert-lora`, `--rslora`, and `--lora-plus-ratio`. |
+| `vera` | `64` | `1e-2` / `1e-3` | Lower optimizer state at high rank over shared frozen bases (`--vera-d-init`, default `0.1`). |
+| `tinylora` | `2` | `3e-3` / `3e-3` | Ultra-few trainable parameters over frozen top-r SVD (`--tinylora-u`, default `1`), small rank-2 export. |
+
+Two practical notes when picking `vera` or `tinylora`:
+
+- `vera` trains only two diagonal vectors per layer, which cuts optimizer
+  memory during training, but the exported GGUF expands to a standard
+  rank-64 LoRA file (roughly 8x larger on disk than rank-8 LoRA unless
+  you pass a smaller `--rank`).
+- `tinylora` perturbs the top singular directions of each weight matrix,
+  so check drift with `gmlx kld` and lower `--learning-rate` if KLD
+  climbs.
+
+VeRA example:
+
+```sh
+gmlx rl Qwen3-0.6B-Q8_0.gguf --prompts prompts.jsonl \
+    --reward verifier.py:exact_int --adapter-type vera \
+    --max-completion-tokens 192 --thinking off --steps 20 \
+    --adapter-out math-vera.gguf
+```
+
+TinyLoRA example:
+
+```sh
+gmlx rl Qwen3-0.6B-Q8_0.gguf --prompts prompts.jsonl \
+    --reward verifier.py:exact_int --adapter-type tinylora \
+    --max-completion-tokens 192 --thinking off --steps 20 \
+    --adapter-out math-tinylora.gguf
+```
+
+By default `--tinylora-tie` is `1` (one vector per adapted module).
+Setting `--tinylora-tie` to `N > 1` shares one vector per group of `N`
+modules, and `--tinylora-tie 0` shares a single vector across the whole
+model (for example, `--tinylora-u 13 --tinylora-tie 0` is an
+experimental 13-parameter mode that may not learn your task).
 
 ## Memory preflight and tuning knobs
 
@@ -230,14 +298,16 @@ verifier and rerun without `--resume`.
 A fresh run refuses a checkpoint directory that already contains
 checkpoint files (`last`, `last.old`, `last.tmp`, or `state.json`). Pass
 `--resume` to continue after verifying the run fingerprint (model,
-`--init-adapter`, training prompts or pairs, `--reward-cmd`, `--steps`,
+`--init-adapter`, `--stack-init-adapter`, `--adapter-type`,
+`--vera-d-init`, `--tinylora-u`, `--tinylora-tie`, `--expert-lora`,
+`--expert-rank`, training prompts or pairs, `--reward-cmd`, `--steps`,
 `--temperature`, `--dpo-beta`, `--simpo-gamma`, `--hf-source`, and core
 training and optimizer settings). A finished run cannot be extended by
 raising `--steps` on `--resume` (start a new run with `--init-adapter`
 pointing at the exported adapter). Eval files, `--reward`, `--eval-every`,
 `--save-every`, `--grad-checkpoint`, `--chunk`, `--cache-limit-gb`,
-`--force`, `--strict-gap-guard`, `--reward-timeout`, and `--adapter-out`
-are not fingerprinted.
+`--force`, `--strict-gap-guard`, `--reward-timeout`, `--adapter-out`, and
+`--export-delta-only` are not fingerprinted.
 
 `--adapter-out` is refused if it matches `--init-adapter` or any base
 model shard (including case-insensitive aliases and symlinks). Pressing
@@ -289,10 +359,13 @@ out_path, n_modules = train_rl(
 
 In the Python API, `RLConfig.ckpt_dir` defaults to `None` (no checkpoints
 unless set), `RLConfig.steps` defaults to `None` (`100` for rollouts, `1`
-epoch offline), `RLConfig.rank` defaults to `None` (`8`, or inherited
-from `init_adapter`), `RLConfig.dpo_beta` defaults to `None` (`0.1` for
+epoch offline), `RLConfig.rank` defaults to `None` (`8` for `lora` or stacked
+`init_adapter`, `64` for `vera`, `2` for `tinylora`, or inherited from
+in-place `init_adapter`), `RLConfig.dpo_beta` defaults to `None` (`0.1` for
 `dpo`, `2.0` for `simpo`), and `RLConfig.learning_rate` defaults to
-`None` (`1e-4` for RLVR, `1e-5` for `dpo`/`simpo`). `RLConfig` fields
+`None` (`3e-5` for `lora` RLVR, `1e-5` for `lora` `dpo`/`simpo`, `1e-2`
+for `vera` RLVR, `1e-3` for `vera` `dpo`/`simpo`, and `3e-3` for
+`tinylora`). `RLConfig` fields
 that differ from CLI flags are `overlong_handling` (`--overlong`),
 `apply_chat_template=False` (`--no-chat-template`), `tis_cap=None`
 (`--tis-cap 0`), and `eval_dpo_pairs` (`--eval-dpo-data`). All prompt and
@@ -319,11 +392,18 @@ second and `model_config` third, and returns a summary `dict`.
   `--top-p`, `--top-k`, `--min-p`, or `--thinking-budget`).
 - Group rollouts do not share prompt KV prefixes. Each completion prefills
   its prompt separately.
-- Routed MoE expert-stack (`ffn_down_exps`) LoRA is not supported.
+- Routed MoE expert-stack LoRA (`--expert-lora`) adapts gated-MLP MoE
+  expert down-projections (`ffn_down_exps`) only. Expert gate/up
+  projections, dense models, NemoChonk, and Nemotron-H expert blocks are
+  not supported.
 - Output head weights (`lm_head`, `output.weight`) and tied output
   embeddings cannot be adapted.
-- `--init-adapter` refuses `token_embd`, output head, and routed-expert
-  LoRA pairs.
+- `--init-adapter` refuses output head LoRA pairs. `token_embd` LoRA
+  pairs require untied embeddings with `--stack-init-adapter
+  --export-delta-only`.
+- `--adapter-type vera` and `--adapter-type tinylora` do not support
+  `--init-adapter`, `--expert-lora`, `--lora-alpha`, `--rslora`, or
+  `--lora-plus-ratio`.
 - Kimi K3, DeepSeek-V4.1, Inkling 2, Hy4, Hy4-flash, and NemoChonk are
   refused, even with `--no-grad-checkpoint`.
 - LoRA dropout must stay `0.0`.

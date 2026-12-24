@@ -5707,6 +5707,8 @@ def _layer_has_lora(layer) -> bool:
         "KQuantLoRASwitchLinear",
         "StackedLoRALinear",
         "StackedLoRASwitchLinear",
+        "VeRALinear",
+        "TinyLoRALinear",
     )
     for m in layer.modules():
         if isinstance(

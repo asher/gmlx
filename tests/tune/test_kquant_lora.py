@@ -19,9 +19,9 @@ from mlx_kquant.nn import KQuantEmbedding, KQuantLinear, KQuantSwitchLinear
 from gmlx._vendor.mlx_lm.tuner.lora import (
     LoRAEmbedding,
     LoRALinear,
-    LoRASwitchLinear,
 )
 from gmlx._vendor.mlx_lm.tuner.utils import linear_to_lora_layers
+from gmlx.tune.kquant_lora import KQuantLoRASwitchLinear
 from gmlx.tune.lora import LORA_KEYS, prepare_lora_student
 
 _KQ = (KQuantLinear, KQuantSwitchLinear, KQuantEmbedding)
@@ -58,7 +58,7 @@ def _adapt():
 
 
 def _check_adapted(model, bases):
-    want = {KQuantLinear: LoRALinear, KQuantSwitchLinear: LoRASwitchLinear,
+    want = {KQuantLinear: LoRALinear, KQuantSwitchLinear: KQuantLoRASwitchLinear,
             KQuantEmbedding: LoRAEmbedding}
     modules = dict(model.named_modules())
     assert len(bases) == 6
