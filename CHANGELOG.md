@@ -49,7 +49,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - GPU `min_p`-only sampling uses a fused Metal Gumbel sampler.
 - Qwen4-35B-A3B speculative decoding runs faster by default.
 - Served chat requests return the first token faster by caching chat template
-  parsing for thinking controls and emitting token one at the end of prefill.
+  parsing for thinking controls, emitting token one at the end of prefill, and
+  deferring prompt cache clears until the next GPU submit when headroom allows.
+- `gmlx serve` decodes up to 16 requests together by default (`GMLX_DECODE_BATCH=16`,
+  queue cap 32, capped lower near capacity) and keeps Qwen4 fused decode active
+  through 32 rows.
+- Speculative decoding avoids DFlash 2 Metal shader recompiles on shorter tail
+  blocks and removes per-step host syncs in the Gemma 4 assistant drafter.
 - Add `qwen4-35b-a3b` (paired with `unsloth`'s Q8_0 DFlash 2 drafter) to the `gmlx pull` catalog, replacing `qwen3.6-35b-a3b` and `ornith-1.5-35b-a3b`.
 
 ### Fixed

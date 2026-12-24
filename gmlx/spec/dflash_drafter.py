@@ -652,6 +652,7 @@ def log_snr_features(rows: int) -> mx.array:
 # results match the chain bit for bit.
 _CONV_SRC = r"""
     uint gid = thread_position_in_grid.x;       // (b*L + l)*H + h
+    const uint L = (uint)x_shape[1];
     uint h = gid % H;
     uint bl = gid / H;
     uint l = bl % L;
@@ -756,7 +757,7 @@ class GroupedDynamicConv(nn.Module):
             inputs.append(residual)
         return kerns[residual is not None](  # pyright: ignore[reportIndexIssue, reportCallIssue]
             inputs=inputs,
-            template=[("InT", x.dtype), ("H", H), ("L", L),
+            template=[("InT", x.dtype), ("H", H),
                       ("K", self.kernel_size), ("G", H // self.group_size),
                       ("GS", self.group_size), ("SIDE", side)],
             grid=(n, 1, 1), threadgroup=(min(256, n), 1, 1),
@@ -890,7 +891,7 @@ class CandidateSelector(nn.Module):
                        dtype=mx.float32)
         shapes: list[tuple[int, ...]] = [(L,), (L,), (L,), (1,)]
         dtypes = [cands.dtype, mx.int32, mx.float32, mx.int32]
-        tmpl = [("T", unary.dtype), ("L", L), ("K", k), ("R", rank),
+        tmpl = [("T", unary.dtype), ("K", k), ("R", rank),
                 ("TOPK", 0), ("TG", _LWALK_TG)]
         kern = kerns[False]  # pyright: ignore[reportIndexIssue]
         toks = []
@@ -949,7 +950,7 @@ class CandidateSelector(nn.Module):
             dtypes.append(mx.float32)
         out = kerns[sample](  # pyright: ignore[reportIndexIssue, reportCallIssue]
             inputs=inputs,
-            template=[("T", unary.dtype), ("L", L), ("K", k), ("R", rank),
+            template=[("T", unary.dtype), ("K", k), ("R", rank),
                       ("TOPK", int(top_k)), ("TG", _LWALK_TG)],
             grid=(_LWALK_TG, 1, 1), threadgroup=(_LWALK_TG, 1, 1),
             output_shapes=shapes, output_dtypes=dtypes)
@@ -1006,6 +1007,7 @@ def path_logprobs(first: mx.array, edges: mx.array, sel: mx.array) -> mx.array:
 # and writes the proposal row the draw used.
 _WALK_ROW = r"""
     if (thread_position_in_grid.x != 0) return;
+    const int L = cands_shape[0];
     const float log_floor = par[3];
     float cum = 0.0f;
     int kept = 0, prev = 0;
@@ -1086,6 +1088,7 @@ _LWALK_ROW = r"""
     threadgroup int sprev[1];
     if (tid == 0) sprev[0] = 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int L = cands_shape[0];
     const float log_floor = par[3];
     float cum = 0.0f;
     int kept = 0;
@@ -1239,7 +1242,7 @@ def selector_walk(cands: mx.array, first: mx.array, edges: mx.array,
         dtypes.append(mx.float32)
     out = kerns[sample](  # pyright: ignore[reportIndexIssue, reportCallIssue]
         inputs=inputs,
-        template=[("L", L), ("K", k), ("TOPK", int(top_k))],
+        template=[("K", k), ("TOPK", int(top_k))],
         grid=(1, 1, 1), threadgroup=(1, 1, 1),
         output_shapes=shapes, output_dtypes=dtypes)
     return out[0], out[1], out[2], out[3], (out[4] if sample else None)

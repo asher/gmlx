@@ -60,15 +60,14 @@ class MaskedEmbedder(nn.Module):
             hidden_states, lm_head_weight
         )
 
-        mask_value = float(selected_logits.min().item()) - 1.0
+        # gmlx: keep sentinel fill lazy on GPU instead of syncing with .item().
+        mask_value = (
+            mx.min(selected_logits).astype(mx.float32) - mx.array(1.0, dtype=mx.float32)
+        ).astype(hidden_states.dtype)
 
         # Scatter selected_logits into a full-vocab tensor at canonical positions.
         scatter_idx = selected_canonical.reshape(B, L, -1)  # [B, L, top_k*vsc]
-        out = mx.full(
-            (B, L, self.vocab_size),
-            vals=mask_value,
-            dtype=hidden_states.dtype,
-        )
+        out = mx.broadcast_to(mask_value, (B, L, self.vocab_size))
         # mlx.put_along_axis writes ``src`` at ``index`` along ``axis``.
         return mx.put_along_axis(out, scatter_idx, selected_logits, axis=-1)
 

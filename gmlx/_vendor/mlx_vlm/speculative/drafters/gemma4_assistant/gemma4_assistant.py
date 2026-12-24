@@ -158,9 +158,15 @@ class Gemma4AssistantDraftModel(nn.Module):
         shared_kv_states: dict,
         position_ids: mx.array,
         cache: Any = None,
+        *,
+        _precomputed_masks: Any = None,
     ) -> Tuple[mx.array, mx.array]:
         last_hidden, h = self._forward_hidden(
-            inputs_embeds, shared_kv_states, position_ids, cache=cache
+            inputs_embeds,
+            shared_kv_states,
+            position_ids,
+            cache=cache,
+            _precomputed_masks=_precomputed_masks,
         )
         logits = (
             self._lm_head_fn(h)
@@ -175,31 +181,53 @@ class Gemma4AssistantDraftModel(nn.Module):
         shared_kv_states: dict,
         position_ids: mx.array,
         cache: Any = None,
+        *,
+        _precomputed_masks: Any = None,
     ) -> Tuple[mx.array, mx.array]:
         del cache
         text_cfg = self.config.text_config
 
         h = self.pre_projection(inputs_embeds)
 
-        query_len = h.shape[1]
-        query_offset = (
-            int(position_ids[0, 0].item())
-            if position_ids.shape[0] == 1
-            else position_ids[:, 0]
-        )
-        masks = make_drafter_masks(
-            shared_kv_states,
-            query_len=query_len,
-            query_offset=query_offset,
-            sliding_window=text_cfg.sliding_window,
-            dtype=h.dtype,
-            kv_valid_len=self._kv_valid_len,
-        )
-
-        if position_ids.shape[0] == 1:
-            offset = mx.array(query_offset)
+        # gmlx: reuse masks and offset across draft_block steps without .item() sync.
+        if _precomputed_masks is not None:
+            masks, offset = _precomputed_masks
+            if masks is None:
+                query_offset = offset if isinstance(offset, int) else (
+                    int(position_ids[0, 0].item())
+                    if position_ids is not None and position_ids.shape[0] == 1
+                    else offset
+                )
+                masks = make_drafter_masks(
+                    shared_kv_states,
+                    query_len=h.shape[1],
+                    query_offset=query_offset,
+                    sliding_window=text_cfg.sliding_window,
+                    dtype=h.dtype,
+                    kv_valid_len=self._kv_valid_len,
+                )
+                offset = mx.array(query_offset) if isinstance(query_offset, int) else offset
+                _precomputed_masks[0] = masks
+                _precomputed_masks[1] = offset
         else:
-            offset = position_ids[:, 0]
+            query_len = h.shape[1]
+            query_offset = (
+                int(position_ids[0, 0].item())
+                if position_ids.shape[0] == 1
+                else position_ids[:, 0]
+            )
+            masks = make_drafter_masks(
+                shared_kv_states,
+                query_len=query_len,
+                query_offset=query_offset,
+                sliding_window=text_cfg.sliding_window,
+                dtype=h.dtype,
+                kv_valid_len=self._kv_valid_len,
+            )
+            if position_ids.shape[0] == 1:
+                offset = mx.array(query_offset)
+            else:
+                offset = position_ids[:, 0]
 
         for layer in self.model.layers:
             kv = shared_kv_states[layer.layer_type]
@@ -255,10 +283,14 @@ class Gemma4AssistantDraftModel(nn.Module):
                 "so the drafter can use the target's input embeddings."
             )
         shared_kv = self._shared_kv
+        # gmlx: precompute masks and offset once per draft_block without
+        # triggering a synchronous position_ids[0, 0].item() on each step.
         if isinstance(self._position, int):
-            position_ids = mx.array([[self._position]])
+            position_ids = None
+            precomputed: list[Any] = [None, self._position]
         else:
             position_ids = self._position[:, None]
+            precomputed = [None, position_ids[:, 0]]
 
         if isinstance(last_bonus, int):
             tok = mx.array([[last_bonus]], dtype=token_dtype)
@@ -273,13 +305,21 @@ class Gemma4AssistantDraftModel(nn.Module):
             inputs_embeds = mx.concatenate([tok_embed, h_prev], axis=-1)
             if greedy and self.masked_embedding is not None:
                 h_prev, hidden = self._forward_hidden(
-                    inputs_embeds, shared_kv, position_ids
+                    inputs_embeds,
+                    shared_kv,
+                    position_ids,
+                    _precomputed_masks=precomputed,
                 )
                 tok = self.masked_embedding.argmax(
                     hidden, self.model.embed_tokens.weight
                 )
             else:
-                h_prev, logits = self(inputs_embeds, shared_kv, position_ids)
+                h_prev, logits = self(
+                    inputs_embeds,
+                    shared_kv,
+                    position_ids,
+                    _precomputed_masks=precomputed,
+                )
                 tok = sampler(logits)
             tokens.append(tok)
 
