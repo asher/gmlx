@@ -449,7 +449,7 @@ def test_moe_fused_eval_gates_and_kquant_decode_prefill_backward():
 def test_expert_lora_refusals():
     # 1. Dense model refused when expert_lora=True.
     dense, _ = _tiny_dense(seed=0)
-    with pytest.raises(ValueError, match="no supported SwitchGLU down_proj"):
+    with pytest.raises(ValueError, match="--expert-lora requires a MoE model"):
         prepare_lora_student(dense, rank=2, scale=2.0, keys=LORA_KEYS, expert_lora=True)
 
     # 2. NativeFPSwitchLinear (gpt-oss) refused.
@@ -491,7 +491,7 @@ def test_expert_lora_refusals():
         prepare_lora_student(_Wrap([_Fc2Layer()]), rank=2, scale=2.0, expert_lora=True)
 
     # 5. expert_rank without expert_lora=True refused.
-    with pytest.raises(ValueError, match="expert_rank requires expert_lora"):
+    with pytest.raises(ValueError, match="--expert-rank requires --expert-lora"):
         rl_mod.validate_rl_config(rl_mod.RLConfig(expert_rank=4))
 
 
@@ -1226,13 +1226,13 @@ def test_phase3_config_refusals_and_fingerprints(tmp_path):
     dummy_sft.write_bytes(b"GGUF")
 
     # Stacked / delta-only validation.
-    with pytest.raises(ValueError, match="stack_init_adapter requires init_adapter"):
+    with pytest.raises(ValueError, match="--stack-init-adapter requires --init-adapter"):
         rl_mod.validate_rl_config(rl_mod.RLConfig(stack_init_adapter=True))
-    with pytest.raises(ValueError, match="export_delta_only requires stack_init_adapter"):
+    with pytest.raises(ValueError, match="--export-delta-only requires --stack-init-adapter"):
         rl_mod.validate_rl_config(
             rl_mod.RLConfig(init_adapter=str(dummy_sft), export_delta_only=True)
         )
-    with pytest.raises(ValueError, match="rescale_init_scale cannot be combined"):
+    with pytest.raises(ValueError, match="--rescale-init-scale cannot be combined"):
         rl_mod.validate_rl_config(
             rl_mod.RLConfig(
                 init_adapter=str(dummy_sft),
@@ -1242,12 +1242,23 @@ def test_phase3_config_refusals_and_fingerprints(tmp_path):
         )
 
     # VeRA / TinyLoRA refusals.
-    with pytest.raises(ValueError, match="unsupported adapter_type"):
+    with pytest.raises(ValueError, match="unsupported --adapter-type"):
         rl_mod.validate_rl_config(rl_mod.RLConfig(adapter_type="dora"))
-    with pytest.raises(ValueError, match="vera_d_init requires adapter_type='vera'"):
+    with pytest.raises(ValueError, match="--vera-d-init requires --adapter-type vera"):
         rl_mod.validate_rl_config(rl_mod.RLConfig(vera_d_init=0.5))
-    with pytest.raises(ValueError, match="tinylora_u and tinylora_tie require"):
+    with pytest.raises(ValueError, match="--tinylora-u and --tinylora-tie require"):
         rl_mod.validate_rl_config(rl_mod.RLConfig(tinylora_u=4))
+
+    # Default learning rates by (adapter_type, algo).
+    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dr_grpo", adapter_type="lora")) == 1e-4
+    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dpo", adapter_type="lora")) == 1e-5
+    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="simpo", adapter_type="lora")) == 1e-5
+    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dr_grpo", adapter_type="vera")) == 1e-2
+    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dpo", adapter_type="vera")) == 1e-3
+    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="simpo", adapter_type="vera")) == 1e-3
+    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dr_grpo", adapter_type="tinylora")) == 1e-2
+    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dpo", adapter_type="tinylora")) == 1e-2
+    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="simpo", adapter_type="tinylora")) == 1e-2
     with pytest.raises(ValueError, match="--init-adapter is not supported"):
         rl_mod.validate_rl_config(
             rl_mod.RLConfig(adapter_type="vera", init_adapter=str(dummy_sft))
@@ -1544,3 +1555,50 @@ def test_kquant_qwen3_moe_expert_lora_eval_train_export_reload(tmp_path):
         rel_full, rel_dec = tta.eval_logits(clean, ids, sel2, "replay")
     assert tta.rel(adapted_full, rel_full) < 2e-2
     assert tta.rel(adapted_dec, rel_dec) < 2e-2
+
+
+@pytest.mark.skipif(
+    not _is_gpu(), reason="Hadamard-folded TinyLoRA SVD test requires Metal GPU"
+)
+def test_tinylora_hadamard_model_eval_mode_svd_and_train(tmp_path):
+    """TinyLoRA SVD must work on a Hadamard-folded model left in eval mode by
+    load_model() (KQuantHadamard lacks a VJP in eval mode) and restore eval mode."""
+    import tiny_train_archs as tta
+
+    model, cfg, case = tta.build("qwen3_5_hadamard")
+    model.eval()
+    assert not model.training
+
+    n_mods, eff_params = prepare_tinylora_student(
+        model,
+        rank=2,
+        u_dim=4,
+        tie=0,
+        scale=1.0,
+        keys=LORA_KEYS,
+        seed=3,
+    )
+    assert n_mods > 0
+    assert eff_params == 4
+    # Must restore caller's eval mode after SVD completes.
+    assert not model.training
+
+    ids = mx.array([[1, 5, 9, 13, 17, 21]], dtype=mx.int32)
+    with TrainingSession(
+        model,
+        grad_checkpoint=True,
+        rollout_batch_size=0,
+        max_total_tokens=16,
+        micro_batch=1,
+        base_arch=case.gguf_arch,
+        force=True,
+    ) as sess:
+        with sess.train_step():
+            def _loss(m):
+                out = tta.logits_of(m(ids))
+                return mx.mean(out.astype(mx.float32) ** 2)
+
+            loss_val, grads = nn.value_and_grad(model, _loss)(model)
+            mx.eval(loss_val, grads)
+            flat_g = dict(tree_flatten(grads))
+            assert flat_g and any(float(mx.abs(g).max().item()) > 0.0 for g in flat_g.values())

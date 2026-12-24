@@ -187,31 +187,62 @@ Key RLVR and LoRA options:
   are refused.
 - `--num-layers` (default: all layers): adapt only the top N decoder
   layers.
-- `--expert-lora` and `--expert-rank`: adapt supported MoE `SwitchGLU`
-  routed expert `down_proj` stacks (`ffn_down_exps`) with 3D LoRA
-  alongside dense layers (default rank matches `--rank`). Unsupported MoE
-  containers (planar int8, native MXFP4/NVFP4 expert stacks, and non-GLU
-  `SwitchMLP` blocks) are refused before training starts. Exported 3D
-  LoRA adapters load directly in `gmlx` and llama.cpp.
+- `--expert-lora` and `--expert-rank`: adapt routed MoE expert
+  down-projection stacks (`ffn_down_exps`) with 3D LoRA alongside dense
+  layers (default rank matches `--rank`). Works on standard gated-MLP
+  MoE models such as Qwen3-MoE, Qwen3.5/4 MoE, Gemma 4 MoE, DeepSeek,
+  and GLM-5. GPT-OSS, NemoChonk, and Nemotron-H expert blocks are
+  refused before training starts, and passing `--expert-lora` on a dense
+  model is refused. Exported 3D LoRA adapters load directly in `gmlx`
+  and llama.cpp:
+
+```sh
+gmlx rl moe-model.gguf --algo dpo --dpo-data pairs.jsonl \
+    --expert-lora --rank 8 --expert-rank 4 --thinking off \
+    --adapter-out moe-dpo.gguf
+```
+
 - `--adapter-type`: choose how trainable updates are parameterized. Every
   option exports as a standard GGUF LoRA file with no special runtime
-  support needed:
-  - `lora` (default, default rank `8`): standard per-layer `lora_a` and
+  support needed. VeRA and TinyLoRA train far fewer parameters than
+  standard LoRA and need higher learning rates, so `gmlx rl` picks a
+  higher default `--learning-rate` automatically for each type:
+  - `lora` (default, default rank `8`, default learning rate `1e-4` for
+    RLVR and `1e-5` for DPO/SimPO): standard per-layer `lora_a` and
     `lora_b` matrices. Best general default and required for
     `--init-adapter`, `--expert-lora`, `--rslora`, and `--lora-plus-ratio`.
-  - `vera` (default rank `64`): freezes one shared random projection pair
+  - `vera` (default rank `64`, default learning rate `1e-2` for RLVR and
+    `1e-3` for DPO/SimPO): freezes one shared random projection pair
     across all adapted layers and trains only two diagonal vectors per
-    layer (`--vera-d-init`, default `0.1`). Much smaller optimizer state
-    when training high-rank adapters on tight memory.
-  - `tinylora` (default rank `2`): computes a frozen top-r SVD of each
-    target weight matrix without full dequantization and trains only a
-    tiny projection vector `v` of length `--tinylora-u` (default `1`).
-    Set `--tinylora-tie 0` to share one vector across every adapted
-    module (for example, `--tinylora-u 13 --tinylora-tie 0` trains 13
-    total parameters across the whole model), `1` (default) to keep each
+    layer (`--vera-d-init`, default `0.1`). This lowers training
+    optimizer state at high rank, though the exported GGUF file expands
+    to a standard rank-64 LoRA file (roughly 8x larger on disk than
+    default rank-8 LoRA unless you pass a smaller `--rank`):
+
+```sh
+gmlx rl Qwen3-0.6B-Q8_0.gguf --prompts prompts.jsonl \
+    --reward verifier.py:exact_int --adapter-type vera \
+    --max-completion-tokens 192 --thinking off --steps 20 \
+    --adapter-out math-vera.gguf
+```
+
+  - `tinylora` (default rank `2`, default learning rate `1e-2` for RLVR,
+    DPO, and SimPO): computes a frozen top-r SVD of each target weight
+    matrix without full dequantization and trains only a tiny projection
+    vector `v` of length `--tinylora-u` (default `1`). Set
+    `--tinylora-tie 0` to share one vector across every adapted module
+    (for example, `--tinylora-u 13 --tinylora-tie 0` trains 13 total
+    parameters across the whole model), `1` (default) to keep each
     module untied, or `N > 1` to share one vector per group of `N`
-    modules. Useful for ultra-low-parameter RLVR experiments with minimal
-    drift.
+    modules. Useful for ultra-low-parameter RLVR experiments with small
+    exported files (rank `2` by default) and minimal drift:
+
+```sh
+gmlx rl Qwen3-0.6B-Q8_0.gguf --prompts prompts.jsonl \
+    --reward verifier.py:exact_int --adapter-type tinylora \
+    --tinylora-u 13 --tinylora-tie 0 --max-completion-tokens 192 \
+    --thinking off --steps 20 --adapter-out math-tinylora.gguf
+```
 - `--rslora` and `--lora-plus-ratio`: enable `--rslora` (`alpha / sqrt(rank)`)
   when experimenting with higher ranks (`32` and above) so update scale
   stays steady, and raise `--lora-plus-ratio` (for example `4.0` to `8.0`)
@@ -325,7 +356,9 @@ epoch offline), `RLConfig.rank` defaults to `None` (`8` for `lora` or stacked
 `init_adapter`, `64` for `vera`, `2` for `tinylora`, or inherited from
 in-place `init_adapter`), `RLConfig.dpo_beta` defaults to `None` (`0.1` for
 `dpo`, `2.0` for `simpo`), and `RLConfig.learning_rate` defaults to
-`None` (`1e-4` for RLVR, `1e-5` for `dpo`/`simpo`). `RLConfig` fields
+`None` (`1e-4` for `lora` RLVR, `1e-5` for `lora` `dpo`/`simpo`, `1e-2`
+for `vera` RLVR, `1e-3` for `vera` `dpo`/`simpo`, and `1e-2` for
+`tinylora`). `RLConfig` fields
 that differ from CLI flags are `overlong_handling` (`--overlong`),
 `apply_chat_template=False` (`--no-chat-template`), `tis_cap=None`
 (`--tis-cap 0`), and `eval_dpo_pairs` (`--eval-dpo-data`). All prompt and
@@ -352,10 +385,10 @@ second and `model_config` third, and returns a summary `dict`.
   `--top-p`, `--top-k`, `--min-p`, or `--thinking-budget`).
 - Group rollouts do not share prompt KV prefixes. Each completion prefills
   its prompt separately.
-- Routed MoE expert-stack LoRA (`--expert-lora`) adapts `SwitchGLU`
-  `down_proj` (`ffn_down_exps`) only. `gate_proj`, `up_proj`, planar int8
-  experts, native MXFP4/NVFP4 expert stacks, and non-GLU `SwitchMLP`
-  containers are not supported.
+- Routed MoE expert-stack LoRA (`--expert-lora`) adapts gated-MLP MoE
+  expert down-projections (`ffn_down_exps`) only. Expert gate/up
+  projections, dense models, GPT-OSS, NemoChonk, and Nemotron-H expert
+  blocks are not supported.
 - Output head weights (`lm_head`, `output.weight`) and tied output
   embeddings cannot be adapted.
 - `--init-adapter` refuses output head LoRA pairs. `token_embd` LoRA

@@ -400,36 +400,43 @@ def prepare_tinylora_student(
 
     by_owner: dict[int, tuple[Any, list[tuple[str, Any]]]] = {}
     groups_used: set[int] = set()
-    for idx, (owner, k, mod) in enumerate(targets):
-        in_d, out_d = _dense_in_out(mod)
-        k_svd, k_p = mx.random.split(layer_keys[idx])
-        v_mat, u_s_t = _randomized_top_svd(
-            mod, in_dims=in_d, out_dims=out_d, rank=r_req, key=k_svd
-        )
-        r_eff = int(v_mat.shape[1])
-        p_scale = 1.0 / math.sqrt(float(u * r_eff))
-        p_proj = mx.random.normal((u, r_eff, r_eff), key=k_p, dtype=mx.float32) * p_scale
-        mx.eval(p_proj)
-        if tie_n == 0:
-            grp = 0
-        elif tie_n == 1:
-            grp = -1
-        else:
-            grp = idx // tie_n
-        if grp >= 0:
-            groups_used.add(grp)
-        wrapped = TinyLoRALinear(
-            mod,
-            v_mat=v_mat,
-            u_s_t=u_s_t,
-            p_proj=p_proj,
-            scale=scale,
-            tie_group=grp,
-        )
-        by_owner.setdefault(id(owner), (owner, []))[1].append((k, wrapped))
-        if (idx + 1) % 8 == 0:
-            mx.clear_cache()
-    mx.clear_cache()
+    # Run randomized SVD in training mode so fused eval-only primitives without
+    # a VJP (such as KQuantHadamard) take their differentiable fallback path.
+    was_training = bool(model.training)
+    model.train()
+    try:
+        for idx, (owner, k, mod) in enumerate(targets):
+            in_d, out_d = _dense_in_out(mod)
+            k_svd, k_p = mx.random.split(layer_keys[idx])
+            v_mat, u_s_t = _randomized_top_svd(
+                mod, in_dims=in_d, out_dims=out_d, rank=r_req, key=k_svd
+            )
+            r_eff = int(v_mat.shape[1])
+            p_scale = 1.0 / math.sqrt(float(u * r_eff))
+            p_proj = mx.random.normal((u, r_eff, r_eff), key=k_p, dtype=mx.float32) * p_scale
+            mx.eval(p_proj)
+            if tie_n == 0:
+                grp = 0
+            elif tie_n == 1:
+                grp = -1
+            else:
+                grp = idx // tie_n
+            if grp >= 0:
+                groups_used.add(grp)
+            wrapped = TinyLoRALinear(
+                mod,
+                v_mat=v_mat,
+                u_s_t=u_s_t,
+                p_proj=p_proj,
+                scale=scale,
+                tie_group=grp,
+            )
+            by_owner.setdefault(id(owner), (owner, []))[1].append((k, wrapped))
+            if (idx + 1) % 8 == 0:
+                mx.clear_cache()
+        mx.clear_cache()
+    finally:
+        model.train(was_training)
 
     for owner, updates in by_owner.values():
         owner.update_modules(tree_unflatten(updates))

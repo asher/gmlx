@@ -212,7 +212,7 @@ def validate_rl_config(cfg: RLConfig) -> None:
         )
     if cfg.adapter_type not in _SUPPORTED_ADAPTER_TYPES:
         raise ValueError(
-            f"unsupported adapter_type {cfg.adapter_type!r}; expected one of "
+            f"unsupported --adapter-type {cfg.adapter_type!r}; expected one of "
             f"{_SUPPORTED_ADAPTER_TYPES}"
         )
     if cfg.adapter_type != "lora":
@@ -237,18 +237,18 @@ def validate_rl_config(cfg: RLConfig) -> None:
     if cfg.adapter_type == "vera":
         if not (math.isfinite(float(cfg.vera_d_init)) and float(cfg.vera_d_init) != 0.0):
             raise ValueError(
-                f"vera_d_init must be finite and non-zero, got {cfg.vera_d_init}"
+                f"--vera-d-init must be finite and non-zero, got {cfg.vera_d_init}"
             )
     elif float(cfg.vera_d_init) != 0.1:
-        raise ValueError("vera_d_init requires adapter_type='vera'")
+        raise ValueError("--vera-d-init requires --adapter-type vera")
     if cfg.adapter_type == "tinylora":
         if int(cfg.tinylora_u) < 1:
-            raise ValueError(f"tinylora_u must be >= 1, got {cfg.tinylora_u}")
+            raise ValueError(f"--tinylora-u must be >= 1, got {cfg.tinylora_u}")
         if int(cfg.tinylora_tie) < 0:
-            raise ValueError(f"tinylora_tie must be >= 0, got {cfg.tinylora_tie}")
+            raise ValueError(f"--tinylora-tie must be >= 0, got {cfg.tinylora_tie}")
     else:
         if int(cfg.tinylora_u) != 1 or int(cfg.tinylora_tie) != 1:
-            raise ValueError("tinylora_u and tinylora_tie require adapter_type='tinylora'")
+            raise ValueError("--tinylora-u and --tinylora-tie require --adapter-type tinylora")
     if not (math.isfinite(float(cfg.kl_beta)) and float(cfg.kl_beta) >= 0.0):
         raise ValueError(f"kl_beta must be finite and >= 0, got {cfg.kl_beta}")
     eff_beta = _effective_dpo_beta(cfg)
@@ -380,16 +380,16 @@ def validate_rl_config(cfg: RLConfig) -> None:
         raise ValueError(f"rank must be >= 1, got {cfg.rank}")
     if cfg.expert_rank is not None:
         if int(cfg.expert_rank) < 1:
-            raise ValueError(f"expert_rank must be >= 1, got {cfg.expert_rank}")
+            raise ValueError(f"--expert-rank must be >= 1, got {cfg.expert_rank}")
         if not cfg.expert_lora:
-            raise ValueError("expert_rank requires expert_lora=True")
+            raise ValueError("--expert-rank requires --expert-lora")
     if cfg.stack_init_adapter and cfg.init_adapter is None:
-        raise ValueError("stack_init_adapter requires init_adapter")
+        raise ValueError("--stack-init-adapter requires --init-adapter")
     if cfg.export_delta_only and not cfg.stack_init_adapter:
-        raise ValueError("export_delta_only requires stack_init_adapter")
+        raise ValueError("--export-delta-only requires --stack-init-adapter")
     if cfg.stack_init_adapter and cfg.rescale_init_scale:
         raise ValueError(
-            "rescale_init_scale cannot be combined with stack_init_adapter "
+            "--rescale-init-scale cannot be combined with --stack-init-adapter "
             "(stacked RL layers use their own scale directly)"
         )
     if cfg.init_adapter is not None:

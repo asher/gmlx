@@ -437,7 +437,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help=(
-            "Also adapt supported MoE SwitchGLU down_proj expert stacks "
+            "Also adapt supported MoE routed expert down-projection stacks "
             "(ffn_down_exps) with 3D LoRA (default: off)."
         ),
     )
@@ -456,8 +456,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         default=None,
         metavar="F",
         help=(
-            "Base AdamW learning rate "
-            "(default: 1e-4 for RLVR, 1e-5 for dpo and simpo)."
+            "Base AdamW learning rate (default: lora 1e-4 RLVR / 1e-5 dpo and "
+            "simpo; vera 1e-2 RLVR / 1e-3 dpo and simpo; tinylora 1e-2)."
         ),
     )
     p.add_argument(

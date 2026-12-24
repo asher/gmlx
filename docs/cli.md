@@ -1174,9 +1174,9 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--rescale-init-scale` | Off | Rescale initial `lora_b` weights when explicit scale flags differ from `--init-adapter`. |
 | `--stack-init-adapter` | Off | Keep `--init-adapter` frozen beside fresh trainable RL LoRA factors at independent rank and scale. |
 | `--export-delta-only` | Off | With `--stack-init-adapter`, export only the trainable RL delta (required when `--init-adapter` has `token_embd` pairs). |
-| `--expert-lora` | Off | Also adapt supported MoE `SwitchGLU` `down_proj` expert stacks (`ffn_down_exps`) with 3D LoRA. |
+| `--expert-lora` | Off | Also adapt supported MoE routed expert down-projection stacks (`ffn_down_exps`) with 3D LoRA. |
 | `--expert-rank N` | Match `--rank` | Set the 3D LoRA rank for `--expert-lora` expert stacks. |
-| `--learning-rate F` | `1e-4` for RLVR, `1e-5` for `dpo`/`simpo` | Set the base AdamW learning rate. |
+| `--learning-rate F` | `lora`: `1e-4` / `1e-5`, `vera`: `1e-2` / `1e-3`, `tinylora`: `1e-2` | Set the base AdamW learning rate (RLVR / `dpo` and `simpo`). |
 | `--lora-plus-ratio F` | `1.0` | Multiply the learning rate on `lora_b` weights relative to `lora_a` (LoRA+). |
 | `--warmup F` | `0.05` | Warm up linearly for this fraction of `steps * mu_steps`. |
 | `--weight-decay F` | `0.0` | Set AdamW weight decay. |
