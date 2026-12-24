@@ -10,6 +10,7 @@ import types
 
 import mlx.core as mx
 import pytest
+from f32_exact import f32_exact
 
 from gmlx.models.deepseek_v4 import model as v4
 
@@ -224,6 +225,7 @@ def test_decode_steps_take_the_kernel_and_match_the_chain(monkeypatch):
         assert mx.allclose(a, b, atol=1e-4, rtol=1e-4)
 
 
+@f32_exact
 def test_prefill_blocks_take_the_kernel_and_match_the_chain(monkeypatch):
     """A 22-token prompt in kernel blocks of 4 (window 4: each block reads
     3 rows of the block before it) gives the chain's logits. The 17-wide
@@ -693,3 +695,19 @@ def test_sparse_kernel_prefill_sliced_matches_unsliced_on_metal(monkeypatch):
         assert got_lp is not None
         mx.eval(got_lp)
         assert mx.abs(got_lp.astype(mx.float32) - ref_lp.astype(mx.float32)).max().item() == 0.0
+
+
+def test_split_softmax_handles_equal_then_unequal_shapes():
+    """Guard against mlx 0.33.0's shapeless multi-output compile defect
+    (docs/upstream-defects.md): an equal-shape call followed by an
+    unequal-shape call must not broadcast logits_a and logits_b together."""
+    from gmlx._vendor.mlx_vlm.models.deepseek_v4 import language as v4_vendor
+
+    for fn in (v4._split_softmax, v4_vendor._split_softmax):
+        n = mx.zeros((2, 2, 10, 1))
+        wa0, wb0 = fn(n, mx.zeros((2, 2, 10, 4)), mx.zeros((2, 2, 10, 4)))
+        mx.eval(wa0, wb0)
+        assert wa0.shape == (2, 2, 10, 4) and wb0.shape == (2, 2, 10, 4)
+        wa1, wb1 = fn(n, mx.zeros((2, 2, 10, 10)), mx.zeros((2, 2, 10, 3)))
+        mx.eval(wa1, wb1)
+        assert wa1.shape == (2, 2, 10, 10) and wb1.shape == (2, 2, 10, 3)

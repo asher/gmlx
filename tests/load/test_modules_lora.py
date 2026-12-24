@@ -9,6 +9,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+from f32_exact import f32_exact
 
 import gmlx.load.adapter as adapter  # noqa: E402
 import gmlx.load.modules as modules  # noqa: E402
@@ -45,6 +46,7 @@ class _WithEmbed(nn.Module):
         self.embed = nn.Embedding(10, 4)
 
 
+@f32_exact
 def test_lora_forward_is_base_plus_scaled_ba():
     # A is (rank, in), B is (out, rank): delta = scale * (x @ A.T) @ B.T.
     mx.random.seed(0)

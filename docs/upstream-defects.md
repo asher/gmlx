@@ -490,6 +490,42 @@ mx.eval(mx.grad(f)(q))  # RuntimeError: [scaled_dot_product_attention] the vecto
   on a 5 query training call takes the blocked attention; with it at 0, 8 queries take the
   unfused ops and 9 reach the stock helper; eval calls reach the stock helper.
 
+## `mx.compile(shapeless=True)` broadcasts unrelated output shapes on later calls
+
+- Dependency: mlx 0.33.0, GPU and CPU streams, measured. mlx 0.32.5 passes the repro below.
+- Affected: a function compiled with `mx.compile(shapeless=True)` that returns two or more
+  elementwise outputs built from a shared broadcast input (such as a normalizer) and separate
+  operands whose shapes happen to match on the first call and differ on a later call.
+- What goes wrong: on the first call, when both operands share a shape, mlx 0.33.0 fuses both
+  outputs into one compiled elementwise kernel. On a later call where the two operands have
+  incompatible shapes (for example `[2, 2, 10, 10]` and `[2, 2, 10, 3]`), the compiled kernel
+  tries to broadcast both outputs together and raises `ValueError: [broadcast_shapes]`.
+- Not affected: single-output `shapeless=True` compiled functions; multi-output functions whose
+  outputs always share a shape; non-shapeless `mx.compile` (which retraces per shape).
+
+Smallest repro:
+
+```python
+from functools import partial
+import mlx.core as mx
+
+@partial(mx.compile, shapeless=True)
+def f(n, a, b):
+    return mx.exp(a - n), mx.exp(b - n)
+
+mx.eval(*f(mx.zeros((2, 2, 10, 1)), mx.zeros((2, 2, 10, 4)), mx.zeros((2, 2, 10, 4))))
+mx.eval(*f(mx.zeros((2, 2, 10, 1)), mx.zeros((2, 2, 10, 10)), mx.zeros((2, 2, 10, 3))))
+# ValueError: [broadcast_shapes] Shapes (2,2,10,10) and (2,2,10,3) cannot be broadcast.
+```
+
+- Where gmlx meets it: `_split_softmax` in `gmlx/models/deepseek_v4/model.py` and in the copied
+  `gmlx/_vendor/mlx_vlm/models/deepseek_v4/language.py`, where `local_scores` and `pooled_scores`
+  can match in width on a short prompt and differ on a longer prompt.
+- Guard: compile the single-output `_exp_sub(logits, log_normalizer)` with `shapeless=True` and
+  call it once for each branch in `_split_softmax`.
+- Test: `test_split_softmax_handles_equal_then_unequal_shapes` in
+  `tests/models/test_deepseek_v41_sparse_kernel.py`.
+
 ## The diffusers single-file loader leaves a BF16 tensor outside a linear layer undecoded
 
 - Dependency: diffusers at e0abab83, the revision the image reference scripts under

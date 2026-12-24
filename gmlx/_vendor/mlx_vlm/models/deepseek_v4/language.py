@@ -413,13 +413,17 @@ def _overlap_compress_kv(kv, gate, ape, head_dim):
     return (kv * weights).sum(axis=-2)
 
 
+# gmlx: split shapeless compile per output so mlx 0.33.0 does not broadcast
+# logits_a and logits_b together when a later call passes unequal shapes.
 @partial(mx.compile, shapeless=True)
+def _exp_sub(logits, log_normalizer):
+    return mx.exp(logits - log_normalizer)
+
+
 def _split_softmax(log_normalizer, logits_a, logits_b, sinks=None):
     if sinks is not None:
         log_normalizer = mx.logaddexp(log_normalizer, sinks)
-    weights_a = mx.exp(logits_a - log_normalizer)
-    weights_b = mx.exp(logits_b - log_normalizer)
-    return weights_a, weights_b
+    return _exp_sub(logits_a, log_normalizer), _exp_sub(logits_b, log_normalizer)
 
 
 def _sparse_pooled_attention(

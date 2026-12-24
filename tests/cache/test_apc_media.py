@@ -5,6 +5,7 @@ from types import MethodType, SimpleNamespace
 
 import mlx.core as mx
 import pytest
+from f32_exact import f32_exact
 from gmlx._vendor.mlx_vlm import apc as _apc
 from gmlx._vendor.mlx_vlm.generate import ar
 
@@ -226,6 +227,7 @@ def _last_logits(lm, embeds, types, prefix: int, tier: str) -> mx.array:
     ("gemma4_unified", {}),
 ])
 @pytest.mark.parametrize("tier,cached", [("block", 16), ("exact", 32)])
+@f32_exact
 def test_restored_image_prompt_matches_a_cold_prefill(
         model_type, text, tier, cached):
     """With bidirectional image attention, a one-pass prefill lets every

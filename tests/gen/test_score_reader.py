@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from f32_exact import f32_exact
 
 from gmlx import lora_rows
 from gmlx._vendor.mlx_lm.models import granite, llama, minicpm
@@ -189,6 +190,7 @@ def test_a_resident_model_takes_the_full_path():
     assert reader.split is None
 
 
+@f32_exact
 def test_a_streamed_granite_takes_the_split_and_matches_its_full_path(
         small, monkeypatch):
     monkeypatch.setattr(sr, "adopted_step", lambda model: 16)
@@ -199,11 +201,9 @@ def test_a_streamed_granite_takes_the_split_and_matches_its_full_path(
     got = _score(split, ids)
     assert split.split is not None and split.split[2] is not None
     assert split.plan(len(ids) - 1) == full.plan(len(ids) - 1)
-    if mx.default_device() == mx.gpu:
-        assert got == want
-        return
-    # The CPU matmul rounds by row count: the head over a 4-column
-    # sub-chunk and over the 16-column forward differ in the last bit.
+    # Matmul rounds by row count on CPU and on mlx 0.33.0 GPU: the head over
+    # a 4-column sub-chunk and over the 16-column forward differ in the last
+    # bit.
     assert [e[1] for e in got] == [e[1] for e in want]
     flat = lambda es: mx.array([[e[0], *e[2]] for e in es])  # noqa: E731
     assert mx.max(mx.abs(flat(got) - flat(want))).item() <= 1e-5

@@ -10,6 +10,7 @@ from __future__ import annotations
 import mlx.core as mx
 import numpy as np
 import pytest
+from f32_exact import f32_exact
 
 from gmlx.models.deepseek_v41.model import (
     EngramHash,
@@ -169,6 +170,7 @@ def test_prefill_and_decode_agree():
     assert mx.allclose(full[:, -1], step[:, -1], atol=5e-2)
 
 
+@f32_exact
 def test_chunked_prefill_matches_one_pass():
     mx.random.seed(0)
     model = _randomized(Model(_args()))

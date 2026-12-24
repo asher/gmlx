@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from f32_exact import f32_exact
 
 pytest.importorskip("gmlx._vendor.mlx_vlm")
 mx = pytest.importorskip("mlx.core")
@@ -2126,6 +2127,7 @@ def test_the_old_pairs_of_a_lora_file_written_again_take_the_request_room(
         served.adapters)
 
 
+@f32_exact
 def test_a_lora_loaded_twice_takes_the_room_of_one(request):
     """Two stock loaders of one LoRA at half strength each send each pair
     twice on its key. The pairs fill a room of one copy and step as the

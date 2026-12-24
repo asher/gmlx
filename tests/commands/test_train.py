@@ -9,6 +9,7 @@ import os
 
 import mlx.core as mx
 import pytest
+from f32_exact import f32_exact
 
 pytest.importorskip("gguf")
 import mlx.nn as nn  # noqa: E402
@@ -75,6 +76,7 @@ def _delta(ll, x):
     return ll(x) - ll.linear(x)
 
 
+@f32_exact
 def test_trained_lora_roundtrips_to_gguf_delta(tmp_path):
     model = _Model()
     model.freeze()

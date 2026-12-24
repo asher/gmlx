@@ -11,6 +11,7 @@ import struct
 
 import numpy as np
 import pytest
+from f32_exact import f32_exact
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -247,6 +248,7 @@ def test_mid_attention_is_one_head_over_pixels_with_a_residual(tiny_vae):
                                atol=5e-2)
 
 
+@f32_exact
 def test_chunked_sdpa_equals_one_call():
     rng = np.random.default_rng(5)
     q, k, v = (mx.array(rng.standard_normal((1, 1, 37, 16)).astype(

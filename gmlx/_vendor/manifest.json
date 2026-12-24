@@ -311,7 +311,7 @@
   "mlx_vlm/models/deepseek_v4/deepseek_v4.py": {"status": "verbatim", "upstream": "284fd25f3811238035c512eb4bc5809fa2e8045662838cf6bab26feaf4452d4d"},
   "mlx_vlm/models/deepseek_v4/hisa_kernel.py": {"status": "verbatim", "upstream": "a19f11fcb54dcf2ddb1fdc1f50012e71ce0d8088c30c6ccfad7255a0d0a34dd8"},
   "mlx_vlm/models/deepseek_v4/hyper_connection.py": {"status": "verbatim", "upstream": "863313696dfc23161b68b61eccbb39f65c6336db8c62d21cb31dd6a6a1db8006"},
-  "mlx_vlm/models/deepseek_v4/language.py": {"status": "verbatim", "upstream": "cda5b8f4f752cad226ffb6d801308a10a582cb1c98ab6aad90468f4fb12ca296"},
+  "mlx_vlm/models/deepseek_v4/language.py": {"sha256": "f57a0d42d2db56e9effd239b41a57deaa8ecf1d21c15c0bab7cd0165f1c76865", "status": "edited", "upstream": "cda5b8f4f752cad226ffb6d801308a10a582cb1c98ab6aad90468f4fb12ca296"},
   "mlx_vlm/models/deepseek_v4/processing_deepseek_v4.py": {"status": "verbatim", "upstream": "d0b009e2158cfb3414078fce670f4045a7503c5a9aaabfe13212fc1ac441e232"},
   "mlx_vlm/models/deepseek_v4/vision.py": {"status": "verbatim", "upstream": "7d74a57df893b326d7141bf71d4bff93e3e47ed7c1960f38ca2b9979724b1025"},
   "mlx_vlm/models/deepseek_vl_v2/__init__.py": {"sha256": "89b2f91c5af625ab9490166589130c095699edd7a457dd6274974071e5067ea9", "status": "codemod", "upstream": "79a55024b97f46df375eda14a7a4f265324feb06b297cd26f56c9e0c8768f7e8"},

@@ -12,6 +12,7 @@ import math
 
 import numpy as np
 import pytest
+from f32_exact import f32_exact
 
 mx = pytest.importorskip("mlx.core")
 
@@ -106,6 +107,7 @@ def test_audio_encoder_matches_the_numpy_graph(audio):
     np.testing.assert_allclose(got, want, rtol=1e-2, atol=1e-2)
 
 
+@f32_exact
 def test_audio_embeddings_depend_only_on_earlier_samples(audio):
     model, _, _ = audio
     wave = mx.array(np.random.default_rng(3).normal(0, 0.3, 6 * PER)

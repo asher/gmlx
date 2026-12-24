@@ -11,7 +11,7 @@ import types
 
 import mlx.core as mx
 import pytest
-from helpers import f32_exact
+from f32_exact import f32_exact
 from mlx.utils import tree_map
 
 HIDDEN = 64

@@ -8,6 +8,7 @@ import dataclasses
 import mlx.core as mx
 import numpy as np
 import pytest
+from f32_exact import f32_exact
 from mlx.utils import tree_flatten
 
 from gmlx.image import ops, pacing
@@ -161,6 +162,7 @@ def _two_anchors(tiny):
     return v, a, text, lay, cv, ca
 
 
+@f32_exact
 def test_each_anchor_segment_holds_that_anchors_rows(tiny):
     v, a, text, lay, cv, ca = _two_anchors(tiny)
     x = tiny.embed(v, a, text, lay, cv, ca)
@@ -223,6 +225,7 @@ def test_chunked_attention_matches_one_call(tiny):
                                    atol=1e-5)
 
 
+@f32_exact
 def test_the_stock_feed_forward_pauses_after_each_row_chunk(tiny,
                                                             monkeypatch):
     """Off the fused kernel, as under a live LoRA, the feed-forward runs
