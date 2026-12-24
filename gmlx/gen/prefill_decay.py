@@ -1464,6 +1464,19 @@ def _prefill_chunk_guard(batch, step: int) -> int:
         return step
     min_step = max(1, env_int("GMLX_PREFILL_MIN_STEP", 256))
     cur, need_evict = _choose_chunk_step(batch, head, int(step), min_step)
+    # A waiting deferred prompt clear holds scratch in MLX's cache, which
+    # counts against headroom under the wired cap. Flush it and re-read
+    # headroom whenever the guard would otherwise shrink the chunk or evict,
+    # while leaving comfortable chunks free to overlap the clear with the GPU.
+    from gmlx.gen import deferred_clear as _dc
+
+    if _dc.pending() and (cur < int(step) or need_evict):
+        _dc.run()
+        head2, ws2 = governor._headroom_and_ws(margin)
+        head2 = _credit_pending(head2, governor)
+        if head2 is not None:
+            head, ws = head2, ws2
+            cur, need_evict = _choose_chunk_step(batch, head, int(step), min_step)
     if not need_evict:
         return cur
     peaks = _chunk_peaks(batch)

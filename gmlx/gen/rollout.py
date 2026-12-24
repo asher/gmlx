@@ -28,9 +28,9 @@ from gmlx.models.vlm_text_only import (
     _ensure_text_embedding_probe,
     make_text_processor,
 )
+from gmlx.serve.decode_batch import decode_batch
 from gmlx.serve.row_sampling import GREEDY_KEY, RowSettings
 
-DEFAULT_ROLLOUT_BATCH = 8
 RL_SAMPLER_KEY = ("rl_t1",)
 
 
@@ -248,11 +248,7 @@ def rollout_batch(
     if not prompt_items or group_size <= 0:
         return [], stats
 
-    batch_size = (
-        DEFAULT_ROLLOUT_BATCH
-        if rollout_batch_size is None
-        else int(rollout_batch_size)
-    )
+    batch_size = decode_batch() if rollout_batch_size is None else int(rollout_batch_size)
     if batch_size < 1:
         raise ValueError(f"rollout_batch_size must be >= 1, got {batch_size}")
 

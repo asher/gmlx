@@ -156,8 +156,7 @@ def _decode_concurrency() -> int:
         from .decode_batch import decode_batch
         return int(decode_batch())
     except Exception:
-        from .decode_batch import DEFAULT_DECODE_BATCH
-        return DEFAULT_DECODE_BATCH
+        return 8
 
 
 def _cap() -> int:

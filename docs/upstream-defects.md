@@ -105,7 +105,7 @@ print((out[:, 0] != want).sum())  # 0
     only the last logits runs whole, so it widens with `--prefill-step-size`. On gemma-4-31B served
     text-only, with 16 KV heads of 256 in a window of 1024, `GMLX_DECODE_BATCH=32` and
     `--prefill-step-size 16384`, a prompt of 32,306 tokens that joins 31 decoding rows is the first
-    that passes. At 8 rows gemma-4-26B-A4B passes with a step of 262,144 and a prompt of
+    that passes. At the default 8 rows gemma-4-26B-A4B passes with a step of 262,144 and a prompt of
     152,502 tokens. `--max-kv-size` does not build these caches in `gmlx serve`.
   - `BatchQuantizedKVCache.extend` in the same file pads the packed keys and values and their scales
     and biases the same way under `--kv-bits` with `--kv-quant-scheme uniform`. On gemma-4-26B-A4B

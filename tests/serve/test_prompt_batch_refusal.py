@@ -6,9 +6,8 @@ refuse mlx-vlm's batch constructor, so a prompt batch of two rows raised
 and every request in flight failed. Two settings formed one: a decode
 batch above the prefill width of 8 (GMLX_DECODE_BATCH=16 here), and on the
 checkpoint tier a group of short-lived rows, at any width.
-Qwen3.8-Flash-Next (QSAKVCache) has a batch form (BatchQSAKVCache): served
-engines keep its normal prompt batches at 1 row, while short-lived rows on
-the checkpoint tier still prefill as one batch.
+Qwen3.8-Flash-Next (QSAKVCache) has a batch form (BatchQSAKVCache), so
+its requests prefill as one batch in both settings.
 
 A child installs the server's patches as ``gmlx serve`` does, builds each
 engine with the server's ``ResponseGenerator._new_batch_gen`` on a
@@ -202,15 +201,12 @@ def test_requests_admitted_together_under_a_wide_decode_batch(child, family):
     assert got["most"] == 2
 
 
-def test_qsa_requests_admitted_together_stay_one_row_when_served(child):
-    """On a default served engine at GMLX_DECODE_BATCH=16, decoupled
-    prefill clamping keeps prompt batches at 1 row while decoding both
-    rows together."""
+def test_qsa_requests_admitted_together_prefill_as_one_batch(child):
     got = child["wide qwen4_exp"]
     assert "QSAKVCache" in got["members"]
     assert got["error"] is None
     assert got["tokens"] == [MAX_TOKENS] * 2
-    assert got["prompt_rows"] == [1, 1]
+    assert got["prompt_rows"] == [2]
     assert got["most"] == 2
 
 

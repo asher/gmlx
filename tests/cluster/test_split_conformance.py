@@ -651,8 +651,8 @@ def test_deepseek_v41_batched_prefill_with_unequal_prompts_matches_whole_model(
     _serve_gates(monkeypatch)
     env = split_env(fam, cut, mx.float32)
     first = [(P1 + P2, 6), (P3[:3], 3)]
-    want = _serve_join(_served(env.ref), first, prefill_batch_size=8)
-    got = _serve_join(_served(env.head), first, prefill_batch_size=8)
+    want = _serve_join(_served(env.ref), first)
+    got = _serve_join(_served(env.head), first)
     assert want[0][0] == got[0][0] == 16
     assert want[0][1] == got[0][1] > 1
     assert [len(r) for r in got[1]] == [6, 3, 4]

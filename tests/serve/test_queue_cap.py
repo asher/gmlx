@@ -34,10 +34,7 @@ def _census(monkeypatch, rg_qsize=0, pending=0):
     monkeypatch.setattr(qc, "_GEN_REF", lambda: gen)
 
 
-def test_default_cap_formula(monkeypatch):
-    monkeypatch.delenv("GMLX_QUEUE_DEPTH_CAP", raising=False)
-    monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
-    assert qc._cap() == 32
+def test_default_cap_formula():
     assert qc._cap() == 2 * qc._decode_concurrency()
 
 

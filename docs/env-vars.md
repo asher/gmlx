@@ -50,7 +50,7 @@ Any variable not on either page is internal and may change between releases.
 | `MLX_VLM_THINKING_BUDGET` | Unset | Default reasoning token budget for served models when neither a request, profile, override nor `--thinking-budget` sets one. |
 | `MLX_VLM_DRAFT_MODEL` | Unset | Draft model path passed to the served engine for speculative decoding when not configured per model. |
 | `TOP_LOGPROBS_K` | `20` | Maximum `top_logprobs` allowed, up to 100. Chat clamps higher values, and `/v1/completions` returns HTTP 400 (see [Logprobs](api.md#logprobs)). |
-| `GMLX_DECODE_BATCH` | `16` | Requests decoded together per step (`1` serves one at a time, `0` restores upstream 32). Models near capacity start lower. |
+| `GMLX_DECODE_BATCH` | `8` | Requests decoded together per step (`1` serves one at a time, `0` restores upstream 32). Models near capacity start lower. |
 | `GMLX_QUEUE_DEPTH_CAP` | Twice the decode batch | Maximum queued requests before returning HTTP 503. `0` disables the cap. |
 | `GMLX_PREFLIGHT_MEM` | `1` | `0` disables the memory check that returns HTTP 400 when a prompt cannot fit. |
 | `GMLX_OVERCOMMIT` | `0` | `1` skips load-time memory checks (see [Commands](#commands)), letting a MoE [keep experts in memory](streaming.md#when-a-moe-streams-its-experts). |

@@ -170,8 +170,7 @@ def _install_apc_manager_stash() -> None:
 
     def _init_with_stash(self, model, processor, **kwargs):
         # upstream server never passes completion_batch_size; inject ours
-        injected_cbs = "completion_batch_size" not in kwargs
-        if injected_cbs:
+        if "completion_batch_size" not in kwargs:
             from gmlx.serve.decode_batch import decode_batch
             kwargs["completion_batch_size"] = decode_batch()
         # Kill switch (re-read per call): with spec APC off, stock ar.py
@@ -210,15 +209,14 @@ def _install_apc_manager_stash() -> None:
             # The width of a group of short-lived rows on the ckpt tier
             # (gmlx.serve.short_rows), where prefill_batch_size stays 1.
             self._kq_short_group_width = min(pbs, cbs)
-        # Served engines inject completion_batch_size and never pass
-        # prefill_batch_size; keep their prompt batches at 1 row at every
-        # decode width so plain and block-tier models do not switch to
-        # left-padded multi-row prefill above 8 slots, and so admission stays
-        # live when free slots < prefill_batch_size. Direct BatchGenerator
-        # callers with an explicit prefill_batch_size keep it unless pbs >= cbs.
-        if (pbs is not None and cbs is not None
-                and ((injected_cbs and "prefill_batch_size" not in kwargs)
-                     or pbs >= cbs)):
+        # Stock admission forms a prompt batch only when free slots >=
+        # prefill_batch_size. Stock pairs 32/8 (24 slots stay open); the
+        # injected width cap pairs 8/8, where a full prefill group equals
+        # the whole batch and no request can join while any row decodes:
+        # serving degrades to FIFO. Groups of 1 keep insertion live at
+        # every width; B>1 prompt batching is no throughput win (see the
+        # ckpt formation gate below).
+        if pbs is not None and cbs is not None and pbs >= cbs:
             self.prefill_batch_size = 1
             self._kq_pbs_clamped = True
         # Ckpt-tier models form prompt batches one request at a time: the

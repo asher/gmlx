@@ -19,12 +19,8 @@ import mlx.nn as nn
 import mlx.optimizers as optim
 from mlx.utils import tree_flatten, tree_map
 
-from gmlx.gen.rollout import (
-    DEFAULT_ROLLOUT_BATCH,
-    RolloutTrajectory,
-    render_prompt,
-    rollout_batch,
-)
+from gmlx.gen.rollout import RolloutTrajectory, render_prompt, rollout_batch
+from gmlx.serve.decode_batch import decode_batch
 from gmlx.tune.head import (
     HEAD_PARITY_TOL,
     chunked_token_logprobs,
@@ -1228,7 +1224,7 @@ def train_rl_model(
         assert prompts is not None
         max_total = _max_total_tokens([*prompts, *eval_prompts], tokenizer, cfg)
         rollout_bs = (
-            DEFAULT_ROLLOUT_BATCH
+            decode_batch()
             if cfg.rollout_batch_size is None
             else int(cfg.rollout_batch_size)
         )
@@ -2151,7 +2147,7 @@ def train_rl(
             0
             if offline_pref
             else (
-                DEFAULT_ROLLOUT_BATCH
+                decode_batch()
                 if cfg.rollout_batch_size is None
                 else int(cfg.rollout_batch_size)
             )
