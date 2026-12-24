@@ -11,6 +11,7 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
+from f32_exact import f32_exact
 from gmlx import lora_rows
 from gmlx.cluster.prepare import kept_here
 from gmlx.config import load_config, resolve_model
@@ -105,6 +106,7 @@ def _make_cv(path: str, n_layer: int, n_embd: int, seed: int,
     )
 
 
+@f32_exact
 def test_static_vs_rows_parity_and_dtype_preservation():
     d = 16
     m = _Model(_Trunk([_SimpleBlock(d, i) for i in range(4)], d=d))
@@ -544,6 +546,15 @@ def test_qwen35_heterogeneous_batched_prefill_with_lora_rows_and_cvec(monkeypatc
     model.eval()
     cv = _make_cv("q35.gguf", 4, 64, seed=41)
 
+    for cls, attr in (
+        (ar.BatchGenerator, "insert"),
+        (ar.BatchGenerator, "_next"),
+        (ar.GenerationBatch, "_step"),
+        (ar.PromptProcessingBatch, "generate"),
+        (ar.PromptProcessingBatch, "prompt_step"),
+    ):
+        monkeypatch.setattr(cls, attr, getattr(cls, attr))
+    monkeypatch.setattr(lora_rows, "_channel_installed", lora_rows._channel_installed)
     lora_rows.install_row_channel()
     prev_mode, prev_slots = lora_rows.mode(), lora_rows.n_slots()
     try:

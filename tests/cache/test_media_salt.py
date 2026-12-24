@@ -642,9 +642,18 @@ def _static_rows():
     lora_rows.configure("static", 1)
 
 
-def test_a_lora_row_keeps_the_per_prefix_salt(_static_rows):
+def test_a_lora_row_keeps_the_per_prefix_salt(_static_rows, monkeypatch):
     from gmlx.serve.lora_request import RowLora
     from gmlx.serve.row_sampling import RowSettings
+    for cls, attr in (
+        (ar.BatchGenerator, "insert"),
+        (ar.BatchGenerator, "_next"),
+        (ar.GenerationBatch, "_step"),
+        (ar.PromptProcessingBatch, "generate"),
+        (ar.PromptProcessingBatch, "prompt_step"),
+    ):
+        monkeypatch.setattr(cls, attr, getattr(cls, attr))
+    monkeypatch.setattr(lora_rows, "_channel_installed", lora_rows._channel_installed)
     lora_rows.install_row_channel()
     lora_rows.ensure_rows(2)
     bg = SimpleNamespace(max_tokens=8, logits_processors=None,
