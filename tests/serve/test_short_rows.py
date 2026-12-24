@@ -797,8 +797,8 @@ def test_off_the_ckpt_tier_a_short_row_runs_as_before(monkeypatch, tier,
     assert short == before
     assert short[2] == 0
     assert short[3] + short[4] > 0
-    if width == 32:
-        assert max(short[1]) > 1
+    # Served engines keep prefill batches at 1 row across decode widths.
+    assert max(short[1]) == 1
 
 
 def test_cold_burst_of_normal_rows_groups_and_retires_checkpoints(ckpt):

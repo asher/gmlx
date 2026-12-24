@@ -287,7 +287,7 @@ def test_decode_fused_supports_batch_12_to_16_and_caps_at_17(monkeypatch):
         finally:
             kq.env_cache(prev_env)
 
-    for B in (12, 16):
+    for B in (12, 16, 17, 32):
         _, plain = run(B, False)
         lm, fused = run(B, True)
         gdn_rec = any(
@@ -300,15 +300,15 @@ def test_decode_fused_supports_batch_12_to_16_and_caps_at_17(monkeypatch):
         for a, b in zip(plain, fused):
             np.testing.assert_array_equal(a, b)
 
-    # B=17 stays above the 1 <= B <= 16 decode-record cap.
-    lm17, _ = run(17, True)
-    has_17 = any(
+    # B=33 stays above the 1 <= B <= 32 decode-record cap.
+    lm33, _ = run(33, True)
+    has_33 = any(
         k[0] == "decode"
-        for layer in lm17.model.layers
+        for layer in lm33.model.layers
         if "_verify_fused" in vars(layer)
         for k in vars(layer)["_verify_fused"][1]
     )
-    assert not has_17
+    assert not has_33
 
 
 def _make_sparse_attn():

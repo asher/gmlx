@@ -174,8 +174,8 @@ def test_rows_and_calls_the_lane_form_does_not_take(monkeypatch):
     assert ro.lane_rows(w + 1e-5) is None          # not bfloat16 values
     assert ro.lane_rows(_rows(256, 2056, mx.bfloat16, 0)[1]) is None
     assert ro.lane_rows(w16) is None                # the float32 rows only
-    assert ro.takes_lane(mx.concatenate([x] * 16), w16, 8)
-    assert not ro.takes_lane(mx.concatenate([x] * 17), w16, 8)
+    assert ro.takes_lane(mx.concatenate([x] * 32), w16, 8)
+    assert not ro.takes_lane(mx.concatenate([x] * 33), w16, 8)
     assert not ro.takes_lane(x.astype(mx.float32), w16, 8)
     assert not ro.takes_lane(x, w16, 17)
     monkeypatch.setenv("GMLX_ROUTER_ONE", "0")
@@ -205,10 +205,10 @@ def test_the_fused_router_takes_the_lane_form_with_lane_rows(
     g = mods._router_topk(kq, x2, w, 8, True, True, rc16=w16)
     assert mx.array_equal(g[0][1:], ki).item() and _ulps(g[1][1:], ks) == 0
     assert seen == [1, 2]
-    # Past 16 rows or with no lane rows: kq's bits. A block that does not
+    # Past 32 rows or with no lane rows: kq's bits. A block that does not
     # opt in routes as it does without lane rows.
-    x17 = mx.concatenate([x] * 17)
-    for xs, r16 in ((x17, w16), (x, None)):
+    x33 = mx.concatenate([x] * 33)
+    for xs, r16 in ((x33, w16), (x, None)):
         g = mods._router_topk(kq, xs, w, 8, True, True, rc16=r16)
         k = mods._router_topk(kq, xs, w, 8, True, True)
         assert mx.array_equal(g[0], k[0]).item() and _ulps(g[1], k[1]) == 0
@@ -407,9 +407,9 @@ def test_the_flag_read_at_import_keeps_kq_s_form_on_both_blocks():
         assert r.stdout.split("\n")[-2] == want, r.stdout
 
 
-@pytest.mark.parametrize("rows,lane", [(16, True), (17, False)])
-def test_the_blocks_pass_lane_rows_through_16_rows(monkeypatch, rows, lane):
-    """Both blocks take the lane form through 16 rows a call and kq's or
+@pytest.mark.parametrize("rows,lane", [(32, True), (33, False)])
+def test_the_blocks_pass_lane_rows_through_32_rows(monkeypatch, rows, lane):
+    """Both blocks take the lane form through 32 rows a call and kq's or
     the stock router past it."""
     ran = []
     real = ro.router_topk_lane
