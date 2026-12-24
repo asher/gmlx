@@ -69,10 +69,15 @@ def test_head_dim_from_hidden_size():
     assert pd.decayed_for_batch(_batch(m, 2_000_000)) == 2048
 
 
-@pytest.mark.parametrize("version", [(0, 32, 1), (0, 33, 0)])
+@pytest.mark.parametrize("version", [(0, 32, 1), (0, 34, 0)])
 def test_unverified_mlx_keeps_the_dense_model_at_256(monkeypatch, version):
     monkeypatch.setattr(pd, "_mlx_version", lambda: version)
     assert pd.decayed_for_batch(_batch(_model(), 121_856)) == 512
+
+
+def test_mlx_033_keeps_fused_256_chunk(monkeypatch):
+    monkeypatch.setattr(pd, "_mlx_version", lambda: (0, 33, 0))
+    assert pd.decayed_for_batch(_batch(_model(), 121_856)) == 2048
 
 
 def test_gpu_without_nax_keeps_the_dense_model_at_256(monkeypatch):
