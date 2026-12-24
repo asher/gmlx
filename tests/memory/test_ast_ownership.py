@@ -94,12 +94,12 @@ def test_only_memory_ceiling_and_device_read_working_set_key():
 
 
 def test_memory_package_import_is_lazy_and_does_not_import_mlx():
-    """Importing gmlx.memory, kernel, or ceiling must not pull in mlx.core."""
+    """Importing gmlx.memory, kernel, ceiling, or peaks must not pull in mlx.core."""
     repo_root = str(_ROOT.parent)
     code = (
         "import sys; "
         f"sys.path.insert(0, {repo_root!r}); "
-        "import gmlx.memory, gmlx.memory.kernel, gmlx.memory.ceiling; "
+        "import gmlx.memory, gmlx.memory.kernel, gmlx.memory.ceiling, gmlx.memory.peaks; "
         "assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules, "
         "[m for m in sys.modules if m == 'mlx' or m.startswith('mlx.')]; "
         "print('OK')"

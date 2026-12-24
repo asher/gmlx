@@ -700,10 +700,12 @@ class _ChatBuild:
             # burst, ahead of the install's chunk guard. A build that
             # leaves the limit free walks under the hold too: a load that
             # falls back to tracked tables is pinned at its install.
+            from gmlx.memory.peaks import gpu_work_scope
             from gmlx.stream.wired_limit import wired_limit_held
 
             with (wired_limit_held() if guarded or free_limit
-                  else contextlib.nullcontext()):
+                  else contextlib.nullcontext()), gpu_work_scope(
+                      cache_key, "model_load"):
                 self._stock_get(model_path, adapter_path,
                                 model_kind=model_kind)
             if prep is not None:

@@ -779,6 +779,9 @@ def encode_text(pipe: ImagePipeline, prompt: str, *, images=(),
     back without the VAE latents of its images, for a caller that
     releases the encoder first and then calls ``encode_references``."""
     enc = pipe.encoder
+    from gmlx.memory.policy import check_stage
+
+    check_stage(0.0, "image.encode")
     if images:
         refs = references(pipe, images)
         if enc is None:
@@ -1482,6 +1485,16 @@ def sample(pipe: ImagePipeline, cond: Conditioning, *,
         raise RequestRefusal(f"denoise must lie in (0, 1], not {denoise}")
     if init_latents is None and (denoise < 1.0 or mask is not None):
         raise ValueError("denoise below 1 and mask need init_latents")
+    from gmlx.memory.policy import check_stage
+
+    _terms = getattr(plan, "terms", None) or {}
+    _phases = getattr(plan, "phases", None) or {}
+    est_sample = (
+        float(_terms.get("step_peak", 0.0) or _phases.get("denoise", 0.0))
+        if plan is not None
+        else 0.0
+    )
+    check_stage(est_sample, "image.denoise")
 
     if sigmas is None:
         s = image_sigmas(pipe, pipe.defaults.steps if steps is None
@@ -1618,7 +1631,16 @@ def vae_decode(pipe: ImagePipeline, latents, *, tiled: bool | None = None,
         raise RequestRefusal(f"the {pipe.family.title} VAE has no alpha "
                              "channel")
     from .vae import tiling
+    from gmlx.memory.policy import check_stage
 
+    _terms = getattr(plan, "terms", None) or {}
+    _phases = getattr(plan, "phases", None) or {}
+    est_dec = (
+        float(_terms.get("decode_peak", 0.0) or _phases.get("decode", 0.0))
+        if plan is not None
+        else 0.0
+    )
+    check_stage(est_dec, "image.vae_decode")
     tiled, free = _vae_pass(plan, "decode", tiled)
     img = tiling.decode(vae, latents, tiled=tiled, alpha=alpha, free=free)
     return mx.clip(img / 2 + 0.5, 0.0, 1.0)
@@ -1631,7 +1653,16 @@ def vae_encode(pipe: ImagePipeline, image, *, tiled: bool | None = None,
     encode runs as it says."""
     vae = _need_vae(pipe)
     from .vae import tiling
+    from gmlx.memory.policy import check_stage
 
+    _terms = getattr(plan, "terms", None) or {}
+    _phases = getattr(plan, "phases", None) or {}
+    est_enc = (
+        float(_terms.get("init_peak", 0.0) or _phases.get("init", 0.0))
+        if plan is not None
+        else 0.0
+    )
+    check_stage(est_enc, "image.vae_encode")
     tiled, free = _vae_pass(plan, "encode", tiled)
     x = mx.array(image).astype(mx.float32) * 2 - 1
     return tiling.encode(vae, x, tiled=tiled, mode=mode, noise=noise,

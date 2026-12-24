@@ -212,13 +212,10 @@ def outside_ceiling_bytes(ram: int | None, ceiling: float,
 
 
 def governor_headroom_bytes() -> float | None:
-    """What the governor reads at its tick: ``prefill_decay.headroom_bytes``
-    shifted from the full working set down to the governor ceiling, or
-    measured under the wired cap where it applies."""
-    from gmlx.memory.ceiling import margin
-    from gmlx.memory.policy import _headroom_and_ws
+    """Measured headroom under the macOS GPU limit for arena regrow gating."""
+    from gmlx.memory.ceiling import macos_headroom_bytes
 
-    return _headroom_and_ws(margin())[0]
+    return macos_headroom_bytes()
 
 
 def ring_share_bytes(full_bytes: int, held_bytes: int, ring_bytes: int) -> int:

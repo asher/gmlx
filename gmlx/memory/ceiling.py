@@ -128,13 +128,43 @@ def stream_budget_bytes() -> int | None:
     return None if ws is None else stream_budget_for(ws)
 
 
+_SERVER_RESERVE_GB: float = 0.0
+_RESERVE_ENV_WARNED: bool = False
+
+
+def set_server_reserve_gb(gb: float | None) -> float:
+    """Configure optional server.reserve_gb (decimal GB, 0.0 = off)."""
+    global _SERVER_RESERVE_GB
+    val = 0.0 if gb is None else max(0.0, float(gb))
+    _SERVER_RESERVE_GB = val
+    return val
+
+
+def server_reserve_bytes() -> float:
+    """Configured optional server.reserve_gb in bytes (decimal GB, 1e9)."""
+    return max(0.0, _SERVER_RESERVE_GB) * GB
+
+
 def reserve_bytes(mem_size: float) -> float:
-    """Bytes left to the kernel and other processes (GMLX_GOV_RESERVE_GB)."""
-    default = max(2e9, 0.10 * mem_size)
-    try:
-        return float(os.environ.get("GMLX_GOV_RESERVE_GB", str(default / 1e9))) * 1e9
-    except ValueError:
-        return default
+    """Optional RAM reserve in bytes (server.reserve_gb, default 0.0).
+
+    GMLX_GOV_RESERVE_GB still acts as a deprecated override with a one-time
+    warning until removed in cleanup.
+    """
+    global _RESERVE_ENV_WARNED
+    del mem_size
+    raw = os.environ.get("GMLX_GOV_RESERVE_GB")
+    if raw is not None and raw.strip() != "":
+        if not _RESERVE_ENV_WARNED:
+            _RESERVE_ENV_WARNED = True
+            _log.warning(
+                "GMLX_GOV_RESERVE_GB is deprecated; set server.reserve_gb in gmlx.yaml"
+            )
+        try:
+            return max(0.0, float(raw) * GB)
+        except ValueError:
+            return server_reserve_bytes()
+    return server_reserve_bytes()
 
 
 def ceiling_terms(
@@ -190,42 +220,22 @@ _now = time.monotonic
 
 
 def note_live_outside_wired(wired: float, own: float) -> None:
-    """Update the windowed live outside-wired reading under the wired cap."""
-    global _OUTSIDE_LIVE, _WIRED_SEEN, _OWN_PEAK
-    now = _now()
-    peak = own if _OWN_PEAK is None else max(_OWN_PEAK, own)
-    if wired == _WIRED_SEEN:
-        _OWN_PEAK = peak
-    else:
-        _WIRED_SEEN = wired
-        _OWN_PEAK = own
-        _LIVE_READS.append((now, max(0.0, float(wired) - float(peak))))
-    while len(_LIVE_READS) > 1 and _LIVE_READS[1][0] <= now - _LIVE_WINDOW_S:
-        _LIVE_READS.popleft()
-    if _LIVE_READS:
-        _OUTSIDE_LIVE = min(v for _, v in _LIVE_READS)
+    """Retired: outside-wired memory is priced once at startup only."""
+    del wired, own
 
 
 def note_own_held(own: float) -> None:
-    """Raise the tracked own-wired high-water mark since the last kernel count."""
-    global _OWN_PEAK
-    _OWN_PEAK = own if _OWN_PEAK is None else max(_OWN_PEAK, own)
+    """Retired: outside-wired memory is priced once at startup only."""
+    del own
 
 
 def note_own_before_clear() -> None:
-    """Book own wired bytes before clearing MLX's cache under the wired cap."""
-    if not cap_applies():
-        return
-    own = own_wired_bytes()
-    if own is not None:
-        note_own_held(own)
+    """Retired: outside-wired memory is priced once at startup only."""
 
 
 def priced_outside_wired_bytes() -> float:
-    """Higher of the startup outside-wired reading and the live reading."""
-    start = outside_wired_bytes()
-    live = _OUTSIDE_LIVE
-    return start if live is None else max(start, live)
+    """Startup outside-wired reading (scoped to cap_applies() callers)."""
+    return outside_wired_bytes()
 
 
 # ---- wired cap decision -----------------------------------------------------
@@ -848,6 +858,42 @@ def own_wired_bytes() -> float | None:
     except Exception:
         return None
     return active + cache + untracked_weight_bytes() - streamed_tracked_bytes()
+
+
+def macos_headroom_bytes(m: float | None = None) -> float | None:
+    """Measured free room under the macOS GPU limit (or startup wired cap).
+
+    Unlike legacy ``headroom_bytes()``, held tables (``table_hold``) and open
+    build credit are NOT added back as free room: held tables count as in-use
+    memory until Step c actually drops them.
+
+    - ``m=None`` (default): honors ``margin()`` (0 on default limits; tight
+      raised-limit margin or explicit ``GMLX_GOV_MARGIN`` when set) for chunk
+      sizing and reclaim escalation.
+    - ``m=0.0``: true free room under the real macOS GPU limit (used before
+      pausing or failing a request).
+    """
+    import mlx.core as mx
+
+    try:
+        if cap_applies():
+            base = wired_cap_bytes(m=m)
+        else:
+            ws = macos_gpu_limit_bytes()
+            base = None if ws is None else ceiling_bytes(ws, m=m)
+        cache = float(mx.get_cache_memory())
+        active = float(mx.get_active_memory())
+    except Exception:
+        return None
+    if base is None:
+        return None
+    return (
+        base
+        - untracked_weight_bytes()
+        + streamed_tracked_bytes()
+        - active
+        - cache
+    )
 
 
 def headroom_bytes(m: float | None = None) -> float | None:

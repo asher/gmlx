@@ -161,6 +161,40 @@ def _should_decline(gen) -> bool:
         return False
     # Before any pricing: the group is what the stock body takes.
     admit_group(gen)
+    # Starvation prevention: while any request is paused for memory, hold all
+    # new arriving requests (overriding GMLX_ADMIT_DEFER_MAX_S) while
+    # allowing rows resumed from st.paused to enter without non-resumed rows
+    # piggybacking into the same prompt batch.
+    global _DEFERRALS, _LAST_DEFER
+    from gmlx.memory.policy import paused_barrier_holds
+    from gmlx.serve import tick_guard as _tg
+
+    # Solo retry prompt split from a failing multi-row prompt batch always runs
+    # alone, even when paused_count() == 0 or another resumed row is also queued.
+    st_tg = getattr(gen, "_kq_tick_guard", None)
+    solo_uid = getattr(st_tg, "solo_retry_uid", None) if st_tg is not None else None
+    if solo_uid is not None and any(s[0] == solo_uid for s in pending):
+        gen._kq_admit_resumed_only = True
+        gen._kq_admit_barrier_uids = None
+        return False
+
+    cands_uids = _candidate_uids(gen)
+    if paused_barrier_holds(gen, cands_uids):
+        if any(_tg.is_resumed(gen, u) for u in cands_uids):
+            # Admitting resumed rows only: skip projection on blocked new
+            # arrivals so they cannot stall or clear shortfall state.
+            gen._kq_admit_resumed_only = True
+            gen._kq_admit_barrier_uids = None
+            return False
+        else:
+            _LAST_DEFER = "requests paused for memory; holding new arrivals"
+            key = frozenset(cands_uids)
+            if getattr(gen, "_kq_admit_barrier_uids", None) != key:
+                gen._kq_admit_barrier_uids = key
+                _DEFERRALS += 1
+            return True
+    else:
+        gen._kq_admit_barrier_uids = None
     # Nothing to wait for: admitting is the only way to make progress.
     if batch_rows(gen) == 0:
         _price_lone_join(gen)
@@ -261,7 +295,6 @@ def _should_decline(gen) -> bool:
 
     first = any(u not in deferred for u in uids)
     _note_decline(gen, uids, now)
-    global _DEFERRALS, _LAST_DEFER
     from gmlx.stream.table_hold import dropping
 
     if hold:
@@ -401,6 +434,44 @@ def _one_row_next(gen, orig_next, kwargs):
             stash_pending.extend(arrived)
 
 
+def _resumed_only_next(gen, orig_next, kwargs):
+    """Run ``orig_next`` with only resumed rows visible, keeping non-resumed
+    new arrivals stashed behind the paused barrier. If a solo retry prompt is
+    pending, admit only that one row."""
+    from gmlx.serve import tick_guard as _tg
+
+    stash_pending = gen._unprocessed_sequences
+    st = getattr(gen, "_kq_tick_guard", None)
+    solo_uid = getattr(st, "solo_retry_uid", None) if st is not None else None
+    resumed = [s for s in stash_pending if _tg.is_resumed(gen, s[0])]
+    if solo_uid is not None:
+        solo_entries = [s for s in resumed if s[0] == solo_uid]
+        if solo_entries:
+            resumed = solo_entries[:1]
+    resumed_set = {id(s) for s in resumed}
+    held = [s for s in stash_pending if id(s) not in resumed_set]
+    if not resumed:
+        return orig_next(gen, **kwargs)
+    gen._unprocessed_sequences = list(resumed)
+    try:
+        return orig_next(gen, **kwargs)
+    finally:
+        leftover = gen._unprocessed_sequences
+        resumed_ids = {id(s) for s in resumed}
+        ledger = st.ledger if st is not None else {}
+        priority = [
+            s
+            for s in leftover
+            if id(s) in resumed_ids
+            or _tg.is_resumed(gen, s[0])
+            or s[0] in ledger
+        ]
+        priority_ids = {id(s) for s in priority}
+        arrived = [s for s in leftover if id(s) not in priority_ids]
+        stash_pending[:] = priority + held + arrived
+        gen._unprocessed_sequences = stash_pending
+
+
 def install_admit_headroom_gate() -> None:
     """Gate prompt-batch formation on projected memory headroom.
 
@@ -430,7 +501,12 @@ def install_admit_headroom_gate() -> None:
         ceiling = getattr(self, "_kq_admit_ceiling_tick", False)
         if ceiling:
             self._kq_admit_ceiling_tick = False
+        resumed_only = getattr(self, "_kq_admit_resumed_only", False)
+        if resumed_only:
+            self._kq_admit_resumed_only = False
         if not decline:
+            if resumed_only:
+                return _resumed_only_next(self, _orig_next, kwargs)
             if ceiling and len(self._unprocessed_sequences) > 1:
                 return _one_row_next(self, _orig_next, kwargs)
             out = _orig_next(self, **kwargs)

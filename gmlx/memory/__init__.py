@@ -10,7 +10,7 @@ import importlib
 from typing import Any
 
 _SUBMODULES = frozenset(
-    {"kernel", "ceiling", "limits", "owners", "reclaim", "policy", "metrics"}
+    {"kernel", "ceiling", "limits", "owners", "peaks", "reclaim", "policy", "metrics"}
 )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
@@ -34,9 +34,24 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "margin": ("ceiling", "margin"),
     "working_set_bytes": ("ceiling", "working_set_bytes"),
     "macos_gpu_limit_bytes": ("ceiling", "macos_gpu_limit_bytes"),
+    "macos_headroom_bytes": ("ceiling", "macos_headroom_bytes"),
+    "set_server_reserve_gb": ("ceiling", "set_server_reserve_gb"),
+    "server_reserve_bytes": ("ceiling", "server_reserve_bytes"),
     "stream_budget_for": ("ceiling", "stream_budget_for"),
     "stream_budget_bytes": ("ceiling", "stream_budget_bytes"),
     "reserve_bytes": ("ceiling", "reserve_bytes"),
+    # peaks.py
+    "gpu_work_scope": ("peaks", "gpu_work_scope"),
+    "other_work_active": ("peaks", "other_work_active"),
+    "depth_bucket": ("peaks", "depth_bucket"),
+    "attn_path_key": ("peaks", "attn_path_key"),
+    "lookup_peak": ("peaks", "lookup_peak"),
+    "record_peak": ("peaks", "record_peak"),
+    "is_fast_path": ("peaks", "is_fast_path"),
+    "begin_chunk": ("peaks", "begin_chunk"),
+    "end_chunk": ("peaks", "end_chunk"),
+    "choose_chunk_size": ("peaks", "choose_chunk_size"),
+    "forget_model": ("peaks", "forget_model"),
     "ceiling_terms": ("ceiling", "ceiling_terms"),
     "ceiling_bytes": ("ceiling", "ceiling_bytes"),
     "ceiling_in_force": ("ceiling", "ceiling_in_force"),
@@ -197,6 +212,19 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "install_memory_preflight": ("policy", "install_memory_preflight"),
     "PrefillMemoryError": ("policy", "PrefillMemoryError"),
     "check_tool_fit": ("policy", "check_tool_fit"),
+    "check_step": ("policy", "check_step"),
+    "check_stage": ("policy", "check_stage"),
+    "check_run_chunk": ("policy", "check_run_chunk"),
+    "check_cache_copy": ("policy", "check_cache_copy"),
+    "allow_arena_regrow": ("policy", "allow_arena_regrow"),
+    "paused_barrier_holds": ("policy", "paused_barrier_holds"),
+    "follower_admit": ("policy", "follower_admit"),
+    "follower_reclaim": ("policy", "follower_reclaim"),
+    "run_step_a": ("reclaim", "run_step_a"),
+    "run_step_c": ("reclaim", "run_step_c"),
+    "run_step_d": ("reclaim", "run_step_d"),
+    "reclaim_stats": ("reclaim", "reclaim_stats"),
+    "peer_reclaim_stats": ("reclaim", "peer_reclaim_stats"),
 }
 
 

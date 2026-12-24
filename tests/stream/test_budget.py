@@ -340,18 +340,22 @@ def test_ceiling_and_governor_headroom(monkeypatch):
     monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
     monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 0)
     monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: 100.0 * GB)
+    monkeypatch.setattr(mem_ceiling._kernel, "ram_bytes", lambda: 128.0 * GB)
+    monkeypatch.setattr(mem_ceiling, "untracked_weight_bytes", lambda: 0.0)
+    monkeypatch.setattr(mem_ceiling, "streamed_tracked_bytes", lambda: 0.0)
     monkeypatch.setattr(mx, "device_info", lambda: {"memory_size": 128.0 * GB})
-    monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda m=None: 30.0 * GB)
-    # Default macOS wired limit (0% margin): ws binds below RAM minus 10% reserve.
+    monkeypatch.setattr(mx, "get_active_memory", lambda: int(70.0 * GB))
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
+    # Default macOS wired limit (0% margin): ws binds below RAM.
     assert budget.ceiling_bytes() == pytest.approx(100.0 * GB)
     assert budget.governor_headroom_bytes() == pytest.approx(30.0 * GB)
-    # Tight raised limit (5% margin): 0.95 x ws binds below RAM minus 10% reserve.
+    # Tight raised limit (5% margin): 0.95 x ws binds below RAM.
     monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 100000)
     assert budget.ceiling_bytes() == pytest.approx(95.0 * GB)
     assert budget.governor_headroom_bytes() == pytest.approx(25.0 * GB)
-    # In a process under the wired cap, the headroom is measured
-    # under the wired cap: the governor reads it as is.
+    # Under wired cap, headroom is measured under wired_cap_bytes().
     monkeypatch.setattr(mem_ceiling, "_CAP", True)
+    monkeypatch.setattr(mem_ceiling, "wired_cap_bytes", lambda m=None: 100.0 * GB)
     assert budget.governor_headroom_bytes() == pytest.approx(30.0 * GB)
     monkeypatch.setattr(mem_ceiling, "_CAP", False)
     monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: None)

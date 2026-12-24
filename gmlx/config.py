@@ -139,7 +139,7 @@ _TOP_KEYS = frozenset({"server", "profiles", "rules", "models", "aliases",
                        "theme", "themes", "launch", "cluster"})
 _SERVER_KEYS = frozenset({"host", "port", "api_key", "no_auth", "media_urls",
                           "cors_origins", "model_dirs",
-                          "budget_gb", "max_models", "hf_cache", "cache",
+                          "budget_gb", "reserve_gb", "max_models", "hf_cache", "cache",
                           "defaults", "stt", "tts", "embeddings",
                           "embeddings_mmproj", "rerank",
                           "systemone", "menubar", "token_queue_timeout_s", "prefill_step_size",
@@ -1243,6 +1243,9 @@ class ServerCfg:
     port: int = 8080
     model_dirs: list[str] = field(default_factory=list)
     budget_gb: float | None = None
+    # Optional decimal GB (1e9) held back from RAM outside the GPU limit.
+    # Default 0.0 (off); replaces the hardcoded 10% RAM reserve.
+    reserve_gb: float = 0.0
     max_models: int | None = None
     hf_cache: bool = False
     cache: dict = field(default_factory=dict)
@@ -4649,11 +4652,15 @@ def build_config(doc: dict) -> ServerCfg:
     model_dirs = _as_list(md) if not isinstance(md, str) else [md]
     dft = _section_mapping("server.defaults", srv.get("defaults"))
     _warn_unknown_keys("server.defaults", dft, _DEFAULTS_KEYS, strict=True)
+    reserve_gb = _coerce_num("reserve_gb", srv.get("reserve_gb", 0.0), float) or 0.0
+    if reserve_gb < 0 or not math.isfinite(reserve_gb):
+        raise ConfigError(f"server.reserve_gb must be >= 0, got {reserve_gb!r}")
     cfg = ServerCfg(
         host=srv.get("host", "127.0.0.1"),
         port=_coerce_num("port", srv.get("port", 8080), int),
         model_dirs=[str(d) for d in model_dirs],
         budget_gb=_coerce_num("budget_gb", srv.get("budget_gb"), float),
+        reserve_gb=reserve_gb,
         max_models=_coerce_num("max_models", srv.get("max_models"), int),
         hf_cache=bool(srv.get("hf_cache", False)),
         cache=srv_cache,

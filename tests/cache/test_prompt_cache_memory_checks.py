@@ -261,7 +261,10 @@ def test_cold_admissions_evict_the_same_entries_as_an_arrival_check():
         budget = [1 << 40]
         m = _scripted(budget)
         _fill(m, rows)
-        budget[0] = total // 2
+        # Tight enough to require evicting colder entries so the new stores fit
+        # (a store that cannot fit even after emptying the cache skips without
+        # evicting).
+        budget[0] = total
         for n in (12, 40, 24):
             gen = _generator(m)
             prompt = _ids(n, seed=n)

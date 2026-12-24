@@ -45,10 +45,12 @@ def clear_now() -> None:
     clear."""
     global _pending, _clears
     from gmlx.memory.ceiling import note_own_before_clear
+    from gmlx.memory.reclaim import note_cache_cleared
 
     _pending = False
     note_own_before_clear()
     mx.clear_cache()
+    note_cache_cleared()
     _clears += 1
 
 
@@ -79,7 +81,11 @@ def can_defer() -> bool:
                 mem_size = float(metal_value("memory_size"))
             except Exception:
                 mem_size = None
-            if mem_size and unwired <= mem_ceiling.reserve_bytes(mem_size):
+            floor = max(
+                mem_kernel.kernel_floor_bytes(),
+                mem_ceiling.reserve_bytes(mem_size) if mem_size else 0.0,
+            )
+            if floor > 0 and unwired <= floor:
                 return False
         budget = mem_ceiling.working_budget_bytes()
         if budget is None:

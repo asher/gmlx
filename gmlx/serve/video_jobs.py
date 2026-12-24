@@ -782,6 +782,33 @@ def _settle(hold, subject: str) -> None:
         lora_settle(pool, hold._entry, subject)
 
 
+def _video_stage_bytes(served, stage: str) -> float:
+    """Estimated bytes for a served video stage from VideoEntryPlan (or phases)."""
+    plan = getattr(served, "plan", None)
+    if plan is None:
+        return 0.0
+    phases = getattr(plan, "phases", None)
+    if isinstance(phases, dict) and stage in phases:
+        return float(phases.get(stage, 0.0) or 0.0)
+    if stage == "encode":
+        return float(
+            (getattr(plan, "encoder_bytes", 0) or 0)
+            + (getattr(plan, "mmproj_bytes", 0) or 0)
+            + (getattr(plan, "tower_bytes", 0) or 0)
+        )
+    if stage in ("anchors", "decode"):
+        return float(
+            (getattr(plan, "vae_bytes", 0) or 0)
+            + (getattr(plan, "audio_vae_bytes", 0) or 0)
+        )
+    if stage == "denoise":
+        dit = int(getattr(plan, "dit_bytes", 0) or 0) + int(
+            getattr(plan, "lora_term", 0) or 0
+        )
+        return float(dit or (getattr(plan, "footprint", 0) or 0))
+    return float(getattr(plan, "footprint", 0) or 0)
+
+
 def _encode_part(job: Job, store: VideoJobs, hold, text: str, keyframes,
                  todo) -> None:
     """On the video worker: the prompt's encode and the anchors'."""
@@ -797,12 +824,18 @@ def _encode_part(job: Job, store: VideoJobs, hold, text: str, keyframes,
     sizes = [(int(i.shape[1]), int(i.shape[0])) for i in keyframes]
     store.progress(job, phase=ENCODING)
     try:
+        from gmlx.memory.policy import check_stage
+
         _check_encode(hold, served, text, sizes)
+        check_stage(_video_stage_bytes(served, "encode"), "video.encode")
         feats, spans = vs.encode(served, text, keyframes)
     finally:
         _settle(hold, ENCODE)
     job.kept.update(feats=feats, spans=spans, rows=(), anchors=())
     if todo:
+        from gmlx.memory.policy import check_stage
+
+        check_stage(_video_stage_bytes(served, "anchors"), "video.anchors")
         store.progress(job, phase="encoding the anchors")
         job.kept.update(encode_anchors(job, hold, served, todo))
 
@@ -979,6 +1012,9 @@ def _clip_part(job: Job, store: VideoJobs, hold, out: str) -> None:
             store.progress(job, step=(i + 1, n))
 
         # Outside the forward, at the caption's points, the pacer only checks.
+        from gmlx.memory.policy import check_stage
+
+        check_stage(_video_stage_bytes(served, "denoise"), "video.denoise")
         with paced(pace):
             xv, xa = pipeline.generate(
                 served.pipe, feats, frames=s["frames"], width=s["width"],
@@ -989,6 +1025,7 @@ def _clip_part(job: Job, store: VideoJobs, hold, out: str) -> None:
             mx.eval(xv, xa)
         del feats, placed
         store.progress(job, phase="decoding")
+        check_stage(_video_stage_bytes(served, "decode"), "video.decode")
 
         def between(n):
             # The decode's pause point: the stop, and chat's share.

@@ -3093,6 +3093,32 @@ def snapshot_ring_bytes() -> int:
                    for r in list(_RINGS.values()) for s in list(r))
 
 
+def evict_snapshot_rings_bytes(want: int) -> int:
+    """Free at least ``want`` bytes from live decode snapshot rings, oldest
+    first. Thread-safe under ``_RING_LOCK``."""
+    want = int(want)
+    if want <= 0:
+        return 0
+    with _RING_LOCK:
+        held = sorted(((getattr(s, "seq", -1), id(s), r, s)
+                       for r in list(_RINGS.values()) for s in list(r)),
+                      key=lambda e: e[:2])
+        drop: dict = {}
+        freed = 0
+        for _, _, r, s in held:
+            if freed >= want:
+                break
+            drop.setdefault(id(r), (r, set()))[1].add(id(s))
+            freed += getattr(s, "size", 0)
+        for r, ids in drop.values():
+            r[:] = [s for s in r if id(s) not in ids]
+    if drop:
+        _log.info("APC decode ckpt: evicted %d snapshots, %.2f GB, for "
+                  "memory", sum(len(v[1]) for v in drop.values()),
+                  freed / 1e9)
+    return int(freed)
+
+
 def evict_snapshot_rings(fraction: float) -> int:
     """Free ``fraction`` of the bytes the live decode snapshot rings hold,
     oldest snapshot first, for the governor. Returns the bytes freed. A

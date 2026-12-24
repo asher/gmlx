@@ -117,9 +117,9 @@ def test_unified_reclaim_registry_covers_all_cache_families(monkeypatch):
     reclaim._maybe_register_apc(gen)
     assert reclaim._PARTICIPANTS[f"anchors:{id(mgr)}"] == anc_before
 
-    # Byte-targeted adapter on legacy register_cache participants returns int bytes.
+    # Byte-targeted adapter on legacy register_cache participants returns (freed, pending).
     apc_entry = [e for e in reclaim.reclaimables("apc") if e[0] == reclaim._apc_name(mgr)][0]
-    assert apc_entry[3](500) == 500
+    assert apc_entry[3](500) == (500, 0)
 
     # Audio rows registration and eviction.
     class _Model:
@@ -140,7 +140,7 @@ def test_unified_reclaim_registry_covers_all_cache_families(monkeypatch):
     finally:
         table_hold.released(m)
 
-    # Peer snapshots + peer segments registration (normalized int byte return).
+    # Peer snapshots + peer segments registration (normalized (freed, pending) tuple).
     store = types.SimpleNamespace(
         nbytes=lambda: 512,
         pending=lambda owner=reclaim.ANY: 0,
@@ -150,7 +150,7 @@ def test_unified_reclaim_registry_covers_all_cache_families(monkeypatch):
     try:
         p_entries = {k: efn for _n, k, _b, efn in reclaim.reclaimables()}
         assert {"peer_snapshots", "peer_segments"} <= set(p_entries)
-        assert p_entries["peer_snapshots"](200) == 200
+        assert p_entries["peer_snapshots"](200) == (200, 0)
     finally:
         reclaim.set_snapshot_store(None)
 
@@ -203,7 +203,7 @@ def test_policy_and_metrics_readiness_and_shim_parity(monkeypatch):
     monkeypatch.setattr(ceiling, "working_budget_bytes", lambda: 50.0 * GB)
     assert capacity.over_budget(40 * GB) is None
     assert capacity.over_budget(60 * GB) == 50.0 * GB
-    with pytest.raises(RuntimeError, match="model cannot fit at width 1"):
+    with pytest.raises(RuntimeError, match="model weights do not fit"):
         policy.check_boot_table_fit(
             {
                 "overcommit": False,

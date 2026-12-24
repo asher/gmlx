@@ -86,6 +86,7 @@ class Op(IntEnum):
     BYE = 5
     LOAD = 16
     UNLOAD = 17
+    RECLAIM = 18
     CACHE_MAKE = 32
     CACHE_PREPARE = 33
     CACHE_FINALIZE = 34

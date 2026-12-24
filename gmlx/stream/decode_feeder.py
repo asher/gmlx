@@ -1207,6 +1207,33 @@ class DecodeFeeder:
         return max(
             0, self.arena_bytes - self._arena_bytes_at(_PRESSURE_MAX_STEPS))
 
+    def evict_bytes(self, want: int) -> int:
+        """Shrink the arena by the fewest ladder steps needed to free at
+        least ``want`` bytes above the floor. Must run on the owning engine
+        thread because ``_shrink_now`` calls ``_sync_gpu()``."""
+        want = int(want)
+        if want <= 0 or not self._layers:
+            return 0
+        remaining = _PRESSURE_MAX_STEPS - self._pressure_steps
+        if remaining <= 0:
+            return 0
+        cur_bytes = self.arena_bytes
+        take = 1
+        while take < remaining:
+            if cur_bytes - self._arena_bytes_at(self._pressure_steps + take) >= want:
+                break
+            take += 1
+        self._pressure_steps += take
+        self._last_step_poll = self._pressure_polls
+        self._normal_polls = 0
+        freed = self._shrink_now()
+        print(
+            f"[stream] decode arena shrinks {freed / 1e9:.1f} GB for "
+            f"memory reclaim (kept {self.arena_bytes / 1e9:.1f} GB); "
+            "regrows when headroom returns"
+        )
+        return freed
+
     def governor_evict(self, fraction: float) -> int:
         """Shrink the arena by ``fraction`` of what is left above the
         ladder's floor, at least one step, keeping each layer's most
@@ -2136,33 +2163,16 @@ class DecodeFeeder:
             )
 
     def _regrow_headroom_ok(self) -> bool:
-        """Regrow only into memory not wired, the governor's own floor
-        measure: other apps' memory counts, since the kernel compresses
-        or swaps it. The arena's expert reads fill the file-backed
-        queue, so a free-pages-only test never passes on a streaming
-        model and a shrink would be permanent. The step must leave the
-        loader's floor and the governor's kernel floor behind it, so a
-        regrow cannot trip the floor that shrank the arena."""
+        """Ask gmlx.memory.policy whether arena regrow fits host and GPU room."""
         need = self._arena_bytes_at(self._pressure_steps - 1) - self.arena_bytes
         try:
-            from gmlx.stream.budget import _ram_floor_bytes
-            from gmlx.stream.budget import kernel_floor_bytes, unwired_ram_bytes
+            from gmlx.memory.policy import allow_arena_regrow
 
-            avail = unwired_ram_bytes()
+            return allow_arena_regrow(
+                int(need), int(self._room_bytes), room_ok_fn=self._governor_room_ok
+            )
         except Exception:
             return True
-        if avail is None:
-            return True
-        ram = None
-        try:
-            from gmlx.device import metal_value
-
-            ram = int(metal_value("memory_size"))
-        except Exception:  # noqa: S110 - no device info; the floor prices from avail
-            pass
-        if avail < need + _ram_floor_bytes(ram or avail) + kernel_floor_bytes():
-            return False
-        return self._governor_room_ok(need)
 
     def _governor_room_ok(self, need: int) -> bool:
         """Regrow only while the governor keeps half the KV room after

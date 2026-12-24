@@ -400,6 +400,55 @@ class Hop(SegmentRef):
     def queue_free(self, handle: int) -> None:
         self.link.queue_free(handle)
 
+    def reclaim(self, want_bytes: int, stages, *, reason: str = "") -> dict:
+        """Ask this follower to reclaim ``want_bytes`` via ``stages`` (subset
+        of ``['c', 'd']``) after the coordinator has shrunk the chunk.
+
+        If the peer does not advertise ``reclaim`` in its post-AUTH node
+        fields or answers ``E_PROTO``, returns zero freed without dropping
+        the link so mixed-version skew falls back cleanly.
+        """
+        from gmlx.memory import reclaim as _mem_reclaim
+
+        want = max(0, int(want_bytes))
+        stage_list = [s for s in stages if s in ("c", "d")]
+        if want <= 0 or not stage_list:
+            return {"freed_bytes": 0, "pending_bytes": 0, "supported": True}
+        remote = getattr(self.link, "remote", None) or {}
+        if remote.get("reclaim") is not True:
+            return {"freed_bytes": 0, "pending_bytes": 0, "supported": False}
+        remote_ram = remote.get("ram")
+        if (
+            isinstance(remote_ram, int)
+            and not isinstance(remote_ram, bool)
+            and remote_ram > 0
+        ):
+            want = min(want, remote_ram)
+        meta = {"want_bytes": want, "stages": stage_list, "reason": str(reason)}
+        try:
+            reply_meta = (
+                self.link.request(Op.RECLAIM, model=self.model_id, meta=meta).meta
+                or {}
+            )
+        except ClusterRemoteError as e:
+            if e.status == Status.E_PROTO:
+                return {"freed_bytes": 0, "pending_bytes": 0, "supported": False}
+            _mem_reclaim.note_peer_reclaim_request(0, failed=True)
+            return {"freed_bytes": 0, "pending_bytes": 0, "failed": True}
+        except ClusterLinkError:
+            _mem_reclaim.note_peer_reclaim_request(0, failed=True)
+            return {"freed_bytes": 0, "pending_bytes": 0, "failed": True}
+        self._note_memory(reply_meta)
+        freed = int(reply_meta.get("freed_bytes", 0) or 0)
+        pending = int(reply_meta.get("pending_bytes", 0) or 0)
+        _mem_reclaim.note_peer_reclaim_request(freed + pending)
+        return {
+            "freed_bytes": freed,
+            "pending_bytes": pending,
+            "supported": True,
+            **reply_meta,
+        }
+
     # The forward.
 
     def run(self, h, carry: dict, cache, *, carry_roles=(), phase: str | None = None,

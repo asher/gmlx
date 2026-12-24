@@ -2952,6 +2952,8 @@ def _make_reload_fn(path, a=None):
                     raise
                 off = routes.missing_extras()
             register_resolved_models(cfg)        # warm entries persist (keyed by path)
+            from gmlx.memory.ceiling import set_server_reserve_gb
+            set_server_reserve_gb(getattr(cfg, "reserve_gb", 0.0))
             cluster_on = serve_cluster.recheck()
             if a is not None:
                 routes.install_service_routes(cfg)
@@ -3072,7 +3074,7 @@ def _dump_cfg_yaml(cfg: ServerCfg) -> str:
     d = dataclasses.asdict(cfg)
     server = {k: d.pop(k) for k in
               ("host", "port", "api_key", "no_auth", "media_urls", "cors_origins",
-               "model_dirs", "budget_gb",
+               "model_dirs", "budget_gb", "reserve_gb",
                "max_models", "hf_cache", "menubar", "token_queue_timeout_s",
                "prefill_step_size", "dtype",
                "decode_prefill_ratio", "prefill_tick_ms",
@@ -3456,9 +3458,12 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     # model_dirs, an hf: ref or a $VAR path resolves only there. A model
     # added later maps its table tracked unless the start decided the cap.
     from gmlx.config import table_env
+    from gmlx.memory.ceiling import apply_cache_limit, set_server_reserve_gb
 
     from .capacity import decide_cap
 
+    # Apply optional server.reserve_gb before decide_cap installs the wired cap.
+    set_server_reserve_gb(getattr(cfg, "reserve_gb", 0.0))
     # Each under its own tables key.
     decide_cap([(rm.path, rm.stream, table_env(rm))
                 for rm in serving.resolved_models().values()],
@@ -3466,7 +3471,6 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     # MLX buffer-cache limit: explicit env/config wins, else the auto policy
     # bounds the cache when the biggest configured model leaves little slack
     # (deep-context safety; see server_memory).
-    from gmlx.memory.ceiling import apply_cache_limit
     apply_cache_limit(cfg)
     from .cb_phase import (FINE, STREAMED_DECODE, STREAMED_PREFILL, beside_top_caps,
                            decode_caps, install_cb_phase_flips)

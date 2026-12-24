@@ -43,8 +43,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `POST /v1/adapters/reload` reloads changed LoRA adapters and control vectors
   in place on a resident model without reloading base weights.
 - `/v1/metrics` now reports `server.memory` (ceiling, machine VM counters,
-  per-owner memory inventory, table cache bytes, and active MLX limits) and
-  kernel floor action metrics under `server.governor`.
+  per-owner memory inventory, table cache bytes, active MLX limits, peak
+  measurement stats, reclaim counters, paused request stats, and peer reclaim
+  stats) and kernel floor action metrics under `server.governor`.
+- `server.reserve_gb` lets `gmlx serve` hold back an optional amount of RAM
+  in GB outside the GPU limit (off by default, replacing the fixed 10% RAM
+  reserve).
 - `/v1/chat/completions` and `/v1/completions` now support non-streaming
   multi-sample rollouts (`n > 1`) with per-choice seeding and prefix-cache
   staging, `return_sampled_logprobs` for exact active-sampler logprobs, and
@@ -67,6 +71,14 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Speculative decoding avoids DFlash 2 Metal shader recompiles on shorter tail
   blocks and removes per-step host syncs in the Gemma 4 assistant drafter.
 - Add `qwen4-35b-a3b` (paired with `unsloth`'s Q8_0 DFlash 2 drafter) to the `gmlx pull` catalog, replacing `qwen3.6-35b-a3b` and `ornith-1.5-35b-a3b`.
+- Memory handling now acts on measured room under the macOS GPU limit instead
+  of refusing or stopping prompts on estimates: short memory reclaims cheap
+  caches first, shrinks chunks, drops non-pinned tables and idle peer segments
+  before local prompt caches, pauses newest replayable requests with SSE
+  keepalives, and fails a request only when it runs alone at the smallest
+  chunk.
+- Experimental cluster mode coordinates remote memory reclaim across paired
+  Macs without breaking mixed-version skew links.
 
 ### Fixed
 

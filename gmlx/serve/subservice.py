@@ -79,12 +79,14 @@ class SingleWorker:
         return self._executor
 
     def submit(self, fn, /, *args, **kwargs) -> concurrent.futures.Future:
-        if self._scope is None:
-            return self._queue(fn, *args, **kwargs)
-
         def scoped():
-            with self._scope():
-                return fn(*args, **kwargs)
+            from gmlx.memory import peaks as _peaks
+
+            with _peaks.gpu_work_scope(self, self._prefix):
+                if self._scope is None:
+                    return fn(*args, **kwargs)
+                with self._scope():
+                    return fn(*args, **kwargs)
 
         return self._queue(scoped)
 

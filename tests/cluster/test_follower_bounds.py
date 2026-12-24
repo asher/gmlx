@@ -1041,25 +1041,27 @@ def test_re_load_validates_msa_and_settings_and_cleans_stopped_entries(follower,
         link2.bye()
 
 
-# M11: Stateless FORWARD (handle=0) and zero-growth FORWARD bound prefill transients.
+# Unmeasured prefill transient estimates do not refuse FORWARD on the follower.
 
-def test_stateless_and_zero_growth_forward_enforce_transient_bounds(follower, monkeypatch):
+def test_stateless_and_zero_growth_forward_do_not_refuse_on_transient_estimate(
+    follower, monkeypatch
+):
     from gmlx.gen import prefill_decay as pd
 
     f = follower
     mid, host, h = _cache(f, kv=0, tokens=4, headroom=1024)
     width = host.dims[0]
-    # Zero-growth sliding-window rates: _grow_for == 0, yet 64-token score transient > 1024.
+    # Zero-growth sliding-window rates: _grow_for == 0; transient estimate alone never refuses.
     host.spec.kv_rates = ((4, 64.0),)
     big = P.Tensor.from_mx(mx.zeros((1, 64, width), mx.float16), P.ROLE_HIDDEN)
-    e = _refused(f.link, Op.FORWARD, model=mid, handle=h, tensors=[big])
-    assert e.status == Status.E_NO_ROOM and "FORWARD" in e.message
+    rep = f.link.request(Op.FORWARD, model=mid, handle=h, tensors=[big])
+    assert rep.status == Status.OK
 
-    # Stateless FORWARD (handle=0) also checks transient bounds.
-    e0 = _refused(f.link, Op.FORWARD, model=mid, handle=0, tensors=[big])
-    assert e0.status == Status.E_NO_ROOM and "FORWARD" in e0.message
+    # Stateless FORWARD (handle=0) also runs without an estimate refusal.
+    rep0 = f.link.request(Op.FORWARD, model=mid, handle=0, tensors=[big])
+    assert rep0.status == Status.OK
 
-    # Fused batch profile multiplies fused_mask_bytes by cols * (depth + cols).
+    # _forward_transient helper still computes fused mask estimate for diagnostics.
     fused_prof = pd.ScoreTransientProfile(
         heads=4, bytes_per_elem=2, fused_min_step=9, fused_mask_bytes=5,
     )
@@ -1070,11 +1072,11 @@ def test_stateless_and_zero_growth_forward_enforce_transient_bounds(follower, mo
     want_mask = 5 * 32 * (depth + 32)
     assert host._forward_transient(h_batch, held) == max(int(h_batch.nbytes), want_mask)
     host.headroom = lambda: want_mask - 1
-    e_fused = _refused(
-        f.link, Op.FORWARD, model=mid, handle=h,
+    rep_fused = f.link.request(
+        Op.FORWARD, model=mid, handle=h,
         tensors=[P.Tensor.from_mx(mx.zeros((1, 32, width), mx.float16), P.ROLE_HIDDEN)],
     )
-    assert e_fused.status == Status.E_NO_ROOM and "FORWARD" in e_fused.message
+    assert rep_fused.status == Status.OK
 
 
 # M12: 1-row RowBatchCache snapshot clone and empty BatchKVCache extract succeed.

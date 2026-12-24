@@ -8,7 +8,9 @@ import sys
 from . import ceiling as _ceiling
 from . import limits as _limits
 from . import owners as _owners
+from . import peaks as _peaks
 from . import policy as _policy
+from . import reclaim as _reclaim
 
 _log = logging.getLogger(__name__)
 
@@ -20,6 +22,9 @@ def governor_stats() -> dict:
 
 def readiness_pressure() -> bool:
     """Whether memory pressure makes the server not ready."""
+    active, _stage = _policy.readiness_pressure()
+    if active:
+        return True
     return governor_stats().get("band") in ("orange", "red")
 
 
@@ -62,10 +67,34 @@ def memory_view(failed=None) -> dict:
     def limits_now() -> None:
         out["limits"] = _limits.limits_snapshot()
 
+    def pressure() -> None:
+        active, stage = _policy.readiness_pressure()
+        out["pressure_active"] = bool(active)
+        out["pressure_stage"] = str(stage)
+
+    def peaks_now() -> None:
+        out["peaks"] = _peaks.stats()
+
+    def reclaim_now() -> None:
+        out["reclaim"] = _reclaim.reclaim_stats()
+
+    def paused_now() -> None:
+        from gmlx.serve import tick_guard as _tg
+
+        out["paused"] = _tg.paused_stats()
+
+    def peer_reclaim_now() -> None:
+        out["peer_reclaim"] = _reclaim.peer_reclaim_stats()
+
     part("memory.ceiling", ceiling)
     part("memory.machine", machine)
     part("memory.owners", owners)
     part("memory.own_wired_planned", planned)
     part("memory.table_cache", table)
     part("memory.limits", limits_now)
+    part("memory.pressure", pressure)
+    part("memory.peaks", peaks_now)
+    part("memory.reclaim", reclaim_now)
+    part("memory.paused", paused_now)
+    part("memory.peer_reclaim", peer_reclaim_now)
     return out

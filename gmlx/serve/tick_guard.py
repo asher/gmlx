@@ -39,9 +39,14 @@ disables.
 
 from __future__ import annotations
 
+import collections
 import gc
+import itertools
 import logging
 import os
+import threading
+import time
+import weakref
 
 import mlx.core as mx
 
@@ -208,6 +213,166 @@ def on_row_failed(fn) -> None:
     _row_failed_callbacks.append(fn)
 
 
+_ADMIT_SEQ = itertools.count(1)
+_PAUSED_LOCK = threading.Lock()
+# gen_id -> (weakref.ref(gen) | None, set[uid])
+_PAUSED_BY_GEN: dict[int, tuple[weakref.ref | None, set]] = {}
+_PAUSED_STATS: dict[str, float | int] = {
+    "current": 0,
+    "paused_total": 0,
+    "resumed_total": 0,
+    "skipped_speech_total": 0,
+    "wait_seconds_total": 0.0,
+    "wait_seconds_max": 0.0,
+}
+
+
+def _prune_dead_paused_locked() -> None:
+    dead = [
+        gid
+        for gid, (ref, uids) in _PAUSED_BY_GEN.items()
+        if not uids or (ref is not None and ref() is None)
+    ]
+    for gid in dead:
+        _PAUSED_BY_GEN.pop(gid, None)
+
+
+def _live_paused_count_locked() -> int:
+    _prune_dead_paused_locked()
+    return sum(len(uids) for _ref, uids in _PAUSED_BY_GEN.values())
+
+
+def _pause_mark(gen, uid, *, count_pause: bool = True) -> None:
+    gid = id(gen)
+    # Use a plain weakref with no GC callback so garbage collection never
+    # acquires _PAUSED_LOCK or mutates _PAUSED_BY_GEN re-entrantly; dead
+    # engines are pruned on every normal call via _prune_dead_paused_locked().
+    try:
+        ref: weakref.ref | None = weakref.ref(gen)
+        ref_is_gen = True
+    except TypeError:
+        st_obj = getattr(gen, "_kq_tick_guard", None)
+        ref = weakref.ref(st_obj) if st_obj is not None else None
+        ref_is_gen = False
+    with _PAUSED_LOCK:
+        _prune_dead_paused_locked()
+        slot = _PAUSED_BY_GEN.get(gid)
+        same = (
+            slot is not None
+            and (
+                slot[0] is None
+                or (slot[0]() is gen if ref_is_gen else slot[0]() is getattr(gen, "_kq_tick_guard", None))
+            )
+        )
+        if not same:
+            _PAUSED_BY_GEN[gid] = (ref, {uid})
+        else:
+            assert slot is not None
+            slot[1].add(uid)
+        _PAUSED_STATS["current"] = _live_paused_count_locked()
+        if count_pause:
+            _PAUSED_STATS["paused_total"] += 1
+
+
+def _pause_unmark(gen, uid) -> None:
+    gid = id(gen)
+    with _PAUSED_LOCK:
+        slot = _PAUSED_BY_GEN.get(gid)
+        if slot is not None:
+            slot[1].discard(uid)
+            if not slot[1]:
+                _PAUSED_BY_GEN.pop(gid, None)
+        _PAUSED_STATS["current"] = _live_paused_count_locked()
+
+
+def forget_engine(gen) -> None:
+    """Drop all paused tracking for an engine that closed or was collected."""
+    if gen is None:
+        return
+    gid = id(gen)
+    with _PAUSED_LOCK:
+        _PAUSED_BY_GEN.pop(gid, None)
+        _PAUSED_STATS["current"] = _live_paused_count_locked()
+
+
+def is_paused(uid, gen=None) -> bool:
+    """Whether ``uid`` is currently parked in the paused queue.
+
+    When ``gen`` is given, checks only that engine's paused set so uids on
+    different models never collide.
+    """
+    with _PAUSED_LOCK:
+        _prune_dead_paused_locked()
+        if gen is not None:
+            slot = _PAUSED_BY_GEN.get(id(gen))
+            st_obj = getattr(gen, "_kq_tick_guard", None)
+            if slot is None:
+                return False
+            ref = slot[0]
+            target = None if ref is None else ref()
+            return bool(
+                (ref is None or target is gen or (st_obj is not None and target is st_obj))
+                and uid in slot[1]
+            )
+        return any(uid in uids for _ref, uids in _PAUSED_BY_GEN.values())
+
+
+def paused_count(gen=None) -> int:
+    """Number of live requests currently paused (for ``gen`` or all engines)."""
+    with _PAUSED_LOCK:
+        _prune_dead_paused_locked()
+        if gen is not None:
+            slot = _PAUSED_BY_GEN.get(id(gen))
+            st_obj = getattr(gen, "_kq_tick_guard", None)
+            if slot is None:
+                return 0
+            ref = slot[0]
+            target = None if ref is None else ref()
+            if ref is not None and target is not gen and (st_obj is None or target is not st_obj):
+                return 0
+            return len(slot[1])
+        return sum(len(uids) for _ref, uids in _PAUSED_BY_GEN.values())
+
+
+def paused_stats() -> dict[str, float | int]:
+    """Snapshot of pause/resume counters for /v1/metrics."""
+    with _PAUSED_LOCK:
+        cur = _live_paused_count_locked()
+        _PAUSED_STATS["current"] = cur
+        return {
+            "current": cur,
+            "paused_total": int(_PAUSED_STATS["paused_total"]),
+            "resumed_total": int(_PAUSED_STATS["resumed_total"]),
+            "skipped_speech_total": int(_PAUSED_STATS["skipped_speech_total"]),
+            "wait_seconds_total": float(_PAUSED_STATS["wait_seconds_total"]),
+            "wait_seconds_max": float(_PAUSED_STATS["wait_seconds_max"]),
+        }
+
+
+def reset_paused_stats() -> None:
+    """Reset process-wide pause tracking (tests only)."""
+    with _PAUSED_LOCK:
+        _PAUSED_BY_GEN.clear()
+        _PAUSED_STATS["current"] = 0
+        _PAUSED_STATS["paused_total"] = 0
+        _PAUSED_STATS["resumed_total"] = 0
+        _PAUSED_STATS["skipped_speech_total"] = 0
+        _PAUSED_STATS["wait_seconds_total"] = 0.0
+        _PAUSED_STATS["wait_seconds_max"] = 0.0
+
+
+def has_paused(gen) -> bool:
+    """Whether ``gen`` has rows waiting in its paused queue."""
+    st = getattr(gen, "_kq_tick_guard", None)
+    return bool(st is not None and st.paused)
+
+
+def is_resumed(gen, uid) -> bool:
+    """Whether ``uid`` was resumed from ``st.paused`` and may pass the paused barrier."""
+    st = getattr(gen, "_kq_tick_guard", None)
+    return bool(st is not None and uid in st.resumed_uids)
+
+
 def forget(gen, uid) -> None:
     """Drop ``uid``'s ledger entry: the request ended without a finish
     response, so no requeue may bring it back."""
@@ -216,7 +381,19 @@ def forget(gen, uid) -> None:
         return
     st.ledger.pop(uid, None)
     st.rebuilt.discard(uid)
+    st.resumed_uids.discard(uid)
+    st.resumed_reserved_bytes.pop(uid, None)
+    if st.solo_retry_uid == uid:
+        st.solo_retry_uid = None
+    st.prefill_split_strikes.pop(uid, None)
+    st.speech_skipped_uids.discard(uid)
     st.prefill_step_caps.pop(uid, None)
+    st.prefill_peer_reclaim_stage.pop(uid, None)
+    if st.paused:
+        kept = collections.deque(p for p in st.paused if p[0] != uid)
+        if len(kept) != len(st.paused):
+            st.paused = kept
+            _pause_unmark(gen, uid)
     _set_model_step_cap(gen, uid, None)
 
 
@@ -228,7 +405,7 @@ def drop_prompt_batch(gen) -> None:
 
 class _Row:
     __slots__ = ("prompt_ids", "max_tokens", "kwargs", "lp", "tc",
-                 "committed")
+                 "committed", "admitted_seq")
 
     def __init__(self, prompt_ids, max_tokens, kwargs, lp, tc):
         self.prompt_ids = list(prompt_ids)
@@ -237,6 +414,7 @@ class _Row:
         self.lp = lp
         self.tc = tc
         self.committed: list = []
+        self.admitted_seq = next(_ADMIT_SEQ)
 
 
 class _TickState:
@@ -249,6 +427,19 @@ class _TickState:
         self.ticks = 0
         self.injected: set = set()
         self.prefill_step_caps: dict = {}
+        self.prefill_peer_reclaim_stage: dict = {}
+        # FIFO queue of paused rows: (uid, entry_tuple, paused_at, est_kv_bytes)
+        self.paused: collections.deque = collections.deque()
+        # Uids popped from paused and waiting at head of _unprocessed_sequences
+        self.resumed_uids: set = set()
+        # Estimated bytes committed to resumed rows that have not finished prefill yet
+        self.resumed_reserved_bytes: dict = {}
+        # Uid of a solo prompt split from a failing multi-row prompt batch
+        self.solo_retry_uid = None
+        # Count of multi-row prefill splits per uid (bounds retries)
+        self.prefill_split_strikes: dict = {}
+        # Speaking uids already counted in skipped_speech_total
+        self.speech_skipped_uids: set = set()
 
 
 _INJECT_FIRED: set = set()
@@ -574,7 +765,19 @@ def _fail_row_permanently(gen, st: _TickState, uid, err: str, *,
                 # one, so the strike still sheds this row.
                 swept = [u for u in _drop_decode_batch(gen) if u != uid]
     row = st.ledger.pop(uid, None)
+    st.resumed_uids.discard(uid)
+    st.resumed_reserved_bytes.pop(uid, None)
+    if st.solo_retry_uid == uid:
+        st.solo_retry_uid = None
+    st.prefill_split_strikes.pop(uid, None)
+    st.speech_skipped_uids.discard(uid)
     st.prefill_step_caps.pop(uid, None)
+    st.prefill_peer_reclaim_stage.pop(uid, None)
+    if st.paused:
+        kept = collections.deque(p for p in st.paused if p[0] != uid)
+        if len(kept) != len(st.paused):
+            st.paused = kept
+            _pause_unmark(gen, uid)
     _set_model_step_cap(gen, uid, None)
     _requeue_rows(gen, st, swept)
     # A spoken reply's record closes on every path that ends its row.
@@ -605,6 +808,249 @@ def _resumed_processors(lp, committed):
         return lp
     return [p.resumed(committed) if hasattr(p, "resumed") else p
             for p in lp]
+
+
+def can_pause(gen, st: _TickState, uid, *, count_skip: bool = False) -> bool:
+    """Pure read-only pre-removal check: whether ``uid`` can be paused and
+    replayed cleanly without failing it. Skips speech rows, rows in a
+    thinking-budget close, and rows with ``inputs_embeds`` lacking a text
+    embedder."""
+    row = st.ledger.get(uid)
+    if row is None:
+        return False
+    if speaks(gen, uid):
+        if count_skip and uid not in st.speech_skipped_uids:
+            st.speech_skipped_uids.add(uid)
+            with _PAUSED_LOCK:
+                _PAUSED_STATS["skipped_speech_total"] += 1
+        return False
+    if mid_close(row):
+        return False
+    if (
+        row.committed
+        and row.kwargs
+        and row.kwargs.get("inputs_embeds") is not None
+        and getattr(gen, "_kq_embed_text", None) is None
+    ):
+        return False
+    return True
+
+
+def _build_pause_entry(gen, st: _TickState, uid):
+    """Build ``(uid, replay_ids, remaining, kwargs, lp, tc)`` for ``uid``,
+    or None if the row already completed its token budget. Raises ValueError
+    if the row is speaking or otherwise cannot replay cleanly."""
+    row = st.ledger.get(uid)
+    if row is None:
+        return None
+    if speaks(gen, uid):
+        raise ValueError(f"row {uid} is producing speech and cannot replay")
+    if mid_close(row):
+        raise ValueError(f"row {uid} is closing its thinking budget and cannot replay")
+    remaining = None
+    if isinstance(row.max_tokens, int):
+        remaining = max(row.max_tokens - len(row.committed), 0)
+        if remaining == 0:
+            st.ledger.pop(uid, None)
+            st.prefill_step_caps.pop(uid, None)
+            _set_model_step_cap(gen, uid, None)
+            return None
+    kwargs = _replay_kwargs(gen, uid, row)
+    rewind = getattr(row.tc, "rewind", None)
+    if rewind is not None:
+        try:
+            rewind(list(row.committed))
+        except Exception:
+            _log.warning("[tick-guard] row %s: criteria rewind failed",
+                         uid, exc_info=True)
+    return (
+        uid,
+        row.prompt_ids + row.committed,
+        remaining,
+        kwargs,
+        _resumed_processors(row.lp, row.committed),
+        row.tc,
+    )
+
+
+def pick_newest_pauseable(gen, st: _TickState, *, count_skip: bool = False):
+    """Select the newest pauseable live decode row (max ``admitted_seq``),
+    skipping speaking and unreplayable rows cleanly."""
+    candidates = []
+    for uid, _ntok in _live_decode_rows(gen):
+        if not can_pause(gen, st, uid, count_skip=count_skip):
+            continue
+        row = st.ledger[uid]
+        candidates.append((row.admitted_seq, uid))
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    return candidates[0][1]
+
+
+def _estimate_live_kv(gen) -> float:
+    try:
+        from gmlx.memory.policy import live_cache_bytes
+
+        return max(0.0, float(live_cache_bytes(gen) or 0.0))
+    except Exception:
+        return 0.0
+
+
+def pause_newest(gen, est_kv_bytes: float = 0.0):
+    """Pause the newest pauseable decode row into ``st.paused`` without
+    marking ``st.rebuilt``. Returns the paused uid or None if no pauseable
+    row exists."""
+    st = _state(gen)
+    victim = pick_newest_pauseable(gen, st, count_skip=True)
+    if victim is None:
+        return None
+    est_kv = max(0.0, float(est_kv_bytes))
+    live_before = 0.0
+    victim_share = 0.0
+    if est_kv <= 0.0:
+        live_before = _estimate_live_kv(gen)
+        if live_before > 0.0:
+            rows_info = _live_decode_rows(gen)
+            total_toks = sum(max(1, int(nt)) for _u, nt in rows_info)
+            vic_toks = next(
+                (max(1, int(nt)) for u, nt in rows_info if u == victim), 0
+            )
+            if total_toks > 0 and vic_toks > 0:
+                victim_share = live_before * (float(vic_toks) / float(total_toks))
+    removed, swept = _take_out_or_drop(gen, st, victim, keep_out=False)
+    if removed is _DROPPED:
+        # _drop_engine already dropped and requeued the batch; victim was not paused.
+        return None
+    if removed is _STAYS:
+        return None
+    if est_kv <= 0.0:
+        if swept:
+            # Whole decode batch was dropped: use victim's token share instead
+            # of attributing all swept rows' KV bytes to victim.
+            est_kv = victim_share
+        else:
+            live_after = _estimate_live_kv(gen)
+            measured_drop = max(0.0, live_before - live_after)
+            est_kv = measured_drop if measured_drop > 0.0 else victim_share
+    if swept:
+        _requeue(gen, st, swept, mark_rebuilt=False)
+    # Defer _build_pause_entry until resume time so a mid-tick pause during
+    # prefill still sees any token or finish_reason harvested at tick end.
+    st.resumed_uids.discard(victim)
+    st.resumed_reserved_bytes.pop(victim, None)
+    if st.solo_retry_uid == victim:
+        st.solo_retry_uid = None
+    now = time.monotonic()
+    st.paused.append((victim, None, now, est_kv))
+    _pause_mark(gen, victim, count_pause=True)
+    row = st.ledger.get(victim)
+    if row is not None:
+        _log.warning(
+            "[tick-guard] row %s paused for memory: will replay %d prompt + "
+            "%d delivered tokens when room returns",
+            victim,
+            len(row.prompt_ids),
+            len(row.committed),
+        )
+    return victim
+
+
+def maybe_resume_paused(
+    gen,
+    room_bytes: float | None,
+    next_step_need: float = 0.0,
+    *,
+    reclaim_solo_fn=None,
+) -> int:
+    """Resume oldest paused rows (FIFO) when room fits or when nothing else
+    is running (solo anti-deadlock rule). Returns number of rows resumed."""
+    st = getattr(gen, "_kq_tick_guard", None)
+    if st is None or not st.paused:
+        return 0
+    gb = getattr(gen, "_generation_batch", None)
+    pb = getattr(gen, "_prompt_batch", None)
+    unproc = getattr(gen, "_unprocessed_sequences", ())
+    gb_uids = set(getattr(gb, "uids", ()) or ()) if gb is not None else set()
+    pb_uids = set(getattr(pb, "uids", ()) or ()) if pb is not None else set()
+    unproc_uids = {s[0] for s in unproc}
+    # Prune reservations for rows that already finished prefill (entered decode)
+    # or left the engine altogether.
+    for u in list(st.resumed_reserved_bytes):
+        if u in gb_uids or u not in st.ledger or (u not in unproc_uids and u not in pb_uids):
+            st.resumed_reserved_bytes.pop(u, None)
+    if st.solo_retry_uid is not None:
+        if (
+            st.solo_retry_uid in gb_uids
+            or st.solo_retry_uid not in st.ledger
+            or (st.solo_retry_uid not in unproc_uids and st.solo_retry_uid not in pb_uids)
+        ):
+            st.solo_retry_uid = None
+        else:
+            # Wait for the solo retry prompt to finish prefill before resuming
+            # another paused prompt behind it.
+            return 0
+    # Ignore non-resumed arrivals blocked behind the paused barrier so they
+    # cannot deadlock the oldest paused row when all other work has finished.
+    resumed_pending = any(s[0] in st.resumed_uids for s in unproc)
+    solo_idle = (
+        (gb is None or len(gb) == 0)
+        and pb is None
+        and not resumed_pending
+    )
+    reserved_in_flight = sum(st.resumed_reserved_bytes.values())
+    eff_room = (
+        None if room_bytes is None else float(room_bytes) - reserved_in_flight
+    )
+    resumed = 0
+    now = time.monotonic()
+    while st.paused:
+        uid, entry, paused_at, est_kv = st.paused[0]
+        if uid not in st.ledger:
+            st.paused.popleft()
+            _pause_unmark(gen, uid)
+            continue
+        need = max(0.0, float(est_kv)) + max(0.0, float(next_step_need))
+        short = eff_room is None or eff_room < need
+        if short:
+            if solo_idle and resumed == 0:
+                if reclaim_solo_fn is not None:
+                    try:
+                        reclaim_solo_fn(need)
+                    except Exception:
+                        _log.debug("[tick-guard] solo paused reclaim failed",
+                                   exc_info=True)
+            else:
+                break
+        st.paused.popleft()
+        if entry is None:
+            try:
+                entry = _build_pause_entry(gen, st, uid)
+            except Exception as e:
+                _log.error("[tick-guard] paused row %s cannot build replay: %s",
+                           uid, e)
+                _pause_unmark(gen, uid)
+                _fail_row_permanently(gen, st, uid, f"replay unsupported: {e}",
+                                      remove=False)
+                continue
+            if entry is None:
+                _pause_unmark(gen, uid)
+                continue
+        st.resumed_uids.add(uid)
+        st.resumed_reserved_bytes[uid] = max(0.0, float(est_kv))
+        gen._unprocessed_sequences.insert(0, entry)
+        wait_s = max(0.0, now - paused_at)
+        _pause_unmark(gen, uid)
+        with _PAUSED_LOCK:
+            _PAUSED_STATS["resumed_total"] += 1
+            _PAUSED_STATS["wait_seconds_total"] += wait_s
+            if wait_s > _PAUSED_STATS["wait_seconds_max"]:
+                _PAUSED_STATS["wait_seconds_max"] = wait_s
+        resumed += 1
+        # Resume one paused row per tick so live room is re-measured before
+        # bringing back the next paused row.
+        break
+    return resumed
 
 
 def _requeue(gen, st: _TickState, uids, *, mark_rebuilt: bool = True) -> list:
@@ -814,11 +1260,82 @@ def _rebuild_broken(gen, st: _TickState, e: BaseException) -> bool:
                 break
     if prefill is not None:
         # Explicit prefill-guard failure (already at min step with no real
-        # free memory): stop only this prompt without disturbing live rows.
+        # free memory): only fail permanently when a single prompt runs alone.
+        # For a multi-row prompt batch, pause pauseable newer rows (with a
+        # non-zero KV reservation and retry strike cap) and retry one row solo.
         if getattr(e, "_kq_prefill_fail", False):
+            pb_before = getattr(gen, "_prompt_batch", None)
+            pb_kv = 0.0
+            if pb_before is not None:
+                pc = getattr(pb_before, "prompt_cache", None)
+                if pc is not None:
+                    try:
+                        from gmlx.cache.kv_cache import cache_nbytes
+
+                        pb_kv = float(cache_nbytes(pc))
+                    except Exception:
+                        pb_kv = 0.0
             _drop_prompt_batch(gen, e)
-            for uid in dict.fromkeys(prefill):
+            uids_unique = [u for u in dict.fromkeys(prefill) if u in st.ledger]
+            if len(uids_unique) > 1:
+                ordered = sorted(
+                    uids_unique,
+                    key=lambda u: (
+                        st.ledger[u].admitted_seq if u in st.ledger else 0
+                    ),
+                )
+                per_row_est = max(pb_kv / len(ordered), float(1 << 30))
+                unpauseable = [
+                    u for u in ordered if not can_pause(gen, st, u, count_skip=True)
+                ]
+                pauseable = [u for u in ordered if u not in unpauseable]
+                to_fail = list(unpauseable)
+                if not pauseable:
+                    for uid in to_fail:
+                        st.prefill_step_caps.pop(uid, None)
+                        st.prefill_peer_reclaim_stage.pop(uid, None)
+                        _set_model_step_cap(gen, uid, None)
+                        _fail_row_permanently(gen, st, uid, str(e), remove=False)
+                    _requeue_rows(gen, st, swept)
+                    return True
+                survivor = pauseable[0]
+                to_pause = []
+                for u in pauseable[1:]:
+                    if st.prefill_split_strikes.get(u, 0) >= 1:
+                        to_fail.append(u)
+                    else:
+                        to_pause.append(u)
+                now = time.monotonic()
+                for uid in to_pause:
+                    if uid in st.ledger:
+                        st.prefill_split_strikes[uid] = (
+                            st.prefill_split_strikes.get(uid, 0) + 1
+                        )
+                        st.resumed_uids.discard(uid)
+                        st.resumed_reserved_bytes.pop(uid, None)
+                        st.paused.append((uid, None, now, per_row_est))
+                        _pause_mark(gen, uid, count_pause=True)
+                for uid in to_fail:
+                    st.prefill_step_caps.pop(uid, None)
+                    st.prefill_peer_reclaim_stage.pop(uid, None)
+                    _set_model_step_cap(gen, uid, None)
+                    _fail_row_permanently(gen, st, uid, str(e), remove=False)
+                st.resumed_uids.add(survivor)
+                st.resumed_reserved_bytes[survivor] = per_row_est
+                st.solo_retry_uid = survivor
+                _requeue(gen, st, [survivor], mark_rebuilt=True)
+                _requeue_rows(gen, st, swept)
+                _log.warning(
+                    "[tick-guard] multi-row prefill out of room: paused %d, "
+                    "failed %d unpauseable/repeat prompt(s), retrying row %s alone",
+                    len(to_pause),
+                    len(to_fail),
+                    survivor,
+                )
+                return True
+            for uid in uids_unique:
                 st.prefill_step_caps.pop(uid, None)
+                st.prefill_peer_reclaim_stage.pop(uid, None)
                 _set_model_step_cap(gen, uid, None)
                 _fail_row_permanently(gen, st, uid, str(e), remove=False)
             _requeue_rows(gen, st, swept)
@@ -834,9 +1351,81 @@ def _rebuild_broken(gen, st: _TickState, e: BaseException) -> bool:
                         or 2048)
             cur_step = int(cur_step)
             _drop_prompt_batch(gen, e)
+            from gmlx.memory import reclaim as _mem_reclaim
+
+            split = _mem_reclaim.split_of(getattr(gen, "model", None))
+            peer_reclaim = (
+                getattr(split, "reclaim_peers", None)
+                if split is not None
+                else None
+            )
+            want_peer = int(max(512 * (1 << 20), getattr(e, "need_bytes", 0) or 0))
+            uids_unique = list(dict.fromkeys(prefill))
             if cur_step <= min_step:
-                for uid in dict.fromkeys(prefill):
+                # Before failing at min_step, ask followers to run Steps c and d
+                # in order (only after the coordinator has shrunk the chunk).
+                if callable(peer_reclaim):
+                    tried = min(
+                        (st.prefill_peer_reclaim_stage.get(u, 0) for u in uids_unique),
+                        default=0,
+                    )
+                    freed_peer = 0
+                    if tried < 1:
+                        try:
+                            rc = peer_reclaim(want_peer, ["c"], reason="prefill_no_room")
+                            if isinstance(rc, tuple) and len(rc) == 2:
+                                freed_peer = int(rc[0] or 0) + int(rc[1] or 0)
+                            elif isinstance(rc, dict):
+                                freed_peer = int(rc.get("freed_bytes", 0) or 0) + int(
+                                    rc.get("pending_bytes", 0) or 0
+                                )
+                            else:
+                                freed_peer = int(rc or 0)
+                        except Exception:
+                            freed_peer = 0
+                        for u in uids_unique:
+                            st.prefill_peer_reclaim_stage[u] = 1
+                        if freed_peer > 0:
+                            done = _requeue(gen, st, uids_unique, mark_rebuilt=False)
+                            _requeue_rows(gen, st, swept)
+                            _log.warning(
+                                "[tick-guard] follower E_NO_ROOM at %d-token chunk; "
+                                "remote Step c freed %.2f GB, retrying %d row(s)",
+                                cur_step,
+                                freed_peer / 1e9,
+                                len(done),
+                            )
+                            return True
+                        tried = 1
+                    if tried < 2:
+                        try:
+                            rd = peer_reclaim(want_peer, ["d"], reason="prefill_no_room")
+                            if isinstance(rd, tuple) and len(rd) == 2:
+                                freed_peer = int(rd[0] or 0) + int(rd[1] or 0)
+                            elif isinstance(rd, dict):
+                                freed_peer = int(rd.get("freed_bytes", 0) or 0) + int(
+                                    rd.get("pending_bytes", 0) or 0
+                                )
+                            else:
+                                freed_peer = int(rd or 0)
+                        except Exception:
+                            freed_peer = 0
+                        for u in uids_unique:
+                            st.prefill_peer_reclaim_stage[u] = 2
+                        if freed_peer > 0:
+                            done = _requeue(gen, st, uids_unique, mark_rebuilt=False)
+                            _requeue_rows(gen, st, swept)
+                            _log.warning(
+                                "[tick-guard] follower E_NO_ROOM at %d-token chunk; "
+                                "remote Step d freed %.2f GB, retrying %d row(s)",
+                                cur_step,
+                                freed_peer / 1e9,
+                                len(done),
+                            )
+                            return True
+                for uid in uids_unique:
                     st.prefill_step_caps.pop(uid, None)
+                    st.prefill_peer_reclaim_stage.pop(uid, None)
                     _set_model_step_cap(gen, uid, None)
                     _fail_row_permanently(
                         gen, st, uid,
@@ -845,10 +1434,25 @@ def _rebuild_broken(gen, st: _TickState, e: BaseException) -> bool:
                 _requeue_rows(gen, st, swept)
                 return True
             next_step = max(min_step, cur_step // 2)
-            for uid in dict.fromkeys(prefill):
+            if callable(peer_reclaim) and next_step <= 512:
+                tried = min(
+                    (st.prefill_peer_reclaim_stage.get(u, 0) for u in uids_unique),
+                    default=0,
+                )
+                if tried < 1:
+                    try:
+                        peer_reclaim(want_peer, ["c"], reason="prefill_no_room")
+                    except Exception:
+                        _log.debug(
+                            "[tick-guard] remote Step c during shrink failed",
+                            exc_info=True,
+                        )
+                    for u in uids_unique:
+                        st.prefill_peer_reclaim_stage[u] = 1
+            for uid in uids_unique:
                 st.prefill_step_caps[uid] = next_step
                 _set_model_step_cap(gen, uid, next_step)
-            done = _requeue(gen, st, list(dict.fromkeys(prefill)),
+            done = _requeue(gen, st, uids_unique,
                             mark_rebuilt=False)
             _requeue_rows(gen, st, swept)
             _log.warning("[tick-guard] follower E_NO_ROOM during prefill. "
@@ -925,6 +1529,8 @@ def _drop_engine(gen, st: _TickState, e: BaseException, leave=(),
                          exc_info=True)
     uids = [u for u in dict.fromkeys(uids + list(also)) if u not in leave]
     st.prefill_step_caps.clear()
+    st.prefill_peer_reclaim_stage.clear()
+    st.solo_retry_uid = None
     _clear_model_step_caps(gen)
     done = _rebuild_group(gen, st, uids, str(e))
     _log.warning("[tick-guard] command buffer failure: requeued %d row(s), "
@@ -960,7 +1566,16 @@ def _contain(gen, st: _TickState, e: RuntimeError) -> None:
     _log.warning("[tick-guard] engine tick memory error (streak %d): %s",
                  st.fail_streak, str(e).splitlines()[0][:200])
     drain_for("engine-tick")
-    mx.clear_cache()
+    if not getattr(e, "_kq_prefill_fail", False) and not _is_prefill_no_room(e):
+        try:
+            from gmlx.memory.policy import on_oom as _mem_on_oom
+
+            _mem_on_oom(gen)
+        except Exception:
+            _log.debug("[tick-guard] memory on_oom failed", exc_info=True)
+            mx.clear_cache()
+    else:
+        mx.clear_cache()
     if is_command_buffer_failure(e):
         _drop_engine(gen, st, e)
         return  # every row is requeued; no victim on this strike
@@ -990,7 +1605,19 @@ def _harvest_responses(st: _TickState, generation_responses, gen=None) -> None:
         if getattr(r, "finish_reason", None):
             st.ledger.pop(r.uid, None)
             st.rebuilt.discard(r.uid)
+            st.resumed_uids.discard(r.uid)
+            st.resumed_reserved_bytes.pop(r.uid, None)
+            if st.solo_retry_uid == r.uid:
+                st.solo_retry_uid = None
+            st.prefill_split_strikes.pop(r.uid, None)
+            st.speech_skipped_uids.discard(r.uid)
             st.prefill_step_caps.pop(r.uid, None)
+            st.prefill_peer_reclaim_stage.pop(r.uid, None)
+            if st.paused:
+                kept = collections.deque(p for p in st.paused if p[0] != r.uid)
+                if len(kept) != len(st.paused):
+                    st.paused = kept
+                    _pause_unmark(gen, r.uid)
             if gen is not None:
                 _set_model_step_cap(gen, r.uid, None)
 

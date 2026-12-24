@@ -206,8 +206,10 @@ class _Teardown:
             from gmlx.memory.reclaim import unregister_arena
 
             unregister_arena(_decode_feeder)
+        from gmlx.memory.peaks import forget_model
         from gmlx.memory.reclaim import unregister_apc, unregister_spec_prefix_of
 
+        forget_model(entry.model_cache.get("model"))
         unregister_spec_prefix_of(entry.model_cache.get("model"))
         if entry.apc_manager is not None:
             unregister_apc(entry.apc_manager)
