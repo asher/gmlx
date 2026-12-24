@@ -1402,9 +1402,9 @@ def _moe_tail_kern(h, y, sc, sh, inject):
 # The plain q8_0 down gather (kq_q8_0_gather_qmv: 8 values a lane, one
 # fma a value, a block's partial times its scale, lanes summed) for every
 # routed slot of an output row in one simdgroup, then the tail above. A
-# step of 2 to 16 rows is faster through it than through the two kernels;
+# step of 2 to 32 rows is faster through it than through the two kernels;
 # one row reads the same.
-_MOE_DOWN_TAIL_ROWS = (2, 16)
+_MOE_DOWN_TAIL_ROWS = (2, 32)
 _MOE_DOWN_TAIL_SRC = r"""
     const uint lane = thread_position_in_grid.x;
     const uint d = thread_position_in_grid.y;
@@ -5135,7 +5135,7 @@ _PLAIN_MOE_DOWN_SRC = r"""
     if (lane == 0) y[(size_t)t * D + d] = HT(acc);
 """
 # Rows the kernels take (0 keeps the stock ops).
-_PLAIN_MOE_KERN_ROWS = max(0, env_int("GMLX_Q4_PLAIN_MOE_KERN_ROWS", 16))
+_PLAIN_MOE_KERN_ROWS = max(0, env_int("GMLX_Q4_PLAIN_MOE_KERN_ROWS", 32))
 _HALF = (mx.bfloat16, mx.float16)
 
 
@@ -5265,9 +5265,9 @@ def _kq_router_topk():
 
 class SparseMoeBlock(nn.Module):
     # The fused k-quant block runs up to this many rows. Its default bound
-    # (64 gathered rows) stops at 6 with top_k 10; a speculative verify of
-    # 7 to 16 rows is faster fused than as prefill gathers.
-    kq_block_rows = max(0, env_int("GMLX_Q4_MOE_BLOCK_ROWS", 16))
+    # (64 gathered rows) stops at 6 with top_k 10; decode batches and verify
+    # steps up to 32 rows stay faster fused than as prefill gathers.
+    kq_block_rows = max(0, env_int("GMLX_Q4_MOE_BLOCK_ROWS", 32))
     # The fused block's router is one kq op at every width it runs
     # (modules._router_topk).
     kq_router_mm = True
@@ -5763,7 +5763,7 @@ _DECODE_FUSED = None
 
 
 def _decode_fused(B: int = 1) -> bool:
-    """Whether a decode step of one token (1 <= B <= 16) runs its gated-delta
+    """Whether a decode step of one token (1 <= B <= 32) runs its gated-delta
     and attention layers as recorded kq graphs, under the rules of
     _verify_fused. ``GMLX_Q4_DECODE_FUSED=1`` forces it on from B=1, ``0``
     turns it off, and unset enables it from B>=12 when bound decode sessions are
@@ -7730,7 +7730,7 @@ class Qwen4ExpModel(nn.Module):
         # Read once a forward, so the records off cost a layer one test; a
         # weight swap inside a layer call still turns them off at once.
         decode = (_DECODE_FUSED is not False and gdn_sink is None and T == 1
-                  and 1 <= B <= 16 and _decode_fused(B)
+                  and 1 <= B <= 32 and _decode_fused(B)
                   and not any("_gmlx_capture_idx" in ly.__dict__
                               for ly in self.layers))
         db = None

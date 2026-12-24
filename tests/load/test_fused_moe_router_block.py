@@ -421,16 +421,16 @@ def test_a_batch_on_the_stock_route_routes_each_row_as_alone(
 
 @_HAS_ROUTER_MM
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
-@pytest.mark.parametrize("t", [17, 24, 40, 64])
+@pytest.mark.parametrize("t", [33, 40, 64])
 def test_a_qwen4_row_routes_as_alone_in_a_batch_on_the_stock_route(
         router_seen, monkeypatch, dtype, t):
-    """At the production bound (kq_block_rows 16) a qwen4exp decode batch
-    of 17 to 64 rows runs the block's own forward: the router gate's
+    """At the production bound (kq_block_rows 32) a qwen4exp decode batch
+    of 33 to 64 rows runs the block's own forward: the router gate's
     16-row skinny chunks, then softmax and top-k. A row alone runs the
     one-op router (kq.moe_router_matmul_topk). The row gets the same
     experts and scores both ways."""
     block, _ = _block()
-    assert block.kq_block_rows == 16 and t > block.kq_block_rows
+    assert block.kq_block_rows == 32 and t > block.kq_block_rows
     gate_logits = []
     gate_cls = type(block.gate)
     real = gate_cls.__call__

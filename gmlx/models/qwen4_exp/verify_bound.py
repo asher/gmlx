@@ -427,10 +427,10 @@ def current():
 
 
 def begin_decode(B: int):
-    """A bound session for a 1-token decode forward (1 <= B <= 16), or None."""
+    """A bound session for a 1-token decode forward (1 <= B <= 32), or None."""
     if (
         _DECODE_MODE <= 0
-        or not 1 <= B <= 16
+        or not 1 <= B <= 32
         or mx.default_device() != mx.gpu
     ):
         return None

@@ -38,7 +38,7 @@ is already running does not see a variable you export later.
 | `GMLX_PREFILL_MIN_STEP` | Smallest chunk, in tokens, that the tick budget may halve a chunk down to. The default is `256`. |
 | `GMLX_PREFILL_WAIT_S` | Seconds a prompt at `GMLX_PREFILL_MIN_STEP` waits for free memory under the macOS limit to recover before stopping. Default `2`, clamped to `0` to `60`. |
 | `GMLX_MOE_WIDE_STEP` | Chunk of a sparse MoE with 20 GiB free and at most 128 tokens per expert per 2048 rows: `4096` from the M5 on, `2048` before. Set it to force a chunk. |
-| `GMLX_DECODE_BATCH` | Same as in [Environment variables](../env-vars.md#server). The default is the capacity table's widest fit when that is under `8`. |
+| `GMLX_DECODE_BATCH` | Same as in [Environment variables](../env-vars.md#server). The default is the capacity table's widest fit when that is under `16`. |
 | `GMLX_SSE_KEEPALIVE_S` | Interval in seconds of the SSE keepalive comment while a stream is silent. The default is `15`, and `0` disables it. |
 | `GMLX_FAITHFUL_HISTORY=0` | Restore mlx-vlm's stock chat-history rebuild, which drops `reasoning_content` from plain assistant turns, and its stock `/v1/messages` conversion. |
 | `GMLX_IGNORE_EOS=1` | Never stop on end-of-sequence in `serve`, as `--ignore-eos` does. |

@@ -201,12 +201,15 @@ def test_requests_admitted_together_under_a_wide_decode_batch(child, family):
     assert got["most"] == 2
 
 
-def test_qsa_requests_admitted_together_prefill_as_one_batch(child):
+def test_qsa_requests_admitted_together_stay_one_row_when_served(child):
+    """On a default served engine at GMLX_DECODE_BATCH=16, decoupled
+    prefill clamping keeps prompt batches at 1 row while decoding both
+    rows together."""
     got = child["wide qwen4_exp"]
     assert "QSAKVCache" in got["members"]
     assert got["error"] is None
     assert got["tokens"] == [MAX_TOKENS] * 2
-    assert got["prompt_rows"] == [2]
+    assert got["prompt_rows"] == [1, 1]
     assert got["most"] == 2
 
 

@@ -5,7 +5,7 @@ hard-wires 32; aggregate throughput saturates well below that at depth
 while per-stream latency keeps degrading.
 
 Knobs:
-    GMLX_DECODE_BATCH   decode concurrency (default 8; 0 = upstream
+    GMLX_DECODE_BATCH   decode concurrency (default 16; 0 = upstream
                         default)
 """
 
@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 
-DEFAULT_DECODE_BATCH = 8
+DEFAULT_DECODE_BATCH = 16
 
 
 def _upstream_default() -> int:

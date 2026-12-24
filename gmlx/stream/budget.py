@@ -444,9 +444,14 @@ def price_room(costs, trained_ctx, ws: float, transient: float,
     depth = room_depth(depth, trained_ctx)
     kv = int(prompt_kv_bytes(costs, depth) * width)
     # Serve decodes a batch up to the decode batch cap on a streamed model
-    # too, so the reserve covers that many rows at the room's depth.
+    # too, so the reserve covers that many rows at the room's depth. Cap the
+    # unconfigured default at 8 rows so raising DEFAULT_DECODE_BATCH does not
+    # double the reserve on wide-KV models near the RAM ceiling.
+    db_rows = decode_batch()
+    if not os.environ.get("GMLX_DECODE_BATCH", "").strip():
+        db_rows = min(db_rows, 8)
     reserve = int(priced_admit_reserve_bytes(
-        costs, depth, max(width, decode_batch())))
+        costs, depth, max(width, db_rows)))
     act = max(0, int(activation))
     pool = pool_bytes(act)
     return KvRoom(kv + int(transient) + act + pool + reserve, depth, width,

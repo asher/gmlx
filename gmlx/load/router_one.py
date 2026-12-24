@@ -563,7 +563,7 @@ def router_topk(xf: mx.array, rc: mx.array, top_k: int, norm: bool):
 
 # The most rows the lane form takes: the widths a fused block decodes and
 # verifies at.
-LANE_ROWS = 16
+LANE_ROWS = 32
 
 
 def lane_rows(rc: mx.array):

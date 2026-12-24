@@ -289,8 +289,16 @@ def test_a_head_dim_declaration_keeps_the_room_at_the_cap(header,
 
 def test_room_reserve_covers_a_batch_at_the_decode_cap(header, monkeypatch):
     """Serve decodes up to the decode batch cap on a streamed model, so the
-    room's admission reserve prices that many rows at the room's depth."""
+    room's admission reserve prices that many rows at the room's depth. When
+    GMLX_DECODE_BATCH is unset, the default reserve stays capped at 8 rows so
+    raising DEFAULT_DECODE_BATCH does not double reserve on wide-KV models."""
     monkeypatch.delenv("GMLX_ADMIT_RESERVE_GB", raising=False)
+    monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
+    monkeypatch.setenv("GMLX_STREAM_KV_CTX", "65536")
+    layer64 = BPT // 10 * 65536
+    unconf = budget.kv_room_bytes(header)
+    assert unconf.reserve_bytes == max(int(1e9), 8 * layer64 + layer64)
+    monkeypatch.delenv("GMLX_STREAM_KV_CTX", raising=False)
     monkeypatch.setenv("GMLX_DECODE_BATCH", "8")
     assert budget.kv_room_bytes(header).reserve_bytes == int(1e9)
     monkeypatch.setenv("GMLX_DECODE_BATCH", "64")

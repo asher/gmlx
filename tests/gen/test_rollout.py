@@ -209,6 +209,28 @@ def test_prefill_batch_size_is_one(monkeypatch):
     assert seen_rows and all(n == 1 for n in seen_rows), seen_rows
 
 
+def test_default_rollout_batch_stays_eight(monkeypatch):
+    """Default rollout batch width stays 8 even when serve decode_batch is 16,
+    preserving RL memory footprint and rl_fingerprint resume keys."""
+    model, args = _tiny_llama()
+    tok = _FakeTokenizer()
+    seen_cbs = []
+    orig_init = ar.BatchGenerator.__init__
+
+    def spy_init(self, *a, **kw):
+        seen_cbs.append(kw.get("completion_batch_size"))
+        return orig_init(self, *a, **kw)
+
+    monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
+    monkeypatch.setattr(ar.BatchGenerator, "__init__", spy_init)
+    assert rollout.DEFAULT_ROLLOUT_BATCH == 8
+    rollout.rollout_batch(
+        model, tok, args, [{"prompt": "hi"}], group_size=1,
+        max_completion_tokens=2, rollout_batch_size=None, seed=0,
+    )
+    assert seen_cbs == [8]
+
+
 def test_group_diversity_and_determinism_and_length_reason():
     model, args = _tiny_llama()
     tok = _FakeTokenizer(eos_id=99)  # never hit EOS -> finish_reason="length"

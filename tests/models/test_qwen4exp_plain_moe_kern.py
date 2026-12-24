@@ -302,10 +302,10 @@ def test_the_kernels_decline_other_widths(monkeypatch, kw):
 @gpu_only
 def test_the_kernels_stop_at_their_rows(monkeypatch):
     b = _block()
-    assert q4._PLAIN_MOE_KERN_ROWS == 16
-    _, seen = _run(monkeypatch, b, _rows((16, 1, D)))
+    assert q4._PLAIN_MOE_KERN_ROWS == 32
+    _, seen = _run(monkeypatch, b, _rows((32, 1, D)))
     assert seen["kern"] == 2
-    _, seen = _run(monkeypatch, b, _rows((17, 1, D)))
+    _, seen = _run(monkeypatch, b, _rows((33, 1, D)))
     assert seen == {"gather": 3, "kern": 0}
     monkeypatch.setattr(q4, "_PLAIN_MOE_KERN_ROWS", 4)
     _, seen = _run(monkeypatch, b, _rows((1, 5, D)))

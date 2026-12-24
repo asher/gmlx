@@ -13,6 +13,7 @@ import gmlx.serve.decode_batch as db  # noqa: E402
 
 def test_default(monkeypatch):
     monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
+    assert db.DEFAULT_DECODE_BATCH == 16
     assert db.decode_batch() == db.DEFAULT_DECODE_BATCH
 
 
@@ -58,11 +59,11 @@ def test_stash_wrapper_injects(monkeypatch):
     assert seen["completion_batch_size"] == 3
 
 
-def test_stash_wrapper_clamps_full_width_prefill_group(monkeypatch):
-    # Stock admission needs prefill_batch_size free slots to form a
-    # prompt batch; a prefill group >= the width freezes insertion
-    # while any row decodes (8/8 served FIFO). The wrapper clamps the
-    # group to 1 only in that regime.
+def test_stash_wrapper_clamps_served_prefill_group_at_every_width(monkeypatch):
+    # Served engines omit completion_batch_size and prefill_batch_size; keep
+    # prefill_batch_size at 1 across decode widths (8, 16, 32) so plain and
+    # block-tier models do not switch to left-padded multi-row prefill while
+    # direct BatchGenerator callers keep explicit prefill_batch_size.
     from gmlx._vendor.mlx_vlm.generate import ar
 
     import gmlx.spec.engine as engine
@@ -76,11 +77,19 @@ def test_stash_wrapper_clamps_full_width_prefill_group(monkeypatch):
     monkeypatch.setattr(ar, "BatchGenerator", _BG)
     engine._install_apc_manager_stash()
 
-    monkeypatch.setenv("GMLX_DECODE_BATCH", "8")
-    gen = ar.BatchGenerator(SimpleNamespace(), None)
-    assert gen.completion_batch_size == 8
-    assert gen.prefill_batch_size == 1
+    for width in ("8", "16", "32"):
+        monkeypatch.setenv("GMLX_DECODE_BATCH", width)
+        gen = ar.BatchGenerator(SimpleNamespace(), None)
+        assert gen.completion_batch_size == int(width)
+        assert gen.prefill_batch_size == 1
 
+    # Explicit prefill_batch_size on a wide decode batch is preserved.
+    monkeypatch.setenv("GMLX_DECODE_BATCH", "16")
+    gen = ar.BatchGenerator(SimpleNamespace(), None, prefill_batch_size=4)
+    assert gen.completion_batch_size == 16
+    assert gen.prefill_batch_size == 4
+
+    # Direct callers passing completion_batch_size keep upstream pbs when pbs < cbs.
     gen = ar.BatchGenerator(SimpleNamespace(), None,
                             completion_batch_size=32)
     assert gen.prefill_batch_size == 8
