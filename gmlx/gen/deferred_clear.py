@@ -57,9 +57,10 @@ def can_defer() -> bool:
     prompt-chunk cache clear until the next GPU submit.
 
     Requires the governor in GREEN (when loaded), kernel unwired RAM above
-    ``capacity.reserve_bytes(mem_size)``, and GPU active plus cached bytes
-    below ``capacity.ceiling_bytes(ws)``. On hosts without Metal counters
-    (e.g. CPU-only Linux CI), returns True."""
+    ``capacity.reserve_bytes(mem_size)``, and this process's wired bytes
+    (active, cache, and zero-copy weights via ``prefill_decay.own_wired_bytes``)
+    below ``capacity.working_budget_bytes()`` (or ``capacity.ceiling_bytes(ws)``).
+    On hosts without Metal counters (e.g. CPU-only Linux CI), returns True."""
     gov = sys.modules.get("gmlx.serve.governor")
     if gov is not None:
         stats = getattr(gov, "_STATS", None)
@@ -68,9 +69,9 @@ def can_defer() -> bool:
 
     try:
         from gmlx.device import metal_value
+        from gmlx.gen import prefill_decay
         from gmlx.serve import capacity, kernel_vm
 
-        ws = capacity.working_set_bytes()
         unwired = kernel_vm.unwired_bytes()
         if unwired is not None:
             try:
@@ -79,11 +80,14 @@ def can_defer() -> bool:
                 mem_size = None
             if mem_size and unwired <= capacity.reserve_bytes(mem_size):
                 return False
-        if ws is not None:
-            tracked_plus_cache = (
-                float(mx.get_active_memory()) + float(mx.get_cache_memory())
-            )
-            if tracked_plus_cache >= capacity.ceiling_bytes(ws):
+        budget = capacity.working_budget_bytes()
+        if budget is None:
+            ws = capacity.working_set_bytes()
+            if ws is not None:
+                budget = capacity.ceiling_bytes(ws)
+        if budget is not None:
+            own = prefill_decay.own_wired_bytes()
+            if own is not None and own >= budget:
                 return False
     except Exception:
         return False

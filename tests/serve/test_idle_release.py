@@ -20,7 +20,10 @@ def rig(monkeypatch):
         state["clears"] += 1
         state["cache"] = 0
 
+    from gmlx.gen import deferred_clear
+
     monkeypatch.setenv("GMLX_SPEC_KEEP_BUFFERS", "1")
+    monkeypatch.setattr(deferred_clear, "_pending", False)
     monkeypatch.setattr(ir.mx, "get_cache_memory", lambda: state["cache"])
     monkeypatch.setattr(ir.mx, "clear_cache", clear)
     monkeypatch.setattr(ir, "_pressure_level", lambda: state["level"])

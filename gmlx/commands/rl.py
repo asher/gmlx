@@ -185,7 +185,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="N",
         help=(
             "Maximum concurrent decode rows during rollouts. Prefill always "
-            "runs one row at a time (default: device decode batch, usually 8)."
+            "runs one row at a time (default: 8)."
         ),
     )
     p.add_argument(

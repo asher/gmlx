@@ -6,8 +6,9 @@ refuse mlx-vlm's batch constructor, so a prompt batch of two rows raised
 and every request in flight failed. Two settings formed one: a decode
 batch above the prefill width of 8 (GMLX_DECODE_BATCH=16 here), and on the
 checkpoint tier a group of short-lived rows, at any width.
-Qwen3.8-Flash-Next (QSAKVCache) has a batch form (BatchQSAKVCache), so
-its requests prefill as one batch in both settings.
+Qwen3.8-Flash-Next (QSAKVCache) has a batch form (BatchQSAKVCache): served
+engines keep its normal prompt batches at 1 row, while short-lived rows on
+the checkpoint tier still prefill as one batch.
 
 A child installs the server's patches as ``gmlx serve`` does, builds each
 engine with the server's ``ResponseGenerator._new_batch_gen`` on a

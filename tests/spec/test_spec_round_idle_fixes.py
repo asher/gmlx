@@ -88,6 +88,17 @@ def test_dflash2_conv_and_walk_kernels_keep_L_runtime(monkeypatch, L):
     assert mx.array_equal(wb[0], ref_toks).item()
     assert mx.array_equal(wb[1], ref_toks).item()
 
+    # 3. Sampled walk + selector_walk parity (exercises u[p] and qc[L, k]).
+    proposal = (0.8, 3, 0.9, 0.05)
+    mx.random.seed(99 + L)
+    w_s = sel.walk(h, logits, anchor, floor=0.0, proposal=proposal)
+    assert w_s is not None and w_s[5] is not None
+    mx.random.seed(99 + L)
+    sw_s = dd.selector_walk(cands, first, edges, floor=0.0, proposal=proposal)
+    assert sw_s is not None and sw_s[4] is not None
+    assert mx.array_equal(w_s[1], sw_s[0]).item()
+    assert mx.allclose(w_s[5], sw_s[4], atol=1e-5).item()
+
     assert seen_templates
     for tmpl in seen_templates:
         names = [k for k, _ in tmpl]
@@ -195,3 +206,25 @@ def test_gemma4_assistant_draft_block_builds_masks_once(monkeypatch):
     mx.eval(toks)
     assert toks.shape == (1, 4)
     assert mask_calls == [7]
+
+    # Batched B=2 drafting with mx.array positions also builds masks once.
+    mask_calls.clear()
+    drafter._shared_kv = {
+        "sliding_attention": (
+            mx.zeros((2, 1, 8, 8), dtype=mx.float32),
+            mx.zeros((2, 1, 8, 8), dtype=mx.float32),
+        )
+    }
+    drafter._position = mx.array([5, 7], dtype=mx.int32)
+    drafter._kv_valid_len = mx.array([6, 8], dtype=mx.int32)
+    toks_b = drafter.draft_block(
+        last_bonus=mx.array([1, 2], dtype=mx.int32),
+        hidden=mx.zeros((2, 1, 8), dtype=mx.float32),
+        cache=None,
+        block_size=4,
+        sampler=lambda lg: mx.argmax(lg[:, -1, :], axis=-1)[:, None],
+        greedy=True,
+    )
+    mx.eval(toks_b)
+    assert toks_b.shape == (2, 3)
+    assert len(mask_calls) == 1

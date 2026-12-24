@@ -99,10 +99,12 @@ def test_can_defer_honors_governor_unwired_and_working_set_ceilings(
     calls, monkeypatch
 ):
     """Deferral requires governor GREEN, kernel unwired RAM above
-    capacity.reserve_bytes(mem_size), and GPU active plus cached bytes below
-    capacity.ceiling_bytes(ws), including when unwired RAM sits well above
-    reserve while GPU memory hits the working-set ceiling."""
+    capacity.reserve_bytes(mem_size), and own_wired_bytes (active + cache +
+    zero-copy untracked weights) below working_budget_bytes, including when
+    unwired RAM sits well above reserve while zero-copy weights push own
+    wired bytes past the working-set ceiling."""
     import gmlx.device as device
+    import gmlx.gen.prefill_decay as prefill_decay
     import gmlx.serve.governor as governor
     import gmlx.serve.kernel_vm as kernel_vm
 
@@ -112,16 +114,23 @@ def test_can_defer_honors_governor_unwired_and_working_set_ceilings(
     state = {
         "band": "green",
         "unwired": 128 * GB,
-        "active": 200 * GB,
+        "active": 25 * GB,
         "cache": 8 * GB,
+        "untracked": 100 * GB,
     }
     monkeypatch.setattr(deferred_clear, "_ENABLED", True)
     monkeypatch.setattr(governor, "_STATS", state)
+    monkeypatch.setattr(device, "metal_value", lambda _k: mem_size)
+    budget = capacity.ceiling_bytes(float(ws))
+    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: float(budget))
     monkeypatch.setattr(capacity, "working_set_bytes", lambda: float(ws))
     monkeypatch.setattr(kernel_vm, "unwired_bytes", lambda: state["unwired"])
-    monkeypatch.setattr(device, "metal_value", lambda _k: mem_size)
     monkeypatch.setattr(mx, "get_active_memory", lambda: state["active"])
     monkeypatch.setattr(mx, "get_cache_memory", lambda: state["cache"])
+    monkeypatch.setattr(
+        prefill_decay, "untracked_weight_bytes", lambda: float(state["untracked"])
+    )
+    monkeypatch.setattr(prefill_decay, "streamed_tracked_bytes", lambda: 0.0)
 
     assert deferred_clear.can_defer() is True
     deferred_clear.at_chunk_end()
@@ -144,11 +153,10 @@ def test_can_defer_honors_governor_unwired_and_working_set_ceilings(
     calls.clear()
     state["unwired"] = 128 * GB
 
-    # 512 GB box / 384 GB GPU working-set gap: unwired is 128 GB (well above
-    # reserve), yet active + cache reaches ceiling_bytes(ws).
-    ceil = capacity.ceiling_bytes(float(ws))
-    state["active"] = int(ceil) - 4 * GB
-    state["cache"] = 6 * GB
+    # 512 GB box / 384 GB GPU working-set gap with zero-copy GGUF weights:
+    # unwired is 128 GB (well above reserve) and active + cache is only 33 GB,
+    # yet untracked zero-copy weights push own_wired_bytes() past the budget.
+    state["untracked"] = int(budget) - 20 * GB
     assert deferred_clear.can_defer() is False
     deferred_clear.at_chunk_end()
     assert not deferred_clear.pending() and calls == ["book", "clear"]
