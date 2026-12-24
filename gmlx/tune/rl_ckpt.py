@@ -65,14 +65,14 @@ def effective_learning_rate(cfg: Any) -> float:
 
     - ``lora``: ``1e-5`` for DPO/SimPO, ``1e-4`` for RLVR
     - ``vera``: ``1e-3`` for DPO/SimPO, ``1e-2`` for RLVR
-    - ``tinylora``: ``1e-2`` for all algorithms
+    - ``tinylora``: ``3e-3`` for all algorithms
     """
     if cfg.learning_rate is not None:
         return float(cfg.learning_rate)
     adapter_type = getattr(cfg, "adapter_type", "lora")
     is_pref = cfg.algo in ("dpo", "simpo")
     if adapter_type == "tinylora":
-        return 1e-2
+        return 3e-3
     if adapter_type == "vera":
         return 1e-3 if is_pref else 1e-2
     return 1e-5 if is_pref else 1e-4

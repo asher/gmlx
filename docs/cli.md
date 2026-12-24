@@ -1176,7 +1176,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--export-delta-only` | Off | With `--stack-init-adapter`, export only the trainable RL delta (required when `--init-adapter` has `token_embd` pairs). |
 | `--expert-lora` | Off | Also adapt supported MoE routed expert down-projection stacks (`ffn_down_exps`) with 3D LoRA. |
 | `--expert-rank N` | Match `--rank` | Set the 3D LoRA rank for `--expert-lora` expert stacks. |
-| `--learning-rate F` | `lora`: `1e-4` / `1e-5`, `vera`: `1e-2` / `1e-3`, `tinylora`: `1e-2` | Set the base AdamW learning rate (RLVR / `dpo` and `simpo`). |
+| `--learning-rate F` | `lora`: `1e-4` / `1e-5`, `vera`: `1e-2` / `1e-3`, `tinylora`: `3e-3` | Set the base AdamW learning rate (RLVR / `dpo` and `simpo`). |
 | `--lora-plus-ratio F` | `1.0` | Multiply the learning rate on `lora_b` weights relative to `lora_a` (LoRA+). |
 | `--warmup F` | `0.05` | Warm up linearly for this fraction of `steps * mu_steps`. |
 | `--weight-decay F` | `0.0` | Set AdamW weight decay. |

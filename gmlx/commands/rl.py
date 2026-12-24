@@ -457,7 +457,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="F",
         help=(
             "Base AdamW learning rate (default: lora 1e-4 RLVR / 1e-5 dpo and "
-            "simpo; vera 1e-2 RLVR / 1e-3 dpo and simpo; tinylora 1e-2)."
+            "simpo; vera 1e-2 RLVR / 1e-3 dpo and simpo; tinylora 3e-3)."
         ),
     )
     p.add_argument(

@@ -475,8 +475,8 @@ def prepare_lora_student_from_init(
         exp_targets = collect_expert_down_targets(root, target_layers)
         if not exp_targets:
             raise ValueError(
-                "expert_lora=True found no supported SwitchGLU down_proj "
-                "expert stacks to adapt"
+                "--expert-lora requires a MoE model; no routed expert stacks "
+                "were found in the target layers"
             )
         rl_expert_paths = {dp for dp, _c, _d in exp_targets}
 

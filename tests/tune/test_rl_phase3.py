@@ -1256,9 +1256,9 @@ def test_phase3_config_refusals_and_fingerprints(tmp_path):
     assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dr_grpo", adapter_type="vera")) == 1e-2
     assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dpo", adapter_type="vera")) == 1e-3
     assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="simpo", adapter_type="vera")) == 1e-3
-    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dr_grpo", adapter_type="tinylora")) == 1e-2
-    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dpo", adapter_type="tinylora")) == 1e-2
-    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="simpo", adapter_type="tinylora")) == 1e-2
+    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dr_grpo", adapter_type="tinylora")) == 3e-3
+    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="dpo", adapter_type="tinylora")) == 3e-3
+    assert rl_ckpt.effective_learning_rate(rl_mod.RLConfig(algo="simpo", adapter_type="tinylora")) == 3e-3
     with pytest.raises(ValueError, match="--init-adapter is not supported"):
         rl_mod.validate_rl_config(
             rl_mod.RLConfig(adapter_type="vera", init_adapter=str(dummy_sft))
