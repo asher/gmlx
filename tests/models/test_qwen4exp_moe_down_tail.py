@@ -253,8 +253,8 @@ def test_a_router_only_block_and_its_combine_keep_their_bits(kern_calls, B,
 
 
 @gpu_only
-@pytest.mark.parametrize("B,T", [(1, 1), (17, 1), (1, 17), (5, 4)])
-def test_one_row_and_past_sixteen_rows_stay_two_kernels(
+@pytest.mark.parametrize("B,T", [(1, 1), (33, 1), (1, 33), (7, 5)])
+def test_one_row_and_past_thirty_two_rows_stay_two_kernels(
         kern_calls, monkeypatch, B, T):
     layer = _layer()
     h, x, inj = _hx(B, T)
@@ -369,7 +369,7 @@ def test_the_parts_are_the_blocks_parts():
 @gpu_only
 def test_a_wide_forward_gives_the_blocks_output(kern_calls):
     layer = _layer()
-    h, x, inj = _hx(1, 24)
+    h, x, inj = _hx(1, 40)
     r = layer.mlp.kq_down_tail_parts(x)
     assert not isinstance(r, tuple)
     assert mx.array_equal(r, layer.mlp(x)).item()
@@ -426,9 +426,9 @@ def test_a_down_stack_the_kernel_does_not_read_keeps_the_tail(kern_calls,
 def test_a_call_off_the_fused_gathers_is_not_handed_over():
     layer = _layer()
     sw = layer.mlp.switch_mlp
-    _, x, _ = _hx(1, 24)
-    # 192 row and expert pairs: the member's sorted path
-    assert sw.kq_h_down(x, mx.zeros((1, 24, K), dtype=mx.uint32)) is None
+    _, x, _ = _hx(1, 40)
+    # 320 row and expert pairs: the member's sorted path
+    assert sw.kq_h_down(x, mx.zeros((1, 40, K), dtype=mx.uint32)) is None
     _, x, _ = _hx(2, 1)
     ids = mx.zeros((2, 1, K), dtype=mx.uint32)
     assert sw.kq_h_down(x, ids) is not None

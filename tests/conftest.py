@@ -664,6 +664,16 @@ def _fresh_local_config_note(monkeypatch):
     monkeypatch.setattr(_config, "_local_config_noted", False)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_governor_band():
+    # A governor test can leave _STATS["band"] non-green in the worker process,
+    # which blocks deferred_clear.can_defer() in later tests.
+    yield
+    gov = sys.modules.get("gmlx.serve.governor")
+    if gov is not None and isinstance(getattr(gov, "_STATS", None), dict):
+        gov._STATS["band"] = "green"
+
+
 def pytest_runtest_setup(item):
     ops = item.get_closest_marker("needs_kvarn_ops") is not None
     row_ends = item.get_closest_marker("needs_kvarn_row_ends") is not None

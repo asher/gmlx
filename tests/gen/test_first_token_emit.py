@@ -503,3 +503,61 @@ def test_post_forward_failure_in_prime_pending_marks_batch_broken(monkeypatch):
         assert getattr(err.value, "_kq_broken", None) == [ua]
     finally:
         gen.close()
+
+
+def test_single_chunk_plain_prompt_defers_clear_and_1tok_multichunk_clears_once(
+    monkeypatch,
+):
+    """A single-chunk plain prompt defers mx.clear_cache() past token 1 into
+    the first decode step; a multi-chunk 1-token reply clears exactly once."""
+    from gmlx.gen import deferred_clear
+
+    clears = []
+    monkeypatch.setattr(deferred_clear, "_ENABLED", True)
+    monkeypatch.setattr(deferred_clear, "_pending", False)
+    monkeypatch.setattr(deferred_clear, "can_defer", lambda: True)
+    monkeypatch.setattr(mx, "clear_cache", lambda: clears.append("clear"))
+
+    make, lm, _ = _make_rig(monkeypatch)
+    # 1. Single-chunk plain prompt (prefill_step_size=64 > len(A)):
+    #    token 1 emits with zero clears and leaves deferred_clear pending.
+    gen = make()
+    gen.prefill_step_size = 64
+    try:
+        gen.insert(
+            [A],
+            3,
+            prompt_kwargs=[{"inputs_embeds": lm.input_embeds(mx.array([A]))}],
+        )
+        _, first = gen.next()
+        assert len(first) == 1
+        assert clears == []
+        assert deferred_clear.pending()
+        # Next tick submits decode and flushes the deferred clear once.
+        _, second = gen.next()
+        assert len(second) == 1
+        assert clears == ["clear"]
+        assert not deferred_clear.pending()
+    finally:
+        gen.close()
+
+    # 2. Multi-chunk 1-token plain reply: must clear once, not twice.
+    clears.clear()
+    monkeypatch.setattr(deferred_clear, "_pending", False)
+    gen2 = make()
+    gen2.prefill_step_size = 2
+    try:
+        gen2.insert(
+            [A],
+            1,
+            prompt_kwargs=[{"inputs_embeds": lm.input_embeds(mx.array([A]))}],
+        )
+        while gen2.has_work:
+            _, resps = gen2.next()
+            if resps:
+                break
+        assert len(resps) == 1
+        assert clears == ["clear"]
+        assert not deferred_clear.pending()
+    finally:
+        gen2.close()

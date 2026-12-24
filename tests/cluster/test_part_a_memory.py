@@ -752,6 +752,7 @@ def test_governor_does_not_fail_prompt_only_batch_on_estimate(monkeypatch):
     import time
 
     monkeypatch.setenv("GMLX_PREFILL_MIN_STEP", "256")
+    monkeypatch.setitem(governor._STATS, "band", "green")
     monkeypatch.setattr(governor, "_read_outside_wired", lambda: None)
     monkeypatch.setattr(governor, "_kernel_sample", lambda *a, **k: None)
     monkeypatch.setattr(governor, "_maybe_register_apc", lambda gen: None)
@@ -1002,3 +1003,60 @@ def test_chunk_guard_shrinks_at_governed_stops_at_macos_limit(monkeypatch):
     assert "-0.10 GB" in str(exc.value)
     assert "120.30 GB" in str(exc.value)
     assert "114.28 GB" not in str(exc.value)
+
+
+def test_chunk_guard_flushes_pending_deferred_clear_before_shrinking(
+    monkeypatch,
+):
+    """A held deferred prompt clear counts against headroom under the wired
+    cap. _prefill_chunk_guard must flush it and re-read headroom before
+    shrinking a chunk or evicting, while leaving comfortable chunks deferred."""
+    from gmlx.gen import deferred_clear
+
+    monkeypatch.setenv("GMLX_PREFILL_MIN_STEP", "256")
+    monkeypatch.setenv("GMLX_PREFILL_DECAY", "0")
+    monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "0")
+    evicted = []
+    monkeypatch.setattr(
+        governor, "_evict_registered",
+        lambda fraction=None, *, want=None, shed=None: evicted.append(want) or 0.0,
+    )
+    monkeypatch.setattr(
+        pd, "_transient_price",
+        lambda profile, depth, heads, s, *a, **k: 2.0e9 * (s / 2048.0),
+    )
+    monkeypatch.setattr(pd, "_chunk_cache_bytes", lambda batch: 0.0)
+
+    state = {"head": 10.0e9, "held": 4.0e9}
+
+    def clear_cache():
+        state["head"] += state["held"]
+        state["held"] = 0.0
+
+    monkeypatch.setattr(mx, "clear_cache", clear_cache)
+    monkeypatch.setattr(governor, "_headroom_and_ws",
+                        lambda m: (state["head"], 100e9))
+    monkeypatch.setattr(governor, "_ceiling_bytes", lambda ws, m: 100e9)
+
+    batch = SimpleNamespace(
+        uids=[13],
+        model=SimpleNamespace(config=SimpleNamespace(num_attention_heads=8)),
+        prompt_cache=[],
+        prefill_step_size=2048,
+    )
+
+    # 1. Comfortable headroom: 2048 fits without flushing the deferred clear.
+    monkeypatch.setattr(deferred_clear, "_pending", True)
+    assert pd._prefill_chunk_guard(batch, 2048) == 2048
+    assert deferred_clear.pending() is True
+    assert evicted == []
+
+    # 2. Tight headroom (1.2 GB free + 4.0 GB held scratch): without flushing,
+    #    the 2.0 GB 2048-token chunk shrinks to 1024; with the fix, the guard
+    #    flushes deferred_clear, re-reads 5.2 GB, and keeps 2048.
+    state["head"] = 1.2e9
+    state["held"] = 4.0e9
+    monkeypatch.setattr(deferred_clear, "_pending", True)
+    assert pd._prefill_chunk_guard(batch, 2048) == 2048
+    assert deferred_clear.pending() is False
+    assert evicted == []

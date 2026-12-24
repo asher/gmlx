@@ -58,9 +58,14 @@ def _floor() -> float:
 
 def release(why: str) -> int:
     """Clear MLX's cache; the bytes it held."""
+    from gmlx.gen import deferred_clear
+
     from .capacity import note_own_before_clear
 
     held = int(mx.get_cache_memory())
+    # Clear pending before mx.clear_cache() so a concurrent worker arming a
+    # new deferred clear after the cache flush is not wiped out.
+    deferred_clear.settled()
     note_own_before_clear()
     mx.clear_cache()
     _log.info("[idle-release] %s: released %.2f GB of kept buffers",
@@ -69,18 +74,26 @@ def release(why: str) -> int:
 
 
 def before_load_gate() -> int:
-    """A model load is measured with the kept buffers given back, as it is
-    with the lever off. The bytes released."""
+    """A model load is measured with kept or deferred buffers given back,
+    as it is with the lever off. The bytes released."""
+    from gmlx.gen import deferred_clear
+
+    if deferred_clear.pending():
+        return release("model load")
     if not keep_buffers() or int(mx.get_cache_memory()) < _MIN_BYTES:
         return 0
     return release("model load")
 
 
 def idle_check(now: float | None = None) -> int:
-    """One check from the idle engine loop: release the kept buffers when
-    the kernel reports memory pressure, or when the memory not wired is
-    under twice the governor's floor. The bytes released."""
+    """One check from the idle engine loop: release deferred prompt clears
+    immediately, or kept buffers when the kernel reports memory pressure
+    or little memory not wired. The bytes released."""
     global _last_check
+    from gmlx.gen import deferred_clear
+
+    if deferred_clear.pending():
+        return release("idle deferred clear")
     if not keep_buffers():
         return 0
     now = time.monotonic() if now is None else now

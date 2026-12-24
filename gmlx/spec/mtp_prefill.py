@@ -627,12 +627,16 @@ def _ckpt_plain_post_prefill(result) -> None:
         elif ckpt_full_store_redundant(m):
             _log.info("APC ckpt post-prefill store skipped: render-stable "
                       "boundary landed")
-        elif ckpt_store(
-                stash["manager"], stash["full_ids"], cache,
-                extra_hash=extra_hash, keep=(m or {}).get("ckpt_p_stable")):
-            if m is not None:
-                m.setdefault("ckpt_stored_boundaries", []).append(
-                    len(stash["full_ids"]))
+        else:
+            # Free deferred prompt scratch before copying the full-prompt KV,
+            # matching speculative._ckpt_post_prefill.
+            deferred_clear.run()
+            if ckpt_store(
+                    stash["manager"], stash["full_ids"], cache,
+                    extra_hash=extra_hash, keep=(m or {}).get("ckpt_p_stable")):
+                if m is not None:
+                    m.setdefault("ckpt_stored_boundaries", []).append(
+                        len(stash["full_ids"]))
     except Exception:
         _log.warning("APC plain post-prefill store failed; continuing",
                      exc_info=True)
@@ -1095,13 +1099,18 @@ def install_full_prompt_mtp_prefill() -> None:
                     _store_after_clear(l0_job)
 
             l0_queue.append(l0_after_first)
-        from gmlx._vendor.mlx_vlm.generate.ar import SpeculativeGenerationBatch
+        from gmlx._vendor.mlx_vlm.generate.ar import (
+            GenerationBatch,
+            SpeculativeGenerationBatch,
+        )
 
         if self.draft_kind != "mtp" or not isinstance(
             result, SpeculativeGenerationBatch
         ):
-            # No owned round follows to run the last chunk's clear.
-            deferred_clear.run()
+            # Plain GenerationBatch runs the deferred clear in _prefill_arm or
+            # after step 1's submit; flush here only for unknown batch types.
+            if not isinstance(result, (GenerationBatch, SpeculativeGenerationBatch)):
+                deferred_clear.run()
             # Stock-path ckpt batches store the full prompt here, the
             # moment the MTP path stores it at rounds entry: prefill just
             # finished, the first token is out, its KV not yet appended.

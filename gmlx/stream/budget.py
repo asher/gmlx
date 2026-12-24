@@ -101,9 +101,11 @@ def _unwired_plus(freeing_bytes: Freeing) -> int | None:
     clear, cap or not, as it reads as wired while a generation holds MLX's
     wired limit raised (``gmlx.cluster.memory.clear_if_dirty``)."""
     from gmlx.cluster import memory as cluster_memory
+    from gmlx.gen import deferred_clear
     from gmlx.serve.capacity import freeing_now
 
     cluster_memory.clear_if_dirty()
+    deferred_clear.run()
     free = unwired_ram_bytes()
     return None if free is None else free + int(freeing_now(freeing_bytes))
 

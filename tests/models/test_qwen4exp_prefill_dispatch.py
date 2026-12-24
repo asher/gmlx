@@ -469,9 +469,9 @@ def test_prefill_forward_leaves_its_last_layer_to_the_caller(monkeypatch):
 @gpu_only
 def test_prefill_forward_runs_a_deferred_clear_after_its_first_submit(
         monkeypatch):
-    """A cache clear a chunk left for the GPU's next work runs once, after
-    the first layer of the next prefill forward is submitted. A decode
-    step leaves it waiting."""
+    """A cache clear a chunk left for the GPU's next work runs once during
+    the next prefill forward after enough rows are submitted to keep the GPU
+    busy, and a decode step leaves it waiting."""
     from gmlx.gen import deferred_clear
 
     m = _train_model()
@@ -491,6 +491,15 @@ def test_prefill_forward_runs_a_deferred_clear_after_its_first_submit(
     monkeypatch.setenv("GMLX_Q4_PLE_EARLY", "0")
     monkeypatch.setattr(q4, "_PLE_EARLY", None)
     mx.eval(m(ids, cache=m.make_cache()))
+    # Short tail chunk waits until multiple layers are queued before clearing.
+    assert events[0] == "submit" and "clear" in events
+    assert events.index("clear") == max(0, len(m.layers) - 2) + 1
+    assert events.count("clear") == 1 and not deferred_clear.pending()
+    # Large chunk (B * T >= 2048) clears right after the first layer submit.
+    events.clear()
+    big = mx.random.randint(0, 32, (64, 32))
+    monkeypatch.setattr(deferred_clear, "_pending", True)
+    mx.eval(m(big, cache=m.make_cache()))
     assert events[:3] == ["submit", "clear", "submit"]
     assert events.count("clear") == 1 and not deferred_clear.pending()
 

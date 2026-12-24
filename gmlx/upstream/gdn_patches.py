@@ -768,7 +768,7 @@ _QKVZ_PACK_TLS = threading.local()
 
 
 def _qkvz_one_row(gdn, inputs, x16=None):
-    """(qkv, z) of 1 to 16 rows as one call on the file's merged
+    """(qkv, z) of 1 to 32 rows as one call on the file's merged
     ``attn_qkv_gate`` rows, which both members view (``_qkvz_rows``, set
     at install), else None: more rows, or a member replaced or wrapped
     since (an adapter, a CPU pin). ``x16``: float32 ``inputs`` already in
@@ -776,7 +776,7 @@ def _qkvz_one_row(gdn, inputs, x16=None):
     in their place."""
     r = gdn.__dict__.get("_qkvz_rows")
     rows = inputs.size // inputs.shape[-1] if inputs.ndim >= 2 else 0
-    if r is None or not (1 <= rows <= 16) or gdn.training:
+    if r is None or not (1 <= rows <= 32) or gdn.training:
         return None
     fused, n, qm, zm, wq, wz = r
     if (gdn.in_proj_qkv is not qm or gdn.in_proj_z is not zm
@@ -798,11 +798,11 @@ def _qkvz_one_row(gdn, inputs, x16=None):
 
 
 def _qkvz_prefill(gdn, inputs):
-    """(qkv, z) of prefill rows (> 16) as one call on the file's merged
+    """(qkv, z) of prefill rows (> 32) as one call on the file's merged
     ``attn_qkv_gate`` rows, else None."""
     r = gdn.__dict__.get("_qkvz_rows")
     rows = inputs.size // inputs.shape[-1] if inputs.ndim >= 2 else 0
-    if r is None or rows <= 16 or gdn.training:
+    if r is None or rows <= 32 or gdn.training:
         return None
     fused, n, qm, zm, wq, wz = r
     if (gdn.in_proj_qkv is not qm or gdn.in_proj_z is not zm
@@ -880,7 +880,7 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
             if (qkv_z is None and not is_folded(self.in_proj_qkv)
                     and not is_folded(self.in_proj_z)):
                 multi = kquant_multi(
-                    (self.in_proj_qkv, self.in_proj_z), x_q, small_rows=(1, 16))
+                    (self.in_proj_qkv, self.in_proj_z), x_q, small_rows=(1, 32))
                 if multi is not None and multi[0] is not None and multi[1] is not None:
                     qkv_z = (multi[0], multi[1])
             if qkv_z is None:

@@ -181,7 +181,7 @@ def test_a_wide_forward_gives_the_blocks_output(kern_calls):
     """Past the fused widths the block runs its stock forward: the parts
     call hands back its output and the combine takes it as is."""
     layer = _layer()
-    h, x, inj = _hx(1, 24)
+    h, x, inj = _hx(1, 40)
     r = layer.mlp.kq_tail_parts(x)
     assert not isinstance(r, tuple)
     assert mx.array_equal(r, layer.mlp(x)).item()

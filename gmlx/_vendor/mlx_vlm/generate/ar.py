@@ -1715,6 +1715,11 @@ class GenerationBatch:
             self._next_raw = None
             self._kq_owed = (inputs, self._current_lps, prev_top_idx, prev_top_lp)
             self._kq_owed_lazy_quiet = None
+            # gmlx: run a deferred prompt clear before _emit() syncs so a
+            # 2-token reply overlaps the clear with its in-flight final step.
+            from gmlx.gen import deferred_clear as _deferred_clear
+
+            _deferred_clear.run()
             out = self._emit(inputs, self._current_lps, prev_top_idx, prev_top_lp)
             self._kq_owed = None
             # gmlx: settle completed bound-decode buffers before final emit.
@@ -1766,6 +1771,10 @@ class GenerationBatch:
             self._kq_owed = (inputs, None, None, None)
             self._kq_owed_lazy_quiet = None
             mx.async_eval(self._next_tokens)
+            # gmlx: free any deferred prompt scratch while the GPU runs this step.
+            from gmlx.gen import deferred_clear as _deferred_clear
+
+            _deferred_clear.run()
             out = self._emit(inputs, None, None, None)
             self._kq_owed = None
             # gmlx: non-blockingly reap completed bound-decode buffers and surface Metal errors.
@@ -1789,6 +1798,10 @@ class GenerationBatch:
         self._kq_owed = (inputs, self._current_lps, prev_top_idx, prev_top_lp)
         self._kq_owed_lazy_quiet = lazy_proc_quiet
         mx.async_eval(*eval_targets)
+        # gmlx: free any deferred prompt scratch while the GPU runs this step.
+        from gmlx.gen import deferred_clear as _deferred_clear
+
+        _deferred_clear.run()
         out = self._emit(inputs, self._current_lps, prev_top_idx, prev_top_lp)
         self._kq_owed = None
         self._kq_owed_lazy_quiet = None
@@ -2136,6 +2149,10 @@ class GenerationBatch:
             self.logits_processors = []
             self.thinking_budget_criteria = []
             self._kq_filter_lazy = False
+            # gmlx: settle any deferred prompt clear when the batch drains.
+            from gmlx.gen import deferred_clear as _deferred_clear
+
+            _deferred_clear.run()
         else:
             # gmlx: pooled ArraysCache filters slots in-place without copying
             # GDN state, so batch-eval any small metadata arrays once after the
@@ -3103,6 +3120,10 @@ class PromptProcessingBatch:
         ]
         eval_targets.extend(self._finished_prompt_logits[i] for i in finished_rows)
         mx.async_eval(eval_targets)
+        # gmlx: free the prior chunk's scratch while the GPU runs this chunk.
+        from gmlx.gen import deferred_clear as _deferred_clear
+
+        _deferred_clear.run()
         # gmlx: the chunk's reads of a held table are submitted with the
         # cache states, so the checkpoint store's room making may drop it.
         _pass_submitted()
@@ -3122,9 +3143,9 @@ class PromptProcessingBatch:
             self._prompt_kwargs[k] = _slice_sequence_aligned_prompt_kwarg(
                 k, self._prompt_kwargs[k], start=n
             )
-        # gmlx: book what the process held before the clear.
-        _note_own_before_clear()
-        mx.clear_cache()
+        # gmlx: defer chunk clear past generate()/token 1 when headroom holds.
+        if not _env_bool("GMLX_SPEC_KEEP_BUFFERS", False):
+            _deferred_clear.at_chunk_end()
         return n
 
     def record_prompt_time(self, elapsed_s: float) -> None:
@@ -3483,20 +3504,26 @@ class PromptProcessingBatch:
         return rope_deltas
 
 
-def _kq_clear_after_prompt(alone: bool) -> None:
+def _kq_clear_after_prompt(
+    alone: bool, *, settled_mark: Optional[int] = None
+) -> None:
     """gmlx: the cache clear at the end of the step that ran a prompt
-    batch's generate(). A batch ``alone`` starts its own rounds: a clear
-    its last chunk left for the first decode round frees the same buffers
-    there, after the first token is out (gmlx.gen.deferred_clear). Any
-    other batch clears here, before its first tokens go out: it joins
-    running rounds or waits for another prefill."""
+    batch's generate(). A batch ``alone`` starts its own rounds: arm a
+    deferred clear (under headroom guards) so the next GPU submit frees
+    the prompt scratch after token one is out (gmlx.gen.deferred_clear).
+    Any other batch clears here unless ``settled_mark`` shows the first
+    emit already cleared it."""
     from gmlx.gen import deferred_clear as _deferred_clear
 
-    if not (alone and _deferred_clear.pending()):
-        # gmlx: book what the process held before the clear.
-        _note_own_before_clear()
-        mx.clear_cache()
-        _deferred_clear.settled()
+    if alone:
+        _deferred_clear.at_chunk_end()
+        return
+    if settled_mark is not None and _deferred_clear.clears() != settled_mark:
+        return
+    # gmlx: book what the process held before the clear.
+    _note_own_before_clear()
+    mx.clear_cache()
+    _deferred_clear.settled()
 
 
 class BatchGenerator:
@@ -4023,6 +4050,11 @@ class BatchGenerator:
         if self._wire_stack is not None:
             self._wire_stack.close()
             self._wire_stack = None
+        # gmlx: flush a deferred prompt clear on close so teardown or errors
+        # do not leak a pending clear into the next generator or engine.
+        _dc = sys.modules.get("gmlx.gen.deferred_clear")
+        if _dc is not None and _dc.pending():
+            _dc.run()
 
     def __del__(self):
         self.close()
@@ -4372,9 +4404,15 @@ class BatchGenerator:
             alone = self._kq_alone()
             self._extend_generation_batch(gen_batch)
             self._prompt_batch = None
+            from gmlx.gen import deferred_clear as _deferred_clear
+
+            clear_mark = _deferred_clear.clears()
             generation_responses = [*generation_responses, *self._kq_first_now(alone)]
             if not _env_bool("GMLX_SPEC_KEEP_BUFFERS", False):
-                _kq_clear_after_prompt(alone)
+                _kq_clear_after_prompt(
+                    alone and len(self._generation_batch) > 0,
+                    settled_mark=clear_mark,
+                )
             return prompt_responses, generation_responses
 
         num_active = len(self._generation_batch)
@@ -4429,15 +4467,16 @@ class BatchGenerator:
                     alone = self._kq_alone()
                     self._extend_generation_batch(gen_batch)
                     self._prompt_batch = None
+                    from gmlx.gen import deferred_clear as _deferred_clear
+
+                    clear_mark = _deferred_clear.clears()
                     generation_responses = [
                         *generation_responses, *self._kq_first_now(alone)]
                     if not _env_bool("GMLX_SPEC_KEEP_BUFFERS", False):
-                        # gmlx: book what the process held before the clear.
-                        _note_own_before_clear()
-                        mx.clear_cache()
-                        from gmlx.gen import deferred_clear as _deferred_clear
-
-                        _deferred_clear.settled()
+                        _kq_clear_after_prompt(
+                            alone and len(self._generation_batch) > 0,
+                            settled_mark=clear_mark,
+                        )
                 return prompt_responses, generation_responses
 
             self._unprocessed_sequences = self._unprocessed_sequences[n:]
@@ -4516,14 +4555,16 @@ class BatchGenerator:
                 alone = self._kq_alone()
                 self._extend_generation_batch(gen_batch)
                 self._prompt_batch = None
-                generation_responses = [
-                    *generation_responses, *self._kq_first_now(alone)]
-                # gmlx: book what the process held before the clear.
-                _note_own_before_clear()
-                mx.clear_cache()
                 from gmlx.gen import deferred_clear as _deferred_clear
 
-                _deferred_clear.settled()
+                clear_mark = _deferred_clear.clears()
+                generation_responses = [
+                    *generation_responses, *self._kq_first_now(alone)]
+                if not _env_bool("GMLX_SPEC_KEEP_BUFFERS", False):
+                    _kq_clear_after_prompt(
+                        alone and len(self._generation_batch) > 0,
+                        settled_mark=clear_mark,
+                    )
 
             return prompt_responses, generation_responses
 

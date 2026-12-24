@@ -84,7 +84,7 @@ def _ops(layer, x, monkeypatch):
     return out
 
 
-@pytest.mark.parametrize("B,T", [(1, 17), (1, 64), (1, 300), (2, 41),
+@pytest.mark.parametrize("B,T", [(1, 33), (1, 64), (1, 300), (2, 41),
                                  (1, 1031)])
 @pytest.mark.parametrize("concat", [True, False])
 @pytest.mark.parametrize("row_map", [True, False])

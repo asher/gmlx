@@ -20,7 +20,10 @@ def rig(monkeypatch):
         state["clears"] += 1
         state["cache"] = 0
 
+    from gmlx.gen import deferred_clear
+
     monkeypatch.setenv("GMLX_SPEC_KEEP_BUFFERS", "1")
+    monkeypatch.setattr(deferred_clear, "_pending", False)
     monkeypatch.setattr(ir.mx, "get_cache_memory", lambda: state["cache"])
     monkeypatch.setattr(ir.mx, "clear_cache", clear)
     monkeypatch.setattr(ir, "_pressure_level", lambda: state["level"])
@@ -98,3 +101,38 @@ def test_a_model_load_is_measured_without_the_kept_buffers(rig, monkeypatch):
     monkeypatch.setenv("GMLX_SPEC_KEEP_BUFFERS", "0")
     with pytest.raises(capacity.LoadDeferred):
         capacity.preload_gate(weights, "m")
+
+
+def test_pending_deferred_clear_flushes_at_idle_preload_and_unwired_read(
+    rig, monkeypatch
+):
+    """With GMLX_SPEC_KEEP_BUFFERS=0, a pending deferred prompt clear still
+    flushes at idle_check, before_load_gate (via preload_gate), and
+    budget.unwired_cleared."""
+    import gmlx.gen.prefill_decay as pd
+    from gmlx.gen import deferred_clear
+    from gmlx.stream import budget
+
+    monkeypatch.setenv("GMLX_SPEC_KEEP_BUFFERS", "0")
+    monkeypatch.setattr(deferred_clear, "_pending", True)
+    assert ir.idle_check(now=10.0) == 4 * GB
+    assert rig["clears"] == 1 and not deferred_clear.pending()
+
+    # Preload gate (used by second model and image loads) flushes pending clear.
+    rig["cache"] = 4 * GB
+    monkeypatch.setattr(deferred_clear, "_pending", True)
+    monkeypatch.setattr(capacity, "overcommit", lambda: False)
+    monkeypatch.setattr(capacity, "cap_applies", lambda: True)
+    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 100 * GB)
+    monkeypatch.setattr(capacity, "working_set_bytes", lambda: 100 * GB)
+    monkeypatch.setattr(capacity, "_kernel_gate", lambda *a, **kw: None)
+    monkeypatch.setattr(pd, "headroom_bytes", lambda: 12 * GB - rig["cache"])
+    capacity.preload_gate(10 * GB, "m")
+    assert rig["clears"] == 2 and not deferred_clear.pending()
+
+    # Off-decode unwired_cleared flushes pending deferred clear before reading.
+    rig["cache"] = 4 * GB
+    monkeypatch.setattr(deferred_clear, "_pending", True)
+    monkeypatch.setattr(budget, "unwired_ram_bytes", lambda: 50 * GB)
+    assert budget.unwired_cleared() == 50 * GB
+    assert rig["clears"] == 3 and not deferred_clear.pending()
