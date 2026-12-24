@@ -127,10 +127,15 @@ def exit_on_sigterm() -> None:
     the workers' stops, the held prompt cache stores, the APC disk drain
     and the residency flush. uvicorn takes SIGTERM while it serves, then
     puts back the handler it found and raises the signal again, and the
-    default handler would end the process there, before atexit. The exit
+    default handler would end the process there, before atexit. Only
+    Python's default handling (SIG_DFL) is replaced, so a parent that
+    ignored SIGTERM or installed its own handler keeps it. The exit
     status is 143, what a shell reports for a SIGTERM death. Main thread
     only."""
     import signal
+
+    if signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
+        return
 
     def _exit(signum, _frame):
         raise SystemExit(128 + signum)

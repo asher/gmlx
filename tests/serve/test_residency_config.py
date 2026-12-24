@@ -308,8 +308,10 @@ def install_with_fakes(monkeypatch, env=None, **kwargs):
         RLock=threading.RLock, Lock=threading.Lock,
         Condition=threading.Condition,
         current_thread=threading.current_thread)
+    from gmlx.serve import exit_join
+
     monkeypatch.setattr(residency, "threading", fake_threading)
-    monkeypatch.setattr(residency.atexit, "register", lambda fn: None)
+    monkeypatch.setattr(exit_join, "at_exit", lambda fn, *, first=False: None)
     residency.install_gguf_residency_pool(**kwargs)
     return pkg._kq_residency_pool, app, threads
 

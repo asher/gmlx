@@ -699,22 +699,52 @@ class _FakeDrafter:
         self._caches = list(caches)
 
 
-def test_sidecar_store_lookup_round_trip():
+@pytest.mark.parametrize("kind", ["plain", "one-row-batch", "left-padded"])
+def test_sidecar_store_lookup_round_trip(kind):
+    from gmlx.cache.snapshot import _sidecar_index
+
     mgr = _manager()
     try:
         ids = list(range(1, 13))  # 12 prompt tokens
-        drafter = _FakeDrafter([_kv_row(12, 0)])  # head offset == prompt len
+        plain = _kv_row(12, 0)  # head offset == prompt len
+        if kind == "plain":
+            head = plain
+        elif kind == "one-row-batch":
+            head = BatchKVCache.merge([plain])
+        else:
+            # A 1-row BatchKVCache with 4 leading left-pad columns before the
+            # 12 real tokens (offset == 12, _idx == 16).
+            head = BatchKVCache([4])
+            pad = mx.zeros((1, H, 4, D), dtype=mx.float32)
+            head.update_and_fetch(
+                mx.concatenate([pad, plain.keys[..., :12, :]], axis=2),
+                mx.concatenate([pad, plain.values[..., :12, :]], axis=2),
+            )
+            mx.eval(head.keys, head.values)
+            assert int(head.left_padding[0].item()) == 4
+        drafter = _FakeDrafter([head])
         assert drafter_sidecar_store(mgr, drafter, ids, 10, extra_hash=0)
         # continuation prompt hits at exactly the stored prefix
         cont = ids + [200, 201, 202]
         side = drafter_sidecar_lookup(mgr, cont, 10, extra_hash=0)
         assert side is not None and len(side) == 1
-        assert side[0].offset == 10  # trimmed to the stored prefix
-        assert mx.array_equal(
-            side[0].keys[..., :10, :],
-            drafter._caches[0].keys[..., :10, :])
-        # live drafter cache untouched by the store (clone-then-trim)
-        assert drafter._caches[0].offset == 12
+        assert side[0].offset == 10  # stored prefix
+        assert mx.array_equal(side[0].keys, plain.keys[..., :10, :])
+        assert mx.array_equal(side[0].values, plain.values[..., :10, :])
+        # The index holds only the rows stored, not the full head buffer.
+        (held,) = _sidecar_index(mgr).values()
+        assert held[0].keys.shape[2] == 10
+        assert held[0].values.shape[2] == 10
+        # Live drafter cache untouched by the store.
+        assert int(head.offset) == 12 and head.keys.shape[2] >= 12
+        # Storing all 12 rows (excess == 0) also stores exact 12-row buffers.
+        assert drafter_sidecar_store(mgr, drafter, ids, 12, extra_hash=0)
+        side_full = drafter_sidecar_lookup(mgr, cont, 12, extra_hash=0)
+        assert side_full is not None and side_full[0].offset == 12
+        assert mx.array_equal(side_full[0].keys, plain.keys[..., :12, :])
+        assert mx.array_equal(side_full[0].values, plain.values[..., :12, :])
+        assert side_full[0].keys.shape[2] == 12
+        assert side_full[0].values.shape[2] == 12
     finally:
         mgr.close()
 
@@ -906,6 +936,70 @@ def test_a_sidecar_loaded_from_disk_keeps_the_index_within_its_budget(
         assert _side_keys(mgr) == [201, 1]
     finally:
         mgr.close()
+
+
+def test_sidecar_budget_counts_backing_buffers_and_disk_load_has_no_spare(
+        tmp_path, monkeypatch):
+    """1) A non-plain cache whose trim() leaves backing rows behind must be
+    priced by its backing buffer bytes so multi-entry eviction holds the byte
+    budget (not just trimmed state). 2) A disk lookup for a much longer
+    continuation prompt caches zero spare rows in the sidecar index."""
+    import gmlx.cache.snapshot as cs
+    from gmlx._vendor.mlx_vlm.apc import APCManager, DiskBlockStore
+    from gmlx.cache.snapshot import _sidecar_index
+    from test_ckpt_tier import drain_disk
+
+    class _TrimLeavesSlackCache(KVCache):
+        # Subclass so _first_rows returns None and trim() keeps backing rows.
+        pass
+
+    def _slack_row(length, salt):
+        c = _TrimLeavesSlackCache()
+        k = (mx.arange(length * H * D).reshape(1, H, length, D) + salt).astype(
+            mx.float32)
+        c.update_and_fetch(k, k + 1000.0)
+        mx.eval(c.keys, c.values)
+        return c
+
+    # Each 40-row cache trimmed to 10 rows holds 40 backing rows = 4 * _SIDE_BYTES.
+    backing_entry_bytes = 4 * _SIDE_BYTES
+    # Budget allows one entry of 40 backing rows, not two. State-only pricing
+    # (10 rows each) would fit both and hold 2x over budget.
+    monkeypatch.setattr(cs, "_SIDECAR_BUDGET_BYTES",
+                        backing_entry_bytes + _SIDE_BYTES)
+    mgr = _manager()
+    try:
+        ids_a = list(range(1, 45))
+        ids_b = list(range(201, 245))
+        assert drafter_sidecar_store(mgr, _FakeDrafter([_slack_row(40, 1)]),
+                                     ids_a, 10)
+        assert drafter_sidecar_store(mgr, _FakeDrafter([_slack_row(40, 2)]),
+                                     ids_b, 10)
+        idx = _sidecar_index(mgr)
+        actual = sum(c.keys.nbytes + c.values.nbytes
+                     for v in idx.values() for c in v)
+        assert len(idx) == 1 and actual <= backing_entry_bytes + _SIDE_BYTES
+    finally:
+        mgr.close()
+
+    # Disk restore with a 400-token continuation for a 20-token prefix must
+    # cache exact 20-row buffers (zero spare rows) in the sidecar index.
+    mgr_disk = APCManager(num_blocks=64, block_size=16,
+                          disk=DiskBlockStore(tmp_path / "apc", namespace="s"))
+    try:
+        ids = list(range(1, 25))
+        assert drafter_sidecar_store(mgr_disk, _FakeDrafter([_kv_row(24, 9)]),
+                                     ids, 20)
+        drain_disk(mgr_disk.disk)
+        _sidecar_index(mgr_disk).clear()
+        long_cont = ids + list(range(1000, 1380))
+        side = drafter_sidecar_lookup(mgr_disk, long_cont, 20)
+        assert side is not None and side[0].offset == 20
+        (held,) = _sidecar_index(mgr_disk).values()
+        assert held[0].keys.shape[2] == 20
+        assert held[0].values.shape[2] == 20
+    finally:
+        mgr_disk.close()
 
 
 def test_sidecar_store_guards():

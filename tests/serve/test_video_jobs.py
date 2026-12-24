@@ -313,6 +313,85 @@ def _restart(store, clock):
     return again
 
 
+def test_a_job_cut_off_by_server_exit_keeps_its_record_without_traceback(
+        tmp_path, caplog):
+    """Ctrl-C ends uvicorn while a video job is running and another is queued
+    behind it. SingleWorker.submit turns the interpreter-shutdown RuntimeError
+    into ServerExiting, failure() re-raises it without logging a traceback,
+    drive() leaves the running job in_progress and never starts the queued
+    job, and the next server restart marks both as server_restarted."""
+    from gmlx.serve.subservice import (
+        ServerExiting,
+        SingleWorker,
+        end_serving,
+        run_on_worker,
+    )
+
+    class _ShutdownPool:
+        def submit(self, fn, *args, **kwargs):
+            raise RuntimeError("cannot schedule new futures after "
+                               "interpreter shutdown")
+
+    worker = SingleWorker("test-video-shutdown")
+    worker._executor = _ShutdownPool()
+
+    # Before serving ends, an executor RuntimeError stays a plain RuntimeError.
+    with pytest.raises(RuntimeError) as ei:
+        worker.submit(lambda: 1)
+    assert not isinstance(ei.value, ServerExiting)
+
+    # A live SingleWorker also refuses new work immediately once end_serving()
+    # has run, before Python tears down its ThreadPoolExecutor, so run_clip()
+    # cannot launch a new encode/clip step during shutdown.
+    live_worker = SingleWorker("test-video-live")
+    ran_live = []
+    try:
+        assert live_worker.run(lambda: ran_live.append("before") or 1) == 1
+
+        ran = []
+        released = []
+
+        class _FakeHold:
+            def release(self):
+                released.append(True)
+
+        def run(job, store):
+            ran.append(job.id)
+            end_serving()
+            hold = _FakeHold()
+            try:
+                live_worker.run(lambda: ran_live.append("after"))
+            except Exception as e:  # noqa: BLE001 - matches run_clip's mapping
+                raise vj.failure(e) from None
+            finally:
+                hold.release()
+
+        store, clock, driver = _store(tmp_path, run)
+        cut, queued = _submit(store), _submit(store)
+        with caplog.at_level("ERROR"):
+            driver.run()
+        assert ran == [cut.id]
+        assert ran_live == ["before"]
+        assert released == [True]
+        # Verify run_on_worker and reserved() propagate ServerExiting cleanly.
+        with pytest.raises(ServerExiting):
+            run_on_worker(worker, lambda: 1, error_cls=ValueError, what="step")
+        with pytest.raises(ServerExiting):
+            with live_worker.reserved():
+                pass
+    finally:
+        if live_worker._executor is not None:
+            live_worker._executor.shutdown(wait=True)
+    assert (store.get(cut.id)["status"], store.get(cut.id)["error"]) == (
+        "in_progress", None)
+    assert _on_disk(store, cut.id)["status"] == "in_progress"
+    assert _on_disk(store, queued.id)["status"] == "queued"
+    assert "video job failed" not in caplog.text
+    again = _restart(store, clock)
+    for job in (cut, queued):
+        assert again.get(job.id)["error"]["code"] == "server_restarted"
+
+
 def test_a_deleted_job_stays_gone_with_a_copy_of_its_record_beside(
         tmp_path):
     """A copy of a record, as the Finder names one, holds the job's id

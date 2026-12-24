@@ -424,6 +424,10 @@ def run_transcription(audio_bytes: bytes, *, filename: str, configured_model: st
     except STTRequestError:
         raise
     except Exception as exc:
+        from .subservice import ServerExiting
+
+        if isinstance(exc, ServerExiting):
+            raise
         raise RuntimeError(f"transcription failed: {exc}") from exc
     finally:
         tmp.close()
@@ -453,5 +457,9 @@ def _run_companion(audio_bytes: bytes, target: str, fmt: str, task: str):
     except asr_service.ASRRequestError as exc:
         raise STTRequestError(exc.status_code, str(exc)) from None
     except Exception as exc:
+        from .subservice import ServerExiting
+
+        if isinstance(exc, ServerExiting):
+            raise
         raise RuntimeError(f"transcription failed: {exc}") from exc
     return format_result({"text": text}, fmt, task=task)

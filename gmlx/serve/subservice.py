@@ -14,6 +14,26 @@ import sys
 import threading
 
 
+class ServerExiting(RuntimeError):
+    """A worker job refused because the server has stopped serving or its
+    exit hook has started."""
+
+
+_SERVING_ENDED = False
+
+
+def serving_ended() -> bool:
+    """Whether the server has stopped serving. Python ends its thread pools
+    before running exit hooks, so from here workers take no new jobs."""
+    return _SERVING_ENDED
+
+
+def end_serving() -> None:
+    """Record that the server has stopped serving, once uvicorn returns."""
+    global _SERVING_ENDED
+    _SERVING_ENDED = True
+
+
 @contextlib.contextmanager
 def media_job():
     """The state a served image or video job runs in on its worker: the
@@ -60,13 +80,29 @@ class SingleWorker:
 
     def submit(self, fn, /, *args, **kwargs) -> concurrent.futures.Future:
         if self._scope is None:
-            return self.get().submit(fn, *args, **kwargs)
+            return self._queue(fn, *args, **kwargs)
 
         def scoped():
             with self._scope():
                 return fn(*args, **kwargs)
 
-        return self.get().submit(scoped)
+        return self._queue(scoped)
+
+    def _queue(self, fn, /, *args, **kwargs) -> concurrent.futures.Future:
+        from . import exit_join
+
+        if serving_ended() or exit_join.exiting():
+            raise ServerExiting(
+                "the server is exiting, its workers take no job now"
+            )
+        try:
+            return self.get().submit(fn, *args, **kwargs)
+        except RuntimeError:
+            if serving_ended() or exit_join.exiting():
+                raise ServerExiting(
+                    "the server is exiting, its workers take no job now"
+                ) from None
+            raise
 
     def on_thread(self) -> bool:
         """True on the worker's own thread."""
@@ -279,13 +315,11 @@ def release(worker: SingleWorker, *holders) -> concurrent.futures.Future:
 
 def run_on_worker(worker: SingleWorker, job, *, error_cls, what: str):
     """Run ``job`` on the service's worker and unwrap the result: 4xx request
-    errors and ``FileNotFoundError`` (the endpoint's 404) pass through;
-    anything else surfaces as the route's 500."""
+    errors, ``FileNotFoundError`` (the endpoint's 404), and ``ServerExiting``
+    pass through; anything else surfaces as the route's 500."""
     try:
         return worker.submit(job).result()
-    except error_cls:
-        raise
-    except FileNotFoundError:
+    except (error_cls, FileNotFoundError, ServerExiting):
         raise
     except Exception as exc:
         raise RuntimeError(f"{what} failed: {exc}") from exc

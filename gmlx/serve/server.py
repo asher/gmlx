@@ -3947,6 +3947,9 @@ def _serve_uvicorn(app, **kwargs) -> None:
         error = e
         raise
     finally:
+        from .subservice import end_serving
+
+        end_serving()
         end_if_loading(code, error)
 
 
