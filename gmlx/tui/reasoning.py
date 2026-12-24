@@ -680,11 +680,8 @@ def _jinja_code(template: str) -> str:
                      for tag in _JINJA_TAG_RE.findall(template))
 
 
-def _inputs(template: str) -> frozenset[str] | None:
-    """The variables ``template`` reads from its caller, or None when it
-    does not parse. A name the template sets before every use (V4.1 derives
-    its own ``thinking_mode`` from ``enable_thinking``) is not one of them,
-    so passing it would be a no-op."""
+@functools.lru_cache(maxsize=32)
+def _inputs_cached(template: str) -> frozenset[str] | None:
     try:
         from jinja2 import meta
 
@@ -694,6 +691,16 @@ def _inputs(template: str) -> frozenset[str] | None:
             parse_chat_template(template)))
     except Exception:
         return None
+
+
+def _inputs(template: str) -> frozenset[str] | None:
+    """The variables ``template`` reads from its caller, or None when it
+    does not parse. A name the template sets before every use (V4.1 derives
+    its own ``thinking_mode`` from ``enable_thinking``) is not one of them,
+    so passing it would be a no-op."""
+    if not isinstance(template, str):
+        return None
+    return _inputs_cached(template)
 
 
 def _reads(template: str, name: str) -> bool:
@@ -860,13 +867,20 @@ def qwen4_off(template: str) -> str | None:
                  if _qwen4_renders(template, e, False)), None)
 
 
+@functools.lru_cache(maxsize=32)
+def _qwen4_levels_cached(template: str) -> tuple[str, ...]:
+    off = qwen4_off(template)
+    return tuple(([off] if off else []) + [
+        e for e in _EFFORT_CANDIDATES if _qwen4_renders(template, e, True)])
+
+
 def qwen4_levels(template: str) -> list[str]:
     """The reasoning effort levels a Qwen4-style template takes: its off
     level, then those of :data:`_EFFORT_CANDIDATES` it renders with
     thinking on."""
-    off = qwen4_off(template)
-    return ([off] if off else []) + [
-        e for e in _EFFORT_CANDIDATES if _qwen4_renders(template, e, True)]
+    if not isinstance(template, str):
+        return []
+    return list(_qwen4_levels_cached(template))
 
 
 def qwen4_effort(value, template: str) -> str | None:

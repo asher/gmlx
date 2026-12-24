@@ -203,11 +203,8 @@ _SKIP_WRAP_PHRASE = (
 )
 
 
-def think_pairs_in(template) -> list:
-    """Every ``_THINK_PAIRS`` spelling ``template`` names, in table order.
-    Most templates name one; K2 Horizon names one per reasoning effort."""
-    if not isinstance(template, str) or not template:
-        return []
+@functools.lru_cache(maxsize=32)
+def _think_pairs_cached(template: str) -> tuple[tuple[str, str], ...]:
     pairs = [p for p in _THINK_PAIRS if p[0] in template
              or (p[1] in template and p not in _START_ONLY_PAIRS)]
     # Kimi-K3 builds its markers by macro concatenation ('<|open|>' + tag +
@@ -221,7 +218,15 @@ def think_pairs_in(template) -> list:
     # literal pair is not in the template source either.
     if not pairs and all(s in template for s in _HY4_FORMAT_MARKS):
         pairs = [("<think:6124c78e>", "</think:6124c78e>")]
-    return pairs
+    return tuple(pairs)
+
+
+def think_pairs_in(template) -> list:
+    """Every ``_THINK_PAIRS`` spelling ``template`` names, in table order.
+    Most templates name one; K2 Horizon names one per reasoning effort."""
+    if not isinstance(template, str) or not template:
+        return []
+    return list(_think_pairs_cached(template))
 
 
 _HY4_FORMAT_MARKS = ("HYTK = ':6124c78e'", "'<think{}>'.format(HYTK)",

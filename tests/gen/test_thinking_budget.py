@@ -1493,3 +1493,19 @@ def test_a_raw_prompt_resolves_once_per_request():
     # Another prompt on the same arguments resolves again.
     other = tb.request_think_markers(args, None, mx.array([[1, 2]]), _Tok())
     assert other is not first and len(decodes) == 2
+
+
+def test_think_pairs_in_caches_and_returns_fresh_list():
+    from gmlx.gen import thinking_budget as tb
+
+    tb._think_pairs_cached.cache_clear()
+    tpl = "{% if enable_thinking %}<think></think>{% endif %}"
+    first = tb.think_pairs_in(tpl)
+    assert first == [("<think>", "</think>")]
+    first.append(("mutated", "mutated"))
+    second = tb.think_pairs_in(tpl)
+    assert second == [("<think>", "</think>")]
+    assert tb._think_pairs_cached.cache_info().hits >= 1
+    assert tb.think_pairs_in(None) == []
+    assert tb.think_pairs_in({}) == []
+    assert tb.think_pairs_in([]) == []

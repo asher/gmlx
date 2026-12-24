@@ -1473,6 +1473,10 @@ class GenerationBatch:
         self._next_top_idx = None
         self._next_top_lp = None
         self._next_raw = None
+        # gmlx: state for emitting token 1 at prefill end before step 1 runs.
+        self._kq_emit_only = False
+        self._kq_pending_inputs = None
+        self._kq_forced_next = None
 
         # Per-sequence MRoPE delta
         self._rope_deltas = None
@@ -1540,6 +1544,123 @@ class GenerationBatch:
             sampled = sampled[:, 0]
         return sampled
 
+    def _run_forward(self, inputs, *, pos_offset: int = 1, forced=None):
+        """gmlx: build one decode forward from ``inputs`` and apply any
+        deferred forced replacements (from an early token-1 emit)."""
+        fwd_kwargs = {}
+        if self._rope_deltas is not None:
+            fwd_kwargs["rope_deltas"] = self._rope_deltas
+
+        # gmlx: per-row settings; logprobs are f32 of the raw logits.
+        rows = _rows_for(self, self.uids)
+        wants_lp = any(r.logprobs for r in rows)
+        k = _logprobs_cap(self) if any(r.top_k > 0 for r in rows) else 0
+
+        # gmlx: from the forward to the sample, a failure leaves the KV and
+        # a grammar holding ``inputs``; a retry would feed it again.
+        try:
+            # gmlx: a speaking row needs the hidden state, which the fused
+            # step does not give.
+            sampled = (
+                None
+                if _speech_rows.rows_of(self)
+                else self._fused_greedy_step(inputs, fwd_kwargs, rows)
+            )
+            raw = None
+            if sampled is None:
+                sampled, raw = self._forward_and_sample(
+                    inputs, fwd_kwargs, wants_lp, k, pos_offset=pos_offset
+                )
+                fused = False
+            else:
+                fused = True
+            # gmlx: lazy penalty states recorded by _forward_and_sample.
+            lazy_proc_states = getattr(self, "_kq_lazy_proc_states", ())
+            lazy_proc_quiet = getattr(self, "_kq_lazy_proc_quiet", None)
+            self._kq_lazy_proc_states = ()
+            self._kq_lazy_proc_quiet = None
+        except BaseException as e:
+            _mark_broken(e, self.uids)
+            raise
+
+        if forced and any(t is not None for t in forced):
+            force_mask = mx.array(
+                [t is not None for t in forced], dtype=mx.bool_
+            )
+            replacements = mx.array(
+                [t if t is not None else 0 for t in forced],
+                dtype=sampled.dtype,
+            )
+            sampled = mx.where(force_mask, replacements, sampled)
+
+        if fused:
+            return sampled, None, None, None, None, [sampled], None, True
+
+        eval_targets = [sampled]
+        if lazy_proc_states:
+            # gmlx: keep lazy penalty counts bounded in graph depth.
+            eval_targets.extend(lazy_proc_states)
+        if wants_lp:
+            next_lps = raw[mx.arange(sampled.shape[0]), sampled]
+            eval_targets.append(next_lps)
+            next_raw = (
+                raw
+                if any(c is not None for c in self.thinking_budget_criteria)
+                else None
+            )
+        else:
+            next_lps = None
+            next_raw = None
+
+        if k > 0:
+            top_idx, top_lp = top_logprobs(raw, k)
+            eval_targets.extend([top_idx, top_lp])
+        else:
+            top_idx = None
+            top_lp = None
+
+        return (
+            sampled,
+            next_lps,
+            top_idx,
+            top_lp,
+            next_raw,
+            eval_targets,
+            lazy_proc_quiet,
+            False,
+        )
+
+    def _prime_pending(self) -> None:
+        """gmlx: run the deferred token-1 forward so ``_next_tokens`` holds
+        token 2 again before emitting or extending."""
+        pending_inputs = self._kq_pending_inputs
+        forced = getattr(self, "_kq_forced_next", None)
+        self._kq_pending_inputs = None
+        self._kq_forced_next = None
+        (
+            sampled,
+            next_lps,
+            top_idx,
+            top_lp,
+            _next_raw,
+            eval_targets,
+            lazy_proc_quiet,
+            _fused,
+        ) = self._run_forward(pending_inputs, pos_offset=0, forced=forced)
+        self._next_tokens = sampled
+        self._next_lps = next_lps
+        self._next_top_idx = top_idx
+        self._next_top_lp = top_lp
+        self._next_raw = None
+        if lazy_proc_quiet is not None:
+            # gmlx: token 1 is already materialized; mirror it into
+            # token_context before async_eval so a refusal leaves state aligned.
+            self._ensure_token_context()
+            for i, token in enumerate(pending_inputs.tolist()):
+                if i not in lazy_proc_quiet:
+                    self.token_context[i].append(token)
+        mx.async_eval(*eval_targets)
+
     def _step(self):
         """Perform one generation step with double buffering."""
         # gmlx: a step that failed after its sample owes the token it was
@@ -1570,6 +1691,10 @@ class GenerationBatch:
                     if i not in owed_quiet:
                         self.token_context[i].append(token)
             return out
+        # gmlx: if token 1 was emitted at prefill end, run its deferred
+        # forward now to produce token 2 before checking _ends_on_this_emit.
+        if getattr(self, "_kq_pending_inputs", None) is not None:
+            self._prime_pending()
         self._current_tokens = self._next_tokens
         self._current_lps = self._next_lps
         inputs = self._current_tokens
@@ -1597,47 +1722,42 @@ class GenerationBatch:
                     raise
             return out
 
-        fwd_kwargs = {}
-        if self._rope_deltas is not None:
-            fwd_kwargs["rope_deltas"] = self._rope_deltas
+        # gmlx: send token 1 from the prefill tick without waiting for step 1;
+        # the next tick runs _prime_pending() on ``inputs`` to produce token 2.
+        if getattr(self, "_kq_emit_only", False):
+            prev_top_idx = self._next_top_idx
+            prev_top_lp = self._next_top_lp
+            self._next_tokens = None
+            self._next_lps = None
+            self._next_top_idx = None
+            self._next_top_lp = None
+            self._next_raw = None
+            self._kq_pending_inputs = inputs
+            self._kq_forced_next = None
+            self._kq_owed = (inputs, self._current_lps, prev_top_idx, prev_top_lp)
+            self._kq_owed_lazy_quiet = None
+            out = self._emit(inputs, self._current_lps, prev_top_idx, prev_top_lp)
+            self._kq_owed = None
+            return out
 
-        # gmlx: per-row settings; logprobs are f32 of the raw logits.
-        rows = _rows_for(self, self.uids)
-        wants_lp = any(r.logprobs for r in rows)
-        k = _logprobs_cap(self) if any(r.top_k > 0 for r in rows) else 0
-        self._next_raw = None
-
-        # gmlx: from the forward to the sample, a failure leaves the KV and
-        # a grammar holding ``inputs``; a retry would feed it again.
-        try:
-            # gmlx: a speaking row needs the hidden state, which the fused
-            # step does not give.
-            sampled = (
-                None
-                if _speech_rows.rows_of(self)
-                else self._fused_greedy_step(inputs, fwd_kwargs, rows)
-            )
-            raw = None
-            if sampled is None:
-                sampled, raw = self._forward_and_sample(
-                    inputs, fwd_kwargs, wants_lp, k
-                )
-                fused = False
-            else:
-                fused = True
-            # gmlx: lazy penalty states recorded by _forward_and_sample.
-            lazy_proc_states = getattr(self, "_kq_lazy_proc_states", ())
-            lazy_proc_quiet = getattr(self, "_kq_lazy_proc_quiet", None)
-            self._kq_lazy_proc_states = ()
-            self._kq_lazy_proc_quiet = None
-        except BaseException as e:
-            _mark_broken(e, self.uids)
-            raise
+        prev_top_idx = self._next_top_idx
+        prev_top_lp = self._next_top_lp
+        (
+            sampled,
+            next_lps,
+            top_idx,
+            top_lp,
+            next_raw,
+            eval_targets,
+            lazy_proc_quiet,
+            fused,
+        ) = self._run_forward(inputs, pos_offset=1)
         if fused:
             self._next_tokens = sampled
             self._next_lps = None
             self._next_top_idx = None
             self._next_top_lp = None
+            self._next_raw = None
             self._kq_owed = (inputs, None, None, None)
             self._kq_owed_lazy_quiet = None
             mx.async_eval(self._next_tokens)
@@ -1654,30 +1774,10 @@ class GenerationBatch:
             return out
 
         self._next_tokens = sampled
-        prev_top_idx = self._next_top_idx
-        prev_top_lp = self._next_top_lp
-
-        eval_targets = [self._next_tokens]
-        if lazy_proc_states:
-            # gmlx: keep lazy penalty counts bounded in graph depth.
-            eval_targets.extend(lazy_proc_states)
-        if wants_lp:
-            self._next_lps = raw[mx.arange(sampled.shape[0]), sampled]
-            eval_targets.append(self._next_lps)
-            if any(c is not None for c in self.thinking_budget_criteria):
-                # Read and cleared by next() within the same call.
-                self._next_raw = raw
-        else:
-            self._next_lps = None
-
-        if k > 0:
-            top_idx, top_lp = top_logprobs(raw, k)
-            self._next_top_idx = top_idx
-            self._next_top_lp = top_lp
-            eval_targets.extend([top_idx, top_lp])
-        else:
-            self._next_top_idx = None
-            self._next_top_lp = None
+        self._next_lps = next_lps
+        self._next_top_idx = top_idx
+        self._next_top_lp = top_lp
+        self._next_raw = next_raw
 
         # gmlx: the new sample is in place. A failure from here on owes
         # ``inputs``, which the next call returns without a forward.
@@ -1711,7 +1811,7 @@ class GenerationBatch:
             n + 1 >= m for n, m in zip(self._num_tokens, self.max_tokens)
         ) and not _speech_rows.rows_of(self)
 
-    def _forward_and_sample(self, inputs, fwd_kwargs, wants_lp, k):
+    def _forward_and_sample(self, inputs, fwd_kwargs, wants_lp, k, pos_offset: int = 1):
         # gmlx: a batch that holds a speaking row runs the text model for
         # its hidden state and gives each row its own mask. Any other
         # batch takes the stock forward.
@@ -1796,7 +1896,7 @@ class GenerationBatch:
             sampled = row_sampler.sample_target(
                 lp_in,
                 row_ids=[0] * len(self.uids),
-                positions=[n + 1 for n in self._num_tokens],
+                positions=[n + pos_offset for n in self._num_tokens],
             )
         if speaking:
             # gmlx: a frame for the rows whose next slot is one.
@@ -1837,6 +1937,7 @@ class GenerationBatch:
             getattr(self, "_next_raw", None),
             self._rope_deltas,
             getattr(self, "_kq_owed", None),
+            getattr(self, "_kq_pending_inputs", None),
         ]
         for c in self.prompt_cache:
             # gmlx: avoid gather copies on pooled ArraysCache and full-base
@@ -1868,6 +1969,10 @@ class GenerationBatch:
         """Extend this batch with another generation batch."""
         # gmlx: admission runs only after a decode step that returned.
         assert getattr(self, "_kq_owed", None) is None
+        # gmlx: if this batch emitted token 1 without submitting step 1,
+        # prime token 2 before concatenating with a newcomer's _next_tokens.
+        if getattr(self, "_kq_pending_inputs", None) is not None and len(other.uids) > 0:
+            self._prime_pending()
         self_was_empty = len(self.uids) == 0
         if not self_was_empty and len(other.uids) > 0:
             self._eval_pending_state()
@@ -2001,6 +2106,8 @@ class GenerationBatch:
         if not keep:
             self._kq_owed = None
             self._kq_owed_lazy_quiet = None  # gmlx: clear pending lazy mirror
+            self._kq_pending_inputs = None  # gmlx: clear deferred token-1 input
+            self._kq_forced_next = None
             self.prompt_cache.clear()
             self._current_tokens = None
             self._current_lps = None
@@ -2068,6 +2175,13 @@ class GenerationBatch:
                 self._kq_owed_lazy_quiet = {
                     new_i for new_i, old_i in enumerate(keep) if old_i in owed_quiet
                 }
+            # gmlx: align deferred token-1 inputs and forced ids with keep.
+            pending_in = getattr(self, "_kq_pending_inputs", None)
+            if pending_in is not None:
+                self._kq_pending_inputs = pending_in[keep_arr]
+            forced_next = getattr(self, "_kq_forced_next", None)
+            if forced_next is not None:
+                self._kq_forced_next = [forced_next[i] for i in keep]
             if failed is not None:
                 self._kq_filter_lazy = True
         if failed is not None:
@@ -2173,7 +2287,13 @@ class GenerationBatch:
 
     def _force_next_tokens(self, forced_next_tokens) -> None:
         if self._next_tokens is None:
-            # gmlx: the rows end on this emit; there is no next token.
+            # gmlx: when token 1 was emitted before step 1, carry any forced
+            # token-2 ids into _prime_pending() on the next tick.
+            if (
+                getattr(self, "_kq_pending_inputs", None) is not None
+                and any(token is not None for token in forced_next_tokens)
+            ):
+                self._kq_forced_next = list(forced_next_tokens)
             self._next_raw = None
             return
         has_forced_next_tokens = any(token is not None for token in forced_next_tokens)
@@ -4087,22 +4207,30 @@ class BatchGenerator:
         return len(self._generation_batch) == 0 and not self._unprocessed_sequences
 
     def _kq_first_now(self, alone) -> list:
-        """gmlx: a speculative batch that starts its own rounds sends its
-        first tokens from the step that prefilled it, not from the next
-        one (GMLX_SPEC_FIRST_IN_PREFILL_STEP, 0 turns it off). They go
-        after the tick's decode responses: a request that finished in that
-        step has left the batch, which then reads as empty."""
+        """gmlx: a batch that starts its own rounds sends its first tokens
+        from the step that prefilled it, not from the next one. Speculative
+        batches honor ``GMLX_SPEC_FIRST_IN_PREFILL_STEP`` (0 turns it off);
+        plain batches emit token 1 without waiting for decode step 1."""
         gb = self._generation_batch
+        if not alone or len(gb) == 0:
+            return []
         # Not is_speculative: continuous batch admission turns it off.
-        if not (
-            alone
-            and isinstance(gb, SpeculativeGenerationBatch)
-            and os.environ.get("GMLX_SPEC_FIRST_IN_PREFILL_STEP", "1") != "0"
-        ):
+        if isinstance(gb, SpeculativeGenerationBatch):
+            if os.environ.get("GMLX_SPEC_FIRST_IN_PREFILL_STEP", "1") == "0":
+                return []
+            self._kq_admit = self._kq_joining = None
+            return gb.next()
+        if type(gb) is not GenerationBatch or _speech_rows.rows_of(gb):
             return []
         # The batch has joined: a failure from here is a decode step's.
         self._kq_admit = self._kq_joining = None
-        return gb.next()
+        gb._kq_emit_only = True
+        try:
+            resps = gb.next()
+        finally:
+            gb._kq_emit_only = False
+        self._gen_tokens_counter += len(resps)
+        return resps
 
     def _next(self, **kwargs):
         generation_responses = []

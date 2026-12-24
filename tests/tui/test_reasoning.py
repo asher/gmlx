@@ -1156,3 +1156,60 @@ def test_k2_reply_splits_at_its_effort_close_tag(effort):
              + rf.flush())
     assert "".join(t for t, m in spans if m == "reason") == "weighing it"
     assert "".join(t for t, m in spans if m == "answer") == "Hi"
+
+
+def test_inputs_caches_template_parse_and_handles_unhashable(monkeypatch):
+    import gmlx.load.template_parse as tp
+    from gmlx.tui import reasoning
+
+    reasoning._inputs_cached.cache_clear()
+    calls = []
+    real_parse = tp.parse_chat_template
+
+    def spy(template):
+        calls.append(template)
+        return real_parse(template)
+
+    monkeypatch.setattr(tp, "parse_chat_template", spy)
+    t1 = "{% if enable_thinking %}<think>{% endif %}"
+    t2 = "{% if thinking_mode %}<think>{% endif %}"
+
+    first = reasoning._inputs(t1)
+    second = reasoning._inputs(t1)
+    assert first == frozenset({"enable_thinking"})
+    assert isinstance(first, frozenset)
+    assert second is first
+    assert len(calls) == 1
+
+    # Two distinct templates keep their own answers.
+    other = reasoning._inputs(t2)
+    assert other == frozenset({"thinking_mode"})
+    assert reasoning._inputs(t1) == frozenset({"enable_thinking"})
+    assert len(calls) == 2
+
+    # Unhashable inputs return None instead of raising TypeError.
+    assert reasoning._inputs(None) is None  # type: ignore[arg-type]
+    assert reasoning._inputs({}) is None  # type: ignore[arg-type]
+    assert reasoning._inputs([]) is None  # type: ignore[arg-type]
+
+
+def test_qwen4_levels_caches_and_returns_fresh_list(monkeypatch):
+    from gmlx.tui import reasoning
+
+    reasoning._qwen4_levels_cached.cache_clear()
+    calls = []
+    monkeypatch.setattr(reasoning, "qwen4_off", lambda t: "off")
+    monkeypatch.setattr(
+        reasoning,
+        "_qwen4_renders",
+        lambda t, e, th: calls.append((t, e, th)) or (e in ("low", "high")),
+    )
+    tpl = "qwen4-test-tpl"
+    a = reasoning.qwen4_levels(tpl)
+    assert a == ["off", "low", "high"]
+    n_after_first = len(calls)
+    a.append("mutated")
+    b = reasoning.qwen4_levels(tpl)
+    assert b == ["off", "low", "high"]
+    assert len(calls) == n_after_first
+    assert reasoning.qwen4_levels({}) == []  # type: ignore[arg-type]

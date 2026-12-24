@@ -42,6 +42,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   stacks stream from CPU, and switches to segmented MoE matmul from 80 pairs.
 - GPU `min_p`-only sampling uses a fused Metal Gumbel sampler.
 - Qwen4-35B-A3B speculative decoding runs faster by default.
+- Served chat requests return the first token faster by caching chat template
+  parsing for thinking controls and emitting token one at the end of prefill.
 - Add `qwen4-35b-a3b` (paired with `unsloth`'s Q8_0 DFlash 2 drafter) to the `gmlx pull` catalog, replacing `qwen3.6-35b-a3b` and `ornith-1.5-35b-a3b`.
 
 ### Fixed
