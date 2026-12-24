@@ -13,8 +13,7 @@ import mlx.core as mx
 import pytest
 
 import gmlx.commands.cli as cli
-import gmlx.gen.prefill_decay as prefill_decay
-import gmlx.serve.capacity as capacity
+import gmlx.memory.ceiling as mem_ceiling
 import gmlx.serve.memory as memory
 
 GIB = memory.GIB
@@ -40,8 +39,8 @@ def events(monkeypatch):
     """A fixed working set; records each cache limit set and each model
     load, in order. The process limit itself is left alone."""
     monkeypatch.delenv("GMLX_CACHE_LIMIT_GB", raising=False)
-    monkeypatch.setattr(capacity, "working_set_bytes", lambda: float(WS))
-    monkeypatch.setattr(prefill_decay, "_NOTED_CACHE_LIMIT", None)
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: float(WS))
+    monkeypatch.setattr(mem_ceiling, "_NOTED_CACHE_LIMIT", None)
     seen: list = []
 
     def record(n):
@@ -91,7 +90,7 @@ def spec(monkeypatch, events):
 def test_run_bounds_the_cache_before_the_load(gguf, plain):
     assert cli.main([gguf, "--prompt", "hi", "--no-mtp"]) == 0
     assert plain == [AUTO, "load"]
-    assert prefill_decay._NOTED_CACHE_LIMIT == AUTO
+    assert mem_ceiling._NOTED_CACHE_LIMIT == AUTO
 
 
 def test_run_mtp_bounds_the_cache_before_the_load(gguf, spec):

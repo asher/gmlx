@@ -1285,11 +1285,13 @@ def test_a_served_media_job_after_a_chat_turn_runs_unwired_on_the_fine_caps(
         seen.append((device[0], fake_kq.get_cb_caps()))
         return seen
 
+    from gmlx.memory import limits as mem_limits
+
     assert worker.submit(job).result(10) == [(0, cb_phase.FINE)] * 2
     assert device[0] == ws
     with worker.reserved():
         assert worker.run(job) == [(0, cb_phase.FINE)] * 2
-    assert device[0] == ws and mx.set_wired_limit is set_wired_limit
+    assert device[0] == ws and mem_limits._wired_down() is set_wired_limit
     assert engine_caps == [cb_phase.RAM_DECODE] * 2
     assert workers and not workers & fake_kq._own.keys()
     assert fake_kq.get_cb_caps() == cb_phase.RAM_DECODE

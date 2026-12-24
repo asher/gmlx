@@ -58,4 +58,6 @@ def test_a_bad_cache_env_sets_the_pool_the_room_reads(limits, monkeypatch, raw):
     assert limits["cache"] == pool <= ram
     limits.clear()
     es._set_allocator_limits(10**9)   # no room
-    assert limits["cache"] == budget.pool_bytes(0) <= ram
+    from gmlx.memory import limits as mem_limits
+
+    assert mem_limits.cache_limit() == budget.pool_bytes(0) <= ram

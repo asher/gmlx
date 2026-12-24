@@ -126,9 +126,120 @@ import mlx.core as mx
 from gmlx.cluster.memory import bound as cluster_bound
 from gmlx.cluster.memory import floor as cluster_floor
 from gmlx.cluster.memory import split_of as cluster_split_of
-from gmlx.device import cpu_default_device, metal_value
+from gmlx.device import cpu_default_device
 from gmlx.envflags import env_bool, env_float, env_int
+from gmlx.memory import ceiling as _mem_ceiling
+from gmlx.memory.ceiling import (
+    _BUILD_CREDIT as _BUILD_CREDIT,
+    _STREAMED_CAP as _STREAMED_CAP,
+    _STREAMED_TRACKED as _STREAMED_TRACKED,
+    _TRACKED_WEIGHTS as _TRACKED_WEIGHTS,
+    _UNTRACKED_LOCK as _UNTRACKED_LOCK,
+    _UNTRACKED_OWNERS as _UNTRACKED_OWNERS,
+    _UNTRACKED_WEIGHTS as _UNTRACKED_WEIGHTS,
+)
 from gmlx.upstream.patching import link
+
+
+def add_build_credit(*a, **k):
+    return _mem_ceiling.add_build_credit(*a, **k)
+
+
+def add_tracked_weight_bytes(*a, **k):
+    return _mem_ceiling.add_tracked_weight_bytes(*a, **k)
+
+
+def add_untracked_weights(*a, **k):
+    return _mem_ceiling.add_untracked_weights(*a, **k)
+
+
+def build_credit_bytes(*a, **k):
+    return _mem_ceiling.build_credit_bytes(*a, **k)
+
+
+def credit_streamed(*a, **k):
+    return _mem_ceiling.credit_streamed(*a, **k)
+
+
+def deduct_untracked_weights(*a, **k):
+    return _mem_ceiling.deduct_untracked_weights(*a, **k)
+
+
+def end_build_credit(*a, **k):
+    return _mem_ceiling.end_build_credit(*a, **k)
+
+
+def forget_untracked_weights(*a, **k):
+    return _mem_ceiling.forget_untracked_weights(*a, **k)
+
+
+def note_build_credit(*a, **k):
+    return _mem_ceiling.note_build_credit(*a, **k)
+
+
+def note_streamed_tracked_bytes(*a, **k):
+    return _mem_ceiling.note_streamed_tracked_bytes(*a, **k)
+
+
+def note_untracked_weights(*a, **k):
+    return _mem_ceiling.note_untracked_weights(*a, **k)
+
+
+def release_streamed_tracked_bytes(*a, **k):
+    return _mem_ceiling.release_streamed_tracked_bytes(*a, **k)
+
+
+def release_tracked_weight_bytes(*a, **k):
+    return _mem_ceiling.release_tracked_weight_bytes(*a, **k)
+
+
+def set_thread_untracked_weights_owner(*a, **k):
+    return _mem_ceiling.set_thread_untracked_weights_owner(*a, **k)
+
+
+def set_untracked_weights_owner(*a, **k):
+    return _mem_ceiling.set_untracked_weights_owner(*a, **k)
+
+
+def streamed_tracked_bytes(*a, **k):
+    return _mem_ceiling.streamed_tracked_bytes(*a, **k)
+
+
+def thread_untracked_weights_owner(*a, **k):
+    return _mem_ceiling.thread_untracked_weights_owner(*a, **k)
+
+
+def tracked_weight_bytes(*a, **k):
+    return _mem_ceiling.tracked_weight_bytes(*a, **k)
+
+
+def untracked_sheddable_groups(*a, **k):
+    return _mem_ceiling.untracked_sheddable_groups(*a, **k)
+
+
+def untracked_weight_bytes(*a, **k):
+    return _mem_ceiling.untracked_weight_bytes(*a, **k)
+
+
+def untracked_weight_bytes_excluding(*a, **k):
+    return _mem_ceiling.untracked_weight_bytes_excluding(*a, **k)
+
+
+def untracked_weight_bytes_for(*a, **k):
+    return _mem_ceiling.untracked_weight_bytes_for(*a, **k)
+
+
+def untracked_weight_bytes_of(*a, **k):
+    return _mem_ceiling.untracked_weight_bytes_of(*a, **k)
+
+
+def untracked_weight_bytes_of_owners(*a, **k):
+    return _mem_ceiling.untracked_weight_bytes_of_owners(*a, **k)
+
+
+def untracked_weights_owner(*a, **k):
+    return _mem_ceiling.untracked_weights_owner(*a, **k)
+
 
 _WS_CAP_BYTES: float | None = None
 _FLAG = "_gmlx_prefill_decay"
@@ -572,28 +683,14 @@ def _cap_bytes() -> float:
         return env
     global _WS_CAP_BYTES
     if _WS_CAP_BYTES is None:
-        try:
-            ws = float(metal_value("max_recommended_working_set_size"))
-            _WS_CAP_BYTES = cap_bytes_for(ws)
-        except Exception:
-            _WS_CAP_BYTES = 4e9
+        ws = _mem_ceiling.working_set_bytes()
+        _WS_CAP_BYTES = cap_bytes_for(ws) if ws is not None else 4e9
     return _WS_CAP_BYTES
 
 
-# MLX buffer-cache limit as configured by the server (bytes), when one is in
-# force. Doubles as the churn-safe certificate for the headroom-raised body
-# cap: a held transient above the recyclable cache limit churns the OS
-# allocator every chunk, which is exactly why small decayed chunks beat full
-# ones on materializing archs -- so the raise clamps to it and never
-# activates without it.
-_NOTED_CACHE_LIMIT: float | None = None
-
-
 def note_cache_limit(nbytes: float | None) -> None:
-    """Server hook: record the byte value passed to mx.set_cache_limit
-    (None clears)."""
-    global _NOTED_CACHE_LIMIT
-    _NOTED_CACHE_LIMIT = None if nbytes is None else float(nbytes)
+    """Server hook: record the byte value passed to MLX's cache limit."""
+    _mem_ceiling.note_cache_limit(nbytes)
 
 
 def cap_follows_headroom() -> bool:
@@ -601,22 +698,21 @@ def cap_follows_headroom() -> bool:
     prefill's KV grows (``_body_cap_bytes``)."""
     return (_env_cap_bytes() is None
             and env_bool("GMLX_PREFILL_HEADROOM_CAP", False)
-            and _NOTED_CACHE_LIMIT is not None)
+            and _mem_ceiling.noted_cache_limit() is not None)
 
 
 def _body_cap_bytes(room: float | None = None) -> float:
     """Body transient cap. Env keeps absolute authority; with
     GMLX_PREFILL_HEADROOM_CAP=1 AND a noted cache limit, the legacy 5% cap is
-    raised to min(half the live free working set, the cache limit) -- big
-    boxes stop over-decaying, held transients stay recyclable. Without both
-    conditions (or on probe failure) the legacy cap is returned unchanged.
+    raised to min(half the live free working set, the cache limit). Without
+    both conditions (or on probe failure) the legacy cap is returned unchanged.
     The free working set is ``room`` when given, else the prefill caps'
     (``_prefill_room``)."""
     env = _env_cap_bytes()
     if env is not None:
         return env
     legacy = _cap_bytes()
-    limit = _NOTED_CACHE_LIMIT
+    limit = _mem_ceiling.noted_cache_limit()
     if not cap_follows_headroom() or limit is None:
         return legacy
     if room is None:
@@ -752,431 +848,22 @@ def _tick_step(base: int) -> int | None:
     return step
 
 
-# Untracked weight bytes keyed by source (GGUF shard paths). Reloading the
-# same file maps the same pages, so only the first registration per key
-# counts; a drafter reload used to double the count and hold headroom
-# negative, serializing admissions. Keys carry an owner set (the residency
-# entries whose builds registered them): a key's bytes leave the estimate
-# when its last owner is forgotten at teardown, so an evicted model stops
-# taxing headroom while a sibling sharing its shards keeps them counted.
-# Keys registered outside any owner window (single-model CLI runs) live
-# for the process, which is their actual lifetime.
-_UNTRACKED_WEIGHTS: dict[object, float] = {}
-_UNTRACKED_OWNERS: dict[object, set] = {}
-_UNTRACKED_LOCK = threading.Lock()
-_WEIGHTS_OWNER: object | None = None
-_THREAD_WEIGHTS_OWNER = threading.local()
 _HEADROOM_FRACTION = 0.5
 
 
-def set_untracked_weights_owner(owner: object | None) -> None:
-    """Open (or close, with None) the ownership window: registrations
-    attribute their key to ``owner``. A module global rather than a
-    ContextVar: the residency pool opens the window on the request thread
-    while the model builds on the engine's worker thread, and builds are
-    serialized by the pool's build lock, so one window is live at a time."""
-    global _WEIGHTS_OWNER
-    _WEIGHTS_OWNER = owner
-
-
-def set_thread_untracked_weights_owner(owner: object | None) -> None:
-    """Open (or close, with None) a thread-local untracked-weights owner
-    window so loads on their own thread (follower segments, image/video
-    encoders) never collide with the global chat-build window."""
-    _THREAD_WEIGHTS_OWNER.owner = owner
-
-
-def thread_untracked_weights_owner() -> object | None:
-    """The thread-local untracked-weights owner of the current thread, or None
-    (without falling back to the global chat-build window)."""
-    return getattr(_THREAD_WEIGHTS_OWNER, "owner", None)
-
-
-def untracked_weights_owner() -> object | None:
-    """The owner of the open ownership window, or None when none is open."""
-    own = getattr(_THREAD_WEIGHTS_OWNER, "owner", None)
-    return own if own is not None else _WEIGHTS_OWNER
-
-
-def note_untracked_weights(nbytes: float, key: object = None) -> None:
-    """Loader hook: bytes wired at inference but invisible to
-    mx.get_active_memory (zero-copy mmap weights). Same-key registrations
-    keep the first (the walk that read the file; re-walks see pages already
-    counted), distinct keys sum. Every registration attributes ``key`` to
-    the current owner whether or not its bytes were freshly counted, so a
-    shared key (a drafter reloading the target's shards) stays counted
-    until the last owning entry is torn down. ``key=None`` is dropped:
-    unkeyed bytes could never be forgotten, which is the eviction leak in
-    miniature."""
-    if key is None:
-        return
-    owner = untracked_weights_owner()
-    with _UNTRACKED_LOCK:
-        _UNTRACKED_WEIGHTS.setdefault(key, float(nbytes))
-        if owner is not None:
-            _UNTRACKED_OWNERS.setdefault(key, set()).add(owner)
-
-
-def forget_untracked_weights(owner: object) -> None:
-    """Drop ``owner``'s attributions; a key's bytes leave the estimate only
-    at zero owners. Called with exactly the keys that owner's build
-    registered (recorded in the owner sets, never re-derived from paths)
-    by the residency teardown that every eviction and reap funnels
-    through, and by a failed build's unwind."""
-    with _UNTRACKED_LOCK:
-        _BUILD_CREDIT.pop(owner, None)
-        for key in [k for k, o in _UNTRACKED_OWNERS.items() if owner in o]:
-            owners = _UNTRACKED_OWNERS[key]
-            owners.discard(owner)
-            if not owners:
-                del _UNTRACKED_OWNERS[key]
-                _UNTRACKED_WEIGHTS.pop(key, None)
-                _STREAMED_TRACKED.pop(key, None)
-                _STREAMED_CAP.pop(key, None)
-
-
-def deduct_untracked_weights(nbytes: float, key: object) -> None:
-    """Shrink ``key``'s registration by ``nbytes``, floored at zero:
-    streamed-out expert bytes are page cache, not wired weights, and never
-    belong in the estimate (see install_expert_streaming). Ends the key's
-    build credit even when nothing is left to deduct: the install has
-    accounted the streamed bytes by then."""
-    if key is None:
-        return
-    with _UNTRACKED_LOCK:
-        _end_build_credit_locked(key)
-        _deduct_locked(nbytes, key)
-
-
-def add_untracked_weights(nbytes: float, key: object) -> None:
-    """Grow ``key``'s registration by ``nbytes``: weights its load held as
-    tracked copies and has since mapped from the file again (an expert
-    store let go). A key with no registration is left alone."""
-    if key is None or nbytes <= 0:
-        return
-    with _UNTRACKED_LOCK:
-        if key in _UNTRACKED_WEIGHTS:
-            _UNTRACKED_WEIGHTS[key] += float(nbytes)
-
-
-def _deduct_locked(nbytes: float, key: object) -> None:
-    if nbytes > 0 and key in _UNTRACKED_WEIGHTS:
-        _UNTRACKED_WEIGHTS[key] = max(
-            0.0, _UNTRACKED_WEIGHTS[key] - float(nbytes))
-
-
-def untracked_weight_bytes() -> float:
-    with _UNTRACKED_LOCK:
-        return sum(_UNTRACKED_WEIGHTS.values())
-
-
-def untracked_weight_bytes_excluding(owners) -> float:
-    """Total untracked weight bytes excluding keys owned solely by ``owners``,
-    computed in one lock hold so a concurrent segment load cannot be credited
-    without first being counted in the total."""
-    owner_set = set(owners) if owners else set()
-    if not owner_set:
-        return untracked_weight_bytes()
-    with _UNTRACKED_LOCK:
-        total = 0.0
-        for key, n in _UNTRACKED_WEIGHTS.items():
-            ks = _UNTRACKED_OWNERS.get(key)
-            if ks and ks <= owner_set:
-                continue
-            total += n
-        return total
-
-
-def untracked_weight_bytes_for(key: object) -> float:
-    with _UNTRACKED_LOCK:
-        return _UNTRACKED_WEIGHTS.get(key, 0.0)
-
-
-def untracked_weight_bytes_of(owner: object) -> tuple[float, float]:
-    """``(sole, held)`` for ``owner``: the bytes of the keys it alone
-    holds, which its teardown's forget takes out of the estimate, and the
-    bytes of every key attributed to it, shared ones included."""
-    return untracked_weight_bytes_of_owners((owner,))
-
-
-def untracked_weight_bytes_of_owners(owners) -> tuple[float, float]:
-    """``(sole, held)`` across ``owners``: the bytes of keys whose owners
-    are all inside ``owners`` (freed when every one of them tears down),
-    and the bytes of every key any of them holds."""
-    owner_set = set(owners)
-    if not owner_set:
-        return 0.0, 0.0
-    sole = held = 0.0
-    with _UNTRACKED_LOCK:
-        for key, ks in _UNTRACKED_OWNERS.items():
-            if ks & owner_set:
-                n = _UNTRACKED_WEIGHTS.get(key, 0.0)
-                held += n
-                if ks <= owner_set:
-                    sole += n
-    return sole, held
-
-
-def untracked_sheddable_groups(owners) -> list[tuple[frozenset, float]]:
-    """Connected owner groups inside ``owners`` that co-own at least one
-    untracked weight key whose entire owner set is inside ``owners`` (and
-    which has more than one owner). Each tuple is ``(group_owners, shared_bytes)``
-    counting only multi-owner keys fully covered by that group."""
-    owner_set = set(owners)
-    if len(owner_set) < 2:
-        return []
-    shared_keys: list[tuple[frozenset, float]] = []
-    with _UNTRACKED_LOCK:
-        for key, ks in _UNTRACKED_OWNERS.items():
-            if len(ks) > 1 and ks <= owner_set:
-                n = _UNTRACKED_WEIGHTS.get(key, 0.0)
-                if n > 0:
-                    shared_keys.append((frozenset(ks), float(n)))
-    if not shared_keys:
-        return []
-    # Merge overlapping co-owner sets into connected components so shedding a
-    # component frees all of its shared weight keys cleanly.
-    groups: list[tuple[set, float]] = []
-    for ks, n in shared_keys:
-        merged_owners = set(ks)
-        merged_bytes = n
-        keep: list[tuple[set, float]] = []
-        for g_owners, g_bytes in groups:
-            if g_owners & merged_owners:
-                merged_owners |= g_owners
-                merged_bytes += g_bytes
-            else:
-                keep.append((g_owners, g_bytes))
-        keep.append((merged_owners, merged_bytes))
-        groups = keep
-    return [(frozenset(g), b) for g, b in groups]
-
-
-# The untracked registry's mirror image: bytes mx.get_active_memory counts
-# that are not live working set. A streamed model's expert stacks can load
-# as allocator-tracked zero-copy arrays; their pages are file-backed and
-# reclaimed under pressure (decode reads them through the disk arena), so
-# leaving them in the active term holds headroom ~150 GB negative on an
-# over-RAM model and the governor sheds every request from red. Same key,
-# owner, and teardown lifecycle as the untracked registry.
-_STREAMED_TRACKED: dict[object, dict[str, float]] = {}
-_STREAMED_CAP: dict[object, float] = {}
-
-
-def note_streamed_tracked_bytes(nbytes: float, key: object = None,
-                                source: str = "experts",
-                                cap: float | None = None) -> None:
-    """Credit ``source``'s streamed bytes for ``key``. Idempotent per
-    (key, source) so re-installs never double-credit; sources sum (compose
-    streams table and experts), clamped at ``cap`` (the key's tracked
-    bytes) so the union can never credit more than was tracked. Any
-    source's credit ends the key's build credit."""
-    if key is None or nbytes <= 0:
-        return
-    with _UNTRACKED_LOCK:
-        _note_streamed_locked(nbytes, key, source, cap)
-        _end_build_credit_locked(key)
-
-
-def _note_streamed_locked(nbytes: float, key: object, source: str,
-                          cap: float | None, window: bool = True) -> None:
-    _STREAMED_TRACKED.setdefault(key, {}).setdefault(source, float(nbytes))
-    if cap is not None:
-        _STREAMED_CAP[key] = max(_STREAMED_CAP.get(key, 0.0), float(cap))
-    owner = untracked_weights_owner()
-    if window and owner is not None:
-        _UNTRACKED_OWNERS.setdefault(key, set()).add(owner)
-
-
-def credit_streamed(key: object, nbytes: float, tracked: float,
-                    source: str, prior: float = 0.0,
-                    window: bool = True) -> float:
-    """Account ``nbytes`` of ``source`` streamed out of a load whose
-    allocator-tracked weight bytes are ``tracked``, of which ``prior`` an
-    earlier source already credited: credit the share the tracker counts,
-    deduct the rest from the untracked registration. Each byte is freed
-    once in every regime. The open build credit shrinks by ``nbytes``, so
-    the bytes not yet accounted stay covered until
-    :func:`end_build_credit` closes it after the install's last step.
-    ``window`` False leaves the open window's owner out: a model loaded
-    before it streams a table it held (``table_stream.drop_gathered_tables``)
-    while another model builds. Returns the credit."""
-    credit = min(float(nbytes), max(0.0, float(tracked) - prior))
-    with _UNTRACKED_LOCK:
-        if key is not None:
-            if credit > 0:
-                _note_streamed_locked(credit, key, source, tracked, window)
-            _deduct_locked(float(nbytes) - credit, key)
-        for owner in _build_owners_locked(key, window):
-            active0, cap = _BUILD_CREDIT[owner]
-            _BUILD_CREDIT[owner] = (active0, max(0.0, cap - float(nbytes)))
-    return credit
-
-
-def end_build_credit(key: object, window: bool = True) -> None:
-    """End the build credit of ``key``'s owners and, unless ``window`` is
-    False, of the open owner: the install has accounted every streamed
-    byte."""
-    with _UNTRACKED_LOCK:
-        _end_build_credit_locked(key, window)
-
-
-def release_streamed_tracked_bytes(nbytes: float, key: object,
-                                   source: str = "experts") -> None:
-    """Take back up to ``nbytes`` of ``source``'s credit for ``key``, and
-    lower its cap by all ``nbytes``: bytes the tracker stopped counting
-    after the credit, such as expert stacks unmapped once the feeders own
-    them. The tracked total falls by every freed byte, whichever source's
-    credit covered it.
-    Without a key nothing was credited; the build's credit for the open
-    owner ends instead, or it would keep crediting the freed bytes."""
-    if nbytes <= 0:
-        return
-    with _UNTRACKED_LOCK:
-        if key is None:
-            _end_build_credit_locked(None)
-            return
-        # The cap first: a table credit can cover tracked expert bytes,
-        # leaving the experts no credit of their own to take back.
-        if key in _STREAMED_CAP:
-            _STREAMED_CAP[key] = max(0.0, _STREAMED_CAP[key] - float(nbytes))
-        sources = _STREAMED_TRACKED.get(key)
-        if sources and source in sources:
-            sources[source] -= min(float(nbytes), sources[source])
-
-
-# A streaming build's window: the walk wraps the routed experts as
-# tracked views (or the warm pass registers them untracked) long before
-# the install credits or deducts them at the first request. Until then the
-# estimate reads the whole file as live. owner -> (active bytes at the
-# build's start, streamed bytes). The credit is what the load has added so
-# far, up to the streamed bytes. Each streamed share the install accounts
-# shrinks it by that share, the end of the install ends it, and so does
-# the owner's teardown.
-_BUILD_CREDIT: dict[object, tuple[float, float]] = {}
-
-
-def note_build_credit(owner: object, streamed_bytes: float) -> None:
-    if owner is None or streamed_bytes <= 0:
-        return
-    try:
-        active = float(mx.get_active_memory())
-    except Exception:
-        return
-    with _UNTRACKED_LOCK:
-        _BUILD_CREDIT[owner] = (active, float(streamed_bytes))
-
-
-def add_build_credit(owner: object, nbytes: float,
-                     active0: float | None = None) -> None:
-    """Widen ``owner``'s build credit by ``nbytes`` of streamed bytes its
-    load tracks although the build did not expect it to: a table that
-    fell back to a tracked buffer. Opens a credit from ``active0``, the
-    active bytes before those were added, when the build had none."""
-    if owner is None or nbytes <= 0:
-        return
-    if active0 is None:
-        try:
-            active0 = float(mx.get_active_memory())
-        except Exception:
-            return
-    with _UNTRACKED_LOCK:
-        start, cap = _BUILD_CREDIT.get(owner, (float(active0), 0.0))
-        _BUILD_CREDIT[owner] = (start, cap + float(nbytes))
-
-
-def _build_owners_locked(key: object, window: bool = True) -> list:
-    """The owners with an open build credit that ``key``'s install ends:
-    the key's owners and, unless ``window`` is False, the open window's
-    owner."""
-    owners: set[object] = set(_UNTRACKED_OWNERS.get(key, ()))
-    owner = untracked_weights_owner()
-    if window and owner is not None:
-        owners.add(owner)
-    return [o for o in owners if o in _BUILD_CREDIT]
-
-
-def _end_build_credit_locked(key: object, window: bool = True) -> None:
-    for owner in _build_owners_locked(key, window):
-        _BUILD_CREDIT.pop(owner, None)
-
-
-def _build_credit_locked(active: float) -> float:
-    total = 0.0
-    for owner, (active0, cap) in _BUILD_CREDIT.items():
-        untracked = sum(_UNTRACKED_WEIGHTS.get(k, 0.0)
-                        for k, o in _UNTRACKED_OWNERS.items() if owner in o)
-        total += min(cap, max(0.0, active - active0) + untracked)
-    return total
-
-
-def build_credit_bytes() -> float:
-    try:
-        active = float(mx.get_active_memory())
-    except Exception:
-        return 0.0
-    with _UNTRACKED_LOCK:
-        return _build_credit_locked(active)
-
-
-def streamed_tracked_bytes() -> float:
-    with _UNTRACKED_LOCK:
-        total = 0.0
-        for key, sources in _STREAMED_TRACKED.items():
-            s = sum(sources.values())
-            cap = _STREAMED_CAP.get(key)
-            total += s if cap is None else min(s, cap)
-        return total
-
-
 def headroom_bytes(m: float | None = None) -> float | None:
-    """Estimated live free working set: recommended working set minus
-    zero-copy weights minus MLX-tracked allocations, plus the streamed
-    expert bytes the tracker counts but the pager can reclaim, the tables
-    held in memory that a reclaim drops (``stream.table_hold``) and the
-    open build credit. The buffer cache counts as free (the allocator
-    evicts it under pressure). In a process under the wired cap
-    (``capacity.cap_applies``), it is measured under the cap instead
-    (``capacity.wired_cap_bytes``, ``m`` its margin), and the buffer
-    cache counts as used. Sampled fresh per call, never memoized. The one
-    shared accounting: the governor, the prefill caps, the serve memory
-    trace, the load gate and the admission gate all read this. It is this
-    Mac's alone; the prefill caps and the admission projection read it
-    through :func:`split_headroom_bytes`."""
-    from gmlx.serve.capacity import cap_applies, wired_cap_bytes
-
-    try:
-        if cap_applies():
-            base = wired_cap_bytes(m=m)
-            # Under a raised wired limit, MLX wires its active bytes plus
-            # its buffer cache, so the cache is not free room under the
-            # cap.
-            cache = float(mx.get_cache_memory())
-        else:
-            base = float(metal_value("max_recommended_working_set_size"))
-            cache = 0.0
-        active = float(mx.get_active_memory())
-    except Exception:
-        return None
-    if base is None:
-        return None
-    with _UNTRACKED_LOCK:
-        build = _build_credit_locked(active)
-    from gmlx.stream.table_hold import reclaimable_bytes
-
-    return (base - untracked_weight_bytes() + streamed_tracked_bytes()
-            + reclaimable_bytes() + build - active - cache)
+    return (
+        _mem_ceiling.headroom_bytes()
+        if m is None
+        else _mem_ceiling.headroom_bytes(m)
+    )
 
 
-_headroom_bytes = headroom_bytes
+def _headroom_bytes(m: float | None = None) -> float | None:
+    return headroom_bytes() if m is None else headroom_bytes(m)
 
 
 def split_headroom_bytes(m: float | None = None) -> float | None:
-    """:func:`headroom_bytes`, or on the engine thread of a split model the
-    least of it and each follower's last reported headroom
-    (``gmlx.cluster.memory.floor``): a prefill chunk and a join run on every
-    Mac of the split. What the prefill caps and the admission projection
-    read; the governor sheds and evicts on this Mac and reads its own."""
     return cluster_floor(headroom_bytes() if m is None else headroom_bytes(m))
 
 
@@ -1208,14 +895,13 @@ def _beside_room() -> float | None:
     cache read as room under the wired cap, where the headroom counts it
     as used. A step's transient goes back to that cache, and the next
     step's reuses those buffers."""
-    from gmlx.serve.capacity import cap_applies
     from gmlx.stream.table_hold import reclaimable_bytes
 
     room = _headroom_bytes()
     if room is None:
         return None
     room -= float(reclaimable_bytes()) + build_credit_bytes()
-    if not cap_applies():
+    if not _mem_ceiling.cap_applies():
         return room
     try:
         return room + float(mx.get_cache_memory())
@@ -1247,18 +933,7 @@ def beside_cap_mb(top: int) -> int | None:
 
 
 def own_wired_bytes() -> float | None:
-    """The bytes this process holds wired, by the same accounting as
-    ``headroom_bytes``: MLX's active bytes and buffer cache, and the
-    mapped weights outside MLX's tracker, less the streamed expert bytes
-    the tracker counts but the pager can reclaim. Host counters only, no
-    device sync. None when MLX's counters cannot be read."""
-    try:
-        active = float(mx.get_active_memory())
-        cache = float(mx.get_cache_memory())
-    except Exception:
-        return None
-    return (active + cache + untracked_weight_bytes()
-            - streamed_tracked_bytes())
+    return _mem_ceiling.own_wired_bytes()
 
 
 def score_transient_bytes(model, prompt_cache, depth: int,

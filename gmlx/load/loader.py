@@ -36,7 +36,7 @@ from .dtypes import (
     fp32_norms,
     wider_float,
 )
-from gmlx.device import cpu_default_device, metal_value
+from gmlx.device import cpu_default_device
 from gmlx.envflags import env_bool, env_choice, env_float, env_int
 from gmlx.upstream.attn_hd512 import install_hd512_sdpa
 from gmlx.gen.prefill_decay import install_prefill_decay, note_untracked_weights
@@ -842,11 +842,12 @@ def _warm_touch_threshold_bytes() -> int:
         except ValueError:
             pass
     cap = 32 << 30
-    try:
-        wss = int(metal_value("max_recommended_working_set_size"))
-        return min(cap, wss // 3)
-    except Exception:
-        return cap
+    from gmlx.memory import ceiling as _ceiling
+
+    wss = _ceiling.working_set_bytes()
+    if wss is not None:
+        return min(cap, int(wss) // 3)
+    return cap
 
 
 def _active_now() -> float | None:
@@ -911,11 +912,9 @@ def _warm_mmap_residency(
     # before install_expert_streaming ever runs. Only the touch skips it;
     # ``total`` keeps the full sum so the untracked-weights registration
     # below stays whole-model.
-    try:
-        _tbudget = int(
-            0.9 * cast(int, metal_value("max_recommended_working_set_size")))
-    except Exception:
-        _tbudget = None
+    from gmlx.device import stream_budget_bytes
+
+    _tbudget = stream_budget_bytes()
     from gmlx.stream.table_stream import (mark_untracked_tables,
                                           untracked_table_array_ids,
                                           warm_touch_exclusions)
@@ -956,8 +955,9 @@ def _warm_mmap_residency(
             # expert bytes from the same registration.
             object.__setattr__(model, "_kq_weights_key", key)
         mapped = max(0.0, total - untracked_tables)
-        note_untracked_weights(max(0.0, mapped - min(tracked, mapped)),
-                               key=key)
+        counted = min(tracked, mapped)
+        note_untracked_weights(max(0.0, mapped - counted),
+                               key=key, tracked=counted)
 
 
 def _warm_touch_pass(
@@ -969,11 +969,9 @@ def _warm_touch_pass(
         return
     if threshold_bytes is None:
         threshold_bytes = _warm_touch_threshold_bytes()
-    try:
-        budget = int(
-            0.9 * cast(int, metal_value("max_recommended_working_set_size")))
-    except Exception:
-        budget = None
+    from gmlx.device import stream_budget_bytes
+
+    budget = stream_budget_bytes()
     if mode != "1" and budget is not None and total > budget:
         return  # streaming-bound: bytes are page cache, never wired
     if paths:

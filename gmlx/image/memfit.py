@@ -79,7 +79,6 @@ on, and the choice is tiles.
 from __future__ import annotations
 
 import math
-import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Callable
@@ -1966,46 +1965,21 @@ def vae_tiling(op: str, height: int, width: int, *, family: str,
         f"GMLX_OVERCOMMIT=1 overrides.{rule}")
 
 
-_cache_lock = threading.Lock()
-_cache_depth = 0
-_cache_saved: tuple | None = None
-
-
 @contextmanager
 def bounded_cache(limit: int | None = None):
     """Lower the MLX cache limit to ``limit`` (default CACHE_BOUND) for the
     block, so buffers a large evaluation frees go back to the system
     instead of the cache.
 
-    The limit is process wide and a chat model may share the process, so
-    the block only ever lowers it, and only for its own span. Nested and
-    concurrent blocks share the first block's limit. The last block out
-    restores the previous limit, unless other code set a new one while
-    the block ran, which then stays."""
-    import mlx.core as mx
+    Delegates to ``gmlx.memory.limits.bounded_cache`` so concurrent image
+    jobs, startup limits, and governor throttles resolve cleanly without
+    clobbering each other's limits.
+    """
+    from gmlx.memory import limits as _limits
 
-    global _cache_depth, _cache_saved
-    limit = CACHE_BOUND if limit is None else int(limit)
-    with _cache_lock:
-        if _cache_depth == 0:
-            prev = mx.set_cache_limit(limit)
-            if prev <= limit:
-                mx.set_cache_limit(prev)
-                _cache_saved = None
-            else:
-                _cache_saved = (prev, limit)
-        _cache_depth += 1
-    try:
+    bound = CACHE_BOUND if limit is None else int(limit)
+    with _limits.bounded_cache(bound, holder="image_job"):
         yield
-    finally:
-        with _cache_lock:
-            _cache_depth -= 1
-            if _cache_depth == 0 and _cache_saved is not None:
-                prev, ours = _cache_saved
-                _cache_saved = None
-                now = mx.set_cache_limit(prev)
-                if now != ours:
-                    mx.set_cache_limit(now)
 
 
 def gate_load(weight_bytes: float, model_id: str, *, what: str,

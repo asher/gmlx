@@ -176,15 +176,19 @@ def start_session() -> None:
     and pin MLX's once-per-process reads to the session environment."""
     SESSION["env"] = dict(os.environ)
     SESSION["device"] = str(mx.default_device())
+    from gmlx.upstream.patching import root
+
     for name in _LIMITS:
         fn = getattr(mx, name)
+        if name == "set_wired_limit":
+            fn = root(fn)
         _setters[name] = fn
         setattr(mx, name, _record(name, fn))
-    # The recorder of each wired limit that reaches MLX goes on under
-    # ``mx.set_wired_limit`` at its module's import, as in a server, so
-    # every capture holds it: a first import inside a test would hand back
-    # the setter from before it, and the limit would read as never raised.
-    importlib.import_module("gmlx.stream.wired_limit")
+    # The single front door on ``mx.set_wired_limit`` goes on over the
+    # session recorder, so every capture holds it and ``_setters`` keeps the
+    # underlying MLX setter even if a directory conftest imported limits first.
+    lim = importlib.import_module("gmlx.memory.limits")
+    lim.cover_outside_asks()
     _setters["seed"] = mx.random.seed
     mx.random.seed = _record_seed(mx.random.seed)
     # Held here, since a test may stand a stub in for mlx_kquant.
@@ -324,8 +328,29 @@ def _put_back_cb_caps(table, own) -> bool:
     return changed or cb_caps() != before
 
 
-def _prefill_decay():
-    return sys.modules.get("gmlx.gen.prefill_decay")
+def _mem_kernel():
+    """gmlx.memory.kernel, or None before it is imported."""
+    return sys.modules.get("gmlx.memory.kernel")
+
+
+def _mem_ceiling():
+    """gmlx.memory.ceiling, or None before it is imported."""
+    return sys.modules.get("gmlx.memory.ceiling")
+
+
+def _mem_limits():
+    """gmlx.memory.limits, or None before it is imported."""
+    return sys.modules.get("gmlx.memory.limits")
+
+
+def _routes_mod():
+    """gmlx.serve.patches.routes, or None before it is imported."""
+    return sys.modules.get("gmlx.serve.patches.routes")
+
+
+def _table_readahead():
+    """gmlx.stream.table_readahead, or None before it is imported."""
+    return sys.modules.get("gmlx.stream.table_readahead")
 
 
 def _table_stream():
@@ -338,11 +363,6 @@ def _governor():
     return sys.modules.get("gmlx.serve.governor")
 
 
-def _capacity():
-    """gmlx.serve.capacity, or None before it is imported."""
-    return sys.modules.get("gmlx.serve.capacity")
-
-
 def _subservice():
     """gmlx.serve.subservice, or None before it is imported."""
     return sys.modules.get("gmlx.serve.subservice")
@@ -353,17 +373,23 @@ def _exit_join():
     return sys.modules.get("gmlx.serve.exit_join")
 
 
-def _wired_limit():
-    """gmlx.stream.wired_limit, or None before it is imported."""
-    return sys.modules.get("gmlx.stream.wired_limit")
-
-
-# The prefill decay's weight registries: dicts handed back in place, so a
-# reference a module took stays live.
+# The weight registries in gmlx.memory.ceiling: dicts handed back in place,
+# so a reference a module took stays live.
 _DECAY_REGISTRIES = ("_UNTRACKED_WEIGHTS", "_UNTRACKED_OWNERS",
-                     "_STREAMED_TRACKED", "_STREAMED_CAP", "_BUILD_CREDIT")
-_WIRED_LIMIT_FIELDS = {"_CAP_MEMORY_LIMIT": None, "_CLAMP_LOGGED": False,
-                       "_ANNOUNCE": False, "_LIMIT_NOW": 0}
+                     "_TRACKED_WEIGHTS", "_STREAMED_TRACKED", "_STREAMED_CAP",
+                     "_BUILD_CREDIT")
+_LIMIT_SCALARS = {
+    "_PINNED": False,
+    "_CAPPED": False,
+    "_HOLDS": 0,
+    "_CLAMP_LOGGED": False,
+    "_ANNOUNCE": False,
+    "_LIMIT_NOW": 0,
+    "_WIRED_HOLDER_NOW": None,
+    "_WIRED_BASE": 0,
+    "_WANT": 0,
+    "_WANT_BY": None,
+}
 
 
 # A governor state's throttle fields: the limits it saved and the ones it
@@ -376,39 +402,112 @@ def _throttle_fields(st) -> tuple:
     return tuple(getattr(st, name, None) for name in _THROTTLE_FIELDS)
 
 
-def _decay_registries(decay) -> dict | None:
+def _decay_registries(ceil) -> dict | None:
     """A copy of the weight registries, one level deep, and the weights
     owner, or None before the module is imported."""
-    if decay is None:
+    if ceil is None:
         return None
     out = {name: {k: (set(v) if isinstance(v, set) else
                       dict(v) if isinstance(v, dict) else v)
-                  for k, v in getattr(decay, name).items()}
+                  for k, v in getattr(ceil, name).items()}
            for name in _DECAY_REGISTRIES}
-    out["_WEIGHTS_OWNER"] = decay._WEIGHTS_OWNER
+    out["_WEIGHTS_OWNER"] = ceil._WEIGHTS_OWNER
+    out["_THREAD_OWNER"] = getattr(ceil._THREAD_WEIGHTS_OWNER, "owner", None)
     return out
 
 
-def _put_back_decay_registries(decay, saved: dict | None) -> bool:
+def _put_back_decay_registries(ceil, saved: dict | None) -> bool:
     """Hand the weight registries back as ``saved`` holds them (empty
     when the module was imported during the test). True when any had
     changed."""
-    if decay is None:
+    if ceil is None:
         return False
     if saved is None:
         saved = {name: {} for name in _DECAY_REGISTRIES}
         saved["_WEIGHTS_OWNER"] = None
+        saved["_THREAD_OWNER"] = None
     changed = False
-    with decay._UNTRACKED_LOCK:
+    with ceil._UNTRACKED_LOCK:
         for name in _DECAY_REGISTRIES:
-            reg = getattr(decay, name)
+            reg = getattr(ceil, name)
             if reg != saved[name]:
                 changed = True
                 reg.clear()
                 reg.update(saved[name])
-        if decay._WEIGHTS_OWNER is not saved["_WEIGHTS_OWNER"]:
+        if ceil._WEIGHTS_OWNER is not saved["_WEIGHTS_OWNER"]:
             changed = True
-            decay._WEIGHTS_OWNER = saved["_WEIGHTS_OWNER"]
+            ceil._WEIGHTS_OWNER = saved["_WEIGHTS_OWNER"]
+        if getattr(ceil._THREAD_WEIGHTS_OWNER, "owner", None) is not saved["_THREAD_OWNER"]:
+            changed = True
+            ceil._THREAD_WEIGHTS_OWNER.owner = saved["_THREAD_OWNER"]
+    return changed
+
+
+def _limits_state(lim) -> dict | None:
+    if lim is None:
+        return None
+    return {
+        "scalars": {k: getattr(lim, k) for k in _LIMIT_SCALARS},
+        "wired_raises": list(lim._WIRED_RAISES),
+        "outside_stacks": {k: list(v) for k, v in lim._OUTSIDE_STACKS.items()},
+        "held": {k: list(v) for k, v in lim._HELD.items()},
+        "base": dict(lim._BASE),
+        "given": dict(lim._GIVEN),
+        "holder_now": dict(lim._HOLDER_NOW),
+        "settling": dict(lim._SETTLING),
+    }
+
+
+def _put_back_limits_state(lim, saved: dict | None) -> bool:
+    if lim is None:
+        return False
+    if saved is None:
+        saved = {
+            "scalars": dict(_LIMIT_SCALARS),
+            "wired_raises": [],
+            "outside_stacks": {},
+            "held": {"memory": [], "cache": []},
+            "base": {"memory": None, "cache": None},
+            "given": {"memory": None, "cache": None},
+            "holder_now": {"memory": None, "cache": None},
+            "settling": {"memory": 0, "cache": 0},
+        }
+    changed = False
+    with lim._HOLD_LOCK:
+        for k, want in saved["scalars"].items():
+            if getattr(lim, k) != want:
+                changed = True
+                setattr(lim, k, want)
+        if lim._WIRED_RAISES != saved["wired_raises"]:
+            changed = True
+            lim._WIRED_RAISES[:] = list(saved["wired_raises"])
+        if lim._OUTSIDE_STACKS != saved["outside_stacks"]:
+            changed = True
+            lim._OUTSIDE_STACKS.clear()
+            lim._OUTSIDE_STACKS.update(
+                {k: list(v) for k, v in saved["outside_stacks"].items()}
+            )
+        door = mx.set_wired_limit
+        if hasattr(door, "__dict__"):
+            for flag, on in (("_kq_no_sweep", lim._PINNED),
+                             ("_kq_wired_cap", lim._CAPPED)):
+                if bool(door.__dict__.get(flag, False)) != on:
+                    if on:
+                        door.__dict__[flag] = True
+                    else:
+                        door.__dict__.pop(flag, None)
+    with lim.LIMIT_LOCK:
+        if lim._HELD != saved["held"]:
+            changed = True
+            for k in ("memory", "cache"):
+                lim._HELD[k][:] = list(saved["held"][k])
+        for attr, key in (("_BASE", "base"), ("_GIVEN", "given"),
+                          ("_HOLDER_NOW", "holder_now"), ("_SETTLING", "settling")):
+            cur = getattr(lim, attr)
+            if cur != saved[key]:
+                changed = True
+                cur.clear()
+                cur.update(saved[key])
     return changed
 
 
@@ -558,7 +657,12 @@ def peel_cb_phase(bindings: list) -> list:
 
 def capture() -> dict:
     _prior.clear()
-    decay = _prefill_decay()
+    ceil = _mem_ceiling()
+    kern = _mem_kernel()
+    lim = _mem_limits()
+    gov = _governor()
+    routes = _routes_mod()
+    ra = _table_readahead()
     state = {
         "env": dict(os.environ),
         "formatwarning": warnings.formatwarning,
@@ -580,24 +684,42 @@ def capture() -> dict:
         "vlm_bindings": vlm_bindings(),
         "cb_phase_bindings": cb_phase_bindings(),
         "governor": {st: _throttle_fields(st) for st in _governor_states},
-        "throttle_holders": list(getattr(_governor(), "_HOLDERS", ())),
-        "noted_cache_limit": getattr(decay, "_NOTED_CACHE_LIMIT", None),
+        "throttle_holders": list(getattr(gov, "_HOLDERS", ())),
+        "governor_evicted": ({k: list(v) for k, v in gov._EVICTED.items()}
+                             if gov is not None else None),
+        "governor_live_kv": (dict(gov._LIVE_KV) if gov is not None else None),
+        "governor_floor_stats": (
+            (gov._STATS["kernel_floor_bytes"],
+             gov._STATS["kernel_floor_actions_total"],
+             gov._STATS["kernel_floor_released_bytes_total"],
+             dict(gov._STATS["kernel_floor_last"])
+             if isinstance(gov._STATS["kernel_floor_last"], dict) else None)
+            if gov is not None else None
+        ),
+        "noted_cache_limit": getattr(ceil, "_NOTED_CACHE_LIMIT", None),
         "table_stream_latch": getattr(_table_stream(), "_FORCED", False),
         "table_install_follows": set(getattr(_table_stream(),
                                              "_INSTALL_FOLLOWS", ())),
-        "armed_floor": getattr(_governor(), "_ARMED_FLOOR", 0.0),
-        "outside_wired": getattr(_capacity(), "_OUTSIDE_WIRED", None),
-        "outside_live": (getattr(_capacity(), "_OUTSIDE_LIVE", None),
-                         getattr(_capacity(), "_WIRED_SEEN", None),
-                         getattr(_capacity(), "_OWN_PEAK", None),
-                         tuple(getattr(_capacity(), "_LIVE_READS", ()))),
-        "cap_decision": getattr(_capacity(), "_CAP", None),
+        "armed_floor": getattr(gov, "_ARMED_FLOOR", 0.0),
+        "kernel_state": (
+            (kern._disabled, kern._ARMED_FLOOR, kern._FLOOR_DISABLED_REASON)
+            if kern is not None else None
+        ),
+        "outside_wired": getattr(ceil, "_OUTSIDE_WIRED", None),
+        "outside_live": (getattr(ceil, "_OUTSIDE_LIVE", None),
+                         getattr(ceil, "_WIRED_SEEN", None),
+                         getattr(ceil, "_OWN_PEAK", None),
+                         tuple(getattr(ceil, "_LIVE_READS", ()))),
+        "cap_decision": getattr(ceil, "_CAP", None),
         "serving_ended": getattr(_subservice(), "_SERVING_ENDED", False),
         "exit_join_also": list(getattr(_exit_join(), "_also", ())),
-        "wired_limit_fields": {
-            name: getattr(_wired_limit(), name)
-            for name in _WIRED_LIMIT_FIELDS if _wired_limit() is not None},
-        "decay_registries": _decay_registries(decay),
+        "limits_state": _limits_state(lim),
+        "decay_registries": _decay_registries(ceil),
+        "routes_errors": (
+            (routes._SECTION_ERRORS[0], set(routes._SECTION_WARNED))
+            if routes is not None else None
+        ),
+        "table_sample": (dict(ra._SAMPLE) if ra is not None else None),
     }
     devices = [mx.cpu] + ([mx.gpu] if _gpu() else [])
     for d in devices:
@@ -700,11 +822,46 @@ def restore(state: dict) -> list:
     if gov is not None and gov._ARMED_FLOOR != state["armed_floor"]:
         changed.append("governor armed floor")
         gov._ARMED_FLOOR = state["armed_floor"]
-    decay = _prefill_decay()
-    if decay is not None and \
-            decay._NOTED_CACHE_LIMIT != state["noted_cache_limit"]:
+    if gov is not None:
+        want_ev = state["governor_evicted"] or {}
+        if gov._EVICTED != want_ev:
+            changed.append("governor evicted")
+            gov._EVICTED.clear()
+            gov._EVICTED.update({k: list(v) for k, v in want_ev.items()})
+        want_kv = state["governor_live_kv"] or {}
+        if gov._LIVE_KV != want_kv:
+            changed.append("governor live kv")
+            gov._LIVE_KV.clear()
+            gov._LIVE_KV.update(want_kv)
+        want_fs = state["governor_floor_stats"] or (0, 0, 0, None)
+        cur_fs = (
+            gov._STATS["kernel_floor_bytes"],
+            gov._STATS["kernel_floor_actions_total"],
+            gov._STATS["kernel_floor_released_bytes_total"],
+            gov._STATS["kernel_floor_last"],
+        )
+        if cur_fs != want_fs:
+            changed.append("governor floor stats")
+            (gov._STATS["kernel_floor_bytes"],
+             gov._STATS["kernel_floor_actions_total"],
+             gov._STATS["kernel_floor_released_bytes_total"],
+             gov._STATS["kernel_floor_last"]) = (
+                want_fs[0], want_fs[1], want_fs[2],
+                dict(want_fs[3]) if isinstance(want_fs[3], dict) else None,
+            )
+    kern = _mem_kernel()
+    if kern is not None:
+        want_ks = state["kernel_state"]
+        if want_ks is None:
+            want_ks = (None if sys.platform == "darwin" else "not darwin", 0.0, None)
+        if (kern._disabled, kern._ARMED_FLOOR, kern._FLOOR_DISABLED_REASON) != want_ks:
+            changed.append("memory.kernel state")
+            kern._disabled, kern._ARMED_FLOOR, kern._FLOOR_DISABLED_REASON = want_ks
+    ceil = _mem_ceiling()
+    if ceil is not None and \
+            ceil._NOTED_CACHE_LIMIT != state["noted_cache_limit"]:
         changed.append("noted_cache_limit")
-        decay._NOTED_CACHE_LIMIT = state["noted_cache_limit"]
+        ceil._NOTED_CACHE_LIMIT = state["noted_cache_limit"]
     if mx.default_device() != state["device"]:
         changed.append("device")
         mx.set_default_device(state["device"])
@@ -717,23 +874,22 @@ def restore(state: dict) -> list:
         changed.append("table install declarations")
         tables._INSTALL_FOLLOWS.clear()
         tables._INSTALL_FOLLOWS.update(state["table_install_follows"])
-    capacity = _capacity()
-    if capacity is not None and \
-            capacity._OUTSIDE_WIRED != state["outside_wired"]:
+    if ceil is not None and \
+            ceil._OUTSIDE_WIRED != state["outside_wired"]:
         changed.append("outside wired reading")
-        capacity._OUTSIDE_WIRED = state["outside_wired"]
-    if capacity is not None and (
-            capacity._OUTSIDE_LIVE, capacity._WIRED_SEEN,
-            capacity._OWN_PEAK, tuple(capacity._LIVE_READS)) \
+        ceil._OUTSIDE_WIRED = state["outside_wired"]
+    if ceil is not None and (
+            ceil._OUTSIDE_LIVE, ceil._WIRED_SEEN,
+            ceil._OWN_PEAK, tuple(ceil._LIVE_READS)) \
             != state["outside_live"]:
         changed.append("live outside wired reading")
-        (capacity._OUTSIDE_LIVE, capacity._WIRED_SEEN,
-         capacity._OWN_PEAK, reads) = state["outside_live"]
-        capacity._LIVE_READS.clear()
-        capacity._LIVE_READS.extend(reads)
-    if capacity is not None and capacity._CAP != state["cap_decision"]:
+        (ceil._OUTSIDE_LIVE, ceil._WIRED_SEEN,
+         ceil._OWN_PEAK, reads) = state["outside_live"]
+        ceil._LIVE_READS.clear()
+        ceil._LIVE_READS.extend(reads)
+    if ceil is not None and ceil._CAP != state["cap_decision"]:
         changed.append("wired cap decision")
-        capacity._CAP = state["cap_decision"]
+        ceil._CAP = state["cap_decision"]
     subservice = _subservice()
     if subservice is not None and \
             subservice._SERVING_ENDED != state["serving_ended"]:
@@ -743,15 +899,27 @@ def restore(state: dict) -> list:
     if ej is not None and ej._also != state["exit_join_also"]:
         changed.append("exit_join at_exit hooks")
         ej._also[:] = state["exit_join_also"]
-    wired = _wired_limit()
-    if wired is not None:
-        for name, fresh in _WIRED_LIMIT_FIELDS.items():
-            want = state["wired_limit_fields"].get(name, fresh)
-            if getattr(wired, name) != want:
-                changed.append(f"wired_limit.{name}")
-                setattr(wired, name, want)
-    if _put_back_decay_registries(decay, state["decay_registries"]):
+    lim = _mem_limits()
+    if _put_back_limits_state(lim, state["limits_state"]):
+        changed.append("memory.limits state")
+    if _put_back_decay_registries(ceil, state["decay_registries"]):
         changed.append("prefill decay weight registries")
+    routes = _routes_mod()
+    if routes is not None:
+        want_err = state["routes_errors"] or (0, set())
+        if routes._SECTION_ERRORS[0] != want_err[0] or routes._SECTION_WARNED != want_err[1]:
+            changed.append("metrics section errors")
+            routes._SECTION_ERRORS[0] = want_err[0]
+            routes._SECTION_WARNED.clear()
+            routes._SECTION_WARNED.update(want_err[1])
+    ra = _table_readahead()
+    if ra is not None:
+        want_sample = state["table_sample"] or {"bytes": None, "at": None, "busy": False}
+        with ra._SAMPLE_LOCK:
+            if ra._SAMPLE != want_sample:
+                changed.append("table_readahead sample")
+                ra._SAMPLE.clear()
+                ra._SAMPLE.update(want_sample)
     for d, stream in state["streams"].items():
         if mx.default_stream(d) != stream:
             changed.append(f"stream {getattr(d, 'name', d)}")

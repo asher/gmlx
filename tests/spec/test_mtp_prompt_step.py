@@ -123,13 +123,12 @@ def test_an_mtp_chunk_books_what_it_held_before_its_clear(ar, monkeypatch):
     # The owned MTP body ends each chunk with its own clear of MLX's cache.
     # Under the wired cap it books what the process holds just before the
     # clear, the most the chunk held, as the stock prompt step does.
-    import gmlx.gen.prefill_decay as pd
-    import gmlx.serve.capacity as cap
+    import gmlx.memory.ceiling as mem_ceiling
 
     order = []
-    monkeypatch.setattr(cap, "_CAP", True)
-    monkeypatch.setattr(cap, "_OWN_PEAK", None)
-    monkeypatch.setattr(pd, "own_wired_bytes",
+    monkeypatch.setattr(mem_ceiling, "_CAP", True)
+    monkeypatch.setattr(mem_ceiling, "_OWN_PEAK", None)
+    monkeypatch.setattr(mem_ceiling, "own_wired_bytes",
                         lambda: order.append("own") or 99.6e9)
     monkeypatch.setattr(mx, "clear_cache", lambda: order.append("clear"))
     rows = [list(range(1, 9))]
@@ -144,7 +143,7 @@ def test_an_mtp_chunk_books_what_it_held_before_its_clear(ar, monkeypatch):
     from gmlx.gen import deferred_clear
 
     deferred_clear.run()
-    assert order[-2:] == ["own", "clear"] and cap._OWN_PEAK == 99.6e9
+    assert order[-2:] == ["own", "clear"] and mem_ceiling._OWN_PEAK == 99.6e9
 
 
 def test_an_mtp_chunk_queues_its_rows_before_its_forward(ar, monkeypatch):

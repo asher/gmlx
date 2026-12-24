@@ -57,13 +57,9 @@ def _logits(out):
 
 
 def working_set() -> Optional[float]:
-    from gmlx.device import metal_value
+    from gmlx.memory import ceiling as _ceiling
 
-    try:
-        ws = float(metal_value("max_recommended_working_set_size"))
-    except Exception:  # noqa: BLE001 - no Metal: no working set
-        return None
-    return ws if ws > 0 else None
+    return _ceiling.working_set_bytes()
 
 
 def _share(cap: float, ws: Optional[float]) -> float:

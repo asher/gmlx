@@ -259,16 +259,23 @@ def wired_limit(model: nn.Module, streams: Optional[List[mx.Stream]] = None):
             "MB. This can be slow. See the documentation for possible work-arounds: "
             "https://github.com/ml-explore/mlx-lm/tree/main#large-models"
         )
-    old_limit = mx.set_wired_limit(max_rec_size)
+    # gmlx: hold the wired limit through the memory limits owner so overlapping
+    # or cross-thread generations keep it raised until all end.
+    from gmlx.memory import limits as _mem_limits
+
+    key = object()
+    _mem_limits.hold_wired_limit(key, max_rec_size, holder="generation")
     try:
         yield
     finally:
-        if streams is not None:
-            for stream in streams:
-                mx.synchronize(stream)
-        else:
-            mx.synchronize()
-        mx.set_wired_limit(old_limit)
+        try:
+            if streams is not None:
+                for stream in streams:
+                    mx.synchronize(stream)
+            else:
+                mx.synchronize()
+        finally:
+            _mem_limits.release_wired_limit(key)
 
 
 @dataclass

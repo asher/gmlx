@@ -193,12 +193,11 @@ def test_a_held_load_gets_the_limit_last_asked_for_at_its_end(monkeypatch):
     from gmlx.stream.wired_limit import wired_limit_held
 
     calls = _recorded_limit(monkeypatch, 90)
-    real = mx.set_wired_limit
     with wired_limit_held():
         assert calls == [0]
         assert mx.set_wired_limit(0) == 90
         assert mx.set_wired_limit(90) == 0
-    assert calls == [0, 90] and mx.set_wired_limit is real
+    assert calls == [0, 90]
 
 
 def test_holds_that_end_out_of_order_put_back_the_function_and_the_limit(
@@ -206,11 +205,10 @@ def test_holds_that_end_out_of_order_put_back_the_function_and_the_limit(
     """A served image job's hold and a model load's hold on another thread
     can end in either order. The first to end, under the later one, leaves
     the chain: the limit stays at 0 until the later one ends, which puts
-    back the function under both and the limit last asked for."""
+    back the limit last asked for."""
     from gmlx.stream.wired_limit import wired_limit_held
 
     calls = _recorded_limit(monkeypatch, 90)
-    real = mx.set_wired_limit
     job, load = wired_limit_held(), wired_limit_held()
     job.__enter__()
     load.__enter__()
@@ -220,7 +218,7 @@ def test_holds_that_end_out_of_order_put_back_the_function_and_the_limit(
     assert calls == [0]
     assert mx.set_wired_limit(80) == 90
     load.__exit__(None, None, None)
-    assert calls == [0, 80] and mx.set_wired_limit is real
+    assert calls == [0, 80]
 
 
 class _Device:
@@ -275,7 +273,7 @@ def test_a_hold_that_starts_while_the_last_one_ends_holds_the_limit_at_0(
     dev.race(lambda: first.__exit__(None, None, None), second.__enter__)
     assert dev.limit == 0
     second.__exit__(None, None, None)
-    assert dev.limit == 120 and mx.set_wired_limit is dev.real
+    assert dev.limit == 120
 
 
 def test_two_holds_that_start_at_once_put_back_the_limit_last_asked_for(
@@ -292,7 +290,7 @@ def test_two_holds_that_start_at_once_put_back_the_limit_last_asked_for(
     a.__exit__(None, None, None)
     assert dev.limit == 0
     b.__exit__(None, None, None)
-    assert dev.limit == 120 and mx.set_wired_limit is dev.real
+    assert dev.limit == 120
 
 
 def test_a_reference_taken_in_a_hold_reaches_mlx_after_it(monkeypatch):
@@ -324,11 +322,12 @@ def _decide_the_cap(monkeypatch) -> None:
     """The start decides the wired cap, as for a model predicted to map
     its table untracked (``capacity.decide_cap``): it reads the memory
     wired outside the process and installs the cap."""
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.stream.table_stream as ts
     from gmlx.serve import capacity
 
     monkeypatch.setattr(ts, "predicts_untracked", lambda *a, **k: True)
-    monkeypatch.setattr(capacity, "_CAP", None)
+    monkeypatch.setattr(mem_ceiling, "_CAP", None)
     assert capacity.decide_cap([("/m/Flash-Next-Q4.gguf", None)])
 
 
@@ -343,13 +342,14 @@ def test_a_caller_asking_for_the_working_set_gets_the_wired_cap(
     install pinned stays at 0 and gets MLX's own memory limit back."""
     import host_box
 
+    from gmlx.memory import ceiling as mem_ceiling
     from gmlx.serve import capacity
     from gmlx.stream.wired_limit import _neutralize_wired_limit_sweep
 
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
     monkeypatch.setattr(mx, "default_device", lambda: mx.Device(mx.gpu))
     monkeypatch.setattr(mx, "synchronize", lambda *a, **k: None)
-    monkeypatch.setattr(capacity, "_OUTSIDE_WIRED", None)
+    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", None)
     calls = _recorded_limit(monkeypatch, 0)
     _install_wired_limit_warn_once()
     mlx_limit = mx.get_memory_limit()
@@ -377,13 +377,14 @@ def test_a_cap_installed_inside_a_hold_goes_under_it(restore_wired_limit,
     """The cap decided while a hold is in force goes under the hold: the
     hold's end puts back the clamp, and the limit asked for in the hold,
     clamped to the cap."""
+    from gmlx.memory import ceiling as mem_ceiling
     from gmlx.serve import capacity
     from gmlx.stream.wired_limit import (_restore_mlx_memory_limit,
                                          wired_limit_held)
     from gmlx.upstream.patching import wrapped_with
 
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
-    monkeypatch.setattr(capacity, "_OUTSIDE_WIRED", None)
+    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", None)
     calls = _recorded_limit(monkeypatch, 0)
     try:
         with wired_limit_held():
@@ -412,12 +413,13 @@ def test_a_load_with_an_untracked_table_prints_the_limits_it_leaves(
     instead, with MLX's own memory limit back."""
     import re
 
+    from gmlx.memory import ceiling as mem_ceiling
     from gmlx.serve import capacity
     from gmlx.stream.wired_limit import (_neutralize_wired_limit_sweep,
                                          note_untracked_tables)
 
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
-    monkeypatch.setattr(capacity, "_OUTSIDE_WIRED", None)
+    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", None)
     _recorded_limit(monkeypatch, 0)
     mlx_limit = mx.get_memory_limit()
     _decide_the_cap(monkeypatch)
@@ -447,18 +449,19 @@ def test_a_process_that_maps_no_table_untracked_keeps_mlx_limits(
     whole working set it asks for."""
     from types import SimpleNamespace
 
+    from gmlx.memory import ceiling as mem_ceiling
     from gmlx.serve import capacity, memory
 
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
     monkeypatch.setattr(mx, "default_device", lambda: mx.Device(mx.gpu))
     monkeypatch.setattr(mx, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(mx, "set_cache_limit", lambda n: 0)
-    monkeypatch.setattr(capacity, "_OUTSIDE_WIRED", None)
+    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", None)
     monkeypatch.delenv("GMLX_CACHE_LIMIT_GB", raising=False)
     calls = _recorded_limit(monkeypatch, 0)
     stock = mx.set_wired_limit
     mlx_limit = mx.get_memory_limit()
-    monkeypatch.setattr(capacity, "_CAP", None)
+    monkeypatch.setattr(mem_ceiling, "_CAP", None)
     assert not capacity.decide_cap([("/m/dense-Q4.gguf", None)])
     memory.apply_cache_limit(SimpleNamespace(cache_limit_gb=None, models={}))
     memory.apply_local_cache_limit([])

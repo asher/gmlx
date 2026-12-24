@@ -297,13 +297,14 @@ def test_a_build_that_fails_in_its_set_up_leaves_nothing_behind(monkeypatch):
     owner window, the table declaration and the scratch the set-up had
     opened by then are all undone, as for a load that fails."""
     import gmlx.gen.prefill_decay as pd
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.bridge_vlm as bridge
     import gmlx.stream.table_stream as ts
 
     monkeypatch.setenv("APC_ENABLED", "1")
     monkeypatch.delenv("GMLX_APC_ENABLED", raising=False)
     monkeypatch.delenv("GMLX_TEST_BUILD_WINDOW", raising=False)
-    monkeypatch.setattr(pd, "_WEIGHTS_OWNER", None)
+    monkeypatch.setattr(mem_ceiling, "_WEIGHTS_OWNER", None)
     monkeypatch.setattr(bridge, "_current_build_spec", None)
     monkeypatch.setattr(ts, "_INSTALL_FOLLOWS", set())
     opened = {}
@@ -556,14 +557,15 @@ def test_streaming_build_lowers_the_wired_limit_and_credits_the_walk(monkeypatch
     import pytest
 
     import gmlx.gen.prefill_decay as pd
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.stream.wired_limit as wired_limit
     import gmlx.serve.capacity as cap
 
-    monkeypatch.setattr(pd, "_STREAMED_TRACKED", {})
-    monkeypatch.setattr(pd, "_STREAMED_CAP", {})
-    monkeypatch.setattr(pd, "_UNTRACKED_OWNERS", {})
-    monkeypatch.setattr(pd, "_UNTRACKED_WEIGHTS", {})
-    monkeypatch.setattr(pd, "_BUILD_CREDIT", {})
+    monkeypatch.setattr(mem_ceiling, "_STREAMED_TRACKED", {})
+    monkeypatch.setattr(mem_ceiling, "_STREAMED_CAP", {})
+    monkeypatch.setattr(mem_ceiling, "_UNTRACKED_OWNERS", {})
+    monkeypatch.setattr(mem_ceiling, "_UNTRACKED_WEIGHTS", {})
+    monkeypatch.setattr(mem_ceiling, "_BUILD_CREDIT", {})
     box = {"active": 10 * GB}
     monkeypatch.setattr(pd.mx, "get_active_memory", lambda: box["active"])
     monkeypatch.setattr(cap, "streamed_expert_bytes", lambda p: 330 * GB)
@@ -611,7 +613,7 @@ def test_streaming_build_lowers_the_wired_limit_and_credits_the_walk(monkeypatch
         footprint_fn=lambda p: int(340 * GB))
     with pytest.raises(RuntimeError):
         pool2.acquire("c", None, "auto", build_spec=spec)
-    assert not pd._BUILD_CREDIT
+    assert not mem_ceiling._BUILD_CREDIT
 
 
 # DeepSeek-V4.1-Flash 1017 under stream: experts. On a 256 GB Studio an
@@ -633,6 +635,7 @@ def test_a_build_credits_no_table_it_reads_from_the_file(
     import gmlx.load.discovery as disc
     import gmlx.load.headerscan as hs
     import gmlx.load.preflight as pre
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.capacity as cap
     import gmlx.stream.table_pread as tpr
     import gmlx.stream.wired_limit as wired_limit
@@ -642,7 +645,7 @@ def test_a_build_credits_no_table_it_reads_from_the_file(
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
     for attr in ("_STREAMED_TRACKED", "_STREAMED_CAP", "_UNTRACKED_OWNERS",
                  "_UNTRACKED_WEIGHTS", "_BUILD_CREDIT"):
-        monkeypatch.setattr(pd, attr, {})
+        monkeypatch.setattr(mem_ceiling, attr, {})
     box = {"active": 10e9}
     monkeypatch.setattr(pd.mx, "get_active_memory", lambda: box["active"])
     monkeypatch.setattr(pre, "find_split_shards", lambda p: [path])
@@ -702,6 +705,7 @@ def test_a_table_only_build_with_an_untracked_table_leaves_the_limit_free(
     import contextlib
 
     import gmlx.gen.prefill_decay as pd
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.capacity as cap
     import gmlx.serve.residency_build as rb
     import gmlx.stream.table_stream as ts
@@ -712,7 +716,7 @@ def test_a_table_only_build_with_an_untracked_table_leaves_the_limit_free(
     monkeypatch.delenv("GMLX_STREAM_PLE_COMPOSE", raising=False)
     for attr in ("_STREAMED_TRACKED", "_STREAMED_CAP", "_UNTRACKED_OWNERS",
                  "_UNTRACKED_WEIGHTS", "_BUILD_CREDIT"):
-        monkeypatch.setattr(pd, attr, {})
+        monkeypatch.setattr(mem_ceiling, attr, {})
     box = {"active": 10e9}
     monkeypatch.setattr(pd.mx, "get_active_memory", lambda: box["active"])
     monkeypatch.setattr(ts, "untracked_tables_supported", lambda: supported)
@@ -720,7 +724,7 @@ def test_a_table_only_build_with_an_untracked_table_leaves_the_limit_free(
     monkeypatch.setattr(ts, "_mapped_tables", lambda p, env=None, forced=False: [
         SimpleNamespace(name="per_layer_token_embd.weight",
                         type_name="IQ4_NL", nbytes=int(table))])
-    monkeypatch.setattr(cap, "_CAP", decided)
+    monkeypatch.setattr(mem_ceiling, "_CAP", decided)
     untracked = supported and decided
     monkeypatch.setattr(cap, "gathered_table_bytes",
                         lambda p, budget=None, env=None, hold=None: int(table))
@@ -1405,17 +1409,17 @@ def _ds41_beside(monkeypatch, *, ws, budget, headroom, unwired,
     reading the given measures: ``headroom`` against the full working set
     and ``unwired`` RAM after the arena was wired. The governor's kernel
     floor is armed at 4 GB."""
-    import gmlx.gen.prefill_decay as pd
+    import gmlx.memory.ceiling as mem_ceiling
+    import gmlx.memory.kernel as mem_kernel
     import gmlx.serve.capacity as cap
     import gmlx.serve.governor as gov
-    import gmlx.serve.kernel_vm as kvm
 
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: headroom)
-    monkeypatch.setattr(cap, "working_set_bytes", lambda: ws)
-    monkeypatch.setattr(cap, "working_budget_bytes", lambda: budget)
+    monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: headroom)
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: ws)
+    monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: budget)
     monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 4e9)
-    monkeypatch.setattr(kvm, "unwired_bytes", lambda: unwired)
+    monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: unwired)
     monkeypatch.setattr(cap, "_settle_unwired", lambda f, free, n: free)
     monkeypatch.setattr(cap, "install_boot_table",
                         lambda path, b, label, env=None: None)
@@ -1626,11 +1630,12 @@ def _table_only_header(monkeypatch, budget=130 * GB, unwired=1000 * GB,
 
 def _table_only_pool(monkeypatch, streamed_model, evict=False):
     import gmlx.gen.prefill_decay as pd
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.capacity as cap
 
     for name in ("_STREAMED_TRACKED", "_STREAMED_CAP", "_UNTRACKED_OWNERS",
                  "_UNTRACKED_WEIGHTS", "_BUILD_CREDIT"):
-        monkeypatch.setattr(pd, name, {})
+        monkeypatch.setattr(mem_ceiling, name, {})
     monkeypatch.setattr(pd.mx, "get_active_memory", lambda: 0)
     tables = []
     monkeypatch.setattr(cap, "install_boot_table",
@@ -1640,7 +1645,7 @@ def _table_only_pool(monkeypatch, streamed_model, evict=False):
     credits = []
 
     def fake_stock_get(model_path, adapter_path, *, model_kind="auto"):
-        credits.append(dict(pd._BUILD_CREDIT))
+        credits.append(dict(mem_ceiling._BUILD_CREDIT))
         proxy.response_generator = SimpleNamespace(model=streamed_model)
         proxy.model_cache = {
             "cache_key": (model_path, adapter_path, model_kind),
@@ -3062,14 +3067,13 @@ def test_an_image_build_takes_the_load_gate_as_an_image(monkeypatch):
 def test_the_load_gate_names_an_image_entry_by_what_it_books(monkeypatch):
     import pytest
 
+    from gmlx.memory import ceiling as mem_ceiling
     from gmlx.serve import capacity as cap
 
-    monkeypatch.setattr(cap, "overcommit", lambda: False)
-    monkeypatch.setattr(cap, "working_budget_bytes", lambda: 10 * GB)
-    monkeypatch.setattr(cap, "working_set_bytes", lambda: 12 * GB)
-    import gmlx.gen.prefill_decay as pd
-
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 50 * GB)
+    monkeypatch.setattr(mem_ceiling, "overcommit", lambda: False)
+    monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: 10 * GB)
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: 12 * GB)
+    monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: 50 * GB)
     with pytest.raises(RuntimeError) as e:
         cap.preload_gate(20 * GB, "zit", image=True)
     msg = str(e.value)

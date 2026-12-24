@@ -45,7 +45,7 @@ from .budget import (_decode_arena_bytes, _prefill_ring_reason,
 from .budget import pool_bytes as _priced_pool_bytes
 from .stack_unmap import STAMP as _STACKS_STAMP
 from .stack_unmap import stacks_remapped, unmap_stacks
-from .wired_limit import (LIMIT_LOCK, _neutralize_wired_limit_sweep,
+from .wired_limit import (_neutralize_wired_limit_sweep,
                           configure_cpu_device)
 
 
@@ -148,12 +148,14 @@ def configure_stream_cpu(
     of it (the APC working set), which would otherwise see the CPU's.
     Returns ``(n_wrapped, offloaded_bytes)``.
     """
+    from gmlx.device import has_working_set
+
     try:
         gpu_info = metal_info()
     except Exception:
         gpu_info = None
     configure_cpu_device()
-    if gpu_info and "max_recommended_working_set_size" in gpu_info:
+    if has_working_set(gpu_info):
         mx.device_info = lambda: gpu_info
     return install_expert_streaming(
         model,
@@ -579,10 +581,15 @@ def _set_allocator_limits(tracked_bytes: int, pool_bytes: int | None = None) -> 
         how = "priced in the KV room; GMLX_STREAM_CACHE_GB overrides"
     else:
         how = "GMLX_STREAM_CACHE_GB sizes it"
-    # Under the lock the governor's throttle reads and sets the limits by.
-    with LIMIT_LOCK:
-        mx.set_memory_limit(limit)
-        mx.set_cache_limit(cache)
+    from gmlx.memory import limits as _limits
+
+    with _limits.LIMIT_LOCK:
+        _limits.hold_memory_limit(
+            "expert_streaming", limit, how="set", holder="expert_streaming"
+        )
+        _limits.hold_cache_limit(
+            "expert_streaming", cache, how="set", holder="expert_streaming"
+        )
     loadlog.info(
         f"[stream] allocator: memory limit {limit / 1e9:.0f} GB, past the "
         f"tracked file-backed bytes; buffer cache {cache / 1e9:.1f} GB "

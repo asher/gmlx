@@ -668,10 +668,10 @@ def test_projection_prices_spec_growth(monkeypatch):
 
 
 def test_reserve_geometry_derived_after_walk(monkeypatch):
-    import gmlx.serve.capacity as cap
+    import gmlx.memory.ceiling as mem_ceiling
 
     monkeypatch.delenv("GMLX_ADMIT_RESERVE_GB", raising=False)
-    monkeypatch.setattr(cap, "wired_limit_mb", lambda: 0)
+    monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 0)
     g = FakeGen(rows=1)
     sm.update_kv_rates(g)
     kv = g._generation_batch.prompt_cache[0]
@@ -732,13 +732,13 @@ def test_cache_release_gate_arms_syncs_and_restores(monkeypatch):
     calls = []
     monkeypatch.setattr(mx, "get_cache_memory", lambda: 777)
     monkeypatch.setattr(mx, "set_cache_limit",
-                        lambda n: calls.append(("limit", n)) or 555)
+                        lambda n: calls.append(("limit", n)) or 999)
     monkeypatch.setattr(mx, "synchronize",
                         lambda *a: calls.append(("sync", a)))
     with sm.cache_release_gate():
         calls.append(("body",))
     assert calls == [("limit", 777), ("body",), ("sync", ()),
-                     ("limit", 555)]
+                     ("limit", 999)]
 
 
 def test_projection_window_caps_rotating_kinds(monkeypatch):

@@ -711,9 +711,13 @@ def run_upsampler(path: str, family, prompt: str, log,
         check_or_exit(path, ctx_tokens=ctx)
     # The vision tower joins the cache limit's files, as gmlx run --mmproj
     # prices it.
+    from gmlx.memory import limits as _limits
+
     files = [path] + ([mmproj] if pictures else [])
     limit, _ = resolve_cache_limit(None, files, working_set_bytes() or 0.0)
-    prev = None if limit is None else mx.set_cache_limit(limit)
+    cache_key = object() if limit is not None else None
+    if cache_key is not None and limit is not None:
+        _limits.hold_cache_limit(cache_key, limit, how="set", holder="upsampler")
     name = os.path.basename(path)
     t0 = time.perf_counter()
     model = tok = None
@@ -766,8 +770,8 @@ def run_upsampler(path: str, family, prompt: str, log,
         model = tok = None
         gc.collect()
         mx.clear_cache()
-        if prev is not None:
-            mx.set_cache_limit(prev)
+        if cache_key is not None:
+            _limits.release_cache_limit(cache_key)
     log(f"[{tag}] prompt upsampled by {name} in "
         f"{time.perf_counter() - t0:.1f} s, {len(caption.split())} words")
     return caption

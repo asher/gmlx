@@ -136,7 +136,7 @@ def test_the_free_ram_read_never_runs_vm_stat_from_path(monkeypatch, tmp_path):
     import host_box
 
     from gmlx.cache import apc_manager
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as mem_kernel
 
     planted = tmp_path / "vm_stat"
     planted.write_text(f"#!/bin/sh\ntouch {tmp_path}/ran\n")
@@ -150,7 +150,7 @@ def test_the_free_ram_read_never_runs_vm_stat_from_path(monkeypatch, tmp_path):
         return 0
 
     monkeypatch.setattr(apc, "_free_ram_bytes", stock)
-    monkeypatch.setattr(kernel_vm, "snapshot", lambda: None)
+    monkeypatch.setattr(mem_kernel, "snapshot", lambda: None)
     # The real /usr/bin/vm_stat read, which the simulated host replaces.
     monkeypatch.setattr(apc_manager, "_vm_stat_free_ram_bytes",
                         host_box.real("vm_stat_free_ram"))
@@ -175,7 +175,7 @@ def test_free_ram_read_without_mach_counters_runs_vm_stat_once_per_interval(
     _make_room. Without the mach counters the rebound read runs
     /usr/bin/vm_stat, so the build puts it behind a cache."""
     from gmlx.cache import apc_manager
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as mem_kernel
 
     calls = []
 
@@ -183,7 +183,7 @@ def test_free_ram_read_without_mach_counters_runs_vm_stat_once_per_interval(
         calls.append(1)
         return 40 * GB
 
-    monkeypatch.setattr(kernel_vm, "_disabled", "test")
+    monkeypatch.setattr(mem_kernel, "_disabled", "test")
     monkeypatch.setattr(apc_manager, "_vm_stat_free_ram_bytes", vm_stat_read)
     monkeypatch.setattr(apc, "_free_ram_bytes", lambda: 0)
     monkeypatch.setenv("GMLX_APC_ENABLED", "1")

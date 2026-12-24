@@ -66,10 +66,10 @@ def rig(monkeypatch):
     # The machine behind the scripted working set (a 128 GiB Mac with a
     # raised 120 GB wired limit, giving the 5% margin), so the ceiling reads
     # it and not the host.
-    import gmlx.serve.capacity as cap
+    import gmlx.memory.ceiling as mem_ceiling
 
     monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
-    monkeypatch.setattr(cap, "wired_limit_mb",
+    monkeypatch.setattr(mem_ceiling, "wired_limit_mb",
                         lambda: int(box["ws"] / (1 << 20)))
     monkeypatch.setattr(gov.mx, "device_info", lambda *a, **k: {
         "max_recommended_working_set_size": box["ws"],
@@ -79,9 +79,9 @@ def rig(monkeypatch):
     monkeypatch.setattr(gov.mx, "get_peak_memory", lambda: box["peak"])
     monkeypatch.setattr(gov.mx, "reset_peak_memory", lambda: None)
     monkeypatch.setattr(gov.mx, "clear_cache", lambda: None)
-    # The limits in force, 0 and 7 to start; each setter returns the one
+    # The limits in force, 0 and 7 GB to start; each setter returns the one
     # it replaced, as MLX's do.
-    box["mem_limit"], box["cache_limit"] = 0, 7
+    box["mem_limit"], box["cache_limit"] = 0, 7_000_000_000
 
     def _setter(name):
         def set_limit(v):
@@ -103,13 +103,12 @@ def rig(monkeypatch):
     import gmlx.serve.memory as sm
     monkeypatch.setattr(sm, "admit_reserve_bytes",
                         lambda ws, gen=None: 2e9)
-    import gmlx.gen.prefill_decay as pd
     # An empty weight registry: a model another test loaded leaves its
     # streamed bytes there, and the throttle limit adds them.
     for name in ("_UNTRACKED_WEIGHTS", "_UNTRACKED_OWNERS",
                  "_STREAMED_TRACKED", "_STREAMED_CAP", "_BUILD_CREDIT"):
-        monkeypatch.setattr(pd, name, {})
-    monkeypatch.setattr(pd, "untracked_weight_bytes", lambda: 50e9)
+        monkeypatch.setattr(mem_ceiling, name, {})
+    monkeypatch.setattr(mem_ceiling, "untracked_weight_bytes", lambda: 50e9)
     gov._REG.clear()
     gov._INJECT_FIRED.clear()
     tg._INJECT_FIRED.clear()
@@ -368,7 +367,7 @@ def test_yellow_arms_throttle_and_restores(rig, monkeypatch):
         gov._governor_tick(gen)
     assert st.band == gov.GREEN
     assert rig["mem_limits"][-1] == 0          # restored to saved value
-    assert rig["cache_limits"][-1] == 7
+    assert rig["cache_limits"][-1] == 7_000_000_000
 
 
 def test_throttle_cache_env_zero_disables_caching(rig, monkeypatch):
@@ -386,10 +385,10 @@ def test_throttle_cache_env_zero_disables_caching(rig, monkeypatch):
 
 
 def test_yellow_at_default_wired_limit_uses_zero_margin(rig, monkeypatch):
-    import gmlx.serve.capacity as cap
+    import gmlx.memory.ceiling as mem_ceiling
 
     monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
-    monkeypatch.setattr(cap, "wired_limit_mb", lambda: 0)
+    monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 0)
     gen = FakeGen(rows=2, rate=3.0e9)
     st = gov._state(gen)
     st.obs_delta_ema = 1e9
@@ -408,11 +407,13 @@ def test_disarm_leaves_the_limits_a_later_owner_set(rig):
     limits (expert streaming's allocator sets the memory and the cache
     limit). The throttle's disarm puts its saved limits back only over
     its own, so the later owner's stand."""
+    from gmlx.memory import limits as mem_limits
+
     gen = FakeGen(rows=2)
     st = gov._state(gen)
     gov._arm_throttle(gen, st, 120e9, 0.05)
     gov.mx.set_memory_limit(300_000_000_000)
-    gov.mx.set_cache_limit(5_000_000_000)
+    mem_limits.hold("cache", "later", 5_000_000_000, "set", holder="later")
     gov._disarm_throttle(gen, st)
     assert (rig["mem_limit"], rig["cache_limit"]) == (300_000_000_000,
                                                       5_000_000_000)
@@ -430,11 +431,11 @@ def test_two_throttles_put_back_the_limits_the_first_found(rig, first):
     for g, st in zip(gens, sts):
         gov._arm_throttle(g, st, 120e9, 0.05)
     armed = (rig["mem_limit"], rig["cache_limit"])
-    assert armed != (0, 7)
+    assert armed != (0, 7_000_000_000)
     gov._disarm_throttle(gens[first], sts[first])
     assert (rig["mem_limit"], rig["cache_limit"]) == armed
     gov._disarm_throttle(gens[1 - first], sts[1 - first])
-    assert (rig["mem_limit"], rig["cache_limit"]) == (0, 7)
+    assert (rig["mem_limit"], rig["cache_limit"]) == (0, 7_000_000_000)
     assert gov._HOLDERS == []
 
 
@@ -467,7 +468,7 @@ def test_a_model_unloaded_while_armed_leaves_the_throttles(
         g._wire_stack = None
         gov._arm_throttle(g, st, 120e9, 0.05)
         armed.append((rig["mem_limit"], rig["cache_limit"]))
-    assert armed[0] != (0, 7)
+    assert armed[0] != (0, 7_000_000_000)
     if how == "close":
         ar.BatchGenerator.close(gens[gone])
         assert len(gov._HOLDERS) == 1
@@ -478,7 +479,7 @@ def test_a_model_unloaded_while_armed_leaves_the_throttles(
         ar.BatchGenerator.__del__(gens[gone])
         assert sts[gone].gone and len(gov._HOLDERS) == 2
     gov._disarm_throttle(gens[1 - gone], sts[1 - gone])
-    assert (rig["mem_limit"], rig["cache_limit"]) == (0, 7)
+    assert (rig["mem_limit"], rig["cache_limit"]) == (0, 7_000_000_000)
     assert gov._HOLDERS == []
 
 
@@ -507,7 +508,7 @@ def test_a_collected_generators_throttle_goes_with_no_other_disarm(
     gen._wire_stack = None
     st = gov._state(gen)
     gov._arm_throttle(gen, st, 120e9, 0.05)
-    assert (rig["mem_limit"], rig["cache_limit"]) != (0, 7)
+    assert (rig["mem_limit"], rig["cache_limit"]) != (0, 7_000_000_000)
     ar.BatchGenerator.__del__(gen)
     assert st.gone and gov._HOLDERS == [st]
     if then == "unload":
@@ -516,7 +517,7 @@ def test_a_collected_generators_throttle_goes_with_no_other_disarm(
         nxt = FakeGen(rows=1)
         gov._governor_tick(nxt)
         assert gov._state(nxt).band == gov.GREEN
-    assert (rig["mem_limit"], rig["cache_limit"]) == (0, 7)
+    assert (rig["mem_limit"], rig["cache_limit"]) == (0, 7_000_000_000)
     assert gov._HOLDERS == []
 
 
@@ -527,11 +528,12 @@ def test_disarm_in_a_process_pinned_since_puts_back_mlx_limit(
     cap, and left it. Disarmed, the throttle puts the cap back, and the
     pin's restore then puts back MLX's own limit, which a pinned process
     keeps."""
-    from gmlx.stream import wired_limit
+    from gmlx.memory import limits as mem_limits
 
     cap, mlx_own = 100_000_000_000, 180_000_000_000
-    rig["mem_limit"] = cap
-    monkeypatch.setattr(wired_limit, "_CAP_MEMORY_LIMIT", (mlx_own, cap))
+    rig["mem_limit"] = mlx_own
+    mem_limits.hold("memory", "wired_cap", cap, "set", holder="wired_cap")
+    assert rig["mem_limit"] == cap
     gen = FakeGen(rows=2)
     st = gov._state(gen)
     gov._arm_throttle(gen, st, 120e9, 0.05)
@@ -541,11 +543,11 @@ def test_disarm_in_a_process_pinned_since_puts_back_mlx_limit(
 
     pin._kq_no_sweep = True
     monkeypatch.setattr(gov.mx, "set_wired_limit", pin)
-    wired_limit._restore_mlx_memory_limit()
+    mem_limits._restore_mlx_memory_limit()
     assert rig["mem_limit"] == st.throttle_mem_limit
     gov._disarm_throttle(gen, st)
     assert rig["mem_limit"] == mlx_own
-    assert wired_limit._CAP_MEMORY_LIMIT is None
+    assert not mem_limits.holds("memory", "wired_cap")
 
 
 def test_kernel_floor_default_is_4gb(rig, monkeypatch):
@@ -1450,9 +1452,9 @@ def test_the_kernel_floor_clears_a_landed_drop_before_it_reads(rig, monkeypatch,
     floor rung neither reds nor evicts. With no landing the read comes
     first, and the rung evicts and clears as it does today."""
     import gmlx.cluster.memory as cm
-    import gmlx.serve.capacity as capmod
+    import gmlx.memory.ceiling as mem_ceiling
 
-    monkeypatch.setattr(capmod, "cap_applies", lambda: False)
+    monkeypatch.setattr(mem_ceiling, "cap_applies", lambda: False)
     monkeypatch.setattr(cm, "_dirty", False)
     clears: list = []
 
@@ -1529,11 +1531,11 @@ def test_other_apps_memory_beside_a_model_leaves_its_caches_alone(
     # Apps fill the RAM the model leaves: free and the page cache are
     # near empty, but their memory is the kernel's to compress, and
     # little is wired. The prefix cache and the arena stay; no red.
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as mem_kernel
 
     monkeypatch.setattr(gov, "_kernel_unwired", _READERS[0])
-    monkeypatch.setattr(kernel_vm, "unwired_bytes", lambda: 48e9)
-    monkeypatch.setattr(kernel_vm, "reclaimable_bytes", lambda: 1.2e9)
+    monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: 48e9)
+    monkeypatch.setattr(mem_kernel, "reclaimable_bytes", lambda: 1.2e9)
     evicted = []
     gov.register_cache("apc", lambda: 20e9,
                        lambda f: (evicted.append(f), 0)[1])
@@ -1563,11 +1565,11 @@ def test_ceiling_reserve_binds_when_ws_is_close_to_ram(monkeypatch):
 
 
 def test_headroom_shifts_by_ceiling_gap(monkeypatch):
-    import gmlx.gen.prefill_decay as pd
+    import gmlx.memory.ceiling as mem_ceiling
     monkeypatch.setenv("GMLX_GOV_RESERVE_GB", "40")
     monkeypatch.setattr(gov.mx, "device_info", lambda: {
         "max_recommended_working_set_size": 120e9, "memory_size": 137e9})
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 50e9)
+    monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: 50e9)
     head, ws = gov._headroom_and_ws(0.05)
     assert ws == 120e9
     # ceiling 97 GB: headroom drops by the 23 GB the WS sits above it
@@ -1580,17 +1582,16 @@ def test_the_governor_plans_under_the_wired_cap(monkeypatch):
     reserve and the memory wired outside the server at load, whichever is
     lower. The headroom is free memory under that cap, the buffer cache
     counted as wired beside the active bytes."""
-    import gmlx.gen.prefill_decay as pd
-    import gmlx.serve.capacity as cap
+    import gmlx.memory.ceiling as mem_ceiling
 
-    monkeypatch.setattr(cap, "_CAP", True)
+    monkeypatch.setattr(mem_ceiling, "_CAP", True)
     monkeypatch.setenv("GMLX_GOV_RESERVE_GB", "40")
     monkeypatch.setattr(gov.mx, "device_info", lambda: {
         "max_recommended_working_set_size": 120e9, "memory_size": 137e9})
-    monkeypatch.setattr(cap, "_OUTSIDE_WIRED", 6e9)
+    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", 6e9)
     for name in ("_UNTRACKED_WEIGHTS", "_STREAMED_TRACKED", "_STREAMED_CAP",
                  "_BUILD_CREDIT"):
-        monkeypatch.setattr(pd, name, {})
+        monkeypatch.setattr(mem_ceiling, name, {})
     monkeypatch.setattr(gov.mx, "get_active_memory", lambda: 30e9)
     monkeypatch.setattr(gov.mx, "get_cache_memory", lambda: 2e9)
     # 137 GB of RAM less the 40 GB reserve and 6 GB wired outside the
@@ -1613,24 +1614,24 @@ def test_the_tick_prices_the_cap_from_memory_wired_outside_the_server_now(
     outside it."""
     from collections import deque
 
-    import gmlx.serve.capacity as cap
-    import gmlx.serve.kernel_vm as kvm
+    import gmlx.memory.ceiling as mem_ceiling
+    import gmlx.memory.kernel as mem_kernel
 
     monkeypatch.setattr(gov, "_headroom_and_ws", _HEADROOM_AND_WS)
-    monkeypatch.setattr(cap, "_CAP", True)
-    monkeypatch.setattr(cap, "_OUTSIDE_WIRED", 6e9)
-    monkeypatch.setattr(cap, "_OUTSIDE_LIVE", None, raising=False)
-    monkeypatch.setattr(cap, "_WIRED_SEEN", None, raising=False)
-    monkeypatch.setattr(cap, "_OWN_PEAK", None, raising=False)
-    monkeypatch.setattr(cap, "_LIVE_READS", deque())
+    monkeypatch.setattr(mem_ceiling, "_CAP", True)
+    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", 6e9)
+    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_LIVE", None, raising=False)
+    monkeypatch.setattr(mem_ceiling, "_WIRED_SEEN", None, raising=False)
+    monkeypatch.setattr(mem_ceiling, "_OWN_PEAK", None, raising=False)
+    monkeypatch.setattr(mem_ceiling, "_LIVE_READS", deque())
     clock = {"t": 0.0}
-    monkeypatch.setattr(cap, "_now", lambda: clock["t"])
+    monkeypatch.setattr(mem_ceiling, "_now", lambda: clock["t"])
     monkeypatch.setitem(gov._STATS, "outside_wired_bytes", None)
     monkeypatch.setenv("GMLX_GOV_RESERVE_GB", "40")
     monkeypatch.setattr(gov.mx, "device_info", lambda *a, **k: {
         "max_recommended_working_set_size": 120e9, "memory_size": 137e9})
     box = {"wired": 0.0, "cache": 2e9}
-    monkeypatch.setattr(kvm, "wired_bytes", lambda: box["wired"])
+    monkeypatch.setattr(mem_kernel, "wired_bytes", lambda: box["wired"])
     monkeypatch.setattr(gov.mx, "get_cache_memory", lambda: box["cache"])
     rig["active"] = 30e9
     gen = FakeGen(rows=2, rate=1e6)
@@ -1681,28 +1682,27 @@ def read_outside(monkeypatch):
     startup."""
     from collections import deque
 
-    import gmlx.gen.prefill_decay as pd
-    import gmlx.serve.capacity as cap
-    import gmlx.serve.kernel_vm as kvm
+    import gmlx.memory.ceiling as mem_ceiling
+    import gmlx.memory.kernel as mem_kernel
 
-    monkeypatch.setattr(cap, "_CAP", True)
-    monkeypatch.setattr(cap, "_OUTSIDE_WIRED", 6e9)
-    monkeypatch.setattr(cap, "_OUTSIDE_LIVE", None)
-    monkeypatch.setattr(cap, "_WIRED_SEEN", None)
-    monkeypatch.setattr(cap, "_OWN_PEAK", None, raising=False)
-    monkeypatch.setattr(cap, "_LIVE_READS", deque())
+    monkeypatch.setattr(mem_ceiling, "_CAP", True)
+    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", 6e9)
+    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_LIVE", None)
+    monkeypatch.setattr(mem_ceiling, "_WIRED_SEEN", None)
+    monkeypatch.setattr(mem_ceiling, "_OWN_PEAK", None, raising=False)
+    monkeypatch.setattr(mem_ceiling, "_LIVE_READS", deque())
     monkeypatch.setitem(gov._STATS, "outside_wired_bytes", None)
     box = {"t": 0.0}
-    monkeypatch.setattr(kvm, "wired_bytes", lambda: box["wired"])
-    monkeypatch.setattr(pd, "own_wired_bytes", lambda: box["own"])
-    monkeypatch.setattr(cap, "_now", lambda: box["t"])
+    monkeypatch.setattr(mem_kernel, "wired_bytes", lambda: box["wired"])
+    monkeypatch.setattr(mem_ceiling, "own_wired_bytes", lambda: box["own"])
+    monkeypatch.setattr(mem_ceiling, "_now", lambda: box["t"])
 
     def read(wired, own, t=None):
         box["wired"], box["own"] = wired, own
         if t is not None:
             box["t"] = t
         gov._read_outside_wired()
-        return cap.priced_outside_wired_bytes()
+        return mem_ceiling.priced_outside_wired_bytes()
     return read
 
 
@@ -1788,13 +1788,12 @@ def test_a_prefill_chunk_books_what_it_held_before_its_clear(monkeypatch,
     most the chunk held. A process outside the cap reads nothing."""
     from gmlx._vendor.mlx_vlm.generate import ar
     from gmlx._vendor.mlx_vlm.models.cache import BatchKVCache
-    import gmlx.gen.prefill_decay as pd
-    import gmlx.serve.capacity as cap
+    import gmlx.memory.ceiling as mem_ceiling
 
     order = []
-    monkeypatch.setattr(cap, "_CAP", capped)
-    monkeypatch.setattr(cap, "_OWN_PEAK", None)
-    monkeypatch.setattr(pd, "own_wired_bytes",
+    monkeypatch.setattr(mem_ceiling, "_CAP", capped)
+    monkeypatch.setattr(mem_ceiling, "_OWN_PEAK", None)
+    monkeypatch.setattr(mem_ceiling, "own_wired_bytes",
                         lambda: order.append("own") or 99.6e9)
     monkeypatch.setattr(ar.mx, "clear_cache", lambda: order.append("clear"))
     monkeypatch.setenv("GMLX_PREFILL_DECAY", "0")
@@ -1814,17 +1813,17 @@ def test_a_prefill_chunk_books_what_it_held_before_its_clear(monkeypatch,
         warm_cache=[BatchKVCache(left_padding=[0])], prefill_step_size=4)
     assert batch.prompt_step() == 4
     if capped:
-        assert order[:2] == ["own", "clear"] and cap._OWN_PEAK == 99.6e9
+        assert order[:2] == ["own", "clear"] and mem_ceiling._OWN_PEAK == 99.6e9
     else:
-        assert "own" not in order and cap._OWN_PEAK is None
+        assert "own" not in order and mem_ceiling._OWN_PEAK is None
 
 
 def test_arm_throttle_limit_uses_ceiling(rig, monkeypatch):
     monkeypatch.setenv("GMLX_GOV_RESERVE_GB", "40")
     monkeypatch.setattr(gov.mx, "device_info", lambda: {
         "max_recommended_working_set_size": 120e9, "memory_size": 137e9})
-    import gmlx.gen.prefill_decay as pd
-    monkeypatch.setattr(pd, "streamed_tracked_bytes", lambda: 0.0)
+    import gmlx.memory.ceiling as mem_ceiling
+    monkeypatch.setattr(mem_ceiling, "streamed_tracked_bytes", lambda: 0.0)
     gen = FakeGen(rows=2)
     st = gov._state(gen)
     gov._arm_throttle(gen, st, 120e9, 0.05)

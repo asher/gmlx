@@ -459,11 +459,10 @@ def _stream_bound(model) -> bool:
     from the file and are never held: no store for such a model."""
     from mlx.utils import tree_flatten
 
-    from gmlx.device import metal_value
+    from gmlx.device import stream_budget_bytes
 
-    try:
-        budget = int(0.9 * metal_value("max_recommended_working_set_size"))
-    except Exception:
+    budget = stream_budget_bytes()
+    if budget is None:
         return False
     flat = cast(list[tuple[str, mx.array]], tree_flatten(model.parameters()))
     return sum(a.nbytes for _, a in flat) > budget

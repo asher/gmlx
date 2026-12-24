@@ -758,53 +758,57 @@ def _generate(a) -> int:
             f"{' and '.join(what)}")
     times = {}
 
-    t0 = time.perf_counter()
-    handle = video_encoder.load_encoder(
-        fam, os.path.expanduser(a.encoder),
-        mmproj=os.path.expanduser(a.mmproj) if keyframes else None, log=log)
-    try:
-        if keyframes:
-            feats, spans = fam.keyframe_encode(handle, prompt, keyframes)
-        else:
-            feats, spans = mx.array(handle.encode(prompt).features)[None], ()
-        mx.eval(feats)
-    finally:
-        handle.release()
-    times["encode_s"] = round(time.perf_counter() - t0, 2)
-    placed = ()
-    if todo:
+    from gmlx.image.memfit import bounded_cache
+
+    with bounded_cache():
         t0 = time.perf_counter()
-        placed = _encode_anchors(todo, s, a.vae, a.audio_vae)
-        times["anchors_s"] = round(time.perf_counter() - t0, 2)
+        handle = video_encoder.load_encoder(
+            fam, os.path.expanduser(a.encoder),
+            mmproj=os.path.expanduser(a.mmproj) if keyframes else None,
+            log=log)
+        try:
+            if keyframes:
+                feats, spans = fam.keyframe_encode(handle, prompt, keyframes)
+            else:
+                feats, spans = mx.array(handle.encode(prompt).features)[None], ()
+            mx.eval(feats)
+        finally:
+            handle.release()
+        times["encode_s"] = round(time.perf_counter() - t0, 2)
+        placed = ()
+        if todo:
+            t0 = time.perf_counter()
+            placed = _encode_anchors(todo, s, a.vae, a.audio_vae)
+            times["anchors_s"] = round(time.perf_counter() - t0, 2)
 
-    t0 = time.perf_counter()
-    pipe = pipeline.load(os.path.expanduser(a.model), variant=a.variant,
-                         attention=attention, linears=linears, log=log)
-    table = pipeline.adapter_table(
-        pipe, [(os.path.expanduser(p), st) for p, st in adapters])
-    xv, xa = pipeline.generate(
-        pipe, feats, frames=s["frames"], width=s["width"],
-        height=s["height"], steps=s["steps"], shifts=s["shifts"],
-        seed=s["seed"], table=table, anchors=placed, spans=spans,
-        on_step=_progress(log, time.perf_counter()))
-    mx.eval(xv, xa)
-    del pipe
-    _release()
-    times["denoise_s"] = round(time.perf_counter() - t0, 2)
-    if a.save_latent:
-        save_npz(a.save_latent, video=np.array(xv), audio=np.array(xa),
-                 seed=s["seed"], steps=s["steps"])
+        t0 = time.perf_counter()
+        pipe = pipeline.load(os.path.expanduser(a.model), variant=a.variant,
+                             attention=attention, linears=linears, log=log)
+        table = pipeline.adapter_table(
+            pipe, [(os.path.expanduser(p), st) for p, st in adapters])
+        xv, xa = pipeline.generate(
+            pipe, feats, frames=s["frames"], width=s["width"],
+            height=s["height"], steps=s["steps"], shifts=s["shifts"],
+            seed=s["seed"], table=table, anchors=placed, spans=spans,
+            on_step=_progress(log, time.perf_counter()))
+        mx.eval(xv, xa)
+        del pipe
+        _release()
+        times["denoise_s"] = round(time.perf_counter() - t0, 2)
+        if a.save_latent:
+            save_npz(a.save_latent, video=np.array(xv), audio=np.array(xa),
+                     seed=s["seed"], steps=s["steps"])
 
-    hf = _family()
-    times.update(run.decode_and_mux(
-        xv, xa, frames=s["frames"], width=s["width"], height=s["height"],
-        fps=hf.FPS, rate=SAMPLE_RATE, out=out, ffmpeg=ffmpeg,
-        frames_dir=a.frames_dir, lock_frames=not unlocked, log=log,
-        audio_vae=lambda: load_vae(os.path.expanduser(a.audio_vae),
-                                   family="h3_audio", dtype=mx.float32),
-        video_vae=lambda: load_vae(os.path.expanduser(preview or a.vae),
-                                   family="h3_tiny" if preview else "h3",
-                                   dtype=mx.float16)))
+        hf = _family()
+        times.update(run.decode_and_mux(
+            xv, xa, frames=s["frames"], width=s["width"], height=s["height"],
+            fps=hf.FPS, rate=SAMPLE_RATE, out=out, ffmpeg=ffmpeg,
+            frames_dir=a.frames_dir, lock_frames=not unlocked, log=log,
+            audio_vae=lambda: load_vae(os.path.expanduser(a.audio_vae),
+                                       family="h3_audio", dtype=mx.float32),
+            video_vae=lambda: load_vae(os.path.expanduser(preview or a.vae),
+                                       family="h3_tiny" if preview else "h3",
+                                       dtype=mx.float16)))
     rec = {"output": out, "frames_dir": a.frames_dir, "prompt": typed,
            "revised_prompt": caption,
            "variant": vid.variant, "int8": int8, **s,
@@ -825,10 +829,7 @@ def _generate(a) -> int:
 def cmd_generate(argv: list[str], prog: str = "gmlx video generate") -> int:
     a = _generate_parser(prog).parse_args(argv)
     try:
-        from gmlx.image.memfit import bounded_cache
-
-        with bounded_cache():
-            return _generate(a)
+        return _generate(a)
     except _Usage as e:
         print(f"{prog}: error: {e}", file=sys.stderr)
         return 2

@@ -20,6 +20,7 @@ import pytest
 
 import gmlx.cluster.memory as cm
 import gmlx.gen.prefill_decay as pd
+import gmlx.memory.ceiling as mem_ceiling
 import gmlx.serve.admit_gate as ag
 import gmlx.serve.governor as gov
 import gmlx.serve.memory as sm
@@ -110,8 +111,8 @@ def rig(monkeypatch):
     # An empty weight estimate: the segments' zero-copy layers count in it.
     for name in ("_UNTRACKED_WEIGHTS", "_UNTRACKED_OWNERS",
                  "_STREAMED_TRACKED", "_STREAMED_CAP", "_BUILD_CREDIT"):
-        monkeypatch.setattr(pd, name, {})
-    monkeypatch.setattr(pd, "_WEIGHTS_OWNER", None)
+        monkeypatch.setattr(mem_ceiling, name, {})
+    monkeypatch.setattr(mem_ceiling, "_WEIGHTS_OWNER", None)
     _, pool, _ = make_pool(64, {"/own.gguf": 1})
     monkeypatch.setattr(cm, "_pool", lambda: pool)
     monkeypatch.setattr(cm, "_snapshots", None)

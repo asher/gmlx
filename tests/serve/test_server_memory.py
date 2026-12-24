@@ -12,11 +12,13 @@ WS = 120 * GIB
 
 
 def _resolve(monkeypatch, env=None, cfg=None, weights=0, ws=WS):
+    import gmlx.memory.ceiling as mem_ceiling
+
     if env is None:
         monkeypatch.delenv("GMLX_CACHE_LIMIT_GB", raising=False)
     else:
         monkeypatch.setenv("GMLX_CACHE_LIMIT_GB", env)
-    monkeypatch.setattr(sm, "model_weight_bytes",
+    monkeypatch.setattr(mem_ceiling, "model_weight_bytes",
                         lambda p, stream=None: weights)
     return sm.resolve_cache_limit(cfg, ["m.gguf"], ws)
 
@@ -98,7 +100,7 @@ def test_weight_bytes_leave_out_a_table_mlx_never_wires(
     which the loader casts into a buffer of its own, and any table in a
     process not under the cap."""
     gguf = pytest.importorskip("gguf")
-    import gmlx.serve.capacity as capacity
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.stream.table_stream as ts
 
     a = str(tmp_path / "m.gguf")
@@ -120,7 +122,7 @@ def test_weight_bytes_leave_out_a_table_mlx_never_wires(
     monkeypatch.setattr(ts, "untracked_tables_supported", lambda: untracked)
     monkeypatch.setattr(ts, "tables_stream_for_sure",
                         lambda p, env=None, forced=False, latched=None: True)
-    monkeypatch.setattr(capacity, "_CAP", capped)
+    monkeypatch.setattr(mem_ceiling, "_CAP", capped)
     left_out = untracked and capped and table_type != "F16"
     assert sm.model_weight_bytes(a) == whole - (table if left_out else 0)
 
@@ -136,6 +138,7 @@ def test_weight_bytes_leave_out_a_table_no_array_holds(
     it, and a run or chat, which reclaim nothing, count it."""
     from helpers import mint_type43_gguf
 
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.capacity as capacity
     import gmlx.stream.table_stream as ts
 
@@ -144,7 +147,7 @@ def test_weight_bytes_leave_out_a_table_no_array_holds(
         a, [("per_layer_token_embd.weight", (8, 64), "F8_E4M3", None)],
         arch="hy_v4_flash")
     whole, table = os.path.getsize(a), 8 * 64
-    monkeypatch.setattr(capacity, "_CAP", capped)
+    monkeypatch.setattr(mem_ceiling, "_CAP", capped)
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
     assert capacity.ram_table_bytes(a) == table
     assert capacity.reclaimable_table_bytes(a) == table
@@ -185,6 +188,7 @@ def test_weight_bytes_leave_out_read_ahead_tables_deferred_to_pread(
     not under the wired cap; otherwise auto cache sizing hits its 4 GiB floor."""
     gguf = pytest.importorskip("gguf")
     import gmlx.device as device
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.capacity as capacity
     import gmlx.stream.table_stream as ts
     from gmlx.load.discovery import text_tensor_bytes
@@ -205,7 +209,7 @@ def test_weight_bytes_leave_out_read_ahead_tables_deferred_to_pread(
     text = text_tensor_bytes(a)
     assert text and text > table
 
-    monkeypatch.setattr(capacity, "_CAP", capped)
+    monkeypatch.setattr(mem_ceiling, "_CAP", capped)
     monkeypatch.setattr(ts, "_FORCED", False)
     monkeypatch.setattr(ts, "_FOR_MEMORY", set())
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
@@ -225,8 +229,8 @@ def test_weight_bytes_leave_out_read_ahead_tables_deferred_to_pread(
 
     # Auto cache limit sees resident weights (whole - table), not whole file.
     ws = int((whole - table) / 0.77)  # ~77% pressure, well under 100%
-    monkeypatch.setattr(sm, "_AUTO_FLOOR", 0)
-    monkeypatch.setattr(sm, "_AUTO_CEIL", ws)
+    monkeypatch.setattr(mem_ceiling, "_AUTO_FLOOR", 0)
+    monkeypatch.setattr(mem_ceiling, "_AUTO_CEIL", ws)
     lim, src = sm.resolve_cache_limit(None, [(a, None, None)], ws)
     assert lim == sm.auto_cache_limit_bytes(ws, whole - table)
     assert "auto:" in src
@@ -262,14 +266,15 @@ def test_the_start_cache_limit_reads_each_model_under_its_tables_key(
     from types import SimpleNamespace
 
     import gmlx.config as config_mod
+    import gmlx.memory.ceiling as mem_ceiling
 
     seen = []
     monkeypatch.delenv("GMLX_CACHE_LIMIT_GB", raising=False)
     monkeypatch.setattr(config_mod, "SHELL_STREAM_PLE", "disk")
-    monkeypatch.setattr(sm, "model_weight_bytes",
+    monkeypatch.setattr(mem_ceiling, "model_weight_bytes",
                         lambda p, stream=None, env=None: seen.append(
                             (p, stream, env)) or 0)
-    monkeypatch.setattr("gmlx.serve.capacity.working_set_bytes", lambda: 0)
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: 0)
     cfg = SimpleNamespace(cache_limit_gb=None, models={
         "a": SimpleNamespace(path="a.gguf", stream=None, tables="memory"),
         "b": SimpleNamespace(path="b.gguf", stream="experts", tables=None)})
@@ -287,7 +292,7 @@ def test_a_wired_cap_of_zero_keeps_the_cache_bounded(monkeypatch):
     allocation would empty the cache and every eval wait for the GPU."""
     import mlx.core as mx
 
-    import gmlx.gen.prefill_decay as pd
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.capacity as capacity
     import gmlx.serve.mem_preflight as mp
     from gmlx.stream import installs
@@ -295,23 +300,23 @@ def test_a_wired_cap_of_zero_keeps_the_cache_bounded(monkeypatch):
     import gmlx.stream.table_stream as ts
 
     monkeypatch.delenv("GMLX_CACHE_LIMIT_GB", raising=False)
-    monkeypatch.setattr(capacity, "working_set_bytes", lambda: 48e9)
-    monkeypatch.setattr(capacity, "wired_cap_bytes",
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: 48e9)
+    monkeypatch.setattr(mem_ceiling, "wired_cap_bytes",
                         lambda ws=None, m=None: 0.0)
-    monkeypatch.setattr(capacity, "note_outside_wired", lambda: 0.0)
+    monkeypatch.setattr(mem_ceiling, "note_outside_wired", lambda: 0.0)
     monkeypatch.setattr(ts, "predicts_untracked", lambda *a, **k: True)
-    monkeypatch.setattr(capacity, "_CAP", None)
+    monkeypatch.setattr(mem_ceiling, "_CAP", None)
     # The clamp the install wraps around it goes when the test ends.
     monkeypatch.setattr(mx, "set_wired_limit", mx.set_wired_limit)
     limits: list = []
-    monkeypatch.setattr(mx, "set_cache_limit", limits.append)
+    monkeypatch.setattr(mx, "set_cache_limit", lambda n: limits.append(n) or 0)
     mlx_limit = mx.get_memory_limit()
     # The start decides the cap, then sets the cache limit.
     assert capacity.decide_cap([("/m/Flash-Next-Q4.gguf", None)])
     assert mx.get_memory_limit() == mlx_limit
     sm.apply_local_cache_limit([])
     assert limits == [sm.auto_cache_limit_bytes(48e9, 0)]
-    monkeypatch.setattr(pd, "untracked_weight_bytes", lambda: 0.0)
+    monkeypatch.setattr(mem_ceiling, "untracked_weight_bytes", lambda: 0.0)
     monkeypatch.setattr(installs, "_ARENAS", [])
     drained = mp.available_drained_bytes()
     assert drained is not None and drained <= 0

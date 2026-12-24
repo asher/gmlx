@@ -392,11 +392,11 @@ def test_h11_the_next_test_keeps_the_engine_layers_without_flips():
 
 
 def test_i_a_server_notes_its_cache_limit_and_arms_the_governor(monkeypatch):
-    from gmlx.gen import prefill_decay
+    from gmlx.memory import ceiling as mem_ceiling
     from gmlx.serve import governor, memory
 
     monkeypatch.delenv("GMLX_CACHE_LIMIT_GB", raising=False)
-    _MIRRORS["noted_cache_limit"] = prefill_decay._NOTED_CACHE_LIMIT
+    _MIRRORS["noted_cache_limit"] = mem_ceiling._NOTED_CACHE_LIMIT
     _MIRRORS["throttle_holders"] = list(governor._HOLDERS)
     memory.apply_cache_limit(SimpleNamespace(cache_limit_gb=3, models={}))
     st = governor._state(_GEN)
@@ -404,13 +404,13 @@ def test_i_a_server_notes_its_cache_limit_and_arms_the_governor(monkeypatch):
     assert st.saved_mem_limit is not None
     assert st.saved_cache_limit is not None
     assert any(h is st for h in governor._HOLDERS)
-    assert prefill_decay._NOTED_CACHE_LIMIT == 3 * (1 << 30)
+    assert mem_ceiling._NOTED_CACHE_LIMIT == 3 * (1 << 30)
 
 
 def test_j_the_next_test_finds_the_governor_unarmed():
     if "noted_cache_limit" not in _MIRRORS:
         pytest.skip("runs after test_i")
-    from gmlx.gen import prefill_decay
+    from gmlx.memory import ceiling as mem_ceiling
     from gmlx.serve import governor
 
     # The MLX limits went back, so a governor that still held the limits
@@ -421,40 +421,37 @@ def test_j_the_next_test_finds_the_governor_unarmed():
     # A throttle left among the holders would take every later disarm's
     # saved limits.
     assert governor._HOLDERS == _MIRRORS["throttle_holders"]
-    assert prefill_decay._NOTED_CACHE_LIMIT == _MIRRORS["noted_cache_limit"]
+    assert mem_ceiling._NOTED_CACHE_LIMIT == _MIRRORS["noted_cache_limit"]
 
 
 def test_k_a_build_leaves_its_credit_owner_and_table_declaration():
-    from gmlx.gen import prefill_decay as pd
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as mem_ceiling
     from gmlx.stream import table_stream as ts
 
-    _MIRRORS["build_credit"] = dict(pd._BUILD_CREDIT)
-    _MIRRORS["weights_owner"] = pd._WEIGHTS_OWNER
+    _MIRRORS["build_credit"] = dict(mem_ceiling._BUILD_CREDIT)
+    _MIRRORS["weights_owner"] = mem_ceiling._WEIGHTS_OWNER
     _MIRRORS["install_follows"] = set(ts._INSTALL_FOLLOWS)
-    _MIRRORS["cap"] = capacity._CAP
+    _MIRRORS["cap"] = mem_ceiling._CAP
     owner = ("a", None, "auto")
-    pd.set_untracked_weights_owner(owner)
-    pd.note_build_credit(owner, 3.5e11)
+    mem_ceiling.set_untracked_weights_owner(owner)
+    mem_ceiling.note_build_credit(owner, 3.5e11)
     ts.table_install_follows("/m/a.gguf")
-    capacity._CAP = True
-    assert owner in pd._BUILD_CREDIT
+    mem_ceiling._CAP = True
+    assert owner in mem_ceiling._BUILD_CREDIT
 
 
 def test_l_the_next_test_finds_none_of_them():
     if "build_credit" not in _MIRRORS:
         pytest.skip("runs after test_k")
-    from gmlx.gen import prefill_decay as pd
+    from gmlx.memory import ceiling as mem_ceiling
     from gmlx.stream import table_stream as ts
 
-    from gmlx.serve import capacity
-
     # A stale credit would lift every later test's headroom by its bytes.
-    assert pd._BUILD_CREDIT == _MIRRORS["build_credit"]
-    assert pd._WEIGHTS_OWNER == _MIRRORS["weights_owner"]
+    assert mem_ceiling._BUILD_CREDIT == _MIRRORS["build_credit"]
+    assert mem_ceiling._WEIGHTS_OWNER == _MIRRORS["weights_owner"]
     assert ts._INSTALL_FOLLOWS == _MIRRORS["install_follows"]
     # A stale decision would put every later test under the wired cap.
-    assert capacity._CAP == _MIRRORS["cap"]
+    assert mem_ceiling._CAP == _MIRRORS["cap"]
 
 
 def test_m_a_record_turns_the_kq_lever_cache_on(monkeypatch):

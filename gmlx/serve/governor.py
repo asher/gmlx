@@ -153,7 +153,6 @@ import weakref
 import mlx.core as mx
 
 from gmlx.cluster import memory as cluster_memory
-from gmlx.device import metal_value
 from gmlx.upstream.patching import link, wrapped_with
 
 from . import capacity
@@ -191,9 +190,90 @@ _STATS = {
     "kernel_free_page_waiters": None,
     "kernel_floor_reds": 0,
     "kernel_floor": None,
+    "kernel_floor_bytes": 0,
+    "kernel_floor_actions_total": 0,
+    "kernel_floor_released_bytes_total": 0,
+    "kernel_floor_last": None,
     "shortfall_evictions": 0,
     "outside_wired_bytes": None,
 }
+
+# kind -> [evictions_total, evicted_bytes_total] for /v1/metrics owner rows.
+_EVICTED: dict[str, list[int]] = {}
+# id(gen) -> (weakref(gen), prompt_kv_bytes, decode_kv_bytes) for /v1/metrics.
+_LIVE_KV: dict[int, tuple] = {}
+
+
+def _record_eviction(kind: str, nbytes: float) -> None:
+    if nbytes <= 0:
+        return
+    rec = _EVICTED.setdefault(kind, [0, 0])
+    rec[0] += 1
+    rec[1] += int(nbytes)
+
+
+def evicted_by_kind() -> dict[str, tuple[int, int]]:
+    """Return kind -> (evictions_total, evicted_bytes_total)."""
+    return {k: (v[0], v[1]) for k, v in list(_EVICTED.items())}
+
+
+def registered_holders(kind: str) -> list:
+    """Live holders registered under ``apc``, ``arena``, or ``spec_prefix``."""
+    refs = {
+        "apc": _APC_REFS,
+        "arena": _ARENA_REFS,
+        "spec_prefix": _SPEC_PREFIX_REFS,
+    }.get(kind, {})
+    return [h for h in (r() for r in list(refs.values())) if h is not None]
+
+
+def _sample_live_kv(gen, rows_bytes: float | None) -> None:
+    prompt = getattr(gen, "_prompt_batch", None)
+    prompt_b = 0 if prompt is None else int(_joined_bytes(prompt))
+    rows_b = int(rows_bytes or 0)
+    try:
+        ref = weakref.ref(gen)
+    except TypeError:
+        ref = None
+    _LIVE_KV[id(gen)] = (ref, prompt_b, rows_b)
+
+
+def live_kv_bytes() -> int | None:
+    """Last sampled KV cache bytes across governed generators (None if off)."""
+    if not governor_enabled():
+        return None
+    total = 0
+    for key, (ref, prompt_b, rows_b) in list(_LIVE_KV.items()):
+        gen = ref() if ref is not None else None
+        if ref is not None and gen is None:
+            _LIVE_KV.pop(key, None)
+            continue
+        try:
+            prefills = ref is None or getattr(gen, "_prompt_batch", None) is not None
+            has_rows = ref is None or bool(batch_rows(gen))
+        except Exception:
+            prefills = has_rows = True
+        total += (prompt_b if prefills else 0) + (rows_b if has_rows else 0)
+    return int(total)
+
+
+def _record_kernel_floor_action(
+    before: float,
+    after: float | None,
+    evicted: float,
+    cleared: float,
+    failed_request: bool,
+) -> None:
+    _STATS["kernel_floor_actions_total"] += 1
+    _STATS["kernel_floor_released_bytes_total"] += int(evicted + cleared)
+    _STATS["kernel_floor_last"] = {
+        "at": time.time(),
+        "unwired_before_bytes": int(before),
+        "unwired_after_bytes": None if after is None else int(after),
+        "evicted_bytes": int(evicted),
+        "cleared_bytes": int(cleared),
+        "failed_request": bool(failed_request),
+    }
 
 
 def _env_f(name: str, default: float) -> float:
@@ -268,11 +348,16 @@ def unregister_cache(name: str) -> None:
 def governor_stats() -> dict:
     # enabled distinguishes guards-off from guards-quiet in metrics
     out = dict(_STATS, enabled=governor_enabled())
+    last = out.get("kernel_floor_last")
+    if isinstance(last, dict):
+        out["kernel_floor_last"] = dict(last)
+    floor_now = armed_kernel_floor_bytes()
+    out["kernel_floor_bytes"] = int(floor_now)
     # The tick samples the kernel only while a batch decodes. A read at
     # idle gets a live sample, not the last tick's. It runs on the event
     # loop, so it never clears MLX's cache: the landed peer bytes it may
     # hold read as unwired, as the tick's cleared read finds them.
-    if _ARMED_FLOOR > 0:
+    if floor_now > 0:
         try:
             unw, waiters = _kernel_unwired(), _kernel_waiters()
         except Exception:
@@ -759,6 +844,8 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
     pool_freed = mgr.evict_bytes(want) if mgr is not None else 0
     spec_freed = (spec.evict_bytes(want - pool_freed)
                   if spec is not None and pool_freed < want else 0)
+    _record_eviction("apc", pool_freed)
+    _record_eviction("spec_prefix", spec_freed)
     freed = pool_freed + spec_freed
     _clear_cache()
     _STATS["shortfall_evictions"] += 1
@@ -797,6 +884,10 @@ def _cover_with_peer_bytes(gen, st: "_GovState", projected: float, uids,
     pool_freed = mgr.evict_bytes(rest) if mgr is not None and rest > 0 else 0
     spec_freed = (spec.evict_bytes(rest - pool_freed)
                   if spec is not None and pool_freed < rest else 0)
+    _record_eviction("peer_snapshots", peer_freed)
+    _record_eviction("peer_segments", peer_pending)
+    _record_eviction("apc", pool_freed)
+    _record_eviction("spec_prefix", spec_freed)
     freed = peer_freed + pool_freed + spec_freed
     if freed or peer_pending:
         # A pass that only waits evicts and logs nothing.
@@ -906,37 +997,27 @@ def _floor_collapsing(cur: float, prev, floor: float) -> bool:
 
 
 def _kernel_unwired():
-    from .kernel_vm import unwired_bytes
+    from gmlx.memory import kernel as _mem_kernel
 
-    return unwired_bytes()
+    return _mem_kernel.unwired_bytes()
 
 
 def _kernel_waiters():
-    from .kernel_vm import free_page_waiters
+    from gmlx.memory import kernel as _mem_kernel
 
-    return free_page_waiters()
+    return _mem_kernel.free_page_waiters()
 
 
 def _kernel_floor_bytes() -> float:
-    """Kernel floor on the memory not wired, in bytes. Env override, else
-    the lower of 4 GB and 10% of physical RAM so a small box is not
-    always below it. Collapse signatures key off fractions of the floor
-    (quarter and half), which at 4 GB still sit well above the
-    2026-08-24 freeze reading (0.5 GB)."""
-    raw = os.environ.get("GMLX_GOV_KERNEL_FLOOR_GB")
-    if raw not in (None, ""):
-        return _env_f("GMLX_GOV_KERNEL_FLOOR_GB", 4.0) * 1e9
-    try:
-        mem = float(metal_value("memory_size"))
-    except Exception:
-        return 4e9
-    return min(4e9, 0.10 * mem)
+    from gmlx.memory import kernel as _mem_kernel
+
+    return _mem_kernel.kernel_floor_bytes()
 
 
-# Floor armed by install_governor after the kernel sampler self-check;
-# 0 when no governor is installed (CLI paths, tests) or the sampler is
-# unavailable. Store-side checks read this, never the env directly.
-_ARMED_FLOOR = 0.0
+# Compatibility mirror of gmlx.memory.kernel._ARMED_FLOOR.
+_ARMED_FLOOR = float(
+    getattr(sys.modules.get("gmlx.memory.kernel"), "_ARMED_FLOOR", 0.0)
+)
 
 
 def armed_kernel_floor_bytes() -> float:
@@ -1083,19 +1164,18 @@ def drop_gone_throttles() -> None:
 
 
 def _arm_throttle(gen, st: _GovState, ws: float, margin: float) -> None:
-    from gmlx.stream.wired_limit import LIMIT_LOCK
+    from gmlx.memory import limits as _limits
 
-    with _HOLDERS_LOCK, LIMIT_LOCK:
+    key = ("throttle", id(st))
+    with _HOLDERS_LOCK, _limits.LIMIT_LOCK:
         _drop_gone()
         if st.saved_mem_limit is None:
-            # The limit speaks allocator terms: allocator-tracked streamed
-            # expert bytes sit inside it without occupying working set, so
-            # a limit that ignores them would refuse every allocation on
-            # an over-RAM streaming model.
             tables = _tables_in_memory_as_room()
             limit = _throttle_limit(ws, margin, tables)
             try:
-                st.saved_mem_limit = mx.set_memory_limit(limit)
+                st.saved_mem_limit = _limits.hold_memory_limit(
+                    key, limit, how="set", holder="throttle"
+                )
                 st.throttle_mem_limit = limit
                 st.throttle_table_bytes = tables
             except Exception:
@@ -1103,15 +1183,11 @@ def _arm_throttle(gen, st: _GovState, ws: float, margin: float) -> None:
                 _log.warning("[governor] set_memory_limit failed",
                              exc_info=True)
         if st.saved_cache_limit is None:
-            # Zero here turns every prefill transient into a fresh Metal
-            # allocation; the uncached traffic re-dips the kernel floor
-            # each tick and pins the band red at large prefill cost. A
-            # small cap keeps same-shape layer buffers reusable while
-            # overgrowth is still shed (floor breaches clear the cache
-            # directly).
             cap = int(_env_f("GMLX_GOV_THROTTLE_CACHE_GB", 2.0) * 1e9)
             try:
-                st.saved_cache_limit = mx.set_cache_limit(cap)
+                st.saved_cache_limit = _limits.hold_cache_limit(
+                    key, cap, how="lower", holder="throttle"
+                )
                 st.throttle_cache_limit = cap
             except Exception:
                 st.saved_cache_limit = None
@@ -1145,93 +1221,53 @@ def _rearm_throttle(st: _GovState) -> None:
     """An armed throttle's limit follows the held tables: one dropped
     since the arm leaves the room it stood for. The other terms keep
     their values from the arm."""
-    from gmlx.stream.wired_limit import LIMIT_LOCK
+    from gmlx.memory import limits as _limits
 
     tables = _tables_in_memory_as_room()
-    with _HOLDERS_LOCK, LIMIT_LOCK:
+    with _HOLDERS_LOCK, _limits.LIMIT_LOCK:
         ours = st.throttle_mem_limit
         if ours is None or tables == st.throttle_table_bytes:
             return
         limit = int(ours + tables - st.throttle_table_bytes)
         try:
-            if int(mx.get_memory_limit()) != int(ours):
-                # A later owner set the limit: it stands.
-                return
-            mx.set_memory_limit(limit)
-            st.throttle_mem_limit = limit
-            st.throttle_table_bytes = tables
+            if _limits.update_if_top("memory", ("throttle", id(st)), limit):
+                st.throttle_mem_limit = limit
+                st.throttle_table_bytes = tables
         except Exception:
             _log.warning("[governor] set_memory_limit failed",
                          exc_info=True)
 
 
-def _put_back(which: str, saved: int, ours: int) -> bool:
-    """Put the ``saved`` memory or cache limit back, over the throttle's
-    own limit ``ours`` only: a limit a later owner set (expert streaming's
-    allocator limits, a pin's MLX limit) stands. True when it went back.
-    MLX reads no cache limit back, so that one is swapped and, when the
-    limit it replaced was not ours, swapped back."""
-    from gmlx.stream.wired_limit import LIMIT_LOCK
-
-    with LIMIT_LOCK:
-        if which == "mem":
-            if int(mx.get_memory_limit()) != int(ours):
-                return False
-            mx.set_memory_limit(int(saved))
-            return True
-        cur = int(mx.set_cache_limit(int(saved)))
-        if cur == int(ours):
-            return True
-        mx.set_cache_limit(cur)
-        return False
-
-
 def _disarm_throttle(gen, st: _GovState) -> None:
-    """Hand back the limits the throttle saved. The newest throttle that
-    holds a limit puts its saved one back over its own; an older one
-    hands its saved limit to the next holder that saved its throttle
-    limit, and drops it when a later owner set a limit in between."""
+    """Release this throttle's memory and cache limit holds."""
     with _HOLDERS_LOCK:
         _drop_gone()
         _disarm_locked(st)
 
 
 def _disarm_locked(st: _GovState) -> None:
+    from gmlx.memory import limits as _limits
+
     i = next((k for k, h in enumerate(_HOLDERS) if h is st), None)
-    later = _HOLDERS[i + 1:] if i is not None else []
     if i is not None:
         del _HOLDERS[i]
+    key = ("throttle", id(st))
     for which in ("mem", "cache"):
         saved = getattr(st, f"saved_{which}_limit")
-        ours = getattr(st, f"throttle_{which}_limit")
         setattr(st, f"saved_{which}_limit", None)
         setattr(st, f"throttle_{which}_limit", None)
         if saved is None:
             continue
-        nxt = next((h for h in later
-                    if getattr(h, f"saved_{which}_limit") is not None),
-                   None)
-        if nxt is not None:
-            if getattr(nxt, f"saved_{which}_limit") == ours:
-                setattr(nxt, f"saved_{which}_limit", saved)
-            continue
-        if ours is None:
-            continue
         try:
-            back = _put_back(which, saved, ours)
+            if which == "mem":
+                _limits.release_memory_limit(key)
+            else:
+                _limits.release_cache_limit(key)
         except Exception:
             _log.warning("[governor] %s limit restore failed; the "
                          "throttle limit stays",
                          "memory" if which == "mem" else "cache",
                          exc_info=True)
-            continue
-        if back and which == "mem" and wrapped_with(mx.set_wired_limit,
-                                                    "_kq_no_sweep"):
-            # The cap went back in a process pinned since: MLX's own
-            # limit is the pin's.
-            from gmlx.stream.wired_limit import _restore_mlx_memory_limit
-
-            _restore_mlx_memory_limit()
 
 
 def release_throttle(gen) -> None:
@@ -1426,6 +1462,8 @@ def _evict_peer_first(want: float, local: float, shed) -> tuple:
     fraction of the ``local`` registered bytes that sheds the rest. A
     segment in teardown counts as freed."""
     freed, pending = cluster_memory.evict_peer_bytes(math.ceil(want), shed)
+    _record_eviction("peer_snapshots", freed)
+    _record_eviction("peer_segments", pending)
     took = float(freed + pending)
     rest = want - took
     if rest <= 0 or local <= 0:
@@ -1463,7 +1501,9 @@ def _evict_registered(fraction: float | None = None, *,
     # tables leave at their holder's next step boundary.
     held = reclaimable_bytes()
     if held:
-        reclaim_held_tables(held, wait=False)
+        dropped_tbl = reclaim_held_tables(held, wait=False)
+        if dropped_tbl:
+            _record_eviction("table_hold", dropped_tbl)
     freed = 0.0
     peer = cluster_memory.peer_reclaimable_bytes()
     if peer > 0:
@@ -1472,6 +1512,8 @@ def _evict_registered(fraction: float | None = None, *,
             shed = cluster_memory.Shed()
         if want is None and fraction >= 1.0:
             got, pending = cluster_memory.evict_peer_bytes(peer, shed)
+            _record_eviction("peer_snapshots", got)
+            _record_eviction("peer_segments", pending)
             freed = float(got + pending)
         else:
             need = want if want is not None else fraction * (local + peer)
@@ -1487,7 +1529,10 @@ def _evict_registered(fraction: float | None = None, *,
             continue
         _, evict_fn = entry
         try:
-            freed += float(evict_fn(fraction) or 0)
+            took = float(evict_fn(fraction) or 0)
+            freed += took
+            if took > 0:
+                _record_eviction(name.split(":", 1)[0], took)
         except Exception:
             _log.warning("[governor] registered cache %r evict() failed; "
                          "dropping registrant", name, exc_info=True)
@@ -1806,6 +1851,7 @@ def _governor_tick(gen) -> None:
         st.last_live_rows = 0
         st.last_live_uids = ()
         st.live_sampled_tick = -999
+    _sample_live_kv(gen, st.last_live)
     rate = min(rate, max(8.0 * st.obs_delta_ema, 64e6))
     demand = rate + oneshot
     # The headroom counts the tables held in memory as room. Where the
@@ -1905,12 +1951,23 @@ def _governor_tick(gen) -> None:
         # decode arena to its floor for nothing.
         prev = st.floor_prev
         collapsing = _floor_collapsing(unw, prev, floor)
-        if prev is None or collapsing:
+        reclaimed_now = prev is None or collapsing
+        cleared = 0.0
+        if reclaimed_now:
             # A collapse takes everything; a first dip takes the deficit,
             # peer bytes first at any wired limit.
             freed = (_evict_registered(1.0) if collapsing
                      else _evict_registered(want=_floor_deficit(unw, floor)))
+            try:
+                cache_before = float(mx.get_cache_memory())
+            except Exception:
+                cache_before = 0.0
             _clear_cache()
+            try:
+                cache_after = float(mx.get_cache_memory())
+            except Exception:
+                cache_after = cache_before
+            cleared = max(0.0, cache_before - cache_after)
             back = _shed_pending_wired()
             unw2 = _kernel_unwired()
             if unw2 is not None:
@@ -1925,6 +1982,8 @@ def _governor_tick(gen) -> None:
             unw2 = unw
         if unw2 is not None and unw2 >= floor:
             _enter(gen, st, RED, ws, margin)
+            if reclaimed_now:
+                _record_kernel_floor_action(unw, unw2, freed, cleared, False)
             _log.warning("[governor] kernel floor: memory not wired "
                          "%.2f GB < %.2f GB; evicted %.2f GB, cache "
                          "cleared, now %.2f GB", unw / 1e9, floor / 1e9,
@@ -1934,20 +1993,11 @@ def _governor_tick(gen) -> None:
             st.floor_prev = None
             st.orange_failed = False
             return
-        # Still below floor with nothing left to reclaim. A near-RAM-
-        # sized model holds the box here at steady state, and shedding
-        # rows cannot raise it (the pressure is wired weights) -- so a
-        # STABLE breach only observes and logs. The full RED + shed
-        # response is reserved for the livelock signature (2026-08-24
-        # freeze): the memory not wired in active collapse, or through
-        # half the floor. Half-floor needs a second sub-floor sample to
-        # confirm: a neighbor teardown transient reads deep-but-recovering
-        # on its first sample (2026-08-26: 3.6 GB false shed 10 s after an
-        # 84 GB exit). Quarter-floor is last-pages territory and reds
-        # immediately (2026-08-24 freeze read 0.5 GB).
         cur = (unw2 or 0)
         st.floor_prev = cur
         if not _floor_collapsing(cur, prev, floor):
+            if reclaimed_now:
+                _record_kernel_floor_action(unw, unw2, freed, cleared, False)
             now = time.perf_counter()
             if now - st.floor_warned_at >= 30.0:
                 st.floor_warned_at = now
@@ -1962,14 +2012,16 @@ def _governor_tick(gen) -> None:
                      "< %.2f GB and collapsing (prev %.2f GB); evicted "
                      "%.2f GB", cur / 1e9, floor / 1e9,
                      (prev or 0) / 1e9, freed / 1e9)
+        failed_req = False
         if not _refusal_backoff(st) and _shed_allowed(st):
             why = (f"governor red: memory not wired "
                    f"{cur / 1e9:.2f} GB below floor "
                    f"{floor / 1e9:.2f} GB and collapsing")
             if batch_rows(gen) > 0:
-                _fail_largest(gen, st, why)
+                failed_req = bool(_fail_largest(gen, st, why))
             elif getattr(gen, "_prompt_batch", None) is not None:
-                _fail_prefill_batch(gen, st, why)
+                failed_req = bool(_fail_prefill_batch(gen, st, why))
+        _record_kernel_floor_action(unw, unw2, freed, cleared, failed_req)
         st.orange_failed = False
         return
     st.floor_prev = None
@@ -2314,6 +2366,7 @@ def install_governor() -> bool:
         except Exception:
             _log.warning("[governor] throttle release at close failed",
                          exc_info=True)
+        _LIVE_KV.pop(id(self), None)
         _unbook_closed(self)
         return _orig_close(self)
 
@@ -2325,30 +2378,27 @@ def install_governor() -> bool:
         st = getattr(self, "_kq_governor", None)
         if st is not None:
             st.gone = True
+        _LIVE_KV.pop(id(self), None)
         _orig_close(self)
 
     _ar.BatchGenerator.close = link(_governed_close, _orig_close)
     _ar.BatchGenerator.__del__ = link(_collected, _ar.BatchGenerator.__del__)
-    floor = _kernel_floor_bytes()
-    floor_note = "off"
-    if floor > 0:
-        from .kernel_vm import selfcheck
+    from gmlx.memory import ceiling as _mem_ceiling
+    from gmlx.memory import kernel as _mem_kernel
 
-        why = selfcheck()
-        if why is None:
-            floor_note = f"{floor / 1e9:.1f} GB"
-        else:
-            floor_note = f"off ({why})"
-            os.environ["GMLX_GOV_KERNEL_FLOOR_GB"] = "0"
+    armed_floor, floor_note = _mem_kernel.arm_kernel_floor()
     _STATS["kernel_floor"] = floor_note
+    _STATS["kernel_floor_bytes"] = int(armed_floor)
     global _ARMED_FLOOR
-    _ARMED_FLOOR = 0.0 if floor_note.startswith("off") else floor
+    _ARMED_FLOOR = armed_floor
     try:
-        from .capacity import margin as _cap_margin
-
-        margin = _cap_margin()
-        ws = float(metal_value("max_recommended_working_set_size"))
-        ceiling = f"{_ceiling_bytes(ws, margin) / 1e9:.1f} GB"
+        margin = _mem_ceiling.margin()
+        ws = _mem_ceiling.working_set_bytes()
+        ceiling = (
+            f"{_ceiling_bytes(ws, margin) / 1e9:.1f} GB"
+            if ws is not None
+            else "unknown"
+        )
     except Exception:
         ceiling = "unknown"
     # Startup banner, not an ops message: install runs before uvicorn's

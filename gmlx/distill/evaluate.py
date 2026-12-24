@@ -426,10 +426,13 @@ def run_eval(opts: EvalOptions) -> int:
     or a positions map naming none of the reply rows; after it, a kld cache
     the student's tokenizer or head cannot score, or a chat instrument
     asked of a student without a template."""
-    import mlx.core as mx
+    from gmlx.memory import limits as _limits
+
     # batch shapes differ per slice, item and conversation, so freed buffers
     # of many sizes would otherwise accumulate in MLX's cache
-    mx.set_cache_limit(int(opts.cache_limit_gb * GB))
+    _limits.hold_cache_limit(
+        "distill_eval", int(opts.cache_limit_gb * GB), how="set", holder="distill_eval"
+    )
     try:
         slice_specs = _named(opts.slices)
         chat_specs = _named(opts.chat_slices)

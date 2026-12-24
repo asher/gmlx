@@ -1864,10 +1864,11 @@ def test_available_ram_counts_active_file_cache(monkeypatch):
         stdout = out
 
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: _R())
+    import gmlx.memory.kernel as mem_kernel
+
     # vm_stat fallback
-    monkeypatch.setattr(gmlx.serve.kernel_vm, "snapshot", lambda: None)
-    monkeypatch.setattr(gmlx.serve.kernel_vm, "live_reclaimable_bytes",
-                        lambda: None)
+    monkeypatch.setattr(mem_kernel, "snapshot", lambda: None)
+    monkeypatch.setattr(mem_kernel, "live_reclaimable_bytes", lambda: None)
     page = 16384
     assert gmlx.stream.budget._available_ram_bytes() == (1000 + 500 + 700000) * page
     # Strict no-victims set: free + purgeable + speculative only.
@@ -1889,10 +1890,11 @@ def test_available_ram_fallback_without_file_backed_line(monkeypatch):
         stdout = out
 
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: _R())
+    import gmlx.memory.kernel as mem_kernel
+
     # vm_stat fallback
-    monkeypatch.setattr(gmlx.serve.kernel_vm, "snapshot", lambda: None)
-    monkeypatch.setattr(gmlx.serve.kernel_vm, "live_reclaimable_bytes",
-                        lambda: None)
+    monkeypatch.setattr(mem_kernel, "snapshot", lambda: None)
+    monkeypatch.setattr(mem_kernel, "live_reclaimable_bytes", lambda: None)
     assert gmlx.stream.budget._available_ram_bytes() == \
         (1000 + 500 + 5000 + 200000) * 16384
 
@@ -2694,7 +2696,7 @@ def test_the_ring_lend_counts_other_apps_memory_as_room(monkeypatch):
     # Apps hold the RAM beside a streamed model: free and the page cache
     # read near empty, but the kernel compresses their memory for the
     # ring, so the arena keeps its layers at prefill.
-    import gmlx.serve.kernel_vm as kv
+    import gmlx.memory.kernel as kv
     import gmlx.stream.budget as budget
 
     monkeypatch.setattr(budget, "kernel_floor_bytes", lambda: 4e9)

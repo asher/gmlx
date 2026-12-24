@@ -336,7 +336,7 @@ def run_train(opts: TrainOptions) -> int:
     import mlx.optimizers as optim
     from mlx.utils import tree_map
 
-    from gmlx.device import cpu_default_device, metal_value
+    from gmlx.device import cpu_default_device
 
     if not any(w > 0 for w in (opts.dk, opts.alm, opts.ce, opts.hs)):
         log("[train] refuse: every loss weight is 0 (--dk, --alm, --ce, --hs), nothing to train")
@@ -522,15 +522,27 @@ def run_train(opts: TrainOptions) -> int:
     if head.V != view["V_S"]:
         log(f"[train] refuse: student head width {head.V} != view V_S {view['V_S']}")
         return 2
+    from gmlx.memory import ceiling as _ceiling
+    from gmlx.memory import limits as _limits
+
     # A student on the CPU device has nothing to wire.
     if not opts.no_wired_limit and not cpu_default_device():
         try:
-            mx.set_wired_limit(int(metal_value("max_recommended_working_set_size")))
+            ws_bytes = _ceiling.working_set_bytes()
+            if ws_bytes is not None:
+                _limits.hold_wired_limit(
+                    "distill_trainer", int(ws_bytes), holder="distill_trainer"
+                )
         except (KeyError, RuntimeError, ValueError) as e:
             log(f"[train] warn: wired limit not set: {e}")
     # the batch shapes vary every step, so freed buffers of many sizes would
     # otherwise accumulate in MLX's cache up to the memory limit
-    mx.set_cache_limit(int(opts.cache_limit_gb * GB))
+    _limits.hold_cache_limit(
+        "distill_trainer",
+        int(opts.cache_limit_gb * GB),
+        how="set",
+        holder="distill_trainer",
+    )
     mx.random.seed(opts.seed)
     n_adapted = prepare_lora_student(model, rank=opts.lora_rank, scale=scale, dropout=opts.lora_dropout,
                                      keys=LORA_KEYS)

@@ -490,6 +490,7 @@ def test_an_adapter_release_maps_each_file_once_and_counts_the_stacks(
     import mlx_kquant as kq
 
     import gmlx.gen.prefill_decay as pd
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.models.qwen4_exp.model  # noqa: F401  (the records' owner)
 
     monkeypatch.setenv("GMLX_MOE_EXPERT_STORE", "full")
@@ -498,7 +499,7 @@ def test_an_adapter_release_maps_each_file_once_and_counts_the_stacks(
     assert es.build_at_load(m, paths=[path], log=lambda s: None) == 2
     key = (path,)
     object.__setattr__(m, "_kq_weights_key", key)
-    monkeypatch.setattr(pd, "_UNTRACKED_WEIGHTS", {key: 1000.0})
+    monkeypatch.setattr(mem_ceiling, "_UNTRACKED_WEIGHTS", {key: 1000.0})
     object.__setattr__(m.layers[1], "_verify_fused", (0, {"k": "plain"}, []))
     maps = []
     real = kq.load_gguf

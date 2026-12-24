@@ -166,13 +166,15 @@ def test_cb_phase_limits_attention_indices_and_gemm_restore(monkeypatch):
 
 
 def test_standalone_memory_none_guard_and_own_wired_credit(monkeypatch):
+    from gmlx.memory import ceiling as mem_ceiling
+
     model = _tiny_llama()
     sess = TrainingSession(model, grad_checkpoint=False)
-    monkeypatch.setattr(sess_mod.capacity, "_OUTSIDE_WIRED", None)
+    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", None)
     assert sess._resolve_standalone_memory(None, 1000, 0) == (0.0, None)
     assert sess._resolve_standalone_memory(1000, None, 0) == (0.0, None)
     assert sess._resolve_standalone_memory(500, 1500, 0) == (500.0, 1500.0)
-    monkeypatch.setattr(sess_mod.prefill_decay, "own_wired_bytes", lambda: 200.0)
+    monkeypatch.setattr(mem_ceiling, "own_wired_bytes", lambda: 200.0)
     assert sess._resolve_standalone_memory(500, 1500, 1024) == (300.0, 1700.0)
 
 

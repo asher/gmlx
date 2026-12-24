@@ -268,15 +268,16 @@ def test_the_sizings_with_a_held_table_are_main_s(monkeypatch, tmp_path,
 
     import gmlx.cache.apc_manager as apcm
     import gmlx.gen.prefill_decay as pd
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.governor as gov
     import gmlx.serve.memory as sm
     from gmlx._vendor.mlx_vlm import apc
 
     for name in ("_STREAMED_TRACKED", "_STREAMED_CAP", "_UNTRACKED_OWNERS",
                  "_UNTRACKED_WEIGHTS", "_BUILD_CREDIT"):
-        monkeypatch.setattr(pd, name, {})
-    monkeypatch.setattr(cap, "cap_applies", lambda: False)
-    monkeypatch.setattr(pd, "metal_value", lambda key: 200 * GB)
+        monkeypatch.setattr(mem_ceiling, name, {})
+    monkeypatch.setattr(mem_ceiling, "cap_applies", lambda: False)
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: 200 * GB)
     active, free = {}, {}
     monkeypatch.setattr(pd.mx, "get_active_memory", lambda: active["now"])
     monkeypatch.setattr(pd.mx, "get_cache_memory", lambda: 0)
@@ -314,9 +315,9 @@ def test_the_sizings_with_a_held_table_are_main_s(monkeypatch, tmp_path,
     mint_type43_gguf(
         path, [("per_layer_token_embd.weight", (8, 4096), "F8_E4M3", None)],
         arch="hy_v4_flash")
-    monkeypatch.setattr(cap, "_CAP", capped)
+    monkeypatch.setattr(mem_ceiling, "_CAP", capped)
     monkeypatch.delenv("GMLX_CACHE_LIMIT_GB", raising=False)
-    monkeypatch.setattr(sm, "_AUTO_FLOOR", 0)
+    monkeypatch.setattr(mem_ceiling, "_AUTO_FLOOR", 0)
     table = 8 * 4096
     assert cap.reclaimable_table_bytes(path) == table
     # Weights past the pressure share, so the limit reads them.
@@ -373,10 +374,12 @@ def test_qwen4_s_held_table_is_priced_as_main_prices_it(monkeypatch,
     monkeypatch.setattr(ts, "_HOLD_ALLOWED", set())
     monkeypatch.setattr(ts, "_FOR_MEMORY", set())
     monkeypatch.setattr(ts, "_FORCED", False)
+    import gmlx.memory.ceiling as mem_ceiling
+
     monkeypatch.setattr(ts, "untracked_tables_supported", lambda: True)
-    monkeypatch.setattr(cap, "_CAP", True)
+    monkeypatch.setattr(mem_ceiling, "_CAP", True)
     monkeypatch.delenv("GMLX_CACHE_LIMIT_GB", raising=False)
-    monkeypatch.setattr(sm, "_AUTO_FLOOR", 0)
+    monkeypatch.setattr(mem_ceiling, "_AUTO_FLOOR", 0)
     # Weights past the pressure share, so the limit reads them.
     ws = size - table + 4096
     disk = {"GMLX_STREAM_PLE": "1"}
@@ -397,13 +400,13 @@ def test_qwen4_s_held_table_is_priced_as_main_prices_it(monkeypatch,
 def _gate(monkeypatch, free_gb, kernel=None):
     """The load gate on ``free_gb`` of free working set, beside the held
     tables (``headroom_bytes`` counts them as room)."""
-    import gmlx.gen.prefill_decay as pd
+    import gmlx.memory.ceiling as mem_ceiling
 
-    monkeypatch.setattr(pd, "headroom_bytes",
+    monkeypatch.setattr(mem_ceiling, "headroom_bytes",
                         lambda m=None: free_gb * GB + th.reclaimable_bytes())
-    monkeypatch.setattr(cap, "cap_applies", lambda: False)
-    monkeypatch.setattr(cap, "working_budget_bytes", lambda: 200 * GB)
-    monkeypatch.setattr(cap, "working_set_bytes", lambda: 200 * GB)
+    monkeypatch.setattr(mem_ceiling, "cap_applies", lambda: False)
+    monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: 200 * GB)
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: 200 * GB)
     monkeypatch.setattr(cap, "_kernel_gate", kernel or (lambda *a, **k: None))
 
 
@@ -501,15 +504,15 @@ def test_a_load_beside_a_held_table_drops_it_before_the_memory_settles(
     # The real kernel gate, Qwen4's table wired: the memory not wired is
     # short of the load until the drop, and would not rise without it.
     # The drop comes first, and the gate after it passes at once.
+    import gmlx.memory.kernel as mem_kernel
     import gmlx.serve.governor as gov
-    import gmlx.serve.kernel_vm as kvm
 
     settles: list = []
     monkeypatch.setattr(cap, "_settle_unwired",
                         lambda sample, free, need: settles.append(free)
                         or free)
     monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 4 * GB)
-    monkeypatch.setattr(kvm, "unwired_bytes",
+    monkeypatch.setattr(mem_kernel, "unwired_bytes",
                         lambda: (60 + 63 * (not th.reclaimable_bytes())) * GB)
     _gate(monkeypatch, 150, cap._kernel_gate)
     hy = _Worker(monkeypatch, TABLE, early=True)
@@ -524,12 +527,12 @@ def _rising_unwired(monkeypatch, gb):
     """The real kernel gate with a 4 GB floor, on memory not wired that
     ``gb()`` gives a sample, and samples 10 ms apart. Returns the
     ``settle`` of each judgment."""
+    import gmlx.memory.kernel as mem_kernel
     import gmlx.serve.governor as gov
-    import gmlx.serve.kernel_vm as kvm
 
     monkeypatch.setattr(cap, "_SETTLE_STEP_S", 0.01)
     monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 4 * GB)
-    monkeypatch.setattr(kvm, "unwired_bytes", lambda: gb() * GB)
+    monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: gb() * GB)
     settles: list = []
     real = cap._kernel_gate
 
@@ -2563,11 +2566,11 @@ def test_a_load_waits_for_a_drop_it_did_not_wait_for_only_when_short(
     # The pool asked for the 63 GB table without waiting. 50 GB are free
     # while the drop is owed: a 40 GB load goes on beside it, and an
     # 80 GB one waits for the drop, then loads into its room.
-    import gmlx.gen.prefill_decay as pd
+    import gmlx.memory.ceiling as mem_ceiling
 
     _gate(monkeypatch, 0)
     free = {"gb": 50}
-    monkeypatch.setattr(pd, "headroom_bytes", lambda m=None: (
+    monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda m=None: (
         free["gb"] * GB + th.reclaimable_bytes()))
     drops: list = []
     go, stop, t = _owing_holder(monkeypatch, TABLE, drops)
@@ -3736,12 +3739,12 @@ def test_with_no_table_the_throttle_limit_holds_while_other_weights_move(
     # No table is held. The throttle arms in yellow beside 20 GB of
     # another model's streamed bytes; that model unloads, and the limit
     # stays the one set at the arm, as on main.
-    import gmlx.gen.prefill_decay as pd
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.governor as gov
 
     box = request.getfixturevalue("rig")
     streamed = {"bytes": 20e9}
-    monkeypatch.setattr(pd, "streamed_tracked_bytes",
+    monkeypatch.setattr(mem_ceiling, "streamed_tracked_bytes",
                         lambda: streamed["bytes"])
     gen = FakeGen(rows=2, rate=8e9)
     gov._state(gen).obs_delta_ema = 1e9

@@ -626,24 +626,26 @@ def _load(src: Source, args, slots=(), *, cvec_slots=(),
 @contextlib.contextmanager
 def _resident_wire(model, args):
     """The wired limit for a resident model on the GPU, put back after."""
-    import mlx.core as mx
-
-    from gmlx.device import cpu_default_device, metal_value
+    from gmlx.device import cpu_default_device
     from gmlx.distill.teacher import experts_streaming
+    from gmlx.memory import ceiling as _ceiling
+    from gmlx.memory import limits as _limits
 
     streamed = _streams(args) or experts_streaming(model)
-    prev = None
+    key = None
     if not streamed and not cpu_default_device():
-        try:
-            prev = mx.set_wired_limit(
-                int(metal_value("max_recommended_working_set_size")))
-        except Exception:  # noqa: BLE001 - no device limit to set
-            prev = None
+        ws = _ceiling.working_set_bytes()
+        if ws is not None:
+            try:
+                key = object()
+                _limits.hold_wired_limit(key, int(ws), holder="kld")
+            except Exception:  # noqa: BLE001 - no device limit to set
+                key = None
     try:
         yield
     finally:
-        if prev is not None:
-            mx.set_wired_limit(prev)
+        if key is not None:
+            _limits.release_wired_limit(key)
 
 
 def _release(model, path: str) -> None:

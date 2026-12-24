@@ -156,12 +156,13 @@ def test_a_set_and_its_room_past_the_wired_cap_streams_under_the_cap(
     # KV room must fit under the wired cap, where the MLX memory limit
     # sits: past it, every eval waits for the GPU work in flight. Any
     # other process judges the set as before, with no cap leg.
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.capacity as capacity
 
     box, _ = host_box.mac(128)
     _box(box, unwired=125.1e9)
-    monkeypatch.setattr(capacity, "_OUTSIDE_WIRED", 0.0)
-    monkeypatch.setattr(capacity, "_CAP", engaged)
+    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", 0.0)
+    monkeypatch.setattr(mem_ceiling, "_CAP", engaged)
     room = budget.KvRoom(int(14.4e9), 32768, 1, 0, 0, 0, priced=True)
     cap = int(capacity.wired_cap_bytes())
     assert _check(cap - room.bytes, room=room.bytes).fits
@@ -260,14 +261,14 @@ def test_the_troubleshooting_page_is_filed_under_the_lines_a_load_prints():
 def test_other_apps_memory_counts_as_unwired(monkeypatch):
     # Free pages, and the pageable anonymous and file-backed pages the
     # kernel compresses or drops for a wire. A failed count reads None.
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as mem_kernel
 
     counts = {"vm.page_free_count": 2_134_102,
               "vm.page_pageable_internal_count": 1_966_080,
               "vm.page_pageable_external_count": 5_045_639}
-    monkeypatch.setattr(kernel_vm, "_sysctl_count", counts.get)
+    monkeypatch.setattr(mem_kernel, "_sysctl_count", counts.get)
     unwired = host_box.real("unwired")
-    assert unwired() == sum(counts.values()) * kernel_vm._PAGE
+    assert unwired() == sum(counts.values()) * mem_kernel._PAGE
     del counts["vm.page_pageable_internal_count"]
     assert unwired() is None
 
@@ -330,15 +331,15 @@ def test_the_unwired_read_matches_this_mac_s_mach_counters():
 def test_the_live_read_counts_the_speculative_pages_once(monkeypatch):
     # sysctl's free count leaves out the speculative pages, and its
     # pageable external count holds them.
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as mem_kernel
 
     counts = {"vm.page_free_count": 2_326_173,
               "vm.page_speculative_count": 216_071,
               "vm.page_purgeable_count": 48_710,
               "vm.page_pageable_external_count": 4_093_334}
-    monkeypatch.setattr(kernel_vm, "_sysctl_count", counts.get)
+    monkeypatch.setattr(mem_kernel, "_sysctl_count", counts.get)
     live = host_box.real("live_reclaimable")
-    assert live() == (2_326_173 + 48_710 + 4_093_334) * kernel_vm._PAGE
+    assert live() == (2_326_173 + 48_710 + 4_093_334) * mem_kernel._PAGE
     del counts["vm.page_purgeable_count"]
     assert live() is None
 
@@ -359,13 +360,13 @@ def test_without_the_sysctl_counts_the_check_and_the_guard_read_mach(
         monkeypatch):
     # A sysctl read that fails: both read RAM less host_statistics64's
     # wired and compressor pages.
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as mem_kernel
 
     box, _ = host_box.mac(128)
     host_box.use(box, {"free": 0, "inactive": 0, "purgeable": 0,
                        "speculative": 0, "filebacked": 0,
                        "wired": 20 * GiB, "compressor": 8 * GiB})
-    monkeypatch.setattr(kernel_vm, "unwired_bytes", lambda: None)
+    monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: None)
     check = _check(99 * GiB)
     assert check.unwired_bytes == 100 * GiB
     assert check.reason == "unwired"     # 99 GiB, 100 less the keep
@@ -497,10 +498,10 @@ def _stale_mach(monkeypatch):
     """host_statistics64 as a wire inside one of its refreshes reads it
     (about once a second): the counters of now from here on, while the
     sysctl counts move with the box."""
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as mem_kernel
 
-    frozen = kernel_vm.snapshot()
-    monkeypatch.setattr(kernel_vm, "snapshot", lambda: dict(frozen))
+    frozen = mem_kernel.snapshot()
+    monkeypatch.setattr(mem_kernel, "snapshot", lambda: dict(frozen))
 
 
 def test_a_full_page_cache_wires_all_of_it(monkeypatch, capsys):

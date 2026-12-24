@@ -478,12 +478,15 @@ def test_preflight_families_extrapolation_and_remedies(monkeypatch):
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
     monkeypatch.setattr(mx, "set_wired_limit", lambda v: (wired_calls.append(int(v)) or 12345))
     monkeypatch.setattr(mx, "set_cache_limit", lambda _v: 0)
-    monkeypatch.setattr(sess_mod.capacity, "working_set_bytes", lambda: int(2e9))
-    monkeypatch.setattr(sess_mod.capacity, "cap_applies", lambda: False)
-    monkeypatch.setattr(sess_mod.capacity, "ceiling_bytes", lambda ws, outside=0.0: float(ws))
-    monkeypatch.setattr(sess_mod.capacity, "reserve_bytes", lambda _mem: 0.0)
-    monkeypatch.setattr(sess_mod.kernel_vm, "wired_bytes", lambda: 0)
-    monkeypatch.setattr(sess_mod.kernel_vm, "unwired_bytes", lambda: int(2e9))
+    from gmlx.memory import ceiling as mem_ceiling
+    from gmlx.memory import kernel as mem_kernel
+
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: int(2e9))
+    monkeypatch.setattr(mem_ceiling, "cap_applies", lambda: False)
+    monkeypatch.setattr(mem_ceiling, "ceiling_bytes", lambda ws, m=None, outside=0.0: float(ws))
+    monkeypatch.setattr(mem_ceiling, "reserve_bytes", lambda _mem: 0.0)
+    monkeypatch.setattr(mem_kernel, "wired_bytes", lambda: 0)
+    monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: int(2e9))
     monkeypatch.setattr(sess_mod, "attention_kv_decline", lambda _m: None)
     monkeypatch.setattr(sess_mod.mem_preflight, "prompt_kv_bytes", lambda _c, t: float(t) * 1e6)
 
@@ -550,7 +553,7 @@ def test_preflight_families_extrapolation_and_remedies(monkeypatch):
     assert any("preflight refused" in w for w in warns)
 
     # None counter skips preflight cleanly.
-    monkeypatch.setattr(sess_mod.kernel_vm, "unwired_bytes", lambda: None)
+    monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: None)
     with sess_mod.TrainingSession(
         model, max_total_tokens=2048, rollout_batch_size=8, base_bytes=99e9
     ) as sess:

@@ -6,6 +6,8 @@ and streams as a tracked table streams on main. A load no check cleared,
 as gmlx kld or train, reads it from the file as on main."""
 from __future__ import annotations
 
+import gc
+
 import numpy as np
 import pytest
 
@@ -14,12 +16,12 @@ import mlx.nn as nn
 
 import gmlx.device as device
 import gmlx.gen.prefill_decay as pd
+import gmlx.memory.ceiling as mem_ceiling
+import gmlx.memory.limits as mem_limits
 import gmlx.serve.capacity as capacity
 import gmlx.stream.table_hold as th
 import gmlx.stream.table_pread as tpr
 import gmlx.stream.table_stream as ts
-import gmlx.stream.wired_limit as wired_limit
-from gmlx.upstream.patching import wrapped_with
 from helpers import _real_apple_gpu
 
 gguf = pytest.importorskip("gguf")
@@ -42,12 +44,11 @@ def _fresh(monkeypatch):
         monkeypatch.setattr(ts, name, value)
     monkeypatch.setattr(th, "_HOLDERS", {})
     for name in ("_STREAMED_TRACKED", "_STREAMED_CAP", "_BUILD_CREDIT"):
-        monkeypatch.setattr(pd, name, {})
+        monkeypatch.setattr(mem_ceiling, name, {})
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
     monkeypatch.delenv("GMLX_STREAM_PLE_COMPOSE", raising=False)
     monkeypatch.setattr(mx, "set_wired_limit", mx.set_wired_limit)
-    monkeypatch.setattr(capacity, "_CAP", None)
-    monkeypatch.setattr(wired_limit, "_CAP_MEMORY_LIMIT", None)
+    monkeypatch.setattr(mem_ceiling, "_CAP", None)
     limit = mx.get_memory_limit()
     yield
     mx.set_memory_limit(limit)
@@ -105,6 +106,7 @@ def _load(path):
 
 
 def _settled():
+    gc.collect()
     mx.synchronize()
     return mx.get_active_memory()
 
@@ -207,7 +209,7 @@ def test_a_held_table_drops_to_an_untracked_map_under_the_cap(
     assert held - _settled() >= table
     assert mx.get_cache_memory() < cached + table
     assert mx.set_wired_limit is stock
-    assert not wrapped_with(mx.set_wired_limit, "_kq_no_sweep")
+    assert not mem_limits.wired_pinned()
     assert pd.streamed_tracked_bytes() == 0
     assert bool(mx.all(emb(ids) == want))
     # A second drop finds nothing held.
@@ -445,7 +447,7 @@ def test_a_held_table_outside_the_cap_streams_tracked_as_on_main(
     emb = model.model.ple_embed
     assert emb._kq_table_streamed
     assert not getattr(emb, "_kq_table_untracked", False)
-    assert wrapped_with(mx.set_wired_limit, "_kq_no_sweep")
+    assert mem_limits.wired_pinned()
     assert pd.streamed_tracked_bytes() == table
     assert bool(mx.all(emb(ids) == want))
 
@@ -457,8 +459,8 @@ def test_a_tracked_drop_leaves_the_build_credit_of_another_model(
     open: the held table's credit is the held model's own, and the other
     build's credit stays whole and open."""
     for name in ("_UNTRACKED_OWNERS", "_UNTRACKED_WEIGHTS"):
-        monkeypatch.setattr(pd, name, {})
-    monkeypatch.setattr(pd, "_WEIGHTS_OWNER", None)
+        monkeypatch.setattr(mem_ceiling, name, {})
+    monkeypatch.setattr(mem_ceiling, "_WEIGHTS_OWNER", None)
     path, table = q4_gguf
     ts.allow_table_hold(path)
     model = _Model(_load(path))
@@ -466,11 +468,11 @@ def test_a_tracked_drop_leaves_the_build_credit_of_another_model(
     other = object()
     pd.note_build_credit(other, 8 * table)
     pd.set_untracked_weights_owner(other)
-    before = pd._BUILD_CREDIT[other]
+    before = mem_ceiling._BUILD_CREDIT[other]
     assert ts.drop_gathered_tables(model) == table
-    assert pd._BUILD_CREDIT.get(other) == before
+    assert mem_ceiling._BUILD_CREDIT.get(other) == before
     assert not any(other in owners
-                   for owners in pd._UNTRACKED_OWNERS.values())
+                   for owners in mem_ceiling._UNTRACKED_OWNERS.values())
     assert pd.streamed_tracked_bytes() == table
 
 

@@ -533,6 +533,24 @@ def _resident_models_view() -> list:
     return out
 
 
+_SECTION_ERRORS = [0]
+_SECTION_WARNED: set[str] = set()
+
+
+def _section_failed(name: str) -> None:
+    """Count a metrics snapshot section failure and log traceback once."""
+    _SECTION_ERRORS[0] += 1
+    if name in _SECTION_WARNED:
+        _log.debug("metrics snapshot: %s unavailable", name, exc_info=True)
+        return
+    _SECTION_WARNED.add(name)
+    _log.warning(
+        "metrics snapshot: %s unavailable, omitting from /v1/metrics (logged once)",
+        name,
+        exc_info=True,
+    )
+
+
 def install_runtime_snapshot_enrichment() -> None:
     """Add ``resident_models[]`` to ``_server_runtime_snapshot`` so both ``/health``
     and ``/v1/metrics`` report the full pool (the handlers call it by name).
@@ -553,18 +571,18 @@ def install_runtime_snapshot_enrichment() -> None:
                     k: st[k] for k in ("budget_bytes", "resident_bytes")
                     if k in st}
             except Exception:
-                _log.debug("metrics snapshot: residency unavailable", exc_info=True)
+                _section_failed("residency")
             # gmlx wires APC per residency entry. Any resident manager
             # counts as enabled.
             try:
                 if pool.apc_managers() and isinstance(base.get("apc"), dict):
                     base["apc"]["enabled"] = True
             except Exception:
-                _log.debug("metrics snapshot: apc unavailable", exc_info=True)
+                _section_failed("apc")
         try:
             import mlx.core as mx
 
-            from gmlx.gen.prefill_decay import headroom_bytes
+            from gmlx.memory.ceiling import headroom_bytes
 
             head = headroom_bytes()
             mem = {
@@ -590,25 +608,31 @@ def install_runtime_snapshot_enrichment() -> None:
                     int(getattr(f, "_lookups", 0)) for f in arenas)
             base["memory"] = mem
         except Exception:
-            _log.debug("metrics snapshot: memory unavailable", exc_info=True)
+            _section_failed("memory")
+        try:
+            from gmlx.memory.metrics import memory_view
+
+            base.setdefault("memory", {}).update(memory_view(_section_failed))
+        except Exception:
+            _section_failed("memory.view")
         try:
             from ..admit_gate import admit_stats
 
             base["admission"] = admit_stats()
         except Exception:
-            _log.debug("metrics snapshot: admission unavailable", exc_info=True)
+            _section_failed("admission")
         try:
             from gmlx.cache.fresh_gate import fresh_stats
 
             base["freshness"] = fresh_stats()
         except Exception:
-            _log.debug("metrics snapshot: freshness unavailable", exc_info=True)
+            _section_failed("freshness")
         try:
             from ..governor import governor_stats
 
             base["governor"] = governor_stats()
         except Exception:
-            _log.debug("metrics snapshot: governor unavailable", exc_info=True)
+            _section_failed("governor")
         try:
             from ..capacity import get_table
 
@@ -616,45 +640,45 @@ def install_runtime_snapshot_enrichment() -> None:
             if cap is not None:
                 base["capacity"] = cap
         except Exception:
-            _log.debug("metrics snapshot: capacity unavailable", exc_info=True)
+            _section_failed("capacity")
         try:
             from ..queue_cap import queue_cap_stats
 
             base["queue"] = queue_cap_stats()
         except Exception:
-            _log.debug("metrics snapshot: queue unavailable", exc_info=True)
+            _section_failed("queue")
         try:
             from ..queue_cap import concurrency_stats
 
             base["concurrency"] = concurrency_stats()
         except Exception:
-            _log.debug("metrics snapshot: concurrency unavailable", exc_info=True)
+            _section_failed("concurrency")
         try:
             from ..estimate import rates_view
 
             base["rates"] = rates_view()
         except Exception:
-            _log.debug("metrics snapshot: rates unavailable", exc_info=True)
+            _section_failed("rates")
         try:
             if serving.image_models():
                 from .images import STATE as _images
 
                 base["images"] = _images.metrics()
         except Exception:
-            _log.debug("metrics snapshot: images unavailable", exc_info=True)
+            _section_failed("images")
         try:
             if serving.video_model_ids():
                 from ..video_jobs import STORE as _videos
 
                 base["videos"] = _videos.metrics()
         except Exception:
-            _log.debug("metrics snapshot: videos unavailable", exc_info=True)
+            _section_failed("videos")
         try:
             from ..live_requests import live_requests_view
 
             base["requests"] = live_requests_view()
         except Exception:
-            _log.debug("metrics snapshot: requests unavailable", exc_info=True)
+            _section_failed("requests")
         try:
             from . import cluster as serve_cluster
 
@@ -664,7 +688,8 @@ def install_runtime_snapshot_enrichment() -> None:
 
                 base["cluster"] = node_view(node)
         except Exception:
-            _log.debug("metrics snapshot: cluster unavailable", exc_info=True)
+            _section_failed("cluster")
+        base["metrics"] = {"section_errors_total": int(_SECTION_ERRORS[0])}
         return base
 
     snapshot.__dict__[_PATCH_FLAG] = True
@@ -1401,9 +1426,11 @@ def _preload_extra_over_budget(model_id: str) -> bool:
 
         path = serving.resolved_models()[model_id].path
         total = sum(os.path.getsize(p) for p in find_split_shards(path))
-        from gmlx.device import metal_value
+        from gmlx.device import stream_budget_bytes
 
-        budget = int(0.9 * metal_value("max_recommended_working_set_size"))
+        budget = stream_budget_bytes()
+        if budget is None:
+            return False
         return total > budget
     except Exception:
         return False
