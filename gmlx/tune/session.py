@@ -709,7 +709,9 @@ class TrainingSession:
             ref_ctx = _lora_rl_disabled(self.model)
         else:
             ref_ctx = _lora_disabled(self.model)
-        with cb_phase.hold(), ref_ctx:
+        from gmlx.load.cvec_runtime import cvec_disabled
+
+        with cb_phase.hold(), ref_ctx, cvec_disabled(self.model):
             restore_gemm = install_training_switch_gemm()
             try:
                 yield

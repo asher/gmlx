@@ -4,10 +4,10 @@ Installs lightweight class-level ``__call__`` wrappers on a model's trunk
 decoder layers (in the pattern of ``gmlx/tune/capture.py`` and
 ``gmlx/tune/checkpoint.py``) with zero edits to ``gmlx/_vendor/``.
 
-Two modes match ``gmlx/lora_rows.py``:
+Three modes match ``gmlx/lora_rows.py`` and RL training:
 
-- ``static`` (``run``, ``chat``, ``rl``): multiple vectors are combined
-  linearly into one float32 vector per steered block index ``k``
+- ``static`` (``run``, ``chat``): multiple vectors are combined linearly
+  into one float32 vector per steered block index ``k``
   (``1 <= k <= n_layer - 1``). Strengths can be updated live (e.g. ``/cvec``
   in ``chat``) without reloading the model.
 - ``rows`` (``serve``, ``kld``, ``capture``): per-layer ``(S_cvec, n_embd)``
@@ -15,6 +15,9 @@ Two modes match ``gmlx/lora_rows.py``:
   resident model serves bare and differently-steered requests in the same
   batch. Unsteered batches short-circuit cleanly with no extra array
   allocation.
+- ``train`` (``rl --adapter-type cvec``): reads trainable ``layer.cvec.v``
+  parameters attached to steered blocks so ``nn.value_and_grad`` and
+  ``mx.checkpoint`` differentiate directly into each layer vector.
 
 Every steered forward verifies that every steered layer ran at least once
 and that all steered layers ran the same number of times (accommodating
@@ -68,7 +71,7 @@ _tracker = _Tracker()
 class CvecState:
     """Installed control-vector steering state bound to a model and its trunk."""
 
-    mode: str                                       # "static" | "rows"
+    mode: str                                       # "static" | "rows" | "train"
     base_arch: str
     n_layer: int
     n_embd: int
@@ -90,6 +93,8 @@ class CvecState:
             return False
         if self.mode == "static":
             return bool(self.layers)
+        if self.mode == "train":
+            return True
         if lora_rows.mode() != "rows":
             return False
         return not lora_rows.all_off(self.slots)
@@ -230,12 +235,16 @@ def has_static_cvec(model) -> bool:
     )
 
 
-def _apply_layer_delta(state: CvecState, idx: int, out):
+def _apply_layer_delta(state: CvecState, idx: int, out, train_vec: mx.array | None = None):
     if state.mode == "static":
         vec = state.layers.get(idx)
         if vec is None:
             return out
         delta = vec[None, None, :]
+    elif state.mode == "train":
+        if train_vec is None:
+            return out
+        delta = train_vec[None, None, :]
     else:
         if lora_rows.all_off(state.slots):
             return out
@@ -283,12 +292,19 @@ def _wrap_layer_call(fn):
         active = _tracker.active_layers
         if idx in active:
             return fn(self, *args, **kwargs)
+        # Capture the traced parameter before calling fn so mx.checkpoint
+        # wrapper order (above or below steered_layer) sees the active tracer.
+        train_vec = None
+        if state.mode == "train":
+            cvec_mod = getattr(self, "cvec", None)
+            if cvec_mod is not None:
+                train_vec = cvec_mod.v
         active.add(idx)
         try:
             out = fn(self, *args, **kwargs)
         finally:
             active.discard(idx)
-        return _apply_layer_delta(state, idx, out)
+        return _apply_layer_delta(state, idx, out, train_vec=train_vec)
 
     return link(steered_layer, fn, _LAYER_FLAG)
 
@@ -522,6 +538,87 @@ def apply_gguf_control_vectors(
     )
 
 
+def install_trainable_cvec(
+    model,
+    *,
+    base_arch: str | None,
+    layer_indices: tuple[int, ...],
+    param_factory,
+    config: Any = None,
+) -> CvecState:
+    """Attach trainable ``layer.cvec`` residual parameters to ``model``.
+
+    Freezes base weights first so only the newly attached ``layer.cvec.v``
+    parameters are trainable. Uses the same layer/trunk hooks, hook-count
+    verification, Gemma 4 handoff clearing, and Muse Glimmer record
+    invalidation as inference control vectors.
+    """
+    if base_arch is not None:
+        refusal = cvec_arch_refusal(base_arch, training=True)
+        if refusal is not None:
+            raise ValueError(refusal)
+    trunk = _model_trunk(model)
+    _check_not_looped(trunk, base_arch or type(trunk).__name__)
+    n_layer, n_embd = _model_hidden_and_layers(model, config)
+    layers = capture_layers(model, n_layer)
+    if len(layers) < 2:
+        raise ValueError(
+            f"model has {len(layers)} trunk layer(s); control vectors require "
+            "at least 2 layers (indices 1..n_layer-1)"
+        )
+    if not layer_indices:
+        raise ValueError("control vector training requires at least one layer")
+    bad_k = [k for k in layer_indices if k < 1 or k >= len(layers)]
+    if bad_k:
+        raise ValueError(
+            f"control vector layer index {bad_k[0]} out of range "
+            f"1..{len(layers) - 1}"
+        )
+
+    if cvec_state(model) is not None:
+        remove_control_vectors(model)
+
+    model.freeze()
+    steered_indices = tuple(sorted(set(int(k) for k in layer_indices)))
+    state = CvecState(
+        mode="train",
+        base_arch=base_arch or "unknown",
+        n_layer=len(layers),
+        n_embd=n_embd,
+        steered_indices=steered_indices,
+        _model=model,
+        _trunk=trunk,
+    )
+
+    saved_gemma_next: list[tuple[Any, Any]] = []
+    wrapped_layers: list[Any] = []
+    for k in steered_indices:
+        layer = layers[k]
+        layer.cvec = param_factory(n_embd)
+        layer.__dict__[_IDX] = k
+        layer.__dict__[_STATE] = state
+        _ensure_wrapped(type(layer), _LAYER_FLAG, _wrap_layer_call)
+        wrapped_layers.append(layer)
+        prev_next = layer.__dict__.get("_kq_next")
+        glue = layer.__dict__.get("_kq_glue")
+        if prev_next is not None or (
+            isinstance(glue, dict) and glue.get("next") is not None
+        ):
+            saved_gemma_next.append((layer, prev_next))
+            object.__setattr__(layer, "_kq_next", None)
+            if isinstance(glue, dict):
+                glue["next"] = None
+
+    state._saved_gemma_next = saved_gemma_next
+    state._wrapped_layers = wrapped_layers
+    trunk.__dict__[_STATE] = state
+    if model is not trunk:
+        model.__dict__[_STATE] = state
+    _ensure_wrapped(type(trunk), _TRUNK_FLAG, _wrap_trunk_call)
+    _invalidate_muse_records()
+    return state
+
+
 def remove_control_vectors(model) -> None:
     """Detach any installed control vectors from ``model`` and restore state."""
     state = cvec_state(model)
@@ -530,6 +627,8 @@ def remove_control_vectors(model) -> None:
     for layer in state._wrapped_layers:
         layer.__dict__.pop(_IDX, None)
         layer.__dict__.pop(_STATE, None)
+        if state.mode == "train" and "cvec" in layer:
+            layer.pop("cvec", None)
     for layer, prev_next in state._saved_gemma_next:
         object.__setattr__(layer, "_kq_next", prev_next)
         glue = layer.__dict__.get("_kq_glue")

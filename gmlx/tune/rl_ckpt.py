@@ -66,11 +66,14 @@ def effective_learning_rate(cfg: Any) -> float:
     - ``lora``: ``1e-5`` for DPO/SimPO, ``3e-5`` for RLVR
     - ``vera``: ``1e-3`` for DPO/SimPO, ``1e-2`` for RLVR
     - ``tinylora``: ``3e-3`` for all algorithms
+    - ``cvec``: ``1e-5`` for all algorithms
     """
     if cfg.learning_rate is not None:
         return float(cfg.learning_rate)
     adapter_type = getattr(cfg, "adapter_type", "lora")
     is_pref = cfg.algo in ("dpo", "simpo")
+    if adapter_type == "cvec":
+        return 1e-5
     if adapter_type == "tinylora":
         return 3e-3
     if adapter_type == "vera":
@@ -125,7 +128,8 @@ def rl_fingerprint(
     eff_steps = effective_steps(
         cfg, offline_pref=(dpo_pairs_hash is not None), n_pairs=n_dpo_pairs
     )
-    return {
+    is_cvec = cfg.adapter_type == "cvec"
+    fp: dict[str, Any] = {
         "algo": cfg.algo,
         "steps": eff_steps,
         "prompts_per_step": int(cfg.prompts_per_step),
@@ -151,14 +155,18 @@ def rl_fingerprint(
         "clip_high": float(cfg.clip_high),
         "entropy_coef": float(cfg.entropy_coef),
         "rank": (
-            (
-                64
-                if cfg.adapter_type == "vera"
-                else (2 if cfg.adapter_type == "tinylora" else 8)
+            None
+            if is_cvec
+            else (
+                (
+                    64
+                    if cfg.adapter_type == "vera"
+                    else (2 if cfg.adapter_type == "tinylora" else 8)
+                )
+                if cfg.rank is None
+                and (cfg.init_adapter is None or cfg.stack_init_adapter)
+                else (None if cfg.rank is None else int(cfg.rank))
             )
-            if cfg.rank is None
-            and (cfg.init_adapter is None or cfg.stack_init_adapter)
-            else (None if cfg.rank is None else int(cfg.rank))
         ),
         "adapter_type": cfg.adapter_type,
         "vera_d_init": float(cfg.vera_d_init),
@@ -166,7 +174,7 @@ def rl_fingerprint(
         "tinylora_tie": int(cfg.tinylora_tie),
         "lora_alpha": None if cfg.lora_alpha is None else float(cfg.lora_alpha),
         "raw_scale": None if cfg.scale is None else float(cfg.scale),
-        "lora_scale": float(lora_mult),
+        "lora_scale": 1.0 if is_cvec else float(lora_mult),
         "rslora": bool(cfg.rslora),
         "init_adapter": init_adapter_ident,
         "rescale_init_scale": bool(cfg.rescale_init_scale),
@@ -180,8 +188,8 @@ def rl_fingerprint(
         "warmup": float(cfg.warmup),
         "weight_decay": float(cfg.weight_decay),
         "grad_clip": float(cfg.grad_clip),
-        "num_layers": cfg.num_layers,
-        "keys": None if cfg.keys is None else list(cfg.keys),
+        "num_layers": None if is_cvec else cfg.num_layers,
+        "keys": None if (is_cvec or cfg.keys is None) else list(cfg.keys),
         "kv_bits": cfg.kv_bits,
         "system_prompt": cfg.system_prompt,
         "thinking": cfg.thinking,
@@ -194,6 +202,9 @@ def rl_fingerprint(
         "dpo_pairs_hash": dpo_pairs_hash,
         "model": dict(model_ident),
     }
+    if is_cvec:
+        fp["cvec_layers"] = getattr(cfg, "cvec_layers", None)
+    return fp
 
 
 def _probe_dir_writable(d: Path) -> None:

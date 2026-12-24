@@ -25,7 +25,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   verifiers, SFT adapter continuation, eval, and resumable checkpoints.
 - Control-vector steering (`gmlx cvec make` and `inspect`, `--control-vector`,
   and `control_vectors:` in `gmlx.yaml`) across `run`, `chat` (`/cvec`),
-  `serve`, `kld`, `capture` and `validate`.
+  `serve`, `kld`, `capture` and `validate`, plus `gmlx rl --adapter-type cvec`
+  (with `--cvec-layers`) to train llama.cpp-compatible control vectors with
+  RLVR, DPO, or SimPO.
 - `gmlx rl` supports 3D MoE `ffn_down_exps` LoRA (`--expert-lora`), stacked
   frozen SFT continuation (`--stack-init-adapter`, `--export-delta-only`), and
   VeRA and TinyLoRA (`--adapter-type vera` and `tinylora`), exporting standard

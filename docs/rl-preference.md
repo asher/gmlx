@@ -51,9 +51,10 @@ disallows `--kv-bits`.
 Safe defaults:
 
 - `--learning-rate` defaults to `1e-5` for `dpo` and `simpo` with
-  `--adapter-type lora` (versus `3e-5` for RLVR). `--adapter-type vera`
-  defaults to `1e-3` and `--adapter-type tinylora` defaults to `3e-3`.
-  Higher rates quickly distort general knowledge on small pair sets.
+  `--adapter-type lora` (versus `3e-5` for RLVR) and `--adapter-type cvec`
+  (also `1e-5` for RLVR). `--adapter-type vera` defaults to `1e-3`, and
+  `--adapter-type tinylora` defaults to `3e-3`. Higher rates quickly
+  distort general knowledge on small pair sets.
 - `--dpo-beta` defaults to `0.1` for `dpo` and `2.0` for `simpo`. Raising
   `--dpo-beta` keeps DPO closer to the reference policy and sharpens the
   chosen-versus-rejected margin on SimPO.

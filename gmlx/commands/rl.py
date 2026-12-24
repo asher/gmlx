@@ -39,9 +39,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog=prog,
         description=(
-            "Train a LoRA adapter with RLVR (Dr.GRPO, GRPO, or DAPO) or "
-            "preference optimization (DPO or SimPO) over a frozen resident "
-            "GGUF model and export a GGUF adapter."
+            "Train a LoRA adapter or control vector with RLVR (Dr.GRPO, GRPO, "
+            "or DAPO) or preference optimization (DPO or SimPO) over a frozen "
+            "resident GGUF model and export a GGUF file."
         ),
     )
     p.add_argument(
@@ -138,8 +138,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         required=True,
         metavar="PATH",
         help=(
-            "Output path for the exported .gguf LoRA adapter "
-            "(checked for writability before loading the model)."
+            "Output path for the exported .gguf LoRA adapter, or controlvector "
+            "GGUF when --adapter-type cvec is set (checked for writability "
+            "before loading the model)."
         ),
     )
     p.add_argument(
@@ -324,13 +325,23 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--adapter-type",
-        choices=("lora", "vera", "tinylora"),
+        choices=("lora", "vera", "tinylora", "cvec"),
         default="lora",
         help=(
-            "Trainable adapter parameterization: lora (standard), vera "
-            "(shared frozen random bases + diagonal vectors), or tinylora "
-            "(frozen top-r SVD + tiny projected vector v). All export as "
-            "standard GGUF LoRA (default: lora)."
+            "Trainable parameterization: lora (standard), vera (shared frozen "
+            "random bases + diagonal vectors), tinylora (frozen top-r SVD + "
+            "tiny projected vector v), or cvec (per-layer residual control "
+            "vectors exported as a llama.cpp controlvector GGUF). Default: lora."
+        ),
+    )
+    p.add_argument(
+        "--cvec-layers",
+        default=None,
+        metavar="SPEC",
+        help=(
+            "0-based decoder block indices or ranges to steer when "
+            "--adapter-type cvec is set, within 1..n_layer-1 (for example "
+            "12-28 or 4,8,12-16). Default: all steerable layers 1..n_layer-1."
         ),
     )
     p.add_argument(
@@ -457,7 +468,8 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         metavar="F",
         help=(
             "Base AdamW learning rate (default: lora 3e-5 RLVR / 1e-5 dpo and "
-            "simpo; vera 1e-2 RLVR / 1e-3 dpo and simpo; tinylora 3e-3)."
+            "simpo, vera 1e-2 RLVR / 1e-3 dpo and simpo, tinylora 3e-3, "
+            "cvec 1e-5)."
         ),
     )
     p.add_argument(
@@ -498,7 +510,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     p.add_argument(
         "--keys",
         type=_parse_keys,
-        default=LORA_KEYS,
+        default=None,
         metavar="LIST",
         help=(
             "Comma-separated layer-relative module paths to adapt, such as "
@@ -660,6 +672,9 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
         elif a.eval_dpo_data is not None:
             raise ValueError("--eval-dpo-data requires --dpo-data")
 
+        if a.adapter_type == "cvec" and a.keys is not None:
+            raise ValueError("--keys is not supported with --adapter-type cvec")
+
         cfg = RLConfig(
             algo=a.algo,
             steps=a.steps,
@@ -689,6 +704,7 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             vera_d_init=a.vera_d_init,
             tinylora_u=a.tinylora_u,
             tinylora_tie=a.tinylora_tie,
+            cvec_layers=a.cvec_layers,
             init_adapter=(
                 os.path.expanduser(a.init_adapter)
                 if a.init_adapter is not None
@@ -706,7 +722,7 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             grad_clip=a.grad_clip,
             dropout=0.0,
             num_layers=a.num_layers,
-            keys=a.keys,
+            keys=LORA_KEYS if a.keys is None else a.keys,
             grad_checkpoint=bool(a.grad_checkpoint),
             kv_bits=a.kv_bits,
             system_prompt=a.system_prompt,
@@ -811,14 +827,23 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
         if has_sig and prev_handler is not None:
             signal.signal(signal.SIGINT, prev_handler)
 
+    what = (
+        f"{n_modules}-layer control vector"
+        if cfg.adapter_type == "cvec"
+        else f"{n_modules}-module LoRA adapter"
+    )
+    kind = "control vector" if cfg.adapter_type == "cvec" else "adapter"
     if stop_requested:
         if n_modules == 0:
-            print("[gmlx] stopped before step 0; no adapter written", flush=True)
+            print(f"[gmlx] stopped before step 0; no {kind} written", flush=True)
         else:
             print(
-                f"[gmlx] stopped early; wrote {n_modules}-module LoRA adapter -> {out_path}",
+                f"[gmlx] stopped early; wrote {what} -> {out_path}",
                 flush=True,
             )
         return 130
-    print(f"[gmlx] wrote {n_modules}-module LoRA adapter -> {out_path}", flush=True)
+    if n_modules == 0:
+        print(f"[gmlx] completed 0 steps; no {kind} written", flush=True)
+        return 0
+    print(f"[gmlx] wrote {what} -> {out_path}", flush=True)
     return 0

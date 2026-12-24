@@ -1129,9 +1129,10 @@ in the formats mlx-lm's trainer accepts.
 
 ## gmlx rl
 
-`gmlx rl` trains a LoRA adapter with RLVR (Dr.GRPO, GRPO, or DAPO) or
-preference optimization (DPO or SimPO) over a frozen resident GGUF base
-and exports a GGUF adapter. See [Reinforcement learning](rl.md),
+`gmlx rl` trains a LoRA adapter (or a control vector with `--adapter-type
+cvec`) with RLVR (Dr.GRPO, GRPO, or DAPO) or preference optimization (DPO
+or SimPO) over a frozen resident GGUF base and exports a GGUF file. See
+[Reinforcement learning](rl.md),
 [Preference optimization and SFT continuation](rl-preference.md), and
 [RL reference](rl-reference.md) for worked steps, protocols, and
 `--init-adapter` details.
@@ -1154,7 +1155,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--reward-cmd CMD` | None | Spawn a persistent JSONL reward worker before model load for RLVR or online DPO/SimPO (mutually exclusive with `--reward`). |
 | `--reward-timeout SEC` | `30.0` | Timeout each `--reward-cmd` step batch after this many seconds. |
 | `--on-reward-error POLICY` | `abort` | Handle per-item verifier errors with `abort`, `mask`, or `zero`. |
-| `--adapter-out PATH` | Required | Write the exported GGUF LoRA adapter here. |
+| `--adapter-out PATH` | Required | Write the exported GGUF LoRA adapter (or control-vector GGUF with `--adapter-type cvec`) here. |
 | `--algo NAME` | `dr_grpo` | Select `dr_grpo`, `grpo`, `dapo`, `dpo`, or `simpo`. |
 | `--steps N` | `100` (`1` epoch offline) | Run this many RL training steps. |
 | `--prompts-per-step N` | `4` | Take this many prompt or pair slots per step, cycling sequentially through `--prompts` or `--dpo-data`. |
@@ -1175,7 +1176,8 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--clip-low F` | `0.2` | Lower PPO/DAPO ratio clip bound in `(0, 1)`. |
 | `--clip-high F` | `0.28` | Upper PPO/DAPO ratio clip bound above `0`. |
 | `--entropy-coef F` | `0.0` | Subtract this token entropy bonus weight from the loss (refused on `dpo` and `simpo`). |
-| `--adapter-type NAME` | `lora` | Select adapter parameterization: `lora`, `vera` (shared frozen bases), or `tinylora` (frozen SVD + vector `v`). All export standard GGUF LoRA. |
+| `--adapter-type NAME` | `lora` | Select `lora`, `vera`, `tinylora` (all export GGUF LoRA), or `cvec` (exports a llama.cpp control-vector GGUF). |
+| `--cvec-layers SPEC` | `1..n_layer-1` | With `--adapter-type cvec`, 0-based block indices or ranges to train (for example `12-28` or `4,8,12-16`). |
 | `--vera-d-init F` | `0.1` | Set initial value for VeRA `lambda_d` vector (requires `--adapter-type vera`). |
 | `--tinylora-u N` | `1` | Set projection count `u` per TinyLoRA vector `v` (requires `--adapter-type tinylora`). |
 | `--tinylora-tie N` | `1` | Modules sharing each TinyLoRA vector `v`: `1` untied, `0` tie all modules, or `N > 1` per group (requires `--adapter-type tinylora`). |
@@ -1189,7 +1191,7 @@ gmlx run base-Q8_0.gguf --adapter rl-lora.gguf --prompt "..."
 | `--export-delta-only` | Off | With `--stack-init-adapter`, export only the trainable RL delta (required when `--init-adapter` has `token_embd` pairs). |
 | `--expert-lora` | Off | Also adapt supported MoE routed expert down-projection stacks (`ffn_down_exps`) with 3D LoRA. |
 | `--expert-rank N` | Match `--rank` | Set the 3D LoRA rank for `--expert-lora` expert stacks. |
-| `--learning-rate F` | `lora`: `3e-5` / `1e-5`, `vera`: `1e-2` / `1e-3`, `tinylora`: `3e-3` | Set the base AdamW learning rate (RLVR / `dpo` and `simpo`). |
+| `--learning-rate F` | `lora`: `3e-5`/`1e-5`, `vera`: `1e-2`/`1e-3`, `tinylora`: `3e-3`, `cvec`: `1e-5` | Set the base AdamW learning rate (RLVR / `dpo` and `simpo`). |
 | `--lora-plus-ratio F` | `1.0` | Multiply the learning rate on `lora_b` weights relative to `lora_a` (LoRA+). |
 | `--warmup F` | `0.05` | Warm up linearly for this fraction of `steps * mu_steps`. |
 | `--weight-decay F` | `0.0` | Set AdamW weight decay. |
