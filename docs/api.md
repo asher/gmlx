@@ -22,6 +22,7 @@ sets up the server is in [Configuration](config.md).
   - [Thinking budget](#thinking-budget)
   - [Structured output](#structured-output)
   - [Logprobs](#logprobs)
+  - [Multiple choices](#multiple-choices)
   - [Text completions](#text-completions)
   - [Tokens](#tokens)
   - [Assistant prefill](#assistant-prefill)
@@ -155,8 +156,9 @@ and their `*_context_size` companions, `enable_thinking`,
 `reasoning_budget_tokens` and `reasoning_budget_message`, and the OpenAI
 `reasoning` and `reasoning_effort` controls.
 [Thinking budget](#thinking-budget) shows the budget fields. The three chat
-routes ignore `n`, `user`, `parallel_tool_calls` and `metadata`: they return
-one choice, and the template decides how many tool calls to make.
+routes ignore `user`, `parallel_tool_calls` and `metadata`: the template
+decides how many tool calls to make. `/v1/responses` and `/v1/messages` also
+ignore `n`.
 `presence_penalty` and `frequency_penalty` count every token generated so
 far and never the prompt, as vLLM and SGLang do. `presence_context_size` or
 `frequency_context_size` set to N counts only the last N generated tokens,
@@ -164,17 +166,19 @@ and 0 or no value counts all of them. The other fields differ by route:
 
 | Parameter | `/v1/chat/completions` | `/v1/responses` | `/v1/messages` | Notes |
 |-----------|------------------------|-----------------|----------------|-------|
+| `n` | Honored | Ignored | Ignored | Non-streaming choice count, as [Multiple choices](#multiple-choices) shows |
 | `max_completion_tokens` | Honored | Ignored | Ignored | Wins over `max_tokens` and a profile value |
 | `tool_choice` | None/auto enforced | None/auto enforced | None/auto enforced | Other values depend on the template, as [Tool calling](#tool-calling) says |
 | `tool_parser` | Honored | Honored | Honored | Names the tool-call parser in place of template inference. An unknown name fails the request. |
 | `output_config` | Ignored | Ignored | Honored | Anthropic `json_schema` format, mapped onto structured output |
 | `logit_bias` | Honored | Honored | Honored | Keyed by token id |
-| `seed` | Honored | Honored | Honored | Sampling seed for one request |
+| `seed` | Honored | Honored | Honored | Sampling seed for one request. Explicit `null` counts as unset. |
 | `stream_options` | Honored | Ignored | Ignored | `include_usage` adds a final usage chunk |
 | `timings_per_token` | Honored | Ignored | Ignored | Streamed chunks carry `timings.predicted_n`, the output-token count so far, as in llama.cpp |
 | `response_format` | Honored | Honored | Honored | `json_schema` or `json_object`, as [Structured output](#structured-output) shows |
 | `logprobs` | Honored | Ignored | Ignored | Token logprobs, as [Logprobs](#logprobs) shows |
 | `top_logprobs` | Honored | Ignored | Ignored | 0 to 100, capped by `TOP_LOGPROBS_K` |
+| `return_sampled_logprobs` | Honored | Ignored | Ignored | Exact active-sampler logprobs in `choice.sampled_logprobs`, as [Logprobs](#logprobs) shows |
 | `return_tokens_as_token_ids` | Honored | Ignored | Ignored | Names each logprob token as `token_id:<id>` |
 | `return_token_ids` | Honored | Ignored | Ignored | Returns the prompt's token ids and the reply's, as [Tokens](#tokens) shows |
 | `continue_final_message` | Honored | Ignored | Ignored | Continues the last assistant message, as [Assistant prefill](#assistant-prefill) shows |
@@ -193,9 +197,12 @@ and 0 or no value counts all of them. The other fields differ by route:
 
 | Parameter | Notes |
 |-----------|-------|
+| `n` | Non-streaming choices per prompt, as [Multiple choices](#multiple-choices) shows |
 | `logprobs` | An integer: the alternatives at each position. Above `TOP_LOGPROBS_K`, a 400. `true` gets a 400. |
+| `return_sampled_logprobs` | Returns `choice.sampled_logprobs`, the logprob of each generated token under the active sampling distribution |
 | `echo` | Puts the prompt before the completion. With `logprobs`, also scores the prompt, as [Text completions](#text-completions) shows. |
 | `return_tokens_as_token_ids` | Names each logprob token as `token_id:<id>` |
+| `return_token_ids` | Returns each choice's generated token ids in `choice.token_ids`, including the stop token |
 | `add_special_tokens` | Honored (default true). Applied to string prompts and ignored for token-id prompts. |
 | `stop` | Trims the text at the first stop string. The logprob entries keep every generated token. |
 | `stream_options` | `include_usage` adds a final usage chunk |
@@ -356,14 +363,59 @@ returns the logprob of each prompt token given the tokens before it, as
 value. It is close to the logprob of the same token while the model
 generated it, but not equal: the two passes round differently in bf16.
 
+`return_sampled_logprobs: true` on `/v1/chat/completions` or
+`/v1/completions` adds `sampled_logprobs` to each choice without changing
+`logprobs`. Each entry is the float32 log-probability of the chosen token
+under the active sampling distribution: `0.0` for greedy decoding, or the
+log-softmax after `temperature`, `top_k`, `top_p` and `min_p` filtering.
+The server refuses `return_sampled_logprobs` with a 400 on diffusion
+models, on speech or audio output, on any model served with a speculative
+drafter, and when the resolved request uses `thinking_budget`,
+`top_n_sigma`, `p_less`, `typical_p` or XTC sampling. When `n` is 1,
+both `/v1/chat/completions` and `/v1/completions` also stream
+`sampled_logprobs` per chunk.
+
+### Multiple choices
+
+`/v1/chat/completions` and `/v1/completions` accept `n` above 1 on
+non-streaming requests to generate multiple independent choices per prompt
+in one batch. Each choice gets a sequential `index`. `usage.prompt_tokens`
+counts each unique prompt once, and `usage.completion_tokens` sums across
+all choices.
+
+Seeding follows this precedence:
+
+1. An explicit non-null `seed` on the request.
+2. The active profile's `seed` or `gmlx serve --seed`.
+3. Unset, including an explicit `"seed": null`.
+
+When a seed is resolved and `n` is above 1, choice 0 keeps that base seed
+and later choices derive deterministic hashed seeds so adjacent base seeds
+do not overlap. Choice 0 uses the same seed as an `n: 1` request, though it
+can still produce different text because batch size changes floating-point
+rounding. When no seed is set and `n` is above 1, each choice draws an
+independent random seed. When the [prompt cache](prompt-cache.md) is
+active, choice 0 runs prefill ahead of the remaining choices so the other
+choices reuse the cached prefix.
+
+Total choices in one request (`n` on `/v1/chat/completions`, or
+`len(prompts) x n` on `/v1/completions`) are capped by
+`GMLX_QUEUE_DEPTH_CAP` (default 16, twice the default `GMLX_DECODE_BATCH`
+of 8), or 64 when `GMLX_QUEUE_DEPTH_CAP=0`. Requests above the limit get a
+400, and `n` counts against the waiting queue cap.
+
+The server refuses `n` above 1 with a 400 when `stream` is `true`, on
+diffusion models, on chat speech or audio output, and with chat word
+timestamps.
+
 ### Text completions
 
 `/v1/completions` sends a prompt to the model with no chat template. A
 prompt is a string, a list of strings, a list of token ids, or a list of
-lists of token ids. Each prompt of a list gets its own choice, with its
-`index`, and `usage` adds up the prompts. A list holds at most as many
-prompts as the queue cap, `GMLX_QUEUE_DEPTH_CAP`, or 64 when the cap is
-off.
+lists of token ids. Each prompt gets `n` choices (default 1, as
+[Multiple choices](#multiple-choices) shows). A list of prompts holds at
+most as many total choices (`len(prompts) x n`) as `GMLX_QUEUE_DEPTH_CAP`
+(default 16), or 64 when `GMLX_QUEUE_DEPTH_CAP=0`.
 
 The server tokenizes a string prompt with the model's tokenizer and adds
 the model's start token when the model has one. `add_special_tokens: false`
@@ -414,19 +466,23 @@ A scoring request:
   or that does not return logits for each prompt token. The message names
   the model.
 
-The route refuses `n` and `best_of` above 1, `suffix`, a list of prompts
-with `stream`, and `logprobs: true`. vLLM's `prompt_logprobs` is ignored,
-and the server log names it.
+The route refuses `best_of` above 1 or unequal to `n`, `suffix`, `n` above
+1 with `stream`, a list of prompts with `stream`, and `logprobs: true`.
+vLLM's `prompt_logprobs` is ignored, and the server log names it.
 
 ### Tokens
 
-Chat `return_token_ids: true` returns the token ids the model read and
-wrote: `prompt_token_ids` at the top level, and `token_ids` in each choice.
-With `logprobs`, each id has one logprob entry, in the same order. A
-stream sends `prompt_token_ids` in its first chunk and `token_ids` in each
-chunk. The prompt ids of a request with images, audio or video include
-media placeholders, which a token-id prompt cannot send back. A diffusion
-model refuses the field with a 400.
+`return_token_ids: true` on `/v1/chat/completions` returns
+`prompt_token_ids` at the top level and `token_ids` in each choice. On
+`/v1/completions`, `return_token_ids: true` returns each choice's generated
+`token_ids`. Both endpoints include the stop token in `token_ids`, in the
+same order as `logprobs` and `sampled_logprobs`. A chat stream sends
+`prompt_token_ids` in its first chunk and `token_ids` in each chunk, and a
+`/v1/completions` stream sends `token_ids` in each chunk. Both endpoints
+also stream `sampled_logprobs` per chunk when `n` is 1. The prompt ids of a
+request with images, audio or video include media placeholders, which a
+token-id prompt cannot send back. A diffusion model refuses the field with a
+400.
 
 `POST /tokenize` takes vLLM's body and returns
 `{"tokens", "count", "max_model_len"}`:

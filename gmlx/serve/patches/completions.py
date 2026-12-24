@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
 import importlib
 import inspect
 import json
@@ -27,10 +26,11 @@ from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
 from fastapi import HTTPException, Request  # module-level: stringized annotations
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_serializer
 
 from gmlx.gen.generation import StopScanner
 from gmlx.gen.logprobs import json_logprob
+from gmlx.serve import rollout_sampling as _rollout_sampling
 from gmlx.upstream.single_bos_fix import raw_prompt_special_tokens
 from ._common import _remove_routes
 from .api_contract import COMPLETIONS_CONSUMED, warn_ignored_fields
@@ -82,11 +82,13 @@ class CompletionRequest(BaseModel):
     stream_options: Optional[Any] = None
     echo: Optional[bool] = None
     suffix: Optional[str] = None
-    n: Optional[int] = None
-    best_of: Optional[int] = None
+    n: Optional[Any] = None
+    best_of: Optional[Any] = None
     logprobs: Optional[Any] = None
     add_special_tokens: Optional[Any] = None
     return_tokens_as_token_ids: Optional[bool] = None
+    return_token_ids: Optional[bool] = None
+    return_sampled_logprobs: Optional[bool] = None
 
 
 class CompletionChoice(BaseModel):
@@ -94,6 +96,17 @@ class CompletionChoice(BaseModel):
     index: int = 0
     logprobs: Optional[Any] = None
     finish_reason: Optional[str] = None
+    token_ids: Optional[List[int]] = None
+    sampled_logprobs: Optional[List[float]] = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unasked_fields(self, handler):
+        out = handler(self)
+        if isinstance(out, dict):
+            for key in ("token_ids", "sampled_logprobs"):
+                if key in out and out[key] is None:
+                    del out[key]
+        return out
 
 
 class CompletionUsage(BaseModel):
@@ -175,17 +188,22 @@ def logprobs_cap() -> int:
     return int(gen_mod.get_top_logprobs_k())
 
 
-def _validate(request: CompletionRequest) -> list:
+def _validate(request: CompletionRequest) -> tuple[list, int]:
     """400s for the shapes the route does not serve, with a next step.
-    Returns the prompts."""
-    if request.n is not None and request.n != 1:
-        raise _bad("'n' greater than 1 is not supported; send parallel "
-                   "requests instead")
+    Returns ``(prompts, n)``."""
+    n = _rollout_sampling.validate_n(request.n)
     if request.suffix:
         raise _bad("'suffix' (fill-in-the-middle) is not supported on this "
                    "server")
-    if request.best_of is not None and request.best_of != 1:
-        raise _bad("'best_of' greater than 1 is not supported")
+    if request.best_of is not None:
+        if (isinstance(request.best_of, bool)
+                or not isinstance(request.best_of, int)
+                or request.best_of < 1):
+            raise _bad("'best_of' must be an integer of 1 or more")
+        if request.best_of > 1:
+            raise _bad("'best_of' greater than 1 is not supported")
+        if request.best_of != n:
+            raise _bad("'best_of' must equal 'n' (and at most 1)")
     lp = request.logprobs
     if lp is not None:
         if isinstance(lp, bool):
@@ -204,6 +222,9 @@ def _validate(request: CompletionRequest) -> list:
     if request.max_tokens == 0 and not request.echo:
         raise _bad("'max_tokens' 0 needs 'echo': it returns the prompt "
                    "without generating")
+    if request.stream and n > 1:
+        raise _bad("'n' greater than 1 does not stream; send it without "
+                   "'stream', or with 'n': 1")
     if request.stream and request.echo and lp is not None:
         raise _bad("'echo' with 'logprobs' scores the prompt and does not "
                    "stream; send it without 'stream'")
@@ -212,10 +233,14 @@ def _validate(request: CompletionRequest) -> list:
         raise _bad("a list of prompts does not stream; send it without "
                    "'stream', or one request per prompt")
     limit = max_prompts()
-    if len(prompts) > limit:
-        raise _bad(f"{len(prompts)} prompts in one request, above the limit "
-                   f"{limit}; split the request")
-    return prompts
+    total = len(prompts) * n
+    if total > limit:
+        if n == 1:
+            raise _bad(f"{len(prompts)} prompts in one request, above the limit "
+                       f"{limit}; split the request")
+        raise _bad(f"{total} completions ({len(prompts)} prompts x n={n}) in "
+                   f"one request, above the limit {limit}; split the request")
+    return prompts, n
 
 
 def _include_usage(request: CompletionRequest) -> bool:
@@ -276,6 +301,8 @@ class _Prepared:
     gen_args: Any
     rows: list
     tokenizer: Any
+    n: int = 1
+    spec: Any = None
     lock: Any = field(default_factory=contextlib.nullcontext)
 
     def release(self) -> None:
@@ -336,13 +363,14 @@ def _tokenize(rg, tokenizer, prompts, add_special_tokens: bool) -> list:
     return rows
 
 
-def _prepare(request, http_request, prompts) -> _Prepared:
+def _prepare(request, http_request, prompts, n: int = 1) -> _Prepared:
     """Resolve and load the model, build the generation arguments and
     tokenize every prompt, all in one worker thread so the request context
     (profile var, active spec, residency entry) stays coherent. Raising here
     (resolver 404/400, a bad id, PromptTooLongError) surfaces before any
     streaming starts. The caller releases the model's busy hold."""
     from gmlx.gen.diffusion import is_diffusion_model
+    from gmlx.serve import bridge_vlm as serving
 
     app_mod, gen_mod, runtime_mod = _modules()
     _model, processor, _config = app_mod.get_cached_model(request.model)
@@ -352,6 +380,7 @@ def _prepare(request, http_request, prompts) -> _Prepared:
         request, processor, tenant_id=app_mod._read_tenant_id(http_request))
     gen_args.logprobs = request.logprobs is not None
     gen_args.top_logprobs = int(request.logprobs or 0)
+    gen_args.return_sampled_logprobs = bool(request.return_sampled_logprobs)
     # runtime.response_generator resolves against the residency entry
     # get_cached_model bound to this context. The request holds the entry
     # until its last row ends.
@@ -362,13 +391,25 @@ def _prepare(request, http_request, prompts) -> _Prepared:
             detail="continuous-batching engine unavailable; restart the "
                    "server")
     rg = getattr(guard, "_rg", guard)
+    model_obj = _model if _model is not None else getattr(rg, "model", None)
     out = _Prepared(rg, getattr(guard, "_hold", None), gen_args, [],
                     _tokenizer_of(processor if processor is not None
                                   else getattr(rg, "processor", None)),
-                    getattr(rg, "_tokenizer_lock", None) or contextlib.nullcontext())
+                    n=n,
+                    spec=serving.get_active_spec(),
+                    lock=getattr(rg, "_tokenizer_lock", None) or contextlib.nullcontext())
     try:
-        if request.logprobs is not None and is_diffusion_model(getattr(rg, "model", None)):
+        if request.logprobs is not None and is_diffusion_model(model_obj):
             raise _bad("'logprobs' is not supported on a diffusion model")
+        if request.return_token_ids and is_diffusion_model(model_obj):
+            raise _bad(
+                f"return_token_ids is not available on diffusion model "
+                f"'{request.model}'"
+            )
+        _rollout_sampling.refuse_unsupported_n(request.model, model_obj, n)
+        _rollout_sampling.refuse_unsupported_sampled_logprobs(
+            request.model, model_obj, gen_args, rg, request=request
+        )
         flag = True if request.add_special_tokens is None else request.add_special_tokens
         out.rows = _tokenize(rg, out.tokenizer, prompts, flag)
         for row in out.rows:
@@ -447,6 +488,18 @@ class _Logprobs:
         self.clear()
         return out
 
+    def clone(self) -> _Logprobs:
+        out = _Logprobs(self.prep, self.k, self.as_ids, self.offset)
+        out._names = dict(self._names)
+        out.tokens = list(self.tokens)
+        out.token_logprobs = list(self.token_logprobs)
+        out.top_logprobs = [
+            dict(entry) if isinstance(entry, dict) else entry
+            for entry in self.top_logprobs
+        ]
+        out.text_offset = list(self.text_offset)
+        return out
+
 
 def _echo_text(prep: _Prepared, row: _Row) -> str:
     if row.text is not None:
@@ -455,20 +508,36 @@ def _echo_text(prep: _Prepared, row: _Row) -> str:
         return prep.tokenizer.decode(row.ids)
 
 
-def _run_row(ctx, token_iter, stops, gen_mod, entries: Optional[_Logprobs]):
-    """Drain one row: ``(text, output_tokens, finish, metrics)``."""
+def _run_row(
+    ctx,
+    token_iter,
+    stops,
+    gen_mod,
+    entries: Optional[_Logprobs],
+    *,
+    collect_token_ids: bool = False,
+    collect_sampled_logprobs: bool = False,
+):
+    """Drain one row: ``(text, output_tokens, finish, metrics, ids, slps)``."""
     scanner = StopScanner(stops)
     metrics = gen_mod.GenerationMetrics()
     text = ""
     output_tokens = 0
     finish = None
     hit_stop = False
+    generated_ids: Optional[list[int]] = [] if collect_token_ids else None
+    sampled_lps: Optional[list[float]] = [] if collect_sampled_logprobs else None
     try:
         for tok in token_iter:
             output_tokens += getattr(tok, "token_count", 1)
             metrics.record_chunk(tok)
             if entries is not None:
                 entries.add_token(tok)
+            if generated_ids is not None and getattr(tok, "token_count", 1) != 0:
+                generated_ids.append(int(tok.token))
+            if (sampled_lps is not None
+                    and _rollout_sampling.has_sampled_logprob_entry(tok)):
+                sampled_lps.append(json_logprob(tok.sampled_logprob))
             if stops:
                 piece, hit_stop = scanner.feed(tok.text)
                 text += piece
@@ -487,7 +556,7 @@ def _run_row(ctx, token_iter, stops, gen_mod, entries: Optional[_Logprobs]):
     if stops and not hit_stop:
         text += scanner.flush()
     finish = "stop" if hit_stop else (finish or "stop")
-    return text, output_tokens, finish, metrics
+    return text, output_tokens, finish, metrics, generated_ids, sampled_lps
 
 
 def _close_all(started) -> None:
@@ -510,13 +579,13 @@ async def completions_endpoint(request: CompletionRequest,
     app_mod, gen_mod, runtime_mod = _modules()
     runtime = runtime_mod.runtime
 
-    prompts = _validate(request)
+    prompts, n = _validate(request)
     warn_ignored_fields("/v1/completions",
                         set(request.model_fields_set) - COMPLETIONS_CONSUMED)
     stops = _request_stop_sequences(request)
 
     def _prep():
-        return _prepare(request, http_request, prompts)
+        return _prepare(request, http_request, prompts, n)
 
     if request.stream:
         return await _stream_completion(
@@ -553,29 +622,103 @@ def _failure(runtime, request, stream: bool, e: BaseException, gen_mod):
 def _generate_rows(request, prep: _Prepared, stops, gen_mod, scored=None):
     """Queue every row, then drain them in order. A row that fails cancels
     the rows already queued, and the request fails with its error.
-    ``scored`` holds a scoring request's prompt entries per row."""
+    ``scored`` holds a scoring request's prompt entries per unique prompt."""
+    n = max(1, int(getattr(prep, "n", 1)))
+    want_ids = bool(request.return_token_ids)
+    want_slp = bool(request.return_sampled_logprobs)
     choices = []
-    started: list = []
+    started: list[list[Any]] = [[None] * n for _ in range(len(prep.rows))]
+    live_started: list = []
+    seeds_per_prompt = (
+        [
+            _rollout_sampling.choice_seeds(request, n, spec=prep.spec)
+            for _ in prep.rows
+        ]
+        if n > 1
+        else None
+    )
     try:
         if request.max_tokens != 0:
-            for row in prep.rows:
-                started.append(prep.rg.generate(row.ids, args=copy.copy(prep.gen_args)))
-        for i, row in enumerate(prep.rows):
-            entries = None
-            if request.logprobs is not None:
-                entries = (scored[i] if scored is not None
-                           else _Logprobs(prep, request.logprobs,
-                                          request.return_tokens_as_token_ids))
+            stage = n > 1 and _rollout_sampling.apc_stage_enabled(prep.rg)
+            for p_idx, row in enumerate(prep.rows):
+                row_args = (
+                    _rollout_sampling.clone_gen_args(
+                        prep.gen_args, seed=seeds_per_prompt[p_idx][0]
+                    )
+                    if seeds_per_prompt is not None
+                    else _rollout_sampling.clone_gen_args(prep.gen_args)
+                )
+                ctx, it = prep.rg.generate(row.ids, args=row_args)
+                started[p_idx][0] = (ctx, it)
+                live_started.append((ctx, it))
+            if stage:
+                for p_idx in range(len(prep.rows)):
+                    ctx0, it0 = started[p_idx][0]
+                    started[p_idx][0] = (
+                        ctx0,
+                        _rollout_sampling.prefetch_first(it0),
+                    )
+            if n > 1:
+                for p_idx, row in enumerate(prep.rows):
+                    for c_idx in range(1, n):
+                        row_args = _rollout_sampling.clone_gen_args(
+                            prep.gen_args, seed=seeds_per_prompt[p_idx][c_idx]
+                        )
+                        ctx, it = prep.rg.generate(row.ids, args=row_args)
+                        started[p_idx][c_idx] = (ctx, it)
+                        live_started.append((ctx, it))
+        for p_idx, row in enumerate(prep.rows):
             echo = _echo_text(prep, row) if request.echo else ""
-            if request.max_tokens == 0:
-                choices.append((row, echo, len(row.ids), 0, "length", None, entries))
-                continue
-            ctx, it = started[i]
-            text, n_out, finish, metrics = _run_row(ctx, it, stops, gen_mod, entries)
-            choices.append((row, echo + text, ctx.prompt_tokens, n_out, finish,
-                            metrics, entries))
+            for c_idx in range(n):
+                entries = None
+                if request.logprobs is not None:
+                    entries = (
+                        scored[p_idx].clone()
+                        if scored is not None
+                        else _Logprobs(
+                            prep,
+                            request.logprobs,
+                            request.return_tokens_as_token_ids,
+                        )
+                    )
+                if request.max_tokens == 0:
+                    choices.append((
+                        p_idx,
+                        row,
+                        echo,
+                        len(row.ids),
+                        0,
+                        "length",
+                        None,
+                        entries,
+                        [] if want_ids else None,
+                        [] if want_slp else None,
+                    ))
+                    continue
+                ctx, it = started[p_idx][c_idx]
+                text, n_out, finish, metrics, gen_ids, gen_slps = _run_row(
+                    ctx,
+                    it,
+                    stops,
+                    gen_mod,
+                    entries,
+                    collect_token_ids=want_ids,
+                    collect_sampled_logprobs=want_slp,
+                )
+                choices.append((
+                    p_idx,
+                    row,
+                    echo + text,
+                    ctx.prompt_tokens,
+                    n_out,
+                    finish,
+                    metrics,
+                    entries,
+                    gen_ids,
+                    gen_slps,
+                ))
     except BaseException:
-        _close_all(started)
+        _close_all(live_started)
         raise
     return choices
 
@@ -601,14 +744,20 @@ async def _blocking_completion(request, runtime, gen_mod, prep_fn, stops,
 
 def _completion_response(request, runtime, gen_mod, rows, request_start):
     choices, prompt_tokens, output_tokens = [], 0, 0
+    seen_prompts: set[int] = set()
     first_metrics = None
-    for i, (_row, text, p_tok, n_out, finish, metrics, entries) in enumerate(rows):
-        prompt_tokens += p_tok
+    for i, (p_idx, _row, text, p_tok, n_out, finish, metrics, entries,
+            gen_ids, gen_slps) in enumerate(rows):
+        if p_idx not in seen_prompts:
+            seen_prompts.add(p_idx)
+            prompt_tokens += p_tok
         output_tokens += n_out
         first_metrics = first_metrics or metrics
         choices.append(CompletionChoice(
             text=text, index=i, finish_reason=finish,
-            logprobs=entries.body() if entries is not None else None))
+            logprobs=entries.body() if entries is not None else None,
+            token_ids=gen_ids,
+            sampled_logprobs=gen_slps))
     runtime.metrics.record_success(_completion_envelope(
         gen_mod, model=request.model, stream=False,
         prompt_tokens=prompt_tokens, completion_tokens=output_tokens,
@@ -769,13 +918,29 @@ async def _stream_completion(request, runtime, gen_mod, prep_fn, stops,
     created = int(time.time())
     include_usage = _include_usage(request)
 
+    want_ids = bool(request.return_token_ids)
+    want_slp = bool(request.return_sampled_logprobs)
+    pending_ids: list[int] = []
+    pending_slps: list[float] = []
+
     def _chunk(text: str, finish: str | None) -> str:
         lp = entries.take() if entries is not None else None
+        choice: dict[str, Any] = {
+            "index": 0,
+            "text": text,
+            "logprobs": lp,
+            "finish_reason": finish,
+        }
+        if want_ids and pending_ids:
+            choice["token_ids"] = list(pending_ids)
+            pending_ids.clear()
+        if want_slp and pending_slps:
+            choice["sampled_logprobs"] = list(pending_slps)
+            pending_slps.clear()
         return "data: " + json.dumps({
             "id": rid, "object": "text_completion", "created": created,
             "model": request.model,
-            "choices": [{"index": 0, "text": text, "logprobs": lp,
-                         "finish_reason": finish}],
+            "choices": [choice],
         }) + "\n\n"
 
     async def stream_generator():
@@ -847,10 +1012,15 @@ async def _stream_completion(request, runtime, gen_mod, prep_fn, stops,
                     metrics.record_chunk(tok)
                     if entries is not None:
                         entries.add_token(tok)
+                    if want_ids and getattr(tok, "token_count", 1) != 0:
+                        pending_ids.append(int(tok.token))
+                    if (want_slp
+                            and _rollout_sampling.has_sampled_logprob_entry(tok)):
+                        pending_slps.append(json_logprob(tok.sampled_logprob))
                     piece = tok.text
                     if stops:
                         piece, hit_stop = scanner.feed(tok.text)
-                    if piece:
+                    if piece or pending_ids or pending_slps:
                         yield _chunk(piece, None)
                     if hit_stop:
                         break

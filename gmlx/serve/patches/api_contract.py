@@ -86,6 +86,7 @@ CHAT_CONSUMED = _GEN_ARGS_CONSUMED | _GMLX_CONSUMED | frozenset({
     "model", "messages", "stream", "stream_options", "adapter_path",
     "resize_shape", "tools", "tool_choice", "tool_parser",
     "stop", "timings_per_token", "return_tokens_as_token_ids", "return_token_ids",
+    "n", "return_sampled_logprobs",
     # OpenAI's chat spelling of the output cap (sampling.py alias transform)
     "max_completion_tokens",
     # Word timestamps on a model that hears audio (word_timestamps.py).
@@ -126,7 +127,8 @@ COMPLETIONS_CONSUMED = (
     (_GEN_ARGS_CONSUMED - _LOGPROB_FIELDS) | _GMLX_CONSUMED | frozenset({
         "model", "prompt", "stream", "stream_options", "stop",
         "echo", "suffix", "n", "best_of", "logprobs",
-        "return_tokens_as_token_ids", "add_special_tokens",
+        "return_tokens_as_token_ids", "return_token_ids",
+        "return_sampled_logprobs", "add_special_tokens",
     })
 )
 

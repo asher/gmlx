@@ -1339,10 +1339,17 @@ def _sample_with_positions(
     *,
     row_ids: Optional[List[int]] = None,
     positions: Optional[List[int]] = None,
-) -> mx.array:
+    return_logprobs: bool = False,  # gmlx
+):
     sample_target = getattr(sampler, "sample_target", None)
     if callable(sample_target) and row_ids is not None and positions is not None:
+        if return_logprobs:
+            return sample_target(
+                logprobs, row_ids=row_ids, positions=positions, return_logprobs=True
+            )
         return sample_target(logprobs, row_ids=row_ids, positions=positions)
+    if return_logprobs:
+        return sampler(logprobs, return_logprobs=True)
     return sampler(logprobs)
 
 
@@ -1425,6 +1432,8 @@ class GenerationBatch:
         top_logprobs: Optional[List[Tuple[int, float]]] = None
         # gmlx: a speaking row's slot (gmlx.serve.speech_rows.Slot).
         speech: Any = None
+        # gmlx: exact log-prob under the active sampling distribution.
+        sampled_logprob: Optional[float] = None
 
     def __init__(
         self,
@@ -1468,8 +1477,10 @@ class GenerationBatch:
 
         self._current_tokens = None
         self._current_lps = None
+        self._current_sampled_lps = None  # gmlx
         self._next_tokens = inputs
         self._next_lps = None
+        self._next_sampled_lps = None  # gmlx
         self._next_top_idx = None
         self._next_top_lp = None
         self._next_raw = None
@@ -1514,9 +1525,12 @@ class GenerationBatch:
             self.token_context = self.token_context[: len(self.uids)]
 
     def _fused_greedy_step(self, inputs: mx.array, fwd_kwargs: dict, rows=None):
-        # gmlx: only when every row is greedy and none wants logprobs.
+        # gmlx: only when every row is greedy and none wants logprobs or sampled logprobs.
         rows = _rows_for(self, self.uids) if rows is None else rows
-        if any(r.sampler is not None or r.logprobs or r.top_k > 0 for r in rows):
+        if any(
+            r.sampler is not None or r.logprobs or r.top_k > 0 or r.sampled_logprobs
+            for r in rows
+        ):
             return None
 
         fused_greedy_decode = getattr(self._language_model, "fused_greedy_decode", None)
@@ -1554,6 +1568,7 @@ class GenerationBatch:
         # gmlx: per-row settings; logprobs are f32 of the raw logits.
         rows = _rows_for(self, self.uids)
         wants_lp = any(r.logprobs for r in rows)
+        wants_slp = any(r.sampled_logprobs for r in rows)
         k = _logprobs_cap(self) if any(r.top_k > 0 for r in rows) else 0
 
         # gmlx: from the forward through building the sampled outputs, a
@@ -1568,10 +1583,18 @@ class GenerationBatch:
                 else self._fused_greedy_step(inputs, fwd_kwargs, rows)
             )
             raw = None
+            next_slps = None
             if sampled is None:
                 sampled, raw = self._forward_and_sample(
-                    inputs, fwd_kwargs, wants_lp, k, pos_offset=pos_offset
+                    inputs,
+                    fwd_kwargs,
+                    wants_lp,
+                    k,
+                    pos_offset=pos_offset,
+                    wants_slp=wants_slp,
                 )
+                next_slps = getattr(self, "_kq_sampled_lps", None)
+                self._kq_sampled_lps = None
                 fused = False
             else:
                 fused = True
@@ -1592,7 +1615,7 @@ class GenerationBatch:
                 sampled = mx.where(force_mask, replacements, sampled)
 
             if fused:
-                return sampled, None, None, None, None, [sampled], None, True
+                return sampled, None, None, None, None, None, [sampled], None, True
 
             eval_targets = [sampled]
             if lazy_proc_states:
@@ -1610,6 +1633,9 @@ class GenerationBatch:
                 next_lps = None
                 next_raw = None
 
+            if wants_slp and next_slps is not None:
+                eval_targets.append(next_slps)
+
             if k > 0:
                 top_idx, top_lp = top_logprobs(raw, k)
                 eval_targets.extend([top_idx, top_lp])
@@ -1623,6 +1649,7 @@ class GenerationBatch:
         return (
             sampled,
             next_lps,
+            next_slps,
             top_idx,
             top_lp,
             next_raw,
@@ -1641,6 +1668,7 @@ class GenerationBatch:
         (
             sampled,
             next_lps,
+            next_slps,
             top_idx,
             top_lp,
             _next_raw,
@@ -1661,6 +1689,7 @@ class GenerationBatch:
                 raise
         self._next_tokens = sampled
         self._next_lps = next_lps
+        self._next_sampled_lps = next_slps
         self._next_top_idx = top_idx
         self._next_top_lp = top_lp
         self._next_raw = None
@@ -1677,6 +1706,7 @@ class GenerationBatch:
                 for a in (
                     self._next_tokens,
                     self._next_lps,
+                    getattr(self, "_next_sampled_lps", None),
                     self._next_top_idx,
                     self._next_top_lp,
                 )
@@ -1702,6 +1732,7 @@ class GenerationBatch:
             self._prime_pending()
         self._current_tokens = self._next_tokens
         self._current_lps = self._next_lps
+        self._current_sampled_lps = getattr(self, "_next_sampled_lps", None)
         inputs = self._current_tokens
 
         # gmlx: every row ends on this emit, so no row needs a next token.
@@ -1710,17 +1741,30 @@ class GenerationBatch:
             prev_top_lp = self._next_top_lp
             self._next_tokens = None
             self._next_lps = None
+            self._next_sampled_lps = None
             self._next_top_idx = None
             self._next_top_lp = None
             self._next_raw = None
-            self._kq_owed = (inputs, self._current_lps, prev_top_idx, prev_top_lp)
+            self._kq_owed = (
+                inputs,
+                self._current_lps,
+                prev_top_idx,
+                prev_top_lp,
+                self._current_sampled_lps,
+            )
             self._kq_owed_lazy_quiet = None
             # gmlx: run a deferred prompt clear before _emit() syncs so a
             # 2-token reply overlaps the clear with its in-flight final step.
             from gmlx.gen import deferred_clear as _deferred_clear
 
             _deferred_clear.run()
-            out = self._emit(inputs, self._current_lps, prev_top_idx, prev_top_lp)
+            out = self._emit(
+                inputs,
+                self._current_lps,
+                prev_top_idx,
+                prev_top_lp,
+                self._current_sampled_lps,
+            )
             self._kq_owed = None
             # gmlx: settle completed bound-decode buffers before final emit.
             _vb_mod = sys.modules.get("gmlx.models.qwen4_exp.verify_bound")
@@ -1739,14 +1783,27 @@ class GenerationBatch:
             prev_top_lp = self._next_top_lp
             self._next_tokens = None
             self._next_lps = None
+            self._next_sampled_lps = None
             self._next_top_idx = None
             self._next_top_lp = None
             self._next_raw = None
             self._kq_pending_inputs = inputs
             self._kq_forced_next = None
-            self._kq_owed = (inputs, self._current_lps, prev_top_idx, prev_top_lp)
+            self._kq_owed = (
+                inputs,
+                self._current_lps,
+                prev_top_idx,
+                prev_top_lp,
+                self._current_sampled_lps,
+            )
             self._kq_owed_lazy_quiet = None
-            out = self._emit(inputs, self._current_lps, prev_top_idx, prev_top_lp)
+            out = self._emit(
+                inputs,
+                self._current_lps,
+                prev_top_idx,
+                prev_top_lp,
+                self._current_sampled_lps,
+            )
             self._kq_owed = None
             return out
 
@@ -1755,6 +1812,7 @@ class GenerationBatch:
         (
             sampled,
             next_lps,
+            next_slps,
             top_idx,
             top_lp,
             next_raw,
@@ -1765,17 +1823,18 @@ class GenerationBatch:
         if fused:
             self._next_tokens = sampled
             self._next_lps = None
+            self._next_sampled_lps = None
             self._next_top_idx = None
             self._next_top_lp = None
             self._next_raw = None
-            self._kq_owed = (inputs, None, None, None)
+            self._kq_owed = (inputs, None, None, None, None)
             self._kq_owed_lazy_quiet = None
             mx.async_eval(self._next_tokens)
             # gmlx: free any deferred prompt scratch while the GPU runs this step.
             from gmlx.gen import deferred_clear as _deferred_clear
 
             _deferred_clear.run()
-            out = self._emit(inputs, None, None, None)
+            out = self._emit(inputs, None, None, None, None)
             self._kq_owed = None
             # gmlx: non-blockingly reap completed bound-decode buffers and surface Metal errors.
             _vb_mod = sys.modules.get("gmlx.models.qwen4_exp.verify_bound")
@@ -1789,20 +1848,33 @@ class GenerationBatch:
 
         self._next_tokens = sampled
         self._next_lps = next_lps
+        self._next_sampled_lps = next_slps
         self._next_top_idx = top_idx
         self._next_top_lp = top_lp
         self._next_raw = next_raw
 
         # gmlx: the new sample is in place. A failure from here on owes
         # ``inputs``, which the next call returns without a forward.
-        self._kq_owed = (inputs, self._current_lps, prev_top_idx, prev_top_lp)
+        self._kq_owed = (
+            inputs,
+            self._current_lps,
+            prev_top_idx,
+            prev_top_lp,
+            self._current_sampled_lps,
+        )
         self._kq_owed_lazy_quiet = lazy_proc_quiet
         mx.async_eval(*eval_targets)
         # gmlx: free any deferred prompt scratch while the GPU runs this step.
         from gmlx.gen import deferred_clear as _deferred_clear
 
         _deferred_clear.run()
-        out = self._emit(inputs, self._current_lps, prev_top_idx, prev_top_lp)
+        out = self._emit(
+            inputs,
+            self._current_lps,
+            prev_top_idx,
+            prev_top_lp,
+            self._current_sampled_lps,
+        )
         self._kq_owed = None
         self._kq_owed_lazy_quiet = None
         # gmlx: non-blockingly reap completed bound-decode buffers and surface Metal errors.
@@ -1829,7 +1901,15 @@ class GenerationBatch:
             n + 1 >= m for n, m in zip(self._num_tokens, self.max_tokens)
         ) and not _speech_rows.rows_of(self)
 
-    def _forward_and_sample(self, inputs, fwd_kwargs, wants_lp, k, pos_offset: int = 1):
+    def _forward_and_sample(
+        self,
+        inputs,
+        fwd_kwargs,
+        wants_lp,
+        k,
+        pos_offset: int = 1,
+        wants_slp: bool = False,  # gmlx
+    ):
         # gmlx: a batch that holds a speaking row runs the text model for
         # its hidden state and gives each row its own mask. Any other
         # batch takes the stock forward.
@@ -1903,6 +1983,7 @@ class GenerationBatch:
                 logits = mx.concatenate(processed_logits, axis=0)
 
         row_sampler = _row_sampler(self)
+        sampled_lps = None
         with row_sampler.bind(self.uids):
             # gmlx: shift-invariant samplers take raw logits directly and skip
             # the full-vocab logsumexp pass.
@@ -1911,36 +1992,52 @@ class GenerationBatch:
                 if getattr(row_sampler, "accepts_raw_logits", False)
                 else logits - mx.logsumexp(logits, axis=-1, keepdims=True)
             )
-            sampled = row_sampler.sample_target(
-                lp_in,
-                row_ids=[0] * len(self.uids),
-                positions=[n + pos_offset for n in self._num_tokens],
-            )
+            if wants_slp:
+                sampled, sampled_lps = row_sampler.sample_target(
+                    lp_in,
+                    row_ids=[0] * len(self.uids),
+                    positions=[n + pos_offset for n in self._num_tokens],
+                    return_logprobs=True,
+                )
+            else:
+                sampled = row_sampler.sample_target(
+                    lp_in,
+                    row_ids=[0] * len(self.uids),
+                    positions=[n + pos_offset for n in self._num_tokens],
+                )
         if speaking:
             # gmlx: a frame for the rows whose next slot is one.
             sampled = _speech_rows.sample_frames(self, sampled, hidden, speaking)
-        # gmlx: expose lazy penalty state to _step for async_eval and mirroring.
+        # gmlx: expose lazy penalty state and sampled logprobs to _run_forward.
         self._kq_lazy_proc_states = tuple(lazy_proc_states)
         self._kq_lazy_proc_quiet = lazy_proc_quiet
+        self._kq_sampled_lps = sampled_lps
         return sampled, raw
 
-    def _emit(self, inputs, current_lps, prev_top_idx, prev_top_lp):
+    def _emit(
+        self, inputs, current_lps, prev_top_idx, prev_top_lp, current_slps=None
+    ):
+        to_eval = [inputs]
         if current_lps is not None:
-            to_eval = [inputs, current_lps]
+            to_eval.append(current_lps)
             if prev_top_idx is not None:
                 to_eval.extend([prev_top_idx, prev_top_lp])
-            mx.eval(*to_eval)
-            top_idx_list = prev_top_idx.tolist() if prev_top_idx is not None else None
-            top_lp_list = prev_top_lp.tolist() if prev_top_lp is not None else None
-            return (
-                inputs.tolist(),
-                current_lps.tolist(),
-                top_idx_list,
-                top_lp_list,
-            )
-        else:
-            mx.eval(inputs)
-            return inputs.tolist(), None, None, None
+        if current_slps is not None:
+            to_eval.append(current_slps)
+        mx.eval(*to_eval)
+        lp_list = current_lps.tolist() if current_lps is not None else None
+        top_idx_list = (
+            prev_top_idx.tolist()
+            if current_lps is not None and prev_top_idx is not None
+            else None
+        )
+        top_lp_list = (
+            prev_top_lp.tolist()
+            if current_lps is not None and prev_top_lp is not None
+            else None
+        )
+        slp_list = current_slps.tolist() if current_slps is not None else None
+        return inputs.tolist(), lp_list, top_idx_list, top_lp_list, slp_list
 
     def _eval_pending_state(self):
         """Materialize lazy decode outputs before mutating batch-owned state."""
@@ -1948,8 +2045,10 @@ class GenerationBatch:
         stack = [
             self._current_tokens,
             self._current_lps,
+            getattr(self, "_current_sampled_lps", None),
             self._next_tokens,
             self._next_lps,
+            getattr(self, "_next_sampled_lps", None),
             self._next_top_idx,
             self._next_top_lp,
             getattr(self, "_next_raw", None),
@@ -2041,10 +2140,17 @@ class GenerationBatch:
         if self._current_tokens is None:
             self._current_tokens = other._current_tokens
             self._current_lps = other._current_lps
+            self._current_sampled_lps = getattr(other, "_current_sampled_lps", None)
         elif other._current_tokens is not None:
             self._current_lps = _concat_padded(
                 self._current_lps,
                 other._current_lps,
+                int(self._current_tokens.shape[0]),
+                int(other._current_tokens.shape[0]),
+            )
+            self._current_sampled_lps = _concat_padded(
+                getattr(self, "_current_sampled_lps", None),
+                getattr(other, "_current_sampled_lps", None),
                 int(self._current_tokens.shape[0]),
                 int(other._current_tokens.shape[0]),
             )
@@ -2055,12 +2161,19 @@ class GenerationBatch:
         if self._next_tokens is None:
             self._next_tokens = other._next_tokens
             self._next_lps = other._next_lps
+            self._next_sampled_lps = getattr(other, "_next_sampled_lps", None)
             self._next_top_idx = other._next_top_idx
             self._next_top_lp = other._next_top_lp
         elif other._next_tokens is not None:
             self._next_tokens = mx.concatenate([self._next_tokens, other._next_tokens])
             self._next_lps = _concat_padded(
                 self._next_lps, other._next_lps, n_self, n_other
+            )
+            self._next_sampled_lps = _concat_padded(
+                getattr(self, "_next_sampled_lps", None),
+                getattr(other, "_next_sampled_lps", None),
+                n_self,
+                n_other,
             )
             if (
                 self._next_top_idx is not None
@@ -2139,8 +2252,10 @@ class GenerationBatch:
             self.prompt_cache.clear()
             self._current_tokens = None
             self._current_lps = None
+            self._current_sampled_lps = None
             self._next_tokens = None
             self._next_lps = None
+            self._next_sampled_lps = None
             self._next_top_idx = None
             self._next_top_lp = None
             self._next_raw = None
@@ -2191,6 +2306,8 @@ class GenerationBatch:
                 self._next_tokens = self._next_tokens[keep_arr]
             if self._next_lps is not None:
                 self._next_lps = self._next_lps[keep_arr]
+            if getattr(self, "_next_sampled_lps", None) is not None:
+                self._next_sampled_lps = self._next_sampled_lps[keep_arr]
             if self._next_top_idx is not None:
                 self._next_top_idx = self._next_top_idx[keep_arr]
                 self._next_top_lp = self._next_top_lp[keep_arr]
@@ -2241,7 +2358,7 @@ class GenerationBatch:
 
         # gmlx: the rows' settings as of the tokens this step emits.
         rows = _rows_for(self, self.uids)
-        tokens, lp_list, top_idx_list, top_lp_list = self._step()
+        tokens, lp_list, top_idx_list, top_lp_list, slp_list = self._step()
         # gmlx: the step submitted its forward, so the retirement store of
         # a row that leaves the batch may drop a held table.
         _pass_submitted()
@@ -2297,6 +2414,11 @@ class GenerationBatch:
                     finish_reason=finish_reason,
                     top_logprobs=top_lp,
                     speech=slot,
+                    sampled_logprob=(
+                        slp_list[i]
+                        if slp_list is not None and rows[i].sampled_logprobs
+                        else None
+                    ),
                 )
             )
 
@@ -2379,8 +2501,10 @@ class GenerationBatch:
         batch.thinking_budget_criteria = []
         batch._current_tokens = None
         batch._current_lps = None
+        batch._current_sampled_lps = None  # gmlx
         batch._next_tokens = None
         batch._next_lps = None
+        batch._next_sampled_lps = None  # gmlx
         batch._next_top_idx = None
         batch._next_top_lp = None
         batch._next_raw = None
@@ -3246,14 +3370,29 @@ class PromptProcessingBatch:
                 processed_logits.append(sample_logits)
             logits = mx.concatenate(processed_logits, axis=0)
 
-        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
         row_sampler = _row_sampler(self)
+        wants_slp = any(r.sampled_logprobs for r in row_list)
+        first_slps = None
         with row_sampler.bind(self.uids):
-            first_tokens = row_sampler.sample_target(
-                logprobs,
-                row_ids=[0] * len(self.uids),
-                positions=[0] * len(self.uids),
+            # gmlx: pass raw logits to shift-invariant samplers; thread sampled logprobs.
+            lp_in = (
+                logits
+                if getattr(row_sampler, "accepts_raw_logits", False)
+                else logits - mx.logsumexp(logits, axis=-1, keepdims=True)
             )
+            if wants_slp:
+                first_tokens, first_slps = row_sampler.sample_target(
+                    lp_in,
+                    row_ids=[0] * len(self.uids),
+                    positions=[0] * len(self.uids),
+                    return_logprobs=True,
+                )
+            else:
+                first_tokens = row_sampler.sample_target(
+                    lp_in,
+                    row_ids=[0] * len(self.uids),
+                    positions=[0] * len(self.uids),
+                )
         speculative = self.draft_model is not None and self.draft_kind is not None
         # gmlx: a row whose prompt already spent its thinking budget starts
         # the forced close on its first token, as the decode step forces.
@@ -3283,7 +3422,10 @@ class PromptProcessingBatch:
         if topk > 0:
             top_idx, top_lp = top_logprobs(raw, topk)
 
-        mx.async_eval(first_tokens)
+        if first_slps is not None:
+            mx.async_eval(first_tokens, first_slps)
+        else:
+            mx.async_eval(first_tokens)
 
         # Roll any right-padding into left-padding so the cache decoded by
         # GenerationBatch sees a canonical layout.
@@ -3354,6 +3496,7 @@ class PromptProcessingBatch:
             )
             gen_batch.compute_logprobs = compute_logprobs
             gen_batch._next_lps = first_lps
+            gen_batch._next_sampled_lps = first_slps  # gmlx
             gen_batch._next_top_idx = top_idx
             gen_batch._next_top_lp = top_lp
         _bind_rows(gen_batch, rows)
@@ -3383,7 +3526,9 @@ class PromptProcessingBatch:
         eval_targets = [first_tokens]
         if cache_states:
             eval_targets.append(cache_states)
-        eval_targets.extend(a for a in (first_lps, top_idx, top_lp) if a is not None)
+        eval_targets.extend(
+            a for a in (first_lps, first_slps, top_idx, top_lp) if a is not None
+        )
         if rope_deltas is not None:
             eval_targets.append(rope_deltas)
         # gmlx: the drafter's hidden is the forward's too, which reads a

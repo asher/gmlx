@@ -216,15 +216,28 @@ def _retry_after_s(metrics, depth: int) -> int:
 
 
 def incoming_requests(values) -> int:
-    """Engine rows a request adds: one per prompt of a ``/v1/completions``
-    list of prompts, else one."""
+    """Engine rows a request adds: ``n`` on chat, or ``len(prompts) * n``
+    on ``/v1/completions`` (one when neither is larger than one). An ignored
+    ``n`` in ``model_extra`` on routes that do not declare ``n`` counts as 1."""
     for v in values:
         if not hasattr(v, "model_fields_set"):
             continue
+        extra = getattr(v, "model_extra", None)
+        raw_n = (
+            None
+            if isinstance(extra, dict) and "n" in extra
+            else getattr(v, "n", None)
+        )
+        n = (
+            raw_n
+            if isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n > 1
+            else 1
+        )
         prompt = getattr(v, "prompt", None)
         if (isinstance(prompt, list) and prompt
                 and all(isinstance(p, (str, list)) for p in prompt)):
-            return len(prompt)
+            return len(prompt) * n
+        return n
     return 1
 
 

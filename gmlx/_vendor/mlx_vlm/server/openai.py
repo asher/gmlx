@@ -17,6 +17,8 @@ import mlx.core as mx
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from gmlx.gen.logprobs import json_logprob as _json_logprob  # gmlx
+from gmlx.serve import rollout_sampling as _rollout_sampling  # gmlx
 from gmlx.serve import speech_chat as _speech_chat  # gmlx
 
 from ..generate import generate, stream_generate
@@ -1712,6 +1714,9 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
 
     request_start = time.perf_counter()
     try:
+        # gmlx: validate multi-sample rollout count before model load.
+        n_choices = _rollout_sampling.validate_chat_n(request)
+
         adapter_path = (
             request.adapter_path
             if "adapter_path" in request.model_fields_set
@@ -1810,6 +1815,10 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         speech = _speech_chat.plan(
             request, model, runtime.response_generator, tools
         )
+        # gmlx: refuse n > 1 on speech/audio output and diffusion models.
+        _rollout_sampling.refuse_unsupported_n(
+            request.model, model, n_choices, speech=speech
+        )
         if speech is not None:
             processed_messages = speech.messages(processed_messages)
 
@@ -1846,6 +1855,26 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
             raise HTTPException(status_code=400, detail=str(e))
         _refuse_unfaithful_logprobs(request.model, model, gen_args)  # gmlx
         _refuse_unfaithful_token_ids(request.model, model, request)  # gmlx
+        # gmlx: exact active-sampler logprobs flag and refusals on resolved args.
+        gen_args.return_sampled_logprobs = bool(
+            getattr(request, "return_sampled_logprobs", False)
+        )
+        _rollout_sampling.refuse_unsupported_sampled_logprobs(
+            request.model,
+            model,
+            gen_args,
+            runtime.response_generator,
+            request=request,
+            speech=speech,
+        )
+        if gen_args.return_sampled_logprobs and runtime.response_generator is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "return_sampled_logprobs requires the continuous-batching "
+                    "engine"
+                ),
+            )
         if tools and tool_module is not None:
             gen_args.skip_special_tokens = False
 
@@ -2028,6 +2057,13 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                                 and getattr(token, "token_count", 1) != 0
                                 else None
                             )
+                            # gmlx: exact active-sampler logprob, when asked.
+                            chunk_sampled_lps = (
+                                [_json_logprob(token.sampled_logprob)]
+                                if request.return_sampled_logprobs
+                                and _rollout_sampling.has_sampled_logprob_entry(token)
+                                else None
+                            )
 
                             # Skip empty deltas (e.g. suppressed tool-call tokens)
                             has_payload = (
@@ -2035,6 +2071,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                                 or bool(delta_reasoning)
                                 or chunk_logprobs is not None
                                 or chunk_ids is not None
+                                or chunk_sampled_lps is not None
                                 or delta_audio is not None
                             )
                             if has_payload:
@@ -2044,6 +2081,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                                     _sse_exclude_none is not None
                                     and chunk_logprobs is None
                                     and chunk_ids is None
+                                    and chunk_sampled_lps is None
                                     and delta_audio is None
                                     and pending_prompt_ids is None
                                     and (
@@ -2079,6 +2117,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                                             ),
                                             logprobs=chunk_logprobs,
                                             token_ids=chunk_ids,
+                                            sampled_logprobs=chunk_sampled_lps,
                                         )
                                     ]
                                     chunk_data = ChatStreamChunk(
@@ -2370,210 +2409,319 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 stream=False,
             )
             try:
-                full_text = ""
-                prompt_tokens = 0
-                output_tokens = 0
-                metrics = GenerationMetrics()
-                finish_reason = None
-
-                collected_logprobs: List[
-                    Tuple[int, float, Optional[List[Tuple[int, float]]]]
-                ] = []
-                prompt_ids: Optional[List[int]] = None
-                generated_ids: Optional[List[int]] = None
+                # gmlx: per-choice seeds for n > 1 (None keeps n == 1 unchanged).
+                choice_seeds = _rollout_sampling.choice_seeds(request, n_choices)
+                want_sampled_lps = bool(request.return_sampled_logprobs)
+                raw_choices: List[Tuple[Any, ...]] = []
 
                 if runtime.response_generator is not None:
 
                     def _blocking_generate():
-                        metrics = GenerationMetrics()
-                        logprobs: List[
-                            Tuple[int, float, Optional[List[Tuple[int, float]]]]
-                        ] = []
-                        text = ""
-                        pt = gt = 0
-                        fr = None
-                        ids: List[int] = []
-                        ctx, token_iter = runtime.response_generator.generate(
-                            prompt=formatted_prompt,
-                            images=images if images else None,
-                            audio=audio if audio else None,
-                            args=gen_args,
-                            **({"videos": videos} if videos else {}),
-                        )
-                        pt = ctx.prompt_tokens
-                        for token in token_iter:
-                            text += token.text
-                            gt += getattr(token, "token_count", 1)
-                            metrics.record_chunk(token)
-                            if speech is not None:  # gmlx
-                                speech.take(token)
-                            # gmlx: as in the stream.
-                            if request.logprobs and _has_logprob_entry(token):
-                                logprobs.append(
-                                    (token.token, token.logprobs, token.top_logprobs)
+                        rg = runtime.response_generator
+                        per_choice_args = []
+                        for c_idx in range(n_choices):
+                            if choice_seeds is None:
+                                per_choice_args.append(gen_args)
+                            else:
+                                per_choice_args.append(
+                                    _rollout_sampling.clone_gen_args(
+                                        gen_args, seed=choice_seeds[c_idx]
+                                    )
                                 )
-                            if (
-                                request.return_token_ids
-                                and getattr(token, "token_count", 1) != 0
-                            ):
-                                ids.append(int(token.token))
-                            if token.finish_reason:
-                                fr = token.finish_reason
-                                break
+                        started = []
+                        extra_kw = {"videos": videos} if videos else {}
                         try:
-                            token_iter.close()
-                        except Exception:
-                            pass
-                        return pt, text, gt, fr, metrics, logprobs, (
-                            getattr(ctx, "prompt_ids", None),
-                            ids,
-                        )
+                            ctx0, it0 = rg.generate(
+                                prompt=formatted_prompt,
+                                images=images if images else None,
+                                audio=audio if audio else None,
+                                args=per_choice_args[0],
+                                **extra_kw,
+                            )
+                            started.append((ctx0, it0))
+                            if n_choices > 1 and _rollout_sampling.apc_stage_enabled(rg):
+                                it0 = _rollout_sampling.prefetch_first(it0)
+                                started[0] = (ctx0, it0)
+                            for c_idx in range(1, n_choices):
+                                ctx_c, it_c = rg.generate(
+                                    prompt=formatted_prompt,
+                                    images=images if images else None,
+                                    audio=audio if audio else None,
+                                    args=per_choice_args[c_idx],
+                                    **extra_kw,
+                                )
+                                started.append((ctx_c, it_c))
+                            out = []
+                            for ctx, token_iter in started:
+                                m = GenerationMetrics()
+                                logprobs: List[
+                                    Tuple[int, float, Optional[List[Tuple[int, float]]]]
+                                ] = []
+                                text = ""
+                                gt = 0
+                                fr = None
+                                ids: List[int] = []
+                                slps: List[float] = []
+                                try:
+                                    for token in token_iter:
+                                        text += token.text
+                                        gt += getattr(token, "token_count", 1)
+                                        m.record_chunk(token)
+                                        if speech is not None:  # gmlx
+                                            speech.take(token)
+                                        # gmlx: as in the stream.
+                                        if request.logprobs and _has_logprob_entry(token):
+                                            logprobs.append(
+                                                (
+                                                    token.token,
+                                                    token.logprobs,
+                                                    token.top_logprobs,
+                                                )
+                                            )
+                                        if (
+                                            request.return_token_ids
+                                            and getattr(token, "token_count", 1) != 0
+                                        ):
+                                            ids.append(int(token.token))
+                                        if (
+                                            want_sampled_lps
+                                            and _rollout_sampling.has_sampled_logprob_entry(
+                                                token
+                                            )
+                                        ):
+                                            slps.append(
+                                                _json_logprob(token.sampled_logprob)
+                                            )
+                                        if token.finish_reason:
+                                            fr = token.finish_reason
+                                            break
+                                finally:
+                                    try:
+                                        token_iter.close()
+                                    except Exception:
+                                        pass
+                                out.append(
+                                    (
+                                        ctx.prompt_tokens,
+                                        text,
+                                        gt,
+                                        fr,
+                                        m,
+                                        logprobs,
+                                        getattr(ctx, "prompt_ids", None),
+                                        ids,
+                                        slps,
+                                    )
+                                )
+                            return out
+                        except BaseException:
+                            for _ctx, it in started:
+                                try:
+                                    it.close()
+                                except Exception:
+                                    pass
+                            raise
 
-                    (
-                        prompt_tokens,
-                        full_text,
-                        output_tokens,
-                        finish_reason,
-                        metrics,
-                        collected_logprobs,
-                        (prompt_ids, generated_ids),
-                    ) = await asyncio.to_thread(_blocking_generate)
+                    raw_choices = await asyncio.to_thread(_blocking_generate)
                 else:
-                    gen_result = generate(
-                        model=model,
-                        processor=processor,
-                        prompt=formatted_prompt,
-                        image=images,
-                        audio=audio,
-                        video=videos,
-                        verbose=logger.isEnabledFor(logging.DEBUG),
-                        vision_cache=runtime.model_cache.get("vision_cache"),
-                        apc_manager=runtime.apc_manager,
-                        **gen_args.to_generate_kwargs(),
-                        **kwargs,
-                    )
-                    full_text = gen_result.text
-                    prompt_tokens = gen_result.prompt_tokens
-                    output_tokens = gen_result.generation_tokens
-                    metrics.record_result(gen_result)
-                    finish_reason = getattr(gen_result, "finish_reason", None) or "stop"
+                    for c_idx in range(n_choices):
+                        c_args = (
+                            gen_args
+                            if choice_seeds is None
+                            else _rollout_sampling.clone_gen_args(
+                                gen_args, seed=choice_seeds[c_idx]
+                            )
+                        )
+                        gen_result = generate(
+                            model=model,
+                            processor=processor,
+                            prompt=formatted_prompt,
+                            image=images,
+                            audio=audio,
+                            video=videos,
+                            verbose=logger.isEnabledFor(logging.DEBUG),
+                            vision_cache=runtime.model_cache.get("vision_cache"),
+                            apc_manager=runtime.apc_manager,
+                            **c_args.to_generate_kwargs(),
+                            **kwargs,
+                        )
+                        m = GenerationMetrics()
+                        m.record_result(gen_result)
+                        raw_choices.append(
+                            (
+                                gen_result.prompt_tokens,
+                                gen_result.text,
+                                gen_result.generation_tokens,
+                                getattr(gen_result, "finish_reason", None) or "stop",
+                                m,
+                                [],
+                                None,
+                                None,
+                                None,
+                            )
+                        )
 
                 # gmlx: only media leaves enough garbage to collect here.
                 if images or audio or videos:
                     gc.collect()
                 mx.clear_cache()
 
-                reasoning, content = _split_thinking(
-                    full_text,
+                open_thinking = prompt_has_open_thinking(
+                    formatted_prompt,
+                    gen_args.enable_thinking,
                     gen_args.thinking_start_token,
                     gen_args.thinking_end_token,
-                    prompt_has_open_thinking(
-                        formatted_prompt,
-                        gen_args.enable_thinking,
+                )
+                prompt_tokens = raw_choices[0][0] if raw_choices else 0
+                prompt_ids = raw_choices[0][6] if raw_choices else None
+                metrics = raw_choices[0][4] if raw_choices else GenerationMetrics()
+                total_output_tokens = 0
+                total_completion_tokens = 0
+                choices: List[ChatChoice] = []
+                any_tool_calls = False
+                first_content = None
+                first_finish_reason = None
+
+                tokenizer = (
+                    processor.tokenizer
+                    if hasattr(processor, "tokenizer")
+                    else processor
+                )
+                req_top_k = int(request.top_logprobs or 0)
+
+                for c_idx, (
+                    _pt,
+                    c_full_text,
+                    c_output_tokens,
+                    c_finish_reason,
+                    _c_metrics,
+                    c_logprobs,
+                    _c_prompt_ids,
+                    c_generated_ids,
+                    c_sampled_lps,
+                ) in enumerate(raw_choices):
+                    reasoning, content = _split_thinking(
+                        c_full_text,
                         gen_args.thinking_start_token,
                         gen_args.thinking_end_token,
-                    ),
-                    processor=processor,
-                )
+                        open_thinking,
+                        processor=processor,
+                    )
 
-                # Count raw generated tokens minus thinking tag tokens
-                completion_tokens = output_tokens - _count_thinking_tag_tokens(
-                    full_text,
-                    gen_args.thinking_start_token,
-                    gen_args.thinking_end_token,
-                )
+                    # Count raw generated tokens minus thinking tag tokens
+                    c_completion_tokens = c_output_tokens - _count_thinking_tag_tokens(
+                        c_full_text,
+                        gen_args.thinking_start_token,
+                        gen_args.thinking_end_token,
+                    )
+                    total_output_tokens += c_output_tokens
+                    total_completion_tokens += c_completion_tokens
 
+                    # Parse tool calls from generated output
+                    parsed_tool_calls = None
+                    if tool_module is not None:
+                        tc = process_tool_calls(
+                            model_output=c_full_text,
+                            tool_module=tool_module,
+                            tools=tools,
+                        )
+                        if tc.calls:
+                            parsed_tool_calls = tc.calls
+                            any_tool_calls = True
+                            # Clean thinking tags and control tokens from remaining text
+                            _, clean_remaining = _split_thinking(
+                                tc.remaining_text or "",
+                                gen_args.thinking_start_token,
+                                gen_args.thinking_end_token,
+                            )
+                            if clean_remaining:
+                                # Strip model control tokens
+                                clean_remaining = re.sub(
+                                    r"<\|[^>]+\|>|<[^>]+>", "", clean_remaining
+                                ).strip()
+                            content = clean_remaining or None
+
+                    # gmlx: the reply's audio (n == 1 only; n > 1 refused above).
+                    message_audio = None
+                    if speech is not None:
+                        message_audio = await asyncio.to_thread(
+                            speech.message_audio,
+                            runtime.response_generator,
+                            processor,
+                            gen_args,
+                            content,
+                            bool(parsed_tool_calls),
+                        )
+                        content = speech.message_content(content, message_audio)
+
+                    response_logprobs = None
+                    if request.logprobs and c_logprobs:
+                        response_logprobs = ChatLogprobs(
+                            content=[
+                                _make_logprob_content(
+                                    tokenizer,
+                                    tid,
+                                    lp,
+                                    top_logprobs=top_lps,
+                                    top_k=req_top_k,
+                                    as_ids=bool(request.return_tokens_as_token_ids),
+                                    lock=getattr(
+                                        runtime.response_generator,
+                                        "_tokenizer_lock",
+                                        None,
+                                    ),
+                                )
+                                for tid, lp, top_lps in c_logprobs
+                            ]
+                        )
+
+                    c_fr = (
+                        "tool_calls"
+                        if parsed_tool_calls
+                        else c_finish_reason or "stop"
+                    )
+                    if c_idx == 0:
+                        first_content = content
+                        first_finish_reason = c_fr
+                    choices.append(
+                        ChatChoice(
+                            index=c_idx,
+                            finish_reason=c_fr,
+                            message=ChatMessage(
+                                role="assistant",
+                                content=content if content else None,
+                                reasoning=reasoning,
+                                tool_calls=parsed_tool_calls,
+                                **(
+                                    {"audio": message_audio}
+                                    if message_audio is not None
+                                    else {}
+                                ),
+                            ),
+                            logprobs=response_logprobs,
+                            token_ids=(
+                                c_generated_ids if request.return_token_ids else None
+                            ),
+                            sampled_logprobs=(
+                                c_sampled_lps if want_sampled_lps else None
+                            ),
+                        )
+                    )
+
+                output_tokens = total_output_tokens
+                completion_tokens = total_completion_tokens
                 usage_stats = UsageStats.from_metrics(
                     metrics, prompt_tokens, completion_tokens
                 )
-
-                # Parse tool calls from generated output
-                parsed_tool_calls = None
-                if tool_module is not None:
-                    tc = process_tool_calls(
-                        model_output=full_text,
-                        tool_module=tool_module,
-                        tools=tools,
-                    )
-                    if tc.calls:
-                        parsed_tool_calls = tc.calls
-                        # Clean thinking tags and control tokens from remaining text
-                        _, clean_remaining = _split_thinking(
-                            tc.remaining_text or "",
-                            gen_args.thinking_start_token,
-                            gen_args.thinking_end_token,
-                        )
-                        if clean_remaining:
-                            # Strip model control tokens
-                            clean_remaining = re.sub(
-                                r"<\|[^>]+\|>|<[^>]+>", "", clean_remaining
-                            ).strip()
-                        content = clean_remaining or None
-
-                # gmlx: the reply's audio. A text reply is read aloud by a
-                # speech pass first.
-                message_audio = None
                 if speech is not None:
-                    message_audio = await asyncio.to_thread(
-                        speech.message_audio,
-                        runtime.response_generator,
-                        processor,
-                        gen_args,
-                        content,
-                        bool(parsed_tool_calls),
-                    )
-                    content = speech.message_content(content, message_audio)
                     _speech_chat.apply_usage(
                         usage_stats, speech.usage(prompt_tokens, completion_tokens)
                     )
 
-                response_logprobs = None
-                if request.logprobs and collected_logprobs:
-                    tokenizer = (
-                        processor.tokenizer
-                        if hasattr(processor, "tokenizer")
-                        else processor
-                    )
-                    req_top_k = int(request.top_logprobs or 0)
-                    response_logprobs = ChatLogprobs(
-                        content=[
-                            _make_logprob_content(
-                                tokenizer,
-                                tid,
-                                lp,
-                                top_logprobs=top_lps,
-                                top_k=req_top_k,
-                                as_ids=bool(request.return_tokens_as_token_ids),
-                                lock=getattr(
-                                    runtime.response_generator, "_tokenizer_lock", None
-                                ),
-                            )
-                            for tid, lp, top_lps in collected_logprobs
-                        ]
-                    )
+                content = first_content
+                parsed_tool_calls = any_tool_calls
+                finish_reason = first_finish_reason or "stop"
 
-                choices = [
-                    ChatChoice(
-                        finish_reason=(
-                            "tool_calls"
-                            if parsed_tool_calls
-                            else finish_reason or "stop"
-                        ),
-                        message=ChatMessage(
-                            role="assistant",
-                            content=content if content else None,
-                            reasoning=reasoning,
-                            tool_calls=parsed_tool_calls,
-                            **(
-                                {"audio": message_audio}
-                                if message_audio is not None
-                                else {}
-                            ),
-                        ),
-                        logprobs=response_logprobs,
-                        token_ids=generated_ids if request.return_token_ids else None,
-                    )
-                ]
                 result = ChatResponse(
                     id=f"chatcmpl-{uuid.uuid4()}",
                     created=int(time.time()),
