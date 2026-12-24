@@ -73,6 +73,7 @@ model. Errors return a JSON object with `error.type` and `error.message`:
 | `POST /unload` | Unload `{"model": "<id>"}`, a chat or an image model, or every idle model with no body. 409 while that model streams. |
 | `POST /v1/keep` | Load and warm `{"model": "<id>"}`, a chat or an image model, and keep it past its idle timeout. `"warm": false` skips the load. `"keep": false` releases it. |
 | `POST /v1/reload` | Re-read the config file and keep models whose load settings did not change |
+| `POST /v1/adapters/reload` | Hot-reload changed LoRA adapters and control vectors on a resident model without reloading base weights |
 | `POST /v1/audio/transcriptions`, `/v1/audio/translations` | Speech to text, with `stt` set up as in [Speech, embeddings and rerank](services.md), or a served model that hears audio |
 | `POST /v1/audio/speech` | Text to speech, with `tts` set up, or a served model that speaks. `GET /v1/audio/voices` lists the voices. |
 | `POST /v1/embeddings` | Text and multimodal (image, audio, video) embeddings, with `embeddings` set up |
@@ -241,6 +242,46 @@ Control vectors not listed keep their configured default strength, may be
 combined with `adapters` or `lora` in the same request, and share bare
 prompt-cache entries when all active adapters and control vectors on the
 request are at strength `0`.
+
+`POST /v1/adapters/reload` reloads updated LoRA adapter or control-vector
+GGUF files in place on a resident chat model without unloading its base
+weights:
+
+```sh
+curl localhost:8080/v1/adapters/reload -d '{
+  "model": "qwen3-0.6b-mix",
+  "adapter_id": "a.gguf",
+  "cvec_id": null,
+  "wait": true,
+  "timeout_s": 30.0
+}'
+```
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `model` | Required | Configured model id or alias whose resident entry to refresh |
+| `adapter_id` | `null` | Single configured LoRA id to reload, matching the rules of `adapters` |
+| `cvec_id` | `null` | Single configured control-vector id to reload, matching `control_vectors` |
+| `wait` | `true` | Drain in-flight requests before swapping, or return 409 immediately if busy |
+| `timeout_s` | `30.0` | Seconds (0 to 3600) to wait for in-flight requests to drain when `wait` is true |
+
+Omitting both `adapter_id` and `cvec_id` checks every configured LoRA and
+control vector on `model` and swaps only files whose on-disk SHA-256
+changed. The server loads, transforms and validates replacement tensors
+before pausing traffic, then waits for active requests to drain and swaps
+the weights in place. While a reload runs, chat requests wait until the
+swap completes, and some other routes (such as `/tokenize`) return a
+retryable 503 with `Retry-After`. If active requests or another model
+load do not clear within `timeout_s`, the endpoint returns 409
+(`reload_timeout`) and resumes serving the previous weights. Changing LoRA
+weights, rank or alpha is supported in place. Adding or removing target
+modules returns 409 and requires `POST /unload` to reload the model.
+Cluster-split entries also return 409 and require `POST /unload`.
+
+A successful 200 response returns `status` (`"ok"` or `"not_resident"`),
+`model`, `reloaded` (entries with `kind`, `id`, `slot`, `old_sha256` and
+`new_sha256`), and `unchanged`. After a reload, `GET /v1/models` reports
+the new `sha256` and prompt-cache salts rotate automatically.
 
 ### Thinking budget
 

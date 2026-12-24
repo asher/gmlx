@@ -40,6 +40,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for Flash-422B drafters.
 - Opt-in rolling suffix context copy reuses repeated runs from both the prompt
   and generated output on MTP and Tree-DFlash2 decoding.
+- `POST /v1/adapters/reload` reloads changed LoRA adapters and control vectors
+  in place on a resident model without reloading base weights.
 - `/v1/metrics` now reports `server.memory` (ceiling, machine VM counters,
   per-owner memory inventory, table cache bytes, and active MLX limits) and
   kernel floor action metrics under `server.governor`.

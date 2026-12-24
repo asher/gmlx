@@ -44,6 +44,27 @@ class ModelBusyError(RuntimeError):
             f"{model_path} has {in_flight} in-flight request(s)")
 
 
+class ReloadTimeoutError(ModelBusyError):
+    """An adapter reload timed out waiting for in-flight requests, another
+    model load/unload, or an active generation step."""
+
+    def __init__(self, model_path, in_flight: int, timeout_s: float,
+                 *, reason: str | None = None):
+        self.timeout_s = float(timeout_s)
+        self.reason = reason
+        super().__init__(model_path, in_flight)
+        if reason:
+            self.args = (f"{model_path}: {reason}",)
+        else:
+            self.args = (
+                f"{model_path} still has {in_flight} in-flight request(s) "
+                f"after {self.timeout_s:g}s",)
+
+
+class ClusterSplitReloadError(RuntimeError):
+    """In-place adapter reload was requested on a cluster-split model."""
+
+
 def profile_label(cache_key: tuple) -> str:
     """A short, stable name for what distinguishes one resident entry
     from another on the same GGUF: the adapter's basename and/or a hash
@@ -143,6 +164,72 @@ def rehoming_whole() -> bool:
 # its own: an acquire that meets one raises _Drained to it.
 drained_raises: ContextVar[bool] = ContextVar("gmlx_drained_raises",
                                               default=False)
+
+
+def _resolve_future(fut) -> None:
+    if not fut.done():
+        fut.set_result(None)
+
+
+class _ReloadGate:
+    """Completion handle for an in-place adapter reload.
+
+    Supports both blocking ``wait()`` and zero-thread ``await wait_async()``
+    so concurrent warmed requests wait on the event loop without holding
+    threadpool slots.
+    """
+
+    def __init__(self) -> None:
+        self._ev = threading.Event()
+        self._lock = threading.Lock()
+        self._waiters: list[tuple[Any, Any]] = []
+
+    def is_set(self) -> bool:
+        return self._ev.is_set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        return self._ev.wait(timeout)
+
+    def set(self) -> None:
+        with self._lock:
+            self._ev.set()
+            waiters = self._waiters
+            self._waiters = []
+        for loop, fut in waiters:
+            try:
+                loop.call_soon_threadsafe(_resolve_future, fut)
+            except RuntimeError:  # noqa: S110 - loop already closed
+                pass
+
+    async def wait_async(self) -> None:
+        import asyncio
+
+        if self._ev.is_set():
+            return
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        with self._lock:
+            if self._ev.is_set():
+                return
+            self._waiters.append((loop, fut))
+        try:
+            await fut
+        finally:
+            with self._lock:
+                try:
+                    self._waiters.remove((loop, fut))
+                except ValueError:
+                    pass
+
+
+class _Reloading(Exception):
+    """An acquire met an in-place adapter reload on its entry: the warm-up
+    waits on ``done`` off the threadpool and retries; any other unheld caller
+    gets a retryable 503."""
+
+    def __init__(self, done: _ReloadGate):
+        super().__init__("the model's adapters are reloading")
+        self.done = done
 
 
 class _Drained(Exception):
@@ -283,6 +370,7 @@ class _Entry:
     last_access: float = 0.0    # monotonic time of the last acquire/touch
     busy: int = 0               # in-flight refcount; busy entries are never LRU-evicted
     retained: int = 0           # of ``busy``: process-lifetime holds (preload), not requests
+    reload_pin: int = 0         # of ``busy``: active in-place adapter reload pin
     loaded_as: str | None = None  # the configured ``id[@profile]`` whose request built it
     kv_policy: Any = None       # ServeKvPolicy (None when kv-bits is off)
     kind: str = "chat"          # "chat", IMAGE_KIND, VIDEO_KIND or SEGMENT_KIND

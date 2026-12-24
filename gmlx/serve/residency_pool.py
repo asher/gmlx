@@ -21,10 +21,11 @@ from .residency_footprint import (_decode_feeder_of, _gguf_footprint_bytes,
 from .residency_rehome import _Rebuild, _RehomeCancelled
 from .residency_segment import _dead_segment, _names
 from .residency_types import (IMAGE_KIND, SEGMENT_KIND, STORE, VIDEO_KIND,
-                              ModelBusyError, _STOCK_IMAGE_KINDS,
+                              ClusterSplitReloadError, ModelBusyError,
+                              ReloadTimeoutError, _STOCK_IMAGE_KINDS,
                               _WORKER_KINDS, _WORKER_ORDER, _Drained,
                               _DrainWait, _Entry, _Figures, _Ledger, _log,
-                              _Rehoming,
+                              _Rehoming, _ReloadGate, _Reloading,
                               _mine, _victim_order, building_split,
                               drained_raises, profile_label, rehoming,
                               rehoming_whole)
@@ -177,6 +178,8 @@ class _PoolCore:
         # a second request waits for the first instead of re-planning against
         # the first load's in-flight follower _building reservation.
         self._cold_events: dict = {}
+        # Active in-place adapter reloads keyed by cache_key -> _ReloadGate.
+        self._reloading: dict[tuple, _ReloadGate] = {}
         # Process-lifetime preload holds registered via mark_retained(), kept
         # so re-home transfers them onto the replacement entry and forced
         # teardowns prune stale holds.
@@ -210,6 +213,14 @@ class _PoolCore:
             except _Rehoming as r:
                 self._hit("rehome-wait")
                 r.done.wait()
+            except _Reloading:
+                self._hit("reloading")
+                if drained_raises.get():
+                    raise
+                name = os.path.basename(str(model_path))
+                raise DrainDeferred(
+                    f"model load deferred: {name} is reloading adapters. "
+                    "Retry shortly.") from None
             except _Drained as d:
                 self._hit("drained")
                 if drained_raises.get():
@@ -246,6 +257,7 @@ class _PoolCore:
                 entry = self._entries.get(cache_key)
                 if entry is not None and not _dead_segment(entry):
                     self._not_draining(entry)
+                    self._not_reloading(entry)
                     if ttl is not None:
                         entry.ttl = ttl          # latest acquire's TTL wins
                     self._touch(entry)
@@ -254,6 +266,9 @@ class _PoolCore:
                         entry.attaching += 1
                     self._publish()
                     return entry
+                reload_gate = self._reloading.get(cache_key)
+                if reload_gate is not None:
+                    raise _Reloading(reload_gate)
                 self._rehome_pending(cache_key)
                 cold_map = getattr(self, "_cold_events", None)
                 wait_ev = (cold_map.get(cache_key)
@@ -552,6 +567,7 @@ class _PoolCore:
                             # lock: its waiter leaves it and the worker
                             # reservation before it waits.
                             self._not_draining(entry)
+                            self._not_reloading(entry)
                             if ttl is not None:
                                 entry.ttl = ttl
                             self._touch(entry)
@@ -894,9 +910,231 @@ class _PoolCore:
                     return entry.cache_key[1]
         return None
 
+    def _not_reloading(self, entry: _Entry) -> None:
+        """Under _lock: fence new acquires while ``entry`` is undergoing an
+        in-place adapter reload. A nested handler acquire whose request
+        context already holds ``entry`` passes through without blocking."""
+        gate = self._reloading.get(entry.cache_key)
+        if gate is None:
+            return
+        from . import residency as _residency
+
+        hold = _residency._active_hold.get()
+        if hold is not None and getattr(hold, "_entry", None) is entry:
+            return
+        raise _Reloading(gate)
+
     @staticmethod
-    def _live_count(entry: _Entry, ignore_retained: bool) -> int:
-        return max(0, entry.busy - entry.retained) if ignore_retained else entry.busy
+    def _live_count(entry: _Entry, ignore_retained: bool,
+                    *, ignore_reload_pin: bool = False) -> int:
+        if not ignore_retained:
+            return entry.busy
+        pin = entry.reload_pin if ignore_reload_pin else 0
+        return max(0, entry.busy - entry.retained - pin)
+
+    def fenced_reload(self, cache_key: tuple, swap_fn: Callable[[_Entry], tuple[Any, int]],
+                      *, wait: bool = True, timeout_s: float = 30.0,
+                      expected_entry: _Entry | None = None) -> tuple[str, Any]:
+        """Drain in-flight requests on ``cache_key``, run ``swap_fn(entry)``
+        under ``_build_lock`` with zero live requests, update ``entry.footprint``
+        by the returned byte delta, and release the fence.
+
+        Must run off the event loop (e.g. ``asyncio.to_thread``). Returns
+        ``("not_resident", None)`` when ``cache_key`` is not resident,
+        ``("stale_entry", None)`` when ``expected_entry`` is given and the
+        resident entry has been replaced before the swap runs, or
+        ``("ok", result)`` when ``swap_fn`` succeeds. Raises
+        :class:`ClusterSplitReloadError`, :class:`ModelBusyError`, or
+        :class:`ReloadTimeoutError` without mutating the entry; if ``swap_fn``
+        itself raises after partial mutation, evicts ``entry`` before releasing
+        the fence so waiting callers reload cleanly.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        gate: _ReloadGate | None = None
+        entry: _Entry | None = None
+        pinned = False
+
+        while True:
+            prev_gate: _ReloadGate | None = None
+            remaining = 0.0
+            with self._lock:
+                entry = self._entries.get(cache_key)
+                if entry is None or _dead_segment(entry):
+                    return "not_resident", None
+                if expected_entry is not None and entry is not expected_entry:
+                    return "stale_entry", None
+                if entry.split is not None:
+                    raise ClusterSplitReloadError(
+                        "in-place adapter reload is not supported on "
+                        "cluster-split models; use POST /unload")
+                if entry.draining:
+                    live = max(1, self._live_count(
+                        entry, ignore_retained=True, ignore_reload_pin=True))
+                    raise ModelBusyError(entry.model_path, live)
+                prev_gate = self._reloading.get(cache_key)
+                if prev_gate is not None:
+                    live = max(1, self._live_count(
+                        entry, ignore_retained=True, ignore_reload_pin=True))
+                    if not wait:
+                        raise ModelBusyError(entry.model_path, live)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ReloadTimeoutError(
+                            entry.model_path, live, timeout_s)
+                else:
+                    live = self._live_count(
+                        entry, ignore_retained=True, ignore_reload_pin=True)
+                    if not wait and live > 0:
+                        raise ModelBusyError(entry.model_path, live)
+                    gate = _ReloadGate()
+                    self._reloading[cache_key] = gate
+                    entry.busy += 1
+                    entry.reload_pin += 1
+                    pinned = True
+                    self._publish()
+                    break
+            if prev_gate is not None:
+                prev_gate.wait(remaining)
+
+        assert gate is not None and entry is not None
+        try:
+            self._hit("reload-fenced")
+            with self._lock:
+                while True:
+                    live = self._live_count(
+                        entry, ignore_retained=True, ignore_reload_pin=True)
+                    if live == 0:
+                        break
+                    if not wait:
+                        raise ModelBusyError(entry.model_path, live)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ReloadTimeoutError(
+                            entry.model_path, live, timeout_s)
+                    self._idle.wait(remaining)
+
+            self._hit("reload-drained")
+            # Strict lock order: _build_lock -> _lock. Bound the _build_lock
+            # wait by the remaining deadline so a concurrent cold load cannot
+            # hold the reload fence past timeout_s.
+            if not wait:
+                acquired = self._build_lock.acquire(blocking=False)
+            else:
+                left = deadline - time.monotonic()
+                acquired = (self._build_lock.acquire(timeout=left)
+                            if left > 0.0
+                            else self._build_lock.acquire(blocking=False))
+            if not acquired:
+                reason = (
+                    "another model is loading or unloading; retry or set wait=true"
+                    if not wait else
+                    f"another model is loading or unloading; timed out after "
+                    f"{timeout_s:g}s")
+                raise ReloadTimeoutError(
+                    entry.model_path, 0, timeout_s, reason=reason)
+            try:
+                with self._lock:
+                    cur = self._entries.get(cache_key)
+                    if cur is None or _dead_segment(cur):
+                        return "not_resident", None
+                    if expected_entry is not None and cur is not expected_entry:
+                        return "stale_entry", None
+                    if cur is not entry:
+                        return "stale_entry", None
+                    live = self._live_count(
+                        cur, ignore_retained=True, ignore_reload_pin=True)
+                    if live != 0:
+                        raise ModelBusyError(cur.model_path, live)
+                from .engine_jobs import (
+                    JobTimeout,
+                    has_live_engine,
+                    run_when_idle,
+                )
+
+                rg = getattr(entry, "response_generator", None)
+                try:
+                    if has_live_engine(rg):
+                        idle_handoff_s = 0.25
+                        left = deadline - time.monotonic()
+                        if wait and timeout_s > 0.0 and left <= 0.0:
+                            raise ReloadTimeoutError(
+                                entry.model_path, 1, timeout_s,
+                                reason=(
+                                    "generation engine did not finish its "
+                                    f"active step within {timeout_s:g}s"))
+                        handoff = (
+                            idle_handoff_s
+                            if (not wait or timeout_s <= 0.0)
+                            else left
+                        )
+                        try:
+                            result, footprint_delta = run_when_idle(
+                                rg, lambda: swap_fn(entry),
+                                timeout_s=handoff, what="adapter reload")
+                        except JobTimeout:
+                            reason = (
+                                "generation engine is still finishing an "
+                                "active step; retry or set wait=true"
+                                if not wait else
+                                "generation engine did not finish its "
+                                f"active step within {timeout_s:g}s"
+                            )
+                            raise ReloadTimeoutError(
+                                entry.model_path, 1, timeout_s,
+                                reason=reason) from None
+                    else:
+                        result, footprint_delta = swap_fn(entry)
+                except ReloadTimeoutError:
+                    # The swap never started (timed out before running on the
+                    # engine thread); keep entry intact and release the fence.
+                    raise
+                except BaseException:
+                    # Evict entry before releasing the reload gate so waiting
+                    # callers never observe half-swapped weights.
+                    torn: list = []
+                    with self._lock:
+                        if pinned:
+                            entry.reload_pin = max(0, entry.reload_pin - 1)
+                            entry.busy = max(0, entry.busy - 1)
+                            pinned = False
+                            self._releases += 1
+                            self._idle.notify_all()
+                        if self._in_pool(entry):
+                            self._detach(entry, torn)
+                            self._publish()
+                    if torn:
+                        self._drop_retained_holds(torn)
+                        released: list = []
+                        try:
+                            self._teardown_all(torn, released)
+                        except Exception:
+                            _log.warning(
+                                "adapter reload: teardown after failed swap "
+                                "raised", exc_info=True)
+                        finally:
+                            self._release_images(released)
+                    raise
+                if footprint_delta:
+                    with self._lock:
+                        if self._in_pool(entry):
+                            entry.footprint = max(
+                                0, int(entry.footprint) + int(footprint_delta))
+                            self._publish()
+                return "ok", result
+            finally:
+                self._build_lock.release()
+        finally:
+            with self._lock:
+                if pinned:
+                    entry.reload_pin = max(0, entry.reload_pin - 1)
+                    entry.busy = max(0, entry.busy - 1)
+                    pinned = False
+                    self._releases += 1
+                if self._reloading.get(cache_key) is gate:
+                    del self._reloading[cache_key]
+                self._publish()
+                self._idle.notify_all()
+            gate.set()
 
     def entry_resident(self, entry) -> bool:
         """Whether ``entry`` (a hold's ``_entry``) is still in the pool -
@@ -1235,7 +1473,7 @@ class _PoolCore:
                         "seq": e.seq,
                         "busy": e.busy,
                         "retained": e.retained,
-                        "in_flight": max(0, e.busy - e.retained),
+                        "in_flight": max(0, e.busy - e.retained - e.reload_pin),
                         "footprint_bytes": e.footprint,
                         "ttl_s": e.ttl,
                         "idle_s": max(0.0, now - e.last_access),

@@ -180,7 +180,9 @@ To keep one shared copy:
   [`server.model_dirs`](config.md#servermodel_dirs).
 - Adding an adapter and reloading the config builds a new copy, and the old
   one unloads after its idle timeout. For a large model, restart the server
-  instead.
+  instead. To update an already configured adapter file in place without
+  reloading base weights, call
+  [`POST /v1/adapters/reload`](api.md#adapters).
 
 To check the sharing, look at `resident_models` in `/v1/metrics`. One
 entry whose `ids` lists all three ids means one shared copy. Two entries
