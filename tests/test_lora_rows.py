@@ -248,9 +248,18 @@ def test_chat_adapter_without_an_adapter_publishes_nothing(capsys):
 
 
 @pytest.fixture
-def ar():
+def ar(monkeypatch):
     pytest.importorskip("gmlx._vendor.mlx_vlm")
     from gmlx._vendor.mlx_vlm.generate import ar as _ar
+    for cls, attr in (
+        (_ar.BatchGenerator, "insert"),
+        (_ar.BatchGenerator, "_next"),
+        (_ar.GenerationBatch, "_step"),
+        (_ar.PromptProcessingBatch, "generate"),
+        (_ar.PromptProcessingBatch, "prompt_step"),
+    ):
+        monkeypatch.setattr(cls, attr, getattr(cls, attr))
+    monkeypatch.setattr(lora_rows, "_channel_installed", lora_rows._channel_installed)
     lora_rows.install_row_channel()
     return _ar
 
