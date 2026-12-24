@@ -51,9 +51,10 @@ disallows `--kv-bits`.
 Safe defaults:
 
 - `--learning-rate` defaults to `1e-5` for `dpo` and `simpo` with
-  `--adapter-type lora` (versus `3e-5` for RLVR). `--adapter-type vera`
-  defaults to `1e-3` and `--adapter-type tinylora` defaults to `3e-3`.
-  Higher rates quickly distort general knowledge on small pair sets.
+  `--adapter-type lora` (versus `3e-5` for RLVR) and `--adapter-type cvec`
+  (also `1e-5` for RLVR). `--adapter-type vera` defaults to `1e-3`, and
+  `--adapter-type tinylora` defaults to `3e-3`. Higher rates quickly
+  distort general knowledge on small pair sets.
 - `--dpo-beta` defaults to `0.1` for `dpo` and `2.0` for `simpo`. Raising
   `--dpo-beta` keeps DPO closer to the reference policy and sharpens the
   chosen-versus-rejected margin on SimPO.
@@ -251,9 +252,12 @@ or rerun with fewer `--steps`.
 ## Where to go next
 
 - [RL reference](rl-reference.md): JSONL schemas, verifier protocols,
-  memory preflight, checkpoints, and the Python API.
+  adapter types (`lora`, `vera`, `tinylora`, `cvec`), memory preflight,
+  checkpoints, and the Python API.
 - [LoRA adapters](lora.md#use-the-adapter): serving and mixing exported
   GGUF adapters across `gmlx run`, `gmlx chat`, and `gmlx serve`.
+- [Control vectors](capture.md#control-vectors): applying, inspecting,
+  and serving exported control-vector GGUFs.
 - [CLI reference](cli.md#gmlx-rl): every `gmlx rl` flag and default.
 - [Example notebook](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb):
   end-to-end RLVR, `--init-adapter`, DPO, SimPO, and `gmlx kld`.

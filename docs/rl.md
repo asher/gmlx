@@ -1,9 +1,10 @@
 # Reinforcement learning
 
-`gmlx rl` trains a LoRA adapter on a frozen GGUF model and exports a
-standard GGUF adapter for `gmlx run`, `gmlx chat`, `gmlx serve`, and
-llama.cpp. Use it when you can check answers in code, or when you want to
-steer replies toward chosen answers over rejected ones.
+`gmlx rl` trains a LoRA adapter (or a control vector with `--adapter-type
+cvec`) on a frozen GGUF model and exports a GGUF file for `gmlx run`,
+`gmlx chat`, `gmlx serve`, and llama.cpp. Use it when you can check
+answers in code, or when you want to steer replies toward chosen answers
+over rejected ones.
 
 - [Choose a training command](#choose-a-training-command)
 - [Key terms](#key-terms)
@@ -231,10 +232,13 @@ at least one step finished), and exits with code `130`.
   offline and online DPO and SimPO, plus continuing from `gmlx train`.
 - [LoRA adapters](lora.md#use-the-adapter): serving and mixing exported
   GGUF adapters across `gmlx run`, `gmlx chat`, and `gmlx serve`.
+- [Control vectors](capture.md#control-vectors): applying, inspecting,
+  and serving exported control-vector GGUFs across `gmlx run`, `gmlx
+  chat`, `gmlx serve`, and `gmlx kld`.
 - [RL reference](rl-reference.md): JSONL schemas, `--reward` and
   `--reward-cmd` protocols, algorithm choices, MoE `--expert-lora`,
-  VeRA and TinyLoRA adapters, memory knobs, checkpoints, Python API, and
-  limitations.
+  VeRA, TinyLoRA, and control vectors (`cvec`), memory knobs,
+  checkpoints, Python API, and limitations.
 - [CLI reference](cli.md#gmlx-rl): every `gmlx rl` flag and default.
 - [Example notebook](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb):
   end-to-end RLVR, `--init-adapter`, DPO, SimPO, and `gmlx kld`.

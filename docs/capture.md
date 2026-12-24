@@ -384,6 +384,10 @@ curl localhost:8080/v1/chat/completions -d '{
 }'
 ```
 
+To optimize control vectors directly with RLVR, DPO or SimPO instead of
+contrast captures, pass `--adapter-type cvec` to `gmlx rl` (see
+[Adapter types](rl-reference.md#adapter-types)).
+
 ## Measure drift with gmlx kld
 
 Score a steering adapter or control vector against held-out text before using

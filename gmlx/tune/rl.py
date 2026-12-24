@@ -43,6 +43,11 @@ from gmlx.tune.lora import (
     save_trained_adapter,
 )
 from gmlx.tune.init_adapter import prepare_lora_student_from_init
+from gmlx.tune.cvec_train import (
+    parse_cvec_layers_syntax,
+    prepare_cvec_student,
+    save_trained_cvec,
+)
 from gmlx.tune.tiny_lora import (
     frozen_adapter_nbytes,
     prepare_tinylora_student,
@@ -91,7 +96,7 @@ _FORBIDDEN_HEAD_KEYS = frozenset({"lm_head", "output.weight"})
 _SUPPORTED_ALGOS = ("dr_grpo", "grpo", "dapo", "dpo", "simpo")
 _PREF_ALGOS = ("dpo", "simpo")
 _SUPPORTED_OVERLONG = ("mask", "soft_penalty", "keep")
-_SUPPORTED_ADAPTER_TYPES = ("lora", "vera", "tinylora")
+_SUPPORTED_ADAPTER_TYPES = ("lora", "vera", "tinylora", "cvec")
 
 
 @dataclass
@@ -124,6 +129,7 @@ class RLConfig:
     vera_d_init: float = 0.1
     tinylora_u: int = 1
     tinylora_tie: int = 1
+    cvec_layers: str | None = None
     init_adapter: str | None = None
     rescale_init_scale: bool = False
     stack_init_adapter: bool = False
@@ -226,14 +232,54 @@ def validate_rl_config(cfg: RLConfig) -> None:
             )
         if cfg.lora_alpha is not None or cfg.rslora:
             raise ValueError(
-                f"--lora-alpha and --rslora apply only to --adapter-type lora "
-                f"(use --scale for {cfg.adapter_type})"
+                "--lora-alpha and --rslora apply only to --adapter-type lora "
+                + (
+                    "(not supported with --adapter-type cvec)"
+                    if cfg.adapter_type == "cvec"
+                    else f"(use --scale for {cfg.adapter_type})"
+                )
             )
         if float(cfg.lora_plus_ratio) != 1.0:
             raise ValueError(
                 f"--lora-plus-ratio applies only to --adapter-type lora "
                 f"(got {cfg.lora_plus_ratio})"
             )
+    if cfg.adapter_type == "cvec":
+        if cfg.stack_init_adapter:
+            raise ValueError(
+                "--stack-init-adapter is not supported with --adapter-type cvec"
+            )
+        if cfg.export_delta_only:
+            raise ValueError(
+                "--export-delta-only is not supported with --adapter-type cvec"
+            )
+        if cfg.expert_rank is not None:
+            raise ValueError(
+                "--expert-rank is not supported with --adapter-type cvec"
+            )
+        if cfg.rank is not None:
+            raise ValueError("--rank is not supported with --adapter-type cvec")
+        if cfg.scale is not None:
+            raise ValueError(
+                "--scale is not supported with --adapter-type cvec "
+                "(controlvector GGUF files train at unit scale 1.0; set "
+                "inference strength via --control-vector PATH:STRENGTH)"
+            )
+        if cfg.num_layers is not None:
+            raise ValueError(
+                "--num-layers is not supported with --adapter-type cvec "
+                "(use --cvec-layers START-END instead)"
+            )
+        if cfg.keys is None or tuple(cfg.keys) != LORA_KEYS:
+            raise ValueError("--keys is not supported with --adapter-type cvec")
+        if cfg.rescale_init_scale:
+            raise ValueError(
+                "--rescale-init-scale is not supported with --adapter-type cvec"
+            )
+        if cfg.cvec_layers is not None:
+            parse_cvec_layers_syntax(cfg.cvec_layers)
+    elif cfg.cvec_layers is not None:
+        raise ValueError("--cvec-layers requires --adapter-type cvec")
     if cfg.adapter_type == "vera":
         if not (math.isfinite(float(cfg.vera_d_init)) and float(cfg.vera_d_init) != 0.0):
             raise ValueError(
@@ -1110,6 +1156,25 @@ def train_rl_model(
             "sha256": init_info.adapter_identity["sha256"],
         }
         export_scale = None
+    elif prepare_lora and cfg.adapter_type == "cvec":
+        multiplier, export_scale = 1.0, None
+        n_modules, steered = prepare_cvec_student(
+            model,
+            base_arch=base_arch,
+            config=model_config,
+            cvec_layers=cfg.cvec_layers,
+        )
+        n_cv_params = sum(
+            int(v.size) for _, v in tree_flatten(model.trainable_parameters())
+        )
+        if steered == tuple(range(steered[0], steered[-1] + 1)):
+            span = f"{steered[0]}..{steered[-1]}"
+        else:
+            span = ",".join(str(k) for k in steered)
+        log(
+            f"[rl] cvec: {n_modules} layers ({span}, "
+            f"{n_cv_params} trainable params)"
+        )
     elif prepare_lora and cfg.adapter_type == "vera":
         multiplier, export_scale = _resolved_lora_multiplier(cfg)
         n_modules = prepare_vera_student(
@@ -1160,19 +1225,39 @@ def train_rl_model(
                 "no module matched the requested LoRA keys; nothing would train"
             )
     else:
-        from gmlx.tune.session import _is_lora_wrapper
+        if cfg.adapter_type == "cvec":
+            from gmlx.load.cvec import parse_layer_spec
+            from gmlx.load.cvec_runtime import cvec_state
 
-        multiplier, export_scale = _resolved_lora_multiplier(cfg)
-        n_modules = sum(
-            1
-            for _k, m in model.named_modules()
-            if _is_lora_wrapper(m) and getattr(m, "_has_rl", True)
-        )
+            multiplier, export_scale = 1.0, None
+            st = cvec_state(model)
+            if st is None or st.mode != "train":
+                raise ValueError(
+                    "prepare_lora=False with adapter_type='cvec' requires "
+                    "prepare_cvec_student(model) to be called first"
+                )
+            if cfg.cvec_layers is not None:
+                want = parse_layer_spec(cfg.cvec_layers, st.n_layer)
+                if want != st.steered_indices:
+                    raise ValueError(
+                        f"cvec_layers {cfg.cvec_layers!r} ({want}) does not "
+                        f"match installed trainable layers {st.steered_indices}"
+                    )
+            n_modules = len(st.steered_indices)
+        else:
+            from gmlx.tune.session import _is_lora_wrapper
+
+            multiplier, export_scale = _resolved_lora_multiplier(cfg)
+            n_modules = sum(
+                1
+                for _k, m in model.named_modules()
+                if _is_lora_wrapper(m) and getattr(m, "_has_rl", True)
+            )
 
     export_keys = (
         None if (cfg.init_adapter is not None or cfg.expert_lora) else cfg.keys
     )
-    if base_arch and base_names is not None:
+    if base_arch and base_names is not None and cfg.adapter_type != "cvec":
         from gmlx.load.adapter import refusal_summary
 
         refused = adapter_refusals(
@@ -2065,25 +2150,33 @@ def train_rl_model(
         memory_plan = sess.memory_plan
 
     if out_path is not None and base_arch is not None and steps_done > 0:
-        n_saved = save_trained_adapter(
-            model,
-            model_config,
-            base_arch=base_arch,
-            out_path=out_path,
-            scale=export_scale,
-            rank=(
-                None
-                if (
-                    cfg.init_adapter is not None
-                    or cfg.expert_lora
-                    or cfg.adapter_type != "lora"
-                )
-                else eff_rank
-            ),
-            keys=export_keys,
-            base_names=base_names,
-            export_delta_only=cfg.export_delta_only,
-        )
+        if cfg.adapter_type == "cvec":
+            n_saved = save_trained_cvec(
+                model,
+                base_arch=base_arch,
+                out_path=out_path,
+                config=model_config,
+            )
+        else:
+            n_saved = save_trained_adapter(
+                model,
+                model_config,
+                base_arch=base_arch,
+                out_path=out_path,
+                scale=export_scale,
+                rank=(
+                    None
+                    if (
+                        cfg.init_adapter is not None
+                        or cfg.expert_lora
+                        or cfg.adapter_type != "lora"
+                    )
+                    else eff_rank
+                ),
+                keys=export_keys,
+                base_names=base_names,
+                export_delta_only=cfg.export_delta_only,
+            )
         n_modules = n_saved
     elif out_path is not None and steps_done == 0:
         n_modules = 0
@@ -2110,7 +2203,7 @@ def train_rl(
     should_stop: Callable[[], bool] | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> tuple[str, int]:
-    """Load a resident GGUF model, run RLVR or DPO/SimPO, and export a GGUF LoRA adapter."""
+    """Load a resident GGUF model, run RLVR or DPO/SimPO, and export a GGUF adapter or control vector."""
     cfg = config or RLConfig()
     if reward_fn is not None and cfg.reward_cmd is not None:
         raise ValueError("provide at most one of reward_fn and config.reward_cmd")
@@ -2140,7 +2233,23 @@ def train_rl(
         raise ValueError(res_err)
     _check_adapter_out_paths(out_path, base_path=resolved, init_adapter=cfg.init_adapter)
 
-    base_arch = preflight(resolved, hf_source=cfg.hf_source).arch
+    pf = preflight(resolved, hf_source=cfg.hf_source)
+    base_arch = pf.arch
+    if cfg.adapter_type == "cvec":
+        from gmlx.load.cvec import cvec_arch_refusal, parse_layer_spec
+        from gmlx.load.gguf_meta import read_int
+        from gmlx.load.headerscan import scan_gguf
+
+        why = cvec_arch_refusal(base_arch, training=True)
+        if why is not None:
+            raise ValueError(why)
+        if cfg.cvec_layers is not None:
+            header_path = pf.shards[0] if getattr(pf, "shards", None) else resolved
+            kv = scan_gguf(header_path, include_tensors=False).kv
+            blocks = read_int(kv, f"{base_arch}.block_count")
+            nextn = read_int(kv, f"{base_arch}.nextn_predict_layers") or 0
+            if blocks is not None:
+                parse_layer_spec(cfg.cvec_layers, blocks - nextn)
     ident = model_file_identity(resolved, base_arch=base_arch)
     if cfg.resume and ckpt_path is not None:
         rollout_bs = (
