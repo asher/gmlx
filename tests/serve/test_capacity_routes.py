@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import importlib
 from types import SimpleNamespace
 
@@ -126,8 +127,7 @@ def test_concurrency_stats_without_pool(monkeypatch):
 
 # readiness
 def _ready_env(monkeypatch, band="green", in_flight=0, width=4, waiting=0):
-    import gmlx.serve.governor as gov
-    monkeypatch.setattr(gov, "governor_stats", lambda: {"band": band})
+    monkeypatch.setattr(_mem_policy, "governor_stats", lambda: {"band": band})
     monkeypatch.setattr(qc, "concurrency_stats", lambda: {
         "decode_batch": width, "queue_cap": 2 * width,
         "in_flight": in_flight, "waiting": waiting})
@@ -166,11 +166,10 @@ def test_readiness_busy_at_width(monkeypatch):
 
 
 def test_readiness_probe_failure_reads_ready(monkeypatch):
-    import gmlx.serve.governor as gov
 
     def _boom():
         raise RuntimeError("no governor")
-    monkeypatch.setattr(gov, "governor_stats", _boom)
+    monkeypatch.setattr(_mem_policy, "governor_stats", _boom)
     assert cr.readiness() == (True, "ok", 0)
 
 

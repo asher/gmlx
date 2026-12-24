@@ -1201,7 +1201,7 @@ def test_zero_budget_enforces_cluster_reserve_on_eviction_and_snapshot_booking(m
     # head_room in the refusal message.
     from types import SimpleNamespace
 
-    from gmlx.cluster import memory as cm
+    from gmlx.memory import reclaim as cm
     from gmlx.gen import prefill_decay as pd
     from gmlx.serve import capacity as cap_mod
     from gmlx.stream import table_hold as th

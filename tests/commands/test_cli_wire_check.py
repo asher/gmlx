@@ -6,6 +6,7 @@ scripted."""
 
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import sys
 from types import SimpleNamespace
 
@@ -29,13 +30,12 @@ def _box(box, *, unwired):
 
 @pytest.fixture(autouse=True)
 def _fresh_table_latch(monkeypatch):
-    import gmlx.serve.capacity as cap
 
     monkeypatch.setattr(ts, "_FOR_MEMORY", set())
     monkeypatch.setattr(ts, "_GUARDED", {})
     monkeypatch.setattr(ts, "_HOLD_ALLOWED", set())
     # A short check settles on scripted counters without a wait.
-    monkeypatch.setattr(cap, "_SETTLE_STEP_S", 0)
+    monkeypatch.setattr(_mem_policy, "_SETTLE_STEP_S", 0)
 
 
 @pytest.fixture
@@ -125,7 +125,6 @@ def test_a_run_started_as_the_last_one_exits_keeps_its_experts(
         header, monkeypatch):
     # The same set and box, read while the run before it exits: its pages
     # unwire over a few seconds, to 105 GiB not wired.
-    import gmlx.serve.capacity as cap
 
     path = header(82.5e9, experts=77.0e9, budget_bytes=int(108.2e9),
                   room=8.1 * GiB)
@@ -136,7 +135,7 @@ def test_a_run_started_as_the_last_one_exits_keeps_its_experts(
         _box(box, unwired=105 * GiB)
         return sample()
 
-    monkeypatch.setattr(cap, "_settle_unwired", settle)
+    monkeypatch.setattr(_mem_policy, "_settle_unwired", settle)
     args = _args(path)
     cli.preload_wire_check(args, depth=4096)
     assert not args.stream_experts
@@ -152,7 +151,6 @@ def test_a_run_started_as_the_last_one_exits_keeps_what_fits(
     # budget the drafter fits beside the experts. Under 85 GB only the
     # experts do, and at 85 GiB not wired they did not yet.
     import gmlx.load.discovery as discovery
-    import gmlx.serve.capacity as cap
 
     monkeypatch.setattr(cli, "_has_native_mtp_head", lambda p: True)
     monkeypatch.setattr(cli, "_sibling_drafter", lambda p: None)
@@ -166,7 +164,7 @@ def test_a_run_started_as_the_last_one_exits_keeps_what_fits(
         _box(box, unwired=105 * GiB)
         return sample()
 
-    monkeypatch.setattr(cap, "_settle_unwired", settle)
+    monkeypatch.setattr(_mem_policy, "_settle_unwired", settle)
     args = _args(path)
     cli.preload_wire_check(args, depth=4096)
     assert not args.stream_experts
@@ -206,7 +204,6 @@ def test_a_run_whose_tables_must_go_to_the_file_settles_too(
         header, monkeypatch):
     # A 100 GB set over its 85 GB budget, which its 20 GB of tables read
     # from the file bring under, read while the run before it exits.
-    import gmlx.serve.capacity as cap
 
     path = header(100e9, experts=77.0e9, tables=20e9, budget_bytes=int(85e9),
                   room=8.1 * GiB)
@@ -217,7 +214,7 @@ def test_a_run_whose_tables_must_go_to_the_file_settles_too(
         _box(box, unwired=105 * GiB)
         return sample()
 
-    monkeypatch.setattr(cap, "_settle_unwired", settle)
+    monkeypatch.setattr(_mem_policy, "_settle_unwired", settle)
     args = _args(path)
     cli.preload_wire_check(args, depth=4096)
     assert not args.stream_experts
@@ -239,7 +236,7 @@ def test_a_run_short_of_its_held_table_waits_no_settle_for_it(
     monkeypatch.setattr(cap, "table_pages_cached", lambda p: True)
     _box(host_box.mac(128)[0], unwired=60e9)
     settles: list = []
-    monkeypatch.setattr(cap, "_settle_unwired",
+    monkeypatch.setattr(_mem_policy, "_settle_unwired",
                         lambda sample, free, need: settles.append(need)
                         or free)
     args = _args(path)

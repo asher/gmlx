@@ -5,6 +5,7 @@ gated test at the end reads the real decoder's tokenizer."""
 
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import importlib
 import importlib.util
 import os
@@ -930,7 +931,6 @@ def test_a_request_does_not_count_its_own_cached_clip(monkeypatch):
 
 def test_the_row_cache_yields_to_a_request_that_does_not_fit(monkeypatch):
     from gmlx._vendor.mlx_vlm.server.generation import PromptTooLongError
-    from gmlx.serve import mem_preflight
     from gmlx.serve.patches import native_audio
 
     monkeypatch.setattr(native_audio, "_CACHES", {})
@@ -942,7 +942,7 @@ def test_the_row_cache_yields_to_a_request_that_does_not_fit(monkeypatch):
         if held_bytes > room["left"]:
             raise PromptTooLongError("no room")
 
-    monkeypatch.setattr(mem_preflight, "preflight_prompt_memory", preflight)
+    monkeypatch.setattr(_mem_policy, "preflight_prompt_memory", preflight)
     waves = [np.zeros(4, np.float32)]
     # d1 is the request's own clip: it stays (and is now the newest), the
     # oldest other entry goes.

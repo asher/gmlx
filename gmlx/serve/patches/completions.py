@@ -651,7 +651,8 @@ async def _scoring_completion(request, http_request, runtime, gen_mod,
 
     from gmlx import lora_rows
     from gmlx.gen import score_reader
-    from gmlx.serve import engine_jobs, job_route, mem_preflight
+    from gmlx.memory import policy as _mem_policy
+    from gmlx.serve import engine_jobs, job_route
 
     import gmlx.serve.bridge_vlm as serving
 
@@ -682,7 +683,7 @@ async def _scoring_completion(request, http_request, runtime, gen_mod,
         longest = max(len(row.ids) for row in prep.rows)
         if longest < 2:
             return [[] for _ in prep.rows]
-        mem_preflight.preflight_scoring(
+        _mem_policy.preflight_scoring(
             prep.rg, longest, score_reader.reader_for(prep.rg))
         scope = lora_rows.rows_scope(lora.scales)
         rows = [row.ids for row in prep.rows]

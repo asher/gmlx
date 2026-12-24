@@ -30,11 +30,8 @@ Knobs:
 from __future__ import annotations
 
 import logging
-import os
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from gmlx.upstream.patching import link, wrapped_with
 
 _log = logging.getLogger(__name__)
 
@@ -644,301 +641,57 @@ def prompt_kv_bytes(costs, tokens: int) -> float:
     return sum(bpt * span_tokens(w, tokens) for w, bpt in costs)
 
 
+
+from gmlx.memory import policy as _mem_policy  # noqa: E402
+
+
 def available_drained_bytes():
-    """Governed ceiling minus zero-copy weights, minus a streaming model's
-    decode arena: all the room a lone request could hold with the batch
-    drained (no admission reserve subtracted). None when the device cannot
-    be read."""
-    from gmlx.cluster.memory import idle_segment_owner_keys
-    from gmlx.gen.prefill_decay import untracked_weight_bytes_excluding
-    from gmlx.stream.installs import live_arena_bytes
-    from .capacity import cap_applies, ceiling_bytes, wired_cap_bytes, working_set_bytes
-
-    untracked = untracked_weight_bytes_excluding(idle_segment_owner_keys())
-    if cap_applies():
-        cap = wired_cap_bytes()
-        if cap is None:
-            return None
-        return cap - untracked - live_arena_bytes()
-    ws = working_set_bytes()
-    if ws is None:
-        return None
-    return ceiling_bytes(ws) - untracked - live_arena_bytes()
+    return _mem_policy.available_drained_bytes()
 
 
-def _measured_kv_bytes(rg, prompt_tokens: int) -> float | None:
-    """KV bytes predicted from this model's measured per-cache rates, or
-    None when no batch walk has measured rates yet."""
-    model = getattr(rg, "model", None)
-    rates = getattr(model, "_kq_admit_kv_rates", None) if model is not None else None
-    if not rates:
-        return None
-    try:
-        from .memory import _priced_rate, _span
-
-        return float(sum(_priced_rate(k) * _span(k, prompt_tokens)
-                         for k in rates.values()))
-    except Exception:
-        return None
+def _measured_kv_bytes(*a, **k):
+    return _mem_policy._measured_kv_bytes(*a, **k)
 
 
-def _need_bytes(model, costs, prompt_tokens: int, gen_tokens: int = 0,
-                *, rg=None):
-    """Prompt KV bytes alone for up-front refusal: the lower of the
-    computed cost and what this model has measured (when available). No
-    prefill estimate or output budget is added up front."""
-    del model, gen_tokens
-    kv = prompt_kv_bytes(costs, prompt_tokens)
-    measured = _measured_kv_bytes(rg, prompt_tokens) if rg is not None else None
-    if measured is not None and measured > 0:
-        return min(kv, measured)
-    return kv
+def _need_bytes(*a, **k):
+    return _mem_policy._need_bytes(*a, **k)
 
 
-def _audio_cost(model, audio) -> tuple[int, int] | None:
-    """``(audio tokens, encoder bytes)`` of ``audio`` from the model's
-    ``audio_preflight`` hook, ``(0, 0)`` without audio, None for audio a
-    model without the hook takes (the check skips it)."""
-    if not audio:
-        return 0, 0
-    hook: Callable[[list], tuple[int, int]] | None = getattr(
-        model, "audio_preflight", None)
-    # Clips the route has not decoded yet (the route that decodes them
-    # runs the check itself).
-    import numpy as np
-    if not callable(hook) or not all(isinstance(c, np.ndarray) for c in audio):
-        return None
-    return hook(audio)
+def _audio_cost(*a, **k):
+    return _mem_policy._audio_cost(*a, **k)
 
 
-def _token_ids(prompt) -> list | None:
-    """``prompt`` when it is a list of token ids, else None."""
-    if isinstance(prompt, list) and all(
-            isinstance(t, int) and not isinstance(t, bool) for t in prompt):
-        return prompt
-    return None
+def _token_ids(*a, **k):
+    return _mem_policy._token_ids(*a, **k)
 
 
-def preflight_prompt_memory(rg, prompt, images=None, audio=None,
-                            videos=None, args=None, held_bytes: int = 0) -> None:
-    """Raise MemoryPreflightError when the prompt cannot fit. Best
-    effort: any probe failure admits. Audio counts only on a model that
-    prices it (``audio_preflight``); ``held_bytes`` is memory other
-    requests hold outside the KV cache."""
-    try:
-        if os.environ.get("GMLX_PREFLIGHT_MEM", "1") == "0":
-            return
-        if images or videos:
-            return
-        model = getattr(rg, "model", None)
-        ids = _token_ids(prompt)
-        if model is None or not (isinstance(prompt, str) or ids is not None):
-            return
-        cost = _audio_cost(model, audio)
-        if cost is None:
-            return
-        audio_tokens, extra = cost
-        if _check_request_fit(rg, model, prompt, audio_tokens, extra,
-                              held_bytes, args):
-            return
-        costs = _policy_costs(rg, model)
-        if not costs:
-            return
-        avail = available_drained_bytes()
-        if avail is None:
-            return
-        avail -= extra + held_bytes
-        # A text token is at least one character, so the character count
-        # bounds the token count; most requests never pay a tokenize.
-        bound = len(prompt) + audio_tokens
-        if _need_bytes(model, costs, bound, rg=rg) <= avail:
-            return
-        if ids is not None:
-            tokens = len(ids) + audio_tokens
-        elif audio:
-            tok = getattr(rg, "tokenizer", None)
-            tokens = len(tok.encode(prompt)) + audio_tokens
-        else:
-            from gmlx._vendor.mlx_vlm.server.generation import _count_prompt_tokens
-            tokens = _count_prompt_tokens(rg._preprocess_request(prompt))
-        if tokens <= 0:
-            return
-        need = _need_bytes(model, costs, tokens, rg=rg)
-        if need <= avail:
-            return
-        raise _preflight_error_cls()(
-            f"prompt is too long for the memory available: prompt KV needs an "
-            f"estimated {need / GB:.1f} GB, but only "
-            f"{max(0.0, avail) / GB:.1f} GB remains with the batch drained "
-            f"(prompt_tokens={tokens}). Reduce the prompt"
-            + (", its audio" if audio else "")
-            + ", or set GMLX_PREFLIGHT_MEM=0 to skip this check.")
-    except Exception as e:
-        from gmlx._vendor.mlx_vlm.server.generation import PromptTooLongError
-        if isinstance(e, PromptTooLongError):
-            raise
-        _log.warning("memory preflight failed; admitting", exc_info=True)
+def preflight_prompt_memory(*a, **k) -> None:
+    return _mem_policy.preflight_prompt_memory(*a, **k)
 
 
-def scoring_kv_costs(model):
-    """kv_layer_costs of a scoring job's cache: the model's own cache types
-    at full precision, priced uniform fp16 whatever the server's KV policy."""
-    from .kv_policy import _probe_stack
-
-    geometry = None
-    try:
-        geometry = stack_geometry(model, _probe_stack(model))
-    except Exception:
-        _log.debug("cache stack probe failed; pricing from the config",
-                   exc_info=True)
-    return kv_layer_costs(model, 2.0, geometry=geometry or None)
+def scoring_kv_costs(*a, **k):
+    return _mem_policy.scoring_kv_costs(*a, **k)
 
 
-def preflight_scoring(rg, tokens: int, reader=None) -> None:
-    """Raise MemoryPreflightError when a scoring job of ``tokens`` prompt
-    tokens cannot fit with the batch drained: its fp16 cache plus the
-    transient of ``score_reader.price_bytes``. Any probe failure admits."""
-    from gmlx.gen.score_reader import price_bytes
-
-    try:
-        if os.environ.get("GMLX_PREFLIGHT_MEM", "1") == "0":
-            return
-        model = getattr(rg, "model", None)
-        if model is None or tokens <= 0:
-            return
-        costs = scoring_kv_costs(model)
-        transient = price_bytes(model, tokens, reader)
-        avail = available_drained_bytes()
-        if not costs or transient is None or avail is None:
-            return
-        need = prompt_kv_bytes(costs, tokens) + transient
-        if need <= avail:
-            return
-        raise _preflight_error_cls()(
-            f"prompt is too long for the memory available: scoring it needs "
-            f"an estimated {need / GB:.1f} GB of KV and transient, but only "
-            f"{avail / GB:.1f} GB remains with the batch drained "
-            f"(prompt_tokens={tokens}). Reduce the prompt, or set "
-            f"GMLX_PREFLIGHT_MEM=0 to skip this check.")
-    except Exception as e:
-        from gmlx._vendor.mlx_vlm.server.generation import PromptTooLongError
-        if isinstance(e, PromptTooLongError):
-            raise
-        _log.warning("scoring memory preflight failed; admitting", exc_info=True)
+def preflight_scoring(*a, **k) -> None:
+    return _mem_policy.preflight_scoring(*a, **k)
 
 
-def preflight_decision(rg, lengths, *, media_peak: int = 0,
-                       media_held: int = 0, cap: int = 64):
-    """The row cap of a d1 decision's batches: a function of a batch's
-    longest prompt that gives the most rows whose forward fits with the
-    batch drained, beside the media features and at most ``cap``. Raises
-    MemoryPreflightError when the longest prompt does not fit alone, or a
-    tower pass does not fit. Without a memory probe, every batch holds
-    one row."""
-    from gmlx.models.lfm3.decision import price_bytes
-    from gmlx.systemone.d1 import text_of
-
-    one = lambda n: 1  # noqa: E731
-    if os.environ.get("GMLX_PREFLIGHT_MEM", "1") == "0" or not lengths:
-        return one
-    try:
-        args = text_of(rg.model).args
-        avail = available_drained_bytes()
-    except Exception:
-        _log.warning("decision memory preflight failed; one row a batch",
-                     exc_info=True)
-        return one
-    if avail is None:
-        return one
-    room = avail - media_held
-    embeds = media_peak > 0
-    longest = max(lengths)
-    need = max(price_bytes(args, 1, longest, embeds=embeds), media_peak)
-    if need > room:
-        raise _preflight_error_cls()(
-            f"this decision needs an estimated {need / GB:.2f} GB beside the "
-            f"model weights for a prompt of {longest:,} tokens, but only "
-            f"{max(room, 0) / GB:.2f} GB is left under this Mac's memory "
-            "ceiling. Shorten the state or send fewer media.")
-
-    def max_rows(n: int) -> int:
-        rows = 1
-        while rows < cap and price_bytes(args, rows + 1, n, embeds=embeds) <= room:
-            rows += 1
-        return rows
-
-    return max_rows
+def preflight_decision(*a, **k):
+    return _mem_policy.preflight_decision(*a, **k)
 
 
-def _check_request_fit(rg, model, prompt, audio_tokens: int,
-                       encode_bytes: int, others: int, args) -> bool:
-    """Up-front refusal checks prompt KV alone against drained room
-    (``preflight_prompt_memory``), never a prefill chunk estimate or
-    output budget."""
-    del rg, model, prompt, audio_tokens, encode_bytes, others, args
-    return False
+def _check_request_fit(*a, **k) -> bool:
+    return _mem_policy._check_request_fit(*a, **k)
 
 
-def _pinned_max_tokens(args):
-    """The request's max_tokens, only when the client pinned it away
-    from the server default."""
-    mt = getattr(args, "max_tokens", None)
-    if not isinstance(mt, int) or mt <= 0:
-        return 0
-    try:
-        from gmlx._vendor.mlx_vlm.server.generation import get_server_max_tokens
-        if mt == get_server_max_tokens():
-            return 0
-    except Exception:
-        return 0
-    return mt
+def _pinned_max_tokens(*a, **k):
+    return _mem_policy._pinned_max_tokens(*a, **k)
 
 
-def _check_media(images, audio, videos) -> None:
-    """Refuse a media path or URL that reached the generation path, and
-    media past the limits of one request, with the rules of
-    :mod:`gmlx.serve.patches.media_gate`, before anything decodes. The
-    refusal is a PromptTooLongError, which the generation routes answer
-    with 400."""
-    from .patches.media_gate import MediaRefused, check_media_lists, route_refusal
-
-    try:
-        check_media_lists(images, audio, videos)
-    except MediaRefused as e:
-        raise route_refusal(e) from None
+def _check_media(*a, **k) -> None:
+    return _mem_policy._check_media(*a, **k)
 
 
 def install_memory_preflight() -> None:
-    """Run the memory preflight on both request entry points.
-
-    ``validate_context_budget`` covers streaming routes before the SSE
-    stream opens; ``generate`` covers non-streaming handlers and the
-    gmlx completions route, which call it before any response starts.
-    Idempotent."""
-    from gmlx._vendor.mlx_vlm.server.generation import ResponseGenerator
-
-    if wrapped_with(ResponseGenerator.generate, _INSTALLED_FLAG):
-        return
-
-    _orig_generate = ResponseGenerator.generate
-    _orig_validate = ResponseGenerator.validate_context_budget
-
-    def _generate(self, prompt, images=None, audio=None, args=None,
-                  videos=None):
-        _check_media(images, audio, videos)
-        preflight_prompt_memory(self, prompt, images, audio, videos, args)
-        return _orig_generate(self, prompt, images=images, audio=audio,
-                              args=args, videos=videos)
-
-    def _validate(self, prompt, images=None, audio=None, args=None,
-                  videos=None):
-        _check_media(images, audio, videos)
-        _orig_validate(self, prompt, images=images, audio=audio,
-                       args=args, videos=videos)
-        preflight_prompt_memory(self, prompt, images, audio, videos, args)
-
-    _generate.__dict__[_INSTALLED_FLAG] = True
-    _validate.__dict__[_INSTALLED_FLAG] = True
-    ResponseGenerator.generate = link(_generate, _orig_generate)
-    ResponseGenerator.validate_context_budget = link(_validate, _orig_validate)
-    _log.info("memory preflight installed")
+    return _mem_policy.install_memory_preflight()

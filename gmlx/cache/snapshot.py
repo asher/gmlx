@@ -394,6 +394,40 @@ def side_index_bytes(manager: Any) -> tuple[int, int]:
     )
 
 
+def evict_side_index_bytes(manager: Any, what: str, want: int) -> int:
+    """Evict coldest entries from ``manager``'s anchor or sidecar side index."""
+    if what in ("anchor", "anchors"):
+        attr = "_kq_anchor_cache"
+        is_anchor = True
+    elif what in ("sidecar", "sidecars"):
+        attr = "_kq_sidecar_cache"
+        is_anchor = False
+    else:
+        raise ValueError(f"unknown side index {what!r}")
+    want = int(want)
+    if manager is None or want <= 0:
+        return 0
+    lock = getattr(manager, "lock", None)
+    freed = 0
+
+    def _evict() -> int:
+        idx = getattr(manager, attr, None)
+        if not idx:
+            return 0
+        got = 0
+        while idx and got < want:
+            _k, v = idx.popitem(last=False)
+            got += int(v[1]) if is_anchor else _sidecar_nbytes(v)
+        return got
+
+    if lock is not None:
+        with lock:
+            freed = _evict()
+    else:
+        freed = _evict()
+    return freed
+
+
 def drafter_sidecar_store(
     manager: Any,
     drafter: Any,

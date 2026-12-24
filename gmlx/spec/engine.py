@@ -72,7 +72,7 @@ def _get_spec_prefix_cache(model):
     cache = getattr(model, "_spec_prefix_cache", None)
     if cache is None:
         from gmlx.cache.prefix_cache import SpecPrefixCache
-        from gmlx.serve.governor import register_spec_prefix
+        from gmlx.memory.reclaim import register_spec_prefix
         max_entries = env_int("GMLX_SPEC_APC_ENTRIES", 4)
         budget_mb = env_int("GMLX_SPEC_APC_BUDGET_MB", 8192)
         cache = SpecPrefixCache(max_entries=max_entries, max_bytes=budget_mb << 20)

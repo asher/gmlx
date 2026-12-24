@@ -683,8 +683,7 @@ def run_upsampler(path: str, family, prompt: str, log,
     from gmlx.image.upsample import (UpsampleError, chat_request, reply_lead,
                                      system_prompt, upsample)
     from gmlx.load.loader import load_model
-    from gmlx.serve.capacity import working_set_bytes
-    from gmlx.serve.memory import resolve_cache_limit
+    from gmlx.memory.ceiling import resolve_cache_limit, working_set_bytes
     from gmlx.tui.reasoning import map_thinking_controls
 
     from .tool_preflight import check_or_exit

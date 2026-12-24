@@ -508,6 +508,7 @@ _CENSUSED = (
     "gmlx.serve.patches.native_audio",
     "gmlx.serve.patches.chat_behavior",
     "gmlx.memory.limits",
+    "gmlx.memory.policy",
     "gmlx.serve.patches.context_copy",
     "gmlx.serve.patches.media_gate",
     "gmlx.serve.patches.messages_route",

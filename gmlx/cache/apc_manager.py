@@ -791,9 +791,9 @@ class GmlxAPCManager(_apc.APCManager):
         stops storing rather than wiring the box past it. MLX's cache is
         cleared first when a take of peer bytes landed since the last
         clear, as its buffers may read as wired."""
-        from gmlx.cluster import memory as cluster_memory
-        from gmlx.serve.governor import armed_kernel_floor_bytes
-        from gmlx.serve.kernel_vm import unwired_bytes
+        from gmlx.memory import reclaim as cluster_memory
+        from gmlx.memory.kernel import unwired_bytes
+        from gmlx.memory.policy import armed_kernel_floor_bytes
 
         floor = armed_kernel_floor_bytes()
         if floor <= 0:

@@ -203,10 +203,10 @@ class _Teardown:
         # reclaim them before the next model sizes its own arena.
         _decode_feeder = getattr(owner, "_kq_decode_feeder", None)
         if _decode_feeder is not None:
-            from .governor import unregister_arena
+            from gmlx.memory.reclaim import unregister_arena
 
             unregister_arena(_decode_feeder)
-        from .governor import unregister_apc, unregister_spec_prefix_of
+        from gmlx.memory.reclaim import unregister_apc, unregister_spec_prefix_of
 
         unregister_spec_prefix_of(entry.model_cache.get("model"))
         if entry.apc_manager is not None:
@@ -293,7 +293,7 @@ class _Teardown:
         gc.collect()
         # A generator of this model the collection found unclosed marked
         # its throttle; nothing of this model ticks again to drop it.
-        from .governor import drop_gone_throttles
+        from gmlx.memory.policy import drop_gone_throttles
 
         drop_gone_throttles()
 

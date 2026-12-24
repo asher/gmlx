@@ -6,6 +6,7 @@ A tiny Z-Image pipeline is the pool's image entry; the other models are
 stand-ins with a footprint and no weights."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import asyncio
 import contextlib
 import json
@@ -47,9 +48,8 @@ class _Pool(_ResidencyPool):
 def _pool(monkeypatch, budget: int) -> _Pool:
     """A pool of ``budget`` bytes whose LoRA sheds are the server's own.
     Each byte past a booking is recorded in ``pool.overruns``."""
-    from gmlx.serve import capacity as cap
 
-    monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
     monkeypatch.setattr(residency_workers, "_holds_image_worker", lambda: True)
     monkeypatch.setattr(residency_workers, "_holds_video_worker", lambda: True)

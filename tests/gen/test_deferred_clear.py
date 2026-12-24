@@ -4,6 +4,8 @@ from __future__ import annotations
 import mlx.core as mx
 import pytest
 
+import gmlx.memory.ceiling as mem_ceiling
+import gmlx.memory.policy as mem_policy
 import gmlx.serve.capacity as capacity
 from gmlx.gen import deferred_clear
 
@@ -12,7 +14,7 @@ from gmlx.gen import deferred_clear
 def calls(monkeypatch):
     seen = []
     monkeypatch.setattr(mx, "clear_cache", lambda: seen.append("clear"))
-    monkeypatch.setattr(capacity, "note_own_before_clear",
+    monkeypatch.setattr(mem_ceiling, "note_own_before_clear",
                         lambda: seen.append("book"))
     monkeypatch.setattr(deferred_clear, "_pending", False)
     return seen
@@ -106,9 +108,7 @@ def test_can_defer_honors_governor_unwired_and_working_set_ceilings(
     unwired RAM sits well above reserve while zero-copy weights push own
     wired bytes past the working-set ceiling."""
     import gmlx.device as device
-    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.memory.kernel as mem_kernel
-    import gmlx.serve.governor as governor
 
     GB = 1 << 30
     mem_size = 512 * GB
@@ -121,7 +121,7 @@ def test_can_defer_honors_governor_unwired_and_working_set_ceilings(
         "untracked": 100 * GB,
     }
     monkeypatch.setattr(deferred_clear, "_ENABLED", True)
-    monkeypatch.setattr(governor, "_STATS", state)
+    monkeypatch.setattr(mem_policy, "_STATS", state)
     monkeypatch.setattr(device, "metal_value", lambda _k: mem_size)
     budget = mem_ceiling.ceiling_bytes(float(ws))
     monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: float(budget))

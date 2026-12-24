@@ -9,6 +9,7 @@ is tested beside the model (tests/models/test_nemotron_transcribe_input.py).
 
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import asyncio
 import base64
 import importlib
@@ -26,7 +27,6 @@ import numpy as np  # noqa: E402
 from transformers.utils.chat_template_utils import render_jinja_template  # noqa: E402
 
 from gmlx.models.nemotron_h.transcribe_model import EncodedClip  # noqa: E402
-from gmlx.serve import mem_preflight  # noqa: E402
 from gmlx.serve.engine_jobs import JobCancelled  # noqa: E402
 from gmlx.serve.patches import _common as sp_common  # noqa: E402
 from gmlx.serve.patches import native_audio  # noqa: E402
@@ -127,7 +127,7 @@ def native(monkeypatch):
         if isinstance(state.fail, _GEN.PromptTooLongError):
             raise state.fail
 
-    monkeypatch.setattr(mem_preflight, "preflight_prompt_memory", preflight)
+    monkeypatch.setattr(_mem_policy, "preflight_prompt_memory", preflight)
 
     def encode(rg_, model_, waves, stop, timeout_s, **kw):
         state.events.append("encode")

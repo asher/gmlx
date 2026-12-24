@@ -71,8 +71,8 @@ def prefill_plan(model, *, V: int, cap_gb: float = 4.0, floor: bool = False,
     plan["streaming"] = streaming
     base = _resolve_prefill_step(model, requested_trunk)[0] or 2048
     plan["trunk_base"] = int(base)
-    from gmlx.cluster.memory import bound as cluster_bound
-    from gmlx.cluster.memory import split_of as cluster_split_of
+    from gmlx.memory.reclaim import bound as cluster_bound
+    from gmlx.memory.reclaim import split_of as cluster_split_of
 
     mx.clear_cache()
     with cluster_bound(cluster_split_of(model)):

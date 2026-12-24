@@ -4249,7 +4249,7 @@ def _hold_store(model, prompt_cache, generated, retire, drafter,
         avail = available_bytes()
         if avail is None or nbytes + _held_bytes() > _HOLD_SHARE * avail:
             return False
-        from gmlx.serve.governor import register_cache
+        from gmlx.memory.reclaim import register_cache
 
         register_cache("spec_held_store", _held_bytes, _drop_held_stores)
     except Exception:  # noqa: BLE001

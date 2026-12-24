@@ -519,10 +519,11 @@ def test_the_request_preflight_checks_prompt_kv_only(monkeypatch, shipped, calls
 def test_admission_prices_the_rows_that_join(monkeypatch, calls):
     """An idle engine has no cache, so admission prices the candidates'
     rows through the declaration."""
+    import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.memory as sm
 
     monkeypatch.setattr(pd, "cpu_default_device", lambda: False)
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: 10e9)
     monkeypatch.setenv("GMLX_ADMIT_RESERVE_GB", "2")
     gen = _idle_gen(_stub(LFM3_CFG), [(None, 2048.0)])
     pending = [(uid, [0] * 3000, 200, {}, None, None) for uid in (1, 2, 3)]
@@ -652,7 +653,9 @@ def test_boot_table_contexts_pass_preflight_and_idle_admission(
     # gives it; an idle engine's headroom.
     drained = ws - weights - reserve
     idle = ws - weights
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: idle)
+    import gmlx.memory.ceiling as mem_ceiling
+
+    monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: idle)
     monkeypatch.setattr(device, "metal_value", lambda name: ws)
     for width in (1, 2):
         ctx = table["max_ctx"][width]
@@ -742,7 +745,9 @@ def test_boot_contexts_hold_on_the_loaded_pair(monkeypatch, omni, cls):
         pytest.skip(f"the files take {weights / 1e9:.2f} GB, which leaves "
                     f"no room on a {cls} GB Mac")
     idle = ws - weights
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: idle)
+    import gmlx.memory.ceiling as mem_ceiling
+
+    monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: idle)
     monkeypatch.setattr(device, "metal_value", lambda name: ws)
     try:
         for width in (1, 2):

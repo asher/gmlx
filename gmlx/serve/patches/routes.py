@@ -17,6 +17,7 @@ from starlette.concurrency import run_in_threadpool
 from .. import capacity as _capacity
 from ..subservice import service_display
 import gmlx.serve.bridge_vlm as serving
+from gmlx.memory import policy as _mem_policy
 from gmlx.upstream.patching import link, wrapped_with
 
 from ._common import (
@@ -628,7 +629,7 @@ def install_runtime_snapshot_enrichment() -> None:
         except Exception:
             _section_failed("freshness")
         try:
-            from ..governor import governor_stats
+            from gmlx.memory.metrics import governor_stats
 
             base["governor"] = governor_stats()
         except Exception:
@@ -1453,7 +1454,7 @@ def _load_deferral(exc: BaseException):
     the pooled resolver turned into its 503 (raised from it). None for any
     other failure."""
     for e in (exc, exc.__cause__):
-        if isinstance(e, _capacity.LoadDeferred):
+        if isinstance(e, _mem_policy.LoadDeferred):
             return e
     return None
 

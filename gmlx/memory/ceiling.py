@@ -851,7 +851,7 @@ def own_wired_bytes() -> float | None:
 
 
 def headroom_bytes(m: float | None = None) -> float | None:
-    """Estimated live free working set (PR 2a parity accounting)."""
+    """Estimated live free working set."""
     import mlx.core as mx
 
     try:
@@ -883,6 +883,6 @@ def headroom_bytes(m: float | None = None) -> float | None:
 
 def split_headroom_bytes(m: float | None = None) -> float | None:
     """Minimum of local headroom_bytes and any bound split followers' headroom."""
-    from gmlx.cluster.memory import floor as cluster_floor
+    from gmlx.memory.reclaim import floor as cluster_floor
 
     return cluster_floor(headroom_bytes() if m is None else headroom_bytes(m))

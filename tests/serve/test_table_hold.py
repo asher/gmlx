@@ -5,6 +5,8 @@ cache see main's numbers. A load or a cache that needs the room has the
 table dropped, on its holder's worker, before a model is evicted."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
+from gmlx.memory import reclaim as _mem_reclaim
 import os
 import queue
 import threading
@@ -282,12 +284,12 @@ def test_the_sizings_with_a_held_table_are_main_s(monkeypatch, tmp_path,
     monkeypatch.setattr(pd.mx, "get_active_memory", lambda: active["now"])
     monkeypatch.setattr(pd.mx, "get_cache_memory", lambda: 0)
     monkeypatch.setattr(apc, "_free_ram_bytes", lambda: free["now"])
-    monkeypatch.setattr(gov, "_ceiling_bytes", lambda ws, margin: 180 * GB)
+    monkeypatch.setattr(_mem_policy, "_ceiling_bytes", lambda ws, margin: 180 * GB)
     limits = []
     monkeypatch.setattr(gov.mx, "set_memory_limit",
                         lambda v: limits.append(v) or 0)
     monkeypatch.setattr(gov.mx, "set_cache_limit", lambda v: 0)
-    monkeypatch.setattr(gov, "_HOLDERS", [])
+    monkeypatch.setattr(_mem_policy, "_HOLDERS", [])
     headroom = type("Apc", (), {"_working_set_bytes": 200 * GB,
                                 "memory_max_bytes": 0,
                                 "memory_reserve_bytes": 0})()
@@ -407,7 +409,7 @@ def _gate(monkeypatch, free_gb, kernel=None):
     monkeypatch.setattr(mem_ceiling, "cap_applies", lambda: False)
     monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: 200 * GB)
     monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: 200 * GB)
-    monkeypatch.setattr(cap, "_kernel_gate", kernel or (lambda *a, **k: None))
+    monkeypatch.setattr(_mem_policy, "_kernel_gate", kernel or (lambda *a, **k: None))
 
 
 def test_a_load_into_the_held_table_s_room_drops_it_first(monkeypatch):
@@ -505,16 +507,15 @@ def test_a_load_beside_a_held_table_drops_it_before_the_memory_settles(
     # short of the load until the drop, and would not rise without it.
     # The drop comes first, and the gate after it passes at once.
     import gmlx.memory.kernel as mem_kernel
-    import gmlx.serve.governor as gov
 
     settles: list = []
-    monkeypatch.setattr(cap, "_settle_unwired",
+    monkeypatch.setattr(_mem_policy, "_settle_unwired",
                         lambda sample, free, need: settles.append(free)
                         or free)
-    monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 4 * GB)
+    monkeypatch.setattr(_mem_policy, "armed_kernel_floor_bytes", lambda: 4 * GB)
     monkeypatch.setattr(mem_kernel, "unwired_bytes",
                         lambda: (60 + 63 * (not th.reclaimable_bytes())) * GB)
-    _gate(monkeypatch, 150, cap._kernel_gate)
+    _gate(monkeypatch, 150, _mem_policy._kernel_gate)
     hy = _Worker(monkeypatch, TABLE, early=True)
     try:
         cap.preload_gate(80 * GB, "large")
@@ -528,13 +529,12 @@ def _rising_unwired(monkeypatch, gb):
     ``gb()`` gives a sample, and samples 10 ms apart. Returns the
     ``settle`` of each judgment."""
     import gmlx.memory.kernel as mem_kernel
-    import gmlx.serve.governor as gov
 
-    monkeypatch.setattr(cap, "_SETTLE_STEP_S", 0.01)
-    monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 4 * GB)
+    monkeypatch.setattr(_mem_policy, "_SETTLE_STEP_S", 0.01)
+    monkeypatch.setattr(_mem_policy, "armed_kernel_floor_bytes", lambda: 4 * GB)
     monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: gb() * GB)
     settles: list = []
-    real = cap._kernel_gate
+    real = _mem_policy._kernel_gate
 
     def kernel(*a, settle=True, **k):
         settles.append(settle)
@@ -652,7 +652,7 @@ def test_the_governor_asks_for_a_held_table_and_evicts_the_caches_as_main(
 
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
     events = []
-    monkeypatch.setattr(gov, "_REG", {"apc": (
+    monkeypatch.setattr(_mem_reclaim, "_REG", {"apc": (
         None, lambda f: events.append(("evict", f)) or 1.0)})
     q4 = _Stepper(monkeypatch, TABLE)
     try:
@@ -1594,7 +1594,7 @@ def test_a_tick_asks_for_a_held_table_where_the_memory_without_it_is_yellow(
     box = request.getfixturevalue("rig")
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
     free = {"bytes": 0.0}
-    monkeypatch.setattr(gov, "_headroom_and_ws", lambda margin: (
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda margin: (
         free["bytes"] + th.reclaimable_bytes() - margin * box["ws"],
         box["ws"]))
     gen = FakeGen(rows=2, rate=1e6)
@@ -1651,11 +1651,11 @@ def test_a_join_short_of_room_asks_for_the_held_table_and_evicts_nothing_yet(
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
     events = []
     short = {"bytes": 2e9}
-    monkeypatch.setattr(gov, "shortfall_eviction_due",
+    monkeypatch.setattr(_mem_policy, "shortfall_eviction_due",
                         lambda gen, uids=(): True)
-    monkeypatch.setattr(gov, "_admission_shortfall",
+    monkeypatch.setattr(_mem_policy, "_admission_shortfall",
                         lambda gen, st, projected: short["bytes"])
-    monkeypatch.setattr(gov, "_shortfall_spec", lambda gen: None)
+    monkeypatch.setattr(_mem_policy, "_shortfall_spec", lambda gen: None)
     monkeypatch.setattr(gov.mx, "clear_cache", lambda: None)
 
     def evict(n):
@@ -1689,12 +1689,11 @@ def test_a_join_on_another_model_into_the_table_s_room_waits_for_its_step(
     # on. It declines again while Qwen4's step runs, and admits the join
     # at the tick after that step dropped the table.
     import gmlx.serve.admit_gate as ag
-    import gmlx.serve.memory as sm
     from test_admit_gate import FakeGen as AdmitGen
 
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
     free = {"bytes": 10 * GB}
-    monkeypatch.setattr(sm, "project_admission", lambda gen, cands: (
+    monkeypatch.setattr(_mem_policy, "project_admission", lambda gen, cands: (
         40 * GB, free["bytes"] + th.reclaimable_bytes(), "kv"))
     monkeypatch.setattr(ag, "_evict_shortfall", lambda *a: False)
     q4 = _Stepper(monkeypatch, TABLE, early=True, on_drop=lambda: (
@@ -1721,16 +1720,15 @@ def _join_beside(monkeypatch, free, projected, pool=0):
     import types
 
     import gmlx.serve.governor as gov
-    import gmlx.serve.memory as sm
 
-    monkeypatch.setattr(sm, "project_admission", lambda gen, cands: (
+    monkeypatch.setattr(_mem_policy, "project_admission", lambda gen, cands: (
         projected, free["b"] + th.reclaimable_bytes(), "kv"))
-    monkeypatch.setattr(gov, "shortfall_eviction_due",
+    monkeypatch.setattr(_mem_policy, "shortfall_eviction_due",
                         lambda gen, uids=(): True)
-    monkeypatch.setattr(gov, "_headroom_and_ws", lambda margin: (
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda margin: (
         free["b"] + th.reclaimable_bytes(), 120e9))
-    monkeypatch.setattr(gov, "_demand_bytes", lambda gen, st: (0.0, 0.0))
-    monkeypatch.setattr(gov, "_shortfall_spec", lambda gen: None)
+    monkeypatch.setattr(_mem_policy, "_demand_bytes", lambda gen, st: (0.0, 0.0))
+    monkeypatch.setattr(_mem_policy, "_shortfall_spec", lambda gen: None)
     monkeypatch.setattr(gov.mx, "clear_cache", lambda: None)
     evicted: list = []
 
@@ -1742,7 +1740,7 @@ def _join_beside(monkeypatch, free, projected, pool=0):
 
     mgr = types.SimpleNamespace(
         reclaimable_bytes=lambda: pool - sum(evicted), evict_bytes=evict)
-    monkeypatch.setattr(gov, "_shortfall_pool", lambda gen: mgr)
+    monkeypatch.setattr(_mem_policy, "_shortfall_pool", lambda gen: mgr)
     return evicted
 
 
@@ -1803,11 +1801,11 @@ def test_a_join_the_pool_covers_beside_a_drop_a_load_asked_for_is_admitted(
 
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
     short = {"b": 2e9}
-    monkeypatch.setattr(gov, "shortfall_eviction_due",
+    monkeypatch.setattr(_mem_policy, "shortfall_eviction_due",
                         lambda gen, uids=(): True)
-    monkeypatch.setattr(gov, "_admission_shortfall",
+    monkeypatch.setattr(_mem_policy, "_admission_shortfall",
                         lambda gen, st, projected: short["b"])
-    monkeypatch.setattr(gov, "_shortfall_spec", lambda gen: None)
+    monkeypatch.setattr(_mem_policy, "_shortfall_spec", lambda gen: None)
     monkeypatch.setattr(gov.mx, "clear_cache", lambda: None)
     evicted: list = []
 
@@ -1846,10 +1844,9 @@ def test_a_join_beside_a_drop_a_load_asked_for_takes_the_pool_now(
     import gmlx.serve.governor as gov
     from test_admit_gate import FakeGen as AdmitGen
 
-    import gmlx.serve.memory as sm
 
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
-    monkeypatch.setattr(sm, "admission_slack_bytes", lambda gen, n: GB / 2)
+    monkeypatch.setattr(_mem_policy, "admission_slack_bytes", lambda gen, n: GB / 2)
     free = {"b": 10 * GB}
     evicted = _join_beside(monkeypatch, free, 12 * GB, pool=10 * GB)
     hy = _Paced(monkeypatch, 63 * GB, free)
@@ -1909,7 +1906,7 @@ def _red_beside(box, monkeypatch, held):
     monkeypatch.setattr(tg, "_row_failed_callbacks",
                         [lambda uid, info: failed.append(uid)])
     free = {"bytes": 100e9 - held}
-    monkeypatch.setattr(gov, "_headroom_and_ws", lambda margin: (
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda margin: (
         free["bytes"] + th.reclaimable_bytes() - margin * box["ws"],
         box["ws"]))
     q4 = _Stepper(monkeypatch, held) if held else None
@@ -1973,7 +1970,7 @@ def _orange_beside(box, monkeypatch, step_between, asked_by=None,
                         [lambda uid, info: failed.append(uid)])
     held = 10e9
     free = {"b": free_b}
-    monkeypatch.setattr(gov, "_headroom_and_ws", lambda margin: (
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda margin: (
         free["b"] + th.reclaimable_bytes() - margin * box["ws"], box["ws"]))
     in_drop, gone = threading.Event(), threading.Event()
     leave = th._leave
@@ -2751,14 +2748,13 @@ def test_on_its_own_worker_a_join_into_the_table_s_room_drops_it_first(
     # A join of 20 GB beside 10 GB free and a 63 GB table is admitted
     # once the table is dropped; one of 5 GB leaves it.
     import gmlx.serve.admit_gate as ag
-    import gmlx.serve.memory as sm
     from test_admit_gate import FakeGen as AdmitGen
 
     drops: list = []
     model = _own(monkeypatch, TABLE, drops)  # noqa: F841
     monkeypatch.setattr(ag, "_evict_shortfall", lambda *a: False)
     for join, dropped in ((5 * GB, []), (20 * GB, [threading.get_ident()])):
-        monkeypatch.setattr(sm, "project_admission", lambda gen, cands: (
+        monkeypatch.setattr(_mem_policy, "project_admission", lambda gen, cands: (
             join, 10 * GB + th.reclaimable_bytes(), "kv"))
         assert ag._should_decline(AdmitGen(rows=1)) is False
         assert drops == dropped, join
@@ -3711,7 +3707,7 @@ def test_a_tick_whose_table_drop_did_not_run_reads_the_band_as_main(
     late = [0.0]
     monkeypatch.setattr(th, "time", types.SimpleNamespace(
         monotonic=lambda: time.monotonic() + late[0]))
-    monkeypatch.setattr(gov, "_headroom_and_ws", lambda margin: (
+    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda margin: (
         box["head"] + th.reclaimable_bytes() - margin * box["ws"],
         box["ws"]))
 
@@ -3818,11 +3814,10 @@ def test_a_join_whose_table_drop_did_not_run_is_not_admitted(monkeypatch):
     # before the ask counts the table still in memory, and a 40 GB join
     # waits.
     import gmlx.serve.admit_gate as ag
-    import gmlx.serve.memory as sm
     from test_admit_gate import FakeGen as AdmitGen
 
     monkeypatch.setattr(th, "_WAIT_S", 0.3)
-    monkeypatch.setattr(sm, "project_admission", lambda gen, cands: (
+    monkeypatch.setattr(_mem_policy, "project_admission", lambda gen, cands: (
         40 * GB, 10 * GB + th.reclaimable_bytes(), "kv"))
     monkeypatch.setattr(ag, "_evict_shortfall", lambda *a: (
         th.reclaim_held_tables(th.reclaimable_bytes(), wait=False),
@@ -3878,7 +3873,6 @@ def test_a_join_counts_a_table_whose_first_step_falls_in_its_projection(
     # join: the headroom counts its 63 GB table as room beside 10 GB free.
     # The drop does not run, and a 40 GB join waits.
     import gmlx.serve.admit_gate as ag
-    import gmlx.serve.memory as sm
     from test_admit_gate import FakeGen as AdmitGen
 
     monkeypatch.setattr(th, "_WAIT_S", 0.3)
@@ -3903,7 +3897,7 @@ def test_a_join_counts_a_table_whose_first_step_falls_in_its_projection(
         assert stepped.wait(5)
         return 40 * GB, 10 * GB + th.reclaimable_bytes(), "kv"
 
-    monkeypatch.setattr(sm, "project_admission", project)
+    monkeypatch.setattr(_mem_policy, "project_admission", project)
     monkeypatch.setattr(ag, "_evict_shortfall", lambda *a: False)
     try:
         assert ag._should_decline(AdmitGen(rows=1)) is True
@@ -3963,7 +3957,6 @@ def test_a_join_counts_the_tables_of_both_reads_around_its_projection(
     # reclaim drops A. The room is 73 GB, and an 80 GB join waits: B's
     # table was never dropped.
     import gmlx.serve.admit_gate as ag
-    import gmlx.serve.memory as sm
     from test_admit_gate import FakeGen as AdmitGen
 
     monkeypatch.setattr(th, "_WAIT_S", 0.3)
@@ -3989,7 +3982,7 @@ def test_a_join_counts_the_tables_of_both_reads_around_its_projection(
         assert th.reclaim_held_tables(TABLE) == TABLE
         return 80 * GB, head, "kv"
 
-    monkeypatch.setattr(sm, "project_admission", project)
+    monkeypatch.setattr(_mem_policy, "project_admission", project)
     monkeypatch.setattr(ag, "_evict_shortfall", lambda *a: False)
     try:
         assert ag._should_decline(AdmitGen(rows=1)) is True

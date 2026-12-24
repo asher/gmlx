@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import re
 from types import SimpleNamespace
 
@@ -130,7 +131,7 @@ def _rg(model, kv_bits=None, tokens=None):
 @pytest.fixture
 def tight(monkeypatch):
     """A box where 100k tokens of DENSE KV (0.8 GB) does not fit."""
-    monkeypatch.setattr(mp, "available_drained_bytes", lambda: 0.5e9)
+    monkeypatch.setattr(_mem_policy, "available_drained_bytes", lambda: 0.5e9)
     monkeypatch.setattr(
         "gmlx.gen.prefill_decay.score_transient_bytes",
         lambda model, pc, depth: 0.0)

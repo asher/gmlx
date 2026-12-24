@@ -10,6 +10,8 @@ logits equal the whole model's. CPU only: the link is loopback and the
 GGUF is minted for the test."""
 from __future__ import annotations
 
+from gmlx.memory import ceiling as _mem_ceiling
+from gmlx.memory import policy as _mem_policy
 import dataclasses
 import logging
 import os
@@ -331,7 +333,7 @@ def test_the_static_check_names_a_model_over_the_working_budget(macs, monkeypatc
     switch leave the decision to the build."""
     pool, path = macs.alpha.pool, macs.path
     experts = [0]
-    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 64 * GB)
+    monkeypatch.setattr(_mem_ceiling, "working_budget_bytes", lambda: 64 * GB)
     monkeypatch.setattr(capacity, "streamed_expert_bytes", lambda *a, **k: experts[0])
     assert pool._wont_fit(path, 1000 * GB, None, Spec()) == WONT_HERE
     assert pool._wont_fit(path, 32 * GB, None, Spec()) is None
@@ -351,7 +353,7 @@ def test_a_table_held_by_the_arch_s_rule_comes_off_the_static_check_once(macs, m
     once: weights over the budget without it still name the budget."""
     pool, path = macs.alpha.pool, macs.path
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
-    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 64 * GB)
+    monkeypatch.setattr(_mem_ceiling, "working_budget_bytes", lambda: 64 * GB)
     monkeypatch.setattr(capacity, "streamed_expert_bytes", lambda *a, **k: 0)
     monkeypatch.setattr(capacity, "streamed_table_bytes", lambda *a, **k: 100 * GB)
     monkeypatch.setattr(capacity, "deferred_table_bytes", lambda *a, **k: 0)
@@ -378,7 +380,7 @@ def test_a_model_over_the_working_budget_splits_before_any_eviction(
     the idle model leaves."""
     m = macs
     caplog.set_level(logging.INFO)
-    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 64 * GB)
+    monkeypatch.setattr(_mem_ceiling, "working_budget_bytes", lambda: 64 * GB)
     if kind == "moe":
         monkeypatch.setattr(capacity, "streamed_expert_bytes",
                             lambda p, *a, **k: 900 * GB if p == m.path else 0)
@@ -419,7 +421,7 @@ def room(monkeypatch):
             e.short_bytes = 3e9
             raise e
 
-    monkeypatch.setattr(capacity, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     return state
 
 
@@ -478,7 +480,7 @@ def test_with_no_mac_up_a_model_over_the_budget_is_refused_as_today_with_one_lin
         alpha.splits._down["beta"] = (time.monotonic() + 600, "the connection was refused",
                                       1.0)
     try:
-        monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 64 * GB)
+        monkeypatch.setattr(_mem_ceiling, "working_budget_bytes", lambda: 64 * GB)
         priced: list = []
         real = placement.price_for
         monkeypatch.setattr(placement, "price_for",
@@ -777,7 +779,7 @@ def test_a_split_whose_share_the_gate_still_defers_streams_as_without_a_cluster(
             e.short_bytes = 3e9
             raise e
 
-    monkeypatch.setattr(capacity, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     entry = m.alpha.acquire(m.path, Spec())
     assert entry.split is None and m.alpha.loads[-1].split is None
     assert streams == [(m.path, "unwired")] and segments(m.beta) == []
@@ -819,7 +821,7 @@ def test_a_retried_load_after_a_fall_back_loads_no_segment_on_the_peer_again(
         e.short_bytes = 3e9
         raise e
 
-    monkeypatch.setattr(capacity, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     loads: list = []
     real_load = m.alpha.splits._load
     monkeypatch.setattr(m.alpha.splits, "_load",
@@ -866,7 +868,7 @@ def test_a_moe_over_the_budget_whose_share_the_gate_defers_streams_as_without_a_
             e.short_bytes = 3e9
             raise e
 
-    monkeypatch.setattr(capacity, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     if not moe:
         with pytest.raises(capacity.LoadDeferred):
             m.alpha.acquire(m.path, Spec(cluster=PINNED))

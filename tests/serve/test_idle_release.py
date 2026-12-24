@@ -1,6 +1,7 @@
 """Buffers GMLX_SPEC_KEEP_BUFFERS holds are given back while the server is
 idle under outside memory pressure, and before a model load is measured."""
 
+from gmlx.memory import policy as _mem_policy
 import queue
 
 import pytest
@@ -26,10 +27,10 @@ def rig(monkeypatch):
     monkeypatch.setattr(deferred_clear, "_pending", False)
     monkeypatch.setattr(ir.mx, "get_cache_memory", lambda: state["cache"])
     monkeypatch.setattr(ir.mx, "clear_cache", clear)
-    monkeypatch.setattr(ir, "_pressure_level", lambda: state["level"])
-    monkeypatch.setattr(ir, "_unwired", lambda: state["unwired"])
-    monkeypatch.setattr(ir, "_floor", lambda: 4e9)
-    monkeypatch.setattr(ir, "_last_check", 0.0)
+    monkeypatch.setattr(_mem_policy, "_idle_pressure_level", lambda: state["level"])
+    monkeypatch.setattr(_mem_policy, "_idle_unwired", lambda: state["unwired"])
+    monkeypatch.setattr(_mem_policy, "_idle_floor", lambda: 4e9)
+    monkeypatch.setattr(_mem_policy, "_idle_last_check", 0.0)
     return state
 
 
@@ -65,7 +66,7 @@ def test_the_lever_off_never_clears(rig, monkeypatch):
 
 
 def test_the_idle_engine_loop_runs_the_check(rig, monkeypatch):
-    monkeypatch.setattr(ir, "_CHECK_S", 0.0)
+    monkeypatch.setattr(_mem_policy, "_IDLE_CHECK_S", 0.0)
     ir.install_idle_release()
     rg = object.__new__(_GEN.ResponseGenerator)
     rg._stop = False
@@ -85,15 +86,15 @@ def test_the_idle_engine_loop_runs_the_check(rig, monkeypatch):
 def test_a_model_load_is_measured_without_the_kept_buffers(rig, monkeypatch):
     """Held buffers read as used under the wired cap; a load that fits
     without them is not deferred."""
-    import gmlx.gen.prefill_decay as pd
+    from gmlx.memory import ceiling as _mem_ceiling
 
     weights = 10 * GB
-    monkeypatch.setattr(capacity, "overcommit", lambda: False)
-    monkeypatch.setattr(capacity, "cap_applies", lambda: True)
-    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 100 * GB)
-    monkeypatch.setattr(capacity, "working_set_bytes", lambda: 100 * GB)
-    monkeypatch.setattr(capacity, "_kernel_gate", lambda *a, **kw: None)
-    monkeypatch.setattr(pd, "headroom_bytes",
+    monkeypatch.setattr(_mem_ceiling, "overcommit", lambda: False)
+    monkeypatch.setattr(_mem_ceiling, "cap_applies", lambda: True)
+    monkeypatch.setattr(_mem_ceiling, "working_budget_bytes", lambda: 100 * GB)
+    monkeypatch.setattr(_mem_ceiling, "working_set_bytes", lambda: 100 * GB)
+    monkeypatch.setattr(_mem_policy, "_kernel_gate", lambda *a, **kw: None)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes",
                         lambda: 12 * GB - rig["cache"])
     capacity.preload_gate(weights, "m")
     assert rig["clears"] == 1
@@ -109,8 +110,8 @@ def test_pending_deferred_clear_flushes_at_idle_preload_and_unwired_read(
     """With GMLX_SPEC_KEEP_BUFFERS=0, a pending deferred prompt clear still
     flushes at idle_check, before_load_gate (via preload_gate), and
     budget.unwired_cleared."""
-    import gmlx.gen.prefill_decay as pd
     from gmlx.gen import deferred_clear
+    from gmlx.memory import ceiling as _mem_ceiling
     from gmlx.stream import budget
 
     monkeypatch.setenv("GMLX_SPEC_KEEP_BUFFERS", "0")
@@ -121,12 +122,12 @@ def test_pending_deferred_clear_flushes_at_idle_preload_and_unwired_read(
     # Preload gate (used by second model and image loads) flushes pending clear.
     rig["cache"] = 4 * GB
     monkeypatch.setattr(deferred_clear, "_pending", True)
-    monkeypatch.setattr(capacity, "overcommit", lambda: False)
-    monkeypatch.setattr(capacity, "cap_applies", lambda: True)
-    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 100 * GB)
-    monkeypatch.setattr(capacity, "working_set_bytes", lambda: 100 * GB)
-    monkeypatch.setattr(capacity, "_kernel_gate", lambda *a, **kw: None)
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 12 * GB - rig["cache"])
+    monkeypatch.setattr(_mem_ceiling, "overcommit", lambda: False)
+    monkeypatch.setattr(_mem_ceiling, "cap_applies", lambda: True)
+    monkeypatch.setattr(_mem_ceiling, "working_budget_bytes", lambda: 100 * GB)
+    monkeypatch.setattr(_mem_ceiling, "working_set_bytes", lambda: 100 * GB)
+    monkeypatch.setattr(_mem_policy, "_kernel_gate", lambda *a, **kw: None)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 12 * GB - rig["cache"])
     capacity.preload_gate(10 * GB, "m")
     assert rig["clears"] == 2 and not deferred_clear.pending()
 

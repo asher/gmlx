@@ -8,6 +8,7 @@ run real KV caches from a stand-in model on their own threads, and the
 chat models are the fake stock loads of the pool tests."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 import threading
 from types import SimpleNamespace
 
@@ -267,7 +268,7 @@ def test_past_its_deadline_a_load_the_measure_defers_answers_and_they_keep_drain
         if nbytes > free:
             capacity._defer(f"{model_id} does not fit the measured room",
                             short=nbytes - free)
-    monkeypatch.setattr(capacity, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     with pytest.raises(LoadDeferred, match="the measured room"):
         pool.acquire("/new.gguf", None, "auto")
     assert [s.draining for s, _ in segs] == [True, True, False]
@@ -299,7 +300,7 @@ def test_a_load_the_measure_defers_counts_the_segments_draining_already_first(
     def gate(nbytes, model_id, **kw):
         capacity._defer(f"{model_id} does not fit the measured room",
                         short=2 * GB)
-    monkeypatch.setattr(capacity, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     with pytest.raises(LoadDeferred, match="the measured room"):
         pool.acquire("/new.gguf", None, "auto")
     assert [s.draining for s, _ in segs] == [False, True]
@@ -323,7 +324,7 @@ def test_a_load_the_measure_defers_waits_for_its_drain_and_holds_the_room(
         if not seg.gone.is_set():
             capacity._defer(f"{model_id} does not fit the measured room",
                             short=4 * GB)
-    monkeypatch.setattr(capacity, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     waiting = _on(pool, "drain-wait")
     t, box = _in_thread(lambda: pool.acquire("/new.gguf", None, "auto"))
     assert waiting.wait(WAIT_S) and seg.draining
@@ -355,7 +356,7 @@ def test_a_load_short_of_the_measured_room_takes_an_idle_segment_before_a_busy_o
         if not idle.gone.is_set():
             capacity._defer(f"{model_id} does not fit the measured room",
                             short=3 * GB)
-    monkeypatch.setattr(capacity, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     entry = pool.acquire("/new.gguf", None, "auto")
     assert idle.gone.is_set() and not pool.entry_resident(idle)
     assert resident(pool) == {"/new.gguf"} | ({"/busy.gguf"} if busy else set())
@@ -465,7 +466,7 @@ def test_a_mode_check_short_by_busy_segments_drains_them_and_keeps_all_in_memory
                                      settle_bytes=23 * GB), None, 0)
         monkeypatch.setattr(pool, "_keep_check", keep_check)
         monkeypatch.setattr(table_stream, "stream_experts_for_memory", experts)
-        monkeypatch.setattr(capacity, "preload_gate", lambda *a, **k: None)
+        monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: None)
     else:
         monkeypatch.setattr(pool, "_keep_check", lambda *a, **k: None)
         monkeypatch.setattr(capacity, "streamed_table_bytes", lambda p: 3 * GB)
@@ -478,7 +479,7 @@ def test_a_mode_check_short_by_busy_segments_drains_them_and_keeps_all_in_memory
             if nbytes > room:
                 capacity._defer(f"{model_id} does not fit the measured room",
                                 short=nbytes - room)
-        monkeypatch.setattr(capacity, "preload_gate", gate)
+        monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     waiting = _on(pool, "drain-wait")
     t, box = _in_thread(lambda: pool.acquire("/new.gguf", None, "auto"))
     if case == "drained":
@@ -530,7 +531,7 @@ def test_a_segment_load_or_a_gate_question_the_measure_defers_drains_nothing(
     def gate(nbytes, model_id, **kw):
         capacity._defer(f"{model_id} does not fit the measured room",
                         short=3 * GB)
-    monkeypatch.setattr(capacity, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     with pytest.raises(SegmentNoRoom, match="the measured room"):
         _segment(pool, "/d.gguf", 2)
     assert not pool._gate_fits(8 * GB, "/new.gguf")
@@ -818,7 +819,7 @@ def test_a_load_that_starts_again_drains_for_the_budget_again(monkeypatch):
         if model_id.endswith("new.gguf") and not a.gone.is_set():
             capacity._defer(f"{model_id} does not fit the measured room",
                             short=2 * GB)
-    monkeypatch.setattr(capacity, "preload_gate", gate)
+    monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     reached = {"drain-wait": threading.Event(), "draining": threading.Event()}
     held: list = []
 

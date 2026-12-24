@@ -3519,7 +3519,7 @@ def _main(argv: list[str] | None, prog: str | None) -> int:
             return _report_only(args)
         # Unbounded, MLX caches freed prefill buffers up to 1.5x the
         # working set; serve's policy bounds them here too.
-        from gmlx.serve.memory import apply_local_cache_limit
+        from gmlx.memory.ceiling import apply_local_cache_limit
 
         apply_local_cache_limit((args.gguf, args.mmproj, args.draft_gguf),
                                 verbose=args.verbose,

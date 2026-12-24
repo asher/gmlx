@@ -64,11 +64,10 @@ def readiness() -> tuple:
     a readiness check must never be the thing that takes a healthy
     server out of rotation."""
     try:
-        from ..governor import governor_stats
+        from gmlx.memory.metrics import readiness_pressure
         from ..queue_cap import _RETRY_MIN_S, _retry_after_s, concurrency_stats
 
-        band = governor_stats().get("band")
-        if band in ("orange", "red"):
+        if readiness_pressure():
             return False, "pressure", _RETRY_MIN_S
         conc = concurrency_stats()
         waiting = conc.get("waiting")

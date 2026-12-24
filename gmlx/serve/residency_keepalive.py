@@ -71,16 +71,20 @@ def stop_for_load() -> None:
 
 
 def _pressure() -> bool:
-    from .idle_release import _floor, _pressure_level, _unwired
+    from gmlx.memory.policy import (
+        _idle_floor,
+        _idle_pressure_level,
+        _idle_unwired,
+    )
 
-    if _pressure_level() > 1:
+    if _idle_pressure_level() > 1:
         return True
-    unwired, floor = _unwired(), _floor()
+    unwired, floor = _idle_unwired(), _idle_floor()
     return unwired is not None and floor > 0 and unwired < 2 * floor
 
 
 def _compressor() -> int | None:
-    from .kernel_vm import snapshot
+    from gmlx.memory.kernel import snapshot
 
     s = snapshot()
     return None if s is None else int(s["compressor"])
@@ -101,7 +105,7 @@ def _ram() -> int | None:
 def _squeeze() -> str:
     """Why the beats stop until the next step: the memory the keep-alive
     holds is being taken from other apps. Empty when it is not."""
-    from .idle_release import _floor
+    from gmlx.memory.policy import _idle_floor
 
     global _baseline
     comp, ram = _compressor(), _ram()
@@ -111,7 +115,7 @@ def _squeeze() -> str:
         elif comp - _baseline > _SQUEEZE_SHARE * ram:
             return (f"the compressor grew {(comp - _baseline) / 1e9:.2f} GB "
                     "since the first beat")
-    free, floor = _reclaimable(), _floor()
+    free, floor = _reclaimable(), _idle_floor()
     if free is not None and floor > 0 and free < floor:
         return (f"free and reclaimable memory {free / 1e9:.2f} GB is under "
                 f"{floor / 1e9:.2f} GB")

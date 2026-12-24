@@ -13,11 +13,11 @@ Resolution rules:
   2. Otherwise take max(active keyed raise holds, outside asks) and clamp
      to ``ceiling.wired_cap_bytes()`` when ``install_wired_cap`` is active.
   3. With no holds and no outside asks, restore 0.
-- memory_limit (PR 2a parity with main):
+- memory_limit:
   Newest hold wins; releasing a holder puts back the newest remaining hold,
   or MLX's default limit when none remain. External writes detected via
   ``mx.get_memory_limit()`` stand over older holds.
-- cache_limit (fixes Bug 5):
+- cache_limit:
   Resolved limit is min(newest base ``set`` hold or MLX base, all active
   ``lower`` holds), where 0 is a valid minimum. Releasing any holder
   recomputes the minimum over remaining holds.
@@ -412,7 +412,7 @@ def _limit_memory_to_cap(cap: float) -> None:
     why = (
         f"working set {ws / 1e9:.1f} GB less {_ceiling.margin():.0%}, or "
         f"RAM less the reserve and the "
-        f"{_ceiling.outside_wired_bytes() / 1e9:.1f} GB wired outside "
+        f"{_ceiling.priced_outside_wired_bytes() / 1e9:.1f} GB wired outside "
         f"the server, whichever is lower"
     )
     if cap <= 0:
@@ -635,7 +635,7 @@ def _mlx_setter(kind: str):
 
 
 def _resolve_memory_locked() -> tuple[int | None, str | None]:
-    """PR 2a parity: newest memory hold wins; base restored when none remain."""
+    """Newest memory hold wins; base restored when none remain."""
     entries = _HELD["memory"]
     if not entries:
         return _BASE["memory"], None

@@ -945,7 +945,7 @@ def _latch_guarded_wire(model_path, plain: bool, room=None,
 def _installed_split(scratch, model_path):
     """The split the load installed on the built model, which a split build
     requires."""
-    from gmlx.cluster.memory import split_of
+    from gmlx.memory.reclaim import split_of
 
     rg = scratch.response_generator
     model = getattr(rg, "model", None)

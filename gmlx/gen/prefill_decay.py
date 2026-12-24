@@ -115,17 +115,15 @@ Knobs:
 
 from __future__ import annotations
 
-import math
 import os
 import threading
-import time
 from typing import Callable, NamedTuple, Optional
 
 import mlx.core as mx
 
-from gmlx.cluster.memory import bound as cluster_bound
-from gmlx.cluster.memory import floor as cluster_floor
-from gmlx.cluster.memory import split_of as cluster_split_of
+from gmlx.memory.reclaim import bound as cluster_bound
+from gmlx.memory.reclaim import floor as cluster_floor
+from gmlx.memory.reclaim import split_of as cluster_split_of
 from gmlx.device import cpu_default_device
 from gmlx.envflags import env_bool, env_float, env_int
 from gmlx.memory import ceiling as _mem_ceiling
@@ -1208,8 +1206,8 @@ def fit_cut(batch, n: int) -> int:
     profile = resolve_score_profile(model, cache)
     if profile is None or not profile.fused_min_step:
         return n
-    from gmlx.cluster.memory import bound as cluster_bound
-    from gmlx.cluster.memory import split_of as cluster_split_of
+    from gmlx.memory.reclaim import bound as cluster_bound
+    from gmlx.memory.reclaim import split_of as cluster_split_of
 
     with cluster_bound(cluster_split_of(model)):
         return decayed_step(n, kv_depth(cache), score_heads(model),
@@ -1300,280 +1298,77 @@ def decayed_for_batch(batch) -> int | None:
     return step
 
 
-class PrefillMemoryError(RuntimeError):
-    """A prompt chunk cannot run within measured free memory even at
-    ``GMLX_PREFILL_MIN_STEP``. Carries ``_kq_prefill_fail`` so the tick
-    guard fails only that prompt's row(s) without disturbing other work."""
 
-    _kq_prefill_broken: list | None = None
-    _kq_prefill_fail: bool = False
+from gmlx.memory import policy as _mem_policy  # noqa: E402
+from gmlx.memory.policy import (  # noqa: E402
+    PrefillMemoryError as PrefillMemoryError,
+)
 
-
-_PREFILL_WAIT_S = 2.0
-_PREFILL_POLL_S = 0.05
-_poll_sleep = time.sleep
-
-
-def _chunk_est_bytes(batch, step: int) -> float:
-    model = getattr(batch, "model", None)
-    cache = getattr(batch, "prompt_cache", None)
-    if model is None:
-        return 0.0
-    profile = resolve_score_profile(model, cache)
-    heads = score_heads(model)
-    depth = kv_depth(cache)
-    return float(_transient_price(profile, depth, heads, max(1, int(step))))
+_MOVED_POLICY_ATTRS = frozenset({
+    "_PREFILL_POLL_S",
+    "_PREFILL_WAIT_S",
+    "_poll_sleep",
+})
 
 
-def _chunk_peaks(batch) -> dict[int, float]:
-    peaks = getattr(batch, "_kq_chunk_peaks", None)
-    return peaks if isinstance(peaks, dict) else {}
+def _chunk_est_bytes(*a, **k) -> float:
+    return _mem_policy._chunk_est_bytes(*a, **k)
 
 
-def _chunk_need_bytes(batch, step: int) -> tuple[float, bool]:
-    """``(bytes, measured)`` for a prompt chunk of ``step`` tokens. Uses only
-    a peak measured at ``step`` itself (never scaled up from a smaller chunk);
-    otherwise returns the score transient estimate."""
-    size = max(1, int(step))
-    peaks = _chunk_peaks(batch)
-    if size in peaks:
-        return float(peaks[size]), True
-    return _chunk_est_bytes(batch, size), False
+def _chunk_peaks(*a, **k) -> dict[int, float]:
+    return _mem_policy._chunk_peaks(*a, **k)
 
 
-def _credit_pending(head: float | None, governor) -> float | None:
-    if head is None:
-        return None
-    try:
-        from gmlx.stream.table_hold import dropping
-
-        return head + dropping() + governor._shed_pending()
-    except Exception:
-        return head
+def _chunk_need_bytes(*a, **k) -> tuple[float, bool]:
+    return _mem_policy._chunk_need_bytes(*a, **k)
 
 
-def _remaining_cols(batch, step: int) -> int:
-    embeds = getattr(batch, "_inputs_embeds", None)
-    if embeds is not None and getattr(embeds, "ndim", 0) >= 2:
-        rem = int(embeds.shape[1]) - (0 if _folds(batch) else 1)
-        if rem > 0:
-            return min(int(step), rem)
-    return int(step)
+def _credit_pending(*a, **k):
+    return _mem_policy._credit_pending(*a, **k)
 
 
-def _evict_want(head: float, need: float, measured: bool) -> float:
-    deficit = (need if measured else 0.0) - head
-    if deficit > 0:
-        return deficit
-    # At exact head == 0 with unmeasured need, evict a bounded quantum rather
-    # than zero or an unverified multi-GB estimate.
-    return min(need, 256e6) if need > 0 else 64e6
+def _remaining_cols(*a, **k) -> int:
+    return _mem_policy._remaining_cols(*a, **k)
 
 
-def _chunk_tiers(min_step: int, step: int) -> list[int]:
-    if step <= min_step:
-        return [step]
-    tiers: list[int] = []
-    t = min_step
-    while t < step:
-        tiers.append(t)
-        t *= 2
-    tiers.append(step)
-    return tiers
+def _evict_want(*a, **k) -> float:
+    return _mem_policy._evict_want(*a, **k)
 
 
-def _choose_chunk_step(batch, head: float, step: int,
-                       min_step: int) -> tuple[int, bool]:
-    """Return ``(chosen_step, should_evict)``. Never scales a small chunk's
-    peak up to a larger size; grows one doubling at a time across unmeasured
-    tiers; evicts only when ``head <= 0`` or the smallest chunk is measured
-    over ``head``."""
-    tiers = _chunk_tiers(min_step, step)
-    if head <= 0:
-        return tiers[0], True
-    peaks = _chunk_peaks(batch)
-    if not any(t in peaks for t in tiers):
-        for t in reversed(tiers):
-            if _chunk_est_bytes(batch, _remaining_cols(batch, t)) <= head:
-                return t, False
-        return tiers[0], False
-    best_fit: int | None = None
-    for t in tiers:
-        if t in peaks:
-            if peaks[t] <= head:
-                best_fit = t
-            else:
-                if best_fit is not None:
-                    return best_fit, False
-                smaller = [s for s in tiers if s < t and s not in peaks]
-                if smaller:
-                    return smaller[-1], False
-                return tiers[0], True
-        elif best_fit is not None:
-            # Grow one doubling above the largest fitting measured tier.
-            return t, False
-    return (best_fit if best_fit is not None else tiers[0]), False
+def _chunk_tiers(*a, **k) -> list[int]:
+    return _mem_policy._chunk_tiers(*a, **k)
+
+
+def _choose_chunk_step(*a, **k) -> tuple[int, bool]:
+    return _mem_policy._choose_chunk_step(*a, **k)
 
 
 def _prefill_wait_s() -> float:
-    raw = os.environ.get("GMLX_PREFILL_WAIT_S")
-    if raw is None or raw == "":
-        return _PREFILL_WAIT_S
-    try:
-        val = float(raw)
-    except ValueError:
-        return _PREFILL_WAIT_S
-    if not math.isfinite(val):
-        return _PREFILL_WAIT_S
-    return min(max(0.0, val), 60.0)
+    return _mem_policy._prefill_wait_s()
 
 
-def _wait_for_macos_room(governor, head_macos: float,
-                         ws_macos: float) -> tuple[float, float]:
-    wait_s = _prefill_wait_s()
-    if wait_s <= 0:
-        return head_macos, ws_macos
-    deadline = time.monotonic() + wait_s
-    while head_macos <= 0 and time.monotonic() < deadline:
-        _poll_sleep(min(_PREFILL_POLL_S, max(0.0, deadline - time.monotonic())))
-        governor._clear_cache()
-        head2, ws2 = governor._headroom_and_ws(0.0)
-        if head2 is not None:
-            credited = _credit_pending(head2, governor)
-            if credited is not None:
-                head_macos, ws_macos = credited, ws2
-    return head_macos, ws_macos
+def _wait_for_macos_room(*a, **k):
+    return _mem_policy._wait_for_macos_room(*a, **k)
 
 
-def _prefill_chunk_guard(batch, step: int) -> int:
-    """Before running a prompt chunk, choose a chunk size from real free
-    memory under the governor's ceiling and peaks measured at each size
-    (never scaled up from a smaller chunk). Evict only when headroom is
-    non-positive or the smallest chunk is measured over the ceiling. Never
-    stop a prompt on a chunk peak: at the smallest chunk, run whenever free
-    memory under the macOS limit is above zero, and otherwise wait briefly
-    for other in-process work to release memory before stopping."""
-    if not step or step <= 0:
-        return step
-    from gmlx.serve import capacity, governor
-
-    margin = capacity.margin()
-    head, ws = governor._headroom_and_ws(margin)
-    head = _credit_pending(head, governor)
-    if head is None:
-        return step
-    min_step = max(1, env_int("GMLX_PREFILL_MIN_STEP", 256))
-    cur, need_evict = _choose_chunk_step(batch, head, int(step), min_step)
-    # A waiting deferred prompt clear holds scratch in MLX's cache, which
-    # counts against headroom under the wired cap. Flush it and re-read
-    # headroom whenever the guard would otherwise shrink the chunk or evict,
-    # while leaving comfortable chunks free to overlap the clear with the GPU.
-    from gmlx.gen import deferred_clear as _dc
-
-    if _dc.pending() and (cur < int(step) or need_evict):
-        _dc.run()
-        head2, ws2 = governor._headroom_and_ws(margin)
-        head2 = _credit_pending(head2, governor)
-        if head2 is not None:
-            head, ws = head2, ws2
-            cur, need_evict = _choose_chunk_step(batch, head, int(step), min_step)
-    if not need_evict:
-        return cur
-    peaks = _chunk_peaks(batch)
-    measured = cur in peaks
-    need = peaks[cur] if measured else _chunk_est_bytes(
-        batch, _remaining_cols(batch, cur))
-    want = _evict_want(head, need, measured)
-    governor._evict_registered(want=want)
-    governor._clear_cache()
-    head_macos, ws_macos = governor._headroom_and_ws(0.0)
-    head_macos = _credit_pending(head_macos, governor)
-    if head_macos is None:
-        head_macos, ws_macos = head, ws
-    if head_macos is not None and head_macos <= 0:
-        head_macos, ws_macos = _wait_for_macos_room(
-            governor, head_macos, ws_macos)
-    if head_macos is not None and head_macos <= 0:
-        limit_b = governor._ceiling_bytes(ws_macos, 0.0) if ws_macos else 0.0
-        err = PrefillMemoryError(
-            f"prompt stopped mid-prefill: measured free memory "
-            f"{head_macos / 1e9:.2f} GB under the {limit_b / 1e9:.2f} GB "
-            f"limit cannot run a {cur}-token chunk"
-        )
-        err._kq_prefill_broken = list(getattr(batch, "uids", ()) or ())
-        err._kq_prefill_fail = True
-        raise err
-    return cur
+def _prefill_chunk_guard(*a, **k) -> int:
+    return _mem_policy._prefill_chunk_guard(*a, **k)
 
 
-def _chunk_cache_bytes(batch) -> float | None:
-    from gmlx.cache.kv_cache import cache_nbytes
-
-    cache = getattr(batch, "prompt_cache", None)
-    if cache is None:
-        return None
-    try:
-        return float(cache_nbytes(cache))
-    except Exception:
-        return None
+def _chunk_cache_bytes(*a, **k):
+    return _mem_policy._chunk_cache_bytes(*a, **k)
 
 
-def _chunk_mem_before(batch) -> tuple[float | None, float | None, float | None]:
-    before_cache = _chunk_cache_bytes(batch)
-    try:
-        before_active = float(mx.get_active_memory())
-        outer_peak = float(mx.get_peak_memory())
-        mx.reset_peak_memory()
-    except Exception:
-        before_active = None
-        outer_peak = None
-    return before_cache, before_active, outer_peak
+def _chunk_mem_before(*a, **k):
+    return _mem_policy._chunk_mem_before(*a, **k)
 
 
-def _record_chunk_growth(batch, cols: int, before_cache: float | None,
-                         before_active: float | None = None,
-                         outer_peak: float | None = None,
-                         step_ran: int | None = None) -> None:
-    after_peak = None
-    if outer_peak is not None:
-        try:
-            after_peak = float(mx.get_peak_memory())
-        except Exception:
-            after_peak = None
-        try:
-            from gmlx.serve import governor
-
-            governor.note_peak_reset(max(outer_peak, after_peak or 0.0))
-        except Exception:  # noqa: S110 - peak relay is advisory
-            pass
-    if cols <= 0:
-        return
-    kv_delta = 0.0
-    if before_cache is not None:
-        after_cache = _chunk_cache_bytes(batch)
-        if after_cache is not None:
-            kv_delta = max(0.0, after_cache - before_cache)
-    peak_delta = 0.0
-    if before_active is not None and after_peak is not None:
-        peak_delta = max(0.0, after_peak - before_active)
-    used = max(kv_delta, peak_delta)
-    if used <= 0:
-        return
-    size = int(step_ran if step_ran and step_ran > 0 else cols)
-    min_step = max(1, env_int("GMLX_PREFILL_MIN_STEP", 256))
-    # Only record full/majority chunks under their own tier so short boundary
-    # cuts never overwrite a larger tier's peak.
-    if cols < min(64, min_step) or cols * 2 <= size:
-        return
-    peaks = getattr(batch, "_kq_chunk_peaks", None)
-    if not isinstance(peaks, dict):
-        peaks = {}
-        batch._kq_chunk_peaks = peaks
-    peaks[size] = used
+def _record_chunk_growth(*a, **k) -> None:
+    return _mem_policy._record_chunk_growth(*a, **k)
 
 
-def _chunk_cols(res) -> int:
-    return res if isinstance(res, int) and not isinstance(res, bool) else 0
+def _chunk_cols(*a, **k) -> int:
+    return _mem_policy._chunk_cols(*a, **k)
 
 
 def with_decayed_step(batch, fn, *, guard: bool = False):
@@ -1730,7 +1525,7 @@ def prefill_room_bytes() -> float | None:
     (``capacity.wired_cap_bytes``) less the resident models' weights
     (excluding sheddable idle peer segment weights), or None before any
     model registers or without Metal."""
-    from gmlx.cluster.memory import idle_segment_model_ids
+    from gmlx.memory.reclaim import idle_segment_model_ids
 
     drop = set(idle_segment_model_ids())
     room: float | None = None
@@ -1988,3 +1783,9 @@ def install_prefill_decay() -> bool:
         _decay_needs_processing, orig_needs)
     setattr(PromptProcessingBatch, _FLAG, True)
     return True
+
+
+def __getattr__(name: str):
+    if name in _MOVED_POLICY_ATTRS:
+        return getattr(_mem_policy, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

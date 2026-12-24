@@ -37,10 +37,9 @@ import logging
 import os
 import weakref
 from types import SimpleNamespace
-from typing import Callable, NoReturn, TypeAlias
+from typing import NoReturn
 
 from gmlx.memory import ceiling as _mem_ceiling
-from gmlx.memory import kernel as _mem_kernel
 from gmlx.memory.ceiling import (
     GB as GB,
     OVER_SHARE as OVER_SHARE,
@@ -367,7 +366,7 @@ def derive_table(gguf_path: str, weight_bytes: float | None = None,
     from gmlx.device import metal_info
 
     from .mem_preflight import prompt_kv_bytes, span_tokens
-    from .memory import admit_reserve_bytes
+    from gmlx.memory.policy import admit_reserve_bytes
     from gmlx.commands.tool_preflight import _shards
 
     try:
@@ -965,363 +964,55 @@ def preload_gate_bytes(footprint: int, stream, expert_bytes: int) -> int:
     return int(footprint)
 
 
-class LoadDeferred(RuntimeError):
-    """The load gate's retryable refusal: the weights would fit this box,
-    but not next to what is resident and pinned or busy right now. A
-    ``RuntimeError`` so every existing handler still sees a load failure;
-    the chat pre-warm turns it into a typed 503 with ``Retry-After``.
-    ``short_bytes`` is what the measured room was short by, where a
-    measure refused."""
 
-    short_bytes: float | None = None
+from gmlx.memory import policy as _mem_policy  # noqa: E402
+from gmlx.memory.policy import (  # noqa: E402
+    DrainDeferred as DrainDeferred,
+    Freeing as Freeing,
+    LoadDeferred as LoadDeferred,
+)
 
-
-class DrainDeferred(LoadDeferred):
-    """A request's resolve on the event loop met its model draining for a
-    load on another Mac it is split across. Its 503 takes the floor
-    ``Retry-After``: the readiness read would hold the loop."""
-
-
-# Bytes already let go of and not yet freed, which a measure reads as
-# free: a number, or a callable the measure reads after its memory read.
-Freeing: TypeAlias = "float | Callable[[], float]"
+_MOVED_POLICY_ATTRS = frozenset({
+    "_defer_warned_at",
+    "_DEFER_WARN_S",
+    "_SETTLE_S",
+    "_SETTLE_STEP_S",
+    "_SETTLE_RISE",
+})
 
 
-def freeing_now(freeing) -> float:
-    """``freeing``, a number or a callable read now, as bytes. A measure
-    reads it after it reads memory: bytes that free in between are no
-    longer in it, so no byte reads as free twice."""
-    v = freeing() if callable(freeing) else freeing
-    return max(0.0, float(v or 0.0))
+def freeing_now(*a, **k) -> float:
+    return _mem_policy.freeing_now(*a, **k)
 
 
-def over_budget(weight_bytes: float) -> float | None:
-    """The working budget ``weight_bytes`` exceed, which the load gate
-    refuses outright whatever is resident, or None: they fit it, it
-    cannot be read, or GMLX_OVERCOMMIT=1 skips the gate."""
-    if overcommit() or weight_bytes <= 0:
-        return None
-    budget = working_budget_bytes()
-    if budget is None or weight_bytes <= budget:
-        return None
-    return float(budget)
+def over_budget(*a, **k) -> float | None:
+    return _mem_policy.over_budget(*a, **k)
 
 
-def preload_gate(weight_bytes: float, model_id: str, *,
-                 streaming: bool = False, image: bool = False,
-                 reserved_bytes: float = 0.0,
-                 reserved_ram_bytes: float = 0.0,
-                 ram_floor_bytes: float = 0.0,
-                 quiet: bool = False,
-                 freeing_bytes: Freeing = 0.0, ask: bool = False,
-                 reclaim: bool = True) -> None:
-    """The same headroom check a request takes, at model load and swap:
-    a build whose weights cannot fit the measured free working set (the
-    pool has already evicted what it may) refuses with numbers instead
-    of aborting the box's biggest allocation. GMLX_OVERCOMMIT=1 skips.
-    ``streaming`` names the bytes as the every-token weights: the routed
-    experts are already discounted, so a smaller quant of the rest is
-    the fix, not streaming. ``reserved_bytes`` is room a resident
-    streamed model keeps under the ceiling but has not filled (its
-    prefill ring, its KV room, and the host margins its ceiling leg
-    charged); the measure reads it as free, the load may not take it.
-    ``reserved_ram_bytes`` is the same model's room and host overhead in
-    RAM and ``ram_floor_bytes`` the host floor its arena leaves free; the
-    kernel gate holds both back from the memory not wired.
-    ``image`` names the bytes as an image model's weights and the memory
-    of one image at its default size. ``quiet`` defers without the log
-    line, for a caller that asks whether a build fits. ``freeing_bytes``
-    are bytes already let go of and not yet freed, which both measures
-    read as free, after each memory read (``freeing_now``). ``ask``
-    measures for a question before a load, which changes nothing: the
-    kept buffers and the memory the residency keep-alive holds read as
-    held, and the memory not wired is read once, with no wait for it to
-    settle. ``reclaim`` False drops no table another model holds in
-    memory: the load defers where it would drop one, and a question
-    reads those tables as held."""
-    if overcommit() or weight_bytes <= 0:
-        return
-    if image:
-        what = "weights and one image at its default size"
-        fix = ("set a smaller defaults.size or encoder_release: always, "
-               "or pick a smaller quant of the DiT.")
-    elif streaming:
-        what = "every-token weights"
-        fix = ("The routed experts already stream from disk; pick a quant "
-               "with smaller every-token tensors (docs/streaming.md).")
-    else:
-        what = "weights"
-        fix = "for MoE models --stream-experts serves the experts from disk."
-    from gmlx.gen.prefill_decay import headroom_bytes
-
-    from .idle_release import before_load_gate
-    from .residency_keepalive import yield_for_load
-
-    if not ask:
-        # Buffers GMLX_SPEC_KEEP_BUFFERS holds read as used below; the
-        # load is measured without them, as it is with the lever off.
-        before_load_gate()
-        # The memory the residency keep-alive holds wired reads as used
-        # by the kernel gate; the load waits until it has lapsed.
-        yield_for_load()
-    engaged = cap_applies()
-    budget = working_budget_bytes()
-    ws = working_set_bytes()
-
-    def measure():
-        head = headroom_bytes()
-        if head is not None:
-            head += freeing_now(freeing_bytes)
-        if (not engaged and head is not None and budget is not None
-                and ws is not None):
-            # headroom_bytes() is measured against Metal's full
-            # recommended working set; a load is judged against the serve
-            # ceiling (margin and kernel reserve, ceiling_bytes), the same
-            # ceiling the boot table and request admission use. Judged
-            # raw, the gate admitted an 86.7 GB load next to a pinned
-            # 31.5 GB resident (118 GB on a 112 GB wire limit) and Metal
-            # OOM'd in the mmap warm (2026-08-25). Under the wired cap,
-            # the headroom is measured against the cap.
-            head -= max(0.0, ws - budget)
-        if head is not None and reserved_bytes > 0:
-            head -= reserved_bytes
-        return head
-
-    from gmlx.stream.table_hold import (Held, await_dropping, dropping,
-                                        reclaim_held_tables,
-                                        reclaimable_bytes)
-
-    head = measure()
-    if head is not None and weight_bytes > head and dropping():
-        # A table a reclaim asked for without waiting is still in memory
-        # until its worker's next step: the load short of it waits, and a
-        # question reads it as freed.
-        if ask:
-            head += dropping()
-        else:
-            await_dropping()
-            head = measure()
-    kept = (f" less the {reserved_bytes / GB:.1f} GB ring and KV room a "
-            "resident streamed model keeps"
-            if reserved_bytes > 0 else "")
-    # The refusal over_budget names, whatever is resident.
-    if budget is not None and weight_bytes > budget:
-        lower = (", or RAM less the reserve and the memory wired outside "
-                 "the server when lower" if engaged else "")
-        m = margin(ws)
-        limit_desc = (f"working set x {1 - m:.2f}{lower}" if m > 0
-                      else f"working set{lower}")
-        raise RuntimeError(
-            f"model does not fit: {model_id} {what} "
-            f"{weight_bytes / GB:.1f} GB exceed this box's working "
-            f"budget {budget / GB:.1f} GB ({limit_desc}). GMLX_OVERCOMMIT=1 "
-            f"overrides; {fix}")
-    if head is not None and weight_bytes > head:
-        _defer(
-            f"model load deferred: {model_id} {what} "
-            f"{weight_bytes / GB:.1f} GB exceed the measured free "
-            f"working set {head / GB:.1f} GB{kept} (resident models are "
-            f"pinned or busy). Retry when a slot frees, or "
-            f"GMLX_OVERCOMMIT=1 overrides.", quiet=quiet,
-            short=weight_bytes - head)
-    if ask:
-        if not reclaim and head is not None:
-            # The headroom counts the held tables as room, which a load
-            # that drops none never gets: the question reads them as
-            # held, as that load's check below does.
-            held = reclaimable_bytes()
-            if held and weight_bytes > head - held:
-                _defer(f"model load deferred: {model_id} {what} "
-                       f"{weight_bytes / GB:.1f} GB need room a lookup "
-                       "table another model holds in memory takes.",
-                       quiet=quiet, short=weight_bytes - (head - held))
-        # A question takes nothing and waits for nothing: the tables a
-        # reclaim would drop, and those it asked for, read as freed, as
-        # the load drops them before it judges the memory not wired.
-        _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
-                     ram_floor_bytes, streaming=streaming, quiet=quiet,
-                     freeing_bytes=lambda: (freeing_now(freeing_bytes)
-                                            + (reclaimable_bytes()
-                                               if reclaim else 0)
-                                            + dropping()),
-                     settle=False)
-        return
-    # The headroom counts the tables held in memory as room: the load
-    # takes it only once they are dropped. One that left since the read
-    # is freed room.
-    tables = Held()
-    held = tables.nbytes
-    if held and head is not None and weight_bytes > head - held:
-        want = int(weight_bytes - (head - held))
-        if reclaim and tables.freed() < want:
-            reclaim_held_tables(want - tables.freed())
-        if tables.freed() < want:
-            _defer(f"model load deferred: {model_id} {what} "
-                   f"{weight_bytes / GB:.1f} GB wait for a lookup table "
-                   "another model holds in memory to be dropped. Retry "
-                   "shortly.", quiet=quiet)
-    if Held(early=True).nbytes or dropping(early=True):
-        # Beside tables a load that cannot hold them reads from the file
-        # (``table_hold.hold``, early), the memory is judged first as it
-        # is now: a load they leave short has them dropped before any
-        # wait for memory to settle, and is judged as beside such a load.
-        try:
-            _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
-                         ram_floor_bytes, streaming=streaming, quiet=True,
-                         freeing_bytes=freeing_bytes, settle=False)
-            return
-        except LoadDeferred:
-            if reclaim:
-                reclaim_held_tables(reclaimable_bytes(early=True),
-                                    early=True)
-            await_dropping(early=True)
-    tables = Held()
-    try:
-        _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
-                     ram_floor_bytes, streaming=streaming,
-                     quiet=quiet or (reclaim and bool(tables.nbytes)),
-                     freeing_bytes=freeing_bytes)
-    except LoadDeferred:
-        # The memory not wired holds the tables: drop them, and judge
-        # again.
-        if not ((reclaim and reclaim_held_tables(reclaimable_bytes()))
-                or tables.freed()):
-            raise
-        _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
-                     ram_floor_bytes, streaming=streaming, quiet=quiet,
-                     freeing_bytes=freeing_bytes)
+def preload_gate(*a, **k) -> None:
+    return _mem_policy.preload_gate(*a, **k)
 
 
-_DEFER_WARN_S = 10.0
-_defer_warned_at = 0.0
+def _defer(*a, **k) -> NoReturn:
+    return _mem_policy._defer(*a, **k)
 
 
-def _defer(msg: str, *, quiet: bool = False,
-           short: float | None = None) -> NoReturn:
-    """Log and raise a LoadDeferred. The 503 body reaches only the client,
-    so without this line a refusing gate leaves no server-side trace at
-    all (2026-08-26: two bench arms deferred for their whole 240 s startup
-    window with an empty log). Rate-limited so a client retry loop cannot
-    flood. ``quiet`` raises without the line; ``short`` is the measured
-    room's shortfall (``LoadDeferred.short_bytes``)."""
-    err = LoadDeferred(msg)
-    err.short_bytes = short
-    if not quiet:
-        say_deferred(err)
-    raise err
+def say_deferred(*a, **k) -> None:
+    return _mem_policy.say_deferred(*a, **k)
 
 
-def say_deferred(err: LoadDeferred) -> None:
-    """The line of a deferral raised quiet, for a caller that logs only
-    the last of several reads; rate limited with every other."""
-    global _defer_warned_at
-    import time
-
-    now = time.monotonic()
-    if now - _defer_warned_at >= _DEFER_WARN_S:
-        _defer_warned_at = now
-        _log.warning("[capacity] %s", err)
+def _settle_unwired(*a, **k):
+    return _mem_policy._settle_unwired(*a, **k)
 
 
-_SETTLE_S = 3.0          # how long a short load waits for memory on its way
-_SETTLE_STEP_S = 0.25
-_SETTLE_RISE = 256 * 1024 * 1024   # a sample must gain this much to count as rising
-
-
-def _settle_unwired(sample, free, need: float):
-    """Re-sample the memory not wired while it is still rising, for at
-    most ``_SETTLE_S``. The kernel unwires a torn-down model's pages
-    asynchronously: a request that arrives right after an unload (a
-    reload, or the switch that caused the eviction) would otherwise read
-    the pre-release number and be deferred for memory that lands a moment
-    later (2026-08-25: a 104 GB reload deferred straight after its own
-    unload). Two consecutive samples that do not rise, or ``need``
-    reached, end the wait; the caller re-judges the returned reading."""
-    import time
-
-    deadline = time.monotonic() + _SETTLE_S
-    flat = 0
-    while free is not None and free < need and time.monotonic() < deadline:
-        time.sleep(_SETTLE_STEP_S)
-        new = sample()
-        if new is None:
-            return free
-        if new < free + _SETTLE_RISE:
-            flat += 1
-            if flat >= 2:
-                return max(free, new)
-        else:
-            flat = 0
-        free = max(free, new)
-    return free
-
-
-def _kernel_gate(weight_bytes: float, model_id: str,
-                 reserved_bytes: float = 0.0,
-                 floor_bytes: float = 0.0, *,
-                 streaming: bool = False, quiet: bool = False,
-                 freeing_bytes: Freeing = 0.0, settle: bool = True) -> None:
-    """The kernel's side of the same question: MLX accounting cannot see
-    other processes' pages (2026-08-25: another process's wired memory
-    let an 81 GB load through and Metal OOM'd). The weights wire once
-    they run, so a load that would leave less than the governor's kernel
-    floor unwired is deferred, not started. Reads the armed floor (0
-    without a governor: CLI paths, tests) and the memory not wired
-    (``kernel_vm.unwired_bytes``): other apps' memory counts, since the
-    kernel compresses or swaps it, and so do the model's own cached
-    pages, once. ``reserved_bytes`` is the RAM a resident streamed model
-    keeps (``preload_gate``), held back too, and ``floor_bytes`` the host
-    floor its arena leaves free. Both floors are free RAM kept for the
-    system, so the larger one applies. ``streaming`` marks a load whose
-    every-token weights are mlocked. ``freeing_bytes`` read as unwired,
-    after each sample. Each sample clears MLX's cache first when a take of
-    peer bytes landed since the last clear, cap or not: while a generation
-    holds MLX's wired limit raised, the cache reads as wired
-    (``gmlx.cluster.memory.clear_if_dirty``). ``settle`` False judges the
-    memory once, without waiting for it to rise (``_settle_unwired``)."""
-    try:
-        from gmlx.cluster import memory as cluster_memory
-
-        from .governor import armed_kernel_floor_bytes
-
-        floor = max(float(armed_kernel_floor_bytes() or 0.0),
-                    float(floor_bytes))
-        if floor <= 0 and reserved_bytes <= 0:
-            return
-        def sample():
-            cluster_memory.clear_if_dirty()
-            v = _mem_kernel.unwired_bytes()
-            return None if v is None else v + freeing_now(freeing_bytes)
-        free = sample()
-    except Exception:
-        return
-    need = float(weight_bytes)
-    hold = floor + max(0.0, float(reserved_bytes))
-    if need <= 0 or free is None or need <= free - hold:
-        return
-    if settle:
-        free = _settle_unwired(sample, free, need + hold)
-    if free is None or need <= free - hold:
-        return
-    kept = (f" and the {reserved_bytes / GB:.1f} GB of KV room, ring and "
-            "host overhead a resident streamed model keeps"
-            if reserved_bytes > 0 else "")
-    what = "every-token weights" if streaming else "weights"
-    _defer(
-        f"model load deferred: {model_id} {what} {weight_bytes / GB:.1f} GB "
-        f"exceed the {free / GB:.1f} GB of memory not wired less the "
-        f"{floor / GB:.1f} GB floor{kept} (other processes hold the rest "
-        f"wired). Retry when memory frees, or GMLX_OVERCOMMIT=1 "
-        f"overrides.", quiet=quiet, short=need - (free - hold))
+def _kernel_gate(*a, **k) -> None:
+    return _mem_policy._kernel_gate(*a, **k)
 
 
 def install_boot_table(gguf_path: str, weight_bytes: float | None,
                        model_id: str, env: dict | None = None,
                        kv_costs=None) -> dict | None:
-    """Derive, log, install, and gate the capacity table after a build.
-    Raises with the numbers when the configuration cannot fit at width
-    1 (unless GMLX_OVERCOMMIT=1, which logs that it is armed).
-    ``kv_costs`` as for :func:`derive_table`."""
+    """Derive, log, install, and gate the capacity table after a build."""
     global _TABLE
     t = derive_table(gguf_path, weight_bytes, env=env, kv_costs=kv_costs)
     if t is None:
@@ -1335,17 +1026,7 @@ def install_boot_table(gguf_path: str, weight_bytes: float | None,
         _log.warning("[capacity] GMLX_OVERCOMMIT=1 armed: boot refusal "
                      "and derived ceilings disabled")
         return t
-    if t["max_ctx"].get(1, 0) <= 0:
-        # The previous table stays installed: a refused table would
-        # price admission at zero context.
-        raise RuntimeError(
-            f"model cannot fit at width 1: {model_id} weights "
-            f"{t['weight_bytes'] / GB:.1f} GB + reserve "
-            f"{t['reserve_bytes'] / GB:.1f} GB leave no context inside "
-            f"the {t['budget_bytes'] / GB:.1f} GB working budget "
-            f"(working set {t['working_set_bytes'] / GB:.1f} GB, margin "
-            f"{t['margin']:.2f}). GMLX_OVERCOMMIT=1 overrides; for MoE "
-            f"models --stream-experts serves the experts from disk.")
+    _mem_policy.check_boot_table_fit(t, model_id)
     _TABLE = t
     return t
 
@@ -1441,3 +1122,9 @@ def max_context_at_width_1(gguf_path) -> int | None:
         return None
     v = t["max_ctx"].get(1)
     return int(v) if isinstance(v, int) and v > 0 else None
+
+
+def __getattr__(name: str):
+    if name in _MOVED_POLICY_ATTRS:
+        return getattr(_mem_policy, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -8,11 +8,12 @@ and in the memory not wired while MLX's wired limit is raised. At limit
 0 the kernel reads MLX's cache as unwired already."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mem_policy
 from types import SimpleNamespace
 
 import pytest
 
-from gmlx.cluster import memory as cm
+from gmlx.memory import reclaim as cm
 
 GB = 1 << 30
 BASE = 40 * GB          # the memory not wired, as the kernel reads it
@@ -40,7 +41,7 @@ def landed(monkeypatch):
 def _store_floor(monkeypatch):
     from gmlx.cache.apc_manager import GmlxAPCManager
 
-    monkeypatch.setattr("gmlx.serve.governor.armed_kernel_floor_bytes", lambda: 1)
+    monkeypatch.setattr(_mem_policy, "armed_kernel_floor_bytes", lambda: 1)
     return GmlxAPCManager._kernel_floor_hit()
 
 
@@ -62,8 +63,8 @@ def _idle_release(monkeypatch):
 def _governor_stats(monkeypatch):
     from gmlx.serve import governor
 
-    monkeypatch.setattr(governor, "_ARMED_FLOOR", 1)
-    monkeypatch.setattr(governor, "_kernel_waiters", lambda: 0)
+    monkeypatch.setattr(_mem_policy, "_ARMED_FLOOR", 1)
+    monkeypatch.setattr(_mem_policy, "_kernel_waiters", lambda: 0)
     return governor.governor_stats()["kernel_unwired_bytes"]
 
 

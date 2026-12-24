@@ -1702,10 +1702,10 @@ link.
 
 ## Peer bytes in the governor
 
-The memory governor (`gmlx/serve/governor.py`) frees the bytes this Mac
+The memory governor (`gmlx/memory/policy.py`) frees the bytes this Mac
 holds for its peers before its own caches. They are the prefix-cache
 snapshots held here for the segments other Macs placed on this Mac, and
-those segments while they are idle. `gmlx/cluster/memory.py` reads and
+those segments while they are idle. `gmlx/memory/reclaim.py` reads and
 frees them:
 
 - `peer_reclaimable_bytes()`: the snapshots, and the idle segments that
