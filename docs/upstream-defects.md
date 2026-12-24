@@ -324,7 +324,10 @@ print(f.getvalue().count("shape=rectangle"))  # 14 ops, 8 of them kernels
 ## Attention of head dim 72 or 80 takes its padding from the first call of the process
 
 - Dependency: mlx 0.32.5, GPU streams of a NAX GPU, measured. mlx 0.32.3 and 0.32.4 read the
-  key from the environment at each call, so each call got its own default.
+  key from the environment at each call, so each call got its own default. Fixed in mlx 0.33.0,
+  which reads `MLX_SDPA_PAD_HEAD_DIM` with default `-1` (auto) so neither a short nor a long
+  first call latches 0 or 1. `_pad_latches()` in `gmlx/upstream/attn_hd512.py` disables the pin
+  from 0.33 on.
 - Affected: `mx.fast.scaled_dot_product_attention` for full attention (more than 8 queries) of
   head dim 72 or 80 in float16 or bfloat16 with no logsumexp output, in a process that has not
   set `MLX_SDPA_PAD_HEAD_DIM` in the environment or in `mx.config`.
@@ -377,8 +380,8 @@ print(mx.config.get("MLX_SDPA_PAD_HEAD_DIM", 1))  # 0: a 1024-patch call now run
 
 ## The GPU backward of attention with sinks raises when the sinks take no gradient
 
-- Dependency: mlx 0.32.5, GPU streams, measured. mlx 0.32.3 runs its unfused backward for every
-  call with sinks, and the same 32 shapes pass on it.
+- Dependency: mlx 0.32.5 and 0.33.0, GPU streams, measured. mlx 0.32.3 runs its unfused
+  backward for every call with sinks, and the same 32 shapes pass on it.
 - Affected: a gradient through `mx.fast.scaled_dot_product_attention` with `sinks` on a shape the
   fused kernel takes (more than 8 queries of head dim 64, 72, 80, 96, 128, 192 or 256, of head
   dim 512 on a NAX GPU, or of query and key head dim 96 with value head dim 64; no array mask, no
@@ -430,8 +433,8 @@ mx.eval(mx.grad(f)(q))  # RuntimeError: [ScaledDotProductAttentionVJP] NYI: atte
 
 ## The GPU backward of attention with 8 queries or fewer raises
 
-- Dependency: mlx 0.32.5, GPU streams, measured. mlx 0.32.3 runs its unfused backward for these
-  calls, and the same 32 shapes pass on it.
+- Dependency: mlx 0.32.5 and 0.33.0, GPU streams, measured. mlx 0.32.3 runs its unfused
+  backward for these calls, and the same 32 shapes pass on it.
 - Affected: a gradient through `mx.fast.scaled_dot_product_attention` with 8 queries or fewer
   on a head dim the vector kernels take (64 and 128 measured), with or without sinks, in float32
   or bfloat16. A training step that feeds the model 8 queries or fewer is that case: under

@@ -82,9 +82,8 @@ Metal is available (or CPU with `KQUANT_FORCE_CPU=1`). It holds each full
 converted output tensor in host RAM before writing it, so peak host RAM is
 bounded by the largest single converted tensor plus one FP32 chunk.
 
-Version note: `--keep-codecs` is available on the unreleased `mlx-kquant`
-branch past `0.6.2`. Earlier released wheels (`0.6.0` through `0.6.2`) do not
-accept `--keep-codecs`.
+Version note: `--keep-codecs` is available from `mlx-kquant` `0.7.1` on.
+Earlier released wheels (`0.6.0` through `0.6.2`) do not accept `--keep-codecs`.
 
 ## Conversion options
 

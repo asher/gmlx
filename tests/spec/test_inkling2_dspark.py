@@ -452,6 +452,7 @@ def test_sliding_layers_see_the_anchor_rows_window(monkeypatch):
     assert seen == [WINDOW + BLOCK, 20 + BLOCK, WINDOW + BLOCK]
 
 
+@f32_exact
 def test_chunked_seeding_matches_one_shot_and_counts_every_row():
     from gmlx.spec.mtp_drafter import _cache_offset
 
@@ -658,6 +659,7 @@ def test_the_mainline_layout_is_its_own_container_too():
                              "blk.0.attn_q_norm.weight": None}) == "dflash_dspark"
 
 
+@f32_exact
 def test_the_mainline_layout_drafts_what_the_unsloth_layout_drafts():
     """The same weights in llama.cpp's mainline layout: the same window,
     the same block rows, and the same corrected logits and picks."""
