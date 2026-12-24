@@ -148,7 +148,9 @@ A verifier shapes everything the model learns:
 When moving from the 4-prompt smoke run to a real run, prepare a few
 dozen to a few hundred diverse training prompts plus a held-out
 `"split": "eval"` slice (or `--eval-prompts`), and raise `--steps` (for
-example, `50` to `200`). Eval runs automatically at step 0, every
+example, `50` to `200`). Drop `--learning-rate 1e-4` too. The smoke run
+uses a higher rate so that four steps show a change, and the default is
+steadier over longer runs. Eval runs automatically at step 0, every
 `--eval-every` steps (default `25`), and at completion.
 
 ## Time and memory

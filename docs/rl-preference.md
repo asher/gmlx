@@ -108,7 +108,7 @@ varies. Online pairs keep the terminating stop token.
 
 Pass `--init-adapter path/to/sft.gguf` to start RLVR, DPO, or SimPO from
 an existing GGUF LoRA adapter instead of the raw base model. For RLVR
-(using the same smoke-run settings as [Reinforcement learning](rl.md)):
+(using similar smoke-run settings to [Reinforcement learning](rl.md)):
 
 ```sh
 gmlx rl model.gguf --prompts prompts.jsonl --reward verifier.py:exact_int \
