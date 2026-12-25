@@ -17,7 +17,9 @@ from gmlx.cluster import placement
 from gmlx.cluster.errors import ClusterNoRoomError
 from gmlx.cluster.segment import ClusterSpec
 from gmlx.gen import prefill_decay as pd
-from gmlx.serve import capacity, governor, mem_preflight, memory, tick_guard
+from gmlx.memory import policy as governor
+from gmlx.serve import capacity, tick_guard
+import gmlx.memory as memory
 
 from tests.helpers import _real_apple_gpu
 
@@ -294,9 +296,9 @@ def test_a5_upfront_refusal_uses_kv_only_and_names_override(monkeypatch):
         tokenizer=SimpleNamespace(encode=lambda p: [1] * len(p)),
     )
     # Estimates never refuse up front (even 100k tokens KV > 1 GB room).
-    mem_preflight.preflight_prompt_memory(
+    _mem_policy.preflight_prompt_memory(
         rg, [1] * 10_000, args=SimpleNamespace(max_tokens=500_000))
-    mem_preflight.preflight_prompt_memory(rg, [1] * 100_000)
+    _mem_policy.preflight_prompt_memory(rg, [1] * 100_000)
 
 
 def test_a5_chunk_guard_does_not_fail_on_100x_estimate_and_shrinks_on_real_pressure(
@@ -462,8 +464,7 @@ def test_a6_stock_macos26_84pct_ws_with_default_limit_has_zero_margin(monkeypatc
     monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 0)
     monkeypatch.setattr(mx, "device_info", lambda: {
         "max_recommended_working_set_size": ws, "memory_size": mem})
-    assert capacity.margin(ws, mem) == 0.0
-    assert capacity.ceiling_bytes(ws) == pytest.approx(ws)
+    assert mem_ceiling.ceiling_bytes(ws) == pytest.approx(ws)
 
 
 def test_a2_overcommit_small_peer_pinned_cuts_and_min_overflow(monkeypatch):
@@ -564,7 +565,7 @@ def test_a5_measured_kv_bytes_reads_model_rates():
         _kq_admit_kv_rates={"full": {"rate": 1000.0, "window": None}},
     )
     rg = SimpleNamespace(model=model)
-    assert mem_preflight._measured_kv_bytes(rg, 1024) == pytest.approx(1024 * 1000.0)
+    assert _mem_policy._measured_kv_bytes(rg, 1024) == pytest.approx(1024 * 1000.0)
 
 
 def test_a5_governor_red_fails_prefill_when_no_decode_rows(monkeypatch):
@@ -612,7 +613,7 @@ def test_a5_32k_v41_prompt_admitted_on_macbook_share(monkeypatch):
         _preprocess_request=lambda p: p,
         tokenizer=SimpleNamespace(encode=lambda p: [1] * len(p)),
     )
-    mem_preflight.preflight_prompt_memory(rg, [1] * 32768)
+    _mem_policy.preflight_prompt_memory(rg, [1] * 32768)
     assert dsv41 is not None
 
 
@@ -621,48 +622,37 @@ def test_a5_32k_v41_prompt_admitted_on_macbook_share(monkeypatch):
 
 @pytest.mark.parametrize("gib", [16, 32, 64, 128, 256, 512])
 def test_a6_default_limit_uses_full_gpu_limit_and_zero_load_reserve(monkeypatch, gib):
-    monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
-    monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
-    monkeypatch.delenv("GMLX_ADMIT_RESERVE_GB", raising=False)
-    mem = gib * GiB
-    ws = capacity.working_set_for_ram(mem)
     import gmlx.memory.ceiling as mem_ceiling
 
+    mem = gib * GiB
+    ws = mem_ceiling.working_set_for_ram(mem)
     monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 0)
     monkeypatch.setattr(mx, "device_info", lambda: {
         "max_recommended_working_set_size": ws, "memory_size": mem})
-    assert capacity.margin(ws, mem) == 0.0
-    assert capacity.ceiling_bytes(ws) == pytest.approx(ws)
+    assert mem_ceiling.ceiling_bytes(ws) == pytest.approx(ws)
     assert memory.admit_reserve_bytes(ws) == 0.0
     assert placement.local_room_bytes() == pytest.approx(ws)
 
 
 def test_a6_raised_limits_128gb_vs_256gb(monkeypatch):
-    monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
-    monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
-    monkeypatch.delenv("GMLX_ADMIT_RESERVE_GB", raising=False)
-
     import gmlx.memory.ceiling as mem_ceiling
 
-    # 128 GiB at 114688 MB (112 GiB): 16 GiB outside (< 32 GB) -> keeps 5% margin,
-    # while admit_reserve_bytes is retired (always 0.0).
+    # 128 GiB at 114688 MB (112 GiB): no 5% margin and admit_reserve_bytes is 0.
     mem128 = 128 * GiB
     ws128 = 114688 * (1 << 20)
     monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 114688)
     monkeypatch.setattr(mx, "device_info", lambda: {
         "max_recommended_working_set_size": ws128, "memory_size": mem128})
-    assert capacity.margin() == 0.05
-    assert capacity.ceiling_bytes(ws128) == pytest.approx(ws128 * 0.95)
+    assert mem_ceiling.ceiling_bytes(ws128) == pytest.approx(ws128)
     assert memory.admit_reserve_bytes(ws128) == 0.0
 
-    # 256 GiB at 229376 MB (224 GiB): 32 GiB outside (>= 32 GB) -> 0 margin + 0 reserve.
+    # 256 GiB at 229376 MB (224 GiB): 0 margin + 0 reserve.
     mem256 = 256 * GiB
     ws256 = 229376 * (1 << 20)
     monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 229376)
     monkeypatch.setattr(mx, "device_info", lambda: {
         "max_recommended_working_set_size": ws256, "memory_size": mem256})
-    assert capacity.margin() == 0.0
-    assert capacity.ceiling_bytes(ws256) == pytest.approx(ws256)
+    assert mem_ceiling.ceiling_bytes(ws256) == pytest.approx(ws256)
     assert memory.admit_reserve_bytes(ws256) == 0.0
 
 
@@ -837,7 +827,6 @@ def test_chunk_guard_measures_working_peak_and_evicts_deficit_only(monkeypatch):
     monkeypatch.setattr(mx, "get_active_memory", lambda: active[0])
     monkeypatch.setattr(mx, "get_peak_memory", lambda: peak[0])
     monkeypatch.setattr(mx, "reset_peak_memory", lambda: peak.__setitem__(0, active[0]))
-    _mem_policy._PEAK_HIGH = 0.0
 
     batch = SimpleNamespace(
         uids=[7], model=SimpleNamespace(config=SimpleNamespace(num_attention_heads=8)),
@@ -855,7 +844,6 @@ def test_chunk_guard_measures_working_peak_and_evicts_deficit_only(monkeypatch):
     assert seen_steps == [512]
     assert reclaimed == []
     assert batch._kq_chunk_peaks == {512: pytest.approx(1.0e9)}
-    assert _mem_policy._PEAK_HIGH == pytest.approx(5e9)
 
     # Chunk 2: 512 is measured over 0.6 GB and 256 is unmeasured -> tries 256 without evicting.
     assert pd._prefill_chunk_guard(batch, 1024) == 256
@@ -963,6 +951,7 @@ def test_chunk_guard_shrinks_near_limit_stops_at_macos_limit(monkeypatch):
     monkeypatch.setattr(_mem_reclaim, "run_step_c", lambda *a, **k: (0, 0))
     monkeypatch.setattr(_mem_reclaim, "run_step_d", lambda *a, **k: (0, 0))
     monkeypatch.setattr(mem_ceiling, "macos_gpu_limit_bytes", lambda: 120.3e9)
+    monkeypatch.setattr(mem_ceiling._kernel, "ram_bytes", lambda: 128.0 * GiB)
     monkeypatch.setattr(pd, "_transient_price", lambda *a, **k: 10.0e9)
 
     batch = SimpleNamespace(

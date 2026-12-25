@@ -7,7 +7,7 @@ import queue
 
 import pytest
 
-import gmlx.serve.idle_release as ir
+import gmlx.memory.policy as ir
 import gmlx.serve.residency_keepalive as rk
 from gmlx._vendor.mlx_vlm.server import generation as _GEN
 

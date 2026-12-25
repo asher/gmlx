@@ -216,9 +216,9 @@ def payload_room() -> int:
     read as free while the wired limit is raised, as a read on each frame
     never clears (``memory.landed_wired``); else its free pages off macOS,
     else its RAM."""
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as kernel_vm
 
-    from . import memory
+    from gmlx.memory import reclaim as memory
 
     got = kernel_vm.unwired_bytes()
     if got is not None:

@@ -43,7 +43,7 @@ def total_ram_bytes() -> int | None:
 def classify_fit(size_bytes: int, ram_bytes: int | None = None) -> str | None:
     """``fits`` / ``tight`` / ``over`` for a model of ``size_bytes``, or ``None``
     when the size or RAM is unknown. The share bars are capacity's."""
-    from gmlx.serve.capacity import classify_weight_share
+    from gmlx.memory.ceiling import classify_weight_share
 
     if ram_bytes is None:
         ram_bytes = total_ram_bytes()

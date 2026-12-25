@@ -113,3 +113,65 @@ def test_memory_package_import_is_lazy_and_does_not_import_mlx():
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
     assert proc.stdout.strip() == "OK"
+
+
+_DELETED_SHIMS = (
+    "serve/kernel_vm.py",
+    "stream/wired_limit.py",
+    "serve/idle_release.py",
+    "serve/governor.py",
+    "serve/memory.py",
+    "cluster/memory.py",
+)
+
+_RETIRED_ENV_VARS = frozenset({
+    "GMLX_PREFLIGHT_MEM",
+    "GMLX_TOOL_PREFLIGHT",
+    "GMLX_GOV_MARGIN",
+    "GMLX_GOV_RESERVE_GB",
+    "GMLX_ADMIT_RESERVE_GB",
+    "GMLX_GOV_THROTTLE_CACHE_GB",
+    "GMLX_GOV_KY",
+    "GMLX_GOV_DY",
+    "GMLX_GOV_KO",
+    "GMLX_GOV_RUNG_TICKS",
+    "GMLX_GOV_SHEDS_PER_MIN",
+    "GMLX_GOV_REFUSAL_BACKOFF_S",
+    "GMLX_GOV_MIN_DWELL_S",
+    "GMLX_DECODE_PRESSURE",
+})
+
+
+def test_deleted_compatibility_shims_are_gone():
+    present = [rel for rel in _DELETED_SHIMS if (_ROOT / rel).exists()]
+    assert present == [], f"retired shim modules still present: {present}"
+
+
+def test_retired_memory_env_vars_do_not_appear_in_gmlx():
+    offenders: dict[str, list[str]] = {}
+    for rel, tree in _owned_modules():
+        docstring_nodes: set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(
+                node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            ):
+                if (
+                    node.body
+                    and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)
+                ):
+                    docstring_nodes.add(id(node.body[0].value))
+        hits: set[str] = set()
+        for node in ast.walk(tree):
+            if id(node) in docstring_nodes:
+                continue
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and node.value in _RETIRED_ENV_VARS
+            ):
+                hits.add(node.value)
+        if hits:
+            offenders[rel] = sorted(hits)
+    assert offenders == {}, f"owned files reading retired env vars: {offenders}"

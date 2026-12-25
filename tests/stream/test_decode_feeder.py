@@ -19,7 +19,7 @@ import mlx.core as mx
 from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
 
 import gmlx.stream.budget
-import gmlx.serve.kernel_vm
+import gmlx.memory.kernel
 from gmlx.load.loader import _resolve_feeder_defaults
 from gmlx.stream.budget import _decode_arena_bytes
 from gmlx.stream.expert_streaming import install_expert_streaming
@@ -105,16 +105,17 @@ def _make_feeder(monkeypatch, tmp_path, slots_per_layer=2, n_layers=2,
     # Residency defaults on for streamed runs; the fake numpy arena has no
     # Metal buffer to insert, so keep it off here.
     monkeypatch.setenv("GMLX_GPU_RESIDENT", "0")
+    offsets, modules = _make_fixture(tmp_path, n_layers, down_scale, fused)
+    per_expert = sum(_STRIDE.values())
+    feeder = DecodeFeeder(
+        offsets, modules, arena_bytes=slots_per_layer * per_expert * n_layers,
+        lend_bytes=lend_bytes, ring_share=ring_share,
+    )
     if not pressure:
         # Keep residency tests deterministic: never read the host's real
         # memory-pressure level.
-        monkeypatch.setenv("GMLX_DECODE_PRESSURE", "0")
-    offsets, modules = _make_fixture(tmp_path, n_layers, down_scale, fused)
-    per_expert = sum(_STRIDE.values())
-    return DecodeFeeder(
-        offsets, modules, arena_bytes=slots_per_layer * per_expert * n_layers,
-        lend_bytes=lend_bytes, ring_share=ring_share,
-    ), modules
+        feeder._pressure_on = False
+    return feeder, modules
 
 
 def _arena_slot(feeder, li, kind, slot):
@@ -236,9 +237,9 @@ def _pressure_setup(monkeypatch, level, *, cooldown=1000, regrow_polls=2):
 
 
 def test_pressure_shrink_keeps_hot_experts(monkeypatch, tmp_path):
-    """A warning-level poll steps the target down one _PRESSURE_STEP_FRAC;
-    each layer reallocates at its own stage call, carrying its most popular
-    residents byte-for-byte and dropping the coldest."""
+    """A warning-level poll steps the target down one _PRESSURE_STEP_FRAC via
+    gmlx.memory.policy; each layer reallocates at its own stage call, carrying
+    its most popular residents byte-for-byte and dropping the coldest."""
     level = {"v": 1}
     _pressure_setup(monkeypatch, level)
     feeder, _ = _make_feeder(
@@ -268,6 +269,22 @@ def test_pressure_shrink_keeps_hot_experts(monkeypatch, tmp_path):
     assert feeder.arena_bytes < before
     if feeder.locked_bytes:
         assert feeder.locked_bytes == feeder.arena_bytes
+
+
+def test_owner_evict_bytes_shrinks_and_keeps_hot_experts(monkeypatch, tmp_path):
+    """Owner-driven evict_bytes steps the target down and preserves hot
+    experts byte-for-byte while dropping the coldest."""
+    level = {"v": 1}
+    _pressure_setup(monkeypatch, level)
+    feeder, _ = _make_feeder(monkeypatch, tmp_path, slots_per_layer=4)
+    feeder.stage(0, np.array([0, 1, 2, 3]))
+    feeder.stage(0, np.array([0, 1]))
+    freed = feeder.evict_bytes(feeder._per_expert[0])
+    assert freed > 0
+    assert feeder._pressure_steps == 1
+    assert feeder._slots[0] == 3
+    assert feeder._slot_of[0][3] == -1
+    assert feeder._slot_of[0][0] >= 0 and feeder._slot_of[0][1] >= 0
 
 
 def test_pressure_critical_steps_twice_and_floors(monkeypatch, tmp_path):
@@ -351,19 +368,6 @@ def test_pressure_regrow_after_sustained_normal(monkeypatch, tmp_path):
         assert _arena_slot(feeder, 0, kind, s) == _expert_bytes(0, kind, 3)
     if feeder.locked_bytes:
         assert feeder.locked_bytes == feeder.arena_bytes
-
-
-def test_pressure_disabled_by_env(monkeypatch, tmp_path):
-    import gmlx.stream.decode_feeder as dfm
-
-    def _boom():
-        raise AssertionError("pressure polled while disabled")
-
-    monkeypatch.setattr(dfm, "_PRESSURE_POLL_EVERY", 1)
-    monkeypatch.setattr(dfm, "_pressure_level", _boom)
-    feeder, _ = _make_feeder(monkeypatch, tmp_path, slots_per_layer=4)
-    feeder.stage(0, np.array([0]))
-    assert feeder._slots[0] == 4
 
 
 def test_arena_budget_math(monkeypatch):

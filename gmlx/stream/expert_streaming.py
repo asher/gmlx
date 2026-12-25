@@ -45,7 +45,7 @@ from .budget import (_decode_arena_bytes, _prefill_ring_reason,
 from .budget import pool_bytes as _priced_pool_bytes
 from .stack_unmap import STAMP as _STACKS_STAMP
 from .stack_unmap import stacks_remapped, unmap_stacks
-from .wired_limit import (_neutralize_wired_limit_sweep,
+from gmlx.memory.limits import (_neutralize_wired_limit_sweep,
                           configure_cpu_device)
 
 
@@ -2649,7 +2649,7 @@ def install_expert_streaming(
             )
     if table_untracked:
         from gmlx.stream.table_stream import untracked_table_gguf_names
-        from gmlx.stream.wired_limit import note_untracked_tables
+        from gmlx.memory.limits import note_untracked_tables
 
         note_untracked_tables(untracked_table_gguf_names(model),
                               table_untracked)

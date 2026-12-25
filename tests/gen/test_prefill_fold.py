@@ -592,7 +592,7 @@ def _reserving_manager(monkeypatch):
     from gmlx._vendor.mlx_vlm import apc
     from gmlx.cache.apc_manager import GmlxAPCManager
     import gmlx.gen.prefill_decay as prefill_decay
-    import gmlx.serve.capacity as capacity
+    import gmlx.memory.ceiling as capacity
 
     gb = 1 << 30
     for k in ("APC_NUM_BLOCKS", "APC_EXACT_CACHE_ENTRIES",

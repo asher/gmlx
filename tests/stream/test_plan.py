@@ -172,19 +172,17 @@ def test_plan_path_none_for_dense(tmp_path):
 
 
 def test_ceiling_for_margin_and_reserve(monkeypatch):
-    monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
-    monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
     # Default stock ratios (3/4 on 128 GiB, 2/3 on 8/16 GiB): ceiling is ws itself.
     ram = 128 * GiB
     assert sp.ceiling_for(ram, ram * 0.75) == pytest.approx(ram * 0.75)
     for ram in (16 * GiB, 8 * GiB):
         assert sp.ceiling_for(ram, ram * 2 / 3) == pytest.approx(ram * 2 / 3)
-    # Raised limits leaving < 32 GB outside keep the 5% margin; default reserve is 0.
+    # Raised limits keep 0% margin; default reserve is 0.
     ram = 32 * GiB
-    assert sp.ceiling_for(ram, ram * 0.84) == pytest.approx(ram * 0.84 * 0.95)
+    assert sp.ceiling_for(ram, ram * 0.84) == pytest.approx(ram * 0.84)
     ram = 8 * GiB
-    assert sp.ceiling_for(ram, ram * 0.84) == pytest.approx(ram * 0.84 * 0.95)
-    # Explicit server.reserve_gb binds when RAM - reserve < ws * 0.95.
+    assert sp.ceiling_for(ram, ram * 0.84) == pytest.approx(ram * 0.84)
+    # Explicit server.reserve_gb binds when RAM - reserve < ws.
     from gmlx.memory import ceiling as mem_ceiling
 
     mem_ceiling.set_server_reserve_gb(2.0)
@@ -244,7 +242,7 @@ def test_flash_next_streams_from_32_gib_and_keeps_its_experts_from_128(
     from 128 to 192 that holds its experts. The refresh script records
     this ladder as streams_from_gib. GMLX_STREAM_PLE=0 keeps the table:
     the model streams at 128 and is resident from 192."""
-    from gmlx.serve.capacity import working_set_for_ram
+    from gmlx.memory.ceiling import working_set_for_ram
 
     for var in ("GMLX_STREAM_PLE", "GMLX_GOV_MARGIN", "GMLX_GOV_RESERVE_GB",
                 "GMLX_DECODE_KV_RESERVE_GB", "GMLX_DECODE_PROCESS_GB",
@@ -302,7 +300,7 @@ def flat_room(monkeypatch):
 
 def test_box_plan_verdicts(flat_room, monkeypatch):
     ram, ws = 60e9, 45e9
-    ceiling = 45e9 * 0.95
+    ceiling = 45e9
     room = 1 * GiB
     floor = 6.5 * GiB          # 4 GiB base on a small box + 2.5 GiB page cache
     b = sp.box_plan(_model(total=10e9, expert=8e9), ram_bytes=ram, ws_bytes=ws)
@@ -313,7 +311,7 @@ def test_box_plan_verdicts(flat_room, monkeypatch):
     assert b.verdict == sp.VERDICT_TOO_BIG
     assert b.short_bytes == pytest.approx(50e9 + room - ceiling, abs=2)
     assert b.arena_bytes == 0
-    b = sp.box_plan(_model(total=241.5e9, expert=200e9), ram_bytes=ram,
+    b = sp.box_plan(_model(total=243.5e9, expert=200e9), ram_bytes=ram,
                     ws_bytes=ws)
     assert b.verdict == sp.VERDICT_PAGE_CACHE
     assert 0 < b.arena_bytes < GiB
@@ -555,19 +553,21 @@ def test_box_plan_prices_the_chunk_the_pool_and_the_host(priced_room,
     assert b.verdict == sp.VERDICT_STREAMS and b.ring_shared_bytes == 5e9
     assert "host overhead 10.7 GB" in sp.box_lines(m, b)[0]
     assert sp.to_dict(m, b)["box"]["host_bytes"] == 10 * GiB
-    for box_ws in (ws, 0.75 * ram):
-        base = sp.box_plan(m, ram_bytes=ram, ws_bytes=box_ws).arena_bytes
-        monkeypatch.setenv("GMLX_DECODE_RESIDENT_CACHE_GB", "1")
-        again = sp.box_plan(m, ram_bytes=ram, ws_bytes=box_ws)
-        assert again.arena_bytes == base
-        monkeypatch.delenv("GMLX_DECODE_RESIDENT_CACHE_GB")
+    # At 128 GiB with raised 112 GiB limit: 16 GiB outside < floor+host (17.2 GiB),
+    # so the stock 0.75 * ram limit holds both outside the ceiling.
+    b_stock = sp.box_plan(m, ram_bytes=ram, ws_bytes=0.75 * ram)
+    base = b_stock.arena_bytes
+    monkeypatch.setenv("GMLX_DECODE_RESIDENT_CACHE_GB", "1")
+    again = sp.box_plan(m, ram_bytes=ram, ws_bytes=0.75 * ram)
+    assert again.arena_bytes == base
+    monkeypatch.delenv("GMLX_DECODE_RESIDENT_CACHE_GB")
     # A host overhead past the RAM outside the ceiling: the excess comes
     # out of the arena, byte for byte.
-    outside = ram - b.ceiling_bytes - b.floor_bytes
+    outside = ram - b_stock.ceiling_bytes - b_stock.floor_bytes
     monkeypatch.setenv("GMLX_DECODE_PROCESS_GB", "0")
     monkeypatch.setenv("GMLX_DECODE_RESIDENT_CACHE_GB", str(outside / GiB + 5))
-    over = sp.box_plan(m, ram_bytes=ram, ws_bytes=ws)
-    assert over.arena_bytes == pytest.approx(b.arena_bytes - 5 * GiB, abs=2)
+    over = sp.box_plan(m, ram_bytes=ram, ws_bytes=0.75 * ram)
+    assert over.arena_bytes == pytest.approx(base - 5 * GiB, abs=2)
 
 
 def test_a_chunk_past_the_ceiling_still_streams_without_an_arena(priced_room):
@@ -575,21 +575,23 @@ def test_a_chunk_past_the_ceiling_still_streams_without_an_arena(priced_room):
     page cache gives back, so a chunk too big for the ceiling costs the
     arena and the ring, not the verdict."""
     ram, ws = priced_room
-    b = sp.box_plan(_chunked(100 * GiB, total=220e9, expert=200e9, ring=5e9),
+    b = sp.box_plan(_chunked(115 * GiB, total=220e9, expert=200e9, ring=5e9),
                     ram_bytes=ram, ws_bytes=ws)
     assert b.room.bytes > b.ceiling_bytes
     assert b.room.fit_bytes == pytest.approx(8e9)
     assert b.verdict == sp.VERDICT_PAGE_CACHE
     assert b.arena_bytes == 0 and not b.ring_fits and b.short_bytes == 0
-    b = sp.box_plan(_chunked(40 * GiB, total=230e9, expert=120e9),
+    b = sp.box_plan(_chunked(40 * GiB, total=235e9, expert=120e9),
                     ram_bytes=ram, ws_bytes=ws)
     assert b.verdict == sp.VERDICT_TOO_BIG
-    assert b.short_bytes == pytest.approx(110e9 + 8e9 - b.ceiling_bytes, abs=2)
+    assert b.short_bytes == pytest.approx(115e9 + 8e9 - b.ceiling_bytes, abs=2)
 
 
 def test_box_plan_arena_capped_at_experts(flat_room, monkeypatch):
     # A MoE file over RAM whose experts still fit under the ceiling.
-    monkeypatch.setenv("GMLX_GOV_RESERVE_GB", "1")
+    from gmlx.memory import ceiling as mem_ceiling
+
+    mem_ceiling.set_server_reserve_gb(1.0)
     monkeypatch.setenv("GMLX_DECODE_RAM_FLOOR_GB", "1")
     monkeypatch.setenv("GMLX_DECODE_PAGECACHE_GB", "0")
     b = sp.box_plan(_model(total=52e9, expert=20e9), ram_bytes=60e9, ws_bytes=60e9)
@@ -599,7 +601,7 @@ def test_box_plan_arena_capped_at_experts(flat_room, monkeypatch):
 
 def test_box_plan_none_without_a_box(monkeypatch):
     import gmlx.load.memfit as memfit
-    import gmlx.serve.capacity as cap
+    import gmlx.memory.ceiling as cap
     monkeypatch.setattr(cap, "working_set_bytes", lambda: None)
     monkeypatch.setattr(memfit, "total_ram_bytes", lambda: None)
     assert sp.box_plan(_model(total=10, expert=5)) is None
@@ -610,14 +612,14 @@ def test_lines_and_dict(flat_room):
     m = _model(total=220e9, expert=200e9, ring=30e9)
     b = sp.box_plan(m, ram_bytes=ram, ws_bytes=ws)
     lines = sp.box_lines(m, b)
-    assert lines[0].startswith("this Mac: 56 GB RAM, ceiling 42.8 GB, KV room 1.1 GB (flat")
+    assert lines[0].startswith("this Mac: 56 GB RAM, ceiling 45.0 GB, KV room 1.1 GB (flat")
     assert "decode arena" in lines[1] and "a cold token reads about 25.0 GB" in lines[1]
     assert lines[2].startswith("prefill ring 30.0 GB exceeds the arena")
     assert lines[-1].startswith("=> streams with --stream-experts")
     assert "cannot stream" in sp.box_lines(
         m, sp.box_plan(_model(total=250e9, expert=200e9), ram_bytes=ram, ws_bytes=ws))[-1]
     assert "page cache" in sp.box_lines(
-        m, sp.box_plan(_model(total=241.5e9, expert=200e9), ram_bytes=ram, ws_bytes=ws))[-1]
+        m, sp.box_plan(_model(total=243.5e9, expert=200e9), ram_bytes=ram, ws_bytes=ws))[-1]
     assert "streaming is optional" in sp.box_lines(
         m, sp.box_plan(_model(total=10e9, expert=8e9), ram_bytes=ram, ws_bytes=ws))[-1]
     assert sp.model_line(m).startswith("every-token weights 20.0 GB, routed experts 200.0 GB (4 layers, 64 experts, 8 per token), prefill ring 30.0 GB")

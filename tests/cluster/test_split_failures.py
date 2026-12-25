@@ -26,7 +26,7 @@ from gmlx.cluster.identity import gguf_identity
 from gmlx.cluster.protocol import Op
 from gmlx.config import ModelClusterCfg
 from gmlx.serve import tick_guard as tg
-from gmlx.serve.capacity import DrainDeferred
+from gmlx.memory.policy import DrainDeferred
 from split_macs import PROMPT, Mac, Spec, drive, pair_both, segments, whole_logits, wont_fit
 from test_loader_api import _mint_tiny_llama
 from test_residency import GB

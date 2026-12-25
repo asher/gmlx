@@ -19,7 +19,8 @@ import mlx.core as mx
 
 from gmlx.cache import kv_cache
 from gmlx.cache.apc_manager import GmlxAPCManager
-from gmlx.cluster import contract, coordinator, hop, memory
+from gmlx.cluster import contract, coordinator, hop
+from gmlx.memory import reclaim as memory
 from gmlx.cluster import protocol as P
 from gmlx.cluster.cache import RemoteSegmentCache
 from gmlx.cluster.errors import ClusterCacheMiss, ClusterLinkError, ClusterProtocolError, \

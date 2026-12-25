@@ -6,6 +6,7 @@ and streams as a tracked table streams on main. A load no check cleared,
 as gmlx kld or train, reads it from the file as on main."""
 from __future__ import annotations
 
+from gmlx.memory import ceiling as _mc
 import gc
 
 import numpy as np
@@ -170,7 +171,7 @@ def test_a_held_table_drops_to_an_untracked_map_under_the_cap(
     import gmlx.stream.table_readahead as tra
 
     path, table = q4_gguf
-    assert capacity.decide_cap([(path, None)])
+    assert _mc.decide_cap([(path, None)])
     ts.allow_table_hold(path)
     ref = _Model(kq.load_gguf(path, zero_copy=False)[0])
     ids = mx.array(IDS, dtype=mx.int32)
@@ -250,7 +251,7 @@ def test_a_drop_a_load_asks_for_is_made_off_the_worker(q4_gguf, monkeypatch):
     import gmlx.stream.table_readahead as tra
 
     path, table = q4_gguf
-    assert capacity.decide_cap([(path, None)])
+    assert _mc.decide_cap([(path, None)])
     ts.allow_table_hold(path)
     ref = _Model(kq.load_gguf(path, zero_copy=False)[0])
     ids = mx.array(IDS, dtype=mx.int32)
@@ -317,7 +318,7 @@ def test_a_worker_that_waits_on_the_drops_maps_gathers_on_its_own_thread(
 
     monkeypatch.setenv("GMLX_TABLE_READAHEAD", readahead)
     path, table = q4_gguf
-    assert capacity.decide_cap([(path, None)])
+    assert _mc.decide_cap([(path, None)])
     ts.allow_table_hold(path)
     ref = _Model(kq.load_gguf(path, zero_copy=False)[0])
     ids = mx.array(IDS, dtype=mx.int32)
@@ -404,7 +405,7 @@ def test_a_drop_that_raises_after_its_swap_counts_its_memory_freed(
     monkeypatch.setattr(th, "_FAILED", {})
     monkeypatch.setattr(th, "_ON_FAILED", [])
     path, table = q4_gguf
-    assert capacity.decide_cap([(path, None)])
+    assert _mc.decide_cap([(path, None)])
     ts.allow_table_hold(path)
     ref = _Model(kq.load_gguf(path, zero_copy=False)[0])
     ids = mx.array(IDS, dtype=mx.int32)

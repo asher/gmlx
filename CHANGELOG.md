@@ -82,6 +82,20 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   chunk.
 - Experimental cluster mode coordinates remote memory reclaim across paired
   Macs without breaking mixed-version skew links.
+- Removed the 5% raised-limit GPU margin and the fixed 10% RAM reserve
+  (replaced by optional `server.reserve_gb`), and changed `run`, `chat`,
+  `image`, `video` and `rl` preflights to refuse only on known weights over
+  the GPU limit while warning on estimates.
+
+### Removed
+
+- Removed 14 retired memory tuning environment variables (`GMLX_PREFLIGHT_MEM`,
+  `GMLX_TOOL_PREFLIGHT`, `GMLX_GOV_MARGIN`, `GMLX_GOV_RESERVE_GB`,
+  `GMLX_ADMIT_RESERVE_GB`, `GMLX_GOV_THROTTLE_CACHE_GB`, `GMLX_GOV_KY`,
+  `GMLX_GOV_DY`, `GMLX_GOV_KO`, `GMLX_GOV_RUNG_TICKS`,
+  `GMLX_GOV_SHEDS_PER_MIN`, `GMLX_GOV_REFUSAL_BACKOFF_S`,
+  `GMLX_GOV_MIN_DWELL_S`, `GMLX_DECODE_PRESSURE`) and 10 retired governor
+  counters from `/v1/metrics`.
 
 ### Fixed
 

@@ -158,76 +158,57 @@ def test_unified_reclaim_registry_covers_all_cache_families(monkeypatch):
     assert not any(k in ("apc", "anchors", "sidecars") for _n, k, _b, _e in reclaim.reclaimables())
 
 
-def test_wait_for_macos_room_and_credit_pending_respect_governor_arg(monkeypatch):
-    """Passing a custom governor stub to _credit_pending / _wait_for_macos_room
-    uses the stub's hooks rather than silently calling policy globals."""
+def test_wait_for_macos_room_clears_cache_until_positive(monkeypatch):
+    """_wait_for_macos_room clears MLX cache and polls macos_headroom_bytes
+    until room becomes positive."""
     clears = []
-    reads = [(-40.0, 100.0), (50.0, 100.0)]
+    reads = [-40.0, 50.0]
 
-    class _StubGov:
-        def _clear_cache(self):
-            clears.append(1)
-
-        def _headroom_and_ws(self, margin):
-            assert margin == 0.0
-            return reads.pop(0) if reads else (50.0, 100.0)
-
-        def _shed_pending(self):
-            return 25
-
-    stub = _StubGov()
-    assert policy._credit_pending(100.0, stub) == 125.0
+    monkeypatch.setattr(reclaim, "_clear_mlx_cache_measured", lambda: clears.append(1) or 0.0)
+    monkeypatch.setattr(ceiling, "macos_headroom_bytes", lambda: reads.pop(0) if reads else 50.0)
     monkeypatch.setattr(policy, "_poll_sleep", lambda _s: None)
     monkeypatch.setenv("GMLX_PREFILL_WAIT_S", "1.0")
-    head, ws = policy._wait_for_macos_room(stub, -5.0, 100.0)
-    assert head == 75.0 and ws == 100.0 and len(clears) == 2
+    head, ws = policy._wait_for_macos_room(None, -5.0, 100.0)
+    assert head == 50.0 and ws == 100.0 and len(clears) == 2
 
 
-def test_policy_and_metrics_readiness_and_shim_parity(monkeypatch):
-    """Core memory policy gates, readiness_pressure, and compat shims return
-    identical answers to the moved modules."""
-    from gmlx.serve import capacity, governor, idle_release, mem_preflight, memory
-
-    # readiness_pressure matches governor band.
-    monkeypatch.setattr(policy, "governor_stats", lambda: {"band": "green"})
+def test_policy_and_metrics_readiness_and_known_weight_gates(monkeypatch):
+    """Core memory policy gates, readiness_pressure, and Rule 2 weight refusal."""
+    # readiness_pressure delegates directly to policy.readiness_pressure().
+    monkeypatch.setattr(policy, "readiness_pressure", lambda: (False, "none"))
     assert metrics.readiness_pressure() is False
-    monkeypatch.setattr(policy, "governor_stats", lambda: {"band": "yellow"})
+    monkeypatch.setattr(policy, "readiness_pressure", lambda: (False, "a"))
     assert metrics.readiness_pressure() is False
-    monkeypatch.setattr(policy, "governor_stats", lambda: {"band": "orange"})
+    monkeypatch.setattr(policy, "readiness_pressure", lambda: (True, "c"))
     assert metrics.readiness_pressure() is True
-    monkeypatch.setattr(policy, "governor_stats", lambda: {"band": "red"})
+    monkeypatch.setattr(policy, "readiness_pressure", lambda: (True, "e"))
     assert metrics.readiness_pressure() is True
 
-    # over_budget & check_boot_table_fit parity through capacity shim.
+    # over_budget & check_boot_table_fit.
     monkeypatch.setattr(ceiling, "overcommit", lambda: False)
     monkeypatch.setattr(ceiling, "working_budget_bytes", lambda: 50.0 * GB)
-    assert capacity.over_budget(40 * GB) is None
-    assert capacity.over_budget(60 * GB) == 50.0 * GB
+    assert policy.over_budget(40 * GB) is None
+    assert policy.over_budget(60 * GB) == 50.0 * GB
     with pytest.raises(RuntimeError, match="model weights do not fit"):
         policy.check_boot_table_fit(
             {
                 "overcommit": False,
                 "max_ctx": {1: 0},
                 "weight_bytes": 60 * GB,
-                "reserve_bytes": 2 * GB,
+                "reserve_bytes": 0,
                 "budget_bytes": 50 * GB,
                 "working_set_bytes": 64 * GB,
-                "margin": 0.05,
+                "margin": 0.0,
             },
             "test-model",
         )
 
-    # check_tool_fit exits 2 on unfit estimate and passes on fit estimate.
-    policy.check_tool_fit({"fits": True}, lambda e: "nope")
+    # check_tool_fit exits 2 ONLY when known weights exceed limit; KV estimate warns.
+    policy.check_tool_fit({"fits": True, "weights": 10 * GB, "working_set": 64 * GB}, lambda e: "nope")
+    policy.check_tool_fit({"fits": False, "weights": 10 * GB, "working_set": 64 * GB}, lambda e: "kv over")
     with pytest.raises(SystemExit) as exc:
-        policy.check_tool_fit({"fits": False}, lambda e: "does not fit")
+        policy.check_tool_fit({"fits": False, "weights": 80 * GB, "working_set": 64 * GB}, lambda e: "weights over")
     assert exc.value.code == 2
-
-    # Compat shim symbols delegate to gmlx.memory.
-    assert governor.governor_stats() == metrics.governor_stats()
-    assert idle_release.keep_buffers() == policy.keep_buffers()
-    assert memory.Projection is policy.Projection
-    assert mem_preflight.available_drained_bytes() == policy.available_drained_bytes()
     assert kernel.armed_kernel_floor_bytes() == 0.0 or isinstance(
         kernel.armed_kernel_floor_bytes(), float
     )

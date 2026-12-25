@@ -7,6 +7,7 @@ footprint + clock + in-flight reader, so no GPU and no model files - save the
 media wired hold tests, which read MLX's own wired limit on a Metal device."""
 from __future__ import annotations
 
+from gmlx.memory import ceiling as _mc, policy as _mp
 from gmlx.memory import policy as _mem_policy
 import contextlib
 import contextvars
@@ -523,7 +524,7 @@ def test_deferred_load_inside_the_handler_is_the_typed_503(monkeypatch, request)
     from fastapi import FastAPI, HTTPException
     from fastapi.testclient import TestClient
 
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
     import gmlx.serve.patches.capacity_routes as cr
 
     from gmlx.config import build_config
@@ -1024,7 +1025,6 @@ def _h3_entry(monkeypatch, variant, size, seconds, budget=120 * GB,
     of ``extra`` bytes beside the recipe's and with the encoder's mmproj
     when ``mmproj``. FastH3 runs as on an M5 with an mlx-kquant that has
     its sparse attention."""
-    from gmlx.serve import capacity
     from gmlx.video import loader, memfit, pipeline, registry
     from gmlx.video.registry import get_family
     from video_fixtures import H3_HEADER, fixture_view
@@ -1046,7 +1046,7 @@ def _h3_entry(monkeypatch, variant, size, seconds, budget=120 * GB,
     monkeypatch.setattr(memfit, "tower_bytes", lambda p: {
         "mmproj": _TOWER}[p])
     monkeypatch.setattr(pipeline, "vet_adapter", lambda *a, **k: None)
-    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: budget)
+    monkeypatch.setattr(_mc, "working_budget_bytes", lambda: budget)
     return types.SimpleNamespace(
         id=variant, path="fdit" if fast else "dit", variant=None,
         encoder="enc", vae="vae", audio_vae="audio",
@@ -1227,15 +1227,12 @@ _COND = 1024 * 5120 * 4
 
 
 def test_a_tight_video_entry_keeps_one_cond_in_the_tensor_cache(
-        monkeypatch):
+        monkeypatch, caplog):
     """A video entry books the step routes' tensor cache at no less than
     one cond of its priced rows, and every other cache at the share its
-    clip leaves. h3 at 1344x768 for 5 s needs its bare clip and one cond
-    on a 32 GB Mac's budget, and is refused one byte under that, the
-    need shown rounded up and the budget down."""
-    from gmlx.serve import capacity
+    clip leaves. One byte under the estimated peak (while known phase weights
+    still fit), it warns and proceeds at cache_share=0.0."""
     from gmlx.serve import video_service as vs
-    from gmlx.video import memfit
 
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
     _full, bare = _bare(monkeypatch, "h3", "1344x768", 5)
@@ -1243,13 +1240,18 @@ def test_a_tight_video_entry_keeps_one_cond_in_the_tensor_cache(
     got = vs.entry_plan(_h3_entry(monkeypatch, "h3", "1344x768", 5, need))
     assert (got.cache_share, got.footprint, got.tensor_floor) == (
         0.0, need, _COND)
-    with pytest.raises(memfit.VideoMemoryError) as e:
-        vs.entry_plan(_h3_entry(monkeypatch, "h3", "1344x768", 5, need - 1))
-    assert str(e.value) == (
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.serve.video_service"):
+        warned = vs.entry_plan(_h3_entry(monkeypatch, "h3", "1344x768", 5, need - 1))
+    assert warned.cache_share == 0.0
+    assert any(
         "video model 'h3' needs 19.76 GiB for one 1344x768 clip of 124 "
         "frames, over the working budget of 19.75 GiB. Set a smaller "
-        "defaults.size or defaults.seconds. GMLX_OVERCOMMIT=1 overrides.")
-    budget = capacity.ram_budget_bytes(32 << 30)
+        "defaults.size or defaults.seconds. GMLX_OVERCOMMIT=1 overrides."
+        in r.message
+        for r in caplog.records
+    )
+    budget = _mc.ram_budget_bytes(32 << 30)
     got = vs.entry_plan(_h3_entry(monkeypatch, "h3", "1344x768", 5, budget))
     assert got.cache_share == 1.0 and got.footprint <= budget
 
@@ -1321,10 +1323,9 @@ def test_an_entry_with_an_mmproj_books_the_clip_it_books_without_one(
     """The mmproj loads for an encode with keyframes alone, so an entry
     that names one keeps its price and holds the mmproj's bytes for the
     encode check."""
-    from gmlx.serve import capacity
     from gmlx.serve import video_service as vs
 
-    budget = capacity.ram_budget_bytes(32 << 30)
+    budget = _mc.ram_budget_bytes(32 << 30)
     bare = vs.entry_plan(_h3_entry(monkeypatch, "h3", "1344x768", 5, budget))
     got = vs.entry_plan(_h3_entry(monkeypatch, "h3", "1344x768", 5, budget,
                                   mmproj=True))
@@ -1360,12 +1361,11 @@ def test_a_32_gb_h3_entry_runs_a_keyframe_step_beside_the_caches_it_books(
     holds, at the share its model's entry books. With A6's 0% default
     margin on a stock 32 GB Mac, every listed keyframe mode runs beside
     the caches it books."""
-    from gmlx.serve import capacity
     from gmlx.serve import video_service as vs
     from gmlx.video.families.h3 import family as hf
     from gmlx.video.layout import AnchorRows
 
-    budget = capacity.ram_budget_bytes(32 << 30)
+    budget = _mc.ram_budget_bytes(32 << 30)
     entry = vs.entry_plan(_h3_entry(monkeypatch, "h3", size, 5, budget))
     w, h = entry.size
     tok = hf.vision_tokens(w, h)
@@ -1400,14 +1400,14 @@ def test_an_h3_entry_with_an_upsampler_on_a_32_or_36_gb_mac(
     """An entry with an upsampler books a caption of the upsampler's
     max_tokens. With A6's 0% default margin, both 32 GB and 36 GB Macs
     admit 1344x768."""
-    from gmlx.serve import capacity, image_service
+    from gmlx.serve import image_service
     from gmlx.serve import video_service as vs
     from gmlx.video import memfit
     from gmlx.video.families.h3 import family as hf
     from gmlx.video.layout import AnchorRows
 
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
-    budget = capacity.ram_budget_bytes(mac << 30)
+    budget = _mc.ram_budget_bytes(mac << 30)
     spec = _h3_entry(monkeypatch, "h3", size, 5, budget)
     spec.upsampler = "chat"
     if not admitted:
@@ -1432,16 +1432,16 @@ def test_an_h3_entry_with_an_upsampler_on_a_32_or_36_gb_mac(
 @pytest.mark.parametrize("steps_api, tensor_mb, floor", [
     (False, 64, 0), (True, 16, 16 << 20)])
 def test_a_video_entry_keeps_cond_room_only_in_a_tensor_cache_it_has(
-        monkeypatch, steps_api, tensor_mb, floor):
+        monkeypatch, caplog, steps_api, tensor_mb, floor):
     """With the step routes off, no tensor cache takes a cond, and with a
-    tensor cache under one cond the entry keeps it all: the bare clip and
-    that room admit the entry, and a byte less refuses it."""
+    tensor cache under one cond the entry keeps it all: one byte under the
+    estimated peak (while known weights still fit), it warns and proceeds
+    at cache_share=0.0."""
     import dataclasses
 
     from gmlx.config import ImageServerCfg
     from gmlx.serve import image_service
     from gmlx.serve import video_service as vs
-    from gmlx.video import memfit
 
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
     monkeypatch.setattr(image_service, "_CACHE_BYTES",
@@ -1453,9 +1453,12 @@ def test_a_video_entry_keeps_cond_room_only_in_a_tensor_cache_it_has(
                                   bare + floor))
     assert (got.cache_share, got.footprint, got.tensor_floor) == (
         0.0, bare + floor, floor)
-    with pytest.raises(memfit.VideoMemoryError):
-        vs.entry_plan(_h3_entry(monkeypatch, "h3", "1344x768", 5,
-                                bare + floor - 1))
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.serve.video_service"):
+        warned = vs.entry_plan(_h3_entry(monkeypatch, "h3", "1344x768", 5,
+                                         bare + floor - 1))
+    assert warned.cache_share == 0.0
+    assert any("video entry estimate exceeds budget" in r.message for r in caplog.records)
 
 
 def test_fasth3_at_1344x768_fits_a_36_gb_mac_and_floors_a_cond_when_tight(
@@ -1464,11 +1467,11 @@ def test_fasth3_at_1344x768_fits_a_36_gb_mac_and_floors_a_cond_when_tight(
     at its whole bound. On a budget that leaves its caches 12/64 of their
     bounds, the tensor cache's share holds 12 MiB, so the entry books the
     8 MiB a cond needs beside it, there alone."""
-    from gmlx.serve import capacity, image_service
+    from gmlx.serve import image_service
     from gmlx.serve import video_service as vs
 
     full, bare = _bare(monkeypatch, "fasth3", "1344x768", 5)
-    budget = capacity.ram_budget_bytes(36 << 30)
+    budget = _mc.ram_budget_bytes(36 << 30)
     got = vs.entry_plan(_h3_entry(monkeypatch, "fasth3", "1344x768", 5,
                                   budget))
     assert (got.cache_share, got.footprint) == (1.0, full.footprint)
@@ -1504,13 +1507,12 @@ def test_a_32_gb_server_entry_has_the_lora_room_the_video_page_gives(
     """docs/video.md: with A6's 0% default margin on a 32 GB Mac, an entry
     whose default clip is 768x768 for 5 s fits a 3 GB bf16 LoRA beside
     h3-base and a small LoRA beside h3."""
-    from gmlx.serve import capacity
     from gmlx.serve import video_service as vs
     from gmlx.video import memfit
 
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
     spec = _h3_entry(monkeypatch, variant, "768x768", 5,
-                     capacity.ram_budget_bytes(32 << 30), extra)
+                     _mc.ram_budget_bytes(32 << 30), extra)
     if fits:
         assert vs.entry_plan(spec).footprint
     else:
@@ -1525,11 +1527,10 @@ def test_a_32_gb_server_entry_leaves_the_free_memory_the_video_page_gives(
     whose default clip is 768x768 for 5 s leaves about 2.6 GB free beside
     h3-base and 2.4 GB beside h3, the memory a request's LoRA is booked in
     when it arrives. The entry reserves none for request LoRAs at load."""
-    from gmlx.serve import capacity
     from gmlx.serve import video_service as vs
 
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
-    budget = capacity.ram_budget_bytes(32 << 30)
+    budget = _mc.ram_budget_bytes(32 << 30)
     plan = vs.entry_plan(_h3_entry(monkeypatch, variant, "768x768", 5,
                                    budget))
     assert round((budget - plan.footprint) / 1e9, 1) == free
@@ -1615,12 +1616,11 @@ def test_an_image_part_of_another_family_is_a_typed_400(monkeypatch, mixed_cfg):
 def test_a_deferred_image_load_is_the_typed_503(monkeypatch, mixed_cfg):
     from fastapi import HTTPException
 
-    from gmlx.serve import capacity as cap
 
     pool = _image_pool(monkeypatch, lambda spec: 9 * GB)
 
     def deferred(*a, **k):
-        raise cap.LoadDeferred("model load deferred: zit")
+        raise _mp.LoadDeferred("model load deferred: zit")
 
     monkeypatch.setattr(_mem_policy, "preload_gate", deferred)
     monkeypatch.setattr(

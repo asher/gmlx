@@ -3458,9 +3458,8 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     # model_dirs, an hf: ref or a $VAR path resolves only there. A model
     # added later maps its table tracked unless the start decided the cap.
     from gmlx.config import table_env
-    from gmlx.memory.ceiling import apply_cache_limit, set_server_reserve_gb
-
-    from .capacity import decide_cap
+    from gmlx.memory.ceiling import (apply_cache_limit, decide_cap,
+                                     set_server_reserve_gb)
 
     # Apply optional server.reserve_gb before decide_cap installs the wired cap.
     set_server_reserve_gb(getattr(cfg, "reserve_gb", 0.0))

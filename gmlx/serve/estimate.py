@@ -14,10 +14,9 @@ as questions a client can ask before sending:
   ``fits_drained`` with the numbers, plus an ETA to first token. Never
   loads a model: a non-resident model answers ``resident: false``.
 * :func:`capacity_plan` - "can I run ``width`` streams at ``depth``
-  tokens each, and may I start them now?" - the policy of the pi plan
-  (section 5.4) evaluated where the numbers live: the capacity table for
-  the geometry, the governor band and the live concurrency for the
-  timing.
+  tokens each, and may I start them now?" - evaluated from the capacity
+  table for the geometry, the current memory band, and the live
+  concurrency for timing.
 * :func:`rates_view` - the ``server.rates`` section of ``/v1/metrics``:
   the live aggregate decode rate (the sum over decoding rows), and the
   recent per-request prefill / decode rates the ETA is computed from.
@@ -131,8 +130,8 @@ def capacity_plan(width: int, depth: int) -> dict:
     ``ok`` is the geometry (the table says ``width`` streams fit at
     ``depth``; None without a table or with overcommit armed).
     ``admit_now`` is the timing on top of it: governor not orange/red,
-    nothing waiting, and at least ``width`` free decode slots (one under
-    yellow). ``reason`` names the first condition that fails."""
+    nothing waiting, and at least ``width`` free decode slots. ``reason``
+    names the first condition that fails."""
     from gmlx.memory.metrics import governor_stats
     from .queue_cap import concurrency_stats
 
@@ -144,10 +143,11 @@ def capacity_plan(width: int, depth: int) -> dict:
            "in_flight": None, "waiting": None, "slots": None,
            "admit_now": False, "reason": None}
     try:
+        from gmlx.memory.ceiling import overcommit as _overcommit
         from . import capacity as _cap
 
         t = _cap.get_table()
-        if t is not None and not _cap.overcommit():
+        if t is not None and not _overcommit():
             out["max_context_at_width"] = _table_ctx_at_width(t, width)
             out["max_width_at_depth"] = _table_width_at_depth(t, depth)
             out["ok"] = (out["max_context_at_width"] is not None
@@ -173,8 +173,6 @@ def capacity_plan(width: int, depth: int) -> dict:
         dbatch = conc.get("decode_batch") or 0
         in_flight = conc.get("in_flight") or 0
         slots = max(0, int(dbatch) - int(in_flight))
-        if band == "yellow":
-            slots = min(slots, 1)
         out["slots"] = slots
     except Exception:
         _log.debug("capacity plan: concurrency read failed", exc_info=True)
@@ -576,9 +574,10 @@ def _estimate_bound(body, out, t0, path, pkg, rg, model, processor, config,
 
     # memory, exactly as the preflight prices it
     try:
-        from .mem_preflight import (_need_bytes, _policy_costs,
-                                    available_drained_bytes)
-        from gmlx.gen.prefill_decay import headroom_bytes
+        from gmlx.memory.ceiling import headroom_bytes
+        from gmlx.memory.policy import _need_bytes, available_drained_bytes
+
+        from .mem_preflight import _policy_costs
 
         costs = _policy_costs(rg, model)
         if costs and tokens > 0:

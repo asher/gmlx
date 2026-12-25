@@ -1229,9 +1229,9 @@ def test_bench_refuses_sizes_off_the_stride(env, capsys):
 
 
 def test_the_preflight_plans_from_headers_and_refuses_what_cannot_fit(
-        monkeypatch):
+        monkeypatch, caplog):
     from gmlx.image import memfit
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     pf = image_preflight
     fam = get_family("z_image")
@@ -1272,26 +1272,31 @@ def test_the_preflight_plans_from_headers_and_refuses_what_cannot_fit(
     kept = pf.check("d", "e", "v", height=1024, width=1024, cfg=None,
                     keep_encoder=True)
     assert kept.levers == ("tiled decode",) and not kept.release_encoder
+    # At 6 GiB the DiT alone fits (5 GiB <= 6 GiB) so the estimate warns and
+    # proceeds with levers; at 4 GiB the known DiT weights exceed the budget
+    # and Rule 2 refuses before loading.
     monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 6 << 30)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.memory.policy"):
+        warn_plan = pf.check("d", "e", "v", height=1024, width=1024, cfg=1.0)
+    assert warn_plan is not None and not warn_plan.fits
+    assert any("image estimate exceeds budget" in r.message for r in caplog.records)
+    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 4 << 30)
     with pytest.raises(memfit.ImageMemoryError):
         pf.check("d", "e", "v", height=1024, width=1024, cfg=1.0)
-    monkeypatch.setenv("GMLX_TOOL_PREFLIGHT", "0")
-    assert pf.check("d", "e", "v", height=1024, width=1024, cfg=1.0) is None
-    monkeypatch.delenv("GMLX_TOOL_PREFLIGHT")
     monkeypatch.setattr(pf, "identify_dit", lambda p, **k: SimpleNamespace(
         family=fam, variant="unknown"))
     assert pf.check("d", "e", "v", height=1024, width=1024, cfg=None) is None
 
 
-def test_the_preflight_counts_the_dit_tensors_its_load_casts(monkeypatch):
+def test_the_preflight_counts_the_dit_tensors_its_load_casts(
+        monkeypatch, caplog):
     """A Qwen-Image 2.1 F16 DiT loads under bf16 activations, so each of
-    its tensors is held beside its cast copy: on a 32 GB Mac the load
-    peaked at 28.2 GiB against a budget of 20.3 GiB. The plan counts the
-    cast in each load phase and refuses the file, as it would a quant too
-    large."""
+    its tensors is held beside its cast copy: the plan counts the cast in
+    load_peak and warns under Rule 1 while known weights alone still fit."""
     from gmlx.image import memfit
     from gmlx.image import text_encoder as te
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     pf = image_preflight
     fam = get_family("qwen_image21")
@@ -1314,16 +1319,18 @@ def test_the_preflight_counts_the_dit_tensors_its_load_casts(monkeypatch):
     monkeypatch.setattr(te, "_header_view", lambda path: view("BF16"))
     assert pf.check("d", "e", "v", **kw).fits
     monkeypatch.setattr(te, "_header_view", lambda path: view("F16"))
-    with pytest.raises(memfit.ImageMemoryError) as e:
-        pf.check("d", "e", "v", **kw)
-    assert e.value.plan.terms["load_peak"] >= weights
-    assert "smaller DiT quant" in str(e.value)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.memory.policy"):
+        plan = pf.check("d", "e", "v", **kw)
+    assert not plan.fits
+    assert plan.terms["load_peak"] >= weights
+    assert any("smaller DiT quant" in r.message for r in caplog.records)
 
 
 def test_the_preflight_stages_the_load_when_no_other_lever_fits(
         monkeypatch):
     from gmlx.image import memfit
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     pf = image_preflight
     fam = get_family("z_image")
@@ -1364,7 +1371,7 @@ def test_the_preflight_prices_the_rows_a_prompt_can_give(monkeypatch):
     4096, take, and a long one at the most."""
     from gmlx.image import memfit
     from gmlx.image.text_encoder import encoder_spec, rows_at_most
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     pf = image_preflight
     fam = get_family("flux3_klein")
@@ -2208,10 +2215,11 @@ def test_the_reference_flags_complete_as_files():
     assert _complete(["image", "bench", "x.gguf", "--ref", ""]) == ["::files"]
 
 
-def test_the_preflight_counts_the_mmproj_and_the_references(monkeypatch):
+def test_the_preflight_counts_the_mmproj_and_the_references(
+        monkeypatch, caplog):
     from gmlx.image import memfit
     from gmlx.image import text_encoder as te
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     pf = image_preflight
     fam = get_family("qwen_image21")
@@ -2255,15 +2263,19 @@ def test_the_preflight_counts_the_mmproj_and_the_references(monkeypatch):
     both = pf.check("d", "e", "v", mmproj="m", refs=refs,
                     **{**kw, "cfg": 4.0})
     assert both.terms["prefix_cache"] == 2 * plan.terms["prefix_cache"]
-    # A budget the guided request passes: the refusal names the most of
+    # A budget the guided request passes: the warning names the most of
     # its references and the largest reference area that fit.
     monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 22 << 30)
     assert pf.check("d", "e", "v", mmproj="m", **{**kw, "cfg": 4.0}).fits
-    with pytest.raises(memfit.ImageMemoryError) as e:
-        pf.check("d", "e", "v", mmproj="m", refs=refs, **{**kw, "cfg": 4.0})
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.memory.policy"):
+        plan_ref = pf.check("d", "e", "v", mmproj="m", refs=refs,
+                            **{**kw, "cfg": 4.0})
+    assert not plan_ref.fits
+    msgs = "\n".join(r.message for r in caplog.records)
     assert re.search(r"; the largest that fit are \d of the 2 reference "
                      r"images at this reference area, or all 2 at a "
-                     r"reference area of \d+ x \d+ px\. ", str(e.value))
+                     r"reference area of \d+ x \d+ px\. ", msgs)
 
 
 # FLUX.2 klein.

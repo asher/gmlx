@@ -220,11 +220,10 @@ def model_plan(scans, env: dict | None = None) -> ModelPlan:
 
 
 def ceiling_for(ram_bytes: float, ws_bytes: float) -> float:
-    """``capacity.ceiling_bytes`` for a box of these sizes."""
-    from gmlx.serve.capacity import margin, reserve_bytes
+    """``ceiling.ceiling_bytes`` for a box of these sizes."""
+    from gmlx.memory.ceiling import reserve_bytes
 
-    return min(ws_bytes * (1.0 - margin(ws_bytes, ram_bytes, hypothetical=True)),
-               ram_bytes - reserve_bytes(ram_bytes))
+    return min(ws_bytes, ram_bytes - reserve_bytes(ram_bytes))
 
 
 def weight_verdict(total_bytes: int, table_bytes: int, budget: int | None,
@@ -239,7 +238,7 @@ def weight_verdict(total_bytes: int, table_bytes: int, budget: int | None,
     when the load fits without them, by ``arch``'s rule
     (``table_stream.tables_bring_under``). The catalog's rung state and
     ``box_plan`` read this one rule."""
-    from gmlx.serve.capacity import classify_weight_share
+    from gmlx.memory.ceiling import classify_weight_share
     from gmlx.stream.table_stream import tables_bring_under
 
     if deferred_bytes is None:
@@ -291,7 +290,7 @@ def box_plan(model: ModelPlan, *, ram_bytes: int | None = None,
     None when the machine cannot be read."""
     from gmlx.device import stream_budget_for
     from gmlx.load.memfit import total_ram_bytes
-    from gmlx.serve.capacity import classify_weight_share, working_set_bytes
+    from gmlx.memory.ceiling import classify_weight_share, working_set_bytes
     from gmlx.stream.budget import (host_floor_bytes, host_overhead_bytes,
                                     outside_ceiling_bytes, price_room,
                                     transient_bytes)

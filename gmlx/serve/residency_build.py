@@ -11,8 +11,7 @@ from .residency_footprint import (_decode_feeder_of, _drafter_bytes,
                                   _stamp_apc_mode, _stamp_boot_kv_costs,
                                   _streamed_shares, text_adapter_bytes)
 from gmlx.cluster.errors import NeedsPeers, SplitDeferred, SplitYielded
-
-from .capacity import LoadDeferred
+from gmlx.memory.policy import LoadDeferred
 from .residency_types import (_Entry, _Scratch, _build_scratch, _log,
                               building_split, rehoming_load, rehoming_whole)
 
@@ -56,9 +55,8 @@ class _ChatBuild:
               image: bool = False, quiet: bool = False,
               drain: bool = False, freeing: int = 0, ask: bool = False,
               reclaim: bool = True, retried: bool = True) -> None:
-        """U4: a model load and swap take the same headroom check a
-        request takes, beside the room the resident streamed models keep.
-        Raises with the numbers; GMLX_OVERCOMMIT=1 skips. ``quiet`` raises
+        """Gate a model load or swap against measured headroom beside the
+        room resident streamed models keep. Raises with the numbers; GMLX_OVERCOMMIT=1 skips. ``quiet`` raises
         without the log line. A load of this Mac's own (``drain``) that
         the measure defers takes the peer snapshots, then drains the busy
         segments other Macs placed here, whose bytes cover the shortfall,
@@ -72,7 +70,7 @@ class _ChatBuild:
         short by their bytes. ``reclaim`` False, and a re-home's whole
         load, drop no table another model holds in memory
         (``preload_gate``)."""
-        from .capacity import LoadDeferred, freeing_now, preload_gate, say_deferred
+        from gmlx.memory.policy import LoadDeferred, freeing_now, preload_gate, say_deferred
 
         # The segments the governor took free their bytes off the build
         # lock; the measure waits for them rather than read them as used.
@@ -125,7 +123,7 @@ class _ChatBuild:
         when it passes, else the bytes the measure is short, 0 when it
         does not say. ``freeing``, ``ask`` and ``reclaim`` as for
         :meth:`_gate`."""
-        from .capacity import LoadDeferred
+        from gmlx.memory.policy import LoadDeferred
 
         try:
             self._gate(gate_bytes, model_path, quiet=True, freeing=freeing, ask=ask,
@@ -181,11 +179,11 @@ class _ChatBuild:
                                          speculative_drafter_file,
                                          text_tensor_bytes)
         from gmlx.stream import budget as bmod
+        from gmlx.memory.policy import freeing_now
         from gmlx.stream.table_stream import stream_ple_env
 
-        from .capacity import (deferred_table_bytes, freeing_now,
-                               gathered_hold_bytes, streamed_expert_bytes,
-                               streamed_table_bytes)
+        from .capacity import (deferred_table_bytes, gathered_hold_bytes,
+                               streamed_expert_bytes, streamed_table_bytes)
 
         if not streamed_expert_bytes(model_path):
             return None
@@ -514,9 +512,10 @@ class _ChatBuild:
         A dense model that is short only of the room free now defers as it
         does without a cluster, and a MoE so short splits where its keep
         check fails, under the build lock, after the eviction."""
+        from gmlx.memory.policy import over_budget
         from gmlx.stream.table_stream import stream_ple_env
 
-        from .capacity import (deferred_table_bytes, over_budget, streamed_expert_bytes,
+        from .capacity import (deferred_table_bytes, streamed_expert_bytes,
                                streamed_table_bytes)
 
         if (getattr(build_spec, "stream", None) is not None
@@ -682,7 +681,7 @@ class _ChatBuild:
                 # Before the walk, not at the install after it: a resident
                 # model's generator left the wired limit raised, and the walk
                 # under it wires the file's pages (see the loader).
-                from gmlx.stream.wired_limit import (
+                from gmlx.memory.limits import (
                     _neutralize_wired_limit_sweep)
                 _neutralize_wired_limit_sweep()
                 # The walk wraps the routed experts as tracked MLX views. They
@@ -701,7 +700,7 @@ class _ChatBuild:
             # leaves the limit free walks under the hold too: a load that
             # falls back to tracked tables is pinned at its install.
             from gmlx.memory.peaks import gpu_work_scope
-            from gmlx.stream.wired_limit import wired_limit_held
+            from gmlx.memory.limits import wired_limit_held
 
             with (wired_limit_held() if guarded or free_limit
                   else contextlib.nullcontext()), gpu_work_scope(

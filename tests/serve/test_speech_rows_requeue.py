@@ -15,7 +15,6 @@ the real engine on a tiny LFM3."""
 
 from __future__ import annotations
 
-from gmlx.memory import policy as _mem_policy
 import types
 
 import mlx.core as mx
@@ -25,7 +24,6 @@ pytest.importorskip("gmlx._vendor.mlx_vlm")
 
 import gmlx.eval_guard as eg  # noqa: E402
 from gmlx._vendor.mlx_vlm.generate import ar  # noqa: E402
-from gmlx.serve import governor  # noqa: E402
 from gmlx.serve import speech_rows  # noqa: E402
 from gmlx.serve import tick_guard as tg  # noqa: E402
 from gmlx.serve.row_sampling import RowSettings  # noqa: E402
@@ -121,29 +119,23 @@ def test_a_repeat_memory_error_fails_a_speaking_row_when_it_is_the_largest(
     assert gen._generation_batch.uids == [WRITES] and _queue(gen) == []
 
 
-def test_the_orange_retire_passes_over_a_speaking_row(rows, monkeypatch):
+def test_pause_newest_passes_over_a_speaking_row(rows, monkeypatch):
     gen, script, record, failed = rows
-    # Row 7 holds more tokens than row 8, so it is the largest live row.
+    # Row 7 speaks and was admitted after row 8: pause_newest skips it and
+    # pauses the replayable text row instead.
     gen._unprocessed_sequences[0] = (SPEAKS, list(range(40)), 64, {}, None,
                                      None)
-    gen._generation_batch = FakeGB([SPEAKS, WRITES], [1, 1])
-    _admitted(gen, script, resp(SPEAKS, 11), resp(WRITES, 21))
+    gen._generation_batch = FakeGB([WRITES, SPEAKS], [1, 1])
+    _admitted(gen, script, resp(WRITES, 21), resp(SPEAKS, 11))
     assert tg._pick_victim(gen, gen._kq_tick_guard) == SPEAKS
 
-    retired = []
-    monkeypatch.setattr(tg, "_rebuild_row",
-                        lambda g, st, uid: retired.append(uid) or True)
-    monkeypatch.setattr(_mem_policy, "_shed_transient_bytes", lambda g, st: 0.0)
-    outcome = governor._retire_largest(gen, governor._state(gen))
-    assert outcome is governor.RetireOutcome.RETIRED
-    assert retired == [WRITES]
+    paused_uid = tg.pause_newest(gen)
+    assert paused_uid == WRITES
     assert not failed and not record.closed
 
-    # With only a speaking row live there is no row to retire.
+    # With only a speaking row live there is no replayable row to pause.
     gen._generation_batch = FakeGB([SPEAKS], [1])
-    outcome = governor._retire_largest(gen, governor._state(gen))
-    assert outcome is governor.RetireOutcome.NONE
-    assert retired == [WRITES]
+    assert tg.pause_newest(gen) is None
 
 
 def test_a_prompt_without_embeddings_would_replay_with_no_error(rows):

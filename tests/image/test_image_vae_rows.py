@@ -611,18 +611,13 @@ def test_a_pass_runs_whole_when_that_fits_and_in_tiles_when_it_does_not(
 
     assert choice(1e15) is False and choice(whole) is False
     assert choice(whole - 1) is True and choice(tiles) is True
-    with pytest.raises(ImageMemoryError, match="in tiles needs"):
-        choice(tiles - 1)
+    # Estimated peak over free warns and returns choice instead of refusing.
+    assert choice(tiles - 1) is True
     # One tile runs whole, and either pass runs when it is forced.
     assert memfit.vae_tiling(op, 512, 512, free=1e15, **kw) is False
     assert choice(1e15, tiled=True) is True
     assert choice(whole, tiled=False) is False
-    with pytest.raises(ImageMemoryError) as e:
-        choice(whole - 1, tiled=False)
-    # A measured row says nothing of the rule.
-    assert str(e.value).endswith(
-        f"a tiled pass needs {tiles / GiB:.2f} GiB. GMLX_OVERCOMMIT=1 "
-        "overrides.")
+    assert choice(whole - 1, tiled=False) is False
 
 
 @pytest.mark.parametrize("item", [2, 4])
@@ -639,11 +634,12 @@ def test_a_pass_of_more_pixels_than_a_measured_whole_one_is_in_tiles(
                                  **kw) is True, (height, width, batch)
     assert memfit.vae_tiling(op, 1024, 1024, **kw) is False
     assert memfit.vae_tiling(op, 2048, 512, **kw) is False
-    # A caller can still force the whole pass, at the fit carried on.
+    # A caller can still force the whole pass, warning instead of refusing.
     assert memfit.vae_tiling(op, 2048, 2048, tiled=False, **kw) is False
-    with pytest.raises(ImageMemoryError, match="whole needs"):
-        memfit.vae_tiling(op, 2048, 2048, tiled=False,
-                          **{**kw, "free": _fit_price(op, 2048, item) - 1})
+    assert memfit.vae_tiling(
+        op, 2048, 2048, tiled=False,
+        **{**kw, "free": _fit_price(op, 2048, item) - 1},
+    ) is False
 
 
 def test_a_16_gb_mac_decodes_1024_pixels_in_tiles_and_a_128_gb_one_whole(
@@ -865,9 +861,8 @@ def test_the_plan_and_tiling_agree_on_the_decode(q_view, size, item,
     assert round(price / GiB, 2) == (tiled[i - 1] if choice else whole[i])
     assert plan.vae_pass("decode") == (choice, _at_decode(plan, 200 * GiB))
     assert _decode(plan, size, item, price) is plan.tiled_decode
-    with pytest.raises(ImageMemoryError,
-                       match=f"needs {price / GiB:.2f} GiB"):
-        _decode(plan, size, item, price - 1)
+    # Below estimated peak: warns and still returns the tiling choice.
+    assert _decode(plan, size, item, price - 1) is plan.tiled_decode
 
 
 @pytest.mark.parametrize("item", [2, 4])
@@ -902,7 +897,8 @@ def test_a_request_the_plan_admits_is_not_refused_at_decode_time(
 
 @pytest.mark.parametrize("item", [2, 4])
 def test_a_2048_request_on_16_gib_decodes_in_tiles(q_view, item,
-                                                   monkeypatch, priced_by):
+                                                   monkeypatch, priced_by,
+                                                   caplog):
     budget = 16 * GiB
     try:
         plan = _plan(q_view, 2048, item, budget)
@@ -918,16 +914,12 @@ def test_a_2048_request_on_16_gib_decodes_in_tiles(q_view, item,
     assert round(plan.terms["decode_peak"] / GiB, 2) == tiled
     free = _at_decode(plan, budget)
     assert _decode(plan, 2048, item, free) is True
-    # A whole pass, forced, is refused at its price: that of the fit
-    # carried on from 1024 pixels, or of the rule.
-    with pytest.raises(ImageMemoryError, match="a tiled pass needs") as e:
-        _decode(plan, 2048, item, free, tiled=False)
-    msg = str(e.value)
-    assert f"VAE decode of 1 x 2048x2048 whole needs {whole:.2f} GiB" in msg
-    assert msg.endswith("GMLX_OVERCOMMIT=1 overrides." + (
-        "" if priced_by == "fits" else
-        " The Qwen-Image 2.1 autoencoder is not measured, and this is the "
-        "price of the rule for an unmeasured VAE."))
+    # A whole pass, forced, warns at its estimated price instead of refusing.
+    with caplog.at_level("WARNING"):
+        assert _decode(plan, 2048, item, free, tiled=False) is False
+    assert f"VAE decode of 1 x 2048x2048 whole estimate {whole:.2f} GiB" in caplog.text
+    if priced_by != "fits":
+        assert "not measured, and this is the price of the rule for an unmeasured VAE" in caplog.text
     monkeypatch.setenv("GMLX_OVERCOMMIT", "1")
     assert _decode(plan, 2048, item, free, tiled=False) is False
 
@@ -1100,11 +1092,11 @@ def test_the_plan_prices_the_passes_of_the_loaded_vae(q_view):
             1024 * 1024, 72, 2)
 
 
-def test_a_measured_row_says_nothing_of_the_rule_when_it_refuses():
-    with pytest.raises(ImageMemoryError) as e:
-        memfit.vae_tiling("decode", 2048, 2048, family="z_image", itemsize=2,
-                          free=GiB, overcommit=False)
-    assert str(e.value).endswith("GMLX_OVERCOMMIT=1 overrides.")
+def test_a_measured_row_says_nothing_of_the_rule_when_it_warns(caplog):
+    with caplog.at_level("WARNING"):
+        assert memfit.vae_tiling("decode", 2048, 2048, family="z_image",
+                                 itemsize=2, free=GiB, overcommit=False) is True
+    assert "not measured" not in caplog.text
 
 
 # Z-Image: the prices, the plan's terms and the choices of the FLUX.1 fits
@@ -1190,15 +1182,15 @@ def _z_choices(op: str, size: int, item: int, tiled, frees) -> list:
 
 
 def test_the_z_image_choices_are_those_before_the_rows():
-    """With a free figure a measured row runs whole when that fits, in
-    tiles when only they fit, and is refused otherwise."""
+    """With a free figure a measured row runs whole when that fits and in
+    tiles when only they fit, warning rather than refusing below tiles."""
     for (op, size, item), (whole, tiles) in Z_PRICES.items():
         if size == 512:
             continue
         frees = (whole, whole - 1, tiles, tiles - 1)
         assert _z_choices(op, size, item, None, frees) == [
-            False, True, True, "refused"]
+            False, True, True, True]
         assert _z_choices(op, size, item, False, frees) == [
-            False, "refused", "refused", "refused"]
+            False, False, False, False]
         assert _z_choices(op, size, item, True, frees) == [
-            True, True, True, "refused"]
+            True, True, True, True]

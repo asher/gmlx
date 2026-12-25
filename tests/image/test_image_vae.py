@@ -680,32 +680,43 @@ def test_without_a_free_figure_an_image_above_one_tile_runs_in_tiles(
         assert mx.array_equal(run(tiny_vae, x), whole).item()
 
 
-def test_a_pass_that_does_not_fit_is_refused_before_it_runs(
-        tiny_vae, monkeypatch):
-    from gmlx.image.memfit import ImageMemoryError
+def test_a_pass_that_does_not_fit_warns_and_checks_stage(
+        tiny_vae, monkeypatch, caplog):
+    from gmlx.memory import policy as mem_policy
 
     _unit_fits(monkeypatch)
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
-
-    def boom(*_):
-        raise AssertionError("ran a pass that was refused")
-
-    monkeypatch.setattr(tiny_vae, "decode", boom)
+    stages: list[tuple[float, str]] = []
+    monkeypatch.setattr(
+        mem_policy,
+        "check_stage",
+        lambda need, name: stages.append((need, name)) or True,
+    )
     lat = np.zeros((1, 16, 12, 10), np.float32)
-    with pytest.raises(ImageMemoryError, match="a tiled pass needs") as e:
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.image.memfit"):
         tiling.decode(tiny_vae, lat, tiled=False, tile=16, overlap=4,
                       free=TILES)
-    assert e.value.plan is None
-    assert "GMLX_OVERCOMMIT=1 overrides" in str(e.value)
-    with pytest.raises(ImageMemoryError, match="try a smaller image"):
+    assert any("a tiled pass needs" in r.message for r in caplog.records)
+    assert stages and stages[-1][1] == "image.vae_decode"
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.image.memfit"):
         tiling.decode(tiny_vae, lat, tile=16, overlap=4, free=TILES - 1)
-    with pytest.raises(ImageMemoryError, match="VAE encode of 1 x 24x20"):
+    assert any("try a smaller image" in r.message for r in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.image.memfit"):
         tiling.encode(tiny_vae, np.zeros((1, 24, 20, 3), np.float32),
                       tile=16, overlap=4, free=TILES - 1)
+    assert any("VAE encode of 1 x 24x20" in r.message for r in caplog.records)
+    assert stages[-1][1] == "image.vae_encode"
+
     monkeypatch.setenv("GMLX_OVERCOMMIT", "1")
-    with pytest.raises(AssertionError, match="was refused"):
-        tiling.decode(tiny_vae, lat, tiled=False, tile=16, overlap=4,
-                      free=0)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.image.memfit"):
+        tiling.decode(tiny_vae, lat, tiled=False, tile=16, overlap=4, free=0)
+    assert not caplog.records
 
 
 def test_decode_and_encode_run_inside_the_cache_bound(tiny_vae, monkeypatch):

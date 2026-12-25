@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import gmlx.serve.capacity as cap
+import gmlx.memory.ceiling as cap
 import gmlx.stream.budget as budget
 
 GB = 1e9
@@ -297,8 +297,6 @@ def test_room_reserve_covers_a_batch_at_the_decode_cap(header, monkeypatch):
     wide = budget.kv_room_bytes(header)
     layer = BPT // 10 * 32768
     assert wide.reserve_bytes == 64 * layer + layer
-    monkeypatch.setenv("GMLX_ADMIT_RESERVE_GB", "2")
-    assert budget.kv_room_bytes(header).reserve_bytes == int(2e9)
 
 
 def test_room_depth_clamped_to_trained_context(header, monkeypatch):
@@ -349,10 +347,10 @@ def test_ceiling_and_governor_headroom(monkeypatch):
     # Default macOS wired limit (0% margin): ws binds below RAM.
     assert budget.ceiling_bytes() == pytest.approx(100.0 * GB)
     assert budget.governor_headroom_bytes() == pytest.approx(30.0 * GB)
-    # Tight raised limit (5% margin): 0.95 x ws binds below RAM.
+    # Raised limit also keeps 0% margin (no 5% reduction): ws still binds below RAM.
     monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 100000)
-    assert budget.ceiling_bytes() == pytest.approx(95.0 * GB)
-    assert budget.governor_headroom_bytes() == pytest.approx(25.0 * GB)
+    assert budget.ceiling_bytes() == pytest.approx(100.0 * GB)
+    assert budget.governor_headroom_bytes() == pytest.approx(30.0 * GB)
     # Under wired cap, headroom is measured under wired_cap_bytes().
     monkeypatch.setattr(mem_ceiling, "_CAP", True)
     monkeypatch.setattr(mem_ceiling, "wired_cap_bytes", lambda m=None: 100.0 * GB)
@@ -442,7 +440,7 @@ def test_available_ram_reads_the_mach_counters_without_a_spawn(monkeypatch):
     import subprocess
 
     from gmlx.stream.budget import _available_ram_bytes
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as kernel_vm
 
     if kernel_vm.snapshot() is None:
         pytest.skip("mach counters unavailable")

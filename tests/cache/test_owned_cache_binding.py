@@ -276,7 +276,7 @@ def test_the_checkpoint_resolver_refuses_the_rest():
     assert resolve("gmlx.cache.kv_policy", "KvQuantPolicy") is None
     assert resolve("gmlx.models.hy_v4.model", "ModelArgs") is None
     assert resolve("gmlx._vendor.mlx_vlm.apc", "DiskBlockStore") is None
-    assert resolve("gmlx.serve.memory", "GIB") is None
+    assert resolve("gmlx.memory.ceiling", "GIB") is None
     assert resolve(_stock(LM_CACHE_PATH), "KVCache") is None
     assert resolve(_stock("gmlx._vendor.mlx_vlm.no_such_module"), "C") is None
     assert resolve("gmlx._vendor", "C") is None

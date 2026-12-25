@@ -669,7 +669,7 @@ def _fresh_governor_band():
     # A governor test can leave _STATS["band"] non-green in the worker process,
     # which blocks deferred_clear.can_defer() in later tests.
     yield
-    gov = sys.modules.get("gmlx.serve.governor")
+    gov = sys.modules.get("gmlx.memory.policy")
     if gov is not None and isinstance(getattr(gov, "_STATS", None), dict):
         gov._STATS["band"] = "green"
 

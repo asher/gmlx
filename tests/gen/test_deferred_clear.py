@@ -6,7 +6,7 @@ import pytest
 
 import gmlx.memory.ceiling as mem_ceiling
 import gmlx.memory.policy as mem_policy
-import gmlx.serve.capacity as capacity
+import gmlx.memory.ceiling as capacity
 from gmlx.gen import deferred_clear
 
 
@@ -14,8 +14,6 @@ from gmlx.gen import deferred_clear
 def calls(monkeypatch):
     seen = []
     monkeypatch.setattr(mx, "clear_cache", lambda: seen.append("clear"))
-    monkeypatch.setattr(mem_ceiling, "note_own_before_clear",
-                        lambda: seen.append("book"))
     monkeypatch.setattr(deferred_clear, "_pending", False)
     return seen
 
@@ -28,9 +26,9 @@ def test_a_chunk_end_leaves_the_clear_for_one_later_run(calls, monkeypatch):
     deferred_clear.at_chunk_end()
     assert calls == [] and deferred_clear.pending()
     deferred_clear.run()
-    assert calls == ["book", "clear"] and not deferred_clear.pending()
+    assert calls == ["clear"] and not deferred_clear.pending()
     deferred_clear.run()
-    assert calls == ["book", "clear"]
+    assert calls == ["clear"]
 
 
 def test_a_clear_by_other_code_settles_the_one_left_waiting(calls, monkeypatch):
@@ -43,14 +41,14 @@ def test_a_clear_by_other_code_settles_the_one_left_waiting(calls, monkeypatch):
     deferred_clear.at_chunk_end()
     deferred_clear.clear_now()
     deferred_clear.run()
-    assert calls == ["book", "clear"]
+    assert calls == ["clear"]
 
 
 def test_the_lever_off_clears_at_the_chunk_end(calls, monkeypatch):
     monkeypatch.setattr(deferred_clear, "_ENABLED", None)
     monkeypatch.setenv("GMLX_SPEC_CLEAR_AFTER_SUBMIT", "0")
     deferred_clear.at_chunk_end()
-    assert calls == ["book", "clear"] and not deferred_clear.pending()
+    assert calls == ["clear"] and not deferred_clear.pending()
 
 
 def test_two_threads_ending_steps_together_run_a_held_clear_once(calls, monkeypatch):
@@ -143,7 +141,7 @@ def test_can_defer_honors_governor_unwired_and_working_set_ceilings(
     state["band"] = "yellow"
     assert deferred_clear.can_defer() is False
     deferred_clear.at_chunk_end()
-    assert not deferred_clear.pending() and calls == ["book", "clear"]
+    assert not deferred_clear.pending() and calls == ["clear"]
     calls.clear()
     state["band"] = "green"
 
@@ -151,7 +149,7 @@ def test_can_defer_honors_governor_unwired_and_working_set_ceilings(
     state["unwired"] = int(capacity.reserve_bytes(mem_size))
     assert deferred_clear.can_defer() is False
     deferred_clear.at_chunk_end()
-    assert not deferred_clear.pending() and calls == ["book", "clear"]
+    assert not deferred_clear.pending() and calls == ["clear"]
     calls.clear()
     state["unwired"] = 128 * GB
 
@@ -161,4 +159,4 @@ def test_can_defer_honors_governor_unwired_and_working_set_ceilings(
     state["untracked"] = int(budget) - 20 * GB
     assert deferred_clear.can_defer() is False
     deferred_clear.at_chunk_end()
-    assert not deferred_clear.pending() and calls == ["book", "clear"]
+    assert not deferred_clear.pending() and calls == ["clear"]

@@ -27,7 +27,7 @@ the whole model's forward, and leaves its ``__call__`` untouched:
   that path runs every layer here.
 
 While a split model's forward runs, its thread reads the followers'
-headroom through the memory hooks (``gmlx.cluster.memory.bound``).
+headroom through the memory hooks (``gmlx.memory.reclaim.bound``).
 """
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ import time
 
 import mlx.core as mx
 
-from . import memory
+from gmlx.memory import reclaim as memory
 from .cache import RemoteSegmentCache
 from .errors import ClusterProtocolError
 from .ledger import HopLedger, Stage

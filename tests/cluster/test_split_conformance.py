@@ -18,7 +18,8 @@ import pytest
 import mlx.core as mx
 
 from gmlx._vendor.mlx_vlm.utils import StoppingCriteria
-from gmlx.cluster import contract, coordinator, hop, memory, protocol
+from gmlx.cluster import contract, coordinator, hop, protocol
+from gmlx.memory import reclaim as memory
 from gmlx.cluster import host as host_mod
 from gmlx.cluster.host import Hosting, SegmentSpec
 from gmlx.cluster.placement import KIND_SPLIT, Placement, Plan

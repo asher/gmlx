@@ -94,6 +94,7 @@ class VideoEntryPlan:
     mmproj_bytes: int = 0           # the encoder's mmproj file, for keyframes
     tower_bytes: int = 0            # its vision tower once attached
     text_rows: int = PRICED_TEXT_ROWS  # the rows its encode is priced at
+    captions: int = 0               # refined text rows cache room, in bytes
     int8: str = "off"               # the entry's defaults.int8
 
     @property
@@ -292,9 +293,9 @@ def entry_plan(spec) -> VideoEntryPlan:
     from gmlx.video import memfit, pipeline
     from gmlx.video.fingerprint import VideoModelError
     from gmlx.video.loader import identify_dit
+    from gmlx.memory.ceiling import overcommit, working_budget_bytes
     from gmlx.video.registry import int8_fallback, int8_parts, run_refusal
 
-    from .capacity import overcommit, working_budget_bytes
     from .image_service import _CACHE_BYTES, cache_bytes, fit_floored
 
     try:
@@ -360,21 +361,28 @@ def entry_plan(spec) -> VideoEntryPlan:
     if got is None and overcommit():
         got = price(1.0), 1.0
     if got is None:
-        # An entry is refused only against a budget.
+        # An entry is refused only when known simultaneous phase weights exceed budget.
         assert budget is not None
-        raise memfit.VideoMemoryError(
-            f"video model {spec.id!r} needs {memfit.gib(price(0.0), True)} "
+        need = price(0.0)
+        msg = (
+            f"video model {spec.id!r} needs {memfit.gib(need, True)} "
             f"GiB for one {width}x{height} clip of {d['frames']} frames, over "
             f"the working budget of {memfit.gib(budget, False)} GiB. Set a "
             "smaller defaults.size or defaults.seconds"
             + (f", or defaults.int8 {int8_fallback(fam, ident.variant)}"
                if linears == "int8" else "")
-            + ". GMLX_OVERCOMMIT=1 overrides.")
+            + ". GMLX_OVERCOMMIT=1 overrides."
+        )
+        if clip.known_weight_peak > budget:
+            raise memfit.VideoMemoryError(msg)
+        _log.warning("[memory] video entry estimate exceeds budget; proceeding: %s", msg)
+        got = min(need, int(clip.known_weight_peak)), 0.0
     footprint, share = got
     return VideoEntryPlan(**{**base.__dict__, "footprint": int(footprint),
                              "cache_share": share,
                              "lora_term": int(clip.terms["denoise"]["lora"]),
-                             "tensor_floor": floor, "text_rows": rows})
+                             "tensor_floor": floor, "text_rows": rows,
+                             "captions": captions})
 
 
 def entry_footprint(spec) -> int:

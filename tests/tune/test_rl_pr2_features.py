@@ -550,7 +550,7 @@ def test_preflight_families_extrapolation_and_remedies(monkeypatch):
         force=True, log_fn=warns.append,
     ) as sess:
         assert sess.memory_plan is not None and sess.memory_plan.exceeds_budget is True
-    assert any("preflight refused" in w for w in warns)
+    assert any("preflight warning" in w for w in warns)
 
     # None counter skips preflight cleanly.
     monkeypatch.setattr(mem_kernel, "unwired_bytes", lambda: None)

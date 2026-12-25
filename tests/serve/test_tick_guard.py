@@ -1,6 +1,5 @@
 """Engine-tick OOM containment: ledger, retry, retire-requeue, red exit."""
 
-from gmlx.memory import policy as _mem_policy
 import types
 
 import pytest
@@ -1206,13 +1205,3 @@ def test_a_round_failure_raises_inside_the_rounds_generator(monkeypatch):
     st2.ticks = 5
     tg._maybe_inject(gen, st2)
     assert not isinstance(gb._rounds_iter, tg._FailingRound)
-
-
-def test_the_governor_leaves_the_guards_directives_alone(monkeypatch, caplog):
-    from gmlx.serve import governor
-
-    monkeypatch.setenv("GMLX_OOM_INJECT",
-                       "throw@30:decode,cbfail@120:round,kill@9,red@4")
-    monkeypatch.setattr(_mem_policy, "_inject_memo", ("", ()))
-    assert governor._inject_directives() == (("red", 4),)
-    assert "unparsable" not in caplog.text

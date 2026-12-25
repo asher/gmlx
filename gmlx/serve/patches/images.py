@@ -393,7 +393,7 @@ def _budget(hold):
     flight. The plan counts the entry's weights, its held LoRA bytes and
     the held uploads itself. Read from the pool's figures with no pool
     lock; the pending bookings stay in."""
-    from ..capacity import overcommit, working_budget_bytes
+    from gmlx.memory.ceiling import overcommit, working_budget_bytes
 
     if overcommit():
         return None

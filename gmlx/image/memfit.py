@@ -1023,6 +1023,18 @@ class MemoryPlan:
         return sum(self.terms[k] for k in
                    ("dit", "encoder", "vae", "mmproj", "adapters"))
 
+    @property
+    def known_weight_peak(self) -> int:
+        """Largest simultaneous known weights across phases under this plan's levers."""
+        dit = int(self.terms.get("dit", 0))
+        enc = int(self.terms.get("encoder", 0))
+        vae = int(self.terms.get("vae", 0))
+        mm = int(self.terms.get("mmproj", 0))
+        adp = int(self.terms.get("adapters", 0))
+        enc_phase = enc + mm + adp + (0 if self.staged_load else dit + vae)
+        denoise_phase = dit + vae + adp + (0 if self.release_encoder else enc + mm)
+        return max(enc_phase, denoise_phase)
+
     def vae_pass(self, op: str) -> tuple[bool, float | None]:
         """How the plan runs the VAE ``op`` of its request, "decode" or
         the "encode" of an init image: whether it is in tiles, and the
@@ -1380,11 +1392,11 @@ def plan_memory(dit, encoder, vae, mmproj=None, adapters=(), *,
         raise ValueError(f"no memory row for image family {family!r}; "
                          f"known: {known}") from None
     if budget is None:
-        from gmlx.serve.capacity import working_budget_bytes
+        from gmlx.memory.ceiling import working_budget_bytes
 
         budget = working_budget_bytes()
     if overcommit is None:
-        from gmlx.serve.capacity import overcommit as _oc
+        from gmlx.memory.ceiling import overcommit as _oc
 
         overcommit = _oc()
 
@@ -1877,8 +1889,8 @@ def free_bytes() -> float | None:
     (``capacity.cap_applies``), the headroom is measured under the cap
     already."""
     from gmlx.gen.prefill_decay import headroom_bytes
-    from gmlx.serve.capacity import (cap_applies, working_budget_bytes,
-                                     working_set_bytes)
+    from gmlx.memory.ceiling import (cap_applies, working_budget_bytes,
+                                      working_set_bytes)
 
     head = headroom_bytes()
     if cap_applies():
@@ -1942,7 +1954,7 @@ def vae_tiling(op: str, height: int, width: int, *, family: str,
     if need <= free:
         return choice
     if overcommit is None:
-        from gmlx.serve.capacity import overcommit as _oc
+        from gmlx.memory.ceiling import overcommit as _oc
 
         overcommit = _oc()
     if overcommit:
@@ -1959,10 +1971,17 @@ def vae_tiling(op: str, height: int, width: int, *, family: str,
         title = file_row(family).title
         rule = (f" {title[0].upper()}{title[1:]} is not measured, and this "
                 "is the price of the rule for an unmeasured VAE.")
-    raise ImageMemoryError(
-        f"VAE {op} of {batch} x {height}x{width} {how} needs "
-        f"{need / GiB:.2f} GiB, and {free / GiB:.2f} GiB is free; {hint}. "
-        f"GMLX_OVERCOMMIT=1 overrides.{rule}")
+    import logging
+
+    from gmlx.memory import policy as _mem_policy
+
+    logging.getLogger(__name__).warning(
+        "[memory] VAE %s of %d x %dx%d %s estimate %.2f GiB exceeds "
+        "%.2f GiB free; %s.%s",
+        op, batch, height, width, how, need / GiB, free / GiB, hint, rule,
+    )
+    _mem_policy.check_stage(float(need), f"image.vae_{op}")
+    return choice
 
 
 @contextmanager
@@ -1989,24 +2008,24 @@ def gate_load(weight_bytes: float, model_id: str, *, what: str,
     Weights within it pass through ``capacity.preload_gate``, which defers
     a load that the measured free working set cannot take beside resident
     models. GMLX_OVERCOMMIT=1 skips both."""
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as _mem_ceiling, policy as _mem_policy
 
-    if capacity.overcommit() or weight_bytes <= 0:
+    if _mem_ceiling.overcommit() or weight_bytes <= 0:
         return
     if budget is None:
-        budget = capacity.working_budget_bytes()
+        budget = _mem_ceiling.working_budget_bytes()
     if budget is not None and weight_bytes > budget:
         raise ImageMemoryError(
             f"The {what} weights of {weight_bytes / GiB:.2f} GiB exceed the "
             f"working budget of {budget / GiB:.2f} GiB. {hint}. "
             "GMLX_OVERCOMMIT=1 overrides.")
-    capacity.preload_gate(float(weight_bytes), model_id)
+    _mem_policy.preload_gate(float(weight_bytes), model_id)
 
 
 def gate_weights(plan: MemoryPlan, model_id: str) -> None:
-    """Gate the plan's weights with ``gate_load``, so resident text models
-    are respected."""
+    """Gate the plan's simultaneous phase weights with ``gate_load``, so
+    resident text models are respected."""
     weights = {k: plan.terms[k] for k in
                ("dit", "encoder", "vae", "mmproj", "adapters")}
-    gate_load(plan.weight_bytes, model_id, what="image model",
+    gate_load(plan.known_weight_peak, model_id, what="image model",
               hint=_largest(weights), budget=plan.budget)

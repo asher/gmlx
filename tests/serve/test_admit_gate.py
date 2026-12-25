@@ -11,7 +11,7 @@ from gmlx._vendor.mlx_vlm.generate import ar
 
 import gmlx.serve.admit_gate as ag
 import gmlx.serve.batch_sched as batch_sched
-import gmlx.serve.memory as sm
+import gmlx.memory as sm
 
 
 class _Clock:
@@ -139,29 +139,18 @@ def test_never_declines_idle_server(gated, monkeypatch):
     assert g.admitted == [1]
 
 
-def test_an_idle_server_prices_the_lone_join_it_admits(gated, monkeypatch):
-    # With no row decoding the gate admits without a decision, and still
-    # stamps the join's projection, which the governor charges a deep
-    # lone prefill with. A batch that has finished leaves its live bytes
-    # and depth behind, and the join is priced its whole KV all the same.
-
+def test_an_idle_server_admits_the_lone_join(gated, monkeypatch):
+    # With no row decoding the gate admits without deferring.
     wrapped, _ = gated
     monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 10e9)
-    # 100 KB per row token over an 80000-token prompt and 2000 more to
-    # write, 82176 tokens on the block grid: 8.2 GB of KV in the stamp.
-    rate, kv = 100e3, 100e3 * 82176
-    stamps = []
     for left in ({}, {"_kq_admit_live_bytes": 20e9,
                       "_kq_admit_live_depth": 100000}):
         g = FakeGen(rows=0, pending=())
         g._unprocessed_sequences = [_pending(1, 80000, 2000)]
-        g._kq_admit_kv_rates = {"FakeKV": {"rate": rate, "window": None}}
+        g._kq_admit_kv_rates = {"FakeKV": {"rate": 100e3, "window": None}}
         vars(g).update(left)
         wrapped(g)
         assert g.admitted == [1]
-        stamps.append(g._kq_admit_last_projection)
-    assert stamps[0][2] == (1,) and stamps[0][1] >= kv
-    assert stamps[1][1:] == stamps[0][1:]
 
 
 def test_never_declines_with_prompt_batch_live(gated, monkeypatch):
@@ -232,11 +221,12 @@ def test_gate_outside_pacer_composes(monkeypatch):
     assert [s[0] for s in pending] == [1]  # candidate kept its position
 
 
-def _held_then_green(monkeypatch, bands):
+def _held_then_green(monkeypatch, declines):
     """Both wrappers over a stock body whose tick is 0.5 s of decode. The
     last chunk took 3 s and just ran, so the pacer owes 3 s of decode
-    before the next. ``bands`` gives the governor band tick by tick: a
-    hold while yellow, and a join that fits while green."""
+    before the next. ``declines`` gives per-tick bools: True when the join
+    is projected over headroom, False when room opens."""
+    from gmlx.memory import reclaim as _mem_reclaim
 
     monkeypatch.setenv("GMLX_DECODE_PREFILL_RATIO", "1.0")
     clock = _Clock()
@@ -251,12 +241,14 @@ def _held_then_green(monkeypatch, bands):
     monkeypatch.setattr(ag, "time", SimpleNamespace(perf_counter=clock))
     batch_sched.install_decode_priority_sched()
     ag.install_admit_headroom_gate()
-    band = iter(bands)
-    monkeypatch.setattr(_mem_policy, "admission_hold_reason",
-                        lambda gen: next(band) or None)
-    monkeypatch.setattr(ag, "_evict_shortfall", lambda *a: False)
-    monkeypatch.setattr(ag, "_evict_shortfall_held", lambda *a: False)
-    _always_decline(monkeypatch, projected=1e9, headroom=10e9)
+    it = iter(declines)
+
+    def _proj(gen, cands):
+        over = next(it, False)
+        return _mem_policy.Projection((10e9 if over else 1e9, 5e9, "kv"))
+
+    monkeypatch.setattr(_mem_policy, "project_admission", _proj)
+    monkeypatch.setattr(_mem_reclaim, "run_step_a", lambda *a, **k: (0, 0))
     g = FakeGen(rows=1)
     g._kq_last_chunk_time = 3.0
     g._kq_decode_since_chunk = 0.0
@@ -265,13 +257,10 @@ def _held_then_green(monkeypatch, bands):
 
 def test_a_join_held_past_what_the_pacer_owes_is_taken_when_the_band_clears(
         monkeypatch, caplog):
-    """The governed rung: a join held 4 s in yellow, then one green tick
-    before the band turns back. The decode the hold ran pays the 3 s the
-    pacer owed, so the green tick takes the join. Without it the pacer
-    held the join that tick, the band turned back and held it again."""
-    yellow = "governor yellow"
-    wrapped, g = _held_then_green(monkeypatch, [yellow] * 8 + [""]
-                                  + [yellow] * 20)
+    """A join held 4 s by headroom, then one clear tick before headroom
+    tightens again: the decode during the hold paid the 3 s the pacer owed,
+    so the clear tick takes the join."""
+    wrapped, g = _held_then_green(monkeypatch, [True] * 8 + [False] + [True] * 20)
     with caplog.at_level("INFO", logger=ag._log.name):
         for _ in range(9):
             wrapped(g)
@@ -285,8 +274,7 @@ def test_the_admitting_line_is_logged_once_on_the_tick_that_takes_the_join(
     """A join held 1 s, under the 3 s of decode the pacer owes: the pacer
     holds it for the rest. The admitting line comes once, on the tick the
     join is taken, not on every tick the gate lets it through."""
-    yellow = "governor yellow"
-    wrapped, g = _held_then_green(monkeypatch, [yellow] * 2 + [""] * 20)
+    wrapped, g = _held_then_green(monkeypatch, [True] * 2 + [False] * 20)
     taken_at = None
     with caplog.at_level("INFO", logger=ag._log.name):
         for tick in range(1, 13):
@@ -399,7 +387,7 @@ def test_update_kv_rates_takes_the_cache_accounting(monkeypatch, caplog):
     assert g._kq_admit_live_bytes == pytest.approx(1000.0 * 300 + 5000.0)
     # the model reproduces the measurement at the live width: no rescale
     monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 10e9)
-    with caplog.at_level("WARNING", logger=sm._log.name):
+    with caplog.at_level("WARNING", logger=_mem_policy._log.name):
         out = sm.project_admission(g, [_pending(2, 300, 200)])
     assert out is not None
     assert "projection rescaled" not in caplog.text
@@ -702,8 +690,6 @@ def test_reserve_priced_from_the_header_stays_positive(monkeypatch):
     costs = [(None, b) for b in layer_bpt] + [(FixedRows(1), state)]
     assert sm.priced_admit_reserve_bytes(costs, depth, rows) > 2e9
     assert sm.priced_admit_reserve_bytes([(None, 8.0)] * 40, depth, rows) == 1e9
-    monkeypatch.setenv("GMLX_ADMIT_RESERVE_GB", "3")
-    assert sm.priced_admit_reserve_bytes(costs, depth, rows) == 3e9
 
 
 def test_cache_release_gate_arms_syncs_and_restores(monkeypatch):
@@ -804,9 +790,9 @@ def test_a_join_reserves_its_own_caches_or_one_layer_at_the_final_depth(
     projected, _, parts = sm.project_admission(
         g, [_pending(2, prompt, gen)])
 
-    width, final = rows + 1, sm._round_block(max(depth, prompt + gen))
+    width, final = rows + 1, _mem_policy._round_block(max(depth, prompt + gen))
     kv_new = layers * bpt * width * final - live
-    held_join = layers * bpt * sm._round_block(prompt) + bpt * rows * depth
+    held_join = layers * bpt * _mem_policy._round_block(prompt) + bpt * rows * depth
     held_later = width * bpt * final
     want = held_join if rows == 1 else held_later
     assert want == max(held_join, held_later)
@@ -884,267 +870,6 @@ def test_fresh_model_projects_from_boot_rates(monkeypatch):
     assert "kv" in parts
 
 
-def _pooled_gen(monkeypatch, projected_blocks, band=None, fits_ws=False):
-    """A decoding row, a waiting request, and a prompt cache pool of two
-    finished prompts: 32 idle blocks released first, then 4. The budget
-    has room for 2 blocks, and each evicted block gives its bytes back."""
-    import time
-
-    from gmlx._vendor.mlx_vlm import apc
-    from gmlx.cache.apc_manager import GmlxAPCManager
-
-    import gmlx.gen.prefill_decay as pd
-    import gmlx.serve.governor as gov
-
-    monkeypatch.delenv("GMLX_GOVERNOR", raising=False)
-    monkeypatch.setattr(apc, "_free_ram_bytes", lambda: 100 << 30)
-    monkeypatch.setattr(mx, "get_active_memory", lambda: 0)
-    monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
-    monkeypatch.setattr(pd, "streamed_tracked_bytes", lambda: 0.0)
-    m = GmlxAPCManager(num_blocks=64, block_size=16)
-    for start, n in ((0, 512), (1000, 64)):
-        k = mx.zeros((1, 2, n, 16), mx.float16)
-        m.release(m.store_kv_blocks(
-            list(range(start, start + n)), [k, k], [k, k]))
-    assert len(m.hash_table) == 36
-    full = m.resident_bytes()
-    block = full // 36
-
-    def head():
-        return 2 * block + full - m.resident_bytes()
-
-    monkeypatch.setattr(_mem_policy, "_headroom_and_ws",
-                        lambda margin: (head(), 100e9))
-    def project(gen, cands):
-        # Stamped for the governor's charge, as the real projection is.
-        gen._kq_admit_last_projection = (
-            time.perf_counter(), projected_blocks * block)
-        return (projected_blocks * block,
-                head() + (1e9 if fits_ws else 0), "kv")
-
-    monkeypatch.setattr(_mem_policy, "project_admission", project)
-    monkeypatch.setitem(gov._STATS, "shortfall_evictions", 0)
-    g = FakeGen(rows=1)
-    g.apc_manager = m
-    g._kq_admit_kv_rates = {"k": {"rate": 1.0, "window": None}}
-    if band is not None:
-        gov._state(g).band = band
-    return g, m, block
-
-
-def _cold_first(m):
-    out, b = [], m._free_head
-    while b is not None:
-        if b.block_hash is not None:
-            out.append(b.block_hash)
-        b = b.next
-    return out
-
-
-@pytest.mark.parametrize("band, fits_ws", [(0, False), (0, True), (1, False)],
-                         ids=["would-defer", "fits-the-working-set",
-                              "held-in-yellow"])
-def test_a_join_over_budget_evicts_its_shortfall_and_admits_at_once(
-        gated, monkeypatch, band, fits_ws):
-    """A join 5 blocks over the budget, with a pool that holds 36. The
-    gate takes the shortfall from the pool's coldest blocks and admits on
-    the same tick: no deferral, and the rest of the pool stays. Without
-    the eviction the join defers, or it is admitted over the governed
-    budget and every join after it is held."""
-    import gmlx.serve.governor as gov
-
-    wrapped, _ = gated
-    g, m, block = _pooled_gen(monkeypatch, 7, band=band, fits_ws=fits_ws)
-    cold = _cold_first(m)
-    full = m.resident_bytes()
-
-    wrapped(g)
-
-    assert g.admitted == [1]
-    assert not getattr(g, "_kq_admit_deferred_s", None)
-    gone = [h for h in cold if h not in m.hash_table]
-    assert gone == cold[:6]
-    # The shortfall is 5 blocks and 16 bytes, the slack 512 bytes: one
-    # more block covers both.
-    assert full - m.resident_bytes() == 6 * block
-    assert gov._STATS["shortfall_evictions"] == 1
-
-
-@pytest.mark.parametrize("projected_blocks, band", [(50, 0), (7, 2)],
-                         ids=["pool-short", "orange"])
-def test_a_shortfall_the_pool_cannot_give_leaves_it_whole_and_defers(
-        gated, monkeypatch, projected_blocks, band):
-    """A join the pool cannot cover takes nothing from it, and neither
-    does a join under an orange hold, where the governor's own rung owns
-    the pool. The join defers as before."""
-    wrapped, clock = gated
-    g, m, _ = _pooled_gen(monkeypatch, projected_blocks, band=band)
-    for _ in range(3):
-        clock.advance(0.05)
-        wrapped(g)
-    assert g.admitted == []
-    assert 1 in g._kq_admit_deferred_s
-    assert len(m.hash_table) == 36
-
-
-def _with_prefix_layer(monkeypatch, g, m, block, entry_blocks):
-    """Give the generator's model a drafter prefix layer of one entry per
-    ``entry_blocks`` (its size in pool blocks), stored oldest first, and
-    hand the headroom what the layer frees beside what the pool frees."""
-    from gmlx.cache.prefix_cache import SpecPrefixCache
-
-
-    layer = SpecPrefixCache(max_entries=8, max_bytes=1 << 40)
-    for i, n in enumerate(entry_blocks):
-        layer.store(mx.arange(i * 100, i * 100 + 64)[None], [],
-                    mx.zeros((1, n * block // 4), mx.float32))
-    monkeypatch.setattr(g.model, "_spec_prefix_cache", layer, raising=False)
-    full, held = m.resident_bytes(), layer.governor_bytes()
-    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", lambda margin: (
-        2 * block + full - m.resident_bytes() + held - layer.governor_bytes(),
-        100e9))
-    return layer
-
-
-def _layer_holds(layer, start) -> bool:
-    return layer.lookup(mx.arange(start, start + 65)[None]) is not None
-
-
-@pytest.mark.parametrize(
-    "projected_blocks, entry_blocks, admitted, pool_left, layer_left",
-    [(7, (8, 8, 8), [1], 30, (0, 100, 200)),
-     (50, (8, 8, 8), [1], 0, (0,)),
-     (50, (4, 4), [], 36, (0, 100))],
-    ids=["pool-covers", "layer-gives-the-rest", "both-short"])
-def test_a_join_takes_what_the_pool_cannot_give_from_the_prefix_layer(
-        gated, monkeypatch, projected_blocks, entry_blocks, admitted,
-        pool_left, layer_left):
-    """On a drafter server the drafter's prefix layer is evictable room
-    beside the pool. A join the pool covers takes nothing from the layer.
-    A join 48 blocks over the budget, with 36 in the pool and three
-    8-block entries in the layer, takes the pool and then the layer's
-    least recently used entries and is admitted at once; the entry used
-    last stays. Without the layer it would wait out the deferral and its
-    handoff. When the two cannot cover it, neither is touched."""
-    wrapped, clock = gated
-    g, m, block = _pooled_gen(monkeypatch, projected_blocks, band=0)
-    layer = _with_prefix_layer(monkeypatch, g, m, block, entry_blocks)
-    assert _layer_holds(layer, 0)           # the first turn is used again
-
-    for _ in range(1 if admitted else 3):
-        clock.advance(0.05)
-        wrapped(g)
-
-    assert g.admitted == admitted
-    assert len(m.hash_table) == pool_left
-    assert len(layer) == len(layer_left)
-    assert all(_layer_holds(layer, s) for s in layer_left)
-
-
-def test_a_join_still_held_in_yellow_keeps_its_projection_stamp(
-        gated, monkeypatch):
-    """Under a yellow hold the gate projects only to price an eviction. A
-    join the pool cannot cover stays held with the stamp of its last
-    projection, so the governor's charge for it runs out as it did. A join
-    the eviction admits takes the new stamp, as any admitted join does."""
-    wrapped, _ = gated
-    g, _, block = _pooled_gen(monkeypatch, 50, band=1)
-    old = g._kq_admit_last_projection = (1.5, 3.0 * block)
-    wrapped(g)
-    assert g.admitted == []
-    assert g._kq_admit_last_projection is old
-
-    g, _, block = _pooled_gen(monkeypatch, 7, band=1)
-    g._kq_admit_last_projection = (1.5, 3.0 * block)
-    wrapped(g)
-    assert g.admitted == [1]
-    assert g._kq_admit_last_projection[1] == 7 * block
-
-
-def _split_join(monkeypatch, g, block, here_blocks, peer_blocks, peer_room,
-                fits_ws=False):
-    """Have the projection price the join as a split model's: this Mac's
-    pair against the pool's governed room, as in ``_pooled_gen`` (with
-    ``fits_ws`` a working set 1 GB past it), and the tightest follower,
-    beta, at ``peer_blocks`` against ``peer_room``."""
-    import time
-
-    import gmlx.serve.governor as gov
-
-    def project(gen, cands):
-        gen._kq_admit_last_projection = (time.perf_counter(),
-                                         here_blocks * block)
-        head, _ = gov._headroom_and_ws(0.05)
-        out = sm.Projection((here_blocks * block,
-                             head + (1e9 if fits_ws else 0), "kv"))
-        out.peer = (peer_blocks * block, peer_room * block,
-                    "kv 0.0 + transient 0.0 on beta")
-        return out
-
-    monkeypatch.setattr(_mem_policy, "project_admission", project)
-
-
-@pytest.mark.parametrize("band", [0, 1], ids=["green", "held-in-yellow"])
-def test_a_short_follower_defers_a_join_and_evicts_nothing_here(
-        gated, monkeypatch, band):
-    """A split model's join whose tightest follower has no room for its
-    share defers, and this Mac's pool stays whole, though the pool could
-    cover this Mac's own shortfall: nothing evicted here gives the
-    follower room. The deferral names the follower and its price."""
-    import gmlx.serve.governor as gov
-
-    wrapped, clock = gated
-    g, m, block = _pooled_gen(monkeypatch, 7, band=band)
-    _split_join(monkeypatch, g, block, 7, 12, 5)
-    for _ in range(3):
-        clock.advance(0.05)
-        wrapped(g)
-    assert g.admitted == []
-    assert len(m.hash_table) == 36
-    assert gov._STATS["shortfall_evictions"] == 0
-    if band == 0:
-        assert ag.admit_stats()["last_defer_reason"].endswith(
-            "(kv 0.0 + transient 0.0 on beta) > headroom 0.0 GB")
-
-
-def test_a_follower_with_room_leaves_the_governor_this_macs_join(
-        gated, monkeypatch):
-    """When the tightest follower has room, the governor's cover prices
-    this Mac's own join: one 7 blocks over 2 of governed room takes its
-    shortfall from the pool, never the follower's larger figure."""
-    wrapped, _ = gated
-    g, m, block = _pooled_gen(monkeypatch, 7, band=0)
-    _split_join(monkeypatch, g, block, 7, 20, 30)
-    full = m.resident_bytes()
-    wrapped(g)
-    assert g.admitted == [1]
-    assert full - m.resident_bytes() == 6 * block
-
-
-@pytest.mark.parametrize(
-    "here_blocks, fits_ws, sheds",
-    [(1, False, False), (7, False, True), (7, True, True)],
-    ids=["fits-here", "short-here", "governed-short-here"])
-def test_past_the_ceiling_a_short_follower_sheds_nothing_here(
-        gated, monkeypatch, here_blocks, fits_ws, sheds):
-    """Past the defer ceiling a join a short follower held is admitted one
-    row, as any; the handoff sheds this Mac's caches only when this Mac's
-    own join is short too, over its working set or, inside it, over the
-    governed budget."""
-
-    wrapped, clock = gated
-    monkeypatch.setenv("GMLX_ADMIT_DEFER_MAX_S", "1")
-    g, m, block = _pooled_gen(monkeypatch, 50, band=0)
-    _split_join(monkeypatch, g, block, here_blocks, 12, 5, fits_ws)
-    shed = []
-    monkeypatch.setattr(_mem_policy, "make_room_for_admission", shed.append)
-    for _ in range(5):
-        clock.advance(0.6)
-        wrapped(g)
-    assert g.admitted == [1]
-    assert (shed == [g]) is sheds
-    assert len(m.hash_table) == 36
-
 
 def test_partial_free_slots_admit_without_starving():
     """When 0 < free < prefill_batch_size (e.g. 9/16 active with pbs=8),
@@ -1153,7 +878,8 @@ def test_partial_free_slots_admit_without_starving():
     from types import SimpleNamespace
 
     from gmlx._vendor.mlx_vlm.generate import ar
-    from gmlx.serve import admit_gate, governor
+    from gmlx.memory import policy as governor
+    from gmlx.serve import admit_gate
 
     class _GenBatch:
         def __init__(self, n: int):
@@ -1224,7 +950,7 @@ def test_batch_rotating_cache_depth_ignores_wrapped_cursor():
     )
     assert c._idx == 1
     assert c._offset == 129
-    assert sm._cache_depth(c) == 129
+    assert _mem_policy._cache_depth(c) == 129
 
     g = FakeGen(rows=1)
     g._generation_batch.prompt_cache = [c]
@@ -1232,7 +958,7 @@ def test_batch_rotating_cache_depth_ignores_wrapped_cursor():
     assert g._kq_admit_live_depth == 129
     rate = g._kq_admit_kv_rates["BatchRotatingKVCache"]["rate"]
     # Exact per-token ring rate (nbytes / 128), not 128x inflated (nbytes / 1).
-    expected = sum(a.nbytes for a in sm._cache_arrays(c)) / 128.0
+    expected = sum(a.nbytes for a in _mem_policy._cache_arrays(c)) / 128.0
     assert rate == pytest.approx(expected, rel=1e-3)
 
 
@@ -1271,7 +997,7 @@ def test_spec_state_treats_windowed_drafter_cache_as_row_const(monkeypatch):
 
     # 3-stage sliding-window drafter ring (B=1).
     dcache = [_ring() for _ in range(3)]
-    dbytes = sum(a.nbytes for c in dcache for a in sm._cache_arrays(c))
+    dbytes = sum(a.nbytes for c in dcache for a in _mem_policy._cache_arrays(c))
 
     g = FakeGen(rows=1)
     g._generation_batch.prompt_cache = [rot]
@@ -1289,7 +1015,7 @@ def test_spec_state_treats_windowed_drafter_cache_as_row_const(monkeypatch):
         mx.zeros((1, 1, 16, 64), dtype=mx.bfloat16),
         mx.zeros((1, 1, 16, 64), dtype=mx.bfloat16),
     )
-    ubytes = sum(a.nbytes for a in sm._cache_arrays(unbounded))
+    ubytes = sum(a.nbytes for a in _mem_policy._cache_arrays(unbounded))
     g.draft_model = SimpleNamespace(_cache=[batch_ring, unbounded])
     ds2, rc2 = sm.spec_state_bytes(g)
     assert ds2 == pytest.approx(ubytes)
@@ -1345,7 +1071,7 @@ def test_ds4_pooling_caches_admit_bytes_and_deep_join(monkeypatch):
     rem_pt, rem_dp, rem_rb = rem.admit_bytes()
     assert (rem_pt, rem_dp) == (0.0, 0)
     assert rem_rb == pytest.approx(
-        sum(a.nbytes for a in sm._cache_arrays(rem))
+        sum(a.nbytes for a in _mem_policy._cache_arrays(rem))
     )
     trimmed = DS4PoolingCache(2, batch_prefill=True)
     trimmed.accumulate_windows(
@@ -1358,7 +1084,7 @@ def test_ds4_pooling_caches_admit_bytes_and_deep_join(monkeypatch):
     tr_pt, tr_dp, tr_rb = trimmed.admit_bytes()
     assert (tr_pt, tr_dp) == (0.0, 0)
     assert tr_rb == pytest.approx(
-        sum(a.nbytes for a in sm._cache_arrays(trimmed))
+        sum(a.nbytes for a in _mem_policy._cache_arrays(trimmed))
     )
 
     # Exact per-raw-token rates across fp16, FP4 (codes + scales), and q8.
@@ -1371,7 +1097,7 @@ def test_ds4_pooling_caches_admit_bytes_and_deep_join(monkeypatch):
     for kw, exp_rate in expected_rates:
         pc = _fill_pool(ratio=2, n_pools=300, dim=64, **kw)
         per_tok, depth, row_b = pc.admit_bytes()
-        raw_total = sum(a.nbytes for a in sm._cache_arrays(pc))
+        raw_total = sum(a.nbytes for a in _mem_policy._cache_arrays(pc))
         assert depth == 600
         assert per_tok == pytest.approx(exp_rate)
         assert per_tok * depth + row_b == pytest.approx(raw_total)
@@ -1386,7 +1112,7 @@ def test_ds4_pooling_caches_admit_bytes_and_deep_join(monkeypatch):
     assert f_dp == 4000
     assert f_pt == pytest.approx(64 * 2 / 2.0)
     assert f_pt * f_dp + f_rb == pytest.approx(
-        sum(a.nbytes for a in sm._cache_arrays(b_filt))
+        sum(a.nbytes for a in _mem_policy._cache_arrays(b_filt))
     )
 
     # Batch merge reproduces the real APC-hit stack: BatchRotatingKVCache
@@ -1404,7 +1130,7 @@ def test_ds4_pooling_caches_admit_bytes_and_deep_join(monkeypatch):
         assert dp == exp_depth
         assert pt == pytest.approx(exp_rate)
         assert pt * dp + rb == pytest.approx(
-            sum(a.nbytes for a in sm._cache_arrays(bc))
+            sum(a.nbytes for a in _mem_policy._cache_arrays(bc))
         )
 
     rot = BatchRotatingKVCache(max_size=128, left_padding=[0])
@@ -1435,3 +1161,305 @@ def test_ds4_pooling_caches_admit_bytes_and_deep_join(monkeypatch):
     assert parts.startswith("kv 0.0 + ")
     assert parts.endswith("+ reserve 0.0")
     assert proj < 3e9
+
+
+def _pooled_gen(monkeypatch, projected_blocks):
+    """A decoding row, a waiting request, and a prompt cache pool of two
+    finished prompts: 32 idle blocks released first, then 4. The budget
+    has room for 2 blocks, and each evicted block gives its bytes back."""
+    import time
+
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx.cache.apc_manager import GmlxAPCManager
+    from gmlx.memory import reclaim as _mem_reclaim
+
+    monkeypatch.delenv("GMLX_GOVERNOR", raising=False)
+    monkeypatch.setattr(apc, "_free_ram_bytes", lambda: 100 << 30)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 0)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
+    monkeypatch.setattr(_mem_ceiling, "streamed_tracked_bytes", lambda: 0.0)
+    monkeypatch.setattr(_mem_reclaim, "run_step_a", lambda *a, **k: (0, 0))
+    m = GmlxAPCManager(num_blocks=64, block_size=16)
+    for start, n in ((0, 512), (1000, 64)):
+        k = mx.zeros((1, 2, n, 16), mx.float16)
+        m.release(m.store_kv_blocks(
+            list(range(start, start + n)), [k, k], [k, k]))
+    assert len(m.hash_table) == 36
+    full = m.resident_bytes()
+    block = full // 36
+    extra_freed = [lambda: 0]
+
+    def head():
+        return 2 * block + full - m.resident_bytes() + extra_freed[0]()
+
+    def project(gen, cands):
+        gen._kq_admit_last_projection = (
+            time.perf_counter(), projected_blocks * block)
+        return _mem_policy.Projection((projected_blocks * block, head(), "kv"))
+
+    monkeypatch.setattr(_mem_policy, "project_admission", project)
+    g = FakeGen(rows=1)
+    g.apc_manager = m
+    g._kq_admit_kv_rates = {"k": {"rate": 1.0, "window": None}}
+    return g, m, block, head, extra_freed
+
+
+def _cold_first(m):
+    out, b = [], m._free_head
+    while b is not None:
+        if b.block_hash is not None:
+            out.append(b.block_hash)
+        b = b.next
+    return out
+
+
+def test_a_join_over_budget_evicts_its_shortfall_and_admits_at_once(
+        gated, monkeypatch):
+    """A join 5 blocks over the budget, with a pool that holds 36. The
+    gate takes the shortfall from the pool's coldest blocks and admits on
+    the same tick: no deferral, and the rest of the pool stays."""
+    wrapped, _ = gated
+    g, m, block, _head, _extra = _pooled_gen(monkeypatch, 7)
+    cold = _cold_first(m)
+    full = m.resident_bytes()
+
+    wrapped(g)
+
+    assert g.admitted == [1]
+    assert not getattr(g, "_kq_admit_deferred_s", None)
+    gone = [h for h in cold if h not in m.hash_table]
+    assert gone == cold[:6]
+    # The shortfall is 5 blocks, the slack 512 bytes: one more block covers both.
+    assert full - m.resident_bytes() == 6 * block
+
+
+def test_a_shortfall_the_pool_cannot_give_leaves_it_whole_and_defers(
+        gated, monkeypatch):
+    """A join the pool cannot cover takes nothing from it and defers."""
+    wrapped, clock = gated
+    g, m, _, _head, _extra = _pooled_gen(monkeypatch, 50)
+    for _ in range(3):
+        clock.advance(0.05)
+        wrapped(g)
+    assert g.admitted == []
+    assert 1 in g._kq_admit_deferred_s
+    assert len(m.hash_table) == 36
+
+
+def _with_prefix_layer(monkeypatch, g, block, entry_blocks, extra_freed):
+    """Give the generator's model a drafter prefix layer of one entry per
+    ``entry_blocks`` (its size in pool blocks), stored oldest first, and
+    hand the headroom what the layer frees beside what the pool frees."""
+    from gmlx.cache.prefix_cache import SpecPrefixCache
+
+    layer = SpecPrefixCache(max_entries=8, max_bytes=1 << 40)
+    for i, n in enumerate(entry_blocks):
+        layer.store(mx.arange(i * 100, i * 100 + 64)[None], [],
+                    mx.zeros((1, n * block // 4), mx.float32))
+    monkeypatch.setattr(g.model, "_spec_prefix_cache", layer, raising=False)
+    held = layer.governor_bytes()
+    extra_freed[0] = lambda: held - layer.governor_bytes()
+    return layer
+
+
+def _layer_holds(layer, start) -> bool:
+    return layer.lookup(mx.arange(start, start + 65)[None]) is not None
+
+
+@pytest.mark.parametrize(
+    "projected_blocks, entry_blocks, admitted, pool_left, layer_left",
+    [(7, (8, 8, 8), [1], 30, (0, 100, 200)),
+     (50, (8, 8, 8), [1], 0, (0,)),
+     (50, (4, 4), [], 36, (0, 100))],
+    ids=["pool-covers", "layer-gives-the-rest", "both-short"])
+def test_a_join_takes_what_the_pool_cannot_give_from_the_prefix_layer(
+        gated, monkeypatch, projected_blocks, entry_blocks, admitted,
+        pool_left, layer_left):
+    """On a drafter server the drafter's prefix layer is evictable room
+    beside the pool. A join the pool covers takes nothing from the layer.
+    A join 48 blocks over the budget, with 36 in the pool and three
+    8-block entries in the layer, takes the pool and then the layer's
+    least recently used entries and is admitted at once; the entry used
+    last stays. When the two cannot cover it, neither is touched."""
+    wrapped, clock = gated
+    g, m, block, _head, extra_freed = _pooled_gen(monkeypatch, projected_blocks)
+    layer = _with_prefix_layer(monkeypatch, g, block, entry_blocks, extra_freed)
+    assert _layer_holds(layer, 0)           # the first turn is used again
+
+    for _ in range(1 if admitted else 3):
+        clock.advance(0.05)
+        wrapped(g)
+
+    assert g.admitted == admitted
+    assert len(m.hash_table) == pool_left
+    assert len(layer) == len(layer_left)
+    assert all(_layer_holds(layer, s) for s in layer_left)
+
+
+def test_a_short_follower_defers_a_join_and_evicts_nothing_here(
+        gated, monkeypatch):
+    """A split model's join whose tightest follower has no room for its
+    share defers, and this Mac's pool stays whole, though the pool could
+    cover this Mac's own shortfall."""
+    import time
+
+    wrapped, clock = gated
+    g, m, block, head, _extra = _pooled_gen(monkeypatch, 7)
+
+    def project(gen, cands):
+        gen._kq_admit_last_projection = (time.perf_counter(), 7 * block)
+        out = _mem_policy.Projection((7 * block, head(), "kv"))
+        out.peer = (12 * block, 5 * block, "kv 0.0 + transient 0.0 on beta")
+        return out
+
+    monkeypatch.setattr(_mem_policy, "project_admission", project)
+    for _ in range(3):
+        clock.advance(0.05)
+        wrapped(g)
+    assert g.admitted == []
+    assert len(m.hash_table) == 36
+    assert ag.admit_stats()["last_defer_reason"].endswith(
+        "(kv 0.0 + transient 0.0 on beta) > headroom 0.0 GB")
+
+
+def test_waiting_join_does_not_clear_mlx_cache_on_every_tick(
+        gated, monkeypatch):
+    """A declined join outside the wired cap with no idle caches never clears
+    MLX's buffer cache across repeated decode ticks. Under the wired cap,
+    reclaim retries at most once per _SHORTFALL_RETRY_S."""
+    wrapped, clock = gated
+    _always_decline(monkeypatch)
+    clears = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: clears.append(1))
+    monkeypatch.setattr(_mem_ceiling, "cap_applies", lambda: False)
+    g = FakeGen(rows=1)
+    for _ in range(200):
+        clock.advance(0.05)
+        wrapped(g)
+    assert clears == []
+    assert g.admitted == []
+
+    # Under the wired cap, Step a clears at most once per _SHORTFALL_RETRY_S
+    # when the buffer cache can cover the shortfall, and never clears when it
+    # cannot cover the shortfall.
+    monkeypatch.setattr(_mem_ceiling, "cap_applies", lambda: True)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 1e9)
+    g2 = FakeGen(rows=1)
+    for _ in range(10):
+        clock.advance(0.05)  # 0.5 s total < 1.0 s retry window
+        wrapped(g2)
+    assert clears == []  # 1 GB cache cannot cover 90 GB shortfall -> 0 clears
+
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 100e9)
+    g3 = FakeGen(rows=1)
+    for _ in range(10):
+        clock.advance(0.05)  # 0.5 s total < 1.0 s retry window
+        wrapped(g3)
+    assert len(clears) == 1
+    clock.advance(1.1)
+    wrapped(g3)
+    assert len(clears) == 2
+
+
+def test_cover_shortfall_does_not_double_count_held_tables_or_over_evict_async(
+        gated, monkeypatch):
+    """Held tables are already counted in headroom_bytes(); they must not be
+    counted a second time toward short = projected - headroom. While an async
+    peer teardown is in flight to cover the shortfall, subsequent ticks do not
+    clear MLX's cache or evict prompt caches."""
+    from gmlx.memory import reclaim as _mem_reclaim
+    from gmlx.stream import table_hold as _th
+
+    wrapped, clock = gated
+    g, m, block, _head, _extra = _pooled_gen(monkeypatch, 50)
+    # 36 blocks in APC, shortfall is 48 blocks. Even with 100 blocks of held
+    # tables, held tables are already in headroom -> shortfall is uncoverable
+    # and neither held tables nor APC may be touched.
+    table_drops = []
+    monkeypatch.setattr(_th, "reclaimable_bytes", lambda: 100 * block)
+    monkeypatch.setattr(
+        _th, "reclaim_held_tables",
+        lambda want, wait=False: table_drops.append(want) or 0,
+    )
+    wrapped(g)
+    assert g.admitted == []
+    assert table_drops == []
+    assert len(m.hash_table) == 36
+
+    # Now simulate a peer segment tearing down asynchronously that covers the
+    # full 48-block shortfall: subsequent ticks must not clear MLX's cache or
+    # touch APC.
+    clears = []
+    monkeypatch.setattr(_mem_ceiling, "cap_applies", lambda: True)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 100 * block)
+    monkeypatch.setattr(mx, "clear_cache", lambda: clears.append(1))
+    monkeypatch.setattr(_mem_reclaim, "peer_pending_bytes", lambda: 48 * block)
+    for _ in range(5):
+        clock.advance(0.5)
+        wrapped(g)
+    assert clears == []
+    assert len(m.hash_table) == 36
+
+
+def test_cover_shortfall_outside_wired_cap_does_not_count_mlx_cache_bytes(
+        gated, monkeypatch):
+    """Outside the wired cap, headroom_bytes() does not count MLX's buffer
+    cache. When audio_rows > 0 triggers Step a and MLX's buffer cache holds
+    more than the shortfall, run_step_a must not count MLX cache bytes toward
+    rem and skip APC eviction."""
+    import time
+
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx.cache.apc_manager import GmlxAPCManager
+    from gmlx.memory import reclaim as _mem_reclaim
+
+    wrapped, _clock = gated
+    monkeypatch.delenv("GMLX_GOVERNOR", raising=False)
+    monkeypatch.setattr(apc, "_free_ram_bytes", lambda: 100 << 30)
+    monkeypatch.setattr(_mem_ceiling, "cap_applies", lambda: False)
+    monkeypatch.setattr(_mem_ceiling, "streamed_tracked_bytes", lambda: 0.0)
+    m = GmlxAPCManager(num_blocks=64, block_size=16)
+    for start, n in ((0, 512), (1000, 64)):
+        k = mx.zeros((1, 2, n, 16), mx.float16)
+        m.release(m.store_kv_blocks(
+            list(range(start, start + n)), [k, k], [k, k]))
+    full = m.resident_bytes()
+    block = full // 36
+
+    # MLX buffer cache holds 2 GB (> 64 MB and > 5-block shortfall), but
+    # headroom_bytes() ignores it outside the wired cap.
+    cache_held = [2 << 30]
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: cache_held[0])
+    monkeypatch.setattr(mx, "clear_cache", lambda: cache_held.__setitem__(0, 0))
+    audio_held = [block]
+
+    def _evict_audio(want):
+        freed = min(audio_held[0], int(want))
+        audio_held[0] -= freed
+        return freed, 0
+
+    _mem_reclaim.register_reclaimable(
+        "audio_rows", "audio_rows:test", lambda: audio_held[0], _evict_audio
+    )
+    start_audio = audio_held[0]
+
+    def head():
+        return (
+            2 * block
+            + (full - m.resident_bytes())
+            + (start_audio - audio_held[0])
+        )
+
+    def project(gen, cands):
+        gen._kq_admit_last_projection = (time.perf_counter(), 7 * block)
+        return _mem_policy.Projection((7 * block, head(), "kv"))
+
+    monkeypatch.setattr(_mem_policy, "project_admission", project)
+    g = FakeGen(rows=1)
+    g.apc_manager = m
+    g._kq_admit_kv_rates = {"k": {"rate": 1.0, "window": None}}
+
+    wrapped(g)
+    assert g.admitted == [1]
+    assert audio_held[0] == 0
+    assert len(m.hash_table) < 36

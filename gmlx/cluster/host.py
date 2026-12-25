@@ -14,7 +14,7 @@ SegmentGone, as every later one does, and the pool takes the segment
 out, so the next LOAD builds it afresh. A FORWARD runs the segment's
 layers on the hidden state it carries, against the request's caches,
 and its reply carries the hidden state back with this Mac's headroom
-(``gmlx.cluster.memory.node_memory_report``).
+(``gmlx.memory.reclaim.node_memory_report``).
 
 A segment is busy while its links hold live request caches, and the pool
 evicts no busy entry. Every handle counts but a prefix-cache snapshot and
@@ -822,7 +822,7 @@ class SegmentHost:
         go and counts them back after, each in a short hold of its lock;
         the caches are let go with no lock held. MLX's cache is not cleared
         here: the next measure that reads it as used clears it once
-        (``gmlx.cluster.memory.clear_if_dirty``)."""
+        (``gmlx.memory.reclaim.clear_if_dirty``)."""
         room = self.snapshot_room
         handles = [h for h, _n in victims]
         if room is not None:
@@ -1467,11 +1467,10 @@ def _clear_idle_cache() -> None:
     """Clear dirty landed buffers when a follower segment goes idle under
     the wired cap so repeated snapshot evictions do not saturate the cache."""
     try:
-        from gmlx.serve import capacity
+        from gmlx.memory import ceiling as mem_ceiling
+        from gmlx.memory import reclaim as cluster_memory
 
-        from . import memory as cluster_memory
-
-        cluster_memory.clear_if_dirty(capacity.cap_applies)
+        cluster_memory.clear_if_dirty(mem_ceiling.cap_applies)
     except Exception:  # noqa: S110 - cache release is advisory
         pass
 
@@ -1482,7 +1481,7 @@ def _clear_cache() -> None:
         import mlx.core as mx
 
         mx.clear_cache()
-        from . import memory as cluster_memory
+        from gmlx.memory import reclaim as cluster_memory
 
         cluster_memory.note_cache_cleared()
     except Exception:  # noqa: S110 - cache release is advisory
@@ -2030,8 +2029,8 @@ class _Link:
 
 
 class PeerSnapshots:
-    """The memory governor's store of the peer snapshots in ``pool``
-    (``gmlx.cluster.memory.SnapshotStore``). Each segment's thread drops
+    """The memory owner's store of the peer snapshots in ``pool``
+    (``gmlx.memory.reclaim.SnapshotStore``). Each segment's thread drops
     the ones it takes, so their bytes come back pending."""
 
     def __init__(self, pool):
@@ -2058,7 +2057,7 @@ class Hosting:
     def __init__(self, listener, pool, resolve: Callable[[str, str], str | None], *,
                  keep_s: float = SEGMENT_KEEP_S, coordinate: str = "auto",
                  reserve_bytes: int | None = None):
-        from gmlx.stream.wired_limit import track_wired_limit
+        from gmlx.memory.limits import track_wired_limit
 
         from gmlx.memory.reclaim import set_snapshot_store
 
@@ -2099,7 +2098,7 @@ class Hosting:
         process's exit stops each segment's thread (``SegmentHost``)."""
         from gmlx.serve.residency_types import SEGMENT_KIND
 
-        from . import memory
+        from gmlx.memory import reclaim as memory
 
         try:
             held = [e for e in list(self.pool.figures.entries)
@@ -3179,7 +3178,7 @@ def _arch(path: str) -> str:
 def _refusal(error: BaseException, spec: SegmentSpec) -> SegmentOpError:
     """A failed LOAD's answer: E_NO_ROOM for a segment this Mac has no room
     for, E_REFUSED for one it does not split, else E_INTERNAL."""
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
     from gmlx.serve.residency_types import SegmentNoRoom
 
     what = f"layers {spec.start}-{spec.end} of {os.path.basename(spec.path)}"

@@ -4,6 +4,7 @@ the table-only install's chunked expert wire
 (expert_streaming._wire_resident_experts), which commits each chunk once
 unwired memory covers the check's keep and the chunk, and no thread waits
 on the kernel for free pages. Every memory counter is scripted: the box
+from gmlx.memory import ceiling as _mc
 from host_box, the vm from the case."""
 
 from __future__ import annotations
@@ -157,14 +158,13 @@ def test_a_set_and_its_room_past_the_wired_cap_streams_under_the_cap(
     # sits: past it, every eval waits for the GPU work in flight. Any
     # other process judges the set as before, with no cap leg.
     import gmlx.memory.ceiling as mem_ceiling
-    import gmlx.serve.capacity as capacity
 
     box, _ = host_box.mac(128)
     _box(box, unwired=125.1e9)
     monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", 0.0)
     monkeypatch.setattr(mem_ceiling, "_CAP", engaged)
     room = budget.KvRoom(int(14.4e9), 32768, 1, 0, 0, 0, priced=True)
-    cap = int(capacity.wired_cap_bytes())
+    cap = int(mem_ceiling.wired_cap_bytes())
     assert _check(cap - room.bytes, room=room.bytes).fits
     check = _check(cap - room.bytes + 1, room=room.bytes)
     if not engaged:
@@ -279,7 +279,7 @@ def _free_tag_storage_bytes() -> int:
     memory tagging, whose kernel leaves the field unwritten."""
     import ctypes
 
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as kernel_vm
 
     class _Rev3(kernel_vm._VMStat64):
         _fields_ = [(name, ctypes.c_uint64) for name in (
@@ -309,7 +309,7 @@ def test_the_unwired_read_matches_this_mac_s_mach_counters():
     # so the first of a few pairs to agree counts.
     import time
 
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as kernel_vm
 
     usable = kernel_vm._sysctl_count("hw.memsize_usable")
     for _ in range(5):

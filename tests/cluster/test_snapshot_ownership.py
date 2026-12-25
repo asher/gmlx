@@ -10,6 +10,7 @@ for the test, and the coordinator's end of the segment is a stand-in
 over the link."""
 from __future__ import annotations
 
+from gmlx.memory import ceiling as _mc, policy as _mp
 from gmlx.memory import policy as _mem_policy
 import gc
 import importlib
@@ -925,9 +926,8 @@ def test_a_snapshot_is_booked_at_the_bytes_its_clone_lands_at_for_each_cache(nam
 
 def _under_the_cap(monkeypatch):
     """A measure reads MLX's buffer cache as used, as under the wired cap."""
-    import gmlx.serve.capacity as capmod
 
-    monkeypatch.setattr(capmod, "cap_applies", lambda: True)
+    monkeypatch.setattr(_mc, "cap_applies", lambda: True)
     monkeypatch.setattr(cm, "_dirty", False)
 
 
@@ -1163,7 +1163,7 @@ def test_the_load_gate_and_the_keep_check_read_a_drop_in_flight_as_free(
     assert seg.segment.post(lambda: go.wait(60))
     seen: list = []
     monkeypatch.setattr(_mem_policy, "preload_gate", lambda w, m, **k: seen.append(
-        ("gate", cap.freeing_now(k["freeing_bytes"]))))
+        ("gate", _mp.freeing_now(k["freeing_bytes"]))))
     monkeypatch.setattr(cap, "streamed_expert_bytes", lambda p: 1)
     monkeypatch.setattr("gmlx.load.discovery.text_tensor_bytes", lambda p: 5 * GB)
     monkeypatch.setattr(cap, "deferred_table_bytes", lambda p, env=None: 0)
@@ -1172,11 +1172,11 @@ def test_the_load_gate_and_the_keep_check_read_a_drop_in_flight_as_free(
                         lambda p, env=None, resident=True: SimpleNamespace(bytes=0))
 
     def check(*a, freeing_bytes=0, **k):
-        seen.append(("check", cap.freeing_now(freeing_bytes)))
+        seen.append(("check", _mp.freeing_now(freeing_bytes)))
         return SimpleNamespace(fits=True)
 
     def settled(judge, freeing_bytes=0):
-        seen.append(("settle", cap.freeing_now(freeing_bytes)))
+        seen.append(("settle", _mp.freeing_now(freeing_bytes)))
         return judge()
     monkeypatch.setattr(bmod, "check_wire_with_tables", check)
     monkeypatch.setattr(bmod, "settled_wire_check", settled)
@@ -1245,7 +1245,6 @@ def test_a_gate_logs_the_deferral_of_its_last_read_alone(second, monkeypatch, ca
     """A take lands while the load gate's first read defers, so the gate
     reads once more. The line of the first read is not logged: a second
     read that passes logs none, and one that defers logs its own, once."""
-    import gmlx.serve.capacity as cap
 
     _, pool, _ = make_pool(10, {})
     monkeypatch.setattr(_mem_policy, "_defer_warned_at", 0.0)
@@ -1255,13 +1254,13 @@ def test_a_gate_logs_the_deferral_of_its_last_read_alone(second, monkeypatch, ca
         reads.append(quiet)
         if len(reads) == 1:
             cm.note_landed()               # a take lands while it runs
-            cap._defer(f"model load deferred: read {len(reads)}", quiet=quiet, short=1)
+            _mp._defer(f"model load deferred: read {len(reads)}", quiet=quiet, short=1)
         if second == "defers":
-            cap._defer(f"model load deferred: read {len(reads)}", quiet=quiet, short=1)
+            _mp._defer(f"model load deferred: read {len(reads)}", quiet=quiet, short=1)
     monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     with caplog.at_level("WARNING", logger="gmlx.serve.capacity"):
         if second == "defers":
-            with pytest.raises(cap.LoadDeferred):
+            with pytest.raises(_mp.LoadDeferred):
                 pool._gate(GB, "/x.gguf")
         else:
             pool._gate(GB, "/x.gguf")
@@ -1278,7 +1277,7 @@ def test_a_streamed_load_that_defers_takes_no_snapshot_and_evicts_as_without_a_c
     cluster. A 4 GB streamed load cannot fit even once the snapshots and
     the idle model go. It evicts the idle model and defers, as it does with
     no cluster, and takes no snapshot."""
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
 
     _, pool, teardowns = make_pool(10, {"/idle.gguf": 1, "/m.gguf": 7,
                                         "/x.gguf": 4})

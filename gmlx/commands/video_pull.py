@@ -215,11 +215,11 @@ def _smallest_run(plan: Plan):
 
 def memory_refusal(plan: Plan) -> str | None:
     """Why no clip of the recipe fits this Mac's memory, or None."""
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as mem_ceiling
     from gmlx.video.registry import get_family
 
     priced = _smallest_run(plan)
-    if priced.fits or capacity.overcommit():
+    if priced.fits or mem_ceiling.overcommit():
         return None
     return (f"the smallest {get_family(plan.recipe.family).title} clip does "
             f"not fit in memory: {priced.describe()}")

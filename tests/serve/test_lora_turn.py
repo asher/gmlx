@@ -1090,7 +1090,7 @@ def test_an_image_load_the_measure_defers_drains_the_busy_segment_for_it(
     segment that covers it, as a chat model's does. Past its deadline,
     here at once, it answers as today, and its retry loads once the
     segment is gone."""
-    from gmlx.serve import capacity as cap
+    from gmlx.memory import policy as cap
 
     pool = make_pool(monkeypatch, 40)
     pool.drain_wait_s = 0
@@ -1607,7 +1607,7 @@ def test_a_repriced_build_evicts_once_for_its_new_price(monkeypatch):
 
 def test_a_build_that_fails_after_its_room_check_leaves_no_building(
         monkeypatch):
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
 
     pool = make_pool(monkeypatch, 10)
     image(pool, "y", 8, busy=True)

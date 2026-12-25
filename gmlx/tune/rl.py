@@ -2553,7 +2553,7 @@ def train_rl(
     from gmlx.load.adapter import base_tensor_names
     from gmlx.load.loader import load_model
     from gmlx.load.preflight import find_split_shards, preflight
-    from gmlx.serve import capacity, kernel_vm
+    from gmlx.memory import ceiling as mem_ceiling, kernel as kernel_vm
 
     resolved, _note, res_err = resolve_model_arg(model_path)
     if res_err is not None:
@@ -2617,7 +2617,7 @@ def train_rl(
                 EnvWorker(cfg.env_cmd, timeout=cfg.env_timeout)
             )
 
-        outside = capacity.note_outside_wired()
+        outside = mem_ceiling.note_outside_wired()
         unwired_pre = kernel_vm.unwired_bytes()
         base_names = base_tensor_names(resolved)
         shards = find_split_shards(resolved) if os.path.isfile(resolved) else []

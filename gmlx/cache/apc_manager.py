@@ -332,7 +332,7 @@ class GmlxAPCManager(_apc.APCManager):
             return
         if budget_fraction is None:
             budget_fraction = _POOL_BUDGET_FRACTION
-        from gmlx.serve.capacity import working_budget_bytes
+        from gmlx.memory.ceiling import working_budget_bytes
         from gmlx.serve.mem_preflight import block_costs, per_token_bytes
 
         # What a stored block holds per token, which can be less than the
@@ -1322,7 +1322,7 @@ def _free_ram_bytes() -> int | None:
     """free + inactive, the free memory that the disk-restore gate reads:
     from the mach counters, or from ``/usr/bin/vm_stat`` when the mach read
     fails. None when neither gives it."""
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as kernel_vm
 
     got = kernel_vm.available_bytes()
     return got if got is not None else _vm_stat_free_ram_bytes()
@@ -1338,7 +1338,7 @@ def _install_fork_free_free_ram() -> None:
     container client wrote. Without the mach counters the rebound read runs
     ``/usr/bin/vm_stat`` behind a cache, at most once per
     ``_FREE_RAM_TTL_S``. The stock read never stays bound."""
-    from gmlx.serve import kernel_vm
+    from gmlx.memory import kernel as kernel_vm
 
     stock = getattr(_apc, "_free_ram_bytes", None)
     if (stock is None or stock is _free_ram_bytes

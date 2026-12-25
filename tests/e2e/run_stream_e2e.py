@@ -162,7 +162,7 @@ def ram_bytes() -> int:
 def kernel_unwired() -> int | None:
     """The box's memory not wired now. The governor's field only moves
     on a decode tick, so an idle read of it is stale."""
-    from gmlx.serve.kernel_vm import unwired_bytes
+    from gmlx.memory.kernel import unwired_bytes
 
     return unwired_bytes()
 
@@ -300,12 +300,14 @@ def write_cfg(path: str, models: list) -> str:
 def governor_calm(name: str, s: dict, log: str, red0: int = 0,
                   allow_floor: bool = False) -> None:
     g = s.get("governor") or {}
-    reds = (g.get("red_failures") or 0) - red0
-    floors = g.get("kernel_floor_reds") or 0
+    recl = (s.get("memory") or {}).get("reclaim") or {}
+    reds = (recl.get("solo_failures_total") or 0) - red0
+    floors = g.get("kernel_floor_actions_total") or 0
     what = "no shed" if allow_floor else "no shed, no kernel-floor trip"
     check(f"{name}: {what}",
           reds == 0 and (allow_floor or floors == 0) and shed_count(log) == 0,
-          f"band {g.get('band')} red_failures +{reds} kernel_floor_reds {floors} "
+          f"band {g.get('band')} solo_failures +{reds} "
+          f"kernel_floor_actions {floors} "
           f"shed lines {shed_count(log)} last_action {g.get('last_action')!r}")
 
 
@@ -449,7 +451,7 @@ def phase_warmth(a) -> None:
         arena0 = mem0.get("arena_bytes") or 0
         recl0 = kernel_unwired()
         floor = floor_bytes(g0)
-        red0 = g0.get("red_failures") or 0
+        red0 = (mem0.get("reclaim") or {}).get("solo_failures_total") or 0
         if recl0 is None or floor is None:
             hog_gb = a.hog_gb
         else:

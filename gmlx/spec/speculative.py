@@ -4236,7 +4236,7 @@ def _hold_store(model, prompt_cache, generated, retire, drafter,
         return False
     try:
         from gmlx.cache.kv_cache import cache_nbytes
-        from gmlx.serve.kernel_vm import available_bytes
+        from gmlx.memory.kernel import available_bytes
 
         tail = (sidecar_ctx or {}).get("tail")
         if tail is not None:

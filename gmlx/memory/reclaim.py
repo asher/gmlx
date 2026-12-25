@@ -6,8 +6,7 @@ Owns:
   registry for all evictable cache families (anchors, sidecars, prefix
   caches, held tables, peer snapshots/segments, audio row caches).
 - Peer snapshot / idle-segment byte shedding, dirty landed-buffer tracking,
-  and split-model headroom / admission floor helpers moved from
-  ``gmlx.cluster.memory``.
+  and split-model headroom / admission floor helpers.
 
 No top-level ``mlx.core`` import: lightweight commands and cluster protocol
 modules can import this module without initializing Metal.
@@ -311,7 +310,12 @@ def unregister_spec_prefix_of(model) -> None:
 
 def spec_prefix_of(gen):
     """The drafter's prefix layer on the generator's model, or None."""
-    return getattr(getattr(gen, "model", None), "_spec_prefix_cache", None)
+    model = getattr(gen, "model", None)
+    for holder in (model, getattr(model, "language_model", None)):
+        cache = getattr(holder, "_spec_prefix_cache", None)
+        if cache is not None:
+            return cache
+    return None
 
 
 # ---- Cluster / split memory and peer byte shedding --------------------------
@@ -828,8 +832,10 @@ def clear_if_dirty(applies=None) -> bool:
         if was:
             try:
                 import mlx.core as mx
+                from gmlx.gen import deferred_clear as _dc
 
                 mx.clear_cache()
+                _dc.settled()
             except Exception:  # noqa: S110 - cache release is advisory
                 pass
     return was
@@ -997,6 +1003,9 @@ def _evict_kinds(kinds: tuple[str, ...], want: int) -> tuple[int, int]:
         if rem <= 0:
             break
         for name, _k, _bfn, efn in reclaimables(kind):
+            with _REG_LOCK:
+                if name not in _PARTICIPANTS:
+                    continue
             rem = want_i - (freed + pending)
             if rem <= 0:
                 break
@@ -1025,11 +1034,12 @@ def run_step_a(
     include_arena: bool = True,
     include_peer_snapshots: bool = True,
     set_cache_cap: bool = False,
+    clear_mlx_cache: bool = True,
 ) -> tuple[int, int]:
     """Step a (cheap): MLX buffer cache + 2 GiB cap, peer snapshots,
     audio rows, decode arena above floor (engine thread only)."""
     want = max(0, int(want_bytes))
-    freed = _clear_mlx_cache_measured()
+    freed = _clear_mlx_cache_measured() if clear_mlx_cache else 0
     if set_cache_cap:
         arm_step_a_cache_cap()
     pending = 0
@@ -1173,12 +1183,6 @@ def run_step_c(
                 if seg_p > 0:
                     _record_eviction("peer_segments", seg_p)
                     pending += seg_p
-                    try:
-                        from . import policy as _policy
-
-                        _policy._book_shed(shed)
-                    except Exception:
-                        _log.debug("reclaim: booking shed failed", exc_info=True)
         if freed > 0:
             _clear_mlx_cache_measured()
     with _REG_LOCK:
@@ -1231,6 +1235,9 @@ def _evict_fallback_apc_participants(want: int) -> tuple[int, int]:
     for name, _k, _bfn, efn in reclaimables("apc"):
         if name in tiered_names:
             continue
+        with _REG_LOCK:
+            if name not in _PARTICIPANTS:
+                continue
         left = rem - (freed + pending)
         if left <= 0:
             break

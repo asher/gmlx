@@ -1209,6 +1209,9 @@ def _check_clip(hold, served, *, frames: int, width: int, height: int,
     ``layout.AnchorRows``, and an anchors phase prices their encodes;
     ``shown`` names what is priced in the refusal. ``int8`` is the
     request's int8 setting, else the entry's."""
+    from gmlx.memory.ceiling import overcommit
+    from gmlx.memory.policy import check_stage
+
     from ..image_steps import StepError
 
     got = _clip_terms(hold, served, frames=frames, width=width,
@@ -1219,10 +1222,35 @@ def _check_clip(hold, served, *, frames: int, width: int, height: int,
         return
     held, work, budget = got
     if held + work > budget:
+        extra_weights = 0
+        if phase == "decode":
+            extra_weights = int(served.plan.vae_bytes)
+        elif phase == "audio":
+            extra_weights = int(served.plan.audio_vae_bytes)
+        elif phase == "anchors":
+            extra_weights = max(
+                int(served.plan.vae_bytes) if any(a.video_t for a in anchors) else 0,
+                int(served.plan.audio_vae_bytes) if any(a.audio_t for a in anchors) else 0,
+            )
+        if decodes:
+            extra_weights = max(
+                extra_weights,
+                int(served.plan.vae_bytes),
+                int(served.plan.audio_vae_bytes),
+            )
+        from ..video_service import held_bytes as _held_bytes
+
         clip = shown or (f"{audio} audio latents" if phase == "audio"
                          else f"{width}x{height} at {frames} frames")
-        raise StepError(400, f"{what} of {clip} does not fit in memory "
-                        "beside the models now loaded")
+        msg = (f"{what} of {clip} does not fit in memory "
+               "beside the models now loaded")
+        _adapters, caches = _held_bytes(served)
+        known_weights = max(0, held - caches) + extra_weights
+        if not overcommit() and known_weights > budget:
+            raise StepError(400, msg)
+        _log.warning("[memory] video %s estimate exceeds budget; proceeding: %s",
+                     phase, msg)
+        check_stage(float(work), f"video.{phase}")
 
 
 def _clip_terms(hold, served, *, frames: int, width: int, height: int,
@@ -1259,11 +1287,12 @@ def _clip_terms(hold, served, *, frames: int, width: int, height: int,
     return held, work, budget
 
 
-def _check_encode(hold, served, text: str, sizes=()) -> None:
+def _check_encode(hold, served, text: str, sizes=()) -> bool:
     """Refuse a prompt whose encode does not fit beside the caches the
     server holds, as the video command refuses it by the prompt's rows,
     with keyframes of ``sizes`` (width, height) through the vision tower.
-    The DiT and its LoRA pairs go before the encoder loads."""
+    The DiT and its LoRA pairs go before the encoder loads. Returns True
+    when ``check_stage`` already ran for an estimate overrun."""
     from gmlx.video import memfit
 
     from ..image_steps import StepError
@@ -1272,7 +1301,7 @@ def _check_encode(hold, served, text: str, sizes=()) -> None:
     budget_fn = getattr(SETTINGS.host, "budget", None)
     budget = budget_fn(hold) if budget_fn is not None else None
     if budget is None:
-        return
+        return False
     rows = prompt_rows(served, text, sizes)
     blocks = (memfit.keyframe_blocks(served.pipe.video_family, sizes)
               if sizes else ())
@@ -1282,11 +1311,25 @@ def _check_encode(hold, served, text: str, sizes=()) -> None:
                      height=height, text=rows, budget=budget - caches,
                      decode=False, blocks=blocks)
     if "encode" in plan.over:
+        from gmlx.memory.ceiling import overcommit
+        from gmlx.memory.policy import check_stage
+
         kf = (f" with {len(sizes)} keyframe{'s' if len(sizes) > 1 else ''}"
               if sizes else "")
-        raise StepError(400, f"the encode of {rows} text rows{kf} does not "
-                        "fit in memory beside the models now loaded; "
-                        f"{plan.hint()}")
+        msg = (f"the encode of {rows} text rows{kf} does not "
+               f"fit in memory beside the models now loaded; {plan.hint()}")
+        enc_terms = plan.terms.get("encode", {})
+        enc_weights = max(
+            int(plan.encoder_bytes),
+            sum(int(enc_terms.get(k, 0)) for k in ("encoder", "mmproj", "tower")),
+        )
+        if not overcommit() and enc_weights > budget:
+            raise StepError(400, msg)
+        _log.warning("[memory] video encode estimate exceeds budget; proceeding: %s",
+                     msg)
+        check_stage(float(plan.phases["encode"]), "video.encode")
+        return True
+    return False
 
 
 async def _av_step(t0, tensors, fields, run):
@@ -1380,10 +1423,12 @@ async def _av_step(t0, tensors, fields, run):
             raise StepError(400, str(e)) from None
         # A run's first step counts the clip's decodes too.
         first = run is not None and run.steps == 0
-        _check_clip(hold, served, frames=frames, width=width, height=height,
-                    text=n_text, phase="denoise", table=table, decodes=first,
-                    what="a clip" if first else "a step", anchors=placed,
-                    int8=int8)
+        await asyncio.to_thread(
+            _check_clip, hold, served, frames=frames, width=width,
+            height=height, text=n_text, phase="denoise", table=table,
+            decodes=first, what="a clip" if first else "a step",
+            anchors=placed, int8=int8,
+        )
         ts = float(np.asarray(t_w.numpy(), np.float32).reshape(-1)[0])
         gen = run.gen if run is not None else 0
         tid = fields.get("patch_table")
@@ -1730,8 +1775,10 @@ async def video_decode(request: Request):
         "the latents of one clip (1, C, T, h, w)")
     try:
         frames, width, height = _clip_of(served.pipe.video_family, lat.shape)
-        _check_clip(hold, served, frames=frames, width=width, height=height,
-                    text=1, phase="decode", what="a video decode")
+        await asyncio.to_thread(
+            _check_clip, hold, served, frames=frames, width=width,
+            height=height, text=1, phase="decode", what="a video decode",
+        )
         img = await _on_worker(lambda: decode_video(served, lat.mx()), on=served)
     finally:
         hold.release()
@@ -1752,9 +1799,11 @@ async def audio_decode(request: Request):
             raise StepError(400, f"audio latents are (1, {row['channels']}, "
                             f"{row['stereo']}, T), not {list(lat.shape)}")
         width, height = served.plan.size
-        _check_clip(hold, served, frames=served.plan.frames, width=width,
-                    height=height, text=1, phase="audio",
-                    what="an audio decode", audio=int(lat.shape[3]))
+        await asyncio.to_thread(
+            _check_clip, hold, served, frames=served.plan.frames, width=width,
+            height=height, text=1, phase="audio", what="an audio decode",
+            audio=int(lat.shape[3]),
+        )
         img = await _on_worker(lambda: decode_audio(served, lat.mx()), on=served)
     finally:
         hold.release()
@@ -1932,6 +1981,9 @@ async def video_encode(request: Request):
             fit = _window_fit(hold, served, n=n, width=width, height=height,
                               level=level, is_open=is_open)
             if fit is not None and fit[0] > fit[1]:
+                from gmlx.memory.ceiling import overcommit
+                from gmlx.memory.policy import check_stage
+
                 need, free, k = fit
                 cost = (f"{dtype.lower()} on the wire, needs "
                         f"{need / (1 << 30):.2f} GiB, and "
@@ -1945,9 +1997,22 @@ async def video_encode(request: Request):
                     told = (f"its window of {n} frames, {cost}; " + (
                         f"a window of {17 * k} frames, or {17 * k + 5} at "
                         "the clip's end, fits" if k else "no window fits"))
-                raise StepError(
-                    400, f"a video encode of {shown} does not fit in memory "
-                    f"beside the models now loaded: {told}", window=k)
+                msg = (f"a video encode of {shown} does not fit in memory "
+                       f"beside the models now loaded: {told}")
+                # When a smaller window k fits, ask the client to split into k
+                # pieces; when no window fits, refuse only if known weights
+                # alone exceed free room, otherwise warn and proceed.
+                if (clip > 1 and k) or (
+                    not overcommit() and served.plan.vae_bytes > free
+                ):
+                    raise StepError(400, msg, window=k)
+                _log.warning(
+                    "[memory] video encode window estimate exceeds budget; "
+                    "proceeding: %s", msg,
+                )
+                await asyncio.to_thread(
+                    check_stage, float(need), "video.encode_window"
+                )
             raw = await body.rest(MAX_BODY_BYTES)
             try:
                 tensors, _ = read(raw, max_bytes=MAX_BODY_BYTES)
@@ -1987,10 +2052,11 @@ async def audio_encode(request: Request):
         hop = row["sample_rate"] // row["latents_per_second"]
         t = -(-n // hop)
         width, height = served.plan.size
-        _check_clip(hold, served, frames=served.plan.frames, width=width,
-                    height=height, text=1, phase="anchors",
-                    what="an audio encode", anchors=(AnchorRows(0, 0, t),),
-                    shown=f"{n} samples")
+        await asyncio.to_thread(
+            _check_clip, hold, served, frames=served.plan.frames, width=width,
+            height=height, text=1, phase="anchors", what="an audio encode",
+            anchors=(AnchorRows(0, 0, t),), shown=f"{n} samples",
+        )
         lat = await _on_worker(lambda: encode_audio(served, wav.mx()), on=served)
     finally:
         hold.release()

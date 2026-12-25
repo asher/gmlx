@@ -154,7 +154,7 @@ def _load_shard(gguf_path: str, shard: str, arch: str | None,
     ``load_gguf(untracked=...)``, or a table it cannot view that way,
     reloads the shard tracked; the install then pins the wired limit as
     for any tracked table."""
-    from gmlx.serve.capacity import cap_applies
+    from gmlx.memory.ceiling import cap_applies
     from gmlx.stream.table_stream import (note_untracked_load,
                                           untracked_table_names)
 

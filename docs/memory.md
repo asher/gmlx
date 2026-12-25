@@ -97,6 +97,11 @@ a single dense model and its KV cache sit right at that ceiling on a
 high-RAM Mac, `sudo sysctl iogpu.wired_limit_mb=<MB>` raises the limit
 until reboot, at your own risk. Leave several GB for macOS.
 
+On a server, [`server.reserve_gb`](config.md#serverreserve_gb) (0 by
+default) optionally holds back a fixed number of GB from physical RAM so
+the server ceiling is the lower of the macOS GPU limit and physical RAM
+minus that reserve.
+
 ### Wired cap for untracked lookup tables
 
 If a server or CLI command starts with a model that streams a lookup table
@@ -104,11 +109,9 @@ from disk outside MLX's memory accounting (such as Qwen3.8-Flash-Next on
 an mlx-kquant build with untracked table mappings), gmlx enforces a wired
 memory cap for the lifetime of the process:
 
-- The cap is the lower of two bounds: 95% of the GPU recommended working
-  set, or physical RAM minus a system reserve (the larger of 2 GB and 10%
-  of RAM, configurable via `GMLX_GOV_RESERVE_GB` in
-  [Debug switches](internals/debug-switches.md)) and minus memory already
-  wired outside gmlx at startup.
+- The cap is the lower of two bounds: the GPU recommended working set, or
+  physical RAM minus any optional [`server.reserve_gb`](config.md#serverreserve_gb)
+  (0 by default) and minus memory already wired outside gmlx at startup.
 - On Macs with a stock wired limit, macOS's working set already leaves
   system headroom, so external wired memory only lowers the cap when you
   have raised `iogpu.wired_limit_mb`.

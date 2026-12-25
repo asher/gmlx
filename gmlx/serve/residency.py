@@ -39,8 +39,8 @@ import threading
 import time
 from contextvars import ContextVar
 
-from .capacity import LoadDeferred
 from gmlx.envflags import env_float
+from gmlx.memory.policy import LoadDeferred
 
 from .residency_types import (  # noqa: F401 - re-exported
     _build_scratch,
@@ -139,7 +139,7 @@ _RUNTIME_MODULES = (
 def _default_budget_bytes() -> int:
     """``_DEFAULT_BUDGET_FRACTION`` of the GPU's recommended working set
     (working-set source: capacity, the one accounting)."""
-    from .capacity import working_set_bytes
+    from gmlx.memory.ceiling import working_set_bytes
 
     working_set = working_set_bytes() or _FALLBACK_WORKING_SET
     return int(_DEFAULT_BUDGET_FRACTION * working_set)
@@ -427,7 +427,7 @@ def _media_wired_hold():
     (``subservice.media_job``); between them the limit a chat turn's
     generator asked would come back and wire everything the build loaded.
     The hold spans both: from the acquire to the busy hold's release."""
-    from gmlx.stream.wired_limit import wired_limit_held
+    from gmlx.memory.limits import wired_limit_held
 
     cm = wired_limit_held()
     cm.__enter__()

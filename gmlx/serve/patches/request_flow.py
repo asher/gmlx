@@ -11,7 +11,7 @@ import threading
 
 
 import gmlx.serve.bridge_vlm as serving
-from ..capacity import DrainDeferred, LoadDeferred
+from gmlx.memory.policy import DrainDeferred, LoadDeferred
 from ._common import (
     _CHAT_PATHS,
     _wrap_post_routes,

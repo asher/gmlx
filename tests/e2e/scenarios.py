@@ -381,14 +381,16 @@ def pc_stream_engaged(model_id: str) -> Callable:
 
 
 def pc_governor_calm() -> Callable:
-    """After the prompts ran: the governor band is not red and no row was
-    shed. Both counters must be present."""
+    """After the prompts ran: the governor band is not red and no solo row
+    failed. Both fields must be present."""
     def _check(client):
         st, body = client.metrics()
-        gov = ((body.get("server") or {}).get("governor") or {}) if isinstance(body, dict) else {}
-        band, red = gov.get("band"), gov.get("red_failures")
-        ok = st == 200 and band in ("green", "yellow", "orange") and red == 0
-        return [CheckResult("governor_calm", ok, f"band={band} red_failures={red}")]
+        srv = (body.get("server") or {}) if isinstance(body, dict) else {}
+        gov = srv.get("governor") or {}
+        recl = (srv.get("memory") or {}).get("reclaim") or {}
+        band, solo = gov.get("band"), recl.get("solo_failures_total")
+        ok = st == 200 and band in ("green", "yellow", "orange") and solo == 0
+        return [CheckResult("governor_calm", ok, f"band={band} solo_failures_total={solo}")]
     return _check
 
 

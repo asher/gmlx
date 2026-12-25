@@ -1,13 +1,14 @@
 """MLX buffer-cache policy: precedence, auto engagement, shard sizing."""
 
+from gmlx.memory import ceiling as _mc
 import os
 
 import numpy as np
 import pytest
 
-import gmlx.serve.memory as sm
+import gmlx.memory as sm
 
-GIB = sm.GIB
+GIB = 1 << 30
 WS = 120 * GIB
 
 
@@ -293,8 +294,7 @@ def test_a_wired_cap_of_zero_keeps_the_cache_bounded(monkeypatch):
     import mlx.core as mx
 
     import gmlx.memory.ceiling as mem_ceiling
-    import gmlx.serve.capacity as capacity
-    import gmlx.serve.mem_preflight as mp
+    import gmlx.memory.policy as mp
     from gmlx.stream import installs
 
     import gmlx.stream.table_stream as ts
@@ -312,7 +312,7 @@ def test_a_wired_cap_of_zero_keeps_the_cache_bounded(monkeypatch):
     monkeypatch.setattr(mx, "set_cache_limit", lambda n: limits.append(n) or 0)
     mlx_limit = mx.get_memory_limit()
     # The start decides the cap, then sets the cache limit.
-    assert capacity.decide_cap([("/m/Flash-Next-Q4.gguf", None)])
+    assert _mc.decide_cap([("/m/Flash-Next-Q4.gguf", None)])
     assert mx.get_memory_limit() == mlx_limit
     sm.apply_local_cache_limit([])
     assert limits == [sm.auto_cache_limit_bytes(48e9, 0)]

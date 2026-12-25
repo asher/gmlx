@@ -8,6 +8,7 @@ run real KV caches from a stand-in model on their own threads, and the
 chat models are the fake stock loads of the pool tests."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mp
 from gmlx.memory import policy as _mem_policy
 import threading
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ import pytest
 
 from gmlx.cluster.protocol import Op
 from gmlx.serve import residency_pool
-from gmlx.serve.capacity import LoadDeferred
+from gmlx.memory.policy import LoadDeferred
 from gmlx.serve.residency import SEGMENT_KIND, SegmentNoRoom
 from test_residency import GB, acquire, make_pool, resident
 from test_residency_segment import _op, _segment, _spec
@@ -257,7 +258,6 @@ def test_past_its_deadline_a_load_the_measure_defers_answers_and_they_keep_drain
     Past the load's deadline, here at once, it answers the retryable
     deferral with no room held, and its retry loads once they are gone.
     The segment it does not need keeps serving."""
-    from gmlx.serve import capacity
 
     _, pool, _ = make_pool(64, {"/new.gguf": 8})
     pool.drain_wait_s = 0
@@ -266,7 +266,7 @@ def test_past_its_deadline_a_load_the_measure_defers_answers_and_they_keep_drain
     def gate(nbytes, model_id, **kw):
         free = nbytes - 3 * GB + sum(2 * GB for s, _ in segs if s.gone.is_set())
         if nbytes > free:
-            capacity._defer(f"{model_id} does not fit the measured room",
+            _mp._defer(f"{model_id} does not fit the measured room",
                             short=nbytes - free)
     monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     with pytest.raises(LoadDeferred, match="the measured room"):
@@ -290,7 +290,6 @@ def test_a_load_the_measure_defers_counts_the_segments_draining_already_first(
     """The segment used last drains already, for a split whose follower
     gives it up, and its bytes cover the load's shortfall: the load marks
     no other, though the other is the least recently used."""
-    from gmlx.serve import capacity
 
     _, pool, _ = make_pool(64, {"/new.gguf": 8})
     pool.drain_wait_s = 0
@@ -298,7 +297,7 @@ def test_a_load_the_measure_defers_counts_the_segments_draining_already_first(
     pool.mark_draining(segs[1][0])
 
     def gate(nbytes, model_id, **kw):
-        capacity._defer(f"{model_id} does not fit the measured room",
+        _mp._defer(f"{model_id} does not fit the measured room",
                         short=2 * GB)
     monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     with pytest.raises(LoadDeferred, match="the measured room"):
@@ -314,7 +313,6 @@ def test_a_load_the_measure_defers_waits_for_its_drain_and_holds_the_room(
     load drains it and waits with no lock held, its room held for it as a
     budget drain holds it, and loads once the segment's last live cache
     goes: no retry answer."""
-    from gmlx.serve import capacity
 
     _, pool, _ = make_pool(64, {"/new.gguf": 8})
     pool.drain_wait_s = WAIT_S
@@ -322,7 +320,7 @@ def test_a_load_the_measure_defers_waits_for_its_drain_and_holds_the_room(
 
     def gate(nbytes, model_id, **kw):
         if not seg.gone.is_set():
-            capacity._defer(f"{model_id} does not fit the measured room",
+            _mp._defer(f"{model_id} does not fit the measured room",
                             short=4 * GB)
     monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     waiting = _on(pool, "drain-wait")
@@ -345,7 +343,6 @@ def test_a_load_short_of_the_measured_room_takes_an_idle_segment_before_a_busy_o
     the load lands, while a busy one used less recently keeps serving.
     With only the idle one the load takes it too, rather than defer on
     every retry while the peer keeps its split linked."""
-    from gmlx.serve import capacity
 
     _, pool, _ = make_pool(64, {"/new.gguf": 8})
     pool.drain_wait_s = 10
@@ -354,7 +351,7 @@ def test_a_load_short_of_the_measured_room_takes_an_idle_segment_before_a_busy_o
 
     def gate(nbytes, model_id, **kw):
         if not idle.gone.is_set():
-            capacity._defer(f"{model_id} does not fit the measured room",
+            _mp._defer(f"{model_id} does not fit the measured room",
                             short=3 * GB)
     monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     entry = pool.acquire("/new.gguf", None, "auto")
@@ -477,7 +474,7 @@ def test_a_mode_check_short_by_busy_segments_drains_them_and_keeps_all_in_memory
         def gate(nbytes, model_id, **kw):
             room = 6 * GB if short() else 10 * GB
             if nbytes > room:
-                capacity._defer(f"{model_id} does not fit the measured room",
+                _mp._defer(f"{model_id} does not fit the measured room",
                                 short=nbytes - room)
         monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     waiting = _on(pool, "drain-wait")
@@ -523,13 +520,12 @@ def test_a_segment_load_or_a_gate_question_the_measure_defers_drains_nothing(
     """The same shortfall for a segment's own load, which never drains
     another, and for the plain build's gate question, which loads nothing:
     each is refused and every busy segment keeps serving."""
-    from gmlx.serve import capacity
 
     _, pool, _ = make_pool(64, {"/new.gguf": 8})
     segs = [_busy(pool, f"/{n}.gguf", 2) for n in "ab"]
 
     def gate(nbytes, model_id, **kw):
-        capacity._defer(f"{model_id} does not fit the measured room",
+        _mp._defer(f"{model_id} does not fit the measured room",
                         short=3 * GB)
     monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     with pytest.raises(SegmentNoRoom, match="the measured room"):
@@ -695,7 +691,7 @@ def test_a_draining_entry_met_under_the_build_lock_leaves_it_first(caller):
     behind the build of its model, which drains as it lands. It meets the
     drain with no lock held: the warm waits for the teardown and builds
     fresh, and any other resolve is the retryable refusal at once."""
-    from gmlx.serve.capacity import DrainDeferred
+    from gmlx.memory.policy import DrainDeferred
 
     _, pool, teardowns = make_pool(64, {"/split.gguf": 8})
     key = ("/split.gguf", None, "auto")
@@ -755,7 +751,7 @@ def test_a_resolve_that_meets_a_draining_entry_is_refused_and_never_waits(where)
     teardown to wait on. None takes a hold."""
     import asyncio
 
-    from gmlx.serve.capacity import DrainDeferred
+    from gmlx.memory.policy import DrainDeferred
     from gmlx.serve.residency_types import _Drained, drained_raises
 
     _, pool, _ = make_pool(64, {"/split.gguf": 8})
@@ -808,7 +804,6 @@ def test_a_load_that_starts_again_drains_for_the_budget_again(monkeypatch):
     segment is gone the load's budget needs the other one's room too. Its
     next attempt drains that one as well and waits again, under the same
     deadline and the same held room, and then loads: no deferral."""
-    from gmlx.serve import capacity
 
     _, pool, _ = make_pool(10, {"/new.gguf": 6, "/m.gguf": 4})
     pool.drain_wait_s = WAIT_S
@@ -817,7 +812,7 @@ def test_a_load_that_starts_again_drains_for_the_budget_again(monkeypatch):
 
     def gate(nbytes, model_id, **kw):
         if model_id.endswith("new.gguf") and not a.gone.is_set():
-            capacity._defer(f"{model_id} does not fit the measured room",
+            _mp._defer(f"{model_id} does not fit the measured room",
                             short=2 * GB)
     monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     reached = {"drain-wait": threading.Event(), "draining": threading.Event()}

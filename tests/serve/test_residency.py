@@ -4,6 +4,7 @@ resolution). CPU-only - fake stock load/teardown and injected footprints, so no
 GPU, no model files, no mlx_vlm.server mutation."""
 from __future__ import annotations
 
+from gmlx.memory import ceiling as _mc, policy as _mp
 from gmlx.memory import policy as _mem_policy
 from gmlx.memory import reclaim as _mem_reclaim
 from contextvars import copy_context
@@ -93,7 +94,7 @@ def split_resolver(pool, drain_at=None):
     out draining, as a follower's drain marks a split model between the
     warm and the handler's own resolve. Returns the resolver and the
     entries it handed out."""
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
     from gmlx.serve.residency import _http_from_load_deferred
 
     got: list = []
@@ -210,7 +211,6 @@ def test_unload_leaves_no_drafter_prefix_layer_with_the_governor(monkeypatch):
     """A drafter's prefix layer registers with the governor when its model
     serves a turn. The model's unload takes the registration with it; the
     model that replaces it keeps its own."""
-    import gmlx.serve.governor as gov
     import gmlx.spec.engine as eng
 
     monkeypatch.setattr(_mem_reclaim, "_REG", {})
@@ -236,10 +236,10 @@ def test_unload_leaves_no_drafter_prefix_layer_with_the_governor(monkeypatch):
         proxy, fake_stock_get, lambda: True, int(15 * GB), (),
         max_models=None, footprint_fn=lambda p: int(10 * GB))
     acquire(pool, "A")
-    assert list(gov._REG) == [gov._spec_prefix_name(layers["A"])]
+    assert list(_mem_reclaim._REG) == [_mem_reclaim._spec_prefix_name(layers["A"])]
     acquire(pool, "B")                      # A goes for B
-    assert list(gov._REG) == [gov._spec_prefix_name(layers["B"])]
-    assert list(gov._SPEC_PREFIX_REFS) == list(gov._REG)
+    assert list(_mem_reclaim._REG) == [_mem_reclaim._spec_prefix_name(layers["B"])]
+    assert list(_mem_reclaim._SPEC_PREFIX_REFS) == list(_mem_reclaim._REG)
     _active_entry.set(None)
 
 
@@ -264,7 +264,6 @@ def test_a_swap_hands_the_governor_the_next_models_prompt_cache_pool(
     first governed tick. The unload takes the registration with it and the
     model that replaces it registers its own, so orange and red evict the
     pool the server holds, not the one it unloaded."""
-    import gmlx.serve.governor as gov
 
     monkeypatch.setattr(_mem_reclaim, "_REG", {})
     monkeypatch.setattr(_mem_reclaim, "_APC_REFS", {})
@@ -286,10 +285,11 @@ def test_a_swap_hands_the_governor_the_next_models_prompt_cache_pool(
         max_models=None, footprint_fn=lambda p: int(10 * GB))
     for path in ("A", "B"):                 # B's load unloads A
         acquire(pool, path)
-        gov._maybe_register_apc(SimpleNamespace(apc_manager=pools[path]))
-    assert gov._registered_bytes() == 2e9
-    assert gov._evict_registered(0.5) == 1e9
-    assert pools["B"].evicts == [0.5] and pools["A"].evicts == []
+        _mem_reclaim._maybe_register_apc(SimpleNamespace(apc_manager=pools[path]))
+    assert sum(fn() for fn, _ in _mem_reclaim._REG.values()) == 2e9
+    freed, _pending = _mem_reclaim.run_step_d(1e9)
+    assert freed == 1e9
+    assert len(pools["B"].evicts) == 1 and pools["A"].evicts == []
     _active_entry.set(None)
 
 
@@ -492,7 +492,7 @@ def test_streaming_incoming_defers_over_budget_beside_a_busy_resident():
     # and the governor sheds it. A dense incoming keeps warn-and-admit.
     import pytest
 
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
 
     proxy, pool, teardowns = make_pool(100, {"A": 16, "B": 96, "C": 10})
     pool.acquire("A", None, "auto")        # hold kept: in-flight
@@ -525,7 +525,7 @@ def test_streaming_incoming_under_budget_loads_beside_a_busy_resident():
 def test_streaming_incoming_defers_over_budget_beside_a_pinned_resident():
     import pytest
 
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
 
     proxy, pool, teardowns = make_pool(100, {"A": 16, "B": 96}, pinned=("A",))
     acquire(pool, "A")
@@ -560,7 +560,7 @@ def test_streaming_build_lowers_the_wired_limit_and_credits_the_walk(monkeypatch
 
     import gmlx.gen.prefill_decay as pd
     import gmlx.memory.ceiling as mem_ceiling
-    import gmlx.stream.wired_limit as wired_limit
+    import gmlx.memory.limits as wired_limit
     import gmlx.serve.capacity as cap
 
     monkeypatch.setattr(mem_ceiling, "_STREAMED_TRACKED", {})
@@ -640,7 +640,7 @@ def test_a_build_credits_no_table_it_reads_from_the_file(
     import gmlx.memory.ceiling as mem_ceiling
     import gmlx.serve.capacity as cap
     import gmlx.stream.table_pread as tpr
-    import gmlx.stream.wired_limit as wired_limit
+    import gmlx.memory.limits as wired_limit
 
     name, path = "blk.1.engram_embd.weight", "/m/DS-00001-of-00006.gguf"
     rest, experts = 165.3e9, 156.9e9
@@ -711,7 +711,7 @@ def test_a_table_only_build_with_an_untracked_table_leaves_the_limit_free(
     import gmlx.serve.capacity as cap
     import gmlx.serve.residency_build as rb
     import gmlx.stream.table_stream as ts
-    import gmlx.stream.wired_limit as wired_limit
+    import gmlx.memory.limits as wired_limit
 
     path, table, rest = "/m/Flash-Next-Q4.gguf", 28.8e9, 52.0e9
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
@@ -739,7 +739,7 @@ def test_a_table_only_build_with_an_untracked_table_leaves_the_limit_free(
                         lambda path, b, label, env=None: None)
     seen = []
     monkeypatch.setattr(_mem_policy, "preload_gate", lambda *a, **k: seen.append(
-        ("gate", cap.cap_applies())))
+        ("gate", _mc.cap_applies())))
     monkeypatch.setattr(wired_limit, "_neutralize_wired_limit_sweep",
                         lambda: seen.append("pinned"))
 
@@ -758,7 +758,7 @@ def test_a_table_only_build_with_an_untracked_table_leaves_the_limit_free(
         box["active"] += rest + (0 if untracked else table)
         # The bridge installs the stream on what this build loads.
         seen.append(ts.install_follows(model_path))
-        seen.append(cap.cap_applies())
+        seen.append(_mc.cap_applies())
         seen.append(pd.build_credit_bytes())
         proxy.response_generator = SimpleNamespace(model=None)
         proxy.model_cache = {
@@ -780,7 +780,7 @@ def test_a_table_only_build_with_an_untracked_table_leaves_the_limit_free(
         assert seen == [("gate", decided), "pinned", True, decided,
                         pytest.approx(table, abs=1)]
     assert not ts.install_follows(path)
-    assert cap.cap_applies() == decided
+    assert _mc.cap_applies() == decided
 
 
 def test_release_returns_refcount_to_zero_and_entry_evictable():
@@ -1462,7 +1462,6 @@ def test_load_gate_holds_the_host_margins_in_ram_not_under_the_ceiling(
     and ring: 31.7 GB is free there, and 23.9 GB in RAM. A 20 GB model
     fits both. Charged under the ceiling, the margins left 11.4 GB and
     refused it. A 25 GB model fits under the ceiling but not in RAM."""
-    import gmlx.serve.capacity as cap
 
     ws = 0.75 * (128 << 30)
     ring = SimpleNamespace(_slots=None, n_slots=2, slot_bytes=4.635e9)
@@ -1474,7 +1473,7 @@ def test_load_gate_holds_the_host_margins_in_ram_not_under_the_ceiling(
                     _outside_bytes=0, _ring_share=0),
         ring=ring)
     assert pool._reserved_room_bytes() == pytest.approx(25.6e9)
-    with pytest.raises(cap.LoadDeferred, match="host overhead"):
+    with pytest.raises(_mp.LoadDeferred, match="host overhead"):
         acquire(pool, "dense25")
     acquire(pool, "dense")
     # A second stream adds its room and ring; the margins count once.
@@ -1491,7 +1490,6 @@ def test_load_gate_defers_a_model_the_ram_beside_a_default_stream_lacks(
     ring's room at prefill. Under the 114.2 GB ceiling 24.1 GB look
     free, and the old ceiling-side margins left 3.8 GB, so a 3.5 GB model
     loaded. In RAM nothing is left past what the next prefill needs."""
-    import gmlx.serve.capacity as cap
 
     ws = 120.2e9
     ring = SimpleNamespace(_slots=None, n_slots=2, slot_bytes=4.635e9)
@@ -1503,7 +1501,7 @@ def test_load_gate_defers_a_model_the_ram_beside_a_default_stream_lacks(
                     _outside_bytes=0, _ring_share=9.27e9),
         ring=ring)
     assert pool._reserved_room_bytes() == pytest.approx(17.19e9)
-    with pytest.raises(cap.LoadDeferred, match="memory not wired"):
+    with pytest.raises(_mp.LoadDeferred, match="memory not wired"):
         acquire(pool, "small")
 
 
@@ -1676,7 +1674,6 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
     the file, the gate never judges the file with its table, nothing is
     credited and no line says the table is offloaded. No step is latched
     for the memory free now."""
-    import gmlx.serve.capacity as cap
     import gmlx.stream.table_stream as ts
 
     monkeypatch.setattr(ts, "_FOR_MEMORY", set())
@@ -1686,7 +1683,7 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
 
     def gate(gate_bytes, *a, quiet=False, **k):
         if gate_bytes > 130 * GB:
-            raise cap.LoadDeferred("short of the memory free now")
+            raise _mp.LoadDeferred("short of the memory free now")
 
     monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     with caplog.at_level("WARNING", logger="gmlx.serve.residency"):
@@ -1708,11 +1705,11 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
     assert not ts.tables_for_memory("a.gguf")
 
     def defer(*a, **k):
-        raise cap.LoadDeferred("short of the memory free now")
+        raise _mp.LoadDeferred("short of the memory free now")
 
     monkeypatch.setattr(_mem_policy, "preload_gate", defer)
     with caplog.at_level("WARNING", logger="gmlx.serve.residency"), \
-            pytest.raises(cap.LoadDeferred):
+            pytest.raises(_mp.LoadDeferred):
         pool.acquire("a.gguf", None, "auto",
                      build_spec=SimpleNamespace(stream=None))
     assert caplog.text.count(line) == lines
@@ -2431,7 +2428,7 @@ def test_a_build_repriced_up_evicts_an_idle_model_for_room(monkeypatch):
 def test_a_build_repriced_up_beside_a_busy_model_defers(monkeypatch):
     import pytest
 
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
 
     pool, tables, torn = _repriced_up(monkeypatch, busy=1)
     with pytest.raises(LoadDeferred, match="does not fit the"):
@@ -2449,7 +2446,7 @@ def test_a_build_repriced_up_beside_a_busy_segment_drains_it_and_defers(
     room, as a load that drains finds it."""
     import pytest
 
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
     from gmlx.serve.residency import SEGMENT_KIND, _Entry
 
     pool, _tables, torn = _repriced_up(monkeypatch, busy=1)
@@ -3066,14 +3063,13 @@ def test_the_load_gate_names_an_image_entry_by_what_it_books(monkeypatch):
     import pytest
 
     from gmlx.memory import ceiling as mem_ceiling
-    from gmlx.serve import capacity as cap
 
     monkeypatch.setattr(mem_ceiling, "overcommit", lambda: False)
     monkeypatch.setattr(mem_ceiling, "working_budget_bytes", lambda: 10 * GB)
     monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: 12 * GB)
     monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: 50 * GB)
     with pytest.raises(RuntimeError) as e:
-        cap.preload_gate(20 * GB, "zit", image=True)
+        _mp.preload_gate(20 * GB, "zit", image=True)
     msg = str(e.value)
     assert "one image at its default size" in msg
     assert "stream-experts" not in msg and " weights 21" not in msg

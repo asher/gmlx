@@ -13,6 +13,7 @@ no declaration keeps the dense price everywhere.
 
 from __future__ import annotations
 
+from gmlx.memory import ceiling as _mc, policy as _mp
 import os
 from types import SimpleNamespace
 
@@ -322,13 +323,12 @@ def shipped(tmp_path) -> str:
 def _class_box(monkeypatch, cls: int) -> float:
     """Price as a stock Mac of ``cls`` GiB does. Returns its working set."""
     import gmlx.device as device
-    import gmlx.serve.capacity as cap
     from gmlx.stream.plan import ceiling_for
 
     ram = cls * GiB
-    ws = cap.working_set_for_ram(ram)
-    monkeypatch.setattr(cap, "working_set_bytes", lambda: ws)
-    monkeypatch.setattr(cap, "ceiling_bytes",
+    ws = _mc.working_set_for_ram(ram)
+    monkeypatch.setattr(_mc, "working_set_bytes", lambda: ws)
+    monkeypatch.setattr(_mc, "ceiling_bytes",
                         lambda w, m=None, outside=0.0: ceiling_for(ram, w))
     monkeypatch.setattr(device, "metal_info", lambda: {})
     monkeypatch.setattr(pd, "_body_cap_bytes", lambda: pd.cap_bytes_for(ws))
@@ -353,13 +353,13 @@ def test_no_context_under_a_wide_boot_answer_is_refused(monkeypatch, shipped):
     contexts that do not fit."""
     import gmlx.serve.capacity as cap
     import gmlx.serve.mem_preflight as mp
-    import gmlx.serve.memory as sm
+    import gmlx.memory as sm
 
     ws = _class_box(monkeypatch, 32)
     two_gb = pd.cap_bytes_for(ws)
     edge = int(two_gb // (33 * 2048)) - 2048
     _cfg, costs, _heads, _fp16 = cap.boot_costs(shipped)
-    room = cap.ceiling_bytes(ws) - sm.admit_reserve_bytes(ws)
+    room = _mc.ceiling_bytes(ws) - sm.admit_reserve_bytes(ws)
     weights = room - 32 * mp.prompt_kv_bytes(costs, edge) - 0.75 * two_gb
     assert weights > 0
 
@@ -511,7 +511,7 @@ def test_the_request_preflight_checks_prompt_kv_only(monkeypatch, shipped, calls
 
     monkeypatch.setattr(pd, "cpu_default_device", lambda: False)
     cfg, costs, _heads, _fp16 = cap.boot_costs(shipped)
-    need = mp._need_bytes(_stub(cfg), costs, 30000)
+    need = _mp._need_bytes(_stub(cfg), costs, 30000)
     assert calls == []
     assert need == mp.prompt_kv_bytes(costs, 30000)
 
@@ -520,7 +520,7 @@ def test_admission_prices_the_rows_that_join(monkeypatch, calls):
     """An idle engine has no cache, so admission prices the candidates'
     rows through the declaration."""
     import gmlx.memory.ceiling as mem_ceiling
-    import gmlx.serve.memory as sm
+    import gmlx.memory as sm
 
     monkeypatch.setattr(pd, "cpu_default_device", lambda: False)
     monkeypatch.setattr(mem_ceiling, "headroom_bytes", lambda: 10e9)
@@ -641,7 +641,7 @@ def test_boot_table_contexts_pass_preflight_and_idle_admission(
     import gmlx.device as device
     import gmlx.serve.capacity as cap
     import gmlx.serve.mem_preflight as mp
-    import gmlx.serve.memory as sm
+    import gmlx.memory as sm
 
     ws = _class_box(monkeypatch, cls)
     weights = 1.10e9 + 0.95e9
@@ -660,7 +660,7 @@ def test_boot_table_contexts_pass_preflight_and_idle_admission(
     for width in (1, 2):
         ctx = table["max_ctx"][width]
         assert ctx > 32768
-        assert mp._need_bytes(model, costs, ctx) <= drained
+        assert _mp._need_bytes(model, costs, ctx) <= drained
         gen = _idle_gen(model, costs)
         pending = [(uid, [0] * ctx, 0, {}, None, None)
                    for uid in range(width)]
@@ -728,8 +728,7 @@ def test_boot_contexts_hold_on_the_loaded_pair(monkeypatch, omni, cls):
     both take, on the model loaded with that projector."""
     import gmlx.device as device
     import gmlx.serve.capacity as cap
-    import gmlx.serve.mem_preflight as mp
-    import gmlx.serve.memory as sm
+    import gmlx.memory as sm
 
     text, mmproj, model = omni
     ws = _class_box(monkeypatch, cls)
@@ -753,7 +752,7 @@ def test_boot_contexts_hold_on_the_loaded_pair(monkeypatch, omni, cls):
         for width in (1, 2):
             ctx = table["max_ctx"][width]
             assert ctx > 8192
-            assert mp._need_bytes(model, costs, ctx) <= drained
+            assert _mp._need_bytes(model, costs, ctx) <= drained
             gen = _idle_gen(model, costs)
             pending = [(uid, [0] * ctx, 0, {}, None, None)
                        for uid in range(width)]

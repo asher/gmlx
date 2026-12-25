@@ -591,7 +591,7 @@ def box_for_class(cls: int) -> Box:
     """The Box of a stock Mac in memory class ``cls``, without Metal: the
     planner's working set, 0.9 of it as the resident budget."""
     from gmlx.gen.prefill_decay import cap_bytes_for
-    from gmlx.serve.capacity import working_set_for_ram
+    from gmlx.memory.ceiling import working_set_for_ram
     from gmlx.stream.plan import ceiling_for
 
     ram = cls * GiB
@@ -611,7 +611,7 @@ def box_for_this_mac() -> Box:
         return box_for_class(int(pretend))
     from gmlx.gen.prefill_decay import cap_bytes_for
     from gmlx.load.memfit import total_ram_bytes
-    from gmlx.serve.capacity import working_set_bytes, working_set_for_ram
+    from gmlx.memory.ceiling import working_set_bytes, working_set_for_ram
     from gmlx.stream.plan import ceiling_for
 
     ram = total_ram_bytes() or (16 * GiB)

@@ -327,7 +327,7 @@ def test_a_teacher_on_the_cpu_device_is_never_over_budget(on_cpu, monkeypatch,
 
 def test_capacity_working_set_and_ceiling(on_cpu, monkeypatch):
     from gmlx.memory import ceiling as mem_ceiling
-    from gmlx.serve import capacity
+    from gmlx.memory import ceiling as capacity
 
     monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
     assert capacity.working_set_bytes() == on_cpu[WS]
@@ -346,7 +346,7 @@ def test_tool_preflight_working_set(on_cpu):
 
 
 def test_drained_admission_room(on_cpu):
-    from gmlx.serve.mem_preflight import available_drained_bytes
+    from gmlx.memory.policy import available_drained_bytes
 
     assert available_drained_bytes() is not None
 
@@ -367,7 +367,7 @@ def test_extra_preload_over_budget(on_cpu, monkeypatch, tmp_path):
 
 
 def test_governor_kernel_floor(on_cpu, monkeypatch):
-    from gmlx.serve.governor import _kernel_floor_bytes
+    from gmlx.memory.policy import _kernel_floor_bytes
 
     monkeypatch.delenv("GMLX_GOV_KERNEL_FLOOR_GB", raising=False)
     _metal(monkeypatch, memory_size=16 * GB)

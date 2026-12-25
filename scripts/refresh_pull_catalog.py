@@ -231,7 +231,7 @@ def _license_url(repo: str, revision: str, c: dict, files: dict) -> str:
 def _streams_from(mp, ram_classes=MEMORY_CLASSES) -> tuple:
     """The smallest class from which every larger class runs the plan,
     and the verdict per class."""
-    from gmlx.serve.capacity import working_set_for_ram
+    from gmlx.memory.ceiling import working_set_for_ram
     from gmlx.stream.plan import box_plan
 
     ladder = {}

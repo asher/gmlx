@@ -1749,69 +1749,23 @@ With no segment hosted here and no store, each function returns 0 and
 frees nothing, so the governor's numbers are what they are without a
 cluster.
 
-Admission. When a join is over the budget in green or yellow,
-`cover_admission_shortfall` counts the peer bytes in the room, those
-coming back included. If the room cannot cover what the join is short,
-nothing is evicted, as without a cluster. The bytes coming back come off
-the shortfall first, so nothing is evicted for bytes about to return.
-Peer bytes go next, then the prompt cache pool, then the drafter's
-prefix layer. While bytes coming back count toward the shortfall, the
-join defers on every pass with no retry back-off and evicts nothing for
-them. The first pass after they land clears the MLX cache, measures the
-shortfall again, and admits the join on the governor's test when it is
-gone; else the pass goes on as a normal one for what is short. The wait
-belongs to its join: only a pass whose candidates include one of its
-rows skips the back-off or lands, such as the rest of the join after the
-defer ceiling admitted its head. Another join can reach the head of the
-queue first, as a row the tick guard requeues there does. Once peer
-bytes landed while a join waits, the first pass of any join clears the
-MLX cache before it measures, with no back-off, and admits that join
-when it fits, unless a table held in memory counts as room: then the
-pass goes on as a normal one and the gate asks for the table's drop
-first. A waiting pass whose own bytes coming back cover the shortfall
-defers without reading the prompt cache pool or the peer bytes left. The
-wait stays the waiting join's, whose own pass then lands, and evicts for
-itself if the row took the room. Each pass books the bytes it leaves
-coming back to its join, and counts the bytes coming back as freed but
-those booked to other joins, so a row requeued ahead of the waiting join
-counts none of the join's and evicts once for its own, then defers with
-its retry back-off and leaves the wait as it is. The book follows the
-bytes coming back down as they land, oldest first. The gate clears the
-wait, and a join's booked bytes, when a pass admits any of the join's
-rows, alone on an idle batch included, once none of them waits in the
-queue, however they left it, and when the generator closes, so the next
-join's first pass is a normal pass.
+Admission. When a join is over headroom, `gmlx.memory.policy.cover_admission_shortfall`
+checks whether pending peer teardowns plus Step a caches (when
+applicable), peer bytes, the prompt cache pool and the drafter's prefix
+layer can cover what the join is short (held lookup tables are already
+counted in `headroom_bytes()`). If they cannot cover the shortfall,
+nothing is evicted and the gate retries at most once per second. When
+they can, peer bytes go first (waiting asynchronously for segment
+teardowns without re-clearing or over-evicting), then prompt caches and
+the drafter's prefix layer, and the join is re-projected and admitted
+once the room returns.
 
-Sheds. Every shed of the registered caches (`_evict_registered`) takes
-peer bytes first, up to its need, at any wired limit. A first dip
-under the kernel floor needs its deficit in bytes. The other sheds need their fraction of the registered bytes and
-the peer reclaimable bytes together, so a Mac with no caches of its own
-still frees peer bytes. The registered caches then shed only the
-remainder, as a share of their own bytes. A segment in teardown counts
-as freed, and the tick does not wait for it. A full fraction takes all
-of both. With no peer bytes, each shed frees what it frees with no
-cluster.
-
-Each shed books its peer bytes to a consumer of its own
-(`cluster_memory.Shed`), so they count for no join, load, LoRA turn or
-upload. Every read of the memory after a shed counts the bytes of every
-shed still coming back as freed: the tick's headroom, the headroom a red
-reclaim reads again, and the kernel floor's memory not wired, on its
-reclaim and on each later sample, there only while MLX's wired limit is
-raised. A shed's measured recovery adds its own takes still coming back
-and the zero-copy weights of its own segments that landed, which MLX's
-active bytes never held.
-`peer_shed_figures()` reads both for each shed under the pool's lock,
-and each read of memory takes them first: a byte that leaves memory
-between the two reads counts as freed twice, never not at all, and a
-take that lands between them counts as landed or as pending, never as
-neither. Nothing else in the weight estimate moves it: a model that loads in the window is no
-loss of the shed's, one that unloads no recovery of it, and another
-shed's take that lands or counts as used again is neither. So no shed
-met by a slow teardown reads as failed, and red fails no row for bytes
-on their way back. A shed that frees nothing still goes red. A shed that
-took no peer bytes is measured by MLX's active bytes alone, as with no
-cluster.
+Reclaim. Under memory pressure, `gmlx.memory.reclaim` drops peer snapshots
+in Step a and sheds idle peer segments in Step c before local prompt caches
+are touched in Step d. A first dip under the kernel floor reclaims peer
+bytes for its deficit before local caches. A segment in teardown counts
+as pending while it exits, and the kernel floor counts pending wired
+segment bytes as freed while MLX's wired limit is raised.
 
 `tests/serve/test_governor_peer_bytes.py` covers both paths on a pool
 with real segments and a stand-in snapshot store, and that with no

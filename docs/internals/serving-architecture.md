@@ -75,7 +75,7 @@ and the last one installed runs outermost.
 | `batch_sched.py` | It paces prefill behind decode. A chunk runs only after decode has run for the ratio times the last chunk's time. |
 | `auto_ratio.py` | It derives the pacing ratio from a retention floor. Its deadline counts only pacing waits, so a wait for capacity adds nothing. |
 | `admit_gate.py` | It projects the bytes that a waiting request would commit before a prompt batch forms, and defers the request instead of failing it. |
-| `governor.py` | It sets a band from the ticks left before memory runs out, so a band follows the rate of growth and not the level. |
+| `gmlx/memory/` | Single owner of memory ceilings, MLX limits, measured chunk peaks, reclaim order, and kernel-floor safety. |
 | `queue_cap.py` | It rejects an over-cap request with a 503 before it is queued, instead of holding its socket until the queue timeout. |
 | `capacity.py` | It derives the depth-width frontier at boot, which bounds the default decode width. |
 
@@ -86,12 +86,13 @@ decode batch is live, so the time to first token of a single stream does
 not change.
 
 The admit gate must never deadlock. An idle server is never declined, and
-past the defer ceiling the gate admits one row per tick with a warning.
-The governor keeps dwell minimums and a cap on sheds per minute, so that
-its bands do not thrash.
+past the defer ceiling the gate admits one row per tick with a warning
+(unless requests are paused for memory). The kernel floor caps solo
+failures at 4 per minute and backs off after a refused removal.
 
-Signals pass between the modules. The admit gate uses the governor's band
-as its hard hold, and its deferred set keeps `auto_ratio` from charging
+Signals pass between the modules. The admit gate respects the paused
+request barrier and asks `gmlx.memory.policy.cover_admission_shortfall`
+before deferring, and its deferred set keeps `auto_ratio` from charging
 capacity waits to pacing. The chunk cost that the pacer observes feeds the
 `auto_ratio` threshold and the prefill chunk size, and the default decode
 width sets the default queue cap. `/v1/metrics` shows each of these

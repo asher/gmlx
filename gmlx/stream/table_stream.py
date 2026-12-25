@@ -774,7 +774,7 @@ def tables_load_untracked(path: str | None, env=None) -> bool:
     (``predicts_untracked``, its placement latched by
     ``force_table_stream``). The load can still fall back to tracked
     buffers; its install then pins the wired limit."""
-    from gmlx.serve.capacity import cap_applies
+    from gmlx.memory.ceiling import cap_applies
 
     return (cap_applies() and install_follows(path)
             and _maps_untracked(path, env, False))
@@ -792,7 +792,7 @@ def untracked_table_names(path: str | None, shard: str, arch: str | None,
     one that writes any table it maps into a buffer of its own
     (``table_load_copies``): every table of that load loads tracked, as
     ``tables_load_untracked`` predicts."""
-    from gmlx.serve.capacity import cap_applies
+    from gmlx.memory.ceiling import cap_applies
 
     pattern = streamable_table_names(arch)
     if (pattern is None or not cap_applies() or not install_follows(path)
@@ -1177,7 +1177,7 @@ def install_table_streaming(model) -> tuple[int, list[str]]:
     sweep. Returns ``(offloaded_bytes, gguf_names)``; the caller (the
     loader's selection ladder) owns the residency deduction and the
     decision log line. Idempotent."""
-    from gmlx.stream.wired_limit import _neutralize_wired_limit_sweep
+    from gmlx.memory.limits import _neutralize_wired_limit_sweep
 
     offloaded = tracked = 0
     names: list[str] = []
@@ -1272,7 +1272,7 @@ def _map_untracked(held: _HeldTable, old):
     load of a table that streams for sure maps it, or None: the process
     is not under the wired cap (``capacity.cap_applies``), mlx-kquant
     cannot map it so, or the map differs from ``old``."""
-    from gmlx.serve.capacity import cap_applies
+    from gmlx.memory.ceiling import cap_applies
 
     if not (cap_applies() and untracked_tables_supported()):
         return None

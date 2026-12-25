@@ -16,13 +16,12 @@ from gmlx.spec.dflash_drafter import HiddenTail
 
 @pytest.fixture
 def held(monkeypatch):
-    import gmlx.serve.governor as gov
-    import gmlx.serve.kernel_vm as kvm
+    import gmlx.memory.kernel as kvm
 
     monkeypatch.setattr(spec, "_STORE_WHEN_IDLE", True)
     monkeypatch.setattr(spec, "_RETIRE_AFTER_FINAL", True)
     monkeypatch.setattr(spec, "_held_stores", [])
-    monkeypatch.setattr(_mem_reclaim, "_REG", dict(gov._REG))
+    monkeypatch.setattr(_mem_reclaim, "_REG", dict(_mem_reclaim._REG))
     free = {"bytes": 8 << 30}
     monkeypatch.setattr(kvm, "available_bytes", lambda: free["bytes"])
     stored = []
@@ -80,11 +79,9 @@ def test_a_store_over_its_share_of_free_ram_runs_at_once(held):
 
 
 def test_the_governor_drops_held_stores(held):
-    import gmlx.serve.governor as gov
-
     _finish([10, 11])
     _finish([12])
-    held_bytes, evict = gov._REG["spec_held_store"]
+    held_bytes, evict = _mem_reclaim._REG["spec_held_store"]
     assert held_bytes() == 512
     assert evict(1.0) == 512
     spec.run_held_stores("idle")

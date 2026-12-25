@@ -74,9 +74,6 @@ from gmlx.serve import speech_rows as _speech_rows
 # gmlx: short-lived rows on the checkpoint tier skip the prompt cache and
 # prefill in groups.
 from gmlx.serve import short_rows as _short_rows
-# gmlx: what the process held before each clear prices the next count of
-# memory wired outside it.
-from gmlx.serve.capacity import note_own_before_clear as _note_own_before_clear
 # gmlx: GMLX_SPEC_KEEP_BUFFERS reads as gmlx.spec.speculative reads it.
 from gmlx.envflags import env_bool as _env_bool
 # gmlx: a streamed lookup table's rows for the chunk are read into the page
@@ -3665,8 +3662,6 @@ def _kq_clear_after_prompt(
         return
     if settled_mark is not None and _deferred_clear.clears() != settled_mark:
         return
-    # gmlx: book what the process held before the clear.
-    _note_own_before_clear()
     mx.clear_cache()
     _deferred_clear.settled()
 
@@ -4478,8 +4473,6 @@ class BatchGenerator:
                             for c in self._generation_batch.prompt_cache
                         ]
                     )
-                # gmlx: book what the process held before the clear.
-                _note_own_before_clear()
                 mx.clear_cache()
             if yield_after_decode:
                 return prompt_responses, generation_responses

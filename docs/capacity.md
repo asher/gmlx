@@ -37,10 +37,11 @@ are examples:
   start. It is `null` without a table or with
   [`GMLX_OVERCOMMIT=1`](env-vars.md#server).
 - `admit_now` is the timing answer. It needs `ok` not false, the memory
-  [governor](glossary.md#governor) in `green` or `yellow` (the governor
-  tracks memory pressure in four bands: `green`, `yellow`, `orange` and
-  `red`), nothing waiting, and `W` free decode slots. Under `yellow`, only
-  one slot counts as free.
+  [governor](glossary.md#governor) in `green` or `yellow` (`green` means
+  no pressure, `yellow` means cheap cache reclaim or chunk shrinking ran,
+  `orange` means tables, prompt caches or the kernel floor ran, and `red`
+  means requests are paused or a solo request failed), nothing waiting, and
+  `W` free decode slots.
 - `reason` names the first check that fails, such as
   `depth 32768 exceeds max context 16384 at width 4`, `governor orange`,
   `2 waiting for a slot` or `3 free slot(s) of 8, need 4`.
@@ -72,7 +73,7 @@ one-word `reason`:
 
 | `reason` | Meaning |
 |----------|---------|
-| `pressure` | The memory governor is orange or red. |
+| `pressure` | Active memory pressure: reclaim running, requests paused, or unwired RAM collapsing below the kernel floor (`orange` or `red`). |
 | `queue` | Requests are waiting for a slot. |
 | `busy` | Every model's engine is at its decode width. |
 
@@ -150,12 +151,16 @@ sections and fields.
 | `requests` | One row per request, queued rows first. `state` is `queued`, `prefill` or `decode`. |
 | `resident_models` | Each loaded model, with its own `in_flight` and its `kind`, `chat` or `image`. Each model decodes on its own engine, so compare it with `decode_batch`. |
 | `governor` | The memory band, `green`, `yellow`, `orange` or `red`, and what the governor has done. |
-| `memory` | Active, cached, headroom, ceiling, per-owner bytes, active MLX limits, and any [streamed](streaming.md) [arena](glossary.md#arena). |
+| `memory` | Active, cached, headroom, ceiling, pressure state, per-owner bytes, limits, reclaim stats, and any [streamed](streaming.md) [arena](glossary.md#arena). |
 | `capacity` | The capacity table that the plan route reads. |
 | `rates` | Decode rate now, means over recent requests, and the lifetime mean. |
 | `images` | OpenAI image route job counts (done, failed, cancelled, active) and median times. Excludes [step route](internals/image-steps.md) work. |
 | `videos` | Jobs of `POST /v1/videos` done, failed and cancelled, queued and running, the queue's bound and the median seconds per clip. A restart's failed jobs count. |
 | `cluster` | While [cluster](cluster-tuning.md#watch-a-split) runs: listener, splits with hop stage times, and segments held for peers. |
+
+In `server.memory`, `pressure_active` and `pressure_stage` report live
+pressure, while `peaks`, `reclaim`, `paused` and `peer_reclaim` track
+measured chunk peaks, reclaim runs, paused requests and cluster reclaim.
 
 In a request row, `cache.tier` is where its prefix hit in the
 [prompt cache](prompt-cache.md): `exact`, `block`, `ckpt`, `anchor` or

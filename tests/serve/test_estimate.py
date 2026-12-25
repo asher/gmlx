@@ -82,7 +82,7 @@ def test_plan_reasons_in_order(monkeypatch):
     assert p["admit_now"] is False and p["slots"] == 1
     _env(monkeypatch, band="yellow")
     p = est.capacity_plan(2, 100)
-    assert p["slots"] == 1 and p["admit_now"] is False          # yellow: one at a time
+    assert p["slots"] == 4 and p["admit_now"] is True           # yellow never caps slots
     assert est.capacity_plan(1, 100)["admit_now"] is True
 
 
@@ -213,7 +213,6 @@ def test_estimate_validation_and_non_resident():
 def test_estimate_resident_prices_like_the_preflight(monkeypatch):
     import mlx.core as mx
 
-    import gmlx.gen.prefill_decay as pd
 
     serving.register_resolved_models(build_config(
         {"models": {"q": {"path": "/abs/q.gguf"}}}))
@@ -241,9 +240,10 @@ def test_estimate_resident_prices_like_the_preflight(monkeypatch):
     monkeypatch.setattr(app_mod, "_build_gen_args", lambda req, processor=None, tenant_id=None:
                         SimpleNamespace(to_template_kwargs=lambda: {}, max_tokens=256))
     # deterministic memory: 1 KB per token, 10 KB drained, 4 KB now
+    from gmlx.memory import ceiling as _mem_ceiling
     monkeypatch.setattr(_mem_policy, "_need_bytes", lambda m, c, t, g=0: 1024.0 * (t + g))
     monkeypatch.setattr(_mem_policy, "available_drained_bytes", lambda: 10 * 1024.0)
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: 4 * 1024.0)
+    monkeypatch.setattr(_mem_ceiling, "headroom_bytes", lambda: 4 * 1024.0)
     gen_mod = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
     monkeypatch.setattr(gen_mod, "get_configured_context_limit", lambda: 8)
     monkeypatch.setattr(_RUNTIME, "metrics", SimpleNamespace(

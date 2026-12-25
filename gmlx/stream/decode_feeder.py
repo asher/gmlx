@@ -383,7 +383,7 @@ class _ResidencyWorker:
 # replace the whole buffer - keeping its most popular residents, so a
 # shrink costs the cold tail, never the hot set. _REGROW_NORMAL_POLLS of
 # sustained normal pressure plus measured reclaimable-RAM headroom regrow
-# one step at a time. GMLX_DECODE_PRESSURE=0 disables.
+# one step at a time. Memory policy owns arena shrink and regrow.
 _PRESSURE_POLL_EVERY = 64
 _PRESSURE_STEP_FRAC = 0.25
 _PRESSURE_MAX_STEPS = 3
@@ -765,8 +765,8 @@ class DecodeFeeder:
         self._wedges = 0
         self._staging_disabled = False
 
-        # Pressure adaptation state (constants above).
-        self._pressure_on = os.environ.get("GMLX_DECODE_PRESSURE", "1") != "0"
+        # Pressure adaptation state (decision owned by gmlx.memory.policy).
+        self._pressure_on = True
         self._pressure_polls = 0
         self._last_step_poll = -_PRESSURE_COOLDOWN_POLLS
         self._normal_polls = 0
@@ -1199,7 +1199,7 @@ class DecodeFeeder:
                 self._resize_layer(li, target)
         return freed
 
-    # governor protocol (gmlx.serve.governor.register_cache)
+    # reclaim protocol (gmlx.memory.reclaim.register_cache)
 
     def governor_bytes(self) -> int:
         """Bytes the governor may reclaim: the arena above the pressure
@@ -2137,16 +2137,21 @@ class DecodeFeeder:
                 and self._pressure_polls - self._last_step_poll
                 >= _PRESSURE_COOLDOWN_POLLS
             ):
-                step = 2 if level >= 4 else 1
-                self._pressure_steps = min(
-                    self._pressure_steps + step, _PRESSURE_MAX_STEPS)
-                self._last_step_poll = self._pressure_polls
-                print(
-                    f"[stream] memory pressure (level {level}): decode "
-                    f"arena shrinking toward "
-                    f"{self._arena_bytes_at(self._pressure_steps) / 1e9:.1f} GB"
+                from gmlx.memory.policy import decode_arena_pressure_step
+
+                step = decode_arena_pressure_step(
+                    level, self._pressure_steps, _PRESSURE_MAX_STEPS
                 )
-                self._clear_mlx_cache()
+                if step > 0:
+                    self._pressure_steps = min(
+                        self._pressure_steps + step, _PRESSURE_MAX_STEPS)
+                    self._last_step_poll = self._pressure_polls
+                    print(
+                        f"[stream] memory pressure (level {level}): decode "
+                        f"arena shrinking toward "
+                        f"{self._arena_bytes_at(self._pressure_steps) / 1e9:.1f} GB"
+                    )
+                    self._clear_mlx_cache()
             return
         self._normal_polls += 1
         if (

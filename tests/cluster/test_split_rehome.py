@@ -4,6 +4,7 @@ test clock and no request in flight. CPU only: the GGUFs are minted for
 the test."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mp
 from gmlx.memory import policy as _mem_policy
 import contextlib
 import dataclasses
@@ -104,13 +105,13 @@ def gate(monkeypatch):
                 then()
         if prep is not None and prep.ready:
             if state["share"]:
-                e = capacity.LoadDeferred("model load deferred: short")
+                e = _mp.LoadDeferred("model load deferred: short")
                 e.short_bytes = state["short_bytes"]
                 raise e
             return
-        state["freeing"].append(capacity.freeing_now(kw.get("freeing_bytes", 0)))
+        state["freeing"].append(_mp.freeing_now(kw.get("freeing_bytes", 0)))
         if state["short"]:
-            e = capacity.LoadDeferred("model load deferred: short")
+            e = _mp.LoadDeferred("model load deferred: short")
             e.short_bytes = state["short_bytes"]
             raise e
 
@@ -1915,7 +1916,7 @@ def test_warm_resident_stops_after_close_splits_and_rehome_rechecks_live_policy(
     _rehome_policy after _rehome_fits() returns."""
     import asyncio
 
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
     from gmlx.serve.patches import request_flow, routes as patch_routes
 
     m = _macs(make_node, gguf, monkeypatch)

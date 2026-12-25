@@ -9,6 +9,7 @@ import pytest
 
 pytest.importorskip("gmlx._vendor.mlx_vlm")
 
+import gmlx.memory.policy as _mp
 import gmlx.serve.mem_preflight as mp  # noqa: E402
 
 
@@ -137,18 +138,18 @@ def tight(monkeypatch):
 
 def test_prompt_estimate_never_rejects_up_front(tight):
     rg = _rg(DENSE, tokens=100_000)
-    mp.preflight_prompt_memory(rg, "x" * 200_000)
+    _mp.preflight_prompt_memory(rg, "x" * 200_000)
 
 
 def test_big_but_possible_admits(tight):
     rg = _rg(DENSE, tokens=50_000)
-    mp.preflight_prompt_memory(rg, "x" * 200_000)
+    _mp.preflight_prompt_memory(rg, "x" * 200_000)
     assert not rg._pre_calls  # up-front estimate refusal is retired; no tokenization needed
 
 
 def test_small_prompt_never_tokenizes(tight):
     rg = _rg(DENSE)
-    mp.preflight_prompt_memory(rg, "short prompt")
+    _mp.preflight_prompt_memory(rg, "short prompt")
     assert not rg._pre_calls
 
 
@@ -157,7 +158,7 @@ def test_pinned_max_not_rejected_up_front(tight, monkeypatch):
         "gmlx._vendor.mlx_vlm.server.generation.get_server_max_tokens", lambda: 512)
     rg = _rg(DENSE, tokens=30_000)  # 0.24 GB prompt < 0.5 GB room
     args = SimpleNamespace(max_tokens=40_000)  # ignored up front
-    mp.preflight_prompt_memory(rg, "x" * 60_000, args=args)
+    _mp.preflight_prompt_memory(rg, "x" * 60_000, args=args)
 
 
 def test_default_max_never_generation_rejects(tight, monkeypatch):
@@ -165,28 +166,28 @@ def test_default_max_never_generation_rejects(tight, monkeypatch):
         "gmlx._vendor.mlx_vlm.server.generation.get_server_max_tokens", lambda: 40_000)
     rg = _rg(DENSE, tokens=30_000)
     args = SimpleNamespace(max_tokens=40_000)  # equals server default
-    mp.preflight_prompt_memory(rg, "x" * 60_000, args=args)
+    _mp.preflight_prompt_memory(rg, "x" * 60_000, args=args)
 
 
 def test_kill_switch(tight, monkeypatch):
     monkeypatch.setenv("GMLX_PREFLIGHT_MEM", "0")
     rg = _rg(DENSE, tokens=100_000)
-    mp.preflight_prompt_memory(rg, "x" * 200_000)
+    _mp.preflight_prompt_memory(rg, "x" * 200_000)
 
 
 def test_media_requests_skip(tight):
     rg = _rg(DENSE, tokens=100_000)
-    mp.preflight_prompt_memory(rg, "x" * 200_000, images=["img"])
+    _mp.preflight_prompt_memory(rg, "x" * 200_000, images=["img"])
 
 
 def test_a_drafter_capture_does_not_reject_up_front(tight):
     # Up-front preflight checks prompt KV alone (0.24 GB < 0.5 GB room).
     rg = _rg(DENSE, tokens=30_000)
-    mp.preflight_prompt_memory(rg, "x" * 60_000)
+    _mp.preflight_prompt_memory(rg, "x" * 60_000)
     model = SimpleNamespace(config=DENSE.config,
                             drafter_held_bytes=lambda n: 10_000 * n)
     rg = _rg(model, tokens=30_000)
-    mp.preflight_prompt_memory(rg, "x" * 60_000)
+    _mp.preflight_prompt_memory(rg, "x" * 60_000)
 
 
 def _hearing(tokens_per_clip=10_000, encoder_bytes=0):
@@ -206,17 +207,17 @@ def test_audio_estimate_does_not_reject_up_front(tight):
     import numpy as np
 
     rg, _calls = _hearing(tokens_per_clip=30_000)
-    mp.preflight_prompt_memory(rg, "x" * 100, audio=[np.zeros(4)])
-    mp.preflight_prompt_memory(rg, "x" * 100, audio=[np.zeros(4)] * 3)
+    _mp.preflight_prompt_memory(rg, "x" * 100, audio=[np.zeros(4)])
+    _mp.preflight_prompt_memory(rg, "x" * 100, audio=[np.zeros(4)] * 3)
 
 
 def test_audio_encoder_and_held_bytes_do_not_reject_up_front(tight):
     import numpy as np
 
     rg, _ = _hearing(tokens_per_clip=30_000, encoder_bytes=int(0.3e9))
-    mp.preflight_prompt_memory(rg, "x", audio=[np.zeros(4)])
+    _mp.preflight_prompt_memory(rg, "x", audio=[np.zeros(4)])
     rg, _ = _hearing(tokens_per_clip=30_000)
-    mp.preflight_prompt_memory(rg, "x", audio=[np.zeros(4)],
+    _mp.preflight_prompt_memory(rg, "x", audio=[np.zeros(4)],
                                held_bytes=int(0.3e9))
 
 
@@ -226,15 +227,15 @@ def test_audio_skips_without_the_hook_or_before_decoding(tight):
     import numpy as np
 
     rg = _rg(DENSE, tokens=100_000)
-    mp.preflight_prompt_memory(rg, "x" * 200_000, audio=[np.zeros(4)])
+    _mp.preflight_prompt_memory(rg, "x" * 200_000, audio=[np.zeros(4)])
     rg, calls = _hearing(tokens_per_clip=100_000)
-    mp.preflight_prompt_memory(rg, "x", audio=[io.BytesIO(b"wav")])
+    _mp.preflight_prompt_memory(rg, "x", audio=[io.BytesIO(b"wav")])
     assert not calls
 
 
 def test_no_model_skips(tight):
     rg = _rg(None)
-    mp.preflight_prompt_memory(rg, "x" * 200_000)
+    _mp.preflight_prompt_memory(rg, "x" * 200_000)
 
 
 def test_probe_failure_admits(tight, monkeypatch):
@@ -244,7 +245,7 @@ def test_probe_failure_admits(tight, monkeypatch):
         raise RuntimeError("tokenizer broke")
 
     rg._preprocess_request = _boom
-    mp.preflight_prompt_memory(rg, "x" * 200_000)
+    _mp.preflight_prompt_memory(rg, "x" * 200_000)
 
 
 def _stamp_policy(rg, layers=4, mtp=False):
@@ -268,7 +269,7 @@ def test_kv_policy_shrinks_the_estimate(tight):
     fp16_bytes = mp.prompt_kv_bytes(mp._policy_costs(rg, DENSE), 75_000)
     q8_bytes = mp.prompt_kv_bytes(mp._policy_costs(_stamp_policy(rg), DENSE), 75_000)
     assert q8_bytes < fp16_bytes
-    mp.preflight_prompt_memory(rg, "x" * 200_000)
+    _mp.preflight_prompt_memory(rg, "x" * 200_000)
 
 
 def test_kv_bits_without_policy_prices_fp16():
@@ -363,10 +364,10 @@ def test_install_wraps_both_and_is_idempotent(monkeypatch):
 
     saved_gen, saved_val = RG.generate, RG.validate_context_budget
     try:
-        mp.install_memory_preflight()
+        _mp.install_memory_preflight()
         g1, v1 = RG.generate, RG.validate_context_budget
         assert g1 is not saved_gen and v1 is not saved_val
-        mp.install_memory_preflight()
+        _mp.install_memory_preflight()
         assert RG.generate is g1 and RG.validate_context_budget is v1
     finally:
         RG.generate, RG.validate_context_budget = saved_gen, saved_val
@@ -692,16 +693,16 @@ def test_available_drained_charges_live_arena(monkeypatch, engaged):
     monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 0)
     # No admission reserve is subtracted from drained room under A5/A6.
     base = 90e9
-    assert mp.available_drained_bytes() == pytest.approx(base)
+    assert _mp.available_drained_bytes() == pytest.approx(base)
     arena = _Arena(30e9)
     installs.record_arena(arena)
-    assert mp.available_drained_bytes() == pytest.approx(base - 30e9)
+    assert _mp.available_drained_bytes() == pytest.approx(base - 30e9)
 
 
 def test_an_id_prompt_is_not_refused_up_front(tight):
     rg = _rg(DENSE)
-    mp.preflight_prompt_memory(rg, [5] * 100_000)
-    mp.preflight_prompt_memory(rg, [5] * 50_000)
+    _mp.preflight_prompt_memory(rg, [5] * 100_000)
+    _mp.preflight_prompt_memory(rg, [5] * 50_000)
     assert not rg._pre_calls
 
 
@@ -727,14 +728,14 @@ def small_mac(monkeypatch):
     monkeypatch.setattr(installs, "_ARENAS", [])
     monkeypatch.setattr("gmlx.stream.expert_streaming.experts_streamed",
                         lambda m: False)
-    assert mp.available_drained_bytes() == pytest.approx(1.2e9)
+    assert _mp.available_drained_bytes() == pytest.approx(1.2e9)
 
 
 def test_a_scoring_job_is_not_refused_up_front(small_mac):
     rg = _rg(SCORED)
-    mp.preflight_scoring(rg, 10)
-    mp.preflight_scoring(rg, 2048)
-    mp.preflight_scoring(rg, 8192)
+    _mp.preflight_scoring(rg, 10)
+    _mp.preflight_scoring(rg, 2048)
+    _mp.preflight_scoring(rg, 8192)
 
 
 def test_a_scoring_job_prices_fp16_kv_under_a_quantized_policy(
@@ -745,8 +746,8 @@ def test_a_scoring_job_prices_fp16_kv_under_a_quantized_policy(
     monkeypatch.setattr(mp, "_policy_costs", quarter)
     rg = _rg(SCORED)
     assert mp.prompt_kv_bytes(quarter(rg, SCORED), 6000) < 0.3e9
-    assert mp.prompt_kv_bytes(mp.scoring_kv_costs(SCORED), 6000) > 0.7e9
-    mp.preflight_scoring(rg, 6000)
+    assert mp.prompt_kv_bytes(_mp.scoring_kv_costs(SCORED), 6000) > 0.7e9
+    _mp.preflight_scoring(rg, 6000)
 
 
 def test_qwen4exp_prices_the_indexer_and_block_keys_it_holds():

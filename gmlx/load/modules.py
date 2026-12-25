@@ -1666,7 +1666,7 @@ def _memory_ceiling_bytes():
     governor's (Metal's recommended working set less the margin, never
     closer to physical RAM than the kernel reserve). None when unreadable."""
     try:
-        from gmlx.serve.capacity import working_budget_bytes
+        from gmlx.memory.ceiling import working_budget_bytes
         return working_budget_bytes()
     except Exception:
         return None

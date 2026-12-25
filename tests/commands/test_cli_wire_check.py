@@ -477,8 +477,6 @@ def test_overcommit_gets_the_16gb_example_past_the_fit_check(header,
     monkeypatch.delenv("GMLX_OVERCOMMIT")
     with pytest.raises(SystemExit):
         tp.check_or_exit(path)
-    monkeypatch.setenv("GMLX_TOOL_PREFLIGHT", "0")
-    assert tp.check_or_exit(path) is None
 
 
 def _tiny_moe():

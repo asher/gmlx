@@ -10,7 +10,7 @@ import types
 import mlx.core as mx
 
 import gmlx._vendor.mlx_vlm.server as vlm_server
-import gmlx.serve.governor as gov
+import gmlx.memory.policy as gov
 import gmlx.serve.image_service as image_service
 import gmlx.serve.image_steps as image_steps
 import gmlx.serve.patches.native_audio as native_audio
@@ -222,7 +222,20 @@ def test_media_cache_figures_and_audio_row(monkeypatch):
     video = video_service.ServedVideo(
         api.ImagePipeline(dit=None, family=None, variant="v"),
         None,
-        types.SimpleNamespace(captions=16 * MiB),
+        video_service.VideoEntryPlan(
+            footprint=0,
+            family="h3",
+            variant="fl2va",
+            size=(64, 64),
+            frames=5,
+            steps=8,
+            shifts={"video": 6.0, "audio": 3.0},
+            dit_bytes=0,
+            encoder_bytes=0,
+            vae_bytes=0,
+            audio_vae_bytes=0,
+            captions=16 * MiB,
+        ),
     )
     video.captions[("p", "t")] = types.SimpleNamespace(nbytes=4 * MiB)
     entries = (
@@ -314,7 +327,7 @@ def test_table_cache_bytes_discards_stale_sample_across_close_reopen(
 
 def test_direct_arm_kernel_floor_syncs_governor_mirror(monkeypatch):
     from gmlx.memory import kernel
-    from gmlx.serve import governor
+    from gmlx.memory import policy as governor
 
     monkeypatch.setattr(kernel, "_ARMED_FLOOR", kernel._ARMED_FLOOR)
     monkeypatch.setattr(
@@ -331,3 +344,108 @@ def test_direct_arm_kernel_floor_syncs_governor_mirror(monkeypatch):
     armed, _ = kernel.arm_kernel_floor()
     assert armed == 0.0
     assert governor.armed_kernel_floor_bytes() == 0.0
+
+
+def test_governor_stats_drops_dead_counters_and_keeps_live_fields():
+    stats = gov.governor_stats()
+    dropped = {
+        "yellow_entries",
+        "orange_evictions",
+        "orange_retires",
+        "retires_deferred",
+        "removals_refused",
+        "red_failures",
+        "victim_repeats",
+        "sheds_suppressed",
+        "shortfall_evictions",
+        "kernel_floor_reds",
+    }
+    assert dropped.isdisjoint(stats.keys())
+    kept = {
+        "band",
+        "band_changed_at",
+        "last_action",
+        "last_recovered_bytes",
+        "kernel_floor",
+        "kernel_floor_bytes",
+        "kernel_floor_actions_total",
+        "kernel_floor_released_bytes_total",
+        "kernel_floor_last",
+        "kernel_unwired_bytes",
+        "kernel_free_page_waiters",
+        "outside_wired_bytes",
+    }
+    assert kept.issubset(stats.keys())
+
+
+def test_governor_stats_band_projects_readiness_pressure(monkeypatch):
+    import gmlx.serve.tick_guard as tg
+
+    gov.reset_pressure_state()
+    monkeypatch.setattr(tg, "paused_count", lambda: 1)
+    assert gov.readiness_pressure() == (True, "e")
+    assert gov.governor_stats()["band"] == "red"
+
+    monkeypatch.setattr(tg, "paused_count", lambda: 0)
+    gov._record_pressure("kernel_floor", 1e9, collapsing=False)
+    assert gov.readiness_pressure() == (False, "kernel_floor")
+    assert gov.governor_stats()["band"] == "yellow"
+
+    gov._record_pressure("kernel_floor", 1e9, collapsing=True)
+    assert gov.readiness_pressure() == (True, "kernel_floor")
+    assert gov.governor_stats()["band"] == "orange"
+
+    gov.reset_pressure_state()
+    assert gov.governor_stats()["band"] == "green"
+
+
+def test_check_rl_fit_counts_lora_opt_and_uses_warning_wording():
+    import pytest
+
+    from gmlx.tune.rl_preflight import RLMemoryRefused
+
+    plan_warn = types.SimpleNamespace(
+        working_budget=20 * GiB, base_bytes=12 * GiB, lora_opt_bytes=4 * GiB
+    )
+    seen: list[str] = []
+    gov.check_rl_fit(
+        plan_warn,
+        "RL memory preflight refused: estimated peak 24.00 GiB",
+        log_fn=seen.append,
+    )
+    assert seen and "RL memory preflight warning:" in seen[0]
+    assert "refused:" not in seen[0]
+
+    plan_refuse = types.SimpleNamespace(
+        working_budget=20 * GiB, base_bytes=16 * GiB, lora_opt_bytes=5 * GiB
+    )
+    with pytest.raises(RLMemoryRefused):
+        gov.check_rl_fit(plan_refuse, "RL memory preflight refused: over budget")
+
+
+def test_video_plan_known_weight_peak_includes_tower_and_encoder_bytes():
+    from gmlx.video.memfit import VideoPlan
+
+    vp = VideoPlan(
+        phases={"encode": 10 * GiB, "denoise": 8 * GiB},
+        terms={
+            "encode": {"encoder": 4 * GiB, "tower": 5 * GiB, "prompt": 1 * GiB},
+            "denoise": {"dit": 7 * GiB, "lora": 1 * GiB, "step": 1 * GiB},
+        },
+        budget=12 * GiB,
+        rows=100,
+        encoder_bytes=11 * GiB,
+    )
+    assert vp.known_weight_peak == 11 * GiB
+
+    vp_tower = VideoPlan(
+        phases={"encode": 12 * GiB, "denoise": 8 * GiB},
+        terms={
+            "encode": {"encoder": 5 * GiB, "tower": 6 * GiB, "prompt": 1 * GiB},
+            "denoise": {"dit": 7 * GiB, "lora": 1 * GiB, "step": 1 * GiB},
+        },
+        budget=12 * GiB,
+        rows=100,
+        encoder_bytes=7 * GiB,
+    )
+    assert vp_tower.known_weight_peak == 11 * GiB

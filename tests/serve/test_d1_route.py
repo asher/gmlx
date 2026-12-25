@@ -18,7 +18,7 @@ import pytest
 
 pytest.importorskip("gmlx._vendor.mlx_vlm")
 
-import gmlx.serve.mem_preflight as mem_preflight  # noqa: E402
+import gmlx.memory.policy as mem_preflight  # noqa: E402
 from gmlx.serve import job_route  # noqa: E402
 from gmlx.serve.patches import systemone as route  # noqa: E402
 from gmlx.systemone import d1  # noqa: E402

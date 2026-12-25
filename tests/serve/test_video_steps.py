@@ -479,19 +479,31 @@ def test_an_av_step_on_latents_that_are_no_clip_is_refused(host, change,
     assert e.value.status == 400 and match in str(e.value.body["error"])
 
 
-def test_a_step_that_does_not_fit_beside_the_models_is_refused(host):
+def test_a_step_that_does_not_fit_beside_the_models_is_refused(
+        host, caplog, monkeypatch):
+    import dataclasses
+
     video, audio, feats = _clip()
     c = _client()
     row = {"cond": c.put(feats)}
     host.budget_bytes = 1 << 20
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
+        c.av_step("h3", None, video, audio, 600.0, row, shifts=SHIFTS,
+                  audio_scale=SCALE)
+    assert "does not fit in memory" in caplog.text
+    monkeypatch.setattr(host.served, "plan", dataclasses.replace(
+        host.served.plan, dit_bytes=2 << 20))
     with pytest.raises(StepsClientError) as e:
         c.av_step("h3", None, video, audio, 600.0, row, shifts=SHIFTS,
                   audio_scale=SCALE)
     assert e.value.status == 400
     assert "does not fit in memory" in e.value.body["error"]
     host.budget_bytes = 64 << 30
-    c.av_step("h3", None, video, audio, 600.0, row, shifts=SHIFTS,
-              audio_scale=SCALE)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
+        c.av_step("h3", None, video, audio, 600.0, row, shifts=SHIFTS,
+                  audio_scale=SCALE)
+    assert "does not fit in memory" not in caplog.text
 
 
 def _plain_need(served, text: int = 6) -> int:
@@ -601,10 +613,10 @@ def test_a_step_refuses_an_int8_it_cannot_run_naming_it(
 
 
 def test_an_int8_step_on_an_entry_at_off_is_priced_at_int8(request,
-                                                          monkeypatch):
+                                                          monkeypatch, caplog):
     """The int8 step books 14,784 bytes a packed row past the dense step
     (``VideoPeaks.int8_attention``). Half that past the dense step's need,
-    the dense step runs and the int8 step is refused."""
+    the dense step runs without a warning and the int8 step warns and runs."""
     from gmlx.video import memfit
 
     calls = _int8_calls(monkeypatch)
@@ -619,22 +631,21 @@ def test_an_int8_step_on_an_entry_at_off_is_priced_at_int8(request,
     c = _client()
     row = {"cond": c.put(feats)}
     kw = dict(shifts=SHIFTS, audio_scale=SCALE)
-    c.av_step("h3", None, video, audio, 600.0, row, **kw)
-    with pytest.raises(StepsClientError) as e:
-        c.av_step("h3", None, video, audio, 600.0, row, int8="attention",
-                  **kw)
-    assert e.value.status == 400
-    assert "does not fit in memory" in e.value.body["error"]
-    assert calls == []
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
+        c.av_step("h3", None, video, audio, 600.0, row, **kw)
+        assert "does not fit in memory" not in caplog.text
+        c.av_step("h3", None, video, audio, 600.0, row, int8="attention", **kw)
+    assert "does not fit in memory" in caplog.text
+    assert calls != []
 
 
 @pytest.mark.parametrize("held", ["uploads", "pairs", "table"])
 def test_a_step_counts_what_the_server_holds_and_runs_beside_the_dit(
-        tmp_path, request, held):
-    """A step fits by the entry's plan, and then not: beside the LoRA
-    matrices the pack uploads before its table, beside the pairs of a
-    ComfyUI LoRA's table past what the plan prices for the entry's own
-    LoRA, or under such a table on an entry with no LoRA of its own,
+        tmp_path, request, held, caplog):
+    """A step fits by the entry's plan, and then warns on estimate: beside
+    the LoRA matrices the pack uploads before its table, beside the pairs
+    of a ComfyUI LoRA's table past what the plan prices for the entry's
+    own LoRA, or under such a table on an entry with no LoRA of its own,
     whose step then runs a LoRA."""
     import dataclasses
 
@@ -654,7 +665,9 @@ def test_a_step_counts_what_the_server_holds_and_runs_beside_the_dit(
     kw = dict(shifts=SHIFTS, audio_scale=SCALE)
     margin = {"uploads": 64 << 20, "pairs": 8 << 10, "table": 100 << 20}[held]
     host.budget_bytes = _plain_need(served) + margin
-    c.av_step("h3", None, video, audio, 600.0, row, **kw)
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
+        c.av_step("h3", None, video, audio, 600.0, row, **kw)
+    assert "does not fit in memory" not in caplog.text
     table = None
     if held == "uploads":
         c.put(np.ones((8192, 3072), np.float32), kind="adapters")
@@ -665,11 +678,11 @@ def test_a_step_counts_what_the_server_holds_and_runs_beside_the_dit(
         steps.STATE.tables_of("h3", pipe)[table] = _on_worker(
             pipeline.adapter_table, pipe, [(str(path), 1.0)])
         assert held == "table" or pipe.adapters.bytes > 2 * margin
-    with pytest.raises(StepsClientError) as e:
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
         c.av_step("h3", None, video, audio, 600.0, row, patch_table=table,
                   **kw)
-    assert e.value.status == 400
-    assert "does not fit in memory" in e.value.body["error"]
+    assert "does not fit in memory" in caplog.text
 
 
 def _lora_file(tmp_path, seed: int = 5, name: str = "lora.safetensors"):
@@ -829,10 +842,10 @@ def test_an_av_steps_forward_evaluates_on_its_rows_with_its_checks(
                       (1, text, TINY["hidden_size"])]
 
 
-def test_a_runs_first_step_counts_the_clips_decodes(host):
-    """A clip whose decodes do not fit beside the models loaded stops at
-    its run's first step, not after its last. The steps after it count
-    the step alone, as each decode is counted when it runs."""
+def test_a_runs_first_step_counts_the_clips_decodes(host, caplog):
+    """A clip whose decodes are estimated over budget warns at its run's
+    first step, not after its last. The steps after it count the step
+    alone, as each decode is counted when it runs."""
     video, audio, feats = _clip()
     c = _client()
     row = {"cond": c.put(feats)}
@@ -846,16 +859,21 @@ def test_a_runs_first_step_counts_the_clips_decodes(host):
     adapters, caches = vs.held_bytes(served)
     host.budget_bytes = adapters + caches + decodes - 1
     run = c.begin("h3")
-    with pytest.raises(StepsClientError) as e:
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
         c.av_step("h3", run, video, audio, 600.0, row, **kw)
-    assert e.value.status == 400 and e.value.body["error"] == (
-        "a clip of 64x64 at 5 frames does not fit in memory beside the "
-        "models now loaded")
-    host.budget_bytes += 1
-    c.av_step("h3", run, video, audio, 600.0, row, **kw)
+    assert ("a clip of 64x64 at 5 frames does not fit in memory beside the "
+            "models now loaded") in caplog.text
+    run2 = c.begin("h3")
     adapters, caches = vs.held_bytes(served)
-    host.budget_bytes = adapters + caches + step
-    c.av_step("h3", run, video, audio, 600.0, row, **kw)
+    host.budget_bytes = adapters + caches + decodes
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
+        c.av_step("h3", run2, video, audio, 600.0, row, **kw)
+        assert "does not fit in memory" not in caplog.text
+        adapters, caches = vs.held_bytes(served)
+        host.budget_bytes = adapters + caches + step
+        c.av_step("h3", run2, video, audio, 600.0, row, **kw)
+    assert "does not fit in memory" not in caplog.text
 
 
 def _anchor_parts(seed=4):
@@ -1029,9 +1047,9 @@ def test_a_fasth3_step_refuses_anchors_and_vision_spans(host, monkeypatch,
         f"{n}; run it without keyframes, guides or audio anchors")
 
 
-def test_a_step_with_anchors_counts_their_rows(host):
+def test_a_step_with_anchors_counts_their_rows(host, caplog):
     """The anchors' rows join the packed sequence the step is priced at:
-    a budget that fits the clip's step alone refuses it with anchors."""
+    a budget that fits the clip's step alone warns with anchors."""
     video, audio, feats = _clip()
     c = _client()
     row = {"cond": c.put(feats)}
@@ -1049,14 +1067,17 @@ def test_a_step_with_anchors_counts_their_rows(host):
     c.av_step("h3", None, video, audio, 600.0, row, **kw)
     adapters, caches = vs.held_bytes(served)
     host.budget_bytes = adapters + caches + need(rows) - 1
-    c.av_step("h3", None, video, audio, 600.0, row, **kw)
-    with pytest.raises(StepsClientError) as e:
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
+        c.av_step("h3", None, video, audio, 600.0, row, **kw)
+        assert "does not fit in memory" not in caplog.text
         c.av_step("h3", None, video, audio, 600.0, row, anchors=sent, **kw)
-    assert e.value.status == 400 and e.value.body["error"] == (
-        "a step of 64x64 at 5 frames does not fit in memory beside the "
-        "models now loaded")
+    assert ("a step of 64x64 at 5 frames does not fit in memory beside the "
+            "models now loaded") in caplog.text
     host.budget_bytes += 1
-    c.av_step("h3", None, video, audio, 600.0, row, anchors=sent, **kw)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
+        c.av_step("h3", None, video, audio, 600.0, row, anchors=sent, **kw)
+    assert "does not fit in memory" not in caplog.text
 
 
 @pytest.mark.parametrize("ask, want", [
@@ -1161,10 +1182,10 @@ def test_an_encode_with_keyframes_reads_them_through_the_entrys_mmproj(
 
 
 def test_an_encode_with_keyframes_counts_their_rows_and_the_tower(
-        monkeypatch, request):
+        monkeypatch, request, caplog):
     """The encode of a prompt with keyframes is priced at the prompt's
     rows with their vision blocks through the tower, as the video command
-    prices it."""
+    prices it. Activation overrun warns; known weights over budget refuse."""
     import dataclasses
 
     from gmlx.video import memfit
@@ -1188,14 +1209,21 @@ def test_an_encode_with_keyframes_counts_their_rows_and_the_tower(
     host.budget_bytes = caches + need - 1
     images = [np.zeros((64, 64, 3), np.uint8)]
     c = _client()
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
+        c.encode("h3", "a fox", images=images)
+    assert (f"the encode of {rows} text rows with 1 keyframe does not fit in "
+            "memory beside the models now loaded; try a shorter prompt or a "
+            "smaller size, or one keyframe") in caplog.text
+    _adapters, caches = vs.held_bytes(served)
+    host.budget_bytes = caches + need
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
+        c.encode("h3", "a fox", images=images)
+    assert "does not fit in memory" not in caplog.text
+    host.budget_bytes = (16 << 20) - 1
     with pytest.raises(StepsClientError) as e:
         c.encode("h3", "a fox", images=images)
-    assert e.value.status == 400 and e.value.body["error"] == (
-        f"the encode of {rows} text rows with 1 keyframe does not fit in "
-        "memory beside the models now loaded; try a shorter prompt or a "
-        "smaller size, or one keyframe")
-    host.budget_bytes += 1
-    c.encode("h3", "a fox", images=images)
+    assert e.value.status == 400 and "does not fit in memory" in e.value.body["error"]
 
 
 def test_an_encode_loads_the_encoder_without_the_dit_or_any_lora(
@@ -1262,11 +1290,11 @@ def test_an_encode_loads_the_encoder_without_the_dit_or_any_lora(
 
 
 def test_the_encode_refuses_a_prompt_whose_rows_do_not_fit(
-        tmp_path, monkeypatch, request):
+        tmp_path, monkeypatch, request, caplog):
     """The encode prices a prompt by its rows, by the encoder's tokenizer
     from its header as the video command prices it, beside the caches the
-    server holds. A short prompt encodes, a long one is refused with the
-    command's hint, and a tensor uploaded since counts."""
+    server holds. A short prompt encodes without a warning, a long one
+    warns with the command's hint, and a tensor uploaded since counts."""
     from test_video_encoder import _gguf
 
     pipe, weights = _own_pipe()
@@ -1285,16 +1313,17 @@ def test_the_encode_refuses_a_prompt_whose_rows_do_not_fit(
     c = _client()
     _adapters, caches = vs.held_bytes(served)
     host.budget_bytes = caches + encode_need(short) + (4 << 20)
-    c.encode("h3", short)
-    with pytest.raises(StepsClientError) as e:
-        c.encode("h3", long)
-    assert e.value.status == 400 and e.value.body["error"] == (
-        f"the encode of {rows} text rows does not fit in memory beside the "
-        "models now loaded; try a shorter prompt")
-    c.put(np.zeros((1, 2 << 20), np.float32))
-    with pytest.raises(StepsClientError) as e:
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
         c.encode("h3", short)
-    assert e.value.status == 400
+        assert "does not fit in memory" not in caplog.text
+        c.encode("h3", long)
+    assert (f"the encode of {rows} text rows does not fit in memory beside the "
+            "models now loaded; try a shorter prompt") in caplog.text
+    c.put(np.zeros((1, 2 << 20), np.float32))
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
+        c.encode("h3", short)
+    assert "does not fit in memory" in caplog.text
 
 
 def _table_body(c, adapter: dict, alphas: bool = True) -> dict:
@@ -2173,11 +2202,14 @@ def _latents(route: str):
 
 
 @pytest.mark.parametrize("route", ["video", "audio"])
-def test_a_decode_that_does_not_fit_beside_the_models_is_refused(host, vaes,
-                                                                 route):
+def test_a_decode_that_does_not_fit_beside_the_models_is_refused(
+        host, vaes, route, caplog, monkeypatch):
     """A clip's decode loads its VAE beside the DiT, which stays. Each is
     priced at the latents it was sent, a clip other than the entry's
-    default: the audio decode at their length, not the entry's."""
+    default: the audio decode at their length, not the entry's. Activation
+    overrun warns; known VAE weights over budget refuse."""
+    import dataclasses
+
     served = host.served
     served.spec.vae = vaes["vae"]
     served.spec.audio_vae = vaes["audio_vae"]
@@ -2193,12 +2225,21 @@ def test_a_decode_that_does_not_fit_beside_the_models_is_refused(host, vaes,
     work = vs.plan_clip(served.plan, text=1, budget=1, **clip).phases[phase]
     adapters, caches = vs.held_bytes(served)
     host.budget_bytes = adapters + caches + work - 1
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
+        c.container(f"vae/{route}/decode", {"latents": lat}, {"model": "h3"})
+    assert "does not fit in memory" in caplog.text
+    host.budget_bytes += 1
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
+        c.container(f"vae/{route}/decode", {"latents": lat}, {"model": "h3"})
+    assert "does not fit in memory" not in caplog.text
+    weight_field = "vae_bytes" if route == "video" else "audio_vae_bytes"
+    monkeypatch.setattr(served, "plan", dataclasses.replace(
+        served.plan, **{weight_field: host.budget_bytes + 1}))
     with pytest.raises(StepsClientError) as e:
         c.container(f"vae/{route}/decode", {"latents": lat}, {"model": "h3"})
     assert e.value.status == 400
     assert "does not fit in memory" in e.value.body["error"]
-    host.budget_bytes += 1
-    c.container(f"vae/{route}/decode", {"latents": lat}, {"model": "h3"})
 
 
 def test_the_audio_decode_gives_comfyuis_waveform_layout(host, vaes):
@@ -2269,10 +2310,13 @@ def test_the_vae_encodes_are_the_vaes_on_comfyuis_layouts(host, vaes, route,
 @pytest.mark.parametrize("route, n", [("video", 22), ("video", 1),
                                       ("audio", 0)])
 def test_a_vae_encode_that_does_not_fit_beside_the_models_is_refused(
-        host, vaes, route, n):
+        host, vaes, route, n, caplog, monkeypatch):
     """An anchor's encode loads its VAE beside the DiT, which stays, and
     is priced as the video command prices the anchors of a run: a guide
-    clip or a keyframe at its frames and size, a sound at its latents."""
+    clip or a keyframe at its frames and size, a sound at its latents.
+    Activation overrun warns; known VAE weights over budget refuse."""
+    import dataclasses
+
     served = host.served
     served.spec.vae = vaes["vae"]
     served.spec.audio_vae = vaes["audio_vae"]
@@ -2291,9 +2335,8 @@ def test_a_vae_encode_that_does_not_fit_beside_the_models_is_refused(
                         ).phases["anchors"]
     adapters, caches = vs.held_bytes(served)
     host.budget_bytes = adapters + caches + work + wire_bytes - 1
-    with pytest.raises(StepsClientError) as e:
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
         c.container(f"vae/{route}/encode", sent, {"model": "h3"})
-    assert e.value.status == 400
     if route == "video":
         need = (work + wire_bytes) / (1 << 30)
         free = (work + wire_bytes - 1) / (1 << 30)
@@ -2304,14 +2347,22 @@ def test_a_vae_encode_that_does_not_fit_beside_the_models_is_refused(
                 "a guide clip of 22 frames of 32x32 does not fit in memory "
                 "beside the models now loaded: its window of 22 frames, "
                 f"{cost}; no window fits")
-        assert e.value.body == {"error": f"a video encode of {told}",
-                                "window": 0}
+        assert f"a video encode of {told}" in caplog.text
     else:
-        assert e.value.body["error"] == (
-            "an audio encode of 1000 samples does not fit in memory beside "
-            "the models now loaded")
+        assert ("an audio encode of 1000 samples does not fit in memory beside "
+                "the models now loaded") in caplog.text
     host.budget_bytes += 1
-    c.container(f"vae/{route}/encode", sent, {"model": "h3"})
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="gmlx.serve.patches.image_steps"):
+        c.container(f"vae/{route}/encode", sent, {"model": "h3"})
+    assert "does not fit in memory" not in caplog.text
+    weight_field = "vae_bytes" if route == "video" else "audio_vae_bytes"
+    monkeypatch.setattr(served, "plan", dataclasses.replace(
+        served.plan, **{weight_field: host.budget_bytes + 1}))
+    with pytest.raises(StepsClientError) as e:
+        c.container(f"vae/{route}/encode", sent, {"model": "h3"})
+    assert e.value.status == 400
+    assert "does not fit in memory" in e.value.body["error"]
 
 
 @pytest.mark.parametrize("route, sent, model, want", [

@@ -662,19 +662,17 @@ def test_each_lever_has_a_budget_that_forces_it(pipe):
     kept = api.plan_request(pipe, budget=free.peak - 1, keep_encoder=True,
                             **kw)
     assert kept.levers == (rows, tiles) and not kept.release_encoder
-    # One byte under the last plan nothing is left, and the refusal names
-    # every term in GiB.
-    with pytest.raises(memfit.ImageMemoryError) as e:
-        api.plan_request(pipe, budget=tiled.peak - 1, **kw)
-    msg, plan = str(e.value), e.value.plan
+    # One byte under the last plan: known weights fit, so plan_request warns
+    # and returns the plan with fits=False instead of refusing on an estimate.
+    plan = api.plan_request(pipe, budget=tiled.peak - 1, **kw)
     assert plan.levers == (rows, release, tiles) and not plan.fits
-    for name, value in plan.terms.items():
-        assert (f"{name} {value / G:.2f} GiB" in msg) == bool(value), name
     for name in ("dit", "encoder", "mmproj", "vae", "step_peak",
                  "decode_peak", "encode_peak"):
         assert plan.terms[name] > 0, name
-    assert f"budget of {(tiled.peak - 1) / G:.2f} GiB" in msg
-    assert "The largest term is decode_peak; try a lower resolution" in msg
+    # Known weights over budget still refuse with ImageMemoryError.
+    with pytest.raises(memfit.ImageMemoryError) as e:
+        api.plan_request(pipe, budget=plan.known_weight_peak - 1, **kw)
+    assert not e.value.plan.fits
 
 
 def test_sample_runs_one_row_at_a_time_where_the_plan_says_so(pipe,

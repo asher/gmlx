@@ -43,7 +43,6 @@ def fake_mlx(monkeypatch):
         monkeypatch.setattr(mx, "get_cache_memory", lambda: 4 * GiB)
         monkeypatch.setattr(ceiling, "wired_cap_bytes", lambda *a, **k: CAP)
         monkeypatch.setattr(ceiling, "working_set_bytes", lambda: 120 * GiB)
-        monkeypatch.setattr(ceiling, "margin", lambda *a, **k: 0.0)
         monkeypatch.setattr(ceiling, "outside_wired_bytes", lambda: 0.0)
         with limits._HOLD_LOCK:
             limits._PINNED = False
@@ -389,8 +388,7 @@ def test_bottom_of_chain_trace_parity_across_entry_points(fake_mlx, monkeypatch)
     """Verify actual bottom-of-chain MLX calls across serve, kld, image, and mtp."""
     from gmlx.commands import kld
     from gmlx.image.memfit import bounded_cache
-    from gmlx.serve import governor
-    from gmlx.serve.memory import apply_cache_limit, cache_release_gate
+    from gmlx.memory import apply_cache_limit, cache_release_gate
     from gmlx.spec import mtp_load
 
     held, trace = fake_mlx()
@@ -401,18 +399,16 @@ def test_bottom_of_chain_trace_parity_across_entry_points(fake_mlx, monkeypatch)
     apply_cache_limit(types.SimpleNamespace(cache_limit_gb=5, models={}))
     assert held["cache"] == 5 * GiB
 
-    # 2. Governor throttle arm -> image bounded_cache -> cache_release_gate -> disarm.
-    gen = types.SimpleNamespace()
-    st = governor._state(gen)
-    governor._arm_throttle(gen, st, 120 * GiB, 0.0)
+    # 2. Step a cache hold -> image bounded_cache -> cache_release_gate -> release.
+    limits.hold_cache_limit("reclaim_step_a", 2 * GB, how="lower", holder="step_a")
     assert held["cache"] == 2 * GB
     with bounded_cache(1 * GiB):
         assert held["cache"] == 1 * GiB
     assert held["cache"] == 2 * GB
     with cache_release_gate():
-        # get_cache_memory is 4 GiB > throttle 2 GB, so min stays 2 GB.
+        # get_cache_memory is 4 GiB > step_a 2 GB, so min stays 2 GB.
         assert held["cache"] == 2 * GB
-    governor._disarm_throttle(gen, st)
+    limits.release_cache_limit("reclaim_step_a")
     assert held["cache"] == 5 * GiB
     assert held["memory"] == MLX_MEMORY
 

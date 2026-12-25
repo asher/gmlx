@@ -233,7 +233,10 @@ def main() -> int:
         check("all models resident after warm-up", set(ids) <= set(res), str(sorted(res)))
         check("resident in_flight all 0 at idle", all(e.get("in_flight") == 0 for e in res.values()),
               str({k: v.get("in_flight") for k, v in res.items()}))
-        base_red = (s.get("governor", {}).get("red_failures") or 0)
+        base_red = (
+            (s.get("memory") or {}).get("reclaim", {}).get("solo_failures_total")
+            or 0
+        )
         base_rej = s.get("queue", {}).get("rejections") or 0
         st, hdr, raw = get_raw(f"{base}/health?ready=1")
         check("ready=1 -> 200 after warm-up", st == 200, raw)
@@ -318,8 +321,13 @@ def main() -> int:
               json.dumps(spec_rows[-1]["speculative"] if spec_rows else None))
         bands = [s.get("governor", {}).get("band") for s in samples]
         check("governor band never red", "red" not in bands, str(sorted(set(map(str, bands)))))
-        red = samples[-1].get("governor", {}).get("red_failures") or 0
-        check("no shed (red_failures flat)", red == base_red, f"{base_red} -> {red}")
+        red = (
+            (samples[-1].get("memory") or {})
+            .get("reclaim", {})
+            .get("solo_failures_total")
+            or 0
+        )
+        check("no shed (solo_failures_total flat)", red == base_red, f"{base_red} -> {red}")
         not_ready = [x for x in ready if x[1] == 503]
         check("ready=1 -> 503 with reason + Retry-After under load",
               bool(not_ready) and all(x[2] in ("busy", "queue", "pressure") and x[3] for x in not_ready),

@@ -21,7 +21,7 @@ from gmlx.cluster.host import SegmentSpec
 from gmlx.cluster.protocol import Op
 from gmlx.cluster.segment import Segment
 from gmlx.gen import prefill_decay as pd
-from gmlx.serve import capacity
+from gmlx.memory import policy as capacity
 from gmlx.serve import residency_pool
 from gmlx.serve.residency import SEGMENT_KIND, SegmentNoRoom
 from test_residency import GB, acquire, make_pool, resident
@@ -681,7 +681,7 @@ def test_a_load_reads_the_peer_snapshot_it_took_as_free_wherever_it_lands(
     clear."""
     import time
 
-    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.memory.policy import LoadDeferred
     from gmlx.serve.residency_segment import _OWNER, _Take
 
     _, pool, _ = make_pool(64, {"/m.gguf": 1})

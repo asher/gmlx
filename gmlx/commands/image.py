@@ -798,7 +798,7 @@ def _chat_pictures(model, processor, req, kwargs) -> str:
     text_tok = getattr(processor, "tokenizer", processor)
     why = unfit_request(model, text_tok, rendered, 0, req.max_tokens, None)
     if why:
-        raise _Usage(f"the upsampler: {why}")
+        print(f"warning: the upsampler: {why}", file=sys.stderr)
     budget = {}
     if req.thinking_budget is not None:
         # mlx-vlm's criteria closes the thinking, on the template's

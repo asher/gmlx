@@ -1,20 +1,11 @@
 """Startup fit check for ``gmlx image``.
 
 The memory plan of the request, from the headers of the DiT, the text
-encoder and the VAE, before any weights load, with what the load holds
-beside them. A request that cannot fit
-with every lever applied is refused with the plan's terms, instead of
-failing after a load of several GB. The last lever is the staged load,
-which the command follows when the plan takes it.
-GMLX_TOOL_PREFLIGHT=0 skips the check.
+encoder and the VAE, before any weights load. Known weights that exceed the
+GPU limit are refused unless GMLX_OVERCOMMIT=1; when known weights fit, all
+memory levers are applied and any estimated activation overage warns.
 """
 from __future__ import annotations
-
-import os
-
-
-def enabled() -> bool:
-    return os.environ.get("GMLX_TOOL_PREFLIGHT", "1") != "0"
 
 
 def identify_dit(path: str, variant: str | None = None):
@@ -156,13 +147,12 @@ def check(dit: str, encoder: str | None, vae: str | None, *, height: int,
     not price the prompt, the rows are the family's most. ``int8`` is the
     DiT's int8 setting.
     Raises ``ImageMemoryError`` when the request cannot fit."""
-    if not enabled():
-        return None
     from gmlx.image import memfit
     from gmlx.image.api import _header_bytes, _int8_bytes, sampler_defaults
     from gmlx.image.dtypes import image_activation
     from gmlx.image.int8 import int8_parts
     from gmlx.image.text_encoder import _header_view
+    from gmlx.memory.policy import check_image_fit
 
     ident = identify_dit(dit, variant=variant)
     fam = ident.family.name
@@ -177,16 +167,21 @@ def check(dit: str, encoder: str | None, vae: str | None, *, height: int,
     cast = max(dit_transient(dit, act.dit), int8_transient(dit, int8))
     sizes = [(int(h), int(w)) for h, w in refs]
     attention, linears = int8_parts(int8)
-    return memfit.plan_memory(
-        _header_bytes(dit, "dit") + _int8_bytes(dit, int8),
-        _header_bytes(encoder, "encoder"),
-        _header_bytes(vae, "vae"), tower,
-        adapters=adapters, family=fam, height=height, width=width, cfg=cfg,
-        dtype=act.dit, vae_dtype=act.vae, init_image=init_image,
-        ref_sizes=sizes, **prompt_terms(ident.family, prompts, sizes),
-        load_peak=max(load_transient(encoder, vae, mmproj), cast),
-        # Each part alone, for the staged order.
-        load_parts=(load_transient(encoder, None, mmproj),
-                    max(load_transient(None, vae, None), cast)),
-        attention=attention, linears=linears,
-        encoder_owned=not keep_encoder)
+    try:
+        return memfit.plan_memory(
+            _header_bytes(dit, "dit") + _int8_bytes(dit, int8),
+            _header_bytes(encoder, "encoder"),
+            _header_bytes(vae, "vae"), tower,
+            adapters=adapters, family=fam, height=height, width=width, cfg=cfg,
+            dtype=act.dit, vae_dtype=act.vae, init_image=init_image,
+            ref_sizes=sizes, **prompt_terms(ident.family, prompts, sizes),
+            load_peak=max(load_transient(encoder, vae, mmproj), cast),
+            # Each part alone, for the staged order.
+            load_parts=(load_transient(encoder, None, mmproj),
+                        max(load_transient(None, vae, None), cast)),
+            attention=attention, linears=linears,
+            encoder_owned=not keep_encoder)
+    except memfit.ImageMemoryError as e:
+        if e.plan is None:
+            raise
+        return check_image_fit(e.plan, e)

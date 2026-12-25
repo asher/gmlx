@@ -493,7 +493,13 @@ optimizer state, any cached output head copy, rollout KV cache (zero in
 offline `--dpo-data` mode), training activations, and MLX's buffer cache
 (capped by `--cache-limit-gb`).
 
-If preflight refuses to start, try these knobs in order:
+When known weights (base model plus LoRA and AdamW optimizer state) exceed
+the working budget, preflight refuses to start unless `GMLX_OVERCOMMIT=1` or
+`--force` is set. When known weights fit and only estimated rollout KV or
+training activations exceed the budget, preflight logs a warning and
+proceeds with runtime cache reclaim before each stage.
+
+If preflight warns or refuses to start, try these knobs in order:
 
 1. On rollout runs (RLVR and online DPO/SimPO), lower
    `--rollout-batch-size` or pass `--kv-bits 8`. Offline `--dpo-data` has

@@ -5,6 +5,7 @@ module-level seam, monkeypatched per test; the end-to-end tests use a tmp
 config and a minted GGUF."""
 from __future__ import annotations
 
+from gmlx.memory import ceiling as _mc
 import json
 import os
 
@@ -826,8 +827,7 @@ def _mint_moe(path):
 
 def _ws(monkeypatch, n_bytes):
     """Pin the working set: the CPU default device (CI) has none to read."""
-    import gmlx.serve.capacity as cap
-    monkeypatch.setattr(cap, "working_set_bytes", lambda: n_bytes)
+    monkeypatch.setattr(_mc, "working_set_bytes", lambda: n_bytes)
 
 
 def test_memory_row_reports_streaming_plan(tmp_path, monkeypatch, capsys):

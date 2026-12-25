@@ -24,7 +24,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 from gmlx.config import ImageServerCfg, ResolvedModel, build_config  # noqa: E402
 from gmlx.image import api  # noqa: E402
 from gmlx.serve import bridge_vlm as serving  # noqa: E402
-from gmlx.serve import capacity, residency  # noqa: E402
+from gmlx.memory import ceiling as capacity  # noqa: E402
+from gmlx.serve import residency  # noqa: E402
 from gmlx.serve import image_service as svc  # noqa: E402
 from gmlx.serve import image_steps as steps  # noqa: E402
 from gmlx.serve.patches import images  # noqa: E402
@@ -916,26 +917,31 @@ def test_the_request_budget_counts_each_byte_once_and_fits_exactly(
     req = svc.parse_request("generations", {"prompt": "x",
                                             "size": "256x256"})
     peaks = []
+    known = []
     real = memfit.plan_memory
 
     def spy(**kw):
         got = real(**kw)
         peaks.append(got.peak)
+        known.append(got.known_weight_peak)
         return got
 
     monkeypatch.setattr(memfit, "plan_memory", spy)
     monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 10**15)
     svc.fit_check(req, served, (256, 256), images._budget(hold))
     peak = peaks[-1]
-    for total, fits in ((beside + peak, True), (beside + peak - 1, False)):
+    kw_peak = known[-1]
+    # Estimated peak boundary: warns and proceeds when known weights fit.
+    for total in (beside + peak, beside + peak - 1):
         monkeypatch.setattr(capacity, "working_budget_bytes",
                             lambda total=total: total)
         assert images._budget(hold) == total - beside
-        if fits:
-            svc.fit_check(req, served, (256, 256), total - beside)
-        else:
-            with pytest.raises(svc.ImageRequestError):
-                svc.fit_check(req, served, (256, 256), total - beside)
+        svc.fit_check(req, served, (256, 256), total - beside)
+    # Known weights over budget: still refused with ImageRequestError.
+    monkeypatch.setattr(capacity, "working_budget_bytes",
+                        lambda: beside + kw_peak - 1)
+    with pytest.raises(svc.ImageRequestError):
+        svc.fit_check(req, served, (256, 256), kw_peak - 1)
     # With GMLX_OVERCOMMIT set a request plans on no budget.
     monkeypatch.setattr(capacity, "overcommit", lambda: True)
     assert images._budget(hold) is None

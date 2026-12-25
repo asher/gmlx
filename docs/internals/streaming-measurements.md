@@ -31,9 +31,9 @@ They are attention, shared experts, dense layers, routers, norms,
 embeddings and the output head.
 
 The memory [governor](../glossary.md#governor) keeps tracked memory under a
-ceiling, which is the GPU working set that macOS recommends, less 5%. It
-also keeps a reserve of 2 GB or 10% of RAM, whichever is larger, below
-physical RAM. Four things share the ceiling, in this order:
+ceiling: the GPU working set that macOS recommends, or physical RAM less
+[`server.reserve_gb`](../config.md#serverreserve_gb) when configured. Four
+things share the ceiling, in this order:
 
 1. The every-token weights come first.
 2. The KV room comes next. It holds the KV cache for 32768 tokens, or the

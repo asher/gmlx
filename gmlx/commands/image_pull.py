@@ -420,7 +420,7 @@ def _image_plan(plan: Plan, ram: int):
     from gmlx.image import memfit
     from gmlx.image.api import _header_bytes, sampler_defaults
     from gmlx.image.dtypes import ImageDtypeError, image_activation, vae_dtype
-    from gmlx.serve.capacity import ram_budget_bytes
+    from gmlx.memory.ceiling import ram_budget_bytes
 
     from .image_preflight import (dit_transient, load_transient,
                                   quant_cast_bytes)

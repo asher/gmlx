@@ -10,6 +10,7 @@ logits equal the whole model's. CPU only: the link is loopback and the
 GGUF is minted for the test."""
 from __future__ import annotations
 
+from gmlx.memory import policy as _mp
 from gmlx.memory import ceiling as _mem_ceiling
 from gmlx.memory import policy as _mem_policy
 import dataclasses
@@ -416,7 +417,7 @@ def room(monkeypatch):
         # threads in this process and see a gate with room.
         own = not threading.current_thread().name.startswith("gmlx-segment-load")
         if own and state["short"] and not (prep is not None and prep.ready):
-            e = capacity.LoadDeferred("model load deferred: resident models are "
+            e = _mp.LoadDeferred("model load deferred: resident models are "
                                       "pinned or busy. Retry when a slot frees")
             e.short_bytes = 3e9
             raise e
@@ -427,7 +428,7 @@ def room(monkeypatch):
 
 def test_a_dense_model_short_of_room_right_now_defers_as_without_a_cluster(macs, room):
     m = macs
-    with pytest.raises(capacity.LoadDeferred):
+    with pytest.raises(_mp.LoadDeferred):
         m.alpha.acquire(m.path, Spec(cluster=PINNED))
     assert segments(m.beta) == [] and m.alpha.loads == []
     room["short"] = False                  # the room frees, as for the retry
@@ -774,7 +775,7 @@ def test_a_split_whose_share_the_gate_still_defers_streams_as_without_a_cluster(
         prep = building_split.get()
         own = not threading.current_thread().name.startswith("gmlx-segment-load")
         if own and prep is not None and prep.ready:
-            e = capacity.LoadDeferred("model load deferred: resident models are "
+            e = _mp.LoadDeferred("model load deferred: resident models are "
                                       "pinned or busy. Retry when a slot frees")
             e.short_bytes = 3e9
             raise e
@@ -816,7 +817,7 @@ def test_a_retried_load_after_a_fall_back_loads_no_segment_on_the_peer_again(
         if not prep.ready:
             answers.append(prep.splits.answer_load(prep.identity, "tiny.gguf", "0" * 32,
                                                    "beta"))
-        e = capacity.LoadDeferred("model load deferred: resident models are "
+        e = _mp.LoadDeferred("model load deferred: resident models are "
                                   "pinned or busy. Retry when a slot frees")
         e.short_bytes = 3e9
         raise e
@@ -829,7 +830,7 @@ def test_a_retried_load_after_a_fall_back_loads_no_segment_on_the_peer_again(
     now = [1000.0]
     monkeypatch.setattr(m.alpha.splits, "_clock", lambda: now[0])
     for i in range(2):
-        with pytest.raises(capacity.LoadDeferred):
+        with pytest.raises(_mp.LoadDeferred):
             m.alpha.acquire(m.path, Spec())
         assert len(loads) == 1 and segments(m.beta) == []
         assert answers[-1] == ("loads tiny.gguf whole", {}), i
@@ -837,7 +838,7 @@ def test_a_retried_load_after_a_fall_back_loads_no_segment_on_the_peer_again(
     assert "its last split fell back to a whole load" in caplog.text
     assert not m.alpha.splits.building(gguf_identity(m.path))
     now[0] += prepare.FALL_BACK_HOLD_S
-    with pytest.raises(capacity.LoadDeferred):
+    with pytest.raises(_mp.LoadDeferred):
         m.alpha.acquire(m.path, Spec())
     assert len(loads) == 2 and segments(m.beta) == []
 
@@ -863,14 +864,14 @@ def test_a_moe_over_the_budget_whose_share_the_gate_defers_streams_as_without_a_
         prep = building_split.get()
         own = not threading.current_thread().name.startswith("gmlx-segment-load")
         if own and prep is not None and prep.ready:
-            e = capacity.LoadDeferred("model load deferred: resident models are "
+            e = _mp.LoadDeferred("model load deferred: resident models are "
                                       "pinned or busy. Retry when a slot frees")
             e.short_bytes = 3e9
             raise e
 
     monkeypatch.setattr(_mem_policy, "preload_gate", gate)
     if not moe:
-        with pytest.raises(capacity.LoadDeferred):
+        with pytest.raises(_mp.LoadDeferred):
             m.alpha.acquire(m.path, Spec(cluster=PINNED))
         assert streams == []
         return

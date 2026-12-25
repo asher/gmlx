@@ -199,7 +199,7 @@ def _wired_limit_contexts() -> list:
 
 
 def test_e_a_cpu_device_setup_rebinds_the_wired_limit_context():
-    from gmlx.stream.wired_limit import configure_cpu_device
+    from gmlx.memory.limits import configure_cpu_device
 
     _MIRRORS["wired_limit"] = _wired_limit_contexts()
     configure_cpu_device()
@@ -393,17 +393,13 @@ def test_h11_the_next_test_keeps_the_engine_layers_without_flips():
 
 def test_i_a_server_notes_its_cache_limit_and_arms_the_governor(monkeypatch):
     from gmlx.memory import ceiling as mem_ceiling
-    from gmlx.serve import governor, memory
+    from gmlx.memory import policy as governor
 
     monkeypatch.delenv("GMLX_CACHE_LIMIT_GB", raising=False)
     _MIRRORS["noted_cache_limit"] = mem_ceiling._NOTED_CACHE_LIMIT
-    _MIRRORS["throttle_holders"] = list(governor._HOLDERS)
-    memory.apply_cache_limit(SimpleNamespace(cache_limit_gb=3, models={}))
-    st = governor._state(_GEN)
-    governor._arm_throttle(_GEN, st, 64e9, 0.1)
-    assert st.saved_mem_limit is not None
-    assert st.saved_cache_limit is not None
-    assert any(h is st for h in governor._HOLDERS)
+    mem_ceiling.apply_cache_limit(SimpleNamespace(cache_limit_gb=3, models={}))
+    governor._record_pressure("step_a", 1e9)
+    assert governor._PRESSURE_STAGE == "step_a"
     assert mem_ceiling._NOTED_CACHE_LIMIT == 3 * (1 << 30)
 
 
@@ -411,16 +407,9 @@ def test_j_the_next_test_finds_the_governor_unarmed():
     if "noted_cache_limit" not in _MIRRORS:
         pytest.skip("runs after test_i")
     from gmlx.memory import ceiling as mem_ceiling
-    from gmlx.serve import governor
+    from gmlx.memory import policy as governor
 
-    # The MLX limits went back, so a governor that still held the limits
-    # it saved would take its throttle for armed and never arm it again.
-    st = governor._state(_GEN)
-    assert (st.saved_mem_limit, st.saved_cache_limit) == (None, None)
-    assert (st.throttle_mem_limit, st.throttle_cache_limit) == (None, None)
-    # A throttle left among the holders would take every later disarm's
-    # saved limits.
-    assert governor._HOLDERS == _MIRRORS["throttle_holders"]
+    assert governor._PRESSURE_STAGE == "none"
     assert mem_ceiling._NOTED_CACHE_LIMIT == _MIRRORS["noted_cache_limit"]
 
 
@@ -605,7 +594,7 @@ from gmlx.upstream.patching import wrapped_with
 
 
 def test_a_first_test_reads_the_wired_limit():
-    from gmlx.stream import wired_limit
+    from gmlx.memory import limits as wired_limit
 
     assert not wired_limit.wired_limit_raised()
 
