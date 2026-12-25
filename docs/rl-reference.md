@@ -146,10 +146,11 @@ per-item errors.
 ## Multi-turn environments
 
 Use `--env` (in-process Python) or `--env-cmd` (persistent JSONL worker)
-to train RLVR (`dr_grpo`, `grpo`, or `dapo`) over multi-turn episodes
-such as tool use, interactive code testing, or multi-step reasoning with
-feedback. Environment flags are mutually exclusive with `--reward` and
-`--reward-cmd`, and are refused on `dpo` and `simpo`.
+to train RLVR (`dr_grpo`, `grpo`, or `dapo`) or Evolution Strategies
+(`es`) over multi-turn episodes such as tool use, interactive code
+testing, or multi-step reasoning with feedback. Environment flags are
+mutually exclusive with `--reward` and `--reward-cmd`, and are refused
+on `dpo` and `simpo`.
 
 Each episode alternates assistant turns (`loss_mask = 1`, including turn
 stop tokens) and appended environment observations (`loss_mask = 0`).
@@ -334,6 +335,7 @@ crashes, timeouts, and malformed responses always abort cleanly.
 | `dapo` | Per-token average across all kept completions in the step batch. | On |
 | `dpo` | Reference-anchored preference loss (`--dpo-beta`, default `0.1`). | Unused |
 | `simpo` | Reference-free length-normalized preference loss (`--dpo-beta`, default `2.0`, `--simpo-gamma`, default `0.5`). | Unused |
+| `es` | Forward-only opposite-sign (`+noise` and `-noise`) Evolution Strategies over `--es-pop / 2` paired perturbations (`--es-sigma`, default `1e-3`). | Unused |
 
 Start with `dr_grpo` (default), which avoids length bias and noisy
 standard-deviation division on small groups. Choose `grpo` when reward
@@ -347,7 +349,8 @@ Key RLVR and LoRA options:
 - `--overlong`: `mask` (default, drops truncated replies), `soft_penalty`
   (keeps truncated replies with the full `--overlong-max-penalty` and
   ramps a linear penalty over `--overlong-buffer` tokens near the cap,
-  while logged `reward` stays raw), or `keep`.
+  while logged `reward` stays raw on backprop RLVR and reflects
+  overlong-adjusted valid pair means on `es`), or `keep`.
 - `--kl-beta` (default `0.0`): Schulman k3 KL penalty against the frozen
   reference model (`0.0` skips the reference pass, refused on `dpo` and
   `simpo`).
@@ -384,6 +387,69 @@ Key RLVR and LoRA options:
   and [CLI reference](cli.md#gmlx-rl) for all rank, scale, learning rate,
   and schedule defaults.
 
+### Evolution Strategies (`es`)
+
+`--algo es` runs forward-only (zeroth-order) antithetic Randomized
+Gradient Estimation (RGE), estimating weight updates from opposite-sign
+(`+noise` and `-noise`) perturbation pairs without any backward pass or
+optimizer state. It holds an exact float32 master copy of all trainable
+parameters, respects TinyLoRA tie groups (`--tinylora-tie`) so tied
+modules always receive identical perturbations and updates, and clears
+cached LoRA lookup tables and recorded decode graphs on every parameter
+write.
+
+Each step evaluates `K = es_pop / 2` antithetic pairs (`--es-pop` must
+be an even integer of at least `2`, default `8`):
+
+1. For pair `k`, derive a deterministic perturbation seed `seed_k` and a
+   common random number (CRN) rollout seed shared by both arms of the
+   pair (so both arms draw identical sampling randomness, canceling
+   sampling noise).
+2. Sample standard-normal (`N(0, 1)`) float32 noise `eps(seed_k)`,
+   perturb live weights to `theta_f32 + es_sigma * eps(seed_k)`, run
+   single-turn or multi-turn rollouts on the step's `--prompts-per-step`
+   prompts, and score the batch.
+3. Perturb live weights to `theta_f32 - es_sigma * eps(seed_k)` and
+   score the same prompts with the same rollout seed.
+4. Apply symmetric masking across both arms of pair `k`: under
+   `--on-reward-error mask`, `--on-env-error mask`, or `--overlong mask`,
+   any prompt item masked in either `+eps` or `-eps` is dropped from both
+   arms of pair `k`. If no items remain valid in both arms, pair `k` is
+   skipped.
+5. Restore `theta_f32` in a `finally` block so reward errors,
+   environment errors, or Ctrl-C between arms can never leave perturbed
+   weights on the model or in an emergency checkpoint. `should_stop` is
+   checked between arms as well as between steps.
+6. Compute population standard deviation `std` across all valid pair arm
+   means `[r_pos_k, r_neg_k, ...]`. If `std == 0`, skip the update.
+   Otherwise set `A_k = (r_pos_k - r_neg_k) / (2 * std)`, replay each
+   `seed_k` once in float32, and update
+   `theta_f32 += lr_step * mean_k(A_k * eps(seed_k))` with no extra
+   `1 / es_sigma` factor (because rewards are already standardized by
+   `std`, `--learning-rate` directly sets the update step size under the
+   warmup and cosine schedule).
+
+Defaults resolved automatically when `--algo es` is selected:
+
+- `--adapter-type` defaults to `tinylora` (otherwise `lora`).
+- `--group-size` defaults to `1` (otherwise `8`).
+- `--learning-rate` defaults to `1e-2` for `tinylora` and `vera`, `5e-3`
+  for `cvec`, and `1e-3` for `lora`.
+- `--stream-experts` is accepted on MoE models (refused on backprop
+  algorithms, dense models with zero routed expert stacks, and when
+  combined with `--expert-lora`).
+
+Backprop-only options are refused before model load when `--algo es` is
+set: `--kl-beta > 0`, `--mu-steps > 1`, `--micro-batch > 1`,
+`--norm-adv`, `--no-norm-adv`, non-default `--tis-cap`, non-default
+`--clip-low` or `--clip-high`, `--entropy-coef > 0`, explicit
+`--grad-clip`, `--lora-plus-ratio != 1.0`, `--weight-decay > 0`,
+`--dpo-data`, and `--no-grad-checkpoint`. Because ES runs forward passes
+only, it unlocks architectures whose blocks refuse activation
+checkpointing (such as `hy_v4_flash`, `deepseek41`, `inkling2`,
+`nemochonk`, and `kimi-k3`, including `--adapter-type cvec` on
+`kimi-k3`).
+
 ### Expert LoRA
 
 Pass `--expert-lora` to adapt routed MoE expert down-projection stacks
@@ -409,12 +475,12 @@ or `control_vectors:`. `vera` and `tinylora` need higher learning rates
 than LoRA, while `cvec` defaults to a conservative `1e-5` so sensitive
 models do not drift on the first update:
 
-| Type | Default `--rank` | Default `--learning-rate` (RLVR / DPO and SimPO) | Best for |
+| Type | Default `--rank` | Default `--learning-rate` (RLVR / DPO and SimPO / ES) | Best for |
 |---|---|---|---|
-| `lora` (default) | `8` | `3e-5` / `1e-5` | General use. Required for `--init-adapter`, `--expert-lora`, `--rslora`, and `--lora-plus-ratio`. |
-| `vera` | `64` | `1e-2` / `1e-3` | Lower optimizer state at high rank over shared frozen bases (`--vera-d-init`, default `0.1`). |
-| `tinylora` | `2` | `3e-3` / `3e-3` | Ultra-few trainable parameters over frozen top-r SVD (`--tinylora-u`, default `1`), small rank-2 export. |
-| `cvec` | Refused | `1e-5` / `1e-5` | Residual steering vectors (`--cvec-layers`, default `1..n_layer-1`), exported as a tiny control-vector GGUF. |
+| `lora` (default for backprop) | `8` | `3e-5` / `1e-5` / `1e-3` | General use. Required for `--init-adapter`, `--expert-lora`, `--rslora`, and `--lora-plus-ratio`. |
+| `vera` | `64` | `1e-2` / `1e-3` / `1e-2` | Lower optimizer state at high rank over shared frozen bases (`--vera-d-init`, default `0.1`). |
+| `tinylora` (default for `es`) | `2` | `3e-3` / `3e-3` / `1e-2` | Ultra-few trainable parameters over frozen top-r SVD (`--tinylora-u`, default `1`), small rank-2 export, best default for `--algo es`. |
+| `cvec` | Refused | `1e-5` / `1e-5` / `5e-3` | Residual steering vectors (`--cvec-layers`, default `1..n_layer-1`), exported as a tiny control-vector GGUF. |
 
 Three practical notes when picking `vera`, `tinylora`, or `cvec`:
 
@@ -422,13 +488,13 @@ Three practical notes when picking `vera`, `tinylora`, or `cvec`:
   memory during training, but the exported GGUF expands to a standard
   rank-64 LoRA file (roughly 8x larger on disk than rank-8 LoRA unless
   you pass a smaller `--rank`).
-- `tinylora` perturbs the top singular directions of each weight matrix,
-  so check drift with `gmlx kld` and lower `--learning-rate` if KLD
-  climbs.
+- `tinylora` perturbs the top singular directions (principal components
+  of each weight matrix, computed via SVD), so check drift with
+  `gmlx kld` and lower `--learning-rate` if KLD climbs.
 - `cvec` trains one float32 vector per steered layer (block `0` is never
   steered in llama.cpp's format) at fixed steering strength `1.0` (no
-  `--scale` flag) and exports the raw trained vectors without unit-L2
-  normalization. Residual-stream sensitivity varies widely across model
+  `--scale` flag) and exports the raw trained vectors without scaling
+  each vector to length 1 (unit-L2 normalization). Residual-stream sensitivity varies widely across model
   families: Gemma 4 12B and Qwen3.5 models can drift quickly above `1e-5`
   to `1e-4`, while smaller Qwen3 models learn slowly at `1e-5`. Start
   from a short run and check drift with `gmlx kld --control-vector`.
@@ -491,13 +557,20 @@ Before training starts, `gmlx rl` estimates peak whole-machine memory
 across resident base weights, trainable adapter or control-vector and
 optimizer state, any cached output head copy, rollout KV cache (zero in
 offline `--dpo-data` mode), training activations, and MLX's buffer cache
-(capped by `--cache-limit-gb`).
+(capped by `--cache-limit-gb`). Under `--algo es` (forward-only), the
+bf16 head cache and training activation peak are `0`, parameter state is
+priced at `4` bytes per trainable parameter for the float32 master copy
+(plus any frozen VeRA or TinyLoRA auxiliary bases), and when
+`--stream-experts` is set, base weights are priced at the streamed
+every-token plus decode arena footprint rather than the full on-disk
+file size.
 
-When known weights (base model plus LoRA and AdamW optimizer state) exceed
-the working budget, preflight refuses to start unless `GMLX_OVERCOMMIT=1` or
-`--force` is set. When known weights fit and only estimated rollout KV or
-training activations exceed the budget, preflight logs a warning and
-proceeds with runtime cache reclaim before each stage.
+When known weights (base model plus trainable adapter state and, for
+backprop, AdamW optimizer state) exceed the working budget, preflight
+refuses to start unless `GMLX_OVERCOMMIT=1` or `--force` is set. When
+known weights fit and only estimated rollout KV or training activations
+exceed the budget, preflight logs a warning and proceeds with runtime
+cache reclaim before each stage.
 
 If preflight warns or refuses to start, try these knobs in order:
 
@@ -535,22 +608,32 @@ checkpoint files (`last`, `last.old`, `last.tmp`, or `state.json`). Pass
 `--expert-lora`, `--expert-rank`, training prompts or pairs,
 `--reward-cmd`, `--on-reward-error`, `--env-cmd`, `--on-env-error`,
 `--max-turns`, `--max-obs-tokens`, `--max-episode-tokens`, `--steps`,
-`--temperature`, `--dpo-beta`, `--simpo-gamma`, `--hf-source`, and core
-training and optimizer settings). A finished run cannot be extended by
-raising `--steps` on `--resume` (for `--adapter-type lora`, start a new
-run with `--init-adapter` pointing at the exported adapter. `vera`,
-`tinylora`, and `cvec` do not support `--init-adapter`). Eval files,
-`--reward`, `--env`, `--eval-every`, `--save-every`, `--grad-checkpoint`,
-`--chunk`, `--cache-limit-gb`, `--force`, `--strict-gap-guard`,
-`--reward-timeout`, `--env-timeout`, `--adapter-out`, and
-`--export-delta-only` are not fingerprinted.
+`--temperature`, `--dpo-beta`, `--simpo-gamma`, `--es-sigma`,
+`--es-pop`, `--hf-source`, and core training and optimizer settings).
+Under `--algo es`, checkpoints persist exact float32 master weights in
+`trainable.safetensors`, step metrics, and deterministic RNG metadata in
+`state.json`, and skip `optimizer.safetensors`. `--stream-experts` is
+excluded from the fingerprint so an ES checkpoint can resume resident or
+streamed interchangeably. A finished run cannot be extended by raising
+`--steps` on `--resume` (for `--adapter-type lora`, start a new run with
+`--init-adapter` pointing at the exported adapter. `vera`, `tinylora`,
+and `cvec` do not support `--init-adapter`). Eval files, `--reward`,
+`--env`, `--eval-every`, `--save-every`, `--grad-checkpoint`,
+`--stream-experts`, `--chunk`, `--cache-limit-gb`, `--force`,
+`--strict-gap-guard`, `--reward-timeout`, `--env-timeout`,
+`--adapter-out`, and `--export-delta-only` are not fingerprinted.
 
 `--adapter-out` is refused if it matches `--init-adapter` or any base
-model shard (including case-insensitive aliases and symlinks). Pressing
-Ctrl-C once finishes the current step, saves a checkpoint if enabled and
-at least one step finished, exports the adapter, and exits with code
-`130`. If Ctrl-C arrives before step 0 starts (during model load, startup
-checks, or step-0 eval), no checkpoint and no adapter are written.
+model shard (including case-insensitive aliases and symlinks). On
+backprop algorithms, pressing Ctrl-C once finishes the current step,
+saves a checkpoint if enabled and at least one step finished, exports
+the adapter, and exits with code `130`. On `--algo es`, Ctrl-C stops
+between arms rather than finishing the full population step, restores
+the last completed step's unperturbed float32 master weights, writes the
+checkpoint and adapter if at least one step finished, and exits with
+code `130`. If Ctrl-C arrives before step 0 starts (during model load,
+startup checks, or step-0 eval), no checkpoint and no adapter are
+written.
 Pressing Ctrl-C a second time aborts the run. When no `--reward-cmd` or
 `--env-cmd` worker is running, the default signal handler takes over on
 the first press so the second Ctrl-C stops right away. With a worker
@@ -596,15 +679,21 @@ out_path, n_modules = train_rl(
 In the Python API, these `RLConfig` fields default to `None` and resolve
 automatically:
 
+- `adapter_type`: `"tinylora"` for `es`, `"lora"` otherwise.
+- `group_size`: `1` for `es`, `8` otherwise.
+- `grad_clip`: `1.0` for backprop (`None` for `es`, refused if
+  explicitly passed with `algo="es"`).
 - `ckpt_dir`: `None` (no checkpoints unless set).
 - `steps`: `100` for rollouts, `1` epoch offline.
 - `rank`: `8` for `lora` or stacked `init_adapter`, `64` for `vera`, `2`
   for `tinylora`, `None` for `cvec` (refused if set), or inherited from
   in-place `init_adapter`.
 - `dpo_beta`: `0.1` for `dpo`, `2.0` for `simpo`.
-- `learning_rate`: `3e-5` for `lora` RLVR, `1e-5` for `lora` `dpo`/`simpo`,
-  `1e-2` for `vera` RLVR, `1e-3` for `vera` `dpo`/`simpo`, `3e-3` for
-  `tinylora`, and `1e-5` for `cvec`.
+- `learning_rate`: for backprop, `3e-5` for `lora` RLVR, `1e-5` for
+  `lora` `dpo`/`simpo`, `1e-2` for `vera` RLVR, `1e-3` for `vera`
+  `dpo`/`simpo`, `3e-3` for `tinylora`, and `1e-5` for `cvec`. For `es`,
+  `1e-2` for `tinylora` and `vera`, `5e-3` for `cvec`, and `1e-3` for
+  `lora`.
 - `max_turns`: `4` with `env_step_fn` or `env_cmd`, `1` without.
 - `max_episode_tokens`: derived from the longest rendered prompt plus
   turn and observation caps.
@@ -631,20 +720,22 @@ returns `(model, config, tokenizer)`, while `train_rl_model()` takes
 
 ## Limitations
 
-- Base weights must stay resident in memory (no over-RAM expert
-  streaming).
+- Backprop algorithms (`dr_grpo`, `grpo`, `dapo`, `dpo`, `simpo`)
+  require resident base weights. Over-RAM MoE expert streaming
+  (`--stream-experts`) is supported only with `--algo es` on MoE models
+  (no `--stream-cpu`, and dense models are refused).
 - Text-only prompts only (no VLM `--mmproj` image or audio inputs).
   Multi-turn environments (`--env` / `--env-cmd`) support RLVR (`dr_grpo`,
-  `grpo`, `dapo`) only, not `dpo` or `simpo`.
+  `grpo`, `dapo`) and `es`, not `dpo` or `simpo`.
 - Rollouts sample from the full vocabulary at `--temperature` only (no
   `--top-p`, `--top-k`, `--min-p`, or `--thinking-budget`).
 - Group rollouts do not share prompt KV prefixes. Each completion prefills
   its prompt separately, and multi-turn rollouts re-prefill the growing
   episode history on each turn.
 - Routed MoE expert-stack LoRA (`--expert-lora`) adapts gated-MLP MoE
-  expert down-projections (`ffn_down_exps`) only. Expert gate/up
-  projections, dense models, NemoChonk, and Nemotron-H expert blocks are
-  not supported.
+  expert down-projections (`ffn_down_exps`) only, and cannot be combined
+  with `--stream-experts`. Expert gate/up projections, dense models,
+  NemoChonk, and Nemotron-H expert blocks are not supported.
 - Output head weights (`lm_head`, `output.weight`) and tied output
   embeddings cannot be adapted.
 - `--init-adapter` refuses output head LoRA pairs. `token_embd` LoRA
@@ -654,16 +745,20 @@ returns `(model, config, tokenizer)`, while `train_rl_model()` takes
   `--init-adapter`, `--expert-lora`, `--lora-alpha`, `--rslora`, or
   `--lora-plus-ratio`.
 - `--adapter-type cvec` trains only verified text architectures on the
-  control-vector RL allowlist (all
+  control-vector allowlist (for backprop algorithms, all
   [inference control-vector families](capture.md#limitations) except Kimi
-  K3) and refuses LoRA-only flags (`--init-adapter`,
-  `--stack-init-adapter`, `--export-delta-only`, `--rescale-init-scale`,
-  `--expert-lora`, `--expert-rank`, `--rank`, `--lora-alpha`, `--scale`,
-  `--rslora`, `--lora-plus-ratio`, `--num-layers`, `--keys`,
-  `--vera-d-init`, `--tinylora-u`, and `--tinylora-tie`). Block `0`
-  cannot be steered in llama.cpp's format.
+  K3, while `--algo es` unlocks Kimi K3 as well; multi-stream
+  hyper-connection families such as Qwen4, DeepSeek-V4/V4.1, Hy4,
+  Hy4-flash, and NemoChonk remain unsupported for `cvec`) and refuses
+  LoRA-only flags (`--init-adapter`, `--stack-init-adapter`,
+  `--export-delta-only`, `--rescale-init-scale`, `--expert-lora`,
+  `--expert-rank`, `--rank`, `--lora-alpha`, `--scale`, `--rslora`,
+  `--lora-plus-ratio`, `--num-layers`, `--keys`, `--vera-d-init`,
+  `--tinylora-u`, and `--tinylora-tie`). Block `0` cannot be steered in
+  llama.cpp's format.
 - Kimi K3, DeepSeek-V4.1, Inkling 2, Hy4, Hy4-flash, and NemoChonk are
-  refused, even with `--no-grad-checkpoint`.
+  refused on backprop algorithms even with `--no-grad-checkpoint`, and
+  require `--algo es` for RL post-training.
 - LoRA dropout must stay `0.0`.
 - `--kv-bits` uses affine uniform quantization only (`2`, `3`, `4`, `6`,
   or `8` bits, group size 64, head dimension divisible by 64). Invalid

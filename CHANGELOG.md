@@ -38,6 +38,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `gmlx rl` supports multi-turn RLVR environments (`--env`, `--env-cmd`,
   `--max-turns`, `--max-obs-tokens`, `--max-episode-tokens`) with append-only
   observation formatting, masked environment tokens, and multi-turn greedy eval.
+- `gmlx rl --algo es` adds forward-only antithetic Evolution Strategies
+  (`--es-sigma`, `--es-pop`, defaulting to TinyLoRA and `--group-size 1`)
+  and `--stream-experts` for over-RAM MoE RL post-training over single-turn
+  verifiers and multi-turn environments, with resident and streamed
+  checkpoint resume compatibility.
 - Tree-DFlash2 best-first candidate tree verification speeds up NemoChonk
   DFlash 2 drafting on supporting GPUs, including wide residual readout taps
   for Flash-422B drafters.
@@ -100,6 +105,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Fixed loading and expert streaming on 4-D padded `hy_v4_flash` GGUFs.
 - Batched Inkling-2 decode at batch size 1 now matches single-stream decode on
   M5 GPUs.
 - `gmlx capture` now records activations cleanly on Muse Glimmer, NemoChonk,

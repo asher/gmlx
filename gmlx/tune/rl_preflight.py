@@ -88,6 +88,27 @@ class RLMemoryPlan:
     est_peak_bytes: float
     warnings: list[str] = field(default_factory=list)
     exceeds_budget: bool = False
+    forward_only: bool = False
+    stream_experts: bool = False
+
+
+def resolve_base_bytes(
+    model_path: str | None,
+    file_bytes: float,
+    *,
+    stream_experts: bool = False,
+) -> float:
+    """Return base resident bytes for RL preflight.
+
+    When ``stream_experts`` is enabled, delegates to ``_streaming_footprint`` so
+    routed experts and streamable tables (such as engram tables) are priced at
+    their resident every-token plus arena footprint rather than full file size.
+    """
+    if not stream_experts or not model_path:
+        return float(file_bytes)
+    from gmlx.serve.residency_footprint import _streaming_footprint
+
+    return float(_streaming_footprint(model_path, int(file_bytes)))
 
 
 def _config_dict(model: Any) -> tuple[Any, dict[str, Any]]:
@@ -266,11 +287,17 @@ def format_preflight_refusal(
         "fp16" if plan.effective_kv_bits is None else f"{plan.effective_kv_bits}-bit"
     )
     ckpt_label = "on" if plan.grad_checkpoint else "off"
+    base_label = (
+        "base weights (streamed):" if plan.stream_experts else "base weights:       "
+    )
+    param_label = (
+        "ES master (f32):    " if plan.forward_only else "LoRA + AdamW:       "
+    )
     lines = [
         f"RL memory preflight refused: estimated peak {_gib(plan.est_peak_bytes)} "
         f"exceeds working budget {_gib(plan.working_budget)}",
-        f"  base weights:       {_gib(plan.base_bytes)}",
-        f"  LoRA + AdamW:       {_gib(plan.lora_opt_bytes)}",
+        f"  {base_label} {_gib(plan.base_bytes)}",
+        f"  {param_label} {_gib(plan.lora_opt_bytes)}",
         f"  bf16 head cache:    {_gib(plan.head_cache_bytes)}",
         f"  rollout KV ({plan.rollout_batch_size}x{plan.max_total_tokens}, {kv_label}): "
         f"{_gib(plan.rollout_kv_bytes)}",
@@ -287,9 +314,9 @@ def format_preflight_refusal(
         remedies.append("--rollout-batch-size")
     if plan.rollout_batch_size > 0:
         remedies.append("--max-completion-tokens")
-    if plan.micro_batch > 1:
+    if not plan.forward_only and plan.micro_batch > 1:
         remedies.append("--micro-batch 1")
-    if not plan.grad_checkpoint:
+    if not plan.forward_only and not plan.grad_checkpoint:
         remedies.append("--grad-checkpoint")
     if can_suggest_kv_bits and kv_binding:
         remedies.append("--kv-bits 8")

@@ -93,7 +93,8 @@ diverse prose file, and stop as soon as `loss` collapses near zero.
 Pass `--prompts` with `--reward` or `--reward-cmd` and `--group-size` of
 at least `2` (reusing `prompts.jsonl` and `verifier.py` from
 [Reinforcement learning](rl.md)). Multi-turn environments (`--env` and
-`--env-cmd`) are RLVR-only and not supported for online DPO or SimPO:
+`--env-cmd`) support RLVR (`dr_grpo`, `grpo`, `dapo`) and Evolution
+Strategies (`es`), not online DPO or SimPO:
 
 ```sh
 gmlx rl model.gguf --algo dpo --prompts prompts.jsonl \

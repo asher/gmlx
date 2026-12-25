@@ -11,6 +11,7 @@ over rejected ones.
 - [A ten-minute smoke run](#a-ten-minute-smoke-run)
 - [Designing a good reward](#designing-a-good-reward)
 - [Multi-turn RLVR](#multi-turn-rlvr)
+- [Evolution Strategies and over-RAM MoE RL](#evolution-strategies-and-over-ram-moe-rl)
 - [Time and memory](#time-and-memory)
 - [Reading the log and when to stop](#reading-the-log-and-when-to-stop)
 - [Troubleshooting](#troubleshooting)
@@ -43,7 +44,16 @@ Short definitions also live in the [glossary](glossary.md):
 - SFT: supervised fine-tuning, training on target answers directly with
   `gmlx train`.
 - Dr.GRPO, GRPO, and DAPO: group-based RL algorithms that compare several
-  replies to the same prompt and reward the better ones.
+  replies to the same prompt and use backpropagation (gradients computed
+  by a backward pass) to reward the better ones.
+- ES (Evolution Strategies): a forward-only RL algorithm (`--algo es`)
+  that skips the backward pass altogether. Instead of computing
+  gradients, each step tries small random tweaks to the adapter weights
+  in opposite pairs (adding a tweak, then subtracting the exact same
+  tweak) on the same prompts and moves the weights toward the tweaks that
+  scored higher. Because it never stores backward activations, it works
+  with `--stream-experts` on MoE models larger than RAM and on model
+  architectures that backprop RL cannot train.
 - DPO and SimPO: preference algorithms that push chosen replies above
   rejected ones.
 - KL divergence: how far the adapted model's next-token probabilities have
@@ -165,7 +175,8 @@ grade the task. Switch to multi-turn `--env` (in-process Python) or
 `--env-cmd` (persistent JSONL worker) when the model acts across turns
 and reacts to feedback, such as running code tests, calling tools, or
 refining an answer after hints. Multi-turn supports RLVR (`dr_grpo`,
-`grpo`, `dapo`) and is refused on `dpo` and `simpo`.
+`grpo`, `dapo`) and Evolution Strategies (`es`), and is refused on `dpo`
+and `simpo`.
 
 ```sh
 gmlx rl Qwen3-0.6B-Q8_0.gguf --prompts prompts.jsonl \
@@ -197,13 +208,93 @@ See [Multi-turn environments](rl-reference.md#multi-turn-environments)
 for the Python and JSONL protocols, a copy-pasteable `env_worker.py`,
 and episode-ending rules.
 
+## Evolution Strategies and over-RAM MoE RL
+
+Backprop RL (`dr_grpo`, `grpo`, `dapo`, `dpo`, `simpo`) keeps the full
+model in memory and runs a backward pass after every rollout batch. That
+rules out mixture-of-experts (MoE) models whose
+[routed experts](glossary.md#expert-and-moe) stream from the SSD, and it
+rules out architectures whose forward path cannot run activation
+checkpointing (recomputing layer intermediates during the backward pass
+to save memory), such as Hy4-flash, DeepSeek-V4.1, Kimi K3, Inkling 2,
+and NemoChonk.
+
+`--algo es` removes the backward pass. On each step it draws `--es-pop`
+weight candidates in matched pairs (`--es-pop 8` means `4` pairs). For
+each pair it adds random noise scaled by `--es-sigma` (`1e-3` by
+default) to the trainable weights, scores a batch of `--prompts-per-step`
+prompts, then subtracts the exact same noise and scores the same prompts
+with the same random sampling seeds. Comparing paired `+noise` and
+`-noise` runs (the two arms of a pair) cancels much of the sampling
+noise and lets ES estimate an update direction from forward passes alone.
+
+Because a handful of pairs cannot reliably estimate directions over
+millions of parameters, `--algo es` automatically defaults to
+`--adapter-type tinylora` (hundreds of trainable parameters over frozen
+weight directions, or dozens when tied, instead of millions) and
+`--group-size 1`. You can also choose `--adapter-type vera` (tiny
+diagonal scaling vectors), `cvec` (per-layer residual steering vectors),
+or `lora` (see [Adapter types](rl-reference.md#adapter-types)), and
+`gmlx rl` prints a warning if your chosen adapter has more than `50,000`
+trainable parameters. Both single-turn verifiers (`--reward` /
+`--reward-cmd`) and multi-turn environments (`--env` / `--env-cmd`) work
+with `--algo es`.
+
+To train an over-RAM MoE model directly from the internal SSD, combine
+`--algo es` with `--stream-experts`:
+
+```sh
+gmlx rl Hy4.1-flash-Q6_K-00001-of-00002.gguf --algo es --stream-experts \
+    --prompts prompts.jsonl --reward verifier.py:exact_int \
+    --adapter-out hy4-es.gguf --steps 20 --max-completion-tokens 512 \
+    --thinking off
+gmlx run Hy4.1-flash-Q6_K-00001-of-00002.gguf --stream-experts \
+    --adapter hy4-es.gguf --thinking off --prompt "..."
+```
+
+What to expect on a streamed MoE run:
+
+- Check fit first with `gmlx validate model-00001-of-00002.gguf` (see
+  [Models larger than memory](streaming.md)). The every-token weights
+  (attention, routers, embeddings, and shared experts),
+  [decode arena](glossary.md#arena), and rollout
+  [KV cache](glossary.md#kv-cache) must fit in RAM while routed experts
+  and streamable [lookup tables](glossary.md#lookup-table) (such as
+  Hy4-flash's engram table) stay on the SSD.
+- On `Hy4.1-flash-Q6_K` (a 154 GB Hy4-flash GGUF) on a 128 GB M5 Max,
+  batched decode runs around 27 tok/s aggregate at batch size 4
+  (`--prompts-per-step 4`, `--group-size 1`), 33.5 tok/s at batch size 8,
+  and 38 tok/s at batch size 16. Each ES arm uses different perturbed
+  weights, so arms run one after another rather than sharing one batch.
+  Raising `--prompts-per-step 8` (or `--group-size 2` with
+  `--prompts-per-step 4`) fills the default decode batch of 8 and reuses
+  SSD expert reads across more sequences at once, though it also
+  generates twice as many tokens per step unless you lower
+  `--max-completion-tokens`.
+- Checkpoints skip `optimizer.safetensors` and store the exact
+  unperturbed float32 master weights (kept in 32-bit float so tiny
+  perturbations do not lose precision in 16-bit weights) in
+  `trainable.safetensors`. Because `--stream-experts` is excluded from
+  the checkpoint fingerprint, a checkpoint saved during a streamed run
+  can resume with weights fully in RAM ([resident](glossary.md#resident))
+  or streamed on another Mac.
+
+See [Evolution Strategies (`es`)](rl-reference.md#evolution-strategies-es)
+for the update rule, symmetric masking (dropping failed or truncated
+prompts from both arms of a pair), and refused backprop flags.
+
 ## Time and memory
 
-`gmlx rl` keeps base weights resident in memory (no over-RAM expert
-streaming) and refuses to start if estimated peak memory exceeds free GPU
-working memory. Runs are text-only, covering single-turn verifiers and
-multi-turn RLVR environments. See
-[Memory preflight and tuning knobs](rl-reference.md#memory-preflight-and-tuning-knobs)
+Backprop algorithms (`dr_grpo`, `grpo`, `dapo`, `dpo`, `simpo`) keep base
+weights resident in memory and refuse to start if resident base weights
+plus adapter and optimizer state exceed free GPU working memory (warning
+and reclaiming caches when only estimated KV cache or training
+activations exceed the budget). `--algo es --stream-experts` streams
+routed experts and lookup tables from the internal SSD and sizes
+preflight from the resident every-token weights, decode arena, and
+rollout KV cache instead of the full on-disk file size. Runs are
+text-only, covering single-turn verifiers and multi-turn environments.
+See [Memory preflight and tuning knobs](rl-reference.md#memory-preflight-and-tuning-knobs)
 and [Limitations](rl-reference.md#limitations) for supported architectures
 and memory knobs.
 
@@ -231,17 +322,25 @@ lines look like:
 [rl] eval step 4: reward=1.0000 len=74.0 trunc=0.00 err=0.00 (2.9s)
 ```
 
+With `--algo es`, each step prints pair statistics instead of backprop
+loss fields:
+
+```text
+[rl] step 0: reward=0.500 std=0.250 pairs=4/4 len=120.5 trunc=0.00 err=0.00 dnorm=0.0042 eta=180s
+```
+
 | Field | Meaning |
 |---|---|
 | `reward` | Mean score across valid replies or episodes (cumulative across turns in multi-turn). |
 | `turns` | Mean assistant turns per episode (shown when `--env` or `--env-cmd` is active). |
 | `len` | Mean assistant tokens per reply or episode (excluding masked environment observations). |
 | `trunc` | Share of replies or episodes cut at `--max-completion-tokens` or `--max-episode-tokens`. |
-| `novar` | Share of prompt groups whose kept replies all got the same score. |
+| `novar` | Share of prompt groups whose kept replies all got the same score (backprop only). |
 | `err` | Share of replies or episodes where the verifier or environment failed. |
-| `loss` | Policy update loss (or preference loss on DPO and SimPO). |
-| `kl` | Mean KL divergence from the reference model (always `0.0000` unless `--kl-beta` is above `0`). |
-| `gap` | Largest rollout-vs-learner log-probability difference in the step. |
+| `loss` | Policy update loss, or preference loss on DPO and SimPO (backprop only). |
+| `kl` | Mean KL divergence from the reference model, `0.0000` unless `--kl-beta` is above `0` (backprop only). |
+| `gap` | Largest rollout-vs-learner log-probability difference in the step (backprop RLVR only). |
+| `std`, `pairs`, `dnorm` | ES fields: reward std across valid arms, valid pairs kept, and update size (L2 norm, `0.0000` when skipped). |
 | `eta` | Estimated wall time left, including upcoming evals. |
 
 In RLVR, `loss` is a policy-gradient surrogate that stays near `0` and
@@ -258,9 +357,13 @@ KV-cached rollout decode and full-sequence training forwards round
 slightly differently on quantized weights. `--tis-cap` limits the
 importance-sampling weights during policy updates so differences do not
 destabilize training (it does not cap `gap` itself). Stop early with
-Ctrl-C once held-out `eval` stops improving. Pressing Ctrl-C once finishes
-the current step, writes a checkpoint if enabled, exports the adapter (if
-at least one step finished), and exits with code `130`.
+Ctrl-C once held-out `eval` stops improving. On backprop runs, pressing
+Ctrl-C once finishes the current step, writes a checkpoint if enabled,
+exports the adapter (if at least one step finished), and exits with code
+`130`. On `--algo es`, Ctrl-C stops between arms instead of waiting for
+the rest of the step, restores the last completed step's unperturbed
+master weights, saves the checkpoint and adapter if at least one step
+finished, and exits with code `130`.
 
 ## Troubleshooting
 
@@ -276,6 +379,8 @@ at least one step finished), and exits with code `130`.
 | Replies turn repetitive or `gmlx kld` climbs too far | Updates moved too far from the starting model. | Set `--kl-beta 0.01` to `0.04` or lower `--learning-rate`. |
 | High drift right after `--init-adapter` | Inherited `gmlx train` LoRA scale (`20.0`) is much higher than `2.0`. | Pass `--scale 2 --rescale-init-scale` or lower `--learning-rate`. |
 | `rollout_learner_gap` warning | Gap jumped above 5x the step-0 baseline and `0.05`. | Keep `--tis-cap 2.0` or retry without `--kv-bits`. |
+| ES logs `std=0.000` and `dnorm=0.0000` | Every valid arm got the same score, or all pairs were masked out. | Add partial credit, reduce truncation (`--thinking off` or higher `--max-completion-tokens`), or raise `--es-sigma` (for example `3e-3`). |
+| `--stream-experts` refused on a dense model | Only MoE models have routed expert stacks to stream. | Drop `--stream-experts` or pick a smaller quant that fits in RAM. |
 
 ## Where to go next
 
