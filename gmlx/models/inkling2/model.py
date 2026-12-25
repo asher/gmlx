@@ -43,6 +43,7 @@ from gmlx.cache.kv_cache import (
     BufferedRotatingKVCache,
     KVCache,
     RotatingKVCache,
+    _rows_unpadded,
 )
 from gmlx.load.row_fusion import fuse_float_rows, fuse_kquant_rows, split_rows
 from gmlx.models.inkling2 import records, row_kernels
@@ -485,8 +486,10 @@ def _masker(extent: int, dtype):
 
 # Caches whose keys come back in time order, newest last.
 _TIME_ORDERED = (KVCache, BatchKVCache, BufferedRotatingKVCache)
-# Single-row caches whose key distances the mask kernel derives itself.
-_ONE_MASK = (KVCache, BufferedRotatingKVCache, RotatingKVCache)
+# Caches whose key distances the mask kernel derives itself (unpadded
+# batch caches reach _attend_one_mask only when _pad_key_mask is None).
+_ONE_MASK = (KVCache, BufferedRotatingKVCache, RotatingKVCache,
+             BatchKVCache, BatchRotatingKVCache)
 
 
 def _refuse_quantized(cache) -> None:
@@ -596,7 +599,7 @@ class Attention(nn.Module):
         """``attend`` at decode and verify widths: one row through the mask
         kernel and SDPA, several rows through the fused kernel. Values equal
         those of ``_attend_dense`` to rounding."""
-        ring = type(cache) is RotatingKVCache
+        ring = type(cache) in (RotatingKVCache, BatchRotatingKVCache)
         # At one row the mask path is as fast. The fused kernel reads each
         # key once for all rows and keeps the bias in float32.
         if q.shape[2] > 1 and row_kernels.attend_eligible(q, k, v, r):
@@ -909,7 +912,15 @@ class Layer(nn.Module):
 def _pad_key_mask(cache, n_queries: int):
     """[B, 1, L, K] key validity of a batch cache's left padding, or None.
     Call it before the cache update."""
-    if type(cache) not in (BatchKVCache, BatchRotatingKVCache):
+    kind = type(cache)
+    if kind is BatchKVCache:
+        if (cache._row_ends is None and cache._right_padding is None
+                and _rows_unpadded(cache)):
+            return None
+    elif kind is BatchRotatingKVCache:
+        if cache._lengths is None and _rows_unpadded(cache):
+            return None
+    else:
         return None
     mask = cache.make_mask(n_queries, return_array=True)
     if mask is None or isinstance(mask, str):

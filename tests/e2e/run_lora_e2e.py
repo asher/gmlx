@@ -87,7 +87,9 @@ def prep_data(dest: Path) -> str:
     fall back to the bundled synthetic turns so the harness needs no network."""
     dest.mkdir(parents=True, exist_ok=True)
     records = _load_pirate_hf() or _synthetic_records()
-    split = max(1, len(records) // 10)
+    # Keep at least batch_size (4) validation examples when falling back to
+    # the 16-turn synthetic set. gmlx train rejects a smaller valid split.
+    split = min(len(records) // 2, max(4, len(records) // 10))
     (dest / "valid.jsonl").write_text(
         "".join(json.dumps(r) + "\n" for r in records[:split]))
     (dest / "train.jsonl").write_text(

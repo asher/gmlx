@@ -245,9 +245,19 @@ _CHAT_DATE = datetime.date(2026, 1, 1)
 
 def _decode_seed_ids(tok, arch) -> list[int]:
     if arch in CHAT_DECODE:
+        from gmlx.distill.frames import _pin_strftime
+
+        kw = {}
+        tpl = getattr(tok, "chat_template", None)
+        if not tpl and hasattr(tok, "_tokenizer"):
+            tpl = getattr(tok._tokenizer, "chat_template", None)
+        if isinstance(tpl, dict):
+            tpl = tpl.get("default")
+        if isinstance(tpl, str) and "strftime_now" in tpl:
+            kw["chat_template"] = _pin_strftime(tpl, _CHAT_DATE.isoformat())
         prompt = tok.apply_chat_template(
             [{"role": "user", "content": _CHAT_REQUEST}], add_generation_prompt=True,
-            tokenize=False, reasoning_effort="low", strftime_now=_CHAT_DATE.strftime)
+            tokenize=False, reasoning_effort="low", **kw)
         return tok.encode(prompt, add_special_tokens=False)
     return tok.encode(DECODE_SEED.get(arch, _SEED))
 

@@ -100,6 +100,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Batched Inkling-2 decode at batch size 1 now matches single-stream decode on
+  M5 GPUs.
 - `gmlx capture` now records activations cleanly on Muse Glimmer, NemoChonk,
   Hy4, Hy4-flash and DeepSeek-V4.1.
 - Batched Qwen3.5 prefill with per-request adapters or control vectors applies

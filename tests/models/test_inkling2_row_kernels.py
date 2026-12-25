@@ -561,3 +561,83 @@ def test_the_layer_call_sites_give_the_same_bits_fused_or_not(L, monkeypatch):
             assert (len(calls) > n0) == on
         for x, y in zip(outs[True], outs[False]):
             assert x.shape == y.shape and mx.array_equal(x, y).item()
+
+
+@pytest.mark.parametrize("sliding", [False, True])
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_unpadded_batch_cache_matches_solo_cache_and_takes_one_mask(
+        sliding, batch_size, monkeypatch):
+    """Unpadded BatchKVCache / BatchRotatingKVCache rows take _attend_one_mask
+    and match KVCache / RotatingKVCache bit-for-bit across single-token and
+    multi-token updates, before and after wrap."""
+    from gmlx.cache.kv_cache import (
+        BatchKVCache,
+        BatchRotatingKVCache,
+        KVCache,
+        RotatingKVCache,
+    )
+
+    layers = _wide_layers()
+    layer = layers[0] if sliding else layers[1]
+    assert layer.is_sliding == sliding
+    window = layer.self_attn.window
+    solos = [RotatingKVCache(max_size=window) if sliding else KVCache()
+             for _ in range(batch_size)]
+    batch = (BatchRotatingKVCache(max_size=window, left_padding=[0] * batch_size)
+             if sliding else BatchKVCache(left_padding=[0] * batch_size))
+    calls = []
+    real_mask = row_kernels.bias_mask
+
+    def spy(*args, **kw):
+        calls.append(1)
+        return real_mask(*args, **kw)
+
+    monkeypatch.setattr(row_kernels, "bias_mask", spy)
+    mx.random.seed(21)
+    H, KVH, D, RL = (layer.n_heads, layer.n_kv_heads, layer.head_dim,
+                     layer.self_attn.rel_length)
+    # 3-token prompt, 18 single-token steps past window=16 wrap, then a 3-token
+    # verify step on the rotated ring and one more single-token step.
+    for t, L in enumerate([3] + [1] * 18 + [3, 1]):
+        q = mx.random.normal((batch_size, H, L, D)).astype(mx.bfloat16)
+        k = mx.random.normal((batch_size, KVH, L, D)).astype(mx.bfloat16)
+        v = mx.random.normal((batch_size, KVH, L, D)).astype(mx.bfloat16)
+        r = mx.random.normal((batch_size, L, H, RL))
+        sink = mx.random.normal((batch_size, L, H))
+        assert M._pad_key_mask(batch, L) is None
+        solo_outs = [
+            layer.attn_core(q[b:b + 1], k[b:b + 1], v[b:b + 1],
+                            r[b:b + 1], sink[b:b + 1], solos[b])
+            for b in range(batch_size)
+        ]
+        n0 = len(calls)
+        ob = layer.attn_core(q, k, v, r, sink, batch)
+        n1 = len(calls)
+        os_ = mx.concatenate(solo_outs, axis=0)
+        mx.eval(os_, ob)
+        assert n1 == n0 + 1
+        assert mx.array_equal(os_, ob).item(), f"step {t} (L={L}) diverged"
+
+
+def test_padded_or_armed_batch_caches_keep_pad_key_mask():
+    """A batch cache with left padding, right padding, or uneven row ends
+    still builds a pad key mask and skips _attend_one_mask."""
+    from gmlx.cache.kv_cache import BatchKVCache, BatchRotatingKVCache
+
+    pad_kv = BatchKVCache(left_padding=[2, 0])
+    assert M._pad_key_mask(pad_kv, 1) is not None
+
+    uneven = BatchKVCache(left_padding=[0, 0])
+    uneven._row_ends = [4, 2]
+    assert M._pad_key_mask(uneven, 1) is not None
+
+    rpad = BatchKVCache(left_padding=[0, 0])
+    rpad._right_padding = mx.array([0, 2])
+    assert M._pad_key_mask(rpad, 1) is not None
+
+    pad_rot = BatchRotatingKVCache(max_size=16, left_padding=[2, 0])
+    assert M._pad_key_mask(pad_rot, 1) is not None
+
+    len_rot = BatchRotatingKVCache(max_size=16, left_padding=[0, 0])
+    len_rot._lengths = mx.array([4, 2])
+    assert M._pad_key_mask(len_rot, 1) is not None
