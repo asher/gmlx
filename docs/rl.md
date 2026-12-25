@@ -15,6 +15,7 @@ over rejected ones.
 - [Time and memory](#time-and-memory)
 - [Reading the log and when to stop](#reading-the-log-and-when-to-stop)
 - [Troubleshooting](#troubleshooting)
+- [Example notebooks](#example-notebooks)
 - [Where to go next](#where-to-go-next)
 
 ## Choose a training command
@@ -206,7 +207,9 @@ How to size a multi-turn run:
 
 See [Multi-turn environments](rl-reference.md#multi-turn-environments)
 for the Python and JSONL protocols, a copy-pasteable `env_worker.py`,
-and episode-ending rules.
+and episode-ending rules, or follow
+[`examples/rl/multiturn-env-rlvr.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/multiturn-env-rlvr.ipynb)
+to teach a model a 4-turn binary-search game from interactive feedback.
 
 ## Evolution Strategies and over-RAM MoE RL
 
@@ -382,6 +385,29 @@ finished, and exits with code `130`.
 | ES logs `std=0.000` and `dnorm=0.0000` | Every valid arm got the same score, or all pairs were masked out. | Add partial credit, reduce truncation (`--thinking off` or higher `--max-completion-tokens`), or raise `--es-sigma` (for example `3e-3`). |
 | `--stream-experts` refused on a dense model | Only MoE models have routed expert stacks to stream. | Drop `--stream-experts` or pick a smaller quant that fits in RAM. |
 
+## Example notebooks
+
+Three self-contained Jupyter notebooks under `examples/rl/` run end to end
+on any Apple Silicon Mac with a local GGUF (no external dataset downloads
+required):
+
+- [`examples/rl/rlvr-and-dpo.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb):
+  teaches a model to end arithmetic replies with a checkable `ANSWER:` line
+  and give concise answers with LoRA adapters using single-turn `dr_grpo`,
+  continuing from an existing adapter (`--init-adapter` with KL anchoring or
+  stacked delta-only DPO), offline and online `simpo`, and a single-load
+  `gmlx kld` drift check.
+- [`examples/rl/multiturn-env-rlvr.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/multiturn-env-rlvr.ipynb):
+  teaches a model a 4-turn binary-search game from interactive feedback using
+  both an in-process Python environment (`EnvStepInput` and `EnvStepOutput`)
+  and a persistent JSONL `--env-cmd` worker, with before/after transcript
+  replays and `gmlx kld`.
+- [`examples/rl/adapter-types-and-cvec-rl.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/adapter-types-and-cvec-rl.ipynb):
+  compares disk size, drift, and runtime steering across all four adapter
+  types (`lora`, `vera`, `tinylora`, and `cvec`) on the same preference task,
+  scores them together with `gmlx kld`, inspects learned vector norms with
+  `gmlx cvec inspect`, and trains a control vector with RLVR.
+
 ## Where to go next
 
 - [Preference optimization and SFT continuation](rl-preference.md):
@@ -397,5 +423,7 @@ finished, and exits with code `130`.
   and control vectors (`cvec`), memory knobs, checkpoints, Python API,
   and limitations.
 - [CLI reference](cli.md#gmlx-rl): every `gmlx rl` flag and default.
-- [Example notebook](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb):
-  end-to-end RLVR, `--init-adapter`, DPO, SimPO, and `gmlx kld`.
+- [Example notebooks](#example-notebooks): runnable walkthroughs under
+  [`examples/rl/`](https://github.com/asher/gmlx/blob/main/examples/rl/README.md)
+  covering single-turn RLVR, preference optimization, multi-turn
+  environments, and all four adapter types.

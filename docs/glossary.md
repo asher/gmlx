@@ -40,6 +40,14 @@ mix codecs, and `gmlx validate` lists them.
 The context is everything in the model's input, in tokens: the conversation,
 pasted files and the reply so far. Depth is how many tokens it holds now.
 
+## Control vector
+
+A small per-layer vector added to a model's hidden activations during
+inference to steer style or behavior without changing weights. Build one from
+contrasting prompts with `gmlx cvec make` or train one with
+`gmlx rl --adapter-type cvec`. See
+[Control vectors](capture.md#control-vectors).
+
 ## Coordinator and follower
 
 In a [cluster](cluster.md), the coordinator is the Mac that receives

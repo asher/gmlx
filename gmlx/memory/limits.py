@@ -932,7 +932,10 @@ def bounded_cache(limit: int | None = None, *, holder: str = "image_job"):
     try:
         yield
     finally:
-        release("cache", key)
+        try:
+            mx.synchronize()
+        finally:
+            release("cache", key)
 
 
 class cache_release_gate:

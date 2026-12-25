@@ -426,6 +426,37 @@ def test_bottom_of_chain_trace_parity_across_entry_points(fake_mlx, monkeypatch)
     assert any(k == "wired" and v == 120 * GiB for k, v in trace)
 
 
+def test_bounded_cache_synchronizes_before_releasing_limit(fake_mlx, monkeypatch):
+    """bounded_cache drains pending frees while the lower limit still holds,
+    and still releases its hold if mx.synchronize() raises."""
+    from gmlx.memory.limits import bounded_cache
+
+    held, _ = fake_mlx()
+    seen: list[int] = []
+
+    def record_sync():
+        seen.append(held["cache"])
+
+    monkeypatch.setattr(mx, "synchronize", record_sync)
+    with bounded_cache(1 * GiB):
+        assert held["cache"] == 1 * GiB
+    assert seen == [1 * GiB]
+    assert held["cache"] == MLX_CACHE
+    assert limits.limits_snapshot()["cache_holder"] is None
+
+    def failing_sync():
+        seen.append(held["cache"])
+        raise RuntimeError("sync boom")
+
+    monkeypatch.setattr(mx, "synchronize", failing_sync)
+    with pytest.raises(RuntimeError, match="sync boom"):
+        with bounded_cache(1 * GiB):
+            assert held["cache"] == 1 * GiB
+    assert seen == [1 * GiB, 1 * GiB]
+    assert held["cache"] == MLX_CACHE
+    assert limits.limits_snapshot()["cache_holder"] is None
+
+
 def test_three_concurrent_external_wired_threads_and_keyed_overlap(fake_mlx):
     """Regression: 3 concurrent external threads (and 2 beside a keyed hold)
     never pop each other's stacks, drop to 0 early, or leak on exit."""
