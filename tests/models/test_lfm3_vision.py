@@ -18,6 +18,7 @@ import math
 import mlx.core as mx
 import numpy as np
 import pytest
+from f32_exact import f32_exact
 from mlx.utils import tree_flatten, tree_unflatten
 
 from gmlx.models.lfm3 import vision
@@ -171,6 +172,7 @@ def test_a_frame_pair_matches_the_reference():
     assert np.abs(got - swapped).max() > 0.05
 
 
+@f32_exact
 def test_the_slices_of_a_clip_do_not_see_each_other():
     """A clip of three pairs gives each pair the tokens it gets alone."""
     _cfg, tower, projector, _w = _build()
@@ -189,6 +191,7 @@ def test_an_odd_clip_repeats_its_last_frame():
                                   _run(tower, projector, padded))
 
 
+@f32_exact
 def test_query_blocks_and_layer_evaluation_keep_the_output(monkeypatch):
     """A large image attends in query blocks and evaluates each layer."""
     _cfg, tower, projector, _w = _build()

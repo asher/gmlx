@@ -59,6 +59,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Require `mlx-kquant==0.7.1` and `mlx==0.33.0`.
 - Mistral NemoChonk runs prefill and decode faster with chunked GDP attention,
   fused ReLU2 epilogues, pre-attention shortcut routing overlap, quantized `q4`
   MTP draft heads, and hybrid MXFP4 plus planar INT8 GGUF support.

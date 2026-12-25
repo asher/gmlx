@@ -15,6 +15,7 @@ from __future__ import annotations
 import mlx.core as mx
 import numpy as np
 import pytest
+from f32_exact import f32_exact
 from mlx.utils import tree_flatten, tree_unflatten
 
 from gmlx.models.minimax_m3 import MSAKVCache, ModelArgs, Model
@@ -390,6 +391,7 @@ def test_prefill_tile_capped_under_element_limit(monkeypatch):
     assert mx.allclose(got, ref, atol=1e-5).item()
 
 
+@f32_exact
 def test_gathered_prefill_matches_dense_masked_prefill(monkeypatch):
     # Past GMLX_MSA_GATHER_MIN, prefill attends over each query's gathered
     # rows instead of the masked full cache. Same selection, so the logits
@@ -418,6 +420,7 @@ def test_gathered_prefill_matches_dense_masked_prefill(monkeypatch):
     assert mx.allclose(two, ref_two, atol=1e-3, rtol=1e-3).item()
 
 
+@f32_exact
 def test_gathered_rows_capped_under_element_limit(monkeypatch):
     # The gathered K rows per chunk (C * Hkv * topk*blk * D) stay under the
     # element limit even when GMLX_MSA_GATHER_CHUNK asks for more.

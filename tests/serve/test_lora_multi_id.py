@@ -15,6 +15,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+from f32_exact import f32_exact
 
 from gmlx import config as cfgmod, lora_rows
 import gmlx.load.adapter as adapter
@@ -476,6 +477,7 @@ def _dense_plan(a, b, scale, path="q_proj"):
                                modules={path: lm})
 
 
+@f32_exact
 def test_second_dense_adapter_installs_as_slot_and_rows_select_it():
     mx.random.seed(1)
     m = _Tiny()

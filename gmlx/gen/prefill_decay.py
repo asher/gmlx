@@ -27,8 +27,8 @@ SDPA with a causal or array mask registers fused_attention_profile,
 which prices such a chunk at zero: on the GPU, on plain float KV caches,
 a chunk at least fused_min_rows(head_dim) wide stays whole at any depth.
 Shrinking it below that width would create the transient it means to
-cap. At head dim 256, MLX 0.32.x fuses chunks of 1024 rows or more only
-on NAX GPUs, for 16-bit activations or with TF32 on. MLX 0.32.5 also
+cap. At head dim 256, MLX 0.32.3 through 0.33.x fuses chunks of 1024 rows
+or more only on NAX GPUs, for 16-bit activations or with TF32 on. MLX 0.32.5 also
 fuses 512 rows or more of 16-bit activations at 8 query heads or more
 across the batch, which the table prices dense: its width holds for
 every head count. A chunk a caller cuts under the fused width (the
@@ -495,11 +495,12 @@ def fused_min_rows(head_dim: int, *, nax: bool | None = None) -> int:
 
 
 def _fused_256(*, nax: bool | None = None) -> bool:
-    # MLX 0.32.x runs head dim 256 fused at 1024+ rows only on NAX GPUs.
+    # MLX 0.32.3 through 0.33.x runs head dim 256 fused at 1024+ rows only on
+    # NAX GPUs.
     if not env_bool("GMLX_PREFILL_FUSED_256", True):
         return False
     has_nax = _nax_available() if nax is None else bool(nax)
-    return (0, 32, 3) <= _mlx_version() < (0, 33) and has_nax
+    return (0, 32, 3) <= _mlx_version() < (0, 34) and has_nax
 
 
 def _nax_available() -> bool:

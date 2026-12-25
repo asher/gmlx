@@ -14,6 +14,7 @@ import os
 
 import numpy as np
 import pytest
+from f32_exact import f32_exact
 
 from test_loader_api import _FFN, _HD, _HEADS, _HID, _KV, _mint_tiny_llama
 
@@ -229,6 +230,7 @@ def test_a_layer_count_short_of_the_gguf_is_noted(tiny, capsys):
     assert "captures 2 layers, and the GGUF has 3" in capsys.readouterr().err
 
 
+@f32_exact
 def test_chunked_prompts_match_one_forward(tiny):
     from gmlx.commands.capture import prompt_ids, template_kwargs
     from gmlx.tune.capture import block_outputs, capture_layers, layer_capture

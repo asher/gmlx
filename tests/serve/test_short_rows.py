@@ -14,6 +14,7 @@ import types
 import mlx.core as mx
 import numpy as np
 import pytest
+from f32_exact import f32_exact
 
 import gmlx.cache.fresh_gate as fg
 import gmlx.serve.admit_gate as ag
@@ -406,6 +407,7 @@ def test_a_group_of_mrope_text_rows_matches_each_row_alone(monkeypatch):
 
 @pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16],
                          ids=["f32", "bf16"])
+@f32_exact
 def test_a_group_of_adapted_and_bare_rows_matches_each_row_alone(
         monkeypatch, tmp_path, _rows_channel, dtype):  # noqa: F811
     mtp_prefill.install_full_prompt_mtp_prefill()

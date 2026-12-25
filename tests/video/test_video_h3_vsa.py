@@ -394,7 +394,8 @@ def test_the_hook_keeps_the_shipped_bits_with_float32_scores(monkeypatch):
     with the direct product."""
     if f32_products_exact():
         pytest.skip("this GPU multiplies float32 at float32")
-    lay = _layout(*_CLIP, text=8)
+    # 19 tiles (3 dense + 16 video), past MLX 0.33's 16-row TF32 threshold.
+    lay = _layout(512, 256, 22, text=8)
     geom = vsa.geometry(vsa.segments(lay, hf.CONSTANTS.values["patch_size"]))
     q, k, v, gate = (mx.random.normal((lay.rows, 2, 128),
                                       key=mx.random.key(i)).astype(

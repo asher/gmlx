@@ -9,6 +9,7 @@ import sys
 
 import numpy as np
 import pytest
+from f32_exact import f32_exact
 
 from gmlx.commands import kld as cmd
 from gmlx.gen import kld as K
@@ -680,6 +681,7 @@ def test_scorer_dequantizes_a_kquant_head_by_row_block(head, d, monkeypatch):
     assert cmd.Scorer(model, N_CTX).parity_gap(_IDS[0]) < HEAD_PARITY_TOL
 
 
+@f32_exact
 def test_scorer_slices_a_chunk_over_the_budget(monkeypatch):
     import mlx.core as mx
 

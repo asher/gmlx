@@ -13,6 +13,7 @@ from __future__ import annotations
 import mlx.core as mx
 import numpy as np
 import pytest
+from f32_exact import f32_exact
 
 from gmlx.cache.kv_cache import ArraysCache
 
@@ -49,6 +50,7 @@ def _mixer(model):
 
 
 @pytest.mark.parametrize("family", sorted(_FAMILIES))
+@f32_exact
 def test_right_padded_rows_keep_their_own_state(family):
     mixer = _mixer(_FAMILIES[family]())
     lengths = [9, 3]
