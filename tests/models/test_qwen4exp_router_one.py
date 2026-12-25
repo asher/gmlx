@@ -154,22 +154,30 @@ def test_calls_the_kernel_does_not_take(monkeypatch):
 
 
 def test_the_fused_block_routes_one_row_through_the_kernel(monkeypatch):
-    """_router_topk: one row of a block that opts in (mm) takes the
-    kernel; two rows, or a block that does not opt in, keep the op."""
-    seen = []
-    real = ro.router_topk
+    """_router_topk routes one-row and two-row float32 router calls directly
+    through kq.moe_router_matmul_topk (without router_one) when mm=True, and
+    keeps kq.moe_router_topk when mm=False."""
+    seen_kq = []
+    seen_ro = []
+    real_kq = kq.moe_router_matmul_topk
+    real_ro = ro.router_topk
 
-    def spy(*a):
-        seen.append(a[0].shape[0])
-        return real(*a)
+    def spy_kq(xf, w, *a, **kw):
+        seen_kq.append(xf.shape[0])
+        return real_kq(xf, w, *a, **kw)
 
-    monkeypatch.setattr(ro, "router_topk", spy)
+    def spy_ro(*a):
+        seen_ro.append(a[0].shape[0])
+        return real_ro(*a)
+
+    monkeypatch.setattr(kq, "moe_router_matmul_topk", spy_kq)
+    monkeypatch.setattr(ro, "router_topk", spy_ro)
     x, w = _rows(256, 2048, mx.bfloat16, 0)
     x2, _ = _rows(256, 2048, mx.bfloat16, 0, M=2)
     got = mods._router_topk(kq, x, w, 8, True, True)
-    want = kq.moe_router_matmul_topk(x, w, 8, True)
+    want = real_kq(x, w, 8, True)
     assert mx.array_equal(got[0], want[0]).item()
-    assert seen == [1]
+    assert seen_kq == [1] and seen_ro == []
     mods._router_topk(kq, x2, w, 8, True, True)
     mods._router_topk(kq, x, w, 8, True, False)
-    assert seen == [1]
+    assert seen_kq == [1, 2] and seen_ro == []

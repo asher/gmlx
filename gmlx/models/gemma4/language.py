@@ -834,9 +834,15 @@ class Gemma4TextModel(nn.Module):
                 dflash_sink.append(h)
 
         if shared_kv_sink is not None:
+            from gmlx.cache.kv_append import release_ring
+
             for idx, layer in enumerate(self.layers):
                 kvs, _ = intermediates[idx]
                 if kvs is not None:
+                    # gmlx: handed-out KV tensors may be retained past this step,
+                    # so release rotating-ring ownership on the source cache.
+                    if cache[idx] is not None:
+                        release_ring(cache[idx])
                     shared_kv_sink[layer.layer_type] = kvs
 
         # Match HF's `_can_record_outputs={"hidden_states": Gemma4TextDecoderLayer}`

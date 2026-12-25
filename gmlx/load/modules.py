@@ -261,34 +261,29 @@ def _router_topk(kq, xf: mx.array, rc: mx.array, top_k: int, norm: bool,
                  mm: bool = False, rc16=None):
     """The fused router's picks and scores for ``xf`` [t, D]: experts
     ``[t, top_k]`` and scores ``[t, top_k + 1]``, the shared gate last.
-    One row of a block that opts in takes gmlx's one-kernel copy of
-    kq.moe_router_matmul_topk (router_one), with the op's bits. With
-    lane rows (``rc16``), up to 16 rows take that kernel's lane form,
-    whose logits round in another order."""
+    Uses kq.moe_router_matmul_topk directly (including half-float lane rows
+    ``rc16`` up to 32 rows with direct replay counter safety)."""
     t = xf.shape[0]
     if (
         mm
         and rc16 is not None
         and _FUSED_MOE_ROUTER_MM
         and _FUSED_MOE_SKINNY_ROUTER
-        and _router_one.takes_lane(xf, rc16, top_k)
+        and 1 <= t <= 32
+        and xf.shape[-1] % 128 == 0
+        and rc16.ndim == 2
+        and rc16.shape[1] == xf.shape[-1]
+        and rc16.dtype in (mx.float16, mx.bfloat16)
+        and xf.dtype in (mx.float16, mx.bfloat16)
+        and 1 <= top_k <= min(rc16.shape[0] - 1, 16)
+        and rc16.shape[0] <= 1025
     ):
-        # A model that passes its lane rows (router_one.lane_rows) takes
-        # the logits in the lane order, each row of up to 16 as it routes
-        # alone.
-        return _router_one.router_topk_lane(xf, rc16, top_k, norm)
+        return kq.moe_router_matmul_topk(xf, rc16, top_k, norm)
     if (
         mm
         and _FUSED_MOE_ROUTER_MM
         and _FUSED_MOE_SKINNY_ROUTER
-        and _router_one.takes(xf, rc, top_k)
-    ):
-        return _router_one.router_topk(xf, rc, top_k, norm)
-    if (
-        mm
-        and _FUSED_MOE_ROUTER_MM
-        and _FUSED_MOE_SKINNY_ROUTER
-        and t <= 16
+        and 1 <= t <= 16
         and xf.shape[-1] % 4 == 0
         and rc.dtype == mx.float32
         and rc.shape[0] <= 1025
@@ -521,6 +516,16 @@ class _FusedMoeCaps:
         self.glue_parts = env_int("GMLX_FUSED_MOE_GLUE_PARTS", 0)
         # Bit-identical add + two norms in one dispatch (norm handoff).
         self.has_norm_handoff = hasattr(kq, "add_rmsnorm_norm")
+        arnn_doc = (getattr(getattr(kq, "add_rmsnorm_norm", None),
+                            "__doc__", "") or "")
+        self.has_norm_plain = (
+            self.has_norm_handoff and "weight is None" in arnn_doc)
+        qknr_doc = (getattr(getattr(kq, "qk_norm_rope", None),
+                            "__doc__", "") or "")
+        self.has_qknr_neox = (
+            hasattr(kq, "qk_norm_rope") and "traditional (bool)" in qknr_doc)
+        self.has_qmm_glu = hasattr(kq, "quantized_matmul_glu")
+        self.dense_env_on = env_bool("GMLX_FUSED_DENSE", True)
 
     def glu_pair_ok(self, gate, up, shexp_gate="", shexp_up="",
                     shared_slots=1) -> bool:
@@ -2436,26 +2441,18 @@ def _make_fused_gemma_experts(base_cls, caps):
     _KQ_FUSED_CODECS = caps.kq_fused_codecs
 
     class _FusedKQuantGemmaExperts(base_cls):
-        """gemma4 fused Experts decode: gate/up/activation stay on the
-        stock gathers (the fused GLU gather wins in isolation but loses
-        E2E to in-step scheduling on this small-expert geometry); the
-        score-weighted (w * y).sum(-2) mix folds into the down gather in
-        f32 (kq.gather_qmv_mix_ns_kq). The f32 mix sits closer to the
-        f32 reference than stock's bf16 per-slot rounding, so token
-        tie-flips are possible.
+        """gemma4 fused Experts decode: the score-weighted (w * y).sum(-2) mix
+        folds into the down gather in f32 (kq.gather_qmv_mix_ns_kq). The f32
+        mix sits closer to the f32 reference than stock's bf16 per-slot
+        rounding, so token tie-flips are possible.
 
-        Exception: inside the wide-NX window (few enough output rows
-        that mlx-kquant picks the 16-lane GLU kernels, t * k * N / 8 <
-        2048 threadgroups) the fused GLU gather flips to an E2E win
-        where the stock gathers hit the tuned q6_k/q8_0 kernel ceiling
-        (Q6_K +7.4% d0 / +5.7% @65k, token-exact) -- those codecs route
-        gate/up through kq.moe_glu_gather_kq by default. Other codecs
-        measure as a wash (q4_k -0.4 +/- 1% over three runs) and stay
-        stock unless GMLX_GEMMA_FUSED_GLU=1 forces all eligible
-        codecs; =0 kills. Outside the window (MTP verify t >= 3) the
-        NX = 8 inversion stands and gate/up stay stock everywhere. The
-        variable is read per call so A/B harnesses can flip arms
-        in-process."""
+        Inside the wide-NX window (t * k * N / 8 < 2048 threadgroups),
+        gate/up/geglu route through kq.moe_glu_gather_kq for every eligible
+        codec (with qf and tuned kernels eliminating 6 dispatches per layer).
+        GMLX_GEMMA_FUSED_GLU=0 keeps stock gate/up gathers; unset or =1
+        enables them inside the window. Outside the window (MTP verify t >= 3)
+        gate/up stay stock. The variable is read per call so A/B harnesses
+        can flip arms in-process."""
 
         def _kq_glu_ok(self, d):
             ok = getattr(self, "_kq_glu_ok_cached", None)
@@ -2469,11 +2466,12 @@ def _make_fused_gemma_experts(base_cls, caps):
                     and g.kquant_type in _KQ_FUSED_CODECS
                     and "bias" not in g and "bias" not in u
                     and not wrapped_scale(g) and not wrapped_scale(u)
+                    and g.weight.shape == u.weight.shape
                     and g.weight.shape[1] % 8 == 0
                     and d >= 512  # wide kernels want K/16 >= 32 chunks
                     and _kq_wire_k(g.weight, g.kquant_type) == d
                 )
-                self._kq_glu_ok_cached = ok
+                object.__setattr__(self, "_kq_glu_ok_cached", ok)
             return ok
 
         _kq_lora_gate = ("switch_glu",)
@@ -2495,7 +2493,9 @@ def _make_fused_gemma_experts(base_cls, caps):
             t = x.size // d
             k = top_k_indices.shape[-1]
             if (self._kq_lora_on()
-                    or "_gmlx_site_name" in self.switch_glu.down_proj.__dict__):
+                    or "_gmlx_site_name" in self.switch_glu.down_proj.__dict__
+                    or "_gmlx_site_name" in self.switch_glu.gate_proj.__dict__
+                    or "_gmlx_site_name" in self.switch_glu.up_proj.__dict__):
                 return super().__call__(x, top_k_indices, top_k_weights)
             if not (
                 _FUSED_MOE_ENABLED
@@ -2510,9 +2510,7 @@ def _make_fused_gemma_experts(base_cls, caps):
             idx = top_k_indices.reshape(t, k)
             env = os.environ.get("GMLX_GEMMA_FUSED_GLU", "")
             if (
-                (env == "1" or (env != "0" and
-                                sw.gate_proj.kquant_type
-                                in ("q6_k", "q8_0")))
+                env != "0"
                 and t * k * sw.gate_proj.weight.shape[1] // 8 < 2048
                 and self._kq_glu_ok(d)
             ):
@@ -2558,6 +2556,44 @@ def _eligible_gemma_router(m, caps):
     return 0 < k <= 16 and k <= e <= 1024
 
 
+def _gemma_router_pes_f32(r):
+    """Return ``r.per_expert_scale`` as contiguous float32, cached against
+    the weight object so weight reloads invalidate automatically."""
+    raw = r.per_expert_scale
+    if raw.dtype == mx.float32:
+        return raw
+    cached = r.__dict__.get("_kq_pes_f32")
+    if cached is not None and cached[0] is raw:
+        return cached[1]
+    pes = raw.astype(mx.float32)
+    object.__setattr__(r, "_kq_pes_f32", (raw, pes))
+    return pes
+
+
+def _gemma_router_topk(kq, r, xn: mx.array, t: int, k: int):
+    """Run gemma4's router projection and top-k, fusing the bfloat16/float16
+    projection into kq.moe_router_matmul_topk."""
+    proj = r.proj
+    pes = _gemma_router_pes_f32(r)
+    if (
+        _FUSED_MOE_ROUTER_MM
+        and 1 <= t <= 32
+        and type(proj) is nn.Linear
+        and "bias" not in proj
+        and proj.weight.ndim == 2
+        and proj.weight.dtype in (mx.bfloat16, mx.float16)
+        and xn.dtype in (mx.bfloat16, mx.float16)
+        and xn.shape[-1] % 128 == 0
+        and proj.weight.shape[1] == xn.shape[-1]
+    ):
+        return kq.moe_router_matmul_topk(
+            xn.reshape(t, -1), proj.weight, k, True,
+            shared_gate=False, per_expert_scale=pes)
+    return kq.moe_router_topk(
+        proj(xn).reshape(t, -1), k, True,
+        shared_gate=False, per_expert_scale=pes)
+
+
 def _make_fused_gemma_router(base_cls, caps):
     kq = caps.kq
 
@@ -2581,10 +2617,7 @@ def _make_fused_gemma_router(base_cls, caps):
                 return super().__call__(x)
             xn = mx.fast.rms_norm(
                 x, self.scale * self._root_size, self.eps)
-            inds, sc = kq.moe_router_topk(
-                self.proj(xn).reshape(t, -1), k, True,
-                shared_gate=False,
-                per_expert_scale=self.per_expert_scale)
+            inds, sc = _gemma_router_topk(kq, self, xn, t, k)
             shp = x.shape[:-1]
             return inds.reshape(*shp, k), sc.reshape(*shp, k)
 
@@ -2801,10 +2834,7 @@ def _make_fused_gemma_layer(base_cls, caps):
                 h1 = self.mlp(h1_in)
                 r = self.router
                 k = r.config.top_k_experts
-                inds, sc = kq.moe_router_topk(
-                    r.proj(xn).reshape(t, -1), k, True,
-                    shared_gate=False,
-                    per_expert_scale=r.per_expert_scale)
+                inds, sc = _gemma_router_topk(kq, r, xn, t, k)
                 shp = x.shape[:-1]
                 h2 = self.experts(
                     h2_in, inds.reshape(*shp, k), sc.reshape(*shp, k))
@@ -2856,6 +2886,174 @@ def _link_gemma_layers(model) -> None:
                 object.__setattr__(a, "_kq_next", b)
 
 
+def _eligible_gemma_mlp(m, caps):
+    """gemma4 dense ``MLP``: KQuantLinear gate_proj + up_proj with the same
+    codec, no bias/out_scale/hadamard, routed through kq.quantized_matmul_glu
+    (gelu_tanh) at prefill widths (>= 2048 rows) to fuse gate+up+gelu."""
+    if not caps.has_qmm_glu or not caps.dense_env_on:
+        return False
+    if type(m).__name__ != "MLP" or "gemma4" not in type(m).__module__:
+        return False
+    g = getattr(m, "gate_proj", None)
+    u = getattr(m, "up_proj", None)
+    d = getattr(m, "down_proj", None)
+    if (not isinstance(g, KQuantLinear) or not isinstance(u, KQuantLinear)
+            or d is None):
+        return False
+    if (g.kquant_type != u.kquant_type
+            or "bias" in g or "bias" in u
+            or has_out_scale(g) or has_out_scale(u)
+            or getattr(g, "_hadamard", None) is not None
+            or getattr(u, "_hadamard", None) is not None):
+        return False
+    return g.weight.shape == u.weight.shape
+
+
+def _make_fused_gemma_mlp(base_cls, caps):
+    kq = caps.kq
+
+    class _FusedKQuantGemmaMLP(base_cls):
+        def __call__(self, x):
+            g, u = self.gate_proj, self.up_proj
+            if (
+                not self.training
+                and type(g) is KQuantLinear
+                and type(u) is KQuantLinear
+                and g.kquant_type == u.kquant_type
+                and "bias" not in g and "bias" not in u
+                and not has_out_scale(g) and not has_out_scale(u)
+                and getattr(g, "_hadamard", None) is None
+                and getattr(u, "_hadamard", None) is None
+                and x.dtype in (mx.bfloat16, mx.float16)
+                and (x.size // x.shape[-1]) >= 2048
+                and _kq_fused_device_ok(self)
+                and "_gmlx_site_name" not in g.__dict__
+                and "_gmlx_site_name" not in u.__dict__
+            ):
+                h = kq.quantized_matmul_glu(
+                    x, g.weight, u.weight, g.kquant_type,
+                    activation="gelu_tanh")
+                return self.down_proj(h)
+            return super().__call__(x)
+
+    _FusedKQuantGemmaMLP.__name__ = "_FusedKQuantGemmaMLP"
+    return _FusedKQuantGemmaMLP
+
+
+def _rope_offset_arg(offset, b: int):
+    """Normalize a RoPE offset (int or 0-D/1-D int array) to int32 array for
+    kq.qk_norm_rope, or None when incompatible."""
+    if offset is None:
+        return mx.array(0, dtype=mx.int32)
+    if isinstance(offset, int):
+        return mx.array(offset, dtype=mx.int32)
+    if isinstance(offset, mx.array):
+        if offset.ndim == 0 or (offset.ndim == 1 and offset.shape[0] in (1, b)):
+            return (offset if offset.dtype == mx.int32
+                    else offset.astype(mx.int32))
+    return None
+
+
+def _eligible_gemma_attn(m, caps):
+    """gemma4 sliding-window ``Attention``: fuse q_norm + k_norm + NeoX RoPE
+    into one kq.qk_norm_rope dispatch and seal rotating-ring ownership."""
+    if not caps.has_qknr_neox or not caps.dense_env_on:
+        return False
+    if type(m).__name__ != "Attention" or "gemma4" not in type(m).__module__:
+        return False
+    if (not getattr(m, "is_sliding", False)
+            or getattr(m, "kv_shared_only", False)
+            or getattr(m, "use_k_eq_v", False)):
+        return False
+    if not (hasattr(m, "k_proj") and hasattr(m, "v_proj")
+            and hasattr(m, "v_norm")):
+        return False
+    rope = getattr(m, "rope", None)
+    if (type(rope) is not nn.RoPE or rope.traditional
+            or rope.base is None
+            or getattr(m, "head_dim", 0) not in (64, 96, 128, 256)):
+        return False
+    qn = getattr(m, "q_norm", None)
+    kn = getattr(m, "k_norm", None)
+    if (not isinstance(qn, nn.RMSNorm) or not isinstance(kn, nn.RMSNorm)
+            or qn.eps != kn.eps):
+        return False
+    return True
+
+
+def _make_fused_gemma_attn(base_cls, caps):
+    import sys
+
+    kq = caps.kq
+    from gmlx.cache import window_sdpa
+    from gmlx.cache.host_rows import HostRow
+    from gmlx.cache.kv_append import seal_ring_own
+
+    base_mod = base_cls.__module__
+
+    class _FusedKQuantGemmaAttention(base_cls):
+        def __call__(self, x, mask=None, cache=None, shared_kv=None,
+                     offset=None, keep_last=None, window=None):
+            B, L, _ = x.shape
+            wkw = {} if window is None else {"window": window}
+            if (
+                shared_kv is not None
+                or keep_last is not None
+                or self.training
+                or x.dtype not in (mx.bfloat16, mx.float16)
+                or not _kq_fused_device_ok(self)
+                or type(self.q_norm) is not nn.RMSNorm
+                or type(self.k_norm) is not nn.RMSNorm
+            ):
+                return super().__call__(
+                    x, mask=mask, cache=cache, shared_kv=shared_kv,
+                    offset=offset, keep_last=keep_last, **wkw)
+            off = cache.offset if cache is not None else 0
+            if isinstance(off, mx.array) and not isinstance(
+                    getattr(type(cache), "offset", None), HostRow):
+                off = mx.array(off)
+            off_arr = _rope_offset_arg(off, B)
+            if off_arr is None:
+                return super().__call__(
+                    x, mask=mask, cache=cache, shared_kv=shared_kv,
+                    offset=offset, keep_last=keep_last, **wkw)
+            queries = self.q_proj(x).reshape(B, L, self.n_heads, self.head_dim)
+            keys = self.k_proj(x).reshape(B, L, self.n_kv_heads, self.head_dim)
+            values = self.v_proj(x).reshape(
+                B, L, self.n_kv_heads, self.head_dim)
+            if (queries.dtype in (mx.bfloat16, mx.float16)
+                    and keys.dtype == queries.dtype):
+                queries, keys = kq.qk_norm_rope(
+                    queries, keys, self.q_norm.weight, self.k_norm.weight,
+                    eps=self.q_norm.eps, offsets=off_arr,
+                    base=self.rope.base, scale=self.rope.scale,
+                    traditional=False, rotary_dims=self.rope.dims)
+            else:
+                queries = self.rope(
+                    self.q_norm(queries).transpose(0, 2, 1, 3), offset=off)
+                keys = self.rope(
+                    self.k_norm(keys).transpose(0, 2, 1, 3), offset=off)
+            values = self.v_norm(values).transpose(0, 2, 1, 3)
+            if cache is not None:
+                keys, values = cache.update_and_fetch(keys, values)
+            output = window_sdpa.claim(
+                queries, keys, values, cache, self.scale,
+                window if self.is_sliding else None)
+            if output is None:
+                sdpa = sys.modules[base_mod].scaled_dot_product_attention
+                output = sdpa(
+                    queries, keys, values, cache=cache, scale=self.scale,
+                    mask=mask)
+            if (cache is not None
+                    and getattr(self.config, "num_kv_shared_layers", 0) == 0):
+                seal_ring_own(cache, output)
+            output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
+            return self.o_proj(output), (keys, values), off
+
+    _FusedKQuantGemmaAttention.__name__ = "_FusedKQuantGemmaAttention"
+    return _FusedKQuantGemmaAttention
+
+
 def _install_gemma_fusion(model, caps) -> int:
     classes: dict = {}
     n = 0
@@ -2866,11 +3064,105 @@ def _install_gemma_fusion(model, caps) -> int:
             _swap_class(m, classes, _make_fused_gemma_router, caps)
         elif caps.glue_env_on and _eligible_gemma_layer(m, caps):
             _swap_class(m, classes, _make_fused_gemma_layer, caps)
+        elif _eligible_gemma_mlp(m, caps):
+            _swap_class(m, classes, _make_fused_gemma_mlp, caps)
+        elif _eligible_gemma_attn(m, caps):
+            _swap_class(m, classes, _make_fused_gemma_attn, caps)
         else:
             continue
         n += 1
     if n:
         _link_gemma_layers(model)
+    return n
+
+
+# Regime 5: qwen3 dense layers (bit-exact plain residual norm handoff)
+
+
+def _eligible_qwen3_block(m, caps):
+    if not caps.has_norm_plain or not caps.dense_env_on:
+        return False
+    if type(m).__name__ != "TransformerBlock":
+        return False
+    mod = type(m).__module__
+    if not (mod.endswith(".qwen3") or mod.endswith(".qwen3.language")):
+        return False
+    for attr in ("self_attn", "mlp", "input_layernorm",
+                 "post_attention_layernorm"):
+        if getattr(m, attr, None) is None:
+            return False
+    return True
+
+
+def _make_fused_qwen3_block(base_cls, caps):
+    kq = caps.kq
+
+    class _FusedKQuantQwen3Block(base_cls):
+        _kq_fused_qwen3_block = True
+
+        def __call__(self, x, mask=None, cache=None):
+            ho = self.__dict__.pop("_kq_handoff", None)
+            t = x.size // x.shape[-1]
+            if (
+                self.training
+                or not _NORM_HANDOFF_ENABLED
+                or t >= 64
+                or x.dtype not in (mx.bfloat16, mx.float16)
+                or not _kq_fused_device_ok(self)
+                or not _plain_rmsnorm(self.input_layernorm, x.dtype)
+                or not _plain_rmsnorm(self.post_attention_layernorm, x.dtype)
+            ):
+                return super().__call__(x, mask=mask, cache=cache)
+            if ho is not None and ho[0] is x:
+                x_in = ho[1]
+            else:
+                x_in = self.input_layernorm(x)
+            r = self.self_attn(x_in, mask, cache)
+            pan = self.post_attention_layernorm
+            if r.dtype == x.dtype:
+                h, h_in = kq.add_rmsnorm_norm(
+                    r, x, None, pan.weight, pan.eps)
+            else:
+                h = x + r
+                h_in = pan(h)
+            r2 = self.mlp(h_in)
+            nxt = self.__dict__.get("_kq_next")
+            if (nxt is not None
+                    and r2.dtype == h.dtype
+                    and _plain_rmsnorm(nxt.input_layernorm, h.dtype)):
+                nin = nxt.input_layernorm
+                out, next_in = kq.add_rmsnorm_norm(
+                    r2, h, None, nin.weight, nin.eps)
+                object.__setattr__(nxt, "_kq_handoff", (out, next_in))
+                return out
+            return h + r2
+
+    _FusedKQuantQwen3Block.__name__ = "_FusedKQuantQwen3Block"
+    return _FusedKQuantQwen3Block
+
+
+def _link_qwen3_layers(model) -> None:
+    for _, m in model.named_modules():
+        layers = m.get("layers")
+        if not isinstance(layers, list):
+            continue
+        for a, b in zip(layers, layers[1:]):
+            if (getattr(a, "_kq_fused_qwen3_block", False)
+                    and getattr(b, "_kq_fused_qwen3_block", False)):
+                object.__setattr__(a, "_kq_next", b)
+
+
+def _install_qwen3_fusion(model, caps) -> int:
+    classes: dict = {}
+    n = 0
+    for _, m in model.named_modules():
+        if _eligible_qwen3_block(m, caps):
+            _swap_class(m, classes, _make_fused_qwen3_block, caps)
+        else:
+            continue
+        n += 1
+    if n:
+        _link_qwen3_layers(model)
     return n
 
 
@@ -2940,6 +3232,7 @@ def install_fused_moe_glu(model) -> int:
         + _install_kquant_glu_fusion(model, caps)
         + _install_kq_block_fusion(model, caps)
         + _install_gemma_fusion(model, caps)
+        + _install_qwen3_fusion(model, caps)
         + install_planar_int8_moe_fusion(model)
     )
 
