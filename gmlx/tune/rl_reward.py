@@ -125,6 +125,7 @@ def validate_prompt_items(
     *,
     system_prompt: str | None = None,
     thinking: str | None = None,
+    reasoning_effort: str | None = None,
     apply_chat_template: bool = True,
 ) -> None:
     """Validate prompt row schema and template flag conflicts before model load."""
@@ -138,6 +139,11 @@ def validate_prompt_items(
             raise ValueError(
                 "apply_chat_template=False (--no-chat-template) cannot be "
                 "combined with thinking"
+            )
+        if reasoning_effort is not None:
+            raise ValueError(
+                "apply_chat_template=False (--no-chat-template) cannot be "
+                "combined with reasoning_effort"
             )
     for idx, item in enumerate(prompts):
         if not isinstance(item, dict):
@@ -237,6 +243,7 @@ def validate_dpo_pair_items(
     *,
     system_prompt: str | None = None,
     thinking: str | None = None,
+    reasoning_effort: str | None = None,
     apply_chat_template: bool = True,
 ) -> None:
     """Validate preference pair schema (prompt plus chosen/rejected text)."""
@@ -244,6 +251,7 @@ def validate_dpo_pair_items(
         pairs,
         system_prompt=system_prompt,
         thinking=thinking,
+        reasoning_effort=reasoning_effort,
         apply_chat_template=apply_chat_template,
     )
     for idx, item in enumerate(pairs):

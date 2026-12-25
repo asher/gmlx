@@ -678,12 +678,23 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--reasoning-effort",
+        default=None,
+        metavar="LEVEL",
+        help=(
+            "Reasoning effort level for models that grade thinking depth "
+            "(mapped to the template's effort variable, default: model "
+            "template default)."
+        ),
+    )
+    p.add_argument(
         "--no-chat-template",
         action="store_true",
         default=False,
         help=(
             "Treat each row's 'prompt' text as already templated. Refuses "
-            "'messages' rows, --system-prompt, and --thinking (default: off)."
+            "'messages' rows, --system-prompt, --thinking, and "
+            "--reasoning-effort (default: off)."
         ),
     )
     p.add_argument(
@@ -853,6 +864,7 @@ def cmd_rl(argv: list[str], prog: str = "gmlx rl") -> int:
             kv_bits=a.kv_bits,
             system_prompt=a.system_prompt,
             thinking=a.thinking,
+            reasoning_effort=a.reasoning_effort,
             apply_chat_template=not a.no_chat_template,
             eval_prompts=eval_prompts or None,
             eval_dpo_pairs=eval_dpo_pairs or None,

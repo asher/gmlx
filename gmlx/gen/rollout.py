@@ -150,6 +150,7 @@ def render_prompt(
     *,
     system_prompt: str | None = None,
     thinking: str | None = None,
+    reasoning_effort: str | None = None,
     apply_chat_template: bool = True,
 ) -> tuple[str, list[int]]:
     """Render one prompt item and tokenize with single-BOS ``encode_prompt``."""
@@ -174,6 +175,11 @@ def render_prompt(
                 "apply_chat_template=False (--no-chat-template) cannot be "
                 "combined with thinking"
             )
+        if reasoning_effort is not None:
+            raise ValueError(
+                "apply_chat_template=False (--no-chat-template) cannot be "
+                "combined with reasoning_effort"
+            )
         rendered = str(item["prompt"])
     else:
         if "messages" in item:
@@ -193,8 +199,8 @@ def render_prompt(
 
         template = getattr(tokenizer, "chat_template", None) or ""
         extra = (
-            map_thinking_controls({}, thinking, None, template)
-            if thinking is not None
+            map_thinking_controls({}, thinking, reasoning_effort, template)
+            if thinking is not None or reasoning_effort is not None
             else {}
         )
         rendered = tokenizer.apply_chat_template(
@@ -244,6 +250,7 @@ def rollout_batch(
     greedy: bool = False,
     system_prompt: str | None = None,
     thinking: str | None = None,
+    reasoning_effort: str | None = None,
     apply_chat_template: bool = True,
     temperature: float = 1.0,
     top_p: float = 1.0,
@@ -325,6 +332,7 @@ def rollout_batch(
                 tokenizer,
                 system_prompt=system_prompt,
                 thinking=thinking,
+                reasoning_effort=reasoning_effort,
                 apply_chat_template=apply_chat_template,
             )
             meta = dict(item.get("meta") or {})
@@ -487,6 +495,7 @@ class MultiTurnFormatter:
         tokenizer: Any,
         *,
         thinking: str | None = None,
+        reasoning_effort: str | None = None,
         apply_chat_template: bool = True,
         max_obs_tokens: int = 512,
         default_role: str = "user",
@@ -495,6 +504,7 @@ class MultiTurnFormatter:
             raise ValueError(f"max_obs_tokens must be >= 1, got {max_obs_tokens}")
         self.tokenizer = tokenizer
         self.thinking = thinking
+        self.reasoning_effort = reasoning_effort
         self.apply_chat_template = bool(apply_chat_template)
         self.max_obs_tokens = int(max_obs_tokens)
         self._templates: dict[str, MultiTurnTurnTemplate] = {}
@@ -506,12 +516,12 @@ class MultiTurnFormatter:
         return self._templates[self.default_role]
 
     def _template_extra(self) -> dict[str, Any]:
-        if self.thinking is None:
+        if self.thinking is None and self.reasoning_effort is None:
             return {}
         from gmlx.tui.reasoning import map_thinking_controls
 
         template = getattr(self.tokenizer, "chat_template", None) or ""
-        return map_thinking_controls({}, self.thinking, None, template)
+        return map_thinking_controls({}, self.thinking, self.reasoning_effort, template)
 
     def _encode_no_special(self, text: str) -> list[int]:
         if not text:
@@ -758,6 +768,7 @@ def build_multiturn_formatter(
     tokenizer: Any,
     *,
     thinking: str | None = None,
+    reasoning_effort: str | None = None,
     apply_chat_template: bool = True,
     max_obs_tokens: int = 512,
     default_role: str = "user",
@@ -766,6 +777,7 @@ def build_multiturn_formatter(
     return MultiTurnFormatter(
         tokenizer,
         thinking=thinking,
+        reasoning_effort=reasoning_effort,
         apply_chat_template=apply_chat_template,
         max_obs_tokens=max_obs_tokens,
         default_role=default_role,
@@ -816,6 +828,7 @@ def rollout_multiturn_batch(
     greedy: bool = False,
     system_prompt: str | None = None,
     thinking: str | None = None,
+    reasoning_effort: str | None = None,
     apply_chat_template: bool = True,
     temperature: float = 1.0,
     top_p: float = 1.0,
@@ -898,6 +911,7 @@ def rollout_multiturn_batch(
             tokenizer,
             system_prompt=system_prompt,
             thinking=thinking,
+            reasoning_effort=reasoning_effort,
             apply_chat_template=apply_chat_template,
         )
         if len(prompt_ids) > max_prompt_len:

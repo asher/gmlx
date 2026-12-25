@@ -175,6 +175,7 @@ class RLConfig:
     kv_bits: int | None = None
     system_prompt: str | None = None
     thinking: str | None = None
+    reasoning_effort: str | None = None
     apply_chat_template: bool = True
     eval_prompts: Sequence[dict[str, Any]] | None = None
     eval_dpo_pairs: Sequence[dict[str, Any]] | None = None
@@ -586,12 +587,67 @@ def validate_rl_config(cfg: RLConfig) -> None:
         math.isfinite(float(cfg.grad_clip)) and float(cfg.grad_clip) >= 0.0
     ):
         raise ValueError(f"grad_clip must be >= 0, got {cfg.grad_clip}")
+    if cfg.reasoning_effort is not None and (
+        not isinstance(cfg.reasoning_effort, str) or not cfg.reasoning_effort.strip()
+    ):
+        raise ValueError(
+            f"reasoning_effort must be a non-empty string, got {cfg.reasoning_effort!r}"
+        )
+    if not cfg.apply_chat_template and cfg.reasoning_effort is not None:
+        raise ValueError(
+            "apply_chat_template=False (--no-chat-template) cannot be "
+            "combined with reasoning_effort"
+        )
     if cfg.cache_limit_gb is not None and not (
         math.isfinite(float(cfg.cache_limit_gb)) and float(cfg.cache_limit_gb) >= 0.0
     ):
         raise ValueError(
             f"cache_limit_gb must be finite and >= 0, got {cfg.cache_limit_gb}"
         )
+
+
+def validate_reasoning_effort_for_template(
+    reasoning_effort: str | None,
+    template: str | None,
+    *,
+    thinking: str | None = None,
+    bos_token: str = "",
+    eos_token: str = "",
+) -> None:
+    """Refuse an unsupported ``reasoning_effort`` for ``template`` before training."""
+    if reasoning_effort is None:
+        return
+    if not isinstance(template, str) or not template.strip():
+        raise ValueError(
+            "cannot apply --reasoning-effort: this model has no chat template"
+        )
+    from gmlx.tui.reasoning import map_thinking_controls
+
+    warnings: list[str] = []
+    map_thinking_controls({}, None, reasoning_effort, template, warn=warnings.append)
+    if warnings:
+        msg = warnings[0].removesuffix(" - ignored")
+        msg = msg.removesuffix("; reasoning_effort is likely a no-op")
+        raise ValueError(msg)
+
+    extra = map_thinking_controls({}, thinking, reasoning_effort, template)
+    from jinja2 import TemplateError
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    try:
+        render_jinja_template(
+            [[{"role": "user", "content": "x"}]],
+            chat_template=template,
+            add_generation_prompt=True,
+            bos_token=bos_token,
+            eos_token=eos_token,
+            **extra,
+        )
+    except TemplateError as exc:
+        raise ValueError(
+            f"unsupported --reasoning-effort {reasoning_effort!r} "
+            f"for chat template: {exc}"
+        ) from exc
 
 
 def _effective_rank(cfg: RLConfig) -> int:
@@ -833,6 +889,7 @@ def _max_total_tokens(
             tokenizer,
             system_prompt=cfg.system_prompt,
             thinking=cfg.thinking,
+            reasoning_effort=cfg.reasoning_effort,
             apply_chat_template=cfg.apply_chat_template,
         )
         if len(ids) > max_p:
@@ -873,6 +930,7 @@ def _encode_dpo_pairs(
             tokenizer,
             system_prompt=cfg.system_prompt,
             thinking=cfg.thinking,
+            reasoning_effort=cfg.reasoning_effort,
             apply_chat_template=cfg.apply_chat_template,
         )
         pairs.append(
@@ -1196,6 +1254,7 @@ def validate_rl_inputs(
             prompts,
             system_prompt=cfg.system_prompt,
             thinking=cfg.thinking,
+            reasoning_effort=cfg.reasoning_effort,
             apply_chat_template=cfg.apply_chat_template,
         )
     if dpo_pairs is not None:
@@ -1203,6 +1262,7 @@ def validate_rl_inputs(
             dpo_pairs,
             system_prompt=cfg.system_prompt,
             thinking=cfg.thinking,
+            reasoning_effort=cfg.reasoning_effort,
             apply_chat_template=cfg.apply_chat_template,
         )
     if cfg.eval_prompts:
@@ -1210,6 +1270,7 @@ def validate_rl_inputs(
             cfg.eval_prompts,
             system_prompt=cfg.system_prompt,
             thinking=cfg.thinking,
+            reasoning_effort=cfg.reasoning_effort,
             apply_chat_template=cfg.apply_chat_template,
         )
     if cfg.eval_dpo_pairs:
@@ -1217,6 +1278,7 @@ def validate_rl_inputs(
             cfg.eval_dpo_pairs,
             system_prompt=cfg.system_prompt,
             thinking=cfg.thinking,
+            reasoning_effort=cfg.reasoning_effort,
             apply_chat_template=cfg.apply_chat_template,
         )
     return offline_pref
@@ -1266,6 +1328,14 @@ def train_rl_model(
         has_reward=(reward_fn is not None or has_cmd),
         has_env=has_env,
     )
+    if cfg.apply_chat_template and cfg.reasoning_effort is not None:
+        validate_reasoning_effort_for_template(
+            cfg.reasoning_effort,
+            getattr(tokenizer, "chat_template", None),
+            thinking=cfg.thinking,
+            bos_token=str(getattr(tokenizer, "bos_token", None) or ""),
+            eos_token=str(getattr(tokenizer, "eos_token", None) or ""),
+        )
     log = log_fn or (lambda _msg: None)
 
     if out_path is not None:
@@ -1516,6 +1586,7 @@ def train_rl_model(
             build_multiturn_formatter(
                 tokenizer,
                 thinking=cfg.thinking,
+                reasoning_effort=cfg.reasoning_effort,
                 apply_chat_template=cfg.apply_chat_template,
                 max_obs_tokens=cfg.max_obs_tokens,
             )
@@ -1801,6 +1872,7 @@ def train_rl_model(
                             greedy=True,
                             system_prompt=cfg.system_prompt,
                             thinking=cfg.thinking,
+                            reasoning_effort=cfg.reasoning_effort,
                             apply_chat_template=cfg.apply_chat_template,
                             on_env_error=cfg.on_env_error,
                             episode_id_prefix="eval:",
@@ -1829,6 +1901,7 @@ def train_rl_model(
                         greedy=True,
                         system_prompt=cfg.system_prompt,
                         thinking=cfg.thinking,
+                        reasoning_effort=cfg.reasoning_effort,
                         apply_chat_template=cfg.apply_chat_template,
                     )
                 er, ev, n_err = _score_batch(step_label, etrajs)
@@ -2104,6 +2177,7 @@ def train_rl_model(
                                     greedy=False,
                                     system_prompt=cfg.system_prompt,
                                     thinking=cfg.thinking,
+                                    reasoning_effort=cfg.reasoning_effort,
                                     apply_chat_template=cfg.apply_chat_template,
                                     temperature=cfg.temperature,
                                     on_env_error=cfg.on_env_error,
@@ -2136,6 +2210,7 @@ def train_rl_model(
                                 greedy=False,
                                 system_prompt=cfg.system_prompt,
                                 thinking=cfg.thinking,
+                                reasoning_effort=cfg.reasoning_effort,
                                 apply_chat_template=cfg.apply_chat_template,
                                 temperature=cfg.temperature,
                             )
@@ -2262,6 +2337,7 @@ def train_rl_model(
                             greedy=False,
                             system_prompt=cfg.system_prompt,
                             thinking=cfg.thinking,
+                            reasoning_effort=cfg.reasoning_effort,
                             apply_chat_template=cfg.apply_chat_template,
                             temperature=cfg.temperature,
                             on_env_error=cfg.on_env_error,
@@ -2288,6 +2364,7 @@ def train_rl_model(
                         greedy=False,
                         system_prompt=cfg.system_prompt,
                         thinking=cfg.thinking,
+                        reasoning_effort=cfg.reasoning_effort,
                         apply_chat_template=cfg.apply_chat_template,
                         temperature=cfg.temperature,
                     )
@@ -2853,6 +2930,24 @@ def train_rl(
 
     pf = preflight(resolved, hf_source=cfg.hf_source)
     base_arch = pf.arch
+    if cfg.apply_chat_template and cfg.reasoning_effort is not None:
+        from gmlx.load.tokenizer import bundled_chat_template_for_arch
+
+        tmpl = bundled_chat_template_for_arch(base_arch)
+        if not tmpl:
+            header_path = pf.shards[0] if getattr(pf, "shards", None) else resolved
+            if os.path.isfile(header_path):
+                from gmlx.load.gguf_meta import read_string
+                from gmlx.load.headerscan import scan_gguf
+
+                kv = scan_gguf(header_path, include_tensors=False).kv
+                tmpl = read_string(kv, "tokenizer.chat_template")
+        if tmpl:
+            validate_reasoning_effort_for_template(
+                cfg.reasoning_effort,
+                tmpl,
+                thinking=cfg.thinking,
+            )
     if cfg.adapter_type == "cvec":
         from gmlx.load.cvec import cvec_arch_refusal, parse_layer_spec
         from gmlx.load.gguf_meta import read_int
