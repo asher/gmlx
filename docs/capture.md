@@ -18,6 +18,7 @@ MoE models whose experts stream from disk (`--stream-experts` and
 without loading a base model.
 
 - [Choose what to capture](#choose-what-to-capture)
+- [Key terms](#key-terms)
 - [Linear probes on the residual stream](#linear-probes-on-the-residual-stream)
 - [Closed-form LoRA editing](#closed-form-lora-editing)
 - [Routed experts on MoE models](#routed-experts-on-moe-models)
@@ -67,6 +68,24 @@ names = sorted({n.split(".", 2)[2].removesuffix(".weight")
 print("\n".join(names))
 '
 ```
+
+## Key terms
+
+Short definitions also live in the [glossary](glossary.md):
+
+- Residual stream: the activation vector passed from one decoder layer to the
+  next as the model reads a prompt and writes a reply.
+- Control vector: one small float32 vector per steered layer added to the
+  residual stream during inference to nudge style or behavior without
+  modifying model weights. A negative strength reverses the direction.
+- Linear probe: a lightweight classifier trained on captured layer activations
+  to see which layers separate two prompt categories.
+- Closed-form LoRA edit: a weight-patch LoRA solved directly from captured
+  layer inputs and outputs without gradient descent.
+- KL divergence and `gmlx kld`: `mean_kld` measures how far an edited model's
+  next-token probabilities moved from the base model on held-out text (zero
+  means identical), and `same_top_p` is the share of positions keeping the
+  same top predictions.
 
 ## Linear probes on the residual stream
 
@@ -416,7 +435,14 @@ curl localhost:8080/v1/chat/completions -d '{
 
 To optimize control vectors directly with RLVR, DPO, SimPO or ES instead of
 contrast captures, pass `--adapter-type cvec` to `gmlx rl` (see
-[Adapter types](rl-reference.md#adapter-types)).
+[Adapter types](rl-reference.md#adapter-types)). For end-to-end walkthroughs,
+see
+[`examples/capture/control-vectors.ipynb`](https://github.com/asher/gmlx/blob/main/examples/capture/control-vectors.ipynb)
+(steer tone and brevity without training weights using `capture`, `cvec make`,
+`cvec merge`, `kld`, and live strength changes) and
+[`examples/rl/adapter-types-and-cvec-rl.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/adapter-types-and-cvec-rl.ipynb)
+(compare all four adapter types and train control vectors with
+`gmlx rl --adapter-type cvec`).
 
 ## Measure drift with gmlx kld
 
@@ -443,20 +469,29 @@ and parity details against `llama-perplexity`.
 
 ## Example notebooks
 
-Two self-contained Jupyter notebooks under `examples/capture/` run end to
+Three self-contained Jupyter notebooks under `examples/capture/` run end to
 end on any Apple Silicon Mac with a local GGUF (no external dataset
 downloads required):
 
+- [`examples/capture/control-vectors.ipynb`](https://github.com/asher/gmlx/blob/main/examples/capture/control-vectors.ipynb):
+  steers tone and brevity without training weights by capturing paired prompts
+  with `--rows`, choosing layers from `raw_l2` separation, building and
+  merging vectors with `gmlx cvec make` (`mean` and `pca`) and
+  `gmlx cvec merge`, calibrating strength with `gmlx kld`, and adjusting
+  steering live without reloading.
 - [`examples/capture/concise-thinking-lora.ipynb`](https://github.com/asher/gmlx/blob/main/examples/capture/concise-thinking-lora.ipynb):
-  captures base, concise and `--no-think` anchor sites on a thinking model,
-  plots layer separation, fits an anchor-regularized GGUF LoRA, scores KLD
-  across strengths, and compares greedy generations across `-1.5` to `+2.5`
-  with no system prompt.
+  shortens reasoning traces on a thinking model without gradient descent by
+  capturing base, concise and `--no-think` anchor sites, fitting a closed-form
+  GGUF LoRA, scoring drift with `gmlx kld`, and comparing greedy outputs from
+  `-1.5` to `+2.5` with no system prompt.
 - [`examples/capture/false-premise-probe.ipynb`](https://github.com/asher/gmlx/blob/main/examples/capture/false-premise-probe.ipynb):
-  contrasts a naive wording-mismatched split against a matched-syntax
-  true/false-premise split, evaluates linear probes across every layer on an
-  unseen phrasing template, and plots the layer-wise held-out AUROC curve and
-  peak-layer score separation.
+  finds which layers detect a false premise rather than surface wording by
+  comparing linear probes trained on wording-mismatched vs matched-syntax
+  splits, evaluated on an unseen phrasing template with per-layer AUROC plots.
+
+For RL-trained control vectors alongside `lora`, `vera`, and `tinylora`,
+see
+[`examples/rl/adapter-types-and-cvec-rl.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/adapter-types-and-cvec-rl.ipynb).
 
 ## Limitations
 

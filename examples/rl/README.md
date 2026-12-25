@@ -1,0 +1,29 @@
+# Reinforcement learning examples
+
+Self-contained Jupyter notebooks covering `gmlx rl` and `gmlx.tune.rl`:
+single-turn RLVR, preference optimization, adapter continuation and stacking,
+multi-turn interactive environments, and all four adapter types (`lora`,
+`vera`, `tinylora`, `cvec`). Each notebook runs locally on Apple Silicon with a
+small GGUF chat model and no external dataset downloads.
+
+| Notebook | What it covers |
+| --- | --- |
+| `rlvr-and-dpo.ipynb` | Improve arithmetic and concise answers with LoRA (`dr_grpo`, `init_adapter`, stacked DPO, `simpo`, `kld`). |
+| `multiturn-env-rlvr.ipynb` | Teach a 4-turn binary-search game from interactive feedback (Python env, JSONL `--env-cmd`, `kld`). |
+| `adapter-types-and-cvec-rl.ipynb` | Compare size, drift, and steering across `lora`, `vera`, `tinylora`, and `cvec` (DPO, `kld`, RLVR). |
+
+## Quick setup
+
+Pull a small chat model or point `GMLX_MODEL` at an existing local GGUF or
+`gmlx.yaml` model id:
+
+```sh
+gmlx pull hf:unsloth/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf --to .
+export GMLX_MODEL=Qwen3-0.6B-Q8_0.gguf
+export GMLX_WORK_DIR=./rl-work
+```
+
+See [Reinforcement learning](../../docs/rl.md),
+[Preference optimization and SFT continuation](../../docs/rl-preference.md),
+and [RL reference](../../docs/rl-reference.md) for the full guides and API
+details.

@@ -324,7 +324,10 @@ Per-item errors follow `--on-env-error`: `abort` (default) stops the run
 cleanly, `mask` immediately ends that episode and drops it from group
 stats and loss, and `zero` ends that episode with `0.0` for the failed
 turn while keeping earlier turns' cumulative reward in training. Worker
-crashes, timeouts, and malformed responses always abort cleanly.
+crashes, timeouts, and malformed responses always abort cleanly. To teach a
+model a 4-turn binary-search game from interactive feedback using both `--env`
+and `--env-cmd`, see
+[`examples/rl/multiturn-env-rlvr.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/multiturn-env-rlvr.ipynb).
 
 ## Algorithms and training settings
 
@@ -549,7 +552,13 @@ may need a lower rate than `1e-5`.
 
 See [Control vectors](capture.md#control-vectors) for building contrast
 vectors with `gmlx cvec make`, inspecting files with `gmlx cvec inspect`,
-and serving per-request strengths.
+and serving per-request strengths. For runnable walkthroughs, see
+[`examples/rl/adapter-types-and-cvec-rl.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/adapter-types-and-cvec-rl.ipynb)
+(compare disk size, drift, and runtime steering across `lora`, `vera`,
+`tinylora`, and `cvec`) and
+[`examples/capture/control-vectors.ipynb`](https://github.com/asher/gmlx/blob/main/examples/capture/control-vectors.ipynb)
+(steer tone and brevity without training weights via contrastive capture,
+`pca`, merging, and live strength changes).
 
 ## Memory preflight and tuning knobs
 
@@ -716,7 +725,9 @@ layers). Pass `log_fn=print` to stream step logs (the default is silent).
 Use `train_rl_model(model, tokenizer, model_config, ...)` when you
 already hold a loaded model from `load_model()`. Note that `load_model()`
 returns `(model, config, tokenizer)`, while `train_rl_model()` takes
-`tokenizer` second and `model_config` third, and returns a summary `dict`.
+`tokenizer` second and `model_config` third, and returns a summary `dict`. See
+[`examples/rl/README.md`](https://github.com/asher/gmlx/blob/main/examples/rl/README.md)
+for runnable Python API notebooks.
 
 ## Limitations
 

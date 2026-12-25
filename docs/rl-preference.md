@@ -261,5 +261,11 @@ or rerun with fewer `--steps`.
 - [Control vectors](capture.md#control-vectors): applying, inspecting,
   and serving exported control-vector GGUFs.
 - [CLI reference](cli.md#gmlx-rl): every `gmlx rl` flag and default.
-- [Example notebook](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb):
-  end-to-end RLVR, `--init-adapter`, DPO, SimPO, and `gmlx kld`.
+- [`examples/rl/rlvr-and-dpo.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/rlvr-and-dpo.ipynb):
+  improve verifiable arithmetic and concise answers with LoRA adapters using
+  RLVR, `--init-adapter`, `--stack-init-adapter`, stacked delta-only DPO,
+  offline and online SimPO, and `gmlx kld`.
+- [`examples/rl/adapter-types-and-cvec-rl.ipynb`](https://github.com/asher/gmlx/blob/main/examples/rl/adapter-types-and-cvec-rl.ipynb):
+  compare disk size, drift, and runtime steering across `lora`, `vera`,
+  `tinylora`, and `cvec` on the same preference task, plus RLVR
+  control-vector steering.
