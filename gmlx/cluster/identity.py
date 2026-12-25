@@ -176,12 +176,13 @@ def node_info(node_id: str, name: str) -> dict:
     """Everything this node tells a peer, without the nonce: the HELLO
     fields and the node fields."""
     return {"proto": PROTO, "node_id": node_id, "name": name, **versions(),
-            "source": source_hash(), "chip": chip(), "ram": ram_bytes()}
+            "source": source_hash(), "chip": chip(), "ram": ram_bytes(),
+            "reclaim": True}
 
 
 # What HELLO carries before AUTH, and what crosses only after it.
 HELLO_FIELDS = ("proto", "node_id", "name", "port")
-NODE_FIELDS = ("gmlx", "kq", "mlx", "source", "chip", "ram")
+NODE_FIELDS = ("gmlx", "kq", "mlx", "source", "chip", "ram", "reclaim")
 _FIELD_CHARS = 200
 
 
@@ -212,15 +213,17 @@ def node_fields(info: dict) -> dict:
 
 def peer_node_fields(meta) -> dict | None:
     """A peer's node fields from the meta of the AUTH frame that carries
-    them, as strings :func:`shown` makes and a RAM byte count, or None when
-    there are none."""
+    them, as strings :func:`shown` makes, a RAM byte count, and boolean
+    capabilities, or None when there are none."""
     node = meta.get("node") if isinstance(meta, dict) else None
     if not isinstance(node, dict):
         return None
-    out: dict = {k: shown(node.get(k)) for k in NODE_FIELDS if k != "ram"}
+    out: dict = {k: shown(node.get(k)) for k in NODE_FIELDS
+                 if k not in ("ram", "reclaim")}
     ram = node.get("ram")
     out["ram"] = (ram if isinstance(ram, int) and not isinstance(ram, bool)
                   and 0 <= ram <= (1 << 64) - 1 else 0)
+    out["reclaim"] = node.get("reclaim") is True
     return out
 
 

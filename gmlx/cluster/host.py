@@ -541,6 +541,7 @@ class SegmentHost:
     def _load(self, owner: object | None = None) -> None:
         from gmlx.envflags import thread_env
         from gmlx.gen.prefill_decay import set_thread_untracked_weights_owner
+        from gmlx.memory.peaks import gpu_work_scope
         from gmlx.stream.table_stream import segment_table_context
 
         self._loading = True
@@ -548,7 +549,8 @@ class SegmentHost:
             set_thread_untracked_weights_owner(owner)
         try:
             with (thread_env(self.spec.env),
-                  segment_table_context(self.spec.path, self.spec.tables)):
+                  segment_table_context(self.spec.path, self.spec.tables),
+                  gpu_work_scope(self, "segment_load")):
                 self._load_layers()
         finally:
             if owner is not None:
@@ -606,9 +608,18 @@ class SegmentHost:
         """Apply one cache op to the held caches; returns the reply's meta.
         The change in live caches goes to ``count_rows``, and the change in
         the peer snapshots to the pool."""
+        from gmlx.memory.peaks import gpu_work_scope
+
         before = self.live
         try:
-            return self._apply(Op(op), handles, meta, new)
+            op_enum = Op(op)
+            scope = (
+                contextlib.nullcontext()
+                if op_enum in (Op.CACHE_FREE, Op.CACHE_TRIM)
+                else gpu_work_scope(self, "segment_cache")
+            )
+            with scope:
+                return self._apply(op_enum, handles, meta, new)
         finally:
             if op != Op.CACHE_FREE:
                 for h in handles:
@@ -633,10 +644,13 @@ class SegmentHost:
         no caches for 0, which the run makes a request's cache. Returns the
         hidden state, its last ``keep`` columns for a non-zero ``keep``,
         and the carry as wire tensors, and the reply's meta."""
+        from gmlx.memory.peaks import gpu_work_scope
+
         before = self.live
         counted = False
         try:
-            res = self._forward(handle, tensors, keep)
+            with gpu_work_scope(self, "segment_forward"):
+                res = self._forward(handle, tensors, keep)
             counted = True
             return res
         finally:
@@ -671,16 +685,13 @@ class SegmentHost:
         if rows > MAX_BATCH_ROWS:
             raise SegmentOpError(Status.E_REFUSED, (
                 f"a hidden state of {rows} rows exceeds the {MAX_BATCH_ROWS} limit"))
-        transient = self._forward_transient(h, held)
         if held is not None:
             if rows != held.rows:
                 raise SegmentOpError(Status.E_PROTO, (
                     f"a hidden state of {rows} rows for a cache of {held.rows}"))
             grow = self._grow_for(held, int(h.shape[1]))
             promote = 0 if held.live else held.nbytes
-            self._admit(grow + transient, "a FORWARD", promote=promote, keep=handle)
-        elif transient > 0:
-            self._admit(transient, "a FORWARD")
+            self._admit(grow, "a FORWARD", promote=promote, keep=handle)
         caches = held.caches if held is not None else None
         start, end = self.spec.start, self.spec.end
         aux = self.adapter.local_aux(trunk, h, caches, start, end, carry)
@@ -875,6 +886,15 @@ class SegmentHost:
             room = ram_bytes() - self.cache_bytes
         if nbytes <= int(room):
             return
+        # Step a order: clear MLX's buffer cache first, then drop peer
+        # snapshots (preserving keep) before touching audio_rows or decode arena.
+        _clear_cache()
+        room_after = self.headroom()
+        if room_after is not None:
+            room = room_after
+            if nbytes <= int(room):
+                return
+        pending_now = 0
         sr = getattr(self, "snapshot_room", None)
         take_fn = getattr(sr, "take", None)
         if callable(take_fn):
@@ -896,7 +916,7 @@ class SegmentHost:
 
                 self._drop_taken(taken)
                 seen = cluster_memory.peer_landings()
-                _clear_idle_cache()
+                _clear_cache()
                 room = self.headroom()
                 if room is None:
                     from .identity import ram_bytes
@@ -905,10 +925,11 @@ class SegmentHost:
                     if nbytes <= int(room):
                         return
                 else:
-                    if nbytes <= int(room) + _pending():
+                    pending_now = _pending()
+                    if nbytes <= int(room) + pending_now:
                         return
                     if cluster_memory.peer_landings() != seen:
-                        _clear_idle_cache()
+                        _clear_cache()
                         room = self.headroom()
                         if room is None:
                             from .identity import ram_bytes
@@ -916,8 +937,29 @@ class SegmentHost:
                             room = ram_bytes() - self.cache_bytes
                             if nbytes <= int(room):
                                 return
-                        elif nbytes <= int(room) + _pending():
-                            return
+                        else:
+                            pending_now = _pending()
+                            if nbytes <= int(room) + pending_now:
+                                return
+        # Still short after peer snapshots: escalate to remaining off-engine
+        # Step a participants (audio_rows only; never DecodeFeeder arena off
+        # the engine thread, and never arm the 2 GiB cap on a follower).
+        try:
+            from gmlx.memory import reclaim as _mem_reclaim
+
+            _mem_reclaim.run_step_a(
+                int(max(64e6, nbytes - (int(room) + pending_now))),
+                include_arena=False,
+                include_peer_snapshots=False,
+                set_cache_cap=False,
+            )
+            room_after = self.headroom()
+            if room_after is not None:
+                room = room_after
+                if nbytes <= int(room) + pending_now:
+                    return
+        except Exception:
+            _log.debug("cluster: follower Step a failed before E_NO_ROOM", exc_info=True)
         avail = max(left - promote, int(room), 0)
         need = max(nbytes, promote)
         raise SegmentOpError(Status.E_NO_ROOM, (
@@ -1368,10 +1410,14 @@ class SegmentHost:
 
 
 def _headroom() -> int | None:
-    """This Mac's headroom as a FORWARD reply reports it, or None."""
-    from gmlx.memory.reclaim import node_memory_report
+    """This Mac's measured headroom for follower admission, or None."""
+    from gmlx.memory.ceiling import macos_headroom_bytes
+    from gmlx.memory.reclaim import landed_in_cache
 
-    return node_memory_report()["headroom_bytes"]
+    head = macos_headroom_bytes()
+    if head is None:
+        return None
+    return int(head) + int(landed_in_cache())
 
 
 _FP16_KV_ENV = {
@@ -2031,7 +2077,7 @@ class Hosting:
         self._links: dict = {}
         self._lock = threading.Lock()
         self._ids = itertools.count(1)
-        for op in (Op.LOAD, Op.UNLOAD, Op.FORWARD, *_CACHE_OPS):
+        for op in (Op.LOAD, Op.UNLOAD, Op.RECLAIM, Op.FORWARD, *_CACHE_OPS):
             listener.handle(op, self._serve)
         listener.on_session_end(self._end)
         listener.stat_provider = self.stat
@@ -2084,12 +2130,67 @@ class Hosting:
                 return self._load(s, req)
             if req.op == Op.UNLOAD:
                 return self._unload(s, req)
+            if req.op == Op.RECLAIM:
+                return self._reclaim(s, req)
             if req.op == Op.FORWARD:
                 return self._forward(s, req)
             return self._cache(s, req)
         except SegmentOpError as e:
             return req.reply(status=e.status,
                              meta={**e.meta, "error": f"{self.listener.name}: {e.message}"})
+
+    def _reclaim(self, s, req: Frame) -> Frame:
+        """Follower reclaim handler running on the link/listener worker thread.
+
+        Never blocks behind a busy SegmentHost forward thread and never sheds
+        the caller's own segment (identified by ``req.model``).
+        """
+        from gmlx.memory import ceiling as _mem_ceiling
+        from gmlx.memory import policy as _mem_policy
+        from .identity import ram_bytes as _ram_bytes
+        from .placement import MAX_PEER_BYTES
+
+        link = self._link(s)
+        with self._lock:
+            entry = link.models.get(req.model)
+        if entry is None:
+            raise SegmentOpError(
+                Status.E_NOT_FOUND, f"no segment {req.model} on this link"
+            )
+        meta = req.meta if isinstance(req.meta, dict) else {}
+        want = meta.get("want_bytes")
+        limit = int(
+            _mem_ceiling.macos_gpu_limit_bytes()
+            or _ram_bytes()
+            or MAX_PEER_BYTES
+        )
+        if (
+            isinstance(want, bool)
+            or not isinstance(want, int)
+            or want <= 0
+            or want > max(1, limit)
+        ):
+            raise SegmentOpError(
+                Status.E_PROTO,
+                f"RECLAIM want_bytes must be an int in 1..{limit}",
+            )
+        stages = meta.get("stages")
+        if (
+            not isinstance(stages, list)
+            or not stages
+            or any(
+                not isinstance(st, str) or st not in ("c", "d")
+                for st in stages
+            )
+        ):
+            raise SegmentOpError(
+                Status.E_PROTO,
+                "RECLAIM stages must be a non-empty subset of ['c', 'd']",
+            )
+        result = _mem_policy.follower_reclaim(
+            want, stages, exclude_entry=entry
+        )
+        return req.reply(meta=result)
 
     def _reply_flags(self, s) -> int:
         """DRAINING while a segment the link of ``s`` loaded drains for a

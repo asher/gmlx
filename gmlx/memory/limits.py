@@ -14,9 +14,11 @@ Resolution rules:
      to ``ceiling.wired_cap_bytes()`` when ``install_wired_cap`` is active.
   3. With no holds and no outside asks, restore 0.
 - memory_limit:
-  Newest hold wins; releasing a holder puts back the newest remaining hold,
-  or MLX's default limit when none remain. External writes detected via
-  ``mx.get_memory_limit()`` stand over older holds.
+  Any active ``cap`` hold (lower cap such as wired_cap or throttle) takes
+  min(active caps). Otherwise active ``raise`` holds take max(active raises).
+  Plain ``set`` holds fall back to newest-wins; releasing a holder restores
+  the remaining resolved limit or MLX's default limit when none remain.
+  External writes detected via ``mx.get_memory_limit()`` stand over older holds.
 - cache_limit:
   Resolved limit is min(newest base ``set`` hold or MLX base, all active
   ``lower`` holds), where 0 is a valid minimum. Releasing any holder
@@ -423,7 +425,7 @@ def _limit_memory_to_cap(cap: float) -> None:
         )
         return
     try:
-        prev = hold("memory", "wired_cap", int(cap), "set", holder="wired_cap")
+        prev = hold("memory", "wired_cap", int(cap), "cap", holder="wired_cap")
     except Exception:
         _log.warning(
             "[memory] set_memory_limit failed; the MLX memory "
@@ -635,12 +637,32 @@ def _mlx_setter(kind: str):
 
 
 def _resolve_memory_locked() -> tuple[int | None, str | None]:
-    """Newest memory hold wins; base restored when none remain."""
+    """Raise-vs-cap resolution for memory_limit.
+
+    Newest 'set' hold (or MLX base) establishes the baseline; active 'raise'
+    holds raise it to max(baseline, raises); active 'cap'/'lower' holds cap
+    the result to min(value, caps).
+    """
     entries = _HELD["memory"]
     if not entries:
         return _BASE["memory"], None
-    _key, holder, _how, limit = entries[-1]
-    return limit, holder
+    val: int | None = _BASE["memory"]
+    holder_out: str | None = None
+    for _key, holder, how, limit in entries:
+        if how == "set":
+            val = limit
+            holder_out = holder
+    for _key, holder, how, limit in entries:
+        if how == "raise":
+            if val is None or limit > val:
+                val = limit
+                holder_out = holder
+    for _key, holder, how, limit in entries:
+        if how in ("cap", "lower"):
+            if val is None or limit < val:
+                val = limit
+                holder_out = holder
+    return val, holder_out
 
 
 def _resolve_cache_locked() -> tuple[int | None, str | None]:
@@ -781,7 +803,7 @@ def hold(
     """Register or update a hold on ``memory`` or ``cache`` limit."""
     if kind not in ("memory", "cache"):
         raise ValueError(f"unsupported limit kind: {kind!r}")
-    if how not in ("set", "lower"):
+    if how not in ("set", "lower", "cap", "raise"):
         raise ValueError(f"unsupported hold mode: {how!r}")
     if limit is None or isinstance(limit, bool):
         raise TypeError(f"limit must be an int, got {type(limit).__name__}")

@@ -669,6 +669,8 @@ def capture() -> dict:
     rec = _mem_reclaim()
     routes = _routes_mod()
     ra = _table_readahead()
+    peaks = sys.modules.get("gmlx.memory.peaks")
+    tg = sys.modules.get("gmlx.serve.tick_guard")
     state = {
         "env": dict(os.environ),
         "formatwarning": warnings.formatwarning,
@@ -729,6 +731,32 @@ def capture() -> dict:
             if routes is not None else None
         ),
         "table_sample": (dict(ra._SAMPLE) if ra is not None else None),
+        "server_reserve_gb": getattr(ceil, "_SERVER_RESERVE_GB", 0.0),
+        "reserve_env_warned": getattr(ceil, "_RESERVE_ENV_WARNED", False),
+        "preflight_env_warned": getattr(gov, "_PREFLIGHT_ENV_WARNED", False),
+        "admit_reserve_warned": getattr(gov, "_ADMIT_RESERVE_WARNED", False),
+        "governor_band_stats": (
+            (gov._STATS.get("band", "green"), gov._STATS.get("band_changed_at", 0.0))
+            if gov is not None else ("green", 0.0)
+        ),
+        "pressure_state": (
+            (gov._PRESSURE_STAGE, gov._PRESSURE_AT, gov._PRESSURE_NEED,
+             gov._KERNEL_COLLAPSING)
+            if gov is not None else ("none", 0.0, 0.0, False)
+        ),
+        "reclaim_stats": (
+            (dict(rec._RECLAIM_STATS), dict(rec._PEER_RECLAIM_STATS),
+             rec._STEP_A_CAP_HELD, rec._STEP_A_CLEAN_STREAK)
+            if rec is not None else None
+        ),
+        "peaks_stats": (dict(peaks._STATS) if peaks is not None else None),
+        "paused_state": (
+            (
+                {gid: (ref, set(uids)) for gid, (ref, uids) in tg._PAUSED_BY_GEN.items()},
+                dict(tg._PAUSED_STATS),
+            )
+            if tg is not None and hasattr(tg, "_PAUSED_BY_GEN") else None
+        ),
     }
     devices = [mx.cpu] + ([mx.gpu] if _gpu() else [])
     for d in devices:
@@ -943,6 +971,73 @@ def restore(state: dict) -> list:
                 changed.append("table_readahead sample")
                 ra._SAMPLE.clear()
                 ra._SAMPLE.update(want_sample)
+    if ceil is not None:
+        if ceil._SERVER_RESERVE_GB != state["server_reserve_gb"]:
+            changed.append("server_reserve_gb")
+            ceil._SERVER_RESERVE_GB = state["server_reserve_gb"]
+        if ceil._RESERVE_ENV_WARNED != state["reserve_env_warned"]:
+            ceil._RESERVE_ENV_WARNED = state["reserve_env_warned"]
+    if gov is not None:
+        if gov._PREFLIGHT_ENV_WARNED != state["preflight_env_warned"]:
+            gov._PREFLIGHT_ENV_WARNED = state["preflight_env_warned"]
+        if gov._ADMIT_RESERVE_WARNED != state["admit_reserve_warned"]:
+            gov._ADMIT_RESERVE_WARNED = state["admit_reserve_warned"]
+        want_band, want_band_at = state["governor_band_stats"]
+        if (
+            gov._STATS.get("band") != want_band
+            or gov._STATS.get("band_changed_at") != want_band_at
+        ):
+            gov._STATS["band"] = want_band
+            gov._STATS["band_changed_at"] = want_band_at
+        cur_ps = (gov._PRESSURE_STAGE, gov._PRESSURE_AT, gov._PRESSURE_NEED,
+                  gov._KERNEL_COLLAPSING)
+        if cur_ps != state["pressure_state"]:
+            changed.append("memory pressure state")
+            (gov._PRESSURE_STAGE, gov._PRESSURE_AT, gov._PRESSURE_NEED,
+             gov._KERNEL_COLLAPSING) = state["pressure_state"]
+    if rec is not None:
+        want_rs = state["reclaim_stats"]
+        if want_rs is None:
+            want_rs = ({k: 0 for k in rec._RECLAIM_STATS},
+                       {k: 0 for k in rec._PEER_RECLAIM_STATS}, False, 0)
+        cur_rs = (rec._RECLAIM_STATS, rec._PEER_RECLAIM_STATS,
+                  rec._STEP_A_CAP_HELD, rec._STEP_A_CLEAN_STREAK)
+        if cur_rs != want_rs:
+            changed.append("reclaim stats")
+            with rec._REG_LOCK:
+                rec._RECLAIM_STATS.clear()
+                rec._RECLAIM_STATS.update(want_rs[0])
+                rec._PEER_RECLAIM_STATS.clear()
+                rec._PEER_RECLAIM_STATS.update(want_rs[1])
+                rec._STEP_A_CAP_HELD = want_rs[2]
+                rec._STEP_A_CLEAN_STREAK = want_rs[3]
+    peaks = sys.modules.get("gmlx.memory.peaks")
+    if peaks is not None:
+        want_pk = state["peaks_stats"] or {k: 0 for k in peaks._STATS}
+        if (peaks._STATS != want_pk or peaks._ACTIVE_WORK
+                or peaks._ACTIVE_CHUNKS
+                or len(peaks._MODEL_PEAKS) or peaks._NON_WEAKREF_PEAKS):
+            changed.append("memory.peaks state")
+            peaks.reset_for_tests()
+            peaks._STATS.update(want_pk)
+    tg = sys.modules.get("gmlx.serve.tick_guard")
+    if tg is not None and hasattr(tg, "_PAUSED_BY_GEN"):
+        want_tg = state["paused_state"] or (
+            {}, {k: (0.0 if isinstance(v, float) else 0)
+                 for k, v in tg._PAUSED_STATS.items()}
+        )
+        cur_paused = {
+            gid: (ref, set(uids))
+            for gid, (ref, uids) in tg._PAUSED_BY_GEN.items()
+        }
+        if cur_paused != want_tg[0] or tg._PAUSED_STATS != want_tg[1]:
+            changed.append("tick_guard paused state")
+            with tg._PAUSED_LOCK:
+                tg._PAUSED_BY_GEN.clear()
+                for gid, (ref, uids) in want_tg[0].items():
+                    tg._PAUSED_BY_GEN[gid] = (ref, set(uids))
+                tg._PAUSED_STATS.clear()
+                tg._PAUSED_STATS.update(want_tg[1])
     for d, stream in state["streams"].items():
         if mx.default_stream(d) != stream:
             changed.append(f"stream {getattr(d, 'name', d)}")

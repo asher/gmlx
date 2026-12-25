@@ -20,7 +20,7 @@ import logging
 import sys
 import threading
 import weakref
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 
 _log = logging.getLogger(__name__)
 
@@ -79,8 +79,8 @@ def register_reclaimable(
 ) -> None:
     """Register an evictable cache family participant under ``(kind, name)``.
 
-    ``evict_fn(want: int) -> int`` evicts or schedules reclaim up to ``want``
-    bytes and returns the reclaimed or scheduled bytes.
+    ``evict_fn(want: int) -> tuple[int, int]`` evicts or schedules reclaim up
+    to ``want`` bytes and returns ``(freed_now, pending)``.
     """
     with _REG_LOCK:
         _PARTICIPANTS[name] = (kind, bytes_fn, evict_fn)
@@ -107,14 +107,13 @@ def register_cache(name: str, bytes_fn: Callable, evict_fn: Callable) -> None:
     """Register a reclaimable cache for governor eviction."""
     kind = name.split(":", 1)[0]
 
-    def _evict_bytes(want: int) -> int:
+    def _evict_bytes(want: int) -> tuple[int, int]:
         want_i = int(want)
         if want_i <= 0:
-            return 0
+            return 0, 0
         have = float(bytes_fn() or 0)
-        if have <= 0:
-            return 0
-        return int(evict_fn(min(1.0, want_i / have)) or 0)
+        frac = 1.0 if have <= 0 else min(1.0, want_i / have)
+        return int(evict_fn(frac) or 0), 0
 
     with _REG_LOCK:
         _REG[name] = (bytes_fn, evict_fn)
@@ -139,16 +138,27 @@ def _register_weak(refs: dict, name: str, holder) -> bool:
         ref = weakref.ref(holder)
         refs[name] = ref
 
-    def _bytes():
-        h = ref()
-        return h.governor_bytes() if h is not None else 0
+        def _bytes():
+            h = ref()
+            return h.governor_bytes() if h is not None else 0
 
-    def _evict(fraction):
-        h = ref()
-        return h.governor_evict(fraction) if h is not None else 0
+        def _evict(fraction):
+            h = ref()
+            return h.governor_evict(fraction) if h is not None else 0
 
-    register_cache(name, _bytes, _evict)
-    return True
+        register_cache(name, _bytes, _evict)
+        # Prefer direct byte-targeted evict_bytes(want) on _PARTICIPANTS when available.
+        if hasattr(holder, "evict_bytes"):
+            kind = name.split(":", 1)[0]
+
+            def _evict_direct(want: int) -> tuple[int, int]:
+                h = ref()
+                if h is None or int(want) <= 0:
+                    return 0, 0
+                return int(h.evict_bytes(int(want)) or 0), 0
+
+            _PARTICIPANTS[name] = (kind, _bytes, _evict_direct)
+        return True
 
 
 def _apc_name(mgr) -> str:
@@ -188,13 +198,13 @@ def _maybe_register_apc(gen) -> None:
                 side_b, anc_b = side_index_bytes(h)
             return anc_b if which == "anchors" else side_b
 
-        def _side_evict(which: str, want: int) -> int:
+        def _side_evict(which: str, want: int) -> tuple[int, int]:
             h = ref()
             if h is None:
-                return 0
+                return 0, 0
             from gmlx.cache.snapshot import evict_side_index_bytes
 
-            return evict_side_index_bytes(h, which, int(want))
+            return int(evict_side_index_bytes(h, which, int(want))), 0
 
         _PARTICIPANTS[anc_key] = (
             "anchors",
@@ -254,9 +264,19 @@ def _maybe_register_snaps() -> None:
     with _REG_LOCK:
         if _SNAPS_NAME in _REG:
             return
-    from gmlx.cache.snapshot import evict_snapshot_rings, snapshot_ring_bytes
+    from gmlx.cache.snapshot import (
+        evict_snapshot_rings,
+        evict_snapshot_rings_bytes,
+        snapshot_ring_bytes,
+    )
 
     register_cache(_SNAPS_NAME, snapshot_ring_bytes, evict_snapshot_rings)
+    register_reclaimable(
+        _SNAPS_NAME,
+        _SNAPS_NAME,
+        snapshot_ring_bytes,
+        lambda want: (int(evict_snapshot_rings_bytes(int(want))), 0),
+    )
 
 
 def _spec_prefix_name(cache) -> str:
@@ -518,12 +538,12 @@ def _peer_snap_bytes() -> int:
     return int(s.nbytes()) if s is not None else 0
 
 
-def _peer_snap_evict_bytes(want: int) -> int:
+def _peer_snap_evict_bytes(want: int) -> tuple[int, int]:
     s = _snapshots
     if s is None or int(want) <= 0:
-        return 0
-    freed, _pending = s.evict(int(want), None)
-    return int(freed)
+        return 0, 0
+    freed, pending = s.evict(int(want), None)
+    return int(freed), int(pending)
 
 
 def _peer_seg_bytes() -> int:
@@ -531,11 +551,11 @@ def _peer_seg_bytes() -> int:
     return int(p.idle_segment_bytes()) if p is not None else 0
 
 
-def _peer_seg_evict_bytes(want: int) -> int:
+def _peer_seg_evict_bytes(want: int) -> tuple[int, int]:
     p = _pool()
     if p is None or int(want) <= 0:
-        return 0
-    return int(p.shed_segments(int(want), None))
+        return 0, 0
+    return 0, int(p.shed_segments(int(want), None))
 
 
 def set_snapshot_store(store: SnapshotStore | None) -> None:
@@ -813,3 +833,458 @@ def clear_if_dirty(applies=None) -> bool:
             except Exception:  # noqa: S110 - cache release is advisory
                 pass
     return was
+
+
+# ---- Unified reclaim executor and metrics -----------------------------------
+
+STEP_A_CACHE_CAP_BYTES = 2 * (1 << 30)
+STEP_A_CLEAN_RELEASE_STEPS = 8
+_STEP_A_CAP_KEY = "reclaim_step_a"
+
+_RECLAIM_STATS = {
+    "step_a_runs_total": 0,
+    "step_a_freed_bytes_total": 0,
+    "step_b_runs_total": 0,
+    "step_c_runs_total": 0,
+    "step_c_freed_bytes_total": 0,
+    "step_d_runs_total": 0,
+    "step_d_freed_bytes_total": 0,
+    "step_e_runs_total": 0,
+    "solo_failures_total": 0,
+}
+
+_PEER_RECLAIM_STATS = {
+    "requests_total": 0,
+    "freed_bytes_total": 0,
+    "failures_total": 0,
+    "served_total": 0,
+    "served_freed_bytes_total": 0,
+}
+
+_STEP_A_CAP_HELD = False
+_STEP_A_CLEAN_STREAK = 0
+
+
+def reclaim_stats() -> dict[str, int]:
+    with _REG_LOCK:
+        return {k: int(v) for k, v in _RECLAIM_STATS.items()}
+
+
+def peer_reclaim_stats() -> dict[str, int]:
+    with _REG_LOCK:
+        return {k: int(v) for k, v in _PEER_RECLAIM_STATS.items()}
+
+
+def reset_reclaim_stats() -> None:
+    global _STEP_A_CAP_HELD, _STEP_A_CLEAN_STREAK
+    with _REG_LOCK:
+        for k in _RECLAIM_STATS:
+            _RECLAIM_STATS[k] = 0
+        for k in _PEER_RECLAIM_STATS:
+            _PEER_RECLAIM_STATS[k] = 0
+        _STEP_A_CAP_HELD = False
+        _STEP_A_CLEAN_STREAK = 0
+
+
+def note_step_b() -> None:
+    with _REG_LOCK:
+        _RECLAIM_STATS["step_b_runs_total"] += 1
+
+
+def note_step_e() -> None:
+    with _REG_LOCK:
+        _RECLAIM_STATS["step_e_runs_total"] += 1
+
+
+def note_solo_failure() -> None:
+    with _REG_LOCK:
+        _RECLAIM_STATS["solo_failures_total"] += 1
+
+
+def note_peer_reclaim_request(freed: int, *, failed: bool = False) -> None:
+    with _REG_LOCK:
+        _PEER_RECLAIM_STATS["requests_total"] += 1
+        if failed:
+            _PEER_RECLAIM_STATS["failures_total"] += 1
+        elif freed > 0:
+            _PEER_RECLAIM_STATS["freed_bytes_total"] += int(freed)
+
+
+def note_peer_reclaim_served(freed: int) -> None:
+    with _REG_LOCK:
+        _PEER_RECLAIM_STATS["served_total"] += 1
+        if freed > 0:
+            _PEER_RECLAIM_STATS["served_freed_bytes_total"] += int(freed)
+
+
+def arm_step_a_cache_cap() -> None:
+    """Hold MLX buffer cache limit at 2 GiB while Step a pressure is active."""
+    global _STEP_A_CAP_HELD, _STEP_A_CLEAN_STREAK
+    with _REG_LOCK:
+        _STEP_A_CLEAN_STREAK = 0
+        if _STEP_A_CAP_HELD:
+            return
+        try:
+            from . import limits as _limits
+
+            _limits.hold_cache_limit(
+                _STEP_A_CAP_KEY,
+                STEP_A_CACHE_CAP_BYTES,
+                how="lower",
+                holder="reclaim_step_a",
+            )
+            _STEP_A_CAP_HELD = True
+        except Exception:
+            _STEP_A_CAP_HELD = False
+
+
+def release_step_a_cache_cap() -> None:
+    """Release the temporary Step a 2 GiB buffer-cache cap hold."""
+    global _STEP_A_CAP_HELD, _STEP_A_CLEAN_STREAK
+    with _REG_LOCK:
+        _STEP_A_CLEAN_STREAK = 0
+        if not _STEP_A_CAP_HELD:
+            return
+        _STEP_A_CAP_HELD = False
+        try:
+            from . import limits as _limits
+
+            _limits.release_cache_limit(_STEP_A_CAP_KEY)
+        except Exception:
+            _log.debug("reclaim: Step a cache cap release failed", exc_info=True)
+
+
+def note_clean_step() -> None:
+    """Count consecutive clean steps and release the Step a cache cap after 8."""
+    global _STEP_A_CLEAN_STREAK
+    with _REG_LOCK:
+        if _STEP_A_CAP_HELD:
+            _STEP_A_CLEAN_STREAK += 1
+            if _STEP_A_CLEAN_STREAK >= STEP_A_CLEAN_RELEASE_STEPS:
+                release_step_a_cache_cap()
+
+
+def _clear_mlx_cache_measured() -> int:
+    """Clear MLX's buffer cache and return approximate bytes released."""
+    try:
+        import mlx.core as mx
+
+        before = int(mx.get_cache_memory())
+        mx.clear_cache()
+        note_cache_cleared()
+        after = int(mx.get_cache_memory())
+        return max(0, before - after)
+    except Exception:
+        return 0
+
+
+def _call_evict(efn: Callable, want: int) -> tuple[int, int]:
+    res = efn(int(want))
+    if isinstance(res, tuple) and len(res) == 2:
+        return int(res[0] or 0), int(res[1] or 0)
+    return int(res or 0), 0
+
+
+def _evict_kinds(kinds: tuple[str, ...], want: int) -> tuple[int, int]:
+    """Evict shortfall ``want`` across ``kinds`` in exact priority order."""
+    want_i = max(0, int(want))
+    if want_i <= 0:
+        return 0, 0
+    freed = 0
+    pending = 0
+    for kind in kinds:
+        rem = want_i - (freed + pending)
+        if rem <= 0:
+            break
+        for name, _k, _bfn, efn in reclaimables(kind):
+            rem = want_i - (freed + pending)
+            if rem <= 0:
+                break
+            try:
+                f, p = _call_evict(efn, rem)
+            except Exception:
+                _log.warning(
+                    "[memory] reclaim participant %r failed; unregistering",
+                    name,
+                    exc_info=True,
+                )
+                unregister_reclaimable(name)
+                continue
+            if f > 0:
+                _record_eviction(kind, f)
+                freed += f
+            if p > 0:
+                _record_eviction(kind, p)
+                pending += p
+    return freed, pending
+
+
+def run_step_a(
+    want_bytes: int,
+    *,
+    include_arena: bool = True,
+    include_peer_snapshots: bool = True,
+    set_cache_cap: bool = False,
+) -> tuple[int, int]:
+    """Step a (cheap): MLX buffer cache + 2 GiB cap, peer snapshots,
+    audio rows, decode arena above floor (engine thread only)."""
+    want = max(0, int(want_bytes))
+    freed = _clear_mlx_cache_measured()
+    if set_cache_cap:
+        arm_step_a_cache_cap()
+    pending = 0
+    if freed < want:
+        if include_peer_snapshots and _snapshots is not None:
+            with _REG_LOCK:
+                if "peer_snapshots" not in _PARTICIPANTS:
+                    _PARTICIPANTS["peer_snapshots"] = (
+                        "peer_snapshots",
+                        _peer_snap_bytes,
+                        _peer_snap_evict_bytes,
+                    )
+        kinds_list: list[str] = []
+        if include_peer_snapshots:
+            kinds_list.append("peer_snapshots")
+        kinds_list.append("audio_rows")
+        if include_arena:
+            kinds_list.append("arena")
+        f, p = _evict_kinds(tuple(kinds_list), want - freed)
+        freed += f
+        pending += p
+        if f > 0:
+            # Flush newly freed MLX arrays back to the OS without double-counting
+            # their bytes on top of f.
+            _clear_mlx_cache_measured()
+    with _REG_LOCK:
+        _RECLAIM_STATS["step_a_runs_total"] += 1
+        _RECLAIM_STATS["step_a_freed_bytes_total"] += int(freed + pending)
+    return freed, pending
+
+
+def run_step_c(
+    want_bytes: int,
+    *,
+    exclude_entry: Any = None,
+    wait_tables: bool = True,
+) -> tuple[int, int]:
+    """Step c (slow to rebuild): non-pinned held tables and idle peer
+    segments (never pinned tables: memory and never ``exclude_entry``)."""
+    want = max(0, int(want_bytes))
+    freed = 0
+    pending = 0
+    if want > 0:
+        from gmlx.stream.table_hold import (
+            Held,
+            await_dropping,
+            dropping,
+            reclaim_held_tables,
+            reclaimable_bytes as _tables_reclaimable,
+        )
+
+        held_snap = Held()
+        held_before = int(_tables_reclaimable())
+        drop_before = int(dropping())
+        if held_before > 0:
+            freed_inline = int(
+                reclaim_held_tables(min(want, held_before), wait=False)
+            )
+            if held_snap.nbytes > 0:
+                # Real table holders: Held tracks exactly the tables not yet
+                # asked before this call, isolating concurrent drop_before exits.
+                freed_now = max(freed_inline, int(held_snap.freed()))
+                scheduled = int(held_snap.dropping())
+            else:
+                drop_after = int(dropping())
+                held_after = int(_tables_reclaimable())
+                scheduled = max(0, drop_after - drop_before)
+                dropped_fast = max(
+                    0, (held_before - held_after) - freed_inline - scheduled
+                )
+                freed_now = freed_inline + dropped_fast
+            drop_after = int(dropping())
+            if freed_now > 0:
+                freed += freed_now
+                _record_eviction("table_hold", freed_now)
+            if scheduled > 0:
+                if wait_tables:
+                    dropped = int(await_dropping())
+                    if held_snap.nbytes > 0:
+                        # Measure strictly from held_snap so concurrent
+                        # drop_before teardowns are never double-counted.
+                        freed_total = max(freed_now, int(held_snap.freed()))
+                        extra_freed = max(0, freed_total - freed_now)
+                        still_mine = int(held_snap.dropping())
+                        if extra_freed > 0:
+                            freed += extra_freed
+                            _record_eviction("table_hold", extra_freed)
+                        if still_mine > 0:
+                            pending += still_mine
+                            _record_eviction("table_hold", still_mine)
+                    else:
+                        still_dropping = int(dropping())
+                        if dropped > 0:
+                            freed += dropped
+                            _record_eviction("table_hold", dropped)
+                        if still_dropping > 0:
+                            pending += still_dropping
+                            _record_eviction("table_hold", still_dropping)
+                else:
+                    pending += scheduled
+                    _record_eviction("table_hold", scheduled)
+            elif drop_after > 0:
+                if wait_tables:
+                    dropped = int(await_dropping())
+                    still_dropping = int(dropping())
+                    if dropped > 0:
+                        freed += dropped
+                    if still_dropping > 0:
+                        pending += still_dropping
+                else:
+                    pending += drop_after
+        elif drop_before > 0:
+            if wait_tables:
+                dropped = int(await_dropping())
+                still_dropping = int(dropping())
+                if dropped > 0:
+                    freed += dropped
+                if still_dropping > 0:
+                    pending += still_dropping
+            else:
+                pending += drop_before
+        rem = want - (freed + pending)
+        if rem > 0:
+            pool = _pool()
+            if pool is not None:
+                shed = Shed()
+                try:
+                    # Exclude caller's own segment entry if the pool supports it.
+                    if exclude_entry is not None and hasattr(
+                        pool, "shed_segments_excluding"
+                    ):
+                        seg_p = int(
+                            pool.shed_segments_excluding(
+                                rem, exclude_entry, owner=shed
+                            )
+                        )
+                    else:
+                        seg_p = int(pool.shed_segments(rem, shed))
+                except Exception:
+                    seg_p = 0
+                if seg_p > 0:
+                    _record_eviction("peer_segments", seg_p)
+                    pending += seg_p
+                    try:
+                        from . import policy as _policy
+
+                        _policy._book_shed(shed)
+                    except Exception:
+                        _log.debug("reclaim: booking shed failed", exc_info=True)
+        if freed > 0:
+            _clear_mlx_cache_measured()
+    with _REG_LOCK:
+        _RECLAIM_STATS["step_c_runs_total"] += 1
+        _RECLAIM_STATS["step_c_freed_bytes_total"] += int(freed + pending)
+    return freed, pending
+
+
+def _evict_apc_tier(method: str, want: int) -> int:
+    """Evict a specific APC tier across live registered APC managers."""
+    rem = max(0, int(want))
+    if rem <= 0:
+        return 0
+    freed = 0
+    for mgr in registered_holders("apc"):
+        if rem <= 0:
+            break
+        fn = getattr(mgr, method, None)
+        if fn is None:
+            continue
+        try:
+            got = int(fn(rem) or 0)
+        except Exception:
+            _log.warning(
+                "[memory] APC %s failed; skipping manager",
+                method,
+                exc_info=True,
+            )
+            continue
+        if got > 0:
+            _record_eviction("apc", got)
+            freed += got
+            rem -= got
+    return freed
+
+
+def _evict_fallback_apc_participants(want: int) -> tuple[int, int]:
+    """Evict non-tiered ``apc`` participants (e.g. test fakes without split methods)."""
+    rem = max(0, int(want))
+    if rem <= 0:
+        return 0, 0
+    with _REG_LOCK:
+        tiered_names = {
+            name
+            for name, ref in _APC_REFS.items()
+            if (h := ref()) is not None and hasattr(h, "evict_idle_blocks_bytes")
+        }
+    freed = 0
+    pending = 0
+    for name, _k, _bfn, efn in reclaimables("apc"):
+        if name in tiered_names:
+            continue
+        left = rem - (freed + pending)
+        if left <= 0:
+            break
+        try:
+            f, p = _call_evict(efn, left)
+        except Exception:
+            _log.warning(
+                "[memory] reclaim participant %r failed; unregistering",
+                name,
+                exc_info=True,
+            )
+            unregister_reclaimable(name)
+            continue
+        if f > 0:
+            _record_eviction("apc", f)
+            freed += f
+        if p > 0:
+            _record_eviction("apc", p)
+            pending += p
+    return freed, pending
+
+
+def run_step_d(want_bytes: int) -> tuple[int, int]:
+    """Step d (costly to rebuild): local prompt caches in coldest-first order:
+    APC idle blocks -> decode_snaps -> APC exact clones -> sidecars ->
+    spec_prefix -> anchors -> APC ckpt records."""
+    want = max(0, int(want_bytes))
+    freed = 0
+    pending = 0
+
+    def _rem() -> int:
+        return max(0, want - (freed + pending))
+
+    if _rem() > 0:
+        freed += _evict_apc_tier("evict_idle_blocks_bytes", _rem())
+    if _rem() > 0:
+        f, p = _evict_fallback_apc_participants(_rem())
+        freed += f
+        pending += p
+    if _rem() > 0:
+        f, p = _evict_kinds(("decode_snaps",), _rem())
+        freed += f
+        pending += p
+    if _rem() > 0:
+        freed += _evict_apc_tier("evict_exact_bytes", _rem())
+    if _rem() > 0:
+        f, p = _evict_kinds(("sidecars", "spec_prefix", "anchors"), _rem())
+        freed += f
+        pending += p
+    if _rem() > 0:
+        freed += _evict_apc_tier("evict_ckpt_bytes", _rem())
+    if freed > 0:
+        _clear_mlx_cache_measured()
+    with _REG_LOCK:
+        _RECLAIM_STATS["step_d_runs_total"] += 1
+        _RECLAIM_STATS["step_d_freed_bytes_total"] += int(freed + pending)
+    return freed, pending

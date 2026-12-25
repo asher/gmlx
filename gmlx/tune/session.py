@@ -688,6 +688,14 @@ class TrainingSession:
     @contextlib.contextmanager
     def rollout(self):
         """Eval mode with per-thread cb_phase flips and canonical exit cleanup."""
+        from gmlx.memory.policy import check_stage
+
+        est = (
+            float(self.memory_plan.rollout_kv_bytes)
+            if self.memory_plan is not None
+            else 0.0
+        )
+        check_stage(est, "rl.rollout")
         self.model.eval()
         set_checkpointing(self.model, False)
         try:
@@ -701,6 +709,14 @@ class TrainingSession:
     def reference(self):
         """Training kernels on the frozen reference policy with ckpt disabled
         under FINE command-buffer caps."""
+        from gmlx.memory.policy import check_stage
+
+        est = (
+            float(self.memory_plan.est_train_peak_bytes)
+            if self.memory_plan is not None
+            else 0.0
+        )
+        check_stage(est, "rl.reference")
         self.model.train()
         set_checkpointing(self.model, False)
         if self.ref_factors is not None:
@@ -721,6 +737,14 @@ class TrainingSession:
     @contextlib.contextmanager
     def train_step(self):
         """Training kernels with index stop-gradient and switch-GEMM overrides."""
+        from gmlx.memory.policy import check_stage
+
+        est = (
+            float(self.memory_plan.est_train_peak_bytes)
+            if self.memory_plan is not None
+            else 0.0
+        )
+        check_stage(est, "rl.train_step")
         self.model.train()
         set_checkpointing(self.model, False)
         with cb_phase.hold():

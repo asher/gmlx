@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from gmlx.memory import policy as _mem_policy
-import re
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +10,6 @@ import pytest
 pytest.importorskip("gmlx._vendor.mlx_vlm")
 
 import gmlx.serve.mem_preflight as mp  # noqa: E402
-from gmlx._vendor.mlx_vlm.server.generation import PromptTooLongError  # noqa: E402
 
 
 def _model(**cfg):
@@ -137,19 +135,15 @@ def tight(monkeypatch):
         lambda model, pc, depth: 0.0)
 
 
-def test_prompt_impossible_rejects(tight):
+def test_prompt_estimate_never_rejects_up_front(tight):
     rg = _rg(DENSE, tokens=100_000)
-    with pytest.raises(PromptTooLongError) as e:
-        mp.preflight_prompt_memory(rg, "x" * 200_000)
-    # pi-ai's overflow pattern, so agent clients compact and retry
-    assert re.search(r"prompt is too long", str(e.value), re.I)
-    assert "prompt_tokens=100000" in str(e.value)
+    mp.preflight_prompt_memory(rg, "x" * 200_000)
 
 
 def test_big_but_possible_admits(tight):
-    rg = _rg(DENSE, tokens=50_000)  # 0.4 GB < 0.5 GB
+    rg = _rg(DENSE, tokens=50_000)
     mp.preflight_prompt_memory(rg, "x" * 200_000)
-    assert rg._pre_calls  # char bound failed, token count decided
+    assert not rg._pre_calls  # up-front estimate refusal is retired; no tokenization needed
 
 
 def test_small_prompt_never_tokenizes(tight):
@@ -208,27 +202,22 @@ def _hearing(tokens_per_clip=10_000, encoder_bytes=0):
     return rg, calls
 
 
-def test_audio_counts_on_a_model_that_prices_it(tight):
+def test_audio_estimate_does_not_reject_up_front(tight):
     import numpy as np
 
-    rg, calls = _hearing(tokens_per_clip=30_000)       # 0.24 GB
+    rg, _calls = _hearing(tokens_per_clip=30_000)
     mp.preflight_prompt_memory(rg, "x" * 100, audio=[np.zeros(4)])
-    assert calls and not rg._pre_calls
-    with pytest.raises(PromptTooLongError) as e:
-        mp.preflight_prompt_memory(rg, "x" * 100, audio=[np.zeros(4)] * 3)
-    assert "prompt_tokens=90100" in str(e.value) and "audio" in str(e.value)
+    mp.preflight_prompt_memory(rg, "x" * 100, audio=[np.zeros(4)] * 3)
 
 
-def test_audio_encoder_and_held_bytes_shrink_the_room(tight):
+def test_audio_encoder_and_held_bytes_do_not_reject_up_front(tight):
     import numpy as np
 
     rg, _ = _hearing(tokens_per_clip=30_000, encoder_bytes=int(0.3e9))
-    with pytest.raises(PromptTooLongError):
-        mp.preflight_prompt_memory(rg, "x", audio=[np.zeros(4)])
+    mp.preflight_prompt_memory(rg, "x", audio=[np.zeros(4)])
     rg, _ = _hearing(tokens_per_clip=30_000)
-    with pytest.raises(PromptTooLongError):
-        mp.preflight_prompt_memory(rg, "x", audio=[np.zeros(4)],
-                                   held_bytes=int(0.3e9))
+    mp.preflight_prompt_memory(rg, "x", audio=[np.zeros(4)],
+                               held_bytes=int(0.3e9))
 
 
 def test_audio_skips_without_the_hook_or_before_decoding(tight):
@@ -274,12 +263,12 @@ def _stamp_policy(rg, layers=4, mtp=False):
 
 
 def test_kv_policy_shrinks_the_estimate(tight):
-    # 75k dense tokens: fp16 pricing rejects, the resolved 8-bit
-    # policy admits.
+    # Resolved 8-bit policy prices smaller KV than fp16, and neither refuses up front.
     rg = _rg(DENSE, kv_bits=8.0, tokens=75_000)
-    with pytest.raises(PromptTooLongError):
-        mp.preflight_prompt_memory(rg, "x" * 200_000)
-    mp.preflight_prompt_memory(_stamp_policy(rg), "x" * 200_000)
+    fp16_bytes = mp.prompt_kv_bytes(mp._policy_costs(rg, DENSE), 75_000)
+    q8_bytes = mp.prompt_kv_bytes(mp._policy_costs(_stamp_policy(rg), DENSE), 75_000)
+    assert q8_bytes < fp16_bytes
+    mp.preflight_prompt_memory(rg, "x" * 200_000)
 
 
 def test_kv_bits_without_policy_prices_fp16():
@@ -709,11 +698,9 @@ def test_available_drained_charges_live_arena(monkeypatch, engaged):
     assert mp.available_drained_bytes() == pytest.approx(base - 30e9)
 
 
-def test_an_id_prompt_is_priced_by_its_length(tight):
+def test_an_id_prompt_is_not_refused_up_front(tight):
     rg = _rg(DENSE)
-    with pytest.raises(PromptTooLongError) as e:
-        mp.preflight_prompt_memory(rg, [5] * 100_000)
-    assert "prompt_tokens=100000" in str(e.value)
+    mp.preflight_prompt_memory(rg, [5] * 100_000)
     mp.preflight_prompt_memory(rg, [5] * 50_000)
     assert not rg._pre_calls
 
@@ -743,13 +730,11 @@ def small_mac(monkeypatch):
     assert mp.available_drained_bytes() == pytest.approx(1.2e9)
 
 
-def test_a_scoring_job_is_priced_at_real_values(small_mac):
+def test_a_scoring_job_is_not_refused_up_front(small_mac):
     rg = _rg(SCORED)
     mp.preflight_scoring(rg, 10)
     mp.preflight_scoring(rg, 2048)
-    with pytest.raises(PromptTooLongError) as e:
-        mp.preflight_scoring(rg, 8192)
-    assert "prompt_tokens=8192" in str(e.value)
+    mp.preflight_scoring(rg, 8192)
 
 
 def test_a_scoring_job_prices_fp16_kv_under_a_quantized_policy(
@@ -759,10 +744,9 @@ def test_a_scoring_job_prices_fp16_kv_under_a_quantized_policy(
 
     monkeypatch.setattr(mp, "_policy_costs", quarter)
     rg = _rg(SCORED)
-    # 6,000 tokens fit at 4-bit KV and not at fp16.
     assert mp.prompt_kv_bytes(quarter(rg, SCORED), 6000) < 0.3e9
-    with pytest.raises(PromptTooLongError):
-        mp.preflight_scoring(rg, 6000)
+    assert mp.prompt_kv_bytes(mp.scoring_kv_costs(SCORED), 6000) > 0.7e9
+    mp.preflight_scoring(rg, 6000)
 
 
 def test_qwen4exp_prices_the_indexer_and_block_keys_it_holds():

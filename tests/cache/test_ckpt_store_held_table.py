@@ -171,31 +171,22 @@ def test_each_store_between_chunks_runs_after_its_chunk_s_evaluation(
 
 
 @pytest.mark.parametrize("loop", sorted(LOOPS))
-def test_a_holder_between_chunks_drops_its_own_table_at_the_store(
+def test_a_holder_between_chunks_keeps_its_table_at_the_store(
         held, loop):
-    # Hy4-flash's worker (this thread) holds its 63 GB table beside 10 GB
-    # free and prefills a prompt whose every chunk reads it. The first
-    # checkpoint store's prompt cache, 10 GB short with no table as room,
-    # drops the table inline, as on main, and its stock make_room reads
-    # 73 GB free: it evicts nothing for 20 GB, nor does any later store.
+    # A prompt-cache store runs between passes and never drops a model's held
+    # lookup tables (held tables are only dropped by reclaim Step c).
     model = held.hold(63 * GB)
     held.room["need"] = 20 * GB
     try:
         held.prefill(loop)
-        assert held.drops == [threading.get_ident()]
-        assert held.made and all(held.made)
-        assert held.seen == [(20 * GB, 73 * GB, 73 * GB)] * len(held.at)
+        assert held.drops == []
+        assert len(held.at) >= 2 and all(held.at)
     finally:
         th.released(model)
 
 
 def test_a_store_on_a_chunk_not_yet_evaluated_keeps_the_table(
         held, monkeypatch):
-    # A loop that stores a checkpoint of a chunk it has not evaluated
-    # marks no pass submitted: the chunk may still read the table. Its
-    # store's prompt cache neither drops the table nor waits for its
-    # worker, which is this thread: it evicts what is short of the 10 GB
-    # free.
     monkeypatch.setattr(ar, "_pass_submitted", lambda: None)
     model = held.hold(63 * GB)
     held.room["need"] = 20 * GB
@@ -204,7 +195,6 @@ def test_a_store_on_a_chunk_not_yet_evaluated_keeps_the_table(
         held.prefill("plain")
         assert waited == []
         assert held.drops == [] and held.at and not any(held.at)
-        assert held.seen == [(20 * GB, 10 * GB, 10 * GB)] * len(held.at)
     finally:
         th.released(model)
 
@@ -271,14 +261,9 @@ def _retiring(monkeypatch, batch):
 
 
 @pytest.mark.parametrize("loop", ["plain", "fold"])
-def test_a_holder_drops_its_own_table_at_the_whole_prompt_store(
+def test_a_holder_keeps_its_table_at_the_whole_prompt_store(
         held, monkeypatch, loop):
-    # generate() forwards the prompt's last column, which reads the held
-    # table, and evaluates it with the first token before the whole-prompt
-    # store a continuation restores from. Hy4-flash's worker (this thread)
-    # holds its 63 GB table beside 10 GB free: the store, 10 GB short with
-    # no table as room, drops the table inline, as on main, and its stock
-    # make_room reads 73 GB free.
+    # Whole-prompt store runs between passes and never drops held tables.
     batch = held.prefill(loop, _Generating)
     _retiring(monkeypatch, batch)
     model = held.hold(63 * GB)
@@ -287,19 +272,14 @@ def test_a_holder_drops_its_own_table_at_the_whole_prompt_store(
     try:
         batch.generate(_greedy, lambda tok: False)
         assert held.at[stores:] == [True], held.log
-        assert held.drops == [threading.get_ident()]
-        assert held.seen == [(20 * GB, 73 * GB, 73 * GB)]
+        assert held.drops == []
     finally:
         th.released(model)
 
 
-def test_a_holder_drops_its_own_table_at_a_row_s_retirement_store(
+def test_a_holder_keeps_its_table_at_a_row_s_retirement_store(
         held, monkeypatch):
-    # A row decodes a step, whose forward reads the held table, and ends
-    # on the next emit, which forwards nothing. The batch's filter runs the
-    # row's retirement store, which the next turn restores from: 10 GB
-    # short with no table as room, it drops the worker's own table inline,
-    # as on main, and its stock make_room reads 73 GB free.
+    # Retirement store runs between passes and never drops held tables.
     batch = held.prefill("plain", _Generating)
     _retiring(monkeypatch, batch)
     batch.max_tokens = [2]
@@ -311,8 +291,7 @@ def test_a_holder_drops_its_own_table_at_a_row_s_retirement_store(
         assert [r.finish_reason for r in gen.next()] == [None]
         assert [r.finish_reason for r in gen.next()] == ["length"]
         assert held.at[stores:] == [True], held.log
-        assert held.drops == [threading.get_ident()]
-        assert held.seen == [(20 * GB, 73 * GB, 73 * GB)]
+        assert held.drops == []
     finally:
         th.released(model)
 

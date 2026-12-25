@@ -219,6 +219,50 @@ class Split:
         reported it, or None before one did."""
         return [(hop.peer, hop.headroom_bytes) for hop in self.hops]
 
+    def reclaim_peers(self, want_bytes: int, stages, *,
+                      reason: str = "") -> tuple[int, int]:
+        """Ask followers to run remote ``stages`` (``['c']`` or ``['d']``).
+
+        When a follower reports ``pending_bytes > 0`` (e.g. an idle segment
+        tearing down asynchronously during Step c), waits briefly (bounded
+        by ``GMLX_PREFILL_WAIT_S``) before returning so the caller does not
+        immediately escalate into Step d prompt-cache eviction.
+        """
+        want = max(0, int(want_bytes))
+        if want <= 0 or self.closed:
+            return 0, 0
+        freed = 0
+        pending = 0
+        per_hop: list[tuple] = []
+        for hop in self.hops:
+            if hop.broken:
+                continue
+            reply = hop.reclaim(want, stages, reason=reason)
+            hf = int(reply.get("freed_bytes", 0) or 0)
+            hp = int(reply.get("pending_bytes", 0) or 0)
+            freed += hf
+            pending += hp
+            per_hop.append((hop, hf, hp))
+        if pending > 0 and "c" in stages and "d" not in stages:
+            # Wait briefly only when at least one hop's own pending bytes can
+            # cover the shortfall (evaluated per hop, never summed across hops).
+            can_cover = any(
+                hp > 0
+                and (
+                    hf + hp >= want
+                    or hop.headroom_bytes is None
+                    or hop.headroom_bytes + hf + hp >= want
+                )
+                for hop, hf, hp in per_hop
+            )
+            if can_cover:
+                from gmlx.memory.policy import _prefill_wait_s
+
+                wait_s = min(0.25, _prefill_wait_s())
+                if wait_s > 0:
+                    time.sleep(wait_s)
+        return freed, pending
+
     def peer_snapshot_bytes(self) -> dict[str, int]:
         """``{peer: snapshots_ready_bytes}`` as each follower last reported
         its landed evictable peer snapshots."""

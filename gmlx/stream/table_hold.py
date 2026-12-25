@@ -207,7 +207,7 @@ def hold(model, nbytes: int, record=None, early: bool = False) -> None:
         "table_hold",
         "table_hold",
         reclaimable_bytes,
-        lambda want: reclaim_held_tables(int(want), wait=False),
+        lambda want: (0, int(reclaim_held_tables(int(want), wait=False))),
     )
 
 

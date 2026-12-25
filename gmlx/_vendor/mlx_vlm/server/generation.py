@@ -4,6 +4,7 @@ import logging
 import os
 import sys
 import time
+import weakref  # gmlx: scope pause checks to owning BatchGenerator
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -986,11 +987,12 @@ class _TokenIterator:
     blocked in __next__ waiting for the next token.
     """
 
-    def __init__(self, rqueue, uid, cancel_fn, queue_timeout):
+    def __init__(self, rqueue, uid, cancel_fn, queue_timeout, *, gen_ref=None):
         self._rqueue = rqueue
         self._uid = uid
         self._cancel_fn = cancel_fn
         self._queue_timeout = queue_timeout
+        self._gen_ref = gen_ref  # gmlx: weakref to owning BatchGenerator
         self._ended = False
         self._closed = False
         self._lock = Lock()
@@ -1031,11 +1033,31 @@ class _TokenIterator:
     def __next__(self):
         if self._ended:
             raise StopIteration
-        try:
-            item = self._rqueue.get(timeout=self._queue_timeout)
-        except QueueEmpty as exc:
-            # Consumer is stalled or upstream is wedged — treat as cancel.
-            raise self._timeout_error() from exc
+        # gmlx: paused time does not count toward the token queue timeout;
+        # re-check closed/ended and get_nowait() first so a row resumed right
+        # as the timeout fires is never falsely timed out.
+        while True:
+            try:
+                item = self._rqueue.get(timeout=self._queue_timeout)
+                break
+            except QueueEmpty as exc:
+                if self._ended or self._closed:
+                    raise StopIteration from None
+                try:
+                    item = self._rqueue.get_nowait()
+                    break
+                except QueueEmpty:
+                    pass
+                tg = sys.modules.get("gmlx.serve.tick_guard")
+                if tg is not None:
+                    if self._gen_ref is not None:
+                        _gen = self._gen_ref()
+                        if _gen is not None and tg.is_paused(self._uid, gen=_gen):
+                            continue
+                    elif tg.is_paused(self._uid):
+                        continue
+                # Consumer is stalled or upstream is wedged — treat as cancel.
+                raise self._timeout_error() from exc
         try:
             out = self._unwrap_item(item)
         finally:
@@ -1076,6 +1098,23 @@ class _TokenIterator:
                 try:
                     await asyncio.wait_for(event.wait(), timeout=self._queue_timeout)
                 except asyncio.TimeoutError as exc:
+                    # gmlx: re-check closed/ended and queue before timeout,
+                    # and keep waiting while this request is paused for memory.
+                    if self._ended or self._closed:
+                        return None
+                    try:
+                        item = q.get_nowait()
+                        break
+                    except QueueEmpty:
+                        pass
+                    tg = sys.modules.get("gmlx.serve.tick_guard")
+                    if tg is not None:
+                        if self._gen_ref is not None:
+                            _gen = self._gen_ref()
+                            if _gen is not None and tg.is_paused(self._uid, gen=_gen):
+                                continue
+                        elif tg.is_paused(self._uid):
+                            continue
                     raise self._timeout_error() from exc
         try:
             return self._unwrap_item(item)
@@ -1532,7 +1571,11 @@ class ResponseGenerator:
                 ctx = None
 
         return ctx, _TokenIterator(
-            rqueue, ctx.uid, self._cancel, get_token_queue_timeout()
+            rqueue,
+            ctx.uid,
+            self._cancel,
+            get_token_queue_timeout(),
+            gen_ref=getattr(self, "_kq_batch_gen_ref", None),  # gmlx:
         )
 
     def _cpu_preprocess(self, prompt, images=None, audio=None, videos=None) -> dict:
@@ -2255,6 +2298,7 @@ class ResponseGenerator:
                     if not batch_gen.has_work:
                         batch_gen.close()
                         batch_gen = None
+                        self._kq_batch_gen_ref = None  # gmlx:
 
                 for request in new_items:
                     rqueue = request.rqueue
@@ -2267,6 +2311,7 @@ class ResponseGenerator:
                     )
                     if batch_gen is None:
                         batch_gen = self._new_batch_gen(args, generation_stream)
+                        self._kq_batch_gen_ref = weakref.ref(batch_gen)  # gmlx:
 
                     # gmlx: one RowSettings per request, read by the prompt
                     # embedding and handed to the insert.
@@ -2569,7 +2614,19 @@ class ResponseGenerator:
         try:
             # gmlx: through the class, so a caller that passes a stand-in
             # for self (the engine thread tests do) runs the same body.
-            ResponseGenerator._step_body(self, batch_gen, active, gen_kwargs)
+            # Mark concurrent engine steps in memory.peaks so another model's
+            # prefill chunk discards any overlapping process-wide peak.
+            peaks = sys.modules.get("gmlx.memory.peaks")
+            if peaks is not None:
+                _scope_owner = (
+                    getattr(batch_gen, "model", None)
+                    or getattr(self, "model", None)
+                    or self
+                )
+                with peaks.gpu_work_scope(_scope_owner, "serve_step"):
+                    ResponseGenerator._step_body(self, batch_gen, active, gen_kwargs)
+            else:
+                ResponseGenerator._step_body(self, batch_gen, active, gen_kwargs)
         finally:
             # gmlx: work the step left for after its responses, and a
             # request's close and prompt cache store deferred past its last

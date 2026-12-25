@@ -108,7 +108,7 @@ def test_owners_view_accounts_for_active_memory_and_nonblocking_lock(monkeypatch
     assert unowned3 == -1 * GiB
 
 
-def test_machine_view_and_memory_view_exact_pr2a_schema(monkeypatch):
+def test_machine_view_and_memory_view_schema(monkeypatch):
     _setup_owners(monkeypatch)
     monkeypatch.setattr(
         kernel,
@@ -126,8 +126,43 @@ def test_machine_view_and_memory_view_exact_pr2a_schema(monkeypatch):
     assert view["ceiling_bytes"] == 96 * GiB
     assert view["ceiling_term"] == "macos_gpu_limit"
     assert view["macos_gpu_limit_bytes"] == 96 * GiB
-    assert view["reserve_bytes"] == int(0.10 * 128 * GiB)
+    assert view["reserve_bytes"] == 0
     assert view["own_wired_planned_bytes"] == 61 * GiB
+    assert view["pressure_active"] is False
+    assert view["pressure_stage"] == "none"
+    assert set(view["peaks"]) == {
+        "measured_total",
+        "discarded_concurrent_total",
+        "discarded_short_total",
+        "fast_path_total",
+        "buckets_count",
+    }
+    assert set(view["reclaim"]) == {
+        "step_a_runs_total",
+        "step_a_freed_bytes_total",
+        "step_b_runs_total",
+        "step_c_runs_total",
+        "step_c_freed_bytes_total",
+        "step_d_runs_total",
+        "step_d_freed_bytes_total",
+        "step_e_runs_total",
+        "solo_failures_total",
+    }
+    assert set(view["paused"]) == {
+        "current",
+        "paused_total",
+        "resumed_total",
+        "skipped_speech_total",
+        "wait_seconds_total",
+        "wait_seconds_max",
+    }
+    assert set(view["peer_reclaim"]) == {
+        "requests_total",
+        "freed_bytes_total",
+        "failures_total",
+        "served_total",
+        "served_freed_bytes_total",
+    }
     assert view["machine"] == {
         "wired_bytes": 70 * GiB,
         "unwired_bytes": 50 * GiB,

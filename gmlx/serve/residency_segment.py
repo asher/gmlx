@@ -1200,7 +1200,12 @@ class _Segments:
         again."""
         return self._pending_of(owner, seg=True)
 
-    def shed_segments(self, want: int, owner=None) -> int:
+    def shed_segments_excluding(self, want: int, exclude_entry, owner=None) -> int:
+        """Like :meth:`shed_segments`, never shedding ``exclude_entry``."""
+        return self.shed_segments(want, owner, exclude_entry=exclude_entry)
+
+    def shed_segments(self, want: int, owner=None, *,
+                      exclude_entry=None) -> int:
         """Take idle segments out of the pool, least recently used first,
         until what their teardowns free (``_seg_frees`` and their caches)
         covers ``want``, for the governor, booked to ``owner``, a join of
@@ -1220,7 +1225,8 @@ class _Segments:
             new: list = []
             now = time.monotonic()
             candidates = sorted(
-                (e for e in self._entries.values() if _sheddable(e)),
+                (e for e in self._entries.values()
+                 if _sheddable(e) and e is not exclude_entry),
                 key=_victim_order,
             )
             by_key = {e.cache_key: e for e in candidates}

@@ -326,12 +326,16 @@ def test_a_teacher_on_the_cpu_device_is_never_over_budget(on_cpu, monkeypatch,
 
 
 def test_capacity_working_set_and_ceiling(on_cpu, monkeypatch):
+    from gmlx.memory import ceiling as mem_ceiling
     from gmlx.serve import capacity
 
     monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
     assert capacity.working_set_bytes() == on_cpu[WS]
     _metal(monkeypatch, memory_size=64 * GB)
-    # The RAM reserve clamps Metal's recommendation: 64 GB less 10%.
+    # Default reserve is 0 (server.reserve_gb off by default): RAM clamps Metal.
+    assert capacity.ceiling_bytes(100 * GB, 0.05) == pytest.approx(64.0 * GB)
+    # Optional server.reserve_gb subtracts from RAM.
+    mem_ceiling.set_server_reserve_gb(6.4)
     assert capacity.ceiling_bytes(100 * GB, 0.05) == pytest.approx(57.6 * GB)
 
 

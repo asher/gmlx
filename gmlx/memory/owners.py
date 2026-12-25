@@ -45,7 +45,7 @@ _KIND = {
     "peer_snapshots": "peer_snapshots",
     "peer_segments": "peer_segments",
     "held_tables": "table_hold",
-    # audio_rows is not evicted by the governor yet, so evictable stays False.
+    "audio_rows": "audio_rows",
 }
 
 _LAST = "_kq_metrics_bytes"

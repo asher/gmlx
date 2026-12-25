@@ -191,9 +191,9 @@ def test_free_ram_read_without_mach_counters_runs_vm_stat_once_per_interval(
     for k in ("APC_BLOCK_SIZE", "APC_NUM_BLOCKS", "APC_DISK_PATH"):
         monkeypatch.delenv(k, raising=False)
     m = build_apc_manager()
-    m.prepare_prefill(0)
+    # Direct _memory_headroom calls still go through the cached vm_stat reader.
     for _ in range(8):
-        m._make_room(2 << 20)
+        assert m._memory_headroom() > 0
     assert len(calls) == 1
     assert apc._free_ram_bytes() == 40 * GB
     bound = apc._free_ram_bytes
@@ -239,22 +239,18 @@ def _full_manager(monkeypatch):
     return m, block
 
 
-def test_make_room_rereads_the_cached_free_ram_after_it_evicts(monkeypatch):
-    """Each eviction hands its bytes back to the system once _make_room
-    clears the MLX cache. The cached reading predates that, so _make_room
-    reads again: one store evicts the two blocks it needs and reports room,
-    and the stores after it evict nothing."""
-    from gmlx.cache.apc_manager import _cached_free_ram
+def test_make_room_rereads_headroom_after_same_cache_eviction(monkeypatch):
+    """When room under macos_headroom_bytes() is short, _make_room evicts
+    coldest blocks from that same cache to make room and succeeds."""
+    from gmlx.memory import ceiling as mem_ceiling
 
     m, block = _full_manager(monkeypatch)
     base = 4 * block
 
-    def live():
-        return base + m.stats.memory_evictions * block
+    def live_room():
+        return float(base + m.stats.memory_evictions * block)
 
-    read = _cached_free_ram(live, ttl=1.0, clock=lambda: 0.0)
-    monkeypatch.setattr(apc, "_free_ram_bytes", read)
-    read()
+    monkeypatch.setattr(mem_ceiling, "macos_headroom_bytes", live_room)
     results = [(m._make_room(6 * block), len(m.hash_table),
                 m.stats.memory_evictions) for _ in range(4)]
     assert results == [(True, 30, 2)] * 4
@@ -262,15 +258,14 @@ def test_make_room_rereads_the_cached_free_ram_after_it_evicts(monkeypatch):
 
 def test_only_a_make_room_cache_clear_rereads_the_cached_free_ram(
         monkeypatch):
-    """A cache clear returns the MLX cache to the system. prompt_step
-    clears it after every chunk, and a reread after each of those would
-    read free RAM once per chunk, so a clear between two `_make_room`
-    calls keeps the cached reading. The clear `_make_room` runs itself
-    drops it, so its last headroom read sees the freed bytes."""
+    """When macos_headroom_bytes is unavailable (CPU/Linux), _make_room
+    falls back to _memory_headroom and clears MLX cache on shortfall."""
     import mlx.core as mx
 
     from gmlx.cache.apc_manager import _cached_free_ram
+    from gmlx.memory import ceiling as mem_ceiling
 
+    monkeypatch.setattr(mem_ceiling, "macos_headroom_bytes", lambda: None)
     m, _ = _full_manager(monkeypatch)
     reads = []
 
@@ -288,8 +283,6 @@ def test_only_a_make_room_cache_clear_rereads_the_cached_free_ram(
     assert m._make_room()
     assert len(reads) == 1
 
-    # Nothing to evict and too little headroom: `_make_room` clears the
-    # cache and reads free RAM again, once.
     empty = GmlxAPCManager(num_blocks=64, block_size=16)
     empty.memory_reserve_bytes = 0
     empty._working_set_bytes = 100 * GB
@@ -315,8 +308,10 @@ def test_make_room_credits_streamed_weight_bytes(monkeypatch, cls):
     streamed bytes are page cache, so the working-set term credits them,
     and the free-RAM term still bounds the room."""
     import mlx.core as mx
+    from gmlx.memory import ceiling as mem_ceiling
 
     pd = _streamed_registry(monkeypatch)
+    monkeypatch.setattr(mem_ceiling, "macos_headroom_bytes", lambda: None)
     free = [24 * GB]
     monkeypatch.setattr(apc, "_free_ram_bytes", lambda: free[0])
     monkeypatch.setattr(mx, "get_active_memory", lambda: 106 * GB)
@@ -732,8 +727,13 @@ def _long_prompt_admission(monkeypatch):
     10 GB left under the 100 GB budget. Returns (manager, disk flushes)."""
     import mlx.core as mx
     from gmlx._vendor.mlx_vlm.models import cache as vc
+    from gmlx.memory import ceiling as mem_ceiling
+    from gmlx.memory import kernel as mem_kernel
 
     _autosize_rig(monkeypatch, budget=100 * GB)
+    monkeypatch.setattr(mem_kernel, "ram_bytes", lambda: float(128 * GB))
+    monkeypatch.setattr(mem_ceiling, "working_set_bytes", lambda: float(100 * GB))
+    monkeypatch.setattr(mem_ceiling, "_CAP", False)
     m = GmlxAPCManager(num_blocks=64, block_size=16)
     m.autosize(_fake_model())
     k = mx.zeros((1, 2, 512, 16), mx.float16)

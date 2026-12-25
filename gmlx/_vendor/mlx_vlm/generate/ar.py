@@ -4339,10 +4339,14 @@ class BatchGenerator:
     @property
     def has_work(self):
         """True if there is any remaining work."""
+        # gmlx: include rows parked in tick_guard's paused queue so the
+        # worker loop keeps ticking to resume them when room returns.
+        tg_st = getattr(self, "_kq_tick_guard", None)
         return (
             len(self._generation_batch) > 0
             or self._prompt_batch is not None
             or len(self._unprocessed_sequences) > 0
+            or bool(tg_st is not None and getattr(tg_st, "paused", None))
         )
 
     def stats(self):

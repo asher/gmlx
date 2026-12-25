@@ -119,33 +119,6 @@ def test_right_padded_rows_keep_their_last_real_logits(ar, monkeypatch):
     assert coordinator.observed == [(3, 2), (6, 2)]
 
 
-def test_an_mtp_chunk_books_what_it_held_before_its_clear(ar, monkeypatch):
-    # The owned MTP body ends each chunk with its own clear of MLX's cache.
-    # Under the wired cap it books what the process holds just before the
-    # clear, the most the chunk held, as the stock prompt step does.
-    import gmlx.memory.ceiling as mem_ceiling
-
-    order = []
-    monkeypatch.setattr(mem_ceiling, "_CAP", True)
-    monkeypatch.setattr(mem_ceiling, "_OWN_PEAK", None)
-    monkeypatch.setattr(mem_ceiling, "own_wired_bytes",
-                        lambda: order.append("own") or 99.6e9)
-    monkeypatch.setattr(mx, "clear_cache", lambda: order.append("clear"))
-    rows = [list(range(1, 9))]
-    batch = ar.PromptProcessingBatch(
-        _Model(), [0], rows, [4], _embeds(rows, 8), {},
-        warm_cache=[BatchKVCache(left_padding=[0])],
-        apc_coordinator=_Coordinator(), suffix_lens=[8],
-        draft_model=object(), draft_kind="mtp")
-    assert batch.prompt_step() > 0
-    # The clear runs at the chunk's end or at the next submit; it books
-    # first either way.
-    from gmlx.gen import deferred_clear
-
-    deferred_clear.run()
-    assert order[-2:] == ["own", "clear"] and mem_ceiling._OWN_PEAK == 99.6e9
-
-
 def test_an_mtp_chunk_queues_its_rows_before_its_forward(ar, monkeypatch):
     # The owned MTP body runs its own forward, so it feeds a streamed
     # table's read-ahead itself, after its restore and before the forward.

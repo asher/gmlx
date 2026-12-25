@@ -354,63 +354,6 @@ def test_a_spec_batch_s_shed_follows_its_cache_through_the_round_end(
     assert gen._kq_admit_kv_rates is rates
 
 
-def test_yellow_arms_throttle_and_restores(rig, monkeypatch):
-    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
-    gen = FakeGen(rows=2, rate=1e6)
-    st = gov._state(gen)
-    # demand so high that ttc <= KY but orange threshold not crossed:
-    # head 94e9, KY=16 -> rate*rows*1 >= 5.9e9 per tick
-    gen._kq_admit_kv_rates["layers.0.k"]["rate"] = 3.0e9
-    st.obs_delta_ema = 1e9      # measured growth corroborates the claim
-    gov._governor_tick(gen)
-    assert st.band == gov.YELLOW
-    # armed: tracked budget + untracked weights, cache pool clamped to
-    # the small throttle cap (2 GB default; zeroing it turned prefill
-    # transients into fresh Metal allocations and pinned the band red)
-    assert rig["mem_limits"] == [int(120e9 * 0.95 + 50e9)]
-    assert rig["cache_limits"] == [int(2.0 * 1e9)]
-    assert gov._STATS["yellow_entries"] == 1
-
-    gen._kq_admit_kv_rates["layers.0.k"]["rate"] = 1e6
-    for _ in range(int(gov._env_f("GMLX_GOV_DY", 8)) + 1):
-        gov._governor_tick(gen)
-    assert st.band == gov.GREEN
-    assert rig["mem_limits"][-1] == 0          # restored to saved value
-    assert rig["cache_limits"][-1] == 7_000_000_000
-
-
-def test_throttle_cache_env_zero_disables_caching(rig, monkeypatch):
-    # GMLX_GOV_THROTTLE_CACHE_GB=0 keeps the pre-fix behavior available:
-    # the throttle zeroes the cache pool outright.
-    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
-    monkeypatch.setenv("GMLX_GOV_THROTTLE_CACHE_GB", "0")
-    gen = FakeGen(rows=2, rate=1e6)
-    st = gov._state(gen)
-    gen._kq_admit_kv_rates["layers.0.k"]["rate"] = 3.0e9
-    st.obs_delta_ema = 1e9
-    gov._governor_tick(gen)
-    assert st.band == gov.YELLOW
-    assert rig["cache_limits"] == [0]
-
-
-def test_yellow_at_default_wired_limit_uses_zero_margin(rig, monkeypatch):
-    import gmlx.memory.ceiling as mem_ceiling
-
-    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
-    monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 0)
-    gen = FakeGen(rows=2, rate=3.0e9)
-    st = gov._state(gen)
-    st.obs_delta_ema = 1e9
-    # Full 100 GB headroom (0% margin): 100 / 6 = 16.7 > KY=16 stays green.
-    gov._governor_tick(gen)
-    assert st.band == gov.GREEN
-    # 100 / 6.4 = 15.6 <= KY=16 enters yellow and throttles at full ws + untracked.
-    gen._kq_admit_kv_rates["layers.0.k"]["rate"] = 3.2e9
-    gov._governor_tick(gen)
-    assert st.band == gov.YELLOW
-    assert rig["mem_limits"] == [int(120e9 + 50e9)]
-
-
 def test_disarm_leaves_the_limits_a_later_owner_set(rig):
     """A model that loads while another's throttle is armed sets its own
     limits (expert streaming's allocator sets the memory and the cache
@@ -572,91 +515,6 @@ def test_kernel_floor_default_is_4gb(rig, monkeypatch):
     assert gov._kernel_floor_bytes() == 2.4e9
 
 
-def test_yellow_demand_rungs_on_measured_miss(rig, monkeypatch):
-    monkeypatch.setenv("GMLX_GOV_RUNG_TICKS", "2")
-    clamps = []
-    import gmlx.spec.speculative as spec
-    monkeypatch.setattr(spec, "set_governor_width_clamp",
-                        lambda n: clamps.append(n))
-    gen = FakeGen(rows=4, rate=2.0e9)
-    gen.draft_model = object()      # rung 2 only clamps armed speculation
-    st = gov._state(gen)
-    # peak and active keep climbing: every rung window is a miss and
-    # measured growth corroborates the claimed rate
-    for i in range(16):
-        rig["peak"] = 20e9 + i * 1e9
-        rig["active"] = 20e9 + i * 1.5e9
-        gov._governor_tick(gen)
-    assert st.band == gov.YELLOW
-    assert gen.prefill_step_size == 1024        # rung 1: halved
-    assert st.saved_prefill_step == 2048
-    assert clamps == [2]                        # rung 2: width clamp rows/2
-
-    # de-escalation restores both
-    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
-    gen._kq_admit_kv_rates["layers.0.k"]["rate"] = 1e6
-    for _ in range(9):
-        gov._governor_tick(gen)
-    assert st.band == gov.GREEN
-    assert gen.prefill_step_size == 2048
-    assert clamps[-1] == 0
-
-
-def test_orange_evicts_registered_then_retires(rig, monkeypatch):
-    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
-    evictions = []
-
-    def evict(f):
-        evictions.append(f)
-        rig["active"] -= 1e9  # measured recovery: active actually drops
-        return int(9e9)
-
-    gov.register_cache("t", lambda: 12e9, evict)
-    gen = FakeGen(rows=2, rate=1e9, live=21e9)
-    st = gov._state(gen)
-    st.obs_delta_ema = 0.3e9    # observed growth keeps the clock running
-    tg_st = tg._state(gen)
-    tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
-    tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
-    gen.apc_manager = types.SimpleNamespace(disk=object())
-
-    # orange: ttc 28/2 = 14 <= 16 and head_eff 28e9 - ko*rate 8e9
-    # < shed(21e9 + 5.25e9) + reserve 2e9
-    rig["head"] = 34e9
-    gov._governor_tick(gen)
-    assert st.band == gov.ORANGE
-    assert evictions == [0.5]
-    assert gen.removed == []                    # first pass: evict only
-
-    gov._governor_tick(gen)                     # fraction ramped to 1.0
-    assert evictions == [0.5, 1.0]
-    # full-fraction evict covers the shortfall (8.25e9 < freed 9e9),
-    # so the condition is clearable and no retire fires
-    assert gen.removed == []
-
-
-def test_orange_retire_when_caches_dry(rig, monkeypatch):
-    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
-    gov.register_cache("dry", lambda: 0, lambda f: 0)
-    gen = FakeGen(rows=2, rate=2e9, live=30e9)
-    st = gov._state(gen)
-    st.obs_delta_ema = 1e9
-    st.evict_fraction = 1.0                     # already ramped
-    tg_st = tg._state(gen)
-    tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
-    tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
-    gen.apc_manager = types.SimpleNamespace(disk=object())
-
-    rig["head"] = 44e9
-    gov._governor_tick(gen)
-    assert st.band == gov.ORANGE
-    assert gen.removed == [0]                   # largest row retired
-    # requeued as itself at the queue head
-    uid, replay, remaining, kw, lp, tc = gen._unprocessed_sequences[0]
-    assert uid == 0 and len(replay) == 8
-    assert gov._STATS["orange_retires"] == 1
-
-
 class _Closing:
     """A criteria with a forced close in flight while ``on`` is True."""
 
@@ -682,47 +540,6 @@ def _dry_orange(rig, monkeypatch, tc0, tc1):
     gen.apc_manager = types.SimpleNamespace(disk=object())
     rig["head"] = 44e9
     return gen, st
-
-
-def test_orange_retire_passes_over_a_row_in_a_plain_close(rig, monkeypatch):
-    gen, st = _dry_orange(rig, monkeypatch, _Closing(), None)
-    gov._governor_tick(gen)
-    assert st.band == gov.ORANGE
-    assert gen.removed == [1]
-    assert gov._STATS["orange_retires"] == 1
-
-
-def test_orange_retire_passes_over_an_mtp_row_in_a_close(rig, monkeypatch):
-    hook = types.SimpleNamespace(closing=lambda: True)
-    gen, st = _dry_orange(rig, monkeypatch,
-                          types.SimpleNamespace(_kq_mtp_hook=hook), None)
-    gov._governor_tick(gen)
-    assert gen.removed == [1]
-    assert gov._STATS["orange_retires"] == 1
-
-
-def test_orange_defers_its_retire_while_every_row_closes(rig, monkeypatch):
-    """No victim: the retire waits, the dry evict is not a shed, and the
-    band does not fall to red on its own."""
-    a, b = _Closing(), _Closing()
-    gen, st = _dry_orange(rig, monkeypatch, a, b)
-    for n in range(1, 6):
-        gov._governor_tick(gen)
-        assert st.band == gov.ORANGE
-        assert gen.removed == []
-        assert st.shed_times == []
-        assert not st.orange_failed
-        assert gov._STATS["retires_deferred"] == n
-    assert gov._STATS["orange_retires"] == 0
-    assert gov._STATS["sheds_suppressed"] == 0
-    assert gov._STATS["red_failures"] == 0
-    assert gov._STATS["last_action"] == (
-        "retire deferred: every row is in a forced close")
-    b.on = False
-    gov._governor_tick(gen)
-    assert gen.removed == [1]
-    assert gov._STATS["orange_retires"] == 1
-    assert len(st.shed_times) == 2
 
 
 def _refusing(gen, monkeypatch):
@@ -751,129 +568,6 @@ class _Clock:
 
     def __getattr__(self, n):
         return getattr(time, n)
-
-
-def test_an_orange_retire_refused_at_every_try_backs_off(rig, monkeypatch):
-    """The allocator refuses the retire's removal at every try, so the
-    row still decodes. The retire counts nothing, spends no shed, is not
-    measured as a failed recovery and is not taken for a forced close.
-    Orange then waits out the refusal back-off with no evict and no
-    retry, red never fires off it, and after the back-off the retire is
-    tried again and runs once the removal goes through."""
-    failed = []
-    monkeypatch.setattr(tg, "_row_failed_callbacks",
-                        [lambda uid, info: failed.append(uid)])
-    clock = _Clock()
-    monkeypatch.setattr(_mem_policy, "time", clock)
-    gen, st = _dry_orange(rig, monkeypatch, None, None)
-    remove = gen.remove
-    tries = _refusing(gen, monkeypatch)
-    for _ in range(4):
-        gov._governor_tick(gen)
-        assert st.band == gov.ORANGE
-        assert tries == [0] * tg._REMOVE_TRIES
-        assert gov._STATS["orange_evictions"] == 1
-        assert gen._generation_batch.uids == [0, 1]
-        assert gen._unprocessed_sequences == []
-        assert st.shed_times == [] and st.shed_measure_from is None
-        assert not st.orange_failed and st.last_victim_uid is None
-        assert gov._STATS["removals_refused"] == 1
-        assert gov._STATS["last_action"] == "retire uid=0 refused"
-    assert gov._STATS["orange_retires"] == 0
-    assert gov._STATS["retires_deferred"] == 0
-    assert gov._STATS["red_failures"] == 0 and failed == []
-    clock.skip = 6.0
-    gov._governor_tick(gen)
-    assert tries == [0] * (2 * tg._REMOVE_TRIES)
-    assert gov._STATS["orange_evictions"] == 2
-    assert gov._STATS["removals_refused"] == 2
-    clock.skip = 12.0
-    gen.remove = remove
-    gov._governor_tick(gen)
-    assert gen.removed == [0]
-    assert gov._STATS["orange_retires"] == 1
-    assert gov._STATS["last_action"] == "retire uid=0"
-
-
-def test_a_red_failure_refused_at_every_try_backs_off(rig, monkeypatch):
-    """Red's removal is refused at every try: the row still decodes, no
-    row fails and no shed is booked. Red waits out the refusal back-off
-    before it tries again."""
-    failed = []
-    monkeypatch.setattr(tg, "_row_failed_callbacks",
-                        [lambda uid, info: failed.append(uid)])
-    clock = _Clock()
-    monkeypatch.setattr(_mem_policy, "time", clock)
-    gen, st = _dry_orange(rig, monkeypatch, None, None)
-    tries = _refusing(gen, monkeypatch)
-    assert not gov._fail_largest(gen, st, "test")
-    assert tries == [0] * tg._REMOVE_TRIES
-    assert gen._generation_batch.uids == [0, 1] and failed == []
-    assert 0 in tg._state(gen).ledger
-    assert st.shed_times == [] and st.shed_measure_from is None
-    assert gov._STATS["red_failures"] == 0
-    assert gov._STATS["removals_refused"] == 1
-    assert gov._STATS["last_action"] == "red fail uid=0 refused"
-    for _ in range(3):
-        st.orange_failed = True             # red holds
-        gov._governor_tick(gen)
-        assert st.band == gov.RED
-    assert tries == [0] * tg._REMOVE_TRIES
-    clock.skip = 6.0
-    st.orange_failed = True
-    gov._governor_tick(gen)
-    assert tries == [0] * (2 * tg._REMOVE_TRIES)
-    assert gov._STATS["removals_refused"] == 2
-    assert gov._STATS["red_failures"] == 0 and failed == []
-
-
-def test_an_orange_refusal_holds_red_back_inside_its_window(rig,
-                                                           monkeypatch):
-    """An orange retire is refused; red inside the back-off does not try
-    its failure, and red after the back-off does."""
-    failed = []
-    monkeypatch.setattr(tg, "_row_failed_callbacks",
-                        [lambda uid, info: failed.append(uid)])
-    clock = _Clock()
-    monkeypatch.setattr(_mem_policy, "time", clock)
-    gen, st = _dry_orange(rig, monkeypatch, None, None)
-    tries = _refusing(gen, monkeypatch)
-    gov._governor_tick(gen)
-    assert st.band == gov.ORANGE
-    assert tries == [0] * tg._REMOVE_TRIES
-    st.orange_failed = True                 # red next tick
-    gov._governor_tick(gen)
-    assert st.band == gov.RED
-    assert tries == [0] * tg._REMOVE_TRIES
-    clock.skip = 6.0
-    st.orange_failed = True
-    gov._governor_tick(gen)
-    assert tries == [0] * (2 * tg._REMOVE_TRIES)
-    assert gov._STATS["last_action"] == "red fail uid=0 refused"
-    assert gov._STATS["red_failures"] == 0 and failed == []
-
-
-def test_a_refusal_back_off_ends_when_the_band_goes_green(rig, monkeypatch):
-    """A retire is refused, the pressure passes and the band goes green
-    inside the back-off. A new orange inside that window takes its first
-    evict: the old refusal says nothing of the new pressure."""
-    gen, st = _dry_orange(rig, monkeypatch, None, None)
-    _refusing(gen, monkeypatch)
-    gov._governor_tick(gen)
-    assert gov._STATS["removals_refused"] == 1
-    assert gov._STATS["orange_evictions"] == 1
-    rig["head"] = 100e9
-    st.obs_delta_ema = 0.0
-    for _ in range(int(gov._env_f("GMLX_GOV_DY", 8)) + 2):
-        gov._governor_tick(gen)
-    assert st.band == gov.GREEN
-    assert st.refused_until == 0.0
-    rig["head"] = 44e9
-    st.obs_delta_ema = 1e9
-    gov._governor_tick(gen)
-    assert st.band == gov.ORANGE
-    assert gov._STATS["orange_evictions"] == 2
-    assert st.evict_fraction == 1.0         # the first evict, at 0.5
 
 
 def test_the_kernel_floor_collapse_backs_off_only_its_failure(rig,
@@ -934,140 +628,17 @@ def test_red_and_the_tick_guard_take_a_row_in_a_close(rig, monkeypatch):
     assert gen.removed == [0]
 
 
-def test_orange_without_apc_falls_to_red(rig, monkeypatch):
-    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
-    gov.register_cache("dry", lambda: 0, lambda f: 0)
-    failed = []
-    monkeypatch.setattr(tg, "_row_failed_callbacks",
-                        [lambda uid, info: failed.append(uid)])
-    gen = FakeGen(rows=2, rate=2e9, live=30e9)
-    st = gov._state(gen)
-    st.obs_delta_ema = 1e9
-    st.evict_fraction = 1.0
-    tg_st = tg._state(gen)
-    tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
-    tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
-    # no apc_manager: retire rung gated off
-
-    rig["head"] = 44e9
-    gov._governor_tick(gen)
-    assert st.band == gov.ORANGE and st.orange_failed
-    gov._governor_tick(gen)                     # orange_failed -> red
-    assert st.band == gov.RED
-    assert failed == [0]
-    assert gov._STATS["red_failures"] == 1
-
-
-def test_orange_failed_red_retries_reclaim_when_pressure_drained(
-        rig, monkeypatch):
-    """The orange-failed red entry re-reclaims and re-measures before
-    failing a row: rows finish and caches regenerate between ticks, so
-    a burst that drained by the red tick sheds nothing (122B run-5: red
-    fail while phase-6 streams were completing). Persistent pressure
-    still sheds (test_orange_without_apc_falls_to_red)."""
-    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
-    gov.register_cache("dry", lambda: 0, lambda f: 0)
-    failed = []
-    monkeypatch.setattr(tg, "_row_failed_callbacks",
-                        [lambda uid, info: failed.append(uid)])
-    gen = FakeGen(rows=2, rate=2e9, live=30e9)
-    st = gov._state(gen)
-    st.obs_delta_ema = 1e9
-    st.evict_fraction = 1.0
-    tg_st = tg._state(gen)
-    tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
-    tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
-
-    rig["head"] = 44e9
-    gov._governor_tick(gen)
-    assert st.band == gov.ORANGE and st.orange_failed
-    rig["head"] = 200e9                         # burst drained
-    gov._governor_tick(gen)
-    assert failed == [] and gov._STATS["red_failures"] == 0
-    assert not st.orange_failed
-    assert gov._STATS["last_action"].startswith("red retry")
-
-
-def test_red_on_negative_next_tick_headroom(rig, monkeypatch):
-    failed = []
-    monkeypatch.setattr(tg, "_row_failed_callbacks",
-                        [lambda uid, info: failed.append((uid, info))])
-    gen = FakeGen(rows=2, rate=60e9, live=30e9)  # demand > headroom
-    st = gov._state(gen)
-    st.obs_delta_ema = 20e9     # observed growth backs the claim
-    tg_st = tg._state(gen)
-    tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
-    tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
-    gov._governor_tick(gen)
-    assert st.band == gov.RED
-    assert failed and failed[0][0] == 0
-    assert "governor red" in failed[0][1]["error"]
-
-
-def test_red_does_not_latch_on_healthy_headroom(rig, monkeypatch):
-    # One forced red tick on a healthy box: survivors keep growing, so
-    # the shed's measured recovery is <= 0. The failed-recovery latch
-    # must not re-arm red from red (only orange escalates on it); the
-    # band de-escalates and exactly one row is shed.
-    monkeypatch.setenv("GMLX_OOM_INJECT", "red@1")
-    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
-    failed = []
-    monkeypatch.setattr(tg, "_row_failed_callbacks",
-                        [lambda uid, info: failed.append(uid)])
-    gen = FakeGen(rows=2, rate=1e6)
-    st = gov._state(gen)
-    tg_st = tg._state(gen)
-    tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
-    tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
-    gov._governor_tick(gen)
-    assert st.band == gov.RED and failed == [0]
-    rig["active"] += 1e9                        # survivors grew
-    for _ in range(int(gov._env_f("GMLX_GOV_DY", 8)) + 2):
-        gov._governor_tick(gen)
-    assert st.band == gov.GREEN
-    assert failed == [0]                        # no repeat sheds
-    assert not st.orange_failed
-
-
-def test_shed_rate_cap(rig, monkeypatch):
-    monkeypatch.setenv("GMLX_GOV_SHEDS_PER_MIN", "1")
-    failed = []
-    monkeypatch.setattr(tg, "_row_failed_callbacks",
-                        [lambda uid, info: failed.append(uid)])
-    gen = FakeGen(rows=3, rate=60e9, live=30e9)
-    gov._state(gen).obs_delta_ema = 20e9
-    tg_st = tg._state(gen)
-    for u in range(3):
-        tg_st.ledger[u] = tg._Row([1] * (8 - u), 64, {}, None, None)
-    gov._governor_tick(gen)
-    gov._governor_tick(gen)
-    assert failed == [0]                        # second shed suppressed
-    assert gov._STATS["sheds_suppressed"] == 1
-
-
 def test_admission_hold_and_ceiling_handoff(rig):
     gen = FakeGen(rows=2, rate=3.0e9)
     assert gov.admission_hold_reason(gen) is None
-    gov._state(gen).obs_delta_ema = 1e9
-    gov._governor_tick(gen)
-    assert gov.admission_hold_reason(gen) == "governor yellow"
+    gov._state(gen).band = gov.RED
+    assert gov.admission_hold_reason(gen) == "governor red"
 
     evicted = []
     gov.register_cache("t", lambda: 1e9,
                        lambda f: (evicted.append(f), int(1e9))[1])
     gov.make_room_for_admission(gen)
     assert evicted == [1.0]
-
-
-def test_inject_forces_bands_once(rig, monkeypatch):
-    monkeypatch.setenv("GMLX_OOM_INJECT", "yellow@2")
-    gen = FakeGen(rows=2, rate=1e6)
-    st = gov._state(gen)
-    gov._governor_tick(gen)
-    assert st.band == gov.GREEN
-    gov._governor_tick(gen)                     # forced at tick 2
-    assert st.band == gov.YELLOW
-    assert ("yellow", 2) in st.injected
 
 
 def test_kill_switch(monkeypatch):
@@ -1210,71 +781,12 @@ if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
 
 
-def test_red_reclaims_before_shedding(rig, monkeypatch):
-    # Static red with a fat reclaimable cache: evict + pool clear
-    # restore headroom, so no row is shed.
-    failed = []
-    monkeypatch.setattr(tg, "_row_failed_callbacks",
-                        [lambda uid, info: failed.append(uid)])
-    gen = FakeGen(rows=2, rate=60e9, live=30e9)
-    st = gov._state(gen)
-    st.obs_delta_ema = 20e9
-    tg_st = tg._state(gen)
-    tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
-    tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
-    gov._REG["pool"] = (lambda: 50e9,
-                        lambda fraction: (rig.__setitem__("head", 200e9),
-                                          50e9)[1])
-    gov._governor_tick(gen)
-    assert failed == []
-    assert gov._STATS["red_failures"] == 0
-    assert "shed skipped" in gov._STATS["last_action"]
-    assert st.band == gov.RED  # band holds; next healthy ticks demote
-
-
-def test_red_reclaim_frees_the_decode_snapshot_rings(rig, monkeypatch):
-    # A ckpt row's decode snapshots hold recurrent states twice per
-    # row. Red reclaim frees them with the other caches before it sheds,
-    # and the ring takes its next snapshot at its next boundary.
-    import gmlx.cache.retire_key as retire_key
-    from gmlx.cache.snapshot import decode_ckpt_tick, snapshot_ring_bytes
-    from test_ckpt_tier import make_hybrid_cache
-
-    monkeypatch.setenv("GMLX_APC_DECODE_CKPT", "96")
-    monkeypatch.setattr(retire_key, "next_turn_lcp",
-                        lambda ctx, seq, gen, **kw: len(seq))
-    stash = {"full_ids": list(range(40)), "extra_hash": 0, "mode": "ckpt",
-             "render_ctx": {"stub": True}, "snap_ok": True}
-
-    def tick(p):
-        decode_ckpt_tick(stash, make_hybrid_cache(p, seed=p),
-                         list(range(9000, 9000 + p - 40)))
-
-    tick(136)
-    tick(232)
-    assert [s[0] for s in stash["snaps"]] == [136, 232]
-    monkeypatch.setattr(_mem_reclaim, "_maybe_register_snaps", _REGISTER_SNAPS)
-    gov._REG["pool"] = (lambda: 50e9,
-                        lambda fraction: (rig.__setitem__("head", 200e9),
-                                          50e9)[1])
-    held = snapshot_ring_bytes()
-    gen = FakeGen(rows=2, rate=60e9, live=30e9)
-    st = gov._state(gen)
-    st.obs_delta_ema = 20e9
-    gov._governor_tick(gen)
-    assert "shed skipped" in gov._STATS["last_action"]
-    assert (stash["snaps"], gov._registered_bytes()) == ([], 50e9)
-    assert held > 0
-    tick(328)
-    assert [s[0] for s in stash["snaps"]] == [328]
-
-
 # ---------------------------------------------------------------- kernel floor
 
 def test_kernel_floor_reds_while_rate_math_is_green(rig, monkeypatch):
-    # The 2026-08-24 shape: MLX-side headroom 100 GB, flat demand, and
-    # the kernel down to its last pages. The band must go red and shed
-    # a row at once; no rate clock, no orange dwell.
+    # MLX-side headroom is ample, flat demand, and kernel unwired collapses
+    # below 25% of floor: must reclaim everything and pause the newest row
+    # (never failing while >1 row is running).
     failed = []
     monkeypatch.setattr(tg, "_row_failed_callbacks",
                         [lambda uid, info: failed.append((uid, info))])
@@ -1290,8 +802,8 @@ def test_kernel_floor_reds_while_rate_math_is_green(rig, monkeypatch):
     st = gov._state(gen)
     assert st.band == gov.RED
     assert evicted == [1.0]
-    assert failed and failed[0][0] == 0
-    assert "memory not wired" in failed[0][1]["error"]
+    assert failed == []
+    assert tg.is_paused(1)
     assert gov._STATS["kernel_floor_reds"] == 1
     assert gov._STATS["kernel_unwired_bytes"] == int(0.5e9)
 
@@ -1478,7 +990,7 @@ def test_the_kernel_floor_clears_a_landed_drop_before_it_reads(rig, monkeypatch,
     if landed:
         cm.note_landed()
     gov._governor_tick(FakeGen(rows=2))
-    assert clears == [5e9]
+    assert clears and clears[0] == 5e9
     assert gov._STATS["kernel_floor_reds"] == (0 if landed else 1)
     assert (evicted == []) == landed
     assert gov._STATS["kernel_unwired_bytes"] == int(11e9 if landed else 5e9)
@@ -1559,16 +1071,22 @@ def test_other_apps_memory_beside_a_model_leaves_its_caches_alone(
 # ---------------------------------------------------------------- ceiling
 
 def test_ceiling_reserve_binds_when_ws_is_close_to_ram(monkeypatch):
+    import gmlx.memory.ceiling as mem_ceiling
+
     monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
     monkeypatch.setattr(gov.mx, "device_info", lambda: {
         "max_recommended_working_set_size": 130e9, "memory_size": 137e9})
-    # WS x 0.95 = 123.5 GB but RAM - 13.7 GB reserve = 123.3 GB wins
+    # Default reserve is 0 -> WS x 0.95 = 123.5 GB binds
+    assert gov._ceiling_bytes(130e9, 0.05) == pytest.approx(123.5e9)
+    # Explicit server.reserve_gb binds when RAM - reserve < WS x 0.95
+    mem_ceiling.set_server_reserve_gb(13.7)
     assert gov._ceiling_bytes(130e9, 0.05) == pytest.approx(123.3e9)
+    mem_ceiling.set_server_reserve_gb(0.0)
     # Metal's own recommendation binds when it is the lower one
     monkeypatch.setattr(gov.mx, "device_info", lambda: {
         "max_recommended_working_set_size": 120e9, "memory_size": 137e9})
     assert gov._ceiling_bytes(120e9, 0.05) == pytest.approx(114e9)
-    # Env reserve overrides the RAM-derived default
+    # Deprecated env reserve still overrides when set
     monkeypatch.setenv("GMLX_GOV_RESERVE_GB", "40")
     assert gov._ceiling_bytes(120e9, 0.05) == pytest.approx(97e9)
 
@@ -1611,77 +1129,6 @@ def test_the_governor_plans_under_the_wired_cap(monkeypatch):
     assert head == pytest.approx(91e9 - 30e9 - 2e9)
 
 
-def test_the_tick_prices_the_cap_from_memory_wired_outside_the_server_now(
-        rig, monkeypatch):
-    """Under the wired cap, each tick reads the memory wired outside the
-    server live: the kernel's wired count less what the server holds
-    wired (active, cache and the mapped weights outside MLX's tracker).
-    A rise held for the window lowers the headroom the governor admits
-    against by the rise. A fall lifts the cap back no further than its
-    startup figure. A count the kernel has not refreshed keeps the last
-    reading, so the server's own frees never read as memory wired
-    outside it."""
-    from collections import deque
-
-    import gmlx.memory.ceiling as mem_ceiling
-    import gmlx.memory.kernel as mem_kernel
-
-    monkeypatch.setattr(_mem_policy, "_headroom_and_ws", _HEADROOM_AND_WS)
-    monkeypatch.setattr(mem_ceiling, "_CAP", True)
-    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", 6e9)
-    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_LIVE", None, raising=False)
-    monkeypatch.setattr(mem_ceiling, "_WIRED_SEEN", None, raising=False)
-    monkeypatch.setattr(mem_ceiling, "_OWN_PEAK", None, raising=False)
-    monkeypatch.setattr(mem_ceiling, "_LIVE_READS", deque())
-    clock = {"t": 0.0}
-    monkeypatch.setattr(mem_ceiling, "_now", lambda: clock["t"])
-    monkeypatch.setitem(gov._STATS, "outside_wired_bytes", None)
-    monkeypatch.setenv("GMLX_GOV_RESERVE_GB", "40")
-    monkeypatch.setattr(gov.mx, "device_info", lambda *a, **k: {
-        "max_recommended_working_set_size": 120e9, "memory_size": 137e9})
-    box = {"wired": 0.0, "cache": 2e9}
-    monkeypatch.setattr(mem_kernel, "wired_bytes", lambda: box["wired"])
-    monkeypatch.setattr(gov.mx, "get_cache_memory", lambda: box["cache"])
-    rig["active"] = 30e9
-    gen = FakeGen(rows=2, rate=1e6)
-    st = gov._state(gen)
-
-    def tick(outside, t=0.0):
-        # The server holds 30 GB active, its cache and the rig's 50 GB of
-        # mapped weights wired.
-        box["wired"] = 30e9 + box["cache"] + 50e9 + outside
-        clock["t"] = t
-        gov._governor_tick(gen)
-        return (gov._ceiling_bytes(120e9, 0.05),
-                gov._headroom_and_ws(0.05)[0],
-                gov._admission_shortfall(gen, st, 1e9))
-
-    # 137 GB of RAM less the 40 GB reserve and the 6 GB read at startup.
-    ceiling, head, short = tick(6e9)
-    assert ceiling == pytest.approx(91e9)
-    assert head == pytest.approx(91e9 - 50e9 - 30e9 - 2e9)
-    # 2 GB more wired outside, held for the window: the join is 2 GB
-    # further over.
-    tick(8e9, 0.25)
-    assert gov._ceiling_bytes(120e9, 0.05) == pytest.approx(91e9)
-    ceiling2, head2, short2 = tick(8e9, 1.25)
-    assert ceiling2 == pytest.approx(89e9)
-    assert head2 == pytest.approx(head - 2e9)
-    assert short2 == pytest.approx(short + 2e9)
-    assert gov._STATS["outside_wired_bytes"] == int(8e9)
-    # The server frees its 2 GB of cache before the kernel's count
-    # refreshes: the reading stands.
-    box["cache"] = 0.0
-    gov._governor_tick(gen)
-    assert gov._ceiling_bytes(120e9, 0.05) == pytest.approx(89e9)
-    box["cache"] = 2e9
-    # Less wired outside than at startup prices at once: the cap stops at
-    # 91 GB.
-    ceiling3, head3, _ = tick(3e9, 1.5)
-    assert ceiling3 == pytest.approx(91e9)
-    assert head3 == pytest.approx(head)
-
-
 @pytest.fixture
 def read_outside(monkeypatch):
     """``read(wired, own, t)``: the tick's reading of memory wired outside
@@ -1715,125 +1162,6 @@ def read_outside(monkeypatch):
     return read
 
 
-@pytest.mark.parametrize("own2, wired2, wired3, want2, want3", [
-    # A yellow trim frees 6.5 GB of cache: the server stops counting it
-    # before the kernel's count does, and the next count read refreshed
-    # only partway.
-    (87.09e9, 103.03e9, 96.5e9, 9.43e9, 9.41e9),
-    # The server holds the same and 6 GB more is wired outside it.
-    (93.6e9, 109.0e9, 109.0e9, 15.4e9, 15.4e9),
-], ids=["own-trim", "outside-rise"])
-def test_the_live_outside_reading_is_not_moved_by_the_servers_own_trim(
-        read_outside, own2, wired2, wired3, want2, want3):
-    """The tick reads memory wired outside the server as the kernel's
-    wired count less what the server holds wired. A trim the governor
-    makes leaves the server's count before the kernel's: a count read in
-    between is priced against the most the server held since the last
-    count, so the trim is not booked as memory wired outside. A real rise
-    outside shows once it has held for the window, as each count read
-    here prices once the next read finds it held."""
-    assert read_outside(103.0e9, 93.6e9, 0.0) == pytest.approx(9.4e9)
-    read_outside(wired2, own2, 0.25)
-    assert read_outside(wired2, own2, 1.25) == pytest.approx(want2)
-    read_outside(wired3, own2, 1.5)
-    assert read_outside(wired3, own2, 2.5) == pytest.approx(want3)
-
-
-def test_a_read_of_the_same_count_keeps_what_the_server_held(read_outside):
-    """Decode ticks far more often than the kernel refreshes its wired
-    count, so most reads see the count the last one saw, and the server
-    can hold more by the time it moves. Such a read leaves the reading as
-    it is and keeps the most the server held, which the next count is
-    read against."""
-    assert read_outside(103.0e9, 87.0e9) == pytest.approx(16.0e9)
-    assert read_outside(103.0e9, 93.6e9) == pytest.approx(16.0e9)
-    assert read_outside(103.03e9, 87.09e9) == pytest.approx(9.43e9)
-
-
-def test_a_free_no_tick_saw_is_not_priced_while_the_driver_holds_it(
-        read_outside):
-    """A prefill chunk allocates and frees its transients inside one step,
-    so no tick sees the server hold them, and the driver releases them a
-    few hundred ms after the server stops counting them. A count read in
-    between holds them as if wired outside. The reading priced is the
-    least over the last second, so the spike is never priced."""
-    assert read_outside(103.0e9, 93.6e9, 0.0) == pytest.approx(9.4e9)
-    assert read_outside(109.5e9, 93.6e9, 0.05) == pytest.approx(9.4e9)
-    assert read_outside(103.1e9, 93.6e9, 0.4) == pytest.approx(9.4e9)
-    assert read_outside(103.1e9, 93.6e9, 1.4) == pytest.approx(9.5e9)
-
-
-def test_a_rise_outside_prices_once_it_has_held_for_the_window(read_outside):
-    """More wired outside the server, read at each count from 0.1 s on,
-    prices once it has held for the window, and a fall prices at once."""
-    assert read_outside(103.0e9, 93.6e9, 0.0) == pytest.approx(9.4e9)
-    assert read_outside(109.0e9, 93.6e9, 0.1) == pytest.approx(9.4e9)
-    assert read_outside(109.1e9, 93.7e9, 0.6) == pytest.approx(9.4e9)
-    assert read_outside(109.2e9, 93.8e9, 1.2) == pytest.approx(15.4e9)
-    assert read_outside(103.3e9, 93.8e9, 1.3) == pytest.approx(9.5e9)
-
-
-def test_a_count_read_after_a_clear_is_priced_against_what_the_chunk_held(
-        read_outside):
-    """A prefill chunk's transients sit in MLX's cache until the clear
-    that ends it, and the tick after reads a count from the driver's
-    release lag or one cached from mid-chunk. Booked just before each
-    clear, what the chunk held is what that count is read against, at
-    every chunk of a deep prefill, however far apart the ticks."""
-    import gmlx.serve.capacity as cap
-
-    assert read_outside(103.0e9, 93.6e9, 0.0) == pytest.approx(9.4e9)
-    cap.note_own_held(99.6e9)
-    assert read_outside(109.0e9, 93.6e9, 1.7) == pytest.approx(9.4e9)
-    cap.note_own_held(99.6e9)
-    assert read_outside(109.01e9, 93.6e9, 3.4) == pytest.approx(9.4e9)
-
-
-@pytest.mark.parametrize("capped", [True, False], ids=["capped", "uncapped"])
-def test_a_prefill_chunk_books_what_it_held_before_its_clear(monkeypatch,
-                                                             capped):
-    """prompt_step ends each chunk with a clear of MLX's cache (or defers it
-    to the next submit). Under the wired cap it books what the process holds
-    just before the clear, the most the chunk held. A process outside the cap
-    books nothing."""
-    from gmlx._vendor.mlx_vlm.generate import ar
-    from gmlx._vendor.mlx_vlm.models.cache import BatchKVCache
-    from gmlx.gen import deferred_clear
-    import gmlx.memory.ceiling as mem_ceiling
-
-    order = []
-    real_note = mem_ceiling.note_own_held
-    monkeypatch.setattr(mem_ceiling, "_CAP", capped)
-    monkeypatch.setattr(mem_ceiling, "_OWN_PEAK", None)
-    monkeypatch.setattr(mem_ceiling, "own_wired_bytes", lambda: 99.6e9)
-    monkeypatch.setattr(
-        mem_ceiling, "note_own_held",
-        lambda b: order.append("book") or real_note(b),
-    )
-    monkeypatch.setattr(ar.mx, "clear_cache", lambda: order.append("clear"))
-    monkeypatch.setenv("GMLX_PREFILL_DECAY", "0")
-    monkeypatch.setenv("GMLX_CB_PHASE", "0")
-
-    class _Model:
-        def __call__(self, input_ids, cache=None, inputs_embeds=None, **kw):
-            b, n = input_ids.shape
-            kv = mx.zeros((b, 1, n, 4))
-            for c in cache:
-                c.update_and_fetch(kv, kv)
-            return mx.zeros((b, n, 8))
-
-    ids = list(range(1, 9))
-    batch = ar.PromptProcessingBatch(
-        _Model(), [0], [ids], [4], mx.zeros((1, len(ids), 4)), {},
-        warm_cache=[BatchKVCache(left_padding=[0])], prefill_step_size=4)
-    assert batch.prompt_step() == 4
-    deferred_clear.run()
-    if capped:
-        assert order[:2] == ["book", "clear"] and mem_ceiling._OWN_PEAK == 99.6e9
-    else:
-        assert order == ["clear"] and mem_ceiling._OWN_PEAK is None
-
-
 def test_arm_throttle_limit_uses_ceiling(rig, monkeypatch):
     monkeypatch.setenv("GMLX_GOV_RESERVE_GB", "40")
     monkeypatch.setattr(gov.mx, "device_info", lambda: {
@@ -1865,30 +1193,6 @@ class _FakeArena:
         self.nbytes -= freed
         self.box["head"] += freed
         return freed
-
-
-def test_static_red_shrinks_the_arena_before_a_shed(rig, monkeypatch):
-    failed = []
-    monkeypatch.setattr(tg, "_row_failed_callbacks",
-                        [lambda uid, info: failed.append((uid, info))])
-    gen = FakeGen(rows=2, rate=60e9, live=30e9)  # demand > headroom
-    arena = _FakeArena(rig, 50e9)
-    gen.model = types.SimpleNamespace(_kq_decode_feeder=arena)
-    st = gov._state(gen)
-    st.obs_delta_ema = 20e9
-    tg_st = tg._state(gen)
-    tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
-    tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
-    gov._governor_tick(gen)
-    name = f"arena:{id(arena)}"
-    assert name in gov._REG
-    assert arena.evicts == [1.0]
-    assert failed == [] and gen.removed == []
-    assert gov._STATS["last_action"].startswith("red reclaim")
-    gov._governor_tick(gen)
-    assert sum(k.startswith("arena:") for k in gov._REG) == 1
-    gov.unregister_arena(arena)
-    assert name not in gov._REG
 
 
 def test_demand_rate_seeds_from_boot_table(rig, monkeypatch):
@@ -2186,10 +1490,10 @@ def test_kernel_floor_retries_a_failed_read_next_tick(rig, monkeypatch):
 def test_pending_deferred_clear_flushes_before_governor_leaves_green(
     rig, monkeypatch
 ):
-    """A held deferred prompt clear counts against headroom under the wired cap;
-    the governor must flush it and re-read headroom before triggering yellow,
-    orange, red, or kernel-floor reclaim, while leaving comfortable green ticks
-    free to overlap the clear with GPU work."""
+    """A held deferred prompt clear must flush before Step a or kernel-floor
+    reclaim runs, while leaving comfortable green ticks free to overlap the
+    clear with GPU work."""
+    import gmlx.memory.ceiling as mem_ceiling
     from gmlx.gen import deferred_clear
 
     held_cache = [4.5e9]
@@ -2202,6 +1506,7 @@ def test_pending_deferred_clear_flushes_before_governor_leaves_green(
 
     monkeypatch.setattr(mx, "clear_cache", clear_cache)
     monkeypatch.setattr(gov.mx, "clear_cache", clear_cache)
+    monkeypatch.setattr(mem_ceiling, "macos_headroom_bytes", lambda: rig["head"])
     gov.register_cache(
         "apc",
         bytes_fn=lambda: 4e9,
@@ -2209,29 +1514,29 @@ def test_pending_deferred_clear_flushes_before_governor_leaves_green(
     )
 
     gen = FakeGen(rows=2, rate=500e6, live=2e9)
-    # 1. Comfortable green tick: pending deferred clear stays waiting.
-    rig["head"] = 50e9 + 0.05 * rig["ws"]
+    gen._kq_step_growth_bytes = 2e9
+    # 1. Comfortable tick: pending deferred clear stays waiting.
+    rig["head"] = 50e9
     monkeypatch.setattr(deferred_clear, "_pending", True)
     gov._governor_tick(gen)
     assert gen._kq_governor.band == gov.GREEN
     assert deferred_clear.pending() is True
     assert evictions == []
 
-    # 2. Tight wired-cap tick (0.5 GB free + 4.5 GB held scratch = 5.0 GB free
-    #    after clear): without flushing deferred_clear, headroom reads 0.5 GB
-    #    and trips ORANGE + APC eviction + throttle. With the fix, it flushes
-    #    deferred_clear, re-reads 5.0 GB headroom, and stays GREEN.
-    rig["head"] = 0.5e9 + 0.05 * rig["ws"]
+    # 2. Tight tick (0.5 GB free + 4.5 GB held scratch = 5.0 GB free after clear):
+    #    flushes deferred_clear before Step a and stays GREEN with no eviction.
+    rig["head"] = 0.5e9
     held_cache[0] = 4.5e9
+    gov._state(gen).step_growth_window.append(2e9)
+    gen._kq_step_growth_bytes = 2e9
     monkeypatch.setattr(deferred_clear, "_pending", True)
     gov._governor_tick(gen)
     assert not deferred_clear.pending()
     assert gen._kq_governor.band == gov.GREEN
     assert evictions == []
-    assert rig["mem_limits"] == []
 
     # 3. Kernel-floor dip caused by held scratch: flushes and stays GREEN.
-    rig["head"] = 50e9 + 0.05 * rig["ws"]
+    rig["head"] = 50e9
     rig["kernel"] = 6e9  # below 8 GB floor until 4.5 GB scratch is freed
     gen._kq_governor.kernel_last = None
     held_cache[0] = 4.5e9

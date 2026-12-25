@@ -100,11 +100,10 @@ def test_a_prompt_over_the_cap_is_a_400(d1_app, monkeypatch):
     assert "a d1 prompt holds at most 20" in r.text
 
 
-def test_a_decision_that_does_not_fit_in_memory_is_a_400(d1_app, monkeypatch):
+def test_a_decision_is_not_refused_up_front_on_an_estimate(d1_app, monkeypatch):
     monkeypatch.setattr(_mem_policy, "available_drained_bytes", lambda: 1)
     r = d1_app.client.post("/v1/systemone", json=_body())
-    assert r.status_code == 400
-    assert "memory ceiling" in r.text
+    assert r.status_code == 200
     assert not job_route.decision_turn_held()
 
 
@@ -178,9 +177,9 @@ def test_the_preflight_caps_rows_by_the_price(monkeypatch):
     held = room - price_bytes(args, 1, 8192, embeds=True)
     assert mem_preflight.preflight_decision(
         rg, [8192], media_peak=1, media_held=held)(8192) == 1
-    # A tower pass larger than the room is refused before it runs.
-    with pytest.raises(_GEN.PromptTooLongError, match="memory ceiling"):
-        mem_preflight.preflight_decision(rg, [100], media_peak=room + 1)
+    # Estimates never refuse up front: returns at least 1 row even with large media_peak.
+    assert mem_preflight.preflight_decision(
+        rg, [100], media_peak=room + 1)(100) >= 1
     # Without a memory probe, each batch holds one row.
     monkeypatch.setattr(_mem_policy, "available_drained_bytes", lambda: None)
     assert mem_preflight.preflight_decision(rg, [100])(100) == 1

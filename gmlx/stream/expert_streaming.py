@@ -585,7 +585,7 @@ def _set_allocator_limits(tracked_bytes: int, pool_bytes: int | None = None) -> 
 
     with _limits.LIMIT_LOCK:
         _limits.hold_memory_limit(
-            "expert_streaming", limit, how="set", holder="expert_streaming"
+            "expert_streaming", limit, how="raise", holder="expert_streaming"
         )
         _limits.hold_cache_limit(
             "expert_streaming", cache, how="set", holder="expert_streaming"

@@ -179,11 +179,17 @@ def test_ceiling_for_margin_and_reserve(monkeypatch):
     assert sp.ceiling_for(ram, ram * 0.75) == pytest.approx(ram * 0.75)
     for ram in (16 * GiB, 8 * GiB):
         assert sp.ceiling_for(ram, ram * 2 / 3) == pytest.approx(ram * 2 / 3)
-    # Raised limits leaving < 32 GB outside keep the 5% margin and reserve floor.
+    # Raised limits leaving < 32 GB outside keep the 5% margin; default reserve is 0.
     ram = 32 * GiB
     assert sp.ceiling_for(ram, ram * 0.84) == pytest.approx(ram * 0.84 * 0.95)
     ram = 8 * GiB
+    assert sp.ceiling_for(ram, ram * 0.84) == pytest.approx(ram * 0.84 * 0.95)
+    # Explicit server.reserve_gb binds when RAM - reserve < ws * 0.95.
+    from gmlx.memory import ceiling as mem_ceiling
+
+    mem_ceiling.set_server_reserve_gb(2.0)
     assert sp.ceiling_for(ram, ram * 0.84) == pytest.approx(ram - 2e9)
+    mem_ceiling.set_server_reserve_gb(0.0)
     # Raised limit leaving >= 32 GB outside (256 GiB at 229376 MB = 224 GiB) keeps 0 margin.
     ram = 256 * GiB
     assert sp.ceiling_for(ram, 224 * GiB) == pytest.approx(224 * GiB)

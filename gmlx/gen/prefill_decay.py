@@ -1703,17 +1703,22 @@ def request_fit(model, prompt_tokens: int, gen_tokens: int,
 def run_request_step(model, prompt_cache, prompt_rows: int, max_tokens,
                      step: int, audio_tokens: int = 0,
                      embedded_rows: int = 0) -> int:
-    """``request_step`` for one generate call: the cached depth and
-    ``prompt_rows`` to prefill, then ``max_tokens`` of output. The floor
-    when nothing fits (a run refuses such a request first)."""
-    if not step or not row_bytes(model):
+    """``request_step`` for one generate call, bounded by live room via
+    ``gmlx.memory.policy.check_run_chunk`` so run/chat shrink chunks before
+    hitting the macOS GPU limit."""
+    if not step:
         return step
+    from gmlx.memory.policy import check_run_chunk
+
+    chosen = check_run_chunk(model, prompt_cache, int(step), int(prompt_rows))
+    if not row_bytes(model):
+        return chosen
     held = request_held_bytes(
         model, kv_depth(prompt_cache) + int(prompt_rows),
         max(0, int(max_tokens or 0)), audio_tokens, embedded_rows)
-    fit = request_step(model, step, held)
+    fit = request_step(model, chosen, held)
     if fit is None:
-        fit = min(step, max(1, env_int("GMLX_PREFILL_MIN_STEP", 256)))
+        fit = min(chosen, max(1, env_int("GMLX_PREFILL_MIN_STEP", 256)))
     return fit
 
 

@@ -245,41 +245,61 @@ class GmlxAPCManager(_apc.APCManager):
 
     def _make_room(self, allocation_bytes: int = 0, *,
                    retain_bytes: int = 0) -> bool:
-        """Stock `_make_room`, with the headroom marks scoped to the call.
-        prompt_step clears the MLX cache after every chunk, so only this
-        call's own eviction or cache clear drops the cached free-RAM
-        reading. Beside held tables, what is short with none of them as
-        room is freed from them first (``table_hold.give_way``), and the
-        stock call reads the memory with none of them as room."""
-        from gmlx.stream.table_hold import Held, give_way, holding
+        """Enforce this cache's own byte cap (``memory_max_bytes``) on
+        ``retain_bytes`` only and ask ``gmlx.memory.policy.check_cache_copy``
+        whether the copy fits under the macOS GPU limit (with same-cache
+        coldest-first replacement). Never drops held tables or touches other
+        models, and never evicts when the copy still cannot fit."""
+        alloc = max(0, int(allocation_bytes))
+        retain = max(0, int(retain_bytes))
+        max_b = int(getattr(self, "memory_max_bytes", 0) or 0)
+        if max_b > 0 and retain > 0:
+            if retain > max_b:
+                return False
+            cur = int(self.governor_bytes())
+            if cur + retain > max_b:
+                need_cap = cur + retain - max_b
+                reclaimable = (
+                    int(self.reclaimable_bytes())
+                    if hasattr(self, "reclaimable_bytes")
+                    else cur
+                )
+                if reclaimable < need_cap:
+                    return False
+                if self.evict_bytes(need_cap) < need_cap:
+                    if int(self.governor_bytes()) + retain > max_b:
+                        return False
+        mem_res = max(0, int(getattr(self, "memory_reserve_bytes", 0) or 0))
+        prefill_res = max(0, int(getattr(self, "_prefill_reserve_bytes", 0) or 0))
+        # Match stock apc._make_room: temporary loads (retain == 0) need
+        # mem_res + max(prefill_res, alloc); retained stores need
+        # mem_res + prefill_res + alloc.
+        reserve = (
+            mem_res + prefill_res
+            if retain > 0
+            else mem_res + max(0, prefill_res - alloc)
+        )
+        from gmlx.memory.policy import check_cache_copy
 
-        tables = Held()
-        if holding():
-            required = self.memory_reserve_bytes + (
-                self._prefill_reserve_bytes + allocation_bytes
-                if retain_bytes
-                else max(self._prefill_reserve_bytes, allocation_bytes))
-            self._gmlx_tables_room = False
-            try:
-                short = required - self._memory_headroom()
-            finally:
-                self._gmlx_tables_room = True
-            # What is short with no held table as room is asked of the
-            # held tables before the prompt cache gives any, and the call
-            # waits for their drops (``give_way``). The stock make_room
-            # then reads the memory as it is, no table counted, and evicts
-            # only what is still short: what it evicts with the tables
-            # read from the file.
-            if short > 0 and (give_way(short) or tables.freed()):
-                _invalidate_free_ram()
-        self._gmlx_making_room, self._gmlx_headroom_mark = True, None
-        self._gmlx_tables_room = False
+        self._gmlx_making_room = True
+        self._gmlx_headroom_mark = None
+        custom_headroom = (
+            self._memory_headroom if "_memory_headroom" in self.__dict__ else None
+        )
+        fallback_headroom = getattr(self, "_memory_headroom", None)
         try:
-            return super()._make_room(allocation_bytes,
-                                      retain_bytes=retain_bytes)
+            return bool(
+                check_cache_copy(
+                    alloc,
+                    cache=self,
+                    reserve_bytes=reserve,
+                    headroom_fn=custom_headroom,
+                    fallback_headroom_fn=fallback_headroom,
+                )
+            )
         finally:
-            self._gmlx_making_room, self._gmlx_headroom_mark = False, None
-            self._gmlx_tables_room = True
+            self._gmlx_making_room = False
+            self._gmlx_headroom_mark = None
 
     def _memory_headroom(self) -> int:
         """Stock headroom, with a cached free-RAM reading dropped once
@@ -576,7 +596,55 @@ class GmlxAPCManager(_apc.APCManager):
                 break
             # An emptied block goes back to the tail, as in governor_evict.
             self._free_push(b)
+            if nb > 0:
+                self.stats.memory_evictions += 1
             freed += nb
+        return freed
+
+    def evict_idle_blocks_bytes(self, want: int) -> int:
+        """Evict coldest idle pool blocks up to ``want`` bytes."""
+        want = int(want)
+        if want <= 0:
+            return 0
+        with self.lock:
+            freed = self._evict_idle_blocks(want)
+        if freed:
+            _invalidate_free_ram()
+        return freed
+
+    def evict_exact_bytes(self, want: int) -> int:
+        """Evict oldest exact-prefix clones up to ``want`` bytes."""
+        want = int(want)
+        if want <= 0:
+            return 0
+        freed = 0
+        with self.lock:
+            while freed < want and self._exact_cache:
+                _, e = self._exact_cache.popitem(last=False)
+                freed += int(_apc._cache_nbytes(e.prompt_cache))
+                self.stats.memory_evictions += 1
+        if freed:
+            _invalidate_free_ram()
+        return freed
+
+    def evict_ckpt_bytes(self, want: int) -> int:
+        """Evict coldest ckpt records (and blocks they unpin) up to ``want`` bytes."""
+        want = int(want)
+        if want <= 0:
+            return 0
+        from .snapshot import ckpt_release_coldest
+
+        freed = 0
+        with self.lock:
+            while freed < want:
+                own = ckpt_release_coldest(self)
+                if own is None:
+                    break
+                freed += own
+                self.stats.memory_evictions += 1
+                freed += self._evict_idle_blocks(want - freed)
+        if freed:
+            _invalidate_free_ram()
         return freed
 
     def evict_bytes(self, want: int) -> int:
@@ -598,11 +666,13 @@ class GmlxAPCManager(_apc.APCManager):
             while freed < want and self._exact_cache:
                 _, e = self._exact_cache.popitem(last=False)
                 freed += int(_apc._cache_nbytes(e.prompt_cache))
+                self.stats.memory_evictions += 1
             while freed < want:
                 own = ckpt_release_coldest(self)
                 if own is None:
                     break
                 freed += own
+                self.stats.memory_evictions += 1
                 freed += self._evict_idle_blocks(want - freed)
         if freed:
             _invalidate_free_ram()
@@ -701,11 +771,14 @@ class GmlxAPCManager(_apc.APCManager):
         ``block_chain`` and checks each shard block's salt against the
         salt at its end."""
         if not isinstance(extra_hash, MediaSalt):
-            return super().lookup_prefix_disk_cache(
-                token_ids, extra_hash=extra_hash,
-                max_prefix_tokens=max_prefix_tokens,
-                min_prefix_tokens=min_prefix_tokens,
-                allow_memory_overlap=allow_memory_overlap)
+            from gmlx.memory.peaks import gpu_work_scope
+
+            with gpu_work_scope(self, "apc"):
+                return super().lookup_prefix_disk_cache(
+                    token_ids, extra_hash=extra_hash,
+                    max_prefix_tokens=max_prefix_tokens,
+                    min_prefix_tokens=min_prefix_tokens,
+                    allow_memory_overlap=allow_memory_overlap)
         disk = self.disk
         if disk is None:
             return None, 0
@@ -739,11 +812,14 @@ class GmlxAPCManager(_apc.APCManager):
             matched = len(hashes) * bs
             if not hashes or matched <= min_prefix_tokens:
                 return None, 0
-        if not self._make_room(2 * disk.prefix_cache_bytes(hashes)):
-            with self.lock:
-                self.stats.memory_skips += 1
-            return None, 0
-        loaded = disk.load_layer_major_prefix(hashes)
+        from gmlx.memory.peaks import gpu_work_scope
+
+        with gpu_work_scope(self, "apc"):
+            if not self._make_room(2 * disk.prefix_cache_bytes(hashes)):
+                with self.lock:
+                    self.stats.memory_skips += 1
+                return None, 0
+            loaded = disk.load_layer_major_prefix(hashes)
         if loaded is None:
             return None, 0
         keys, values, metadatas = loaded
@@ -838,6 +914,20 @@ class GmlxAPCManager(_apc.APCManager):
     def _store_kv_blocks_copy(self, token_ids, layer_keys, layer_values,
                               *, extra_hash=0, skip_first_n_tokens=0,
                               _ckpt_disk=None, eval_async=False):
+        from gmlx.memory.peaks import gpu_work_scope
+
+        with gpu_work_scope(self, "apc"):
+            return self._store_kv_blocks_copy_body(
+                token_ids, layer_keys, layer_values,
+                extra_hash=extra_hash,
+                skip_first_n_tokens=skip_first_n_tokens,
+                _ckpt_disk=_ckpt_disk,
+                eval_async=eval_async,
+            )
+
+    def _store_kv_blocks_copy_body(self, token_ids, layer_keys, layer_values,
+                                   *, extra_hash=0, skip_first_n_tokens=0,
+                                   _ckpt_disk=None, eval_async=False):
         import mlx.core as mx
 
         h = _store_helpers()

@@ -54,10 +54,13 @@ def rig(monkeypatch, tmp_path):
 
 def test_working_set_for_ram_and_the_reserve(monkeypatch):
     """The planner's working set is 2/3 of RAM under 64 GiB and 3/4 from
-    it, and the budget still reads it. The reserve is 2 GB up to 20 GB of
-    RAM and 10% past it; GMLX_GOV_RESERVE_GB overrides."""
+    it, and the budget still reads it. The reserve defaults to 0 (off) and
+    is set via server.reserve_gb or deprecated GMLX_GOV_RESERVE_GB."""
+    import gmlx.memory.ceiling as mem_ceiling
+
     monkeypatch.delenv("GMLX_GOV_RESERVE_GB", raising=False)
     monkeypatch.delenv("GMLX_GOV_MARGIN", raising=False)
+    mem_ceiling.set_server_reserve_gb(0.0)
     GiB = 1 << 30
     assert cap.working_set_for_ram(8 * GiB) == pytest.approx(8 * GiB * 2 / 3)
     assert cap.working_set_for_ram(32 * GiB) == pytest.approx(32 * GiB * 2 / 3)
@@ -68,10 +71,13 @@ def test_working_set_for_ram_and_the_reserve(monkeypatch):
         assert cap.ram_budget_bytes(ram) == pytest.approx(min(
             ws_ram * (1 - cap.margin(ws_ram, ram, wired_mb=0)),
             ram - cap.reserve_bytes(ram)))
-    assert cap.reserve_bytes(8 * GiB) == 2e9
-    assert cap.reserve_bytes(16 * GiB) == 2e9
-    assert cap.reserve_bytes(32 * GiB) == pytest.approx(0.1 * 32 * GiB)
-    assert cap.reserve_bytes(128 * GiB) == pytest.approx(0.1 * 128 * GiB)
+    assert cap.reserve_bytes(8 * GiB) == 0.0
+    assert cap.reserve_bytes(16 * GiB) == 0.0
+    assert cap.reserve_bytes(32 * GiB) == 0.0
+    assert cap.reserve_bytes(128 * GiB) == 0.0
+    mem_ceiling.set_server_reserve_gb(5.0)
+    assert cap.reserve_bytes(128 * GiB) == 5e9
+    mem_ceiling.set_server_reserve_gb(0.0)
     monkeypatch.setenv("GMLX_GOV_RESERVE_GB", "5")
     assert cap.reserve_bytes(128 * GiB) == 5e9
 
@@ -114,7 +120,7 @@ def test_a_stock_mac_plans_under_the_ceiling_it_had(monkeypatch, gib):
     _a_mac(monkeypatch, mem, ws)
     before = _ceiling_before(ws, mem)
     edge = (mem - cap.reserve_bytes(mem) - ws * (1.0 - cap.margin(ws, mem, wired_mb=0))) / mem
-    assert edge == pytest.approx({16: 0.2169, 24: 0.2333, 32: 0.2333, 64: 0.15, 128: 0.15}[gib], abs=5e-4)
+    assert edge == pytest.approx({16: 1 / 3, 24: 1 / 3, 32: 1 / 3, 64: 0.25, 128: 0.25}[gib], abs=5e-4)
     import gmlx.memory.ceiling as mem_ceiling
 
     for share in (0.0, 0.10, edge - 1e-3, edge + 1e-3, 0.5):
@@ -144,9 +150,9 @@ def test_a_raised_working_set_meets_the_memory_wired_outside(
     mem = 128 * (1 << 30)
     ws = 112 * (1 << 30)
     _a_mac(monkeypatch, mem, ws)
-    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", 0.10 * mem)
+    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", 0.20 * mem)
     monkeypatch.setattr(mem_ceiling, "_CAP", engaged)
-    want = mem - cap.reserve_bytes(mem) - 0.10 * mem
+    want = mem - cap.reserve_bytes(mem) - 0.20 * mem
     assert want < _ceiling_before(ws, mem)
     assert cap.wired_cap_bytes() == pytest.approx(
         want if engaged else _ceiling_before(ws, mem))
@@ -164,8 +170,8 @@ def test_the_cap_is_decided_once_before_the_first_load(monkeypatch):
     mem = 128 * (1 << 30)
     ws = 112 * (1 << 30)
     _a_mac(monkeypatch, mem, ws)
-    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", 0.10 * mem)
-    monkeypatch.setattr(mem_ceiling, "note_outside_wired", lambda: 0.10 * mem)
+    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", 0.20 * mem)
+    monkeypatch.setattr(mem_ceiling, "note_outside_wired", lambda: 0.20 * mem)
     monkeypatch.setattr(ts, "predicts_untracked",
                         lambda path, stream=None, env=None:
                         path == "/m/flash.gguf")
@@ -483,11 +489,15 @@ def test_kvarn_table_reads_a_nested_text_config(kvarn_ops_ok, rig, monkeypatch):
 
 
 def test_boot_refusal_with_numbers(rig):
-    path = rig(weights_gb=19.0, ws_gb=20.0)  # width 1 fits nothing
-    with pytest.raises(RuntimeError, match="cannot fit at width 1"):
-        cap.install_boot_table(path, None, "m")
-    with pytest.raises(RuntimeError, match="19.0 GB"):
-        cap.install_boot_table(path, None, "m")
+    # Weights under ceiling (19 GB <= 20 GB) no longer refuse on estimated max_ctx[1] == 0.
+    path = rig(weights_gb=19.0, ws_gb=20.0)
+    assert cap.install_boot_table(path, None, "m") is not None
+    # Known weights over ceiling refuse with numbers.
+    path_over = rig(weights_gb=25.0, ws_gb=20.0)
+    with pytest.raises(RuntimeError, match="model weights do not fit"):
+        cap.install_boot_table(path_over, None, "m")
+    with pytest.raises(RuntimeError, match="25.0 GB"):
+        cap.install_boot_table(path_over, None, "m")
 
 
 def test_overcommit_disables_refusal_and_ceilings(rig, monkeypatch):
@@ -564,20 +574,18 @@ def test_preload_gate_judges_the_wired_cap(rig, monkeypatch, engaged):
     for name in ("_UNTRACKED_WEIGHTS", "_STREAMED_TRACKED", "_STREAMED_CAP",
                  "_BUILD_CREDIT"):
         monkeypatch.setattr(mem_ceiling, name, {})
-    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", 1.0 * GB)
+    monkeypatch.setattr(mem_ceiling, "_OUTSIDE_WIRED", 3.0 * GB)
     monkeypatch.setattr(mem_ceiling, "_CAP", engaged)
     monkeypatch.setattr(mx, "get_active_memory", lambda: 14.0 * GB)
     monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
     monkeypatch.setattr(_mem_policy, "_kernel_gate", lambda *a, **k: None)
     if engaged:
-        # The cap: 22 GB of RAM less the 2.2 GB reserve and 1 GB wired
-        # outside the server, 18.8 GB, under the 20 GB working set;
-        # 14 GB is held.
-        fits, free = 4.7, 4.8
+        # The cap: 22 GB of RAM less 3 GB wired outside = 19.0 GB under the
+        # 20 GB working set; 14 GB is held -> 5.0 GB free.
+        fits, free = 4.9, 5.0
     else:
-        # The 20 GB working set less the 14 GB held, less the 0.2 GB the
-        # ceiling (19.8 GB, RAM minus the 2.2 GB reserve) keeps back.
-        fits, free = 5.7, 5.8
+        # The 20 GB working set less 14 GB held -> 6.0 GB free.
+        fits, free = 5.9, 6.0
     cap.preload_gate(fits * GB, "fits")
     with pytest.raises(cap.LoadDeferred,
                        match=f"free working set {free:.1f} GB"):
@@ -913,8 +921,8 @@ def test_refused_table_leaves_the_previous_one_installed(rig, monkeypatch):
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
     good = cap.install_boot_table(path, 10.0 * GB, "m")
     assert cap.get_table() is good
-    with pytest.raises(RuntimeError, match="cannot fit at width 1"):
-        cap.install_boot_table(path, 19.9 * GB, "m")
+    with pytest.raises(RuntimeError, match="model weights do not fit"):
+        cap.install_boot_table(path, 25.0 * GB, "m")
     assert cap.get_table() is good
 
 

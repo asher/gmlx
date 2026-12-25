@@ -71,7 +71,7 @@ def fake_mlx(monkeypatch):
     return reset
 
 
-def test_bug5_image_job_overlapping_governor_throttle_restores_base_cache_limit(
+def test_image_job_overlapping_governor_throttle_restores_base_cache_limit(
     fake_mlx,
 ):
     """Overlapping image bounded_cache and governor throttle restore
@@ -187,19 +187,19 @@ def test_overlapping_generations_keep_wired_limit_until_last_finishes(fake_mlx):
     assert held["wired"] == 0
 
 
-def test_memory_limit_newest_wins_parity_with_cap_throttle_pin_and_streaming(
+def test_memory_limit_raise_vs_cap_with_cap_throttle_pin_and_streaming(
     fake_mlx,
 ):
-    """Newest memory hold wins; pin releases wired_cap under throttle."""
+    """Cap holds cap raises and sets; pin releases wired_cap under throttle."""
     held, _ = fake_mlx()
     limits.install_wired_cap()
     assert held["memory"] == CAP
     assert limits.limits_snapshot()["memory_holder"] == "wired_cap"
 
-    # Governor throttle overrides wired_cap while armed.
+    # A higher set hold stays capped while wired_cap is active.
     limits.hold_memory_limit("throttle", 110 * GiB, how="set", holder="throttle")
-    assert held["memory"] == 110 * GiB
-    assert limits.limits_snapshot()["memory_holder"] == "throttle"
+    assert held["memory"] == CAP
+    assert limits.limits_snapshot()["memory_holder"] == "wired_cap"
 
     # Streaming pin releases wired_cap, leaving active throttle in force.
     assert limits.pin_wired() is True
@@ -211,13 +211,13 @@ def test_memory_limit_newest_wins_parity_with_cap_throttle_pin_and_streaming(
     assert held["memory"] == MLX_MEMORY
     assert limits.limits_snapshot()["memory_holder"] is None
 
-    # expert_streaming -> throttle -> disarm restores expert_streaming.
+    # expert_streaming raise -> throttle cap -> disarm restores expert_streaming.
     held, _ = fake_mlx()
     limits.hold_memory_limit(
-        "expert_streaming", 300 * GiB, how="set", holder="expert_streaming"
+        "expert_streaming", 300 * GiB, how="raise", holder="expert_streaming"
     )
     assert held["memory"] == 300 * GiB
-    limits.hold_memory_limit("throttle", 100 * GiB, how="set", holder="throttle")
+    limits.hold_memory_limit("throttle", 100 * GiB, how="cap", holder="throttle")
     assert held["memory"] == 100 * GiB
     limits.release_memory_limit("throttle")
     assert held["memory"] == 300 * GiB

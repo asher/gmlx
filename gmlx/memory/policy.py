@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import weakref
-from typing import Any, NoReturn
+from typing import Any, Callable, NoReturn
 
 from gmlx.serve.batch_rows import batch_rows
 from gmlx.serve.short_rows import admit_group
@@ -184,6 +184,16 @@ def governor_enabled() -> bool:
 def governor_stats() -> dict:
     # enabled distinguishes guards-off from guards-quiet in metrics
     out: dict[str, Any] = dict(_STATS, enabled=governor_enabled())
+    # If _STATS["band"] was driven by _record_pressure() and pressure has now
+    # cleared or aged past _PRESSURE_WINDOW_S, project green so /health?ready=1
+    # never stays stuck at 503 on an idle server.
+    with _PRESSURE_LOCK:
+        had_pressure = _PRESSURE_AT > 0.0
+    if had_pressure:
+        active, live_stage = readiness_pressure()
+        if not active and live_stage == "none":
+            _STATS["band"] = "green"
+            out["band"] = "green"
     last = out.get("kernel_floor_last")
     if isinstance(last, dict):
         out["kernel_floor_last"] = dict(last)
@@ -767,29 +777,796 @@ def _ceiling_bytes(ws: float, margin: float) -> float:
     return wired_cap_bytes(ws, margin) or 0.0
 
 
+_PRESSURE_LOCK = threading.Lock()
+_PRESSURE_STAGE: str = "none"
+_PRESSURE_AT: float = 0.0
+_PRESSURE_NEED: float = 0.0
+_KERNEL_COLLAPSING: bool = False
+_PRESSURE_WINDOW_S = 5.0
+_STEP_B_MIN_CHUNK = 512
+_ADMIT_RESERVE_WARNED = False
+_PREFLIGHT_ENV_WARNED = False
+_CURRENT_GEN = threading.local()
+
+
+def _stage_to_band(stage: str) -> tuple[int, str]:
+    if stage in ("e", "solo_fail", "kernel_floor"):
+        return RED, "red"
+    if stage in ("c", "d"):
+        return ORANGE, "orange"
+    if stage in ("a", "b"):
+        return YELLOW, "yellow"
+    return GREEN, "green"
+
+
+def _record_pressure(
+    stage: str, need: float = 0.0, *, collapsing: bool = False
+) -> None:
+    global _PRESSURE_STAGE, _PRESSURE_AT, _PRESSURE_NEED, _KERNEL_COLLAPSING
+    now = time.monotonic()
+    with _PRESSURE_LOCK:
+        _PRESSURE_STAGE = stage
+        _PRESSURE_AT = now if stage != "none" else 0.0
+        _PRESSURE_NEED = max(0.0, float(need))
+        _KERNEL_COLLAPSING = bool(collapsing)
+    _lvl, name = _stage_to_band(stage)
+    if _STATS.get("band") != name:
+        _STATS["band"] = name
+        _STATS["band_changed_at"] = now
+
+
+def readiness_pressure() -> tuple[bool, str]:
+    """Single source of truth for readiness(), capacity_plan(), and /v1/metrics.
+
+    Returns ``(pressure_active, pressure_stage)``.
+    Active when:
+    1. Step c, d, or e is active (or ran within the last 5 s and room
+       remains below the last step need), OR
+    2. One or more requests are paused (``memory.paused.current > 0``), OR
+    3. Kernel floor is actively reclaiming or collapsing (never on a stable
+       sub-floor hold).
+    """
+    global _KERNEL_COLLAPSING, _PRESSURE_STAGE
+    from gmlx.serve import tick_guard as _tg
+
+    if _tg.paused_count() > 0:
+        return True, "e"
+    now = time.monotonic()
+    with _PRESSURE_LOCK:
+        stage = _PRESSURE_STAGE
+        at = _PRESSURE_AT
+        need = _PRESSURE_NEED
+        collapsing = _KERNEL_COLLAPSING
+    if collapsing:
+        if at > 0.0 and now - at > _PRESSURE_WINDOW_S:
+            floor = _kernel_floor_bytes()
+            unw = _kernel_unwired() if floor > 0 else None
+            if floor <= 0 or unw is None or unw >= floor:
+                with _PRESSURE_LOCK:
+                    _KERNEL_COLLAPSING = False
+                    if _PRESSURE_STAGE == "kernel_floor":
+                        _PRESSURE_STAGE = "none"
+                return False, "none"
+        return True, "kernel_floor"
+    if stage in ("c", "d", "e", "solo_fail"):
+        if now - at <= _PRESSURE_WINDOW_S:
+            room = _ceiling.macos_headroom_bytes()
+            if room is None or room < need or stage in ("e", "solo_fail"):
+                return True, stage
+        return False, "none"
+    if stage in ("a", "b") and now - at <= _PRESSURE_WINDOW_S:
+        return False, stage
+    return False, "none"
+
+
+def reset_pressure_state() -> None:
+    """Reset runtime pressure indicators (tests only)."""
+    global _PRESSURE_STAGE, _PRESSURE_AT, _PRESSURE_NEED, _KERNEL_COLLAPSING
+    with _PRESSURE_LOCK:
+        _PRESSURE_STAGE = "none"
+        _PRESSURE_AT = 0.0
+        _PRESSURE_NEED = 0.0
+        _KERNEL_COLLAPSING = False
+    _STATS["band"] = "green"
+    _STATS["band_changed_at"] = 0.0
+
+
+def paused_barrier_holds(gen, uids) -> bool:
+    """Whether new arrivals must wait behind paused requests (overrides defer cap).
+
+    Returns False only when no requests are paused, or when every candidate in
+    ``uids`` is a resumed row from ``st.paused`` (preventing new arrivals from
+    piggybacking into a resumed prompt batch).
+    """
+    from gmlx.serve import tick_guard as _tg
+
+    if _tg.paused_count() <= 0:
+        return False
+    uid_list = list(uids)
+    if uid_list and all(_tg.is_resumed(gen, u) for u in uid_list):
+        return False
+    return True
+
+
+def on_oom(gen, want_bytes: int | None = None) -> dict[str, int]:
+    """Last-resort memory reclaim invoked by ``tick_guard._contain`` on OOM."""
+    room = _ceiling.macos_headroom_bytes()
+    if want_bytes is None:
+        if room is not None and room < 0:
+            want = int(max(512 * (1 << 20), -room + 512 * (1 << 20)))
+        else:
+            want = 1 << 30
+    else:
+        want = max(0, int(want_bytes))
+    fa, pa = _reclaim.run_step_a(want, include_arena=True)
+    rem = max(0, want - (fa + pa))
+    fc = pc = fd = pd_b = 0
+    peer_fn = _peer_reclaim_fn_for(gen)
+    if rem > 0:
+        fc, pc = _reclaim.run_step_c(rem, wait_tables=True)
+        if peer_fn is not None:
+            try:
+                peer_fn(rem, ["c"], reason="oom")
+            except Exception:
+                _log.debug("[memory] remote Step c failed on OOM", exc_info=True)
+        rem = max(0, rem - (fc + pc))
+    if rem > 0:
+        fd, pd_b = _reclaim.run_step_d(rem)
+        if peer_fn is not None:
+            try:
+                peer_fn(rem, ["d"], reason="oom")
+            except Exception:
+                _log.debug("[memory] remote Step d failed on OOM", exc_info=True)
+    _record_pressure("d", float(want))
+    return {
+        "step_a": int(fa + pa),
+        "step_c": int(fc + pc),
+        "step_d": int(fd + pd_b),
+    }
+
+
+def check_cache_copy(
+    allocation_bytes: int,
+    cache=None,
+    *,
+    reserve_bytes: int = 0,
+    headroom_fn: Callable[[], float | int | None] | None = None,
+    fallback_headroom_fn: Callable[[], float | int | None] | None = None,
+) -> bool:
+    """Prompt-cache copy check with same-cache coldest-first replacement.
+
+    Reads ``macos_headroom_bytes()`` (held tables excluded) and checks that
+    the kernel floor is not collapsing. On CPU/Linux where Metal headroom is
+    unavailable, uses ``fallback_headroom_fn`` when provided.
+    If ``allocation_bytes + reserve_bytes`` does not fit:
+    1. Evict coldest entries of that same prompt cache up to the shortfall,
+       clear MLX's buffer cache, and re-check.
+    2. Clear MLX's buffer cache and re-check.
+    Never touches held tables, other models, or Steps b/c/e.
+    """
+    alloc = max(0, int(allocation_bytes))
+    res = max(0, int(reserve_bytes))
+    need = alloc + res
+    with _PRESSURE_LOCK:
+        if _KERNEL_COLLAPSING:
+            return False
+
+    def _read_room() -> float | None:
+        if headroom_fn is not None:
+            v = headroom_fn()
+            return float(v) if isinstance(v, (int, float)) else None
+        r = _ceiling.macos_headroom_bytes()
+        if r is not None:
+            return r
+        if fallback_headroom_fn is not None:
+            v = fallback_headroom_fn()
+            return float(v) if isinstance(v, (int, float)) else None
+        return None
+
+    room = _read_room()
+    if room is None or room >= need:
+        return True
+    # Cheap first: clear MLX's buffer cache before evicting any prompt cache entry.
+    _reclaim._clear_mlx_cache_measured()
+    room = _read_room()
+    if room is None or room >= need:
+        return True
+    if cache is not None and hasattr(cache, "evict_bytes"):
+        deficit = int(max(0.0, need - room))
+        # For a cache copy (alloc > 0), do not evict saved prompts if the cache
+        # cannot free enough bytes to cover the shortfall.
+        if alloc > 0:
+            if hasattr(cache, "reclaimable_bytes"):
+                avail = int(cache.reclaimable_bytes())
+            elif hasattr(cache, "governor_bytes"):
+                avail = int(cache.governor_bytes())
+            else:
+                avail = None
+            if avail is not None and avail < deficit:
+                return False
+        if deficit > 0:
+            freed = int(cache.evict_bytes(deficit) or 0)
+            if freed > 0:
+                _reclaim._clear_mlx_cache_measured()
+                room = _read_room()
+                if room is None or room >= need:
+                    return True
+    return False
+
+
+def allow_arena_regrow(
+    need_bytes: int,
+    room_bytes: int,
+    *,
+    room_ok_fn: Callable[[int], bool] | None = None,
+) -> bool:
+    """Whether DecodeFeeder may regrow its arena by ``need_bytes``."""
+    need = max(0, int(need_bytes))
+    with _PRESSURE_LOCK:
+        if _KERNEL_COLLAPSING:
+            return False
+    try:
+        from gmlx.stream.budget import (
+            _ram_floor_bytes,
+            kernel_floor_bytes as _stream_kernel_floor_bytes,
+            unwired_ram_bytes,
+        )
+
+        avail = unwired_ram_bytes()
+        if avail is not None:
+            ram = _kernel.ram_bytes()
+            floor = _stream_kernel_floor_bytes()
+            if avail < need + _ram_floor_bytes(int(ram or avail)) + floor:
+                return False
+    except Exception:
+        _log.debug("allow_arena_regrow: unwired RAM check unavailable", exc_info=True)
+    if room_ok_fn is not None:
+        return bool(room_ok_fn(need))
+    head = _ceiling.macos_headroom_bytes()
+    if head is None:
+        return True
+    return head - need >= 0.5 * max(0, int(room_bytes))
+
+
+def check_stage(est_bytes: float, stage_name: str) -> bool:
+    """Stage check ahead of image, video, and RL phases.
+
+    Checks ``macos_headroom_bytes()``. If ``est_bytes`` exceeds measured room,
+    runs Steps a and c only (cheap caches, non-pinned held tables, idle peer
+    segments). Never drops local prompt caches (Step d) and never pauses or
+    fails for an estimate. Logs a warning if still short and returns True.
+    """
+    need = max(0.0, float(est_bytes or 0.0))
+    room = _ceiling.macos_headroom_bytes()
+    if room is None:
+        return True
+    if room < need:
+        short = int(max(64e6, need - room))
+        _reclaim.run_step_a(short, include_arena=False, set_cache_cap=False)
+        room = _ceiling.macos_headroom_bytes()
+        if room is not None and room < need:
+            _reclaim.run_step_c(int(max(64e6, need - room)), wait_tables=True)
+            room = _ceiling.macos_headroom_bytes()
+        if room is not None and room < need:
+            _log.warning(
+                "[memory] stage %s estimates %.2f GB with %.2f GB free under "
+                "the macOS GPU limit after cheap/table reclaim; starting stage",
+                stage_name,
+                need / _GB,
+                max(0.0, room) / _GB,
+            )
+    return True
+
+
+def _batch_kv_quant_key(cache) -> tuple[str, int, int]:
+    for c in cache or ():
+        scheme = getattr(c, "scheme", None)
+        bits = getattr(c, "bits", None)
+        if scheme is not None or bits is not None:
+            kb = int(getattr(c, "k_bits", bits or 16) or 16)
+            vb = int(getattr(c, "v_bits", bits or 16) or 16)
+            return (str(scheme or f"q{kb}"), kb, vb)
+    return ("fp16", 16, 16)
+
+
+def _batch_attn_path(batch):
+    from . import peaks as _peaks
+
+    model = getattr(batch, "model", None)
+    cache = getattr(batch, "prompt_cache", None)
+    profile = _pd_resolve_score_profile(model, cache)
+    fused = bool(profile is not None and getattr(profile, "fused_min_step", 0))
+    uids = getattr(batch, "uids", None)
+    rows = len(uids) if uids is not None else 0
+    return _peaks.attn_path_key(
+        fused=fused, rows=rows, kv_quant_key=_batch_kv_quant_key(cache)
+    )
+
+
+def _true_macos_headroom_bytes() -> float | None:
+    """True free room under the real macOS GPU limit (margin 0).
+
+    Used before pausing (Step e) or failing a request so the raised-limit
+    chunk-sizing margin never pauses or stops work while real room remains.
+    Falls back to ``macos_headroom_bytes()`` when a test stubs it with a
+    zero-argument callable.
+    """
+    fn = _ceiling.macos_headroom_bytes
+    try:
+        return fn(m=0.0)
+    except TypeError:
+        return fn()
+
+
+def _mlx_cache_bytes() -> float:
+    try:
+        return float(_mx().get_cache_memory())
+    except Exception:
+        return 0.0
+
+
+def _peer_is_short(split, need: float) -> bool:
+    """Whether any follower on ``split`` reports headroom below ``need``."""
+    if split is None:
+        return False
+    headrooms_fn = getattr(split, "peer_headrooms", None)
+    if not callable(headrooms_fn):
+        return False
+    try:
+        peers: Any = headrooms_fn()
+    except Exception:
+        return False
+    if not isinstance(peers, (list, tuple)):
+        return False
+    return any(h is not None and float(h) < max(0.0, float(need)) for _n, h in peers)
+
+
+def check_run_chunk(model, prompt_cache, step: int, prompt_rows: int) -> int:
+    """Live chunk-sizing check for one-shot ``gmlx run`` and ``gmlx chat``."""
+    from . import peaks as _peaks
+
+    del prompt_rows
+    if step <= 0 or model is None:
+        return step
+    room = _ceiling.macos_headroom_bytes()
+    if room is None:
+        return step
+    min_step = max(1, _env_int("GMLX_PREFILL_MIN_STEP", 256))
+    profile = _pd_resolve_score_profile(model, prompt_cache)
+    heads = _pd_score_heads(model)
+    depth = _pd_kv_depth(prompt_cache)
+    fused = bool(profile is not None and getattr(profile, "fused_min_step", 0))
+    attn_path = _peaks.attn_path_key(
+        fused=fused, rows=0, kv_quant_key=_batch_kv_quant_key(prompt_cache)
+    )
+
+    def _est(t: int) -> float:
+        return float(_pd_transient_price(profile, depth, heads, max(1, int(t))))
+
+    est_hi = _est(step)
+    last_p = _peaks.max_measured_peak_up_to(model, attn_path, depth, step, min_step)
+    if _peaks.is_fast_path(room, est_hi, last_p):
+        _peaks.note_fast_path()
+        return step
+    chosen, need, _meas, need_reclaim = _peaks.choose_chunk_size(
+        model, attn_path, depth, step, min_step, room, _est
+    )
+    # Only clear MLX's reusable buffer cache if the chunk would have to shrink
+    # or needs reclaim.
+    if (chosen < step or need_reclaim) and _mlx_cache_bytes() > 0:
+        _reclaim._clear_mlx_cache_measured()
+        room2 = _ceiling.macos_headroom_bytes()
+        if room2 is not None:
+            room = room2
+            chosen, need, _meas, need_reclaim = _peaks.choose_chunk_size(
+                model, attn_path, depth, step, min_step, room, _est
+            )
+    if need_reclaim:
+        _reclaim.run_step_a(
+            int(max(64e6, need - room)),
+            include_arena=True,
+            set_cache_cap=False,
+        )
+        room2 = _ceiling.macos_headroom_bytes()
+        if room2 is not None and room2 > room:
+            chosen, _, _, _ = _peaks.choose_chunk_size(
+                model, attn_path, depth, step, min_step, room2, _est
+            )
+    return chosen
+
+
+def follower_admit(host, need_bytes: float) -> tuple[bool, float]:
+    """Follower admission hook: run local Step a against
+    ``macos_headroom_bytes()`` before answering ``E_NO_ROOM``."""
+    del host
+    need = max(0.0, float(need_bytes))
+    room = _ceiling.macos_headroom_bytes()
+    if room is None:
+        return True, 0.0
+    if room >= need:
+        return True, room
+    _reclaim.run_step_a(
+        int(max(64e6, need - room)),
+        include_arena=False,
+        set_cache_cap=False,
+    )
+    room = _ceiling.macos_headroom_bytes()
+    if room is None:
+        return True, 0.0
+    return room >= need, room
+
+
+def follower_reclaim(
+    want_bytes: int,
+    stages: list[str] | tuple[str, ...],
+    *,
+    exclude_entry: Any = None,
+) -> dict[str, Any]:
+    """Follower reclaim handler (runs on the link/listener thread).
+
+    Only executes Steps c and/or d safely off the engine thread (never calls
+    ``DecodeFeeder.evict_bytes``). Each Mac's owner checks its own measured
+    headroom before escalating to Step d.
+    """
+    want = max(0, int(want_bytes))
+    freed_total = 0
+    pending_total = 0
+    by_stage: dict[str, int] = {}
+
+    if "c" in stages and want > 0:
+        f_c, p_c = _reclaim.run_step_c(
+            want, exclude_entry=exclude_entry, wait_tables=False
+        )
+        freed_total += f_c
+        pending_total += p_c
+        by_stage["c"] = int(f_c + p_c)
+
+    if "d" in stages and want > 0:
+        rem = want - (freed_total + pending_total)
+        room = _ceiling.macos_headroom_bytes()
+        if rem > 0 and (room is None or room < want):
+            f_d, p_d = _reclaim.run_step_d(rem)
+            freed_total += f_d
+            pending_total += p_d
+            by_stage["d"] = int(f_d + p_d)
+
+    _reclaim.note_peer_reclaim_served(freed_total + pending_total)
+    head = _ceiling.macos_headroom_bytes()
+    snap_ready = int(_reclaim.peer_reclaimable_bytes())
+    return {
+        "freed_bytes": int(freed_total),
+        "pending_bytes": int(pending_total),
+        "headroom_bytes": 0 if head is None else int(head),
+        "snapshots_ready_bytes": snap_ready,
+        "by_stage": by_stage,
+    }
+
+
+def check_step(
+    gen,
+    *,
+    next_step_need: float = 0.0,
+    is_prefill: bool = False,
+    step_size: int = 0,
+    min_step: int = 256,
+    peer_reclaim_fn=None,
+) -> dict[str, Any]:
+    """Unified before-step memory check.
+
+    Checks ``macos_headroom_bytes()`` (held tables excluded) plus the kernel
+    floor safety net. On shortfall, executes reclaim in fixed order:
+    a (cheap) -> b (shrink chunk / narrow spec) -> c (held tables / idle
+    peer segments / remote Step c) -> d (local prompt caches coldest-first /
+    remote Step d) -> b2 (survival min_step) -> e (pause newest) -> solo fail.
+    """
+    from gmlx.serve import tick_guard as _tg
+
+    st = _state(gen)
+    st.tick_no += 1
+    _reclaim._maybe_register_apc(gen)
+    _reclaim._maybe_register_arena(gen)
+    _reclaim._maybe_register_snaps()
+
+    need = max(0.0, float(next_step_need))
+    room = _ceiling.macos_headroom_bytes()
+
+    def _solo_reclaim(solo_need: float) -> None:
+        r_now = _ceiling.macos_headroom_bytes()
+        if r_now is not None and r_now >= solo_need:
+            return
+        short = int(max(64e6, solo_need - (r_now or 0.0)))
+        _reclaim.run_step_a(short, include_arena=True)
+        r_now = _ceiling.macos_headroom_bytes()
+        if r_now is not None and r_now >= solo_need:
+            return
+        short = int(max(64e6, solo_need - (r_now or 0.0)))
+        _reclaim.run_step_c(short, wait_tables=True)
+        split_solo = _reclaim.split_of(getattr(gen, "model", None))
+        if peer_reclaim_fn is not None and (
+            split_solo is None or _peer_is_short(split_solo, solo_need)
+        ):
+            try:
+                peer_reclaim_fn(short, ["c"], reason="solo_resume")
+            except Exception:
+                _log.debug("[memory] remote Step c failed on solo resume", exc_info=True)
+        r_now = _ceiling.macos_headroom_bytes()
+        if r_now is not None and r_now >= solo_need:
+            return
+        short = int(max(64e6, solo_need - (r_now or 0.0)))
+        _reclaim.run_step_d(short)
+        if peer_reclaim_fn is not None and (
+            split_solo is None or _peer_is_short(split_solo, solo_need)
+        ):
+            try:
+                peer_reclaim_fn(short, ["d"], reason="solo_resume")
+            except Exception:
+                _log.debug("[memory] remote Step d failed on solo resume", exc_info=True)
+
+    if _tg.has_paused(gen):
+        _tg.maybe_resume_paused(gen, room, need, reclaim_solo_fn=_solo_reclaim)
+        room = _ceiling.macos_headroom_bytes()
+
+    floor = _kernel_floor_bytes()
+    back_w = _shed_pending_wired() if floor > 0 else 0
+    seen_kland = _reclaim.peer_landings()
+    unw = _kernel_sample(gen, st, floor) if floor > 0 else None
+    if floor > 0 and _reclaim.peer_landings() != seen_kland:
+        back_w = _shed_pending_wired()
+        unw = _kernel_sample(gen, st, floor)
+    if unw is not None:
+        unw += back_w
+    _STATS["kernel_unwired_bytes"] = None if unw is None else int(unw)
+    from gmlx.gen import deferred_clear as _dc
+
+    if unw is not None and floor > 0 and unw < floor and _dc.pending():
+        _dc.run()
+        unw2 = _kernel_unwired()
+        if unw2 is not None:
+            unw = unw2 + back_w
+            st.kernel_last = unw2
+            _STATS["kernel_unwired_bytes"] = int(unw)
+    if unw is not None and floor > 0 and unw < floor:
+        _STATS["kernel_floor_reds"] += 1
+        prev = st.floor_prev
+        collapsing = _floor_collapsing(unw, prev, floor)
+        reclaimed_now = prev is None or collapsing
+        if reclaimed_now:
+            want_k = (1 << 60) if collapsing else int(max(64e6, _floor_deficit(unw, floor)))
+            fa, pa = _reclaim.run_step_a(want_k, include_arena=True)
+            rem_k = want_k if collapsing else max(0, want_k - (fa + pa))
+            fc = pc = 0
+            if rem_k > 0:
+                fc, pc = _reclaim.run_step_c(rem_k, wait_tables=False)
+                rem_k = want_k if collapsing else max(0, rem_k - (fc + pc))
+            fd = pd_b = 0
+            if rem_k > 0:
+                fd, pd_b = _reclaim.run_step_d(rem_k)
+            freed_total = float(fa + pa + fc + pc + fd + pd_b)
+            back_w = _shed_pending_wired()
+            unw2 = _kernel_unwired()
+            if unw2 is not None:
+                from gmlx.stream.table_hold import dropping as _tbl_dropping
+
+                unw2 += _tbl_dropping()
+            st.kernel_last = unw2
+            if unw2 is not None:
+                unw2 += back_w
+            if unw2 is not None and unw2 >= floor:
+                _record_kernel_floor_action(unw, unw2, freed_total, float(fa), False)
+                _record_pressure("kernel_floor", need, collapsing=False)
+                _STATS["last_action"] = (
+                    f"kernel floor reclaim freed {freed_total / _GB:.2f} GB"
+                )
+                st.floor_prev = None
+                return {
+                    "ok": True,
+                    "stage": "kernel_floor",
+                    "room": _ceiling.macos_headroom_bytes(),
+                    "step": step_size,
+                }
+            cur = unw2 if unw2 is not None else 0
+            st.floor_prev = cur
+            if not _floor_collapsing(cur, prev, floor):
+                _record_kernel_floor_action(unw, cur, freed_total, float(fa), False)
+                _record_pressure("none", 0.0, collapsing=False)
+                _STATS["last_action"] = "kernel floor stable; no shed"
+                now = time.perf_counter()
+                if now - st.floor_warned_at >= 30.0:
+                    st.floor_warned_at = now
+                    _log.warning(
+                        "[memory] kernel floor: unwired %.2f GB < %.2f GB but "
+                        "stable; holding without pausing",
+                        cur / _GB,
+                        floor / _GB,
+                    )
+                return {
+                    "ok": True,
+                    "stage": "none",
+                    "room": _ceiling.macos_headroom_bytes(),
+                    "step": step_size,
+                }
+            _record_pressure("kernel_floor", need, collapsing=True)
+            if not _refusal_backoff(st) and _shed_allowed(st):
+                if batch_rows(gen) > 1:
+                    paused_uid = _tg.pause_newest(gen)
+                    if paused_uid is not None:
+                        _reclaim.note_step_e()
+                        _reclaim._clear_mlx_cache_measured()
+                        _record_kernel_floor_action(
+                            unw, cur, freed_total, float(fa), False
+                        )
+                        return {
+                            "ok": True,
+                            "stage": "e",
+                            "room": _ceiling.macos_headroom_bytes(),
+                            "step": step_size,
+                            "paused": paused_uid,
+                        }
+                why = (
+                    f"memory not wired {cur / _GB:.2f} GB collapsing under "
+                    f"{floor / _GB:.2f} GB floor"
+                )
+                failed = False
+                if batch_rows(gen) > 0:
+                    failed = bool(_fail_largest(gen, st, why))
+                elif getattr(gen, "_prompt_batch", None) is not None:
+                    failed = bool(_fail_prefill_batch(gen, st, why))
+                if failed:
+                    _reclaim.note_solo_failure()
+                    _record_pressure("solo_fail", need, collapsing=True)
+                _record_kernel_floor_action(unw, cur, freed_total, float(fa), failed)
+                return {
+                    "ok": not failed,
+                    "stage": "solo_fail" if failed else "kernel_floor",
+                    "room": _ceiling.macos_headroom_bytes(),
+                    "step": step_size,
+                }
+            _record_kernel_floor_action(unw, cur, freed_total, float(fa), False)
+            return {
+                "ok": True,
+                "stage": "kernel_floor",
+                "room": _ceiling.macos_headroom_bytes(),
+                "step": step_size,
+            }
+        _record_pressure("none", 0.0, collapsing=False)
+        _STATS["last_action"] = "kernel floor stable; no shed"
+        return {"ok": True, "stage": "none", "room": room, "step": step_size}
+    else:
+        st.floor_prev = None
+
+    if room is not None and room < need and _dc.pending():
+        _dc.run()
+        room = _ceiling.macos_headroom_bytes()
+
+    if room is None or room >= need:
+        _reclaim.note_clean_step()
+        idle_now = (
+            batch_rows(gen) == 0 and getattr(gen, "_prompt_batch", None) is None
+        )
+        if st.width_clamped and (
+            idle_now
+            or room is None
+            or room >= max(need * 2.0, 2.0 * (1 << 30))
+        ):
+            _restore_demand_rungs(gen, st)
+        if idle_now:
+            _reclaim.release_step_a_cache_cap()
+            _record_pressure("none", 0.0, collapsing=False)
+        elif not _tg.paused_count():
+            _record_pressure("none", 0.0, collapsing=False)
+        return {"ok": True, "stage": "none", "room": room, "step": step_size}
+
+    cur_step = int(step_size)
+
+    _reclaim.run_step_a(
+        int(max(64e6, need - room)), include_arena=True, set_cache_cap=True
+    )
+    _record_pressure("a", need)
+    room = _ceiling.macos_headroom_bytes()
+    if room is None or room >= need:
+        return {"ok": True, "stage": "a", "room": room, "step": cur_step}
+
+    step_b_changed = False
+    if is_prefill and cur_step > _STEP_B_MIN_CHUNK:
+        cur_step = max(_STEP_B_MIN_CHUNK, cur_step // 2)
+        step_b_changed = True
+    if not st.width_clamped and _clamp_spec_width(gen, st):
+        step_b_changed = True
+    if step_b_changed:
+        _reclaim.note_step_b()
+        _record_pressure("b", need)
+        if is_prefill and cur_step < step_size:
+            return {"ok": True, "stage": "b", "room": room, "step": cur_step}
+
+    short = int(max(64e6, need - room))
+    _reclaim.run_step_c(short, wait_tables=True)
+    split_now = _reclaim.split_of(getattr(gen, "model", None))
+    if peer_reclaim_fn is not None and (
+        split_now is None or _peer_is_short(split_now, need)
+    ):
+        try:
+            peer_reclaim_fn(short, ["c"])
+        except Exception:
+            _log.debug("[memory] remote Step c failed", exc_info=True)
+    _record_pressure("c", need)
+    room = _ceiling.macos_headroom_bytes()
+    if room is None or room >= need:
+        return {"ok": True, "stage": "c", "room": room, "step": cur_step}
+
+    short = int(max(64e6, need - room))
+    _reclaim.run_step_d(short)
+    if peer_reclaim_fn is not None and (
+        split_now is None or _peer_is_short(split_now, need)
+    ):
+        try:
+            peer_reclaim_fn(short, ["d"])
+        except Exception:
+            _log.debug("[memory] remote Step d failed", exc_info=True)
+    _record_pressure("d", need)
+    room = _ceiling.macos_headroom_bytes()
+    if room is None or room >= need:
+        return {"ok": True, "stage": "d", "room": room, "step": cur_step}
+
+    if is_prefill and cur_step > min_step:
+        cur_step = int(min_step)
+        _reclaim.note_step_b()
+        _record_pressure("b", need)
+        return {"ok": True, "stage": "b", "room": room, "step": cur_step}
+
+    # Margin 0 for every pause and solo failure: never pause or fail requests
+    # while real room remains under the macOS GPU limit.
+    real_room = _true_macos_headroom_bytes()
+    if real_room is None or real_room >= need:
+        return {"ok": True, "stage": "d", "room": real_room, "step": cur_step}
+
+    paused_any = None
+    pb = getattr(gen, "_prompt_batch", None)
+    pb_rows = len(getattr(pb, "uids", ()) or ()) if pb is not None else 0
+    while (
+        real_room is not None
+        and real_room < need
+        and (batch_rows(gen) > 1 or (batch_rows(gen) > 0 and pb_rows > 0))
+    ):
+        uid = _tg.pause_newest(gen)
+        if uid is None:
+            break
+        paused_any = uid
+        _reclaim.note_step_e()
+        _record_pressure("e", need)
+        _reclaim._clear_mlx_cache_measured()
+        real_room = _true_macos_headroom_bytes()
+    if real_room is None or real_room >= need:
+        return {
+            "ok": True,
+            "stage": "e" if paused_any is not None else "d",
+            "room": real_room,
+            "step": cur_step,
+            "paused": paused_any,
+        }
+
+    pb_now = getattr(gen, "_prompt_batch", None)
+    pb_now_rows = (
+        len(getattr(pb_now, "uids", ()) or ()) if pb_now is not None else 0
+    )
+    live_total = batch_rows(gen) + pb_now_rows
+    if real_room <= 0.0 and live_total == 1:
+        _reclaim.note_solo_failure()
+        _record_pressure("solo_fail", need)
+        return {"ok": False, "stage": "solo_fail", "room": real_room, "step": cur_step}
+
+    return {
+        "ok": True,
+        "stage": "e" if paused_any is not None else "d",
+        "room": real_room,
+        "step": cur_step,
+        "paused": paused_any,
+    }
+
+
 def _read_outside_wired() -> None:
-    """Read the memory wired outside the server, live, once a tick, in a
-    process under the wired cap: the kernel's wired count (one
-    host_statistics64 call) less what the server holds wired
-    (``prefill_decay.own_wired_bytes``), booked in
-    ``capacity.note_live_outside_wired``. The wired cap, and with it the
-    headroom every reader admits against, is priced from it while it sits
-    above the startup reading."""
-    from gmlx.memory.ceiling import (cap_applies, note_live_outside_wired,
-                                   priced_outside_wired_bytes)
-
-    if not cap_applies():
-        return
-    from gmlx.memory.ceiling import own_wired_bytes
-
-    from gmlx.memory.kernel import wired_bytes
-
-    wired = wired_bytes()
-    own = None if wired is None else own_wired_bytes()
-    if wired is None or own is None:
-        return
-    note_live_outside_wired(wired, own)
-    _STATS["outside_wired_bytes"] = int(priced_outside_wired_bytes())
+    """Startup outside-wired reading (scoped to cap_applies() only)."""
+    if _ceiling.cap_applies():
+        _STATS["outside_wired_bytes"] = int(_ceiling.priced_outside_wired_bytes())
 
 
 def _headroom_and_ws(margin: float):
@@ -1114,6 +1891,20 @@ def release_throttle(gen) -> None:
     if st is not None and (st.saved_mem_limit is not None
                            or st.saved_cache_limit is not None):
         _disarm_throttle(gen, st)
+
+
+def _clamp_spec_width(gen, st: _GovState) -> bool:
+    """Narrow speculative verification width under memory pressure."""
+    if st.width_clamped or getattr(gen, "draft_model", None) is None:
+        return False
+    from gmlx.spec.speculative import set_governor_width_clamp
+
+    clamp = max(1, batch_rows(gen) // 2)
+    set_governor_width_clamp(clamp)
+    st.width_clamped = True
+    _STATS["last_action"] = f"spec width clamp {clamp}"
+    _log.warning("[memory] speculative width clamped to %d", clamp)
+    return True
 
 
 def _arm_demand_rung(gen, st: _GovState) -> None:
@@ -1610,56 +2401,45 @@ def _fail_prefill_batch(gen, st: _GovState, why: str) -> bool:
     return bool(uids)
 
 
-def _governor_tick(gen) -> None:
-    from gmlx.memory.ceiling import margin as _cap_margin
+def _peer_reclaim_fn_for(gen):
+    """Build a coordinator remote-reclaim callback when ``gen.model`` is split."""
+    model = getattr(gen, "model", None)
+    if model is None:
+        return None
+    split = _reclaim.split_of(model)
+    if split is None:
+        return None
+    reclaim_fn = getattr(split, "reclaim_peers", None)
+    if not callable(reclaim_fn):
+        return None
+    return reclaim_fn
 
+
+def _governor_tick(gen) -> None:
+    """Before-step engine tick: sample measured step growth and delegate to
+    :func:`check_step`.
+
+    Estimates never refuse, evict, pause, or fail a request. Bands are kept
+    only as a read-only projection of the active pressure stage.
+    """
     drop_gone_throttles()
     st = _state(gen)
-    st.tick_no += 1
-    margin = _cap_margin()
-    ky = _env_f("GMLX_GOV_KY", 16.0)
-    dy = int(_env_f("GMLX_GOV_DY", 8))
-    ko = _env_f("GMLX_GOV_KO", 4.0)
-    min_dwell = _env_f("GMLX_GOV_MIN_DWELL_S", 2.0)
-
-    _reclaim._maybe_register_apc(gen)
-    _reclaim._maybe_register_arena(gen)
-    _reclaim._maybe_register_snaps()
     _read_outside_wired()
     _clear_landed()
-    back = _shed_pending()
-    seen_land = _reclaim.peer_landings()
-    head, ws = _headroom_and_ws(margin)
-    if _reclaim.peer_landings() != seen_land:
-        _clear_landed()
-        back = _shed_pending()
-        head, ws = _headroom_and_ws(margin)
-    if head is None:
-        return
-    from gmlx.stream.table_hold import (dropped_for_others, dropping,
-                                        reclaim_held_tables,
-                                        reclaimable_bytes, watch_drops)
-
-    # A held table asked for is room until its holder's next step
-    # boundary drops it, as it was before the ask, and so are the peer
-    # bytes a shed took until they are back (``_headroom_again``).
-    head += dropping() + back
-
-    # Walk full rates/live figures only when the batch membership changes,
-    # keeping steady-state decode ticks free of repeated update_kv_rates walks.
     walk_changed_batch(gen)
     rows_now = batch_rows(gen)
     _sample_registered(st)
-    rate, oneshot = _demand_bytes(gen, st)
-    # observation clamp: claimed rate may exceed measured growth by at
-    # most 8x, so a wrong demand model can throttle but cannot shed
-    # until real allocations corroborate it
-    active = float(_mx().get_active_memory())
+
+    try:
+        active = float(_mx().get_active_memory())
+    except Exception:
+        active = 0.0
     active_grew = st.last_active is not None and (active - st.last_active) > 1e6
     if st.last_active is not None:
         delta = max(0.0, active - st.last_active)
         st.obs_delta_ema = 0.8 * st.obs_delta_ema + 0.2 * delta
     st.last_active = active
+
     uids_now = tuple(
         getattr(getattr(gen, "_generation_batch", None), "uids", None) or ()
     )
@@ -1669,14 +2449,17 @@ def _governor_tick(gen) -> None:
             and rows_now == st.last_live_rows
             and uids_now == st.last_live_uids
         )
-        # Re-read cache metadata only on batch change, active growth > 1 MB,
-        # or every 16 ticks, avoiding a full layer walk on quiet decode ticks.
-        if (not same_batch or active_grew
-                or st.tick_no - st.live_sampled_tick >= 16):
+        if (
+            not same_batch
+            or active_grew
+            or st.tick_no - st.live_sampled_tick >= 16
+        ):
             cur_live = live_cache_bytes(gen)
             st.live_sampled_tick = st.tick_no
             if same_batch:
-                st.step_growth_window.append(max(0.0, cur_live - (st.last_live or 0.0)))
+                st.step_growth_window.append(
+                    max(0.0, cur_live - (st.last_live or 0.0))
+                )
             st.last_live = cur_live
             st.last_live_rows = rows_now
             st.last_live_uids = uids_now
@@ -1690,365 +2473,35 @@ def _governor_tick(gen) -> None:
         st.last_live_uids = ()
         st.live_sampled_tick = -999
     _sample_live_kv(gen, st.last_live)
-    rate = min(rate, max(8.0 * st.obs_delta_ema, 64e6))
-    demand = rate + oneshot
-    # The headroom counts the tables held in memory as room. Where the
-    # memory without them would read yellow, they are asked for first,
-    # without a wait: the worker's running rows go on.
-    st.tick_asked_from = time.monotonic()
-    held = reclaimable_bytes()
-    reserve = admit_reserve_bytes(ws, gen)
-    # A waiting deferred prompt clear holds scratch in MLX's cache, which
-    # counts as used under the wired cap. Flush it and re-read headroom
-    # whenever the tick would otherwise reclaim tables or leave green, while
-    # leaving comfortable green ticks free to overlap the clear with the GPU.
-    from gmlx.gen import deferred_clear as _dc
 
-    if _dc.pending():
-        _ttc = max(0.0, head - oneshot) / max(rate, 1.0)
-        _clock = head / max(rate, 1.0)
-        _would_act = (
-            _ttc <= ky
-            or (held and max(0.0, head - held - oneshot) / max(rate, 1.0) <= ky)
-            or (_clock <= ky and (
-                head - oneshot - ko * rate
-                < _shed_transient_bytes(gen, st) + reserve
-                or head - demand < 0.0
-            ))
+    # Use this batch's own measured KV growth only: never charge another
+    # model's or job's process-wide allocation (obs_delta_ema) to idle replies.
+    next_need = (
+        max(float(getattr(gen, "_kq_step_growth_bytes", 0.0) or 0.0), 0.0)
+        if rows_now > 0
+        else 0.0
+    )
+
+    res = check_step(
+        gen,
+        next_step_need=next_need,
+        is_prefill=False,
+        peer_reclaim_fn=_peer_reclaim_fn_for(gen),
+    )
+    stage = str(res.get("stage", "none"))
+    lvl, _name = _stage_to_band(stage)
+    st.band = lvl
+    if not res.get("ok", True) and stage == "solo_fail":
+        room = res.get("room")
+        lim = _ceiling.macos_gpu_limit_bytes() or 0.0
+        why = (
+            f"measured free memory {(room or 0.0) / _GB:.2f} GB under the "
+            f"{lim / _GB:.2f} GB limit cannot run the solo request"
         )
-        if _would_act:
-            _dc.run()
-            head2, ws2 = _headroom_and_ws(margin)
-            if head2 is not None:
-                head = head2 + dropping() + back
-                ws = ws2
-                reserve = admit_reserve_bytes(ws, gen)
-    if held and max(0.0, head - held - oneshot) / max(rate, 1.0) <= ky:
-        reclaim_held_tables(held, wait=False)
-    if st.throttle_mem_limit is not None:
-        _rearm_throttle(st)
-    # ttc: recurring growth against the headroom left after the
-    # pending one-shot lands
-    ttc = max(0.0, head - oneshot) / max(rate, 1.0)
-
-    # escalation clock is rate-only: an oversized pending one-shot is
-    # the admission gate's problem (it declines), and tight-but-stable
-    # levels hold and throttle. Only observed recurring growth can run
-    # the clock that sheds resident rows.
-    clock = head / max(rate, 1.0)
-    orange_now = (clock <= ky
-                  and head - oneshot - ko * rate
-                  < _shed_transient_bytes(gen, st) + reserve)
-    red_now = (clock <= ky and head - demand < 0.0) or st.orange_failed
-
-    # measured recovery for the last shed. Escalates only from orange
-    # and only while the orange condition still holds: concurrent
-    # refill of an evicted cache makes the byte delta negative with
-    # the pressure gone.
-    if st.shed_measure_from is not None:
-        # A table the shed asked for counts as recovered while its drop
-        # waits for its holder's next step boundary, as where the evict
-        # waited for the drop. One another load or cache asked for, or
-        # this worker before the shed's tick, for a join, is no recovery
-        # of the shed's, pending or dropped since.
-        # Peer bytes the shed took count wherever they are: still
-        # coming back, or gone from the zero-copy weight bytes. Read
-        # before MLX's active bytes, as the headroom reads them.
-        peer = _peer_recovered(st.shed_peer_from)
-        recovered = (st.shed_measure_from - float(_mx().get_active_memory())
-                     + dropping(mine=True, since=st.shed_asked_from)
-                     - dropped_for_others(st.shed_watch,
-                                          st.shed_asked_from)
-                     + peer)
-        _STATS["last_recovered_bytes"] = int(recovered)
-        # A watch made while a table's bytes were leaving reads back more
-        # than left the shed's measure (``watch_drops``): its recovery is
-        # not measured, and no row fails for it.
-        unmeasured = getattr(st.shed_watch, "leaving", False)
-        if (recovered <= 0 and st.band == ORANGE and orange_now
-                and not unmeasured):
-            st.orange_failed = True
-            red_now = True
-        st.shed_measure_from = None
-        st.shed_peer_from = None
-        st.shed_watch = None
-        st.pending_shed_bytes = 0.0
-
-    forced = _fire_injections(st)
-    if "yellow" in forced:
-        ttc = 0.0
-        st.green_streak = 0
-    if "orange" in forced:
-        orange_now = True
-    if "red" in forced:
-        red_now = True
-
-    dwelled = time.perf_counter() - st.band_entered >= min_dwell
-    if ttc > ky:
-        st.green_streak += 1
-    else:
-        st.green_streak = 0
-
-    # Kernel floor: the box's memory not wired, not the process's view.
-    # Other apps' memory counts as not wired, since the kernel
-    # compresses or swaps it. Below the floor nothing else in this tick
-    # matters: the rate math can read green while the kernel is a few
-    # hundred MB from a livelock (2026-08-24: active 87 GB + cache 27 GB
-    # on a 128 GB box, governor green throughout).
-    floor = _kernel_floor_bytes()
-    back = _shed_pending_wired() if floor > 0 else 0
-    seen_kland = _reclaim.peer_landings()
-    unw = _kernel_sample(gen, st, floor)
-    if floor > 0 and _reclaim.peer_landings() != seen_kland:
-        back = _shed_pending_wired()
-        unw = _kernel_sample(gen, st, floor)
-    if unw is not None:
-        # The peer bytes a shed took count as not wired until they are
-        # back, as if they had left now, while they read as wired.
-        unw += back
-    _STATS["kernel_unwired_bytes"] = None if unw is None else int(unw)
-    if unw is not None and unw < floor and _dc.pending():
-        _dc.run()
-        unw2 = _kernel_unwired()
-        if unw2 is not None:
-            unw = unw2 + back
-            st.kernel_last = unw2
-            _STATS["kernel_unwired_bytes"] = int(unw)
-    if unw is not None and unw < floor:
-        _STATS["kernel_floor_reds"] += 1
-        # Reclaim on the first sub-floor sample and while collapsing. A
-        # stable breach holds; evicting every tick would only walk the
-        # decode arena to its floor for nothing.
-        prev = st.floor_prev
-        collapsing = _floor_collapsing(unw, prev, floor)
-        reclaimed_now = prev is None or collapsing
-        cleared = 0.0
-        if reclaimed_now:
-            # A collapse takes everything; a first dip takes the deficit,
-            # peer bytes first at any wired limit.
-            freed = (_evict_registered(1.0) if collapsing
-                     else _evict_registered(want=_floor_deficit(unw, floor)))
-            try:
-                cache_before = float(_mx().get_cache_memory())
-            except Exception:
-                cache_before = 0.0
-            _clear_cache()
-            try:
-                cache_after = float(_mx().get_cache_memory())
-            except Exception:
-                cache_after = cache_before
-            cleared = max(0.0, cache_before - cache_after)
-            back = _shed_pending_wired()
-            unw2 = _kernel_unwired()
-            if unw2 is not None:
-                # A table the evict asked for leaves at its holder's next
-                # step boundary, as if it had left now.
-                unw2 += dropping()
-            st.kernel_last = unw2
-            if unw2 is not None:
-                unw2 += back
-        else:
-            freed = 0.0
-            unw2 = unw
-        if unw2 is not None and unw2 >= floor:
-            _enter(gen, st, RED, ws, margin)
-            if reclaimed_now:
-                _record_kernel_floor_action(unw, unw2, freed, cleared, False)
-            _log.warning("[governor] kernel floor: memory not wired "
-                         "%.2f GB < %.2f GB; evicted %.2f GB, cache "
-                         "cleared, now %.2f GB", unw / 1e9, floor / 1e9,
-                         freed / 1e9, unw2 / 1e9)
-            _STATS["last_action"] = (
-                f"kernel floor reclaim freed {freed / 1e9:.2f} GB")
-            st.floor_prev = None
-            st.orange_failed = False
-            return
-        cur = (unw2 or 0)
-        st.floor_prev = cur
-        if not _floor_collapsing(cur, prev, floor):
-            if reclaimed_now:
-                _record_kernel_floor_action(unw, unw2, freed, cleared, False)
-            now = time.perf_counter()
-            if now - st.floor_warned_at >= 30.0:
-                st.floor_warned_at = now
-                _log.warning("[governor] kernel floor: memory not wired "
-                             "%.2f GB < %.2f GB but stable; nothing to "
-                             "reclaim (evicted %.2f GB); holding, no "
-                             "shed", cur / 1e9, floor / 1e9, freed / 1e9)
-            _STATS["last_action"] = "kernel floor stable; no shed"
-            return
-        _enter(gen, st, RED, ws, margin)
-        _log.warning("[governor] kernel floor: memory not wired %.2f GB "
-                     "< %.2f GB and collapsing (prev %.2f GB); evicted "
-                     "%.2f GB", cur / 1e9, floor / 1e9,
-                     (prev or 0) / 1e9, freed / 1e9)
-        failed_req = False
-        if not _refusal_backoff(st) and _shed_allowed(st):
-            why = (f"governor red: memory not wired "
-                   f"{cur / 1e9:.2f} GB below floor "
-                   f"{floor / 1e9:.2f} GB and collapsing")
-            if batch_rows(gen) > 0:
-                failed_req = bool(_fail_largest(gen, st, why))
-            elif getattr(gen, "_prompt_batch", None) is not None:
-                failed_req = bool(_fail_prefill_batch(gen, st, why))
-        _record_kernel_floor_action(unw, unw2, freed, cleared, failed_req)
-        st.orange_failed = False
-        return
-    st.floor_prev = None
-
-    if red_now and batch_rows(gen) == 0 and getattr(gen, "_prompt_batch", None) is not None:
-        # Never stop a prompt-only batch on an estimate, max_tokens join
-        # projection, or a stale orange_failed from an earlier batch.
-        head_macos, ws_macos = _headroom_and_ws(0.0)
-        if head_macos is not None:
-            head_macos += dropping() + back
-        if head_macos is not None and head_macos <= 0.0:
-            _evict_registered(want=-head_macos if head_macos < 0.0 else 64e6)
-            _clear_cache()
-            head_macos, ws_macos = _headroom_and_ws(0.0)
-            if head_macos is not None:
-                head_macos += dropping() + _shed_pending()
-            if head_macos is not None and head_macos <= 0.0:
-                pb = gen._prompt_batch
-                cur_step = (getattr(pb, "_kq_prefill_step_cap", None)
-                            or getattr(pb, "prefill_step_size", None))
-                min_step = max(1, int(_env_f("GMLX_PREFILL_MIN_STEP", 256)))
-                if not (isinstance(cur_step, int) and cur_step > min_step):
-                    head_macos, ws_macos = _wait_for_macos_room(
-                        sys.modules[__name__], head_macos, ws_macos or ws
-                    )
-            if head_macos is not None and head_macos <= 0.0:
-                _enter(gen, st, RED, ws, margin)
-                if not _refusal_backoff(st) and _shed_allowed(st):
-                    pb = gen._prompt_batch
-                    cur_step = (getattr(pb, "_kq_prefill_step_cap", None)
-                                or getattr(pb, "prefill_step_size", None))
-                    min_step = max(1, int(_env_f("GMLX_PREFILL_MIN_STEP", 256)))
-                    if isinstance(cur_step, int) and cur_step > min_step:
-                        nxt = max(min_step, cur_step // 2)
-                        pb._kq_prefill_step_cap = nxt
-                        _STATS["last_action"] = (
-                            f"red prefill shrink {cur_step}->{nxt} "
-                            f"(free {head_macos / 1e9:.2f} GB)"
-                        )
-                    else:
-                        lim = _ceiling_bytes(ws_macos or ws, 0.0)
-                        why = (f"governor red: measured free memory "
-                               f"{head_macos / 1e9:.2f} GB at limit "
-                               f"{lim / 1e9:.2f} GB")
-                        _fail_prefill_batch(gen, st, why)
-                st.orange_failed = False
-                return
-        # Fall through so yellow entry, rung measurement, and green recovery
-        # continue while the prompt prefills.
-        st.orange_failed = False
-    if red_now and batch_rows(gen) > 0:
-        _enter(gen, st, RED, ws, margin)
-        if not _refusal_backoff(st) and _shed_allowed(st):
-            static_red = head - demand < 0.0
-            if static_red and not st.orange_failed:
-                # Reclaim before destroying work: registered caches and
-                # the MLX buffer pool can hold tens of GB. The
-                # orange-failed path already ran and failed an evict.
-                freed = _evict_registered(1.0)
-                _clear_cache()
-                head2 = _headroom_again(margin)
-                if head2 is not None and head2 - demand >= 0.0:
-                    _STATS["last_action"] = (
-                        f"red reclaim freed {freed / 1e9:.2f} GB, "
-                        "shed skipped")
-                    st.orange_failed = False
-                    return
-                head = head2 if head2 is not None else head
-            elif st.orange_failed:
-                # Orange's full evict ran dry a tick ago, but rows
-                # finish and caches regenerate between ticks: reclaim
-                # and re-check the orange shortfall against current
-                # headroom before failing a row permanently (122B
-                # run-5 shed: red fail while the burst was already
-                # draining). Pressure that survives the re-check still
-                # sheds.
-                freed = _evict_registered(1.0)
-                _clear_cache()
-                head2 = _headroom_again(margin)
-                if (head2 is not None and head2 - demand >= 0.0
-                        and head2 - oneshot - ko * rate
-                        >= _shed_transient_bytes(gen, st) + reserve):
-                    _STATS["last_action"] = (
-                        f"red retry freed {freed / 1e9:.2f} GB, "
-                        "shed skipped")
-                    st.orange_failed = False
-                    return
-                head = head2 if head2 is not None else head
-            why = (f"headroom {head / 1e9:.2f} GB below next-tick "
-                   f"demand {demand / 1e9:.2f} GB"
-                   if static_red else
-                   f"orange recovery failed with headroom "
-                   f"{head / 1e9:.2f} GB, demand {demand / 1e9:.2f} GB")
-            if batch_rows(gen) > 0:
-                _fail_largest(gen, st, f"governor red: {why}")
-            else:
-                _fail_prefill_batch(gen, st, f"governor red: {why}")
-        st.orange_failed = False
-        return
-    if orange_now and batch_rows(gen) > 0:
-        _enter(gen, st, ORANGE, ws, margin)
-        if not _refusal_backoff(st) and _shed_allowed(st):
-            st.shed_asked_from = st.tick_asked_from
-            # The memory first: a table watched after it was in it.
-            before = _mx().get_active_memory()
-            st.shed_watch = watch_drops()
-            shed = _reclaim.Shed()
-            freed = _evict_registered(st.evict_fraction, shed=shed)
-            st.shed_peer_from = shed if _took_peer_bytes(shed) else None
-            _clear_cache()
-            _STATS["orange_evictions"] += 1
-            _STATS["last_action"] = (
-                f"evict {st.evict_fraction:.1f} freed {freed / 1e9:.2f} GB")
-            st.shed_times.append(time.perf_counter())
-            st.shed_measure_from = float(before)
-            # dry: a full-fraction evict cannot clear the orange
-            # condition's shortfall
-            shortfall = (_shed_transient_bytes(gen, st) + reserve
-                         + oneshot + ko * rate - head)
-            if st.evict_fraction >= 1.0 and freed < shortfall:
-                # registered caches are dry; the width lever is next
-                if _apc_disk_armed(gen):
-                    outcome = _retire_largest(gen, st)
-                    if outcome is RetireOutcome.REFUSED:
-                        # The removal never ran, so the dry evict before
-                        # it is no shed either: nothing is measured, and
-                        # orange samples again after the back-off.
-                        st.shed_times.pop()
-                        st.shed_measure_from = None
-                        st.shed_peer_from = None
-                    elif outcome is RetireOutcome.NONE and _live_rows(gen):
-                        # Every row is in a forced close. A dry evict while
-                        # they finish is not a shed, so it neither counts
-                        # against the cap nor is measured as a failed
-                        # recovery. Orange tries again next tick; red still
-                        # guards the headroom.
-                        st.shed_times.pop()
-                        st.shed_measure_from = None
-                        st.shed_peer_from = None
-                        _STATS["retires_deferred"] += 1
-                        _STATS["last_action"] = (
-                            "retire deferred: every row is in a forced close")
-                else:
-                    st.orange_failed = True  # fall through to red next tick
-            st.evict_fraction = min(1.0, st.evict_fraction + 0.5)
-        return
-    if ttc <= ky:
-        _enter(gen, st, YELLOW, ws, margin)
-        if st.rung_rate_before is None and st.tick_no - st.rung_tick >= 1:
-            try:
-                st.rung_peak = max(float(_mx().get_peak_memory()), _PEAK_HIGH)
-            except Exception:  # noqa: S110 - peak read is advisory; the rung measures without it
-                pass
-        _measure_rung(gen, st)
-        return
-    if st.band != GREEN and st.green_streak >= dy and dwelled:
-        _enter(gen, st, GREEN, ws, margin)
+        if batch_rows(gen) > 0:
+            _fail_largest(gen, st, why)
+        elif getattr(gen, "_prompt_batch", None) is not None:
+            _fail_prefill_batch(gen, st, why)
 
 
 def _harvest_tick(gen, st: _GovState, out) -> None:
@@ -2085,7 +2538,12 @@ def install_governor() -> bool:
         except Exception:
             _log.warning("[governor] tick decision failed; running "
                          "ungoverned", exc_info=True)
-        out = _orig(self, **kwargs)
+        prev_gen = getattr(_CURRENT_GEN, "gen", None)
+        _CURRENT_GEN.gen = self
+        try:
+            out = _orig(self, **kwargs)
+        finally:
+            _CURRENT_GEN.gen = prev_gen
         try:
             _harvest_tick(self, _state(self), out)
         except Exception:
@@ -2105,15 +2563,21 @@ def install_governor() -> bool:
         except Exception:
             _log.warning("[governor] throttle release at close failed",
                          exc_info=True)
+        try:
+            from gmlx.serve import tick_guard as _tg
+
+            _tg.forget_engine(self)
+        except Exception:  # noqa: S110 - close cleanup is advisory
+            pass
         _LIVE_KV.pop(id(self), None)
         _unbook_closed(self)
         return _orig_close(self)
 
     def _collected(self):
-        # A collection can run on a thread that holds a limit lock, so a
-        # generator collected unclosed takes none: it marks its throttle,
-        # and the next arm, disarm or tick, or the model's unload, drops
-        # it (drop_gone_throttles).
+        # A collection can run on a thread that holds a lock (including
+        # tick_guard._PAUSED_LOCK or a limit lock), so a collected generator
+        # takes no lock: it marks its throttle, and the next normal call drops
+        # gone throttles and dead weakref pause entries.
         st = getattr(self, "_kq_governor", None)
         if st is not None:
             st.gone = True
@@ -2122,8 +2586,6 @@ def install_governor() -> bool:
 
     _ar.BatchGenerator.close = link(_governed_close, _orig_close)
     _ar.BatchGenerator.__del__ = link(_collected, _ar.BatchGenerator.__del__)
-    
-    
 
     armed_floor, floor_note = _kernel.arm_kernel_floor()
     _STATS["kernel_floor"] = floor_note
@@ -2192,6 +2654,7 @@ def idle_release(why: str) -> int:
     deferred_clear.settled()
     _ceiling.note_own_before_clear()
     mx.clear_cache()
+    _reclaim.note_cache_cleared()
     _log.info(
         "[idle-release] %s: released %.2f GB of kept buffers",
         why,
@@ -2319,38 +2782,17 @@ def _reserve_env() -> float | None:
 
 def admit_reserve_bytes(ws_bytes: float, gen=None, *,
                         tight: bool | None = None) -> float:
-    """Headroom held back beyond the projection.
+    """Deprecated growth reserve: estimates never hold back or stop requests.
 
-    Explicit ``GMLX_ADMIT_RESERVE_GB`` always wins. At the default macOS
-    wired limit, or when a raised limit leaves at least 32 GB of RAM
-    outside, nothing is held back at load or split-offer time (``gen`` is
-    None), and while running only the measured next-step room is kept. When
-    a raised limit leaves less than 32 GB outside (``tight``), the legacy
-    values stand: geometry-derived ``max(1e9, max_cache + shed_term)``
-    once walked, or ``max(2e9, 0.05 * ws_bytes)`` before the first walk.
-    Decimal GB (1e9) throughout; GiB consumers convert at the edge."""
-    from gmlx.memory.ceiling import tight_raised_limit
-
-    env = _reserve_env()
-    if env is not None:
-        return env
-    if tight is None:
-        tight = tight_raised_limit(ws_bytes)
-    max_cache = getattr(gen, "_kq_admit_max_cache_bytes", 0.0) if gen \
-        else 0.0
-    step_bytes = float(getattr(gen, "_kq_step_growth_bytes", 0.0) or 0.0) \
-        if gen else 0.0
-    if max_cache > 0:
-        live = getattr(gen, "_kq_admit_live_bytes", 0.0)
-        rows = max(1, batch_rows(gen))
-        n_caches = max(1, getattr(gen, "_kq_admit_n_caches", 1))
-        shed_term = live / (rows * n_caches)
-        if tight:
-            return max(1e9, max_cache + shed_term)
-        return max(max_cache + shed_term, step_bytes)
-    if not tight:
-        return step_bytes if gen is not None else 0.0
-    return max(2e9, 0.05 * ws_bytes)
+    Always returns 0.0. Logs a one-time deprecation warning if
+    ``GMLX_ADMIT_RESERVE_GB`` is set.
+    """
+    global _ADMIT_RESERVE_WARNED
+    del ws_bytes, gen, tight
+    if _reserve_env() is not None and not _ADMIT_RESERVE_WARNED:
+        _ADMIT_RESERVE_WARNED = True
+        _log.warning("GMLX_ADMIT_RESERVE_GB is deprecated and has no effect")
+    return 0.0
 
 
 def _priced_rate(kind: dict) -> float:
@@ -2389,11 +2831,7 @@ def join_reserve_bytes(gen, ws_bytes: float, joiners: int, prompt: int,
     layer's old buffers. Later: one layer at the joined width and the
     final depth, whose old and new buffers a regrow or a finish holds
     together. The larger of the two, as the moments do not coincide.
-    ``scale`` is the projection's rescale of the rates. Before a measured
-    walk, and under GMLX_ADMIT_RESERVE_GB, as admit_reserve_bytes."""
-    env = _reserve_env()
-    if env is not None:
-        return env
+    ``scale`` is the projection's rescale of the rates."""
     layer_now = float(getattr(gen, "_kq_admit_max_cache_bytes", 0.0) or 0.0)
     rates = getattr(gen, "_kq_admit_kv_rates", None)
     if layer_now <= 0 or not rates:
@@ -2407,7 +2845,7 @@ def join_reserve_bytes(gen, ws_bytes: float, joiners: int, prompt: int,
     per_row = max(_priced_rate(one) * _span(one, depth),
                   getattr(gen, "_kq_admit_layer_state", 0.0))
     held_later = width * per_row * scale
-    return max(1e9, held_join, held_later)
+    return max(0.0, held_join, held_later)
 
 
 def priced_admit_reserve_bytes(costs, depth: int, rows: int) -> float:
@@ -3221,7 +3659,7 @@ def _kernel_gate(weight_bytes: float, model_id: str,
     they run, so a load that would leave less than the governor's kernel
     floor unwired is deferred, not started. Reads the armed floor (0
     without a governor: CLI paths, tests) and the memory not wired
-    (``kernel_vm.unwired_bytes``): other apps' memory counts, since the
+    (``gmlx.memory.kernel.unwired_bytes``): other apps' memory counts, since the
     kernel compresses or swaps it, and so do the model's own cached
     pages, once. ``reserved_bytes`` is the RAM a resident streamed model
     keeps (``preload_gate``), held back too, and ``floor_bytes`` the host
@@ -3231,7 +3669,7 @@ def _kernel_gate(weight_bytes: float, model_id: str,
     after each sample. Each sample clears MLX's cache first when a take of
     peer bytes landed since the last clear, cap or not: while a generation
     holds MLX's wired limit raised, the cache reads as wired
-    (``gmlx.cluster.memory.clear_if_dirty``). ``settle`` False judges the
+    (``gmlx.memory.reclaim.clear_if_dirty``). ``settle`` False judges the
     memory once, without waiting for it to rise (``_settle_unwired``)."""
     try:
         from gmlx.memory import reclaim as cluster_memory
@@ -3271,17 +3709,17 @@ def _kernel_gate(weight_bytes: float, model_id: str,
 
 
 def check_boot_table_fit(t: dict, model_id: str) -> None:
-    """Refuse a boot capacity table whose width-1 context is <= 0 unless overcommit."""
+    """Refuse only when known weights alone exceed the effective ceiling
+    (overcommit overrides). Never refuses on estimated max_ctx[1] <= 0."""
     if t.get("overcommit"):
         return
-    if t["max_ctx"].get(1, 0) <= 0:
+    weights = float(t.get("weight_bytes") or 0.0)
+    limit = float(t.get("budget_bytes") or t.get("working_set_bytes") or 0.0)
+    if limit > 0 and weights > limit:
         raise RuntimeError(
-            f"model cannot fit at width 1: {model_id} weights "
-            f"{t['weight_bytes'] / _GB:.1f} GB + reserve "
-            f"{t['reserve_bytes'] / _GB:.1f} GB leave no context inside "
-            f"the {t['budget_bytes'] / _GB:.1f} GB working budget "
-            f"(working set {t['working_set_bytes'] / _GB:.1f} GB, margin "
-            f"{t['margin']:.2f}). GMLX_OVERCOMMIT=1 overrides; for MoE "
+            f"model weights do not fit: {model_id} weights "
+            f"{weights / _GB:.1f} GB exceed the {limit / _GB:.1f} GB "
+            f"ceiling. GMLX_OVERCOMMIT=1 overrides; for MoE "
             f"models --stream-experts serves the experts from disk."
         )
 
@@ -3399,63 +3837,15 @@ def _token_ids(prompt) -> list | None:
 
 def preflight_prompt_memory(rg, prompt, images=None, audio=None,
                             videos=None, args=None, held_bytes: int = 0) -> None:
-    """Raise MemoryPreflightError when the prompt cannot fit. Best
-    effort: any probe failure admits. Audio counts only on a model that
-    prices it (``audio_preflight``); ``held_bytes`` is memory other
-    requests hold outside the KV cache."""
-    try:
-        if os.environ.get("GMLX_PREFLIGHT_MEM", "1") == "0":
-            return
-        if images or videos:
-            return
-        model = getattr(rg, "model", None)
-        ids = _token_ids(prompt)
-        if model is None or not (isinstance(prompt, str) or ids is not None):
-            return
-        cost = _audio_cost(model, audio)
-        if cost is None:
-            return
-        audio_tokens, extra = cost
-        if _check_request_fit(rg, model, prompt, audio_tokens, extra,
-                              held_bytes, args):
-            return
-        costs = _mp_policy_costs(rg, model)
-        if not costs:
-            return
-        avail = available_drained_bytes()
-        if avail is None:
-            return
-        avail -= extra + held_bytes
-        # A text token is at least one character, so the character count
-        # bounds the token count; most requests never pay a tokenize.
-        bound = len(prompt) + audio_tokens
-        if _need_bytes(model, costs, bound, rg=rg) <= avail:
-            return
-        if ids is not None:
-            tokens = len(ids) + audio_tokens
-        elif audio:
-            tok = getattr(rg, "tokenizer", None)
-            tokens = len(tok.encode(prompt)) + audio_tokens
-        else:
-            from gmlx._vendor.mlx_vlm.server.generation import _count_prompt_tokens
-            tokens = _count_prompt_tokens(rg._preprocess_request(prompt))
-        if tokens <= 0:
-            return
-        need = _need_bytes(model, costs, tokens, rg=rg)
-        if need <= avail:
-            return
-        raise _mp_preflight_error_cls()(
-            f"prompt is too long for the memory available: prompt KV needs an "
-            f"estimated {need / _GB:.1f} GB, but only "
-            f"{max(0.0, avail) / _GB:.1f} GB remains with the batch drained "
-            f"(prompt_tokens={tokens}). Reduce the prompt"
-            + (", its audio" if audio else "")
-            + ", or set GMLX_PREFLIGHT_MEM=0 to skip this check.")
-    except Exception as e:
-        from gmlx._vendor.mlx_vlm.server.generation import PromptTooLongError
-        if isinstance(e, PromptTooLongError):
-            raise
-        _log.warning("memory preflight failed; admitting", exc_info=True)
+    """Prompt estimates never refuse a request up front.
+
+    Logs a one-time deprecation warning if ``GMLX_PREFLIGHT_MEM`` is set.
+    """
+    global _PREFLIGHT_ENV_WARNED
+    del rg, prompt, images, audio, videos, args, held_bytes
+    if "GMLX_PREFLIGHT_MEM" in os.environ and not _PREFLIGHT_ENV_WARNED:
+        _PREFLIGHT_ENV_WARNED = True
+        _log.warning("GMLX_PREFLIGHT_MEM is deprecated; prompt estimates no longer refuse")
 
 
 def scoring_kv_costs(model):
@@ -3473,51 +3863,19 @@ def scoring_kv_costs(model):
 
 
 def preflight_scoring(rg, tokens: int, reader=None) -> None:
-    """Raise MemoryPreflightError when a scoring job of ``tokens`` prompt
-    tokens cannot fit with the batch drained: its fp16 cache plus the
-    transient of ``score_reader.price_bytes``. Any probe failure admits."""
-    from gmlx.gen.score_reader import price_bytes
-
-    try:
-        if os.environ.get("GMLX_PREFLIGHT_MEM", "1") == "0":
-            return
-        model = getattr(rg, "model", None)
-        if model is None or tokens <= 0:
-            return
-        costs = scoring_kv_costs(model)
-        transient = price_bytes(model, tokens, reader)
-        avail = available_drained_bytes()
-        if not costs or transient is None or avail is None:
-            return
-        need = _mp_prompt_kv_bytes(costs, tokens) + transient
-        if need <= avail:
-            return
-        raise _mp_preflight_error_cls()(
-            f"prompt is too long for the memory available: scoring it needs "
-            f"an estimated {need / _GB:.1f} GB of KV and transient, but only "
-            f"{avail / _GB:.1f} GB remains with the batch drained "
-            f"(prompt_tokens={tokens}). Reduce the prompt, or set "
-            f"GMLX_PREFLIGHT_MEM=0 to skip this check.")
-    except Exception as e:
-        from gmlx._vendor.mlx_vlm.server.generation import PromptTooLongError
-        if isinstance(e, PromptTooLongError):
-            raise
-        _log.warning("scoring memory preflight failed; admitting", exc_info=True)
+    """Scoring estimates never refuse a request up front."""
+    del rg, tokens, reader
 
 
 def preflight_decision(rg, lengths, *, media_peak: int = 0,
                        media_held: int = 0, cap: int = 64):
-    """The row cap of a d1 decision's batches: a function of a batch's
-    longest prompt that gives the most rows whose forward fits with the
-    batch drained, beside the media features and at most ``cap``. Raises
-    MemoryPreflightError when the longest prompt does not fit alone, or a
-    tower pass does not fit. Without a memory probe, every batch holds
-    one row."""
+    """Row cap of a d1 decision's batches from estimated room (never refuses
+    up front; returns at least 1 row per batch)."""
     from gmlx.models.lfm3.decision import price_bytes
     from gmlx.systemone.d1 import text_of
 
     one = lambda n: 1  # noqa: E731
-    if os.environ.get("GMLX_PREFLIGHT_MEM", "1") == "0" or not lengths:
+    if not lengths:
         return one
     try:
         args = text_of(rg.model).args
@@ -3530,14 +3888,6 @@ def preflight_decision(rg, lengths, *, media_peak: int = 0,
         return one
     room = avail - media_held
     embeds = media_peak > 0
-    longest = max(lengths)
-    need = max(price_bytes(args, 1, longest, embeds=embeds), media_peak)
-    if need > room:
-        raise _mp_preflight_error_cls()(
-            f"this decision needs an estimated {need / _GB:.2f} GB beside the "
-            f"model weights for a prompt of {longest:,} tokens, but only "
-            f"{max(room, 0) / _GB:.2f} GB is left under this Mac's memory "
-            "ceiling. Shorten the state or send fewer media.")
 
     def max_rows(n: int) -> int:
         rows = 1
@@ -3795,74 +4145,174 @@ def _wait_for_macos_room(governor, head_macos: float,
     wait_s = _prefill_wait_s()
     if wait_s <= 0:
         return head_macos, ws_macos
-    gov = sys.modules[__name__] if governor is None else governor
     deadline = time.monotonic() + wait_s
     while head_macos <= 0 and time.monotonic() < deadline:
         _poll_sleep(min(_PREFILL_POLL_S, max(0.0, deadline - time.monotonic())))
-        gov._clear_cache()
-        head2, ws2 = gov._headroom_and_ws(0.0)
-        if head2 is not None:
-            credited = _credit_pending(head2, gov)
-            if credited is not None:
-                head_macos, ws_macos = credited, ws2
+        if governor is not None:
+            governor._clear_cache()
+            head2, ws2 = governor._headroom_and_ws(0.0)
+            if head2 is not None:
+                credited = _credit_pending(head2, governor)
+                if credited is not None:
+                    head_macos, ws_macos = credited, ws2
+        else:
+            _reclaim._clear_mlx_cache_measured()
+            head2 = _true_macos_headroom_bytes()
+            if head2 is not None:
+                head_macos = head2
     return head_macos, ws_macos
 
 
 def _prefill_chunk_guard(batch, step: int) -> int:
-    """Before running a prompt chunk, choose a chunk size from real free
-    memory under the governor's ceiling and peaks measured at each size
-    (never scaled up from a smaller chunk). Evict only when headroom is
-    non-positive or the smallest chunk is measured over the ceiling. Never
-    stop a prompt on a chunk peak: at the smallest chunk, run whenever free
-    memory under the macOS limit is above zero, and otherwise wait briefly
-    for other in-process work to release memory before stopping."""
+    """Before running a prompt chunk, choose chunk size from measured room
+    under ``macos_headroom_bytes()`` (held tables excluded) and keyed peaks
+    in ``gmlx.memory.peaks``.
+
+    - Plenty-of-room fast path runs ``step`` directly with no peak reset.
+    - Recomputes chunk size from live room every chunk (never latches a
+      halved cap until prompt end).
+    - On shortfall, runs Steps a -> c -> d before failing solo at
+      ``GMLX_PREFILL_MIN_STEP`` when measured room stays <= 0.
+    """
+    from . import peaks as _peaks
+
     if not step or step <= 0:
         return step
 
-    margin = _ceiling.margin()
-    head, ws = _headroom_and_ws(margin)
-    head = _credit_pending(head)
-    if head is None:
+    room = _ceiling.macos_headroom_bytes()
+    if room is None:
         return step
     min_step = max(1, _env_int("GMLX_PREFILL_MIN_STEP", 256))
-    cur, need_evict = _choose_chunk_step(batch, head, int(step), min_step)
-    # A waiting deferred prompt clear holds scratch in MLX's cache, which
-    # counts against headroom under the wired cap. Flush it and re-read
-    # headroom whenever the guard would otherwise shrink the chunk or evict,
-    # while leaving comfortable chunks free to overlap the clear with the GPU.
-    from gmlx.gen import deferred_clear as _dc
+    model = getattr(batch, "model", None)
+    cache = getattr(batch, "prompt_cache", None)
+    depth = _pd_kv_depth(cache)
+    attn_path = _batch_attn_path(batch)
 
-    if _dc.pending() and (cur < int(step) or need_evict):
-        _dc.run()
-        head2, ws2 = _headroom_and_ws(margin)
-        head2 = _credit_pending(head2)
-        if head2 is not None:
-            head, ws = head2, ws2
-            cur, need_evict = _choose_chunk_step(batch, head, int(step), min_step)
-    if not need_evict:
+    def _est(t: int) -> float:
+        return _chunk_est_bytes(batch, _remaining_cols(batch, t))
+
+    est_hi = _est(int(step))
+    last_p = _peaks.max_measured_peak_up_to(
+        model, attn_path, depth, int(step), min_step
+    )
+    active_p, _ = readiness_pressure()
+    reclaim_prev = bool(getattr(batch, "_kq_reclaim_ran_prev", False))
+    batch._kq_reclaim_ran = False
+    if _peaks.is_fast_path(
+        room, est_hi, last_p, reclaim_active=(active_p or reclaim_prev)
+    ):
+        batch._kq_fast_path = True
+        return int(step)
+    batch._kq_fast_path = False
+
+    last_ok = getattr(batch, "_kq_last_succeeded_step", None)
+    cur, need, measured, need_reclaim = _peaks.choose_chunk_size(
+        model, attn_path, depth, int(step), min_step, room, _est,
+        last_succeeded_step=last_ok,
+        reclaim_active=(active_p or reclaim_prev),
+    )
+
+    # Clear pending deferred clears and MLX's reusable buffer cache only when
+    # the first choice would have to shrink below the full chunk or asks for a
+    # reclaim, so tight-but-fitting prompts do not thrash the buffer cache.
+    if cur < int(step) or need_reclaim:
+        from gmlx.gen import deferred_clear as _dc
+
+        cleared_before_size = False
+        if _dc.pending():
+            _dc.run()
+            cleared_before_size = True
+        if _mlx_cache_bytes() > 0:
+            _reclaim._clear_mlx_cache_measured()
+            cleared_before_size = True
+        if cleared_before_size:
+            room2 = _ceiling.macos_headroom_bytes()
+            if room2 is not None:
+                room = room2
+                if _peaks.is_fast_path(
+                    room, est_hi, last_p, reclaim_active=(active_p or reclaim_prev)
+                ):
+                    batch._kq_fast_path = True
+                    return int(step)
+                cur, need, measured, need_reclaim = _peaks.choose_chunk_size(
+                    model, attn_path, depth, int(step), min_step, room, _est,
+                    last_succeeded_step=last_ok,
+                    reclaim_active=(active_p or reclaim_prev),
+                )
+
+    if not need_reclaim:
         return cur
-    peaks = _chunk_peaks(batch)
-    measured = cur in peaks
-    need = peaks[cur] if measured else _chunk_est_bytes(
-        batch, _remaining_cols(batch, cur))
-    want = _evict_want(head, need, measured)
-    _evict_registered(want=want)
-    _clear_cache()
-    head_macos, ws_macos = _headroom_and_ws(0.0)
-    head_macos = _credit_pending(head_macos)
-    if head_macos is None:
-        head_macos, ws_macos = head, ws
-    if head_macos is not None and head_macos <= 0:
-        head_macos, ws_macos = _wait_for_macos_room(
-            None, head_macos, ws_macos)
-    if head_macos is not None and head_macos <= 0:
-        limit_b = _ceiling_bytes(ws_macos, 0.0) if ws_macos else 0.0
+
+    batch._kq_reclaim_ran = True
+    short = int(max(64e6, (need if measured else 0.0) - room))
+    _reclaim.run_step_a(short, include_arena=True, set_cache_cap=True)
+    _record_pressure("a", need)
+    room = _ceiling.macos_headroom_bytes()
+    if room is not None and room > 0 and (not measured or room >= need):
+        return cur
+
+    split = _reclaim.split_of(model)
+    peer_reclaim = (
+        getattr(split, "reclaim_peers", None)
+        if split is not None and _peer_is_short(split, need)
+        else None
+    )
+
+    short = int(max(64e6, (need if measured else 0.0) - (room or 0.0)))
+    _reclaim.run_step_c(short, wait_tables=True)
+    if callable(peer_reclaim):
+        try:
+            peer_reclaim(short, ["c"], reason="prefill")
+        except Exception:
+            _log.debug("[memory] remote Step c failed during prefill", exc_info=True)
+    _record_pressure("c", need)
+    room = _ceiling.macos_headroom_bytes()
+    if room is not None and room > 0 and (not measured or room >= need):
+        return cur
+
+    short = int(max(64e6, (need if measured else 0.0) - (room or 0.0)))
+    _reclaim.run_step_d(short)
+    if callable(peer_reclaim):
+        try:
+            peer_reclaim(short, ["d"], reason="prefill")
+        except Exception:
+            _log.debug("[memory] remote Step d failed during prefill", exc_info=True)
+    _record_pressure("d", need)
+
+    # Margin 0 for every pause and prompt stop: raised-limit margin shrinks
+    # chunks above, but only true macOS GPU limit exhaustion pauses or stops.
+    real_room = _true_macos_headroom_bytes()
+    if real_room is not None and real_room <= 0:
+        # Pause newest live decode rows (Step e) before failing the prompt solo.
+        cur_gen = getattr(_CURRENT_GEN, "gen", None)
+        if cur_gen is not None and batch_rows(cur_gen) > 0:
+            from gmlx.serve import tick_guard as _tg
+
+            while real_room is not None and real_room <= 0 and batch_rows(cur_gen) > 0:
+                if getattr(cur_gen, "_prompt_batch", None) is not batch:
+                    break
+                paused_uid = _tg.pause_newest(cur_gen)
+                if paused_uid is None:
+                    break
+                _reclaim.note_step_e()
+                _record_pressure("e", need)
+                _reclaim._clear_mlx_cache_measured()
+                real_room = _true_macos_headroom_bytes()
+    if real_room is not None and real_room <= 0:
+        ws_m = _ceiling.macos_gpu_limit_bytes() or 0.0
+        real_room, ws_m = _wait_for_macos_room(None, real_room, ws_m)
+    if real_room is not None and real_room <= 0:
+        uids = list(getattr(batch, "uids", ()) or ())
+        if len(uids) <= 1:
+            _reclaim.note_solo_failure()
+            _record_pressure("solo_fail", need)
+        limit_b = _ceiling.macos_gpu_limit_bytes() or 0.0
         err = PrefillMemoryError(
             f"prompt stopped mid-prefill: measured free memory "
-            f"{head_macos / 1e9:.2f} GB under the {limit_b / 1e9:.2f} GB "
+            f"{real_room / 1e9:.2f} GB under the {limit_b / 1e9:.2f} GB "
             f"limit cannot run a {cur}-token chunk"
         )
-        err._kq_prefill_broken = list(getattr(batch, "uids", ()) or ())
+        err._kq_prefill_broken = uids
         err._kq_prefill_fail = True
         raise err
     return cur
@@ -3881,21 +4331,60 @@ def _chunk_cache_bytes(batch) -> float | None:
 
 
 def _chunk_mem_before(batch) -> tuple[float | None, float | None, float | None]:
+    from . import peaks as _peaks
+
     before_cache = _chunk_cache_bytes(batch)
-    try:
-        before_active = float(_mx().get_active_memory())
-        outer_peak = float(_mx().get_peak_memory())
-        _mx().reset_peak_memory()
-    except Exception:
-        before_active = None
-        outer_peak = None
-    return before_cache, before_active, outer_peak
+    model = getattr(batch, "model", None)
+    cache = getattr(batch, "prompt_cache", None)
+    depth = _pd_kv_depth(cache)
+    step = int(getattr(batch, "prefill_step_size", 0) or 0)
+    fast = bool(getattr(batch, "_kq_fast_path", False))
+    owner = model if model is not None else batch
+    token = _peaks.begin_chunk(
+        owner,
+        model,
+        _batch_attn_path(batch),
+        depth + max(1, step),
+        start_depth=depth,
+        before_cache=before_cache,
+        fast_path=fast,
+    )
+    batch._kq_chunk_token = token
+    return token.before_cache, token.before_active, token.outer_peak
 
 
 def _record_chunk_growth(batch, cols: int, before_cache: float | None,
                          before_active: float | None = None,
                          outer_peak: float | None = None,
                          step_ran: int | None = None) -> None:
+    from . import peaks as _peaks
+
+    size = int(step_ran if step_ran and step_ran > 0 else cols)
+    reclaim_ran = bool(getattr(batch, "_kq_reclaim_ran", False))
+    batch._kq_reclaim_ran_prev = reclaim_ran
+    if cols > 0 and size > 0 and not reclaim_ran:
+        batch._kq_last_succeeded_step = size
+    token = getattr(batch, "_kq_chunk_token", None)
+    min_step = max(1, _env_int("GMLX_PREFILL_MIN_STEP", 256))
+    if token is not None:
+        batch._kq_chunk_token = None
+        after_cache = _chunk_cache_bytes(batch) if token.before_cache is not None else None
+        used = _peaks.end_chunk(
+            token,
+            cols,
+            size,
+            after_cache=after_cache,
+            min_step=min_step,
+            on_peak_reset=note_peak_reset,
+        )
+        if used is not None:
+            peaks = getattr(batch, "_kq_chunk_peaks", None)
+            if not isinstance(peaks, dict):
+                peaks = {}
+                batch._kq_chunk_peaks = peaks
+            peaks[size] = used
+        return
+    # Fallback path when _record_chunk_growth is invoked directly in unit tests
     after_peak = None
     if outer_peak is not None:
         try:
@@ -3919,10 +4408,6 @@ def _record_chunk_growth(batch, cols: int, before_cache: float | None,
     used = max(kv_delta, peak_delta)
     if used <= 0:
         return
-    size = int(step_ran if step_ran and step_ran > 0 else cols)
-    min_step = max(1, _env_int("GMLX_PREFILL_MIN_STEP", 256))
-    # Only record full/majority chunks under their own tier so short boundary
-    # cuts never overwrite a larger tier's peak.
     if cols < min(64, min_step) or cols * 2 <= size:
         return
     peaks = getattr(batch, "_kq_chunk_peaks", None)

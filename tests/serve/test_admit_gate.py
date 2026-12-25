@@ -656,34 +656,28 @@ def test_projection_prices_spec_growth(monkeypatch):
     p_plain = sm.project_admission(plain, [_pending(2, 300, 200)])[0]
     p_spec = sm.project_admission(spec, [_pending(2, 300, 200)])[0]
     depth_scaled, row_const = sm.spec_state_bytes(spec)
-    # spec projects extra: rate x width x depth + const x width - live spec
+    # spec projects extra KV growth plus its single-layer join transient
     extra = (depth_scaled / 100) * 2 * 512 + row_const * 2 \
         - (depth_scaled + row_const)
-    assert p_spec - p_plain == pytest.approx(extra, rel=0.01)
+    assert p_spec - p_plain >= extra * 0.99
+    assert p_spec - p_plain <= extra * 1.25
 
 
-def test_reserve_geometry_derived_after_walk(monkeypatch):
+def test_reserve_is_retired_and_always_zero(monkeypatch):
     import gmlx.memory.ceiling as mem_ceiling
 
     monkeypatch.delenv("GMLX_ADMIT_RESERVE_GB", raising=False)
     monkeypatch.setattr(mem_ceiling, "wired_limit_mb", lambda: 0)
     g = FakeGen(rows=1)
     sm.update_kv_rates(g)
-    kv = g._generation_batch.prompt_cache[0]
-    cache_bytes = kv.keys.nbytes + kv.values.nbytes
-    geom = cache_bytes + g._kq_admit_live_bytes / (1 * 1)
-    # Default macOS wired limit (tight=False): geometry/step without the 1 GB floor.
-    assert sm.admit_reserve_bytes(120e9, g) == pytest.approx(geom)
+    assert sm.admit_reserve_bytes(120e9, g) == 0.0
     assert sm.admit_reserve_bytes(120e9, FakeGen(rows=1)) == 0.0
-    # Tight raised limit (tight=True): legacy 1 GB floor and 5% pre-walk constant.
-    assert sm.admit_reserve_bytes(120e9, g, tight=True) == pytest.approx(
-        max(1e9, geom))
-    assert sm.admit_reserve_bytes(120e9, FakeGen(rows=1), tight=True) == \
-        pytest.approx(max(2e9, 0.05 * 120e9))
-    # env still wins
+    assert sm.admit_reserve_bytes(120e9, g, tight=True) == 0.0
+    assert sm.admit_reserve_bytes(120e9, FakeGen(rows=1), tight=True) == 0.0
+    # Deprecated env has no effect.
     monkeypatch.setenv("GMLX_ADMIT_RESERVE_GB", "3")
-    assert sm.admit_reserve_bytes(120e9, g) == 3e9
-    assert sm.admit_reserve_bytes(120e9, g, tight=True) == 3e9
+    assert sm.admit_reserve_bytes(120e9, g) == 0.0
+    assert sm.admit_reserve_bytes(120e9, g, tight=True) == 0.0
 
 
 class _AcctKV:
@@ -696,28 +690,17 @@ class _AcctKV:
         return self.per_token, self.depth, 0.0
 
 
-def test_reserve_priced_from_the_header_is_what_the_walk_measures(monkeypatch):
-    """A streamed install prices the room's reserve before any batch
-    exists: the header's per-layer KV costs, at a batch of 8 rows at 32k
-    tokens, give the reserve the walk measures on that batch."""
+def test_reserve_priced_from_the_header_stays_positive(monkeypatch):
+    """A streamed install prices the room's header reserve before any batch
+    exists."""
     monkeypatch.delenv("GMLX_ADMIT_RESERVE_GB", raising=False)
     from gmlx.serve.mem_preflight import FixedRows
 
     rows, depth = 8, 32768
     layer_bpt = [2048.0, 2048.0, 8192.0]
     state = 4e6
-    g = FakeGen(rows=rows)
-    cache = [_AcctKV(b * rows, depth) for b in layer_bpt]
-    state_cache = SimpleNamespace(admit_bytes=lambda: (0.0, 0, state * rows))
-    g._generation_batch = FakeBatch(range(rows), cache + [state_cache])
-    sm.update_kv_rates(g)
-    walked = sm.admit_reserve_bytes(120e9, g)
     costs = [(None, b) for b in layer_bpt] + [(FixedRows(1), state)]
-    assert walked > 2e9
-    assert sm.priced_admit_reserve_bytes(costs, depth, rows) == \
-        pytest.approx(walked)
-    # Near-zero KV, as on DeepSeek V4.1, takes the walk's 1 GB floor, not
-    # the 5% of the working set that stands in before a walk.
+    assert sm.priced_admit_reserve_bytes(costs, depth, rows) > 2e9
     assert sm.priced_admit_reserve_bytes([(None, 8.0)] * 40, depth, rows) == 1e9
     monkeypatch.setenv("GMLX_ADMIT_RESERVE_GB", "3")
     assert sm.priced_admit_reserve_bytes(costs, depth, rows) == 3e9
@@ -780,7 +763,8 @@ def test_a_join_on_the_grid_is_priced_at_the_grid_point(monkeypatch):
     projected, _, _ = sm.project_admission(g, [_pending(2, 82000, 1000)])
 
     kv_new = live / 80384 * 2 * 88576 - live
-    assert projected - 2e9 == pytest.approx(kv_new, rel=1e-3)
+    join_res = sm.join_reserve_bytes(g, 0.0, 1, 82000, 83000, 2)
+    assert projected - join_res == pytest.approx(kv_new, rel=1e-3)
 
 
 class _LayerKV:
@@ -1315,9 +1299,9 @@ def test_spec_state_treats_windowed_drafter_cache_as_row_const(monkeypatch):
     proj, _, parts = sm.project_admission(g, [_pending(2, 72565, 256)])
     assert "_spec_state" not in g._kq_admit_kv_rates
     # Windowed target + windowed drafter at 72k must project ~0.0 GB KV +
-    # 1.0 GB reserve (+ score transient), never tens of GB of drafter KV.
+    # ~0.0 GB reserve (+ score transient), never tens of GB of drafter KV.
     assert parts.startswith("kv 0.0 + ")
-    assert parts.endswith("+ reserve 1.0")
+    assert parts.endswith("+ reserve 0.0")
     assert proj < 3e9
 
 
@@ -1447,7 +1431,7 @@ def test_ds4_pooling_caches_admit_bytes_and_deep_join(monkeypatch):
         64 * 2 / 2.0 + 32 * 2 / 1.0
     )
     assert proj < head
-    # Projected KV growth for 2 rows at 72.8k is ~19 MB (<0.1 GB), reserve 1.0 GB.
+    # Projected KV growth for 2 rows at 72.8k is ~19 MB (<0.1 GB), reserve ~0.0 GB.
     assert parts.startswith("kv 0.0 + ")
-    assert parts.endswith("+ reserve 1.0")
+    assert parts.endswith("+ reserve 0.0")
     assert proj < 3e9

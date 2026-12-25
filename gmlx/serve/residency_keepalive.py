@@ -123,7 +123,10 @@ def _squeeze() -> str:
 
 
 def _beat() -> None:
-    mx.eval(mx.zeros((1,), dtype=mx.float32) + 1)
+    from gmlx.memory import peaks as _peaks
+
+    with _peaks.gpu_work_scope("keepalive", "keepalive"):
+        mx.eval(mx.zeros((1,), dtype=mx.float32) + 1)
 
 
 def idle_tick(now: float | None = None) -> bool:

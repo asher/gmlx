@@ -199,7 +199,7 @@ def row_cache(model) -> _RowCache:
             "audio_rows",
             "audio_rows",
             lambda: cache_figures()[0],
-            evict_bytes,
+            lambda want: (int(evict_bytes(int(want))), 0),
         )
     return cache
 

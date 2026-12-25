@@ -118,6 +118,8 @@ def generate(pipe: VideoPipeline, features: mx.array, *, frames: int,
              on_step: Callable | None = None, anchors: tuple = (),
              spans: tuple = (), anchor_noise=None,
              pacer: Callable | None = None,
+             est_bytes: float | None = None,
+             check_memory: bool = True,
              ) -> tuple[mx.array, mx.array]:
     """The video (1, C, T, H, W) and audio (1, C, 2, T) latents of a clip
     from encoder ``features`` (1, L, text dim), sampled under patch table
@@ -133,6 +135,10 @@ def generate(pipe: VideoPipeline, features: mx.array, *, frames: int,
     that rule with its ``on_point`` at every point, as a server's job
     stops and gives chat its share."""
     fam = pipe.video_family
+    if check_memory:
+        from gmlx.memory.policy import check_stage
+
+        check_stage(float(est_bytes or 0.0), "video.denoise")
     dim = int(pipe.dit.cfg.text_dim)
     if features.ndim != 3 or features.shape[0] != 1 \
             or features.shape[1] == 0 or features.shape[2] != dim:

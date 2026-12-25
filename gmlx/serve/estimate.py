@@ -116,6 +116,15 @@ def _table_width_at_depth(t: dict, depth: int) -> int:
     return best
 
 
+def _memory_pressure_active() -> bool:
+    try:
+        from gmlx.memory.metrics import readiness_pressure
+
+        return bool(readiness_pressure())
+    except Exception:
+        return False
+
+
 def capacity_plan(width: int, depth: int) -> dict:
     """The policy for a fan-out of ``width`` streams at ``depth`` tokens.
 
@@ -179,6 +188,8 @@ def capacity_plan(width: int, depth: int) -> dict:
                          f"{out['max_context_at_width']} at width {width}")
     elif band in ("orange", "red"):
         out["reason"] = f"governor {band}"
+    elif _memory_pressure_active():
+        out["reason"] = "memory pressure"
     elif (out["waiting"] or 0) > 0:
         out["reason"] = f"{out['waiting']} waiting for a slot"
     elif slots is not None and slots < width:
